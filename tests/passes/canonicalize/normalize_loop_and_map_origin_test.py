@@ -383,7 +383,7 @@ def test_nested_sdfg_map_range_reading_the_rebased_param_follows_the_shift():
     "language, code, rewritten, expected",
     [
         (dace.Language.Python, "t = i * 2\nb = t + i", "t = ((i + 1) * 2)\nb = (t + (i + 1))", [0, 3, 6, 9]),
-        (dace.Language.CPP, "b = i;", "b = ((i + (1)));", [0, 1, 2, 3]),
+        (dace.Language.CPP, "b = i;", "b = ((i + 1));", [0, 1, 2, 3]),
     ],
 )
 def test_rebased_map_shifts_the_parameter_in_every_statement_of_a_tasklet(language, code, rewritten, expected):
@@ -560,7 +560,7 @@ if __name__ == "__main__":
     test_nested_sdfg_map_range_reading_the_rebased_param_follows_the_shift()
     for language, code, rewritten, expected in (
         (dace.Language.Python, "t = i * 2\nb = t + i", "t = ((i + 1) * 2)\nb = (t + (i + 1))", [0, 3, 6, 9]),
-        (dace.Language.CPP, "b = i;", "b = ((i + (1)));", [0, 1, 2, 3]),
+        (dace.Language.CPP, "b = i;", "b = ((i + 1));", [0, 1, 2, 3]),
     ):
         test_rebased_map_shifts_the_parameter_in_every_statement_of_a_tasklet(language, code, rewritten, expected)
     test_rebased_loop_counter_is_shifted_inside_calls_in_loop_and_branch_conditions()

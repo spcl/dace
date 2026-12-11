@@ -279,6 +279,11 @@ def replace_in_codeblock(
                     # right thing, and shadowing it would emit ``int inc = inc;``: a local
                     # initialized from ITSELF, i.e. an uninitialized read.
                     continue
+                if name in tokenize_cpp.findall(new_text):
+                    # Self-referential (``i`` -> ``i + b``): a shadowing declaration would read the
+                    # new name in its own initializer, so substitute the name textually instead.
+                    codeblock.code = re.sub(rf"(?<![.>:])\b{name}\b", lambda m: f"({new_name})", code)
+                    continue
                 # Shadow with the declared type: ``auto`` deduces from the replacement expression,
                 # so ``i = 2`` would narrow an int64 symbol to int. A name the SDFG does not declare
                 # (a nested SDFG's symbol, replaced by its mapping as it is inlined: einsum's ``M``

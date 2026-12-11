@@ -15,6 +15,41 @@ from dace.sdfg.state import ConditionalBlock, ControlFlowRegion, LoopRegion, SDF
 from dace.symbolic import pystr_to_symbolic, symstr
 
 
+def replace_node_properties(
+    node: nodes.Node,
+    repl: dict[str, str],
+    symrepl: dict[symbolic.SymbolicType, symbolic.SymbolicType],
+    sdfg: SDFG | None,
+    old: str,
+    new_value: sympy.Basic,
+) -> None:
+    """``replace_properties_dict`` on ``node``, except a nested symbol mapping that binds ``old`` itself.
+
+    The per-file copies this helper replaces never touched ``symbol_mapping``: with a self-referential
+    rewrite (``i`` -> ``i + b``) the body reads the shifted ``old`` through the unchanged identity binding.
+    Rewriting the binding too counts the shift twice, once in the mapping and once in the body. A rename
+    (``old`` gone from the replacement) still rewrites every binding, as before.
+
+    :param node: The node whose properties read ``old``.
+    :param repl: ``old`` to replacement, as source strings.
+    :param symrepl: ``old`` to replacement, as symbolic expressions.
+    :param sdfg: The SDFG declaring the replacement's symbols, for typed re-minting.
+    :param old: The iterator to replace.
+    :param new_value: What ``old`` reads as now.
+    """
+    saved: sympy.Basic | None = None
+    binds_old = (
+        isinstance(node, nodes.NestedSDFG)
+        and old in node.symbol_mapping
+        and any(str(sym) == old for sym in new_value.free_symbols)
+    )
+    if binds_old:
+        saved = node.symbol_mapping[old]
+    replace_properties_dict(node, repl, symrepl, sdfg=sdfg)
+    if binds_old and saved is not None:
+        node.symbol_mapping[old] = saved
+
+
 def replace_iterator(
     scope: LoopRegion | nodes.MapEntry, state: SDFGState | None, old: str, new_value: sympy.Basic
 ) -> None:
@@ -39,7 +74,7 @@ def replace_iterator(
             raise ValueError("Replacing a map iterator needs the state that holds the map.")
         body = list(state.scope_subgraph(scope, include_entry=False, include_exit=False).nodes())
         for node in body:
-            replace_properties_dict(node, repl, symrepl, sdfg=state.sdfg)
+            replace_node_properties(node, repl, symrepl, state.sdfg, old, new_value)
         # ``all_edges`` reaches the boundary memlets too: each is incident to a body node.
         for edge in state.all_edges(*body):
             if edge.data is not None:
@@ -120,7 +155,7 @@ def replace_in_state_nodes(
     :param new_value: What ``old`` reads as now.
     """
     for node in block.nodes():
-        replace_properties_dict(node, repl, symrepl, sdfg=block.sdfg)
+        replace_node_properties(node, repl, symrepl, block.sdfg, old, new_value)
     for edge in block.edges():
         if edge.data is not None:
             edge.data.replace({old: new_value})

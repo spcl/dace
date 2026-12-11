@@ -24,9 +24,9 @@ from dace.symbolic import integral_index_expression, pystr_to_symbolic, symstr
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation import transformation
 from dace.transformation.passes.analysis import loop_analysis, map_scope
+from dace.transformation.passes.canonicalize.normalization.substitute_iterator import replace_iterator
 from dace.transformation.passes.offset_loop_and_maps import (
     add_to_rhs,
-    process_memlets_in_edges,
     repl_recursive,
     repl_tasklets_on_node_list,
     tasklets_assign,
@@ -53,20 +53,6 @@ def rebinds_params(node_list: Iterable[nodes.Node], params: dict[str, None]) -> 
         if rebinds_params([n for state in node.sdfg.states() for n in state.nodes()], params):
             return True
     return False
-
-
-def shift_map_ranges(node_list: Iterable[nodes.Node], repldict: dict[str, str]) -> None:
-    """Substitute ``repldict`` into the range of every Map under ``node_list``, nested SDFGs included.
-
-    :param node_list: Nodes of one scope / state.
-    :param repldict: Parameter name -> replacement expression, as source strings.
-    """
-    symrepl = {pystr_to_symbolic(name): pystr_to_symbolic(value) for name, value in repldict.items()}
-    for node in node_list:
-        if isinstance(node, nodes.MapEntry):
-            node.map.range.replace(symrepl)
-        elif isinstance(node, nodes.NestedSDFG):
-            shift_map_ranges([n for state in node.sdfg.states() for n in state.nodes()], repldict)
 
 
 def descriptors_are_scope_local(node_list: Iterable[nodes.Node], sdfg: SDFG, repldict: dict[str, str]) -> bool:
@@ -218,13 +204,9 @@ class NormalizeLoopAndMapOrigin(ppl.Pass):
             return 0  # refuse before touching anything
 
         entry.map.range = subsets.Range(new_ranges)
-        process_memlets_in_edges(state, list(state.all_edges(*scope_nodes)), repldict)
-        repl_tasklets_on_node_list(scope_nodes, repldict)
+        for param, replacement in repldict.items():
+            replace_iterator(entry, state, param, pystr_to_symbolic(replacement))
         shift_data_descriptors(scope_nodes, state.sdfg, repldict)
-        shift_map_ranges(scope_nodes, repldict)
-        for node in scope_nodes:
-            if isinstance(node, nodes.NestedSDFG):
-                repl_recursive(node.sdfg, repldict)
         return 1
 
     def varies(self, begin: Any) -> bool:
@@ -264,10 +246,9 @@ class NormalizeLoopAndMapOrigin(ppl.Pass):
 
         loop.init_statement = CodeBlock(f"{var} = 0")
         loop.loop_condition = CodeBlock(new_condition)
-        # ``repl_recursive`` skips the region it is rooted at, so the header just set stands.
-        repl_recursive(loop, repldict)
+        # ``replace_iterator`` never touches the rooted region's own header, so the header just set stands.
+        replace_iterator(loop, None, str(var), pystr_to_symbolic(repldict[str(var)]))
         shift_data_descriptors(body_nodes, loop.sdfg, repldict)
-        shift_map_ranges(body_nodes, repldict)
         return 1
 
 
@@ -411,5 +392,4 @@ __all__ = [
     "NormalizeLoopsAndMaps",
     "NormalizeStridedMaps",
     "rebinds_params",
-    "shift_map_ranges",
 ]
