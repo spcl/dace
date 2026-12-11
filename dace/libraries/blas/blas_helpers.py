@@ -494,8 +494,8 @@ def in_place_call(
 def add_nested_mapped_tasklet(
     state: "dace.SDFGState",
     label: str,
-    outer: dict[str, str],
-    inner: dict[str, str],
+    outer: dict[str, subsets.Range],
+    inner: dict[str, subsets.Range],
     inputs: dict[str, "dace.Memlet"],
     code: str,
     outputs: dict[str, "dace.Memlet"],

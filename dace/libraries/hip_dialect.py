@@ -9,41 +9,41 @@ import ctypes.util
 import functools
 import os
 import pathlib
-import re
 import shutil
 
 from dace import nodes
 from dace.transformation.transformation import ExpandTransformation
 
 #: Runtime and data-type names every library shares.
-RUNTIME = (
-    ("make_cuDoubleComplex", "make_hipDoubleComplex"),
-    ("make_cuComplex", "make_hipFloatComplex"),
-    ("cuDoubleComplex", "hipDoubleComplex"),
-    ("cuComplex", "hipComplex"),
-    ("CUDA_R_", "HIP_R_"),
-    ("CUDA_C_", "HIP_C_"),
-    ("cudaMalloc", "hipMalloc"),
-    ("cudaMemcpy", "hipMemcpy"),
-    ("cudaMemset", "hipMemset"),
-    ("cudaFree", "hipFree"),
-)
+RUNTIME = {
+    "make_cuDoubleComplex": "make_hipDoubleComplex",
+    "make_cuComplex": "make_hipFloatComplex",
+    "cuDoubleComplex": "hipDoubleComplex",
+    "cuComplex": "hipComplex",
+    "CUDA_R_": "HIP_R_",
+    "CUDA_C_": "HIP_C_",
+    "cudaMalloc": "hipMalloc",
+    "cudaMemcpy": "hipMemcpy",
+    "cudaMemset": "hipMemset",
+    "cudaFree": "hipFree",
+}
 
 #: cuBLAS to hipBLAS. hipBLAS has no tensor-op algorithm; its default picks one where the device has it.
-BLAS = (
-    ("CUBLAS_GEMM_DEFAULT_TENSOR_OP", "HIPBLAS_GEMM_DEFAULT"),
-    ("Cublas", "Hipblas"),
-    ("cublas", "hipblas"),
-    ("CUBLAS_", "HIPBLAS_"),
-) + RUNTIME
+BLAS = {
+    "CUBLAS_GEMM_DEFAULT_TENSOR_OP": "HIPBLAS_GEMM_DEFAULT",
+    "Cublas": "Hipblas",
+    "cublas": "hipblas",
+    "CUBLAS_": "HIPBLAS_",
+    **RUNTIME,
+}
 
 #: cuFFT to hipFFT: a prefix swap, except the inverse direction.
-FFT = (
-    ("CUFFT_INVERSE", "HIPFFT_BACKWARD"),
-    ("cufft", "hipfft"),
-    ("CUFFT_", "HIPFFT_"),
-    ("cuFFT", "hipFFT"),
-)
+FFT = {
+    "CUFFT_INVERSE": "HIPFFT_BACKWARD",
+    "cufft": "hipfft",
+    "CUFFT_": "HIPFFT_",
+    "cuFFT": "hipFFT",
+}
 
 
 def rocm_roots() -> list[pathlib.Path]:
@@ -73,23 +73,23 @@ def find_rocm_library(name: str) -> str | None:
     return None
 
 
-def to_hip(code: str, names) -> str:
+def to_hip(code: str, names: dict[str, str]) -> str:
     """``code`` with every CUDA name of ``names`` replaced by its HIP counterpart.
 
     :param code: The CUDA code.
-    :param names: ``(CUDA, HIP)`` pairs, exceptions before prefixes.
+    :param names: CUDA name to HIP name, exceptions before prefixes.
     :return: The HIP code.
     """
-    for cuda, hip in names:
+    for cuda, hip in names.items():
         code = code.replace(cuda, hip)
     return code
 
 
-def rename_code(result, names) -> None:
+def rename_code(result, names: dict[str, str]) -> None:
     """Renames the C++ code of a tasklet or, recursively, an SDFG to HIP.
 
     :param result: The tasklet or SDFG.
-    :param names: ``(CUDA, HIP)`` pairs.
+    :param names: CUDA name to HIP name.
     """
     if isinstance(result, nodes.Tasklet):
         result.code.as_string = to_hip(result.code.as_string, names)
@@ -101,12 +101,15 @@ def rename_code(result, names) -> None:
             node.code.as_string = to_hip(node.code.as_string, names)
 
 
-def hip_expansion(cuda_expansion: type[ExpandTransformation], environment: type, names) -> type[ExpandTransformation]:
+def hip_expansion(
+    name: str, cuda_expansion: type[ExpandTransformation], environment: type, names: dict[str, str]
+) -> type[ExpandTransformation]:
     """The HIP expansion of a CUDA one: the same graph with its code renamed.
 
+    :param name: The name of the HIP expansion class.
     :param cuda_expansion: The CUDA expansion.
     :param environment: The HIP environment to link.
-    :param names: ``(CUDA, HIP)`` pairs.
+    :param names: CUDA name to HIP name.
     :return: The HIP expansion.
     """
 
@@ -116,8 +119,6 @@ def hip_expansion(cuda_expansion: type[ExpandTransformation], environment: type,
         rename_code(result, names)
         return result
 
-    # ExpandGemmCuBLAS -> ExpandGemmHipBLAS, cuFFTFFTExpansion -> hipFFTFFTExpansion
-    name = re.sub(r"([Cc])u(?=[A-Z])", lambda m: "Hip" if m[1] == "C" else "hip", cuda_expansion.__name__)
     attributes = {
         "environments": [environment],
         "expansion": staticmethod(expansion),

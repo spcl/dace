@@ -1,6 +1,6 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
 import dace
-from dace import SDFG, SDFGState, library, properties
+from dace import SDFG, SDFGState, library, properties, subsets
 from dace import memlet as mm
 from dace.codegen.common import sym2cpp
 from dace.frontend.common import op_repository as oprepo
@@ -49,7 +49,7 @@ class ExpandSyrkPure(ExpandTransformation):
         blas_helpers.add_nested_mapped_tasklet(
             update,
             "update",
-            {"__i": f"0:{n}"},
+            {"__i": subsets.Range([(0, n - 1, 1)])},
             {"__j": stored_and_mirrored(node.uplo, False, "__i", n)[0]},
             {"__p": dace.Memlet("_product[__i, __j]"), **alpha_inputs}
             | ({} if zero else {"__c": dace.Memlet("_Cin[__i, __j]"), **beta_inputs}),

@@ -1,6 +1,6 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
 import dace
-from dace import SDFG, SDFGState, library, properties
+from dace import SDFG, SDFGState, library, properties, subsets, symbolic
 from dace import memlet as mm
 from dace.codegen.common import sym2cpp
 from dace.frontend.common import op_repository as oprepo
@@ -10,18 +10,18 @@ from dace.sdfg import nodes
 from dace.transformation.transformation import ExpandTransformation
 
 
-def stored_and_mirrored(uplo: bool, inner_is_row: bool, fixed: str, extent) -> tuple[str, str]:
+def stored_and_mirrored(uplo: bool, inner_is_row: bool, fixed: str, extent) -> tuple[subsets.Range, subsets.Range]:
     """The ranges of one index of a symmetric matrix's elements whose other index is ``fixed``: those stored at their
     position, and those stored at their mirror, when only the upper (``uplo``) or lower triangle is referenced.
 
     :param inner_is_row: Whether the ranged index is the row index.
     :param extent: The extent of the ranged index.
     """
-    n = dace.symbolic.symstr(extent)
+    i = symbolic.pystr_to_symbolic(fixed)
     # Upper: row <= col. The ranged index starts at ``fixed`` for an upper column or a lower row.
     if uplo != inner_is_row:
-        return f"{fixed}:{n}", f"0:{fixed}"
-    return f"0:{fixed} + 1", f"{fixed} + 1:{n}"
+        return subsets.Range([(i, extent - 1, 1)]), subsets.Range([(0, i - 1, 1)])
+    return subsets.Range([(0, i, 1)]), subsets.Range([(i + 1, extent - 1, 1)])
 
 
 @library.expansion
@@ -55,7 +55,7 @@ class ExpandSymvPure(ExpandTransformation):
             blas_helpers.add_nested_mapped_tasklet(
                 after,
                 "symv",
-                {"__i": f"0:{n}"},
+                {"__i": subsets.Range([(0, n - 1, 1)])},
                 {"__j": ranged},
                 {"__a": dace.Memlet(a), "__x": dace.Memlet("_x[__j]"), **alpha_inputs},
                 f"__out = {alpha} * __a * __x",

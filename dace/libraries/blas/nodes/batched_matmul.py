@@ -429,7 +429,7 @@ class ExpandBatchedMatMulCuBLAS(ExpandTransformation):
 
 
 ExpandBatchedMatMulHipBLAS = hip_dialect.hip_expansion(
-    ExpandBatchedMatMulCuBLAS, environments.hipblas.hipBLAS, hip_dialect.BLAS
+    "ExpandBatchedMatMulHipBLAS", ExpandBatchedMatMulCuBLAS, environments.hipblas.hipBLAS, hip_dialect.BLAS
 )
 
 

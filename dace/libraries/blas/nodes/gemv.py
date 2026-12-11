@@ -371,7 +371,9 @@ class ExpandGemvPBLAS(ExpandTransformation):
         return sdfg
 
 
-ExpandGemvHipBLAS = hip_dialect.hip_expansion(ExpandGemvCuBLAS, environments.hipblas.hipBLAS, hip_dialect.BLAS)
+ExpandGemvHipBLAS = hip_dialect.hip_expansion(
+    "ExpandGemvHipBLAS", ExpandGemvCuBLAS, environments.hipblas.hipBLAS, hip_dialect.BLAS
+)
 
 
 @dace.library.node

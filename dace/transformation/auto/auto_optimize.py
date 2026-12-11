@@ -372,7 +372,6 @@ def find_fast_library(device: dtypes.DeviceType) -> list[str]:
         if backend == "cuda":
             return ["cuBLAS", "cuSolverDn", "GPUAuto", "cuTENSOR", "cuFFT", "CUB", "pure"]
         elif backend == "hip":
-            # The ROCm packages that ship hipBLAS ship hipFFT too
             return ["hipBLAS", "GPUAuto", "hipFFT", "pure"]
         else:
             return ["GPUAuto", "pure"]
