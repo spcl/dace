@@ -1,5 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
-"""Tests for ``NormalizeLoopAndMapOrigin``: every Map range / ``LoopRegion``
+"""Tests for ``NormalizeIterationDomains``: every Map range / ``LoopRegion``
 counter is rebased to a 0-based begin while KEEPING its stride (unlike
 ``NormalizeLoopsAndMaps``, which folds the stride into the index).
 """
@@ -14,10 +14,8 @@ from dace.libraries.blas.nodes import dot as dot_nodes
 from dace.sdfg import nodes
 from dace.sdfg.state import LoopRegion
 from dace.transformation.passes.analysis import loop_analysis
-from dace.transformation.passes.canonicalize.normalization.normalize_loops_and_maps import (
-    NormalizeLoopAndMapOrigin,
-    NormalizeLoopsAndMaps,
-)
+from dace.transformation.passes.canonicalize.normalization.iteration_domains import NormalizeIterationDomains
+from dace.transformation.passes.canonicalize.normalization.normalize_loops_and_maps import NormalizeLoopsAndMaps
 from dace.transformation.passes.canonicalize.pipeline import canonicalize
 
 N = dace.symbol("N")
@@ -64,7 +62,7 @@ def test_map_rebased_keeping_stride():
     """``2:10:3`` (internal inclusive tuple ``(2, 9, 3)``) becomes ``0:8:3``
     (``(0, 7, 3)``): begin 0, SAME stride, subscripts shifted by +2."""
     sdfg = strided_map.to_sdfg(simplify=False)
-    changed = NormalizeLoopAndMapOrigin().apply_pass(sdfg, {})
+    changed = NormalizeIterationDomains().apply_pass(sdfg, {})
     assert changed is not None
     sdfg.validate()
     ((b, e, s),) = _map_ranges(sdfg)
@@ -83,7 +81,7 @@ def test_map_value_preserving():
     ref(A=a.copy(), B=b_pre)
 
     sdfg = strided_map.to_sdfg(simplify=False)
-    assert NormalizeLoopAndMapOrigin().apply_pass(sdfg, {}) is not None
+    assert NormalizeIterationDomains().apply_pass(sdfg, {}) is not None
     sdfg.validate()
     sdfg(A=a.copy(), B=b_post)
 
@@ -93,7 +91,7 @@ def test_map_value_preserving():
 def test_loop_rebased_keeping_stride():
     """``1:N-2`` becomes ``0:N-3`` (begin 0, unit stride kept unit)."""
     sdfg = loop_bounds.to_sdfg(simplify=False)
-    changed = NormalizeLoopAndMapOrigin().apply_pass(sdfg, {})
+    changed = NormalizeIterationDomains().apply_pass(sdfg, {})
     assert changed is not None
     sdfg.validate()
     loops = _loops(sdfg)
@@ -116,7 +114,7 @@ def test_loop_value_preserving():
     ref(A=a_pre, N=n)
 
     sdfg = loop_bounds.to_sdfg(simplify=False)
-    assert NormalizeLoopAndMapOrigin().apply_pass(sdfg, {}) is not None
+    assert NormalizeIterationDomains().apply_pass(sdfg, {}) is not None
     sdfg.validate()
     a_post = a.copy()
     sdfg(A=a_post, N=n)
@@ -127,7 +125,7 @@ def test_loop_value_preserving():
 def test_already_zero_based_is_untouched_and_returns_none():
     sdfg = already_zero_based.to_sdfg(simplify=False)
     ref_hash = sdfg.hash_sdfg()
-    assert NormalizeLoopAndMapOrigin().apply_pass(sdfg, {}) is None
+    assert NormalizeIterationDomains().apply_pass(sdfg, {}) is None
     # No mutation: content hash (``guid``/name-independent) is unchanged.
     assert sdfg.hash_sdfg() == ref_hash
 
@@ -137,13 +135,13 @@ def test_idempotent():
     (``None``) -- required so a ``FixedPointPipeline`` running this pass
     converges instead of spinning forever."""
     sdfg = loop_bounds.to_sdfg(simplify=False)
-    assert NormalizeLoopAndMapOrigin().apply_pass(sdfg, {}) is not None
+    assert NormalizeIterationDomains().apply_pass(sdfg, {}) is not None
     ref_hash = sdfg.hash_sdfg()
-    assert NormalizeLoopAndMapOrigin().apply_pass(sdfg, {}) is None
+    assert NormalizeIterationDomains().apply_pass(sdfg, {}) is None
     assert sdfg.hash_sdfg() == ref_hash
 
 
-# Reproducer: NormalizeLoopAndMapOrigin rebased a begin an outer iterator places (j in range(i, N) -> j + i), which
+# Reproducer: NormalizeIterationDomains rebased a begin an outer iterator places (j in range(i, N) -> j + i), which
 # skewed the triangles of LU and symmetrize past the wavefront and symm analyses (polybench lu, correlation, CI 5b74516f70)
 def test_triangular_nest_inner_bound_rewritten_and_value_preserving():
     """``for i in 1:N: for j in i:N`` -- the inner loop's begin is the literal
@@ -165,7 +163,7 @@ def test_triangular_nest_inner_bound_rewritten_and_value_preserving():
     ref(A=a_pre, N=n)
 
     sdfg = triangular_nest.to_sdfg(simplify=False)
-    changed = NormalizeLoopAndMapOrigin().apply_pass(sdfg, {})
+    changed = NormalizeIterationDomains().apply_pass(sdfg, {})
     assert changed == 1  # the outer loop, one pass -- no residual, no second round
     sdfg.validate()
 
@@ -189,9 +187,9 @@ def test_triangular_nest_inner_bound_rewritten_and_value_preserving():
 def test_triangular_nest_idempotent():
     """The nested-begin case converges in one pass: re-applying is a pure no-op."""
     sdfg = triangular_nest.to_sdfg(simplify=False)
-    assert NormalizeLoopAndMapOrigin().apply_pass(sdfg, {}) == 1
+    assert NormalizeIterationDomains().apply_pass(sdfg, {}) == 1
     ref_hash = sdfg.hash_sdfg()
-    assert NormalizeLoopAndMapOrigin().apply_pass(sdfg, {}) is None
+    assert NormalizeIterationDomains().apply_pass(sdfg, {}) is None
     assert sdfg.hash_sdfg() == ref_hash
 
 
@@ -202,11 +200,11 @@ def segment_sweep(ptr: dace.int64[N + 1], vals: dace.float64[N * 4], out: dace.f
             out[c] = out[c] + vals[k]
 
 
-# Reproducer: NormalizeLoopAndMapOrigin rebased a CSR segment loop by its data-loaded begin (k in range(ptr[c], ptr[c+1]) -> k + ptr_c), hiding the segment SegmentConfinedLoops proves confinement on (segment_confined_loops frontier_walk, CI 5b74516f70)
+# Reproducer: NormalizeIterationDomains rebased a CSR segment loop by its data-loaded begin (k in range(ptr[c], ptr[c+1]) -> k + ptr_c), hiding the segment SegmentConfinedLoops proves confinement on (segment_confined_loops frontier_walk, CI 5b74516f70)
 def test_a_begin_a_symbol_set_on_an_interstate_edge_places_stays():
     sdfg = segment_sweep.to_sdfg(simplify=True)
     begins = {loop.loop_variable: str(loop_analysis.get_init_assignment(loop)) for loop in _loops(sdfg)}
-    NormalizeLoopAndMapOrigin().apply_pass(sdfg, {})
+    NormalizeIterationDomains().apply_pass(sdfg, {})
     sdfg.validate()
     after = {loop.loop_variable: str(loop_analysis.get_init_assignment(loop)) for loop in _loops(sdfg)}
     (inner,) = [var for var, begin in begins.items() if begin != "0"]
@@ -231,7 +229,7 @@ def test_two_sided_copy_memlet_is_rebased_not_crashed():
     body.add_nedge(body.add_read("A"), body.add_write("B"), dace.Memlet(data="A", subset="i", other_subset="i"))
     sdfg.validate()
 
-    assert NormalizeLoopAndMapOrigin().apply_pass(sdfg, {}) == 1
+    assert NormalizeIterationDomains().apply_pass(sdfg, {}) == 1
     sdfg.validate()
     assert str(loop_analysis.get_init_assignment(loop)) == "0"
     (edge,) = body.edges()
@@ -255,7 +253,7 @@ def test_while_shaped_loop_is_refused_not_crashed():
     sdfg.validate()
 
     ref_hash = sdfg.hash_sdfg()
-    assert NormalizeLoopAndMapOrigin().apply_pass(sdfg, {}) is None
+    assert NormalizeIterationDomains().apply_pass(sdfg, {}) is None
     assert sdfg.hash_sdfg() == ref_hash
 
 
@@ -286,7 +284,7 @@ def test_nested_sdfg_map_is_rebased_after_its_enclosing_map():
     state.add_edge(omx, "OUT_A", state.add_write("A"), None, dace.Memlet("A[0:16, 0:16]"))
     sdfg.validate()
 
-    assert NormalizeLoopAndMapOrigin().apply_pass(sdfg, {}) == 2
+    assert NormalizeIterationDomains().apply_pass(sdfg, {}) == 2
     sdfg.validate()
     assert str(ome.map.range) == "0:8", ome.map.range
     assert str(ime.map.range) == "0:6", ime.map.range
@@ -332,7 +330,7 @@ def test_inner_map_range_reading_the_rebased_param_follows_the_shift():
     sdfg.validate()
     oracle = written_cells(sdfg)
 
-    assert NormalizeLoopAndMapOrigin().apply_pass(sdfg, {}) == 1
+    assert NormalizeIterationDomains().apply_pass(sdfg, {}) == 1
 
     assert str(outer.map.range) == "0:8", outer.map.range
     assert str(inner.map.range) == "i + 2:10", inner.map.range
@@ -349,7 +347,7 @@ def test_map_range_reading_a_rebased_loop_counter_follows_the_shift():
     sdfg.validate()
     oracle = written_cells(sdfg)
 
-    assert NormalizeLoopAndMapOrigin().apply_pass(sdfg, {}) == 1
+    assert NormalizeIterationDomains().apply_pass(sdfg, {}) == 1
 
     assert str(loop_analysis.get_init_assignment(loop)) == "0"
     assert str(inner.map.range) == "i + 2:10", inner.map.range
@@ -373,7 +371,7 @@ def test_nested_sdfg_map_range_reading_the_rebased_param_follows_the_shift():
     sdfg.validate()
     oracle = written_cells(sdfg)
 
-    assert NormalizeLoopAndMapOrigin().apply_pass(sdfg, {}) == 1
+    assert NormalizeIterationDomains().apply_pass(sdfg, {}) == 1
 
     assert str(inner.map.range) == "i + 2:10", inner.map.range
     assert np.array_equal(written_cells(sdfg), oracle)
@@ -394,7 +392,7 @@ def test_rebased_map_shifts_the_parameter_in_every_statement_of_a_tasklet(langua
     )
     B = np.zeros(4)
 
-    NormalizeLoopAndMapOrigin().apply_pass(sdfg, {})
+    NormalizeIterationDomains().apply_pass(sdfg, {})
 
     assert tasklet.code.as_string == rewritten
     sdfg(B=B)
@@ -414,7 +412,7 @@ def test_rebased_loop_counter_is_shifted_inside_calls_in_loop_and_branch_conditi
     sdfg = calls_in_conditions.to_sdfg(simplify=True)
     A = np.zeros(6)
 
-    NormalizeLoopAndMapOrigin().apply_pass(sdfg, {})
+    NormalizeIterationDomains().apply_pass(sdfg, {})
 
     assert "(j < min((i + 1), 3))" in [r.loop_condition.as_string for r in _loops(sdfg)]
     sdfg(A=A)
@@ -433,7 +431,7 @@ def test_map_whose_tasklet_assigns_the_parameter_is_left_unchanged():
     assert sdfg.to_json() == before
 
 
-@pytest.mark.parametrize("normalizer", [NormalizeLoopAndMapOrigin, NormalizeLoopsAndMaps])
+@pytest.mark.parametrize("normalizer", [NormalizeIterationDomains, NormalizeLoopsAndMaps])
 def test_loop_whose_body_reassigns_its_start_symbol_is_left_unchanged(normalizer):
     """``for i = K; ...`` with ``K = K + 1`` in the body: ``a[i + K]`` would read the moved ``K``."""
     sdfg = dace.SDFG(f"start_reassigned_{normalizer.__name__}")
@@ -491,7 +489,7 @@ def test_loop_bound_with_an_integer_division_keeps_its_trip_count():
     body = loop.add_state("body", is_start_block=True)
     tasklet = body.add_tasklet("mark", {}, {"out"}, "out = i")
     body.add_edge(tasklet, "out", body.add_write("A"), None, dace.Memlet("A[i]"))
-    NormalizeLoopAndMapOrigin().apply_pass(sdfg, {})
+    NormalizeIterationDomains().apply_pass(sdfg, {})
     a = np.zeros(8, dtype=np.int64)
     sdfg(A=a, n=1024)
     assert list(a) == [0, 1, 2, 3, 4, 0, 0, 0]
@@ -518,7 +516,7 @@ def durbin_with_stopped_flip_slices(r: dace.float64[N], y: dace.float64[N]):
 def test_origin_rebase_updates_stopped_flip_slice_extent():
     sdfg = durbin_with_stopped_flip_slices.to_sdfg(simplify=True)
 
-    assert NormalizeLoopAndMapOrigin().apply_pass(sdfg, {}) == 1
+    assert NormalizeIterationDomains().apply_pass(sdfg, {}) == 1
 
     view = sdfg.arrays["flip_r_0"]
     dot, state = next((n, s) for n, s in sdfg.all_nodes_recursive() if isinstance(n, dot_nodes.Dot))
@@ -565,7 +563,7 @@ if __name__ == "__main__":
         test_rebased_map_shifts_the_parameter_in_every_statement_of_a_tasklet(language, code, rewritten, expected)
     test_rebased_loop_counter_is_shifted_inside_calls_in_loop_and_branch_conditions()
     test_map_whose_tasklet_assigns_the_parameter_is_left_unchanged()
-    test_loop_whose_body_reassigns_its_start_symbol_is_left_unchanged(NormalizeLoopAndMapOrigin)
+    test_loop_whose_body_reassigns_its_start_symbol_is_left_unchanged(NormalizeIterationDomains)
     test_loop_whose_body_reassigns_its_start_symbol_is_left_unchanged(NormalizeLoopsAndMaps)
     test_default_canonicalize_rebases_one_based_loops_to_zero("cpu")
     test_default_canonicalize_rebases_one_based_loops_to_zero("gpu")

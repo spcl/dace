@@ -8,7 +8,7 @@ walk then reports a clean body having inspected nothing, and a body counter repo
 full of nodes.
 
 Every case below plants that sink in an otherwise ordinary map body and pins what each
-canonicalization pass must then do. ``NormalizeLoopAndMapOrigin`` (which rebases the map range,
+canonicalization pass must then do. ``NormalizeIterationDomains`` (which rebases the map range,
 then substitutes the shift into the body it walked) now reads scope membership, so the sink no
 longer changes the answer.
 """
@@ -30,7 +30,7 @@ from dace.memlet import Memlet
 from dace.sdfg import SDFG, SDFGState, nodes
 from dace.sdfg.dealias import convert_legacy_nested_sdfgs
 from dace.transformation.passes.analysis import map_scope
-from dace.transformation.passes.canonicalize.normalization.normalize_loops_and_maps import NormalizeLoopAndMapOrigin
+from dace.transformation.passes.canonicalize.normalization.iteration_domains import NormalizeIterationDomains
 from dace.transformation.passes.canonicalize.normalization.normalize_map_body import NormalizeMapBody
 
 SCRATCH = "zanew_0"
@@ -165,11 +165,11 @@ def test_a_write_only_scratch_scalar_is_a_map_body_node():
 
 
 def test_rebasing_a_map_beside_a_write_only_scratch_shifts_the_body_reads():
-    """``NormalizeLoopAndMapOrigin`` on ``i in [2, 16)``: the range becomes 0-based AND every body
+    """``NormalizeIterationDomains`` on ``i in [2, 16)``: the range becomes 0-based AND every body
     memlet gains the ``+ 2``. Shifting one without the other reads the wrong two elements."""
     sdfg, state, entry = scaled_copy_map(begin=2, extent=16, with_scratch=True)
 
-    NormalizeLoopAndMapOrigin().apply_pass(sdfg, {})
+    NormalizeIterationDomains().apply_pass(sdfg, {})
 
     assert str(entry.map.range) == "0:14"
     scale = next(n for n in state.nodes() if isinstance(n, nodes.Tasklet) and n.label == "scale")
@@ -189,7 +189,7 @@ def test_rebasing_is_refused_when_a_scratch_bearing_body_rebinds_the_map_paramet
     hide that NestedSDFG from the refusal: the map range stays exactly as written."""
     sdfg, entry = rebinding_map(begin=2, extent=16)
 
-    NormalizeLoopAndMapOrigin().apply_pass(sdfg, {})
+    NormalizeIterationDomains().apply_pass(sdfg, {})
 
     assert str(entry.map.range) == "2:16"
 

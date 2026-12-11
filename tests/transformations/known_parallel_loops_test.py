@@ -11,7 +11,7 @@ from dace.transformation.dataflow.map_for_loop import MapToForLoop
 from dace.transformation.interstate.loop_fusion import LoopFusion
 from dace.transformation.interstate.loop_to_map import LoopToMap
 from dace.transformation.passes.analysis import loop_analysis
-from dace.transformation.passes.canonicalize.normalization.normalize_loops_and_maps import NormalizeLoopAndMapOrigin
+from dace.transformation.passes.canonicalize.normalization.iteration_domains import NormalizeIterationDomains
 
 N = dace.symbol("N")
 K = dace.symbol("K")
@@ -186,7 +186,7 @@ def test_adjacent_halves_fuse_side_by_side_once_normalized_and_stay_known_parall
     """``[0, N)`` and ``[N, 2N)`` of ``A[i + N] = A[i] + 1``: concatenated, iteration ``i + N`` reads iteration ``i``'s
     write; normalized to ``[0, N)`` and fused side by side, each iteration reads only its own."""
     sdfg, loops = lowered(shifted_halves)
-    NormalizeLoopAndMapOrigin().apply_pass(sdfg, {})
+    NormalizeIterationDomains().apply_pass(sdfg, {})
     loops = sorted(loops, key=lambda loop: loop.parent_graph.node_id(loop))
     fuse(sdfg, *loops)
     fused = [r for r in sdfg.all_control_flow_regions() if isinstance(r, LoopRegion)]

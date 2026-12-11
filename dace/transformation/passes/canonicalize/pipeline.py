@@ -70,8 +70,8 @@ from dace.transformation.passes.canonicalize.merge_duplicate_reads import MergeD
 from dace.transformation.passes.canonicalize.merge_duplicate_scalars import MergeDuplicateScalars
 from dace.transformation.passes.canonicalize.merge_guards import MergeGuards
 from dace.transformation.passes.canonicalize.move_loop_into_map_gated import MoveLoopIntoMapGated
+from dace.transformation.passes.canonicalize.normalization.iteration_domains import NormalizeIterationDomains
 from dace.transformation.passes.canonicalize.normalization.normalize_integer_division import NormalizeIntegerDivision
-from dace.transformation.passes.canonicalize.normalization.normalize_loops_and_maps import NormalizeLoopAndMapOrigin
 from dace.transformation.passes.canonicalize.normalization.normalize_map_body import NormalizeMapBody
 from dace.transformation.passes.canonicalize.normalization.normalize_negative_stride import NormalizeNegativeStride
 from dace.transformation.passes.canonicalize.normalization.normalize_returns import NormalizeReturnedArguments
@@ -97,7 +97,7 @@ from dace.transformation.passes.canonicalize.split_statements import SplitStatem
 from dace.transformation.passes.canonicalize.supply_num_threads import SupplyNumThreads
 from dace.transformation.passes.canonicalize.symbol_dedup import SymbolDedup
 from dace.transformation.passes.canonicalize.symmetrize import LiftSymmetrize
-from dace.transformation.passes.canonicalize.untile_loops import UntileLoops, UntileMaps
+from dace.transformation.passes.canonicalize.untile_loops import UntileMaps
 from dace.transformation.passes.canonicalize.value_forwarding import ForwardValues
 from dace.transformation.passes.canonicalize.while_to_for import WhileToFor
 from dace.transformation.passes.canonicalize.zero_tail_loop_bound import ZeroTailLoopBound
@@ -672,8 +672,8 @@ def normalize_statements(
         (label, PatternApplyOnceEverywhere([lower_maps], state_local=True)),
         (label, PruneAndInlineNestedSDFGs(multistate=True)),
     ]
-    s += [(label, NormalizeNegativeStride()), (label, EliminateTrivialTasklets()), (label, StructuralCleanup())]
-    s += [(label, RerollUnrolledLoops()), (label, UntileLoops()), (label, FuseLoops(adjacent_only=True))]
+    s += [(label, NormalizeIterationDomains(normalize_origin=False)), (label, EliminateTrivialTasklets())]
+    s += [(label, StructuralCleanup()), (label, FuseLoops(adjacent_only=True))]
     if unroll_limit > 0:
         s += [(label, ShortLoopUnroll(unroll_limit))]
     # A constant lookup table reads as its values: an affine one as its line, any other one by unrolling the few-trip
@@ -709,7 +709,7 @@ def normalize_statements(
     s += [(label, UniqueLoopIterators()), (label, PatternApplyOnceEverywhere([TrivialLoopElimination()]))]
     s += [(label, MinimizeAccessStrides())]
     if normalize_loop_and_map_origin:
-        s += [(label, NormalizeLoopAndMapOrigin())]
+        s += [(label, NormalizeIterationDomains())]
     # The special cleanup after normalization.
     s += [(label, SimplifyPass(pass_options=CANON_SIMPLIFY_OPTIONS))]
     return s
@@ -1251,7 +1251,7 @@ class CanonicalizationPipeline(ppl.Pass):
     normalize_loop_and_map_origin = properties.Property(
         dtype=bool,
         default=True,
-        desc="Run NormalizeLoopAndMapOrigin at the end of normalize_statements, rebasing every Map range / "
+        desc="Run NormalizeIterationDomains at the end of normalize_statements, rebasing every Map range / "
         "LoopRegion counter to a 0-based begin while keeping the stride, so every later phase sees 0-based "
         "loops (a Fortran 1:n loop as 0:n-1). On by default on both targets (see CPU_DEFAULTS).",
     )
