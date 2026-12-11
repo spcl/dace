@@ -605,6 +605,21 @@ def statement_round() -> list[ppl.Pass]:
     return units
 
 
+def normalize_symbols(peel_limit: int = 4) -> list[ppl.Pass]:
+    """One spelling for loop-carried symbols: while-to-for first (a for loop has an iterator to substitute in), then
+    unique iterators and SSA (names before analysis), then the closed forms (IV, rotation), then symbol LICM and
+    demotion of what is only data."""
+    return [
+        WhileToFor(),
+        UniqueLoopIterators(),
+        SymbolSSA(),
+        InductionVariableSubstitution(),
+        LoopCarriedRotationSubstitution(peel_limit),
+        CascadeInterstateEdgeAssignmentsUp(),
+        DemoteNonStructuralSymbols(),
+    ]
+
+
 def ingest(target: str) -> Stages:
     """Raise structured control flow and settle one spelling, then the first ``SimplifyPass`` and cleanup."""
     s: Stages = [
@@ -681,7 +696,7 @@ def normalize_statements(
     s += [(label, ConstantTables())]
     # Whether or not short loops unrolled: the statement round's induction-variable substitution closes a counter
     # bumped several times per iteration (``k = k + 1`` before each unrolled copy) only once it is in SSA form.
-    s += [(label, UniqueLoopIterators()), (label, SymbolSSA())]
+    s += [(label, unit) for unit in normalize_symbols()]
     # A scratch array two loops overwrite at each iteration's start is two arrays: each loop owns, so privatizes, its own
     s += [(label, SplitLocalTransients())]
     # An if/else-if chain storing one element is one statement for the split below (row 5 stores-only if-convert)
@@ -784,7 +799,7 @@ def derive_parallelism(
                     (PrivatizeScalarsAndArrays(), False),
                 ],
                 # Peeling copies a loop with the symbols its body assigns
-                [PropagateSymbols(), CascadeInterstateEdgeAssignmentsUp(), UniqueLoopIterators(), SymbolSSA()],
+                [PropagateSymbols(), *normalize_symbols(peel_limit)],
             ),
         )
     ]
