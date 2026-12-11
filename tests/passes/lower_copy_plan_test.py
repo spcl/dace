@@ -20,8 +20,12 @@ def copy_sdfg(
     sdfg.add_array("S", shape_b, dace.float64)
     copy = CopyLibraryNode("copy")
     state.add_node(copy)
-    state.add_edge(state.add_read("A"), None, copy, "_cpy_in", Memlet(data="A", subset=subset_a))
-    state.add_edge(copy, "_cpy_out", state.add_write("S"), None, Memlet(data="S", subset=subset_b))
+    state.add_edge(
+        state.add_read("A"), None, copy, CopyLibraryNode.INPUT_CONNECTOR_NAME, Memlet(data="A", subset=subset_a)
+    )
+    state.add_edge(
+        copy, CopyLibraryNode.OUTPUT_CONNECTOR_NAME, state.add_write("S"), None, Memlet(data="S", subset=subset_b)
+    )
     return sdfg, copy
 
 

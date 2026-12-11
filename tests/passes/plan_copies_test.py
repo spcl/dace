@@ -20,8 +20,8 @@ def global_to_shared_sdfg() -> tuple[dace.SDFG, dace.SDFGState, CopyLibraryNode]
     sink = state.add_write("S")
     copy = CopyLibraryNode("copy_A_to_S")
     state.add_node(copy)
-    state.add_edge(source, None, copy, "_cpy_in", Memlet(data="A", subset="0:90, 0:4096"))
-    state.add_edge(copy, "_cpy_out", sink, None, Memlet(data="S", subset="0:90, 0:4096"))
+    state.add_edge(source, None, copy, CopyLibraryNode.INPUT_CONNECTOR_NAME, Memlet(data="A", subset="0:90, 0:4096"))
+    state.add_edge(copy, CopyLibraryNode.OUTPUT_CONNECTOR_NAME, sink, None, Memlet(data="S", subset="0:90, 0:4096"))
     return sdfg, state, copy
 
 
@@ -46,8 +46,12 @@ def test_symbolic_subset_is_reported_not_guessed():
     sdfg.add_array("S", (n, 4096), dace.float64, storage=dace.StorageType.GPU_Shared, transient=True)
     copy = CopyLibraryNode("copy")
     state.add_node(copy)
-    state.add_edge(state.add_read("A"), None, copy, "_cpy_in", Memlet(data="A", subset="0:n, 0:4096"))
-    state.add_edge(copy, "_cpy_out", state.add_write("S"), None, Memlet(data="S", subset="0:n, 0:4096"))
+    state.add_edge(
+        state.add_read("A"), None, copy, CopyLibraryNode.INPUT_CONNECTOR_NAME, Memlet(data="A", subset="0:n, 0:4096")
+    )
+    state.add_edge(
+        copy, CopyLibraryNode.OUTPUT_CONNECTOR_NAME, state.add_write("S"), None, Memlet(data="S", subset="0:n, 0:4096")
+    )
     plans = PlanCopies().apply_pass(sdfg, {})
     assert isinstance(plans["copy"], str)
 

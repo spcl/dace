@@ -63,8 +63,12 @@ class LowerCopyPlan(ppl.Pass):
         """Rewrite one copy; return ``None`` on success or the reason it was skipped."""
         if plan.kind is not CopyKind.LINE or plan.axis is None or plan.vector_elements < 2:
             return f"plan is {plan.kind.value} with vector {plan.vector_elements}"
-        incoming = next((edge for edge in state.in_edges(node) if edge.dst_conn == "_cpy_in"), None)
-        outgoing = next((edge for edge in state.out_edges(node) if edge.src_conn == "_cpy_out"), None)
+        incoming = next(
+            (edge for edge in state.in_edges(node) if edge.dst_conn == CopyLibraryNode.INPUT_CONNECTOR_NAME), None
+        )
+        outgoing = next(
+            (edge for edge in state.out_edges(node) if edge.src_conn == CopyLibraryNode.OUTPUT_CONNECTOR_NAME), None
+        )
         if incoming is None or outgoing is None:
             return "copy node has no _cpy_in/_cpy_out edges"
         if not isinstance(incoming.src, nodes.AccessNode) or not isinstance(outgoing.dst, nodes.AccessNode):
