@@ -54,7 +54,6 @@ from dace.transformation.passes.canonicalize.forward_to_element import assigned_
 from dace.transformation.passes.canonicalize.idiom_recognition.arg_max_lift import ArgMaxLift
 from dace.transformation.passes.canonicalize.idiom_recognition.candidates import candidate_loops
 from dace.transformation.passes.canonicalize.idiom_recognition.lift_break_to_find_first import LiftBreakToFindFirst
-from dace.transformation.passes.canonicalize.idiom_recognition.lift_preprocess import LiftPreprocess
 from dace.transformation.passes.canonicalize.idiom_recognition.mask_guarded_accumulation import (
     MaskGuardedAccumulation,
 )
@@ -2395,6 +2394,10 @@ class LiftReductions(ppl.Pass):
         lifted = LoopToReduce().apply_pass(sdfg, pipeline_results) or 0
         if lifted:
             return lifted
+        # Lazy import: lift_preprocess imports the residual loop_to_scan, which imports lift_scans,
+        # which imports this module -- a top-level import here would cycle.
+        from dace.transformation.passes.canonicalize.idiom_recognition.lift_preprocess import LiftPreprocess
+
         preprocessed = LiftPreprocess().apply_pass(sdfg, pipeline_results) or 0
         lifted += preprocessed
         if preprocessed:

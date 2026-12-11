@@ -154,7 +154,7 @@ def carry_distance_kind(distance: Any, facts: symbolic.Facts) -> str | None:
 
     A SYMBOLIC distance is neither until the value is known, so it returns ``'guard'``: the lift
     is real but only under ``S >= 1``, and the caller owes the runtime specialization that
-    establishes it (:meth:`LoopToScan._specialize_affine_by_distance`).
+    establishes it (:meth:`LiftScans.specialize_affine_by_distance`).
 
     :param distance: ``k_w - k_r``, the carry's reach.
     :param facts: The facts at the loop.

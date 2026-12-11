@@ -11,7 +11,7 @@ from dace.libraries.tileops.alignment import linear_base_offset
 from dace.sdfg import nodes
 from dace.sdfg.state import ConditionalBlock
 from dace.transformation.passes.canonicalize.idiom_recognition.lift_preprocess import LiftPreprocess
-from dace.transformation.passes.canonicalize.idiom_recognition.loop_to_scan import LoopToScan
+from dace.transformation.passes.canonicalize.idiom_recognition.lift_scans import LiftScans
 from dace.transformation.passes.canonicalize.pipeline import canonicalize
 from dace.transformation.passes.canonicalize.premises.assume_symbol_constraints import collect_assumptions
 
@@ -136,7 +136,7 @@ def test_a_read_ahead_by_a_relation_is_not_a_scan():
     sdfg = read_ahead_by_relation.to_sdfg(simplify=True)
     sdfg.add_symbol_relation(relation_le("K", "M"))
     LiftPreprocess().apply_pass(sdfg, {})
-    LoopToScan().apply_pass(sdfg, {})
+    LiftScans().apply_pass(sdfg, {})
     assert not [n for n, parent in sdfg.all_nodes_recursive() if isinstance(n, ConditionalBlock)]
 
 

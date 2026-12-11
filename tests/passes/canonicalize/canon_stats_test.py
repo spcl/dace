@@ -44,7 +44,7 @@ def test_stats_name_the_stage_of_every_loop():
     assert stats["loops_in"] == 2
     assert stats["seconds"] > 0
     # The recurrence a split exposes is lifted to a scan; the rest maps at level one.
-    assert stats["outcomes"]["lift:LoopToScan"] == 1, stats
+    assert stats["outcomes"]["lift:LiftScans"] == 1, stats
     assert stats["outcomes"]["level1"] >= 1, stats
     assert not stats["remaining"], stats
     assert all(settled["stage"] and settled["unit"] for settled in stats["settled"])

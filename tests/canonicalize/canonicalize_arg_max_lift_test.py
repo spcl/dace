@@ -486,7 +486,7 @@ def test_loop_to_reduce_doesnt_lift_an_argmax_loop():
 
 def test_loop_to_scan_doesnt_lift_an_argmax_loop():
     """And LoopToScan must also leave argmax loops alone."""
-    from dace.transformation.passes.canonicalize.idiom_recognition.loop_to_scan import LoopToScan
+    from dace.transformation.passes.canonicalize.idiom_recognition.lift_scans import LiftScans
 
     @dace.program
     def s314_loop_to_scan_doesnt_lift_an_argmax_loop(a: dace.float64[N], result: dace.float64[1]):
@@ -498,7 +498,7 @@ def test_loop_to_scan_doesnt_lift_an_argmax_loop():
 
     sdfg = s314_loop_to_scan_doesnt_lift_an_argmax_loop.to_sdfg(simplify=True)
     LiftPreprocess().apply_pass(sdfg, {})
-    assert LoopToScan().apply_pass(sdfg, {}) is None
+    assert LiftScans().apply_pass(sdfg, {}) is None
     assert _num_scan_nodes(sdfg) == 0, "LoopToScan must not lift conditional argmax loops"
 
 
@@ -518,7 +518,7 @@ def test_loop_to_reduce_doesnt_lift_a_scan_loop():
 
 def test_loop_to_scan_doesnt_lift_a_reduction_loop():
     """And LoopToScan must not pick up plain reductions."""
-    from dace.transformation.passes.canonicalize.idiom_recognition.loop_to_scan import LoopToScan
+    from dace.transformation.passes.canonicalize.idiom_recognition.lift_scans import LiftScans
 
     @dace.program
     def reduce_loop(a: dace.float64[N], result: dace.float64[1]):
@@ -529,7 +529,7 @@ def test_loop_to_scan_doesnt_lift_a_reduction_loop():
 
     sdfg = reduce_loop.to_sdfg(simplify=True)
     LiftPreprocess().apply_pass(sdfg, {})
-    LoopToScan().apply_pass(sdfg, {})
+    LiftScans().apply_pass(sdfg, {})
     assert _num_scan_nodes(sdfg) == 0, "LoopToScan must not lift plain reductions"
 
 

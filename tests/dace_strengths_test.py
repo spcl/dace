@@ -19,7 +19,7 @@ from dace.libraries.standard.nodes.scan import Scan, ScanOp
 from dace.sdfg import nodes
 from dace.sdfg.state import LoopRegion
 from dace.transformation.passes.canonicalize.idiom_recognition.lift_preprocess import LiftPreprocess
-from dace.transformation.passes.canonicalize.idiom_recognition.loop_to_scan import LoopToScan
+from dace.transformation.passes.canonicalize.idiom_recognition.lift_scans import LiftScans
 from dace.transformation.passes.canonicalize.induction_variable_substitution import InductionVariableSubstitution
 
 N = dace.symbol("N")
@@ -46,7 +46,7 @@ def test_loop_lifts_to_scan_libnode_not_just_simd():
 
     sdfg = prefix_sum.to_sdfg(simplify=True)
     LiftPreprocess().apply_pass(sdfg, {})
-    res = LoopToScan().apply_pass(sdfg, {})
+    res = LiftScans().apply_pass(sdfg, {})
     sdfg.validate()
     assert res == 1, "Prefix sum should lift to one Scan libnode."
     scans = [n for n, _ in sdfg.all_nodes_recursive() if isinstance(n, Scan)]
@@ -72,7 +72,7 @@ def test_residue_class_scan_with_stride_LLVM_cannot_vectorize():
 
     sdfg = stride2_demo.to_sdfg(simplify=True)
     LiftPreprocess().apply_pass(sdfg, {})
-    res = LoopToScan().apply_pass(sdfg, {})
+    res = LiftScans().apply_pass(sdfg, {})
     assert res == 1, f"stride-2 scan should match the matcher; got {res}"
     scans = [n for n, _ in sdfg.all_nodes_recursive() if isinstance(n, Scan)]
     assert len(scans) == 1 and int(scans[0].stride) == 2, (
@@ -145,7 +145,7 @@ def test_symbolic_loop_bound_no_specialization_needed():
 
     sdfg = scan_sym.to_sdfg(simplify=True)
     LiftPreprocess().apply_pass(sdfg, {})
-    LoopToScan().apply_pass(sdfg, {})
+    LiftScans().apply_pass(sdfg, {})
     sdfg.validate()
 
     # Run at two different concrete N. The SDFG was compiled symbolically; no

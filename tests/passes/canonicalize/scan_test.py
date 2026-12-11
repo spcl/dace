@@ -220,6 +220,16 @@ def test_lift_scans_lifts_a_compaction():
     assert not [r for r in sdfg.all_control_flow_regions(recursive=True) if isinstance(r, LoopRegion)]
 
 
+def test_lift_scans_lifts_the_affine_row():
+    """13-S4a: the affine array-carry program lifts natively; the finite-state program still decides only."""
+    sdfg = prefix_sum.to_sdfg(simplify=True)
+    assert LiftScans().apply_pass(sdfg, {}) == 1
+    sdfg.validate()
+    sdfg = automaton.to_sdfg(simplify=True)
+    assert LiftScans().apply_pass(sdfg, {}) is None
+    sdfg.validate()
+
+
 if __name__ == "__main__":
     test_classify_scan_affine_array()
     test_classify_scan_affine_scalar()
@@ -235,3 +245,4 @@ if __name__ == "__main__":
     test_classify_scan_input_store_is_none()
     test_lift_scans_default_params()
     test_lift_scans_lifts_a_compaction()
+    test_lift_scans_lifts_the_affine_row()

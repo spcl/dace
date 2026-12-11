@@ -9,7 +9,7 @@ import pytest
 import dace
 from dace.libraries.standard.nodes.scan import COEF_CONNECTOR_NAME, Scan, ScanOp
 from dace.transformation.passes.canonicalize.idiom_recognition.lift_preprocess import LiftPreprocess
-from dace.transformation.passes.canonicalize.idiom_recognition.loop_to_scan import LoopToScan
+from dace.transformation.passes.canonicalize.idiom_recognition.lift_scans import LiftScans
 
 N = dace.symbol("N", dtype=dace.int64)
 
@@ -17,7 +17,7 @@ N = dace.symbol("N", dtype=dace.int64)
 def lift(sdfg: dace.SDFG) -> int:
     """Run the matcher's required preprocessing, then the pass. Returns the lift count."""
     LiftPreprocess().apply_pass(sdfg, {})
-    return LoopToScan().apply_pass(sdfg, {}) or 0
+    return LiftScans().apply_pass(sdfg, {}) or 0
 
 
 def affine_nodes(sdfg: dace.SDFG):

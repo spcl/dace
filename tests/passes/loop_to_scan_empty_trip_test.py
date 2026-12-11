@@ -11,7 +11,7 @@ import numpy as np
 import dace
 from dace.libraries.standard.nodes.scan import Scan
 from dace.transformation.passes.canonicalize.idiom_recognition.lift_preprocess import LiftPreprocess
-from dace.transformation.passes.canonicalize.idiom_recognition.loop_to_scan import LoopToScan
+from dace.transformation.passes.canonicalize.idiom_recognition.lift_scans import LiftScans
 from tests.helpers.isolation import MISMATCH, exit_code
 
 N, M = dace.symbol("N"), dace.symbol("M")
@@ -27,7 +27,7 @@ def lifted(name: str) -> dace.SDFG:
     sdfg = scan_from_m.to_sdfg(simplify=True)
     sdfg.name = name
     LiftPreprocess().apply_pass(sdfg, {})
-    assert LoopToScan().apply_pass(sdfg, {}) == 1
+    assert LiftScans().apply_pass(sdfg, {}) == 1
     assert any(isinstance(node, Scan) for node, _ in sdfg.all_nodes_recursive())
     return sdfg
 

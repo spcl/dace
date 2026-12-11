@@ -37,6 +37,15 @@ def recurrence_recognizers(interchange_carry_with_map: bool, target: str, only: 
     """The recognizers of a loop-carried recurrence; ``only`` restricts them to those loops."""
     return [
         LoopToReduce(only=only),
+        # 13-S4a: LiftScans takes LoopToScan's main/affine slot; the residual LoopToScan right after
+        # it still owns scalar-carry/composite/interchange until 13-S4b/c.
+        LiftScans(
+            interchange_carry_with_map=interchange_carry_with_map,
+            target=target,
+            lift_counter=False,
+            lift_compaction=False,
+            only=only,
+        ),
         LoopToScan(interchange_carry_with_map=interchange_carry_with_map, target=target, only=only),
         LiftScans(
             interchange_carry_with_map=interchange_carry_with_map, target=target, only=only, lift_counter=False, lift_compaction=False
@@ -61,14 +70,16 @@ def recognizers(lift: bool, lift_copy: bool, interchange_carry_with_map: bool, t
     # A last-only store the recurrence matchers would read as a carried value is dead before they run
     recurrences = recurrence_recognizers(interchange_carry_with_map, target, None)
     # LiftPreprocess prepares the scans below; the reductions LoopToReduce lifts do not need it
-    units += [EliminateDeadStores(peel=False), recurrences[0], LiftPreprocess(), *recurrences[1:5]]
+    units += [EliminateDeadStores(peel=False), recurrences[0], LiftPreprocess(), *recurrences[1:6]]
     if target == "gpu":
         # Its gathered products become one batched call the compaction below feeds
         units += [LoopToEinsum(gathered=True)]
     # S1/S2/S4 take the seed, combine, and chained-accumulation sites; the family normalizes only its own lifts.
     units += [
-        LiftScans(interchange_carry_with_map=interchange_carry_with_map, target=target, lift_counter=False),
-        recurrences[5],
+        LiftScans(
+            interchange_carry_with_map=interchange_carry_with_map, target=target, lift_counter=False, lift_scan=False
+        ),
+        recurrences[6],
     ]
     return units
 

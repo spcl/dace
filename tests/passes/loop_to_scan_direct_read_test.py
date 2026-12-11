@@ -8,7 +8,7 @@ import pytest
 import dace
 from dace.libraries.standard.nodes.scan import INPUT_CONNECTOR_NAME, Scan
 from dace.transformation.passes.canonicalize.idiom_recognition.lift_preprocess import LiftPreprocess
-from dace.transformation.passes.canonicalize.idiom_recognition.loop_to_scan import LoopToScan
+from dace.transformation.passes.canonicalize.idiom_recognition.lift_scans import LiftScans
 
 N = dace.symbol("N")
 
@@ -37,7 +37,7 @@ def carried_sum_of_products(distance: int) -> dace.SDFG:
 
 def lifted(sdfg: dace.SDFG) -> dace.SDFG:
     LiftPreprocess().apply_pass(sdfg, {})
-    assert LoopToScan().apply_pass(sdfg, {}) == 1
+    assert LiftScans().apply_pass(sdfg, {}) == 1
     sdfg.validate()
     return sdfg
 

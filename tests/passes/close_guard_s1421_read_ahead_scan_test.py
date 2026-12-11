@@ -30,7 +30,7 @@ from dace import symbolic
 from dace.sdfg import nodes as nd
 from dace.sdfg.state import ConditionalBlock, LoopRegion
 from dace.transformation.passes.canonicalize.finalize import finalize_for_target
-from dace.transformation.passes.canonicalize.idiom_recognition.loop_to_scan import (
+from dace.transformation.passes.canonicalize.idiom_recognition.lift_scans import (
     admissible_scan_stride,
     provably_nonpositive_stride,
 )

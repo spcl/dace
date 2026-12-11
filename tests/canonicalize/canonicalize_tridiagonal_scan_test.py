@@ -10,7 +10,7 @@ import dace
 from dace.libraries.standard.nodes import scan
 from dace.libraries.standard.nodes.scan import Scan, ScanOp
 from dace.sdfg.state import LoopRegion
-from dace.transformation.passes.canonicalize.idiom_recognition import loop_to_scan
+from dace.transformation.passes.canonicalize.idiom_recognition import lift_scans
 from dace.transformation.passes.canonicalize.pipeline import canonicalize
 from tests.corpus.gpu_offload_corpus_test import canon_gpu
 from tests.corpus.tsvc_2_5 import tsvc_2_5
@@ -110,13 +110,13 @@ def test_a_carrier_reading_the_other_before_its_store_is_not_split():
     """``d`` reads ``c[i]`` before this iteration stores it; split, it would read the value the ``c`` loop stored."""
     sdfg = reads_the_other_carrier_before_its_store.to_sdfg(simplify=True)
     seen = []
-    original = loop_to_scan.carrier_slices
+    original = lift_scans.carrier_slices
 
     def record(loop: LoopRegion, owner: dace.SDFG):
         seen.append(original(loop, owner))
         return seen[-1]
 
-    with mock.patch.object(loop_to_scan, "carrier_slices", side_effect=record):
+    with mock.patch.object(lift_scans, "carrier_slices", side_effect=record):
         canonicalize(sdfg, validate=True)
     assert seen and all(result is None for result in seen), "the split was offered"
     assert loops(sdfg)

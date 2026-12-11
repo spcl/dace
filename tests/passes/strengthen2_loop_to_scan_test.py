@@ -19,7 +19,7 @@ import numpy as np
 import dace
 from dace.libraries.standard.nodes.scan import Scan
 from dace.transformation.passes.canonicalize.idiom_recognition.lift_preprocess import LiftPreprocess
-from dace.transformation.passes.canonicalize.idiom_recognition.loop_to_scan import LoopToScan
+from dace.transformation.passes.canonicalize.idiom_recognition.lift_scans import LiftScans
 
 N = dace.symbol("N")
 
@@ -37,7 +37,7 @@ def test_reverse_stride2_residue_class_scan():
 
     sdfg = backward_stride2.to_sdfg(simplify=True)
     LiftPreprocess().apply_pass(sdfg, {})
-    res = LoopToScan().apply_pass(sdfg, {})
+    res = LiftScans().apply_pass(sdfg, {})
     sdfg.validate()
 
     # The reverse residue-class (stride>1) shape LIFTS: one Scan libnode running the
@@ -78,7 +78,7 @@ def test_reverse_stride3_residue_class_scan_odd_trip():
 
     sdfg = backward_stride3.to_sdfg(simplify=True)
     LiftPreprocess().apply_pass(sdfg, {})
-    res = LoopToScan().apply_pass(sdfg, {})
+    res = LiftScans().apply_pass(sdfg, {})
     sdfg.validate()
     assert res, "reverse stride-3 scan must lift"
     assert _num_scan_nodes(sdfg) == 1
