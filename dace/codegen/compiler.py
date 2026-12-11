@@ -372,7 +372,7 @@ def prepare_precompiled_header(targets) -> str | None:
         + shlex.split(compiler_family.cpu_args() or "")
         + build_type_flags()
     )
-    if any(t in ("cuda", "experimental_cuda") for t in targets):
+    if any(t in ("cuda", "new_gpu") for t in targets):
         flags.append("-DWITH_CUDA")
     pch = os.path.join(build_cache_root(), "pch", cache_key(runtime, cxx, *flags))
     header = os.path.join(pch, "dace_prewarm.h")

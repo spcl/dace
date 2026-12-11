@@ -8,7 +8,7 @@ from dace import dtypes
 from dace.sdfg import nodes
 from dace.sdfg.scope import is_in_scope
 
-# Both legacy and experimental codegens consume this exact name for stream wiring.
+# Both the old and the new GPU codegen consume this exact name for stream wiring.
 CURRENT_STREAM_NAME = "__dace_current_stream"
 
 # Register is intentionally in neither set: resolves by scope (GPU register vs. host stack slot).

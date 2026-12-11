@@ -1,4 +1,4 @@
-# Copyright 2019-2021 ETH Zurich and the DaCe authors. All rights reserved.
+# Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
 # Schema file for DaCe Preferences
 
 # Metadata fields for elements:
@@ -568,6 +568,16 @@ required:
                             index types are needed to address memory offsets that are beyond the 32-bit
                             range, or to reduce memory usage.
 
+                    implementation:
+                        type: str
+                        title: GPU code generator
+                        description: >
+                            The GPU (CUDA/HIP) code generator: "old" is CUDACodeGen; "new" is
+                            NewGPUCodeGen, which emits the streams, copies and syncs that the
+                            GPU preparation passes make explicit in the SDFG.
+                        enum: [old, new]
+                        default: old
+
                     allow_implicit_memlet_to_map:
                         type: bool
                         title: Allow the implicit conversion of Memlets to Maps during code generation.
@@ -578,6 +588,16 @@ required:
                             explicitly copy the data around. If this value is ``false`` the code generator
                             will raise an exception if such a Memlet is encountered. This allows the user
                             to have full control over all Maps in the SDFG.
+
+                    synchronize_on_exit:
+                        type: bool
+                        title: Synchronize GPU stream at SDFG exit
+                        description: >
+                            If enabled, the GPU stream is synchronized at every GPU sink state, so an SDFG
+                            is synchronous on return. Disable only when the host application shares one GPU
+                            stream across all SDFG calls and synchronizes at its own host reads. Sink states
+                            that write host-visible outputs are synchronized regardless of this setting.
+                        default: true
 
             #############################################
             # MPI compiler

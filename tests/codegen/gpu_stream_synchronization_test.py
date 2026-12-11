@@ -13,8 +13,13 @@ import re
 import warnings
 
 import numpy as np
+import pytest
 
 import dace
+
+# The old GPU codegen's per-state stream synchronization; new_gpu_stream_model_test.py covers the
+# new GPU codegen
+pytestmark = pytest.mark.old_gpu_codegen_only
 
 
 def dace_inhibitor(f):
