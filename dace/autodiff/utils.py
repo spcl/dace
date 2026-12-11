@@ -1,4 +1,4 @@
-# Copyright 2019-2025 ETH Zurich and the DaCe authors. All rights reserved.
+# Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
 import ast
 import collections
 import copy
@@ -22,6 +22,7 @@ from dace.sdfg import graph as dgraph
 from dace.sdfg import nodes as nd
 from dace.sdfg import state as dstate
 from dace.sdfg.state import LoopRegion
+from dace.transformation.passes.analysis import loop_analysis
 
 #: Global that the generated ``symbolic_execution`` source reads its pre-built symbols from, so
 #: minting happens here -- where the dtypes are known -- instead of inside an exec'd string.
@@ -99,9 +100,12 @@ def connector_symbol(name: str, dtype: dtypes.typeclass | None = None) -> symbol
     Always a ``symbolic.symbol``, never a bare ``sympy.Symbol``: the two compare unequal while
     still substituting for one another, which is what makes ``diff()`` return a silent zero.
     ``integer=None`` where the dtype is unknown, so that ``symbol``'s int32 default does not
-    assert an integer assumption the declaration never made.
+    assert an integer assumption the declaration never made. Floating-point connectors are
+    marked ``real=True`` so SymPy can differentiate real-valued functions such as ``Abs``.
     """
-    if isinstance(dtype, dtypes.typeclass):
+    if isinstance(dtype, dtypes.typeclass) and dtype.type is not None:
+        if dtype in dtypes.FLOAT_TYPES:
+            return symbolic.symbol(name, dtype, real=True)
         return symbolic.symbol(name, dtype)
     return symbolic.symbol(name, integer=None)
 
@@ -415,7 +419,10 @@ def extract_indices(expression: str) -> dict[str, list[str]]:
 
 
 def code_to_exprs(
-    code: str, tasklet: nd.Tasklet, symbols: dict[str, dtypes.typeclass]
+    code: str,
+    tasklet: nd.Tasklet,
+    symbols: dict[str, dtypes.typeclass],
+    connector_dtypes: dict[str, dtypes.typeclass] | None = None,
 ) -> tuple[dict[str, sp.Expr], dict[str, list[str]]]:
     """Convert a python string to a set of (simplified) symbolic sympy expressions. Currently, this
     supports only code consisting of assignment statements.
@@ -423,11 +430,20 @@ def code_to_exprs(
     :param code: the code to convert
     :param tasklet: the tasklet the code belongs to; its connectors are the defined variables
     :param symbols: the SDFG symbols visible to the code, mapped to their dtypes
+    :param connector_dtypes: optional fallback dtypes for input connectors whose declared type is unset (``void``)
     :return: map from outputs to symbolic expressions, and the map of indexed objects to indices
     """
 
     inputs: list[str] = list(tasklet.in_connectors)
     outputs: list[str] = list(tasklet.out_connectors)
+
+    def _connector_dtype(conn: str) -> dtypes.typeclass | None:
+        declared = tasklet.in_connectors.get(conn)
+        if isinstance(declared, dtypes.typeclass) and declared.type is not None:
+            return declared
+        if connector_dtypes is not None:
+            return connector_dtypes.get(conn)
+        return declared
 
     # Symbols reach the generated source through this table instead of being minted inside it from a
     # bare name: minting here is the only place that still knows their dtypes.
@@ -458,9 +474,11 @@ def code_to_exprs(
         ):
             if conn not in indexed_objects_map:
                 raise AutoDiffException(f"Expected connector '{conn}' to be in indexed objects map for pointer type")
-            indexed_objects_code += f"    {conn} = sp.IndexedBase('{conn}')\n"
+            conn_dtype = tasklet.in_connectors[conn] if conn in inputs else tasklet.out_connectors[conn]
+            real_arg = ", real=True" if conn_dtype.base_type in dtypes.FLOAT_TYPES else ""
+            indexed_objects_code += f"    {conn} = sp.IndexedBase('{conn}'{real_arg})\n"
             for idx in indexed_objects_map[conn]:
-                idx_sym = connector_symbol(idx, symbols.get(idx) or tasklet.in_connectors.get(idx))
+                idx_sym = connector_symbol(idx, symbols.get(idx) or _connector_dtype(idx))
                 # An Idx label must be integral, so a non-integer declaration cannot supply one.
                 symbol_table[idx] = sp.Idx(idx_sym if idx_sym.is_integer else symbolic.symbol(idx))
                 indexed_objects_code += f"    {idx} = {SYMBOL_TABLE_GLOBAL}['{idx}']\n"
@@ -503,9 +521,7 @@ def symbolic_execution({}):
         exec(code_fn, temp_globals)
 
         # no idea why, but simply calling symbolic_execution doesn't work
-        results = temp_globals["symbolic_execution"](
-            *[connector_symbol(inp, tasklet.in_connectors[inp]) for inp in inputs]
-        )
+        results = temp_globals["symbolic_execution"](*[connector_symbol(inp, _connector_dtype(inp)) for inp in inputs])
 
         # pystr_to_symbolic rather than sympify: it keeps `//` as int_floor and mints DaCe symbols.
         if len(outputs) > 1:
@@ -541,9 +557,14 @@ def invert_map_connector(conn: str) -> str:
         raise AutoDiffException(f"Could not parse map connector '{conn}'")
 
 
-def path_src_node_in_subgraph(edge: dgraph.MultiConnectorEdge, subgraph: dstate.StateSubgraphView) -> bool:
-    path_src = subgraph.memlet_path(edge)[0].src
-    return path_src in subgraph.nodes()
+def memlet_in_subgraph(edge: dgraph.MultiConnectorEdge, subgraph: dstate.StateSubgraphView) -> bool:
+    """Check the path's source and, for a map output, its destination in the differentiated subgraph."""
+    path = subgraph.memlet_path(edge)
+    members = subgraph.nodes()
+    if path[0].src not in members:
+        return False
+    # Multiple outputs may feed the same map exit, while only some destinations contribute to the differentiated outputs.
+    return not isinstance(path[-1].src, nd.MapExit) or path[-1].dst in members
 
 
 def get_read_only_arrays(sdfg: SDFG) -> set[str]:
@@ -863,17 +884,19 @@ def check_edges_type_in_state(subgraph: dstate.StateSubgraphView) -> None:
                 )
 
 
-def state_within_loop(forward_state: SDFGState) -> tuple[bool, LoopRegion]:
+def state_within_loop(forward_state: SDFGState) -> tuple[bool, LoopRegion | None]:
+    """Check if this state is enclosed within one or more loop regions.
+
+    Returns ``(True, outermost_loop)`` if any ancestor graph of ``forward_state`` is a
+    :class:`LoopRegion`, otherwise ``(False, None)``.
     """
-    Check if this state will be executed several times within a loop.
-    We check if any of the parents of this state is a loop region.
-    """
+    outermost_loop = None
     parent = forward_state.parent_graph
     while parent is not None:
         if isinstance(parent, LoopRegion):
-            return True, parent
+            outermost_loop = parent
         parent = parent.parent_graph
-    return False, None
+    return outermost_loop is not None, outermost_loop
 
 
 class SympyCleaner(ast.NodeTransformer):
@@ -884,67 +907,39 @@ class SympyCleaner(ast.NodeTransformer):
 
 
 def extract_loop_region_info(loop: LoopRegion) -> tuple[str, str]:
-    """
-    Use regular expression matching to extract the start and end of the loop region.
-    We only treat regular for-loops with incrementation and decrementation updates.
-    """
+    """Extract the start and exclusive end expressions of a regular for-loop region.
 
-    # Extract the loop iterator
-    it = loop.loop_variable
+    Uses symbolic loop analysis so inclusive bounds (``<=``, ``>=``) and function calls
+    in bounds (e.g. ``max(0, s)``, ``floor(N / 2)``) are preserved accurately.
 
-    # Extract the end of the loop from the conditional statement
-    conditional = loop.loop_condition.as_string
+    :param loop: The loop region to analyze.
+    :return: ``(start, end)`` strings where ``end`` is exclusive (last iterate ``+ 1``
+             for increasing loops, ``- 1`` for decreasing loops).
+    :raises AutoDiffException: If the loop bounds cannot be extracted.
+    """
+    if loop.loop_condition is None:
+        raise AutoDiffException(f"Loop region '{loop.label}' has no loop condition")
+    if loop.init_statement is None:
+        raise AutoDiffException(f"Loop region '{loop.label}' has no initialization statement")
 
     stride_sign = get_stride_sign(loop)
 
-    # If the stride is positive
-    if stride_sign > 0:
-        conditional_expression = rf".*{it} < .*"
-    else:
-        # If the stride is negative
-        conditional_expression = rf".*{it} > .*"
-
-    # Match the conditional using regular expressions
-    matches = re.search(conditional_expression, conditional)
-    if not matches:
-        raise AutoDiffException(f"Could not match conditional expression '{conditional_expression}' in '{conditional}'")
-    expression = matches.group()
-    matches_inner = re.search(conditional_expression[:-2], conditional)
-    if not matches_inner:
+    start = loop_analysis.get_init_assignment(loop)
+    if start is None:
         raise AutoDiffException(
-            f"Could not match conditional pattern '{conditional_expression[:-2]}' in '{conditional}'"
+            f"Could not extract initialization expression for loop variable '{loop.loop_variable}' "
+            f"in '{loop.init_statement.as_string}'"
         )
-    expression_to_remove = matches_inner.group()
-    end = expression.replace(expression_to_remove, "")
 
-    # TODO: need more generalized solution for functions in the loop bounds
-    if "floor" not in conditional:
-        # There is no function call in the statement, remove parenthesis
-        end = end.replace("(", "")
-        end = end.replace(")", "")
-        end = end.replace(" ", "")
-    elif expression_to_remove.startswith("(") and not expression_to_remove.endswith(")") and expression.endswith(")"):
-        # Remove extra parenthesis
-        end = end[:-1]
+    last = loop_analysis.get_loop_end(loop)
+    if last is None:
+        raise AutoDiffException(
+            f"Could not extract loop bound for loop variable '{loop.loop_variable}' "
+            f"in '{loop.loop_condition.as_string}'"
+        )
 
-    # Get the start from the initialization code
-    init_code = loop.init_statement.as_string
-    matches = re.search(rf".*{it} = .*", init_code)
-    if not matches:
-        raise AutoDiffException(f"Could not find initialization pattern for loop variable '{it}' in '{init_code}'")
-    expression = matches.group()
-    matches = re.search(rf"{it} =", init_code)
-    if not matches:
-        raise AutoDiffException(f"Could not find assignment pattern for loop variable '{it}' in '{init_code}'")
-    expression_to_remove = matches.group()
-    start = expression.replace(expression_to_remove, "")
-
-    # Remove parenthesis and space
-    start = start.replace("(", "")
-    start = start.replace(")", "")
-    start = start.replace(" ", "")
-
-    return start, end
+    end = last + 1 if stride_sign > 0 else last - 1
+    return str(start), str(end)
 
 
 def get_stride_sign(loop: LoopRegion) -> int:
@@ -956,6 +951,14 @@ def get_stride_sign(loop: LoopRegion) -> int:
     """
     if loop.update_statement is None:
         raise AutoDiffException("While loops are not yet supported in DaCe AD")
+
+    stride = loop_analysis.get_loop_stride(loop)
+    if stride is not None:
+        if stride.is_positive or (stride.is_number and stride > 0):
+            return 1
+        if stride.is_negative or (stride.is_number and stride < 0):
+            return -1
+
     update_statement = loop.update_statement.as_string
     if "-" in update_statement:
         return -1

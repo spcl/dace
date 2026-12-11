@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+import ast
 import copy
 from collections.abc import Sequence
 
@@ -8,13 +9,14 @@ import sympy as sp
 import dace
 import dace.transformation.transformation as xf
 from dace import data as dt
-from dace import dtypes
+from dace import dtypes, symbolic
 from dace.memlet import Memlet
 from dace.properties import CodeBlock
 from dace.sdfg import SDFG, SDFGState, dealias, nodes
 from dace.sdfg import state as dstate
 from dace.sdfg import utils as dace_utils
 from dace.sdfg.state import LoopRegion
+from dace.transformation.passes.analysis import loop_analysis
 
 try:
     from dace.libraries.onnx.forward_implementation_abc import ONNXForward
@@ -439,90 +441,113 @@ class BackwardPassGenerator:
     def _fill_interstate_edge_conditions_in_scope(self, graph: SDFG | LoopRegion) -> None:
         """
         Get all the nodes within this graph in topological order,
-        Connect the states and call the function recursively on the nested scopes.
+        fill the backward interstate edge conditions, and recurse on nested loop regions.
         """
-        # A dictionary that keeps track of the conditions necessary to reach a state in the forward passs
-        conditions_map: dict[SDFGState, str] = {}
+        # Collect only the forward nodes belonging to this scope (when separate_sdfgs=False,
+        # reversed nodes also live in self.sdfg and are skipped here).
+        fwd_nodes = {n for n in graph.nodes() if n in self.reversed_states_map or n in self.reversed_loops_map}
+        if not fwd_nodes:
+            return
+
+        # Compute immediate dominators and post-dominators on the forward subgraph so that
+        # merge points post-dominating their immediate dominator collapse back to its path
+        # condition (e.g., an if/else merge collapses "(c) or (not c)" back to "1").
+        fwd_nx = graph.nx.subgraph(fwd_nodes)
+        start_node = graph.start_block
+        idom = dace_utils.immediate_dominators(fwd_nx, start_node) if start_node in fwd_nodes else {}
+        sinks = [n for n in fwd_nodes if fwd_nx.out_degree(n) == 0]
+        postdoms: dict[dstate.ControlFlowBlock, set[dstate.ControlFlowBlock]] = {}
+        if sinks:
+            rev_nx = fwd_nx.reverse(copy=True)
+            virtual_sink = object()
+            for sink in sinks:
+                rev_nx.add_edge(virtual_sink, sink)
+            ipdom = dace_utils.immediate_dominators(rev_nx, virtual_sink)
+            for n in fwd_nodes:
+                if n in ipdom:
+                    ancestors = set()
+                    cur = n
+                    while cur != virtual_sink:
+                        ancestors.add(cur)
+                        nxt = ipdom.get(cur)
+                        if nxt is None or nxt == cur:
+                            break
+                        cur = nxt
+                    postdoms[n] = ancestors
+
+        # A dictionary that keeps track of the conditions necessary to reach a node in the forward pass
+        conditions_map: dict[dstate.ControlFlowBlock, str] = {}
 
         # Iterate through all the nodes in topological order
-        nodes = dace_utils.dfs_topological_sort(graph, graph.source_nodes())
-        for node in nodes:
-            # A list of the conditions on all the in edges for this state
-            in_edges_conditions: list[str] = []
-            if isinstance(node, SDFG) or isinstance(node, LoopRegion):
-                # if this is not a reversed loop region
-                if not node in self.reversed_loops_map:
-                    continue
+        sorted_nodes = dace_utils.dfs_topological_sort(graph, graph.source_nodes())
+        for node in sorted_nodes:
+            if node not in fwd_nodes:
+                continue
+
+            if isinstance(node, LoopRegion):
                 self._fill_interstate_edge_conditions_in_scope(node)
-            else:
-                if not isinstance(node, SDFGState):
-                    raise AutoDiffException(f"Expected SDFGState, got {type(node)}")
-                forward_state = node
-                parent_graph = forward_state.parent_graph
+            elif not isinstance(node, SDFGState):
+                raise AutoDiffException(f"Expected SDFGState or LoopRegion, got {type(node)}")
 
-                # if this is not a reversed state
-                if node not in self.reversed_states_map:
-                    continue
+            parent_graph = node.parent_graph
+            edges_list = parent_graph.in_edges(node)
 
-                # We will iterate through all the incoming edges to the forward state
-                edges_list = parent_graph.in_edges(forward_state)
+            # A list of the conditions on all the in edges for this node
+            in_edges_conditions: list[str] = []
+            has_unconditional = False
 
-                # If there are none, this is a start state
-                # If there is only one incoming edge, no condition necessary
-                if len(edges_list) < 2:
-                    conditions_map[forward_state] = "1"
+            for edge in edges_list:
+                # Get the src node
+                src_node = edge.src
 
-                for edge in edges_list:
-                    # Get the src state
-                    src_state = edge.src
+                # Get the condition to get to the source node in the forward pass
+                src_condition = conditions_map[src_node]
 
-                    # Get the condition to get to the source state in the forward pass
-                    src_state_condition = conditions_map[src_state]
+                # Add the condition in the current edge
+                current_edge_condition = edge.data.condition.as_string
 
-                    # Add the condition in the current edge
-                    current_edge_condition = edge.data.condition.as_string
+                # New backward edge condition
+                # Handle "1" (unconditional) to avoid creating expressions like "1 and condition"
+                if src_condition == "1" and current_edge_condition == "1":
+                    new_bwd_edge_condition = "1"
+                elif src_condition == "1":
+                    new_bwd_edge_condition = current_edge_condition
+                elif current_edge_condition == "1":
+                    new_bwd_edge_condition = src_condition
+                else:
+                    new_bwd_edge_condition = f"({src_condition}) and ({current_edge_condition})"
 
-                    # New backward edge condition
-                    # Handle "1" (unconditional) to avoid creating expressions like "1 and condition"
-                    if src_state_condition == "1" and current_edge_condition == "1":
-                        new_bwd_edge_condition = "1"
-                    elif src_state_condition == "1":
-                        new_bwd_edge_condition = current_edge_condition
-                    elif current_edge_condition == "1":
-                        new_bwd_edge_condition = src_state_condition
-                    else:
-                        new_bwd_edge_condition = f"({src_state_condition}) and ({current_edge_condition})"
-
+                # Only set conditions on backward edges at backward branch points (multiple
+                # incoming edges in the forward pass). A single incoming edge corresponds to
+                # a single unconditional outgoing edge in the backward pass.
+                if len(edges_list) > 1:
                     bwd_edge = self._get_backward_state_edge(edge)
-
-                    # Add the condition to the edge
                     bwd_edge.data.condition = CodeBlock(new_bwd_edge_condition)
 
                     # If there is a special case for the first iteration of the backward state
-                    if forward_state in self.loop_states_view_map:
-                        # Get the corresponding edge between the loop states
+                    if node in self.loop_states_view_map:
                         bwd_loop_edge = self._get_backward_loop_state_edge(edge)
-
-                        # Add the same condition to the edge
                         bwd_loop_edge.data.condition = CodeBlock(new_bwd_edge_condition)
 
-                    # Add the forward condition to the list to update the conditions_map dict
-                    if new_bwd_edge_condition != "1":
-                        # Only add the condition if it exists
-                        in_edges_conditions.append(new_bwd_edge_condition)
+                if new_bwd_edge_condition == "1":
+                    has_unconditional = True
+                else:
+                    in_edges_conditions.append(new_bwd_edge_condition)
 
-            # Update the conditions mapping
-            # This will be the logical or of all the saved conditions
-            # because we can reach this state by taking any of the incoming edges
-            if len(in_edges_conditions) == 0:
-                condition_for_state = "1"
+            # Determine the path condition to reach `node` in the forward pass.
+            # If `node` post-dominates its immediate dominator `dom`, it is reached iff `dom` is reached.
+            dom = idom.get(node)
+            if dom is not None and dom != node and node in postdoms.get(dom, ()):
+                condition_for_node = conditions_map[dom]
+            elif len(edges_list) == 0 or has_unconditional or len(in_edges_conditions) == 0:
+                condition_for_node = "1"
+            elif len(in_edges_conditions) == 1:
+                condition_for_node = in_edges_conditions[0]
             else:
-                condition_for_state = in_edges_conditions[0]
-                for i in range(1, len(in_edges_conditions)):
-                    condition_for_state += f" or {in_edges_conditions[i]}"
+                condition_for_node = " or ".join(f"({c})" for c in in_edges_conditions)
 
             # Since we are doing topological sort before iterating
-            conditions_map[node] = condition_for_state
+            conditions_map[node] = condition_for_node
 
     def _fill_interstate_edge_conditions(self) -> None:
         """
@@ -552,7 +577,7 @@ class BackwardPassGenerator:
             # Prepare the condition for the new state
             loop_it = loop.loop_variable
             reversed_loop = self.reversed_loops_map[loop]
-            start, _ = self._extract_loop_region_info(reversed_loop)
+            start, _ = ad_utils.extract_loop_region_info(reversed_loop)
 
             # We only want the loop state to execute
             # in the first iteration of the reversed loop
@@ -579,51 +604,274 @@ class BackwardPassGenerator:
                 data=dace.InterstateEdge(condition=leftover_iterations_condition),
             )
 
+    def _infer_interstate_symbol_dtype(
+        self, sym: str, edges: list[tuple[dstate.ControlFlowRegion, dstate.Edge]]
+    ) -> dtypes.typeclass:
+        """Infer the DaCe dtype of a symbol assigned on forward interstate edges."""
+        if sym in self.sdfg.symbols:
+            return self.sdfg.symbols[sym]
+        for _, edge in edges:
+            target = edge.dst
+            while isinstance(target, dstate.ControlFlowRegion) and target.start_block is not None:
+                target = target.start_block
+            if isinstance(target, SDFGState):
+                inferred = target.defined_symbols().get(sym)
+                if isinstance(inferred, dtypes.typeclass) and inferred.type is not None:
+                    return inferred
+        return dtypes.int64
+
+    def _compute_edge_execution_bound(
+        self, fwd_graph: dstate.ControlFlowRegion, allowed_syms: set[str]
+    ) -> int | sp.Expr:
+        """Compute an upper bound on how many times an edge in ``fwd_graph`` can execute in one forward pass."""
+        enclosing_loops: list[LoopRegion] = []
+        cur = fwd_graph
+        while cur is not None:
+            if isinstance(cur, LoopRegion):
+                enclosing_loops.append(cur)
+            cur = cur.parent_graph
+
+        if not enclosing_loops:
+            return 1
+
+        # Process loops outermost-to-innermost so outer loop bounds can substitute into inner loop bounds.
+        enclosing_loops.reverse()
+        loop_bounds: dict[str, tuple[sp.Expr, sp.Expr]] = {}
+        total_bound: sp.Expr = sp.Integer(1)
+
+        def _substitute_outer(expr: sp.Expr, maximize: bool) -> sp.Expr:
+            res = sp.expand(expr)
+            for sym in list(res.free_symbols):
+                name = str(sym)
+                if name in loop_bounds:
+                    low, high = loop_bounds[name]
+                    coeff = res.coeff(sym)
+                    if coeff == 0:
+                        raise AutoDiffException(
+                            f"Cannot determine monotonic bound for '{expr}' with respect to outer loop variable '{name}'."
+                        )
+                    is_neg = (coeff < 0) == True
+                    replacement = (low if is_neg else high) if maximize else (high if is_neg else low)
+                    res = sp.expand(res.subs(sym, replacement))
+            return res
+
+        for loop in enclosing_loops:
+            start = loop_analysis.get_init_assignment(loop)
+            last = loop_analysis.get_loop_end(loop)
+            if start is None or last is None:
+                raise AutoDiffException(
+                    f"Cannot determine tape capacity for interstate assignment inside loop '{loop.label}': "
+                    f"unable to extract loop bounds."
+                )
+            stride_sign = ad_utils.get_stride_sign(loop)
+            trip = (last - start + 1) if stride_sign > 0 else (start - last + 1)
+            low = start if stride_sign > 0 else last
+            high = last if stride_sign > 0 else start
+
+            trip = _substitute_outer(trip, maximize=True)
+            low = _substitute_outer(low, maximize=False)
+            high = _substitute_outer(high, maximize=True)
+
+            if loop.loop_variable:
+                loop_bounds[loop.loop_variable] = (low, high)
+            total_bound = total_bound * sp.Max(1, trip)
+
+        total_bound = symbolic.simplify(total_bound)
+        unknown_syms = {str(s) for s in total_bound.free_symbols} - allowed_syms
+        if unknown_syms:
+            raise AutoDiffException(
+                f"Cannot statically bound interstate tape size '{total_bound}': "
+                f"non-SDFG symbols {sorted(unknown_syms)} appear in enclosing loop bounds."
+            )
+
+        if total_bound.is_number and total_bound.is_integer:
+            return int(total_bound)
+        return total_bound
+
+    def _find_mirrored_backward_edge(self, forward_edge: dstate.Edge) -> dstate.Edge:
+        """Find the mirrored edge in the backward pass corresponding to ``forward_edge``."""
+        fwd_src, fwd_dst = forward_edge.src, forward_edge.dst
+        bwd_dst = (
+            self.reversed_states_map[fwd_src]
+            if fwd_src in self.reversed_states_map
+            else self.reversed_loops_map[fwd_src]
+        )
+        bwd_src = (
+            self.reversed_states_map[fwd_dst]
+            if fwd_dst in self.reversed_states_map
+            else self.reversed_loops_map[fwd_dst]
+        )
+        for b_edge in bwd_dst.parent_graph.in_edges(bwd_dst):
+            if b_edge.src == bwd_src:
+                return b_edge
+        raise AutoDiffException(f"Can't find the equivalent edge of {forward_edge} in the backward pass")
+
+    @staticmethod
+    def _zero_literal_for_dtype(dtype: dtypes.typeclass) -> str:
+        if dtype in (dtypes.bool, dtypes.bool_):
+            return "False"
+        if dtype in dtypes.FLOAT_TYPES:
+            return "0.0"
+        return "0"
+
+    @staticmethod
+    def _emit_sym_store(state: SDFGState, label: str, sym: str, arr_name: str, idx_expr: str) -> None:
+        t = state.add_tasklet(label, {}, {"__val": None}, f"__val = {sym}")
+        w = state.add_write(arr_name)
+        state.add_edge(t, "__val", w, None, Memlet(f"{arr_name}[{idx_expr}]"))
+
+    def _add_tape_array(self, name: str, shape: list[int | sp.Expr], dtype: dtypes.typeclass) -> None:
+        top_level_separate = self.separate_sdfgs and self.sdfg.parent_sdfg is None
+        self.sdfg.add_array(name, shape, dtype, transient=not top_level_separate)
+        if self.separate_sdfgs:
+            bwd_desc = copy.deepcopy(self.sdfg.arrays[name])
+            bwd_desc.transient = False
+            self.backward_sdfg.add_datadesc(name, bwd_desc)
+            self.backward_input_arrays[name] = copy.deepcopy(bwd_desc)
+
     def _add_interstate_edge_assignments(self) -> None:
+        """Preserve forward interstate symbol assignments for the backward pass using per-symbol replay tapes.
+
+        On each forward interstate edge that assigns one or more symbols, the symbols' previous values are pushed
+        onto per-symbol transient tape arrays before the assignments execute. On the mirrored backward edge, the
+        saved values are popped in reverse order so every reversed state and loop sees the exact symbol values that
+        were active in its corresponding forward execution.
         """
-        We will need to add interstate assignments at the start of the backward SDFG
-        This is necessary to make sure the control flow in the backward pass is correctly preserved.
-        """
-        # We will add an empty state to the backward pass which will have all the assignments
+        fwd_blocks = set(self.reversed_states_map.keys()) | set(self.reversed_loops_map.keys())
+        assigned_edges: list[tuple[dstate.ControlFlowRegion, dstate.Edge]] = [
+            (cfg, edge)
+            for cfg in list(self.sdfg.all_control_flow_regions())
+            for edge in list(cfg.edges())
+            if edge.data.assignments and edge.src in fwd_blocks and edge.dst in fwd_blocks
+        ]
 
-        new_assignments = {}
-        # Get all the interstate edges in the forward sdfg
-        for edge in self.sdfg.all_interstate_edges():
-            if edge.data.assignments:
-                # There are assignments to be added to the start of the backward pass
-                new_assignments = {**new_assignments, **edge.data.assignments}
+        if not assigned_edges:
+            return
 
-                # We need to check if any data needs to be used in these assignment
-                # This is important in the case of a NSDFG where data will need to be forwarded
-                for rhs in edge.data.assignments.values():
-                    # If any of the sdfg arrays are in the rhs assignment
-                    assignment_arrays = [array for array in self.sdfg.arrays.keys() if array in rhs]
-                    if assignment_arrays and self.separate_sdfgs:
-                        # We need to forward this data to the backward pass
-                        for array in assignment_arrays:
-                            if array not in self.backward_input_arrays:
-                                self.backward_input_arrays[array] = self.sdfg.arrays[array]
-                                # Special case if this is a symbol that is doesn't have a descriptor yet
-                                if array not in self.backward_sdfg.arrays:
-                                    # We add it now
-                                    self.backward_sdfg.add_datadesc(array, copy.deepcopy(self.sdfg.arrays[array]))
+        # Record input symbols before mutating the forward SDFG so local symbols can be zero-initialized
+        # and tape shape bounds only accept symbols defined at SDFG entry.
+        original_free_symbols = set(self.sdfg.free_symbols)
+        allowed_bound_syms = original_free_symbols | set(self.sdfg.constants.keys())
 
-        if new_assignments:
-            # Add the new state to the backward pass
-            # First we get the start block of the backward pass
+        # Group edges by symbol to determine each symbol's dtype and tape capacity.
+        edges_by_sym: dict[str, list[tuple[dstate.ControlFlowRegion, dstate.Edge]]] = {}
+        for cfg, edge in assigned_edges:
+            for sym in edge.data.assignments:
+                edges_by_sym.setdefault(sym, []).append((cfg, edge))
+
+        taped_syms = sorted(edges_by_sym.keys())
+        existing_arrays = set(self.sdfg.arrays.keys()) | set(self.backward_sdfg.arrays.keys())
+        existing_symbols = set(self.sdfg.symbols.keys()) | set(self.backward_sdfg.symbols.keys())
+
+        sym_dtypes: dict[str, dtypes.typeclass] = {}
+        tape_names: dict[str, str] = {}
+        sp_names: dict[str, str] = {}
+        sp_arr_names: dict[str, str] = {}
+
+        for sym in taped_syms:
+            dtype = self._infer_interstate_symbol_dtype(sym, edges_by_sym[sym])
+            sym_dtypes[sym] = dtype
+            if sym not in self.sdfg.symbols:
+                self.sdfg.add_symbol(sym, dtype)
+            if self.separate_sdfgs and sym not in self.backward_sdfg.symbols:
+                self.backward_sdfg.add_symbol(sym, dtype)
+
+            capacity: int | sp.Expr = 1 if self.separate_sdfgs else 0
+            for cfg, _ in edges_by_sym[sym]:
+                capacity = capacity + self._compute_edge_execution_bound(cfg, allowed_bound_syms)
+            if isinstance(capacity, sp.Expr):
+                capacity = symbolic.simplify(capacity)
+                if capacity.is_number and capacity.is_integer:
+                    capacity = int(capacity)
+
+            tape_name = dace.utils.find_new_name(f"__ad_sym_tape_{sym}", existing_arrays)
+            existing_arrays.add(tape_name)
+            tape_names[sym] = tape_name
+
+            sp_name = dace.utils.find_new_name(f"__ad_sym_sp_{sym}", existing_symbols)
+            existing_symbols.add(sp_name)
+            sp_names[sym] = sp_name
+
+            self.sdfg.add_symbol(sp_name, dtypes.int64)
             if self.separate_sdfgs:
-                bwd_start_block = self.backward_sdfg.start_block
-            else:
-                fwd_start_state = self.sdfg.start_block
-                if isinstance(fwd_start_state, LoopRegion):
-                    bwd_start_block = self.reversed_loops_map[fwd_start_state]
-                elif isinstance(fwd_start_state, SDFGState):
-                    bwd_start_block = self.reversed_states_map[fwd_start_state]
-                else:
-                    raise AutoDiffException("Need to add an assignments state but can't find the start block")
-            # TODO would this work on a loop region?
+                self.backward_sdfg.add_symbol(sp_name, dtypes.int64)
+
+            self._add_tape_array(tape_name, [capacity], dtype)
+            if self.separate_sdfgs:
+                sp_arr_name = dace.utils.find_new_name(f"__ad_sym_sp_arr_{sym}", existing_arrays)
+                existing_arrays.add(sp_arr_name)
+                sp_arr_names[sym] = sp_arr_name
+                self._add_tape_array(sp_arr_name, [1], dtypes.int64)
+
+        # Split each forward edge assigning symbols with a push state, and its mirrored backward edge with a pop state.
+        for cfg, fwd_edge in assigned_edges:
+            bwd_edge = self._find_mirrored_backward_edge(fwd_edge)
+            bwd_cfg = bwd_edge.dst.parent_graph
+
+            fwd_src, fwd_dst = fwd_edge.src, fwd_edge.dst
+            fwd_cond = copy.deepcopy(fwd_edge.data.condition)
+            fwd_assignments = dict(fwd_edge.data.assignments)
+            syms_on_edge = sorted(fwd_assignments.keys())
+
+            # Forward: u --[cond]--> push_state (tape[sp] = sym) --[assignments, sp += 1]--> v
+            push_state = cfg.add_state(self.sdfg._find_new_name(f"_ad_push_{fwd_src.label}"))
+            for sym in syms_on_edge:
+                self._emit_sym_store(push_state, f"push_{sym}", sym, tape_names[sym], sp_names[sym])
+
+            push_out_assignments = {**fwd_assignments, **{sp_names[s]: f"{sp_names[s]} + 1" for s in syms_on_edge}}
+            cfg.remove_edge(fwd_edge)
+            cfg.add_edge(fwd_src, push_state, dace.InterstateEdge(condition=fwd_cond))
+            cfg.add_edge(push_state, fwd_dst, dace.InterstateEdge(assignments=push_out_assignments))
+
+            # Backward: v_rev --[bwd_cond, sp -= 1]--> pop_state --[sym = tape[sp]]--> u_rev
+            bwd_src, bwd_dst = bwd_edge.src, bwd_edge.dst
+            bwd_cond = copy.deepcopy(bwd_edge.data.condition)
+            pop_state = bwd_cfg.add_state(self.backward_sdfg._find_new_name(f"_ad_pop_{bwd_src.label}"))
+
+            dec_assignments = {sp_names[s]: f"{sp_names[s]} - 1" for s in syms_on_edge}
+            restore_assignments = {s: f"{tape_names[s]}[{sp_names[s]}]" for s in syms_on_edge}
+
+            bwd_cfg.remove_edge(bwd_edge)
+            bwd_cfg.add_edge(bwd_src, pop_state, dace.InterstateEdge(condition=bwd_cond, assignments=dec_assignments))
+            bwd_cfg.add_edge(pop_state, bwd_dst, dace.InterstateEdge(assignments=restore_assignments))
+
+        # Initialize stack pointers (and local non-input symbols) before the forward start block.
+        init_assignments: dict[str, str] = {}
+        for sym in taped_syms:
+            init_assignments[sp_names[sym]] = "0"
+            if sym not in original_free_symbols:
+                init_assignments[sym] = self._zero_literal_for_dtype(sym_dtypes[sym])
+
+        self.sdfg.add_state_before(
+            self.sdfg.start_block,
+            label=self.sdfg._find_new_name("_ad_sym_tape_init"),
+            is_start_block=True,
+            assignments=init_assignments,
+        )
+
+        # In separate-SDFG mode, pass final symbol values and stack pointers from forward to backward SDFG.
+        if self.separate_sdfgs:
+            sinks = list(self.sdfg.sink_nodes())
+            save_state = self.sdfg.add_state(self.sdfg._find_new_name("_ad_sym_tape_save"))
+            for sym in taped_syms:
+                self._emit_sym_store(save_state, f"save_{sym}", sym, tape_names[sym], sp_names[sym])
+                self._emit_sym_store(save_state, f"save_{sp_names[sym]}", sp_names[sym], sp_arr_names[sym], "0")
+
+            for sink in sinks:
+                self.sdfg.add_edge(sink, save_state, dace.InterstateEdge())
+
+            bwd_start = self.backward_sdfg.start_block
+            load_val_state = self.backward_sdfg.add_state_before(
+                bwd_start,
+                label=self.backward_sdfg._find_new_name("_ad_sym_tape_load_val"),
+                is_start_block=True,
+                assignments={sym: f"{tape_names[sym]}[{sp_names[sym]}]" for sym in taped_syms},
+            )
             self.backward_sdfg.add_state_before(
-                state=bwd_start_block, label="_bwd_interstate_assignments_state", assignments=new_assignments
+                load_val_state,
+                label=self.backward_sdfg._find_new_name("_ad_sym_tape_load_sp"),
+                is_start_block=True,
+                assignments={sp_names[sym]: f"{sp_arr_names[sym]}[0]" for sym in taped_syms},
             )
 
     def is_within_map(self, state: SDFGState, node: nodes.AccessNode) -> bool:
@@ -1205,7 +1453,7 @@ class BackwardPassGenerator:
         # Get the equivalent states in the backward pass
         if forward_state_src not in self.reversed_states_map and forward_state_src not in self.reversed_loops_map:
             raise AutoDiffException(f"Forward state source {forward_state_src} not found in reversed maps")
-        if forward_state_dst not in self.reversed_states_map and forward_state_src not in self.reversed_loops_map:
+        if forward_state_dst not in self.reversed_states_map and forward_state_dst not in self.reversed_loops_map:
             raise AutoDiffException(f"Forward state destination {forward_state_dst} not found in reversed maps")
 
         # Note that the src will become the destination
@@ -1419,7 +1667,7 @@ class BackwardPassGenerator:
         # Add the new access node to a dictionary in case it needs to be connected
         self.conditional_block_entry[map_entry] = replicated_bwd_target_an
 
-    def _conditional_tasklet(self, tasklet_node: nodes.Tasklet):
+    def _conditional_tasklet(self, tasklet_node: nodes.Tasklet) -> bool:
         """Check if this tasklet contains a conditional.
 
         This only happens in conditional array assignments and requires special treatment in reversing the graph.
@@ -1428,9 +1676,18 @@ class BackwardPassGenerator:
         if not isinstance(tasklet_node, nodes.Tasklet):
             raise AutoDiffException(f"Expected Tasklet node, got {type(tasklet_node)}")
 
-        # get the code string and check if there is an if
-        # TODO: How to more accurately check this?
-        return "if" in tasklet_node.code.as_string
+        if tasklet_node.code is None or tasklet_node.language != dtypes.Language.Python or not tasklet_node.code.code:
+            return False
+
+        code = tasklet_node.code.code
+        if isinstance(code, str):
+            stmts = ast.parse(code).body
+        elif isinstance(code, list):
+            stmts = code
+        else:
+            stmts = [code]
+
+        return any(isinstance(node, (ast.If, ast.IfExp)) for stmt in stmts for node in ast.walk(stmt))
 
     def _conditional_nested_sdfg(self, forward_state: SDFGState, node: nodes.NestedSDFG):
         """Check if this NestedSDFG contains a conditional.
@@ -1578,9 +1835,7 @@ class BackwardPassGenerator:
                 # Output names on the forward node
                 # (for which the gradient will be connected as an input on the reverse node)
                 given_gradients = [
-                    edge.src_conn
-                    for edge in subgraph.out_edges(node)
-                    if ad_utils.path_src_node_in_subgraph(edge, subgraph)
+                    edge.src_conn for edge in subgraph.out_edges(node) if ad_utils.memlet_in_subgraph(edge, subgraph)
                 ]
 
                 # Input names on the forward node that gradients should be generated for
@@ -1588,7 +1843,7 @@ class BackwardPassGenerator:
                 required_gradients = [
                     edge.dst_conn
                     for edge in subgraph.in_edges(node)
-                    if ad_utils.path_src_node_in_subgraph(edge, subgraph)
+                    if ad_utils.memlet_in_subgraph(edge, subgraph)
                     and self.sdfg.arrays[edge.data.data].dtype != dace.bool
                 ]
 
@@ -1732,7 +1987,7 @@ class BackwardPassGenerator:
                 self._add_gradient_data_descriptor(forward_node.data)
 
         for edge in subgraph.out_edges(forward_node):
-            if not ad_utils.path_src_node_in_subgraph(edge, subgraph) or edge.dst not in self.reverse_map:
+            if not ad_utils.memlet_in_subgraph(edge, subgraph) or edge.dst not in self.reverse_map:
                 if edge.dst in self.conditional_block_entry:
                     backward_node = self.reverse_map[edge.src]
                     if not isinstance(edge.dst, nodes.MapEntry):
@@ -1919,16 +2174,38 @@ class BackwardPassGenerator:
         :raises AutoDiffException: If required connectors don't exist on forward node.
         """
 
-        if set(required_inputs).difference(forward_node.in_connectors):
-            missing_connectors = set(required_inputs).difference(forward_node.in_connectors)
+        forwarded_outputs: set[str] = set()
+        if isinstance(forward_node, nodes.NestedSDFG):
+            for name in sorted(required_inputs.keys() & forward_node.out_connectors.keys()):
+                edge = dace_utils.out_edge_with_name(forward_node, state, name)
+                output = state.memlet_path(edge)[-1].dst
+                if not isinstance(output, nodes.AccessNode):
+                    raise AutoDiffException(f"Expected an access node for nested SDFG output '{name}', got {output}")
+                if isinstance(output.desc(state), dt.View):
+                    raise AutoDiffException(
+                        f"Cannot forward nested SDFG output '{name}' through a view '{output.data}'"
+                    )
+                if state.entry_node(output) is not None:
+                    raise AutoDiffException(
+                        f"Cannot forward nested SDFG output '{name}' from a scope-local access node"
+                    )
+                self.data_to_forward.append((state, backward_state, output, forward_node, edge))
+                forwarded_outputs.add(name)
+
+        missing_connectors = required_inputs.keys() - forward_node.in_connectors.keys() - forwarded_outputs
+        if missing_connectors:
             raise AutoDiffException(
-                f"Cannot connect connectors {missing_connectors} to {backward_node} "
+                f"Cannot connect connectors {sorted(missing_connectors)} to {backward_node} "
                 f"because they don't exist on the corresponding forward node {forward_node}"
             )
 
         # note we use forward state here: we might need to connect inputs that are not in the
         # forward pass
-        input_edges_to_connect = (edge for edge in state.in_edges(forward_node) if edge.dst_conn in required_inputs)
+        input_edges_to_connect = (
+            edge
+            for edge in state.in_edges(forward_node)
+            if edge.dst_conn in required_inputs and edge.dst_conn not in forwarded_outputs
+        )
 
         for edge in input_edges_to_connect:
             # Boolean to decide if the source of this edge needs to be replicated

@@ -1,4 +1,4 @@
-# Copyright 2019-2025 ETH Zurich and the DaCe authors. All rights reserved.
+# Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
 """
 Class for defining the reversal of pure SDFG nodes: AccessNode, Tasklet, MapEntry/Exit, NestedSDFG
 Each method should return a tuple (reversed_node, BackwardResult)
@@ -57,9 +57,9 @@ class DaceNodeBackwardImplementations:
         inputs = {backward_result.given_grad_names[name] for name in sorted(given_gradients)}
         # loop through the arrays that we need from the forward pass
         for name, desc in sorted(backward_input_arrays.items()):
-            # if the name is not already passed to the reverse SDFG node ...
-            if name not in required_gradients and name not in node.in_connectors:
-                # ... this array needs to be forwarded out of the forward SDFG (i.e. it is an intermediate value)
+            # Existing inputs and outputs can be read through the parent SDFG.
+            if name not in node.in_connectors and name not in node.out_connectors:
+                # Expose an internal intermediate to the backward pass.
                 # 1) add it to the current SDFG, and to self.bwd_engine.backward_input_arrays
                 # 2) add an out connector to the forward nested SDFG, add a write node to the current state, and an edge
                 #    from the output to there
@@ -101,9 +101,7 @@ class DaceNodeBackwardImplementations:
                         memlet=self.bwd_engine.backward_sdfg.make_array_memlet(new_name),
                     )
                 )
-                inputs.add(name)
-            else:
-                inputs.add(name)
+            inputs.add(name)
 
         outputs = {backward_result.required_grad_names[name] for name in required_gradients}
 
@@ -181,21 +179,8 @@ class DaceNodeBackwardImplementations:
         required_gradients: list[str],
     ) -> tuple[nodes.Node, BackwardResult]:
 
-        required_grad_names = {n: ad_utils.invert_map_connector(n) for n in required_gradients}
-        given_grad_names = {n: ad_utils.invert_map_connector(n) for n in given_gradients}
-        result = BackwardResult(required_grad_names=required_grad_names, given_grad_names=given_grad_names)
         rev = nodes.MapExit(self.bwd_engine.reverse_map[node.map])
-
-        for _, conn in sorted(given_grad_names.items()):
-            added = rev.add_in_connector(conn)
-            assert added
-
-        for _, conn in sorted(required_grad_names.items()):
-            added = rev.add_out_connector(conn)
-            assert added
-
-        backward_state.add_node(rev)
-        return rev, result
+        return self._add_reverse_map_node(backward_state, rev, given_gradients, required_gradients)
 
     def _reverse_MapExit(
         self,
@@ -206,30 +191,29 @@ class DaceNodeBackwardImplementations:
         required_gradients: list[str],
     ):
         self.bwd_engine.reverse_map[node.map] = copy.deepcopy(node.map)
-
         rev = nodes.MapEntry(self.bwd_engine.reverse_map[node.map])
-        for conn in sorted(node.in_connectors):
+        return self._add_reverse_map_node(backward_state, rev, given_gradients, required_gradients)
+
+    @staticmethod
+    def _add_reverse_map_node(
+        backward_state: SDFGState,
+        rev: nodes.MapEntry | nodes.MapExit,
+        given_gradients: list[str],
+        required_gradients: list[str],
+    ) -> tuple[nodes.Node, BackwardResult]:
+        """Both ends of the reversed map carry only connectors on differentiated paths."""
+        result = BackwardResult(
+            required_grad_names={n: ad_utils.invert_map_connector(n) for n in required_gradients},
+            given_grad_names={n: ad_utils.invert_map_connector(n) for n in given_gradients},
+        )
+        for conn in sorted(result.given_grad_names.values()):
             added = rev.add_in_connector(conn)
             assert added
-
-        for conn in sorted(node.out_connectors):
+        for conn in sorted(result.required_grad_names.values()):
             added = rev.add_out_connector(conn)
             assert added
-
         backward_state.add_node(rev)
-        # fmt: off
-        return (
-            rev,
-            BackwardResult(required_grad_names={
-                n: ad_utils.invert_map_connector(n)
-                for n in required_gradients
-            },
-                given_grad_names={
-                    n: ad_utils.invert_map_connector(n)
-                    for n in given_gradients
-                }),
-        )
-        # fmt: on
+        return rev, result
 
     def _reverse_Tasklet(
         self,
@@ -366,7 +350,14 @@ class DaceNodeBackwardImplementations:
             Required gradient: dx (∂L/∂x)
             Generated code: ``dx_gradient = dy_gradient * (2*x + 2)``
         """
-        output_exprs, indexed_objects_map = ad_utils.code_to_exprs(code_str, tasklet, sdfg.symbols)
+        connector_dtypes = {
+            edge.dst_conn: sdfg.arrays[edge.data.data].dtype
+            for edge in forward_state.in_edges(tasklet)
+            if edge.dst_conn and edge.data.data and edge.data.data in sdfg.arrays
+        }
+        output_exprs, indexed_objects_map = ad_utils.code_to_exprs(
+            code_str, tasklet, sdfg.symbols, connector_dtypes=connector_dtypes
+        )
 
         # for each output that an input is used in, there will be an entry for the expression of the
         # grad in this list in the final code snippet. When we generate the final code for the
@@ -432,14 +423,14 @@ class DaceNodeBackwardImplementations:
                 # symbolically differentiate the output w.r.t inp
                 diff_expr = output_expr.diff(inp_expr)
 
+                if diff_expr.atoms(sp.Derivative):
+                    # the final result contains a call to sp.Derivative
+                    raise AutoDiffException(f"Unable to symbolically differentiate expression: {diff_expr}")
+
                 # do common subexpression elimination
                 sub_expressions, diff_expr = sp.cse(diff_expr, symbols=symbol_generator)
 
                 diff_expr = diff_expr[0]
-
-                if diff_expr.atoms(sp.Derivative):
-                    # the final result contains a call to sp.Derivative
-                    raise AutoDiffException(f"Unable to symbolically differentiate expression: {diff_expr.expr}")
 
                 if output_conn not in result.given_grad_names:
                     # pick a name for the input gradient
