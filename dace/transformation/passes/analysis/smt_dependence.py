@@ -1060,13 +1060,13 @@ def find_conflict_witness(
     for name in sorted((declared_arrays or {}).keys() & reads.keys() - tables.keys() - set(computed)):
         if name in arr_cache and arr_cache[name].range() == required(z3).IntSort():
             conflict += declared_element_terms(declared_arrays[name], arr_cache[name], reads[name], sym_cache)
-    for fact in facts.array_facts(set(computed) & reads.keys()) if facts is not None else ():
+    for array, fact in facts.array_facts(set(computed) & reads.keys()) if facts is not None else ():
         bounds = element_range(fact, sym_cache)
-        if bounds is None or fact.array not in reads:
+        if bounds is None or array not in reads:
             continue
         everywhere = required(z3).Int("__element")
-        for x in (*reads[fact.array], everywhere):
-            element = required(z3).Select(arr_cache[fact.array], x)
+        for x in (*reads[array], everywhere):
+            element = required(z3).Select(arr_cache[array], x)
             held_range = [
                 c
                 for c in (bounds[0] is None or bounds[0] <= element, bounds[1] is None or element <= bounds[1])
