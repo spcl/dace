@@ -340,13 +340,21 @@ class FuseScopes(ppl.Pass):
             {("out", e.dst, e.src_conn, e.dst_conn): e.data for e in state.out_edges(state.exit_node(split))}
         )
         original, collapse, block = list(split.map.params), split.map.collapse, split.map.gpu_block_size
+        original_tiles = list(split.map.range.tile_sizes)
         # A replicated axis is new to the producer: it iterates the consumer's range.
         if not split_consumer:
+            ranges, tiles = list(split.map.range.ranges), list(split.map.range.tile_sizes)
+            replicated = False
             for crange, axis in zip(consumer.map.range.ranges, axes, strict=False):
                 if axis not in original:
-                    split.map.range.tile_sizes = [*split.map.range.tile_sizes, 1]
+                    tiles = [*tiles, 1]
+                    ranges = [*ranges, crange]
                     split.map.params = [*split.map.params, axis]
-                    split.map.range = subsets.Range([*split.map.range.ranges, crange])
+                    replicated = True
+            if replicated:
+                # ``Range.__init__`` resets tile_sizes to [1]*len(ranges); re-apply the saved ones (with 1 per new axis).
+                split.map.range = subsets.Range(ranges)
+                split.map.range.tile_sizes = tiles
         # A thread block sized for all of the split map's axes fits none of the maps it splits into.
         reorder_map_params(split, axes + [p for p in original if p not in axes])
         expansion = MapExpansion()
@@ -393,4 +401,5 @@ class FuseScopes(ppl.Pass):
         reorder_map_params(merged, original)
         merged.map.collapse = collapse
         merged.map.gpu_block_size = block
+        merged.map.range.tile_sizes = original_tiles
         return False
