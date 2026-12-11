@@ -157,27 +157,6 @@ def test_cross_antidependence_s1213():
     _canon_vs_raw(_cross_antidep, ins, N=n)
 
 
-K = dace.symbol("K")
-
-
-@dace.program
-def _sym_forward_antidep(A: dace.float64[N], B: dace.float64[N], D: dace.float64[N]):
-    for i in range(N - K):
-        A[i] = B[i] + 1.0
-        D[i] = A[i] + A[i + K]  # A[i+K] is the ORIGINAL value; K a positive symbol
-
-
-def test_symbolic_forward_offset_antidependence():
-    """Same shape as s1244 but the read-ahead offset is the runtime symbol ``K``
-    (``a[i + K]``). Under the nonnegative-symbol assumption this is a forward-read
-    anti-dependence: DistributeLoops snapshots ``A`` (guarding ``K >= 0``) and the
-    value must be preserved for the concrete positive ``K``."""
-    n, k = 50, 3
-    ins = {"A": _rand(n, seed=21), "B": _rand(n, seed=22), "D": np.zeros(n)}
-    cand = _canon_vs_raw(_sym_forward_antidep, ins, N=n, K=k)
-    assert _nmaps(cand) >= 1, "the symbolic-offset anti-dependence should still parallelize a cone"
-
-
 @dace.program
 def _recurrence_then_read_original(A: dace.float64[N], Bout: dace.float64[N]):
     for i in range(1, N - 1):

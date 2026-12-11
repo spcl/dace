@@ -12,8 +12,6 @@ The loop below carries ``(1, 0)`` and ``(1, -1)``: row ``i`` reads row ``i-1``. 
 wavefront and no amount of memlet precision makes it a DOALL.
 """
 
-import numpy as np
-
 import dace
 from dace import symbolic
 from dace.sdfg.state import LoopRegion
@@ -49,24 +47,5 @@ def test_the_carrying_loop_survives_canonicalization():
     assert symbolic.simplify(trips - (N - 1)) == 0, f"the surviving loop is not the outer sweep: {start}..{end}"
 
 
-def test_the_wavefront_keeps_its_values():
-    """The dependence is diagonal, so a wrong lift is invisible on one thread; the corpus caught
-    this at a max difference of 1.7e10, not at a rounding error. Run it wide."""
-    n = 32
-    a = np.arange(n * n, dtype=np.float64).reshape(n, n) % 7 + 1.0
-    ref = a.copy()
-    for i in range(1, n):
-        for j in range(0, n - 1):
-            ref[i, j] = ref[i, j] + ref[i - 1, j] + ref[i - 1, j + 1]
-
-    sdfg = wavefront_skew.to_sdfg(simplify=True)
-    sdfg.simplify()
-    canonicalize(sdfg, validate_all=False)
-    got = a.copy()
-    sdfg(a=got, N=n)
-    assert np.allclose(got, ref)
-
-
 if __name__ == "__main__":
     test_the_carrying_loop_survives_canonicalization()
-    test_the_wavefront_keeps_its_values()

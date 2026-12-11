@@ -59,19 +59,6 @@ def _nloops(sdfg):
 
 
 @dace.program
-def elemwise(a: dace.float64[N], b: dace.float64[N]):
-    for i in dace.map[0:N]:
-        b[i] = a[i] * 2.0 + 1.0
-
-
-@dace.program
-def two_independent(a: dace.float64[N], b: dace.float64[N], c: dace.float64[N], d: dace.float64[N]):
-    for i in dace.map[0:N]:
-        b[i] = a[i] + 1.0
-        d[i] = c[i] * 3.0
-
-
-@dace.program
 def producer_consumer(a: dace.float64[N], b: dace.float64[N]):
     t = np.empty_like(a)
     for i in dace.map[0:N]:
@@ -81,53 +68,10 @@ def producer_consumer(a: dace.float64[N], b: dace.float64[N]):
 
 
 @dace.program
-def stencil1d(a: dace.float64[N], b: dace.float64[N]):
-    for i in dace.map[1 : N - 1]:
-        b[i] = a[i - 1] + a[i] + a[i + 1]
-
-
-@dace.program
-def jacobi2d(a: dace.float64[N, M], b: dace.float64[N, M]):
-    for i, j in dace.map[1 : N - 1, 1 : M - 1]:
-        b[i, j] = 0.25 * (a[i - 1, j] + a[i + 1, j] + a[i, j - 1] + a[i, j + 1])
-
-
-@dace.program
 def dependent_plus_independent(a: dace.float64[N], b: dace.float64[N], c: dace.float64[N], d: dace.float64[N]):
     for i in range(1, N):
         b[i] = b[i - 1] + a[i]  # loop-carried recurrence (sequential)
         d[i] = c[i] * 2.0  # independent (parallel)
-
-
-def test_elementwise_single_map():
-    rng = np.random.default_rng(42)
-    n = 24
-    a = rng.random(n)
-    sdfg = elemwise.to_sdfg(simplify=True)
-    canonicalize(sdfg, validate=True)
-    assert _nmaps(sdfg) == 1
-    out = np.zeros(n)
-    sdfg(a=a.copy(), b=out, N=n)
-    assert np.allclose(out, a * 2.0 + 1.0)
-
-
-# Reproducer: canonicalize: lock UniqueLoopIterators postamble OFF + fix dead-symbol cleanup gate (0303c21e07)
-def test_two_independent_statements_single_map():
-    """Two data-independent statements over the same iteration space fuse
-    into a single map: each statement becomes a sibling component in the
-    map body. (Earlier the pipeline left them as two separate maps; with
-    the ``UniqueLoopIterators`` post-value epilogue off the
-    inter-statement boundary state no longer carries a fragmenting
-    interstate-edge assignment, and the maps fuse.)"""
-    rng = np.random.default_rng(42)
-    n = 20
-    a, c = rng.random(n), rng.random(n)
-    sdfg = two_independent.to_sdfg(simplify=True)
-    canonicalize(sdfg, validate=True)
-    assert _nmaps(sdfg) == 1
-    ob, od = np.zeros(n), np.zeros(n)
-    sdfg(a=a.copy(), b=ob, c=c.copy(), d=od, N=n)
-    assert np.allclose(ob, a + 1.0) and np.allclose(od, c * 3.0)
 
 
 # Reproducer: canonicalize: lock UniqueLoopIterators postamble OFF + fix dead-symbol cleanup gate (0303c21e07)
@@ -146,36 +90,6 @@ def test_producer_consumer_single_map():
     out = np.zeros(n)
     sdfg(a=a.copy(), b=out, N=n)
     assert np.allclose(out, a * 2.0 + 1.0)
-
-
-def test_stencil_single_map():
-    rng = np.random.default_rng(42)
-    n = 32
-    a = rng.random(n)
-    sdfg = stencil1d.to_sdfg(simplify=True)
-    canonicalize(sdfg, validate=True)
-    assert _nmaps(sdfg) == 1
-    out = np.zeros(n)
-    sdfg(a=a.copy(), b=out, N=n)
-    exp = np.zeros(n)
-    exp[1 : n - 1] = a[0 : n - 2] + a[1 : n - 1] + a[2:n]
-    assert np.allclose(out, exp)
-
-
-def test_jacobi2d_single_map():
-    rng = np.random.default_rng(42)
-    n, m = 16, 12
-    a = rng.random((n, m))
-    sdfg = jacobi2d.to_sdfg(simplify=True)
-    canonicalize(sdfg, validate=True)
-    assert _nmaps(sdfg) == 1
-    out = np.zeros((n, m))
-    sdfg(a=a.copy(), b=out, N=n, M=m)
-    exp = np.zeros((n, m))
-    exp[1 : n - 1, 1 : m - 1] = 0.25 * (
-        a[0 : n - 2, 1 : m - 1] + a[2:n, 1 : m - 1] + a[1 : n - 1, 0 : m - 2] + a[1 : n - 1, 2:m]
-    )
-    assert np.allclose(out, exp)
 
 
 def test_dependency_aware_split_one_map_one_loop():

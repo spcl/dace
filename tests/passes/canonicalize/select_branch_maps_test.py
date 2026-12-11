@@ -46,16 +46,6 @@ def expected(a, b, m):
 
 
 @dace.program
-def lone_branches(a: dace.float64[N], out: dace.float64[N]):
-    if M == 5:
-        for i in dace.map[0:N]:
-            out[i] = a[i] + 1.0
-    else:
-        for i in dace.map[0:N]:
-            out[i] = a[i] - 1.0
-
-
-@dace.program
 def divisor_guarded_by_the_branch(a: dace.int64[N], b: dace.int64[N], out: dace.int64[N]):
     bl = a - b
     br = a + b
@@ -84,14 +74,6 @@ def test_a_branch_the_guard_protects_stays_a_branch():
         sdfg = program.to_sdfg(simplify=True)
         # Row 5 must not merge: other rows may still sink the guard into the maps.
         assert NormalizeGuards().if_convert(sdfg) == 0
-
-
-# Reproducer: Fix the canon-perf regressions extended CI caught (06303cc353)
-def test_branch_maps_without_a_fusion_partner_stay_apart():
-    """Merged, each element would compute both arms with nothing to fuse with: the branch stays."""
-    sdfg = lone_branches.to_sdfg(simplify=True)
-    assert NormalizeGuards().apply_pass(sdfg, {}) is None
-    assert any(isinstance(b, ConditionalBlock) for b in sdfg.all_control_flow_blocks())
 
 
 def test_the_two_branch_maps_become_one_selecting_map():
@@ -261,7 +243,6 @@ def test_a_row_branch_of_two_maps_becomes_one_two_dimensional_map(target: str):
 
 if __name__ == "__main__":
     test_a_branch_the_guard_protects_stays_a_branch()
-    test_branch_maps_without_a_fusion_partner_stay_apart()
     test_the_two_branch_maps_become_one_selecting_map()
     test_a_branch_copying_beside_its_map_stays_a_branch()
     test_canonicalization_fuses_the_select_with_its_producers()

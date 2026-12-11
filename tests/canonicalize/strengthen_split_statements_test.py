@@ -66,6 +66,8 @@ def test_split_symbolic_forward_offset_valid_k_is_bit_exact_and_parallel():
     Ac, Bc, Dc = A0.copy(), B0.copy(), np.zeros(n)
     cand.compile()(A=Ac, B=Bc, D=Dc, N=n, K=k)
     assert np.allclose(Dr, Dc, equal_nan=True), "K=3 snapshot must be value-preserving"
+    assert np.allclose(Ar, Ac, equal_nan=True), "K=3 snapshot must preserve A"
+    assert np.allclose(Br, Bc, equal_nan=True), "K=3 snapshot must preserve B"
 
 
 def split_sym_forward_verdict(A0, B0, Dr, n, k) -> None:

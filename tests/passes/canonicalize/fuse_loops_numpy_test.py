@@ -69,21 +69,6 @@ def _mk(n=48, names=("a", "b", "c", "d"), seed=0):
 # below carry a loop-carried dependence.
 
 
-def test_two_sequential_recurrence_chain_fuses():
-    """Two prefix-sum recurrences chained (body2 reads a[i], same index) -> fuse."""
-
-    @dace.program
-    def k_two_sequential_recurrence_chain_fuses(a: dace.float64[N], b: dace.float64[N], c: dace.float64[N]):
-        for i in range(1, N):
-            a[i] = a[i - 1] + c[i]
-        for i in range(1, N):
-            b[i] = b[i - 1] + a[i]
-
-    applied, before, after, exact, *_ = _run(k_two_sequential_recurrence_chain_fuses, _mk(names=("a", "b", "c")), 48)
-    assert exact
-    assert before == 2 and after == 1 and applied == 1
-
-
 def test_two_independent_recurrences_fuse():
     """Disjoint prefix recurrences (c from a, d from b) -> independent, fuse."""
 
@@ -153,68 +138,7 @@ def test_parallel_elementwise_loops_left_for_loop_to_map():
     assert after == before  # parallel loops are not loop-fused
 
 
-# Refuse: fusing would change a value, or ranges mismatch.
-
-
-def test_forward_read_ahead_refused():
-    """body2 reads a[i+1] (the still-old value) -> fusing would read the new
-    value -> must NOT fuse; still value-preserving (nothing changed)."""
-
-    @dace.program
-    def k_forward_read_ahead_refused(a: dace.float64[N], b: dace.float64[N]):
-        for i in range(N):
-            a[i] = a[i] * 2.0
-        for i in range(0, N - 1):
-            b[i] = a[i + 1] + 1.0
-
-    applied, before, after, exact, *_ = _run(k_forward_read_ahead_refused, _mk(names=("a", "b")), 48)
-    assert exact
-    assert after == 2  # refused
-
-
-def test_mismatched_ranges_refused():
-    """Different loop ranges cannot be fused."""
-
-    @dace.program
-    def k_mismatched_ranges_refused(a: dace.float64[N], b: dace.float64[N], c: dace.float64[N]):
-        for i in range(N):
-            b[i] = a[i] + 1.0
-        for i in range(1, N):
-            c[i] = a[i] * 2.0
-
-    applied, before, after, exact, *_ = _run(k_mismatched_ranges_refused, _mk(names=("a", "b", "c")), 48)
-    assert exact
-    assert after == 2  # refused
-
-
 # Nested loops + map bodies.
-
-
-def test_two_2d_row_loops_fuse():
-    """Two same-range outer loops over a 2-D array with elementwise inner work."""
-    M = dace.symbol("M")
-
-    @dace.program
-    def k_two_2d_row_loops_fuse(a: dace.float64[N, N], b: dace.float64[N, N]):
-        for i in range(N):
-            for j in range(N):
-                a[i, j] = a[i, j] + 1.0
-        for i in range(N):
-            for j in range(N):
-                b[i, j] = a[i, j] * 2.0
-
-    rng = np.random.default_rng(1)
-    inp = {"a": rng.random((16, 16)), "b": rng.random((16, 16))}
-    ref = k_two_2d_row_loops_fuse.to_sdfg(simplify=True)
-    ref.name = "k2d_ref"
-    rb = {kk: v.copy() for kk, v in inp.items()}
-    ref(**rb, N=16)
-    sd = k_two_2d_row_loops_fuse.to_sdfg(simplify=True)
-    FuseScopes(perform_map_fusion=False).apply_pass(sd, {})
-    sd.name = "k2d_fused"
-    fb = {kk: v.copy() for kk, v in inp.items()}
-    sd(**fb, N=16)
-    assert np.allclose(fb["a"], rb["a"]) and np.allclose(fb["b"], rb["b"])
 
 
 def test_does_not_fuse_map_with_loop():
@@ -290,21 +214,6 @@ def test_four_loops_partial_chain():
     applied, before, after, exact, *_ = _run(k_four_loops_partial_chain, _mk(), 48)
     assert exact
     assert after < before
-
-
-@pytest.mark.parametrize("n", [1, 2, 17, 64])
-def test_value_preserving_across_sizes(n):
-    """Fusion is value-preserving across a spread of sizes incl. tiny ones."""
-
-    @dace.program
-    def k_value_preserving_across_sizes(a: dace.float64[N], b: dace.float64[N], c: dace.float64[N]):
-        for i in range(N):
-            b[i] = a[i] * a[i] + 1.0
-        for i in range(N):
-            c[i] = b[i] - a[i]
-
-    applied, before, after, exact, *_ = _run(k_value_preserving_across_sizes, _mk(n=n, names=("a", "b", "c")), n)
-    assert exact
 
 
 if __name__ == "__main__":

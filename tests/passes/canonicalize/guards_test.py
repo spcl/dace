@@ -251,6 +251,7 @@ def test_branches_without_partner_stay_apart() -> None:
     assert len(facts) == 1
     assert facts[0].arms == (ArmKind.MAPS_ONLY, ArmKind.MAPS_ONLY)
     assert NormalizeGuards().apply_pass(sdfg, {}) is None
+    assert len(all_guards(sdfg)) == 1
 
 
 def test_clip_chain_has_one_element_arms() -> None:

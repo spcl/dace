@@ -38,18 +38,6 @@ def test_an_if_else_if_chain_storing_one_element_is_one_select():
 
 
 @dace.program
-def guarded_store(z: dace.float64[NC], g: dace.bool_[NC]):
-    for c in range(NC):
-        if g[c]:
-            z[c] = 1.0
-
-
-def test_a_lone_guarded_store_is_left_to_the_masked_lifts():
-    sdfg = guarded_store.to_sdfg(simplify=True)
-    assert NormalizeGuards().apply_pass(sdfg, {}) is None
-
-
-@dace.program
 def abs_and_square(a: dace.float64[NC], out: dace.float64[NC], sq: dace.float64[NC]):
     for i in dace.map[0:NC]:
         if a[i] > 0:
@@ -232,7 +220,6 @@ def test_an_arm_copying_a_scalar_through_a_destination_memlet_is_a_select():
 
 if __name__ == "__main__":
     test_an_if_else_if_chain_storing_one_element_is_one_select()
-    test_a_lone_guarded_store_is_left_to_the_masked_lifts()
     test_an_if_else_whose_arm_copies_the_element_is_a_select_after_canonicalize()
     test_an_if_else_on_the_map_index_reading_in_range_is_a_select()
     test_an_if_else_whose_guard_keeps_a_read_in_range_stays_a_branch()

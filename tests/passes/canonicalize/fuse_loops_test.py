@@ -80,21 +80,6 @@ def test_refuse_read_behind_anti_dependence():
     assert exact
 
 
-def test_doall_pair_not_fused():
-    """Two independently-parallel loops are left to LoopToMap, not fused."""
-
-    @dace.program
-    def doall_pair(a: dace.float64[N], b: dace.float64[N], c: dace.float64[N], d: dace.float64[N]):
-        for i in range(N):
-            b[i] = a[i] * c[i]
-        for i in range(N):
-            d[i] = a[i] + c[i]
-
-    applied, before, after, exact = _fuse_and_check(doall_pair, arrays=("b", "d"))
-    assert applied is None
-    assert after == before == 2
-
-
 def test_fused_loop_blocks_uniquely_named():
     """The moved body state must be re-named unique in the fused loop, else a later
     fission/clone trips 'multiple blocks with the same name' (the s233 interaction)."""
@@ -106,12 +91,28 @@ def test_fused_loop_blocks_uniquely_named():
         for i in range(1, N):
             b[i] = b[i - 1] + a[i]
 
+    rng = np.random.default_rng(0)
+    n = 64
+    inputs = {name: rng.random(n) for name in ("a", "b", "c")}
+    ref = dace.SDFG.from_json(fuse_ok.to_sdfg(simplify=True).to_json())
+    ref.name = fuse_ok.name + "_ref"
+    ref_bufs = {k: v.copy() for k, v in inputs.items()}
+    ref(**ref_bufs, N=n)
+
     sd = fuse_ok.to_sdfg(simplify=True)
+    before = _nloops(sd)
     assert FuseScopes(perform_map_fusion=False).apply_pass(sd, {}) == 1
+    after = _nloops(sd)
+    assert before == 2 and after == 1
     for loop in [c for c in sd.all_control_flow_regions(recursive=True) if isinstance(c, LoopRegion)]:
         labels = [b.label for b in loop.nodes()]
         assert len(labels) == len(set(labels)), f"duplicate block names in fused loop: {labels}"
     sd.validate()
+
+    sd.name = fuse_ok.name + "_fused"
+    fus_bufs = {k: v.copy() for k, v in inputs.items()}
+    sd(**fus_bufs, N=n)
+    assert all(np.allclose(fus_bufs[name], ref_bufs[name]) for name in ("a", "b"))
 
 
 def test_refuse_different_iteration_space():
@@ -130,10 +131,8 @@ def test_refuse_different_iteration_space():
 
 
 if __name__ == "__main__":
-    test_fuse_two_sequential_recurrences()
     test_refuse_forward_flow_dependence()
     test_refuse_read_behind_anti_dependence()
-    test_doall_pair_not_fused()
     test_fused_loop_blocks_uniquely_named()
     test_refuse_different_iteration_space()
     print("loop_fusion tests ok")
