@@ -896,10 +896,11 @@ def declared_bound(bound: Any, sym_cache: dict[str, Any]) -> Any | None:
     return term if term is not None and required(z3).is_int(term) else None
 
 
-def declared_element_terms(facts: Any, array: Any, xs: list[Any], sym_cache: dict[str, Any]) -> list[Any]:
+def declared_element_terms(facts: Any, array: Any, xs: list[Any], sym_cache: dict[str, Any]) -> list[Any] | None:
     """What the declared ``facts`` of a one-dimensional input ``array`` say of its elements at the indices ``xs`` the
-    witness reads: a witness may choose only contents the program declares possible. A fact whose bounds do not
-    encode is left out, which only admits more witnesses."""
+    witness reads: a witness may choose only contents the program declares possible. ``None`` when a fact's kind is
+    not stated here: admitting a model that may break it would name a counterexample no admissible input realizes,
+    so the caller refuses the query instead."""
     z = required(z3)
     terms: list[Any] = []
     pairs = [(a, b) for k, a in enumerate(xs) for b in xs[k + 1 :]]
@@ -927,12 +928,16 @@ def declared_element_terms(facts: Any, array: Any, xs: list[Any], sym_cache: dic
                 terms.append(z.Or(a == b, left != right, *spared))
         elif fact.kind is symbolic.PremiseKind.NONDECREASING:
             low, high = declared_bound(fact.lo, sym_cache), declared_bound(fact.hi, sym_cache)
-            if low is None or high is None:
-                continue
             for a, b in pairs:
                 for first, second in ((a, b), (b, a)):
-                    ordered = z.And(low <= first, first <= second, second <= high)
-                    terms.append(z.Implies(ordered, z.Select(array, first) <= z.Select(array, second)))
+                    inside = [
+                        c for c in (low is None or low <= first, high is None or second <= high) if c is not True
+                    ]
+                    terms.append(
+                        z.Implies(z.And(first <= second, *inside), z.Select(array, first) <= z.Select(array, second))
+                    )
+        else:
+            return None
     return terms
 
 
@@ -983,7 +988,8 @@ def find_conflict_witness(
     so the conflict must hold for every content the ``facts`` (:class:`SolverFacts`: the ranges of those arrays and of
     the parameters) allow, else a :class:`NeedsComputed` names the values the one found rests on.
     ``declared_arrays`` are the facts the program declares of the guard arrays the witness chooses (a nondecreasing
-    or injective input): the elements it chooses must satisfy them (:func:`declared_element_terms`).
+    or injective input): the elements it chooses must satisfy them (:func:`declared_element_terms`), and a fact of a
+    kind that encoding cannot state over the read elements refuses the query.
     """
     exprs = [sp.sympify(e) for e in first + second]
     exprs += [sp.sympify(b) for _, start, end, _ in outer + first_iters + second_iters for b in (start, end)]
@@ -1056,10 +1062,20 @@ def find_conflict_witness(
                 x < len(tables[name]),
                 required(z3).Select(arr_cache[name], x) == required(z3).Select(table, x),
             ]
-    # Chosen guard inputs hold only contents the program declares possible
+    # Chosen guard inputs hold only contents the program declares possible; a declared fact the encoding cannot
+    # state over the read elements (an unhandled kind, or a multi-dimensional input whose flattened read indices do
+    # not name its elements) refuses the query rather than naming a model that may break it.
+    # shortcut: multi-dimensional range facts refuse instead of encoding over the full element terms, until a
+    # kernel needs a witness through one.
     for name in sorted((declared_arrays or {}).keys() & reads.keys() - tables.keys() - set(computed)):
-        if name in arr_cache and arr_cache[name].range() == required(z3).IntSort():
-            conflict += declared_element_terms(declared_arrays[name], arr_cache[name], reads[name], sym_cache)
+        if not declared_arrays[name]:
+            continue
+        if name not in arr_cache or arr_cache[name].range() != required(z3).IntSort():
+            return None
+        terms = declared_element_terms(declared_arrays[name], arr_cache[name], reads[name], sym_cache)
+        if terms is None:
+            return None
+        conflict += terms
     for fact in facts.array_facts(set(computed) & reads.keys()) if facts is not None else ():
         bounds = element_range(fact, sym_cache)
         if bounds is None or fact.array not in reads:
