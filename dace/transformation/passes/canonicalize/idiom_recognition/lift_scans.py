@@ -74,6 +74,32 @@ from dace.transformation.passes.scalar_fission import (
 from dace.sdfg.propagation import propagate_memlets_sdfg
 from dace.sdfg.sdfg import InterstateEdge
 from dace.sdfg.utils import data_out_edges
+from collections.abc import Sequence
+from dace.libraries.standard.nodes.scan import (
+    COEF2_CONNECTOR_NAME,
+    COEF_CONNECTOR_NAME,
+    DEN_CONNECTOR_NAME,
+    INIT_CONNECTOR_NAME,
+    INPUT_CONNECTOR_NAME,
+    OUTPUT_CONNECTOR_NAME,
+    Scan,
+    ScanOp,
+    in_connector,
+    init_connector,
+    out_connector,
+)
+from dace.sdfg.narrowing import as_basic, as_expr, as_loop
+from dace.sdfg.state import block_writes
+from dace.transformation.passes.analysis.recurrence import (
+    Leaf,
+    carry_distance_kind,
+    classify_subset,
+    fold_identity,
+    scan_update,
+    split_recurrence,
+    value_walk,
+)
+#: Prefix for the per-iteration transient buffers the rewrite allocates.
 #: Prefixes of the transients and symbols the lift introduces.
 INCREMENT_PREFIX = "counter_increment_"
 RANK_PREFIX = "counter_rank_"
@@ -99,6 +125,7 @@ NARROW_COUNT_DTYPE = dtypes.int32
 NARROW_COUNT_LIMIT = 2**31 - 1
 
 _DELTA_BUF_PREFIX = "_scan_in_"
+_COEF_BUF_PREFIX = "_scan_coef_"
 _SCAN_BUF_PREFIX = "_scan_out_"
 _SEED_SCALAR_PREFIX = "_scan_seed_"
 
