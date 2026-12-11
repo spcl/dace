@@ -16,13 +16,13 @@ import dace
 from dace import SDFGState
 from dace.libraries.standard.nodes import Reduce
 from dace.sdfg.state import LoopRegion
+from dace.transformation.passes.analysis.map_scope import map_body_nodes
 from dace.transformation.passes.vectorization.utils.map_predicates import (
     is_vectorizable_map,
     map_body_has_foreign_language_tasklet,
     map_body_has_inner_loop,
     map_body_has_library_node,
     map_body_has_mixed_conditional_tasklet,
-    map_body_nodes,
     map_body_per_lane_subsets,
 )
 

@@ -42,10 +42,6 @@ class LaneIdScheme:
     _CHUNK_TAIL_RE: re.Pattern[str] = re.compile(r"_lane(\d+)id_(\d+)$")
     # Legacy 1D form, full name.
     _LEGACY_RE: re.Pattern[str] = re.compile(r"^(.*)_laneid_(\d+)$")
-    # Substring scanner: matches a lane chunk anywhere in a string (canonical or legacy form). Used
-    # by audit passes scanning memlet subset strings / interstate expressions for accidentally
-    # fanned-out lanes without parsing the whole symbol.
-    LANE_INFIX_RE: re.Pattern[str] = re.compile(r"_lane(?:\d+id|id)_\d+")
 
     @staticmethod
     def make(base: str, lane: int) -> str:
@@ -131,16 +127,6 @@ class LaneIdScheme:
             return None
         peeled.reverse()
         return remaining, tuple(peeled)
-
-    @staticmethod
-    def is_laneid(name: str) -> bool:
-        """Whether ``name`` carries any lane chunk. Back-compat alias of :meth:`is_lane_fanned` for
-        1D callers.
-
-        :param name: Name to test.
-        :returns: True iff ``name`` matches the canonical chunked form or legacy ``_laneid_<digits>``.
-        """
-        return LaneIdScheme.parse(name) is not None
 
     @staticmethod
     def is_lane_fanned(name: str) -> bool:

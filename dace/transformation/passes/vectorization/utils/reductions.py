@@ -21,7 +21,7 @@ from dace.memlet import Memlet
 from dace.optionals import required
 from dace.sdfg.graph import MultiConnectorEdge
 from dace.sdfg.tasklet_utils import single_assignment
-from dace.transformation.passes.vectorization.utils.map_predicates import map_body_nodes
+from dace.transformation.passes.analysis.map_scope import map_body_nodes
 
 _INFIX_OPS = {"+", "-", "*", "/", "&", "|", "^"}
 _FUNCALL_OPS = {"max", "min"}
@@ -290,7 +290,6 @@ def _op_through_body(
     state: "dace.SDFGState",
     body: "dace.nodes.Node",
     read_edge: MultiConnectorEdge[Memlet],
-    write_edge: MultiConnectorEdge[Memlet],
 ) -> str | None:
     """Recover the reduction op combining the accumulator inside ``body``.
 
@@ -302,7 +301,6 @@ def _op_through_body(
     :param state: The state holding ``body``.
     :param body: The map-scope body node.
     :param read_edge: ``map_entry -> body`` edge (accumulator in).
-    :param write_edge: ``body -> map_exit`` edge (accumulator out).
     :returns: The op token or ``None`` if not a recognised reduction.
     """
     if isinstance(body, dace.nodes.Tasklet):
@@ -381,7 +379,7 @@ def recognize_map_reduction(state: "dace.SDFGState", map_entry: "dace.nodes.MapE
             or set(map_entry.map.params) & required(write_edge.data.subset).free_symbols
         ):
             continue
-        op = _op_through_body(state, body, read_edge, write_edge)
+        op = _op_through_body(state, body, read_edge)
         if op is None or op not in IDENTITY:
             continue
         return MapReductionInfo(

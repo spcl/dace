@@ -41,7 +41,7 @@ from dace.memlet import Memlet
 from dace.sdfg.graph import MultiConnectorEdge
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation import transformation
-from dace.transformation.passes.vectorization.utils.map_predicates import map_body_nodes
+from dace.transformation.passes.analysis.map_scope import map_body_nodes
 from dace.transformation.passes.vectorization.utils.pass_invariants import (
     assert_invariant,
     no_duplicate_connector_edges,

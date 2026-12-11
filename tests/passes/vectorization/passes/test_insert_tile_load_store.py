@@ -290,7 +290,7 @@ def test_a_copy_into_a_scalar_keeps_its_destination_element_on_the_bridge():
         source, None, state.add_access("s"), None, dace.Memlet(data="s", subset="0", other_subset="1")
     )
 
-    InsertTileLoadStore(widths=(4,))._rewire_consumers_to_bridge(state, source, "c_bridge", [copy_edge])
+    InsertTileLoadStore(widths=(4,))._rewire_consumers_to_bridge(state, "c_bridge", [copy_edge])
 
     (edge,) = [e for e in state.edges() if isinstance(e.dst, dace.nodes.AccessNode) and e.dst.data == "s"]
     assert str(edge.data.get_dst_subset(edge, state)) == "0"

@@ -47,7 +47,6 @@ def _make_ctx(templates: dict, mask_connector=None) -> EmitCtx:
         templates=templates,
         vector_dtype=dace.float64,
         vector_width=8,
-        vector_map_param="i",
         is_commutative=True,
         fallbackcode_due_to_types=False,
         mask_connector=mask_connector,

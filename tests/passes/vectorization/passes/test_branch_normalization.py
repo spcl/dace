@@ -226,7 +226,7 @@ def test_escape_writes_non_transient_target_escapes():
     sdfg.add_edge(entry, cb, dace.InterstateEdge())
     cb.add_branch(CodeBlock("c"), _build_arm_with_writes(sdfg, "arm0", ["A", "S"]))
 
-    plan = compute_arm_escape_writes(sdfg, cb)
+    plan = compute_arm_escape_writes(cb)
     assert "A" in plan[0], plan
     # ``S`` is transient and not read elsewhere: stays arm-private.
     assert "S" not in plan[0], plan
@@ -248,7 +248,7 @@ def test_escape_writes_transient_read_elsewhere_escapes():
     after = _add_state_reading(sdfg, sdfg, "after_cb", "T", "OUT")
     sdfg.add_edge(cb, after, dace.InterstateEdge())
 
-    plan = compute_arm_escape_writes(sdfg, cb)
+    plan = compute_arm_escape_writes(cb)
     assert "T" in plan[0], plan
 
 
@@ -264,7 +264,7 @@ def test_escape_writes_transient_only_inside_arm_stays_private():
     sdfg.add_edge(entry, cb, dace.InterstateEdge())
     cb.add_branch(CodeBlock("c"), _build_arm_with_writes(sdfg, "arm0", ["PRIVATE"]))
 
-    plan = compute_arm_escape_writes(sdfg, cb)
+    plan = compute_arm_escape_writes(cb)
     assert plan[0] == set(), plan
 
 
@@ -294,7 +294,7 @@ def test_escape_writes_cross_arm_read_escapes_writer():
     es.add_edge(t, "_o", wr, None, dace.Memlet("OUT[0]"))
     cb.add_branch(None, else_cfr)
 
-    plan = compute_arm_escape_writes(sdfg, cb)
+    plan = compute_arm_escape_writes(cb)
     assert "T" in plan[0], plan  # arm 0's write to T escapes (rule 3)
     assert plan[1] == set(), plan  # arm 1 has no writes that escape
 
@@ -325,7 +325,7 @@ def test_escape_writes_transient_recomputed_before_every_outside_read_stays_priv
     cb.add_branch(CodeBlock("c"), _build_arm_with_writes(sdfg, "arm0", ["T"]))
     sdfg.add_edge(cb, recompute_then_read(sdfg, "after_cb", "T", "OUT"), dace.InterstateEdge())
 
-    plan = compute_arm_escape_writes(sdfg, cb)
+    plan = compute_arm_escape_writes(cb)
 
     assert plan[0] == set(), plan
 
@@ -345,7 +345,7 @@ def test_escape_writes_other_arm_recomputing_the_transient_does_not_escape_the_w
     recompute_then_read(else_cfr, "arm1_s", "T", "OUT")
     cb.add_branch(None, else_cfr)
 
-    plan = compute_arm_escape_writes(sdfg, cb)
+    plan = compute_arm_escape_writes(cb)
 
     assert "T" not in plan[0], plan
     assert plan[1] == {"OUT"}, plan
@@ -369,7 +369,7 @@ def test_escape_writes_interstate_edge_cond_outside_cb_is_a_read():
     sdfg.add_edge(cb, s1, dace.InterstateEdge())
     sdfg.add_edge(s1, s2, dace.InterstateEdge(condition=CodeBlock("T > 0")))
 
-    plan = compute_arm_escape_writes(sdfg, cb)
+    plan = compute_arm_escape_writes(cb)
     assert "T" in plan[0], plan
 
 
@@ -384,7 +384,7 @@ def test_escape_writes_returns_empty_set_for_each_arm_when_nothing_escapes():
     empty = ControlFlowRegion("arm0", sdfg=sdfg)
     empty.add_state("noop", is_start_block=True)
     cb.add_branch(CodeBlock("c"), empty)
-    plan = compute_arm_escape_writes(sdfg, cb)
+    plan = compute_arm_escape_writes(cb)
     assert plan[0] == set(), plan
 
 

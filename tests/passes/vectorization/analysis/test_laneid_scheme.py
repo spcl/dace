@@ -53,7 +53,7 @@ def test_parse_empty_base_is_allowed():
     assert LaneIdScheme.parse("_laneid_5") == ("", 5)
 
 
-def test_is_laneid_matches_parse():
+def test_is_lane_fanned_matches_parse():
     cases = [
         ("idx", False),
         ("idx_laneid_0", True),
@@ -63,7 +63,7 @@ def test_is_laneid_matches_parse():
         ("_laneid_5", True),
     ]
     for name, expected in cases:
-        assert LaneIdScheme.is_laneid(name) is expected, name
+        assert LaneIdScheme.is_lane_fanned(name) is expected, name
 
 
 def test_make_with_str_base_and_int_lane_only():

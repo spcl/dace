@@ -11,7 +11,7 @@ making the read unconditional fabricates the out-of-range read of ``a[N]`` on la
 ``i = N-1``. Such a guard needs MASKING, not if-conversion; the ``ConditionalBlock`` must
 survive for the masking path. ``SameWriteSetIfElseToITECFG`` already refuses it; this pins
 that ``BranchNormalization`` shares the refusal (reusing ``condition_guards_iteration_symbol``
-across both its lowering call sites: ``_normalize_single_arm`` and ``_split_two_arm_disjoint``).
+across both its lowering call sites: ``normalize_single_arm`` and ``_split_two_arm_disjoint``).
 
 WHY THE CONTRACT IS STRUCTURAL (``ConditionalBlock`` survives), not a wrong OUTPUT value:
 the ITE if-conversion is VALUE-PRESERVING by construction. On the excluded lane
@@ -111,7 +111,7 @@ def run_bit_exact(sdfg: dace.SDFG, kwargs: dict, outputs) -> None:
 
 
 def test_branch_normalization_refuses_direct_iteration_guard():
-    """Single-arm ``if i < N-1: b[i] = a[i+1]`` -- ``_normalize_single_arm`` must refuse it.
+    """Single-arm ``if i < N-1: b[i] = a[i+1]`` -- ``normalize_single_arm`` must refuse it.
 
     Pre-fix ``BranchNormalization`` flattened it (returned ``1``, ``ConditionalBlock`` gone),
     leaving lane ``i = N-1`` reading ``a[N]``. The refused SDFG still runs bit-exact. ``a`` is
@@ -179,7 +179,7 @@ def test_branch_normalization_refuses_two_arm_iteration_guard():
 def test_branch_normalization_refuses_transitive_iteration_guard():
     """Transitive guard: ``ip1 = i + 1`` on the edge into the block, guard ``ip1 < N``.
 
-    The symbol chain resolves to the loop variable, so ``_normalize_single_arm`` must still
+    The symbol chain resolves to the loop variable, so ``normalize_single_arm`` must still
     refuse -- ``a[ip1]`` with ``ip1 = N`` on the last lane is the same out-of-range read.
     """
     sdfg, cb = build_loop_with_cb()

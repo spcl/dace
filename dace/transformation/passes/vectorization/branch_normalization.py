@@ -114,15 +114,13 @@ def enclosing_regions(block: ControlFlowBlock) -> Iterator[ControlFlowRegion]:
         region = region.parent_graph
 
 
-def compute_arm_escape_writes(sdfg: dace.SDFG, cb: ConditionalBlock) -> dict[int, set[str]]:
+def compute_arm_escape_writes(cb: ConditionalBlock) -> dict[int, set[str]]:
     """Per-arm array writes that must be rerouted to a private transient.
 
     A write of ``arr`` in arm ``i`` escapes iff ``arr`` non-transient, or read
     outside ``cb`` (sibling states + interstate condition / assignment text), or
     read by another arm (all arms run unconditionally after the rewrite).
 
-    :param sdfg: SDFG for name resolution; ``cb``'s owning SDFG is used
-        internally as ``cb`` may be nested.
     :param cb: conditional block being normalized.
     :returns: ``{arm_index: {escaping_arr_name, ...}}`` (empty set per arm with
         no escaping writes).
@@ -246,7 +244,7 @@ class BranchNormalization(ppl.Pass):
         """
         # Two connectors of one container are one memory: gating each write with its own old value would race
         fused = fuse_identical_connectors_around_branches(sdfg)
-        rewritten = rewrite_blocks_to_fixpoint(sdfg, lambda block: self._try_rewrite(sdfg, block))
+        rewritten = rewrite_blocks_to_fixpoint(sdfg, lambda block: self.try_rewrite(block))
 
         # Audit touched states.
         for state in sdfg.states():
@@ -254,7 +252,7 @@ class BranchNormalization(ppl.Pass):
 
         return (rewritten + fused) or None
 
-    def _try_rewrite(self, sdfg: dace.SDFG, cb: ConditionalBlock) -> bool:
+    def try_rewrite(self, cb: ConditionalBlock) -> bool:
         # Dispatch ``cb`` to the single-arm or disjoint two-arm rewrite.
         if self.is_multi_arm(cb) and self.flatten_multi_arm_block(cb):
             return True
@@ -268,7 +266,7 @@ class BranchNormalization(ppl.Pass):
             if cond is None:
                 # Bare ``else`` with no condition is nonsensical for this pass.
                 return hoisted
-            return self._normalize_single_arm(sdfg, cb, cond, body) or hoisted
+            return self.normalize_single_arm(cb, cond, body) or hoisted
 
         if len(branches) == 2:
             (cond0, body0), (cond1, body1) = branches
@@ -280,7 +278,7 @@ class BranchNormalization(ppl.Pass):
                     return self.serialize_two_arm(cb, cond0, body0, body1) or hoisted
                 # Disjoint two-arm: split into two single-arm conditionals; next
                 # cycle handles each.
-                return self._split_two_arm_disjoint(sdfg, cb, cond0, body0, body1) or hoisted
+                return self._split_two_arm_disjoint(cb, cond0, body0, body1) or hoisted
 
         return hoisted
 
@@ -323,7 +321,7 @@ class BranchNormalization(ppl.Pass):
                     break
                 if self._symbol_read_outside_arm(sym, br):
                     # ``sym`` is live after ``cb``: hoisting also sets it on the bypass path (``if a[i] < 0: j = i``
-                    # read later by ``b[0] = j``). Refusing leaves it to ``_normalize_single_arm``.
+                    # read later by ``b[0] = j``). Refusing leaves it to ``normalize_single_arm``.
                     hoistable = False
                     break
                 for ie in in_edges:
@@ -492,7 +490,7 @@ class BranchNormalization(ppl.Pass):
             for blk in body.all_control_flow_blocks():
                 if not isinstance(blk, dace.SDFGState):
                     continue
-                write_subsets = self._collect_write_subsets(blk)
+                write_subsets = collect_element_write_subsets(blk)
                 if write_subsets:
                     return str(next(iter(write_subsets.values())))
         return None
@@ -717,9 +715,7 @@ class BranchNormalization(ppl.Pass):
         parent.add_edge(cb, neg_block, dace.InterstateEdge())
         return True
 
-    def _normalize_single_arm(
-        self, sdfg: dace.SDFG, cb: ConditionalBlock, cond: CodeBlock, body: ControlFlowRegion
-    ) -> bool:
+    def normalize_single_arm(self, cb: ConditionalBlock, cond: CodeBlock, body: ControlFlowRegion) -> bool:
         # Lower ``if cond: body`` to ``arr = ITE(cond, expr, arr)`` writes. The conversion makes the
         # arm's accesses unconditional, so it is sound only when they stay in range without the
         # guard -- whatever the guard constrains. An index guard (``i < N - 1``) keeps the arm's own
@@ -774,13 +770,13 @@ class BranchNormalization(ppl.Pass):
 
         cond_text = cond.as_string if isinstance(cond, CodeBlock) else str(cond)
         local_sdfg: dace.SDFG = cb.sdfg
-        escaping = compute_arm_escape_writes(local_sdfg, cb).get(0, set())
+        escaping = compute_arm_escape_writes(cb).get(0, set())
 
         # Per-state escaping-write subsets in execution order. Only escaping
         # writes get the ITE gate; arm-internal scratch stays inline.
         per_state = []
         for s in ordered_subst:
-            ws = self._collect_write_subsets(s)
+            ws = collect_element_write_subsets(s)
             if ws is None:
                 return False
             per_state.append((s, {arr: sub for arr, sub in ws.items() if arr in escaping}))
@@ -835,14 +831,13 @@ class BranchNormalization(ppl.Pass):
 
     def _split_two_arm_disjoint(
         self,
-        sdfg: dace.SDFG,
         cb: ConditionalBlock,
         cond0: CodeBlock,
         body0: ControlFlowRegion,
         body1: ControlFlowRegion,
     ) -> bool:
         # Split a two-arm ``if/else`` whose write sets differ into two sequential single-arm ``if`` s.
-        # Refuse to even split a guard the arms need for their range (see _normalize_single_arm):
+        # Refuse to even split a guard the arms need for their range (see normalize_single_arm):
         # the negated-else halves this produces would be flattened just the same, fabricating the
         # out-of-range read. Leave it whole for the masking path.
         if not arm_accesses_are_in_range_unguarded(cb):
@@ -852,17 +847,14 @@ class BranchNormalization(ppl.Pass):
         s0, s1 = body0.nodes()[0], body1.nodes()[0]
         if not (isinstance(s0, dace.SDFGState) and isinstance(s1, dace.SDFGState)):
             return False
-        w0 = self._collect_write_subsets(s0)
-        w1 = self._collect_write_subsets(s1)
+        w0 = collect_element_write_subsets(s0)
+        w1 = collect_element_write_subsets(s1)
         if w0 is None or w1 is None:
             return False
         # Overlapping writes serialize just as disjoint ones do: with the guard frozen exactly one arm's writes
         # take effect, and the arm whose guard is false writes back the value it found, so an element both
         # arms write ends with the value of the arm that ran.
         return self.serialize_two_arm(cb, cond0, body0, body1)
-
-    def _collect_write_subsets(self, state: dace.SDFGState) -> dict[str, subsets.Range] | None:
-        return collect_element_write_subsets(state)
 
     def _resolve_arm_cond(
         self,

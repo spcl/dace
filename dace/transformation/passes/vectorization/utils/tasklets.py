@@ -220,7 +220,6 @@ class EmitCtx:
     templates: dict[str, str]
     vector_dtype: typeclass
     vector_width: int
-    vector_map_param: str
     is_commutative: bool
     fallbackcode_due_to_types: bool
     mask_connector: str | None = None

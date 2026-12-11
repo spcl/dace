@@ -16,6 +16,7 @@ from dace.transformation import pass_pipeline as ppl
 from dace.transformation.helpers import nest_state_subgraph
 from dace.transformation.interstate import InlineMultistateSDFG, InlineSDFG
 from dace.transformation.interstate.expand_nested_sdfg_inputs import ExpandNestedSDFGInputs
+from dace.transformation.passes.analysis.map_scope import map_body_nodes
 from dace.transformation.passes.canonicalize.normalization.normalize_wcr import NormalizeWCR, accumulates_into
 from dace.transformation.passes.vectorization.lower_reduction_wcr import lower_reduction_wcr_in_body
 from dace.transformation.passes.vectorization.split_map_for_tile_remainder import (
@@ -26,7 +27,6 @@ from dace.transformation.passes.vectorization.utils.arrays import demote_connect
 from dace.transformation.passes.vectorization.utils.map_predicates import (
     get_single_nsdfg_inside_map,
     is_vectorizable_map,
-    map_body_nodes,
 )
 from dace.transformation.passes.vectorization.utils.pass_invariants import assert_invariant, no_memlet_dim_mismatch
 

@@ -171,7 +171,7 @@ def connector_splits(sdfg: SDFG, edge, node: nodes.AccessNode, scopes: bool) -> 
     if not isinstance(inner, data.Array) or [as_expr(extent) for extent in inner.shape] != shape:
         return False
     accesses = buffer_accesses(nsdfg.sdfg, conn, scopes, True)
-    return bool(accesses) and SplitConstantIndexedBuffers.plan_edges(nsdfg.sdfg, conn, accesses) is not None
+    return bool(accesses) and SplitConstantIndexedBuffers.plan_edges(conn, accesses) is not None
 
 
 def _side(memlet: Memlet, name: str) -> tuple[subsets.Range | None, subsets.Range | None]:
@@ -213,7 +213,7 @@ class SplitConstantIndexedBuffers(ppl.Pass):
         return split or None
 
     @staticmethod
-    def plan_edges(sdfg: SDFG, name: str, accesses) -> list | None:
+    def plan_edges(name: str, accesses) -> list | None:
         """Per edge, ``(state, edge, buffer elements, other-end element subsets or None)``; ``None`` if any edge is
         not exact. An ordering edge has no elements."""
         plan = []
@@ -273,7 +273,7 @@ def split_buffer(
     accesses = buffer_accesses(sdfg, name, scopes, nested)
     if not accesses:
         return None
-    plan = SplitConstantIndexedBuffers.plan_edges(sdfg, name, accesses)
+    plan = SplitConstantIndexedBuffers.plan_edges(name, accesses)
     if plan is None:
         return None
     scalars: dict[tuple[int, ...], str] = {}

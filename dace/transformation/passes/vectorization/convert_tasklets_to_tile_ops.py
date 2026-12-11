@@ -400,7 +400,6 @@ class ConditionalWriteMatch(NamedTuple):
     out_conn: str
     cond_arg: str
     val_arg: str
-    val_is_symbol: bool
 
 
 def python_ternary(rhs: str) -> tuple[str, str, str] | None:
@@ -1508,7 +1507,7 @@ class ConvertTaskletsToTileOps(ppl.Pass):
         self, inner_state: SDFGState, tasklet: Tasklet, detected: IteMatch, iter_vars: tuple[str, ...]
     ) -> bool:
         # Convert a ternary tasklet to a TileITE lib node.
-        out_conn, cond_arg, t_arg, e_arg = detected.out_conn, detected.cond, detected.then_arg, detected.else_arg
+        cond_arg, t_arg, e_arg = detected.cond, detected.then_arg, detected.else_arg
         t_is_sym, e_is_sym, cond_is_sym = detected.then_is_symbol, detected.else_is_symbol, detected.cond_is_symbol
         in_edges = data_in_edges(inner_state, tasklet)
         out_edges = data_out_edges(inner_state, tasklet)
@@ -1604,8 +1603,8 @@ class ConvertTaskletsToTileOps(ppl.Pass):
         return True
 
     def _detect_conditional_write(self, tasklet: Tasklet) -> ConditionalWriteMatch | None:
-        # If ``tasklet`` is a masked write ``_o = IT(cond, val)``, return ``(out_conn, cond_conn, val_arg,
-        # val_is_sym)``; else ``None``.
+        # If ``tasklet`` is a masked write ``_o = IT(cond, val)``, return ``(out_conn, cond_conn, val_arg)``;
+        # else ``None``.
         if len(tasklet.out_connectors) != 1:
             return None
         body = stripped_tasklet_body(tasklet)
@@ -1625,13 +1624,13 @@ class ConvertTaskletsToTileOps(ppl.Pass):
         in_conns = list(tasklet.in_connectors)
         if cond_arg not in in_conns:
             return None
-        return ConditionalWriteMatch(out_conn, cond_arg, val_arg, val_arg not in in_conns)
+        return ConditionalWriteMatch(out_conn, cond_arg, val_arg)
 
     def _convert_conditional_write(
         self, inner_state: SDFGState, tasklet: Tasklet, detected: ConditionalWriteMatch, iter_vars: tuple[str, ...]
     ) -> bool:
         # Lower ``_o = IT(cond, val)`` to a masked store + a plain value copy.
-        out_conn, cond_conn, val_arg, _val_is_sym = detected
+        out_conn, cond_conn, val_arg = detected
         in_edges = data_in_edges(inner_state, tasklet)
         out_edges = data_out_edges(inner_state, tasklet)
         if cond_conn not in in_edges or not out_edges:

@@ -46,17 +46,8 @@ class LowerInterstateConditionalAssignmentsToTasklets(ppl.Pass):
 
     CATEGORY: str = "Vectorization"
 
-    conditional_assignment_tasklet_prefix = properties.Property(
-        dtype=str, default="condition_symbol_to_scalar", allow_none=False
-    )
-    also_demote = properties.ListProperty(element_type=str, default=[])
-    apply_once = properties.Property(dtype=bool, default=False)
-
-    def __init__(self, also_demote: list[str] | None = None) -> None:
+    def __init__(self) -> None:
         super().__init__()
-        # A Property default is stored on the instance without copying, so every default-built
-        # pass would otherwise share the one list object.
-        self.also_demote = list(also_demote or [])
         #: Demotions performed by the current ``apply_pass`` run; reset at its top.
         self._applied: int = 0
 
@@ -142,9 +133,6 @@ class LowerInterstateConditionalAssignmentsToTasklets(ppl.Pass):
 
     def _apply(self, cfg: ControlFlowRegion) -> bool:
         # Recursively demote conditional-assignment free symbols within a control-flow region.
-        if self._applied > 0 and self.apply_once:
-            return False
-
         if all(isinstance(n, SDFGState) for n in cfg.nodes()):
             # Ordered: this drives demote_symbol_to_scalar, which adds arrays to the SDFG.
             free_conditional_symbols: dict[str, None] = {}
@@ -156,7 +144,7 @@ class LowerInterstateConditionalAssignmentsToTasklets(ppl.Pass):
                     if (
                         isinstance(node, nodes.Tasklet)
                         and is_python_tasklet(node)
-                        and node.label.startswith(self.conditional_assignment_tasklet_prefix)
+                        and node.label.startswith("condition_symbol_to_scalar")
                     ):
                         expr = symbolic.SymExpr(node.code.as_string.split(" = ")[-1])
                         syms = as_basic(expr).free_symbols
@@ -196,10 +184,6 @@ class LowerInterstateConditionalAssignmentsToTasklets(ppl.Pass):
                         ).union(parent_symbol_name)
                         free_conditional_symbols.update(dict.fromkeys(sorted(no_access_free_syms)))
 
-            for additional_demote_sym in self.also_demote:
-                if additional_demote_sym in cfg.sdfg.symbols:
-                    free_conditional_symbols[additional_demote_sym] = None
-
             # We should demote all the free conditional symbols
             for conditional_sym in free_conditional_symbols:
                 sdfg = cfg.sdfg if not isinstance(cfg, SDFG) else cfg
@@ -218,39 +202,31 @@ class LowerInterstateConditionalAssignmentsToTasklets(ppl.Pass):
                 # Set-zero all of them
                 assert conditional_sym not in sdfg.symbols
                 self._applied += 1
-                if self._applied > 0 and self.apply_once:
-                    return True
 
         for n in cfg.nodes():
             if isinstance(n, SDFGState):
                 for sn in n.nodes():
                     if isinstance(sn, nodes.NestedSDFG):
-                        if self._apply(sn.sdfg) and self.apply_once:
-                            return True
+                        self._apply(sn.sdfg)
             elif isinstance(n, ConditionalBlock):
                 for _, branch in n.branches:
-                    if self._apply(branch) and self.apply_once:
-                        return True
+                    self._apply(branch)
             elif isinstance(n, LoopRegion):
                 for ln in n.nodes():
                     if not isinstance(ln, SDFGState):
-                        if self._apply(ln) and self.apply_once:
-                            return True
+                        self._apply(ln)
                     else:
                         for sn in ln.nodes():
                             if isinstance(sn, nodes.NestedSDFG):
-                                if self._apply(sn.sdfg) and self.apply_once:
-                                    return True
+                                self._apply(sn.sdfg)
             elif isinstance(n, ControlFlowRegion):
                 for ln in n.nodes():
                     if not isinstance(ln, SDFGState):
-                        if self._apply(ln) and self.apply_once:
-                            return True
+                        self._apply(ln)
                     else:
                         for sn in ln.nodes():
                             if isinstance(sn, nodes.NestedSDFG):
-                                if self._apply(sn.sdfg) and self.apply_once:
-                                    return True
+                                self._apply(sn.sdfg)
             elif not isinstance(n, (BreakBlock, ContinueBlock, ReturnBlock)):
                 # A break, continue or return block holds nothing to lower.
                 raise Exception(f"Unsupported node type for pass node {n} type {type(n)}")
@@ -269,6 +245,6 @@ class LowerInterstateConditionalAssignmentsToTasklets(ppl.Pass):
         # into ``condition_symbol_to_scalar`` tasklets, while an arm's own interstate binding is
         # still a symbol on an edge and is the shape that miscompiles when tiled.
         self._applied += self.demote_arm_bound_symbols(sdfg)
-        has_applied = self._apply(sdfg)
+        self._apply(sdfg)
 
-        return has_applied or self._applied > 0
+        return self._applied > 0

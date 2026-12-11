@@ -260,7 +260,7 @@ def _sympify_tasklet_rhs(text: str) -> sympy.Expr | None:
     return _strip_casts(_safe_sympify(_CAST_PREFIX_RE.sub("", text)))
 
 
-def _reaching_ise_assignment(state: SDFGState, symbol: str, inner_sdfg: SDFG | None = None) -> str | None:
+def reaching_ise_assignment(state: SDFGState, symbol: str) -> str | None:
     """Backward-walk the (flat) state graph from ``state`` for the nearest interstate-edge
     assignment of ``symbol`` (its reaching definition).
 
@@ -281,7 +281,6 @@ def _reaching_ise_assignment(state: SDFGState, symbol: str, inner_sdfg: SDFG | N
 
     :param state: The access state (an :class:`SDFGState`).
     :param symbol: Symbol whose reaching definition is sought.
-    :param inner_sdfg: Unused (kept for call-site symmetry / future use).
     :returns: RHS expression string, or ``None`` when no assignment reaches or when a nested region
         on the way also assigns ``symbol``.
     """
@@ -461,7 +460,7 @@ def build_symbol_definition_map(
         if len(rhs_set) == 1:
             expr = unique_ise_defs.get(k)
         elif state is not None:
-            chosen = _reaching_ise_assignment(state, k, inner_sdfg)  # reaching def disambiguates
+            chosen = reaching_ise_assignment(state, k)  # reaching def disambiguates
             if chosen is None:
                 continue
             expr = _memo_sympify(chosen, sympify_memo)
@@ -929,7 +928,6 @@ def classify_tile_access(
         degrade to GATHER (correctness fallback).
     """
     iter_var_set: set[str] = set(iter_vars)
-    n_dims = len(subset.ranges)
 
     per_dim_kind: list[PerDimKind] = []
     dim_strides: list[int | None] = []

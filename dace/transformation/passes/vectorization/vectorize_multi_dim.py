@@ -563,10 +563,10 @@ class _AssertTileOpsLowered(ppl.Pass):
         return []
 
     def apply_pass(self, sdfg: dace.SDFG, pipeline_results: dict[str, Any]) -> dict[str, Any] | None:
-        found = no_widened_scalar_tasklets(sdfg, len(self._widths), self._widths)
+        found = no_widened_scalar_tasklets(sdfg, self._widths)
         if found is not None:
             raise VectorizeUnsupported(f"tasklet not lowered to a tile op: {found[1]}", maps=(found[0],))
-        found = no_lane_collapsing_nested_sdfgs(sdfg, len(self._widths), self._widths)
+        found = no_lane_collapsing_nested_sdfgs(sdfg, self._widths)
         if found is not None:
             raise VectorizeUnsupported(f"nested SDFG collapses the tile to one lane: {found[1]}", maps=(found[0],))
         found = lane_varying_interstate_guard(sdfg, self._widths)
@@ -1421,14 +1421,6 @@ def _masks_its_iterations(kernel: dace.nodes.MapEntry, kernel_state: dace.SDFGSt
         if any(isinstance(n, TileMaskGen) and params & set(n.iter_vars) for n, _ in inner):
             return True
     return False
-
-
-def has_gpu_device_map(sdfg: dace.SDFG) -> bool:
-    # True iff any map in the SDFG (recursively) is ``GPU_Device``-scheduled.
-    return any(
-        isinstance(n, dace.nodes.MapEntry) and n.map.schedule == dace.dtypes.ScheduleType.GPU_Device
-        for n, _ in sdfg.all_nodes_recursive()
-    )
 
 
 class VectorizeCPUMultiDim(VectorizeMultiDim):

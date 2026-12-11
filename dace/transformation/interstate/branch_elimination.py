@@ -1,7 +1,6 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
 import ast
 import copy
-import re
 
 import numpy
 import sympy
@@ -267,13 +266,11 @@ class BranchElimination(transformation.MultiStateTransformation):
         return False
 
     def _symbols_required_as_symbols(self, sdfg: dace.SDFG, symbol_names) -> set:
-        """``_symbol_required_as_symbol`` for a whole name set, in ONE walk of the SDFG.
+        """Names in ``symbol_names`` used where code generation needs a compile-time symbol.
 
-        The single-name version scans every state edge, every MapEntry range, every descriptor
-        shape/stride and every LoopRegion statement per name. The scan does not depend on the
-        name, so it is done once and the names are looked up in the collected set. The walk stops
-        as soon as every requested name is accounted for, matching the early return of the
-        single-name version.
+        One walk of the SDFG: every state edge, every MapEntry range, every descriptor
+        shape/stride and every LoopRegion statement, collected once and looked up per name.
+        The walk stops as soon as every requested name is accounted for.
         """
         wanted = set(symbol_names)
         found: set[str] = set()
@@ -308,52 +305,6 @@ class BranchElimination(transformation.MultiStateTransformation):
                         if found == wanted:
                             return found
         return found
-
-    def _symbol_required_as_symbol(self, sdfg: dace.SDFG, symbol_name: str) -> bool:
-        """Whether ``symbol_name`` appears where code generation needs a
-        compile-time symbol -- a memlet subset, a map range, an array
-        shape/stride, or a loop bound -- so it must NOT be demoted to a runtime
-        scalar (a scalar cannot index an array, e.g. ``C[__sym_offset]``).
-
-        :param sdfg: The SDFG to scan.
-        :param symbol_name: The candidate symbol.
-        :returns: ``True`` if the symbol is used in a symbol-only context.
-        """
-
-        def _in(*exprs) -> bool:
-            return any(symbol_name in free_symbol_names(x) for x in exprs)
-
-        for state in sdfg.states():
-            for edge in state.edges():
-                if edge.data.data is not None and any(_in(b, e, s) for (b, e, s) in as_range(edge.data.subset)):
-                    return True
-            for node in state.nodes():
-                if isinstance(node, dace.nodes.MapEntry) and any(_in(b, e, s) for (b, e, s) in node.map.range):
-                    return True
-        for arr in sdfg.arrays.values():
-            if any(_in(dim, stride) for dim, stride in zip(arr.shape, arr.strides)):
-                return True
-        for lr in sdfg.all_control_flow_regions():
-            if isinstance(lr, LoopRegion):
-                for code in (lr.init_statement, lr.update_statement, lr.loop_condition):
-                    if code is not None and symbol_name in dace.symbolic.symbols_in_code(code.as_string):
-                        return True
-        return False
-
-    def _extract_bracket_content(self, s: str):
-        pattern = r"(\w+)\[([^\]]*)\]"
-        matches = re.findall(pattern, s)
-
-        extracted = dict()
-        for name, content in matches:
-            if name in extracted:
-                raise Exception("Repeated assignment in interstate edge, not supported")
-            extracted[name] = "[" + content + "]"
-
-        # Remove [...] from the string
-        cleaned = re.sub(pattern, r"\1", s)
-
-        return cleaned, extracted
 
     def _move_interstate_assignment_to_state(
         self,
@@ -689,17 +640,6 @@ class BranchElimination(transformation.MultiStateTransformation):
 
         # If no tasklet has been checked
         return checked_at_least_one_tasklet
-
-    def has_no_top_level_tasklets(self, graph: ControlFlowRegion):
-        for state in graph.states():
-            for node in state.nodes():
-                if isinstance(node, dace.nodes.Tasklet):
-                    parent_maps = get_parent_map_and_loop_scopes(root_sdfg=graph.sdfg, node=node, parent_state=state)
-                    if len(parent_maps) == 0:
-                        return False
-
-        # If no tasklet has been checked
-        return True
 
     def add_conditional_write_combination(
         self,
@@ -1250,9 +1190,6 @@ class BranchElimination(transformation.MultiStateTransformation):
                 break
             changed |= node.read_and_write_sets()[1]
 
-        # The symbol can in free symbols
-        assigned_syms = set(sym_val_map)
-
         # If 1 free symbol, easy it means it is condition variable,
         # otherwise get the left most
         if len(cond_code_symexpr.free_symbols) == 1:
@@ -1461,7 +1398,7 @@ class BranchElimination(transformation.MultiStateTransformation):
 
                     if not all_edges_empty:
                         if cfg_in_edge is not None:
-                            pre_assign = parent_graph.add_state_before(
+                            parent_graph.add_state_before(
                                 state=copy_conditional,
                                 label=f"pre_assign_{copy_conditional.label}",
                                 is_start_block=parent_graph.start_block == copy_conditional,
@@ -1540,8 +1477,8 @@ class BranchElimination(transformation.MultiStateTransformation):
             if len(self.conditional.branches) == 2:
                 tup0 = self.conditional.branches[0]
                 tup1 = self.conditional.branches[1]
-                (cond0, body0) = tup0[0], tup0[1]
-                (cond1, body1) = tup1[0], tup1[1]
+                body0 = tup0[1]
+                body1 = tup1[1]
                 state0 = as_state(body0.nodes()[0])
                 state1 = as_state(body1.nodes()[0])
                 if self._is_disjoint_subset(state0, state1):  # Then we need to sequentialize branches
@@ -1987,8 +1924,8 @@ class BranchElimination(transformation.MultiStateTransformation):
         if len(self.conditional.branches) == 2:
             tup0 = self.conditional.branches[0]
             tup1 = self.conditional.branches[1]
-            (cond0, body0) = tup0[0], tup0[1]
-            (cond1, body1) = tup1[0], tup1[1]
+            body0 = tup0[1]
+            body1 = tup1[1]
 
             state0 = as_state(body0.nodes()[0])
             state1 = as_state(body1.nodes()[0])
@@ -2048,8 +1985,8 @@ class BranchElimination(transformation.MultiStateTransformation):
         if len(self.conditional.branches) == 2:
             tup0 = self.conditional.branches[0]
             tup1 = self.conditional.branches[1]
-            (cond0, body0) = tup0[0], tup0[1]
-            (cond1, body1) = tup1[0], tup1[1]
+            body0 = tup0[1]
+            body1 = tup1[1]
 
             state0 = as_state(body0.nodes()[0])
             state1 = as_state(body1.nodes()[0])
@@ -2113,15 +2050,14 @@ class BranchElimination(transformation.MultiStateTransformation):
                 new_state.remove_node(state1_in_new_state_write_access)
                 float_type = new_state.sdfg.arrays[float_cond_access.data].dtype
 
-                has_divisions = self.make_division_tasklets_safe_for_unconditional_execution(new_state, float_type)
+                self.make_division_tasklets_safe_for_unconditional_execution(new_state, float_type)
 
-                # if not has_divisions:
                 removed_scalar_names = self.try_simplify_combine_tasklet(new_state, combine_tasklet)
                 added_scalar_names = added_scalar_names.difference(removed_scalar_names)
         else:
             assert len(self.conditional.branches) == 1
             tup0 = self.conditional.branches[0]
-            (cond0, body0) = tup0[0], tup0[1]
+            body0 = tup0[1]
 
             state0 = as_state(body0.nodes()[0])
             state1 = SDFGState("tmp_branch", sdfg=state0.sdfg)
@@ -2245,9 +2181,8 @@ class BranchElimination(transformation.MultiStateTransformation):
                     new_state.remove_node(state1_in_new_state_write_access)
                     float_type = new_state.sdfg.arrays[float_cond_access.data].dtype
 
-                    has_divisions = self.make_division_tasklets_safe_for_unconditional_execution(new_state, float_type)
+                    self.make_division_tasklets_safe_for_unconditional_execution(new_state, float_type)
 
-                    # if not has_divisions:
                     removed_scalar_names = self.try_simplify_combine_tasklet(new_state, combine_tasklet)
                     added_scalar_names = added_scalar_names.difference(removed_scalar_names)
 
@@ -2348,7 +2283,6 @@ class BranchElimination(transformation.MultiStateTransformation):
         state1_sink_nodes = {n for n in state1.data_nodes() if state1.out_degree(n) == 0}
         state1_sink_data = {n.data for n in state1.data_nodes() if state1.out_degree(n) == 0}
         state2_src_nodes = {n for n in state2.data_nodes() if state2.in_degree(n) == 0}
-        state2_src_data = {n.data for n in state2.data_nodes() if state2.in_degree(n) == 0}
 
         g = state1.parent_graph
         assert g == state2.parent_graph

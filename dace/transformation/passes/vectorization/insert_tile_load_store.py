@@ -529,7 +529,7 @@ class InsertTileLoadStore(ppl.Pass):
     def depends_on(self) -> list[type[ppl.Pass] | ppl.Pass]:
         return []
 
-    def _stage_inner_body(self, state: SDFGState, inner_sdfg: SDFG, iter_vars: tuple[str, ...]) -> int:
+    def stage_inner_body(self, inner_sdfg: SDFG, iter_vars: tuple[str, ...]) -> int:
         # Two-phase staging: all global READS then all global WRITES, both complete BEFORE
         # :class:`ConvertTaskletsToTileOps` emits vector ops.
         staged = 0
@@ -655,7 +655,7 @@ class InsertTileLoadStore(ppl.Pass):
                         idx_sources=idx_sources,
                         mask_an=self._mask_an(inner_state, mask_name),
                     )
-                    self._rewire_consumers_to_bridge(inner_state, an, bridge_name, g_edges, iter_vars=iter_vars)
+                    self._rewire_consumers_to_bridge(inner_state, bridge_name, g_edges, iter_vars=iter_vars)
                     staged += 1
                 continue
             # CONSTANT / structured reads may also appear with several distinct subsets on one
@@ -706,13 +706,13 @@ class InsertTileLoadStore(ppl.Pass):
                             src_kind="Scalar",
                             mask_an=self._mask_an(inner_state, mask_name),
                         )
-                        self._rewire_consumers_to_bridge(inner_state, an, bridge_name, s_edges, iter_vars=iter_vars)
+                        self._rewire_consumers_to_bridge(inner_state, bridge_name, s_edges, iter_vars=iter_vars)
                         staged += 1
                         continue
                     bridge_name = stage_constant_access(
                         inner_state, an, name_hint=f"{an.data}_const", src_subset=const_sub
                     )
-                    self._rewire_consumers_to_bridge(inner_state, an, bridge_name, s_edges, iter_vars=iter_vars)
+                    self._rewire_consumers_to_bridge(inner_state, bridge_name, s_edges, iter_vars=iter_vars)
                     staged += 1
                     continue
                 # Structured tile load: LINEAR / AFFINE / REPLICATE / MODULAR (possibly mixed with CONSTANT).
@@ -737,7 +737,7 @@ class InsertTileLoadStore(ppl.Pass):
                     mask_an=self._mask_an(inner_state, mask_name),
                     pair=pair_window(desc, src_subset_memlet.subset),
                 )
-                self._rewire_consumers_to_bridge(inner_state, an, bridge_name, s_edges, iter_vars=iter_vars)
+                self._rewire_consumers_to_bridge(inner_state, bridge_name, s_edges, iter_vars=iter_vars)
                 staged += 1
         return staged
 
@@ -880,7 +880,7 @@ class InsertTileLoadStore(ppl.Pass):
                 wcr=w_edges[0].data.wcr if is_scatter_add(inner_state, w_edges[0]) else None,
             )
             self._rewire_producers_to_bridge(
-                inner_state, an, bridge_name, w_edges, lane_widths(self.body_widths, iter_vars)
+                inner_state, bridge_name, w_edges, lane_widths(self.body_widths, iter_vars)
             )
             return 1
         # Structured tile store: LINEAR / AFFINE / REPLICATE / MODULAR.
@@ -902,9 +902,7 @@ class InsertTileLoadStore(ppl.Pass):
             mask_an=self._mask_an(inner_state, mask_name),
             pair=pair_window(desc, dst_subset_memlet.subset),
         )
-        self._rewire_producers_to_bridge(
-            inner_state, an, bridge_name, w_edges, lane_widths(self.body_widths, iter_vars)
-        )
+        self._rewire_producers_to_bridge(inner_state, bridge_name, w_edges, lane_widths(self.body_widths, iter_vars))
         return 1
 
     def _pad_to_tile_dims(
@@ -1302,7 +1300,6 @@ class InsertTileLoadStore(ppl.Pass):
     def _rewire_producers_to_bridge(
         self,
         inner_state: SDFGState,
-        original_an: AccessNode,
         bridge_name: str,
         original_in_edges: list[MultiConnectorEdge[Memlet]],
         widths: tuple[int, ...],
@@ -1558,12 +1555,11 @@ class InsertTileLoadStore(ppl.Pass):
     def _rewire_consumers_to_bridge(
         self,
         inner_state: SDFGState,
-        original_an: AccessNode,
         bridge_name: str,
         original_out_edges: list[MultiConnectorEdge[Memlet]],
         iter_vars: tuple[str, ...] = (),
     ) -> None:
-        # Redirect each consumer edge that read from ``original_an`` to the SAME bridge AccessNode the staging helper
+        # Redirect each consumer edge to the SAME bridge AccessNode the staging helper
         # produced (TileGather._dst target).
         bridge_memlet_template = self._bridge_memlet(inner_state.sdfg, bridge_name)
         shared_bridge_an = self._find_existing_bridge_an(inner_state, bridge_name, side="read")
@@ -1619,7 +1615,7 @@ class InsertTileLoadStore(ppl.Pass):
             params = map_entry.map.params
             iter_vars = tuple(params[len(params) - len(self.body_widths) :])
             try:
-                total += self._stage_inner_body(_state, nsdfg_node.sdfg, iter_vars)
+                total += self.stage_inner_body(nsdfg_node.sdfg, iter_vars)
             except VectorizeUnsupported as unsupported:
                 # Confined to the map being staged when the raiser could not name one.
                 raise VectorizeUnsupported(

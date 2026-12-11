@@ -129,7 +129,7 @@ def cloudsc_tidy_branch(
 
 
 def test_cloudsc_tidy_branch(remainder_strategy, branch_mode, request):
-    # BUG #1 FIXED: BranchNormalization._normalize_single_arm now lifts
+    # BUG #1 FIXED: BranchNormalization.normalize_single_arm now lifts
     # a linear chain of substantive states (the frontend serialises this
     # ~9-statement multi-array RMW arm into 3 states), applying the
     # per-state merge rewrite to each — value-preserving for chained

@@ -31,12 +31,6 @@ from dace.transformation.passes.vectorization.utils.tile_access import (
     classify_tile_access,
 )
 
-# Same helper as dace.transformation.passes.analysis.map_scope.map_body_nodes; re-exported here
-# (not redefined) so every existing `from ...map_predicates import map_body_nodes` keeps working.
-# Canonicalization must not import from vectorization, so analysis/ is the shared home; this
-# module imports FROM it, never the reverse.
-map_body_nodes = map_scope.map_body_nodes
-
 
 def has_maps(sdfg: dace.SDFG) -> bool:
     """True if the SDFG or any nested SDFG contains a MapEntry.
@@ -57,7 +51,7 @@ def is_innermost_map(state: SDFGState, map_entry: dace.nodes.MapEntry) -> bool:
     :param map_entry: The map entry node to test.
     :returns: ``True`` if the map has no inner maps.
     """
-    nodes_between = map_body_nodes(state, map_entry)
+    nodes_between = map_scope.map_body_nodes(state, map_entry)
     if any(isinstance(node, dace.nodes.MapEntry) for node in nodes_between):
         return False
     return not any(isinstance(node, dace.nodes.NestedSDFG) and has_maps(node.sdfg) for node in nodes_between)
@@ -166,7 +160,7 @@ def map_body_has_param_dependent_loop(state: SDFGState, map_entry: dace.nodes.Ma
     than tiled incorrectly.
     """
     params = {str(p) for p in map_entry.map.params}
-    for node in map_body_nodes(state, map_entry):
+    for node in map_scope.map_body_nodes(state, map_entry):
         if not isinstance(node, dace.nodes.NestedSDFG):
             continue
         inner_syms = _inner_syms_for(node, params)
@@ -185,7 +179,7 @@ def map_body_has_inner_loop(state: SDFGState, map_entry: dace.nodes.MapEntry) ->
     :param map_entry: The (assumed innermost) map entry to test.
     :returns: ``True`` if the body carries a loop at any nesting depth.
     """
-    for node in map_body_nodes(state, map_entry):
+    for node in map_scope.map_body_nodes(state, map_entry):
         if not isinstance(node, dace.nodes.NestedSDFG):
             continue
         for region in node.sdfg.all_control_flow_regions(recursive=True):
@@ -208,7 +202,7 @@ def map_body_has_lane_varying_loop(state: SDFGState, map_entry: dace.nodes.MapEn
     :returns: ``True`` if a loop of the body has a lane-varying head or symbol, at any nesting depth.
     """
     params = {str(p) for p in map_entry.map.params}
-    for node in map_body_nodes(state, map_entry):
+    for node in map_scope.map_body_nodes(state, map_entry):
         if isinstance(node, dace.nodes.NestedSDFG) and _loops_assign_lane_varying_symbols(
             node.sdfg, _inner_syms_for(node, params)
         ):
@@ -288,7 +282,7 @@ def map_body_has_tiled_param_dependent_branch(
     :returns: ``True`` if the map must be left scalar.
     """
     params = {str(p) for p in iter_vars}
-    for node in map_body_nodes(state, map_entry):
+    for node in map_scope.map_body_nodes(state, map_entry):
         if not isinstance(node, dace.nodes.NestedSDFG):
             continue
         inner_syms = _inner_syms_for(node, params)
@@ -377,7 +371,7 @@ def is_tile_eligible(state: SDFGState, map_entry: dace.nodes.MapEntry, K: int | 
     passes ``MarkTileDims`` / ``SplitMapForTileRemainder``, not here: this predicate is width
     agnostic, and the same map may be tiled at width 1 (a scalar tail) but not at width 8.)
     """
-    for node in map_body_nodes(state, map_entry):
+    for node in map_scope.map_body_nodes(state, map_entry):
         if isinstance(node, dace.nodes.NestedSDFG) and _sdfg_has_self_recurrent_assign(node.sdfg):
             return False
     if map_body_has_param_dependent_loop(state, map_entry):
@@ -595,7 +589,7 @@ def map_body_has_foreign_language_tasklet(state: SDFGState, map_entry: dace.node
     own lane-id index materialiser is not such a tasklet -- see
     :func:`is_foreign_language_tasklet`.
     """
-    for node in map_body_nodes(state, map_entry):
+    for node in map_scope.map_body_nodes(state, map_entry):
         if is_foreign_language_tasklet(node):
             return True
         if isinstance(node, dace.nodes.NestedSDFG) and any(
@@ -626,7 +620,7 @@ def map_body_copies_a_slice(state: SDFGState, map_entry: dace.nodes.MapEntry) ->
     global array into one register tile (conv_2d).
     """
     params = tuple(map_entry.map.params)
-    body = dict.fromkeys(map_body_nodes(state, map_entry))
+    body = dict.fromkeys(map_scope.map_body_nodes(state, map_entry))
     graphs: list[tuple[SDFGState, tuple[str, ...]]] = [(state, params)]
     for node in body:
         if isinstance(node, dace.nodes.NestedSDFG):
@@ -676,7 +670,7 @@ def map_body_has_library_node(state: SDFGState, map_entry: dace.nodes.MapEntry) 
     def _opaque(n: dace.nodes.Node) -> bool:
         return isinstance(n, dace.nodes.LibraryNode) and not isinstance(n, TILE_NODES)
 
-    for node in map_body_nodes(state, map_entry):
+    for node in map_scope.map_body_nodes(state, map_entry):
         if _opaque(node):
             return True
         if isinstance(node, dace.nodes.NestedSDFG) and any(_opaque(n) for n, _ in node.sdfg.all_nodes_recursive()):
@@ -775,7 +769,7 @@ def map_body_per_lane_subsets(state: SDFGState, map_entry: dace.nodes.MapEntry) 
                 desc = sdfg.arrays.get(written.data)
                 if desc is not None and not desc.transient:
                     yield PerLaneWrite(subset, sdfg, state, outer_params, desc, flat_aliases)
-        for node in map_body_nodes(state, map_entry):
+        for node in map_scope.map_body_nodes(state, map_entry):
             if isinstance(node, dace.nodes.NestedSDFG):
                 inner_iter = _inner_lane_vars(outer_params, node)
                 inner_aliases = lane_param_aliases(outer_params, node)
@@ -906,7 +900,7 @@ def map_body_has_mixed_conditional_tasklet(state: SDFGState, map_entry: dace.nod
     """True if the map body (including inside body NestedSDFGs) holds a tasklet neither
     ``SplitTasklets`` nor ``NormalizeMaskedWriteTasklets`` can lower -- see
     :func:`_tasklet_mixes_statements_with_conditional`."""
-    for node in map_body_nodes(state, map_entry):
+    for node in map_scope.map_body_nodes(state, map_entry):
         if isinstance(node, dace.nodes.Tasklet):
             if _tasklet_mixes_statements_with_conditional(node):
                 return True
@@ -1021,7 +1015,9 @@ def map_consists_of_single_nsdfg_or_no_nsdfg(graph: dace.SDFGState, map_entry: d
     :returns: ``True`` if the map contains a single NestedSDFG or no NestedSDFG.
     """
     all_nodes = [
-        k for k in map_body_nodes(graph, map_entry) if not isinstance(k, (dace.nodes.MapEntry, dace.nodes.MapExit))
+        k
+        for k in map_scope.map_body_nodes(graph, map_entry)
+        if not isinstance(k, (dace.nodes.MapEntry, dace.nodes.MapExit))
     ]
     return (len(all_nodes) == 1 and isinstance(all_nodes[0], dace.nodes.NestedSDFG)) or not any(
         isinstance(n, dace.nodes.NestedSDFG) for n in all_nodes
@@ -1039,7 +1035,9 @@ def get_single_nsdfg_inside_map(graph: dace.SDFGState, map_entry: dace.nodes.Map
     :returns: The single NestedSDFG node, or ``None``.
     """
     all_nodes = [
-        k for k in map_body_nodes(graph, map_entry) if not isinstance(k, (dace.nodes.MapEntry, dace.nodes.MapExit))
+        k
+        for k in map_scope.map_body_nodes(graph, map_entry)
+        if not isinstance(k, (dace.nodes.MapEntry, dace.nodes.MapExit))
     ]
     if len(all_nodes) == 1 and isinstance(all_nodes[0], dace.nodes.NestedSDFG):
         return all_nodes[0]

@@ -474,7 +474,7 @@ class SameWriteSetIfElseToITECFG(ppl.Pass):
                     continue
                 if not self._matches(block):
                     continue
-                self._rewrite(sdfg, block)
+                self.rewrite(block)
                 rewritten += 1
         return (fused + flattened + rewritten) or None
 
@@ -568,7 +568,7 @@ class SameWriteSetIfElseToITECFG(ppl.Pass):
         shared = {k: v for k, v in w0.items() if k in w1 and str(v) == str(w1[k])}
         return shared
 
-    def _rewrite(self, sdfg: dace.SDFG, cb: ConditionalBlock) -> None:
+    def rewrite(self, cb: ConditionalBlock) -> None:
         # Replace ``cb`` with compute-then / compute-else / apply-ITE states.
         parent = cb.parent_graph
         single_arm = len(cb.branches) == 1
@@ -589,7 +589,7 @@ class SameWriteSetIfElseToITECFG(ppl.Pass):
             compute_arm_escape_writes,
         )
 
-        escape_plan = compute_arm_escape_writes(local_sdfg, cb)
+        escape_plan = compute_arm_escape_writes(cb)
         all_escapes = escape_plan.get(0, set()) | escape_plan.get(1, set())
         if not all_escapes:
             return

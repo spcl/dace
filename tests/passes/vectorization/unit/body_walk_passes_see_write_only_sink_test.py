@@ -22,6 +22,7 @@ import dace
 from dace import SDFGState, nodes
 from dace.libraries.standard.nodes import Reduce
 from dace.sdfg.dealias import convert_legacy_nested_sdfgs
+from dace.transformation.passes.analysis.map_scope import map_body_nodes
 from dace.transformation.passes.vectorization.config import VectorizeConfig
 from dace.transformation.passes.vectorization.enums import ISA
 from dace.transformation.passes.vectorization.lift_map_reduction import LiftMapReductionToReduce, pure_wcr_map_ok
@@ -30,7 +31,6 @@ from dace.transformation.passes.vectorization.reduction_scalar_local_prep import
 from dace.transformation.passes.vectorization.stage_global_array_through_scalars import StageGlobalArrayThroughScalars
 from dace.transformation.passes.vectorization.utils.map_predicates import (
     get_single_nsdfg_inside_map,
-    map_body_nodes,
     map_consists_of_single_nsdfg_or_no_nsdfg,
 )
 from dace.transformation.passes.vectorization.utils.pass_invariants import assert_invariant, no_wcr_in_map_body

@@ -36,12 +36,12 @@ from dace.sdfg.narrowing import as_expr, as_map_entry, as_range
 from dace.sdfg.nodes import AccessNode, MapEntry, MapExit, NestedSDFG
 from dace.sdfg.state import ConditionalBlock, LoopRegion
 from dace.transformation.dataflow.wcr_conversion import nested_connector_subset
+from dace.transformation.passes.analysis.map_scope import map_body_nodes
 from dace.transformation.passes.vectorization.utils.map_predicates import (
     innermost_enclosing_map_label,
     is_innermost_map,
     is_scatter_add,
     map_body_has_tiled_param_dependent_branch,
-    map_body_nodes,
     map_tile_widths,
 )
 from dace.transformation.passes.vectorization.utils.tile_access import data_is_lane_indexed, pair_buffer
@@ -298,7 +298,7 @@ def no_wcr_in_map_body(scope: SDFG | SDFGState) -> str | None:
     its post-condition / the vectorizer's entry pre-condition.
 
     Map body = the map's scope, entry and exit excluded
-    (:func:`~dace.transformation.passes.vectorization.utils.map_predicates.map_body_nodes`); every
+    (:func:`~dace.transformation.passes.analysis.map_scope.map_body_nodes`); every
     incident edge is a body edge. The reduction-out boundary edge ``MapExit -> AccessNode`` touches
     only the exit + an outer AccessNode, not the body → not flagged: where a reduction's WCR
     legitimately lives once lifted out.
@@ -536,7 +536,7 @@ def nested_sdfg_wcr_violations(
 # K-dim pipeline invariants (require widths / K context).
 
 
-def no_widened_scalar_tasklets(sdfg: SDFG, K: int, widths: tuple[int, ...]) -> tuple[str, str] | None:
+def no_widened_scalar_tasklets(sdfg: SDFG, widths: tuple[int, ...]) -> tuple[str, str] | None:
     """No plain Python :class:`~dace.sdfg.nodes.Tasklet` inside a tile-tagged body may still read or
     write a TILE.
 
@@ -573,7 +573,7 @@ def no_widened_scalar_tasklets(sdfg: SDFG, K: int, widths: tuple[int, ...]) -> t
     return None
 
 
-def no_lane_collapsing_nested_sdfgs(sdfg: SDFG, K: int, widths: tuple[int, ...]) -> tuple[str, str] | None:
+def no_lane_collapsing_nested_sdfgs(sdfg: SDFG, widths: tuple[int, ...]) -> tuple[str, str] | None:
     """No NestedSDFG inside a tile-tagged body may read/write a TILE through a single-element
     connector.
 
@@ -615,7 +615,7 @@ def no_lane_collapsing_nested_sdfgs(sdfg: SDFG, K: int, widths: tuple[int, ...])
     return None
 
 
-def lane_dep_transients_widened(sdfg: SDFG, K: int, widths: tuple[int, ...]) -> str | None:
+def lane_dep_transients_widened(sdfg: SDFG, widths: tuple[int, ...]) -> str | None:
     """Every lane-dependent transient in a tile-tagged body NSDFG is at tile shape ``widths`` OR an
     exempt bridge name (gather idx tile / ITE materialised tile / cond broadcast tile / Scalar
     bridge). Per user example 2026-06-12: all non-scalar non-gather dims widened.

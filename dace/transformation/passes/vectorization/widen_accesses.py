@@ -941,7 +941,7 @@ class WidenAccesses(ppl.Pass):
             no_memlet_dim_mismatch(sdfg), "WidenAccesses", "memlet subset and other_subset have matching dimensionality"
         )
         assert_invariant(
-            lane_dep_transients_widened(sdfg, len(self.widths), tuple(self.widths)),
+            lane_dep_transients_widened(sdfg, tuple(self.widths)),
             "WidenAccesses",
             "lane-dep transients widened to (W_0,...,W_{K-1}) or kept as Scalar bridge",
         )
