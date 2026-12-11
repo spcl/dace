@@ -17,9 +17,10 @@ not share parallelism --
   is independent across ``i``, so it must become ``map i: { loop j }``
   (``i`` parallel, ``j`` sequential).
 
-The distribution is what the DEFAULT pipeline delivers; measured 2026-09-11, passing
-``perfect_loop_nesting=False`` reaches the identical shape on this nest, so the knob is not
-what produces it and a knob-on test pins nothing the default test does not.
+The distribution is what the DEFAULT pipeline delivers; measured 2026-09-11, the former
+``perfect_loop_nesting=False`` one-shot variant reached the identical shape on this nest, so
+the knob was not what produced it and a knob-on test pinned nothing the default test does not.
+(The knob is gone: distribution always runs to its fixpoint.)
 
 Value preservation is checked against the original (un-canonicalized)
 SDFG -- the non-transformed reference -- so the ``B[i, -1]`` wrap on the
@@ -100,9 +101,10 @@ def test_mixed_parallelism_b_keeps_sequential_j():
 def test_target_pipeline_distributes(target, map_params):
     """Each target distributes the nest: a collapsed 2D map for A, a 1-D i-map for B.
 
-    ``perfect_loop_nesting`` is ON by default (user ruling 2026-09-01, reversing the 2026-08-18
-    ruling that kept it opt-in). The 08-18 ruling existed for a defect, not for a preference:
-    ``PerfectLoopNesting`` then distributed through ``LoopFission``'s node-level grouping, which
+    Distribution always runs (the former ``perfect_loop_nesting`` knob, ON by default under the
+    2026-09-01 ruling reversing the 2026-08-18 opt-in, is gone). The 08-18 ruling existed for a
+    defect, not for a preference: the distribution then went through ``LoopFission``'s
+    node-level grouping, which
     carries no dependence distance or direction, and a single application reproduced the CloudSC
     read-modify-write miscompile (``tendency_loc_a`` rel=0.13). That path is severed -- the pass
     groups with Allen-Kennedy at block granularity and refuses what it cannot prove disjoint --

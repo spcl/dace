@@ -3,9 +3,9 @@
 
 ``DistributeLoops`` splits a loop body into one loop per strongly connected component of its
 shared dependence analysis (``canonicalize.dependences``), in dependence order. The unit half
-pins the partition rule on hand-built dependence lists: forward dependences order, backward or
-unknown ones couple, output dependences only order, cycles merge, and ties break by least member
-index. The pass half drives the corpus nests (copied from the member test files, which keep
+pins the partition rule on hand-built dependence lists: forward dependences order, backward
+flow orders its destination first, unknown ones couple, output dependences only order, cycles
+merge, and ties break by least member index. The pass half drives the corpus nests (copied from the member test files, which keep
 passing unchanged) and asserts STRUCTURE -- how many loops, in which order -- plus the values.
 """
 
@@ -82,9 +82,10 @@ def test_unknown_flow_couples():
     assert components(statements(2), [flow(0, 1, None)]) == [[0, 1]]
 
 
-def test_backward_flow_couples():
-    """A consumer reading a LATER iteration's write stays fused with its producer."""
-    assert components(statements(2), [flow(0, 1, (sp.Integer(-1),))]) == [[0, 1]]
+def test_backward_flow_orders_destination_first():
+    """A consumer reading a LATER iteration's write runs BEFORE its producer: in the fused loop
+    it reads the pre-loop value, so the consumer-first order reproduces it (read-ahead)."""
+    assert components(statements(2), [flow(0, 1, (sp.Integer(-1),))]) == [[1], [0]]
 
 
 def test_zero_anti_orders():
@@ -332,7 +333,7 @@ if __name__ == "__main__":
     test_zero_flow_orders()
     test_forward_carried_flow_orders()
     test_unknown_flow_couples()
-    test_backward_flow_couples()
+    test_backward_flow_orders_destination_first()
     test_zero_anti_orders()
     test_backward_anti_couples()
     test_forward_anti_orders()

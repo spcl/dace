@@ -24,7 +24,7 @@ from dace.transformation import transformation as xf
 from dace.transformation.passes.analysis import loop_analysis
 from dace.transformation.passes.analysis.recurrence import carried_fold, fold_identity, tasklet_symbolic_output
 from dace.transformation.passes.canonicalize.idiom_recognition.candidates import candidate_loops
-from dace.transformation.passes.canonicalize.split_statements import value_edges
+from dace.transformation.passes.canonicalize.loop_distribution import value_edges
 
 
 def fold_operator(tasklet: nodes.Tasklet, acc_conn: str, addend_conn: str) -> tuple[str, str] | None:

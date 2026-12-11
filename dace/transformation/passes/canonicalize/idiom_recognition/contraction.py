@@ -24,8 +24,8 @@ from dace.transformation.passes.analysis import loop_analysis
 from dace.transformation.passes.canonicalize.annotate_loop_kinds import CONTRACTION_TYPES
 from dace.transformation.passes.canonicalize.idiom_recognition import loop_to_einsum
 from dace.transformation.passes.canonicalize.idiom_recognition.loop_to_einsum import is_sum_tasklet
+from dace.transformation.passes.canonicalize.loop_distribution import value_edges
 from dace.transformation.passes.canonicalize.loop_iteration_value import perfect_nest
-from dace.transformation.passes.canonicalize.split_statements import value_edges
 from dace.transformation.passes.canonicalize.zero_prior import ZeroStore, zero_before_block
 
 if TYPE_CHECKING:

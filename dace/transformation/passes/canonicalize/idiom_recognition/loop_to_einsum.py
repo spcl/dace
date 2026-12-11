@@ -28,8 +28,8 @@ from dace.symbolic import pystr_to_symbolic
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation.passes.analysis import loop_analysis
 from dace.transformation.passes.canonicalize.idiom_recognition.candidates import candidate_loops
+from dace.transformation.passes.canonicalize.loop_distribution import value_edges
 from dace.transformation.passes.canonicalize.loop_iteration_value import perfect_nest, replace_loop_with_state
-from dace.transformation.passes.canonicalize.split_statements import value_edges
 from dace.transformation.passes.canonicalize.zero_prior import zero_before_block
 from dace.transformation.transformation import explicit_cf_compatible
 

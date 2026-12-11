@@ -7,7 +7,7 @@ from dace.transformation.passes.canonicalize.pipeline import PhaseFixpoint, Stag
 def first_round_stages(stages: Stages) -> Stages:
     """``stages`` with each top-level ``PhaseFixpoint`` replaced by one round of its units, under the same label.
 
-    A test that stops right after one pass (``SplitStatements``) or slices the recipe at one reads its output
+    A test that stops right after one pass (``DistributeLoops``) or slices the recipe at one reads its output
     there, and that pass may run inside a fixpoint.
     """
     flat: Stages = []

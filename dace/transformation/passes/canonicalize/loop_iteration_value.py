@@ -27,7 +27,7 @@ from dace.sdfg.state import (
     is_written,
 )
 from dace.transformation.passes.analysis import loop_analysis
-from dace.transformation.passes.canonicalize.split_statements import value_edges
+from dace.transformation.passes.canonicalize.loop_distribution import value_edges
 
 #: Evaluation steps one summary may take; a body that needs more is not a BLAS kernel.
 MAX_STEPS = 20000

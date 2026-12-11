@@ -49,7 +49,6 @@ from dace.transformation.passes.canonicalize.fuse_scopes import FuseScopes
 from dace.transformation.passes.canonicalize.guards import NormalizeGuards
 from dace.transformation.passes.canonicalize.hoist_symbol_assignments import HoistSymbolAssignments
 from dace.transformation.passes.canonicalize.idiom_recognition.carried import LiftReductions
-from dace.transformation.passes.canonicalize.idiom_recognition.conditional_last_value import ConditionalLastValue
 from dace.transformation.passes.canonicalize.idiom_recognition.conjugate_symmetric_fft import ConjugateSymmetricFFT
 from dace.transformation.passes.canonicalize.idiom_recognition.lift_break_to_find_first import LiftBreakToFindFirst
 from dace.transformation.passes.canonicalize.idiom_recognition.lift_contractions import LiftContractions
@@ -61,7 +60,7 @@ from dace.transformation.passes.canonicalize.induction_variable_substitution imp
 )
 from dace.transformation.passes.canonicalize.inline_scalar_constants import InlineScalarConstants
 from dace.transformation.passes.canonicalize.level_scheduled_loops import LevelScheduledLoops
-from dace.transformation.passes.canonicalize.loop_distribution import DistributeProducerConsumerLoop, PerfectLoopNesting
+from dace.transformation.passes.canonicalize.loop_distribution import DistributeLoops
 from dace.transformation.passes.canonicalize.merge_duplicate_reads import MergeDuplicateReads
 from dace.transformation.passes.canonicalize.merge_duplicate_scalars import MergeDuplicateScalars
 from dace.transformation.passes.canonicalize.move_loop_into_map_gated import MoveLoopIntoMapGated
@@ -87,7 +86,6 @@ from dace.transformation.passes.canonicalize.route_ordering_through_data import 
 from dace.transformation.passes.canonicalize.segment_confined_loops import SegmentConfinedLoops
 from dace.transformation.passes.canonicalize.shrink_map_local_transients import ShrinkMapLocalTransients
 from dace.transformation.passes.canonicalize.split_local_transients import SplitLocalTransients
-from dace.transformation.passes.canonicalize.split_statements import SplitStatements
 from dace.transformation.passes.canonicalize.supply_num_threads import SupplyNumThreads
 from dace.transformation.passes.canonicalize.symbol_dedup import SymbolDedup
 from dace.transformation.passes.canonicalize.symmetrize import LiftSymmetrize
@@ -112,7 +110,6 @@ from dace.transformation.passes.loop_to_reduce import (
     AccumulatorCopyChainToWCR,
 )
 from dace.transformation.passes.minimize_access_strides import MinimizeAccessStrides
-from dace.transformation.passes.move_if_into_loop import MoveIfIntoLoop
 from dace.transformation.passes.optional_arrays import OptionalArrayInference
 from dace.transformation.passes.parallelization.contracts.guarded_scatter import ScatterToGuardedMaps
 from dace.transformation.passes.parallelization.contracts.symmetric_gather import SymmetricScatterToGather
@@ -480,7 +477,7 @@ def first_lift() -> ParallelizeLoops:
     return lift
 
 
-def statement_round() -> list[ppl.Pass]:
+def statement_round(target: str = "cpu") -> list[ppl.Pass]:
     """One round of statement normalization: IV substitution, split, privatize, invariant motion, WCR normalization,
     dead dataflow."""
     promote = ScalarToSymbolPromotion()
@@ -491,7 +488,7 @@ def statement_round() -> list[ppl.Pass]:
     # A slice update ``A[S] += e`` writes ``A[S]`` in place, a read-modify-write ``AccumulatorCopyChainToWCR`` reduces
     units += [ForwardValues()]
     units += [PropagateIndexSubsets(), RemoveUnusedSymbols(), PropagateAndPrune()]
-    units += [ForwardValues(scopes=False), SplitStatements()]
+    units += [ForwardValues(scopes=False), DistributeLoops(target=target)]
     units += clean_anti_dependency_units()
     units += [LoopInvariantCodeMotion()]
     units += dead_dataflow_units()
@@ -554,7 +551,6 @@ def ingest(target: str) -> Stages:
 def normalize_statements(
     lift: bool,
     unroll_limit: int,
-    perfect_loop_nesting: bool,
     target: str,
     normalize_loop_and_map_origin: bool,
 ) -> Stages:
@@ -599,7 +595,7 @@ def normalize_statements(
     s += [
         (
             label,
-            PhaseFixpoint("statements", statement_round, NORMALIZE_ROUNDS, drivers=NORMALIZE_DRIVERS),
+            PhaseFixpoint("statements", lambda: statement_round(target), NORMALIZE_ROUNDS, drivers=NORMALIZE_DRIVERS),
         )
     ]
     # The round splits an if/else storing two elements per arm into one chain per element: each is a select now (row 5)
@@ -610,10 +606,7 @@ def normalize_statements(
     # Again after the round: an unrolled body indexed through a strength-reduced counter shows its ``a[4*i + c]``
     # copies only once induction-variable substitution has closed the counter.
     s += [(label, RerollUnrolledLoops())]
-    if perfect_loop_nesting:
-        s += [(label, PerfectLoopNesting(target=target))]
-    else:
-        s += [(label, DistributeProducerConsumerLoop()), (label, MoveIfIntoLoop(payoff=True))]
+    s += [(label, DistributeLoops(target=target))]
     s += [(label, PatternApplyOnceEverywhere([TrivialLoopElimination()]))]
     s += [(label, MinimizeAccessStrides())]
     if normalize_loop_and_map_origin:
@@ -665,7 +658,7 @@ def derive_parallelism(
     s += [(label, PromoteConstantIndexAccess(last_write=True))]
     # Before the lift: a scalar a later block reads, stored under a condition, is the value of the last iteration that
     # stored it: the loop splits at the store around a max-scan of the storing iterations
-    s += [(label, ConditionalLastValue())]
+    s += [(label, DistributeLoops(target=target))]
     # Before the lift: a guarded store of one truth value into one element is a logical reduction, not a conflict
     s += [(label, LiftReductions())]
     # Before the lift: a wrapping modulo the dependence proof would map as a modular scatter maps as its affine bands.
@@ -949,7 +942,6 @@ def build_stages(
     scatter_to_guarded_maps: bool = True,
     normalize_loop_and_map_origin: bool = True,
     assume_parallel_guards: bool = False,
-    perfect_loop_nesting: bool = True,
     target: str = "cpu",
     lift: bool = True,
     lift_copy: bool = False,
@@ -960,7 +952,7 @@ def build_stages(
     """Build the canonicalization recipe: the paper's phases in order (see the section comment above)."""
     lift, lift_copy = semantic_lifting and lift, semantic_lifting and lift_copy
     s = ingest(target)
-    s += normalize_statements(lift, unroll_limit, perfect_loop_nesting, target, normalize_loop_and_map_origin)
+    s += normalize_statements(lift, unroll_limit, target, normalize_loop_and_map_origin)
     s += lift_semantics(lift, lift_copy, interchange_carry_with_map, target)
     s += rail()
     s += derive_parallelism(
@@ -1144,12 +1136,6 @@ class CanonicalizationPipeline(ppl.Pass):
         "LoopRegion counter to a 0-based begin while keeping the stride, so every later phase sees 0-based "
         "loops (a Fortran 1:n loop as 0:n-1). On by default on both targets (see CPU_DEFAULTS).",
     )
-    perfect_loop_nesting = properties.Property(
-        dtype=bool,
-        default=True,
-        desc="Distribute a loop over its data-independent statement groups (PerfectLoopNesting) so "
-        "each statement parallelizes on its own axes. On by default.",
-    )
     wavefront = properties.Property(
         dtype=bool,
         default=True,
@@ -1200,7 +1186,6 @@ class CanonicalizationPipeline(ppl.Pass):
         scatter_to_guarded_maps: bool | None = None,
         normalize_loop_and_map_origin: bool | None = None,
         assume_parallel_guards: bool = False,
-        perfect_loop_nesting: bool = True,
         specialize_constants: dict[str, int] | None = None,
         lift: bool = True,
         lift_copy: bool = False,
@@ -1228,7 +1213,6 @@ class CanonicalizationPipeline(ppl.Pass):
             target, "normalize_loop_and_map_origin", normalize_loop_and_map_origin, fallback=True
         )
         self.assume_parallel_guards = assume_parallel_guards
-        self.perfect_loop_nesting = perfect_loop_nesting
         self.lift = lift
         self.lift_copy = lift_copy
         self.semantic_lifting = semantic_lifting
@@ -1254,7 +1238,6 @@ class CanonicalizationPipeline(ppl.Pass):
             scatter_to_guarded_maps=self.scatter_to_guarded_maps,
             normalize_loop_and_map_origin=self.normalize_loop_and_map_origin,
             assume_parallel_guards=self.assume_parallel_guards,
-            perfect_loop_nesting=self.perfect_loop_nesting,
             target=self.target,
             lift=self.lift,
             lift_copy=self.lift_copy,
@@ -1340,7 +1323,6 @@ def canonicalize(
     scatter_to_guarded_maps: bool | None = None,
     normalize_loop_and_map_origin: bool | None = None,
     assume_parallel_guards: bool = False,
-    perfect_loop_nesting: bool = True,
     specialize_constants: dict[str, int] | None = None,
     lift: bool = True,
     lift_copy: bool = False,
@@ -1362,7 +1344,6 @@ def canonicalize(
         scatter_to_guarded_maps,
         normalize_loop_and_map_origin,
         assume_parallel_guards,
-        perfect_loop_nesting,
         specialize_constants,
         lift,
         lift_copy,
@@ -1406,7 +1387,6 @@ def canonicalize_under_authority(
     scatter_to_guarded_maps: bool | None,
     normalize_loop_and_map_origin: bool | None,
     assume_parallel_guards: bool,
-    perfect_loop_nesting: bool,
     specialize_constants: dict[str, int] | None,
     lift: bool,
     lift_copy: bool,
@@ -1427,7 +1407,6 @@ def canonicalize_under_authority(
             scatter_to_guarded_maps=scatter_to_guarded_maps,
             normalize_loop_and_map_origin=normalize_loop_and_map_origin,
             assume_parallel_guards=assume_parallel_guards,
-            perfect_loop_nesting=perfect_loop_nesting,
             specialize_constants=specialize_constants,
             lift=lift,
             lift_copy=lift_copy,

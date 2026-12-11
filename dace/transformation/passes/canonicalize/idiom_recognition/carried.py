@@ -48,7 +48,7 @@ from dace.transformation.passes.canonicalize.idiom_recognition.loop_to_condition
 from dace.transformation.passes.canonicalize.idiom_recognition.mask_guarded_accumulation import (
     MaskGuardedAccumulation,
 )
-from dace.transformation.passes.canonicalize.split_statements import value_edges
+from dace.transformation.passes.canonicalize.loop_distribution import value_edges
 from dace.transformation.passes.canonicalize.value_forwarding import ForwardValues
 from dace.transformation.passes.loop_to_reduce import LoopToReduce, chase_forward_to_accum, only_read_modify_written
 

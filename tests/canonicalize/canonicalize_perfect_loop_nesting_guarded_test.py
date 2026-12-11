@@ -82,12 +82,12 @@ def test_guard_over_imperfect_nest_parallelizes_value_preserving():
 
 
 def test_refusal_leaves_sdfg_byte_identical():
-    """A pass that does not apply must not mutate the SDFG. PerfectLoopNesting used to SSA-rename
+    """A pass that does not apply must not mutate the SDFG. DistributeLoops used to SSA-rename
     every loop iterator and drop names from ``sdfg.symbols`` even when all sub-passes refused,
     because the iterator uniquification ran once more on the final (no-change) round. On a loop with
     a carried recurrence -- which it cannot perfect-nest -- ``apply_pass`` must return None and leave
     the SDFG byte-identical."""
-    from dace.transformation.passes.canonicalize.loop_distribution import PerfectLoopNesting
+    from dace.transformation.passes.canonicalize.loop_distribution import DistributeLoops
 
     @dace.program
     def carried(a: dace.float64[N]):
@@ -96,7 +96,7 @@ def test_refusal_leaves_sdfg_byte_identical():
 
     sdfg = carried.to_sdfg(simplify=True)
     before = sdfg.to_json()
-    result = PerfectLoopNesting().apply_pass(sdfg, {})
+    result = DistributeLoops().apply_pass(sdfg, {})
     assert result is None, "the carried recurrence must be refused"
     assert sdfg.to_json() == before, "refusal mutated the SDFG (iterator rename / symbol drop)"
 

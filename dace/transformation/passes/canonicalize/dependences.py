@@ -12,6 +12,7 @@ import enum
 import heapq
 import math
 from dataclasses import dataclass
+from typing import Any
 
 import sympy as sp
 
@@ -27,6 +28,7 @@ from dace.sdfg.state import (
 )
 from dace.transformation.interstate.loop_to_map import smt_proves_disjoint_boxes
 from dace.transformation.passes.analysis import loop_analysis
+from dace.transformation.passes.buffer_expansion import BufferExpansion, iteration_private_buffers
 from dace.transformation.passes.canonicalize.value_forwarding import wcr_writer
 from dace.transformation.passes.loop_fission import linear_blocks
 
@@ -150,6 +152,24 @@ def node_accesses(
         if access is not None:
             writes.append(access)
     return reads, writes
+
+
+def state_has_dropped_access(state: SDFGState) -> bool:
+    """Whether any value memlet in ``state`` touches a subset the summaries drop (not a Range).
+
+    Such an access (a frontend slice assignment's indirection subset) never reaches a
+    statement's reads or writes, so dependences between the statements of this state alone
+    would miss it: grouping must refuse rather than split on an incomplete picture. Accesses
+    inside a nested loop are that loop's own grouping problem, not this state's.
+    """
+    for edge in state.edges():
+        data = edge.data
+        if data is None or data.is_empty():
+            continue
+        for subset in (data.subset, data.other_subset):
+            if subset is not None and not isinstance(subset, subsets.Range):
+                return True
+    return False
 
 
 def scoped_accesses(
@@ -435,6 +455,32 @@ def block_accesses(
             writes.extend(node_writes)
             memlet_names.update(name for name, subset in node_reads)
             memlet_names.update(name for name, subset in node_writes)
+    # A copy edge into an access node naming another container (the frontend's slice
+    # assignments) counts under neither side above: the write belongs to this block under
+    # the destination's name, the read under the source's. Attribute both here, or a later
+    # block reading the copy sees no dependence on this block and the split miscompiles.
+    for state in states:
+        for node in state.data_nodes():
+            for edge in state.in_edges(node):
+                if edge.data is None or edge.data.is_empty():
+                    continue
+                if memlet_side_access(edge, state, read_side=False) is not None:
+                    continue
+                subset = edge.data.get_dst_subset(edge, state)
+                if isinstance(subset, subsets.Range):
+                    writes.append((node.data, subset))
+                    if wcr_writer(edge):
+                        reads.append((node.data, subset))
+            for edge in state.out_edges(node):
+                if edge.data is None or edge.data.is_empty():
+                    continue
+                if memlet_side_access(edge, state, read_side=True) is not None:
+                    continue
+                subset = edge.data.get_src_subset(edge, state)
+                if isinstance(subset, subsets.Range):
+                    reads.append((node.data, subset))
+                    if wcr_writer(edge):
+                        writes.append((node.data, subset))
     extra_arrays = region_array_reads(block, arrays)
     if charged is not None:
         extra_arrays |= charged[0]
@@ -466,6 +512,29 @@ def region_statements(body: ControlFlowRegion, axes: tuple[str, ...]) -> list[St
         reads, writes = block_accesses(block, arrays, bound, charged.get(block))
         statements.append(Statement(node=block, reads=reads, writes=writes))
     return statements
+
+
+def block_params(block: ControlFlowBlock) -> set[str]:
+    """The names ``block`` binds itself: its loop variables and map parameters.
+
+    These are a statement's scope parameters for the distance computation: two blocks whose
+    inner loops run under different iterator names (``j`` in one, ``j_1`` in the next) still
+    compare once :func:`pair_aliases` renames one side's parameters onto the other's by
+    dimension position.
+    """
+    found: set[str] = set()
+    if isinstance(block, LoopRegion) and block.loop_variable:
+        found.add(block.loop_variable)
+    states = [block] if isinstance(block, SDFGState) else list(block.states())
+    for state in states:
+        for node in state.nodes():
+            if isinstance(node, nodes.MapEntry):
+                found.update(node.map.params)
+    if not isinstance(block, SDFGState):
+        for region in block.all_control_flow_regions(recursive=True):
+            if isinstance(region, LoopRegion) and region.loop_variable:
+                found.add(region.loop_variable)
+    return found
 
 
 def loop_domain(loop: LoopRegion) -> tuple[object, object, object] | None:
@@ -580,7 +649,9 @@ def apply_aliases(expr: sp.Basic, aliases: dict[str, str]) -> sp.Basic:
     for symbol in expr.free_symbols:
         target = aliases.get(symbol.name)
         if target is not None and target != symbol.name:
-            repl[symbol] = sp.Symbol(target)
+            # Through DaCe's parser, like parsed_bound: a plain sympy Symbol never equals the
+            # typed symbol the other side parsed to, and the equality checks below would miss.
+            repl[symbol] = symbolic.pystr_to_symbolic(target)
     return expr.subs(repl) if repl else expr
 
 
@@ -745,42 +816,38 @@ def common_distance(distances: list[tuple[sp.Basic, ...] | None]) -> tuple[sp.Ba
     return first
 
 
-def dependences(body: SDFGState | ControlFlowRegion, axes: tuple[str, ...]) -> tuple[list[Statement], list[Dependence]]:
-    """The statements of ``body`` and their flow, anti and output dependences.
+def region_setup(
+    body: ControlFlowRegion, axes: tuple[str, ...]
+) -> tuple[list[Statement], list[set[str]], set[str], tuple[object, object, object, set[str], str] | None]:
+    """The statements, scope parameters, bound names and SMT oracle of a region body.
 
-    Statements are the top-level compute nodes of a state (a map entry standing for its whole
-    scope) or the body blocks of a region, in deterministic order. Every pair sharing a
-    container where at least one side writes is a dependence; its distance is the iteration
-    distance ``(dst - src)`` per axis of ``axes`` (anti dependences are reported the other
-    way round, ``(src - dst)``; see :func:`splits_cleanly`), or ``None`` when overlap is
-    certain but the distance is not. Self pairs report FLOW when a statement reads and writes one container
-    (what tells a parallel statement from a carried one) and OUTPUT when it writes one
-    twice without reading it; a same-statement read-then-write is a FLOW. Self dependences
-    on invariant transient slots report an unknown distance even when the slot is a
-    same-iteration temporary: separating those from carried accumulators is the forwarding
-    analysis's job, not this one's.
+    Each block's parameters are the names it binds itself (:func:`block_params`), so two
+    blocks iterating under different names still compare by dimension position.
     """
-    axis_names = set(axes)
-    if isinstance(body, SDFGState):
-        statements = compute_statements(body)
-        scope_params = statement_scope_params(body, statements)
-        smt: tuple[object, object, object, set[str], str] | None = None
-        state_params = {name for params in scope_params for name in params}
-        bound = set(axes) | state_params
-        params_of = [set(params) for params in scope_params]
-    elif isinstance(body, ControlFlowRegion):
-        statements = region_statements(body, axes)
-        params_of = [set() for _ in statements]
-        bound = set(axes) | varying_params(body)
-        smt = None
-        if isinstance(body, LoopRegion) and len(axes) == 1 and body.loop_variable == axes[0]:
-            domain = loop_domain(body)
-            if domain is not None:
-                start, end, step = domain
-                smt = (start, end, step, bound - axis_names, axes[0])
-    else:
-        raise TypeError(f"dependences needs an SDFGState or ControlFlowRegion, got {type(body)}")
+    statements = region_statements(body, axes)
+    params_of = [
+        block_params(statement.node) if isinstance(statement.node, ControlFlowBlock) else set()
+        for statement in statements
+    ]
+    bound = set(axes) | varying_params(body)
+    smt: tuple[object, object, object, set[str], str] | None = None
+    if isinstance(body, LoopRegion) and len(axes) == 1 and body.loop_variable == axes[0]:
+        domain = loop_domain(body)
+        if domain is not None:
+            start, end, step = domain
+            smt = (start, end, step, bound - set(axes), axes[0])
+    return statements, params_of, bound, smt
 
+
+def statement_dependences(
+    statements: list[Statement],
+    axes: tuple[str, ...],
+    params_of: list[set[str]],
+    bound: set[str],
+    smt: tuple[object, object, object, set[str], str] | None,
+) -> list[Dependence]:
+    """The flow, anti and output dependences among ``statements`` (the pair loop of :func:`dependences`)."""
+    axis_names = set(axes)
     reads_of: list[dict[str, list[subsets.Range]]] = []
     writes_of: list[dict[str, list[subsets.Range]]] = []
     for statement in statements:
@@ -855,7 +922,37 @@ def dependences(body: SDFGState | ControlFlowRegion, axes: tuple[str, ...]) -> t
                 if distance is not None and kind == DepKind.ANTI:
                     distance = tuple(symbolic.simplify(-part) for part in distance)
                 found.append(Dependence(src, dst, kind, distance))
-    return statements, found
+    return found
+
+
+def dependences(body: SDFGState | ControlFlowRegion, axes: tuple[str, ...]) -> tuple[list[Statement], list[Dependence]]:
+    """The statements of ``body`` and their flow, anti and output dependences.
+
+    Statements are the top-level compute nodes of a state (a map entry standing for its whole
+    scope) or the body blocks of a region, in deterministic order. Every pair sharing a
+    container where at least one side writes is a dependence; its distance is the iteration
+    distance ``(dst - src)`` per axis of ``axes`` (anti dependences are reported the other
+    way round, ``(src - dst)``; see :func:`splits_cleanly`), or ``None`` when overlap is
+    certain but the distance is not. Self pairs report FLOW when a statement reads and writes one container
+    (what tells a parallel statement from a carried one) and OUTPUT when it writes one
+    twice without reading it; a same-statement read-then-write is a FLOW. Self dependences
+    on invariant transient slots report an unknown distance even when the slot is a
+    same-iteration temporary: separating those from carried accumulators is the forwarding
+    analysis's job, not this one's.
+    """
+    if isinstance(body, SDFGState):
+        statements = compute_statements(body)
+        scope_params = statement_scope_params(body, statements)
+        smt: tuple[object, object, object, set[str], str] | None = None
+        state_params = {name for params in scope_params for name in params}
+        bound = set(axes) | state_params
+        params_of = [set(params) for params in scope_params]
+    elif isinstance(body, ControlFlowRegion):
+        statements, params_of, bound, smt = region_setup(body, axes)
+    else:
+        raise TypeError(f"dependences needs an SDFGState or ControlFlowRegion, got {type(body)}")
+
+    return statements, statement_dependences(statements, axes, params_of, bound, smt)
 
 
 def splits_cleanly(kind: DepKind, distance: tuple[sp.Basic, ...] | None) -> bool:
@@ -929,8 +1026,12 @@ def components(stmts: list[Statement], deps: list[Dependence]) -> list[list[int]
 
     Every dependence orders its source's component before its destination's; a flow or anti
     dependence sequential loops would violate (see :func:`splits_cleanly`) couples its statements
-    into one component instead, as does every dependence cycle. Output dependences only order:
-    the later write wins in the fused and in the distributed loop alike.
+    into one component instead, as does every dependence cycle. One flow case orders the other
+    way: when every part of its distance points backwards, the destination reads in each
+    iteration an element the source writes only in a later iteration, which the fused loop has
+    not written yet -- running the destination's component first reproduces exactly those
+    reads. Output dependences only order: the later write wins in the fused and in the
+    distributed loop alike.
 
     Components come out topologically sorted, ties broken by least member index; members within a
     component are in increasing index order. The same statements and dependences always give the
@@ -940,6 +1041,16 @@ def components(stmts: list[Statement], deps: list[Dependence]) -> list[list[int]
     successors: list[set[int]] = [set() for _ in range(count)]
     for dep in deps:
         if dep.src == dep.dst:
+            continue
+        if (
+            dep.kind == DepKind.FLOW
+            and dep.distance is not None
+            and all(symbolic.simplify(part).is_nonpositive is True for part in dep.distance)
+            and any(symbolic.simplify(part).is_negative is True for part in dep.distance)
+        ):
+            # Read-ahead: the destination's loop runs first, reading the source's elements
+            # before the source's loop writes them, as the fused loop reads them.
+            successors[dep.dst].add(dep.src)
             continue
         successors[dep.src].add(dep.dst)
         if dep.kind != DepKind.OUTPUT and not splits_cleanly(dep.kind, dep.distance):
@@ -969,3 +1080,139 @@ def components(stmts: list[Statement], deps: list[Dependence]) -> list[list[int]
             if pending[nxt] == 0:
                 heapq.heappush(ready, (first[nxt], nxt))
     return ordered
+
+
+def holds_iteration(block: ControlFlowBlock) -> bool:
+    """Whether ``block`` is or holds a loop or a map."""
+    if isinstance(block, SDFGState):
+        return any(isinstance(node, nodes.MapEntry) for node in block.nodes())
+    if not isinstance(block, ControlFlowRegion):
+        return False
+    if any(isinstance(region, LoopRegion) for region in block.all_control_flow_regions(recursive=True)):
+        return True
+    return any(isinstance(node, nodes.MapEntry) for state in block.states() for node in state.nodes())
+
+
+def expanded_subset(subset: subsets.Range, slot: Any) -> subsets.Range:
+    """``subset`` with one slot dimension indexed by ``slot`` prepended: one slot per iteration."""
+    expr = str(slot)
+    return subsets.Range([(expr, expr, 1), *subset.ndrange()])
+
+
+def expansion_candidates(loop: LoopRegion, statements: list[Statement]) -> tuple[list[str], Any] | None:
+    """The privatizable transients coupling ``loop``'s blocks, and the per-iteration slot index.
+
+    A candidate is shared by two or more statements and read and written by one of them: only
+    an accumulator one block updates and another reads couples the blocks for good, so without
+    one expanding a shared value (a loop-invariant copy) only splits off a statement and hides
+    the nest from the library lifts. The admission check is BufferExpansion's own. Pure.
+    """
+    if not loop.loop_variable:
+        return None
+    sdfg = loop.sdfg
+    seen: dict[str, int] = {}
+    accumulated: set[str] = set()
+    for statement in statements:
+        writes = {name for name, subset in statement.writes}
+        reads = {name for name, subset in statement.reads}
+        for name in writes | reads:
+            if name in sdfg.arrays:
+                seen[name] = seen.get(name, 0) + 1
+        accumulated |= writes & reads
+    shared = {name for name, count in seen.items() if count > 1}
+    transients = {name for name in shared & accumulated if sdfg.arrays[name].transient}
+    if not transients or BufferExpansion._loop_mappable(sdfg, loop):
+        return None
+    return iteration_private_buffers(sdfg, loop, shared)
+
+
+def output_merged_components(
+    statements: list[Statement],
+    deps: list[Dependence],
+    buffers: list[str],
+    axes: tuple[str, ...],
+    params_of: list[set[str]],
+    bound: set[str],
+    smt: tuple[object, object, object, set[str], str] | None,
+) -> list[list[int]]:
+    """The components of ``statements`` with overlapping writers of ``buffers`` merged into one.
+
+    A buffer two blocks write in the same iteration (an accumulator and the statement that
+    zeroes it) is judged on its unexpanded scalar -- where the later writer does not run
+    whole-after the earlier one -- so the pair stays in one component, keeping the nest's
+    init-and-accumulate shape for the lifts and the GPU sink. The merge is a synthetic
+    unknown-distance flow dependence each way, so the topological order of the merged
+    component against every other statement is the ordinary one.
+    """
+    axis_names = set(axes)
+    extra: list[Dependence] = []
+    for name in buffers:
+        writers = [
+            (index, subset)
+            for index, statement in enumerate(statements)
+            for written, subset in statement.writes
+            if written == name
+        ]
+        for first in range(len(writers)):
+            for second in range(first + 1, len(writers)):
+                src, write_src = writers[first]
+                dst, write_dst = writers[second]
+                if src != dst and subsets_may_overlap(write_src, write_dst, axis_names, bound, smt):
+                    extra.append(Dependence(src, dst, DepKind.FLOW, None))
+                    extra.append(Dependence(dst, src, DepKind.FLOW, None))
+    return components(statements, [*deps, *extra])
+
+
+def expansion_groups(loop: LoopRegion, statements: list[Statement]) -> tuple[list[list[int]], list[str]] | None:
+    """The components ``loop``'s body splits into once its coupling transients get one slot
+    per iteration, and the buffers to expand to get them -- or ``None``.
+
+    Each candidate of :func:`expansion_candidates` is judged as if indexed by the loop
+    variable (:func:`expanded_subset`); only candidates two or more of the resulting
+    components share are selected for expansion, so a container the split keeps inside one
+    component stays a scalar there. The expansion is for a producer with work to run ahead of
+    its consumer: some component before the last must hold an iteration. Pure: the caller
+    expands the selected buffers and recomputes the components on the expanded loop.
+    """
+    if not loop.loop_variable:
+        return None
+    found = expansion_candidates(loop, statements)
+    if found is None:
+        return None
+    buffers, slot = found
+    candidates = set(buffers)
+    simulated = [
+        Statement(
+            node=statement.node,
+            reads=tuple(
+                (name, expanded_subset(subset, slot) if name in candidates else subset)
+                for name, subset in statement.reads
+            ),
+            writes=tuple(
+                (name, expanded_subset(subset, slot) if name in candidates else subset)
+                for name, subset in statement.writes
+            ),
+        )
+        for statement in statements
+    ]
+    axes = (loop.loop_variable,)
+    _, params_of, bound, smt = region_setup(loop, axes)
+    simulated_deps = statement_dependences(simulated, axes, params_of, bound, smt)
+    groups = output_merged_components(simulated, simulated_deps, buffers, axes, params_of, bound, smt)
+    if len(groups) < 2:
+        return None
+    if not any(
+        holds_iteration(statements[index].node)
+        for group in groups[:-1]
+        for index in group
+        if isinstance(statements[index].node, ControlFlowBlock)
+    ):
+        return None
+    groups_of: dict[str, set[int]] = {}
+    for group_index, group in enumerate(groups):
+        for index in group:
+            for name, subset in (*simulated[index].reads, *simulated[index].writes):
+                if name in candidates:
+                    groups_of.setdefault(name, set()).add(group_index)
+    selected = [name for name in buffers if len(groups_of.get(name, ())) >= 2]
+    return (groups, selected) if selected else None

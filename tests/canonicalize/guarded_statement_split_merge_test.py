@@ -10,7 +10,7 @@ A loop whose body is a single guard wrapping several statements
 
 must canonicalize through the full split -> fuse -> merge -> hoist chain:
 
-* ``SplitStatements`` replicates the guard once per independent output so the
+* ``DistributeLoops`` replicates the guard once per independent output so the
   statements can fission (and snapshots a forward-read WAR so a
   data-*dependent*-but-splittable body fissions too);
 * ``MapFusion`` recombines the now-independent per-statement maps;
@@ -64,7 +64,7 @@ def guarded_index_dependent(a: dace.float64[N], b: dace.float64[N], c: dace.floa
 def guarded_forward_read_war(cond: dace.int32, a: dace.float64[N], d: dace.float64[N]):
     """Data-dependent but splittable: ``d`` reads ``a[i+1]`` ahead of the
     ``a[i]`` write (a forward-read WAR, TSVC s1244 shape) under a guard.
-    SplitStatements snapshots the read-ahead so the body still fissions."""
+    DistributeLoops snapshots the read-ahead so the body still fissions."""
     for i in range(N - 1):
         if cond > 0:
             d[i] = a[i] + a[i + 1]
