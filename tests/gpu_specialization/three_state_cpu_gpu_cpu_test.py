@@ -211,12 +211,13 @@ def host_branch_on_a_copied_back_scalar() -> dace.SDFG:
 
 
 def test_a_host_branch_on_a_scalar_copied_back_inside_a_mixed_loop_waits_for_the_stream():
-    """The branch condition reads ``norm_host`` on the host: the asynchronous copy filling it must have finished."""
+    """The branch condition reads ``norm_host`` on the host: the asynchronous copy filling it must have finished.
+    The loop mixes host and GPU work, so the kernel state ends with the wait itself."""
     sdfg = host_branch_on_a_copied_back_scalar()
     GPUStreamPipeline().apply_pass(sdfg, {})
     (sync_state,) = [s for s in sdfg.states() if stream_syncs(s)]
     region = sync_state.parent_graph
-    assert {e.src.label for e in region.in_edges(sync_state)} == {"kernel"}
+    assert sync_state.label == "kernel"
     assert {e.dst.label for e in region.out_edges(sync_state)} == {"branch"}
     sdfg.validate()
 

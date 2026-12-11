@@ -152,6 +152,8 @@ class NodeKind(Enum):
     NEUTRAL = 0
     GPU = 1
     CPU = 2
+    #: Holds both GPU and host work. :class:`SplitStateByGPUClass` splits such states into single-kind ones; a root
+    #: block still ``MIXED`` after it waits inside itself, by the per-component rule on stream 0
     MIXED = 3
 
 

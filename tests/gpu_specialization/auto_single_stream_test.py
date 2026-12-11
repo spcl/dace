@@ -5,8 +5,8 @@ The strategy is the new default for the GPU stream pipeline. It classifies each 
 in the SDFG hierarchy as CPU / GPU / MIXED, pins every GPU consumer to stream 0 when no MIXED
 node exists, and splices a one-node sync state between any GPU state and a CPU successor
 (or any successor reached via an iedge whose condition / assignment reads a GPU-written
-array). If any top-level node classifies as MIXED, the strategy falls back to
-:class:`PerComponentGPUStreamScheduler` and emits a ``UserWarning``.
+array). A root block that classifies as MIXED waits inside itself, after each of its states, on stream 0; every
+other block keeps the auto rule.
 
 Tests build SDFGs through the Python frontend, run ``apply_gpu_transformations``, then push them
 through the pipeline so we can inspect the *real* shape the strategy sees in production.
@@ -19,7 +19,11 @@ import numpy as np
 import pytest
 
 import dace
-from dace.transformation.passes.gpu_specialization.gpu_stream_scheduling import AutoGPUStreamScheduler
+from dace.transformation.passes.gpu_specialization.gpu_stream_scheduling import (
+    AutoGPUStreamScheduler,
+    PerComponentGPUStreamScheduler,
+    configured_stream_scheduler,
+)
 from dace.transformation.passes.gpu_specialization.helpers.gpu_helpers import GPU_STREAM_ARRAY
 from tests.utils import GPUStreamPipeline, gpu_stream_sdfg, stream_syncs
 
@@ -66,23 +70,90 @@ def mixed_host_gpu_sdfg() -> dace.SDFG:
     return outer
 
 
-def test_mixed_program_fallback_to_per_component_emits_warning():
-    """A MIXED NestedSDFG makes the auto strategy warn and delegate to :class:`PerComponentGPUStreamScheduler`."""
+def add_gpu_state(sdfg: dace.SDFG, label: str, array: str) -> dace.SDFGState:
+    """A root state with one GPU kernel that updates ``array`` in place."""
+    state = sdfg.add_state(label)
+    me, mx = state.add_map(f"{label}_map", dict(i="0:16"), schedule=dace.dtypes.ScheduleType.GPU_Device)
+    body = state.add_tasklet(f"{label}_body", {"_x": dace.float32}, {"_y": dace.float32}, "_y = _x + 1.0")
+    state.add_memlet_path(state.add_read(array), me, body, dst_conn="_x", memlet=dace.Memlet(f"{array}[i]"))
+    state.add_memlet_path(body, mx, state.add_write(array), src_conn="_y", memlet=dace.Memlet(f"{array}[i]"))
+    return state
+
+
+def test_mixed_block_waits_inside_itself_on_stream_zero():
+    """A MIXED NestedSDFG keeps the auto strategy: no fallback warning, everything on stream 0, and the mixed state
+    waits for its kernel before it ends."""
     outer = mixed_host_gpu_sdfg()
-    strategy = AutoGPUStreamScheduler()
     with warnings.catch_warnings(record=True) as caught:
         warnings.simplefilter("always")
-        GPUStreamPipeline(scheduling_strategy=strategy).apply_pass(outer, {})
+        GPUStreamPipeline(scheduling_strategy=AutoGPUStreamScheduler()).apply_pass(outer, {})
 
-    fallback_msgs = [
-        w for w in caught if "AutoGPUStreamScheduler" in str(w.message) and "falling back" in str(w.message)
-    ]
-    assert fallback_msgs, (
-        "Expected an AutoGPUStreamScheduler fallback warning when a "
-        f"NestedSDFG mixes CPU + GPU work. Got: {[str(w.message) for w in caught]}"
-    )
-    # Per-component wiring landed: gpu_streams allocated.
-    assert GPU_STREAM_ARRAY in outer.arrays
+    assert not [w for w in caught if "falling back" in str(w.message)]
+    streams = {
+        n.gpu_stream_id
+        for n, parent in outer.all_nodes_recursive()
+        if isinstance(n, dace.nodes.Node) and n.gpu_stream_id is not None
+    }
+    assert streams == {0}
+    mixed = [state for nsdfg in outer.all_sdfgs_recursive() for state in nsdfg.states() if state.label == "mixed"]
+    assert len(mixed) == 1 and stream_syncs(mixed[0]), "the mixed state waits for the kernel it issued"
+
+
+def test_gpu_states_around_a_mixed_block_keep_the_auto_rule():
+    """GPU states before and after a MIXED state get no sync between them: only the mixed block waits inside."""
+    outer = mixed_host_gpu_sdfg()
+    main = next(s for s in outer.states() if s.label == "main")
+    g1, g2 = add_gpu_state(outer, "g1", "A"), add_gpu_state(outer, "g2", "A")
+    g3, g4 = add_gpu_state(outer, "g3", "B"), add_gpu_state(outer, "g4", "B")
+    outer.add_edge(g1, g2, dace.InterstateEdge())
+    outer.add_edge(g2, main, dace.InterstateEdge())
+    outer.add_edge(main, g3, dace.InterstateEdge())
+    outer.add_edge(g3, g4, dace.InterstateEdge())
+    outer.start_block = outer.node_id(g1)
+
+    GPUStreamPipeline(scheduling_strategy=AutoGPUStreamScheduler()).apply_pass(outer, {})
+
+    for src, dst in ((g1, g2), (g3, g4)):
+        assert outer.out_edges(src)[0].dst is dst, f"no sync state between the GPU states {src} and {dst}"
+        assert not stream_syncs(src), f"{src} waits for nothing: stream 0 orders {dst} after it"
+    mixed = [state for nsdfg in outer.all_sdfgs_recursive() for state in nsdfg.states() if state.label == "mixed"]
+    assert stream_syncs(mixed[0])
+    assert {
+        n.gpu_stream_id
+        for n, parent in outer.all_nodes_recursive()
+        if isinstance(n, dace.nodes.Node) and n.gpu_stream_id is not None
+    } == {0}
+
+
+def test_configured_stream_scheduler_builds_the_named_strategy():
+    with dace.config.set_temporary("compiler", "cuda", "gpu_stream_scheduler", value="per_component"):
+        assert isinstance(configured_stream_scheduler(), PerComponentGPUStreamScheduler)
+    with dace.config.set_temporary("compiler", "cuda", "gpu_stream_scheduler", value="auto"):
+        assert isinstance(configured_stream_scheduler(), AutoGPUStreamScheduler)
+    with dace.config.set_temporary("compiler", "cuda", "gpu_stream_scheduler", value="per_state"):
+        assert isinstance(configured_stream_scheduler(), PerComponentGPUStreamScheduler)
+    with dace.config.set_temporary("compiler", "cuda", "gpu_stream_scheduler", value="per_kernel"):
+        with pytest.raises(ValueError, match="choose one of auto, per_component, per_state"):
+            configured_stream_scheduler()
+
+
+def test_per_state_puts_every_component_on_stream_zero():
+    """``per_state`` is the per-component rule on one stream: two independent kernels share stream 0."""
+    outer = dace.SDFG("two_components")
+    outer.add_array("A", [16], dace.float32, storage=dace.dtypes.StorageType.GPU_Global)
+    outer.add_array("B", [16], dace.float32, storage=dace.dtypes.StorageType.GPU_Global)
+    state = add_gpu_state(outer, "both", "A")
+    me, mx = state.add_map("b_map", dict(i="0:16"), schedule=dace.dtypes.ScheduleType.GPU_Device)
+    body = state.add_tasklet("b_body", {"_x": dace.float32}, {"_y": dace.float32}, "_y = _x + 1.0")
+    state.add_memlet_path(state.add_read("B"), me, body, dst_conn="_x", memlet=dace.Memlet("B[i]"))
+    state.add_memlet_path(body, mx, state.add_write("B"), src_conn="_y", memlet=dace.Memlet("B[i]"))
+
+    with dace.config.set_temporary("compiler", "cuda", "gpu_stream_scheduler", value="per_state"):
+        GPUStreamPipeline(scheduling_strategy=configured_stream_scheduler()).apply_pass(outer, {})
+
+    streams = {n.gpu_stream_id for n in state.nodes() if n.gpu_stream_id is not None}
+    assert streams == {0}
+    assert stream_syncs(state), "the state waits for its kernels before it ends"
 
 
 def nested_host_level(parent_read: bool):
@@ -486,7 +557,10 @@ def test_wired_stream_array_validates_without_an_uninitialized_transient_warning
 
 
 if __name__ == "__main__":
-    test_mixed_program_fallback_to_per_component_emits_warning()
+    test_mixed_block_waits_inside_itself_on_stream_zero()
+    test_gpu_states_around_a_mixed_block_keep_the_auto_rule()
+    test_configured_stream_scheduler_builds_the_named_strategy()
+    test_per_state_puts_every_component_on_stream_zero()
     test_a_nested_host_level_waits_only_before_its_internal_host_read()
     test_a_nested_host_level_exposes_gpu_work_to_its_parents_host_read()
     test_a_nested_host_level_parent_read_numerics()
