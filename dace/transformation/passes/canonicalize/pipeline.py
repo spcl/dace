@@ -83,7 +83,6 @@ from dace.transformation.passes.canonicalize.reorder_state_for_loop_fusion impor
 from dace.transformation.passes.canonicalize.require_structured_control_flow import RequireStructuredControlFlow
 from dace.transformation.passes.canonicalize.reroll_unrolled_loops import RerollUnrolledLoops
 from dace.transformation.passes.canonicalize.route_ordering_through_data import RouteOrderingThroughData
-from dace.transformation.passes.canonicalize.segment_confined_loops import SegmentConfinedLoops
 from dace.transformation.passes.canonicalize.shrink_map_local_transients import ShrinkMapLocalTransients
 from dace.transformation.passes.canonicalize.split_local_transients import SplitLocalTransients
 from dace.transformation.passes.canonicalize.supply_num_threads import SupplyNumThreads
@@ -707,11 +706,11 @@ def derive_parallelism(
     guards = Config.get_bool("optimizer", "canonicalization", "guards")
     # A scatter through per-column injective index tables: the short corner loop goes outside, each corner's element
     # loop maps without atomics (declared ``COLUMN_INJECTIVE``, or behind a check that the columns increase)
-    s += [(label, VersionUnderPremises(guards=guards, disjoint=False))]
+    s += [(label, VersionUnderPremises(guards=guards, disjoint=False, segments=False))]
     if guards:
         s += [(label, ParallelizeUnderConstraint(assume_constraint=assume_parallel_guards, lift_reductions=lift))]
         # A loop that updates one segment of a container per iteration, on a check that the segments are disjoint
-        s += [(label, VersionUnderPremises(columns=False))]
+        s += [(label, VersionUnderPremises(columns=False, segments=False))]
     # On the CPU before the accumulators become reductions: a scatter update (``A[idx[i]] += v``) is versioned on the
     # check that its slots are distinct (a plain map), its fallback still the loop the reduction passes below lift. On
     # the GPU after them, as before update versioning: an update (an operator chain too) is the reduction, atomics with
@@ -764,8 +763,8 @@ def derive_parallelism(
     # checks the data facts its segment confinement rests on (nfa_frontier's components).
     if guards:
         # A nest that reads one part of a container and writes another, on an O(1) check that the parts are apart
-        s += [(label, VersionUnderPremises(columns=False))]
-        s += [(label, _ThenIfChanged([(SegmentConfinedLoops(), True)], symbol_phase()))]
+        s += [(label, VersionUnderPremises(columns=False, segments=False))]
+        s += [(label, _ThenIfChanged([(VersionUnderPremises(columns=False, disjoint=False), True)], symbol_phase()))]
     # A level-scheduled row loop (sparse triangular solve) lifts on a declared level schedule, else behind the entry
     # guard that checks it (the pass reads config ``guards`` itself).
     s += [(label, _ThenIfChanged([(LevelScheduledLoops(), True)], symbol_phase()))]

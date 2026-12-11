@@ -50,7 +50,6 @@ from dace.sdfg.state import ConditionalBlock, ControlFlowBlock, ControlFlowRegio
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation.interstate.loop_to_map import LoopToMap, Refusal, loop_varying_symbols
 from dace.transformation.passes.analysis import loop_analysis
-from dace.transformation.passes.canonicalize.segment_confined_loops import SegmentLoop
 from dace.transformation.passes.loop_specialization import (
     evaluate_before,
     invariant_host,
@@ -653,6 +652,9 @@ def segment_write(loop: LoopRegion, sdfg: SDFG) -> tuple[str, OrderedSet[str]] |
         return None
     if loop_analysis.get_init_assignment(loop) is None:
         return None
+    # avoid an import cycle (versioning imports attached from this module)
+    from dace.transformation.passes.parallelization.contracts.versioning import SegmentLoop
+
     analysis = SegmentLoop(sdfg, loop)
     writes, reads = non_transient_accesses(loop)
     pointers: OrderedSet[str] = OrderedSet()

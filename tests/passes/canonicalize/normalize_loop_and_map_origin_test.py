@@ -200,7 +200,7 @@ def segment_sweep(ptr: dace.int64[N + 1], vals: dace.float64[N * 4], out: dace.f
             out[c] = out[c] + vals[k]
 
 
-# Reproducer: NormalizeIterationDomains rebased a CSR segment loop by its data-loaded begin (k in range(ptr[c], ptr[c+1]) -> k + ptr_c), hiding the segment SegmentConfinedLoops proves confinement on (segment_confined_loops frontier_walk, CI 5b74516f70)
+# Reproducer: NormalizeIterationDomains rebased a CSR segment loop by its data-loaded begin (k in range(ptr[c], ptr[c+1]) -> k + ptr_c), hiding the segment the segment-confined row proves confinement on (segment_confined_loops frontier_walk, CI 5b74516f70)
 def test_a_begin_a_symbol_set_on_an_interstate_edge_places_stays():
     sdfg = segment_sweep.to_sdfg(simplify=True)
     begins = {loop.loop_variable: str(loop_analysis.get_init_assignment(loop)) for loop in _loops(sdfg)}
