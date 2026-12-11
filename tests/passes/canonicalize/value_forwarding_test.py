@@ -134,7 +134,7 @@ def test_view_source_refuses():
 def test_source_written_between_refuses():
     """A write to the source between the copy and the read keeps the copy."""
     sdfg = shifted_copy_sdfg(write_between=True)
-    assert vf.source_written_between(sdfg, "q", sdfg.start_block)
+    assert vf.source_written_between("q", sdfg.start_block)
     matches = [value for value in vf.reaching_writes(sdfg).values() if isinstance(value, Copy) and value.src == "q"]
     assert not matches
 
