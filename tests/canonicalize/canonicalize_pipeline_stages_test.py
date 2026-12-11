@@ -25,9 +25,9 @@ from dace.properties import CodeBlock
 from dace.sdfg import nodes
 from dace.sdfg.state import ConditionalBlock, ControlFlowRegion, LoopRegion
 from dace.transformation import pass_pipeline as ppl
-from dace.transformation.interstate.move_map_invariant_if_up import hoist_invariant_guards
 from dace.transformation.passes.canonicalize import pipeline as canon_pipeline
 from dace.transformation.passes.canonicalize.fuse_scopes import FuseScopes
+from dace.transformation.passes.canonicalize.guards import hoist_invariant_guards
 from dace.transformation.passes.canonicalize.pipeline import (
     PhaseFixpoint,
     PropagateAndPrune,

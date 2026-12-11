@@ -16,7 +16,7 @@ must canonicalize through the full split -> fuse -> merge -> hoist chain:
 * ``MapFusion`` recombines the now-independent per-statement maps;
 * ``ConditionFusion`` merges the replicated ``if cond: st1`` / ``if cond: st2``
   back into one ``if cond: {st1; st2}``;
-* ``MoveMapInvariantIfUp`` / ``MoveLoopInvariantIfUp`` hoist a map-invariant
+* ``hoist_map_invariant_guards`` / ``MoveLoopInvariantIfUp`` hoist a map-invariant
   guard out of the map (``if cond: { map: {st1; st2} }``); an index-dependent
   guard that cannot hoist stays merged *inside* the map
   (``map[i]: { if i%2==0: {st1; st2} }``).
@@ -33,7 +33,7 @@ import pytest
 import dace
 from dace.sdfg import nodes
 from dace.sdfg.state import ConditionalBlock
-from dace.transformation.interstate.move_map_invariant_if_up import hoist_invariant_guards
+from dace.transformation.passes.canonicalize.guards import hoist_invariant_guards
 from dace.transformation.passes.canonicalize.pipeline import canonicalize
 from dace.transformation.passes.scope_write_through import copy_map_input
 

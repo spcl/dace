@@ -1,6 +1,6 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
 """Equal invariant guards around unguarded work unswitch together out of a loop (``MoveLoopInvariantIfUp``) or a
-map (``MoveMapInvariantIfUp``): ``if c: A; B; if c: C`` becomes ``if c: {A; B; C} else: {B}``."""
+map (row 2, ``hoist_map_invariant_guards``): ``if c: A; B; if c: C`` becomes ``if c: {A; B; C} else: {B}``."""
 
 import numpy as np
 
@@ -8,7 +8,7 @@ import dace
 from dace.sdfg import nodes
 from dace.sdfg.state import ConditionalBlock, ControlFlowRegion, LoopRegion
 from dace.transformation.interstate.move_loop_invariant_if_up import MoveLoopInvariantIfUp
-from dace.transformation.interstate.move_map_invariant_if_up import MoveMapInvariantIfUp
+from dace.transformation.passes.canonicalize.guards import hoist_map_invariant_guards
 from dace.transformation.passes.canonicalize.pipeline import canonicalize
 
 N = dace.symbol("N")
@@ -157,7 +157,7 @@ def test_equal_invariant_guards_unswitch_out_of_a_map():
     sdfg = equal_guards_in_map.to_sdfg(simplify=True)
     canonicalize(sdfg, validate=True)
     # Canonicalize hoists invariant guards above their maps itself (owner ruling 12-02, r4): nothing is left to move
-    assert MoveMapInvariantIfUp().apply_pass(sdfg, {}) is None
+    assert hoist_map_invariant_guards(sdfg) is None
     guard = next(b for b in sdfg.nodes() if isinstance(b, ConditionalBlock))
     maps = [
         sum(isinstance(n, nodes.MapEntry) for n, parent in arm.all_nodes_recursive()) for cond, arm in guard.branches
@@ -171,7 +171,7 @@ def test_guards_not_provably_equal_unswitch_apart():
     never merged into one guard. Canonicalize hoists both itself (owner ruling 12-02, r4)."""
     sdfg = unequal_guards_in_map.to_sdfg(simplify=True)
     canonicalize(sdfg, validate=True)
-    assert MoveMapInvariantIfUp().apply_pass(sdfg, {}) is None
+    assert hoist_map_invariant_guards(sdfg) is None
     guards = [b for b in sdfg.nodes() if isinstance(b, ConditionalBlock)]
     assert sorted(guard.branches[0][0].as_string for guard in guards) == ["(C > 0)", "(C > 1)"]
     assert_same_outputs(sdfg, unequal_guards_in_map, values=(2, 1, 0))
@@ -210,7 +210,7 @@ def test_work_reading_a_guards_in_place_value_keeps_the_guard_in_the_map():
     state.add_memlet_path(last, exit_node, state.add_write("b"), src_conn="o", memlet=dace.Memlet("b[i]"))
     sdfg.validate()
 
-    MoveMapInvariantIfUp().apply_pass(sdfg, {})
+    hoist_map_invariant_guards(sdfg)
 
     sdfg.validate()
     assert state in sdfg.nodes()
@@ -247,7 +247,7 @@ def test_the_arm_without_the_guard_drops_the_access_node_it_wrote():
     state.add_memlet_path(written, exit_node, state.add_write("b"), memlet=dace.Memlet("b[0:4]"))
     sdfg.validate()
 
-    assert MoveMapInvariantIfUp().apply_pass(sdfg, {}) == 1
+    assert hoist_map_invariant_guards(sdfg) == 1
 
     sdfg.validate()
     for c, want in ((1, 6.0), (0, 5.0)):
@@ -290,7 +290,7 @@ def test_the_arm_without_a_token_ordered_guard_drops_the_guard_and_its_token():
     state.add_dependency(work, nest)
     sdfg.validate()
 
-    assert MoveMapInvariantIfUp().apply_pass(sdfg, {}) == 1
+    assert hoist_map_invariant_guards(sdfg) == 1
 
     sdfg.validate()
     for c, want in ((1, 6.0), (0, 5.0)):
@@ -330,7 +330,7 @@ def test_the_arm_without_an_in_place_guard_keeps_the_value_it_read():
     state.add_memlet_path(nest, exit_node, state.add_write("b"), src_conn="y", memlet=dace.Memlet("b[0:4]"))
     sdfg.validate()
 
-    assert MoveMapInvariantIfUp().apply_pass(sdfg, {}) == 1
+    assert hoist_map_invariant_guards(sdfg) == 1
 
     sdfg.validate()
     for c, extra in ((1, 1.0), (0, 0.0)):

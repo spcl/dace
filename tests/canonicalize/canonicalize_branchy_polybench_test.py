@@ -37,7 +37,7 @@ import pytest
 import dace
 from dace.sdfg import nodes
 from dace.sdfg.state import ConditionalBlock, LoopRegion
-from dace.transformation.interstate.move_map_invariant_if_up import hoist_invariant_guards
+from dace.transformation.passes.canonicalize.guards import hoist_invariant_guards
 from dace.transformation.passes.canonicalize.pipeline import canonicalize
 
 N = dace.symbol("N")
@@ -291,7 +291,7 @@ def test_loop_invariant_guard_over_inner_hoisted_to_top():
     """The invariant ``if lim < N`` guard (condition reads only outer-SDFG
     symbols ``lim``, ``N``, never the map parameters) is hoisted out of the
     fully-parallel ``i, j`` nest to the SDFG top level. The nest collapses to a
-    single ``map[i, j]`` carrying the guard in its body; ``MoveMapInvariantIfUp``
+    single ``map[i, j]`` carrying the guard in its body; ``hoist_map_invariant_guards``
     then lifts the guard out, one map copy per branch -- leaving exactly one
     top-level ``ConditionalBlock`` whose branches are clean unconditional
     parallel maps."""

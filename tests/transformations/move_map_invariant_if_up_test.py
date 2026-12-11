@@ -1,5 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
-"""``MoveMapInvariantIfUp``: hoisting a map-invariant guard out of its map.
+"""Row 2 (``hoist_map_invariant_guards``): hoisting a map-invariant guard out of its map.
 
 Covers the single-map case, the map-chain case (the guard lands between the
 maps), and the negative cases where the guard is genuinely per-element and must
@@ -15,7 +15,7 @@ import dace
 from dace.sdfg import nodes
 from dace.sdfg import utils as sdutil
 from dace.sdfg.state import ConditionalBlock
-from dace.transformation.interstate.move_map_invariant_if_up import MoveMapInvariantIfUp
+from dace.transformation.passes.canonicalize.guards import hoist_map_invariant_guards
 from tests.cfg_tree import assert_tree_matches_a_reset, spy_on_resets
 
 N = 8
@@ -70,7 +70,7 @@ def test_chain_guard_lands_between_maps():
     a = np.array([1.0, -1.0] * (N // 2))
     before = _run(sdfg, a=a)
 
-    assert MoveMapInvariantIfUp().apply_pass(sdfg, {}) == 1
+    assert hoist_map_invariant_guards(sdfg) == 1
     sdfg.validate()
     # Still inside the outer map (it reads a[i]), no longer inside the inner one.
     assert _guard_depth(sdfg) == 1
@@ -93,7 +93,7 @@ def test_chain_guard_value_preserving_both_branches():
     a = np.array([1.0, -1.0] * (N // 2))
     before = _run(sdfg, a=a)
 
-    assert MoveMapInvariantIfUp().apply_pass(sdfg, {}) == 1
+    assert hoist_map_invariant_guards(sdfg) == 1
     sdfg.validate()
     after = _run(sdfg, a=a)
     assert np.allclose(after, before, rtol=1e-9, atol=1e-9, equal_nan=True)
@@ -115,7 +115,7 @@ def test_symbolic_condition_leaves_every_map():
                     b[i, j] = 1.0
 
     sdfg = kern_symbolic_condition_leaves_every_map.to_sdfg(simplify=True)
-    assert MoveMapInvariantIfUp().apply_pass(sdfg, {}) == 2, "one hoist per map level"
+    assert hoist_map_invariant_guards(sdfg) == 2, "one hoist per map level"
     sdfg.validate()
     assert _guard_depth(sdfg) == 0, "a fully invariant guard must clear the whole chain"
 
@@ -142,7 +142,7 @@ def test_inner_param_dependent_guard_is_not_hoisted():
     sdfg = kern_inner_param_dependent_guard_is_not_hoisted.to_sdfg(simplify=True)
     before = copy.deepcopy(sdfg)
     a = np.array([1.0, -1.0] * (N // 2))
-    assert MoveMapInvariantIfUp().apply_pass(sdfg, {}) is None
+    assert hoist_map_invariant_guards(sdfg) is None
     assert np.allclose(_run(sdfg, a=a), _run(before, a=a), rtol=1e-9, atol=1e-9, equal_nan=True)
 
 
@@ -157,7 +157,7 @@ def test_two_dimensional_guard_is_not_hoisted():
                     b[i, j] = 1.0
 
     sdfg = kern_two_dimensional_guard_is_not_hoisted.to_sdfg(simplify=True)
-    assert MoveMapInvariantIfUp().apply_pass(sdfg, {}) is None
+    assert hoist_map_invariant_guards(sdfg) is None
 
 
 def test_collapsed_map_checks_every_parameter():
@@ -171,7 +171,7 @@ def test_collapsed_map_checks_every_parameter():
                 b[i, j] = 1.0
 
     sdfg = kern_collapsed_map_checks_every_parameter.to_sdfg(simplify=True)
-    assert MoveMapInvariantIfUp().apply_pass(sdfg, {}) is None, "j is a parameter of the collapsed map"
+    assert hoist_map_invariant_guards(sdfg) is None, "j is a parameter of the collapsed map"
 
 
 def test_collapsed_map_invariant_condition_hoists():
@@ -185,7 +185,7 @@ def test_collapsed_map_invariant_condition_hoists():
                 b[i, j] = 1.0
 
     sdfg = kern_collapsed_map_invariant_condition_hoists.to_sdfg(simplify=True)
-    assert MoveMapInvariantIfUp().apply_pass(sdfg, {}) is not None
+    assert hoist_map_invariant_guards(sdfg) is not None
     sdfg.validate()
     assert _guard_depth(sdfg) == 0, "a single collapsed map has no chain to stall in"
 
@@ -202,7 +202,7 @@ def test_no_match_leaves_graph_untouched():
 
     sdfg = kern_no_match_leaves_graph_untouched.to_sdfg(simplify=True)
     before = sdfg.to_json()
-    assert MoveMapInvariantIfUp().apply_pass(sdfg, {}) is None
+    assert hoist_map_invariant_guards(sdfg) is None
     assert sdfg.to_json() == before, "no-apply must be a no-op on the graph"
 
 
@@ -221,7 +221,7 @@ def test_guard_whose_branch_holds_a_map_is_value_preserving():
     sdfg = kern_guard_whose_branch_holds_a_map_is_value_preserving.to_sdfg(simplify=True)
     a = np.array([1.0, -1.0] * (N // 2))
     before = _run(sdfg, a=a)
-    MoveMapInvariantIfUp().apply_pass(sdfg, {})
+    hoist_map_invariant_guards(sdfg)
     sdfg.validate()
     after = _run(sdfg, a=a)
     assert np.allclose(after, before, rtol=1e-9, atol=1e-9, equal_nan=True)
@@ -248,7 +248,7 @@ def test_body_defined_condition_symbol_is_never_stranded():
                     b[i, j] = 1.0
 
     sdfg = kern_body_defined_condition_symbol_is_never_stranded.to_sdfg(simplify=True)
-    assert MoveMapInvariantIfUp().apply_pass(sdfg, {}) == 1, "must stop at the map its condition reads"
+    assert hoist_map_invariant_guards(sdfg) == 1, "must stop at the map its condition reads"
     sdfg.validate()
     # Code generation resolves every free symbol -- this is what regressed.
     sdfg.generate_code()
@@ -276,10 +276,10 @@ def test_require_full_hoist_refuses_a_partial_hoist():
 
     sdfg = kern_require_full_hoist_refuses_a_partial_hoist.to_sdfg(simplify=True)
     before = sdfg.to_json()
-    assert MoveMapInvariantIfUp(require_full_hoist=True).apply_pass(sdfg, {}) is None
+    assert hoist_map_invariant_guards(sdfg, require_full_hoist=True) is None
     assert sdfg.to_json() == before, "declining must not mutate the graph"
     # The permissive (CPU) mode does take it.
-    assert MoveMapInvariantIfUp().apply_pass(sdfg, {}) == 1
+    assert hoist_map_invariant_guards(sdfg) == 1
 
 
 # Reproducer: Fix adi/gemver/ludcmp miscompiles; canonicalization stage-order (a47792b2a1)
@@ -295,7 +295,7 @@ def test_require_full_hoist_takes_a_whole_chain_hoist():
                     b[i, j] = 1.0
 
     sdfg = kern_require_full_hoist_takes_a_whole_chain_hoist.to_sdfg(simplify=True)
-    assert MoveMapInvariantIfUp(require_full_hoist=True).apply_pass(sdfg, {}) == 2
+    assert hoist_map_invariant_guards(sdfg, require_full_hoist=True) == 2
     sdfg.validate()
     assert _guard_depth(sdfg) == 0
 
@@ -330,11 +330,11 @@ def test_does_not_ping_pong_with_move_if_into_map():
 
     for _round in range(4):
         pushed = PatternMatchAndApplyRepeated([MoveIfIntoMap()]).apply_pass(sdfg, {})
-        hoisted = MoveMapInvariantIfUp().apply_pass(sdfg, {})
+        hoisted = hoist_map_invariant_guards(sdfg)
         if not pushed and not hoisted:
             break
     else:
-        pytest.fail("MoveIfIntoMap and MoveMapInvariantIfUp did not converge")
+        pytest.fail("MoveIfIntoMap and hoist_map_invariant_guards did not converge")
 
     sdfg.validate()
     out = np.zeros((N, N))
@@ -357,7 +357,7 @@ def test_partial_hoist_over_a_branch_with_maps_is_refused():
     sdfg = kern_partial_hoist_over_a_branch_with_maps_is_refused.to_sdfg(simplify=True)
     before = sdfg.to_json()
     # ``a[i]`` cannot clear ``map i``, and its branch holds ``map j``.
-    assert MoveMapInvariantIfUp().apply_pass(sdfg, {}) is None
+    assert hoist_map_invariant_guards(sdfg) is None
     assert sdfg.to_json() == before, "refusing must not mutate the graph"
 
 
@@ -400,7 +400,7 @@ def test_unrelated_dataflow_in_the_state_blocks_the_hoist():
     st.add_edge(st.add_access("c"), None, st.add_access("d"), None, dace.Memlet("c[0:%d]->[0:%d]" % (N, N)))
 
     before = sdfg.to_json()
-    assert MoveMapInvariantIfUp().apply_pass(sdfg, {}) is None, "must not sweep unrelated dataflow into the guard"
+    assert hoist_map_invariant_guards(sdfg) is None, "must not sweep unrelated dataflow into the guard"
     assert sdfg.to_json() == before
 
 
@@ -415,8 +415,8 @@ def test_idempotent():
                     b[i, j] = 1.0
 
     sdfg = kern_idempotent.to_sdfg(simplify=True)
-    assert MoveMapInvariantIfUp().apply_pass(sdfg, {}) == 1
-    assert MoveMapInvariantIfUp().apply_pass(sdfg, {}) is None
+    assert hoist_map_invariant_guards(sdfg) == 1
+    assert hoist_map_invariant_guards(sdfg) is None
     sdfg.validate()
 
 
@@ -434,7 +434,7 @@ def test_hoisting_through_every_map_level_keeps_the_cfg_list_of_a_fresh_reset(mo
 
     sdfg = kern_hoisting_through_every_map_level_keeps_the_cfg_list_of_a_fresh_reset.to_sdfg(simplify=True)
     resets = spy_on_resets(monkeypatch)
-    assert MoveMapInvariantIfUp().apply_pass(sdfg, {}) == 2
+    assert hoist_map_invariant_guards(sdfg) == 2
     monkeypatch.undo()
     assert resets == []
     assert_tree_matches_a_reset(sdfg)
@@ -478,7 +478,7 @@ def test_guard_lifted_between_maps_keeps_the_type_of_its_symbol():
         return sdfg
 
     sdfg = build("float_guard_lifted")
-    assert MoveMapInvariantIfUp().apply_pass(sdfg, {}) is not None
+    assert hoist_map_invariant_guards(sdfg) is not None
     b = np.zeros((3, 3), dtype=np.int64)
     sdfg(a=np.array([0.7]), b=b)
     assert (b == 1).all()
@@ -487,7 +487,7 @@ def test_guard_lifted_between_maps_keeps_the_type_of_its_symbol():
 def test_swapped_symbols_resolve_simultaneously():
     """Inner ``i``, ``j`` bound to outer ``j``, ``i``: resolving one name must not rewrite the other a second time."""
     from dace.properties import CodeBlock
-    from dace.transformation.interstate.move_map_invariant_if_up import resolve_through_mapping
+    from dace.transformation.passes.canonicalize.guards import resolve_through_mapping
 
     resolved, free = resolve_through_mapping(CodeBlock("i < j + 1"), {"i": "j", "j": "i"})
     assert dace.symbolic.guards_equal(resolved, "j < i + 1")
@@ -515,7 +515,7 @@ def test_maps_writing_one_access_node_are_not_split_off():
         state.remove_node(other)
     sdfg.validate()
 
-    MoveMapInvariantIfUp().apply_pass(sdfg, {})
+    hoist_map_invariant_guards(sdfg)
 
     sdfg.validate()
     expected = np.zeros((N, N))
@@ -554,7 +554,7 @@ def test_guard_on_a_value_the_map_body_stages_is_not_hoisted():
     state.add_memlet_path(node, mx, state.add_write("b"), src_conn="b", memlet=dace.Memlet("b[i]"))
     sdfg.validate()
 
-    assert MoveMapInvariantIfUp().apply_pass(sdfg, {}) is None
+    assert hoist_map_invariant_guards(sdfg) is None
     a, b = np.array([1.0, -1.0] * (N // 2)), np.zeros(N)
     sdfg(a=a, b=b)
     assert np.array_equal(b, (a > 0).astype(np.float64))
@@ -593,11 +593,11 @@ def test_guard_on_a_value_the_state_copies_in_beside_the_map_is_not_hoisted():
     state.add_memlet_path(node, mx, state.add_write("b"), src_conn="b", memlet=dace.Memlet("b[0:N]", dynamic=True))
     sdfg.validate()
 
-    assert MoveMapInvariantIfUp().apply_pass(sdfg, {}) is None
+    assert hoist_map_invariant_guards(sdfg) is None
 
 
-def test_apply_to_map_hoists_only_the_given_maps_guard():
-    """Two maps under liftable guards in one state: ``apply_to_map`` lifts the first one's guard, not the other's."""
+def test_target_map_hoists_only_the_given_maps_guard():
+    """Two maps under liftable guards in one state: targeting the first map lifts its guard, not the other's."""
 
     @dace.program
     def kern_two_guarded_maps(g: dace.int64, b: dace.float64[N], c: dace.float64[N]):
@@ -614,13 +614,13 @@ def test_apply_to_map_hoists_only_the_given_maps_guard():
     first, second = sorted((n for n in state.nodes() if isinstance(n, nodes.MapEntry)), key=lambda n: n.map.label)
     reference = copy.deepcopy(sdfg)
 
-    assert MoveMapInvariantIfUp().apply_to_map(state, first)
+    assert hoist_map_invariant_guards(sdfg, target=first)
 
     sdfg.validate()
     assert len([b for b in sdfg.nodes() if isinstance(b, ConditionalBlock)]) == 1
     (still_guarded,) = [st for st in sdfg.states() if second in st.nodes()]
     assert still_guarded.parent_graph is sdfg
-    assert MoveMapInvariantIfUp().apply_to_map(still_guarded, second)
+    assert hoist_map_invariant_guards(sdfg, target=second)
     assert len([b for b in sdfg.nodes() if isinstance(b, ConditionalBlock)]) == 2
     for g in (0, 1):
         expected_b, expected_c, b, c = np.zeros(N), np.zeros(N), np.zeros(N), np.zeros(N)
@@ -652,4 +652,4 @@ if __name__ == "__main__":
     test_maps_writing_one_access_node_are_not_split_off()
     test_guard_on_a_value_the_map_body_stages_is_not_hoisted()
     test_guard_on_a_value_the_state_copies_in_beside_the_map_is_not_hoisted()
-    test_apply_to_map_hoists_only_the_given_maps_guard()
+    test_target_map_hoists_only_the_given_maps_guard()

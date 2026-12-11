@@ -6,8 +6,8 @@ codegen; :func:`gpu_specialize_offloaded` resolves the device schedules of an of
 from dace import SDFG
 from dace.config import Config
 from dace.sdfg import nodes
-from dace.transformation.interstate.move_map_invariant_if_up import hoist_invariant_guards
 from dace.transformation.pass_pipeline import Pipeline
+from dace.transformation.passes.canonicalize.guards import hoist_invariant_guards
 from dace.transformation.passes.canonicalize.move_loop_into_map_gated import MoveLoopIntoMapGated
 from dace.transformation.passes.demote_kernel_internal_arrays_to_scalars import DemoteKernelInternalArraysToScalars
 from dace.transformation.passes.gpu_specialization.block_tile_kernels import BlockTileKernels

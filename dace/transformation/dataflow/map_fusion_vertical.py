@@ -3008,7 +3008,7 @@ class MapFusionVertical(transformation.SingleStateTransformation):
         change it between the two.
         """
         from dace.transformation.interstate.move_if_into_map import single_meaningful_state
-        from dace.transformation.interstate.move_map_invariant_if_up import (
+        from dace.transformation.passes.canonicalize.guards import (
             resolve_through_mapping,
             single_meaningful_conditional,
         )

@@ -21,7 +21,6 @@ from dace.transformation.dataflow.nested_map_fission import NestedMapFission
 from dace.transformation.dataflow.redundant_array import RedundantArray, RedundantMapReadCopy
 from dace.transformation.dataflow.trivial_map_elimination import TrivialMapElimination
 from dace.transformation.interstate.move_if_into_map import MoveIfIntoMap
-from dace.transformation.interstate.move_map_invariant_if_up import MoveMapInvariantIfUp
 from dace.transformation.interstate.trivial_loop_elimination import TrivialLoopElimination
 from dace.transformation.passes.analysis import canon_stats
 from dace.transformation.passes.analysis.infer_premises import InferPremises
@@ -903,7 +902,7 @@ def finish() -> Stages:
     s: Stages = [(FINISH, StructuralCleanup()), (FINISH, EliminateDeadStores(peel=False))]
     # A guard fusion left alone in a map body that reads no map parameter goes above the map, one clean map per branch
     # (owner ruling 12-02, r4); after fusion, so moving ifs into maps still joins them with their producers first
-    s += [(HOIST_GUARDS, MoveMapInvariantIfUp()), *rail(HOIST_GUARDS)]
+    s += [(HOIST_GUARDS, NormalizeGuards()), *rail(HOIST_GUARDS)]
     s += [
         (FINISH, OptionalArrayInference()),
         (FINISH, ConvertLengthOneArraysToScalars(single_element=True)),

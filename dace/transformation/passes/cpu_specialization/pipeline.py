@@ -43,7 +43,7 @@ Order within the stage, and why:
    :class:`~dace.transformation.passes.cpu_specialization.calibrate_thresholds.CalibrateCpuThresholds`
    derives them from the host when called explicitly; running it here would change the process-wide
    config for every SDFG compiled after the first. Then map-invariant guards are hoisted
-   (:func:`~dace.transformation.interstate.move_map_invariant_if_up.hoist_invariant_guards`),
+   (:func:`~dace.transformation.passes.canonicalize.guards.hoist_invariant_guards`),
    :class:`~dace.transformation.passes.cpu_specialization.fuse_iteration_chains.FuseIterationChains` joins the
    same-range maps the hoisted guards leave apart into one map (one region, intermediates per iteration), and
    :class:`~dace.transformation.passes.cpu_specialization.split_invariant_map_nests.SplitInvariantMapNests` splits
@@ -85,7 +85,7 @@ Order within the stage, and why:
 
 from dace import SDFG, dtypes
 from dace.sdfg import infer_types
-from dace.transformation.interstate.move_map_invariant_if_up import hoist_invariant_guards
+from dace.transformation.passes.canonicalize.guards import hoist_invariant_guards
 from dace.transformation.passes.cpu_specialization.choose_omp_schedule import ChooseOmpSchedule
 from dace.transformation.passes.cpu_specialization.chunk_anti_dependence import ChunkAntiDependence
 from dace.transformation.passes.cpu_specialization.decide_cpu_parallel_axes import DecideCpuParallelAxes

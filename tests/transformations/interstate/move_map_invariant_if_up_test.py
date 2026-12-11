@@ -1,5 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
-"""Tests for ``MoveMapInvariantIfUp`` -- hoisting a map-invariant guard out of
+"""Tests for row 2 (``hoist_map_invariant_guards``) -- hoisting a map-invariant guard out of
 its enclosing map (the inverse of ``MoveIfIntoMap`` / the map analogue of
 ``MoveLoopInvariantIfUp``).
 
@@ -14,7 +14,7 @@ import pytest
 
 import dace
 from dace.sdfg.state import ConditionalBlock
-from dace.transformation.interstate.move_map_invariant_if_up import MoveMapInvariantIfUp
+from dace.transformation.passes.canonicalize.guards import hoist_map_invariant_guards
 from dace.transformation.passes.canonicalize.pipeline import build_stages
 
 N = dace.symbol("N")
@@ -69,7 +69,7 @@ def test_hoists_invariant_if_else():
 
     for lim in (5, 99):
         sdfg = _collapsed_form(invariant_if_else)
-        applied = MoveMapInvariantIfUp().apply_pass(sdfg, {})
+        applied = hoist_map_invariant_guards(sdfg)
         sdfg.validate()
         assert applied == 1, f"expected one hoist, got {applied}"
         assert len(_top_conds(sdfg)) == 1, "guard not hoisted to a single top-level conditional"
@@ -88,7 +88,7 @@ def test_hoists_single_branch_guard():
 
     for lim in (5, 99):
         sdfg = _collapsed_form(invariant_single_branch)
-        applied = MoveMapInvariantIfUp().apply_pass(sdfg, {})
+        applied = hoist_map_invariant_guards(sdfg)
         sdfg.validate()
         assert applied == 1, f"expected one hoist, got {applied}"
         assert len(_top_conds(sdfg)) == 1
@@ -108,7 +108,7 @@ def test_refuses_data_dependent_guard():
     thr = 0.0
 
     sdfg = _collapsed_form(data_dependent_mask)
-    applied = MoveMapInvariantIfUp().apply_pass(sdfg, {})
+    applied = hoist_map_invariant_guards(sdfg)
     sdfg.validate()
     assert applied is None, "a data-dependent per-element mask must not be hoisted"
 
