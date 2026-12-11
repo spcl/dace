@@ -104,7 +104,6 @@ from dace.transformation.passes.loop_to_reduce import (
 from dace.transformation.passes.minimize_access_strides import MinimizeAccessStrides
 from dace.transformation.passes.optional_arrays import OptionalArrayInference
 from dace.transformation.passes.parallelization.contracts.guarded_scatter import ScatterToGuardedMaps
-from dace.transformation.passes.parallelization.contracts.symmetric_gather import SymmetricScatterToGather
 from dace.transformation.passes.parallelization.contracts.under_constraint import ParallelizeUnderConstraint
 from dace.transformation.passes.parallelization.contracts.versioning import (
     VersionUnderPremises,
@@ -637,7 +636,14 @@ def derive_parallelism(
     # elements cost less than the gather's indirect loads (icon_scatter L on GH200: gather 0.77x).
     if target == "cpu":
         scatter_guards = Config.get_bool("optimizer", "canonicalization", "guards")
-        s += [(label, SymmetricScatterToGather(guards=scatter_guards, assume=assume_parallel_guards))]
+        s += [
+            (
+                label,
+                VersionUnderPremises(
+                    guards=scatter_guards, columns=False, disjoint=False, segments=False, tails=False, levels=False
+                ),
+            )
+        ]
     # Propagation substitutes single definitions (``j = j_0 + 1`` into ``b[j]``)
     s += [(label, PropagateSymbols())]
     # The hoist moves single definitions to the start before the loops are judged
@@ -704,11 +710,11 @@ def derive_parallelism(
     guards = Config.get_bool("optimizer", "canonicalization", "guards")
     # A scatter through per-column injective index tables: the short corner loop goes outside, each corner's element
     # loop maps without atomics (declared ``COLUMN_INJECTIVE``, or behind a check that the columns increase)
-    s += [(label, VersionUnderPremises(guards=guards, disjoint=False, segments=False, tails=False, levels=False))]
+    s += [(label, VersionUnderPremises(guards=guards, disjoint=False, segments=False, tails=False, levels=False, symmetric=False))]
     if guards:
         s += [(label, ParallelizeUnderConstraint(assume_constraint=assume_parallel_guards, lift_reductions=lift))]
         # A loop that updates one segment of a container per iteration, on a check that the segments are disjoint
-        s += [(label, VersionUnderPremises(columns=False, segments=False, tails=False, levels=False))]
+        s += [(label, VersionUnderPremises(columns=False, segments=False, tails=False, levels=False, symmetric=False))]
     # On the CPU before the accumulators become reductions: a scatter update (``A[idx[i]] += v``) is versioned on the
     # check that its slots are distinct (a plain map), its fallback still the loop the reduction passes below lift. On
     # the GPU after them, as before update versioning: an update (an operator chain too) is the reduction, atomics with
@@ -761,12 +767,20 @@ def derive_parallelism(
     # checks the data facts its segment confinement rests on (nfa_frontier's components).
     if guards:
         # A nest that reads one part of a container and writes another, on an O(1) check that the parts are apart
-        s += [(label, VersionUnderPremises(columns=False, segments=False, tails=False, levels=False))]
+        s += [(label, VersionUnderPremises(columns=False, segments=False, tails=False, levels=False, symmetric=False))]
         s += [
             (
                 label,
                 _ThenIfChanged(
-                    [(VersionUnderPremises(columns=False, disjoint=False, tails=False, levels=False), True)], symbol_phase()
+                    [
+                        (
+                            VersionUnderPremises(
+                                columns=False, disjoint=False, tails=False, levels=False, symmetric=False
+                            ),
+                            True,
+                        )
+                    ],
+                    symbol_phase(),
                 ),
             )
         ]
@@ -775,7 +789,15 @@ def derive_parallelism(
         (
             label,
             _ThenIfChanged(
-                [(VersionUnderPremises(columns=False, segments=False, disjoint=False, tails=False), True)], symbol_phase()
+                [
+                    (
+                        VersionUnderPremises(
+                            columns=False, segments=False, disjoint=False, tails=False, symmetric=False
+                        ),
+                        True,
+                    )
+                ],
+                symbol_phase(),
             ),
         )
     ]
