@@ -1,5 +1,7 @@
-# Copyright 2019-2021 ETH Zurich and the DaCe authors. All rights reserved.
+# Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
 import json
+import tempfile
+import warnings
 
 import numpy as np
 
@@ -83,7 +85,26 @@ def test_serialize_infinity():
     assert json_string.find("Infinity") == -1
 
 
+def test_plain_dace_load_tolerates_frozen_signature():
+    source = dace.SDFG("frozen_signature").to_json()
+    source["attributes"]["_frozen_signature"] = {"schema_version": 1, "args": []}
+    with tempfile.TemporaryDirectory() as tmp_path:
+        path = f"{tmp_path}/frozen_signature.sdfg"
+        with open(path, "w") as handle:
+            json.dump(source, handle)
+
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            restored = dace.SDFG.from_file(path)
+
+    assert "Unused properties: _frozen_signature" in {str(item.message) for item in caught}
+    serialized = restored.to_json()
+    assert "_frozen_signature" not in serialized["attributes"]
+    json.dumps(serialized)
+
+
 if __name__ == "__main__":
     test_serialize_int_float()
     test_serialize_list_int64()
     test_serialize_infinity()
+    test_plain_dace_load_tolerates_frozen_signature()

@@ -116,3 +116,68 @@ jobs:
       with:
         token: ${{ secrets.CODECOV_TOKEN }}
         verbose: true
+
+  fortran:
+    if: "!contains(github.event.pull_request.labels.*.name, 'no-ci')"
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    env:
+      DACE_FORTRAN_REF: v1.4
+      # This job tests this checkout, not dace-fortran's pinned DaCe revision.
+      DACE_FORTRAN_NO_DACE_SETUP: 1
+      LLVM_VERSION: '22'
+      OMPI_MCA_pml: ob1
+      OMPI_MCA_btl: self,vader
+      UCX_VFS_ENABLE: n
+      HWLOC_COMPONENTS: -gl
+      UV_PROJECT_ENVIRONMENT: ${{ github.workspace }}/.venv
+    steps:
+    - uses: actions/checkout@v7
+      with:
+        submodules: 'recursive'
+    - uses: actions/checkout@v7
+      with:
+        repository: spcl/dace-fortran
+        ref: ${{ env.DACE_FORTRAN_REF }}
+        path: dace-fortran
+    - name: Set up uv
+      uses: astral-sh/setup-uv@v7
+      with:
+        python-version: '3.14'
+        enable-cache: true
+    - name: Install LLVM / MLIR / flang and the Fortran toolchain
+      run: |
+        echo 'set man-db/auto-update false' | sudo debconf-communicate >/dev/null
+        sudo dpkg-reconfigure man-db
+        wget -qO- https://apt.llvm.org/llvm-snapshot.gpg.key | sudo tee /etc/apt/trusted.gpg.d/apt.llvm.org.asc
+        sudo add-apt-repository -y "deb http://apt.llvm.org/noble/ llvm-toolchain-noble-$LLVM_VERSION main"
+        sudo apt-get update
+        sudo apt-get install -y \
+          llvm-$LLVM_VERSION-dev libmlir-$LLVM_VERSION-dev mlir-$LLVM_VERSION-tools libflang-$LLVM_VERSION-dev \
+          flang-$LLVM_VERSION clang-$LLVM_VERSION gfortran cmake ninja-build \
+          libyaml-dev libblas-dev libopenblas-dev liblapacke-dev
+        echo "/usr/lib/llvm-$LLVM_VERSION/bin" >> "$GITHUB_PATH"
+        command -v flang-new-$LLVM_VERSION || sudo ln -sf /usr/lib/llvm-$LLVM_VERSION/bin/flang-$LLVM_VERSION /usr/local/bin/flang-new-$LLVM_VERSION
+    - name: Install DaCe and dace-fortran
+      run: |
+        uv sync --group testing
+        uv sync --project dace-fortran --no-default-groups --group testing --no-install-package dace --inexact
+        echo "DACE_FORTRAN_BUILD_DIR=$RUNNER_TEMP/bridge" >> "$GITHUB_ENV"
+    - name: Build the HLFIR bridge
+      working-directory: dace-fortran
+      run: PYTHONPATH="$PWD" uv run --no-sync python -c "import dace_fortran; dace_fortran.SDFGBuilder"
+    - name: Ingest and optimize CloudSC
+      working-directory: dace-fortran
+      run: |
+        export NOSTATUSBAR=1
+        export DACE_cache=unique
+        PYTHONPATH="$PWD" uv run --no-sync python - <<'PY'
+        import dace_fortran
+        from dace_fortran.pipelines import assert_parallelized, num_loops, optimize
+        from samples.cloudsc_monolith import MAX_MAPS, SEQUENTIAL_LOOPS, SOURCE
+
+        sdfg = dace_fortran.build_sdfg(SOURCE.read_text(), entry="cloudscouter", name="cloudsc_monolith")
+        loops_before = num_loops(sdfg)
+        optimize(sdfg, symbols={"nclv": 5})
+        assert_parallelized(sdfg, loops_before=loops_before, max_maps=MAX_MAPS, sequential=SEQUENTIAL_LOOPS)
+        PY

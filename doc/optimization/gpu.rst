@@ -165,6 +165,8 @@ Subsequently, any GPU DaCe program will use HIP.
 
 Note that if you are using CuPy, install its appropriate HIP/ROCm version.
 
+The hipBLAS and hipFFT library expansions require ROCm 6 or newer.
+
 .. note::
     Not every CUDA feature is directly supported by HIP.
     Refer to the `HIP documentation <https://rocmdocs.amd.com/en/latest/Programming_Guides/HIP-GUIDE.html>`_ for more information.
