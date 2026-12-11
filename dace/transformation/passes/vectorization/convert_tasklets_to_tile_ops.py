@@ -260,15 +260,21 @@ def is_same_domain_constant(rhs: str, target_dtype: dtypes.typeclass) -> bool:
     return lit_domain is not None and lit_domain == dtype_numeric_domain(target_dtype)
 
 
+def ordering_edge(edge: MultiConnectorEdge[Memlet], tokens: list[Node]) -> bool:
+    """Whether ``edge`` only orders: an empty memlet, or one to or from an ordering token of ``tokens``."""
+    return (edge.data is not None and edge.data.is_empty()) or edge.src in tokens or edge.dst in tokens
+
+
 def data_in_edges(state: SDFGState, node: Node) -> dict[str | None, Any]:
-    """In-edges of ``node`` keyed by destination connector, EXCLUDING empty memlets.
+    """In-edges of ``node`` keyed by destination connector, EXCLUDING ordering edges (:func:`ordering_edge`).
 
     An empty memlet carries no data -- it is a happens-before ORDERING edge minted by
     ``StateFusionExtended`` for a WAR/WAW hazard. It has no connector, so it lands under the
     ``None`` key and then flows into the bulk ``in_edges.values()`` removal at the end of
     every conversion, silently deleting a dependency the rest of the pipeline still needs.
     """
-    return {e.dst_conn: e for e in state.in_edges(node) if e.data is None or not e.data.is_empty()}
+    tokens = state.adjacent_tokens(node)
+    return {e.dst_conn: e for e in state.in_edges(node) if not ordering_edge(e, tokens)}
 
 
 def data_out_edges(state: SDFGState, node: Node) -> list[MultiConnectorEdge[Memlet]]:
@@ -279,24 +285,29 @@ def data_out_edges(state: SDFGState, node: Node) -> list[MultiConnectorEdge[Meml
     and drop the real output (``s1251``: ``TileBinop`` validation fails on a ``None``
     output). See :func:`data_in_edges`.
     """
-    return [e for e in state.out_edges(node) if e.data is None or not e.data.is_empty()]
+    tokens = state.adjacent_tokens(node)
+    return [e for e in state.out_edges(node) if not ordering_edge(e, tokens)]
 
 
 def reanchor_order_edges(state: SDFGState, tasklet: Tasklet, replacement: Node) -> None:
-    """Move ``tasklet``'s empty happens-before edges onto the node that replaces it.
+    """Move ``tasklet``'s happens-before order onto the node that replaces it.
 
     Called just before the tasklet is removed. ``replacement`` is the new lib node, or -- for
     a conversion that lowers to a plain AN->AN copy -- the copy's DESTINATION AccessNode:
     anchoring an incoming ordering edge on the node the tasklet wrote preserves
     "predecessor before this write", and an outgoing one preserves "this write before
     successor", with no new reachability either way.
+
+    An order is an empty edge or a token pair (:meth:`~dace.sdfg.state.SDFGState.add_order`): the tasklet's tokens
+    go with it, since the order they carried now runs through ``replacement``.
     """
-    for e in state.in_edges(tasklet):
-        if e.data is not None and e.data.is_empty():
-            state.add_nedge(e.src, replacement, dace.Memlet())
-    for e in state.out_edges(tasklet):
-        if e.data is not None and e.data.is_empty():
-            state.add_nedge(replacement, e.dst, dace.Memlet())
+    before, after = state.ordering_neighbors(tasklet)
+    tokens = state.adjacent_tokens(tasklet)
+    state.carry_order(before, after, [replacement], [replacement])
+    for token in tokens:
+        state.remove_node(token)
+        if not any(n.data == token.data for other in state.sdfg.states() for n in other.data_nodes()):
+            state.sdfg.remove_data(token.data, validate=False)
 
 
 def normalize_python_tasklet_body(body: str) -> str | None:

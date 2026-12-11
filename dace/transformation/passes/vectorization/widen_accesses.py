@@ -543,7 +543,8 @@ class WidenAccesses(ppl.Pass):
                     for e in state.out_edges(node):
                         for nm in self._data_names_of_edge(e, "dst"):
                             desc = inner_sdfg.arrays.get(nm)
-                            if desc is None or not desc.transient or isinstance(desc, dd.View):
+                            # An ordering token carries no value, so there is no lane of it to widen
+                            if desc is None or not desc.transient or isinstance(desc, (dd.View, dd.NonMaterial)):
                                 continue
                             if self._accesses_bind_a_tile_var(inner_sdfg, nm, iter_vars, lane_indexed):
                                 continue  # lane axis is in the data: step 2 widened its memlets

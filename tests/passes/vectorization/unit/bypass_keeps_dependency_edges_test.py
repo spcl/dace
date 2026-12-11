@@ -24,6 +24,11 @@ import dace
 from dace.sdfg import nodes as nd
 from dace.transformation.passes.canonicalize.pipeline import canonicalize
 from dace.transformation.passes.vectorization.config import VectorizeConfig
+from dace.transformation.passes.vectorization.convert_tasklets_to_tile_ops import (
+    data_in_edges,
+    data_out_edges,
+    reanchor_order_edges,
+)
 from dace.transformation.passes.vectorization.enums import ISA
 from dace.transformation.passes.vectorization.vectorize_multi_dim import VectorizeCPUMultiDim
 
@@ -76,3 +81,29 @@ def test_value_preserving():
 
 if __name__ == "__main__":
     pytest.main([__file__, "-v"])
+
+
+# Reproducer: vectorizing TSVC vbor failed validation with "Isolated node (... __dep_17)": an order became a token
+# pair (#2812), the conversion counted the token edges as data edges and removed them with the tasklet.
+def test_a_token_pair_is_an_ordering_edge_not_data():
+    sdfg = dace.SDFG("token_pair_order")
+    sdfg.add_array("A", [1], dace.float64)
+    sdfg.add_array("B", [1], dace.float64)
+    state = sdfg.add_state()
+    first = state.add_tasklet("first", {}, {"o"}, "o = 1.0")
+    second = state.add_tasklet("second", {}, {"o"}, "o = 2.0")
+    written = state.add_write("A")
+    state.add_edge(first, "o", written, None, dace.Memlet("A[0]"))
+    state.add_edge(second, "o", state.add_write("B"), None, dace.Memlet("B[0]"))
+    token = state.add_dependency(first, second)
+
+    assert [e.dst.data for e in data_out_edges(state, first)] == ["A"]
+    assert list(data_in_edges(state, second)) == []
+
+    # A conversion to a plain copy anchors the order on the node the tasklet wrote
+    source = state.add_read("B")
+    state.add_edge(source, None, written, None, dace.Memlet("B[0] -> [0]"))
+    reanchor_order_edges(state, first, written)
+    state.remove_node(first)
+    assert token not in state.nodes()
+    sdfg.validate()
