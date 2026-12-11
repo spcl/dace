@@ -59,7 +59,6 @@ from dace.transformation.passes.canonicalize.induction_variable_substitution imp
     LoopCarriedRotationSubstitution,
 )
 from dace.transformation.passes.canonicalize.inline_scalar_constants import InlineScalarConstants
-from dace.transformation.passes.canonicalize.level_scheduled_loops import LevelScheduledLoops
 from dace.transformation.passes.canonicalize.loop_distribution import DistributeLoops
 from dace.transformation.passes.canonicalize.merge_duplicate_reads import MergeDuplicateReads
 from dace.transformation.passes.canonicalize.merge_duplicate_scalars import MergeDuplicateScalars
@@ -710,11 +709,11 @@ def derive_parallelism(
     guards = Config.get_bool("optimizer", "canonicalization", "guards")
     # A scatter through per-column injective index tables: the short corner loop goes outside, each corner's element
     # loop maps without atomics (declared ``COLUMN_INJECTIVE``, or behind a check that the columns increase)
-    s += [(label, VersionUnderPremises(guards=guards, disjoint=False, segments=False, tails=False))]
+    s += [(label, VersionUnderPremises(guards=guards, disjoint=False, segments=False, tails=False, levels=False))]
     if guards:
         s += [(label, ParallelizeUnderConstraint(assume_constraint=assume_parallel_guards, lift_reductions=lift))]
         # A loop that updates one segment of a container per iteration, on a check that the segments are disjoint
-        s += [(label, VersionUnderPremises(columns=False, segments=False, tails=False))]
+        s += [(label, VersionUnderPremises(columns=False, segments=False, tails=False, levels=False))]
     # On the CPU before the accumulators become reductions: a scatter update (``A[idx[i]] += v``) is versioned on the
     # check that its slots are distinct (a plain map), its fallback still the loop the reduction passes below lift. On
     # the GPU after them, as before update versioning: an update (an operator chain too) is the reduction, atomics with
@@ -767,13 +766,24 @@ def derive_parallelism(
     # checks the data facts its segment confinement rests on (nfa_frontier's components).
     if guards:
         # A nest that reads one part of a container and writes another, on an O(1) check that the parts are apart
-        s += [(label, VersionUnderPremises(columns=False, segments=False, tails=False))]
+        s += [(label, VersionUnderPremises(columns=False, segments=False, tails=False, levels=False))]
         s += [
-            (label, _ThenIfChanged([(VersionUnderPremises(columns=False, disjoint=False, tails=False), True)], symbol_phase()))
+            (
+                label,
+                _ThenIfChanged(
+                    [(VersionUnderPremises(columns=False, disjoint=False, tails=False, levels=False), True)], symbol_phase()
+                ),
+            )
         ]
-    # A level-scheduled row loop (sparse triangular solve) lifts on a declared level schedule, else behind the entry
-    # guard that checks it (the pass reads config ``guards`` itself).
-    s += [(label, _ThenIfChanged([(LevelScheduledLoops(), True)], symbol_phase()))]
+    # A level-scheduled row loop lifts on a declared schedule, else behind its entry check (reads config guards).
+    s += [
+        (
+            label,
+            _ThenIfChanged(
+                [(VersionUnderPremises(columns=False, segments=False, disjoint=False, tails=False), True)], symbol_phase()
+            ),
+        )
+    ]
     # Wavefront: map what now maps, then skew the nests left sequential on a carried dependence.
     s += [(label, RevertNonReductionWCR()), *_inline_single_state(label)]
     # The accumulator steps leave the increment's tasklet a plain copy

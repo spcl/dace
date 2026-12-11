@@ -13,8 +13,8 @@ from dace.config import Config
 from dace.sdfg import nodes
 from dace.sdfg.state import ConditionalBlock, LoopRegion
 from dace.transformation.passes.canonicalize.finalize import finalize_for_target
-from dace.transformation.passes.canonicalize.level_scheduled_loops import ROWS_PER_LEVEL
 from dace.transformation.passes.canonicalize.pipeline import canonicalize
+from dace.transformation.passes.parallelization.contracts.versioning import ROWS_PER_LEVEL
 from tests.helpers.isolation import exit_code
 
 N = dace.symbol("N")
