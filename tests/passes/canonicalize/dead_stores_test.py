@@ -26,6 +26,7 @@ from dace.transformation.passes.canonicalize.dead_stores import (
     EliminateDeadStores,
     element_liveness,
     is_transient_array,
+    peeled_edges,
 )
 from dace.transformation.passes.simplify import SimplifyPass
 
@@ -416,11 +417,12 @@ def carried_into_arguments(a: dace.float64[N], b: dace.float64[N], c: dace.float
         a[i + 1] = b[i] + a[i + 1] * d[i]
 
 
-def test_carried_store_into_arguments_is_out_of_scope():
-    # The peel case kills stores into program arguments; this analysis tracks transients only, so the
-    # member's positive case reports nothing dead here.
+def test_carried_store_into_arguments_is_dead():
+    # The peel case kills stores into program arguments: the killed edge is reported dead.
     sdfg = carried_into_arguments.to_sdfg(simplify=False)
-    assert not [found for found in element_liveness(sdfg) if not found.live]
+    dead = [found for found in element_liveness(sdfg) if not found.live]
+    assert len(dead) == 1
+    assert dead[0].container == "a" and dead[0].guard is None
 
 
 def test_only_transients_are_reported_and_ordering_edges_are_not():
@@ -430,11 +432,15 @@ def test_only_transients_are_reported_and_ordering_edges_are_not():
         dump_row_sdfg(),
         carried_into_arguments.to_sdfg(simplify=False),
     ):
+        killed: dict[int, bool] = {}
+        for sd in sdfg.all_sdfgs_recursive():
+            killed.update(peeled_edges(sd))
         for found in element_liveness(sdfg):
             assert not found.write.data.is_empty()
             owner = next(sd for sd in sdfg.all_sdfgs_recursive() if found.container in sd.arrays)
-            if owner is sdfg:
-                assert is_transient_array(owner, found.container)
+            if owner is sdfg and not is_transient_array(owner, found.container):
+                # A peel-killed store into a program argument.
+                assert id(found.write) in killed
             # A nested interface array (like the scatter body's ``s``) is reported together with the
             # transient outer container it carries.
 
@@ -541,15 +547,31 @@ def peel_transient(b: dace.float64[N], c: dace.float64[N], d: dace.float64[N], o
     out[:] = tmp
 
 
-def test_loop_carried_stores_stay_in_both_peel_modes():
-    # The peel case only kills stores into program arguments (find_killed_store marks every transient
-    # ambiguous), which this analysis does not track: both modes leave the transient loop alone.
+def test_loop_carried_argument_store_peels_and_transient_stays():
+    # The peel case kills stores into program arguments (find_killed_store marks every transient
+    # ambiguous, so the transient loop stays alone); peel=False keeps the argument store too.
     for peel in (True, False):
-        for program in (peel_transient, carried_into_arguments):
-            sdfg = program.to_sdfg(simplify=False)
-            before = sdfg.to_json()
-            assert EliminateDeadStores(peel=peel).apply_pass(sdfg, {}) is None
-            assert sdfg.to_json() == before
+        sdfg = peel_transient.to_sdfg(simplify=False)
+        before = sdfg.to_json()
+        assert EliminateDeadStores(peel=peel).apply_pass(sdfg, {}) is None
+        assert sdfg.to_json() == before
+    sdfg = carried_into_arguments.to_sdfg(simplify=False)
+    before = sdfg.to_json()
+    assert EliminateDeadStores(peel=False).apply_pass(sdfg, {}) is None
+    assert sdfg.to_json() == before
+    sdfg = carried_into_arguments.to_sdfg(simplify=False)
+    assert EliminateDeadStores(peel=True).apply_pass(sdfg, {}) == 1
+    n = 51
+    rng = np.random.default_rng(4)
+    a0, b0, c0, d0 = (rng.random(n) for arg in range(4))
+    want_a, want_b = a0.copy(), b0.copy()
+    for i in range(n - 1):
+        want_a[i] = want_b[i] + c0[i] * d0[i]
+        want_b[i] = c0[i] + want_b[i]
+        want_a[i + 1] = want_b[i] + want_a[i + 1] * d0[i]
+    got_a, got_b, got_c, got_d = a0.copy(), b0.copy(), c0.copy(), d0.copy()
+    sdfg(a=got_a, b=got_b, c=got_c, d=got_d, N=n)
+    assert np.allclose(got_a, want_a) and np.allclose(got_b, want_b)
 
 
 def unread_copy_chain() -> dace.SDFG:
@@ -596,7 +618,7 @@ if __name__ == "__main__":
     test_scan_read_in_the_middle_keeps_every_store()
     test_workspace_tiled_every_iteration_loses_its_fill()
     test_workspace_with_an_unwritten_row_keeps_its_fill()
-    test_carried_store_into_arguments_is_out_of_scope()
+    test_carried_store_into_arguments_is_dead()
     test_only_transients_are_reported_and_ordering_edges_are_not()
     test_covered_write_is_removed_and_values_hold()
     test_map_body_write_covered_in_scope_is_removed()
@@ -605,4 +627,4 @@ if __name__ == "__main__":
     test_affine_row_map_shrinks_and_values_hold()
     test_scan_store_moves_after_the_loop_and_values_hold()
     test_workspace_fill_is_removed_when_tiled_every_iteration()
-    test_loop_carried_stores_stay_in_both_peel_modes()
+    test_loop_carried_argument_store_peels_and_transient_stays()

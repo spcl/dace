@@ -16,7 +16,7 @@ from dace.transformation.passes.analysis import canon_stats
 from dace.transformation.passes.assignment_and_copy_kernel_to_memset_and_memcpy import (
     AssignmentAndCopyKernelToMemsetAndMemcpy,
 )
-from dace.transformation.passes.canonicalize.dead_carried_store import DeadCarriedStoreElimination
+from dace.transformation.passes.canonicalize.dead_stores import EliminateDeadStores
 from dace.transformation.passes.canonicalize.idiom_recognition.arg_max_lift import ArgMaxLift
 from dace.transformation.passes.canonicalize.idiom_recognition.candidates import IdiomCandidates
 from dace.transformation.passes.canonicalize.idiom_recognition.carried import LiftReductions
@@ -70,7 +70,7 @@ def recognizers(lift: bool, lift_copy: bool, interchange_carry_with_map: bool, t
     # A last-only store the recurrence matchers would read as a carried value is dead before they run
     recurrences = recurrence_recognizers(interchange_carry_with_map, target, None)
     # LiftPreprocess prepares the scans below; the reductions LoopToReduce lifts do not need it
-    units += [DeadCarriedStoreElimination(peel=False), recurrences[0], LiftPreprocess(), *recurrences[1:5]]
+    units += [EliminateDeadStores(peel=False), recurrences[0], LiftPreprocess(), *recurrences[1:5]]
     if target == "gpu":
         # One guard per nest, then its gathered products become one batched call the compaction below feeds
         units += [MergeGuards(), LoopToEinsum(gathered=True)]

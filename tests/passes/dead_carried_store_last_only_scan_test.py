@@ -1,5 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
-"""Tests for the last-only scan case of :class:`DeadCarriedStoreElimination`: a scan read only at its last element
+"""Tests for the last-only scan case of :class:`EliminateDeadStores`: a scan read only at its last element
 loses its dead stores and keeps its summation order."""
 
 import copy
@@ -9,7 +9,7 @@ import numpy as np
 import dace
 from dace.sdfg.state import LoopRegion
 from dace.transformation.pass_pipeline import Pipeline
-from dace.transformation.passes.canonicalize.dead_carried_store import DeadCarriedStoreElimination
+from dace.transformation.passes.canonicalize.dead_stores import EliminateDeadStores
 from dace.transformation.passes.canonicalize.pipeline import canonicalize
 
 N = dace.symbol("N")
@@ -18,8 +18,8 @@ K = dace.symbol("K")
 
 
 def _apply(sdfg) -> int:
-    res = Pipeline([DeadCarriedStoreElimination(peel=False)]).apply_pass(sdfg, {})
-    return (res or {}).get("DeadCarriedStoreElimination", 0) or 0
+    res = Pipeline([EliminateDeadStores(peel=False)]).apply_pass(sdfg, {})
+    return (res or {}).get("EliminateDeadStores", 0) or 0
 
 
 def _num_loops(sdfg) -> int:

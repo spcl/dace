@@ -38,7 +38,6 @@ from dace.transformation.passes.canonicalize.cascade_iedge_assignments_up import
     HoistAssignmentsToLoopBodyHead,
 )
 from dace.transformation.passes.canonicalize.collapse_noop_cast import CollapseNoOpCast
-from dace.transformation.passes.canonicalize.dead_carried_store import DeadCarriedStoreElimination
 from dace.transformation.passes.canonicalize.dead_stores import EliminateDeadStores
 from dace.transformation.passes.canonicalize.dead_writes import DeadWriteElimination
 from dace.transformation.passes.canonicalize.distribute_if_into_maps import DistributeIfIntoMaps
@@ -585,7 +584,7 @@ def dead_dataflow_units() -> list[ppl.Pass]:
         ppl.FixedPointPipeline(
             [DeadDataflowElimination(), ArrayElimination(fold_ordered_copies=True, nested=True, write_through=True)]
         ),
-        DeadCarriedStoreElimination(),
+        EliminateDeadStores(),
     ]
 
 
@@ -760,7 +759,7 @@ def derive_parallelism(
     # a demoted guard turns into opaque scalar reads.
     s += [(label, BreakAntiDependence(forward_reads=True)), (label, BreakAntiDependence())]
     s += [(label, DemoteNonStructuralSymbols()), (label, PrivatizeScalars())]
-    s += [(label, DeadCarriedStoreElimination())]
+    s += [(label, EliminateDeadStores())]
     # Before the lift: a workspace whose pre-loop fill no iteration observes is then the loop's own, privatized per
     # iteration
     s += [(label, DeadWriteElimination())]
@@ -981,7 +980,7 @@ def recompose(lift: bool, lift_copy: bool, target: str) -> Stages:
     s: Stages = [(label, InferPremises())]
     if target == "cpu":
         # Normalization has exposed the last-only scans; fusion has not yet hidden their isolated producers.
-        s += [(label, DeadCarriedStoreElimination(peel=False)), (label, RecomputeElementwiseReads())]
+        s += [(label, EliminateDeadStores(peel=False)), (label, RecomputeElementwiseReads())]
     # Before fusion: the WCR map it leaves fuses with the matrix's producer
     s += [(label, FuseElementwiseIntoGemv())]
     s += [
@@ -1016,7 +1015,7 @@ def recompose(lift: bool, lift_copy: bool, target: str) -> Stages:
 
 def finish() -> Stages:
     """The terminal bookkeeping: late dead stores, symbols, derived annotations, guards, hints, and views."""
-    s: Stages = [(FINISH, StructuralCleanup()), (FINISH, DeadCarriedStoreElimination(peel=False))]
+    s: Stages = [(FINISH, StructuralCleanup()), (FINISH, EliminateDeadStores(peel=False))]
     # A guard fusion left alone in a map body that reads no map parameter goes above the map, one clean map per branch
     # (owner ruling 12-02, r4); after fusion, so moving ifs into maps still joins them with their producers first
     s += [(HOIST_GUARDS, MoveMapInvariantIfUp()), *rail(HOIST_GUARDS)]
