@@ -91,7 +91,6 @@ from dace.transformation.passes.canonicalize.reroll_unrolled_loops import Reroll
 from dace.transformation.passes.canonicalize.route_ordering_through_data import RouteOrderingThroughData
 from dace.transformation.passes.canonicalize.segment_confined_loops import SegmentConfinedLoops
 from dace.transformation.passes.canonicalize.shrink_map_local_transients import ShrinkMapLocalTransients
-from dace.transformation.passes.canonicalize.split_flat_iterators import SplitFlatIterators
 from dace.transformation.passes.canonicalize.split_local_transients import SplitLocalTransients
 from dace.transformation.passes.canonicalize.split_statements import SplitStatements
 from dace.transformation.passes.canonicalize.supply_num_threads import SupplyNumThreads
@@ -283,8 +282,7 @@ class StructuralCleanup(ppl.Pass):
             EmptyStateElimination(),
             DeadStateEliminationEverywhere(),
             RedundantOrderingEdgeElimination(),
-            # A flat View read at a ``0:P*Q`` iterator takes its array's shape, so RemoveViews needs no division
-            SplitFlatIterators(),
+            # Flat View iterators split inside NormalizeIterationDomains, before RemoveViews at the normalize sites
             # A View a later pass made (inlining a call, nesting a loop body) reads its array directly again
             RemoveViews(),
             # After the state fusion above, so a copy and its readers share a state: redundant copies fold away

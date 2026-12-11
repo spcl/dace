@@ -9,7 +9,7 @@ import pytest
 import dace
 from dace import Memlet
 from dace.sdfg.state import LoopRegion
-from dace.transformation.passes.canonicalize.split_flat_iterators import SplitFlatIterators
+from dace.transformation.passes.canonicalize.normalization.iteration_domains import NormalizeIterationDomains
 from dace.transformation.passes.remove_views import RemoveViews
 
 
@@ -62,7 +62,7 @@ def run(sdfg: dace.SDFG, rows: int, cols: int, **sizes: int) -> tuple[np.ndarray
 @pytest.mark.parametrize("dims", ["PQ", "PQR"])
 def test_flat_view_iterator_split_removes_view(kind: str, dims: str):
     sdfg = flat_view_sdfg(kind, "*".join(dims), dims)
-    assert SplitFlatIterators().apply_pass(sdfg, {}) == 1
+    assert NormalizeIterationDomains().apply_pass(sdfg, {}) == 1
     RemoveViews().apply_pass(sdfg, {})
     assert views_left(sdfg) == []
     a, b = run(sdfg, 3, 5, **({"R": 2} if dims == "PQR" else {}))
@@ -103,7 +103,7 @@ def nested_flat_view_sdfg(inner_it: str) -> dace.SDFG:
 @pytest.mark.parametrize("inner_it", ["it", "i"])
 def test_flat_view_nested_sdfg_iterator_split_removes_view(inner_it: str):
     sdfg = nested_flat_view_sdfg(inner_it)
-    assert SplitFlatIterators().apply_pass(sdfg, {}) == 1
+    assert NormalizeIterationDomains().apply_pass(sdfg, {}) == 1
     RemoveViews().apply_pass(sdfg, {})
     sdfg.validate()
     assert views_left(sdfg) == []
@@ -159,7 +159,7 @@ def test_a_view_flat_in_its_trailing_dimension_takes_its_array_shape(kind: str):
     # Reproducer (cp2k_density_matrix_trs4): a (rows, B*B) View of (rows, B, B) kept its shape, and the Triton
     # kernel refused the View
     sdfg = row_flat_view_sdfg(kind)
-    assert SplitFlatIterators().apply_pass(sdfg, {}) == 1
+    assert NormalizeIterationDomains().apply_pass(sdfg, {}) == 1
     RemoveViews().apply_pass(sdfg, {})
     assert views_left(sdfg) == []
     a = np.random.default_rng(1).random((3, 4, 5))
@@ -170,7 +170,7 @@ def test_a_view_flat_in_its_trailing_dimension_takes_its_array_shape(kind: str):
 
 def test_flat_view_partial_iterator_keeps_view():
     sdfg = flat_view_sdfg("map", "P*Q - 1")
-    assert SplitFlatIterators().apply_pass(sdfg, {}) is None
+    assert NormalizeIterationDomains().apply_pass(sdfg, {}) is None
     RemoveViews().apply_pass(sdfg, {})
     assert views_left(sdfg) == ["V"]
     a, b = run(sdfg, 3, 5)
