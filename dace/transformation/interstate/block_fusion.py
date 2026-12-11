@@ -60,6 +60,9 @@ def splice_empty_state(region: ControlFlowRegion, state: SDFGState, plain_edges_
         # carries its assignments out of a region entry: predecessors only cover the later visits.
         if succ is state or not out_e[0].data.is_unconditional() or (is_start and out_e[0].data.assignments):
             return False
+        # A predecessor that already jumps to the successor would need a second edge to it (a diamond arm).
+        if any(region.edges_between(e.src, succ) for e in in_e):
+            return False
         merged = [merge_assignments(e.data.assignments, out_e[0].data.assignments) for e in in_e]
         if any(m is None for m in merged):
             return False

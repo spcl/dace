@@ -67,3 +67,21 @@ def test_splicing_an_empty_start_state_keeps_the_assignment_of_its_entry():
 
 if __name__ == "__main__":
     pytest.main([__file__, "-v"])
+
+
+# Reproducer: dace-fortran CI (run 48880252589) raised "Duplicate edge added" in EmptyStateElimination: the empty
+# arm of a branch diamond was spliced, giving its predecessor a second edge to the join state.
+def test_the_empty_arm_of_a_diamond_stays():
+    sdfg = dace.SDFG("empty_diamond_arm")
+    sdfg.add_symbol("c", dace.int64)
+    head = sdfg.add_state("head", is_start_block=True)
+    empty = sdfg.add_state("empty_arm")
+    join = sdfg.add_state("join")
+    sdfg.add_edge(head, empty, dace.InterstateEdge("c > 0"))
+    sdfg.add_edge(head, join, dace.InterstateEdge("c <= 0"))
+    sdfg.add_edge(empty, join, dace.InterstateEdge())
+
+    assert not splice_empty_state(sdfg, empty)
+    assert empty in sdfg.nodes()
+    assert len(sdfg.edges_between(head, join)) == 1
+    sdfg.validate()
