@@ -701,6 +701,34 @@ class SegmentLoop:
             and any(offset_from(v, name) == 1 for v in values)
         }
 
+    def closed_form_counter(self, name: str, counters: set[str]) -> str | None:
+        """The counter ``C`` when ``name`` is assigned only ``0`` or a closed trip count over ``C`` (``C`` or
+        ``Max(0, C)``, optionally added to its reset value): IV substitution replaces the per-trip increments of a
+        count with that form, so a loop over the count still bounds by the counter it counts."""
+        found: str | None = None
+        for value in self.assignments.get(name, []):
+            try:
+                expr = symbolic.pystr_to_symbolic(value)
+            except Exception:
+                return None
+            if symbolic.simplify(expr) == 0:
+                continue
+            gains = [symbolic.simplify(expr - symbolic.pystr_to_symbolic(name)), symbolic.simplify(expr)]
+            counter = None
+            for gain in gains:
+                if isinstance(gain, sympy.Max):
+                    args = [str(arg) for arg in gain.args if arg != 0]
+                    if len(args) == 1 and args[0] in counters:
+                        counter = args[0]
+                elif str(gain) in counters:
+                    counter = str(gain)
+                if counter is not None:
+                    break
+            if counter is None or (found is not None and found != counter):
+                return None
+            found = counter
+        return found
+
     def ranges(self, members: set[str], counters: set[str]) -> dict[str, Range]:
         """Every inner loop's variable, with its range classified."""
         classified = {}
@@ -723,6 +751,8 @@ class SegmentLoop:
                     kind = Range("segment", low_ptr[0], None)
                 elif low == "0" and high in counters:
                     kind = Range("worklist", high, None)
+                elif low == "0" and (closed := self.closed_form_counter(high, counters)) is not None:
+                    kind = Range("worklist", closed, None)
                 else:
                     row = self.row_range(low, high, members)
                     if row is not None:
@@ -941,6 +971,11 @@ class SegmentLoop:
         if expr.comparators[0].value != 0:
             return None
         scalar = expr.left.id
+        # The load may ride an interstate assignment (``f = F[x]``) instead of a copy into a scalar array.
+        values = self.assignments.get(scalar, [])
+        loaded = [load(value) for value in values]
+        if values and all(item is not None and item[1] in members and item[0] == loaded[0][0] for item in loaded):
+            return loaded[0][0]
         for state in self.states():
             for node in state.data_nodes():
                 if node.data != scalar:

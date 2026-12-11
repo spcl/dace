@@ -537,7 +537,11 @@ def ingest(target: str) -> Stages:
         (
             INGEST,
             VersionUnderPremises(
-                guards=Config.get_bool("optimizer", "canonicalization", "guards"), columns=False, disjoint=False
+                guards=Config.get_bool("optimizer", "canonicalization", "guards"),
+                columns=False,
+                disjoint=False,
+                segments=False,
+                levels=False,
             ),
         ),
     ]

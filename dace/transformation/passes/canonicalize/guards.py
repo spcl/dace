@@ -1102,9 +1102,34 @@ def conjuncts(condition: str) -> list[ast.expr] | None:
 
 def scalar_load(inner: SDFG, name: str, param: str) -> tuple[str, subsets.Subset] | None:
     """The ``(array, index)`` the transient scalar ``name`` is loaded from, the one write of ``name`` in ``inner``:
-    a copy from an array ``inner`` never writes, at an index free of ``param``. ``None`` otherwise."""
+    a copy from an array ``inner`` never writes, at an index free of ``param``. ``None`` otherwise.
+
+    The load may instead ride the one interstate assignment of the symbol ``name`` (``name = A[i]``), which the
+    symbol-normalization spellings leave where a demoted scalar copy stood."""
     desc = inner.arrays.get(name)
-    if desc is None or not desc.transient or desc.total_size != 1:
+    if desc is None:
+        values = [
+            rhs for edge in inner.all_interstate_edges() for lhs, rhs in edge.data.assignments.items() if lhs == name
+        ]
+        if len(values) != 1:
+            return None
+        try:
+            subscript = ast.parse(values[0].strip(), mode="eval").body
+        except SyntaxError:
+            return None
+        if not isinstance(subscript, ast.Subscript) or not isinstance(subscript.value, ast.Name):
+            return None
+        source = subscript.value.id
+        if source not in inner.arrays or inner.arrays[source].transient:
+            return None
+        axes = subscript.slice.elts if isinstance(subscript.slice, ast.Tuple) else [subscript.slice]
+        index = subsets.Range([[symbolic.pystr_to_symbolic(ast.unparse(axis))] * 2 + [1] for axis in axes])
+        if param in {str(s) for s in index.free_symbols}:
+            return None
+        if any(n.data == source and is_written(st, n) for st in inner.states() for n in st.data_nodes()):
+            return None
+        return source, index
+    if not desc.transient or desc.total_size != 1:
         return None
     loads = [
         (state, edge)
