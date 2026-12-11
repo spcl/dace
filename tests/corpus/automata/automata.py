@@ -12,7 +12,7 @@ algorithms are cited per kernel; the inputs are built here from a seed:
 - ``utf8_validate``: table-driven UTF-8 validation after Hoehrmann's decoder, tables from RFC 3629.
 - ``csv_tokenize``: an RFC 4180 tokenizer counting fields and records.
 
-Every one is lifted by ``LoopToStateScan`` (Mytkowicz, Musuvathi and Schulte, ASPLOS 2014, for the finite case).
+Every one is lifted by ``LiftScans``' FINITE_STATE row (Mytkowicz, Musuvathi and Schulte, ASPLOS 2014, for the finite case).
 """
 
 import heapq

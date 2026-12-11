@@ -27,7 +27,6 @@ from dace.transformation.passes.canonicalize.idiom_recognition.linear_algebra im
 from dace.transformation.passes.canonicalize.idiom_recognition.loop_to_conditional_reduce import LoopToConditionalReduce
 from dace.transformation.passes.canonicalize.idiom_recognition.loop_to_einsum import LoopToEinsum
 from dace.transformation.passes.canonicalize.idiom_recognition.loop_to_scan import LoopToScan
-from dace.transformation.passes.canonicalize.idiom_recognition.loop_to_state_scan import LoopToStateScan
 from dace.transformation.passes.canonicalize.idiom_recognition.mask_guarded_accumulation import (
     MaskGuardedAccumulation,
 )
@@ -40,7 +39,9 @@ def recurrence_recognizers(interchange_carry_with_map: bool, target: str, only: 
     return [
         LoopToReduce(only=only),
         LoopToScan(interchange_carry_with_map=interchange_carry_with_map, target=target, only=only),
-        LoopToStateScan(only=only),
+        LiftScans(
+            interchange_carry_with_map=interchange_carry_with_map, target=target, only=only, lift_counter=False, lift_compaction=False
+        ),
         ArgMaxLift(only=only),
         LoopToConditionalReduce(only=only),
         LiftReductions(),

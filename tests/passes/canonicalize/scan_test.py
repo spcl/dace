@@ -129,7 +129,7 @@ def automaton(trans: dace.int64[NS, NA], symbols: dace.int64[N], state: dace.int
 
 
 def test_classify_scan_finite_state():
-    """LoopToStateScan: ``state = trans[state, symbols[i]]`` advances by a loop-defined table read."""
+    """LiftScans FINITE_STATE row: ``state = trans[state, symbols[i]]`` advances by a loop-defined table read."""
     sdfg = automaton.to_sdfg(simplify=True)
     (loop,) = loops_of(sdfg)
     assert classify_scan(by_container(loop)["state"]) is ScanRow.FINITE_STATE

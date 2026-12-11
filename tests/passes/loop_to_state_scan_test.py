@@ -1,5 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
-"""Tests for :class:`~dace.transformation.passes.canonicalize.idiom_recognition.loop_to_state_scan.LoopToStateScan` and the finite-state analysis."""
+"""Tests for :class:`~dace.transformation.passes.canonicalize.idiom_recognition.lift_scans.LiftScans` (FINITE_STATE row) and the finite-state analysis."""
 
 import numpy as np
 import pytest
@@ -10,7 +10,7 @@ from dace.sdfg.state import LoopRegion
 from dace.transformation.passes.analysis.carried_state import gf2_state
 from dace.transformation.passes.analysis.finite_state import finite_state
 from dace.transformation.passes.canonicalize import pipeline
-from dace.transformation.passes.canonicalize.idiom_recognition.loop_to_state_scan import LoopToStateScan
+from dace.transformation.passes.canonicalize.idiom_recognition.lift_scans import LiftScans
 
 N, NS, NA, NI = (dace.symbol(name, dace.int64) for name in ("N", "NS", "NA", "NI"))
 
@@ -272,7 +272,7 @@ def test_a_match_count_reduction_rides_along_the_lifted_state():
     reference_matches(delta, accept, text, expected)
     sdfg = before_lifting(matches)
 
-    lifted = LoopToStateScan().apply_pass(sdfg, {})
+    lifted = LiftScans().apply_pass(sdfg, {})
     actual = np.zeros(1, np.int64)
     sdfg(delta=delta, accept=accept, text=text, found=actual, N=3000, NS=16)
 
@@ -288,7 +288,7 @@ def test_a_huffman_decode_through_the_scan_tallies_the_symbols_the_loop_tallied(
     reference_huffman(child, bits, expected)
     sdfg = before_lifting(huffman)
 
-    lifted = LoopToStateScan().apply_pass(sdfg, {})
+    lifted = LiftScans().apply_pass(sdfg, {})
     actual = np.zeros(5, np.int64)
     sdfg(child=child, bits=bits, counts=actual, N=4000, NI=4)
 
@@ -302,7 +302,7 @@ def test_a_loop_shorter_than_the_block_count_still_scans_exactly():
     expected = np.zeros(8, np.int64)
     reference_dfa(trans, symbols, expected)
     sdfg = before_lifting(dfa)
-    LoopToStateScan().apply_pass(sdfg, {})
+    LiftScans().apply_pass(sdfg, {})
     actual = np.zeros(8, np.int64)
 
     sdfg(trans=trans, symbols=symbols, counts=actual, N=5, NS=8, NA=3)
@@ -318,7 +318,7 @@ def dfa_into_out(trans: dace.int64[NS, NA], symbols: dace.int64[N], out: dace.in
         out[state] += 1
 
 
-# Reproducer: LoopToStateScan: the seed tasklet's connector takes a name the SDFG does not use, so a pro... (c5b3712df8)
+# Reproducer: LiftScans FINITE_STATE row: the seed tasklet's connector takes a name the SDFG does not use, so a pro... (c5b3712df8)
 def test_a_program_with_an_array_named_out_lifts_and_counts_the_same():
     """The seed tasklet's connector must not take the name of an array of the program (max_pooling_2d's ``out``)."""
     rng = np.random.default_rng(5)
@@ -326,7 +326,7 @@ def test_a_program_with_an_array_named_out_lifts_and_counts_the_same():
     expected = np.zeros(8, np.int64)
     reference_dfa(trans, symbols, expected)
     sdfg = before_lifting(dfa_into_out)
-    LoopToStateScan().apply_pass(sdfg, {})
+    LiftScans().apply_pass(sdfg, {})
     sdfg.validate()
     actual = np.zeros(8, np.int64)
 
@@ -345,7 +345,7 @@ def test_a_program_with_an_array_named_out_lifts_and_counts_the_same():
 )
 def test_each_expansion_runs_the_block_maps_on_its_device(implementation, schedule):
     sdfg = before_lifting(dfa)
-    LoopToStateScan().apply_pass(sdfg, {})
+    LiftScans().apply_pass(sdfg, {})
     node = state_scans(sdfg)[0]
     node.implementation = implementation
 
@@ -367,7 +367,7 @@ def test_a_gf2_scan_expands_to_python_tasklets_only(implementation):
     """A C++ tasklet hides its locals from the symbol analysis (a local ``c`` read as the program's ``c``), so every
     expansion, the GF(2) compose included, is built from Python tasklets and control flow."""
     sdfg = before_lifting(crc16)
-    LoopToStateScan().apply_pass(sdfg, {})
+    LiftScans().apply_pass(sdfg, {})
     (node,) = state_scans(sdfg)
     assert node.kind is StateScanKind.GF2_AFFINE
     node.implementation = implementation
@@ -495,7 +495,7 @@ def test_the_block_count_does_not_change_the_states_a_scan_records(chunks):
     expected = np.zeros(16, np.int64)
     reference_dfa(trans, symbols, expected)
     sdfg = before_lifting(dfa)
-    LoopToStateScan().apply_pass(sdfg, {})
+    LiftScans().apply_pass(sdfg, {})
     state_scans(sdfg)[0].chunks = chunks
     actual = np.zeros(16, np.int64)
 
@@ -506,7 +506,7 @@ def test_the_block_count_does_not_change_the_states_a_scan_records(chunks):
 
 def test_a_state_scan_survives_serialization_with_its_step():
     sdfg = before_lifting(crc16)
-    LoopToStateScan().apply_pass(sdfg, {})
+    LiftScans().apply_pass(sdfg, {})
 
     sut = dace.SDFG.from_json(sdfg.to_json())
 
@@ -521,7 +521,7 @@ def test_a_gf2_scan_whose_last_block_is_short_still_equals_the_bytewise_crc(chun
     """Lengths that do not divide into equal blocks leave one short block; its power of ``A`` is its own."""
     data = np.random.default_rng(chunks).integers(0, 256, length).astype(np.uint8)
     sdfg = before_lifting(crc16)
-    LoopToStateScan().apply_pass(sdfg, {})
+    LiftScans().apply_pass(sdfg, {})
     state_scans(sdfg)[0].chunks = chunks
     actual = np.zeros(1, np.int64)
 

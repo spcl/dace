@@ -35,6 +35,7 @@ from dace.sdfg.state import (
     SDFGState,
     SymbolResolver,
 )
+from dace.libraries.standard.nodes.state_scan import INIT_CONNECTOR, OUT_CONNECTOR, StateScan, StateScanKind
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation import transformation
 from dace.transformation.interstate.loop_to_map import LoopLift, Refusal
@@ -176,13 +177,131 @@ def attached(region: ControlFlowRegion, sdfg: SDFG) -> bool:
             return False
         current = parent
     return True
+from dace.transformation import transformation as xf
+from dace.transformation.passes.analysis import loop_analysis
+from dace.transformation.passes.analysis.carried_state import gf2_state
+from dace.transformation.passes.analysis.finite_state import (
+    StepSlice,
+    assignments_in,
+    carried_symbols,
+    finite_state,
+    names,
+    step_sdfg,
+    step_slices,
+    straight_chain,
+def is_reduction(loop: LoopRegion, symbol: str) -> bool:
+    """Whether ``symbol``'s only assignment in ``loop`` is a sum or product fold ``symbol = symbol + e`` or
+    ``symbol * e``, either way round, with ``e`` free of ``symbol`` (:func:`~recurrence.carried_fold`)."""
+    rhs = [value for lhs, value in assignments_in(loop) if lhs == symbol]
+    if len(rhs) != 1:
+        return False
+    fold = carried_fold(symbolic.pystr_to_symbolic(rhs[0]), symbol)
+    return fold is not None and fold[0] in (ScanOp.SUM, ScanOp.PRODUCT)
+def folds_only(loop: LoopRegion, symbol: str) -> bool:
+    """Whether ``symbol`` is a sum or product reduction nothing else in ``loop`` reads: only its exit value is
+    used, which is the loop's closed form, not a scan."""
+    if not is_reduction(loop, symbol):
+        return False
+    if any(symbol in names(rhs) for lhs, rhs in assignments_in(loop) if lhs != symbol):
+        return False
+    return not any(symbol in state.free_symbols for state in loop.states())
+def scan_node(loop: LoopRegion) -> tuple[StateScan, StepSlice] | None:
+    """A :class:`StateScan` for ``loop``'s carried state, finite if it is, else GF(2)-affine, or ``None``. The structural
+    conditions go first: the proofs ask z3."""
+    chain = straight_chain(loop)
+    if chain is None:
+    carried = carried_symbols(loop, chain)
+    reductions = {name for name in carried if is_reduction(loop, name)}
+    steps = [
+        step
+        for step in step_slices(loop)
+        if set(carried) - reductions <= {step.symbol} and not folds_only(loop, step.symbol)
+    ]
+    if not steps:
+    finite = finite_state(loop, steps)
+    if finite is not None:
+        node = StateScan(f"{loop.label}_state_scan", tuple(sorted(finite.step.tables)))
+        node.kind, node.base, node.count = StateScanKind.FINITE, finite.base, finite.count
+        return node, finite.step
+    affine = gf2_state(loop, steps)
+    if affine is not None:
+        node = StateScan(f"{loop.label}_state_scan", tuple(sorted(affine.step.tables)))
+        node.kind, node.bits = StateScanKind.GF2_AFFINE, affine.bits
+        return node, affine.step
+    return None
+def declared_dtypes(expr: Any, sdfg: SDFG) -> Any:
+    """``expr`` with each free symbol whose dtype is not the one ``sdfg`` declares replaced by one that is: a loop bound
+    re-parsed from its text can come back from SymPy's cache at another dtype (``N`` as ``int``, not ``int64``)."""
+    expr = symbolic.pystr_to_symbolic(expr)
+    if not isinstance(expr, sympy.Basic):
+        return expr
+    wrong = [sym for sym in expr.free_symbols if str(sym) in sdfg.symbols and sym.dtype != sdfg.symbols[str(sym)]]
+    if not wrong:
+        return expr
+    # The instance an array shape holds keeps the declared assumptions too
+    shapes = {
+        str(sym): sym
+        for desc in sdfg.arrays.values()
+        for dim in desc.shape
+        if isinstance(dim, sympy.Basic)
+        for sym in dim.free_symbols
+    }
+    def declared(sym: sympy.Symbol) -> sympy.Symbol:
+        """The symbol named ``sym`` at the dtype (and shape assumptions) ``sdfg`` declares."""
+        dtype = sdfg.symbols[str(sym)]
+        shaped = shapes.get(str(sym))
+        return shaped if shaped is not None and shaped.dtype == dtype else symbolic.symbol(str(sym), dtype)
+    # ``subs`` sees same-named symbols as equal and keeps the stale one; ``xreplace`` swaps the instance
+    return expr.xreplace({sym: declared(sym) for sym in wrong})
+def lift_state_scan(loop: LoopRegion, node: StateScan, found: StepSlice) -> None:
+    """Replace ``loop``'s carried state by ``node``, in a state in front of it."""
+    sdfg = loop.sdfg
+    parent: ControlFlowRegion = loop.parent_graph
+    begin = loop_analysis.get_init_assignment(loop)
+    end = loop_analysis.get_loop_end(loop) + 1
+    dtype = sdfg.symbols.get(found.symbol, dtypes.int64)
+    sequence = sdfg.add_array(f"{found.symbol}_states", [end - begin + 1], dtype, transient=True, find_new_name=True)[0]
+    seed = sdfg.add_scalar(f"{found.symbol}_start", dtype, transient=True, find_new_name=True)[0]
+    scan_state = parent.add_state_before(loop, f"{loop.label}_state_scan", is_start_block=parent.start_block is loop)
+    node.step = step_sdfg(loop, found)
+    node.state = found.symbol
+    node.iterate = loop.loop_variable
+    node.begin = declared_dtypes(begin, sdfg)
+    node.end = declared_dtypes(end, sdfg)
+    node.count = declared_dtypes(node.count, sdfg)
+    scan_state.add_node(node)
+    # the program may have an array named like the connector, which validation refuses
+    conn = sdfg.find_new_symbol("out")
+    take = scan_state.add_tasklet("start_state", {}, {conn: None}, f"{conn} = {found.symbol}")
+    start = scan_state.add_access(seed)
+    scan_state.add_edge(take, conn, start, None, Memlet(f"{seed}[0]"))
+    scan_state.add_edge(start, None, node, INIT_CONNECTOR, Memlet(f"{seed}[0]"))
+    for name in sorted(found.tables):
+        scan_state.add_edge(scan_state.add_read(name), None, node, name, Memlet.from_array(name, sdfg.arrays[name]))
+    scan_state.add_edge(
+        node, OUT_CONNECTOR, scan_state.add_write(sequence), None, Memlet.from_array(sequence, sdfg.arrays[sequence])
+    )
+    first = symbolic.symstr(begin, cpp_mode=False)
+    body_start = loop.start_block
+    head = loop.add_state(f"{loop.label}_start_state", is_start_block=True)
+    loop.add_edge(
+        head,
+        body_start,
+        dace.InterstateEdge(assignments={found.symbol: f"{sequence}[{loop.loop_variable} - ({first})]"}),
+    )
+    last = symbolic.symstr(end - begin, cpp_mode=False)
+    parent.add_state_after(loop, f"{loop.label}_end_state", assignments={found.symbol: f"{sequence}[{last}]"})
+    sdfg.reset_cfg_list()
 
 
 @properties.make_properties
 @transformation.explicit_cf_compatible
 class LiftScans(ppl.Pass):
-    """Classify every loop-carried value into its scan row; lift the COUNTER and COMPACTION rows.
+    """Classify every loop-carried value into its scan row; lift the FINITE_STATE, COUNTER and COMPACTION rows.
 
+    The FINITE_STATE row (ticket 13-S3): a proven-finite or GF(2)-affine carried state becomes a ``StateScan``
+    (``finite_state`` slices and proves the step, else ``gf2_state`` proves it GF(2)-affine; the proof
+    decides, as the member pass did, since ``classify_scan`` misses interstate-symbol states).
     The COUNTER row (ticket 13-S1): a carried counter becomes an exclusive scan of its increments. The
     COMPACTION row (ticket 13-S2): a guarded append becomes a mask, an exclusive scan and a guarded scatter.
     The other rows decide only until their S-ticket wires them in. Each pipeline call site selects the rows it
@@ -236,12 +355,15 @@ class LiftScans(ppl.Pass):
         target: str = "cpu",
         lift_counter: bool = True,
         lift_compaction: bool = True,
+        only: list[LoopRegion] | None = None,
     ) -> None:
         super().__init__()
         self.interchange_carry_with_map = interchange_carry_with_map
         self.target = target
         self.lift_counter = lift_counter
         self.lift_compaction = lift_compaction
+        # When given, only these loops are candidates (the segments a split left behind).
+        self._only = only
 
     def modifies(self) -> ppl.Modifies:
         return ppl.Modifies.Everything
@@ -250,10 +372,24 @@ class LiftScans(ppl.Pass):
         return False
 
     def apply_pass(self, sdfg: SDFG, pipeline_results: dict[str, Any]) -> int | None:
-        """:returns: how many loops the COUNTER or COMPACTION rows lifted, or ``None`` when neither did."""
+        """:returns: how many loops the FINITE_STATE, COUNTER or COMPACTION rows lifted, or ``None``."""
+        if self._only is not None and not self._only:
+            return None
+        # The FINITE_STATE row: the carried analysis only sees dataflow carries, while finite/GF(2) states are
+        # interstate symbols (branchy steps, inner-loop steps): the proof in ``scan_node`` is the row's matcher.
+        loops = [entry.loop for entry in candidate_loops(sdfg, pipeline_results)]
+        if self._only is not None:
+            only = {id(loop) for loop in self._only}
+            loops = [loop for loop in loops if id(loop) in only]
+        lifted = 0
+        for loop in loops:
+            made = scan_node(loop)
+            if made is None:
+                continue
+            lift_state_scan(loop, made[0], made[1])
+            lifted += 1
         planned = self.scan_plan(sdfg, pipeline_results)
         rows = {row for _, _, row in planned}
-        lifted = 0
         # The COUNTER row: an exclusive scan of the increments. The plan only sees dataflow carries, while pipeline
         # counters are interstate symbols the frontend bumps on an edge (ticket 13-C): an empty plan, or a loop the
         # plan cannot see, still runs the take-over lift. The gate below is a pure no-op skip for the counter driver
