@@ -23,7 +23,7 @@ from dace.libraries.tileops import TileBinop, TileGather, TileMaskGen, TileReduc
 from dace.transformation.passes.canonicalize.pipeline import canonicalize
 from dace.transformation.passes.vectorization.config import VectorizeConfig
 from dace.transformation.passes.vectorization.enums import ISA, BranchMode, RemainderStrategy
-from dace.transformation.passes.vectorization.vectorize_cpu_multi_dim import (
+from dace.transformation.passes.vectorization.vectorize_multi_dim import (
     VectorizeCPUMultiDim,
 )
 

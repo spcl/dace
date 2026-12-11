@@ -21,7 +21,7 @@ from dace.transformation.passes.vectorization.utils.map_predicates import (
     NO_VECTORIZE_MARKER,
     innermost_enclosing_map_label,
 )
-from dace.transformation.passes.vectorization.vectorize_cpu_multi_dim import VectorizeCPUMultiDim
+from dace.transformation.passes.vectorization.vectorize_multi_dim import VectorizeCPUMultiDim
 
 N = dace.symbol("N")
 M = dace.symbol("M")

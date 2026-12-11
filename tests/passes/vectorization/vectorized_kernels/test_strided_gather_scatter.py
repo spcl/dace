@@ -767,7 +767,7 @@ def test_scatter_loop_permissive_tile(n):
     Driven through the orchestrator directly (not ``run_vectorization_test``)
     because the harness's pre-orchestrator ``_innermost_map_K`` skip-check fires
     on a for-loop kernel before LoopToMap has created the map."""
-    from dace.transformation.passes.vectorization.vectorize_cpu_multi_dim import VectorizeCPUMultiDim
+    from dace.transformation.passes.vectorization.vectorize_multi_dim import VectorizeCPUMultiDim
 
     src = numpy.random.random(n)
     idx = numpy.random.permutation(n).astype(numpy.int64)

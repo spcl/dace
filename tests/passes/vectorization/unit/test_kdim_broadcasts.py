@@ -39,7 +39,7 @@ from dace.transformation.passes.canonicalize.premises.assume_symbol_constraints 
 from dace.transformation.passes.vectorization.bypass_trivial_assign_tasklets import is_assign_tasklet
 from dace.transformation.passes.vectorization.config import VectorizeConfig
 from dace.transformation.passes.vectorization.enums import ISA, BranchMode, RemainderStrategy
-from dace.transformation.passes.vectorization.vectorize_cpu_multi_dim import VectorizeCPUMultiDim
+from dace.transformation.passes.vectorization.vectorize_multi_dim import VectorizeCPUMultiDim
 from tests.passes.vectorization.tile_assertions import sdfg_masked_loads, sdfg_masked_stores
 
 NK = dace.symbol("NK")

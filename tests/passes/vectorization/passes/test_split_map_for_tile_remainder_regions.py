@@ -22,7 +22,7 @@ from dace.transformation.passes.vectorization.config import VectorizeConfig
 from dace.transformation.passes.vectorization.split_map_for_tile_remainder import (
     SplitMapForTileRemainder,
 )
-from dace.transformation.passes.vectorization.vectorize_cpu_multi_dim import VectorizeCPUMultiDim
+from dace.transformation.passes.vectorization.vectorize_multi_dim import VectorizeCPUMultiDim
 from tests.helpers.isolation import exit_code
 from tests.passes.vectorization.tile_assertions import assert_tiled
 

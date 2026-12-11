@@ -9,7 +9,7 @@ import numpy as np
 import dace
 from dace.transformation.passes.vectorization.config import VectorizeConfig
 from dace.transformation.passes.vectorization.enums import ISA
-from dace.transformation.passes.vectorization.vectorize_cpu_multi_dim import VectorizeCPUMultiDim
+from dace.transformation.passes.vectorization.vectorize_multi_dim import VectorizeCPUMultiDim
 
 N = dace.symbol("N")
 ARRAYS = (("A", dace.float64), ("B", dace.float64), ("igk", dace.int64), ("nl", dace.int64))

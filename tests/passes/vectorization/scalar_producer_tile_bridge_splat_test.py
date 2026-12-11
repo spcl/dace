@@ -29,7 +29,7 @@ from dace.libraries.tileops.dispatch import detect_host_isa
 from dace.sdfg.nodes import AccessNode
 from dace.transformation.interstate import LoopToMap
 from dace.transformation.passes.vectorization.config import VectorizeConfig
-from dace.transformation.passes.vectorization.vectorize_cpu_multi_dim import VectorizeCPUMultiDim
+from dace.transformation.passes.vectorization.vectorize_multi_dim import VectorizeCPUMultiDim
 from tests.passes.vectorization.tile_assertions import sdfg_masked_stores
 
 N = dace.symbol("N")

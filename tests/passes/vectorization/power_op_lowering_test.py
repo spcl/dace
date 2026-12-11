@@ -80,7 +80,7 @@ def test_float_power_is_bit_exact(prog, name, remainder_strategy):
 
 def test_float_power_emits_stdpow():
     """The generated tile code for a float-base power calls ``std::pow`` (not ``ipow``)."""
-    from dace.transformation.passes.vectorization.vectorize_cpu_multi_dim import VectorizeCPUMultiDim
+    from dace.transformation.passes.vectorization.vectorize_multi_dim import VectorizeCPUMultiDim
 
     sdfg = symbolic_power.to_sdfg(simplify=True)
     sdfg.name = "symbolic_power_stdpow"

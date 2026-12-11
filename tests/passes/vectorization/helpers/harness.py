@@ -439,7 +439,7 @@ def run_vectorization_test(
             else:
                 pytest.skip(f"tile_nodes arm: {skip_reason}")
         widths = _auto_tile_widths(copy_sdfg, vector_width, loop_to_map_permissive)
-        from dace.transformation.passes.vectorization.vectorize_cpu_multi_dim import (
+        from dace.transformation.passes.vectorization.vectorize_multi_dim import (
             VectorizeCPUMultiDim,
         )
 

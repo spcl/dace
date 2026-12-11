@@ -37,7 +37,7 @@ import pytest
 import dace
 from dace.transformation.passes.vectorization.config import VectorizeConfig
 from dace.transformation.passes.vectorization.enums import ISA, BranchMode, RemainderStrategy
-from dace.transformation.passes.vectorization.vectorize_cpu_multi_dim import (
+from dace.transformation.passes.vectorization.vectorize_multi_dim import (
     VectorizeCPUMultiDim,
 )
 

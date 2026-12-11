@@ -12,7 +12,7 @@ import dace
 from dace import symbolic
 from dace.transformation.passes.vectorization.config import VectorizeConfig
 from dace.transformation.passes.vectorization.enums import ISA
-from dace.transformation.passes.vectorization.vectorize_cpu_multi_dim import VectorizeCPUMultiDim
+from dace.transformation.passes.vectorization.vectorize_multi_dim import VectorizeCPUMultiDim
 from tests.passes.vectorization.tile_assertions import assert_tiled
 
 M = dace.symbol("M", dtype=dace.int64)

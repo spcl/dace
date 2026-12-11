@@ -15,7 +15,7 @@ import dace
 from dace.libraries.tileops.dispatch import detect_host_isa
 from dace.transformation.helpers import replicate_scope
 from dace.transformation.passes.vectorization.config import VectorizeConfig
-from dace.transformation.passes.vectorization.vectorize_cpu_multi_dim import VectorizeCPUMultiDim
+from dace.transformation.passes.vectorization.vectorize_multi_dim import VectorizeCPUMultiDim
 
 N = dace.symbol("N")
 WIDTH = 8

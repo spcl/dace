@@ -138,7 +138,7 @@ def test_one_appears_only_on_gather_idx_arrays_in_pipeline():
     finding ``ONE`` on a non-gather descriptor would mean a staging step
     accidentally leaked the broadcast marker outside its intended scope.
     """
-    from dace.transformation.passes.vectorization.vectorize_cpu_multi_dim import VectorizeCPUMultiDim
+    from dace.transformation.passes.vectorization.vectorize_multi_dim import VectorizeCPUMultiDim
 
     N = dace.symbol("N_GATHER_AUDIT")
 

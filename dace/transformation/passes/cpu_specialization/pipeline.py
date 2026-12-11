@@ -40,9 +40,7 @@ Order within the stage, and why:
    premise-bounded ``int64`` index array a loop sweeps through an ``int32`` copy, on the canonical form, before any
    map or loop shape changes.
 1. The fork/join thresholds are read from the config as they stand: the schema defaults unless pinned.
-   :class:`~dace.transformation.passes.cpu_specialization.calibrate_thresholds.CalibrateCpuThresholds`
-   derives them from the host when called explicitly; running it here would change the process-wide
-   config for every SDFG compiled after the first. Then map-invariant guards are hoisted
+   Then map-invariant guards are hoisted
    (:func:`~dace.transformation.passes.canonicalize.guards.hoist_invariant_guards`),
    :class:`~dace.transformation.passes.cpu_specialization.fuse_iteration_chains.FuseIterationChains` joins the
    same-range maps the hoisted guards leave apart into one map (one region, intermediates per iteration), and

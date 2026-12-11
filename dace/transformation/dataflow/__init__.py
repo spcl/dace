@@ -32,7 +32,6 @@ from .local_storage import InLocalStorage, OutLocalStorage
 from .double_buffering import DoubleBuffering
 from .streaming_memory import StreamingMemory, StreamingComposition
 from .reduce_expansion import ReduceExpansion
-from .broadcast_hoisting import BroadcastHoisting
 
 # Complexity reduction
 from .dedup_access import DeduplicateAccess

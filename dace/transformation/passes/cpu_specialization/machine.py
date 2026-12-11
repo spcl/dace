@@ -33,10 +33,6 @@ from pathlib import Path
 #: amortize.
 REFERENCE_CORES = 8
 
-#: Reference values at :data:`REFERENCE_CORES`, i.e. the constants these thresholds used to be.
-REFERENCE_MIN_WORK_PER_REGION = 256
-REFERENCE_TRANSFER_MIN_ELEMENTS = 262144
-
 #: Iterations per core the collapsed leading axes of a parallel map must provably reach before they stop collapsing
 #: more axes (``DecideCpuParallelAxes``).
 ITERATIONS_PER_THREAD = 4
@@ -149,22 +145,3 @@ def topology() -> CpuTopology:
     )
 
 
-def scale_for_team(reference: int, cores: int | None = None) -> int:
-    """``reference``, calibrated at :data:`REFERENCE_CORES`, rescaled to this machine's core count.
-
-    Linear in the core count because that is how the fork/join it amortizes grows. A bigger machine
-    therefore demands MORE work before it opens a region, which is not a contradiction: it finishes
-    that work faster once it does.
-    """
-    physical = cores if cores is not None else topology().physical_cores
-    return max(1, round(reference * physical / REFERENCE_CORES))
-
-
-def min_work_per_region() -> int:
-    """Iterations a top-level map needs before its own OpenMP region pays for itself."""
-    return scale_for_team(REFERENCE_MIN_WORK_PER_REGION)
-
-
-def transfer_min_elements() -> int:
-    """Elements a bulk copy or fill needs before an OpenMP element map beats one libc call."""
-    return scale_for_team(REFERENCE_TRANSFER_MIN_ELEMENTS)

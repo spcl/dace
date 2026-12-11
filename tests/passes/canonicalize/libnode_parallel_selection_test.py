@@ -10,7 +10,7 @@ it carries enough work to pay for the region
 is covered by ``canonicalize_finalize_nested_sdfg_schedule_test``; the two halves below are the ones
 that decide a TOP-LEVEL node, where the scope half alone says "parallel".
 
-The work threshold is host-derived (``CalibrateCpuThresholds`` scales it by physical core count), so
+The work threshold depends on the host, so
 every case here pins it -- otherwise the same source would assert different things on an 8-core
 development box and on a 72-core node.
 """

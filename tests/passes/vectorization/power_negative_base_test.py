@@ -27,7 +27,7 @@ from dace.libraries.tileops.dispatch import detect_host_isa
 from dace.transformation.passes.vectorization.config import VectorizeConfig
 from dace.transformation.passes.vectorization.enums import ISA, RemainderStrategy
 from dace.transformation.passes.vectorization.tasklet_preprocessing_passes import expand_pow
-from dace.transformation.passes.vectorization.vectorize_cpu_multi_dim import VectorizeCPUMultiDim
+from dace.transformation.passes.vectorization.vectorize_multi_dim import VectorizeCPUMultiDim
 
 N = dace.symbol("N")
 #: The host's best runnable SIMD ISA (AVX512 / AVX2 / ARM_SVE / ARM_NEON / SCALAR); vectorization

@@ -12,7 +12,7 @@ from dace.libraries.tileops.dispatch import ISA as TileISA
 from dace.libraries.tileops.dispatch import host_supported_isas, widest_function_isa
 from dace.transformation.passes.vectorization.config import VectorizeConfig
 from dace.transformation.passes.vectorization.enums import ISA, RemainderStrategy
-from dace.transformation.passes.vectorization.vectorize_cpu_multi_dim import VectorizeCPUMultiDim
+from dace.transformation.passes.vectorization.vectorize_multi_dim import VectorizeCPUMultiDim
 from tests.codegen.cpf.conftest import assert_standalone, build_standalone, call_standalone
 
 #: Rendered ISA -> the suffix of its tile functions.

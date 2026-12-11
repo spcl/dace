@@ -34,7 +34,7 @@ from dace.transformation.passes.vectorization.enums import BranchMode, Remainder
 from dace.transformation.passes.vectorization.utils.pass_invariants import (
     no_conditional_interstate_assign_on_widened_data,
 )
-from dace.transformation.passes.vectorization.vectorize_cpu_multi_dim import VectorizeCPUMultiDim
+from dace.transformation.passes.vectorization.vectorize_multi_dim import VectorizeCPUMultiDim
 from tests.npbench.misc.azimint_naive_test import dace_azimint_naive, initialize, numpy_azimint_naive
 
 WIDTHS = (8,)

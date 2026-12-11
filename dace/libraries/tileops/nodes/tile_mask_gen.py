@@ -71,7 +71,7 @@ def cpp_expression(expression: str) -> str:
     """A symbolic expression of :attr:`TileMaskGen.iter_vars` or :attr:`TileMaskGen.global_ubs` as C++ (``//`` is
     ``__int_floor`` there, which C++ does not name).
 
-    The text is fixed when the node expands, which may be long before any code generator runs (``VectorizeMap``
+    The text is fixed when the node expands, which may be long before any code generator runs (``VectorizeMultiDim``
     with ``expand_tile_nodes``), so it must compile in every dialect. ``Min``/``Max`` are runtime functions that a
     standalone (CPF) unit does not declare: a tiled bound such as ``Min(N - 1, tile_i + 31) + 1`` is written as
     nested conditionals instead (spcl/dace#2832)."""

@@ -10,7 +10,7 @@ import pytest
 import dace
 from dace import dtypes
 from dace.libraries.standard.nodes.copy import CopyLibraryNode
-from dace.transformation.dataflow.stage_loads_shared_memory import StageLoadsThroughSharedMemory
+from dace.transformation.passes.gpu_specialization.stage_thread_block_data import StageLoadsThroughSharedMemory
 from dace.transformation.passes.shared_memory_synchronization import is_barrier
 
 N, K = (dace.symbol(s) for s in "NK")

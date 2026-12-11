@@ -172,7 +172,7 @@ def test_iplusoffset_kernel_emits_no_gather():
             ) / 3.5
 
     from dace.libraries.tileops import TileGather, TileScatter
-    from dace.transformation.passes.vectorization.vectorize_cpu_multi_dim import VectorizeCPUMultiDim
+    from dace.transformation.passes.vectorization.vectorize_multi_dim import VectorizeCPUMultiDim
 
     sdfg = tasklet_in_nested_sdfg.to_sdfg(simplify=True)
     widths = _auto_tile_widths(sdfg, 8)

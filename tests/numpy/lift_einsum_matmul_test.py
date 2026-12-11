@@ -386,7 +386,7 @@ def test_vectorize_on_prelifted(name):
 
     Models the standalone-after-canonicalize path -- the vectorizer must not assume
     it is the one that lifts, nor break on an already-lifted graph."""
-    from dace.transformation.passes.vectorization.vectorize_cpu_multi_dim import VectorizeCPUMultiDim
+    from dace.transformation.passes.vectorization.vectorize_multi_dim import VectorizeCPUMultiDim
 
     prog, inp, syms, out_name, expected, n_contractions = _CASES[name]()
     if name == "gemm_ovr":

@@ -8,8 +8,8 @@ import dace
 from dace.sdfg import nodes
 from dace.transformation.passes.vectorization.config import VectorizeConfig
 from dace.transformation.passes.vectorization.enums import ISA
-from dace.transformation.passes.vectorization.vectorize_cpu_multi_dim import TILE_NODE_TYPES
-from dace.transformation.passes.vectorization.vectorize_map import VectorizeMap
+from dace.transformation.passes.vectorization.vectorize_multi_dim import TILE_NODE_TYPES
+from dace.transformation.passes.vectorization.vectorize_multi_dim import VectorizeMap
 
 N = dace.symbol("N", dace.int64)
 SIZE = 37  # not a multiple of the width: the remainder tile runs too

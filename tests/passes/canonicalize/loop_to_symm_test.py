@@ -30,7 +30,7 @@ from dace.transformation.passes.canonicalize.idiom_recognition.recognize import 
 from dace.transformation.passes.canonicalize.pipeline import build_stages, canonicalize
 from dace.transformation.passes.vectorization.config import VectorizeConfig
 from dace.transformation.passes.vectorization.enums import BranchMode, RemainderStrategy
-from dace.transformation.passes.vectorization.vectorize_cpu_multi_dim import VectorizeCPUMultiDim
+from dace.transformation.passes.vectorization.vectorize_multi_dim import VectorizeCPUMultiDim
 
 M = dace.symbol("M")
 N = dace.symbol("N")

@@ -36,7 +36,7 @@ from dace.transformation.dataflow import MapFusionHorizontal, MapFusionVertical
 from dace.transformation.interstate import LoopToMap
 from dace.transformation.passes.vectorization.config import VectorizeConfig
 from dace.transformation.passes.vectorization.enums import ISA, BranchMode, RemainderStrategy
-from dace.transformation.passes.vectorization.vectorize_cpu_multi_dim import VectorizeCPUMultiDim
+from dace.transformation.passes.vectorization.vectorize_multi_dim import VectorizeCPUMultiDim
 
 #: Vectorize configs = the cross product of {host-native ISA, SCALAR} x {merge, fp_factor} branch
 #: mode, all ``remainder_strategy=RemainderStrategy.SCALAR_POSTAMBLE`` per the corpus spec ("merge" = per-lane

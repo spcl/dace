@@ -256,7 +256,7 @@ def test_finalize_nested_reduction_stays_sequential():
 
 
 #: Fork/join break-even pinned for the reduction below, in iterations. Deliberately NOT the schema
-#: default: ``CalibrateCpuThresholds`` rescales the threshold to the host's physical core count (64
+#: default: the threshold is rescaled to the host's physical core count (64
 #: on a two-core runner, 2304 on a 72-core node) and writes it to the PROCESS config, but only while
 #: the key still equals the default -- so a non-default pin is also what stops the ``canonicalize``
 #: call inside the block from moving the threshold out from under the assertion.

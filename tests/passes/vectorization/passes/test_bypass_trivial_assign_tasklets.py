@@ -269,7 +269,7 @@ def test_spmv_bypass_keeps_sdfg_valid():
     from dace.transformation.interstate import LoopToMap, RefineNestedAccess
     from dace.transformation.passes.canonicalize.normalization.normalize_wcr import NormalizeWCR
     from dace.transformation.passes.length_one_array_scalar_conversion import ConvertLengthOneArraysToScalars
-    from dace.transformation.passes.vectorization.vectorize_cpu_multi_dim import normalize_loop_nests
+    from dace.transformation.passes.vectorization.vectorize_multi_dim import normalize_loop_nests
 
     n = dace.symbol("n")
     m = dace.symbol("m")

@@ -30,7 +30,7 @@ from dace.transformation.passes.canonicalize.pipeline import canonicalize
 from dace.transformation.passes.vectorization.bypass_trivial_assign_tasklets import is_assign_tasklet
 from dace.transformation.passes.vectorization.config import VectorizeConfig
 from dace.transformation.passes.vectorization.enums import ISA, BranchMode, RemainderStrategy
-from dace.transformation.passes.vectorization.vectorize_cpu_multi_dim import (
+from dace.transformation.passes.vectorization.vectorize_multi_dim import (
     VectorizeCPUMultiDim,
 )
 from tests.passes.vectorization.helpers.tile_probe import tasklet_reads_or_writes_tile

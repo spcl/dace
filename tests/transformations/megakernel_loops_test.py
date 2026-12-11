@@ -13,7 +13,7 @@ import dace
 from dace.properties import CodeBlock
 from dace.sdfg.state import ConditionalBlock, LoopRegion
 from dace.transformation.auto.auto_optimize import auto_optimize
-from dace.transformation.passes.megakernel.loops import MegakernelLoops
+from dace.transformation.passes.megakernel.megakernel import MegakernelLoops
 
 sys.path.insert(0, str(Path(__file__).parents[1] / "npbench" / "polybench"))
 import jacobi_2d_test  # noqa: E402

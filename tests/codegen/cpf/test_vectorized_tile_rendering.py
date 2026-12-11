@@ -21,7 +21,7 @@ from dace.subsets import Range
 from dace.transformation.dataflow.tiling import MapTiling
 from dace.transformation.passes.vectorization.config import VectorizeConfig
 from dace.transformation.passes.vectorization.enums import ISA
-from dace.transformation.passes.vectorization.vectorize_map import VectorizeMap
+from dace.transformation.passes.vectorization.vectorize_multi_dim import VectorizeMap
 
 N = dace.symbol("N")
 

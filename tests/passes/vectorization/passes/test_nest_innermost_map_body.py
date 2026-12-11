@@ -26,7 +26,7 @@ from dace.transformation.passes.vectorization.utils.map_predicates import (
     get_single_nsdfg_inside_map,
     is_innermost_map,
 )
-from dace.transformation.passes.vectorization.vectorize_cpu_multi_dim import VectorizeCPUMultiDim
+from dace.transformation.passes.vectorization.vectorize_multi_dim import VectorizeCPUMultiDim
 
 N = dace.symbol("N")
 
@@ -142,7 +142,7 @@ def test_k2_broadcast_tile_k1_tail_stays_valid_through_nest():
     The orchestrator must drive this kernel through preprocessing without leaving a
     malformed SDFG (the final validate must pass).
     """
-    from dace.transformation.passes.vectorization.vectorize_cpu_multi_dim import VectorizeCPUMultiDim
+    from dace.transformation.passes.vectorization.vectorize_multi_dim import VectorizeCPUMultiDim
 
     sdfg = _k2_col_broadcast.to_sdfg(simplify=True)
     # tile_k1 tail is the configuration that exposes the bug. expand_tile_nodes=False keeps

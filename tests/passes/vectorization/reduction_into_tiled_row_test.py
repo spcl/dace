@@ -12,7 +12,7 @@ from dace.memlet import Memlet
 from dace.transformation.passes.vectorization.config import VectorizeConfig
 from dace.transformation.passes.vectorization.enums import ISA
 from dace.transformation.passes.vectorization.utils.map_predicates import is_tile_eligible
-from dace.transformation.passes.vectorization.vectorize_cpu_multi_dim import VectorizeCPUMultiDim
+from dace.transformation.passes.vectorization.vectorize_multi_dim import VectorizeCPUMultiDim
 
 
 def row_sums() -> tuple[dace.SDFG, dace.SDFGState, dace.nodes.MapEntry]:

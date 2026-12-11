@@ -89,7 +89,7 @@ def _vectorize_and_check_2d_reduction(widths):
     import contextlib
     import io
 
-    from dace.transformation.passes.vectorization.vectorize_cpu_multi_dim import VectorizeCPUMultiDim
+    from dace.transformation.passes.vectorization.vectorize_multi_dim import VectorizeCPUMultiDim
 
     yv, xv = 16, 24
     a = numpy.random.random((yv, xv))

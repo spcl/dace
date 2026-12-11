@@ -27,7 +27,7 @@ from dace.transformation.passes.canonicalize.finalize import offload_to_gpu
 from dace.transformation.passes.vectorization.config import VectorizeConfig
 from dace.transformation.passes.vectorization.enums import ISA
 from dace.transformation.passes.vectorization.fuse_multiply_add import FuseMultiplyAdd
-from dace.transformation.passes.vectorization.vectorize_cpu_multi_dim import VectorizeCPUMultiDim
+from dace.transformation.passes.vectorization.vectorize_multi_dim import VectorizeCPUMultiDim
 from dace.transformation.passes.vectorization.vectorize_multi_dim import VectorizeGPUMultiDim
 from tests.gpu_device_compile import PACKED_HALF_FMA, device_compile
 
