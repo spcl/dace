@@ -2041,7 +2041,7 @@ void __dace_alloc_{location}(uint32_t {size}, dace::GPUStream<{type}, {is_pow2}>
             if isinstance(node, nodes.AccessNode):
                 nsdfg: SDFG = parent.parent
                 desc = node.desc(nsdfg)
-                if (nsdfg, node.data) in visited:
+                if isinstance(desc, dt.NonMaterial) or (nsdfg, node.data) in visited:
                     continue
                 visited.add((nsdfg, node.data))
                 if desc.transient and self._frame.where_allocated[(nsdfg, node.data)] is not nsdfg:

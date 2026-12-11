@@ -1392,6 +1392,30 @@ def test_a_symbol_the_body_assigns_in_a_branch_keeps_its_declared_type():
     assert np.array_equal(A, np.array([1.0] + [7.0] * 9))
 
 
+# A token in the body orders two tasklets within one iteration: LoopToMap must still lift the loop and keep the
+# token inside the nested body (review of #2812).
+def test_a_dependency_token_in_the_body_does_not_block_the_map():
+    """A token orders two tasklets within one iteration and carries no data across iterations."""
+    sdfg = dace.SDFG("loop_to_map_token")
+    sdfg.add_array("A", [8], dace.float64)
+    sdfg.add_array("B", [8], dace.float64)
+    loop = LoopRegion("loop", "i < 8", "i", "i = 0", "i = i + 1")
+    sdfg.add_node(loop, is_start_block=True)
+    body = loop.add_state("body", is_start_block=True)
+    reader = body.add_tasklet("reader", {"a"}, {"b"}, "b = a")
+    writer = body.add_tasklet("writer", {}, {"o"}, "o = 42")
+    body.add_edge(body.add_read("A"), None, reader, "a", dace.Memlet("A[i]"))
+    body.add_edge(reader, "b", body.add_write("B"), None, dace.Memlet("B[i]"))
+    body.add_edge(writer, "o", body.add_write("A"), None, dace.Memlet("A[i]"))
+    body.add_dependency(reader, writer)
+
+    assert sdfg.apply_transformations_repeated(LoopToMap) == 1
+    a = np.arange(8, dtype=np.float64)
+    b = np.zeros(8)
+    sdfg(A=a, B=b)
+    assert np.array_equal(b, np.arange(8)) and np.all(a == 42)
+
+
 if __name__ == "__main__":
     test_transient_read_only_on_interstate_edges_of_two_loops()
     test_symbol_assigned_in_every_branch_before_its_read()
@@ -1438,6 +1462,7 @@ if __name__ == "__main__":
     test_dynamic_write_slab_separated_by_iteration_var()
     test_refuse_when_body_assigns_loop_range_symbol()
     test_a_symbol_the_body_assigns_in_a_branch_keeps_its_declared_type()
+    test_a_dependency_token_in_the_body_does_not_block_the_map()
 
 
 def branchy_symbol_loop() -> dace.SDFG:

@@ -62,7 +62,10 @@ def _carry_write_ordering(state: SDFGState, written: nodes.AccessNode, libnode: 
             continue
         if any(existing.src is edge.src for existing in state.in_edges(libnode)):
             continue
-        state.add_edge(edge.src, None, libnode, None, Memlet())
+        if isinstance(edge.src, nodes.CodeNode):
+            state.add_dependency(edge.src, libnode)
+        else:
+            state.add_edge(edge.src, None, libnode, None, Memlet())
 
 
 def order_against_competing_writes(
@@ -97,14 +100,20 @@ def order_against_competing_writes(
             and other.src not in after_libnode
             and any(e.src is source for e in state.in_edges(other.src))
         ):
-            state.add_edge(other.src, None, libnode, None, Memlet())
+            if isinstance(other.src, nodes.CodeNode):
+                state.add_dependency(other.src, libnode)
+            else:
+                state.add_edge(other.src, None, libnode, None, Memlet())
     after_source = sdutils.find_downstream_nodes(source, state)
     before_libnode = sdutils.find_upstream_nodes(libnode, state)
     for other in competing:
         # A write out of a scope happens inside it, so the scope as a whole has to follow the copy.
         writer = state.entry_node(other.src) if isinstance(other.src, nodes.ExitNode) else other.src
         if writer in after_source and writer not in before_libnode and writer not in after_libnode:
-            state.add_edge(libnode, None, writer, None, Memlet())
+            if isinstance(writer, nodes.CodeNode):
+                state.add_dependency(libnode, writer)
+            else:
+                state.add_edge(libnode, None, writer, None, Memlet())
 
 
 @properties.make_properties
@@ -162,7 +171,8 @@ class InsertExplicitCopies(ppl.Pass):
             dst_node: nodes.AccessNode = edge.dst
             memlet: Memlet = edge.data
 
-            if memlet.is_empty():
+            # An ordering edge, or one to or from a token, moves no data
+            if sdutils.moves_no_data(sdfg, state, edge):
                 continue
 
             # WCR edges aren't copies.
@@ -272,7 +282,7 @@ class InsertExplicitCopies(ppl.Pass):
         """
         sdfg = state.sdfg
         inner_node = edge.dst if stage_in else edge.src
-        if not isinstance(inner_node, nodes.AccessNode) or edge.data.is_empty():
+        if not isinstance(inner_node, nodes.AccessNode) or sdutils.moves_no_data(sdfg, state, edge):
             return False
         # A WCR edge isn't a copy -- it's a reduction (e.g. AccumulateTransient's tile merge back
         # into the real output). CopyLibraryNode's expansions (ExpandMemcpyCPU et al.) always emit

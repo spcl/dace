@@ -1,4 +1,4 @@
-# Copyright 2019-2025 ETH Zurich and the DaCe authors. All rights reserved.
+# Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
 """
 Data descriptors for DaCe.
 
@@ -14,6 +14,8 @@ For backward compatibility, all classes and functions are re-exported from the t
 from dace.data.core import (
     Data,
     Scalar,
+    NonMaterial,
+    Token,
     Array,
     ContainerArray,
     Stream,
@@ -71,6 +73,8 @@ __all__ = [
     # Core classes
     "Data",
     "Scalar",
+    "NonMaterial",
+    "Token",
     "Array",
     "ContainerArray",
     "Stream",

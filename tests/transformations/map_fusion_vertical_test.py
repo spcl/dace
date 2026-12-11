@@ -3016,7 +3016,6 @@ def _make_multiple_top_level_connections_multi_producer_sdfg() -> tuple[
     return sdfg, state, first_map_exit, b, second_map_entry
 
 
-@pytest.mark.xfail(reason="Multiple edges between `first_map_exit` and intermediate are not yet supported.")
 @pytest.mark.parametrize("strict_dataflow", [True, False])
 def test_map_fusion_multiple_top_level_connections_multi_producer(strict_dataflow: bool):
     sdfg, state, first_map_exit, b, second_map_entry = _make_multiple_top_level_connections_multi_producer_sdfg()
@@ -3031,8 +3030,6 @@ def test_map_fusion_multiple_top_level_connections_multi_producer(strict_dataflo
     ref, res = make_sdfg_args(sdfg)
     compile_and_run_sdfg(sdfg, **ref)
 
-    # The transformation can not apply because there are multiple edges between
-    #  `first_map_exit` and intermediate are not yet supported.
     apply_fusion(
         sdfg,
         removed_maps=1,
@@ -3455,7 +3452,9 @@ if __name__ == "__main__":
     test_map_fusion_consolidate_consume_same_range_not_allowed()
     test_map_fusion_consolidate_consume_same_range_if_not_extending()
     test_map_fusion_consolidate_consume_not_same_range_if_not_extending()
-    test_map_fusion_nested_sdfg_slicing()
+    for symbolic_size in (True, False):
+        for strict_dataflow in (True, False):
+            test_map_fusion_nested_sdfg_slicing(symbolic_size, strict_dataflow)
     test_map_fusion_multiple_top_level_connections(True)
     test_map_fusion_multiple_top_level_connections(False)
     test_map_fusion_multiple_top_level_connections_with_shared_intermediate(True)
@@ -3466,4 +3465,6 @@ if __name__ == "__main__":
     test_map_fusion_symbolic_intermediate(allow_intermediates_with_symbolic_size=True)
     test_map_fusion_symbolic_intermediate(allow_intermediates_with_symbolic_size=False)
     test_map_fusion_refuses_a_nested_producer_updating_the_whole_intermediate_in_place()
+    test_map_fusion_multiple_top_level_connections_multi_producer(True)
+    test_map_fusion_multiple_top_level_connections_multi_producer(False)
     test_ordering_edge_beside_an_inout_read()

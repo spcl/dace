@@ -228,6 +228,8 @@ class MapFusionVertical(transformation.SingleStateTransformation):
         assert isinstance(first_map_exit, nodes.MapExit)
         assert isinstance(second_map_entry, nodes.MapEntry)
         assert isinstance(self.array, nodes.AccessNode)
+        if isinstance(self.array.desc(sdfg), dace.data.NonMaterial):
+            return False
 
         # Check the structural properties of the Maps. The function will return
         #  the `dict` that describes how the parameters must be renamed (for caching)
@@ -478,11 +480,7 @@ class MapFusionVertical(transformation.SingleStateTransformation):
         for out_edge in state.out_edges(first_map_exit):
             intermediate_node: nodes.Node = out_edge.dst
 
-            # We already processed the node, this should indicate that we should
-            #  run simplify again, or we should start implementing this case.
-            # TODO(phimuell): Handle this case, already partially handled here.
-            if intermediate_node in processed_inter_nodes:
-                return None
+            # Processes each output connector on its own. Supports several connectors into one access node.
             processed_inter_nodes.add(intermediate_node)
 
             # If the second Map is not reachable from the intermediate node, then
@@ -497,17 +495,11 @@ class MapFusionVertical(transformation.SingleStateTransformation):
                 pure_outputs.add(out_edge)
                 continue
 
-            # We require that there is only one edge between the MapExit of the
-            #  top Map and the intermediate. We allow that the intermediate has
-            #  multiple incoming edges. We assume that there is no write conflicts.
-            # TODO(phimuell): Lift this restriction to allow multiple edges from
-            #   `first_map_exit`. It is important that this is different, but related
-            #   from the check bellow where we check the `IN_*` connectors.
+            # Rejects outputs of other nodes downstream of the first map (cycle). Supports several direct output
+            # connectors.
             for intermediate_node_iedge in state.in_edges(intermediate_node):
-                if intermediate_node_iedge is out_edge:
+                if intermediate_node_iedge is out_edge or intermediate_node_iedge.src is first_map_exit:
                     continue
-                if intermediate_node_iedge.src is first_map_exit:
-                    return None
                 if mfhelper.is_node_reachable_from(
                     graph=state,
                     begin=first_map_exit,
@@ -536,17 +528,17 @@ class MapFusionVertical(transformation.SingleStateTransformation):
             if self.is_view(intermediate_desc, sdfg):
                 return None
 
-            # It can happen that multiple edges converges at the `IN_` connector
-            #  of the first MapExit, but there is only one edge leaving the exit.
-            #  This is complicate to handle, so for now we ignore it.
-            # TODO(phimuell): Handle this case properly.
-            #   To handle this we need to associate a consumer edge (the outgoing edges
-            #   of the second Map) with exactly one producer.
-            producer_edges: list[graph.MultiConnectorEdge[dace.Memlet]] = list(
-                state.in_edges_by_connector(first_map_exit, "IN_" + out_edge.src_conn[4:])
-            )
-            if len(producer_edges) > 1:
-                return None
+            # Requires exactly one direct producer per consumer of the intermediate. Supports parallel output
+            # connectors. Does not support several producers inside one connector.
+            producer_edges: list[graph.MultiConnectorEdge[dace.Memlet]] = []
+            for parallel_out_edge in state.out_edges(first_map_exit):
+                if parallel_out_edge.dst is not intermediate_node:
+                    continue
+                incoming = list(state.in_edges_by_connector(first_map_exit, "IN_" + parallel_out_edge.src_conn[4:]))
+                if len(incoming) > 1:
+                    return None
+                producer_edges.extend(incoming)
+            producer_edges = list(dict.fromkeys(producer_edges))
 
             # Maps a producer subset to the reduced intermediate shape. This is needed
             #  to avoid it to recompute it again later.
@@ -728,7 +720,8 @@ class MapFusionVertical(transformation.SingleStateTransformation):
                 # The intermediate can be removed, as it is not used anywhere else.
                 exclusive_outputs.add(out_edge)
 
-        assert len(processed_inter_nodes) == sum(len(x) for x in [pure_outputs, exclusive_outputs, shared_outputs])
+        output_edges = pure_outputs | exclusive_outputs | shared_outputs
+        assert len(processed_inter_nodes) == len({edge.dst for edge in output_edges})
         return (pure_outputs, exclusive_outputs, shared_outputs)
 
     def handle_intermediate_set(
@@ -762,6 +755,7 @@ class MapFusionVertical(transformation.SingleStateTransformation):
         """
 
         map_params = first_map_exit.map.params.copy()
+        reduced_intermediates = {}
 
         # Now we will iterate over all intermediate edges and process them.
         #  If not stated otherwise the comments assume that we run in exclusive mode.
@@ -779,51 +773,65 @@ class MapFusionVertical(transformation.SingleStateTransformation):
                 raise NotImplementedError
             pre_exit_edge = pre_exit_edges[0]
 
-            (new_inter_shape_raw, new_inter_shape, squeezed_dims) = self.compute_reduced_intermediate(
-                producer_subset=pre_exit_edge.data.dst_subset,
-                inter_desc=inter_desc,
-            )
+            if inter_node not in reduced_intermediates:
+                producer_subset = None
+                for parallel_out_edge in state.out_edges(first_map_exit):
+                    if parallel_out_edge.dst is not inter_node:
+                        continue
+                    parallel_pre_exit = list(
+                        state.in_edges_by_connector(first_map_exit, "IN_" + parallel_out_edge.src_conn[4:])
+                    )
+                    assert len(parallel_pre_exit) == 1
+                    current_subset = parallel_pre_exit[0].data.dst_subset
+                    if producer_subset is None:
+                        producer_subset = copy.deepcopy(current_subset)
+                    else:
+                        producer_subset = subsets.bounding_box_union(producer_subset, current_subset)
+                assert producer_subset is not None
 
-            # This is the name of the new "intermediate" node that we will create.
-            #  It will only have the shape `new_inter_shape` which is basically its
-            #  output within one Map iteration.
-            # NOTE: For exclusive intermediate data there is no name collision, but
-            #   for shared intermediate there _might_ be a name collision if the
-            #   intermediate could be used in another MapFusionVertical operation.
-            new_inter_name: str = f"__map_fusion_{inter_name}"
-
-            # Now generate the intermediate data container.
-            if len(new_inter_shape) == 0:
-                assert pre_exit_edge.data.subset.num_elements() == 1
-                is_scalar = True
-                new_inter_name, new_inter_desc = sdfg.add_scalar(
-                    new_inter_name,
-                    dtype=inter_desc.dtype,
-                    transient=True,
-                    find_new_name=True,
+                (new_inter_shape_raw, new_inter_shape, squeezed_dims) = self.compute_reduced_intermediate(
+                    producer_subset=producer_subset,
+                    inter_desc=inter_desc,
+                )
+                producer_offset = self.compute_offset_subset(
+                    original_subset=producer_subset,
+                    intermediate_desc=inter_desc,
+                    map_params=map_params,
+                    producer_offset=None,
                 )
 
-            else:
-                is_scalar = False
-                new_inter_name, new_inter_desc = sdfg.add_transient(
-                    new_inter_name,
-                    shape=new_inter_shape,
-                    dtype=inter_desc.dtype,
-                    find_new_name=True,
+                new_inter_name: str = f"__map_fusion_{inter_name}"
+                if len(new_inter_shape) == 0:
+                    assert producer_subset.num_elements() == 1
+                    is_scalar = True
+                    new_inter_name, new_inter_desc = sdfg.add_scalar(
+                        new_inter_name,
+                        dtype=inter_desc.dtype,
+                        transient=True,
+                        find_new_name=True,
+                    )
+                else:
+                    is_scalar = False
+                    new_inter_name, new_inter_desc = sdfg.add_transient(
+                        new_inter_name,
+                        shape=new_inter_shape,
+                        dtype=inter_desc.dtype,
+                        find_new_name=True,
+                    )
+                new_inter_node: nodes.AccessNode = state.add_access(new_inter_name, copy.copy(inter_node.debuginfo))
+                new_inter_desc: data.Data = sdfg.arrays[new_inter_name]
+                reduced_intermediates[inter_node] = (
+                    new_inter_node,
+                    new_inter_desc,
+                    is_scalar,
+                    producer_offset,
+                    squeezed_dims,
                 )
-            # We reuse the old debug information.
-            new_inter_node: nodes.AccessNode = state.add_access(new_inter_name, copy.copy(inter_node.debuginfo))
-            new_inter_desc: data.Data = sdfg.arrays[new_inter_name]
 
-            # Get the subset that defined into which part of the old intermediate
-            #  the old output edge wrote to. We need that to adjust the producer
-            #  Memlets, since they now write into the new (smaller) intermediate.
-            producer_offset = self.compute_offset_subset(
-                original_subset=pre_exit_edge.data.dst_subset,
-                intermediate_desc=inter_desc,
-                map_params=map_params,
-                producer_offset=None,
-            )
+            new_inter_node, new_inter_desc, is_scalar, producer_offset, squeezed_dims = reduced_intermediates[
+                inter_node
+            ]
+            new_inter_name = new_inter_node.data
 
             # Memlets have a lot of additional informations, to ensure that we get
             #  all of them, we have to do it this way. The main reason for this is
@@ -831,7 +839,7 @@ class MapFusionVertical(transformation.SingleStateTransformation):
             #  refers to the other end of the connection than before.
             assert pre_exit_edge.data.dst_subset is not None
             new_pre_exit_memlet_src_subset = copy.deepcopy(pre_exit_edge.data.src_subset)
-            new_pre_exit_memlet_dst_subset = subsets.Range.from_array(new_inter_desc)
+            new_pre_exit_memlet_dst_subset = copy.deepcopy(pre_exit_edge.data.dst_subset)
 
             new_pre_exit_memlet = copy.deepcopy(pre_exit_edge.data)
             new_pre_exit_memlet.data = new_inter_name
@@ -848,6 +856,11 @@ class MapFusionVertical(transformation.SingleStateTransformation):
             #  edge, this is because the direction of the Memlet might change.
             new_pre_exit_edge.data.src_subset = new_pre_exit_memlet_src_subset
             new_pre_exit_edge.data.dst_subset = new_pre_exit_memlet_dst_subset
+            if is_scalar:
+                new_pre_exit_edge.data.dst_subset = "0"
+            else:
+                new_pre_exit_edge.data.dst_subset.offset(producer_offset, negative=True)
+                new_pre_exit_edge.data.dst_subset.pop(squeezed_dims)
 
             # Modify the strides of the mapped data of the nested SDFG.
             if isinstance(new_pre_exit_edge.src, nodes.NestedSDFG):
@@ -910,7 +923,12 @@ class MapFusionVertical(transformation.SingleStateTransformation):
             for inter_node_out_edge in state.out_edges(inter_node):
                 if inter_node_out_edge.dst == second_map_entry:
                     assert inter_node_out_edge.dst_conn.startswith("IN_")
-                    conn_names.add(inter_node_out_edge.dst_conn)
+                    out_conn_name = "OUT_" + inter_node_out_edge.dst_conn[3:]
+                    if any(
+                        pre_exit_edge.data.dst_subset.covers(inner_edge.data.src_subset)
+                        for inner_edge in state.out_edges_by_connector(second_map_entry, out_conn_name)
+                    ):
+                        conn_names.add(inter_node_out_edge.dst_conn)
                 else:
                     # If we found another target than the second MapEntry from the
                     #  intermediate node it means that the node _must_ survive,
@@ -1021,16 +1039,14 @@ class MapFusionVertical(transformation.SingleStateTransformation):
                 second_map_entry.remove_out_connector(out_conn_name)
 
             if is_exclusive_set:
-                # In exclusive mode the old intermediate node is no longer needed.
-                #  This will also remove `out_edge` from the SDFG.
-                assert state.degree(inter_node) == 1
+                # Removes this producer. Keeps a multiply connected intermediate until its last output is gone.
                 state.remove_edge_and_connectors(out_edge)
-                state.remove_node(inter_node)
-
                 state.remove_edge(pre_exit_edge)
                 first_map_exit.remove_in_connector(pre_exit_edge.dst_conn)
                 first_map_exit.remove_out_connector(out_edge.src_conn)
-                del sdfg.arrays[inter_name]
+                if state.degree(inter_node) == 0:
+                    state.remove_node(inter_node)
+                    del sdfg.arrays[inter_name]
 
             else:
                 # TODO(phimuell): Lift this restriction

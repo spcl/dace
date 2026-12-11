@@ -1,4 +1,4 @@
-# Copyright 2019-2025 ETH Zurich and the DaCe authors. All rights reserved.
+# Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
 import copy
 from typing import TYPE_CHECKING
 
@@ -393,7 +393,10 @@ def _store_data(
 
                 # We need to add an empty memlet from the new store tasklet to everything else that reads from that connector
                 for out_edge in collusion_edges:
-                    forward_state.add_edge(assign_tasklet_node, None, out_edge.dst, None, Memlet())
+                    if isinstance(out_edge.dst, nodes.CodeNode):
+                        forward_state.add_dependency(assign_tasklet_node, out_edge.dst)
+                    else:
+                        forward_state.add_edge(assign_tasklet_node, None, out_edge.dst, None, Memlet())
 
     return new_store_node, memlets_stack
 

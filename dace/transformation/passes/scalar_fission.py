@@ -3,6 +3,7 @@ from collections import defaultdict
 from typing import Any
 
 from dace import SDFG, InterstateEdge
+from dace import data as dt
 from dace.sdfg import nodes as nd
 from dace.sdfg.state import ConditionalBlock
 from dace.transformation import pass_pipeline as ppl
@@ -44,8 +45,8 @@ class ScalarFission(ppl.Pass):
         for name, write_scope_dict in shadow_scope_dict.items():
             desc = sdfg.arrays[name]
 
-            # If this isn't a scalar or an array of size 1, don't do anything.
-            if desc.total_size != 1:
+            # Skips tokens: no storage or value to version.
+            if isinstance(desc, dt.NonMaterial) or desc.total_size != 1:
                 continue
 
             # If there is only one scope, don't do anything.

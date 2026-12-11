@@ -1140,6 +1140,44 @@ def get_all_view_edges(state: SDFGState, view: nd.AccessNode) -> list[gr.MultiCo
     return result
 
 
+def is_nonmaterial_memlet(sdfg: SDFG, memlet: mm.Memlet | None) -> bool:
+    """Checks whether a memlet accesses a descriptor that occupies no memory (a dependency token).
+
+    :param sdfg: SDFG containing the memlet's data descriptor.
+    :param memlet: Memlet to inspect, or ``None``.
+    :return: ``True`` if the memlet accesses a non-materialized descriptor.
+    """
+    return memlet is not None and isinstance(sdfg.arrays.get(memlet.data), dt.NonMaterial)
+
+
+def is_ordering_memlet(sdfg: SDFG, memlet: mm.Memlet) -> bool:
+    """Checks whether a memlet only orders its endpoints: an empty memlet, or one on a non-materialized descriptor.
+
+    :param sdfg: SDFG containing the memlet's data descriptor.
+    :param memlet: Memlet to inspect.
+    :return: ``True`` if the memlet moves no data.
+    """
+    return memlet.is_empty() or is_nonmaterial_memlet(sdfg, memlet)
+
+
+def moves_no_data(sdfg: SDFG, state: SDFGState, edge: gr.MultiConnectorEdge[mm.Memlet]) -> bool:
+    """Checks whether an edge moves no data: an ordering memlet, or a memlet path with a non-materialized access node
+    at either end. Copy insertion and code generation skip such an edge.
+
+    :param sdfg: SDFG containing the descriptors.
+    :param state: State containing the edge.
+    :param edge: Edge to inspect.
+    :return: ``True`` if the edge moves no data.
+    """
+    if is_ordering_memlet(sdfg, edge.data):
+        return True
+    path = state.memlet_path(edge)
+    return any(
+        isinstance(end, nd.AccessNode) and isinstance(sdfg.arrays.get(end.data), dt.NonMaterial)
+        for end in (path[0].src, path[-1].dst)
+    )
+
+
 def get_view_edge(state: SDFGState, view: nd.AccessNode) -> gr.MultiConnectorEdge[mm.Memlet]:
     """
     Given a view access node, returns the

@@ -1457,6 +1457,32 @@ class ControlFlowBlock(BlockGraphView, abc.ABC):
         return self.parent_graph.node_id(self)
 
 
+def validate_node_splicing(state: "SDFGState", node: nd.Node) -> None:
+    """Checks that a node can be bypassed without reconstructing material dataflow.
+
+    :param state: Dataflow state containing the node.
+    :param node: Candidate node to bypass.
+    :raises NodeNotFoundError: If the node is not in ``state``.
+    :raises ValueError: If the node is a scope entry/exit or has a self-loop.
+    :raises NotImplementedError: If an incident memlet carries material data.
+    """
+    if node not in state.nodes():
+        raise NodeNotFoundError(node)
+
+    incident_edges = list(state.in_edges(node)) + list(state.out_edges(node))
+    if isinstance(node, (nd.EntryNode, nd.ExitNode)):
+        raise ValueError(f"Cannot splice scope entry/exit node '{node}'")
+    if any(edge.src is node and edge.dst is node for edge in incident_edges):
+        raise ValueError(f"Cannot splice node '{node}' with a self-loop")
+
+    for edge in incident_edges:
+        memlet = edge.data
+        if memlet is not None and not memlet.is_empty():
+            descriptor = state.sdfg.arrays.get(memlet.data)
+            if not isinstance(descriptor, dt.NonMaterial):
+                raise NotImplementedError(f"Cannot splice node '{node}' with real-data or unsupported memlets")
+
+
 @make_properties
 class SDFGState(OrderedMultiDiConnectorGraph[nd.Node, mm.Memlet], ControlFlowBlock, DataflowGraphView):
     """An acyclic dataflow multigraph in an SDFG, corresponding to a
@@ -1553,9 +1579,136 @@ class SDFGState(OrderedMultiDiConnectorGraph[nd.Node, mm.Memlet], ControlFlowBlo
         self._clear_scopedict_cache()
         return super().add_node(node)
 
-    def remove_node(self, node):
-        self._clear_scopedict_cache()
+    def remove_node(self, node: nd.Node) -> None:
+        """Destructively removes a node, its incident edges, and obsolete adjacent tokens.
+
+        :param node: Dataflow node to remove.
+        """
+        if node not in self.nodes():
+            return
+        if self.sdfg is None:  # A detached state (a deepcopy) has no descriptors to tell a token by
+            super().remove_node(node)
+            self._clear_scopedict_cache()
+            return
+        adjacent_tokens = {}
+        if isinstance(node, nd.CodeNode):
+            for edge in list(self.in_edges(node)) + list(self.out_edges(node)):
+                other = edge.src if edge.dst is node else edge.dst
+                if isinstance(other, nd.AccessNode) and isinstance(self.sdfg.arrays.get(other.data), dt.NonMaterial):
+                    adjacent_tokens[other] = None
+        for token in adjacent_tokens:
+            self.remove_node(token)
         super().remove_node(node)
+        # Copies of a state share token names: the descriptor goes with the token's last access
+        if (
+            isinstance(node, nd.AccessNode)
+            and isinstance(self.sdfg.arrays.get(node.data), dt.NonMaterial)
+            and not any(
+                isinstance(n, nd.AccessNode) and n.data == node.data for st in self.sdfg.states() for n in st.nodes()
+            )
+        ):
+            self.sdfg.remove_data(node.data)
+        self._clear_scopedict_cache()
+
+    def splice_node(self, node: nd.Node) -> None:
+        """Bypasses a node with only structural memlets or non-material token reads/writes.
+
+        Semantic code-to-code ordering is recreated as token pairs; scope ordering remains structural.
+
+        :param node: Node to bypass and remove.
+        :raises NodeNotFoundError: If the node is not in the state.
+        :raises ValueError: If the node has a self-loop or is a scope entry/exit node.
+        :raises NotImplementedError: If incident edges carry material data or cannot form local token pairs.
+        """
+        validate_node_splicing(self, node)
+        in_edges = list(self.in_edges(node))
+        out_edges = list(self.out_edges(node))
+
+        def is_token(candidate: nd.Node) -> bool:
+            return isinstance(candidate, nd.AccessNode) and isinstance(
+                self.sdfg.arrays.get(candidate.data), dt.NonMaterial
+            )
+
+        token_nodes = {node: None} if is_token(node) else {}
+        if isinstance(node, nd.CodeNode):
+            for edge in in_edges + out_edges:
+                other = edge.src if edge.dst is node else edge.dst
+                if is_token(other):
+                    token_nodes[other] = None
+        for token in token_nodes:
+            if len(self.in_edges(token)) != 1 or len(self.out_edges(token)) != 1:
+                raise NotImplementedError(f"Cannot splice malformed token '{token}'")
+
+        def source(incoming):
+            if incoming.src not in token_nodes:
+                return incoming.src, incoming.src_conn
+            return self.in_edges(incoming.src)[0].src, None
+
+        def target(outgoing):
+            if outgoing.dst not in token_nodes:
+                return outgoing.dst, outgoing.dst_conn
+            return self.out_edges(outgoing.dst)[0].dst, None
+
+        def path_exists(src: nd.Node, dst: nd.Node) -> bool:
+            if src is dst:
+                return True
+            visited = {}
+            stack = [src]
+            while stack:
+                current = stack.pop()
+                if current is node or current in visited:
+                    continue
+                if current is dst:
+                    return True
+                visited[current] = None
+                stack.extend(edge.dst for edge in self.out_edges(current))
+            return False
+
+        unique_candidates = {}
+        for incoming in in_edges:
+            for outgoing in out_edges:
+                src, src_conn = source(incoming)
+                dst, dst_conn = target(outgoing)
+                unique_candidates[src, src_conn, dst, dst_conn] = None
+        candidates = [
+            (src, src_conn, dst, dst_conn)
+            for src, src_conn, dst, dst_conn in unique_candidates
+            if not path_exists(src, dst)
+        ]
+
+        scope_caches = (
+            self._scope_dict_toparent_cached,
+            self._scope_dict_tochildren_cached,
+            self._scope_tree_cached,
+            self._scope_leaves_cached,
+        )
+        added_tokens = []
+        original_edge_ids = dict.fromkeys(id(edge) for edge in self.edges())
+        scope = self.scope_dict()
+        try:
+            for src, src_conn, dst, dst_conn in candidates:
+                if isinstance(src, nd.CodeNode) and isinstance(dst, nd.CodeNode) and scope[src] == scope[dst]:
+                    added_tokens.append(self.add_dependency(src, dst))
+                else:
+                    self.add_edge(src, src_conn, dst, dst_conn, mm.Memlet())
+        except Exception:
+            for token in reversed(added_tokens):
+                self.remove_node(token)
+            for edge in reversed(self.edges()):
+                if id(edge) not in original_edge_ids and edge.dst not in added_tokens:
+                    self.remove_edge(edge)
+            (
+                self._scope_dict_toparent_cached,
+                self._scope_dict_tochildren_cached,
+                self._scope_tree_cached,
+                self._scope_leaves_cached,
+            ) = scope_caches
+            raise
+
+        for token in token_nodes:
+            if token is not node:
+                self.remove_node(token)
+        self.remove_node(node)
 
     def add_edge(self, u, u_connector, v, v_connector, memlet):
         if not isinstance(u, nd.Node):
@@ -1902,6 +2055,37 @@ class SDFGState(OrderedMultiDiConnectorGraph[nd.Node, mm.Memlet], ControlFlowBlo
         node = nd.AccessNode(array_or_stream_name, debuginfo=debuginfo)
         self.add_node(node)
         return node
+
+    def add_dependency(self, src: nd.CodeNode, dst: nd.CodeNode) -> nd.AccessNode:
+        """Orders two code nodes through a fresh non-material token pair.
+
+        The token has one incoming write from ``src`` and one outgoing read by ``dst``. Both endpoints must belong to
+        this state and the same dataflow scope.
+
+        :param src: Code node that must execute first.
+        :param dst: Code node that must execute second.
+        :return: The fresh access node for the ordering token.
+        :raises ValueError: If the endpoints belong to different dataflow scopes.
+        """
+        scope = self.scope_dict()
+        if scope[src] != scope[dst]:
+            raise ValueError("Dependency tokens cannot cross scope boundaries")
+
+        index = 0
+        while not self.sdfg.is_name_free(token_name := f"__dep_{index}"):
+            index += 1
+        token = None
+        try:
+            self.sdfg.add_datadesc(token_name, dt.Token())
+            token = self.add_access(token_name)
+            self.add_edge(src, None, token, None, mm.Memlet(data=token_name, subset=sbs.Range([(0, 0, 1)]), volume=1))
+            self.add_edge(token, None, dst, None, mm.Memlet(data=token_name, subset=sbs.Range([(0, 0, 1)]), volume=1))
+        except Exception:
+            if token is not None:
+                self.remove_node(token)
+            self.sdfg.remove_data(token_name, validate=False)
+            raise
+        return token
 
     def add_tasklet(
         self,
@@ -3245,22 +3429,20 @@ class AbstractControlFlowRegion(
             self._start_block = len(self.nodes()) - 1
             self._cached_start_block = node
 
-    def remove_node(self, node):
-        # `_start_block` is an index into the node list, so any removal invalidates it:
-        # the indices of later nodes shift down, leaving it pointing at a different block
-        # or past the end. Re-resolve it by identity around the removal.
-        # Deserialization can leave it out of range on entry
+    def remove_node(self, node: ControlFlowBlock) -> None:
+        # Re-resolve the start-block index by identity around removal.
         if self._start_block is not None and 0 <= self._start_block < self.number_of_nodes():
             start_block = self.node(self._start_block)
         else:
             start_block = None
-            self._start_block = None
         super().remove_node(node)
         self._cached_start_block = None
         if start_block is node:
             self._start_block = None
         elif start_block is not None:
             self.start_block = self.node_id(start_block)
+        else:
+            self._start_block = None
 
     def add_state(self, label=None, is_start_block=False, *, is_start_state: bool | None = None) -> SDFGState:
         label = self._ensure_unique_block_name(label)
