@@ -77,7 +77,11 @@ def lift(state: SDFGState, to_lift: OrderedSet, label: str) -> None:
 
 @transformation.explicit_cf_compatible
 class SplitStateByGPUClass(ppl.Pass):
-    """Lift CPU work out of mixed-class root states to before and after the GPU work, with up to two fissions."""
+    """Lift CPU work out of mixed-class root states to before and after the GPU work, with up to two fissions.
+
+    :class:`AutoGPUStreamScheduler` synchronizes between states, never inside one. A state that mixes host and GPU
+    work would need a sync in its middle, so this pass moves the host work into its own state.
+    """
 
     def modifies(self) -> ppl.Modifies:
         return ppl.Modifies.CFG | ppl.Modifies.States

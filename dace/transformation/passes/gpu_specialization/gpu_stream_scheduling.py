@@ -435,7 +435,14 @@ class AutoGPUStreamScheduler(GPUStreamSchedulingStrategy):
         self.add_sync_state(sdfg, stream_array_name)
 
     def splice_host_reads(self, level: SDFG, root: SDFG, stream_array_name: str) -> OrderedSet:
-        """Splice a sync state into every edge of ``level`` that follows GPU work the host waits on."""
+        """Splice a sync state into every edge of ``level`` that follows GPU work the host waits on.
+
+        The host waits for stream 0 before it (a) reads data GPU work wrote, in a block or in an interstate
+        condition or assignment, or (b) overwrites data queued GPU work still reads or writes. GPU work after GPU work
+        needs no sync: stream 0 runs it in order. So an edge ``src -> dst`` gets a sync state when ``src`` is GPU and
+        ``dst`` (or the edge) does (a) or (b), or when ``src`` is host work, unsynchronized GPU work precedes it, and
+        the edge or ``dst``'s condition reads GPU results.
+        """
         gpu_written = self._gpu_written if level is root else collect_gpu_written_arrays(level)
         edges_to_splice: list[tuple[AbstractControlFlowRegion, Any]] = []
         for region in level.all_control_flow_regions(recursive=True):
@@ -474,7 +481,12 @@ class AutoGPUStreamScheduler(GPUStreamSchedulingStrategy):
         return kind if kind is not None else classify_root_block(block)
 
     def append_host_sink_exit_syncs(self, sdfg: dace.SDFG, sync_states, stream_array_name: str):
-        """Sync after a host sink that unsynchronized GPU work reaches."""
+        """Sync after a host sink that unsynchronized GPU work reaches.
+
+        At the end of the program the host returns to the caller. It must wait first if the pending GPU work wrote a
+        non-transient host array (the caller reads it), or if ``compiler.cuda.synchronize_on_exit`` asks for
+        synchronous SDFG calls.
+        """
         for block in list(sdfg.nodes()):
             if self._state_kinds.get(block) == NodeKind.GPU or sdfg.out_degree(block) > 0:
                 continue
@@ -486,6 +498,7 @@ class AutoGPUStreamScheduler(GPUStreamSchedulingStrategy):
                 append_program_end_sync_state(sdfg, block, stream_array_name)
 
     def add_sync_state(self, sdfg: dace.SDFG, stream_array_name: str):
+        """Sync after each GPU sink state, under the same rule as :meth:`append_host_sink_exit_syncs`."""
         for state in list(sdfg.states()):
             scope_dict = state.scope_dict()
 
@@ -624,6 +637,11 @@ def connect_streams_in_state(state: SDFGState, assignments: dict[Node, int], str
 
 
 def build_chain(state: SDFGState, stream_id: int, stream_users: list[Node], stream_array_name: str):
+    """Connect the consumers of stream ``stream_id``, in topological order, through ``gpu_streams`` access nodes.
+
+    Each consumer reads ``gpu_streams[stream_id]``, and its exit writes a new ``gpu_streams`` access node that the next
+    consumer reads. The chain orders the consumers of one stream, so code generation issues them in that order.
+    """
     accessed_slot = f"{stream_array_name}[{stream_id}]"
     # The ``gpu_streams`` access node the previous consumer wrote; ``None`` before the first consumer
     prev_access: nodes.AccessNode | None = None
@@ -708,7 +726,11 @@ def add_stream_sync(state: SDFGState, sources: dict[int, nodes.AccessNode]) -> S
 
 
 def insert_state_end_syncs(sdfg: SDFG, sync_state: dict[SDFGState, OrderedSet], assignments: dict[Node, int]):
-    """One :class:`Sync` per state on every stream the state waits on, after the other sinks of the state."""
+    """One :class:`Sync` per state on every stream the state waits on, after the other sinks of the state.
+
+    The streams run asynchronously to the host and the next state may read their results, so the state ends by
+    waiting for each stream it used. Edges from every other sink order the :class:`Sync` last in the state.
+    """
     for state, streams in sync_state.items():
         if not streams:
             continue
@@ -740,7 +762,11 @@ def insert_state_end_syncs(sdfg: SDFG, sync_state: dict[SDFGState, OrderedSet], 
 
 
 def insert_per_node_syncs(sdfg: SDFG, sync_node: dict[Node, SDFGState], assignments: dict[Node, int]):
-    """A sync of the stream of each ``node`` between it and its successors."""
+    """A sync of the stream of each ``node`` between it and its successors.
+
+    ``node`` receives a GPU-to-host copy that a host node of the same state reads, so the wait cannot be deferred to
+    the end of the state: the :class:`Sync` goes right after ``node``.
+    """
     for node, state in sync_node.items():
         stream = assignments.get(node)
         if stream is None:

@@ -162,7 +162,18 @@ def persisted_stream_assignments(sdfg: SDFG) -> dict[nodes.Node, int]:
 
 
 class NodeKind(Enum):
-    """Where a node, state or block computes; ``NEUTRAL`` computes nothing (data, scope exits, empty blocks)."""
+    """Where a node, state or control-flow block computes.
+
+    :class:`AutoGPUStreamScheduler` needs a sync only where host work follows GPU work, so it classifies every root
+    block:
+
+    - ``GPU``: issues GPU work (a kernel, a GPU copy or fill, a library node on GPU arrays).
+    - ``CPU``: runs on the host.
+    - ``NEUTRAL``: computes nothing itself (access nodes, scope exits, break / continue / return), so it takes the
+      kind of what surrounds it.
+    - ``MIXED``: both. :class:`SplitStateByGPUClass` splits such states; for what remains, the scheduler falls back to
+      :class:`PerComponentGPUStreamScheduler`.
+    """
 
     NEUTRAL = 0
     GPU = 1
