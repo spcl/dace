@@ -1,7 +1,7 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
-"""Tests for :class:`LiftLoopCarriedReduction`.
+"""Tests for :class:`LiftReductions`' ``ARRAY_REDUCE`` row.
 
-The pass turns a loop-carried in-place array accumulation ``for k: A[i] = A[i] +
+The row turns a loop-carried in-place array accumulation ``for k: A[i] = A[i] +
 delta_k[i]`` into a WCR write ``A[i] (wcr: +)= delta_k[i]`` so ``LoopToMap`` can
 parallelize the enclosing ``k`` loop as a reduction. It must lift only genuine
 reductions -- a pure accumulator read at a loop-invariant subset -- and refuse
@@ -18,9 +18,7 @@ from dace.isolation import set_openmp_thread_count
 from dace.sdfg.state import LoopRegion
 from dace.transformation.interstate import LoopToMap
 from dace.transformation.pass_pipeline import Pipeline
-from dace.transformation.passes.canonicalize.idiom_recognition.lift_loop_carried_reduction import (
-    LiftLoopCarriedReduction,
-)
+from dace.transformation.passes.canonicalize.idiom_recognition.carried import LiftReductions
 from dace.transformation.passes.canonicalize.value_forwarding import ForwardValues
 
 K = dace.symbol("K")
@@ -30,8 +28,8 @@ N = dace.symbol("N")
 def apply(sdfg) -> int:
     # Canonicalize folds the frontend's scalar copies before the lift; so does this direct call.
     ForwardValues(scopes=False).apply_pass(sdfg, {})
-    res = Pipeline([LiftLoopCarriedReduction()]).apply_pass(sdfg, {})
-    return (res or {}).get("LiftLoopCarriedReduction", 0) or 0
+    res = Pipeline([LiftReductions()]).apply_pass(sdfg, {})
+    return (res or {}).get("LiftReductions", 0) or 0
 
 
 def num_wcr(sdfg) -> int:
@@ -135,8 +133,8 @@ NM = dace.symbol("NM")
 
 def specialize(sdfg, **subs):
     """Substitute concrete integer sizes for the kernel's size symbols.
-    ``LiftLoopCarriedReduction`` refuses SYMBOLIC extents (the lift's cost is undecidable
-    without knowing the inner-map size -- see the module docstring), so the lift-expected tests specialize."""
+    The ``ARRAY_REDUCE`` row refuses SYMBOLIC extents (the lift's cost is undecidable
+    without knowing the inner-map size -- see ``bounds_are_concrete``), so the lift-expected tests specialize."""
     for name, val in subs.items():
         sdfg.replace(name, str(val))
     return sdfg
@@ -266,7 +264,7 @@ def test_contour_pattern_product_reduction():
 def test_refuses_symbolic_sizes():
     """The lift's payoff depends on the inner-map size vs the machine -- undecidable for a
     SYMBOLIC extent, where lifting usually regresses (measured 3-4x slower past the crossover;
-    see the pass docstring). With symbolic
+    see ``bounds_are_concrete``). With symbolic
     ``KK/NR/NM`` the reduction axis must stay SEQUENTIAL (parallel inner map only). The concrete
     counterpart ``test_contour_pattern_sum_reduction`` -- same kernel, sizes substituted --
     confirms it fully parallelizes once the sizes are known, so the residual loop here is the
@@ -315,7 +313,7 @@ def test_contour_pattern_thread_safe_reduction():
 def test_contour_pattern_indexed_write_is_injective_not_reduction():
     """When the write index USES the loop variable (``Q[idx, j]``), each iteration
     writes a DISTINCT element -- an injective parallel aug-assign, NOT a reduction.
-    LiftLoopCarriedReduction must NOT add a WCR (the invariant-subset gate fails);
+    The array row must NOT add a WCR (the invariant-subset gate fails);
     LoopToMap parallelizes it directly. Value-preserving."""
     sdfg = contour_indexed_injective.to_sdfg(simplify=True)
     assert apply(sdfg) == 0  # not lifted
@@ -354,7 +352,7 @@ def test_a_second_reader_of_the_updated_value_is_not_lifted():
             copy, exit_node, state.add_write(name), src_conn="o", memlet=dace.Memlet(f"{name}[{subset}]")
         )
     sdfg.validate()
-    assert LiftLoopCarriedReduction().apply_pass(sdfg, {}) is None
+    assert LiftReductions().apply_pass(sdfg, {}) is None
 
 
 def test_a_loop_whose_control_flow_reads_the_running_sum_is_not_lifted():

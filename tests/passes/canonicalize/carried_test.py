@@ -182,7 +182,7 @@ def rowsum(b: dace.float64[K, N], out: dace.float64[N]):
 
 
 def test_mapped_update_is_carried_before_specialization():
-    """LiftLoopCarriedReduction: the in-place map update is carried even at symbolic extents."""
+    """The array row: the in-place map update is carried even at symbolic extents."""
     sdfg = rowsum.to_sdfg(simplify=True)
     ForwardValues(scopes=False).apply_pass(sdfg, {})
     (loop,) = loops_of(sdfg)
@@ -337,7 +337,7 @@ def test_lift_opaque_guard_refuses_instead_of_crashing():
 
 
 def test_classify_array_reduce():
-    """CarriedAccumulationToWCR and LiftLoopCarriedReduction: an in-place slice update is an array reduction."""
+    """An in-place slice update is an array reduction."""
     sdfg = boxes.to_sdfg(simplify=True)
     (loop,) = loops_of(sdfg)
     assert classify(by_container(loop)["out"]) is Row.ARRAY_REDUCE

@@ -21,9 +21,6 @@ from dace.transformation.passes.canonicalize.idiom_recognition.arg_max_lift impo
 from dace.transformation.passes.canonicalize.idiom_recognition.candidates import index_loops
 from dace.transformation.passes.canonicalize.idiom_recognition.carried import LiftReductions
 from dace.transformation.passes.canonicalize.idiom_recognition.lift_contractions import LiftContractions
-from dace.transformation.passes.canonicalize.idiom_recognition.lift_loop_carried_reduction import (
-    LiftLoopCarriedReduction,
-)
 from dace.transformation.passes.canonicalize.idiom_recognition.lift_preprocess import LiftPreprocess
 from dace.transformation.passes.canonicalize.idiom_recognition.linear_algebra import LiftLinearAlgebra
 from dace.transformation.passes.canonicalize.idiom_recognition.loop_to_conditional_reduce import LoopToConditionalReduce
@@ -46,7 +43,6 @@ def recurrence_recognizers(interchange_carry_with_map: bool, target: str, only: 
         LoopToStateScan(only=only),
         ArgMaxLift(only=only),
         LoopToConditionalReduce(only=only),
-        LiftLoopCarriedReduction(only=only),
         LiftReductions(),
     ]
 
@@ -70,7 +66,7 @@ def recognizers(lift: bool, lift_copy: bool, interchange_carry_with_map: bool, t
         # Its gathered products become one batched call the compaction below feeds
         units += [LoopToEinsum(gathered=True)]
     # S1/S2/S4 take the seed, combine, and chained-accumulation sites; the family normalizes only its own lifts.
-    units += [LoopToStreamCompaction(), recurrences[5], recurrences[6]]
+    units += [LoopToStreamCompaction(), recurrences[5]]
     return units
 
 

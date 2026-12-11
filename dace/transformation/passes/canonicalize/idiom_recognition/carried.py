@@ -38,9 +38,6 @@ from dace.transformation.passes.canonicalize.forward_to_element import assigned_
 from dace.transformation.passes.canonicalize.idiom_recognition.arg_max_lift import ArgMaxLift
 from dace.transformation.passes.canonicalize.idiom_recognition.candidates import candidate_loops
 from dace.transformation.passes.canonicalize.idiom_recognition.lift_break_to_find_first import LiftBreakToFindFirst
-from dace.transformation.passes.canonicalize.idiom_recognition.lift_loop_carried_reduction import (
-    LiftLoopCarriedReduction,
-)
 from dace.transformation.passes.canonicalize.idiom_recognition.lift_preprocess import LiftPreprocess
 from dace.transformation.passes.canonicalize.idiom_recognition.loop_to_conditional_reduce import (
     LoopToConditionalReduce,
@@ -50,7 +47,12 @@ from dace.transformation.passes.canonicalize.idiom_recognition.mask_guarded_accu
 )
 from dace.transformation.passes.canonicalize.loop_distribution import value_edges
 from dace.transformation.passes.canonicalize.value_forwarding import ForwardValues
-from dace.transformation.passes.loop_to_reduce import LoopToReduce, chase_forward_to_accum, only_read_modify_written
+from dace.transformation.passes.loop_to_reduce import (
+    LoopToReduce,
+    chase_forward_to_accum,
+    map_tasklet_augassign_candidates,
+    only_read_modify_written,
+)
 
 __all__ = [
     "ACC_PREV",
@@ -65,6 +67,8 @@ __all__ = [
     "assignment_names",
     "binop_op",
     "body_entries",
+    "bounds_are_concrete",
+    "carried_update",
     "carried_values",
     "chain_head",
     "chain_is_clean",
@@ -1469,6 +1473,40 @@ def fold_seed(sdfg: SDFG, state: SDFGState, reduce: Reduce) -> bool:
     return False
 
 
+def bounds_are_concrete(loop: LoopRegion) -> bool:
+    """Whether the trip count of ``loop`` is a compile-time integer: a symbolic extent is refused on cost, since
+    whether running the accumulations in parallel, as WCR updates, beats the sequential loop depends on the inner
+    map's size, and without a number for it the pass cannot decide."""
+    bounds = loop_analysis.loop_range(loop)
+    return bounds is not None and all(not symbolic.pystr_to_symbolic(bound).free_symbols for bound in bounds)
+
+
+def carried_update(loop: LoopRegion) -> tuple[SDFGState, AugAssignToWCR] | None:
+    """The first update in a map of ``loop``, over a concrete range, of an element no iteration of ``loop`` moves, whose
+    accumulator nothing else reads: the read-back it drops is what a recurrence needs."""
+    itervar = loop.loop_variable
+    for state in loop.states():
+        for tasklet in [n for n in state.nodes() if isinstance(n, nodes.Tasklet)]:
+            entry = state.entry_node(tasklet)
+            # A symbolic range is refused on cost, as a symbolic trip count is (see ``bounds_are_concrete``)
+            if not isinstance(entry, nodes.MapEntry) or entry.map.range.free_symbols:
+                continue
+            for expr, binding in map_tasklet_augassign_candidates(state, entry, tasklet):
+                source, target = binding[AugAssignToWCR.input], binding[AugAssignToWCR.output]
+                written = state.edges_between(binding[AugAssignToWCR.map_exit], target)
+                if source.data != target.data or any(
+                    e.data.wcr is not None or itervar in {str(s) for s in e.data.subset.free_symbols} for e in written
+                ):
+                    continue
+                xform = AugAssignToWCR()
+                xform.setup_match(state.sdfg, state.parent_graph.cfg_id, state.block_id, binding, expr, override=True)
+                if xform.can_be_applied(state, expr, state.sdfg, permissive=True) and only_read_modify_written(
+                    loop, target.data
+                ):
+                    return state, xform
+    return None
+
+
 def fold_identity_seeds(sdfg: SDFG) -> int:
     """Fold every identity seed in ``sdfg`` into its reduction; how many folded."""
     folded = 0
@@ -1534,8 +1572,9 @@ class LiftReductions(ppl.Pass):
             created += lifted - before
         if Row.MASKED_REDUCE in rows:
             lifted += LoopToConditionalReduce().apply_pass(sdfg, pipeline_results) or 0
-        if Row.ARRAY_REDUCE in rows:
-            lifted += self.lift_array(sdfg, pipeline_results)
+        # The array rewrite runs ungated: the carried analysis misses the multi-accumulator map shape it lifts, and
+        # its own predicates (``bounds_are_concrete`` above all) refuse the rest -- the logical row runs ungated too.
+        lifted += self.lift_array(sdfg, pipeline_results)
         # The logical rewrite runs ungated: the member attributed a nested loop's truth stores to the outer
         # loop (whose counter they do not index), a shape the carried plan scopes to task 15 and never holds.
         lifted += lift_logical(sdfg)
@@ -1579,7 +1618,19 @@ class LiftReductions(ppl.Pass):
         return lifted
 
     def lift_array(self, sdfg: SDFG, pipeline_results: dict[str, Any]) -> int:
-        """Lift in-place array reductions to WCR, folding the scalar copies the member's matcher reads through."""
+        """Lift in-place array reductions to WCR, folding the scalar copies the matcher reads through.
+
+        A loop whose trip count is symbolic is refused on cost (``bounds_are_concrete``), exactly as the member
+        this row replaces refused it; so is a symbolic map range, in :func:`carried_update`.
+        """
         lifted = ForwardValues(scopes=False).apply_pass(sdfg, pipeline_results) or 0
-        lifted += LiftLoopCarriedReduction().apply_pass(sdfg, pipeline_results) or 0
+        for entry in candidate_loops(sdfg, pipeline_results):
+            loop = entry.loop
+            if loop.pinned_sequential or not loop.loop_variable or not bounds_are_concrete(loop):
+                continue
+            # A rewrite may fission its state, so the updates are found afresh after each
+            while (update := carried_update(loop)) is not None:
+                state, xform = update
+                xform.apply(state, state.sdfg)
+                lifted += 1
         return lifted
