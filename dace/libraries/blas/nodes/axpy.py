@@ -195,7 +195,9 @@ class ExpandAxpyCuBLAS(ExpandAxpyGPUBLAS):
     environments = [environments.cublas.cuBLAS]
 
 
-ExpandAxpyHipBLAS = hip_dialect.hip_expansion(ExpandAxpyCuBLAS, environments.hipblas.hipBLAS, hip_dialect.BLAS)
+ExpandAxpyHipBLAS = hip_dialect.hip_expansion(
+    "ExpandAxpyHipBLAS", ExpandAxpyCuBLAS, environments.hipblas.hipBLAS, hip_dialect.BLAS
+)
 
 
 @dace.library.expansion

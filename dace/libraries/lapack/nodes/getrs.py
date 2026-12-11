@@ -142,7 +142,7 @@ class ExpandGetrsCuSolverDn(ExpandGetrsGPUSolver):
 
 
 ExpandGetrsHipSolverDn = hip_dialect.hip_expansion(
-    ExpandGetrsCuSolverDn, environments.hipsolverdn.hipSolverDn, hip_dialect.SOLVER
+    "ExpandGetrsHipSolverDn", ExpandGetrsCuSolverDn, environments.hipsolverdn.hipSolverDn, hip_dialect.SOLVER
 )
 
 

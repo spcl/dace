@@ -285,7 +285,7 @@ class ExpandGemvGPUBLAS(ExpandTransformation):
         {dtype.ctype} alpha = {alpha};
         {dtype.ctype} beta = {beta};
         """
-        call_suffix += f"""
+        call_suffix += """
 dace::blas::CheckCublasError(cublasSetPointerMode(__dace_cublas_handle, CUBLAS_POINTER_MODE_DEVICE));
         """
         alpha = f"({ctype} *)&alpha"
@@ -466,7 +466,9 @@ class ExpandGemvCuBLAS(ExpandGemvGPUBLAS):
     environments = [environments.cublas.cuBLAS]
 
 
-ExpandGemvHipBLAS = hip_dialect.hip_expansion(ExpandGemvCuBLAS, environments.hipblas.hipBLAS, hip_dialect.BLAS)
+ExpandGemvHipBLAS = hip_dialect.hip_expansion(
+    "ExpandGemvHipBLAS", ExpandGemvCuBLAS, environments.hipblas.hipBLAS, hip_dialect.BLAS
+)
 
 
 @dace.library.node

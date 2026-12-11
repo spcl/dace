@@ -815,7 +815,7 @@ dace::blas::CheckCublasError({routine}(__dace_cublas_handle, CUBLAS_OP_{ta}, CUB
             {dtype.ctype} alpha = {alpha_lit};
             {dtype.ctype} beta = {beta_lit};
             """
-        call_suffix += f"""
+        call_suffix += """
     dace::blas::CheckCublasError(cublasSetPointerMode(__dace_cublas_handle, CUBLAS_POINTER_MODE_DEVICE));
             """
         beta = f"({cdtype} *)&beta"
@@ -936,7 +936,7 @@ class ExpandBatchedMatMulCuBLAS(ExpandBatchedMatMulGPUBLAS):
 
 
 ExpandBatchedMatMulHipBLAS = hip_dialect.hip_expansion(
-    ExpandBatchedMatMulCuBLAS, environments.hipblas.hipBLAS, hip_dialect.BLAS
+    "ExpandBatchedMatMulHipBLAS", ExpandBatchedMatMulCuBLAS, environments.hipblas.hipBLAS, hip_dialect.BLAS
 )
 
 

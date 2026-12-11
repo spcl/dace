@@ -310,7 +310,9 @@ class ExpandDotCuBLAS(ExpandDotGPUBLAS):
         return f"cublas{func}"
 
 
-ExpandDotHipBLAS = hip_dialect.hip_expansion(ExpandDotCuBLAS, environments.hipblas.hipBLAS, hip_dialect.BLAS)
+ExpandDotHipBLAS = hip_dialect.hip_expansion(
+    "ExpandDotHipBLAS", ExpandDotCuBLAS, environments.hipblas.hipBLAS, hip_dialect.BLAS
+)
 
 
 @dace.library.node
