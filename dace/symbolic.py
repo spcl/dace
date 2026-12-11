@@ -2659,7 +2659,7 @@ def subscript_str(expr: Subscript, printer) -> str:
     """``a[i]`` under sympy's string printer, which spelled a ``Subscript`` inside a larger expression as a call,
     ``Max(j, Subscript(off, 0))``: written back as code (an interstate assignment), that is a call to an undefined
     ``Subscript``. DaCe's own printers keep their handling (C indexing, serialization)."""
-    if isinstance(printer, (DaceSympyPrinter, DaceSympySerializer)):
+    if isinstance(printer, (CppPrinter, PythonPrinter, DaceSympySerializer)):
         return printer._print_Function(expr)
     indices = ", ".join(printer._print(a) for a in expr.args[1:])
     return f"{printer._print(expr.args[0])}[{indices}]"
@@ -4582,8 +4582,10 @@ class DaceSympyPrinter(DacePrinter):
         **kwargs,
     ):
         if cls is DaceSympyPrinter:
+            # Build the target here: it is not a subclass of this dispatcher, so
+            # Python would not call its ``__init__`` on the returned instance.
             target = _printer_for(cpp_mode, dialect)
-            return object.__new__(target)
+            return target(arrays, cpp_mode, dialect, fp_ctype, reparsed, *args, **kwargs)
         return super().__new__(cls)
 
     def __init__(
@@ -4596,13 +4598,13 @@ class DaceSympyPrinter(DacePrinter):
         *args,
         **kwargs,
     ):
-        # Only runs for direct ``DaceSympyPrinter`` instances (the dispatch
-        # above normally builds a subclass, whose ``__init__`` runs instead).
+        # Only runs for instances of a subclass of this dispatcher; the dispatch
+        # above builds a target printer directly instead.
         DacePrinter.__init__(self, arrays, dialect, fp_ctype, reparsed, *args, **kwargs)
         self.cpp_mode = bool(cpp_mode)
 
 
-class CppPrinter(DaceSympyPrinter):
+class CppPrinter(DacePrinter):
     """C++ spelling of DaCe expressions (``cpp_mode=True``)."""
 
     cpp_mode: bool = True
@@ -4935,7 +4937,7 @@ def prints_atomically(node: sympy.Basic) -> bool:
     return isinstance(node, (sympy.Symbol, sympy.Number, TypedConstant, sympy.core.function.Application))
 
 
-class PythonPrinter(DaceSympyPrinter):
+class PythonPrinter(DacePrinter):
     """Python spelling of DaCe expressions (``cpp_mode=False``)."""
 
     cpp_mode: bool = False
@@ -5072,7 +5074,7 @@ class PythonPrinter(DaceSympyPrinter):
         text round-trips; the C++ spelling (see :class:`CppPrinter`)
         recombines the fractions into one integer division.
         """
-        return super()._print_Function(expr) if hasattr(super(), "_print_Function") else super()._print_floor(expr)
+        return super()._print_Function(expr)
 
     def c_operators(self) -> bool:
         """Whether logical operators must be spelled with C's symbols rather than C++/Python keywords."""
@@ -5379,7 +5381,7 @@ class TileCppPrinter(CppPrinter):
             return "%s(%s, %s)" % (self.qualify(self.tile_dialect["pow"]), base, exponent)
 
 
-def _printer_for(cpp_mode: bool, dialect) -> type[DaceSympyPrinter]:
+def _printer_for(cpp_mode: bool, dialect) -> type[DacePrinter]:
     """The printer class for ``cpp_mode`` and ``dialect``: a tile printer for a tile DSL dialect."""
     if dialect is not None and not isinstance(dialect, cpf_lowering.Dialect):
         return TileCppPrinter if cpp_mode else TilePrinter
