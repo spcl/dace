@@ -165,19 +165,20 @@ class NodeKind(Enum):
     """Where a node, state or control-flow block computes.
 
     :class:`AutoGPUStreamScheduler` needs a sync only where host work follows GPU work, so it classifies every root
-    block:
-
-    - ``GPU``: issues GPU work (a kernel, a GPU copy or fill, a library node on GPU arrays).
-    - ``CPU``: runs on the host.
-    - ``NEUTRAL``: computes nothing itself (access nodes, scope exits, break / continue / return), so it takes the
-      kind of what surrounds it.
-    - ``MIXED``: both. :class:`SplitStateByGPUClass` splits such states; for what remains, the scheduler falls back to
-      :class:`PerComponentGPUStreamScheduler`.
+    block. :func:`fold_kinds` combines the kinds of a block's parts: ``NEUTRAL`` parts are ignored, ``GPU`` with
+    ``CPU`` gives ``MIXED``.
     """
 
+    #: Computes nothing itself (an access node, a scope exit, break / continue / return): it takes the kind of what
+    #: surrounds it, so it never forces a sync
     NEUTRAL = 0
+    #: Issues GPU work: a kernel, a GPU copy or fill, or a library node on GPU arrays. Host work after it must wait for
+    #: its stream
     GPU = 1
+    #: Runs on the host only
     CPU = 2
+    #: Holds both GPU and host work. :class:`SplitStateByGPUClass` splits such states into single-kind ones; for what
+    #: remains, the scheduler falls back to :class:`PerComponentGPUStreamScheduler`
     MIXED = 3
 
 

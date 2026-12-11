@@ -29,10 +29,15 @@ from dace.transformation.passes.insert_explicit_copies import InsertExplicitCopi
 #: A mixed WCC as ``(cpu_prefix, gpu_middle, cpu_suffix)``.
 Chain = tuple[list[nodes.Node], list[nodes.Node], list[nodes.Node]]
 
-#: The class sequences a mixed WCC may have, with the band index of each chain part (-1 for none).
+#: The band sequences a mixed WCC may have (the kinds of its bands in topological order, :func:`group_into_bands`),
+#: mapped to the band index that fills each part of its :data:`Chain` ``(cpu_prefix, gpu_middle, cpu_suffix)``; -1
+#: leaves that part empty. Any other sequence (two GPU bands, or a CPU band between them) is not split.
 CHAIN_SHAPES = {
+    # host work, then GPU work: band 0 is the prefix, band 1 the middle, no suffix
     (NodeKind.CPU, NodeKind.GPU): (0, 1, -1),
+    # GPU work, then host work that reads its results: no prefix, band 0 the middle, band 1 the suffix
     (NodeKind.GPU, NodeKind.CPU): (-1, 0, 1),
+    # host work on both sides of the GPU work: one band per part
     (NodeKind.CPU, NodeKind.GPU, NodeKind.CPU): (0, 1, 2),
 }
 
