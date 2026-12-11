@@ -1157,6 +1157,8 @@ class InlineSDFG(transformation.SingleStateTransformation):
         for dnode in state.data_nodes():
             if state.degree(dnode) == 0 and dnode not in isolated_nodes:
                 state.remove_node(dnode)
+        # The ordering tasklets standing in for boundary nodes can now meet another code node of one scope
+        state.tokenize_code_orders()
 
     @staticmethod
     def _order_carriers(nstate: SDFGState, connectors: set[str]) -> list[nodes.AccessNode]:

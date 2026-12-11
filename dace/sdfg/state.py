@@ -1784,6 +1784,34 @@ class SDFGState(OrderedMultiDiConnectorGraph[nd.Node, mm.Memlet], ControlFlowBlo
             )
         )
 
+    def tokenize_code_orders(self) -> None:
+        """Replaces each empty edge between two code nodes of one scope with a token pair, the form such an order
+        takes; loading an SDFG does the same, so a state left with the edge would not save back to the same file. An
+        edge stays empty where its node, inside a scope, would keep no edge but tokens."""
+        scope = self.scope_dict()
+        orders = [
+            edge
+            for edge in self.edges()
+            if edge.data.is_empty()
+            and isinstance(edge.src, nd.CodeNode)
+            and isinstance(edge.dst, nd.CodeNode)
+            and edge.src is not edge.dst
+            and scope[edge.src] == scope[edge.dst]
+        ]
+        candidates = set(orders)
+
+        def anchored(node: nd.Node) -> bool:
+            # Validation needs a node inside a scope to keep one edge that is not a token's
+            tokens = self.adjacent_tokens(node)
+            return scope[node] is None or any(
+                e not in candidates and e.src not in tokens and e.dst not in tokens for e in self.all_edges(node)
+            )
+
+        for edge in orders:
+            if anchored(edge.src) and anchored(edge.dst):
+                self.add_dependency(edge.src, edge.dst)
+                self.remove_edge(edge)
+
     def add_order(self, src: nd.Node, dst: nd.Node) -> None:
         """Orders ``src`` before ``dst``: a token pair between two code nodes of one scope, an empty edge otherwise."""
         if isinstance(src, nd.CodeNode) and isinstance(dst, nd.CodeNode):

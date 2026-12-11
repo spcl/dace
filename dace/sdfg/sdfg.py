@@ -1170,16 +1170,7 @@ class SDFG(ControlFlowRegion):
         ret.reset_cfg_list()
 
         for state in ret.states():
-            scope = state.scope_dict()
-            for edge in list(state.edges()):
-                if (
-                    edge.data.is_empty()
-                    and isinstance(edge.src, nd.CodeNode)
-                    and isinstance(edge.dst, nd.CodeNode)
-                    and scope[edge.src] == scope[edge.dst]
-                ):
-                    state.add_dependency(edge.src, edge.dst)
-                    state.remove_edge(edge)
+            state.tokenize_code_orders()
 
         if "source_files" in json_obj:  # This will only happen on the root SDFG, once deserialization is complete
             ret.rematerialize_debuginfo_files(json_obj["source_files"])
