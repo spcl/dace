@@ -4,6 +4,7 @@ import numpy as np
 import pytest
 
 import dace
+from dace import symbolic
 from dace.sdfg.graph import NodeNotFoundError, SubgraphView
 from dace.sdfg.nodes import MapEntry, Tasklet
 from dace.transformation.dataflow import tiling
@@ -408,3 +409,31 @@ if __name__ == "__main__":
     test_a_nest_of_a_partial_write_claims_it_as_dynamic()
     test_a_transient_a_map_outside_the_nest_reads_stays_in_the_parent()
     test_nesting_a_map_body_drops_a_node_whose_edges_all_cross_the_boundary()
+
+
+# Reproducer: finalizing canon_fix loop_writing_the_source failed validation with 'Data facts name
+# "_wcr_priv__Add____out_0", which is not a container the SDFG takes': nest_state_subgraph moved the transient into the
+# nest with ``del sdfg.arrays[...]`` and left its inferred facts on the outer SDFG.
+def test_nesting_a_subgraph_drops_the_facts_of_the_transients_it_moves():
+    sdfg = dace.SDFG("nest_moves_facts")
+    sdfg.add_array("A", [4], dace.float64)
+    sdfg.add_array("B", [4], dace.float64)
+    sdfg.add_transient("tmp", [4], dace.float64)
+    state = sdfg.add_state()
+    me, mx = state.add_map("m", {"i": "0:4"})
+    first = state.add_tasklet("first", {"a"}, {"t"}, "t = a * a")
+    second = state.add_tasklet("second", {"t"}, {"b"}, "b = t + 1")
+    tmp = state.add_access("tmp")
+    state.add_memlet_path(state.add_read("A"), me, first, dst_conn="a", memlet=dace.Memlet("A[i]"))
+    state.add_edge(first, "t", tmp, None, dace.Memlet("tmp[i]"))
+    state.add_edge(tmp, None, second, "t", dace.Memlet("tmp[i]"))
+    state.add_memlet_path(second, mx, state.add_write("B"), src_conn="b", memlet=dace.Memlet("B[i]"))
+    sdfg._symbol_repo.add_data_fact(
+        "tmp", symbolic.Premise(symbolic.PremiseKind.NONNEGATIVE, source=symbolic.PremiseSource.INFERRED)
+    )
+    sdfg.validate()
+
+    nest_state_subgraph(sdfg, state, SubgraphView(state, [first, tmp, second]))
+
+    assert "tmp" not in sdfg.arrays
+    sdfg.validate()

@@ -478,7 +478,7 @@ def parse_dace_program(
                     state.replace(name, new_name)
             for name, new_name in repldict.items():
                 sdfg.arrays[new_name] = sdfg.arrays[name]
-                del sdfg.arrays[name]
+                sdfg.remove_data(name, validate=False)
                 if name in sdfg.constants_prop:
                     sdfg.constants_prop[new_name] = sdfg.constants_prop[name]
                     del sdfg.constants_prop[name]
@@ -5199,7 +5199,7 @@ class ProgramVisitor(ExtNodeVisitor):
                         if conn_used:
                             break
                     if not conn_used:
-                        del self.sdfg.arrays[aname]
+                        self.sdfg.remove_data(aname, validate=False)
             if not isinput and aname in self.inputs:
                 # Delete input
                 del self.inputs[aname]

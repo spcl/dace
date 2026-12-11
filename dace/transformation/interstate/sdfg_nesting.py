@@ -1560,7 +1560,7 @@ class InlineTransients(transformation.SingleStateTransformation):
             nsdfg_node.remove_out_connector(cname)
 
             # Remove data descriptor from outer SDFG
-            del sdfg.arrays[dname]
+            sdfg.remove_data(dname, validate=False)
 
         # Remove edges from outer SDFG
         for e in state.in_edges(nsdfg_node):
@@ -1790,7 +1790,7 @@ class NestSDFG(transformation.MultiStateTransformation):
 
         # Purge the old descriptors
         for name in set(itertools.chain(inputs, outputs, transients)):
-            del nested_sdfg.arrays[name]
+            nested_sdfg.remove_data(name, validate=False)
 
         for newarrname in transients.values():
             nested_sdfg.arrays[newarrname].transient = False

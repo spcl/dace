@@ -1736,7 +1736,7 @@ class MapFusionVertical(transformation.SingleStateTransformation):
                     first_map_exit.remove_in_connector(pre_exit_edge.dst_conn)
                 for oedge in out_edges:
                     first_map_exit.remove_out_connector(oedge.src_conn)
-                del sdfg.arrays[inter_name]
+                sdfg.remove_data(inter_name, validate=False)
 
             else:
                 # TODO(phimuell): Lift this restriction

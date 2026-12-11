@@ -248,7 +248,7 @@ class GPUPersistentKernel(SubgraphTransformation):
                 )
             ):
                 kernel_sdfg.add_datadesc(data, sdfg.arrays[data])
-                del sdfg.arrays[data]
+                sdfg.remove_data(data, validate=False)
             else:
                 copy_desc = copy.deepcopy(sdfg.arrays[data])
                 copy_desc.transient = False
