@@ -12,10 +12,10 @@ import sys
 from collections.abc import Callable
 
 import numpy as np
+import sympy
 
 import dace.frontend.python.astutils
 from dace import data, dtypes, symbolic
-from dace import symbolic_engine as sympy
 from dace.symbolic import MODULO_FUNCTIONS, SymExpr, symbol, symstr
 
 
