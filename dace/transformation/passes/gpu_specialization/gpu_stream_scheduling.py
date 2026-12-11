@@ -1,6 +1,12 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
 """GPU stream scheduling strategies, which set ``Node.gpu_stream_id`` on the root SDFG, and the wiring primitives
-that :class:`GPUStreamWiring` applies afterwards."""
+that :class:`GPUStreamWiring` applies afterwards.
+
+A strategy's ``assign_streams`` picks the stream of every node that issues GPU work; ``gpu_stream_id is None`` means
+the node issues none of its own. ``insert_syncs`` then adds the host waits where the host reads GPU results or
+overwrites data queued GPU work may still use. :class:`PerComponentGPUStreamScheduler` gives each weakly connected
+component its own stream; :class:`AutoGPUStreamScheduler` puts everything on stream 0 and syncs between states.
+"""
 
 import copy
 import warnings
@@ -164,6 +170,8 @@ class PerComponentGPUStreamScheduler(GPUStreamSchedulingStrategy):
     def classify_sync_points(
         self, sdfg: SDFG, assignments: dict[nodes.Node, int]
     ) -> tuple[dict[SDFGState, OrderedSet], dict[nodes.Node, SDFGState]]:
+        """Returns ``state_end``, the streams each state ends with a :class:`Sync` on, and ``per_node``, the nodes
+        receiving a GPU-to-host copy that a host node of the same state reads, so a :class:`Sync` follows them."""
         state_end: dict[SDFGState, OrderedSet] = {}
         per_node: dict[nodes.Node, SDFGState] = {}
         for edge, parent in sdfg.all_edges_recursive():
@@ -171,7 +179,7 @@ class PerComponentGPUStreamScheduler(GPUStreamSchedulingStrategy):
                 continue
             synced = edge_sync_node(edge, parent)
             if synced is None:
-                continue
+                continue  # the edge needs no host wait
             state_end.setdefault(parent, OrderedSet()).add(assignments[synced])
             # The host must wait on the GPU stream before a non-sink host node reads the result.
             if gpu_to_host_copy(edge, parent) and parent.out_degree(edge.dst) > 0:
@@ -188,7 +196,11 @@ def gpu_to_host_copy(edge, state: SDFGState) -> bool:
 
 
 def edge_sync_node(edge, state: SDFGState) -> nodes.Node | None:
-    """The node whose stream ``edge`` makes the state end synchronize, or ``None``; first match wins."""
+    """The node whose stream ``edge`` makes the state end synchronize, or ``None`` if ``edge`` needs no host wait.
+
+    First match wins: a GPU-to-host copy, a host-to-GPU copy, a kernel exit writing GPU data (the sink access node
+    if it is one, else the kernel), a GPU copy or fill library node, or a lowered runtime call.
+    """
     src, dst = edge.src, edge.dst
     is_sink = state.out_degree(dst) == 0
     if gpu_to_host_copy(edge, state):
@@ -357,6 +369,7 @@ class AutoGPUStreamScheduler(GPUStreamSchedulingStrategy):
     def __init__(self, synchronize_on_exit: bool | None = None):
         # ``None`` reads ``compiler.cuda.synchronize_on_exit``
         self._synchronize_on_exit = synchronize_on_exit
+        # Set only when the SDFG has ``MIXED`` nodes and the per-component strategy takes over
         self._per_component_fallback: PerComponentGPUStreamScheduler | None = None
         self._state_kinds: dict[SDFGState, NodeKind] = {}
         self._gpu_written: OrderedSet[str] = OrderedSet()
@@ -480,6 +493,7 @@ class AutoGPUStreamScheduler(GPUStreamSchedulingStrategy):
                 if not isinstance(node, nodes.NestedSDFG):
                     continue
 
+                # Top-level (scope ``None``) or host-scope nested SDFGs; one inside a kernel runs on the kernel's stream
                 if scope_dict[node] is None or not in_scope_of(state, node, dtypes.GPU_SCHEDULES):
                     self.add_sync_state(node.sdfg, stream_array_name)
 
@@ -611,6 +625,7 @@ def connect_streams_in_state(state: SDFGState, assignments: dict[Node, int], str
 
 def build_chain(state: SDFGState, stream_id: int, stream_users: list[Node], stream_array_name: str):
     accessed_slot = f"{stream_array_name}[{stream_id}]"
+    # The ``gpu_streams`` access node the previous consumer wrote; ``None`` before the first consumer
     prev_access: nodes.AccessNode | None = None
 
     for node in stream_users:
@@ -737,6 +752,7 @@ def insert_per_node_syncs(sdfg: SDFG, sync_node: dict[Node, SDFGState], assignme
 
 
 def stream_for_access_node(state: SDFGState, access: nodes.AccessNode, assignments: dict[Node, int]) -> int | None:
+    """The stream of the node (or the kernel of the map exit) writing ``access``; ``None`` if no writer has one."""
     for e in state.in_edges(access):
         src = e.src
         if src in assignments:

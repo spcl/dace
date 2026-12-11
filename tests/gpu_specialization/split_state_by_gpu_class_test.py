@@ -15,6 +15,7 @@ rewrite rules:
 import pytest
 
 import dace
+from dace.libraries.blas import Dot
 from dace.sdfg import nodes
 from dace.transformation.passes.gpu_specialization.helpers.gpu_helpers import NodeKind, classify_state_top_level
 from dace.transformation.passes.gpu_specialization.split_state_by_gpu_class import SplitStateByGPUClass
@@ -180,9 +181,60 @@ def test_unknown_node_type_raises():
         classify_state_top_level(state)
 
 
+def _dot_state(x_storage, y_storage):
+    """A state with one ``Dot`` library node; its result is a host scalar."""
+    sdfg = dace.SDFG("dot")
+    sdfg.add_array("x", [16], dace.float64, storage=x_storage)
+    sdfg.add_array("y", [16], dace.float64, storage=y_storage)
+    sdfg.add_scalar("r", dace.float64)
+    state = sdfg.add_state("s")
+    dot = Dot("dot")
+    state.add_node(dot)
+    state.add_edge(state.add_read("x"), None, dot, "_x", dace.Memlet("x[0:16]"))
+    state.add_edge(state.add_read("y"), None, dot, "_y", dace.Memlet("y[0:16]"))
+    state.add_edge(dot, "_result", state.add_write("r"), None, dace.Memlet("r[0]"))
+    return state
+
+
+def test_library_node_on_gpu_arrays_with_host_scalar_is_gpu():
+    gpu = dace.dtypes.StorageType.GPU_Global
+    assert classify_state_top_level(_dot_state(gpu, gpu)) == NodeKind.GPU
+
+
+def test_library_node_on_host_arrays_is_cpu():
+    host = dace.dtypes.StorageType.CPU_Heap
+    assert classify_state_top_level(_dot_state(host, host)) == NodeKind.CPU
+
+
+def test_library_node_mixing_host_and_gpu_arrays_raises():
+    state = _dot_state(dace.dtypes.StorageType.GPU_Global, dace.dtypes.StorageType.CPU_Heap)
+    with pytest.raises(NotImplementedError, match="mixes host arrays"):
+        classify_state_top_level(state)
+
+
+def test_persistent_kernel_is_gpu():
+    sdfg = dace.SDFG("persistent")
+    sdfg.add_array("A", [16], dace.float32, storage=dace.dtypes.StorageType.GPU_Global)
+    state = sdfg.add_state("s")
+    state.add_mapped_tasklet(
+        "k",
+        dict(i="0:16"),
+        {},
+        "_a = 1",
+        {"_a": dace.Memlet("A[i]")},
+        schedule=dace.dtypes.ScheduleType.GPU_Persistent,
+        external_edges=True,
+    )
+    assert classify_state_top_level(state) == NodeKind.GPU
+
+
 if __name__ == "__main__":
     test_cpu_suffix_chain_splits_into_two_states()
     test_cpu_prefix_and_suffix_chain_splits_into_three_states()
     test_pure_gpu_state_is_unchanged()
     test_pure_cpu_state_is_unchanged()
     test_unknown_node_type_raises()
+    test_library_node_on_gpu_arrays_with_host_scalar_is_gpu()
+    test_library_node_on_host_arrays_is_cpu()
+    test_library_node_mixing_host_and_gpu_arrays_raises()
+    test_persistent_kernel_is_gpu()

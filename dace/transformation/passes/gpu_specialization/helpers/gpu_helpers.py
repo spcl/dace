@@ -6,7 +6,7 @@ from enum import Enum
 import networkx as nx
 from ordered_set import OrderedSet
 
-from dace import dtypes
+from dace import data, dtypes
 from dace.libraries.standard.helper import CURRENT_STREAM_NAME
 from dace.libraries.standard.nodes.copy import CopyLibraryNode
 from dace.libraries.standard.nodes.fill import FillLibraryNode
@@ -85,12 +85,37 @@ def is_gpu_kernel_launcher(node) -> bool:
 
 
 def is_gpu_stream_consumer(node, sdfg: SDFG, state: SDFGState) -> bool:
-    """A kernel entry, a GPU copy or fill library node, or a lowered runtime-call tasklet."""
+    """A kernel entry, a GPU copy or fill library node, a library node on GPU arrays, or a lowered runtime-call
+    tasklet."""
     return (
         is_gpu_kernel_launcher(node)
         or is_gpu_copy_or_fill_libnode(node, sdfg, state)
+        or is_gpu_array_libnode(node, sdfg, state)
         or is_already_lowered_gpu_runtime_call(node)
     )
+
+
+def is_gpu_array_libnode(node, sdfg: SDFG, state: SDFGState) -> bool:
+    """Whether a host-level library node computes on GPU arrays, so it needs a stream.
+
+    Scalars are passed by value and may stay on the host (e.g., ``alpha``). Array operands are all ``GPU_Global`` or
+    all host memory; a mix needs an explicit copy first. Copy and fill nodes, which move data between the two, are
+    handled by :func:`is_gpu_copy_or_fill_libnode`.
+    """
+    if not isinstance(node, nodes.LibraryNode) or isinstance(node, (CopyLibraryNode, FillLibraryNode)):
+        return False
+    if is_devicelevel_gpu(sdfg, state, node):
+        return False  # runs on its kernel's stream
+    arrays = OrderedSet(e.data.data for e in state.all_edges(node) if not e.data.is_empty())
+    descs = {name: sdfg.arrays[name] for name in arrays if not isinstance(sdfg.arrays[name], data.Scalar)}
+    on_gpu = [n for n, d in descs.items() if d.storage == dtypes.StorageType.GPU_Global]
+    on_host = [n for n, d in descs.items() if d.storage not in dtypes.GPU_KERNEL_ACCESSIBLE_STORAGES]
+    if on_gpu and on_host:
+        raise NotImplementedError(
+            f"Cannot schedule GPU kernels and streams: library node {node.label} mixes host arrays {on_host} and "
+            f"GPU arrays {on_gpu}; insert explicit copies first"
+        )
+    return bool(on_gpu)
 
 
 def is_already_lowered_gpu_runtime_call(node) -> bool:
@@ -173,12 +198,12 @@ def classify_node(node, sdfg: SDFG, state: SDFGState) -> NodeKind:
             return NodeKind.GPU
         return NodeKind.CPU
     if isinstance(node, nodes.LibraryNode):
-        if is_gpu_stream_consumer(node, sdfg, state) or is_devicelevel_gpu(sdfg, state, node):
+        if is_devicelevel_gpu(sdfg, state, node) or is_gpu_stream_consumer(node, sdfg, state):
             return NodeKind.GPU
         return NodeKind.CPU
     if isinstance(node, (nodes.MapEntry, nodes.ConsumeEntry)):
         scope_descriptor = node.map if isinstance(node, nodes.MapEntry) else node.consume
-        if scope_descriptor.schedule == dtypes.ScheduleType.GPU_Device:
+        if scope_descriptor.schedule in dtypes.GPU_KERNEL_SCHEDULES:
             return NodeKind.GPU
         body_nodes = state.scope_subgraph(node, include_entry=False, include_exit=False).nodes()
         return fold_kinds(classify_node(child, sdfg, state) for child in body_nodes)
