@@ -14,7 +14,7 @@ import pytest
 
 import dace
 from dace.libraries.standard.nodes.fill import FillLibraryNode
-from dace.transformation.passes.canonicalize.pipeline import IvSubstitutionFissionFixpoint, StructuralCleanup
+from dace.transformation.passes.canonicalize.pipeline import StructuralCleanup
 from dace.transformation.passes.vectorization.config import VectorizeConfig
 from dace.transformation.passes.vectorization.enums import ISA, BranchMode, RemainderStrategy
 from dace.transformation.passes.vectorization.vectorize_multi_dim import (
@@ -61,9 +61,7 @@ def _stage_names(stages) -> list:
     names = []
     for unit in stages:
         names.append(type(unit).__name__)
-        if isinstance(unit, IvSubstitutionFissionFixpoint):
-            names += [type(m).__name__ for m in unit.round_units()]
-        elif isinstance(unit, StructuralCleanup):
+        if isinstance(unit, StructuralCleanup):
             names += [type(m).__name__ for m in unit.units()]
     return names
 
@@ -77,7 +75,6 @@ def test_the_vectorizer_reruns_no_recipe_pass():
     for recipe_only in (
         "ParallelizeLoops",
         "LoopToMap",
-        "IvSubstitutionFissionFixpoint",
         "StructuralCleanup",
         "ShortLoopUnroll",
         "LiftContractions",

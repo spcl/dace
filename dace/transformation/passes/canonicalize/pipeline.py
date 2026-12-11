@@ -10,7 +10,6 @@ from dace.config import Config, set_temporary
 from dace.ordered import OrderedSet
 from dace.sdfg.state import ControlFlowRegion
 from dace.sdfg.utils import specialize_scalars, specialize_symbols
-from dace.transformation import helpers as xfh
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation import transformation
 from dace.transformation.dataflow.distribute_tasklet_into_map import DistributeTaskletIntoMap
@@ -316,96 +315,6 @@ def _inline_single_state(label: str) -> list[tuple[str, ppl.Pass]]:
     return [(label, RouteOrderingThroughData()), (label, PruneAndInlineNestedSDFGs())]
 
 
-#: Cap on the IV-substitution / statement-fission alternation.
-IV_SPLIT_MAX_ROUNDS = 2
-
-
-@properties.make_properties
-@transformation.explicit_cf_compatible
-class IvSubstitutionFissionFixpoint(ppl.Pass):
-    """Alternate induction-variable substitution with statement fission until neither fires."""
-
-    CATEGORY: str = "Canonicalization"
-
-    max_rounds = properties.Property(
-        dtype=int,
-        default=IV_SPLIT_MAX_ROUNDS,
-        desc="Cap on alternation rounds; the loop breaks earlier when a round changes nothing.",
-    )
-
-    def __init__(self, max_rounds: int = IV_SPLIT_MAX_ROUNDS) -> None:
-        super().__init__()
-        self.max_rounds = max_rounds
-
-    def modifies(self) -> ppl.Modifies:
-        return ppl.Modifies.Everything
-
-    def should_reapply(self, modified: ppl.Modifies) -> bool:
-        return False
-
-    def round_units(self) -> tuple[ppl.Pass, ...]:
-        """The passes one round runs, in order."""
-        promote = ScalarToSymbolPromotion()
-        promote.transients_only = False
-        return (
-            promote,
-            SimplifyPass(pass_options=CANON_SIMPLIFY_OPTIONS),
-            InductionVariableSubstitution(),
-            SplitStatements(),
-        )
-
-    def apply_pass(self, sdfg: SDFG, _pipeline_results: dict[str, Any]) -> int | None:
-        """Run the round up to ``max_rounds`` times, stopping early on a no-op round."""
-        units = self.round_units()
-        rounds = 0
-        for _ in range(self.max_rounds):
-            # Each pass reports differently
-            changed = False
-            for unit in units:
-                if isinstance(unit, SimplifyPass):
-                    unit_changed = self.simplify_until_settled(unit, sdfg)
-                else:
-                    unit_changed = bool(unit.apply_pass(sdfg, {}))
-                changed = changed or unit_changed
-            if not changed:
-                break
-            rounds += 1
-        return rounds or None
-
-    @staticmethod
-    def simplify_until_settled(simplify: SimplifyPass, sdfg: SDFG) -> bool:
-        """``simplify.apply_pass(sdfg, {})`` without the tail of its confirming sweep."""
-        names = simplify._pass_names
-        state: dict[str, Any] = {}
-        settled: dict[str, None] = {}
-        changed = False
-        sweep_changed = True
-        while sweep_changed and len(settled) < len(names):
-            sweep_changed = False
-            simplify._modified = ppl.Modifies.Nothing
-            for p in simplify.iterate_over_passes(sdfg):
-                result = simplify.apply_subpass(sdfg, p, state)
-                name = type(p).__name__
-                if result is not None:
-                    state[name] = result
-                    simplify._modified = p.modifies()
-                if name not in names:
-                    continue
-                if result is not None:
-                    settled.clear()
-                    changed = sweep_changed = True
-                    continue
-                settled[name] = None
-                if len(settled) == len(names):
-                    break
-        if changed:
-            # What SimplifyPass.apply_pass does after a modifying fixpoint.
-            xfh.split_interstate_edges(sdfg)
-            if simplify.validate and not simplify.validate_all:
-                sdfg.validate()
-        return changed
-
-
 class _ThenIfChanged(ppl.Pass):
     """The ``first`` units in order, then the ``then`` units only when a watched one of them rewrote the graph: the lift
     that follows a rewrite re-probes every loop, which a whole-program kernel pays for nothing when there was nothing to
@@ -594,13 +503,27 @@ def statement_round() -> list[ppl.Pass]:
     units: list[ppl.Pass] = [promote, PropagateAndPrune()]
     # A slice update ``A[S] += e`` writes ``A[S]`` in place, a read-modify-write ``AccumulatorCopyChainToWCR`` reduces
     units += [ForwardValues()]
-    units += [InductionVariableSubstitution()]
     units += [PropagateIndexSubsets(), RemoveUnusedSymbols(), PropagateAndPrune()]
     units += [ForwardValues(scopes=False), SplitStatements()]
     units += clean_anti_dependency_units()
     units += [LoopInvariantCodeMotion()]
     units += dead_dataflow_units()
     return units
+
+
+def normalize_symbols(peel_limit: int = 4) -> list[ppl.Pass]:
+    """One spelling for loop-carried symbols: while-to-for first (a for loop has an iterator to substitute in), then
+    unique iterators and SSA (names before analysis), then the closed forms (IV, rotation), then symbol LICM and
+    demotion of what is only data."""
+    return [
+        WhileToFor(),
+        UniqueLoopIterators(),
+        SymbolSSA(),
+        InductionVariableSubstitution(),
+        LoopCarriedRotationSubstitution(peel_limit),
+        CascadeInterstateEdgeAssignmentsUp(),
+        DemoteNonStructuralSymbols(),
+    ]
 
 
 def ingest(target: str) -> Stages:
@@ -617,7 +540,6 @@ def ingest(target: str) -> Stages:
         (INGEST, ForwardValues(scopes=False)),
         (INGEST, CollapseNoOpCast()),
         (INGEST, NormalizeNegativeStride()),
-        (INGEST, UniqueLoopIterators()),
         (INGEST, ContinueToCondition()),
         (INGEST, SupplyNumThreads()),
         # np.roll / broadcast_to / np.where as their pure maps from the start, so every normalization below sees a map
@@ -629,8 +551,6 @@ def ingest(target: str) -> Stages:
         (INGEST, ConstantTables(expand=False)),
         # A scalar constant (a Fortran ``parameter``) reads as its literal, so folding and the index tests see the value
         (INGEST, InlineScalarConstants()),
-        # A while loop that counts gets its counter here, so every later pass sees a counted loop.
-        (INGEST, WhileToFor()),
         # After simplification: the raised guard of a break still reads its condition through a separate
         # preparation region before it, which the matcher does not see through.
         (INGEST, LiftBreakToFindFirst(chunk=FIND_FIRST_CHUNK[target])),
@@ -677,9 +597,9 @@ def normalize_statements(
     # A constant lookup table reads as its values: an affine one as its line, any other one by unrolling the few-trip
     # loop reading it at its iterator (lulesh's face corners), so no index is read from data that is not data
     s += [(label, ConstantTables())]
-    # Whether or not short loops unrolled: the statement round's induction-variable substitution closes a counter
+    # Whether or not short loops unrolled: the stage's induction-variable substitution closes a counter
     # bumped several times per iteration (``k = k + 1`` before each unrolled copy) only once it is in SSA form.
-    s += [(label, UniqueLoopIterators()), (label, SymbolSSA())]
+    s += [(label, unit) for unit in normalize_symbols()]
     # A scratch array two loops overwrite at each iteration's start is two arrays: each loop owns, so privatizes, its own
     s += [(label, SplitLocalTransients())]
     # An if/else-if chain storing one element is one statement for the split below (row 5 stores-only if-convert)
@@ -704,7 +624,7 @@ def normalize_statements(
         s += [(label, PerfectLoopNesting(target=target))]
     else:
         s += [(label, DistributeProducerConsumerLoop()), (label, MoveIfIntoLoop(payoff=True))]
-    s += [(label, UniqueLoopIterators()), (label, PatternApplyOnceEverywhere([TrivialLoopElimination()]))]
+    s += [(label, PatternApplyOnceEverywhere([TrivialLoopElimination()]))]
     s += [(label, MinimizeAccessStrides())]
     if normalize_loop_and_map_origin:
         s += [(label, NormalizeIterationDomains())]
@@ -738,15 +658,14 @@ def derive_parallelism(
     if target == "cpu":
         scatter_guards = Config.get_bool("optimizer", "canonicalization", "guards")
         s += [(label, SymmetricScatterToGather(guards=scatter_guards, assume=assume_parallel_guards))]
-    s += [(label, SymbolSSA())]
-    # SSA leaves one definition per name, which is when propagation can substitute it (``j = j_0 + 1`` into ``b[j]``)
+    # Propagation substitutes single definitions (``j = j_0 + 1`` into ``b[j]``)
     s += [(label, PropagateSymbols())]
-    # SSA leaves single definitions, which the hoist moves to the start before the loops are judged
+    # The hoist moves single definitions to the start before the loops are judged
     s += [(label, HoistSymbolAssignments())]
-    # Before demotion: the anti-dependence proof reads a guard's symbols (``A[P]`` under ``P > i`` reads ahead), which
+    # The anti-dependence proof reads a guard's symbols (``A[P]`` under ``P > i`` reads ahead), which
     # a demoted guard turns into opaque scalar reads.
     s += [(label, BreakAntiDependence(forward_reads=True)), (label, BreakAntiDependence())]
-    s += [(label, DemoteNonStructuralSymbols()), (label, PrivatizeScalars())]
+    s += [(label, PrivatizeScalars())]
     s += [(label, DeadCarriedStoreElimination())]
     # Before the lift: a workspace whose pre-loop fill no iteration observes is then the loop's own, privatized per
     # iteration
@@ -766,7 +685,6 @@ def derive_parallelism(
     if peel_limit > 0:
         split = [(ModuloBandSplit(peel_limit, segments=segments, validate=validate), True)]
         rescue = [
-            (LoopCarriedRotationSubstitution(peel_limit), True),
             (BestEffortLoopPeeling(peel_limit, segments=segments, validate=validate), True),
         ]
     # The symbol units tidy what a band split, rotation or peel left: they run only when one happened.
@@ -782,7 +700,7 @@ def derive_parallelism(
                     (PrivatizeScalarsAndArrays(), False),
                 ],
                 # Peeling copies a loop with the symbols its body assigns
-                [PropagateSymbols(), CascadeInterstateEdgeAssignmentsUp(), UniqueLoopIterators(), SymbolSSA()],
+                [PropagateSymbols(), *normalize_symbols(peel_limit)],
             ),
         )
     ]
@@ -876,8 +794,6 @@ def derive_parallelism(
         s += [(label, ppl.Pipeline([ReorderStateForLoopFusion()]))]
     s += [(label, FuseLoops())]
     s += [(label, Parallelize(target=target, hold_sibling_chains=False, wavefront=wavefront))]
-    # The time loop a wavefront skew made keeps the skew's name until here
-    s += [(label, UniqueLoopIterators())]
     return s
 
 

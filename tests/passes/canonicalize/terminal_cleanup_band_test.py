@@ -225,8 +225,6 @@ def _maps(sdfg: dace.SDFG) -> int:
 
 def _units_of(unit) -> list[object]:
     """``unit`` and the passes it composes, so a nested ``SimplifyPass`` is not invisible here."""
-    if isinstance(unit, canon_pipeline.IvSubstitutionFissionFixpoint):
-        return [unit, *unit.round_units()]
     return [unit]
 
 
