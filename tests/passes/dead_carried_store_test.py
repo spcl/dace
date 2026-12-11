@@ -13,7 +13,7 @@ import pytest
 import dace
 from dace.sdfg import nodes
 from dace.sdfg.state import LoopRegion
-from dace.transformation.passes.canonicalize.dead_carried_store import DeadCarriedStoreElimination
+from dace.transformation.passes.canonicalize.dead_stores import EliminateDeadStores
 from tests.sdfg.cfg_list_checks import assert_cfg_list_as_after_a_reset, record_tree_resets
 
 N = dace.symbol("N", dtype=dace.int64)
@@ -31,7 +31,7 @@ def stores_of(sdfg, name):
 
 def run(prog, **kwargs):
     sdfg = prog.to_sdfg(simplify=False)
-    applied = DeadCarriedStoreElimination().apply_pass(sdfg, {})
+    applied = EliminateDeadStores().apply_pass(sdfg, {})
     return sdfg, applied
 
 
@@ -69,7 +69,7 @@ def test_the_peel_keeps_the_cfg_list_in_place(monkeypatch):
     """The peel before the drop rebuilt the CFG list of the whole tree once per peeled iteration."""
     sdfg = s244.to_sdfg(simplify=False)
     resets = record_tree_resets(monkeypatch, lambda root: root is sdfg)
-    assert DeadCarriedStoreElimination().apply_pass(sdfg, {})
+    assert EliminateDeadStores().apply_pass(sdfg, {})
     assert "_instantiate_peeled_iteration" not in resets, resets
     assert_cfg_list_as_after_a_reset(sdfg)
     sdfg.validate()
@@ -254,7 +254,7 @@ def test_copy_store_is_read_at_its_destination_index():
         second.add_read("c"), second.add_write("a"), dace.Memlet(data="c", subset="i", other_subset="i + 5")
     )
     sdfg.validate()
-    assert DeadCarriedStoreElimination().apply_pass(sdfg, {}) is None
+    assert EliminateDeadStores().apply_pass(sdfg, {}) is None
     assert stores_of(sdfg, "a") == 2
 
 
@@ -273,7 +273,7 @@ def test_a_dynamic_killing_store_refuses():
     store = second.add_tasklet("store", {"x"}, {"o"}, "o = x")
     second.add_edge(second.add_read("c"), None, store, "x", dace.Memlet("c[i]"))
     second.add_edge(store, "o", second.add_write("a"), None, dace.Memlet("a[i + 1]"))
-    assert DeadCarriedStoreElimination().apply_pass(sdfg, {}) is None
+    assert EliminateDeadStores().apply_pass(sdfg, {}) is None
     a, c = np.zeros(8), np.arange(1.0, 9.0)
     sdfg(a=a, b=-np.ones(8), c=c, N=8)
     assert np.array_equal(a[1:], c[:-1])
