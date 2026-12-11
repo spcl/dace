@@ -1,7 +1,8 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
-"""``ConjugateSymmetricFFT``: under the HERMITIAN premise (QE gamma-point storage: ``psi`` through ``nl`` at G and its
-conjugate through ``nlm`` at -G) the gamma exchange's complex FFTs run real-to-complex / complex-to-real. Declared
-facts mark them, guards version the loop under an entry check, and without either they stay complex."""
+"""Real and conjugate-symmetric FFT inputs, read from the HERMITIAN premise by the FFT lowering (QE gamma-point
+storage: ``psi`` through ``nl`` at G and its conjugate through ``nlm`` at -G). Declared facts mark them, guards
+version the loop under an entry check, and without either they stay complex; the expansion reads the premise itself,
+so an SDFG that skips canonicalize still expands to the real transforms."""
 
 import numpy as np
 import pytest
@@ -158,6 +159,30 @@ def test_a_guarded_premise_checks_at_entry_and_versions_each_call():
     assert guards == ["hermitian_violations"] * 4
 
 
+def expanded(sdfg: dace.SDFG) -> dace.SDFG:
+    """``sdfg`` with every library node expanded through the FFTW3 vendor path."""
+    for kind in (fftlib.FFT, fftlib.IFFT):
+        kind.default_implementation = "FFTW3"
+    try:
+        sdfg.expand_library_nodes()
+    finally:
+        for kind in (fftlib.FFT, fftlib.IFFT):
+            kind.default_implementation = "pure"
+    return sdfg
+
+
+def test_the_expansion_runs_real_transforms_from_ingest_marks():
+    labels = [nested.label for nested in expanded(ingested(declared=True, guards=False)).all_sdfgs_recursive()]
+    assert any("r2c" in label for label in labels)
+    assert any("c2r" in label for label in labels)
+    assert not any("checked" in label for label in labels)
+
+
+def test_the_expansion_versions_guarded_calls_from_ingest_marks():
+    sdfg = expanded(ingested(declared=False, guards=True))
+    assert any("checked" in nested.label for nested in sdfg.all_sdfgs_recursive())
+
+
 @pytest.mark.fftw
 @pytest.mark.parametrize("declared", [True, False])
 def test_the_real_transforms_match_numpy(declared: bool):
@@ -202,6 +227,8 @@ if __name__ == "__main__":
     test_a_declared_premise_runs_every_transform_real()
     test_without_facts_or_guards_every_transform_stays_complex()
     test_a_guarded_premise_checks_at_entry_and_versions_each_call()
+    test_the_expansion_runs_real_transforms_from_ingest_marks()
+    test_the_expansion_versions_guarded_calls_from_ingest_marks()
     test_the_real_transforms_match_numpy(True)
     test_the_real_transforms_match_numpy(False)
     test_the_entry_check_counts_violations_after_canonicalize(False)

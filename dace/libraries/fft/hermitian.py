@@ -1,10 +1,10 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
-"""Real and conjugate-symmetric FFT inputs, from the HERMITIAN premise (an algebraic premise).
+"""Real and conjugate-symmetric FFT inputs, read from the HERMITIAN premise by the FFT lowering.
 
 A complex FFT of an input whose elements are all real is the real-to-complex transform, mirrored; a complex inverse
 FFT of a conjugate-symmetric input (``X[-k] = conj X[k]``) is the complex-to-real transform of its half spectrum.
-Either halves the transform (:func:`dace.libraries.fft.nodes.fft.symmetric_fft_sdfg`). The pass proves the two input
-properties with a greatest fixpoint over the containers of the top-level SDFG, flow-insensitive: a property of a
+Either halves the transform (:func:`dace.libraries.fft.nodes.fft.symmetric_fft_sdfg`). The lowering proves the two
+input properties with a greatest fixpoint over the containers of the top-level SDFG, flow-insensitive: a property of a
 container holds if every write to it establishes the property from the properties of what it reads.
 
 - **Real** (``R``): real types are; a tasklet of ``+ - * /``, ``conj`` and casts keeps it; an FFT of a
@@ -19,6 +19,12 @@ The premise is Declared (``@dace.program(facts=...)``) or, with guards on, Guard
 symbol, and each rewritten FFT runs the real transform while it is 0, the complex one otherwise
 (``FourierTransform.premise_guard``). The nodes keep the premise and its
 provenance (``FourierTransform.premise``).
+
+``mark_hermitian_inputs`` proves and marks on the flat, ingest-normalized SDFG (the proof reads every write, so it
+needs the pre-nesting form: marking the frontend-fresh graph finds nothing, and a nested one sees only its own
+states). The canonicalize ingest hook (:class:`MarkHermitianInputs`) runs it there; the vendor expansion runs
+:func:`ensure_hermitian_marks`, which marks SDFGs that reach expansion without canonicalize and skips the solved
+ones. Either way the lowering, not a canonicalize pass, owns the reading.
 """
 
 import ast
@@ -218,14 +224,17 @@ class Lattice:
 
 
 def product(grid: tuple[Any, ...]) -> Any:
+    """The number of points of ``grid``."""
     return functools.reduce(operator.mul, grid, 1)
 
 
 def same_shape(first: Any, second: Any) -> bool:
+    """Whether two shapes agree on every extent."""
     return len(first) == len(second) and all(symbolic.equal(a, b) is True for a, b in zip(first, second))
 
 
 def input_of(state: SDFGState, node: nodes.LibraryNode) -> nodes.AccessNode | None:
+    """The access node feeding ``node``'s whole ``_inp``, or ``None`` when it is not one whole read."""
     edges = [e for e in state.in_edges(node) if e.dst_conn == "_inp"]
     if len(edges) != 1 or not isinstance(edges[0].src, nodes.AccessNode) or not whole(state.sdfg, edges[0]):
         return None
@@ -244,6 +253,7 @@ def whole(sdfg: SDFG, edge: Any) -> bool:
 
 
 def full(subset: Any, desc: data.Data) -> bool:
+    """Whether ``subset`` moves all of ``desc``, in order."""
     return (
         subset is not None
         and len(subset.ranges) == len(desc.shape)
@@ -255,6 +265,7 @@ def full(subset: Any, desc: data.Data) -> bool:
 
 
 def c_order(desc: data.Data) -> bool:
+    """Whether ``desc`` lays out in C order."""
     expected = [product(tuple(desc.shape[d + 1 :])) for d in range(len(desc.shape))]
     return all(symbolic.equal(s, e) is True for s, e in zip(desc.strides, expected))
 
@@ -270,26 +281,32 @@ def producing_tasklet(state: SDFGState, edge: Any) -> nodes.Tasklet | None:
 def keeps_kind(code: list[ast.AST]) -> bool:
     """Whether ``code`` builds its outputs from its inputs with ``+ - * /``, ``conj``, casts, real literals and
     subscripts only, so real operands give a real result and conjugate-symmetric ones a conjugate-symmetric one."""
-    for node in (n for statement in code for n in ast.walk(statement)):
-        if isinstance(node, ast.Call):
-            callee = node.func.attr if isinstance(node.func, ast.Attribute) else called_name(node.func)
-            if callee not in KEEPING_CALLS or len(node.args) != 1:
-                return False
-        elif isinstance(node, ast.Constant):
-            if isinstance(node.value, complex):
-                return False
-        elif isinstance(node, (ast.BinOp, ast.UnaryOp)) and not isinstance(node.op, KEEPING_OPERATORS):
+    for statement in code:
+        if not isinstance(statement, ast.AST):
+            # Unparsed code: the expansion reads forms ingest would have normalized first, so this is unprovable.
             return False
-        elif isinstance(node, (ast.IfExp, ast.If, ast.Compare, ast.BoolOp, ast.Lambda)):
-            return False
+        for node in ast.walk(statement):
+            if isinstance(node, ast.Call):
+                callee = node.func.attr if isinstance(node.func, ast.Attribute) else called_name(node.func)
+                if callee not in KEEPING_CALLS or len(node.args) != 1:
+                    return False
+            elif isinstance(node, ast.Constant):
+                if isinstance(node.value, complex):
+                    return False
+            elif isinstance(node, (ast.BinOp, ast.UnaryOp)) and not isinstance(node.op, KEEPING_OPERATORS):
+                return False
+            elif isinstance(node, (ast.IfExp, ast.If, ast.Compare, ast.BoolOp, ast.Lambda)):
+                return False
     return True
 
 
 def called_name(func: ast.AST) -> str:
+    """The name a call expression calls, or empty when it is not a plain name."""
     return func.id if isinstance(func, ast.Name) else ""
 
 
 def identity(memlet: Memlet, params: list[str]) -> bool:
+    """Whether ``memlet`` reads exactly ``params`` in order, one element each."""
     return [str(r[0]) for r in memlet.subset.ndrange()] == params and all(r[0] == r[1] for r in memlet.subset.ndrange())
 
 
@@ -304,6 +321,7 @@ def covers(desc: data.Data, memlet: Memlet, params: list[str], entry: nodes.MapE
 
 
 def constant_fill(state: SDFGState, edge: Any) -> bool:
+    """Whether ``edge`` stores a constant from an input-free tasklet."""
     tasklet = producing_tasklet(state, edge)
     if tasklet is None or any(not e.data.is_empty() for e in state.in_edges(tasklet)):
         return False
@@ -368,6 +386,7 @@ def before(state: SDFGState, fill: nodes.Node, first: Scatter, second: Scatter, 
 
 
 def declared_premises(sdfg: SDFG) -> list[Premise]:
+    """The HERMITIAN premises declared on ``sdfg``'s non-transient containers."""
     return [
         Premise(name, fact.partners[0], fact.partners[1], tuple(fact.grid))
         for name, desc in sdfg.arrays.items()
@@ -453,6 +472,7 @@ def add_check(sdfg: SDFG, premises: list[Premise]) -> str:
 
 
 def premise_text(used: dict[Premise, str]) -> str:
+    """The human-readable provenance of each used premise, for the marked nodes."""
     return "; ".join(
         f"{p.values or 'a real operand'} scattered through {p.plus} (G) and {p.minus} (-G) is conjugate-symmetric "
         f"({provenance})"
@@ -461,6 +481,7 @@ def premise_text(used: dict[Premise, str]) -> str:
 
 
 def fft_nodes(region: ControlFlowRegion) -> Iterator[tuple[SDFGState, nodes.LibraryNode]]:
+    """Every FFT and inverse FFT of ``region``'s top-level states, with its state."""
     for state in region.states():
         for node in state.nodes():
             if isinstance(node, (FFT, IFFT)):
@@ -486,9 +507,68 @@ def mark(lattice: Lattice, text: str) -> list[nodes.LibraryNode]:
     return marked
 
 
+def mark_hermitian_inputs(sdfg: SDFG) -> int | None:
+    """Mark the FFTs whose input is real or conjugate-symmetric under the HERMITIAN premise (see the module).
+
+    Runs on the flat SDFG: the proof reads every write of every container, so nested SDFGs (whose facts stay local)
+    would hide the writes it needs.
+
+    :param sdfg: The SDFG whose FFT nodes to mark, in place.
+    :returns: How many FFTs were marked, or ``None`` when none qualified.
+    """
+    grids = []
+    for state, node in fft_nodes(sdfg):
+        source = input_of(state, node)
+        shape = None if source is None else tuple(sdfg.arrays[source.data].shape)
+        if shape is not None and not any(same_shape(shape, g) for g in grids):
+            grids.append(shape)
+    declared = declared_premises(sdfg)
+    speculate = Config.get_bool("optimizer", "canonicalization", "guards")
+    if not grids or not (declared or speculate):
+        return None
+    lattice = Lattice(sdfg, declared, speculate)
+    lattice.solve(grids)
+    guarded = [p for p, provenance in lattice.used.items() if provenance == "Guarded"]
+    marked = mark(lattice, premise_text(lattice.used))
+    if not marked:
+        return None
+    if not guarded:
+        return len(marked)
+    # The version sits at each call (the expansion branches on the symbol), so the loops keep their schedule
+    symbol = add_check(sdfg, guarded)
+    for node in marked:
+        node.premise_guard = symbol
+    return len(marked)
+
+
+def ensure_hermitian_marks(sdfg: SDFG) -> None:
+    """Mark the FFTs of ``sdfg``'s outermost SDFG under its HERMITIAN premises, unless already marked.
+
+    The vendor expansion calls this before reading a node's flags: the first transform expanded marks them all (and
+    adds the guarded entry check, if any), later ones reuse the flags. Re-marking would add the entry check twice,
+    so a node that already carries a premise verdict skips the solved lattice.
+
+    :param sdfg: The SDFG holding the FFT node being expanded, possibly nested; the root SDFG is marked.
+    """
+    from dace.sdfg.sdfg import root_sdfg
+
+    root = root_sdfg(sdfg)
+    if any(
+        isinstance(node, (FFT, IFFT)) and (node.input_real or node.input_hermitian or node.premise)
+        for node, parent in root.all_nodes_recursive()
+    ):
+        return
+    mark_hermitian_inputs(root)
+
+
 @transformation.explicit_cf_compatible
-class ConjugateSymmetricFFT(ppl.Pass):
-    """Mark the FFTs whose input is real or conjugate-symmetric under the HERMITIAN premise (see the module)."""
+class MarkHermitianInputs(ppl.Pass):
+    """Ingest hook for the FFT lowering's HERMITIAN reading: mark the FFTs, then let canonicalize nest them.
+
+    Pipeline stages hold passes, so the marking rides one thin hook at the ingest position its proof needs (flat,
+    normalized, pre-nesting). The vendor expansion calls :func:`ensure_hermitian_marks` for SDFGs that reach it
+    without canonicalize. The analysis lives in this module, owned by the lowering.
+    """
 
     CATEGORY: str = "Canonicalization"
 
@@ -499,26 +579,8 @@ class ConjugateSymmetricFFT(ppl.Pass):
         return False
 
     def apply_pass(self, sdfg: SDFG, pipeline_results: dict[str, Any]) -> int | None:
-        grids = []
-        for state, node in fft_nodes(sdfg):
-            source = input_of(state, node)
-            shape = None if source is None else tuple(sdfg.arrays[source.data].shape)
-            if shape is not None and not any(same_shape(shape, g) for g in grids):
-                grids.append(shape)
-        declared = declared_premises(sdfg)
-        speculate = Config.get_bool("optimizer", "canonicalization", "guards")
-        if not grids or not (declared or speculate):
-            return None
-        lattice = Lattice(sdfg, declared, speculate)
-        lattice.solve(grids)
-        guarded = [p for p, provenance in lattice.used.items() if provenance == "Guarded"]
-        marked = mark(lattice, premise_text(lattice.used))
-        if not marked:
-            return None
-        if not guarded:
-            return len(marked)
-        # The version sits at each call (the expansion branches on the symbol), so the loops keep their schedule
-        symbol = add_check(sdfg, guarded)
-        for node in marked:
-            node.premise_guard = symbol
-        return len(marked)
+        """Mark ``sdfg``'s FFTs under its HERMITIAN premises; how many were marked, or ``None`` if none qualified."""
+        return mark_hermitian_inputs(sdfg)
+
+
+__all__ = ["MarkHermitianInputs", "ensure_hermitian_marks", "mark_hermitian_inputs"]

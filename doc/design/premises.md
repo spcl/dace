@@ -188,9 +188,9 @@ Producers common to every kind: `sdfg.add_data_assumption` (`sdfg.py:1427`), `sd
 ### HERMITIAN
 
 * Meaning. `partners=(plus, minus)` are index arrays into a C-order grid `grid`. `plus` is injective, `minus[i]` is the grid point of `-plus[i]`, and where the images meet every row of `A` is real. Scattering through both gives a conjugate-symmetric grid whose inverse FFT is real (`symbolic_facts.py:96-101`).
-* Declared by. Tests only (`tests/passes/canonicalize/conjugate_symmetric_fft_test.py:86`).
-* Consumed by. `conjugate_symmetric_fft.declared_premises` (`conjugate_symmetric_fft.py:383-390`). The nesting translation drops it for a nested SDFG (`state.py:3989-3990`).
-* Run-time check. `add_check` counts violations, each count O(n) in the containers read (`conjugate_symmetric_fft.py:404-407`).
+* Declared by. Tests only (`tests/passes/canonicalize/conjugate_symmetric_fft_test.py:87`).
+* Consumed by. `hermitian.declared_premises` (`hermitian.py:388-395`), read by the FFT lowering's ingest hook and vendor expansion. The nesting translation drops it for a nested SDFG (`state.py:3989-3990`).
+* Run-time check. `add_check` counts violations, each count O(n) in the containers read (`hermitian.py:410-413`).
 * Declared today. Never declared.
 
 ### UNIQUE_PAIRS
@@ -289,7 +289,7 @@ Ten fact kinds have no premise name: `COLOR_INJECTIVE`, `LEVEL_SCHEDULE`, `ROW_I
 | DISJOINT_SEGMENTS | `facts=` only, derived | `fact_axioms`, `wcr_conversion`, `GuardDisjointSegments` | O(n), O(1) for footprints | never |
 | SYMMETRIC_ADJACENCY | `facts=` only | `symmetric_gather` | O(entities x degree^2) | never |
 | COLUMN_INJECTIVE | `facts=` only | `fact_axioms`, `wcr_conversion`, `injective_columns` | O(n), checks strictly increasing | never |
-| HERMITIAN | `facts=` only | `conjugate_symmetric_fft` | O(n) per count | never |
+| HERMITIAN | `facts=` only | `hermitian` (lowering ingest hook + expansion) | O(n) per count | never |
 | UNIQUE_PAIRS | `facts=` only | `fact_axioms` | none | never |
 | SYMMETRIC_LAST_TWO_AXES | `facts=` only | `symmetric_pair_fold` | O(size of table) | never |
 | ZERO_TAIL | `facts=` only | `zero_tail_loop_bound` | O(n) | never |

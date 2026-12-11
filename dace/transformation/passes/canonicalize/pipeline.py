@@ -7,6 +7,7 @@ from typing import Any
 
 from dace import SDFG, data, properties, symbolic
 from dace.config import Config, set_temporary
+from dace.libraries.fft.hermitian import MarkHermitianInputs
 from dace.ordered import OrderedSet
 from dace.sdfg.state import ControlFlowRegion
 from dace.sdfg.utils import specialize_scalars, specialize_symbols
@@ -48,7 +49,6 @@ from dace.transformation.passes.canonicalize.fuse_scopes import FuseScopes
 from dace.transformation.passes.canonicalize.guards import NormalizeGuards
 from dace.transformation.passes.canonicalize.hoist_symbol_assignments import HoistSymbolAssignments
 from dace.transformation.passes.canonicalize.idiom_recognition.carried import LiftReductions
-from dace.transformation.passes.canonicalize.idiom_recognition.conjugate_symmetric_fft import ConjugateSymmetricFFT
 from dace.transformation.passes.canonicalize.idiom_recognition.lift_break_to_find_first import LiftBreakToFindFirst
 from dace.transformation.passes.canonicalize.idiom_recognition.lift_contractions import LiftContractions
 from dace.transformation.passes.canonicalize.idiom_recognition.lift_counter_scan import LiftCounterScan
@@ -544,7 +544,7 @@ def ingest(target: str) -> Stages:
             ),
         ),
     ]
-    s += [(INGEST, StructuralCleanup()), (INGEST, ConjugateSymmetricFFT())]
+    s += [(INGEST, StructuralCleanup()), (INGEST, MarkHermitianInputs())]
     # While each pair sum is still its source nest: one read through a symmetric table folds onto j >= i
     return s + [(INGEST, LiftSymmetrize(pairs=True))]
 

@@ -359,8 +359,11 @@ def symmetric_fft_sdfg(
 
     :param transform: The complex transform the node asks for.
     """
+    from dace.libraries.fft import hermitian  # Local: hermitian imports these nodes, a module level import cycles
     from dace.libraries.fft.algorithms.dft import in_floating_point, is_unit, real_of  # avoid loop
 
+    # The flags may predate the lowering (canonicalize marks at ingest); otherwise read HERMITIAN here.
+    hermitian.ensure_hermitian_marks(parent_sdfg)
     src, out, axes, inverse = transform.src, transform.out, transform.axes, transform.inverse
     applies = node.input_hermitian if inverse else node.input_real
     if not applies or node.half_spectrum or src.dtype not in COMPLEX_TYPES or out.dtype != src.dtype:
