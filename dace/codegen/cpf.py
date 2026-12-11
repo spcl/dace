@@ -64,6 +64,7 @@ from dace.libraries.blas.nodes.gemm import Gemm
 from dace.libraries.fft.environments import fftw3
 from dace.libraries.linalg.environments import hptt, tblis
 from dace.libraries.standard import block_reduce
+from dace.libraries.standard.nodes import external_call
 from dace.libraries.standard.nodes.reduce import Reduce
 from dace.libraries.tileops.dispatch import FUNCTION_ISAS, ISA, isa_implementation, widest_function_isa
 from dace.libraries.tileops.nodes.tile_op import TileOp
@@ -2701,6 +2702,14 @@ def render_unit(
         raise ValueError("llm_friendly respells a host unit; a device dialect's two units are not supported")
     # Before ``prepare`` expands the lifted Reduce and Scan nodes the analysis starts from
     float_flows = [str(flow) for flow in FloatToDiscreteFlow().apply_pass(sdfg, {})]
+    # Before ``prepare`` expands an ExternalCall into its nest: what it calls is only visible on the node
+    effectful_calls = list(
+        dict.fromkeys(
+            call.name if not call.symbol or call.symbol == call.name else f"{call.name} ({call.symbol})"
+            for call in external_call.external_calls(sdfg)
+            if call.has_side_effects(sdfg)
+        )
+    )
     prepared = copy.deepcopy(sdfg)
     if signature is not None and signature.workspace is not None and signature.workspace_size is not None:
         add_workspace(prepared, signature.workspace, signature.workspace_size)
@@ -2833,6 +2842,7 @@ def render_unit(
             ),
             (RENDERED_BY,),
             float_flows,
+            effectful_calls,
         )
     # The device unit repeats the frame's state struct, whose vendor handles and plans need their declarations.
     device_environments = (set(device.environments) | set(frame.environments)) if device is not None else set()

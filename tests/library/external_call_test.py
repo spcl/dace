@@ -460,6 +460,26 @@ def test_cpf_declares_the_external_kernel_and_hands_its_archive_to_the_caller(tm
     assert np.array_equal(b, a * 3.0)
 
 
+# Reproducer (never remove): an ExternalCall with side effects rendered with no trace of them in the summary an
+# agent or user reads (camera-ready item 4, cpf-workspace notes/TODO.md sec. 3)
+def test_cpf_summary_lists_external_calls_with_side_effects():
+    sdfg, (call,) = outlined(scale, "extcall_summary_declared")
+    call.lib_path, call.implementation, call.side_effects = "/opt/libkernel.a", "ExternCall", True
+    code = cpf.render(sdfg, language="c", check_compiles=False).code
+    header = "// External calls with side effects (declared, or in the nest they call; their order is kept): "
+    assert f"{header}{call.name}" in code
+
+    plain, (plain_call,) = outlined(scale, "extcall_summary_plain")
+    plain_call.lib_path, plain_call.implementation = "/opt/libkernel.a", "ExternCall"
+    assert "External calls with side effects" not in cpf.render(plain, language="c", check_compiles=False).code
+
+    nested, (nested_call,) = outlined(scale, "extcall_summary_nest")
+    body_state = next(iter(nested_call.standalone_sdfg.states()))
+    body_state.add_tasklet("log", {}, {}, "pass", side_effects=True)
+    nested_code = cpf.render(nested, language="c", check_compiles=False).code
+    assert f"their order is kept): {nested_call.name}" in nested_code
+
+
 def test_the_thread_count_stays_out_of_the_abi_and_the_region_defines_it():
     sdfg = dace.SDFG("extcall_num_threads")
     sdfg.add_array("a", [N], dace.float64)

@@ -518,8 +518,9 @@ def _wire_owner_scratch(
 ) -> None:
     """Give the conflict check a DaCe-owned tag array sized by the scatter target's domain.
 
-    Without it the libnode sweeps ``idx`` for its maximum and ``new``s a buffer from that on every
-    call -- an allocation DaCe cannot see, inside the timed body. As a transient it is allocated
+    Without it the libnode sweeps ``idx`` for its maximum on every call and sizes a buffer from
+    that, kept per thread by the runtime and grown only when the maximum grows, inside the timed
+    body. As a transient it is allocated
     once in ``__dace_init`` (``Persistent``), which is legal exactly when the size's symbols are
     SDFG parameters, the same eligibility rule
     :func:`~dace.transformation.auto.auto_optimize.make_transients_persistent` uses; the size is

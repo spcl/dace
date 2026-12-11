@@ -93,8 +93,9 @@ inline long long detect_collision(const T* idx, long long n, TagT* owner, long l
   return c;
 }
 
-// detect_collision sizing its own tag buffer from max(idx); costs one extra pass plus an
-// allocation, so prefer the overload above when the scattered array's domain is known.
+// detect_collision sizing its own tag buffer from max(idx); costs one extra pass, and the buffer is
+// kept per thread, grown only with max(idx), so a repeat call pays no allocation. Prefer the overload
+// above when the scattered array's domain is known.
 template <typename T>
 inline long long detect_collision(const T* idx, long long n, bool parallel = true) {
 #ifdef _OPENMP
@@ -108,8 +109,9 @@ inline long long detect_collision(const T* idx, long long n, bool parallel = tru
     const long long v = static_cast<long long>(idx[i]);
     mx = v > mx ? v : mx;
   }
-  std::unique_ptr<long long[]> owner(new long long[static_cast<size_t>(mx) + 1]);
-  return detect_collision(idx, n, owner.get(), mx + 1, parallel);
+  static thread_local std::vector<long long> owner;
+  if (static_cast<long long>(owner.size()) < mx + 1) owner.resize(static_cast<size_t>(mx) + 1);
+  return detect_collision(idx, n, owner.data(), mx + 1, parallel);
 }
 
 /**

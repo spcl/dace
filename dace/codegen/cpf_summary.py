@@ -730,10 +730,13 @@ def unwrapped(text: str) -> str:
     return text
 
 
-def with_summary(code: str, anchors: tuple[str, ...], float_flows: Sequence[str] = ()) -> str:
+def with_summary(
+    code: str, anchors: tuple[str, ...], float_flows: Sequence[str] = (), external_calls: Sequence[str] = ()
+) -> str:
     """``code`` with the summary of its loops inserted after the first line of ``anchors`` it holds; unchanged when
     ``code`` has none of those lines. ``float_flows`` names each reassociated float result that reaches a discrete
-    value (``FloatToDiscreteFlow``), which the caller asserts is stable."""
+    value (``FloatToDiscreteFlow``), which the caller asserts is stable. ``external_calls`` names each external
+    call with side effects, declared or holding a side-effecting node in the nest it calls."""
     after = next((line for line in anchors if line in code), None)
     if after is None:
         return code
@@ -748,5 +751,10 @@ def with_summary(code: str, anchors: tuple[str, ...], float_flows: Sequence[str]
         header.append(
             "// Reassociated float results reaching an integer, a boolean or a branch (the caller asserts the outcome "
             f"does not depend on the summation order): {'; '.join(float_flows)}"
+        )
+    if external_calls:
+        header.append(
+            "// External calls with side effects (declared, or in the nest they call; their order is kept): "
+            f"{'; '.join(external_calls)}"
         )
     return head + after + "\n" + "\n".join([*header, *summary_lines(loops_of(code))]) + tail

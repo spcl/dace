@@ -16,7 +16,8 @@ The tag array the check indexes by index-*value* is an optional ``_owner_out`` c
 :func:`~dace.transformation.passes.scatter_conflict_guard.insert_scatter_guard`) and owns as a
 regular SDFG transient, so DaCe allocates it -- persistently, outside the timed program body.
 Left unconnected, the node falls back to sizing a heap buffer from a runtime ``max(idx)``
-sweep, which costs one extra full pass over ``idx`` plus an allocation per call.
+sweep, which costs one extra full pass over ``idx`` per call; the buffer itself is kept per
+thread by the runtime and grown only when ``max(idx)`` grows.
 
 Implementations (the ``_owner_out`` tag array is host memory in every backend; the CUDA
 expansion therefore uses a device scratch buffer of its own and reads ``_owner_out`` only for
@@ -132,7 +133,8 @@ def tagcount_call(n: str, src: str, omp: bool, owner: tuple[str, str] | None, ro
 
     ``owner`` is ``(connector, capacity)`` for the caller-provided tag array, which must span the
     scattered array's domain. Without one the runtime sizes its own buffer from ``max(idx)``, which
-    costs an extra reduction pass plus an allocation. ``omp`` toggles the parallel form.
+    costs an extra reduction pass per call (the buffer is kept per thread, grown only with
+    ``max(idx)``). ``omp`` toggles the parallel form.
     """
     par = "true" if omp else "false"
     if rows != "1":

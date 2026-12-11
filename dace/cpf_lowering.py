@@ -995,9 +995,10 @@ INLINE_DEFINITIONS: dict[str, str] = {
     "    }\n"
     "    return c;\n"
     "}\n"
-    "// The same check sizing its own tag buffer from max(idx). A failed allocation reports a\n"
-    "// collision, which is the answer that is never unsafe: the guard then takes its sequential\n"
-    "// path instead of parallelizing a scatter nothing proved conflict-free.\n"
+    "// The same check sizing its own tag buffer from max(idx), kept per thread and grown only when\n"
+    "// max(idx) grows, so a check inside a loop allocates nothing after its first call. A failed\n"
+    "// growth reports a collision, which is the answer that is never unsafe: the guard then takes\n"
+    "// its sequential path instead of parallelizing a scatter nothing proved conflict-free.\n"
     "template <typename T>\n"
     "static inline int64_t detect_collision(const T *idx, int64_t n, bool parallel) {\n"
     "#ifdef _OPENMP\n"
@@ -1011,11 +1012,15 @@ INLINE_DEFINITIONS: dict[str, str] = {
     "        const int64_t v = idx[i];\n"
     "        mx = v > mx ? v : mx;\n"
     "    }\n"
-    "    int64_t *owner = static_cast<int64_t *>(malloc(sizeof(int64_t) * (mx + 1)));\n"
-    "    if (owner == nullptr) return 1;\n"
-    "    const int64_t c = detect_collision(idx, n, owner, mx + 1, parallel);\n"
-    "    free(owner);\n"
-    "    return c;\n"
+    "    static thread_local int64_t *owner = nullptr;\n"
+    "    static thread_local int64_t owner_size = 0;\n"
+    "    if (owner_size < mx + 1) {\n"
+    "        int64_t *grown = static_cast<int64_t *>(realloc(owner, sizeof(int64_t) * (mx + 1)));\n"
+    "        if (grown == nullptr) return 1;\n"
+    "        owner = grown;\n"
+    "        owner_size = mx + 1;\n"
+    "    }\n"
+    "    return detect_collision(idx, n, owner, mx + 1, parallel);\n"
     "}\n"
     "// The check within each of `rows` consecutive rows: threads take blocks of rows, each with a marker of\n"
     "// `capacity` slots filled with -1 once and stamped with the row, so no reset between rows. Thread 0\n"
@@ -3988,9 +3993,10 @@ def c_detect_collision_rows_definition(name: str, index: str, tag: str) -> str:
 
 
 def c_detect_collision_sized_definition(name: str, index: str, tagged: str) -> str:
-    """The duplicate check sizing its own ``int64_t`` tag buffer from ``max(idx)``.
+    """The duplicate check sizing its own ``int64_t`` tag buffer from ``max(idx)``, kept per thread and grown
+    only when ``max(idx)`` grows, so a check inside a loop allocates nothing after its first call.
 
-    A failed allocation reports a collision, the answer that is never unsafe: the guard then takes its
+    A failed growth reports a collision, the answer that is never unsafe: the guard then takes its
     sequential path (as does a scatter that cannot run in parallel, :data:`COLLISION_SERIAL_EXIT`).
 
     :param name: the instantiation's name.
@@ -4010,11 +4016,15 @@ def c_detect_collision_sized_definition(name: str, index: str, tagged: str) -> s
             "        const long long v = (long long)idx[i];",
             "        mx = v > mx ? v : mx;",
             "    }",
-            "    int64_t *owner = (int64_t *)malloc((size_t)(mx + 1) * sizeof(int64_t));",
-            "    if (owner == NULL) return 1;",
-            "    const long long c = %s(idx, n, owner, mx + 1, parallel);" % tagged,
-            "    free(owner);",
-            "    return c;",
+            "    static _Thread_local int64_t *owner = NULL;",
+            "    static _Thread_local long long owner_size = 0;",
+            "    if (owner_size < mx + 1) {",
+            "        int64_t *grown = (int64_t *)realloc(owner, (size_t)(mx + 1) * sizeof(int64_t));",
+            "        if (grown == NULL) return 1;",
+            "        owner = grown;",
+            "        owner_size = mx + 1;",
+            "    }",
+            "    return %s(idx, n, owner, mx + 1, parallel);" % tagged,
             "}",
         )
     )
