@@ -1,13 +1,16 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
 """HIP as a dialect of the CUDA libraries.
 
-The GPU library expansions are written against cuBLAS, cuSOLVER, cuTENSOR and cuFFT. hipBLAS, hipSOLVER, hipTensor
-and hipFFT mirror those name for name, so a HIP expansion is the CUDA expansion with its code renamed through the
-tables below, applied in order.
+The GPU library expansions are written against the CUDA libraries, which their HIP counterparts mirror name for name,
+so a HIP expansion is the CUDA expansion with its code renamed through a table such as ``FFT``, applied in order.
 """
 
+import ctypes.util
 import functools
+import os
+import pathlib
 import re
+import shutil
 
 from dace import nodes
 from dace.transformation.transformation import ExpandTransformation

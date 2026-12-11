@@ -1309,8 +1309,14 @@ class OR(sympy.Function):
         :param y: Second operand.
         :return: Return value (literal or symbolic).
         """
-        if x.is_Boolean and y.is_Boolean:
-            return x or y
+        # Only a literal operand folds: Python's ``or`` on symbolic booleans returns ``x`` (``(not p) or (not q)`` was
+        # ``not p``). A literal one short-circuits: ``True or p`` is True, ``False or p`` is ``p``.
+        if x is sympy.true or y is sympy.true:
+            return sympy.true
+        if x is sympy.false:
+            return y
+        if y is sympy.false:
+            return x
 
     def _eval_is_boolean(self):
         return True
@@ -1326,8 +1332,14 @@ class AND(sympy.Function):
         :param y: Second operand.
         :return: Return value (literal or symbolic).
         """
-        if x.is_Boolean and y.is_Boolean:
-            return x and y
+        # Only a literal operand folds: Python's ``and`` on symbolic booleans returns ``y`` (``(not p) and (not q)``
+        # was ``not q``). A literal one short-circuits: ``False and p`` is False, ``True and p`` is ``p``.
+        if x is sympy.false or y is sympy.false:
+            return sympy.false
+        if x is sympy.true:
+            return y
+        if y is sympy.true:
+            return x
 
     def _eval_is_boolean(self):
         return True
@@ -1344,7 +1356,8 @@ class IfExpr(sympy.Function):
         :param z: If false return this.
         :return: Return value (literal or symbolic).
         """
-        if x.is_Boolean:
+        # Only a literal predicate picks an arm: a symbolic one is truthy, so ``(a if not p else b)`` was ``a``
+        if isinstance(x, sympy.logic.boolalg.BooleanAtom):
             return y if x else z
 
     def _eval_is_real(self):
