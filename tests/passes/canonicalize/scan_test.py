@@ -97,7 +97,7 @@ def guarded_counter(a: dace.float64[N], m: dace.float64[N], start: dace.float64[
 
 
 def test_classify_scan_counter():
-    """LiftCounterScan: a guarded ``s = s + a[i]`` bump the body reads is a counter, not an affine scan."""
+    """LiftScans (COUNTER row): a guarded ``s = s + a[i]`` bump the body reads is a counter, not an affine scan."""
     sdfg = guarded_counter.to_sdfg(simplify=True)
     (loop,) = loops_of(sdfg)
     assert classify_scan(by_container(loop)["s"]) is ScanRow.COUNTER
@@ -209,7 +209,7 @@ def test_lift_scans_default_params():
 
 
 def test_lift_scans_decides_only():
-    """No call site yet: applying decides (walks every loop) and rewrites nothing."""
+    """No COUNTER row in these programs: applying decides (walks every loop) and rewrites nothing."""
     for program in (prefix_sum, automaton):
         sdfg = program.to_sdfg(simplify=True)
         assert LiftScans().apply_pass(sdfg, {}) is None

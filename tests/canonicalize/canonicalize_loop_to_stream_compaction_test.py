@@ -24,7 +24,7 @@ from dace.sdfg import nodes as nd
 from dace.sdfg.state import ConditionalBlock, ControlFlowRegion, LoopRegion
 from dace.symbolic import permutation
 from dace.transformation.passes.analysis import scopes
-from dace.transformation.passes.canonicalize.idiom_recognition.lift_counter_scan import INCREMENT_PREFIX
+from dace.transformation.passes.canonicalize.idiom_recognition.lift_scans import INCREMENT_PREFIX
 from dace.transformation.passes.canonicalize.idiom_recognition.loop_to_stream_compaction import (
     IDX_PREFIX,
     MASK_PREFIX,
