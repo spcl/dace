@@ -1984,6 +1984,9 @@ MODULO_FUNCTIONS = {
     "FtnModulo": PyMod,
     "PyFloor": int_floor,
     "Mod": sympy.Mod,
+    # The helper names the printers emit, so a printed expression reads back with its rounding
+    "py_mod": PyMod,
+    "c_mod": CMod,
 }
 
 
