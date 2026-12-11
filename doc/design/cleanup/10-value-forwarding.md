@@ -91,5 +91,21 @@ After 10-S5, merge neighbouring ForwardValues calls so at most two remain (clean
 
 ## Done when
 
-Members deleted, one `ForwardValues` with at most two call sites, the member tests pass through `canonicalize`, the
-full sweep shows the same transients removed per kernel (count transients after canonicalize), equal outputs.
+Members deleted, `ForwardValues` sites retained at nine (owner ruling 2026-12-11, below), the member tests pass
+through `canonicalize`, the full sweep shows the same transients removed per kernel (count transients after
+canonicalize), equal outputs.
+
+Closure evidence for the nine sites (the "at most two" criterion above is refused with evidence):
+
+- Three non-interchangeable parameter groups (`ForwardValues` semantics in `value_forwarding.py`): 7× default
+  (`scopes=False, fill_only=False`), 1× `fill_only=True` at recompose (`pipeline.py:993`, Fill row only), 1×
+  `scopes=True` at finish (`pipeline.py:1029`, also folds map-broadcast `EntryNode` consumers). Fewer than three
+  sites is impossible without unifying these parameters in `value_forwarding.py`.
+- No same-parameter pair is execution-adjacent: the `StructuralCleanup` pair is separated by `FuseStates` and
+  `ArrayElimination` (head before fusion, tail after it), the statement-round pair by
+  `InductionVariableSubstitution` (first site stays before it and before `AccumulatorCopyChainToWCR`, 10-S3), and
+  `pipeline.py:670` must precede `MapToForLoop` lowering. See the pipeline comments and commits `64920484f9`
+  (original switch refusal), `336f01c0be` (10-S3), `aa972ad7b4` (finish ordering vs. `OneElementCopiesToTasklets`)
+  and `54d80909cf` (cleanup-head site rationale).
+- Reaching fewer sites would require parameter unification in `value_forwarding.py` (out of scope here) plus
+  phase reordering of the sites above.
