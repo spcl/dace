@@ -3967,13 +3967,37 @@ class SymbolResolver:
     def data_facts_at(self, block: "ControlFlowBlock", name: str) -> tuple[symbolic.Premise, ...]:
         """The facts assumed of container ``name`` on entry to ``block``: those declared on entry to its SDFG, while
         no block that runs before ``block`` writes ``name`` (an ``INFERRED`` sign premise holds at every point, so it
-        survives the write), and, for a connector a nested SDFG reads from a caller's container, that container's
-        facts at the nesting state, in the nested SDFG's names (a per-entry premise through any read, any other
-        premise only through a whole one)."""
+        survives the write), the ``CHECKED`` premises the enclosing loop scopes record (a run-time test established
+        them for one arm only, so they hold inside that arm even where entry facts do not), and, for a connector a
+        nested SDFG reads from a caller's container, that container's facts at the nesting state, in the nested
+        SDFG's names (a per-entry premise through any read, any other premise only through a whole one)."""
         key = (block, name)
         found = self._data_facts.get(key)
         if found is None:
             found = self._data_facts[key] = self.derive_data_facts(block, name)
+        return found
+
+    def scoped_data_facts(self, block: "ControlFlowBlock", name: str) -> list[symbolic.Premise]:
+        """The data premises the loop scopes enclosing ``block`` record (``CHECKED`` claims a run-time test
+        established for one arm only), innermost first."""
+        sdfg = block.sdfg
+        repo = sdfg.symbol_repo
+        if not repo.scopes:
+            return []
+        found: list[symbolic.Premise] = []
+        current: ControlFlowBlock | None = block
+        while current is not None:
+            # Only regions appear in a block-to-parent chain (EntryNode/Edge owners never do).
+            if isinstance(current, (LoopRegion, ControlFlowRegion)):
+                scope = repo.scopes.get(current)
+                if scope is not None:
+                    for fact in scope.data.get(name, ()):
+                        if fact not in found:
+                            found.append(fact)
+            parent = current.parent_graph
+            if parent is None or parent is sdfg:
+                break
+            current = parent
         return found
 
     def derive_data_facts(self, block: "ControlFlowBlock", name: str) -> tuple[symbolic.Premise, ...]:
@@ -3984,6 +4008,7 @@ class SymbolResolver:
         from dace.transformation.passes.analysis.infer_premises import ELEMENTWISE_KINDS, SIGN_KINDS
 
         sdfg = block.sdfg
+        scoped = self.scoped_data_facts(block, name)
         inferred = tuple(
             fact
             for fact in sdfg.data_assumptions(name)
@@ -3993,6 +4018,8 @@ class SymbolResolver:
             found = list(inferred)
         else:
             found = list(sdfg.data_assumptions(name))
+        for fact in scoped:
+            self.keep_stronger(found, fact)
         node, state = sdfg.parent_nsdfg_node, sdfg.parent
         if node is None or not isinstance(state, SDFGState):
             return tuple(found)
@@ -4035,9 +4062,19 @@ class SymbolResolver:
                 if segments is None:
                     continue
             translated = dataclasses.replace(fact.replaced(inverse), segments=segments)
-            if translated not in found:
-                found.append(translated)
+            self.keep_stronger(found, translated)
         return tuple(found)
+
+    @staticmethod
+    def keep_stronger(found: list[symbolic.Premise], fact: symbolic.Premise) -> None:
+        """Adds ``fact`` to ``found``, keeping the stronger source when the same claim is already there (DECLARED over
+        INFERRED over CHECKED, by ``PremiseSource`` order)."""
+        for index, known in enumerate(found):
+            if known == fact:
+                if fact.source.value < known.source.value:
+                    found[index] = fact
+                return
+        found.append(fact)
 
     def forget(self, sdfg: "SDFG") -> None:
         """Drops what was resolved for the states of an SDFG, after its symbols or data descriptors changed.

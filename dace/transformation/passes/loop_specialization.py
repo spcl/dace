@@ -15,6 +15,7 @@ control-flow surgery, the callback owns what "parallel" means.
 
 import ast
 import copy
+import dataclasses
 from collections.abc import Callable, Sequence
 
 import sympy
@@ -273,6 +274,7 @@ def specialize_loop_under_condition(
     assume: bool = False,
     pin: bool = True,
     labels: tuple[str, str] | None = None,
+    premise: tuple[str, symbolic.Premise] | None = None,
 ) -> ConditionalBlock | None:
     """Replace ``loop`` with ``if (condition) { parallel } else { original loop }``.
 
@@ -290,6 +292,9 @@ def specialize_loop_under_condition(
     :param pin: Pin the fallback sequential. A caller whose fallback the facts there (the failed ``condition``) keep
         it from specializing again, and which another pass may still parallelize, passes ``False``.
     :param labels: The class lines of the parallel and the fallback arm (see :func:`label_arms`).
+    :param premise: The claim ``(container, fact)`` the check tests, recorded on the fast arm with
+        ``source=CHECKED`` so ``data_facts_at`` returns it inside that arm only; nested versioning on the same claim
+        then sees it and does not test it again.
     :returns: The inserted :class:`ConditionalBlock`, or ``None`` in ``assume`` mode.
     """
     if owner_sdfg is None:
@@ -297,6 +302,10 @@ def specialize_loop_under_condition(
     # assume mode: the condition is taken as always-true, so there is no fallback to build --
     # parallelize the original loop in its own parent graph and return (no ConditionalBlock).
     if assume:
+        if premise is not None:
+            table, fact = premise
+            checked = dataclasses.replace(fact, source=symbolic.PremiseSource.CHECKED)
+            loop.sdfg.symbol_repo.add_data_fact(table, checked, at=loop)
         parallelize(loop, loop.parent_graph, owner_sdfg)
         return None
     if not isinstance(condition, CodeBlock):
@@ -328,6 +337,10 @@ def specialize_loop_under_condition(
     # LoopToMap cannot privatize, so the fallback gets its own copies (only one branch ever runs)
     from dace.transformation.passes.parallelization.contracts.guarded_scatter import privatize_clone_local_transients
 
+    if premise is not None:
+        table, fact = premise
+        checked = dataclasses.replace(fact, source=symbolic.PremiseSource.CHECKED)
+        par_region.sdfg.symbol_repo.add_data_fact(table, checked, at=par_region)
     privatize_clone_local_transients(owner_sdfg, par_loop, seq_loop)
     give_clone_its_own_iterators(owner_sdfg, conditional, seq_loop)
     parallelize(par_loop, par_region, owner_sdfg)

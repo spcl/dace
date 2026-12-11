@@ -13,7 +13,7 @@ from ordered_set import OrderedSet
 from dace import dtypes, symbolic
 from dace.dtypes import validate_name
 from dace.sdfg import nodes
-from dace.sdfg.state import AbstractControlFlowRegion, LoopRegion, SDFGState
+from dace.sdfg.state import AbstractControlFlowRegion, ControlFlowRegion, LoopRegion, SDFGState
 from dace.sdfg.validation import InvalidSDFGError
 from dace.symbolic_facts import (
     Facts,
@@ -32,9 +32,9 @@ from dace.symbolic_facts import (
 if TYPE_CHECKING:
     from dace.sdfg.sdfg import SDFG, InterstateEdge
 
-#: What opens a scope: a loop (its iterator), a map or consume entry (its parameters and dynamic inputs), or an
-#: interstate edge (its assignments).
-ScopeOwner = Union[LoopRegion, nodes.EntryNode, "InterstateEdge"]
+#: What opens a scope: a loop (its iterator), a control-flow region holding a checked premise for one arm
+#: only, a map or consume entry (its parameters and dynamic inputs), or an interstate edge (its assignments).
+ScopeOwner = Union[LoopRegion, ControlFlowRegion, nodes.EntryNode, "InterstateEdge"]
 
 UNSIGNED_TYPES = (dtypes.uint8, dtypes.uint16, dtypes.uint32, dtypes.uint64)
 
@@ -46,12 +46,14 @@ class SymbolInfo(NamedTuple):
 
 @dataclass(slots=True)
 class Scope:
-    """The dtypes and sign predicates declared for names a scope opens, and the relations assumed in it. Which scopes
-    enclose which comes from the graph (``SymbolResolver.facts_at``), not from the repository."""
+    """The dtypes and sign predicates declared for names a scope opens, the relations assumed in it, and the data
+    premises holding inside it (``CHECKED`` claims a run-time test established for one arm only). Which scopes
+    enclose which comes from the graph (``SymbolResolver.facts_at``, ``data_facts_at``), not from the repository."""
 
     types: dict[str, dtypes.typeclass] = field(default_factory=dict)
     predicates: dict[str, frozenset[Predicate]] = field(default_factory=dict)
     relations: OrderedSet[Relation] = field(default_factory=lambda: OrderedSet[Relation]([]))
+    data: dict[str, OrderedSet[Premise]] = field(default_factory=dict)
 
 
 class OwnerKind(enum.Enum):
@@ -101,6 +103,8 @@ def bound_names(owner: ScopeOwner) -> set[str]:
         params = [owner.consume.pe_index]
     elif isinstance(owner, nodes.EntryNode):
         raise TypeError(f"Unknown scope entry {owner}")
+    elif isinstance(owner, ControlFlowRegion):
+        return set()
     else:
         return set(owner.assignments)
     return {*params, *(connector for connector in owner.in_connectors if not connector.startswith("IN_"))}
@@ -203,6 +207,10 @@ def scope_to_json(scope: Scope) -> dict[str, Any]:
         }
     if scope.relations:
         result["relations"] = [relation_to_json(relation) for relation in scope.relations]
+    if scope.data:
+        result["data"] = {
+            name: [data_fact_to_json(fact) for fact in facts] for name, facts in sorted(scope.data.items()) if facts
+        }
     return result
 
 
@@ -214,6 +222,7 @@ def scope_from_json(obj: dict[str, Any], context: dict[str, Any] | None) -> Scop
             for name, named in obj.get("predicates", {}).items()
         },
         OrderedSet(relation_from_json(relation) for relation in obj.get("relations", [])),
+        {name: OrderedSet(data_fact_from_json(fact) for fact in facts) for name, facts in obj.get("data", {}).items()},
     )
 
 
@@ -287,9 +296,16 @@ class SymbolRepo:
     shape_declared: OrderedSet[str] = field(default_factory=lambda: OrderedSet[str]([]))
     data: dict[str, OrderedSet[Premise]] = field(default_factory=dict)
 
-    def add_data_fact(self, name: str, fact: Premise) -> None:
-        """Assumes ``fact`` of the contents of container ``name`` on entry; adding a known fact again does nothing."""
-        self.data.setdefault(name, OrderedSet([])).add(fact)
+    def add_data_fact(self, name: str, fact: Premise, at: ScopeOwner | None = None) -> None:
+        """Assumes ``fact`` of the contents of container ``name`` on entry (``at`` is None), or inside the scope
+        ``at`` opens (a ``CHECKED`` premise a run-time test established for one arm only); adding a known fact again
+        does nothing."""
+        if at is None:
+            self.data.setdefault(name, OrderedSet([])).add(fact)
+            return
+        if not isinstance(at, (LoopRegion, ControlFlowRegion, nodes.EntryNode)):
+            raise NotImplementedError("Data facts are recorded on entry or in a region scope only")
+        self.scope(at).data.setdefault(name, OrderedSet([])).add(fact)
 
     def set_data_facts(self, name: str, facts: Iterable[Premise]) -> None:
         """Replaces the facts assumed of container ``name`` on entry."""
@@ -300,11 +316,16 @@ class SymbolRepo:
         return tuple(self.data.get(name, ()))
 
     def remove_data(self, name: str) -> None:
-        """Drops the facts of container ``name`` and those naming it as segments."""
+        """Drops the facts of container ``name`` and those naming it as segments, on entry and in every scope."""
         self.data.pop(name, None)
         for facts in self.data.values():
             for fact in [f for f in facts if f.segments == name]:
                 facts.discard(fact)
+        for scope in self.scopes.values():
+            scope.data.pop(name, None)
+            for facts in scope.data.values():
+                for fact in [f for f in facts if f.segments == name]:
+                    facts.discard(fact)
 
     def scope(self, at: ScopeOwner | None) -> Scope:
         """The declarations of ``at`` (``None``: the parameters), created empty on first use."""
@@ -449,6 +470,10 @@ class SymbolRepo:
             for name, facts in self.data.items()
         }
         for owner, scope in [(None, self.params), *self.scopes.items()]:
+            scope.data = {
+                renames.get(name, name): OrderedSet(fact.replaced(replacements, renames) for fact in facts)
+                for name, facts in scope.data.items()
+            }
             scope.relations = OrderedSet(relation.replaced(replacements) for relation in scope.relations)
             # All names leave before any arrives, so that a swap (``a -> b``, ``b -> a``) keeps both declarations
             leaving = {
@@ -480,6 +505,33 @@ class SymbolRepo:
                     ]
                 )
 
+    def validate_data_fact(self, sdfg: "SDFG", name: str, desc: Any, fact: Premise) -> None:
+        """Raises ``InvalidSDFGError`` if ``fact`` cannot hold for container ``name`` with descriptor ``desc``."""
+        elementwise = (
+            PremiseKind.NONNEGATIVE,
+            PremiseKind.BOUNDED,
+            PremiseKind.POSITIVE,
+            PremiseKind.ROW_INJECTIVE,
+            PremiseKind.COLUMN_INJECTIVE,
+            PremiseKind.SYMMETRIC_ADJACENCY,
+            PremiseKind.HERMITIAN,
+            PremiseKind.ZERO_TAIL,
+        )
+        if fact.kind is PremiseKind.SYMMETRIC_LAST_TWO_AXES:
+            if len(desc.shape) < 2:
+                raise InvalidSDFGError(f'{fact.kind.name} of "{name}" needs rank two or more', sdfg, None)
+        elif fact.kind not in elementwise and len(desc.shape) != 1:
+            raise InvalidSDFGError(f'{fact.kind.name} of "{name}" needs a one-dimensional container', sdfg, None)
+        if not fact.names() <= self.params.types.keys():
+            raise InvalidSDFGError(
+                f'Data facts of "{name}" name undeclared symbols {sorted(fact.names() - self.params.types.keys())}',
+                sdfg,
+                None,
+            )
+        for other in fact.containers():
+            if other not in sdfg.arrays:
+                raise InvalidSDFGError(f'Data facts of "{name}" name no container "{other}"', sdfg, None)
+
     def validate(self, sdfg: "SDFG") -> None:
         """Raises ``InvalidSDFGError`` if a declaring owner is not in ``sdfg`` or does not bind the names it declares,
         or if the parameters' facts contradict. The facts at each point are checked where they are derived."""
@@ -497,38 +549,21 @@ class SymbolRepo:
             visible = self.params.types.keys() | (bound if owner is not None else set())
             if not named <= visible:
                 raise InvalidSDFGError(f"Symbol facts name undeclared symbols {sorted(named - visible)}", sdfg, None)
+            for name, facts in scope.data.items():
+                desc = sdfg.arrays.get(name)
+                if desc is None or desc.transient:
+                    raise InvalidSDFGError(
+                        f'Data facts name "{name}", which is not a container the SDFG takes', sdfg, None
+                    )
+                for fact in facts:
+                    self.validate_data_fact(sdfg, name, desc, fact)
         for name, facts in self.data.items():
             desc = sdfg.arrays.get(name)
             inferred = all(fact.source is PremiseSource.INFERRED for fact in facts)
             if desc is None or (desc.transient and not inferred):
                 raise InvalidSDFGError(f'Data facts name "{name}", which is not a container the SDFG takes', sdfg, None)
             for fact in facts:
-                elementwise = (
-                    PremiseKind.NONNEGATIVE,
-                    PremiseKind.BOUNDED,
-                    PremiseKind.POSITIVE,
-                    PremiseKind.ROW_INJECTIVE,
-                    PremiseKind.COLUMN_INJECTIVE,
-                    PremiseKind.SYMMETRIC_ADJACENCY,
-                    PremiseKind.HERMITIAN,
-                    PremiseKind.ZERO_TAIL,
-                )
-                if fact.kind is PremiseKind.SYMMETRIC_LAST_TWO_AXES:
-                    if len(desc.shape) < 2:
-                        raise InvalidSDFGError(f'{fact.kind.name} of "{name}" needs rank two or more', sdfg, None)
-                elif fact.kind not in elementwise and len(desc.shape) != 1:
-                    raise InvalidSDFGError(
-                        f'{fact.kind.name} of "{name}" needs a one-dimensional container', sdfg, None
-                    )
-                if not fact.names() <= self.params.types.keys():
-                    raise InvalidSDFGError(
-                        f'Data facts of "{name}" name undeclared symbols {sorted(fact.names() - self.params.types.keys())}',
-                        sdfg,
-                        None,
-                    )
-                for other in fact.containers():
-                    if other not in sdfg.arrays:
-                        raise InvalidSDFGError(f'Data facts of "{name}" name no container "{other}"', sdfg, None)
+                self.validate_data_fact(sdfg, name, desc, fact)
         if not set(self.small) <= self.params.types.keys():
             raise InvalidSDFGError(
                 f"SMALL symbols {sorted(set(self.small) - self.params.types.keys())} are not declared", sdfg, None
