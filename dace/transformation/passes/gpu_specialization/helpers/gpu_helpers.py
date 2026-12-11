@@ -177,8 +177,8 @@ class NodeKind(Enum):
     GPU = 1
     #: Runs on the host only
     CPU = 2
-    #: Holds both GPU and host work. :class:`SplitStateByGPUClass` splits such states into single-kind ones; for what
-    #: remains, the scheduler falls back to :class:`PerComponentGPUStreamScheduler`
+    #: Holds both GPU and host work. :class:`SplitStateByGPUClass` splits such states into single-kind ones; a root
+    #: block still ``MIXED`` after it waits inside itself, by the per-component rule on stream 0
     MIXED = 3
 
 

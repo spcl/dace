@@ -84,8 +84,8 @@ def lift(state: SDFGState, to_lift: OrderedSet, label: str) -> None:
 class SplitStateByGPUClass(ppl.Pass):
     """Lift CPU work out of mixed-class root states to before and after the GPU work, with up to two fissions.
 
-    :class:`AutoGPUStreamScheduler` synchronizes between states, never inside one. A state that mixes host and GPU
-    work would need a sync in its middle, so this pass moves the host work into its own state.
+    :class:`AutoGPUStreamScheduler` synchronizes between states. A state that mixes host and GPU work needs waits
+    inside it instead, so this pass moves the host work into its own state; a state it refuses waits inside.
     """
 
     def modifies(self) -> ppl.Modifies:
