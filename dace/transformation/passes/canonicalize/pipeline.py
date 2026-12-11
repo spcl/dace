@@ -1026,11 +1026,11 @@ def finish() -> Stages:
         (FINISH, RewriteModuloToPyMod()),
         # Fusion leaves plain copies through its intermediates
         (FINISH, EliminateTrivialTasklets()),
-        # A one-element copy inside a map lowers to a tasklet again, before the folds below
-        (FINISH, OneElementCopiesToTasklets()),
         (FINISH, ForwardValues(scopes=True)),
         # A staging copy sits in its readers' map scope, fed from the map entry, only once the terminal inlining has run
         (FINISH, PatternApplyOnceEverywhere([RedundantMapReadCopy()])),
+        # What forwarding leaves of a one-element copy is a tasklet again; lowering earlier blocks perfect-nest collapse
+        (FINISH, OneElementCopiesToTasklets()),
         # The terminal inlining and the folds above leave nests perfect that fusion saw imperfect (a selecting map
         # merged under its condition's prep)
         (FINISH, PatternApplyOnceEverywhere([MapCollapse()])),
