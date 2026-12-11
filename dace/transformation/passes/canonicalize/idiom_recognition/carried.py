@@ -136,7 +136,7 @@ class Row(enum.Enum):
     FIND_FIRST = "find_first"
 
 
-def classify(c: Carried, siblings: set[str] | None = None) -> Row | None:
+def classify(c: "Carried", siblings: set[str] | None = None) -> Row | None:
     """The reduction row of ``c``'s update shape, or ``None`` when it is no reduction.
 
     ``siblings`` are the other containers ``c``'s loop carries; passing them batches the sibling lookup once per
@@ -280,7 +280,7 @@ def is_singleton(subset: subsets.Range) -> bool:
     return bool(sizes) and all(size == 1 for size in sizes)
 
 
-def compares_carried(carried: Carried, names: set[str] | None = None) -> bool:
+def compares_carried(carried: "Carried", names: set[str] | None = None) -> bool:
     """Whether ``carried``'s guard orders a value against a container the loop carries (the argmax shape).
 
     Either half of the ``(best, index)`` pair qualifies: the value half compares against its own container,
@@ -303,7 +303,7 @@ def compares_carried(carried: Carried, names: set[str] | None = None) -> bool:
     return False
 
 
-def guard_condition(carried: Carried) -> sympy.Basic | None:
+def guard_condition(carried: "Carried") -> sympy.Basic | None:
     """``carried``'s guard with a symbol condition replaced by its definition on the loop's interstate edges."""
     guard = carried.guard
     if not isinstance(guard, sympy.Symbol):
@@ -332,13 +332,13 @@ def guard_is_opaque(guard: sympy.Basic | None) -> bool:
     return isinstance(guard, sympy.And) and any(guard_is_opaque(part) for part in guard.args)
 
 
-def sibling_containers(carried: Carried) -> set[str]:
+def sibling_containers(carried: "Carried") -> set[str]:
     """The containers ``carried``'s loop carries besides ``carried`` itself (the argmax index rides one)."""
     # Reads only; the 12-C rewrite batches this per loop instead of once per value.
     return {found.container for found in carried_values(carried.loop)} - {carried.container}
 
 
-def is_index_record(carried: Carried) -> bool:
+def is_index_record(carried: "Carried") -> bool:
     """Whether ``carried`` records the loop variable (the first or last index where a test holds)."""
     var = carried.loop.loop_variable
     if not var or not isinstance(carried.update, sympy.Basic):
@@ -396,7 +396,7 @@ class ScanRow(enum.Enum):
     FINITE_STATE = "finite_state"
 
 
-def classify_scan(c: Carried) -> ScanRow | None:
+def classify_scan(c: "Carried") -> ScanRow | None:
     """The scan row of ``c``'s update shape, or ``None`` when it is no scan.
 
     A fold is an affine scan when the body reads it, or when the loop variable moves its subset
@@ -437,7 +437,7 @@ def is_sum_fold(update: sympy.Basic) -> bool:
     return fold is not None and fold[0] is ScanOp.SUM
 
 
-def cursor_of(carried: Carried) -> str | None:
+def cursor_of(carried: "Carried") -> str | None:
     """The loop-carried symbol ``carried`` is scattered at, or ``None``.
 
     Compaction writes a fresh value under a guard at a subset naming a symbol the loop carries
@@ -459,7 +459,7 @@ def cursor_of(carried: Carried) -> str | None:
     return None
 
 
-def state_step_of(carried: Carried) -> str | None:
+def state_step_of(carried: "Carried") -> str | None:
     """The loop-defined symbol advancing ``carried``, or ``None``.
 
     Finite-state advances by a table read the loop materializes (the ``trans_index`` of
@@ -475,7 +475,7 @@ def state_step_of(carried: Carried) -> str | None:
     return None
 
 
-def defined_from_container(carried: Carried, name: str) -> bool:
+def defined_from_container(carried: "Carried", name: str) -> bool:
     """Whether ``name`` is assigned in ``carried``'s loop from the carried container.
 
     Assignments on the loop's interstate edges only; a step the body tasklets define is the
