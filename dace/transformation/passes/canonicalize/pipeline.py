@@ -109,7 +109,6 @@ from dace.transformation.passes.empty_loop_elimination import EmptyLoopEliminati
 from dace.transformation.passes.equalize_symbol_dtypes import EqualizeSymbolDtypes, equalize
 from dace.transformation.passes.fusion_inline import FuseStates, InlineControlFlowRegions
 from dace.transformation.passes.length_one_array_scalar_conversion import ConvertLengthOneArraysToScalars
-from dace.transformation.passes.lift_trivial_if import LiftTrivialIf
 from dace.transformation.passes.loop_invariant_code_motion import LoopInvariantCodeMotion
 from dace.transformation.passes.loop_to_reduce import (
     AccumulatorCopyChainToWCR,
@@ -825,11 +824,11 @@ def maximal_fusion(target: str, after: Callable[[], list[ppl.Pass]] | None = Non
             *(unit for stage_label, unit in _inline_single_state(RECOMPOSE)),
             PhaseFixpoint("fusion", inner_round, FUSION_INNER_ROUNDS),
             MergeGuards(),
-            # An if/else of two same-range maps becomes one selecting map, its guard trivial for the lift below (row 5)
+            # An if/else of two same-range maps becomes one selecting map, its guard trivial for the fold below (row 5)
             NormalizeGuards(),
             # A conditional whose neighbours fusion only now made maps moves into its maps for the next round
             DistributeIfIntoMaps(),
-            LiftTrivialIf(),
+            NormalizeGuards(),
             NormalizeMapBody(),
             *(after() if after is not None else []),
         ]

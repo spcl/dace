@@ -23,7 +23,6 @@ from dace.transformation.passes.canonicalize.guards import (
     NormalizeGuards,
     guard_facts,
 )
-from dace.transformation.passes.lift_trivial_if import LiftTrivialIf
 from dace.transformation.passes.move_if_into_loop import MoveIfIntoLoop
 
 N = dace.symbol("N")
@@ -278,7 +277,7 @@ def test_constant_guard_found_and_lifted() -> None:
     assert len(facts) == 1
     assert facts[0].reads == ()
     assert isinstance(facts[0].invariant_up_to, SDFG)
-    assert LiftTrivialIf().apply_pass(sdfg, {}) is not None
+    assert NormalizeGuards().apply_pass(sdfg, {}) is not None
 
 
 def test_dynamic_guard_found_but_kept() -> None:
@@ -287,7 +286,7 @@ def test_dynamic_guard_found_but_kept() -> None:
     facts = guard_facts(sdfg)
     assert len(facts) == 1
     assert "A" in facts[0].reads
-    assert LiftTrivialIf().apply_pass(sdfg, {}) is None
+    assert NormalizeGuards().apply_pass(sdfg, {}) is None
 
 
 def test_map_index_guard_stays_in_map() -> None:

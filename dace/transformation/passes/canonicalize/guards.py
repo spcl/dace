@@ -833,8 +833,8 @@ class NormalizeGuards(ppl.Pass):
         return []
 
     def fold_constant_guards(self, sdfg: SDFG) -> int:
-        """Row 1: fold guards that read nothing, proved constant by LiftTrivialIf. Unknown conditions stay opaque."""
-        if not any(len(fact.reads) == 0 for fact in guard_facts(sdfg)):
+        """Row 1: fold guards LiftTrivialIf proves constant (literals, contradictions, range decides)."""
+        if not guard_facts(sdfg):
             return 0
         return count_rewrites(LiftTrivialIf().apply_pass(sdfg, {}))
 

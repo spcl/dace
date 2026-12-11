@@ -9,6 +9,7 @@ import pytest
 import dace
 from dace import ControlFlowRegion, InterstateEdge
 from dace.sdfg.sdfg import CodeBlock, ConditionalBlock
+from dace.transformation.passes.canonicalize.guards import NormalizeGuards
 from dace.transformation.passes.lift_trivial_if import LiftTrivialIf
 from tests.sdfg.cfg_list_in_place_test import assert_tree_consistent
 
@@ -235,7 +236,7 @@ def test_single_condition(condition: str):
     """Trivially-true single-branch ``if`` is removed."""
     sdfg = _get_sdfg(condition)
     sdfg.validate()
-    LiftTrivialIf().apply_pass(sdfg, {})
+    NormalizeGuards().apply_pass(sdfg, {})
     sdfg.validate()
     assert len({n for n in sdfg.all_control_flow_blocks() if isinstance(n, ConditionalBlock)}) == 0
     assert_cfg_list_matches_reset(sdfg)
@@ -246,7 +247,7 @@ def test_single_condition_cant_eval(condition: str):
     """Free-symbol condition is left in place -- the pass can't prove it constant."""
     sdfg = _get_sdfg(condition)
     sdfg.validate()
-    LiftTrivialIf().apply_pass(sdfg, {})
+    NormalizeGuards().apply_pass(sdfg, {})
     sdfg.validate()
     assert len({n for n in sdfg.all_control_flow_blocks() if isinstance(n, ConditionalBlock)}) == 1
 
@@ -258,7 +259,7 @@ def test_nested_condition():
     ``test_single_condition``, so one distinct pair suffices (distinct, to catch inner/outer mixups)."""
     sdfg = _get_nested_sdfg("1 == 1", "2 > 1")
     sdfg.validate()
-    LiftTrivialIf().apply_pass(sdfg, {})
+    NormalizeGuards().apply_pass(sdfg, {})
     sdfg.validate()
     assert len({n for n in sdfg.all_control_flow_blocks() if isinstance(n, ConditionalBlock)}) == 0
 
@@ -267,6 +268,7 @@ def test_nested_condition_cant_eval():
     """Nested unresolvable conditions are both preserved."""
     sdfg = _get_nested_sdfg("a < 5", "c == 0")
     sdfg.validate()
+    # Stays on the member: the family fold keeps both too, but its merge row folds a nested-alone guard (S3 shape).
     LiftTrivialIf().apply_pass(sdfg, {})
     sdfg.validate()
     assert len({n for n in sdfg.all_control_flow_blocks() if isinstance(n, ConditionalBlock)}) == 2
@@ -278,7 +280,7 @@ def test_if_else_cond_is_trivially_true():
     Structural axis only -- the condition families are swept by ``test_single_condition``."""
     sdfg = _get_if_else_sdfg("1 == 1", False)
     sdfg.validate()
-    LiftTrivialIf().apply_pass(sdfg, {})
+    NormalizeGuards().apply_pass(sdfg, {})
     sdfg.validate()
     assert len({n for n in sdfg.all_control_flow_blocks() if isinstance(n, ConditionalBlock)}) == 0
 
@@ -288,7 +290,7 @@ def test_if_else_cond_is_trivially_false(condition: str):
     """``if/else`` with provably-false ``if`` keeps the ``else`` body."""
     sdfg = _get_if_else_sdfg(condition, True)
     sdfg.validate()
-    LiftTrivialIf().apply_pass(sdfg, {})
+    NormalizeGuards().apply_pass(sdfg, {})
     sdfg.validate()
     assert len({n for n in sdfg.all_control_flow_blocks() if isinstance(n, ConditionalBlock)}) == 0
 
@@ -297,7 +299,7 @@ def test_cfg_is_a_middle_node():
     """The conditional being mid-graph (with predecessor + successor) doesn't break the splice."""
     sdfg = _get_sdfg_with_many_states()
     sdfg.validate()
-    LiftTrivialIf().apply_pass(sdfg, {})
+    NormalizeGuards().apply_pass(sdfg, {})
     sdfg.validate()
     assert len({n for n in sdfg.all_control_flow_blocks() if isinstance(n, ConditionalBlock)}) == 0
 
@@ -310,7 +312,7 @@ def test_fortran_style_nested_comparison_true(condition: str):
     """The boolean-arithmetic fallback handles the Fortran-frontend ``(x == y) == k`` shape."""
     sdfg = _get_sdfg(condition)
     sdfg.validate()
-    LiftTrivialIf().apply_pass(sdfg, {})
+    NormalizeGuards().apply_pass(sdfg, {})
     sdfg.validate()
     assert len({n for n in sdfg.all_control_flow_blocks() if isinstance(n, ConditionalBlock)}) == 0
 
@@ -320,7 +322,7 @@ def test_dynamic_runtime_cond_not_trivial(condition: str):
     """Dynamic (runtime-dataflow) conditions must NOT be treated as trivially true/false."""
     sdfg = _get_sdfg(condition)
     sdfg.validate()
-    LiftTrivialIf().apply_pass(sdfg, {})
+    NormalizeGuards().apply_pass(sdfg, {})
     sdfg.validate()
     # The conditional must survive: it depends on data we don't know at
     # transform time.
@@ -394,11 +396,11 @@ def test_iteration_range_of_a_descending_loop_keeps_a_guard_inside_it():
     """``i`` runs 9, 8, ..., 0, so ``i == 5`` holds once and ``i == 10`` never."""
     descending = dict(init="i = 9", cond="i >= 0", update="i = i - 1")
     sdfg = _get_loop_with_conditional("i == 5", **descending)
-    LiftTrivialIf().apply_pass(sdfg, {})
+    NormalizeGuards().apply_pass(sdfg, {})
     assert _num_conditionals(sdfg) == 1
 
     sdfg = _get_loop_with_conditional("i == 10", **descending)
-    LiftTrivialIf().apply_pass(sdfg, {})
+    NormalizeGuards().apply_pass(sdfg, {})
     assert _num_conditionals(sdfg) == 0
 
 
@@ -408,7 +410,7 @@ def test_iteration_range_contradiction_single_branch_removed(cond: str):
     enclosing loop is dropped (its body never runs)."""
     sdfg = _get_loop_with_conditional(cond)
     sdfg.validate()
-    LiftTrivialIf().apply_pass(sdfg, {})
+    NormalizeGuards().apply_pass(sdfg, {})
     sdfg.validate()
     assert _num_conditionals(sdfg) == 0
 
@@ -419,7 +421,7 @@ def test_iteration_range_tautology_single_branch_lifted(cond: str):
     loop is lifted: the body always runs, so the redundant guard is discarded."""
     sdfg = _get_loop_with_conditional(cond)
     sdfg.validate()
-    LiftTrivialIf().apply_pass(sdfg, {})
+    NormalizeGuards().apply_pass(sdfg, {})
     sdfg.validate()
     assert _num_conditionals(sdfg) == 0
 
@@ -429,7 +431,7 @@ def test_iteration_range_contradiction_if_else_keeps_else(cond: str):
     """An ``if/else`` whose guard is a range contradiction keeps only the else body."""
     sdfg = _get_loop_with_conditional(cond, with_else=True)
     sdfg.validate()
-    LiftTrivialIf().apply_pass(sdfg, {})
+    NormalizeGuards().apply_pass(sdfg, {})
     sdfg.validate()
     assert _num_conditionals(sdfg) == 0
 
@@ -440,7 +442,7 @@ def test_iteration_range_runtime_guard_preserved(cond: str):
     genuine per-iteration branch and must be left in place."""
     sdfg = _get_loop_with_conditional(cond)
     sdfg.validate()
-    LiftTrivialIf().apply_pass(sdfg, {})
+    NormalizeGuards().apply_pass(sdfg, {})
     sdfg.validate()
     assert _num_conditionals(sdfg) == 1
 
@@ -451,13 +453,13 @@ def test_iteration_range_symbolic_upper_bound():
     N = dace.symbol("N")
     contra = _get_loop_with_conditional("i == 0", cond="i < N")
     contra.add_symbol("N", N.declaration.dtype)
-    LiftTrivialIf().apply_pass(contra, {})
+    NormalizeGuards().apply_pass(contra, {})
     contra.validate()
     assert _num_conditionals(contra) == 0
 
     tauto = _get_loop_with_conditional("not (i == 1)", cond="i < N")
     tauto.add_symbol("N", N.declaration.dtype)
-    LiftTrivialIf().apply_pass(tauto, {})
+    NormalizeGuards().apply_pass(tauto, {})
     tauto.validate()
     assert _num_conditionals(tauto) == 0
 
@@ -466,12 +468,12 @@ def test_iteration_range_reads_a_clamped_bound():
     """Either argument of a clamp bounds the range: the ``5`` decides ``i == 5``, and an ``i == 2`` stays."""
     decided = _get_loop_with_conditional("i == 5", cond="i < min(5, N)")
     decided.add_symbol("N", dace.int32)
-    LiftTrivialIf().apply_pass(decided, {})
+    NormalizeGuards().apply_pass(decided, {})
     assert _num_conditionals(decided) == 0
 
     kept = _get_loop_with_conditional("i == 2", cond="i < min(5, N)")
     kept.add_symbol("N", dace.int32)
-    LiftTrivialIf().apply_pass(kept, {})
+    NormalizeGuards().apply_pass(kept, {})
     assert _num_conditionals(kept) == 1
 
 
@@ -480,7 +482,7 @@ def test_iteration_range_no_enclosing_loop_is_not_folded():
     free-symbol condition the pass must leave alone."""
     sdfg = _get_sdfg("i == 0")
     sdfg.validate()
-    LiftTrivialIf().apply_pass(sdfg, {})
+    NormalizeGuards().apply_pass(sdfg, {})
     sdfg.validate()
     assert _num_conditionals(sdfg) == 1
 
@@ -506,7 +508,7 @@ def test_trivial_if_with_nested_sdfg_reparents_correctly():
     st.add_edge(nnode, "A", st.add_access("A"), None, dace.memlet.Memlet("A[0:5]"))
 
     sdfg.validate()
-    LiftTrivialIf().apply_pass(sdfg, {})
+    NormalizeGuards().apply_pass(sdfg, {})
     sdfg.validate()
 
     assert _num_conditionals(sdfg) == 0
@@ -565,7 +567,7 @@ def test_trivial_ifs_are_spliced_in_graph_order():
         prev = cfb
     sdfg.add_edge(prev, sdfg.add_state("exit"), InterstateEdge())
 
-    LiftTrivialIf().apply_pass(sdfg, {})
+    NormalizeGuards().apply_pass(sdfg, {})
 
     order, block = [], sdfg.start_block
     while sdfg.out_edges(block):
@@ -589,7 +591,7 @@ def test_a_condition_the_parser_rejects_stays_a_branch():
     tasklet = state.add_tasklet("fill", {}, {"o"}, "o = 1")
     state.add_edge(tasklet, "o", state.add_write("A"), None, dace.Memlet("A[0]"))
     guard.add_branch(CodeBlock("np.abs(x) > 1"), branch)
-    assert LiftTrivialIf().apply_pass(sdfg, {}) is None
+    assert NormalizeGuards().apply_pass(sdfg, {}) is None
     assert guard in sdfg.nodes()
 
 

@@ -23,7 +23,7 @@ from dace.transformation.dataflow.map_fusion_vertical import MapFusionVertical
 from dace.transformation.interstate.condition_fusion import ConditionFusion
 from dace.transformation.interstate.sdfg_nesting import InlineSDFG
 from dace.transformation.interstate.state_fusion_with_happens_before import StateFusionExtended
-from dace.transformation.passes.lift_trivial_if import LiftTrivialIf
+from dace.transformation.passes.canonicalize.guards import NormalizeGuards
 from dace.transformation.passes.pattern_matching import PatternMatchAndApplyRepeated
 
 N = dace.symbol("N")
@@ -96,7 +96,7 @@ def _fuse_recipe(sdfg):
     """The fuse-stage recipe for guarded maps: merge guards, drop the
     cartesian product's unsatisfiable branches, structural-clean, fuse."""
     PatternMatchAndApplyRepeated([ConditionFusion()]).apply_pass(sdfg, {})
-    LiftTrivialIf().apply_pass(sdfg, {})
+    NormalizeGuards().apply_pass(sdfg, {})
     PatternMatchAndApplyRepeated([StateFusionExtended()]).apply_pass(sdfg, {})
     PatternMatchAndApplyRepeated([InlineSDFG()]).apply_pass(sdfg, {})
     PatternMatchAndApplyRepeated([MapFusionVertical(), MapFusionHorizontal()]).apply_pass(sdfg, {})
