@@ -1,15 +1,20 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
-"""Tests for ``replace_iterator``: one iterator substitution shared by the iteration-domain normalizers."""
+"""Tests for ``replace_iterator`` and ``replace_subset_expressions``: one iterator substitution shared by the
+iteration-domain normalizers."""
 
 import re
 
 import pytest
+import sympy
 
 import dace
-from dace import symbolic
+from dace import subsets, symbolic
 from dace.sdfg import nodes
 from dace.sdfg.state import LoopRegion
-from dace.transformation.passes.canonicalize.normalization.substitute_iterator import replace_iterator
+from dace.transformation.passes.canonicalize.normalization.substitute_iterator import (
+    replace_iterator,
+    replace_subset_expressions,
+)
 
 N = dace.symbol("N")
 
@@ -24,6 +29,12 @@ def _memlet_prog(A: dace.float64[N], B: dace.float64[N]):
 def _tasklet_prog(A: dace.float64[N], B: dace.float64[N]):
     for i in dace.map[0:N]:
         B[i] = A[i] * i
+
+
+@dace.program
+def _modulo_prog(A: dace.float64[N], B: dace.float64[N]):
+    for i in dace.map[0:N]:
+        B[i] = A[(i + 1) % N]
 
 
 @dace.program
@@ -157,6 +168,47 @@ def test_replace_iterator_needs_state_for_map() -> None:
         replace_iterator(entry, None, "i", symbolic.pystr_to_symbolic("k"))
 
 
+def test_replace_subset_expressions_rewrites_only_range_subsets() -> None:
+    """A whole-expression key folds in every ``Range`` memlet subset of the state and nowhere else; the saved
+    copies (one per occurrence, in edge order) put the subsets back, and an empty replacement changes nothing."""
+    sdfg = _modulo_prog.to_sdfg()
+    state, _entry = _map_entry(sdfg)
+    mod = None
+    for edge in state.edges():
+        if isinstance(edge.data.subset, subsets.Range):
+            for rng in edge.data.subset.ranges:
+                for expr in rng:
+                    if isinstance(expr, sympy.Basic) and expr.atoms(sympy.Mod):
+                        mod = next(iter(expr.atoms(sympy.Mod)))
+    assert mod is not None
+    codes_before = [node.code.as_string for node in state.nodes() if isinstance(node, nodes.Tasklet)]
+    saved: list[tuple[subsets.Range, list, list]] = []
+    replace_subset_expressions(state, {mod: mod.args[0]}, saved)
+    assert saved
+    for edge in state.edges():
+        for subset in (edge.data.subset, edge.data.other_subset):
+            if isinstance(subset, subsets.Range):
+                for rng in subset.ranges:
+                    for expr in rng:
+                        if isinstance(expr, sympy.Basic):
+                            assert not expr.atoms(sympy.Mod)
+    assert [node.code.as_string for node in state.nodes() if isinstance(node, nodes.Tasklet)] == codes_before
+    for subset, ranges, tile_sizes in reversed(saved):
+        subset.ranges[:] = ranges
+        subset.tile_sizes[:] = tile_sizes
+    restored = [
+        str(rng)
+        for edge in state.edges()
+        if isinstance(edge.data.subset, subsets.Range)
+        for rng in edge.data.subset.ranges
+    ]
+    assert any("Mod" in text for text in restored)
+    saved.clear()
+    replace_subset_expressions(state, {}, saved)
+    assert saved == []
+    sdfg.validate()
+
+
 def test_replace_iterator_rejects_other_scopes() -> None:
     sdfg = _memlet_prog.to_sdfg()
     state = next(iter(sdfg.states()))
@@ -170,4 +222,5 @@ if __name__ == "__main__":
     test_replace_iterator_rewrites_interstate_edges_and_keeps_header()
     test_replace_iterator_rewrites_nested_symbol_mapping()
     test_replace_iterator_needs_state_for_map()
+    test_replace_subset_expressions_rewrites_only_range_subsets()
     test_replace_iterator_rejects_other_scopes()

@@ -8,7 +8,7 @@ substitution; this module holds the single one the ``18-S`` tickets switch them 
 
 import sympy
 
-from dace import SDFG, symbolic
+from dace import SDFG, subsets, symbolic
 from dace.sdfg import nodes
 from dace.sdfg.replace import replace_in_codeblock, replace_properties_dict
 from dace.sdfg.state import ConditionalBlock, ControlFlowRegion, LoopRegion, SDFGState
@@ -161,4 +161,37 @@ def replace_in_state_nodes(
             edge.data.replace({old: new_value})
 
 
-__all__ = ["replace_iterator"]
+def replace_subset_expressions(
+    state: SDFGState,
+    repl: dict[sympy.Basic, sympy.Basic],
+    saved: list[tuple[subsets.Range, list, list]] | None = None,
+) -> None:
+    """Replace whole expressions in the ``Range`` memlet subsets of ``state`` by ``repl``.
+
+    The expression-keyed counterpart of :func:`replace_iterator`, for a rewrite whose key is not an iterator
+    name but a whole subexpression (a wrapping ``Mod(arg, m)`` folding to its affine band ``arg - t*m``): every
+    ``Range`` subset and other-subset of every memlet in ``state``, in edge order, has ``repl`` substituted in
+    its ranges and tile sizes (``Range.replace``). Nothing else is touched -- no volumes, tasklet code,
+    interstate edges or descriptors -- and a non-``Range`` subset is skipped. An empty ``repl`` changes
+    nothing.
+
+    :param state: The state whose memlet subsets read the expressions.
+    :param repl: Whole expression to its replacement, as symbolic expressions.
+    :param saved: When given, receives ``(subset, ranges, tile_sizes)`` -- copies of what a subset held --
+        immediately before each occurrence is rewritten, so a probing caller can put the subsets back. A
+        subset shared by two memlets is captured (and rewritten) once per occurrence, in edge order.
+    """
+    if not repl:
+        return
+    for edge in state.edges():
+        if edge.data is None:
+            continue
+        for subset in (edge.data.subset, edge.data.other_subset):
+            if not isinstance(subset, subsets.Range):
+                continue
+            if saved is not None:
+                saved.append((subset, list(subset.ranges), list(subset.tile_sizes)))
+            subset.replace(repl)
+
+
+__all__ = ["replace_iterator", "replace_subset_expressions"]

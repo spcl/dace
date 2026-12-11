@@ -51,6 +51,7 @@ from dace.transformation.interstate.loop_unroll import LoopUnroll
 from dace.transformation.interstate.state_fusion_with_happens_before import StateFusionExtended
 from dace.transformation.passes.analysis import loop_analysis
 from dace.transformation.passes.canonicalize.empty_state_elimination import EmptyStateElimination
+from dace.transformation.passes.canonicalize.normalization.substitute_iterator import replace_subset_expressions
 from dace.transformation.passes.lift_trivial_if import LiftTrivialIf
 from dace.transformation.passes.loop_specialization import specialize_loop_under_condition
 from dace.transformation.passes.parallelization.parallelize_loops import loop_parallelizes
@@ -1870,14 +1871,12 @@ class BestEffortLoopPeeling(ppl.Pass):
         for st in region.states():
             ranges = self._enclosing_loop_ranges(st)
             repl: dict[Any, Any] = {}
-            ranges_seen = []
             for e in st.edges():
                 if e.data is None:
                     continue
                 for r in (e.data.subset, e.data.other_subset):
                     if not isinstance(r, subsets.Range):
                         continue
-                    ranges_seen.append(r)
                     for rng in r.ranges:
                         for expr in rng:
                             if not isinstance(expr, sympy.Basic):
@@ -1891,11 +1890,7 @@ class BestEffortLoopPeeling(ppl.Pass):
                                     repl[mod] = affine
                                     if collect is not None:
                                         collect.update(relations)
-            if repl:
-                for r in ranges_seen:
-                    if saved is not None:
-                        saved.append((r, list(r.ranges), list(r.tile_sizes)))
-                    r.replace(repl)
+            replace_subset_expressions(st, repl, saved)
 
     def apply_pass(self, sdfg: SDFG, _pipeline_results: dict[str, Any]) -> int | None:
         """Index-set split each stuck loop at a point taken from its body. Returns the number of loops rewritten or
