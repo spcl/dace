@@ -106,8 +106,8 @@ def _key_has_other_writer(cache: HoistAnalysisCache, region: ControlFlowRegion, 
     return any(other != str(rhs) for other in by_key.get(key, []))
 
 
-def _meets_binding_rule(dest: ControlFlowRegion, cfg: ControlFlowRegion, sdfg: SDFG) -> bool:
-    """The all-or-nothing upward rule: ``dest`` must be outside every ``LoopRegion`` enclosing ``cfg``."""
+def _meets_binding_rule(dest: ControlFlowRegion, sdfg: SDFG) -> bool:
+    """The all-or-nothing upward rule: ``dest`` must not sit inside a ``LoopRegion`` below ``sdfg``."""
     if isinstance(dest, LoopRegion):
         return False
     p = dest.parent_graph
@@ -118,7 +118,7 @@ def _meets_binding_rule(dest: ControlFlowRegion, cfg: ControlFlowRegion, sdfg: S
     return True
 
 
-def _on_conditional_branch(cfg: ControlFlowRegion, dest: ControlFlowRegion, sdfg: SDFG) -> bool:
+def _on_conditional_branch(cfg: ControlFlowRegion, dest: ControlFlowRegion) -> bool:
     """True iff the chain from ``cfg`` up to (but not including) ``dest``
     passes through a ``ConditionalBlock`` branch -- the iedge would not be
     unconditionally executed under ``dest`` (L5)."""
@@ -299,9 +299,9 @@ def _find_destination(
 
     if dest is edge_region:
         return None
-    if _on_conditional_branch(edge_region, dest, sdfg):
+    if _on_conditional_branch(edge_region, dest):
         return None  # L5: at least one step crossed a ConditionalBlock branch
-    if not _meets_binding_rule(dest, edge_region, sdfg):
+    if not _meets_binding_rule(dest, sdfg):
         return None
     if not _lands_without_race(dest, _direct_child(dest, edge_region), key, rhs):
         return None
@@ -360,11 +360,6 @@ def _place_assignment_at(dest: ControlFlowRegion, child: ControlFlowRegion, key:
         e.data.assignments[key] = rhs
 
 
-def _drop_inner_symbol_declarations(sdfg: SDFG, key: str, dest: ControlFlowRegion) -> None:
-    """Placeholder for the cross-NSDFG extension (currently a no-op)."""
-    return
-
-
 def _direct_child(dest: ControlFlowRegion, edge_region: ControlFlowRegion) -> ControlFlowRegion:
     """Walk up from ``edge_region`` to find the immediate child of ``dest``."""
     g = edge_region
@@ -394,7 +389,6 @@ def _cascade_once(sdfg: SDFG) -> int:
                 # Atomic move: only mutate once the destination is fixed.
                 del edge.data.assignments[key]
                 _place_assignment_at(dest, child, key, rhs)
-                _drop_inner_symbol_declarations(sdfg, key, dest)
                 moved += 1
                 cache.clear()
     return moved

@@ -844,9 +844,9 @@ def header_texts(block: ControlFlowBlock) -> list[str]:
     return texts
 
 
-def fission_prologue(rows: LoopRegion, host: LoopRegion) -> list[str]:
-    """Move ``rows`` (computing a matrix before ``host``) out of every loop around ``host`` its values do not depend on
-    through data: the loops are cloned with only their control flow and ``rows``, and the matrix gains one leading
+def fission_prologue(rows: LoopRegion) -> list[str]:
+    """Move ``rows`` (computing a matrix) out of every enclosing loop its values do not depend on through data:
+    the loops are cloned with only their control flow and ``rows``, and the matrix gains one leading
     axis per cloned loop. Returns those loop variables (outermost first), empty when nothing moved."""
     sdfg = rows.sdfg
     matrix = next(
@@ -924,7 +924,7 @@ def rewrite_bilinear(fold: Fold, provenance: str) -> None:
     straight, swapped = renamed(leaves, {i: fi, j: fj}), renamed(leaves, {i: fj, j: fi})
     both = {**straight, **{flip[s]: swapped[s] for s in flip}}
     emit(pair, rest + rest.xreplace(flip), both, Memlet(f"{weights}[{fi}, {fj}]"), "fold_w_pair")
-    expanded = fission_prologue(rows, fold.host)
+    expanded = fission_prologue(rows)
 
     init, post = [entry[0] for entry in chain(fold.outer)][::2]
     update = chain(fold.inner)[1][0]

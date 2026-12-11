@@ -884,7 +884,7 @@ def test_a_symbolic_stride_axis_is_renamed_at_its_own_32_bit_width():
     sut = LoopToStreamCompaction()
 
     dtype = sut.iterator_dtype(loop, sdfg, scopes.ScopedSymbolResolver())
-    new_name = sut.rename_iterator(loop, sdfg, "probe", dtype)
+    new_name = sut.rename_iterator(loop, sdfg, "probe")
 
     assert dtype == dace.int32
     assert iterator_width(sdfg, new_name) == dace.int32
@@ -905,7 +905,7 @@ def test_a_unit_stride_axis_is_renamed_at_the_64_bit_width_its_step_infers():
     sut = LoopToStreamCompaction()
 
     dtype = sut.iterator_dtype(loop, sdfg, scopes.ScopedSymbolResolver())
-    new_name = sut.rename_iterator(loop, sdfg, "probe", dtype)
+    new_name = sut.rename_iterator(loop, sdfg, "probe")
 
     assert dtype == dace.int64
     assert iterator_width(sdfg, new_name) == dace.int64
@@ -930,7 +930,7 @@ def probe_point_subset(stride: str) -> tuple[dace.SDFG, str, subsets.Range]:
     start, trip = sut.loop_extent(loop)
     levels = (NestLevel(loop=loop, start=start, trip=trip, preamble=[], child=loop),)
     dtype = sut.iterator_dtype(loop, sdfg, scopes.ScopedSymbolResolver())
-    new_name = sut.rename_iterator(loop, sdfg, "probe", dtype)
+    new_name = sut.rename_iterator(loop, sdfg, "probe")
     return sdfg, new_name, sut.point_subset(sut.nest_index(levels, [loop], [dtype]))
 
 

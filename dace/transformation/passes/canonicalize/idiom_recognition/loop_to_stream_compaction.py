@@ -651,7 +651,7 @@ class LoopToStreamCompaction(ppl.Pass):
                 return scoped
         return resolver.resolve_dtype(loop.loop_variable, sdfg)
 
-    def rename_iterator(self, loop: LoopRegion, sdfg: SDFG, suffix: str, dtype: dtypes.typeclass) -> str:
+    def rename_iterator(self, loop: LoopRegion, sdfg: SDFG, suffix: str) -> str:
         """Give a phase copy its own iterator: LoopToMap refuses a counter another block still names."""
         new_name = f"compaction_it_{suffix}"
         while new_name in sdfg.symbols or new_name in sdfg.arrays:
@@ -668,7 +668,7 @@ class LoopToStreamCompaction(ppl.Pass):
         """Phase 1: the nest with its guard replaced by a store of the guard's value."""
         loops, guard = self.clone_path(m, root)
         for loop, dtype in zip(loops, iterator_dtypes):
-            self.rename_iterator(loop, m.sdfg, loop.label, dtype)
+            self.rename_iterator(loop, m.sdfg, loop.label)
         # The clone's guard carries the renamed iterators; ``m.cond_str`` still names the original ones.
         cond_str = guard.branches[0][0].as_string.strip()
         inner = loops[-1]
@@ -710,7 +710,7 @@ class LoopToStreamCompaction(ppl.Pass):
         innermost loop's in-edge, which the guard's own bump then carries through that loop."""
         loops, guard = self.clone_path(m, root)
         for loop, dtype in zip(loops, iterator_dtypes):
-            self.rename_iterator(loop, m.sdfg, loop.label, dtype)
+            self.rename_iterator(loop, m.sdfg, loop.label)
         inner, target = (loops[-1], guard) if len(loops) == 1 else (loops[-2], loops[-1])
         # An interstate assignment IS text
         index = self.nest_index(m.levels, loops, iterator_dtypes)[: max(1, len(loops) - 1)]

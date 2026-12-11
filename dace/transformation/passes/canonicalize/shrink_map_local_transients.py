@@ -284,7 +284,7 @@ LaneBinding = tuple[SDFGState, list[gr.MultiConnectorEdge[Memlet]], nodes.Nested
 NestBinding = tuple[SDFGState, list[gr.MultiConnectorEdge[Memlet]], nodes.NestedSDFG, str]
 
 
-def map_bound_nest(sdfg: SDFG, uses: Uses, name: str) -> NestBinding | None:
+def map_bound_nest(uses: Uses, name: str) -> NestBinding | None:
     """How ``name`` is bound to the nested SDFG of one top-level map through one connector, when that is its only
     use: not written before the map in a loop and not read after it."""
     if len(uses.get(name, ())) != 1:
@@ -317,10 +317,10 @@ def map_bound_nest(sdfg: SDFG, uses: Uses, name: str) -> NestBinding | None:
     return state, bound, nest, connectors[0]
 
 
-def lane_private_binding(sdfg: SDFG, uses: Uses, name: str, code: dict[int, str]) -> LaneBinding | None:
+def lane_private_binding(uses: Uses, name: str, code: dict[int, str]) -> LaneBinding | None:
     """How ``name`` is bound to the nested SDFG of one top-level map (:func:`map_bound_nest`): one element per
     iteration, indexed by every map parameter."""
-    found = map_bound_nest(sdfg, uses, name)
+    found = map_bound_nest(uses, name)
     if found is None:
         return None
     state, bound, nest, inner = found
@@ -465,7 +465,7 @@ def slice_private_binding(sdfg: SDFG, uses: Uses, name: str, code: dict[int, str
     """How ``name`` is bound to the nested SDFG of one top-level host map (:func:`map_bound_nest`): one block per
     iteration, each map parameter indexing one dimension (``t[i, 0:K, 0:N]`` under ``map[i]``) in every access of
     the body, its nests included."""
-    found = map_bound_nest(sdfg, uses, name)
+    found = map_bound_nest(uses, name)
     if found is None:
         return None
     state, bound, nest, inner = found
@@ -590,7 +590,7 @@ class ShrinkMapLocalTransients(ppl.Pass):
             for name, desc in list(sd.arrays.items()):
                 if not self.is_candidate(sd, name, desc):
                     continue
-                binding = lane_private_binding(sd, uses, name, code)
+                binding = lane_private_binding(uses, name, code)
                 sliced = None if binding is not None else slice_private_binding(sd, uses, name, code)
                 if binding is not None:
                     localize(sd, name, binding)

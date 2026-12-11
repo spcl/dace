@@ -114,7 +114,7 @@ class Lattice:
             return self.is_real(src.data)
         if isinstance(src, (FFT, IFFT)):
             source = input_of(state, src)
-            return source is not None and self.symmetric_input(state, src, source)
+            return source is not None and self.symmetric_input(src, source)
         tasklet = producing_tasklet(state, edge)
         if tasklet is None:
             return False
@@ -173,7 +173,7 @@ class Lattice:
         """``edges`` (every write to ``name`` in ``state``) are a whole fill of a real constant, then the stores of a
         value through ``plus`` and of its conjugate through ``minus``, read only after both, under a premise."""
         fills = [e for e in edges if self.write_keeps_symmetric(state, e, name, grid) and constant_fill(state, e)]
-        scatters = [scatter_of(state, e, name) for e in edges if e not in fills]
+        scatters = [scatter_of(state, e) for e in edges if e not in fills]
         if len(fills) != 1 or len(edges) != 3 or any(s is None for s in scatters):
             return False
         first, second = scatters
@@ -212,7 +212,7 @@ class Lattice:
         own = [e for s, e in self.writes.get(name, []) if s is state]
         return all(graphlib.has_path(state.nx, e.dst, state.entry_node(s.exit)) for e in own for s in scatters)
 
-    def symmetric_input(self, state: SDFGState, fft: nodes.LibraryNode, source: nodes.AccessNode) -> bool:
+    def symmetric_input(self, fft: nodes.LibraryNode, source: nodes.AccessNode) -> bool:
         shape = tuple(self.sdfg.arrays[source.data].shape)
         return fft.axes is None and not fft.half_spectrum and (source.data, shape) in self.symmetric
 
@@ -311,7 +311,7 @@ def constant_fill(state: SDFGState, edge: Any) -> bool:
     return len(body) == 1 and isinstance(body[0], ast.Assign) and isinstance(body[0].value, ast.Constant)
 
 
-def scatter_of(state: SDFGState, edge: Any, name: str) -> Scatter | None:
+def scatter_of(state: SDFGState, edge: Any) -> Scatter | None:
     """``A[index[k]] = value[k]``: a one-dimensional map whose tasklet stores one input at the position another input
     reads from an index container at the map parameter."""
     tasklet = producing_tasklet(state, edge)
@@ -475,7 +475,7 @@ def mark(lattice: Lattice, text: str) -> list[nodes.LibraryNode]:
         source = input_of(state, node)
         if source is None or node.half_spectrum or not state.sdfg.arrays[source.data].dtype.is_complex():
             continue
-        if isinstance(node, IFFT) and lattice.symmetric_input(state, node, source):
+        if isinstance(node, IFFT) and lattice.symmetric_input(node, source):
             node.input_hermitian = True
         elif isinstance(node, FFT) and source.data in lattice.real:
             node.input_real = True

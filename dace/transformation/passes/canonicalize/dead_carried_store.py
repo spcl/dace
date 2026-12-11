@@ -349,13 +349,11 @@ class DeadCarriedStoreElimination(ppl.Pass):
     )
 
     peel = properties.Property(dtype=bool, default=True, desc="Run the peel case.")
-    sink = properties.Property(dtype=bool, default=True, desc="Run the last-only scan case.")
 
-    def __init__(self, peel: bool = True, sink: bool = True) -> None:
-        """``peel`` and ``sink`` select the cases; the pipeline runs the sink case alone before and after fusion."""
+    def __init__(self, peel: bool = True) -> None:
+        """``peel`` selects the peel case; the last-only scan case always runs."""
         super().__init__()
         self.peel = peel
-        self.sink = sink
 
     def modifies(self) -> ppl.Modifies:
         return ppl.Modifies.CFG | ppl.Modifies.States | ppl.Modifies.Nodes | ppl.Modifies.Edges | ppl.Modifies.Memlets
@@ -370,11 +368,10 @@ class DeadCarriedStoreElimination(ppl.Pass):
         count = 0
         if self.peel:
             count += self.drop_overwritten(sdfg)
-        if self.sink:
-            for g in sdfg.all_sdfgs_recursive():
-                loops = [r for r in g.all_control_flow_regions() if isinstance(r, LoopRegion)]
-                if loops:
-                    count += self.apply_sdfg(g, loops)
+        for g in sdfg.all_sdfgs_recursive():
+            loops = [r for r in g.all_control_flow_regions() if isinstance(r, LoopRegion)]
+            if loops:
+                count += self.apply_sdfg(g, loops)
         return count or None
 
     def drop_overwritten(self, sdfg: SDFG) -> int:

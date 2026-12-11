@@ -780,27 +780,6 @@ class UntileLoops(ppl.Pass):
         propagate_memlets_sdfg(sdfg)
         return total
 
-    def audit_candidate(
-        self,
-        candidate: LoopRegion,
-        outer_var: str,
-        case: str,
-        clamped: bool,
-        K_expr: symbolic.SymbolicType,
-        K_const: int | None,
-        sdfg: SDFG,
-        outer_start: symbolic.SymbolicType,
-    ) -> dict[str, Any] | None:
-        """What :meth:`prepare_untile` needs to collapse ``candidate`` with its outer tile loop, or ``None`` to refuse."""
-        return {} if _audit_combined_access(candidate, outer_var, candidate.loop_variable, case) else None
-
-    def prepare_untile(
-        self, sdfg: SDFG, outer_start: symbolic.SymbolicType, K_expr: symbolic.SymbolicType, audit: dict[str, Any]
-    ) -> bool:
-        """Rewrite ``sdfg`` before the substitution with what :meth:`audit_candidate` returned; ``False``, with the SDFG
-        untouched, refuses the candidate."""
-        return True
-
     def untile_loop(self, outer: LoopRegion, sdfg: SDFG) -> bool:
         """Collapse ``outer``, a loop over tiles, with the loop over one tile's points inside it; ``False``, with
         ``sdfg`` untouched, when ``outer`` is no such pair."""
@@ -828,7 +807,6 @@ class UntileLoops(ppl.Pass):
         needs_div_assumption = False
         clamped = False
         inner: LoopRegion | None = None
-        audited: dict[str, Any] = {}
         for candidate in _iter_candidate_inners(outer):
             if not candidate.loop_variable:
                 continue
@@ -841,10 +819,7 @@ class UntileLoops(ppl.Pass):
             if any(isinstance(jump, BreakBlock) for jump in loop_analysis.loop_jumps(candidate)):
                 continue
             cand_case, cand_stride, cand_needs_div, cand_clamped = match
-            audit = self.audit_candidate(
-                candidate, outer.loop_variable, cand_case, cand_clamped, K_expr, K_const, sdfg, outer_start_sym
-            )
-            if audit is None:
+            if not _audit_combined_access(candidate, outer.loop_variable, candidate.loop_variable, cand_case):
                 continue
             # Multi-dim sanity: any intermediate LoopRegion between outer and candidate must not reference outer's
             # iteration variable in its own bounds.
@@ -857,9 +832,8 @@ class UntileLoops(ppl.Pass):
             inner_stride = cand_stride
             needs_div_assumption = cand_needs_div
             clamped = cand_clamped
-            audited = audit
             break
-        if inner is None or not self.prepare_untile(sdfg, outer_start_sym, K_expr, audited):
+        if inner is None:
             return False
 
         # A cascade rung whose stride divides the tile only under an unprovable relation (symbolic tile and/or symbolic

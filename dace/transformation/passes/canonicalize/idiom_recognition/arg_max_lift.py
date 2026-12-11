@@ -585,7 +585,7 @@ class ArgMaxLift(ppl.Pass):
                 gather_sym_name in sdfg.arrays
                 or any(gather_sym_name in e.data.assignments for e in true_branch.all_interstate_edges())
             )
-            and self._resolve_gather_iedge(loop, cond_block, carrier_name, loop.loop_variable, sdfg) is not None
+            and self._resolve_gather_iedge(loop, carrier_name, loop.loop_variable, sdfg) is not None
         ):
             gather_sym_name, carrier_name, op_ast = carrier_name, gather_sym_name, MIRRORED_CMP[op_ast]
         op = GUARDED_FOLDS[op_ast]
@@ -598,7 +598,7 @@ class ArgMaxLift(ppl.Pass):
         else:
             if gather_sym_name is None:
                 return None
-            gather = self._resolve_gather_iedge(loop, cond_block, gather_sym_name, loop.loop_variable, sdfg)
+            gather = self._resolve_gather_iedge(loop, gather_sym_name, loop.loop_variable, sdfg)
             if gather is None:
                 return None
             input_array, gather_base, gather_coeff = gather
@@ -950,7 +950,7 @@ class ArgMaxLift(ppl.Pass):
         return self._parse_compare_node(tree)
 
     def _resolve_gather_iedge(
-        self, loop: LoopRegion, cond_block: ConditionalBlock, gather_sym: str, loop_var: str, sdfg: SDFG
+        self, loop: LoopRegion, gather_sym: str, loop_var: str, sdfg: SDFG
     ) -> tuple[str, Any, Any] | None:
         """Walk back two levels to find an iedge binding ``gather_sym = arr[idx]`` where ``idx`` is an AFFINE function
         of the loop variable ``b + c*i``."""

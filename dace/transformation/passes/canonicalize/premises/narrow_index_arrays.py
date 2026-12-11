@@ -18,7 +18,7 @@ import sympy
 
 from dace import SDFG, Memlet, data, dtypes, symbolic
 from dace.sdfg import nodes
-from dace.sdfg.state import LoopRegion, SDFGState
+from dace.sdfg.state import LoopRegion
 from dace.symbolic_facts import PremiseKind
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation.passes.analysis import array_facts, loop_analysis
@@ -101,7 +101,7 @@ def sweeping_loop(region: Any, subscript: set[str]) -> LoopRegion | None:
     return found
 
 
-def retype_nested(state: SDFGState, edge: Any) -> None:
+def retype_nested(edge: Any) -> None:
     """Give the container a nested SDFG reads ``edge``'s data through the copy's ``int32``, recursively."""
     node = edge.dst
     if not isinstance(node, nodes.NestedSDFG):
@@ -115,7 +115,7 @@ def retype_nested(state: SDFGState, edge: Any) -> None:
             if dn.data == edge.dst_conn:
                 for out in inner_state.out_edges(dn):
                     for leaf in inner_state.memlet_tree(out).leaves():
-                        retype_nested(inner_state, leaf)
+                        retype_nested(leaf)
 
 
 def narrow(sdfg: SDFG, name: str, bounds: tuple[int, int], loop: LoopRegion) -> str:
@@ -131,7 +131,7 @@ def narrow(sdfg: SDFG, name: str, bounds: tuple[int, int], loop: LoopRegion) -> 
                 for edge in state.memlet_tree(out):
                     if edge.data.data == name:
                         edge.data.data = copy
-                    retype_nested(state, edge)
+                    retype_nested(edge)
     for edge in sdfg.all_interstate_edges():
         edge.data.replace(name, copy, replace_keys=False)
     entry_state = sdfg.add_state_before(sdfg.start_block, f"narrow_{name}", is_start_block=True)

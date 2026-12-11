@@ -152,8 +152,8 @@ def block_in(region: ControlFlowRegion, state: SDFGState) -> ControlFlowBlock | 
     return block
 
 
-def reachable_blocks(region: ControlFlowRegion, start: ControlFlowBlock, step: Any) -> OrderedSet[ControlFlowBlock]:
-    """The blocks of ``region`` reachable from ``start`` along ``step``, ``start`` excluded unless cycled."""
+def reachable_blocks(start: ControlFlowBlock, step: Any) -> OrderedSet[ControlFlowBlock]:
+    """The blocks reachable from ``start`` along ``step``, ``start`` excluded unless cycled."""
     seen: OrderedSet[ControlFlowBlock] = OrderedSet()
     stack: list[ControlFlowBlock] = list(step(start))
     while stack:
@@ -286,14 +286,14 @@ def source_unwritten_until(
     """The blocks after the copy's ``state`` when none of them on a path to a reader writes ``source``."""
     if writes_besides(state, source) or any(block_writes(block, source) for block in later):
         return None
-    after = reachable_blocks(region, state, region.successors)
+    after = reachable_blocks(state, region.successors)
     if state in after:
         return None
     for reader in later:
         if reader not in after:
             return None
         between = OrderedSet(after)
-        between.intersection_update(reachable_blocks(region, reader, region.predecessors))
+        between.intersection_update(reachable_blocks(reader, region.predecessors))
         if any(block_writes(block, source) for block in between):
             return None
     return after
@@ -1453,7 +1453,7 @@ def uses_of(owner: SDFG) -> Counter[str]:
     return counts
 
 
-def forward_fill(state: SDFGState, read: MultiConnectorEdge[Memlet], source: Fill) -> bool:
+def forward_fill(state: SDFGState, read: MultiConnectorEdge[Memlet]) -> bool:
     """Replace the copy ``read`` out of a filled array by a fill of its destination."""
     if read not in list(state.edges()):
         return False
@@ -1747,7 +1747,7 @@ def forward(
     """Forward one read to its reaching-write source; one entry of :func:`reaching_writes`."""
     owner = state.sdfg
     if isinstance(source, Fill):
-        return forward_fill(state, read, source)
+        return forward_fill(state, read)
     if isinstance(source, Store):
         if isinstance(source.tasklet, nodes.LibraryNode):
             return forward_call_result(owner, state, read, source)

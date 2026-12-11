@@ -141,7 +141,7 @@ def straddled_counter_step(
     if len(edge.data.assignments) != 1:
         return None
     ((name, rhs),) = edge.data.assignments.items()
-    if name not in sdfg.symbols or writers[name] != 1 or _symbol_updated_in_other_loop(sdfg, loop, name):
+    if name not in sdfg.symbols or writers[name] != 1 or _symbol_updated_in_other_loop(loop, name):
         return None
     resolved = symbolic.pystr_to_symbolic(rhs)
     if not isinstance(resolved, sympy.Expr):
@@ -200,7 +200,7 @@ def merge_split_increments(
     header = loop_analysis.loop_header_names(loop)
     for name in sdfg.symbols:
         positions = [position for position, edge in enumerate(chain) if name in edge.data.assignments]
-        if len(positions) < 2 or name in header or _symbol_updated_in_other_loop(sdfg, loop, name):
+        if len(positions) < 2 or name in header or _symbol_updated_in_other_loop(loop, name):
             continue
         nested = [edge for edge in loop.all_interstate_edges() if name in edge.data.assignments]
         if len(nested) != len(positions):
@@ -238,7 +238,7 @@ def _try_substitute(parent: ControlFlowRegion, loop: LoopRegion, sdfg: SDFG, sdf
     # expression -- the SDFG dataflow is what actually wires the read.
     closed = CLOSED_FORM[op_type]("__in", const_val, symbolic.symstr(trip_count))
 
-    _replace_loop_with_closed_form(parent, loop, accum, accum_subset, closed, sdfg)
+    _replace_loop_with_closed_form(parent, loop, accum, accum_subset, closed)
     return True
 
 
@@ -462,7 +462,7 @@ def closed_form_state(
 
 
 def _replace_loop_with_closed_form(
-    parent: ControlFlowRegion, loop: LoopRegion, accum_name: str, accum_subset: str, closed_form: str, sdfg: SDFG
+    parent: ControlFlowRegion, loop: LoopRegion, accum_name: str, accum_subset: str, closed_form: str
 ) -> None:
     """Swap ``loop`` for a state whose tasklet writes the closed form back to ``accum_name[accum_subset]``."""
     was_start = parent.start_block is loop
@@ -564,9 +564,7 @@ def slot_reads(
     return pre_reads, post_reads
 
 
-def plan_use_site_substitution(
-    state: SDFGState, sdfg: SDFG, tasklet: nodes.Tasklet, iv: TaskletIV
-) -> UseSitePlan | None:
+def plan_use_site_substitution(state: SDFGState, sdfg: SDFG, iv: TaskletIV) -> UseSitePlan | None:
     """Validate that ``iv``'s recurrence can be expanded at its use sites, and enumerate them."""
     pre_node = iv.in_edge.src
     if not isinstance(pre_node, nodes.AccessNode) or pre_node.data != iv.accum:
@@ -635,7 +633,7 @@ def try_substitute_use_site_iv(
         iv = extract_tasklet_iv(tasklet, state, loop, sdfg, sdfg_free_symbols)
         if iv is None or not iv.reads_accum:
             continue
-        plan = plan_use_site_substitution(state, sdfg, tasklet, iv)
+        plan = plan_use_site_substitution(state, sdfg, iv)
         if plan is None:
             continue
         apply_use_site_substitution(parent, loop, state, iv, plan, start, end, stride)
@@ -689,7 +687,7 @@ def apply_use_site_substitution(
 # Iedge-based IV substitution (multi-statement bodies)
 
 
-def _symbol_updated_in_other_loop(sdfg: SDFG, loop: LoopRegion, sym_name: str) -> bool:
+def _symbol_updated_in_other_loop(loop: LoopRegion, sym_name: str) -> bool:
     """Whether ``sym_name`` is also stepped by a loop nested inside ``loop``."""
     inner = [r for r in loop.all_control_flow_regions(recursive=True) if isinstance(r, LoopRegion) and r is not loop]
     return any(sym_name in (e.data.assignments or {}) for region in inner for e in region.edges())
@@ -1152,7 +1150,7 @@ def _try_substitute_iedge_iv(
         return False
 
     # The IV symbol must be a counter PRIVATE to this loop.
-    if _symbol_updated_in_other_loop(sdfg, loop, sym_name):
+    if _symbol_updated_in_other_loop(loop, sym_name):
         return False
 
     # 2. Offset in TRIPS (``norm_iter``): an increment on the edge out of the empty start block (TOP)
