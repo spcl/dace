@@ -10,6 +10,8 @@ import numpy as np
 from dace import SDFG, data, symbolic
 from dace.codegen.python import CUPY_STORAGES, arguments
 
+__all__ = ["PythonCompiledSDFG", "array_types", "cupy_module", "float_pairs"]
+
 
 def cupy_module():
     import cupy
@@ -52,7 +54,7 @@ class PythonCompiledSDFG:
         # From the text, not ``__pycache__``: bytecode is keyed by mtime and size, so a same-size rewrite within one
         # timestamp tick would run the previous module
         exec(compile(self.path.read_text(), str(self.path), "exec"), module.__dict__)
-        self.function = getattr(module, sdfg.name)
+        self.function = module.__dict__[sdfg.name]
         # The order a positional call binds in, as ``CompiledSDFG`` binds it; an SDFG built by hand has none
         names = sdfg.arg_names or list(arguments(sdfg))
         self.argnames = [name for name in names if not name.startswith("__return")]

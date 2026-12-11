@@ -214,7 +214,7 @@ def test_arithmetic_promotion_is_not_spelled_but_a_call_argument_keeps_it():
     argument types C++ deduces rather than converts, and a double against an int64 fails to deduce.
     """
     import dace
-    from dace import symbolic, symbolic_engine
+    from dace import symbolic
 
     x = symbolic.symbol("x", dtype=dace.float64)
     j = symbolic.symbol("j", dtype=dace.int64)
@@ -222,7 +222,7 @@ def test_arithmetic_promotion_is_not_spelled_but_a_call_argument_keeps_it():
     for expr in (x * j, x + j, x / j):
         assert "float64" not in symstr(expr, cpp_mode=True), f"promotion spelled in {symstr(expr)}"
 
-    both_ways = (symstr(symbolic_engine.Min(x, j), cpp_mode=True), symstr(symbolic_engine.Min(j, x), cpp_mode=True))
+    both_ways = (symstr(sympy.Min(x, j), cpp_mode=True), symstr(sympy.Min(j, x), cpp_mode=True))
     for rendered in both_ways:
         assert "j" in rendered and "x" in rendered, rendered
     assert both_ways[0] == both_ways[1], f"Min must not depend on operand order: {both_ways}"

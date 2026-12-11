@@ -55,6 +55,48 @@ from dace.transformation.passes.unique_names import (
     tasklet_locals,
 )
 
+__all__ = [
+    "CPP_CAST",
+    "C_TYPECLASSES",
+    "Dialect",
+    "Element",
+    "FLOAT_CONSTANT",
+    "HELPERS",
+    "HELPER_ALIASES",
+    "HELPER_CALL",
+    "IDENTITIES",
+    "INTEGER_HELPERS",
+    "KERNEL_STORAGES",
+    "KernelAccesses",
+    "KernelEmitter",
+    "LANE",
+    "MASKED_NODE_TYPES",
+    "MAX_GRID_AXES",
+    "REDUCTIONS",
+    "SCANS",
+    "TileStatement",
+    "accumulates",
+    "combined",
+    "element_at",
+    "element_subsets",
+    "global_store",
+    "holds_tile_ops",
+    "indexed_at_run_time",
+    "is_float_literal",
+    "is_host_value",
+    "is_literal",
+    "is_register",
+    "node_has_mask",
+    "per_lane",
+    "register_element",
+    "register_index_params",
+    "scalar",
+    "scope_tile_ops",
+    "tile_expr",
+    "tile_extent",
+    "tiles",
+]
+
 #: The prelude functions SymPy prints, which a kernel calls under the dialect's own name.
 HELPERS = symbolic.TILE_HELPERS
 #: The integer helpers: floored and ceiled division, floored and truncating modulo.
@@ -1073,6 +1115,23 @@ def scalar(text: str, dialect: Dialect) -> str:
     return ast.unparse(Casts().visit(tree))
 
 
+#: The tile nodes that take a ``_mask`` input; every other tile node computes all its lanes.
+MASKED_NODE_TYPES: tuple[type, ...] = (
+    MaskedCopyLibraryNode,
+    TileBinop,
+    TileUnop,
+    TileFMA,
+    TileGather,
+    TileReduce,
+    TileScatter,
+)
+
+
+def node_has_mask(node: TileOp) -> bool:
+    """Whether ``node`` masks its lanes: a node of ``MASKED_NODE_TYPES`` whose ``has_mask`` holds."""
+    return isinstance(node, MASKED_NODE_TYPES) and node.has_mask
+
+
 class TileStatement:
     """The statement one tile node is in a kernel."""
 
@@ -1166,7 +1225,7 @@ class TileStatement:
 
     def masked(self, value: str, zero: str = "0", pair: bool = False) -> str:
         """``value``, a tile or with ``pair`` a pair tile, where the lanes are active, else ``zero``."""
-        if not getattr(self.node, "has_mask", False):
+        if not node_has_mask(self.node):
             return value
         return self.dialect.select(self.pair_mask() if pair else self.input("_mask"), value, zero)
 
@@ -1208,7 +1267,7 @@ class TileStatement:
             f"({self.dialect.lane(widths, k)} < ({scalar(b, self.dialect)}))"
             for k, b in enumerate(self.node.lane_bounds)
         ]
-        if getattr(self.node, "has_mask", False):
+        if node_has_mask(self.node):
             terms.append(self.pair_mask() if self.pairs() else self.input("_mask"))
         return " & ".join(terms) or None
 

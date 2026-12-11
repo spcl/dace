@@ -6,7 +6,7 @@ import pytest
 import sympy
 
 import dace
-from dace import data, symbolic, symbolic_engine
+from dace import data, symbolic
 from dace.sdfg import nodes
 from dace.sdfg.state import LoopRegion, SymbolResolver
 from dace.symbolic import Predicate, ipow, pystr_to_symbolic, symstr
@@ -44,14 +44,14 @@ def test_ipow_roundtrips_through_serialization():
     e = R * ipow(R, K - i - 1) + ipow(R, K - i - 1)
     back = pystr_to_symbolic(str(e))
     assert symstr(e, cpp_mode=True) == symstr(back, cpp_mode=True)
-    assert any(symbolic.head_name(a) == "ipow" for a in symbolic_engine.preorder_traversal(back))
+    assert any(symbolic.head_name(a) == "ipow" for a in sympy.preorder_traversal(back))
 
 
 def test_ipow_survives_property_json_roundtrip_and_folds():
     P = symbolic.symbol("P")
     e = 64 * ipow(P, 2)
     back = symbolic.deserialize_symbolic(symbolic.serialize_symbolic(e))
-    assert any(symbolic.head_name(a) == "ipow" for a in symbolic_engine.preorder_traversal(back))
+    assert any(symbolic.head_name(a) == "ipow" for a in sympy.preorder_traversal(back))
     assert int(symbolic.evaluate(back, {P: 4})) == 64 * 16
 
 
@@ -309,7 +309,7 @@ def test_relaxes_pow_inside_a_packed_product():
     sdfg = dace.SDFG.from_json(sdfg.to_json())  # the route a packed product actually reaches the pass by
 
     packed = sdfg.arrays["x"].total_size
-    assert packed.args == symbolic_engine.Mul(*packed.args).args  # loaded in canonical order
+    assert packed.args == sympy.Mul(*packed.args).args  # loaded in canonical order
 
     assert RelaxIntegerPowers().apply_pass(sdfg, {}) is not None
     total = sdfg.arrays["x"].total_size

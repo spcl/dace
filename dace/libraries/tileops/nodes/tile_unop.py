@@ -175,7 +175,7 @@ class TileUnop(TileOp):
             return (
                 target in FUNCTION_ISAS
                 and self.kind_a == TILE
-                and getattr(dace.dtypes, self.op).ctype == edge_ctype(sdfg, output_edge(state, self, "_c"))
+                and dace.dtypes.TYPECLASS_BY_NAME[self.op].ctype == edge_ctype(sdfg, output_edge(state, self, "_c"))
             )
         return (
             self.op in UNARY_OPS

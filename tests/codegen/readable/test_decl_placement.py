@@ -1,20 +1,18 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
-"""Tests for the placement half of ``compiler.cpu.codegen_params.scalar_decl`` (``eager`` | ``late``).
+"""Tests for the readable generator's late scalar declaration.
 
-``eager`` declares a mutable scope-lifetime value scalar as ``T x;`` at the top of its scope, exactly as
-the legacy generator does. ``late`` defers that declaration to the line immediately before the first
-tasklet that uses the scalar. The knob is experimental_readable-only, so legacy output is byte-identical
-for every value. The default, ``late_fused``, is pinned in ``test_scalar_decl_fused.py``.
+A mutable scope-lifetime value scalar is declared at its first use: folded into that write
+(``T x = expr;``, ``const T x = expr;`` when it is the only one -- see ``test_scalar_decl_fused.py``)
+or, when the first-use tasklet needs its own brace, as a plain ``T x;`` on the line immediately
+before it. The legacy generator hoists every declaration to the scope top.
 """
 
 import re
 
 import numpy as np
-import pytest
 
 import dace
 from dace import dtypes
-from dace.config import set_temporary
 from tests.codegen.readable.conftest import (
     EXPERIMENTAL,
     LEGACY,
@@ -73,7 +71,7 @@ def reassign_scalar_sdfg(name):
 
 def parallel_map_sdfg(name):
     """A CPU_Multicore (OpenMP parallel) elementwise map -- no state-scope scalar to defer, so the
-    knob must leave every byte of its output unchanged."""
+    declaration logic leaves every byte of its output alone."""
     sdfg = dace.SDFG(name)
     sdfg.add_array("a", [16], dace.float64)
     sdfg.add_array("b", [16], dace.float64)
@@ -87,87 +85,40 @@ def parallel_map_sdfg(name):
     return sdfg
 
 
-def readable_code(sdfg, placement):
-    with (
-        use_implementation(EXPERIMENTAL),
-        set_temporary("compiler", "cpu", "codegen_params", "scalar_decl", value=placement),
-    ):
+def readable_code(sdfg):
+    with use_implementation(EXPERIMENTAL):
         return generated_code(sdfg)
 
 
-def body_lines(code):
-    """The stripped, non-empty source lines of the ``*_internal`` function body."""
-    out, inside, depth = [], False, 0
-    for raw in code.splitlines():
-        line = raw.split("////")[0].rstrip()
-        if not inside and "internal(" in line:
-            inside = True
-        if not inside:
-            continue
-        if line.strip():
-            out.append(line.strip())
-            depth += line.count("{") - line.count("}")
-            if depth == 0 and len(out) > 1:
-                break
-    return out
+def test_first_write_carries_the_declaration(require_experimental):
+    """The first write to ``s`` carries its declaration (``double s = ...``) -- nothing is hoisted
+    above the unrelated `pre` chain at the scope top (see ``test_scalar_decl_fused.py`` for the
+    fused spelling itself)."""
+    code = readable_code(reassign_scalar_sdfg("a_late"))
+    lines = [l.split("////")[0].rstrip() for l in code.splitlines()]
 
-
-def test_late_moves_declaration_to_first_use(require_experimental):
-    """Under ``late`` the ``double s;`` declaration is emitted on the line immediately before the first
-    statement that uses ``s`` (``s = (A...``); under ``eager`` it is hoisted above unrelated code.
-    ``late_fused`` folds the declaration into that write instead (test_scalar_decl_fused.py).
-    """
-    eager = body_lines(readable_code(reassign_scalar_sdfg("a_eager"), "eager"))
-    late = body_lines(readable_code(reassign_scalar_sdfg("a_late"), "late"))
-
-    decl = "double s;"
-    first_use = next(i for i, l in enumerate(late) if l.startswith("s = ("))
-    assert decl in late, late
-    # late: the declaration sits on exactly the line before the first use.
-    assert late[first_use - 1] == decl, late
-
-    # eager: the declaration is present but hoisted -- there is intervening code (the `pre` chain) between
-    # it and the first use of `s`, so it is NOT on the immediately-preceding line.
-    eager_decl = eager.index(decl)
-    eager_use = next(i for i, l in enumerate(eager) if l.startswith("s = ("))
-    assert eager_use - eager_decl > 1, eager
-
-
-def test_legacy_byte_identical_across_placement():
-    """Legacy ignores the experimental-only key: its output is identical for eager and late."""
-
-    def legacy(placement):
-        sdfg = reassign_scalar_sdfg("a_leg")
-        with (
-            use_implementation(LEGACY),
-            set_temporary("compiler", "cpu", "codegen_params", "scalar_decl", value=placement),
-        ):
-            return generated_code(sdfg)
-
-    assert legacy("eager") == legacy("late") == legacy("late_fused")
+    assert "double s;" not in lines, lines
+    first = next(i for i, l in enumerate(lines) if l.strip().startswith("double s = ("))
+    assert first > next(i for i, l in enumerate(lines) if "const double pre" in l), lines
 
 
 def test_parallel_map_unaffected(require_experimental):
-    """A parallel (CPU_Multicore) map has no deferrable state scalar, so eager and late produce
-    byte-identical code -- the knob never touches anything inside a map scope."""
-    eager = readable_code(parallel_map_sdfg("a_par"), "eager")
-    late = readable_code(parallel_map_sdfg("a_par"), "late")
-    assert "#pragma omp parallel for" in eager
-    assert eager == late
+    """A parallel (CPU_Multicore) map has no deferrable state scalar, so its loop carries the
+    thread pragma and no scalar declaration -- the deferral logic never touches anything inside a
+    map scope."""
+    code = readable_code(parallel_map_sdfg("a_par"))
+    assert "#pragma omp parallel for" in code
+    assert "double s" not in code
 
 
-@pytest.mark.parametrize("placement", ["eager", "late", "late_fused"])
-def test_compiles_and_runs_bit_identical(require_experimental, placement):
-    """Both placements compile and reproduce the legacy result bit-for-bit."""
+def test_compiles_and_runs_bit_identical(require_experimental):
+    """The late default compiles and reproduces the legacy result bit-for-bit."""
     A = np.array([2.0], dtype=np.float64)
 
-    def run(impl, scalar_decl="eager"):
+    def run(impl):
 
         def build_and_run():
-            with (
-                use_implementation(impl),
-                set_temporary("compiler", "cpu", "codegen_params", "scalar_decl", value=scalar_decl),
-            ):
+            with use_implementation(impl):
                 csdfg = reassign_scalar_sdfg("a_run").compile()
                 out = np.zeros(2, dtype=np.float64)
                 csdfg(A=A.copy(), out=out)
@@ -176,13 +127,12 @@ def test_compiles_and_runs_bit_identical(require_experimental, placement):
         return run_isolated(build_and_run)
 
     legacy = run(LEGACY)
-    experimental = run(EXPERIMENTAL, placement)
+    experimental = run(EXPERIMENTAL)
     assert np.allclose(legacy["out"], [A[0] + EXPECTED_S, A[0] * EXPECTED_PRE_FACTOR])
-    assert_outputs_equivalent(legacy, experimental, "cpu", label=f"scalar_decl={placement}")
+    assert_outputs_equivalent(legacy, experimental, "cpu", label="scalar_decl=fused")
 
 
 N = dace.symbol("N")
-
 
 #: The counter ``k`` declared on its own line, hoisted ahead of its loop, and declared in the for-init clause.
 HOISTED_COUNTER = re.compile(r"\b(int|int64_t|long long) k;")
@@ -208,7 +158,7 @@ def test_multistate_scalar_stays_eager(require_experimental):
     declaration lands. Deferring on that signal put ``double s;`` inside the init state's brace while
     the loop body and the write-out state still read it -- ``error: 's' was not declared in this scope``.
     """
-    code = readable_code(accumulate.to_sdfg(simplify=True), "late")
+    code = readable_code(accumulate.to_sdfg(simplify=True))
     # The declaration must precede the brace of the state that initializes it, not sit inside it.
     decl = code.index("double s;")
     init = code.index("s = 0.0")
@@ -217,15 +167,12 @@ def test_multistate_scalar_stays_eager(require_experimental):
 
 def test_loop_counter_declared_in_for_init(require_experimental):
     """A loop-local LoopRegion counter is declared in its own for-init clause by the readable
-    generator, whatever ``scalar_decl`` is."""
-    sdfg = accumulate.to_sdfg(simplify=True)
-    eager, late = readable_code(sdfg, "eager"), readable_code(sdfg, "late")
+    generator."""
+    code = readable_code(accumulate.to_sdfg(simplify=True))
 
     # The counter's integer width is its dtype's (``int`` or ``int64_t``); the placement is what is tested
-    assert not HOISTED_COUNTER.search(eager), eager
-    assert IN_FOR_INIT.search(eager), eager
-    assert not HOISTED_COUNTER.search(late), late
-    assert IN_FOR_INIT.search(late), late
+    assert not HOISTED_COUNTER.search(code), code
+    assert IN_FOR_INIT.search(code), code
 
 
 def test_counter_used_after_loop_stays_hoisted(require_experimental):
@@ -242,24 +189,20 @@ def test_counter_used_after_loop_stays_hoisted(require_experimental):
     after.add_edge(t, "o", after.add_write("out"), None, dace.Memlet("out[0]"))
     sdfg.validate()
 
-    late = readable_code(sdfg, "late")
-    assert "j;" in late, late
-    assert "for (int64_t j = 0;" not in late and "for (long long j = 0;" not in late, late
+    code = readable_code(sdfg)
+    assert "j;" in code, code
+    assert "for (int64_t j = 0;" not in code and "for (long long j = 0;" not in code, code
 
 
-@pytest.mark.parametrize("placement", ["eager", "late", "late_fused"])
-def test_accumulator_compiles_and_runs(require_experimental, placement):
-    """Both placements compile and match legacy on the accumulator -- the shape that caught the bug."""
+def test_accumulator_compiles_and_runs(require_experimental):
+    """The default compiles and matches legacy on the accumulator -- the shape that caught the bug."""
     rng = np.random.default_rng(0)
     A = rng.random((4, 8))
 
-    def run(impl, decl="eager"):
+    def run(impl):
 
         def build_and_run():
-            with (
-                use_implementation(impl),
-                set_temporary("compiler", "cpu", "codegen_params", "scalar_decl", value=decl),
-            ):
+            with use_implementation(impl):
                 csdfg = accumulate.to_sdfg(simplify=True).compile()
                 B = np.zeros(4)
                 csdfg(A=A.copy(), B=B, N=4)
@@ -268,31 +211,25 @@ def test_accumulator_compiles_and_runs(require_experimental, placement):
         return run_isolated(build_and_run)
 
     legacy = run(LEGACY)
-    experimental = run(EXPERIMENTAL, placement)
+    experimental = run(EXPERIMENTAL)
     assert np.allclose(legacy["B"], A.sum(axis=1))
-    assert_outputs_equivalent(legacy, experimental, "cpu", label=f"scalar_decl={placement}")
+    assert_outputs_equivalent(legacy, experimental, "cpu", label="scalar_decl=fused")
 
 
 def test_legacy_keeps_the_hoisted_loop_counter():
-    """Legacy hoists a LoopRegion counter's declaration whatever ``scalar_decl`` is."""
-    with (
-        use_implementation(LEGACY),
-        set_temporary("compiler", "cpu", "codegen_params", "scalar_decl", value="late"),
-    ):
+    """Legacy hoists a LoopRegion counter's declaration."""
+    with use_implementation(LEGACY):
         code = generated_code(accumulate.to_sdfg(simplify=True))
     assert HOISTED_COUNTER.search(code) and not IN_FOR_INIT.search(code), code
 
 
 if __name__ == "__main__":
-    test_late_moves_declaration_to_first_use(None)
-    test_legacy_byte_identical_across_placement()
+    test_first_write_carries_the_declaration(None)
     test_parallel_map_unaffected(None)
-    for p in ("eager", "late", "late_fused"):
-        test_compiles_and_runs_bit_identical(None, p)
+    test_compiles_and_runs_bit_identical(None)
     test_multistate_scalar_stays_eager(None)
     test_loop_counter_declared_in_for_init(None)
     test_counter_used_after_loop_stays_hoisted(None)
-    for p in ("eager", "late", "late_fused"):
-        test_accumulator_compiles_and_runs(None, p)
+    test_accumulator_compiles_and_runs(None)
     test_legacy_keeps_the_hoisted_loop_counter()
     print("OK")

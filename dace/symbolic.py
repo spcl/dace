@@ -31,14 +31,13 @@ import sympy.abc
 import sympy.parsing.sympy_parser
 import sympy.printing.str
 
-from dace import cpf_lowering, dtypes, symbolic_engine
+from dace import cpf_lowering, dtypes
 from dace.symbolic_engine import Basic as SymbolicBasic
 
-# Re-exported so a consumer asks `symbolic` for a backend-neutral head instead of naming sympy.
+# Re-exported so a consumer asks `symbolic` for a head instead of naming sympy.
 # Unreferenced HERE, and `ruff-check --fix` runs in pre-commit -- without the noqa it deletes them.
 from dace.symbolic_engine import Boolean as SymbolicBoolean  # noqa: F401
 from dace.symbolic_engine import Expr as SymbolicExpr  # noqa: F401
-from dace.symbolic_engine import native_parse, to_sympy
 
 #: The OpenMP thread count, defined by frame code rather than passed in. Sizing a per-thread
 #: buffer needs the value at ALLOCATION time, but the count is an OpenMP runtime property and must
@@ -332,8 +331,7 @@ else:
 
 
 def _symbol_spec(name, dtype) -> tuple[str, "dtypes.typeclass"]:
-    """The validated name and dtype of a symbol, shared so the backend factory and the sympy class cannot disagree on
-    what a legal symbol is. Assumptions are not part of it: a symbol is its name, and what holds of it are the facts
+    """The validated name and dtype of a symbol. Assumptions are not part of it: a symbol is its name, and what holds of it are the facts
     of the SDFG it is used in."""
     if dtype is None:
         dtype = DEFAULT_SYMBOL_TYPE
@@ -353,26 +351,6 @@ def _symbol_spec(name, dtype) -> tuple[str, "dtypes.typeclass"]:
     return name, dtype
 
 
-class SymbolMeta(type(sympy.Symbol)):
-    """`symbol` as a backend-neutral isinstance head: a native symbol IS a DaCe symbol.
-
-    `symbol` only -- `UndefinedSymbol` subclasses it and no engine mints the `?` sentinel.
-
-    NOT also the symbol FACTORY (T18): redirecting construction to the engine costs 41 gate failures
-    against the 1 it fixes, because DaCe pickles symbols (a PyO3 handle cannot), requires same-name
-    different-dtype instances (the engine forbids shadowing by design), and does frontend arithmetic
-    on them. Those three are prerequisites, not details.
-    """
-
-    def __instancecheck__(cls, obj) -> bool:
-        return super().__instancecheck__(obj) or (cls is symbol and symbolic_engine.is_native_symbol(obj))
-
-
-# Installed only when a foreign backend can produce values: a Python `__instancecheck__` frame
-# measured 288ns vs 34ns, and the redirect could never fire on the default path (cf. `_HEAD_META`).
-_SYMBOL_META = SymbolMeta if symbolic_engine.NATIVE_EXPR is not None else type(sympy.Symbol)
-
-
 class SymbolDeclaration(NamedTuple):
     """What ``dace.symbol(name, dtype, **assumptions)`` declares. Only the creator of the object reads it (the
     frontend, from the program's own symbols): an object found inside an expression may be any symbol of its name,
@@ -383,7 +361,7 @@ class SymbolDeclaration(NamedTuple):
     scale: Scale
 
 
-class symbol(sympy.Symbol, metaclass=_SYMBOL_META):
+class symbol(sympy.Symbol):
     """Defines a symbolic variable. Extends SymPy symbols with DaCe-related
     information."""
 
@@ -492,11 +470,7 @@ class symbol(sympy.Symbol, metaclass=_SYMBOL_META):
 
 
 def sympy_symbol(name=None, dtype=None, **assumptions) -> symbol:
-    """DaCe symbol as a genuine sympy object, bypassing the backend factory.
-
-    Sympy island only: the value-to-sympy converter (the factory would recurse forever) and the
-    printers/serializers, where a foreign leaf grafted into a sympy tree just converts straight back.
-    """
+    """DaCe symbol as a genuine sympy object."""
     return symbol.__new__(symbol, name, dtype, **assumptions)
 
 
@@ -504,9 +478,9 @@ def is_symbol_leaf(value) -> bool:
     """Plain DaCe symbol leaf carrying an authoritative `.dtype`.
 
     Exact-kind, not `isinstance`: `UndefinedSymbol` subclasses `symbol` and a dtype must not be read
-    off the `?` sentinel. Replaces `type(value).__name__ == 'symbol'`, False for every native value.
+    off the `?` sentinel.
     """
-    return type(value) is symbol or symbolic_engine.is_native_symbol(value)
+    return type(value) is symbol
 
 
 #: Sentinel symbol for tile-shape broadcast dimensions in the K-dim
@@ -538,13 +512,9 @@ def has_one_marker(s) -> bool:
     :data:`ONE` (which carries ``positive=True``) and compares unequal. The name is what the
     marker contract is written on (user direction 2026-06-10).
 
-    :param s: A shape entry: Python int, sympy ``Basic``, :class:`SymExpr`, or native expression.
+    :param s: A shape entry: Python int, sympy ``Basic`` or :class:`SymExpr`.
     :returns: ``True`` iff a free symbol named ``ONE`` occurs in ``s``.
     """
-    if to_sympy is not None:
-        converted = to_sympy(s)
-        if converted is not None:
-            s = converted
     if not isinstance(s, sympy.Basic):
         return False
     return any(isinstance(fs, sympy.Symbol) and fs.name == ONE_NAME for fs in s.free_symbols)
@@ -1024,10 +994,6 @@ def symlist(values):
             true_expr = expr.expr
         else:
             true_expr = expr
-            if to_sympy is not None:
-                converted = to_sympy(true_expr)
-                if converted is not None:
-                    true_expr = converted
             if not isinstance(true_expr, sympy.Basic):
                 continue
         for atom in sympy.preorder_traversal(true_expr):
@@ -1077,10 +1043,6 @@ def free_symbol_names(values, result: dict[str, None] | None = None) -> dict[str
             true_expr = expr.expr
         else:
             true_expr = expr
-            if to_sympy is not None:
-                converted = to_sympy(true_expr)
-                if converted is not None:
-                    true_expr = converted
             if not isinstance(true_expr, sympy.Basic):
                 continue
         for atom in sympy.preorder_traversal(true_expr):
@@ -1187,10 +1149,7 @@ def evaluate(expr: SymbolicType | int | float, symbols: dict[symbol | str, int |
     if isinstance(expr, TypedConstant):
         return expr.cast_value()
 
-    # Evaluate all symbols
-    # A str key NAMES a symbol; anything else already IS one. Testing for `sympy.Symbol` instead
-    # made every non-sympy symbol object -- an idxalg one, say -- fall into `symbol(sname)`, which
-    # then indexes it as a name string and raised `AttributeError: no attribute 'startswith'`.
+    # A str key NAMES a symbol; anything else already IS one.
     syms = {(symbol(sname) if isinstance(sname, str) else sname): sval for sname, sval in symbols.items()}
 
     # Filter out `None` values, callables, and iterables but not strings (for SymPy 1.12)
@@ -1221,10 +1180,6 @@ def issymbolic(value, constants=None):
         return issymbolic(value.expr)
     if isinstance(value, UndefinedSymbol):
         return True
-    if to_sympy is not None:
-        converted = to_sympy(value)
-        if converted is not None:
-            value = converted
     if isinstance(value, (sympy.Symbol, symbol)) and value.name not in constants:
         return True
     if isinstance(value, sympy.Basic):
@@ -1303,10 +1258,6 @@ def _overapproximate(expr):
             return expr.approx
         else:
             return overapproximate(expr.expr)
-    if to_sympy is not None:
-        converted = to_sympy(expr)
-        if converted is not None:
-            expr = converted
     if not isinstance(expr, sympy.Basic):
         return expr
     if isinstance(expr, (sympy.Number, TypedConstant)):
@@ -1422,17 +1373,12 @@ def sympy_to_dace(exprs, symbol_map=None):
     exprs = list(exprs)
 
     for i, expr in enumerate(exprs):
-        if to_sympy is not None:
-            converted = to_sympy(expr)
-            if converted is not None:
-                expr = converted
         if isinstance(expr, sympy.Basic):
             for atom in expr.atoms():
                 if isinstance(atom, sympy.Symbol):
                     try:
                         repl[atom] = symbol_map[atom.name]
                     except KeyError:
-                        # Substituted back into a sympy tree: a foreign leaf converts straight back.
                         # DTYPE FROM THE ENCLOSING SCOPE, not the default. A symbol's dtype is part
                         # of its identity (``symbol._hashable_content``), and a bound recovered from
                         # a STRING-backed property (a loop's init / condition / update) is re-parsed
@@ -1564,10 +1510,6 @@ def builtin_userfunctions() -> frozenset:
 
 def contains_sympy_functions(expr):
     """Returns True if expression contains Sympy functions."""
-    if to_sympy is not None:
-        converted = to_sympy(expr)
-        if converted is not None:
-            expr = converted
     if isinstance(expr, Subscript):
         # A subscript is a data-container access.
         return True
@@ -1598,10 +1540,6 @@ def free_symbols_and_functions(expr: SymbolicType | str) -> set[str]:
         if dtypes.validate_name(expr):
             return {expr}
         expr = pystr_to_symbolic(expr)
-    if to_sympy is not None:
-        converted = to_sympy(expr)
-        if converted is not None:
-            expr = converted
     if not isinstance(expr, sympy.Basic):
         return set()
 
@@ -1624,10 +1562,6 @@ def arrays(expr: SymbolicType | str) -> set[str]:
     """
     if isinstance(expr, str):
         expr = pystr_to_symbolic(expr)
-    if to_sympy is not None:
-        converted = to_sympy(expr)
-        if converted is not None:
-            expr = converted
     if not isinstance(expr, sympy.Basic):
         return set()
     return {str(node.args[0]) for node in expr.atoms(Subscript)}
@@ -1647,10 +1581,6 @@ def scalars(expr: SymbolicType | str, descriptors: dict[str, Any]) -> set[str]:
     """
     if isinstance(expr, str):
         expr = pystr_to_symbolic(expr)
-    if to_sympy is not None:
-        converted = to_sympy(expr)
-        if converted is not None:
-            expr = converted
     if not isinstance(expr, sympy.Basic):
         return set()
     from dace import data  # avoid import loop
@@ -1725,11 +1655,6 @@ def is_undefined(expr: SymbolicType | str) -> bool:
     if isinstance(expr, UndefinedSymbol):
         return True
 
-    if to_sympy is not None:
-        converted = to_sympy(expr)
-        if converted is not None:
-            expr = converted
-
     if not isinstance(expr, sympy.Basic):
         return False
 
@@ -1741,27 +1666,16 @@ def is_undefined(expr: SymbolicType | str) -> bool:
     return False
 
 
-#: Symbol-leaf assumptions that govern index reasoning; a full dump differs between engines by
-#: construction (sympy derives dozens of facts, a typed engine carries a range).
+#: Symbol-leaf assumptions that govern index reasoning.
 _STRUCTURAL_ASSUMPTIONS = ("integer", "real", "nonnegative", "positive")
 
 
 def head_name(expr) -> str | None:
-    """DaCe head-class name of `expr`, for any backend's value; `None` if not symbolic.
-
-    `type(x).__name__` is wrong under a backend that holds the head as node data and wraps every node
-    in one class -- a caller comparing to `'__int_floor'` silently takes its not-a-floordiv branch.
-    """
-    if symbolic_engine.NATIVE_EXPR is not None and isinstance(expr, symbolic_engine.NATIVE_EXPR):
-        # DaCe head first: the engine holds `int_floor(a, b)` structurally, as a division node named
-        # `floor`, and only the converter knows that spelling. `None` = plain algebra, no DaCe class.
-        return symbolic_engine.dace_head_name(expr) or str(expr.func)
+    """DaCe head-class name of `expr`; `None` if not symbolic."""
     return type(expr).__name__ if isinstance(expr, SymbolicBasic) else None
 
 
 #: One head spelled several ways: sympy's numeric/boolean singletons and its DaCe symbol subclass.
-#: Collapsed so a tree deserialized as sympy compares against a natively built one -- leaf values and
-#: assumption flags still have to match, so a real difference stays visible.
 _HEAD_ALIASES = {
     "Zero": "Integer",
     "One": "Integer",
@@ -1773,11 +1687,7 @@ _HEAD_ALIASES = {
 
 
 def structural_repr(expr) -> str:
-    """Head/args/assumption tree as text; a structural comparator across backends.
-
-    `sympy.srepr` renders a foreign object by its Python class name, so a non-sympy expression
-    collapses to `Expr(Expr(), ...)` -- noise comparing equal to other noise.
-    """
+    """Head/args/assumption tree as text."""
     head = head_name(expr)
     head = _HEAD_ALIASES.get(head, head)
     if head is None:
@@ -1868,13 +1778,7 @@ def _interval(expr: Any, remainders: dict[Any, tuple[Any, Any]]) -> tuple[Any, A
 
 
 def apply_head(name: str, *args):
-    """Apply the DaCe symbolic head class `name` to `args`, in the ACTIVE backend's representation.
-
-    Calling the sympy class directly sympifies a native operand, dragging the whole expression back
-    onto the sympy island where its symbols hash differently from the engine's.
-    """
-    if symbolic_engine.NATIVE_EXPR is not None and any(isinstance(a, symbolic_engine.NATIVE_EXPR) for a in args):
-        return symbolic_engine.Function(name)(*args)
+    """Apply the DaCe symbolic head class `name` to `args`."""
     cls = _PYSTR2SYM_locals.get(name)
     if not isinstance(cls, type):
         raise ValueError(f"no DaCe symbolic head named {name!r}")
@@ -1908,41 +1812,8 @@ def sympy_numeric_fix(expr):
     return expr
 
 
-class DaceFunctionMeta(sympy.core.function.FunctionClass):
-    """Metaclass making a DaCe symbolic head an isinstance target for ANY backend's values.
-
-    These classes state a DaCe contract -- "this expression is an ``ITE``", "this one is the operator
-    spelling of ``bitwise_or``" -- rather than a sympy implementation detail. So the contract has to
-    hold whichever engine represents the value, and a value from a non-sympy backend can never be an
-    instance of a sympy class by type. Membership is decided from the head NAME through the existing
-    class hierarchy, so ``__bitwise_or`` still tests as a ``bitwise_or`` (it subclasses it) while
-    ``bitwise_or`` does NOT test as the ``__`` variant, and no second table can drift.
-
-    Without this, a pass asking ``isinstance(x, Subscript)`` silently took its NOT-a-subscript branch
-    for every value the other backend built -- a wrong answer, not an error (the map-range array
-    bound went un-hoisted; the vectorizer could not classify a gather index).
-    """
-
-    def __instancecheck__(cls, obj) -> bool:
-        if super().__instancecheck__(obj):
-            return True
-        # The converter's own class, not a name looked up in `_PYSTR2SYM_locals`: that table is keyed
-        # by PARSER spellings (`'And'`, `'Or'`, `'round'`) while the classes are `AND`, `OR`, `ROUND`,
-        # and `fma`/`logical_*_shift` have no key at all -- so every `And`/`Or` guard, which is
-        # what the converter mints for the commonest shape there is, answered False.
-        head = symbolic_engine.dace_head_class(obj)
-        return head is not None and issubclass(head, cls)
-
-
-# Only installed when a foreign backend can actually produce values. Under the default backend the
-# override could never fire, and paying a Python `__instancecheck__` frame per `isinstance` to learn
-# that measured 288ns against 34ns for the plain check -- so the default path keeps sympy's own
-# metaclass and is bit-identical to having none of this.
-_HEAD_META = DaceFunctionMeta if symbolic_engine.NATIVE_EXPR is not None else sympy.core.function.FunctionClass
-
-
-class DaceFunction(sympy.Function, metaclass=_HEAD_META):
-    """Base for DaCe's own symbolic heads; carries only the backend-neutral isinstance protocol."""
+class DaceFunction(sympy.Function):
+    """Base for DaCe's own symbolic heads."""
 
     if TYPE_CHECKING:
 
@@ -2238,10 +2109,6 @@ def relax_ipow(expr: SymbolicType) -> SymbolicType:
     stride respelled ``ipow(N, 2)`` by canonicalization compares unequal to ``N**2`` and the array is
     misread as padded. Normalize both sides through this before comparing or solving.
     """
-    if to_sympy is not None:
-        converted = to_sympy(expr)
-        if converted is not None:
-            expr = converted
     if not isinstance(expr, sympy.Basic):
         return expr
     return expr.rewrite(sympy.Pow)
@@ -2253,10 +2120,6 @@ def relax_int_floor(expr: SymbolicType) -> SymbolicType:
     Both are bare ``Function`` heads to SymPy, which refuses to solve through one
     (``NotImplementedError: equal function with more than 1 argument``).
     """
-    if to_sympy is not None:
-        converted = to_sympy(expr)
-        if converted is not None:
-            expr = converted
     if not isinstance(expr, sympy.Basic):
         return expr
     expr = expr.replace(int_floor, lambda x, y: sympy.floor(x / y))
@@ -2487,9 +2350,6 @@ def _make_typecast_class(name: str) -> type:
         methods = {"nargs": 1, "_eval_is_real": lambda self: True}
     else:  # complex widths -- neither integer nor real
         methods = {"nargs": 1}
-    # `DaceFunction`, not bare `sympy.Function`: a cast is a DaCe head, so it needs the neutral
-    # isinstance protocol. On `sympy.Function` alone, `isinstance(P('int32(a)'), int32)` was False for
-    # every value a non-sympy backend built -- while the head memo already paid for a cast-only key.
     return type(name, (DaceFunction,), methods)
 
 
@@ -2833,10 +2693,6 @@ def sympy_intdiv_fix(expr):
     """Fix for SymPy printing out reciprocal values when they should be
     integral in "ceiling/floor" sympy functions.
     """
-    if to_sympy is not None:
-        converted = to_sympy(expr)
-        if converted is not None:
-            expr = converted
     nexpr = expr
     if not isinstance(expr, sympy.Basic):
         return expr
@@ -2965,10 +2821,6 @@ def sympy_divide_fix(expr):
     """Fix SymPy printouts where integer division such as "tid/2" turns
     into ".5*tid".
     """
-    if to_sympy is not None:
-        converted = to_sympy(expr)
-        if converted is not None:
-            expr = converted
     nexpr = expr
     if not isinstance(expr, sympy.Basic):
         return expr
@@ -3028,10 +2880,6 @@ def simplify_ext(expr):
     :param expr: A sympy expression.
     :return: Simplified version of the expression.
     """
-    if to_sympy is not None:
-        converted = to_sympy(expr)
-        if converted is not None:
-            expr = converted
     if not isinstance(expr, sympy.Basic):
         return expr
 
@@ -3057,14 +2905,9 @@ def evaluate_optional_arrays(expr, sdfg):
     :param sdfg: SDFG that contains arrays.
     :return: A simplified version of the expression.
     """
-    if to_sympy is not None:
-        converted = to_sympy(expr)
-        if converted is not None:
-            expr = converted
     if not isinstance(expr, sympy.Basic):
         return expr
 
-    # `expr` is sympy here; a foreign sentinel hashes differently and matches nothing.
     none = sympy_symbol("NoneSymbol")
 
     def _process_is(elem: Is | IsNot):
@@ -3405,7 +3248,7 @@ class _SerializedSymbolicParser(ast.NodeVisitor):
     :func:`serialize_symbolic`.
 
     Mints via `sympy_symbol`, not the `symbol` factory: this reads the wire format the sympy
-    serializer wrote, and a foreign leaf in that tree would just convert straight back.
+    serializer wrote.
     """
 
     @staticmethod
@@ -3907,12 +3750,6 @@ def _serialize_sympy_expression(expr: sympy.Basic) -> str:
 
 
 def serialize_symbolic(expr):
-    # A natively-parsed expression serializes through the sympy serializer for the same reason it
-    # prints through the sympy printer: one implementation of DaCe's wire spellings, never two.
-    if to_sympy is not None:
-        converted = to_sympy(expr)
-        if converted is not None:
-            expr = converted
     return _serialize_symbolic_uncached(expr)
 
 
@@ -4113,13 +3950,10 @@ def pystr_to_symbolic(expr, symbol_map=None, simplify=None) -> sympy.Basic:
     # Keep SymExpr intact even when simplify=True, as it carries exact and approximate forms.
     if isinstance(expr, SymExpr):
         return expr
-    # The umbrella also covers a genuine idxalg Expr; sympy.simplify(expr) on one would sympify it
-    # first via the `_sympy_()` protocol, silently downgrading an already-natively-parsed expression
-    # back to real sympy (the seam must never do that) -- use its own `.simplify()` instead.
     if isinstance(expr, SymbolicBasic):
         if simplify is not True:
             return expr
-        return sympy.simplify(expr) if isinstance(expr, sympy.Basic) else expr.simplify()
+        return sympy.simplify(expr)
     # Symbol maps may contain unhashable or mutable caller-specific replacements, so only cache plain parsing.
     if symbol_map is None:
         # The authority is part of the key: the same text names a symbol of a different dtype under
@@ -4162,14 +3996,6 @@ def _pystr_to_symbolic_uncached(expr, symbol_map=None, simplify=None) -> sympy.B
         # Also replaces bitwise operations with user-functions since SymPy does not support bitwise operations.
         if _NEEDS_AST_REWRITE.search(expr):
             expr = unparse(PythonOpToSympyConverter().visit(ast.parse(expr).body[0]))
-
-    # Under the idxalg backend, parse natively instead of building sympy objects. Without this the
-    # backend never engages: `pystr_to_symbolic` is the entry point for essentially every symbolic
-    # string in DaCe, so if it hands back sympy the selected engine is decorative and an A/B measures
-    # sympy against sympy. Restricted to the no-`symbol_map` case (the cached path, and the one that
-    # runs ~104k times per CloudSC load) because a caller-supplied map may hold sympy replacements.
-    if native_parse is not None and not symbol_map and isinstance(expr, str):
-        return native_parse(expr)
 
     # TODO: support SymExpr over-approximated expressions
     if isinstance(expr, str):
@@ -5804,13 +5630,6 @@ def _symstr(
     if isinstance(sym, SymExpr):
         return symstr(sym.expr, arrayexprs, cpp_mode=cpp_mode, dialect=dialect, fp_ctype=fp_ctype, reparsed=reparsed)
 
-    # A natively-parsed (idxalg) expression is rendered by converting back to sympy and reusing the
-    # printer below, rather than by a parallel printer that could drift from DaCe's spellings.
-    if to_sympy is not None:
-        converted = to_sympy(sym)
-        if converted is not None:
-            sym = converted
-
     # Infinity, NaN and booleans are atomic constants: ``sympy_numeric_fix`` rejects
     # the first two and booleans are not ``Number``s, so the generic path below would
     # wrap them in parentheses that no longer round-trip. Print them bare instead.
@@ -5946,12 +5765,6 @@ def replace_array_accesses_with_connectors(
     expr = SymExpr(rhs)
     # SymExpr may wrap; unwrap to the underlying sympy expression for traversal.
     base = expr.expr if isinstance(expr, SymExpr) else expr
-    # A natively-parsed (idxalg) root is not sympy.Basic, so sympy.preorder_traversal below
-    # would degenerate to yielding only the root -- convert first, same as symstr/serialize_symbolic.
-    if to_sympy is not None:
-        converted = to_sympy(base)
-        if converted is not None:
-            base = converted
     printer = DaceSympyPrinter(arrays)
     rewrites: dict[sympy.Basic, sympy.Basic] = {}
     arr_subsets: dict[str, str] = {}
@@ -6086,9 +5899,6 @@ class SympyAwarePickler(pickle.Pickler):
     """
 
     def persistent_id(self, obj):
-        # The umbrella also matches a natively-parsed (idxalg) expression -- its own `str()`/
-        # `pystr_to_symbolic()` round-trip (below, via `_spickle`/`_sunpickle`) stays within
-        # whichever backend produced it, so no sympy conversion is needed here.
         if isinstance(obj, SymbolicBasic):
             # Save sympy expression as srepr
             return ("DaCeSympyExpression", _spickle(obj))
@@ -6345,13 +6155,6 @@ def inequal_symbols(a: sympy.Expr | Any, b: sympy.Expr | Any, facts: Facts | Non
                   come from them, and so do the relations that equate what simplification cannot; without them the
                   comparison knows nothing of either.
     """
-    if to_sympy is not None:
-        converted_a = to_sympy(a)
-        if converted_a is not None:
-            a = converted_a
-        converted_b = to_sympy(b)
-        if converted_b is not None:
-            b = converted_b
     # Check for UndefinedSymbol in either expression
     if isinstance(a, sympy.Basic):
         for atom in a.atoms():
@@ -6397,11 +6200,6 @@ def equal(a: SymbolicType, b: SymbolicType, is_length: bool = True) -> bool | No
     """
 
     args = [arg.expr if isinstance(arg, SymExpr) else arg for arg in (a, b)]
-    if to_sympy is not None:
-        for i, arg in enumerate(args):
-            converted = to_sympy(arg)
-            if converted is not None:
-                args[i] = converted
 
     # Check for UndefinedSymbol in either expression
     if isinstance(args[0], sympy.Basic):

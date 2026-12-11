@@ -91,7 +91,7 @@ class VectorInferenceGraph:
                                     or an `AccessNode` to either `InferenceNode.Scalar` or `InferenceNode.Vector`.
         :param flags: Additional flags to limit the vectorization.
         """
-        # Composition, not inheritance: graphlib.DiGraph() is a backend-selecting FACTORY, so there
+        # Composition, not inheritance: graphlib.DiGraph() is a plain factory, so there
         # is no stable class to subclass (see dace/graphlib/__init__.py).
         self.graph = graphlib.DiGraph()
         self.sdfg = sdfg

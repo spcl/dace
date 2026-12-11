@@ -35,6 +35,32 @@ OUT_PREFIX = "_out_"
 #: Hex digits of a link environment's name digest.
 DIGEST_DIGITS = 16
 
+__all__ = [
+    "IN_PREFIX",
+    "OUT_PREFIX",
+    "DIGEST_DIGITS",
+    "CallSite",
+    "ExpandDaceReference",
+    "ExpandExternCall",
+    "ExternalCall",
+    "call_site",
+    "data_name",
+    "data_param",
+    "declared_call_args",
+    "derive_signature",
+    "external_calls",
+    "in_conn",
+    "kernel_bodies",
+    "link_environment",
+    "nested_sdfg_order",
+    "one_element",
+    "out_conn",
+    "parameters",
+    "params_and_args",
+    "declared_call_args",
+    "symbol_param",
+]
+
 
 def in_conn(name: str) -> str:
     return IN_PREFIX + name
@@ -90,9 +116,12 @@ def call_site(node: "ExternalCall", state: dace.SDFGState) -> CallSite:
     return site
 
 
-def nested_sdfg_order(node: "ExternalCall", state: dace.SDFGState, symbols: Sequence[str]) -> list[str]:
+def nested_sdfg_order(
+    node: "ExternalCall", state: dace.SDFGState, symbols: Sequence[str], site: CallSite | None = None
+) -> list[str]:
     """DaCe's nested-SDFG argument order: read-only inputs, then outputs, each by name, then ``symbols`` by name."""
-    site = call_site(node, state)
+    if site is None:
+        site = call_site(node, state)
     names = dict.fromkeys(data_name(conn) for conn in site.descriptors)
     inputs = sorted(name for name in names if name not in site.outputs)
     return inputs + sorted(site.outputs) + sorted(s for s in symbols if s not in names)
@@ -128,7 +157,9 @@ def symbol_param(arg: str, defined: dict[str, dtypes.typeclass], sdfg: dace.SDFG
     return f"{defined[arg].ctype} {arg}"
 
 
-def params_and_args(node: "ExternalCall", state: dace.SDFGState) -> tuple[list[str], list[str]]:
+def params_and_args(
+    node: "ExternalCall", state: dace.SDFGState, site: CallSite | None = None
+) -> tuple[list[str], list[str]]:
     """The C parameters and the call arguments, in ``node.abi_order``. C linkage matches the name alone, so a
     wrong order links cleanly and swaps buffers."""
     order = list(node.abi_order)
@@ -137,7 +168,8 @@ def params_and_args(node: "ExternalCall", state: dace.SDFGState) -> tuple[list[s
             f"ExternalCall {node.name!r} has no abi_order; ExternCall must call the linked symbol "
             "in the order it was compiled with"
         )
-    site = call_site(node, state)
+    if site is None:
+        site = call_site(node, state)
     connected = {data_name(conn) for conn in site.descriptors}
     defined = state.symbols_defined_at(node) if any(arg not in connected for arg in order) else {}
     params: list[str] = []
@@ -152,9 +184,9 @@ def params_and_args(node: "ExternalCall", state: dace.SDFGState) -> tuple[list[s
     return params, call_args
 
 
-def derive_signature(node: "ExternalCall", state: dace.SDFGState) -> str:
+def derive_signature(node: "ExternalCall", state: dace.SDFGState, site: CallSite | None = None) -> str:
     """The parameter list of ``node``'s entry in ``abi_order``, typed by the parent state's descriptors."""
-    return ", ".join(params_and_args(node, state)[0])
+    return ", ".join(params_and_args(node, state, site)[0])
 
 
 def parameters(signature: str) -> list[str]:
@@ -171,24 +203,20 @@ def parameters(signature: str) -> list[str]:
     return found + [signature[start:].strip()]
 
 
-def parameter_count(signature: str) -> int:
-    return len(parameters(signature))
-
-
-def declared_call_args(signature: str, call_args: list[str], site: CallSite) -> list[str]:
-    """``call_args`` passed as ``signature`` declares each parameter. A built library keeps the ABI it was compiled
+def declared_call_args(declared: list[str], call_args: list[str], site: CallSite) -> list[str]:
+    """``call_args`` passed as ``declared`` parameters describe them. A built library keeps the ABI it was compiled
     with while the parent's descriptors may change afterwards (a read-only Scalar the library takes by value becomes
     a length-one Array before a GPU copy), so a by-value parameter takes the element's value and a pointer parameter
     a Scalar's address, whichever form the parent now has."""
-    declared: list[str] = []
-    for param, call_arg in zip(parameters(signature), call_args, strict=True):
+    rewritten: list[str] = []
+    for param, call_arg in zip(declared, call_args, strict=True):
         by_value = "*" not in param
         if by_value and call_arg.startswith("&"):
             call_arg = call_arg[1:]
         elif not by_value and call_arg in site.scalars:
             call_arg = f"&{call_arg}"
-        declared.append(call_arg)
-    return declared
+        rewritten.append(call_arg)
+    return rewritten
 
 
 def link_environment(lib_path: str, link_flags: Sequence[str]) -> type:
@@ -246,15 +274,16 @@ class ExpandExternCall(ExpandTransformation):
     def expansion(node: "ExternalCall", parent_state: dace.SDFGState, parent_sdfg: dace.SDFG) -> nodes.Tasklet:
         if not node.lib_path or not node.symbol:
             raise ValueError(f"ExternalCall {node.name!r} needs lib_path and symbol for ExternCall")
-        params, call_args = params_and_args(node, parent_state)
+        site = call_site(node, parent_state)
+        params, call_args = params_and_args(node, parent_state, site)
         signature = node.signature or ", ".join(params)
-        if parameter_count(signature) != len(call_args):
+        declared = parameters(signature)
+        if len(declared) != len(call_args):
             raise ValueError(
-                f"ExternalCall {node.name!r}: signature ({signature}) has {parameter_count(signature)} "
+                f"ExternalCall {node.name!r}: signature ({signature}) has {len(declared)} "
                 f"parameters, abi_order {len(call_args)}"
             )
-        site = call_site(node, parent_state)
-        call_args = declared_call_args(signature, call_args, site)
+        call_args = declared_call_args(declared, call_args, site)
         # ``extern "C"`` is a C++ construct; a CPF C unit already has C's linkage.
         linkage = "" if cpf_lowering.standalone_c() else 'extern "C" '
         call = f"{node.symbol}({', '.join(call_args)});"
@@ -335,15 +364,21 @@ class ExternalCall(nodes.LibraryNode):
     def free_symbols(self) -> set[str]:
         """The symbols the call passes by value: every ``abi_order`` argument no connector carries. A data name among
         them is no symbol of the parent, which drops it."""
-        connected = self.in_connectors.keys() | self.out_connectors.keys()
+        connected = self.connector_names()
         return super().free_symbols | {arg for arg in self.abi_order if arg not in connected}
+
+    def connector_names(self) -> set[str]:
+        """The call's connector names (``_in_<name>``/``_out_<name>``), as ``free_symbols`` and ``rename_symbols``
+        compare them: an ``abi_order`` entry is a bare data or symbol name, so a data name among the free symbols
+        is no symbol of the parent, which drops it."""
+        return set(self.in_connectors) | set(self.out_connectors)
 
     def rename_symbols(self, repl: dict[str, str]) -> None:
         """A symbol argument has one name on both sides of the call, so the nest follows ``abi_order``, which
         ``repl`` renames next; only a name can replace an argument."""
         if self.standalone_sdfg is None:
             return
-        connected = self.in_connectors.keys() | self.out_connectors.keys()
+        connected = self.connector_names()
         renames = {
             arg: str(repl[arg])
             for arg in self.abi_order

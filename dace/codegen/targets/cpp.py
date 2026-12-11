@@ -59,11 +59,8 @@ def mangle_dace_state_struct_name(sdfg: SDFG | str) -> str:
 
 def const_scalar_by_value() -> bool:
     """Whether a read-only scalar binds by const value (``const T x``) instead of by const reference. True for
-    standalone C, and under the readable generator when ``compiler.cpu.codegen_params.const_scalar_abi`` is
-    ``by_value``."""
-    return cpf_lowering.standalone_c() or (
-        common.readable_cpu() and Config.get("compiler", "cpu", "codegen_params", "const_scalar_abi") == "by_value"
-    )
+    standalone C, which has no reference spelling."""
+    return cpf_lowering.standalone_c()
 
 
 def copy_expr(

@@ -30,7 +30,6 @@ from dace.sdfg.construction_utils import (
 from dace.sdfg.graph import Edge, MultiConnectorEdge
 from dace.sdfg.sdfg import InterstateEdge
 from dace.sdfg.state import ConditionalBlock, ControlFlowRegion, LoopRegion, SymbolResolver
-from dace.symbolic_engine import to_sympy
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation.dataflow.fuse_identical_connectors import fuse_identical_connectors_around_branches
 from dace.transformation.helpers import get_parent_map_and_loop_scopes
@@ -58,10 +57,6 @@ def replace_element_reads_with_connectors(
     names = OrderedSet(reads)
     parsed = symbolic.SymExpr(text)
     base = parsed.expr if isinstance(parsed, symbolic.SymExpr) else parsed
-    if to_sympy is not None:
-        converted = to_sympy(base)
-        if converted is not None:
-            base = converted
     printer = symbolic.DaceSympyPrinter(OrderedSet(arrays))
     connectors: dict[tuple[str, str | None], str] = {}
     rewrites: dict[sympy.Basic, sympy.Basic] = {}

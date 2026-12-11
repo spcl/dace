@@ -109,13 +109,6 @@ NOT_INLINABLE = re.compile(r"(?m)^[ \t]*#")
 VALUE_SCALAR_STORAGES = (dtypes.StorageType.Register, dtypes.StorageType.Default, dtypes.StorageType.CPU_Heap)
 
 
-def scalar_decl() -> str:
-    """Where a mutable scope scalar is declared, per ``codegen_params.scalar_decl``: ``eager`` (``T x;`` at the top of
-    its scope), ``late`` (``T x;`` right before its first use) or ``late_fused`` (the default: ``T x = expr;``, the
-    declaration is the first write, ``const T x = expr;`` when it is the only one)."""
-    return Config.get("compiler", "cpu", "codegen_params", "scalar_decl")
-
-
 #: A one-trip map in a thread team, which renders as thread 0's block.
 THREAD_ZERO = (
     LoopClass.SEQUENTIAL.prefix
@@ -446,10 +439,9 @@ class ExperimentalCPUCodeGen(CPUCodeGen):
         self._body_declarations: dict[int, set[str]] = {}
         # id(C++ tasklet) -> {connector: inlined access}; listed connectors skip their copy-in/out.
         self._cpp_inline: dict[int, dict[str, str]] = {}
-        # scalar_decl = late: a mutable scope-lifetime value scalar whose ``T x;`` declaration
-        # was deferred by allocate_array is held here until the first tasklet that uses it is emitted
-        # (see late_declarable_scalar / emit_pending_late_decls). ptrname -> declaration info. Empty in
-        # the default ``eager`` mode, so the emit hook is a no-op and the output stays byte-identical.
+        # A mutable scope-lifetime value scalar whose ``T x;`` declaration was deferred by
+        # allocate_array is held here until the first tasklet that uses it is emitted
+        # (see late_declarable_scalar / emit_pending_late_decls). ptrname -> declaration info.
         self._late_pending: dict[tuple[int, str], dict] = {}
         # Deferral-gate caches keyed by id() of frozen codegen-time objects; None means "not analysable".
         self._eager_alloc_scopes: dict[tuple[int, str], list] | None = None
@@ -985,11 +977,8 @@ class ExperimentalCPUCodeGen(CPUCodeGen):
 
     def array_pointer_declarator(self, name: str, nodedesc: dt.Data) -> str:
         """``T* __restrict__ name`` for a heap array pointer; no ``__restrict__`` for a ``may_alias``
-        descriptor or when ``compiler.cpu.codegen_params.heap_ptr_restrict`` is ``none``."""
-        emit_restrict = (
-            not nodedesc.may_alias
-            and Config.get("compiler", "cpu", "codegen_params", "heap_ptr_restrict") == "restrict"
-        )
+        descriptor."""
+        emit_restrict = not nodedesc.may_alias
         restrict = "__restrict__ " if emit_restrict else ""
         return "%s* %s%s" % (nodedesc.dtype.ctype, restrict, name)
 
@@ -1145,7 +1134,7 @@ class ExperimentalCPUCodeGen(CPUCodeGen):
             "setzero": setzero,
             "tasklets": {id(t) for t in scope_tasklets},
             "writers": writers,
-            "fusable": scalar_decl() == "late_fused" and not setzero,
+            "fusable": not setzero,
         }
         return True
 
@@ -1157,9 +1146,6 @@ class ExperimentalCPUCodeGen(CPUCodeGen):
         scope. Two refusals cover all remaining uses: the allocation planner's scope for the eager
         declaration must be that scope (:meth:`eager_allocation_scope`), and nothing but those accesses
         and tasklets may mention the name (:meth:`name_owners`)."""
-        # ``late_fused`` also needs the eager declaration skipped, and first use is the nearest correct place.
-        if scalar_decl() == "eager":
-            return None
         if not isinstance(desc, dt.Scalar) or isinstance(desc, (dt.View, dt.Reference, dt.Stream)):
             return None
         if not desc.transient or node.data in sdfg.constants_prop:
@@ -1323,7 +1309,7 @@ class ExperimentalCPUCodeGen(CPUCodeGen):
 
     def fuse_pending_decl(self, tasklet, line: str) -> str:
         """Fold a pending declaration into ``line``, the brace-free statement of ``tasklet`` (``x = expr;``
-        becomes ``T x = expr;``). Unchanged unless ``scalar_decl`` is ``late_fused`` and the text itself
+        becomes ``T x = expr;``). Unchanged unless the text itself
         spells the scalar's first write."""
         for key, info in list(self._late_pending.items()):
             if not info["fusable"] or id(tasklet) not in info["writers"]:
