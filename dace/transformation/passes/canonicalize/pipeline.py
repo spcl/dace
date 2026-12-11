@@ -19,7 +19,6 @@ from dace.transformation.dataflow.mapreduce import MapReduceFusion, MapWCRFusion
 from dace.transformation.dataflow.nested_map_fission import NestedMapFission
 from dace.transformation.dataflow.redundant_array import RedundantArray, RedundantMapReadCopy
 from dace.transformation.dataflow.trivial_map_elimination import TrivialMapElimination
-from dace.transformation.interstate.condition_fusion import ConditionFusion
 from dace.transformation.interstate.move_if_into_map import MoveIfIntoMap
 from dace.transformation.interstate.move_map_invariant_if_up import MoveMapInvariantIfUp
 from dace.transformation.interstate.trivial_loop_elimination import TrivialLoopElimination
@@ -65,7 +64,6 @@ from dace.transformation.passes.canonicalize.level_scheduled_loops import LevelS
 from dace.transformation.passes.canonicalize.loop_distribution import DistributeProducerConsumerLoop, PerfectLoopNesting
 from dace.transformation.passes.canonicalize.merge_duplicate_reads import MergeDuplicateReads
 from dace.transformation.passes.canonicalize.merge_duplicate_scalars import MergeDuplicateScalars
-from dace.transformation.passes.canonicalize.merge_guards import MergeGuards
 from dace.transformation.passes.canonicalize.move_loop_into_map_gated import MoveLoopIntoMapGated
 from dace.transformation.passes.canonicalize.normalization.iteration_domains import NormalizeIterationDomains
 from dace.transformation.passes.canonicalize.normalization.normalize_integer_division import NormalizeIntegerDivision
@@ -450,13 +448,6 @@ class PhaseFixpoint(ppl.Pass):
         return rounds or None
 
 
-def matching_condition_fusion() -> ConditionFusion:
-    """ConditionFusion of consecutive conditionals on one predicate only, no cartesian product of branches."""
-    fusion = ConditionFusion()
-    fusion.matching_only = True
-    return fusion
-
-
 def rail(label: str = CLEANUP) -> Stages:
     """The between-phase cleanup: flatten single-state bodies (an un-inlined body reports whole-array memlets),
     then the structural cleanup."""
@@ -823,7 +814,6 @@ def maximal_fusion(target: str, after: Callable[[], list[ppl.Pass]] | None = Non
             MoveLoopIntoMapGated(target=target),
             *(unit for stage_label, unit in _inline_single_state(RECOMPOSE)),
             PhaseFixpoint("fusion", inner_round, FUSION_INNER_ROUNDS),
-            MergeGuards(),
             # An if/else of two same-range maps becomes one selecting map, its guard trivial for the fold below (row 5)
             NormalizeGuards(),
             # A conditional whose neighbours fusion only now made maps moves into its maps for the next round
@@ -911,9 +901,6 @@ def finish() -> Stages:
     # A guard fusion left alone in a map body that reads no map parameter goes above the map, one clean map per branch
     # (owner ruling 12-02, r4); after fusion, so moving ifs into maps still joins them with their producers first
     s += [(HOIST_GUARDS, MoveMapInvariantIfUp()), *rail(HOIST_GUARDS)]
-    # A hoisted guard joins the conditional before it on the same predicate: a scatter's checked map lands in the
-    # branch with its producers, so a fallback branch's write only the checked map reads is dead there
-    s += [(HOIST_GUARDS, PatternMatchAndApplyRepeated([matching_condition_fusion()]))]
     s += [
         (FINISH, OptionalArrayInference()),
         (FINISH, ConvertLengthOneArraysToScalars(single_element=True)),

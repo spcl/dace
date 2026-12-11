@@ -391,7 +391,7 @@ class NormalizeMapBody(ppl.Pass):
 
         # Fold redundant boundary connectors / symbol-mapping aliases the merge introduced, so same-condition guards
         # from independent-but-identical reads (``g[i]`` in both siblings) become syntactically identical and the
-        # follow-up ConditionFusion folds them instead of building a cartesian product.
+        # follow-up NormalizeGuards row 4 folds them instead of building a cartesian product.
         _dedup_boundary_aliases(state, keep)
 
         # ``base.add_node`` re-homed every nested SDFG the tail carried and spliced the CFG list in place.

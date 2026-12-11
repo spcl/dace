@@ -89,7 +89,7 @@ def test_coexisting_index_guards_fuse_by_target(target, expected_maps):
     guards coexist inside it.
 
     Once fused the two guards are consecutive but test different
-    predicates, so ``MergeGuards`` keeps them apart: merging them would copy
+    predicates, so the row-4 merge keeps them apart: merging them would copy
     a body per combination of branches. What must hold is that both guard
     predicates still gate their own store, i.e. the surviving conditions
     together depend on exactly the two map parameters."""

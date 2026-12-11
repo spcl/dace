@@ -1075,7 +1075,7 @@ class MapFusionVertical(transformation.SingleStateTransformation):
                     return None
                 # A conditional writer fused into a consumer under another guard wraps the consumer's statements in the
                 #  writer's guard, one nested SDFG each: warpx's per-particle maps went from 37 to 1603 nested SDFGs,
-                #  1.7x slower. Under the same guard the two bodies merge into one (`NormalizeMapBody`, `MergeGuards`).
+                #  1.7x slower. Under the same guard the two bodies merge into one (`NormalizeMapBody`, row 4).
                 if writes_conditionally(state, producer_edge) and not self.guarded_alike(
                     state, producer_edge, second_map_entry
                 ):

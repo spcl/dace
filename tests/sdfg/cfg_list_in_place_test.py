@@ -192,9 +192,9 @@ def nest_a_map(sdfg):
 
 
 def merge_guards(sdfg):
-    from dace.transformation.passes.canonicalize.merge_guards import MergeGuards
+    from dace.transformation.passes.canonicalize.guards import merge_equal_or_opposite_guards
 
-    MergeGuards().apply_pass(sdfg, {})
+    merge_equal_or_opposite_guards(sdfg)
 
 
 def move_ifs_into_loops(sdfg):

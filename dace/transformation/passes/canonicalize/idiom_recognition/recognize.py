@@ -34,7 +34,6 @@ from dace.transformation.passes.canonicalize.idiom_recognition.loop_to_stream_co
 from dace.transformation.passes.canonicalize.idiom_recognition.mask_guarded_accumulation import (
     MaskGuardedAccumulation,
 )
-from dace.transformation.passes.canonicalize.merge_guards import MergeGuards
 from dace.transformation.passes.canonicalize.symmetrize import LiftSymmetrize
 from dace.transformation.passes.loop_to_reduce import LoopToReduce
 
@@ -68,8 +67,8 @@ def recognizers(lift: bool, lift_copy: bool, interchange_carry_with_map: bool, t
     # LiftPreprocess prepares the scans below; the reductions LoopToReduce lifts do not need it
     units += [DeadCarriedStoreElimination(peel=False), recurrences[0], LiftPreprocess(), *recurrences[1:5]]
     if target == "gpu":
-        # One guard per nest, then its gathered products become one batched call the compaction below feeds
-        units += [MergeGuards(), LoopToEinsum(gathered=True)]
+        # Its gathered products become one batched call the compaction below feeds
+        units += [LoopToEinsum(gathered=True)]
     # S1/S2/S4 take the seed, combine, and chained-accumulation sites; the family normalizes only its own lifts.
     units += [LoopToStreamCompaction(), recurrences[5], recurrences[6]]
     return units

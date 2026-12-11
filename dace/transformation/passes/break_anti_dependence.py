@@ -68,7 +68,7 @@ from dace.sdfg.replace import replace_dict
 from dace.sdfg.state import LoopRegion, SymbolResolver, is_written
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation.passes.analysis import canon_stats, loop_analysis, smt_dependence
-from dace.transformation.passes.canonicalize.merge_guards import attached
+from dace.transformation.passes.canonicalize.guards import attached
 from dace.transformation.passes.loop_fission import single_compute_state
 from dace.transformation.passes.loop_specialization import specialize_loop_under_relations
 from dace.transformation.passes.parallelization.facts import SolverFacts

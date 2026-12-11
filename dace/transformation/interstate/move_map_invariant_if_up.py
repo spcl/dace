@@ -73,7 +73,6 @@ from dace.transformation import transformation
 from dace.transformation.helpers import nest_state_subgraph, state_fission
 from dace.transformation.interstate.move_loop_invariant_if_up import MoveLoopInvariantIfUp, decide_known_guards
 from dace.transformation.passes.analysis.analysis import names_read_by_text
-from dace.transformation.passes.canonicalize.merge_guards import MergeGuards
 
 
 def _identifiers(expr: str) -> set[str]:
@@ -964,11 +963,14 @@ def hoist_invariant_guards(sdfg: SDFG, require_full_hoist: bool) -> None:
     :param require_full_hoist: Hoist a guard only if it leaves every enclosing scope (GPU: a guard stalled between
                                two maps splits the kernel).
     """
+    # ``guards`` imports this module (NormalizeGuards row 2 delegates here), so its row-4 merge is imported here
+    # rather than at module top, where the cycle would see a half-loaded ``guards`` module.
+    from dace.transformation.passes.canonicalize.guards import merge_equal_or_opposite_guards
     from dace.transformation.passes.canonicalize.pipeline import maximal_fusion
 
     # A map body holding equal consecutive guards (fused guarded maps) is one guard to the hoist only once merged:
     # warpx kept 36 per-particle maps under ``if bx_type == 1 and depos_order == k`` unhoisted.
-    MergeGuards().apply_pass(sdfg, {})
+    merge_equal_or_opposite_guards(sdfg)
     hoisted = MoveLoopInvariantIfUp(require_full_hoist=require_full_hoist).apply_pass(sdfg, {})
     hoisted_out_of_maps = MoveMapInvariantIfUp(require_full_hoist=require_full_hoist).apply_pass(sdfg, {})
     # Each unswitched copy knows its guard's value: inner guards testing it again are decided.

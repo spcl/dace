@@ -4,7 +4,7 @@
 Canonicalization pushes ``if K > 0`` into every statement loop, so a producer ``t[i] = ...`` and its consumer
 ``c[i] = t[i] ...`` become two maps whose bodies each hold the guard. The producer's write is conditional (a dynamic
 memlet), which vertical fusion refuses unless every reader runs under a provably equal guard; then
-``NormalizeMapBody`` sequences the two bodies, ``MergeGuards`` folds the guards, and the one guard, which no
+``NormalizeMapBody`` sequences the two bodies, row 4 folds the guards, and the one guard, which no
 iteration changes, goes above the map (owner ruling 12-02, r4).
 """
 
