@@ -60,7 +60,61 @@ def test_records_are_no_tiles(collapse: bool) -> None:
     assert UntileMaps().apply_pass(sdfg, {}) is None
 
 
+@dace.program
+def tiled_map_pair_sum(a: dace.float64[N], b: dace.float64[N]):
+    for t in dace.map[0:N:4]:
+        for p in dace.map[0:4]:
+            b[t + p] = a[t + p] * 2.0
+
+
+def test_untile_map_pair_through_nested_sdfg_formal_named_like_inner() -> None:
+    """A nested SDFG in the inner Map scope whose formal is named ``p``, mapped from ``t + p``: the shallow
+    substitution rewrites the mapping to the widened ``p`` and leaves the interior ``x[p]``/``y[p]`` untouched."""
+    sdfg = tiled_map_pair_sum.to_sdfg(simplify=True)
+    state = next(iter(sdfg.states()))
+    p_entry = next(n for n in state.nodes() if isinstance(n, nodes.MapEntry) and list(n.map.params) == ["p"])
+    p_exit = state.exit_node(p_entry)
+    remove = {
+        n
+        for n in state.nodes()
+        if isinstance(n, nodes.Tasklet) or (isinstance(n, nodes.AccessNode) and n.data in ("a_index", "b_slice"))
+    }
+    for edge in list(state.edges()):
+        if edge.src in remove or edge.dst in remove:
+            state.remove_edge(edge)
+    for node in list(remove):
+        state.remove_node(node)
+    inner = dace.SDFG("inner")
+    inner.add_symbol("N", dace.int64)
+    inner.add_array("x", [N], dace.float64)
+    inner.add_array("y", [N], dace.float64)
+    inner.add_symbol("p", dace.int64)
+    inner_state = inner.add_state("is")
+    inner_read = inner_state.add_read("x")
+    inner_write = inner_state.add_write("y")
+    inner_tasklet = inner_state.add_tasklet("t", {"inp"}, {"out"}, "out = inp * 2.0")
+    inner_state.add_edge(inner_read, None, inner_tasklet, "inp", dace.Memlet("x[p]"))
+    inner_state.add_edge(inner_tasklet, "out", inner_write, None, dace.Memlet("y[p]"))
+    inner.validate()
+    nested = state.add_nested_sdfg(inner, {"x"}, {"y"}, symbol_mapping={"p": "t + p"})
+    state.add_edge(p_entry, "OUT_a", nested, "x", dace.Memlet("a[p + t]"))
+    state.add_edge(nested, "y", p_exit, "IN_b", dace.Memlet("b[p + t]"))
+    sdfg.validate()
+
+    assert UntileMaps().apply_pass(sdfg, {}) == 1
+    sdfg.validate()
+    (entry,) = map_entries(sdfg)
+    assert list(entry.map.params) == ["p"]
+    assert str(nested.symbol_mapping["p"]) == "p"
+    assert [str(edge.data) for edge in inner_state.edges()] == ["x[p]", "y[p]"]
+    a = np.arange(16, dtype=np.float64)
+    b = np.zeros(16)
+    sdfg(a=a, b=b, N=16)
+    np.testing.assert_allclose(b, 2 * a)
+
+
 if __name__ == "__main__":
+    test_untile_map_pair_through_nested_sdfg_formal_named_like_inner()
     test_untile_scaled_tile_counter(False)
     test_untile_scaled_tile_counter(True)
     test_records_are_no_tiles(False)

@@ -1280,6 +1280,47 @@ def test_a_tile_loop_left_by_break_is_not_collapsed():
     assert a.tolist() == [1, 0, 0, 0, 1, 1, 1, 1]
 
 
+def test_case_a_through_nested_sdfg_formal_named_like_outer():
+    """A nested SDFG in the inner loop body whose formal is named ``i``, mapped from ``i + ii``: the shallow
+    substitution rewrites the mapping to the collapsed loop variable and leaves the interior ``x[i]`` untouched."""
+    sdfg = dace.SDFG("untile_nested_loop")
+    sdfg.add_array("a", [16], dace.float64)
+    sdfg.add_array("b", [16], dace.float64)
+    outer = LoopRegion("outer", "i < 16", "i", "i = 0", "i = i + 4")
+    sdfg.add_node(outer, is_start_block=True)
+    inner_loop = LoopRegion("inner", "ii < 4", "ii", "ii = 0", "ii = ii + 1")
+    outer.add_node(inner_loop, is_start_block=True)
+    state = inner_loop.add_state("body", is_start_block=True)
+    read = state.add_read("b")
+    write = state.add_write("a")
+    inner = dace.SDFG("inner")
+    inner.add_array("x", [16], dace.float64)
+    inner.add_array("y", [16], dace.float64)
+    inner.add_symbol("i", dace.int64)
+    inner_state = inner.add_state("is")
+    inner_read = inner_state.add_read("x")
+    inner_write = inner_state.add_write("y")
+    inner_tasklet = inner_state.add_tasklet("t", {"inp"}, {"out"}, "out = inp * 2.0")
+    inner_state.add_edge(inner_read, None, inner_tasklet, "inp", dace.Memlet("x[i]"))
+    inner_state.add_edge(inner_tasklet, "out", inner_write, None, dace.Memlet("y[i]"))
+    inner.validate()
+    nested = state.add_nested_sdfg(inner, {"x"}, {"y"}, symbol_mapping={"i": "i + ii"})
+    state.add_edge(read, None, nested, "x", dace.Memlet("b[i + ii]"))
+    state.add_edge(nested, "y", write, None, dace.Memlet("a[i + ii]"))
+    sdfg.validate()
+
+    assert UntileLoops().apply_pass(sdfg, {}) == 1
+    sdfg.validate()
+    loops = _loops(sdfg)
+    assert len(loops) == 1 and loops[0].loop_variable.startswith("_untile_k_")
+    assert str(nested.symbol_mapping["i"]) == loops[0].loop_variable
+    assert [str(edge.data) for edge in inner_state.edges()] == ["x[i]", "y[i]"]
+    b = np.arange(16, dtype=np.float64)
+    a = np.zeros(16)
+    sdfg(a=a, b=b)
+    assert np.allclose(a, 2 * b)
+
+
 if __name__ == "__main__":
     test_fresh_iterator_never_reuses_an_unrolled_loops_name()
     for program in NOT_UNTILABLE:
@@ -1318,3 +1359,4 @@ if __name__ == "__main__":
     test_a_clamped_tile_with_swapped_inner_axes_collapses()
     test_a_four_level_cascade_of_nested_clamps_collapses_completely()
     test_a_tile_loop_left_by_break_is_not_collapsed()
+    test_case_a_through_nested_sdfg_formal_named_like_outer()

@@ -21,6 +21,7 @@ from dace.transformation import transformation as xf
 from dace.transformation.dataflow.trivial_map_elimination import TrivialMapElimination
 from dace.transformation.passes.analysis import loop_analysis
 from dace.transformation.passes.canonicalize.fresh_names import lowest_free_suffix
+from dace.transformation.passes.canonicalize.normalization.substitute_iterator import replace_iterator
 from dace.transformation.passes.canonicalize.tracked_assumptions import record_assumption
 
 #: Prefix for the synthesised unit-stride iterator that replaces the (i, ii) pair.
@@ -633,7 +634,13 @@ def untile_map_pair(sdfg: SDFG, state: SDFGState, pair: MapTilePair) -> None:
             1,
         )
         inner.map.range = subsets.Range(ranges)
-        state.scope_subgraph(inner).replace_dict({inner_var: f"(({inner_var}) - {pair.K_expr} * ({outer_var}))"})
+        replace_iterator(
+            inner,
+            state,
+            inner_var,
+            symbolic.pystr_to_symbolic(f"(({inner_var}) - {pair.K_expr} * ({outer_var}))"),
+            descend_into_nested_sdfgs=False,
+        )
         outer_ranges = list(outer.map.range.ranges)
         outer_ranges[pair.dim] = (begin, begin, 1)
         outer.map.range = subsets.Range(outer_ranges)
@@ -652,7 +659,13 @@ def untile_map_pair(sdfg: SDFG, state: SDFGState, pair: MapTilePair) -> None:
     inner.map.range = subsets.Range(ranges)
     if pair.case == "A":
         # ``outer + inner`` becomes the widened ``inner``; the audit makes ``outer`` cancel.
-        state.scope_subgraph(inner).replace_dict({inner_var: f"(({inner_var}) - ({outer_var}))"})
+        replace_iterator(
+            inner,
+            state,
+            inner_var,
+            symbolic.pystr_to_symbolic(f"(({inner_var}) - ({outer_var}))"),
+            descend_into_nested_sdfgs=False,
+        )
     outer_ranges = list(outer.map.range.ranges)
     outer_ranges[pair.dim] = (begin, begin, 1)
     outer.map.range = subsets.Range(outer_ranges)
@@ -699,7 +712,13 @@ def untile_scaled_dimensions(state: SDFGState, entry: nodes.MapEntry, counter: i
     begin, end, _ = entry.map.range.ranges[counter]
     ranges = list(entry.map.range.ranges)
     ranges[point] = (symbolic.simplify(scale * begin), symbolic.simplify(scale * (end + 1) - 1), 1)
-    state.scope_subgraph(entry).replace_dict({point_var: f"(({point_var}) - {scale} * ({counter_var}))"})
+    replace_iterator(
+        entry,
+        state,
+        point_var,
+        symbolic.pystr_to_symbolic(f"(({point_var}) - {scale} * ({counter_var}))"),
+        descend_into_nested_sdfgs=False,
+    )
     del ranges[counter]
     params = list(entry.map.params)
     del params[counter]
@@ -851,11 +870,17 @@ class UntileLoops(ppl.Pass):
         ii_sym = inner.loop_variable
         if case == "A":
             # ``i + ii`` -> ``k``.
-            inner.replace_dict({ii_sym: f"({k_var}) - ({i_sym})"})
-            inner.replace_dict({i_sym: "0"})
+            replace_iterator(
+                inner,
+                None,
+                ii_sym,
+                symbolic.pystr_to_symbolic(f"({k_var}) - ({i_sym})"),
+                descend_into_nested_sdfgs=False,
+            )
+            replace_iterator(inner, None, i_sym, symbolic.pystr_to_symbolic("0"), descend_into_nested_sdfgs=False)
         else:
             # Case B: ``ii`` -> ``k``; ``i`` doesn't appear in any memlet.
-            inner.replace_dict({ii_sym: k_var})
+            replace_iterator(inner, None, ii_sym, symbolic.pystr_to_symbolic(k_var), descend_into_nested_sdfgs=False)
 
         # Splice the inner's body blocks into the inner's parent CFR (which may be ``outer`` directly for single-level
         # untile, or a nested intermediate LoopRegion for multi-dim untile).

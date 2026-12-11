@@ -22,6 +22,7 @@ def replace_node_properties(
     sdfg: SDFG | None,
     old: str,
     new_value: sympy.Basic,
+    descend_into_nested_sdfgs: bool = True,
 ) -> None:
     """``replace_properties_dict`` on ``node``, except a nested symbol mapping that binds ``old`` itself.
 
@@ -36,10 +37,12 @@ def replace_node_properties(
     :param sdfg: The SDFG declaring the replacement's symbols, for typed re-minting.
     :param old: The iterator to replace.
     :param new_value: What ``old`` reads as now.
+    :param descend_into_nested_sdfgs: Whether a self-bound mapping is kept (deep mode); shallow callers rewrite it.
     """
     saved: sympy.Basic | None = None
     binds_old = (
-        isinstance(node, nodes.NestedSDFG)
+        descend_into_nested_sdfgs
+        and isinstance(node, nodes.NestedSDFG)
         and old in node.symbol_mapping
         and any(str(sym) == old for sym in new_value.free_symbols)
     )
@@ -51,7 +54,11 @@ def replace_node_properties(
 
 
 def replace_iterator(
-    scope: LoopRegion | nodes.MapEntry, state: SDFGState | None, old: str, new_value: sympy.Basic
+    scope: LoopRegion | nodes.MapEntry,
+    state: SDFGState | None,
+    old: str,
+    new_value: sympy.Basic,
+    descend_into_nested_sdfgs: bool = True,
 ) -> None:
     """Replace iterator ``old`` by ``new_value`` everywhere the body of ``scope`` reads it.
 
@@ -59,29 +66,32 @@ def replace_iterator(
     assigned keys), nested symbol maps, and the map ranges, loop headers and branch conditions nested below ``scope``.
     Kept: ``scope``'s own range or loop header (the caller owns the domain rewrite) and every data descriptor
     (scope-local members move those themselves once they proved the descriptors are scope-local).
+    With ``descend_into_nested_sdfgs=False`` a nested SDFG is rewritten only through its node properties
+    (symbol mapping included, self-bound guard bypassed) and its interior is left alone, as untile requires.
 
     :param scope: The loop whose body, or the map entry whose scope, reads ``old``.
     :param state: The state holding ``scope`` for a map, ``None`` for a loop.
     :param old: The iterator to replace.
     :param new_value: What ``old`` reads as now, e.g. ``i + b`` once a rebase moved the begin into the body.
+    :param descend_into_nested_sdfgs: Whether to substitute inside nested SDFGs below ``scope``.
     """
     repl = {old: symstr(new_value)}
     symrepl = {pystr_to_symbolic(old): new_value}
     if isinstance(scope, LoopRegion):
-        replace_in_region_body(scope, repl, symrepl, old, new_value)
+        replace_in_region_body(scope, repl, symrepl, old, new_value, descend_into_nested_sdfgs)
     elif isinstance(scope, nodes.MapEntry):
         if state is None:
             raise ValueError("Replacing a map iterator needs the state that holds the map.")
         body = list(state.scope_subgraph(scope, include_entry=False, include_exit=False).nodes())
         for node in body:
-            replace_node_properties(node, repl, symrepl, state.sdfg, old, new_value)
+            replace_node_properties(node, repl, symrepl, state.sdfg, old, new_value, descend_into_nested_sdfgs)
         # ``all_edges`` reaches the boundary memlets too: each is incident to a body node.
         for edge in state.all_edges(*body):
             if edge.data is not None:
                 edge.data.replace({old: new_value})
         for node in body:
-            if isinstance(node, nodes.NestedSDFG) and node.sdfg is not None:
-                replace_in_region_body(node.sdfg, repl, symrepl, old, new_value)
+            if descend_into_nested_sdfgs and isinstance(node, nodes.NestedSDFG) and node.sdfg is not None:
+                replace_in_region_body(node.sdfg, repl, symrepl, old, new_value, descend_into_nested_sdfgs)
     else:
         raise TypeError(f"Cannot replace an iterator over {type(scope).__name__}: need a LoopRegion or MapEntry.")
 
@@ -92,6 +102,7 @@ def replace_in_region_body(
     symrepl: dict[symbolic.SymbolicType, symbolic.SymbolicType],
     old: str,
     new_value: sympy.Basic,
+    descend_into_nested_sdfgs: bool = True,
 ) -> None:
     """Substitute ``old`` by ``new_value`` in the body of ``cfg``, never in ``cfg``'s own header or descriptors.
 
@@ -100,6 +111,7 @@ def replace_in_region_body(
     :param symrepl: ``old`` to replacement, as symbolic expressions (for subsets and properties).
     :param old: The iterator to replace.
     :param new_value: What ``old`` reads as now.
+    :param descend_into_nested_sdfgs: Whether to substitute inside nested SDFGs below ``cfg``.
     """
     for edge in cfg.all_interstate_edges(recursive=True):
         edge.data.replace_dict(repl, replace_keys=False)
@@ -113,11 +125,11 @@ def replace_in_region_body(
                 if branch[0] is not None:
                     replace_in_codeblock(branch[0], repl)
     for sdfg in cfg.all_sdfgs_recursive():
-        if sdfg is cfg:
+        if sdfg is cfg or not descend_into_nested_sdfgs:
             continue
         replace_in_sdfg_states(sdfg, repl, symrepl, old, new_value)
     for block in cfg.states():
-        replace_in_state_nodes(block, repl, symrepl, old, new_value)
+        replace_in_state_nodes(block, repl, symrepl, old, new_value, descend_into_nested_sdfgs)
 
 
 def replace_in_sdfg_states(
@@ -145,6 +157,7 @@ def replace_in_state_nodes(
     symrepl: dict[symbolic.SymbolicType, symbolic.SymbolicType],
     old: str,
     new_value: sympy.Basic,
+    descend_into_nested_sdfgs: bool = True,
 ) -> None:
     """Substitute ``old`` by ``new_value`` in the nodes and memlets of one state.
 
@@ -153,9 +166,10 @@ def replace_in_state_nodes(
     :param symrepl: ``old`` to replacement, as symbolic expressions (for subsets and properties).
     :param old: The iterator to replace.
     :param new_value: What ``old`` reads as now.
+    :param descend_into_nested_sdfgs: Whether a self-bound mapping is kept (deep mode); shallow callers rewrite it.
     """
     for node in block.nodes():
-        replace_node_properties(node, repl, symrepl, block.sdfg, old, new_value)
+        replace_node_properties(node, repl, symrepl, block.sdfg, old, new_value, descend_into_nested_sdfgs)
     for edge in block.edges():
         if edge.data is not None:
             edge.data.replace({old: new_value})
