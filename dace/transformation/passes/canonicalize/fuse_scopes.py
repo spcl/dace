@@ -718,10 +718,9 @@ class FuseScopes(ppl.Pass):
                 gate = FuseScopes.horizontal_gate(cache)
             units.append((xform, pattern_shapes(xform), gate))
 
-        fusions = []
-        for unit in units:
-            if isinstance(unit[0], (dftrans.MapFusionVertical, dftrans.MapFusionHorizontal)):
-                fusions.append(unit[0])
+        fusions = [
+            unit[0] for unit in units if isinstance(unit[0], (dftrans.MapFusionVertical, dftrans.MapFusionHorizontal))
+        ]
         for xform in fusions:
             xform.changed_connectors_only = True
 
