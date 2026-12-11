@@ -9,6 +9,10 @@ program reads the array inside a sequential loop whose trip count is not provabl
 Krylov solver, the time steps of a stencil) and never writes it. A single sweep (one SpMV) is left alone.
 
 The copy is a map at program entry; every read of the array, through nested SDFGs too, then reads the copy.
+
+A CPU-target optimization: it runs in :func:`~dace.transformation.passes.cpu_specialization.pipeline.cpu_specialize`,
+on the canonical form. 15% rule: the full-sweep gain measurement is pending (no ault from here); the pass stays
+until that sweep either confirms the gain or deletes it.
 """
 
 import ast
@@ -154,7 +158,7 @@ def narrow(sdfg: SDFG, name: str, bounds: tuple[int, int], loop: LoopRegion) -> 
 class NarrowIndexArrays(ppl.Pass):
     """Read a premise-bounded ``int64`` input array swept in a loop through an ``int32`` copy (module docstring)."""
 
-    CATEGORY: str = "Canonicalization"
+    CATEGORY: str = "CPU Specialization"
 
     def modifies(self) -> ppl.Modifies:
         return ppl.Modifies.Descriptors | ppl.Modifies.AccessNodes | ppl.Modifies.States

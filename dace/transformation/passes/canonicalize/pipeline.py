@@ -1427,8 +1427,8 @@ def canonicalize_under_authority(
             stages=stages,
             wavefront=wavefront,
         ).apply_pass(sdfg, {})
-    # Premise rewrites of the final form: sign tests and clips a sign premise decides, and int32 copies of index
-    # arrays a range premise bounds; last, as a copy hides the original's facts from the passes before.
+    # Premise rewrites of the final form: sign tests and clips a sign premise decides; last, as a rewrite hides
+    # the original's facts from the passes before. (Swept index arrays are narrowed later, in CPU specialization.)
     PremiseRewrites().apply_pass(sdfg, {})
     # The guard stage runs last, so nothing cleans up after it: on kernels whose old entry was
     # empty it leaves a redundant empty state between guard and body, which a second canonicalize

@@ -11,8 +11,9 @@ on the strength of a premise, and how a run checks the premises it relied on.
    ingest and again at recomposition, once normalization has exposed accesses the frontend form hid. Facts only grow.
 3. **Use.** Dependence, bounds and lift analyses read the facts throughout the pipeline. After the pipeline,
    :class:`PremiseRewrites` rewrites code a premise decides: :class:`~.sign_premises.SignPremises` folds sign tests
-   and clips, then :class:`~.narrow_index_arrays.NarrowIndexArrays` reads a bounded ``int64`` index array through an
-   ``int32`` copy. They run last because the copy hides the original's facts from every pass before.
+   and clips. It runs last because a rewrite hides the original's facts from the passes before. Swept index arrays
+   are narrowed separately, in CPU specialization
+   (:class:`~dace.transformation.passes.cpu_specialization.narrow_index_arrays.NarrowIndexArrays`).
 4. **Check.** :class:`~.assume_symbol_constraints.AssumeSymbolConstraints` (the finish stage) leads the program with
    a guard that aborts when the values passed at the SDFG boundary violate an assumption canonicalization relied on.
 """
@@ -22,13 +23,12 @@ from typing import Any
 from dace import SDFG
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation import transformation
-from dace.transformation.passes.canonicalize.premises.narrow_index_arrays import NarrowIndexArrays
 from dace.transformation.passes.canonicalize.premises.sign_premises import SignPremises
 
 
 @transformation.explicit_cf_compatible
 class PremiseRewrites(ppl.Pass):
-    """The rewrites of the final form a premise decides: sign folding, then index-array narrowing."""
+    """The rewrites of the final form a premise decides: sign folding."""
 
     CATEGORY: str = "Canonicalization"
 
@@ -43,8 +43,7 @@ class PremiseRewrites(ppl.Pass):
 
     def apply_pass(self, sdfg: SDFG, pipeline_results: dict[str, Any]) -> int | None:
         folded = SignPremises().apply_pass(sdfg, {})
-        narrowed = NarrowIndexArrays().apply_pass(sdfg, {})
-        return int(folded is not None) + int(narrowed is not None) or None
+        return int(folded is not None) or None
 
 
 __all__ = ["PremiseRewrites"]

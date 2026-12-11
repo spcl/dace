@@ -36,6 +36,9 @@ only fuse maps of equal schedule.
 
 Order within the stage, and why:
 
+0. :class:`~dace.transformation.passes.cpu_specialization.narrow_index_arrays.NarrowIndexArrays` reads a
+   premise-bounded ``int64`` index array a loop sweeps through an ``int32`` copy, on the canonical form, before any
+   map or loop shape changes.
 1. The fork/join thresholds are read from the config as they stand: the schema defaults unless pinned.
    :class:`~dace.transformation.passes.cpu_specialization.calibrate_thresholds.CalibrateCpuThresholds`
    derives them from the host when called explicitly; running it here would change the process-wide
@@ -89,6 +92,7 @@ from dace.transformation.passes.cpu_specialization.decide_cpu_parallel_axes impo
 from dace.transformation.passes.cpu_specialization.fold_symbol_clamps import FoldSymbolClamps
 from dace.transformation.passes.cpu_specialization.fuse_iteration_chains import FuseIterationChains
 from dace.transformation.passes.cpu_specialization.fuse_scan_chains import FuseScanChains
+from dace.transformation.passes.cpu_specialization.narrow_index_arrays import NarrowIndexArrays
 from dace.transformation.passes.cpu_specialization.pad_transient_rows import PadTransientRows
 from dace.transformation.passes.cpu_specialization.range_privatize_scatter_reductions import (
     RangePrivatizeScatterReductions,
@@ -115,6 +119,9 @@ def cpu_specialize(sdfg: SDFG) -> SDFG:
     :param sdfg: A canonicalized SDFG.
     :returns: The same ``sdfg`` instance, specialized.
     """
+    # A premise-bounded int64 index array a loop sweeps reads through an int32 copy, first, on the canonical form
+    # the pass was written for; 15% rule: the full-sweep gain measurement is pending (no ault from here).
+    NarrowIndexArrays().apply_pass(sdfg, {})
     hoist_invariant_guards(sdfg, require_full_hoist=False)
     # Guarded per-element work between same-range maps joins them: its intermediates stay in the iteration
     FuseIterationChains().apply_pass(sdfg, {})
