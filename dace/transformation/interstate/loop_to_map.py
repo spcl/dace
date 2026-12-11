@@ -3025,8 +3025,11 @@ def spans_small_symbols(loop: LoopRegion, facts: symbolic.Facts | None = None) -
 
 
 def step_direction(step: Any, facts: symbolic.Facts) -> int | None:
-    """``1`` for a step provably ``>= 0``, ``-1`` for one provably ``<= 0``, else None."""
+    """``1`` for a step provably ``>= 0``, ``-1`` for one provably ``<= 0``, else None. A provably zero step has no
+    direction (``i = i + 0`` never advances): it is ``None``, not ``1``, so no caller maps it to a stride-0 range."""
     zero = sp.Integer(0)
+    if symbolic.holds(symbolic.Relation(symbolic.RelationKind.EQ, sp.sympify(step), zero), facts):
+        return None
     if symbolic.holds(symbolic.Relation(symbolic.RelationKind.LE, zero, sp.sympify(step)), facts):
         return 1
     if symbolic.holds(symbolic.Relation(symbolic.RelationKind.LE, sp.sympify(step), zero), facts):
@@ -3040,6 +3043,8 @@ def last_iteration(loop: LoopRegion) -> symbolic.SymbolicType | None:
     start, step = loop_analysis.get_init_assignment(loop), loop_analysis.get_loop_stride(loop)
     if end is None or start is None or step is None or step in (1, -1):
         return end
+    if step == 0:
+        return None
     return symbolic.simplify(start + symbolic.int_floor(end - start, step) * step)
 
 
@@ -3277,11 +3282,17 @@ class LoopLift:
 
         # Independent by construction (a map lowered to this loop, or a piece of one): the signature covers the
         # non-transient accesses, the indexing assignments and the conditions, but not a transient the body carries
-        # between iterations (``tmp[0] = tmp[0] + x[i]``) -- that verdict is re-derived here, and a hit falls through
-        # to the full analysis below.
+        # between iterations (``tmp[0] = tmp[0] + x[i]``) nor what a nested SDFG behind a bounding memlet really
+        # accesses (``a[i - 1]`` under a bounding ``a[i]``) -- those verdicts are re-derived here, and a hit falls
+        # through to the full analysis below.
         if loop_analysis.loop_provably_at_most_one_iteration(
             self.loop, None if ctx is None else lift_facts(ctx, sdfg)
-        ) or (known_parallel and not closed and not self.known_parallel_carries_transient(sdfg, ctx)):
+        ) or (
+            known_parallel
+            and not closed
+            and not self.known_parallel_carries_transient(sdfg, ctx)
+            and not self.known_parallel_scoped_access_differs()
+        ):
             return leaves_nothing_live(
                 {k for e in self.loop.all_interstate_edges() for k in e.data.assignments} | {itervar}
             )
@@ -3795,6 +3806,104 @@ class LoopLift:
         ):
             return False
         return bool(carried_local_transients(self.loop, local_transients, ctx, self.probe_resolver()))
+
+    def known_parallel_scoped_access_differs(self) -> bool:
+        """Whether the accesses inside nested SDFGs in ``self.loop`` read a container at a different affine
+        pattern than they write it: the signature digests only the propagated bounding memlets, so rewriting a
+        nested body to read ``a[i - 1]`` (writing ``a[i]``) -- before propagation rewrites the boxes -- keeps
+        the mark. A hit falls through to the full analysis. An access that is not an affine range in the
+        iteration variable never hits, and a container only written has no pair to disagree: the mark vouches
+        for it, as it does for a dynamic bounding box the narrower accesses fill."""
+        if not self.loop.loop_variable:
+            return False
+        loop_states = list(self.loop.states())
+        nested = [
+            (state, node) for state in loop_states for node in state.nodes() if isinstance(node, nodes.NestedSDFG)
+        ]
+        if not nested:
+            return False
+        itersym = symbolic.pystr_to_symbolic(self.loop.loop_variable)
+
+        def pattern(subset) -> tuple | None:
+            """The (slope, offset, width) of each dimension of ``subset`` as affine in the iteration variable, or
+            ``None`` when a dimension is not."""
+            if not isinstance(subset, subsets.Range):
+                return None
+            dims = []
+            for low, high, unused_stride in subset.ndrange():
+                lo = sp.sympify(low)
+                slope = sp.diff(lo, itersym)
+                if itersym in slope.free_symbols:
+                    return None
+                offset = sp.expand(lo - slope * itersym)
+                if itersym in offset.free_symbols:
+                    return None
+                dims.append((str(slope), str(offset), str(sp.expand(sp.sympify(high) - lo))))
+            return tuple(dims)
+
+        def collect(ns_node, outers_by_conn, seen):
+            """The accesses ``ns_node``'s SDFG makes to each connector, through deeper nested SDFGs: (subset in
+            the deepest SDFG's terms, the nodes whose symbol mappings carry it outwards innermost first, the
+            outer containers the connector is wired to, whether a write)."""
+            found = []
+            for conn, outers in outers_by_conn.items():
+                for inner_state in ns_node.sdfg.states():
+                    for dn in inner_state.data_nodes():
+                        if dn.data != conn:
+                            continue
+                        if inner_state.out_degree(dn) > 0:
+                            for e in inner_state.out_edges(dn):
+                                if e.data is None or e.data.is_empty():
+                                    continue
+                                if isinstance(e.dst, nodes.NestedSDFG):
+                                    if id(e.dst) not in seen:
+                                        for subset, chain, names, is_write in collect(
+                                            e.dst, {e.dst_conn: outers}, seen | {id(e.dst)}
+                                        ):
+                                            found.append((subset, chain + [ns_node], names, is_write))
+                                elif (subset := e.data.get_src_subset(e, inner_state)) is not None:
+                                    found.append((subset, [ns_node], outers, False))
+                        for e in inner_state.in_edges(dn):
+                            if e.data is None or e.data.is_empty():
+                                continue
+                            if isinstance(e.src, nodes.NestedSDFG):
+                                if id(e.src) not in seen:
+                                    for subset, chain, names, is_write in collect(
+                                        e.src, {e.src_conn: outers}, seen | {id(e.src)}
+                                    ):
+                                        found.append((subset, chain + [ns_node], names, is_write))
+                            elif (subset := e.data.get_dst_subset(e, inner_state)) is not None:
+                                found.append((subset, [ns_node], outers, True))
+            return found
+
+        reads: dict[str, list[tuple]] = {}
+        writes: dict[str, list[tuple]] = {}
+        for state, ns_node in nested:
+            # The outer container each connector is wired to in this state: the data name of its memlet, through
+            # a map scope (``MapEntry OUT_a -> kern[a]``) as directly (``a -> kern[a]``).
+            wired: dict[str, set[str]] = {}
+            for edge in state.edges():
+                if edge.data is None or edge.data.is_empty():
+                    continue
+                if edge.src is ns_node:
+                    wired.setdefault(edge.src_conn, set()).add(edge.data.data)
+                elif edge.dst is ns_node:
+                    wired.setdefault(edge.dst_conn, set()).add(edge.data.data)
+            for subset, chain, outers, is_write in collect(ns_node, wired, {id(ns_node)}):
+                mapped = subset
+                for carrying in chain:
+                    mapped = through_symbol_mapping(mapped, carrying)
+                pat = pattern(mapped)
+                if pat is None:
+                    continue
+                for outer_name in outers:
+                    (writes if is_write else reads).setdefault(outer_name, []).append(pat)
+        return any(
+            read_pat != write_pat
+            for name, read_pats in reads.items()
+            for read_pat in read_pats
+            for write_pat in writes.get(name, ())
+        )
 
     def carried_witness(self, sdfg: SDFG, name: str, loop_states: OrderedSet, ctx: "LiftContext") -> bool:
         """Whether the probe still analyzes the loop-local transient ``name``: an iteration reads it before

@@ -7,11 +7,13 @@ import numpy as np
 import dace
 from dace.sdfg import nodes
 from dace.sdfg.state import LoopRegion
+from dace.subsets import Range
 from dace.transformation.dataflow.map_for_loop import MapToForLoop
 from dace.transformation.interstate.loop_fusion import LoopFusion
 from dace.transformation.interstate.loop_to_map import LoopToMap
 from dace.transformation.passes.analysis import loop_analysis
 from dace.transformation.passes.canonicalize.normalization.iteration_domains import NormalizeIterationDomains
+from dace.transformation.passes.parallelization.parallelize_loops import ParallelizeLoops
 
 N = dace.symbol("N")
 K = dace.symbol("K")
@@ -256,6 +258,97 @@ def test_a_marked_loop_carrying_a_transient_still_refuses_the_lift():
     assert np.array_equal(out, np.cumsum(x))
 
 
+def nested_sdfg_loop() -> tuple[dace.SDFG, LoopRegion, dace.SDFG]:
+    """``for i in 1..7: kern(a, x, i)`` where ``kern`` reads ``a[i]``, reads ``x[i]`` and writes ``a[i]``: the
+    loop's top-level memlets are the bounding ``a[i]``/``x[i]``, the nested body's own edges are scoped."""
+    inner = dace.SDFG("kern")
+    inner.add_array("a", [8], dace.float64)
+    inner.add_array("x", [8], dace.float64)
+    inner.add_symbol("i", dace.int64)
+    body = inner.add_state("body", is_start_block=True)
+    tasklet = body.add_tasklet("upd", {"__ak": None, "__x": None}, {"__a": None}, "__a = __ak + __x")
+    body.add_edge(body.add_read("a"), None, tasklet, "__ak", dace.Memlet("a[i]"))
+    body.add_edge(body.add_read("x"), None, tasklet, "__x", dace.Memlet("x[i]"))
+    body.add_edge(tasklet, "__a", body.add_write("a"), None, dace.Memlet("a[i]"))
+    sdfg = dace.SDFG("nested_loop")
+    sdfg.add_array("a", [8], dace.float64)
+    sdfg.add_array("x", [8], dace.float64)
+    loop = LoopRegion("loop", "i < 8", "i", "i = 1", "i = i + 1")
+    sdfg.add_node(loop, is_start_block=True)
+    state = loop.add_state("body", is_start_block=True)
+    kern = state.add_nested_sdfg(inner, inputs={"a", "x"}, outputs={"a"}, symbol_mapping={"i": "i"})
+    state.add_edge(state.add_read("a"), None, kern, "a", dace.Memlet("a[i]"))
+    state.add_edge(state.add_read("x"), None, kern, "x", dace.Memlet("x[i]"))
+    state.add_edge(kern, "a", state.add_write("a"), None, dace.Memlet("a[i]"))
+    return sdfg, loop, inner
+
+
+def move_nested_access(inner: dace.SDFG, which: str, subset: str) -> None:
+    """Rewrite one of ``kern``'s scoped ``a`` edges (its read, or its write) to ``subset``, leaving the loop's
+    propagated bounding memlets -- and so its signature -- as they were, as a rewrite of the nested body before
+    propagation would."""
+    for state in inner.states():
+        for edge in state.edges():
+            if which == "read" and isinstance(edge.src, nodes.AccessNode) and edge.data.data == "a":
+                edge.data.subset = Range.from_string(subset)
+                return
+            if which == "write" and isinstance(edge.src, nodes.Tasklet) and edge.data.data == "a":
+                edge.data.subset = Range.from_string(subset)
+                return
+    raise AssertionError(f"no nested {which} edge on a")
+
+
+def test_a_marked_loop_whose_nested_read_moves_still_refuses_the_lift():
+    """``a[i]`` read become ``a[i - 1]`` inside the nested body: the signature digests only the bounding ``a[i]``,
+    so the mark survives, but the probe re-derives the nested accesses and refuses -- iteration ``i`` reads the
+    store of iteration ``i - 1``."""
+    sdfg, loop, inner = nested_sdfg_loop()
+    assert LoopToMap.can_be_applied_to(sdfg, loop=loop)
+    loop_analysis.mark_known_parallel(loop)
+    move_nested_access(inner, "read", "i - 1")
+    assert loop_analysis.is_known_parallel(loop)
+    assert not LoopToMap.can_be_applied_to(sdfg, loop=loop)
+    a = np.zeros(8)
+    a[0] = 10.0
+    x = np.arange(1, 9, dtype=np.float64)
+    sdfg(a=a, x=x)
+    ref = np.zeros(8)
+    ref[0] = 10.0
+    for i in range(1, 8):
+        ref[i] = ref[i - 1] + x[i]
+    assert np.array_equal(a, ref)
+
+
+def test_a_marked_loop_whose_nested_write_moves_still_refuses_the_lift():
+    """The write moved to ``a[i - 1]`` under a bounding ``a[i]`` write: iteration ``i`` stores where iteration
+    ``i - 1`` reads its own element, so the lift is refused though the signature is unchanged."""
+    sdfg, loop, inner = nested_sdfg_loop()
+    assert LoopToMap.can_be_applied_to(sdfg, loop=loop)
+    loop_analysis.mark_known_parallel(loop)
+    move_nested_access(inner, "write", "i - 1")
+    assert loop_analysis.is_known_parallel(loop)
+    assert not LoopToMap.can_be_applied_to(sdfg, loop=loop)
+
+
+def test_a_loop_with_a_zero_step_is_never_mapped():
+    """``i = i + 0`` has no direction: a stride-0 map range is meaningless (and the lift's last-iteration
+    arithmetic divides by the step), so the probe refuses it marked or not and ``ParallelizeLoops`` leaves it."""
+    sdfg = dace.SDFG("zero_step_loop")
+    sdfg.add_array("a", [8], dace.float64)
+    sdfg.add_array("x", [8], dace.float64)
+    loop = LoopRegion("loop", "i < 8", "i", "i = 0", "i = i + 0")
+    sdfg.add_node(loop, is_start_block=True)
+    state = loop.add_state("body", is_start_block=True)
+    tasklet = state.add_tasklet("upd", {"__x": None}, {"__a": None}, "__a = __x")
+    state.add_edge(state.add_read("x"), None, tasklet, "__x", dace.Memlet("x[i]"))
+    state.add_edge(tasklet, "__a", state.add_write("a"), None, dace.Memlet("a[i]"))
+    assert not LoopToMap.can_be_applied_to(sdfg, loop=loop)
+    loop_analysis.mark_known_parallel(loop)
+    assert not LoopToMap.can_be_applied_to(sdfg, loop=loop)
+    ParallelizeLoops().apply_pass(sdfg, {})
+    assert not any(isinstance(node, nodes.MapEntry) for node, unused in sdfg.all_nodes_recursive())
+
+
 if __name__ == "__main__":
     test_a_lowered_map_is_known_parallel_and_lifts_without_a_dependence_test()
     test_a_known_parallel_loop_over_a_small_symbol_is_still_mapped()
@@ -268,3 +361,6 @@ if __name__ == "__main__":
     test_adjacent_halves_fuse_side_by_side_once_normalized_and_stay_known_parallel()
     test_a_marked_loop_whose_index_assignment_changes_drops_the_mark()
     test_a_marked_loop_carrying_a_transient_still_refuses_the_lift()
+    test_a_marked_loop_whose_nested_read_moves_still_refuses_the_lift()
+    test_a_marked_loop_whose_nested_write_moves_still_refuses_the_lift()
+    test_a_loop_with_a_zero_step_is_never_mapped()
