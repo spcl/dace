@@ -8,11 +8,11 @@
 # and the PyPI release are the same distribution. Each run releases the spcl/dace@extended head as the next patch
 # (extended-vX.Y.(Z+1); the first is extended-v1.0.0): fork sync, release commit, tag, wheel + sdist, GitHub
 # release, PyPI upload. The fork runs no CI (its Actions are off): the gate reads spcl/dace's own CI runs on the head.
-# Versions are dace-extended's own line: each release bumps the patch (1.0.0, 1.0.1, ...); --upstream-release bumps
-# the minor and resets the patch (1.1.0) when spcl/dace has made a release since. Each release's notes name the
+# Versions are dace-extended's own line: each release bumps the patch (1.0.0, 1.0.1, ...); --minor bumps the minor
+# and resets the patch (1.1.0), as all our packages do for a feature release or a new spcl/dace release. Each release's notes name the
 # upstream DaCe version (dace/version.py at the released commit) it builds on.
-#   tools/release_extended.sh [--upstream-release] [--allow-running] [--skip-ci] [--outdir DIR] [--dry-run]
-#     --upstream-release  the release follows a new spcl/dace release: bump the minor, not the patch
+#   tools/release_extended.sh [--minor] [--allow-running] [--skip-ci] [--outdir DIR] [--dry-run]
+#     --minor          bump the minor, not the patch
 #     --allow-running  also take spcl/dace workflows still running on the head (never a failed one)
 #     --outdir DIR     keep the wheel and sdist in DIR (default: a temporary folder)
 #     --skip-ci        release without the CI gate (GitHub Actions down); the notes say CI did not run
@@ -26,16 +26,16 @@ die() { echo "release_extended.sh: $*" >&2; exit 1; }
 dry=0
 running=0
 skipci=0
-upstream=0
+minor=0
 outdir=""
 while (($#)); do
     case "$1" in
         --dry-run) dry=1 ;;
         --allow-running) running=1 ;;
         --skip-ci) skipci=1 ;;
-        --upstream-release) upstream=1 ;;
+        --minor) minor=1 ;;
         --outdir) outdir="$2"; shift ;;
-        *) echo "usage: $0 [--upstream-release] [--allow-running] [--skip-ci] [--outdir DIR] [--dry-run]" >&2; exit 2 ;;
+        *) echo "usage: $0 [--minor] [--allow-running] [--skip-ci] [--outdir DIR] [--dry-run]" >&2; exit 2 ;;
     esac
     shift
 done
@@ -85,7 +85,7 @@ if [[ -z "${last}" ]]; then
     version="1.0.0"
 else
     IFS=. read -r major minor patch <<<"${last#extended-v}"
-    if ((upstream)); then
+    if ((minor)); then
         version="${major}.$((minor + 1)).0"
     else
         version="${major}.${minor}.$((patch + 1))"
