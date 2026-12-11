@@ -24,7 +24,7 @@ import pytest
 
 import dace
 from dace.sdfg.state import LoopRegion
-from dace.transformation.passes.canonicalize.fuse_loops import FuseLoops
+from dace.transformation.passes.canonicalize.fuse_scopes import FuseScopes
 
 N = dace.symbol("N")
 
@@ -46,7 +46,7 @@ def _run(prog, inputs, n):
 
     sd = prog.to_sdfg(simplify=True)
     before = _nloops(sd)
-    applied = FuseLoops().apply_pass(sd, {}) or 0
+    applied = FuseScopes(perform_map_fusion=False).apply_pass(sd, {}) or 0
     after = _nloops(sd)
     sd.name = tag + "_fused"
     fus_bufs = {k: v.copy() for k, v in inputs.items()}
@@ -210,7 +210,7 @@ def test_two_2d_row_loops_fuse():
     rb = {kk: v.copy() for kk, v in inp.items()}
     ref(**rb, N=16)
     sd = k_two_2d_row_loops_fuse.to_sdfg(simplify=True)
-    FuseLoops().apply_pass(sd, {})
+    FuseScopes(perform_map_fusion=False).apply_pass(sd, {})
     sd.name = "k2d_fused"
     fb = {kk: v.copy() for kk, v in inp.items()}
     sd(**fb, N=16)
@@ -236,7 +236,7 @@ def test_does_not_fuse_map_with_loop():
     sd = k_does_not_fuse_map_with_loop.to_sdfg(simplify=True)
     maps_before = sum(1 for n, _ in sd.all_nodes_recursive() if isinstance(n, nodes.MapEntry))
     loops_before = _nloops(sd)
-    applied = FuseLoops().apply_pass(sd, {}) or 0
+    applied = FuseScopes(perform_map_fusion=False).apply_pass(sd, {}) or 0
     maps_after = sum(1 for n, _ in sd.all_nodes_recursive() if isinstance(n, nodes.MapEntry))
     loops_after = _nloops(sd)
     # FuseLoops touched nothing: the map is not a LoopRegion, and there is only one
@@ -267,7 +267,7 @@ def test_does_not_loop_fuse_two_maps():
 
     sd = k_does_not_loop_fuse_two_maps.to_sdfg(simplify=True)
     assert _nloops(sd) == 0  # both are maps, no LoopRegion
-    applied = FuseLoops().apply_pass(sd, {}) or 0
+    applied = FuseScopes(perform_map_fusion=False).apply_pass(sd, {}) or 0
     assert applied == 0  # nothing for FuseLoops to do
 
 

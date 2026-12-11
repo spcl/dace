@@ -27,6 +27,7 @@ from dace.sdfg.state import ConditionalBlock, ControlFlowRegion, LoopRegion
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation.interstate.move_map_invariant_if_up import hoist_invariant_guards
 from dace.transformation.passes.canonicalize import pipeline as canon_pipeline
+from dace.transformation.passes.canonicalize.fuse_scopes import FuseScopes
 from dace.transformation.passes.canonicalize.pipeline import (
     PhaseFixpoint,
     PropagateAndPrune,
@@ -34,7 +35,6 @@ from dace.transformation.passes.canonicalize.pipeline import (
     canonicalize,
     prepared,
 )
-from dace.transformation.passes.fuse_maps import FuseMaps
 from dace.transformation.passes.pattern_matching import PatternMatchAndApply
 
 N = dace.symbol("N")
@@ -280,7 +280,7 @@ def test_canonicalize_guarded_two_stencils(av):
 
 
 def collect_validating_units(unit: ppl.Pass) -> list[ppl.Pass]:
-    found = [unit] if isinstance(unit, (PatternMatchAndApply, FuseMaps)) else []
+    found = [unit] if isinstance(unit, (PatternMatchAndApply, FuseScopes)) else []
     members = (
         unit.passes
         if isinstance(unit, ppl.Pipeline)
@@ -295,7 +295,7 @@ def collect_validating_units(unit: ppl.Pass) -> list[ppl.Pass]:
 
 def test_canonicalize_stage_units_leave_validation_to_the_pipeline():
     units = [found for _, unit in build_stages() for found in collect_validating_units(unit)]
-    assert any(isinstance(unit, FuseMaps) for unit in units)
+    assert any(isinstance(unit, FuseScopes) for unit in units)
     assert all(not unit.validate and not unit.validate_all for unit in units)
 
 

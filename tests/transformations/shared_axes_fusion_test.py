@@ -8,7 +8,7 @@ import dace
 from dace.sdfg import nodes
 from dace.transformation.dataflow.map_fusion_vertical import MapFusionVertical
 from dace.transformation.dataflow.map_partial_reduce_fusion import MapPartialReduceFusion
-from dace.transformation.passes.canonicalize.fuse_maps_at_shared_axes import FuseMapsAtSharedAxes
+from dace.transformation.passes.canonicalize.fuse_scopes import FuseScopes
 
 N = 16
 
@@ -90,7 +90,7 @@ def run_lower_dim(sdfg: dace.SDFG) -> None:
 
 def test_lower_dim_producer_fuses_into_consumer_outer_axes():
     sdfg = lower_dim_producer_sdfg(("i", "k"))
-    assert FuseMapsAtSharedAxes().apply_pass(sdfg, {}) == 1
+    assert FuseScopes().apply_pass(sdfg, {}) == 1
     (outer,) = top_level_maps(sdfg)
     assert outer.map.params == ["i"]
     run_lower_dim(sdfg)
@@ -99,7 +99,7 @@ def test_lower_dim_producer_fuses_into_consumer_outer_axes():
 def test_lower_dim_producer_keeps_consumer_loop_order():
     # The producer's axis is the consumer's inner one: fusing would make it outermost.
     sdfg = lower_dim_producer_sdfg(("k", "i"))
-    assert FuseMapsAtSharedAxes().apply_pass(sdfg, {}) is None
+    assert FuseScopes().apply_pass(sdfg, {}) is None
     assert len(top_level_maps(sdfg)) == 2
     run_lower_dim(sdfg)
 
@@ -153,7 +153,7 @@ def test_a_refused_split_leaves_the_boundary_memlets_as_they_were():
         return [e.data for e in st.in_edges(entry) + st.out_edges(st.exit_node(entry))]
 
     before = boundary()
-    assert FuseMapsAtSharedAxes().apply_pass(sdfg, {}) is None
+    assert FuseScopes().apply_pass(sdfg, {}) is None
     assert all(now is then for now, then in zip(boundary(), before, strict=True))
     a = np.random.rand(5, 3)
     out = np.zeros(5)
@@ -182,7 +182,7 @@ def test_lower_dim_producer_fuses_past_an_output_that_only_orders_the_consumer()
         "__o = __t * __b", {"__o": dace.Memlet("out[i, k]")}, external_edges=True, input_nodes={"t": t_node},
     )  # fmt: skip
     st.add_nedge(plane, cons_entry, dace.Memlet())
-    assert FuseMapsAtSharedAxes().apply_pass(sdfg, {}) == 1
+    assert FuseScopes().apply_pass(sdfg, {}) == 1
     assert len(top_level_maps(sdfg)) == 1
     sdfg.validate()
     a, b = np.random.rand(N), np.random.rand(N, 3)

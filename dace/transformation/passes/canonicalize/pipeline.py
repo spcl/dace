@@ -12,7 +12,6 @@ from dace.sdfg.state import ControlFlowRegion
 from dace.sdfg.utils import specialize_scalars, specialize_symbols
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation import transformation
-from dace.transformation.dataflow.distribute_tasklet_into_map import DistributeTaskletIntoMap
 from dace.transformation.dataflow.lift_einsum import LiftEinsum
 from dace.transformation.dataflow.map_collapse import MapCollapse
 from dace.transformation.dataflow.map_for_loop import MapToForLoop
@@ -47,8 +46,7 @@ from dace.transformation.passes.canonicalize.equality_guarded_axis import Equali
 from dace.transformation.passes.canonicalize.expand_fill_copy import ExpandFillCopy
 from dace.transformation.passes.canonicalize.expand_index_remaps import ExpandIndexRemaps
 from dace.transformation.passes.canonicalize.forward_to_element import ForwardToElement
-from dace.transformation.passes.canonicalize.fuse_loops import FuseLoops
-from dace.transformation.passes.canonicalize.fuse_maps_at_shared_axes import FuseMapsAtSharedAxes
+from dace.transformation.passes.canonicalize.fuse_scopes import FuseScopes
 from dace.transformation.passes.canonicalize.guards import NormalizeGuards
 from dace.transformation.passes.canonicalize.hoist_symbol_assignments import HoistSymbolAssignments
 from dace.transformation.passes.canonicalize.idiom_recognition.carried import LiftReductions
@@ -109,7 +107,6 @@ from dace.transformation.passes.demote_non_structural_symbols import DemoteNonSt
 from dace.transformation.passes.detach_disjoint_reads import DetachDisjointReads
 from dace.transformation.passes.empty_loop_elimination import EmptyLoopElimination
 from dace.transformation.passes.equalize_symbol_dtypes import EqualizeSymbolDtypes, equalize
-from dace.transformation.passes.fuse_maps import FuseMaps
 from dace.transformation.passes.fusion_inline import FuseStates, InlineControlFlowRegions
 from dace.transformation.passes.length_one_array_scalar_conversion import ConvertLengthOneArraysToScalars
 from dace.transformation.passes.lift_trivial_if import LiftTrivialIf
@@ -591,7 +588,10 @@ def normalize_statements(
         (label, PruneAndInlineNestedSDFGs(multistate=True)),
     ]
     s += [(label, NormalizeIterationDomains(normalize_origin=False)), (label, EliminateTrivialTasklets())]
-    s += [(label, StructuralCleanup()), (label, FuseLoops(adjacent_only=True))]
+    s += [
+        (label, StructuralCleanup()),
+        (label, ppl.Pipeline([FuseScopes(adjacent_only=True)])),
+    ]
     if unroll_limit > 0:
         s += [(label, ShortLoopUnroll(unroll_limit))]
     # A constant lookup table reads as its values: an affine one as its line, any other one by unrolling the few-trip
@@ -792,13 +792,13 @@ def derive_parallelism(
     s += [(label, EliminateTrivialTasklets())]
     if target == "gpu":
         s += [(label, ppl.Pipeline([ReorderStateForLoopFusion()]))]
-    s += [(label, FuseLoops())]
+    s += [(label, ppl.Pipeline([FuseScopes(perform_map_fusion=False)]))]
     s += [(label, Parallelize(target=target, hold_sibling_chains=False, wavefront=wavefront))]
     return s
 
 
 def maximal_fusion(target: str, after: Callable[[], list[ppl.Pass]] | None = None) -> PhaseFixpoint:
-    """Maximal fusion: (FuseStates x FuseLoops x MapCollapse x FuseMaps, single-state bodies inlined first) to a
+    """Maximal fusion: (FuseStates x MapCollapse x FuseScopes, single-state bodies inlined first) to a
     fixpoint inside a fixpoint that re-permutes, interchanges and fuses conditions."""
 
     def inner_round() -> list[ppl.Pass]:
@@ -806,22 +806,11 @@ def maximal_fusion(target: str, after: Callable[[], list[ppl.Pass]] | None = Non
             # States first: map fusion only sees maps that share a state, and consolidated edges let more states fuse
             ConsolidateEdges(),
             FuseStates(aggressive_merges=True, order_array_seeds=True),
-            # Loops next: two fused loops put their maps in one body
-            FuseLoops(),
             PatternApplyOnceEverywhere([MapCollapse()]),
-            PatternApplyOnceEverywhere([DistributeTaskletIntoMap()]),
             DetachDisjointReads(),
-            ppl.Pipeline(
-                [
-                    FuseMaps(
-                        allow_intermediates_with_symbolic_size=True,
-                        partial_reduce_fusion=True,
-                        relaxed_dataflow=True,
-                    ),
-                    # A producer over more axes than its consumer fuses in as an inner map over the rest
-                    FuseMapsAtSharedAxes(),
-                ]
-            ),
+            # Loops, exact maps (the retained FuseMaps driver) and shared-axes maps fuse in
+            # FuseScopes; a free tasklet blocking map fusion distributes in first.
+            ppl.Pipeline([FuseScopes(partial_reduce_fusion=True)]),
             # MapWCRFusion takes the expanded-reduce (WCR nest) form, including nests public
             # MapCollapse refuses (Sequential inner schedule): the only member matching them.
             PatternApplyOnceEverywhere([MapReduceFusion(), MapWCRFusion()]),
@@ -1007,7 +996,7 @@ def build_stages(
 
 def disable_unit_validation(unit: ppl.Pass) -> None:
     """Turn off a stage unit's own validation, nested pipeline members included."""
-    if isinstance(unit, (PatternMatchAndApply, FuseMaps)):
+    if isinstance(unit, (PatternMatchAndApply, FuseScopes)):
         unit.validate = False
         unit.validate_all = False
     if isinstance(unit, NormalizeWCR):

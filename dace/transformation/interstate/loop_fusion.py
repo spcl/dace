@@ -7,7 +7,7 @@ sibling loops that ``LoopToMap`` refused (recurrences, Thomas sweeps, sequential
 This transformation fuses ONE such pair -- same iteration space, straight-line bodies (a linear chain of
 blocks, ``ConditionalBlock``s included) -- into one loop whose body runs the first body then the second per
 iteration. Two loops over adjacent ranges ``[A, B)`` and ``[B, C)`` with one body, or with a split accumulator between
-them (``acc OP= f(i); tail = id; tail OP= f(i); acc OP tail``), fuse into one loop over ``[A, C)``. The ``FuseLoops`` PASS is exactly this
+them (``acc OP= f(i); tail = id; tail OP= f(i); acc OP tail``), fuse into one loop over ``[A, C)``. The ``FuseScopes`` PASS is exactly this
 transformation applied to every legal pair until a fixpoint; the transformation is the source of truth for
 the legality kernel, so the pass and the transformation can never disagree.
 
@@ -205,7 +205,7 @@ class LoopFusion(transformation.MultiStateTransformation):
             first.conflict_free_writes = sorted(conflict_free)
             first.conflict_free_header = loop_analysis.loop_header_signature(first)
 
-    # legality kernel (shared source of truth; the FuseLoops pass calls this transformation)
+    # legality kernel (shared source of truth; the FuseScopes pass calls this transformation)
 
     @staticmethod
     def _is_doall(sdfg: SDFG, loop: LoopRegion) -> bool:
