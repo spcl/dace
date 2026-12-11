@@ -17,7 +17,9 @@ recorder in ``symstr`` (no behaviour change when unset). With it set, every
 ``tests/corpus/cloudsc_regression_test.py``; the raw log was deduplicated and every line was
 replayed in a fresh process, keeping only lines that reproduce byte-identically there (lines
 that need ambient codegen facts or an unparsable ``srepr`` cannot replay and were dropped),
-capped at 5000 unique lines. Regenerating the corpus the same way must keep this test green:
+capped at 5000 unique lines. Targeted lines recorded the same way pin the integer helpers
+(``py_mod``/``c_mod``/``py_floor``/``int_floor``) and the fp32/fp64 ``Rational`` spellings,
+which the kernel runs rarely reach. Regenerating the corpus the same way must keep this test green:
 a diff here is a changed printer spelling, not a stale file.
 """
 
