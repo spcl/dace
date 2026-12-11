@@ -634,7 +634,6 @@ def ingest(target: str) -> Stages:
         (INGEST, ForwardValues(scopes=False)),
         (INGEST, CollapseNoOpCast()),
         (INGEST, NormalizeNegativeStride()),
-        (INGEST, UniqueLoopIterators()),
         (INGEST, ContinueToCondition()),
         (INGEST, SupplyNumThreads()),
         # np.roll / broadcast_to / np.where as their pure maps from the start, so every normalization below sees a map
