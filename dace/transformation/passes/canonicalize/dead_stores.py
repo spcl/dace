@@ -5,10 +5,11 @@ fill of a program argument goes or shrinks by the same fill rules in the outermo
 every element it leaves.
 
 :func:`element_liveness` computes the observable part of every transient or outermost-argument write;
-:class:`EliminateDeadStores` rewrites it, then runs DeadDataflowElimination once. The fill and row implementations live
-here; the overwritten-write and carried-store members remain until 11-S1 and 11-S4.
+:class:`EliminateDeadStores` rewrites it, then runs DeadDataflowElimination once. The fill, row and overwritten-write
+implementations live here; the carried-store member remains until 11-S4.
 
-Only transients and outermost-SDFG argument fills are reported. WCR writes read their destination and stay live; empty
+Only transients, outermost-SDFG argument fills and covered writes (a transient or program argument a later write in
+its state overwrites whole, unread) are reported. WCR writes read their destination and stay live; empty
 memlets are ordering edges; an unrepresentable difference stays live.
 """
 
@@ -20,8 +21,10 @@ import sympy
 
 from dace import SDFG, data, properties, subsets, symbolic
 from dace.libraries.standard.nodes.fill import FillLibraryNode
+from dace.memlet import Memlet
 from dace.properties import CodeBlock
 from dace.sdfg import nodes
+from dace.sdfg import utils as sdutil
 from dace.sdfg.graph import MultiConnectorEdge
 from dace.sdfg.narrowing import as_expr
 from dace.sdfg.sdfg import interstate_bound_names
@@ -36,7 +39,7 @@ from dace.sdfg.state import (
     ReturnBlock,
     SDFGState,
 )
-from dace.sdfg.utils import data_in_edges
+from dace.sdfg.utils import data_in_edges, data_out_edges
 from dace.subsets import Range
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation.interstate.loop_peeling import LoopPeeling
@@ -55,21 +58,27 @@ from dace.transformation.passes.canonicalize.dead_carried_store import (
     same_subset,
     store_source,
 )
-from dace.transformation.passes.canonicalize.dead_writes import drop_writer, overwriter, overwritten_in_scope
+from dace.transformation.passes.canonicalize.value_forwarding import reachable_nodes
 from dace.transformation.passes.dead_dataflow_elimination import DeadDataflowElimination
+from dace.transformation.passes.scalar_fission import subsets_cover
 
 __all__ = [
     "EliminateDeadStores",
     "Fixed",
     "Liveness",
     "Reads",
+    "computes_only",
     "dead_fill",
     "dead_loop_fills",
     "dead_part_of_fill_map",
     "drop_fill",
+    "drop_writer",
     "element_liveness",
+    "exact_writes",
     "fill_map_entry",
     "narrow_fill_map",
+    "overwritten_in_scope",
+    "overwriter",
 ]
 
 
@@ -615,6 +624,160 @@ def overwritten_after(state: SDFGState, name: str, desc: data.Array, reads: Read
         block = graph.parent_graph if isinstance(graph.parent_graph, ConditionalBlock) else graph
 
 
+def overwriter(state: SDFGState, written: nodes.AccessNode) -> nodes.AccessNode | None:
+    """The access node whose writes overwrite all ``written`` takes before anything reads it, or ``None``."""
+    name = written.data
+    if any(not edge.data.is_empty() for edge in state.out_edges(written)):
+        return None
+    incoming = [edge for edge in state.in_edges(written) if not edge.data.is_empty()]
+    # A nested SDFG's write goes only with the nest's own stores, which this rule does not reach: dropping its output
+    # connector alone leaves the nest writing a container it was given as input only (CloudSC's zfrzmax)
+    if any(isinstance(state.memlet_path(edge)[0].src, nodes.NestedSDFG) for edge in incoming):
+        return None
+    writes = [edge.data.get_dst_subset(edge, state) for edge in incoming]
+    if not writes or any(subset is None for subset in writes):
+        return None
+    after = reachable_nodes(state, written)
+    before = reachable_nodes(state, written, forward=False)
+    others = [n for n in state.data_nodes() if n.data == name and n is not written]
+    for node in others:
+        if node not in after:
+            continue
+        edges = [edge for edge in state.in_edges(node) if not edge.data.is_empty()]
+        if any(edge.data.wcr is not None or edge.data.dynamic for edge in edges):
+            continue
+        # A library node may read its output with no edge saying so: a Reduce without identity folds onto it
+        if any(isinstance(state.memlet_path(edge)[0].src, nodes.LibraryNode) for edge in edges):
+            continue
+        # What the writes cover for sure: a map's propagated memlet only bounds them (``aa[i, i]`` under ``map[i]``
+        # propagates to ``aa[0:N, 0:N]``), so a map counts by its leaf memlets (``exact_writes``)
+        cover: list[subsets.Range] = []
+        for edge in edges:
+            if isinstance(edge.src, nodes.MapExit):
+                boxes = exact_writes(state, edge.src, name)
+                cover += boxes or []
+            elif isinstance(edge.src, nodes.Tasklet):
+                cover += exact_writes(state, edge.src, name) or []
+            elif isinstance(edge.src, nodes.AccessNode):
+                subset = edge.data.get_dst_subset(edge, state)
+                if isinstance(subset, subsets.Range):
+                    cover.append(subset)
+        if not cover or not all(subsets_cover(cover, subset, symbolic.Facts.none()) for subset in writes):
+            continue
+        later = reachable_nodes(state, node)
+        if all(other is node or other in before or other in later for other in others):
+            return node
+    return None
+
+
+def exact_writes(state: SDFGState, writer: nodes.Node, name: str) -> list[subsets.Range] | None:
+    """The elements of ``name`` ``writer`` (a tasklet, or the exit of a one-level map of tasklets) writes for sure,
+    as boxes, or ``None`` when its memlets do not say exactly."""
+    if isinstance(writer, nodes.Tasklet):
+        leaves = [edge for edge in state.out_edges(writer) if edge.data.data == name]
+        params: dict[str, Any] = {}
+    else:
+        entry = state.entry_node(writer)
+        leaves = [edge for edge in state.in_edges(writer) if edge.data.data == name]
+        if any(not isinstance(edge.src, nodes.Tasklet) for edge in leaves):
+            return None
+        params = {p: r for p, r in zip(entry.map.params, entry.map.range) if r[2] == 1}
+        if len(params) != len(entry.map.params):
+            return None
+    boxes = []
+    for edge in leaves:
+        if edge.data.dynamic or edge.data.wcr is not None or not isinstance(edge.data.subset, subsets.Range):
+            return None
+        # A store through an index array (``x[idx[i]]``) takes all of ``x`` with volume 1: it only bounds the store
+        if edge.data.volume != edge.data.subset.num_elements():
+            return None
+        ranges = []
+        used: list[str] = []
+        for begin, end, step in edge.data.subset.ranges:
+            named = [
+                str(s) for s in symbolic.free_symbols_and_functions(begin) | symbolic.free_symbols_and_functions(end)
+            ]
+            inner = [p for p in named if p in params]
+            if not inner:
+                ranges.append((begin, end, step))
+                continue
+            if len(inner) != 1 or begin != end or inner[0] in used:
+                return None
+            param = inner[0]
+            offset = symbolic.simplify(begin - symbolic.pystr_to_symbolic(param))
+            if param in {str(s) for s in symbolic.free_symbols_and_functions(offset)}:
+                return None
+            low, high, stride = params[param]
+            used.append(param)
+            ranges.append((low + offset, high + offset, 1))
+        boxes.append(subsets.Range(ranges))
+    return boxes or None
+
+
+def computes_only(state: SDFGState, writer: nodes.Node) -> list[nodes.Node] | None:
+    """The nodes of ``writer``'s computation (the tasklet, or its map scope) when they are side-effect free
+    tasklets and maps only, else ``None``."""
+    if isinstance(writer, nodes.Tasklet):
+        found: list[nodes.Node] = [writer]
+    else:
+        found = list(state.scope_subgraph(state.entry_node(writer)).nodes())
+    for node in found:
+        if isinstance(node, nodes.Tasklet):
+            if node.has_side_effects(state.sdfg):
+                return None
+        elif not isinstance(node, (nodes.MapEntry, nodes.MapExit)):
+            return None
+    return found
+
+
+def overwritten_in_scope(state: SDFGState, entry: nodes.MapEntry, writer: nodes.Node) -> bool:
+    """Whether a direct child of ``entry``'s body reachable from ``writer`` covers what ``writer`` writes through the
+    body's exit (module docstring)."""
+    exit_node = state.exit_node(entry)
+    outs = [edge for edge in state.out_edges(writer) if not edge.data.is_empty()]
+    if not outs or any(edge.dst is not exit_node for edge in outs):
+        return False
+    names = {edge.data.data for edge in outs}
+    if len(names) != 1:
+        return False
+    (name,) = names
+    if any(edge.data.data == name for edge in state.in_edges(entry)):
+        return False
+    body = state.scope_subgraph(entry).nodes()
+    if any(isinstance(node, nodes.AccessNode) and node.data == name for node in body):
+        return False
+    if computes_only(state, writer) is None:
+        return False
+    written = [edge.data.subset for edge in outs]
+    scope = state.scope_dict()
+    after = reachable_nodes(state, writer)
+    for other in state.in_edges(exit_node):
+        later = other.src
+        if (
+            later is writer
+            or later not in after
+            or scope.get(later) is not entry
+            and not (isinstance(later, nodes.MapExit) and scope.get(state.entry_node(later)) is entry)
+        ):
+            continue
+        boxes = exact_writes(state, later, name)
+        if boxes is not None and all(subsets_cover(boxes, subset, symbolic.Facts.none()) for subset in written):
+            return True
+    return False
+
+
+def drop_writer(state: SDFGState, writer: nodes.Node) -> None:
+    """Remove ``writer``'s computation, keeping every order it gave and pruning the connectors it alone used."""
+    found = computes_only(state, writer)
+    head = writer if isinstance(writer, nodes.Tasklet) else state.entry_node(writer)
+    state.keep_order_through(found)
+    edges: list[MultiConnectorEdge[Memlet]] = data_in_edges(state, head)
+    edges += data_out_edges(state, writer)
+    for edge in edges:
+        sdutil.remove_edge_and_dangling_path(state, edge)
+    state.remove_nodes_from([node for node in found if node in state.nodes()])
+
+
 def same(a: Any, b: Any) -> bool:
     """Whether two index expressions are provably one value (no sign assumptions: an index may be 0)."""
     return symbolic.equal(a, b, is_length=False) is True
@@ -760,6 +923,12 @@ def is_transient_array(sdfg: SDFG, name: str) -> bool:
     """Whether ``name`` is a plain transient array of ``sdfg`` (never a view, a scalar or an argument)."""
     desc = sdfg.arrays.get(name)
     return type(desc) is data.Array and desc.transient
+
+
+def is_coverable_array(sdfg: SDFG, name: str) -> bool:
+    """Whether ``name`` is a plain array the covered-write row covers: transient or program argument, never a view."""
+    desc = sdfg.arrays.get(name)
+    return type(desc) is data.Array and not isinstance(desc, data.View)
 
 
 def is_fill_array(sd: SDFG, name: str) -> bool:
@@ -1427,7 +1596,8 @@ def scan_sink_stores(sdfg: SDFG) -> dict[int, subsets.Range]:
 
 
 def element_liveness(sdfg: SDFG, peel: bool = True) -> list[Liveness]:
-    """Return every write to a transient (or an argument fill) in ``sdfg`` with the part some later read can observe.
+    """Return every write to a transient (or an argument fill, or a write into a program argument a later write in
+    its state overwrites whole) in ``sdfg`` with the part some later read can observe.
 
     Reads only: decides from the members' matching code, never rewrites. Entries come in SDFG order (each nested
     SDFG after its parent, states and nodes in graph order). Empty memlets get no entry; WCR, dynamic and
@@ -1452,7 +1622,7 @@ def element_liveness(sdfg: SDFG, peel: bool = True) -> list[Liveness]:
         victim: dict[int, bool] = {}
         for state in sd.states():
             for node in state.data_nodes():
-                if is_transient_array(sd, node.data) and overwriter(state, node) is not None:
+                if is_coverable_array(sd, node.data) and overwriter(state, node) is not None:
                     victim[id(node)] = True
 
         scoped: dict[int, bool] = {}
@@ -1526,11 +1696,19 @@ def element_liveness(sdfg: SDFG, peel: bool = True) -> list[Liveness]:
 
         for state in sd.states():
             for node in state.data_nodes():
-                if not is_transient_array(sd, node.data) and id(node) not in fill_left:
-                    # Only transients are tracked, except an argument fill dead by the fill rules.
+                transient = is_transient_array(sd, node.data)
+                if not transient and id(node) not in fill_left and id(node) not in victim:
+                    # Only transients are tracked, except an argument fill dead by the fill rules or a
+                    # covered write into a program argument.
                     continue
                 for edge in state.in_edges(node):
                     if edge.data.is_empty() or id(edge) in handled:
+                        continue
+                    if not transient and id(node) not in fill_left:
+                        # Program argument: only the overwritten-write row applies; every narrower
+                        # row stays with its member until its switch ticket moves it.
+                        if id(node) in victim:
+                            found.append(Liveness(node.data, edge, [], None))
                         continue
                     desc = sd.arrays[node.data]
                     whole = whole_of(desc)
@@ -1593,7 +1771,7 @@ def element_liveness(sdfg: SDFG, peel: bool = True) -> list[Liveness]:
         found.extend(
             Liveness(edge.data.data, edge, [], None)
             for edge in scope_edges.values()
-            if not edge.data.is_empty() and is_transient_array(sd, edge.data.data)
+            if not edge.data.is_empty() and is_coverable_array(sd, edge.data.data)
         )
     return found
 

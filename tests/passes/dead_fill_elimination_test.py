@@ -717,7 +717,9 @@ def test_memset_of_an_argument_kept_where_the_overwrite_misses_elements():
     assert out[0] == 0 and np.array_equal(out[1:], b[1:])
 
 
-def test_memset_of_an_argument_kept_inside_a_nested_sdfg():
+def test_memset_of_an_argument_overwritten_whole_inside_a_nested_sdfg_is_dropped():
+    """The covered-write row owns this shape: the fill the map overwrites whole, unread, goes even inside a nested
+    SDFG (the old member dropped it through DeadWriteElimination; the fill row still refuses nested fills)."""
     inner = argument_zeroed_then_written()
     sdfg = dace.SDFG("argument_memset_nested")
     sdfg.add_array("b", [N], dace.float64)
@@ -726,8 +728,9 @@ def test_memset_of_an_argument_kept_inside_a_nested_sdfg():
     nested = state.add_nested_sdfg(inner, {"b"}, {"out"}, {"N": "N"})
     state.add_edge(state.add_read("b"), None, nested, "b", dace.Memlet("b[0:N]"))
     state.add_edge(nested, "out", state.add_write("out"), None, dace.Memlet("out[0:N]"))
-    assert EliminateDeadStores().apply_pass(sdfg, {}) is None
-    assert fills(sdfg) == 1
+    assert EliminateDeadStores().apply_pass(sdfg, {}) == 1
+    assert fills(sdfg) == 0
+    sdfg.validate()
     b = np.random.rand(17)
     out = np.full(17, np.nan)
     sdfg(b=b, out=out, N=17)

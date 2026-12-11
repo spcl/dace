@@ -5,10 +5,8 @@ import numpy as np
 
 import dace
 from dace.memlet import Memlet
-from dace.transformation import pass_pipeline as ppl
-from dace.transformation.passes.canonicalize.dead_writes import DeadOverwrittenWrites
+from dace.transformation.passes.canonicalize.dead_stores import EliminateDeadStores
 from dace.transformation.passes.canonicalize.pipeline import canonicalize
-from dace.transformation.passes.dead_dataflow_elimination import DeadDataflowElimination
 
 N = dace.symbol("N")
 
@@ -302,7 +300,7 @@ def test_a_nested_sdfg_write_stays_though_covered():
     """Reproducer (CloudSC zfrzmax): the covered write came from a nested SDFG; once moved, dead-dataflow elimination
     dropped the nest's output connector while the nest still wrote the container it now had as input only."""
     sdfg = nest_updates_then_store()
-    ppl.Pipeline([DeadOverwrittenWrites(), DeadDataflowElimination()]).apply_pass(sdfg, {})
+    EliminateDeadStores().apply_pass(sdfg, {})
     sdfg.validate()
     x = np.zeros(1)
     y = np.zeros(1)
