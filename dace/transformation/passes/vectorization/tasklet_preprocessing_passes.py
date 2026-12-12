@@ -321,7 +321,7 @@ def _rewrite_modulo(src: str) -> str:
     return ast.unparse(tree)
 
 
-_PY_MOD = sympy.Function("py_mod")
+_PY_MOD = symbolic.py_mod
 
 
 def _subs_py_mod_symbolic(expr: symbolic.SymbolicType) -> symbolic.SymbolicType:

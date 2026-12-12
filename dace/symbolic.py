@@ -1969,6 +1969,30 @@ class CMod(DaceFunction):
         return self.args[0].is_integer and self.args[1].is_integer
 
 
+class py_mod(DaceFunction):
+    """Python's floored modulo kept as the runtime call it prints as, not folded into SymPy's ``Mod``: the spelling
+    :class:`~dace.transformation.passes.vectorization.tasklet_preprocessing_passes.RewriteModuloToPyMod` gives the
+    modulo of a subset, which a serialized SDFG reads back as itself."""
+
+    @classmethod
+    def eval(cls, x, y):
+        if x.is_Number and y.is_Number and y != 0:
+            return sympy.Mod(x, y)
+        if x.is_zero or (y == 1 and x.is_integer):
+            return sympy.Integer(0)
+
+    def _eval_is_integer(self):
+        return sympy.core.logic.fuzzy_and(arg.is_integer for arg in self.args)
+
+    def _eval_is_nonnegative(self):
+        # The result takes the sign of the divisor
+        if self.args[1].is_positive:
+            return True
+
+    def _eval_rewrite_as_Mod(self, x, y, **kwargs):
+        return sympy.Mod(x, y)
+
+
 # Fortran's MOD truncates and MODULO floors, like C and Python
 FtnMod = CMod
 FtnModulo = PyMod
@@ -1985,7 +2009,7 @@ MODULO_FUNCTIONS = {
     "PyFloor": int_floor,
     "Mod": sympy.Mod,
     # The helper names the printers emit, so a printed expression reads back with its rounding
-    "py_mod": PyMod,
+    "py_mod": py_mod,
     "c_mod": CMod,
 }
 
