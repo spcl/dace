@@ -293,7 +293,7 @@ class StageThreadBlockData(ppl.Pass):
         if not candidates:
             return []
         barrier = add_barrier(state, "stage_stores_barrier")
-        state.add_edge(block_exit, None, barrier, None, Memlet())
+        state.add_order(block_exit, barrier)
         for name, _ in candidates:
             before = {e.src for e in state.in_edges(kernel_exit)}
             OutLocalStorage.apply_to(
@@ -306,7 +306,7 @@ class StageThreadBlockData(ppl.Pass):
             buffer = next(e.src for e in state.in_edges(kernel_exit) if e.src not in before)
             self.shared_buffer(sdfg, buffer.data)
             node = self.copy_out(state, kernel_exit, buffer)
-            state.add_edge(barrier, None, node, None, Memlet())
+            state.add_order(barrier, node)
         return [name for name, _ in candidates]
 
     def copy_out(self, state: SDFGState, kernel_exit: nodes.MapExit, buffer: nodes.AccessNode) -> CopyLibraryNode:

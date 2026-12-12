@@ -67,6 +67,10 @@ def test_stores_are_staged_behind_a_barrier():
     assert "store:B" in next(iter(staged.values()))
     assert len([t for t in nodes_of(sdfg, dace.nodes.Tasklet) if is_barrier(t)]) == 2
     sdfg.validate()
+    # Reproducer: the barrier ordered the copy out with a plain empty edge, which a serialized SDFG reads back as a
+    # token pair
+    saved = sdfg.to_json()
+    assert dace.SDFG.from_json(saved).to_json() == saved
 
 
 def test_the_default_sync_adds_no_second_barrier():

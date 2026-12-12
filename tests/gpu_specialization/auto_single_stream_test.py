@@ -716,6 +716,8 @@ def test_a_loop_of_kernels_and_host_reads_numerics(host_first: bool):
     c_host = np.frombuffer(c, dtype=np.float32, count=1)
     c_host[0] = 0.0
     h = np.full(8, -1.0, dtype=np.float32)
-    sdfg(A=a, C=c_host, H=h)
+    # ``C`` is the head of a pinned allocation, which CuPy rounds up: a view of it is the whole argument
+    with dace.config.set_temporary("compiler", "allow_view_arguments", value=True):
+        sdfg(A=a, C=c_host, H=h)
     np.testing.assert_allclose(a.get(), 16.0)
     np.testing.assert_allclose(h, [0.0] + [1.0] * 7 if host_first else [1.0] * 8)
