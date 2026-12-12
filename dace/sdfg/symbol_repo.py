@@ -548,8 +548,10 @@ class SymbolRepo:
             result["runtime_assumptions"] = [relation_to_json(relation) for relation in self.runtime_assumptions]
         if self.shape_declared:
             result["shape_declared"] = list(self.shape_declared)
-        if self.data:
-            result["data"] = {name: [data_fact_to_json(f) for f in facts] for name, facts in self.data.items() if facts}
+        # Only names with facts: an entry whose facts all went is what loading an absent key gives
+        data = {name: [data_fact_to_json(f) for f in facts] for name, facts in self.data.items() if facts}
+        if data:
+            result["data"] = data
         keys = {owner: key for key, owner in scope_owners(sdfg)} if self.scopes else {}
         live = [(keys[owner], scope) for owner, scope in self.scopes.items() if owner in keys]
         if live:
