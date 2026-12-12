@@ -7,11 +7,12 @@ import itertools
 import os
 import warnings
 from collections import defaultdict
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 import networkx as nx
 
 from dace import dtypes, subsets, symbolic
+from dace import subsets as sbs
 from dace.dtypes import DebugInfo
 
 if TYPE_CHECKING:
@@ -70,7 +71,7 @@ def validate_control_flow_region(
             raise InvalidSDFGInterstateEdgeError(
                 f'Duplicate inter-state edge object detected: "{edge}". Please '
                 "copy objects rather than using multiple references to the same one",
-                sdfg,
+                region,
                 region.edge_id(edge),
             )
         references.add(id(edge))
@@ -78,7 +79,7 @@ def validate_control_flow_region(
             raise InvalidSDFGInterstateEdgeError(
                 f'Duplicate inter-state edge object detected: "{edge}". Please '
                 "copy objects rather than using multiple references to the same one",
-                sdfg,
+                region,
                 region.edge_id(edge),
             )
         references.add(id(edge.data))
@@ -109,7 +110,7 @@ def validate_control_flow_region(
             raise InvalidSDFGInterstateEdgeError(
                 f"Undefined symbols in edge: {undef_syms}. Add those with "
                 "`sdfg.add_symbol()` or define outside with `dace.symbol()`",
-                sdfg,
+                region,
                 eid,
             )
 
@@ -118,7 +119,7 @@ def validate_control_flow_region(
         if any(not dtypes.validate_name(s) for s in issyms):
             invalid = next(s for s in issyms if not dtypes.validate_name(s))
             eid = region.edge_id(edge)
-            raise InvalidSDFGInterstateEdgeError(f"Invalid interstate symbol name {invalid}", sdfg, eid)
+            raise InvalidSDFGInterstateEdgeError(f"Invalid interstate symbol name {invalid}", region, eid)
 
         # Ensure accessed data containers in assignments and conditions are accessible in this context
         ise_memlets = edge.data.get_read_memlets(sdfg.arrays)
@@ -138,7 +139,7 @@ def validate_control_flow_region(
                     raise InvalidSDFGInterstateEdgeError(
                         f'Trying to read an inaccessible data container "{container}" '
                         f"(Storage: {sdfg.arrays[container].storage}) in host code interstate edge",
-                        sdfg,
+                        region,
                         eid,
                     )
 
@@ -152,7 +153,7 @@ def validate_control_flow_region(
                     f"Race condition: inter-state assignment {aname} = {aval} uses "
                     f"variables {also_assigned}, which are also modified in the same "
                     "edge.",
-                    sdfg,
+                    region,
                     eid,
                 )
 
@@ -204,7 +205,7 @@ def validate_control_flow_region(
             raise InvalidSDFGInterstateEdgeError(
                 f'Duplicate inter-state edge object detected: "{edge}". Please '
                 "copy objects rather than using multiple references to the same one",
-                sdfg,
+                region,
                 eid,
             )
         references.add(id(edge))
@@ -212,7 +213,7 @@ def validate_control_flow_region(
             raise InvalidSDFGInterstateEdgeError(
                 f'Duplicate inter-state edge object detected: "{edge}". Please '
                 "copy objects rather than using multiple references to the same one",
-                sdfg,
+                region,
                 eid,
             )
         references.add(id(edge.data))
@@ -220,7 +221,7 @@ def validate_control_flow_region(
         issyms = edge.data.assignments.keys()
         if any(not dtypes.validate_name(s) for s in issyms):
             invalid = next(s for s in issyms if not dtypes.validate_name(s))
-            raise InvalidSDFGInterstateEdgeError(f"Invalid interstate symbol name {invalid}", sdfg, eid)
+            raise InvalidSDFGInterstateEdgeError(f"Invalid interstate symbol name {invalid}", region, eid)
 
         # Ensure accessed data containers in assignments and conditions are accessible in this context
         ise_memlets = edge.data.get_read_memlets(sdfg.arrays)
@@ -239,12 +240,13 @@ def validate_control_flow_region(
                     raise InvalidSDFGInterstateEdgeError(
                         f'Trying to read an inaccessible data container "{container}" '
                         f"(Storage: {sdfg.arrays[container].storage}) in host code interstate edge",
-                        sdfg,
+                        region,
                         eid,
                     )
 
-    # Check for interstate edges that write to scalars or arrays
-    _no_writes_to_scalars_or_arrays_on_interstate_edges(sdfg)
+    # Check for interstate edges that write to scalars or arrays. Per region: this runs once per region, so
+    # passing the SDFG re-checked its edges every time and never checked a nested region's own
+    _no_writes_to_scalars_or_arrays_on_interstate_edges(region)
 
 
 def validate_sdfg(sdfg: "dace.sdfg.SDFG", references: set[int] = None, **context: bool):
@@ -262,8 +264,10 @@ def validate_sdfg(sdfg: "dace.sdfg.SDFG", references: set[int] = None, **context
     """
     # Avoid import loop
     from dace import data as dt
+    from dace.sdfg import nodes as nd
     from dace.sdfg.scope import is_devicelevel_gpu
     from dace.sdfg.state import ConditionalBlock
+    from dace.sdfg.symbol_repo import scope_bound_names
 
     references = references or set()
 
@@ -281,6 +285,8 @@ def validate_sdfg(sdfg: "dace.sdfg.SDFG", references: set[int] = None, **context
         # SDFG-level checks
         if not dtypes.validate_name(sdfg.name):
             raise InvalidSDFGError("Invalid name", sdfg, None)
+        if sdfg.instrument == dtypes.InstrumentationType.GPU_Events:
+            raise InvalidSDFGError(GPU_EVENTS_KERNELS_ONLY, sdfg, None)
 
         for cfg in sdfg.all_control_flow_regions():
             if isinstance(cfg, ConditionalBlock):
@@ -301,6 +307,13 @@ def validate_sdfg(sdfg: "dace.sdfg.SDFG", references: set[int] = None, **context
                 )
             seen_names.update(obj_names)
 
+        sdfg.symbol_repo.validate(sdfg)
+        scoped = sorted(scope_bound_names(sdfg) & sdfg.symbols.keys())
+        if scoped:
+            raise InvalidSDFGError(
+                f"Symbols {scoped} are bound by a loop or map scope, so they cannot also be SDFG symbols", sdfg, None
+            )
+
         # Ensure that there is a mentioning of constants in either the array or symbol.
         for const_name, (const_type, _) in sdfg.constants_prop.items():
             if const_name in sdfg.arrays:
@@ -318,20 +331,31 @@ def validate_sdfg(sdfg: "dace.sdfg.SDFG", references: set[int] = None, **context
                         f'expected to find "{const_type}" but found "{sdfg.symbols[const_name]}".'
                     )
 
-        # Test the return value.
-        tuple_return_args = {n for n in sdfg._arrays if n.startswith("__return_")}
-        if "__return" in sdfg._arrays and tuple_return_args:
+        # Test the return value. Checked on the top-level SDFG only, not on nested SDFGs.
+        returned_arguments = sdfg.returned_arguments
+        for slot, argument in returned_arguments.items():
+            if slot in sdfg._arrays or argument not in sdfg._arrays or sdfg._arrays[argument].transient:
+                raise InvalidSDFGError(
+                    f"Return slot `{slot}` must have no container and name a non-transient argument, not `{argument}`",
+                    sdfg,
+                    None,
+                )
+        slots = sdfg._arrays.keys() | returned_arguments.keys()
+        tuple_return_args = {n for n in slots if n.startswith("__return_")}
+        if sdfg.parent is not None:
+            tuple_return_args = set()
+        elif "__return" in slots and tuple_return_args:
             raise InvalidSDFGError(
                 "Ambiguous return values: an SDFG cannot have both a `__return` (single value) "
                 "and `__return_<i>` (tuple) data descriptor.",
                 sdfg,
                 None,
             )
-        elif "__return" in sdfg._arrays:
+        elif "__return" in slots:
             tuple_return_args = {"__return"}
         elif tuple_return_args and tuple_return_args != {f"__return_{i}" for i in range(len(tuple_return_args))}:
             raise InvalidSDFGError("Tuple return values are not consecutively named", sdfg, None)
-        for ret_name_to_check in tuple_return_args:
+        for ret_name_to_check in tuple_return_args - returned_arguments.keys():
             ret_desc = sdfg._arrays[ret_name_to_check]
             if ret_desc.transient:
                 raise InvalidSDFGError(f"The return value `{ret_name_to_check}` can not be a transient.", sdfg, None)
@@ -424,17 +448,28 @@ def validate_sdfg(sdfg: "dace.sdfg.SDFG", references: set[int] = None, **context
                     None,
                 )
 
+        token_nodes: dict[str, nd.AccessNode] = {}
+        for state in sdfg.states():
+            for node in state.data_nodes():
+                if not isinstance(sdfg.arrays.get(node.data), dt.NonMaterial):
+                    continue
+                if node.data in token_nodes:
+                    raise InvalidSDFGNodeError(
+                        f'Token "{node.data}" is reused; create a fresh token for every dependency pair',
+                        state.parent_graph,
+                        state.parent_graph.node_id(state),
+                        state.node_id(node),
+                    )
+                token_nodes[node.data] = node
+
         # Check if SDFG is located within a GPU kernel
         context["in_gpu"] = is_devicelevel_gpu(sdfg, None, None)
 
         initialized_transients = {"__pystate"}
         initialized_transients.update(sdfg.constants_prop.keys())
-        symbols = copy.deepcopy(sdfg.symbols)
+        symbols = dict(sdfg.symbols)
         symbols.update(sdfg.arrays)
         symbols.update({k: v for k, (v, _) in sdfg.constants_prop.items()})
-        for desc in sdfg.arrays.values():
-            for sym in desc.free_symbols:
-                symbols[str(sym)] = sym.dtype
 
         if len(sdfg.nodes()) == 0:
             raise InvalidSDFGError("SDFGs are required to contain at least one state.", sdfg, None)
@@ -508,6 +543,14 @@ def _is_scalar(edge: "gr.MultiConnectorEdge[Memlet]", memlet_path: list["gr.Mult
         if isinstance(conntype, dtypes.pointer):
             return False
 
+    # A nested SDFG that binds the connector to an array is handed a pointer, whatever window the edge names
+    from dace import data as dt
+    from dace.sdfg import nodes as nd
+
+    dst = memlet_path[-1].dst
+    if isinstance(dst, nd.NestedSDFG) and isinstance(dst.sdfg.arrays.get(dst_conn), dt.Array):
+        return False
+
     # If the memlet is dynamically accessed, it may also not be a scalar
     if edge.data.dynamic and (edge.data.volume == -1 or edge.data.volume == 0):
         return False
@@ -520,10 +563,43 @@ def _is_scalar(edge: "gr.MultiConnectorEdge[Memlet]", memlet_path: list["gr.Mult
     return True
 
 
+def state_has_reachable_cycle(state: "dace.sdfg.SDFGState") -> bool:
+    """``state.has_cycles()`` without the networkx dispatch: a cycle reachable from the state's source nodes, or
+    anywhere when it has none, found by one colored depth-first walk over the out-edge index."""
+    out_edges = state._nodes
+    sources = [node for node, (in_index, _) in out_edges.items() if not in_index]
+    starts = sources or list(out_edges)
+    on_path = 1
+    finished = 2
+    color: dict[Any, int] = {}
+    for start in starts:
+        if start in color:
+            continue
+        color[start] = on_path
+        stack = [(start, iter(out_edges[start][1]))]
+        while stack:
+            node, successors = stack[-1]
+            advanced = False
+            for edge in successors:
+                target = edge.dst
+                state_of_target = color.get(target)
+                if state_of_target == on_path:
+                    return True
+                if state_of_target is None:
+                    color[target] = on_path
+                    stack.append((target, iter(out_edges[target][1])))
+                    advanced = True
+                    break
+            if not advanced:
+                color[node] = finished
+                stack.pop()
+    return False
+
+
 def _validate_memlet_tree_roots(state: "dace.sdfg.SDFGState", state_id: int):
     """
-    Checks that every non-empty memlet tree is rooted at an AccessNode, and that an empty memlet between two code
-    nodes uses no connector.
+    Checks that every non-empty memlet tree is rooted at an AccessNode, and that no semantic code-to-code ordering
+    uses an empty memlet.
 
     :param state: The state to check.
     :param state_id: The index of the state, for error reporting.
@@ -556,6 +632,129 @@ def _validate_memlet_tree_roots(state: "dace.sdfg.SDFGState", state_id: int):
                 state_id,
                 eid,
             )
+
+
+#: Why ``GPU_Events`` instrumentation anywhere but on a kernel is invalid.
+GPU_EVENTS_KERNELS_ONLY = (
+    "GPU_Events instrumentation times kernels only: set it on a GPU_Device map entry, never on an SDFG, a state or "
+    "another node (code generation reorganizes those, so their events would time nothing)."
+)
+
+
+def gpu_events_off_kernel(node: Any) -> bool:
+    """Whether ``node`` carries ``GPU_Events`` instrumentation without being a kernel (``GPU_Device`` map) entry."""
+    from dace.sdfg import nodes as nd
+
+    if isinstance(node, (nd.MapEntry, nd.MapExit)):
+        return (
+            node.map.instrument == dtypes.InstrumentationType.GPU_Events
+            and node.map.schedule != dtypes.ScheduleType.GPU_Device
+        )
+    if isinstance(node, (nd.ConsumeEntry, nd.ConsumeExit)):
+        return node.consume.instrument == dtypes.InstrumentationType.GPU_Events
+    return getattr(node, "instrument", None) == dtypes.InstrumentationType.GPU_Events
+
+
+def validate_token_memlets(
+    sdfg: "dace.sdfg.SDFG",
+    state: "dace.sdfg.SDFGState",
+    state_id: int,
+) -> None:
+    """Validates the local write/read pair represented by each token.
+
+    :param sdfg: SDFG that owns the token descriptors.
+    :param state: Dataflow state to validate.
+    :param state_id: Index of the state, for error reporting.
+    :raises InvalidSDFGNodeError: If a token does not form a local producer/consumer pair.
+    :raises InvalidSDFGEdgeError: If a token memlet has invalid indexing or semantics.
+    """
+    from dace import data as dt
+    from dace.sdfg import nodes as nd
+
+    token_names = {name: None for name, desc in sdfg.arrays.items() if isinstance(desc, dt.NonMaterial)}
+    token_nodes = [node for node in state.nodes() if isinstance(node, nd.AccessNode) and node.data in token_names]
+    # Scopes of the whole state: without its tokens, a code node a token alone feeds becomes a source and the scope
+    # walk would start it at the top level, inside a map.
+    scope = state.scope_dict() if token_nodes else {}
+    for node in token_nodes:
+        incoming = list(state.in_edges(node))
+        outgoing = list(state.out_edges(node))
+        if (
+            len(incoming) != 1
+            or len(outgoing) != 1
+            or incoming[0].data.data != node.data
+            or outgoing[0].data.data != node.data
+        ):
+            raise InvalidSDFGNodeError(
+                f'Token "{node.data}" must have exactly one incoming write and one outgoing read',
+                state.parent_graph,
+                state_id,
+                state.node_id(node),
+            )
+        write = incoming[0]
+        read = outgoing[0]
+        if not isinstance(write.src, nd.CodeNode) or not isinstance(read.dst, nd.CodeNode):
+            raise InvalidSDFGNodeError(
+                f'Token "{node.data}" must connect two code nodes',
+                state.parent_graph,
+                state_id,
+                state.node_id(node),
+            )
+        # The token itself pulls an unconnected endpoint into its partner's scope: inside a map, each endpoint must
+        # also reach that scope through an edge of its own.
+        unanchored = [
+            end
+            for end in (write.src, read.dst)
+            if scope[end] is not None
+            and all(e.data.data in token_names for e in (*state.in_edges(end), *state.out_edges(end)))
+        ]
+        if unanchored or scope[write.src] != scope[read.dst]:
+            raise InvalidSDFGNodeError(
+                f'Token "{node.data}" cannot cross a scope boundary',
+                state.parent_graph,
+                state_id,
+                state.node_id(node),
+            )
+
+    for eid, edge in enumerate(state.edges()):
+        memlet = edge.data
+        if memlet.data not in token_names:
+            continue
+        if memlet.subset is not None and (
+            not isinstance(memlet.subset, sbs.Range) or memlet.subset.ndrange() != [(0, 0, 1)]
+        ):
+            raise InvalidSDFGEdgeError(
+                f'Memlets on token "{memlet.data}" must access the whole token at [0]',
+                state.parent_graph,
+                state_id,
+                eid,
+            )
+        if memlet.other_subset is not None:
+            raise InvalidSDFGEdgeError(
+                f'Token memlet on "{memlet.data}" cannot reindex',
+                state.parent_graph,
+                state_id,
+                eid,
+            )
+        if memlet.wcr is not None:
+            raise InvalidSDFGEdgeError(
+                f'Token memlet on "{memlet.data}" cannot have write-conflict resolution',
+                state.parent_graph,
+                state_id,
+                eid,
+            )
+        for node, connector in ((edge.src, edge.src_conn), (edge.dst, edge.dst_conn)):
+            if (
+                connector is not None
+                and isinstance(node, nd.Tasklet)
+                and symbolic.symbols_in_code(node.code.as_string, {connector})
+            ):
+                raise InvalidSDFGEdgeError(
+                    f'Token connector "{connector}" is referenced in tasklet "{node.label}"',
+                    state.parent_graph,
+                    state_id,
+                    eid,
+                )
 
 
 def validate_state(
@@ -609,12 +808,20 @@ def validate_state(
     if state.sdfg != sdfg:
         raise InvalidSDFGError("State does not point to the correct parent", state.parent_graph, state_id)
 
+    if state.instrument == dtypes.InstrumentationType.GPU_Events:
+        raise InvalidSDFGError(GPU_EVENTS_KERNELS_ONLY, state.parent_graph, state_id)
+
     # Unreachable
     ########################################
-    if sdfg.number_of_nodes() > 1 and sdfg.in_degree(state) == 0 and sdfg.out_degree(state) == 0:
+    if (
+        state.parent_graph is sdfg
+        and sdfg.number_of_nodes() > 1
+        and sdfg.in_degree(state) == 0
+        and sdfg.out_degree(state) == 0
+    ):
         raise InvalidSDFGError("Unreachable state", state.parent_graph, state_id)
 
-    if state.has_cycles():
+    if state_has_reachable_cycle(state):
         raise InvalidSDFGError("State should be acyclic but contains cycles", state.parent_graph, state_id)
 
     scope = state.scope_dict()
@@ -630,6 +837,9 @@ def validate_state(
                 nid,
             )
         references.add(id(node))
+
+        if gpu_events_off_kernel(node):
+            raise InvalidSDFGNodeError(GPU_EVENTS_KERNELS_ONLY, state.parent_graph, state_id, nid)
 
         # Node validation
         try:
@@ -655,10 +865,27 @@ def validate_state(
         ########################################
         if isinstance(node, nd.EntryNode):
             try:
-                state.exit_node(node)
+                exit_node = state.exit_node(node)
             except StopIteration:
                 raise InvalidSDFGNodeError(
                     "Entry node does not have matching exit node",
+                    state.parent_graph,
+                    state_id,
+                    nid,
+                )
+
+            # A scope's entry and exit are two views of one Map/Consume object, and code that pairs them relies on
+            # that identity (CPU codegen keys the map's brace on it). Nodes cloned against separate deepcopy memos
+            # each get their own object, which otherwise first surfaces as unbalanced C++.
+            if isinstance(node, nd.MapEntry):
+                shared_scope = node.map is exit_node.map
+            elif isinstance(node, nd.ConsumeEntry):
+                shared_scope = node.consume is exit_node.consume
+            else:
+                shared_scope = True
+            if not shared_scope:
+                raise InvalidSDFGNodeError(
+                    "Entry and exit nodes do not share the same scope object (copied separately?)",
                     state.parent_graph,
                     state_id,
                     nid,
@@ -718,8 +945,9 @@ def validate_state(
                     arr.transient
                     and state.in_degree(node) == 0
                     and state.out_degree(node) > 0
-                    # Streams do not need to be initialized
-                    and not isinstance(arr, dt.Stream)
+                    # Skips streams, tokens and the GPU stream handles codegen creates: they need no initialization
+                    and not isinstance(arr, (dt.Stream, dt.NonMaterial))
+                    and arr.dtype != dtypes.gpuStream_t
                 ):
                     if node.setzero == False:
                         warnings.warn(f'WARNING: Use of uninitialized transient "{node.data}" in state "{state.label}"')
@@ -856,6 +1084,7 @@ def validate_state(
         ########################################
 
     _validate_memlet_tree_roots(state, state_id)
+    validate_token_memlets(sdfg, state, state_id)
 
     for eid, e in enumerate(state.edges()):
         # Reference check
@@ -1163,7 +1392,13 @@ def validate_state(
             else:
                 dst_expr = e.data.dst_subset.num_elements()
 
-            if symbolic.inequal_symbols(src_expr, dst_expr):
+            mismatch = symbolic.inequal_symbols(src_expr, dst_expr)
+            if mismatch:
+                # a symbolic step needs the facts of the scope: ceiling((S * n + 1) / S) is n + 1 only for S >= 1
+                from dace.sdfg.state import SymbolResolver
+
+                mismatch = symbolic.inequal_symbols(src_expr, dst_expr, SymbolResolver().facts_at(state))
+            if mismatch:
                 error = InvalidSDFGEdgeError(
                     "Dimensionality mismatch between src/dst subsets", state.parent_graph, state_id, eid
                 )
@@ -1190,6 +1425,9 @@ def validate_state(
                 raise error
 
     if Config.get_bool("experimental.check_race_conditions"):
+        from dace.sdfg.state import SymbolResolver
+
+        facts = SymbolResolver().facts_at(state)
         node_labels = []
         write_accesses = defaultdict(list)
         read_accesses = defaultdict(list)
@@ -1213,14 +1451,14 @@ def validate_state(
                     )
                     no_wcr = writes[i]["wcr"] is None and writes[j]["wcr"] is None
                     if same_or_unreachable_nodes and no_wcr:
-                        subsets_intersect = subsets.intersects(writes[i]["subset"], writes[j]["subset"])
-                        if subsets_intersect:
+                        if subsets.intersects(writes[i]["subset"], writes[j]["subset"], facts) is symbolic.Truth.TRUE:
                             warnings.warn(f'Memlet range overlap while writing to "{node}" in state "{state.label}"')
             # Check read-write data races.
             for write in writes:
                 for read in reads:
-                    if not nx.has_path(state.nx, read["node"], write["node"]) and subsets.intersects(
-                        write["subset"], read["subset"]
+                    if (
+                        not nx.has_path(state.nx, read["node"], write["node"])
+                        and subsets.intersects(write["subset"], read["subset"], facts) is symbolic.Truth.TRUE
                     ):
                         warnings.warn(f'Memlet range overlap while writing to "{node}" in state "{state.label}"')
 
@@ -1231,10 +1469,17 @@ def validate_state(
 # Exception classes
 
 
+def validate_declared_symbols(sdfg: "dace.sdfg.SDFG", used: set[str]) -> None:
+    """Raises if a symbol the SDFG uses is not declared. Ignores ``__dace`` names."""
+    undeclared = sorted(name for name in used - sdfg.symbols.keys() if not name.startswith("__dace"))
+    if undeclared:
+        raise InvalidSDFGError(f"Free symbols {undeclared} are not declared as SDFG symbols", sdfg, None)
+
+
 class InvalidSDFGError(Exception):
     """A class of exceptions thrown when SDFG validation fails."""
 
-    def __init__(self, message: str, sdfg: "SDFG", state_id: int):
+    def __init__(self, message: str, sdfg: "SDFG", state_id: int | None):
         self.message = message
         self.sdfg = sdfg
         self.state_id = state_id
@@ -1289,9 +1534,15 @@ class InvalidSDFGError(Exception):
 
 
 class InvalidSDFGInterstateEdgeError(InvalidSDFGError):
-    """Exceptions of invalid inter-state edges in an SDFG."""
+    """Exceptions of invalid inter-state edges in an SDFG.
 
-    def __init__(self, message: str, sdfg: "SDFG", edge_id: int):
+    ``sdfg`` is the control flow region that OWNS the edge -- the SDFG only for a top-level edge -- and
+    ``edge_id`` its index among that region's edges, the same convention the state-level errors follow
+    with ``state.parent_graph``. An index into a nested loop's edges looked up in the SDFG's named the
+    wrong edge, or raised ``IndexError`` while the message was being formatted.
+    """
+
+    def __init__(self, message: str, sdfg: "ControlFlowRegion", edge_id: int):
         self.message = message
         self.sdfg = sdfg
         self.edge_id = edge_id
@@ -1441,6 +1692,6 @@ def _no_writes_to_scalars_or_arrays_on_interstate_edges(cfg: "dace.ControlFlowRe
             if any(key in cfg.sdfg.arrays for key in edge.data.assignments):
                 raise InvalidSDFGInterstateEdgeError(
                     f'Assignment to a scalar or an array detected in an interstate edge: "{edge}"',
-                    cfg.sdfg,
+                    cfg,
                     cfg.edge_id(edge),
                 )

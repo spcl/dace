@@ -1,4 +1,4 @@
-# Copyright 2019-2025 ETH Zurich and the DaCe authors. All rights reserved.
+# Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
 """
 Data descriptors for DaCe.
 
@@ -14,6 +14,8 @@ For backward compatibility, all classes and functions are re-exported from the t
 from dace.data.core import (
     Data,
     Scalar,
+    NonMaterial,
+    Token,
     Array,
     ContainerArray,
     Stream,
@@ -59,6 +61,7 @@ from dace.data.distributed import DistributedDescriptor, ProcessGrid, SubArray, 
 
 # Descriptor creation and array creation from descriptors
 from dace.data.creation import (
+    add_mask,
     create_datadescriptor,
     make_array_from_descriptor,
     make_reference_from_descriptor,
@@ -71,6 +74,8 @@ __all__ = [
     # Core classes
     "Data",
     "Scalar",
+    "NonMaterial",
+    "Token",
     "Array",
     "ContainerArray",
     "Stream",
@@ -107,6 +112,7 @@ __all__ = [
     "SubArray",
     "RedistrArray",
     # Functions
+    "add_mask",
     "create_datadescriptor",
     "make_array_from_descriptor",
     "make_reference_from_descriptor",

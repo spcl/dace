@@ -9,13 +9,15 @@ import pytest
 import sympy
 
 import dace
-from dace import dtypes
+from dace import dtypes, symbolic
 from dace.sdfg.state import LoopRegion
 from dace.transformation.helpers import nest_state_subgraph
+from dace.transformation.passes.canonicalize.finalize import force_loop_scoped_registers
 from dace.transformation.passes.move_array_out_of_kernel import (
     MoveArrayOutOfKernel,
     lifted_layout,
     prepend_subscript_indices,
+    slope_sign,
     tile_extent,
 )
 
@@ -89,6 +91,49 @@ def kernel_with_internal_transient(shape=(1024,), storage=GLOBAL) -> dace.SDFG:
     state.add_memlet_path(consume, mx, state.add_write("A"), src_conn="o", memlet=dace.Memlet("A[i]"))
     sdfg.validate()
     return sdfg
+
+
+def kernel_copying_one_buffer_into_another() -> dace.SDFG:
+    """``b = a`` in a ``GPU_Device`` map, the copy naming only ``a``: it writes the start of ``b``."""
+    sdfg = dace.SDFG("copy_between_lifts")
+    sdfg.add_array("A", [128], dace.float64, storage=GLOBAL)
+    sdfg.add_transient("a", [NX], dace.float64, storage=REGISTER)
+    sdfg.add_transient("b", [NX], dace.float64, storage=REGISTER)
+    state = sdfg.add_state("s")
+    me, mx = state.add_map("kernel", dict(i="0:128"), schedule=GPU_DEVICE)
+    a, b = state.add_access("a"), state.add_access("b")
+    produce = state.add_tasklet("produce", {}, {"o": None}, "o = 1.0")
+    state.add_edge(me, None, produce, None, dace.Memlet())
+    state.add_edge(produce, "o", a, None, dace.Memlet("a[0]"))
+    state.add_edge(a, None, b, None, dace.Memlet("a[0:NX]"))
+    consume = state.add_tasklet("consume", {"x": None}, {"o": None}, "o = x")
+    state.add_edge(b, None, consume, "x", dace.Memlet("b[0]"))
+    state.add_memlet_path(consume, mx, state.add_write("A"), src_conn="o", memlet=dace.Memlet("A[i]"))
+    sdfg.validate()
+    return sdfg
+
+
+def kernel_summing_a_buffer() -> tuple[dace.SDFG, dace.SDFGState]:
+    """``s = sum(a)`` in a ``GPU_Device`` map, a ``Reduce`` over the buffer ``a`` the kernel allocates per thread."""
+    sdfg = dace.SDFG("sum_a_lift")
+    sdfg.add_array("A", [128], dace.float64, storage=GLOBAL)
+    sdfg.add_transient("a", [NX], dace.float64, storage=REGISTER)
+    sdfg.add_transient("s", [1], dace.float64, storage=REGISTER)
+    state = sdfg.add_state("s")
+    me, mx = state.add_map("kernel", dict(i="0:128"), schedule=GPU_DEVICE)
+    a = state.add_access("a")
+    produce = state.add_tasklet("produce", {}, {"o": None}, "o = 1.0")
+    state.add_edge(me, None, produce, None, dace.Memlet())
+    state.add_edge(produce, "o", a, None, dace.Memlet("a[0]"))
+    reduction = state.add_reduce("lambda x, y: x + y", [0], 0)
+    total = state.add_access("s")
+    state.add_edge(a, None, reduction, None, dace.Memlet("a[0:NX]"))
+    state.add_edge(reduction, None, total, None, dace.Memlet("s[0]"))
+    consume = state.add_tasklet("consume", {"x": None}, {"o": None}, "o = x")
+    state.add_edge(total, None, consume, "x", dace.Memlet("s[0]"))
+    state.add_memlet_path(consume, mx, state.add_write("A"), src_conn="o", memlet=dace.Memlet("A[i]"))
+    sdfg.validate()
+    return sdfg, state
 
 
 def transient_body() -> dace.SDFG:
@@ -189,6 +234,35 @@ def test_a_small_transient_outliving_the_invocation_is_lifted_not_demoted(lifeti
     sdfg.validate()
 
 
+def test_a_copy_between_two_lifted_buffers_names_both_ranks_once():
+    sdfg = kernel_copying_one_buffer_into_another()
+    sut = MoveArrayOutOfKernel()
+    sut.raise_on_unsupported = False  # the lifted buffers are GPU_Global, whose copy in a kernel the pass reports
+
+    sut.apply_pass(sdfg, {})
+
+    copy = next(
+        e
+        for st in sdfg.states()
+        for e in st.edges()
+        if e.src_conn is None
+        and e.dst_conn is None
+        and isinstance(e.src, dace.nodes.AccessNode)
+        and isinstance(e.dst, dace.nodes.AccessNode)
+    )
+    assert len(copy.data.src_subset) == len(copy.data.dst_subset) == 2
+    assert copy.data.src_subset.size() == copy.data.dst_subset.size()
+
+
+def test_a_reduction_over_a_lifted_buffer_counts_the_kernel_dimension_in_its_axes():
+    sdfg, state = kernel_summing_a_buffer()
+
+    lift(sdfg)
+
+    reduction = next(n for n in state.nodes() if isinstance(n, dace.nodes.LibraryNode))
+    assert reduction.axes == [1]
+
+
 def test_a_reference_is_not_moved():
     """A reference names memory its ``set`` connector gives it (e.g. a memlet access policy's cursor), so it owns
     nothing to move."""
@@ -205,6 +279,57 @@ def test_a_symbolically_sized_register_array_is_moved_to_global_memory():
     sdfg = wrap_kernel_around_a_body_it_never_reaches()
     body = next(n for n in sdfg.start_state.nodes() if isinstance(n, dace.nodes.NestedSDFG)).sdfg
     body.arrays["tmp"].storage = REGISTER
+
+    assert lift(sdfg) == 1
+
+    assert sdfg.arrays["tmp"].storage == GLOBAL and len(sdfg.arrays["tmp"].shape) == 2, sdfg.arrays["tmp"]
+    assert body.arrays["tmp"].storage == GLOBAL and not body.arrays["tmp"].transient
+    sdfg.validate()
+
+
+def kernel_around_a_loop_transient() -> tuple[dace.SDFG, dace.SDFG]:
+    """``out[w] = 2 * a[w]`` through ``tmp[NZ]``, which the loop of a body under kernel ``w`` allocates per iteration."""
+    body = dace.SDFG("loop_body")
+    body.add_symbol("w", dace.int64)
+    body.add_array("a", [NZ], dace.float64, storage=GLOBAL)
+    body.add_array("out", [NZ], dace.float64, storage=GLOBAL)
+    body.add_transient("tmp", [NZ], dace.float64)
+    loop = LoopRegion("again", "t < 2", "t", "t = 0", "t = t + 1")
+    body.add_node(loop, is_start_block=True)
+    fill = loop.add_state("fill", is_start_block=True)
+    drain = loop.add_state_after(fill, "drain")
+    fill.add_edge(
+        fill.add_read("a"),
+        None,
+        fill.add_tasklet("double", {"i"}, {"o"}, "o = 2.0 * i"),
+        "i",
+        dace.Memlet("a[w]"),
+    )
+    double = next(n for n in fill.nodes() if isinstance(n, dace.nodes.Tasklet))
+    fill.add_edge(double, "o", fill.add_write("tmp"), None, dace.Memlet("tmp[0]"))
+    copy = drain.add_tasklet("copy", {"i"}, {"o"}, "o = i")
+    drain.add_edge(drain.add_read("tmp"), None, copy, "i", dace.Memlet("tmp[0]"))
+    drain.add_edge(copy, "o", drain.add_write("out"), None, dace.Memlet("out[w]"))
+
+    sdfg = dace.SDFG("kernel_loop_transient")
+    sdfg.add_array("a", [NZ], dace.float64, storage=GLOBAL)
+    sdfg.add_array("out", [NZ], dace.float64, storage=GLOBAL)
+    state = sdfg.add_state("grid", is_start_block=True)
+    entry, exit_node = state.add_map("kernel", dict(w="0:NZ"), schedule=GPU_DEVICE)
+    nsdfg = state.add_nested_sdfg(body, {"a": None}, {"out": None}, symbol_mapping=dict(NZ=NZ, w="w"))
+    state.add_memlet_path(state.add_read("a"), entry, nsdfg, dst_conn="a", memlet=dace.Memlet("a[0:NZ]"))
+    state.add_memlet_path(nsdfg, exit_node, state.add_write("out"), src_conn="out", memlet=dace.Memlet("out[0:NZ]"))
+    sdfg.validate()
+    return sdfg, body
+
+
+def test_a_loop_transient_the_gpu_target_forces_onto_the_stack_is_moved_out_of_the_kernel():
+    """The GPU target marks a kernel loop's transient as a forced register, as the CPU target does; a GPU thread has
+    no variable-length array, so the forced marking makes it a move candidate like any symbolically sized register."""
+    sdfg, body = kernel_around_a_loop_transient()
+
+    assert force_loop_scoped_registers(sdfg, [body]) == 1
+    assert body.arrays["tmp"].storage.force
 
     assert lift(sdfg) == 1
 
@@ -274,19 +399,20 @@ def flat_offsets(desc: dace.data.Array, subset: dace.subsets.Range, values: dict
 
 
 @pytest.mark.parametrize("layout", LAYOUTS)
-def test_a_kernel_starting_above_zero_indexes_its_slice_from_the_first_iteration(layout):
-    """The lifted dimension holds the trip count, so iteration ``i`` of ``1:127`` owns row ``i - 1``."""
+@pytest.mark.parametrize("start, end, step, trips", [(1, 126, 1, 126), (0, 127, 2, 64)])
+def test_the_lifted_dimension_holds_one_row_per_kernel_iteration(start, end, step, trips, layout):
+    """Iteration ``i`` of ``start:end+1:step`` owns row ``(i - start) // step``: no row is skipped or shared."""
     sdfg = kernel_with_internal_transient()
     kernel = next(n for n in sdfg.start_state.nodes() if isinstance(n, dace.nodes.MapEntry))
-    kernel.map.range = dace.subsets.Range([(1, 126, 1)])
+    kernel.map.range = dace.subsets.Range([(start, end, step)])
     lift(sdfg, layout)
 
     desc = sdfg.arrays["buf"]
-    assert tuple(desc.shape) == (126, 1024), desc.shape
+    assert tuple(desc.shape) == (trips, 1024), desc.shape
     total = int(desc.total_size)
     inner = [e for e in sdfg.start_state.edges() if e.data.data == "buf" and isinstance(e.src, dace.nodes.Tasklet)]
-    firsts = {flat_offsets(desc, inner[0].data.subset, {"i": i})[0] for i in range(1, 127)}
-    assert min(firsts) == 0 and max(firsts) < total, (min(firsts), max(firsts), total)
+    firsts = {flat_offsets(desc, inner[0].data.subset, {"i": i})[0] for i in range(start, end + 1, step)}
+    assert len(firsts) == trips and min(firsts) == 0 and max(firsts) < total, (len(firsts), max(firsts), total)
 
 
 KERNEL_EXTENT, BLOCK_EXTENT, SCRATCH_EXTENT = 3, 5, LIMIT + 1
@@ -609,7 +735,7 @@ def test_lift_does_not_bind_a_name_the_nest_assigns_itself():
     assert "k" not in sweep.symbol_mapping, sweep.symbol_mapping
     sdfg.validate()
     code = "".join(obj.clean_code for obj in sdfg.generate_code())
-    assert re.search(r"\w+ k;", code), "the loop counter is used without a declaration in scope"
+    assert re.search(r"\w+ k;|for \(\w+ k = ", code), "the loop counter is used without a declaration in scope"
 
 
 def kernel_with_interstate_buffer_read() -> dace.SDFG:
@@ -685,6 +811,26 @@ def test_a_symbol_mapping_read_of_a_lifted_buffer_gains_the_kernel_index():
 
     assert str(nest.symbol_mapping["s"]) == "order[i, 1]", nest.symbol_mapping
     sdfg.validate()
+
+
+def test_a_tasklet_body_naming_a_buffer_of_a_nest_without_slicing_maps_gains_the_kernel_index():
+    """No slicing map lies between the kernel and the nest owning ``order``; once the nest is widened to the lifted
+    buffer, a body naming ``order[1]`` instead of its connector must still read its own thread's row."""
+    sdfg = kernel_with_interstate_buffer_read()
+    body = next(n for n in sdfg.start_state.nodes() if isinstance(n, dace.nodes.NestedSDFG)).sdfg
+    use = next(s for s in body.states() if s.label == "use")
+    pick = next(n for n in use.nodes() if isinstance(n, dace.nodes.Tasklet))
+    pick.add_in_connector("__ord")
+    pick.code = dace.properties.CodeBlock("__out = __in * order[1]")
+    use.add_edge(use.add_read("order"), None, pick, "__ord", dace.Memlet("order[0:NZ]"))
+    sdfg.validate()
+
+    assert lift(sdfg) == 1
+
+    assert len(body.arrays["order"].shape) == 2, body.arrays["order"].shape
+    assert ast.unparse(ast.parse(pick.code.as_string)) == "__out = __in * order[i, 1]", pick.code.as_string
+    sdfg.validate()
+    sdfg.generate_code()
 
 
 def test_control_flow_reading_a_per_thread_buffer_is_refused():
@@ -909,8 +1055,16 @@ def flat_symbolic_scratch() -> dace.SDFG:
     return sdfg
 
 
+def clamped_scratch() -> dace.SDFG:
+    sdfg = kernel_with_internal_transient()
+    sdfg.arrays["buf"].set_shape(new_shape=[sympy.Max(0, dace.symbol("i", dace.int64) + 1)])
+    sdfg.arrays["buf"].storage = REGISTER
+    return sdfg
+
+
 CODEGEN_CASES = {
     "flat": (flat_symbolic_scratch, "buf", "NX"),
+    "clamped": (clamped_scratch, "buf", "Max"),
     "nested": (lambda: kernel_with_scratch_below_a_nested_sdfg(REGISTER), "tmp", "NZ"),
 }
 
@@ -923,12 +1077,27 @@ def test_code_generation_moves_a_symbolic_scratch_out_of_the_kernel(case):
 
     objects = build().generate_code()
     host = "\n".join(obj.clean_code for obj in objects)
-    (device,) = [obj.clean_code for obj in objects if obj.language == "cu"]
+    (device,) = [obj.clean_code for obj in objects if obj.title == "CUDA"]
 
     assert not re.search(rf"double\s+{name}\s*\[\s*{extent}", device), f"{name} is declared per thread"
-    assert re.search(rf"(cuda|hip)Malloc\(\(void\*\*\)&{name}\b", host), f"{name} is not allocated on the device"
+    # A persistent allocation is a state field, ``&__state->__0_buf``
+    assert re.search(rf"(cuda|hip)Malloc\(\(void\*\*\)&(__state->__\d+_)?{name}\b", host), (
+        f"{name} is not allocated on the device"
+    )
     assert "aligned_new_array" not in host
+    assert not re.search(r"aligned_new_array|\bnew\s+[\w:]+\s*\[", device), "the kernel allocates on the heap"
     assert not re.search(rf"Copy\w*\([^;]*\b{name}\b", device), f"the kernel copies {name} onto itself"
+
+
+def test_a_scratch_sized_by_a_count_is_allocated_by_the_host_not_the_kernel():
+    """lavamd's ``pointers[PPB * (n + 1)]``: the kernel allocates nothing; the host allocates the buffer once, sized by the
+    largest count (the host heap holds only that count's one-element fold)."""
+    objects = kernel_with_a_scaled_count(declare_positive=True).generate_code()
+    host = "\n".join(obj.clean_code for obj in objects)
+    (device,) = [obj.clean_code for obj in objects if obj.title == "CUDA"]
+
+    assert not re.search(r"aligned_new_array|\bnew\s+[\w:]+\s*\[", device), "the kernel allocates on the heap"
+    assert re.search(r"(cuda|hip)Malloc\(\(void\*\*\)&(__state->__\d+_)?buf\b", host), "buf is not on the device"
 
 
 def kernel_computing_the_size_of_its_scratch() -> dace.SDFG:
@@ -957,15 +1126,55 @@ def test_a_scratch_the_kernel_sizes_stays_where_it_is():
     sdfg.validate()
 
 
-def test_a_scratch_sized_by_the_kernel_parameter_stays_where_it_is():
-    """``buf[i + 1]`` in kernel ``i`` has no size before the launch."""
+def test_a_scratch_sized_by_the_kernel_parameter_is_one_slice_of_its_largest_size():
+    """``buf[i + 1]`` in kernel ``i`` over ``0:128`` stayed a per-thread heap array; each thread now owns one slice of
+    a global ``128 x 128`` buffer, sized by the largest ``i + 1`` before the launch."""
     sdfg = kernel_with_internal_transient()
     sdfg.arrays["buf"].set_shape(new_shape=[dace.symbol("i", dace.int64) + 1])
     sdfg.arrays["buf"].storage = REGISTER
 
-    assert lift(sdfg) is None
+    assert lift(sdfg) == 1
 
-    assert sdfg.arrays["buf"].storage == REGISTER
+    assert sdfg.arrays["buf"].storage == GLOBAL and [str(d) for d in sdfg.arrays["buf"].shape] == ["128", "128"]
+    sdfg.validate()
+
+
+def test_a_scratch_clamped_at_zero_by_the_kernel_parameter_is_one_slice_of_its_largest_size():
+    """cp2k_grid_integrate's ``Max(0, i + 1)``: the clamp's slope is a ``Heaviside`` of no known sign, yet the extent
+    still grows with ``i``."""
+    sdfg = kernel_with_internal_transient()
+    sdfg.arrays["buf"].set_shape(new_shape=[sympy.Max(0, dace.symbol("i", dace.int64) + 1)])
+    sdfg.arrays["buf"].storage = REGISTER
+
+    assert lift(sdfg) == 1
+
+    assert sdfg.arrays["buf"].storage == GLOBAL and [str(d) for d in sdfg.arrays["buf"].shape] == ["128", "128"]
+    sdfg.validate()
+
+
+def kernel_with_a_scaled_count(declare_positive: bool) -> dace.SDFG:
+    """``kernel_with_a_per_thread_count`` with ``buf[PPB * (n + 1)]``; ``PPB`` is a free symbol of no registered
+    name, positive only if the SDFG's facts say so (lavamd's ``particles_per_box``)."""
+    sdfg = kernel_with_a_per_thread_count(extent="PPB * (n + 1)")
+    nest = next(n for n in sdfg.start_state.nodes() if isinstance(n, dace.nodes.NestedSDFG))
+    nest.symbol_mapping["PPB"] = "PPB"
+    sdfg.add_symbol("PPB", nest.sdfg.symbols["PPB"])
+    if declare_positive:
+        for declaring in (sdfg, nest.sdfg):
+            declaring.set_symbol_assumptions("PPB", frozenset({dace.symbolic.Predicate.POSITIVE}))
+    return sdfg
+
+
+def test_an_extent_scaled_by_a_symbol_declared_positive_is_sized_by_the_maximum_count():
+    """The extent grows with the count ``n`` the thread reads only if the factor is known not to be negative: the
+    SDFG's facts say so for a declared symbol, nothing for an undeclared one."""
+    undeclared = kernel_with_a_scaled_count(declare_positive=False)
+    assert lift(undeclared) is None
+
+    sdfg = kernel_with_a_scaled_count(declare_positive=True)
+    assert lift(sdfg) == 1
+    assert "n_max" in sdfg.symbols
+    sdfg.validate()
 
 
 @pytest.mark.gpu
@@ -980,7 +1189,603 @@ def test_a_symbolic_per_thread_array_moved_by_code_generation_computes_the_right
     assert np.array_equal(cupy.asnumpy(out), np.ones(128))
 
 
+def test_a_kernel_level_access_above_a_per_thread_scratch_is_refused():
+    """A kernel-level write of ``tmp`` would span every thread's slice, yet the tasklet produces one value."""
+    sdfg = kernel_with_a_thread_block_around_its_scratch()
+    state = sdfg.start_state
+    entries = {n.map.schedule: n for n in state.nodes() if isinstance(n, dace.nodes.MapEntry)}
+    init = state.add_tasklet("init", {}, {"__out": None}, "__out = 0.0")
+    state.add_nedge(entries[GPU_DEVICE], init, dace.Memlet())
+    zeroed = state.add_access("tmp")
+    state.add_edge(init, "__out", zeroed, None, dace.Memlet("tmp[0]"))
+    state.add_nedge(zeroed, entries[dtypes.ScheduleType.GPU_ThreadBlock], dace.Memlet())
+    sdfg.validate()
+
+    with pytest.raises(NotImplementedError, match="outside the kernel levels"):
+        lift(sdfg)
+
+
+def kernel_with_a_per_thread_count(indirect: bool = False, extent: str = "n + 1") -> dace.SDFG:
+    """``for b: n = counts[b]; buf = empty(n + 1); buf[n] = 2; out[b] = buf[n]``: the extent of ``buf`` is a
+    count each thread reads (lavamd's ``pointers = np.empty(1 + neighbor_counts[l])``). ``indirect`` reads it
+    through ``r = rows[b]; n = counts[r]`` (spgemm_hash's ``row_bin[rows_in_bins[b]]``)."""
+    body = dace.SDFG("count_body")
+    body.add_symbol("b", dace.int64)
+    body.add_array("counts", [NX], dace.int32, storage=GLOBAL)
+    body.add_array("o", [NX], dace.float64, storage=GLOBAL)
+    body.add_transient("buf", [extent], dace.float64, storage=dtypes.StorageType.Register)
+    load = body.add_state("load", is_start_block=True)
+    use = body.add_state("use")
+    index = "b"
+    if indirect:
+        body.add_array("rows", [NX], dace.int32, storage=GLOBAL)
+        pick = body.add_state("pick")
+        body.add_edge(load, pick, dace.InterstateEdge(assignments={"r": "rows[b]"}))
+        load, index = pick, "r"
+    body.add_edge(load, use, dace.InterstateEdge(assignments={"n": f"counts[{index}]"}))
+    buf = use.add_access("buf")
+    fill = use.add_tasklet("fill", {}, {"v"}, "v = 2.0")
+    use.add_edge(fill, "v", buf, None, dace.Memlet("buf[n]"))
+    take = use.add_tasklet("take", {"x"}, {"y"}, "y = x")
+    use.add_edge(buf, None, take, "x", dace.Memlet("buf[n]"))
+    use.add_edge(take, "y", use.add_write("o"), None, dace.Memlet("o[b]"))
+
+    sdfg = dace.SDFG("per_thread_indirect_count" if indirect else "per_thread_count")
+    sdfg.add_array("out", [NX], dace.float64, storage=GLOBAL)
+    state = sdfg.add_state("kernel")
+    me, mx = state.add_map("kernel", {"b": "0:NX"}, schedule=GPU_DEVICE)
+    me.map.gpu_block_size = [32, 1, 1]
+    inputs = ("counts", "rows") if indirect else ("counts",)
+    nsdfg = state.add_nested_sdfg(body, dict.fromkeys(inputs), {"o": None}, symbol_mapping={"b": "b", "NX": "NX"})
+    for name in inputs:
+        sdfg.add_array(name, [NX], dace.int32, storage=GLOBAL)
+        state.add_memlet_path(state.add_read(name), me, nsdfg, dst_conn=name, memlet=dace.Memlet(f"{name}[0:NX]"))
+    state.add_memlet_path(nsdfg, mx, state.add_write("out"), src_conn="o", memlet=dace.Memlet("out[b]"))
+    sdfg.validate()
+    return sdfg
+
+
+def test_an_extent_a_thread_reads_is_sized_by_its_maximum_over_the_kernel():
+    """The lifted ``buf`` is sized by ``n_max``, the largest ``counts[b]``, folded before the kernel: ``n`` is
+    assigned inside the kernel, so no host allocation can name it."""
+    sdfg = kernel_with_a_per_thread_count()
+    assert lift(sdfg) == 1
+    shape_symbols = {
+        str(sym) for dim in sdfg.arrays["buf"].shape for sym in dace.symbolic.pystr_to_symbolic(dim).free_symbols
+    }
+    assert "n" not in shape_symbols and "n_max" in shape_symbols, sdfg.arrays["buf"].shape
+    into_kernel = list(sdfg.in_edges(next(s for s in sdfg.states() if s.label == "kernel")))
+    assert [e.data.assignments.get("n_max") for e in into_kernel] == ["n_max_host[0]"]
+    sdfg.validate()
+
+
+def test_an_extent_shrinking_with_a_count_a_thread_reads_is_sized_by_the_minimum_count():
+    """``NX - n`` at the largest ``n`` is the smallest extent any thread needs: the other threads would overrun it,
+    so the lifted array is sized at the smallest ``n``."""
+    sdfg = kernel_with_a_per_thread_count(extent="NX - n")
+    assert lift(sdfg) == 1
+    shape_symbols = {
+        str(sym) for dim in sdfg.arrays["buf"].shape for sym in dace.symbolic.pystr_to_symbolic(dim).free_symbols
+    }
+    assert "n_min" in shape_symbols and "n_max" not in shape_symbols, sdfg.arrays["buf"].shape
+    sdfg.validate()
+
+
+@pytest.mark.gpu
+def test_an_extent_a_thread_reads_runs_on_the_device():
+    cp = pytest.importorskip("cupy")
+    sdfg = kernel_with_a_per_thread_count()
+    counts = cp.asarray(np.array([3, 0, 7, 1, 5], dtype=np.int32))
+    out = cp.zeros(5)
+    with dace.config.set_temporary("compiler", "cuda", "implementation", value="experimental"):
+        sdfg(counts=counts, out=out, NX=5)
+    assert np.allclose(cp.asnumpy(out), 2.0)
+
+
+@pytest.mark.gpu
+def test_an_extent_shrinking_with_a_count_a_thread_reads_runs_on_the_device():
+    cp = pytest.importorskip("cupy")
+    sdfg = kernel_with_a_per_thread_count(extent="NX - n")
+    counts = cp.asarray(np.array([2, 0, 1, 2, 0], dtype=np.int32))
+    out = cp.zeros(5)
+    with dace.config.set_temporary("compiler", "cuda", "implementation", value="experimental"):
+        sdfg(counts=counts, out=out, NX=5)
+    assert np.allclose(cp.asnumpy(out), 2.0)
+
+
+def kernel_with_a_triangular_scratch_below_a_sequential_map() -> dace.SDFG:
+    """``for b: n = counts[b]; for i in range(n): buf = empty(i + 1); buf[i] = 2; out[b] = buf[i]``, the loop a
+    ``Sequential`` map around the nest owning ``buf`` (cp2k_grid_integrate's lifted counter scans)."""
+    inner = dace.SDFG("triangular_inner")
+    for name in ("b", "i", "NX"):
+        inner.add_symbol(name, dace.int64)
+    inner.add_array("o", [NX], dace.float64, storage=GLOBAL)
+    inner.add_transient("buf", ["Max(0, i + 1)"], dace.float64, storage=REGISTER)
+    state = inner.add_state("use", is_start_block=True)
+    buf = state.add_access("buf")
+    fill = state.add_tasklet("fill", {}, {"v"}, "v = 2.0")
+    state.add_edge(fill, "v", buf, None, dace.Memlet("buf[i]"))
+    take = state.add_tasklet("take", {"x"}, {"y"}, "y = x")
+    state.add_edge(buf, None, take, "x", dace.Memlet("buf[i]"))
+    state.add_edge(take, "y", state.add_write("o"), None, dace.Memlet("o[b]"))
+
+    body = dace.SDFG("triangular_body")
+    for name in ("b", "n", "NX"):
+        body.add_symbol(name, dace.int64)
+    body.add_array("counts", [NX], dace.int32, storage=GLOBAL)
+    body.add_array("o", [NX], dace.float64, storage=GLOBAL)
+    load = body.add_state("load", is_start_block=True)
+    loop = body.add_state("loop")
+    body.add_edge(load, loop, dace.InterstateEdge(assignments={"n": "counts[b]"}))
+    me, mx = loop.add_map("rows", {"i": "0:n"}, schedule=SEQUENTIAL)
+    nest = loop.add_nested_sdfg(inner, {}, {"o": None}, symbol_mapping={"b": "b", "i": "i", "NX": "NX"})
+    loop.add_edge(me, None, nest, None, dace.Memlet())
+    loop.add_memlet_path(nest, mx, loop.add_write("o"), src_conn="o", memlet=dace.Memlet("o[b]"))
+
+    sdfg = dace.SDFG("triangular_scratch")
+    sdfg.add_array("counts", [NX], dace.int32, storage=GLOBAL)
+    sdfg.add_array("out", [NX], dace.float64, storage=GLOBAL)
+    state = sdfg.add_state("kernel")
+    me, mx = state.add_map("kernel", {"b": "0:NX"}, schedule=GPU_DEVICE)
+    me.map.gpu_block_size = [32, 1, 1]
+    nest = state.add_nested_sdfg(body, {"counts": None}, {"o": None}, symbol_mapping={"b": "b", "NX": "NX"})
+    state.add_memlet_path(state.add_read("counts"), me, nest, dst_conn="counts", memlet=dace.Memlet("counts[0:NX]"))
+    state.add_memlet_path(nest, mx, state.add_write("out"), src_conn="o", memlet=dace.Memlet("out[b]"))
+    sdfg.validate()
+    return sdfg
+
+
+def test_an_extent_named_by_a_sequential_map_is_sized_by_its_last_iteration_and_folded():
+    """``i + 1`` under ``map[0:n]`` is largest at ``i = n - 1``, and ``n`` a count each thread reads: the lifted
+    ``buf`` is sized by ``n_max``, so no kernel allocates it."""
+    sdfg = kernel_with_a_triangular_scratch_below_a_sequential_map()
+    assert lift(sdfg) == 1
+    shape_symbols = {
+        str(sym) for dim in sdfg.arrays["buf"].shape for sym in dace.symbolic.pystr_to_symbolic(dim).free_symbols
+    }
+    assert shape_symbols & {"i", "n"} == set() and "n_max" in shape_symbols, sdfg.arrays["buf"].shape
+    sdfg.validate()
+
+
+@pytest.mark.gpu
+def test_an_extent_named_by_a_sequential_map_runs_on_the_device():
+    cp = pytest.importorskip("cupy")
+    sdfg = kernel_with_a_triangular_scratch_below_a_sequential_map()
+    counts = np.array([3, 0, 7, 1, 5], dtype=np.int32)
+    out = cp.zeros(5)
+    with dace.config.set_temporary("compiler", "cuda", "implementation", value="experimental"):
+        sdfg(counts=cp.asarray(counts), out=out, NX=5)
+    assert np.allclose(cp.asnumpy(out), np.where(counts > 0, 2.0, 0.0))
+
+
+def kernel_contracting_a_per_thread_array() -> dace.SDFG:
+    """``out[i] = tensordot(a, b, ([1], [0]))[0, 0]`` per thread, ``a`` a ``Register`` array of symbolic size."""
+    from dace.libraries.linalg.nodes.tensordot import TensorDot  # Avoid loading linalg for the other tests
+
+    sdfg = dace.SDFG("contract_lift")
+    sdfg.add_array("out", [NX], dace.float64, storage=GLOBAL)
+    sdfg.add_transient("a", [NZ, 2], dace.float64, storage=REGISTER)
+    sdfg.add_transient("b", [2, 3], dace.float64, storage=REGISTER)
+    sdfg.add_transient("c", [NZ, 3], dace.float64, storage=REGISTER)
+    state = sdfg.add_state("s")
+    me, mx = state.add_map("kernel", {"i": "0:NX"}, schedule=GPU_DEVICE)
+    a, b, c = state.add_access("a"), state.add_access("b"), state.add_access("c")
+    for operand, name in ((a, "a"), (b, "b")):
+        fill = state.add_tasklet(f"fill_{name}", {}, {"o"}, "o = 1.0")
+        state.add_edge(me, None, fill, None, dace.Memlet())
+        state.add_edge(fill, "o", operand, None, dace.Memlet(f"{name}[0, 0]"))
+    node = TensorDot("contract", left_axes=[1], right_axes=[0])
+    node.implementation = "pure"
+    state.add_edge(a, None, node, "_left_tensor", dace.Memlet("a[0:NZ, 0:2]"))
+    state.add_edge(b, None, node, "_right_tensor", dace.Memlet("b[0:2, 0:3]"))
+    state.add_edge(node, "_out_tensor", c, None, dace.Memlet("c[0:NZ, 0:3]"))
+    take = state.add_tasklet("take", {"x"}, {"y"}, "y = x")
+    state.add_edge(c, None, take, "x", dace.Memlet("c[0, 0]"))
+    state.add_memlet_path(take, mx, state.add_write("out"), src_conn="y", memlet=dace.Memlet("out[i]"))
+    sdfg.validate()
+    return sdfg
+
+
+# Reproducer: a TensorDot reading a lifted operand saw the kernel's dimension as a mode of its own (cp2k's ``gated``)
+def test_a_library_node_reading_every_dimension_of_a_lifted_operand_is_expanded_first():
+    sdfg = kernel_contracting_a_per_thread_array()
+    assert lift(sdfg) == 2
+    assert not any(isinstance(node, dace.nodes.LibraryNode) for node, parent in sdfg.all_nodes_recursive())
+    assert len(sdfg.arrays["a"].shape) == 3 and len(sdfg.arrays["c"].shape) == 3
+    sdfg.validate()
+
+
+def test_an_extent_a_thread_reads_through_an_index_it_reads_is_folded_through_both_reads():
+    """``n = counts[rows[b]]``: the fold before the kernel reads ``counts`` at ``rows[b]``, not at the nest-local ``r``,
+    which no host code defines."""
+    sdfg = kernel_with_a_per_thread_count(indirect=True)
+    assert lift(sdfg) == 1
+    folds = [
+        node
+        for state in sdfg.states()
+        for node in state.nodes()
+        if isinstance(node, dace.nodes.Tasklet) and node.label == "fold_n_max"
+    ]
+    assert [node.code.as_string.strip() for node in folds] == ["o = __read_counts[__read_rows[b]]"]
+    assert "r" not in sdfg.free_symbols and "n" not in sdfg.free_symbols, sdfg.free_symbols
+    sdfg.validate()
+
+
+def test_an_extent_read_below_a_nest_whose_edge_names_one_element_is_folded_at_the_index_the_nest_reads():
+    """Propagation narrows the nest's edge to ``counts[b]``, the one element the body reads. The nest is still handed
+    the container's first element, so the fold reads ``counts[b]``, not ``counts[2*b]``."""
+    sdfg = kernel_with_a_per_thread_count()
+    state = next(s for s in sdfg.states() if s.label == "kernel")
+    nest = next(n for n in state.nodes() if isinstance(n, dace.nodes.NestedSDFG))
+    next(e for e in state.in_edges(nest) if e.dst_conn == "counts").data.subset = dace.subsets.Range.from_string("b")
+    assert lift(sdfg) == 1
+    folds = [
+        node
+        for state in sdfg.states()
+        for node in state.nodes()
+        if isinstance(node, dace.nodes.Tasklet) and node.label == "fold_n_max"
+    ]
+    reads = [
+        str(edge.data.subset)
+        for state in sdfg.states()
+        for edge in state.edges()
+        if edge.dst in folds and edge.data.data == "counts"
+    ]
+    assert reads == ["b"], reads
+
+
+@pytest.mark.gpu
+def test_an_extent_a_thread_reads_through_an_index_runs_on_the_device():
+    cp = pytest.importorskip("cupy")
+    sdfg = kernel_with_a_per_thread_count(indirect=True)
+    counts = cp.asarray(np.array([3, 0, 7, 1, 5], dtype=np.int32))
+    rows = cp.asarray(np.array([4, 2, 0, 3, 1], dtype=np.int32))
+    out = cp.zeros(5)
+    with dace.config.set_temporary("compiler", "cuda", "implementation", value="experimental"):
+        sdfg(counts=counts, rows=rows, out=out, NX=5)
+    assert np.allclose(cp.asnumpy(out), 2.0)
+
+
+def test_a_tasklet_naming_an_array_the_lifted_name_prefixes_is_left_alone():
+    """``buf_0`` contains ``buf`` but is another array: a host tasklet reading it after the kernel is no reader of the
+    lifted buffer, so it neither gains an index nor stops the lift."""
+    sdfg = kernel_with_internal_transient()
+    sdfg.add_array("buf_0", [4], dace.float64)
+    sdfg.add_array("C", [1], dace.float64)
+    after = sdfg.add_state_after(sdfg.start_state, "after")
+    peek = after.add_tasklet("peek", {}, {"o": None}, "o = buf_0[1]")
+    after.add_edge(peek, "o", after.add_write("C"), None, dace.Memlet("C[0]"))
+
+    assert lift(sdfg) == 1
+    assert peek.code.as_string == "o = buf_0[1]", peek.code.as_string
+    sdfg.validate()
+
+
+def kernel_reading_its_scratch_through_a_flat_view() -> dace.SDFG:
+    """``A[i] = flat[10]`` with ``buf[1, 2] = i``; ``flat`` views ``buf[4, 8]`` as 32 elements, in kernel ``i``."""
+    sdfg = dace.SDFG("scratch_behind_a_flat_view")
+    sdfg.add_array("A", [128], dace.float64, storage=GLOBAL)
+    sdfg.add_transient("buf", [4, 8], dace.float64, storage=GLOBAL)
+    sdfg.add_view("flat", [32], dace.float64, storage=GLOBAL)
+    state = sdfg.add_state("s")
+    me, mx = state.add_map("kernel", dict(i="0:128"), schedule=GPU_DEVICE)
+    buf = state.add_access("buf")
+    produce = state.add_tasklet("produce", {}, {"o": None}, "o = i")
+    state.add_edge(me, None, produce, None, dace.Memlet())
+    state.add_edge(produce, "o", buf, None, dace.Memlet("buf[1, 2]"))
+    flat = state.add_access("flat")
+    state.add_edge(buf, None, flat, None, dace.Memlet("buf[0:4, 0:8]"))
+    consume = state.add_tasklet("consume", {"b": None}, {"o": None}, "o = b")
+    state.add_edge(flat, None, consume, "b", dace.Memlet("flat[10]"))
+    state.add_memlet_path(consume, mx, state.add_write("A"), src_conn="o", memlet=dace.Memlet("A[i]"))
+    sdfg.validate()
+    return sdfg
+
+
+@pytest.mark.parametrize("layout", LAYOUTS)
+def test_a_view_of_a_lifted_array_steps_over_the_other_threads_slices(layout):
+    """Coalesced, one element of a thread's slice lies 128 apart from the next; the view kept stride 1 and read the
+    other threads' elements (lavamd's per-box neighbor offsets)."""
+    sdfg = kernel_reading_its_scratch_through_a_flat_view()
+    lift(sdfg, layout)
+
+    buf, flat = sdfg.arrays["buf"], sdfg.arrays["flat"]
+    view_stride = int(flat.strides[0])
+    assert view_stride == int(buf.strides[-1]), (flat.strides, buf.strides)
+    # flat[10] is buf[1, 2] of the same thread
+    assert 10 * view_stride == int(buf.strides[1] + 2 * buf.strides[2])
+
+
+def kernel_filling_its_scratch_through_a_whole_container_nest(inner_extent=LIMIT + 4) -> dace.SDFG:
+    """``A[i] = buf[1]`` after a nest writes ``buf[1:3]``; the nest's ``buf`` is the whole container, its
+    memlets address it as the kernel does. ``buf`` is larger than registers hold."""
+    sdfg = dace.SDFG("scratch_filled_by_a_whole_container_nest")
+    sdfg.add_array("A", [128], dace.float64, storage=GLOBAL)
+    sdfg.add_transient("buf", [LIMIT + 4], dace.float64, storage=GLOBAL)
+    body = dace.SDFG("fill")
+    body.add_array("buf", [inner_extent], dace.float64, storage=GLOBAL)
+    inner = body.add_state("fill", is_start_block=True)
+    write = inner.add_access("buf")
+    for k in (1, 2):
+        tasklet = inner.add_tasklet(f"set_{k}", {}, {"o"}, f"o = {k}.0")
+        inner.add_edge(tasklet, "o", write, None, dace.Memlet(f"buf[{k}]"))
+    state = sdfg.add_state("s")
+    me, mx = state.add_map("kernel", dict(i="0:128"), schedule=GPU_DEVICE)
+    nest = state.add_nested_sdfg(body, set(), {"buf"}, symbol_mapping={"M": LIMIT + 4} if inner_extent == "M" else None)
+    state.add_edge(me, None, nest, None, dace.Memlet())
+    buf = state.add_access("buf")
+    state.add_edge(nest, "buf", buf, None, dace.Memlet("buf[1:3]"))
+    consume = state.add_tasklet("consume", {"b": None}, {"o": None}, "o = b")
+    state.add_edge(buf, None, consume, "b", dace.Memlet("buf[1]"))
+    state.add_memlet_path(consume, mx, state.add_write("A"), src_conn="o", memlet=dace.Memlet("A[i]"))
+    sdfg.validate()
+    return sdfg
+
+
+@pytest.mark.parametrize("inner_extent", [LIMIT + 4, "M"])
+@pytest.mark.parametrize("layout", LAYOUTS)
+def test_a_whole_container_nest_keeps_writing_the_elements_it_wrote(layout, inner_extent):
+    """The nest's memlets already address ``buf`` as the kernel does, whether it spells the extent like the kernel or
+    in its own mapped symbol; read as a window starting at ``buf[1]`` they were shifted once more and wrote
+    ``buf[2:4]`` (lavamd's neighbor ``pointers`` ran past the end, esirkepov's RZ coefficients faulted)."""
+    sdfg = kernel_filling_its_scratch_through_a_whole_container_nest(inner_extent)
+    lift(sdfg, layout)
+
+    nest = next(n for n in sdfg.start_state.nodes() if isinstance(n, dace.nodes.NestedSDFG))
+    written = sorted(int(e.data.subset[-1][0]) for st in nest.sdfg.states() for e in st.edges() if e.data.data == "buf")
+    assert written == [1, 2], written
+
+
+def kernel_reading_its_scratch_through_a_view_in_a_nest() -> dace.SDFG:
+    """``A[i] = row[2]`` in a nest with ``buf[1, 2] = i``; ``row`` views ``buf[1, 0:8]`` and enters the nest whole."""
+    body = dace.SDFG("reader")
+    body.add_array("row", [8], dace.float64, storage=GLOBAL)
+    body.add_array("A", [128], dace.float64, storage=GLOBAL)
+    inner = body.add_state("read", is_start_block=True)
+    read = inner.add_tasklet("read", {"r": None}, {"o": None}, "o = r")
+    inner.add_edge(inner.add_read("row"), None, read, "r", dace.Memlet("row[2]"))
+    inner.add_edge(read, "o", inner.add_write("A"), None, dace.Memlet("A[i]"))
+    sdfg = dace.SDFG("scratch_view_entering_a_nest")
+    sdfg.add_array("A", [128], dace.float64, storage=GLOBAL)
+    sdfg.add_transient("buf", [4, 8], dace.float64, storage=GLOBAL)
+    sdfg.add_view("row", [8], dace.float64, storage=GLOBAL)
+    state = sdfg.add_state("s")
+    me, mx = state.add_map("kernel", dict(i="0:128"), schedule=GPU_DEVICE)
+    buf = state.add_access("buf")
+    produce = state.add_tasklet("produce", {}, {"o": None}, "o = i")
+    state.add_edge(me, None, produce, None, dace.Memlet())
+    state.add_edge(produce, "o", buf, None, dace.Memlet("buf[1, 2]"))
+    row = state.add_access("row")
+    state.add_edge(buf, None, row, None, dace.Memlet("buf[1, 0:8]"))
+    nest = state.add_nested_sdfg(body, {"row": None}, {"A": None}, symbol_mapping=dict(i="i"))
+    state.add_edge(row, None, nest, "row", dace.Memlet("row[0:8]"))
+    state.add_memlet_path(nest, mx, state.add_write("A"), src_conn="A", memlet=dace.Memlet("A[0:128]"))
+    sdfg.validate()
+    return sdfg
+
+
+@pytest.mark.parametrize("layout", LAYOUTS)
+def test_a_nest_behind_a_view_of_a_lifted_array_steps_as_the_view_does(layout):
+    """Only the view scaled its strides: the nest read ``row[2]`` two elements on, in other threads' slices, while the
+    write landed two rows on (cp2k_grid_integrate's TensorDot over ``alpha[0]``, every task with ``nlp > 1``)."""
+    sdfg = kernel_reading_its_scratch_through_a_view_in_a_nest()
+    lift(sdfg, layout)
+
+    nest = next(n for n in sdfg.start_state.nodes() if isinstance(n, dace.nodes.NestedSDFG))
+    expected = sdfg.arrays["buf"].strides[-1]
+    assert sdfg.arrays["row"].strides[0] == expected, sdfg.arrays["row"].strides
+    assert nest.sdfg.arrays["row"].strides[0] == expected, nest.sdfg.arrays["row"].strides
+    sdfg.validate()
+
+
+def kernel_viewing_its_count_sized_scratch() -> dace.SDFG:
+    """``for b: n = counts[b]; buf = empty((2, n + 1)); tab = view of buf; o[b] = tab[1, n]``."""
+    body = dace.SDFG("count_view_body")
+    body.add_symbol("b", dace.int64)
+    body.add_array("counts", [NX], dace.int32, storage=GLOBAL)
+    body.add_array("o", [NX], dace.float64, storage=GLOBAL)
+    body.add_transient("buf", [2, "n + 1"], dace.float64, storage=REGISTER)
+    body.add_view("tab", [2, "n + 1"], dace.float64, storage=REGISTER)
+    load = body.add_state("load", is_start_block=True)
+    use = body.add_state("use")
+    body.add_edge(load, use, dace.InterstateEdge(assignments={"n": "counts[b]"}))
+    buf = use.add_access("buf")
+    fill = use.add_tasklet("fill", {}, {"v"}, "v = 2.0")
+    use.add_edge(fill, "v", buf, None, dace.Memlet("buf[1, n]"))
+    tab = use.add_access("tab")
+    use.add_edge(buf, None, tab, "views", dace.Memlet("buf[0:2, 0:n + 1]"))
+    take = use.add_tasklet("take", {"x"}, {"y"}, "y = x")
+    use.add_edge(tab, None, take, "x", dace.Memlet("tab[1, n]"))
+    use.add_edge(take, "y", use.add_write("o"), None, dace.Memlet("o[b]"))
+
+    sdfg = dace.SDFG("count_sized_scratch_view")
+    sdfg.add_array("counts", [NX], dace.int32, storage=GLOBAL)
+    sdfg.add_array("out", [NX], dace.float64, storage=GLOBAL)
+    state = sdfg.add_state("kernel")
+    me, mx = state.add_map("kernel", {"b": "0:NX"}, schedule=GPU_DEVICE)
+    me.map.gpu_block_size = [32, 1, 1]
+    nsdfg = state.add_nested_sdfg(body, {"counts": None}, {"o": None}, symbol_mapping={"b": "b", "NX": "NX"})
+    state.add_memlet_path(state.add_read("counts"), me, nsdfg, dst_conn="counts", memlet=dace.Memlet("counts[0:NX]"))
+    state.add_memlet_path(nsdfg, mx, state.add_write("out"), src_conn="o", memlet=dace.Memlet("out[b]"))
+    sdfg.validate()
+    return sdfg
+
+
+@pytest.mark.parametrize("layout", LAYOUTS)
+def test_a_view_of_a_scratch_sized_by_a_count_takes_the_strides_of_the_bounded_scratch(layout):
+    """The lifted scratch is sized by ``n_max``: its view stepped by the thread's own ``n + 1``, so a nest behind it
+    wrote another row than the one its reader walked (cp2k_grid_integrate, tasks with fewer than the most points)."""
+    sdfg = kernel_viewing_its_count_sized_scratch()
+    assert lift(sdfg, layout) == 1
+
+    kernel = next(st for st in sdfg.states() if st.label == "kernel")
+    body = next(n for n in kernel.nodes() if isinstance(n, dace.nodes.NestedSDFG)).sdfg
+    assert list(body.arrays["tab"].strides) == list(body.arrays["buf"].strides)[-2:], body.arrays["tab"].strides
+    assert "n" not in {
+        str(sym)
+        for stride in body.arrays["tab"].strides
+        for sym in dace.symbolic.pystr_to_symbolic(stride).free_symbols
+    }
+    sdfg.validate()
+
+
+@pytest.mark.gpu
+@pytest.mark.parametrize("layout", LAYOUTS)
+def test_a_view_of_a_scratch_sized_by_a_count_runs_on_the_device(layout):
+    cp = pytest.importorskip("cupy")
+    sdfg = kernel_viewing_its_count_sized_scratch()
+    lift(sdfg, layout)
+    counts = cp.asarray(np.array([3, 0, 7, 1, 5], dtype=np.int32))
+    out = cp.zeros(5)
+    with dace.config.set_temporary("compiler", "cuda", "implementation", value="experimental"):
+        sdfg(counts=counts, out=out, NX=5)
+    assert np.allclose(cp.asnumpy(out), 2.0)
+
+
+def test_a_slice_a_tasklet_walks_by_pointer_stays_consecutive():
+    """A C++ tasklet below a nest spells the strides it walks ``buf`` by, so the lift keeps them."""
+    inner = dace.SDFG("walker")
+    inner.add_array("b", [NZ], dace.float64, storage=GLOBAL)
+    inner.add_array("o", [NX], dace.float64, storage=GLOBAL)
+    walk = inner.add_state("walk", is_start_block=True)
+    tasklet = walk.add_tasklet(
+        "walk",
+        {"p": dtypes.pointer(dace.float64)},
+        {"r": None},
+        "r = p[1];",
+        language=dace.Language.CPP,
+    )
+    walk.add_edge(walk.add_read("b"), None, tasklet, "p", dace.Memlet.from_array("b", inner.arrays["b"]))
+    walk.add_edge(tasklet, "r", walk.add_write("o"), None, dace.Memlet("o[i]"))
+
+    sdfg = dace.SDFG("pointer_walk")
+    sdfg.add_array("A", [NX], dace.float64, storage=GLOBAL)
+    sdfg.add_transient("buf", [NZ], dace.float64, storage=GLOBAL)
+    state = sdfg.add_state("s")
+    me, mx = state.add_map("kernel", dict(i="0:NX"), schedule=GPU_DEVICE)
+    buf = state.add_access("buf")
+    produce = state.add_tasklet("produce", {}, {"o": None}, "o = 1.0")
+    state.add_edge(me, None, produce, None, dace.Memlet())
+    state.add_edge(produce, "o", buf, None, dace.Memlet("buf[0]"))
+    nest = state.add_nested_sdfg(inner, {"b": None}, {"o": None}, symbol_mapping=dict(i="i", NX=NX, NZ=NZ))
+    state.add_edge(buf, None, nest, "b", dace.Memlet("buf[0:NZ]"))
+    state.add_memlet_path(nest, mx, state.add_write("A"), src_conn="o", memlet=dace.Memlet("A[i]"))
+    sdfg.validate()
+
+    lift(sdfg)
+
+    desc = sdfg.arrays["buf"]
+    assert list(desc.shape) == [NX, NZ]
+    assert list(desc.strides) == [NZ, 1]
+
+
+def kernels_over_per_thread_counts(names: tuple[str, ...], shape: str = "cnt + 1") -> dace.SDFG:
+    """One device kernel per name of ``names``, in its own state, whose body does ``cnt = <name>[b]`` and fills a
+    transient ``buf`` of ``shape``."""
+    sdfg = dace.SDFG("per_thread_counts_" + "_".join(names))
+    sdfg.add_symbol("NX", dace.int64)
+    sdfg.add_array("o", ["NX"], dace.float64, storage=GLOBAL)
+    previous = None
+    for name in names:
+        sdfg.add_array(name, ["NX"], dace.int64, storage=dtypes.StorageType.CPU_Heap)
+        state = sdfg.add_state(f"launch_{name}", is_start_block=previous is None)
+        if previous is not None:
+            sdfg.add_edge(previous, state, dace.InterstateEdge())
+        previous = state
+        entry, exit_node = state.add_map(f"kernel_{name}", {"b": "0:NX"}, schedule=GPU_DEVICE)
+        body = dace.SDFG(f"body_{name}")
+        for symbol in ("b", "cnt", "NX"):
+            body.add_symbol(symbol, dace.int64)
+        body.add_array(name, ["NX"], dace.int64)
+        body.add_array("o", ["NX"], dace.float64, storage=GLOBAL)
+        body.add_transient("buf", [shape], dace.float64, storage=GLOBAL)
+        bind = body.add_state("bind", is_start_block=True)
+        fill = body.add_state("fill")
+        body.add_edge(bind, fill, dace.InterstateEdge(assignments={"cnt": f"{name}[b]"}))
+        fill.add_mapped_tasklet(
+            "fill",
+            {"k": f"0:{shape}"},
+            {},
+            "o = k",
+            {"o": dace.Memlet("buf[k]")},
+            schedule=SEQUENTIAL,
+            external_edges=True,
+        )
+        read = body.add_state_after(fill, "read")
+        read.add_mapped_tasklet(
+            "read",
+            {"k": "0:1"},
+            {"q": dace.Memlet("buf[0]")},
+            "o = q",
+            {"o": dace.Memlet("o[b]")},
+            schedule=SEQUENTIAL,
+            external_edges=True,
+        )
+        nest = state.add_nested_sdfg(body, {name: None}, {"o": None}, symbol_mapping={"b": "b", "NX": "NX"})
+        state.add_memlet_path(state.add_read(name), entry, nest, dst_conn=name, memlet=dace.Memlet(f"{name}[0:NX]"))
+        state.add_memlet_path(nest, exit_node, state.add_write("o"), src_conn="o", memlet=dace.Memlet("o[0:NX]"))
+    return sdfg
+
+
+def test_an_extent_shrinking_with_a_thread_count_is_folded_by_its_minimum():
+    sdfg = kernels_over_per_thread_counts(("counts",), "NX - cnt")
+    assert lift(sdfg) == 1
+    folds = [name for name in sdfg.arrays if "_fold" in name]
+    assert folds, list(sdfg.arrays)
+
+
+def test_two_kernels_reading_one_count_name_fold_their_own_bound():
+    sdfg = kernels_over_per_thread_counts(("first", "second"))
+    assert lift(sdfg) == 2
+    assert sum(name.endswith("_fold") or "_fold_" in name for name in sdfg.arrays) == 2
+
+
+def test_an_extent_the_kernel_itself_stores_is_not_folded_before_the_launch():
+    sdfg = kernels_over_per_thread_counts(("counts",))
+    state = sdfg.start_block
+    entry = next(n for n in state.nodes() if isinstance(n, dace.nodes.MapEntry))
+    store = state.add_tasklet("store", {}, {"c"}, "c = 3 * b")
+    state.add_nedge(entry, store, dace.Memlet())
+    state.add_edge(store, "c", state.add_access("counts"), None, dace.Memlet("counts[b]"))
+    pass_ = MoveArrayOutOfKernel()
+    pass_.raise_on_unsupported = False
+    pass_.apply_pass(sdfg, {})
+    assert not any("_fold" in name for name in sdfg.arrays)
+
+
+def test_a_copy_into_a_lifted_array_naming_only_its_source_gains_the_kernel_index():
+    sdfg = dace.SDFG("lifted_copy_target")
+    sdfg.add_array("A", [128], dace.float64, storage=GLOBAL)
+    sdfg.add_array("B", [128], dace.float64, storage=GLOBAL)
+    sdfg.add_transient("src", [4], dace.float64, storage=REGISTER)
+    sdfg.add_transient("buf", [1024], dace.float64, storage=REGISTER)
+    state = sdfg.add_state()
+    entry, exit_node = state.add_map("kernel", {"i": "0:128"}, schedule=GPU_DEVICE)
+    source, buf = state.add_access("src"), state.add_access("buf")
+    fill = state.add_tasklet("fill", {"x"}, {"y"}, "y = x")
+    use = state.add_tasklet("use", {"v"}, {"o"}, "o = v")
+    state.add_memlet_path(state.add_read("A"), entry, fill, dst_conn="x", memlet=dace.Memlet("A[i]"))
+    state.add_edge(fill, "y", source, None, dace.Memlet("src[0]"))
+    copy_edge = state.add_edge(source, None, buf, None, dace.Memlet("src[0:4]"))
+    state.add_edge(buf, None, use, "v", dace.Memlet("buf[0]"))
+    state.add_memlet_path(use, exit_node, state.add_write("B"), src_conn="o", memlet=dace.Memlet("B[i]"))
+    pass_ = MoveArrayOutOfKernel()
+    pass_.raise_on_unsupported = False
+    assert pass_.apply_pass(sdfg, {})
+    assert copy_edge.data.dst_subset.dims() == 2 and "i" in {str(s) for s in copy_edge.data.dst_subset.free_symbols}
+
+
+def test_slope_sign_of_a_max_min_and_sum_takes_the_sign_their_terms_share() -> None:
+    facts = symbolic.Facts([], frozenset(), frozenset(), frozenset(), frozenset())
+    assert slope_sign(sympy.Max(0, N + 1), N, facts) == 1
+    assert slope_sign(sympy.Min(0, -N), N, facts) == -1
+    assert slope_sign(N - B_I, N, facts) == 1
+    assert slope_sign(B_I + 1, N, facts) == 0
+    assert slope_sign(sympy.Max(N, -N), N, facts) is None
+
+
 if __name__ == "__main__":
+    test_a_loop_transient_the_gpu_target_forces_onto_the_stack_is_moved_out_of_the_kernel()
     test_tile_extent(sympy.Min(N - 1, B_I + 31), B_I, 32)
     test_tile_extent(N - 1, sympy.Integer(0), N)
     test_lifted_dimensions_are_prepended_keeping_the_own_layout(
@@ -1004,7 +1809,8 @@ if __name__ == "__main__":
     test_a_tasklet_body_naming_a_lifted_buffer_gains_the_kernel_index()
     test_a_cpp_tasklet_subscripting_a_lifted_buffer_is_refused()
     for layout in LAYOUTS:
-        test_a_kernel_starting_above_zero_indexes_its_slice_from_the_first_iteration(layout)
+        test_the_lifted_dimension_holds_one_row_per_kernel_iteration(1, 126, 1, 126, layout)
+        test_the_lifted_dimension_holds_one_row_per_kernel_iteration(0, 127, 2, 64, layout)
         test_each_thread_owns_one_slice_and_moves_it_out_of_the_kernel(layout)
     test_lift_translates_a_locally_named_shape_symbol_through_symbol_mapping()
     test_lift_gives_descendant_nested_sdfgs_the_lifted_descriptor()
@@ -1030,6 +1836,32 @@ if __name__ == "__main__":
     test_a_symbolic_per_thread_array_is_moved_out_of_any_kernel(dtypes.ScheduleType.GPU_Persistent)
     test_code_generation_moves_a_symbolic_scratch_out_of_the_kernel("flat")
     test_code_generation_moves_a_symbolic_scratch_out_of_the_kernel("nested")
+    test_code_generation_moves_a_symbolic_scratch_out_of_the_kernel("clamped")
+    test_a_scratch_sized_by_a_count_is_allocated_by_the_host_not_the_kernel()
     test_a_scratch_the_kernel_sizes_stays_where_it_is()
-    test_a_scratch_sized_by_the_kernel_parameter_stays_where_it_is()
+    test_a_scratch_sized_by_the_kernel_parameter_is_one_slice_of_its_largest_size()
     test_a_symbolic_per_thread_array_moved_by_code_generation_computes_the_right_values()
+    test_a_kernel_level_access_above_a_per_thread_scratch_is_refused()
+    test_an_extent_a_thread_reads_is_sized_by_its_maximum_over_the_kernel()
+    test_an_extent_scaled_by_a_symbol_declared_positive_is_sized_by_the_maximum_count()
+    test_a_scratch_clamped_at_zero_by_the_kernel_parameter_is_one_slice_of_its_largest_size()
+    test_an_extent_a_thread_reads_through_an_index_it_reads_is_folded_through_both_reads()
+    test_an_extent_read_below_a_nest_whose_edge_names_one_element_is_folded_at_the_index_the_nest_reads()
+    test_an_extent_shrinking_with_a_count_a_thread_reads_is_sized_by_the_minimum_count()
+    test_an_extent_a_thread_reads_runs_on_the_device()
+    test_an_extent_a_thread_reads_through_an_index_runs_on_the_device()
+    test_an_extent_shrinking_with_a_count_a_thread_reads_runs_on_the_device()
+    test_a_library_node_reading_every_dimension_of_a_lifted_operand_is_expanded_first()
+    test_an_extent_named_by_a_sequential_map_is_sized_by_its_last_iteration_and_folded()
+    test_an_extent_named_by_a_sequential_map_runs_on_the_device()
+    for layout in LAYOUTS:
+        test_a_nest_behind_a_view_of_a_lifted_array_steps_as_the_view_does(layout)
+    for layout in LAYOUTS:
+        test_a_view_of_a_scratch_sized_by_a_count_takes_the_strides_of_the_bounded_scratch(layout)
+        test_a_view_of_a_scratch_sized_by_a_count_runs_on_the_device(layout)
+    test_a_slice_a_tasklet_walks_by_pointer_stays_consecutive()
+    test_an_extent_shrinking_with_a_thread_count_is_folded_by_its_minimum()
+    test_two_kernels_reading_one_count_name_fold_their_own_bound()
+    test_an_extent_the_kernel_itself_stores_is_not_folded_before_the_launch()
+    test_a_copy_into_a_lifted_array_naming_only_its_source_gains_the_kernel_index()
+    test_slope_sign_of_a_max_min_and_sum_takes_the_sign_their_terms_share()

@@ -1,0 +1,103 @@
+# Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+"""How many chunks a :class:`~dace.libraries.standard.nodes.state_scan.StateScan` cuts its iterations into, decided
+for the target like an OpenMP schedule.
+
+A scan's chunks run at once, so a scan fills the machine only with enough of them: on a CPU a few per core (the
+``ITERATIONS_PER_THREAD`` the parallel axes decision asks of a map), on a GPU one per resident thread. A chunk
+still needs enough iterations for its run to dwarf its fix-up and its share of the compose, and the table form a
+FINITE scan falls back on holds ``chunks * count`` states, so the count is capped by both.
+"""
+
+from typing import Any
+
+import sympy
+
+from dace import SDFG, SDFGState, dtypes, symbolic
+from dace.libraries.standard.nodes.state_scan import GPU_BLOCK_THREADS, StateScan, StateScanKind
+from dace.transformation import pass_pipeline as ppl
+from dace.transformation.passes.cpu_specialization.machine import ITERATIONS_PER_THREAD, topology
+from dace.transformation.passes.gpu_specialization.resident_blocks import device_limits
+
+#: Fewest iterations a chunk is cut to.
+MIN_CHUNK_ITERATIONS = 256
+#: Most entries of a FINITE scan's fallback tables (``chunks * count``).
+MAX_TABLE_ENTRIES = 1 << 24
+
+
+def machine_chunks(device: dtypes.DeviceType) -> int | None:
+    """Chunks that fill ``device``: a few per CPU core, or one per thread the GPU holds resident; ``None`` when no
+    GPU is visible or configured to size by."""
+    if device == dtypes.DeviceType.CPU:
+        return topology().physical_cores * ITERATIONS_PER_THREAD
+
+    try:
+        return device_limits().resident_blocks(GPU_BLOCK_THREADS) * GPU_BLOCK_THREADS
+    except RuntimeError:
+        return None
+
+
+def capped(node: StateScan, target: int):
+    """``target`` chunks, at most one per :data:`MIN_CHUNK_ITERATIONS` and within :data:`MAX_TABLE_ENTRIES`, and at
+    least two: the fix-up maps run over the chunks after the first."""
+    # from the node's own expressions, not their text: a symbol re-parsed from a name loses its dtype
+    span = symbolic.pystr_to_symbolic(node.end) - symbolic.pystr_to_symbolic(node.begin)
+    bound = symbolic.int_ceil(span, MIN_CHUNK_ITERATIONS)
+    if node.kind is StateScanKind.FINITE:
+        bound = sympy.Min(bound, symbolic.int_floor(MAX_TABLE_ENTRIES, symbolic.pystr_to_symbolic(node.count)))
+    chunks = sympy.Min(target, sympy.Max(2, bound))
+    # SymPy's construction cache can hand back an equal expression over a same-named symbol of another dtype: put the
+    # node's own instances back (``xreplace``; ``subs`` sees the two as equal and keeps the stale one)
+    own = {
+        str(sym): sym
+        for expr in (node.begin, node.end, node.count)
+        for sym in symbolic.pystr_to_symbolic(expr).free_symbols
+    }
+    return chunks.xreplace({sym: own[str(sym)] for sym in chunks.free_symbols if str(sym) in own})
+
+
+def inside_map(state: SDFGState, node: StateScan) -> bool:
+    """Whether a map encloses ``node``, through the nested SDFGs around it."""
+    while state is not None:
+        if state.entry_node(node) is not None:
+            return True
+        owner = state.sdfg.parent_nsdfg_node
+        node, state = owner, state.sdfg.parent
+    return False
+
+
+class ChooseStateScanChunks(ppl.Pass):
+    """Set the chunk count of every top-level ``StateScan`` from the target machine."""
+
+    CATEGORY: str = "Optimization Preparation"
+
+    def __init__(self, device: dtypes.DeviceType = dtypes.DeviceType.CPU):
+        super().__init__()
+        self.device = device
+
+    def modifies(self) -> ppl.Modifies:
+        return ppl.Modifies.Nodes
+
+    def should_reapply(self, modified: ppl.Modifies) -> bool:
+        return modified & ppl.Modifies.Nodes
+
+    def apply_pass(self, sdfg: SDFG, pipeline_results: dict[str, Any]) -> int | None:
+        """:returns: The number of scans given a chunk count, or ``None`` if none was."""
+        targets: dict[dtypes.DeviceType, int | None] = {}
+        chosen = 0
+        for node, state in sdfg.all_nodes_recursive():
+            if not isinstance(node, StateScan) or not isinstance(state, SDFGState):
+                continue
+            # a scan inside a parallel scope already shares the machine; a block scan sizes itself
+            if inside_map(state, node):
+                continue
+            device = dtypes.DeviceType.CPU
+            if self.device == dtypes.DeviceType.GPU and node.schedule in dtypes.GPU_SCHEDULES:
+                device = dtypes.DeviceType.GPU
+            if device not in targets:
+                targets[device] = machine_chunks(device)
+            target = targets[device]
+            if target is None:
+                continue
+            node.chunks = capped(node, target)
+            chosen += 1
+        return chosen or None

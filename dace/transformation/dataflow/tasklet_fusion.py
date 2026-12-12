@@ -1,4 +1,4 @@
-# Copyright 2019-2021 ETH Zurich and the DaCe authors. All rights reserved.
+# Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
 """Contains classes that fuse Tasklets"""
 
 import ast
@@ -96,16 +96,33 @@ class TaskletFusion(pm.SingleStateTransformation):
         if t1.language != t2.language:
             return False
 
-        # The AccessNode between the Tasklets must be a scalar.
-        if data.desc(sdfg).total_size != 1:
+        # The AccessNode between the Tasklets must be a scalar, and a transient: a write to an argument (a nested
+        # SDFG's output) is read outside the SDFG, so it cannot be folded away.
+        if data.desc(sdfg).total_size != 1 or not data.desc(sdfg).transient:
             return False
 
         # Neither the first Tasklet nor the AccessNode may be used anywhere else.
-        if graph.out_degree(t1) != 1 or graph.out_degree(data) != 1:
+        # Allows ordering (empty) edges into the AccessNode, never a second producer
+        if (
+            graph.out_degree(t1) != 1
+            or graph.out_degree(data) != 1
+            or any(e.src is not t1 and not e.data.is_empty() for e in graph.in_edges(data))
+        ):
+            return False
+        # Besides the first Tasklet's write, the AccessNode may only be the target of ordering (empty) edges, which
+        # the fused Tasklet takes over.
+        if any(e.src is not t1 and not e.data.is_empty() for e in graph.in_edges(data)):
             return False
         access_node_count = sum(1 for s in sdfg.nodes() for n in s.data_nodes() if n.data == data.data)
         access_node_count += sum(1 for e in sdfg.edges() if data.data in e.data.free_symbols)
         if access_node_count > 1:
+            return False
+        # A read in control flow (a branch condition, a nested region's interstate edge) has no access node (srad).
+        if any(data.data in e.data.free_symbols for e in sdfg.all_interstate_edges()):
+            return False
+        if any(
+            data.data in r.used_symbols(all_symbols=True, with_contents=False) for r in sdfg.all_control_flow_regions()
+        ):
             return False
 
         # Try to parse the code to check that there is not more than one assignment.
@@ -127,6 +144,7 @@ class TaskletFusion(pm.SingleStateTransformation):
         t1 = self.t1
         data = self.data
         t2 = self.t2
+        scope = graph.scope_dict()
 
         # Determine the edge leading to the second Tasklet.
         t2_in_edge = graph.out_edges(data)[0]
@@ -225,13 +243,47 @@ class TaskletFusion(pm.SingleStateTransformation):
             debuginfo=_merge_debuginfo(t1.debuginfo, t2.debuginfo),
         )
 
+        for old_tasklet in (t1, t2):
+            for edge in list(graph.all_edges(old_tasklet)):
+                token = edge.dst if edge.src is old_tasklet else edge.src
+                if not isinstance(token, nodes.AccessNode) or not isinstance(
+                    sdfg.arrays.get(token.data), dace.data.NonMaterial
+                ):
+                    continue
+                graph.remove_edge(edge)
+                if edge.src is old_tasklet:
+                    graph.add_edge(new_tasklet, edge.src_conn, token, None, edge.data)
+                else:
+                    graph.add_edge(token, None, new_tasklet, edge.dst_conn, edge.data)
+
         for in_edge in graph.in_edges(t1):
             if in_edge.src_conn is None and isinstance(in_edge.src, dace.nodes.EntryNode):
                 if len(new_tasklet.in_connectors) > 0:
                     continue
-            graph.add_edge(in_edge.src, in_edge.src_conn, new_tasklet, in_edge.dst_conn, in_edge.data)
+            if in_edge.data.is_empty() and isinstance(in_edge.src, nodes.CodeNode) and scope[in_edge.src] == scope[t1]:
+                graph.add_dependency(in_edge.src, new_tasklet)
+            else:
+                graph.add_edge(in_edge.src, in_edge.src_conn, new_tasklet, in_edge.dst_conn, in_edge.data)
+
+        # An ordering edge into the folded AccessNode orders its reader before the value is consumed: keep it.
+        for in_edge in graph.in_edges(data):
+            if in_edge.src is t1:
+                continue
+            if isinstance(in_edge.src, nodes.CodeNode) and scope[in_edge.src] == scope[t2]:
+                graph.add_dependency(in_edge.src, new_tasklet)
+            else:
+                graph.add_nedge(in_edge.src, new_tasklet, dace.Memlet())
 
         for in_edge in graph.in_edges(t2):
+            if in_edge is t2_in_edge:
+                continue
+            if in_edge.data.is_empty():
+                if isinstance(in_edge.src, nodes.CodeNode) and scope[in_edge.src] == scope[t2]:
+                    graph.add_dependency(in_edge.src, new_tasklet)
+                else:
+                    graph.add_edge(in_edge.src, in_edge.src_conn, new_tasklet, in_edge.dst_conn, in_edge.data)
+                continue
+
             # Only connect if there is no edge connected to that connector yet.
             if len(list(graph.in_edges_by_connector(new_tasklet, in_edge.dst_conn))) == 0:
                 graph.add_edge(in_edge.src, in_edge.src_conn, new_tasklet, in_edge.dst_conn, in_edge.data)
@@ -239,7 +291,14 @@ class TaskletFusion(pm.SingleStateTransformation):
                 graph.remove_memlet_path(in_edge)
 
         for out_edge in graph.out_edges(t2):
-            graph.add_edge(new_tasklet, out_edge.src_conn, out_edge.dst, out_edge.dst_conn, out_edge.data)
+            if (
+                out_edge.data.is_empty()
+                and isinstance(out_edge.dst, nodes.CodeNode)
+                and scope[out_edge.dst] == scope[t2]
+            ):
+                graph.add_dependency(new_tasklet, out_edge.dst)
+            else:
+                graph.add_edge(new_tasklet, out_edge.src_conn, out_edge.dst, out_edge.dst_conn, out_edge.data)
 
         graph.remove_node(t1)
         graph.remove_node(data)
@@ -270,10 +329,9 @@ def _merge_sets(a: set[Any] | None, b: set[Any] | None):
 
 
 def _merge_debuginfo(a: dace.DebugInfo | None, b: dace.DebugInfo | None):
-    if a is None and b is not None:
-        return b
-    if b is None and a is not None:
-        return a
+    if a is None or b is None:
+        # Either side alone, or neither: two tasklets without debug info fuse into one without it.
+        return b if a is None else a
 
     if a.filename != b.filename:
         # TODO: Support multiple files in debuginfo

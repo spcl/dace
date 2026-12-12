@@ -57,7 +57,7 @@ def stream_barrier(name: str, connect: bool) -> tuple[dace.SDFG, dace.SDFGState,
 
 @pytest.mark.parametrize("backend", ["cuda", "hip"])
 def test_a_stream_barrier_waits_for_its_connected_stream_on_the_host(backend: str):
-    _, state, sync = stream_barrier(f"sync_stream_{backend}", connect=True)
+    sdfg, state, sync = stream_barrier(f"sync_stream_{backend}", connect=True)
     sync.expand(state, backend.upper())
     (tasklet,) = [n for n in state.nodes() if isinstance(n, dace.nodes.Tasklet)]
     assert tasklet.side_effects
@@ -77,6 +77,32 @@ def test_a_stream_barrier_without_a_stream_waits_for_the_default_stream(backend:
     assert not tasklet.in_connectors
 
 
+@pytest.mark.parametrize("backend", ["cuda", "hip"])
+def test_a_stream_barrier_on_several_streams_waits_for_each(backend: str):
+    sdfg = dace.SDFG(f"sync_streams_{backend}")
+    sdfg.add_array("streams", [2], GPU_STREAM, transient=True)
+    state = sdfg.add_state()
+    sync = Sync("barrier", scope=SyncScope.STREAM)
+    state.add_node(sync)
+    for i in range(2):
+        sync.add_in_connector(f"{STREAM_CONNECTOR}_{i}", GPU_STREAM)
+        state.add_edge(state.add_read("streams"), None, sync, f"{STREAM_CONNECTOR}_{i}", dace.Memlet(f"streams[{i}]"))
+    sdfg.validate()
+    sync.expand(state, backend.upper())
+    (tasklet,) = [n for n in state.nodes() if isinstance(n, dace.nodes.Tasklet)]
+    assert tasklet.code.as_string.splitlines() == [
+        f"DACE_GPU_CHECK({backend}StreamSynchronize({STREAM_CONNECTOR}_{i}));" for i in range(2)
+    ]
+    assert sorted(e.dst_conn for e in state.in_edges(tasklet)) == [f"{STREAM_CONNECTOR}_{i}" for i in range(2)]
+
+
+def test_a_stream_barrier_takes_only_stream_connectors():
+    sdfg, state, sync = stream_barrier("sync_stream_other_connector", connect=False)
+    sync.add_in_connector("other", GPU_STREAM)
+    with pytest.raises(InvalidSDFGNodeError, match="takes the in-connectors"):
+        sdfg.validate()
+
+
 def test_only_a_warp_barrier_takes_a_mask():
     sdfg = dace.SDFG("sync_block_mask")
     state = sdfg.add_state()
@@ -94,4 +120,6 @@ if __name__ == "__main__":
         test_a_device_barrier_waits_for_the_device_on_the_host(backend)
         test_a_stream_barrier_waits_for_its_connected_stream_on_the_host(backend)
         test_a_stream_barrier_without_a_stream_waits_for_the_default_stream(backend)
+        test_a_stream_barrier_on_several_streams_waits_for_each(backend)
+    test_a_stream_barrier_takes_only_stream_connectors()
     test_only_a_warp_barrier_takes_a_mask()

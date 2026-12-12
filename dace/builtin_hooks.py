@@ -1,4 +1,4 @@
-# Copyright 2019-2023 ETH Zurich and the DaCe authors. All rights reserved.
+# Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
 """
 A set of built-in hooks.
 """
@@ -8,6 +8,8 @@ import os
 from collections.abc import Callable
 from contextlib import contextmanager
 from typing import TYPE_CHECKING, Any, Union
+
+from dace import dtypes
 
 if TYPE_CHECKING:
     from dace.codegen.compiled_sdfg import CompiledSDFG
@@ -49,12 +51,12 @@ def profile(
     :note: Running functions multiple times may affect the results of the program.
     """
     from dace.frontend.operations import CompiledSDFGProfiler  # Avoid circular import
-    from dace.hooks import _COMPILED_SDFG_CALL_HOOKS, on_compiled_sdfg_call
+    from dace.hooks import COMPILED_SDFG_CALL_HOOKS, on_compiled_sdfg_call
 
     # TODO: By default, do not profile every invocation
 
     # If already profiling, return existing profiler and change its properties
-    for hook in _COMPILED_SDFG_CALL_HOOKS:
+    for hook in COMPILED_SDFG_CALL_HOOKS:
         if isinstance(hook, CompiledSDFGProfiler):
             hook.times.clear()
             hook.repetitions = repetitions
@@ -147,7 +149,7 @@ def instrument(
     from dace.codegen.instrumentation.report import InstrumentationReport
     from dace.hooks import on_call
     from dace.sdfg import SDFGState
-    from dace.sdfg.nodes import EntryNode, Tasklet
+    from dace.sdfg.nodes import EntryNode, MapEntry, Tasklet
 
     # Create filtering function based on input
     filter_func = _make_filter_function(filter)
@@ -164,6 +166,11 @@ def instrument(
 
         @contextmanager
         def __call__(self, sdfg: "SDFG"):
+            kernels_only = itype == dtypes.InstrumentationType.GPU_Events
+            if kernels_only and (annotate_sdfgs or annotate_states or annotate_tasklets):
+                raise ValueError(
+                    "GPU_Events instrumentation times kernels only: annotate maps, not SDFGs, states or tasklets"
+                )
             # Instrument SDFG
             if annotate_sdfgs:
                 for sd in sdfg.all_sdfgs_recursive():
@@ -175,6 +182,8 @@ def instrument(
                 should_try = False
                 should_try |= annotate_states and isinstance(n, SDFGState)
                 should_try |= annotate_maps and isinstance(n, EntryNode)
+                if kernels_only:  # only a GPU_Device map is a kernel
+                    should_try &= isinstance(n, MapEntry) and n.map.schedule == dtypes.ScheduleType.GPU_Device
                 should_try |= annotate_tasklets and isinstance(n, Tasklet)
 
                 if should_try and filter_func(n):

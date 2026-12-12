@@ -1,4 +1,4 @@
-# Copyright 2019-2021 ETH Zurich and the DaCe authors. All rights reserved.
+# Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
 
 import numpy as np
 import pytest
@@ -391,7 +391,7 @@ def _make_state_fission_with_empty_memlet_sdfg() -> tuple[
 
     state.add_edge(tlet2, "__out", aw, None, dace.Memlet("a[0]"))
 
-    state.add_nedge(tlet1, tlet2, dace.Memlet())
+    state.add_dependency(tlet1, tlet2)
 
     sdfg.validate()
 
@@ -885,18 +885,20 @@ def test_state_fission_with_view():
 
 def test_state_fission_with_empty_memlet_1():
     sdfg, state, ar, tlet1, tlet2, b, aw = _make_state_fission_with_empty_memlet_sdfg()
-    assert state.number_of_nodes() == 5
-    assert state.number_of_edges() == 4
-    assert count_nodes(state, nodes.AccessNode) == 3
+    assert state.number_of_nodes() == 6
+    assert state.number_of_edges() == 5
+    assert count_nodes(state, nodes.AccessNode) == 4
     assert count_nodes(state, nodes.Tasklet) == 2
     assert state.in_degree(tlet2) == 1
+    token = state.in_edges(tlet2)[0].src
 
     subgraph = graph.SubgraphView(state, [tlet1])
     new_state = helpers.state_fission(subgraph)
     sdfg.validate()
 
-    # The first (new state) contains `ar`, `tlet1` and `b`. The empty memlet between
-    #  `tlet1` and `tlet2` is longer needed, that they are now in case of states.
+    # The first (new state) contains `ar`, `tlet1` and `b`. The dependency token between
+    #  `tlet1` and `tlet2` is no longer needed, the state order now orders them.
+    assert token.data not in sdfg.arrays
     assert new_state.number_of_nodes() == 3
     assert new_state.number_of_edges() == 2
     assert {ar, tlet1, b} == set(new_state.nodes())
@@ -914,20 +916,21 @@ def test_state_fission_with_empty_memlet_1():
 
 def test_state_fission_with_empty_memlet_2():
     sdfg, state, ar, tlet1, tlet2, b, aw = _make_state_fission_with_empty_memlet_sdfg()
-    assert state.number_of_nodes() == 5
-    assert state.number_of_edges() == 4
-    assert count_nodes(state, nodes.AccessNode) == 3
+    assert state.number_of_nodes() == 6
+    assert state.number_of_edges() == 5
+    assert count_nodes(state, nodes.AccessNode) == 4
     assert count_nodes(state, nodes.Tasklet) == 2
+    token = state.in_edges(tlet2)[0].src
 
-    # There we start from `tlet2` which means that the empty memlet is considered in the normal way.
+    # There we start from `tlet2` which means that the dependency token is considered in the normal way.
     #  Therefore everything will end up in the first state and the second state is empty.
     subgraph = graph.SubgraphView(state, [tlet2])
     new_state = helpers.state_fission(subgraph)
     sdfg.validate()
 
-    assert new_state.number_of_nodes() == 5
-    assert new_state.number_of_edges() == 4
-    assert {ar, tlet1, tlet2, b, aw} == set(new_state.nodes())
+    assert new_state.number_of_nodes() == 6
+    assert new_state.number_of_edges() == 5
+    assert {ar, tlet1, tlet2, b, aw, token} == set(new_state.nodes())
 
     assert state.number_of_nodes() == 0
 
@@ -957,6 +960,29 @@ def test_state_fission_tower_of_views():
     assert any(ac.data == "a" for ac in new_state_ac)
 
 
+def test_state_fission_node_order_is_stable():
+    """``state_fission`` moves a node set into the new state, and a plain ``set`` of node objects
+    iterates in ``id()`` order -- not stable even under a pinned ``PYTHONHASHSEED``, because
+    identity hashes track memory addresses. The order the nodes land in decides how every later
+    pattern match walks the two states, so it has to be a property of the graph, not of the
+    allocator."""
+    import copy
+
+    def fission(sdfg: dace.SDFG) -> dace.SDFG:
+        state = next(iter(sdfg.states()))
+        picked = [state.nodes()[i] for i in (0, 1, 2, 3)]
+        helpers.state_fission(graph.SubgraphView(state, picked))
+        sdfg.validate()
+        return sdfg
+
+    base = make_nested_sdfg_cpu()
+    orders = []
+    for _ in range(8):
+        fissioned = fission(copy.deepcopy(base))
+        orders.append([(type(n).__name__, str(n)) for n, _ in fissioned.all_nodes_recursive()])
+    assert all(o == orders[0] for o in orders), f"node order varies run to run: {len(set(map(tuple, orders)))} orders"
+
+
 if __name__ == "__main__":
     test_state_fission()
     test_state_fission_with_map_1()
@@ -964,3 +990,4 @@ if __name__ == "__main__":
     test_state_fission_with_view()
     test_state_fission_with_empty_memlet_1()
     test_state_fission_with_empty_memlet_2()
+    test_state_fission_node_order_is_stable()

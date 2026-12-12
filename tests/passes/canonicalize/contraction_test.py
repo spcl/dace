@@ -1,0 +1,304 @@
+# Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+"""The shared contraction analysis: ``contraction_of`` finds what each member lift finds.
+
+Scalar (tasklet) bodies use LoopToEinsum's matcher on ``to_sdfg(simplify=True)`` (that member's test prefix);
+nests around a contraction library node use the library matcher on the ``ingest`` + ``normalize_statements``
+prefix of ``canonicalize`` (what that matcher reads: normalized, but not yet lifted).
+"""
+
+import numpy as np
+
+import dace
+from dace import SDFG
+from dace.frontend.python.parser import DaceProgram
+from dace.sdfg import nodes
+from dace.sdfg.state import LoopRegion, SDFGState
+from dace.transformation.passes.canonicalize.idiom_recognition import contraction as analysis
+from dace.transformation.passes.canonicalize.pipeline import canonicalize
+
+N = dace.symbol("N")
+NB, K, M = (dace.symbol(s) for s in ("NB", "K", "M"))
+P = dace.symbol("P")
+
+
+@dace.program
+def matmul(A: dace.float64[N, N], B: dace.float64[N, N], C: dace.float64[N, N]):
+    for i in range(N):
+        for j in range(N):
+            for k in range(N):
+                C[i, j] += A[i, k] * B[k, j]
+
+
+@dace.program
+def alpha_matmul(A: dace.float64[N, N], B: dace.float64[N, N], C: dace.float64[N, N]):
+    for i in range(N):
+        for j in range(N):
+            for k in range(N):
+                C[i, j] += 2.5 * A[i, k] * B[k, j]
+
+
+@dace.program
+def map_matmul(A: dace.float64[N, N], B: dace.float64[N, N], C: dace.float64[N, N]):
+    for i, j, k in dace.map[0:N, 0:N, 0:N]:
+        with dace.tasklet:
+            a << A[i, k]
+            b << B[k, j]
+            c >> C(1, lambda x, y: x + y)[i, j]
+            c = a * b
+
+
+@dace.program
+def mixed_loop_map_matmul(A: dace.float64[N, N], B: dace.float64[N, N], C: dace.float64[N, N]):
+    for i in range(N):
+        for j, k in dace.map[0:N, 0:N]:
+            with dace.tasklet:
+                a << A[i, k]
+                b << B[k, j]
+                c >> C(1, lambda x, y: x + y)[i, j]
+                c = a * b
+
+
+@dace.program
+def elementwise(x: dace.float64[N], y: dace.float64[N]):
+    for i in range(N):
+        y[i] = x[i] + 1.0
+
+
+@dace.program
+def matrix_transpose(A: dace.float64[N, N], B: dace.float64[N, N]):
+    for i in range(N):
+        for j in range(N):
+            B[i, j] = A[j, i]
+
+
+@dace.program
+def triangular_matvec(A: dace.float64[N, N], x: dace.float64[N], y: dace.float64[N]):
+    for i in range(N):
+        for j in range(i):
+            y[i] += A[i, j] * x[j]
+
+
+@dace.program
+def self_referential_matmul(C: dace.float64[N, N], B: dace.float64[N, N]):
+    for i in range(N):
+        for j in range(N):
+            for k in range(N):
+                C[i, j] += C[i, k] * B[k, j]
+
+
+@dace.program
+def n2c_map_gemm(A: dace.float64[NB, N, K], B: dace.float64[K, M], C: dace.float64[NB, N, M]):
+    for b in dace.map[0:NB]:
+        C[b] = A[b] @ B
+
+
+@dace.program
+def n2c_loop_dot_scalar(A: dace.float64[N, K], out: dace.float64[1]):
+    s = 0.0
+    for i in range(N):
+        s = s + A[i, :] @ A[i, :]
+    out[0] = s
+
+
+@dace.program
+def n2c_loop_init(A: dace.float64[NB, N, K], B: dace.float64[NB, K, M], C: dace.float64[N, M]):
+    C[:] = 0
+    for k in range(NB):
+        C += A[k] @ B[k]
+
+
+@dace.program
+def n2c_strided(A: dace.float64[2 * NB, N, K], B: dace.float64[K, M], C: dace.float64[NB, N, M]):
+    for b in dace.map[0:NB]:
+        C[b] = A[2 * b] @ B
+
+
+@dace.program
+def n2c_second_tasklet(
+    A: dace.float64[NB, N, K], B: dace.float64[K, M], C: dace.float64[NB, N, M], D: dace.float64[NB]
+):
+    for b in dace.map[0:NB]:
+        C[b] = A[b] @ B
+        D[b] = A[b, 0, 0] * 2.0
+
+
+@dace.program
+def fixed_coordinate_overlap(X: dace.complex128[N, M], V: dace.complex128[P, N, M], C: dace.complex128[N, N]):
+    for i in range(N):
+        for j in range(N):
+            for l in range(M):
+                C[i, j] += X[i, l] * np.conj(V[K - 1, j, l])
+
+
+@dace.program
+def part_overlap(A: dace.complex128[N, M], B: dace.complex128[N, M], C: dace.float64[N, N]):
+    for i in range(N):
+        for j in range(N):
+            for l in range(M):
+                C[i, j] += np.real(A[i, l]) * np.real(B[j, l]) + np.imag(A[i, l]) * np.imag(B[j, l])
+
+
+def simplified(program: DaceProgram) -> SDFG:
+    """The SDFG LoopToEinsum's matcher reads in its tests."""
+    return program.to_sdfg(simplify=True)
+
+
+def normalized(program: DaceProgram) -> SDFG:
+    """The SDFG the library matcher reads: normalized, but nothing lifted yet."""
+    return canonicalize(program.to_sdfg(simplify=False), stages=["ingest", "normalize_statements"])
+
+
+def outermost_loop(sdfg: SDFG) -> LoopRegion:
+    """The loop a nest is rooted at: the one no other loop contains."""
+    loops = [
+        region
+        for region in sdfg.all_control_flow_regions(recursive=True)
+        if isinstance(region, LoopRegion) and region.loop_variable
+    ]
+    return next(loop for loop in loops if not isinstance(loop.parent_graph, LoopRegion))
+
+
+def top_maps(sdfg: SDFG) -> list[tuple[SDFGState, nodes.MapEntry]]:
+    """Every ``(state, entry)`` whose map sits at its state's top level."""
+    return [
+        (state, node)
+        for state in sdfg.states()
+        for node in state.scope_children()[None]
+        if isinstance(node, nodes.MapEntry)
+    ]
+
+
+def test_scalar_loop_matmul_is_a_contraction() -> None:
+    sdfg = simplified(matmul)
+    found = analysis.contraction_of(sdfg, outermost_loop(sdfg))
+    assert found is not None
+    assert found.einsum_str == "ij,jk->ik"
+    assert float(found.alpha) == 1.0 and float(found.beta) == 1.0
+    assert [op.array for op in found.operands] == ["A", "B"] and found.output.array == "C"
+    assert set(found.axes) == {"i", "j", "k"} and not any(axis.parallel for axis in found.axes.values())
+
+
+def test_scalar_loop_alpha_folds_into_alpha() -> None:
+    sdfg = simplified(alpha_matmul)
+    found = analysis.contraction_of(sdfg, outermost_loop(sdfg))
+    assert found is not None and found.einsum_str == "ij,jk->ik" and float(found.alpha) == 2.5
+
+
+def test_scalar_map_form_is_a_contraction() -> None:
+    sdfg = simplified(map_matmul)
+    (state, entry) = top_maps(sdfg)[0]
+    found = analysis.contraction_of(sdfg, entry, state)
+    assert found is not None
+    assert found.einsum_str == "ij,jk->ik" and float(found.beta) == 1.0
+    assert set(found.axes) == {"i", "j", "k"} and all(axis.parallel for axis in found.axes.values())
+
+
+def test_scalar_mixed_nest_marks_map_axes_parallel() -> None:
+    sdfg = simplified(mixed_loop_map_matmul)
+    found = analysis.contraction_of(sdfg, outermost_loop(sdfg))
+    assert found is not None and found.einsum_str == "ij,jk->ik"
+    assert found.axes["i"].parallel is False
+    assert found.axes["j"].parallel is True and found.axes["k"].parallel is True
+
+
+def test_scalar_inner_map_sees_outer_indices_as_points() -> None:
+    """The inner map alone contracts over its own params; the outer loop index is a fixed point, as the member reads."""
+    sdfg = simplified(mixed_loop_map_matmul)
+    (state, entry) = top_maps(sdfg)[0]
+    found = analysis.contraction_of(sdfg, entry, state)
+    assert found is not None and found.einsum_str == "i,ij->j"
+    assert isinstance(found.operands[0].dims[0], analysis.Point)
+
+
+def test_library_map_of_gemms_is_a_contraction() -> None:
+    sdfg = simplified(n2c_map_gemm)
+    (state, entry) = top_maps(sdfg)[0]
+    found = analysis.contraction_of(sdfg, entry, state)
+    assert found is not None
+    assert found.einsum_str == "aik,kj->aij" and float(found.beta) == 0.0
+    assert [op.array for op in found.operands] == ["A", "B"] and found.output.array == "C"
+
+
+def test_library_loop_of_dots_is_a_contraction() -> None:
+    sdfg = normalized(n2c_loop_dot_scalar)
+    found = analysis.contraction_of(sdfg, outermost_loop(sdfg))
+    assert found is not None
+    assert found.einsum_str == "ak,ak->" and float(found.beta) == 1.0
+
+
+def test_library_zero_init_folds_beta_and_kills_zeros() -> None:
+    sdfg = normalized(n2c_loop_init)
+    found = analysis.contraction_of(sdfg, outermost_loop(sdfg))
+    assert found is not None
+    assert found.einsum_str == "aik,akj->ij" and float(found.beta) == 0.0
+    assert found.dead_zeros is not None
+
+
+def test_elementwise_is_no_contraction() -> None:
+    sdfg = simplified(elementwise)
+    assert analysis.contraction_of(sdfg, outermost_loop(sdfg)) is None
+
+
+def test_transpose_is_no_contraction() -> None:
+    """A pure permutation is the transpose row of a later ticket, not a contraction."""
+    sdfg = simplified(matrix_transpose)
+    assert analysis.contraction_of(sdfg, outermost_loop(sdfg)) is None
+
+
+def test_triangular_bound_is_no_contraction() -> None:
+    sdfg = simplified(triangular_matvec)
+    assert analysis.contraction_of(sdfg, outermost_loop(sdfg)) is None
+
+
+def test_self_reference_is_no_contraction() -> None:
+    sdfg = simplified(self_referential_matmul)
+    assert analysis.contraction_of(sdfg, outermost_loop(sdfg)) is None
+
+
+def test_strided_library_index_is_no_contraction() -> None:
+    sdfg = normalized(n2c_strided)
+    assert analysis.contraction_of(sdfg, outermost_loop(sdfg)) is None
+
+
+def test_second_tasklet_in_body_is_no_contraction() -> None:
+    sdfg = normalized(n2c_second_tasklet)
+    assert analysis.contraction_of(sdfg, outermost_loop(sdfg)) is None
+
+
+def test_map_entry_without_its_state_is_no_contraction() -> None:
+    """A map entry names no state or SDFG on its own, so the analysis needs the state passed in."""
+    sdfg = simplified(n2c_map_gemm)
+    (state, entry) = top_maps(sdfg)[0]
+    assert state is not None and analysis.contraction_of(sdfg, entry) is None
+
+
+def test_conjugated_operand_is_no_contraction_yet() -> None:
+    """A conjugated read needs the prepared-operand row (operand copy) of a later ticket."""
+    sdfg = simplified(fixed_coordinate_overlap)
+    assert analysis.contraction_of(sdfg, outermost_loop(sdfg)) is None
+
+
+def test_sum_of_products_is_no_contraction_yet() -> None:
+    """A sum of products needs the multi-spec row of a later ticket."""
+    sdfg = simplified(part_overlap)
+    assert analysis.contraction_of(sdfg, outermost_loop(sdfg)) is None
+
+
+if __name__ == "__main__":
+    test_scalar_loop_matmul_is_a_contraction()
+    test_scalar_loop_alpha_folds_into_alpha()
+    test_scalar_map_form_is_a_contraction()
+    test_scalar_mixed_nest_marks_map_axes_parallel()
+    test_scalar_inner_map_sees_outer_indices_as_points()
+    test_library_map_of_gemms_is_a_contraction()
+    test_library_loop_of_dots_is_a_contraction()
+    test_library_zero_init_folds_beta_and_kills_zeros()
+    test_elementwise_is_no_contraction()
+    test_transpose_is_no_contraction()
+    test_triangular_bound_is_no_contraction()
+    test_self_reference_is_no_contraction()
+    test_strided_library_index_is_no_contraction()
+    test_second_tasklet_in_body_is_no_contraction()
+    test_map_entry_without_its_state_is_no_contraction()
+    test_conjugated_operand_is_no_contraction_yet()
+    test_sum_of_products_is_no_contraction_yet()

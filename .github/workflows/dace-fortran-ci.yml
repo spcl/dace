@@ -1,0 +1,143 @@
+# Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+name: dace-fortran
+
+# ICON velocity tendencies end to end: dace-fortran parses the Fortran, ConfigPropagation bakes the namelist
+# configuration into one SDFG per combination, and every variant is parallelized and compared against gfortran
+# (tests/corpus/velocity). On the CPU the comparison is bit for bit; the GPU stage offloads the same variants and checks
+# their structure. The same kernel is canonicalized and offloaded, and that structure is checked without compiling.
+# CloudSC and the QE kernels, also through dace-fortran, are canonicalized and their structure checked; CloudSC's
+# structure after the GPU offload is pinned too.
+
+on:
+  push:
+    branches: [ main, ci-fix ]
+  pull_request:
+    branches: [ main, ci-fix ]
+  merge_group:
+    branches: [ main, ci-fix ]
+  workflow_dispatch:
+
+concurrency:
+  group: ${{github.workflow}}-${{github.ref}}
+  cancel-in-progress: true
+
+env:
+  UV_FROZEN: 1 # sync without updating uv.lock
+  UV_NO_DEV: 1 # don't install dev dependency group by default
+  # The dace-fortran release the frontend comes from (dace-fortran releases first): the 2.0.0a5 release commit, which
+  # the tag v2.0.0a5 points at. A commit, so a dace-fortran push cannot change what this job tests.
+  DACE_FORTRAN_REF: 60397af6dd8a65888c5ba07d690598b00c43ea6a
+  LLVM_VERSION: '22'
+  OMPI_MCA_pml: ob1
+  OMPI_MCA_btl: self,vader
+  UCX_VFS_ENABLE: n
+  HWLOC_COMPONENTS: -gl
+
+jobs:
+  # Two jobs of about 20 minutes each, in parallel: velocity and QE, and CloudSC monolith
+  fortran-e2e:
+    if: "!contains(github.event.pull_request.labels.*.name, 'no-ci')"
+    name: ${{ matrix.group }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        group: [ Velocity and QE, CloudSC monolith ]
+
+    steps:
+    - uses: actions/checkout@v7
+      with:
+        submodules: 'recursive'
+    - uses: actions/checkout@v7
+      with:
+        repository: spcl/dace-fortran
+        ref: ${{ env.DACE_FORTRAN_REF }}
+        path: dace-fortran
+    - name: Set up uv
+      uses: astral-sh/setup-uv@v7
+      with:
+        python-version: '3.14'
+        enable-cache: true
+    - name: Install LLVM / MLIR / flang and the Fortran toolchain
+      run: |
+        if command -v flang-new-$LLVM_VERSION >/dev/null; then echo "/usr/lib/llvm-$LLVM_VERSION/bin" >> "$GITHUB_PATH"; exit 0; fi
+        echo 'set man-db/auto-update false' | sudo debconf-communicate >/dev/null
+        sudo dpkg-reconfigure man-db
+        wget -qO- https://apt.llvm.org/llvm-snapshot.gpg.key | sudo tee /etc/apt/trusted.gpg.d/apt.llvm.org.asc
+        sudo add-apt-repository -y "deb http://apt.llvm.org/noble/ llvm-toolchain-noble-$LLVM_VERSION main"
+        # A mirror outside Canonical's DNS, see .github/actions/setup-dace
+        echo -e 'https://mirrors.edge.kernel.org/ubuntu/\tpriority:9' | sudo tee -a /etc/apt/apt-mirrors.txt >/dev/null
+        sudo apt-get update
+        sudo apt-get install -y \
+          llvm-$LLVM_VERSION-dev libmlir-$LLVM_VERSION-dev mlir-$LLVM_VERSION-tools libflang-$LLVM_VERSION-dev \
+          flang-$LLVM_VERSION clang-$LLVM_VERSION gfortran cmake ninja-build \
+          libyaml-dev libblas-dev libopenblas-dev liblapacke-dev
+        echo "/usr/lib/llvm-$LLVM_VERSION/bin" >> "$GITHUB_PATH"
+        command -v flang-new-$LLVM_VERSION || sudo ln -sf /usr/lib/llvm-$LLVM_VERSION/bin/flang-$LLVM_VERSION /usr/local/bin/flang-new-$LLVM_VERSION
+    - name: Install DaCe, and dace-fortran over it
+      run: |
+        uv sync --group testing
+        # --no-deps: dace-fortran pins a DaCe commit, and this job tests the DaCe of this checkout
+        uv pip install --no-deps -e ./dace-fortran
+        uv pip install "fparser>0.2" nanobind networkx meson
+        echo "DACE_FORTRAN_BUILD_DIR=$RUNNER_TEMP/bridge" >> "$GITHUB_ENV"
+    - name: Build the HLFIR bridge
+      run: uv run python -c "import dace_fortran; dace_fortran.SDFGBuilder"
+    - name: Velocity tendencies pipeline
+      if: matrix.group == 'Velocity and QE'
+      run: |
+        export NOSTATUSBAR=1
+        export DACE_cache=unique
+        export DACE_FORTRAN_ROOT="$PWD/dace-fortran"
+        export PATH="$PATH:/usr/local/cuda/bin"
+        ulimit -s 65536 || true
+        uv run pytest --tb=short --timeout_method thread --timeout=3600 -p no:cacheprovider -m "not gpu" \
+          tests/corpus/velocity/velocity_pipeline_test.py
+    # The same kernel through CPF canonicalization and the GPU offload, checked by structure only: every loop a map or a
+    # library node, the SMALL block maps kept on the host around the kernels, copies only at entry. Nothing compiles.
+    - name: Velocity tendencies canonical structure
+      if: always() && matrix.group == 'Velocity and QE'
+      run: |
+        export NOSTATUSBAR=1
+        export DACE_cache=unique
+        export DACE_FORTRAN_ROOT="$PWD/dace-fortran"
+        ulimit -s 65536 || true
+        uv run pytest --tb=short --timeout_method thread --timeout=1800 -p no:cacheprovider -m "long" \
+          tests/corpus/velocity/velocity_canonicalize_test.py
+    # QE newdxx_g through dace-fortran, canonicalized: structure only, nothing is run. No induction variable left, the
+    # block and atom loops one parallel map reducing into deexx, every CPF loop proven parallel.
+    - name: QE newdxx canonical form
+      if: always() && matrix.group == 'Velocity and QE'
+      run: |
+        export NOSTATUSBAR=1
+        export DACE_cache=unique
+        export DACE_FORTRAN_ROOT="$PWD/dace-fortran"
+        export DACE_compiler_cpu_implementation=experimental_readable
+        uv run pytest --tb=short --timeout_method thread --timeout=1200 -p no:cacheprovider -m "long" \
+          tests/corpus/qe/qe_newdxx_canon_test.py
+    # QE vexx through dace-fortran, canonicalized: structure only, nothing is run. FFTW calls stay in-place FFT nodes,
+    # the contractions library nodes, the ylm recurrences proven sequential, and the unknown loops never more.
+    - name: QE vexx canonical form
+      if: always() && matrix.group == 'Velocity and QE'
+      run: |
+        export NOSTATUSBAR=1
+        export DACE_cache=unique
+        export DACE_FORTRAN_ROOT="$PWD/dace-fortran"
+        export DACE_compiler_cpu_implementation=experimental_readable
+        uv run pytest --tb=short --timeout_method thread --timeout=2400 -p no:cacheprovider -m "long" \
+          tests/corpus/qe/qe_vexx_canon_test.py
+    # CloudSC monolith canonicalized, rendered as CPF and offloaded to the GPU, checked structurally (nothing compiles or
+    # runs): every loop classed with the column solve proven sequential, the loops left (level sweep, flux scan, column
+    # solve, species scans), one column kernel with a lane per column, and the host copies, all pinned. Here, not in
+    # dace-fortran's own CI: that one pins a DaCe main commit, which has no canonicalization or CPF.
+    - name: CloudSC monolith structure
+      if: always() && matrix.group == 'CloudSC monolith'
+      run: |
+        export NOSTATUSBAR=1
+        export DACE_cache=unique
+        export DACE_FORTRAN_ROOT="$PWD/dace-fortran"
+        export DACE_compiler_cpu_implementation=experimental_readable
+        ulimit -s 65536 || true
+        uv run pytest --tb=short --timeout_method thread --timeout=2400 -p no:cacheprovider -m "long" \
+          tests/corpus/cloudsc/cloudsc_monolith_structure_test.py

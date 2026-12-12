@@ -306,8 +306,8 @@ dimensions:
 
 .. _division-modulo:
 
-Modulo Semantics
-^^^^^^^^^^^^^^^^
+Division and Modulo Semantics
+^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
 
 Languages disagree on the sign of a remainder. C and Fortran's ``MOD`` truncate the quotient toward zero, so the
 remainder takes the sign of the dividend. Python, NumPy and Fortran's ``MODULO`` floor the quotient, so the remainder
@@ -353,11 +353,19 @@ frontend whose source language means something else emits the function for that 
      - floored
      - Fortran frontend for ``MODULO``
      - ``ftn_modulo(a, b)``
+   * - ``a // b``, ``int_floor(a, b)``
+     - floored division
+     - Python frontend for ``//``
+     - ``a / b`` in symbolic expressions, ``py_floor(a, b)`` in tasklets
 
 Tasklet code does not inherit the semantics of the language it is written in. A tasklet created with
 :func:`~dace.sdfg.state.SDFGState.add_tasklet` whose Python code reads ``b = a % 3`` computes C's modulo; code that
 wants Python's modulo calls ``PyMod(a, 3)``. The Python frontend rewrites the ``%`` of a ``@dace.program`` into
 ``PyMod`` before it creates tasklets or symbolic expressions, so a program keeps Python's semantics.
+
+Python tasklet code is translated to C++, so it can only use constructs that have a C++ counterpart. Formatted string
+literals (f-strings such as ``f"{a:.2f}"``) are not supported in Python tasklets, including inside ``print``: the
+generated code does not compile.
 
 In the symbolic engine, ``%`` and ``FtnMod`` parse to :class:`~dace.symbolic.CMod`, while ``PyMod`` and ``FtnModulo``
 parse to SymPy's ``Mod``, whose own rules (constant folding, ``Mod(i + N, N) == Mod(i, N)``) are the floored ones. A

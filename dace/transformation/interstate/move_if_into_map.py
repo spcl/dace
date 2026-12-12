@@ -23,6 +23,7 @@ from dace.sdfg.sdfg import InterstateEdge
 from dace.sdfg.state import ConditionalBlock, ControlFlowRegion, SDFGState
 from dace.transformation import helpers as xfh
 from dace.transformation import transformation
+from dace.transformation.passes.canonicalize.normalization.normalize_wcr import NormalizeWCR
 
 
 @dataclass(slots=True)
@@ -166,6 +167,8 @@ class MoveIfIntoMap(transformation.MultiStateTransformation):
         enclosing, state = match.enclosing, match.branch_state
         for entry in sibling_maps(state):
             nsdfg = single_body_nsdfg(state, entry)
+            # The nest repeats a body reduction on its boundary; surface it the way NormalizeWCR does
+            NormalizeWCR().normalize_nested_node(state, nsdfg)
             self.guard_inner_body(match, cond_block, nsdfg)
             for name in sorted(match.reads):
                 nsdfg.add_in_connector(name)
@@ -189,7 +192,7 @@ class MoveIfIntoMap(transformation.MultiStateTransformation):
         """Wraps the body of ``nsdfg`` in a copy of the condition, preceded by a copy of the guard chain."""
         declare_guard_names(match, nsdfg)
         inner, enclosing = nsdfg.sdfg, match.enclosing
-        moved = wrap_in_condition(inner, cond_block)
+        moved = wrap_in_condition(inner, cond_block.label, cond_block.branches[0][0].as_string)
         guard_edges = [e for s in match.chain for e in enclosing.out_edges(s)]
         if all(s.is_empty() for s in match.chain) and not any(e.data.assignments for e in guard_edges):
             inner.add_node(moved, is_start_block=True, ensure_unique_name=True)
@@ -292,15 +295,15 @@ def declare_guard_names(match: GuardMatch, nsdfg: NestedSDFG) -> None:
         nsdfg.symbol_mapping.pop(name, None)
 
 
-def wrap_in_condition(inner: sd.SDFG, cond_block: ConditionalBlock) -> ConditionalBlock:
-    """Moves every block of ``inner`` into the one branch of a copy of ``cond_block``, which is returned unattached."""
-    body = ControlFlowRegion(label=f"{cond_block.label}_body")
+def wrap_in_condition(inner: sd.SDFG, label: str, condition: str) -> ConditionalBlock:
+    """Moves every block of ``inner`` into the one branch of a new ``if condition``, which is returned unattached."""
+    body = ControlFlowRegion(label=f"{label}_body")
     blocks, edges, start = list(inner.nodes()), list(inner.edges()), inner.start_block
     inner.remove_nodes_from(blocks)
     for b in blocks:
         body.add_node(b, is_start_block=b is start)
     for e in edges:
         body.add_edge(e.src, e.dst, e.data)
-    moved = ConditionalBlock(label=f"{cond_block.label}_moved")
-    moved.add_branch(CodeBlock(cond_block.branches[0][0].as_string), body)
+    moved = ConditionalBlock(label=f"{label}_moved")
+    moved.add_branch(CodeBlock(condition), body)
     return moved

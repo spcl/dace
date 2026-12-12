@@ -1,4 +1,4 @@
-# Copyright 2019-2021 ETH Zurich and the DaCe authors. All rights reserved.
+# Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
 """
 SVE Vectorization: This module offers all functionality to vectorize an SDFG for the Arm SVE codegen.
 """
@@ -158,6 +158,11 @@ class SVEVectorization(transformation.SingleStateTransformation):
         # Set the schedule
         current_map.schedule = dace.dtypes.ScheduleType.SVE_Map
 
+        # Declares the symbols of the vector length
+        for name in sorted(str(free) for free in dace.symbolic.pystr_to_symbolic(self.vec_len).free_symbols):
+            if name not in sdfg.symbols:
+                sdfg.add_symbol(name, dace.symbolic.DEFAULT_SYMBOL_TYPE)
+
         # Infer all connector types and apply them
         inferred = infer_types.infer_connector_types(sdfg, state, subgraph)
         infer_types.apply_connector_types(inferred)
@@ -166,3 +171,10 @@ class SVEVectorization(transformation.SingleStateTransformation):
         vector_inference.infer_vectors(
             sdfg, state, map_entry, self.vec_len, flags=vector_inference.VectorInferenceFlags.Allow_Stride, apply=True
         )
+
+        # A vector register between two tasklets lives in an SVE register, never in a dace::vec of the symbolic length
+        for node in state.scope_subgraph(map_entry).nodes():
+            if isinstance(node, nodes.AccessNode):
+                desc = node.desc(sdfg)
+                if desc.transient and isinstance(desc, data.Scalar) and isinstance(desc.dtype, dtypes.vector):
+                    desc.storage = dtypes.StorageType.SVE_Register

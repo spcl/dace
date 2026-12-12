@@ -6,6 +6,7 @@ from typing import Any
 
 import dace
 from dace import library, nodes, properties
+from dace.libraries.standard import block_reduce
 from dace.libraries.standard.helper import CURRENT_STREAM_NAME
 
 
@@ -119,3 +120,6 @@ class FillLibraryNode(nodes.LibraryNode):
         out_name = oe.src_conn
 
         return out_name, out, out_subset
+
+
+block_reduce.LANE_MAP_NODES.append(FillLibraryNode)

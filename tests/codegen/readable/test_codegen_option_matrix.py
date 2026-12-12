@@ -1,0 +1,225 @@
+# Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+"""Pins the INVARIANT the two CPU generators promise: the readable default and ``legacy`` are
+SPELLING choices over the identical program, never SEMANTIC ones. Where the rest of this directory
+(``test_codegen_style_flags.py``, ``test_scalar_decl_fused.py``, ...) each pin ONE construct's own
+emitted TEXT, this module runs the FULL kernel -- default plus the legacy generator -- and requires
+every arm to COMPILE, RUN, and reproduce the exact same numbers as a numpy reference. A generator that
+silently changes the answer is a miscompile, and until now only a throwaway shell sweep caught it.
+
+THE KERNEL (:func:`option_matrix_sdfg`) is a single, hand-built SDFG (not a ``@dace.program`` -- an
+arm needs explicit control the frontend does not expose: a ``no_inline`` nested SDFG with a scalar connector)
+that in one pass touches: a symbolic-size heap transient (emitted ``__restrict__``), a write-once constant
+scalar and a separate genuinely MUTABLE, twice-reassigned scalar
+feeding a write-once length-1 array, two SEQUENTIAL strided maps, a direct array-to-array copy
+(``explicit_copy``), and TWO separate top-level ``no_inline`` nested SDFGs: one with ONLY full-array
+connectors and one with a READ-ONLY SCALAR connector.
+
+Every arithmetic step is a small-integer multiply/add/subtract, so every intermediate value stays
+exact in float64 -- every arm is checked with ``np.array_equal``, never a tolerance.
+"""
+
+import contextlib
+import re
+
+import numpy as np
+import pytest
+
+import dace
+from dace import dtypes
+from dace.config import set_temporary
+from tests.codegen.readable.conftest import run_isolated
+
+N = dace.symbol("N")
+SIZE = 32  # even (the two strided maps below split 0:N:2 / 1:N:2 to cover it exactly)
+
+
+def option_matrix_sdfg(name: str) -> dace.SDFG:
+    """Builds the fixture SDFG described in the module docstring. ``name`` must be UNIQUE per build
+    (each config arm gets its own build-cache entry) except when two calls are deliberately meant to be
+    byte-comparable, in which case pass the SAME name to both (the name is baked into the output)."""
+    sdfg = dace.SDFG(name)
+    sdfg.add_array("A", [N], dace.float64)
+    sdfg.add_array("B", [N], dace.float64)
+    sdfg.add_scalar("s", dace.float64, transient=True, storage=dtypes.StorageType.Register)
+    sdfg.add_scalar("acc", dace.float64, transient=True, storage=dtypes.StorageType.Register)
+    sdfg.add_array("buf", [1], dace.float64, transient=True)
+    sdfg.add_array("heap", [N], dace.float64, transient=True)  # symbolic size -> heap allocation
+
+    # Write-once constant scalar `s`.
+    init_s = sdfg.add_state("init_s", is_start_block=True)
+    ts = init_s.add_tasklet("set_s", {}, {"o": None}, "o = 3.0")
+    init_s.add_edge(ts, "o", init_s.add_access("s"), None, dace.Memlet("s[0]"))
+
+    # A genuinely MUTABLE, twice-reassigned scalar `acc`, entirely within this ONE state/scope (the
+    # gate the late declaration requires), feeding a write-once length-1 array `buf`.
+    init_buf = sdfg.add_state_after(init_s, "init_buf")
+    ra0 = init_buf.add_read("A")
+    acc0 = init_buf.add_access("acc")
+    t_acc0 = init_buf.add_tasklet("acc0", {"a": None}, {"o": None}, "o = a + 1.0")
+    init_buf.add_edge(ra0, None, t_acc0, "a", dace.Memlet("A[0]"))
+    init_buf.add_edge(t_acc0, "o", acc0, None, dace.Memlet("acc[0]"))
+
+    ra1 = init_buf.add_read("A")
+    acc1 = init_buf.add_access("acc")
+    t_acc1 = init_buf.add_tasklet("acc1", {"a": None, "x": None}, {"o": None}, "o = a + x")
+    init_buf.add_edge(acc0, None, t_acc1, "a", dace.Memlet("acc[0]"))
+    init_buf.add_edge(ra1, None, t_acc1, "x", dace.Memlet("A[1]"))
+    init_buf.add_edge(t_acc1, "o", acc1, None, dace.Memlet("acc[0]"))
+
+    rs = init_buf.add_read("s")
+    t_buf = init_buf.add_tasklet("mkbuf", {"sc": None, "ac": None}, {"o": None}, "o = sc * 2.0 + ac")
+    init_buf.add_edge(rs, None, t_buf, "sc", dace.Memlet("s[0]"))
+    init_buf.add_edge(acc1, None, t_buf, "ac", dace.Memlet("acc[0]"))
+    init_buf.add_edge(t_buf, "o", init_buf.add_access("buf"), None, dace.Memlet("buf[0]"))
+
+    # Two SEQUENTIAL, strided (non-unit-stride) maps.
+    # Together 0:N:2 and 1:N:2 cover the whole array (SIZE is even).
+    compute = sdfg.add_state_after(init_buf, "compute")
+    for parity, sign, label in ((0, "+", "even"), (1, "-", "odd")):
+        ra = compute.add_read("A")
+        rs2 = compute.add_read("s")
+        rb = compute.add_read("buf")
+        wh = compute.add_write("heap")
+        entry, exit_node = compute.add_map(
+            f"fill_{label}", {"i": f"{parity}:N:2"}, schedule=dtypes.ScheduleType.Sequential
+        )
+        t = compute.add_tasklet(f"t_{label}", {"a": None, "sc": None, "b": None}, {"o": None}, "o = a * sc %s b" % sign)
+        compute.add_memlet_path(ra, entry, t, dst_conn="a", memlet=dace.Memlet("A[i]"))
+        compute.add_memlet_path(rs2, entry, t, dst_conn="sc", memlet=dace.Memlet("s[0]"))
+        compute.add_memlet_path(rb, entry, t, dst_conn="b", memlet=dace.Memlet("buf[0]"))
+        compute.add_memlet_path(t, exit_node, wh, src_conn="o", memlet=dace.Memlet("heap[i]"))
+
+    # Direct array-to-array copy, no map (explicit_copy: lifts this to a CopyLibraryNode).
+    copy_state = sdfg.add_state_after(compute, "copy")
+    copy_state.add_edge(copy_state.add_read("heap"), None, copy_state.add_write("B"), None, dace.Memlet("heap[0:N]"))
+
+    # Nested SDFG #1: ONLY a full-array connector (offset 0, whole range, matching shape/strides).
+    inner = dace.SDFG(f"{name}_inner")
+    inner.add_array("io", [N], dace.float64)
+    ist = inner.add_state("scale", is_start_block=True)
+    ime, imx = ist.add_map("scale_m", {"k": "0:N"})
+    it = ist.add_tasklet("scale_t", {"v": None}, {"w": None}, "w = v * 2.0")
+    ist.add_memlet_path(ist.add_read("io"), ime, it, dst_conn="v", memlet=dace.Memlet("io[k]"))
+    ist.add_memlet_path(it, imx, ist.add_write("io"), src_conn="w", memlet=dace.Memlet("io[k]"))
+
+    nest_state = sdfg.add_state_after(copy_state, "nested_call")
+    nn = nest_state.add_nested_sdfg(inner, {"io": None}, {"io": None}, symbol_mapping={"N": N})
+    nn.no_inline = True  # survive the readable pipeline's blanket InlineSDFG sweep
+    nest_state.add_edge(nest_state.add_read("B"), None, nn, "io", dace.Memlet("B[0:N]"))
+    nest_state.add_edge(nn, "io", nest_state.add_write("B"), None, dace.Memlet("B[0:N]"))
+
+    # Nested SDFG #2: a full-array connector PLUS a READ-ONLY SCALAR connector.
+    inner2 = dace.SDFG(f"{name}_inner2")
+    inner2.add_array("io", [N], dace.float64)
+    inner2.add_scalar("sc", dace.float64)
+    ist2 = inner2.add_state("addsc", is_start_block=True)
+    ime2, imx2 = ist2.add_map("addsc_m", {"j": "0:N"})
+    it2 = ist2.add_tasklet("addsc_t", {"v": None, "c": None}, {"w": None}, "w = v + c")
+    ist2.add_memlet_path(ist2.add_read("io"), ime2, it2, dst_conn="v", memlet=dace.Memlet("io[j]"))
+    ist2.add_memlet_path(ist2.add_read("sc"), ime2, it2, dst_conn="c", memlet=dace.Memlet("sc[0]"))
+    ist2.add_memlet_path(it2, imx2, ist2.add_write("io"), src_conn="w", memlet=dace.Memlet("io[j]"))
+
+    nest_state2 = sdfg.add_state_after(nest_state, "nested_call_2")
+    nn2 = nest_state2.add_nested_sdfg(inner2, {"io": None, "sc": None}, {"io": None}, symbol_mapping={"N": N})
+    nn2.no_inline = True
+    nest_state2.add_edge(nest_state2.add_read("B"), None, nn2, "io", dace.Memlet("B[0:N]"))
+    nest_state2.add_edge(nest_state2.add_read("s"), None, nn2, "sc", dace.Memlet("s[0]"))
+    nest_state2.add_edge(nn2, "io", nest_state2.add_write("B"), None, dace.Memlet("B[0:N]"))
+
+    sdfg.validate()
+    return sdfg
+
+
+def reference(A: np.ndarray) -> np.ndarray:
+    """Exact numpy translation of :func:`option_matrix_sdfg`'s dataflow (see states above)."""
+    s = 3.0
+    acc = (A[0] + 1.0) + A[1]
+    buf0 = s * 2.0 + acc
+    heap = np.empty_like(A)
+    heap[0::2] = A[0::2] * s + buf0
+    heap[1::2] = A[1::2] * s - buf0
+    return heap * 2.0 + s
+
+
+_INPUT_A = np.random.default_rng(0).integers(-10, 10, size=SIZE).astype(np.float64)
+_EXPECTED_B = reference(_INPUT_A)
+
+#: (arm id, config path or None for the default control arm, value).
+ARMS: tuple[tuple[str, tuple[str, ...] | None, object], ...] = (
+    ("default", None, None),
+    ("impl_legacy", ("compiler", "cpu", "implementation"), "legacy"),
+)
+
+
+def run_arm(arm_id: str, path: tuple[str, ...] | None, value: object) -> np.ndarray:
+    """Compile + run one arm in a forked child (a miscompiled arm must not take down pytest)."""
+
+    def work() -> dict[str, np.ndarray]:
+        ctx = set_temporary(*path, value=value) if path is not None else contextlib.nullcontext()
+        with ctx:
+            csdfg = option_matrix_sdfg(f"optmatrix_{arm_id}").compile()
+            B = np.zeros(SIZE, dtype=np.float64)
+            csdfg(A=_INPUT_A.copy(), B=B, N=SIZE)
+            return {"B": B}
+
+    return run_isolated(work)["B"]
+
+
+@pytest.mark.parametrize("arm_id, path, value", ARMS, ids=[arm[0] for arm in ARMS])
+def test_arm_matches_numpy_reference(arm_id: str, path: tuple[str, ...] | None, value: object) -> None:
+    """A generator changes the spelling, never the answer. Exact equality: every step in the
+    kernel is a small-integer multiply/add/subtract, so nothing here is float-inexact."""
+    B = run_arm(arm_id, path, value)
+    assert np.array_equal(B, _EXPECTED_B), f"{arm_id}: numeric result diverges from the numpy reference"
+
+
+# #
+# Non-vacuity: prove the kernel actually reaches the constructs (>= 3 required; these are 4).
+# #
+def cpp_text(sdfg_name: str, path: tuple[str, ...] | None = None, value: object = None) -> str:
+    """Codegen-only (no compile) C++ text for a FRESH build under (path, value). Pass the SAME
+    ``sdfg_name`` to a paired call for a byte-comparable pair -- the name is baked into the output."""
+    sdfg = option_matrix_sdfg(sdfg_name)
+    if path is None:
+        return "\n".join(o.code for o in sdfg.generate_code() if o.language == "cpp")
+    with set_temporary(*path, value=value):
+        return "\n".join(o.code for o in sdfg.generate_code() if o.language == "cpp")
+
+
+def test_heap_transient_declared_restrict() -> None:
+    """The symbolic-size heap transient is declared ``__restrict__``."""
+    assert "__restrict__ heap" in cpp_text("nv_heap_restrict")
+
+
+def test_explicit_copy_always_lifts_in_readable() -> None:
+    """The readable generator lifts ``heap[0:N] -> B`` unconditionally (the ``explicit_copy`` knob
+    governs only the classic generator -- see ``tests/codegen/readable/test_explicit_copy.py``).
+
+    The lifted copy lowers to the canonical PARALLEL element map: the maximally parallel form is
+    the default on every device, and a symbolic count is assumed big. A single ``std::memcpy`` is
+    the CPU choice for a contiguous transfer on one core (``transfer_runs_on_one_core``) --
+    this copy is top level and never re-entered, so nothing sequentializes it and no ``memcpy`` is
+    emitted here. The ``memcpy``/``memset`` selection itself is pinned in
+    ``tests/passes/copy_memset_parallel_selection_test.py`` and
+    ``tests/passes/cpu_specialization_fork_join_test.py``, not here."""
+    default = cpp_text("nv_explicit_copy")
+    routine = re.search(r"inline void copy_heap_to_B_\w+\(.*?\n\}", default, re.DOTALL)
+    assert routine is not None, "the readable generator must emit the lifted heap->B copy routine"
+    body = routine.group(0)
+    assert "#pragma omp parallel for" in body
+    assert re.search(r"_cpy_out\[[^\]]+\] = _cpy_in\[[^\]]+\];", body) is not None
+    assert "dace::CopyND" not in default
+
+
+def test_readonly_scalar_arg_binds_by_reference() -> None:
+    """The nested SDFG's READ-ONLY SCALAR connector binds by const reference."""
+    assert "const double&  sc" in cpp_text("nv_const_scalar_abi")
+
+
+if __name__ == "__main__":
+    for arm_id, path, value in ARMS:
+        test_arm_matches_numpy_reference(arm_id, path, value)
+    test_heap_transient_declared_restrict()
+    test_explicit_copy_always_lifts_in_readable()
+    test_readonly_scalar_arg_binds_by_reference()
+    print("ok")

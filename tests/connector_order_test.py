@@ -56,7 +56,7 @@ def test_loop_to_map_nested_sdfg_connectors_are_sorted():
 
     assert sdfg.apply_transformations_repeated(LoopToMap) == 1
 
-    nsdfg = next(n for n, _ in sdfg.all_nodes_recursive() if isinstance(n, dace.nodes.NestedSDFG))
+    nsdfg = next(n for n, parent in sdfg.all_nodes_recursive() if isinstance(n, dace.nodes.NestedSDFG))
     assert list(nsdfg.in_connectors) == sorted(nsdfg.in_connectors)
     assert list(nsdfg.out_connectors) == sorted(nsdfg.out_connectors)
 

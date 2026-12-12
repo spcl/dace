@@ -1,9 +1,12 @@
-# Copyright 2019-2021 ETH Zurich and the DaCe authors. All rights reserved.
+# Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+import networkx as nx
 import numpy as np
 import pytest
 
 import dace
 from dace import dtypes
+from dace.properties import CodeBlock
+from dace.sdfg.state import ConditionalBlock, ControlFlowRegion
 from dace.transformation.dataflow import MapFusionVertical, TaskletFusion
 from dace.transformation.optimizer import Optimizer
 
@@ -318,6 +321,215 @@ def test_transient_in_different_state():
     assert not applied
 
 
+def test_tasklets_without_debuginfo_fuse():
+    """Two tasklets that carry no debug info (a CPF expansion's) fused into ``None.filename`` (heat_3d, 11-22)."""
+
+    @dace.program
+    def no_debuginfo_tf(A: datatype[5, 5]):
+        B = A + 1
+        return B * 2
+
+    sdfg = no_debuginfo_tf.to_sdfg(simplify=True)
+    sdfg.apply_transformations(MapFusionVertical)
+    for node, parent in sdfg.all_nodes_recursive():
+        if isinstance(node, dace.nodes.Tasklet):
+            node.debuginfo = None
+    assert sdfg.apply_transformations(TaskletFusion) == 1
+    A = np.ones((5, 5), dtype=np_datatype)
+    assert np.allclose(sdfg(A=A), 2 * (A + 1))
+
+
+def test_a_write_to_an_argument_is_not_folded():
+    """A one-element argument one tasklet writes and another reads is read after the SDFG too (the output of a nested
+    SDFG a fused map body writes, fuse_diamond, 11-23): folding the two tasklets would drop the write."""
+    sdfg = dace.SDFG("argument_between_tasklets")
+    sdfg.add_array("A", [1], dace.float64)
+    sdfg.add_array("T", [1], dace.float64)
+    sdfg.add_array("U", [1], dace.float64)
+    state = sdfg.add_state()
+    square = state.add_tasklet("square", {"a"}, {"t"}, "t = a * a")
+    shift = state.add_tasklet("shift", {"t"}, {"u"}, "u = t + 1.0")
+    middle = state.add_access("T")
+    state.add_edge(state.add_read("A"), None, square, "a", dace.Memlet("A[0]"))
+    state.add_edge(square, "t", middle, None, dace.Memlet("T[0]"))
+    state.add_edge(middle, None, shift, "t", dace.Memlet("T[0]"))
+    state.add_edge(shift, "u", state.add_write("U"), None, dace.Memlet("U[0]"))
+
+    assert sdfg.apply_transformations(TaskletFusion) == 0
+    A, T, U = np.full(1, 3.0), np.zeros(1), np.zeros(1)
+    sdfg(A=A, T=T, U=U)
+    assert T[0] == 9.0 and U[0] == 10.0
+
+
+def test_a_scalar_a_branch_condition_reads_is_not_folded():
+    """``c_den = 1.0 + den`` and then ``if abs(1.0 + den) < eps``: folding ``den`` into the tasklet computing ``c_den``
+    left the branch condition reading an undeclared ``den`` (srad, 11-23)."""
+    sdfg = dace.SDFG("scalar_read_by_branch")
+    sdfg.add_array("A", [1], dace.float64)
+    sdfg.add_array("C", [1], dace.float64)
+    sdfg.add_scalar("den", dace.float64, transient=True)
+    state = sdfg.add_state("compute", is_start_block=True)
+    half = state.add_tasklet("half", {"a"}, {"d"}, "d = a * 0.5")
+    shift = state.add_tasklet("shift", {"d"}, {"c"}, "c = 1.0 + d")
+    middle = state.add_access("den")
+    state.add_edge(state.add_read("A"), None, half, "a", dace.Memlet("A[0]"))
+    state.add_edge(half, "d", middle, None, dace.Memlet("den[0]"))
+    state.add_edge(middle, None, shift, "d", dace.Memlet("den[0]"))
+    state.add_edge(shift, "c", state.add_write("C"), None, dace.Memlet("C[0]"))
+    branch = ConditionalBlock("guard")
+    sdfg.add_node(branch)
+    sdfg.add_edge(state, branch, dace.InterstateEdge())
+    body = ControlFlowRegion("small", sdfg=sdfg)
+    branch.add_branch(CodeBlock("(1.0 + den) < 2.0"), body)
+    clamp = body.add_state("clamp", is_start_block=True)
+    write = clamp.add_tasklet("clamp", {}, {"c"}, "c = 2.0")
+    clamp.add_edge(write, "c", clamp.add_write("C"), None, dace.Memlet("C[0]"))
+    sdfg.validate()
+
+    assert sdfg.apply_transformations(TaskletFusion) == 0
+    for a, expected in ((1.0, 2.0), (4.0, 3.0)):
+        A, C = np.full(1, a), np.zeros(1)
+        sdfg(A=A, C=C)
+        assert C[0] == expected
+
+
+def test_the_ordering_edges_of_both_tasklets_survive():
+    """``nre = re * 2; re = nre + 0`` with each tasklet ordered after a reader of ``re`` by an empty edge: the fused
+    tasklet kept the first ordering edge only (both use the ``None`` connector), so the generator wrote ``re`` before
+    the other reader read it (warpx_esirkepov_deposition's azimuthal mode loop, 11-24)."""
+    sdfg = dace.SDFG("ordering_edges_of_both_tasklets")
+    for name in ("R", "I", "J"):
+        sdfg.add_array(name, [1], dace.float64)
+    sdfg.add_scalar("nre", dace.float64, transient=True)
+    state = sdfg.add_state()
+    readers = []
+    for name, out in (("I", "i"), ("J", "j")):
+        reader = state.add_tasklet(f"read_into_{name}", {"r"}, {out}, f"{out} = r * 0.5")
+        state.add_edge(state.add_read("R"), None, reader, "r", dace.Memlet("R[0]"))
+        state.add_edge(reader, out, state.add_write(name), None, dace.Memlet(f"{name}[0]"))
+        readers.append(reader)
+    rotate = state.add_tasklet("rotate", {"r"}, {"n"}, "n = r * 2.0")
+    copy = state.add_tasklet("copy", {"n"}, {"r"}, "r = n + 0")
+    middle = state.add_access("nre")
+    written = state.add_write("R")
+    state.add_edge(state.add_read("R"), None, rotate, "r", dace.Memlet("R[0]"))
+    state.add_edge(rotate, "n", middle, None, dace.Memlet("nre[0]"))
+    state.add_edge(middle, None, copy, "n", dace.Memlet("nre[0]"))
+    state.add_edge(copy, "r", written, None, dace.Memlet("R[0]"))
+    state.add_dependency(readers[1], rotate)
+    state.add_dependency(readers[0], copy)
+
+    assert sdfg.apply_transformations(TaskletFusion) == 1
+    for reader in readers:
+        assert nx.has_path(state.nx, reader, written), f"{reader} must stay ordered before the write of R"
+
+
+def make_fusion_ordering_sdfg(token_dependencies: bool):
+    sdfg = dace.SDFG("tasklet_fusion_ordering")
+    sdfg.add_array("A", (1,), datatype)
+    sdfg.add_array("B", (1,), datatype)
+    sdfg.add_array("tmp", (1,), datatype, transient=True)
+    sdfg.add_array("ordering", (3,), datatype)
+    state = sdfg.add_state(is_start_block=True)
+    a = state.add_read("A")
+    b = state.add_write("B")
+    tmp = state.add_access("tmp")
+    ordering = state.add_write("ordering")
+    t1 = state.add_tasklet("first", {"a": datatype}, {"tmp_out": datatype}, "tmp_out = a + 1")
+    t2 = state.add_tasklet("second", {"value": datatype}, {"b": datatype}, "b = value * 2")
+    state.add_edge(a, None, t1, "a", dace.Memlet("A[0]"))
+    state.add_edge(t1, "tmp_out", tmp, None, dace.Memlet("tmp[0]"))
+    state.add_edge(tmp, None, t2, "value", dace.Memlet("tmp[0]"))
+    state.add_edge(t2, "b", b, None, dace.Memlet("B[0]"))
+    dependencies = []
+    tokens = []
+    for i, target in enumerate((t1, t2, t2)):
+        dependency = state.add_tasklet(f"order{i}", {}, {"out": datatype}, f"out = {i}")
+        dependencies.append(dependency)
+        state.add_edge(dependency, "out", ordering, None, dace.Memlet(f"ordering[{i}]"))
+        if token_dependencies:
+            tokens.append(state.add_dependency(dependency, target))
+        else:
+            state.add_edge(dependency, None, target, None, dace.Memlet())
+    return sdfg, state, dependencies, tokens
+
+
+def check_fused_ordering_sdfg(sdfg, state, dependencies):
+    assert sdfg.apply_transformations(TaskletFusion) == 1
+    fused = next(
+        node for node in state.nodes() if isinstance(node, dace.nodes.Tasklet) and node.label == "first_fused_second"
+    )
+    assert len([node for node in state.nodes() if isinstance(node, dace.nodes.Tasklet)]) == 4
+    assert "value" not in fused.in_connectors
+    A = np.array([2], dtype=np_datatype)
+    B = np.empty(1, dtype=np_datatype)
+    ordering_values = np.empty(3, dtype=np_datatype)
+    sdfg(A=A, B=B, ordering=ordering_values)
+    assert np.allclose(B, [6])
+    assert np.allclose(ordering_values, [0, 1, 2])
+    return fused
+
+
+def test_legacy_empty_inputs_become_token_pairs():
+    sdfg, state, dependencies, unused_tokens = make_fusion_ordering_sdfg(False)
+
+    fused = check_fused_ordering_sdfg(sdfg, state, dependencies)
+
+    tokens = [node for node in state.data_nodes() if isinstance(sdfg.arrays[node.data], dace.data.NonMaterial)]
+    assert len(tokens) == 3
+    for dependency in dependencies:
+        assert (
+            sum(
+                state.in_edges(token)[0].src is dependency and state.out_edges(token)[0].dst is fused
+                for token in tokens
+            )
+            == 1
+        )
+    assert not any(edge.data.is_empty() for edge in state.in_edges(fused))
+
+
+def test_existing_token_pairs_survive_fusion():
+    sdfg, state, dependencies, tokens = make_fusion_ordering_sdfg(True)
+    for index, token in enumerate(tokens):
+        edge = state.out_edges(token)[0]
+        connector = f"ordering_{index}"
+        edge.dst.add_in_connector(connector, datatype)
+        edge.dst_conn = connector
+    sdfg.validate()
+
+    fused = check_fused_ordering_sdfg(sdfg, state, dependencies)
+
+    for dependency, token in zip(dependencies, tokens):
+        assert token in state.nodes()
+        assert token.data in sdfg.arrays
+        assert state.in_edges(token)[0].src is dependency
+        assert state.out_edges(token)[0].dst is fused
+
+
+def test_additional_intermediate_producer_prevents_fusion():
+    sdfg = dace.SDFG("tasklet_fusion_additional_producer")
+    sdfg.add_array("B", (1,), datatype)
+    sdfg.add_array("tmp", (1,), datatype, transient=True)
+    state = sdfg.add_state(is_start_block=True)
+    b = state.add_write("B")
+    tmp = state.add_access("tmp")
+    producers = [state.add_tasklet(f"producer{i}", {}, {"out": datatype}, f"out = {i + 1}") for i in range(2)]
+    consumer = state.add_tasklet("consumer", {"value": datatype}, {"b": datatype}, "b = value * 2")
+    for producer in producers:
+        state.add_edge(producer, "out", tmp, None, dace.Memlet("tmp[0]"))
+    state.add_dependency(producers[0], producers[1])
+    state.add_edge(tmp, None, consumer, "value", dace.Memlet("tmp[0]"))
+    state.add_edge(consumer, "b", b, None, dace.Memlet("B[0]"))
+
+    assert sdfg.apply_transformations(TaskletFusion) == 0
+    assert state.in_degree(tmp) == 2
+    assert producers[1] in state.nodes()
+    assert consumer in state.nodes()
+    B = np.empty(1, dtype=np_datatype)
+    sdfg(B=B)
+    assert np.allclose(B, [4])
+
+
 if __name__ == "__main__":
     test_basic()
     test_same_name()
@@ -329,3 +541,10 @@ if __name__ == "__main__":
     test_none_connector()
     test_intermediate_transients()
     test_transient_in_different_state()
+    test_tasklets_without_debuginfo_fuse()
+    test_a_write_to_an_argument_is_not_folded()
+    test_a_scalar_a_branch_condition_reads_is_not_folded()
+    test_the_ordering_edges_of_both_tasklets_survive()
+    test_legacy_empty_inputs_become_token_pairs()
+    test_existing_token_pairs_survive_fusion()
+    test_additional_intermediate_producer_prevents_fusion()

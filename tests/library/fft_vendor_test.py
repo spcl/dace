@@ -26,6 +26,7 @@ from dace.libraries.fft.environments import fftw3
 from dace.libraries.fft.nodes import FFT, IFFT
 from dace.libraries.fft.nodes.fft import FFTTransform, GPUFFTLayout, cufft_call, fftw3_call, gpu_fft_layout
 from dace.transformation.auto import auto_optimize
+from dace.transformation.passes.canonicalize.finalize import canonicalize_set_fast_implementations
 
 N = dace.symbol("N")
 
@@ -47,7 +48,7 @@ def compile_with(program, implementation: str, gpu: bool = False) -> dace.SDFG:
     sdfg.name = f"{sdfg.name}_{implementation}"
     if gpu:
         sdfg.apply_gpu_transformations()
-    nodes = [n for n, _ in sdfg.all_nodes_recursive() if isinstance(n, (FFT, IFFT))]
+    nodes = [n for n, parent in sdfg.all_nodes_recursive() if isinstance(n, (FFT, IFFT))]
     assert nodes, "the program lost its FFT library nodes"
     for node in nodes:
         node.implementation = implementation
@@ -285,6 +286,15 @@ def test_a_half_spectrum_gpu_fft_embeds_each_side_s_own_extents():
     assert got == GPUFFTLayout([8, 6], [8, 6], 1, 48, [8, 4], 1, 32, 2)
 
 
+def test_a_gpu_fft_plans_a_stride_canonicalization_spelled_as_an_integer_power():
+    """Canonicalization respells the packed stride ``N**2`` as ``ipow(N, 2)``, which SymPy never relates to the
+    ``N * N`` the extents multiply out to: ls3df_scf's C-order ``(N, N, N)`` grid read as padded and fell back."""
+    grid = strided_array([N, N, N], [dace.symbolic.ipow(N, 2), N, 1])
+    got = gpu_fft_layout(FFTTransform(grid, grid, [0, 1, 2], inverse=False, half_spectrum=False))
+    assert (got.lengths, got.in_stride, got.out_stride, got.batch) == ([N, N, N], 1, 1, 1)
+    assert dace.symbolic.simplify(got.in_distance - N**3) == 0 and dace.symbolic.simplify(got.out_distance - N**3) == 0
+
+
 def run_strided_fftn(name: str, src_strides, out_strides):
     """``fftn`` over axes (0, 1, 2) of a (4, 5, 6, 3) operand, each side in its own layout, on the GPU."""
     shape = (4, 5, 6, 3)
@@ -441,7 +451,7 @@ def test_a_batch_of_two_dense_axes_goes_to_fftw3_as_one_dimension():
 
     sdfg = compile_with(transform_a_batch_of_two_dense_axes, "FFTW3")
     sdfg.expand_library_nodes()
-    code = "".join(n.code.as_string for n, _ in sdfg.all_nodes_recursive() if isinstance(n, dace.nodes.Tasklet))
+    code = "".join(n.code.as_string for n, parent in sdfg.all_nodes_recursive() if isinstance(n, dace.nodes.Tasklet))
     assert "fftw_iodim64 __howmany[1] = {{24, 8, 8}};" in code
     x = rng_complex((4, 6, 8))
     np.testing.assert_allclose(sdfg(x=x.copy()), np.fft.fft(x, axis=-1), rtol=1e-12, atol=1e-12)
@@ -478,6 +488,7 @@ def test_a_threaded_planner_is_detected_per_precision():
         os.environ["FFTW_ROOT"] = root
         try:
             assert fftw3.FFTW3.is_installed()
+            assert fftw3.FFTW3.cmake_includes() == [os.path.join(root, "include")]
             assert fftw3.threaded(double=True) and not fftw3.threaded(double=False)
         finally:
             if previous is None:
@@ -491,6 +502,37 @@ def test_a_threaded_fftw_plans_for_the_team(threaded):
     desc = dace.data.Array(dace.complex128, [64])
     code = fftw3_call(FFTTransform(desc, desc, [0], inverse=False, half_spectrum=False), threaded).code.as_string
     assert ("fftw_plan_with_nthreads(__threads)" in code) == threaded
+
+
+def test_a_cpf_unit_plans_threaded_whatever_the_install_carries(monkeypatch):
+    """A CPF unit is built elsewhere and its caller links ``libfftw3_omp``: this machine's install is not asked."""
+    from dace import cpf_lowering
+
+    monkeypatch.setattr(fftw3, "threaded", lambda double: False)
+    desc = dace.data.Array(dace.complex128, [64])
+    with cpf_lowering.dialect_scope(cpf_lowering.Dialect.STANDALONE):
+        code = fftw3_call(FFTTransform(desc, desc, [0], inverse=False, half_spectrum=False)).code.as_string
+    assert "fftw_plan_with_nthreads(__threads)" in code
+
+
+@pytest.mark.parametrize("batch, threads", [(1, 1), (64, 4), (4096, 128)])
+# Reproducer: vexx ran 2048-point transforms on all 128 threads, slower with every thread added
+def test_a_threaded_fftw_plans_one_thread_per_share_of_points(batch, threads):
+    desc = dace.data.Array(dace.complex128, [batch, 1024])
+    code = fftw3_call(FFTTransform(desc, desc, [1], inverse=False, half_spectrum=False), True).code.as_string
+    line = next(line for line in code.splitlines() if "const int __threads =" in line)
+    # The emitted count, outside a parallel region on a 128-thread team
+    program = (
+        "#include <stdio.h>\nstatic int omp_in_parallel(void) { return 0; }\n"
+        "static int omp_get_max_threads(void) { return 128; }\n"
+        f'int main(void) {{ {line} printf("%d", __threads); return 0; }}\n'
+    )
+    with tempfile.TemporaryDirectory() as tmp:
+        source, binary = os.path.join(tmp, "threads.c"), os.path.join(tmp, "threads")
+        with open(source, "w") as file:
+            file.write(program)
+        subprocess.run([os.environ.get("CC", "cc"), source, "-o", binary], check=True)
+        assert int(subprocess.run([binary], check=True, capture_output=True, text=True).stdout) == threads
 
 
 @pytest.mark.fftw
@@ -626,7 +668,7 @@ def expansion_tasklets(program, implementation: str) -> list[str]:
     """The tasklet labels of the nested SDFG each FFT / IFFT node of ``program`` expands to, in state order."""
     sdfg = compile_with(program, implementation)
     sdfg.expand_library_nodes(recursive=False)
-    nested = next(node.sdfg for node, _ in sdfg.all_nodes_recursive() if isinstance(node, dace.nodes.NestedSDFG))
+    nested = next(node.sdfg for node, parent in sdfg.all_nodes_recursive() if isinstance(node, dace.nodes.NestedSDFG))
     return [
         node.label
         for state in nested.bfs_nodes(nested.start_block)
@@ -667,7 +709,7 @@ def test_a_unit_factor_adds_no_normalization_pass():
     state.add_edge(state.add_read("x"), None, node, "_inp", dace.Memlet("x[0:64]"))
     state.add_edge(node, "_out", state.add_write("y"), None, dace.Memlet("y[0:64]"))
     sdfg.expand_library_nodes(recursive=False)
-    nested = next(n.sdfg for n, _ in sdfg.all_nodes_recursive() if isinstance(n, dace.nodes.NestedSDFG))
+    nested = next(n.sdfg for n, parent in sdfg.all_nodes_recursive() if isinstance(n, dace.nodes.NestedSDFG))
     labels = [n.label for st in nested.states() for n in st.nodes() if isinstance(n, dace.nodes.Tasklet)]
     assert labels == ["fftw3_fft"]
 
@@ -692,7 +734,7 @@ def test_hipfft_is_the_cufft_code_renamed():
     state.add_edge(state.add_read("x"), None, node, "_inp", dace.Memlet("x[0:64]"))
     state.add_edge(node, "_out", state.add_write("y"), None, dace.Memlet("y[0:64]"))
     sdfg.expand_library_nodes(recursive=False)
-    code = "\n".join(n.code.as_string for n, _ in sdfg.all_nodes_recursive() if isinstance(n, dace.nodes.Tasklet))
+    code = "\n".join(n.code.as_string for n, parent in sdfg.all_nodes_recursive() if isinstance(n, dace.nodes.Tasklet))
     assert "hipfftXtExec(" in code and "HIPFFT_BACKWARD" in code
     assert "cufft" not in code.lower()
 
@@ -703,21 +745,54 @@ def test_set_fast_implementations_lowers_fft_to_the_cpu_vendor():
     sdfg = fft_1d_round_trip.to_sdfg(simplify=True)
     auto_optimize.set_fast_implementations(sdfg, dtypes.DeviceType.CPU)
     expected = "MKL" if intel_mkl.IntelMKL.is_installed() else "FFTW3"
-    nodes = [n for n, _ in sdfg.all_nodes_recursive() if isinstance(n, (FFT, IFFT))]
+    nodes = [n for n, parent in sdfg.all_nodes_recursive() if isinstance(n, (FFT, IFFT))]
     assert [n.implementation for n in nodes] == [expected, expected]
     sdfg.expand_library_nodes()
-    code = "".join(t.code.as_string for t, _ in sdfg.all_nodes_recursive() if isinstance(t, dace.nodes.Tasklet))
+    code = "".join(t.code.as_string for t, parent in sdfg.all_nodes_recursive() if isinstance(t, dace.nodes.Tasklet))
     assert "fftw_execute_dft(" in code
+
+
+@pytest.mark.fftw
+def test_canonicalize_lowers_a_host_fft_to_fftw3():
+    """The canonicalize finalize picks the vendor transform over the O(N^2) ``pure`` DFT."""
+    sdfg = poisson_round_trip.to_sdfg(simplify=True)
+    canonicalize_set_fast_implementations(sdfg, dtypes.DeviceType.CPU)
+    picked = {n.implementation for n, parent in sdfg.all_nodes_recursive() if isinstance(n, (FFT, IFFT))}
+    assert picked == {"FFTW3"}, picked
+
+
+@pytest.mark.parametrize("backend, vendor", [("cuda", "cuFFT"), ("hip", "hipFFT")])
+def test_canonicalize_lowers_a_host_gpu_fft_to_the_backend_vendor(monkeypatch, backend, vendor):
+    """On the GPU the canonicalize finalize picks the backend's vendor transform through the shared dialect."""
+    monkeypatch.setattr("dace.codegen.common.get_gpu_backend", lambda: backend)
+    sdfg = poisson_round_trip.to_sdfg(simplify=True)
+    sdfg.apply_gpu_transformations()
+    canonicalize_set_fast_implementations(sdfg, dtypes.DeviceType.GPU)
+    picked = {n.implementation for n, parent in sdfg.all_nodes_recursive() if isinstance(n, (FFT, IFFT))}
+    assert picked == {vendor}, picked
+
+
+@pytest.mark.fftw
+# Reproducer: the FFTW3 wrapper's normalize map stayed Default, so after the CPU parallel axes were decided the
+# 1/N scale of QE vexx's batched inverse FFT ran on one thread (vexx_k CPF render, z6c)
+def test_fftw3_normalize_of_a_large_transform_takes_the_threads():
+    sdfg = compile_with(fft_1d_round_trip, "FFTW3")
+    sdfg.expand_library_nodes(recursive=True)
+    scales = [
+        node.map.schedule
+        for node, parent in sdfg.all_nodes_recursive()
+        if isinstance(node, dace.nodes.MapEntry) and "normalize" in node.map.label
+    ]
+    assert scales == [dtypes.ScheduleType.CPU_Multicore], scales
+    check_fft_1d_round_trip("FFTW3")
 
 
 def test_the_gpu_fast_library_list_names_the_vendor_fft():
     """cuFFT ships with CUDA and hipFFT with the ROCm packages that ship rocBLAS: each is listed on its backend."""
     lists = {}
     for backend in ("cuda", "hip"):
-        get_gpu_backend.cache_clear()
         with dace.config.set_temporary("compiler", "cuda", "backend", value=backend):
             lists[backend] = auto_optimize.find_fast_library(dtypes.DeviceType.GPU)
-    get_gpu_backend.cache_clear()
     assert "cuFFT" in lists["cuda"] and "hipFFT" not in lists["cuda"]
     assert "hipFFT" in lists["hip"] and "cuFFT" not in lists["hip"]
 
@@ -776,6 +851,7 @@ if __name__ == "__main__":
     test_gpu_fft_falls_back_to_pure_for_a_middle_axis()
     test_a_gpu_fft_plans_each_side_s_own_dense_block()
     test_a_half_spectrum_gpu_fft_embeds_each_side_s_own_extents()
+    test_a_gpu_fft_plans_a_stride_canonicalization_spelled_as_an_integer_power()
     test_gpu_batch_innermost_view_into_a_fortran_result_takes_one_plan()
     test_gpu_oppositely_ordered_sides_stage_the_source()
     test_gpu_fft_over_an_empty_batch_is_a_no_op()
@@ -804,11 +880,15 @@ if __name__ == "__main__":
     test_a_threaded_planner_is_detected_per_precision()
     test_a_threaded_fftw_plans_for_the_team(True)
     test_a_threaded_fftw_plans_for_the_team(False)
+    for batch, threads in ((1, 1), (64, 4), (4096, 128)):
+        test_a_threaded_fftw_plans_one_thread_per_share_of_points(batch, threads)
     test_a_program_plans_after_a_threaded_one_was_unloaded()
     test_a_loaded_program_keeps_planning_after_a_threaded_one_was_unloaded()
     test_fftw3_transforms_a_subset_of_its_input()
     test_hipfft_is_the_cufft_code_renamed()
     test_set_fast_implementations_lowers_fft_to_the_cpu_vendor()
+    test_canonicalize_lowers_a_host_fft_to_fftw3()
+    test_fftw3_normalize_of_a_large_transform_takes_the_threads()
     test_the_gpu_fast_library_list_names_the_vendor_fft()
     test_factor_of_a_computed_length_keeps_the_integer_division()
     test_vendor_expansion_types_a_scalar_factor_as_declared()

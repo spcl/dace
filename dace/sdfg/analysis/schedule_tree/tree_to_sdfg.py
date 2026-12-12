@@ -7,13 +7,13 @@ from enum import Enum, auto
 from types import TracebackType
 from typing import Final
 
-from dace import data, subsets, symbolic, utils
+from dace import data, dtypes, subsets, symbolic, utils
 from dace.memlet import Memlet
 from dace.sdfg import memlet_utils as mmu
 from dace.sdfg import nodes, propagation
 from dace.sdfg.analysis.schedule_tree import passes as stpasses
 from dace.sdfg.analysis.schedule_tree import treenodes as tn
-from dace.sdfg.sdfg import SDFG, ControlFlowRegion, InterstateEdge
+from dace.sdfg.sdfg import SDFG, ControlFlowRegion, InterstateEdge, scope_bound_names
 from dace.sdfg.state import (
     BreakBlock,
     ConditionalBlock,
@@ -385,6 +385,7 @@ class _StreeToSDFG(tn.ScheduleNodeVisitor):
             update_expr=node.loop.update_statement,
             unroll=node.loop.unroll,
             unroll_factor=node.loop.unroll_factor,
+            pipeline_depth=node.loop.pipeline_depth,
             inverted=node.loop.inverted,
             update_before_condition=node.loop.update_before_condition,
         )
@@ -965,7 +966,7 @@ class _StreeToSDFG(tn.ScheduleNodeVisitor):
                         dst_conn=in_connector_name,
                         memlet=edges[0].data,
                     )
-                    self._current_state.remove_node(access_node)  # edge is remove automatically
+                    self._current_state.remove_node(access_node)
                 else:
                     self._current_state.add_memlet_path(
                         access_node, map_exit, dst_conn=in_connector_name, memlet=memlet
@@ -1322,7 +1323,13 @@ class _StreeToSDFG(tn.ScheduleNodeVisitor):
         # Later barriers first, such that nodes after a later barrier are no longer sources for an earlier one
         for state, before, scope_entry in reversed(self._barriers):
             scope_dict = state.scope_dict()
-            in_scope = {n for n in state.nodes() if scope_dict[n] is scope_entry}
+            # Excludes tokens: each keeps exactly one write and one read
+            in_scope = {
+                n
+                for n in state.nodes()
+                if scope_dict[n] is scope_entry
+                and not (isinstance(n, nodes.AccessNode) and isinstance(n.desc(state), data.Token))
+            }
             in_scope |= {state.exit_node(n) for n in in_scope if isinstance(n, nodes.EntryNode)}
             preceding = in_scope & before
             following = in_scope - before
@@ -1340,7 +1347,10 @@ class _StreeToSDFG(tn.ScheduleNodeVisitor):
             for sink in sinks:
                 for source in sources:
                     if not state.edges_between(sink, source):
-                        state.add_nedge(sink, source, Memlet())
+                        if isinstance(sink, nodes.CodeNode) and isinstance(source, nodes.CodeNode):
+                            state.add_dependency(sink, source)
+                        else:
+                            state.add_nedge(sink, source, Memlet())
 
     def _flush_pending_assignments(self, label: str) -> None:
         """
@@ -1394,7 +1404,12 @@ def from_schedule_tree(
         result._arrays[key] = copy.deepcopy(container)
     result.constants_prop = copy.deepcopy(stree.constants)
     result.callback_mapping = copy.deepcopy(stree.callback_mapping)
-    result.symbols = copy.deepcopy(stree.symbols)
+    for name, dtype in stree.symbols.items():
+        if not isinstance(dtype, dtypes.typeclass):
+            raise TypeError(f'Symbol "{name}" of the schedule tree has no type')
+        result.add_symbol(name, dtype)
+    for relation in stree.facts.relations:
+        result.add_symbol_relation(relation)
     for code, tree_code in (
         (result.global_code, stree.global_code),
         (result.init_code, stree.init_code),
@@ -1412,6 +1427,11 @@ def from_schedule_tree(
     converter = _StreeToSDFG(boundary_behavior=state_boundary_behavior, max_nested_sdfg=max_nested_sdfgs)
     converter.visit(stree, sdfg=result)
     converter.connect_barriers()
+
+    # A tree declares its loop counters and map parameters among its symbols; in the SDFG the scope binds them.
+    for nested_sdfg in result.all_sdfgs_recursive():
+        for name in sorted(scope_bound_names(nested_sdfg) & nested_sdfg.symbols.keys()):
+            nested_sdfg.remove_symbol(name)
 
     # Memlet directions (src/dst subsets) are determined when edges are added. Scope pass-through edges are
     # connected later than the edges inside the scope, so re-initialize them before propagation.
@@ -1779,8 +1799,8 @@ def _insert_memory_dependency_state_boundaries(scope: tn.ScheduleTreeScope, view
     :param scope: The scope to insert state boundaries in.
     :param views: Views defined before this scope, mapping view names to memlets on the viewed containers.
     """
-    reads: mmu.MemletDict[list[tn.ScheduleTreeNode]] = mmu.MemletDict()
-    writes: mmu.MemletDict[list[tn.ScheduleTreeNode]] = mmu.MemletDict()
+    reads: mmu.MemletDict[list[tn.ScheduleTreeNode]] = mmu.MemletDict(facts=scope.tree_facts())
+    writes: mmu.MemletDict[list[tn.ScheduleTreeNode]] = mmu.MemletDict(facts=scope.tree_facts())
     parents: dict[int, set[int]] = defaultdict(set)
     boundaries_to_insert: list[int] = []
     views = dict(views) if views is not None else {}

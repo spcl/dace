@@ -43,7 +43,12 @@ def is_access_contiguous(memlet, data):
     (``other_subset``) is unsupported."""
     if memlet.other_subset is not None:
         raise ValueError("Other subset must be None, reshape in send not supported")
-    return memlet.subset.is_contiguous_subset(data)
+    return is_empty(memlet.subset) or memlet.subset.is_contiguous_subset(data)
+
+
+def is_empty(subset) -> bool:
+    """Whether ``subset`` provably has no element (a zero extent): an empty message is contiguous, count 0."""
+    return (subset.num_elements_exact() == 0) == True  # noqa: E712 (symbolic comparison)
 
 
 def is_column_major(desc) -> bool:
@@ -56,6 +61,14 @@ def create_vector_ddt(memlet, data):
 
     if is_access_contiguous(memlet, data):
         return None
+    if len(data.shape) == 1:
+        # A strided vector, such as a view of a column: one element per block
+        return dict(
+            blocklen="1",
+            oldtype=str(MPI_DDT(data.dtype)),
+            count=sym2cpp(memlet.subset.num_elements_exact()),
+            stride=sym2cpp(data.strides[0] * memlet.subset[0][2]),
+        )
     if len(data.shape) != 2:
         raise ValueError("Dimensionality of access not supported atm.")
     # Rows run along the dimension of unit stride: the last of a row-major array, the first of a column-major one

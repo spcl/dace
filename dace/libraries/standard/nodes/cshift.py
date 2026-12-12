@@ -9,6 +9,8 @@ import enum
 
 import dace
 from dace import SDFG, library, properties
+from dace.libraries.standard import block_reduce
+from dace.libraries.standard.block_reduce import in_kernel_block_or, spread_over_lanes
 from dace.sdfg import nodes
 from dace.sdfg import utils as sdutil
 from dace.transformation.transformation import ExpandTransformation
@@ -28,7 +30,7 @@ def connector_array(sdfg: SDFG, name: str, memlet: dace.Memlet, outer: SDFG) -> 
     shape is the subset's and its strides the container's, scaled by the subset's steps. Returns the shape."""
     desc = outer.arrays[memlet.data]
     shape = memlet.subset.size()
-    strides = [stride * step for stride, (_, _, step) in zip(desc.strides, memlet.subset)]
+    strides = [stride * dim_range[2] for stride, dim_range in zip(desc.strides, memlet.subset)]
     sdfg.add_array(name, shape, desc.dtype, desc.storage, strides=strides)
     return shape
 
@@ -63,6 +65,18 @@ class ExpandCShiftPure(ExpandTransformation):
         return sdfg
 
 
+@library.expansion
+class ExpandCShiftCUDABlock(ExpandTransformation):
+    """In-kernel lowering: the ``pure`` map spread over the block's lanes."""
+
+    runs_inside_kernel = True
+    environments: list[type] = []
+
+    @staticmethod
+    def expansion(node, parent_state, parent_sdfg, **kwargs):
+        return spread_over_lanes(ExpandCShiftPure.expansion(node, parent_state, parent_sdfg), node.label)
+
+
 @library.node
 class CShift(nodes.LibraryNode):
     """Rotates ``_x`` by ``shift`` positions along ``dim`` into ``_out``.
@@ -72,8 +86,12 @@ class CShift(nodes.LibraryNode):
     direction is named on the node instead of negated by each caller.
     """
 
-    implementations = {"pure": ExpandCShiftPure}
-    default_implementation = "pure"
+    implementations = {
+        "Auto": in_kernel_block_or(ExpandCShiftPure),
+        "pure": ExpandCShiftPure,
+        "CUDA (block)": ExpandCShiftCUDABlock,
+    }
+    default_implementation = "Auto"
 
     dim = properties.Property(dtype=int, default=1, desc="Fortran 1-based axis to rotate along.")
     shift = properties.SymbolicProperty(allow_none=True, default=None, desc="Positions to shift by, set by expansion.")
@@ -94,3 +112,6 @@ class CShift(nodes.LibraryNode):
             raise ValueError(f"{self.label}: dim={self.dim} is out of range for a rank-{x.dims()} input")
         if x.size() != out.size():
             raise ValueError(f"{self.label}: _x has the shape {x.size()} and _out {out.size()}")
+
+
+block_reduce.LANE_MAP_NODES.append(CShift)
