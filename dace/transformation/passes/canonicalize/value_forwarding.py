@@ -1737,8 +1737,11 @@ def forward_copy(
             return True
         if src_nodes:
             src_node = src_nodes[0]
+            # The source node that stores into the copied node holds this value: a scalar written again later in
+            # the state has other nodes, which hold other values
+            stores = [edge.src for edge in state.in_edges(copy_node) if not edge.data.is_empty()]
             for cand in src_nodes:
-                if read in list(state.out_edges(cand)):
+                if read in list(state.out_edges(cand)) or cand in stores:
                     src_node = cand
                     break
             if copy_node is not src_node:
@@ -1801,6 +1804,15 @@ def cleanup_copy_transient(owner: SDFG, transient_name: str) -> None:
         else:
             outgoing = [edge for edge in list(state.out_edges(transient)) if not edge.data.is_empty()]
             if outgoing:
+                continue
+            # A transient another node or the control flow reads still needs this fill: only the forwarded read is
+            # gone (CloudSC's local ``zfoeewmt``, read again in later states)
+            if transient_name in control_flow_reads(owner) or any(
+                node is not transient and any(not edge.data.is_empty() for edge in inner.out_edges(node))
+                for inner in owner.states()
+                for node in inner.data_nodes()
+                if node.data == transient_name
+            ):
                 continue
             # Moved from FoldScalarReadCopies' ``fold``: an empty edge out of the scalar orders a later
             # node after the read; a node it alone kept inside a scope stays inside it.
