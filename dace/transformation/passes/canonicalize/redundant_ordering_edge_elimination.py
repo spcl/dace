@@ -191,6 +191,14 @@ def drop_unguarded_nest_edges(state: SDFGState) -> int:
     return removed
 
 
+def only_tokens_left(state: SDFGState, node: nodes.Node, edge: MultiConnectorEdge[Memlet]) -> bool:
+    """Would ``node``, a code node, keep only token edges without ``edge``?"""
+    if not isinstance(node, nodes.CodeNode):
+        return False
+    tokens = state.adjacent_tokens(node)
+    return all(e is edge or e.src in tokens or e.dst in tokens for e in state.all_edges(node))
+
+
 def reduce_state(state: SDFGState) -> int:
     """Remove every redundant ordering edge of one state."""
     candidates = candidate_edges(state)
@@ -208,6 +216,9 @@ def reduce_state(state: SDFGState) -> int:
         # Scope membership follows the in-edges: a node that loses its last one becomes a source of the state and is
         # re-attributed to the global scope, which is how a node ends up floating outside the map it belongs to.
         if state.in_degree(dst) < 2 or state.degree(src) < 2:
+            continue
+        # A token does not anchor a code node in a scope (validation), so the edge must not be its last other edge
+        if any(only_tokens_left(state, node, edge) for node in (src, dst)):
             continue
         ignored = OrderedSet([id(edge)])
         for parallel in state.edges_between(src, dst):
