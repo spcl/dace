@@ -1620,6 +1620,37 @@ def test_an_ordering_tasklet_stays_between_the_writes_it_orders():
     _run_and_check(sdfg, py_ref, d=np.arange(5, dtype=np.float64) + 2.0, outp=np.zeros(5), N=5)
 
 
+def test_an_ordering_tasklet_writing_a_token_stays_in_the_loop():
+    """# Reproducer: tactics replay conv2d_gn_scale_maxpool_clamp. An ordering tasklet after the fill orders the store
+    through a token pair: its out-edge carries the token, not a value. Hoisted, it wrote the token in the preheader
+    while the store still read it in the body, one token across two states ("Token is reused"). It stays."""
+    sdfg = dace.SDFG("licm_ordering_tasklet_token_stays")
+    sdfg.add_array("d", [N], dace.float64)
+    sdfg.add_array("outp", [N], dace.float64)
+    loop = _build_loop(sdfg, "i", "N")
+    body = loop.add_state("body", is_start_block=True)
+    fill = body.add_tasklet("fill", {}, {"o"}, "o = 1.0")
+    filled = body.add_write("outp")
+    body.add_edge(fill, "o", filled, None, mm.Memlet("outp[i]"))
+    order = body.add_tasklet("outp_order", {}, {}, "")
+    body.add_nedge(filled, order, mm.Memlet())
+    store = body.add_tasklet("store", {"x"}, {"y"}, "y = x")
+    body.add_edge(body.add_read("d"), None, store, "x", mm.Memlet("d[i]"))
+    body.add_edge(store, "y", body.add_write("outp"), None, mm.Memlet("outp[i]"))
+    body.add_dependency(order, store)
+    sdfg.validate()
+
+    LoopInvariantCodeMotion().apply_pass(sdfg, {})
+    sdfg.validate()
+    assert "outp_order" in {t.label for t in _state_tasklets(body)}
+
+    def py_ref(d, outp, N):
+        for i in range(N):
+            outp[i] = d[i]
+
+    _run_and_check(sdfg, py_ref, d=np.arange(5, dtype=np.float64) + 2.0, outp=np.zeros(5), N=5)
+
+
 def test_a_constant_inside_a_map_in_a_loop_leaves_through_the_map():
     """``for k: map i: t = 2; outp[i] = a[i] * t + k``: the constant tasklet sits inside the map. Moved straight to the
     loop's preheader it would leave ``t`` inside the map without a producer; it leaves the map first instead."""
@@ -1799,5 +1830,6 @@ if __name__ == "__main__":
     test_the_cpu_specialization_keeps_a_nest_whose_outer_map_has_few_trips()
     test_an_ordering_edge_into_an_invariant_tasklet_does_not_pin_it()
     test_an_ordering_tasklet_stays_between_the_writes_it_orders()
+    test_an_ordering_tasklet_writing_a_token_stays_in_the_loop()
     test_a_constant_inside_a_map_in_a_loop_leaves_through_the_map()
     test_a_tasklet_reading_a_value_the_enclosing_map_writes_keeps_its_producer()
