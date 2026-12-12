@@ -2109,10 +2109,11 @@ class SDFGState(OrderedMultiDiConnectorGraph[nd.Node, mm.Memlet], ControlFlowBlo
             raise TypeError(f"Memlet is not of type Memlet (type: {str(type(memlet))})")
 
         # A library node with one fixed data connector per side (``Reduce``'s ``_in``/``_out``) is wired unnamed
-        # where it declares none (main); bind such a data edge to that connector.
-        if u_connector is None and not memlet.is_empty():
+        # where it declares none (main); bind such a data edge to that connector. An ordering token stays unnamed.
+        is_token = self.sdfg is not None and isinstance(self.sdfg.arrays.get(memlet.data), dt.NonMaterial)
+        if u_connector is None and not memlet.is_empty() and not is_token:
             u_connector = self.sole_fixed_connector(u, outgoing=True)
-        if v_connector is None and not memlet.is_empty():
+        if v_connector is None and not memlet.is_empty() and not is_token:
             v_connector = self.sole_fixed_connector(v, outgoing=False)
         if u_connector and isinstance(u, nd.AccessNode) and u_connector not in u.out_connectors:
             u.add_out_connector(u_connector, force=True)
