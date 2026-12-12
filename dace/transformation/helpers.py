@@ -940,6 +940,9 @@ def nest_state_subgraph(
         dict.fromkeys([*input_names.values(), *input_arrays]),
         dict.fromkeys([*output_names.values(), *output_arrays]),
         bound_inside=bound_inside,
+        # A scope symbol only the boundary memlets name (a map parameter subscripting the inputs) is declared at the
+        # type its scope defines it with: the state's table knows no map parameter and would default it to int
+        defined_symbols={**sdfg.symbols, **symbols_at_top},
     )
     move_scopes(sdfg, nsdfg)
 

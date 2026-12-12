@@ -202,6 +202,31 @@ def test_nesting_a_top_level_subgraph_consolidates_nothing(monkeypatch):
     sdfg.validate()
 
 
+# Reproducer: spcl/tactics test_feedback_builds_each_kernel_once_and_a_move_rebuilds_only_the_kernels_it_changed
+# rebuilt an untouched kernel: its body nested at canonicalization declared the map parameter int, the next cleanup
+# int64_t, and the kernel's hash changed
+def test_a_map_parameter_only_the_boundary_memlets_name_keeps_its_scope_type_when_nested():
+    sdfg = dace.SDFG("nest_body_iterator_type")
+    sdfg.add_symbol("M", dace.int64)
+    sdfg.add_array("x", ["M"], dace.float64)
+    sdfg.add_array("y", ["M"], dace.float64)
+    state = sdfg.add_state()
+    tasklet, entry, _ = state.add_mapped_tasklet(
+        "double",
+        dict(i="0:M"),
+        {"v": dace.Memlet("x[i]")},
+        "o = 2 * v",
+        {"o": dace.Memlet("y[i]")},
+        external_edges=True,
+    )
+    defined = entry.new_symbols(sdfg, state, dict(sdfg.symbols))["i"]
+
+    nested = nest_state_subgraph(sdfg, state, SubgraphView(state, [tasklet]))
+
+    assert defined == dace.int64 and nested.sdfg.symbols["i"] == defined
+    sdfg.validate()
+
+
 def test_nesting_a_map_body_whose_last_write_feeds_the_exit_adds_no_self_copy():
     """A map body whose own access node of ``A`` feeds the map exit: inside the nested SDFG that node
     already writes the ``A`` connector, so no ``A -> A`` copy into a second node may appear."""
