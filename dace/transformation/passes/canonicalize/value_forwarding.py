@@ -1277,10 +1277,14 @@ def reaching_writes(
                     continue
                 if source_written_between(node.data, state):
                     continue
+                # The read sees the element the store took from its source, not where the store put it
+                stored = write.data.get_src_subset(write, state)
+                if not isinstance(stored, subsets.Range):
+                    continue
                 for read in reads:
                     if nested_symbol_mapping_differs(state, read):
                         continue
-                    found[read] = Copy(src=write.src.data, subset=copy_module.deepcopy(write_subset))
+                    found[read] = Copy(src=write.src.data, subset=copy_module.deepcopy(stored))
         # Copy-backs: the copy into the original array reads the transient the map filled.
         # The rewrite writes the target in place, so the analysis records the copy as reading the target's
         # subset: the value lands there either way. Member EliminateCopyBack refuses what in_place refuses.
@@ -1513,6 +1517,9 @@ def forward_scalar_write(state: SDFGState, read: MultiConnectorEdge[Memlet], sou
         return False
     if not isinstance(produce.src, nodes.Tasklet):
         return False
+    # Another reader of the scalar (a copy a forward just pointed at it) would lose its value with the scalar
+    if any(edge is not read and not edge.data.is_empty() for edge in state.out_edges(scalar)):
+        return False
     written = scalar_write_subset(read)
     if written is None:
         return False
@@ -1679,6 +1686,16 @@ def forward_copy(
     if isinstance(read.src, nodes.AccessNode):
         copy_node = read.src
         if copy_node not in state.nodes():
+            return False
+        # A scalar whose one fill an earlier forward this round moved to another source: the match is stale, the
+        # next round matches the new fill
+        fills = [edge for edge in state.in_edges(copy_node) if not edge.data.is_empty()]
+        if (
+            isinstance(owner.arrays.get(copy_node.data), data.Scalar)
+            and len(fills) == 1
+            and isinstance(fills[0].src, nodes.AccessNode)
+            and fills[0].src.data != source.src
+        ):
             return False
         old_subset = copy_module.deepcopy(read.data.subset)
         read.data.data = source.src
