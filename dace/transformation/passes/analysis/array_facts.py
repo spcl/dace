@@ -1037,7 +1037,10 @@ def nonnegative_containers(
     and only grows. Holds for every store the program performs, so at every point. A nested SDFG's store is followed
     inside it; a library node other than a constant fill drops the target.
     """
-    containers = {name for name, desc in sdfg.arrays.items() if desc.transient} | set(outputs)
+    # A token orders and stores no value
+    containers = {
+        name for name, desc in sdfg.arrays.items() if desc.transient and not isinstance(desc, dt.NonMaterial)
+    } | set(outputs)
     stores: dict[str, list[tuple[SDFGState, Any]]] = {name: [] for name in containers}
     for state in sdfg.states():
         for dn in state.data_nodes():

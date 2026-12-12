@@ -690,6 +690,26 @@ def test_a_guard_bound_to_a_parsed_conjunction_substitutes():
         assert bound is not None and "b" not in {str(s) for s in bound.free_symbols}, bound
 
 
+# Reproducer: cloudsc_monolith_structure_test, TypeError '<' between str and None in nonnegative_containers (CI 12-12)
+def test_a_token_ordering_a_nested_sdfg_is_no_container_to_prove():
+    """A token out of a nested SDFG has no connector; taken as a store it put ``None`` among the names."""
+    inner = dace.SDFG("token_inner")
+    inner.add_array("o", [1], dace.float64)
+    body = inner.add_state()
+    body.add_edge(body.add_tasklet("t", {}, {"x"}, "x = 1.0"), "x", body.add_write("o"), None, dace.Memlet("o[0]"))
+    sdfg = dace.SDFG("token_outer")
+    sdfg.add_array("o", [1], dace.float64, transient=True)
+    sdfg.add_array("p", [1], dace.float64)
+    state = sdfg.add_state()
+    nested = state.add_nested_sdfg(inner, {}, {"o": None})
+    state.add_edge(nested, "o", state.add_write("o"), None, dace.Memlet("o[0]"))
+    after = state.add_tasklet("after", {}, {"y"}, "y = 2.0")
+    state.add_edge(after, "y", state.add_write("p"), None, dace.Memlet("p[0]"))
+    token = state.add_dependency(nested, after)
+    assert token.data in sdfg.arrays
+    assert array_facts.nonnegative_containers(sdfg) == {"o"}
+
+
 if __name__ == "__main__":
     import sys
 
