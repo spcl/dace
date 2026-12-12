@@ -52,7 +52,8 @@ def test_the_wrap_eliminates_and_keeps_the_order():
             state.add_nedge(exit_, u, dace.Memlet())
     assert sdfg.apply_transformations_repeated(TrivialMapElimination) == 1
     sdfg.validate()
-    assert any(e.dst is u for e in state.out_edges(t)) or state.edges_between(t, u), "t must stay ordered before u"
+    # An order between two code nodes of one scope is a token pair (or an empty edge): either form keeps it
+    assert u in state.ordering_neighbors(t)[1], "t must stay ordered before u"
 
 
 if __name__ == "__main__":
