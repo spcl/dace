@@ -685,7 +685,7 @@ def normalize_statements(
     # A scratch array two loops overwrite at each iteration's start is two arrays: each loop owns, so privatizes, its own
     s += [(label, SplitLocalTransients())]
     # An if/else-if chain storing one element is one statement for the split below (row 5 stores-only if-convert)
-    s += [(label, NormalizeGuards())]
+    s += [(label, NormalizeGuards(rows=(5,)))]
     # ``acc = 0; for l: acc += t; C[i] = acc`` accumulates into C[i]: the lifts see one spelling of a reduction
     s += [(label, ForwardToElement())]
     s += [
@@ -695,7 +695,7 @@ def normalize_statements(
         )
     ]
     # The round splits an if/else storing two elements per arm into one chain per element: each is a select now (row 5)
-    s += [(label, NormalizeGuards())]
+    s += [(label, NormalizeGuards(rows=(5,)))]
     # Out of the loops, then to the start: an if/else that only assigns symbols is one assignment, and every
     # straight-line assignment runs first (VT's block bounds, ``cfl_w_limit``), so no state stands between the maps
     s += [(label, HoistSymbolAssignments())]
@@ -923,7 +923,7 @@ def maximal_fusion(target: str, after: Callable[[], list[ppl.Pass]] | None = Non
             PhaseFixpoint("fusion", inner_round, FUSION_INNER_ROUNDS),
             MergeGuards(),
             # An if/else of two same-range maps becomes one selecting map, its guard trivial for the lift below (row 5)
-            NormalizeGuards(),
+            NormalizeGuards(rows=(5,)),
             # A conditional whose neighbours fusion only now made maps moves into its maps for the next round
             DistributeIfIntoMaps(),
             LiftTrivialIf(),

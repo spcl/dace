@@ -815,6 +815,12 @@ class NormalizeGuards(ppl.Pass):
 
     CATEGORY: str = "Canonicalization"
 
+    def __init__(self, rows: tuple[int, ...] = (1, 2, 3, 4, 5, 6)):
+        super().__init__()
+        # The rows this instance runs. Maximal fusion runs row 5 alone: row 4 would fold an ``if`` nested alone in a
+        # branch into a three-armed chain before row 5 merges it, innermost first, into one selecting map
+        self.rows = rows
+
     def modifies(self) -> ppl.Modifies:
         return (
             ppl.Modifies.CFG
@@ -886,7 +892,7 @@ class NormalizeGuards(ppl.Pass):
         return count_rewrites(EqualityGuardedAxisToIndex().apply_pass(sdfg, {}))
 
     def apply_pass(self, sdfg: SDFG, pipeline_results: dict[str, Any]) -> int | None:
-        """Run the six rows in order until a whole round changes nothing.
+        """Run the rows of :attr:`rows` in order until a whole round changes nothing.
 
         :param sdfg: The SDFG to normalize in place.
         :param pipeline_results: Results of prior passes in the pipeline (unused).
@@ -895,12 +901,19 @@ class NormalizeGuards(ppl.Pass):
         total = 0
         while True:
             progress = 0
-            progress += self.fold_constant_guards(sdfg)
-            progress += self.hoist_guards(sdfg)
-            progress += self.sink_guards_to_maps(sdfg)
-            progress += self.merge_guards(sdfg)
-            progress += self.if_convert(sdfg)
-            progress += self.bind_equality_guarded_axes(sdfg)
+            for row, apply_row in enumerate(
+                (
+                    self.fold_constant_guards,
+                    self.hoist_guards,
+                    self.sink_guards_to_maps,
+                    self.merge_guards,
+                    self.if_convert,
+                    self.bind_equality_guarded_axes,
+                ),
+                start=1,
+            ):
+                if row in self.rows:
+                    progress += apply_row(sdfg)
             total += progress
             if progress == 0:
                 break
