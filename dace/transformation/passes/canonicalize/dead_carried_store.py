@@ -585,6 +585,9 @@ class DeadCarriedStoreElimination(ppl.Pass):
                 acc = store_source(state, edge) if last is not None else None
                 if acc is None or not self.scan_ok(sdfg, node, last, loop_states, accesses[node.data]):
                     continue
+                # A store nobody reads is dead, not a scan: sinking it would pin the loop sequential for nothing
+                if parent is None and node.data not in edge_reads and not self.read_anywhere(accesses[node.data]):
+                    continue
                 if any(r in loop_regions or not same_subset(sub, last) for r, sub in edge_reads.get(node.data, ())):
                     continue
                 if parent is not None:
@@ -668,6 +671,11 @@ class DeadCarriedStoreElimination(ppl.Pass):
             propagate_memlets_nested_sdfg(parent_sdfg, parent_state, nested, symbols)
             propagate_memlets_scope(parent_sdfg, parent_state, parent_state.scope_leaves(), symbols=symbols)
         return len(stores)
+
+    @staticmethod
+    def read_anywhere(scan_accesses: list[tuple[SDFGState, nodes.AccessNode]]) -> bool:
+        """Whether any access node of the container has a non-empty out edge (a read)."""
+        return any(not out.data.is_empty() for state, node in scan_accesses for out in state.out_edges(node))
 
     @staticmethod
     def scan_ok(sdfg, store_node, last, loop_states, scan_accesses, data_name=None) -> bool:

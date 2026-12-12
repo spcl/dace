@@ -469,3 +469,37 @@ if __name__ == "__main__":
     test_row_dependent_last_column_does_not_expand_to_the_whole_scan()
     test_row_scans_read_at_another_column_are_refused()
     test_row_scans_read_in_the_loop_are_refused()
+
+
+def unread_store_of_a_forwarded_value() -> tuple[dace.SDFG, LoopRegion]:
+    """``for i: t = 2 * a[i]; dead[i] = t; out[i] = t + 1`` with ``dead`` a transient nothing reads: the store
+    ForwardValues leaves behind once it routes the array's in-loop read through the scalar."""
+    sdfg = dace.SDFG("unread_store_of_a_forwarded_value")
+    sdfg.add_array("a", [N], dace.float64)
+    sdfg.add_array("out", [N], dace.float64)
+    sdfg.add_array("dead", [N], dace.float64, transient=True)
+    sdfg.add_scalar("t", dace.float64, transient=True)
+    loop = LoopRegion("loop", "i < N", "i", "i = 0", "i = i + 1")
+    sdfg.add_node(loop, is_start_block=True)
+    state = loop.add_state("body", is_start_block=True)
+    scale = state.add_tasklet("scale", {"x"}, {"y"}, "y = 2.0 * x")
+    shift = state.add_tasklet("shift", {"x"}, {"y"}, "y = x + 1.0")
+    t = state.add_access("t")
+    state.add_edge(state.add_read("a"), None, scale, "x", dace.Memlet("a[i]"))
+    state.add_edge(scale, "y", t, None, dace.Memlet("t[0]"))
+    state.add_edge(t, None, state.add_write("dead"), None, dace.Memlet("t[0]", other_subset="i"))
+    state.add_edge(t, None, shift, "x", dace.Memlet("t[0]"))
+    state.add_edge(shift, "y", state.add_write("out"), None, dace.Memlet("out[i]"))
+    sdfg.validate()
+    return sdfg, loop
+
+
+def test_an_unread_store_is_no_scan_and_leaves_the_loop_parallel():
+    # Reproducer: CloudSC loop_jl_206 pinned sequential for zdqsicedt, a store nothing read after ForwardValues
+    sdfg, loop = unread_store_of_a_forwarded_value()
+    assert _apply(sdfg) == 0
+    assert not loop.pinned_sequential
+    a = np.arange(6, dtype=np.float64)
+    out = np.zeros(6)
+    sdfg(a=a, out=out, N=6)
+    assert np.allclose(out, 2.0 * a + 1.0)
