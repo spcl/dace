@@ -167,9 +167,11 @@ class ConditionFusion(xf.MultiStateTransformation):
             parent_cfg = parent_cfg.parent_graph
             if not isinstance(parent_cfg, ConditionalBlock):
                 return False
-            # Matching only, a guard nested in an ``if`` with other arms stays: folded, the arms become one chain,
-            # which no longer merges, innermost first, into one selecting map per ``if``/``else``
-            return not self.matching_only or len(parent_cfg.branches) == 1
+            # Matching only, only ``if a: if b:`` folds, to ``if a and b:``. A guard nested in an ``if`` with other
+            # arms stays: folded, the arms become one chain, which no longer merges, innermost first, into one
+            # selecting map per ``if``/``else``. So does a nested ``if``/``else``: its arms would carry ``a``, and
+            # an invariant inner guard (vexx's ``gamma_only``) under a loaded outer one could no longer be hoisted
+            return not self.matching_only or (len(parent_cfg.branches) == 1 and len(self.cblck1.branches) == 1)
 
         return False
 
