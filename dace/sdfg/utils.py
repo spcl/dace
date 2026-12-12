@@ -3432,14 +3432,19 @@ def scalar_like(desc: dt.Data | None) -> bool:
     return isinstance(desc, dt.Scalar) or (isinstance(desc, dt.Array) and tuple(desc.shape) == (1,))
 
 
+def is_token_node(state: SDFGState, node: Node) -> bool:
+    """Whether ``node`` is the access node of an ordering token (a non-material container)."""
+    return isinstance(node, nd.AccessNode) and isinstance(state.sdfg.arrays.get(node.data), dt.NonMaterial)
+
+
 def data_in_edges(state: SDFGState, node: Node) -> list[MultiConnectorEdge]:
-    """The in-edges of ``node`` that carry data (no empty ordering memlets)."""
-    return [e for e in state.in_edges(node) if not e.data.is_empty()]
+    """The in-edges of ``node`` that carry data: no empty ordering memlet, no edge from an ordering token."""
+    return [e for e in state.in_edges(node) if not e.data.is_empty() and not is_token_node(state, e.src)]
 
 
 def data_out_edges(state: SDFGState, node: Node) -> list[MultiConnectorEdge]:
-    """The out-edges of ``node`` that carry data (no empty ordering memlets)."""
-    return [e for e in state.out_edges(node) if not e.data.is_empty()]
+    """The out-edges of ``node`` that carry data: no empty ordering memlet, no edge into an ordering token."""
+    return [e for e in state.out_edges(node) if not e.data.is_empty() and not is_token_node(state, e.dst)]
 
 
 def enclosing_loops(
