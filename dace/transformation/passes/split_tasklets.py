@@ -778,7 +778,7 @@ def write_output(
 def chain_islands(state: dace.SDFGState, emitted: list[dace.nodes.Tasklet]) -> None:
     for first, second in zip(emitted, emitted[1:]):
         if second not in nx.weakly_connected_component(state.nx, first):
-            state.add_edge(first, None, second, None, dace.Memlet())
+            state.add_order(first, second)
 
 
 def emit_output_split(tasklet: dace.nodes.Tasklet, state: dace.SDFGState, plans: list[OutputPlan]) -> None:
