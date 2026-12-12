@@ -4589,6 +4589,15 @@ class DacePrinter(sympy.printing.str.StrPrinter):
     def _print_Not(self, expr):
         return "(%s (%s))" % ("!" if self.c_operators() else "not", self._print(expr.args[0]))
 
+    def _print_And(self, expr):
+        # StrPrinter's ``&`` re-parses as a bitwise and; the keyword is the logical one, as for ``AND`` calls
+        keyword = " && " if self.c_operators() else " and "
+        return "(%s)" % keyword.join("(%s)" % self._print(arg) for arg in expr.args)
+
+    def _print_Or(self, expr):
+        keyword = " || " if self.c_operators() else " or "
+        return "(%s)" % keyword.join("(%s)" % self._print(arg) for arg in expr.args)
+
     def c_operators(self) -> bool:
         """Whether logical operators must be spelled with C's symbols rather than C++/Python keywords."""
         return False
