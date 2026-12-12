@@ -21,7 +21,7 @@ from dace.sdfg.graph import NodeT
 from dace.sdfg.narrowing import config_int
 from dace.sdfg.nodes import AccessNode, MapExit, Node
 from dace.sdfg.scope import is_devicelevel_gpu
-from dace.sdfg.state import AbstractControlFlowRegion
+from dace.sdfg.state import AbstractControlFlowRegion, ConditionalBlock, LoopRegion
 from dace.sdfg.utils import dfs_topological_sort
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation import transformation
@@ -247,6 +247,25 @@ def classify_root_block(block) -> NodeKind:
     return NodeKind.NEUTRAL
 
 
+def leaves_gpu_work(block, sync_states=frozenset()) -> bool:
+    """Whether GPU work ``block`` queues may still run when it ends: a GPU state, or a control-flow region one of
+    whose ends a GPU state reaches without passing one of ``sync_states``. A ``MIXED`` state waits after itself, so
+    it leaves none."""
+    if block in sync_states:
+        return False
+    if isinstance(block, SDFGState):
+        return classify_state_top_level(block) == NodeKind.GPU
+    if isinstance(block, ConditionalBlock):
+        return any(leaves_gpu_work(body, sync_states) for _, body in block.branches)
+    if isinstance(block, AbstractControlFlowRegion):
+        return any(
+            leaves_gpu_work(sink, sync_states) or unsynced_gpu_predecessors(block, sink, sync_states)
+            for sink in block.nodes()
+            if block.out_degree(sink) == 0
+        )
+    return False
+
+
 def block_writes_gpu_accessed(block, gpu_accessed: OrderedSet) -> bool:
     """Whether ``block`` writes an array GPU work touches: the stream may still be reading or writing it."""
     write_set = block.read_and_write_sets()[1]
@@ -265,7 +284,7 @@ def queued_gpu_accessed(region, gpu_block) -> OrderedSet:
 
 
 def unsynced_gpu_predecessors(region, block, sync_states) -> list[Any]:
-    """GPU blocks that reach ``block`` in ``region`` without passing a sync state."""
+    """Blocks that reach ``block`` in ``region`` without passing a sync state and may leave GPU work running."""
     seen, pending, found = {block}, [block], []
     while pending:
         for edge in region.in_edges(pending.pop()):
@@ -274,7 +293,7 @@ def unsynced_gpu_predecessors(region, block, sync_states) -> list[Any]:
                 continue
             seen.add(src)
             pending.append(src)
-            if classify_root_block(src) == NodeKind.GPU:
+            if leaves_gpu_work(src, sync_states):
                 found.append(src)
     return found
 
@@ -364,15 +383,16 @@ def pooled_gpu_access_nodes(sdfg: SDFG) -> list[nodes.AccessNode]:
 class AutoGPUStreamScheduler(GPUStreamSchedulingStrategy):
     """Stream 0 everywhere, with sync states where the host waits for GPU work.
 
-    A ``MIXED`` root block (host and GPU work in one state, or a control-flow region holding both) waits inside
-    itself by the per-state rule (:func:`per_state_stream_scheduler`): each of its states ends with a wait on the GPU
-    work it issued, and a host read of a GPU-to-host copy waits right after the copy. Nothing GPU is pending when such
-    a block ends, so every other block keeps the rule of waiting only before a host read."""
+    A ``MIXED`` state (host and GPU work in one state, a nested SDFG mixing them included) waits by the per-state rule
+    (:func:`per_state_stream_scheduler`): it ends with a wait on the GPU work it issued, and a host read of a
+    GPU-to-host copy waits right after the copy. Every other block, a loop holding host and GPU states included, keeps
+    the rule of waiting only before a host read; a loop whose host work reads what its kernels wrote also waits at the
+    end of its body, for the next iteration."""
 
     def __init__(self, synchronize_on_exit: bool | None = None):
         # ``None`` reads ``compiler.cuda.synchronize_on_exit``
         self._synchronize_on_exit: bool | None = synchronize_on_exit
-        # The ``MIXED`` root blocks, synchronized inside by ``_inside_mixed``
+        # The ``MIXED`` states, synchronized by ``_inside_mixed``
         self._mixed_blocks: list[Any] = []
         self._inside_mixed = per_state_stream_scheduler()
         self._state_kinds: dict[SDFGState, NodeKind] = {}
@@ -396,10 +416,10 @@ class AutoGPUStreamScheduler(GPUStreamSchedulingStrategy):
 
         # Only root blocks are classified; nested SDFGs fold into their state, so syncs stay at the root.
         self._state_kinds = {block: classify_root_block(block) for block in sdfg.nodes()}
-        # A ``MIXED`` block (a node mixing host and GPU work, or a state SplitStateByGPUClass refused) waits inside:
-        # every node of its GPU components gets stream 0, which its waits name. First, so that the pinning below does
-        # not mark its components assigned before their nested SDFGs are
-        self._mixed_blocks = [block for block, kind in self._state_kinds.items() if kind == NodeKind.MIXED]
+        # A ``MIXED`` state (a node mixing host and GPU work, or a state SplitStateByGPUClass refused) waits after
+        # itself: every node of its GPU components gets stream 0, which its waits name. First, so that the pinning below
+        # does not mark its components assigned before their nested SDFGs are
+        self._mixed_blocks = [state for state in sdfg.states() if classify_state_top_level(state) == NodeKind.MIXED]
         assignments: dict[nodes.Node, int] = {}
         mixed_states = [s for block in self._mixed_blocks for s in block_states(block)]
         self._inside_mixed.assign_in_states(sdfg, mixed_states, assignments)
@@ -429,6 +449,7 @@ class AutoGPUStreamScheduler(GPUStreamSchedulingStrategy):
         for level in sdfg.all_sdfgs_recursive():
             if level is sdfg or (stream_array_name in level.arrays and level not in inside_mixed):
                 sync_states |= self.splice_host_reads(level, sdfg, stream_array_name)
+                sync_states |= self.end_iterations(level, sdfg, stream_array_name, sync_states)
         self.append_exit_syncs(sdfg, sync_states, stream_array_name)
 
     def splice_host_reads(self, level: SDFG, root: SDFG, stream_array_name: str) -> OrderedSet:
@@ -443,7 +464,7 @@ class AutoGPUStreamScheduler(GPUStreamSchedulingStrategy):
                 host_read = iedge_reads_gpu_array(edge.data, level, gpu_written) or meta_reads_gpu_written(
                     dst, level, gpu_written
                 )
-                if self.block_kind(src) != NodeKind.GPU:
+                if not leaves_gpu_work(src):
                     # GPU work queued before a host block is still in flight
                     if host_read and unsynced_gpu_predecessors(region, src, set()):
                         edges_to_splice.append((region, edge))
@@ -465,6 +486,41 @@ class AutoGPUStreamScheduler(GPUStreamSchedulingStrategy):
             splice_sync_state_on_edge(region, edge, level, stream_array_name) for region, edge in edges_to_splice
         )
 
+    def end_iterations(self, level: SDFG, root: SDFG, stream_array_name: str, sync_states: OrderedSet) -> OrderedSet:
+        """A sync state after each sink of a loop body of ``level`` that leaves GPU work running, where the next
+        iteration's host work reads or overwrites what the kernels touch: no edge of the body leads there."""
+        gpu_written = self._gpu_written if level is root else collect_gpu_written_arrays(level)
+        added: OrderedSet = OrderedSet()
+        for loop in level.all_control_flow_regions(recursive=True):
+            if not isinstance(loop, LoopRegion) or loop.sdfg is not level or not leaves_gpu_work(loop, sync_states):
+                continue
+            gpu_accessed: OrderedSet[str] = OrderedSet()
+            for state in loop.states():
+                if classify_state_top_level(state) == NodeKind.GPU:
+                    read_set, write_set = state.read_and_write_sets()
+                    gpu_accessed |= read_set
+                    gpu_accessed |= write_set
+            host_reads = meta_reads_gpu_written(loop, level, gpu_written) or any(
+                iedge_reads_gpu_array(edge.data, level, gpu_written)
+                for region in [loop, *loop.all_control_flow_regions(recursive=True)]
+                for edge in region.edges()
+            )
+            host_reads = host_reads or any(
+                classify_state_top_level(state) == NodeKind.CPU
+                and (block_reads_gpu_written(state, gpu_written) or block_writes_gpu_accessed(state, gpu_accessed))
+                for state in loop.states()
+            )
+            if not host_reads:
+                continue
+            for sink in [block for block in loop.nodes() if loop.out_degree(block) == 0]:
+                if sink in sync_states or sink in added:
+                    continue
+                if leaves_gpu_work(sink, sync_states | added) or unsynced_gpu_predecessors(
+                    loop, sink, sync_states | added
+                ):
+                    added.add(append_program_end_sync_state(loop, sink, stream_array_name))
+        return added
+
     def block_kind(self, block) -> NodeKind:
         """A root block's cached class, else the class of a block below the root, computed the same way."""
         kind = self._state_kinds.get(block)
@@ -476,7 +532,7 @@ class AutoGPUStreamScheduler(GPUStreamSchedulingStrategy):
         for block in list(sdfg.nodes()):
             if sdfg.out_degree(block) > 0:
                 continue
-            own = [block] if self._state_kinds.get(block) == NodeKind.GPU else []
+            own = [block] if leaves_gpu_work(block, sync_states) else []
             pending = own + unsynced_gpu_predecessors(sdfg, block, sync_states)
             if not pending:
                 continue
