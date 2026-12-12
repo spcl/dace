@@ -1039,12 +1039,13 @@ class InlineSDFG(transformation.SingleStateTransformation):
 
         # If source/sink node is not connected to a source/destination access
         # node, and the nested SDFG is in a scope, connect to scope with empty
-        # memlets
+        # memlets. A token anchors no node in a scope, so a code node with only tokens on a side counts as unconnected.
         if nsdfg_scope_entry is not None:
             for node in subgraph.nodes():
-                if state.in_degree(node) == 0:
+                tokens = state.adjacent_tokens(node)
+                if all(e.src in tokens for e in state.in_edges(node)):
                     state.add_edge(nsdfg_scope_entry, None, node, None, Memlet())
-                if state.out_degree(node) == 0:
+                if all(e.dst in tokens for e in state.out_edges(node)):
                     state.add_edge(node, None, nsdfg_scope_exit, None, Memlet())
 
         # Replace nested SDFG parents with new SDFG
