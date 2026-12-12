@@ -1517,11 +1517,13 @@ def forward_scalar_write(state: SDFGState, read: MultiConnectorEdge[Memlet], sou
         return False
     if not isinstance(produce.src, nodes.Tasklet):
         return False
-    # Another reader of the scalar (a copy a forward just pointed at it) would lose its value with the scalar
-    if any(edge is not read and not edge.data.is_empty() for edge in state.out_edges(scalar)):
-        return False
     written = scalar_write_subset(read)
     if written is None:
+        return False
+    # The scalar's other readers (a copy a forward just pointed at it) read the stored element instead. A second
+    # writer of that element could sit after those readers, and reading through it would close a cycle.
+    others = [edge for edge in state.out_edges(scalar) if edge is not read]
+    if any(not edge.data.is_empty() for edge in others) and state.in_degree(read.dst) > 1:
         return False
     state.add_edge(
         produce.src,
@@ -1530,6 +1532,22 @@ def forward_scalar_write(state: SDFGState, read: MultiConnectorEdge[Memlet], sou
         read.dst_conn,
         Memlet(data=read.dst.data, subset=copy_module.deepcopy(written)),
     )
+    for edge in others:
+        if edge.data.is_empty():
+            state.add_nedge(read.dst, edge.dst, Memlet())
+            continue
+        other_subset = edge.data.get_dst_subset(edge, state) if isinstance(edge.dst, nodes.AccessNode) else None
+        state.add_edge(
+            read.dst,
+            None,
+            edge.dst,
+            edge.dst_conn,
+            Memlet(
+                data=read.dst.data,
+                subset=copy_module.deepcopy(written),
+                other_subset=copy_module.deepcopy(other_subset),
+            ),
+        )
     if scalar in state.nodes():
         state.remove_node(scalar)
     return True
