@@ -1837,10 +1837,23 @@ def _extract_wcr_body(loop: LoopRegion, sdfg: SDFG):
             candidates.append((state, e, e.dst.data, copy.deepcopy(e.data.subset)))
     if len(candidates) != 1:
         return None
+    # A body reading nothing the loop varies folds one invariant per iteration: an induction variable (TSVC s317
+    # ``q[0] *= 0.99``) whose closed form ``InductionVariableSubstitution`` emits, not a reduction to parallelize
+    if not reads_loop_varying(candidates[0][0], loop_var_sym):
+        return None
     wcr_edge, accum_name, accum_subset = candidates[0][1], candidates[0][2], candidates[0][3]
     if slot_accessed_besides(loop, {wcr_edge}, accum_name, accum_subset, sdfg.arrays[accum_name]):
         return None
     return candidates[0]
+
+
+def reads_loop_varying(state: SDFGState, loop_var: symbolic.symbol) -> bool:
+    """Whether ``state`` reads a memlet subset or runs a tasklet that names ``loop_var``."""
+    name = str(loop_var)
+    for edge in state.edges():
+        if not edge.data.is_empty() and edge.data.subset is not None and subset_uses_symbol(edge.data.subset, loop_var):
+            return True
+    return any(isinstance(node, nodes.Tasklet) and name in node.free_symbols for node in state.nodes())
 
 
 def slot_accessed_besides(
