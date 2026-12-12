@@ -1548,7 +1548,7 @@ class BackwardPassGenerator:
                     parent_graph = parent_graph.graph
 
                 # Check if the node exists in the backward implementation repository
-                if find_backward_implementation(parent_graph.parent_graph, parent_graph, node) is not None:
+                if find_backward_implementation(parent_graph.sdfg, parent_graph, node) is not None:
                     continue
 
                 # Only check others if we didn't break out of the above loop

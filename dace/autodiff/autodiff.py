@@ -1,5 +1,6 @@
 # Copyright 2019-2025 ETH Zurich and the DaCe authors. All rights reserved.
 
+from dace import dtypes
 from dace.autodiff.backward_pass_generator import BackwardPassGenerator
 from dace.sdfg import SDFG, nodes
 from dace.sdfg.state import LoopRegion
@@ -56,7 +57,15 @@ def add_backward_pass(
     sdfg.validate()
 
     if simplify:
-        sdfg.simplify()
+        # Prevent promoting differentiable (non-integer) scalars to interstate-edge symbols before
+        # backward pass generation; autodiff does not differentiate through interstate symbol assignments.
+        non_int_scalars = {
+            name
+            for s in sdfg.all_sdfgs_recursive()
+            for name, desc in s.arrays.items()
+            if desc.total_size == 1 and desc.dtype not in dtypes.INTEGER_TYPES
+        }
+        sdfg.simplify(options={"ScalarToSymbolPromotion.ignore": non_int_scalars})
 
     # Inline conditional blocks but keep loops
     inline_control_flow_regions(sdfg, ignore_region_types=[LoopRegion])
