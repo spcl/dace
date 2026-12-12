@@ -26,14 +26,14 @@ die() { echo "release_extended.sh: $*" >&2; exit 1; }
 dry=0
 running=0
 skipci=0
-minor=0
+bump_minor=0
 outdir=""
 while (($#)); do
     case "$1" in
         --dry-run) dry=1 ;;
         --allow-running) running=1 ;;
         --skip-ci) skipci=1 ;;
-        --minor) minor=1 ;;
+        --minor) bump_minor=1 ;;
         --outdir) outdir="$2"; shift ;;
         *) echo "usage: $0 [--minor] [--allow-running] [--skip-ci] [--outdir DIR] [--dry-run]" >&2; exit 2 ;;
     esac
@@ -85,7 +85,7 @@ if [[ -z "${last}" ]]; then
     version="1.0.0"
 else
     IFS=. read -r major minor patch <<<"${last#extended-v}"
-    if ((minor)); then
+    if ((bump_minor)); then
         version="${major}.$((minor + 1)).0"
     else
         version="${major}.${minor}.$((patch + 1))"
