@@ -1051,11 +1051,12 @@ def nested_guard_append(a: dace.float64[N_GUARD], out: dace.int64[N_GUARD], cnt:
     cnt[0] = pos
 
 
-def test_a_cursor_bump_under_a_nested_guard_is_not_lifted():
-    """The mask only encodes the guard the bump sits in directly. amg_setup's strength graph bumped its cursor
-    under a second ``if``, so the lifted mask counted every off-diagonal entry and ``level_n`` came out wrong."""
+def test_a_cursor_bump_under_a_nested_guard_lifts_with_both_guards_in_its_mask():
+    """amg_setup's strength graph bumped its cursor under a second ``if``: a mask holding the inner guard alone
+    counted every off-diagonal entry and ``level_n`` came out wrong. Canonicalization joins the two guards into one,
+    so the lift fires and its mask holds both."""
     sdfg = build(nested_guard_append)
-    assert not lifted(sdfg)
+    assert lifted(sdfg)
 
     rng = np.random.default_rng(3)
     for n in (1, 4, 16, 64):

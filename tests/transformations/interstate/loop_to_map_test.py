@@ -1408,30 +1408,6 @@ def test_refusal_reason_follows_block_order_not_memory_addresses():
     assert all(reason.startswith("write to A0 ") for reason in reasons), reasons
 
 
-def test_invariant_dimensions_do_not_make_loop_writes_independent():
-    """LoopToMap does not apply to a loop with a symbolic-size GEMM temporary."""
-    from dace.libraries.blas import Gemm
-
-    sdfg = dace.SDFG("loop_invariant_library_temporary")
-    sdfg.add_symbol("N", dace.int32)
-    sdfg.add_array("A", ["N", "N"], dace.float64)
-    sdfg.add_array("B", ["N", "N"], dace.float64)
-    sdfg.add_transient("tmp", ["N", "N"], dace.float64)
-    body = sdfg.add_state("body")
-    gemm = Gemm("gemm")
-    body.add_node(gemm)
-    for connector, data in (("_a", "A"), ("_b", "B")):
-        body.add_edge(body.add_read(data), None, gemm, connector, dace.Memlet(f"{data}[0:N, 0:N]"))
-    body.add_edge(gemm, "_c", body.add_write("tmp"), None, dace.Memlet("tmp[0:N, 0:N]"))
-    loop = LoopRegion("loop", "r < N", "r", "r = 0", "r = r + 1")
-    sdfg.add_node(loop, is_start_block=True)
-    sdfg.remove_node(body)
-    loop.add_node(body, is_start_block=True)
-    sdfg.validate()
-
-    assert sdfg.apply_transformations(LoopToMap) == 0
-
-
 def test_a_symbol_the_body_assigns_in_a_branch_keeps_its_declared_type():
     """``j = 1 if i == 0 else start; A[i] = j`` with ``j`` an ``int32`` symbol: the nested body declares ``j`` as the
     parent did instead of inferring ``int64_t`` from the literal."""

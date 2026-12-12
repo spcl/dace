@@ -254,7 +254,8 @@ def test_nesting_a_map_keeps_the_ordering_edge_that_orders_an_earlier_read_befor
     sdfg.validate()
 
     nested = nest_state_subgraph(sdfg, state, state.scope_subgraph(me))
-    assert any(e.dst is nested for e in state.out_edges(read))
+    # Two code nodes of one scope: the order is a token pair, ``read -> token -> nested``
+    assert state.ordering_neighbors(nested)[0] == [read]
     sdfg.validate()
 
     A, B, C = np.full(4, 5.0), np.arange(4.0) + 10, np.zeros(1)
