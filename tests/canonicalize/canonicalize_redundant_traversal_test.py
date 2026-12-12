@@ -266,3 +266,54 @@ def test_s482_search_should_not_restream_the_body_arrays():
     sdfg = canonical_sdfg("ext_break_post_body")
     reads = full_length_reads(sdfg)
     assert len(reads) == len(set(reads)), reads
+
+
+def test_s422_shifted_write_gets_the_per_chunk_seam():
+    """``s422`` writes ``flat[4 + i]`` reading ``flat[8 + i]``: read-ahead 4 from the write index.
+
+    The matcher used to reject it because the live write sits at ``i + 4`` rather than ``[i]``;
+    taking the offset relative to the write shift chunks it like ``s421``.
+    """
+    buffers = anti_dependence_buffers(canonical_sdfg("s422_d_single"))
+    assert list(buffers) == ["flat_2d_array_antidep_seam"], buffers
+    assert buffers["flat_2d_array_antidep_seam"] < N // 1000, buffers
+
+
+def test_s423_wide_shifted_write_gets_the_per_chunk_seam():
+    """``s423`` writes ``flat[i + 1]`` reading ``flat[64 + i]``: shift 1, read-ahead ``D = 63``.
+
+    The seam row is 63 cells wide, still far below a whole-array pass at :data:`N`.
+    """
+    buffers = anti_dependence_buffers(canonical_sdfg("s423_d_single"))
+    assert list(buffers) == ["flat_2d_array_antidep_seam"], buffers
+    # (threads + 1) * 63 at the pinned 24 threads: a wide seam row, still two orders below N.
+    assert buffers["flat_2d_array_antidep_seam"] == 25 * 63, buffers
+    assert buffers["flat_2d_array_antidep_seam"] < N // 100, buffers
+
+
+def test_s112_read_behind_gets_the_per_chunk_seam():
+    """``s112`` runs each chunk backwards and buffers only its lower-boundary cells."""
+    buffers = anti_dependence_buffers(canonical_sdfg("s112_d_single"))
+    assert list(buffers) == ["a_antidep_seam"], buffers
+    assert buffers["a_antidep_seam"] < N // 1000, buffers
+
+
+def test_s116_stepped_nested_body_gets_the_per_chunk_seam():
+    """``s116`` steps by four, so only one boundary iteration per chunk needs the seam."""
+    buffers = anti_dependence_buffers(canonical_sdfg("s116_d_single"))
+    assert list(buffers) == ["a_antidep_seam"], buffers
+    assert buffers["a_antidep_seam"] < N // 1000, buffers
+
+
+def test_s211_distributed_writer_gets_the_per_chunk_seam():
+    """``s211`` chunks only its ``b`` writer; the distributed ``a`` reader remains a separate successor."""
+    buffers = anti_dependence_buffers(canonical_sdfg("s211_d_single"))
+    assert list(buffers) == ["b_antidep_seam"], buffers
+    assert buffers["b_antidep_seam"] < N // 1000, buffers
+
+
+def test_s243_nested_body_gets_the_per_chunk_seam():
+    """``s243`` redirects its nested body's snapshot connector along with the outer container."""
+    buffers = anti_dependence_buffers(canonical_sdfg("s243_d_single"))
+    assert list(buffers) == ["a_antidep_seam"], buffers
+    assert buffers["a_antidep_seam"] < N // 1000, buffers

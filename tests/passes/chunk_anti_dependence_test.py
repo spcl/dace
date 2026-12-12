@@ -14,7 +14,7 @@ import pytest
 import sympy
 
 import dace
-from dace import dtypes
+from dace import dtypes, subsets
 from dace.sdfg import nodes
 from dace.sdfg.state import ConditionalBlock, LoopRegion
 from dace.transformation.interstate.loop_to_map import LoopToMap
@@ -416,7 +416,7 @@ def test_a_symbolic_stride_is_chunked_under_unit_stride_and_snapshotted_otherwis
 
 # Reproducer: CPF: render and canonicalization fixes for v1.0.1 (6db8721f3d)
 def test_a_second_map_beside_the_snapshot_map_runs_once():
-    """The rewrite runs the snapshot map's state three times; ``c += d`` beside it must still run once."""
+    """The rewrite fissions its map out before cloning it; ``c += d`` beside it must still run once."""
     sdfg = _canonical(_shift)
     (state,) = [
         st
@@ -434,8 +434,9 @@ def test_a_second_map_beside_the_snapshot_map_runs_once():
         {"z": dace.Memlet("c[j]")},
         external_edges=True,
     )
-    ChunkAntiDependence().apply_pass(sdfg, {})
+    assert ChunkAntiDependence().apply_pass(sdfg, {}) == 1
     sdfg.validate()
+    assert not _snapshot_copies(sdfg)
 
     n = 40
     rng = np.random.default_rng(23)
@@ -447,22 +448,24 @@ def test_a_second_map_beside_the_snapshot_map_runs_once():
     assert np.array_equal(got_c, c + d)
 
 
-if __name__ == "__main__":
-    test_the_in_chunk_sweep_is_a_loop_and_not_a_map()
-    test_the_rendered_sweep_says_it_is_sequential_on_purpose()
-    test_chunk_rewrite_is_bit_exact()
-    test_chunk_rewrite_is_bit_exact_when_the_chunk_size_does_not_divide()
-    test_chunk_rewrite_copies_one_element_per_thread_plus_one()
-    test_seam_buffer_is_compact()
-    test_seam_reads_are_chunk_indexed()
-    test_the_chunk_count_follows_the_thread_count()
-    test_the_seam_holds_exactly_one_slot_per_thread_plus_one()
-    test_short_constant_extent_stays_bit_exact()
-    test_chunk_rewrite_never_matches_a_gpu_scheduled_map()
-    test_a_wider_read_ahead_offset_chunks_with_a_row_of_seam_cells(_shift_two, 2)
-    test_chunk_rewrite_is_idempotent()
-    test_a_symbolic_stride_is_chunked_under_unit_stride_and_snapshotted_otherwise()
-    test_a_second_map_beside_the_snapshot_map_runs_once()
+def test_crowded_state_with_an_extra_upstream_producer_is_not_mutated():
+    """Fission must not pull an additional producer into the three states the rewrite would clone."""
+    sdfg = _canonical(_shift)
+    (state,) = [
+        st
+        for st in sdfg.states()
+        for n in st.data_nodes()
+        if n.data.endswith("_antidep_snap") and any(isinstance(e.dst, nodes.MapEntry) for e in st.out_edges(n))
+    ]
+    sdfg.add_array("d", [N], dace.float64)
+    producer = state.add_tasklet("extra_producer", {"x"}, {"z"}, "z = x")
+    state.add_edge(state.add_read("d"), None, producer, "x", dace.Memlet("d[0:N]"))
+    (b_node,) = [n for n in state.data_nodes() if n.data == "b"]
+    state.add_edge(producer, "z", b_node, None, dace.Memlet("b[0:N]"))
+    before = sdfg.hash_sdfg()
+    assert ChunkAntiDependence().apply_pass(sdfg, {}) is None
+    assert sdfg.hash_sdfg() == before
+    assert _snapshot_copies(sdfg)
 
 
 @pytest.mark.parametrize("prog,offset", [(_shift, 1), (_shift_two, 2), (_shift_sym, 3)])
@@ -523,3 +526,295 @@ def test_chunk_stride_never_zero_and_tiny_n_safe():
         got = a.copy()
         sdfg(a=got, b=b, N=n)
         assert np.array_equal(got, want)
+
+
+@dace.program
+def _shifted_write(flat: dace.float64[N + 8], a: dace.float64[N]):
+    for i in range(N):
+        flat[i + 4] = flat[i + 8] + a[i]
+
+
+@dace.program
+def _wide_shifted_write(flat: dace.float64[N + 64], a: dace.float64[N]):
+    for i in range(N - 1):
+        flat[i + 1] = flat[i + 64] + a[i]
+
+
+# Reproducer: s422/s423 write at a shifted index (``flat[i + 4]``, ``flat[i + 1]``) while reading
+# further ahead (``flat[i + 8]``, ``flat[i + 64]``): the live accesses sit at the shift, so the
+# matcher must take the read-ahead relative to the write index (D = 4 and 63), not reject the
+# live write for sitting off ``[i]``.
+def test_a_shifted_write_index_chunks_relative_to_the_write():
+    """``flat[i + 4] = flat[i + 8] + a[i]`` (s422): seam row ``D = 4`` gathered from ``lo + 4 + 4``."""
+    sdfg = _canonical(_shifted_write)
+    assert _snapshot_copies(sdfg), "the canonical snapshot form is the precondition"
+    assert ChunkAntiDependence().apply_pass(sdfg, {}) == 1
+    sdfg.validate()
+    assert not _snapshot_copies(sdfg)
+    assert tuple(_seam_buffer(sdfg).shape)[1:] == (4,)
+
+    rng = np.random.default_rng(42)
+    for n in (5, 40, 1001):
+        flat = rng.standard_normal(n + 16)
+        a = rng.standard_normal(n + 16)
+        old = flat.copy()
+        want = flat.copy()
+        for i in range(n):
+            want[i + 4] = old[i + 8] + a[i]
+        got = flat.copy()
+        with contextlib.redirect_stdout(open(os.devnull, "w")):
+            sdfg(flat=got, a=a.copy(), N=n)
+        assert np.array_equal(got, want), n
+
+
+def test_a_wide_shifted_write_chunks_with_a_wide_seam_row():
+    """``flat[i + 1] = flat[i + 64] + a[i]`` (s423): write shift 1, read-ahead ``D = 63``."""
+    sdfg = _canonical(_wide_shifted_write)
+    assert _snapshot_copies(sdfg), "the canonical snapshot form is the precondition"
+    assert ChunkAntiDependence().apply_pass(sdfg, {}) == 1
+    sdfg.validate()
+    assert not _snapshot_copies(sdfg)
+    assert tuple(_seam_buffer(sdfg).shape)[1:] == (63,)
+
+    rng = np.random.default_rng(43)
+    for n in (5, 40, 1001):
+        flat = rng.standard_normal(n + 72)
+        a = rng.standard_normal(n + 72)
+        old = flat.copy()
+        want = flat.copy()
+        for i in range(n - 1):
+            want[i + 1] = old[i + 64] + a[i]
+        got = flat.copy()
+        with contextlib.redirect_stdout(open(os.devnull, "w")):
+            sdfg(flat=got, a=a.copy(), N=n)
+        assert np.array_equal(got, want), n
+
+
+@dace.program
+def _shift_back(a: dace.float64[N], b: dace.float64[N]):
+    for i in range(N - 2, -1, -1):
+        a[i + 1] = a[i] + b[i]
+
+
+def test_read_behind_runs_a_reverse_sweep_and_is_bit_exact():
+    """s112 reads behind its write: chunks run descending, and their first iterations read the seam last."""
+    from dace.transformation.passes.canonicalize.pipeline import canonicalize
+
+    sdfg = canonicalize(_shift_back.to_sdfg(simplify=True), target="cpu", validate=True, peel_limit=4)
+    assert ChunkAntiDependence().apply_pass(sdfg, {}) == 1
+    sdfg.validate()
+    assert not _snapshot_copies(sdfg)
+    assert not any(st.label.endswith("_prologue") for st in sdfg.states())
+    (sweep,) = [r for r in sdfg.all_control_flow_regions(recursive=True) if isinstance(r, LoopRegion)]
+    assert sweep.pinned_sequential
+    assert " >= " in f" {sweep.loop_condition.as_string} "
+    assert " - 1" in sweep.update_statement.as_string
+
+    rng = np.random.default_rng(51)
+    for n in (0, 1, 2, 3, 4, 7, 40, 1001):
+        a, b = rng.standard_normal(max(n, 2)), rng.standard_normal(max(n, 2))
+        want = a.copy()
+        for i in range(n - 2, -1, -1):
+            want[i + 1] = want[i] + b[i]
+        got = a.copy()
+        with contextlib.redirect_stdout(open(os.devnull, "w")):
+            sdfg(a=got, b=b.copy(), N=n)
+        assert np.array_equal(got, want), n
+
+
+@dace.program
+def _local_products(a: dace.float64[N], b: dace.float64[N], c: dace.float64[N]):
+    for i in range(N - 1):
+        a[i] = b[i] * b[i] + c[i] * c[i] + a[i + 1]
+
+
+def test_chunking_scope_local_products_does_not_orphan_their_data_facts():
+    """MapToForLoop moves cloned scalar descriptors into its body, so their old entry facts must move out with them."""
+    from dace.transformation.passes.canonicalize.pipeline import canonicalize
+
+    reference = canonicalize(_local_products.to_sdfg(simplify=True), target="cpu", validate=True, peel_limit=4)
+    sdfg = canonicalize(_local_products.to_sdfg(simplify=True), target="cpu", validate=True, peel_limit=4)
+    assert ChunkAntiDependence().apply_pass(sdfg, {}) == 1
+    sdfg.validate()
+    assert all(name in sdfg.arrays for name in sdfg.symbol_repo.data)
+
+    rng = np.random.default_rng(50)
+    for n in (0, 1, 2, 40, 1001):
+        a, b, c = (rng.standard_normal(max(n, 2)) for _ in range(3))
+        want, got = a.copy(), a.copy()
+        with contextlib.redirect_stdout(open(os.devnull, "w")):
+            reference(a=want, b=b, c=c, N=n)
+            sdfg(a=got, b=b, c=c, N=n)
+        assert np.array_equal(got, want), n
+
+
+@dace.program
+def _stepped_nested(a: dace.float64[N]):
+    for i in range(0, N - 4, 4):
+        a[i] = a[i + 1] * a[i]
+        a[i + 1] = a[i + 2] * a[i + 1]
+        a[i + 2] = a[i + 3] * a[i + 2]
+        a[i + 3] = a[i + 4] * a[i + 3]
+
+
+def test_stepped_nested_body_chunks_one_boundary_iteration():
+    """s116 steps by four: its stride and seam width are different, and its nested body follows the redirect."""
+    from dace.transformation.passes.canonicalize.pipeline import canonicalize
+
+    sdfg = canonicalize(_stepped_nested.to_sdfg(simplify=True), target="cpu", validate=True, peel_limit=4)
+    assert ChunkAntiDependence().apply_pass(sdfg, {}) == 1
+    sdfg.validate()
+    assert not _snapshot_copies(sdfg)
+    assert len(_seam_buffer(sdfg).shape) == 1
+
+    rng = np.random.default_rng(52)
+    for n in (0, 1, 4, 5, 8, 9, 40, 1001):
+        a = rng.standard_normal(max(n, 2))
+        want = a.copy()
+        for i in range(0, n - 4, 4):
+            want[i] = want[i + 1] * want[i]
+            want[i + 1] = want[i + 2] * want[i + 1]
+            want[i + 2] = want[i + 3] * want[i + 2]
+            want[i + 3] = want[i + 4] * want[i + 3]
+        got = a.copy()
+        with contextlib.redirect_stdout(open(os.devnull, "w")):
+            sdfg(a=got, N=n)
+        assert np.array_equal(got, want), n
+
+
+def test_off_residue_stepped_ranges_use_the_last_executed_iteration_for_the_trailing_seam():
+    """The tile and global upper bounds are only bounds: neither is necessarily an iteration of a stepped range."""
+    from dace.transformation.passes.canonicalize.pipeline import canonicalize
+
+    for n, hi in ((9, 3), (40, 35)):
+        sdfg = canonicalize(_stepped_nested.to_sdfg(simplify=True), target="cpu", validate=True, peel_limit=4)
+        match = ChunkAntiDependence()._match(next(iter(sdfg.states())), sdfg)
+        assert match is not None
+        match[2].map.range = subsets.Range([(0, hi, 4)])
+        assert ChunkAntiDependence().apply_pass(sdfg, {}) == 1
+        sdfg.validate()
+        assert not _snapshot_copies(sdfg)
+
+        a = np.random.default_rng(56 + n).standard_normal(n)
+        want = a.copy()
+        for i in range(0, hi + 1, 4):
+            want[i] = want[i + 1] * want[i]
+            want[i + 1] = want[i + 2] * want[i + 1]
+            want[i + 2] = want[i + 3] * want[i + 2]
+            want[i + 3] = want[i + 4] * want[i + 3]
+        got = a.copy()
+        with contextlib.redirect_stdout(open(os.devnull, "w")):
+            sdfg(a=got, N=n)
+        assert np.array_equal(got, want), (n, hi)
+
+
+@dace.program
+def _three_statement_nested(
+    a: dace.float64[N], b: dace.float64[N], c: dace.float64[N], d: dace.float64[N], e: dace.float64[N]
+):
+    for i in range(N - 1):
+        a[i] = b[i] + c[i] * d[i]
+        b[i] = a[i] + d[i] * e[i]
+        a[i] = b[i] + a[i + 1] * d[i]
+
+
+def test_three_statement_nested_body_redirects_its_snapshot_connector():
+    """s243 keeps its body nested, including shared input/output connectors, but loses the full snapshot."""
+    from dace.transformation.passes.canonicalize.pipeline import canonicalize
+
+    reference = canonicalize(_three_statement_nested.to_sdfg(simplify=True), target="cpu", validate=True, peel_limit=4)
+    sdfg = canonicalize(_three_statement_nested.to_sdfg(simplify=True), target="cpu", validate=True, peel_limit=4)
+    assert ChunkAntiDependence().apply_pass(sdfg, {}) == 1
+    sdfg.validate()
+    assert not _snapshot_copies(sdfg)
+
+    rng = np.random.default_rng(53)
+    for n in (0, 1, 2, 5, 40, 1001):
+        a, b, c, d, e = (rng.standard_normal(max(n, 2)) for _ in range(5))
+        want_a, want_b = a.copy(), b.copy()
+        got_a, got_b = a.copy(), b.copy()
+        with contextlib.redirect_stdout(open(os.devnull, "w")):
+            reference(a=want_a, b=want_b, c=c.copy(), d=d.copy(), e=e.copy(), N=n)
+            sdfg(a=got_a, b=got_b, c=c.copy(), d=d.copy(), e=e.copy(), N=n)
+        assert np.array_equal(got_a, want_a), n
+        assert np.array_equal(got_b, want_b), n
+
+
+@dace.program
+def _distributed_read_ahead(
+    a: dace.float64[N], b: dace.float64[N], c: dace.float64[N], d: dace.float64[N], e: dace.float64[N]
+):
+    for i in range(N - 2):
+        a[i + 1] = b[i] + c[i + 1] * d[i + 1]
+        b[i + 1] = b[i + 2] - e[i + 1] * d[i + 1]
+
+
+def test_distributed_writer_chunks_without_cloning_its_reader_map():
+    """s211's ``b`` writer chunks alone; the independent ``a`` map still runs once, after every ``b`` stage."""
+    from dace.transformation.passes.canonicalize.pipeline import canonicalize
+
+    reference = canonicalize(_distributed_read_ahead.to_sdfg(simplify=True), target="cpu", validate=True, peel_limit=4)
+    sdfg = canonicalize(_distributed_read_ahead.to_sdfg(simplify=True), target="cpu", validate=True, peel_limit=4)
+    assert ChunkAntiDependence().apply_pass(sdfg, {}) == 1
+    sdfg.validate()
+    assert "b_split_snap" not in sdfg.arrays
+    assert "b_antidep_seam" in sdfg.arrays
+    a_write_states = {
+        st
+        for st in sdfg.states()
+        for edge in st.edges()
+        if isinstance(edge.src, nodes.MapExit) and isinstance(edge.dst, nodes.AccessNode) and edge.dst.data == "a"
+    }
+    assert len(a_write_states) == 1
+
+    rng = np.random.default_rng(54)
+    for n in (0, 1, 2, 3, 4, 5, 7, 40, 65, 1001):
+        a, b, c, d, e = (rng.standard_normal(max(n, 4)) for _ in range(5))
+        want_a, want_b = a.copy(), b.copy()
+        got_a, got_b = a.copy(), b.copy()
+        with contextlib.redirect_stdout(open(os.devnull, "w")):
+            reference(a=want_a, b=want_b, c=c, d=d, e=e, N=n)
+            sdfg(a=got_a, b=got_b, c=c, d=d, e=e, N=n)
+        assert np.array_equal(got_a, want_a), n
+        assert np.array_equal(got_b, want_b), n
+
+
+@dace.program
+def _subset_sum(items: dace.int64[N], target: dace.int64[1], count: dace.int64[1]):
+    goal = target[0]
+    ways = np.zeros(goal + 1, dtype=np.int64)
+    prev = np.zeros(goal + 1, dtype=np.int64)
+    ways[0] = np.int64(1)
+    for d in range(N):
+        v = items[d]
+        if v <= goal:
+            prev[:] = ways
+            ways[v:] = ways[v:] + prev[:goal + 1 - v]
+    count[0] = ways[goal]
+
+
+def test_symbolic_read_behind_chunks_the_scicomp_subset_sum():
+    """The SciComp tag reads behind by the runtime item weight ``v`` and keeps exact integer subset counts."""
+    from dace.transformation.passes.canonicalize.finalize import finalize_for_target
+    from dace.transformation.passes.canonicalize.pipeline import canonicalize
+
+    reference = canonicalize(
+        _subset_sum.to_sdfg(simplify=True), target="cpu", validate=True, nonnegative_symbols=["N"]
+    )
+    sdfg = canonicalize(_subset_sum.to_sdfg(simplify=True), target="cpu", validate=True, nonnegative_symbols=["N"])
+    assert ChunkAntiDependence().apply_pass(sdfg, {}) == 1
+    finalize_for_target(sdfg, "cpu")
+    sdfg.validate()
+    assert "ways_antidep_seam" in sdfg.arrays
+    assert "prev_0" not in sdfg.arrays
+    assert not any(name.endswith("_split_snap") or "_antidep_snap" in name for name in sdfg.arrays)
+
+    rng = np.random.default_rng(55)
+    for n, goal in ((0, 1), (1, 1), (3, 2), (7, 5), (40, 12), (1001, 12)):
+        items = rng.integers(1, goal + 2, size=max(n, 1), dtype=np.int64)
+        want, got = np.zeros(1, dtype=np.int64), np.zeros(1, dtype=np.int64)
+        target = np.array([goal], dtype=np.int64)
+        with contextlib.redirect_stdout(open(os.devnull, "w")):
+            reference(items=items, target=target, count=want, N=n)
+            sdfg(items=items, target=target, count=got, N=n)
+        assert np.array_equal(got, want), (n, goal)

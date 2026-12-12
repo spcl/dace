@@ -41,9 +41,11 @@ the first ``D`` cells of the next one, so the seam holds a ROW of ``D`` cells pe
 gathered by one parallel map, and the chunk size is at least ``D`` so a full chunk's row
 never reaches past its neighbour. ``D`` may be a symbol: ``BreakAntiDependence`` snapshots a
 symbolic read-ahead only behind its ``D >= 0`` entry trap, and ``D = 0`` leaves every seam row
-empty. Restricted to a 1-D array under unit stride; a map stepping by one free symbol ``s`` (``s175``) is
-versioned ``if (s == 1)`` chunked ``else`` snapshot (:meth:`ChunkAntiDependence.unit_stride_version`). Pure data movement either way -- no arithmetic is reassociated, so the result is
-bit-identical.
+empty. A negative read displacement runs the in-chunk sweep backwards and buffers lower-boundary cells instead
+(``s112`` and the symbolic item weight in SciComp ``subset_sum``). A stepped map whose read displacement equals its
+step needs only one boundary iteration per chunk (``s116``). A map stepping by one free symbol ``s`` (``s175``) is
+versioned ``if (s == 1)`` chunked ``else`` snapshot (:meth:`ChunkAntiDependence.unit_stride_version`). Pure data
+movement either way -- no arithmetic is reassociated, so the result is bit-identical.
 """
 
 import copy
@@ -55,10 +57,12 @@ from dace import Memlet, data, dtypes, properties, subsets, symbolic
 from dace.optionals import required
 from dace.ordered import OrderedSet
 from dace.sdfg import SDFG, nodes
+from dace.sdfg import utils as sdutil
+from dace.sdfg.graph import SubgraphView
 from dace.sdfg.narrowing import as_basic, as_expr, as_map_entry
 from dace.sdfg.scope import is_devicelevel_gpu
 from dace.sdfg.state import ConditionalBlock, SDFGState
-from dace.transformation import pass_pipeline as ppl
+from dace.transformation import helpers, pass_pipeline as ppl
 from dace.transformation.dataflow.map_for_loop import MapToForLoop
 from dace.transformation.dataflow.tiling import MapTiling
 from dace.transformation.passes.loop_specialization import label_arms, version_block
@@ -82,6 +86,13 @@ CHUNK_SWEEP_HINT = (
     "sequential -- in order within a chunk: iteration {i} reads {arr}[{i} + {offset}] before iteration {i} + {offset} "
     "overwrites it (write after read); the chunks run in parallel, and the last {offset} iteration(s) of each chunk "
     "run after them, reading the next chunk's first cells from {seam}, copied before any chunk starts"
+)
+
+CHUNK_REVERSE_SWEEP_HINT = (
+    "sequential -- in reverse order within a chunk: iteration {i} reads {arr}[{i} - {offset}] before iteration "
+    "{i} - {offset} overwrites it (write after read); the chunks run in parallel, and the first {offset} "
+    "iteration(s) of each chunk run after them, reading the previous chunk's last cells from {seam}, copied before "
+    "any chunk starts"
 )
 
 
@@ -199,8 +210,8 @@ class ChunkAntiDependence(ppl.Pass):
             return self._copy_before(state, snap_node.data)
         return (state, in_edges[0]) if len(in_edges) == 1 else None
 
-    def _match(self, state: SDFGState, sdfg: SDFG) -> tuple | None:
-        """``(snap_node, arr, map_entry, lo, hi, offset, copy_state, copy_edge)`` for the canonical snapshot pattern."""
+    def _match(self, state: SDFGState, sdfg: SDFG, allow_crowded: bool = False) -> tuple | None:
+        """The canonical snapshot pattern, including its write shift, read displacement, and copy location."""
         for snap_node in state.data_nodes():
             desc = sdfg.arrays[snap_node.data]
             if not (desc.transient and isinstance(desc, data.Array) and len(desc.shape) == 1):
@@ -222,37 +233,88 @@ class ChunkAntiDependence(ppl.Pass):
             arr = src.data
             if len(sdfg.arrays[arr].shape) != 1:
                 continue
-            # The snapshot must be private to this state: a reader elsewhere would still
-            # need the whole window this rewrite is about to stop copying.
-            others = [
-                n
-                for n, _ in sdfg.all_nodes_recursive()
-                if isinstance(n, nodes.AccessNode) and n.data == snap_node.data and n not in (snap_node, copy_edge.dst)
-            ]
-            if others:
-                continue
             me = out_edges[0].dst
             if any(e.dst is not me for e in out_edges):
                 continue
             if not isinstance(me, nodes.MapEntry) or state.entry_node(me) is not None:
                 continue
+            nested = {
+                n: None
+                for n in state.scope_subgraph(me).nodes()
+                if isinstance(n, nodes.NestedSDFG) and snap_node.data in n.in_connectors
+            }
+            # A snapshot connector inside the matched map is redirected together with its outer
+            # container. Any other reader would still need the whole window this rewrite removes.
+            others = [
+                (n, parent)
+                for n, parent in sdfg.all_nodes_recursive()
+                if isinstance(n, nodes.AccessNode) and n.data == snap_node.data and n not in (snap_node, copy_edge.dst)
+            ]
+            if any(parent.sdfg.parent_nsdfg_node not in nested for _, parent in others):
+                continue
+            if any(len(n.sdfg.nodes()) != 1 for n in nested):
+                continue
             copy_map = ()
             if copy_state is state and isinstance(copy_edge.src, nodes.MapExit):
                 copy_map = (state.entry_node(copy_edge.src), copy_edge.src)
-            if not self.only_computation(state, me, snap_node, copy_map):
+            if not allow_crowded and not self.only_computation(state, me, snap_node, copy_map):
                 continue
             if me.map.schedule not in _CPU_SCHEDULES or is_devicelevel_gpu(sdfg, state, me):
                 continue
             if len(me.map.params) != 1 or len(me.map.range) != 1:
                 continue
             lo, hi, step = me.map.range[0]
-            if step != 1:
+            shift_offset = self._read_ahead(state, me, snap_node.data, arr)
+            if shift_offset is None:
                 continue
-            offset = self._read_ahead_offset(state, me, snap_node.data, arr)
-            if offset is None:
+            shift, read_ahead = shift_offset
+            if step != 1 and (not as_basic(step).is_Integer or read_ahead != int(step)):
                 continue
-            return snap_node, arr, me, lo, hi, offset, copy_state, copy_edge
+            # With one read per iteration (``s116`` steps and reads four), the coordinate
+            # distance and the seam width differ: one boundary iteration needs one old cell.
+            behind = not symbolic.provably_nonnegative(read_ahead, symbolic.contract_facts(read_ahead))
+            offset = 1 if step != 1 else (-read_ahead if behind else read_ahead)
+            return snap_node, arr, me, lo, hi, step, offset, read_ahead, shift, copy_state, copy_edge
         return None
+
+    def _isolate_crowded_map(self, state: SDFGState, sdfg: SDFG) -> tuple[SDFGState, tuple] | None:
+        """Split a matched map and its snapshot copy away from independent computation.
+
+        The rewrite clones its input state, so fission is safe only when every upstream computation belongs to the
+        matched map or its copy, and every cut crosses a non-view access node. In particular, an extra producer would
+        otherwise run three times. Independent downstream maps, such as ``s211``'s distributed ``a`` computation,
+        remain in the successor state and run only after all three seam stages.
+        """
+        match = self._match(state, sdfg, allow_crowded=True)
+        if match is None:
+            return None
+        me, copy_state, copy_edge = match[2], match[-2], match[-1]
+        scope = set(state.scope_subgraph(me).nodes())
+        allowed = set(scope)
+        if copy_state is state and isinstance(copy_edge.src, nodes.MapExit):
+            allowed.update(state.scope_subgraph(state.entry_node(copy_edge.src)).nodes())
+
+        upstream: OrderedSet[nodes.Node] = OrderedSet()
+        for node in scope:
+            sdutil.find_upstream_nodes(node_to_start=node, state=state, seen=upstream)
+        if any(not isinstance(n, nodes.AccessNode) and n not in allowed for n in upstream):
+            return None
+        for node in upstream:
+            for edge in state.out_edges(node):
+                if edge.dst in upstream or edge.data.is_empty():
+                    continue
+                if isinstance(node, nodes.AccessNode):
+                    if isinstance(node.desc(sdfg), data.View):
+                        return None
+                elif not isinstance(edge.dst, nodes.AccessNode) or isinstance(edge.dst.desc(sdfg), data.View):
+                    # Fission first pulls a map/tasklet's output access into the producer state. A direct code-to-code
+                    # edge, or a view, instead pulls the consumer computation itself into the states being cloned.
+                    return None
+
+        isolated = helpers.state_fission(SubgraphView(state, [me]), allow_isolated_nodes=False)
+        isolated_match = self._match(isolated, sdfg)
+        assert isolated_match is not None, "the crowded-state guards must preserve the matched snapshot pattern"
+        return isolated, isolated_match
 
     @staticmethod
     def only_computation(
@@ -269,15 +331,22 @@ class ChunkAntiDependence(ppl.Pass):
             for node in state.scope_children()[None]
         )
 
-    def _read_ahead_offset(self, state: SDFGState, me: nodes.MapEntry, snap: str, arr: str):
-        """The one ``D`` every snapshot read is ``[i + D]`` at, every live ``arr`` access being ``[i]``.
+    def _read_ahead(self, state: SDFGState, me: nodes.MapEntry, snap: str, arr: str):
+        """``(shift, D)``: every live ``arr`` point access is ``[i + shift]``, every snapshot read ``[i + shift + D]``.
 
         ``D`` is a constant ``>= 1`` or an iterator-free expression nonnegative under the canonical symbol
-        assumption. A live read at a nonzero offset would cross a chunk boundary without a seam behind it.
+        assumption. The shift is the constant the write index is displaced by (``s422`` writes
+        ``flat[i + 4]`` reading ``flat[i + 8]``; ``s423`` writes ``flat[i + 1]`` reading ``flat[i + 64]``):
+        the seam arithmetic runs on element indices, so it needs the displacement once, here. A live
+        access at any other offset in the matched map would cross a chunk boundary without a seam
+        behind it. Reads in other maps do not participate (``s211`` is fissioned before the rewrite).
+        A negative ``D`` is a read behind the write (``s112``): the chunk sweep runs backwards and
+        the seam holds pre-loop cells at each chunk's lower boundary.
         """
         param = me.map.params[0]
-        offsets: set = set()
-        for e in state.edges():
+        live_offsets: set = set()
+        snap_offsets: set = set()
+        for e in state.scope_subgraph(me).edges():
             if e.data is None or e.data.is_empty() or e.data.data not in (snap, arr):
                 continue
             sub = e.data.subset
@@ -292,24 +361,30 @@ class ChunkAntiDependence(ppl.Pass):
             off = _diff(beg, param)
             if param in {str(s) for s in as_basic(off).free_symbols}:
                 continue  # not an affine point access in the iterator: a scope range
-            if e.data.data == snap:
-                off = self._seam_offset(off)
-                if off is None:
-                    return None
-                offsets.add(off)
-            elif off != 0:
-                return None
-        return offsets.pop() if len(offsets) == 1 else None
+            (snap_offsets if e.data.data == snap else live_offsets).add(off)
+        if len(live_offsets) > 1:
+            return None
+        shift = live_offsets.pop() if live_offsets else 0
+        deltas = {_diff(off, shift) for off in snap_offsets}
+        if len(deltas) != 1:
+            return None
+        offset = self._seam_offset(deltas.pop())
+        if offset is None:
+            return None
+        return shift, offset
 
     @staticmethod
     def _seam_offset(off):
-        """``off`` as an ``int >= 1``, or as an expression nonnegative under the canonical symbol assumption, else None."""
+        """A nonzero integer offset, or an expression with a provable sign, else None."""
         if as_basic(off).is_Integer:
-            return int(off) if int(off) >= 1 else None
-        return off if symbolic.provably_nonnegative(off, symbolic.contract_facts(off)) else None
+            return int(off) if int(off) != 0 else None
+        facts = symbolic.contract_facts(off)
+        if symbolic.provably_nonnegative(off, facts) or symbolic.provably_nonnegative(-as_expr(off), facts):
+            return off
+        return None
 
-    def _chunk_stride(self, extent, offset):
-        """The per-chunk iteration count, so the chunk COUNT lands on the thread count.
+    def _chunk_stride(self, extent, offset, step=1):
+        """The chunk's coordinate span, so the chunk COUNT lands on the thread count.
 
         The seam holds one slot per chunk, so whichever of (size, count) is fixed decides how much
         this pass copies. Fixing the SIZE makes the seam grow with the array -- at 4096 an XL
@@ -325,18 +400,60 @@ class ChunkAntiDependence(ppl.Pass):
         ``D`` cells of the next chunk and nothing beyond, which is the row the seam keeps for it.
         """
         threads = symbolic.pystr_to_symbolic(symbolic.NUM_THREADS_SYMBOL)
-        per_thread = symbolic.int_ceil(symbolic.pystr_to_symbolic(str(extent)), threads)
-        # Always clamp by ``offset`` (>= 1) so empty/1-iteration loops (extent == 0) never yield stride 0.
+        divisor = threads if step == 1 else threads * step
+        per_thread = symbolic.int_ceil(symbolic.pystr_to_symbolic(str(extent)), divisor)
+        if step != 1:
+            per_thread *= step
+        # Always clamp by the read-ahead so empty/one-iteration loops never yield stride 0.
         return symbolic.pystr_to_symbolic(f"Max({symbolic.symstr(per_thread)}, {symbolic.symstr(offset)})")
 
+    @staticmethod
+    def _nested_to_array(state: SDFGState, snap: str, arr: str) -> None:
+        for nested in state.nodes():
+            if isinstance(nested, nodes.NestedSDFG) and snap in nested.in_connectors:
+                desc = copy.deepcopy(state.sdfg.arrays[arr])
+                desc.transient = False
+                nested.sdfg.arrays[snap] = desc
+
+    def _nested_to_seam(self, state: SDFGState, snap: str, seam: str, slot, base, union, outer_entry, chunk_info) -> None:
+        for nested in state.nodes():
+            if not isinstance(nested, nodes.NestedSDFG) or snap not in nested.in_connectors:
+                continue
+            desc = copy.deepcopy(state.sdfg.arrays[seam])
+            desc.transient = False
+            nested.sdfg.arrays[snap] = desc
+            for sym in desc.free_symbols:
+                if str(sym) not in nested.sdfg.symbols:
+                    nested.sdfg.add_symbol(str(sym), sym.dtype)
+                if str(sym) not in nested.symbol_mapping:
+                    nested.symbol_mapping[str(sym)] = sym
+            inner_slot, inner_base = slot, base
+            if outer_entry is not None:
+                lo, hi, read_ahead, shift, step, chunk, iteration = chunk_info
+                behind = not symbolic.provably_nonnegative(read_ahead, symbolic.contract_facts(read_ahead))
+                first = lo if behind else lo + read_ahead
+                chunk_id = symbolic.int_floor(symbolic.pystr_to_symbolic(iteration) - first, chunk)
+                if behind:
+                    inner_slot = chunk_id
+                    inner_base = first + chunk_id * chunk + shift + read_ahead
+                else:
+                    chunk_end = _min(first + (chunk_id + 1) * chunk - step, hi)
+                    inner_slot = symbolic.simplify(chunk_id + 1)
+                    inner_base = chunk_end + shift + step
+            inner_union = subsets.Range([(inner_slot, inner_slot, 1)] + list(union.ranges[1:]))
+            for inner in nested.sdfg.states():
+                self._redirect_to_seam(inner, snap, snap, inner_slot, inner_base, inner_union, None)
+
     def _redirect_to_seam(
-        self, state: SDFGState, snap: str, seam: str, slot, base, union: subsets.Range, outer_entry
+        self, state: SDFGState, snap: str, seam: str, slot, base, union: subsets.Range, outer_entry, chunk_info=None
     ) -> None:
         """Repoint every ``snap`` read in ``state`` at seam row ``slot``, columns ``(read indices) - base``.
 
         The edges entering a map scope sit outside it, so they cannot name the parameters ``slot`` and the read
-        index are built from, and carry ``union`` instead; the edges inside name one cell.
+        index are built from, and carry ``union`` instead; the edges inside name one cell. Nested connectors keep
+        their local array name but take the seam descriptor and the same redirected indices.
         """
+        self._nested_to_seam(state, snap, seam, slot, base, union, outer_entry, chunk_info)
         for n in state.data_nodes():
             if n.data == snap:
                 n.data = seam
@@ -376,7 +493,14 @@ class ChunkAntiDependence(ppl.Pass):
         return outer
 
     def sequentialize(
-        self, state: SDFGState, sdfg: SDFG, me: nodes.MapEntry, arr: str, offset: int | sympy.Expr, seam: str
+        self,
+        state: SDFGState,
+        sdfg: SDFG,
+        me: nodes.MapEntry,
+        arr: str,
+        offset: int | sympy.Expr,
+        seam: str,
+        reverse: bool = False,
     ) -> None:
         """Turn the in-chunk sweep into a ``LoopRegion``, leaving only the chunks a map.
 
@@ -398,12 +522,18 @@ class ChunkAntiDependence(ppl.Pass):
         to_loop.inline_after = False
         to_loop.map_entry = me
         counter = me.map.params[0]
+        lower, upper, step = me.map.range[0]
         to_loop.apply(state, sdfg)
         # The order is this pass's decision, not an open question: the rendering must not invite parallelizing it
         sweep = to_loop.loop_region
+        if reverse:
+            sweep.loop_condition = properties.CodeBlock(f"{counter} >= {symbolic.symstr(lower)}")
+            sweep.init_statement = properties.CodeBlock(f"{counter} = {symbolic.symstr(upper)}")
+            sweep.update_statement = properties.CodeBlock(f"{counter} = {counter} - {symbolic.symstr(step)}")
         sweep.pinned_sequential = True
         sweep.pinned_by = "the ChunkAntiDependence pass, which runs each chunk's iterations in order"
-        sweep.specialization_hint = CHUNK_SWEEP_HINT.format(i=counter, arr=arr, offset=offset, seam=seam)
+        hint = CHUNK_REVERSE_SWEEP_HINT if reverse else CHUNK_SWEEP_HINT
+        sweep.specialization_hint = hint.format(i=counter, arr=arr, offset=offset, seam=seam)
 
     @staticmethod
     def _drop_copy(copy_state: SDFGState, copy_edge, snap_node: nodes.AccessNode) -> None:
@@ -423,55 +553,143 @@ class ChunkAntiDependence(ppl.Pass):
             copy_state.remove_node(written)
 
     @staticmethod
-    def _copy_trailing_row(seam: SDFGState, arr: str, buf: str, lo, hi, offset, last_row) -> None:
-        """Copy the ``offset`` cells after ``hi``, the read no chunk boundary lands on, into seam row ``last_row``. Cell
-        ``hi + 1 + m`` is read by iteration ``hi + 1 + m - offset``, so only the cells of iterations at or past ``lo``
-        are copied: a range shorter than ``offset`` (none at all when ``hi < lo``) reads fewer, and the rest may lie
-        outside the array. A map spells the possibly empty range unless the cells provably lie in the array."""
-        first_cell, last_cell = as_expr(hi) + 1, as_expr(hi) + offset
+    def _copy_trailing_row(
+        seam: SDFGState, arr: str, buf: str, lo, hi, offset, read_ahead, shift, step, last_row
+    ) -> None:
+        """Copy the ``offset`` cells from ``hi + shift + step`` into seam row ``last_row``. Short and empty loops
+        need only the trailing cells their iterations actually read, so a map spells that possibly empty range
+        unless the cells provably lie in the array."""
+        # As with each tail tile, the global inclusive bound need not have the sweep's residue. The final row belongs
+        # to the last actual iteration, not to a non-executed upper bound (an off-residue s116-shaped range).
+        last_iteration = as_expr(lo) + step * symbolic.int_floor(as_expr(hi) - lo, step)
+        first_cell = last_iteration + shift + step
+        last_cell = first_cell + offset - 1
         facts = seam.sdfg.facts()
         runs = symbolic.provably_le(as_expr(lo), as_expr(hi), symbolic.contract_facts(as_expr(lo), as_expr(hi)))
         in_bounds = symbolic.provably_le(0, first_cell, facts) and symbolic.provably_le(
             last_cell, as_expr(seam.sdfg.arrays[arr].shape[0]) - 1, facts
         )
         if isinstance(offset, int) and (runs or in_bounds):
-            # Cells ``hi + 1 .. hi + offset`` are the reads of the last ``offset`` iterations, in bounds whenever the
-            # loop provably runs at least once or the facts place them in the array (a positive extent): one copy,
-            # no map. Cells an empty or short loop does not read land in seam slots nothing reads.
+            # Cells an empty or short loop does not read land in seam slots nothing reads.
             row = [(last_row, last_row, 1)] + ([(0, offset - 1, 1)] if offset != 1 else [])
             trailing = Memlet(
-                data=arr, subset=subsets.Range([(hi + 1, hi + offset, 1)]), other_subset=subsets.Range(row)
+                data=arr, subset=subsets.Range([(first_cell, last_cell, 1)]), other_subset=subsets.Range(row)
             )
             seam.add_nedge(seam.add_read(arr), seam.add_write(buf), trailing)
             return
-        first = symbolic.symstr(sympy.Max(0, as_expr(lo) + offset - as_expr(hi) - 1))
+        first = symbolic.symstr(sympy.Max(0, as_expr(lo) + read_ahead - as_expr(hi) - step))
         out = f"{buf}[{symbolic.symstr(last_row)}]" if offset == 1 else f"{buf}[{symbolic.symstr(last_row)}, _seam_m]"
         seam.add_mapped_tasklet(
             f"{arr}_antidep_trailing",
             {"_seam_m": f"{first}:{symbolic.symstr(offset)}"},
-            {"_in": Memlet(f"{arr}[{symbolic.symstr(hi + 1)} + _seam_m]")},
+            {"_in": Memlet(f"{arr}[{symbolic.symstr(first_cell)} + _seam_m]")},
             "_out = _in",
             {"_out": Memlet(out)},
             external_edges=True,
         )
 
-    def _rewrite(self, state: SDFGState, sdfg: SDFG, match: tuple) -> None:
-        snap_node, arr, me, lo, hi, offset, copy_state, copy_edge = match
+    def _rewrite_read_behind(self, state: SDFGState, sdfg: SDFG, match: tuple) -> None:
+        snap_node, arr, me, lo, hi, step, offset, read_ahead, shift, copy_state, copy_edge = match
         snap = snap_node.data
         parent = state.parent_graph
-        chunk = self._chunk_stride(_diff(hi, lo + offset - 1), offset)
+        extent = _diff(hi, lo - step)
+        chunk = self._chunk_stride(extent, offset)
+        gather = subsets.Range([(lo + shift + read_ahead, hi + shift + read_ahead, chunk)])
+        nchunks = (
+            gather.num_elements()
+            if offset == 1
+            else sympy.Max(0, symbolic.int_ceil(as_expr(extent), chunk))
+        )
+        self._drop_copy(copy_state, copy_edge, snap_node)
+        seam = parent.add_state_before(state, label=f"{arr}_antidep_seams")
+        head = parent.add_state_after(state, label=f"{arr}_antidep_seam_iters")
+        head_entry = clone_contents(state, head, sdfg)[me]
+
+        threads = symbolic.pystr_to_symbolic(symbolic.NUM_THREADS_SYMBOL)
+        buf, _ = sdfg.add_transient(
+            f"{arr}_antidep_seam",
+            [as_expr(threads) + 1] + ([offset] if offset != 1 else []),
+            sdfg.arrays[snap].dtype,
+            storage=sdfg.arrays[snap].storage,
+            lifetime=dtypes.AllocationLifetime.State,
+            find_new_name=True,
+        )
+        gather_start = lo + shift + read_ahead
+        if offset == 1:
+            seam.add_nedge(
+                seam.add_read(arr),
+                seam.add_write(buf),
+                Memlet(data=arr, subset=gather, other_subset=subsets.Range([(0, nchunks - 1, 1)])),
+            )
+        else:
+            seam.add_mapped_tasklet(
+                f"{arr}_antidep_gather",
+                {"_seam_j": f"0:{symbolic.symstr(nchunks)}", "_seam_m": f"0:{symbolic.symstr(offset)}"},
+                {
+                    "_in": Memlet(
+                        f"{arr}[{symbolic.symstr(gather_start)} + _seam_j * ({symbolic.symstr(chunk)}) + _seam_m]"
+                    )
+                },
+                "_out = _in",
+                {"_out": Memlet(f"{buf}[_seam_j, _seam_m]")},
+                external_edges=True,
+            )
+
+        me.map.range = subsets.Range([(lo, hi, step)])
+        self._tile(state, sdfg, me, chunk)
+        inner_lo, inner_hi, _ = me.map.range[0]
+        me.map.range = subsets.Range([(_exact(inner_lo) - read_ahead, _exact(inner_hi), step)])
+        for n in state.data_nodes():
+            if n.data == snap:
+                n.data = arr
+        for e in state.edges():
+            if e.data is not None and e.data.data == snap:
+                e.data.data = arr
+        self._nested_to_array(state, snap, arr)
+        self.sequentialize(state, sdfg, me, arr, offset, buf, reverse=True)
+
+        head_entry.map.range = subsets.Range([(lo, hi, step)])
+        head_outer = self._tile(head, sdfg, head_entry, chunk)
+        t_lo, t_hi, _ = head_entry.map.range[0]
+        chunk_start, chunk_end = _exact(t_lo), _exact(t_hi)
+        last = _min(as_expr(chunk_start) + offset - step, chunk_end)
+        head_entry.map.range = subsets.Range([(chunk_start, last, step)])
+        chunk_id = symbolic.int_floor(symbolic.pystr_to_symbolic(head_outer.map.params[0]) - lo, chunk)
+        every_row = subsets.Range(
+            [(0, nchunks - 1, 1)] + ([] if offset == 1 else [(0, offset - 1, 1)])
+        )
+        self._redirect_to_seam(
+            head,
+            snap,
+            buf,
+            chunk_id,
+            as_expr(chunk_start) + shift + read_ahead,
+            every_row,
+            head_outer,
+            (lo, hi, read_ahead, shift, step, chunk, head_entry.map.params[0]),
+        )
+        sdfg.remove_data(snap)
+
+    def _rewrite(self, state: SDFGState, sdfg: SDFG, match: tuple) -> None:
+        snap_node, arr, me, lo, hi, step, offset, read_ahead, shift, copy_state, copy_edge = match
+        if not symbolic.provably_nonnegative(read_ahead, symbolic.contract_facts(read_ahead)):
+            self._rewrite_read_behind(state, sdfg, match)
+            return
+        snap = snap_node.data
+        parent = state.parent_graph
+        chunk = self._chunk_stride(_diff(hi, lo + read_ahead - step), read_ahead, step)
         # Read the chunk count off the gather range itself rather than spelling the same
         # ceiling a second way: validation compares the two forms syntactically, and DaCe's
         # ``Range.size`` builds a sympy ``ceiling`` that never matches a fresh ``int_ceil``
         # (both print as ``int_ceil`` in C++, so this costs nothing downstream).
-        gather = subsets.Range([(lo + offset, hi, chunk)])
+        gather = subsets.Range([(lo + shift + read_ahead, hi + shift, chunk)])
         # ``offset == 1`` uses ``gather`` directly on a strided memlet edge, so its ``nchunks`` must match
         # ``gather.num_elements()`` syntactically for SDFG validation (``sympy_intdiv_fix`` prints ``ceiling(e / Max(..))``
         # as ``int_ceil``). For ``offset != 1``, a mapped tasklet iterates ``0:nchunks`` with ``Max(0, int_ceil(...))``.
         nchunks = (
             gather.num_elements()
             if offset == 1
-            else sympy.Max(0, symbolic.int_ceil(as_expr(_diff(hi, lo + offset - 1)), chunk))
+            else sympy.Max(0, symbolic.int_ceil(as_expr(_diff(hi, lo + read_ahead - step)), chunk))
         )
         # The seam is sized by the THREAD COUNT, not by the chunk count it happens to produce:
         # ``nchunks`` is ``int_ceil(E, int_ceil(E, T))``, which is never above ``T`` and equals it
@@ -518,65 +736,77 @@ class ChunkAntiDependence(ppl.Pass):
                 {"_seam_j": f"0:{symbolic.symstr(nchunks)}", "_seam_m": f"0:{symbolic.symstr(offset)}"},
                 {
                     "_in": Memlet(
-                        f"{arr}[{symbolic.symstr(lo + offset)} + _seam_j * ({symbolic.symstr(chunk)}) + _seam_m]"
+                        f"{arr}[{symbolic.symstr(lo + shift + read_ahead)} + _seam_j * ({symbolic.symstr(chunk)}) + _seam_m]"
                     )
                 },
                 "_out = _in",
                 {"_out": Memlet(f"{buf}[_seam_j, _seam_m]")},
                 external_edges=True,
             )
-        self._copy_trailing_row(seam, arr, buf, lo, hi, offset, nchunks)
+        self._copy_trailing_row(seam, arr, buf, lo, hi, offset, read_ahead, shift, step, nchunks)
         every_row = subsets.Range([(0, nchunks, 1)] + row(0)[1:])
 
         # Prologue: the one iteration whose read-ahead has no chunk in front of it, so it
         # reads chunk 0's own first element -- slot 0.
-        pro_entry.map.range = subsets.Range([(lo, _min(lo + offset - 1, hi), 1)])
+        pro_entry.map.range = subsets.Range([(lo, _min(lo + read_ahead - step, hi), step)])
         # Row 0 is chunk 0's first cells, or the trailing row when the range is too short for any chunk.
         self._redirect_to_seam(
-            pro, snap, buf, symbolic.pystr_to_symbolic("0"), _min(lo + offset, hi + 1), every_row, None
+            pro,
+            snap,
+            buf,
+            symbolic.pystr_to_symbolic("0"),
+            _min(lo + shift + read_ahead, hi + shift + step),
+            every_row,
+            None,
         )
 
         # Chunk body: sequential inside a chunk, so every read-ahead that stays inside the
         # chunk sees the value the sequential loop would have seen -- read the live array.
-        me.map.range = subsets.Range([(lo + offset, hi, 1)])
+        me.map.range = subsets.Range([(lo + read_ahead, hi, step)])
         self._tile(state, sdfg, me, chunk)
         inner_lo, inner_hi, _ = me.map.range[0]
-        me.map.range = subsets.Range([(_exact(inner_lo), as_expr(_exact(inner_hi)) - offset, 1)])
+        me.map.range = subsets.Range([(_exact(inner_lo), as_expr(_exact(inner_hi)) - read_ahead, step)])
         for n in state.data_nodes():
             if n.data == snap:
                 n.data = arr
         for e in state.edges():
             if e.data is not None and e.data.data == snap:
                 e.data.data = arr
-        self.sequentialize(state, sdfg, me, arr, offset, buf)
+        self._nested_to_array(state, snap, arr)
+        self.sequentialize(state, sdfg, me, arr, shift + read_ahead, buf)
 
         # Seam iterations: the last index of every chunk, whose read-ahead crosses into the
         # next chunk and must come from the buffer -- chunk ``k`` reads slot ``k + 1``.
-        tail_entry.map.range = subsets.Range([(lo + offset, hi, 1)])
+        tail_entry.map.range = subsets.Range([(lo + read_ahead, hi, step)])
         tail_outer = self._tile(tail, sdfg, tail_entry, chunk)
         t_lo, t_hi, _ = tail_entry.map.range[0]
-        chunk_end = _exact(t_hi)
+        chunk_end = as_expr(_exact(t_hi))
+        # A tile's inclusive upper bound need not have the sweep's residue: s116 tiles 4, 8 into 4:11. Execute its
+        # last actual iteration (8), never the tile bound itself (11).
+        first_iteration = as_expr(lo) + read_ahead
+        last = first_iteration + step * symbolic.int_floor(chunk_end - first_iteration, step)
         # The last ``D`` iterations of the chunk, never before its own start: a short last chunk is all seam. A chunk
-        # is never empty, so offset 1 is the single point ``[end, end]`` as written.
+        # is never empty, so offset 1 is the single point starting at ``last`` as written.
         first = (
-            chunk_end
+            last
             if offset == 1
             else symbolic.pystr_to_symbolic(
-                f"Max({symbolic.symstr(as_expr(chunk_end) - offset + 1)}, {symbolic.symstr(_exact(t_lo))})"
+                f"Max({symbolic.symstr(last - read_ahead + step)}, {symbolic.symstr(_exact(t_lo))})"
             )
         )
-        tail_entry.map.range = subsets.Range([(first, chunk_end, 1)])
+        tail_entry.map.range = subsets.Range([(first, chunk_end, step)])
         # Off the OUTER chunk parameter, whose stride is C, not off the inner index, whose bounds are a Min and a
         # Max that no division would survive.
-        chunk_id = symbolic.int_floor(symbolic.pystr_to_symbolic(tail_outer.map.params[0]) - (lo + offset), chunk)
+        chunk_id = symbolic.int_floor(symbolic.pystr_to_symbolic(tail_outer.map.params[0]) - (lo + read_ahead), chunk)
         self._redirect_to_seam(
             tail,
             snap,
             buf,
             symbolic.simplify(chunk_id + 1),
-            as_expr(chunk_end) + 1,
+            last + shift + step,
             subsets.Range([(1, nchunks, 1)] + row(0)[1:]),
             tail_outer,
+            (lo, hi, read_ahead, shift, step, chunk, tail_entry.map.params[0]),
         )
 
         # Nothing reads the whole-window snapshot any more; ``remove_data`` validates that.
@@ -634,8 +864,14 @@ class ChunkAntiDependence(ppl.Pass):
             for state in list(sd.states()):
                 match = self._match(state, sd)
                 if match is None:
-                    state = self.unit_stride_version(state, sd)
-                    match = None if state is None else self._match(state, sd)
+                    versioned = self.unit_stride_version(state, sd)
+                    if versioned is not None:
+                        state = versioned
+                        match = self._match(state, sd)
+                if match is None:
+                    crowded = self._isolate_crowded_map(state, sd)
+                    if crowded is not None:
+                        state, match = crowded
                 if match is None:
                     continue
                 self._rewrite(state, sd, match)
