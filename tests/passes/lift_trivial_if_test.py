@@ -434,6 +434,23 @@ def test_iteration_range_contradiction_if_else_keeps_else(cond: str):
     assert _num_conditionals(sdfg) == 0
 
 
+@pytest.mark.parametrize("first, second", [("i == 0", "i >= 2"), ("i >= 2", "i == 5")])
+def test_an_if_elif_chain_without_else_decided_over_the_loop_range_is_lifted(first: str, second: str):
+    """# Reproducer: tsvc_2_5 ext_peel_multi_back. MergeGuards flattens ``if a: X else: if b: Y`` into the chain
+    ``if a: X elif b: Y``. Over ``i in [2, 9]`` a dead first arm goes and the always-true second one is lifted; an
+    always-true first arm is lifted and the elif never runs. Kept, the guard of a peeled piece reached the
+    vectorizer."""
+    sdfg = _get_loop_with_conditional(first)
+    cb = next(n for n in sdfg.all_control_flow_blocks() if isinstance(n, ConditionalBlock))
+    other = ControlFlowRegion(label="other", sdfg=sdfg, parent=cb)
+    cb.add_branch(condition=CodeBlock(second), branch=other)
+    other.add_state(label="o_s", is_start_block=True)
+    sdfg.validate()
+    LiftTrivialIf().apply_pass(sdfg, {})
+    sdfg.validate()
+    assert _num_conditionals(sdfg) == 0
+
+
 @pytest.mark.parametrize("cond", _RANGE_RUNTIME)
 def test_iteration_range_runtime_guard_preserved(cond: str):
     """A guard that is neither always-true nor always-false over the loop range is a
