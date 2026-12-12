@@ -56,7 +56,10 @@ def shared_carrier_connectors(
     state: SDFGState, keep: nodes.NestedSDFG, drop: nodes.NestedSDFG
 ) -> dict[str, tuple[str, nodes.AccessNode, bool]] | None:
     """Connectors of ``drop`` that read a container ``keep`` writes, or ``None`` to refuse the merge."""
-    produced = {e.data.data: e.src_conn for e in state.out_edges(keep) if e.data.data is not None}
+    # A token edge is an order, not data: the merged node runs ``keep`` before ``drop`` anyway
+    produced = {
+        e.data.data: e.src_conn for e in state.out_edges(keep) if e.data.data is not None and e.src_conn is not None
+    }
     consumed = {e.data.data for e in state.in_edges(keep) if e.data.data is not None}
     if any(e.data.data in consumed for e in state.out_edges(drop) if e.data.data is not None):
         return None
@@ -65,7 +68,7 @@ def shared_carrier_connectors(
     # One whole-SDFG count for all carriers, built on first need -- most edges never reach it.
     elsewhere: Counter | None = None
     for e in state.in_edges(drop):
-        if e.data.data not in produced or not isinstance(e.src, nodes.AccessNode):
+        if e.dst_conn is None or e.data.data not in produced or not isinstance(e.src, nodes.AccessNode):
             continue
         carrier, name = e.src, e.data.data
         if any(ie.src is not keep for ie in state.in_edges(carrier)):
@@ -359,10 +362,16 @@ class NormalizeMapBody(ppl.Pass):
             carried = shared_carrier_connectors(state, keep, drop)
             if carried is None:
                 break
-            if linked_through_other_nodes(state, keep, drop, {carrier for _, carrier, _ in carried.values()}):
+            # The token pairs ordering ``keep`` before ``drop``: the sequenced graphs keep that order
+            between = [token for token in state.adjacent_tokens(keep) if token in state.adjacent_tokens(drop)]
+            if linked_through_other_nodes(
+                state, keep, drop, {carrier for _, carrier, _ in carried.values()} | set(between)
+            ):
                 # The merged node would feed the nodes between and read them back: a cycle
                 continue
             merged = True
+            for token in between:
+                state.remove_node(token)
             tail = copy.deepcopy(drop.sdfg)
             # Same-named symbols are shared, unless the siblings bind them to different values (``OTFMapFusion``
             # replicates a producer per element it recomputes, each with its own ``_i0``): those are renamed apart

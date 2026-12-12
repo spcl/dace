@@ -449,6 +449,30 @@ def test_ordering_memlet_into_sibling_keeps_no_connector():
     assert np.allclose(c, 7.0), f"got {c}"
 
 
+def test_siblings_ordered_by_a_token_pair_merge_without_it():
+    """Reproducer: a token pair ordering one sibling before the other was taken for a container the first
+    writes and the second reads, with no connector (``KeyError: None`` retiring it)."""
+    n = 8
+    sdfg = _sibling_nsdfgs_with_ordering_edge(n)
+    convert_legacy_nested_sdfgs(sdfg)
+    state = next(iter(sdfg.states()))
+    first, second = [nd for nd in state.nodes() if isinstance(nd, nodes.NestedSDFG)]
+    state.add_order(first, second)
+    sdfg.validate()
+
+    assert NormalizeMapBody().apply_pass(sdfg, {}) == 1, "the two siblings must merge"
+
+    assert len([nd for nd in state.nodes() if isinstance(nd, nodes.NestedSDFG)]) == 1
+    assert not [nd for nd in state.data_nodes() if isinstance(sdfg.arrays[nd.data], dace.data.Token)]
+    sdfg.validate()
+    a = np.arange(n, dtype=np.float64)
+    b = np.zeros(n)
+    c = np.zeros(n)
+    sdfg(A=a, B=b, C=c)
+    assert np.allclose(b, a + 1.0), f"got {b}"
+    assert np.allclose(c, 7.0), f"got {c}"
+
+
 def single_tasklet_body(name: str) -> dace.SDFG:
     """A trivial map body: ``o[0] = a[0] + 1``."""
     sdfg = dace.SDFG(name)
