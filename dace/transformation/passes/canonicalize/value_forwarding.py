@@ -1861,8 +1861,13 @@ class ForwardValues(ppl.Pass):
             owner, state = found_state
             if read not in list(state.edges()):
                 continue
-            # A copy out of a transient this round already forwarded away names a source that is gone
-            if isinstance(source, Copy) and source.src in touched.get(id(owner), (owner, OrderedSet()))[1]:
+            # A copy out of a transient this round already forwarded away names a source that is gone (cleanup drops
+            # only transients, so a global array stays a valid source)
+            if (
+                isinstance(source, Copy)
+                and source.src in touched.get(id(owner), (owner, OrderedSet()))[1]
+                and owner.arrays[source.src].transient
+            ):
                 continue
             if isinstance(source, (Copy, Fill)) and isinstance(read.src, nodes.AccessNode):
                 touched.setdefault(id(owner), (owner, OrderedSet()))[1].add(read.src.data)
