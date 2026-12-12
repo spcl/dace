@@ -384,6 +384,11 @@ def lower_and_generate_code(sdfg: SDFG, validate: bool) -> list[CodeObject]:
     # of this SDFG, and the failure it causes is a silent wrong number much later.
     warn_if_cxx_miscompiles_inline_selects()
 
+    # The form loading gives an order between two code nodes of one scope, so the program emitted and the program
+    # saved are the ones a reload yields
+    for state in sdfg.states():
+        state.tokenize_code_orders()
+
     if validate:
         sdfg.validate()
 
