@@ -422,11 +422,13 @@ def test_a_dfa_scan_offloaded_to_the_gpu_counts_the_states_the_loop_counted():
 
 
 def test_a_crc_register_is_proven_gf2_affine_with_the_polynomial_as_a_parameter():
-    sut = gf2_state(top_loop(before_lifting(crc16)))
+    sdfg = before_lifting(crc16)
+    sut = gf2_state(top_loop(sdfg))
 
     assert sut is not None
     assert (sut.step.symbol, sut.bits) == ("c", 64)
-    assert "polynomial" in sut.step.tables
+    # The read-only scalar argument is a symbol of the program: a parameter of the step, no value it carries
+    assert "polynomial" in sdfg.symbols and "polynomial" not in sut.step.values
 
 
 @pytest.mark.parametrize("program", [squared, unbounded, dfa])
@@ -512,7 +514,8 @@ def test_a_state_scan_survives_serialization_with_its_step():
 
     node = state_scans(sut)[0]
     assert (node.kind, node.bits, node.state) == (StateScanKind.GF2_AFFINE, 64, "c")
-    assert node.step is not None and "polynomial" in node.step.arrays
+    # The read-only scalar argument ``polynomial`` is a symbol of the program, so of the step too
+    assert node.step is not None and "polynomial" in node.step.symbols
     sut.validate()
 
 
