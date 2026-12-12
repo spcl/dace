@@ -167,7 +167,9 @@ class ConditionFusion(xf.MultiStateTransformation):
             parent_cfg = parent_cfg.parent_graph
             if not isinstance(parent_cfg, ConditionalBlock):
                 return False
-            return True
+            # Matching only, a guard nested in an ``if`` with other arms stays: folded, the arms become one chain,
+            # which no longer merges, innermost first, into one selecting map per ``if``/``else``
+            return not self.matching_only or len(parent_cfg.branches) == 1
 
         return False
 
