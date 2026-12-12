@@ -230,7 +230,9 @@ def test_the_workspace_is_carved_at_fixed_offsets_taken_once_per_call(language):
         slots = re.findall(
             rf"^\s*(?:double\* (?:__restrict__|restrict) )?{scratch} = {cast}workspace \+ .*\);$", code, re.MULTILINE
         )
-        assert len(slots) == 1 and code.index(slots[0].strip()) < code.index("for (int64_t t ="), code
+        # The counter's C type follows the inferred loop-variable type, the test is about where the carve sits
+        loop_header = re.search(r"for \(\w+ t =", code)
+        assert len(slots) == 1 and loop_header and code.index(slots[0].strip()) < loop_header.start(), code
     a, out = run_with_canary(result, name, language, n=33)
     assert_matches({"out": sum(a[::-1] + t for t in range(3))}, {"out": out}, name)
 
