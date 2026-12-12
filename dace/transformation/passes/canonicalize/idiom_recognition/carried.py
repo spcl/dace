@@ -1479,6 +1479,24 @@ def fold_identity_seeds(sdfg: SDFG) -> int:
     return folded
 
 
+class FoldCombines(ppl.Pass):
+    """Fold every identity seed and every ``X[s] = op(X[s], Reduce(op, A))`` into its Reduce (:func:`fold_seed`,
+    :func:`fold_combine`): the seeds and combines late forwarding exposes after recognize (velocity's
+    ``max_vcfl_dyn``)."""
+
+    CATEGORY: str = "Canonicalization"
+
+    def modifies(self) -> ppl.Modifies:
+        return ppl.Modifies.Nodes | ppl.Modifies.Edges | ppl.Modifies.Descriptors
+
+    def should_reapply(self, modified: ppl.Modifies) -> bool:
+        return bool(modified & ppl.Modifies.Nodes)
+
+    def apply_pass(self, sdfg: SDFG, pipeline_results: dict[str, Any]) -> int | None:
+        # A combine folds only into a Reduce that carries its identity, not a seed store before it
+        return (fold_identity_seeds(sdfg) + fold_combines(sdfg)) or None
+
+
 class LiftReductions(ppl.Pass):
     """Lift every loop-carried reduction the analysis finds, one row at a time.
 

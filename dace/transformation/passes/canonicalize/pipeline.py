@@ -51,8 +51,9 @@ from dace.transformation.passes.canonicalize.forward_to_element import ForwardTo
 from dace.transformation.passes.canonicalize.fuse_loops import FuseLoops
 from dace.transformation.passes.canonicalize.fuse_maps_at_shared_axes import FuseMapsAtSharedAxes
 from dace.transformation.passes.canonicalize.guards import NormalizeGuards
+from dace.transformation.passes.canonicalize.hoist_element_seed import HoistElementSeed
 from dace.transformation.passes.canonicalize.hoist_symbol_assignments import HoistSymbolAssignments
-from dace.transformation.passes.canonicalize.idiom_recognition.carried import LiftReductions
+from dace.transformation.passes.canonicalize.idiom_recognition.carried import FoldCombines, LiftReductions
 from dace.transformation.passes.canonicalize.idiom_recognition.conditional_last_value import ConditionalLastValue
 from dace.transformation.passes.canonicalize.idiom_recognition.conjugate_symmetric_fft import ConjugateSymmetricFFT
 from dace.transformation.passes.canonicalize.idiom_recognition.lift_break_to_find_first import LiftBreakToFindFirst
@@ -1048,6 +1049,10 @@ def finish() -> Stages:
         (FINISH, MergeDuplicateReads()),
         # A reduction staged in a scalar and copied to one element writes that element (velocity's vcflmax[jb])
         (FINISH, ForwardToElement()),
+        # The constant such an element starts from is one fill over the blocks, not a store between their kernels
+        (FINISH, HoistElementSeed()),
+        # ``x = max(x, Reduce(max, A))`` is the Reduce folding onto x (velocity's max_vcfl_dyn)
+        (FINISH, FoldCombines()),
         (FINISH, ppl.Pipeline([ArrayElimination(fold_ordered_copies=True, nested=True, write_through=True)])),
     ]
     return s
