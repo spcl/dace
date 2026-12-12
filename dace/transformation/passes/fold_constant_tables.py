@@ -14,7 +14,7 @@ from dace.transformation import pass_pipeline as ppl
 from dace.transformation import transformation
 
 #: Per table: the state that fills it, and the fill tasklets with the index and value each writes.
-Fill = tuple[SDFGState, dict[nodes.Tasklet, tuple[int, object]]]
+Fill = tuple[SDFGState, dict[nodes.Tasklet, tuple[tuple[int, ...], object]]]
 
 
 @properties.make_properties
@@ -23,8 +23,10 @@ class FoldConstantTables(ppl.Pass):
     """Replaces each table filled once with literals (``imelt[0:5] = 2, 3, 4, 3, -99``) by an SDFG constant and
     removes the fill.
 
-    Supports transient 1-D arrays whose every element is written exactly once, by an input-less tasklet assigning
-    a literal, in one state outside every loop, and that nothing else writes.
+    Supports transient arrays of constant shape, of any rank, whose every element is written exactly once, by an
+    input-less tasklet assigning a literal, in one state outside every loop, and that nothing else writes. The
+    constant holds the elements by index; code generation lays them out by the descriptor's strides, so a
+    Fortran-ordered table keeps its layout.
     """
 
     def modifies(self) -> ppl.Modifies:
@@ -40,7 +42,7 @@ class FoldConstantTables(ppl.Pass):
         folded = literal_fills(sdfg)
         for name, (state, writes) in folded.items():
             desc = sdfg.arrays[name]
-            values = np.zeros(desc.total_size, dtype=desc.dtype.type)
+            values = np.zeros(tuple(int(extent) for extent in desc.shape), dtype=desc.dtype.type)
             for index, value in writes.values():
                 values[index] = value
             sdfg.add_constant(name, values, desc)
@@ -52,14 +54,14 @@ class FoldConstantTables(ppl.Pass):
 
 
 def literal_fills(sdfg: SDFG) -> dict[str, Fill]:
-    """Transient 1-D tables whose every element is written once, by a tasklet assigning a literal, in one state
-    outside every loop, and that nothing else writes."""
+    """Transient tables of constant shape whose every element is written once, by a tasklet assigning a literal, in
+    one state outside every loop, and that nothing else writes."""
     fills: dict[str, Fill] = {}
     refused: OrderedSet[str] = OrderedSet(sdfg.constants)
     for state in sdfg.states():
         for node in state.data_nodes():
             desc = sdfg.arrays[node.data]
-            if type(desc) is not data.Array or not desc.transient or len(desc.shape) != 1:
+            if type(desc) is not data.Array or not desc.transient or any(symbolic.issymbolic(s) for s in desc.shape):
                 continue
             for edge in state.in_edges(node):
                 write = literal_write(state, edge)
@@ -72,24 +74,25 @@ def literal_fills(sdfg: SDFG) -> dict[str, Fill]:
         name: fill
         for name, fill in fills.items()
         if name not in refused
-        and sorted(index for index, _ in fill[1].values()) == list(range(int(sdfg.arrays[name].total_size)))
+        and sorted(index for index, _ in fill[1].values())
+        == list(np.ndindex(*(int(extent) for extent in sdfg.arrays[name].shape)))
     }
 
 
-def literal_write(state: SDFGState, edge) -> tuple[int, object] | None:
+def literal_write(state: SDFGState, edge) -> tuple[tuple[int, ...], object] | None:
     """``(index, value)`` when ``edge`` comes from an input-less tasklet assigning a literal to one element."""
     tasklet = edge.src
     if not isinstance(tasklet, nodes.Tasklet) or state.in_degree(tasklet) or state.out_degree(tasklet) != 1:
         return None
-    index = edge.data.subset.min_element()[0] if edge.data.subset.num_elements() == 1 else None
+    index = edge.data.subset.min_element() if edge.data.subset.num_elements() == 1 else None
     try:
         (statement,) = ast.parse(tasklet.code.as_string.strip()).body
         value = ast.literal_eval(statement.value)
     except (SyntaxError, ValueError, AttributeError):
         return None
-    if index is None or symbolic.issymbolic(index) or not isinstance(statement, ast.Assign):
+    if index is None or any(symbolic.issymbolic(i) for i in index) or not isinstance(statement, ast.Assign):
         return None
-    return int(index), value
+    return tuple(int(i) for i in index), value
 
 
 def in_a_loop(block: SDFGState) -> bool:
