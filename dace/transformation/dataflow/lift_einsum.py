@@ -423,6 +423,14 @@ class LiftEinsum(xf.SingleStateTransformation):
         # Remove old scope
         state.remove_nodes_from(scope.nodes())
 
+        # Observed zeros are read before the einsum overwrites them: each reader runs first
+        if fill is not None and fill.observed:
+            after = set(state.bfs_nodes(einsum))
+            for e in state.out_edges(fill.node):
+                if e.data.is_empty() or e.dst is einsum or e.dst in after:
+                    continue
+                state.add_order(state.exit_node(e.dst) if isinstance(e.dst, nodes.EntryNode) else e.dst, einsum)
+
         # The zero fill is dead once the overwriting einsum writes every element it fills.
         if fill is not None and not fill.observed and not restrict:
             written = [e.data.subset for e in state.in_edges(out_node) if not e.data.is_empty()]

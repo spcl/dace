@@ -78,6 +78,12 @@ def fill_maps(sdfg: dace.SDFG) -> list[str]:
     ]
 
 
+def d_node_ordered_before(state: dace.SDFGState, einsum: Einsum) -> bool:
+    """Whether the einsum is reachable from the access node the copy into ``d`` writes."""
+    (copied,) = [n for n in state.data_nodes() if n.data == "d"]
+    return einsum in set(state.bfs_nodes(copied))
+
+
 def einsum_of(sdfg: dace.SDFG) -> Einsum:
     (einsum,) = [n for n, _ in sdfg.all_nodes_recursive() if isinstance(n, Einsum)]
     return einsum
@@ -112,6 +118,8 @@ def test_observed_zeros_stay_and_the_sum_still_overwrites():
         and isinstance(state.in_edges(n)[0].src, dace.nodes.MapExit)
     ]
     assert einsum in set(state.bfs_nodes(zeroed))
+    # Reproducer: nothing ordered the copy into ``d`` before the einsum that overwrites ``t``; ``d`` got the sum
+    assert d_node_ordered_before(state, einsum)
     a, b, c, d = run(sdfg)
     assert np.allclose(c, a @ b) and np.all(d == 0)
 
