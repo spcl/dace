@@ -1757,6 +1757,41 @@ def test_a_copy_into_a_widened_scalar_named_by_the_scalar_spans_the_iterations()
     assert np.allclose(c, y[:, None] * np.arange(3))
 
 
+# Reproducer: spcl/tactics test_fuzz_fission_then_random_fuse_is_value_preserving[11] raised "Leftover nodes in
+# queue" from MapFission: carrying an ordering edge out of the split map walked the scopes while it still stood
+@dace.program
+def ordered_stencils(a: dace.float64[_N], b: dace.float64[_N], c: dace.float64[_N], d: dace.float64[_N]):
+    s = np.float64(0.0)
+    for i in dace.map[1 : _N - 1]:
+        d[i] = a[i + 1] + a[i - 1]
+        b[i] = a[i + 1] + a[i - 1]
+    for i in dace.map[1 : _N - 1]:
+        d[i] = d[i] + s
+        a[i] = b[i] * 2.0
+    for i in dace.map[1 : _N - 1]:
+        d[i] = c[i + 1] + c[i - 1]
+    for i in dace.map[1 : _N - 1]:
+        b[i] = c[i + 1] + c[i - 1]
+
+
+def test_an_ordering_edge_out_of_a_map_beside_others_is_carried_by_every_fissioned_map():
+    sdfg = ordered_stencils.to_sdfg(simplify=True)
+    arrays = {name: np.random.default_rng(0).random(9) for name in "abcd"}
+    a, b, c, d = (arrays[name].copy() for name in "abcd")
+    d[1:-1] = a[2:] + a[:-2]
+    b[1:-1] = a[2:] + a[:-2]
+    a[1:-1] = b[1:-1] * 2.0
+    d[1:-1] = c[2:] + c[:-2]
+    b[1:-1] = c[2:] + c[:-2]
+    expected = dict(zip("abcd", (a, b, c, d)))
+
+    assert sdfg.apply_transformations_repeated(MapFission) >= 2
+    sdfg.validate()
+    sdfg(**arrays, N=9)
+    for name in "abcd":
+        assert np.allclose(arrays[name], expected[name]), name
+
+
 if __name__ == "__main__":
     test_subgraph()
     test_nested_sdfg()

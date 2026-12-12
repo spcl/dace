@@ -1027,6 +1027,8 @@ class MapFission(transformation.SingleStateTransformation):
 
             # Add extra maps around components
             new_map_entries = []
+            # Each new entry's exit, kept: the scopes cannot be walked to find it while the outer map is still there
+            new_map_exits: dict[nodes.MapEntry, nodes.MapExit] = {}
             for component_in, component_out in components:
                 me, mx = state.add_map(
                     outer_map.label + "_fission",
@@ -1042,6 +1044,7 @@ class MapFission(transformation.SingleStateTransformation):
 
                 me.map.range = dcpy(outer_map.range)
                 new_map_entries.append(me)
+                new_map_exits[me] = mx
 
                 # Reconnect edges through new map
                 conn_idx = 0
@@ -1365,7 +1368,7 @@ class MapFission(transformation.SingleStateTransformation):
             for edge in graph.out_edges(map_exit):
                 if edge.data.is_empty():
                     for entry in new_map_entries:
-                        graph.add_nedge(graph.exit_node(entry), edge.dst, dcpy(edge.data))
+                        graph.add_nedge(new_map_exits[entry], edge.dst, dcpy(edge.data))
 
         # Remove outer map
         graph.remove_nodes_from([map_entry, map_exit])
