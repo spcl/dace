@@ -597,11 +597,11 @@ def run_on_lane_zero(tasklet: nodes.Tasklet, state: SDFGState) -> None:
     inner.reset_cfg_list()
     before, after = barrier(state), barrier(state)
     for pred in state.predecessors(wrapper):
-        state.add_edge(pred, None, before, None, Memlet())
+        state.add_order(pred, before)
     for succ in state.successors(wrapper):
-        state.add_edge(after, None, succ, None, Memlet())
-    state.add_edge(before, None, wrapper, None, Memlet())
-    state.add_edge(wrapper, None, after, None, Memlet())
+        state.add_order(after, succ)
+    state.add_order(before, wrapper)
+    state.add_order(wrapper, after)
 
 
 def fence_after(exit_node: nodes.MapExit, state: SDFGState, shared: set[str]) -> None:
@@ -613,16 +613,16 @@ def fence_after(exit_node: nodes.MapExit, state: SDFGState, shared: set[str]) ->
     fence = barrier(state)
     for node in OrderedSet(written):
         for succ in list(state.successors(node)):
-            state.add_edge(fence, None, succ, None, Memlet())
-        state.add_edge(node, None, fence, None, Memlet())
+            state.add_order(fence, succ)
+        state.add_order(node, fence)
 
 
 def run_after_barrier(node: nodes.Tasklet, state: SDFGState) -> None:
     """Hold every lane at a barrier before ``node`` reads what the other lanes wrote."""
     fence = barrier(state)
     for pred in state.predecessors(node):
-        state.add_edge(pred, None, fence, None, Memlet())
-    state.add_edge(fence, None, node, None, Memlet())
+        state.add_order(pred, fence)
+    state.add_order(fence, node)
 
 
 @properties.make_properties
