@@ -1160,10 +1160,13 @@ def scope_work_depth(
         elif isinstance(node, nd.Tasklet):
             # add up work for whole state, but also save work for this node in w_d_map
             t_work, t_depth = analyze_tasklet(node, state)
-            # check if tasklet has any outgoing wcr edges
-            for e in state.out_edges(node):
-                if e.data.wcr is not None:
-                    t_work += count_arithmetic_ops_code(e.data.wcr)
+            for edge in state.out_edges(node):
+                wcr = edge.data.wcr
+                if wcr is None and isinstance(edge.dst, nd.MapExit) and not edge.data.is_empty():
+                    # The reduction can be recorded only on a later edge of this write.
+                    wcr = next((segment.data.wcr for segment in state.memlet_path(edge) if segment.data.wcr), None)
+                if wcr is not None:
+                    t_work += count_arithmetic_ops_code(wcr)
             t_work, t_depth = do_initial_subs(t_work, t_depth, equality_subs, subs1)
             work += t_work
             w_d_map[get_uuid(node, state)] = (t_work, t_depth)
