@@ -847,3 +847,33 @@ if __name__ == "__main__":
     test_a_reduction_into_an_offset_slice_keeps_the_offset()
     test_a_map_reading_the_reduction_output_is_not_fused()
     test_mapwcrfusion_fuses_a_nest_public_collapse_refuses()
+
+
+def test_a_device_reduction_initializes_its_device_output_on_the_device():
+    """A GPU map reducing into a GPU scalar: the identity write goes to device memory, so it runs on the device too.
+    It ran on the host and wrote ``GPU_Global`` memory there (qe_vexx_k's ``min_expr``, spcl/tactics#124)."""
+    sdfg = dace.SDFG("device_reduction_init")
+    sdfg.add_array("a", (N,), dace.float64, storage=dace.StorageType.GPU_Global)
+    sdfg.add_array("out", (1,), dace.float64, storage=dace.StorageType.GPU_Global)
+    sdfg.add_transient("tmp", (N,), dace.float64, storage=dace.StorageType.GPU_Global)
+
+    state = sdfg.add_state()
+    entry, exit_ = state.add_map("square", dict(i="0:N"), schedule=dace.ScheduleType.GPU_Device)
+    square = state.add_tasklet("square", {"inp"}, {"o"}, "o = inp * inp")
+    tmp = state.add_access("tmp")
+    state.add_memlet_path(state.add_read("a"), entry, square, dst_conn="inp", memlet=dace.Memlet("a[i]"))
+    state.add_memlet_path(square, exit_, tmp, src_conn="o", memlet=dace.Memlet("tmp[i]"))
+    red = state.add_reduce("lambda x, y: min(x, y)", None, identity=dace.dtypes.max_value(dace.float64))
+    red.schedule = dace.ScheduleType.GPU_Device
+    state.add_edge(tmp, None, red, None, dace.Memlet("tmp[0:N]"))
+    state.add_edge(red, None, state.add_write("out"), None, dace.Memlet("out[0]"))
+    sdfg.validate()
+
+    assert sdfg.apply_transformations_repeated(MapReduceFusion) == 1
+    sdfg.validate()
+    inits = [
+        (n, s) for n, s in sdfg.all_nodes_recursive() if isinstance(n, dace.nodes.Tasklet) and n.label == "freduce_init"
+    ]
+    assert len(inits) == 1
+    init, init_state = inits[0]
+    assert init_state.entry_node(init).map.schedule in dace.dtypes.GPU_SCHEDULES

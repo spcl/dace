@@ -5,11 +5,12 @@ transformation."""
 from typing import Any
 
 from dace import data as dt
-from dace import subsets, symbolic
+from dace import dtypes, subsets, symbolic
 from dace.memlet import Memlet
 from dace.properties import Property, make_properties
 from dace.sdfg import SDFG, SDFGState, nodes
 from dace.sdfg import utils as sdutil
+from dace.sdfg.scope import is_devicelevel_gpu
 from dace.sdfg.state import SymbolResolver
 from dace.transformation import transformation as pm
 from dace.transformation.dataflow import map_fusion_helper as mfhelper
@@ -221,6 +222,13 @@ class MapReduceFusion(pm.SingleStateTransformation):
                 )
             },
         )
+        # The identity of a device output outside device code is written by a kernel of its own, not by the host
+        # (qe_vexx_k's min_expr, a GPU scalar its GPU reduction fills inside a host loop)
+        on_device = sdfg.arrays[array_edge.data.data].storage is dtypes.StorageType.GPU_Global
+        if on_device and not is_devicelevel_gpu(sdfg, graph, tmap_entry):
+            schedule = dtypes.ScheduleType.GPU_Device
+        else:
+            schedule = dtypes.ScheduleType.Default
         scope = graph.entry_node(tmap_entry)
         # A top-level outer map whose every iteration reduces into a tile of its own writes the identity over all the
         # tiles once, ahead of it: its body is then the fused map alone, which collapses into it (gem's point blocks).
@@ -237,13 +245,15 @@ class MapReduceFusion(pm.SingleStateTransformation):
             init_args = (init_args[0], [(f"o{i}", f"{b}:{e + 1}") for i, (b, e) in enumerate(tiles)], *init_args[2:])
             scope = None
         if scope is None and not before:
-            graph.parent_graph.add_state_before(graph).add_mapped_tasklet(*init_args, external_edges=True)
+            graph.parent_graph.add_state_before(graph).add_mapped_tasklet(
+                *init_args, schedule=schedule, external_edges=True
+            )
             return
         # An enclosing map or a predecessor of the removed reduction keeps the identity in this scope, ordered before
         # the fused map. In particular, an earlier output write must not move behind a hoisted identity.
         init_out = graph.add_access(array_edge.data.data)
         _, init_entry, _ = graph.add_mapped_tasklet(
-            *init_args, external_edges=True, output_nodes={array_edge.data.data: init_out}
+            *init_args, schedule=schedule, external_edges=True, output_nodes={array_edge.data.data: init_out}
         )
         for src in dict.fromkeys(before):
             for edge in list(graph.edges_between(src, tmap_entry)):
