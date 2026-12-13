@@ -3508,8 +3508,17 @@ def numeric_expression(value: Any) -> sympy.Expr | None:
         expression = value if isinstance(value, sympy.Basic) else symbolic.pystr_to_symbolic(str(value))
     except (TypeError, ValueError, SyntaxError, sympy.SympifyError):
         return None
-    # A sympy Symbol is also a Boolean, so test for the boolean forms, not for Boolean
-    boolean = (sympy.core.relational.Relational, sympy.logic.boolalg.BooleanFunction, sympy.logic.boolalg.BooleanAtom)
+    # A sympy Symbol is also a Boolean, so test for the boolean forms, not for Boolean. DaCe's ``OR``, ``AND``, ``Is``
+    # and ``IsNot`` are functions, so Expr: a solve that substitutes into one meets sympy's ``True``
+    boolean = (
+        sympy.core.relational.Relational,
+        sympy.logic.boolalg.BooleanFunction,
+        sympy.logic.boolalg.BooleanAtom,
+        symbolic.OR,
+        symbolic.AND,
+        symbolic.Is,
+        symbolic.IsNot,
+    )
     if not isinstance(expression, sympy.Expr) or isinstance(expression, boolean):
         return None
     return expression
