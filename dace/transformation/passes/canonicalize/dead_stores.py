@@ -20,6 +20,7 @@ import sympy
 
 from dace import SDFG, data, properties, subsets, symbolic
 from dace.libraries.standard.nodes.fill import FillLibraryNode
+from dace.libraries.standard.nodes.reduce import Reduce
 from dace.properties import CodeBlock
 from dace.sdfg import nodes
 from dace.sdfg.graph import MultiConnectorEdge
@@ -143,6 +144,13 @@ class Reads:
         return all(box.covers(read, facts) for read in reads)
 
 
+def folds_onto(state: SDFGState, edge: MultiConnectorEdge) -> bool:
+    """Whether ``edge`` writes the output of a Reduce without identity: it folds onto the values already there, so it
+    reads them although no memlet says so (``s = 0`` before ``s = sum(x)`` lifted to a Reduce keeps its fill)."""
+    writer = state.memlet_path(edge)[0].src
+    return isinstance(writer, Reduce) and writer.identity is None
+
+
 def covers_every_element(
     state: SDFGState,
     written: nodes.AccessNode,
@@ -165,7 +173,7 @@ def covers_every_element(
     if len(in_edges) != 1 or not isinstance(in_edges[0].src, nodes.MapExit):
         return False
     outer = in_edges[0]
-    if outer.data.dynamic or outer.data.wcr is not None or outer.src_conn is None:
+    if outer.data.dynamic or outer.data.wcr is not None or outer.src_conn is None or folds_onto(state, outer):
         return False
     exit_node = outer.src
     entry = state.entry_node(exit_node)

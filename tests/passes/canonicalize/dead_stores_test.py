@@ -17,6 +17,7 @@ import numpy as np
 import dace
 from dace import subsets
 from dace.libraries.standard.nodes.fill import FillLibraryNode
+from dace.libraries.standard.nodes.reduce import Reduce
 from dace.sdfg import nodes
 from dace.sdfg.state import ConditionalBlock
 from dace.transformation.passes.assignment_and_copy_kernel_to_memset_and_memcpy import (
@@ -31,6 +32,7 @@ from dace.transformation.passes.simplify import SimplifyPass
 
 N = dace.symbol("N")
 M = dace.symbol("M")
+K = dace.symbol("K")
 NE, NB, BS = dace.symbol("NE"), dace.symbol("NB"), dace.symbol("BS")
 
 
@@ -143,6 +145,70 @@ def test_reduce_seed_stays():
     # The Reduce without identity folds onto the seed with no edge saying so; the analysis refuses
     # the seed like the member does.
     assert_all_live(simplified(seeded_row_sum), "sm")
+
+
+def zeroed_then_reduced() -> dace.SDFG:
+    """``sm[i, k] = 0`` as a map, then in the same state a map over ``i`` around a map over ``k`` of Reduces without
+    identity, each folding ``x[i, k, :]`` onto ``sm[i, k]``, then ``out = x / sm``: canonicalization's form of sdpa's
+    softmax denominator. The outer map's memlet ``sm[i, 0:K]`` stores every element of ``sm`` once, but each Reduce
+    reads its element first, so the zeroing map is live."""
+    sdfg = dace.SDFG("zeroed_then_reduced")
+    sdfg.add_array("x", [N, K, M], dace.float64)
+    sdfg.add_array("out", [N, K, M], dace.float64)
+    sdfg.add_transient("sm", [N, K], dace.float64)
+    state = sdfg.add_state()
+    zeroed = state.add_access("sm")
+    state.add_mapped_tasklet(
+        "zero",
+        {"i": "0:N", "k": "0:K"},
+        {},
+        "o = 0.0",
+        {"o": dace.Memlet("sm[i, k]")},
+        output_nodes={"sm": zeroed},
+        external_edges=True,
+    )
+    x = state.add_read("x")
+    state.add_nedge(zeroed, x, dace.Memlet())
+    summed = state.add_access("sm")
+    rows_entry, rows_exit = state.add_map("rows", {"i": "0:N"})
+    cols_entry, cols_exit = state.add_map("cols", {"k": "0:K"})
+    reduce = Reduce("row_sum", "lambda a, b: a + b", axes=None, identity=None)
+    state.add_node(reduce)
+    state.add_memlet_path(x, rows_entry, cols_entry, reduce, dst_conn="_in", memlet=dace.Memlet("x[i, k, 0:M]"))
+    state.add_memlet_path(reduce, cols_exit, rows_exit, summed, src_conn="_out", memlet=dace.Memlet("sm[i, k]"))
+    state.add_mapped_tasklet(
+        "divide",
+        {"i": "0:N", "k": "0:K", "j": "0:M"},
+        {"a": dace.Memlet("x[i, k, j]"), "s": dace.Memlet("sm[i, k]")},
+        "b = a / s",
+        {"b": dace.Memlet("out[i, k, j]")},
+        input_nodes={"x": x, "sm": summed},
+        external_edges=True,
+    )
+    sdfg.validate()
+    return sdfg
+
+
+def test_zeroing_map_before_a_reduce_without_identity_stays():
+    # The Reduce map covers every element of sm, yet each Reduce folds onto the zero there: the zeroing map is live.
+    sdfg = zeroed_then_reduced()
+    assert_all_live(sdfg, "sm")
+
+    EliminateDeadStores(peel=False).apply_pass(sdfg, {})
+
+    writes = [
+        edge
+        for state in sdfg.states()
+        for node in state.data_nodes()
+        if node.data == "sm"
+        for edge in state.in_edges(node)
+        if not edge.data.is_empty()
+    ]
+    assert len(writes) == 2
+    x = np.random.default_rng(0).random((5, 2, 3))
+    out = np.zeros_like(x)
+    sdfg(x=x, out=out, N=5, K=2, M=3)
+    assert np.allclose(out, x / x.sum(axis=2, keepdims=True))
 
 
 def scope_overwritten() -> dace.SDFG:
@@ -583,6 +649,7 @@ if __name__ == "__main__":
     test_write_read_before_the_overwrite_stays()
     test_accumulating_write_stays()
     test_reduce_seed_stays()
+    test_zeroing_map_before_a_reduce_without_identity_stays()
     test_map_body_write_covered_in_scope_is_dead()
     test_overwritten_fill_is_dead()
     test_fill_kept_when_the_map_misses_elements()
