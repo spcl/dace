@@ -80,8 +80,8 @@ def is_gpu_copy_or_fill_libnode(node, sdfg: SDFG, state: SDFGState) -> bool:
 
 
 def is_gpu_kernel_launcher(node) -> bool:
-    """True for a ``GPU_Device`` kernel entry, which binds the stream handle on entry."""
-    return isinstance(node, nodes.MapEntry) and node.map.schedule == dtypes.ScheduleType.GPU_Device
+    """True for a ``GPU_Device`` or ``GPU_Persistent`` kernel entry, which binds the stream handle on entry."""
+    return isinstance(node, nodes.MapEntry) and node.map.schedule in dtypes.GPU_KERNEL_SCHEDULES
 
 
 def is_gpu_stream_consumer(node, sdfg: SDFG, state: SDFGState) -> bool:
@@ -178,7 +178,7 @@ class NodeKind(Enum):
     #: Runs on the host only
     CPU = 2
     #: Holds both GPU and host work. :class:`SplitStateByGPUClass` splits such states into single-kind ones; a root
-    #: block still ``MIXED`` after it waits inside itself, by the per-component rule on stream 0
+    #: block still ``MIXED`` after it waits inside itself, by the per-state rule
     MIXED = 3
 
 
@@ -217,8 +217,8 @@ def classify_node(node, sdfg: SDFG, state: SDFGState) -> NodeKind:
         scope_descriptor = node.map if isinstance(node, nodes.MapEntry) else node.consume
         if scope_descriptor.schedule in dtypes.GPU_KERNEL_SCHEDULES:
             return NodeKind.GPU
-        body_nodes = state.scope_subgraph(node, include_entry=False, include_exit=False).nodes()
-        return fold_kinds(classify_node(child, sdfg, state) for child in body_nodes)
+        # Direct children only: a nested scope folds over its own body
+        return fold_kinds(classify_node(child, sdfg, state) for child in state.scope_children()[node])
     if isinstance(node, nodes.NestedSDFG):
         if is_inside_gpu_device_kernel(node.sdfg):
             return NodeKind.GPU
@@ -229,11 +229,13 @@ def classify_node(node, sdfg: SDFG, state: SDFGState) -> NodeKind:
 
 
 def classify_state_top_level(state: SDFGState) -> NodeKind:
+    """Where ``state`` computes, folded over its top-level nodes (each scope folds over its own body)."""
     sdfg = state.sdfg
     return fold_kinds(classify_node(n, sdfg, state) for n in state.nodes())
 
 
 def classify_sdfg(sdfg: SDFG) -> NodeKind:
+    """Where ``sdfg`` computes, folded over all its states."""
     # Control-flow code (loop and branch conditions) runs on the host but counts as neutral
     return fold_kinds(classify_state_top_level(state) for state in sdfg.states())
 

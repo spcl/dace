@@ -24,7 +24,7 @@ from dace.libraries.standard.nodes.sync import STREAM_CONNECTOR as SYNC_STREAM_C
 from dace.memlet import Memlet
 from dace.sdfg import nodes
 from dace.sdfg.graph import NodeT
-from dace.sdfg.nodes import AccessNode, MapExit, Node
+from dace.sdfg.nodes import AccessNode, Node
 from dace.sdfg.scope import is_devicelevel_gpu
 from dace.sdfg.state import AbstractControlFlowRegion, BreakBlock, ContinueBlock, ReturnBlock
 from dace.sdfg.utils import dfs_topological_sort
@@ -96,7 +96,7 @@ def is_non_gpu_accessible(node, state: SDFGState) -> bool:
 
 
 def is_gpu_device_exit(node) -> bool:
-    return isinstance(node, nodes.ExitNode) and node.schedule == dtypes.ScheduleType.GPU_Device
+    return isinstance(node, nodes.ExitNode) and node.schedule in dtypes.GPU_KERNEL_SCHEDULES
 
 
 def both_within_gpu_kernel(state: SDFGState, src: nodes.Node, dst: nodes.Node) -> bool:
@@ -107,7 +107,7 @@ def both_within_gpu_kernel(state: SDFGState, src: nodes.Node, dst: nodes.Node) -
 @transformation.explicit_cf_compatible
 class PerComponentGPUStreamScheduler(GPUStreamSchedulingStrategy):
     """One stream per weakly connected component of a root state (wrapping at
-    ``compiler.cuda.max_concurrent_streams``); nested SDFGs inherit it. Syncs follow :func:`edge_sync_node`."""
+    ``compiler.cuda.max_concurrent_streams``); nested SDFGs inherit it. Syncs follow :func:`edge_needs_state_end_sync`."""
 
     def __init__(self, max_concurrent_streams: int | None = None):
         # ``None`` reads ``compiler.cuda.max_concurrent_streams``; -1 puts every component on stream 0
@@ -189,10 +189,9 @@ class PerComponentGPUStreamScheduler(GPUStreamSchedulingStrategy):
         for edge, parent in (pair for scope in scopes for pair in scope.all_edges_recursive()):
             if not isinstance(parent, SDFGState):
                 continue
-            synced = edge_sync_node(edge, parent)
-            if synced is None:
-                continue  # the edge needs no host wait
-            state_end.setdefault(parent, OrderedSet()).add(assignments[synced])
+            if not edge_needs_state_end_sync(edge, parent):
+                continue
+            state_end.setdefault(parent, OrderedSet()).add(assignments[edge.src])
             # The host must wait on the GPU stream before a non-sink host node reads the result.
             if gpu_to_host_copy(edge, parent) and parent.out_degree(edge.dst) > 0:
                 per_node[edge.dst] = parent
@@ -207,29 +206,26 @@ def gpu_to_host_copy(edge, state: SDFGState) -> bool:
     )
 
 
-def edge_sync_node(edge, state: SDFGState) -> nodes.Node | None:
-    """The node whose stream ``edge`` makes the state end synchronize, or ``None`` if ``edge`` needs no host wait.
+def edge_needs_state_end_sync(edge, state: SDFGState) -> bool:
+    """Whether ``edge`` queues GPU work that the end of ``state`` must wait for, on the stream of ``edge.src``.
 
-    First match wins: a GPU-to-host copy, a host-to-GPU copy, a kernel exit writing GPU data (the sink access node
-    if it is one, else the kernel), a GPU copy or fill library node, or a lowered runtime call.
+    Every node of a component shares its stream. The edges that need the wait: a GPU-to-host copy, a host-to-GPU copy,
+    a kernel exit writing an array, a GPU copy or fill library node, or a lowered runtime call.
     """
     src, dst = edge.src, edge.dst
-    is_sink = state.out_degree(dst) == 0
-    if gpu_to_host_copy(edge, state):
-        return dst
-    if (
-        is_non_gpu_accessible(src, state)
-        and is_gpu_global_access(dst, state)
-        and not both_within_gpu_kernel(state, src, dst)
-    ):
-        return dst  # The GPU must see the host write.
-    if is_gpu_device_exit(src) and is_gpu_global_access(dst, state):
-        return dst if is_sink else src  # A kernel's own stream.
-    if is_gpu_copy_or_fill_libnode(src, state.sdfg, state) and STREAM_CONNECTOR in src.in_connectors:
-        return src
-    if is_already_lowered_gpu_runtime_call(src):
-        return src
-    return None
+    return (
+        gpu_to_host_copy(edge, state)
+        # The async copy reads the host source later: the host must not overwrite it before the copy ends
+        or (
+            is_non_gpu_accessible(src, state)
+            and is_gpu_global_access(dst, state)
+            and not both_within_gpu_kernel(state, src, dst)
+        )
+        # The kernel may write ``GPU_Global`` or host memory it can address (``CPU_Pinned``)
+        or (is_gpu_device_exit(src) and isinstance(dst, nodes.AccessNode))
+        or (is_gpu_copy_or_fill_libnode(src, state.sdfg, state) and STREAM_CONNECTOR in src.in_connectors)
+        or is_already_lowered_gpu_runtime_call(src)
+    )
 
 
 def iedge_reads_gpu_array(edge_data: "dace.InterstateEdge", sdfg: SDFG, gpu_written: OrderedSet) -> bool:
@@ -581,7 +577,7 @@ def find_child_sdfgs_requiring_gpu_stream(sdfg: SDFG) -> OrderedSet:
             continue
         for state in child_sdfg.states():
             for node in state.nodes():
-                if isinstance(node, MapExit) and node.map.schedule == dtypes.ScheduleType.GPU_Device:
+                if is_gpu_device_exit(node):
                     requiring.add(child_sdfg)
                     break
                 if (
@@ -640,7 +636,7 @@ def connect_streams_in_state(state: SDFGState, assignments: dict[Node, int], str
         if stream_id is None:
             continue
         # Inside a kernel: on the kernel's stream already
-        if innermost_enclosing_map(state, node, dtypes.ScheduleType.GPU_Device) is not None:
+        if any(innermost_enclosing_map(state, node, kernel) is not None for kernel in dtypes.GPU_KERNEL_SCHEDULES):
             continue
         if is_gpu_stream_consumer(node, state.sdfg, state) or isinstance(node, nodes.LibraryNode):
             per_stream[stream_id].append(node)

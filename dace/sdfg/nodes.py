@@ -112,6 +112,7 @@ class Node:
         category="Scheduling",
         desc="GPU stream this node is scheduled on. Only meaningful for the nodes that "
         "can run on a GPU -- a MapEntry, a Tasklet or a LibraryNode. None when unassigned.",
+        serialize_if=lambda node: node.gpu_stream_id is not None,
     )
 
     def __init__(self, in_connectors=None, out_connectors=None):
@@ -1314,15 +1315,6 @@ class Map:
         desc="Allow the thread-blocks of this kernel to be distributed over the chiplets of the GPU "
         "(see the `compiler.cuda.chiplet_number` configuration entry)",
         serialize_if=lambda m: m.schedule in (dtypes.ScheduleType.GPU_Device, dtypes.ScheduleType.GPU_ThreadBlock),
-    )
-
-    gpu_grid_syncs_lowered = Property(
-        dtype=bool,
-        default=False,
-        category="Scheduling",
-        desc="The grid barriers between the states of this persistent kernel are Sync nodes (see "
-        "``NestedGPUDeviceMapLowering``), so code generation adds none of its own",
-        serialize_if=lambda m: m.schedule == dtypes.ScheduleType.GPU_Persistent,
     )
 
     def __init__(

@@ -459,6 +459,32 @@ def test_state_end_sync_refuses_a_stream_sink_without_an_assigned_writer():
         insert_state_end_syncs(sdfg, {state: OrderedSet([0])}, {})
 
 
+@pytest.mark.parametrize(
+    "schedule,storage",
+    [
+        (dace.dtypes.ScheduleType.GPU_Persistent, dace.dtypes.StorageType.GPU_Global),
+        (dace.dtypes.ScheduleType.GPU_Device, dace.dtypes.StorageType.CPU_Pinned),
+    ],
+)
+def test_kernel_gets_a_stream_and_a_state_end_sync(schedule, storage):
+    """Reproducer: a persistent kernel got no stream, and a kernel writing pinned host memory got no state-end sync."""
+    sdfg = dace.SDFG(f"kernel_sync_{schedule.name}_{storage.name}")
+    sdfg.add_array("A", [16], dace.float32, storage=storage)
+    state = sdfg.add_state("s")
+    _, entry, _ = state.add_mapped_tasklet(
+        "k", dict(i="0:16"), {}, "_a = 1", {"_a": dace.Memlet("A[i]")}, schedule=schedule, external_edges=True
+    )
+
+    strategy = PerComponentGPUStreamScheduler()
+    Pipeline([strategy, GPUStreamWiring(strategy)]).apply_pass(sdfg, {})
+
+    assert entry.gpu_stream_id == 0
+    assert STREAM_CONNECTOR in entry.in_connectors
+    syncs = stream_syncs(state)
+    assert len(syncs) == 1
+    assert synced_streams(state, syncs[0]) == [0]
+
+
 if __name__ == "__main__":
     test_three_kernels_dependent_and_independent()
     test_empty_state()
@@ -469,3 +495,9 @@ if __name__ == "__main__":
     test_libnode_expansion_to_nested_sdfg_wires_inner_libnodes()
     test_preexpanded_legacy_ambient_stream_tasklet_is_wired()
     test_state_end_sync_refuses_a_stream_sink_without_an_assigned_writer()
+    test_kernel_gets_a_stream_and_a_state_end_sync(
+        dace.dtypes.ScheduleType.GPU_Persistent, dace.dtypes.StorageType.GPU_Global
+    )
+    test_kernel_gets_a_stream_and_a_state_end_sync(
+        dace.dtypes.ScheduleType.GPU_Device, dace.dtypes.StorageType.CPU_Pinned
+    )
