@@ -519,7 +519,10 @@ def subsets_may_overlap(
                 return True
             if indices_disjoint(first, second, axis_names, params):
                 return False
-    if all(wrb == wre and rrb == rre for (wrb, wre, _), (rrb, rre, _) in zip(write_dims, read_dims)):
+    points = all(wrb == wre and rrb == rre for (wrb, wre, _), (rrb, rre, _) in zip(write_dims, read_dims))
+    if points and shift_separates(write_dims, read_dims, axis_names, params):
+        return False
+    if points:
         return True
     if smt is not None:
         start, end, step, varying, itersym = smt
@@ -619,8 +622,8 @@ def pair_distance_inner(
     used_dims: set[int] = set()
     result: list[sp.Basic] = []
     for axis in axes:
-        write_dim = None
-        read_dim = None
+        # Every point dimension naming the axis, as (write, read) index
+        hits: list[tuple[sp.Basic, sp.Basic]] = []
         for dim, ((wrb, wre, _), (rrb, rre, _)) in enumerate(zip(write_dims, read_dims)):
             write_expr = apply_aliases(parsed_bound(wrb), aliases)
             read_expr = apply_aliases(parsed_bound(rrb), aliases)
@@ -630,31 +633,12 @@ def pair_distance_inner(
                 return None
             if wrb != wre or rrb != rre:
                 continue
-            write_hit = axis in bound_names(write_expr)
-            read_hit = axis in bound_names(read_expr)
-            if not write_hit and not read_hit:
+            if axis not in bound_names(write_expr) | bound_names(read_expr):
                 continue
-            if write_hit != read_hit:
-                return None
-            if write_dim is not None:
-                return None
-            write_dim = (dim, write_expr)
-            read_dim = (dim, read_expr)
-        if write_dim is None:
-            return None
-        if write_dim[0] != read_dim[0]:
-            return None
-        used_dims.add(write_dim[0])
-        write_parts = symbolic.affine_coefficients(write_dim[1], axis)
-        read_parts = symbolic.affine_coefficients(read_dim[1], axis)
-        if write_parts is None or read_parts is None:
-            return None
-        slope_write, offset_write = write_parts
-        slope_read, offset_read = read_parts
-        if slope_write == 0 or symbolic.simplify(slope_write - slope_read) != 0:
-            return None
-        distance = symbolic.simplify((offset_write - offset_read) / slope_write)
-        if bound_names(distance) & (axis_names | params):
+            used_dims.add(dim)
+            hits.append((write_expr, read_expr))
+        distance = forced_shift(hits, axis)
+        if distance is None or bound_names(distance) & (axis_names | params):
             return None
         result.append(distance)
     for dim, ((wrb, wre, _), (rrb, rre, _)) in enumerate(zip(write_dims, read_dims)):
@@ -686,6 +670,30 @@ def pair_distance_inner(
             continue
         return None
     return tuple(result)
+
+
+def forced_shift(hits: list[tuple[sp.Basic, sp.Basic]], axis: str) -> sp.Basic | None:
+    """The only distance along ``axis`` at which a write and a read can meet, from the first of their point dimensions
+    ``hits`` that is affine in the axis with one nonzero slope on both sides: that dimension meets only there, so a
+    dependence, if the other dimensions allow one, has this distance. ``None`` when no dimension forces one."""
+    for write_expr, read_expr in hits:
+        write_parts = symbolic.affine_coefficients(write_expr, axis)
+        read_parts = symbolic.affine_coefficients(read_expr, axis)
+        if write_parts is None or read_parts is None:
+            continue
+        slope_write, offset_write = write_parts
+        slope_read, offset_read = read_parts
+        if slope_write == 0 or symbolic.simplify(slope_write - slope_read) != 0:
+            continue
+        return symbolic.simplify((offset_write - offset_read) / slope_write)
+    return None
+
+
+def shifted_gap(write_expr: sp.Basic, read_expr: sp.Basic, axis: str, distance: sp.Basic) -> sp.Basic:
+    """``write(axis) - read(axis + distance)``: zero where the read ``distance`` iterations later meets the write."""
+    write_expr, read_expr = symbolic.equalize_symbols(write_expr, read_expr)
+    named = {str(s): s for s in read_expr.free_symbols}.get(axis, sp.Symbol(axis))
+    return symbolic.simplify(write_expr - read_expr.subs(named, named + distance))
 
 
 def common_distance(distances: list[tuple[sp.Basic, ...] | None]) -> tuple[sp.Basic, ...] | None:
@@ -720,6 +728,25 @@ def region_setup(
             start, end, step = domain
             smt = (start, end, step, bound - set(axes), axes[0])
     return statements, params_of, bound, smt
+
+
+def shift_separates(
+    write_dims: list[tuple[Any, Any, Any]],
+    read_dims: list[tuple[Any, Any, Any]],
+    axis_names: set[str],
+    params: set[str],
+) -> bool:
+    """Whether two point accesses never meet: one dimension forces the only distance along an axis at which they can
+    (:func:`forced_shift`), and another is provably apart at that distance (``out[i, i // 2 + 1]`` against
+    ``out[i, i // 2 + 2]``). Only pairs whose indices vary in that one axis alone are decided."""
+    pairs = [(parsed_bound(w[0]), parsed_bound(r[0])) for w, r in zip(write_dims, read_dims)]
+    varying = set().union(*(bound_names(w) | bound_names(r) for w, r in pairs)) & (axis_names | params)
+    if len(varying) != 1 or not varying <= axis_names:
+        return False
+    axis = next(iter(varying))
+    hits = [(w, r) for w, r in pairs if axis in bound_names(w) | bound_names(r)]
+    distance = forced_shift(hits, axis)
+    return distance is not None and any(shifted_gap(w, r, axis, distance).is_nonzero is True for w, r in pairs)
 
 
 def statement_dependences(

@@ -9,6 +9,7 @@ no member program shows alone: the WCR read, the ordering edge and the symbol ch
 """
 
 import dace
+from dace import subsets
 from dace.sdfg import nodes
 from dace.sdfg.sdfg import InterstateEdge
 from dace.sdfg.state import LoopRegion, SDFGState
@@ -18,6 +19,8 @@ from dace.transformation.passes.canonicalize.dependences import (
     Statement,
     components,
     dependences,
+    pair_distance,
+    subsets_may_overlap,
 )
 
 N = dace.symbol("N")
@@ -399,3 +402,15 @@ def test_a_slot_and_a_symbolic_index_that_may_meet_stay_one_component():
     loop = top_loop(sdfg)
     statements, deps = dependences(loop, (loop.loop_variable,))
     assert len(components(statements, deps)) == 1
+
+
+def test_an_axis_named_in_several_dimensions_keeps_its_forced_distance():
+    """``out[i, i // 2 + 1, i // 2 + 1]`` against ``out[i, i // 2 + 1, 0]``: the first dimension forces distance 0,
+    which the floored dimensions cannot move, and ``i // 2 + 2`` is provably apart from ``i // 2 + 1`` there
+    (canonicalize_compound_nest lost all three of its maps to unknown distances)."""
+    write = subsets.Range.from_string("i, py_floor(i, 2) + 1, py_floor(i, 2) + 1")
+    read = subsets.Range.from_string("i, py_floor(i, 2) + 1, 0")
+    assert pair_distance(write, read, ("i",), {}, {"i"}) == (0,)
+    apart = subsets.Range.from_string("i, py_floor(i, 2) + 1, py_floor(i, 2) + 2")
+    assert not subsets_may_overlap(write, apart, {"i"}, set(), None)
+    assert subsets_may_overlap(write, read, {"i"}, set(), None)
