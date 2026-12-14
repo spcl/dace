@@ -1288,16 +1288,12 @@ def reaching_writes(
         # Copy-backs: the copy into the original array reads the transient the map filled.
         # The rewrite writes the target in place, so the analysis records the copy as reading the target's
         # subset: the value lands there either way. Member EliminateCopyBack refuses what in_place refuses.
+        back_uses = Counter() if fill_only else uses_of(owner)
         for state in [] if fill_only else owner.states():
-            uses = Counter(node.data for inner in owner.states() for node in inner.data_nodes())
-            for region in owner.all_control_flow_regions():
-                uses.update(region.used_symbols(all_symbols=True, with_contents=False))
-            for edge in owner.all_interstate_edges():
-                uses.update(edge.data.free_symbols)
             for transient in list(state.data_nodes()):
                 if transient not in state.nodes():
                     continue
-                back = copy_back_match(state, owner, transient, uses)
+                back = copy_back_match(state, owner, transient, back_uses)
                 if back is None:
                     continue
                 if wcr_writer(back.copy_edge) or nested_symbol_mapping_differs(state, back.copy_edge):

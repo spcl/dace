@@ -1,6 +1,8 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
 """Shared reaching-write analysis for the value-forwarding family (ticket 10-A, template A)."""
 
+from unittest import mock
+
 import numpy as np
 from eliminate_copy_back_test import deposit, row_update
 from fill_through_copies_test import fill_then_copies_sdfg
@@ -262,6 +264,23 @@ def test_fill_only_forwards_fills_never_copies():
     shifted.validate()
 
 
+def test_reaching_writes_scans_the_container_uses_once_per_sdfg():
+    sdfg = dace.SDFG("many_states")
+    sdfg.add_array("a", [4], dace.float64)
+    previous = None
+    for index in range(6):
+        state = sdfg.add_state(f"s{index}", is_start_block=previous is None)
+        state.add_nedge(state.add_read("a"), state.add_write("a"), dace.Memlet("a[0:4]"))
+        if previous is not None:
+            sdfg.add_edge(previous, state, dace.InterstateEdge())
+        previous = state
+
+    with mock.patch.object(vf, "uses_of", autospec=True, side_effect=vf.uses_of) as uses_of:
+        vf.reaching_writes(sdfg, scopes=False)
+
+    assert uses_of.call_count == 1
+
+
 if __name__ == "__main__":
     test_offset_copy_finds_shifted_source()
     test_copy_map_finds_column_source()
@@ -283,6 +302,7 @@ if __name__ == "__main__":
     test_forward_values_copy_back()
     test_forward_values_scopes_threading()
     test_fill_only_forwards_fills_never_copies()
+    test_reaching_writes_scans_the_container_uses_once_per_sdfg()
 
 
 def nest_with_copy(name: str, read_by_condition: bool) -> dace.SDFG:
