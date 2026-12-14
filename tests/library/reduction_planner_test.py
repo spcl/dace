@@ -1,6 +1,8 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
 """The GPU reduction planner reads neighboring dimensions as one only where they are one run of memory."""
 
+import pytest
+
 import dace
 from dace.libraries.standard.reduction_planner import get_reduction_schedule
 
@@ -34,8 +36,14 @@ def test_vectorized_loads_only_at_the_widths_the_expansion_emits():
         assert not planned([4, 256], [256, 1], [1], dtype).vectorize
 
 
+def test_a_reduction_with_no_non_degenerate_axis_is_refused():
+    with pytest.raises(ValueError, match="no non-degenerate axis"):
+        planned([1, 8], [8, 1], [])
+
+
 if __name__ == "__main__":
     test_a_pooling_window_keeps_its_two_reduced_axes_apart()
     test_contiguous_reduced_axes_are_read_as_one()
     test_kept_dimensions_a_row_apart_stay_apart()
     test_vectorized_loads_only_at_the_widths_the_expansion_emits()
+    test_a_reduction_with_no_non_degenerate_axis_is_refused()

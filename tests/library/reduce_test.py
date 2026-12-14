@@ -1,4 +1,4 @@
-# Copyright 2019-2025 ETH Zurich and the DaCe authors. All rights reserved.
+# Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
 import itertools
 
 import numpy as np
@@ -178,8 +178,24 @@ def test_device_reduce_through_connectors_computes_the_sum():
     assert np.allclose(out.get(), A.get().sum())
 
 
+def test_the_openmp_expansion_refuses_a_struct_element():
+    sdfg = SDFG("openmp_struct_reduce")
+    element = dace.struct("Pair", a=dace.float64)
+    sdfg.add_array("A", [8], element)
+    sdfg.add_array("out", [1], element)
+    state = sdfg.add_state()
+    node = std.Reduce("reduce_sum", wcr="lambda a, b: a + b", axes=[0], identity=0)
+    node.implementation = "CPU"
+    state.add_node(node)
+    state.add_edge(state.add_read("A"), None, node, "_in", Memlet("A[0:8]"))
+    state.add_edge(node, "_out", state.add_write("out"), None, Memlet("out[0]"))
+    with pytest.raises(NotImplementedError, match="scalar element types"):
+        sdfg.expand_library_nodes()
+
+
 if __name__ == "__main__":
     for params in itertools.product(_impls, _case_params):
         test_multidim_gpu(params[0], params[1])
     test_library_node_expand_reduce_pure()
     test_pure_seq_row_sums_in_a_map()
+    test_the_openmp_expansion_refuses_a_struct_element()

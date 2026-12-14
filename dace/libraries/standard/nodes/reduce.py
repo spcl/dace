@@ -787,11 +787,10 @@ class ExpandReduceOpenMP(pm.ExpandTransformation):
 
         # Scalar element types only; a struct / vector / pointer dtype has no OpenMP reduction.
         if type(input_data.dtype) is not dtypes.typeclass or type(output_data.dtype) is not dtypes.typeclass:
-            warnings.warn(
-                "Reduction element type %s -> %s is not a scalar type, using the pure expansion"
-                % (input_data.dtype, output_data.dtype)
+            raise NotImplementedError(
+                f"Reduce {node.label}: the OpenMP expansion takes scalar element types, got "
+                f"{input_data.dtype} -> {output_data.dtype}, select the 'pure' implementation for this node"
             )
-            return ExpandReducePure.expansion(node, state, sdfg)
 
         redtype = detect_reduction_type(node.wcr, openmp=True)
 
@@ -1703,13 +1702,17 @@ class ExpandReduceGPUAuto(pm.ExpandTransformation):
 
         partial_identity = dtypes.reduction_identity(raw_output_data.dtype.base_type, redtype)
         if partial_identity is None:
-            warnings.warn(f"Cannot use GPUAuto expansion: {redtype} has no neutral partial value. Falling back to Pure")
-            return ExpandReducePure.expansion(node, state, sdfg)
+            raise NotImplementedError(
+                f"Reduce {node.label}: the GPUAuto expansion needs a neutral partial value, {redtype} on "
+                f"{raw_output_data.dtype.base_type} has none, select the 'pure' implementation for this node"
+            )
 
         # Standardize and squeeze axes
         axes = node.axes if node.axes is not None else list(range(len(inedge.data.subset)))
         # this removes reduction of size 1 axes from the list
         axes = [axis for axis in axes if axis in isqdim]
+        if not axes:  # Degenerate reduction: a copy, with no device schedule to plan
+            return ExpandReducePure.expansion(node, state, sdfg)
 
         # Describe the actual input region to the planner, whether it is an array or a view. The
         # connector supplies the subset's starting offset; its shape and descriptor-stride × memlet-step
