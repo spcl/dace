@@ -865,32 +865,37 @@ def self_feeds(state: SDFGState, edge: Any, name: str) -> list[subsets.Range] | 
     return fed or None
 
 
-def read_subsets(sdfg: SDFG, name: str) -> list[tuple[subsets.Range, list[subsets.Range] | None]] | None:
-    """Every subset of ``name`` read in ``sdfg``'s dataflow, each with the subsets of ``name`` alone it feeds
-    (:func:`self_feeds`), or ``None`` where a read is not a range, control flow reads ``name`` or a view binds it."""
-    if any(name in control_reads(region) for region in sdfg.all_control_flow_regions()):
-        return None
-    found = []
+ReadRows = list[tuple[subsets.Range, list[subsets.Range] | None]]
+
+
+def read_subsets(sdfg: SDFG) -> dict[str, ReadRows | None]:
+    """Every subset of each array read in ``sdfg``'s dataflow, each with the subsets of that array alone it feeds
+    (:func:`self_feeds`), gathered in one walk; ``None`` for an array whose read is not a range, that control flow
+    reads or that a view binds. Arrays nothing reads are absent."""
+    blocked: dict[str, None] = {}
+    for region in sdfg.all_control_flow_regions():
+        blocked.update(dict.fromkeys(control_reads(region)))
+    found: dict[str, ReadRows | None] = {}
     for state in sdfg.states():
         for node in state.data_nodes():
-            desc = node.desc(sdfg)
-            if isinstance(desc, data.View) and any(e.data.data == name for e in state.all_edges(node)):
-                return None
-            if node.data != name:
+            if isinstance(node.desc(sdfg), data.View):
+                blocked.update(dict.fromkeys(e.data.data for e in state.all_edges(node)))
+            if found.get(node.data, []) is None:
                 continue
             for edge in state.out_edges(node):
                 if edge.data.is_empty():
                     continue
                 subset = edge.data.get_src_subset(edge, state)
                 if not isinstance(subset, subsets.Range):
-                    return None
-                found.append((subset, self_feeds(state, edge, name)))
+                    found[node.data] = None
+                    break
+                found.setdefault(node.data, []).append((subset, self_feeds(state, edge, node.data)))
+    for name in blocked:
+        found[name] = None
     return found
 
 
-def axis_rows(
-    reads: list[tuple[subsets.Range, list[subsets.Range] | None]], axis: int, bound: set[str], facts: symbolic.Facts
-) -> Rows | None:
+def axis_rows(reads: ReadRows, axis: int, bound: set[str], facts: symbolic.Facts) -> Rows | None:
     """The live rows of one axis: the hull of the reads that feed anything but the array itself, grown by each read
     that feeds the array at rows that may be live, to a fixed point; ``None`` when a needed read's rows are not
     decidable (a symbol some scope rebinds) or nothing outside the array reads it."""
@@ -932,16 +937,16 @@ def axis_rows(
     return rows
 
 
-def live_rows(sdfg: SDFG, name: str, bound: set[str]) -> tuple[int, Rows] | None:
+def live_rows(
+    sdfg: SDFG, name: str, bound: set[str], reads: dict[str, ReadRows | None], facts: symbolic.Facts
+) -> tuple[int, Rows] | None:
     """The first axis of ``name`` whose live rows (:func:`axis_rows`) lie strictly inside its extent, with them; else
-    ``None``."""
-    desc = sdfg.arrays[name]
-    facts = sdfg.facts()
-    reads = read_subsets(sdfg, name)
-    if not reads:
+    ``None``. ``reads`` is :func:`read_subsets` of ``sdfg``, ``facts`` its facts."""
+    read = reads.get(name)
+    if not read:
         return None
-    for axis, extent in enumerate(desc.shape):
-        rows = axis_rows(reads, axis, bound, facts)
+    for axis, extent in enumerate(sdfg.arrays[name].shape):
+        rows = axis_rows(read, axis, bound, facts)
         if rows is not None and inside(rows, extent, facts):
             return axis, rows
     return None
@@ -1451,9 +1456,10 @@ def element_liveness(sdfg: SDFG, peel: bool = True) -> list[Liveness]:
         loops = [region for region in sd.all_control_flow_regions() if isinstance(region, LoopRegion)]
 
         row_of: dict[str, tuple[int, Rows]] = {}
+        rows_read = read_subsets(sd)
         for name, desc in sd.arrays.items():
             if type(desc) is data.Array and desc.transient and desc.shape:
-                rows = live_rows(sd, name, reads.bound)
+                rows = live_rows(sd, name, reads.bound, rows_read, facts)
                 if rows is not None:
                     row_of[name] = rows
 
@@ -1714,7 +1720,7 @@ def shrink_write(sd: SDFG, state: SDFGState, edge: Any, live: subsets.Range) -> 
         return narrow_to_kept(state, edge, kept)
     reads = Reads(sd)
     reads.boxes = reads.gather()
-    found = live_rows(sd, edge.dst.data, reads.bound)
+    found = live_rows(sd, edge.dst.data, reads.bound, read_subsets(sd), sd.facts())
     if found is None:
         # No row analysis fires: narrow the write to the live box itself.
         current = edge.data.get_dst_subset(edge, state)

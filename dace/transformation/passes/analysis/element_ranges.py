@@ -396,7 +396,11 @@ def scatter_rows(state: SDFGState, edge: Any) -> list[Interval] | None:
         owner, target = outer[0], outer[1]
     reads = Reads(owner)
     reads.gather()
-    live = dre.live_rows(owner, target, reads.bound) if owner.arrays[target].transient else None
+    live = (
+        dre.live_rows(owner, target, reads.bound, dre.read_subsets(owner), owner.facts())
+        if owner.arrays[target].transient
+        else None
+    )
     out: list[Interval] = []
     for store_state, store in stores:
         written = store.data.get_dst_subset(store, store_state)
