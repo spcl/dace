@@ -2984,8 +2984,9 @@ def _find_scan_update_tasklet(
         if update is None:
             continue
         op = update.op
-        in_edges = [e for e in state.in_edges(node) if e.data is not None and not e.data.is_empty()]
-        out_edges = [e for e in state.out_edges(node) if e.data is not None and not e.data.is_empty()]
+        # A dependency token edge (no connector) orders the tasklet but carries no operand.
+        in_edges = [e for e in state.in_edges(node) if e.dst_conn is not None and not e.data.is_empty()]
+        out_edges = [e for e in state.out_edges(node) if e.src_conn is not None and not e.data.is_empty()]
         if len(out_edges) != 1:
             continue
         # The rewrite replaces the whole expression by the delta: every input must be a bare operand of ``op``.
