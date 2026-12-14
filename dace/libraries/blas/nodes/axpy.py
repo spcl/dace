@@ -11,7 +11,7 @@ from dace import memlet as mm
 from dace.codegen.common import sym2cpp
 from dace.frontend.common import op_repository as oprepo
 from dace.libraries import hip_dialect
-from dace.libraries.blas import blas_helpers, block, environments, gpu_dialect
+from dace.libraries.blas import blas_helpers, block, environments
 from dace.libraries.standard.environments.cuda import CUDA
 from dace.ordered import OrderedSet
 from dace.transformation.transformation import ExpandTransformation
@@ -157,13 +157,13 @@ class ExpandAxpyMKL(ExpandTransformation):
 
 
 @dace.library.expansion
-class ExpandAxpyGPUBLAS(ExpandTransformation):
+class ExpandAxpyCuBLAS(ExpandTransformation):
     """cuBLAS ``cublas?axpy(handle, n, &alpha, X, incX, Y, incY)`` with a prior ``copy`` into ``_res``."""
 
-    environments = []
+    environments = [environments.cublas.cuBLAS]
 
-    @classmethod
-    def expansion(cls, node, parent_state, parent_sdfg, **kwargs):
+    @staticmethod
+    def expansion(node, parent_state, parent_sdfg, **kwargs):
         node.validate(parent_sdfg, parent_state)
         x_outer = parent_sdfg.arrays[next(parent_state.in_edges_by_connector(node, "_x")).data.data]
         dtype = x_outer.dtype.base_type
@@ -177,13 +177,12 @@ class ExpandAxpyGPUBLAS(ExpandTransformation):
             return ExpandAxpyVectorized.expansion(node, parent_state, parent_sdfg, **kwargs)
         sx, sy = _axpy_strides(node, parent_sdfg, parent_state)
         n, a = node.n, node.a
-        code = cls.environments[0].handle_setup_code(node)
-        code += gpu_dialect.host_scalar_mode(
-            cls.dialect,
+        code = environments.cublas.cuBLAS.handle_setup_code(node)
+        code += blas_helpers.cublas_host_scalar_mode(
             f"""
         {dtype.ctype} __alpha = {dtype.ctype}({a});
-        {cls.dialect.func(func, "copy")}({cls.dialect.handle}, {n}, _y, {sy}, _res, {sy});
-        {cls.dialect.func(func, "axpy")}({cls.dialect.handle}, {n}, &__alpha, _x, {sx}, _res, {sy});
+        cublas{func}copy(__dace_cublas_handle, {n}, _y, {sy}, _res, {sy});
+        cublas{func}axpy(__dace_cublas_handle, {n}, &__alpha, _x, {sx}, _res, {sy});
         """,
         )
         return dace.sdfg.nodes.Tasklet(
@@ -191,13 +190,9 @@ class ExpandAxpyGPUBLAS(ExpandTransformation):
         )
 
 
-@dace.library.expansion
-class ExpandAxpyCuBLAS(ExpandAxpyGPUBLAS):
-    environments = [environments.cublas.cuBLAS]
-    dialect = gpu_dialect.CUBLAS
-
-
-ExpandAxpyHipBLAS = hip_dialect.hip_expansion(ExpandAxpyCuBLAS, environments.hipblas.hipBLAS, hip_dialect.BLAS)
+ExpandAxpyHipBLAS = hip_dialect.hip_expansion(
+    "ExpandAxpyHipBLAS", ExpandAxpyCuBLAS, environments.hipblas.hipBLAS, hip_dialect.BLAS
+)
 
 
 @dace.library.expansion

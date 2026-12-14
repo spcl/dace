@@ -11,7 +11,7 @@ from dace import properties, symbolic
 from dace.codegen.common import sym2cpp
 from dace.frontend.common import op_repository as oprepo
 from dace.libraries import hip_dialect
-from dace.libraries.blas import blas_helpers, block, environments, gpu_dialect
+from dace.libraries.blas import blas_helpers, block, environments
 from dace.libraries.blas.nodes import matmul
 from dace.libraries.blas.nodes.gemm import _cast_to_dtype_str, _is_complex
 from dace.libraries.blas.nodes.matmul import _get_matmul_operands
@@ -209,11 +209,11 @@ class ExpandGemvCUDABlock(ExpandTransformation):
 
 
 @dace.library.expansion
-class ExpandGemvGPUBLAS(ExpandTransformation):
-    environments = []
+class ExpandGemvCuBLAS(ExpandTransformation):
+    environments = [environments.cublas.cuBLAS]
 
-    @classmethod
-    def expansion(cls, node: "Gemv", state, sdfg, m=None, n=None, **kwargs):
+    @staticmethod
+    def expansion(node: "Gemv", state, sdfg, m=None, n=None, **kwargs):
         node.validate(sdfg, state)
 
         (
@@ -243,7 +243,7 @@ class ExpandGemvGPUBLAS(ExpandTransformation):
             warnings.warn("Matrix must be contiguous in at least one dimension. Falling back to pure expansion.")
             return ExpandGemvPure.expansion(node, state, sdfg, m=m, n=n, **kwargs)
 
-        trans = cls.dialect.op("N" if transA else "T")
+        trans = "CUBLAS_OP_N" if transA else "CUBLAS_OP_T"
         if not transA:
             m, n = n, m
 
@@ -258,10 +258,9 @@ class ExpandGemvGPUBLAS(ExpandTransformation):
             return ExpandGemvPure.expansion(node, state, sdfg, m=m, n=n, **kwargs)
         # Use the vendor's type name for both the coefficients and the operands. The connectors are
         # dace::complex128 pointers, which do not convert to cuDoubleComplex*.
-        ctype = cls.dialect.ctype(ctype)
         scal_func = func + "scal"
         func += "gemv"
-        call_prefix = cls.environments[0].handle_setup_code(node)
+        call_prefix = environments.cublas.cuBLAS.handle_setup_code(node)
         call_suffix = ""
 
         # Alpha and beta go in as host values, under host pointer mode for this call: under device mode rocBLAS
@@ -281,28 +280,28 @@ class ExpandGemvGPUBLAS(ExpandTransformation):
             beta = f"{dtype.ctype}(_beta)"
 
         # Set pointer mode to host
-        call_prefix += f"""{cls.dialect.check_error}(
-        {cls.dialect.set_pointer_mode}({cls.dialect.handle}, {cls.dialect.pointer_host}));
+        call_prefix += f"""dace::blas::CheckCublasError(
+        cublasSetPointerMode(__dace_cublas_handle, CUBLAS_POINTER_MODE_HOST));
         {dtype.ctype} alpha = {alpha};
         {dtype.ctype} beta = {beta};
         """
-        call_suffix += f"""
-{cls.dialect.check_error}({cls.dialect.set_pointer_mode}({cls.dialect.handle}, {cls.dialect.pointer_device}));
+        call_suffix += """
+dace::blas::CheckCublasError(cublasSetPointerMode(__dace_cublas_handle, CUBLAS_POINTER_MODE_DEVICE));
         """
         alpha = f"({ctype} *)&alpha"
         beta = f"({ctype} *)&beta"
 
         call = f"""
-{cls.dialect.check_error}({cls.dialect.routine(func)}({cls.dialect.handle}, {trans}, {symbolic.symstr(m)}, {symbolic.symstr(n)}, {alpha}, ({ctype} *)_A, {symbolic.symstr(lda)},
+dace::blas::CheckCublasError(cublas{func}(__dace_cublas_handle, {trans}, {symbolic.symstr(m)}, {symbolic.symstr(n)}, {alpha}, ({ctype} *)_A, {symbolic.symstr(lda)},
              ({ctype} *)_x, {symbolic.symstr(strides_x[0])}, {beta}, ({ctype} *)_y, {symbolic.symstr(strides_y[0])}));
                 """
         # Same empty-contraction hazard as the cblas path, scaled on the device: cuBLAS also
         # returns early for a zero dimension and leaves ``_y`` unwritten. ``scal`` applies the
         # ``beta`` the skipped call owed, under whichever pointer mode this branch set up.
-        y_len, contracted = (n, m) if trans == cls.dialect.op("T") else (m, n)
+        y_len, contracted = (n, m) if trans == "CUBLAS_OP_T" else (m, n)
         if zero_extent_may_occur(contracted):
             scal = f"""
-{cls.dialect.check_error}({cls.dialect.routine(scal_func)}({cls.dialect.handle}, {symbolic.symstr(y_len)}, {beta}, ({ctype} *)_y, {symbolic.symstr(strides_y[0])}));
+dace::blas::CheckCublasError(cublas{scal_func}(__dace_cublas_handle, {symbolic.symstr(y_len)}, {beta}, ({ctype} *)_y, {symbolic.symstr(strides_y[0])}));
                 """
             call = f"if (({symbolic.symstr(contracted)}) <= 0) {{{scal}}} else {{{call}}}"
         code = call_prefix + call + call_suffix
@@ -462,13 +461,9 @@ class ExpandGemvPBLAS(ExpandTransformation):
         return sdfg
 
 
-@dace.library.expansion
-class ExpandGemvCuBLAS(ExpandGemvGPUBLAS):
-    environments = [environments.cublas.cuBLAS]
-    dialect = gpu_dialect.CUBLAS
-
-
-ExpandGemvHipBLAS = hip_dialect.hip_expansion(ExpandGemvCuBLAS, environments.hipblas.hipBLAS, hip_dialect.BLAS)
+ExpandGemvHipBLAS = hip_dialect.hip_expansion(
+    "ExpandGemvHipBLAS", ExpandGemvCuBLAS, environments.hipblas.hipBLAS, hip_dialect.BLAS
+)
 
 
 @dace.library.node

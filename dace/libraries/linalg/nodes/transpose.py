@@ -408,7 +408,7 @@ class ExpandTransposeCuBLAS(ExpandTransposeGPUBLAS):
 
 
 ExpandTransposeHipBLAS = hip_dialect.hip_expansion(
-    ExpandTransposeCuBLAS, blas_environments.hipblas.hipBLAS, hip_dialect.BLAS
+    "ExpandTransposeHipBLAS", ExpandTransposeCuBLAS, blas_environments.hipblas.hipBLAS, hip_dialect.BLAS
 )
 
 

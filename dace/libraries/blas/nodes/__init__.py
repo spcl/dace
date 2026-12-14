@@ -3,9 +3,6 @@ from .matmul import MatMul
 from .dot import Dot
 from .gemv import Gemv
 from .gemm import Gemm
-from .symm import Symm
-from .syrk import Syrk
-from .syr2k import Syr2k
 from .ger import Ger
 from .batched_matmul import BatchedMatMul
 
@@ -17,3 +14,6 @@ from .scal import Scal
 
 # BLAS Level-2 additions.
 from .symv import Symv
+from .symm import Symm
+from .syrk import Syrk
+from .syr2k import Syr2k

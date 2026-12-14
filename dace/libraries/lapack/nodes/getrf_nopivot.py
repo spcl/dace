@@ -213,9 +213,10 @@ cusolverDn{func}getrf(__dace_cusolverDn_handle, {n}, {n}, __dace_lu, {n}, __dace
 
 #: The cuSolverDn expansion stages its operand through cuBLAS ``geam`` transposes, so it is renamed as BLAS code too.
 ExpandGetrfNoPivotHipSolverDn = hip_dialect.hip_expansion(
+    "ExpandGetrfNoPivotHipSolverDn",
     ExpandGetrfNoPivotCuSolverDn,
     environments.hipsolverdn.hipSolverDn,
-    (("cusolverDn", "hipsolverDn"),) + hip_dialect.BLAS,
+    {"cusolverDn": "hipsolverDn", **hip_dialect.BLAS},
 )
 ExpandGetrfNoPivotHipSolverDn.environments = [environments.hipsolverdn.hipSolverDn, blas_environments.hipblas.hipBLAS]
 

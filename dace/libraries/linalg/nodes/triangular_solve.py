@@ -220,7 +220,7 @@ def device_copy_code(ops: Operands, n, columns) -> str:
 
 
 ExpandTriangularSolveHipBLAS = hip_dialect.hip_expansion(
-    ExpandTriangularSolveCuBLAS, blas_environments.hipblas.hipBLAS, hip_dialect.BLAS
+    "ExpandTriangularSolveHipBLAS", ExpandTriangularSolveCuBLAS, blas_environments.hipblas.hipBLAS, hip_dialect.BLAS
 )
 
 

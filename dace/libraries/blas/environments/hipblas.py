@@ -6,19 +6,18 @@ from dace.libraries.blas.environments.cublas import cuBLAS
 
 @dace.library.environment
 class hipBLAS:
-    """cuBLAS in the HIP dialect: the same header and handle, linked against hipBLAS."""
-
     cmake_minimum_version = None
     cmake_packages = []
     cmake_variables = {}
     cmake_includes = []
     cmake_libraries = ["hipblas"]
-    cmake_compile_flags = []
+    # The HIP headers require a platform macro when the compiler is not hipcc
+    cmake_compile_flags = ["-D__HIP_PLATFORM_AMD__"]
     cmake_link_flags = []
     cmake_files = []
 
-    headers = cuBLAS.headers
-    state_fields = ["dace::blas::CublasHandle hipblas_handle;"]
+    headers = {"frame": ["../include/dace_hipblas.h"], "cuda": ["../include/dace_hipblas.h"]}
+    state_fields = ["dace::blas::HipblasHandle hipblas_handle;"]
     init_code = ""
     finalize_code = ""
     dependencies = []
