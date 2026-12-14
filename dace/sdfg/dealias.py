@@ -742,13 +742,14 @@ def _restate_container(
                         other = move(Memlet(data=name, subset=copy.deepcopy(other))).subset
                     edge.data = move(memlet)
                     edge.data.other_subset = other
-            elif memlet.other_subset is not None and any(
+            elif not memlet.is_empty() and any(
                 # A copy into or out of a scope names the container only at the far end of its path
                 isinstance(n, nd.AccessNode) and n.data == name
                 for n in (state.memlet_path(edge)[0].src, state.memlet_path(edge)[-1].dst)
             ):
-                stand_in = Memlet(data=name, subset=copy.deepcopy(memlet.other_subset))
-                memlet.other_subset = move(stand_in).subset
+                # No other subset means the whole old container, which is no longer the whole new one
+                other = memlet.other_subset or subsets.Range.from_array(old_desc)
+                memlet.other_subset = move(Memlet(data=name, subset=copy.deepcopy(other))).subset
 
     sdfg.arrays[name] = new_desc
 
