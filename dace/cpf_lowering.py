@@ -1734,7 +1734,8 @@ HIP_BASE_HEADERS: tuple[str, ...] = (
 #: What a CUDA unit adds to :data:`BASE_HEADERS`, on the same footing: both ship with the CUDA toolkit.
 #: Cooperative groups carry a megakernel's grid barrier (``Sync`` of the grid scope). The ``<cuda/std/...>``
 #: headers (libcu++, part of CCCL) carry the ``__host__ __device__`` complex type and math the device unit
-#: spells its kernels with (:func:`cuda_std_spell_out`).
+#: spells its kernels with (:func:`cuda_std_spell_out`). Only headers libcu++ has shipped since CUDA 12.0:
+#: ``<cuda/std/cstdlib>`` came later, and ``<cuda/std/cmath>`` already holds the integer ``abs``.
 CUDA_BASE_HEADERS: tuple[str, ...] = (
     "<cuda_runtime.h>",
     "<cuda_bf16.h>",
@@ -1742,7 +1743,6 @@ CUDA_BASE_HEADERS: tuple[str, ...] = (
     "<cooperative_groups.h>",
     "<cuda/std/complex>",
     "<cuda/std/cmath>",
-    "<cuda/std/cstdlib>",
     "<cuda/std/limits>",
 )
 
