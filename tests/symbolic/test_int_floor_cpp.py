@@ -8,12 +8,14 @@ an SDFG string.
 """
 
 import numpy as np
+import pytest
 
 import dace
 from dace import symbolic
 from dace.symbolic import symstr
 
 N = dace.symbol("N")
+P = dace.symbol("P", positive=True)
 
 
 def test_floor_division_in_an_sdfg_string_is_int_floor():
@@ -81,6 +83,36 @@ def test_floor_division_negative_operand_in_symbol_assignment():
     assert B.sum() == (2 - 9) // 2 + 5
 
 
+@pytest.mark.parametrize("numerator,divisor", [(N - 9, 2), (N + 1, 4), (2 * N + 3, 2), (N + 1, -3)])
+def test_floor_division_of_a_sum_on_symbols_is_py_floor(numerator, divisor):
+    """Reproducer: sympy splits ``(N - 9) / 2``, and the printed ``floor(int_floor(N, 2) - 9/2)`` was wrong."""
+    printed = symstr(numerator // divisor)
+    assert "floor(" not in printed.replace("py_floor(", "")
+    expr = symbolic.pystr_to_symbolic(printed)
+    for n in range(-9, 10):
+        assert expr.subs(N, n) == numerator.subs(N, n) // divisor
+
+
+def test_py_floor_simplifies_where_it_is_exact():
+    nonnegative = dace.symbol("K", nonnegative=True)
+    assert symbolic.py_floor(N, -1) == -N
+    assert symbolic.py_floor(2 * N + 3, 2) == N + 1
+    assert symbolic.py_floor(-nonnegative, -2).func is symbolic.int_floor
+    assert symbolic.py_floor(N - 9, 2).func is symbolic.py_floor
+
+
+@dace.program
+def floor_indexed_by_sign(A: dace.int64[16], B: dace.int64[2]):
+    B[0] = A[P // 4]
+    B[1] = A[N // 4 + 4]
+
+
+def test_frontend_divides_in_c_only_for_a_positive_symbol():
+    code = floor_indexed_by_sign.to_sdfg().generate_code()[0].clean_code
+    assert "(P / 4)" in code
+    assert "py_floor(N, 4)" in code
+
+
 if __name__ == "__main__":
     test_floor_division_in_an_sdfg_string_is_int_floor()
     test_floor_division_on_symbols_is_py_floor_and_round_trips()
@@ -89,3 +121,9 @@ if __name__ == "__main__":
     test_explicit_int_floor_keeps_its_name_in_python_and_divides_in_cpp()
     test_floor_division_negative_operand_in_memlet_index()
     test_floor_division_negative_operand_in_symbol_assignment()
+    test_floor_division_of_a_sum_on_symbols_is_py_floor(N - 9, 2)
+    test_floor_division_of_a_sum_on_symbols_is_py_floor(N + 1, 4)
+    test_floor_division_of_a_sum_on_symbols_is_py_floor(2 * N + 3, 2)
+    test_floor_division_of_a_sum_on_symbols_is_py_floor(N + 1, -3)
+    test_py_floor_simplifies_where_it_is_exact()
+    test_frontend_divides_in_c_only_for_a_positive_symbol()

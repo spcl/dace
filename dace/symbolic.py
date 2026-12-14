@@ -1242,11 +1242,18 @@ class py_floor(sympy.Function):
             return x // y
         if y.is_Number and y == 1:
             return x
+        if y.is_Number and y == -1:
+            return -x
         quotient = x / y
         if quotient.is_integer:
             return quotient
-        if x.is_nonnegative and y.is_positive:
+        if (x.is_nonnegative and y.is_positive) or (x.is_nonpositive and y.is_negative):
             return int_floor(x, y)
+        # Whole multiples of an integer divisor leave the floor exactly: (2*N + 3) // 2 == N + 3 // 2
+        if y.is_Integer and x.is_Add:
+            whole = sympy.Add(*(term for term in x.args if (term / y).is_integer))
+            if whole != 0:
+                return whole / y + py_floor(x - whole, y)
 
     def _eval_is_integer(self):
         return True
@@ -1668,6 +1675,12 @@ def sympy_intdiv_fix(expr):
             m = floor.match(sympy.floor(e / b))
             if m is not None:
                 nexpr = nexpr.subs(floor, py_floor(m[e], m[b]))
+                processed += 1
+                continue
+            # sympy distributes the division of a sum, e.g. "(N - 9) // 2" is "floor(N/2 - 9/2)": recombine it
+            numerator, denominator = sympy.fraction(sympy.together(floor.args[0]))
+            if denominator != 1 and numerator.is_integer and denominator.is_integer:
+                nexpr = nexpr.subs(floor, py_floor(numerator, denominator))
                 processed += 1
                 continue
     return nexpr
