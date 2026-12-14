@@ -379,3 +379,23 @@ if __name__ == "__main__":
     test_interstate_array_read_is_kept_when_block_also_writes_via_memlet()
     test_dependences_are_deterministic()
     print("dependences tests ok")
+
+
+K = dace.symbol("K")
+
+
+@dace.program
+def guarded_slot_then_symbolic_read(a: dace.float64[N], b: dace.float64[N], x: dace.float64[4], f: dace.int64):
+    for i in range(N):
+        if f != 0 and K == 2:
+            x[1] = a[i] * 0.002
+        b[i] = a[i] * x[K - 1]
+
+
+def test_a_slot_and_a_symbolic_index_that_may_meet_stay_one_component():
+    """``x[1]`` and ``x[K - 1]`` meet at ``K = 2``: ``2 - K`` is no proof of disjointness, so the store and the read
+    stay in one loop (distributing them made every iteration read the last iteration's ``x[1]``, race_free_forms)."""
+    sdfg = guarded_slot_then_symbolic_read.to_sdfg(simplify=True)
+    loop = top_loop(sdfg)
+    statements, deps = dependences(loop, (loop.loop_variable,))
+    assert len(components(statements, deps)) == 1

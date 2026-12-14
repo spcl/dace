@@ -475,7 +475,8 @@ def indices_disjoint(first: sp.Basic, second: sp.Basic, axis_names: set[str], pa
     first, second = symbolic.equalize_symbols(first, second)
     varying = (bound_names(first) | bound_names(second)) & (axis_names | params)
     if not varying:
-        return symbolic.simplify(first - second) != 0
+        # Provably nonzero only: ``2 - k != 0`` holds as an expression, yet ``x[1]`` and ``x[k - 1]`` meet at k = 2
+        return symbolic.simplify(first - second).is_nonzero is True
     axes_here = (bound_names(first) | bound_names(second)) & axis_names
     if len(axes_here) != 1:
         return False

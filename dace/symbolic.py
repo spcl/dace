@@ -1130,7 +1130,8 @@ def provably_equal(a: Any, b: Any) -> bool:
     which compares structure only, this simplifies the difference, so ``2 * (N + 1)`` equals ``2 * N + 2``.
     """
     a, b = equalize_symbols(pystr_to_symbolic(a), pystr_to_symbolic(b))
-    return bool(simplify(a - b) == 0)
+    # Identical spellings need no simplification, the common case at every caller
+    return a == b or bool(simplify(a - b) == 0)
 
 
 def evaluate(expr: SymbolicType | int | float, symbols: dict[symbol | str, int | float]) -> int | float | numpy.number:
