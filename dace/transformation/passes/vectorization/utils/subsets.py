@@ -26,7 +26,7 @@ def infer_edge_endpoints(
     """``(src_data_name, src_subset, dst_data_name, dst_subset)`` for a memlet edge, both endpoints
     inferred.
 
-    Per user direction 2026-06-10 (design 3.7 + 3.8.3): classifiers and validators should ALWAYS
+    Classifiers and validators should ALWAYS
     know both real array names + subsets, not just the one matching ``memlet.data``. Centralises the
     "which side is which" reasoning so call sites don't reimplement the lookup.
 

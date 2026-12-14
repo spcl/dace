@@ -1,8 +1,7 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
 """Boolean predicates and defensive assertions on maps / SDFGs.
 
-Policy (locked): ``assert_X`` siblings kept alongside their ``X`` counterparts; every
-loud-failure helper stays available. Removing them shifts silent corruption into the pipeline.
+Loud-failure helpers stay available, since dropping them turns a refusal into silent corruption in the pipeline.
 """
 
 import ast

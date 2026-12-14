@@ -28,8 +28,7 @@ Two rewrites, in order:
    the bypass cannot carry along.
 
 The pass is body-NSDFG-scoped: the outer SDFG's ``AN -> AN`` edges may
-be scatter / gather staging, so they stay untouched. Mirrors
-:class:`EliminateDeadCopies`'s scoping.
+be scatter / gather staging, so they stay untouched.
 """
 
 import copy
@@ -51,9 +50,6 @@ from dace.transformation.passes.vectorization.utils.pass_invariants import (
     no_duplicate_connector_edges,
     no_memlet_dim_mismatch,
 )
-
-# is_assign_tasklet was previously imported from emit_tile_ops (deleted in the walker-primary
-# migration). The matcher is inlined below.
 
 
 def is_assign_tasklet(t: dace.nodes.Node) -> bool:

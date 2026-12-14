@@ -9,10 +9,11 @@ per-tile-subset access through a fresh transient shaped per the per-dim lattice 
 * >=1 dim in {LINEAR, AFFINE, REPLICATE, MODULAR} -> ``(K_0, ..., K_{K-1})`` Array
   transient. AN -> TileGather -> transient (read) / transient -> TileScatter -> AN (write).
 * Any dim GATHER -> same tile-shape transient; TileGather / TileScatter carries
-  ``gather_dims=...`` + variable-shape ``_idx_<d>`` connectors fed by PreparePerLaneIndices.
+  ``gather_dims=...`` + variable-shape ``_idx_<d>`` connectors fed by index tiles.
 
-Inside-body counterpart of STAGE_GLOBAL_THROUGH_SCALARS_SPEC.md: outer global accesses
-flow through staged transients, lib nodes at the body boundary. No non-transient
+Inside-body counterpart of
+:class:`~dace.transformation.passes.vectorization.stage_global_array_through_scalars.StageGlobalArrayThroughScalars`:
+outer global accesses flow through staged transients, lib nodes at the body boundary. No non-transient
 AccessNode survives mid-body dataflow.
 """
 
@@ -147,8 +148,7 @@ def _libnode_boundary_memlet(other_memlet: Memlet) -> Memlet:
     return Memlet(data=other_memlet.data, subset=copy.deepcopy(other_memlet.subset), dynamic=other_memlet.dynamic)
 
 
-# Legacy ``_topo_sort_access_nodes`` deleted: two-phase staging + classifier-side
-# inference make iteration order irrelevant; plain ``state.nodes()`` is used.
+# Two-phase staging and classifier-side inference make the iteration order irrelevant, so ``state.nodes()`` is used.
 
 
 def stage_constant_access(
@@ -291,7 +291,7 @@ def stage_tile_load(
     :class:`MaskedCopyLibraryNode` for a window the tile copies (:func:`stages_as_masked_copy`), else a
     :class:`TileGather` (a replicated, transposed or broadcast tile, and the gather case, where ``gather_dims`` is
     non-empty and ``idx_sources`` gives per-dim ``_idx_<d>`` AccessNodes, usually from
-    :func:`materialise_per_lane_index_tile`).
+    :func:`~dace.transformation.passes.vectorization.utils.tasklets.materialise_lane_id_index_tile`).
 
     :param state: State holding ``an``.
     :param an: Non-transient AccessNode being staged.
@@ -306,8 +306,7 @@ def stage_tile_load(
     :param dst_shape: Optional bridge descriptor shape, distinct from ``widths``. Used by the
         gather-index builder (:meth:`InsertTileLoadStore._stage_array_read_tile`) to mint a
         full-K ``(W_d if dep else ONE)`` index tile while ``TileGather`` loops only over the dep
-        dims. ``ONE`` markers carry per-tile-dim dependency positionally (design 9.2, user
-        2026-06-14). Default ``widths``.
+        dims. ``ONE`` markers carry per-tile-dim dependency positionally. Default ``widths``.
     :param src_kind: ``TileGather`` source-operand kind. ``"Tile"`` (default) is the per-lane
         indexed read; ``"Scalar"`` broadcasts a volume-1 source across every lane (``tile <-
         a[0]``). ``"Symbol"`` has no ``_src`` connector and is not staged from an AccessNode.
@@ -958,7 +957,7 @@ class InsertTileLoadStore(ppl.Pass):
                     padded_replicate.append(r if r is not None else 1)
                     padded_src_dims.append(d)
                 elif src_arr_strides is None:
-                    # Diagonal, legacy fallback (no strides supplied): pick the first
+                    # Diagonal, no strides supplied: pick the first
                     # dim and leave the basis to the caller / lib-node default.
                     d = dims_for_iv[0]
                     s = record.dim_strides[d]

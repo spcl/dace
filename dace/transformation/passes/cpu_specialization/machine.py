@@ -33,7 +33,7 @@ from pathlib import Path
 #: amortize.
 REFERENCE_CORES = 8
 
-#: Reference values at :data:`REFERENCE_CORES`, i.e. the constants these thresholds used to be.
+#: Reference values at :data:`REFERENCE_CORES`.
 REFERENCE_MIN_WORK_PER_REGION = 256
 REFERENCE_TRANSFER_MIN_ELEMENTS = 262144
 

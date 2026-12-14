@@ -1,7 +1,7 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
 """Resolve mixed-dtype binary tasklets by inserting explicit type-cast tasklets.
 
-The walker-primary tile pipeline locks a single dtype per lib node (design 6.2): a
+The tile pipeline locks a single dtype per lib node: a
 ``TileBinop``'s two operands and its output must all share one dtype. A frontend binop
 whose operands differ in dtype (``int64 + float64``) would otherwise reach
 ``ConvertTaskletsToTileOps`` and hit its ``NotImplementedError`` mixed-dtype guard.

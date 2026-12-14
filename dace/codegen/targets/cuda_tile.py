@@ -77,7 +77,7 @@ __tile__ inline auto int_ceil(A a, B b) {
 }  // namespace dace_tile
 #endif
 """
-#: The bare helper calls the retired ``cpp()`` regexes qualified, by the canonical helper they name.
+#: The bare helper calls a kernel body may contain, mapped to the canonical helper they name.
 #: ``cppunparse`` lowers ``py_floor`` calls and ``//`` itself, so those spell the prelude too.
 LEGACY_HELPER_CALLS = {
     "py_floor": "py_floor",
@@ -144,12 +144,11 @@ class TileScopeQualifier(ast.NodeTransformer):
     """Qualify tile API and helper names in a kernel-body AST before ``cppunparse`` renders it.
 
     The walker spells the Tile C++ API dotted (``ct.load``) and the integer helpers bare
-    (``py_mod``), which C++ reads as ``::``. The retired ``cpp()`` regexes mapped those names on
-    the rendered text; this maps them structurally on the parsed tree -- dotted API roots take
-    ``::``, bare legacy helper calls take the ``dace_tile::`` prelude, ``%`` takes ``c_mod`` and
+    (``py_mod``), which C++ reads as ``::``. This pass maps those names structurally on the parsed tree.
+    Dotted API roots take ``::``, bare legacy helper calls take the ``dace_tile::`` prelude, ``%`` takes ``c_mod`` and
     ``//`` takes ``py_floor`` -- so the text ``cpp()`` sees is already qualified and only its
     template-bracket mapping still fires. Everything else (operators, comparisons, calls such as
-    ``sin`` or ``decltype``) is left for ``cppunparse``, exactly as before.
+    ``sin`` or ``decltype``) is left for ``cppunparse``.
     """
 
     def __init__(self, dialect: Dialect) -> None:

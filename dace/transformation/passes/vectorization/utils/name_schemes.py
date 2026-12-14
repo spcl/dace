@@ -4,7 +4,7 @@
 One owner per class of minted identifier, avoiding the silent mismatch where one site composes a
 name and another parses it differently:
 
-- ``LaneIdScheme`` — per-tile-lane symbols. Canonical (Option B) form = chain of per-dim chunks
+- ``LaneIdScheme`` — per-tile-lane symbols. Canonical form = chain of per-dim chunks
   ``<base>_lane<d>id_<n>`` (one chunk per tile dim, source order); legacy 1D form
   ``<base>_laneid_<n>`` (no dim index) parsed for back-compat as ``<base>_lane0id_<n>``.
 - ``TileNameScheme`` — K-dim tile-transient names (``<base>_tile``, ``<base>_tile_idx``,
@@ -21,7 +21,7 @@ from dace.sdfg import SDFG
 class LaneIdScheme:
     """Owner of the unified per-tile-lane symbol scheme.
 
-    Canonical (Option B) form: ``<base>_lane<d>id_<n>`` per tile dimension ``d``, chained for K>=2
+    Canonical form: ``<base>_lane<d>id_<n>`` per tile dimension ``d``, chained for K>=2
     (one chunk per dim, source order):
 
     - K=1 dim 0 lane 3: ``a_lane0id_3``.
@@ -29,11 +29,10 @@ class LaneIdScheme:
 
     Legacy 1D form ``<base>_laneid_<n>`` parsed as ``<base>_lane0id_<n>``, so callers under either
     scheme classify uniformly. Emit new names via :meth:`make_dim` / :meth:`make_multi`; :meth:`make`
-    keeps the single-arg legacy emit form for back-compat with 1D callers (A.1: infra only; emitters
-    switch in A.2).
+    emits the single-arg legacy form that 1D callers use.
 
-    :cvar LEGACY_SUFFIX: Legacy 1D infix ``_laneid_``. Reserved for substring searches in callers
-        pre-dating Option B; new code should use :meth:`is_lane_fanned` or :meth:`parse`.
+    :cvar LEGACY_SUFFIX: Legacy 1D infix ``_laneid_``. Reserved for substring searches in older
+        callers; new code should use :meth:`is_lane_fanned` or :meth:`parse`.
     """
 
     LEGACY_SUFFIX: str = "_laneid_"
@@ -51,8 +50,8 @@ class LaneIdScheme:
     def make(base: str, lane: int) -> str:
         """Build the legacy 1D lane-encoded name ``<base>_laneid_<lane>``.
 
-        Single-int back-compat shape used by every 1D emitter today. New callers use :meth:`make_dim`
-        / :meth:`make_multi` so the name carries the dim index. A.2 switches legacy emitters over.
+        Single-int shape used by the 1D emitters. New callers use :meth:`make_dim`
+        / :meth:`make_multi` so the name carries the dim index.
 
         :param base: Un-encoded symbol base.
         :param lane: Lane index in the single (innermost) tile dim.
@@ -62,7 +61,7 @@ class LaneIdScheme:
 
     @staticmethod
     def make_dim(base: str, dim: int, lane: int) -> str:
-        """Build a single Option B chunk ``<base>_lane<dim>id_<lane>``.
+        """Build a single chunk ``<base>_lane<dim>id_<lane>``.
 
         :param base: Un-encoded symbol base.
         :param dim: Tile-dim index (0 outermost → innermost).
@@ -146,8 +145,7 @@ class LaneIdScheme:
     def is_lane_fanned(name: str) -> bool:
         """Whether ``name`` carries any per-tile-lane chunk.
 
-        Audit-pass entrypoint (canonical + legacy forms). Replaces the deleted
-        ``TileLaneScheme.is_tilelane``.
+        Audit-pass entrypoint (canonical + legacy forms).
 
         :param name: Name to test.
         :returns: True iff at least one ``_lane<d>id_<n>`` chunk (or legacy ``_laneid_<n>``) present.

@@ -2,7 +2,7 @@
 """Rewrite same-write-set ``if/else`` -> compute-then/compute-else/apply-ITE CFGs.
 
 Arms -> sequential states producing ``_then_<arr>``/``_else_<arr>`` temps; final state
-folds them via symbolic ``ITE`` (:mod:`dace.runtime.include.dace.ITE`), lowered to SIMD
+folds them via symbolic ``ITE`` (``dace/ITE.h``), lowered to SIMD
 blend. Requires two-branch ``if/else``, single-state arms, matching shared-write subsets,
 tasklet/access-node bodies; else raises :class:`NotImplementedError`.
 """
@@ -957,8 +957,7 @@ class SameWriteSetIfElseToITECFG(ppl.Pass):
 
         cond_access = state.add_access(cond_name)
         # Lifted transient flat 1-D ``(N,)``: ``[0]`` for single-element conds, ``[0:N]``
-        # for vector. ``subset_str`` (may be multi-dim ``"j, i"``) was for the legacy
-        # full-source-shape transient only.
+        # for vector.
         if shape == (1,):
             cond_subset = "0"
         elif len(shape) == 1:
@@ -1255,7 +1254,7 @@ class SameWriteSetIfElseToITECFG(ppl.Pass):
         wire_element_reads(sdfg, state, t, element_reads, subset_str)
         cond_access = state.add_access(cond_name)
         # Flat 1-D transient indexing (as in the compound recipe): ``[0]`` single-element,
-        # ``[0:N]`` vector; ``subset_str`` only for the legacy full-source-shape transient.
+        # ``[0:N]`` vector.
         if shape == (1,):
             cond_subset = "0"
         elif len(shape) == 1:

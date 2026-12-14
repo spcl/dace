@@ -1281,7 +1281,7 @@ class ExperimentalCUDACodeGen(TargetCodeGenerator):
     def get_generated_codeobjects(self):
         if cpf_lowering.device():
             # CPF renders one unit: only globals, kernels and launch wrappers; CPF supplies the rest
-            # (see :func:`~dace.codegen.cpf.device_prologue`).
+            # (see :func:`~dace.cpf_lowering.device_entry_prologue`).
             fileheader = CodeIOStream()
             self._frame.generate_fileheader(self._global_sdfg, fileheader, "cuda")
             self._codeobject.code = (

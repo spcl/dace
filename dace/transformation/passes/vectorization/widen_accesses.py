@@ -15,7 +15,7 @@ Algorithm, per tile-tagged body NSDFG:
    touching memlets to ``[0:W_0,...,0:W_{K-1}]``.
 5. Seed per-lane symbols for Bypass-form gathers.
 
-Downstream chain: ``GenerateTileIterationMask`` -> ``InsertTileLoadStore`` -> ``GatherLift`` ->
+Downstream chain: ``GenerateTileIterationMask`` -> ``InsertTileLoadStore`` ->
 ``ConvertTaskletsToTileOps``.
 """
 

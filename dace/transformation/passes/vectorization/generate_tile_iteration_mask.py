@@ -110,7 +110,7 @@ class GenerateTileIterationMask(ppl.Pass):
         # The body NSDFG should exist inside the scope (NestInnermost runs first).
         body_nsdfgs = [n for n in scope if isinstance(n, dace.nodes.NestedSDFG)]
         if not body_nsdfgs:
-            # Defensive: unnested kernels shouldn't occur under walker-primary pipeline.
+            # Defensive: unnested kernels do not occur in the tile pipeline.
             return False
         body_nsdfg = body_nsdfgs[0]
         inner_sdfg = body_nsdfg.sdfg
@@ -138,8 +138,8 @@ class GenerateTileIterationMask(ppl.Pass):
         # several (``compute_then``/``compute_else``/``apply_ITE``); a producer in
         # a non-dominating branch would let other branches read ``_tile_iter_mask``
         # uninitialized (flaky). Prepend a dedicated start state so the mask
-        # dominates the whole body (shared with GenerateIterationMask's
-        # ``_iter_mask_init``).
+        # dominates the whole body (see
+        # ``prepend_dominating_init_state``).
         def _build_mask(init_state: dace.SDFGState) -> None:
             mask_node = TileMaskGen(
                 name="_tile_iter_mask_gen",

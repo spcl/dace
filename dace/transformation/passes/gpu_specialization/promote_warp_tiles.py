@@ -31,9 +31,7 @@ accident of the hardware), WRONG at 128, 256 and 512.
 
 ``DefaultSharedMemorySync`` does not cover this. It selects thread-block exits that write
 ``GPU_Shared``, but the storage class has nothing to do with the requirement -- a carried
-dependence through GLOBAL memory needs the same ordering, and gets none. (That pass is also not
-wired into the canonicalize GPU path at all.) Its placement rule is right, though, and is followed
-here: the barrier goes after the map exit, never inside.
+dependence through GLOBAL memory needs the same ordering, and gets none. Its placement rule is right, though, and is followed here: the barrier goes after the map exit, never inside.
 
 Runs before :class:`AddThreadBlockMaps`, which adds a thread-block level to any kernel that lacks
 one: promoting first is what stops a tagged kernel from getting a second.

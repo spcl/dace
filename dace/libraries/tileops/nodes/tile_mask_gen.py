@@ -74,7 +74,7 @@ def cpp_expression(expression: str) -> str:
     The text is fixed when the node expands, which may be long before any code generator runs (``VectorizeMap``
     with ``expand_tile_nodes``), so it must compile in every dialect. ``Min``/``Max`` are runtime functions that a
     standalone (CPF) unit does not declare: a tiled bound such as ``Min(N - 1, tile_i + 31) + 1`` is written as
-    nested conditionals instead (spcl/dace#2832)."""
+    nested conditionals instead."""
     return dialect_neutral_cpp(symbolic.pystr_to_symbolic(expression))
 
 

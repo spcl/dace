@@ -339,7 +339,7 @@ def resolve_gather_deps(idx_shape: Sequence[int | sympy.Basic], widths: Sequence
     empty tuple ``()``.
 
     **Index tiles are full-K-dim and resolve POSITIONALLY — ``ONE`` is NEVER
-    collapsed** (user direction 2026-06-14: the markers must be preserved). A
+    collapsed**, because the markers must be preserved. A
     ``K``-dim index tile encodes its per-tile-dim dependencies *by position*:
     tile dim ``d`` is a dependency iff ``idx_shape[d]`` is neither literal ``1``
     nor the :data:`~dace.symbolic.ONE` broadcast marker (and a non-marker extent
@@ -367,7 +367,7 @@ def resolve_gather_deps(idx_shape: Sequence[int | sympy.Basic], widths: Sequence
 
     idx_shape = tuple(idx_shape)
     K = len(widths)
-    # Scalar gather index (no lane dep): the legacy literal ``(1,)`` shape. A
+    # Scalar gather index (no lane dep): the literal ``(1,)`` shape. A
     # K-dim all-``ONE`` shape is also scalar and falls out of the positional
     # loop below (every dim skipped -> empty deps).
     if idx_shape == (1,):

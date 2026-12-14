@@ -58,7 +58,7 @@ from dace.transformation import helpers
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation.auto.auto_optimize import set_fast_implementations
 
-# Walker-primary pipeline. The walker (InsertTileLoadStore + PreparePerLaneIndices) stages tile
+# Pipeline order: InsertTileLoadStore (the walker) stages tile
 # transients and emits the TileGather / TileScatter / TileMaskGen boundary; ConvertTaskletsToTileOps
 # then rewrites the raw tasklets between staged tiles into TileBinop / TileITE / TileReduce.
 from dace.transformation.dataflow import MapCollapse, WCRToAugAssign
@@ -152,8 +152,7 @@ from dace.transformation.passes.vectorization.utils.pass_invariants import (
     no_widened_scalar_tasklets,
 )
 
-# Unified WidenAccesses pass (replaces InferBodyTransientShapes + WidenScalarsToTiles
-# per user direction 2026-06-10). See the pass docstring for the 5-step algorithm.
+# WidenAccesses: see the pass docstring for the 5-step algorithm.
 from dace.transformation.passes.vectorization.widen_accesses import PruneUnreadLaneSymbols, WidenAccesses
 
 #: Tile lib-node types -- all of them, used by the implementation selector.
@@ -756,8 +755,8 @@ def inline_loop_nest_wrappers(sdfg: dace.SDFG) -> int:
     """Inline every body NestedSDFG except the RMW chain bodies the tile descent walks.
 
     ``InlineSDFG`` inlines a nested SDFG that reads and writes one container through a single
-    access node (PR #2586), so handing the whole graph to the matcher now flattens the cloudsc
-    ``zqlhs`` RMW body that :func:`normalize_loop_nests` has to keep. Enumerate the candidates
+    access node, so handing the whole graph to the matcher flattens an RMW body (CloudSC
+    ``zqlhs``, for one) that :func:`normalize_loop_nests` has to keep. Enumerate the candidates
     instead and probe only the nodes the descent does not need
     (see :func:`rewrites_inout_through_one_access_node`).
 
@@ -850,12 +849,11 @@ class VectorizeMultiDim(ppl.Pipeline):
     device-fixed entry points. ``target_isa=ISA.CUDA`` implies ``device=GPU``.
 
     **Input contract: the SDFG must already be canonical.** Run
-    :func:`~dace.transformation.passes.canonicalize.pipeline.canonicalize` (or, where it suffices,
-    :func:`~dace.transformation.passes.parallelize.parallelize`) first. This pass used to
-    canonicalize at its own entry, which cost 98% of its runtime on CloudSC and re-ran a recipe the
-    caller had already run. Both recipes close induction variables and parallelize every loop they
-    can, so nothing here re-runs them: a loop left in a map body keeps that body un-tiled. Feeding it a raw front-end SDFG is out of contract: the tiler can widen an operand
-    whose consumer never became a tile and fail validation on the tile-kind rule.
+    :func:`~dace.transformation.passes.canonicalize.pipeline.canonicalize` first. The pass does not
+    canonicalize at its own entry, because that would re-run a recipe the caller has already run.
+    Canonicalization closes induction variables and parallelizes every loop it can, so a loop left in a map
+    body keeps that body un-tiled. Feeding the pass a raw front-end SDFG is out of contract: the tiler can
+    widen an operand whose consumer never became a tile and fail validation on the tile-kind rule.
     """
 
     CATEGORY: str = "Vectorization"
@@ -1148,8 +1146,8 @@ class VectorizeMultiDim(ppl.Pipeline):
         # (SDFG returns with tile lib nodes present).
         if self._expand_tile_nodes:
             sdfg.expand_library_nodes(predicate=_expandable_during_vectorization)
-        # Runtime check of the declared nonnegativity of the symbols. parallelize() input has
-        # no guard yet; on canonical input the existing guard makes this a no-op.
+        # Runtime check of the declared nonnegativity of the symbols. On input without
+        # a guard this adds one; on canonical input the existing guard makes this a no-op.
         insert_assumption_guards(sdfg)
         # Exit sweep + postcondition: passes above mint nested SDFGs (Nest, LoopToMap, lib-node
         # expansion) that take the property default, which follows the global config.
@@ -1261,7 +1259,7 @@ class VectorizeMultiDim(ppl.Pipeline):
         # A map minted inside a kernel (ParallelizeLoops over a loop in a GPU_Device body) is a loop of
         # one thread: inferred, its Default would become GPU_ThreadBlock, and the kernel would carry
         # thread-block maps beside the gpu_block_size the offload chose, which the GPU code generator
-        # refuses (CloudSC fp64 x 2, kernel ``for_1327_fis0_lanes``).
+        # refuses.
         for node, state in sdfg.all_nodes_recursive():
             if (
                 isinstance(node, dace.nodes.MapEntry)
