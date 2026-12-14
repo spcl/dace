@@ -5,8 +5,8 @@ from typing import Any
 
 import dace
 from dace import SDFG, properties, symbolic
-from dace.sdfg.narrowing import as_expr
 from dace.sdfg.state import ConditionalBlock, LoopRegion, SymbolResolver
+from dace.symbolic import as_expr
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation import transformation as xf
 from dace.transformation.passes.analysis import loop_analysis

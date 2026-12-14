@@ -34,8 +34,8 @@ from dace.libraries.linalg.nodes.ttranspose import TensorTranspose
 from dace.memlet import Memlet
 from dace.sdfg import nodes
 from dace.sdfg.graph import MultiConnectorEdge
-from dace.sdfg.narrowing import as_basic, as_expr
 from dace.sdfg.state import ControlFlowRegion, LoopRegion, SDFGState, SymbolResolver
+from dace.symbolic import as_basic, as_expr
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation.passes.analysis import loop_analysis
 from dace.transformation.passes.canonicalize.annotate_loop_kinds import CONTRACTION_TYPES

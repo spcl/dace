@@ -44,9 +44,9 @@ from dace import SDFG, Memlet, dtypes, subsets, symbolic
 from dace.optionals import required
 from dace.ordered import OrderedSet
 from dace.sdfg import nodes
-from dace.sdfg.narrowing import as_expr
 from dace.sdfg.propagation import propagate_memlet
 from dace.sdfg.state import ConditionalBlock, ControlFlowBlock, ControlFlowRegion, LoopRegion, SDFGState
+from dace.symbolic import as_expr
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation.interstate.loop_to_map import LoopToMap, Refusal, loop_varying_symbols
 from dace.transformation.passes.analysis import loop_analysis

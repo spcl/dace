@@ -8,7 +8,8 @@ import sympy
 
 import dace
 from dace.sdfg import graph
-from dace.sdfg.narrowing import as_expr, as_range
+from dace.subsets import as_range
+from dace.symbolic import as_expr
 
 
 def is_tile_shape(desc: dace.data.Data, widths: Sequence[int]) -> bool:

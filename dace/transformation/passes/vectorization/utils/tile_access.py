@@ -66,9 +66,9 @@ from dace import data as dt
 from dace import dtypes, symbolic
 from dace.optionals import required
 from dace.sdfg import SDFG, SDFGState, nodes
-from dace.sdfg.narrowing import as_expr, as_range, free_symbol_names
 from dace.sdfg.state import AbstractControlFlowRegion
-from dace.subsets import Range, Subset
+from dace.subsets import Range, Subset, as_range
+from dace.symbolic import as_expr, free_symbol_names
 from dace.transformation.passes.vectorization.utils.subsets import an_side_subset
 
 
@@ -1110,7 +1110,7 @@ def classify_tile_access(
             if c is None:  # non-affine in tv (e.g. i**2)
                 multi_var_gather = True
                 break
-            c_syms = free_symbol_names(c)
+            c_syms = free_symbol_names(c).keys()
             if (c_syms & iter_var_set) or (
                 inner_sdfg is not None and any(is_tile_dependent(s, iter_var_set, inner_sdfg) for s in c_syms)
             ):

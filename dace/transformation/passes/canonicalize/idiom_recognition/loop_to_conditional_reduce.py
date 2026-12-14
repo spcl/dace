@@ -14,11 +14,10 @@ from dace import SDFG, data, dtypes, properties, subsets, symbolic
 from dace import memlet as mm
 from dace.libraries.standard.nodes.scan import ScanOp
 from dace.sdfg import nodes
-from dace.sdfg.narrowing import as_range
 from dace.sdfg.sdfg import InterstateEdge
 from dace.sdfg.state import ConditionalBlock, ControlFlowBlock, ControlFlowRegion, LoopRegion, SDFGState
 from dace.sdfg.utils import scalar_like
-from dace.subsets import Subset
+from dace.subsets import Subset, as_range
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation import transformation as xf
 from dace.transformation.passes.analysis import loop_analysis

@@ -13,9 +13,10 @@ import dace
 from dace import SDFG, dtypes, properties, subsets, symbolic
 from dace.sdfg import nodes
 from dace.sdfg.graph import NodeNotFoundError
-from dace.sdfg.narrowing import as_basic, as_expr, as_range
 from dace.sdfg.propagation import propagate_memlets_sdfg, propagate_memlets_state
 from dace.sdfg.state import BreakBlock, ControlFlowRegion, LoopRegion, SDFGState
+from dace.subsets import as_range
+from dace.symbolic import as_basic, as_expr
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation import transformation as xf
 from dace.transformation.dataflow.trivial_map_elimination import TrivialMapElimination

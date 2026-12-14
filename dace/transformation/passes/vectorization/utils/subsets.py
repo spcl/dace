@@ -13,9 +13,9 @@ import dace
 from dace import symbolic
 from dace.memlet import Memlet
 from dace.sdfg.graph import MultiConnectorEdge
-from dace.sdfg.narrowing import as_basic
 from dace.sdfg.nodes import AccessNode
 from dace.subsets import Range
+from dace.symbolic import as_basic
 from dace.transformation.passes.analysis import scopes
 from dace.transformation.passes.vectorization.utils.name_schemes import LaneIdScheme
 

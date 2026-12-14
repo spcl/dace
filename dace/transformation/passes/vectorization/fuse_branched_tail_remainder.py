@@ -30,9 +30,9 @@ from dace import properties, symbolic
 from dace.libraries.tileops.alignment import TILE_MAIN_MARKER
 from dace.optionals import required
 from dace.properties import CodeBlock
-from dace.sdfg.narrowing import as_expr
 from dace.sdfg.nodes import MapEntry, NestedSDFG
 from dace.sdfg.state import ConditionalBlock, ControlFlowRegion
+from dace.symbolic import as_expr
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation.passes.analysis import scopes
 from dace.transformation.passes.vectorization.split_map_for_tile_remainder import MASKED_TAIL_MARKER, SCALAR_TAIL_MARKER

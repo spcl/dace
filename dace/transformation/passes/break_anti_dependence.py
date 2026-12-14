@@ -63,9 +63,9 @@ from dace.ordered import OrderedSet
 from dace.sdfg import SDFG, nodes, propagation
 from dace.sdfg import tasklet_utils as tutil
 from dace.sdfg.analysis import cfg as cfg_analysis
-from dace.sdfg.narrowing import as_basic, as_expr
 from dace.sdfg.replace import replace_dict
 from dace.sdfg.state import LoopRegion, SymbolResolver, is_written
+from dace.symbolic import as_basic, as_expr
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation.passes.analysis import canon_stats, loop_analysis, smt_dependence
 from dace.transformation.passes.canonicalize.merge_guards import attached

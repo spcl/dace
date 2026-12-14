@@ -57,7 +57,6 @@ from dace.optionals import required
 from dace.sdfg import nodes
 from dace.sdfg import utils as sdutil
 from dace.sdfg.graph import MultiConnectorEdge
-from dace.sdfg.narrowing import as_expr
 from dace.sdfg.propagation import propagate_memlets_sdfg
 from dace.sdfg.sdfg import memoize_facts
 from dace.sdfg.state import (
@@ -69,6 +68,7 @@ from dace.sdfg.state import (
     is_read,
     is_written,
 )
+from dace.symbolic import as_expr
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation import transformation as xf
 from dace.transformation.dataflow.wcr_conversion import read_only_outward

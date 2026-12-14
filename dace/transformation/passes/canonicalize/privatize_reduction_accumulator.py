@@ -13,7 +13,7 @@ from dace import memlet as mm
 from dace.optionals import required
 from dace.sdfg import SDFGState, nodes
 from dace.sdfg.graph import MultiConnectorEdge
-from dace.sdfg.narrowing import as_map_entry
+from dace.sdfg.nodes import as_map_entry
 from dace.sdfg.state import SymbolResolver
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation.passes.mark_simd_maps import MarkSIMDMaps

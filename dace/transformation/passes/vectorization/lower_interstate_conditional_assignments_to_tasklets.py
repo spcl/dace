@@ -7,8 +7,8 @@ import dace
 import dace.sdfg.utils as sdutil
 from dace import SDFG, SDFGState, dtypes, properties, symbolic
 from dace.sdfg import ControlFlowRegion, nodes
-from dace.sdfg.narrowing import as_basic
 from dace.sdfg.state import BreakBlock, ConditionalBlock, ContinueBlock, LoopRegion, ReturnBlock
+from dace.symbolic import as_basic
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation import transformation
 from dace.transformation.passes.vectorization.utils.tasklets import is_python_tasklet

@@ -7,10 +7,10 @@ from dace import SDFG, symbolic
 from dace.optionals import required
 from dace.properties import CodeBlock
 from dace.sdfg import nodes
-from dace.sdfg.narrowing import as_expr
 from dace.sdfg.sdfg import InterstateEdge
 from dace.sdfg.state import ConditionalBlock, ControlFlowRegion, LoopRegion, SDFGState, is_read, is_written
 from dace.subsets import Subset
+from dace.symbolic import as_expr
 from dace.transformation.passes.analysis.loop_analysis import (
     get_init_assignment,
     get_loop_end,

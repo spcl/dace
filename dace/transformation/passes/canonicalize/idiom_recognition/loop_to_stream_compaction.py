@@ -14,7 +14,6 @@ from dace.libraries.standard.nodes.reduce import Reduce
 from dace.libraries.standard.nodes.scan import INPUT_CONNECTOR_NAME, OUTPUT_CONNECTOR_NAME, Scan, ScanOp
 from dace.optionals import required
 from dace.sdfg import nodes
-from dace.sdfg.narrowing import as_basic, as_expr
 from dace.sdfg.state import (
     AbstractControlFlowRegion,
     BreakBlock,
@@ -27,6 +26,7 @@ from dace.sdfg.state import (
     SDFGState,
     SymbolResolver,
 )
+from dace.symbolic import as_basic, as_expr
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation import transformation as xf
 from dace.transformation.interstate.loop_to_map import LoopLift, Refusal

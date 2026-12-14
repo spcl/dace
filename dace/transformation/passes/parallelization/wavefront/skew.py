@@ -29,13 +29,15 @@ import sympy
 
 import dace
 from dace import SDFG, properties, symbolic
+from dace.dtypes import as_typeclass
 from dace.memlet import Memlet
 from dace.sdfg import nodes
 from dace.sdfg import tasklet_utils as tutil
-from dace.sdfg.narrowing import as_expr, as_typeclass, ndrange_exprs, simplified
 from dace.sdfg.propagation import propagate_memlets_state
 from dace.sdfg.replace import replace_dict as replace_in_subgraph
 from dace.sdfg.state import ConditionalBlock, ControlFlowRegion, LoopRegion, SDFGState, SymbolResolver
+from dace.subsets import ndrange_exprs
+from dace.symbolic import as_expr, simplified
 from dace.transformation import helpers as xfh
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation import transformation as xf

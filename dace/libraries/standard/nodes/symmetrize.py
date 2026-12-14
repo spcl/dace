@@ -21,7 +21,7 @@ from dace import library, nodes, properties, symbolic
 from dace.codegen.common import global_code_id, sym2cpp
 from dace.libraries.standard.environments.tiled_transpose import TiledTranspose
 from dace.optionals import required
-from dace.sdfg.narrowing import as_expr
+from dace.symbolic import as_expr
 from dace.transformation.transformation import ExpandTransformation
 
 

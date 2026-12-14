@@ -31,9 +31,10 @@ from dace.libraries.tileops.alignment import TILE_MAIN_MARKER
 from dace.memlet import Memlet
 from dace.sdfg import SDFG, SDFGState
 from dace.sdfg.graph import MultiConnectorEdge
-from dace.sdfg.narrowing import as_expr, as_map_entry, as_range
-from dace.sdfg.nodes import AccessNode, MapEntry, MapExit, NestedSDFG
+from dace.sdfg.nodes import AccessNode, MapEntry, MapExit, NestedSDFG, as_map_entry
 from dace.sdfg.state import ConditionalBlock, LoopRegion
+from dace.subsets import as_range
+from dace.symbolic import as_expr
 from dace.transformation.dataflow.wcr_conversion import nested_connector_subset
 from dace.transformation.passes.vectorization.utils.map_predicates import (
     innermost_enclosing_map_label,

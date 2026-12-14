@@ -24,7 +24,6 @@ from dace.libraries.standard.nodes.reduce import Reduce
 from dace.properties import CodeBlock
 from dace.sdfg import nodes
 from dace.sdfg.graph import MultiConnectorEdge
-from dace.sdfg.narrowing import as_expr
 from dace.sdfg.sdfg import interstate_bound_names
 from dace.sdfg.state import (
     AbstractControlFlowRegion,
@@ -39,6 +38,7 @@ from dace.sdfg.state import (
 )
 from dace.sdfg.utils import data_in_edges
 from dace.subsets import Range
+from dace.symbolic import as_expr
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation.interstate.loop_peeling import LoopPeeling
 from dace.transformation.interstate.loop_to_map import carried_local_transients, control_flow_reads_outside

@@ -10,11 +10,10 @@ import dace
 from dace import SDFG, ControlFlowRegion, properties
 from dace.optionals import required
 from dace.properties import Property
-from dace.sdfg.narrowing import as_basic, as_expr
 from dace.sdfg.nodes import CodeBlock
 from dace.sdfg.replace import replace_in_codeblock
 from dace.sdfg.state import ConditionalBlock, LoopRegion
-from dace.symbolic import symstr
+from dace.symbolic import as_basic, as_expr, symstr
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation import transformation
 

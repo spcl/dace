@@ -35,9 +35,9 @@ from dace.memlet import Memlet
 from dace.optionals import required
 from dace.sdfg import SDFG
 from dace.sdfg.graph import MultiConnectorEdge
-from dace.sdfg.narrowing import as_basic, as_expr
 from dace.sdfg.nodes import AccessNode, CodeBlock, LibraryNode, Node, Tasklet
 from dace.sdfg.state import SDFGState, SymbolResolver
+from dace.symbolic import as_basic, as_expr
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation import transformation
 from dace.transformation.passes.relax_integer_powers import exponent_relaxes_to_ipow

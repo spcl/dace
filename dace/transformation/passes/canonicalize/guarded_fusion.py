@@ -13,8 +13,8 @@ from dace import symbolic
 from dace.ordered import OrderedSet
 from dace.sdfg import nodes
 from dace.sdfg import utils as sdutil
-from dace.sdfg.narrowing import as_expr
 from dace.sdfg.state import ConditionalBlock, ControlFlowRegion, LoopRegion, SDFGState, SymbolResolver
+from dace.symbolic import as_expr
 from dace.transformation.passes.analysis import loop_analysis
 
 #: Interned value keys: two nodes with one id compute one value, in any body they appear in.

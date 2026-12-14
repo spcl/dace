@@ -20,7 +20,6 @@ from dace.libraries.standard.nodes import ArgReduce
 from dace.libraries.standard.nodes.reduce import Reduce
 from dace.optionals import required
 from dace.sdfg import nodes
-from dace.sdfg.narrowing import as_expr, as_range, coeff_of, simplified
 from dace.sdfg.state import (
     BreakBlock,
     ConditionalBlock,
@@ -31,6 +30,8 @@ from dace.sdfg.state import (
     is_written,
 )
 from dace.sdfg.utils import scalar_like
+from dace.subsets import as_range
+from dace.symbolic import as_expr, coeff_of, simplified
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation import transformation as xf
 from dace.transformation.dataflow.wcr_conversion import AugAssignToWCR

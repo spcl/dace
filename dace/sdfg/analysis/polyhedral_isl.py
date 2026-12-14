@@ -18,8 +18,7 @@ from collections.abc import Iterable, Mapping, Sequence
 import islpy as isl
 import sympy
 
-from dace.sdfg.narrowing import SymbolicLike, as_expr, coeff_of, free_symbols, simplified
-from dace.symbolic import int_ceil, py_floor
+from dace.symbolic import SymbolicLike, as_expr, coeff_of, free_symbols, int_ceil, py_floor, simplified
 
 
 def safe_name(prefix: str, index: int) -> str:

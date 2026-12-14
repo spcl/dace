@@ -14,8 +14,7 @@ from dace.libraries.standard.nodes.sync import Sync, SyncScope
 from dace.libraries.tileops.expansions import TILE_THREADS_MAP
 from dace.optionals import required
 from dace.sdfg.graph import MultiConnectorEdge
-from dace.sdfg.narrowing import as_map_entry
-from dace.sdfg.nodes import AccessNode, MapEntry, MapExit, NestedSDFG, Node, Tasklet
+from dace.sdfg.nodes import AccessNode, MapEntry, MapExit, NestedSDFG, Node, Tasklet, as_map_entry
 from dace.sdfg.scope import is_in_scope
 from dace.sdfg.state import LoopRegion
 from dace.transformation import helpers, transformation

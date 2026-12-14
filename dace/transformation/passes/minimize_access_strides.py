@@ -68,11 +68,10 @@ from dace import data as dt
 from dace.optionals import required
 from dace.properties import CodeBlock
 from dace.sdfg import nodes
-from dace.sdfg.narrowing import as_basic, as_expr
 from dace.sdfg.propagation import propagate_memlets_sdfg
 from dace.sdfg.state import LoopRegion, SDFGState, SymbolResolver
 from dace.subsets import Range
-from dace.symbolic import pystr_to_symbolic, symstr
+from dace.symbolic import as_basic, as_expr, pystr_to_symbolic, symstr
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation import transformation
 from dace.transformation.dataflow.map_expansion import MapExpansion

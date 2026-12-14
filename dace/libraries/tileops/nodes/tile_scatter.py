@@ -26,7 +26,7 @@ from dace.libraries.tileops.operands import scalar_operand_ref
 from dace.libraries.tileops.validation import validate_mask_descriptor_lock, validate_packed_layout
 from dace.optionals import required
 from dace.sdfg import nodes
-from dace.sdfg.narrowing import as_range
+from dace.subsets import as_range
 from dace.symbolic import symstr
 
 

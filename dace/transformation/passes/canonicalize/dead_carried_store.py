@@ -9,12 +9,12 @@ from dace import SDFG, data, graphlib, properties, symbolic
 from dace.memlet import Memlet
 from dace.sdfg import nodes
 from dace.sdfg.graph import MultiConnectorEdge
-from dace.sdfg.narrowing import as_basic, as_expr
 from dace.sdfg.propagation import propagate_memlets_nested_sdfg, propagate_memlets_scope
 from dace.sdfg.sdfg import InterstateEdge
 from dace.sdfg.state import ConditionalBlock, LoopRegion, SDFGState, SymbolResolver
 from dace.sdfg.tasklet_utils import copy_input_connector
 from dace.subsets import Range, Subset
+from dace.symbolic import as_basic, as_expr
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation.interstate.loop_peeling import LoopPeeling
 from dace.transformation.passes.analysis import loop_analysis

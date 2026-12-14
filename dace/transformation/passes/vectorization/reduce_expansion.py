@@ -33,7 +33,7 @@ from dace.libraries.standard.nodes.reduce import (
 )
 from dace.optionals import required
 from dace.sdfg import SDFG, SDFGState
-from dace.sdfg.narrowing import as_range
+from dace.subsets import as_range
 from dace.symbolic import symstr
 from dace.transformation import transformation as pm
 

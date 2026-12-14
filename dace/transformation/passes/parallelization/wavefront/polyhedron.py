@@ -45,7 +45,7 @@ from dace.sdfg.analysis.polyhedral_isl import (
     pwaff_bound,
     subs_by_name,
 )
-from dace.sdfg.narrowing import as_expr, simplified
+from dace.symbolic import as_expr, simplified
 
 
 def constraints_from_condition(cond: Any) -> list[sp.Expr] | None:

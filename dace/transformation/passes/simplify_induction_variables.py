@@ -25,10 +25,10 @@ from typing import Any
 from dace import SDFG, data, nodes, properties, symbolic
 from dace.ordered import OrderedSet
 from dace.properties import CodeBlock
-from dace.sdfg.narrowing import as_basic, as_expr
 from dace.sdfg.replace import replace_properties_dict
 from dace.sdfg.state import ConditionalBlock, LoopRegion, SDFGState
 from dace.sdfg.utils import innermost_loop
+from dace.symbolic import as_basic, as_expr
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation import transformation as xf
 from dace.transformation.passes.analysis import loop_analysis

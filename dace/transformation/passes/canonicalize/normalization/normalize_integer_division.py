@@ -17,8 +17,8 @@ from dace import SDFG, symbolic
 from dace import data as dt
 from dace.frontend.python import astutils
 from dace.sdfg import nodes
-from dace.sdfg.narrowing import as_expr
 from dace.subsets import Range, Subset
+from dace.symbolic import as_expr
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation import transformation
 from dace.transformation.passes.scalar_to_symbol import truncate_integer_divisions

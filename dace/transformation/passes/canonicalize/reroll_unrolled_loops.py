@@ -13,9 +13,9 @@ from dace.memlet import Memlet
 from dace.sdfg import nodes
 from dace.sdfg import utils as sdutil
 from dace.sdfg.graph import MultiConnectorEdge
-from dace.sdfg.narrowing import as_expr
 from dace.sdfg.state import LoopRegion, SDFGState, is_written
 from dace.subsets import Subset
+from dace.symbolic import as_expr
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation.interstate.state_fusion import StateFusion
 from dace.transformation.passes.analysis import loop_analysis

@@ -28,7 +28,7 @@ from dace.codegen.targets.cuda_tile import PRELUDE, CppKernelEmitter, CudaTileCp
 from dace.config import Config
 from dace.cpf_lowering import LoopClass, Reason
 from dace.sdfg import SDFG, ScopeSubgraphView, SDFGState, nodes
-from dace.sdfg.narrowing import as_map_entry
+from dace.sdfg.nodes import as_map_entry
 from dace.sdfg.state import ControlFlowRegion, StateSubgraphView
 from dace.sdfg.utils import dfs_topological_sort
 from dace.transformation import helpers

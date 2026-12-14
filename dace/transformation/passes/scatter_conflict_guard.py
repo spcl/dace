@@ -34,8 +34,8 @@ from dace.optionals import required
 from dace.sdfg import nodes
 from dace.sdfg import tasklet_utils as tutil
 from dace.sdfg.graph import SubgraphView
-from dace.sdfg.narrowing import as_expr
 from dace.sdfg.state import ControlFlowBlock, LoopRegion, is_written
+from dace.symbolic import as_expr
 from dace.transformation import helpers
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation import transformation as xf

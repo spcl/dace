@@ -55,7 +55,7 @@ from dace.ordered import OrderedSet
 from dace.sdfg import graph as gr
 from dace.sdfg import nodes as nd
 from dace.sdfg import utils as sdutil
-from dace.sdfg.narrowing import as_expr
+from dace.symbolic import as_expr
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation import transformation
 from dace.transformation.dataflow.redundant_array import same_extent

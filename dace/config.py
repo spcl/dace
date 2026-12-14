@@ -583,3 +583,19 @@ class Config:
     @staticmethod
     def nondefaults() -> dict[str, Any]:
         return Config._data.nondefaults()
+
+
+def config_str(*key_hierarchy: str) -> str:
+    """The current value of a string configuration entry (``Config.get`` returns any schema type)."""
+    value = Config.get(*key_hierarchy)
+    if not isinstance(value, str):
+        raise TypeError(f"configuration entry {'.'.join(key_hierarchy)} is {value!r}, not a string")
+    return value
+
+
+def config_int(*key_hierarchy: str) -> int:
+    """The current value of an integer configuration entry (``Config.get`` returns any schema type)."""
+    value = Config.get(*key_hierarchy)
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise TypeError(f"configuration entry {'.'.join(key_hierarchy)} is {value!r}, not an integer")
+    return value

@@ -66,7 +66,6 @@ from dace.optionals import required
 from dace.ordered import OrderedSet
 from dace.properties import CodeBlock
 from dace.sdfg import nodes
-from dace.sdfg.narrowing import as_basic, as_expr, as_loop, as_state
 from dace.sdfg.propagation import propagate_memlets_sdfg
 from dace.sdfg.sdfg import InterstateEdge
 from dace.sdfg.state import (
@@ -76,6 +75,8 @@ from dace.sdfg.state import (
     LoopRegion,
     SDFGState,
     SymbolResolver,
+    as_loop,
+    as_state,
     block_writes,
     is_written,
 )
@@ -84,6 +85,7 @@ from dace.sdfg.state import (
 # the same four ops the libnode expansions cover.
 from dace.sdfg.tasklet_utils import tasklet_assignment
 from dace.sdfg.utils import data_in_edges, data_out_edges, scalar_like
+from dace.symbolic import as_basic, as_expr
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation import transformation as xf
 from dace.transformation.interstate.state_fusion_with_happens_before import StateFusionExtended

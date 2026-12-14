@@ -21,10 +21,9 @@ from dace.libraries.linalg.nodes.transpose import Transpose
 from dace.memlet import Memlet
 from dace.sdfg import nodes
 from dace.sdfg.graph import MultiConnectorEdge
-from dace.sdfg.narrowing import as_basic, as_expr
 from dace.sdfg.state import ConditionalBlock, ControlFlowRegion, LoopRegion, SDFGState
 from dace.sdfg.utils import enclosing_loops
-from dace.symbolic import pystr_to_symbolic
+from dace.symbolic import as_basic, as_expr, pystr_to_symbolic
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation.passes.analysis import loop_analysis
 from dace.transformation.passes.canonicalize.idiom_recognition.candidates import candidate_loops

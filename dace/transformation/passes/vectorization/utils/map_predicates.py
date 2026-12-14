@@ -19,8 +19,8 @@ from dace.frontend.operations import detect_reduction_type
 from dace.libraries.tileops.nodes import TILE_NODES
 from dace.optionals import required
 from dace.sdfg.analysis.injectivity import scatter_write_is_injective
-from dace.sdfg.narrowing import as_expr
 from dace.sdfg.state import ConditionalBlock, LoopRegion, SymbolResolver
+from dace.symbolic import as_expr
 from dace.transformation.passes.analysis import map_scope
 from dace.transformation.passes.lift_trivial_if import relaxed_bounds
 from dace.transformation.passes.vectorization.utils.tasklets import LANE_ID_MATERIALISER_PREFIX

@@ -53,7 +53,7 @@ from dace.codegen.targets.experimental_cuda_helpers.scope_strategies import (
     tile_kernel_dimensions,
 )
 from dace.codegen.tile_kernels import expand_outside_tile_kernels
-from dace.config import Config
+from dace.config import Config, config_int
 from dace.frontend import operations
 from dace.libraries.standard.helper import CURRENT_STREAM_NAME, GPU_RESIDENT_STORAGES
 from dace.libraries.standard.nodes.sync import SyncScope, sync_code
@@ -61,9 +61,10 @@ from dace.ordered import OrderedSet
 from dace.sdfg import SDFG, ScopeSubgraphView, SDFGState, nodes
 from dace.sdfg import utils as sdutil
 from dace.sdfg.graph import MultiConnectorEdge
-from dace.sdfg.narrowing import as_access, as_range, config_int
+from dace.sdfg.nodes import as_access
 from dace.sdfg.scope import is_in_scope, scope_contains_scope
 from dace.sdfg.state import ControlFlowRegion, StateSubgraphView, SymbolResolver
+from dace.subsets import as_range
 from dace.transformation.passes import gpu_shared_memory
 from dace.transformation.passes.gpu_specialization.bind_default_stream import BindDefaultStream, DropExitStreamSync
 from dace.transformation.passes.gpu_specialization.gpu_specialization_pipeline import GPUCodegenPreprocessPipeline

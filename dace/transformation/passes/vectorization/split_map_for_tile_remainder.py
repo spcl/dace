@@ -40,9 +40,9 @@ import dace
 from dace import properties, symbolic
 from dace.libraries.tileops.alignment import STRIDE_GUARD_PREFIX, TILE_GUARD_STATE_LABEL, TILE_MAIN_MARKER
 from dace.sdfg import tasklet_utils as tutil
-from dace.sdfg.narrowing import as_basic, as_expr
 from dace.sdfg.nodes import MapEntry
 from dace.sdfg.state import SymbolResolver
+from dace.symbolic import as_basic, as_expr
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation.helpers import replicate_scope
 from dace.transformation.passes.vectorization.utils.map_predicates import (

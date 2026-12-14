@@ -4,8 +4,7 @@
 from typing import Any
 
 from dace import SDFG, properties
-from dace.config import Config
-from dace.sdfg.narrowing import config_int
+from dace.config import Config, config_int
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation import transformation as xf
 from dace.transformation.passes.cpu_specialization import machine

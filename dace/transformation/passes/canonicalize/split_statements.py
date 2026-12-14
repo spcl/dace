@@ -17,12 +17,13 @@ from dace import SDFG, Memlet, dtypes, properties, subsets, symbolic
 from dace import data as dt
 from dace.optionals import required
 from dace.ordered import OrderedSet
-from dace.sdfg import narrowing, nodes
+from dace.sdfg import nodes
 from dace.sdfg import utils as sdutil
 from dace.sdfg.analysis import polyhedral_isl
 from dace.sdfg.graph import MultiConnectorEdge, SubgraphView
 from dace.sdfg.sdfg import memlets_in_ast
 from dace.sdfg.state import ConditionalBlock, ControlFlowRegion, LoopRegion, SDFGState
+from dace.symbolic import as_expr, free_symbols
 from dace.transformation import helpers, transformation
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation.interstate import InlineMultistateSDFG, InlineSDFG
@@ -379,9 +380,9 @@ def conflict_directions(
         return None
     var = loop.loop_variable
     # Over both points and the bounds: one sympy expression each, to read their symbols and render them for ISL
-    exprs = [narrowing.as_expr(e) for e in [*one, *two, start, end]]
+    exprs = [as_expr(e) for e in [*one, *two, start, end]]
     # Over the symbols of every expression: their names, which become ISL parameters
-    names = OrderedSet(s.name for e in exprs for s in narrowing.free_symbols(e))
+    names = OrderedSet(s.name for e in exprs for s in free_symbols(e))
     k1, k2 = f"{var}_k1", f"{var}_k2"
     assigned = loop_assigned(loop)
     # Over the symbol names: a clash with the count names or a symbol the body assigns makes the relation unsound

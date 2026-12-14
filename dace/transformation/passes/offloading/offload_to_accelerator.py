@@ -22,7 +22,6 @@ from dace.sdfg import SDFG, nodes
 from dace.sdfg import utils as sdutil
 from dace.sdfg.graph import MultiConnectorEdge, SubgraphView
 from dace.sdfg.memlet_utils import can_memlet_be_turned_into_a_map, memlet_to_map
-from dace.sdfg.narrowing import as_expr
 from dace.sdfg.propagation import propagate_memlet
 from dace.sdfg.scope import is_devicelevel_gpu
 from dace.sdfg.state import (
@@ -39,6 +38,7 @@ from dace.sdfg.state import (
     is_written,
 )
 from dace.sdfg.utils import enclosing_loops, require_structured_control_flow
+from dace.symbolic import as_expr
 from dace.symbolic_facts import is_small_extent
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation.dataflow import MapCollapse, MapFission, TrivialMapElimination

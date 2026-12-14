@@ -1292,7 +1292,7 @@ def classify_tasklet(state: dace.SDFGState, node: dace.nodes.Tasklet) -> dict:
 import ast
 
 from dace.optionals import required
-from dace.sdfg.narrowing import as_basic
+from dace.symbolic import as_basic
 
 
 class FuncToOp(ast.NodeTransformer):

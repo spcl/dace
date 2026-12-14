@@ -10,8 +10,8 @@ import sympy
 from dace import SDFG, dtypes, symbolic
 from dace.sdfg import SDFGState, nodes
 from dace.sdfg import tasklet_utils as tutil
-from dace.sdfg.narrowing import as_basic, as_expr
 from dace.sdfg.state import ControlFlowBlock
+from dace.symbolic import as_basic, as_expr
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation import transformation as xf
 from dace.transformation.passes.canonicalize.tracked_assumptions import tracked_assumptions

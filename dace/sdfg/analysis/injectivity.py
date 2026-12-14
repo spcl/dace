@@ -11,8 +11,8 @@ import sympy
 
 from dace import data as dt
 from dace import subsets, symbolic
-from dace.sdfg.narrowing import as_basic, as_expr
 from dace.sdfg.state import ConditionalBlock
+from dace.symbolic import as_basic, as_expr
 
 
 def write_subset_is_injective(write_subset: subsets.Range, params: list[str], nonzero: frozenset = frozenset()) -> bool:

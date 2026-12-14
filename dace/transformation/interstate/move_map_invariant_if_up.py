@@ -62,8 +62,7 @@ from dace.data import Scalar
 from dace.properties import CodeBlock
 from dace.sdfg import utils as sdutil
 from dace.sdfg.graph import SubgraphView
-from dace.sdfg.narrowing import as_map_entry
-from dace.sdfg.nodes import AccessNode, MapEntry, MapExit, NestedSDFG, Tasklet
+from dace.sdfg.nodes import AccessNode, MapEntry, MapExit, NestedSDFG, Tasklet, as_map_entry
 from dace.sdfg.propagation import propagate_memlets_sdfg
 from dace.sdfg.scope import is_devicelevel_gpu
 from dace.sdfg.sdfg import InterstateEdge

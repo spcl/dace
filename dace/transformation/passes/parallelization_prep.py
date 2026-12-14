@@ -28,11 +28,11 @@ import sympy
 
 from dace import properties, subsets, symbolic
 from dace.codegen.common import sym2cpp
+from dace.config import config_int
 from dace.optionals import required
 from dace.properties import CodeBlock
 from dace.sdfg import SDFG, nodes
 from dace.sdfg import utils as sdutil
-from dace.sdfg.narrowing import as_basic, as_expr, config_int
 from dace.sdfg.propagation import propagate_memlets_sdfg
 from dace.sdfg.sdfg import InterstateEdge, forget_all_facts, memoize_facts
 from dace.sdfg.state import (
@@ -44,6 +44,7 @@ from dace.sdfg.state import (
     SymbolResolver,
     enclosing_region_symbols,
 )
+from dace.symbolic import as_basic, as_expr
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation.interstate.loop_peeling import LoopPeeling
 from dace.transformation.interstate.loop_to_map import LoopToMap, loop_varying_symbols

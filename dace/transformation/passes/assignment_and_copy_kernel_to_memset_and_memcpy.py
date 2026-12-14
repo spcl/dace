@@ -12,9 +12,10 @@ from dace.optionals import required
 from dace.ordered import OrderedSet
 from dace.sdfg import graph
 from dace.sdfg import utils as sdutils
-from dace.sdfg.narrowing import as_expr, as_map_entry
+from dace.sdfg.nodes import as_map_entry
 from dace.sdfg.scope import is_devicelevel_gpu
 from dace.sdfg.state import LoopRegion, is_written
+from dace.symbolic import as_expr
 from dace.transformation import helpers, transformation
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation.passes.analysis import loop_analysis

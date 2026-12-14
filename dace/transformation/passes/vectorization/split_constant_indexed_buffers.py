@@ -27,7 +27,7 @@ from dace import data, properties, subsets
 from dace.memlet import Memlet
 from dace.optionals import required
 from dace.sdfg import SDFG, SDFGState, nodes, propagation
-from dace.sdfg.narrowing import as_expr
+from dace.symbolic import as_expr
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation import transformation
 

@@ -15,9 +15,10 @@ import sympy
 
 from dace import subsets, symbolic
 from dace.ordered import OrderedSet
-from dace.sdfg import narrowing, nodes
+from dace.sdfg import nodes
 from dace.sdfg.analysis import polyhedral_isl
 from dace.sdfg.state import ControlFlowBlock, LoopRegion, SDFGState
+from dace.symbolic import as_expr, free_symbols
 from dace.transformation.passes.analysis import loop_analysis
 
 
@@ -110,8 +111,8 @@ def conflict_signs(
         return None
     var = loop.loop_variable
     k = {1: sympy.Symbol(f"{var}_k1", integer=True), 2: sympy.Symbol(f"{var}_k2", integer=True)}
-    start = narrowing.as_expr(loop_analysis.get_init_assignment(loop))
-    end = narrowing.as_expr(loop_analysis.get_loop_end(loop))
+    start = as_expr(loop_analysis.get_init_assignment(loop))
+    end = as_expr(loop_analysis.get_loop_end(loop))
     step = int(symbolic.simplify(stride))
     dims: list[str] = [k[1].name, k[2].name]
     cons: list[sympy.Expr] = []
@@ -125,17 +126,17 @@ def conflict_signs(
         for name, low, high in access.domains:
             inner = sympy.Symbol(f"{name}_s{side}", integer=True)
             dims.append(inner.name)
-            low_e = polyhedral_isl.subs_by_name(narrowing.as_expr(low), mapping)
-            high_e = polyhedral_isl.subs_by_name(narrowing.as_expr(high), mapping)
+            low_e = polyhedral_isl.subs_by_name(as_expr(low), mapping)
+            high_e = polyhedral_isl.subs_by_name(as_expr(high), mapping)
             mapping[name] = inner
             cons += [inner - low_e, high_e - inner]
         # Over the subset's dimensions: the shared element lies within this access's range
         for element, (low, high, unit) in zip(elements, access.subset.ranges):
             cons += [
-                element - polyhedral_isl.subs_by_name(narrowing.as_expr(low), mapping),
-                polyhedral_isl.subs_by_name(narrowing.as_expr(high), mapping) - element,
+                element - polyhedral_isl.subs_by_name(as_expr(low), mapping),
+                polyhedral_isl.subs_by_name(as_expr(high), mapping) - element,
             ]
-    names = OrderedSet(s.name for c in cons for s in narrowing.free_symbols(c))
+    names = OrderedSet(s.name for c in cons for s in free_symbols(c))
     params = [n for n in names if n not in dims]
     # A symbol the loop assigns changes between instances: the relation would not hold it fixed
     if any(p in assigned or p == var for p in params):
