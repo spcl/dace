@@ -74,7 +74,12 @@ from dace.transformation.helpers import get_parent_map_and_loop_scopes
 from dace.transformation.interstate.loop_to_map import LoopLift, Refusal, stores_may_meet
 from dace.transformation.passes.analysis import array_facts, loop_analysis
 from dace.transformation.passes.loop_specialization import label_arms, version_block
-from dace.transformation.passes.parallelization.parallelize_loops import REFUSALS, LoopProbes, parallelize_loop
+from dace.transformation.passes.parallelization.parallelize_loops import (
+    REFUSALS,
+    LoopProbes,
+    parallelize_loop,
+    probes_of,
+)
 from dace.transformation.passes.scatter_conflict_guard import (
     ScatterIndexSlice,
     build_guard_states,
@@ -179,7 +184,7 @@ class ScatterToGuardedMaps(ppl.Pass):
         scatter_loops, idx_arrays, sliced_guards, joint_writes = detect_scatter_loops_and_idx_arrays(sdfg)
         # The probes only read the graph, so they share its facts and one lift context per SDFG and contract kind
         with memoize_facts(sdfg):
-            probes = LoopProbes()
+            probes = probes_of(pipeline_results)
             scatter_loops = [
                 loop
                 for loop in scatter_loops
@@ -363,6 +368,7 @@ class ScatterToGuardedMaps(ppl.Pass):
         # One propagation for the whole pass: every lift above skips its own (45 whole-SDFG runs on ls3df_scf).
         if scatter_loops:
             propagate_memlets_sdfg(sdfg)
+            probes.forget(sdfg)
         return (len(idx_arrays) + len(sliced_guards) + len(joint_writes)) or None
 
 

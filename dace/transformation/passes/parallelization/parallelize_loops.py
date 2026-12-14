@@ -75,13 +75,16 @@ class LoopProbes:
     """The probes of one pass run over a graph it does not change between them: a plain and a contract-waiving
     :class:`ProbeSession` (a waiving probe must not inherit the refusal a plain one cached, so they keep separate
     lift contexts) over one resolver, and the plain verdict of every loop asked about, probed once. A pass that
-    changes an SDFG calls :meth:`forget` on it before probing again."""
+    changes an SDFG calls :meth:`forget` on it before probing again.
 
-    def __init__(self) -> None:
+    :param record: the :data:`REFUSALS` of a :class:`ParallelizeLoops` run on this very graph, whose verdicts stand
+                   for the loops in it (a loop not in it is probed on demand)."""
+
+    def __init__(self, record: dict[LoopRegion, LoopRefusal | None] | None = None) -> None:
         self.plain = ProbeSession()
         self.waived = ProbeSession()
         self.waived.resolver = self.plain.resolver
-        self.refusals: dict[LoopRegion, LoopRefusal | None] = {}
+        self.refusals: dict[LoopRegion, LoopRefusal | None] = {} if record is None else dict(record)
 
     def parallelizes(self, loop: LoopRegion, xform: LoopLift | None = None) -> bool:
         """:func:`loop_parallelizes` on the session matching the contract ``xform`` carries."""
@@ -111,6 +114,19 @@ class LoopProbes:
         within = OrderedSet(sdfg.all_sdfgs_recursive())
         for loop in [loop for loop in self.refusals if loop.sdfg in within or loop.sdfg in around]:
             del self.refusals[loop]
+
+
+#: The ``pipeline_results`` key under which the passes after :class:`ParallelizeLoops` leave their :class:`LoopProbes`
+#: for the next one: a pass that changes an SDFG forgets it there, so the probes stand for the graph as it is.
+PROBES = "ParallelizeLoops.probes"
+
+
+def probes_of(pipeline_results: dict[str, Any]) -> LoopProbes:
+    """The :class:`LoopProbes` of ``pipeline_results``, started from the :data:`REFUSALS` a :class:`ParallelizeLoops`
+    sweep left on this graph, if any."""
+    if PROBES not in pipeline_results:
+        pipeline_results[PROBES] = LoopProbes(pipeline_results.get(REFUSALS))
+    return pipeline_results[PROBES]
 
 
 #: The ``pipeline_results`` key under which :class:`ParallelizeLoops` leaves ``{loop: LoopRefusal}`` for every loop it
