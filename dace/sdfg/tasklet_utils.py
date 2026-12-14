@@ -325,6 +325,20 @@ def copy_input_connector(tasklet: "dace.nodes.Tasklet") -> str | None:
     return None
 
 
+class RenameNames(ast.NodeTransformer):
+    """Replace each name in ``repldict`` with its (parsed) replacement expression, reads and writes alike."""
+
+    def __init__(self, repldict: dict[str, str]) -> None:
+        self.repldict = repldict
+
+    def visit_Name(self, node: ast.Name) -> ast.AST:
+        if node.id not in self.repldict:
+            return node
+        if isinstance(node.ctx, ast.Store):
+            return ast.copy_location(ast.Name(id=str(self.repldict[node.id]), ctx=node.ctx), node)
+        return ast.copy_location(ast.parse(str(self.repldict[node.id]), mode="eval").body, node)
+
+
 def replace_code(
     code_str: str,
     code_lang: dace.dtypes.Language,
@@ -355,14 +369,14 @@ def replace_code(
     is_python = code_lang == dace.dtypes.Language.Python
     if py_only and not is_python:
         raise ValueError(f"replace_code(py_only=True) on {code_lang} code: {code_str!r}")
-    # A single ``lhs = rhs`` assignment substitutes in its right-hand side only, any other code as a whole.
-    parts = code_str.split(" = ")
+    # One ``lhs = rhs`` assignment substitutes symbolically in its right-hand side; other Python code renames every name.
     if is_python and use_sym_expr:
-        if len(parts) != 2:
-            raise ValueError(f"replace_code: symbolic substitution needs one 'lhs = rhs' assignment, got {code_str!r}")
-        lhs, rhs = parts
-        new_rhs = dace.symbolic.symstr(dace.symbolic.SymExpr(rhs.strip()).subs(repldict), cpp_mode=False).strip()
-        return f"{lhs.strip()} = {new_rhs}"
+        body = ast.parse(code_str).body
+        if len(body) == 1 and isinstance(body[0], ast.Assign) and len(body[0].targets) == 1:
+            rhs = dace.symbolic.SymExpr(ast.unparse(body[0].value)).subs(repldict)
+            return f"{ast.unparse(body[0].targets[0])} = {dace.symbolic.symstr(rhs, cpp_mode=False).strip()}"
+        return ast.unparse(RenameNames(repldict).visit(ast.Module(body=body, type_ignores=[])))
+    parts = code_str.split(" = ")
     if len(parts) == 2:
         return f"{parts[0].strip()} = {token_replace_dict(parts[1], repldict).strip()}"
     return token_replace_dict(code_str, repldict)

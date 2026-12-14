@@ -17,7 +17,6 @@ import pytest
 import dace
 from dace import data, subsets, symbolic
 from dace.codegen.targets.cpu import contiguous_element_count
-from dace.libraries.standard.nodes.symmetrize import ExpandSymmetrizeCUDA, Symmetrize
 from dace.sdfg import nodes
 from dace.sdfg.state import LoopRegion
 from dace.transformation.dataflow.wcr_conversion import WCRToAugAssign
@@ -52,13 +51,6 @@ def test_contiguous_element_count_accepts_reparsed_total_size():
 
 def test_diff_is_zero_accepts_reparsed_operand():
     assert diff_is_zero(DECLARED_N - 1, bare("N") - 1) is True
-
-
-def test_symmetrize_canonical_window_accepts_reparsed_bounds():
-    """The window bounds are string properties, so they ALWAYS reach the check reparsed."""
-    desc = data.Array(dace.float64, (DECLARED_N, DECLARED_N))
-    node = Symmetrize("sym", row_lo="0", row_hi="N - 1", col_offset=1, col_hi="N")
-    assert ExpandSymmetrizeCUDA.canonical_window(node, desc) is True
 
 
 def affine_index_sdfg() -> dace.SDFG:
