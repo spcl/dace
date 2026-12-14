@@ -178,7 +178,7 @@ def test_device_reduce_through_connectors_computes_the_sum():
     assert np.allclose(out.get(), A.get().sum())
 
 
-def test_the_openmp_expansion_refuses_a_struct_element():
+def test_the_openmp_expansion_warns_and_expands_pure_for_a_struct_element():
     sdfg = SDFG("openmp_struct_reduce")
     element = dace.struct("Pair", a=dace.float64)
     sdfg.add_array("A", [8], element)
@@ -189,8 +189,9 @@ def test_the_openmp_expansion_refuses_a_struct_element():
     state.add_node(node)
     state.add_edge(state.add_read("A"), None, node, "_in", Memlet("A[0:8]"))
     state.add_edge(node, "_out", state.add_write("out"), None, Memlet("out[0]"))
-    with pytest.raises(NotImplementedError, match="scalar element types"):
+    with pytest.warns(UserWarning, match="OpenMP takes scalar element types"):
         sdfg.expand_library_nodes()
+    assert not any(isinstance(n, std.Reduce) for n, _ in sdfg.all_nodes_recursive())
 
 
 if __name__ == "__main__":
@@ -198,4 +199,4 @@ if __name__ == "__main__":
         test_multidim_gpu(params[0], params[1])
     test_library_node_expand_reduce_pure()
     test_pure_seq_row_sums_in_a_map()
-    test_the_openmp_expansion_refuses_a_struct_element()
+    test_the_openmp_expansion_warns_and_expands_pure_for_a_struct_element()
