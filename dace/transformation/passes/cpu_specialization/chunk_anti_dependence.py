@@ -393,9 +393,8 @@ class ChunkAntiDependence(ppl.Pass):
         the host compiler is free to vectorize on its own dependence analysis.
         """
         to_loop = MapToForLoop()
-        # The loop belongs inside the chunk map's scope, so keep the wrapping NestedSDFG rather
-        # than inlining it up to the parent region, where a map scope cannot hold it.
-        to_loop.inline_after = False
+        # The sweep sits in the chunk map's scope: MapToForLoop leaves its wrapping NestedSDFG there, as a
+        # map scope cannot hold a loop region.
         to_loop.map_entry = me
         counter = me.map.params[0]
         to_loop.apply(state, sdfg)

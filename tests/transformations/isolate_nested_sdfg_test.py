@@ -706,7 +706,7 @@ def _make_stencil_swap_sibling_sdfg() -> tuple[dace.SDFG, dace.SDFGState, dace_n
 def test_isolate_stencil_swap_sibling_to_post():
     """The sibling that writes the NSDFG's input array but CONSUMES its output
     must land in POST, not PRE (forward-reachable successors win over the
-    data-name guess). Regression for the jacobi inline_after duplication."""
+    data-name guess). Regression for the jacobi inlined-MapToForLoop duplication."""
     sdfg, state, nsdfg_node = _make_stencil_swap_sibling_sdfg()
 
     pre_state, middle_state, post_state = isolate_nested_sdfg(state=state, nsdfg_node=nsdfg_node)

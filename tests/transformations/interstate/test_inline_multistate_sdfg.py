@@ -1,7 +1,7 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
 """Unit tests for :class:`InlineMultistateSDFG`.
 
-Covers shapes that ``MapToForLoop(inline_after=True)`` and the
+Covers shapes that ``MapToForLoop`` and the
 canonicalize pipeline rely on:
 
 * a pre/post tasklet pair that share an array name with the NSDFG but
