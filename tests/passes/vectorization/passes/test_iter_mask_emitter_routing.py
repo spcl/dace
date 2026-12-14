@@ -13,6 +13,8 @@ is a follow-up slice; these tests construct ``EmitCtx`` directly so the
 consumer logic can be validated in isolation.
 """
 
+import pytest
+
 import dace
 from dace.transformation.passes.vectorization.utils.tasklets import (
     EmitCtx,
@@ -49,7 +51,6 @@ def _make_ctx(templates: dict, mask_connector=None) -> EmitCtx:
         vector_width=8,
         vector_map_param="i",
         is_commutative=True,
-        fallbackcode_due_to_types=False,
         mask_connector=mask_connector,
     )
 
@@ -100,3 +101,9 @@ def test_generate_code_without_mask_uses_base_template():
     assert "vector_add<" in code
     assert "_masked" not in code
     assert "_iter_mask" not in code
+
+
+def test_generate_code_without_a_template_raises():
+    ctx = _make_ctx({}, mask_connector=None)
+    with pytest.raises(NotImplementedError, match="no vector template for operator"):
+        generate_code(ctx, rhs1_="a", rhs2_="b", const1_=None, const2_=None, lhs_="out", op_="+")

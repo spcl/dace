@@ -198,8 +198,7 @@ def test_1d_full_reduction_takes_vectorized_path():
     )
 
 
-def test_2d_partial_reduction_falls_back_to_pure():
-    rng = np.random.default_rng(42)
+def test_2d_partial_reduction_raises():
     M = dace.symbol("M")
     sdfg = dace.SDFG("vecred_2d")
     sdfg.add_array("A", [M, N], dace.float64)
@@ -211,15 +210,8 @@ def test_2d_partial_reduction_falls_back_to_pure():
     st.add_node(rnode)
     st.add_edge(st.add_read("A"), None, rnode, "_in", dace.Memlet("A[0:M, 0:N]"))
     st.add_edge(rnode, "_out", st.add_write("out"), None, dace.Memlet("out[0:M]"))
-    sdfg.expand_library_nodes()
-    codes = [n.code.as_string for n, _ in sdfg.all_nodes_recursive() if isinstance(n, dace.nodes.Tasklet)]
-    assert not any("horizontal_reduce" in c for c in codes), (
-        "partial 2-D reduction must fall back to ExpandReducePure (no horizontal_reduce)"
-    )
-    a = rng.random((5, 9)).astype(np.float64)
-    out = np.zeros(5, dtype=np.float64)
-    sdfg(A=a, out=out, M=5, N=9)
-    assert np.allclose(out, a.sum(axis=1), atol=1e-12)
+    with pytest.raises(NotImplementedError, match="only a contiguous 1-D full reduction"):
+        sdfg.expand_library_nodes()
 
 
 if __name__ == "__main__":
