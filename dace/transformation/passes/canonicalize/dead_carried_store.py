@@ -7,6 +7,7 @@ import sympy
 
 from dace import SDFG, data, graphlib, properties, symbolic
 from dace.memlet import Memlet
+from dace.ordered import OrderedSet
 from dace.sdfg import nodes
 from dace.sdfg.graph import MultiConnectorEdge
 from dace.sdfg.propagation import propagate_memlets_nested_sdfg, propagate_memlets_scope
@@ -429,7 +430,7 @@ class DeadCarriedStoreElimination(ppl.Pass):
     def report(self, pass_retval: int) -> str:
         return f"Dropped or sank {pass_retval} loop-carried store(s)."
 
-    def nested_parent(self, sdfg: SDFG, child_name: str) -> dict[str, Any] | None:
+    def nested_parent(self, sdfg: SDFG, child_name: str, flow: dict[int, tuple[Any, ...]]) -> dict[str, Any] | None:
         parent_state = sdfg.parent
         nested = sdfg.parent_nsdfg_node
         if parent_state is None or nested is None or child_name not in nested.out_connectors:
@@ -461,20 +462,48 @@ class DeadCarriedStoreElimination(ppl.Pass):
             symbolic.equal(a, b) is not True for a, b in zip(child_shape, parent_desc.shape)
         ):
             return None
-        parent_accesses = [
-            (state, node) for state in parent_sdfg.states() for node in state.data_nodes() if node.data == parent_name
-        ]
-        named, edge_reads = control_flow_reads(parent_sdfg)
+        if id(parent_sdfg) not in flow:
+            parent_accesses: dict[str, list[tuple[SDFGState, nodes.AccessNode]]] = {}
+            for state in parent_sdfg.states():
+                for node in state.data_nodes():
+                    parent_accesses.setdefault(node.data, []).append((state, node))
+            flow[id(parent_sdfg)] = (parent_accesses, *control_flow_reads(parent_sdfg), assigned_symbols(parent_sdfg))
+        parent_accesses, named, edge_reads, assigned = flow[id(parent_sdfg)]
         return {
             "sdfg": parent_sdfg,
             "state": parent_state,
             "node": nested,
             "name": parent_name,
-            "accesses": parent_accesses,
+            "accesses": parent_accesses.get(parent_name, []),
             "named": named,
             "edge_reads": edge_reads,
-            "assigned": assigned_symbols(parent_sdfg),
+            "assigned": assigned,
         }
+
+    def stored_accesses(
+        self, sdfg: SDFG
+    ) -> tuple[dict[str, list[tuple[SDFGState, nodes.AccessNode]]], dict[str, dict[str, Any]]]:
+        """Accesses of every transient array and of every output of ``sdfg`` that a parent transient receives, with
+        the parent facts of each such output. The parent analysis runs once per array and once per parent SDFG."""
+        accesses: dict[str, list[tuple[SDFGState, nodes.AccessNode]]] = {}
+        nested_parents: dict[str, dict[str, Any]] = {}
+        rejected: OrderedSet[str] = OrderedSet()
+        flow: dict[int, tuple[Any, ...]] = {}
+        for state in sdfg.states():
+            for node in state.data_nodes():
+                desc = sdfg.arrays[node.data]
+                if type(desc) is not data.Array:
+                    continue
+                if not desc.transient and node.data not in nested_parents:
+                    if node.data in rejected:
+                        continue
+                    parent = self.nested_parent(sdfg, node.data, flow)
+                    if parent is None:
+                        rejected.add(node.data)
+                        continue
+                    nested_parents[node.data] = parent
+                accesses.setdefault(node.data, []).append((state, node))
+        return accesses, nested_parents
 
     @staticmethod
     def independent_last_subset(sdfg: SDFG, last: Range, scan_axis: int) -> Range | None:
@@ -515,20 +544,7 @@ class DeadCarriedStoreElimination(ppl.Pass):
         return Range(ranges) if used else None
 
     def apply_sdfg(self, sdfg: SDFG, loops: list[LoopRegion]) -> int:
-        accesses: dict[str, list[tuple[SDFGState, nodes.AccessNode]]] = {}
-        nested_parents = {}
-        for state in sdfg.states():
-            for node in state.data_nodes():
-                desc = sdfg.arrays[node.data]
-                if type(desc) is not data.Array:
-                    continue
-                if desc.transient:
-                    accesses.setdefault(node.data, []).append((state, node))
-                    continue
-                parent = self.nested_parent(sdfg, node.data)
-                if parent is not None:
-                    accesses.setdefault(node.data, []).append((state, node))
-                    nested_parents[node.data] = parent
+        accesses, nested_parents = self.stored_accesses(sdfg)
         if not accesses:
             return 0
         named, edge_reads = control_flow_reads(sdfg)

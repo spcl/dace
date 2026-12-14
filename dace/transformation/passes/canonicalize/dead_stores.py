@@ -1329,20 +1329,7 @@ def scan_sink_stores(sdfg: SDFG) -> dict[int, subsets.Range]:
     kills stores into program arguments, which this analysis does not track (transients only).
     """
     probe = DeadCarriedStoreElimination()
-    accesses: dict[str, list[tuple[SDFGState, nodes.AccessNode]]] = {}
-    nested_parents: dict[str, dict[str, Any]] = {}
-    for state in sdfg.states():
-        for node in state.data_nodes():
-            desc = sdfg.arrays[node.data]
-            if type(desc) is not data.Array:
-                continue
-            if desc.transient:
-                accesses.setdefault(node.data, []).append((state, node))
-                continue
-            parent = probe.nested_parent(sdfg, node.data)
-            if parent is not None:
-                accesses.setdefault(node.data, []).append((state, node))
-                nested_parents[node.data] = parent
+    accesses, nested_parents = probe.stored_accesses(sdfg)
     if not accesses:
         return {}
     named, edge_reads = control_flow_reads(sdfg)

@@ -12,6 +12,8 @@ hold, a partly live one shrinks to the live rows, a conditionally live one is gu
 only at its last element moves after its loop, and a second run finds nothing left to do.
 """
 
+from unittest import mock
+
 import numpy as np
 
 import dace
@@ -23,10 +25,12 @@ from dace.sdfg.state import ConditionalBlock
 from dace.transformation.passes.assignment_and_copy_kernel_to_memset_and_memcpy import (
     AssignmentAndCopyKernelToMemsetAndMemcpy,
 )
+from dace.transformation.passes.canonicalize import dead_carried_store
 from dace.transformation.passes.canonicalize.dead_stores import (
     EliminateDeadStores,
     element_liveness,
     is_transient_array,
+    scan_sink_stores,
 )
 from dace.transformation.passes.simplify import SimplifyPass
 
@@ -643,6 +647,28 @@ def test_dead_dataflow_result_is_counted_not_added_as_a_dict():
     assert EliminateDeadStores().apply_pass(sdfg, {}) is None
 
 
+def test_scan_sink_stores_analyses_the_parent_once_for_many_outputs():
+    outer, inner = dace.SDFG("outer"), dace.SDFG("inner")
+    outputs = [f"c{k}" for k in range(5)]
+    state = outer.add_state("o")
+    inner_state = inner.add_state("i")
+    for name in outputs:
+        inner.add_array(name, [8], dace.float64)
+        outer.add_transient(f"p_{name}", [8], dace.float64)
+        task = inner_state.add_tasklet(f"t_{name}", {}, {"o"}, "o = 1")
+        inner_state.add_edge(task, "o", inner_state.add_write(name), None, dace.Memlet(f"{name}[0]"))
+    nested = state.add_nested_sdfg(inner, set(), set(outputs))
+    for name in outputs:
+        state.add_edge(nested, name, state.add_write(f"p_{name}"), None, dace.Memlet(f"p_{name}[0:8]"))
+
+    with mock.patch.object(
+        dead_carried_store, "control_flow_reads", autospec=True, side_effect=dead_carried_store.control_flow_reads
+    ) as reads:
+        scan_sink_stores(inner)
+
+    assert reads.call_count == 1
+
+
 if __name__ == "__main__":
     test_covered_write_is_dead_and_covering_writes_stay()
     test_partly_covered_write_stays()
@@ -673,3 +699,4 @@ if __name__ == "__main__":
     test_scan_store_moves_after_the_loop_and_values_hold()
     test_workspace_fill_is_removed_when_tiled_every_iteration()
     test_loop_carried_stores_stay_in_both_peel_modes()
+    test_scan_sink_stores_analyses_the_parent_once_for_many_outputs()
