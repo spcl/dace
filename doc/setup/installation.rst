@@ -104,7 +104,7 @@ Troubleshooting
 Common issues with the DaCe Python module
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
-  * **Depedency errors**: If you are unable to install DaCe from ``pip`` due to a required dependency (most commonly CMake or ``scikit-build``
+  * **Depedency errors**: If you are unable to install DaCe from ``pip`` due to a required dependency (most commonly CMake
     on certain platforms), install CMake separately, make sure ``cmake`` is in your ``PATH`` environment variable, and
     try reinstalling DaCe.
   * **Missing includes/imports**: If you are using DaCe from the git repository (installed from source) and getting

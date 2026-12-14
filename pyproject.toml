@@ -15,10 +15,7 @@ ml-testing = [
     "coverage",
     "pytest-cov",
     "scipy",
-    "absl-py",
-    "opt_einsum",
     "pymlir",
-    "click",
     "ipykernel",
     "nbconvert",
     "pytest-timeout",
@@ -32,10 +29,7 @@ testing = [
     "pytest-cov>=4.0",
     "pytest-timeout>=2.0",
     "pytest-xdist>=3.0",
-    "flake8",
     "scipy",
-    "absl-py",
-    "opt-einsum>=3.0",
     "pymlir",
     "ipykernel",
     "nbformat",
@@ -72,6 +66,8 @@ dependencies = [
     "typing-extensions",
     "ml_dtypes",
     "ordered-set>=4.0.0",
+    # Contraction paths of einsums with three or more operands (dace/frontend/common/einsum.py).
+    "opt-einsum>=3.0",
     # SMT-backed dependence oracle. Not optional: LoopToMap and the canonicalize
     # parallelization band query it, so an install without it silently refuses
     # loops the shipped analysis can otherwise prove parallel.
@@ -81,10 +77,8 @@ dependencies = [
     # its sequential loops and the canonical form an install produces depends on which extras were
     # picked. Whether a scope is parallel is not allowed to be an install-time accident.
     "islpy",
-    "scikit-build",
     "cmake",
     "ninja",
-    "click>=8.0",
 ]
 
 [project.optional-dependencies]
