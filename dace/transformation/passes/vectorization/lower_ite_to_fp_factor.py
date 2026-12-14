@@ -45,8 +45,7 @@ class _ITEToFpFactor(ast.NodeTransformer):
         # inf/nan, so the blend is exact for them. Anything else -- float/complex, or a dtype
         # ``_ite_output_dtype`` could not resolve -- keeps its ``ITE`` call and lowers to a real
         # select (``TileITE`` on the vectorized path, ``dace/ITE.h``'s ``c ? a : b`` at codegen),
-        # which copies the taken arm bit-exactly. ``ExpandTileITECudaPython`` gates its identical
-        # blend the same way.
+        # which copies the taken arm bit-exactly.
         if self._cast_dtype is None or not self._cast_dtype.startswith(("int", "uint")):
             return node
         c, t, e = (unparse(arg) for arg in node.args)

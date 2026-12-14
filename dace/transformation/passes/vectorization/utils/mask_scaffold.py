@@ -1,13 +1,11 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
 """Shared scaffolding for the iteration-mask passes.
 
-:class:`~dace.transformation.passes.vectorization.generate_iteration_mask.GenerateIterationMask`
-(legacy, CPP-tasklet mask) and
 :class:`~dace.transformation.passes.vectorization.generate_tile_iteration_mask.GenerateTileIterationMask`
-(tile-lib-node mask) both need to (1) emit the mask producer in a state that
-DOMINATES every (possibly branch-local) consumer, and (2) thread the bound
-symbols the producer references into the body NestedSDFG. These two helpers
-capture that shared structure so the two passes do not drift apart.
+needs to (1) emit the mask producer in a state that DOMINATES every (possibly branch-local)
+consumer, and (2) thread the bound symbols the producer references into the body NestedSDFG.
+These two helpers implement those steps. :func:`thread_symbols_into_nsdfg` is also used by
+:mod:`~dace.transformation.passes.vectorization.vectorize_multi_dim`.
 """
 
 from collections.abc import Callable, Iterable
@@ -24,8 +22,8 @@ def prepend_dominating_init_state(sdfg: SDFG, label: str, build_producer: Callab
     The new state becomes the SDFG's sole start block -- so it dominates every
     other state -- and is wired to the FORMER entry with an interstate edge.
     ``build_producer(init_state)`` adds the producing node(s) + edges into the new
-    state (a mask-fill tasklet or a ``TileMaskGen`` lib node). The iteration-mask
-    passes use this to emit the mask where it dominates all of its consumers,
+    state (a ``TileMaskGen`` lib node). The iteration-mask
+    pass uses this to emit the mask where it dominates all of its consumers,
     including the per-branch reads of a data-dependent ``if`` (TileITE) body.
 
     Robust to an ambiguous / empty former entry: ``start_block`` raises when the

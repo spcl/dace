@@ -57,8 +57,7 @@ _STAGED_SCALAR_STORAGE = dtypes.StorageType.Register
 class StageGlobalArrayThroughScalars(ppl.Pass):
     """Stage ``Tasklet -> global -> Tasklet`` hops through per-subset transient scalars.
 
-    Tightened multi-subset variant of the historical Case-A / Case-B
-    rewrite: every distinct subset touched by the bridge gets its own
+    Multi-subset rewrite: every distinct subset touched by the bridge gets its own
     scalar, sibling writes / reads are joined by ``add_memlet_path``
     through the full enclosing-Map chain, and shared (RMW) subsets fold
     onto a single scalar.

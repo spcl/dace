@@ -5,8 +5,8 @@
 SDFG, how does access vary as the K-dim tile iterates its (W_0, ..., W_{K-1}) lanes?
 
 Target-isa-agnostic, no SDFG mutation. Sole output = :class:`TileAccess` record; emitter consumes
-it to pick a tile lib node (``TileGather`` / ``TileLoadStrided`` / ``TileGather`` (``gather_dims``) /
-``TileScatter`` / ``TileScatter`` (``gather_dims``) / ``TileBroadcast``). Arch intrinsics live in
+it to pick a tile lib node (``TileGather`` or ``MaskedCopyLibraryNode`` for loads, ``TileScatter`` for stores, and
+``gather_dims`` on either for data-dependent subsets). Arch intrinsics live in
 lib-node expansions.
 
 Per-dim classification
@@ -96,7 +96,7 @@ class PerDimKind(enum.Enum):
     #: Data-dependent / unsupported. Tile-dependent symbols force GATHER (section 4.2 join rule).
     GATHER = "gather"
 
-    # Backwards-compat aliases -- removed once the rename propagates through every consumer.
+    # Aliases of CONSTANT and LINEAR, the names the classifier docstring and its callers use.
     BROADCAST = "constant"
     STRUCTURED_1 = "linear"
 
@@ -826,8 +826,8 @@ def detect_replicate_factor(expr: sympy.Expr, var_name: str) -> int | None:
     if len(expr.args) != 2:
         return None
     dividend, divisor = expr.args
-    # Divisor: positive integer OR symbolic (e.g. ``DV`` in ``i // DV``). Per user direction
-    # 2026-06-10 (tile dim must be a multiple of replicate factor):
+    # Divisor: positive integer OR symbolic (e.g. ``DV`` in ``i // DV``).
+    # The tile dim must be a multiple of the replicate factor:
     # * Static: TileGather construction validates ``W % k == 0``, ValueError on violation.
     # * Symbolic: not statically verifiable; codegen emits ``__l / DV``, CORRECT only when
     #   ``W % DV == 0`` at runtime (user responsibility, documented on TileGather property).

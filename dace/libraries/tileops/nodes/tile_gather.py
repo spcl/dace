@@ -258,8 +258,7 @@ class TileGather(TileOp):
     )
     replicate_factor_per_dim = properties.ListProperty(
         # ``pystr_to_symbolic`` accepts both int and symbolic (e.g. ``DV``
-        # in ``c[i // DV]``) values, mirroring the symbolic-stride fix in
-        # commit 3e1dc18c0. The pure expansion uses string interpolation on
+        # in ``c[i // DV]``) values, so a symbolic stride works. The pure expansion uses string interpolation on
         # each element, so a symbolic value inlines correctly as a C++ var.
         element_type=dace.symbolic.pystr_to_symbolic,
         default=[],

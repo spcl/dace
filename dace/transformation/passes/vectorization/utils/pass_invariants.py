@@ -1,8 +1,7 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
 """Invariant checkers for K-dim vectorization passes.
 
-Per user direction 2026-06-12: pre/post-condition checks, always run, as plain functions (not a
-pass-pass boolean). No mixin/inheritance/env gate.
+Pre/post-condition checks, always run, as plain functions (no mixin, inheritance or env gate).
 
 * checker(SDFG or other args) → ``None`` if invariant holds, else violation string.
 * :func:`assert_invariant` raises ``AssertionError`` on violation (pass name + description +
@@ -112,10 +111,10 @@ def no_memlet_dim_mismatch(scope: SDFG | SDFGState) -> str | None:
 def no_transient_scalar_stores(scope: SDFG | SDFGState) -> str | None:
     """No TILE (multi-element) memlet may store into a TRANSIENT Scalar.
 
-    K-dim design (user direction 2026-06-14): inside a body NSDFG a scalar *write* only targets a
+    Inside a body NSDFG a scalar *write* only targets a
     NON-transient program output (e.g. reduction result, section 3.5); TILE result into a TRANSIENT
     scalar = widening miss -- ``WidenAccesses`` should have widened that transient to a tile so the
-    edge is ``tile -> tile``. Replaces old ``_maybe_elide_scalar_passthrough`` patch-fix.
+    edge is ``tile -> tile``.
 
     Allowed scalar load-staging: single element → transient scalar for a broadcast (e.g.
     ``a_const`` from ``a[0]`` feeding ``TileGather(src_kind="Scalar")``).
@@ -618,7 +617,7 @@ def no_lane_collapsing_nested_sdfgs(sdfg: SDFG, K: int, widths: tuple[int, ...])
 def lane_dep_transients_widened(sdfg: SDFG, K: int, widths: tuple[int, ...]) -> str | None:
     """Every lane-dependent transient in a tile-tagged body NSDFG is at tile shape ``widths`` OR an
     exempt bridge name (gather idx tile / ITE materialised tile / cond broadcast tile / Scalar
-    bridge). Per user example 2026-06-12: all non-scalar non-gather dims widened.
+    bridge). All non-scalar non-gather dims are widened.
     """
     for _state, nsdfg_node, map_entry, map_widths in _tile_tagged_bodies(sdfg, widths):
         inner_sdfg = nsdfg_node.sdfg

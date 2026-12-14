@@ -797,8 +797,7 @@ class ConvertTaskletsToTileOps(ppl.Pass):
         self, inner_state: SDFGState, tasklet: Tasklet, detected: tuple[str, str], iter_vars: tuple[str, ...]
     ) -> bool:
         # Replace ``_o = <const_expr>`` (loop-invariant literal / symbol store) with a ``TileGather(src_kind='Symbol')``
-        # broadcast writing the value to every lane -- no CPP fill, no intermediate transient, no AN->AN copy (user
-        # 2026-06-15: const/symbol->tile broadcast is a tile op).
+        # broadcast writing the value to every lane -- no CPP fill, no intermediate transient, no AN->AN copy.
         out_conn, expr = detected
         out_edges = data_out_edges(inner_state, tasklet)
         if not out_edges:
@@ -1563,8 +1562,7 @@ class ConvertTaskletsToTileOps(ppl.Pass):
 
         kind_t, expr_t, wire_t = _plan_arm(t_arg, t_is_sym)
         kind_e, expr_e, wire_e = _plan_arm(e_arg, e_is_sym)
-        # TileITE select-arm predicate wired via the unified ``_mask`` connector (user
-        # 2026-06-12). Downstream global TileScatter gates the iter-mask; no separate one.
+        # TileITE select-arm predicate wired via the unified ``_mask`` connector. Downstream global TileScatter gates the iter-mask; no separate one.
         ite = TileITE(
             name=f"{tasklet.label}_ite",
             widths=tuple(self.body_widths),
