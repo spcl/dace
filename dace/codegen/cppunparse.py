@@ -1652,7 +1652,7 @@ class CPPUnparser:
     # float). It is shared with ``dace.symbolic``'s printer on purpose: the same expression reaches
     # C++ through a tasklet body here and through a memlet subset there, and a name qualified by
     # only one of the two builds in one place and fails in the other.
-    _renamed_funcs = {
+    renamed_calls = {
         "detect_all_positive": "dace::detect_all_positive",
         **cpf_lowering.RUNTIME_QUALIFIED_MATH,
     }
@@ -1746,8 +1746,8 @@ class CPPUnparser:
                     self.dispatch(operand)
                 self.write("))")
                 return
-            if t.func.id in self._renamed_funcs:
-                self.emit_call(self._renamed_funcs[t.func.id], t.args)
+            if t.func.id in self.renamed_calls:
+                self.emit_call(self.renamed_calls[t.func.id], t.args)
                 return
             if t.func.id == "abort" and not t.args:
                 # C has no ``std::`` namespace; a standalone unit has the standard headers only. With the DaCe runtime

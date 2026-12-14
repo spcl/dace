@@ -51,7 +51,7 @@ def test_the_dace_header_compiles_for_float16_device_code(tmp_path):
 # candidates tie for best and nvcc refuses the call as ambiguous. ``dace::math::sqrt`` already
 # carries a non-template ``dace::float16`` overload (dace/math.h, ``DACE_MATH_UNARY_LP``) that is
 # an exact-type match and so unambiguously wins, but nothing reaches it unless the call is
-# qualified -- which is what ``cppunparse.py``'s ``_renamed_funcs`` now does for ``sqrt``.
+# qualified -- which is what ``cppunparse.py``'s ``renamed_calls`` now does for ``sqrt``.
 NAKED_SQRT_KERNEL_SRC = """
 #include <dace/dace.h>
 
