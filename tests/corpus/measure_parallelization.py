@@ -42,7 +42,6 @@ os.environ.setdefault("UCX_VFS_ENABLE", "n")
 import argparse
 import copy
 import csv
-import functools
 import time
 from collections.abc import Callable
 
@@ -71,9 +70,6 @@ from tests.corpus import corpus_suite as _CS
 from tests.corpus.polybench import polybench as _PB
 from tests.corpus.tsvc import tsvc as _TS
 from tests.corpus.tsvc_2_5 import tsvc_2_5 as _T25
-
-# hpcagent_bench is out-of-tree and absent in CI. At module scope it broke COLLECTION for every
-# consumer, which aborts the whole run; only the hpcagent sweep needs it, so it imports locally.
 
 #: The correct CPU canonicalize parameters (the numerical gate's ``_CPU`` set).
 #: ``peel_limit`` is overridable for the peel study (default: the config value); the rest are the CPU defaults.
@@ -267,67 +263,10 @@ def _tsvc25_case(name):
     return base, check
 
 
-#: One shared DaceFramework('dace_cpu'), pinned to fp64/complex128 BEFORE any kernel's first
-#: import: a kernel's ``<module>_dace.py`` does ``from ...dace_framework import dc_float`` at
-#: import time -- a plain attribute copy, not a live reference -- so ``set_datatype`` must run
-#: before this corpus's first kernel import, once, for the whole process.
-@functools.lru_cache(maxsize=1, typed=True)
-def _hpcagent_framework():
-    from hpcagent_bench.frameworks import DaceFramework
-
-    dfw = DaceFramework("dace_cpu")
-    dfw.set_datatype(None)  # fp64 / complex128, matching the corpus's numpy references
-    return dfw
-
-
-def _hpcagent_names() -> list[str]:
-    """Path-keys of the hpcagent_bench kernels this sweep measures: every kernel with a DaCe implementation (the bench
-    no longer carries a polybench port, so nothing duplicates the ``poly`` corpus). Skips are counted and named below,
-    never silent.
-    """
-    from hpcagent_bench import paths as hpcagent_paths
-    from hpcagent_bench.spec import KERNELS, BenchSpec
-
-    no_dace: list[str] = []
-    names: list[str] = []
-    for key in KERNELS.select_keys("all"):
-        spec = BenchSpec.load(key)
-        kdir = hpcagent_paths.BENCHMARKS / spec.relative_path
-        if not (kdir / f"{spec.module_name}_dace.py").exists():
-            no_dace.append(key)
-            continue
-        names.append(key)
-    print(
-        f"[hpcagent] {len(names)} kernels selected; skipped {len(no_dace)} (no DaCe impl): {sorted(no_dace)}",
-        flush=True,
-    )
-    return sorted(names)
-
-
-def _hpcagent_case(name):
-    from hpcagent_bench.frameworks import Benchmark, TimedCompiledSDFG
-
-    dfw = _hpcagent_framework()
-    bench = Benchmark(name)
-    program = dfw.implementations(bench)[0][0]
-    base = program.to_sdfg(simplify=True)
-
-    def check(fin):
-        bdata = bench.get_data(preset="S", datatype=None)
-        reference = dfw.reference_outputs(bench, bdata)
-        if reference is None:  # no numpy reference available -- nothing to check against
-            return True
-        variant = TimedCompiledSDFG(fin.compile(), fin, "canon")
-        return dfw.verify(variant, reference, bench, bdata)
-
-    return base, check
-
-
 CORPORA: dict[str, tuple[Callable, Callable]] = {
     "poly": (_poly_names, _poly_case),
     "tsvc": (_tsvc_names, _tsvc_case),
     "tsvc25": (_tsvc25_names, _tsvc25_case),
-    "hpcagent": (_hpcagent_names, _hpcagent_case),
 }
 
 #: Pipeline configurations under measurement. Each maps an SDFG in place.

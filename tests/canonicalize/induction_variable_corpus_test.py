@@ -27,16 +27,12 @@ the SDFG), and ``canonicalize_iv_chain_test.py::test_s124_branch_uniform_iv_para
 already treats it as a true IV. It is filed under TRUE_IV here, not under the sweep's REFUSE
 list, with the mis-tag recorded in a comment rather than silently perpetuated.
 
-Source of the corpus: the LLR benchmark tree this repo's TSVC/TSVC-2.5 corpus modules mirror
-(``tests/corpus/tsvc`` and ``tests/corpus/tsvc_2_5``); kept as a pathlib constant purely for
-provenance -- the corpus modules already imported below are the executable oracle, this file
-never reads the benchmark tree at test time.
+The corpus is ``tests/corpus/tsvc`` and ``tests/corpus/tsvc_2_5``, the in-tree oracle.
 """
 
 import contextlib
 import copy
 import io
-import pathlib
 
 import networkx as nx
 import numpy as np
@@ -53,11 +49,6 @@ from dace.transformation.passes.canonicalize.pipeline import canonicalize
 from tests.corpus.tsvc import tsvc
 from tests.corpus.tsvc.tsvc_numpy import REFERENCES
 from tests.corpus.tsvc_2_5 import tsvc_2_5, tsvc_2_5_numpy
-
-#: Provenance only (see module docstring) -- the LLR benchmark tree this corpus mirrors.
-BENCH_ROOT = pathlib.Path(
-    "/capstor/scratch/cscs/ybudanaz/x86_64/optarena/hpcagent_bench/benchmarks/loop_level_reasoning"
-)
 
 _PEEL_LIMIT = 4
 _TOL = 1e-9
