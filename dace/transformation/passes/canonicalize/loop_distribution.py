@@ -1950,33 +1950,6 @@ class LastValueStore(NamedTuple):
     after: list[SDFGState]
 
 
-def chain(loop: LoopRegion) -> list[ControlFlowBlock] | None:
-    """``loop``'s blocks when they run one after another over unconditional edges that assign nothing."""
-    order = [loop.start_block]
-    # Follow the single out-edge until the chain ends; a branch, an assignment or a cycle refuses
-    while loop.out_degree(order[-1]) == 1:
-        edge = loop.out_edges(order[-1])[0]
-        if edge.data.assignments or not edge.data.is_unconditional() or edge.dst in order:
-            return None
-        order.append(edge.dst)
-    return order if len(order) == loop.number_of_nodes() else None
-
-
-def accessed(states: list[SDFGState]) -> tuple[OrderedSet[str], OrderedSet[str]]:
-    """The containers ``states`` read and those they write."""
-    read: OrderedSet[str] = OrderedSet()
-    written: OrderedSet[str] = OrderedSet()
-    # Collect every container each state reads or writes
-    for state in states:
-        # An out-edge reads the container, an in-edge writes it
-        for node in state.data_nodes():
-            if state.out_degree(node) > 0:
-                read.add(node.data)
-            if state.in_degree(node) > 0:
-                written.add(node.data)
-    return read, written
-
-
 def single_store(branch: SDFGState, sdfg: SDFG) -> nodes.AccessNode | None:
     """The one top-level write of a transient scalar in ``branch`` that nothing in ``branch`` reads back."""
     stores = [
@@ -1993,21 +1966,21 @@ def single_store(branch: SDFGState, sdfg: SDFG) -> nodes.AccessNode | None:
     return stores[0]
 
 
-def states_of(blocks: list[ControlFlowBlock]) -> list[SDFGState]:
-    states = [b for b in blocks if isinstance(b, SDFGState)]
-    # States nested in control-flow blocks count as the block's states
-    for block in blocks:
-        if not isinstance(block, SDFGState):
-            states += [s for r in block.all_control_flow_regions() for s in r.nodes() if isinstance(s, SDFGState)]
-    return states
-
-
 def separable(before: list[ControlFlowBlock], condition: Any, after: list[SDFGState], name: str) -> bool:
     """Whether the blocks up to the store (``before``, guarded by ``condition``) and those ``after`` it share no
     container other than ``name``, which only ``after`` reads."""
-    read1, written1 = accessed(states_of(before))
-    read1 |= OrderedSet(str(s) for s in condition.get_free_symbols())
-    read2, written2 = accessed(after)
+    read1: set[str] = {str(s) for s in condition.get_free_symbols()}
+    written1: set[str] = set()
+    for block in before:
+        reads, writes = loop_fission.block_rw(block)
+        read1 |= reads
+        written1 |= writes
+    read2: set[str] = set()
+    written2: set[str] = set()
+    for state in after:
+        reads, writes = loop_fission.block_rw(state)
+        read2 |= reads
+        written2 |= writes
     if name in read1 or name in written2 or name not in read2:
         return False
     return not ((written1 - {name}) & (read2 | written2) or written2 & read1)
@@ -2015,7 +1988,7 @@ def separable(before: list[ControlFlowBlock], condition: Any, after: list[SDFGSt
 
 def conditional_store(sdfg: SDFG, loop: LoopRegion) -> LastValueStore | None:
     """The single-branch conditional store of a scalar that only later blocks of ``loop`` read (:func:`separable`)."""
-    order = chain(loop)
+    order = linear_blocks(loop)
     if order is None or loop_analysis.get_loop_stride(loop) != 1 or loop_analysis.get_loop_end(loop) is None:
         return None
     blocks = [b for b in order if isinstance(b, ConditionalBlock)]

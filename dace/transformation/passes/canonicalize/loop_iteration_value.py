@@ -29,6 +29,7 @@ from dace.sdfg.state import (
 )
 from dace.sdfg.utils import value_edges
 from dace.transformation.passes.analysis import loop_analysis
+from dace.transformation.passes.loop_fission import linear_blocks
 
 #: Evaluation steps one summary may take; a body that needs more is not a BLAS kernel.
 MAX_STEPS = 20000
@@ -144,23 +145,9 @@ def point_indices(subset: subsets.Subset | None) -> list[sympy.Expr]:
 
 def chain(region: ControlFlowRegion) -> list[ControlFlowBlock]:
     """The region's blocks in execution order; :class:`Refused` unless they form one unconditional chain without interstate assignments."""
-    blocks: list[ControlFlowBlock] = []
-    block = region.start_block
-    while block is not None:
-        blocks.append(block)
-        outs = region.out_edges(block)
-        if len(outs) > 1:
-            raise Refused("branching body")
-        if not outs:
-            break
-        edge: InterstateEdge = outs[0].data
-        if edge.assignments or not edge.is_unconditional():
-            raise Refused("interstate assignment or condition in the body")
-        block = outs[0].dst
-        if block in blocks:
-            raise Refused("cycle in the body")
-    if len(blocks) != len(region.nodes()):
-        raise Refused("unreachable block in the body")
+    blocks = linear_blocks(region)
+    if blocks is None:
+        raise Refused("body is not one unconditional chain without interstate assignments")
     return blocks
 
 
