@@ -199,7 +199,7 @@ class Ger(LibraryNode):
         if len(size_y) != 1:
             raise ValueError("y must be a vector")
 
-        if size_a[0] != size_x[0] or size_a[1] != size_y[0]:
+        if not blas_helpers.extents_agree(size_a, [size_x[0], size_y[0]]):
             raise ValueError("Input vectors x and y (outer product) must match with the matrix A dimensions.")
 
         out_edges = state.out_edges(self)
@@ -210,7 +210,7 @@ class Ger(LibraryNode):
 
         size_out = blas_helpers.matrix_view(out_memlet.subset)[0]
 
-        if len(size_out) != 2 or size_out[0] != size_a[0] or size_out[1] != size_a[1]:
+        if len(size_out) != 2 or not blas_helpers.extents_agree(size_out, size_a):
             raise ValueError("Output matrix must match input matrix a and outer product x*yT.")
 
         return desc_a, desc_x, desc_y

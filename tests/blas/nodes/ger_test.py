@@ -91,7 +91,8 @@ def run_ger(
 def test_validate_accepts_reparsed_symbol_instances():
     """The same-named dim reaching Ger.validate as two distinct sympy instances (a
     descriptor built at one dtype, a memlet built at another) must compare equal by
-    name, not by sympy identity -- and a genuine size mismatch must still be rejected."""
+    name, not by sympy identity. An extent that cannot be proved equal warns (as Gemm does);
+    one proved different is rejected."""
     M32 = dace.symbol("M", dace.int32)
     M64 = dace.symbol("M", dace.int64)
     N = dace.symbol("N", dace.int32)
@@ -109,8 +110,13 @@ def test_validate_accepts_reparsed_symbol_instances():
     state.add_edge(node, "_res", state.add_write("res"), None, Memlet.from_array("res", sdfg.arrays["res"]))
     node.validate(sdfg, state)  # must not raise
 
-    sdfg.arrays["x"].shape = (dace.symbol("P", dace.int32),)
     x_edge = next(e for e in state.in_edges(node) if e.dst_conn == "_x")
+    sdfg.arrays["x"].shape = (dace.symbol("P", dace.int32),)
+    x_edge.data = Memlet.from_array("x", sdfg.arrays["x"])
+    with pytest.warns(UserWarning, match="may not match"):
+        node.validate(sdfg, state)
+
+    sdfg.arrays["x"].shape = (M32 + 1,)
     x_edge.data = Memlet.from_array("x", sdfg.arrays["x"])
     with pytest.raises(ValueError):
         node.validate(sdfg, state)
