@@ -71,6 +71,48 @@ class ProbeSession:
         self.resolver.forget_within(sdfg)
 
 
+class LoopProbes:
+    """The probes of one pass run over a graph it does not change between them: a plain and a contract-waiving
+    :class:`ProbeSession` (a waiving probe must not inherit the refusal a plain one cached, so they keep separate
+    lift contexts) over one resolver, and the plain verdict of every loop asked about, probed once. A pass that
+    changes an SDFG calls :meth:`forget` on it before probing again."""
+
+    def __init__(self) -> None:
+        self.plain = ProbeSession()
+        self.waived = ProbeSession()
+        self.waived.resolver = self.plain.resolver
+        self.refusals: dict[LoopRegion, LoopRefusal | None] = {}
+
+    def parallelizes(self, loop: LoopRegion, xform: LoopLift | None = None) -> bool:
+        """:func:`loop_parallelizes` on the session matching the contract ``xform`` carries."""
+        xform = LoopLift() if xform is None else xform
+        waives = bool(xform.contract_arrays or xform.contract_reads)
+        return loop_parallelizes(loop, xform, session=self.waived if waives else self.plain)
+
+    def refusal(self, loop: LoopRegion) -> LoopRefusal | None:
+        """Why ``loop`` stays a loop as the graph stands (``None`` when it parallelizes)."""
+        if loop not in self.refusals:
+            xform = LoopLift()
+            self.refusals[loop] = None if self.parallelizes(loop, xform) else xform.last_refusal
+        return self.refusals[loop]
+
+    def forget(self, sdfg: SDFG) -> None:
+        """Drop what was derived for ``sdfg``, the SDFGs nested in it, and the verdicts of every loop that holds them."""
+        self.plain.forget(sdfg)
+        self.waived.forget(sdfg)
+        around = OrderedSet()
+        owner = sdfg.parent_sdfg
+        while owner is not None:
+            around.add(owner)
+            for session in (self.plain, self.waived):
+                session.invariants.pop(owner, None)
+                session.contexts.pop(owner, None)
+            owner = owner.parent_sdfg
+        within = OrderedSet(sdfg.all_sdfgs_recursive())
+        for loop in [loop for loop in self.refusals if loop.sdfg in within or loop.sdfg in around]:
+            del self.refusals[loop]
+
+
 #: The ``pipeline_results`` key under which :class:`ParallelizeLoops` leaves ``{loop: LoopRefusal}`` for every loop it
 #: probed and kept a loop, in probe order; the passes after it in a pipeline act on these loops only.
 REFUSALS = "ParallelizeLoops.refusals"
@@ -561,12 +603,17 @@ def rescuing_buffers(
         xform.assume_private = assumed
 
 
-def rescuing_wcr(loop: LoopRegion, admits: Callable[[LoopRefusal], bool]) -> frozenset[str] | None:
+def rescuing_wcr(
+    loop: LoopRegion, admits: Callable[[LoopRefusal], bool], probes: LoopProbes | None = None
+) -> frozenset[str] | None:
     """The containers whose read-modify-writes, as WCR writes (:attr:`LoopLift.assume_wcr`), make :func:`loop_parallelizes`
     take ``loop``: each one a refusal on a dependence a WCR removes, that ``admits``. ``None`` when ``loop`` lifts as
-    it stands or no such set lifts it. Changes nothing."""
+    it stands or no such set lifts it. Changes nothing.
+
+    :param probes: the probes of the caller's unchanged graph, which the verdicts are asked of when given."""
     xform = LoopLift()
-    if loop_parallelizes(loop, xform):
+    parallelizes = loop_parallelizes if probes is None else probes.parallelizes
+    if parallelizes(loop, xform):
         return None
     while True:
         refusal = xform.last_refusal
@@ -579,7 +626,7 @@ def rescuing_wcr(loop: LoopRegion, admits: Callable[[LoopRefusal], bool]) -> fro
         ):
             return None
         xform.assume_wcr = xform.assume_wcr | {refusal.container}
-        if loop_parallelizes(loop, xform):
+        if parallelizes(loop, xform):
             return xform.assume_wcr
 
 
