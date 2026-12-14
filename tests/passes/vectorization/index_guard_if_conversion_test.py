@@ -17,7 +17,7 @@ import copy
 import pytest
 
 import dace
-import tests.corpus.measure_parallelization as mp
+import tests.corpus.parallelism as mp
 from dace.sdfg.state import ConditionalBlock
 from dace.symbolic import provably_nonnegative
 from dace.transformation.passes.vectorization.same_write_set_if_else_to_ite_cfg import (

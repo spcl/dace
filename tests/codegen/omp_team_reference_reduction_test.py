@@ -11,7 +11,7 @@ import re
 import dace
 from dace.transformation.passes.canonicalize.finalize import finalize_for_target
 from dace.transformation.passes.canonicalize.pipeline import canonicalize
-from tests.corpus.measure_parallelization import cpu_params
+from tests.corpus.parallelism import cpu_params
 from tests.corpus.tsvc import tsvc as TS
 
 FUNCTION = re.compile(r"^(?:inline |static |DACE_EXPORTED )*void (\w+)\(([^)]*)\)\s*\{", re.MULTILINE)

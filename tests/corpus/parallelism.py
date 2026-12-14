@@ -1,32 +1,12 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
-"""Measure how MAXIMALLY PARALLEL the ``canonicalize`` pipeline is over the three
-corpora -- polybench, tsvc, tsvc_2_5 -- with the correct CPU parameters
-(``validate_all=False``, the ``_CPU`` knob set the numerical gate uses).
+"""Shared helpers for the corpus parallelism tests: the CPU canonicalize knob set (:func:`cpu_params`), the
+structural counters (:func:`count`, :func:`guarded_fallback_loops`), the corpus cases (:data:`CORPORA`: polybench,
+tsvc, tsvc_2_5, each a fresh SDFG and an output check against the corpus reference) and the pipeline configurations
+under comparison (:func:`apply_config`).
 
-For every kernel it builds the simplified baseline SDFG and, on deep copies,
-applies (a) ``LoopToMap`` repeated and (b) full ``canonicalize``. It then counts,
-for each, the number of sequential ``LoopRegion`` / parallel ``MapEntry`` /
-``Reduce`` / ``Scan`` constructs.
-
-The headline parallelism metric is the number of **residual sequential loops**
-after canonicalize (fewer == more parallel), where a loop that is only the
-sequential fallback of a runtime guard ``if cond: <Map> else: <seq loop>``
-(``ParallelizeUnderConstraint`` / ``ScatterToGuardedMaps``) is NOT counted as
-sequential -- the kernel WAS parallelized, under a predicate.
-
-Two orthogonal facets, selectable:
-
-  * PARALLELISM (default): canonicalize-only, no compile -- fast.
-  * CORRECTNESS (``--check``): also ``finalize_for_target('cpu')`` + compile +
-    run, and assert the output matches the corpus reference. Canonicalization is
-    value-preserving, so every kernel must pass.
-
-Run::
-
-    python -m tests.corpus.measure_parallelization                 # every corpus, parallelism
-    python -m tests.corpus.measure_parallelization --check         # + correctness
-    python -m tests.corpus.measure_parallelization tsvc --peel 8   # one corpus, peel study
-    python -m tests.corpus.measure_parallelization --peel 0        # peeling disabled
+A loop that is only the sequential fallback of a runtime guard ``if cond: <Map> else: <seq loop>``
+(``ParallelizeUnderConstraint`` / ``ScatterToGuardedMaps``) is not counted as sequential: the kernel was parallelized,
+under a predicate.
 """
 
 import os
@@ -39,10 +19,6 @@ os.environ.setdefault("OMPI_MCA_pml", "ob1")
 os.environ.setdefault("OMPI_MCA_btl", "self,vader")
 os.environ.setdefault("UCX_VFS_ENABLE", "n")
 
-import argparse
-import copy
-import csv
-import time
 from collections.abc import Callable
 
 import dace
@@ -52,8 +28,6 @@ from dace.libraries.standard.nodes.scan import Scan
 from dace.sdfg import nodes as nd
 from dace.sdfg.state import ConditionalBlock, LoopRegion
 from dace.transformation.auto.auto_optimize import auto_optimize
-from dace.transformation.interstate import LoopToMap
-from dace.transformation.passes.canonicalize.finalize import finalize_for_target
 
 # Import canonicalize FIRST -- it is the clean entry that fully loads the
 # passes.vectorization + interstate packages in the right order. Importing
@@ -317,245 +291,3 @@ def apply_config(sdfg, config: str, params: dict):
     else:
         raise ValueError(f"unknown config {config!r}")
     return sdfg
-
-
-def sweep(
-    corpus: str,
-    peel_limit: int = DEFAULT_PEEL_LIMIT,
-    check: bool = False,
-    verbose: bool = True,
-    config: str = "canon",
-    shard: tuple[int, int] = (0, 1),
-    limit: int = 0,
-) -> dict:
-    """Measure one corpus. :returns: a result dict with per-kernel rows.
-
-    ``shard=(index, count)`` keeps only every ``count``-th kernel starting at ``index``,
-    so a batch job can fan the corpus out over ranks without any rank-to-kernel table.
-    Round-robin rather than contiguous blocks: kernel cost varies by an order of
-    magnitude and neighbours in the (sorted) name list tend to be similar sizes.
-
-    ``limit`` truncates the corpus to its first ``limit`` kernels BEFORE sharding, so a
-    smoke run of a batch job exercises the same fan-out over a corpus small enough to finish.
-    """
-    names_fn, case_fn = CORPORA[corpus]
-    index, total = shard
-    names = names_fn()
-    names = (names[:limit] if limit else names)[index::total]
-    params = cpu_params(peel_limit)
-    rows: dict[str, dict] = {}
-    t0 = time.perf_counter()
-    for i, name in enumerate(names, 1):
-        row = dict(base=None, l2m=None, canon=None, guarded=0, correct=None, error=None)
-        try:
-            base, checker = case_fn(name)
-            row["base"] = count(base)
-            l2m = copy.deepcopy(base)
-            l2m.apply_transformations_repeated(LoopToMap, validate=False, validate_all=False)
-            row["l2m"] = count(l2m)
-            canon = copy.deepcopy(base)
-            apply_config(canon, config, params)
-            row["canon"] = count(canon)
-            row["guarded"] = guarded_fallback_loops(canon)
-            if check:
-                fin = finalize_for_target(copy.deepcopy(canon), "cpu")
-                fin.name = f"{fin.name}_mp_{i}"
-                row["correct"] = bool(checker(fin))
-        except Exception as e:  # a build/codegen raise is recorded, not fatal to the sweep
-            # Some validation errors carry a stale node/state id whose own ``__str__`` re-raises
-            # (e.g. ``NodeNotFoundError`` after the offending node was removed); stringifying the
-            # message must not itself abort the sweep, so fall back to the type name alone.
-            try:
-                detail = str(e)[:160]
-            except Exception:
-                detail = "<message unavailable>"
-            row["error"] = f"{type(e).__name__}: {detail}"
-        rows[name] = row
-        if verbose:
-            flag = (
-                "OK "
-                if row["correct"]
-                else (".. " if row["correct"] is None and not row["error"] else ("ERR" if row["error"] else "BAD"))
-            )
-            print(
-                f"[{corpus} {config} p{peel_limit} {i:3d}/{len(names)}] {flag} {name:28s} "
-                f"base={row['base']} l2m={row['l2m']} canon={row['canon']} g={row['guarded']} "
-                f"{row['error'] or ''}",
-                flush=True,
-            )
-    return dict(
-        corpus=corpus, config=config, peel_limit=peel_limit, seconds=round(time.perf_counter() - t0, 1), rows=rows
-    )
-
-
-#: Per-kernel CSV header: the three measured phases crossed with COUNTERS, plus the verdicts.
-CSV_FIELDS = (
-    ("config", "corpus", "kernel")
-    + tuple(f"{phase}_{c}" for phase in ("base", "l2m", "canon") for c in COUNTERS)
-    + ("guarded", "correct", "error")
-)
-
-
-def write_csv(res: dict, path: str) -> None:
-    """Append ``res``'s per-kernel rows to ``path`` (writing the header if new)."""
-    fresh = not os.path.exists(path) or os.path.getsize(path) == 0
-    with open(path, "a", newline="") as fh:
-        writer = csv.DictWriter(fh, CSV_FIELDS)
-        if fresh:
-            writer.writeheader()
-        for name, row in res["rows"].items():
-            flat = dict(config=res["config"], corpus=res["corpus"], kernel=name)
-            for phase in ("base", "l2m", "canon"):
-                counts = row.get(phase) or [""] * len(COUNTERS)
-                flat.update({f"{phase}_{c}": v for c, v in zip(COUNTERS, counts)})
-            flat.update(guarded=row["guarded"], correct=row["correct"], error=row["error"] or "")
-            writer.writerow(flat)
-
-
-def summarize_csv(paths: list[str]) -> int:
-    """Print per-(config, corpus) totals and every recorded error from sharded CSVs.
-
-    :returns: the number of kernels that errored OR answered wrong -- the batch job's exit
-              status, so a corpus that stops canonicalizing (or silently miscompiles) fails
-              the job instead of scrolling past.
-    """
-    rows: list[dict[str, str]] = []
-    for path in paths:
-        with open(path, newline="") as fh:
-            rows.extend(csv.DictReader(fh))
-
-    groups: dict[tuple[str, str], list[dict[str, str]]] = {}
-    for row in rows:
-        groups.setdefault((row["config"], row["corpus"]), []).append(row)
-
-    def is_wrong(row: dict[str, str]) -> bool:
-        # Only ``--check`` runs fill this in; an unchecked run leaves it empty, which is
-        # "not measured", not "correct".
-        return row["correct"] == "False"
-
-    print(f"\n{'config':16s} {'corpus':10s} {'n':>4s}  " + "  ".join(f"{c:>7s}" for c in COUNTERS) + "   err  wrong")
-    for (config, corpus), grp in sorted(groups.items()):
-        totals = [sum(int(r[f"canon_{c}"]) for r in grp if r[f"canon_{c}"]) for c in COUNTERS]
-        errs = sum(1 for r in grp if r["error"])
-        wrong = sum(1 for r in grp if is_wrong(r))
-        print(
-            f"{config:16s} {corpus:10s} {len(grp):4d}  "
-            + "  ".join(f"{t:7d}" for t in totals)
-            + f"   {errs:3d}  {wrong:5d}"
-        )
-
-    errored = [r for r in rows if r["error"]]
-    if errored:
-        print(f"\n=== {len(errored)} ERRORS ===")
-        for r in sorted(errored, key=lambda r: (r["corpus"], r["kernel"])):
-            print(f"  {r['corpus']:10s} {r['kernel']:28s} {r['error']}")
-
-    # A kernel that canonicalizes cleanly and answers wrong is the worse failure of the two:
-    # nothing in the structural counts reveals it. Report it last so it is what you see.
-    wrong = [r for r in rows if is_wrong(r)]
-    if wrong:
-        print(f"\n=== {len(wrong)} MISCOMPILES (canonicalize is value-preserving; these are bugs) ===")
-        for r in sorted(wrong, key=lambda r: (r["corpus"], r["kernel"])):
-            print(f"  {r['corpus']:10s} {r['kernel']}")
-    return len(errored) + len(wrong)
-
-
-def _agg(rows, key) -> list[int]:
-    tot = None
-    for r in rows.values():
-        c = r.get(key)
-        if c:
-            if tot is None:
-                tot = list(c)
-            else:
-                for j, v in enumerate(c):
-                    tot[j] += v
-    return tot if tot is not None else [0] * len(COUNTERS)
-
-
-def summarize(res: dict) -> None:
-    rows = res["rows"]
-    ok = [n for n, r in rows.items() if r["correct"] is True]
-    bad = [n for n, r in rows.items() if r["correct"] is False and not r["error"]]
-    err = [n for n, r in rows.items() if r["error"]]
-    b, l, c = _agg(rows, "base"), _agg(rows, "l2m"), _agg(rows, "canon")
-    guarded = sum(r.get("guarded") or 0 for r in rows.values())
-    eff = c[0] - c[1] - guarded
-    print(
-        f"\n===== {res['corpus']} [{res.get('config', 'canon')}] peel_limit={res['peel_limit']} "
-        f"({len(rows)} kernels, {res['seconds']}s) ====="
-    )
-    if ok or bad or err:
-        # Errored kernels count against the denominator: a kernel that failed to build was NOT
-        # shown to be correct, and "CORRECT: 10/10, ERROR: 20" reads as full coverage.
-        print(f"  CORRECT: {len(ok)}/{len(ok) + len(bad) + len(err)}   WRONG: {len(bad)}   ERROR: {len(err)}")
-        if bad:
-            print(f"    WRONG: {', '.join(sorted(bad))}")
-        for n in sorted(err):
-            print(f"    ERROR {n}: {rows[n]['error']}")
-    header = "".join(f"{name:>8s}" for name in COUNTERS)
-    print(f"  {'strategy':14s}{header}")
-    for label, totals in (("baseline", b), ("LoopToMap", l), (res.get("config", "canon"), c)):
-        print(f"  {label:14s}" + "".join(f"{v:8d}" for v in totals))
-    # Same accounting on every row, or the comparison is rigged: a loop inside a parallel map is
-    # parallel work whichever strategy produced it.
-    print(
-        f"  residual sequential loops (loops - inmap): baseline={b[0] - b[1]}  L2M={l[0] - l[1]}  canon={c[0] - c[1]}"
-    )
-    print(f"  guarded (if cond: map else: seq) fallbacks counted as parallel: {guarded}")
-    print(f"  loops INSIDE a parallel map (tile / wavefront bodies) counted as parallel: {c[1]}")
-    print(
-        f"  EFFECTIVE residual sequential (canon - inmap - guarded): {eff}  "
-        f"(parallelized {b[0] - b[1] - eff}/{b[0] - b[1]} = "
-        f"{100 * (b[0] - b[1] - eff) / max(1, b[0] - b[1]):.1f}%)"
-    )
-
-    def _eff(r):
-        return (r["canon"][0] - r["canon"][1] - (r.get("guarded") or 0)) if r["canon"] else None
-
-    worse = [n for n, r in rows.items() if r["l2m"] and r["canon"] and _eff(r) > r["l2m"][0] - r["l2m"][1]]
-    if worse:
-        print(f"  * canon MORE sequential than L2M: {', '.join(sorted(worse))}")
-    seqleft = sorted(n for n, r in rows.items() if r["canon"] and _eff(r) > 0)
-    if seqleft:
-        print(f"  loops still sequential after canon ({len(seqleft)}): {', '.join(seqleft)}")
-
-
-def main() -> None:
-    ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    ap.add_argument("corpus", nargs="?", choices=list(CORPORA) + ["all"], default="all")
-    ap.add_argument(
-        "--peel",
-        type=int,
-        default=DEFAULT_PEEL_LIMIT,
-        help="peel_limit (default: the config value; 0 disables peeling)",
-    )
-    ap.add_argument("--check", action="store_true", help="also compile+run and assert value-preserving")
-    ap.add_argument(
-        "--config",
-        default="canon",
-        choices=list(CONFIGS) + ["all"],
-        help="pipeline configuration to measure (default canon)",
-    )
-    ap.add_argument("--shard", default="0/1", help='"i/n": measure only every n-th kernel starting at i')
-    ap.add_argument("--limit", type=int, default=0, help="only the first N kernels of the corpus (smoke runs)")
-    ap.add_argument("--csv", default=None, help="append per-kernel rows to this CSV")
-    ap.add_argument("--summarize", nargs="+", default=None, help="report on existing CSVs instead of measuring")
-    args = ap.parse_args()
-    if args.summarize:
-        raise SystemExit(1 if summarize_csv(args.summarize) else 0)
-    index, total = (int(p) for p in args.shard.split("/"))
-    targets = list(CORPORA) if args.corpus == "all" else [args.corpus]
-    configs = list(CONFIGS) if args.config == "all" else [args.config]
-    for config in configs:
-        for corpus in targets:
-            res = sweep(
-                corpus, peel_limit=args.peel, check=args.check, config=config, shard=(index, total), limit=args.limit
-            )
-            if args.csv:
-                write_csv(res, args.csv)
-            summarize(res)
-
-
-if __name__ == "__main__":
-    main()

@@ -165,7 +165,7 @@ def main() -> None:
 
 
 def bench_sdfg(key: str) -> dace.SDFG:
-    """The first DaCe implementation of bench kernel ``key``, simplified (as tests/corpus/measure_parallelization)."""
+    """The first DaCe implementation of bench kernel ``key``, simplified (as tests/corpus/parallelism.py)."""
     from hpcagent_bench.frameworks import Benchmark, DaceFramework
 
     framework = DaceFramework("dace_cpu")

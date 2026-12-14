@@ -38,7 +38,7 @@ from dace.transformation.passes.canonicalize.pipeline import canonicalize
 
 LEN_1D = dace.symbol("LEN_1D")
 
-#: The corpus' CPU canonicalize knobs (``tests/corpus/measure_parallelization.py`` ``cpu_params``).
+#: The corpus' CPU canonicalize knobs (``tests/corpus/parallelism.py`` ``cpu_params``).
 _CPU = dict(
     target="cpu",
     peel_limit=4,

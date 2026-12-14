@@ -22,7 +22,7 @@ from dace.transformation.passes.parallelization.contracts.guarded_scatter import
     detect_scatter_loops_and_idx_arrays,
 )
 from dace.transformation.passes.unique_loop_iterators import UniqueLoopIterators
-from tests.corpus.measure_parallelization import guarded_fallback_loop_set
+from tests.corpus.parallelism import guarded_fallback_loop_set
 
 N = dace.symbol("N")
 K = dace.symbol("K")

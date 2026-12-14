@@ -14,7 +14,7 @@ import dace
 from dace.properties import CodeBlock
 from dace.sdfg import nodes as nd
 from dace.sdfg.state import ConditionalBlock, ControlFlowRegion, LoopRegion
-from tests.corpus.measure_parallelization import count, guarded_fallback_loop_set, guarded_fallback_loops
+from tests.corpus.parallelism import count, guarded_fallback_loop_set, guarded_fallback_loops
 
 N = dace.symbol("N")
 

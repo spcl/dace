@@ -943,7 +943,7 @@ def test_move_loop_into_map_refuses_lane_crossing_carry(prog, interchangeable):
 # carried three exact-rational simulations of those claims; they re-implemented the kernels a second
 # time in the test file and no change to DaCe could redden them.
 
-#: The CPU knob set the corpus parallelism gate uses (``tests/corpus/measure_parallelization.py``).
+#: The CPU knob set the corpus parallelism gate uses (``tests/corpus/parallelism.py``).
 CPU_PARAMS = dict(
     target="cpu",
     peel_limit=4,

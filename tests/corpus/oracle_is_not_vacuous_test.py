@@ -14,7 +14,7 @@ compared array. Cheap enough to run over the whole corpus.
 import numpy as np
 import pytest
 
-import tests.corpus.measure_parallelization as mp
+import tests.corpus.parallelism as mp
 from tests.corpus.polybench import polybench as _PB
 from tests.corpus.tsvc_2_5 import tsvc_2_5 as _T25
 
