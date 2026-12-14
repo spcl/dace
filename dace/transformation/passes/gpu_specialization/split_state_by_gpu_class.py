@@ -42,11 +42,6 @@ CHAIN_SHAPES = {
 }
 
 
-def wcc_kind(wcc: set[nodes.Node], sdfg: SDFG, state: SDFGState) -> NodeKind:
-    """The kind of a weakly connected component: its nodes' kinds folded."""
-    return fold_kinds(classify_node(n, sdfg, state) for n in wcc)
-
-
 def group_into_bands(order: list[nodes.Node], kinds: dict[nodes.Node, NodeKind]) -> list[list]:
     """Group consecutive same-class nodes into ``[kind, nodes]`` bands; a neutral node joins the current band."""
     bands: list[list] = []
@@ -114,25 +109,23 @@ class SplitStateByGPUClass(ppl.Pass):
     @staticmethod
     def split_one_state(state: SDFGState, sdfg: SDFG) -> bool:
         """Lifts the host work of ``state`` before and after its GPU work; False if refused or nothing to split."""
-        cpu_wccs, prefixes = OrderedSet(), OrderedSet()
-        gpu_wccs, middles = OrderedSet(), OrderedSet()
+        before, gpu = OrderedSet(), OrderedSet()
         has_suffix = False
         for wcc in weakly_connected_node_sets(state):
-            kind = wcc_kind(wcc, sdfg, state)
+            kind = fold_kinds(classify_node(n, sdfg, state) for n in wcc)
             if kind == NodeKind.MIXED:
                 # A mixed component that does not decompose as [CPU?, GPU, CPU?] refuses the state.
                 chain = chain_bands(wcc, sdfg, state)
                 if chain is None:
                     return False
-                prefixes.update(chain[0])
-                middles.update(chain[1])
+                before.update(chain[0])
+                gpu.update(chain[1])
                 has_suffix = has_suffix or bool(chain[2])
             elif kind == NodeKind.CPU:
-                cpu_wccs.update(wcc)
+                before.update(wcc)
             elif kind == NodeKind.GPU:
-                gpu_wccs.update(wcc)
+                gpu.update(wcc)
             # A NEUTRAL component (access nodes only) stays in the state
-        before, gpu = cpu_wccs | prefixes, gpu_wccs | middles
         if not gpu or not (before or has_suffix):
             return False
         lift(state, before, f"{state.label}_cpu_before")

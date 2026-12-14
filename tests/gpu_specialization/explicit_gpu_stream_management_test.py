@@ -456,7 +456,7 @@ def test_state_end_sync_refuses_a_stream_sink_without_an_assigned_writer():
     )
 
     with pytest.raises(NotImplementedError, match="not written by a node with an assigned stream"):
-        insert_state_end_syncs(sdfg, {state: OrderedSet([0])}, {})
+        insert_state_end_syncs({state: OrderedSet([0])}, {})
 
 
 @pytest.mark.parametrize(
