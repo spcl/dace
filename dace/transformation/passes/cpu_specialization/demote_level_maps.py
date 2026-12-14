@@ -50,6 +50,7 @@ from dace.transformation.passes.minimize_access_strides import (
     score_accesses,
     stride_difference_sign,
 )
+from dace.transformation.passes.offloading.host_maps import holds_inner_map
 from dace.transformation.passes.parallelization.parallelize_loops import parallelize_loop
 
 #: A plane map with the SDFG whose descriptors its accesses name and the state holding it.
@@ -383,18 +384,6 @@ SMALL_DIMENSION_HINT = (
 )
 
 
-def holds_maps(state: SDFGState, entry: nodes.MapEntry) -> bool:
-    """Whether a map is in the scope of ``entry``, nested SDFGs included."""
-    for node in state.scope_subgraph(entry, include_entry=False, include_exit=False).nodes():
-        if isinstance(node, nodes.MapEntry):
-            return True
-        if isinstance(node, nodes.NestedSDFG) and any(
-            isinstance(inner, nodes.MapEntry) for inner, parent in node.sdfg.all_nodes_recursive()
-        ):
-            return True
-    return False
-
-
 def host_code_moves_data(state: SDFGState, children: list[nodes.Node]) -> bool:
     """Whether a tasklet among ``children`` (one scope level of ``state``) reads or writes a data container: kept on
     the host, it moves that container over the bus each iteration.
@@ -460,7 +449,7 @@ def small_maps(sdfg: SDFG) -> list[nodes.MapEntry]:
                 continue
             # A map with no map inside is all parallelism: the offload makes the whole nest one kernel. Splitting its
             # block axis out (ICON's ``jb`` x ``jk`` x ``jc``) would launch a kernel per block from a host loop.
-            if not holds_maps(state, entry) or host_code_moves_data(state, state.scope_children()[entry]):
+            if not holds_inner_map(state, entry) or host_code_moves_data(state, state.scope_children()[entry]):
                 continue
             sizes = [symbolic.pystr_to_symbolic(size) for size in entry.map.range.size()]
             blocks = small_dimension_params(state, entry, set(facts.small))

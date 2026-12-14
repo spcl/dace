@@ -13,6 +13,7 @@ import sympy
 from dace import SDFG, symbolic
 from dace.sdfg.state import ConditionalBlock, ControlFlowRegion, SDFGState
 from dace.transformation import pass_pipeline as ppl
+from dace.transformation.interstate.move_loop_into_map import same_value
 
 #: The clamp a relation ``value op bound`` makes when its branch assigns ``bound``.
 CLAMPS = {sympy.StrictGreaterThan: "min", sympy.GreaterThan: "min", sympy.StrictLessThan: "max", sympy.LessThan: "max"}
@@ -23,10 +24,6 @@ MIRRORED = {
     sympy.StrictGreaterThan: "max",
     sympy.GreaterThan: "max",
 }
-
-
-def same(a: Any, b: Any) -> bool:
-    return symbolic.simplify(a - b) == 0
 
 
 def clamp_of(region: ControlFlowRegion, block: ConditionalBlock) -> tuple[Any, str, str] | None:
@@ -52,9 +49,9 @@ def clamp_of(region: ControlFlowRegion, block: ConditionalBlock) -> tuple[Any, s
     except (TypeError, ValueError, SyntaxError):
         return None
     kind = type(relation)
-    if kind in CLAMPS and same(relation.lhs, value_expr) and same(relation.rhs, bound_expr):
+    if kind in CLAMPS and same_value(relation.lhs, value_expr) and same_value(relation.rhs, bound_expr):
         return entering[0], name, f"{CLAMPS[kind]}({value}, {bound})"
-    if kind in MIRRORED and same(relation.lhs, bound_expr) and same(relation.rhs, value_expr):
+    if kind in MIRRORED and same_value(relation.lhs, bound_expr) and same_value(relation.rhs, value_expr):
         return entering[0], name, f"{MIRRORED[kind]}({value}, {bound})"
     return None
 

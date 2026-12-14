@@ -203,6 +203,8 @@ def renamed(expr, rename: dict[str, str]):
 
 
 def same_value(a, b) -> bool:
+    """Whether two expressions (or their strings) are one value: their difference simplifies to zero once same-named
+    symbols are one."""
     a, b = symbolic.equalize_symbols(symbolic.pystr_to_symbolic(a), symbolic.pystr_to_symbolic(b))
     return symbolic.simplify(a - b) == 0
 

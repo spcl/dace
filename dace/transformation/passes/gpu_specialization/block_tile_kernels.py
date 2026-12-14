@@ -45,6 +45,7 @@ from dace.transformation import helpers as xfh
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation.dataflow.warp_tiling import WarpTiling
 from dace.transformation.passes.canonicalize.annotate_loop_kinds import parallel_hint
+from dace.transformation.passes.gpu_specialization.helpers.gpu_helpers import block_states
 from dace.transformation.passes.length_one_array_scalar_conversion import control_flow_reads
 from dace.transformation.passes.lower_dynamic_thread_block_maps import scope_has_dynamic_map
 from dace.transformation.passes.minimize_access_strides import (
@@ -424,10 +425,6 @@ def accumulates_outside(state: SDFGState, edges, skipped: set[nodes.Node], priva
         and operations.detect_reduction_type(edge.data.wcr) not in IDEMPOTENT_REDUCTIONS
         for edge in edges
     )
-
-
-def block_states(block) -> list[SDFGState]:
-    return [block] if isinstance(block, SDFGState) else list(block.states())
 
 
 def lane_zero_blocks(sdfg: SDFG, skipped: set[nodes.Node], private: LanePrivate) -> list | None:

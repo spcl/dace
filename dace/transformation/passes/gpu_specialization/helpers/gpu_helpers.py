@@ -34,6 +34,11 @@ def is_stream_wiring_applied(sdfg: SDFG) -> bool:
     return GPU_STREAM_ARRAY in sdfg.arrays
 
 
+def block_states(block) -> list[SDFGState]:
+    """The states of a root block: itself, or every state of a control-flow region, without nested SDFGs."""
+    return [block] if isinstance(block, SDFGState) else list(block.states())
+
+
 def enclosing_map_chain(state: SDFGState, node: nodes.Node, schedule: dtypes.ScheduleType) -> list[nodes.MapEntry]:
     """Outermost-first chain of the ``schedule`` maps enclosing ``node`` in ``state``. Clears the scope cache
     first."""

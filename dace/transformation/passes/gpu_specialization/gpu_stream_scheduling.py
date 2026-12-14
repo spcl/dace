@@ -29,6 +29,7 @@ from dace.transformation.passes.gpu_specialization.helpers.gpu_helpers import (
     GPU_STREAM_ARRAY,
     STREAM_CONNECTOR,
     NodeKind,
+    block_states,
     classify_state_top_level,
     enclosing_map_chain,
     find_inner_gpu_consumers,
@@ -347,11 +348,6 @@ def pin_to_stream_zero(stream_users: list[nodes.Node]) -> dict[nodes.Node, int]:
         if node.gpu_stream_id is None:
             node.gpu_stream_id = 0
     return dict.fromkeys(stream_users, 0)
-
-
-def block_states(block) -> list[SDFGState]:
-    """The states of a root block: itself, or every state of a control-flow region, without nested SDFGs."""
-    return [block] if isinstance(block, SDFGState) else list(block.states())
 
 
 def nested_sdfgs_in(block) -> list[SDFG]:
