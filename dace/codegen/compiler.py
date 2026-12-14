@@ -1292,10 +1292,10 @@ def _run_liveoutput(command, output_stream=None, **kwargs):
     try:
         return stream_build_output(process, script, shown, output_stream)
     except BaseException:
-        if kwargs["start_new_session"]:
-            with contextlib.suppress(ProcessLookupError):
+        with contextlib.suppress(ProcessLookupError):  # the command may have exited already
+            if kwargs["start_new_session"]:
                 os.killpg(process.pid, signal.SIGKILL)
-        process.kill()
+            process.kill()
         process.wait()
         raise
 

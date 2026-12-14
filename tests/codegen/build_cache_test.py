@@ -12,6 +12,7 @@ import pathlib
 import shutil
 import subprocess
 import tempfile
+import time
 from unittest import mock
 
 import numpy as np
@@ -454,7 +455,11 @@ def test_a_failed_precompiled_header_compile_leaves_no_partial_header(tmp_path, 
     # RAM, at ~110 MB a header.
     monkeypatch.setattr(compiler, "build_cache_root", lambda: str(tmp_path / "cache"))
 
+    real_run = subprocess.run
+
     def failing_compile(command, **kwargs):
+        if "c++-header" not in command:  # the compiler probes run as usual
+            return real_run(command, **kwargs)
         with open(command[command.index("-o") + 1], "w") as partial:
             partial.write("half a header")
         raise subprocess.CalledProcessError(1, command)
@@ -462,7 +467,8 @@ def test_a_failed_precompiled_header_compile_leaves_no_partial_header(tmp_path, 
     monkeypatch.setattr(compiler.subprocess, "run", failing_compile)
 
     assert compiler.prepare_precompiled_header({"cpu"}) is None
-    assert [name for folder, subfolders, names in os.walk(tmp_path / "cache") for name in names] == []
+    left = [name for folder, subfolders, names in os.walk(tmp_path / "cache") for name in names]
+    assert not [name for name in left if ".gch" in name], left  # other caches (compiler probes) may write here
 
 
 @pytest.mark.skipif(os.name != "posix", reason="process groups are POSIX")
@@ -479,5 +485,12 @@ def test_an_interrupted_build_command_takes_its_children_with_it(tmp_path, monke
         compiler._run_liveoutput(f"sleep 30 & echo $! > {pid_file}; echo started; wait", shell=True)
 
     child = int(pid_file.read_text())
-    stat = pathlib.Path(f"/proc/{child}/stat")
-    assert not stat.exists() or stat.read_text().split()[2] == "Z", f"the child {child} outlived the interrupt"
+    for attempt in range(100):  # SIGKILL lands asynchronously
+        try:
+            state = pathlib.Path(f"/proc/{child}/stat").read_text().split()[2]
+        except (FileNotFoundError, ProcessLookupError):  # dead and reaped, or exiting
+            state = "gone"
+        if state in ("gone", "Z"):
+            break
+        time.sleep(0.02)
+    assert state in ("gone", "Z"), f"the child {child} outlived the interrupt"
