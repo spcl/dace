@@ -36,6 +36,7 @@ class GPUStreamWiring(ppl.Pass):
         return False
 
     def apply_pass(self, sdfg: SDFG, pipeline_results: dict[str, Any]) -> int | None:
+        """Wires the strategy's streams on the root SDFG once; returns the stream count, None if already wired."""
         if sdfg.parent_sdfg is not None:
             raise ValueError(
                 f"GPUStreamWiring: must run on the root SDFG. Got nested SDFG "

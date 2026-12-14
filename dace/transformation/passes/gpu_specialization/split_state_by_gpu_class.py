@@ -43,6 +43,7 @@ CHAIN_SHAPES = {
 
 
 def wcc_kind(wcc: set[nodes.Node], sdfg: SDFG, state: SDFGState) -> NodeKind:
+    """The kind of a weakly connected component: its nodes' kinds folded."""
     return fold_kinds(classify_node(n, sdfg, state) for n in wcc)
 
 
@@ -76,6 +77,7 @@ def chain_bands(wcc: set[nodes.Node], sdfg: SDFG, state: SDFGState) -> Chain | N
 
 
 def lift(state: SDFGState, to_lift: OrderedSet, label: str) -> None:
+    """Moves ``to_lift`` into a new state before ``state``."""
     if to_lift:
         state_fission(SubgraphView(state, list(to_lift)), label=label, allow_isolated_nodes=False)
 
@@ -100,6 +102,7 @@ class SplitStateByGPUClass(ppl.Pass):
 
     def apply_pass(self, sdfg: SDFG, pipeline_results: dict[str, Any]) -> dict[str, int] | None:
         # Does not split a wired SDFG
+        """Splits every mixed root state it can; returns the number split, or None."""
         if is_stream_wiring_applied(sdfg):
             return None
         # Root states only: the scheduler classifies loops, conditionals and nested SDFGs as a whole.
@@ -110,6 +113,7 @@ class SplitStateByGPUClass(ppl.Pass):
 
     @staticmethod
     def split_one_state(state: SDFGState, sdfg: SDFG) -> bool:
+        """Lifts the host work of ``state`` before and after its GPU work; False if refused or nothing to split."""
         cpu_wccs, prefixes = OrderedSet(), OrderedSet()
         gpu_wccs, middles = OrderedSet(), OrderedSet()
         has_suffix = False
