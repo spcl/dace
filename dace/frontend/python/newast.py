@@ -599,7 +599,7 @@ def _rescale_by_outer_steps(irng: subsets.Range, orng: subsets.Range):
         if ostep == 1:
             continue
         rb, re, rs = irng.ranges[n]
-        irng.ranges[n] = (symbolic.int_floor(rb, ostep), symbolic.int_floor(re, ostep), symbolic.int_floor(rs, ostep))
+        irng.ranges[n] = (symbolic.py_floor(rb, ostep), symbolic.py_floor(re, ostep), symbolic.py_floor(rs, ostep))
 
 
 def _subset_has_indirection(subset, pvisitor: "ProgramVisitor" = None):
@@ -2178,7 +2178,11 @@ class ProgramVisitor(ExtNodeVisitor):
         if isinstance(node, ast.Constant):
             return str(node.value)
 
-        return str(self.visit(node))
+        result = self.visit(node)
+        # A call (``PyFloor(N, 4)`` for ``N // 4``, ``PyMod``) visits to the list of its results; a bound has one
+        if isinstance(node, ast.Call) and isinstance(result, list) and len(result) == 1:
+            result = result[0]
+        return str(result)
 
     def _parse_slice(self, node: ast.Slice):
         """Parses a range
@@ -6743,7 +6747,7 @@ class ProgramVisitor(ExtNodeVisitor):
         return sym
 
     #: AST nodes a slice bound, a shape or a scalar assignment may be built from and still be read as plain integer
-    #: arithmetic. ``//`` reads as ``int_floor``, which is Python's floor division on integers.
+    #: arithmetic. ``//`` arrives as ``PyFloor(a, b)``, which reads as ``py_floor``, Python's floor division on integers.
     INTEGER_ARITHMETIC_NODES = (
         ast.Expression,
         ast.Name,
@@ -6757,6 +6761,7 @@ class ProgramVisitor(ExtNodeVisitor):
         ast.FloorDiv,
         ast.USub,
         ast.UAdd,
+        ast.Call,
     )
 
     def integer_arithmetic(self, node: ast.AST) -> tuple[sympy.Expr, dict, dict] | None:
@@ -6768,6 +6773,11 @@ class ProgramVisitor(ExtNodeVisitor):
             return None  # a bare name or constant already promotes exactly; leave that path alone
         for sub in ast.walk(node):
             if not isinstance(sub, self.INTEGER_ARITHMETIC_NODES):
+                return None
+            # The only call is Python's ``//``, which preprocessing spelled ``PyFloor(a, b)``
+            if isinstance(sub, ast.Call) and not (
+                isinstance(sub.func, ast.Name) and sub.func.id == "PyFloor" and not sub.keywords
+            ):
                 return None
             if isinstance(sub, ast.Constant) and not isinstance(sub.value, (int, numpy.integer)):
                 return None

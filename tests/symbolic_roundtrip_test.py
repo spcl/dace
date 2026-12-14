@@ -38,14 +38,17 @@ def test_ternary_roundtrip():
 
 
 def test_floordiv_roundtrip():
-    # ``//`` round-trips to ``//`` in Python and lowers to the floored ``py_floor`` in C++, or to ``/`` where that
-    # agrees; an explicit int_floor(a, b) keeps its function spelling in Python.
+    # ``//`` in an SDFG string is C's truncating ``int_floor``: it round-trips to ``//`` in Python and lowers to ``/`` in
+    # C++; an explicit int_floor(a, b) keeps its function spelling in Python. Python's floored ``//`` is ``py_floor``,
+    # which keeps its function spelling in both.
     assert _roundtrip("a // b") == "(((a) // (b)))"
-    assert _roundtrip("a // b", cpp_mode=True) == "(py_floor(a, b))"
-    assert _roundtrip("4 // b", cpp_mode=True) == "(py_floor(4, b))"
+    assert _roundtrip("a // b", cpp_mode=True) == "(((a) / (b)))"
+    assert _roundtrip("4 // b", cpp_mode=True) == "(((4) / (b)))"
     assert _idempotent("a // b")
     assert _roundtrip("int_floor(a, b)") == "(int_floor(a, b))"
-    assert _roundtrip("int_floor(a, b)", cpp_mode=True) == "(py_floor(a, b))"
+    assert _roundtrip("int_floor(a, b)", cpp_mode=True) == "(((a) / (b)))"
+    assert _roundtrip("py_floor(a, b)") == "(py_floor(a, b))"
+    assert _roundtrip("py_floor(a, b)", cpp_mode=True) == "(py_floor(a, b))"
 
 
 def test_cpp_lowering():
@@ -75,8 +78,8 @@ def test_head_isinstance_is_backend_independent():
 
     internal_or = symbolic_module.__dict__["__bitwise_or"]
     internal_floor = symbolic_module.__dict__["__int_floor"]
-    # Structural heads: the engine may hold `int_floor` as a division node rather than a named call.
-    assert isinstance(pystr_to_symbolic("int_floor(a, 8)"), symbolic.int_floor)
+    # Structural heads: the engine may hold `py_floor` as a division node rather than a named call.
+    assert isinstance(pystr_to_symbolic("py_floor(a, 8)"), symbolic.py_floor)
     assert isinstance(pystr_to_symbolic("int_ceil(a, 8)"), symbolic.int_ceil)
     assert isinstance(pystr_to_symbolic("ITE(c, a, b)"), symbolic.ITE)
     # The operator spelling is an instance of BOTH; the function spelling only of the bare class.
@@ -307,7 +310,7 @@ def test_symbolic_fractional_power_cpp_lowering():
 
 def test_equal_quotient_outside_an_exponent_stays_floored():
     expr = pystr_to_symbolic("M**(N/3) + N/3")
-    assert symstr(expr) == "((M) ** (N/3) + int_floor(N, 3))"
+    assert symstr(expr) == "((M) ** (N/3) + py_floor(N, 3))"
     assert symstr(expr, cpp_mode=True) == "(dace::math::rational_pow(M, N, 3) + py_floor(N, 3))"
 
 

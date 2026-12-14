@@ -87,7 +87,7 @@ def test_s453_use_site_iv_parallelizes():
 def test_s122_symbolic_start_and_stride_iv_parallelizes():
     """s122: ``for i in range(n1-1, LEN_1D, n3): k = k + j; a[i] = a[i] + b[LEN_1D-k]`` -- BOTH
     the start and the stride are symbolic, so the counter's closed form needs the trip index
-    ``t = int_floor(i - start, stride)`` rather than ``i - start``."""
+    ``t = py_floor(i - start, stride)`` rather than ``i - start``."""
     nloops, nmaps, _sdfg = _canonicalize_counts("s122_d_single")
     assert nloops == 0 and nmaps >= 1, (
         f"s122 (symbolic start/stride IV) should fully parallelize, got loops={nloops} maps={nmaps}"

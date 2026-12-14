@@ -135,7 +135,7 @@ def flatten_collapsed_map(state: SDFGState, entry: nodes.MapEntry) -> nodes.MapE
     """Wrap the collapsed (rectangular, several-parameter) map at ``entry`` in a one-parameter map over its row-major
     flattened space, and return it, so the lanes stride all of its iterations, not its last axis alone (a ragged row
     ``i`` over a few heads ``h`` would leave all but ``h`` lanes idle). ``entry`` keeps the iteration of one flat
-    index, ``i = int_floor(f, H)`` and ``h = f % H``. Returns ``entry`` itself when it has one parameter or a range
+    index, ``i = py_floor(f, H)`` and ``h = f % H``. Returns ``entry`` itself when it has one parameter or a range
     that reads another of its parameters."""
     params = entry.map.params
     if len(params) < 2 or {str(s) for s in entry.map.range.free_symbols} & set(params):
@@ -146,7 +146,7 @@ def flatten_collapsed_map(state: SDFGState, entry: nodes.MapEntry) -> nodes.MapE
     for axis, (begin, end, step) in enumerate(entry.map.range):
         del end  # the extent is ``sizes[axis]``
         inner = symbolic.pystr_to_symbolic(" * ".join(f"({n})" for n in sizes[axis + 1 :]) or "1")
-        index = f"int_floor({flat}, {inner})" if inner != 1 else flat
+        index = f"py_floor({flat}, {inner})" if inner != 1 else flat
         index = index if axis == 0 else f"({index}) % ({sizes[axis]})"
         point = symbolic.pystr_to_symbolic(f"({begin}) + ({step}) * ({index})")
         points.append((point, point, 1))

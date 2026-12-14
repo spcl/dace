@@ -121,15 +121,15 @@ def test_crossover_candidates_are_the_floor_and_ceil_of_the_direction_flip():
     """``write(x) == read(x)`` is ``x == N-1-x``, i.e. ``x = (N-1)/2``. Both brackets are offered
     because which one leaves BOTH halves provable depends on the parity, and the pass measures.
 
-    Both are spelled ``int_floor`` (``ceil(a,b) == int_floor(a+b-1, b)``). A bare rational would be
+    Both are spelled ``py_floor`` (``ceil(a,b) == py_floor(a+b-1, b)``). A bare rational would be
     distributed by the C printer and each term truncated on its own, so the split point that ran
     would not be the one just proven safe."""
     sdfg = reverse_read_same_write.to_sdfg(simplify=True)
     loop = _loops(sdfg)[0]
     points = BestEffortLoopPeeling(peel_limit=4).direction_flip_split_points(loop)
     assert points == [
-        symbolic.int_floor(symbolic.pystr_to_symbolic("LEN_1D") - 1, 2),
-        symbolic.int_floor(symbolic.pystr_to_symbolic("LEN_1D"), 2),
+        symbolic.py_floor(symbolic.pystr_to_symbolic("LEN_1D") - 1, 2),
+        symbolic.py_floor(symbolic.pystr_to_symbolic("LEN_1D"), 2),
     ], points
 
 
@@ -173,7 +173,7 @@ def test_the_accepted_split_counts_both_range_segments():
     peel = BestEffortLoopPeeling(peel_limit=4)
     loop = _loops(sdfg)[0]
     assert not LoopToMap.can_be_applied_to(sdfg, loop=loop), "the unsplit loop parallelizes nothing"
-    x = symbolic.int_floor(symbolic.pystr_to_symbolic("LEN_1D"), 2)
+    x = symbolic.py_floor(symbolic.pystr_to_symbolic("LEN_1D"), 2)
     assert peel._mappable_segments(sdfg, loop, x, True, frozenset()) == 2
 
 
@@ -201,7 +201,7 @@ def test_crossover_split_is_bit_exact_at_both_parities(n):
     split_sdfg = reverse_read_same_write.to_sdfg(simplify=True)
     assert BestEffortLoopPeeling(peel_limit=4).apply_pass(split_sdfg, {}) == 1
     split_sdfg.validate()
-    # ``x = int_floor(LEN_1D - 1, 2)`` is -1 at ``LEN_1D = 0``, outside the range, so the split sits behind a range
+    # ``x = py_floor(LEN_1D - 1, 2)`` is -1 at ``LEN_1D = 0``, outside the range, so the split sits behind a range
     #  guard whose else-branch keeps the original loop
     segments = [loop for loop in _loops(split_sdfg) if "_p" in loop.label]
     assert len(segments) == 3, "expected [start, x-1] + {x} + [x+1, end]"

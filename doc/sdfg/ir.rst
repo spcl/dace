@@ -354,9 +354,14 @@ frontend whose source language means something else emits the function for that 
      - Fortran frontend for ``MODULO``
      - ``ftn_modulo(a, b)``
    * - ``a // b``, ``int_floor(a, b)``
+     - truncating division
+     - ``//`` in a symbolic string: a memlet subset, a map range, an inter-state edge
+     - ``a / b``
+   * - ``py_floor(a, b)``
      - floored division
-     - Python frontend for ``//``
-     - ``a / b`` in symbolic expressions, ``py_floor(a, b)`` in tasklets
+     - ``//`` in tasklet code and the Python frontend, ``SymExpr // x``, sympy ``floor(a / b)``; it becomes
+       ``int_floor`` when ``a`` is provably nonnegative and ``b`` positive
+     - ``a / b`` where the facts at the code prove that, else ``py_floor(a, b)``
 
 Tasklet code does not inherit the semantics of the language it is written in. A tasklet created with
 :func:`~dace.sdfg.state.SDFGState.add_tasklet` whose Python code reads ``b = a % 3`` computes C's modulo; code that

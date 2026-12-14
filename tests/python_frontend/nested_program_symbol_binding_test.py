@@ -48,7 +48,7 @@ def test_a_callee_rebinds_its_shape_symbol_per_call_site():
 
 def test_a_callee_extent_that_needs_inverting_an_int_floor():
     """The callee's OUT extent is ``(M - 7) // 2 + 1``, so binding ``M`` means solving through an
-    ``int_floor``. That head is opaque to sympy, which answers ``NotImplementedError: equal
+    ``py_floor``. That head is opaque to sympy, which answers ``NotImplementedError: equal
     function with more than 1 argument`` rather than declining."""
 
     @dace.program

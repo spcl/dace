@@ -157,7 +157,7 @@ class ElementWiseArrayOperation(pm.SingleStateTransformation):
 
             elif isinstance(desc, data.Array):
                 local_name, local_arr = sdfg.add_temp_transient(
-                    [symbolic.int_floor(desc.total_size, sz)], dtype=desc.dtype, storage=desc.storage
+                    [symbolic.py_floor(desc.total_size, sz)], dtype=desc.dtype, storage=desc.storage
                 )
                 local_access = graph.add_access(local_name)
                 scatter_node = Scatter("_Scatter_")
@@ -199,7 +199,7 @@ class ElementWiseArrayOperation(pm.SingleStateTransformation):
                 raise NotImplementedError
             elif isinstance(desc, data.Array):
                 local_name, local_arr = sdfg.add_temp_transient(
-                    [symbolic.int_floor(desc.total_size, sz)], dtype=desc.dtype, storage=desc.storage
+                    [symbolic.py_floor(desc.total_size, sz)], dtype=desc.dtype, storage=desc.storage
                 )
                 local_access = graph.add_access(local_name)
                 scatter_node = Gather("_Gather_")
@@ -369,7 +369,7 @@ class ElementWiseArrayOperation2D(pm.SingleStateTransformation):
 
             elif isinstance(desc, data.Array):
                 local_name, local_arr = sdfg.add_temp_transient(
-                    [symbolic.int_floor(desc.shape[0], Px), symbolic.int_floor(desc.shape[1], Py)],
+                    [symbolic.py_floor(desc.shape[0], Px), symbolic.py_floor(desc.shape[1], Py)],
                     dtype=desc.dtype,
                     storage=desc.storage,
                 )
@@ -380,7 +380,7 @@ class ElementWiseArrayOperation2D(pm.SingleStateTransformation):
                     "_set_bsizes_",
                     {},
                     {"__out"},
-                    f"__out[0] = {symbolic.int_floor(desc.shape[0], Px)}; __out[1] = {symbolic.int_floor(desc.shape[1], Py)}",
+                    f"__out[0] = {symbolic.py_floor(desc.shape[0], Px)}; __out[1] = {symbolic.py_floor(desc.shape[1], Py)}",
                 )
                 graph.add_edge(
                     bsizes_tasklet, "__out", bsizes_access, None, dace.Memlet.from_array(bsizes_name, bsizes_arr)
@@ -438,7 +438,7 @@ class ElementWiseArrayOperation2D(pm.SingleStateTransformation):
                 raise NotImplementedError
             elif isinstance(desc, data.Array):
                 local_name, local_arr = sdfg.add_temp_transient(
-                    [symbolic.int_floor(desc.shape[0], Px), symbolic.int_floor(desc.shape[1], Py)],
+                    [symbolic.py_floor(desc.shape[0], Px), symbolic.py_floor(desc.shape[1], Py)],
                     dtype=desc.dtype,
                     storage=desc.storage,
                 )
@@ -449,7 +449,7 @@ class ElementWiseArrayOperation2D(pm.SingleStateTransformation):
                     "_set_bsizes_",
                     {},
                     {"__out"},
-                    f"__out[0] = {symbolic.int_floor(desc.shape[0], Px)}; __out[1] = {symbolic.int_floor(desc.shape[1], Py)}",
+                    f"__out[0] = {symbolic.py_floor(desc.shape[0], Px)}; __out[1] = {symbolic.py_floor(desc.shape[1], Py)}",
                 )
                 graph.add_edge(
                     bsizes_tasklet, "__out", bsizes_access, None, dace.Memlet.from_array(bsizes_name, bsizes_arr)

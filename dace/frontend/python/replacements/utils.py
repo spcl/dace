@@ -327,7 +327,22 @@ def np_result_type(nptypes):
 #: sympy's own Python printer (``zoo`` came out as ``math.nan``) resolved against whatever this module
 #: happened to import. ``h = 1.0 / (N - 1)`` refused with "name 'math' is not defined" for exactly
 #: that reason, in a frontend that has no business needing the caller to import math.
-SYM_TYPE_NAMESPACE = {"math": math, "np": np, "numpy": np, "nan": math.nan, "inf": math.inf}
+def c_division(numerator: int, denominator: int) -> int:
+    """C's ``/`` on integers (``int_floor``): truncation toward zero. A zero divisor raises ``ZeroDivisionError``."""
+    quotient = abs(numerator) // abs(denominator)
+    return quotient if (numerator < 0) == (denominator < 0) else -quotient
+
+
+#: ``py_floor`` and ``int_floor`` stay unevaluated over a zero divisor, where Python's ``//`` raises.
+SYM_TYPE_NAMESPACE = {
+    "math": math,
+    "np": np,
+    "numpy": np,
+    "nan": math.nan,
+    "inf": math.inf,
+    "py_floor": lambda numerator, denominator: numerator // denominator,
+    "int_floor": c_division,
+}
 
 
 def representative_value(expr: sp.Basic, symbols: Mapping[str, dtypes.typeclass]):

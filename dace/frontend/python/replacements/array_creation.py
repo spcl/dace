@@ -829,7 +829,7 @@ def triu_indices(
     if last > full:
         # Row ``i`` starts at column ``i + k`` and the rows before it have lost 0, 1, ... columns.
         d = i - full
-        offset = full * m + d * (m - k - full) - symbolic.int_floor(d * (d - 1), 2) + j - i - k
+        offset = full * m + d * (m - k - full) - symbolic.py_floor(d * (d - 1), 2) + j - i - k
         emit("trapezoid", {"__i": f"{full}:{last}", "__j": f"{symbolic.symstr(i + k)}:{m}"}, offset)
     return [rows, cols]
 

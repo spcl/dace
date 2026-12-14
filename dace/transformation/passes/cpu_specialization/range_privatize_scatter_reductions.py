@@ -566,7 +566,7 @@ class SiteSlicer:
                 kept = [k for k, v in enumerate(f.payload[0]) if v in read or not (free or runs(f, k))]
                 for k, (begin, end, step) in enumerate(f.payload[2]):
                     if k not in kept:
-                        weight = weight * symbolic.sympy.Max(0, symbolic.int_floor(end - begin, step) + 1)
+                        weight = weight * symbolic.sympy.Max(0, symbolic.py_floor(end - begin, step) + 1)
             stmts = tuple(Row(s.expr, weight) if isinstance(s, Row) else s for s in f.stmts)
             inner = stmts + tree(i + 1, weight)
             if f.kind in ("region", "top", "nest"):

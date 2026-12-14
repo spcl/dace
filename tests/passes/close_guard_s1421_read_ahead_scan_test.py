@@ -9,14 +9,14 @@ TSVC ``s1421_d_single``::
 
 writes ``b[0 : half)`` while reading ``b[half : 2 * half)`` -- two DISJOINT regions, so the
 loop is DOALL for every ``LEN_1D >= 0``. ``LoopToScan``'s matcher nevertheless saw a carrier
-read AND written on the same axis and derived a "scan stride" ``k_w - k_r = -int_floor(LEN_1D, 2)``.
-``int_floor`` carries no SymPy sign rule, so ``is_nonpositive`` returned ``None`` (sign UNKNOWN),
+read AND written on the same axis and derived a "scan stride" ``k_w - k_r = -py_floor(LEN_1D, 2)``.
+``py_floor`` carries no SymPy sign rule, so ``is_nonpositive`` returned ``None`` (sign UNKNOWN),
 the stride was admitted as symbolic, and the loop was specialized into
-``if (-int_floor(LEN_1D, 2)) >= 1: <Scan> else: <pinned sequential loop>``. That predicate is
+``if (-py_floor(LEN_1D, 2)) >= 1: <Scan> else: <pinned sequential loop>``. That predicate is
 always FALSE for a nonnegative ``LEN_1D``, so the scan branch was dead and the sequential
 fallback ran every single time -- correct, but never parallel.
 
-:func:`provably_nonpositive_stride` rewrites ``int_floor``/``int_ceil`` to SymPy's sign-propagating
+:func:`provably_nonpositive_stride` rewrites ``py_floor``/``int_ceil`` to SymPy's sign-propagating
 ``floor``/``ceiling`` over nonnegative-rebuilt symbols, so the stride is now PROVEN ``<= 0``,
 the bogus scan match is refused, and ``LoopToMap`` lifts the loop to a bare Map.
 """
@@ -59,7 +59,7 @@ def _counts(sdfg):
 def test_int_floor_stride_is_proven_nonpositive():
     """The ``s1421`` stride is PROVEN ``<= 0``, so it is not an admissible scan stride."""
     n = symbolic.symbol("LEN_1D")
-    stride = -symbolic.int_floor(n, 2)
+    stride = -symbolic.py_floor(n, 2)
 
     # Canonicalization's contract makes ``LEN_1D`` nonnegative: a nonnegative dividend over a positive divisor.
     facts = symbolic.contract_facts(n)
@@ -81,7 +81,7 @@ def test_unknown_sign_stride_still_admitted():
     # A positive-but-not-provably-so floor stride is likewise still admitted (only PROVABLE
     # nonpositivity refuses).
     n = symbolic.symbol("LEN_1D", dtype=dace.int64, nonnegative=True)
-    assert not provably_nonpositive_stride(symbolic.int_floor(n, 2), symbolic.contract_facts(n))
+    assert not provably_nonpositive_stride(symbolic.py_floor(n, 2), symbolic.contract_facts(n))
 
 
 # Reproducer: Fix five canonicalization miscompiles and close guarded-parallel fallbacks (ce6403bce4)

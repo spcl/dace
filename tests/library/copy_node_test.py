@@ -2287,7 +2287,7 @@ def test_copy_symbolic_shapes_that_cannot_be_compared_are_not_refused():
         CopyLibraryNode.OUTPUT_CONNECTOR_NAME,
         state.add_access("B"),
         None,
-        dace.memlet.Memlet("B[0:int_floor(N_sym_cmp, 2)]"),
+        dace.memlet.Memlet("B[0:py_floor(N_sym_cmp, 2)]"),
     )
     sdfg.expand_library_nodes()
     assert libnode.implementation == "MappedTasklet"

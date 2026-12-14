@@ -482,7 +482,7 @@ def test_default_canonicalize_rebases_one_based_loops_to_zero(target):
 # Reproducer: a rebased loop bound turned C integer division into true division, one trip more (QE vexx, ault 926768)
 def test_loop_bound_with_an_integer_division_keeps_its_trip_count():
     """dace-fortran writes a ceiling division as ``i < (n + 255) / 256 + 1`` (C integer division, QE vexx's block
-    loop). Rebased, the bound folded to ``int_floor(n, 256) + 255.0 / 256``: one trip too many when 256 divides ``n``."""
+    loop). Rebased, the bound folded to ``py_floor(n, 256) + 255.0 / 256``: one trip too many when 256 divides ``n``."""
     sdfg = dace.SDFG("integer_division_bound")
     sdfg.add_symbol("n", dace.int64)
     sdfg.add_array("A", [8], dace.int64)

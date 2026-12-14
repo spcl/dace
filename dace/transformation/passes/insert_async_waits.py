@@ -221,7 +221,7 @@ def _insert_parity_waits(loop: LoweredLoop) -> int:
         if not isinstance(state, SDFGState):
             state = region.add_state_before(state, f"{region.label}_wait", is_start_block=True)
         reads = [node for node in state.data_nodes() if node.data in staged and state.in_degree(node) == 0]
-        wait = MemoryEngineWait(f"{region.label}_wait", parity=sympy.Mod(symbolic.int_floor(index, depth), 2))
+        wait = MemoryEngineWait(f"{region.label}_wait", parity=sympy.Mod(symbolic.py_floor(index, depth), 2))
         state.add_node(wait)
         state.add_edge(
             state.add_access(bar),

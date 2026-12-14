@@ -585,7 +585,7 @@ class CPPUnparser:
             if spec is not None:
                 return cpf_lowering.c_helper_result_type(spec, tuple(self.c_type(argument) for argument in node.args))
             # Instantiated at the type their arguments convert to, which is also what they return.
-            if node.func.id in ("min", "max", "Min", "Max", "int_floor", "Mod"):
+            if node.func.id in ("min", "max", "Min", "Max", "int_floor", "py_floor", "Mod"):
                 operands = list(node.args)
         types = tuple(self.c_type(operand) for operand in operands)
         if not types or any(dtype is None for dtype in types):
@@ -1663,7 +1663,6 @@ class CPPUnparser:
         "PyMod": "py_mod",
         "FtnModulo": "ftn_modulo",
         "PyFloor": "py_floor",
-        "int_floor": "py_floor",
     }
 
     floored_functions = {ast.Mod: "PyMod", ast.FloorDiv: "PyFloor"}
@@ -1687,7 +1686,7 @@ class CPPUnparser:
         """``function`` is a key of ``modulo_calls``: C's operators are used where they agree with a floored one, on a
         nonnegative dividend and a positive literal divisor."""
         if (
-            function in ("PyMod", "Mod", "FtnModulo", "PyFloor", "int_floor")
+            function in ("PyMod", "Mod", "FtnModulo", "PyFloor")
             and self._is_nonnegative_integer(left)
             and isinstance(right, ast.Constant)
             and self._is_nonnegative_integer(right)
@@ -1695,7 +1694,7 @@ class CPPUnparser:
         ):
             self.write("(")
             self.dispatch(left)
-            self.write(" / " if function in ("PyFloor", "int_floor") else " % ")
+            self.write(" / " if function == "PyFloor" else " % ")
             self.dispatch(right)
             self.write(")")
         else:

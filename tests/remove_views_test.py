@@ -669,7 +669,7 @@ def test_flatten_view():
 
 # Reproducer: Extents compared by value at every view and transient removal site; counterexamples fixed;... (cc45541710)
 def test_flatten_of_an_extent_spelled_floor_is_linearized():
-    """``A``'s rows declared with Python's ``//`` (``floor``), the view edge written ``int_floor``: the edge covers
+    """``A``'s rows declared with Python's ``//`` (``floor``), the view edge written ``py_floor``: the edge covers
     ``A``, so the flat View is linearized away."""
     S = dace.symbol("S")
     rows = (S - 7) // 2 + 1
@@ -684,11 +684,11 @@ def test_flatten_of_an_extent_spelled_floor_is_linearized():
         None,
         v,
         "views",
-        Memlet(data="A", subset="0:(S - 7) // 2 + 1, 0:5", other_subset="0:5 * ((S - 7) // 2 + 1)"),
+        Memlet(data="A", subset="0:py_floor(S - 7, 2) + 1, 0:5", other_subset="0:5 * (py_floor(S - 7, 2) + 1)"),
     )
     state.add_mapped_tasklet(
         "copy",
-        {"i": "0:5 * ((S - 7) // 2 + 1)"},
+        {"i": "0:5 * (py_floor(S - 7, 2) + 1)"},
         {"inp": Memlet("V[i]")},
         "out = inp",
         {"out": Memlet("B[i]")},

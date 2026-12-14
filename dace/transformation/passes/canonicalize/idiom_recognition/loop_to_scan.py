@@ -2785,7 +2785,7 @@ def _divisor_symbols(expr) -> set:
     """
     out: set = set()
     for node in sympy.preorder_traversal(expr):
-        if isinstance(node, (symbolic.int_floor, symbolic.int_ceil)) and len(node.args) > 1:
+        if isinstance(node, (symbolic.py_floor, symbolic.int_floor, symbolic.int_ceil)) and len(node.args) > 1:
             out |= node.args[1].free_symbols
     return out
 

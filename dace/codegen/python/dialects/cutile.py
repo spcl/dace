@@ -21,7 +21,7 @@ class CuTile(Dialect):
     decorator = "@ct.kernel"
     function_decorator = "@ct.function"
     integer_ops = {
-        "int_floor": "ct.floordiv(a, b)",
+        "py_floor": "ct.floordiv(a, b)",
         "py_mod": "a - ct.floordiv(a, b) * b",
         "c_mod": "ct.where((tile_py_mod(a, b) != 0) & ((a < 0) != (b < 0)), tile_py_mod(a, b) - b, tile_py_mod(a, b))",
     }

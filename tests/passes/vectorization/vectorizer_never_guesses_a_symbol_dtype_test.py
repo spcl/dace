@@ -193,7 +193,7 @@ def test_the_per_lane_clamp_does_not_prove_an_ordering_of_the_symbolic_bound_per
     first = inner.add_state("first", is_start_block=True)
     second = inner.add_state("second")
     inner.add_edge(first, second, dace.InterstateEdge(assignments={"__sym": "src[ii]"}))
-    bound = symbolic.pystr_to_symbolic("512*int_floor(np_particles, 512) - 1")
+    bound = symbolic.pystr_to_symbolic("512*py_floor(np_particles, 512) - 1")
 
     start = time.perf_counter()
     planes = emit_per_lane_symbol_fanout(inner, "__sym", ("ii",), (lanes,), iter_var_ubs={"ii": bound})

@@ -27,8 +27,8 @@ from dace.frontend.python.replacements.utils import (
 
 numpy_version = np.lib.NumpyVersion(np.__version__)
 
-# Modulo functions a program calls like builtins (semantics in ``symbolic.MODULO_FUNCTIONS``)
-MODULO_CALLS = ("PyMod", "FtnMod", "FtnModulo")
+# Modulo and floor-division functions a program calls like builtins (semantics in ``symbolic.MODULO_FUNCTIONS``)
+MODULO_CALLS = ("PyMod", "PyFloor", "FtnMod", "FtnModulo")
 
 
 def python_number_like(dtype: dtypes.typeclass) -> bool | int | float | complex:
@@ -873,7 +873,7 @@ _pyop2symtype = {
 #: which prints the function name -- and only the bare names have a ``dace::math`` helper of the same
 #: name (``dace/runtime/include/dace/math.h``). ``__left_shift`` would fail to compile.
 SYMBOLIC_OPERATORS: dict[str, Callable[..., sp.Basic]] = {
-    "FloorDiv": symbolic.int_floor,
+    "FloorDiv": symbolic.py_floor,
     "BitAnd": symbolic.bitwise_and,
     "BitOr": symbolic.bitwise_or,
     "BitXor": symbolic.bitwise_xor,

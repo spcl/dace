@@ -1,4 +1,4 @@
-# Copyright 2019-2021 ETH Zurich and the DaCe authors. All rights reserved.
+# Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
 """Contains classes that implement the vectorization transformation."""
 
 from dace import data, dtypes, subsets, symbolic
@@ -138,11 +138,11 @@ class Vectorization(transformation.SingleStateTransformation):
         if self.strided_map:
             new_range = [dim_from, dim_to - vector_size + 1, vector_size]
         else:
-            # int_floor, never `//`: `(dim_to + 1) // vector_size` is a sum numerator, the shape
-            # sympy splits into separately-truncating terms once the floor is dropped by sym2cpp.
+            # py_floor of the whole sum: sympy `floor((dim_to + 1) / vector_size)` splits the numerator into
+            # separately-truncating terms. Map bounds need not be provably nonnegative, so no C `int_floor`.
             new_range = [
-                symbolic.int_floor(dim_from, vector_size),
-                symbolic.int_floor(dim_to + 1, vector_size) - 1,
+                symbolic.py_floor(dim_from, vector_size),
+                symbolic.py_floor(dim_to + 1, vector_size) - 1,
                 dim_skip,
             ]
 

@@ -190,7 +190,7 @@ def slot(offset: symbolic.SymbolicType, step: symbolic.SymbolicType) -> symbolic
         return symbolic.SymExpr(
             slot(exact_form(offset), exact_form(step)), slot(approximate_form(offset), approximate_form(step))
         )
-    return offset if step == 1 else symbolic.int_floor(offset, step)
+    return offset if step == 1 else symbolic.py_floor(offset, step)
 
 
 def single_point(prefix: Prefix, label: str, name: str) -> list[str]:

@@ -42,7 +42,7 @@ def test_a_rational_prints_as_a_floating_quotient(expr, python, cpp):
 @pytest.mark.parametrize(
     "expr, python",
     [
-        (N / 2, "(int_floor(N, 2))"),
+        (N / 2, "(py_floor(N, 2))"),
         (X / 2, "(x/2)"),
         (X / (2 * N), "(x/(2*N))"),
     ],

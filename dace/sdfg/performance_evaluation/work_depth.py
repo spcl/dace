@@ -1,4 +1,4 @@
-# Copyright 2019-2023 ETH Zurich and the DaCe authors. All rights reserved.
+# Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
 """Work depth analysis for any input SDFG. Can be used with the DaCe VS Code extension or
 from command line as a Python script."""
 
@@ -47,8 +47,8 @@ from dace.symbolic import (
     Predicate,
     Relation,
     free_symbols_and_functions,
-    int_floor,
     predicate_relation,
+    py_floor,
     pystr_to_symbolic,
     simplify,
     symbol,
@@ -607,7 +607,8 @@ PYFUNC_TO_ARITHMETICS = {
     "math.sqrt": 1,
     "sqrt": 1,
     "cbrt": 1,
-    "int_floor": 1,  # integer (floor) division
+    "int_floor": 1,  # C integer division
+    "py_floor": 1,  # Python floor division
     "int_ceil": 1,  # integer (ceil) division
     "min": 0,
     "max": 0,
@@ -1341,7 +1342,7 @@ def accumulate_over_range(expr: sp.Expr, var: sp.Symbol, lower: sp.Expr, upper: 
     :return: The accumulated expression over the range.
     """
     lower, upper, step = pystr_to_symbolic(lower), pystr_to_symbolic(upper), pystr_to_symbolic(step)
-    shifted_hi = int_floor(upper - lower, step)
+    shifted_hi = py_floor(upper - lower, step)
     # Iterate from the lower bound unless the step is known-negative (a symbolic step, e.g. a tile
     # size, is treated as forward; map steps are never negative).
     lower = lower if step.is_negative is not True else upper
@@ -1360,7 +1361,7 @@ def maximize_over_range(expr: sp.Expr, var: sp.Symbol, lower: sp.Expr, upper: sp
     if var not in expr.free_symbols:
         return expr
     lower, upper, step = pystr_to_symbolic(lower), pystr_to_symbolic(upper), pystr_to_symbolic(step)
-    last = lower + step * int_floor(upper - lower, step)
+    last = lower + step * py_floor(upper - lower, step)
     return sp.Max(expr.subs(var, lower), expr.subs(var, last))
 
 

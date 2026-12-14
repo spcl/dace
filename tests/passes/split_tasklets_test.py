@@ -575,16 +575,16 @@ def test_split_cast_intermediate_is_double():
 
 
 def test_to_ssa_preserves_int_floor_call():
-    """A two-arg ``int_floor(a, b)`` must be split as a function call, not
-    mangled into an infix ``a int_floor b`` or have its divisor dropped.
-    Regression: a comparison RHS ``int_floor(LEN_1D, 2)`` lost the ``2``
-    (TSVC s276 condition ``(i + 1) < int_floor(LEN_1D, 2)``)."""
+    """A two-arg ``py_floor(a, b)`` must be split as a function call, not
+    mangled into an infix ``a py_floor b`` or have its divisor dropped.
+    Regression: a comparison RHS ``py_floor(LEN_1D, 2)`` lost the ``2``
+    (TSVC s276 condition ``(i + 1) < py_floor(LEN_1D, 2)``)."""
     from dace.transformation.passes.split_tasklets import to_ssa
 
-    lines = to_ssa("_o = merge((i + 1) < int_floor(LEN_1D, 2), _t, _e)")
+    lines = to_ssa("_o = merge((i + 1) < py_floor(LEN_1D, 2), _t, _e)")
     joined = "\n".join(lines)
     # The whole call (with the divisor) survives as its own statement.
-    assert any("int_floor(LEN_1D, 2)" in ln for ln in lines), joined
+    assert any("py_floor(LEN_1D, 2)" in ln for ln in lines), joined
     # The divisor is never dropped to a bare ``< LEN_1D`` comparison.
     assert "< LEN_1D)" not in joined and "< LEN_1D\n" not in joined, joined
 
@@ -592,17 +592,17 @@ def test_to_ssa_preserves_int_floor_call():
 def test_to_ssa_temp_names_do_not_collide_with_input():
     """The temp counter must start past any ``__t<N>`` already in the input.
     Regression: a fresh ``__t0`` aliased the existing left operand and turned
-    ``__t0 < int_floor(LEN_1D, 2)`` into ``__t0 = int_floor(LEN_1D, 2)`` plus
+    ``__t0 < py_floor(LEN_1D, 2)`` into ``__t0 = py_floor(LEN_1D, 2)`` plus
     ``__t1 = __t0 < __t0`` — silently comparing the divisor against itself."""
     from dace.transformation.passes.split_tasklets import to_ssa
 
-    lines = to_ssa("__t1 = (__t0 < int_floor(LEN_1D, 2))")
+    lines = to_ssa("__t1 = (__t0 < py_floor(LEN_1D, 2))")
     joined = "\n".join(lines)
     # The left operand ``__t0`` is never overwritten by an emitted temp.
     assert not any(ln.strip().startswith("__t0 =") for ln in lines), joined
     # No self-comparison ``__t0 < __t0``; the divisor keeps its own temp.
     assert "__t0 < __t0" not in joined, joined
-    assert any("int_floor(LEN_1D, 2)" in ln for ln in lines), joined
+    assert any("py_floor(LEN_1D, 2)" in ln for ln in lines), joined
 
 
 @pytest.mark.parametrize(
@@ -616,8 +616,8 @@ def test_to_ssa_temp_names_do_not_collide_with_input():
         ("out = foo(a + 1, b + 1, c + 1, d + 1)", 5),
         # Only the non-trivial arg is lifted.
         ("out = foo(a, b + 1, c, d)", 2),
-        # Two-arg builtin function: ``int_floor(a + 1, 2)`` lifts the ``a + 1``.
-        ("out = int_floor(a + 1, 2)", 2),
+        # Two-arg builtin function: ``py_floor(a + 1, 2)`` lifts the ``a + 1``.
+        ("out = py_floor(a + 1, 2)", 2),
     ],
 )
 def test_to_ssa_multi_input_function_split(code: str, n_lines: int):

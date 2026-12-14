@@ -161,8 +161,8 @@ class Dialect:
     #: The decorator of a device function the kernels call (the integer helpers).
     function_decorator = ""
     #: For a DSL without the integer helpers built in: its expressions over integers ``a`` and ``b`` of the floored
-    #: division (``int_floor``), the floored modulo (``py_mod``) and the truncating one (``c_mod``). They become the
-    #: functions of :meth:`integer_helpers`; ``int_ceil`` derives from ``int_floor``.
+    #: division (``py_floor``), the floored modulo (``py_mod``) and the truncating one (``c_mod``). They become the
+    #: functions of :meth:`integer_helpers`; ``int_ceil`` derives from ``py_floor``.
     integer_ops: dict[str, str] = {}
     #: The axes of a kernel launch; a map with more dims fuses the rest into the last axis.
     max_grid_axes = MAX_GRID_AXES
@@ -194,7 +194,7 @@ class Dialect:
 
     def integer_helpers(self) -> str:
         """The ``tile_*`` device functions of the integer helpers, written from :attr:`integer_ops`."""
-        bodies = {**self.integer_ops, "int_ceil": "-tile_int_floor(-a, b)"}
+        bodies = {**self.integer_ops, "int_ceil": "-tile_py_floor(-a, b)"}
         return "\n\n\n".join(
             f"{self.function_decorator}\ndef tile_{name}(a, b):\n    return {bodies[name]}" for name in INTEGER_HELPERS
         )

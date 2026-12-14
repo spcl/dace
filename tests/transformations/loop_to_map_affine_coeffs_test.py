@@ -37,7 +37,7 @@ def test_affine_expressions_give_their_coefficients(expr, coeff, offset):
     assert b == _sym(str(offset))
 
 
-@pytest.mark.parametrize("expr", ["i**2", "(i + 1)*(i + 2)", "int_floor(i, 8)"])
+@pytest.mark.parametrize("expr", ["i**2", "(i + 1)*(i + 2)", "py_floor(i, 8)"])
 def test_non_affine_expressions_are_refused(expr):
     assert _affine_coeffs(_sym(expr), _sym("i")) is None
 

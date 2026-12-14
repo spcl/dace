@@ -33,7 +33,7 @@ def test_untile_scaled_tile_counter(collapse: bool) -> None:
         assert sdfg.apply_transformations(MapCollapse) == 1
     assert UntileMaps().apply_pass(sdfg, {}) == 1
     (entry,) = map_entries(sdfg)
-    assert str(entry.map.range.ranges[0][1]) == "4*int_floor(N, 4) - 1"
+    assert str(entry.map.range.ranges[0][1]) == "4*py_floor(N, 4) - 1"
     a = np.random.default_rng(1).random(11)
     b = np.zeros(11)
     sdfg(a=a, b=b, N=11)

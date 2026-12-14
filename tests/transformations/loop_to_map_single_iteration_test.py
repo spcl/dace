@@ -39,7 +39,7 @@ def test_at_most_one_iteration_is_sound(init, cond, upd, expected):
 def test_clamped_min_max_singleton_is_at_most_one():
     """The clamp shape a range split emits: ``max(x, 0) .. min(x, N-1)``. Whatever ``x`` is, this runs
     at most once (in-range -> 1 iteration; out-of-range -> 0), and must be provable."""
-    lp = _mk("i = max(int_floor(N, 2), 0)", "i < (min(int_floor(N, 2), N - 1) + 1)", "i = i + 1")
+    lp = _mk("i = max(py_floor(N, 2), 0)", "i < (min(py_floor(N, 2), N - 1) + 1)", "i = i + 1")
     assert loop_provably_at_most_one_iteration(lp) is True
 
 

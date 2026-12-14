@@ -214,7 +214,7 @@ def test_default_gpu_fuses_a_masked_tile_remainder():
     assert tile_ops <= else_kinds, f"the else-branch must hold tile ops too; got {sorted(else_kinds)}"
     assert TileMaskGen.__name__ in else_kinds, "the remainder arm must be MASKED (TileMaskGen present)"
     assert "MapEntry" not in else_kinds, "the remainder arm must NOT wrap a scalar lane loop"
-    assert "int_floor" not in if_cond.as_string, f"if-condition carries a split residue: {if_cond.as_string}"
+    assert "py_floor" not in if_cond.as_string, f"if-condition carries a split residue: {if_cond.as_string}"
 
 
 def test_fusion_reads_each_boundary_descriptor_from_the_array_its_edge_carries():
@@ -311,8 +311,8 @@ def test_branched_tail_structure_if_vector_else_scalar():
     assert "Tasklet" in else_kinds, "the else-branch must run the scalar (tasklet) body"
     assert not (else_kinds & {"TileBinop", MaskedCopyLibraryNode.__name__}), "the else-branch must stay scalar"
 
-    # The if-condition + else-loop bound are clean expressions in N/W (no int_floor split residue).
-    assert "int_floor" not in if_cond.as_string, f"if-condition carries a split residue: {if_cond.as_string}"
+    # The if-condition + else-loop bound are clean expressions in N/W (no py_floor split residue).
+    assert "py_floor" not in if_cond.as_string, f"if-condition carries a split residue: {if_cond.as_string}"
 
 
 def test_pairs_are_matched_structurally_not_by_label():

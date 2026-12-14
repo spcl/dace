@@ -34,10 +34,10 @@ def _last_reached_iterate(loop: LoopRegion) -> symbolic.SymbolicType | None:
     stride_s = symbolic.pystr_to_symbolic(stride)
     if stride_s == 1:
         return end_s
-    # ``int_floor``, never ``sympy.floor`` over a division: ``simplify`` distributes the floor into a rational and
+    # ``py_floor``, never ``sympy.floor`` over a division: ``simplify`` distributes the floor into a rational and
     # ``sym2cpp`` prints it without the floor, so the guard below compares against a truncated value and the post-body
     # fires mid-loop.
-    return symbolic.simplify(init_s + symbolic.int_floor(as_expr(end_s) - as_expr(init_s), stride_s) * stride_s)
+    return symbolic.simplify(init_s + symbolic.py_floor(as_expr(end_s) - as_expr(init_s), stride_s) * stride_s)
 
 
 def _has_outer_carry(subset: Subset | None, iv: str) -> bool:

@@ -408,8 +408,7 @@ static_assert(std::is_same_v<std::common_type_t<dace::float16, int>, float>);
 static_assert(std::is_same_v<std::common_type_t<dace::float16, dace::float16>, dace::float16>);
 #endif
 
-#ifndef DACE_SYNTHESIS
-
+// Integer and floating-point floor division, outside DACE_SYNTHESIS: loop bounds and indices print it
 // Computes integer floor, rounding the remainder towards negative infinity.
 // https://stackoverflow.com/a/39304947
 template <typename T, std::enable_if_t<std::is_integral<T>::value && std::is_signed<T>::value>* = nullptr>
@@ -501,6 +500,7 @@ static DACE_CONSTEXPR DACE_HDFI auto py_floor(const T1& numerator, const T2& den
   using T = decltype(numerator + denominator);
   return py_floor<T>((T)numerator, (T)denominator);
 }
+#ifndef DACE_SYNTHESIS
 template <typename T>
 static DACE_CONSTEXPR DACE_HDFI std::complex<T> py_floor(const std::complex<T>& numerator,
                                                          const std::complex<T>& denominator) {

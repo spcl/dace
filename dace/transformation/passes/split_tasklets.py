@@ -80,10 +80,10 @@ class ASTSplitter:
             l, r = self.visit(node.left), self.visit(node.right)
             t = self.temp()
             # Floor division has no infix C++ form; emit it as the
-            # ``int_floor(num, den)`` call the backend recognises (matches
-            # ``dace::math::int_floor`` and the ``vector_int_floor`` intrinsic).
+            # ``py_floor(num, den)`` call the backend recognises (matches
+            # ``dace::math::py_floor``).
             if isinstance(node.op, ast.FloorDiv):
-                self.stmts.append(f"{t} = int_floor({l}, {r})")
+                self.stmts.append(f"{t} = py_floor({l}, {r})")
                 return t
             ops = {
                 ast.Add: "+",
@@ -350,7 +350,7 @@ def to_ssa(code: str) -> list[str]:
     # Start the temp counter past any ``__t<N>`` already present in the input
     # so a re-split (or an input that happens to use these names) does not
     # collide: a fresh ``__t0`` aliasing an existing operand turned
-    # ``__t0 < int_floor(LEN_1D, 2)`` into ``__t0 = int_floor(LEN_1D, 2);
+    # ``__t0 < py_floor(LEN_1D, 2)`` into ``__t0 = py_floor(LEN_1D, 2);
     # __t1 = __t0 < __t0``, silently dropping the comparison's left operand.
     existing = [int(m) for m in re.findall(r"__t(\d+)\b", code)]
     if existing:

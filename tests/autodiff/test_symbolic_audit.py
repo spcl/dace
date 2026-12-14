@@ -1,4 +1,4 @@
-# Copyright 2019-2025 ETH Zurich and the DaCe authors. All rights reserved.
+# Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
 """Structural regressions for the autodiff symbolic/nested-SDFG audit.
 
 Each test pins an invariant that used to hold only by accident: how a subset dimension is parsed,
@@ -70,7 +70,7 @@ def test_stored_dimension_parse_keeps_integer_division():
     sdfg, loop = counting_loop()
     generator = BoundsGeneratorStub(sdfg)
 
-    # The two parsers disagree on `//`: DaCe builds an int_floor node, sympify a rational division
+    # The two parsers disagree on `//`: DaCe builds an int_floor node (C's division), sympify a rational division
     # that folds `i//i` to 1 and loses the loop index entirely.
     assert isinstance(symbolic.pystr_to_symbolic("i//2"), symbolic.int_floor)
     assert sympy.sympify("i//2").has(sympy.floor)

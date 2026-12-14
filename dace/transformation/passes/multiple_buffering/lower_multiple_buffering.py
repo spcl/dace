@@ -272,7 +272,7 @@ def _normalized_index(value, start, stride):
     """The iteration index of ``value``, for a loop from ``start`` in steps of ``stride``."""
     if stride == 1:
         return value - start
-    return symbolic.int_floor(value - start, stride)
+    return symbolic.py_floor(value - start, stride)
 
 
 def _str(expr) -> str:

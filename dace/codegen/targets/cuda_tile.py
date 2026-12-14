@@ -53,6 +53,10 @@ __tile__ inline auto select(C condition, T value, T otherwise) {
     }
 }
 template <typename A, typename B>
+__tile__ inline auto int_floor(A a, B b) {
+    return a / b;
+}
+template <typename A, typename B>
 __tile__ inline auto py_floor(A a, B b) {
     auto quotient = a / b;
     return select(a % b != 0 && ((a < 0) != (b < 0)), quotient - 1, quotient);
@@ -74,9 +78,9 @@ __tile__ inline auto int_ceil(A a, B b) {
 #endif
 """
 #: The bare helper calls the retired ``cpp()`` regexes qualified, by the canonical helper they name.
-#: ``cppunparse`` lowers ``int_floor`` calls and ``//`` itself, so those spell the prelude too.
+#: ``cppunparse`` lowers ``py_floor`` calls and ``//`` itself, so those spell the prelude too.
 LEGACY_HELPER_CALLS = {
-    "py_floor": "int_floor",
+    "py_floor": "py_floor",
     "py_mod": "py_mod",
     "c_mod": "c_mod",
     "int_ceil": "int_ceil",
@@ -201,7 +205,7 @@ class TileScopeQualifier(ast.NodeTransformer):
                 return ast.copy_location(ast.BinOp(left=left, op=ast.Div(), right=right), node)
             return ast.copy_location(
                 ast.Call(
-                    func=ast.Name(id=self.qualified("int_floor"), ctx=ast.Load()),
+                    func=ast.Name(id=self.qualified("py_floor"), ctx=ast.Load()),
                     args=[left, right],
                     keywords=[],
                 ),
@@ -317,7 +321,7 @@ class CudaTileCpp(Dialect):
         "Max": "ct.max",
         "Abs": "ct.abs",
         "ipow": "ct.pow",
-        "int_floor": "py_floor",
+        "py_floor": "py_floor",
         "int_ceil": "int_ceil",
         "py_mod": "py_mod",
         "c_mod": "c_mod",

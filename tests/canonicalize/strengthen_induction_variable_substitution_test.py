@@ -24,7 +24,7 @@ two legal answers about where an IV's value comes from, and refuse otherwise.
    its guard are tested: a mismatching seed must still refuse.
 
 4. A STRIDE other than 1 does not remove the closed form, it only changes what the counter
-   counts: iteration ``i`` is trip ``int_floor(i - start, stride)``, not ``i - start``. The
+   counts: iteration ``i`` is trip ``py_floor(i - start, stride)``, not ``i - start``. The
    pass used to refuse every non-unit stride outright. Its guard is the companion test that a
    CONDITIONAL update -- which genuinely has no closed form in the loop variable -- still refuses.
 
@@ -290,7 +290,7 @@ def _build_symbolic_stride_counter_sdfg() -> dace.SDFG:
     TSVC ``s122``'s shape, with BOTH the start and the stride left symbolic. The increment sits
     on the TOP iedge (out of the empty loop start block), so the gather reads the POST-increment
     counter. Counting in loop-variable units (``i - START``) instead of TRIPS
-    (``int_floor(i - START, STRIDE)``) would scale the gather index by the stride -- reading a
+    (``py_floor(i - START, STRIDE)``) would scale the gather index by the stride -- reading a
     wholly different element of ``b`` on every iteration but the first.
     """
     sdfg = dace.SDFG("symbolic_stride_counter")
@@ -332,7 +332,7 @@ def _symbolic_stride_reference(n: int, start: int, stride: int, b: np.ndarray) -
 
 def test_symbolic_start_and_stride_counter_lifts():
     """A counter IV in a loop with a symbolic start AND a symbolic stride: iteration ``i`` is
-    trip ``int_floor(i - start, stride)``, so the closed form exists and must be substituted."""
+    trip ``py_floor(i - start, stride)``, so the closed form exists and must be substituted."""
     n, start, stride = 12, 1, 3
     b = np.random.default_rng(4).random(n)
 

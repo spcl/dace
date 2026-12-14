@@ -142,7 +142,7 @@ def test_the_offload_bounds_a_data_read_extent_by_an_argument_extent():
     np.testing.assert_allclose(cupy.asnumpy(given["out"]), expected)
 
 
-# --- RedundantArray: an extent spelled floor (annotation) and int_floor (body) --------------------------------------
+# --- RedundantArray: an extent spelled floor (annotation) and py_floor (body) --------------------------------------
 
 
 @dace.program
@@ -329,7 +329,7 @@ def test_a_row_scratch_read_after_the_map_keeps_every_row():
     np.testing.assert_allclose(C, 2.0 * A)
 
 
-# --- RemoveViews / RemoveSliceView: a whole-array view spelled int_floor next to a library node --------------------
+# --- RemoveViews / RemoveSliceView: a whole-array view spelled py_floor next to a library node --------------------
 
 
 @dace.program

@@ -12,7 +12,7 @@ NUMBERS silently:
    examined an index the body was never pinned to, and a real dependency at the true last iterate went
    unchecked. Both now derive the index from one helper, ``_last_iteration``.
 
-2. **``//`` instead of ``int_floor``.** ``start + (end - start) // stride * stride`` on sympy operands
+2. **``//`` instead of ``py_floor``.** ``start + (end - start) // stride * stride`` on sympy operands
    builds ``sympy.floor``, which the code generator lowers to C ``/`` -- truncation toward zero rather
    than floor -- so with a symbolic bound the emitted index disagreed with the analyzed one.
 
@@ -130,7 +130,7 @@ def test_symbolic_bound_nonunit_stride_is_value_preserving():
     """Fix 2: a SYMBOLIC bound with a non-unit stride must pin the body to the right iterate.
 
     ``//`` produced ``floor(N/2 - 1/2)``, which lowered to a truncating C ``/`` and selected the wrong
-    element. ``int_floor`` keeps the symbolic and the emitted index in agreement. Swept over N so both
+    element. ``py_floor`` keeps the symbolic and the emitted index in agreement. Swept over N so both
     parities of ``(end - start) / stride`` are covered.
     """
     N = dace.symbol("N")

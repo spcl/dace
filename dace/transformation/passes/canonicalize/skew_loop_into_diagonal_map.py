@@ -171,9 +171,9 @@ class SkewLoopIntoDiagonalMap(ppl.Pass):
         inner = next(n for n in entry_nested(state, entry).sdfg.all_control_flow_regions() if isinstance(n, LoopRegion))
         # Clip ``i`` to the diagonal: lo <= w + c*i <= hi
         if c > 0:
-            first_i, last_i = f"int_ceil(({lo}) - {w}, {c})", f"int_floor(({hi}) - {w}, {c})"
+            first_i, last_i = f"int_ceil(({lo}) - {w}, {c})", f"py_floor(({hi}) - {w}, {c})"
         else:
-            first_i, last_i = f"int_ceil({w} - ({hi}), {-c})", f"int_floor({w} - ({lo}), {-c})"
+            first_i, last_i = f"int_ceil({w} - ({hi}), {-c})", f"py_floor({w} - ({lo}), {-c})"
         inner.init_statement = CodeBlock(f"{i} = max({start}, {first_i})")
         inner.loop_condition = CodeBlock(f"{i} <= min({end}, {last_i})")
         return True

@@ -57,7 +57,7 @@ def test_negative_start_with_out_of_range_literal_stays_signed():
 
 
 def test_integer_function_bound_keeps_argument_type():
-    sdfg = _map_sdfg("map_param_type_int_floor", dace.uint64, 0, "int_floor(N, 2) - 1")
+    sdfg = _map_sdfg("map_param_type_int_floor", dace.uint64, 0, "py_floor(N, 2) - 1")
     headers = _loop_headers(sdfg)
     assert headers and all(h.startswith("for (uint64_t i = 0;") for h in headers), headers
 

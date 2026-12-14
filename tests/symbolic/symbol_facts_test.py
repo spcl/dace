@@ -116,7 +116,7 @@ def test_predicates_survive_elimination():
 
 
 def test_int_floor_of_nonnegative_is_bounded():
-    floor = cast(sympy.Expr, symbolic.int_floor(N, 2))
+    floor = cast(sympy.Expr, symbolic.py_floor(N, 2))
     facts = facts_of(predicate_relation(Predicate.NONNEGATIVE, N))
     assert ask(Relation(RelationKind.LE, ZERO, floor), facts) is Truth.TRUE
     assert ask(Relation(RelationKind.LE, floor, N), facts) is Truth.TRUE
@@ -140,7 +140,7 @@ def test_a_real_floor_of_an_integer_over_a_constant_is_bounded_like_its_integer_
 def test_division_of_unknown_sign_is_not_bounded():
     """A division of a numerator of unknown sign is not bounded."""
     assert (
-        ask(Relation(RelationKind.LE, ZERO, cast(sympy.Expr, symbolic.int_floor(N, 2))), Facts.none()) is Truth.UNKNOWN
+        ask(Relation(RelationKind.LE, ZERO, cast(sympy.Expr, symbolic.py_floor(N, 2))), Facts.none()) is Truth.UNKNOWN
     )
     shifted = sympy.Mod(ITERATOR - 2, 2, evaluate=False)
     assert (
@@ -149,7 +149,7 @@ def test_division_of_unknown_sign_is_not_bounded():
     )
     assert (
         ask(
-            Relation(RelationKind.LE, ZERO, cast(sympy.Expr, symbolic.int_floor(N, K))),
+            Relation(RelationKind.LE, ZERO, cast(sympy.Expr, symbolic.py_floor(N, K))),
             facts_of(predicate_relation(Predicate.NONNEGATIVE, N)),
         )
         is Truth.UNKNOWN
@@ -170,7 +170,7 @@ def test_mod_of_iterator_is_bounded():
     assert ask(Relation(RelationKind.LE, ZERO, remainder), facts) is Truth.TRUE
     assert ask(Relation(RelationKind.LT, remainder, N), facts) is Truth.TRUE
     assert ask(Relation(RelationKind.LE, remainder, ITERATOR), facts) is Truth.TRUE
-    nested = cast(sympy.Expr, symbolic.int_floor(remainder, 2))
+    nested = cast(sympy.Expr, symbolic.py_floor(remainder, 2))
     assert ask(Relation(RelationKind.LT, nested, N), facts) is Truth.TRUE
 
 
@@ -263,7 +263,7 @@ def test_divisibility_fact_proves_divisibility_by_a_factor():
 
 def test_exact_division_folds():
     facts = facts_of(Relation(RelationKind.DIVIDES, K, N))
-    assert ask(Relation(RelationKind.EQ, symbolic.int_floor(N, K) * K, N), facts) is Truth.TRUE
+    assert ask(Relation(RelationKind.EQ, symbolic.py_floor(N, K) * K, N), facts) is Truth.TRUE
     assert ask(Relation(RelationKind.EQ, sympy.Mod(N, K), ZERO), facts) is Truth.TRUE
 
 
@@ -310,7 +310,7 @@ def test_extremum_only_inside_a_division_is_generalized_away_without_error():
     """A Min that occurs only inside a division leaves no extremum once the division is generalized to a fresh
     symbol; the generalized query must still be asked rather than split on an extremum it no longer has. The trip
     count of a tile loop ``range(i, min(i + 13, N), 7)`` (``jacobi_2d_tile_4lvl_silly``) raised an IndexError."""
-    trips = cast(sympy.Expr, symbolic.int_floor(sympy.Min(N, ITERATOR + 13) - ITERATOR - 1, 7) + 1)
+    trips = cast(sympy.Expr, symbolic.py_floor(sympy.Min(N, ITERATOR + 13) - ITERATOR - 1, 7) + 1)
     assert ask(predicate_relation(Predicate.NEGATIVE, trips), Facts.none()) is Truth.UNKNOWN
     inside = facts_of(Relation(RelationKind.LT, ITERATOR, N))
     assert ask(predicate_relation(Predicate.NEGATIVE, trips), inside) is Truth.FALSE
@@ -336,7 +336,7 @@ def test_division_placeholder_ignores_program_facts():
         predicate_relation(Predicate.NONNEGATIVE, K),
         predicate_relation(Predicate.NONNEGATIVE, placeholder),
     )
-    query = Relation(RelationKind.LE, ZERO, sympy.Min(symbolic.int_floor(N, 2), K))
+    query = Relation(RelationKind.LE, ZERO, sympy.Min(symbolic.py_floor(N, 2), K))
     assert ask(query, facts) is Truth.UNKNOWN
 
 
@@ -395,7 +395,7 @@ def test_a_real_ceiling_is_bounded_for_any_sign_of_its_argument():
 def test_a_case_split_over_a_clamp_of_a_division_is_decided():
     """``min(x, N - 1) <= max(x, 0)`` for ``x = N // 2`` is decided by case split over a division."""
     n = symbolic.symbol("N")
-    x = symbolic.int_floor(n, 2)
+    x = symbolic.py_floor(n, 2)
     assert symbolic.provably_le(sympy.Min(x, n - 1), sympy.Max(x, 0), Facts.none())
 
 
@@ -436,7 +436,7 @@ def test_the_tail_of_a_strip_mined_loop_is_consistent_over_nonnegative_bounds():
         (
             Relation(RelationKind.LE, ZERO, t),
             Relation(RelationKind.LE, ZERO, p),
-            Relation(RelationKind.LE, 8 * symbolic.int_floor(t - p, 8), k),
+            Relation(RelationKind.LE, 8 * symbolic.py_floor(t - p, 8), k),
             Relation(RelationKind.LE, k, t - p - 1),
         ),
         frozenset("tpk"),

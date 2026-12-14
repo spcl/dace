@@ -695,7 +695,7 @@ def test_a_nested_write_repeating_across_the_outer_map_keeps_its_reduction():
     inner = body.add_state("write")
     one = inner.add_tasklet("one", {}, {"o"}, "o = 1")
     inner.add_edge(
-        one, "o", inner.add_write("oc"), None, dace.Memlet("oc[int_floor(i, 1000)]", wcr="lambda a, b: a + b")
+        one, "o", inner.add_write("oc"), None, dace.Memlet("oc[py_floor(i, 1000)]", wcr="lambda a, b: a + b")
     )
     sdfg = dace.SDFG("repeating_write")
     sdfg.add_array("oc", [4], dace.int64)

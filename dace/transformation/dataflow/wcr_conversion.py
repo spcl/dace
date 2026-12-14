@@ -105,7 +105,7 @@ def outer_maps_vary_index(
     ranges: Sequence[tuple[str, Any, Any]] | None = None,
 ) -> bool:
     """Whether every map parameter of ``outer_params``, outside ``sdfg``, varies the index of a write to
-    ``data_name``, one to one wherever ``write_subset`` names it: ``int_floor(i, 1000)`` names ``i`` and repeats.
+    ``data_name``, one to one wherever ``write_subset`` names it: ``py_floor(i, 1000)`` names ``i`` and repeats.
     One to one jointly with what varies inside one outer iteration (``inner_params``, the maps around the write in
     ``sdfg``, and ``sdfg``'s loops and assigned symbols): ``s[i + j]`` over an outer ``i`` and an inner ``j`` names
     ``i``, yet iterations ``i`` and ``i + 1`` both write ``s[i + 1]``. ``ranges`` are the ranges of every map around
@@ -1733,7 +1733,7 @@ class WCRToAugAssign(transformation.SingleStateTransformation):
                 me, mx = state.add_map(
                     "augassign_map",
                     {
-                        p: subsets.Range([(0, symbolic.int_floor(rng[1] - rng[0], rng[2]), 1)])
+                        p: subsets.Range([(0, symbolic.py_floor(rng[1] - rng[0], rng[2]), 1)])
                         for p, (_, rng) in zip(params, dims)
                     },
                 )

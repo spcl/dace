@@ -34,31 +34,31 @@ ITER_PLACEHOLDER = "__lv__"
 SCRATCH_PLACEHOLDER = "__scratch__"
 
 
-def ceil_to_int_floor(expr: symbolic.SymbolicType) -> symbolic.SymbolicType:
-    """Rewrite DaCe ``int_ceil(a, k)`` with positive integer constant ``k`` to ``int_floor(a + k - 1, k)``.
+def ceil_to_py_floor(expr: symbolic.SymbolicType) -> symbolic.SymbolicType:
+    """Rewrite DaCe ``int_ceil(a, k)`` with positive integer constant ``k`` to ``py_floor(a + k - 1, k)``.
 
     Exact for all integers ``a`` and ``k >= 1``; lets :func:`dace.symbolic.provably_le` reason
     over ``WhileToFor``'s exit values (e.g. ``17 * Max(0, int_ceil(N - 16, 17))``) using its
-    existing ``int_floor`` rules.
+    existing ``py_floor`` rules.
     """
     return expr.replace(
         lambda x: x.func.__name__ == "int_ceil" and len(x.args) == 2 and x.args[1].is_Integer and int(x.args[1]) > 0,
-        lambda x: symbolic.int_floor(x.args[0] + x.args[1] - 1, x.args[1]),
+        lambda x: symbolic.py_floor(x.args[0] + x.args[1] - 1, x.args[1]),
     )
 
 
-def int_floor_to_sympy(expr: symbolic.SymbolicType) -> symbolic.SymbolicType:
-    """Rewrite DaCe ``int_floor`` / ``int_ceil`` sub-terms as SymPy ``floor`` / ``ceiling``.
+def py_floor_to_sympy(expr: symbolic.SymbolicType) -> symbolic.SymbolicType:
+    """Rewrite DaCe ``py_floor`` / ``int_ceil`` sub-terms as SymPy ``floor`` / ``ceiling``.
 
-    ``int_floor`` and ``int_ceil`` are opaque to :func:`sympy.simplify`, so genuine identities
-    such as ``int_floor(N - 11, 11) + 1 == int_floor(N, 11)`` or
-    ``int_ceil(N - 16, 17) == int_floor(N, 17)`` are left unproven. SymPy's ``floor`` knows
+    ``py_floor`` and ``int_ceil`` are opaque to :func:`sympy.simplify`, so genuine identities
+    such as ``py_floor(N - 11, 11) + 1 == py_floor(N, 11)`` or
+    ``int_ceil(N - 16, 17) == py_floor(N, 17)`` are left unproven. SymPy's ``floor`` knows
     ``floor(x + k) == floor(x) + k`` for integer ``k``, which is what an adjacency check between
     a tile bound and a remainder start needs.
     """
-    expr = ceil_to_int_floor(expr)
+    expr = ceil_to_py_floor(expr)
     expr = expr.replace(
-        lambda x: x.func.__name__ == "int_floor" and len(x.args) == 2, lambda x: sympy.floor(x.args[0] / x.args[1])
+        lambda x: x.func.__name__ == "py_floor" and len(x.args) == 2, lambda x: sympy.floor(x.args[0] / x.args[1])
     )
     return expr.replace(
         lambda x: x.func.__name__ == "int_ceil" and len(x.args) == 2, lambda x: sympy.ceiling(x.args[0] / x.args[1])
@@ -66,8 +66,8 @@ def int_floor_to_sympy(expr: symbolic.SymbolicType) -> symbolic.SymbolicType:
 
 
 def simplify_extrema(expr: symbolic.SymbolicType, facts: symbolic.Facts | None) -> symbolic.SymbolicType:
-    """Drop ``Max`` / ``Min`` operands that ``facts`` proves redundant (e.g. ``Max(0, int_floor(N, 17))``)."""
-    expr = ceil_to_int_floor(as_expr(expr))
+    """Drop ``Max`` / ``Min`` operands that ``facts`` proves redundant (e.g. ``Max(0, py_floor(N, 17))``)."""
+    expr = ceil_to_py_floor(as_expr(expr))
     if facts is None or not expr.atoms(sympy.Max, sympy.Min):
         return expr
 
@@ -109,13 +109,13 @@ def symbolically_equal(a: symbolic.SymbolicType, b: symbolic.SymbolicType, facts
         diff = symbolic.simplify(as_expr(pa) - as_expr(pb))
         if diff == 0:
             return True
-        if symbolic.simplify(int_floor_to_sympy(diff)) == 0:
+        if symbolic.simplify(py_floor_to_sympy(diff)) == 0:
             return True
         if facts is not None:
             sa = simplify_extrema(pa, facts)
             sb = simplify_extrema(pb, facts)
             sdiff = symbolic.simplify(as_expr(sa) - as_expr(sb))
-            if sdiff == 0 or symbolic.simplify(int_floor_to_sympy(sdiff)) == 0:
+            if sdiff == 0 or symbolic.simplify(py_floor_to_sympy(sdiff)) == 0:
                 return True
         return False
     except Exception:
@@ -159,7 +159,7 @@ def provably_ordered(low: symbolic.SymbolicType, high: symbolic.SymbolicType, fa
     low, high = symbolic.equalize_symbols_across(as_expr(low), as_expr(high))
     if symbolic.provably_le(low, high, facts):
         return True
-    nlow, nhigh = ceil_to_int_floor(low), ceil_to_int_floor(high)
+    nlow, nhigh = ceil_to_py_floor(low), ceil_to_py_floor(high)
     if (nlow is not low or nhigh is not high) and symbolic.provably_le(nlow, nhigh, facts):
         return True
     if nlow.atoms(sympy.Max, sympy.Min) or nhigh.atoms(sympy.Max, sympy.Min):
@@ -167,7 +167,7 @@ def provably_ordered(low: symbolic.SymbolicType, high: symbolic.SymbolicType, fa
         shigh = simplify_extrema(nhigh, facts)
         if (slow != nlow or shigh != nhigh) and symbolic.provably_le(slow, shigh, facts):
             return True
-    return bool(symbolic.simplify(int_floor_to_sympy(nhigh - nlow)).is_nonnegative)
+    return bool(symbolic.simplify(py_floor_to_sympy(nhigh - nlow)).is_nonnegative)
 
 
 def normalize_iterator(text: str, loop_var: str) -> str:
