@@ -14,7 +14,7 @@ from dace.ordered import OrderedSet
 from dace.sdfg import nodes, tasklet_utils
 from dace.sdfg import utils as sdutil
 from dace.sdfg.narrowing import as_expr
-from dace.sdfg.state import ConditionalBlock, ControlFlowRegion, LoopRegion, SDFGState, SymbolResolver
+from dace.sdfg.state import ControlFlowRegion, LoopRegion, SDFGState, SymbolResolver
 from dace.transformation.passes.analysis import loop_analysis
 
 #: Interned value keys: two nodes with one id compute one value, in any body they appear in.
@@ -548,7 +548,6 @@ def adjacent_identical(first: LoopRegion, second: LoopRegion) -> bool:
 __all__ = [
     "GuardedFusionPlan",
     "plan_guarded_fusion",
-    "commit_guarded_fusion",
     "adjacent_identical",
     "merge_adjacent",
     "fold_split_accumulator",
@@ -652,47 +651,3 @@ def plan_guarded_fusion(region: ControlFlowRegion) -> GuardedFusionPlan | None:
     v = symbolic.pystr_to_symbolic(var)
     guards = [[symbolic.simplify(v - lo), symbolic.simplify(hi - v)] for (lo, hi) in bounds]
     return GuardedFusionPlan(chain, loop_vars, var, bounds[0][0], bounds[-1][1], bounds, guards)
-
-
-def commit_guarded_fusion(plan: GuardedFusionPlan, region: ControlFlowRegion) -> LoopRegion:
-    """Replace ``plan``'s chain in ``region`` with one loop over the union range whose body is a ``ConditionalBlock``
-    selecting the original body per iteration."""
-    var = plan.var
-    sdfg = region.sdfg
-    # Read before any mutation: if the chain led the region, the fused loop has to inherit that,
-    # and ``add_node`` is the only sanctioned way to say so.
-    was_start = region.start_block is plan.loops[0]
-    merged = LoopRegion(
-        f"{plan.loops[0].label}_fused",
-        condition_expr=f"{var} < ({symbolic.symstr(plan.hi + 1)})",
-        loop_var=var,
-        initialize_expr=f"{var} = {symbolic.symstr(plan.lo)}",
-        update_expr=f"{var} = {var} + 1",
-        sdfg=sdfg,
-    )
-    selector = ConditionalBlock(f"{var}_range_select", sdfg=sdfg)
-    for k, loop in enumerate(plan.loops):
-        if plan.loop_vars[k] != var:
-            loop.replace_dict({plan.loop_vars[k]: var})
-        branch = ControlFlowRegion(f"{loop.label}_range", sdfg=sdfg)
-        # Snapshot before moving: ``add_node`` re-homes each block's ``parent_graph``, so the
-        # edge list has to be read off the loop while it still owns them.
-        start, blocks, edges = loop.start_block, list(loop.nodes()), list(loop.edges())
-        for blk in blocks:
-            branch.add_node(blk, is_start_block=blk is start)
-        for e in edges:
-            branch.add_edge(e.src, e.dst, e.data)
-        last = k == len(plan.loops) - 1
-        selector.add_branch(None if last else f"{var} < ({symbolic.symstr(plan.bounds[k][1] + 1)})", branch)
-    merged.add_node(selector, is_start_block=True)
-
-    in_edges = list(region.in_edges(plan.loops[0]))
-    out_edges = list(region.out_edges(plan.loops[-1]))
-    region.add_node(merged, is_start_block=was_start, ensure_unique_name=True)
-    for e in in_edges:
-        region.add_edge(e.src, merged, e.data)
-    for e in out_edges:
-        region.add_edge(merged, e.dst, e.data)
-    for loop in plan.loops:
-        region.remove_node(loop)
-    return merged

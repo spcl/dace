@@ -9,8 +9,8 @@ The rewrite is one function over the row; a new kernel adds a row, never a pass.
 | Row | Property | Emits |
 |---|---|---|
 | PERMUTATION | ``is_permutation``: one operand, a permuted index, no sum | ``Transpose`` / ``TensorTranspose`` |
-| RANK_K_UPDATE | ``rank_k_update``: ``C += A A^T`` (syrk) or ``C += A B^T + B A^T`` (syr2k) into a triangle | ``Syrk`` / ``Syr2k`` |
-| SYMMETRIC_OPERAND | ``symmetric_operand``: exactly one square operand (the symmetric one) | ``Symm`` |
+| RANK_K_UPDATE | ``match_rank_k``: ``C += A A^T`` (syrk) or ``C += A B^T + B A^T`` (syr2k) into a triangle | ``Syrk`` / ``Syr2k`` |
+| SYMMETRIC_OPERAND | ``match_symm``: exactly one square operand (the symmetric one) | ``Symm`` |
 | FUSED_GEMV | elementwise producer feeding one operand: a matrix-vector product over a private elementwise matrix | an init map and a WCR accumulation map, for fusion with the producer |
 | NESTED_LIBNODE | ``library_contraction``: nest around one contraction library node, index maps composed | ``Einsum`` |
 | SCALAR_CONTRACTION | ``scalar_specs``: a tasklet-bodied nest (summands, prepared operands included), plus fused map products after fusion | ``Einsum`` (one per summand) / ``Transpose`` |
@@ -753,20 +753,6 @@ def written_in(region: ControlFlowRegion) -> set[str]:
     return {n.data for st in region.states() for n in st.data_nodes() if st.in_degree(n) > 0}
 
 
-def control_reads(nest: LoopRegion) -> dict[str, None]:
-    """The containers the nest's loop bounds, guards and interstate bindings read."""
-    arrays = nest.sdfg.arrays
-    regions = list(nest.all_control_flow_regions())
-    memlets = [m for r in regions for e in r.edges() for m in e.data.get_read_memlets(arrays, include_scalars=True)]
-    memlets += [
-        m
-        for r in regions
-        if isinstance(r, (LoopRegion, ConditionalBlock))
-        for m in r.get_meta_read_memlets(arrays, include_scalars=True)
-    ]
-    return dict.fromkeys(m.data for m in memlets)
-
-
 def safe_guard_bindings(
     nest: LoopRegion,
     levels: Sequence[NestLevel],
@@ -977,7 +963,7 @@ def match_gathered_product(nest: LoopRegion) -> Product | None:
         return None
     # The count and fill copies evaluate the guards and bindings before the nest writes anything, so they pick
     # the iterations the nest picks only when nothing the nest writes is read there.
-    if control_reads(nest).keys() & written_in(nest):
+    if loop_analysis.control_reads(nest) & written_in(nest):
         return None
     inside = set(branch.states())
     if any(n.data == result.data for st in sdfg.states() if st not in inside for n in st.data_nodes()):
@@ -1571,8 +1557,7 @@ class LiftContractions(ppl.Pass):
         return True
 
     def try_rank_k(self, cfg: ControlFlowRegion, outer: LoopRegion, sdfg: dace.SDFG) -> bool:
-        # RANK_K_UPDATE row: the loop-form spelling of ``rank_k_update`` -- ``C += A A^T`` or
-        # ``C += A B^T + B A^T`` into one triangle. The checks below are that predicate, kept as named refusals.
+        # RANK_K_UPDATE row: ``C += A A^T`` or ``C += A B^T + B A^T`` into one triangle.
         match = match_rank_k(sdfg, outer)
         if match is None:
             return False
@@ -1580,8 +1565,7 @@ class LiftContractions(ppl.Pass):
         return True
 
     def try_symm(self, cfg: ControlFlowRegion, outer: LoopRegion, sdfg: dace.SDFG) -> bool:
-        # SYMMETRIC_OPERAND row: the loop-form spelling of ``symmetric_operand`` -- exactly one square operand
-        # (the symmetric one). The checks below are that predicate, kept as named refusals.
+        # SYMMETRIC_OPERAND row: exactly one square operand (the symmetric one).
         match = match_symm(sdfg, outer, cfg)
         if match is None:
             return False

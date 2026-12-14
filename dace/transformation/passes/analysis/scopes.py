@@ -13,7 +13,7 @@ from dace.sdfg import graph as dgraph
 from dace.sdfg import nodes
 from dace.sdfg.analysis import cfg as cfg_analysis
 from dace.sdfg.sdfg import SDFG, InterstateEdge
-from dace.sdfg.state import ControlFlowBlock, LoopRegion, SDFGState, enclosing_region_symbols, sdfg_scope_symbols
+from dace.sdfg.state import LoopRegion, SDFGState, enclosing_region_symbols, sdfg_scope_symbols
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation import transformation
 from dace.transformation.passes.analysis.analysis import StateReachability
@@ -222,18 +222,6 @@ class CodegenAnalysisPipeline(ppl.Pipeline):
 
     def __init__(self):
         super().__init__([StateReachability(), AllocationScopes(), AccessInstances()])
-
-
-def enclosing_loop_iterators(block: ControlFlowBlock) -> dict[str, None]:
-    """Iterators of the ``LoopRegion``s around ``block`` in its own SDFG: invariant inside it, declared by no symbol
-    table."""
-    names: dict[str, None] = {}
-    region = block.parent_graph
-    while region is not None and not isinstance(region, SDFG):
-        if isinstance(region, LoopRegion) and region.loop_variable:
-            names[region.loop_variable] = None
-        region = region.parent_graph
-    return names
 
 
 def scoped_names(sdfg: SDFG) -> dict[str, None]:

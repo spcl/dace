@@ -52,8 +52,6 @@ def test_permutation_expands_to_transpose() -> None:
     contraction = analysis.contraction_from_einsum(node, state, sdfg)
     assert contraction is not None and analysis.is_permutation(contraction)
     assert analysis.shared_batch_axis(contraction) is None
-    assert analysis.rank_k_update(contraction, sdfg) is None
-    assert analysis.symmetric_operand(contraction, sdfg) is None
 
     expanded = expansion_of(node, state, sdfg)
     assert any(isinstance(n, Transpose) for st in expanded.states() for n in st.nodes())
@@ -78,9 +76,6 @@ def test_square_gemm_stays_generic() -> None:
 
     contraction = analysis.contraction_from_einsum(node, state, sdfg)
     assert contraction is not None and not analysis.is_permutation(contraction)
-    found = analysis.symmetric_operand(contraction, sdfg)
-    assert found is not None and found.array == "A"
-    assert analysis.rank_k_update(contraction, sdfg) is None
     assert analysis.shared_batch_axis(contraction) is None
 
     expanded = expansion_of(node, state, sdfg)
@@ -121,8 +116,6 @@ def test_rank_k_shapes_stay_generic() -> None:
 
     contraction = analysis.contraction_from_einsum(node, state, sdfg)
     assert contraction is not None
-    assert analysis.rank_k_update(contraction, sdfg) == "syrk"
-    assert analysis.symmetric_operand(contraction, sdfg) is None
     assert analysis.shared_batch_axis(contraction) is None
 
     expanded = expansion_of(node, state, sdfg)
@@ -143,10 +136,6 @@ def test_rank_k_shapes_stay_generic() -> None:
     node2 = add_einsum(
         state2, "einsum", {"_ein00": "A", "_ein01": "B"}, ("_out", "C"), "ik,jk->ij", alpha=1.5, beta=1.2
     )
-
-    contraction2 = analysis.contraction_from_einsum(node2, state2, sdfg2)
-    assert contraction2 is not None
-    assert analysis.rank_k_update(contraction2, sdfg2) == "syr2k"
 
     expanded2 = expansion_of(node2, state2, sdfg2)
     assert not any(isinstance(n, Syr2k) for st in expanded2.states() for n in st.nodes())
@@ -171,8 +160,6 @@ def test_shared_batch_axis_expands_to_batched_matmul() -> None:
     contraction = analysis.contraction_from_einsum(node, state, sdfg)
     assert contraction is not None and not analysis.is_permutation(contraction)
     assert analysis.shared_batch_axis(contraction) == "b"
-    assert analysis.rank_k_update(contraction, sdfg) is None
-    assert analysis.symmetric_operand(contraction, sdfg) is None
 
     expanded = expansion_of(node, state, sdfg)
     assert any(isinstance(n, BatchedMatMul) for st in expanded.states() for n in st.nodes())
