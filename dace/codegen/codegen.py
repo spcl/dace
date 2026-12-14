@@ -28,7 +28,6 @@ from dace.transformation.pass_pipeline import FixedPointPipeline, Pipeline
 from dace.transformation.passes import pattern_matching
 from dace.transformation.passes.analysis.scopes import ScopedSymbolResolver
 from dace.transformation.passes.canonicalize_nested_index_names import CanonicalizeNestedIndexNames
-from dace.transformation.passes.cpu_specialization.decide_fork_join_parallelism import DecideForkJoinParallelism
 from dace.transformation.passes.cpu_specialization.specialize_transfers_under_threshold import (
     SpecializeTransfersUnderThreshold,
 )
@@ -578,8 +577,6 @@ def lower_and_generate_code(sdfg: SDFG, validate: bool) -> list[CodeObject]:
         InlineTaskletConnectors().apply_pass(sdfg, {})
         # A nested SDFG that stays gets data names apart from differently-strided parent arrays
         CanonicalizeNestedIndexNames().apply_pass(sdfg, {})
-        # Enforce fork/join thresholds late (covers direct compiles; idempotent after canonicalize).
-        DecideForkJoinParallelism().apply_pass(sdfg, {})
         if validate:
             sdfg.validate()
 
