@@ -109,11 +109,12 @@ class LoopConflicts:
         self.k = {1: sympy.Symbol(f"{self.var}_k1", integer=True), 2: sympy.Symbol(f"{self.var}_k2", integer=True)}
         # ``(start, end, step)``: a ``loop_domain`` exists only for a unit stride, so then all three are present
         self.bounds: tuple[sympy.Expr, sympy.Expr, int] | None = None
-        if loop_domain(loop) is not None:
+        stride = loop_analysis.get_loop_stride(loop)
+        if loop_domain(loop) is not None and stride is not None:
             self.bounds = (
                 as_expr(loop_analysis.get_init_assignment(loop)),
                 as_expr(loop_analysis.get_loop_end(loop)),
-                int(symbolic.simplify(loop_analysis.get_loop_stride(loop))),
+                int(symbolic.simplify(stride)),
             )
         # A symbol the loop assigns changes between instances: the relation would not hold it fixed
         self.assigned = OrderedSet(n for e in loop.all_interstate_edges() for n in e.data.assignments)
