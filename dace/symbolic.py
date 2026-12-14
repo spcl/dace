@@ -1259,6 +1259,14 @@ class py_floor(sympy.Function):
         return True
 
 
+def ceiling_division(x, y):
+    """Python's ``-(-x // y)``: the fast :class:`int_ceil` where it is exact, a nonnegative ``x`` and a positive ``y``,
+    else ``-py_floor(-x, y)`` (C++ ``int_ceil`` rounds a negative ``x`` wrongly)."""
+    if x.is_nonnegative and y.is_positive:
+        return int_ceil(x, y)
+    return -py_floor(-x, y)
+
+
 class __int_floor(int_floor):
     """Operator-derived variant of ``int_floor``: ``//`` in an SDFG string parses to this so
     it round-trips to ``//`` (Python) / ``/`` (C++), while an explicit
@@ -1620,7 +1628,7 @@ def sympy_intdiv_fix(expr):
             # Simple ceiling
             m = ceil.match(sympy.ceiling(a / b))
             if m is not None:
-                nexpr = nexpr.subs(ceil, int_ceil(m[a], m[b]))
+                nexpr = nexpr.subs(ceil, ceiling_division(m[a], m[b]))
                 processed += 1
                 continue
             # Ceiling of ceiling: "ceil(ceil(c/d) / b)"
@@ -1649,7 +1657,13 @@ def sympy_intdiv_fix(expr):
             # Ceiling with composite expression at the numerator
             m = ceil.match(sympy.ceiling(e / b))
             if m is not None:
-                nexpr = nexpr.subs(ceil, int_ceil(m[e], m[b]))
+                nexpr = nexpr.subs(ceil, ceiling_division(m[e], m[b]))
+                processed += 1
+                continue
+            # sympy distributes the division of a sum, e.g. "ceiling((N - 9) / 2)": recombine it
+            numerator, denominator = sympy.fraction(sympy.together(ceil.args[0]))
+            if denominator != 1 and numerator.is_integer and denominator.is_integer:
+                nexpr = nexpr.subs(ceil, ceiling_division(numerator, denominator))
                 processed += 1
                 continue
         for floor in nexpr.find(sympy.floor):

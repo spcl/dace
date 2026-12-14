@@ -9,6 +9,7 @@ an SDFG string.
 
 import numpy as np
 import pytest
+import sympy
 
 import dace
 from dace import symbolic
@@ -113,6 +114,21 @@ def test_frontend_divides_in_c_only_for_a_positive_symbol():
     assert "py_floor(N, 4)" in code
 
 
+@pytest.mark.parametrize("numerator,divisor", [(N - 9, 2), (N, 8), (N + 1, 4)])
+def test_ceiling_division_on_symbols_rounds_up_for_every_sign(numerator, divisor):
+    """Reproducer: a split ``ceiling((N - 9) / 2)`` printed wrongly, and C++ ``int_ceil`` rounds a negative N wrongly."""
+    printed = symstr(sympy.ceiling(numerator / divisor))
+    assert "int_ceil" not in printed and "ceiling" not in printed
+    expr = symbolic.pystr_to_symbolic(printed)
+    for n in range(-9, 10):
+        assert expr.subs(N, n) == -(-numerator.subs(N, n) // divisor)
+
+
+def test_ceiling_division_of_a_nonnegative_symbol_keeps_int_ceil():
+    nonnegative = dace.symbol("K", nonnegative=True)
+    assert symstr(sympy.ceiling((nonnegative + 3) / 4)) == "(int_ceil(K + 3, 4))"
+
+
 if __name__ == "__main__":
     test_floor_division_in_an_sdfg_string_is_int_floor()
     test_floor_division_on_symbols_is_py_floor_and_round_trips()
@@ -127,3 +143,7 @@ if __name__ == "__main__":
     test_floor_division_of_a_sum_on_symbols_is_py_floor(N + 1, -3)
     test_py_floor_simplifies_where_it_is_exact()
     test_frontend_divides_in_c_only_for_a_positive_symbol()
+    test_ceiling_division_on_symbols_rounds_up_for_every_sign(N - 9, 2)
+    test_ceiling_division_on_symbols_rounds_up_for_every_sign(N, 8)
+    test_ceiling_division_on_symbols_rounds_up_for_every_sign(N + 1, 4)
+    test_ceiling_division_of_a_nonnegative_symbol_keeps_int_ceil()
