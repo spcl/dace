@@ -561,44 +561,16 @@ def _gather_subscripts(expr: sympy.Expr) -> list[symbolic.Subscript]:
     return result
 
 
-def _find_named_symbol(expr: sympy.Expr, var_name: str) -> sympy.Symbol | None:
-    """Actual sympy Symbol in ``expr`` named ``var_name``."""
-    if expr is None:
-        return None
-    for s in expr.free_symbols:
-        if str(s) == var_name:
-            return s
-    return None
-
-
 def affine_coeff_for(expr: sympy.Expr, var_name: str) -> sympy.Expr | None:
     """Coefficient of ``var_name`` if ``expr`` is affine in it, else ``None``."""
-    if expr is None:
-        return None
-    sym = _find_named_symbol(expr, var_name) or symbolic.pystr_to_symbolic(var_name)
-    try:
-        poly = sympy.Poly(expr, sym)
-    except (sympy.PolynomialError, sympy.GeneratorsError, TypeError):
-        return None
-    if poly.degree() > 1:
-        return None
-    if poly.degree() == 0:
-        return symbolic.pystr_to_symbolic(0)
-    return poly.coeff_monomial(sym)  # degree 1
+    split = None if expr is None else symbolic.affine_coefficients(expr, var_name)
+    return None if split is None else split[0]
 
 
 def affine_offset_for(expr: sympy.Expr, var_name: str) -> sympy.Expr | None:
     """Constant term of ``expr`` in ``var_name`` if affine, else ``None``."""
-    if expr is None:
-        return None
-    sym = _find_named_symbol(expr, var_name) or symbolic.pystr_to_symbolic(var_name)
-    try:
-        poly = sympy.Poly(expr, sym)
-    except (sympy.PolynomialError, sympy.GeneratorsError, TypeError):
-        return None
-    if poly.degree() > 1:
-        return None
-    return poly.nth(0)  # constant term
+    split = None if expr is None else symbolic.affine_coefficients(expr, var_name)
+    return None if split is None else split[1]
 
 
 def detect_replicate_factor(expr: sympy.Expr, var_name: str) -> int | None:

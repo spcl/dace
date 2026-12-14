@@ -466,54 +466,35 @@ def loop_domain(loop: LoopRegion) -> tuple[object, object, object] | None:
     return (start, end, stride)
 
 
-def decomposed(expr: sp.Basic, axis: str) -> tuple[sp.Basic, sp.Basic] | None:
-    """Slope and offset with expr == slope*axis + offset, if affine."""
-    matches = [symbol for symbol in expr.free_symbols if symbol.name == axis]
-    if not matches:
-        return (sp.Integer(0), expr)
-    if len(matches) > 1:
-        return None
-    sym = matches[0]
-    if not expr.is_polynomial(sym):
-        return None
-    slope = sp.diff(expr, sym)
-    if any(symbol.name == axis for symbol in slope.free_symbols):
-        return None
-    offset = sp.expand(expr - slope * sym)
-    if any(symbol.name == axis for symbol in offset.free_symbols):
-        return None
-    return (slope, offset)
-
-
 def indices_disjoint(first: sp.Basic, second: sp.Basic, axis_names: set[str], params: set[str]) -> bool:
-    """Whether two point indices provably never alias by the Diophantine test."""
-    try:
-        first, second = symbolic.equalize_symbols(first, second)
-        varying = (bound_names(first) | bound_names(second)) & (axis_names | params)
-        if not varying:
-            return symbolic.simplify(first - second) != 0
-        axes_here = (bound_names(first) | bound_names(second)) & axis_names
-        if len(axes_here) != 1:
-            return False
-        axis = next(iter(axes_here))
-        first_parts = decomposed(first, axis)
-        second_parts = decomposed(second, axis)
-        if first_parts is None or second_parts is None:
-            return False
-        slope_first, offset_first = first_parts
-        slope_second, offset_second = second_parts
-        if (bound_names(offset_first) | bound_names(offset_second)) & (axis_names | params):
-            return False
-        if not slope_first.is_Integer or not slope_second.is_Integer:
-            return False
-        if slope_first == 0 or slope_second == 0:
-            return False
-        if not offset_first.is_Integer or not offset_second.is_Integer:
-            return False
+    """Whether two point indices provably never alias by the Diophantine test.
 
-        return (int(offset_second - offset_first) % math.gcd(int(slope_first), int(slope_second))) != 0
-    except Exception:
+    Kept apart from ``loop_to_map._dim_provably_disjoint``: that one also proves disjointness when a slope is
+    zero and reparametrizes by the loop's start and step, which would turn refusals here into proofs.
+    """
+    first, second = symbolic.equalize_symbols(first, second)
+    varying = (bound_names(first) | bound_names(second)) & (axis_names | params)
+    if not varying:
+        return symbolic.simplify(first - second) != 0
+    axes_here = (bound_names(first) | bound_names(second)) & axis_names
+    if len(axes_here) != 1:
         return False
+    axis = next(iter(axes_here))
+    first_parts = symbolic.affine_coefficients(first, axis)
+    second_parts = symbolic.affine_coefficients(second, axis)
+    if first_parts is None or second_parts is None:
+        return False
+    slope_first, offset_first = first_parts
+    slope_second, offset_second = second_parts
+    if (bound_names(offset_first) | bound_names(offset_second)) & (axis_names | params):
+        return False
+    if not slope_first.is_Integer or not slope_second.is_Integer:
+        return False
+    if slope_first == 0 or slope_second == 0:
+        return False
+    if not offset_first.is_Integer or not offset_second.is_Integer:
+        return False
+    return (int(offset_second - offset_first) % math.gcd(int(slope_first), int(slope_second))) != 0
 
 
 def subsets_may_overlap(
@@ -591,8 +572,8 @@ def pair_aliases(
             continue
         if len(write_side) != 1 or len(read_side) != 1:
             return None
-        write_parts = decomposed(write_expr, write_side[0])
-        read_parts = decomposed(read_expr, read_side[0])
+        write_parts = symbolic.affine_coefficients(write_expr, write_side[0])
+        read_parts = symbolic.affine_coefficients(read_expr, read_side[0])
         if write_parts is None or read_parts is None:
             return None
         if write_parts[0] == 0 or read_parts[0] == 0:
@@ -663,8 +644,8 @@ def pair_distance_inner(
         if write_dim[0] != read_dim[0]:
             return None
         used_dims.add(write_dim[0])
-        write_parts = decomposed(write_dim[1], axis)
-        read_parts = decomposed(read_dim[1], axis)
+        write_parts = symbolic.affine_coefficients(write_dim[1], axis)
+        read_parts = symbolic.affine_coefficients(read_dim[1], axis)
         if write_parts is None or read_parts is None:
             return None
         slope_write, offset_write = write_parts

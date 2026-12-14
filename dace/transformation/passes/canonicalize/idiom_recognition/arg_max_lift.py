@@ -19,7 +19,7 @@ from dace.libraries.standard.nodes import ArgReduce
 from dace.libraries.standard.nodes.reduce import Reduce
 from dace.optionals import required
 from dace.sdfg import nodes
-from dace.sdfg.narrowing import as_expr, as_range, coeff_of, simplified
+from dace.sdfg.narrowing import as_expr, as_range, simplified
 from dace.sdfg.state import (
     BreakBlock,
     ConditionalBlock,
@@ -963,24 +963,13 @@ class ArgReductionLift:
         idx_str: str, loop_var: str, loop: LoopRegion
     ) -> tuple[symbolic.SymbolicType, symbolic.SymbolicType] | None:
         """Decompose a gather index ``idx_str`` as ``base + coeff*loop_var``."""
-        try:
-            idx = symbolic.pystr_to_symbolic(idx_str)
-            lv = symbolic.pystr_to_symbolic(loop_var)
-        except Exception:  # pragma: no cover -- defensive parse guard
+        idx = symbolic.pystr_to_symbolic(idx_str)
+        if symbolic.free_symbol_like(idx, symbolic.pystr_to_symbolic(loop_var)) is None:
             return None
-        # membership and .coeff both go through identity; equalize before either
-        idx, lv = symbolic.equalize_symbols_across(idx, lv)
-        if lv not in idx.free_symbols:
+        split = symbolic.affine_coefficients(idx, loop_var)
+        if split is None:
             return None
-        # Linear-in-``lv`` decomposition: idx == base + coeff*lv with neither term referencing ``lv`` (so no ``lv**2``
-        # etc.).
-        idx = as_expr(idx).expand()
-        coeff = coeff_of(idx, as_expr(lv), 1)
-        base = coeff_of(idx, as_expr(lv), 0)
-        if symbolic.simplify(idx - (base + coeff * lv)) != 0:
-            return None
-        if lv in coeff.free_symbols or lv in base.free_symbols:
-            return None
+        coeff, base = split
         # Every symbol feeding base / coeff must be loop-invariant: not assigned
         # on any body interstate edge (a varying stride/base breaks the closed form).
         body_assigned: dict[str, None] = {}

@@ -6131,10 +6131,14 @@ def affine_coefficients(expr: Any, sym: Any) -> tuple[Any, Any] | None:
     var = free_symbol_like(expr, pystr_to_symbolic(sym))
     if var is None:
         return sympy.Integer(0), expr
-    lead, const = expr.coeff(var, 1), expr.coeff(var, 0)
-    if var in lead.free_symbols or simplify(expr - (lead * var + const)) != 0:
+    # Derivative and value at zero: ``expand`` + ``coeff`` hung on tiled indices. A derivative still
+    # naming the variable is the degree test.
+    if not expr.is_polynomial(var):
         return None
-    return lead, const
+    lead = sympy.diff(expr, var)
+    if any(s.name == var.name for s in lead.free_symbols):
+        return None
+    return lead, expr.subs(var, 0)
 
 
 def symbol_merge_key(sym: Any) -> tuple[int, str, str]:

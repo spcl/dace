@@ -285,16 +285,7 @@ def split_linear_in_carry(expr: Any, carry: str) -> tuple | None:
     sym = symbolic.pystr_to_symbolic(carry)
     if sym not in expr.free_symbols:
         return None
-    try:
-        coef = sympy.diff(expr, sym)
-        offset = expr.subs({sym: 0})
-    except (TypeError, ValueError, AttributeError):
-        return None
-    if sym in coef.free_symbols or sym in offset.free_symbols:
-        return None
-    if symbolic.simplify(expr - (coef * sym + offset)) != 0:
-        return None
-    return coef, offset
+    return symbolic.affine_coefficients(expr, carry)
 
 
 def python_code_for(expr: Any) -> str | None:

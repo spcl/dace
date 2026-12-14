@@ -39,7 +39,6 @@ from dace.transformation.passes.analysis import loop_analysis
 from dace.transformation.passes.buffer_expansion import expand_iteration_private
 from dace.transformation.passes.canonicalize.dependences import (
     components,
-    decomposed,
     dependences,
     expansion_groups,
     output_merged_components,
@@ -964,10 +963,7 @@ def affine_point_in(subset: subsets.Subset, loop_var: str) -> bool:
                     return False
             if loop_var not in (symbol.name for symbol in expr.free_symbols):
                 continue
-            try:
-                parts = decomposed(expr, loop_var)
-            except Exception:
-                return False
+            parts = symbolic.affine_coefficients(expr, loop_var)
             if parts is None:
                 return False
             slope, _ = parts

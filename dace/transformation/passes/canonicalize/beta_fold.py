@@ -148,12 +148,21 @@ def scalar_reads(state: SDFGState, value: ScopeValue, exclude: tuple[str, ...]) 
 
 def linear_parts(value: Any, names: tuple[str, ...]) -> list[Any] | None:
     """The coefficients of ``value``, linear in the symbols ``names`` with no constant part."""
-    symbols = [sympy.Symbol(n) for n in names]
-    expanded = sympy.expand(value)
-    parts = [sympy.expand(sympy.diff(expanded, s)) for s in symbols]
-    if any(p.has(*symbols) for p in parts):
+    parts = []
+    rest = sympy.expand(value)
+    for name in names:
+        split = symbolic.affine_coefficients(rest, name)
+        if split is None:
+            return None
+        parts.append(sympy.expand(split[0]))
+        rest = split[1]
+    if any(
+        symbolic.free_symbol_like(part, symbolic.pystr_to_symbolic(name)) is not None
+        for part in parts
+        for name in names
+    ):
         return None
-    if sympy.expand(expanded - sum(p * s for p, s in zip(parts, symbols))) != 0:
+    if sympy.expand(rest) != 0:
         return None
     return parts
 
