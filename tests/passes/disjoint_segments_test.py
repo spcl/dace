@@ -12,7 +12,7 @@ from dace.sdfg.state import ConditionalBlock, ControlFlowRegion, LoopRegion, Sym
 from dace.transformation.passes.analysis import array_facts
 from dace.transformation.passes.canonicalize.pipeline import canonicalize
 from dace.transformation.passes.loop_specialization import specialize_loop_under_condition
-from dace.transformation.passes.parallelization.contracts.versioning import VersionUnderPremises
+from dace.transformation.passes.parallelization.contracts.versioning import VersionUnderDisjointPremises
 from dace.transformation.passes.parallelization.parallelize_loops import ParallelizeLoops
 
 N = dace.symbol("N", positive=True)
@@ -124,7 +124,7 @@ def test_an_in_program_cumulative_table_proves_its_segments():
 # claim tests it once (one ConditionalBlock): nested lookups inside the arm find the claim established.
 def test_a_loop_nest_versioned_twice_on_the_same_claim_tests_it_once():
     sdfg = dace.program(segment_update).to_sdfg(simplify=True)
-    assert VersionUnderPremises().apply_pass(sdfg, {}) == 1
+    assert VersionUnderDisjointPremises().apply_pass(sdfg, {}) == 1
     (conditional,) = conditionals(sdfg)
     fast, fallback = (branch for unused, branch in conditional.branches)
     fast_facts = SymbolResolver().data_facts_at(next(iter(fast.all_control_flow_blocks())), "offs")

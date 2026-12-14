@@ -147,7 +147,7 @@ required:
                         title: Emit guarded parallel loops
                         description: >
                             Let canonicalization version a loop behind a runtime entry guard
-                            (VersionUnderPremises, ScatterToGuardedMaps).
+                            (the VersionUnder*Premises passes, ScatterToGuardedMaps).
                             False keeps such loops sequential, for an ablation.
 
                     private_large_fills:

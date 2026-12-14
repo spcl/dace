@@ -6,7 +6,7 @@ A loop that is parallel (or simpler) only if a property of the input holds becom
 out of every loop and evaluated once. Every such property is a fact kind of
 :class:`dace.symbolic_facts.PremiseKind`; every rewrite reads facts, never re-derives them.
 
-One pass walks candidate loops once, tries the contracts in a fixed order, hoists each
+One pass per premise kind walks candidate loops once with its contract, hoists each
 check out of every enclosing loop that leaves its containers unchanged (O(1) checks
 first) and shares one check per container among all loops that need it, then versions
 through :func:`~dace.transformation.passes.loop_specialization.specialize_loop_under_condition`.
@@ -89,7 +89,7 @@ FactKind = array_facts.FactKind
 
 @dataclass(frozen=True)
 class ContractContext:
-    """What one :class:`VersionUnderPremises` walk hands a contextual row: the
+    """What one versioning walk hands a contextual row: the
     ``ParallelizeLoops`` refusals of this run (``None`` with no record), whether
     the caller assumes every guard holds, and whether reductions lift. ``cases``
     memoizes a row's per-loop verdict for the walk (hypothesis, check, labels
@@ -134,6 +134,8 @@ class Contract:
     assume: Callable[[LoopRegion, SDFG, ContractContext], bool] | None = None
     #: Step after specialization on the emitted conditional and its condition (contextual rows only).
     finalize: Callable[[ConditionalBlock, str, SDFG, ContractContext], None] | None = None
+    #: Lift a loop in place when its premise is declared, with no check; ``None`` when the row has no declared form.
+    declared: Callable[[LoopRegion], bool] | None = None
 
 
 #: The refusals a segment fact can settle: stores of two iterations that may meet.
@@ -615,6 +617,7 @@ COLUMN_INJECTIVE_ROW = Contract(
     hypothesis=column_hypothesis,
     check=column_check,
     rewrite=column_rewrite,
+    declared=column_declared,
 )
 
 #: What a lifted segment loop is: accesses to written arrays stay in ``[var]``/``[pointer[var], pointer[var + 1])``.
@@ -1365,6 +1368,7 @@ SEGMENT_CONFINED_ROW = Contract(
     check=segment_check,
     rewrite=segment_rewrite,
     labels=segment_labels,
+    declared=segment_declared,
 )
 
 
@@ -2936,6 +2940,7 @@ SYMMETRIC_ADJACENCY_ROW = Contract(
     hypothesis=symmetric_hypothesis,
     check=symmetric_check,
     rewrite=symmetric_rewrite,
+    declared=symmetric_declared,
 )
 
 
@@ -3341,42 +3346,195 @@ def rewrite_callback(
     return parallelize
 
 
+def lift_declared(sdfg: SDFG, declared: Callable[[LoopRegion], bool]) -> int:
+    """Lift in place, without a check, every sequential loop of ``sdfg`` that ``declared`` lifts; return how many."""
+    lifted = 0
+    for sd in sdfg.all_sdfgs_recursive():
+        for region in list(sd.all_control_flow_regions()):
+            if not (isinstance(region, LoopRegion) and region.loop_variable and not region.pinned_sequential):
+                continue
+            if attached(region, sd) and declared(region):
+                lifted += 1
+    return lifted
+
+
+def version_loops(sdfg: SDFG, contract: Contract, context: ContractContext) -> int:
+    """Version every loop of ``sdfg`` the solver proves parallel under ``contract``'s hypothesis, behind its check.
+
+    Segment checks are hoisted per container (``assumption_host``) and shared by every loop they dominate; O(1)
+    checks need no hoisting and are rebuilt per loop. Return how many loops were versioned.
+    """
+    versioned = 0
+    # (contract, table, fact) -> the emitted checks, with the host each dominates: one check per container,
+    # shared by every loop it covers. O(1) checks emit nothing and skip this sharing.
+    checks: dict[tuple[str, str], list[tuple[ControlFlowBlock, str]]] = {}
+    for sd in sdfg.all_sdfgs_recursive():
+        for region in list(sd.all_control_flow_regions()):
+            if not (isinstance(region, LoopRegion) and region.loop_variable):
+                continue
+            loop = region
+            # A loop inside a loop versioned above sits in the copy left behind, no longer in the SDFG
+            if not attached(loop, sd):
+                continue
+            # A pinned fallback reaches only the constraint row (its carried distance re-versions it).
+            if loop.pinned_sequential and contract is not CONSTRAINT_ROW:
+                continue
+            assumed = (
+                contract.hypothesis(loop, loop.sdfg, context)
+                if contract.uses_context
+                else contract.hypothesis(loop, loop.sdfg)
+            )
+            if assumed is None:
+                continue
+            if assumed:
+                tables = {table for table, unused in assumed}
+                names = {
+                    str(x)
+                    for unused, fact in assumed
+                    for bound in (fact.lo, fact.hi, fact.width)
+                    if bound is not None
+                    for x in bound.free_symbols
+                }
+                host = assumption_host(loop, tables, names)
+                key = (
+                    contract.name,
+                    ";".join(
+                        f"{table}:{fact.kind}:{spelling(fact.lo)}:{spelling(fact.hi)}:{spelling(fact.width)}"
+                        for table, fact in assumed
+                    ),
+                )
+                condition = next((known for known_host, known in checks.get(key, []) if known_host is host), None)
+                if condition is None:
+                    if contract.check is None:
+                        continue
+                    condition = (
+                        contract.check(loop, loop.sdfg, context)
+                        if contract.uses_context
+                        else contract.check(loop, loop.sdfg)
+                    )
+                    if condition is None:
+                        continue
+                    checks.setdefault(key, []).append((host, condition))
+            else:
+                if contract.check is None:
+                    continue
+                condition = (
+                    contract.check(loop, loop.sdfg, context)
+                    if contract.uses_context
+                    else contract.check(loop, loop.sdfg)
+                )
+                if condition is None:
+                    continue
+            labels = None
+            if contract.labels is not None:
+                labels = (
+                    contract.labels(loop, loop.sdfg, context)
+                    if contract.uses_context
+                    else contract.labels(loop, loop.sdfg)
+                )
+            conditional = specialize_loop_under_condition(
+                loop,
+                condition,
+                rewrite_callback(contract.rewrite),
+                loop.sdfg,
+                assume=bool(
+                    context.assume and contract.assume is not None and contract.assume(loop, loop.sdfg, context)
+                ),
+                pin=contract.pin,
+                premise=assumed[0] if assumed else None,
+                labels=labels,
+            )
+            if conditional is not None and contract.finalize is not None:
+                contract.finalize(conditional, condition, loop.sdfg, context)
+            # Nests sharing one check stay adjacent, and fusable, on both arms.
+            if conditional is not None:
+                fold_into_previous(conditional)
+            versioned += 1
+    return versioned
+
+
 @properties.make_properties
 @explicit_cf_compatible
-class VersionUnderPremises(ppl.Pass):
-    """Version every loop the solver proves parallel under a contract's hypothesis, behind its run-time check.
-
-    One walk over candidate loops; per loop the contracts in order; the first whose hypothesis the loop needs and
-    whose check builds versions through :func:`specialize_loop_under_condition`. Segment checks are hoisted per
-    container (``assumption_host``) and shared by every loop they dominate; O(1) checks need no hoisting and are
-    rebuilt per loop. Corner nests with declared ``COLUMN_INJECTIVE`` facts interchange without a check.
-    """
+class PremisePass(ppl.Pass):
+    """Base of the passes that version loops under one premise kind: its contract row, behind its run-time check."""
 
     CATEGORY: str = "Parallelization"
 
-    #: The contract rows, cheapest check first.
-    contracts: tuple[Contract, ...] = (
-        DISJOINT_SEGMENTS_ROW,
-        COLUMN_INJECTIVE_ROW,
-        LEVEL_SCHEDULE_ROW,
-        SEGMENT_CONFINED_ROW,
-        ZERO_TAIL_ROW,
-        SYMMETRIC_ADJACENCY_ROW,
-        CONSTRAINT_ROW,
-    )
+    #: The contract row the pass versions under.
+    contract: Contract
 
-    guards = properties.Property(
-        dtype=bool, default=True, desc="Version behind checks; False maps declared nests only."
-    )
-    columns = properties.Property(dtype=bool, default=True, desc="Version corner nests on column checks.")
-    disjoint = properties.Property(dtype=bool, default=True, desc="Version nests on disjointness checks.")
-    segments = properties.Property(dtype=bool, default=True, desc="Version segment-confined loops behind entry guards.")
-    tails = properties.Property(dtype=bool, default=True, desc="Cut loops at the first zero of a zero-tail weight.")
-    levels = properties.Property(dtype=bool, default=True, desc="Version row loops on level-schedule checks.")
-    symmetric = properties.Property(dtype=bool, default=True, desc="Gather scatters through symmetric tables.")
-    constraints = properties.Property(
-        dtype=bool, default=True, desc="Version loops parallel only under an algebraic constraint."
-    )
+    def modifies(self) -> ppl.Modifies:
+        return ppl.Modifies.Everything
+
+    def should_reapply(self, modified: ppl.Modifies) -> bool:
+        return False
+
+    def depends_on(self) -> set[type[ppl.Pass] | ppl.Pass]:
+        return set()
+
+    def context(self, pipeline_results: dict[str, Any]) -> ContractContext:
+        """The walk's context: this run's ``ParallelizeLoops`` refusals."""
+        # avoid an import cycle (parallelize_loops reaches versioning through the pipeline)
+        from dace.transformation.passes.parallelization.parallelize_loops import REFUSALS
+
+        return ContractContext(refusals=pipeline_results.get(REFUSALS) if pipeline_results else None)
+
+    def apply_pass(self, sdfg: SDFG, pipeline_results: dict[str, Any]) -> int | None:
+        """:returns: how many loops were versioned or lifted, or ``None`` if none were."""
+        # Declared nests need no check: the row's declared lift runs first.
+        versioned = lift_declared(sdfg, self.contract.declared) if self.contract.declared is not None else 0
+        versioned += version_loops(sdfg, self.contract, self.context(pipeline_results))
+        return versioned or None
+
+
+@properties.make_properties
+class VersionUnderDisjointPremises(PremisePass):
+    """Version nests that read one part of an array and write another on a disjointness check."""
+
+    contract = DISJOINT_SEGMENTS_ROW
+
+
+@properties.make_properties
+class VersionUnderColumnPremises(PremisePass):
+    """Interchange corner nests whose scatter is injective per column, on a column check (declared ones in place)."""
+
+    contract = COLUMN_INJECTIVE_ROW
+
+
+@properties.make_properties
+class VersionUnderSegmentPremises(PremisePass):
+    """Lift segment-confined loops behind the entry guard checking their pointer, index and CSR facts."""
+
+    contract = SEGMENT_CONFINED_ROW
+
+
+@properties.make_properties
+class VersionUnderTailPremises(PremisePass):
+    """Cut loops at the first zero of a zero-tail weight, on the hoisted tail count."""
+
+    contract = ZERO_TAIL_ROW
+
+
+@properties.make_properties
+class VersionUnderLevelPremises(PremisePass):
+    """Lift row loops on a level-schedule check (a declared schedule needs none)."""
+
+    contract = LEVEL_SCHEDULE_ROW
+
+
+@properties.make_properties
+class VersionUnderSymmetricPremises(PremisePass):
+    """Gather scatters through symmetric neighbour tables, on a symmetry check (declared ones in place)."""
+
+    contract = SYMMETRIC_ADJACENCY_ROW
+
+
+@properties.make_properties
+class VersionUnderConstraintPremises(PremisePass):
+    """Version loops that are parallel only under an algebraic constraint (carried distance, stride, pointer)."""
+
+    contract = CONSTRAINT_ROW
+
     assume_constraints = properties.Property(
         dtype=bool,
         default=False,
@@ -3386,30 +3544,28 @@ class VersionUnderPremises(ppl.Pass):
         dtype=bool, default=True, desc="Lift a zero-stride fallback to a parallel reduction."
     )
 
-    def __init__(
-        self,
-        guards: bool = True,
-        columns: bool = True,
-        disjoint: bool = True,
-        segments: bool = True,
-        tails: bool = True,
-        levels: bool = True,
-        symmetric: bool = True,
-        constraints: bool = True,
-        assume_constraints: bool = False,
-        lift_reductions: bool = True,
-    ) -> None:
+    def __init__(self, assume_constraints: bool = False, lift_reductions: bool = True) -> None:
         super().__init__()
-        self.guards = guards
-        self.columns = columns
-        self.disjoint = disjoint
-        self.segments = segments
-        self.tails = tails
-        self.levels = levels
-        self.symmetric = symmetric
-        self.constraints = constraints
         self.assume_constraints = assume_constraints
         self.lift_reductions = lift_reductions
+
+    def context(self, pipeline_results: dict[str, Any]) -> ContractContext:
+        """The walk's context with this pass's ``assume_constraints`` and ``lift_reductions``."""
+        base = super().context(pipeline_results)
+        return ContractContext(
+            refusals=base.refusals, assume=self.assume_constraints, lift_reductions=self.lift_reductions
+        )
+
+
+@properties.make_properties
+class LiftDeclaredNests(ppl.Pass):
+    """Base of the passes that lift the nests a premise kind declares in place, with no check."""
+
+    CATEGORY: str = "Parallelization"
+
+    def declared(self, loop: LoopRegion) -> bool:
+        """Lift ``loop`` in place if its premise is declared; return whether it lifted."""
+        raise NotImplementedError
 
     def modifies(self) -> ppl.Modifies:
         return ppl.Modifies.Everything
@@ -3421,139 +3577,29 @@ class VersionUnderPremises(ppl.Pass):
         return set()
 
     def apply_pass(self, sdfg: SDFG, pipeline_results: dict[str, Any]) -> int | None:
-        """:returns: how many loops were versioned, or ``None`` if none were."""
-        versioned = 0
-        # Declared nests need no check, even when guards are off: corner nests interchange, all-declared
-        # segment-confined loops lift in place; with guards off a declared zero tail cuts in place instead,
-        # and declared symmetric scatters gather in place.
-        if self.columns or self.segments or self.tails or self.symmetric:
-            for sd in sdfg.all_sdfgs_recursive():
-                for region in list(sd.all_control_flow_regions()):
-                    if not (isinstance(region, LoopRegion) and region.loop_variable and not region.pinned_sequential):
-                        continue
-                    loop = region
-                    if not attached(loop, sd):
-                        continue
-                    if self.columns and column_declared(loop):
-                        versioned += 1
-                    elif self.segments and segment_declared(loop):
-                        versioned += 1
-                    elif self.tails and not self.guards and tail_declared(loop):
-                        versioned += 1
-                    elif self.symmetric and symmetric_declared(loop):
-                        versioned += 1
-        if not self.guards:
-            return versioned or None
-        # avoid an import cycle (parallelize_loops reaches versioning through the pipeline)
-        from dace.transformation.passes.parallelization.parallelize_loops import REFUSALS
+        """:returns: how many loops were lifted, or ``None`` if none were."""
+        return lift_declared(sdfg, self.declared) or None
 
-        context = ContractContext(
-            refusals=pipeline_results.get(REFUSALS) if pipeline_results else None,
-            assume=self.assume_constraints,
-            lift_reductions=self.lift_reductions,
-        )
-        # (contract, table, fact) -> the emitted checks, with the host each dominates: one check per container,
-        # shared by every loop it covers. O(1) checks emit nothing and skip this sharing.
-        checks: dict[tuple[str, str], list[tuple[ControlFlowBlock, str]]] = {}
-        for sd in sdfg.all_sdfgs_recursive():
-            for region in list(sd.all_control_flow_regions()):
-                if not (isinstance(region, LoopRegion) and region.loop_variable):
-                    continue
-                loop = region
-                # A loop inside a loop versioned above sits in the copy left behind, no longer in the SDFG
-                if not attached(loop, sd):
-                    continue
-                for contract in self.contracts:
-                    # A pinned fallback reaches only the constraint row (its carried distance re-versions it).
-                    if loop.pinned_sequential and contract is not CONSTRAINT_ROW:
-                        continue
-                    # Each pipeline site keeps its rows only: the corner row runs once, early.
-                    if contract is COLUMN_INJECTIVE_ROW and not self.columns:
-                        continue
-                    if contract is DISJOINT_SEGMENTS_ROW and not self.disjoint:
-                        continue
-                    if contract is SEGMENT_CONFINED_ROW and not self.segments:
-                        continue
-                    if contract is ZERO_TAIL_ROW and not self.tails:
-                        continue
-                    if contract is LEVEL_SCHEDULE_ROW and not self.levels:
-                        continue
-                    if contract is SYMMETRIC_ADJACENCY_ROW and not self.symmetric:
-                        continue
-                    if contract is CONSTRAINT_ROW and not self.constraints:
-                        continue
-                    assumed = (
-                        contract.hypothesis(loop, loop.sdfg, context)
-                        if contract.uses_context
-                        else contract.hypothesis(loop, loop.sdfg)
-                    )
-                    if assumed is None:
-                        continue
-                    if assumed:
-                        tables = {table for table, unused in assumed}
-                        names = {
-                            str(x)
-                            for unused, fact in assumed
-                            for bound in (fact.lo, fact.hi, fact.width)
-                            if bound is not None
-                            for x in bound.free_symbols
-                        }
-                        host = assumption_host(loop, tables, names)
-                        key = (
-                            contract.name,
-                            ";".join(
-                                f"{table}:{fact.kind}:{spelling(fact.lo)}:{spelling(fact.hi)}:{spelling(fact.width)}"
-                                for table, fact in assumed
-                            ),
-                        )
-                        condition = next(
-                            (known for known_host, known in checks.get(key, []) if known_host is host), None
-                        )
-                        if condition is None:
-                            if contract.check is None:
-                                continue
-                            condition = (
-                                contract.check(loop, loop.sdfg, context)
-                                if contract.uses_context
-                                else contract.check(loop, loop.sdfg)
-                            )
-                            if condition is None:
-                                continue
-                            checks.setdefault(key, []).append((host, condition))
-                    else:
-                        if contract.check is None:
-                            continue
-                        condition = (
-                            contract.check(loop, loop.sdfg, context)
-                            if contract.uses_context
-                            else contract.check(loop, loop.sdfg)
-                        )
-                        if condition is None:
-                            continue
-                    labels = None
-                    if contract.labels is not None:
-                        labels = (
-                            contract.labels(loop, loop.sdfg, context)
-                            if contract.uses_context
-                            else contract.labels(loop, loop.sdfg)
-                        )
-                    conditional = specialize_loop_under_condition(
-                        loop,
-                        condition,
-                        rewrite_callback(contract.rewrite),
-                        loop.sdfg,
-                        assume=bool(
-                            context.assume and contract.assume is not None and contract.assume(loop, loop.sdfg, context)
-                        ),
-                        pin=contract.pin,
-                        premise=assumed[0] if assumed else None,
-                        labels=labels,
-                    )
-                    if conditional is not None and contract.finalize is not None:
-                        contract.finalize(conditional, condition, loop.sdfg, context)
-                    # Nests sharing one check stay adjacent, and fusable, on both arms.
-                    if conditional is not None:
-                        fold_into_previous(conditional)
-                    versioned += 1
-                    break
-        return versioned or None
+
+@explicit_cf_compatible
+class LiftDeclaredColumns(LiftDeclaredNests):
+    """Interchange the corner nests declared column-injective, with no check."""
+
+    def declared(self, loop: LoopRegion) -> bool:
+        return column_declared(loop)
+
+
+@explicit_cf_compatible
+class LiftDeclaredTails(LiftDeclaredNests):
+    """Cut the loops with a declared zero tail, with no check."""
+
+    def declared(self, loop: LoopRegion) -> bool:
+        return tail_declared(loop)
+
+
+@explicit_cf_compatible
+class LiftDeclaredSymmetric(LiftDeclaredNests):
+    """Gather the scatters through declared symmetric tables, with no check."""
+
+    def declared(self, loop: LoopRegion) -> bool:
+        return symmetric_declared(loop)

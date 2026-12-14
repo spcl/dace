@@ -1,5 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
-"""The VersionUnderPremises constraint row versions a loop on the condition of the one branch that stores what kept
+"""The VersionUnderConstraintPremises pass versions a loop on the condition of the one branch that stores what kept
 it a loop, when the loop leaves that condition unchanged: ``if (!cond) { parallel, without the branch } else { loop }``.
 
 CloudSC's column loop over ``jl`` stores ``ZVQX(NCLDQI)`` only under ``IF (LAERICESED .AND. JM == NCLDQI)``, a flag no
@@ -11,15 +11,13 @@ import numpy as np
 import dace
 from dace.sdfg.state import ConditionalBlock, LoopRegion
 from dace.transformation.interstate import LoopToMap
-from dace.transformation.passes.parallelization.contracts.versioning import VersionUnderPremises
+from dace.transformation.passes.parallelization.contracts.versioning import VersionUnderConstraintPremises
 
 N = dace.symbol("N")
 
 
 def constraint_pass():
-    return VersionUnderPremises(
-        columns=False, disjoint=False, segments=False, tails=False, levels=False, symmetric=False
-    )
+    return VersionUnderConstraintPremises()
 
 
 @dace.program

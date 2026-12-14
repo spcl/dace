@@ -29,7 +29,7 @@ the archetype) must not silently assume it: the assumption is a CONTRACT and bel
 machinery that already exists for this --
 :func:`~dace.transformation.tracked_assumptions.record_assumption` plus the
 runtime trap emitted by ``AssumeSymbolConstraints``, the same way ``ScatterToGuardedMaps``
-(``assume_no_conflicts``) and ``VersionUnderPremises`` (``assume_constraints``) already
+(``assume_no_conflicts``) and ``VersionUnderConstraintPremises`` (``assume_constraints``) already
 turn an unprovable precondition into a checked one.
 """
 

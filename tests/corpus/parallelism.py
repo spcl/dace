@@ -5,7 +5,7 @@ tsvc, tsvc_2_5, each a fresh SDFG and an output check against the corpus referen
 under comparison (:func:`apply_config`).
 
 A loop that is only the sequential fallback of a runtime guard ``if cond: <Map> else: <seq loop>``
-(``VersionUnderPremises`` / ``ScatterToGuardedMaps``) is not counted as sequential: the kernel was parallelized,
+(``VersionUnder*Premises`` / ``ScatterToGuardedMaps``) is not counted as sequential: the kernel was parallelized,
 under a predicate.
 """
 

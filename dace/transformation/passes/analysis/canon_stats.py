@@ -27,7 +27,16 @@ from dace.sdfg.state import ConditionalBlock, LoopRegion
 GUARDED = frozenset(
     {
         "ScatterToGuardedMaps",
-        "VersionUnderPremises",
+        "VersionUnderDisjointPremises",
+        "VersionUnderColumnPremises",
+        "VersionUnderSegmentPremises",
+        "VersionUnderTailPremises",
+        "VersionUnderLevelPremises",
+        "VersionUnderSymmetricPremises",
+        "VersionUnderConstraintPremises",
+        "LiftDeclaredColumns",
+        "LiftDeclaredTails",
+        "LiftDeclaredSymmetric",
     }
 )
 

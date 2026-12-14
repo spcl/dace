@@ -12,7 +12,14 @@ from dace.sdfg import nodes
 from dace.sdfg.state import ConditionalBlock, ControlFlowRegion, LoopRegion
 from dace.transformation.passes.canonicalize.finalize import finalize_for_target
 from dace.transformation.passes.canonicalize.pipeline import canonicalize
-from dace.transformation.passes.parallelization.contracts.versioning import SEGMENT_HINT, VersionUnderPremises
+from dace.transformation.passes.parallelization.contracts.versioning import (
+    SEGMENT_HINT,
+    VersionUnderConstraintPremises,
+    VersionUnderLevelPremises,
+    VersionUnderSegmentPremises,
+    VersionUnderSymmetricPremises,
+    VersionUnderTailPremises,
+)
 
 C = dace.symbol("C")
 NS = dace.symbol("NS")
@@ -350,7 +357,14 @@ def test_a_worklist_count_never_reset_per_component_keeps_the_loop():
     """Component ``c`` writes ``out[comp_ptr[c] + S_c + j]``, ``S_c`` the starts of the earlier components: a lifted
     map would restart ``n_out`` in every component and write ``out[comp_ptr[c] + j]``."""
     sdfg = worklist_count_carried_across_components()
-    assert VersionUnderPremises(columns=False, disjoint=False).apply_pass(sdfg, {}) is None
+    for versioning in (
+        VersionUnderSegmentPremises(),
+        VersionUnderTailPremises(),
+        VersionUnderLevelPremises(),
+        VersionUnderSymmetricPremises(),
+        VersionUnderConstraintPremises(),
+    ):
+        assert versioning.apply_pass(sdfg, {}) is None
     comp_ptr, row_ptr, col_idx, start_ptr, start_idx = graph()
     ns = row_ptr.size - 1
     out = np.zeros(2 * ns, np.int64)

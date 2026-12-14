@@ -107,7 +107,16 @@ from dace.transformation.passes.minimize_access_strides import MinimizeAccessStr
 from dace.transformation.passes.optional_arrays import OptionalArrayInference
 from dace.transformation.passes.parallelization.contracts.guarded_scatter import ScatterToGuardedMaps
 from dace.transformation.passes.parallelization.contracts.versioning import (
-    VersionUnderPremises,
+    LiftDeclaredColumns,
+    LiftDeclaredSymmetric,
+    LiftDeclaredTails,
+    VersionUnderColumnPremises,
+    VersionUnderConstraintPremises,
+    VersionUnderDisjointPremises,
+    VersionUnderLevelPremises,
+    VersionUnderSegmentPremises,
+    VersionUnderSymmetricPremises,
+    VersionUnderTailPremises,
 )
 from dace.transformation.passes.parallelization.parallelize import Parallelize
 from dace.transformation.passes.parallelization.parallelize_loops import ParallelizeLoops
@@ -516,16 +525,10 @@ def ingest(target: str) -> Stages:
         # Counter still a symbol bumped on an edge; later it becomes dataflow scalar.
         (INGEST, LiftScans(lift_compaction=False, lift_finite=False, lift_scan=False)),
         # Weight trailing zeros make later iterations no-ops: stop the loop there.
-        (
-            INGEST,
-            VersionUnderPremises(
-                guards=Config.get_bool("optimizer", "canonicalization", "guards"),
-                columns=False,
-                disjoint=False,
-                segments=False,
-                levels=False,
-                constraints=False,
-            ),
+        *(
+            [(INGEST, VersionUnderTailPremises()), (INGEST, VersionUnderSymmetricPremises())]
+            if Config.get_bool("optimizer", "canonicalization", "guards")
+            else [(INGEST, LiftDeclaredTails()), (INGEST, LiftDeclaredSymmetric())]
         ),
     ]
     s += [(INGEST, StructuralCleanup()), (INGEST, MarkHermitianInputs())]
@@ -620,20 +623,7 @@ def derive_parallelism(
     # CPU scatters become gathers before judging; GPU keeps scatters (atomics cheaper than indirect loads).
     if target == "cpu":
         scatter_guards = Config.get_bool("optimizer", "canonicalization", "guards")
-        s += [
-            (
-                label,
-                VersionUnderPremises(
-                    guards=scatter_guards,
-                    columns=False,
-                    disjoint=False,
-                    segments=False,
-                    tails=False,
-                    levels=False,
-                    constraints=False,
-                ),
-            )
-        ]
+        s += [(label, VersionUnderSymmetricPremises() if scatter_guards else LiftDeclaredSymmetric())]
     # SSA leaves one definition per name, which is when propagation can substitute it (``j = j_0 + 1`` into ``b[j]``);
     # the lifts above (a compaction's ``j = total``) write fresh definitions the ingest SSA never saw.
     s += [(label, SymbolSSA())]
@@ -693,47 +683,16 @@ def derive_parallelism(
     # Config ``guards`` off drops versioning behind an entry guard.
     guards = Config.get_bool("optimizer", "canonicalization", "guards")
     # Per-column injective scatter: short corner loop outside, element loops map without atomics.
-    s += [
-        (
-            label,
-            VersionUnderPremises(
-                guards=guards,
-                disjoint=False,
-                segments=False,
-                tails=False,
-                levels=False,
-                symmetric=False,
-                constraints=False,
-            ),
-        )
-    ]
+    s += [(label, VersionUnderColumnPremises() if guards else LiftDeclaredColumns())]
     if guards:
         s += [
             (
                 label,
-                VersionUnderPremises(
-                    guards=guards,
-                    constraints=True,
-                    assume_constraints=assume_parallel_guards,
-                    lift_reductions=lift,
-                    columns=False,
-                    disjoint=False,
-                    segments=False,
-                    tails=False,
-                    levels=False,
-                    symmetric=False,
-                ),
+                VersionUnderConstraintPremises(assume_constraints=assume_parallel_guards, lift_reductions=lift),
             )
         ]
         # Segment updates versioned on a disjointness check.
-        s += [
-            (
-                label,
-                VersionUnderPremises(
-                    columns=False, segments=False, tails=False, levels=False, symmetric=False, constraints=False
-                ),
-            )
-        ]
+        s += [(label, VersionUnderDisjointPremises())]
     # CPU: scatter updates versioned on distinct slots before reductions; GPU: reductions first, guard the rest.
     guarded_scatters: Stages = []
     if scatter_to_guarded_maps and guards:
@@ -781,57 +740,10 @@ def derive_parallelism(
     # Segment loops lift behind the guard checking their confinement facts.
     if guards:
         # Read/write-disjoint nests version on an O(1) disjointness check.
-        s += [
-            (
-                label,
-                VersionUnderPremises(
-                    columns=False, segments=False, tails=False, levels=False, symmetric=False, constraints=False
-                ),
-            )
-        ]
-        s += [
-            (
-                label,
-                _ThenIfChanged(
-                    [
-                        (
-                            VersionUnderPremises(
-                                columns=False,
-                                disjoint=False,
-                                tails=False,
-                                levels=False,
-                                symmetric=False,
-                                constraints=False,
-                            ),
-                            True,
-                        )
-                    ],
-                    symbol_phase(),
-                ),
-            )
-        ]
+        s += [(label, VersionUnderDisjointPremises())]
+        s += [(label, _ThenIfChanged([(VersionUnderSegmentPremises(), True)], symbol_phase()))]
     # Level-scheduled rows lift on a declared schedule, else behind an entry check.
-    s += [
-        (
-            label,
-            _ThenIfChanged(
-                [
-                    (
-                        VersionUnderPremises(
-                            columns=False,
-                            segments=False,
-                            disjoint=False,
-                            tails=False,
-                            symmetric=False,
-                            constraints=False,
-                        ),
-                        True,
-                    )
-                ],
-                symbol_phase(),
-            ),
-        )
-    ]
+    s += [(label, _ThenIfChanged([(VersionUnderLevelPremises(), True)], symbol_phase()))]
     # Wavefront: map what now maps, then skew the nests left sequential on a carried dependence.
     s += [(label, RevertNonReductionWCR()), *_inline_single_state(label)]
     s += [(label, EliminateTrivialTasklets())]
@@ -1159,7 +1071,7 @@ class CanonicalizationPipeline(ppl.Pass):
     assume_parallel_guards = properties.Property(
         dtype=bool,
         default=False,
-        desc="Assume every parallel-guard condition holds: VersionUnderPremises + "
+        desc="Assume every parallel-guard condition holds: VersionUnderConstraintPremises + "
         "ScatterToGuardedMaps emit only the parallel Map (no if-else fallback, no sort/trap). "
         "Unsound if a condition is violated at runtime; default keeps the sound guards.",
     )

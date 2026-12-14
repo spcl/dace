@@ -16,7 +16,7 @@ from dace.libraries.standard.nodes.scan import Scan
 from dace.sdfg import nodes
 from dace.sdfg.state import ConditionalBlock, LoopRegion
 from dace.transformation.passes.canonicalize.pipeline import canonicalize
-from dace.transformation.passes.parallelization.contracts.versioning import VersionUnderPremises
+from dace.transformation.passes.parallelization.contracts.versioning import VersionUnderConstraintPremises
 
 N = dace.symbol("N", dtype=dace.int64)
 M = dace.symbol("M", dtype=dace.int64)
@@ -26,9 +26,7 @@ LDA = dace.symbol("LDA", dtype=dace.int64)
 
 
 def constraint_pass():
-    return VersionUnderPremises(
-        columns=False, disjoint=False, segments=False, tails=False, levels=False, symmetric=False
-    )
+    return VersionUnderConstraintPremises()
 
 
 @dace.program

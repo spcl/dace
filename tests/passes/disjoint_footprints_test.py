@@ -1,5 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
-"""``VersionUnderPremises`` (disjoint-segments row): a nest that reads one part of an array and writes another (mg's prolongation of a
+"""``VersionUnderDisjointPremises``: a nest that reads one part of an array and writes another (mg's prolongation of a
 packed multigrid hierarchy, coarse level ``up + 1`` into fine level ``up``) is versioned on one ``O(1)`` check that
 the swept read and write hulls are apart; the parallel arm lifts the whole nest. Overlapping parts take the original
 nest."""
@@ -12,7 +12,7 @@ import dace
 from dace.sdfg.state import ConditionalBlock, ControlFlowRegion, LoopRegion
 from dace.transformation.interstate import loop_to_map
 from dace.transformation.passes.canonicalize.pipeline import canonicalize
-from dace.transformation.passes.parallelization.contracts.versioning import VersionUnderPremises
+from dace.transformation.passes.parallelization.contracts.versioning import VersionUnderDisjointPremises
 
 T = dace.symbol("T")
 L = dace.symbol("L")
@@ -189,7 +189,7 @@ def fixed_read(a: dace.float64[T], b: dace.float64[T]):
 # on a check only an empty loop passes (``T - 1 < 0``)
 def test_a_check_only_an_empty_loop_passes_versions_nothing():
     sdfg = dace.program(fixed_read).to_sdfg(simplify=True)
-    assert VersionUnderPremises().apply_pass(sdfg, {}) is None
+    assert VersionUnderDisjointPremises().apply_pass(sdfg, {}) is None
 
 
 if __name__ == "__main__":

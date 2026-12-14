@@ -61,7 +61,7 @@ def write_subset_is_injective(write_subset: subsets.Range, params: list[str], no
 def guarded_nonzero_symbols(block) -> frozenset:
     """The names an enclosing ``if`` branch of ``block`` asserts nonzero (``s != 0`` conjuncts of its condition).
 
-    ``VersionUnderPremises`` lifts a symbolic-stride loop to a map only under ``inc != 0``; inside that
+    ``VersionUnderConstraintPremises`` lifts a symbolic-stride loop to a map only under ``inc != 0``; inside that
     branch the stride is nonzero, which the injectivity proof otherwise cannot know. A name the branch
     reassigns on an interstate edge does not keep the guard's value and is left out.
 

@@ -9,7 +9,7 @@ sequential loop }`` (see
 a runtime value that satisfies the constraint takes the parallel path; one that
 violates it still computes correctly on the sequential fallback -- ``if cond:
 par else: seq``, never a silent miscompile and never an abort. The constraint
-row of :class:`~dace.transformation.passes.parallelization.contracts.versioning.VersionUnderPremises`
+row of :class:`~dace.transformation.passes.parallelization.contracts.versioning.VersionUnderConstraintPremises`
 reads the matchers in this module; this module owns no pass of its own.
 
 This is the same conditional-parallelization shape as

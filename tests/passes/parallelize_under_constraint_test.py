@@ -1,5 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
-"""The VersionUnderPremises constraint row: specialize a symbolic-stride loop into
+"""The VersionUnderConstraintPremises pass: specialize a symbolic-stride loop into
 ``if cond: parallel-Map else: sequential-loop``.
 
 A symbolic-stride write is data-parallel iff its stride coefficient is nonzero. The
@@ -30,7 +30,7 @@ from dace.transformation.passes.parallelization.contracts.under_constraint impor
     nondecreasing_check,
     symbolic_stride_condition,
 )
-from dace.transformation.passes.parallelization.contracts.versioning import VersionUnderPremises
+from dace.transformation.passes.parallelization.contracts.versioning import VersionUnderConstraintPremises
 
 N = dace.symbol("N")
 S = dace.symbol("S")
@@ -52,9 +52,7 @@ def symbolic_stride_store(src: dace.float64[N], dst: dace.float64[S * N], scale:
 
 
 def constraint_pass():
-    return VersionUnderPremises(
-        columns=False, disjoint=False, segments=False, tails=False, levels=False, symmetric=False
-    )
+    return VersionUnderConstraintPremises()
 
 
 def has_map(region):
