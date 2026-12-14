@@ -446,3 +446,38 @@ def test_a_recording_made_under_another_cpath_is_not_replayed(tmp_path, private_
         marked.setenv("CPATH", str(marker), prepend=os.pathsep)
         assert ran_cmake(build_and_check(tmp_path, "recordmarked"))
     assert ran_cmake(build_and_check(tmp_path, "recordplain")), "a recording made under another CPATH was replayed"
+
+
+@pytest.mark.skipif(os.name != "posix", reason="precompiled headers are only wired up for GCC/Clang")
+def test_a_failed_precompiled_header_compile_leaves_no_partial_header(tmp_path, monkeypatch):
+    # Reproducer (never remove): the staging file of a failed compile stayed in the cache, whose default root is
+    # RAM, at ~110 MB a header.
+    monkeypatch.setattr(compiler, "build_cache_root", lambda: str(tmp_path / "cache"))
+
+    def failing_compile(command, **kwargs):
+        with open(command[command.index("-o") + 1], "w") as partial:
+            partial.write("half a header")
+        raise subprocess.CalledProcessError(1, command)
+
+    monkeypatch.setattr(compiler.subprocess, "run", failing_compile)
+
+    assert compiler.prepare_precompiled_header({"cpu"}) is None
+    assert [name for folder, subfolders, names in os.walk(tmp_path / "cache") for name in names] == []
+
+
+@pytest.mark.skipif(os.name != "posix", reason="process groups are POSIX")
+def test_an_interrupted_build_command_takes_its_children_with_it(tmp_path, monkeypatch):
+    # Reproducer (never remove): an interrupt while CMake streamed its output left CMake and the compilers it had
+    # started running.
+    pid_file = tmp_path / "child.pid"
+
+    def interrupted(*args, **kwargs):
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(compiler.Config, "get_bool", interrupted)  # read once per output line
+    with pytest.raises(KeyboardInterrupt):
+        compiler._run_liveoutput(f"sleep 30 & echo $! > {pid_file}; echo started; wait", shell=True)
+
+    child = int(pid_file.read_text())
+    stat = pathlib.Path(f"/proc/{child}/stat")
+    assert not stat.exists() or stat.read_text().split()[2] == "Z", f"the child {child} outlived the interrupt"
