@@ -133,6 +133,10 @@ class TileScatter(TileOp):
         "store.",
     )
 
+    def symbolic_expressions(self) -> list[str]:
+        own = [self.src_expr] if self.src_kind == SYMBOL else []
+        return [*super().symbolic_expressions(), *own]
+
     def __init__(
         self,
         name: str,
@@ -278,7 +282,7 @@ class TileScatter(TileOp):
                     f"{tuple(self.gather_dims)}); a collapse-out / broadcast write races without WCR. Provide "
                     f"``wcr`` or wire the dim as a scatter (gather_dims + _idx)."
                 )
-        # Full-tile write contract (per user direction 2026-06-09): the destination memlet's
+        # Full-tile write contract: the destination memlet's
         # per-dim subset extents must match ``widths`` exactly under the ``dst_dims`` permutation.
         # Anything else -- partial-tile writes, single-element writes, scalar writes to global --
         # raises NotImplementedError so the orchestrator surfaces the gap loudly. Reductions

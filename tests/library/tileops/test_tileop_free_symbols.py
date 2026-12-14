@@ -17,7 +17,10 @@ import numpy as np
 import dace
 from dace.libraries.tileops.nodes.tile_binop import TileBinop
 from dace.libraries.tileops.nodes.tile_fma import TileFMA
+from dace.libraries.tileops.nodes.tile_gather import TileGather
 from dace.libraries.tileops.nodes.tile_ite import TileITE
+from dace.libraries.tileops.nodes.tile_mask_gen import TileMaskGen
+from dace.libraries.tileops.nodes.tile_scatter import TileScatter
 from dace.libraries.tileops.nodes.tile_unop import TileUnop
 from dace.memlet import Memlet
 from dace.transformation.passes.canonicalize.pipeline import canonicalize
@@ -53,12 +56,17 @@ def test_lane_bounds_symbols_are_free_symbols():
     assert "remaining" in node.free_symbols and "W" in node.free_symbols
 
 
-def test_symbol_kind_gates_free_symbol_inclusion():
-    # Only Symbol-kind operands embed their expression; Tile-kind nodes never claim it.
-    sym = TileBinop("s", widths=(8,), op="/", kind_a="Tile", kind_b="Symbol", expr_b="N")
-    assert "N" in sym.free_symbols
-    plain = TileBinop("p", widths=(8,), op="/", kind_a="Tile", kind_b="Tile")
-    assert plain.free_symbols == set()
+# Reproducer (never remove): Symbol-kind TileGather/TileScatter and TileMaskGen bounds emitted symbols that
+# free_symbols missed, so nested-SDFG symbol mappings could drop them (v1.2.0 RC handoff P0-2)
+def test_gather_scatter_mask_gen_expressions_are_free_symbols():
+    gather = TileGather("g", widths=(8,), src_kind="Symbol", src_expr="alpha * 2")
+    assert "alpha" in gather.free_symbols
+    scatter = TileScatter("s", widths=(8,), src_kind="Symbol", src_expr="beta + 1")
+    assert "beta" in scatter.free_symbols
+    tile_gather = TileGather("t", widths=(8,))
+    assert tile_gather.free_symbols == set()
+    mask = TileMaskGen("m", widths=(8,), iter_vars=("i0",), global_ubs=("LEN - 1",))
+    assert {"i0", "LEN"} <= mask.free_symbols
 
 
 @dace.program
@@ -146,7 +154,7 @@ if __name__ == "__main__":
     test_binop_symbol_operands_are_free_symbols()
     test_fma_unop_ite_symbol_operands_are_free_symbols()
     test_lane_bounds_symbols_are_free_symbols()
-    test_symbol_kind_gates_free_symbol_inclusion()
+    test_gather_scatter_mask_gen_expressions_are_free_symbols()
     test_tiled_symbol_divide_leaves_no_unused_mapping()
     test_truly_unused_mapping_still_warns()
     test_missing_required_mapping_still_rejects()

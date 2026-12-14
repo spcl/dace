@@ -124,6 +124,10 @@ class TileUnop(TileOp):
         desc="The expression of the operand when it is a 'Symbol'.",
     )
 
+    def symbolic_expressions(self) -> list[str]:
+        operands = ((self.kind_a, self.expr_a),)
+        return [*super().symbolic_expressions(), *(expr for kind, expr in operands if kind == SYMBOL)]
+
     def __init__(
         self,
         name: str,

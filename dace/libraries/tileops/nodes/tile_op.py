@@ -1,16 +1,22 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
 """The base of the tile library nodes."""
 
+import functools
 import math
 from typing import ClassVar
 
 import dace
 from dace import properties, symbolic
 from dace.libraries.tileops.dispatch import ISA, TileGroup
-from dace.libraries.tileops.kinds import SYMBOL
 from dace.libraries.tileops.lanes import SEQUENTIAL, TileLowering
 from dace.sdfg import nodes
 from dace.sdfg.scope import is_devicelevel_gpu
+
+
+@functools.cache
+def expression_symbols(expression: str) -> frozenset[str]:
+    """The names of the free symbols of the symbolic ``expression``."""
+    return frozenset(str(s) for s in symbolic.pystr_to_symbolic(expression).free_symbols)
 
 
 @properties.make_properties
@@ -69,25 +75,16 @@ class TileOp(nodes.LibraryNode):
         """Whether the ISA backends have a lowering for this configuration of the node."""
         return True
 
+    def symbolic_expressions(self) -> list[str]:
+        """The symbolic expressions the lowerings emit as code, which the generic property walker cannot see: the
+        lane bounds here, operands of kind Symbol and other expression strings in the subclasses."""
+        return list(self.lane_bounds)
+
     @property
     def free_symbols(self) -> set[str]:
-        # Symbol-kind operand expressions are plain strings, invisible to the generic
-        # SymbolicProperty walker; count them (plus lane bounds) so used-symbol
-        # analyses (validation, pruning) see the names codegen will emit.
         symbols = super().free_symbols
-        for suffix in ("a", "b", "c", "t", "e", "mask"):
-            expr = getattr(self, f"expr_{suffix}", None)
-            if not expr or getattr(self, f"kind_{suffix}", None) != SYMBOL:
-                continue
-            try:
-                symbols |= {str(s) for s in symbolic.pystr_to_symbolic(str(expr)).free_symbols}
-            except Exception:
-                continue
-        for bound in self.lane_bounds or ():
-            try:
-                symbols |= {str(s) for s in symbolic.pystr_to_symbolic(str(bound)).free_symbols}
-            except Exception:
-                continue
+        for expression in self.symbolic_expressions():
+            symbols |= expression_symbols(expression)
         return symbols
 
     def pure_tasklet(

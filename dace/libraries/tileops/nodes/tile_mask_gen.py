@@ -74,7 +74,7 @@ def cpp_expression(expression: str) -> str:
     The text is fixed when the node expands, which may be long before any code generator runs (``VectorizeMultiDim``
     with ``expand_tile_nodes``), so it must compile in every dialect. ``Min``/``Max`` are runtime functions that a
     standalone (CPF) unit does not declare: a tiled bound such as ``Min(N - 1, tile_i + 31) + 1`` is written as
-    nested conditionals instead (spcl/dace#2832)."""
+    nested conditionals instead."""
     return dialect_neutral_cpp(symbolic.pystr_to_symbolic(expression))
 
 
@@ -102,8 +102,7 @@ class TileMaskGen(TileOp):
     """The ``bool[widths]`` mask ``_o`` of the lanes that are in range.
 
     Lane ``(l_0, ..., l_{K-1})`` is active iff ``iter_vars[k] + l_k < global_ubs[k]`` for every dim ``k``, where the
-    iteration variables and the exclusive upper bounds are expressions of the symbols in scope. A ``guard_predicate``
-    is one more conjunct.
+    iteration variables and the exclusive upper bounds are expressions of the symbols in scope.
     """
 
     lanes_independent = True
@@ -128,14 +127,6 @@ class TileMaskGen(TileOp):
         default=[],
         desc="Per-dim exclusive upper bound, an expression of the symbols in scope.",
     )
-    guard_predicate = properties.Property(
-        dtype=str,
-        allow_none=True,
-        default=None,
-        desc="A per-lane predicate AND-ed into the mask, a C++ expression over the lane indices ``__l0, __l1, ...`` "
-        "and the symbols in scope, such as ``((i) + __l0) < (mid)``. It carries a branch guard the if-conversion "
-        "could not lower, so the guarded region runs under the mask instead of as control flow.",
-    )
 
     def __init__(
         self,
@@ -143,7 +134,6 @@ class TileMaskGen(TileOp):
         widths: tuple[int, ...],
         iter_vars: tuple[str, ...],
         global_ubs: tuple[str, ...],
-        guard_predicate: str | None = None,
         location: str | None = None,
     ):
         if not 1 <= len(widths) <= 3:
@@ -157,7 +147,6 @@ class TileMaskGen(TileOp):
         self.widths = list(widths)
         self.iter_vars = list(iter_vars)
         self.global_ubs = list(global_ubs)
-        self.guard_predicate = guard_predicate
 
     def validate(self, sdfg: dace.SDFG, state: dace.SDFGState) -> None:
         out_edges = {edge.src_conn: edge for edge in state.out_edges(self) if edge.src_conn is not None}
@@ -167,9 +156,8 @@ class TileMaskGen(TileOp):
             self.label, "_o", sdfg.arrays[required(out_edges["_o"].data.data)], tuple(self.widths)
         )
 
-    def can_lower_to_isa(self, state: dace.SDFGState, sdfg: dace.SDFG) -> bool:
-        # The headers build the mask from the bounds alone and would drop the guard, running every lane.
-        return not self.guard_predicate
+    def symbolic_expressions(self) -> list[str]:
+        return [*super().symbolic_expressions(), *self.iter_vars, *self.global_ubs]
 
     def pure_tasklet(
         self, state: dace.SDFGState, sdfg: dace.SDFG, lowering: TileLowering = SEQUENTIAL
@@ -178,8 +166,6 @@ class TileMaskGen(TileOp):
             f"((({cpp_expression(iter_var)}) + __l{dim}) < ({cpp_expression(bound)}))"
             for dim, (iter_var, bound) in enumerate(zip(self.iter_vars, self.global_ubs, strict=True))
         ]
-        if self.guard_predicate:
-            terms.append(f"({self.guard_predicate})")
         condition = " && ".join(terms) if terms else "true"
         return nodes.Tasklet(
             label=f"{self.label}_pure",

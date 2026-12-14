@@ -95,7 +95,7 @@ def phase_aware_lane_exprs(
 
     which reduces to the box ``__l<d> / D`` exactly when ``iter % D == 0``. The
     dividend ``c*iter + c0`` and divisor ``D`` are read from the source memlet's
-    begin (an ``int_floor`` node); the iter-var symbol is resolved against the
+    begin (a ``py_floor`` node); the iter-var symbol is resolved against the
     enclosing map scope so the rendered expression always uses the CURRENT
     (post-rename) name. Dims that don't need it get ``""`` (standard box /
     linear addressing). Integer ``/`` is floor for the non-negative index
@@ -108,7 +108,7 @@ def phase_aware_lane_exprs(
     :param replicate: Per-tile-dim replicate factors (may be int or symbolic).
     :returns: A length-K list of per-lane offset C++ expressions; ``""`` where
         the standard box addressing applies.
-    :raises NotImplementedError: On a non-``int_floor`` begin (e.g. ``int_ceil``)
+    :raises NotImplementedError: On a non-``py_floor`` begin (e.g. ``int_ceil``)
         or a dividend that does not contain exactly one enclosing map iter-var.
     """
     widths = list(node.widths)
@@ -128,9 +128,9 @@ def phase_aware_lane_exprs(
             # symbolic divisor -> can't prove W % D == 0 -> phase-aware
         begin = as_range(src_edge.data.subset).ranges[dims[d]][0]
         fname = type(begin).__name__
-        if fname not in ("int_floor", "__int_floor"):
+        if fname != "py_floor":
             raise NotImplementedError(
-                f"{node.label}: non-dividing REPLICATE dim {d} expected an int_floor "
+                f"{node.label}: non-dividing REPLICATE dim {d} expected a py_floor "
                 f"begin in the source memlet, got {begin!r} ({fname}); int_ceil / "
                 f"non-floor replicate-with-remainder is not yet supported."
             )
@@ -258,14 +258,13 @@ class TileGather(TileOp):
     )
     replicate_factor_per_dim = properties.ListProperty(
         # ``pystr_to_symbolic`` accepts both int and symbolic (e.g. ``DV``
-        # in ``c[i // DV]``) values, mirroring the symbolic-stride fix in
-        # commit 3e1dc18c0. The pure expansion uses string interpolation on
+        # in ``c[i // DV]``) values, so a symbolic stride works. The pure expansion uses string interpolation on
         # each element, so a symbolic value inlines correctly as a C++ var.
         element_type=dace.symbolic.pystr_to_symbolic,
         default=[],
         desc="Per-tile-dim replicate factor (lanes-per-distinct-value within "
         "the dim). ``1`` (or empty) = no replication, the contiguous endpoint "
-        "of the spectrum. ``k > 1`` = ``int_floor`` / ``int_ceil`` regime: load "
+        "of the spectrum. ``k > 1`` = ``py_floor`` / ``int_ceil`` regime: load "
         "``W_d / k`` elements on this dim and group-broadcast each ``k`` times "
         "across consecutive lanes. The codegen template covers all three "
         "regimes (factor=1 contiguous, 1<k<W grouped, k=W full broadcast) "
@@ -283,6 +282,10 @@ class TileGather(TileOp):
         "ICON-shape example: ``B[idx[i, k], j, idb[i, k]]`` vec(i, j) -> ``widths=(W_i, W_j)``, "
         "``gather_dims=(0, 2)``, ``_idx_0`` shape ``(W_i,)``, ``_idx_2`` shape ``(W_i,)``.",
     )
+
+    def symbolic_expressions(self) -> list[str]:
+        own = [self.src_expr] if self.src_kind == SYMBOL else []
+        return [*super().symbolic_expressions(), *own]
 
     def __init__(
         self,

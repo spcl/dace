@@ -17,7 +17,7 @@ from dace.libraries.tileops.environments import (
 )
 from dace.libraries.tileops.expansions import ExpandTileIsa, ExpandTilePure
 from dace.libraries.tileops.isa import IsaCall, call_text, template_flag
-from dace.libraries.tileops.kinds import TILE
+from dace.libraries.tileops.kinds import SYMBOL, TILE
 from dace.libraries.tileops.lanes import SEQUENTIAL, TileLowering
 from dace.libraries.tileops.nodes.tile_op import TileOp
 from dace.libraries.tileops.operands import (
@@ -151,6 +151,10 @@ class TileFMA(TileOp):
         default=None,
         desc="The expression of the addend when it is a 'Symbol'.",
     )
+
+    def symbolic_expressions(self) -> list[str]:
+        operands = ((self.kind_a, self.expr_a), (self.kind_b, self.expr_b), (self.kind_c, self.expr_c))
+        return [*super().symbolic_expressions(), *(expr for kind, expr in operands if kind == SYMBOL)]
 
     def __init__(
         self,
