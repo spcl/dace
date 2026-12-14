@@ -170,6 +170,7 @@ def forward_flow_groups(
     rw = {b: rw_subsets(b, lv, expanded, symbols) for b in order}
     charge_body_edges(loop, rw)
     uf = assignment_coupled(loop, order, assigns)
+    conflicts = exact_dependence.LoopConflicts(loop)
     flows: list[tuple[ControlFlowBlock, ControlFlowBlock]] = []
 
     for i, bi in enumerate(order):
@@ -183,7 +184,7 @@ def forward_flow_groups(
                 if x in writes_j:
                     # A store in the later block conflicts with the earlier one: split only when no conflict has the
                     # later block's instance in an earlier iteration, which ISL decides exactly
-                    if exact_dependence.runs_whole_before(loop, bi, bj, x):
+                    if conflicts.runs_whole_before(bi, bj, x):
                         flows.append((bi, bj))
                         continue
                     merge = True  # backward WAR / WAW / flow-back
