@@ -24,6 +24,7 @@ speedup.
 
 import numpy as np
 import pytest
+import sympy as sp
 
 import dace
 from dace.sdfg import nodes
@@ -31,6 +32,13 @@ from dace.sdfg import utils as sdutil
 from dace.sdfg.state import LoopRegion, SDFGState
 from dace.transformation.interstate import LoopToMap
 from dace.transformation.interstate.trivial_loop_elimination import TrivialLoopElimination
+from dace.transformation.passes.canonicalize.dependences import (
+    Dependence,
+    DepKind,
+    Statement,
+    components,
+    splits_cleanly,
+)
 from dace.transformation.passes.canonicalize.induction_variable_substitution import ClosedFormSubstitution
 from dace.transformation.passes.canonicalize.loop_distribution import (
     DistributeLoops,
@@ -688,6 +696,130 @@ def test_distribution_keeps_the_cfg_list_of_a_fresh_reset(name, monkeypatch):
     assert top_level_nests(sdfg) == 2
     assert_tree_matches_a_reset(sdfg)
     sdfg.validate()
+
+
+# The partition rule on hand-built dependence lists: forward dependences order, backward flow orders its
+# destination first, unknown ones couple, output dependences only order, cycles merge, ties break by least index.
+
+
+def statements(count: int) -> list[Statement]:
+    """Bare schedulable units: the partition only reads indices, never the nodes."""
+    return [Statement(node=nodes.Tasklet(f"t{index}"), reads=(), writes=()) for index in range(count)]
+
+
+def flow(src: int, dst: int, distance: tuple[sp.Basic, ...] | None) -> Dependence:
+    """A flow dependence with a hand-picked distance."""
+    return Dependence(src, dst, DepKind.FLOW, distance)
+
+
+def anti(src: int, dst: int, distance: tuple[sp.Basic, ...] | None) -> Dependence:
+    """An anti dependence with a hand-picked distance."""
+    return Dependence(src, dst, DepKind.ANTI, distance)
+
+
+def test_clean_split_needs_a_known_forward_distance():
+    """The split rule, one case per row: unknown and backward couple, the rest order. Anti
+    distances arrive ``(src - dst)``-signed (against the ``dependences`` docstring), so a backward
+    anti dependence reports positive and a read-ahead one negative."""
+    assert not splits_cleanly(DepKind.FLOW, None)
+    assert splits_cleanly(DepKind.FLOW, (sp.Integer(0),))
+    assert splits_cleanly(DepKind.FLOW, (sp.Integer(2),))
+    assert not splits_cleanly(DepKind.FLOW, (sp.Integer(-1),))
+    assert not splits_cleanly(DepKind.FLOW, (N - 1,))
+    assert not splits_cleanly(DepKind.ANTI, None)
+    assert splits_cleanly(DepKind.ANTI, (sp.Integer(0),))
+    assert splits_cleanly(DepKind.ANTI, (sp.Integer(-2),))
+    assert not splits_cleanly(DepKind.ANTI, (sp.Integer(1),))
+
+
+def test_no_dependences_gives_singletons_in_order():
+    """Independent statements each get their own loop, in program order."""
+    assert components(statements(3), []) == [[0], [1], [2]]
+
+
+def test_zero_flow_orders():
+    """A same-iteration hand-off runs the producer loop before the consumer loop."""
+    assert components(statements(2), [flow(0, 1, (sp.Integer(0),))]) == [[0], [1]]
+
+
+def test_forward_carried_flow_orders():
+    """A consumer reading an earlier iteration's write still runs after the producer loop."""
+    assert components(statements(2), [flow(0, 1, (sp.Integer(1),))]) == [[0], [1]]
+
+
+def test_unknown_flow_couples():
+    """An unpinned footprint may read a later iteration's write, so the pair stays fused."""
+    assert components(statements(2), [flow(0, 1, None)]) == [[0, 1]]
+
+
+def test_backward_flow_orders_destination_first():
+    """A consumer reading a LATER iteration's write runs BEFORE its producer: in the fused loop
+    it reads the pre-loop value, so the consumer-first order reproduces it (read-ahead)."""
+    assert components(statements(2), [flow(0, 1, (sp.Integer(-1),))]) == [[1], [0]]
+
+
+def test_zero_anti_orders():
+    """A same-iteration read-then-write keeps its order across two loops."""
+    assert components(statements(2), [anti(0, 1, (sp.Integer(0),))]) == [[0], [1]]
+
+
+def test_backward_anti_couples():
+    """A reader of a write from an earlier iteration stays fused with its writer. The dependence
+    reports ``(src - dst)``, so the backward carry arrives positive."""
+    assert components(statements(2), [anti(0, 1, (sp.Integer(1),))]) == [[0, 1]]
+
+
+def test_forward_anti_orders():
+    """A read-ahead anti dependence reports negative and keeps its order across two loops."""
+    assert components(statements(2), [anti(0, 1, (sp.Integer(-1),))]) == [[0], [1]]
+
+
+def test_unknown_anti_couples():
+    """An unpinned read-then-write may read across iterations, so the pair stays fused."""
+    assert components(statements(2), [anti(0, 1, None)]) == [[0, 1]]
+
+
+def test_output_only_orders():
+    """Two writes to one container only order: the later write wins either way."""
+    assert components(statements(2), [Dependence(0, 1, DepKind.OUTPUT, None)]) == [[0], [1]]
+
+
+def test_self_dependences_do_not_couple():
+    """A statement's dependence on itself never fuses it with another statement."""
+    assert components(statements(2), [flow(0, 0, None), flow(1, 1, None)]) == [[0], [1]]
+
+
+def test_cycle_merges():
+    """Mutually dependent statements are one component, whichever way each edge points."""
+    assert components(statements(2), [flow(0, 1, (sp.Integer(0),)), flow(1, 0, (sp.Integer(0),))]) == [[0, 1]]
+
+
+def test_straddle_keeps_the_tie_after_the_component():
+    """The coupled pair straddling an independent statement emits first: the tie breaks by least
+    member index, so the independent middle statement never interleaves the component."""
+    assert components(statements(3), [anti(0, 2, (sp.Integer(1),))]) == [[0, 2], [1]]
+
+
+# Corpus nests, copied from tests/passes/canonicalize/dependences_test.py.
+
+
+@dace.program
+def forward_carried(x: dace.float64[N, N], y: dace.float64[N, N], b: dace.float64[N, N]):
+    for i in range(1, N):
+        for j in range(N):
+            x[j, i] = b[j, i] + 1.0
+        for j in range(N):
+            y[j, i] = x[j, i - 1] * 2.0
+
+
+def test_distributes_forward_carried():
+    """The forward-carried hand-off splits: the consumer reads finished values either way."""
+    sdfg = forward_carried.to_sdfg(simplify=True)
+    assert DistributeLoops().apply_pass(sdfg, {}) is not None
+    sdfg.validate()
+    assert top_level_nests(sdfg) == 2
+    assert emitted_write_order(sdfg) == [["x"], ["y"]]
+    assert run_matches_untransformed(forward_carried, sdfg)
 
 
 if __name__ == "__main__":

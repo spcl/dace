@@ -1,12 +1,10 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
 """Tests for the shared dependence analysis (canonicalize.dependences).
 
-Each member family contributes the programs its passes were written for (copied from the
-member test files, which keep passing unchanged): loop_distribution (nest granularity),
-split_statements_ordered (statement order), fuse_loops (same-range siblings),
-fuse_maps_at_shared_axes (shared axes) and mapreduce (map then reduce). Every test builds
-the SDFG with the same ``to_sdfg(simplify=True)`` prefix the member tests use, calls
-``dependences`` and asserts the dependence the member acts on. Hand-built SDFGs cover what
+Programs whose dependence facts no pass-level test pins (the descending sweep, the doall pair, a flow
+between loops over different ranges, shared map axes, map then reduce) are asserted here at the
+dependence level. A program whose dependence only matters through one pass decision is tested by that
+pass's test file (loop_distribution, split_statements_ordered, fuse_loops). Hand-built SDFGs cover what
 no member program shows alone: the WCR read, the ordering edge and the symbol chain.
 """
 
@@ -67,11 +65,6 @@ def nonzero(deps: list[Dependence]) -> list[Dependence]:
     return [dep for dep in deps if dep.distance is not None and any(part != 0 for part in dep.distance)]
 
 
-def zero(deps: list[Dependence]) -> list[Dependence]:
-    """Dependences with a known all-zero distance: the same-iteration hand-offs."""
-    return [dep for dep in deps if dep.distance is not None and all(part == 0 for part in dep.distance)]
-
-
 def only_compute_state(loop: LoopRegion) -> SDFGState:
     """The loop body's single non-empty state (all fixtures here have exactly one)."""
     states = [block for block in loop.states() if block.nodes()]
@@ -86,16 +79,7 @@ def top_loop(sdfg: dace.SDFG) -> LoopRegion:
     return loops[0]
 
 
-# Corpus nests, copied from tests/passes/canonicalize/loop_distribution_test.py.
-
-
-@dace.program
-def backward_carried(x: dace.float64[N, N], t: dace.float64[N, N], b: dace.float64[N, N]):
-    for i in range(1, N):
-        for j in range(N):
-            t[j, i] = x[j, i - 1] * 2.0
-        for j in range(N):
-            x[j, i] = b[j, i] + 1.0
+# A forward sweep feeding a backward sweep in the same outer iteration.
 
 
 @dace.program
@@ -105,69 +89,6 @@ def ascending_then_descending_index(p: dace.float64[N, N], a: dace.float64[N, N]
             p[i, j] = a[i, j] + 1.0
         for k in range(N - 2):
             b[i, k] = p[i, N - 3 - k] + 1.0
-
-
-@dace.program
-def range_footprint(x: dace.float64[N, N], t: dace.float64[N], b: dace.float64[N, N]):
-    for i in range(N):
-        x[:, i] = b[:, i] * 2.0
-        for j in range(N):
-            t[i] = t[i] + x[j, i]
-
-
-@dace.program
-def per_iteration_producer(x: dace.float64[N, N], t: dace.float64[N, N], b: dace.float64[N, N]):
-    for i in range(N):
-        for j in range(N):
-            x[j, i] = b[j, i] + 1.0
-        for j in range(N):
-            t[j, i] = x[j, i] * 2.0
-
-
-@dace.program
-def chain_plus_independent(
-    p: dace.float64[N, N], q: dace.float64[N, N], r: dace.float64[N, N], s: dace.float64[N, N], a: dace.float64[N, N]
-):
-    for i in range(N):
-        for j in range(N):
-            s[j, i] = a[j, i] * 4.0
-        for j in range(N):
-            p[j, i] = a[j, i] + 1.0
-        for j in range(N):
-            q[j, i] = p[j, i] * 2.0
-        for j in range(N):
-            r[j, i] = q[j, i] + 3.0
-
-
-@dace.program
-def straddled_component(x: dace.float64[N, N], t: dace.float64[N, N], s: dace.float64[N, N], a: dace.float64[N, N]):
-    for i in range(1, N):
-        for j in range(N):
-            t[j, i] = x[j, i - 1] * 2.0
-        for j in range(N):
-            s[j, i] = a[j, i] * 4.0
-        for j in range(N):
-            x[j, i] = a[j, i] + 1.0
-
-
-def test_backward_cross_child_read_is_a_nonzero_anti():
-    """The fused reader sees the column the sibling writes one iteration later: ANTI, not zero."""
-    sdfg = backward_carried.to_sdfg(simplify=True)
-    statements, deps = dependences(top_loop(sdfg), ("i",))
-    assert len(statements) == 2
-    matches = find_deps(statements, deps, "x", DepKind.ANTI)
-    assert len(matches) == 1
-    assert matches[0].distance is not None and all(part != 0 for part in matches[0].distance)
-
-
-def test_per_iteration_producer_consumer_is_a_zero_flow():
-    """Both sides pin the parent index, so each iteration owns its column: FLOW, distance 0."""
-    sdfg = per_iteration_producer.to_sdfg(simplify=True)
-    statements, deps = dependences(top_loop(sdfg), ("i",))
-    assert len(statements) == 2
-    matches = find_deps(statements, deps, "x", DepKind.FLOW)
-    assert len(matches) == 1
-    assert matches[0].distance is not None and all(part == 0 for part in matches[0].distance)
 
 
 def test_descending_consumer_of_ascending_producer_is_a_zero_flow():
@@ -181,143 +102,7 @@ def test_descending_consumer_of_ascending_producer_is_a_zero_flow():
     assert components(statements, deps) == [[0], [1]]
 
 
-def test_range_footprint_is_an_unknown_flow():
-    """A child writing a whole slice per iteration cannot be pinned: FLOW, distance unknown."""
-    sdfg = range_footprint.to_sdfg(simplify=True)
-    statements, deps = dependences(top_loop(sdfg), ("i",))
-    assert len(statements) == 2
-    matches = find_deps(statements, deps, "x", DepKind.FLOW)
-    assert len(matches) == 1
-    assert matches[0].distance is None
-
-
-def test_four_children_link_only_along_the_chain():
-    """Four components: the independent first child touches no dependence, the chain links."""
-    sdfg = chain_plus_independent.to_sdfg(simplify=True)
-    statements, deps = dependences(top_loop(sdfg), ("i",))
-    assert len(statements) == 4
-    for name in ("p", "q"):
-        matches = find_deps(statements, deps, name, DepKind.FLOW)
-        assert len(matches) == 1
-        assert matches[0].distance is not None and all(part == 0 for part in matches[0].distance)
-    assert find_deps(statements, deps, "s", DepKind.FLOW) == []
-    assert find_deps(statements, deps, "s", DepKind.ANTI) == []
-    assert find_deps(statements, deps, "s", DepKind.OUTPUT) == []
-    assert find_deps(statements, deps, "r", DepKind.FLOW) == []
-    assert find_deps(statements, deps, "r", DepKind.ANTI) == []
-
-
-def test_component_straddling_an_independent_sibling():
-    """The first and third children share one dependence across the independent middle child."""
-    sdfg = straddled_component.to_sdfg(simplify=True)
-    statements, deps = dependences(top_loop(sdfg), ("i",))
-    assert len(statements) == 3
-    matches = find_deps(statements, deps, "x", DepKind.ANTI)
-    assert [(match.src, match.dst) for match in matches] == [(0, 2)]
-    assert matches[0].distance is not None and all(part != 0 for part in matches[0].distance)
-    assert find_deps(statements, deps, "s", DepKind.FLOW) == []
-    assert find_deps(statements, deps, "s", DepKind.ANTI) == []
-
-
-# Statement pairs, copied from tests/passes/canonicalize/split_statements_ordered_test.py.
-
-
-@dace.program
-def read_ahead(a: dace.float64[N], b: dace.float64[N], c: dace.float64[N], d: dace.float64[N]):
-    for i in range(N - 1):
-        a[i] = a[i] * c[i]
-        b[i] = b[i] + a[i + 1] * d[i]
-
-
-@dace.program
-def same_index(a: dace.float64[N], b: dace.float64[N], c: dace.float64[N], d: dace.float64[N]):
-    for i in range(1, N):
-        a[i] = a[i] + c[i] * d[i]
-        b[i] = b[i - 1] + a[i] + d[i]
-
-
-@dace.program
-def pulls_both_ways(a: dace.float64[N], b: dace.float64[N], c: dace.float64[N]):
-    for i in range(1, N - 1):
-        a[i] = a[i] * c[i] + b[i + 1]
-        b[i] = b[i] * c[i] + a[i + 1]
-
-
-@dace.program
-def carried_scalar(a: dace.float64[N], b: dace.float64[N]):
-    s = 0.0
-    for i in range(N):
-        s = s + a[i]
-        b[i] = s
-
-
-def test_read_ahead_flow_is_negative():
-    """The reader wants the element the writer produces one iteration later: FLOW, distance -1."""
-    sdfg = read_ahead.to_sdfg(simplify=True)
-    statements, deps = dependences(only_compute_state(top_loop(sdfg)), ("i",))
-    matches = find_deps(statements, deps, "a", DepKind.FLOW)
-    assert len(matches) == 1
-    assert matches[0].distance is not None and len(matches[0].distance) == 1
-    assert matches[0].distance[0] == -1
-
-
-def test_same_index_flow_is_zero_and_carry_is_nonzero():
-    """Same-index hand-off is FLOW 0; the prefix sum inside the consumer is a nonzero self carry."""
-    sdfg = same_index.to_sdfg(simplify=True)
-    statements, deps = dependences(only_compute_state(top_loop(sdfg)), ("i",))
-    matches = find_deps(statements, deps, "a", DepKind.FLOW)
-    assert len(matches) == 1
-    assert matches[0].distance is not None and all(part == 0 for part in matches[0].distance)
-    carries = find_deps(statements, deps, "b", DepKind.ANTI)
-    assert len(carries) == 1
-    assert carries[0].distance is not None and all(part != 0 for part in carries[0].distance)
-
-
-def test_contradictory_directions_stay_together():
-    """Each statement reads ahead of the other's write: both directions are nonzero."""
-    sdfg = pulls_both_ways.to_sdfg(simplify=True)
-    statements, deps = dependences(only_compute_state(top_loop(sdfg)), ("i",))
-    flows = find_deps(statements, deps, "a", DepKind.FLOW)
-    assert len(flows) == 1
-    assert len(nonzero(flows)) == 1
-    antis = find_deps(statements, deps, "b", DepKind.ANTI)
-    assert len(nonzero(antis)) == 1
-
-
-def test_carried_scalar_is_unknown():
-    """A scalar every iteration rewrites has no iteration to pin the hand-off to: unknown."""
-    sdfg = carried_scalar.to_sdfg(simplify=True)
-    statements, deps = dependences(only_compute_state(top_loop(sdfg)), ("i",))
-    matches = find_deps(statements, deps, "s", DepKind.FLOW)
-    assert len(matches) == 1
-    assert matches[0].distance is None
-
-
 # Sibling loops, copied from tests/passes/canonicalize/fuse_loops_test.py.
-
-
-@dace.program
-def fuse_ok(a: dace.float64[N], b: dace.float64[N], c: dace.float64[N]):
-    for i in range(1, N):
-        a[i] = a[i - 1] + c[i]
-    for i in range(1, N):
-        b[i] = b[i - 1] + a[i]
-
-
-@dace.program
-def refuse_fwd(a: dace.float64[N], b: dace.float64[N], c: dace.float64[N]):
-    for i in range(1, N - 1):
-        a[i] = a[i - 1] + c[i]
-    for i in range(1, N - 1):
-        b[i] = b[i - 1] + a[i + 1]
-
-
-@dace.program
-def refuse_anti(a: dace.float64[N], b: dace.float64[N], c: dace.float64[N]):
-    for i in range(1, N):
-        b[i] = b[i - 1] + a[i - 1]
-    for i in range(1, N):
-        a[i] = a[i - 1] + c[i]
 
 
 @dace.program
@@ -355,36 +140,6 @@ def test_doall_pair_has_no_cross_or_carried_dependences():
     statements, deps = dependences(sdfg, ("i",))
     assert [dep for dep in deps if dep.src != dep.dst] == []
     assert nonzero(deps) == []
-
-
-def test_fusable_pair_has_a_zero_flow_and_two_carries():
-    """The consumer reads what the producer just wrote (FLOW 0); each loop carries itself."""
-    sdfg = fuse_ok.to_sdfg(simplify=True)
-    statements, deps, first, second = loop_pair(sdfg)
-    matches = [dep for dep in find_deps(statements, deps, "a", DepKind.FLOW) if (dep.src, dep.dst) == (first, second)]
-    assert len(matches) == 1
-    assert matches[0].distance is not None and all(part == 0 for part in matches[0].distance)
-    for loop in (first, second):
-        own = [dep for dep in deps if dep.src == loop and dep.dst == loop and dep.kind == DepKind.FLOW]
-        assert len(nonzero(own)) == 1
-
-
-def test_read_ahead_flow_blocks_fusion():
-    """The consumer reads an element the producer writes one iteration later: FLOW, nonzero."""
-    sdfg = refuse_fwd.to_sdfg(simplify=True)
-    statements, deps, first, second = loop_pair(sdfg)
-    matches = [dep for dep in find_deps(statements, deps, "a", DepKind.FLOW) if (dep.src, dep.dst) == (first, second)]
-    assert len(matches) == 1
-    assert matches[0].distance is not None and all(part != 0 for part in matches[0].distance)
-
-
-def test_read_behind_anti_blocks_fusion():
-    """The first loop reads what the second overwrites earlier in the sweep: ANTI, nonzero."""
-    sdfg = refuse_anti.to_sdfg(simplify=True)
-    statements, deps, first, second = loop_pair(sdfg)
-    matches = [dep for dep in find_deps(statements, deps, "a", DepKind.ANTI) if (dep.src, dep.dst) == (first, second)]
-    assert len(matches) == 1
-    assert matches[0].distance is not None and all(part != 0 for part in matches[0].distance)
 
 
 def test_different_ranges_still_share_a_zero_flow():
@@ -602,7 +357,7 @@ def test_interstate_array_read_is_kept_when_block_also_writes_via_memlet() -> No
 
 def test_dependences_are_deterministic():
     """The same body reports the same statements and dependences on every run."""
-    sdfg = chain_plus_independent.to_sdfg(simplify=True)
+    sdfg = ascending_then_descending_index.to_sdfg(simplify=True)
     first = dependences(top_loop(sdfg), ("i",))
     second = dependences(top_loop(sdfg), ("i",))
     assert [(statement.node, statement.reads, statement.writes) for statement in first[0]] == [
@@ -612,20 +367,8 @@ def test_dependences_are_deterministic():
 
 
 if __name__ == "__main__":
-    test_backward_cross_child_read_is_a_nonzero_anti()
-    test_per_iteration_producer_consumer_is_a_zero_flow()
     test_descending_consumer_of_ascending_producer_is_a_zero_flow()
-    test_range_footprint_is_an_unknown_flow()
-    test_four_children_link_only_along_the_chain()
-    test_component_straddling_an_independent_sibling()
-    test_read_ahead_flow_is_negative()
-    test_same_index_flow_is_zero_and_carry_is_nonzero()
-    test_contradictory_directions_stay_together()
-    test_carried_scalar_is_unknown()
     test_doall_pair_has_no_cross_or_carried_dependences()
-    test_fusable_pair_has_a_zero_flow_and_two_carries()
-    test_read_ahead_flow_blocks_fusion()
-    test_read_behind_anti_blocks_fusion()
     test_different_ranges_still_share_a_zero_flow()
     test_producer_consumer_over_a_shared_axis_is_a_zero_flow()
     test_shifted_consumer_read_is_a_nonzero_flow()
