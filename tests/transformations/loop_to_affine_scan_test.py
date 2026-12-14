@@ -281,7 +281,7 @@ def apply_recipe(sdfg: dace.SDFG, config: str) -> dace.SDFG:
     import sys
 
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-    from corpus.measure_parallelization import apply_config, cpu_params
+    from corpus.parallelism import apply_config, cpu_params
 
     apply_config(sdfg, config, cpu_params())
     return sdfg

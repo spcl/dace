@@ -27,13 +27,28 @@ INTEGER_DTYPES = DTYPES[:2]
 
 TARGETS = (pytest.param("host"), pytest.param("device", marks=pytest.mark.gpu))
 
+
+def truncated_division(a, b):
+    """C's ``/`` on integers: the quotient rounds toward zero."""
+    return np.sign(a) * np.sign(b) * (np.abs(a) // np.abs(b))
+
+
 # (label, spelling of ``a`` and ``b`` in Python code or a symbolic expression, NumPy function with the same rounding)
 SPELLINGS = (
     ("percent", "{a} % {b}", np.fmod),  # a bare ``%`` in an SDFG is C's
-    ("slashes", "{a} // {b}", np.floor_divide),
+    ("slashes", "{a} // {b}", np.floor_divide),  # in code a tasklet or an edge unparses; see SYMBOLIC_SPELLINGS
+    ("py_floor", "py_floor({a}, {b})", np.floor_divide),
     ("PyMod", "PyMod({a}, {b})", np.mod),
     ("PyFloor", "PyFloor({a}, {b})", np.floor_divide),
     ("CMod", "CMod({a}, {b})", np.fmod),
+)
+#: The same spellings in a symbolic string (a memlet subset, a map range), where a bare ``//`` is C's division
+SYMBOLIC_SPELLINGS = (
+    *(
+        (label, spelling, truncated_division if label == "slashes" else reference)
+        for label, spelling, reference in SPELLINGS
+    ),
+    ("int_floor", "int_floor({a}, {b})", truncated_division),
 )
 OPERATORS = (("%", np.mod, "mod"), ("//", np.floor_divide, "floordiv"))
 
@@ -295,7 +310,7 @@ def range_sdfg(name: str, bound: str, dtype) -> dace.SDFG:
     return sdfg
 
 
-@pytest.mark.parametrize("label,spelling,reference", SPELLINGS)
+@pytest.mark.parametrize("label,spelling,reference", SYMBOLIC_SPELLINGS)
 @pytest.mark.parametrize("name,dtype,nptype", INTEGER_DTYPES)
 def test_a_memlet_and_a_map_range_name_the_rounding_of_their_modulo_and_division(
     label, spelling, reference, name, dtype, nptype
@@ -352,10 +367,12 @@ CONSTANTS = (
     ("PyMod(-7, 3)", 2),
     ("PyMod(7, -3)", -2),
     ("FtnModulo(-7, 3)", 2),
-    ("(-7) // 3", -3),
-    ("7 // (-3)", -3),
+    ("(-7) // 3", -2),
+    ("7 // (-3)", -2),
+    ("int_floor(-7, 3)", -2),
+    ("int_floor(7, -3)", -2),
     ("PyFloor(-7, 3)", -3),
-    ("int_floor(7, -3)", -3),
+    ("py_floor(7, -3)", -3),
 )
 READ_BACK = ("PyMod(I - 2, N)", "(I - 2) % N", "PyFloor(I - 2, N)", "(I - 2) // N", "CMod(I - 2, N)")
 
@@ -414,7 +431,7 @@ def test_a_provably_nonnegative_pair_prints_as_the_c_operator():
         assert "(k) / (4)" in symbolic.symstr(symbolic.PyFloor(k, 4), cpp_mode=True)
         assert "py_mod(m, 4)" in symbolic.symstr(symbolic.PyMod(m, 4), cpp_mode=True)
         assert "py_floor(m, 4)" in symbolic.symstr(symbolic.PyFloor(m, 4), cpp_mode=True)
-        assert "py_floor(m, 4)" in symbolic.symstr(symbolic.pystr_to_symbolic("m // 4"), cpp_mode=True)
+        assert "(m) / (4)" in symbolic.symstr(symbolic.pystr_to_symbolic("m // 4"), cpp_mode=True)
 
 
 @dace.program
@@ -449,7 +466,7 @@ def test_a_symbol_that_is_not_known_nonnegative_prints_the_floored_helper():
 def test_the_modulo_functions_have_one_implementation_per_rounding():
     assert symbolic.FtnMod is symbolic.CMod
     assert symbolic.FtnModulo is symbolic.PyMod
-    assert symbolic.PyFloor is symbolic.int_floor
+    assert symbolic.PyFloor is symbolic.py_floor
 
 
 @dace.program
@@ -629,6 +646,7 @@ if __name__ == "__main__":
             test_an_interstate_edge_names_the_rounding_of_its_modulo_and_division(
                 label, spelling, reference, name, dtype, nptype
             )
+    for label, spelling, reference in SYMBOLIC_SPELLINGS:
         for name, dtype, nptype in INTEGER_DTYPES:
             test_a_memlet_and_a_map_range_name_the_rounding_of_their_modulo_and_division(
                 label, spelling, reference, name, dtype, nptype

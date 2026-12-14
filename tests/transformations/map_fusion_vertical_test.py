@@ -4828,6 +4828,72 @@ def test_exclusive_fusion_purges_removed_intermediate_data_facts() -> None:
     sdfg.validate()
 
 
+# Reproducer (never remove): the InOut split matched connectors by their own name, so an InOut connector named
+# otherwise than the intermediate it writes kept its input edge while fusion shrank its descriptor (ICON
+# velocity_tendencies, connector ``acc_zwv`` writing ``loop_body_acc_zwv``).
+def test_inout_split_finds_a_connector_named_otherwise_than_the_intermediate():
+    sdfg = dace.SDFG(unique_name("mf_inout_other_name"))
+    for name in ("a", "b", "c"):
+        sdfg.add_array(name, [10], dace.float64)
+    sdfg.add_array("t", [10], dace.float64, transient=True)
+
+    init = sdfg.add_state("init")
+    init.add_mapped_tasklet(
+        "fill",
+        {"i": "0:10"},
+        {"_a": dace.Memlet("a[i]")},
+        "_t = 2.0 * _a",
+        {"_t": dace.Memlet("t[i]")},
+        external_edges=True,
+    )
+    state = sdfg.add_state_after(init, "main")
+
+    inner = dace.SDFG("inner")
+    inner.add_array("x", [1], dace.float64)
+    inner.add_array("c", [1], dace.float64)
+    inner_state = inner.add_state()
+    upd = inner_state.add_tasklet("upd", {"_x", "_c"}, {"_o"}, "_o = _x + _c")
+    inner_state.add_edge(inner_state.add_read("x"), None, upd, "_x", dace.Memlet("x[0]"))
+    inner_state.add_edge(inner_state.add_read("c"), None, upd, "_c", dace.Memlet("c[0]"))
+    inner_state.add_edge(upd, "_o", inner_state.add_write("x"), None, dace.Memlet("x[0]"))
+
+    me1, mx1 = state.add_map("m1", {"i": "0:10"})
+    nsdfg = state.add_nested_sdfg(inner, inputs={"x", "c"}, outputs={"x"})
+    t_inter = state.add_access("t")
+    state.add_memlet_path(state.add_read("t"), me1, nsdfg, dst_conn="x", memlet=dace.Memlet("t[i]"))
+    state.add_memlet_path(state.add_read("c"), me1, nsdfg, dst_conn="c", memlet=dace.Memlet("c[i]"))
+    state.add_memlet_path(nsdfg, mx1, t_inter, src_conn="x", memlet=dace.Memlet("t[i]"))
+    me2, mx2 = state.add_map("m2", {"i": "0:10"})
+    cons = state.add_tasklet("cons", {"_t"}, {"_b"}, "_b = _t + 1.0")
+    state.add_memlet_path(t_inter, me2, cons, dst_conn="_t", memlet=dace.Memlet("t[i]"))
+    state.add_memlet_path(cons, mx2, state.add_write("b"), src_conn="_b", memlet=dace.Memlet("b[i]"))
+    convert_legacy_nested_sdfgs(sdfg)
+    sdfg.validate()
+
+    rng = np.random.default_rng(7)
+    a, c = rng.standard_normal(10), rng.standard_normal(10)
+    ref = {"a": a.copy(), "b": np.zeros(10), "c": c.copy()}
+    res = {"a": a.copy(), "b": np.zeros(10), "c": c.copy()}
+    copy.deepcopy(sdfg)(**ref)
+
+    FuseMaps().apply_pass(sdfg, {})
+    sdfg.validate()
+
+    for node, parent in sdfg.all_nodes_recursive():
+        if not isinstance(node, nodes.NestedSDFG):
+            continue
+        for edge in parent.in_edges(node) + parent.out_edges(node):
+            conn = edge.dst_conn if edge.dst is node else edge.src_conn
+            if edge.data.data is None or conn is None:
+                continue
+            inner_desc, outer_desc = node.sdfg.arrays[conn], parent.sdfg.arrays[edge.data.data]
+            assert inner_desc.is_equivalent(outer_desc, symbol_mapping=node.symbol_mapping), (
+                f"connector {conn} describes {inner_desc}, not {edge.data.data}: {outer_desc}"
+            )
+    sdfg(**res)
+    assert np.allclose(ref["b"], res["b"])
+
+
 if __name__ == "__main__":
     test_map_fusion_refuses_a_nested_producer_updating_the_whole_intermediate_in_place()
     test_fusion_intrinsic_memlet_direction()
@@ -4910,3 +4976,4 @@ if __name__ == "__main__":
     test_a_read_node_only_the_first_map_ordered_stays_after_the_fused_map()
     test_a_write_in_a_loop_that_always_runs_defines_the_intermediate()
     test_exclusive_fusion_purges_removed_intermediate_data_facts()
+    test_inout_split_finds_a_connector_named_otherwise_than_the_intermediate()

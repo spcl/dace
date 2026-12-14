@@ -297,12 +297,13 @@ def test_a_skewed_seidel_renders_unique_counters_and_a_proven_header():
     sdfg.name = "cpf_audit_seidel_render"
     assert WavefrontSkew(target="cpu").apply_pass(sdfg, {}), "the nest was not skewed"
     code = render(sdfg, language="c").code
-    counters = re.findall(r"\bfor \(int64_t (\w+) =", code)
+    # A counter takes its inferred loop-variable type: ``int`` for a bound on an int symbol, else ``int64_t``
+    counters = re.findall(r"\bfor \((?:int|int64_t) (\w+) =", code)
     assert len(counters) >= 3 and len(counters) == len(set(counters)), counters
     (proven,) = [line for line in code.splitlines() if line.startswith("// cpf: proven: ")]
     assert re.fullmatch(r"// cpf: proven: (all|partial; open: [^,]+(, [^,]+)*)", proven), proven
     lines = code.splitlines()
-    (steps,) = [n for n, line in enumerate(lines) if re.search(r"\bfor \(int64_t (\w+) = 0; \(?\1 < T\b", line)]
+    (steps,) = [n for n, line in enumerate(lines) if re.search(r"\bfor \((?:int|int64_t) (\w+) = 0; \(?\1 < T\b", line)]
     label = next(line.strip() for line in reversed(lines[:steps]) if " -- " in line)
     assert label.startswith("// sequential -- proven dependence on a: "), label
 

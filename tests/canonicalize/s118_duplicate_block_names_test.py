@@ -45,7 +45,7 @@ from dace.transformation.interstate.trivial_loop_elimination import TrivialLoopE
 from dace.transformation.passes.canonicalize.finalize import finalize_for_target
 from dace.transformation.passes.canonicalize.pipeline import canonicalize
 from dace.transformation.passes.pattern_matching import PatternMatchAndApplyRepeated
-from tests.corpus.measure_parallelization import cpu_params
+from tests.corpus.parallelism import cpu_params
 from tests.corpus.tsvc import tsvc as TS
 from tests.corpus.tsvc.tsvc_numpy import REFERENCES
 from tests.helpers.isolation import exit_code

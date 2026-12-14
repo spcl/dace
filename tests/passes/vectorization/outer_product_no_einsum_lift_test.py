@@ -13,7 +13,7 @@ import copy
 
 import pytest
 
-import tests.corpus.measure_parallelization as mp
+import tests.corpus.parallelism as mp
 from dace.libraries.blas.nodes.matmul import MatMul
 from dace.sdfg.nodes import LibraryNode
 from dace.transformation.passes.canonicalize.idiom_recognition.lift_contractions import LiftContractions

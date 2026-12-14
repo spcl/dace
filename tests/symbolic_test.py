@@ -76,31 +76,39 @@ def test_and_or_of_two_symbolic_booleans_keep_both_operands():
                 assert parsed.subs({p: pv, q: qv}) == want.subs({p: pv, q: qv}), (text, parsed, pv, qv)
 
 
-def test_floordiv_on_a_symbol_is_int_floor():
-    """One extent must have ONE spelling. ``pystr_to_symbolic`` maps ``//`` to ``int_floor`` and
-    ``SymExpr`` routes it there too; a symbol inheriting sympy's ``floor(x/y)`` made the Python
-    spelling of the same extent compare unequal to the parsed one."""
+def test_floordiv_on_a_symbol_is_py_floor():
+    """One extent must have ONE spelling. Python's ``//`` on a symbol is ``py_floor``, as on a ``SymExpr``, where
+    sympy's inherited ``floor(x/y)`` compared unequal to the parsed spelling. ``//`` in an SDFG string is C's
+    truncating ``int_floor``, a different function."""
     from dace.symbolic import equal, pystr_to_symbolic, symbol
 
     n = symbol("n", dtype=dace.int64, positive=True)
-    assert equal(n // 2, pystr_to_symbolic("n // 2")) is True
-    assert equal(64 // n, pystr_to_symbolic("64 // n")) is True
+    assert equal(n // 2, pystr_to_symbolic("py_floor(n, 2)")) is True
+    assert equal(64 // n, pystr_to_symbolic("py_floor(64, n)")) is True
+    assert isinstance(pystr_to_symbolic("n // 2"), symbolic.int_floor)
+    assert equal(n // 2, pystr_to_symbolic("n // 2")) is not True
 
 
 def test_relax_int_floor_hands_the_solver_a_head_it_can_invert():
-    """``int_floor`` is a bare Function to sympy, which raises rather than declining on one."""
+    """``py_floor`` is a bare Function to sympy, which raises rather than declining on one."""
     from dace.symbolic import pystr_to_symbolic, relax_int_floor
 
-    assert str(relax_int_floor(pystr_to_symbolic("(h - 7) // 2 + 1"))) == "floor(h/2 - 7/2) + 1"
+    assert str(relax_int_floor(pystr_to_symbolic("py_floor(h - 7, 2) + 1"))) == "floor(h/2 - 7/2) + 1"
+    # A truncation of unknown sign is not a floor: it stays a head the solver refuses
+    assert str(relax_int_floor(pystr_to_symbolic("(h - 7) // 2 + 1"))) == "__int_floor(h - 7, 2) + 1"
     assert str(relax_int_floor(pystr_to_symbolic("int_ceil(h, 2)"))) == "ceiling(h/2)"
 
 
 def test_a_floor_of_a_floor_by_an_integer_is_one_floor():
     """``h // 2 // 2`` and ``h // 4`` size one tensor of a U-Net's encoder; ``h // 2 // 3`` still differs from
     ``h // 2``."""
-    assert not symbolic.inequal_symbols(pystr_to_symbolic("(h // 2) // 2"), pystr_to_symbolic("h // 4"))
-    assert str(symbolic.comparable(pystr_to_symbolic("((h // 2) // 2) // 3"))) == "floor(h/12)"
-    assert symbolic.inequal_symbols(pystr_to_symbolic("(h // 2) // 3"), pystr_to_symbolic("h // 2"))
+    assert not symbolic.inequal_symbols(
+        pystr_to_symbolic("py_floor(py_floor(h, 2), 2)"), pystr_to_symbolic("py_floor(h, 4)")
+    )
+    assert str(symbolic.comparable(pystr_to_symbolic("py_floor(py_floor(py_floor(h, 2), 2), 3)"))) == "floor(h/12)"
+    assert symbolic.inequal_symbols(
+        pystr_to_symbolic("py_floor(py_floor(h, 2), 3)"), pystr_to_symbolic("py_floor(h, 2)")
+    )
 
 
 @pytest.mark.parametrize("text", ["N - 1 < M", "i + 2*j", "x ^ 2", "min(a, b)", "a\n+ b", "True", "3.5e-3"])
@@ -125,7 +133,7 @@ def dace_renaming(expr: sympy.Basic) -> dict:
     return {atom: symbol(atom.name, dace.int64) for atom in expr.atoms(sympy.Symbol)}
 
 
-@pytest.mark.parametrize("text", ["i + 1 < N", "Min(i, N - 1) + 2*j**2", "int_floor(N, 2) >= j"])
+@pytest.mark.parametrize("text", ["i + 1 < N", "Min(i, N - 1) + 2*j**2", "py_floor(N, 2) >= j"])
 def test_renaming_plain_symbols_matches_subs(text: str) -> None:
     raw = symbolic.sympify_text(text, None)
     repl = dace_renaming(raw)

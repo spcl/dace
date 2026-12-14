@@ -42,8 +42,13 @@ from dace.transformation.passes.canonicalize.expand_index_remaps import ExpandIn
 from dace.transformation.passes.canonicalize.forward_to_element import ForwardToElement
 from dace.transformation.passes.canonicalize.fuse_scopes import FuseScopes
 from dace.transformation.passes.canonicalize.guards import NormalizeGuards
+from dace.transformation.passes.canonicalize.hoist_element_seed import HoistElementSeed
 from dace.transformation.passes.canonicalize.hoist_symbol_assignments import HoistSymbolAssignments
-from dace.transformation.passes.canonicalize.idiom_recognition.carried import LiftReductions, ReductionPhase
+from dace.transformation.passes.canonicalize.idiom_recognition.carried import (
+    FoldCombines,
+    LiftReductions,
+    ReductionPhase,
+)
 from dace.transformation.passes.canonicalize.idiom_recognition.lift_contractions import LiftContractions
 from dace.transformation.passes.canonicalize.idiom_recognition.lift_scans import LiftScans
 from dace.transformation.passes.canonicalize.idiom_recognition.recognize import IdiomRecognition
@@ -564,7 +569,7 @@ def normalize_statements(
     # Scratch arrays overwritten per iteration split per loop.
     s += [(label, SplitLocalTransients())]
     # If/else-if chain storing one element is one statement for the split below.
-    s += [(label, NormalizeGuards())]
+    s += [(label, NormalizeGuards(rows=(1, 4, 5)))]
     # ``acc = 0; for l: acc += t`` accumulates: single reduction spelling for the lifts.
     s += [(label, ForwardToElement())]
     s += [
@@ -578,7 +583,7 @@ def normalize_statements(
     # Promotion can expose a staged affine increment (s318) after symbol normalization; close it before lifting.
     s += [(label, ClosedFormSubstitution())]
     # Split stores one chain per element: each is a select now.
-    s += [(label, NormalizeGuards())]
+    s += [(label, NormalizeGuards(rows=(1, 4, 5)))]
     # Assignments out of loops and to the start so no state stands between maps.
     s += [(label, HoistSymbolAssignments())]
     # Unrolled bodies show ``a[4*i + c]`` copies only once IV substitution closed the counter.
@@ -958,6 +963,10 @@ def finish() -> Stages:
         (FINISH, MergeDuplicateReads()),
         # Scalar-staged reductions write their element.
         (FINISH, ForwardToElement()),
+        # The constant such an element starts from is one fill over the blocks, not a store between their kernels
+        (FINISH, HoistElementSeed()),
+        # ``x = max(x, Reduce(max, A))`` is the Reduce folding onto x (velocity's max_vcfl_dyn)
+        (FINISH, FoldCombines()),
         (FINISH, ppl.Pipeline([ArrayElimination(fold_ordered_copies=True, nested=True, write_through=True)])),
     ]
     return s

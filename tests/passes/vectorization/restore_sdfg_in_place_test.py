@@ -15,7 +15,7 @@ import copy
 import pytest
 
 import dace
-import tests.corpus.measure_parallelization as mp
+import tests.corpus.parallelism as mp
 from dace.sdfg.state import LoopRegion
 from dace.transformation.passes.vectorization.vectorize_multi_dim import restore_sdfg_in_place
 

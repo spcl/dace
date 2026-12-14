@@ -256,12 +256,15 @@ class TaskletFusion(pm.SingleStateTransformation):
                 else:
                     graph.add_edge(token, None, new_tasklet, edge.dst_conn, edge.data)
 
+        # Ordering pairs become tokens only once the fused tasklet is wired: before that it may have no edge into its
+        # scope yet, so add_dependency would see it at the top level
+        dependencies: list[tuple[nodes.CodeNode, nodes.CodeNode]] = []
         for in_edge in graph.in_edges(t1):
             if in_edge.src_conn is None and isinstance(in_edge.src, dace.nodes.EntryNode):
                 if len(new_tasklet.in_connectors) > 0:
                     continue
             if in_edge.data.is_empty() and isinstance(in_edge.src, nodes.CodeNode) and scope[in_edge.src] == scope[t1]:
-                graph.add_dependency(in_edge.src, new_tasklet)
+                dependencies.append((in_edge.src, new_tasklet))
             else:
                 graph.add_edge(in_edge.src, in_edge.src_conn, new_tasklet, in_edge.dst_conn, in_edge.data)
 
@@ -270,7 +273,7 @@ class TaskletFusion(pm.SingleStateTransformation):
             if in_edge.src is t1:
                 continue
             if isinstance(in_edge.src, nodes.CodeNode) and scope[in_edge.src] == scope[t2]:
-                graph.add_dependency(in_edge.src, new_tasklet)
+                dependencies.append((in_edge.src, new_tasklet))
             else:
                 graph.add_nedge(in_edge.src, new_tasklet, dace.Memlet())
 
@@ -279,7 +282,7 @@ class TaskletFusion(pm.SingleStateTransformation):
                 continue
             if in_edge.data.is_empty():
                 if isinstance(in_edge.src, nodes.CodeNode) and scope[in_edge.src] == scope[t2]:
-                    graph.add_dependency(in_edge.src, new_tasklet)
+                    dependencies.append((in_edge.src, new_tasklet))
                 else:
                     graph.add_edge(in_edge.src, in_edge.src_conn, new_tasklet, in_edge.dst_conn, in_edge.data)
                 continue
@@ -296,7 +299,7 @@ class TaskletFusion(pm.SingleStateTransformation):
                 and isinstance(out_edge.dst, nodes.CodeNode)
                 and scope[out_edge.dst] == scope[t2]
             ):
-                graph.add_dependency(new_tasklet, out_edge.dst)
+                dependencies.append((new_tasklet, out_edge.dst))
             else:
                 graph.add_edge(new_tasklet, out_edge.src_conn, out_edge.dst, out_edge.dst_conn, out_edge.data)
 
@@ -304,6 +307,8 @@ class TaskletFusion(pm.SingleStateTransformation):
         graph.remove_node(data)
 
         graph.remove_node(t2)
+        for src, dst in dependencies:
+            graph.add_dependency(src, dst)
 
 
 def _merge_dicts(a: dict[Any, Any] | None, b: dict[Any, Any] | None):

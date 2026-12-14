@@ -33,7 +33,7 @@ def vendor_expansions(node_name: str, call: Callable) -> dict[str, type[ExpandTr
         }
         expansions[implementation] = library.expansion(type(name, (ExpandTransformation,), attributes))
     expansions["hipBLAS"] = hip_dialect.hip_expansion(
-        expansions["cuBLAS"], environments.hipblas.hipBLAS, hip_dialect.BLAS
+        f"Expand{node_name}HipBLAS", expansions["cuBLAS"], environments.hipblas.hipBLAS, hip_dialect.BLAS
     )
     expansions["rocBLAS"] = expansions["hipBLAS"]
     return expansions

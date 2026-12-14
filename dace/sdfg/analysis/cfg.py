@@ -22,20 +22,6 @@ from dace.sdfg.state import (
 )
 
 
-def conjoin(conditions: list[sp.Basic]) -> sp.Basic:
-    """The conjunction of ``conditions``; folds with DaCe's ``AND`` when ``sp.And`` rejects its nodes."""
-    try:
-        return sp.And(*conditions)
-    except TypeError:
-        # ``sp.And`` rejects DaCe's own ``AND`` / ``OR`` nodes -- ``pystr_to_symbolic`` builds them with
-        # ``evaluate=False`` and sympy does not count a Function as Boolean. Fold with DaCe's connective
-        # instead of dropping the guard; both consumers understand it.
-        out = conditions[0]
-        for cond in conditions[1:]:
-            out = symbolic.AND(out, cond)
-        return out
-
-
 def collect_enclosing_conditions(block: ControlFlowBlock, stop: ControlFlowRegion | None = None) -> sp.Basic:
     """The conjunction of branch conditions that must hold for ``block`` to execute.
 
@@ -85,13 +71,11 @@ def collect_enclosing_conditions(block: ControlFlowBlock, stop: ControlFlowRegio
                         if negated is not None:
                             negs.append(negated)
                 if negs:
-                    conditions.append(conjoin(negs))
+                    conditions.append(symbolic.conjunction(*negs))
         current = parent
     if not conditions:
         return sp.true
-    if len(conditions) == 1:
-        return conditions[0]
-    return conjoin(conditions)
+    return symbolic.conjunction(*conditions)
 
 
 def parse_condition(cond_str: str) -> sp.Basic | None:

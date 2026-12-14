@@ -466,7 +466,7 @@ def reshaped_coordinates(
     positions: list[symbolic.SymbolicType] = [0] * len(size)
     block = 1
     for dim in reversed(range(len(size))):
-        position = linear if block == 1 else symbolic.int_floor(linear, block)
+        position = linear if block == 1 else symbolic.py_floor(linear, block)
         positions[dim] = position % size[dim] if dim > 0 else position
         block = block * size[dim]
     return list(subset.coord_at(positions))

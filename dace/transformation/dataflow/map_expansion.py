@@ -6,9 +6,9 @@ import copy
 import dace
 from dace import dtypes, subsets, symbolic
 from dace.properties import EnumProperty, Property, make_properties
-from dace.sdfg import nodes
+from dace.sdfg import nodes, propagation
 from dace.sdfg import utils as sdutil
-from dace.sdfg.propagation import propagate_memlets_scope, propagate_node
+from dace.sdfg.propagation import propagate_memlets_scope
 from dace.sdfg.state import SymbolResolver
 from dace.sdfg.utils import consolidate_edges_scope
 from dace.transformation import transformation as pm
@@ -241,8 +241,8 @@ class MapExpansion(pm.SingleStateTransformation):
         symbols.forget_scope(graph, map_entry)
         # New scopes innermost first, so each outer scope sees its inner memlets propagated
         for entry, exit_ in zip(reversed(entries), reversed(exits)):
-            propagate_node(graph, entry, symbols)
-            propagate_node(graph, exit_, symbols)
+            propagation._propagate_node(graph, entry, symbols)
+            propagation._propagate_node(graph, exit_, symbols)
             consolidate_edges_scope(graph, entry, symbols)
             consolidate_edges_scope(graph, exit_, symbols)
         # Two connectors of one container the inner scopes merged change what crosses the map: propagate outwards.

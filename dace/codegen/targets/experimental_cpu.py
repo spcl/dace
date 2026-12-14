@@ -24,7 +24,7 @@ from dace.codegen import cppunparse
 from dace.codegen.common import emits_tree_reductions, sym2cpp
 from dace.codegen.dispatcher import DefinedType
 from dace.codegen.prettycode import CodeIOStream
-from dace.codegen.targets import cpp
+from dace.codegen.targets import cpp, cpu
 from dace.codegen.targets.cpu import (
     CPUCodeGen,
     LoopCounterIndex,
@@ -33,7 +33,6 @@ from dace.codegen.targets.cpu import (
     loop_local_counter_loop,
     pointee,
     reduction_alias,
-    use_aligned_operator_new,
 )
 from dace.config import Config
 from dace.cpf_lowering import LoopClass, Reason
@@ -285,7 +284,7 @@ def c_heap_alloc_stmt(alloc_name: str, ctype: str, count: str, nodedesc: dt.Data
     :returns: the allocation statement.
     """
     # Explicit ``size_t`` cast: an implicit signed-to-size_t conversion is a -Wsign-conversion diagnostic.
-    if nodedesc is None or not use_aligned_operator_new(nodedesc):
+    if nodedesc is None or not cpu._use_aligned_operator_new(nodedesc):
         return "%s = malloc(sizeof(%s) * (size_t)(%s));\n" % (alloc_name, ctype, count)
     alignment = aligned_new_value(nodedesc)
     bytes_needed = "((sizeof(%s) * (size_t)(%s) + %d) / %d) * %d" % (ctype, count, alignment - 1, alignment, alignment)
@@ -1067,7 +1066,7 @@ class ExperimentalCPUCodeGen(CPUCodeGen):
         if cpf_lowering.standalone_c():
             return c_heap_alloc_stmt(alloc_name, ctype, count, nodedesc)
         placement = ""
-        if nodedesc is not None and use_aligned_operator_new(nodedesc):
+        if nodedesc is not None and cpu._use_aligned_operator_new(nodedesc):
             placement = " (std::align_val_t(%d))" % aligned_new_value(nodedesc)
         return "%s = new%s %s[%s];\n" % (alloc_name, placement, ctype, count)
 
@@ -1090,7 +1089,7 @@ class ExperimentalCPUCodeGen(CPUCodeGen):
         # A CPF unit includes no DaCe header, so it spells the aligned delete paired with its aligned ``new``
         # itself. The direct operator call skips destructors and relies on the new-expression emitting no array
         # cookie -- both only hold for trivially destructible element types.
-        if is_array and nodedesc is not None and use_aligned_operator_new(nodedesc):
+        if is_array and nodedesc is not None and cpu._use_aligned_operator_new(nodedesc):
             return (
                 "static_assert(std::is_trivially_destructible<%s>::value, "
                 '"aligned heap deallocation skips destructors");\n'

@@ -340,7 +340,7 @@ def test_a_supplied_symbol_table_propagates_what_the_derived_one_does():
 
 def test_a_strided_range_keeps_the_dtype_of_its_bound_symbols():
     """The last index of a strided map range is built from the bound symbols, never re-parsed from text: the range
-    end ``S + 4*int_floor(E - S - 1, 4)`` is the last ``i`` the map visits."""
+    end ``S + 4*py_floor(E - S - 1, 4)`` is the last ``i`` the map visits."""
     S = dace.symbol("S", dace.uint32)
     E = dace.symbol("E", dace.uint32)
     sdfg = dace.SDFG("strided_uint_bounds")
@@ -360,7 +360,7 @@ def test_a_strided_range_keeps_the_dtype_of_its_bound_symbols():
     )
     propagate_memlets_sdfg(sdfg)
     outer = next(e.data for e in state.edges() if isinstance(e.dst, dace.sdfg.nodes.MapEntry))
-    last = S + 4 * dace.symbolic.int_floor(E - S - 1, 4)
+    last = S + 4 * dace.symbolic.py_floor(E - S - 1, 4)
     assert outer.subset == dace.subsets.Range([(S**2, last**2, 1)]), outer.subset
     sdfg.validate()
 
@@ -688,6 +688,14 @@ def test_writes_with_one_wcr_keep_it_on_the_nest_write(layout: str) -> None:
     assert border_of_a_zeroed_sum(layout, SUM).wcr == SUM
 
 
+def test_negative_multiplier_propagates_to_an_ordered_interval():
+    """``A[3*j - 2*i]`` over ``i in 0:10`` covers ``A[3*j - 20 : 3*j]``: a negative multiplier swaps the ends."""
+    j = dace.symbol("j")
+    subset = propagated("3*j - 2*i", 100, (0, 9, 1))
+    ((begin, end, step),) = subset.ranges
+    assert same_value(begin, 3 * j - 18) and same_value(end, 3 * j), subset
+
+
 if __name__ == "__main__":
     test_undefined_symbol_propagation()
     test_conditional()
@@ -722,3 +730,4 @@ if __name__ == "__main__":
     test_writes_with_one_wcr_keep_it_on_the_nest_write("one_state")
     test_a_plain_store_beside_a_sum_makes_the_nest_write_plain("branches")
     test_writes_with_one_wcr_keep_it_on_the_nest_write("branches")
+    test_negative_multiplier_propagates_to_an_ordered_interval()

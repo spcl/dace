@@ -585,7 +585,7 @@ class CPPUnparser:
             if spec is not None:
                 return cpf_lowering.c_helper_result_type(spec, tuple(self.c_type(argument) for argument in node.args))
             # Instantiated at the type their arguments convert to, which is also what they return.
-            if node.func.id in ("min", "max", "Min", "Max", "int_floor", "Mod"):
+            if node.func.id in ("min", "max", "Min", "Max", "int_floor", "py_floor", "Mod"):
                 operands = list(node.args)
         types = tuple(self.c_type(operand) for operand in operands)
         if not types or any(dtype is None for dtype in types):
@@ -746,7 +746,7 @@ class CPPUnparser:
                     else:
                         # The type is still recorded where it is known, for expressions that depend on it (e.g., the
                         # real part of a complex number)
-                        self.locals.define(target.id, t.lineno, self._indent, self.expr_type(t.value))
+                        self.locals.define(target.id, t.lineno, self._indent, self._expr_type(t.value))
                         if cpf_lowering.standalone():
                             self.write(self.standalone_local_ctype(target.id, t.value) + " ")
                         else:
@@ -1554,7 +1554,7 @@ class CPPUnparser:
         interleave(lambda: self.write(s), self.dispatch, t.values)
         self.write(")")
 
-    def expr_type(self, expr: ast.expr) -> dace.dtypes.typeclass | None:
+    def _expr_type(self, expr: ast.expr) -> dace.dtypes.typeclass | None:
         """The inferred type of an expression of the code, or None if it is unknown."""
         symbols = {name: dtype for name, dtype in self.locals.get_name_type_associations().items() if dtype is not None}
         symbols.update(self.defined_symbols)
@@ -1572,7 +1572,7 @@ class CPPUnparser:
     def _Attribute(self, t):
         if isinstance(t.ctx, ast.Load) and t.attr in ("real", "imag"):
             # In C++, the parts of a complex number are member functions
-            dtype = self.expr_type(t.value)
+            dtype = self._expr_type(t.value)
             if isinstance(dtype, dace.dtypes.typeclass) and dtype.is_complex():
                 self.complex_part(t.value, t.attr)
                 return
@@ -1652,7 +1652,7 @@ class CPPUnparser:
     # float). It is shared with ``dace.symbolic``'s printer on purpose: the same expression reaches
     # C++ through a tasklet body here and through a memlet subset there, and a name qualified by
     # only one of the two builds in one place and fails in the other.
-    _renamed_funcs = {
+    renamed_calls = {
         "detect_all_positive": "dace::detect_all_positive",
         **cpf_lowering.RUNTIME_QUALIFIED_MATH,
     }
@@ -1663,7 +1663,6 @@ class CPPUnparser:
         "PyMod": "py_mod",
         "FtnModulo": "ftn_modulo",
         "PyFloor": "py_floor",
-        "int_floor": "py_floor",
     }
 
     floored_functions = {ast.Mod: "PyMod", ast.FloorDiv: "PyFloor"}
@@ -1687,7 +1686,7 @@ class CPPUnparser:
         """``function`` is a key of ``modulo_calls``: C's operators are used where they agree with a floored one, on a
         nonnegative dividend and a positive literal divisor."""
         if (
-            function in ("PyMod", "Mod", "FtnModulo", "PyFloor", "int_floor")
+            function in ("PyMod", "Mod", "FtnModulo", "PyFloor")
             and self._is_nonnegative_integer(left)
             and isinstance(right, ast.Constant)
             and self._is_nonnegative_integer(right)
@@ -1695,7 +1694,7 @@ class CPPUnparser:
         ):
             self.write("(")
             self.dispatch(left)
-            self.write(" / " if function in ("PyFloor", "int_floor") else " % ")
+            self.write(" / " if function == "PyFloor" else " % ")
             self.dispatch(right)
             self.write(")")
         else:
@@ -1747,8 +1746,8 @@ class CPPUnparser:
                     self.dispatch(operand)
                 self.write("))")
                 return
-            if t.func.id in self._renamed_funcs:
-                self.emit_call(self._renamed_funcs[t.func.id], t.args)
+            if t.func.id in self.renamed_calls:
+                self.emit_call(self.renamed_calls[t.func.id], t.args)
                 return
             if t.func.id == "abort" and not t.args:
                 # C has no ``std::`` namespace; a standalone unit has the standard headers only. With the DaCe runtime

@@ -169,3 +169,22 @@ if __name__ == "__main__":
     import sys
 
     sys.exit(pytest.main([__file__]))
+
+
+def test_a_py_mod_in_a_subset_reads_back_as_itself():
+    """Reproducer: the subset's ``py_mod`` was an undefined function, which a serialized SDFG read back as ``Mod``."""
+    sdfg = dace.SDFG("py_mod_subset_round_trip")
+    sdfg.add_array("A", [8], dace.int64)
+    sdfg.add_array("B", [8], dace.int64)
+    sdfg.add_symbol("k", dace.int64)
+    state = sdfg.add_state(is_start_block=True)
+    me, mx = state.add_map("m", dict(i="0:8"))
+    t = state.add_tasklet("k", {"a"}, {"b"}, "b = a")
+    state.add_memlet_path(state.add_read("A"), me, t, dst_conn="a", memlet=dace.Memlet("A[PyMod(i - k, 8)]"))
+    state.add_memlet_path(t, mx, state.add_write("B"), src_conn="b", memlet=dace.Memlet("B[i]"))
+    _apply(sdfg)
+    (edge,) = state.in_edges(t)
+    assert "py_mod" in str(edge.data.subset)
+    first = sdfg.to_json()
+    assert dace.SDFG.from_json(first).to_json() == first
+    assert dace.symbolic.py_mod(-7, 3) == 2

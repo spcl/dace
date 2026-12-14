@@ -1,6 +1,7 @@
+# Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
 """Unit tests for :class:`InlineMultistateSDFG`.
 
-Covers shapes that ``MapToForLoop(inline_after=True)`` and the
+Covers shapes that ``MapToForLoop`` and the
 canonicalize pipeline rely on:
 
 * a pre/post tasklet pair that share an array name with the NSDFG but
@@ -149,7 +150,7 @@ def test_inline_lowers_non_identity_symbol_mapping_to_iedge_assignment():
     for e in sdfg.all_interstate_edges():
         if "M" in e.data.assignments:
             cleaned = str(e.data.assignments["M"]).replace(" ", "").replace("(", "").replace(")", "")
-            if "N//2" in cleaned or "int_floor(N,2)" in cleaned:
+            if "N//2" in cleaned or "py_floor(N,2)" in cleaned:
                 found = True
                 break
     assert found, "non-identity symbol_mapping entry must surface as iedge assignment"

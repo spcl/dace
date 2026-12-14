@@ -11,7 +11,7 @@ from dace import memlet as mm
 from dace.codegen.common import sym2cpp
 from dace.frontend.common import op_repository as oprepo
 from dace.libraries import hip_dialect
-from dace.libraries.blas import block, environments, gpu_dialect
+from dace.libraries.blas import block, environments
 from dace.libraries.blas.blas_helpers import (
     check_access,
     check_one_device,
@@ -687,8 +687,8 @@ def cuda_ctype(dtype: dtypes.typeclass) -> str:
 
 
 @dace.library.expansion
-class ExpandBatchedMatMulGPUBLAS(ExpandTransformation):
-    environments = []
+class ExpandBatchedMatMulCuBLAS(ExpandTransformation):
+    environments = [environments.cublas.cuBLAS]
 
     @classmethod
     def gathered_expansion(cls, node, state, sdfg):
@@ -747,7 +747,7 @@ class ExpandBatchedMatMulGPUBLAS(ExpandTransformation):
             fill.add_memlet_path(tasklet, exit_node, fill.add_write(data), src_conn=conn, memlet=memlet)
         tasklet.code = properties.CodeBlock("\n".join(code), dtypes.Language.CPP)
 
-        cdtype = cls.dialect.ctype(cuda_ctype(dtype))
+        cdtype = cuda_ctype(dtype)
         alpha = (
             f"{dtype.ctype}({node.alpha.real}, {node.alpha.imag})"
             if isinstance(node.alpha, complex)
@@ -758,9 +758,9 @@ class ExpandBatchedMatMulGPUBLAS(ExpandTransformation):
             if isinstance(node.beta, complex)
             else f"{dtype.ctype}({node.beta})"
         )
-        routine = cls.dialect.routine(f"{to_blastype(dtype.type)}gemmBatched")
+        routine = f"cublas{to_blastype(dtype.type)}gemmBatched"
         body = f"""{dtype.ctype} __alpha = {alpha}, __beta = {beta};
-{cls.dialect.check_error}({routine}({cls.dialect.handle}, {cls.dialect.op(ta)}, {cls.dialect.op(tb)},
+dace::blas::CheckCublasError({routine}(__dace_cublas_handle, CUBLAS_OP_{ta}, CUBLAS_OP_{tb},
     {sym2cpp(rows)}, {sym2cpp(cols)}, {sym2cpp(depth)}, ({cdtype} *)&__alpha,
     (const {cdtype} * const *)__in_ptr{x}, {sym2cpp(lda)}, (const {cdtype} * const *)__in_ptr{y}, {sym2cpp(ldb)},
     ({cdtype} *)&__beta, ({cdtype} * const *)__in_ptr_c, {sym2cpp(opt["ldc"])}, {batch}));"""
@@ -770,7 +770,7 @@ class ExpandBatchedMatMulGPUBLAS(ExpandTransformation):
             node.label + "_call",
             {f"__in_ptr{name}": pointer for name in operands},
             {"__c": dtypes.pointer(dtype)},
-            cls.environments[0].handle_setup_code(node) + gpu_dialect.host_scalar_mode(cls.dialect, body),
+            cls.environments[0].handle_setup_code(node) + blas_helpers.cublas_host_scalar_mode(body),
             language=dtypes.Language.CPP,
         )
         for name in operands:
@@ -820,7 +820,7 @@ class ExpandBatchedMatMulGPUBLAS(ExpandTransformation):
 
         dtype = cdesc.dtype.base_type
         func = f"{to_blastype(dtype.type)}gemm"
-        cdtype = cls.dialect.ctype(cuda_ctype(dtype))
+        cdtype = cuda_ctype(dtype)
 
         call_prefix = cls.environments[0].handle_setup_code(node)
         call_suffix = ""
@@ -838,13 +838,13 @@ class ExpandBatchedMatMulGPUBLAS(ExpandTransformation):
             beta_lit = f"{dtype.ctype}({node.beta})"
 
         # Set pointer mode to host
-        call_prefix += f"""{cls.dialect.check_error}(
-            {cls.dialect.set_pointer_mode}({cls.dialect.handle}, {cls.dialect.pointer_host}));
+        call_prefix += f"""dace::blas::CheckCublasError(
+            cublasSetPointerMode(__dace_cublas_handle, CUBLAS_POINTER_MODE_HOST));
             {dtype.ctype} alpha = {alpha_lit};
             {dtype.ctype} beta = {beta_lit};
             """
-        call_suffix += f"""
-    {cls.dialect.check_error}({cls.dialect.set_pointer_mode}({cls.dialect.handle}, {cls.dialect.pointer_device}));
+        call_suffix += """
+    dace::blas::CheckCublasError(cublasSetPointerMode(__dace_cublas_handle, CUBLAS_POINTER_MODE_DEVICE));
             """
         beta = f"({cdtype} *)&beta"
         alpha = f"({cdtype} *)&alpha"
@@ -855,8 +855,8 @@ class ExpandBatchedMatMulGPUBLAS(ExpandTransformation):
 
         # Matrix multiplication
         if node.compute_type is None and node.accumulator_type is None and node.algorithm is None:
-            call = f"""{cls.dialect.check_error}({cls.dialect.strided_batched(func)}({cls.dialect.handle},
-                {cls.dialect.op(opt["ta"])}, {cls.dialect.op(opt["tb"])},
+            call = f"""dace::blas::CheckCublasError(cublas{func}StridedBatched(__dace_cublas_handle,
+                CUBLAS_OP_{opt["ta"]}, CUBLAS_OP_{opt["tb"]},
                 {opt["M"]}, {opt["N"]}, {opt["K"]},
                 {opt["alpha"]},
                 ({opt["dtype"]}*){opt["array_prefix"]}{opt["x"]}, {opt["lda"]}, {opt["stride_a"]},
@@ -878,8 +878,8 @@ class ExpandBatchedMatMulGPUBLAS(ExpandTransformation):
                 algorithm = node.algorithm
 
             call = f"""
-            {cls.dialect.check_error}(cublasGemmStridedBatchedEx({cls.dialect.handle},
-                {cls.dialect.op(opt["ta"])}, {cls.dialect.op(opt["tb"])},
+            dace::blas::CheckCublasError(cublasGemmStridedBatchedEx(__dace_cublas_handle,
+                CUBLAS_OP_{opt["ta"]}, CUBLAS_OP_{opt["tb"]},
                 {opt["M"]}, {opt["N"]}, {opt["K"]},
                 {alpha},
                 {opt["array_prefix"]}{opt["x"]},
@@ -971,14 +971,8 @@ class ExpandBatchedMatMulGPUBLAS(ExpandTransformation):
         return tasklet
 
 
-@dace.library.expansion
-class ExpandBatchedMatMulCuBLAS(ExpandBatchedMatMulGPUBLAS):
-    environments = [environments.cublas.cuBLAS]
-    dialect = gpu_dialect.CUBLAS
-
-
 ExpandBatchedMatMulHipBLAS = hip_dialect.hip_expansion(
-    ExpandBatchedMatMulCuBLAS, environments.hipblas.hipBLAS, hip_dialect.BLAS
+    "ExpandBatchedMatMulHipBLAS", ExpandBatchedMatMulCuBLAS, environments.hipblas.hipBLAS, hip_dialect.BLAS
 )
 
 

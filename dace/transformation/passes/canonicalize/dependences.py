@@ -10,7 +10,6 @@ answers of ONE dependence analysis over a body or a pair of scopes.
 
 import enum
 import functools
-import heapq
 import math
 from dataclasses import dataclass
 from typing import Any
@@ -18,6 +17,7 @@ from typing import Any
 import sympy as sp
 
 from dace import SDFG, Memlet, subsets, symbolic
+from dace import graphlib as nx
 from dace.sdfg import nodes
 from dace.sdfg.graph import MultiConnectorEdge
 from dace.sdfg.state import (
@@ -852,55 +852,10 @@ def splits_cleanly(kind: DepKind, distance: tuple[sp.Basic, ...] | None) -> bool
     return all(symbolic.simplify(part).is_nonnegative is True for part in distance)
 
 
-def tarjan_sccs(count: int, successors: list[set[int]]) -> list[list[int]]:
-    """Strongly connected components in deterministic order."""
-    index_of: dict[int, int] = {}
-    lowlink: dict[int, int] = {}
-    on_stack: set[int] = set()
-    stack: list[int] = []
-    found: list[list[int]] = []
-    counter = 0
-    for root in range(count):
-        if root in index_of:
-            continue
-        index_of[root] = lowlink[root] = counter
-        counter += 1
-        stack.append(root)
-        on_stack.add(root)
-        work: list[tuple[int, list[int]]] = [(root, sorted(successors[root], reverse=True))]
-        while work:
-            node, rest = work[-1]
-            if rest:
-                target = rest.pop()
-                if target not in index_of:
-                    index_of[target] = lowlink[target] = counter
-                    counter += 1
-                    stack.append(target)
-                    on_stack.add(target)
-                    work.append((target, sorted(successors[target], reverse=True)))
-                elif target in on_stack:
-                    lowlink[node] = min(lowlink[node], index_of[target])
-            else:
-                work.pop()
-                if work:
-                    parent = work[-1][0]
-                    lowlink[parent] = min(lowlink[parent], lowlink[node])
-                if lowlink[node] == index_of[node]:
-                    part: list[int] = []
-                    while True:
-                        member = stack.pop()
-                        on_stack.discard(member)
-                        part.append(member)
-                        if member == node:
-                            break
-                    found.append(part)
-    return found
-
-
 def components(stmts: list[Statement], deps: list[Dependence]) -> list[list[int]]:
     """Statement groups one distributed loop each runs, in dependence order."""
-    count = len(stmts)
-    successors: list[set[int]] = [set() for _ in range(count)]
+    graph = nx.DiGraph()
+    graph.add_nodes_from(range(len(stmts)))
     for dep in deps:
         if dep.src == dep.dst:
             continue
@@ -912,36 +867,14 @@ def components(stmts: list[Statement], deps: list[Dependence]) -> list[list[int]
         ):
             # Read-ahead: the destination's loop runs first, reading the source's elements
             # before the source's loop writes them, as the fused loop reads them.
-            successors[dep.dst].add(dep.src)
+            graph.add_edge(dep.dst, dep.src)
             continue
-        successors[dep.src].add(dep.dst)
+        graph.add_edge(dep.src, dep.dst)
         if dep.kind != DepKind.OUTPUT and not splits_cleanly(dep.kind, dep.distance):
-            successors[dep.dst].add(dep.src)
-    parts = tarjan_sccs(count, successors)
-    comp_of = [-1] * count
-    for cid, part in enumerate(parts):
-        for member in part:
-            comp_of[member] = cid
-    first = [min(part) for part in parts]
-    after: list[set[int]] = [set() for _ in parts]
-    pending = [0] * len(parts)
-    for src in range(count):
-        for dst in successors[src]:
-            before, following = comp_of[src], comp_of[dst]
-            if before != following and following not in after[before]:
-                after[before].add(following)
-                pending[following] += 1
-    ready: list[tuple[int, int]] = [(first[cid], cid) for cid in range(len(parts)) if pending[cid] == 0]
-    heapq.heapify(ready)
-    ordered: list[list[int]] = []
-    while ready:
-        _, cid = heapq.heappop(ready)
-        ordered.append(sorted(parts[cid]))
-        for nxt in sorted(after[cid]):
-            pending[nxt] -= 1
-            if pending[nxt] == 0:
-                heapq.heappush(ready, (first[nxt], nxt))
-    return ordered
+            graph.add_edge(dep.dst, dep.src)
+    condensed = nx.condensation(graph)
+    members = {cid: sorted(condensed.nodes[cid]["members"]) for cid in condensed.nodes}
+    return [members[cid] for cid in nx.lexicographical_topological_sort(condensed, key=lambda cid: members[cid][0])]
 
 
 def holds_iteration(block: ControlFlowBlock) -> bool:

@@ -13,6 +13,7 @@ import islpy as isl
 import sympy
 
 from dace import SDFG, InterstateEdge, Memlet, data, dtypes, properties, subsets, symbolic
+from dace import graphlib as nx
 from dace.libraries.standard.nodes import scan
 from dace.optionals import required
 from dace.ordered import OrderedSet
@@ -1061,21 +1062,13 @@ def split_order(
 def topological_group_order(after: list[dict[int, None]]) -> list[int] | None:
     """``after[i]`` naming the groups that must follow group ``i``, the groups in a legal order, or ``None`` when the
     constraints contradict each other."""
-    pending = [0] * len(after)
-    for succs in after:
-        for j in succs:
-            pending[j] += 1
-    order: list[int] = []
-    ready = [i for i, n in enumerate(pending) if n == 0]
-    while ready:
-        i = min(ready)
-        ready.remove(i)
-        order.append(i)
-        for j in after[i]:
-            pending[j] -= 1
-            if pending[j] == 0:
-                ready.append(j)
-    return order if len(order) == len(after) else None
+    graph = nx.DiGraph()
+    graph.add_nodes_from(range(len(after)))
+    graph.add_edges_from((i, j) for i, succs in enumerate(after) for j in succs)
+    try:
+        return list(nx.lexicographical_topological_sort(graph))
+    except nx.NetworkXUnfeasible:
+        return None
 
 
 def merge_carried_groups(
@@ -1135,28 +1128,22 @@ def select_conditions(body: Body, out_names: list[str]) -> dict[str, str | None]
 def independent_groups(body: Body, out_names: list[str], in_names: dict[str, None]) -> list[dict[str, None]]:
     """Partition ``out_names`` so two outputs share a group iff their producer cones overlap."""
     dep = {oc: output_dependency(body, oc, in_names) for oc in out_names}
-    parent = {oc: oc for oc in out_names}
-
-    def find(x: str) -> str:
-        while parent[x] != x:
-            parent[x] = parent[parent[x]]
-            x = parent[x]
-        return x
+    uf = nx.UnionFind(out_names)
 
     for i, a in enumerate(out_names):
         for b in out_names[i + 1 :]:
             if any(s in dep[b] for s in dep[a]):
-                parent[find(a)] = find(b)
+                uf.union(a, b)
     # A converted select chain: arms selecting over one guard are one statement (a masked store each -- the value
     # the arm that does not run keeps), so the fission keeps them one loop rather than one loop per output.
     guards = select_conditions(body, out_names)
     for i, a in enumerate(out_names):
         for b in out_names[i + 1 :]:
             if guards[a] is not None and guards[a] == guards[b]:
-                parent[find(a)] = find(b)
+                uf.union(a, b)
     groups: dict[str, dict[str, None]] = {}
     for oc in out_names:
-        groups.setdefault(find(oc), {})[oc] = None
+        groups.setdefault(uf[oc], {})[oc] = None
     return list(groups.values())
 
 
@@ -1508,20 +1495,16 @@ def shared_inputs(state: SDFGState) -> list[nodes.AccessNode]:
 def statement_groups(state: SDFGState, shared: list[nodes.AccessNode]) -> list[list[nodes.Node]]:
     """The statements of ``state``, in node order: nodes joined by value edges, each node of ``shared`` added to every
     statement that reads it."""
-    parent: dict[nodes.Node, nodes.Node] = {n: n for n in state.nodes() if n not in shared}
-
-    def find(x: nodes.Node) -> nodes.Node:
-        while parent[x] is not x:
-            x = parent[x]
-        return x
+    members = OrderedSet(n for n in state.nodes() if n not in shared)
+    uf = nx.UnionFind(members)
 
     for e in value_edges(state.edges()):
-        if e.src in parent and e.dst in parent:
-            parent[find(e.src)] = find(e.dst)
+        if e.src in members and e.dst in members:
+            uf.union(e.src, e.dst)
     groups: dict[nodes.Node, list[nodes.Node]] = {}
     for n in state.nodes():
-        if n in parent:
-            groups.setdefault(find(n), []).append(n)
+        if n in members:
+            groups.setdefault(uf[n], []).append(n)
     return [grp + [n for n in shared if any(e.dst in grp for e in state.out_edges(n))] for grp in groups.values()]
 
 

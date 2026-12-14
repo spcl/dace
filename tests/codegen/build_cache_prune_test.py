@@ -102,3 +102,11 @@ def test_prune_on_missing_root_is_silent(tmp_path):
 
 if __name__ == "__main__":
     pytest.main([__file__])
+
+
+# Reproducer (never remove): a malformed DACE_BUILD_CACHE_MAX_MB was ignored, so the cache silently took its default
+# budget instead of the one the user asked for
+def test_a_malformed_budget_override_is_an_error(tmp_path, monkeypatch):
+    monkeypatch.setenv("DACE_BUILD_CACHE_MAX_MB", "2GB")
+    with pytest.raises(ValueError, match="DACE_BUILD_CACHE_MAX_MB"):
+        build_cache.budget(str(tmp_path))

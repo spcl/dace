@@ -28,7 +28,7 @@ def test_a_single_index_with_any_step_is_one_element():
     connector became a pointer the body then used as a value (HB conv_transpose3d_avg_pool_clamp_softmax_multiply,
     CPF hip: "invalid operands to binary expression ('float' and 'const float *')")."""
     i, p = (symbolic.pystr_to_symbolic(name) for name in ("i", "p"))
-    start = symbolic.pystr_to_symbolic("p * Max(0, i - 2) + int_floor(i, p)")
+    start = symbolic.pystr_to_symbolic("p * Max(0, i - 2) + py_floor(i, p)")
     subset = subsets.Range([(i * p + 1, i * p + 1, p), (i, i, -p), (start, start, p)])
     assert subset.size() == [1, 1, 1], subset.size()
     assert subset.num_elements() == 1

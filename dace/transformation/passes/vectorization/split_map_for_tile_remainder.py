@@ -248,9 +248,9 @@ class SplitMapForTileRemainder(ppl.Pass):
             if self.provably_divisible(lb, ub, W, facts):
                 continue
             trip = symbolic.simplify(ub - lb + 1)
-            # ``int_floor`` (not ``//``) -> C++ codegen emits integer division
+            # ``py_floor`` (not ``//``) -> C++ codegen emits integer division
             # (see SplitMapForVectorRemainder for the full rationale).
-            main_end = lb + (symbolic.int_floor(trip, W) * W) - 1
+            main_end = lb + (symbolic.py_floor(trip, W) * W) - 1
             # Slab for dim ``d`` = copy of interior-so-far with dim d set to tail.
             # Replicate BEFORE tightening dim d on the interior.
             scope_view = state.scope_subgraph(map_entry, include_entry=True, include_exit=True)

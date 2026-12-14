@@ -22,7 +22,7 @@ from dace.transformation.passes.gpu_specialization.codegen_preprocess_passes imp
 from dace.transformation.passes.gpu_specialization.column_lane_kernels import ColumnLaneKernels
 from dace.transformation.passes.gpu_specialization.contiguous_axis_to_threads import ContiguousAxisToThreads
 from dace.transformation.passes.gpu_specialization.dynamic_row_kernels import DynamicRowKernels
-from dace.transformation.passes.gpu_specialization.gpu_stream_scheduling import AutoGPUStreamScheduler
+from dace.transformation.passes.gpu_specialization.gpu_stream_scheduling import configured_stream_scheduler
 from dace.transformation.passes.gpu_specialization.gpu_stream_wiring import GPUStreamWiring
 from dace.transformation.passes.gpu_specialization.grid_stride_kernels import GridStrideKernels
 from dace.transformation.passes.gpu_specialization.kernel_loops_to_threads import KernelLoopsToThreads
@@ -96,7 +96,7 @@ class GPUCodegenPreprocessPipeline(Pipeline):
         #   * InsertMemoryEngineBulkCopies (optional) and InsertAsyncWaits after InsertExplicitCopies, which creates
         #     the copy nodes, and before ExpandLibraryNodes and AddThreadBlockMaps: the memory engine rejects a copy
         #     inside a thread-block map
-        #   * AutoGPUStreamScheduler (with its dependency SplitStateByGPUClass) and GPUStreamWiring right after
+        #   * The configured stream scheduler (auto depends on SplitStateByGPUClass) and GPUStreamWiring right after
         #     InsertExplicitCopies; ExpandLibraryNodes after them carries each library node's stream onto its expansion
         #   * SequentialMegakernelBodies after ExpandLibraryNodes and before AddThreadBlockMaps: an expansion or the
         #     default schedule can put a thread-block map in a megakernel, which would then go untiled
@@ -109,7 +109,7 @@ class GPUCodegenPreprocessPipeline(Pipeline):
         #   * PrivatizeScatterPerBlock after GridStrideKernels and DemoteKernelInternalArraysToScalars: it
         #     grid-strides the kernels it privatizes, and only codegen addresses its buffers
         #   * ReinferConnectorTypes last
-        strategy = AutoGPUStreamScheduler()
+        strategy = configured_stream_scheduler()
         scalar_promotion = PromoteScalarOutputsToArrays()
         scalar_promotion.gpu = True
         if memory_engine_copies is None:

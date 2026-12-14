@@ -1784,6 +1784,34 @@ class SDFGState(OrderedMultiDiConnectorGraph[nd.Node, mm.Memlet], ControlFlowBlo
             )
         )
 
+    def tokenize_code_orders(self) -> None:
+        """Replaces each empty edge between two code nodes of one scope with a token pair, the form such an order
+        takes; loading an SDFG does the same, so a state left with the edge would not save back to the same file. An
+        edge stays empty where its node, inside a scope, would keep no edge but tokens."""
+        scope = self.scope_dict()
+        orders = [
+            edge
+            for edge in self.edges()
+            if edge.data.is_empty()
+            and isinstance(edge.src, nd.CodeNode)
+            and isinstance(edge.dst, nd.CodeNode)
+            and edge.src is not edge.dst
+            and scope[edge.src] == scope[edge.dst]
+        ]
+        candidates = set(orders)
+
+        def anchored(node: nd.Node) -> bool:
+            # Validation needs a node inside a scope to keep one edge that is not a token's
+            tokens = self.adjacent_tokens(node)
+            return scope[node] is None or any(
+                e not in candidates and e.src not in tokens and e.dst not in tokens for e in self.all_edges(node)
+            )
+
+        for edge in orders:
+            if anchored(edge.src) and anchored(edge.dst):
+                self.add_dependency(edge.src, edge.dst)
+                self.remove_edge(edge)
+
     def add_order(self, src: nd.Node, dst: nd.Node) -> None:
         """Orders ``src`` before ``dst``: a token pair between two code nodes of one scope, an empty edge otherwise."""
         if isinstance(src, nd.CodeNode) and isinstance(dst, nd.CodeNode):
@@ -2081,10 +2109,11 @@ class SDFGState(OrderedMultiDiConnectorGraph[nd.Node, mm.Memlet], ControlFlowBlo
             raise TypeError(f"Memlet is not of type Memlet (type: {str(type(memlet))})")
 
         # A library node with one fixed data connector per side (``Reduce``'s ``_in``/``_out``) is wired unnamed
-        # where it declares none (main); bind such a data edge to that connector.
-        if u_connector is None and not memlet.is_empty():
+        # where it declares none (main); bind such a data edge to that connector. An ordering token stays unnamed.
+        is_token = self.sdfg is not None and isinstance(self.sdfg.arrays.get(memlet.data), dt.NonMaterial)
+        if u_connector is None and not memlet.is_empty() and not is_token:
             u_connector = self.sole_fixed_connector(u, outgoing=True)
-        if v_connector is None and not memlet.is_empty():
+        if v_connector is None and not memlet.is_empty() and not is_token:
             v_connector = self.sole_fixed_connector(v, outgoing=False)
         if u_connector and isinstance(u, nd.AccessNode) and u_connector not in u.out_connectors:
             u.add_out_connector(u_connector, force=True)
@@ -3479,8 +3508,17 @@ def numeric_expression(value: Any) -> sympy.Expr | None:
         expression = value if isinstance(value, sympy.Basic) else symbolic.pystr_to_symbolic(str(value))
     except (TypeError, ValueError, SyntaxError, sympy.SympifyError):
         return None
-    # A sympy Symbol is also a Boolean, so test for the boolean forms, not for Boolean
-    boolean = (sympy.core.relational.Relational, sympy.logic.boolalg.BooleanFunction, sympy.logic.boolalg.BooleanAtom)
+    # A sympy Symbol is also a Boolean, so test for the boolean forms, not for Boolean. DaCe's ``OR``, ``AND``, ``Is``
+    # and ``IsNot`` are functions, so Expr: a solve that substitutes into one meets sympy's ``True``
+    boolean = (
+        sympy.core.relational.Relational,
+        sympy.logic.boolalg.BooleanFunction,
+        sympy.logic.boolalg.BooleanAtom,
+        symbolic.OR,
+        symbolic.AND,
+        symbolic.Is,
+        symbolic.IsNot,
+    )
     if not isinstance(expression, sympy.Expr) or isinstance(expression, boolean):
         return None
     return expression

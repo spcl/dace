@@ -110,9 +110,10 @@ class SolverFacts:
         reads = {str(a.args[0]) for a in expanded.atoms(symbolic.Subscript)}
         return expr if reads & self.written_data() else expanded
 
-    def array_facts(self, names: set[str]) -> list[array_facts.Fact]:
+    def array_facts(self, names: set[str]) -> list[tuple[str, array_facts.Fact]]:
+        """``(array, fact)`` for every fact known of the arrays ``names`` the loop does not write."""
         self.written_data()
-        found: list[array_facts.Fact] = []
+        found: list[tuple[str, array_facts.Fact]] = []
         for name in sorted(names - self.written):
             if name not in self.known:
                 with canon_stats.timed("z3", self.loop):

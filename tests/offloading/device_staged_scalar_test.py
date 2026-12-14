@@ -29,6 +29,8 @@ def staged_running_max() -> dace.SDFG:
         {"y": dace.Memlet("b[i]")},
         external_edges=True,
     )
+    # ``out`` is overwritten before ``old`` is read, so ``old`` must hold the value it staged: nothing forwards it away
+    body.add_mapped_tasklet("reset", {"j": "0:1"}, {}, "z = 0.0", {"z": dace.Memlet("out[j]")}, external_edges=True)
     final = sdfg.add_state_after(body, "final")
     tasklet = final.add_tasklet("set_max", {"s", "m"}, {"o"}, "o = max(s, m)")
     final.add_edge(final.add_access("old"), None, tasklet, "s", dace.Memlet("old[0]"))

@@ -349,7 +349,7 @@ class MapFusionHorizontal(transformation.SingleStateTransformation):
         # Now that both bodies live in the same scope the per-iteration ordering can be
         #  expressed. Adding the edges earlier would have made them cross a scope boundary.
         for first_node, second_node in inner_ordering_pairs:
-            graph.add_nedge(first_node, second_node, dace.Memlet())
+            graph.add_order(first_node, second_node)
 
         # If we have "consolidated" edges, i.e. reused existing edges, then the set
         #  of that might have expanded, thus we have to propagate them. However,

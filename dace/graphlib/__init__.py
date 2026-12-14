@@ -28,6 +28,9 @@ __all__ = [
     "weakly_connected_components",
     "weakly_connected_component",
     "topological_sort",
+    "lexicographical_topological_sort",
+    "condensation",
+    "UnionFind",
     "simple_cycles",
     "find_cycle",
     "is_directed_acyclic_graph",
@@ -89,6 +92,17 @@ def weakly_connected_component(G: networkx.Graph, node: Any) -> KeysView[Any]:
 
 def topological_sort(G: networkx.Graph) -> Iterable[Any]:
     return networkx.topological_sort(G)
+
+
+def lexicographical_topological_sort(G: networkx.Graph, key: Callable[[Any], Any] | None = None) -> Iterable[Any]:
+    return networkx.lexicographical_topological_sort(G, key)
+
+
+def condensation(G: networkx.DiGraph, scc: Iterable[set[Any]] | None = None) -> networkx.DiGraph:
+    return networkx.condensation(G, scc)
+
+
+UnionFind = networkx.utils.UnionFind
 
 
 def simple_cycles(G: networkx.Graph) -> Iterable[list[Any]]:

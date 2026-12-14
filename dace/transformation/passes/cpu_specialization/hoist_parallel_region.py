@@ -69,8 +69,8 @@ refused where it cannot:
   ``MergeLibraryNode``, a ``FillLibraryNode``) is expanded into that map and shared out;
 - a ``Reduce`` over provably few elements (:func:`small_reduction`, ``np.sum`` of a 3-vector) is a statement
   like a tasklet: it runs sequentially in a one-iteration ``CPU_Multicore`` map, once, with a barrier after.
-  Refused, it cost ``newdxx_g`` its team: the atom loop the ``eigqts`` fusion produced ran its ``ngms`` maps
-  as per-atom ``parallel for`` and its hot ``ih`` map on one thread (12x on 72 cores, spcl/NestForge#78);
+  Refused, an atom loop (``newdxx_g``) runs its small maps as per-atom ``parallel for`` and its hot map on one
+  thread;
 - any other library node, and any nested SDFG, is refused.
 
 :func:`share_out_bulk_statements` makes the repairs. A loop is hoisted only if it already holds a
@@ -85,7 +85,7 @@ rewrite free: they never leave their ``omp for``. It is wrong for a transient th
 from one ``omp for`` to the NEXT, and such a transient is recognisable without any dataflow
 analysis, because value passing between two map scopes has to go through an access node at the
 state's TOP level. Those stay in the enclosing SDFG and cross into the nest as connectors
-(:func:`handed_between_scopes`), so they are allocated before the region opens and the team shares
+(:func:`top_level_loop_locals`), so they are allocated before the region opens and the team shares
 them; a ``Persistent`` / ``Global`` one lives in the state struct and is shared already.
 
 Not done here, deliberately

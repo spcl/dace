@@ -364,13 +364,13 @@ def test_a_column_major_row_scratch_read_through_a_view_keeps_its_extent():
 
 
 def two_spellings_state(name: str) -> tuple[dace.SDFGState, list]:
-    """Two edges naming ``t[i, 0:(K - 1) // 2 + 1]``: one parsed (``int_floor``), one built with Python's ``//``."""
+    """Two edges naming ``t[i, 0:(K - 1) // 2 + 1]``: one parsed (``py_floor``), one built with Python's ``//``."""
     sdfg = dace.SDFG(name)
     sdfg.add_array("A", [N, K], dace.float64)
     sdfg.add_transient("t", [N, K], dace.float64)
     state = sdfg.add_state()
     i = dace.symbol("i")
-    parsed = dace.Memlet("t[i, 0:(K - 1) // 2 + 1]")
+    parsed = dace.Memlet("t[i, 0:py_floor(K - 1, 2) + 1]")
     built = dace.Memlet(data="t", subset=dace.subsets.Range([(i, i, 1), (0, (K - 1) // 2, 1)]))
     t = state.add_access("t")
     first = state.add_edge(state.add_read("A"), None, t, None, parsed)

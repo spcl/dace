@@ -214,7 +214,7 @@ def test_a_map_runs_over_a_symbolic_read_half_alone():
     sdfg = read_half.to_sdfg(simplify=True)
     assert EliminateDeadStores().apply_pass(sdfg, {}) == 1
     ends = sorted(str(n.map.range[0][1]) for n, parent in sdfg.all_nodes_recursive() if isinstance(n, nodes.MapEntry))
-    assert ends == ["int_floor(N, 2) - 1"] * 2
+    assert ends == ["py_floor(N, 2) - 1"] * 2
     a = np.random.rand(7)
     out = np.zeros(7)
     sdfg(a=a, out=out, N=7)

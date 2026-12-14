@@ -9,8 +9,10 @@ than 1 are the lanes of the tile it makes, of which there are one to three dims 
 register array, ``dace.define_local([8], dace.float64, storage=dace.StorageType.Register)``. A call takes tiles or
 windows, copying a window into a new tile first, and returns a new tile.
 
-Tile nodes are supported by the new code generators: ``compiler.cpu.implementation: experimental_readable`` and
-``compiler.cuda.implementation: experimental``.
+Tile nodes need the experimental code generators, ``compiler.cpu.implementation: experimental_readable`` and
+``compiler.cuda.implementation: experimental``, which are the defaults. ``compiler.cuda.tile_backend`` picks how a GPU
+kernel over ``BLOCK`` nodes is written: ``block`` (the default) spreads each tile over the threads of a block, and
+``cuda_tile`` writes a CUDA Tile C++ kernel.
 
 Who runs a tile
 ---------------
@@ -39,13 +41,13 @@ Barriers
 :class:`~dace.transformation.passes.tile_synchronization.InsertTileSync` runs before the tile nodes expand. Every
 write of a tile leaves a token for the subset it wrote and the threads that wrote each element. Walking the kernel in
 program order, the first node that reads the subset on other threads -- an ``mma`` reading its operands, a ``sum``,
-plain code -- gets a :class:`~dace.libraries.standard.nodes.barrier.Barrier` before it, the latest point the write can
+plain code -- gets a :class:`~dace.libraries.standard.nodes.sync.Sync` barrier before it, the latest point the write can
 be waited for; one barrier settles every token. A node that overwrites a subset other threads still read waits too, and
 a loop body is walked again from what its end leaves, which places the barrier the next iteration needs. Accesses that
 keep every element on its thread (an elementwise chain over one tile) need none. Tokens are per subset, so the slots of
 a circular buffer wait only for themselves.
 
-A ``Barrier`` waits for a warp, a thread block or the grid (:class:`~dace.libraries.standard.nodes.barrier.SyncScope`)
+A ``Sync`` node waits for a warp, a thread block or the grid (:class:`~dace.libraries.standard.nodes.sync.SyncScope`)
 and lowers to ``__syncwarp()``, ``__syncthreads()`` or, on AMD, the wavefront barrier; on a CPU it is nothing.
 
 Calls

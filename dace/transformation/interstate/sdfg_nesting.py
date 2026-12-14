@@ -287,7 +287,7 @@ class InlineSDFG(transformation.SingleStateTransformation):
         return all(istr == ostr for istr, ostr in zip(istrides, ostrides))
 
     @staticmethod
-    def inlinable_shared_connectors(
+    def _shared_connectors(
         state: SDFGState, sdfg: SDFG, nested_sdfg: nodes.NestedSDFG, candidates: set[str]
     ) -> set[str]:
         """
@@ -335,11 +335,11 @@ class InlineSDFG(transformation.SingleStateTransformation):
         return result
 
     @staticmethod
-    def can_drop_shared_paths(
+    def _can_drop_shared_paths(
         state: SDFGState, nested_sdfg: nodes.NestedSDFG, conn: str, no_source: bool, no_sink: bool
     ) -> bool:
         """
-        Checks whether a shared input/output connector (see ``inlinable_shared_connectors``) without a source (or sink) access
+        Checks whether a shared input/output connector (see ``_shared_connectors``) without a source (or sink) access
         node in the nested SDFG can be inlined. In that case, the outer input (or output) memlet path of the connector
         is removed upon inlining and the inner access nodes become access nodes of the outer container. This is only
         safe if no outer dataflow has to be ordered before (or after) the inlined nodes through that path.
@@ -411,7 +411,7 @@ class InlineSDFG(transformation.SingleStateTransformation):
         ):
             return False
 
-        shared_connectors = self.inlinable_shared_connectors(graph, sdfg, nested_sdfg, in_connectors & out_connectors)
+        shared_connectors = self._shared_connectors(graph, sdfg, nested_sdfg, in_connectors & out_connectors)
 
         # Ensure an in/out connector bound to two windows is not read back after its write (if in a scope), and ensure
         # no two connectors are directly connected to each other. An output-only connector read back keeps its path
@@ -506,7 +506,7 @@ class InlineSDFG(transformation.SingleStateTransformation):
         # A shared connector may lack a source or sink access node, if its outer path can be dropped safely
         for conn in shared_connectors & ((in_connectors - valid_inpconns) | (out_connectors - valid_outconns)):
             no_source, no_sink = conn not in valid_inpconns, conn not in valid_outconns
-            if not self.can_drop_shared_paths(graph, nested_sdfg, conn, no_source, no_sink):
+            if not self._can_drop_shared_paths(graph, nested_sdfg, conn, no_source, no_sink):
                 return False
             valid_inpconns.add(conn)
             valid_outconns.add(conn)
@@ -1039,12 +1039,13 @@ class InlineSDFG(transformation.SingleStateTransformation):
 
         # If source/sink node is not connected to a source/destination access
         # node, and the nested SDFG is in a scope, connect to scope with empty
-        # memlets
+        # memlets. A token anchors no node in a scope, so a code node with only tokens on a side counts as unconnected.
         if nsdfg_scope_entry is not None:
             for node in subgraph.nodes():
-                if state.in_degree(node) == 0:
+                tokens = state.adjacent_tokens(node)
+                if all(e.src in tokens for e in state.in_edges(node)):
                     state.add_edge(nsdfg_scope_entry, None, node, None, Memlet())
-                if state.out_degree(node) == 0:
+                if all(e.dst in tokens for e in state.out_edges(node)):
                     state.add_edge(node, None, nsdfg_scope_exit, None, Memlet())
 
         # Replace nested SDFG parents with new SDFG
@@ -1157,6 +1158,8 @@ class InlineSDFG(transformation.SingleStateTransformation):
         for dnode in state.data_nodes():
             if state.degree(dnode) == 0 and dnode not in isolated_nodes:
                 state.remove_node(dnode)
+        # The ordering tasklets standing in for boundary nodes can now meet another code node of one scope
+        state.tokenize_code_orders()
 
     @staticmethod
     def _order_carriers(nstate: SDFGState, connectors: set[str]) -> list[nodes.AccessNode]:

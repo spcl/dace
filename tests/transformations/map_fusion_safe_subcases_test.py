@@ -1,6 +1,6 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
 """Sub-cases of ``MapFusionVertical`` refusals that are provably safe: an intermediate read again past the fused Map,
-and two Maps whose ranges spell one extent as ``int_floor(x, 2)`` and ``floor(x/2)``."""
+and two Maps whose ranges spell one extent as ``py_floor(x, 2)`` and ``floor(x/2)``."""
 
 import numpy as np
 import sympy
@@ -106,16 +106,18 @@ def test_an_intermediate_written_again_only_past_the_second_map_stays_refused():
     assert not fusable(sdfg, first_exit, second_entry, relaxed=True)
 
 
-def test_floor_and_int_floor_spell_one_range():
-    parsed = subsets.Range.from_string("0:H//2")[0]
+def test_floor_and_py_floor_spell_one_range():
+    parsed = subsets.Range.from_string("0:py_floor(H, 2)")[0]
     python = (0, sympy.floor(H / 2) - 1, 1)
     assert parsed != python
     assert mfhelper.same_range(parsed, python)
     assert not mfhelper.same_range(parsed, (0, sympy.floor(H / 3) - 1, 1))
+    # ``//`` in a string is C's truncation, which is another extent where ``H`` may be negative
+    assert not mfhelper.same_range(subsets.Range.from_string("0:H//2")[0], python)
 
 
 def spelled_sdfg(name: str, divisor: int) -> dace.SDFG:
-    """``T[i] = A[i] + 1`` over ``0:H//2`` (``int_floor``), then ``B[j] = 2 T[j]`` over ``floor(H/divisor)``."""
+    """``T[i] = A[i] + 1`` over ``0:H//2`` (``py_floor``), then ``B[j] = 2 T[j]`` over ``floor(H/divisor)``."""
     sdfg = dace.SDFG(name)
     state = sdfg.add_state(is_start_block=True)
     sdfg.add_array("A", (H,), dace.float64)
@@ -124,7 +126,7 @@ def spelled_sdfg(name: str, divisor: int) -> dace.SDFG:
     t = state.add_access("T")
     state.add_mapped_tasklet(
         "first",
-        {"i": "0:H//2"},
+        {"i": "0:py_floor(H, 2)"},
         inputs={"__a": Memlet("A[i]")},
         code="__t = __a + 1.0",
         outputs={"__t": Memlet("T[i]")},
@@ -133,7 +135,7 @@ def spelled_sdfg(name: str, divisor: int) -> dace.SDFG:
     )
     tasklet, entry, exit_node = state.add_mapped_tasklet(
         "second",
-        {"j": "0:H//2"},
+        {"j": "0:py_floor(H, 2)"},
         inputs={"__t": Memlet("T[j]")},
         code="__b = 2.0 * __t",
         outputs={"__b": Memlet("B[j]")},

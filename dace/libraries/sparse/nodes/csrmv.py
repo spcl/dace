@@ -628,7 +628,7 @@ class CSRMV(dace.sdfg.nodes.LibraryNode):
                 subset.squeeze()
                 size_in_c = subset.size()
 
-        out_edges = state.out_edges(self)
+        out_edges = [e for e in state.out_edges(self) if not e.data.is_empty()]  # ordering edges carry no operand
         if len(out_edges) != 1:
             raise ValueError("Expected exactly one output from matrix-vector product")
         if len(size_a_rowptr) != 1 or len(size_a_cols) != 1 or len(size_a_vals) != 1:

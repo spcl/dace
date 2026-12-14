@@ -3035,7 +3035,7 @@ def _get_used_symbols_impl(
         raise Exception(f"Unsupported scope type for get_constant_data: {type(scope)}")
 
 
-def specialize_scalar_impl(root: "dace.SDFG", sdfg: "dace.SDFG", scalars: dict[str, float | int | str]):
+def _specialize_scalar_impl(root: "dace.SDFG", sdfg: "dace.SDFG", scalars: dict[str, float | int | str]):
     # This function replaces the scalars named by <scalars> with their constant values
     # A scalar can appear on:
     # 1. Interstate Edge
@@ -3198,7 +3198,7 @@ def specialize_scalar_impl(root: "dace.SDFG", sdfg: "dace.SDFG", scalars: dict[s
         # By connector: one scalar can feed several
         inner = {ie.dst_conn: scalars[ie.data.data] for ie in in_edges if ie.data.data in scalars}
         if inner:
-            specialize_scalar_impl(root, nsdfg_node.sdfg, inner)
+            _specialize_scalar_impl(root, nsdfg_node.sdfg, inner)
 
 
 def values_interact(values: dict[str, float | int | str]) -> bool:
@@ -3258,10 +3258,10 @@ def specialize_scalars(sdfg: "dace.SDFG", values: Mapping[str, float | int | str
     if values_interact(scalars):
         # Cannot fold into one pass without changing the result -- keep the sequential meaning.
         for name, val in scalars.items():
-            specialize_scalar_impl(sdfg, sdfg, {name: val})
+            _specialize_scalar_impl(sdfg, sdfg, {name: val})
         return
 
-    specialize_scalar_impl(sdfg, sdfg, scalars)
+    _specialize_scalar_impl(sdfg, sdfg, scalars)
 
 
 def specialize_symbol(sdfg: "dace.SDFG", symbol_name: str, value: float | int | str):
@@ -3432,6 +3432,11 @@ def scalar_like(desc: dt.Data | None) -> bool:
     return isinstance(desc, dt.Scalar) or (isinstance(desc, dt.Array) and tuple(desc.shape) == (1,))
 
 
+def is_token_node(state: SDFGState, node: Node) -> bool:
+    """Whether ``node`` is the access node of an ordering token (a non-material container)."""
+    return isinstance(node, nd.AccessNode) and isinstance(state.sdfg.arrays.get(node.data), dt.NonMaterial)
+
+
 #: An edge of a dataflow state that carries a value.
 ValueEdge = MultiConnectorEdge[mm.Memlet]
 
@@ -3442,13 +3447,13 @@ def value_edges(edges: Iterable[MultiConnectorEdge[mm.Memlet]]) -> list[ValueEdg
 
 
 def data_in_edges(state: SDFGState, node: Node) -> list[MultiConnectorEdge]:
-    """The in-edges of ``node`` that carry data (no empty ordering memlets)."""
-    return [e for e in state.in_edges(node) if not e.data.is_empty()]
+    """The in-edges of ``node`` that carry data: no empty ordering memlet, no edge from an ordering token."""
+    return [e for e in state.in_edges(node) if not e.data.is_empty() and not is_token_node(state, e.src)]
 
 
 def data_out_edges(state: SDFGState, node: Node) -> list[MultiConnectorEdge]:
-    """The out-edges of ``node`` that carry data (no empty ordering memlets)."""
-    return [e for e in state.out_edges(node) if not e.data.is_empty()]
+    """The out-edges of ``node`` that carry data: no empty ordering memlet, no edge into an ordering token."""
+    return [e for e in state.out_edges(node) if not e.data.is_empty() and not is_token_node(state, e.dst)]
 
 
 def enclosing_loops(

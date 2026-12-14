@@ -29,6 +29,6 @@ repos:
     # needed) checks only lines this commit adds, so pre-existing `_private` code is untouched.
     - id: no-leading-underscore-names
       name: no leading-underscore names / redundant import aliases (added lines)
-      entry: python tools/check_names.py
+      entry: python tools/check_names.py --known-from origin/main
       language: system
       files: '\.py$'

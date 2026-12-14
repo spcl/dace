@@ -89,7 +89,7 @@ class NormalizeNegativeStride(ppl.Pass):
         if read_after_loop(loop, loop.loop_variable):
             return False
         try:
-            trip = symbolic.simplify(symbolic.int_floor(start - end, -stride) + 1)
+            trip = symbolic.simplify(symbolic.py_floor(start - end, -stride) + 1)
         except Exception:
             return False
 

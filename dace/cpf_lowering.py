@@ -1739,7 +1739,8 @@ HIP_BASE_HEADERS: tuple[str, ...] = (
 #: What a CUDA unit adds to :data:`BASE_HEADERS`, on the same footing: both ship with the CUDA toolkit.
 #: Cooperative groups carry a megakernel's grid barrier (``Sync`` of the grid scope). The ``<cuda/std/...>``
 #: headers (libcu++, part of CCCL) carry the ``__host__ __device__`` complex type and math the device unit
-#: spells its kernels with (:func:`cuda_std_spell_out`).
+#: spells its kernels with (:func:`cuda_std_spell_out`). Only headers libcu++ has shipped since CUDA 12.0:
+#: ``<cuda/std/cstdlib>`` came later, and ``<cuda/std/cmath>`` already holds the integer ``abs``.
 CUDA_BASE_HEADERS: tuple[str, ...] = (
     "<cuda_runtime.h>",
     "<cuda_bf16.h>",
@@ -1747,7 +1748,6 @@ CUDA_BASE_HEADERS: tuple[str, ...] = (
     "<cooperative_groups.h>",
     "<cuda/std/complex>",
     "<cuda/std/cmath>",
-    "<cuda/std/cstdlib>",
     "<cuda/std/limits>",
 )
 
@@ -5428,8 +5428,10 @@ VENDOR_LIBRARIES: dict[str, VendorLibrary] = {
         wrapper=FFT_PLANS_WRAPPER,
         families=("cufft",),
     ),
-    # hipBLAS and hipSOLVER take the cuBLAS and cuSOLVER wrappers, which spell their HIP counterparts under WITH_HIP.
-    "hipBLAS": VendorLibrary((), ("-lhipblas",), wrapper="libraries/blas/include/dace_cublas.h", families=("hipblas",)),
+    # hipSOLVER takes the cuSOLVER wrapper, which spells its HIP counterparts under WITH_HIP. hipBLAS has its own.
+    "hipBLAS": VendorLibrary(
+        (), ("-lhipblas",), wrapper="libraries/blas/include/dace_hipblas.h", families=("hipblas",)
+    ),
     "hipSolverDn": VendorLibrary(
         (), ("-lhipsolver",), wrapper="libraries/lapack/include/dace_cusolverdn.h", families=("hipsolver",)
     ),

@@ -96,7 +96,7 @@ class GenerateTileIterationMask(ppl.Pass):
         # The body NSDFG should exist inside the scope (NestInnermost runs first).
         body_nsdfgs = [n for n in scope if isinstance(n, dace.nodes.NestedSDFG)]
         if not body_nsdfgs:
-            # Defensive: unnested kernels shouldn't occur under walker-primary pipeline.
+            # Defensive: unnested kernels do not occur in the tile pipeline.
             return False
         body_nsdfg = body_nsdfgs[0]
         inner_sdfg = body_nsdfg.sdfg

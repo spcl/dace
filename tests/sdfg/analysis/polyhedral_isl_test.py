@@ -28,10 +28,10 @@ def test_to_isl_affine_renders_and_isl_parses():
 
 
 def test_to_isl_int_floor_maps_to_floor_and_parses():
-    """``int_floor(N, 8)`` renders to a native ISL ``floor(.../8)`` and parses."""
-    rendered = poly.render_affine(p("int_floor(N, 8)"), poly.build_name_map([], ["N"]))
+    """``py_floor(N, 8)`` renders to a native ISL ``floor(.../8)`` and parses."""
+    rendered = poly.render_affine(p("py_floor(N, 8)"), poly.build_name_map([], ["N"]))
     assert "floor(" in rendered
-    s, _ = poly.make_set(["i"], ["N"], [p("i - int_floor(N, 8)")])
+    s, unused = poly.make_set(["i"], ["N"], [p("i - py_floor(N, 8)")])
     assert isinstance(s, isl.Set)
 
 
@@ -82,9 +82,9 @@ def test_to_isl_non_integer_coefficient_raises():
 
 
 def test_to_isl_symbolic_divisor_raises():
-    """A symbolic div/mod divisor (``int_floor(N, M)``) is refused with ``ValueError``."""
+    """A symbolic div/mod divisor (``py_floor(N, M)``) is refused with ``ValueError``."""
     with pytest.raises(ValueError):
-        poly.to_isl(p("int_floor(N, M)"))
+        poly.to_isl(p("py_floor(N, M)"))
 
 
 # is_domain_empty
@@ -102,13 +102,13 @@ def test_is_domain_empty_satisfiable_is_not_empty():
 
 def test_is_domain_empty_s114_constraint_list_returns_bool_without_raising():
     """Regression lock for the s114 fix: a quasi-affine domain carrying
-    ``int_floor`` and a strided constraint returns a plain ``bool`` and does not
+    ``py_floor`` and a strided constraint returns a plain ``bool`` and does not
     raise on the render."""
     dims = ["_loop_it_0", "_loop_it_1"]
     params = ["LEN_2D"]
     cons = [
         p("_loop_it_0"),
-        p("-_loop_it_0 + int_floor(LEN_2D, 8) - 1"),
+        p("-_loop_it_0 + py_floor(LEN_2D, 8) - 1"),
         p("_loop_it_1"),
         p("8*_loop_it_0 - _loop_it_1 - 1"),
         p("-_loop_it_0 + _loop_it_1"),
@@ -148,13 +148,13 @@ def test_classify_dim_positive_non_unit_coefficient_is_ceil_lower_bound():
 
 def test_classify_dim_negative_non_unit_coefficient_is_floor_upper_bound():
     """``7 - 2*i >= 0`` => ``i <= floor(7/2)`` -- a negative non-unit coefficient is
-    an exact integer-division upper bound (``int_floor``)."""
-    from dace.symbolic import int_floor
+    an exact integer-division upper bound (``py_floor``)."""
+    from dace.symbolic import py_floor
 
     lo, hi, ok = poly.classify_dim(p("7 - 2*i"), p("i"))
     assert ok is True
     assert not lo
-    assert len(hi) == 1 and hi[0] == int_floor(p("7"), p("2"))
+    assert len(hi) == 1 and hi[0] == py_floor(p("7"), p("2"))
 
 
 # constraint_to_sympy

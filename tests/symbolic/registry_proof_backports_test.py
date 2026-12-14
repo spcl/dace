@@ -27,7 +27,7 @@ def test_a_case_split_over_a_clamp_of_a_division_is_decided():
     """``min(x, N - 1) <= max(x, 0)`` for ``x = N // 2``: the case relations hold a division, which the solver
     cannot solve for, but the claim holds for every value of ``x`` and so for this one."""
     n = symbolic.symbol("N")
-    x = symbolic.int_floor(n, 2)
+    x = symbolic.py_floor(n, 2)
     assert symbolic.provably_le(sympy.Min(x, n - 1), sympy.Max(x, 0), Facts.none())
 
 

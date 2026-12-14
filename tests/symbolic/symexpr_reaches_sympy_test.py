@@ -28,8 +28,8 @@ def test_slot_divides_each_form_of_a_symexpr_bound():
     N = symbolic.symbol("N")
     got = slot(SymExpr(N, 2 * N), SymExpr(2, 3))
     assert isinstance(got, SymExpr)
-    assert got.expr == symbolic.int_floor(N, 2)
-    assert got.approx == symbolic.int_floor(2 * N, 3)
+    assert got.expr == symbolic.py_floor(N, 2)
+    assert got.approx == symbolic.py_floor(2 * N, 3)
 
 
 def test_slot_of_a_unit_step_keeps_the_symexpr_offset():

@@ -1,5 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
-"""One integer-division spelling: ``int_floor`` in symbolic code, truncation on interstate edges."""
+"""One integer-division spelling: ``py_floor`` in symbolic code, truncation on interstate edges."""
 
 import ast
 from typing import Any
@@ -18,7 +18,7 @@ from dace.transformation.passes.scalar_to_symbol import truncate_integer_divisio
 
 
 def normalize(expr: symbolic.SymbolicType) -> symbolic.SymbolicType:
-    """``expr`` with every ``sympy.floor`` replaced by the equivalent ``int_floor``."""
+    """``expr`` with every ``sympy.floor`` replaced by the equivalent ``py_floor``."""
     if not isinstance(expr, sympy.Basic):
         return expr
     floors = expr.atoms(sympy.floor)
@@ -27,11 +27,11 @@ def normalize(expr: symbolic.SymbolicType) -> symbolic.SymbolicType:
     replacements = {}
     for node in floors:
         numerator, denominator = as_expr(sympy.together(node.args[0])).as_numer_denom()
-        # int_floor(a, b) equals floor(a / b) only for integer a and b, and int_floor(a, 1) folds to a: keep the
+        # py_floor(a, b) equals floor(a / b) only for integer a and b, and py_floor(a, 1) folds to a: keep the
         # floor of sqrt(N), 0.5*N or log(N), whose quotient is not one of two integers.
         if denominator == 1 or not (integral(numerator) and integral(denominator)):
             continue
-        replacements[node] = symbolic.int_floor(numerator, denominator)
+        replacements[node] = symbolic.py_floor(numerator, denominator)
     return expr.subs(replacements)
 
 
@@ -94,7 +94,7 @@ def truncate_edge_divisions(sdfg: SDFG) -> int:
 
 @transformation.explicit_cf_compatible
 class NormalizeIntegerDivision(ppl.Pass):
-    """Replace ``sympy.floor(a / b)`` with ``int_floor(a, b)`` wherever it can reach codegen, and an interstate assignment's ``/`` between integers with the truncation C computes."""
+    """Replace ``sympy.floor(a / b)`` with ``py_floor(a, b)`` wherever it can reach codegen, and an interstate assignment's ``/`` between integers with the truncation C computes."""
 
     CATEGORY: str = "Canonicalization"
 

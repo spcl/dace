@@ -280,7 +280,7 @@ def provably_runs(loop: LoopRegion, count: int, facts: symbolic.Facts) -> bool:
     start, end, stride = get_init_assignment(loop), get_loop_end(loop), get_loop_stride(loop)
     if start is None or end is None or stride is None:
         return False
-    spare = symbolic.simplify(symbolic.int_floor(end - start, stride) + 1 - count)
+    spare = symbolic.simplify(symbolic.py_floor(end - start, stride) + 1 - count)
     if symbolic.provably_nonnegative(spare, facts):
         return True
     for outer in enclosing_loops(loop, across_nested=True):
@@ -634,7 +634,7 @@ def affine_in_iv(
             cand_offset_free = {str(s) for s in cand_offset.free_symbols}
             if cand_scale_free & iv_names or iv_name in cand_offset_free or cand_offset_free & iv_names:
                 # An IV the expression mentions inside a function application -- an array subscript
-                # ``ztp1[i - 1, j - 1]``, an ``int_floor`` -- differentiates to an UNEVALUATED
+                # ``ztp1[i - 1, j - 1]``, an ``py_floor`` -- differentiates to an UNEVALUATED
                 # ``Subs``/``Derivative`` node, which is sympy's way of saying it has no derivative
                 # to give. ``simplify`` cannot turn that into an IV-free scale (its ``doit`` only
                 # rewrites ``Subs(Derivative(f(x), x), x, a)`` to ``Derivative(f(a), a)``, still

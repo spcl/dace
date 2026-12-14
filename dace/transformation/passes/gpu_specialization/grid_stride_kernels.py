@@ -10,30 +10,22 @@ launch shapes, and this pass is what answers each.
 blocks that each atomically update a SINGLE accumulator.
 :class:`~dace.transformation.dataflow.gpu_grid_stride_tiling.GPUGridStridedTiling` replaces that with
 a grid the device can hold resident and a strided loop inside it: still one atomic per block, but
-836x fewer blocks, so 836x less contention on the one address they all want. That transformation
-already existed and was wired into no pipeline; this pass is the wiring, plus the gate.
+far fewer blocks (836x fewer in that example), so far less contention on the one address they all want.
 
-The gate is contention, and it was NOT the first guess. Folding the grid of a plain streaming map --
-the ~400k-block elementwise case -- looked like the obvious win and MEASURED as nothing to gain and
-something to lose. On llr-focus40 at XL, folding every eligible kernel regardless left the 21
-non-accumulating ones between 0.99x and 1.19x, with no kernel outside noise on the fast side and
-five materially slower (``fuse_stencil_through_transient`` 2.19 -> 2.62 ms, ``tsvc_2_s252``
-2.16 -> 2.40, ``tsvc_2_s2710`` 2.66 -> 2.87, ``ext_war_unit`` 4.56 -> 4.81, ``tsvc_2_s1244``
-3.18 -> 3.32). Those kernels are HBM-bound: block dispatch was never what they were waiting for, and
-the strided loop only costs them the straight-line body the codegen had. The four that ended in a
-one-address WCR went the other way by up to an order of magnitude (``tsvc_2_s311`` 18.85 -> 1.22 ms,
-``quasi_affine_reduce_odd`` 18.83 -> 1.89, ``tsvc_2_s3111`` 9.75 -> 2.45, ``tsvc_2_s319``
-2.60 -> 2.15). Contention separated the two groups with nothing in between, so contention is the
+The gate is contention. Folding the grid of a plain streaming map (an elementwise kernel with ~400k
+blocks) gains nothing and costs up to 1.2x on MI300A: such kernels are HBM-bound, block dispatch is
+never what they wait for, and the strided loop only costs them the straight-line body the code
+generator had. Kernels that end in a one-address WCR gain up to an order of magnitude (a sum over one
+array went from 18.85 to 1.22 ms). Contention separates the two groups cleanly, so contention is the
 gate.
 
 **Too few blocks.** The other family is one ``GPU_Device`` map inside a sequential loop, where the
-launch count is the loop's trip count: 9.8k launches for ``tsvc_2_s233``, 22.8k for ``wf_diff_skew``,
-each filling 39 to 90 blocks of a 304-CU device before a device-wide barrier. Grid-stride cannot
-help a grid that is already smaller than the device -- there is nothing to fold -- so this pass does
-not apply it there. What removes that cost is a persistent kernel with a grid-wide barrier, which is
-a different transformation and is NOT taken here. It is recorded instead, as a
-``specialization_hint``, so the reader of the canonical form is told the shape, its price, and the
-rewrite that pays it.
+launch count is the loop's trip count (thousands of launches), each filling a few tens of blocks of a
+304-CU device before a device-wide barrier. Grid-stride cannot help a grid that is already smaller
+than the device, because there is nothing to fold, so this pass does not apply it there. What removes
+that cost is a persistent kernel with a grid-wide barrier, which is a different transformation and is
+NOT taken here. The pass records it as a ``specialization_hint``, so the reader of the canonical form
+is told the shape, its price, and the rewrite that pays it.
 
 Runs after ``AddThreadBlockMaps``, which is what creates the ``(GPU_Device, GPU_ThreadBlock)`` pair
 the tiling matches, and which supplies the block extent this pass keeps rather than re-chooses.
@@ -54,8 +46,7 @@ from dace.transformation.passes.gpu_specialization.resident_blocks import Device
 from dace.transformation.passes.iteration_domain import loop_trip_count
 
 # A grid-strided kernel keeps the blocks the device holds resident at once (:func:`resident_blocks` of its block
-# width): one full device with no tail. MEASURED on ``tsvc_2_s311`` at XL on MI300A, which is the shape this pass
-# fires on: 608 -> 2.12 ms, 1216 -> 1.58, 2432 -> 1.28, 4864 -> 1.38, 9728 -> 1.31. One device is the minimum of
+# width): one full device with no tail. Measured on ``tsvc_2_s311`` on MI300A, a shape this pass fires on: 608 -> 2.12 ms, 1216 -> 1.58, 2432 -> 1.28, 4864 -> 1.38, 9728 -> 1.31. One device is the minimum of
 # that curve; under-filling costs 1.65x and over-filling gives the contention back. A grid known at compile time
 # to fit within that many blocks is left alone: folding it would only add index arithmetic to a kernel that
 # already fits the device once. Symbolic grids are decided at runtime instead, by the ``Min`` the tiling emits.
@@ -258,10 +249,9 @@ class GridStrideKernels(ppl.Pass):
         # module docstring for the two groups this separates and the numbers behind it.
         if not contended_accumulator(state, entry):
             return 0
-        # A kernel re-launched by a sequential loop gets ONE front per launch, which measured 39 to
-        # 90 blocks on a 304-CU device across the llr-focus40 loop-carried kernels: there is no wide
-        # grid to fold. Folding it anyway MEASURED 1.02x to 1.07x slower on the six that have this
-        # shape, so this family is hinted below instead.
+        # A kernel re-launched by a sequential loop gets ONE front per launch, which fills a few
+        # tens of blocks on a 304-CU device: there is no wide grid to fold. Folding it anyway is 1.02x to
+        # 1.07x slower, so this family is hinted below instead.
         if enclosing_loops(sdfg, state, entry):
             return 0
 
@@ -283,7 +273,7 @@ class GridStrideKernels(ppl.Pass):
         options = {"max_grid_dim": resident, "block_dim": block_dim}
         # ``state.sdfg``, not the root: ``apply_to`` locates the state by scanning the SDFG it is
         # handed, and a kernel inside a nested SDFG (a lifted Reduce, say) is not in the root's
-        # states -- it raised StopIteration on two of llr-focus40 before this was the owning SDFG.
+        # states -- ``apply_to`` raises StopIteration for it.
         owner = state.sdfg
         if not GPUGridStridedTiling.can_be_applied_to(owner, options=options, **where):
             return 0

@@ -11,7 +11,7 @@ from dace.sdfg import nodes
 from dace.sdfg.state import LoopRegion
 from dace.transformation.passes.analysis import smt_dependence
 from dace.transformation.passes.canonicalize.pipeline import canonicalize
-from tests.corpus.measure_parallelization import cpu_params
+from tests.corpus.parallelism import cpu_params
 from tests.corpus.tsvc import tsvc
 
 pytestmark = pytest.mark.skipif(not smt_dependence.has_z3(), reason="needs z3")

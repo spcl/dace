@@ -19,7 +19,7 @@ import islpy as isl
 import sympy
 
 from dace.sdfg.narrowing import SymbolicLike, as_expr, coeff_of, free_symbols, simplified
-from dace.symbolic import int_ceil, int_floor
+from dace.symbolic import int_ceil, py_floor
 
 
 def safe_name(prefix: str, index: int) -> str:
@@ -65,10 +65,10 @@ def to_isl(e: sympy.Expr) -> str:
     """Render a quasi-affine expression -- affine plus integer ``floor`` / ``ceil``
     / ``mod`` -- over already-ISL-safe symbol names into an ISL constraint string.
 
-    ``int_floor`` / ``int_ceil`` (DaCe's integer-division functions) and ``Mod`` map
+    ``py_floor`` / ``int_ceil`` (DaCe's integer-division functions) and ``Mod`` map
     to ISL's native ``floor(x/d)`` / ``ceil(x/d)`` / ``(x mod d)``, which are exact in
     Presburger arithmetic -- so ISL reasons about tiled / strided domains (a tile
-    bound like ``int_floor(N, 8)``) directly rather than the query being rejected.
+    bound like ``py_floor(N, 8)``) directly rather than the query being rejected.
 
     Raises ``ValueError`` on anything ISL cannot represent exactly -- a nonlinear
     term (variable*variable, a power), a non-integer coefficient, or a symbolic
@@ -78,7 +78,7 @@ def to_isl(e: sympy.Expr) -> str:
         return str(int(e))
     if isinstance(e, sympy.Symbol):
         return e.name
-    if isinstance(e, int_floor):
+    if isinstance(e, py_floor):
         return f"floor(({to_isl(as_expr(e.args[0]))})/{isl_divisor(as_expr(e.args[1]))})"
     if isinstance(e, int_ceil):
         return f"ceil(({to_isl(as_expr(e.args[0]))})/{isl_divisor(as_expr(e.args[1]))})"
@@ -95,7 +95,7 @@ def to_isl(e: sympy.Expr) -> str:
         # ``rest`` is the product of the non-constant factors. Affine => it is a single
         # atomic factor (symbol / floor / ceil / mod) or a parenthesised sum to
         # distribute over; a residual product (var*var) or a power is nonlinear.
-        if not (rest.is_Symbol or rest.is_Add or isinstance(rest, (int_floor, int_ceil, sympy.Mod))):
+        if not (rest.is_Symbol or rest.is_Add or isinstance(rest, (py_floor, int_ceil, sympy.Mod))):
             raise ValueError(f"nonlinear term {rest} in {e}")
         inner = to_isl(rest)
         c = int(coeff)
@@ -184,7 +184,7 @@ def classify_dim(e: sympy.Expr, dsym: sympy.Expr) -> tuple[list[sympy.Expr], lis
     ``dsym <= floor(rest / -c)`` (an upper bound). This is exact over the
     integers -- it is the shape a steep skew (``tau = (2, 1)``, Gauss-Seidel)
     leaves on the parallel ``p`` axis, where the complementary coordinate scales
-    ``p`` by ``|a|`` (here ``2``). ``int_ceil`` / ``int_floor`` render to DaCe's
+    ``p`` by ``|a|`` (here ``2``). ``int_ceil`` / ``py_floor`` render to DaCe's
     native integer-division intrinsics, so the resulting loop / Map bound is
     codegen-legal.
     """
@@ -198,7 +198,7 @@ def classify_dim(e: sympy.Expr, dsym: sympy.Expr) -> tuple[list[sympy.Expr], lis
         return [], [simplified(rest)], True
     if coeff > 0:
         return [int_ceil(simplified(-rest), coeff)], [], True
-    return [], [int_floor(simplified(rest), -coeff)], True
+    return [], [py_floor(simplified(rest), -coeff)], True
 
 
 def pwaff_bound(pw: isl.PwAff, inv_map: dict[str, str]) -> sympy.Expr | None:

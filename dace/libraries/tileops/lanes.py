@@ -275,14 +275,14 @@ def offset_via_strides(
     ``replicate_factors[d] > 1``, the per-dim lane index is divided by
     the replicate factor so ``k`` consecutive lanes index the same
     source element -- the within-dim group-broadcast lowering for the
-    ``int_floor`` / ``int_ceil`` regime.
+    ``py_floor`` / ``int_ceil`` regime.
 
     Per-lane override: when ``lane_index_exprs[d]`` is a non-empty string,
     dim ``d`` uses it verbatim as the per-lane element offset *relative to
     the connector base* (the dim contributes ``(lane_index_exprs[d]) *
     strides[d]`` and the dim's ``coeffs`` / ``replicate_factors`` are
     bypassed). The ``TileGather`` pure expansion supplies it for a
-    non-dividing ``int_floor(c*iter + c0, D)`` (``W % D != 0`` or symbolic
+    non-dividing ``py_floor(c*iter + c0, D)`` (``W % D != 0`` or symbolic
     ``D``): the contracted-box broadcast ``_src[__l/D]`` is correct only
     when every tile starts on a phase boundary (``W % D == 0``), so the
     expansion instead passes the phase-aware ``(c*iter + c0 + c*__l)/D -
@@ -339,7 +339,7 @@ def resolve_gather_deps(idx_shape: Sequence[int | sympy.Basic], widths: Sequence
     empty tuple ``()``.
 
     **Index tiles are full-K-dim and resolve POSITIONALLY — ``ONE`` is NEVER
-    collapsed** (user direction 2026-06-14: the markers must be preserved). A
+    collapsed**, because the markers must be preserved. A
     ``K``-dim index tile encodes its per-tile-dim dependencies *by position*:
     tile dim ``d`` is a dependency iff ``idx_shape[d]`` is neither literal ``1``
     nor the :data:`~dace.symbolic.ONE` broadcast marker (and a non-marker extent
@@ -367,7 +367,7 @@ def resolve_gather_deps(idx_shape: Sequence[int | sympy.Basic], widths: Sequence
 
     idx_shape = tuple(idx_shape)
     K = len(widths)
-    # Scalar gather index (no lane dep): the legacy literal ``(1,)`` shape. A
+    # Scalar gather index (no lane dep): the literal ``(1,)`` shape. A
     # K-dim all-``ONE`` shape is also scalar and falls out of the positional
     # loop below (every dim skipped -> empty deps).
     if idx_shape == (1,):

@@ -242,3 +242,27 @@ if __name__ == "__main__":
     test_parallel_copies_of_an_ordering_edge_guarding_a_write_after_read_keep_one()
     test_ordering_edge_after_a_copy_reading_what_the_nest_updates_is_kept_in_order()
     test_ordering_edge_before_a_side_effect_is_kept()
+
+
+def test_a_rerouted_ordering_edge_does_not_read_the_nests_token():
+    """The nest also orders a tasklet through a token. Rerouting its ordering edge through what it writes routed it
+    through the token too, which then had two reads and failed validation ("Token ... must have exactly one incoming
+    write and one outgoing read"; tactics' CloudSC kernel, cpu_specialize's maximal fusion, 12-13)."""
+    sdfg, state = nest_with_ordering_edge("ordering_war_token", conflicting=True)
+    sdfg.add_array("e", [1], dace.float64)
+    (nest,) = nests(sdfg)
+    after = state.add_tasklet("after", {}, {"o"}, "o = 7.0")
+    state.add_edge(after, "o", state.add_write("e"), None, dace.Memlet("e[0]"))
+    token = state.add_dependency(nest, after)
+    sdfg.validate()
+
+    RouteOrderingThroughData().apply_pass(sdfg, {})
+
+    assert (state.in_degree(token), state.out_degree(token)) == (1, 1)
+    assert state.in_edges(token)[0].src is nest and state.out_edges(token)[0].dst is after
+    writer = next(n for n in state.nodes() if isinstance(n, nodes.MapExit))
+    assert dace.graphlib.has_path(state._nx, nest, writer), "the overwrite of a must stay after the nest's read"
+    sdfg.validate()
+    a, b, c, d, e = np.arange(5.0), np.zeros(5), np.zeros(5), np.zeros(5), np.zeros(1)
+    sdfg(a=a, b=b, c=c, d=d, e=e, N=5)
+    assert np.allclose(b, np.arange(5.0) + 1.0) and np.allclose(a, 2.0 * np.arange(5.0)) and e[0] == 7.0

@@ -68,25 +68,25 @@ def _trivial_cond_check_cached(code_string: str, val: bool) -> bool:
     return False
 
 
-def is_conjunction(expr) -> bool:
+def _is_conjunction(expr) -> bool:
     # ``pystr_to_symbolic`` yields dace's own conjunction operator (whose ``func`` is named ``AND``), not ``sympy.And``.
     return isinstance(expr, sympy.And) or (isinstance(expr, sympy.Basic) and expr.func.__name__ == "AND")
 
 
-def flatten_conjuncts(expr) -> list:
+def _flatten_conjuncts(expr) -> list:
     """All conjuncts of a (possibly nested) conjunction, flattened: conditional fusion nests its cartesian product as
     ``((c1 and c2) and c3)``, and an atom and its negation meet at any depth."""
-    if not is_conjunction(expr):
+    if not _is_conjunction(expr):
         return [expr]
-    return [atom for arg in expr.args for atom in flatten_conjuncts(arg)]
+    return [atom for arg in expr.args for atom in _flatten_conjuncts(arg)]
 
 
 def contradiction(expr) -> bool:
     """Whether ``expr`` is a conjunction holding an atom and its negation, the ``c and not c`` of conditional fusion's
     cartesian product for identical guards. False with free symbols too."""
-    if not is_conjunction(expr):
+    if not _is_conjunction(expr):
         return False
-    conjuncts = flatten_conjuncts(expr)
+    conjuncts = _flatten_conjuncts(expr)
     return any(sympy.Not(ci) == cj for i, ci in enumerate(conjuncts) for j, cj in enumerate(conjuncts) if i != j)
 
 
@@ -363,12 +363,17 @@ class LiftTrivialIf(ppl.Pass):
     def taken_branch(self, cfb: ConditionalBlock) -> tuple[bool, ControlFlowRegion | None]:
         """Whether the conditions of an ``if`` or ``if/else`` decide which of its branches runs.
 
-        :param cfb: A conditional with one branch, or two of which at most one has a condition.
+        :param cfb: A conditional with one branch, two of which at most one has a condition, or a chain whose first
+                    arm always holds.
         :returns: ``(True, branch)`` when ``branch`` always runs and the other never does, ``(True, None)`` when no
                   branch ever runs, and ``(False, None)`` when the conditions are not decided (or ``cfb`` has another
                   shape).
         """
         branches = cfb.branches
+        # The first arm of a chain that always holds runs, and no later arm ever does
+        first_cond, first_cfg = branches[0]
+        if len(branches) > 1 and first_cond is not None and self._trivially_true(first_cond, cfb):
+            return True, first_cfg
         if len(branches) == 1:
             cond, cfg = branches[0]
             if self._trivially_true(cond, cfb):
@@ -407,11 +412,13 @@ class LiftTrivialIf(ppl.Pass):
                 # such as ``c and not c``. A branch that never executes is
                 # value-preserving to remove, and this collapses the
                 # cartesian product a conditional-fusion emits for identical
-                # guards back to the minimal chain. Gated to >2 branches so
-                # the simple if / if-else handling below is untouched.
-                if len(cfb.branches) > 2:
+                # guards back to the minimal chain. A chain with an else stops at
+                # if-else, which the cases below handle; one without an else (an
+                # ``if/elif`` MergeGuards flattened) stops at one arm.
+                floor = 2 if any(cnd is None for cnd, _ in cfb.branches) else 1
+                if len(cfb.branches) > floor:
                     for cnd, cfg in list(cfb.branches):
-                        if len(cfb.branches) <= 2:
+                        if len(cfb.branches) <= floor:
                             break
                         if self.dead_branch(cnd, cfb):
                             cfb.remove_branch(cfg)

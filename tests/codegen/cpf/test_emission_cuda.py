@@ -20,7 +20,7 @@ import pytest
 import dace
 from dace import data as dt
 from dace.codegen.cpf import CUDA_BUILD_FLAGS, Rendering, render
-from dace.cpf_lowering import HIP_DEVICE_BLOCKS, device_entry_prologue
+from dace.cpf_lowering import CUDA_BASE_HEADERS, HIP_DEVICE_BLOCKS, device_entry_prologue
 from dace.frontend.python.parser import DaceProgram
 from dace.libraries.standard.nodes.scan import ScanOp
 from tests.codegen.cpf.conftest import (
@@ -603,13 +603,15 @@ def cpf_cublas_matmul(A: dace.float64[N, N], B: dace.float64[N, N], C: dace.floa
     C[:] = A @ B
 
 
-@pytest.mark.parametrize("language,field", [("cuda", "cublas_handle"), ("hip", "hipblas_handle")])
-def test_a_blas_unit_holds_one_shared_handle_instead_of_one_per_call(language: str, field: str):
+@pytest.mark.parametrize(
+    "language,handle,field", [("cuda", "CublasHandle", "cublas_handle"), ("hip", "HipblasHandle", "hipblas_handle")]
+)
+def test_a_blas_unit_holds_one_shared_handle_instead_of_one_per_call(language: str, handle: str, field: str):
     # The entry builds its state struct on its own stack: a handle held by value there was created (cublasCreate) by
     # every call and destroyed on return. As an inline static member it is one handle the calls share.
     name = f"cpf_cublas_matmul_{language}"
     rendering = render_gpu(cpf_cublas_matmul, name, language=language)
-    shared = f"inline static cpf_vendor::blas::CublasHandle {field};"
+    shared = f"inline static cpf_vendor::blas::{handle} {field};"
     assert re.findall(rf"^\s*(.*\b{field};)", rendering.code, re.MULTILINE) == [shared]
     # the device unit repeats the struct to name it, so it declares the field alike: one definition, one handle
     assert re.findall(rf"^\s*(.*\b{field};)", rendering.device_code or "", re.MULTILINE) == [shared]
@@ -756,3 +758,18 @@ def test_a_cub_functor_deduces_an_accumulator_over_two_types(tmp_path: pathlib.P
     )
     result = subprocess.run([compiler, "-std=c++17", "-fsyntax-only", str(source)], capture_output=True, text=True)
     assert result.returncode == 0, result.stderr
+
+
+#: The libcu++ headers CUDA 12.1 ships under ``include/cuda/std`` (ault's newest toolkit).
+CUDA_12_1_LIBCUXX: frozenset[str] = frozenset(
+    "array atomic barrier bit cassert ccomplex cfloat chrono climits cmath complex cstddef cstdint ctime functional "
+    "initializer_list iterator latch limits ratio semaphore tuple type_traits utility version".split()
+)
+
+
+def test_a_cuda_unit_includes_only_libcuxx_headers_cuda_12_1_ships():
+    # Reproducer (never remove): every CUDA unit included <cuda/std/cstdlib>, which CUDA 12.1 lacks, so no GPU
+    # kernel built on such a toolkit ("fatal error: cuda/std/cstdlib: No such file or directory").
+    libcuxx = [header[len("<cuda/std/") : -1] for header in CUDA_BASE_HEADERS if header.startswith("<cuda/std/")]
+
+    assert libcuxx and set(libcuxx) <= CUDA_12_1_LIBCUXX, sorted(set(libcuxx) - CUDA_12_1_LIBCUXX)

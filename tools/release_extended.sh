@@ -2,17 +2,16 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
 # Patch release of DaCe extended as the PyPI package dace-extended (import dace), from the ThrudPrimrose/dace fork.
 # The fork's main mirrors spcl/dace main exactly. Its extended is spcl/dace@extended plus ONE release commit that
-# changes only the package metadata: [project] name "dace-extended", dace.__version__ = X.Y.Z, dace.__commit__ = the
-# released spcl/dace commit, Python >=3.12 and the alloy extra
-# `dace-alloy>=0.1.0` (PyPI refuses direct URLs). The tag extended-vX.Y.Z names that commit, so a git pin of the tag
+# changes only the package metadata: dace.__version__ = X.Y.Z, dace.__commit__ = the released spcl/dace commit and
+# Python >=3.12. The branch itself is named dace-extended and names no direct URL (PyPI refuses those). The tag extended-vX.Y.Z names that commit, so a git pin of the tag
 # and the PyPI release are the same distribution. Each run releases the spcl/dace@extended head as the next patch
 # (extended-vX.Y.(Z+1); the first is extended-v1.0.0): fork sync, release commit, tag, wheel + sdist, GitHub
 # release, PyPI upload. The fork runs no CI (its Actions are off): the gate reads spcl/dace's own CI runs on the head.
-# Versions are dace-extended's own line: each release bumps the patch (1.0.0, 1.0.1, ...); --upstream-release bumps
-# the minor and resets the patch (1.1.0) when spcl/dace has made a release since. Each release's notes name the
+# Versions are dace-extended's own line: each release bumps the patch (1.0.0, 1.0.1, ...); --minor bumps the minor
+# and resets the patch (1.1.0), as all our packages do for a feature release or a new spcl/dace release. Each release's notes name the
 # upstream DaCe version (dace/version.py at the released commit) it builds on.
-#   tools/release_extended.sh [--upstream-release] [--allow-running] [--skip-ci] [--outdir DIR] [--dry-run]
-#     --upstream-release  the release follows a new spcl/dace release: bump the minor, not the patch
+#   tools/release_extended.sh [--minor] [--allow-running] [--skip-ci] [--outdir DIR] [--dry-run]
+#     --minor          bump the minor, not the patch
 #     --allow-running  also take spcl/dace workflows still running on the head (never a failed one)
 #     --outdir DIR     keep the wheel and sdist in DIR (default: a temporary folder)
 #     --skip-ci        release without the CI gate (GitHub Actions down); the notes say CI did not run
@@ -26,16 +25,16 @@ die() { echo "release_extended.sh: $*" >&2; exit 1; }
 dry=0
 running=0
 skipci=0
-upstream=0
+bump_minor=0
 outdir=""
 while (($#)); do
     case "$1" in
         --dry-run) dry=1 ;;
         --allow-running) running=1 ;;
         --skip-ci) skipci=1 ;;
-        --upstream-release) upstream=1 ;;
+        --minor) bump_minor=1 ;;
         --outdir) outdir="$2"; shift ;;
-        *) echo "usage: $0 [--upstream-release] [--allow-running] [--skip-ci] [--outdir DIR] [--dry-run]" >&2; exit 2 ;;
+        *) echo "usage: $0 [--minor] [--allow-running] [--skip-ci] [--outdir DIR] [--dry-run]" >&2; exit 2 ;;
     esac
     shift
 done
@@ -85,7 +84,7 @@ if [[ -z "${last}" ]]; then
     version="1.0.0"
 else
     IFS=. read -r major minor patch <<<"${last#extended-v}"
-    if ((upstream)); then
+    if ((bump_minor)); then
         version="${major}.$((minor + 1)).0"
     else
         version="${major}.${minor}.$((patch + 1))"
@@ -109,16 +108,12 @@ root, version, commit = pathlib.Path(sys.argv[1]), sys.argv[2], sys.argv[3]
 path = root / "pyproject.toml"
 text = path.read_text()
 edits = [
-    ('\n[project]\nname = "dace"\n', '\n[project]\nname = "dace-extended"\n'),
     ('requires-python = ">=3.10, <3.15"\n', 'requires-python = ">=3.12"\n'),
 ]
 for old, new in edits:
     if text.count(old) != 1:
         sys.exit(f"pyproject.toml: expected one {old.strip()!r}")
     text = text.replace(old, new)
-text, count = re.subn(r'^alloy = \["alloy @ git\+[^"]*"\]$', 'alloy = ["dace-alloy>=0.1.0"]', text, flags=re.MULTILINE)
-if count != 1:
-    sys.exit("pyproject.toml: expected one alloy extra with a git URL")
 if re.search(r'"[^"]* @ (git\+|https?://)', text):
     sys.exit("pyproject.toml: a direct URL is left, which PyPI refuses")
 path.write_text(text)
@@ -133,7 +128,7 @@ module.write_text(source)
 EOF
 git -C "${src}" -c user.name="$(git config user.name)" -c user.email="$(git config user.email)" commit -q -am \
     "dace-extended ${version}: PyPI metadata for ${UPSTREAM}@extended ${sha:0:9}" \
-    -m "Name dace-extended (import dace), version ${version} (dace.__version__), dace.__commit__ ${sha}, Python >=3.12, the alloy extra as dace-alloy>=0.1.0. Nothing else changes."
+    -m "Version ${version} (dace.__version__), dace.__commit__ ${sha} and Python >=3.12. Nothing else changes."
 release="$(git -C "${src}" rev-parse HEAD)"
 git -C "${src}" submodule update -q --init --depth 1
 dist="${outdir:-${work}/dist}"
@@ -146,7 +141,7 @@ notes="${work}/notes.md"
     echo "dace-extended ${version}: DaCe's extended branch at [${UPSTREAM}@extended \`${sha:0:9}\`](https://github.com/${UPSTREAM}/commit/${sha}),"
     echo "built on upstream DaCe ${base} (dace-extended ${version%.*}.x follows DaCe ${base}),"
     echo "on PyPI as [\`dace-extended\`](https://pypi.org/project/dace-extended/${version}/). The import name stays \`dace\`."
-    echo "The release commit \`${release:0:9}\` changes only the package metadata (name, version, the released commit as \`dace.__commit__\`, Python >=3.12, the alloy extra)."
+    echo "The release commit \`${release:0:9}\` changes only the package metadata (version, the released commit as \`dace.__commit__\` and Python >=3.12)."
     echo
     echo '```'
     echo "pip install dace-extended==${version}"

@@ -11,7 +11,7 @@ import dace
 from dace import dtypes, subsets, symbolic
 from dace.properties import Property, ShapeProperty, make_properties
 from dace.sdfg import nodes
-from dace.sdfg.propagation import propagate_node
+from dace.sdfg.propagation import _propagate_node
 from dace.sdfg.state import SDFGState, SymbolResolver
 from dace.transformation import transformation
 from dace.transformation.dataflow.map_collapse import MapCollapse
@@ -557,8 +557,8 @@ class StencilTiling(transformation.SubgraphTransformation):
                     )
 
                 # We have to propagate here for correct outer volume and subset sizes
-                propagate_node(graph, map_entry)
-                propagate_node(graph, graph.exit_node(map_entry))
+                _propagate_node(graph, map_entry)
+                _propagate_node(graph, graph.exit_node(map_entry))
 
                 # usual tiling pipeline
                 if last_map_entry:

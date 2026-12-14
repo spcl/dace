@@ -47,7 +47,7 @@ class NormalizeLoopsAndMaps(ppl.Pass):
             # p_original = b + s * p_new ; p_new in 0 : floor((e-b)/s) : 1
             subsdict[psym] = b + s * psym
             repldict[str(p)] = f"({b} + ({s}) * {p})"
-            new_ranges[i] = (0, dace.symbolic.int_floor(e - b, s), 1)
+            new_ranges[i] = (0, dace.symbolic.py_floor(e - b, s), 1)
             changed = True
         scope = state.scope_subgraph(me, include_entry=True, include_exit=True)
         if not changed or tasklets_assign(scope.nodes(), repldict):
@@ -110,7 +110,7 @@ class NormalizeLoopsAndMaps(ppl.Pass):
         if loop_analysis.body_writes(loop, start) or loop_analysis.body_writes(loop, step):
             return False
 
-        n = dace.symbolic.int_floor(end - start, step) + 1
+        n = dace.symbolic.py_floor(end - start, step) + 1
         repldict = {str(var): f"(({start}) + ({step}) * {var})"}
         if tasklets_assign((node for st in loop.states() for node in st.nodes()), repldict):
             return False
@@ -136,7 +136,7 @@ class NormalizeLoopsAndMaps(ppl.Pass):
 
 @transformation.explicit_cf_compatible
 class NormalizeStridedMaps(NormalizeLoopsAndMaps):
-    """Normalize only maps that carry a NON-UNIT step to ``0:trip:1``, folding the step into the index (``a[i]`` under ``0:N:2`` -> ``a[2*k]`` under ``0:int_floor(N-1,2)+1:1``)."""
+    """Normalize only maps that carry a NON-UNIT step to ``0:trip:1``, folding the step into the index (``a[i]`` under ``0:N:2`` -> ``a[2*k]`` under ``0:py_floor(N-1,2)+1:1``)."""
 
     def apply_pass(self, sdfg: dace.SDFG, pipeline_results: dict[str, Any]) -> int | None:
         """Normalize every map with a non-unit step; leave unit-step maps and

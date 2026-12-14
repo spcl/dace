@@ -155,10 +155,20 @@ def drop_unguarding_edges(state: SDFGState, node: nodes.NestedSDFG, facts: State
 
 
 def data_neighbors(state: SDFGState, node: nodes.Node) -> tuple[list[nodes.Node], list[nodes.Node]]:
-    """The distinct sources of ``node``'s data in-edges and destinations of its data out-edges."""
-    reads = list(dict.fromkeys(e.src for e in state.in_edges(node) if not e.data.is_empty()))
-    writes = list(dict.fromkeys(e.dst for e in state.out_edges(node) if not e.data.is_empty()))
+    """The distinct sources of ``node``'s data in-edges and destinations of its data out-edges. A token is no data: it
+    orders one pair, and an edge routed through it would give it a second read or write."""
+    reads = list(
+        dict.fromkeys(e.src for e in state.in_edges(node) if not e.data.is_empty() and not is_token(state, e.src))
+    )
+    writes = list(
+        dict.fromkeys(e.dst for e in state.out_edges(node) if not e.data.is_empty() and not is_token(state, e.dst))
+    )
     return reads, writes
+
+
+def is_token(state: SDFGState, node: nodes.Node) -> bool:
+    """Whether ``node`` is the access node of an ordering token."""
+    return isinstance(node, nodes.AccessNode) and isinstance(node.desc(state.sdfg), data.NonMaterial)
 
 
 def route_through_data(state: SDFGState, node: nodes.NestedSDFG, facts: StateFacts) -> bool:

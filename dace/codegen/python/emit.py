@@ -44,6 +44,11 @@ import dace
 
 
 def int_floor(a, b):
+    quotient = abs(a) // abs(b)
+    return quotient if (a < 0) == (b < 0) else -quotient
+
+
+def py_floor(a, b):
     return a // b
 
 

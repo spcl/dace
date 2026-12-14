@@ -169,39 +169,39 @@ def test_serialize_symbolic_float_path_is_idempotent(value):
 
 
 @pytest.mark.parametrize("numerator, denominator", [("(N + 1) * 4", 8), ("i - 1", 2), ("2 * i + 3", 4)])
-# Reproducer: fix: use int_floor, never `//`, for symbolic index/shape arithmetic (21a432d4f5)
+# Reproducer: fix: use py_floor, never `//`, for symbolic index/shape arithmetic (21a432d4f5)
 def test_int_floor_survives_codegen_where_floordiv_does_not(numerator, denominator):
-    """Symbolic index/shape arithmetic must use ``int_floor``, never ``//``.
+    """Symbolic index/shape arithmetic must use ``py_floor``, never ``//``.
 
     ``expr // d`` builds ``sympy.floor(expr / d)``; sympy then distributes the division over the sum
     INSIDE the floor, and ``sym2cpp`` prints the argument without the floor. Each term is left to
     truncate on its own, so ``((N+1)*4)//8`` emits ``N/2 + 1/2`` -- at N=3 that is 1, not 2.
     """
     from dace.codegen.targets.cpp import sym2cpp
-    from dace.symbolic import int_floor
+    from dace.symbolic import py_floor
 
     expr = pystr_to_symbolic(numerator)
-    floored = sym2cpp(int_floor(expr, denominator))
-    assert f", {denominator})" in floored, f"int_floor lost its divisor in codegen: {floored}"
+    floored = sym2cpp(py_floor(expr, denominator))
+    assert f", {denominator})" in floored, f"py_floor lost its divisor in codegen: {floored}"
     assert "1 / 2" not in floored, f"a rational leaked into an integer index: {floored}"
 
     for value in range(0, 8):
         substituted = dict.fromkeys(expr.free_symbols, value)
         expected = int(expr.subs(substituted)) // denominator
-        actual = int(int_floor(expr, denominator).subs(substituted))
-        assert actual == expected, f"int_floor({expr}, {denominator}) at {value}: {actual} != {expected}"
+        actual = int(py_floor(expr, denominator).subs(substituted))
+        assert actual == expected, f"py_floor({expr}, {denominator}) at {value}: {actual} != {expected}"
 
 
-# Reproducer: fix: use int_floor, never `//`, for symbolic index/shape arithmetic (21a432d4f5)
+# Reproducer: fix: use py_floor, never `//`, for symbolic index/shape arithmetic (21a432d4f5)
 def test_floordiv_does_not_survive_codegen():
-    """Pins WHY int_floor is mandatory: the ``//`` spelling loses its divisor on the way to C, so a
+    """Pins WHY py_floor is mandatory: the ``//`` spelling loses its divisor on the way to C, so a
     well-meaning revert to ``//`` fails here rather than in a wrong number."""
     from dace.codegen.targets.cpp import sym2cpp
-    from dace.symbolic import int_floor
+    from dace.symbolic import py_floor
 
     n = pystr_to_symbolic("N")
     assert "/ 8)" not in sym2cpp((n + 1) * 4 // 8)
-    assert ", 8)" in sym2cpp(int_floor((n + 1) * 4, 8))
+    assert ", 8)" in sym2cpp(py_floor((n + 1) * 4, 8))
 
 
 def test_arithmetic_promotion_is_not_spelled_but_a_call_argument_keeps_it():
@@ -270,10 +270,10 @@ def test_floor_of_distributed_rational_is_numerically_right_in_c():
 def test_plain_division_lowering_is_unchanged():
     """The shapes that were already correct must not move: a bare ``N/8`` has nothing to recombine,
     and ``ceiling(N/32)`` is the case the Wild properties exist to keep from matching as ``1/N``."""
-    from dace.symbolic import int_floor
+    from dace.symbolic import py_floor
 
     N = sympy.Symbol("N", nonnegative=True, integer=True)
-    assert symstr(sympy.floor(N / 8), cpp_mode=True) == symstr(int_floor(N, 8), cpp_mode=True)
+    assert symstr(sympy.floor(N / 8), cpp_mode=True) == symstr(py_floor(N, 8), cpp_mode=True)
     assert "int_ceil" in symstr(sympy.ceiling(N / 32), cpp_mode=True)
 
 

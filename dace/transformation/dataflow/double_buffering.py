@@ -120,11 +120,11 @@ class DoubleBuffering(transformation.SingleStateTransformation):
         map_to_for.setup_match(
             sdfg, self.cfg_id, self.state_id, {MapToForLoop.map_entry: graph.node_id(self.map_entry)}, self.expr_index
         )
-        # DoubleBuffering assumes the historical wrapped-NestedSDFG form of MapToForLoop.
-        # Keep it; the caller can run the expand+inline passes afterwards if it wants the
-        # LoopRegion hoisted into the parent CFR.
-        map_to_for.inline_after = False
-        nsdfg_node, nstate = map_to_for.apply(graph, sdfg)
+        map_to_for.apply(graph, sdfg)
+        loop = map_to_for.loop_region
+        # The loop sits in the parent region, or in its wrapping NestedSDFG when the map is nested in a scope
+        region = loop.parent_graph
+        nstate = loop.start_block
 
         ##############################
         # Gather node copies and remove memlets
@@ -139,8 +139,7 @@ class DoubleBuffering(transformation.SingleStateTransformation):
 
         ##############################
         # Add initial reads to initial nested state
-        loop_block = nsdfg_node.sdfg.start_block
-        initial_state = nsdfg_node.sdfg.add_state_before(loop_block, f"{map_entry.map.label}_init")
+        initial_state = region.add_state_before(loop, f"{map_entry.map.label}_init")
         for edge in edges_to_replace:
             initial_state.add_node(edge.src)
             rnode = edge.src
@@ -163,14 +162,14 @@ class DoubleBuffering(transformation.SingleStateTransformation):
         ##############################
         # Add the main state's contents to the last state, modifying
         # memlets appropriately.
-        final_state = nsdfg_node.sdfg.add_state_after(loop_block, f"{map_entry.map.label}_final_computation")
+        final_state = region.add_state_after(loop, f"{map_entry.map.label}_final_computation")
         dup_nstate = copy.deepcopy(nstate)
         final_state.add_nodes_from(dup_nstate.nodes())
         for e in dup_nstate.edges():
             final_state.add_edge(e.src, e.src_conn, e.dst, e.dst_conn, e.data)
 
         # The loop variable is not defined after the loop: use the last iteration of the original range
-        last_iteration = map_rstart + (symbolic.int_floor(map_rend - map_rstart, map_rstride) + 1) * map_rstride
+        last_iteration = map_rstart + (symbolic.py_floor(map_rend - map_rstart, map_rstride) + 1) * map_rstride
         sd.replace(final_state, map_param, last_iteration)
 
         # If there is a WCR output with transient, only output in last state
@@ -205,18 +204,19 @@ class DoubleBuffering(transformation.SingleStateTransformation):
         new_expr = symbolic.pystr_to_symbolic(f"(({map_param} / {map_rstride}) + 1) % 2")
         sd.replace(nstate, "__dace_db_param", new_expr)
 
-        # Remove symbol once done
-        nsdfg_node.sdfg.remove_symbol("__dace_db_param")
+        # Remove symbol once done: only the wrapping NestedSDFG declared it, an inlined loop never did
+        if "__dace_db_param" in region.sdfg.symbols:
+            region.sdfg.remove_symbol("__dace_db_param")
 
         # A connector selecting one element of the buffered transient becomes a view of it
-        for state in nsdfg_node.sdfg.states():
+        for state in loop.states():
             for node in state.nodes():
                 if isinstance(node, nodes.NestedSDFG) and any(
                     edge.data.data in transients_to_modify for edge in state.all_edges(node)
                 ):
                     node.integrate_into_parent()
 
-        return nsdfg_node
+        return loop
 
     @staticmethod
     def _modify_memlet(sdfg: sd.SDFG, subset: subsets.Range, data_name: str) -> subsets.Range:

@@ -341,6 +341,19 @@ def test_an_in_place_update_outside_the_inner_map_runs_on_lane_zero_between_barr
     assert len(barriers) == 2
     # A side effect: fusion keeps the states fencing the guard apart
     assert all(n.side_effects for n in barriers)
+    # Reproducer: the fences ordered the guard with plain empty edges, which a serialized SDFG reads back as token
+    # pairs; an order between two code nodes of one scope is a token pair from the start
+    for nested in sdfg.all_sdfgs_recursive():
+        for state in nested.states():
+            scope = state.scope_dict()
+            assert not [
+                edge
+                for edge in state.edges()
+                if edge.data.is_empty()
+                and isinstance(edge.src, dace.nodes.CodeNode)
+                and isinstance(edge.dst, dace.nodes.CodeNode)
+                and scope[edge.src] == scope[edge.dst]
+            ]
     code = "\n".join(obj.clean_code for obj in sdfg.generate_code())
     assert code.count("__syncthreads();") >= 2
 

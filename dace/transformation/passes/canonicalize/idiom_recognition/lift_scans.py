@@ -1352,7 +1352,7 @@ def _divisor_symbols(expr) -> set:
     """Symbols used as divisors, hence >= 1 rather than merely >= 0."""
     out: set = set()
     for node in sympy.preorder_traversal(expr):
-        if isinstance(node, (symbolic.int_floor, symbolic.int_ceil)) and len(node.args) > 1:
+        if isinstance(node, (symbolic.IntegerDivision, symbolic.int_ceil)) and len(node.args) > 1:
             out |= node.args[1].free_symbols
     return out
 
@@ -1450,8 +1450,9 @@ def _find_scan_update_tasklet(
         if update is None:
             continue
         op = update.op
-        in_edges = [e for e in state.in_edges(node) if e.data is not None and not e.data.is_empty()]
-        out_edges = [e for e in state.out_edges(node) if e.data is not None and not e.data.is_empty()]
+        # A dependency token edge (no connector) orders the tasklet but carries no operand.
+        in_edges = [e for e in state.in_edges(node) if e.dst_conn is not None and not e.data.is_empty()]
+        out_edges = [e for e in state.out_edges(node) if e.src_conn is not None and not e.data.is_empty()]
         if len(out_edges) != 1:
             continue
         # The rewrite replaces the whole expression by the delta: every input must be a bare operand of ``op``.
@@ -3139,7 +3140,7 @@ class LiftScans(ppl.Pass):
             #
             # Substituting a VALUE, not renaming a symbol, so the replacement is handed over as
             # ``symrepl`` with ``replace_keys=False``: the carry distance need not be a bare name
-            # (a symbolic one reaches here as ``-int_floor(LEN_1D, 2)``), and a name is the only
+            # (a symbolic one reaches here as ``-py_floor(LEN_1D, 2)``), and a name is the only
             # thing the string-keyed form can mint a symbol from.
             zero_repl: dict[symbolic.SymbolicType, symbolic.SymbolicType] = {info.stride: as_expr("0")}
             zero_loop.replace_dict({}, symrepl=zero_repl, replace_keys=False)

@@ -54,7 +54,7 @@ def plain(expr: Any) -> Any:
     replaced = {}
     for call in expr.atoms(sympy.Function):
         name = type(call).__name__
-        if name == "int_floor" and len(call.args) == 2:
+        if name == "py_floor" and len(call.args) == 2:
             replaced[call] = sympy.floor(plain(call.args[0]) / plain(call.args[1]))
         elif name in INTEGER_CASTS and len(call.args) == 1:
             replaced[call] = plain(call.args[0])

@@ -474,8 +474,8 @@ class MapFusionVertical(transformation.SingleStateTransformation):
         if not (exclusive_outputs or shared_outputs):
             return False
 
-        # NOTE: NestedSDFGs in the producer's body whose InOut connectors match
-        # an intermediate's data name are handled by ``_split_inout_for_intermediate``
+        # NOTE: NestedSDFGs in the producer's body with an InOut connector that writes
+        # an intermediate are handled by ``_split_inout_for_intermediate``
         # below in ``apply`` -- we split the connector inside the NestedSDFG
         # (rename the inner read-side accesses to a fresh array bound to a new
         # input connector) so the standard rename machinery can rewire the
@@ -491,8 +491,7 @@ class MapFusionVertical(transformation.SingleStateTransformation):
             for inner in mfhelper.scope_contents(graph, first_map_entry):
                 if not isinstance(inner, nodes.NestedSDFG):
                     continue
-                inout_conns = set(inner.in_connectors) & set(inner.out_connectors)
-                for name in inout_conns & intermediate_names:
+                for name in self.inout_connectors_into(graph, inner, intermediate_names):
                     if not self._inout_split_is_safe(inner, name):
                         return False
 
@@ -504,6 +503,22 @@ class MapFusionVertical(transformation.SingleStateTransformation):
                 return False
 
         return True
+
+    @staticmethod
+    def inout_connectors_into(
+        graph: dace.SDFGState, nsdfg: nodes.NestedSDFG, intermediate_names: set[str]
+    ) -> list[str]:
+        """The InOut connectors of ``nsdfg`` whose output reaches a container of ``intermediate_names``. A connector is
+        matched by the container at the end of its output's memlet path, not by its own name: the two may differ."""
+        inout_conns = set(nsdfg.in_connectors) & set(nsdfg.out_connectors)
+        found: set[str] = set()
+        for edge in graph.out_edges(nsdfg):
+            if edge.src_conn not in inout_conns:
+                continue
+            sink = graph.memlet_path(edge)[-1].dst
+            if isinstance(sink, nodes.AccessNode) and sink.data in intermediate_names:
+                found.add(edge.src_conn)
+        return sorted(found)
 
     @staticmethod
     def _inout_split_is_safe(nsdfg: nodes.NestedSDFG, name: str) -> bool:
@@ -544,8 +559,8 @@ class MapFusionVertical(transformation.SingleStateTransformation):
         first_map_entry: nodes.MapEntry,
         intermediate_names: set[str],
     ) -> None:
-        """For each NestedSDFG inside ``first_map_entry``'s scope whose InOut
-        connectors include any of ``intermediate_names``, split the connector:
+        """For each NestedSDFG inside ``first_map_entry``'s scope with an InOut
+        connector that writes a container of ``intermediate_names``, split the connector:
 
         1. Allocate a fresh inner array ``__map_fusion_split_<name>`` (same
            shape / dtype as the original ``name`` inside the NestedSDFG).
@@ -566,8 +581,7 @@ class MapFusionVertical(transformation.SingleStateTransformation):
         for inner in list(first_scope.nodes()):
             if not isinstance(inner, nodes.NestedSDFG):
                 continue
-            inout_conns = set(inner.in_connectors) & set(inner.out_connectors)
-            for orig in sorted(inout_conns & intermediate_names):
+            for orig in MapFusionVertical.inout_connectors_into(graph, inner, intermediate_names):
                 inner_sdfg = inner.sdfg
                 if inner_sdfg is None or orig not in inner_sdfg.arrays:
                     continue

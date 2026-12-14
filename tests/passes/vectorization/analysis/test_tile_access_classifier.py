@@ -233,7 +233,7 @@ def test_non_affine_iter_var_expression_is_gather():
     tile by evaluating the begin expression and gathers; ``gather_index_per_dim``
     stays ``None`` (index is COMPUTED, not read from a memory index array), which
     is what distinguishes it from a data-dependent ``a[idx[i]]`` gather.
-    ``int_floor`` / ``int_ceil`` patterns are recognised separately as REPLICATE."""
+    ``py_floor`` / ``int_ceil`` patterns are recognised separately as REPLICATE."""
     r = _R(("i ** 2", "i ** 2"))
     ta = classify_tile_access(r, iter_vars=("i",))
     assert ta.per_dim_kind[0] == PerDimKind.GATHER
@@ -248,7 +248,7 @@ def test_replicate_int_floor_factor_2():
     """``arr[i // 2]`` -> REPLICATE with factor=2 (within-dim group
     sharing: every 2 lanes read the same source element). The codegen
     loads W/2 elements and group-broadcasts each twice."""
-    r = _R(("i // 2", "i // 2"))
+    r = _R(("py_floor(i, 2)", "py_floor(i, 2)"))
     ta = classify_tile_access(r, iter_vars=("i",))
     assert ta.per_dim_kind == (PerDimKind.REPLICATE,)
     assert ta.replicate_factor_per_dim == (2,)
@@ -259,19 +259,22 @@ def test_replicate_int_floor_factor_2():
 
 def test_replicate_int_floor_factor_4():
     """``arr[i // 4]`` -> REPLICATE with factor=4."""
-    r = _R(("i // 4", "i // 4"))
+    r = _R(("py_floor(i, 4)", "py_floor(i, 4)"))
     ta = classify_tile_access(r, iter_vars=("i",))
     assert ta.per_dim_kind == (PerDimKind.REPLICATE,)
     assert ta.replicate_factor_per_dim == (4,)
 
 
 def test_replicate_int_floor_explicit_form():
-    """``int_floor(i, 2)`` (the user-facing function form) -> same
-    REPLICATE classification as the ``i // 2`` Python-operator form."""
-    r = _R(("int_floor(i, 2)", "int_floor(i, 2)"))
+    """``py_floor(i, 2)`` (what Python's ``i // 2`` builds) -> REPLICATE; the ``//`` of an SDFG string is C's
+    truncating division, which equals the floor only for a nonnegative ``i``, so it is a GATHER."""
+    r = _R(("py_floor(i, 2)", "py_floor(i, 2)"))
     ta = classify_tile_access(r, iter_vars=("i",))
     assert ta.per_dim_kind == (PerDimKind.REPLICATE,)
     assert ta.replicate_factor_per_dim == (2,)
+    for truncating in ("i // 2", "int_floor(i, 2)"):
+        ta = classify_tile_access(_R((truncating, truncating)), iter_vars=("i",))
+        assert ta.per_dim_kind == (PerDimKind.GATHER,), truncating
 
 
 def test_replicate_int_ceil():
@@ -281,7 +284,7 @@ def test_replicate_int_ceil():
     assert ta.per_dim_kind == (PerDimKind.GATHER,)
 
 
-@pytest.mark.parametrize("index", ["(i + 1) // 2", "(3 * i) // 2"])
+@pytest.mark.parametrize("index", ["py_floor(i + 1, 2)", "py_floor(3 * i, 2)"])
 def test_replicate_int_floor_affine_inner(index: str) -> None:
     """``arr[(i + 1) // 2]`` / ``arr[(3 * i) // 2]`` -> GATHER: the replicated box is ``i // 2`` shifted
     by whole groups only."""
@@ -305,7 +308,7 @@ def test_replicate_mixed_with_structured():
     Demonstrates the per-dim spectrum: one dim contiguous, the other
     group-broadcast. The whole-subset kind stays STRUCTURED (both are
     perfectly regular)."""
-    r = _R(("i", "i"), ("j // 2", "j // 2"))
+    r = _R(("i", "i"), ("py_floor(j, 2)", "py_floor(j, 2)"))
     ta = classify_tile_access(r, iter_vars=("i", "j"))
     assert ta.per_dim_kind == (PerDimKind.STRUCTURED_1, PerDimKind.REPLICATE)
     assert ta.replicate_factor_per_dim == (1, 2)
@@ -313,10 +316,10 @@ def test_replicate_mixed_with_structured():
 
 
 def test_replicate_data_dependent_falls_to_gather():
-    """``arr[int_floor(idx[i], 2)]`` -> GATHER (data-dependent index
+    """``arr[py_floor(idx[i], 2)]`` -> GATHER (data-dependent index
     inside the floor; the gather machinery handles it). REPLICATE
     detection requires the dividend to be AFFINE in the iter-var."""
-    r = _R(("int_floor(idx[i], 2)", "int_floor(idx[i], 2)"))
+    r = _R(("py_floor(idx[i], 2)", "py_floor(idx[i], 2)"))
     ta = classify_tile_access(r, iter_vars=("i",))
     assert ta.per_dim_kind == (PerDimKind.GATHER,)
 
@@ -326,7 +329,7 @@ def test_replicate_symbolic_divisor_stays_replicate_with_runtime_check():
     per design 2c7b88e26 (runtime check ``W % K == 0`` emitted at codegen,
     replacing the prior compile-time refusal). Floats are still refused
     outright -- access expressions are integer-valued by contract."""
-    r = _R(("i // K", "i // K"))
+    r = _R(("py_floor(i, K)", "py_floor(i, K)"))
     ta = classify_tile_access(r, iter_vars=("i",))
     assert ta.per_dim_kind[0] == PerDimKind.REPLICATE
     assert ta.replicate_factor_per_dim[0] is not None
@@ -340,7 +343,7 @@ def test_replicate_float_divisor_refused():
     from dace.transformation.passes.vectorization.utils.tile_access import detect_replicate_factor
 
     # detect_replicate_factor should refuse a float divisor.
-    expr = sympy.Function("int_floor")(sympy.Symbol("i"), sympy.Float(2.5))
+    expr = sympy.Function("py_floor")(sympy.Symbol("i"), sympy.Float(2.5))
     assert detect_replicate_factor(expr, "i") is None
 
 

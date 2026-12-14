@@ -18,7 +18,7 @@ import copy
 import pytest
 
 import dace
-import tests.corpus.measure_parallelization as mp
+import tests.corpus.parallelism as mp
 from dace.transformation.passes.vectorization.lift_map_reduction import trip_depends_on_enclosing_map
 
 M = 32

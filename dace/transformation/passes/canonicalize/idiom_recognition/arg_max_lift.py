@@ -813,7 +813,7 @@ class ArgReductionLift:
         for t, (name, dim) in enumerate(zip(m.idx_names, m.shape, strict=True)):
             inside = m.shape[t + 1 :]
             stride = symbolic.symstr(symbolic.simplify(functools.reduce(operator.mul, inside))) if inside else None
-            position = f"int_floor({idx_buf}, {stride})" if stride is not None else idx_buf
+            position = f"py_floor({idx_buf}, {stride})" if stride is not None else idx_buf
             assignments[name] = position if t == 0 else f"py_mod({position}, {symbolic.symstr(dim)})"
         # The pre-loop seeds of every carrier go; the bind state rebinds them.
         replace_loop(

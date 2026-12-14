@@ -37,7 +37,7 @@ def _nmaps(sdfg):
 def _split_evaluates_to(points, n_val, expected):
     """A split point equals ``expected`` at ``N == n_val`` -- robust to
     floor-representation differences (``N//2`` parses to ``floor(N/2)`` while the
-    subset carries dace's ``int_floor(N, 2)``; both evaluate identically)."""
+    subset carries dace's ``py_floor(N, 2)``; both evaluate identically)."""
     for p in points:
         try:
             if int(symbolic.evaluate(p, {N: n_val})) == expected:

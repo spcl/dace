@@ -13,7 +13,7 @@ import dace
 from dace.sdfg.state import LoopRegion
 from dace.transformation.passes.canonicalize.finalize import finalize_for_target
 from dace.transformation.passes.canonicalize.pipeline import canonicalize
-from tests.corpus.measure_parallelization import cpu_params
+from tests.corpus.parallelism import cpu_params
 
 N = dace.symbol("N")
 M = dace.symbol("M")

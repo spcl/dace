@@ -480,7 +480,7 @@ def reads_only_through_scaled_sum(text: str, outer_var: str, inner_var: str, sca
 def counts_whole_tiles(stop: symbolic.SymbolicType, scale: int) -> bool:
     """Whether the exclusive end ``stop`` of a tile counter is ``X // scale``: the count of whole tiles of an extent, which tells a block loop apart from a loop over records of ``scale`` fields (``x[3 * atom + c]``)."""
     stop = as_basic(symbolic.simplify(stop))
-    return isinstance(stop, symbolic.int_floor) and _is_constant_positive_int(stop.args[1]) == scale
+    return isinstance(stop, symbolic.py_floor) and _is_constant_positive_int(stop.args[1]) == scale
 
 
 def scaled_tile_width(

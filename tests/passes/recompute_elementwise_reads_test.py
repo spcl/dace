@@ -196,7 +196,7 @@ def test_full_products_read_by_a_pinned_sequential_fold_are_recomputed():
     # The recomputation reads the inputs at the nest's iterators: no division or modulo rebuilds an address
     assert all(
         edge.data.data in ("a", "b")
-        and "int_floor" not in str(edge.data.subset)
+        and "py_floor" not in str(edge.data.subset)
         and "py_mod" not in str(edge.data.subset)
         for edge in input_reads
     ), [(edge.data.data, str(edge.data.subset)) for edge in input_reads]

@@ -301,12 +301,13 @@ class ChunkStreamCompaction(ppl.Pass):
         """An empty block-body SDFG declaring ``containers`` as non-transient copies of ``sdfg``'s and every outer
         symbol, plus the block index ``block``."""
         inner = SDFG(name)
+        # Symbols first: a descriptor added before its shape symbols declares them with the default type
+        for symbol, stype in symbols.items():
+            inner.add_symbol(symbol, stype)
         for container in containers:
             desc = copy.deepcopy(sdfg.arrays[container])
             desc.transient = False
             inner.add_datadesc(container, desc)
-        for symbol, stype in symbols.items():
-            inner.add_symbol(symbol, stype)
         inner.add_symbol("block", dace.int64)
         return inner
 

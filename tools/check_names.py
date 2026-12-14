@@ -20,7 +20,11 @@ Flags, by AST inspection:
 Two modes. ``--diff [REF]`` (the default, used by pre-commit) reports only
 violations on lines added relative to the git index (``git diff --cached``) or
 to REF when given; the module-name rule then applies only to newly added
-files, so pre-existing ``_private`` code never blocks a commit. ``--all``
+files, so pre-existing ``_private`` code never blocks a commit. A binding whose
+name the file already binds before the change (at REF or the index's HEAD, and
+at MERGE_HEAD during a merge, and at every ``--known-from REF``) is not new
+either: editing or merging code that already uses a ``_private`` name, or
+restoring a name an upstream branch uses, never forces renaming it. ``--all``
 audits whole files regardless of git history.
 
 Kept byte-identical between optarena's tools/check_names.py and dace's
@@ -51,6 +55,7 @@ class Violation:
     col: int
     code: str
     message: str
+    name: str = ""
 
 
 def is_dunder(name: str) -> bool:
@@ -69,10 +74,12 @@ class NameVisitor(ast.NodeVisitor):
     def flag_binding(self, name: str, line: int, col: int) -> None:
         if name == "_":
             if not self.allow_bare_underscore:
-                self.violations.append(Violation(self.path, line, col, "NAME003", "bare '_' binding not allowed"))
+                self.violations.append(Violation(self.path, line, col, "NAME003", "bare '_' binding not allowed", name))
             return
         if name.startswith("_") and not is_dunder(name):
-            self.violations.append(Violation(self.path, line, col, "NAME002", f"name '{name}' must not start with '_'"))
+            self.violations.append(
+                Violation(self.path, line, col, "NAME002", f"name '{name}' must not start with '_'", name)
+            )
 
     def visit_Name(self, node: ast.Name) -> None:
         if isinstance(node.ctx, ast.Store):
@@ -125,7 +132,9 @@ class NameVisitor(ast.NodeVisitor):
         if alias.asname and alias.asname == alias.name:
             self.violations.append(Violation(self.path, line, col, "NAME004", f"redundant alias 'as {alias.asname}'"))
         if bound_name.startswith("_"):
-            self.violations.append(Violation(self.path, line, col, "NAME005", f"import '{bound_name}' starts with '_'"))
+            self.violations.append(
+                Violation(self.path, line, col, "NAME005", f"import '{bound_name}' starts with '_'", bound_name)
+            )
 
 
 def check_module_name(path: Path) -> Violation | None:
@@ -141,6 +150,23 @@ def check_file(path: Path, allow_bare_underscore: bool) -> list[Violation]:
     visitor = NameVisitor(str(path), allow_bare_underscore)
     visitor.visit(tree)
     return visitor.violations
+
+
+def prior_names(path: str, revisions: list[str]) -> set[str]:
+    """Names the file binds at any of REVISIONS; a revision without the file contributes none."""
+    names: set[str] = set()
+    for rev in revisions:
+        result = subprocess.run(["git", "show", f"{rev}:{path}"], capture_output=True, text=True, check=False)
+        if result.returncode != 0:
+            continue  # the revision (MERGE_HEAD outside a merge) or the file there does not exist
+        try:
+            tree = ast.parse(result.stdout, filename=path)
+        except SyntaxError:
+            continue
+        visitor = NameVisitor(path, allow_bare_underscore=False)
+        visitor.visit(tree)
+        names.update(violation.name for violation in visitor.violations if violation.name)
+    return names
 
 
 def parse_diff(diff_output: str) -> dict[str, tuple[bool, set[int]]]:
@@ -199,6 +225,13 @@ def build_parser() -> argparse.ArgumentParser:
         help="diff mode (default): only lines added relative to REF, or the git index when omitted",
     )
     parser.add_argument("--all", action="store_true", help="audit whole files instead of only added lines")
+    parser.add_argument(
+        "--known-from",
+        action="append",
+        default=[],
+        metavar="REF",
+        help="also accept names the file binds at REF (repeatable), e.g. the upstream branch",
+    )
     parser.add_argument("--allow-bare-underscore", action="store_true", help="do not flag a bare '_' binding")
     parser.add_argument("files", nargs="*", help="files to check (non-.py arguments are skipped)")
     return parser
@@ -237,7 +270,10 @@ def main(argv: list[str] | None = None) -> int:
         if args.all:
             violations.extend(file_violations)
         else:
-            violations.extend(violation for violation in file_violations if violation.line in added_lines)
+            added = [violation for violation in file_violations if violation.line in added_lines]
+            if added:
+                known = prior_names(path.as_posix(), [args.diff or "HEAD", "MERGE_HEAD", *args.known_from])
+                violations.extend(violation for violation in added if violation.name not in known)
 
     for violation in sorted(violations, key=lambda item: (item.path, item.line, item.col)):
         print(f"{violation.path}:{violation.line}:{violation.col}: {violation.code} {violation.message}")

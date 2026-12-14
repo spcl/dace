@@ -236,7 +236,7 @@ def generate_code(
 
     # Tasklet bodies must be free of Python ``if ... else ...``: canonicalize
     # passes needing a ternary emit ``ITE(c, t, e)`` (``dace.symbolic`` alias of
-    # ``merge``), which the dispatcher lowers via ``vector_select``. A surviving Python ``IfExp`` = a
+    # ``merge``), which the dispatcher lowers to ``TileITE``. A surviving Python ``IfExp`` = a
     # producer-side bug: the comparison-suffix fallback below would silently drop
     # the arms + miscompile, so refuse loudly.
     code_str = (ctx.node.code.as_string or "").strip()

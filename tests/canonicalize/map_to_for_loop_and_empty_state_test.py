@@ -307,7 +307,7 @@ def _map_with_two_successor_branches_sdfg(n: int):
     successor states (a malformed-ish but legal CFG shape that
     ``simplify``'s ``control_flow_raising`` can produce mid-pipeline):
     ``pred -> mapst -> tail_a`` and ``mapst -> tail_b``, both
-    interstate edges unconditional. With ``inline_after=True`` the
+    interstate edges unconditional. With the wrapper inlined the
     naive migration of ``mapst`` 's dataflow into a fresh successor
     leaves the placeholder ``mapst`` with three out-edges (the new
     ``mapst -> target`` plus the original two), giving the placeholder
@@ -351,7 +351,7 @@ def _map_with_two_successor_branches_sdfg(n: int):
 
 
 def test_a6_multi_successor_reparent_on_inline():
-    """Regression: ``inline_after=True`` must reparent the map state's
+    """Regression: the inlined wrapper must reparent the map state's
     pre-existing successor edges onto the new ``target_state``, leaving
     the original block with exactly one out-edge. Without the
     reparent, the placeholder ends up with multiple unconditional

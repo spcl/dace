@@ -15,6 +15,7 @@ import sympy
 
 from dace import SDFG, data, graphlib, properties, subsets, symbolic
 from dace.libraries.standard.nodes.fill import FillLibraryNode
+from dace.libraries.standard.nodes.reduce import Reduce
 from dace.memlet import Memlet
 from dace.properties import CodeBlock
 from dace.sdfg import nodes
@@ -271,6 +272,13 @@ def nested_leaf_covers(leaf: Any, desc: data.Array, reads: Reads | None, contain
     return reads is not None and nested_covers_reads(leaf, desc, reads, container)
 
 
+def folds_onto(state: SDFGState, edge: MultiConnectorEdge) -> bool:
+    """Whether ``edge`` writes the output of a Reduce without identity: it folds onto the values already there, so it
+    reads them although no memlet says so (``s = 0`` before ``s = sum(x)`` lifted to a Reduce keeps its fill)."""
+    writer = state.memlet_path(edge)[0].src
+    return isinstance(writer, Reduce) and writer.identity is None
+
+
 def covers_every_element(
     state: SDFGState,
     written: nodes.AccessNode,
@@ -289,7 +297,7 @@ def covers_every_element(
     if len(in_edges) != 1 or not isinstance(in_edges[0].src, nodes.MapExit):
         return False
     outer = in_edges[0]
-    if outer.data.dynamic or outer.data.wcr is not None or outer.src_conn is None:
+    if outer.data.dynamic or outer.data.wcr is not None or outer.src_conn is None or folds_onto(state, outer):
         return False
     exit_node = outer.src
     entry = state.entry_node(exit_node)
@@ -1521,6 +1529,9 @@ def sink_apply_loop(
             acc = store_source(state, edge)
             if acc is None or not scan_ok(sdfg, node, last, loop_states, accesses[node.data]):
                 continue
+            # A store nobody reads is dead, not a scan: sinking it would pin the loop sequential for nothing
+            if parent is None and node.data not in edge_reads and not read_anywhere(accesses[node.data]):
+                continue
             if any(r in loop_regions or not same_subset(sub, last) for r, sub in edge_reads.get(node.data, ())):
                 continue
             if parent is not None:
@@ -1601,6 +1612,11 @@ def sink_apply_loop(
         propagate_memlets_nested_sdfg(parent_sdfg, parent_state, nested, symbols)
         propagate_memlets_scope(parent_sdfg, parent_state, parent_state.scope_leaves(), symbols=symbols)
     return len(stores)
+
+
+def read_anywhere(scan_accesses: list[tuple[SDFGState, nodes.AccessNode]]) -> bool:
+    """Whether any access node of the container has a non-empty out edge (a read)."""
+    return any(not out.data.is_empty() for state, node in scan_accesses for out in state.out_edges(node))
 
 
 def scan_ok(
@@ -1938,7 +1954,7 @@ def affine_row_bounds(
     if step != 1:
         return None
     first = rows[0] - offset if scale == 1 else symbolic.int_ceil(rows[0] - offset, scale)
-    last = rows[1] - offset if scale == 1 else symbolic.int_floor(rows[1] - offset, scale)
+    last = rows[1] - offset if scale == 1 else symbolic.py_floor(rows[1] - offset, scale)
     facts = sdfg.facts()
     new_begin = begin if at_least(begin, first, facts) else first if at_least(first, begin, facts) else None
     new_end = end if at_least(last, end, facts) else last if at_least(end, last, facts) else None
@@ -2198,6 +2214,9 @@ def scan_sink_stores(sdfg: SDFG) -> dict[int, subsets.Range]:
                     continue
                 acc = store_source(state, edge)
                 if acc is None or not scan_ok(sdfg, node, last, loop_states, accesses[node.data]):
+                    continue
+                # A store nobody reads is dead, not a scan: sinking it would pin the loop sequential for nothing
+                if parent is None and node.data not in edge_reads and not read_anywhere(accesses[node.data]):
                     continue
                 if any(
                     region in loop_regions or not same_subset(read, last)

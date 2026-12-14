@@ -741,7 +741,7 @@ class StreamingComposition(xf.SingleStateTransformation):
                 break
         else:
             if desc.transient:
-                del sdfg.arrays[access.data]
+                sdfg.remove_data(access.data, validate=False)
 
         # Replace memlets in path with stream access
         for e in first_mpath:

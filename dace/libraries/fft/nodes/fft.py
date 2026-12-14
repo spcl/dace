@@ -373,7 +373,7 @@ def symmetric_fft_sdfg(
         return None
     last = axes[-1]
     half_shape = list(shape)
-    half_shape[last] = symbolic.pystr_to_symbolic(f"({symbolic.symstr(shape[last])}) // 2 + 1")
+    half_shape[last] = symbolic.py_floor(shape[last], 2) + 1
     real_type = real_of(src.dtype)
     lifetime = call_scratch_lifetime(node, parent_state, parent_sdfg, *shape)
     storage = scratch_storage(out.storage, lifetime)
@@ -815,7 +815,7 @@ class cuFFTIFFTExpansion(ExpandCuFFT):
 
 for node_type, cuda_expansion in ((FFT, cuFFTFFTExpansion), (IFFT, cuFFTIFFTExpansion)):
     library.register_expansion(node_type, "hipFFT")(
-        hip_dialect.hip_expansion(cuda_expansion, env.hipFFT, hip_dialect.FFT)
+        hip_dialect.hip_expansion(f"hipFFT{node_type.__name__}Expansion", cuda_expansion, env.hipFFT, hip_dialect.FFT)
     )
 
 

@@ -23,7 +23,6 @@ from dace.libraries.standard.nodes.reduce import Reduce
 from dace.libraries.standard.nodes.scan import ScanOp
 from dace.optionals import required
 from dace.sdfg import nodes
-from dace.sdfg.analysis.cfg import conjoin
 from dace.sdfg.graph import MultiConnectorEdge
 from dace.sdfg.narrowing import as_range
 from dace.sdfg.sdfg import InterstateEdge
@@ -1286,7 +1285,7 @@ def join_guard(first: sympy.Basic | None, second: sympy.Basic | None) -> sympy.B
         return second
     if second is None:
         return first
-    return conjoin([first, second])
+    return symbolic.conjunction(first, second)
 
 
 def update_of(
@@ -2298,6 +2297,24 @@ def carried_accumulation_to_wcr(sdfg: SDFG) -> int:
             if ready and all_convertible(loop, ready):
                 converted += sum(wcr_counts[name] for name in ready)
     return converted
+
+
+class FoldCombines(ppl.Pass):
+    """Fold every identity seed and every ``X[s] = op(X[s], Reduce(op, A))`` into its Reduce (:func:`fold_seed`,
+    :func:`fold_combine`): the seeds and combines late forwarding exposes after recognize (velocity's
+    ``max_vcfl_dyn``)."""
+
+    CATEGORY: str = "Canonicalization"
+
+    def modifies(self) -> ppl.Modifies:
+        return ppl.Modifies.Nodes | ppl.Modifies.Edges | ppl.Modifies.Descriptors
+
+    def should_reapply(self, modified: ppl.Modifies) -> bool:
+        return bool(modified & ppl.Modifies.Nodes)
+
+    def apply_pass(self, sdfg: SDFG, pipeline_results: dict[str, Any]) -> int | None:
+        # A combine folds only into a Reduce that carries its identity, not a seed store before it
+        return (fold_identity_seeds(sdfg) + fold_combines(sdfg)) or None
 
 
 @properties.make_properties

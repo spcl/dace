@@ -157,7 +157,7 @@ class ExpandPotrfCuSolverDn(ExpandPotrfGPUSolver):
 
 
 ExpandPotrfHipSolverDn = hip_dialect.hip_expansion(
-    ExpandPotrfCuSolverDn, environments.hipsolverdn.hipSolverDn, hip_dialect.SOLVER
+    "ExpandPotrfHipSolverDn", ExpandPotrfCuSolverDn, environments.hipsolverdn.hipSolverDn, hip_dialect.SOLVER
 )
 
 

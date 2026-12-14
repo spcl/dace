@@ -271,7 +271,7 @@ def test_the_solver_budget_is_resource_units_not_wall_clock(monkeypatch: pytest.
 SIGNS = [(7, 2), (-7, 2), (7, -2), (-7, -2), (6, 3), (-6, 3)]
 A, B = sp.Symbol("a", integer=True), sp.Symbol("b", integer=True)
 EXACT = {
-    "int_floor": (symbolic.int_floor(A, B), lambda a, b: a // b),
+    "py_floor": (symbolic.py_floor(A, B), lambda a, b: a // b),
     "int_ceil": (symbolic.int_ceil(A, B), lambda a, b: -(-a // b)),
     "Mod": (sp.Mod(A, B), lambda a, b: a % b),
     "py_mod": (sp.Function("py_mod")(A, B), lambda a, b: a % b),

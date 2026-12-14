@@ -297,18 +297,12 @@ class ExpandDotMKL(ExpandTransformation):
         return ExpandDotOpenBLAS.expansion(*args, **kwargs)
 
 
-class ExpandDotGPUBLAS(ExpandTransformation):
-    """``?dot`` on a vendor GPU BLAS. The two backends differ only in the vocabulary below.
+@dace.library.expansion
+class ExpandDotCuBLAS(ExpandTransformation):
+    environments = [environments.cublas.cuBLAS]
 
-    Same split as :class:`~dace.libraries.blas.nodes.gemm.ExpandGemmGPUBLAS`: the body -- operand
-    validation, the veclen division, the conjugate and unsupported-dtype fallbacks -- is identical
-    for both, and only the handle, the error check and the routine spelling move.
-    """
-
-    environments = []
-
-    @classmethod
-    def expansion(cls, node, parent_state, parent_sdfg, n=None, **kwargs):
+    @staticmethod
+    def expansion(node, parent_state, parent_sdfg, n=None, **kwargs):
         (desc_x, stride_x), (desc_y, stride_y), desc_res, sz = node.validate(parent_sdfg, parent_state)
         dtype = desc_x.dtype.base_type
         veclen = desc_x.dtype.veclen
@@ -330,14 +324,14 @@ class ExpandDotGPUBLAS(ExpandTransformation):
         # C++ text: a symbolic length or stride prints ``Lb**3`` otherwise
         n, stride_x, stride_y = sym2cpp(n), sym2cpp(stride_x), sym2cpp(stride_y)
 
-        code = cls.environments[0].handle_setup_code(node)
+        code = environments.cublas.cuBLAS.handle_setup_code(node)
         if node.accumulator_type is None:
-            code += f"""{cls.check_error}({cls.funcname(func)}({cls.handle}, {n}, _x, {stride_x}, _y,
+            code += f"""dace::blas::CheckCublasError(cublas{func}(__dace_cublas_handle, {n}, _x, {stride_x}, _y,
                              {stride_y}, _result));"""
         else:
             code += f"""
-            {cls.check_error}({cls.ex_name}(
-                {cls.handle},
+            dace::blas::CheckCublasError(cublasDotEx(
+                __dace_cublas_handle,
                 {n},
                 _x,
                 {blas_helpers.dtype_to_cudadatatype(dtype)},
@@ -357,19 +351,9 @@ class ExpandDotGPUBLAS(ExpandTransformation):
         return tasklet
 
 
-@dace.library.expansion
-class ExpandDotCuBLAS(ExpandDotGPUBLAS):
-    environments = [environments.cublas.cuBLAS]
-    handle = "__dace_cublas_handle"
-    check_error = "dace::blas::CheckCublasError"
-    ex_name = "cublasDotEx"
-
-    @classmethod
-    def funcname(cls, func: str) -> str:
-        return f"cublas{func}"
-
-
-ExpandDotHipBLAS = hip_dialect.hip_expansion(ExpandDotCuBLAS, environments.hipblas.hipBLAS, hip_dialect.BLAS)
+ExpandDotHipBLAS = hip_dialect.hip_expansion(
+    "ExpandDotHipBLAS", ExpandDotCuBLAS, environments.hipblas.hipBLAS, hip_dialect.BLAS
+)
 
 
 @dace.library.node

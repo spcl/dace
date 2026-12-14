@@ -73,13 +73,12 @@ class MapToForLoop(transformation.SingleStateTransformation):
     """Implements the Map to for-loop transformation.
 
     Takes a map and enforces a sequential schedule by transforming it
-    into a LoopRegion. The historical implementation wrapped the map's
-    body in a NestedSDFG and put the LoopRegion inside it; with
-    ``inline_after=True`` (default) the wrapping NSDFG is flattened
-    via :class:`~dace.transformation.interstate.expand_nested_sdfg_inputs.ExpandNestedSDFGInputs`
+    into a LoopRegion. The map's body is wrapped in a NestedSDFG holding the LoopRegion, and the
+    wrapping NSDFG is flattened via
+    :class:`~dace.transformation.interstate.expand_nested_sdfg_inputs.ExpandNestedSDFGInputs`
     + :class:`~dace.transformation.interstate.multistate_inline.InlineMultistateSDFG`
-    so the LoopRegion lands directly at the parent CFR. Set
-    ``inline_after=False`` to keep the legacy wrapped form.
+    so the LoopRegion lands directly at the parent CFR. Only where the inliner refuses (a map nested
+    in another map scope cannot hold a LoopRegion) the wrapper stays.
 
     Sequentializing a map is always LEGAL, reductions included, so by default the
     only refusal is the structural one (a single map parameter). Canonicalization
@@ -91,8 +90,8 @@ class MapToForLoop(transformation.SingleStateTransformation):
 
     loop_region: LoopRegion | None = None
 
-    #: State holding the dataflow that stayed outside the loop, set by ``apply``. With
-    #: ``inline_after`` that is a fresh successor of the state passed in, not the state itself.
+    #: State holding the dataflow that stayed outside the loop, set by ``apply``. When
+    #: the wrapper is inlined that is a fresh successor of the state passed in, not the state itself.
     target_state: SDFGState | None = None
 
     keep_reductions_parallel = properties.Property(
@@ -102,16 +101,6 @@ class MapToForLoop(transformation.SingleStateTransformation):
         "map and codegens to an OpenMP reduction instead of a sequential loop. A canonicalization "
         "PREFERENCE, not a legality condition: off by default so that consumers which mechanically "
         "need the map->loop rewrite (DoubleBuffering, StencilTiling) are not silently refused.",
-    )
-
-    inline_after = properties.Property(
-        dtype=bool,
-        default=True,
-        desc="Flatten the wrapping NestedSDFG via "
-        "ExpandNestedSDFGInputs + InlineMultistateSDFG so the resulting LoopRegion "
-        "lives at the parent CFR. On by default so canonicalization sees a clean "
-        "CFR nest without spurious NSDFG boundaries. Set to False to keep the "
-        "legacy wrapped form (e.g., when a downstream test asserts on the NSDFG).",
     )
 
     inline_freed = properties.Property(
@@ -334,68 +323,67 @@ class MapToForLoop(transformation.SingleStateTransformation):
         # Ensure the SDFG is marked as containing CFG regions
         sdfg.root_sdfg.using_explicit_control_flow = True
 
-        if self.inline_after:
-            # Flatten the wrapping NSDFG so the resulting LoopRegion
-            # ends up directly at the parent CFR. The widening step is
-            # the InlineMultistateSDFG prerequisite (its can_be_applied
-            # refuses narrowed in/out subsets); both run on the single
-            # NSDFG we just created (no SDFG-wide sweep).
-            #
-            # External-reference preservation: ``InlineMultistateSDFG``
-            # calls ``isolate_nested_sdfg`` which splits / renames /
-            # removes the state holding the NSDFG. Any external Python
-            # references to ``graph`` (the start_block of the parent
-            # CFR, predecessor->graph interstate edges, etc.) would
-            # become stale. We avoid that by proactively migrating
-            # ``graph``'s dataflow content into a fresh successor state
-            # ``target_state`` and running expand+inline against THAT
-            # state. ``graph`` stays in place as an empty placeholder;
-            # the parent CFR sees ``graph -> target_state`` and any
-            # external interstate references to ``graph`` remain valid.
-            from dace.transformation.interstate.expand_nested_sdfg_inputs import ExpandNestedSDFGInputs
-            from dace.transformation.interstate.multistate_inline import InlineMultistateSDFG
+        # Flatten the wrapping NSDFG so the resulting LoopRegion
+        # ends up directly at the parent CFR. The widening step is
+        # the InlineMultistateSDFG prerequisite (its can_be_applied
+        # refuses narrowed in/out subsets); both run on the single
+        # NSDFG we just created (no SDFG-wide sweep).
+        #
+        # External-reference preservation: ``InlineMultistateSDFG``
+        # calls ``isolate_nested_sdfg`` which splits / renames /
+        # removes the state holding the NSDFG. Any external Python
+        # references to ``graph`` (the start_block of the parent
+        # CFR, predecessor->graph interstate edges, etc.) would
+        # become stale. We avoid that by proactively migrating
+        # ``graph``'s dataflow content into a fresh successor state
+        # ``target_state`` and running expand+inline against THAT
+        # state. ``graph`` stays in place as an empty placeholder;
+        # the parent CFR sees ``graph -> target_state`` and any
+        # external interstate references to ``graph`` remain valid.
+        from dace.transformation.interstate.expand_nested_sdfg_inputs import ExpandNestedSDFGInputs
+        from dace.transformation.interstate.multistate_inline import InlineMultistateSDFG
 
-            parent_cfr = graph.parent_graph
+        parent_cfr = graph.parent_graph
 
-            expand = ExpandNestedSDFGInputs()
-            expand.nested_sdfg = node
-            expand.expr_index = 0
-            if expand.can_be_applied(graph, 0, sdfg, permissive=False):
-                expand.apply(graph, sdfg)
-            inline = InlineMultistateSDFG()
-            inline.nested_sdfg = node
-            inline.expr_index = 0
-            # Migrate ONLY once the inline is known to apply. Splitting the state to protect a
-            # reference and then not inlining leaves an empty placeholder behind, which any
-            # later simplify deletes -- the reference is lost anyway, minus the dataflow.
-            if inline.can_be_applied(graph, 0, sdfg, permissive=False):
-                target_state = graph
-                if parent_cfr is not None:
-                    was_start = parent_cfr.start_block is graph
-                    target_state = parent_cfr.add_state(label=f"{graph.label}_for_inline")
-                    # Move ``graph``'s INTRA-state dataflow to ``target_state``.
-                    graph.move_contents_to(target_state)
-                    # Reparent every existing ``graph -> *`` INTERSTATE edge to
-                    # ``target_state -> *``. Otherwise the placeholder ``graph``
-                    # would end up with both the new ``graph -> target_state``
-                    # edge AND the original successor edges, giving it multiple
-                    # unconditional out-edges that later trip
-                    # ``control_flow_raising`` (else-not-last) and
-                    # ``DeadStateElimination`` validation.
-                    successor_edges = list(parent_cfr.out_edges(graph))
-                    for e in successor_edges:
-                        parent_cfr.remove_edge(e)
-                        parent_cfr.add_edge(target_state, e.dst, e.data)
-                    parent_cfr.add_edge(graph, target_state, dace.InterstateEdge())
-                    if was_start:
-                        parent_cfr.start_block = parent_cfr.node_id(graph)
-                    self.target_state = target_state
-                inline.apply(target_state, sdfg)
-                # After inline, the NSDFG node is gone and the LoopRegion
-                # has been hoisted into the parent CFR. Clear the stale
-                # nsdfg reference; ``self.loop_region`` is still valid
-                # (it was reparented, not destroyed).
-                self.nsdfg = None
+        expand = ExpandNestedSDFGInputs()
+        expand.nested_sdfg = node
+        expand.expr_index = 0
+        if expand.can_be_applied(graph, 0, sdfg, permissive=False):
+            expand.apply(graph, sdfg)
+        inline = InlineMultistateSDFG()
+        inline.nested_sdfg = node
+        inline.expr_index = 0
+        # Migrate ONLY once the inline is known to apply. Splitting the state to protect a
+        # reference and then not inlining leaves an empty placeholder behind, which any
+        # later simplify deletes -- the reference is lost anyway, minus the dataflow.
+        if inline.can_be_applied(graph, 0, sdfg, permissive=False):
+            target_state = graph
+            if parent_cfr is not None:
+                was_start = parent_cfr.start_block is graph
+                target_state = parent_cfr.add_state(label=f"{graph.label}_for_inline")
+                # Move ``graph``'s INTRA-state dataflow to ``target_state``.
+                graph.move_contents_to(target_state)
+                # Reparent every existing ``graph -> *`` INTERSTATE edge to
+                # ``target_state -> *``. Otherwise the placeholder ``graph``
+                # would end up with both the new ``graph -> target_state``
+                # edge AND the original successor edges, giving it multiple
+                # unconditional out-edges that later trip
+                # ``control_flow_raising`` (else-not-last) and
+                # ``DeadStateElimination`` validation.
+                successor_edges = list(parent_cfr.out_edges(graph))
+                for e in successor_edges:
+                    parent_cfr.remove_edge(e)
+                    parent_cfr.add_edge(target_state, e.dst, e.data)
+                parent_cfr.add_edge(graph, target_state, dace.InterstateEdge())
+                if was_start:
+                    parent_cfr.start_block = parent_cfr.node_id(graph)
+                self.target_state = target_state
+            inline.apply(target_state, sdfg)
+            # After inline, the NSDFG node is gone and the LoopRegion
+            # has been hoisted into the parent CFR. Clear the stale
+            # nsdfg reference; ``self.loop_region`` is still valid
+            # (it was reparented, not destroyed).
+            self.nsdfg = None
 
         if self.inline_freed:
             inline_freed_nested_sdfgs(sdfg, freed)

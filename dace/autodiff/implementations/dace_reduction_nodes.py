@@ -96,7 +96,7 @@ class ReverseReduce(BackwardImplementation):
 
         result = BackwardResult.empty()
 
-        return ReverseReduce.backward_reduction(
+        return ReverseReduce._backward_reduction(
             forward_node,
             context,
             result,
@@ -138,7 +138,7 @@ class ReverseReduce(BackwardImplementation):
             in_begin, _, in_step = in_ranges[axis]
             position = dace.symbol(f"i{axis}") - in_begin
             if (in_step == 1) != True:
-                position = dace.symbolic.int_floor(position, in_step)
+                position = dace.symbolic.py_floor(position, in_step)
             index.append(begin + step * position)
         else:
             if next(kept, None) is None:
@@ -149,7 +149,7 @@ class ReverseReduce(BackwardImplementation):
         )
 
     @staticmethod
-    def backward_reduction(
+    def _backward_reduction(
         forward_node: Node,
         context: BackwardContext,
         result: BackwardResult,

@@ -434,7 +434,7 @@ class ConstantPropagation(ppl.Pass):
                     out_consts[k] = _UnknownValue
             out_const_dict[conditional] = out_consts
 
-    def _assigned_in_loop(self, loop: LoopRegion) -> set[str]:
+    def _assignments_in_loop(self, loop: LoopRegion) -> set[str]:
         """:func:`loop_bound_symbols`, once per collection: the sweeps below ask it of a loop on every visit."""
         if self._loop_bound is None:
             self._loop_bound = {}
@@ -490,7 +490,7 @@ class ConstantPropagation(ppl.Pass):
                 # In the case of a loop, the 'pre constants' are equivalent to the 'in constants', with the exception
                 # of values that may at any point be re-assigned inside the loop, since that assignment would carry over
                 # into the next iteration (including increments to the loop variable, if present).
-                assigned_in_loop = self._assigned_in_loop(cfg)
+                assigned_in_loop = self._assignments_in_loop(cfg)
                 pre_const = {
                     k: _UnknownValue if k in assigned_in_loop or _value_names(v, assigned_in_loop) else v
                     for k, v in in_const.items()
@@ -576,7 +576,7 @@ class ConstantPropagation(ppl.Pass):
                 if isinstance(block, LoopRegion):
                     # Any constants before a loop that may be overwritten inside the loop, or whose value names a symbol
                     # overwritten there, cannot be assumed as constants for the loop itself.
-                    assigned_in_loop = self._assigned_in_loop(block)
+                    assigned_in_loop = self._assignments_in_loop(block)
                     for k, v in assignments.items():
                         if k in assigned_in_loop or _value_names(v, assigned_in_loop):
                             assignments[k] = _UnknownValue

@@ -123,8 +123,8 @@ def infer_symbols_from_datadescriptor(
             desc_strides = [] if isinstance(desc, data.DistributedDescriptor) else desc.strides
             given_strides = []
             if hasattr(arg_val, "strides"):
-                # NumPy arrays use bytes in strides; DaCe descriptors already carry element strides (factor == 1),
-                # and dividing symbolic strides containing ``int_floor`` by 1 wraps them in ``sympy.floor(...)``.
+                # NumPy arrays use bytes in strides; DaCe descriptors already store element strides (factor == 1).
+                # Skip ``s // 1`` so SymPy does not wrap symbolic strides containing ``py_floor`` in ``floor(...)``.
                 factor = getattr(arg_val, "itemsize", 1)
                 given_strides = list(arg_val.strides) if factor == 1 else [s // factor for s in arg_val.strides]
             given_offset = list(arg_val.offset) if hasattr(arg_val, "offset") else []
@@ -181,7 +181,7 @@ def infer_symbols_from_datadescriptor(
                     sym_dim = sym_dim.subs(repldict)
 
                 if symbolic.issymbolic(sym_dim - real_dim):
-                    # int_floor is an opaque Function head; solve() cannot invert one.
+                    # py_floor is an opaque Function head; solve() cannot invert one.
                     equations.append(symbolic.relax_int_floor(sym_dim - real_dim))
 
     if len(symbols) == 0:

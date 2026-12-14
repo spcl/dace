@@ -58,7 +58,7 @@ from dace.transformation import helpers
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation.auto.auto_optimize import set_fast_implementations
 
-# Walker-primary pipeline. The walker (InsertTileLoadStore + PreparePerLaneIndices) stages tile
+# Pipeline order: InsertTileLoadStore (the walker) stages tile
 # transients and emits the TileGather / TileScatter / TileMaskGen boundary; ConvertTaskletsToTileOps
 # then rewrites the raw tasklets between staged tiles into TileBinop / TileITE / TileReduce.
 from dace.transformation.dataflow import MapCollapse, WCRToAugAssign

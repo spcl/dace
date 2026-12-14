@@ -327,7 +327,7 @@ def is_short_loop(loop, cache: dict[int, bool] | None = None) -> bool:
         ):
             verdict = False
         else:
-            trips = symbolic.simplify(symbolic.int_floor(end - start, stride) + 1 - REENTRY_SHORT_LOOP_TRIPS, facts)
+            trips = symbolic.simplify(symbolic.py_floor(end - start, stride) + 1 - REENTRY_SHORT_LOOP_TRIPS, facts)
             verdict = (
                 symbolic.ask(symbolic.predicate_relation(symbolic.Predicate.NEGATIVE, trips), facts)
                 is symbolic.Truth.TRUE

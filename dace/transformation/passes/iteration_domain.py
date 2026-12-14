@@ -31,13 +31,13 @@ def constant_int(value: Any) -> int | None:
 def exact_trip_count(begin: Any, end: Any, step: Any) -> Any:
     """Iteration count of the inclusive range ``begin:end:step``.
 
-    With a positive constant ``step``, ``int_floor(end - begin, step)`` is folded exactly over integer
+    With a positive constant ``step``, ``py_floor(end - begin, step)`` is folded exactly over integer
     symbols, so ``0:2N-1:2`` and ``0:N-1:1`` both give ``N``.
     """
     span = end - begin
     stride = constant_int(step)
     if stride is None or stride <= 0:
-        return symbolic.simplify(symbolic.int_floor(span, step) + 1)
+        return symbolic.simplify(symbolic.py_floor(span, step) + 1)
     if not symbolic.issymbolic(span):
         return int(span) // stride + 1
     quotient: Any = 0
@@ -49,7 +49,7 @@ def exact_trip_count(begin: Any, end: Any, step: Any) -> Any:
         elif factor is not None and factor % stride == 0:
             quotient += (factor // stride) * term
         else:
-            return symbolic.simplify(symbolic.int_floor(span, step) + 1)
+            return symbolic.simplify(symbolic.py_floor(span, step) + 1)
     return symbolic.simplify(quotient + remainder // stride + 1)
 
 
@@ -78,15 +78,15 @@ def executed_trip_count(loop: LoopRegion) -> Any | None:
     """How many iterations ``loop`` really runs, zero for a range that holds none; ``None`` as for
     :func:`loop_trip_count`.
 
-    ``int_floor`` truncates, so the count is read off ``end - start + stride``: the one numerator that is either
-    nonnegative, and floors exactly, or leaves a count of at most zero for the clamp.
+    The count is read off ``end - start + stride``: the one numerator that is either nonnegative, and divides
+    exactly, or leaves a count of at most zero for the clamp, whether the division floors or truncates.
     """
     start = loop_analysis.get_init_assignment(loop)
     end = loop_analysis.get_loop_end(loop)
     stride = loop_analysis.get_loop_stride(loop)
     if start is None or end is None or stride is None or constant_int(stride) == 0:
         return None
-    trips = symbolic.simplify(symbolic.int_floor(end - start + stride, stride))
+    trips = symbolic.simplify(symbolic.py_floor(end - start + stride, stride))
     return trips if symbolic.provably_nonnegative(trips, loop.sdfg.facts()) else sympy.Max(0, trips)
 
 

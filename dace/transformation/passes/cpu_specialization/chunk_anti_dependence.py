@@ -487,7 +487,7 @@ class ChunkAntiDependence(ppl.Pass):
                 lo, hi, read_ahead, shift, step, chunk, iteration = chunk_info
                 behind = not symbolic.provably_nonnegative(read_ahead, symbolic.contract_facts(read_ahead))
                 first = lo if behind else lo + read_ahead
-                chunk_id = symbolic.int_floor(symbolic.pystr_to_symbolic(iteration) - first, chunk)
+                chunk_id = symbolic.py_floor(symbolic.pystr_to_symbolic(iteration) - first, chunk)
                 if behind:
                     inner_slot = chunk_id
                     inner_base = first + chunk_id * chunk + shift + read_ahead
@@ -577,9 +577,8 @@ class ChunkAntiDependence(ppl.Pass):
         the host compiler is free to vectorize on its own dependence analysis.
         """
         to_loop = MapToForLoop()
-        # The loop belongs inside the chunk map's scope, so keep the wrapping NestedSDFG rather
-        # than inlining it up to the parent region, where a map scope cannot hold it.
-        to_loop.inline_after = False
+        # The sweep sits in the chunk map's scope: MapToForLoop leaves its wrapping NestedSDFG there, as a
+        # map scope cannot hold a loop region.
         to_loop.map_entry = me
         counter = me.map.params[0]
         lower, upper, step = me.map.range[0]
@@ -621,7 +620,7 @@ class ChunkAntiDependence(ppl.Pass):
         unless the cells provably lie in the array."""
         # As with each tail tile, the global inclusive bound need not have the sweep's residue. The final row belongs
         # to the last actual iteration, not to a non-executed upper bound (an off-residue s116-shaped range).
-        last_iteration = as_expr(lo) + step * symbolic.int_floor(as_expr(hi) - lo, step)
+        last_iteration = as_expr(lo) + step * symbolic.py_floor(as_expr(hi) - lo, step)
         first_cell = last_iteration + shift + step
         last_cell = first_cell + offset - 1
         facts = seam.sdfg.facts()
@@ -711,7 +710,7 @@ class ChunkAntiDependence(ppl.Pass):
         chunk_start, chunk_end = _exact(t_lo), _exact(t_hi)
         last = _min(as_expr(chunk_start) + offset - step, chunk_end)
         head_entry.map.range = subsets.Range([(chunk_start, last, step)])
-        chunk_id = symbolic.int_floor(symbolic.pystr_to_symbolic(head_outer.map.params[0]) - lo, chunk)
+        chunk_id = symbolic.py_floor(symbolic.pystr_to_symbolic(head_outer.map.params[0]) - lo, chunk)
         every_row = subsets.Range([(0, nchunks - 1, 1)] + ([] if offset == 1 else [(0, offset - 1, 1)]))
         self._redirect_to_seam(
             head,
@@ -840,7 +839,7 @@ class ChunkAntiDependence(ppl.Pass):
         # A tile's inclusive upper bound need not have the sweep's residue: s116 tiles 4, 8 into 4:11. Execute its
         # last actual iteration (8), never the tile bound itself (11).
         first_iteration = as_expr(lo) + read_ahead
-        last = first_iteration + step * symbolic.int_floor(chunk_end - first_iteration, step)
+        last = first_iteration + step * symbolic.py_floor(chunk_end - first_iteration, step)
         # The last ``D`` iterations of the chunk, never before its own start: a short last chunk is all seam. A chunk
         # is never empty, so offset 1 is the single point starting at ``last`` as written.
         first = (
@@ -853,7 +852,7 @@ class ChunkAntiDependence(ppl.Pass):
         tail_entry.map.range = subsets.Range([(first, chunk_end, step)])
         # Off the OUTER chunk parameter, whose stride is C, not off the inner index, whose bounds are a Min and a
         # Max that no division would survive.
-        chunk_id = symbolic.int_floor(symbolic.pystr_to_symbolic(tail_outer.map.params[0]) - (lo + read_ahead), chunk)
+        chunk_id = symbolic.py_floor(symbolic.pystr_to_symbolic(tail_outer.map.params[0]) - (lo + read_ahead), chunk)
         self._redirect_to_seam(
             tail,
             snap,

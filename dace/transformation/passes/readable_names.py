@@ -417,7 +417,7 @@ def cannot_trap(expr: sympy.Basic) -> bool:
     branch or an abort guard kept the map from running (``if M > 0`` around ``0:N // M``), so a division by a symbol
     is refused."""
     for node in sympy.preorder_traversal(expr):
-        if isinstance(node, (symbolic.int_floor, symbolic.int_ceil, symbolic.CMod, sympy.Mod)):
+        if isinstance(node, (symbolic.py_floor, symbolic.int_floor, symbolic.int_ceil, symbolic.CMod, sympy.Mod)):
             if not (node.args[1].is_Number and node.args[1] != 0):
                 return False
         elif isinstance(node, sympy.Pow):

@@ -207,6 +207,9 @@ class PowerRelaxer:
             for node in children[entry]:
                 if isinstance(node, nodes.MapEntry):
                     self.relax_subset(node.map.range, at(node))
+                    # The OpenMP region's work guard is the map's iteration count, so it renders as its range does
+                    if node.map.omp_parallel_if is not None:
+                        node.map.omp_parallel_if = self.relax(node.map.omp_parallel_if, at(node))
                     descend(node)
                 elif isinstance(node, nodes.NestedSDFG):
                     self.relax_symbol_mapping(node, at(node))

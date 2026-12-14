@@ -6,6 +6,7 @@ import re
 from typing import Any
 
 import dace
+from dace import graphlib as nx
 from dace import symbolic
 from dace.memlet import Memlet
 from dace.sdfg import nodes, tasklet_utils
@@ -680,54 +681,29 @@ class RerollUnrolledLoops(ppl.Pass):
 
     def _topological_index(self, state: SDFGState) -> dict[int, int]:
         """Position of every node of ``state`` in a topological order, by node id."""
-        try:
-            order = list(sdutil.dfs_topological_sort(state))
-        except Exception:
-            order = []
-        idx: dict[int, int] = {}
-        for n in order:
-            idx.setdefault(state.node_id(n), len(idx))
-        for n in state.nodes():
-            idx.setdefault(state.node_id(n), len(idx))
-        return idx
+        return {state.node_id(n): i for i, n in enumerate(sdutil.dfs_topological_sort(state))}
 
     def _value_components(
         self, states: list[SDFGState], cut: list[dict[nodes.Node, None]]
     ) -> list[list[tuple[int, nodes.Node]]]:
         """Partition the body's non-boundary nodes into connected VALUE components."""
-        parent: dict[tuple[int, int], tuple[int, int]] = {}
-
-        def find(key: tuple[int, int]) -> tuple[int, int]:
-            while parent[key] != key:
-                parent[key] = parent[parent[key]]
-                key = parent[key]
-            return key
-
-        def union(a: tuple[int, int], b: tuple[int, int]) -> None:
-            ra, rb = find(a), find(b)
-            if ra != rb:
-                parent[rb] = ra
-
-        for si, st in enumerate(states):
-            for n in st.nodes():
-                if n not in cut[si]:
-                    key = (si, st.node_id(n))
-                    parent[key] = key
+        keys = [(si, st.node_id(n)) for si, st in enumerate(states) for n in st.nodes() if n not in cut[si]]
+        uf = nx.UnionFind(keys)
         for si, st in enumerate(states):
             for e in st.edges():
                 if e.data is None or e.data.is_empty() or e.src in cut[si] or e.dst in cut[si]:
                     continue
-                union((si, st.node_id(e.src)), (si, st.node_id(e.dst)))
+                uf.union((si, st.node_id(e.src)), (si, st.node_id(e.dst)))
         first_seen: dict[str, tuple[int, int]] = {}
         for si, st in enumerate(states):
             for n in st.nodes():
                 if not isinstance(n, nodes.AccessNode) or n in cut[si]:
                     continue
                 key = (si, st.node_id(n))
-                union(first_seen.setdefault(n.data, key), key)
+                uf.union(first_seen.setdefault(n.data, key), key)
         groups: dict[tuple[int, int], list[tuple[int, nodes.Node]]] = {}
-        for key in sorted(parent):
-            groups.setdefault(find(key), []).append((key[0], states[key[0]].node(key[1])))
+        for key in sorted(keys):
+            groups.setdefault(uf[key], []).append((key[0], states[key[0]].node(key[1])))
         return list(groups.values())
 
     def _try_reroll_chain(self, loop: LoopRegion, step: int) -> bool:
@@ -974,11 +950,7 @@ class RerollUnrolledLoops(ppl.Pass):
         """Splice each surviving merge tasklet to passthrough its one live input."""
         # Process merges in topological order (closer to the leaves first) so a
         # later merge sees its already-collapsed predecessors as direct edges.
-        try:
-            order = [n for n in sdutil.dfs_topological_sort(state) if n in merges]
-        except Exception:
-            # ``merges`` is a set of NODE objects
-            order = sorted(merges, key=state.node_id)
+        order = [n for n in sdutil.dfs_topological_sort(state) if n in merges]
         for m in order:
             if m not in state.nodes():
                 continue
@@ -1023,12 +995,12 @@ class RerollUnrolledLoops(ppl.Pass):
         return any(a in writes for a in reads)
 
     @staticmethod
-    def simplify_int_floor(num: symbolic.SymbolicType, step: symbolic.SymbolicType) -> symbolic.SymbolicType:
-        """Pull exact integer multiples of positive integer ``step`` out of ``int_floor(num, step)``."""
+    def simplify_py_floor(num: symbolic.SymbolicType, step: symbolic.SymbolicType) -> symbolic.SymbolicType:
+        """Pull exact integer multiples of positive integer ``step`` out of ``py_floor(num, step)``."""
         import sympy
 
         if not (step.is_Integer and int(step) > 0):
-            return symbolic.int_floor(num, step)
+            return symbolic.py_floor(num, step)
         k = int(step)
         expanded = sympy.expand(as_expr(num))
         terms = sympy.Add.make_args(expanded)
@@ -1056,14 +1028,14 @@ class RerollUnrolledLoops(ppl.Pass):
             quot_terms.append(sympy.Integer(q_c))
             const_total = r_c
         rem = sympy.Add(*rem_nonconst, sympy.Integer(const_total))
-        return sympy.Add(*quot_terms) + symbolic.int_floor(rem, step)
+        return sympy.Add(*quot_terms) + symbolic.py_floor(rem, step)
 
     def _rewrite_step(self, loop: LoopRegion, loop_var: str, g: int, m: int) -> None:
         """Rewrite a step-``S`` loop to step ``g`` over the flattened range."""
         loop_end = symbolic.pystr_to_symbolic(loop_analysis.get_loop_end(loop))
         init = symbolic.pystr_to_symbolic(loop_analysis.get_init_assignment(loop))
         step = symbolic.pystr_to_symbolic(loop_analysis.get_loop_stride(loop))
-        quot = self.simplify_int_floor(as_expr(loop_end) - as_expr(init), step)
+        quot = self.simplify_py_floor(as_expr(loop_end) - as_expr(init), step)
         last_i = init + step * quot
         new_excl = symbolic.simplify(as_expr(last_i) + m * g)
         loop.update_statement = dace.properties.CodeBlock(f"{loop_var} = {loop_var} + {g}")

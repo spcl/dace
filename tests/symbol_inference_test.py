@@ -78,6 +78,38 @@ def test_symbolic_int_floor_array_strides_infer_symbols() -> None:
     assert mapping == {"N": N}
 
 
+def test_symbolic_array_strides_with_int_floor_infer_shape():
+    """Reproducer: a DaCe Array descriptor has element strides (itemsize=1); dividing symbolic strides by 1 via
+    ``s // 1`` wrapped ``py_floor`` expressions in ``sympy.floor``, breaking symbol inference on nested calls."""
+    batch = dace.symbol("batch_size", dtype=dace.int64, positive=True)
+    heads = dace.symbol("n_heads", dtype=dace.int64, positive=True)
+    seq_len = dace.symbol("seq_length", dtype=dace.int64, positive=True)
+    blk_len = dace.symbol("block_len", dtype=dace.int64, positive=True)
+    span = dace.symbol("span", dtype=dace.int64)
+
+    callee = dace.SDFG("callee")
+    for sym in (batch, heads, span):
+        callee.add_symbol(str(sym), sym.dtype)
+    callee.add_array("x", [batch, heads, span], dace.float64)
+    callee.add_array("out", [batch, heads, span, span], dace.float64)
+
+    caller = dace.SDFG("caller")
+    for sym in (batch, heads, seq_len, blk_len):
+        caller.add_symbol(str(sym), sym.dtype)
+    chunks = dace.symbolic.py_floor(seq_len, blk_len) + 1
+    caller.add_array("x_in", [batch, heads, chunks], dace.float64)
+    caller.add_array("out_in", [batch, heads, chunks, chunks], dace.float64)
+
+    mapping = parser.infer_symbols_from_datadescriptor(
+        callee,
+        {"x": caller.arrays["x_in"], "out": caller.arrays["out_in"]},
+    )
+
+    assert mapping["batch_size"] == batch
+    assert mapping["n_heads"] == heads
+    assert mapping["span"] == dace.symbolic.relax_int_floor(chunks)
+
+
 def test_dynamic_range_bound_types_the_map_parameter():
     """A dynamic-range connector is the declared type of the bound that names it.
 
@@ -114,4 +146,5 @@ if __name__ == "__main__":
     test_symbol_inference_joint()
     test_symbolic_array_strides_infer_an_integer_shape()
     test_symbolic_int_floor_array_strides_infer_symbols()
+    test_symbolic_array_strides_with_int_floor_infer_shape()
     test_dynamic_range_bound_types_the_map_parameter()

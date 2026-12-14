@@ -119,15 +119,15 @@ host memory that is pinned for GPU access, and can be accessed from within a ker
 ``GPU_Global`` array, the copy will be done collaboratively across all threads in the block. This requires that the access node
 of the shared array will be outside the thread-block map (such that the copy is performed by the entire block).
 
-**Streams**: Streams are used to overlap computation and data transfer. During code generation, DaCe will automatically
-infer the streams that are needed for each kernel, and will create them.
+**Streams**: Streams are used to overlap computation and data transfer. During code generation, DaCe assigns the streams
+according to :envvar:`compiler.cuda.gpu_stream_scheduler` and creates them.
 
 **Synchronization**: DaCe will automatically insert synchronization points between SDFG states, and between thread-block
 maps inside a kernel. This is a natural interpretation of the SDFG semantics, based on the fact that closing a map implies
 synchronization across the map's scope. This behavior can be overridden by setting the ``nosync`` property in a state.
 The number of GPU streams can be controlled with the :envvar:`compiler.cuda.max_concurrent_streams` configuration entry.
-It is set to zero by default, which does not limit streams. If set to ``-1``, no streams will be created (the default
-stream will be used). This is sometimes preferable for performance.
+It is ``-1`` by default, which creates no streams (the default stream is used). If set to zero, the number of streams is
+not limited.
 
 **One process, one GPU**: ``__dace_init_cuda`` selects device 0 and never changes it, so the memory
 pool and every library handle use that one. Which physical GPU that is belongs to the process, not
@@ -169,6 +169,8 @@ settings. For example:
 Subsequently, any GPU DaCe program will use HIP.
 
 Note that if you are using CuPy, install its appropriate HIP/ROCm version.
+
+The hipBLAS and hipFFT library expansions require ROCm 6 or newer.
 
 .. note::
     Not every CUDA feature is directly supported by HIP.

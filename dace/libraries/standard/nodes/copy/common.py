@@ -143,7 +143,7 @@ def _delinearized_index(b_i: symbolic.symbol, shape: list[symbolic.SymExpr], lay
         cum *= s
     if layout == "C":
         cum_strides.reverse()
-    return [symbolic.int_floor(b_i, cum_strides[d]) % shape[d] for d in range(len(shape))]
+    return [symbolic.py_floor(b_i, cum_strides[d]) % shape[d] for d in range(len(shape))]
 
 
 def cuda2d_pitch_params(

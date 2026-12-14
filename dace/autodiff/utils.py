@@ -632,9 +632,14 @@ def reverse_bfs_gradient_nodes(state: dstate.StateSubgraphView, sources: list[nd
     return reached
 
 
-def path_src_node_in_subgraph(edge: dgraph.MultiConnectorEdge, subgraph: dstate.StateSubgraphView) -> bool:
-    path_src = subgraph.memlet_path(edge)[0].src
-    return path_src in subgraph.nodes()
+def memlet_in_subgraph(edge: dgraph.MultiConnectorEdge, subgraph: dstate.StateSubgraphView) -> bool:
+    """Check the path's source and, for a map output, its destination in the differentiated subgraph."""
+    path = subgraph.memlet_path(edge)
+    members = subgraph.nodes()
+    if path[0].src not in members:
+        return False
+    # Multiple outputs may feed the same map exit, while only some destinations contribute to the differentiated outputs.
+    return not isinstance(path[-1].src, nd.MapExit) or path[-1].dst in members
 
 
 def get_read_only_arrays(sdfg: SDFG) -> set[str]:

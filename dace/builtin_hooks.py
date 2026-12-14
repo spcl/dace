@@ -51,12 +51,12 @@ def profile(
     :note: Running functions multiple times may affect the results of the program.
     """
     from dace.frontend.operations import CompiledSDFGProfiler  # Avoid circular import
-    from dace.hooks import COMPILED_SDFG_CALL_HOOKS, on_compiled_sdfg_call
+    from dace.hooks import _COMPILED_SDFG_CALL_HOOKS, on_compiled_sdfg_call
 
     # TODO: By default, do not profile every invocation
 
     # If already profiling, return existing profiler and change its properties
-    for hook in COMPILED_SDFG_CALL_HOOKS:
+    for hook in _COMPILED_SDFG_CALL_HOOKS:
         if isinstance(hook, CompiledSDFGProfiler):
             hook.times.clear()
             hook.repetitions = repetitions

@@ -1,4 +1,4 @@
-# Copyright 2019-2025 ETH Zurich and the DaCe authors. All rights reserved.
+# Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
 """Structural regressions for the autodiff symbolic/nested-SDFG audit.
 
 Each test pins an invariant that used to hold only by accident: how a subset dimension is parsed,
@@ -26,7 +26,7 @@ N = dace.symbol("N", dtype=dace.int64)
 
 
 class BoundsGeneratorStub:
-    """The two attributes ``get_symbol_upper_bound_from_loop`` reads off the generator."""
+    """The two attributes ``_get_symbol_upper_bound_from_loop`` reads off the generator."""
 
     def __init__(self, sdfg: dace.SDFG):
         self.sdfg = sdfg
@@ -70,14 +70,14 @@ def test_stored_dimension_parse_keeps_integer_division():
     sdfg, loop = counting_loop()
     generator = BoundsGeneratorStub(sdfg)
 
-    # The two parsers disagree on `//`: DaCe builds an int_floor node, sympify a rational division
+    # The two parsers disagree on `//`: DaCe builds an int_floor node (C's division), sympify a rational division
     # that folds `i//i` to 1 and loses the loop index entirely.
     assert isinstance(symbolic.pystr_to_symbolic("i//2"), symbolic.int_floor)
     assert sympy.sympify("i//2").has(sympy.floor)
     assert sympy.sympify("i//i").free_symbols == set()
 
     for dimension in ("i", "i//2", "i//i", "2*i"):
-        bound, loop_index = ad_store.get_symbol_upper_bound_from_loop(generator, dimension, [loop])
+        bound, loop_index = ad_store._get_symbol_upper_bound_from_loop(generator, dimension, [loop])
         assert loop_index == "i"
         assert bound == 10
 
@@ -191,10 +191,10 @@ def test_backward_pass_does_not_build_nested_sdfgs_from_sets():
 # Reproducer: fix(autodiff): dace symbols, explicit nested-SDFG symbol maps, ordered connectors (e301768284)
 def test_backward_pass_generator_forward_references_resolve():
     annotated = [
-        ad_store.get_symbol_upper_bound_from_loop,
+        ad_store._get_symbol_upper_bound_from_loop,
         ad_store.resolve_overwrite_with_store,
-        ad_store.store_data,
-        ad_store.connect_stored_data_to_target,
+        ad_store._store_data,
+        ad_store._connect_stored_data_to_target,
     ]
     for fn in annotated:
         # localns stands in for the ``if TYPE_CHECKING:`` import, which is absent at runtime by design.

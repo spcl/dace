@@ -182,14 +182,16 @@ def asserted_relations(test: ast.expr) -> list[symbolic.Relation] | None:
     except (TypeError, SyntaxError, sympy.SympifyError):
         return None
     found = []
+    # Any modulo is zero exactly when the divisor divides: C's (a bare ``%`` parses to ``CMod``) and the floored one
+    modulo = (sympy.Mod, symbolic.CMod, symbolic.py_mod)
     for part in condition.args if isinstance(condition, sympy.And) else (condition,):
-        relation = symbolic.comparison_relation(part)
+        if isinstance(part, sympy.Eq) and isinstance(part.lhs, modulo) and part.rhs == 0:
+            relation = symbolic.Relation(symbolic.RelationKind.DIVIDES, part.lhs.args[1], part.lhs.args[0])
+        else:
+            relation = symbolic.comparison_relation(part)
         if relation is None and isinstance(part, (sympy.Eq, sympy.Ne)):
             kind = symbolic.RelationKind.EQ if isinstance(part, sympy.Eq) else symbolic.RelationKind.NE
-            if kind is symbolic.RelationKind.EQ and isinstance(part.lhs, sympy.Mod) and part.rhs == 0:
-                relation = symbolic.Relation(symbolic.RelationKind.DIVIDES, part.lhs.args[1], part.lhs.args[0])
-            else:
-                relation = symbolic.Relation(kind, part.lhs, part.rhs)
+            relation = symbolic.Relation(kind, part.lhs, part.rhs)
         if relation is None:
             return None
         found.append(relation)
@@ -478,7 +480,7 @@ def parse_dace_program(
                     state.replace(name, new_name)
             for name, new_name in repldict.items():
                 sdfg.arrays[new_name] = sdfg.arrays[name]
-                del sdfg.arrays[name]
+                sdfg.remove_data(name, validate=False)
                 if name in sdfg.constants_prop:
                     sdfg.constants_prop[new_name] = sdfg.constants_prop[name]
                     del sdfg.constants_prop[name]
@@ -597,7 +599,7 @@ def _rescale_by_outer_steps(irng: subsets.Range, orng: subsets.Range):
         if ostep == 1:
             continue
         rb, re, rs = irng.ranges[n]
-        irng.ranges[n] = (symbolic.int_floor(rb, ostep), symbolic.int_floor(re, ostep), symbolic.int_floor(rs, ostep))
+        irng.ranges[n] = (symbolic.py_floor(rb, ostep), symbolic.py_floor(re, ostep), symbolic.py_floor(rs, ostep))
 
 
 def _subset_has_indirection(subset, pvisitor: "ProgramVisitor" = None):
@@ -1890,7 +1892,7 @@ class ProgramVisitor(ExtNodeVisitor):
             raise DaceSyntaxError(self, node, f"All arguments in primitive {node.name} must be annotated")
         return result
 
-    def parse_subprogram(
+    def _parse_subprogram(
         self, name, node, is_tasklet=False, extra_symbols=None, extra_map_symbols=None, extra_ranges=None
     ):
         extra_symbols = extra_symbols or {}
@@ -2053,7 +2055,7 @@ class ProgramVisitor(ExtNodeVisitor):
             if dec.endswith("scope"):  # @dace.mapscope or @dace.consumescope
                 # TODO: Now that we return the nested for-loop symbols,
                 # can we use them for something here?
-                sdfg, inputs, outputs, loop_symbols = self.parse_subprogram(
+                sdfg, inputs, outputs, loop_symbols = self._parse_subprogram(
                     node.name,
                     node,
                     extra_symbols=self._symbols_from_params(params, map_inputs),
@@ -2063,7 +2065,7 @@ class ProgramVisitor(ExtNodeVisitor):
                 name = f"{entry.label}_body"
                 # TODO: Now that we return the nested for-loop symbols,
                 # can we use them for something here?
-                sdfg, inputs, outputs, loop_symbols = self.parse_subprogram(
+                sdfg, inputs, outputs, loop_symbols = self._parse_subprogram(
                     name,
                     node,
                     True,
@@ -2176,7 +2178,11 @@ class ProgramVisitor(ExtNodeVisitor):
         if isinstance(node, ast.Constant):
             return str(node.value)
 
-        return str(self.visit(node))
+        result = self.visit(node)
+        # A call (``PyFloor(N, 4)`` for ``N // 4``, ``PyMod``) visits to the list of its results; a bound has one
+        if isinstance(node, ast.Call) and isinstance(result, list) and len(result) == 1:
+            result = result[0]
+        return str(result)
 
     def _parse_slice(self, node: ast.Slice):
         """Parses a range
@@ -2857,7 +2863,7 @@ class ProgramVisitor(ExtNodeVisitor):
                 schedule=schedule,
             )
             # body = SDFG('MapBody')
-            body, inputs, outputs, symbols = self.parse_subprogram(
+            body, inputs, outputs, symbols = self._parse_subprogram(
                 self.name,
                 node,
                 extra_symbols=self._symbols_from_params(params, map_inputs),
@@ -5198,7 +5204,7 @@ class ProgramVisitor(ExtNodeVisitor):
                         if conn_used:
                             break
                     if not conn_used:
-                        del self.sdfg.arrays[aname]
+                        self.sdfg.remove_data(aname, validate=False)
             if not isinput and aname in self.inputs:
                 # Delete input
                 del self.inputs[aname]
@@ -6742,7 +6748,7 @@ class ProgramVisitor(ExtNodeVisitor):
         return sym
 
     #: AST nodes a slice bound, a shape or a scalar assignment may be built from and still be read as plain integer
-    #: arithmetic. ``//`` reads as ``int_floor``, which is Python's floor division on integers.
+    #: arithmetic. ``//`` arrives as ``PyFloor(a, b)``, which reads as ``py_floor``, Python's floor division on integers.
     INTEGER_ARITHMETIC_NODES = (
         ast.Expression,
         ast.Name,
@@ -6756,6 +6762,7 @@ class ProgramVisitor(ExtNodeVisitor):
         ast.FloorDiv,
         ast.USub,
         ast.UAdd,
+        ast.Call,
     )
 
     def integer_arithmetic(self, node: ast.AST) -> tuple[sympy.Expr, dict, dict] | None:
@@ -6767,6 +6774,11 @@ class ProgramVisitor(ExtNodeVisitor):
             return None  # a bare name or constant already promotes exactly; leave that path alone
         for sub in ast.walk(node):
             if not isinstance(sub, self.INTEGER_ARITHMETIC_NODES):
+                return None
+            # The only call is Python's ``//``, which preprocessing spelled ``PyFloor(a, b)``
+            if isinstance(sub, ast.Call) and not (
+                isinstance(sub.func, ast.Name) and sub.func.id == "PyFloor" and not sub.keywords
+            ):
                 return None
             if isinstance(sub, ast.Constant) and not isinstance(sub.value, (int, numpy.integer)):
                 return None

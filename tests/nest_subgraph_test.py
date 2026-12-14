@@ -4,6 +4,7 @@ import numpy as np
 import pytest
 
 import dace
+from dace import symbolic
 from dace.sdfg.graph import NodeNotFoundError, SubgraphView
 from dace.sdfg.nodes import MapEntry, Tasklet
 from dace.transformation.dataflow import tiling
@@ -201,6 +202,31 @@ def test_nesting_a_top_level_subgraph_consolidates_nothing(monkeypatch):
     sdfg.validate()
 
 
+# Reproducer: spcl/tactics test_feedback_builds_each_kernel_once_and_a_move_rebuilds_only_the_kernels_it_changed
+# rebuilt an untouched kernel: its body nested at canonicalization declared the map parameter int, the next cleanup
+# int64_t, and the kernel's hash changed
+def test_a_map_parameter_only_the_boundary_memlets_name_keeps_its_scope_type_when_nested():
+    sdfg = dace.SDFG("nest_body_iterator_type")
+    sdfg.add_symbol("M", dace.int64)
+    sdfg.add_array("x", ["M"], dace.float64)
+    sdfg.add_array("y", ["M"], dace.float64)
+    state = sdfg.add_state()
+    tasklet, entry, _ = state.add_mapped_tasklet(
+        "double",
+        dict(i="0:M"),
+        {"v": dace.Memlet("x[i]")},
+        "o = 2 * v",
+        {"o": dace.Memlet("y[i]")},
+        external_edges=True,
+    )
+    defined = entry.new_symbols(sdfg, state, dict(sdfg.symbols))["i"]
+
+    nested = nest_state_subgraph(sdfg, state, SubgraphView(state, [tasklet]))
+
+    assert defined == dace.int64 and nested.sdfg.symbols["i"] == defined
+    sdfg.validate()
+
+
 def test_nesting_a_map_body_whose_last_write_feeds_the_exit_adds_no_self_copy():
     """A map body whose own access node of ``A`` feeds the map exit: inside the nested SDFG that node
     already writes the ``A`` connector, so no ``A -> A`` copy into a second node may appear."""
@@ -254,7 +280,8 @@ def test_nesting_a_map_keeps_the_ordering_edge_that_orders_an_earlier_read_befor
     sdfg.validate()
 
     nested = nest_state_subgraph(sdfg, state, state.scope_subgraph(me))
-    assert nested in state.ordering_neighbors(read)[1]
+    # Two code nodes of one scope: the order is a token pair, ``read -> token -> nested``
+    assert state.ordering_neighbors(nested)[0] == [read]
     sdfg.validate()
 
     A, B, C = np.full(4, 5.0), np.arange(4.0) + 10, np.zeros(1)
@@ -410,3 +437,31 @@ if __name__ == "__main__":
     test_a_nest_of_a_partial_write_claims_it_as_dynamic()
     test_a_transient_a_map_outside_the_nest_reads_stays_in_the_parent()
     test_nesting_a_map_body_drops_a_node_whose_edges_all_cross_the_boundary()
+
+
+# Reproducer: finalizing canon_fix loop_writing_the_source failed validation with 'Data facts name
+# "_wcr_priv__Add____out_0", which is not a container the SDFG takes': nest_state_subgraph moved the transient into the
+# nest with ``del sdfg.arrays[...]`` and left its inferred facts on the outer SDFG.
+def test_nesting_a_subgraph_drops_the_facts_of_the_transients_it_moves():
+    sdfg = dace.SDFG("nest_moves_facts")
+    sdfg.add_array("A", [4], dace.float64)
+    sdfg.add_array("B", [4], dace.float64)
+    sdfg.add_transient("tmp", [4], dace.float64)
+    state = sdfg.add_state()
+    me, mx = state.add_map("m", {"i": "0:4"})
+    first = state.add_tasklet("first", {"a"}, {"t"}, "t = a * a")
+    second = state.add_tasklet("second", {"t"}, {"b"}, "b = t + 1")
+    tmp = state.add_access("tmp")
+    state.add_memlet_path(state.add_read("A"), me, first, dst_conn="a", memlet=dace.Memlet("A[i]"))
+    state.add_edge(first, "t", tmp, None, dace.Memlet("tmp[i]"))
+    state.add_edge(tmp, None, second, "t", dace.Memlet("tmp[i]"))
+    state.add_memlet_path(second, mx, state.add_write("B"), src_conn="b", memlet=dace.Memlet("B[i]"))
+    sdfg._symbol_repo.add_data_fact(
+        "tmp", symbolic.Premise(symbolic.PremiseKind.NONNEGATIVE, source=symbolic.PremiseSource.INFERRED)
+    )
+    sdfg.validate()
+
+    nest_state_subgraph(sdfg, state, SubgraphView(state, [first, tmp, second]))
+
+    assert "tmp" not in sdfg.arrays
+    sdfg.validate()

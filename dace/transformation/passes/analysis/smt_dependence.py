@@ -239,8 +239,13 @@ def _sympy_to_z3(expr: sp.Basic, sym_cache: dict[str, Any], arr_cache: dict[str,
         a, b = args
         # SMT-LIB ``div``/``mod`` floor for a positive divisor only; the negative one goes through ``-a / -b``
         floor = If(b < 0, (-a) / (-b), a / b)
-        if isinstance(expr, symbolic.int_floor):
+        if isinstance(expr, symbolic.py_floor):
             return floor
+        if isinstance(expr, symbolic.int_floor):
+            # C's truncation: the floor where the quotient is nonnegative, else the ceiling
+            ceiling = -If(b < 0, a / (-b), (-a) / b)
+            And, Or = required(z3).And, required(z3).Or
+            return If(Or(And(a >= 0, b > 0), And(a <= 0, b < 0)), floor, ceiling)
         if isinstance(expr, symbolic.int_ceil):
             return -If(b < 0, a / (-b), (-a) / b)
         # Python's floored modulo (``py_mod`` is its spelling for the code generator): the sign of the divisor
@@ -797,6 +802,7 @@ INTERPRETED_GUARD_FUNCTIONS = (
     sp.ceiling,
     sp.Piecewise,
     sp.ITE,
+    symbolic.py_floor,
     symbolic.int_floor,
     symbolic.int_ceil,
     symbolic.CMod,
@@ -1074,13 +1080,13 @@ def find_conflict_witness(
         if terms is None:
             return None
         conflict += terms
-    for fact in facts.array_facts(set(computed) & reads.keys()) if facts is not None else ():
+    for array, fact in facts.array_facts(set(computed) & reads.keys()) if facts is not None else ():
         bounds = element_range(fact, sym_cache)
-        if bounds is None or fact.array not in reads:
+        if bounds is None or array not in reads:
             continue
         everywhere = required(z3).Int("__element")
-        for x in (*reads[fact.array], everywhere):
-            element = required(z3).Select(arr_cache[fact.array], x)
+        for x in (*reads[array], everywhere):
+            element = required(z3).Select(arr_cache[array], x)
             held_range = [
                 c
                 for c in (bounds[0] is None or bounds[0] <= element, bounds[1] is None or element <= bounds[1])

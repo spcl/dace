@@ -6,7 +6,7 @@ import sympy
 
 import dace
 from dace import symbolic
-from dace.sdfg.state import ConditionalBlock, ControlFlowRegion, LoopRegion, SymbolResolver
+from dace.sdfg.state import ConditionalBlock, ControlFlowRegion, LoopRegion, SymbolResolver, numeric_expression
 from dace.transformation.interstate.multistate_inline import InlineMultistateSDFG
 
 ZERO = symbolic.pystr_to_symbolic("0")
@@ -659,3 +659,11 @@ if __name__ == "__main__":
     test_an_edge_assigning_a_comparison_or_a_call_adds_no_fact()
     test_a_nested_mapping_to_a_comparison_or_a_ternary_adds_no_fact("N < 5")
     test_a_nested_mapping_to_a_comparison_or_a_ternary_adds_no_fact("N > 2 ? N : 2")
+
+
+@pytest.mark.parametrize("text", ["la[k - 1] != 0 or k == 2", "k == 2 and la[0] > 0", "la is None", "la is not None"])
+def test_a_condition_is_no_numeric_expression(text: str):
+    """DaCe's ``OR``, ``AND``, ``Is`` and ``IsNot`` are SymPy functions, not SymPy booleans. CloudSC assigns
+    ``if_cond = llfall[it - 1] != 0 or it == 2``: taken as ``if_cond == OR(...)``, the solve put ``it = 2`` into it,
+    met SymPy's ``True`` and raised ``'BooleanTrue' object has no attribute 'args_cnc'``."""
+    assert numeric_expression(text) is None

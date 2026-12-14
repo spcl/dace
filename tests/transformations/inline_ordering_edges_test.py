@@ -287,3 +287,17 @@ if __name__ == "__main__":
     test_inline_moves_the_ordering_edges_of_the_nested_node_onto_its_body()
     test_inline_refuses_an_ordered_nest_copying_a_source_into_a_sink()
     test_inline_refuses_an_ordered_library_input_read_through_a_map_entry()
+
+
+# Reproducer: InlineSDFG turns the orders its ordering tasklets meet into token pairs, so the SDFG saves back the same
+def test_inline_orders_two_code_nodes_of_one_scope_with_a_token_pair():
+    """An ordering tasklet standing in for a boundary node ends next to another tasklet of the Map: the order between
+    them is a token pair, the form a plain empty edge takes on loading, so the SDFG saves back to the same file."""
+    sdfg = ordered_inputs("inline_ordering_tokens", copy_input=False)
+    node = next(n for n, _ in sdfg.all_nodes_recursive() if isinstance(n, nodes.NestedSDFG))
+    InlineSDFG.apply_to(sdfg, nested_sdfg=node)
+    sdfg.validate()
+    state = sdfg.start_block
+    acc = next(n for n in state.nodes() if isinstance(n, nodes.Tasklet) and n.label == "acc")
+    assert not any(edge.data.is_empty() and isinstance(edge.src, nodes.Tasklet) for edge in state.in_edges(acc))
+    assert dace.SDFG.from_json(sdfg.to_json()).to_json() == sdfg.to_json()

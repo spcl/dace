@@ -27,7 +27,7 @@ def ordered_read_sdfg() -> tuple[dace.SDFG, dace.SDFGState, dace.nodes.AccessNod
     reader = state.add_tasklet("reader", {"b"}, {"c"}, "c = b + 1")
     state.add_edge(state.add_read("B"), None, reader, "b", dace.Memlet("B[0]"))
     state.add_edge(reader, "c", state.add_write("C"), None, dace.Memlet("C[0]"))
-    state.add_nedge(double, reader, dace.Memlet())  # the producer already runs before the reader
+    state.add_order(double, reader)  # the producer already runs before the reader
     state.add_nedge(reader, tmp, dace.Memlet())  # the reader sees B before the copy overwrites it
     sdfg.validate()
     return sdfg, state, tmp, written

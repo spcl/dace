@@ -1,4 +1,4 @@
-# Copyright 2019-2023 ETH Zurich and the DaCe authors. All rights reserved.
+# Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
 """Implements the map interchange transformation."""
 
 import sympy
@@ -236,7 +236,7 @@ class MapInterchange(transformation.SingleStateTransformation):
         q = symbolic.symbol(new_outer.params[0], inner_param_dtype)
         _, qhi, _ = new_outer.range[0]
         new_outer.range = subsets.Range([(symbolic.simplify(base + slope * plo), qhi, 1)])
-        reach = symbolic.int_floor(q - base, slope)
+        reach = symbolic.py_floor(q - base, slope)
         new_inner.range = subsets.Range([(plo, sympy.Min(phi, reach), 1)])
         at_least_one = symbolic.Relation(symbolic.RelationKind.LE, sympy.Integer(1), slope)
         if not slope.is_number and symbolic.ask(at_least_one, facts) is not symbolic.Truth.TRUE:

@@ -79,6 +79,35 @@ def test_relaxes_pow_inside_loop():
     assert ipow_count(sdfg) > 0  # R**(K-i-1) proven >= 0 from i in [0, K-1]
 
 
+def test_a_parallel_work_guard_relaxes_like_its_map_range():
+    """A map's OpenMP ``if`` guard is its iteration count: under ``for i in range(K)``, ``R**(K-i-1)`` there
+    becomes ``ipow`` like the range, so the guard never goes through a floating ``pow``.
+
+    Reproducer: spcl/tactics test_a_power_of_a_loop_iterator_renders_as_an_exact_integer_power rendered
+    ``std::ceil(std::pow(R, K - _loop_it_0 - 2)) >= 256`` beside a loop bound of ``ipow``."""
+    from dace.codegen.common import sym2cpp
+
+    R = dace.symbol("R", positive=True, integer=True)
+    K = dace.symbol("K", positive=True, integer=True)
+
+    sdfg = dace.SDFG("guard")
+    sdfg.add_array("x", [R**K], dace.float64)
+    loop = LoopRegion(
+        label="loop", condition_expr="i < K", loop_var="i", initialize_expr="i = 0", update_expr="i = i + 1"
+    )
+    sdfg.add_node(loop, is_start_block=True)
+    body = loop.add_state("body", is_start_block=True)
+    _, entry, _ = body.add_mapped_tasklet(
+        "set", dict(j="0:R**(K - i - 1)"), {}, "o = 1.0", {"o": dace.Memlet("x[j]")}, external_edges=True
+    )
+    entry.map.omp_parallel_if = "(ceiling(R**(K - i - 1))) >= 256"
+
+    RelaxIntegerPowers().apply_pass(sdfg, {})
+
+    rendered = sym2cpp(entry.map.omp_parallel_if)
+    assert "ipow(" in rendered and "pow(R" not in rendered.replace("ipow(", ""), rendered
+
+
 def test_relaxes_pow_inside_map_and_nested_sdfg():
     """An indirect access ``a[b[i]]`` inside a map lowers to a nested SDFG; a radix
     power there must relax with the map iterator carried through the symbol map."""

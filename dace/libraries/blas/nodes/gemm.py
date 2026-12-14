@@ -1389,7 +1389,9 @@ class ExpandGemmCuBLAS(ExpandGemmGPUBLAS):
         return f"{dtype}gemm"
 
 
-ExpandGemmHipBLAS = hip_dialect.hip_expansion(ExpandGemmCuBLAS, environments.hipblas.hipBLAS, hip_dialect.BLAS)
+ExpandGemmHipBLAS = hip_dialect.hip_expansion(
+    "ExpandGemmHipBLAS", ExpandGemmCuBLAS, environments.hipblas.hipBLAS, hip_dialect.BLAS
+)
 
 
 @dace.library.expansion

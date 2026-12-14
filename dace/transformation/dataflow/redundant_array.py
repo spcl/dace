@@ -397,7 +397,7 @@ def order_write_guards(graph: SDFGState, in_array: nodes.AccessNode) -> None:
         if guards:
             graph.remove_edge(e)
             for guard in guards:
-                graph.add_nedge(e.src, guard, mm.Memlet())
+                graph.add_order(e.src, guard)
 
 
 def order_read_guards(graph: SDFGState, view: nodes.AccessNode) -> None:
@@ -421,7 +421,7 @@ def order_read_guards(graph: SDFGState, view: nodes.AccessNode) -> None:
         if guards:
             graph.remove_edge(e)
             for guard in guards:
-                graph.add_nedge(guard, e.dst, mm.Memlet())
+                graph.add_order(guard, e.dst)
 
 
 class RedundantArray(pm.SingleStateTransformation):
@@ -2576,7 +2576,7 @@ class RedundantMapReadCopy(pm.SingleStateTransformation):
         for out_edge in list(graph.out_edges(node)):
             if out_edge.data.is_empty():
                 # An ordering edge orders nothing behind the copy that the entry does not: keep it from there.
-                graph.add_nedge(edge.src, out_edge.dst, mm.Memlet())
+                graph.add_order(edge.src, out_edge.dst)
                 graph.remove_edge(out_edge)
                 continue
             tree = graph.memlet_tree(out_edge)

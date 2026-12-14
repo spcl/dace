@@ -16,7 +16,9 @@ from forward_copies_offset_test import shifted_copy_sdfg
 import dace
 from dace import subsets
 from dace.libraries.standard.nodes.fill.node import FillLibraryNode
+from dace.properties import CodeBlock
 from dace.sdfg import nodes
+from dace.sdfg.state import ConditionalBlock, ControlFlowRegion
 from dace.transformation.passes.canonicalize import value_forwarding as vf
 from dace.transformation.passes.canonicalize.value_forwarding import Copy, Fill, ForwardValues, Store
 
@@ -339,3 +341,149 @@ if __name__ == "__main__":
     test_forward_values_copy_back()
     test_forward_values_scopes_threading()
     test_fill_only_forwards_fills_never_copies()
+
+
+def nest_with_copy(name: str, read_by_condition: bool) -> dace.SDFG:
+    """A nest copying ``x[0]`` into a transient ``t``: a tasklet reads ``t`` into ``y``, or a branch reads it."""
+    nest = dace.SDFG(name)
+    nest.add_array("x", [1], dace.float64)
+    nest.add_array("y", [1], dace.float64)
+    nest.add_scalar("t", dace.float64, transient=True)
+    copy = nest.add_state("copy", is_start_block=True)
+    held = copy.add_access("t")
+    copy.add_edge(copy.add_read("x"), None, held, None, dace.Memlet("x[0]"))
+    if read_by_condition:
+        branch = ConditionalBlock("on_t")
+        nest.add_node(branch)
+        nest.add_edge(copy, branch, dace.InterstateEdge())
+        body = ControlFlowRegion("on_t_body", sdfg=nest)
+        write = body.add_state("write", is_start_block=True)
+        one = write.add_tasklet("one", {}, {"o"}, "o = 1.0")
+        write.add_edge(one, "o", write.add_write("y"), None, dace.Memlet("y[0]"))
+        branch.add_branch(CodeBlock("t > 0.0"), body)
+    else:
+        tasklet = copy.add_tasklet("double", {"i"}, {"o"}, "o = 2.0 * i")
+        copy.add_edge(held, None, tasklet, "i", dace.Memlet("t[0]"))
+        copy.add_edge(tasklet, "o", copy.add_write("y"), None, dace.Memlet("y[0]"))
+    return nest
+
+
+# Reproducer: canonicalizing TSVC s343 failed validation with "Missing symbols on nested SDFG: ['bb_index']":
+# ForwardValues forwarded a copy into bb_index in one nest and then dropped the same-named bb_index of another nest,
+# which only a branch condition read.
+def store_then_copy_sdfg() -> dace.SDFG:
+    """``for i: s = min(b[i], 0.5); a[i] = s; q = a[i]; c[i] = 2 * q; s = 3; d[i] = s``, one state: the store of ``a[i]``
+    comes from the scalar ``s`` through an access-node copy (CloudSC's ``zfoeewmt[jk, jl] = zfoeewmt_slice``) and a
+    second copy reads it back (``zqsmix_slice = zfoeewmt[jk, jl]``)."""
+    from dace.sdfg.state import LoopRegion
+
+    sdfg = dace.SDFG("store_then_copy")
+    sdfg.add_array("a", [N], dace.float64)
+    sdfg.add_array("b", [N], dace.float64)
+    sdfg.add_array("c", [N], dace.float64)
+    sdfg.add_scalar("s", dace.float64, transient=True)
+    sdfg.add_scalar("q", dace.float64, transient=True)
+    sdfg.add_array("d", [N], dace.float64)
+    loop = LoopRegion("loop", "i < N", "i", "i = 0", "i = i + 1")
+    sdfg.add_node(loop, is_start_block=True)
+    body = loop.add_state("body", is_start_block=True)
+    # ``s`` is written again later in the state (``s = 3; d[i] = s``); its node comes first in the state
+    late = body.add_access("s")
+    three = body.add_tasklet("three", {}, {"y"}, "y = 3.0")
+    body.add_edge(three, "y", late, None, dace.Memlet("s[0]"))
+    body.add_edge(late, None, body.add_write("d"), None, dace.Memlet(data="d", subset="i", other_subset="0"))
+    clamp = body.add_tasklet("clamp", {"x"}, {"y"}, "y = min(x, 0.5)")
+    body.add_edge(body.add_read("b"), None, clamp, "x", dace.Memlet("b[i]"))
+    s = body.add_access("s")
+    body.add_edge(clamp, "y", s, None, dace.Memlet("s[0]"))
+    a = body.add_access("a")
+    body.add_edge(s, None, a, None, dace.Memlet(data="a", subset="i", other_subset="0"))
+    q = body.add_access("q")
+    body.add_edge(a, None, q, None, dace.Memlet(data="a", subset="i", other_subset="0"))
+    twice = body.add_tasklet("twice", {"x"}, {"y"}, "y = 2 * x")
+    body.add_edge(q, None, twice, "x", dace.Memlet("q[0]"))
+    body.add_edge(twice, "y", body.add_write("c"), None, dace.Memlet("c[i]"))
+    body.add_nedge(twice, three, dace.Memlet())
+    sdfg.validate()
+    return sdfg
+
+
+def test_a_copy_of_an_element_stored_from_a_scalar_reads_the_scalar_and_keeps_its_value():
+    """# Reproducer: CloudSC ingest, ``Dangling out-connector __out`` at ``__min2``. The read of ``a[i]`` was recorded
+    as a copy of ``s`` at the stored element ``s[i]``, not at ``s[0]``. Forwarding the store into ``a[i]`` then
+    dropped ``s`` while the copy into ``q`` still read it: the value was lost and the clamp left dangling. The copy
+    reads the ``s`` that stored ``a[i]``, not the later one (CloudSC's ingest values)."""
+    sdfg = store_then_copy_sdfg()
+    copies = [value for value in vf.reaching_writes(sdfg).values() if isinstance(value, Copy) and value.src == "s"]
+    assert copies and all(str(value.subset) == "0" for value in copies)
+
+    ForwardValues().apply_pass(sdfg, {})
+    sdfg.validate()
+    b = np.array([0.25, 0.75, 0.5, -1.0])
+    a, c, d = np.zeros(4), np.zeros(4), np.zeros(4)
+    sdfg(a=a, b=b, c=c, d=d, N=4)
+    assert np.allclose(a, np.minimum(b, 0.5)) and np.allclose(c, 2 * np.minimum(b, 0.5)) and np.allclose(d, 3.0)
+
+
+def test_a_forwarded_store_into_a_transient_a_later_state_reads_stays():
+    """# Reproducer: CloudSC ingest values. ``for i: t[i] = min(b[i], 0.5); c[i] = 2 * t[i]``, then ``e[:] = t[:]``
+    after the loop. Forwarding the read of ``t[i]`` left the transient with no reader in the body, and the cleanup
+    dropped its store as a dead copy; the state after the loop then read an unwritten ``t`` (CloudSC's ``zfoeewmt``)."""
+    from dace.sdfg.state import LoopRegion
+
+    sdfg = dace.SDFG("store_into_a_read_transient")
+    for name in ("b", "c", "e"):
+        sdfg.add_array(name, [N], dace.float64)
+    sdfg.add_transient("t", [N], dace.float64)
+    sdfg.add_scalar("s", dace.float64, transient=True)
+    sdfg.add_scalar("q", dace.float64, transient=True)
+    loop = LoopRegion("loop", "i < N", "i", "i = 0", "i = i + 1")
+    sdfg.add_node(loop, is_start_block=True)
+    body = loop.add_state("body", is_start_block=True)
+    clamp = body.add_tasklet("clamp", {"x"}, {"y"}, "y = min(x, 0.5)")
+    body.add_edge(body.add_read("b"), None, clamp, "x", dace.Memlet("b[i]"))
+    s = body.add_access("s")
+    body.add_edge(clamp, "y", s, None, dace.Memlet("s[0]"))
+    t = body.add_access("t")
+    body.add_edge(s, None, t, None, dace.Memlet(data="t", subset="i", other_subset="0"))
+    q = body.add_access("q")
+    body.add_edge(t, None, q, None, dace.Memlet(data="t", subset="i", other_subset="0"))
+    twice = body.add_tasklet("twice", {"x"}, {"y"}, "y = 2 * x")
+    body.add_edge(q, None, twice, "x", dace.Memlet("q[0]"))
+    body.add_edge(twice, "y", body.add_write("c"), None, dace.Memlet("c[i]"))
+    after = sdfg.add_state_after(loop, "after")
+    after.add_edge(after.add_read("t"), None, after.add_write("e"), None, dace.Memlet("t[0:N]"))
+    sdfg.validate()
+
+    ForwardValues().apply_pass(sdfg, {})
+    sdfg.validate()
+    b = np.array([0.25, 0.75, 0.5, -1.0])
+    c, e = np.zeros(4), np.zeros(4)
+    sdfg(b=b, c=c, e=e, N=4)
+    assert np.allclose(c, 2 * np.minimum(b, 0.5)) and np.allclose(e, np.minimum(b, 0.5))
+
+
+def test_forwarding_in_one_nest_keeps_a_same_named_transient_of_another():
+    sdfg = dace.SDFG("two_nests_one_name")
+    sdfg.add_array("x", [1], dace.float64)
+    sdfg.add_array("y", [1], dace.float64)
+    sdfg.add_array("z", [1], dace.float64)
+    previous = None
+    for label, out, by_condition in (("forwarded", "y", False), ("guarded", "z", True)):
+        state = sdfg.add_state(label, is_start_block=previous is None)
+        if previous is not None:
+            sdfg.add_edge(previous, state, dace.InterstateEdge())
+        nest = state.add_nested_sdfg(nest_with_copy(label, by_condition), {"x"}, {"y"})
+        state.add_edge(state.add_read("x"), None, nest, "x", dace.Memlet("x[0]"))
+        state.add_edge(nest, "y", state.add_write(out), None, dace.Memlet(f"{out}[0]"))
+        previous = state
+    sdfg.validate()
+
+    ForwardValues(scopes=False).apply_pass(sdfg, {})
+
+    sdfg.validate()
+    guarded = next(s for s in sdfg.all_sdfgs_recursive() if s.label == "guarded")
+    assert "t" in guarded.arrays
+    x, y, z = np.full(1, 3.0), np.zeros(1), np.zeros(1)
+    sdfg(x=x, y=y, z=z)
+    assert y[0] == 6.0 and z[0] == 1.0

@@ -519,7 +519,7 @@ def relocate_nodes(
 
 
 def propagate_connectors(state: dace.SDFGState, node: nodes.MapEntry | nodes.MapExit, connectors: list[str]) -> None:
-    """`propagation.propagate_node()` of `connectors`, given without prefix, only.
+    """`propagation._propagate_node()` of `connectors`, given without prefix, only.
 
     A fusion moves a connector with its memlet, which stays right: both Maps iterate the same range. The memlets it
     changes are those of a connector that now also carries the other Map's edges, and of an intermediate rebuilt behind
@@ -905,12 +905,12 @@ def anti_dependences(
 
 def keep_anti_dependences(state: dace.SDFGState, pairs: list[tuple[nodes.Node, nodes.Node]]) -> None:
     """Order each reader of :func:`anti_dependences` before its writer with an empty Memlet, where no path orders
-    the two either way. A path from the writer to the reader means the read consumes the write (an in-place
+    the two either way (a token pair between two code nodes of one scope). A path from the writer to the reader means the read consumes the write (an in-place
     intermediate), and the edge would close a cycle."""
     for reader, writer in pairs:
         upstream = sdutils.find_upstream_nodes(writer, state)
         if reader not in upstream and writer not in sdutils.find_upstream_nodes(reader, state):
-            state.add_nedge(reader, writer, dace.Memlet())
+            state.add_order(reader, writer)
 
 
 def scope_accesses(

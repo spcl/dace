@@ -184,7 +184,7 @@ def test_a_loop_writing_the_source_keeps_the_copy():
 
 
 def test_a_copy_whose_extent_is_spelled_floor_is_forwarded():
-    """``t``'s extent is Python's ``//`` (sympy ``floor``) and the copy's range the parser's (``int_floor``): one
+    """``t``'s extent is Python's ``//`` (sympy ``floor``) and the copy's range the parser's (``py_floor``): one
     value, so the copy covers ``t`` and is forwarded."""
     extent = (N - 7) // 2 + 1
     sdfg = dace.SDFG("shifted_copy_floor_extent")
@@ -194,12 +194,14 @@ def test_a_copy_whose_extent_is_spelled_floor_is_forwarded():
     sdfg.add_transient("t", [extent], dace.float64)
     copy = sdfg.add_state("copy")
     copy.add_nedge(
-        copy.add_read("q"), copy.add_write("t"), dace.Memlet("q[1:(N - 7) // 2 + 2] -> [0:(N - 7) // 2 + 1]")
+        copy.add_read("q"),
+        copy.add_write("t"),
+        dace.Memlet("q[1:py_floor(N - 7, 2) + 2] -> [0:py_floor(N - 7, 2) + 1]"),
     )
     use = sdfg.add_state_after(copy, "use")
     use.add_mapped_tasklet(
         "double",
-        {"i": "0:(N - 7) // 2 + 1"},
+        {"i": "0:py_floor(N - 7, 2) + 1"},
         {"x": dace.Memlet("t[i]")},
         "o = x * 2.0",
         {"o": dace.Memlet("out[i]")},

@@ -247,7 +247,7 @@ def never_holds(
 
 
 SAFE_PREDICATE_CALLS = frozenset({"abs", "fabs", "min", "max", "sqrt", "sin", "cos", "exp", "log", "floor", "ceil"})
-DIV_PREDICATE_CALLS = frozenset({"int_floor", "int_ceil", "CMod", "FtnMod", "PyMod", "py_mod"})
+DIV_PREDICATE_CALLS = frozenset({"int_floor", "py_floor", "int_ceil", "CMod", "FtnMod", "PyMod", "py_mod"})
 
 
 def is_nonzero_constant(node: ast.expr) -> bool:

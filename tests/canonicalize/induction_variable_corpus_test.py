@@ -26,16 +26,12 @@ Also: the sweep that produced this corpus mis-tagged ``s124`` as a conditional r
 the SDFG). It is filed under TRUE_IV here, not under the sweep's REFUSE
 list, with the mis-tag recorded in a comment rather than silently perpetuated.
 
-Source of the corpus: the LLR benchmark tree this repo's TSVC/TSVC-2.5 corpus modules mirror
-(``tests/corpus/tsvc`` and ``tests/corpus/tsvc_2_5``); kept as a pathlib constant purely for
-provenance -- the corpus modules already imported below are the executable oracle, this file
-never reads the benchmark tree at test time.
+The corpus is ``tests/corpus/tsvc`` and ``tests/corpus/tsvc_2_5``, the in-tree oracle.
 """
 
 import contextlib
 import copy
 import io
-import pathlib
 
 import networkx as nx
 import numpy as np
@@ -52,11 +48,6 @@ from dace.transformation.passes.canonicalize.pipeline import canonicalize
 from tests.corpus.tsvc import tsvc
 from tests.corpus.tsvc.tsvc_numpy import REFERENCES
 from tests.corpus.tsvc_2_5 import tsvc_2_5, tsvc_2_5_numpy
-
-#: Provenance only (see module docstring) -- the LLR benchmark tree this corpus mirrors.
-BENCH_ROOT = pathlib.Path(
-    "/capstor/scratch/cscs/ybudanaz/x86_64/optarena/hpcagent_bench/benchmarks/loop_level_reasoning"
-)
 
 _PEEL_LIMIT = 4
 _TOL = 1e-9
@@ -209,8 +200,8 @@ def tsvc25_program(name: str):
 #   row-major flatten index). ALREADY closed by the frontend's own simplify() -- to_sdfg(...,
 #   simplify=True) already reads/writes flat_2d_array[LEN_2D*i + j] directly; IVS never runs.
 # s122: k := k+j with j=1 loop-invariant, loop range(n1-1, LEN_1D, n3). Trip t at iteration i
-#   is int_floor(i-(n1-1), n3); k after t+1 increments is t+1, so the read b[LEN_1D-k]
-#   becomes b[LEN_1D - (int_floor(i-(n1-1),n3) + 1)]. ALSO already closed by simplify() (the
+#   is py_floor(i-(n1-1), n3); k after t+1 increments is t+1, so the read b[LEN_1D-k]
+#   becomes b[LEN_1D - (py_floor(i-(n1-1),n3) + 1)]. ALSO already closed by simplify() (the
 #   frontend's own scalar-to-symbol promotion resolves it) -- confirmed the same way as s125.
 # s124: j := j+1 in BOTH branches of the if/else (branch-uniform, not conditional -- see
 #   module docstring), j=-1 seed -> j(i) = i exactly. A SINGLE bare apply_pass call closes it
@@ -274,8 +265,8 @@ def check_s122_closed(sdfg: dace.SDFG) -> None:
     expr = strip_casts(raw.subs(subs))
     by_name = {str(s): s for s in expr.free_symbols}
     i, n1, n3, len1d = by_name["i"], by_name["n1"], by_name["n3"], by_name["LEN_1D"]
-    expected = len1d - (symbolic.int_floor(i - (n1 - 1), n3) + 1)
-    assert symbolic.simplify(expr - expected) == 0, f"s122: expected LEN_1D-(int_floor(i-n1+1,n3)+1), got {expr}"
+    expected = len1d - (symbolic.py_floor(i - (n1 - 1), n3) + 1)
+    assert symbolic.simplify(expr - expected) == 0, f"s122: expected LEN_1D-(py_floor(i-n1+1,n3)+1), got {expr}"
 
 
 def check_s124_closed(sdfg: dace.SDFG) -> None:

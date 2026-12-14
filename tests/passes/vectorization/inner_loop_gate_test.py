@@ -20,7 +20,7 @@ import copy
 import pytest
 
 import dace
-import tests.corpus.measure_parallelization as mp
+import tests.corpus.parallelism as mp
 from dace.sdfg.state import ConditionalBlock, ControlFlowRegion, LoopRegion
 from dace.transformation.passes.vectorization.utils.map_predicates import (
     is_vectorizable_map,

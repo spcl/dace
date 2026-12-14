@@ -195,7 +195,7 @@ def generate_program_folder(
     # Write cachedir tag
     cachedir_tag = os.path.join(out_path, "CACHEDIR.TAG")
     if not os.path.exists(cachedir_tag):
-        write_file_atomically(
+        _write_file_atomically(
             cachedir_tag,
             "Signature: 8a477f597d28d172789f06886806bc55\n# This file is a cache directory tag created by DaCe.\n# For information about cache directory tags, see:\n#\thttp://www.brynosaurus.com/cachedir/",
         )
@@ -214,12 +214,12 @@ def generate_program_folder(
 
     # The folder mode file is always generated. In case it is missing we assume the old version.
     #  Concurrent processes probe it, e.g. through `get_binary_name()`, thus it must never be observed incomplete.
-    write_file_atomically(os.path.join(out_path, "FOLDER_MODE"), folder_mode)
+    _write_file_atomically(os.path.join(out_path, "FOLDER_MODE"), folder_mode)
 
     return out_path
 
 
-def write_file_atomically(path: str, content: str) -> None:
+def _write_file_atomically(path: str, content: str) -> None:
     # Not PID based, as the folder may be on a file system shared by hosts with colliding PIDs.
     staging = f"{path}.{uuid.uuid4().hex}"
     with open(staging, "x") as fp:
@@ -530,11 +530,11 @@ def prepare_precompiled_header(targets, environments=()) -> str | None:
     flags += sorted(f for f in env_flags if "$" not in f)
     pch = os.path.join(build_cache_root(), "pch", cache_key(runtime, build_cache.runtime_digest(runtime), cxx, *flags))
     header, gch = os.path.join(runtime, build_cache.PCH_HEADER), os.path.join(pch, build_cache.PCH_HEADER + ".gch")
+    staging = f"{gch}.{os.getpid()}"
     try:
         if not os.path.exists(gch):
             os.makedirs(os.path.dirname(gch), exist_ok=True)
             # Build to a private name and rename, so a concurrent build never sees a partial header.
-            staging = f"{gch}.{os.getpid()}"
             subprocess.run(
                 [cxx] + flags + ["-I", runtime, "-x", "c++-header", header, "-o", staging],
                 check=True,
@@ -547,6 +547,9 @@ def prepare_precompiled_header(targets, environments=()) -> str | None:
         build_cache.touch(pch)
         return pch
     except (OSError, subprocess.SubprocessError):
+        # A failed compile can leave a partial header of ~110 MB behind, in a cache whose default root is RAM.
+        with contextlib.suppress(OSError):
+            os.remove(staging)
         return None
 
 
@@ -1275,6 +1278,9 @@ def _run_liveoutput(command, output_stream=None, **kwargs):
     script, shown = None, command
     if kwargs.get("shell") and isinstance(command, str) and os.name == "posix":
         kwargs["shell"], script, command = False, command.encode(), ["/bin/sh"]
+    # A process group of its own, so an interrupt or error below kills CMake's children (make, ninja, the compilers)
+    # with it rather than leaving them building.
+    kwargs.setdefault("start_new_session", os.name == "posix")
     with build_subprocess_sigmask():
         process = subprocess.Popen(
             command,
@@ -1283,6 +1289,19 @@ def _run_liveoutput(command, output_stream=None, **kwargs):
             stdin=subprocess.PIPE if script is not None else None,
             **kwargs,
         )
+    try:
+        return stream_build_output(process, script, shown, output_stream)
+    except BaseException:
+        with contextlib.suppress(ProcessLookupError):  # the command may have exited already
+            if kwargs["start_new_session"]:
+                os.killpg(process.pid, signal.SIGKILL)
+            process.kill()
+        process.wait()
+        raise
+
+
+def stream_build_output(process: subprocess.Popen, script: bytes | None, shown, output_stream) -> None:
+    """Feed ``process`` its ``script``, echo its output as it comes, and raise if it failed."""
     if script is not None:
         process.stdin.write(script)
         process.stdin.close()

@@ -196,16 +196,6 @@ def _nested_arrays_from_json(obj, context=None):
     return NestedDict({k: dace.serialize.from_json(v, context) for k, v in obj.items()})
 
 
-# ``frontend_metadata`` carries values dace never interprets, so both directions are a plain deep copy: enough to
-# keep the stored dict and the emitted JSON from aliasing each other.
-def _frontend_metadata_to_json(meta):
-    return copy.deepcopy(meta) if meta else {}
-
-
-def _frontend_metadata_from_json(obj, context=None):
-    return copy.deepcopy(obj) if obj else {}
-
-
 class NameCollisionError(NameError):
     """Raised when a new symbol or data descriptor takes a name the SDFG already uses for the other kind."""
 
@@ -858,17 +848,6 @@ class SDFG(ControlFlowRegion):
         dtype=bool, default=False, category="(Debug)", desc="Whether the SDFG contains explicit control flow constructs"
     )
 
-    # Opaque, JSON-safe payload a frontend attaches to describe how this SDFG maps back to its source program
-    # (dace-fortran keeps its frozen Fortran signature here), so it survives a save/load round-trip.
-    frontend_metadata = Property(
-        dtype=dict,
-        default={},
-        to_json=_frontend_metadata_to_json,
-        from_json=_frontend_metadata_from_json,
-        category="General",
-        desc="Frontend-owned, JSON-serializable metadata; opaque to dace",
-    )
-
     build_folder = Property(
         dtype=str,
         default=None,
@@ -929,7 +908,6 @@ class SDFG(ControlFlowRegion):
         self._parent_nsdfg_node = None
         self._arrays = NestedDict()  # type: Dict[str, dt.Array]
         self.arg_names = []
-        self.frontend_metadata = {}
         self._labels: set[str] = set()
         self.global_code = {"frame": CodeBlock("", dtypes.Language.CPP)}
         self.init_code = {"frame": CodeBlock("", dtypes.Language.CPP)}
@@ -1170,16 +1148,7 @@ class SDFG(ControlFlowRegion):
         ret.reset_cfg_list()
 
         for state in ret.states():
-            scope = state.scope_dict()
-            for edge in list(state.edges()):
-                if (
-                    edge.data.is_empty()
-                    and isinstance(edge.src, nd.CodeNode)
-                    and isinstance(edge.dst, nd.CodeNode)
-                    and scope[edge.src] == scope[edge.dst]
-                ):
-                    state.add_dependency(edge.src, edge.dst)
-                    state.remove_edge(edge)
+            state.tokenize_code_orders()
 
         if "source_files" in json_obj:  # This will only happen on the root SDFG, once deserialization is complete
             ret.rematerialize_debuginfo_files(json_obj["source_files"])

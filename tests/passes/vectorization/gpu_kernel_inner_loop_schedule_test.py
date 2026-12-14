@@ -50,8 +50,8 @@ def test_a_loop_inside_a_kernel_stays_a_loop():
         if isinstance(n, dace.nodes.MapEntry)
     ]
     assert sorted(maps) == [
-        ("", ["i"], "2*int_floor(N, 2):N:2", dace.ScheduleType.GPU_Device),
-        ("__tile_main", ["i"], "0:2*int_floor(N, 2):2", dace.ScheduleType.GPU_Device),
+        ("", ["i"], "2*py_floor(N, 2):N:2", dace.ScheduleType.GPU_Device),
+        ("__tile_main", ["i"], "0:2*py_floor(N, 2):2", dace.ScheduleType.GPU_Device),
     ], maps
     loops = [r.loop_variable for r in sdfg.all_control_flow_regions(recursive=True) if isinstance(r, LoopRegion)]
     assert loops == ["j", "j"], loops

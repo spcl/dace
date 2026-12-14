@@ -63,7 +63,7 @@ def test_outside_kernel_is_rejected():
 
 
 def test_free_symbols_and_serialization():
-    sdfg, _, wait = _kernel_with_wait("Mod(int_floor(t, 32), 2)")
+    sdfg, unused, wait = _kernel_with_wait("Mod(py_floor(t, 32), 2)")
     assert wait.free_symbols == {"t"}
     restored = dace.SDFG.from_json(sdfg.to_json())
     (node,) = [n for n, _ in restored.all_nodes_recursive() if isinstance(n, MemoryEngineWait)]

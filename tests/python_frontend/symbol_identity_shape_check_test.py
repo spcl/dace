@@ -153,7 +153,7 @@ def test_boolean_array_index_shape_equalizes_symbols():
     ast_ndslice = [ast.Name(id="mask")]
 
     # raised "Invalid indexing into array "mask". Shape of boolean index must match ..." before the fix
-    ndslice, offsets, new_axes, arrdims = _fill_missing_slices(das, ast_ndslice, arr, [0])
+    ndslice, offsets, new_axes, arrdims = _fill_missing_slices(das, ast_ndslice, arr, [0], dace.symbolic.Facts.none())
     assert arrdims == {0: "mask"}
 
 

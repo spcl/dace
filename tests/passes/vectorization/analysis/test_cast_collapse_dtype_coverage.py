@@ -60,7 +60,7 @@ def test_the_bare_float_alternative_does_not_shadow_float64():
     assert tile_access._sympify_tasklet_rhs("dace.float(q) + 2") == symbolic.pystr_to_symbolic("q + 2")
 
 
-@pytest.mark.parametrize("text", ["int_floor(i, 4) + 3", "foo(i) + 3", "int_ceil(i, 4) + 3"])
+@pytest.mark.parametrize("text", ["py_floor(i, 4) + 3", "foo(i) + 3", "int_ceil(i, 4) + 3"])
 def test_a_call_that_is_not_a_dtype_cast_survives_the_strip(text):
     """The empty-bracket control: the stripper leaves every non-cast call in place, so a collapse
     above is the stripper acting rather than sympy folding the call away on its own."""

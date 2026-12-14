@@ -1234,6 +1234,7 @@ def reaching_writes(
                     continue
                 if source_written_between(node.data, state):
                     continue
+                # The read sees the element the store took from its source, not where the store put it
                 source_subset = write.data.get_src_subset(write, state)
                 if not isinstance(source_subset, subsets.Range):
                     continue
@@ -1486,6 +1487,9 @@ def forward_scalar_write(state: SDFGState, read: MultiConnectorEdge[Memlet], sou
             else:
                 return False
         forwarded.append((consumer, memlet))
+    # A second writer of that element could sit after those readers, and reading through it would close a cycle.
+    if any(not memlet.is_empty() for consumer, memlet in forwarded) and state.in_degree(read.dst) > 1:
+        return False
     state.add_edge(
         produce.src,
         produce.src_conn,
@@ -1664,6 +1668,16 @@ def forward_copy(
         copy_node = read.src
         if copy_node not in state.nodes():
             return False
+        # A scalar whose one fill an earlier forward this round moved to another source: the match is stale, the
+        # next round matches the new fill
+        fills = [edge for edge in state.in_edges(copy_node) if not edge.data.is_empty()]
+        if (
+            isinstance(owner.arrays.get(copy_node.data), data.Scalar)
+            and len(fills) == 1
+            and isinstance(fills[0].src, nodes.AccessNode)
+            and fills[0].src.data != source.src
+        ):
+            return False
         old_subset = copy_module.deepcopy(read.data.subset)
         read.data.data = source.src
         read.data.subset = new_subset
@@ -1701,8 +1715,11 @@ def forward_copy(
             return True
         if src_nodes:
             src_node = src_nodes[0]
+            # The source node that stores into the copied node holds this value: a scalar written again later in
+            # the state has other nodes, which hold other values
+            stores = [edge.src for edge in state.in_edges(copy_node) if not edge.data.is_empty()]
             for cand in src_nodes:
-                if read in list(state.out_edges(cand)):
+                if read in list(state.out_edges(cand)) or cand in stores:
                     src_node = cand
                     break
             if copy_node is not src_node:
@@ -1766,6 +1783,15 @@ def cleanup_copy_transient(owner: SDFG, transient_name: str) -> None:
             outgoing = [edge for edge in list(state.out_edges(transient)) if not edge.data.is_empty()]
             if outgoing:
                 continue
+            # A transient another node or the control flow reads still needs this fill: only the forwarded read is
+            # gone (CloudSC's local ``zfoeewmt``, read again in later states)
+            if transient_name in control_flow_reads(owner) or any(
+                node is not transient and any(not edge.data.is_empty() for edge in inner.out_edges(node))
+                for inner in owner.states()
+                for node in inner.data_nodes()
+                if node.data == transient_name
+            ):
+                continue
             entry = state.entry_node(transient)
             for edge in list(state.out_edges(transient)):
                 if edge.data.is_empty():
@@ -1825,7 +1851,8 @@ class ForwardValues(ppl.Pass):
                 for edge in state.edges():
                     state_of[id(edge)] = (owner, state)
         forwarded = 0
-        touched: OrderedSet[str] = OrderedSet()
+        # Per owning SDFG: two nests can each hold a transient of one name, and cleaning one must not drop the other
+        touched: dict[int, tuple[SDFG, OrderedSet[str]]] = {}
         store_scalars: dict[tuple[int, int, str], str] = {}
         for read, source in entries:
             found_state = state_of.get(id(read))
@@ -1834,23 +1861,27 @@ class ForwardValues(ppl.Pass):
             owner, state = found_state
             if read not in list(state.edges()):
                 continue
-            if isinstance(source, Copy) and isinstance(read.src, nodes.AccessNode):
-                touched.add(read.src.data)
-            if isinstance(source, Fill) and isinstance(read.src, nodes.AccessNode):
-                touched.add(read.src.data)
+            # A copy out of a transient this round already forwarded away names a source that is gone (cleanup drops
+            # only transients, so a global array stays a valid source)
+            if (
+                isinstance(source, Copy)
+                and source.src in touched.get(id(owner), (owner, OrderedSet()))[1]
+                and owner.arrays[source.src].transient
+            ):
+                continue
+            if isinstance(source, (Copy, Fill)) and isinstance(read.src, nodes.AccessNode):
+                touched.setdefault(id(owner), (owner, OrderedSet()))[1].add(read.src.data)
             if forward(state, read, source, matches, store_scalars):
                 forwarded += 1
-        for name in list(touched):
-            for owner in sdfg.all_sdfgs_recursive():
+        for owner, names in touched.values():
+            for name in list(names):
                 if name in owner.arrays:
                     cleanup_copy_transient(owner, name)
-        for owner in sdfg.all_sdfgs_recursive():
             for state in owner.states():
                 for node in list(state.data_nodes()):
-                    if node.data in touched and node in state.nodes() and state.degree(node) == 0:
+                    if node.data in names and node in state.nodes() and state.degree(node) == 0:
                         state.remove_node(node)
-        for owner in sdfg.all_sdfgs_recursive():
-            for name in list(touched):
+            for name in list(names):
                 if name in owner.arrays:
                     still = any(node.data == name for inner in owner.states() for node in inner.data_nodes())
                     if not still:

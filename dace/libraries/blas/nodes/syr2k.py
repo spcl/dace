@@ -6,7 +6,7 @@ import dace
 from dace import SDFG, SDFGState, library, properties
 from dace import memlet as mm
 from dace.frontend.common import op_repository as oprepo
-from dace.libraries.blas import blas_helpers, block, gpu_dialect, vendor
+from dace.libraries.blas import blas_helpers, block, vendor
 from dace.libraries.blas.blas_helpers import operand
 from dace.libraries.blas.nodes.symv import symmetric_element
 from dace.libraries.standard.environments.cuda import CUDA
@@ -71,7 +71,7 @@ def syr2k_call(node, state, sdfg, environment=None) -> SDFG:
     a, b, c = (operand(node, state, sdfg, conn) for conn in ("_A", "_B", "_Cout"))
     prefix = blas_helpers.blas_prefix(a.desc.dtype)
     if environment is not None and prefix is not None:
-        layout = gpu_dialect.required_layout(node, a, b, c)
+        layout = blas_helpers.require_layout(node, a, b, c)
     else:
         layout = blas_helpers.matrix_layout(a, b, c)
     if layout is None or prefix is None:
@@ -80,15 +80,15 @@ def syr2k_call(node, state, sdfg, environment=None) -> SDFG:
     k = a.shape[0 if node.transA else 1]
     if environment is not None:
         # In column-major order a row-major A reads as A^T and C as C^T: the transposition and the triangle flip
-        gpu = gpu_dialect.gpu_call(a.desc.dtype)
-        scalars, arg = gpu_dialect.scalar_pointers(gpu, a.desc.dtype, alpha=node.alpha, beta=node.beta)
+        gpu = blas_helpers.cublas_dtype(a.desc.dtype)
+        scalars, arg = blas_helpers.cublas_scalar_pointers(gpu, a.desc.dtype, alpha=node.alpha, beta=node.beta)
         upper, trans = node.uplo != layout.row_major, node.transA != layout.row_major
         call = (
-            f"{gpu.routine('syr2k')}({gpu_dialect.HANDLE}, {gpu_dialect.fill(upper)}, {gpu_dialect.op(trans)}, "
+            f"{gpu.routine('syr2k')}({blas_helpers.CUBLAS_HANDLE}, {blas_helpers.cublas_fill(upper)}, {blas_helpers.cublas_op(trans)}, "
             f"{c.shape[0]}, {k}, {arg['alpha']}, {gpu.pointer('__A')}, {lda}, {gpu.pointer('__B')}, {ldb}, "
             f"{arg['beta']}, {gpu.pointer('__Cout')}, {ldc})"
         )
-        code = gpu_dialect.call_code(gpu, environment, node, scalars, call)
+        code = blas_helpers.cublas_call_code(environment, node, scalars, call)
         return blas_helpers.in_place_call(node, state, sdfg, "_Cin", "_Cout", code)
     scalars, arg = blas_helpers.scalar_arguments(a.desc.dtype, alpha=node.alpha, beta=node.beta)
     order = "CblasRowMajor" if layout.row_major else "CblasColMajor"

@@ -29,7 +29,7 @@ class PerDimKind(enum.Enum):
     #: ``iter_var + c`` -- stride 1, constant offset. Lane ``l`` reads index ``l`` more.
     LINEAR = "linear"
 
-    #: ``int_floor(c * iter_var + c0, k)`` / ``int_ceil(...)`` with ``1 < k < W`` -- group-broadcast
+    #: ``py_floor(c * iter_var + c0, k)`` / ``int_ceil(...)`` with ``1 < k < W`` -- group-broadcast
     #: within the dim, factor ``k`` (codegen loads ``W/k``, replicates each ``k`` times).
     REPLICATE = "replicate"
 
@@ -44,7 +44,7 @@ class PerDimKind(enum.Enum):
     #: Data-dependent / unsupported. Tile-dependent symbols force GATHER (section 4.2 join rule).
     GATHER = "gather"
 
-    # Backwards-compat aliases -- removed once the rename propagates through every consumer.
+    # Aliases of CONSTANT and LINEAR, the names the classifier docstring and its callers use.
     BROADCAST = "constant"
     STRUCTURED_1 = "linear"
 
@@ -91,7 +91,7 @@ class TileAccess:
     #: * ``None`` BROADCAST -- one element splat to dim's full W lanes (factor = W, but W invisible
     #:   to classifier → ``None`` = "all lanes" sentinel).
     #: * ``1`` STRUCTURED_1 -- each lane reads a distinct consecutive element, no replication.
-    #: * ``k > 1`` REPLICATE (``int_floor`` / ``int_ceil`` of affine arg) -- ``k`` consecutive lanes
+    #: * ``k > 1`` REPLICATE (``py_floor`` / ``int_ceil`` of affine arg) -- ``k`` consecutive lanes
     #:   share each element; codegen loads ``W / k``, group-broadcasts each ``k`` times.
     #: * ``None`` AFFINE / GATHER -- N/A.
     replicate_factor_per_dim: tuple[int | None, ...]
@@ -602,19 +602,19 @@ def affine_offset_for(expr: sympy.Expr, var_name: str) -> sympy.Expr | None:
 
 
 def detect_replicate_factor(expr: sympy.Expr, var_name: str) -> int | None:
-    """Divisor ``k`` for ``int_floor(var + c0, k)`` replication, else ``None``."""
+    """Divisor ``k`` for ``py_floor(var + c0, k)`` replication, else ``None``."""
     if expr is None:
         return None
     fname = type(expr).__name__
-    # Two equivalent names: ``int_floor`` / ``int_ceil`` (user-facing) and ``__int_floor`` /
-    # ``__int_ceil`` (Python-operator-derived, from ``i // 4``). Same operation.
-    if fname not in ("int_floor", "int_ceil", "__int_floor", "__int_ceil"):
+    # ``py_floor`` (Python's ``i // 4``) floors, which the replicated lane groups need. ``int_floor`` is C's
+    # truncation: it equals the floor only for a nonnegative dividend, which nothing here proves, so it is no group.
+    if fname not in ("py_floor", "int_ceil", "__int_ceil"):
         return None
     if len(expr.args) != 2:
         return None
     dividend, divisor = expr.args
-    # Divisor: positive integer OR symbolic (e.g. ``DV`` in ``i // DV``). Per user direction
-    # 2026-06-10 (tile dim must be a multiple of replicate factor):
+    # Divisor: positive integer OR symbolic (e.g. ``DV`` in ``i // DV``).
+    # The tile dim must be a multiple of the replicate factor:
     # * Static: TileGather construction validates ``W % k == 0``, ValueError on violation.
     # * Symbolic: not statically verifiable; codegen emits ``__l / DV``, CORRECT only when
     #   ``W % DV == 0`` at runtime (user responsibility, documented on TileGather property).
@@ -632,12 +632,12 @@ def detect_replicate_factor(expr: sympy.Expr, var_name: str) -> int | None:
         if divisor is None:
             return None
         k = divisor  # symbolic -- runtime check (W % k == 0) at codegen per 2c7b88e26
-    # Dividend must be affine in ``var_name`` (regular replication -- ``int_floor(idx[i], 2)`` is
+    # Dividend must be affine in ``var_name`` (regular replication -- ``py_floor(idx[i], 2)`` is
     # data-dependent → GATHER, not REPLICATE).
-    # The contracted-box load is exact only for ``int_floor(var + c0, k)`` with ``c0 % k == 0``.
+    # The contracted-box load is exact only for ``py_floor(var + c0, k)`` with ``c0 % k == 0``.
     coeff = affine_coeff_for(as_expr(dividend), var_name)
     offset = affine_offset_for(as_expr(dividend), var_name)
-    if fname not in ("int_floor", "__int_floor") or coeff != 1 or offset is None or sympy.Mod(offset, k) != 0:
+    if fname != "py_floor" or coeff != 1 or offset is None or sympy.Mod(offset, k) != 0:
         return None
     return k
 
@@ -770,7 +770,7 @@ def classify_tile_access(
         # Stop 3: exactly one tile iter-var directly -> STRUCTURED_1, REPLICATE, or AFFINE.
         if len(direct_tile_vars) == 1:
             tvar = next(iter(direct_tile_vars))
-            # Stop 3a: ``int_floor(c*tvar + c0, k)`` / ``int_ceil(...)`` -> REPLICATE factor k.
+            # Stop 3a: ``py_floor(c*tvar + c0, k)`` / ``int_ceil(...)`` -> REPLICATE factor k.
             # Before the affine check so the function call doesn't fall through to AFFINE.
             replicate_k = detect_replicate_factor(lo_sym, tvar)
             if replicate_k is not None:
@@ -847,7 +847,7 @@ def classify_tile_access(
                 iter_var_in_dim[tvar].append(d)
                 dim_to_canonical_iter_var.append(list(iter_vars).index(tvar))
                 continue
-            # Non-affine, not int_floor/int_ceil (e.g. ``i**2`` or ``py_mod(i, K)`` whose modulus
+            # Non-affine, not py_floor/int_ceil (e.g. ``i**2`` or ``py_mod(i, K)`` whose modulus
             # is symbolic / whose name ``detect_modular_factor`` doesn't match): a tile iter-var
             # nested inside a function with no resolvable integer stride. NOT contiguous across
             # lanes -> GATHER with the per-lane expression, evaluated ``f(l+0), .., f(l+W-1)`` and

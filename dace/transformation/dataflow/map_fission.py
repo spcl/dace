@@ -17,7 +17,7 @@ from dace.sdfg import nodes
 from dace.sdfg import utils as sdutil
 from dace.sdfg.propagation import propagate_memlets_state, propagate_subset
 from dace.sdfg.state import ConditionalBlock, LoopRegion, SymbolResolver
-from dace.symbolic import int_floor, pystr_to_symbolic
+from dace.symbolic import py_floor, pystr_to_symbolic
 from dace.transformation import helpers, transformation
 
 
@@ -817,15 +817,15 @@ class MapFission(transformation.SingleStateTransformation):
         ptypes = {p: ptypes[p] for p in outer_map.params}
         # Border-transient extent equals the iteration count per dimension.
         # Memlets that index border transients are normalized to
-        # `int_floor(p - iMin, step)` so the squeezed array remains in-bounds
+        # `py_floor(p - iMin, step)` so the squeezed array remains in-bounds
         # for strided maps. Symbolic steps are assumed non-negative.
         # `/` would be RATIONAL division: sympy distributes `(p - 1)/2` into
         # `p/2 - 1/2`, and the surviving `1/2` both makes the index non-integer
         # (C: "array subscript is not an integer") and shifts it by half an
-        # element. int_floor stays integral and agrees on every iterated value.
+        # element. py_floor stays integral and agrees on every iterated value.
         mapsize = outer_map.range.size()
         squeezed_idx = [
-            int_floor(pystr_to_symbolic(p) - iMin, step)
+            py_floor(pystr_to_symbolic(p) - iMin, step)
             for p, (iMin, _iMax, step) in zip(outer_map.params, outer_map.range.ranges)
         ]
 
@@ -999,6 +999,8 @@ class MapFission(transformation.SingleStateTransformation):
 
             # Add extra maps around components
             new_map_entries = []
+            # Each new entry's exit, kept: the scopes cannot be walked to find it while the outer map is still there
+            new_map_exits: dict[nodes.MapEntry, nodes.MapExit] = {}
             for component_in, component_out in components:
                 me, mx = state.add_map(
                     outer_map.label + "_fission",
@@ -1014,6 +1016,7 @@ class MapFission(transformation.SingleStateTransformation):
 
                 me.map.range = dcpy(outer_map.range)
                 new_map_entries.append(me)
+                new_map_exits[me] = mx
 
                 # Reconnect edges through new map
                 conn_idx = 0
@@ -1337,7 +1340,7 @@ class MapFission(transformation.SingleStateTransformation):
             for edge in graph.out_edges(map_exit):
                 if edge.data.is_empty():
                     for entry in new_map_entries:
-                        graph.add_nedge(graph.exit_node(entry), edge.dst, dcpy(edge.data))
+                        graph.add_nedge(new_map_exits[entry], edge.dst, dcpy(edge.data))
 
         # Remove outer map
         graph.remove_nodes_from([map_entry, map_exit])
