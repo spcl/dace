@@ -433,12 +433,6 @@ def map_accesses(state: SDFGState, entry: nodes.MapEntry) -> list[tuple[str, sbs
     return found
 
 
-def assigned_symbols(loop: LoopRegion) -> OrderedSet:
-    names = OrderedSet(k for e in loop.all_interstate_edges() for k in e.data.assignments)
-    names.update(r.loop_variable for r in loop.all_control_flow_regions() if isinstance(r, LoopRegion))
-    return names
-
-
 def escaping_symbol(loop: LoopRegion, sdfg: sd.SDFG) -> str | None:
     """A symbol the loop assigns that ``nest_sdfg_subgraph`` would export out of the nest, where every lane would
     race on it. Mirrors that helper's own internal/external split."""
@@ -483,19 +477,6 @@ def names_outside_loop(loop: LoopRegion, sdfg: sd.SDFG) -> OrderedSet:
         if edge.src not in inside or edge.dst not in inside:
             names.update(edge.data.free_symbols)
     return names
-
-
-def control_flow_reads(loop: LoopRegion, sdfg: sd.SDFG) -> OrderedSet:
-    """Containers the loop's conditions, headers and interstate assignments read."""
-    names = OrderedSet(s for e in loop.all_interstate_edges() for s in e.data.free_symbols)
-    for region in loop.all_control_flow_regions():
-        if isinstance(region, ConditionalBlock):
-            names.update(s for c, _ in region.branches if c is not None for s in c.get_free_symbols())
-        elif isinstance(region, LoopRegion):
-            for code in (region.loop_condition, region.init_statement, region.update_statement):
-                if code is not None:
-                    names.update(code.get_free_symbols())
-    return OrderedSet(n for n in names if n in sdfg.arrays)
 
 
 def edge_containers(state: SDFGState, e: gr.MultiConnectorEdge) -> OrderedSet:
@@ -713,7 +694,7 @@ def lane_refusal(loop: LoopRegion, sdfg: sd.SDFG, facts: LaneFacts, axis: bool =
     }
     ref = sbs.Range([ref_entry.map.range[d] for d in lane_dims[ref_entry]])
     lanes = fresh_lane_names(facts, len(lane_dims[ref_entry]))
-    invariant = (OrderedSet(sdfg.symbols) | OrderedSet(sdfg.constants)) - assigned_symbols(loop)
+    invariant = (OrderedSet(sdfg.symbols) | OrderedSet(sdfg.constants)) - loop_analysis.assigned_symbols(loop)
     renames = {}
     for state, entry in facts.lanes:
         own = sbs.Range([entry.map.range[d] for d in lane_dims[entry]])
@@ -783,7 +764,7 @@ def lane_refusal(loop: LoopRegion, sdfg: sd.SDFG, facts: LaneFacts, axis: bool =
                         uniform[e.src is node].update(edge_containers(state, e))
                         if e.src is node and e.data.wcr is not None:
                             uniform[0].update(edge_containers(state, e))
-    uniform[0].update(control_flow_reads(loop, sdfg))
+    uniform[0].update(name for name in loop_analysis.control_reads(loop) if name in sdfg.arrays)
 
     lane_written = OrderedSet(d for d, found in accesses.items() if any(w for w, _ in found))
     outside = names_outside_loop(loop, sdfg)

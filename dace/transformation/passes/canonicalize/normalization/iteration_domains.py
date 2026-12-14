@@ -9,13 +9,12 @@ import sympy
 
 import dace
 from dace import SDFG, SDFGState, data, properties, subsets, symbolic
-from dace.ordered import OrderedSet
 from dace.properties import CodeBlock
 from dace.sdfg import nodes
 from dace.sdfg import utils as sdutil
 from dace.sdfg.replace import replace_properties_dict
 from dace.sdfg.sdfg import interstate_bound_names
-from dace.sdfg.state import AbstractControlFlowRegion, ConditionalBlock, LoopRegion
+from dace.sdfg.state import AbstractControlFlowRegion, LoopRegion
 from dace.symbolic import integral_index_expression, pystr_to_symbolic, symstr
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation import transformation
@@ -371,7 +370,7 @@ def split_flat_iterators(sdfg: SDFG) -> int:
 
 
 def split_flat_view(sdfg: SDFG) -> int:
-    named = control_flow_names(sdfg)
+    named = loop_analysis.control_reads(sdfg)
     plans: dict[str, tuple[tuple, list[Access]]] = {}
     for name, desc in sdfg.arrays.items():
         if isinstance(desc, data.View) and name not in named:
@@ -432,20 +431,6 @@ def fresh_symbol(base: str, sdfgs: list[SDFG], taken: list[str]) -> str:
     while name in taken or not all(sd.is_name_free(name) for sd in sdfgs):
         name, k = f"{base}_{k}", k + 1
     return name
-
-
-def control_flow_names(sdfg: SDFG) -> OrderedSet[str]:
-    """Every name an interstate edge, loop header or branch condition of ``sdfg`` reads."""
-    names: OrderedSet[str] = OrderedSet()
-    for cfg in sdfg.all_control_flow_regions():
-        for edge in cfg.edges():
-            names.update(edge.data.read_symbols())
-        if isinstance(cfg, LoopRegion):
-            codes = (cfg.init_statement, cfg.loop_condition, cfg.update_statement)
-            names.update(n for code in codes if code is not None for n in code.get_free_symbols())
-        if isinstance(cfg, ConditionalBlock):
-            names.update(n for cond, branch in cfg.branches if cond is not None for n in cond.get_free_symbols())
-    return names
 
 
 def split_iterator(sdfg: SDFG, owner: Any, it: str, shape: tuple, names: list[str]) -> None:

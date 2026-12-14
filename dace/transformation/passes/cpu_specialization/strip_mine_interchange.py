@@ -113,6 +113,7 @@ from dace.sdfg.narrowing import as_basic
 from dace.sdfg.sdfg import memlets_in_ast
 from dace.sdfg.state import AbstractControlFlowRegion, ConditionalBlock, LoopRegion, SDFGState, SymbolResolver
 from dace.transformation import transformation
+from dace.transformation.passes.analysis import loop_analysis
 from dace.transformation.passes.analysis.owner_axes import injective_scatter_params, owned_by_iteration
 from dace.transformation.passes.canonicalize.supply_num_threads import DTYPE as NUM_THREADS_DTYPE
 from dace.transformation.passes.cpu_specialization.hoist_parallel_region import (
@@ -680,10 +681,9 @@ def control_flow_reads(region: AbstractControlFlowRegion) -> list[tuple[str, lis
     loop headers (``region``'s own among them) and branch conditions, of its nested regions too. A container
     named without a subscript the parser can read is listed with no index."""
     arrays = region.sdfg.arrays
-    names: set[str] = set()
+    names = loop_analysis.control_reads(region)
     found: list[tuple[str, list[Any]]] = []
     for edge in region.all_interstate_edges():
-        names |= edge.data.read_symbols()
         try:
             found += [(m.data, index_expressions(m.subset)) for m in edge.data.get_read_memlets(arrays, True)]
         except (ValueError, TypeError, KeyError, IndexError, AttributeError, SyntaxError):
@@ -698,7 +698,6 @@ def control_flow_reads(region: AbstractControlFlowRegion) -> list[tuple[str, lis
         for code in codes:
             if code is None:
                 continue
-            names |= {str(name) for name in code.get_free_symbols()}
             if code.language != dtypes.Language.Python:
                 continue
             for statement in code.code:

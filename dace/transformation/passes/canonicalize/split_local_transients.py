@@ -8,9 +8,10 @@ from dace import SDFG, data, dtypes, subsets
 from dace import graphlib as nx
 from dace.sdfg import nodes
 from dace.sdfg.sdfg import memoize_facts
-from dace.sdfg.state import ConditionalBlock, LoopRegion, SDFGState
+from dace.sdfg.state import LoopRegion, SDFGState
 from dace.sdfg.utils import data_in_edges
 from dace.transformation import pass_pipeline as ppl
+from dace.transformation.passes.analysis import loop_analysis
 from dace.transformation.transformation import explicit_cf_compatible
 
 
@@ -111,23 +112,6 @@ class SplitLocalTransients(ppl.Pass):
 KEEP_LIFETIMES = (dtypes.AllocationLifetime.Persistent, dtypes.AllocationLifetime.Global)
 
 
-def control_flow_names(sdfg: SDFG) -> set[str]:
-    """Free symbols of the interstate edges and loop/branch code of ``sdfg`` (not nested SDFGs)."""
-    names: set[str] = set()
-    for edge in sdfg.all_interstate_edges():
-        names |= edge.data.free_symbols
-    for region in sdfg.all_control_flow_regions():
-        if isinstance(region, LoopRegion):
-            for code in (region.loop_condition, region.init_statement, region.update_statement):
-                if code is not None:
-                    names |= code.get_free_symbols()
-        elif isinstance(region, ConditionalBlock):
-            for condition, branch in region.branches:
-                if condition is not None:
-                    names |= condition.get_free_symbols()
-    return names
-
-
 def written_before_read(state: SDFGState, group: list[nodes.AccessNode]) -> bool:
     """Every read access node of ``group`` is the written node itself or reachable from a written one."""
     writes = [n for n in group if any(not e.data.is_empty() for e in state.in_edges(n))]
@@ -172,7 +156,7 @@ def split_map_scopes(sdfg: SDFG) -> int:
     candidates = {n: s for n, s in groups.items() if n not in unscoped and len(s) > 1}
     if not candidates:
         return 0
-    named = control_flow_names(sdfg)
+    named = loop_analysis.control_reads(sdfg)
     count = 0
     for name, scopes in candidates.items():
         if name in named or not all(written_before_read(st, grp) for (st, top), grp in scopes.items()):

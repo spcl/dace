@@ -36,6 +36,7 @@ from dace.sdfg.utils import data_in_edges, data_out_edges
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation import transformation
 from dace.transformation.dataflow.redundant_array import same_extent
+from dace.transformation.passes.analysis import loop_analysis
 from dace.transformation.passes.array_elimination import ArrayElimination
 
 
@@ -90,16 +91,6 @@ def source_written_between(source: str, writer_state: SDFGState) -> bool:
 def nested_symbol_mapping_differs(state: SDFGState, edge: MultiConnectorEdge[Memlet]) -> bool:
     """Whether the memlet tree of ``edge`` reaches a nested SDFG."""
     return any(isinstance(leaf.dst, nodes.NestedSDFG) for leaf in state.memlet_tree(edge).leaves())
-
-
-def control_flow_reads(sdfg: SDFG) -> OrderedSet[str]:
-    """The names the interstate edges and the control-flow regions' own conditions of ``sdfg`` read."""
-    names: OrderedSet[str] = OrderedSet()
-    for edge in sdfg.all_interstate_edges():
-        names.update(edge.data.free_symbols)
-    for region in sdfg.all_control_flow_regions():
-        names.update(region.used_symbols(all_symbols=True, with_contents=False))
-    return names
 
 
 def reachable_nodes(state: SDFGState, start: nodes.Node, forward: bool = True) -> OrderedSet[nodes.Node]:
@@ -1074,7 +1065,7 @@ def scalar_counts(sdfg: SDFG) -> dict[str, int]:
     for state in sdfg.states():
         for node in state.data_nodes():
             counts[node.data] = counts.get(node.data, 0) + 1
-    for name in control_flow_reads(sdfg) & counts.keys():
+    for name in loop_analysis.control_reads(sdfg) & counts.keys():
         counts[name] += 1
     return counts
 
@@ -1091,7 +1082,7 @@ def reaching_writes(
     """
     found: dict[MultiConnectorEdge[Memlet], Source] = {}
     for owner in sdfg.all_sdfgs_recursive():
-        named = control_flow_reads(owner)
+        named = loop_analysis.control_reads(owner)
         accesses: dict[str, list[tuple[SDFGState, nodes.AccessNode]]] = {}
         for state in owner.states():
             for node in state.data_nodes():
@@ -1785,7 +1776,7 @@ def cleanup_copy_transient(owner: SDFG, transient_name: str) -> None:
                 continue
             # A transient another node or the control flow reads still needs this fill: only the forwarded read is
             # gone (CloudSC's local ``zfoeewmt``, read again in later states)
-            if transient_name in control_flow_reads(owner) or any(
+            if transient_name in loop_analysis.control_reads(owner) or any(
                 node is not transient and any(not edge.data.is_empty() for edge in inner.out_edges(node))
                 for inner in owner.states()
                 for node in inner.data_nodes()

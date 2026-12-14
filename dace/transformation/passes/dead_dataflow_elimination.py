@@ -17,6 +17,7 @@ from dace.sdfg.state import ControlFlowBlock, LoopRegion
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation import transformation
 from dace.transformation.passes import analysis as ap
+from dace.transformation.passes.analysis import loop_analysis
 from dace.transformation.passes.analysis.reachability import ReachSet
 
 __all__ = [
@@ -110,13 +111,12 @@ def views_of(state: SDFGState, name: str) -> bool:
 def block_reads(block: ControlFlowBlock, name: str, bound: set[str]) -> list[subsets.Range] | None:
     """The subsets of ``name`` that ``block`` reads in its dataflow, a write-conflict-resolved store being none;
     ``None`` where one is not a known range (:func:`known_range`) or its control flow reads ``name``."""
-    from dace.transformation.passes.canonicalize.dead_stores import (  # Avoid a cycle: dead_stores runs this pass
-        blocks_within,
-        control_reads,
+    from dace.transformation.passes.canonicalize.dead_stores import (
+        blocks_within,  # Avoid a cycle: dead_stores runs this pass
     )
 
     within = list(blocks_within(block))
-    if any(name in control_reads(inner) for inner in within):
+    if any(name in loop_analysis.control_reads(inner, nested=False) for inner in within):
         return None
     states = [inner for inner in within if isinstance(inner, SDFGState)]
     out = []

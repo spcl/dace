@@ -13,6 +13,7 @@ import sympy
 
 from dace import dtypes, subsets, symbolic
 from dace.frontend.python import astutils
+from dace.ordered import OrderedSet
 from dace.sdfg import nodes
 from dace.sdfg.sdfg import interstate_bound_names
 from dace.sdfg.state import (
@@ -814,11 +815,33 @@ def detect_induction_variables(loop: LoopRegion) -> dict[str, InductionVariable]
     return ivs
 
 
-def control_reads(loop: LoopRegion) -> set[str]:
-    """The names the loop's interstate edges and its own and nested regions' conditions read."""
-    names = {read for edge in loop.all_interstate_edges() for read in edge.data.free_symbols}
-    for region in [loop, *loop.all_control_flow_regions()]:
-        names |= region.used_symbols(all_symbols=True, with_contents=False)
+def control_reads(block: ControlFlowBlock, nested: bool = True, edges: bool = True) -> OrderedSet[str]:
+    """The names the control flow of ``block`` reads: loop headers and branch conditions, plus (``edges``) interstate
+    edge conditions and assignment values. ``nested`` includes the regions inside ``block`` (not nested SDFGs)."""
+    names: OrderedSet[str] = OrderedSet()
+    if not isinstance(block, AbstractControlFlowRegion):
+        return names
+    for region in block.all_control_flow_regions() if nested else [block]:
+        if isinstance(region, LoopRegion):
+            for code in (region.loop_condition, region.init_statement, region.update_statement):
+                if code is not None:
+                    names.update(code.get_free_symbols())
+        elif isinstance(region, ConditionalBlock):
+            for condition, _ in region.branches:
+                if condition is not None:
+                    names.update(condition.get_free_symbols())
+        if edges and not isinstance(region, ConditionalBlock):
+            for edge in region.edges():
+                names.update(edge.data.read_symbols())
+    return names
+
+
+def assigned_symbols(region: AbstractControlFlowRegion) -> OrderedSet[str]:
+    """The symbols assigned on an interstate edge or bound by a loop of ``region`` and the regions inside it."""
+    names: OrderedSet[str] = OrderedSet(k for e in region.all_interstate_edges() for k in e.data.assignments)
+    names.update(
+        r.loop_variable for r in region.all_control_flow_regions() if isinstance(r, LoopRegion) and r.loop_variable
+    )
     return names
 
 

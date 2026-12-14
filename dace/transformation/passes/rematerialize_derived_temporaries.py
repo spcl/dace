@@ -37,7 +37,7 @@ from dace.sdfg.propagation import propagate_memlets_map_scope
 from dace.sdfg.state import SDFGState
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation import transformation
-from dace.transformation.passes.canonicalize.value_forwarding import control_flow_reads
+from dace.transformation.passes.analysis import loop_analysis
 
 # A producer-side value the clone needs: container, point to read it at, and the access node that
 # stores it there (None when the producer simply reads the container through its map entry).
@@ -83,7 +83,7 @@ def symbolic_references(sdfg: SDFG) -> OrderedSet:
     :param sdfg: The SDFG to scan (this level only; a nested SDFG uses its own names).
     :returns: The referenced names.
     """
-    names = OrderedSet(control_flow_reads(sdfg))
+    names = loop_analysis.control_reads(sdfg)
     for state in sdfg.states():
         for node in state.nodes():
             # A nested SDFG can bind one of its symbols to an outer container's value; that reference

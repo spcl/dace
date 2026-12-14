@@ -17,6 +17,7 @@ from dace import SDFG, data, graphlib, properties, subsets, symbolic
 from dace.libraries.standard.nodes.fill import FillLibraryNode
 from dace.libraries.standard.nodes.reduce import Reduce
 from dace.memlet import Memlet
+from dace.ordered import OrderedSet
 from dace.properties import CodeBlock
 from dace.sdfg import nodes
 from dace.sdfg import utils as sdutil
@@ -86,8 +87,7 @@ class Reads:
                 self.bound.update(entry.map.params)
                 self.bound.update(c for c in entry.in_connectors if not c.startswith("IN_"))
         boxes: dict[str, list[Range] | None] = {}
-        for region in self.sdfg.all_control_flow_regions():
-            boxes.update(dict.fromkeys(control_reads(region)))
+        boxes.update(dict.fromkeys(loop_analysis.control_reads(self.sdfg)))
         for state in states:
             for node in state.data_nodes():
                 for edge in state.all_edges(node):
@@ -548,27 +548,10 @@ def blocks_within(block: ControlFlowBlock) -> Iterator[ControlFlowBlock]:
             yield from blocks_within(inner)
 
 
-def control_reads(block: ControlFlowBlock) -> set[str]:
-    """The names the control flow of ``block`` itself reads: edge conditions, assignments, branch and loop code."""
-    names: set[str] = set()
-    if isinstance(block, ConditionalBlock):
-        for condition, branch in block.branches:
-            if condition is not None:
-                names |= condition.get_free_symbols()
-    if isinstance(block, LoopRegion):
-        for code in (block.loop_condition, block.init_statement, block.update_statement):
-            if code is not None:
-                names |= code.get_free_symbols()
-    if isinstance(block, AbstractControlFlowRegion) and not isinstance(block, ConditionalBlock):
-        for edge in block.edges():
-            names |= edge.data.read_symbols()
-    return names
-
-
 def touches(block: ControlFlowBlock, name: str, reads_only: bool = False) -> bool:
     """Whether anything in ``block`` reads ``name`` -- or, unless ``reads_only``, accesses it at all."""
     for inner in blocks_within(block):
-        if name in control_reads(inner):
+        if name in loop_analysis.control_reads(inner, nested=False):
             return True
         if not isinstance(inner, SDFGState):
             continue
@@ -599,7 +582,9 @@ def overwritten_by(
     if isinstance(block, SDFGState):
         return overwritten_in_state(block, name, desc, fixed, reads)
     if isinstance(block, ConditionalBlock):
-        if name in control_reads(block) or not any(condition is None for condition, branch in block.branches):
+        if name in loop_analysis.control_reads(block, nested=False) or not any(
+            condition is None for condition, branch in block.branches
+        ):
             return False
         return all(
             overwritten_from(branch, branch.start_block, name, desc, fixed, reads) is True
@@ -643,7 +628,9 @@ def recurrence_leaves(state: SDFGState, name: str, desc: data.Array) -> tuple[in
         loop = unconditional_successor(graph, loop, name)
     if not isinstance(loop, LoopRegion) or not loop.loop_variable or loop_analysis.loop_jumps(loop):
         return None
-    if any(isinstance(b, ReturnBlock) or name in control_reads(b) for b in blocks_within(loop)):
+    if any(
+        isinstance(b, ReturnBlock) or name in loop_analysis.control_reads(b, nested=False) for b in blocks_within(loop)
+    ):
         return None
     start, end = loop_analysis.get_init_assignment(loop), loop_analysis.get_loop_end(loop)
     if start is None or end is None or loop_analysis.get_loop_stride(loop) != 1:
@@ -1244,35 +1231,15 @@ def drop_store(state: SDFGState, edge: MultiConnectorEdge[Memlet]) -> None:
 PINNED_BY = "the last-only scan case of EliminateDeadStores, which moved its store into a scan read only at the last element to after the loop"
 
 
-def control_flow_reads(sdfg: SDFG) -> tuple[set[str], dict[str, list[tuple[Any, Range]]]]:
+def control_flow_reads(sdfg: SDFG) -> tuple[OrderedSet[str], dict[str, list[tuple[Any, Range]]]]:
     """Names in loop/branch code of ``sdfg`` (not nested SDFGs), and the array reads on its interstate edges with
     the region owning each edge."""
-    names: set[str] = set()
     reads: dict[str, list[tuple[Any, Range]]] = {}
     for region in sdfg.all_control_flow_regions():
         for edge in region.edges():
             for memlet in edge.data.get_read_memlets(sdfg.arrays):
                 reads.setdefault(memlet.data, []).append((region, memlet.subset))
-        if isinstance(region, LoopRegion):
-            for code in (region.loop_condition, region.init_statement, region.update_statement):
-                if code is not None:
-                    names |= code.get_free_symbols()
-        elif isinstance(region, ConditionalBlock):
-            for condition, unused in region.branches:
-                if condition is not None:
-                    names |= condition.get_free_symbols()
-    return names, reads
-
-
-def assigned_symbols(sdfg: SDFG) -> set[str]:
-    """Symbols assigned on an interstate edge or bound by a loop of ``sdfg``."""
-    names: set[str] = set()
-    for edge in sdfg.all_interstate_edges():
-        names |= set(edge.data.assignments)
-    for region in sdfg.all_control_flow_regions():
-        if isinstance(region, LoopRegion) and region.loop_variable:
-            names.add(region.loop_variable)
-    return names
+    return loop_analysis.control_reads(sdfg, edges=False), reads
 
 
 def same_subset(a: Range, b: Range) -> bool:
@@ -1340,7 +1307,7 @@ def perfect_nest(loop: LoopRegion) -> list[LoopRegion]:
     return nest
 
 
-def nest_last_subset(subset: Range | None, ends: dict[str, Any], assigned: set[str]) -> Range | None:
+def nest_last_subset(subset: Range | None, ends: dict[str, Any], assigned: OrderedSet[str]) -> Range | None:
     """``subset`` at the nest's final iteration (every iterator at its end) if it is a point the iterators index and
     no symbol the program assigns moves."""
     if subset is None or subset.num_elements() != 1:
@@ -1401,7 +1368,7 @@ def nested_parent(sdfg: SDFG, child_name: str) -> dict[str, Any] | None:
         "accesses": parent_accesses,
         "named": named,
         "edge_reads": edge_reads,
-        "assigned": assigned_symbols(parent_sdfg),
+        "assigned": loop_analysis.assigned_symbols(parent_sdfg),
     }
 
 
@@ -1464,7 +1431,7 @@ def sink_apply_sdfg(sdfg: SDFG, loops: list[LoopRegion]) -> int:
     if not accesses:
         return 0
     named, edge_reads = control_flow_reads(sdfg)
-    assigned = assigned_symbols(sdfg)
+    assigned = loop_analysis.assigned_symbols(sdfg)
     count = 0
     for loop in loops:
         count += sink_apply_loop(sdfg, loop, accesses, named, edge_reads, assigned, nested_parents)
@@ -1475,9 +1442,9 @@ def sink_apply_loop(
     sdfg: SDFG,
     loop: LoopRegion,
     accesses: dict[str, list[tuple[SDFGState, nodes.AccessNode]]],
-    named: set[str],
+    named: OrderedSet[str],
     edge_reads: dict[str, list[tuple[Any, Range]]],
-    assigned: set[str],
+    assigned: OrderedSet[str],
     nested_parents: dict[str, dict[str, Any]],
 ) -> int:
     """Move the last-only scan stores of ``loop`` after it; how many stores moved."""
@@ -1740,7 +1707,7 @@ def self_feeds(state: SDFGState, edge: Any, name: str) -> list[subsets.Range] | 
 def read_subsets(sdfg: SDFG, name: str) -> list[tuple[subsets.Range, list[subsets.Range] | None]] | None:
     """Every subset of ``name`` read in ``sdfg``'s dataflow, each with the subsets of ``name`` alone it feeds
     (:func:`self_feeds`), or ``None`` where a read is not a range, control flow reads ``name`` or a view binds it."""
-    if any(name in control_reads(region) for region in sdfg.all_control_flow_regions()):
+    if name in loop_analysis.control_reads(sdfg):
         return None
     found = []
     for state in sdfg.states():
@@ -2159,7 +2126,7 @@ def scan_sink_stores(sdfg: SDFG) -> dict[int, subsets.Range]:
     if not accesses:
         return {}
     named, edge_reads = control_flow_reads(sdfg)
-    assigned = assigned_symbols(sdfg)
+    assigned = loop_analysis.assigned_symbols(sdfg)
     found: dict[int, subsets.Range] = {}
     for loop in [region for region in sdfg.all_control_flow_regions() if isinstance(region, LoopRegion)]:
         nest = perfect_nest(loop)

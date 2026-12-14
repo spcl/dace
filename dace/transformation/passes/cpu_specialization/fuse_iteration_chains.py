@@ -33,6 +33,7 @@ from dace.transformation import helpers as xfh
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation.dataflow.map_fission import MapFission
 from dace.transformation.dataflow.trivial_map_elimination import TrivialMapElimination
+from dace.transformation.passes.analysis import loop_analysis
 from dace.transformation.passes.cpu_specialization.hoist_parallel_region import expand_in_place
 from dace.utils import find_new_name
 
@@ -175,25 +176,6 @@ def block_items(block: ControlFlowBlock) -> list[tuple[SDFGState, Item]] | None:
             return None
         found += [(state, item) for item in items]
     return found
-
-
-def control_reads(block: ControlFlowBlock) -> OrderedSet[str]:
-    """The names conditions and interstate edges inside ``block`` read."""
-    names: OrderedSet[str] = OrderedSet()
-    if isinstance(block, ConditionalBlock):
-        for condition, branch in block.branches:
-            if condition is not None:
-                names.update(condition.get_free_symbols())
-    if isinstance(block, AbstractControlFlowRegion):
-        for region in block.all_control_flow_regions():
-            if isinstance(region, ConditionalBlock):
-                for condition, branch in region.branches:
-                    if condition is not None:
-                        names.update(condition.get_free_symbols())
-            else:
-                for edge in region.edges():
-                    names.update(edge.data.read_symbols())
-    return names
 
 
 def chain_assignments(region: ControlFlowRegion, chain: list[ControlFlowBlock]) -> OrderedSet[str]:
@@ -361,7 +343,7 @@ def fusable_chain(sdfg: SDFG, region: ControlFlowRegion, chain: list[ControlFlow
             continue
         written = OrderedSet(marks)
         # A condition reading what one iteration writes would see the other iterations' writes
-        if any(not control_reads(block).isdisjoint(written) for block in chain):
+        if any(not loop_analysis.control_reads(block).isdisjoint(written) for block in chain):
             return None
         for first, second in zip(chain, chain[1:]):
             for edge in region.edges_between(first, second):

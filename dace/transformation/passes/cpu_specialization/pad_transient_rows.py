@@ -21,9 +21,9 @@ from dace import SDFG, data, properties, symbolic
 from dace.libraries.standard.nodes.fill.node import FillLibraryNode
 from dace.ordered import OrderedSet
 from dace.sdfg import nodes
-from dace.sdfg.state import ConditionalBlock, LoopRegion
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation import transformation as xf
+from dace.transformation.passes.analysis import loop_analysis
 
 #: Bytes one row is padded by: a cache line.
 ROW_PAD_BYTES = 64
@@ -39,23 +39,6 @@ def row_major(desc: data.Array) -> bool:
     return same and symbolic.simplify(desc.total_size - total) == 0 and desc.start_offset == 0
 
 
-def control_flow_names(sdfg: SDFG) -> OrderedSet[str]:
-    """The names interstate edges, loop headers and branch conditions of ``sdfg`` read."""
-    names: OrderedSet[str] = OrderedSet()
-    for edge in sdfg.all_interstate_edges():
-        names.update(edge.data.free_symbols)
-    for region in sdfg.all_control_flow_regions():
-        if isinstance(region, LoopRegion):
-            for code in (region.loop_condition, region.init_statement, region.update_statement):
-                if code is not None:
-                    names.update(code.get_free_symbols())
-        elif isinstance(region, ConditionalBlock):
-            for branch in region.branches:
-                if (condition := branch[0]) is not None:
-                    names.update(condition.get_free_symbols())
-    return names
-
-
 def may_alias(desc: data.Array) -> bool:
     """Whether the rows of ``desc`` may start in one cache set: a symbolic row length, or a multiple of the period."""
     row = desc.shape[-1] * desc.dtype.bytes
@@ -65,7 +48,7 @@ def may_alias(desc: data.Array) -> bool:
 def candidates(sdfg: SDFG) -> dict[str, data.Array]:
     """The row-major transients of ``sdfg`` of two or more axes that control flow does not read, whose rows may
     alias."""
-    fixed = control_flow_names(sdfg)
+    fixed = loop_analysis.control_reads(sdfg)
     found: dict[str, data.Array] = {}
     for name, desc in sdfg.arrays.items():
         if not desc.transient or not isinstance(desc, data.Array) or isinstance(desc, (data.View, data.Reference)):
