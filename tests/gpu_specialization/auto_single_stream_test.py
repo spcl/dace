@@ -18,7 +18,7 @@ import numpy as np
 import pytest
 
 import dace
-from dace.transformation.passes.gpu_specialization.gpu_stream_pipeline import GPUStreamPipeline
+from dace.transformation.passes.gpu_specialization.gpu_stream_pipeline import GPUStreamPipeline, GPUStreamScheduler
 from dace.transformation.passes.gpu_specialization.gpu_stream_scheduling import (
     AutoGPUStreamScheduler,
     PerComponentGPUStreamScheduler,
@@ -124,12 +124,13 @@ def test_gpu_states_around_a_mixed_block_keep_the_auto_rule():
 
 
 def test_pipeline_builds_the_named_or_configured_strategy():
-    assert isinstance(GPUStreamPipeline("per_component").passes[0], PerComponentGPUStreamScheduler)
-    assert isinstance(GPUStreamPipeline("per_state").passes[0], PerComponentGPUStreamScheduler)
+    assert isinstance(GPUStreamPipeline(GPUStreamScheduler.PER_COMPONENT).passes[0], PerComponentGPUStreamScheduler)
+    assert isinstance(GPUStreamPipeline(GPUStreamScheduler.PER_STATE).passes[0], PerComponentGPUStreamScheduler)
     with dace.config.set_temporary("compiler", "cuda", "gpu_stream_scheduler", value="auto"):
         assert isinstance(GPUStreamPipeline().passes[0], AutoGPUStreamScheduler)
-    with pytest.raises(ValueError, match="choose one of auto, per_component, per_state"):
-        GPUStreamPipeline("per_kernel")
+    with dace.config.set_temporary("compiler", "cuda", "gpu_stream_scheduler", value="per_kernel"):
+        with pytest.raises(ValueError, match="'per_kernel' is not a valid GPUStreamScheduler"):
+            GPUStreamPipeline()
 
 
 def test_per_state_puts_every_component_on_stream_zero():
@@ -143,7 +144,7 @@ def test_per_state_puts_every_component_on_stream_zero():
     state.add_memlet_path(state.add_read("B"), me, body, dst_conn="_x", memlet=dace.Memlet("B[i]"))
     state.add_memlet_path(body, mx, state.add_write("B"), src_conn="_y", memlet=dace.Memlet("B[i]"))
 
-    GPUStreamPipeline("per_state").apply_pass(outer, {})
+    GPUStreamPipeline(GPUStreamScheduler.PER_STATE).apply_pass(outer, {})
 
     streams = {n.gpu_stream_id for n in state.nodes() if n.gpu_stream_id is not None}
     assert streams == {0}

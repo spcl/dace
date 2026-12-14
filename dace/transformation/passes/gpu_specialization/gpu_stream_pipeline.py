@@ -9,15 +9,16 @@ The passes run in this order (``depends_on`` pulls in the first two)::
     GPUStreamWiring                allocates gpu_streams, chains each stream's consumers,
                                    then calls <strategy>.insert_syncs (Sync nodes, sync states)
 
-The strategies (``compiler.cuda.gpu_stream_scheduler`` picks one by name)::
+The strategies (:class:`GPUStreamScheduler` names the built-in ones; ``compiler.cuda.gpu_stream_scheduler`` holds
+its value)::
 
     GPUStreamSchedulingStrategy (ppl.Pass)        assign_streams, insert_syncs
-     |- PerComponentGPUStreamScheduler            "per_component": a stream per weakly connected
+     |- PerComponentGPUStreamScheduler            PER_COMPONENT: a stream per weakly connected
      |                                            component; each state waits for its streams
-     |     `- "per_state": the same with max_concurrent_streams=-1, all on stream 0
-     `- AutoGPUStreamScheduler                    "auto": stream 0; the host waits only before it
+     |     `- PER_STATE: the same with max_concurrent_streams=-1, all on stream 0
+     `- AutoGPUStreamScheduler                    AUTO: stream 0; the host waits only before it
                                                   reads or overwrites data queued GPU work uses;
-                                                  a MIXED block falls back to "per_state" inside
+                                                  a MIXED block falls back to PER_STATE inside
 
 A new strategy subclasses :class:`GPUStreamSchedulingStrategy` and goes to ``GPUStreamPipeline(strategy)``. It
 reuses, by file:
@@ -29,6 +30,8 @@ reuses, by file:
 - ``gpu_stream_wiring.py``: the stream array and connector chains, which every strategy shares unchanged.
 """
 
+from enum import Enum
+
 from dace.config import Config
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation.passes.gpu_specialization.gpu_stream_scheduling import (
@@ -39,29 +42,36 @@ from dace.transformation.passes.gpu_specialization.gpu_stream_scheduling import 
 )
 from dace.transformation.passes.gpu_specialization.gpu_stream_wiring import GPUStreamWiring
 
-#: The strategy names ``compiler.cuda.gpu_stream_scheduler`` and :class:`GPUStreamPipeline` accept.
-STREAM_SCHEDULERS = {
-    "auto": AutoGPUStreamScheduler,
-    "per_state": per_state_stream_scheduler,
-    "per_component": PerComponentGPUStreamScheduler,
-}
+
+class GPUStreamScheduler(Enum):
+    """The built-in strategies; a value is its ``compiler.cuda.gpu_stream_scheduler`` spelling."""
+
+    AUTO = "auto"
+    PER_STATE = "per_state"
+    PER_COMPONENT = "per_component"
+
+    def build(self) -> GPUStreamSchedulingStrategy:
+        """A new instance of the strategy."""
+        factories = {
+            GPUStreamScheduler.AUTO: AutoGPUStreamScheduler,
+            GPUStreamScheduler.PER_STATE: per_state_stream_scheduler,
+            GPUStreamScheduler.PER_COMPONENT: PerComponentGPUStreamScheduler,
+        }
+        return factories[self]()
 
 
 class GPUStreamPipeline(ppl.Pipeline):
     """Schedules, then wires, the GPU streams of a root SDFG whose library nodes are expanded. ``passes[0]`` is the
     strategy.
 
-    :param strategy: A strategy, a name from :data:`STREAM_SCHEDULERS`, or ``None`` for
+    :param strategy: A strategy object, a :class:`GPUStreamScheduler`, or ``None`` for
         ``compiler.cuda.gpu_stream_scheduler``.
-    :raises ValueError: ``strategy`` names no strategy.
+    :raises ValueError: ``compiler.cuda.gpu_stream_scheduler`` is no :class:`GPUStreamScheduler` value.
     """
 
-    def __init__(self, strategy: GPUStreamSchedulingStrategy | str | None = None):
-        if not isinstance(strategy, GPUStreamSchedulingStrategy):
-            name = strategy or str(Config.get("compiler", "cuda", "gpu_stream_scheduler"))
-            if name not in STREAM_SCHEDULERS:
-                raise ValueError(
-                    f"Unknown GPU stream scheduler {name!r}; choose one of {', '.join(sorted(STREAM_SCHEDULERS))}"
-                )
-            strategy = STREAM_SCHEDULERS[name]()
+    def __init__(self, strategy: GPUStreamSchedulingStrategy | GPUStreamScheduler | None = None):
+        if strategy is None:
+            strategy = GPUStreamScheduler(Config.get("compiler", "cuda", "gpu_stream_scheduler"))
+        if isinstance(strategy, GPUStreamScheduler):
+            strategy = strategy.build()
         super().__init__([strategy, GPUStreamWiring(strategy)])
