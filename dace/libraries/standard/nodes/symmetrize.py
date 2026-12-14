@@ -21,7 +21,6 @@ from dace import library, nodes, properties, symbolic
 from dace.codegen.common import global_code_id, sym2cpp
 from dace.libraries.standard.environments.tiled_transpose import TiledTranspose
 from dace.optionals import required
-from dace.symbolic import as_expr
 from dace.transformation.transformation import ExpandTransformation
 
 
@@ -145,62 +144,33 @@ class ExpandSymmetrizeCUDA(ExpandTransformation):
     32x32 tile through shared memory so both sides run along rows, and pads the tile to ``[32][33]``
     so the transposed read of it is bank-conflict free.
 
-    Raises when the node's window is not the strict triangle of the whole array, which is the only
-    shape the kernel indexes: such a node selects ``bounding_box`` or ``pure``.
+    The kernel takes the node's whole window (``row_lo``, ``row_hi``, ``col_hi``, ``col_offset``), so a band, a
+    gap or a sub-block mirrors the same elements as the ``pure`` and ``bounding_box`` expansions.
     """
 
     environments = [TiledTranspose]
 
     @staticmethod
-    def canonical_window(node: "Symmetrize", desc) -> bool:
-        """Is the node's window the strict triangle of the whole square array?
-
-        The kernel takes one extent and derives both triangles from it, so anything else -- a
-        sub-block, a non-square target -- is refused instead of being indexed wrong.
-        """
-        rows, cols = desc.shape
-        # Reparsing loses the assumptions and dtype the shape carries, so the window bound and the
-        # extent become two sympy instances of one name that ``equal`` then calls undecidable.
-        row_lo, row_hi, col_hi, rows, cols = symbolic.equalize_symbols_across(
-            symbolic.pystr_to_symbolic(node.row_lo),
-            symbolic.pystr_to_symbolic(node.row_hi),
-            symbolic.pystr_to_symbolic(node.col_hi),
-            rows,
-            cols,
-        )
-        return (
-            symbolic.equal(rows, cols) is True
-            and symbolic.equal(row_lo, 0) is True
-            and symbolic.equal(col_hi, cols) is True
-            and symbolic.equal(row_hi, as_expr(cols) - node.col_offset) is True
-        )
-
-    @staticmethod
     def expansion(node: "Symmetrize", parent_state: dace.SDFGState, parent_sdfg: dace.SDFG):
 
         array_name, desc = node.validate(parent_sdfg, parent_state)
-        if not ExpandSymmetrizeCUDA.canonical_window(node, desc):
-            raise NotImplementedError(
-                f"Symmetrize {node.label}: the CUDA kernel only takes the strict triangle of a whole square array, "
-                f"got rows [{node.row_lo}, {node.row_hi}), columns up to {node.col_hi}, offset {node.col_offset} "
-                f"of shape {desc.shape}, select the 'bounding_box' or 'pure' implementation for this node"
-            )
-
         idstr = global_code_id(parent_sdfg, parent_state, node)
         ctype = desc.dtype.base_type.ctype
         prototype = (
-            f"DACE_EXPORTED gpuError_t __dace_symmetrize_{idstr}({ctype} *__sym_x, int __sym_n, "
-            f"int __sym_ld, int __sym_off, int __sym_upper, gpuStream_t __sym_stream);"
+            f"DACE_EXPORTED gpuError_t __dace_symmetrize_{idstr}({ctype} *__sym_x, int __sym_rows, int __sym_cols, "
+            f"int __sym_ld, int __sym_row_lo, int __sym_row_hi, int __sym_col_hi, int __sym_off, int __sym_upper, "
+            f"gpuStream_t __sym_stream);"
         )
         parent_sdfg.append_global_code(prototype + "\n")
         # No ``DACE_GPU_CHECK`` in this body: the macro reports through ``__state``, which a free
         # function in the CUDA unit does not have. The status is returned and checked at the call.
         parent_sdfg.append_global_code(
             f"{prototype}\n"
-            f"gpuError_t __dace_symmetrize_{idstr}({ctype} *__sym_x, int __sym_n, int __sym_ld, int __sym_off, "
-            f"int __sym_upper, gpuStream_t __sym_stream) {{\n"
-            f"    return ::dace::cuda_transpose::symmetrize<{ctype}>(__sym_x, __sym_n, __sym_ld, __sym_off, "
-            f"__sym_upper != 0, __sym_stream);\n"
+            f"gpuError_t __dace_symmetrize_{idstr}({ctype} *__sym_x, int __sym_rows, int __sym_cols, int __sym_ld, "
+            f"int __sym_row_lo, int __sym_row_hi, int __sym_col_hi, int __sym_off, int __sym_upper, "
+            f"gpuStream_t __sym_stream) {{\n"
+            f"    return ::dace::cuda_transpose::symmetrize<{ctype}>(__sym_x, __sym_rows, __sym_cols, __sym_ld, "
+            f"__sym_row_lo, __sym_row_hi, __sym_col_hi, __sym_off, __sym_upper != 0, __sym_stream);\n"
             f"}}\n",
             "cuda",
         )
@@ -208,8 +178,9 @@ class ExpandSymmetrizeCUDA(ExpandTransformation):
         code = (
             f"(void)_in;  // the node is in place: ``_in`` and ``_out`` name the same array\n"
             f"DACE_GPU_CHECK(__dace_symmetrize_{idstr}(_out, (int)({sym2cpp(desc.shape[0])}), "
-            f"(int)({sym2cpp(desc.strides[0])}), {int(node.col_offset)}, {int(bool(node.source_upper))}, "
-            f"__dace_current_stream));"
+            f"(int)({sym2cpp(desc.shape[1])}), (int)({sym2cpp(desc.strides[0])}), "
+            f"(int)({sym2cpp(node.row_lo)}), (int)({sym2cpp(node.row_hi)}), (int)({sym2cpp(node.col_hi)}), "
+            f"{int(node.col_offset)}, {int(bool(node.source_upper))}, __dace_current_stream));"
         )
         return nodes.Tasklet(
             node.name,
