@@ -52,8 +52,8 @@ __all__ = [
 ]
 
 
-def DiGraph() -> networkx.DiGraph:
-    return networkx.DiGraph()
+def DiGraph(incoming_graph_data: networkx.Graph | None = None) -> networkx.DiGraph:
+    return networkx.DiGraph(incoming_graph_data)
 
 
 def MultiDiGraph() -> networkx.MultiDiGraph:

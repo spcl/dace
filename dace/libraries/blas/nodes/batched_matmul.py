@@ -15,6 +15,7 @@ from dace.libraries.blas import block, environments
 from dace.libraries.blas.blas_helpers import (
     check_access,
     check_one_device,
+    cublas_host_scalar_mode,
     data_in_edges,
     data_out_edges,
     dtype_to_cudadatatype,
@@ -770,7 +771,7 @@ dace::blas::CheckCublasError({routine}(__dace_cublas_handle, CUBLAS_OP_{ta}, CUB
             node.label + "_call",
             {f"__in_ptr{name}": pointer for name in operands},
             {"__c": dtypes.pointer(dtype)},
-            cls.environments[0].handle_setup_code(node) + blas_helpers.cublas_host_scalar_mode(body),
+            cls.environments[0].handle_setup_code(node) + cublas_host_scalar_mode(body),
             language=dtypes.Language.CPP,
         )
         for name in operands:

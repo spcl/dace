@@ -3940,7 +3940,7 @@ class LoopLift:
             for subset, chain, outers, is_write in collect(ns_node, wired, {id(ns_node)}):
                 mapped = subset
                 for carrying in chain:
-                    mapped = through_symbol_mapping(mapped, carrying)
+                    mapped = _through_symbol_mapping(mapped, carrying)
                 pat = pattern(mapped)
                 if pat is None:
                     continue
