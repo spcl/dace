@@ -493,6 +493,26 @@ def test_a_threaded_fftw_plans_for_the_team(threaded):
     assert ("fftw_plan_with_nthreads(__threads)" in code) == threaded
 
 
+@pytest.mark.parametrize("batch, threads", [(1, 1), (64, 4), (4096, 128)])
+# Reproducer: 2048-point transforms ran on all 128 threads, slower with every thread added
+def test_a_threaded_fftw_plans_one_thread_per_share_of_points(batch, threads):
+    desc = dace.data.Array(dace.complex128, [batch, 1024])
+    code = fftw3_call(FFTTransform(desc, desc, [1], inverse=False, half_spectrum=False), True).code.as_string
+    line = next(line for line in code.splitlines() if "const int __threads =" in line)
+    # The emitted count, outside a parallel region on a 128-thread team
+    program = (
+        "#include <stdio.h>\nstatic int omp_in_parallel(void) { return 0; }\n"
+        "static int omp_get_max_threads(void) { return 128; }\n"
+        f'int main(void) {{ {line} printf("%d", __threads); return 0; }}\n'
+    )
+    with tempfile.TemporaryDirectory() as tmp:
+        source, binary = os.path.join(tmp, "threads.c"), os.path.join(tmp, "threads")
+        with open(source, "w") as file:
+            file.write(program)
+        subprocess.run([os.environ.get("CC", "cc"), source, "-o", binary], check=True)
+        assert int(subprocess.run([binary], check=True, capture_output=True, text=True).stdout) == threads
+
+
 @pytest.mark.fftw
 # Reproducer: planner segfault after a program unloaded libfftw3_omp, FFTW3 expansion without the pin (ault 924609)
 def test_a_program_plans_after_a_threaded_one_was_unloaded():
@@ -804,6 +824,8 @@ if __name__ == "__main__":
     test_a_threaded_planner_is_detected_per_precision()
     test_a_threaded_fftw_plans_for_the_team(True)
     test_a_threaded_fftw_plans_for_the_team(False)
+    for batch, threads in ((1, 1), (64, 4), (4096, 128)):
+        test_a_threaded_fftw_plans_one_thread_per_share_of_points(batch, threads)
     test_a_program_plans_after_a_threaded_one_was_unloaded()
     test_a_loaded_program_keeps_planning_after_a_threaded_one_was_unloaded()
     test_fftw3_transforms_a_subset_of_its_input()
