@@ -1,4 +1,4 @@
-# Copyright 2019-2025 ETH Zurich and the DaCe authors. All rights reserved.
+# Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
 """
 Class for defining the reversal of pure SDFG nodes: AccessNode, Tasklet, MapEntry/Exit, NestedSDFG
 Each method should return a tuple (reversed_node, BackwardResult)
@@ -92,20 +92,18 @@ class DaceNodeBackwardImplementations:
         inputs: OrderedSet[str] = OrderedSet(backward_result.given_grad_names[name] for name in sorted(given_gradients))
         # loop through the arrays that we need from the forward pass
         for name, desc in sorted(backward_input_arrays.items()):
-            # if the name is not already passed to the reverse SDFG node ...
-            if (
-                name not in required_gradients
-                and name not in node.in_connectors
-                and isinstance(node.sdfg.arrays[name], View)
-            ):
+            # Existing inputs and outputs can be read through the parent SDFG.
+            internal = name not in node.in_connectors and name not in node.out_connectors
+            if internal and isinstance(node.sdfg.arrays[name], View):
                 # A View (an inlined expansion's reshape of a sliced operand) holds no value of its own: the backward
                 # SDFG views the same data, which is handed to it in the View's place
                 name = rebind_view(node.sdfg, reverse_nsdfg, name)
+                internal = name not in node.in_connectors and name not in node.out_connectors
             if name in inputs:
                 # Already handed over, as the data another View views
                 continue
-            if name not in required_gradients and name not in node.in_connectors:
-                # ... this array needs to be forwarded out of the forward SDFG (i.e. it is an intermediate value)
+            if internal:
+                # Expose an internal intermediate to the backward pass.
                 # 1) add it to the current SDFG, and to self.bwd_engine.backward_input_arrays
                 # 2) add an out connector to the forward nested SDFG, add a write node to the current state, and an edge
                 #    from the output to there
@@ -147,9 +145,7 @@ class DaceNodeBackwardImplementations:
                         memlet=self.bwd_engine.backward_sdfg.make_array_memlet(new_name),
                     )
                 )
-                inputs.add(name)
-            else:
-                inputs.add(name)
+            inputs.add(name)
 
         # Some required-gradient inputs are non-differentiable (e.g. the integer
         # "split" lengths input of an ONNX Split, or other index/shape inputs) and
@@ -235,21 +231,8 @@ class DaceNodeBackwardImplementations:
         required_gradients: list[str],
     ) -> tuple[nodes.Node, BackwardResult]:
 
-        required_grad_names = {n: ad_utils.invert_map_connector(n) for n in required_gradients}
-        given_grad_names = {n: ad_utils.invert_map_connector(n) for n in given_gradients}
-        result = BackwardResult(required_grad_names=required_grad_names, given_grad_names=given_grad_names)
         rev = nodes.MapExit(self.bwd_engine.reverse_map[node.map])
-
-        for _, conn in sorted(given_grad_names.items()):
-            added = rev.add_in_connector(conn)
-            assert added
-
-        for _, conn in sorted(required_grad_names.items()):
-            added = rev.add_out_connector(conn)
-            assert added
-
-        backward_state.add_node(rev)
-        return rev, result
+        return self._add_reverse_map_node(backward_state, rev, given_gradients, required_gradients)
 
     def reverse_map_exit(
         self,
@@ -260,30 +243,29 @@ class DaceNodeBackwardImplementations:
         required_gradients: list[str],
     ):
         self.bwd_engine.reverse_map[node.map] = copy.deepcopy(node.map)
-
         rev = nodes.MapEntry(self.bwd_engine.reverse_map[node.map])
-        for conn in sorted(node.in_connectors):
+        return self._add_reverse_map_node(backward_state, rev, given_gradients, required_gradients)
+
+    @staticmethod
+    def _add_reverse_map_node(
+        backward_state: SDFGState,
+        rev: nodes.MapEntry | nodes.MapExit,
+        given_gradients: list[str],
+        required_gradients: list[str],
+    ) -> tuple[nodes.Node, BackwardResult]:
+        """Both ends of the reversed map carry only connectors on differentiated paths."""
+        result = BackwardResult(
+            required_grad_names={n: ad_utils.invert_map_connector(n) for n in required_gradients},
+            given_grad_names={n: ad_utils.invert_map_connector(n) for n in given_gradients},
+        )
+        for conn in sorted(result.given_grad_names.values()):
             added = rev.add_in_connector(conn)
             assert added
-
-        for conn in sorted(node.out_connectors):
+        for conn in sorted(result.required_grad_names.values()):
             added = rev.add_out_connector(conn)
             assert added
-
         backward_state.add_node(rev)
-        # fmt: off
-        return (
-            rev,
-            BackwardResult(required_grad_names={
-                n: ad_utils.invert_map_connector(n)
-                for n in required_gradients
-            },
-                given_grad_names={
-                    n: ad_utils.invert_map_connector(n)
-                    for n in given_gradients
-                }),
-        )
-        # fmt: on
+        return rev, result
 
     def reverse_tasklet(
         self,
