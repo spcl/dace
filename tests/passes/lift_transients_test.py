@@ -712,10 +712,13 @@ def test_post_conditions_raise_on_internally_assigned_shape_symbol():
         verify_postconditions(top)
 
 
-def block_loop_program(a_index: str, b_index: str, b_shape: list[str], through_symbol: bool = False) -> SDFG:
+def block_loop_program(
+    a_index: str, b_index: str, b_shape: list[str], through_symbol: bool = False, mixed: bool = False
+) -> SDFG:
     """ICON VT shape: a block map over ``i_startblk:i_endblk`` assigned on an interstate edge, ``t = 2 * A``.
 
     ``through_symbol`` passes whole arrays and the block index as a nested-SDFG symbol, as the Fortran frontend does.
+    ``mixed`` (with ``through_symbol``) also reads ``C[k, 0:jb + 1]`` and ``D[k, jb - soa_d + 1]`` of extent ``sa_d``.
     """
     size = 8
     inner = SDFG("inner_block_body")
@@ -728,17 +731,27 @@ def block_loop_program(a_index: str, b_index: str, b_shape: list[str], through_s
             "B", [size, *b_shape], dace.float64, strides=fortran_strides((size, *map(dace.symbol, b_shape)))
         )
         a_read, b_write = f"A[k, {a_index}]", f"B[k, {b_index}]"
+        if mixed:
+            for sym in ("sa_d", "soa_d"):
+                inner.add_symbol(sym, dace.int32)
+            inner.add_array(
+                "C", [size, "nblks_c"], dace.float64, strides=fortran_strides((size, dace.symbol("nblks_c")))
+            )
+            inner.add_array("D", [size, "sa_d"], dace.float64, strides=fortran_strides((size, dace.symbol("sa_d"))))
     else:
         inner.add_array("A", [size], dace.float64)
         inner.add_array("B", [size], dace.float64)
         a_read, b_write = "A[k]", "B[k]"
     inner.add_array("t", [size], dace.float64, transient=True)
     ist = inner.add_state()
+    reads = {"inp": mm.Memlet(a_read)}
+    if mixed:
+        reads.update(c=mm.Memlet("C[k, 0:jb + 1]"), d=mm.Memlet("D[k, jb - soa_d + 1]"))
     ist.add_mapped_tasklet(
         "double",
         {"k": f"0:{size}"},
-        {"inp": mm.Memlet(a_read)},
-        "o = 2.0 * inp",
+        reads,
+        "o = 2.0 * inp + 0.0 * c[0] + 0.0 * d" if mixed else "o = 2.0 * inp",
         {"o": mm.Memlet("t[k]")},
         external_edges=True,
     )
@@ -753,21 +766,28 @@ def block_loop_program(a_index: str, b_index: str, b_shape: list[str], through_s
     )
 
     top = SDFG("top_block_loop")
-    for sym in ("nblks_c", "nblks_e", "i_startblk", "i_endblk"):
+    for sym in ("nblks_c", "nblks_e", "i_startblk", "i_endblk") + (("sa_d", "soa_d") if mixed else ()):
         top.add_symbol(sym, dace.int32)
     top.add_array("A", [size, "nblks_c"], dace.float64, strides=fortran_strides((size, dace.symbol("nblks_c"))))
     top.add_array("B", [size, *b_shape], dace.float64, strides=fortran_strides((size, *map(dace.symbol, b_shape))))
+    reads = ("A", "C", "D") if mixed else ("A",)
+    for name in reads[1:]:
+        top.add_datadesc(name, copy.deepcopy(inner.arrays[name]))
     init = top.add_state("init", is_start_block=True)
     body = top.add_state("body")
     top.add_edge(init, body, dace.InterstateEdge(assignments={"i_startblk": "1", "i_endblk": "nblks_c - 1"}))
     me, mx = body.add_map("blocks", {"jb": "i_startblk:i_endblk"})
     symbol_mapping = {s: s for s in inner.symbols} if through_symbol else None
-    n = body.add_nested_sdfg(inner, {"A"}, {"B"}, symbol_mapping=symbol_mapping)
+    n = body.add_nested_sdfg(inner, dict.fromkeys(reads), {"B"}, symbol_mapping=symbol_mapping)
     if through_symbol:
-        a_outer, b_outer = mm.Memlet.from_array("A", top.arrays["A"]), mm.Memlet.from_array("B", top.arrays["B"])
+        b_outer = mm.Memlet.from_array("B", top.arrays["B"])
+        for name in reads:
+            outer = mm.Memlet.from_array(name, top.arrays[name])
+            body.add_memlet_path(body.add_read(name), me, n, dst_conn=name, memlet=outer)
     else:
-        a_outer, b_outer = mm.Memlet(f"A[0:{size}, {a_index}]"), mm.Memlet(f"B[0:{size}, {b_index}]")
-    body.add_memlet_path(body.add_read("A"), me, n, dst_conn="A", memlet=a_outer)
+        b_outer = mm.Memlet(f"B[0:{size}, {b_index}]")
+        a_outer = mm.Memlet(f"A[0:{size}, {a_index}]")
+        body.add_memlet_path(body.add_read("A"), me, n, dst_conn="A", memlet=a_outer)
     body.add_memlet_path(n, mx, body.add_write("B"), src_conn="B", memlet=b_outer)
     convert_legacy_nested_sdfgs(top)
     return top
@@ -825,6 +845,35 @@ def test_lift_refuses_block_dim_without_one_indexed_extent_and_changes_nothing(
     assert top.to_json() == before
 
 
+def test_lift_refuses_block_dim_whose_only_point_access_is_under_a_condition_and_changes_nothing():
+    top = block_loop_program("jb", "jb", ["nblks_c"], through_symbol=True)
+    inner = next(n for n, parent in top.all_nodes_recursive() if isinstance(n, nodes.NestedSDFG)).sdfg
+    body_start = inner.start_block
+    guard = inner.add_state("guard", is_start_block=True)
+    inner.add_edge(guard, body_start, dace.InterstateEdge(condition="jb >= 0"))
+    before = top.to_json()
+    with pytest.raises(LiftRefused, match="unconditionally"):
+        lift_transients(top)
+    assert top.to_json() == before
+
+
+def test_lift_sizes_block_dim_by_the_plain_point_access_beside_range_and_lower_bound_accesses():
+    top = block_loop_program("jb", "jb", ["nblks_c"], through_symbol=True, mixed=True)
+    nblks = 5
+    a = np.arange(8 * nblks, dtype=np.float64).reshape((8, nblks)).copy(order="F")
+    c = np.ones((8, nblks), order="F")
+    d = np.ones((8, nblks), order="F")
+    expected = np.zeros((8, nblks), dtype=np.float64)
+    expected[:, 1 : nblks - 1] = 2.0 * a[:, 1 : nblks - 1]
+    kwargs = {"A": a, "C": c, "D": d, "nblks_c": nblks, "nblks_e": nblks, "sa_d": nblks, "soa_d": 1}
+    run_check(copy.deepcopy(top), expected, order="F", call_kwargs=kwargs)
+
+    assert lift_transients(top) == 1
+    top.validate()
+    assert [str(d) for d in top.arrays["t"].shape] == ["8", "nblks_c"]
+    run_check(top, expected, order="F", call_kwargs=kwargs)
+
+
 if __name__ == "__main__":
     test_lift_out_of_plain_nested_sdfg()
     test_lift_1d_through_map_fortran_default_appends()
@@ -854,4 +903,6 @@ if __name__ == "__main__":
             ("2 * jb", "jb", ["nblks_c"], "not the parameter plus an offset"),
         ):
             test_lift_refuses_block_dim_without_one_indexed_extent_and_changes_nothing(*case, through_symbol)
+    test_lift_refuses_block_dim_whose_only_point_access_is_under_a_condition_and_changes_nothing()
+    test_lift_sizes_block_dim_by_the_plain_point_access_beside_range_and_lower_bound_accesses()
     print("all LiftTransients tests passed")

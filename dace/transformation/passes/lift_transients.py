@@ -13,11 +13,15 @@ APPENDED, so each slab stays contiguous. The outer strides use the same packed l
 
 A map dim is sized ``end - begin + 1`` and indexed by ``param - begin``. When that size uses a symbol defined
 inside the SDFG (an interstate assignment, a loop variable or an enclosing map parameter), it is unknown at
-SDFG entry. The dim then takes the declared extent of the argument-array dimension the map parameter indexes
-and is indexed like that dimension. This is sound only when every argument-array memlet in the map scope that
-uses the parameter indexes exactly one dimension at ``param + offset``, with the same offset and the same extent
-for all such arrays: the in-bounds argument accesses bound the slab index. Otherwise the pass refuses with
-:class:`LiftRefused` before it changes anything.
+SDFG entry. The dim then takes the declared extent ``E`` of the argument-array dimension the map parameter
+``p`` indexes, and the slab is indexed ``p + c`` like that dimension. Soundness rests on the in-bounds contract:
+a point access ``A[..., p + c, ...]`` with ``0 <= p + c < E`` bounds ``p`` only on the iterations where it runs.
+So the size comes from the SIZING accesses: argument-array point accesses at ``p + c`` with ``c`` a plain number
+that run on every iteration (at the map's own scope, or in an unconditionally reached state of a nested SDFG
+directly in the map, not dynamic). Their extents and slab indices must all agree. Range accesses and accesses at
+a symbolic offset (Fortran lower bounds) neither choose the size nor block the lift. An access that uses ``p``
+in several dimensions, in an ``other_subset`` or not as ``p`` plus an offset blocks it. Otherwise the pass
+refuses with :class:`LiftRefused` before it changes anything.
 
 ``map_range_suggestions`` maps ``(begin_symbol, end_symbol)`` of a map range to a replacement dim size, which
 takes precedence. With a suggestion the dim is indexed by ``param - begin``.
@@ -270,21 +274,15 @@ def map_dims(
 def indexed_extent(
     state: SDFGState, entry: nodes.MapEntry, param: str, unknown: OrderedSet[str], name: str
 ) -> tuple[symbolic.SymbolicType, symbolic.SymbolicType]:
-    """Return ``(extent, index)``, in the parent's symbols, of the argument-array dimension that ``param`` indexes in
-    every argument access of the map scope and of the nested SDFGs directly in it.
+    """Return ``(extent, slab index)``, in the parent's symbols, agreed on by the sizing accesses of ``param`` (see
+    the module docstring) in the map scope and in the nested SDFGs directly in it.
 
-    :raises LiftRefused: if an access uses ``param`` any other way, the extents or indices differ, an extent is
-        unknown at SDFG entry, or ``param`` indexes no argument array.
+    :raises LiftRefused: if an access blocks the lift, the sizing accesses disagree or use an extent unknown at
+        SDFG entry, or there is no sizing access.
     """
     reason = f"cannot size the dim of {name!r} lifted over map parameter {param!r} of {entry.map.label!r}"
     found: list[tuple[str, symbolic.SymbolicType, symbolic.SymbolicType]] = []
-    scope = state.scope_subgraph(entry)
-    accesses = [(state.sdfg, OrderedSet([param]), None, edge.data) for edge in scope.edges()]
-    for nest in scope.nodes():
-        if isinstance(nest, nodes.NestedSDFG):
-            names = OrderedSet(k for k, v in nest.symbol_mapping.items() if str(v) == param)
-            accesses.extend((nest.sdfg, names, nest.symbol_mapping, m) for m in body_memlets(nest.sdfg))
-    for sdfg, names, symbol_mapping, memlet in accesses:
+    for sdfg, names, symbol_mapping, memlet, every_iteration in param_accesses(state, entry, param):
         if memlet.is_empty() or sdfg.arrays[memlet.data].transient:
             continue
         if memlet.other_subset is not None and names & OrderedSet(map(str, memlet.other_subset.free_symbols)):
@@ -292,26 +290,29 @@ def indexed_extent(
         dims = [k for k, rng in enumerate(memlet.subset.ndrange()) if names & OrderedSet(symbolic.symlist(rng))]
         if not dims:
             continue
+        if len(dims) != 1:
+            raise LiftRefused(f"{reason}: memlet {memlet} uses it in several dimensions")
         begin, end, step = memlet.subset.ndrange()[dims[0]]
+        if symbolic.equal(begin, end, is_length=False) is not True:
+            continue
         used = names & OrderedSet(symbolic.symlist(begin))
-        if len(dims) != 1 or len(used) != 1 or symbolic.equal(begin, end, is_length=False) is not True:
-            raise LiftRefused(f"{reason}: memlet {memlet} does not index one dimension with it")
-        extent = sdfg.arrays[memlet.data].shape[dims[0]]
-        offset = symbolic.simplify(begin - symbolic.symlist(begin)[used[0]])
-        if symbol_mapping is not None:
-            local = OrderedSet(str(s) for s in symbolic.symlist((offset, extent)) if str(s) not in symbol_mapping)
-            if local:
-                raise LiftRefused(f"{reason}: memlet {memlet} uses nested-SDFG symbols {list(local)}")
-            replacements = symbolic.symbol_replacements(symbol_mapping)
-            offset = symbolic.replace_symbols(offset, replacements)
-            extent = symbolic.replace_symbols(extent, replacements)
-        if any(str(s) in entry.map.params for s in symbolic.symlist(offset)):
+        offset = symbolic.simplify(begin - symbolic.symlist(begin)[used[0]]) if len(used) == 1 else begin
+        if len(used) != 1 or any(str(s) in names or str(s) in entry.map.params for s in symbolic.symlist(offset)):
             raise LiftRefused(f"{reason}: memlet {memlet} indexes {begin}, not the parameter plus an offset")
+        if symbolic.symlist(offset) or not every_iteration or memlet.dynamic:
+            continue
+        extent = sdfg.arrays[memlet.data].shape[dims[0]]
+        if symbol_mapping is not None:
+            if any(str(s) not in symbol_mapping for s in symbolic.symlist(extent)):
+                raise LiftRefused(f"{reason}: the extent {extent} of {memlet.data!r} uses nested-SDFG symbols")
+            extent = symbolic.replace_symbols(extent, symbolic.symbol_replacements(symbol_mapping))
         if any(str(s) in unknown for s in symbolic.symlist(extent)):
             raise LiftRefused(f"{reason}: the extent {extent} of {memlet.data!r} is unknown at SDFG entry")
         found.append((memlet.data, extent, symbolic.pystr_to_symbolic(param) + offset))
     if not found:
-        raise LiftRefused(f"{reason}: it indexes no argument array")
+        raise LiftRefused(
+            f"{reason}: it indexes no argument array at a plain offset on every iteration (unconditionally)"
+        )
     first_data, extent, index = found[0]
     for other_data, other_extent, other_index in found[1:]:
         if (
@@ -325,12 +326,48 @@ def indexed_extent(
     return extent, index
 
 
-def body_memlets(sdfg: SDFG) -> list[Memlet]:
-    """The dataflow and interstate-edge memlets of ``sdfg``, without those of its nested SDFGs."""
-    memlets = [edge.data for state in sdfg.states() for edge in state.edges()]
-    for edge in sdfg.all_interstate_edges():
-        memlets.extend(edge.data.get_read_memlets(sdfg.arrays))
-    return memlets
+#: One access of a map scope: the SDFG declaring its data, the names of the map parameter there, that SDFG's
+#: symbol mapping (``None`` at the map's own scope), the memlet, and whether it runs on every iteration.
+ScopeAccess = tuple[SDFG, OrderedSet[str], dict[str, Any] | None, Memlet, bool]
+
+
+def param_accesses(state: SDFGState, entry: nodes.MapEntry, param: str) -> list[ScopeAccess]:
+    """The memlets of the map scope and of the nested SDFGs in it, without those of deeper nested SDFGs."""
+    scope = state.scope_subgraph(entry)
+    scope_of = state.scope_dict()
+    own = OrderedSet([entry, state.exit_node(entry)] + [n for n in scope.nodes() if scope_of[n] is entry])
+    accesses: list[ScopeAccess] = [
+        (state.sdfg, OrderedSet([param]), None, edge.data, edge.src in own and edge.dst in own)
+        for edge in scope.edges()
+    ]
+    for nest in scope.nodes():
+        if not isinstance(nest, nodes.NestedSDFG):
+            continue
+        names = OrderedSet(k for k, v in nest.symbol_mapping.items() if str(v) == param)
+        every = every_call_states(nest.sdfg) if nest in own else OrderedSet()
+        for inner in nest.sdfg.states():
+            accesses.extend((nest.sdfg, names, nest.symbol_mapping, e.data, inner in every) for e in inner.edges())
+        for edge in nest.sdfg.all_interstate_edges():
+            accesses.extend(
+                (nest.sdfg, names, nest.symbol_mapping, m, False) for m in edge.data.get_read_memlets(nest.sdfg.arrays)
+            )
+    return accesses
+
+
+def every_call_states(sdfg: SDFG) -> OrderedSet[SDFGState]:
+    """The top-level states on the unconditional chain from the start block: each runs on every call."""
+    chain: OrderedSet[SDFGState] = OrderedSet()
+    seen: OrderedSet[Any] = OrderedSet()
+    block = sdfg.start_block
+    while block not in seen:
+        seen.add(block)
+        if isinstance(block, SDFGState):
+            chain.add(block)
+        out = sdfg.out_edges(block)
+        if len(out) != 1 or not out[0].data.is_unconditional():
+            break
+        block = out[0].dst
+    return chain
 
 
 def range_key(begin, end) -> tuple[str, str] | None:
