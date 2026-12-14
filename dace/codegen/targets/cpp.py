@@ -1438,9 +1438,8 @@ class InterstateEdgeUnparser(cppunparse.CPPUnparser):
         if rng.num_elements() != 1:
             raise SyntaxError("Range subscripts disallowed in interstate edges")
         desc = self.sdfg.arrays.get(target)
-        # A Scalar is one C variable. ``name[0]`` is what a length-1 array used to spell, and it does not
-        # compile once the descriptor is a Scalar (cp2k_density_matrix_trs4, extcall_doall189: an interstate
-        # edge assigns ``sink_slice_4 = __map_fusion_...___sc0_x0_3[0]``).
+        # A Scalar is one C variable. ``name[0]`` is the spelling of a length-1 array and does not
+        # compile for a Scalar descriptor (an interstate edge may assign ``sink = __map_fusion_...___sc0_x0_3[0]``).
         # A Scalar a function takes by pointer (a kernel's or a nested SDFG's written scalar) is dereferenced below.
         if (
             isinstance(desc, data.Scalar)
@@ -1855,8 +1854,7 @@ def gpu_alloc_check(call: str, nodedesc: data.Data) -> str:
     :param nodedesc: Descriptor of the data being allocated.
     :return: A C++ statement, newline-terminated.
     """
-    # PR #2489 keeps a single DACE_GPU_CHECK, which records the error and carries on rather than
-    # returning early; the _RETURN/_RETURN_VAL variants this used to emit no longer exist.
+    # A single DACE_GPU_CHECK records the error and carries on rather than returning early.
     return f"DACE_GPU_CHECK({call});\n"
 
 
