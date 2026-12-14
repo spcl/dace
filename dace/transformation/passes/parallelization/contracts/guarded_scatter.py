@@ -45,8 +45,7 @@ collision the abort fires before any consumer reads the corrupted output.
 import ast
 import copy
 from collections.abc import Iterable
-from dataclasses import dataclass, field
-from typing import Any, NamedTuple
+from typing import NamedTuple
 
 import dace
 from dace import SDFG, SDFGState, data, dtypes, properties, subsets, symbolic
@@ -64,7 +63,6 @@ from dace.sdfg.state import (
     ControlFlowBlock,
     ControlFlowRegion,
     LoopRegion,
-    SymbolResolver,
     is_read,
     is_written,
 )
@@ -73,10 +71,10 @@ from dace.transformation import pass_pipeline as ppl
 from dace.transformation import transformation as xf
 from dace.transformation.dataflow.wcr_conversion import read_only_outward
 from dace.transformation.helpers import get_parent_map_and_loop_scopes
-from dace.transformation.interstate.loop_to_map import LoopToMap, Refusal, build_lift_context, stores_may_meet
+from dace.transformation.interstate.loop_to_map import LoopLift, Refusal, stores_may_meet
 from dace.transformation.passes.analysis import array_facts, loop_analysis
 from dace.transformation.passes.loop_specialization import label_arms, version_block
-from dace.transformation.passes.parallelization.parallelize_loops import REFUSALS, loop_parallelizes, parallelize_loop
+from dace.transformation.passes.parallelization.parallelize_loops import REFUSALS, LoopProbes, parallelize_loop
 from dace.transformation.passes.scatter_conflict_guard import (
     ScatterIndexSlice,
     build_guard_states,
@@ -181,11 +179,11 @@ class ScatterToGuardedMaps(ppl.Pass):
         scatter_loops, idx_arrays, sliced_guards, joint_writes = detect_scatter_loops_and_idx_arrays(sdfg)
         # The probes only read the graph, so they share its facts and one lift context per SDFG and contract kind
         with memoize_facts(sdfg):
-            probes = ContractProbes()
+            probes = LoopProbes()
             scatter_loops = [
                 loop
                 for loop in scatter_loops
-                if not writes_own_index(loop, _owning_sdfg(sdfg, loop))
+                if not writes_own_index(loop, loop.sdfg)
                 and needs_contract(sdfg, loop, joint_writes, probes, refusals, self.version_updates)
             ]
         if not self.check_key_rows:
@@ -197,7 +195,7 @@ class ScatterToGuardedMaps(ppl.Pass):
         idx_arrays = {
             name
             for loop in scatter_loops
-            for name, (_targets, window) in _scatter_idx_targets_for_loop(loop, _owning_sdfg(sdfg, loop)).items()
+            for name, (_targets, window) in _scatter_idx_targets_for_loop(loop, loop.sdfg).items()
             if window is None
         } & idx_arrays
 
@@ -240,7 +238,7 @@ class ScatterToGuardedMaps(ppl.Pass):
         row_guarded: dict[tuple[int, str], str] = {}
         if self.emit_unparallelized_else_branch:
             for loop in scatter_loops:
-                if _owning_sdfg(sdfg, loop) is not sdfg:
+                if loop.sdfg is not sdfg:
                     continue
                 for idx_name in sorted(_scatter_idx_arrays_for_loop(loop, sdfg) & idx_arrays):
                     source = row_guard_source(sdfg, loop, idx_name)
@@ -253,7 +251,7 @@ class ScatterToGuardedMaps(ppl.Pass):
         rebuilt_guards = []
         hoisted_names = set()
         for loop in scatter_loops:
-            owner_sdfg = _owning_sdfg(sdfg, loop)
+            owner_sdfg = loop.sdfg
             for idx_name, (_targets, window) in _scatter_idx_targets_for_loop(loop, owner_sdfg, window_1d=True).items():
                 if idx_name not in idx_arrays or (id(loop), idx_name) in row_guarded:
                     continue
@@ -290,7 +288,7 @@ class ScatterToGuardedMaps(ppl.Pass):
         # map nest.
         sliced_dup_syms: dict = dict(row_guarded)
         for loop, idx_name, index_slice in sliced_guards:
-            owner_sdfg = _owning_sdfg(sdfg, loop)
+            owner_sdfg = loop.sdfg
             host_region = _hoist_slice_region(sdfg, owner_sdfg, index_slice)
             host_sdfg = host_region.sdfg
             if idx_name not in host_sdfg.arrays:
@@ -312,7 +310,7 @@ class ScatterToGuardedMaps(ppl.Pass):
                     raise
 
         for loop, idx_name, window in rebuilt_guards:
-            owner_sdfg = _owning_sdfg(sdfg, loop)
+            owner_sdfg = loop.sdfg
             guard = build_guard_states(
                 owner_sdfg,
                 idx_name,
@@ -328,7 +326,7 @@ class ScatterToGuardedMaps(ppl.Pass):
             parent = loop.parent_graph
             if parent is None or loop not in parent.nodes():
                 continue  # already removed by a sibling lift
-            owner_sdfg = _owning_sdfg(sdfg, loop)
+            owner_sdfg = loop.sdfg
             targets = frozenset(scatter_targets(sdfg, loop, joint_writes))
 
             if self.emit_unparallelized_else_branch and joint_dup_syms.get(id(loop)):
@@ -368,45 +366,20 @@ class ScatterToGuardedMaps(ppl.Pass):
         return (len(idx_arrays) + len(sliced_guards) + len(joint_writes)) or None
 
 
-@dataclass
-class ContractProbes:
-    """What the ``LoopToMap`` probes of an unchanged graph share: its facts and, per SDFG, a lift context."""
-
-    resolver: SymbolResolver = field(default_factory=SymbolResolver)
-    #: ``(owner, waives a contract)`` -> lift context. Its per-loop facts record the container a probe refused on,
-    #: which a probe waiving the contract must not inherit from one that does not.
-    contexts: dict[tuple[SDFG, bool], Any] = field(default_factory=dict)
-
-
-def lifts(
-    loop: LoopRegion,
-    owner: SDFG,
-    contract: frozenset[str] = frozenset(),
-    probes: ContractProbes | None = None,
-    reads: frozenset[str] = frozenset(),
-) -> bool:
-    """Whether ``LoopToMap`` lifts ``loop`` with conflicts waived on the ``contract`` arrays only.
-
-    :param probes: Analysis shared by the probes of an unchanged graph, filled on first use.
-    :param reads: contract arrays whose reads are waived too: each iteration reads only the element it stores.
-    """
-    probe = LoopToMap()
+def lifts_waiving(loop: LoopRegion, probes: LoopProbes, contract: frozenset[str], reads: frozenset[str]) -> bool:
+    """Whether the loop probe lifts ``loop`` with conflicts waived on the ``contract`` arrays only, and the reads of
+    ``reads`` (each iteration reads only the element it stores)."""
+    probe = LoopLift()
     probe.contract_arrays = contract
     probe.contract_reads = reads
-    if probes is not None:
-        key = (owner, bool(contract))
-        if key not in probes.contexts:
-            probes.contexts[key] = build_lift_context(owner)
-        probe.lift_context = probes.contexts[key]
-        probe.symbol_resolver = probes.resolver
-    return loop_parallelizes(loop, probe)
+    return probes.parallelizes(loop, probe)
 
 
 def needs_contract(
     root: SDFG,
     loop: LoopRegion,
     joint_writes: list,
-    probes: ContractProbes | None = None,
+    probes: LoopProbes,
     refusals: dict | None = None,
     version_updates: bool = True,
 ) -> bool:
@@ -415,12 +388,12 @@ def needs_contract(
     carried dependence, such as a compaction counter, keeps it sequential). ``refusals``, the record a
     :class:`ParallelizeLoops` before it in a pipeline left, answers the first question. Without
     ``version_updates`` an update loop is left to the reduction passes."""
-    owner = _owning_sdfg(root, loop)
+    owner = loop.sdfg
     if refusals is not None:
         refusal = refusals.get(loop)
         if refusal is None or refusal.kind not in SCATTER_REFUSALS:
             return False
-    elif lifts(loop, owner, probes=probes):
+    elif probes.refusal(loop) is None:
         return False
     targets = scatter_targets(root, loop, joint_writes)
     # The check proves one store's index one-to-one; the waiver below is of every conflict on its target
@@ -434,7 +407,7 @@ def needs_contract(
     if updates_only(loop, targets) and (not version_updates or get_parent_map_and_loop_scopes(root, loop, None)):
         return False
     reads = own_slot_reads(loop, owner, targets, bindings)
-    return not stores_may_meet(loop, targets, apart) and lifts(loop, owner, frozenset(targets), probes, reads)
+    return not stores_may_meet(loop, targets, apart) and lifts_waiving(loop, probes, frozenset(targets), reads)
 
 
 def updates_only(loop: LoopRegion, targets: Iterable[str]) -> bool:
@@ -447,7 +420,7 @@ def updates_only(loop: LoopRegion, targets: Iterable[str]) -> bool:
 def scatter_targets(root: SDFG, loop: LoopRegion, joint_writes: list) -> set[str]:
     """The containers the scatter writes of ``loop`` store into: the check keeps their slots distinct."""
     targets = {w.target for joint_loop, w in joint_writes if joint_loop is loop}
-    for scattered, _window in _scatter_idx_targets_for_loop(loop, _owning_sdfg(root, loop)).values():
+    for scattered, _window in _scatter_idx_targets_for_loop(loop, loop.sdfg).values():
         targets |= scattered
     return targets
 
@@ -1026,7 +999,7 @@ def joint_guard_plan(root: SDFG, loop: LoopRegion, write: JointScatterWrite) -> 
 
     :returns: the plan, or ``None`` when the guard cannot be placed without changing its meaning.
     """
-    owner = _owning_sdfg(root, loop)
+    owner = loop.sdfg
     plan = JointGuardPlan(owner, loop.parent_graph, loop, ())
     if not owner_is_trivial_map_wrapper(owner):
         return plan
@@ -1661,17 +1634,6 @@ def _through_copy_tasklet(state: SDFGState, edge: MultiConnectorEdge[mm.Memlet])
     ):
         return inner
     return edge
-
-
-def _owning_sdfg(root: SDFG, loop: LoopRegion) -> SDFG:
-    """Walk the SDFG tree to find the SDFG that owns ``loop``. Used so
-    ``LoopToMap.apply`` reads / writes the correct arrays table on nested
-    SDFGs.
-    """
-    for sd in root.all_sdfgs_recursive():
-        if loop in list(sd.all_control_flow_regions()):
-            return sd
-    return root  # defensive fallback
 
 
 def pass_symbol_down_to(inner: SDFG, outer: SDFG, name: str) -> None:

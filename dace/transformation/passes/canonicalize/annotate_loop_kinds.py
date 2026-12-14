@@ -34,7 +34,7 @@ from dace.subsets import Range, Subset, as_range
 from dace.symbolic import as_basic, free_symbols
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation import transformation as xf
-from dace.transformation.interstate.loop_to_map import LoopRefusal, LoopToMap, Refusal, loop_varying_symbols
+from dace.transformation.interstate.loop_to_map import LoopLift, LoopRefusal, Refusal, loop_varying_symbols
 from dace.transformation.passes.analysis import array_facts, canon_stats, loop_analysis, smt_dependence
 from dace.transformation.passes.parallelization.facts import SolverFacts
 from dace.transformation.passes.parallelization.parallelize_loops import ProbeSession, loop_parallelizes
@@ -171,7 +171,7 @@ def refusal_reason(loop: LoopRegion, session: Any = None) -> LoopRefusal | str |
     if not loop.loop_variable:
         return NO_COUNTER
 
-    probe = LoopToMap()
+    probe = LoopLift()
     # A short loop is analyzed too: its trip count decides whether to fork, never its class.
     probe.keep_small_loops_sequential = False
     pinned = loop.pinned_sequential

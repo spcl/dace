@@ -48,7 +48,7 @@ from dace.sdfg.propagation import propagate_memlet
 from dace.sdfg.state import ConditionalBlock, ControlFlowBlock, ControlFlowRegion, LoopRegion, SDFGState
 from dace.symbolic import as_expr
 from dace.transformation import pass_pipeline as ppl
-from dace.transformation.interstate.loop_to_map import LoopToMap, Refusal, loop_varying_symbols
+from dace.transformation.interstate.loop_to_map import LoopLift, Refusal, loop_varying_symbols
 from dace.transformation.passes.analysis import loop_analysis
 from dace.transformation.passes.canonicalize.segment_confined_loops import SegmentLoop
 from dace.transformation.passes.loop_specialization import (
@@ -56,7 +56,7 @@ from dace.transformation.passes.loop_specialization import (
     invariant_host,
     specialize_loop_under_condition,
 )
-from dace.transformation.passes.parallelization.parallelize_loops import REFUSALS, loop_parallelizes, parallelize_loop
+from dace.transformation.passes.parallelization.parallelize_loops import REFUSALS, LoopProbes, parallelize_loop
 from dace.transformation.passes.symbol_propagation import consistent_bindings, resolve_bindings
 from dace.transformation.transformation import explicit_cf_compatible
 
@@ -169,6 +169,8 @@ class ParallelizeUnderConstraint(ppl.Pass):
         :returns: The number of loops specialized, or ``None`` if none.
         """
         refusals = pipeline_results.get(REFUSALS)
+        # Probes of one unchanged graph share their analysis and verdicts; every specialization forgets its SDFG
+        probes = LoopProbes()
 
         specialized = 0
         # (host block, pointer, range) -> the symbol holding that pointer check's result, shared by every loop
@@ -187,10 +189,11 @@ class ParallelizeUnderConstraint(ppl.Pass):
                     continue
                 refusal = None if refusals is None else refusals.get(loop)
                 if (
-                    self.version_carried_distance(loop, owner, refusal)
-                    or self.version_segment_writes(loop, sd, owner, refusal, checks)
-                    or self.version_invariant_branch(loop, refusal)
+                    self.version_carried_distance(loop, owner, refusal, probes)
+                    or self.version_segment_writes(loop, sd, owner, refusal, checks, probes)
+                    or self.version_invariant_branch(loop, refusal, probes)
                 ):
+                    probes.forget(loop.sdfg)
                     facts = ScopeFacts(sd)
                     specialized += 1
                     continue
@@ -198,18 +201,18 @@ class ParallelizeUnderConstraint(ppl.Pass):
                     continue
                 # Cheap, read-only structural filter FIRST: only the symbolic-
                 # stride injective-write shape is a candidate. Probing every loop
-                # with LoopToMap (below) is both wasteful and unsafe on shapes it
+                # with the loop probe (below) is both wasteful and unsafe on shapes it
                 # cannot handle (e.g. 2-D recurrences), so gate on structure first.
                 condition = self.symbolic_stride_condition(loop, sd, facts)
                 if condition is None:
                     continue
-                # Confirm the only blocker is the constrained condition: LoopToMap refuses it outright but accepts
+                # Confirm the only blocker is the constrained condition: the probe refuses it outright but accepts
                 # with conflicts waived on the strided targets alone; any other write or read must prove itself.
-                probe = LoopToMap()
-                if refusal is None and loop_parallelizes(loop, probe):
+                if refusal is None and probes.refusal(loop) is None:
                     continue
+                probe = LoopLift()
                 probe.contract_arrays = frozenset(self.strided_targets(loop, sd, facts))
-                if not loop_parallelizes(loop, probe):
+                if not probes.parallelizes(loop, probe):
                     continue
 
                 # Specialize: the true branch is the loop lifted to a plain
@@ -224,11 +227,12 @@ class ParallelizeUnderConstraint(ppl.Pass):
                 )
                 if conditional is not None and self.lift_reductions:
                     lift_zero_stride_reduction(conditional, condition, owner)
+                probes.forget(loop.sdfg)
                 facts = ScopeFacts(sd)
                 specialized += 1
         return specialized or None
 
-    def version_invariant_branch(self, loop: LoopRegion, refusal) -> bool:
+    def version_invariant_branch(self, loop: LoopRegion, refusal, probes: LoopProbes) -> bool:
         """Version ``loop`` on the condition of the one branch that stores the container it was refused on, when the
         loop does not change that condition: ``if (!cond) { the loop without the branch, parallel } else { loop }``
         (CloudSC's ``IF (LAERICESED .AND. JM == NCLDQI) ZVQX(NCLDQI) = ...`` in the column loop).
@@ -243,19 +247,16 @@ class ParallelizeUnderConstraint(ppl.Pass):
                 for block in loop.all_control_flow_blocks()
             ):
                 return False
-            probe = LoopToMap()
-            if loop_parallelizes(loop, probe):
-                return False
-            refusal = probe.last_refusal
+            refusal = probes.refusal(loop)
         if refusal is None or refusal.kind is not Refusal.NON_UNIQUE_WRITE or not refusal.container:
             return False
         found = invariant_branch_storing(loop, refusal.container)
         if found is None:
             return False
         position, condition = found
-        probe = LoopToMap()
+        probe = LoopLift()
         probe.contract_arrays = probe.contract_reads = frozenset({refusal.container})
-        if not loop_parallelizes(loop, probe):
+        if not probes.parallelizes(loop, probe):
             return False
 
         def parallelize(par_loop: LoopRegion, par_region: ControlFlowRegion, own: SDFG) -> None:
@@ -267,7 +268,7 @@ class ParallelizeUnderConstraint(ppl.Pass):
         specialize_loop_under_condition(loop, f"not ({condition})", parallelize, loop.sdfg)
         return True
 
-    def version_carried_distance(self, loop: LoopRegion, owner: SDFG, refusal) -> bool:
+    def version_carried_distance(self, loop: LoopRegion, owner: SDFG, refusal, probes: LoopProbes) -> bool:
         """Version ``loop`` on its :class:`CarriedDistance`, the test evaluated once before the outermost loop that
         leaves its operands unchanged. A fallback an earlier guard pinned is a candidate too: the guard it failed
         (``k <= 0`` for a snapshot) says nothing about this one (``k >= N``).
@@ -287,14 +288,14 @@ class ParallelizeUnderConstraint(ppl.Pass):
         if distance is None or (loop.pinned_sequential and guarded_by(loop, distance.condition)):
             return False
         pinned = loop.pinned_sequential
-        if refusal is None and not pinned and loop_parallelizes(loop, LoopToMap()):
+        if refusal is None and not pinned and probes.refusal(loop) is None:
             return False
         # The write is one-to-one and the check rules out the read meeting another iteration's write
-        probe = LoopToMap()
+        probe = LoopLift()
         probe.contract_arrays = probe.contract_reads = frozenset({distance.array})
         loop.pinned_sequential = False
         try:
-            accepted = loop_parallelizes(loop, probe)
+            accepted = probes.parallelizes(loop, probe)
         finally:
             loop.pinned_sequential = pinned
         if not accepted:
@@ -318,7 +319,13 @@ class ParallelizeUnderConstraint(ppl.Pass):
         return True
 
     def version_segment_writes(
-        self, loop: LoopRegion, sdfg: SDFG, owner: SDFG, refusal, checks: dict[tuple[int, str, str], str]
+        self,
+        loop: LoopRegion,
+        sdfg: SDFG,
+        owner: SDFG,
+        refusal,
+        checks: dict[tuple[int, str, str], str],
+        probes: LoopProbes,
     ) -> bool:
         """Version a loop whose iteration ``n`` writes only ``P[n] .. P[n + 1]`` of its targets (a CSR row's segment)
         on ``P`` being non-decreasing, which makes the segments disjoint. The check is one pass over ``P``, placed
@@ -335,11 +342,11 @@ class ParallelizeUnderConstraint(ppl.Pass):
             return False
         pointer, targets = segments
         first, last = loop_analysis.get_init_assignment(loop), loop_analysis.get_loop_end(loop)
-        if refusal is None and loop_parallelizes(loop, LoopToMap()):
+        if refusal is None and probes.refusal(loop) is None:
             return False
-        probe = LoopToMap()
+        probe = LoopLift()
         probe.contract_arrays = frozenset(targets)
-        if not loop_parallelizes(loop, probe):
+        if not probes.parallelizes(loop, probe):
             return False
         low, high = symbolic.symstr(first), symbolic.symstr(last + 1)
         host = pointer_check_host(loop, pointer, OrderedSet(symbolic.free_symbol_names([first, last])))
