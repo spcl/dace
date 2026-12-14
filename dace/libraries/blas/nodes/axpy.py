@@ -1,5 +1,6 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
 import copy
+import warnings
 
 import dace.library
 import dace.properties
@@ -90,13 +91,11 @@ class ExpandAxpyVectorized(ExpandTransformation):
         return axpy_sdfg
 
 
-def axpy_type_letter(node, dtype):
-    try:
-        return blas_helpers.cublas_type_metadata(dtype)[0]
-    except TypeError as ex:
-        raise NotImplementedError(
-            f"Axpy {node.label}: {ex}. Select the 'pure' implementation for this element type."
-        ) from ex
+def is_single_element(node, parent_sdfg, parent_state) -> bool:
+    """Whether the vectors provably hold one element: the codegen types a one-element subset as a SCALAR, which a
+    ``cblas_?axpy`` / ``cublas?axpy`` call expecting a buffer cannot take."""
+    shape = blas_helpers.operand(node, parent_state, parent_sdfg, "_x").shape
+    return symbolic.equal(shape[0], 1) is True
 
 
 def _axpy_strides(node, parent_sdfg, parent_state):
@@ -128,9 +127,14 @@ class ExpandAxpyOpenBLAS(ExpandTransformation):
     @staticmethod
     def expansion(node, parent_state, parent_sdfg, **kwargs):
         node.validate(parent_sdfg, parent_state)
+        if is_single_element(node, parent_sdfg, parent_state):
+            return ExpandAxpyVectorized.expansion(node, parent_state, parent_sdfg, **kwargs)
         x_outer = parent_sdfg.arrays[next(parent_state.in_edges_by_connector(node, "_x")).data.data]
         dtype = x_outer.dtype.base_type
-        func = axpy_type_letter(node, dtype)
+        if not blas_helpers.blas_supports_type(dtype):
+            warnings.warn(f"Axpy {node.label}: OpenBLAS has no ?axpy for {dtype}, using the pure expansion")
+            return ExpandAxpyVectorized.expansion(node, parent_state, parent_sdfg, **kwargs)
+        func = blas_helpers.cublas_type_metadata(dtype)[0]
         sx, sy = _axpy_strides(node, parent_sdfg, parent_state)
         prefix = func.lower()
         n = node.n
@@ -169,12 +173,17 @@ class ExpandAxpyCuBLAS(ExpandTransformation):
     @staticmethod
     def expansion(node, parent_state, parent_sdfg, **kwargs):
         node.validate(parent_sdfg, parent_state)
+        if is_single_element(node, parent_sdfg, parent_state):
+            return ExpandAxpyVectorized.expansion(node, parent_state, parent_sdfg, **kwargs)
         x_outer = parent_sdfg.arrays[next(parent_state.in_edges_by_connector(node, "_x")).data.data]
         dtype = x_outer.dtype.base_type
         # A wired scale may live on either side of the bus; the pure expansion reads it where it is
         if "_alpha" in node.in_connectors:
             return ExpandAxpyVectorized.expansion(node, parent_state, parent_sdfg, **kwargs)
-        func = axpy_type_letter(node, dtype)
+        if not blas_helpers.blas_supports_type(dtype):
+            warnings.warn(f"Axpy {node.label}: cuBLAS has no ?axpy for {dtype}, using the pure expansion")
+            return ExpandAxpyVectorized.expansion(node, parent_state, parent_sdfg, **kwargs)
+        func = blas_helpers.cublas_type_metadata(dtype)[0]
         sx, sy = _axpy_strides(node, parent_sdfg, parent_state)
         n, a = node.n, node.a
         code = environments.cublas.cuBLAS.handle_setup_code(node)

@@ -22,6 +22,18 @@ from dace.ordered import OrderedSet
 from dace.transformation.transformation import ExpandTransformation
 
 
+def cblas_has_dot(dtype) -> bool:
+    """Whether ``cblas_?dot`` exists for ``dtype``: complex data returns through ``?dotu`` / ``?dotc`` and there is no
+    half precision."""
+    return dtype in (dtypes.float32, dtypes.float64)
+
+
+def cublas_has_dot(dtype, accumulator_type) -> bool:
+    """Whether the cuBLAS dot call this expansion emits exists: ``?dot`` for the real types, ``DotEx`` for half
+    precision, which needs an accumulator type."""
+    return cblas_has_dot(dtype) or (dtype == dtypes.float16 and accumulator_type is not None)
+
+
 def pure_dot_sdfg(node, parent_state, parent_sdfg, n=None):
     """The operands of a pure DOT expansion: its SDFG with ``_x``, ``_y`` and ``_result``, the length, the
     multiply tasklet code, the result type and the multiply's connectors. The expansion may be inlined into the parent,
@@ -202,24 +214,17 @@ class ExpandDotOpenBLAS(ExpandTransformation):
         # This expansion emits ?dotu only
         if node.conjugate and desc_x.dtype.is_complex():
             return ExpandDotPure.expansion(node, parent_state, parent_sdfg, n, **kwargs)
-        if desc_x.dtype.is_complex() or dtype == dace.dtypes.float16:
-            raise NotImplementedError(
-                f"Dot {node.label}: cblas has no ?dot for {dtype}, select the 'pure' implementation for this node"
-            )
-
-        try:
-            func, _, _ = blas_helpers.cublas_type_metadata(dtype)
-        except TypeError as ex:
-            warnings.warn(f"{ex}. Falling back to pure expansion")
+        if not cblas_has_dot(dtype):
+            warnings.warn(f"Dot {node.label}: cblas has no ?dot for {dtype}, using the pure expansion")
             return ExpandDotPure.expansion(node, parent_state, parent_sdfg, n, **kwargs)
-
-        func = func.lower() + "dot"
+        func = blas_helpers.cublas_type_metadata(dtype)[0].lower() + "dot"
 
         if node.accumulator_type is not None:
-            raise NotImplementedError(
+            warnings.warn(
                 f"Dot {node.label}: cblas has no mixed-precision dot (accumulator_type={node.accumulator_type}), "
-                "select the 'pure' implementation for this node"
+                "using the pure expansion"
             )
+            return ExpandDotPure.expansion(node, parent_state, parent_sdfg, n, **kwargs)
 
         n = n or node.n or sz
         if veclen != 1:
@@ -256,16 +261,10 @@ class ExpandDotCuBLAS(ExpandTransformation):
         # This expansion emits ?dotu only
         if node.conjugate and desc_x.dtype.is_complex():
             return ExpandDotPure.expansion(node, parent_state, parent_sdfg, n, **kwargs)
-        if desc_x.dtype.is_complex() or (dtype == dace.dtypes.float16 and node.accumulator_type is None):
-            raise NotImplementedError(
-                f"Dot {node.label}: cuBLAS has no ?dot for {dtype}, select the 'pure' implementation for this node"
-            )
-
-        try:
-            func, _, _ = blas_helpers.cublas_type_metadata(dtype)
-        except TypeError as ex:
-            warnings.warn(f"{ex}. Falling back to pure expansion")
+        if not cublas_has_dot(dtype, node.accumulator_type):
+            warnings.warn(f"Dot {node.label}: cuBLAS has no ?dot for {dtype}, using the pure expansion")
             return ExpandDotPure.expansion(node, parent_state, parent_sdfg, n, **kwargs)
+        func = blas_helpers.cublas_type_metadata(dtype)[0]
         func = func + "dot"
 
         n = n or node.n or sz

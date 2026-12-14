@@ -24,7 +24,7 @@ def test_conjugate_dot_conjugates_the_first_operand():
 
 
 def make_plain_complex_dot(implementation: str) -> dace.SDFG:
-    sdfg = dace.SDFG("plain_complex_dot")
+    sdfg = dace.SDFG("plain_complex_dot_" + implementation.lower())
     state = sdfg.add_state()
     sdfg.add_array("x", [4], dace.complex128)
     sdfg.add_array("y", [4], dace.complex128)
@@ -37,8 +37,13 @@ def make_plain_complex_dot(implementation: str) -> dace.SDFG:
     return sdfg
 
 
+@pytest.mark.lapack
 def test_a_plain_complex_dot_does_not_conjugate():
-    sdfg = make_plain_complex_dot("pure")
+    """CBLAS has no ``cblas_zdot``, only ``?dotu`` and ``?dotc``: the expansion warns and takes the pure one."""
+    sdfg = make_plain_complex_dot("OpenBLAS")
+    with pytest.warns(UserWarning, match="cblas has no \\?dot for dace::complex128"):
+        sdfg.expand_library_nodes()
+
     x = np.array([1 + 2j, 3 - 1j, 0.5j, 2.0])
     y = np.array([2 - 1j, 1j, 1 + 1j, -3.0])
     out = np.zeros(1, dtype=np.complex128)
@@ -47,13 +52,6 @@ def test_a_plain_complex_dot_does_not_conjugate():
     assert np.isclose(out[0], np.sum(x * y))
 
 
-def test_a_plain_complex_dot_through_cblas_raises():
-    """CBLAS has no ``cblas_zdot``, only ``?dotu`` and ``?dotc``, so the expansion refuses instead of emitting it."""
-    with pytest.raises(NotImplementedError, match="cblas has no"):
-        make_plain_complex_dot("OpenBLAS").expand_library_nodes()
-
-
 if __name__ == "__main__":
     test_conjugate_dot_conjugates_the_first_operand()
     test_a_plain_complex_dot_does_not_conjugate()
-    test_a_plain_complex_dot_through_cblas_raises()
