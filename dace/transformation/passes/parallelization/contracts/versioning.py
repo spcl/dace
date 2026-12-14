@@ -27,11 +27,17 @@ from dace.transformation import pass_pipeline as ppl
 from dace.transformation.dataflow.wcr_conversion import read_only_outward
 from dace.transformation.interstate import loop_to_map
 from dace.transformation.interstate.condition_fusion import ConditionFusion
-from dace.transformation.interstate.loop_to_map import LoopLift, LoopToMap, Refusal
+from dace.transformation.interstate.loop_to_map import LoopLift, Refusal
 from dace.transformation.passes.analysis import array_facts, loop_analysis
 from dace.transformation.passes.loop_specialization import specialize_loop_under_condition
 from dace.transformation.passes.loop_to_reduce import only_read_modify_written
 from dace.transformation.passes.parallelization.contracts.under_constraint import attached
+from dace.transformation.passes.parallelization.parallelize_loops import (
+    LoopProbes,
+    loop_parallelizes,
+    parallelize_loop,
+    rescuing_wcr,
+)
 from dace.transformation.transformation import explicit_cf_compatible
 
 #: A fact about a container the dependence check may assume, with its container.
@@ -58,9 +64,9 @@ class Contract:
     #: The premise kind the row versions under.
     fact: FactKind
     #: Extra facts the dependence check may assume.
-    hypothesis: Callable[[LoopRegion, SDFG], list[Fact] | None]
+    hypothesis: Callable[[LoopRegion, SDFG, LoopProbes], list[Fact] | None]
     #: The run-time test for the assumed facts, or ``None`` when declared only.
-    check: Callable[[LoopRegion, SDFG], str | None] | None
+    check: Callable[[LoopRegion, SDFG, LoopProbes], str | None] | None
     #: The fast arm: lift the true-branch clone with its owner.
     rewrite: Callable[[LoopRegion, SDFG], bool]
 
@@ -148,23 +154,17 @@ def assume_in_arm(region: ControlFlowRegion, table: str, fact: symbolic.Premise)
             inner.add_data_assumption(edges[0].dst_conn, declared)
 
 
-def segment_case(loop: LoopRegion, sdfg: SDFG) -> tuple[str, str, symbolic.Premise] | None:
+def segment_case(loop: LoopRegion, sdfg: SDFG, probes: LoopProbes) -> tuple[str, str, symbolic.Premise] | None:
     """``(refused container, index table, proven fact)`` when the loop stores one segment per iteration and the solver
     proves the segments disjoint under a ``DISJOINT_SEGMENTS`` hypothesis on the index table; ``None`` otherwise."""
-    # avoid an import cycle
-    from dace.transformation.passes.parallelization.parallelize_loops import loop_parallelizes
-
-    probe = LoopLift()
-    if loop_parallelizes(loop, probe):
-        return None
-    refusal = probe.last_refusal
+    refusal = probes.refusal(loop)
     if refusal is None or refusal.container is None or refusal.kind not in WRITE_REFUSALS:
         return None
     name = refusal.container
     contract = frozenset({name})
     lift = LoopLift()
     lift.contract_arrays = lift.contract_reads = contract
-    if not loop_parallelizes(loop, lift):
+    if not probes.parallelizes(loop, lift):
         return None
     hypotheses = array_facts.segment_hypotheses(sdfg, loop, name)
     tabled = next(
@@ -180,23 +180,17 @@ def segment_case(loop: LoopRegion, sdfg: SDFG) -> tuple[str, str, symbolic.Premi
     return name, tabled[0], tabled[1]
 
 
-def footprint_case(loop: LoopRegion, sdfg: SDFG) -> tuple[str, str] | None:
+def footprint_case(loop: LoopRegion, probes: LoopProbes) -> tuple[str, str] | None:
     """``(refused container, O(1) separation condition)`` when a nest reads one part of a container and writes another
     (mg's prolongation of a packed multigrid hierarchy) and the swept read and write hulls are apart; ``None``
     otherwise."""
-    # avoid an import cycle
-    from dace.transformation.passes.parallelization.parallelize_loops import loop_parallelizes
-
-    probe = LoopLift()
-    if loop_parallelizes(loop, probe):
-        return None
-    refusal = probe.last_refusal
+    refusal = probes.refusal(loop)
     if refusal is None or refusal.container is None or refusal.kind is not Refusal.CARRIED_DEPENDENCE:
         return None
     name = refusal.container
     lift = LoopLift()
     lift.contract_reads = frozenset({name})
-    if not loop_parallelizes(loop, lift):
+    if not probes.parallelizes(loop, lift):
         return None
     condition = separation(loop, name)
     if condition is None:
@@ -218,12 +212,12 @@ def checked_segment(loop: LoopRegion, table: str, fact: symbolic.Premise) -> boo
 
 
 @explicit_cf_compatible
-def disjoint_hypothesis(loop: LoopRegion, sdfg: SDFG) -> list[Fact] | None:
+def disjoint_hypothesis(loop: LoopRegion, sdfg: SDFG, probes: LoopProbes) -> list[Fact] | None:
     """The ``DISJOINT_SEGMENTS`` facts the dependence check may assume for ``loop``: the proven segment hypothesis,
     ``[]`` when the O(1) footprints check justifies the rewrite alone, ``None`` when neither mode applies."""
-    if footprint_case(loop, sdfg) is not None:
+    if footprint_case(loop, probes) is not None:
         return []
-    proven = segment_case(loop, sdfg)
+    proven = segment_case(loop, sdfg, probes)
     if proven is None:
         return None
     name, table, fact = proven
@@ -232,15 +226,15 @@ def disjoint_hypothesis(loop: LoopRegion, sdfg: SDFG) -> list[Fact] | None:
 
 
 @explicit_cf_compatible
-def disjoint_check(loop: LoopRegion, sdfg: SDFG) -> str | None:
+def disjoint_check(loop: LoopRegion, sdfg: SDFG, probes: LoopProbes) -> str | None:
     """The run-time condition under which ``loop`` is conflict-free: the O(1) separation of its read and written parts
     first, else one shared parallel pass counting the overlapping segments of its index table; ``None`` when neither
     can be built."""
-    cased = footprint_case(loop, sdfg)
+    cased = footprint_case(loop, probes)
     if cased is not None:
         unused, condition = cased
         return condition
-    proven = segment_case(loop, sdfg)
+    proven = segment_case(loop, sdfg, probes)
     if proven is None:
         return None
     name, table, fact = proven
@@ -253,9 +247,6 @@ def disjoint_check(loop: LoopRegion, sdfg: SDFG) -> str | None:
 def disjoint_rewrite(par_loop: LoopRegion, owner: SDFG) -> bool:
     """Lift the true-branch clone with its segment-owned container's conflicts waived (owner-computes, no WCR), or the
     whole footprints nest with its reads waived; :returns: whether the clone lifted."""
-    # avoid an import cycle
-    from dace.transformation.passes.parallelization.parallelize_loops import loop_parallelizes, parallelize_loop
-
     del owner
     sdfg = par_loop.sdfg
     # The emitted segment check dominates the clone: pin the lift to the fact it established, which the fallback
@@ -353,13 +344,12 @@ def interchange(outer: LoopRegion, inner: LoopRegion) -> None:
     )
 
 
-def scattered(outer: LoopRegion) -> str | None:
+def scattered(outer: LoopRegion, probes: LoopProbes) -> str | None:
     """Return the one WCR container whose commuting reduction makes interchange legal."""
-    # avoid an import cycle (parallelize_loops reaches versioning through the pipeline)
-    from dace.transformation.passes.parallelization.parallelize_loops import rescuing_wcr
-
     names = rescuing_wcr(
-        outer, lambda r: r.kind is Refusal.NON_UNIQUE_WRITE and only_read_modify_written(outer, r.container)
+        outer,
+        lambda r: r.kind is Refusal.NON_UNIQUE_WRITE and only_read_modify_written(outer, r.container),
+        probes,
     )
     return next(iter(names)) if names is not None and len(names) == 1 else None
 
@@ -443,15 +433,12 @@ def pin_corner_loop(outer: LoopRegion, idx: str) -> None:
     outer.pinned_by = PINNED_BY.format(idx=idx)
 
 
-def column_declared(loop: LoopRegion) -> bool:
+def column_declared(loop: LoopRegion, probes: LoopProbes) -> bool:
     """Map and pin a declared conflict-free corner nest; return whether it mapped."""
     inner = corner_nest(loop)
-    if inner is None or scattered(loop) is None:
+    if inner is None or scattered(loop, probes) is None:
         return False
     interchange(loop, inner)
-    # avoid an import cycle (parallelize_loops reaches versioning through the pipeline)
-    from dace.transformation.passes.parallelization.parallelize_loops import parallelize_loop
-
     if not parallelize_loop(loop.sdfg, inner):
         interchange(loop, inner)
         return False
@@ -459,37 +446,34 @@ def column_declared(loop: LoopRegion) -> bool:
     return True
 
 
-def column_guarded(loop: LoopRegion, inner: LoopRegion, name: str) -> str | None:
+def column_guarded(loop: LoopRegion, inner: LoopRegion, name: str, probes: LoopProbes) -> str | None:
     """Return the first table whose injective columns prove ``inner`` conflict-free."""
-    # avoid an import cycle (parallelize_loops reaches versioning through the pipeline)
-    from dace.transformation.passes.parallelization.parallelize_loops import loop_parallelizes
-
     for idx in column_tables(loop.sdfg, loop):
         checked = symbolic.Premise(
             FactKind.COLUMN_INJECTIVE, source=symbolic.PremiseSource.INFERRED, origin="runtime check"
         )
         if array_facts.conflict_free_under_facts(loop.sdfg, inner, name, assumed=[(idx, checked)]) is None:
             continue
-        probe = LoopToMap()
+        probe = LoopLift()
         probe.contract_arrays = frozenset({name})
-        if not loop_parallelizes(inner, probe):
+        if not probes.parallelizes(inner, probe):
             continue
         return idx
     return None
 
 
-def column_hypothesis(loop: LoopRegion, sdfg: SDFG) -> list[Fact] | None:
+def column_hypothesis(loop: LoopRegion, sdfg: SDFG, probes: LoopProbes) -> list[Fact] | None:
     """Return the column-injective premise for a corner scatter, if one is provable."""
     inner = corner_nest(loop)
-    if inner is None or scattered(loop) is None:
+    if inner is None or scattered(loop, probes) is None:
         return None
     # The element loop maps only inside the corner loop: probe it interchanged, then swap back.
     interchange(loop, inner)
     try:
-        name = scattered(loop)
+        name = scattered(loop, probes)
         if name is None:
             return None
-        idx = column_guarded(loop, inner, name)
+        idx = column_guarded(loop, inner, name, probes)
         if idx is None:
             return None
         checked = symbolic.Premise(
@@ -500,9 +484,9 @@ def column_hypothesis(loop: LoopRegion, sdfg: SDFG) -> list[Fact] | None:
         interchange(loop, inner)
 
 
-def column_check(loop: LoopRegion, sdfg: SDFG) -> str | None:
+def column_check(loop: LoopRegion, sdfg: SDFG, probes: LoopProbes) -> str | None:
     """Build the column-increase check for the table selected by :func:`column_hypothesis`."""
-    assumed = column_hypothesis(loop, sdfg)
+    assumed = column_hypothesis(loop, sdfg, probes)
     if not assumed:
         return None
     idx = assumed[0][0]
@@ -512,17 +496,15 @@ def column_check(loop: LoopRegion, sdfg: SDFG) -> str | None:
 
 def column_rewrite(par_loop: LoopRegion, owner: SDFG) -> bool:
     """Interchange, parallelize and pin the true-branch corner clone; return whether it lifted."""
-    # avoid an import cycle (parallelize_loops reaches versioning through the pipeline)
-    from dace.transformation.passes.parallelization.parallelize_loops import parallelize_loop
-
     inner = corner_nest(par_loop)
     if inner is None:
         return False
-    name = scattered(par_loop)
+    probes = LoopProbes()
+    name = scattered(par_loop, probes)
     if name is None:
         return False
     interchange(par_loop, inner)
-    idx = column_guarded(par_loop, inner, name)
+    idx = column_guarded(par_loop, inner, name, probes)
     if idx is None:
         interchange(par_loop, inner)
         return False
@@ -698,6 +680,8 @@ class VersionUnderPremises(ppl.Pass):
         """:returns: how many loops were versioned, or ``None`` if none were."""
         del pipeline_results
         versioned = 0
+        # Probes of one unchanged graph share their analysis and verdicts; every change forgets its SDFG
+        probes = LoopProbes()
         # Declared corner nests interchange without a check, even when guards are off.
         if self.columns:
             for sd in sdfg.all_sdfgs_recursive():
@@ -707,7 +691,8 @@ class VersionUnderPremises(ppl.Pass):
                     loop = region
                     if not attached(loop, sd):
                         continue
-                    if column_declared(loop):
+                    if column_declared(loop, probes):
+                        probes.forget(sd)
                         versioned += 1
         if not self.guards:
             return versioned or None
@@ -728,7 +713,7 @@ class VersionUnderPremises(ppl.Pass):
                         continue
                     if contract is DISJOINT_SEGMENTS_ROW and not self.disjoint:
                         continue
-                    assumed = contract.hypothesis(loop, loop.sdfg)
+                    assumed = contract.hypothesis(loop, loop.sdfg, probes)
                     if assumed is None:
                         continue
                     if assumed:
@@ -754,14 +739,14 @@ class VersionUnderPremises(ppl.Pass):
                         if condition is None:
                             if contract.check is None:
                                 continue
-                            condition = contract.check(loop, loop.sdfg)
+                            condition = contract.check(loop, loop.sdfg, probes)
                             if condition is None:
                                 continue
                             checks.setdefault(key, []).append((host, condition))
                     else:
                         if contract.check is None:
                             continue
-                        condition = contract.check(loop, loop.sdfg)
+                        condition = contract.check(loop, loop.sdfg, probes)
                         if condition is None:
                             continue
                     conditional = specialize_loop_under_condition(
@@ -770,6 +755,7 @@ class VersionUnderPremises(ppl.Pass):
                     # Nests sharing one check stay adjacent, and fusable, on both arms.
                     if conditional is not None:
                         fold_into_previous(conditional)
+                    probes.forget(loop.sdfg)
                     versioned += 1
                     break
         return versioned or None
