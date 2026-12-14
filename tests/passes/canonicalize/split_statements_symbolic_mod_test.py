@@ -8,6 +8,7 @@ Only an affine point index (``buf[j]``) names a different element per iteration.
 
 import numpy as np
 import pytest
+import sympy
 
 import dace
 from dace.sdfg.nodes import AccessNode
@@ -176,6 +177,36 @@ def affine_recurrence(img: dace.float64[16, 16], y1: dace.float64[16, 16]):
             def shift():
                 in_y << y1[i, j]
                 out_b >> buf[j]
+                out_b = in_y
+
+
+K = dace.symbol("K")
+
+
+@dace.program
+def zero_slope_recurrence(img: dace.float64[16, 16], y1: dace.float64[16, 16], stride: dace.float64[K]):
+    buf = dace.define_local([16], dace.float64)
+    for i in range(16):
+        for k in range(16):
+
+            @dace.tasklet
+            def rset():
+                o >> buf[k]
+                o = 0
+
+        for j in range(16):
+
+            @dace.tasklet
+            def comp():
+                in_img << img[i, j]
+                in_b << buf[(K - 1) * j]
+                out_y >> y1[i, j]
+                out_y = in_img + in_b
+
+            @dace.tasklet
+            def shift():
+                in_y << y1[i, j]
+                out_b >> buf[(K - 1) * j]
                 out_b = in_y
 
 
@@ -349,22 +380,42 @@ def test_affine_recurrence_still_parallelizes():
     _run_exact(sdfg, {"img": img, "y1": got}, {"y1": _ref_mod(img, 16)})
 
 
-@pytest.mark.parametrize(
-    "text,distinct",
-    [
-        ("j", True),
-        ("2 * j", True),
-        ("j % 4", False),
-        ("Mod(j, 4)", False),
-        ("py_mod(j, 4)", False),
-        ("Mod(j, m)", False),
-        ("(j + 1) % 4", False),
-        ("0:4", False),
-    ],
-)
+AFFINE_POINT_CASES = [
+    ("j", True),
+    ("2 * j", True),
+    ("j % 4", False),
+    ("Mod(j, 4)", False),
+    ("py_mod(j, 4)", False),
+    ("Mod(j, m)", False),
+    ("(j + 1) % 4", False),
+    ("0:4", False),
+    ("m * j", False),
+    ("(m - 1) * j", False),
+]
+
+
+@pytest.mark.parametrize("text,distinct", AFFINE_POINT_CASES)
 def test_iteration_distinct_only_for_affine_points(text, distinct):
-    """Only an injective affine point index names a different element per iteration."""
+    """Only an injective affine point index names a different element per iteration; a symbolic slope may be zero."""
     assert iteration_distinct([Range.from_string(text)], "j") is distinct
+
+
+def test_iteration_distinct_accepts_a_provably_positive_slope():
+    """A slope whose symbol is declared positive is nonzero, so the stores stay distinct."""
+    m = sympy.Symbol("m", positive=True)
+    j = dace.symbol("j")
+    assert iteration_distinct([Range([(m * j, m * j, 1)])], "j")
+
+
+# Reproducer (never remove): DistributeLoops took a symbolic slope ``(K - 1) * j`` as iteration-distinct; at K = 1
+# every store aliases buf[0] and 239/256 cells came out wrong (v1.2.0 RC handoff P0-1)
+def test_zero_slope_at_run_time_keeps_exact_values():
+    img = np.arange(256, dtype=np.float64).reshape(16, 16) / 256.0
+    sdfg = zero_slope_recurrence.to_sdfg(simplify=True)
+    sdfg.simplify()
+    canonicalize(sdfg, validate_all=False)
+    got = np.zeros_like(img)
+    _run_exact(sdfg, {"img": img, "y1": got, "stride": np.zeros(1), "K": 1}, {"y1": _ref_mod(img, 1)})
 
 
 @pytest.mark.parametrize("program", [offset_recurrence, view_recurrence, unreset_recurrence])
@@ -384,16 +435,9 @@ if __name__ == "__main__":
     test_other_moduli_keep_exact_values(offset_recurrence, 4, 1)
     test_tail_use_after_mod_recurrence_is_exact()
     test_affine_recurrence_still_parallelizes()
-    for text, distinct in [
-        ("j", True),
-        ("2 * j", True),
-        ("j % 4", False),
-        ("Mod(j, 4)", False),
-        ("py_mod(j, 4)", False),
-        ("Mod(j, m)", False),
-        ("(j + 1) % 4", False),
-        ("0:4", False),
-    ]:
+    for text, distinct in AFFINE_POINT_CASES:
         test_iteration_distinct_only_for_affine_points(text, distinct)
+    test_iteration_distinct_accepts_a_provably_positive_slope()
+    test_zero_slope_at_run_time_keeps_exact_values()
     for program in (offset_recurrence, view_recurrence, unreset_recurrence):
         test_aliasing_variants_refuse_without_mutating(program)

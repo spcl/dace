@@ -947,8 +947,9 @@ def rmw_analyzable(body: Body) -> bool:
 def affine_point_in(subset: subsets.Subset, loop_var: str) -> bool:
     # Whether every loop-variable-indexed dimension of ``subset`` is an affine point in it.
     # A repeated element across iterations (``buf[j % 4]``) aliases, so only an affine
-    # point with nonzero slope names a different element per iteration; anything else
-    # (a range, a non-affine subscript) is undecidable here.
+    # point with a provably nonzero slope names a different element per iteration; a
+    # symbolic slope that may be zero at run time (``(K - 1) * j`` at ``K = 1``) aliases
+    # every iteration, and a non-affine subscript is undecidable here.
     try:
         ranges = list(subset.ndrange())
     except Exception:
@@ -970,7 +971,7 @@ def affine_point_in(subset: subsets.Subset, loop_var: str) -> bool:
             if parts is None:
                 return False
             slope, _ = parts
-            if symbolic.simplify(slope) == 0:
+            if symbolic.simplify(slope).is_nonzero is not True:
                 return False
     return True
 
