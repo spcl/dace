@@ -953,8 +953,8 @@ class DecideCpuParallelAxes(ppl.Pass):
             (condition, copy.deepcopy(body), "stripes"),
             (None, copy.deepcopy(body), "per_thread_copies"),
         )
-        # The versions are exclusive, but a pass reading per-state transients (BoundMaskedMaps) would see one
-        # name in two states: the copied version gets its own transients
+        # The versions are exclusive, but a pass reading per-state transients would see one
+        # name in two states, so the copied version gets its own transients
         local = [name for name, desc in inner.arrays.items() if desc.transient]
         renamed = {
             name: inner.add_datadesc(f"{name}_copies", copy.deepcopy(inner.arrays[name]), find_new_name=True)
