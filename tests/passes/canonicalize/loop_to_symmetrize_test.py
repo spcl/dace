@@ -284,6 +284,19 @@ def test_the_tiled_cuda_kernel_mirrors_every_size(source_upper, m):
     assert np.allclose(got, got.T)
 
 
+def test_the_cuda_kernel_refuses_a_window_that_is_not_the_whole_strict_triangle():
+    sdfg = dace.SDFG("sym_cuda_band")
+    sdfg.add_array("X", [M, M], dace.float64)
+    st = sdfg.add_state()
+    node = Symmetrize("sym", row_lo="0", row_hi="M", col_offset=2, col_hi="M", source_upper=True)
+    node.implementation = "CUDA"
+    st.add_node(node)
+    st.add_edge(st.add_read("X"), None, node, "_in", dace.Memlet("X[0:M, 0:M]"))
+    st.add_edge(node, "_out", st.add_write("X"), None, dace.Memlet("X[0:M, 0:M]"))
+    with pytest.raises(NotImplementedError, match="strict triangle of a whole square array"):
+        sdfg.expand_library_nodes()
+
+
 # Reproducer: CPF: render and canonicalization fixes for v1.0.1 (6db8721f3d)
 def test_the_bounding_box_skips_rows_with_no_column():
     """Rows ``M - 2`` and ``M - 1`` of ``for j in range(i + 2, M)`` are empty; clamped into the box, row ``M - 2``
@@ -323,4 +336,5 @@ if __name__ == "__main__":
     for upper in (True, False):
         for size in (9, 32, 33, 64, 100):
             test_the_tiled_cuda_kernel_mirrors_every_size(upper, size)
+    test_the_cuda_kernel_refuses_a_window_that_is_not_the_whole_strict_triangle()
     test_the_bounding_box_skips_rows_with_no_column()

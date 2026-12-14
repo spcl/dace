@@ -145,8 +145,8 @@ class ExpandSymmetrizeCUDA(ExpandTransformation):
     32x32 tile through shared memory so both sides run along rows, and pads the tile to ``[32][33]``
     so the transposed read of it is bank-conflict free.
 
-    Falls back to :class:`ExpandSymmetrizeBoundingBox` when the node's window is not the strict
-    triangle of the whole array, which is the only shape the kernel indexes.
+    Raises when the node's window is not the strict triangle of the whole array, which is the only
+    shape the kernel indexes: such a node selects ``bounding_box`` or ``pure``.
     """
 
     environments = [TiledTranspose]
@@ -156,7 +156,7 @@ class ExpandSymmetrizeCUDA(ExpandTransformation):
         """Is the node's window the strict triangle of the whole square array?
 
         The kernel takes one extent and derives both triangles from it, so anything else -- a
-        sub-block, a non-square target -- has to go the general way instead of being indexed wrong.
+        sub-block, a non-square target -- is refused instead of being indexed wrong.
         """
         rows, cols = desc.shape
         # Reparsing loses the assumptions and dtype the shape carries, so the window bound and the
@@ -180,11 +180,11 @@ class ExpandSymmetrizeCUDA(ExpandTransformation):
 
         array_name, desc = node.validate(parent_sdfg, parent_state)
         if not ExpandSymmetrizeCUDA.canonical_window(node, desc):
-            # ``ExpandTransformation.apply`` attaches THIS class's ``environments`` to whatever is
-            # returned; the SDFG fallback calls no kernel, so it must not carry the CUDA header.
-            ExpandSymmetrizeCUDA.environments = []
-            return ExpandSymmetrizeBoundingBox.expansion(node, parent_state, parent_sdfg)
-        ExpandSymmetrizeCUDA.environments = [TiledTranspose]
+            raise NotImplementedError(
+                f"Symmetrize {node.label}: the CUDA kernel only takes the strict triangle of a whole square array, "
+                f"got rows [{node.row_lo}, {node.row_hi}), columns up to {node.col_hi}, offset {node.col_offset} "
+                f"of shape {desc.shape}, select the 'bounding_box' or 'pure' implementation for this node"
+            )
 
         idstr = global_code_id(parent_sdfg, parent_state, node)
         ctype = desc.dtype.base_type.ctype
