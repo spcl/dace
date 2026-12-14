@@ -14,7 +14,7 @@ def aliased_container(state: SDFGState, node: nodes.NestedSDFG, conn: str) -> tu
     not one.
 
     Under the nested SDFG contract a connector whose descriptor is the outer container's own addresses that container
-    in its own coordinates, whatever subset its edge covers (``InlineSDFG.inlinable_shared_connectors``); codegen
+    in its own coordinates, whatever subset its edge covers (``InlineSDFG._shared_connectors``); codegen
     passes it the container's base pointer. Two such connectors of one container are the same memory.
     """
     in_edges = list(state.in_edges_by_connector(node, conn))

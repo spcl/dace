@@ -60,14 +60,14 @@ class DaceNodeBackwardImplementations:
         # Keyed by exact node type, as the getattr-on-a-built-name dispatch it replaces was: a
         # subclass never resolved to its base's rule either.
         self.reverse_dispatch = {
-            nodes.NestedSDFG: self.reverse_nested_sdfg,
-            nodes.AccessNode: self.reverse_access_node,
-            nodes.MapEntry: self.reverse_map_entry,
-            nodes.MapExit: self.reverse_map_exit,
-            nodes.Tasklet: self.reverse_tasklet,
+            nodes.NestedSDFG: self._reverse_NestedSDFG,
+            nodes.AccessNode: self._reverse_AccessNode,
+            nodes.MapEntry: self._reverse_MapEntry,
+            nodes.MapExit: self._reverse_MapExit,
+            nodes.Tasklet: self._reverse_Tasklet,
         }
 
-    def reverse_nested_sdfg(
+    def _reverse_NestedSDFG(
         self,
         forward_state: SDFGState,
         backward_state: SDFGState,
@@ -192,7 +192,7 @@ class DaceNodeBackwardImplementations:
             required_grad_names=backward_result.required_grad_names, given_grad_names=backward_result.given_grad_names
         )
 
-    def reverse_access_node(
+    def _reverse_AccessNode(
         self,
         forward_state: SDFGState,
         backward_state: SDFGState,
@@ -222,7 +222,7 @@ class DaceNodeBackwardImplementations:
 
         return rev, BackwardResult(required_grad_names=required_grad_names, given_grad_names=given_grad_names)
 
-    def reverse_map_entry(
+    def _reverse_MapEntry(
         self,
         forward_state: SDFGState,
         backward_state: SDFGState,
@@ -234,7 +234,7 @@ class DaceNodeBackwardImplementations:
         rev = nodes.MapExit(self.bwd_engine.reverse_map[node.map])
         return self._add_reverse_map_node(backward_state, rev, given_gradients, required_gradients)
 
-    def reverse_map_exit(
+    def _reverse_MapExit(
         self,
         forward_state: SDFGState,
         backward_state: SDFGState,
@@ -267,7 +267,7 @@ class DaceNodeBackwardImplementations:
         backward_state.add_node(rev)
         return rev, result
 
-    def reverse_tasklet(
+    def _reverse_Tasklet(
         self,
         state: SDFGState,
         backward_state: SDFGState,

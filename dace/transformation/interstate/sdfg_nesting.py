@@ -287,7 +287,7 @@ class InlineSDFG(transformation.SingleStateTransformation):
         return all(istr == ostr for istr, ostr in zip(istrides, ostrides))
 
     @staticmethod
-    def inlinable_shared_connectors(
+    def _shared_connectors(
         state: SDFGState, sdfg: SDFG, nested_sdfg: nodes.NestedSDFG, candidates: set[str]
     ) -> set[str]:
         """
@@ -339,7 +339,7 @@ class InlineSDFG(transformation.SingleStateTransformation):
         state: SDFGState, nested_sdfg: nodes.NestedSDFG, conn: str, no_source: bool, no_sink: bool
     ) -> bool:
         """
-        Checks whether a shared input/output connector (see ``inlinable_shared_connectors``) without a source (or sink) access
+        Checks whether a shared input/output connector (see ``_shared_connectors``) without a source (or sink) access
         node in the nested SDFG can be inlined. In that case, the outer input (or output) memlet path of the connector
         is removed upon inlining and the inner access nodes become access nodes of the outer container. This is only
         safe if no outer dataflow has to be ordered before (or after) the inlined nodes through that path.
@@ -411,7 +411,7 @@ class InlineSDFG(transformation.SingleStateTransformation):
         ):
             return False
 
-        shared_connectors = self.inlinable_shared_connectors(graph, sdfg, nested_sdfg, in_connectors & out_connectors)
+        shared_connectors = self._shared_connectors(graph, sdfg, nested_sdfg, in_connectors & out_connectors)
 
         # Ensure an in/out connector bound to two windows is not read back after its write (if in a scope), and ensure
         # no two connectors are directly connected to each other. An output-only connector read back keeps its path

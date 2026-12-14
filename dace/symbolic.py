@@ -2443,11 +2443,11 @@ def _make_typecast_class(name: str) -> type:
 # ``cppunparse._typecast_func_to_cpp`` uses, so a ``dace.<type>(x)`` cast parses and prints identically in a
 # tasklet body and in any symbolic context. A hardcoded subset (previously int32/int64/float32/float64) let
 # ``dace.uint16(x)`` & friends fall through to ``Attr(dace, uint16)(x)`` -> ``'Attr' object is not callable``.
-_TYPECAST_CPP = {s.split("::")[-1]: s for s in dtypes.TYPECLASS_TO_STRING.values()}
+TYPECAST_CPP = {s.split("::")[-1]: s for s in dtypes.TYPECLASS_TO_STRING.values()}
 
 # One symbolic typecast function per name, generated once. Exposed as module globals (``symbolic.int32`` ...
 # stay importable) and folded into the parse locals + built-in user-function set below.
-CAST_CLASSES = {name: _make_typecast_class(name) for name in _TYPECAST_CPP}
+CAST_CLASSES = {name: _make_typecast_class(name) for name in TYPECAST_CPP}
 globals().update(CAST_CLASSES)
 _builtin_userfunctions.update(CAST_CLASSES)
 
@@ -3269,7 +3269,7 @@ class PythonOpToSympyConverter(ast.NodeTransformer):
             isinstance(func, ast.Attribute)
             and isinstance(func.value, ast.Name)
             and func.value.id == "dace"
-            and func.attr in _TYPECAST_CPP
+            and func.attr in TYPECAST_CPP
         ):
             new_node = ast.Call(
                 func=ast.Name(id=func.attr, ctx=ast.Load), args=[self.visit(a) for a in node.args], keywords=[]
@@ -4587,7 +4587,7 @@ class DacePrinter(sympy.printing.str.StrPrinter):
             return "float64"
         name = str(expr.func)
         name = name.removeprefix("__")
-        if name in _TYPECAST_CPP:
+        if name in TYPECAST_CPP:
             return name
         if isinstance(expr, sympy.Pow):
             types = self.c_power_types(expr)
@@ -4752,8 +4752,8 @@ class CppPrinter(DaceSympyPrinter):
         # tasklet-body ``dace.<type>(x)`` lowers to via cppunparse), so a
         # kind coercion that landed in an interstate-edge / memlet
         # expression keeps its exact (truncating for int) semantics.
-        if str(expr.func) in _TYPECAST_CPP:
-            target = _TYPECAST_CPP[str(expr.func)]
+        if str(expr.func) in TYPECAST_CPP:
+            target = TYPECAST_CPP[str(expr.func)]
             if self.reparsed:
                 return "%s(%s)" % (str(expr.func), self._print(expr.args[0]))
             if self.dialect is cpf_lowering.Dialect.STANDALONE_C:

@@ -1808,7 +1808,7 @@ def rename_locals_shadowing_closure_symbols(src_ast: ast.AST, closure: dict[str,
         node.id = renames.get(node.id, node.id)
 
 
-class FlooredDivisionConverter(ast.NodeTransformer):
+class ModuloConverter(ast.NodeTransformer):
     """Rewrites Python's ``a % b`` to ``PyMod(a, b)`` and ``a // b`` to ``PyFloor(a, b)``, since a bare ``%`` in an
     SDFG is C's and a bare ``//`` in a symbolic string is C's truncating division."""
 
@@ -1939,7 +1939,7 @@ def preprocess_dace_program(
                 print(astutils.unparse(src_ast))
             raise
 
-    src_ast = FlooredDivisionConverter().visit(src_ast)
+    src_ast = ModuloConverter().visit(src_ast)
 
     try:
         ctr = CallTreeResolver(closure_resolver.closure, resolved)
