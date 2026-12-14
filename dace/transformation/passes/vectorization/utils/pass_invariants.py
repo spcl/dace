@@ -243,11 +243,25 @@ def map_body_wcr_violations(scope: SDFG | SDFGState) -> Iterator[tuple[str, str]
                 # flagged. See _is_lifted_reduction_wcr.
                 if _is_lifted_reduction_wcr(sd, state, edge) or is_scatter_add(state, edge):
                     continue
-                message = (
-                    f"{sd.name}.{state.label}: edge {edge.src} -> {edge.dst} carries WCR "
-                    f"``{edge.data.wcr}`` inside a map body (convert it to an explicit "
-                    f"read-modify-write via WCRToAugAssign before vectorizing)"
-                )
+                # WCRToAugAssign converts in-body read-modify-write only: no pattern
+                # has a map-entry endpoint and batched writes are refused. A WCR on
+                # entry/exit plumbing drains nowhere a single lane could accumulate
+                # into (no boundary sink), so prescribing AugAssign is inapplicable
+                # there -- point at LiftMapReductionToReduce / nest normalization.
+                origin = _reduction_chain_origin(state, edge)
+                if origin is not None and _boundary_sink(state, origin) is None:
+                    message = (
+                        f"{sd.name}.{state.label}: edge {edge.src} -> {edge.dst} carries WCR "
+                        f"``{edge.data.wcr}`` across map entry/exit plumbing (not an in-body "
+                        f"read-modify-write: normalize with LiftMapReductionToReduce / nest "
+                        f"normalization before vectorizing; WCRToAugAssign does not apply)"
+                    )
+                else:
+                    message = (
+                        f"{sd.name}.{state.label}: edge {edge.src} -> {edge.dst} carries WCR "
+                        f"``{edge.data.wcr}`` inside a map body (convert it to an explicit "
+                        f"read-modify-write via WCRToAugAssign before vectorizing)"
+                    )
                 yield message, node.map.label
 
 

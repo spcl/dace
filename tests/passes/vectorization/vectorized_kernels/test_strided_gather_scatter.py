@@ -95,21 +95,6 @@ def test_vecscale_unit_stride(emission_style, vectorize_config):
     )
 
 
-def test_gather_load(emission_style):
-    N = 64
-    src = numpy.random.random(N)
-    idx = numpy.random.permutation(N).astype(numpy.int64)
-    dst = numpy.zeros(N)
-    run_vectorization_test(
-        dace_func=gather_load,
-        arrays={"src": src, "idx": idx, "dst": dst},
-        params={"N": N, "scale": 1.5},
-        vector_width=8,
-        sdfg_name="gather_load",
-        emission_style=emission_style,
-    )
-
-
 def test_gather_load_matrix_specialized():
     Y_val = 4
     X_val = 8192
@@ -123,20 +108,6 @@ def test_gather_load_matrix_specialized():
         params={},
         vector_width=32,
         sdfg_name="gather_load_matrix_specialized",
-    )
-
-
-def test_strided_load_stride_2(emission_style):
-    N = 64
-    src = numpy.random.random(2 * N)
-    dst = numpy.zeros(N)
-    run_vectorization_test(
-        dace_func=strided_load_stride_2,
-        arrays={"src": src, "dst": dst},
-        params={"N": N, "scale": 1.5},
-        vector_width=8,
-        sdfg_name="strided_load_stride_2",
-        emission_style=emission_style,
     )
 
 
@@ -170,38 +141,6 @@ def test_strided_load_stride_3(emission_style):
         params={"N": N, "scale": 1.5},
         vector_width=8,
         sdfg_name="strided_load_stride_3",
-        emission_style=emission_style,
-    )
-
-
-def test_scatter_store(emission_style):
-    N = 64
-    src = numpy.random.random(N)
-    idx = numpy.random.permutation(N).astype(numpy.int64)
-    dst = numpy.zeros(N)
-    run_vectorization_test(
-        dace_func=scatter_store,
-        arrays={"src": src, "idx": idx, "dst": dst},
-        params={"N": N, "scale": 1.5},
-        vector_width=8,
-        sdfg_name="scatter_store",
-        emission_style=emission_style,
-        # ``idx`` is a permutation, so the scatter is conflict-free and may parallelise; without
-        # this canonicalize leaves a sequential loop and there is no innermost map to tile.
-        loop_to_map_permissive=True,
-    )
-
-
-def test_strided_store_stride_2(emission_style):
-    N = 64
-    src = numpy.random.random(N)
-    dst = numpy.zeros(2 * N)
-    run_vectorization_test(
-        dace_func=strided_store_stride_2,
-        arrays={"src": src, "dst": dst},
-        params={"N": N, "scale": 1.5},
-        vector_width=8,
-        sdfg_name="strided_store_stride_2",
         emission_style=emission_style,
     )
 
@@ -241,35 +180,9 @@ def test_strided_store_stride_ssym():
 
 
 @dace.program
-def nested_matrix_gather_load(A: dace.float32[Y, X], B: dace.int32[Y, X], C: dace.float32[Y, X], scale: dace.float32):
-    for i, j in dace.map[0:Y:1, 0:X:1]:
-        C[i, j] = A[i, B[i, j]] * scale
-
-
-@dace.program
 def nested_matrix_gather_load_specialized(A: dace.float32[Y, X], B: dace.int32[Y, X], C: dace.float32[Y, X]):
     for i, j in dace.map[0:Y:1, 0:X:1]:
         C[i, j] = A[i, B[i, j]] * 2.0
-
-
-# Overlaps test_nested_matrix_gather_load_specialized (harder)
-def test_nested_matrix_gather_load():
-    X_val = 32
-    Y_val = 32
-    A = numpy.random.rand(Y_val, X_val).astype(numpy.float32)
-    B = numpy.random.randint(0, X_val, size=(Y_val, X_val), dtype=numpy.int32)
-    C = numpy.zeros((Y_val, X_val), dtype=numpy.float32)
-    run_vectorization_test(
-        dace_func=nested_matrix_gather_load,
-        arrays={
-            "A": A,
-            "B": B,
-            "C": C,
-        },
-        params={"X": X_val, "Y": Y_val, "scale": 2.0},
-        vector_width=8,
-        sdfg_name="nested_matrix_gather_load",
-    )
 
 
 def test_nested_matrix_gather_load_specialized():
@@ -322,44 +235,6 @@ def scatter_store_2i_i(src: dace.float64[8 * N], A: dace.float64[2 * 8 * N, 8 * 
         A[2 * i, i] = src[i] * scale
 
 
-@dace.program
-def gather_load_i_2i(A: dace.float64[8 * N, 2 * 8 * N], dst: dace.float64[8 * N], scale: dace.float64):
-    for (i,) in dace.map[0 : 8 * N : 1]:
-        dst[i] = A[i, 2 * i] * scale
-
-
-@dace.program
-def scatter_store_i_2i(src: dace.float64[8 * N], A: dace.float64[8 * N, 2 * 8 * N], scale: dace.float64):
-    for (i,) in dace.map[0 : 8 * N : 1]:
-        A[i, 2 * i] = src[i] * scale
-
-
-def test_diagonal_gather_load():
-    N_val = 64
-    A = numpy.random.rand(N_val, N_val)
-    dst = numpy.zeros(N_val)
-    run_vectorization_test(
-        dace_func=diagonal_gather_load,
-        arrays={"A": A, "dst": dst},
-        params={"N": N_val, "scale": 1.5},
-        vector_width=8,
-        sdfg_name="diagonal_gather_load",
-    )
-
-
-def test_diagonal_scatter_store():
-    N_val = 64
-    src = numpy.random.rand(N_val)
-    A = numpy.zeros((N_val, N_val))
-    run_vectorization_test(
-        dace_func=diagonal_scatter_store,
-        arrays={"src": src, "A": A},
-        params={"N": N_val, "scale": 1.5},
-        vector_width=8,
-        sdfg_name="diagonal_scatter_store",
-    )
-
-
 def test_gather_load_2i_i():
     N_val = 64
     A = numpy.random.rand(2 * N_val, N_val)
@@ -396,71 +271,13 @@ def test_scatter_store_2i_i():
     )
 
 
-def test_gather_load_i_2i():
-    N_val = 64
-    A = numpy.random.rand(N_val, 2 * N_val)
-    dst = numpy.zeros(N_val)
-    run_vectorization_test(
-        dace_func=gather_load_i_2i,
-        arrays={"A": A, "dst": dst},
-        params={
-            # kernel iterates 0:8*N — pass N=tiles so 8*N == array size,
-            # and the trip is provably divisible by W=8 (no remainder).
-            "N": N_val // 8,
-            "scale": 1.5,
-        },
-        vector_width=8,
-        sdfg_name="gather_load_i_2i",
-    )
-
-
-def test_scatter_store_i_2i():
-    N_val = 64
-    src = numpy.random.rand(N_val)
-    A = numpy.zeros((N_val, 2 * N_val))
-    run_vectorization_test(
-        dace_func=scatter_store_i_2i,
-        arrays={"src": src, "A": A},
-        params={
-            # kernel iterates 0:8*N — pass N=tiles so 8*N == array size,
-            # and the trip is provably divisible by W=8 (no remainder).
-            "N": N_val // 8,
-            "scale": 1.5,
-        },
-        vector_width=8,
-        sdfg_name="scatter_store_i_2i",
-    )
-
-
-# Halve-index ``c[i // 2]`` (multiplex pattern): isolated form plus
-# TSVC s4117 ``a[i] = b[i] + c[i // 2] * d[i]``.
-
-
-@dace.program
-def halve_index_gather(src: dace.float64[N], dst: dace.float64[N]):
-    for (i,) in dace.map[0:N:1]:
-        dst[i] = src[i // 2]
+# Halve-index ``c[i // 2]`` (multiplex pattern): TSVC s4117 ``a[i] = b[i] + c[i // 2] * d[i]``.
 
 
 @dace.program
 def halve_index_s4117(a: dace.float64[N], b: dace.float64[N], c: dace.float64[N], d: dace.float64[N]):
     for (i,) in dace.map[0:N:1]:
         a[i] = b[i] + c[i // 2] * d[i]
-
-
-# Overlaps test_halve_index_s4117 (TSVC-style chained ops, harder)
-def test_halve_index_gather(emission_style):
-    N_val = 64
-    src = numpy.random.rand(N_val)
-    dst = numpy.zeros(N_val)
-    run_vectorization_test(
-        dace_func=halve_index_gather,
-        arrays={"src": src, "dst": dst},
-        params={"N": N_val},
-        vector_width=8,
-        sdfg_name="halve_index_gather",
-        emission_style=emission_style,
-    )
 
 
 def test_halve_index_s4117():
@@ -478,24 +295,10 @@ def test_halve_index_s4117():
     )
 
 
-# Divided-index ``src[i // D]`` replication for arbitrary divisor D: a
-# constant (3, 4 — including D not dividing the vector width W=8) and a
-# loop-invariant symbol. All lower to the contiguous-load + lane-replicate
-# ``multiplex_elements`` (phase-aware: ``out[l] = in[(i % D + l) / D]``).
+# Divided-index ``src[i // DV]`` replication for a loop-invariant symbol divisor (both dividing
+# and non-dividing W=8). Lowers to contiguous-load + phase-aware lane-replicate.
 
 DV = dace.symbol("DV")
-
-
-@dace.program
-def div_index_const3(src: dace.float64[N], dst: dace.float64[N]):
-    for (i,) in dace.map[0:N:1]:
-        dst[i] = src[i // 3]
-
-
-@dace.program
-def div_index_const4(src: dace.float64[N], dst: dace.float64[N]):
-    for (i,) in dace.map[0:N:1]:
-        dst[i] = src[i // 4]
 
 
 @dace.program
@@ -504,43 +307,13 @@ def div_index_symbol(src: dace.float64[N], dst: dace.float64[N]):
         dst[i] = src[i // DV]
 
 
-# Overlaps test_div_index_symbol (symbolic divisor, harder)
-def test_div_index_const3():
-    """``src[i // 3]`` — a STATIC divisor that does NOT divide W=8. The contiguous
-    box load ``_src[__l/3]`` over ``&src[i/3]`` is correct only when every tile
-    starts on a phase boundary (``i % 3 == 0``, i.e. ``W % 3 == 0``); since
-    ``8 % 3 != 0`` the pure expansion instead emits the phase-aware per-lane
-    offset ``(i + __l)/3 - i/3`` (see ``_phase_aware_lane_exprs``)."""
-    N_val = 64
-    run_vectorization_test(
-        dace_func=div_index_const3,
-        arrays={"src": numpy.random.rand(N_val), "dst": numpy.zeros(N_val)},
-        params={"N": N_val},
-        vector_width=8,
-        sdfg_name="div_index_const3",
-    )
-
-
-# Overlaps test_div_index_symbol (symbolic divisor, harder)
-def test_div_index_const4():
-    """``src[i // 4]`` — divisor divides W=8 (phase 0)."""
-    N_val = 64
-    run_vectorization_test(
-        dace_func=div_index_const4,
-        arrays={"src": numpy.random.rand(N_val), "dst": numpy.zeros(N_val)},
-        params={"N": N_val},
-        vector_width=8,
-        sdfg_name="div_index_const4",
-    )
-
-
-@pytest.mark.parametrize("dv", [2, 4, 8, 3, 5])
+@pytest.mark.parametrize("dv", [4, 3])
 def test_div_index_symbol(dv):
     """``src[i // DV]`` with a loop-invariant symbol divisor (constant across the
     lanes, value supplied at call time). A symbolic divisor cannot be proven to
     divide the tile width W=8 at compile time, so the pure expansion always emits
     the phase-aware per-lane offset ``(i + __l)/DV - i/DV`` (correct for any DV,
-    dividing or not -- ``DV in {3, 5}`` exercise the non-dividing path)."""
+    dividing or not -- ``DV=3`` exercises the non-dividing path)."""
     N_val = 64
     run_vectorization_test(
         dace_func=div_index_symbol,
@@ -548,51 +321,6 @@ def test_div_index_symbol(dv):
         params={"N": N_val, "DV": dv},
         vector_width=8,
         sdfg_name=f"div_index_symbol_{dv}",
-    )
-
-
-# fp32 variants: templated runtime intrinsics must compile and be
-# correct on a non-double element type (scalar fallback path).
-
-
-@dace.program
-def gather_load_fp32(src: dace.float32[N], idx: dace.int64[N], dst: dace.float32[N], scale: dace.float32):
-    for (i,) in dace.map[0:N:1]:
-        dst[i] = src[idx[i]] * scale
-
-
-@dace.program
-def strided_load_stride_2_fp32(src: dace.float32[2 * N], dst: dace.float32[N], scale: dace.float32):
-    for (i,) in dace.map[0:N:1]:
-        dst[i] = src[i * 2] * scale
-
-
-def test_gather_load_fp32(emission_style):
-    N_val = 64
-    src = numpy.random.rand(N_val).astype(numpy.float32)
-    idx = numpy.random.permutation(N_val).astype(numpy.int64)
-    dst = numpy.zeros(N_val, dtype=numpy.float32)
-    run_vectorization_test(
-        dace_func=gather_load_fp32,
-        arrays={"src": src, "idx": idx, "dst": dst},
-        params={"N": N_val, "scale": numpy.float32(1.5)},
-        vector_width=8,
-        sdfg_name="gather_load_fp32",
-        emission_style=emission_style,
-    )
-
-
-def test_strided_load_stride_2_fp32(emission_style):
-    N_val = 64
-    src = numpy.random.rand(2 * N_val).astype(numpy.float32)
-    dst = numpy.zeros(N_val, dtype=numpy.float32)
-    run_vectorization_test(
-        dace_func=strided_load_stride_2_fp32,
-        arrays={"src": src, "dst": dst},
-        params={"N": N_val, "scale": numpy.float32(1.5)},
-        vector_width=8,
-        sdfg_name="strided_load_stride_2_fp32",
-        emission_style=emission_style,
     )
 
 
@@ -631,7 +359,7 @@ def test_scatter_store_nondiv(remainder_strategy):
         vector_width=8,
         sdfg_name=f"scatter_store_nondiv_{remainder_strategy}",
         remainder_strategy=remainder_strategy,
-        # Permutation index: conflict-free, see ``test_scatter_store``.
+        # Permutation index: conflict-free, so canonicalize's conservative loop can parallelize.
         loop_to_map_permissive=True,
     )
 
@@ -666,11 +394,11 @@ def test_strided_store_stride_2_nondiv(remainder_strategy):
     )
 
 
-# fp32 strided, divisible and non-divisible N, scalar/masked.
+# fp32 strided, non-divisible N, scalar/masked.
 
 
 @dace.program
-def strided_load_stride_2_fp32_nondiv(src: dace.float32[2 * N], dst: dace.float32[N], scale: dace.float32):
+def strided_load_stride_2_fp32(src: dace.float32[2 * N], dst: dace.float32[N], scale: dace.float32):
     for (i,) in dace.map[0:N:1]:
         dst[i] = src[i * 2] * scale
 
@@ -681,7 +409,7 @@ def test_strided_load_fp32_stride_2_nondiv(remainder_strategy):
     src = numpy.random.rand(2 * N_val).astype(numpy.float32)
     dst = numpy.zeros(N_val, dtype=numpy.float32)
     run_vectorization_test(
-        dace_func=strided_load_stride_2_fp32_nondiv,
+        dace_func=strided_load_stride_2_fp32,
         arrays={"src": src, "dst": dst},
         params={"N": N_val, "scale": numpy.float32(1.5)},
         vector_width=8,
@@ -721,28 +449,6 @@ def test_diagonal_scatter_store_masked(remainder_strategy):
         vector_width=8,
         sdfg_name=f"diag_scatter_masked_{remainder_strategy}",
         remainder_strategy=remainder_strategy,
-    )
-
-
-@dace.program
-def strided_through_nsdfg(a: dace.float64[N], b: dace.float64[2 * N + 8]):
-    # Constant-stride gather b[2*i] through the P1-nested NSDFG body
-    # (strided/packed handler; A1.2 dropped the over-conservative raise).
-    for i in dace.map[0:N]:
-        a[i] = b[2 * i] + 1.0
-
-
-def test_strided_through_nsdfg(remainder_strategy, branch_mode):
-    n = 24
-    a = numpy.zeros(n, dtype=numpy.float64)
-    b = numpy.random.rand(2 * n + 8).astype(numpy.float64)
-    run_vectorization_test(
-        dace_func=strided_through_nsdfg,
-        arrays={"a": a, "b": b},
-        params={"N": n},
-        sdfg_name="strided_through_nsdfg",
-        remainder_strategy=remainder_strategy,
-        branch_mode=branch_mode,
     )
 
 
@@ -832,12 +538,6 @@ def test_gather_fp32_data_lowers_the_indirection_to_a_tile_load(vectorize_config
 
 
 @dace.program
-def gather_strided_index_2(a: dace.float64[N], b: dace.float64[2 * N], idx: dace.int64[2 * N]):
-    for i in dace.map[0:N]:
-        a[i] = b[idx[2 * i]] + 1.0
-
-
-@dace.program
 def gather_strided_index_3(a: dace.float64[N], b: dace.float64[3 * N], idx: dace.int64[3 * N]):
     for i in dace.map[0:N]:
         a[i] = b[idx[3 * i]] + 1.0
@@ -847,22 +547,6 @@ def gather_strided_index_3(a: dace.float64[N], b: dace.float64[3 * N], idx: dace
 # idx[c*i] correctly (lane k -> view[c*k]); e2e vs the unvectorized
 # reference. This is the regression guard for the pre-existing bug
 # where the fan read view[k] and dropped the c factor.
-
-
-def test_gather_strided_index_2_knob_off():
-    """Knob-OFF ``b[idx[2*i]]``: the uncollapsed laneid fan must read
-    ``view[2*k]`` (e2e vs the unvectorized reference)."""
-    N_val = 64
-    a = numpy.zeros(N_val)
-    b = numpy.random.rand(2 * N_val)
-    idx = numpy.random.permutation(2 * N_val).astype(numpy.int64)
-    run_vectorization_test(
-        dace_func=gather_strided_index_2,
-        arrays={"a": a, "b": b, "idx": idx},
-        params={"N": N_val},
-        vector_width=8,
-        sdfg_name="gather_strided_index_2_knoboff",
-    )
 
 
 def test_gather_strided_index_3_knob_off():

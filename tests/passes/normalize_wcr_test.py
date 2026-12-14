@@ -277,7 +277,7 @@ def _build_masked_reduction(op_wcr: str, seed_outer: bool) -> dace.SDFG:
     cond.add_branch(dace.properties.CodeBlock("m[0] > 0"), branch)
 
     me, mx = state.add_map("m", {"i": f"0:{N}"})
-    n = state.add_nested_sdfg(body, {"d", "m"}, {"acc_out"})
+    n = state.add_nested_sdfg(body, ["d", "m"], ["acc_out"])
     state.add_memlet_path(state.add_read("data"), me, n, dst_conn="d", memlet=dace.Memlet("data[i]"))
     state.add_memlet_path(state.add_read("mask"), me, n, dst_conn="m", memlet=dace.Memlet("mask[i]"))
     state.add_memlet_path(n, mx, state.add_write("acc"), src_conn="acc_out", memlet=dace.Memlet("acc[0]"))
@@ -373,7 +373,7 @@ def _build_two_independent_reductions() -> dace.SDFG:
         )
 
     me, mx = state.add_map("m", {"i": f"0:{N}"})
-    n = state.add_nested_sdfg(body, {"d1", "d2"}, {"acc1_out", "acc2_out"})
+    n = state.add_nested_sdfg(body, ["d1", "d2"], ["acc1_out", "acc2_out"])
     state.add_memlet_path(state.add_read("data1"), me, n, dst_conn="d1", memlet=dace.Memlet("data1[i]"))
     state.add_memlet_path(state.add_read("data2"), me, n, dst_conn="d2", memlet=dace.Memlet("data2[i]"))
     state.add_memlet_path(n, mx, state.add_write("acc1"), src_conn="acc1_out", memlet=dace.Memlet("acc1[0]"))
@@ -461,7 +461,7 @@ def _build_readwrite_redundant_interior_wcr() -> dace.SDFG:
     )
 
     me, mx = state.add_map("m", {"i": f"0:{N}"})
-    n = state.add_nested_sdfg(body, {"d", "b_io"}, {"b_io"})  # b_io is in AND out
+    n = state.add_nested_sdfg(body, ["d", "b_io"], ["b_io"])  # b_io is in AND out
     state.add_memlet_path(state.add_read("data"), me, n, dst_conn="d", memlet=dace.Memlet("data[i]"))
     state.add_memlet_path(state.add_read("b"), me, n, dst_conn="b_io", memlet=dace.Memlet("b[i]"))
     state.add_memlet_path(
@@ -715,7 +715,7 @@ def test_a_tasklet_subscripting_its_wcr_output_keeps_its_index():
     sdfg.add_array("P", [8], dace.int64)
     state = sdfg.add_state()
     entry, exit_ = state.add_map("m", {"i": "0:8"})
-    tasklet = state.add_tasklet("t", {"a", "p"}, {"o"}, "o[p] = a")
+    tasklet = state.add_tasklet("t", {"a": dace.float64, "p": dace.int64}, {"o": dace.float64}, "o[p] = a")
     state.add_memlet_path(state.add_read("IN"), entry, tasklet, dst_conn="a", memlet=dace.Memlet("IN[i]"))
     state.add_memlet_path(state.add_read("P"), entry, tasklet, dst_conn="p", memlet=dace.Memlet("P[i]"))
     state.add_memlet_path(
@@ -884,8 +884,11 @@ def test_a_sum_folded_in_both_branches_starts_from_its_identity():
 def whole_array_connector_one_element_edge() -> dace.SDFG:
     """CloudSC's clv shape: a map over ``s, i, j`` calls a nested SDFG whose ``T`` connector is the whole ``(N, M)``
     array, but which writes one element ``T[i, j]``; the outer edge names that element with a WCR."""
-    N, M, S = (dace.symbol(name) for name in "NMS")
+    N, M, S = (dace.symbol(name, dtype=dace.int64) for name in "NMS")
     inner = dace.SDFG("accumulate_one_element")
+    inner.add_symbol("N", dace.int64)
+    inner.add_symbol("M", dace.int64)
+    inner.add_symbol("S", dace.int64)
     inner.add_array("a", [S, N, M], dace.float64)
     inner.add_array("T", [N, M], dace.float64)
     inner.add_symbol("s", dace.int64)
@@ -903,6 +906,9 @@ def whole_array_connector_one_element_edge() -> dace.SDFG:
     body.add_edge(tasklet, "y", body.add_write("T"), None, dace.Memlet("T[i, j]"))
 
     sdfg = dace.SDFG("whole_array_connector_one_element_edge")
+    sdfg.add_symbol("N", dace.int64)
+    sdfg.add_symbol("M", dace.int64)
+    sdfg.add_symbol("S", dace.int64)
     sdfg.add_array("A", [S, N, M], dace.float64)
     sdfg.add_array("T", [N, M], dace.float64)
     state = sdfg.add_state()

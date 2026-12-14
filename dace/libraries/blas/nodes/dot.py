@@ -95,6 +95,7 @@ def pure_dot_sdfg(node, parent_state, parent_sdfg, n=None):
     if desc_x.dtype.veclen > 1 or desc_y.dtype.veclen > 1:
         raise NotImplementedError("Pure expansion not implemented for vector types.")
 
+    declare_dot_symbols(sdfg, parent_state, parent_sdfg, node, [n, stride_x, stride_y])
     sdfg.add_array("_x", [n], dtype_x, strides=[stride_x], storage=desc_x.storage)
     sdfg.add_array("_y", [n], dtype_y, strides=[stride_y], storage=desc_y.storage)
     sdfg.add_array("_result", [1], dtype_result, storage=desc_res.storage)
@@ -220,6 +221,7 @@ class ExpandDotCUDABlock(ExpandTransformation):
         )
 
         sdfg = dace.SDFG(node.label + "_block")
+        declare_dot_symbols(sdfg, parent_state, parent_sdfg, node, [n, stride_x, stride_y])
         sdfg.add_array("_x", [n], desc_x.dtype, strides=[stride_x], storage=desc_x.storage)
         sdfg.add_array("_y", [n], desc_y.dtype, strides=[stride_y], storage=desc_y.storage)
         sdfg.add_array("_result", [1], desc_res.dtype, storage=desc_res.storage)

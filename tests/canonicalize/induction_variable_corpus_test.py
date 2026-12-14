@@ -23,8 +23,7 @@ splitting) have run, and never fires for a true refusal no matter how much prep 
 Also: the sweep that produced this corpus mis-tagged ``s124`` as a conditional refusal. Its
 ``j = j + 1`` runs identically in EVERY branch of the ``if``/``else`` (branch-uniform), so
 ``j == i`` unconditionally -- a bare isolated call confirms it (fires, non-trivially changes
-the SDFG), and ``canonicalize_iv_chain_test.py::test_s124_branch_uniform_iv_parallelizes``
-already treats it as a true IV. It is filed under TRUE_IV here, not under the sweep's REFUSE
+the SDFG). It is filed under TRUE_IV here, not under the sweep's REFUSE
 list, with the mis-tag recorded in a comment rather than silently perpetuated.
 
 Source of the corpus: the LLR benchmark tree this repo's TSVC/TSVC-2.5 corpus modules mirror
@@ -330,7 +329,17 @@ def check_s318_closed(sdfg: dace.SDFG) -> None:
     assert symbolic.simplify(strip_casts(step) - by_name["inc"]) == 0, f"s318: expected step inc, got {step}"
 
 
-def check_s453_closed(sdfg: dace.SDFG) -> None:
+def check_s453_refused(sdfg: dace.SDFG) -> None:
+    """``s += 2.0`` stays a carried float accumulation: the loop is kept, no ``_iv_use_post``
+    (or ``_iv_closed``) state is materialized, and the fused mult still multiplies the carried
+    value -- never the closed form ``(s_entry + 2.0*(it+1)) * b_in`` the unsafe splice emitted."""
+    assert not [b for b in sdfg.all_control_flow_blocks() if "_iv_use_post" in b.label], (
+        "s453: a refused float-Add splice must not materialize a post-loop value"
+    )
+    assert not [b for b in sdfg.all_control_flow_blocks() if "_iv_closed" in b.label], (
+        "s453: a refused float-Add collapse must not replace the loop"
+    )
+    assert nloops(sdfg) == 1, "s453: the carrying loop must survive the recipe"
     candidates = [
         n
         for state in sdfg.states()
@@ -340,9 +349,9 @@ def check_s453_closed(sdfg: dace.SDFG) -> None:
     assert len(candidates) == 1, f"s453: expected one fused mult tasklet, got {len(candidates)}"
     full = symbolic.pystr_to_symbolic(candidates[0].code.as_string.split("=", 1)[1].strip())
     by_name = {str(s): s for s in full.free_symbols}
-    s_entry, b_in, it = by_name["__in1"], by_name["__in2"], by_name["_loop_it_0"]
-    expected = (s_entry + 2.0 * (it + 1)) * b_in
-    assert symbolic.simplify(full - expected) == 0, f"s453: expected (s_entry+2.0*(i+1))*b[i], got {full}"
+    assert symbolic.simplify(full - by_name["__in1"] * by_name["__in2"]) == 0, (
+        f"s453: expected the carried product __in1*__in2, got {full}"
+    )
 
 
 #: (kernel, module tag, bare-isolated-call expectation, closed-form checker(s)).
@@ -355,7 +364,7 @@ TRUE_IV = [
     ("s122_d_single", None, check_s122_closed),  # already closed pre-canonicalize
     ("s124_d_single", True, check_s124_closed),  # single isolated call fully substitutes
     ("s318_d_single", False, check_s318_closed),  # declines alone, needs arg-promotion prep
-    ("s453_d_single", False, check_s453_closed),  # declines alone, needs statement-split prep
+    ("s453_d_single", False, check_s453_refused),  # refused: float-Add use-site splice is inexact
 ]
 
 
@@ -390,10 +399,18 @@ def test_true_induction_variable_closes(name, bare_fires, check_closed):
         check_s124_closed_final(sdfg)
     else:
         fired = canonicalize_recording(sdfg)
-        assert fired, f"{name}: expected at least one IVS entry point to fire in the full pipeline"
+        if name == "s453_d_single":
+            # The float-Add use-site splice is inexact, so the recipe must keep the loop and
+            # fire no IVS entry point at all; the refusal pin below proves the unsafe closed
+            # form is gone. A second full run must refuse identically (refusal idempotence).
+            assert not fired, f"{name}: refused splice must fire no IVS entry point, got {sorted(set(fired))}"
+        else:
+            assert fired, f"{name}: expected at least one IVS entry point to fire in the full pipeline"
         check_closed(sdfg)
+        if name == "s453_d_single":
+            assert not canonicalize_recording(sdfg), f"{name}: refusal must be idempotent"
 
-    if bare_fires is not None and name != "s124_d_single":
+    if bare_fires is not None and name not in ("s124_d_single", "s453_d_single"):
         assert fired, f"{name}: IVS itself must be the one that closed this, but nothing fired"
 
     # Phase 3 -- numerics, compiled separately from the structural checks above.
@@ -502,6 +519,76 @@ def test_reduce_inner_carry_refuses():
         csdfg(**got, **scalars, LEN_2D=tsvc_2_5.SIZES["LEN_2D"])
     for n in arrays:
         assert allclose(ref[n], got[n]), f"reduce_inner_carry/{n}: refusal changed the computed value"
+
+
+def known_nonnegative(sdfg: dace.SDFG) -> set[str]:
+    """What a caller such as the benchmark declares nonnegative: every size symbol and scalar argument."""
+    return set(sdfg.free_symbols) | {
+        n for n, d in sdfg.arrays.items() if isinstance(d, dace.data.Scalar) and not d.transient
+    }
+
+
+def test_s128_derived_iv_chain_parallelizes():
+    """s128: derived-IV chain (k := j+1 before j := j+2, between content blocks).
+    Must reduce to affine k=2i and fully parallelize, value-preserving."""
+    kernel = tsvc_kernel("s128_d_single")
+    sdfg = tsvc.to_sdfg(kernel, "iv_s128_d_single", simplify=True)
+    canonicalize(sdfg, validate=True, peel_limit=_PEEL_LIMIT, nonnegative_symbols=known_nonnegative(sdfg))
+
+    arrays, call_kwargs = tsvc.make_inputs(kernel)
+    ref = {n: a.copy() for n, a in arrays.items()}
+    REFERENCES[kernel.name](**ref, **call_kwargs)
+    got = {n: a.copy() for n, a in arrays.items()}
+    sdfg.compile()(**got, **call_kwargs)
+    for n, arr in arrays.items():
+        if np.issubdtype(arr.dtype, np.integer):
+            continue
+        assert np.allclose(ref[n], got[n], equal_nan=True), f"s128_d_single: value mismatch on {n}"
+
+    n_loops = nloops(sdfg)
+    n_maps = sum(1 for node, _ in sdfg.all_nodes_recursive() if isinstance(node, nodes.MapEntry))
+    assert n_loops == 0 and n_maps >= 1, (
+        f"s128 (derived-IV chain) should fully parallelize, got loops={n_loops} maps={n_maps}"
+    )
+
+
+def test_two_level_counter_exit_value_is_exact():
+    """The value a two-level counter LEAVES BEHIND must survive the substitution exactly.
+
+    Closing the inner loop folds its whole contribution into the enclosing loop's exit
+    assignment rather than splicing a separate state (that is what lets the outer level close in
+    turn). ``k`` starts at 1 and advances ``LEN`` per outer iteration (``LEN - 1`` inner steps
+    plus the trailing one), so after ``LEN`` outer iterations it is ``1 + LEN*LEN``.
+    """
+    LEN = dace.symbol("LEN", dtype=dace.int64, positive=True)
+
+    @dace.program
+    def two_level_counter_exit(out: dace.int64[1], flat: dace.float64[LEN * LEN], src: dace.float64[LEN]):
+        k = 1
+        for i in range(LEN):
+            for j in range(1, LEN):
+                flat[k - 1] = src[j]
+                k = k + 1
+            k = k + 1
+        out[0] = k
+
+    sdfg = two_level_counter_exit.to_sdfg(simplify=True)
+    canonicalize(sdfg, validate=True, peel_limit=_PEEL_LIMIT, nonnegative_symbols=known_nonnegative(sdfg))
+
+    for n in (3, 5, 8):
+        out = np.zeros(1, dtype=np.int64)
+        flat = np.zeros(n * n)
+        src = np.copy(np.arange(n, dtype=np.float64)) + 1.0
+        sdfg(out=out, flat=flat, src=src, LEN=n)
+        assert out[0] == 1 + n * n, f"post-loop counter must be 1 + LEN*LEN; LEN={n} gave {out[0]}"
+        want = np.zeros(n * n)
+        k = 1
+        for i in range(n):
+            for j in range(1, n):
+                want[k - 1] = src[j]
+                k += 1
+            k += 1
+        assert np.allclose(flat, want), f"LEN={n}: gather landed on the wrong elements"
 
 
 if __name__ == "__main__":

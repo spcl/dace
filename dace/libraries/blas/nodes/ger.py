@@ -129,8 +129,8 @@ class Ger(LibraryNode):
     n_tile_size = dace.properties.SymbolicProperty(allow_none=False, default=1, category="Scheduling")
     m_tile_size = dace.properties.SymbolicProperty(allow_none=False, default=1, category="Scheduling")
 
-    n = dace.properties.SymbolicProperty(allow_none=False, default=dace.symbolic.symbol("n"), category="Semantics")
-    m = dace.properties.SymbolicProperty(allow_none=False, default=dace.symbolic.symbol("m"), category="Semantics")
+    n = dace.properties.SymbolicProperty(allow_none=True, default=None, category="Semantics")
+    m = dace.properties.SymbolicProperty(allow_none=True, default=None, category="Semantics")
 
     alpha = SymbolicProperty(
         default=1,
@@ -138,7 +138,7 @@ class Ger(LibraryNode):
         desc="A scalar which will be multiplied with the outer product x*yT before adding matrix A",
     )
 
-    def __init__(self, name, n=dace.symbolic.symbol("n"), m=dace.symbolic.symbol("m"), alpha=1, location=None):
+    def __init__(self, name, n=None, m=None, alpha=1, location=None):
         super().__init__(name, location=location, inputs=["_x", "_y", "_A"], outputs=["_res"])
 
         self.n = n

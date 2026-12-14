@@ -17,10 +17,12 @@ import pytest
 
 import dace
 from dace import InterstateEdge, Memlet
+from dace.ordered import OrderedSet
 from dace.properties import CodeBlock
 from dace.sdfg.state import ConditionalBlock, ControlFlowRegion, LoopRegion
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation.passes.offloading.offload_to_accelerator import OffloadToAccelerator
+from dace.transformation.passes.offloading.offloading_ir_node import OffloadingIRNode
 
 N = dace.symbol("N")
 #: Below this extent the host arm of ``later_arm_writes_then_gap_then_host_read`` runs, which leaves ``T`` unwritten.
@@ -75,14 +77,6 @@ def host_device_copies(sdfg: dace.SDFG, only_in_loops: bool = False) -> collecti
             if on_device[0] != on_device[1]:
                 found[(node.data, edge.dst.data, state.parent_graph.label)] += 1
     return found
-
-
-@dace.program
-def kernel_arm_then_host_read(A: dace.float64[N], B: dace.float64[N], c: dace.int64):
-    if c > 0:
-        for i in dace.map[0:N]:
-            A[i] = A[i] * 2.0
-    B[0] = A[0]
 
 
 def later_arm_writes_then_gap_then_host_read() -> dace.SDFG:
@@ -177,6 +171,23 @@ def test_a_loop_ending_in_a_conditional_copies_back_to_the_device_once():
     assert not repeated, repeated
 
 
+@dace.program
+def reads_on_both_sides(A: dace.float64[N], B: dace.float64[N], C: dace.float64[N]):
+    for i in dace.map[0:N]:
+        A[i] = B[i] * 2.0
+    for k in range(4):
+        for j in range(1, N):
+            B[j] = B[j - 1] + A[j]
+        for i in dace.map[0:N]:
+            C[i] = C[i] + A[i] * B[i]
+
+
+def test_a_loop_that_only_reads_an_array_on_both_sides_does_not_copy_it():
+    sdfg = offloaded(reads_on_both_sides.to_sdfg(simplify=True))
+    inside = [copy for copy in host_device_copies(sdfg) if copy[2] != sdfg.label and {"A", "A_gpu"} == set(copy[:2])]
+    assert not inside, inside
+
+
 @pytest.mark.gpu
 @pytest.mark.parametrize("c", [0, 1, 2, 3])
 def test_the_loop_ending_in_a_conditional_computes_what_numpy_computes(c):
@@ -240,6 +251,44 @@ def conditionals_in_a_row_reference(A: np.ndarray, c: int) -> None:
         A += taken - (IN_A_ROW - taken)
 
 
+def ir_diamonds(count: int):
+    """``(open, tail)`` for one section of ``count`` two-armed conditionals in a row and a last state.
+
+    The shape the IR pass builds for them: each conditional is ``open_if -> arm -> close_if`` twice,
+    and the next conditional hangs off the close node.
+    """
+    sdfg = dace.SDFG("ir_diamonds")
+    section = OffloadingIRNode.new_open_node(sdfg.add_state("section"))
+    previous = section
+    for k in range(count):
+        cond = OffloadingIRNode.new_open_node(sdfg.add_state(f"if_{k}"))
+        previous.append_node(cond)
+        for arm in ("then", "else"):
+            state = OffloadingIRNode.new_state_node(sdfg.add_state(f"{arm}_{k}"), OrderedSet(), OrderedSet())
+            cond.append_node(state)
+            state.append_node(cond.close)
+        previous = cond.close
+    tail = OffloadingIRNode.new_state_node(sdfg.add_state("tail"), OrderedSet(), OrderedSet())
+    previous.append_node(tail)
+    tail.append_node(section.close)
+    return section, tail
+
+
+def test_a_tail_behind_conditionals_in_a_row_is_found_once():
+    """Twenty conditionals are a million routes to the one tail, and the walk listed it once per route."""
+    section, tail = ir_diamonds(20)
+    assert section.get_all_tails() == [tail]
+
+
+@pytest.mark.parametrize("count, one_route", [(0, True), (1, False), (IN_A_ROW, False)])
+def test_a_conditional_makes_a_section_more_than_one_route(count, one_route):
+    """Whether the close node's locations can be read off the section as a straight line: a section
+    with a conditional in it is not one, however its arms meet again, and that is answered without
+    walking every route."""
+    section = ir_diamonds(count)[0]
+    assert section.has_one_route() is one_route
+
+
 def test_conditionals_in_a_row_are_offloaded_and_keep_the_data_on_the_device():
     """The offload finishes, every map is a kernel, and nothing crosses the bus inside the loop."""
     sdfg = offloaded(conditionals_in_a_row.to_sdfg(simplify=True))
@@ -263,7 +312,11 @@ def test_the_offloaded_conditionals_compute_what_numpy_computes(c):
 if __name__ == "__main__":
     test_the_blocks_after_a_conditional_know_where_its_later_arm_left_the_data()
     test_a_loop_ending_in_a_conditional_copies_back_to_the_device_once()
+    test_a_loop_that_only_reads_an_array_on_both_sides_does_not_copy_it()
     test_a_loop_before_a_host_reading_edge_is_followed_by_its_copy_back()
+    test_a_tail_behind_conditionals_in_a_row_is_found_once()
+    for cnt, single in ((0, True), (1, False), (IN_A_ROW, False)):
+        test_a_conditional_makes_a_section_more_than_one_route(cnt, single)
     test_conditionals_in_a_row_are_offloaded_and_keep_the_data_on_the_device()
     if len(sys.argv) > 1 and sys.argv[1] == "gpu":
         test_the_host_read_after_the_conditional_sees_the_device_result()

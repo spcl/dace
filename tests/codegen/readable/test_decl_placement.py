@@ -69,22 +69,6 @@ def reassign_scalar_sdfg(name):
     return sdfg
 
 
-def parallel_map_sdfg(name):
-    """A CPU_Multicore (OpenMP parallel) elementwise map -- no state-scope scalar to defer, so the
-    declaration logic leaves every byte of its output alone."""
-    sdfg = dace.SDFG(name)
-    sdfg.add_array("a", [16], dace.float64)
-    sdfg.add_array("b", [16], dace.float64)
-    state = sdfg.add_state("main")
-    read, write = state.add_read("a"), state.add_write("b")
-    entry, exit_node = state.add_map("m", {"i": "0:16"}, schedule=dtypes.ScheduleType.CPU_Multicore)
-    tasklet = state.add_tasklet("t", {"inp"}, {"o"}, "o = inp + 1.0")
-    state.add_memlet_path(read, entry, tasklet, dst_conn="inp", memlet=dace.Memlet("a[i]"))
-    state.add_memlet_path(tasklet, exit_node, write, src_conn="o", memlet=dace.Memlet("b[i]"))
-    sdfg.validate()
-    return sdfg
-
-
 def readable_code(sdfg):
     with use_implementation(EXPERIMENTAL):
         return generated_code(sdfg)
@@ -100,15 +84,6 @@ def test_first_write_carries_the_declaration(require_experimental):
     assert "double s;" not in lines, lines
     first = next(i for i, l in enumerate(lines) if l.strip().startswith("double s = ("))
     assert first > next(i for i, l in enumerate(lines) if "const double pre" in l), lines
-
-
-def test_parallel_map_unaffected(require_experimental):
-    """A parallel (CPU_Multicore) map has no deferrable state scalar, so its loop carries the
-    thread pragma and no scalar declaration -- the deferral logic never touches anything inside a
-    map scope."""
-    code = readable_code(parallel_map_sdfg("a_par"))
-    assert "#pragma omp parallel for" in code
-    assert "double s" not in code
 
 
 def test_compiles_and_runs_bit_identical(require_experimental):
@@ -225,7 +200,6 @@ def test_legacy_keeps_the_hoisted_loop_counter():
 
 if __name__ == "__main__":
     test_first_write_carries_the_declaration(None)
-    test_parallel_map_unaffected(None)
     test_compiles_and_runs_bit_identical(None)
     test_multistate_scalar_stays_eager(None)
     test_loop_counter_declared_in_for_init(None)

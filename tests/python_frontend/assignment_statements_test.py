@@ -137,42 +137,6 @@ def test_nested_multiple_targets():
 
 
 @dace.program
-def starred_target(a: dace.float32[1]):
-    b, *c, d, e = a, 2 * a, 3 * a, 4 * a, 5 * a, 6 * a
-    return b, c, d, e
-
-
-@pytest.mark.skip("Syntax is not yet supported")
-def test_starred_target():
-    a = np.zeros((1,), dtype=np.float32)
-    a[0] = np.pi
-    b, c, d, e = starred_target(a=a)
-    assert b[0] == np.float32(np.pi)
-    assert c[0] == np.float32(2) * np.float32(np.pi)
-    assert c[1] == np.float32(3) * np.float32(np.pi)
-    assert c[2] == np.float32(4) * np.float32(np.pi)
-    assert d[0] == np.float32(5) * np.float32(np.pi)
-    assert e[0] == np.float32(6) * np.float32(np.pi)
-
-
-mystruct = dace.struct("mystruct", a=dace.int32, b=dace.float32)
-
-
-@dace.program
-def attribute_reference(a: mystruct[1]):
-    a.a[0] = 5
-    a.b[0] = 6
-
-
-@pytest.mark.skip("Syntax is not yet supported")
-def test_attribute_reference():
-    a = np.ndarray((1,), dtype=np.dtype(mystruct.as_ctypes()))
-    attribute_reference(a=a)
-    assert a[0]["a"] == np.int32(5)
-    assert a[0]["b"] == np.float32(6)
-
-
-@dace.program
 def ann_assign_supported_type():
     a: dace.uint16 = 5
     return a
@@ -349,9 +313,6 @@ if __name__ == "__main__":
     test_multiple_targets_unpacking_func()
     test_multiple_targets_unpacking_invalid()
     test_nested_multiple_targets()
-
-    # test_starred_target()
-    # test_attribute_reference()
 
     test_ann_assign_supported_type()
     test_assignment_to_nonexistent_variable()

@@ -298,6 +298,27 @@ def _wrapper_used_symbols(exprs: list[symbolic.SymExpr]) -> set[str]:
     return used
 
 
+def _enclosing_scope_names(parent_state: dace.SDFGState, node: "nodes.Node") -> set[str]:
+    """Scope-bound names enclosing ``node``: map/consume params and dynamic connectors on the
+    state's scope path, plus enclosing loop variables with initializers. Computed once per
+    expansion, never per symbol; a state-local walk plus the CFG path, no global scan."""
+    from dace.sdfg.state import LoopRegion  # avoid import loop: state does not import this module
+    from dace.sdfg.symbol_repo import bound_names as scope_owner_names
+
+    names: set[str] = set()
+    scope = parent_state.scope_dict()
+    entry = scope.get(node)
+    while entry is not None:
+        names.update(scope_owner_names(entry))
+        entry = scope.get(entry)
+    region = parent_state.parent_graph
+    while region is not None and not isinstance(region, dace.SDFG):
+        if isinstance(region, LoopRegion) and region.loop_variable and region.init_statement is not None:
+            names.add(region.loop_variable)
+        region = region.parent_graph
+    return names
+
+
 def _declare_wrapper_symbols(
     wrapper: dace.SDFG, parent_state: dace.SDFGState, node: "CopyLibraryNode", exprs: list[symbolic.SymExpr]
 ) -> None:
@@ -305,8 +326,10 @@ def _declare_wrapper_symbols(
 
     The wrapper is a nested SDFG whose arrays carry collapsed shapes/strides naming the parent's
     symbols (``N``, ``LEN_1D``); leaving them undeclared makes ``add_array`` re-declare them at
-    the default type. Scope-bound names (map/loop iterators, dynamic connectors) are never SDFG
-    symbols, so they are skipped.
+    the default type. A scope-owned name (loop/map iterator) used by a collapsed extent is a
+    mapped-in parameter of the nested copy, declared here with the exact scope dtype and no
+    predicates -- but only when the scope owns it on this node's own path; same-name globals
+    and bindings from other branches keep the warning below.
     """
     # Avoid import loop: symbol_repo imports nodes/state, so read it only here.
     from dace.sdfg.symbol_repo import scope_bound_names
@@ -317,10 +340,26 @@ def _declare_wrapper_symbols(
         return
     scope_names = scope_bound_names(parent_sdfg)
     defined = None
+    scope_here = None
     for name in sorted(used):
         if name in wrapper.symbols or name in wrapper.arrays:
             continue
         if name in scope_names:
+            # Scope-owned on this node's own path (not a same-name global, not another branch's
+            # binding): the nested copy takes it as a parameter at the exact scope dtype. The
+            # scope owns the value and its facts, so no predicates, scale, shape-declared mark
+            # or constants are copied. Anything else keeps the warning below.
+            if defined is None:
+                try:
+                    defined = parent_state.symbols_defined_at(node)
+                except Exception:
+                    defined = {}
+            if scope_here is None:
+                # Runs after symbols_defined_at, whose scope walk warms the state's scope-dict
+                # cache: one graph walk total, never per symbol.
+                scope_here = _enclosing_scope_names(parent_state, node)
+            if name in scope_here and name in defined and defined[name] is not None:
+                wrapper.add_symbol(name, defined[name])
             continue
         if name in parent_sdfg.symbols:
             dtype = parent_sdfg.symbols[name]

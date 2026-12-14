@@ -11,38 +11,6 @@ from dace.transformation.passes.vectorization.utils.name_schemes import (
 )
 
 
-@pytest.mark.parametrize(
-    "chunks", [((0, 0),), ((0, 3),), ((0, 1), (1, 2)), ((0, 0), (1, 1), (2, 7)), ((0, 4), (1, 0), (2, 2))]
-)
-def test_make_multi_parse_chunks_roundtrip(chunks):
-    """``make_multi`` ∘ ``parse_chunks`` is the identity for K ∈ {1, 2, 3}."""
-    encoded = LaneIdScheme.make_multi("foo", chunks)
-    parsed = LaneIdScheme.parse_chunks(encoded)
-    assert parsed is not None
-    base, parsed_chunks = parsed
-    assert base == "foo"
-    assert parsed_chunks == chunks
-
-
-def test_make_multi_empty_yields_base():
-    """``make_multi(base, [])`` is the bare base; no chunk to round-trip."""
-    assert LaneIdScheme.make_multi("foo", []) == "foo"
-    assert LaneIdScheme.parse_chunks("foo") is None
-
-
-def test_parse_chunks_returns_none_for_non_lane_name():
-    """Names that are not lane-encoded parse as ``None``."""
-    assert LaneIdScheme.parse_chunks("just_a_name") is None
-    assert LaneIdScheme.parse_chunks("foo_lane0id_") is None
-    assert LaneIdScheme.parse_chunks("foo_lane0id_x") is None
-
-
-def test_is_lane_fanned_accepts_chunked_laneid():
-    assert LaneIdScheme.is_lane_fanned(LaneIdScheme.make_dim("bar", 0, 3))
-    assert LaneIdScheme.is_lane_fanned(LaneIdScheme.make_multi("bar", [(0, 3)]))
-    assert not LaneIdScheme.is_lane_fanned("plain_name")
-
-
 def test_tile_name_scheme_make_roundtrip():
     """``TileNameScheme.make_*`` produce the canonical suffixes."""
     assert TileNameScheme.make_tile("a") == "a_tile"
@@ -92,14 +60,6 @@ def test_assert_no_laneid_walks_nested_sdfgs():
 
 
 if __name__ == "__main__":
-    test_make_multi_parse_chunks_roundtrip(((0, 0),))
-    test_make_multi_parse_chunks_roundtrip(((0, 3),))
-    test_make_multi_parse_chunks_roundtrip(((0, 1), (1, 2)))
-    test_make_multi_parse_chunks_roundtrip(((0, 0), (1, 1), (2, 7)))
-    test_make_multi_parse_chunks_roundtrip(((0, 4), (1, 0), (2, 2)))
-    test_make_multi_empty_yields_base()
-    test_parse_chunks_returns_none_for_non_lane_name()
-    test_is_lane_fanned_accepts_chunked_laneid()
     test_tile_name_scheme_make_roundtrip()
     test_tile_name_scheme_is_tile_transient()
     test_assert_no_laneid_passes_on_clean_sdfg()

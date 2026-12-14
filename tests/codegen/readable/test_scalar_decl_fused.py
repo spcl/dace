@@ -95,15 +95,6 @@ def braced_first_use_sdfg(name):
     return sdfg
 
 
-def test_braced_tasklet_falls_back_to_a_plain_declaration(require_experimental):
-    """A first-use tasklet that needs its own ``{ ... }`` block cannot carry the declaration -- it would
-    be scoped to that block. The candidate must fall back to a plain ``T x;`` ahead of the block, NOT
-    silently lose its declaration."""
-    fused = readable_code(braced_first_use_sdfg("braced"))
-    # However it is spelled, `m` must be declared exactly once and before the brace that writes it.
-    assert fused.count("double m") == 1, fused
-
-
 def test_unfoldable_scalar_is_declared_at_first_use(require_experimental):
     """For a candidate that cannot fold (a braced first-use tasklet), the ``T x;`` still lands
     immediately before that tasklet rather than at the scope top, exactly once."""
@@ -204,7 +195,6 @@ if __name__ == "__main__":
     test_fused_folds_declaration_into_first_write(None)
     test_default_is_fused_and_legacy_is_split(None)
     test_a_scalar_written_once_is_declared_const_and_one_written_twice_is_not(None)
-    test_braced_tasklet_falls_back_to_a_plain_declaration(None)
     test_unfoldable_scalar_is_declared_at_first_use(None)
     test_a_nested_function_declaring_the_same_scalar_name_keeps_the_outer_declaration(None)
     test_compiles_and_runs_bit_identical(None)

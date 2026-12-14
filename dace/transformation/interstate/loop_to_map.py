@@ -30,6 +30,7 @@ from dace.sdfg import utils as sdutil
 from dace.sdfg.analysis import cfg as cfg_analysis
 from dace.sdfg.narrowing import as_basic
 from dace.sdfg.propagation import align_memlet, propagate_memlet, propagate_subset
+from dace.sdfg.scope import is_devicelevel_gpu
 from dace.sdfg.sdfg import interstate_bound_names, scope_bound_names
 from dace.sdfg.state import (
     AbstractControlFlowRegion,
@@ -3059,6 +3060,40 @@ def whole_container(sdfg: sd.SDFG, inner: memlet.Memlet) -> memlet.Memlet:
     return outer
 
 
+def library_lowers_externally(library: nodes.LibraryNode, state: SDFGState, sdfg: SDFG) -> bool:
+    implementation = library.implementation
+    if implementation is None:
+        name = getattr(type(library), "_dace_library_name", "")
+        try:
+            if Config.get("library", name, "override"):
+                implementation = Config.get("library", name, "default_implementation")
+        except KeyError:
+            pass
+    if implementation is None:
+        implementation = type(library).default_implementation
+    if implementation is None:
+        try:
+            import dace.library  # Avoid cyclic dependency
+
+            implementation = dace.library._DACE_REGISTERED_LIBRARIES[
+                getattr(type(library), "_dace_library_name", "")
+            ].default_implementation
+        except (KeyError, AttributeError):
+            pass
+    if implementation is None:
+        try:
+            implementation = Config.get(
+                "library", getattr(type(library), "_dace_library_name", ""), "default_implementation"
+            )
+        except KeyError:
+            pass
+    if implementation in ("pure", "sequential", "rowwise", "CPU", "Auto", "TTGT"):
+        return False
+    if implementation is None or implementation == "specialize":
+        return library.schedule in dtypes.GPU_SCHEDULES or is_devicelevel_gpu(sdfg, state, library)
+    return True
+
+
 class LoopLift:
     """The probe and the rewrite that turn one loop into a map, without the transformation machinery: set
     :attr:`loop`, ask :meth:`probe`, then :meth:`rewrite`. :class:`LoopToMap` is the transformation over them."""
@@ -3246,9 +3281,11 @@ class LoopLift:
             for loop_state in loop_states:
                 if any(isinstance(n.desc(sdfg), dt.StructureView) for n in loop_state.data_nodes()):
                     return refuse(Refusal.UNSUPPORTED_BODY, f"loop body contains a StructureView in state {loop_state}")
-        # Does not privatize symbolic-size transients of external/BLAS library nodes (doitgen's GPU regression);
-        # standard parallel primitives (Reduce, Scan, StateScan) have loop/block-scoped expansions that canonicalize
-        # lifts inside outer maps (lavamd boxes, s126, batched_dfa).
+        # A symbolic-size transient only blocks the lift for an external lowering with a fixed
+        # workspace (doitgen's GPU regression); inline CPU lowerings (and unresolved autos on the
+        # host, resolved like the actual expansion) privatize it per iteration. Reduce/Scan/StateScan
+        # expand in loop/block scope already, so they stay exempt (lavamd boxes, s126, batched_dfa).
+        decided: dict[int, bool] = {}
         for loop_state in loop_states:
             for edge in loop_state.edges():
                 library = edge.src if isinstance(edge.src, nodes.LibraryNode) else edge.dst
@@ -3260,9 +3297,14 @@ class LoopLift:
                     and access.desc(sdfg).transient
                     and any(not isinstance(size, (int, sp.Integer)) for size in access.desc(sdfg).shape)
                 ):
-                    return refuse(
-                        Refusal.UNSUPPORTED_BODY, f"library node {library} uses symbolic-size transient {access.data}"
-                    )
+                    key = id(library)
+                    if key not in decided:
+                        decided[key] = library_lowers_externally(library, loop_state, sdfg)
+                    if decided[key]:
+                        return refuse(
+                            Refusal.UNSUPPORTED_BODY,
+                            f"library node {library} uses symbolic-size transient {access.data}",
+                        )
 
         # A loop that provably runs at most once carries no cross-iteration dependence, so it is
         # trivially DOALL -- accept here, skipping the dependence analysis below (which a clamped

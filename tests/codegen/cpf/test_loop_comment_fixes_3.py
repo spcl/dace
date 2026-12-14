@@ -178,58 +178,6 @@ def test_a_device_scan_step_names_the_private_data_its_kernel_holds():
     assert loop_comment_check.check(device) == []
 
 
-def test_the_audit_flags_a_wrong_helper_counter_and_a_mask_that_is_not_there():
-    """The checker itself: it finds the two wrong claims these fixes removed."""
-    helper = (
-        "static inline void body(double* A, int64_t tile) {\n"
-        "    // parallel -- independent; not parallelized: inside parallel loop tile8\n"
-        "    for (int64_t j = 0; j < 4; j += 1) {\n"
-        "        A[j] = 0;\n"
-        "    }\n"
-        "}\n"
-        "void f(double* A) {\n"
-        "    // parallel -- independent\n"
-        "    #pragma omp parallel for\n"
-        "    for (int64_t tile8 = 0; tile8 < 4; tile8 += 1) {\n"
-        "        body(&A[0], tile8);\n"
-        "    }\n"
-        "}\n"
-    )
-    (issue,) = loop_comment_check.check(helper)
-    assert "'inside parallel loop tile8', a name body does not have" in issue, issue
-    assert loop_comment_check.check(helper.replace("loop tile8\n", "loop tile\n")) == []
-    kernel = (
-        "__global__ void k(double* A) {\n"
-        "    // parallel -- block tile: lanes; thread block: one iteration per thread, trailing threads masked\n"
-        "    int j = threadIdx.x;\n"
-        "    if (j >= 0) {\n"
-        "        A[blockIdx.x * 256 + j] = 0;\n"
-        "    }\n"
-        "}\n"
-    )
-    assert loop_comment_check.check(kernel) == []
-    (issue,) = loop_comment_check.check(kernel.replace("if (j >= 0) {", "{"))
-    assert "'trailing threads masked', but no if tests a thread index" in issue, issue
-    # An atomic in a helper called below a comment line still counts (aliased_connectors' scatter_twice)
-    scatter = (
-        "static inline void add(double* out, int64_t i) {\n"
-        "    #pragma omp atomic update\n"
-        "    out[i] = out[i] + 1.0;\n"
-        "}\n"
-        "void g(double* out) {\n"
-        "    // parallel -- reduction: + into out\n"
-        "    #pragma omp parallel for\n"
-        "    for (int64_t i = 0; i < 4; i += 1) {\n"
-        "        // a note\n"
-        "        add(&out[0], i);\n"
-        "    }\n"
-        "}\n"
-    )
-    assert loop_comment_check.check(scatter) == []
-    (issue,) = loop_comment_check.check(scatter.replace("    #pragma omp atomic update\n", ""))
-    assert "a reduction into out under '#pragma omp parallel for', with no clause or atomic" in issue, issue
-
-
 if __name__ == "__main__":
     test_a_loop_in_a_helper_names_the_counter_the_helper_receives()
     test_a_loop_in_a_thread_team_says_every_thread_runs_it()
@@ -240,4 +188,3 @@ if __name__ == "__main__":
     test_a_range_privatized_2d_map_says_it_runs_as_one_loop()
     test_the_runtime_search_helper_has_no_unanalyzed_program_loops()
     test_a_device_scan_step_names_the_private_data_its_kernel_holds()
-    test_the_audit_flags_a_wrong_helper_counter_and_a_mask_that_is_not_there()

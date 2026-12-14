@@ -1,20 +1,13 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
-"""The two GPU-vectorizer reports that arrived against float16 input, end to end and numerically.
+"""The GPU-vectorizer ``vadv`` float16 report, end to end and numerically.
 
-Both were compile-time failures, and both were fixed against the emitted text rather than a number:
+``vadv`` with one ``float16`` field takes the tile path, where ``MoveArrayOutOfKernel`` prefixed
+per-iteration indices onto memlets in nested SDFGs whose descriptor it never reshaped, and
+validation rejected a rank-3 memlet on a rank-2 descriptor.
 
-  * ``np.where(x > 0, 0.0, x)`` on a ``float16`` array reaches codegen as ``ITE(c, 0.0, x)``. The
-    literal arm carries no edge, so nothing cast it, and the scalar tail of a vectorized map emits a
-    ternary whose ``std::common_type<double, dace::float16>`` does not exist.
-  * ``vadv`` with one ``float16`` field takes the tile path, where ``MoveArrayOutOfKernel`` prefixed
-    per-iteration indices onto memlets in nested SDFGs whose descriptor it never reshaped, and
-    validation rejected a rank-3 memlet on a rank-2 descriptor.
-
-What neither had was a RESULT. A cast placed at the wrong precision, or a lifted array whose slice
-selects the wrong iteration, compiles and validates perfectly and answers with the wrong numbers, so
-these run the programs and check what came back. Each is compared against the same computation
-carried out on the host in the same precisions -- numpy's float16 is the CPU emulation of the
-storage type the device path uses natively.
+This runs the program and checks what came back against the same computation carried out on the
+host in the same precisions -- numpy's float16 is the CPU emulation of the storage type the device
+path uses natively.
 """
 
 import numpy as np
@@ -28,14 +21,9 @@ from dace.transformation.passes.vectorization.config import VectorizeConfig
 from dace.transformation.passes.vectorization.enums import RemainderStrategy
 from dace.transformation.passes.vectorization.vectorize_multi_dim import VectorizeGPUMultiDim
 
-#: Both programs are about float16, so the module carries the marker the dedicated fp16 CI leg
+#: This program is about float16, so the module carries the marker the dedicated fp16 CI leg
 #: selects on, next to the ``gpu`` marker the GPU legs select on.
 pytestmark = pytest.mark.fp16
-
-#: One unit in the last place of the storage type, relative. A select copies its operand across
-#: unchanged, so the tolerance only has to absorb a rounding that the two paths could disagree on
-#: at all -- anything larger is a narrowing, which is the class of bug this file exists for.
-FP16_ULP = float(np.finfo(np.float16).eps)
 
 #: vadv accumulates in float64 and reads ``u_pos`` in float16. The device path fuses and vectorizes
 #: what the host reference evaluates one statement at a time, so the two disagree by float64
@@ -43,13 +31,7 @@ FP16_ULP = float(np.finfo(np.float16).eps)
 #: difference.
 VADV_RTOL = 1e-11
 
-N = dace.symbol("N")
 I, J, K = (dace.symbol(s, dtype=dace.int64) for s in ("I", "J", "K"))
-
-
-@dace.program
-def where_over_fp16(x: dace.float16[N], y: dace.float16[N]):
-    y[:] = np.where(x > 0, 0.0, x)
 
 
 @dace.program
@@ -127,22 +109,6 @@ def vadv_with_an_fp16_field(
         utens_stage[:, :, k] = dtr_stage * (datacol - u_pos[:, :, k])
 
 
-def vectorized_where(n: int) -> dace.SDFG:
-    """``where_over_fp16`` specialized to ``n``, offloaded, and vectorized at half2 width.
-
-    :param n: The extent to specialize to.
-    :returns: The vectorized SDFG, ready to compile.
-    """
-    sdfg = where_over_fp16.to_sdfg(simplify=True)
-    sdfg.specialize({"N": n})
-    sdfg.apply_gpu_transformations()
-    sdfg.simplify()
-    VectorizeGPUMultiDim(VectorizeConfig(widths=(2,), remainder_strategy=RemainderStrategy.BRANCHED_TAIL)).apply_pass(
-        sdfg, {}
-    )
-    return sdfg
-
-
 def vectorized_vadv(extents: dict) -> dace.SDFG:
     """``vadv_with_an_fp16_field`` through the pipeline the report used, ending in the vectorizer.
 
@@ -161,25 +127,6 @@ def vectorized_vadv(extents: dict) -> dace.SDFG:
         sdfg, {}
     )
     return sdfg
-
-
-@pytest.mark.gpu
-@pytest.mark.parametrize("n", [1024, 1025])
-def test_a_where_over_fp16_selects_the_same_values_the_host_does(n):
-    """The blend keeps every operand it selects, at both an even extent and an odd one.
-
-    The odd extent is the point: the remainder lane is the scalar tail, which is the arm that failed
-    to compile and the only arm the tile assertions never look at.
-    """
-    x = np.linspace(-4.0, 4.0, n).astype(np.float16)
-    y = np.zeros(n, dtype=np.float16)
-
-    vectorized_where(n)(x=x, y=y)
-
-    reference = np.where(x > np.float16(0), np.float16(0), x)
-    assert np.allclose(y.astype(np.float64), reference.astype(np.float64), rtol=FP16_ULP, atol=0.0), (
-        f"{int((y != reference).sum())} of {n} lanes differ from the host select"
-    )
 
 
 @pytest.mark.gpu
@@ -210,6 +157,4 @@ def test_vadv_with_an_fp16_field_matches_the_host_reference():
 
 
 if __name__ == "__main__":
-    test_a_where_over_fp16_selects_the_same_values_the_host_does(1024)
-    test_a_where_over_fp16_selects_the_same_values_the_host_does(1025)
     test_vadv_with_an_fp16_field_matches_the_host_reference()

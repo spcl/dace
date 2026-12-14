@@ -103,7 +103,7 @@ class InfluenceGraph:
         for node in state.nodes():
             if isinstance(node, nodes.AccessNode):
                 for edge in state.out_edges(node):
-                    if isinstance(edge.dst, nodes.AccessNode):
+                    if isinstance(edge.dst, nodes.AccessNode) and not edge.data.is_empty():
                         self.flow((sid, node.data), (sid, edge.dst.data))
             elif isinstance(node, nodes.MapEntry):
                 for edge in state.in_edges(node):

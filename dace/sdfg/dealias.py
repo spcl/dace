@@ -1468,11 +1468,10 @@ def integrate_nested_sdfg(sdfg: SDFG, symbols: SymbolResolver | None = None):
         # this SDFG's own containers, symbols and constants, so a fallback name could still land
         # on a map parameter or on a name a descendant already uses.
         new_parent_name = utils.find_new_name(parent_name, taken_names)
-        # Adopted descriptors are written in the parent's symbols, which the nested SDFG may
-        # not declare yet; add_datadesc then re-declares them at the default type (an error
-        # under -W error). The symbol-mapping loop at the end only runs after. Scope-bound
-        # names are never SDFG symbols. One descriptor walk per adopted container; parent
-        # tables are dict lookups, never per-symbol graph walks.
+        # Adopted descriptors are written in the parent's symbols: declare them here, since
+        # add_datadesc re-declares missing ones at the default type and the symbol-mapping loop
+        # runs only after. Scope-bound names are never SDFG symbols; parent tables are dict
+        # lookups, so this is one descriptor walk per adopted container, never per-symbol walks.
         for sym in sorted(parent_desc.free_symbols, key=str):
             if not isinstance(sym, symbolic.symbol):
                 continue

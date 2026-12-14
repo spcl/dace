@@ -121,6 +121,7 @@ def _assert_single_sum_reduce_identity_none(sdfg: dace.SDFG, prefer: str = "redu
 def test_sdfg_api_sum_reduction_is_lifted(prefer):
     """Hand-built ``for i in range(N): A[0] = A[0] + B[i]``."""
     sdfg = dace.SDFG("sum_reduce_api")
+    sdfg.add_symbol("N", dace.int64)
     sdfg.add_array("A", [1], dace.float64)
     sdfg.add_array("B", [N], dace.float64)
 
@@ -130,7 +131,7 @@ def test_sdfg_api_sum_reduction_is_lifted(prefer):
     body = loop.add_state("body", is_start_block=True)
     acc_r = body.add_read("A")
     arr_r = body.add_read("B")
-    task = body.add_tasklet("add", {"in_a", "in_b"}, {"out"}, "out = in_a + in_b")
+    task = body.add_tasklet("add", {"in_a": None, "in_b": None}, {"out": None}, "out = in_a + in_b")
     acc_w = body.add_write("A")
     body.add_edge(acc_r, None, task, "in_a", mm.Memlet("A[0]"))
     body.add_edge(arr_r, None, task, "in_b", mm.Memlet("B[i]"))
@@ -270,6 +271,7 @@ def _build_interstate_reduction_sdfg(offset_expr: str):
     """Loop body = 2 empty states + interstate edge ``{accum: accum + B[<offset>]}``."""
     sdfg = dace.SDFG(f"interstate_sum_{offset_expr.replace(' ', '').replace('-', 'm')}")
     sdfg.add_symbol("accum", dace.float64)
+    sdfg.add_symbol("N", dace.int64)
     sdfg.add_array("B", [N], dace.float64)
 
     pre = sdfg.add_state("pre", is_start_block=True)
@@ -302,6 +304,7 @@ def _build_conditional_minmax_sdfg(cond_expr: str):
     safe = "".join(c if c.isalnum() else "_" for c in cond_expr)
     sdfg = dace.SDFG(f"interstate_cond_{safe}")
     sdfg.add_symbol("accum", dace.float64)
+    sdfg.add_symbol("N", dace.int64)
     sdfg.add_array("B", [N], dace.float64)
 
     pre = sdfg.add_state("pre", is_start_block=True)
@@ -370,6 +373,7 @@ def test_conditional_interstate_unrelated_array_is_not_lifted():
     prefer = _MATCHER_ONLY_MODE
     sdfg = dace.SDFG("interstate_cond_mismatched")
     sdfg.add_symbol("accum", dace.float64)
+    sdfg.add_symbol("N", dace.int64)
     sdfg.add_array("B", [N], dace.float64)
     sdfg.add_array("C", [N], dace.float64)
     pre = sdfg.add_state("pre", is_start_block=True)
@@ -396,6 +400,7 @@ def _build_interstate_binop_sdfg(rhs_expr: str, accum_dtype=dace.int32, arr_dtyp
     safe = "".join(c if c.isalnum() else "_" for c in rhs_expr)
     sdfg = dace.SDFG(f"interstate_binop_{safe}")
     sdfg.add_symbol("accum", accum_dtype)
+    sdfg.add_symbol("N", dace.int64)
     sdfg.add_array("B", [N], arr_dtype)
     pre = sdfg.add_state("pre", is_start_block=True)
     loop = LoopRegion("loop", condition_expr="i < N", loop_var="i", initialize_expr="i = 0", update_expr="i = i + 1")
@@ -471,6 +476,7 @@ def test_tasklet_body_boolop_or_is_lifted():
     """
     prefer = _MATCHER_ONLY_MODE
     sdfg = dace.SDFG("tasklet_boolop_or")
+    sdfg.add_symbol("N", dace.int64)
     sdfg.add_array("A", [1], dace.int32)
     sdfg.add_array("B", [N], dace.int32)
     loop = LoopRegion("loop", condition_expr="i < N", loop_var="i", initialize_expr="i = 0", update_expr="i = i + 1")
@@ -479,7 +485,7 @@ def test_tasklet_body_boolop_or_is_lifted():
     r_a = state.add_read("A")
     r_b = state.add_read("B")
     w_a = state.add_write("A")
-    t = state.add_tasklet("or_t", {"a", "b"}, {"o"}, "o = a or b")
+    t = state.add_tasklet("or_t", {"a": None, "b": None}, {"o": None}, "o = a or b")
     state.add_edge(r_a, None, t, "a", mm.Memlet("A[0]"))
     state.add_edge(r_b, None, t, "b", mm.Memlet("B[i]"))
     state.add_edge(t, "o", w_a, None, mm.Memlet("A[0]"))
@@ -496,6 +502,7 @@ def _build_any_pattern_sdfg(assign_const: str = "1", guard: str = "B[i] == 1"):
     ConditionalBlock on an array element, with a constant-RHS assignment to
     a symbol."""
     sdfg = dace.SDFG(f"any_pattern_{assign_const}")
+    sdfg.add_symbol("N", dace.int64)
     sdfg.add_symbol("tmp_call_13", dace.int32)
     sdfg.add_array("B", [N], dace.int32)
     pre = sdfg.add_state("pre", is_start_block=True)
@@ -693,6 +700,7 @@ def _build_interstate_edge_sum_sdfg(start: int, step: int):
     """``for i in range(start, N, step): accum = accum + B[i]``, drained into ``result[0]``."""
     sdfg = dace.SDFG(f"interstate_sum_strided_{start}_{step}")
     sdfg.add_symbol("accum", dace.float64)
+    sdfg.add_symbol("N", dace.int64)
     sdfg.add_array("B", [N], dace.float64)
     sdfg.add_array("result", [1], dace.float64)
     pre = sdfg.add_state("pre", is_start_block=True)
@@ -742,6 +750,7 @@ def _build_conditional_interstate_max_sdfg(start: int, step: int):
     """``for i in range(start, N, step): if B[i] > accum: accum = B[i]``, drained into ``result[0]``."""
     sdfg = dace.SDFG(f"interstate_cond_max_strided_{start}_{step}")
     sdfg.add_symbol("accum", dace.float64)
+    sdfg.add_symbol("N", dace.int64)
     sdfg.add_array("B", [N], dace.float64)
     sdfg.add_array("result", [1], dace.float64)
     pre = sdfg.add_state("pre", is_start_block=True)
@@ -1204,6 +1213,7 @@ def _build_scalarised_scan_writeback(n_sym=N):
     every iteration -- a per-iteration output a single ``Reduce`` cannot reproduce.
     """
     sdfg = dace.SDFG("scalarised_scan_writeback")
+    sdfg.add_symbol("N", dace.int64)
     sdfg.add_array("A", [n_sym], dace.float64)
     sdfg.add_scalar("c", dace.float64, transient=True)
 
@@ -1217,7 +1227,7 @@ def _build_scalarised_scan_writeback(n_sym=N):
     sdfg.add_edge(pre, loop, dace.InterstateEdge())
 
     body = loop.add_state("body", is_start_block=True)
-    t = body.add_tasklet("acc", {"cin", "ain"}, {"cout"}, "cout = cin + ain")
+    t = body.add_tasklet("acc", {"cin": None, "ain": None}, {"cout": None}, "cout = cin + ain")
     c_w = body.add_write("c")
     body.add_edge(body.add_read("c"), None, t, "cin", mm.Memlet("c[0]"))
     body.add_edge(body.add_read("A"), None, t, "ain", mm.Memlet("A[i]"))
@@ -1284,6 +1294,7 @@ def _build_transient_scan_writeback(n_sym=N):
     flux double-buffer, whose ``ZPFPLSX`` carry is a transient scratch array.
     """
     sdfg = dace.SDFG("transient_scan_writeback")
+    sdfg.add_symbol("N", dace.int64)
     sdfg.add_array("A", [n_sym], dace.float64)
     sdfg.add_array("ZP", [n_sym], dace.float64, transient=True)
     sdfg.add_scalar("c", dace.float64, transient=True)
@@ -1295,7 +1306,7 @@ def _build_transient_scan_writeback(n_sym=N):
     sdfg.add_node(loop)
     sdfg.add_edge(pre, loop, dace.InterstateEdge())
     body = loop.add_state("body", is_start_block=True)
-    t = body.add_tasklet("acc", {"cin", "ain"}, {"cout"}, "cout = cin + ain")
+    t = body.add_tasklet("acc", {"cin": None, "ain": None}, {"cout": None}, "cout = cin + ain")
     cw = body.add_write("c")
     body.add_edge(body.add_read("c"), None, t, "cin", mm.Memlet("c[0]"))
     body.add_edge(body.add_read("A"), None, t, "ain", mm.Memlet("A[i]"))
@@ -1315,6 +1326,7 @@ def _build_double_buffer_scan_writeback(n_sym=N):
     could not see.
     """
     sdfg = dace.SDFG("double_buffer_scan_writeback")
+    sdfg.add_symbol("N", dace.int64)
     sdfg.add_array("A", [n_sym], dace.float64)
     sdfg.add_array("ZP", [2], dace.float64, transient=True)
     sdfg.add_scalar("c", dace.float64, transient=True)
@@ -1326,7 +1338,7 @@ def _build_double_buffer_scan_writeback(n_sym=N):
     sdfg.add_node(loop)
     sdfg.add_edge(pre, loop, dace.InterstateEdge())
     body = loop.add_state("body", is_start_block=True)
-    t = body.add_tasklet("acc", {"cin", "ain"}, {"cout"}, "cout = cin + ain")
+    t = body.add_tasklet("acc", {"cin": None, "ain": None}, {"cout": None}, "cout = cin + ain")
     cw = body.add_write("c")
     body.add_edge(body.add_read("c"), None, t, "cin", mm.Memlet("c[0]"))
     body.add_edge(body.add_read("A"), None, t, "ain", mm.Memlet("A[i]"))
@@ -1598,7 +1610,7 @@ def test_an_input_wider_than_the_accumulator_stays_a_loop():
     loop = LoopRegion("scale", "i < 4", "i", "i = 0", "i = i + 1")
     sdfg.add_node(loop, is_start_block=True)
     body = loop.add_state("body", is_start_block=True)
-    update = body.add_tasklet("update", {"c", "x"}, {"o"}, "o = c * x")
+    update = body.add_tasklet("update", {"c": None, "x": None}, {"o": None}, "o = c * x")
     body.add_edge(body.add_read("acc"), None, update, "c", dace.Memlet("acc[0]"))
     body.add_edge(body.add_read("a"), None, update, "x", dace.Memlet("a[i]"))
     body.add_edge(update, "o", body.add_write("acc"), None, dace.Memlet("acc[0]"))
@@ -1865,6 +1877,7 @@ def _add_accumulate_states(loop: LoopRegion, terms: int, first: bool):
 def _chain_scaffold(label: str, terms: int):
     """The arrays, a ``pre`` state, and an empty ``jl`` loop -- shared by both shapes below."""
     sdfg = dace.SDFG(label)
+    sdfg.add_symbol("N", dace.int64)
     sdfg.add_array("src", [terms, N], dace.float64)
     sdfg.add_array("base", [N], dace.float64)
     sdfg.add_array("out", [N], dace.float64)
@@ -2007,6 +2020,7 @@ def wcr_write_beside_plain_chain_loop() -> dace.SDFG:
     was collapsed to a WCR write. The others stay plain read-modify-write chains on the same slot.
     """
     sdfg = dace.SDFG("wcr_write_beside_plain_chain")
+    sdfg.add_symbol("N", dace.int64)
     sdfg.add_array("src", [2, N], dace.float64)
     sdfg.add_array("acc", [1], dace.float64)
     loop = LoopRegion(
@@ -2059,6 +2073,7 @@ def wcr_write_beside_a_read_of_other_elements_loop() -> dace.SDFG:
     ``a[i]`` slot it accumulates into.
     """
     sdfg = dace.SDFG("wcr_write_beside_other_elements")
+    sdfg.add_symbol("N", dace.int64)
     sdfg.add_array("a", [N], dace.float64)
     sdfg.add_array("bb", [N], dace.float64)
     sdfg.add_symbol("i", dace.int64)

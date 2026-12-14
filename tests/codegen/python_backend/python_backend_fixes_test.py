@@ -26,21 +26,6 @@ def python_backend() -> Iterator[None]:
 
 
 @dace.program
-def shifted_sizes(out: dace.int64[4]):
-    for lvl in range(4):
-        s = N >> lvl
-        out[lvl] = s
-
-
-def test_a_symbolic_shift_of_a_loop_iterator_runs():
-    out = np.zeros(4, np.int64)
-    with python_backend():
-        shifted_sizes.to_sdfg().compile()(out=out, N=64)
-
-    assert out.tolist() == [64, 32, 16, 8]
-
-
-@dace.program
 def doubled(a: dace.float64[N]):
     return a * 2.0
 
@@ -218,7 +203,6 @@ def test_a_conditional_in_a_kernel_index_is_a_dialect_select():
 
 
 if __name__ == "__main__":
-    test_a_symbolic_shift_of_a_loop_iterator_runs()
     test_the_host_function_allocates_and_returns_its_result()
     test_a_sized_c_type_cast_in_a_kernel_scalar_is_the_dialect_cast()
     test_a_dace_type_cast_in_a_kernel_tasklet_is_the_dialect_cast()

@@ -43,9 +43,32 @@ def test_every_branch_mode_runs_on_an_empty_sdfg(branch_mode, remainder):
     assert config.branch_mode is branch_mode
 
 
+def test_orchestrator_rejects_non_power_of_two():
+    """Locked: every width must be a power of 2."""
+    with pytest.raises(NotImplementedError, match="power of 2"):
+        VectorizeCPUMultiDim(VectorizeConfig(widths=(3,)))
+    with pytest.raises(NotImplementedError, match="power of 2"):
+        VectorizeCPUMultiDim(VectorizeConfig(widths=(8, 6)))
+
+
+def test_orchestrator_rejects_avx512_innermost_not_8_aligned():
+    """AVX-512 requires ``widths[-1] % 8 == 0``."""
+    with pytest.raises(NotImplementedError, match="widths\\[-1\\] %% 8 == 0|widths\\[-1\\] % 8 == 0"):
+        VectorizeCPUMultiDim(VectorizeConfig(widths=(4,), target_isa=ISA.AVX512))
+
+
+def test_orchestrator_rejects_a_target_isa_that_is_not_an_isa_member():
+    """``VectorizeConfig`` takes knob enum members only; a string, even a member's name, is refused."""
+    with pytest.raises(TypeError, match="target_isa must be a ISA member"):
+        VectorizeConfig(widths=(8,), target_isa="AVX512")
+
+
 if __name__ == "__main__":
     test_an_empty_sdfg_is_left_unchanged_and_reported_untiled()
     test_a_tile_rank_outside_one_to_three_is_refused((), 0)
     test_a_tile_rank_outside_one_to_three_is_refused((8, 8, 8, 8), 4)
     test_every_branch_mode_runs_on_an_empty_sdfg(BranchMode.MERGE, RemainderStrategy.SCALAR_POSTAMBLE)
     test_every_branch_mode_runs_on_an_empty_sdfg(BranchMode.FP_FACTOR, RemainderStrategy.SCALAR_POSTAMBLE)
+    test_orchestrator_rejects_non_power_of_two()
+    test_orchestrator_rejects_avx512_innermost_not_8_aligned()
+    test_orchestrator_rejects_a_target_isa_that_is_not_an_isa_member()

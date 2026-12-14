@@ -76,7 +76,7 @@ def _get_complex_expression_sdfg(some_scalars: bool = False):
     )
     sdfg.add_array("zqx", (5, 5, 2), dace.float64, dace.dtypes.StorageType.Default, transient=False)
 
-    t = state1.add_tasklet("t", {"_in1", "_in2", "_in3", "_in4", "_in5"}, {"_out"}, lhs + " = " + rhs)
+    t = state1.add_tasklet("t", ["_in1", "_in2", "_in3", "_in4", "_in5"], {"_out"}, lhs + " = " + rhs)
 
     ramin = state1.add_access("ramin")
     rlmin = state1.add_access("rlmin")
@@ -316,16 +316,16 @@ def _generate_double_tasklet_sdfg(expression_strs: tuple[str, str]) -> dace.SDFG
     added_tasklets = list()
     for i, expression_str in enumerate(expression_strs):
         lhs_vars, rhs_vars = _get_vars(expression_str)
-        lhs_access = {f"{lhs_var}" for lhs_var in lhs_vars}
-        rhs_access = {f"{rhs_var}" for rhs_var in rhs_vars}
+        lhs_access = [f"{lhs_var}" for lhs_var in lhs_vars]
+        rhs_access = [f"{rhs_var}" for rhs_var in rhs_vars]
 
         t = state.add_tasklet(name=f"t{i}", inputs=rhs_access, outputs=lhs_access, code=expression_str)
         added_tasklets.append(t)
 
     for i, expression_str in enumerate(expression_strs):
         lhs_vars, rhs_vars = _get_vars(expression_str)
-        lhs_access = {f"{lhs_var}" for lhs_var in lhs_vars}
-        rhs_access = {f"{rhs_var}" for rhs_var in rhs_vars}
+        lhs_access = [f"{lhs_var}" for lhs_var in lhs_vars]
+        rhs_access = [f"{rhs_var}" for rhs_var in rhs_vars]
 
         t = added_tasklets[i]
 
@@ -497,7 +497,7 @@ def test_split_does_not_treat_ite_as_variable(body: str, inputs: set):
     state = sdfg.add_state("main")
     for arr in sorted(inputs) + ["_o"]:
         sdfg.add_array(arr + "_ARR", shape=(1,), dtype=dace.float64, transient=False)
-    t = state.add_tasklet(name="t_ite", inputs=set(inputs), outputs={"_o"}, code=body)
+    t = state.add_tasklet(name="t_ite", inputs=list(inputs), outputs={"_o"}, code=body)
     for c in sorted(inputs):
         state.add_edge(state.add_access(f"{c}_ARR"), None, t, c, dace.Memlet(f"{c}_ARR[0]"))
     state.add_edge(t, "_o", state.add_access("_o_ARR"), None, dace.Memlet("_o_ARR[0]"))
@@ -534,7 +534,7 @@ def test_split_comparison_intermediate_is_bool():
     for arr in ("_a", "_c", "_b"):
         sdfg.add_array(arr + "_ARR", shape=(1,), dtype=dace.float64, transient=False)
     state = sdfg.add_state("main")
-    t = state.add_tasklet("t", {"_a", "_c"}, {"_b"}, "_b = _c if (_a > 0.0) else 0.0")
+    t = state.add_tasklet("t", ["_a", "_c"], ["_b"], "_b = _c if (_a > 0.0) else 0.0")
     state.add_edge(state.add_access("_a_ARR"), None, t, "_a", dace.Memlet("_a_ARR[0]"))
     state.add_edge(state.add_access("_c_ARR"), None, t, "_c", dace.Memlet("_c_ARR[0]"))
     state.add_edge(t, "_b", state.add_access("_b_ARR"), None, dace.Memlet("_b_ARR[0]"))
@@ -777,7 +777,7 @@ def _get_sdfg_with_symbol_use_in_tasklet() -> dace.SDFG:
     sdfg.add_array("B", shape=(1,), dtype=dace.float64, transient=False)
     sdfg.add_array("C", shape=(1,), dtype=dace.float64, transient=False)
 
-    t = state.add_tasklet(name="t1", inputs={"_in1", "_in2"}, outputs={"_out1"}, code="_out1 = _in1 + _in2 + zfac")
+    t = state.add_tasklet(name="t1", inputs=["_in1", "_in2"], outputs=["_out1"], code="_out1 = _in1 + _in2 + zfac")
     a = state.add_access("A")
     b = state.add_access("B")
     c = state.add_access("C")
@@ -1140,7 +1140,7 @@ def test_split_function_call_intermediate_uses_operand_type():
     sdfg.add_array("b_ARR", (1,), dace.float64, transient=False)
     sdfg.add_array("o_ARR", (1,), dace.float64, transient=False)
     state = sdfg.add_state("main")
-    t = state.add_tasklet("t", {"a", "b"}, {"o"}, "o = tanh(a) + b")
+    t = state.add_tasklet("t", ["a", "b"], ["o"], "o = tanh(a) + b")
     state.add_edge(state.add_access("a_ARR"), None, t, "a", dace.Memlet("a_ARR[0]"))
     state.add_edge(state.add_access("b_ARR"), None, t, "b", dace.Memlet("b_ARR[0]"))
     state.add_edge(t, "o", state.add_access("o_ARR"), None, dace.Memlet("o_ARR[0]"))
@@ -1235,7 +1235,7 @@ def test_split_keeps_tasklet_the_splitter_declines(body: str):
     state = sdfg.add_state("main", is_start_block=True)
     for name in ("_in_a", "_in_b", "_in_c", "_out"):
         sdfg.add_array(f"{name}_ARR", shape=(1,), dtype=dace.float64)
-    t = state.add_tasklet(name="declined", inputs={"_in_a", "_in_b", "_in_c"}, outputs={"_out"}, code=body)
+    t = state.add_tasklet(name="declined", inputs=["_in_a", "_in_b", "_in_c"], outputs=["_out"], code=body)
     for conn in ("_in_a", "_in_b", "_in_c"):
         state.add_edge(state.add_access(f"{conn}_ARR"), None, t, conn, dace.Memlet(f"{conn}_ARR[0]"))
     state.add_edge(t, "_out", state.add_access("_out_ARR"), None, dace.Memlet("_out_ARR[0]"))
@@ -1296,7 +1296,7 @@ def test_split_handles_arbitrary_function_calls(body_expr):
     a = state.add_access("A")
     b = state.add_access("B")
     c = state.add_access("C")
-    t = state.add_tasklet("body", {"_a", "_b"}, {"_c"}, body_expr)
+    t = state.add_tasklet("body", ["_a", "_b"], ["_c"], body_expr)
     state.add_memlet_path(a, me, t, dst_conn="_a", memlet=_d.Memlet("A[ii]"))
     state.add_memlet_path(b, me, t, dst_conn="_b", memlet=_d.Memlet("B[ii]"))
     state.add_memlet_path(t, mx, c, src_conn="_c", memlet=_d.Memlet("C[ii]"))
@@ -1327,12 +1327,13 @@ def test_split_anchors_symbol_only_substatement_into_map_scope():
     """
     N = dace.symbol("N")
     sdfg = dace.SDFG("split_symbol_only")
+    sdfg.add_symbol("N", dace.int64)
     for nm in ("ind", "m", "sd", "oud"):
         sdfg.add_array(nm, [N], dace.float64)
     state = sdfg.add_state()
     me, mx = state.add_map("mymap", dict(i="0:N"))
     t = state.add_tasklet(
-        "center_data", {"cind", "cm", "csd"}, {"coud"}, "coud = (cind - cm) / (math.sqrt(double(N)) * csd)"
+        "center_data", ["cind", "cm", "csd"], ["coud"], "coud = (cind - cm) / (math.sqrt(double(N)) * csd)"
     )
     for nm, conn in (("ind", "cind"), ("m", "cm"), ("sd", "csd")):
         state.add_memlet_path(state.add_access(nm), me, t, dst_conn=conn, memlet=dace.Memlet(f"{nm}[i]"))

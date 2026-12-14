@@ -5,8 +5,9 @@ import math
 from typing import ClassVar
 
 import dace
-from dace import properties
+from dace import properties, symbolic
 from dace.libraries.tileops.dispatch import ISA, TileGroup
+from dace.libraries.tileops.kinds import SYMBOL
 from dace.libraries.tileops.lanes import SEQUENTIAL, TileLowering
 from dace.sdfg import nodes
 from dace.sdfg.scope import is_devicelevel_gpu
@@ -67,6 +68,27 @@ class TileOp(nodes.LibraryNode):
     def can_lower_to_isa(self, state: dace.SDFGState, sdfg: dace.SDFG) -> bool:
         """Whether the ISA backends have a lowering for this configuration of the node."""
         return True
+
+    @property
+    def free_symbols(self) -> set[str]:
+        # Symbol-kind operand expressions are plain strings, invisible to the generic
+        # SymbolicProperty walker; count them (plus lane bounds) so used-symbol
+        # analyses (validation, pruning) see the names codegen will emit.
+        symbols = super().free_symbols
+        for suffix in ("a", "b", "c", "t", "e", "mask"):
+            expr = getattr(self, f"expr_{suffix}", None)
+            if not expr or getattr(self, f"kind_{suffix}", None) != SYMBOL:
+                continue
+            try:
+                symbols |= {str(s) for s in symbolic.pystr_to_symbolic(str(expr)).free_symbols}
+            except Exception:
+                continue
+        for bound in self.lane_bounds or ():
+            try:
+                symbols |= {str(s) for s in symbolic.pystr_to_symbolic(str(bound)).free_symbols}
+            except Exception:
+                continue
+        return symbols
 
     def pure_tasklet(
         self, state: dace.SDFGState, sdfg: dace.SDFG, lowering: TileLowering = SEQUENTIAL

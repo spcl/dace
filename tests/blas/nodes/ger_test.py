@@ -26,6 +26,8 @@ def pure_graph(implementation, dtype, veclen):
     state = sdfg.add_state("ger")
 
     sdfg.add_symbol("alpha", dtype)
+    sdfg.add_symbol("m", dace.int64)
+    sdfg.add_symbol("n", dace.int64)
 
     sdfg.add_array("x", shape=[m], dtype=dtype)
     sdfg.add_array("y", shape=[n / veclen], dtype=vtype)
@@ -75,7 +77,7 @@ def run_ger(
     ref[:] = A[:]
 
     with dace.config.set_temporary("compiler", "allow_view_arguments", value=True):
-        sdfg(x=x, y=y, A=A, res=res, m=dace.int32(m), n=dace.int32(n), alpha=alpha)
+        sdfg(x=x, y=y, A=A, res=res, m=dace.int64(m), n=dace.int64(n), alpha=alpha)
 
     ref = scipy.linalg.blas.sger(alpha=alpha, x=x, y=y, a=ref)
 
@@ -96,6 +98,8 @@ def test_validate_accepts_reparsed_symbol_instances():
     M64 = dace.symbol("M", dace.int64)
     N = dace.symbol("N", dace.int32)
     sdfg = dace.SDFG("ger_validate_symbol_identity")
+    sdfg.add_symbol("M", dace.int64)
+    sdfg.add_symbol("N", dace.int64)
     sdfg.add_array("A", [M32, N], dace.float64)
     sdfg.add_array("x", [M64], dace.float64)
     sdfg.add_array("y", [N], dace.float64)

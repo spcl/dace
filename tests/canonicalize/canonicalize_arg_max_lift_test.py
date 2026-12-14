@@ -598,6 +598,7 @@ def _build_symbol_argmax_sdfg(
     from dace.sdfg.state import ControlFlowRegion
 
     sdfg = dace.SDFG(label)
+    sdfg.add_symbol("N", dace.int64)
     sdfg.add_array("a", [N], dtype)
     sdfg.add_array("result", [1], dtype)
     # Symbol carriers + helper symbols.
@@ -720,6 +721,7 @@ def build_symbol_argmax_index_sdfg(label: str, op: str = ">", inline_cond: bool 
     from dace.sdfg.state import ControlFlowRegion
 
     sdfg = dace.SDFG(label)
+    sdfg.add_symbol("N", dace.int64)
     sdfg.add_array("a", [N], dace.float64)
     sdfg.add_array("result", [1], dace.float64)
     sdfg.add_array("idx_result", [1], dace.int64)
@@ -856,6 +858,7 @@ def _build_strided_abs_argmax_index_sdfg(label: str, op: str = ">", gather_form:
     from dace.sdfg.state import ControlFlowRegion
 
     sdfg = dace.SDFG(label)
+    sdfg.add_symbol("AL", dace.int64)
     sdfg.add_array("a", [_AL], dace.float64)
     sdfg.add_array("result", [1], dace.float64)
     sdfg.add_array("idx_result", [1], dace.int64)
@@ -1071,6 +1074,7 @@ def test_strided_refuses_value_only_no_transform_no_index() -> None:
     from dace.sdfg.state import ControlFlowRegion
 
     sdfg = dace.SDFG("s318_value_only_strided")
+    sdfg.add_symbol("AL", dace.int64)
     sdfg.add_array("a", [_AL], dace.float64)
     sdfg.add_array("result", [1], dace.float64)
     sdfg.add_symbol("N", dace.int64)

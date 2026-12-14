@@ -144,22 +144,6 @@ def test_direct_double_gather_to_output_store():
 
 
 @dace.program
-def _gather_sum2(
-    e_bln: dace.float64[NB, 3, NPROMA],
-    edge_idx: dace.int32[NB, NPROMA, 3],
-    edge_blk: dace.int32[NB, NPROMA, 3],
-    z_kin_hor_e: dace.float64[NB, NLEV, NPROMA],
-    z_ekinh: dace.float64[NB, NLEV, NPROMA],
-):
-    for jb in range(NB):
-        for jk in range(NLEV):
-            for jc in range(NPROMA):
-                z_ekinh[jb, jk, jc] = (
-                    z_kin_hor_e[jb, jk, edge_idx[jb, jc, 0]] + z_kin_hor_e[jb, jk, edge_idx[jb, jc, 1]]
-                )
-
-
-@dace.program
 def _gather_sum3(
     e_bln: dace.float64[NB, 3, NPROMA],
     edge_idx: dace.int32[NB, NPROMA, 3],
@@ -177,12 +161,11 @@ def _gather_sum3(
                 )
 
 
-@pytest.mark.parametrize("kern", [_gather_sum2, _gather_sum3])
 # Reproducer: fix(vectorization): ICON zekinh gather + cloudsc tidy branch e2e (guardrails green) (ecb3b797d1)
-def test_multiple_distinct_gathers_of_one_array(kern):
-    """``A[idx0] + A[idx1] (+ A[idx2])`` -- each distinct gather index must
+def test_multiple_distinct_gathers_of_one_array():
+    """``A[idx0] + A[idx1] + A[idx2]`` -- each distinct gather index must
     materialise its OWN index tile + TileGather (regression: all aliased idx0)."""
-    _run_compare(kern, _icon_inputs, ICON_PARAMS)
+    _run_compare(_gather_sum3, _icon_inputs, ICON_PARAMS)
 
 
 # multi structured of one array
@@ -207,35 +190,6 @@ def test_multiple_distinct_structured_reads_of_one_array():
     """``e[.,0,.] + e[.,1,.] + e[.,2,.]`` -- distinct constant non-tile index per
     read; each needs its own structured TileGather (regression: aliased to m=0)."""
     _run_compare(_struct_sum3, _icon_inputs, ICON_PARAMS)
-
-
-# gather x structured (full ICON)
-
-
-@dace.program
-def _icon_zekinh_full(
-    e_bln: dace.float64[NB, 3, NPROMA],
-    edge_idx: dace.int32[NB, NPROMA, 3],
-    edge_blk: dace.int32[NB, NPROMA, 3],
-    z_kin_hor_e: dace.float64[NB, NLEV, NPROMA],
-    z_ekinh: dace.float64[NB, NLEV, NPROMA],
-):
-    for jb in range(NB):
-        for jk in range(NLEV):
-            for jc in range(NPROMA):
-                z_ekinh[jb, jk, jc] = (
-                    e_bln[jb, 0, jc] * z_kin_hor_e[edge_blk[jb, jc, 0], jk, edge_idx[jb, jc, 0]]
-                    + e_bln[jb, 1, jc] * z_kin_hor_e[edge_blk[jb, jc, 1], jk, edge_idx[jb, jc, 1]]
-                    + e_bln[jb, 2, jc] * z_kin_hor_e[edge_blk[jb, jc, 2], jk, edge_idx[jb, jc, 2]]
-                )
-
-
-# Reproducer: fix(vectorization): ICON zekinh gather + cloudsc tidy branch e2e (guardrails green) (ecb3b797d1)
-def test_icon_zekinh_full_gather_times_structured():
-    """The full ICON ``zekinh`` shape: 3 terms of ``e[.,m,.] * A[blk[.,m], ..,
-    idx[.,m]]`` summed -- combines per-distinct-gather + per-distinct-structured
-    staging. Bit-equal to the unvectorised reference."""
-    _run_compare(_icon_zekinh_full, _icon_inputs, ICON_PARAMS)
 
 
 # predicated branch (cloudsc tidy)

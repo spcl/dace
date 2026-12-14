@@ -310,6 +310,53 @@ def carried_closed_form(loop: LoopRegion, iv: TaskletIV, sdfg: SDFG) -> type[ast
     return None
 
 
+def _dtype_is_inexact(dtype: dtypes.typeclass) -> bool:
+    """Whether additions in ``dtype`` round, incl. the ml_dtypes/float8 types numpy misses."""
+    try:
+        primary = bool(np.issubdtype(dtype.type, np.inexact))
+    except TypeError:
+        primary = False
+    return primary or dtype in dtypes.FLOAT_TYPES
+
+
+def _add_collapse_reassociates(iv: TaskletIV, sdfg: SDFG) -> bool:
+    """Whether a whole-loop Add collapse would reassociate inexact addition."""
+    if iv.op_type is not ast.Add:
+        return False
+    if isinstance(iv.const_val, float):
+        return True
+    desc = sdfg.arrays.get(iv.accum)
+    if desc is None:
+        return False
+    return _dtype_is_inexact(desc.dtype)
+
+
+def iedge_add_collapse_reassociates(step: symbolic.SymbolicType, sym_name: str, sdfg: SDFG) -> bool:
+    # Same inexact-Add refusal as _add_collapse_reassociates, for interstate counters (SDFG
+    # symbols, not array descriptors): an inexact step (literal or symbolic) reassociates
+    # regardless of the accumulator, and any step into an inexact accumulator does too.
+    # O(step size) + dict lookups: no graph walks.
+    if isinstance(step, (float, np.floating)):
+        return True
+    try:
+        literal = as_basic(step)
+    except Exception:
+        literal = None
+    if isinstance(literal, sympy.Basic):
+        if literal.is_number and not literal.is_Integer:
+            return True
+        if any(isinstance(atom, sympy.Float) for atom in literal.atoms(sympy.Float)):
+            return True
+        for free in literal.free_symbols:
+            free_dtype = sdfg.symbols.get(str(free))
+            if free_dtype is not None and _dtype_is_inexact(free_dtype):
+                return True
+    dtype = sdfg.symbols.get(sym_name)
+    if dtype is None:
+        return False
+    return _dtype_is_inexact(dtype)
+
+
 def _extract_iv(
     loop: LoopRegion, sdfg: SDFG, sdfg_free_symbols: set[str]
 ) -> tuple[str, str, type, object, object] | None:
@@ -342,6 +389,9 @@ def _extract_iv(
         return None
     iv = extract_tasklet_iv(tasklet, state, loop, sdfg, sdfg_free_symbols)
     if iv is None or not iv.reads_accum or carried_closed_form(loop, iv, sdfg) != iv.op_type:
+        return None
+    # A float Add closed form reassociates (n sequential adds become one multiply); decline it.
+    if _add_collapse_reassociates(iv, sdfg):
         return None
     # The whole loop goes: a sink other than the accumulator is a copy of its running value that would go with it
     if any(n.data != iv.accum for n in state.sink_nodes()):
@@ -666,6 +716,9 @@ def try_substitute_use_site_iv(
     for tasklet in tasklets:
         iv = extract_tasklet_iv(tasklet, state, loop, sdfg, sdfg_free_symbols)
         if iv is None or not iv.reads_accum or carried_closed_form(loop, iv, sdfg) != iv.op_type:
+            continue
+        # A float Add closed form reassociates at every spliced read and in the post-loop value; decline it.
+        if _add_collapse_reassociates(iv, sdfg):
             continue
         plan = plan_use_site_substitution(state, sdfg, iv)
         if plan is None:
@@ -1150,6 +1203,9 @@ def _try_substitute_iedge_iv(
     if iv_candidate is None:
         return False
     iv_edge, sym_name, step = iv_candidate
+    # A float Add closed form reassociates (n sequential adds become one multiply); decline it.
+    if iedge_add_collapse_reassociates(step, sym_name, sdfg):
+        return False
     if sym_name in loop_analysis.loop_header_names(loop):
         return False  # the trip count reads the counter the body changes
 

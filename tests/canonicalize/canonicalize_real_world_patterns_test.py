@@ -44,6 +44,8 @@ cleanly are documented as ``strict=True`` xfails with precise
 reasons.
 """
 
+import copy
+
 import numpy as np
 import pytest
 
@@ -165,61 +167,45 @@ def _icon_solve_nonhydro_args(n, m, rng):
     )
 
 
-def test_icon_solve_nonhydro_shape_structure():
-    """Locked structural contract for the solve_nonhydro shape:
+def test_icon_solve_nonhydro_shape():
+    """Locked structural and numerical contract for the solve_nonhydro shape:
 
-    * The inner ``jk, jc`` body fully parallelises and each nest
-      collapses into one ``map[jk, jc]``: 3 collapsed inner Maps.
-    * The outer ``jb`` stays a ``LoopRegion`` (1 surviving loop) -- it
-      carries a per-iteration bound (``start = jb // 4``) that pins it
-      sequential; no pass should turn it into a Map.
-    * The ``IF istep == 1`` guard IS hoisted to the SDFG top level
-      (``MoveLoopInvariantIfUp`` with the dead-outside-branch
-      relaxation lifts past the per-``jb`` iedge assignment of
-      ``start = jb // 4`` because ``start`` is only read inside the
-      branch). After the hoist the canonical shape is
-      ``if istep == 1: { for jb: { start = jb // 4; 3 sibling maps } }``.
-    * No iedge assignment leaks to the SDFG top level whose RHS reads
-      ``jb`` (refusal: ``jb`` is undeclared at the SDFG root).
+    * The inner ``jk, jc`` body fully parallelises and each nest collapses into one
+      ``map[jk, jc]``: 3 collapsed inner Maps.
+    * The outer ``jb`` stays a ``LoopRegion`` (1 surviving loop) -- it carries a per-iteration
+      bound (``start = jb // 4``) that pins it sequential.
+    * The ``IF istep == 1`` guard hoists to the SDFG top level under ``hoist_invariant_guards``.
+    * No iedge assignment leaks to the SDFG top level whose RHS reads ``jb``.
     """
     sdfg = icon_solve_nonhydro_shape.to_sdfg(simplify=True)
     canonicalize(sdfg, validate=True)
-    hoist_invariant_guards(
-        sdfg, require_full_hoist=False
-    )  # the specialization step hoists; canonicalize keeps guards pushed in
     sdfg.validate()
-    assert _nmaps(sdfg) == 3, f"expected 3 collapsed inner maps after canonicalize, got {_nmaps(sdfg)}"
-    assert _nloops(sdfg) == 1, (
-        f"expected exactly 1 surviving LoopRegion (outer jb with per-iteration bound), got {_nloops(sdfg)}"
+
+    hoisted = copy.deepcopy(sdfg)
+    hoist_invariant_guards(hoisted, require_full_hoist=False)
+    hoisted.validate()
+    assert _nmaps(hoisted) == 3, f"expected 3 collapsed inner maps after canonicalize, got {_nmaps(hoisted)}"
+    assert _nloops(hoisted) == 1, (
+        f"expected exactly 1 surviving LoopRegion (outer jb with per-iteration bound), got {_nloops(hoisted)}"
     )
-    # MoveLoopInvariantIfUp (terminal, require_full_hoist) lifts the
-    # invariant ``IF istep == 1`` guard to the SDFG top level, past the
-    # per-jb loop, even though the loop body carries the per-jb iedge
-    # assignment ``start = jb // 4`` (dead outside the guard branch).
-    top_conds = [c for c in sdfg.nodes() if isinstance(c, ConditionalBlock)]
+    top_conds = [c for c in hoisted.nodes() if isinstance(c, ConditionalBlock)]
     assert len(top_conds) == 1, (
         f"IF istep == 1 must be hoisted to SDFG top level; got {len(top_conds)} top-level conditional block(s)"
     )
     assert any("istep" in b[0].as_string for b in top_conds[0].branches), "top-level conditional does not test istep"
-    # Refusal contract: no top-level iedge assigns ``jb`` or anything
-    # whose RHS reads ``jb`` (jb is undeclared at SDFG root).
-    for e in sdfg.edges():
+    for e in hoisted.edges():
         for lhs, rhs in e.data.assignments.items():
             rhs_syms = {str(s) for s in dace.symbolic.pystr_to_symbolic(rhs).free_symbols}
             assert "jb" not in rhs_syms, f"per-jb expression {lhs} = {rhs} leaked to SDFG root"
 
-
-def test_icon_solve_nonhydro_shape_e2e():
     n, m = 6, 6
     rng = np.random.default_rng(102)
+    csdfg = sdfg.compile()
     for istep in (1, 0):
         args = _icon_solve_nonhydro_args(n, m, rng)
         exp_ex, exp_ic, exp_dz = _icon_solve_nonhydro_oracle(args, istep)
-        sdfg = icon_solve_nonhydro_shape.to_sdfg(simplify=True)
-        canonicalize(sdfg, validate=True)
-        sdfg.validate()
         got = {k: v.copy() for k, v in args.items()}
-        sdfg(**got, istep=np.int32(istep), N=n, M=m)
+        csdfg(**got, istep=np.int32(istep), N=n, M=m)
         assert np.allclose(got["z_exner_ex_pr"], exp_ex), f"z_exner_ex_pr istep={istep}"
         assert np.allclose(got["z_exner_ic"], exp_ic), f"z_exner_ic istep={istep}"
         assert np.allclose(got["z_dexner_dz_c"], exp_dz), f"z_dexner_dz_c istep={istep}"
@@ -293,45 +279,33 @@ def _icon_velocity_advection_oracle(args, istep, nflatlev):
     return z_ekinh, z_w_concorr_mc, w_concorr_c
 
 
-def test_icon_velocity_advection_istep_shape_structure():
-    """velocity_advection skeleton: same outer-loop + per-jb bound shape
-    as solve_nonhydro, with the guard around two of three inner
-    siblings.
-
-    * Inner ``jk, jc`` bodies parallelise and each nest collapses into
-      one ``map[jk, jc]``: 3 collapsed Maps.
-    * 2 surviving LoopRegions: the outer per-jb loop and (after the
-      MLIU hoist) the per-jb loop carried inside the guarded branch
-      that handles only the guarded siblings -- the always-on first
-      nest stays in its own per-jb loop. Both validate + value-preserve.
-    * The ``IF istep == 1`` guard IS hoisted to the SDFG top level
-      (MLIU's dead-outside-branch relaxation lifts past the per-jb
-      iedge assignments inside the guarded scope).
-    """
+def test_icon_velocity_advection_istep_shape():
+    """velocity_advection skeleton: 3 collapsed inner maps, 2 surviving LoopRegions after
+    hoisting ``IF istep == 1`` to the SDFG top level, no leaked ``jb`` assignment, and
+    value-preserving for both ``istep`` values."""
     sdfg = icon_velocity_advection_istep_shape.to_sdfg(simplify=True)
     canonicalize(sdfg, validate=True)
-    hoist_invariant_guards(
-        sdfg, require_full_hoist=False
-    )  # the specialization step hoists; canonicalize keeps guards pushed in
     sdfg.validate()
-    assert _nmaps(sdfg) == 3, f"expected 3 collapsed inner maps, got {_nmaps(sdfg)}"
-    assert _nloops(sdfg) == 2, f"expected 2 surviving LoopRegions, got {_nloops(sdfg)}"
-    # The invariant ``IF istep == 1`` guard is hoisted to the SDFG top level.
-    top_conds = [c for c in sdfg.nodes() if isinstance(c, ConditionalBlock)]
+
+    hoisted = copy.deepcopy(sdfg)
+    hoist_invariant_guards(hoisted, require_full_hoist=False)
+    hoisted.validate()
+    assert _nmaps(hoisted) == 3, f"expected 3 collapsed inner maps, got {_nmaps(hoisted)}"
+    assert _nloops(hoisted) == 2, f"expected 2 surviving LoopRegions, got {_nloops(hoisted)}"
+    top_conds = [c for c in hoisted.nodes() if isinstance(c, ConditionalBlock)]
     assert len(top_conds) == 1, (
         f"IF istep == 1 must be hoisted to SDFG top level; got {len(top_conds)} top-level conditional block(s)"
     )
     assert any("istep" in b[0].as_string for b in top_conds[0].branches), "top-level conditional does not test istep"
-    for e in sdfg.edges():
+    for e in hoisted.edges():
         for lhs, rhs in e.data.assignments.items():
             rhs_syms = {str(s) for s in dace.symbolic.pystr_to_symbolic(rhs).free_symbols}
             assert "jb" not in rhs_syms, f"per-jb expression {lhs} = {rhs} leaked to SDFG root"
 
-
-def test_icon_velocity_advection_istep_shape_e2e():
     n, m = 6, 6
     rng = np.random.default_rng(103)
     nflatlev = 2
+    csdfg = sdfg.compile()
     for istep in (1, 0):
         args = dict(
             z_ekinh=rng.standard_normal((n, m)),
@@ -342,11 +316,8 @@ def test_icon_velocity_advection_istep_shape_e2e():
             wgtfac_c=rng.uniform(0.1, 0.9, (n, m)),
         )
         exp_ek, exp_wmc, exp_wcc = _icon_velocity_advection_oracle(args, istep, nflatlev)
-        sdfg = icon_velocity_advection_istep_shape.to_sdfg(simplify=True)
-        canonicalize(sdfg, validate=True)
-        sdfg.validate()
         got = {k: v.copy() for k, v in args.items()}
-        sdfg(**got, istep=np.int32(istep), nflatlev=np.int32(nflatlev), N=n, M=m)
+        csdfg(**got, istep=np.int32(istep), nflatlev=np.int32(nflatlev), N=n, M=m)
         assert np.allclose(got["z_ekinh"], exp_ek), f"z_ekinh istep={istep}"
         assert np.allclose(got["z_w_concorr_mc"], exp_wmc), f"z_w_concorr_mc istep={istep}"
         assert np.allclose(got["w_concorr_c"], exp_wcc), f"w_concorr_c istep={istep}"
@@ -407,13 +378,9 @@ def _cloudsc_iphase_oracle(args):
     return tendency_t, tendency_cld, fluxq
 
 
-def test_cloudsc_iphase_shape_structure():
-    """The outer ``JM`` loop parallelizes. ``tendency_t[jl] += c(jm) * fluxq[jl, jm]`` accumulates over ``JM`` into a
-    per-``JL`` location alongside the ``fluxq`` write, the two phase guards, and the ``tendency_cld`` write; the
-    accumulation reduces through write-conflict resolution, so ``JM`` becomes a map and no loop is left. The two
-    per-``JM`` phase guards (``iphase[jm] == 1`` / ``== 2``) survive as ``ConditionalBlock`` s (their condition reads a
-    per-iteration array). Correctness is pinned numerically by ``test_cloudsc_iphase_shape_e2e``.
-    """
+def test_cloudsc_iphase_shape():
+    """The outer ``JM`` loop parallelizes with ``tendency_t`` reducing via WCR, both per-``JM``
+    phase guards survive as ``ConditionalBlock``s, and values match the sequential oracle."""
     sdfg = cloudsc_iphase_shape.to_sdfg(simplify=True)
     canonicalize(sdfg, validate=True)
     sdfg.validate()
@@ -427,8 +394,6 @@ def test_cloudsc_iphase_shape_structure():
     }
     assert "tendency_t" in reduced, f"tendency_t must accumulate through a WCR; got {reduced}"
 
-
-def test_cloudsc_iphase_shape_e2e():
     n, m = 8, 5
     rng = np.random.default_rng(104)
     args = dict(
@@ -439,9 +404,6 @@ def test_cloudsc_iphase_shape_e2e():
         iphase=np.array([0, 1, 2, 1, 0], dtype=np.int32),
     )
     exp_t, exp_cld, exp_fq = _cloudsc_iphase_oracle(args)
-    sdfg = cloudsc_iphase_shape.to_sdfg(simplify=True)
-    canonicalize(sdfg, validate=True)
-    sdfg.validate()
     got = {k: v.copy() for k, v in args.items()}
     sdfg(**got, N=n, M=m)
     assert np.allclose(got["tendency_t"], exp_t)
@@ -469,35 +431,14 @@ def cloudsc_klev_plus_1_shape(
             pfplsl[jl, jk] = zpfplsx_qr[jl, jk] + zpfplsx_ql[jl, jk]
 
 
-def test_cloudsc_klev_plus_1_shape_structure():
-    """The headline cascade-up success case. After canonicalize:
-
-    * Both loops become Maps (clean parallelism), and -- being a
-      fully-parallel ``jk``/``jl`` nest -- collapse into one ``map[jk,
-      jl]``.
-    * ``SymbolPropagation`` (read-only-Scalar relaxation) folds the
-      frontend-promoted ``klev_plus_1 = klev + 1`` alias directly into
-      its uses and the now-dead iedge is dropped. The cleaner post-state
-      thus has NO ``klev_plus_1`` symbol anywhere; ``klev`` appears
-      directly in the collapsed Map's ``jk`` range as ``(0, klev, 1)``
-      (i.e. ``klev_plus_1 - 1`` simplified once the alias is substituted).
-    * No surviving alias iedge clutters the root.
-
-    The cascade-up contract is preserved in spirit: invariant promoted
-    bounds reach the inner Map cleanly. The previous test wording
-    asserted the *symbol-indirection* artifact of the old SymProp
-    behavior (alias kept alive, lifted to root by cascade-up); SymProp's
-    read-only-Scalar relaxation eliminated that indirection entirely
-    (cf. ``tests/passes/symbol_propagation_test.py`` ::
-    ``test_cloudsc_kidia_kfdia_promote_then_propagate``).
-    """
+def test_cloudsc_klev_plus_1_shape():
+    """Both loops collapse into one 2D map, ``klev_plus_1`` folds directly into ``klev`` in the
+    map range, and execution matches the sequential oracle."""
     sdfg = cloudsc_klev_plus_1_shape.to_sdfg(simplify=True)
     canonicalize(sdfg, validate=True)
     sdfg.validate()
     assert _nmaps(sdfg) == 1, f"expected one collapsed 2D map, got {_nmaps(sdfg)}"
     assert _nloops(sdfg) == 0, f"no LoopRegion should remain, got {_nloops(sdfg)}"
-    # The alias is fully substituted: ``klev_plus_1`` MUST NOT survive as an
-    # iedge LHS, but ``klev`` MUST appear in the collapsed Map's range.
     root_keys = {lhs for e in sdfg.edges() for lhs in e.data.assignments}
     assert not any("klev_plus_1" in k for k in root_keys), (
         f"klev_plus_1 alias should be folded and its iedge dropped; got {root_keys}"
@@ -508,17 +449,12 @@ def test_cloudsc_klev_plus_1_shape_structure():
         f"collapsed Map jk range should reference klev directly; got {range_strs}"
     )
 
-
-def test_cloudsc_klev_plus_1_shape_e2e():
     n, m = 10, 8
     klev = m - 1
     rng = np.random.default_rng(105)
     pfplsl = rng.standard_normal((n, m))
     zpfplsx_qr = rng.standard_normal((n, m))
     zpfplsx_ql = rng.standard_normal((n, m))
-    sdfg = cloudsc_klev_plus_1_shape.to_sdfg(simplify=True)
-    canonicalize(sdfg, validate=True)
-    sdfg.validate()
     got = pfplsl.copy()
     sdfg(pfplsl=got, zpfplsx_qr=zpfplsx_qr, zpfplsx_ql=zpfplsx_ql, klev=np.int32(klev), N=n, M=m)
     exp = pfplsl.copy()
@@ -544,21 +480,14 @@ def zqtmst_invariant_scalar_shape(arr: dace.float64[N, M], out: dace.float64[N, 
             out[jl, jk] = arr[jl, jk] * zqtmst
 
 
-def test_zqtmst_invariant_scalar_shape_structure():
-    """The reciprocal ``zqtmst = 1 / ptsphy`` should be computed ONCE
-    at outer scope and reused. Canonical shape: one collapsed 2D Map
-    (the fully-parallel ``jk``/``jl`` nest folds into a single
-    ``map[jk, jl]``), no surviving LoopRegions, no per-iteration
-    division. The reciprocal's tasklet must NOT live inside the map
-    scope (the map scope's tasklet code must reference ``zqtmst`` as an
-    input symbol or AccessNode read, not recompute it)."""
+def test_zqtmst_invariant_scalar_shape():
+    """The reciprocal ``zqtmst = 1 / ptsphy`` is computed once at outer scope outside the
+    collapsed 2D map, and execution matches the reference."""
     sdfg = zqtmst_invariant_scalar_shape.to_sdfg(simplify=True)
     canonicalize(sdfg, validate=True)
     sdfg.validate()
     assert _nmaps(sdfg) == 1, f"expected one collapsed 2D map, got {_nmaps(sdfg)}"
     assert _nloops(sdfg) == 0, f"no LoopRegion should remain, got {_nloops(sdfg)}"
-    # Whoever reads ``ptsphy`` is the reciprocal, whatever the division is spelled like. A
-    # per-iteration recompute puts that reader under a MapEntry; the hoisted one sits at top level.
     readers = [
         (state, node)
         for state in sdfg.states()
@@ -573,18 +502,12 @@ def test_zqtmst_invariant_scalar_shape_structure():
             f"the reciprocal runs per iteration: {tasklet.label} is inside {state.entry_node(tasklet)}"
         )
 
-
-def test_zqtmst_invariant_scalar_shape_e2e():
     n, m = 8, 7
     rng = np.random.default_rng(106)
     arr = rng.standard_normal((n, m))
     out = np.zeros_like(arr)
-    sdfg = zqtmst_invariant_scalar_shape.to_sdfg(simplify=True)
-    canonicalize(sdfg, validate=True)
-    sdfg.validate()
     sdfg(arr=arr, out=out, ptsphy=np.float64(2.5), N=n, M=m)
-    exp = arr * (1.0 / 2.5)
-    assert np.allclose(out, exp)
+    assert np.allclose(out, arr * (1.0 / 2.5))
 
 
 # CLOUDSC ``IF (ZQPRETOT(JL) < ZEPSEC)`` data-dependent guard.
@@ -622,22 +545,9 @@ def _zqpretot_oracle(args, zepsec):
     return zcovptot, zqpretot
 
 
-def test_cloudsc_zqpretot_data_guard_shape_structure():
-    """The accumulator + data-guarded reset both parallelize. After
-    canonicalize:
-
-    * The outer JL loop becomes a Map (per-JL reads/writes).
-    * The inner JM reduction ``zqpretot[jl] += zpfplsx[jl, jm]`` is a clean
-      single-statement accumulator, so ``loop_to_reduce`` lifts it to a
-      ``Reduce`` library node (reducing ``zpfplsx[jl, 0:M]`` over the JM axis
-      into ``zqpretot[jl]``) -- one Map plus one Reduce, no residual loop.
-    * The data-dependent guard ``IF (ZQPRETOT(JL) < ZEPSEC)`` still SURVIVES
-      as a ``ConditionalBlock`` (correct refusal -- its condition reads
-      ``zqpretot[jl]`` per JL).
-
-    Correctness (including the guard branching both ways) is pinned
-    numerically by ``test_cloudsc_zqpretot_data_guard_shape_e2e``.
-    """
+def test_cloudsc_zqpretot_data_guard_shape():
+    """Outer JL becomes a Map, inner JM reduction lifts to a Reduce, data-dependent guard
+    survives as a ConditionalBlock, and execution matches the sequential oracle."""
     sdfg = cloudsc_zqpretot_data_guard_shape.to_sdfg(simplify=True)
     canonicalize(sdfg, validate=True)
     sdfg.validate()
@@ -650,8 +560,6 @@ def test_cloudsc_zqpretot_data_guard_shape_structure():
         f"data-dependent guard must survive (correct refusal); got {_ncond_blocks(sdfg)} conditionals"
     )
 
-
-def test_cloudsc_zqpretot_data_guard_shape_e2e():
     n, m = 10, 4
     zepsec = 1e-6
     rng = np.random.default_rng(107)
@@ -659,9 +567,6 @@ def test_cloudsc_zqpretot_data_guard_shape_e2e():
         zcovptot=rng.standard_normal(n), zqpretot=rng.standard_normal(n), zpfplsx=rng.standard_normal((n, m)) * 1e-7
     )
     exp_cv, exp_qp = _zqpretot_oracle(args, zepsec)
-    sdfg = cloudsc_zqpretot_data_guard_shape.to_sdfg(simplify=True)
-    canonicalize(sdfg, validate=True)
-    sdfg.validate()
     got = {k: v.copy() for k, v in args.items()}
     sdfg(**got, zepsec=np.float64(zepsec), N=n, M=m)
     assert np.allclose(got["zcovptot"], exp_cv)
@@ -697,34 +602,31 @@ def nssopt_oracle(arr, nssopt):
     return {0: arr.copy(), 1: arr * 2.0, 2: arr + 1.0}[nssopt]
 
 
-def test_cloudsc_nssopt_config_chain_shape_hoists_the_invariant_guard():
-    """The ``nssopt`` ladder is loop-invariant, so it hoists OUT of the JK/JL nest to the SDFG top
-    level and each of its three arms keeps its own parallel nest."""
+def test_cloudsc_nssopt_config_chain_shape():
+    """The ``nssopt`` ladder hoists to the SDFG top level with three collapsed 2D maps, and
+    execution matches the oracle for all three ``nssopt`` configurations."""
     sdfg = cloudsc_nssopt_config_chain_shape.to_sdfg(simplify=True)
     canonicalize(sdfg, validate=True)
-    hoist_invariant_guards(
-        sdfg, require_full_hoist=False
-    )  # the specialization step hoists; canonicalize keeps guards pushed in
     sdfg.validate()
-    top_level = [b for b in sdfg.nodes() if isinstance(b, ConditionalBlock)]
-    assert len(top_level) == 1, f"the invariant ladder did not reach the top level: {sdfg.nodes()}"
+
+    hoisted = copy.deepcopy(sdfg)
+    hoist_invariant_guards(hoisted, require_full_hoist=False)
+    hoisted.validate()
+    top_level = [b for b in hoisted.nodes() if isinstance(b, ConditionalBlock)]
+    assert len(top_level) == 1, f"the invariant ladder did not reach the top level: {hoisted.nodes()}"
     assert len(top_level[0].branches) == 3, f"the three-arm ladder lost an arm: {len(top_level[0].branches)}"
-    assert _ncond_blocks(sdfg) == 1, "a per-iteration copy of the guard survived inside the nest"
-    assert _nmaps(sdfg) == 3, f"each arm must keep its own collapsed 2D map; got {_nmaps(sdfg)}"
-    assert _nloops(sdfg) == 0, f"no LoopRegion should remain, got {_nloops(sdfg)}"
+    assert _ncond_blocks(hoisted) == 1, "a per-iteration copy of the guard survived inside the nest"
+    assert _nmaps(hoisted) == 3, f"each arm must keep its own collapsed 2D map; got {_nmaps(hoisted)}"
+    assert _nloops(hoisted) == 0, f"no LoopRegion should remain, got {_nloops(hoisted)}"
 
-
-@pytest.mark.parametrize("nssopt", [0, 1, 2])
-def test_cloudsc_nssopt_config_chain_shape_e2e(nssopt):
     n, m = 8, 6
     rng = np.random.default_rng(108)
     arr = rng.standard_normal((n, m))
-    sdfg = cloudsc_nssopt_config_chain_shape.to_sdfg(simplify=True)
-    canonicalize(sdfg, validate=True)
-    sdfg.validate()
-    out = np.zeros_like(arr)
-    sdfg(arr=arr, out=out, nssopt=np.int32(nssopt), N=n, M=m)
-    assert np.allclose(out, nssopt_oracle(arr, nssopt))
+    csdfg = sdfg.compile()
+    for nssopt in (0, 1, 2):
+        out = np.zeros_like(arr)
+        csdfg(arr=arr, out=out, nssopt=np.int32(nssopt), N=n, M=m)
+        assert np.allclose(out, nssopt_oracle(arr, nssopt)), f"nssopt={nssopt}"
 
 
 # Standalone MoveLoopInvariantIfUp on the ICON shapes -- locks in the

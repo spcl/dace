@@ -1039,7 +1039,12 @@ class VectorizeMultiDim(ppl.Pipeline):
         # A tile program folds a nested reduction in registers; it cannot hold a range-sized buffer.
         if not self._tile_programs:
             LiftMapReductionToReduce(
-                vectorized=reduce_vectorized, pure_wcr_only=True, nested_only=True, wcr_free_output=True
+                vectorized=reduce_vectorized,
+                pure_wcr_only=True,
+                nested_only=True,
+                wcr_free_output=True,
+                # Batched top-level per-slot folds only; scalar top-level lifts stay gated above.
+                lift_batched=True,
             ).apply_pass(sdfg, {})
         # Never re-parallelize here; a loop left in a body keeps that body un-tiled.
         # Canonical form keeps an in-body reduction as a WCR edge; the emitters need an explicit read-modify-write.

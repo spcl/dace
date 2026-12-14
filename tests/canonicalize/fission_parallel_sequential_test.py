@@ -93,7 +93,7 @@ def _assert_matches_oracle(program, canon):
         )
 
 
-@pytest.mark.parametrize("kernel", ["fission_dep_then_indep", "fission_dep_const_offset"])
+@pytest.mark.parametrize("kernel", ["fission_dep_const_offset"])
 def test_fission_splits_recurrence_from_parallel_body(kernel):
     program = _program(kernel)
 

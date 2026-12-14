@@ -41,6 +41,7 @@ from dace.sdfg.nodes import AccessNode, CodeBlock, LibraryNode, Node, Tasklet
 from dace.sdfg.state import SDFGState, SymbolResolver
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation import transformation
+from dace.transformation.passes import split_tasklets as split_tasklets_mod
 from dace.transformation.passes.relax_integer_powers import exponent_relaxes_to_ipow
 from dace.transformation.passes.vectorization.utils.broadcast import is_scalar_or_len1_source, splat_scalar_to_tile
 from dace.transformation.passes.vectorization.utils.errors import VectorizeUnsupported
@@ -2038,6 +2039,458 @@ class ConvertTaskletsToTileOps(ppl.Pass):
         inner_state.add_edge(a_edge.src, a_edge.src_conn, unop, "_a", dace.Memlet.from_memlet(a_edge.data))
         return self.finish_tasklet_conversion(inner_state, tasklet, unop, "_c", in_edges, out_edges, mask_an)
 
+    def _unclassified_by_any_detector(self, inner_state: SDFGState, tasklet: Tasklet) -> bool:
+        # True if no tile-op detector matches ``tasklet``; mirrors ``_convert_one`` dispatch.
+        if self._detect_conditional_write(tasklet) is not None:
+            return False
+        if self.detect_pair_part(inner_state, tasklet) is not None:
+            return False
+        if self.detect_pair_join(tasklet) is not None:
+            return False
+        if self._detect_indirection(tasklet) is not None:
+            return False
+        if self._detect_unop_with_symbol(tasklet) is not None:
+            return False
+        if self._detect_binop_with_two_symbols(tasklet) is not None:
+            return False
+        if self._detect_const_assign(tasklet) is not None:
+            return False
+        if self._detect_assign(tasklet) is not None:
+            return False
+        if self._detect_unop(tasklet) is not None:
+            return False
+        if self._detect_binop_with_symbol(tasklet) is not None:
+            return False
+        if self._detect_affine_unit_with_symbol(tasklet) is not None:
+            return False
+        if self._detect_fma(tasklet) is not None:
+            return False
+        if self._detect_ite(tasklet) is not None:
+            return False
+        if self._detect_reduction(tasklet) is not None:
+            return False
+        if self._detect_augassign_reduction(inner_state, tasklet) is not None:
+            return False
+        if self._detect_binop(tasklet) is not None:
+            return False
+        return True
+
+    def _composite_shape(self, inner_state: SDFGState, tasklet: Tasklet) -> dict | None:
+        # Describe a pure-arithmetic straight-line tasklet, else None. One AST parse.
+        # Multi-output is allowed only as an order-respecting output DAG: every
+        # out-connector assigned exactly once, and an out-connector read only after
+        # its assignment (a read-before-write would observe an undefined value).
+        if tasklet.language is not dace.dtypes.Language.Python or not tasklet.out_connectors:
+            return None
+        body = stripped_tasklet_body(tasklet)
+        try:
+            tree = ast.parse(body).body
+        except (SyntaxError, ValueError):
+            return None
+        if not tree or any(not isinstance(stmt, ast.Assign) for stmt in tree):
+            return None
+        out_conns = set(tasklet.out_connectors)
+        allowed_ops = (ast.Add, ast.Sub, ast.Mult, ast.Div, ast.Mod, ast.Pow)
+        allowed_unary = (ast.USub, ast.UAdd)
+        stmts: list[tuple[str, object, list[str]]] = []
+        defined: set[str] = set()
+        assigned: dict[str, int] = {}
+        op_count = 0
+        all_leaves: list[str] = []
+        for stmt in tree:
+            if len(stmt.targets) != 1 or not isinstance(stmt.targets[0], ast.Name):
+                return None
+            target = stmt.targets[0].id
+            if target not in out_conns or target in assigned:
+                return None
+            assigned[target] = len(stmts)
+            leaves: list[str] = []
+            for node in ast.walk(stmt.value):
+                if isinstance(node, ast.BinOp):
+                    if not isinstance(node.op, allowed_ops):
+                        return None
+                    op_count += 1
+                elif isinstance(node, ast.UnaryOp):
+                    if not isinstance(node.op, allowed_unary):
+                        return None
+                    if not isinstance(node.operand, ast.Constant):
+                        op_count += 1
+                elif isinstance(node, ast.Name):
+                    if node.id in out_conns and node.id not in defined:
+                        return None
+                    leaves.append(node.id)
+                elif isinstance(node, ast.Constant):
+                    continue
+                elif isinstance(node, (ast.Load, ast.Expression, ast.operator, ast.unaryop, ast.expr_context)):
+                    continue
+                else:
+                    return None
+            defined.add(target)
+            all_leaves.extend(leaves)
+            stmts.append((target, stmt.value, leaves))
+        if op_count < 2:
+            return None
+        in_edges = data_in_edges(inner_state, tasklet)
+        out_edges = data_out_edges(inner_state, tasklet)
+        out_by_conn: dict[str, object] = {}
+        for edge in out_edges:
+            if edge.src_conn is None or edge.data is None or edge.data.data is None or edge.data.wcr is not None:
+                continue
+            if edge.src_conn in out_by_conn:
+                return None
+            out_by_conn[edge.src_conn] = edge
+        if set(out_by_conn) != out_conns:
+            return None
+        connectors = set(tasklet.in_connectors)
+        if set(connectors) - set(all_leaves):
+            return None
+        data_leaves = [name for name in all_leaves if name in connectors]
+        if not data_leaves:
+            return None
+        out_refs = [name for name in all_leaves if name in out_conns]
+        symbols = [name for name in all_leaves if name not in connectors and name not in out_conns]
+        if any(name in inner_state.sdfg.arrays or name not in tasklet.free_symbols for name in symbols):
+            return None
+        per_conn: dict[str, list] = {}
+        for edge in inner_state.in_edges(tasklet):
+            if edge.dst_conn is None or edge.data is None or edge.data.data is None:
+                continue
+            if edge.data.wcr is not None:
+                return None
+            per_conn.setdefault(edge.dst_conn, []).append(edge)
+        for name in set(data_leaves):
+            edges = per_conn.get(name, [])
+            if len(edges) != 1:
+                return None
+        if not self._unclassified_by_any_detector(inner_state, tasklet):
+            return None
+        return {
+            "body": body,
+            "stmts": stmts,
+            "out_conns": out_conns,
+            "out_edges": out_by_conn,
+            "in_edges": {name: per_conn[name][0] for name in set(data_leaves)},
+            "leaves": all_leaves,
+            "read_later": set(out_refs),
+        }
+
+    def _decompose_state_composites(self, inner_state: SDFGState) -> int:
+        # Replace every decomposable composite of one state by single-op tasklets sharing
+        # identical subexpressions through one tile temp. All-or-nothing per state.
+        cands: list[tuple[Tasklet, dict]] = []
+        for node in [n for n in inner_state.nodes() if isinstance(n, Tasklet)]:
+            shape = self._composite_shape(inner_state, node)
+            if shape is not None:
+                cands.append((node, shape))
+        if not cands:
+            return 0
+        out_arrays = [edge.data.data for _, shape in cands for edge in shape["out_edges"].values()]
+        if len(set(out_arrays)) != len(out_arrays):
+            return 0
+        all_out_conns: set[str] = set()
+        for _, shape in cands:
+            all_out_conns |= shape["out_conns"]
+        sources: dict[str, tuple] = {}
+        for node, shape in cands:
+            if any(name in all_out_conns and name not in shape["out_conns"] for name in shape["leaves"]):
+                return 0
+            for name, edge in shape["in_edges"].items():
+                sig = (id(edge.src), edge.src_conn, str(edge.data.subset), edge.data.data)
+                if name in sources and sources[name] != sig:
+                    return 0
+                sources[name] = sig
+            for other, _ in cands:
+                if other is not node and any(e.src is node for e in inner_state.in_edges(other) if e.data is not None):
+                    return 0
+        chains: list[list[str]] = []
+        for _, shape in cands:
+            units: list[tuple[str, str]] = []
+            for target, value, _ in shape["stmts"]:
+                units.append((target, ast.unparse(value)))
+            for out_conn in shape["read_later"]:
+                temp = f"__oc_{out_conn}"
+                if any(temp in unit_rhs for _, unit_rhs in units) or temp in shape["in_edges"]:
+                    return 0
+            rewritten: list[tuple[str, str]] = []
+            oc_map: dict[str, str] = {}
+            for target, rhs in units:
+                for out_c, temp in oc_map.items():
+                    rhs = re.sub(r"\b" + re.escape(out_c) + r"\b", temp, rhs)
+                if target in shape["read_later"]:
+                    temp = f"__oc_{target}"
+                    oc_map[target] = temp
+                    rewritten.append((temp, rhs))
+                    rewritten.append((target, temp))
+                else:
+                    rewritten.append((target, rhs))
+            flat: list[str] = []
+            for ui, (target, rhs) in enumerate(rewritten):
+                try:
+                    stmts = split_tasklets_mod.to_ssa(f"{target} = {rhs}")
+                except Exception:  # noqa: BLE001 - unparseable unit declines the batch
+                    return 0
+                if not stmts:
+                    return 0
+                flat.extend(re.sub(r"\b__t(\d+)\b", f"__t\\1_u{ui}", stmt) for stmt in stmts)
+            if len(flat) < 2:
+                return 0
+            chains.append(flat)
+        plan = self._plan_shared_emission(inner_state, cands, chains)
+        if plan is None:
+            return 0
+        for spec in plan["tasklets"]:
+            probe = Tasklet("verify_decomp", dict.fromkeys(spec["inputs"]), {spec["output"]: None}, spec["code"])
+            if not self._classifies_single_op(probe):
+                return 0
+        self._apply_shared_plan(inner_state, cands, plan)
+        return len(cands)
+
+    def _classifies_single_op(self, tasklet: Tasklet) -> bool:
+        # True if a planned single-op statement matches a stateless detector. Stateful detectors
+        # (pair parts, augassign reductions) need graph edges, so standalone probes cannot reach
+        # them -- and a single arithmetic op over data connectors never matches them anyway.
+        return (
+            self._detect_conditional_write(tasklet) is not None
+            or self._detect_indirection(tasklet) is not None
+            or self._detect_unop_with_symbol(tasklet) is not None
+            or self._detect_binop_with_two_symbols(tasklet) is not None
+            or self._detect_const_assign(tasklet) is not None
+            or self._detect_assign(tasklet) is not None
+            or self._detect_unop(tasklet) is not None
+            or self._detect_binop_with_symbol(tasklet) is not None
+            or self._detect_affine_unit_with_symbol(tasklet) is not None
+            or self._detect_fma(tasklet) is not None
+            or self._detect_ite(tasklet) is not None
+            or self._detect_reduction(tasklet) is not None
+            or self._detect_binop(tasklet) is not None
+        )
+
+    def _plan_shared_emission(
+        self, inner_state: SDFGState, cands: list[tuple[Tasklet, dict]], chains: list[list[str]]
+    ) -> dict | None:
+        # Canonical temp for every SSA statement: identical computations share one temp even
+        # across tasklets. Keys use source signatures, so different connector spellings of the
+        # same source still share; emission keeps first-seen spellings. Finals stay per-output.
+        signatures: dict[tuple[Tasklet, str], tuple] = {}
+        for node, shape in cands:
+            for name, edge in shape["in_edges"].items():
+                signatures[(node, name)] = (id(edge.src), edge.src_conn, str(edge.data.subset), edge.data.data)
+        canon_for_key: dict[tuple, str] = {}
+        emit_info: dict[str, tuple[str, list[str]]] = {}
+        final_specs: list[dict] = []
+        counter = 0
+        # Minted temp names must not shadow user names: a colliding connector
+        # would be rewired to the temp instead of its own edge (silent wrong
+        # numerics). Decline instead, as for the __oc_ temps above.
+        taken: set[str] = set()
+        for _, shape in cands:
+            taken.update(shape["in_edges"])
+            taken.update(shape["out_conns"])
+            taken.update(n for n in shape["leaves"] if n not in shape["in_edges"] and n not in shape["out_conns"])
+        renamed = {m.group(0) for chain in chains for stmt in chain for m in re.finditer(r"\b__t\d+_u\d+\b", stmt)}
+        if renamed & taken:
+            return None
+        for (node, shape), stmts in zip(cands, chains, strict=True):
+            local: dict[str, str] = {}
+            in_conns = set(shape["in_edges"])
+            for stmt in stmts:
+                try:
+                    lhs, rhs = stmt.split(" = ", 1)
+                except ValueError:
+                    return None
+                lhs, rhs = lhs.strip(), rhs.strip()
+                try:
+                    names = [n.id for n in ast.walk(ast.parse(rhs, mode="eval")) if isinstance(n, ast.Name)]
+                except (SyntaxError, ValueError):
+                    return None
+                key_sub: dict[str, str] = {}
+                emit_sub: dict[str, str] = {}
+                data_inputs: list[str] = []
+                temp_refs: list[str] = []
+                for name in dict.fromkeys(names):
+                    if name in local:
+                        key_sub[name] = f"T{local[name]}"
+                        emit_sub[name] = local[name]
+                        temp_refs.append(local[name])
+                    elif name in in_conns:
+                        key_sub[name] = f"S{signatures[(node, name)]}"
+                        emit_sub[name] = name
+                        data_inputs.append(name)
+                    else:
+                        key_sub[name] = f"V{name}"
+                        emit_sub[name] = name
+                if not data_inputs and not temp_refs:
+                    return None
+                key_rhs = rhs
+                emit_rhs = rhs
+                for name in sorted(key_sub, key=len, reverse=True):
+                    key_rhs = re.sub(r"\b" + re.escape(name) + r"\b", key_sub[name], key_rhs)
+                    emit_rhs = re.sub(r"\b" + re.escape(name) + r"\b", f"@@{emit_sub[name]}@@", emit_rhs)
+                key = (key_rhs, tuple(sorted(str(signatures[(node, n)]) for n in data_inputs)))
+                if lhs in shape["out_conns"]:
+                    final_specs.append(
+                        {
+                            "node": node,
+                            "shape": shape,
+                            "conn": lhs,
+                            "rhs": emit_rhs,
+                            "data": data_inputs,
+                            "temps": temp_refs,
+                        }
+                    )
+                    local[lhs] = lhs
+                    continue
+                if key in canon_for_key:
+                    local[lhs] = canon_for_key[key]
+                    continue
+                canon = f"sht{counter}"
+                if canon in taken:
+                    return None
+                counter += 1
+                canon_for_key[key] = canon
+                emit_info[canon] = (emit_rhs, data_inputs + [t for t in temp_refs if t not in data_inputs])
+                local[lhs] = canon
+            if any(local.get(conn) != conn for conn in shape["out_conns"]):
+                return None
+        specs: list[dict] = []
+        specs.extend(
+            {"output": canon, "inputs": inputs, "code": None, "rhs": emit_rhs, "final": None}
+            for canon, (emit_rhs, inputs) in emit_info.items()
+        )
+        specs.extend(
+            {
+                "output": entry["conn"],
+                "inputs": entry["data"] + [t for t in entry["temps"] if t not in entry["data"]],
+                "code": None,
+                "rhs": entry["rhs"],
+                "final": (entry["node"], entry["shape"], entry["conn"]),
+            }
+            for entry in final_specs
+        )
+        for spec in specs:
+            code = spec["rhs"]
+            for token in sorted(set(re.findall(r"@@(.*?)@@", spec["rhs"])), key=len, reverse=True):
+                code = code.replace(f"@@{token}@@", token)
+            spec["code"] = f"{spec['output']} = {code}"
+        dtypes = self._shared_temp_dtypes(inner_state, cands, specs)
+        if dtypes is None:
+            return None
+        return {"tasklets": specs, "dtypes": dtypes}
+
+    def _shared_temp_dtypes(
+        self, inner_state: SDFGState, cands: list[tuple[Tasklet, dict]], specs: list[dict]
+    ) -> dict | None:
+        # Dtype per canonical temp via the rigorous SSA inference; symbols fall back as SplitTasklets does.
+        leaf_types: dict[str, object] = {}
+        for _, shape in cands:
+            for name, edge in shape["in_edges"].items():
+                dtype = inner_state.sdfg.arrays[edge.data.data].dtype
+                if name in leaf_types and leaf_types[name] != dtype:
+                    return None
+                leaf_types[name] = dtype
+        for _, shape in cands:
+            for name in shape["leaves"]:
+                if name not in leaf_types:
+                    leaf_types[name] = (
+                        inner_state.sdfg.symbols[name] if name in inner_state.sdfg.symbols else dace.int64
+                    )
+        try:
+            inferred = split_tasklets_mod._infer_ssa_intermediate_types(
+                [spec["code"] for spec in specs if spec["final"] is None], leaf_types, dace.float64
+            )
+        except Exception:  # noqa: BLE001 - inference failure declines the decomposition
+            return None
+        return inferred
+
+    def _apply_shared_plan(self, inner_state: SDFGState, cands: list[tuple[Tasklet, dict]], plan: dict) -> None:
+        # Materialize the verified plan: shared tile temps, single-op tasklets, rewired edges.
+        widths = tuple(int(w) for w in self.body_widths)
+        subset = ", ".join(f"0:{w}" for w in widths)
+        temp_names = {spec["output"] for spec in plan["tasklets"] if spec["final"] is None}
+        temp_ans: dict[str, tuple] = {}
+        for spec in plan["tasklets"]:
+            name = spec["output"]
+            if name not in temp_names or name in temp_ans:
+                continue
+            dtype = plan["dtypes"].get(name, dace.float64)
+            arr_name, _ = inner_state.sdfg.add_array(
+                "sht",
+                shape=widths,
+                dtype=dtype,
+                transient=True,
+                storage=dace.dtypes.StorageType.Register,
+                find_new_name=True,
+            )
+            temp_ans[spec["output"]] = (arr_name, inner_state.add_access(arr_name))
+        order_in: list[tuple] = []
+        order_out: list[tuple] = []
+        for node, _ in cands:
+            order_in.extend(
+                (edge.src, None)
+                for edge in list(inner_state.in_edges(node))
+                if edge.data is not None and edge.data.is_empty()
+            )
+            order_out.extend(
+                (None, edge.dst)
+                for edge in list(inner_state.out_edges(node))
+                if edge.data is not None and edge.data.is_empty()
+            )
+        finals: list = []
+        emitted: list = []
+        for spec in plan["tasklets"]:
+            inputs = dict.fromkeys(spec["inputs"])
+            is_final = spec["final"] is not None
+            tasklet = inner_state.add_tasklet(f"decomp_{spec['output']}", inputs, {spec["output"]: None}, spec["code"])
+            emitted.append(tasklet)
+            if is_final:
+                finals.append(tasklet)
+            for conn in spec["inputs"]:
+                if conn in temp_names:
+                    arr_name, an = temp_ans[conn]
+                    inner_state.add_edge(an, None, tasklet, conn, dace.Memlet(f"{arr_name}[{subset}]"))
+                else:
+                    edge = next(shape["in_edges"][conn] for _, shape in cands if conn in shape["in_edges"])
+                    inner_state.add_edge(edge.src, edge.src_conn, tasklet, conn, copy.deepcopy(edge.data))
+            if is_final:
+                _, shape, conn = spec["final"]
+                out_edge = shape["out_edges"][conn]
+                inner_state.add_edge(
+                    tasklet, spec["output"], out_edge.dst, out_edge.dst_conn, copy.deepcopy(out_edge.data)
+                )
+            else:
+                arr_name, an = temp_ans[spec["output"]]
+                inner_state.add_edge(tasklet, spec["output"], an, None, dace.Memlet(f"{arr_name}[{subset}]"))
+        for node, _ in cands:
+            inner_state.remove_node(node)
+        # Chain the emitted tasklets in emission (statement) order: splitting one sequential
+        # body drops its read-before-write order on arrays both read and written here (the
+        # deriche shift registers). Later conversions carry these edges onto what they produce.
+        seen_pairs: set[tuple[int, int]] = set()
+        for first, second in zip(emitted, emitted[1:]):
+            if (id(first), id(second)) not in seen_pairs:
+                seen_pairs.add((id(first), id(second)))
+                inner_state.add_nedge(first, second, dace.Memlet())
+        first_node = emitted[0] if emitted else None
+        for src, _ in order_in:
+            if first_node is not None and (id(src), id(first_node)) not in seen_pairs:
+                seen_pairs.add((id(src), id(first_node)))
+                inner_state.add_nedge(src, first_node, dace.Memlet())
+        for _, dst in order_out:
+            for final in finals:
+                if (id(final), id(dst)) not in seen_pairs:
+                    seen_pairs.add((id(final), id(dst)))
+                    inner_state.add_nedge(final, dst, dace.Memlet())
+
+    def _decompose_shared_composites(self, inner_sdfg: SDFG) -> int:
+        # Decompose decomposable composites in every body state; best-effort per state.
+        decomposed = 0
+        for inner_state in inner_sdfg.states():
+            try:
+                decomposed += self._decompose_state_composites(inner_state)
+            except Exception:  # noqa: BLE001 - decline to the existing loud refusal
+                continue
+        return decomposed
+
     def _convert_inner(self, inner_sdfg: SDFG, iter_vars: tuple[str, ...]) -> int:
         # Walk every state of ``inner_sdfg`` and convert recognised tasklets.
         converted = 0
@@ -2067,6 +2520,7 @@ class ConvertTaskletsToTileOps(ppl.Pass):
             params = map_entry.map.params
             iter_vars = tuple(params[len(params) - len(self.body_widths) :])
             try:
+                self._decompose_shared_composites(nsdfg_node.sdfg)
                 total += self._convert_inner(nsdfg_node.sdfg, iter_vars)
             except VectorizeUnsupported as unsupported:
                 # A body shape no tile op expresses leaves this map scalar, not the whole kernel.

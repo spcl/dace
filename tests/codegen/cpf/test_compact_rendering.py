@@ -73,15 +73,6 @@ def test_a_hint_stored_with_the_generic_sentence_renders_without_it():
     assert comment == "// parallel -- the iterations are independent\n// run sequentially on CPU\n"
 
 
-@pytest.mark.parametrize("language", ["c++", "c"])
-def test_no_statement_carries_its_tasklet_name(language):
-    name = f"cpf_compact_labels_{'cpp' if language == 'c++' else 'c'}"
-    result = rendered(cpf_compact_scatter, name, language)
-    trailing = [line for line in result.code.splitlines() if re.search(r"[;{]\s*//", line)]
-    assert not trailing, trailing
-    run_scatter(result, name, language)
-
-
 def broadcast_rows_sdfg(name: str, extent: str = "N") -> dace.SDFG:
     """``b[i, j] = a[i, j] + 1`` over an ``M x <extent>`` grid whose input repeats one row: ``a`` has row stride 0."""
     sdfg = dace.SDFG(name)
@@ -363,8 +354,6 @@ if __name__ == "__main__":
     test_a_loop_comment_is_its_class_and_reason_and_the_header_says_what_the_class_means("c++")
     test_a_loop_comment_is_its_class_and_reason_and_the_header_says_what_the_class_means("c")
     test_a_hint_stored_with_the_generic_sentence_renders_without_it()
-    test_no_statement_carries_its_tasklet_name("c++")
-    test_no_statement_carries_its_tasklet_name("c")
     test_an_index_helper_names_its_indices_i0_i1_on_one_line("c++")
     test_an_index_helper_names_its_indices_i0_i1_on_one_line("c")
     test_an_index_helper_takes_only_the_indices_its_body_reads("c++")

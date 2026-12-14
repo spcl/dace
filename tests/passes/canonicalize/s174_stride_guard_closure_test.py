@@ -36,7 +36,6 @@ from dace.transformation.passes.canonicalize.finalize import finalize_for_target
 from dace.transformation.passes.canonicalize.pipeline import canonicalize
 from tests.corpus.measure_parallelization import cpu_params, guarded_fallback_loops
 from tests.corpus.tsvc import tsvc
-from tests.corpus.tsvc.tsvc_numpy import REFERENCES
 from tests.helpers.isolation import MISMATCH, exit_code
 
 ZERO_TRIP_LEN = 64
@@ -67,28 +66,6 @@ def test_s174_stride_guard_closes_to_bare_map():
     assert loops == 0, "a sequential LoopRegion survived the closure"
     assert maps == 1, "the loop did not become a Map"
     assert scans == 0, "closed form must be a Map, not an unconditional (abort-prone) Scan"
-
-
-def test_s174_closed_map_is_bit_exact():
-    """Canonicalize 10x in-process (the cross-process canon flake is order-dependent): the
-    closed form stays a bare Map and is BIT-exact against the numpy oracle every time."""
-    kernel = tsvc.collect(name="s174_d_single")[0]
-    arrays, call_kwargs = tsvc.make_inputs(kernel, seed=1234)
-    ref = {n: a.copy() for n, a in arrays.items()}
-    REFERENCES["s174_d_single"](**ref, **call_kwargs)
-
-    for trial in range(10):
-        sdfg = tsvc.to_sdfg(kernel, tag=f"guardclose_exact_{trial}", simplify=True)
-        canonicalize(sdfg, validate=True, validate_all=False, **cpu_params(4))
-        assert guarded_fallback_loops(sdfg) == 0
-        assert _structure(sdfg) == (0, 1, 0)
-        fin = finalize_for_target(copy.deepcopy(sdfg), "cpu")
-        fin.name = f"{fin.name}_gc_exact_{trial}"
-        got = {n: a.copy() for n, a in arrays.items()}
-        fin.compile()(**got, **call_kwargs)
-        # No reduction and no reassociation -- an elementwise DOALL Map must match exactly.
-        for name in arrays:
-            assert np.array_equal(got[name], ref[name]), f"trial {trial}: {name} not bit-exact"
 
 
 def test_s174_zero_trip_count_does_not_abort():

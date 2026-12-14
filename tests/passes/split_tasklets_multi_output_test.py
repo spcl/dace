@@ -65,6 +65,7 @@ def _reads_array(sdfg, out_conn, array):
 # through a direct same-array copy and exactly two single-output tasklets remain.
 def _build_covariance_loops():
     sdfg = dace.SDFG("mo_cov_loops")
+    sdfg.add_symbol("M", dace.int64)
     sdfg.add_symbol("N", dace.int64)
     sdfg.add_array("A", [M, M], dace.float64)
     sdfg.add_array("X", [M, M], dace.float64)
@@ -76,7 +77,7 @@ def _build_covariance_loops():
     a_read = body.add_read("A")
     x_write = body.add_write("X")
     tasklet = body.add_tasklet(
-        "cov", {"a_in"}, {"cov_ij_out", "cov_ji_out"}, "cov_ij_out = a_in / (N - 1)\ncov_ji_out = cov_ij_out"
+        "cov", {"a_in"}, ["cov_ij_out", "cov_ji_out"], "cov_ij_out = a_in / (N - 1)\ncov_ji_out = cov_ij_out"
     )
     body.add_edge(a_read, None, tasklet, "a_in", dace.Memlet("A[i, j]"))
     body.add_edge(tasklet, "cov_ij_out", x_write, None, dace.Memlet("X[i, j]"))
@@ -118,13 +119,14 @@ def test_covariance_two_output_split_and_bitexact():
 # Distinct output arrays with a RAW: b[i] = a[i] * 2; c[i] = b[i] + 1.
 def _build_distinct_loop():
     sdfg = dace.SDFG("mo_distinct_loop")
+    sdfg.add_symbol("M", dace.int64)
     for nm in ("a", "b", "c"):
         sdfg.add_array(nm, [M], dace.float64)
     li = LoopRegion("Li", "i < M", "i", "i = 0", "i = i + 1")
     sdfg.add_node(li, is_start_block=True)
     body = li.add_state("body", is_start_block=True)
     a_read = body.add_read("a")
-    tasklet = body.add_tasklet("t", {"a_in"}, {"b_out", "c_out"}, "b_out = a_in * 2.0\nc_out = b_out + 1.0")
+    tasklet = body.add_tasklet("t", {"a_in"}, ["b_out", "c_out"], "b_out = a_in * 2.0\nc_out = b_out + 1.0")
     body.add_edge(a_read, None, tasklet, "a_in", dace.Memlet("a[i]"))
     body.add_edge(tasklet, "b_out", body.add_write("b"), None, dace.Memlet("b[i]"))
     body.add_edge(tasklet, "c_out", body.add_write("c"), None, dace.Memlet("c[i]"))
@@ -158,13 +160,14 @@ def test_distinct_outputs_raw_routes_through_b():
 # A three-statement transitive chain over distinct arrays.
 def _build_three_output_chain_loop():
     sdfg = dace.SDFG("mo_chain3_loop")
+    sdfg.add_symbol("M", dace.int64)
     for nm in ("a", "b", "c", "d"):
         sdfg.add_array(nm, [M], dace.float64)
     li = LoopRegion("Li", "i < M", "i", "i = 0", "i = i + 1")
     sdfg.add_node(li, is_start_block=True)
     body = li.add_state("body", is_start_block=True)
     a_read = body.add_read("a")
-    tasklet = body.add_tasklet("t", {"a_in"}, {"o1", "o2", "o3"}, "o1 = a_in * 2.0\no2 = o1 + 1.0\no3 = o2 * 3.0")
+    tasklet = body.add_tasklet("t", {"a_in"}, ["o1", "o2", "o3"], "o1 = a_in * 2.0\no2 = o1 + 1.0\no3 = o2 * 3.0")
     body.add_edge(a_read, None, tasklet, "a_in", dace.Memlet("a[i]"))
     for out_conn, arr in (("o1", "b"), ("o2", "c"), ("o3", "d")):
         body.add_edge(tasklet, out_conn, body.add_write(arr), None, dace.Memlet(f"{arr}[i]"))
@@ -199,6 +202,7 @@ def test_three_output_chain_split_and_bitexact():
 # by a scalar store tasklet (a same-array ``-> MapExit`` copy is not expressible directly).
 def _build_covariance_maps():
     sdfg = dace.SDFG("mo_cov_maps")
+    sdfg.add_symbol("M", dace.int64)
     sdfg.add_array("A", [M, M], dace.float64)
     sdfg.add_array("X", [M, M], dace.float64)
     state = sdfg.add_state()
@@ -207,7 +211,7 @@ def _build_covariance_maps():
     a_read = state.add_read("A")
     x_write = state.add_write("X")
     tasklet = state.add_tasklet(
-        "cov", {"a_in"}, {"cov_ij_out", "cov_ji_out"}, "cov_ij_out = a_in / 8.0\ncov_ji_out = cov_ij_out"
+        "cov", {"a_in"}, ["cov_ij_out", "cov_ji_out"], "cov_ij_out = a_in / 8.0\ncov_ji_out = cov_ij_out"
     )
     state.add_memlet_path(a_read, ome, ime, tasklet, dst_conn="a_in", memlet=dace.Memlet("A[i, j]"))
     state.add_memlet_path(tasklet, imx, omx, x_write, src_conn="cov_ij_out", memlet=dace.Memlet("X[i, j]"))
@@ -246,13 +250,14 @@ def test_map_scope_split_uses_store_tasklet_and_bitexact():
 # the outputs write. The split is refused and the tasklet is left intact.
 def _build_inplace_rmw():
     sdfg = dace.SDFG("mo_inplace_rmw")
+    sdfg.add_symbol("M", dace.int64)
     sdfg.add_array("X", [M, M], dace.float64)
     state = sdfg.add_state()
     ome, omx = state.add_map("outer", dict(i="0:M-1"))
     ime, imx = state.add_map("inner", dict(j="i+1:M"))
     x_read = state.add_read("X")
     x_write = state.add_write("X")
-    tasklet = state.add_tasklet("cov", {"x_in"}, {"o_ij", "o_ji"}, "o_ij = x_in / 8.0\no_ji = o_ij")
+    tasklet = state.add_tasklet("cov", {"x_in"}, ["o_ij", "o_ji"], "o_ij = x_in / 8.0\no_ji = o_ij")
     state.add_memlet_path(x_read, ome, ime, tasklet, dst_conn="x_in", memlet=dace.Memlet("X[i, j]"))
     state.add_memlet_path(tasklet, imx, omx, x_write, src_conn="o_ij", memlet=dace.Memlet("X[i, j]"))
     state.add_memlet_path(tasklet, imx, omx, x_write, src_conn="o_ji", memlet=dace.Memlet("X[j, i]"))
@@ -285,6 +290,7 @@ def test_inplace_read_modify_write_refused():
 
 def build_own_read_modify_write():
     sdfg = dace.SDFG("mo_own_rmw")
+    sdfg.add_symbol("M", dace.int64)
     for name in ("A", "B", "S"):
         sdfg.add_array(name, [M], dace.float64)
     state = sdfg.add_state()
@@ -321,6 +327,7 @@ def test_output_updating_its_own_element_in_place_is_split():
 
 def build_output_read_by_another_output():
     sdfg = dace.SDFG("mo_cross_element_read")
+    sdfg.add_symbol("M", dace.int64)
     sdfg.add_array("X", [M], dace.float64)
     sdfg.add_array("Y", [M], dace.float64)
     state = sdfg.add_state()
@@ -436,13 +443,14 @@ def test_real_covariance_canonicalize_no_nan():
 # Unsafe WAR (a later statement writes an array an earlier statement reads in place).
 def _build_war_unsafe():
     sdfg = dace.SDFG("mo_war_unsafe")
+    sdfg.add_symbol("M", dace.int64)
     for nm in ("X", "A", "Y"):
         sdfg.add_array(nm, [M], dace.float64)
     state = sdfg.add_state()
     me, mx = state.add_map("m", dict(i="0:M"))
     x_read = state.add_read("X")
     a_read = state.add_read("A")
-    tasklet = state.add_tasklet("t", {"x_in", "a_in"}, {"y_out", "x_out"}, "y_out = x_in\nx_out = a_in")
+    tasklet = state.add_tasklet("t", ["x_in", "a_in"], ["y_out", "x_out"], "y_out = x_in\nx_out = a_in")
     state.add_memlet_path(x_read, me, tasklet, dst_conn="x_in", memlet=dace.Memlet("X[i]"))
     state.add_memlet_path(a_read, me, tasklet, dst_conn="a_in", memlet=dace.Memlet("A[i]"))
     state.add_memlet_path(tasklet, mx, state.add_write("Y"), src_conn="y_out", memlet=dace.Memlet("Y[i]"))
@@ -474,11 +482,12 @@ def test_war_unsafe_split_refused():
 # Independent outputs in a top-level state must not be left as disconnected components.
 def _build_independent_outputs():
     sdfg = dace.SDFG("mo_independent")
+    sdfg.add_symbol("M", dace.int64)
     for nm in ("a", "b", "c", "d"):
         sdfg.add_array(nm, [M], dace.float64)
     sdfg.add_symbol("I", dace.int64)
     state = sdfg.add_state()
-    tasklet = state.add_tasklet("t", {"a_in", "b_in"}, {"o1", "o2"}, "o1 = a_in\no2 = b_in")
+    tasklet = state.add_tasklet("t", ["a_in", "b_in"], ["o1", "o2"], "o1 = a_in\no2 = b_in")
     state.add_edge(state.add_read("a"), None, tasklet, "a_in", dace.Memlet("a[I]"))
     state.add_edge(state.add_read("b"), None, tasklet, "b_in", dace.Memlet("b[I]"))
     state.add_edge(tasklet, "o1", state.add_write("c"), None, dace.Memlet("c[I]"))
@@ -517,13 +526,14 @@ def test_independent_outputs_connected_and_correct():
 # A statement targeting a non-output-connector local temp is refused.
 def build_shared_temp():
     sdfg = dace.SDFG("mo_shared_temp")
+    sdfg.add_symbol("M", dace.int64)
     for nm in ("a", "b", "c"):
         sdfg.add_array(nm, [M], dace.float64)
     li = LoopRegion("Li", "i < M", "i", "i = 0", "i = i + 1")
     sdfg.add_node(li, is_start_block=True)
     body = li.add_state("body", is_start_block=True)
     a_read = body.add_read("a")
-    tasklet = body.add_tasklet("t", {"a_in"}, {"o1", "o2"}, "o1 = a_in * 2.0\ntmp = o1 + 1.0\no2 = tmp")
+    tasklet = body.add_tasklet("t", {"a_in"}, ["o1", "o2"], "o1 = a_in * 2.0\ntmp = o1 + 1.0\no2 = tmp")
     body.add_edge(a_read, None, tasklet, "a_in", dace.Memlet("a[i]"))
     body.add_edge(tasklet, "o1", body.add_write("b"), None, dace.Memlet("b[i]"))
     body.add_edge(tasklet, "o2", body.add_write("c"), None, dace.Memlet("c[i]"))
@@ -557,6 +567,7 @@ def normal_forms(tasklets: list) -> list:
 
 def build_map_state(name: str, arrays: tuple) -> tuple:
     sdfg = dace.SDFG(name)
+    sdfg.add_symbol("M", dace.int64)
     for array in arrays:
         sdfg.add_array(array, [M], dace.float64)
     state = sdfg.add_state()
@@ -742,6 +753,7 @@ def test_ordering_edge_orders_every_split_tasklet():
 
 def test_in_place_write_of_another_element_is_split():
     sdfg = dace.SDFG("mo_disjoint_in_place")
+    sdfg.add_symbol("M", dace.int64)
     for name in ("a", "b"):
         sdfg.add_array(name, [M], dace.float64)
     loop = LoopRegion("Li", "i < M", "i", "i = 1", "i = i + 1")

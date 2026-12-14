@@ -135,34 +135,29 @@ def _compound_oracle(arr, x):
     return out
 
 
-def test_compound_nest_loops_value_preserving():
-    n = 8
-    rng = np.random.default_rng(11)
-    arr = rng.standard_normal((n, n, n)).astype(np.float64)
-    for x in (1, 0):
-        sdfg = compound_nest_loops.to_sdfg(simplify=True)
-        canonicalize(sdfg, validate=True)
-        sdfg.validate()
-        out = np.zeros((n, n, n))
-        sdfg(arr=arr, out=out, x=np.int32(x), N=n)
-        exp = _compound_oracle(arr, x)
-        assert np.allclose(out, exp), f"x={x} mismatch"
-
-
-def test_compound_nest_loops_per_i_bounds_not_hoisted():
-    """The per-``i`` inner bounds are absorbed into the nest, never evaluated at SDFG scope."""
+def test_compound_nest_loops():
+    """The per-``i`` inner bounds never leak to SDFG scope, constant-extent inner nests unroll
+    into three ``0:N`` maps, and execution matches the oracle for both guard values."""
     sdfg = compound_nest_loops.to_sdfg(simplify=True)
     canonicalize(sdfg, validate=True, unroll_limit=10)
+    sdfg.validate()
     iters = iterator_names(sdfg)
     inspected = top_level_expressions(sdfg)
     assert inspected, "nothing evaluated at SDFG scope -- the leak check would pass on an empty SDFG"
     leaked = [label for label, syms in inspected if syms & set(iters)]
     assert not leaked, f"per-i bound leaked to SDFG top level: {leaked}"
-    # The inner ``beg:beg+2`` nests have a constant extent, so canonicalize, asked to, unrolls them away; the three
-    # bodies only meet on one ``out[i]`` element per iteration, so distribution gives each its own ``i`` map.
     assert _nmaps(sdfg) == 3 and _nloops(sdfg) == 0, f"maps={_nmaps(sdfg)} loops={_nloops(sdfg)}"
     outer = [n for n, parent in sdfg.all_nodes_recursive() if isinstance(n, nodes.MapEntry)]
     assert all(str(m.map.range) == "0:N" for m in outer), f"every map must span the i axis, got {outer}"
+
+    n = 8
+    rng = np.random.default_rng(11)
+    arr = rng.standard_normal((n, n, n)).astype(np.float64)
+    csdfg = sdfg.compile()
+    for x in (1, 0):
+        out = np.zeros((n, n, n))
+        csdfg(arr=arr, out=out, x=np.int32(x), N=n)
+        assert np.allclose(out, _compound_oracle(arr, x)), f"x={x} mismatch"
 
 
 # Map variant (``dace.map``)
@@ -191,26 +186,12 @@ def compound_nest_maps(arr: dace.float64[N, N, N], out: dace.float64[N, N, N], x
             out[i, k, 0] += 1.0
 
 
-def test_compound_nest_maps_value_preserving():
-    n = 8
-    rng = np.random.default_rng(12)
-    arr = rng.standard_normal((n, n, n)).astype(np.float64)
-    for x in (1, 0):
-        sdfg = compound_nest_maps.to_sdfg(simplify=True)
-        canonicalize(sdfg, validate=True)
-        sdfg.validate()
-        out = np.zeros((n, n, n))
-        sdfg(arr=arr, out=out, x=np.int32(x), N=n)
-        exp = _compound_oracle(arr, x)
-        assert np.allclose(out, exp), f"x={x} mismatch"
-
-
-def test_compound_nest_maps_outer_map_survives():
-    """The outer parallel ``i`` map survives canonicalize and spans the ``i`` axis; the per-``i``
-    bounds never leak to SDFG scope. As in the loop variant, the constant-extent inner nests unroll
-    away and the three bodies distribute, one ``i`` map each."""
+def test_compound_nest_maps():
+    """The outer parallel ``i`` map distributes into three ``0:N`` top-level maps with no leaked
+    per-``i`` bounds, and execution matches the oracle for both guard values."""
     sdfg = compound_nest_maps.to_sdfg(simplify=True)
     canonicalize(sdfg, validate=True, unroll_limit=10)
+    sdfg.validate()
     assert _nmaps(sdfg) == 3 and _nloops(sdfg) == 0, f"maps={_nmaps(sdfg)} loops={_nloops(sdfg)}"
     top_maps = [
         n for blk in sdfg.nodes() if isinstance(blk, SDFGState) for n in blk.nodes() if isinstance(n, nodes.MapEntry)
@@ -219,6 +200,15 @@ def test_compound_nest_maps_outer_map_survives():
     assert all(str(m.map.range) == "0:N" for m in top_maps), f"every map must span the i axis, got {top_maps}"
     leaked = [label for label, syms in top_level_expressions(sdfg) if syms & set(iterator_names(sdfg))]
     assert not leaked, f"per-i bound leaked to SDFG top level: {leaked}"
+
+    n = 8
+    rng = np.random.default_rng(12)
+    arr = rng.standard_normal((n, n, n)).astype(np.float64)
+    csdfg = sdfg.compile()
+    for x in (1, 0):
+        out = np.zeros((n, n, n))
+        csdfg(arr=arr, out=out, x=np.int32(x), N=n)
+        assert np.allclose(out, _compound_oracle(arr, x)), f"x={x} mismatch"
 
 
 # Slimmer reproducer focused on cascade-up + MoveIfIntoLoop interaction
@@ -259,14 +249,14 @@ def test_guarded_nest_with_per_i_bounds_value_preserving():
     n = 8
     rng = np.random.default_rng(13)
     arr = rng.standard_normal((n, n)).astype(np.float64)
+    sdfg = guarded_nest_with_per_i_bounds.to_sdfg(simplify=True)
+    canonicalize(sdfg, validate=True)
+    sdfg.validate()
+    csdfg = sdfg.compile()
     for x in (1, 0):
-        sdfg = guarded_nest_with_per_i_bounds.to_sdfg(simplify=True)
-        canonicalize(sdfg, validate=True)
-        sdfg.validate()
         out = np.zeros((n, n))
-        sdfg(arr=arr, out=out, x=np.int32(x), N=n)
-        exp = _guarded_oracle(arr, x)
-        assert np.allclose(out, exp), f"x={x} mismatch"
+        csdfg(arr=arr, out=out, x=np.int32(x), N=n)
+        assert np.allclose(out, _guarded_oracle(arr, x)), f"x={x} mismatch"
 
 
 if __name__ == "__main__":

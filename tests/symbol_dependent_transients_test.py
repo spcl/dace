@@ -153,25 +153,6 @@ def test_symbol_dependent_pinned_array():
     assert np.allclose(B, B_ref)
 
 
-@pytest.mark.skip("Invalid address accessed in kernel")  # @pytest.mark.gpu
-def test_symbol_dependent_gpu_view():
-    # NOTE: This test cannot produce the correct result since the input
-    # data of the reduction are not contiguous and cub:reduce doesn't support
-    # such data.
-    A = np.random.randn(10, 10, 10)
-    B = np.ndarray(10, dtype=np.float64)
-    sdfg = _make_sdfg("symbol_dependent_gpu_view", storage=dace.dtypes.StorageType.GPU_Global, isview=True)
-    # Compile manually to avoid simplification
-    sdfg_exec = sdfg.compile()
-    sdfg_exec(A=A, B=B, N=10)
-    del sdfg_exec
-    B_ref = np.ndarray(10, dtype=np.float64)
-    for i in range(10):
-        tmp = A[2:-2, 2:-2, i:]
-        B_ref[i] = np.sum(tmp)
-    assert np.allclose(B, B_ref)
-
-
 def test_symbol_dependent_array_in_map():
 
     @dace.program
@@ -200,5 +181,4 @@ if __name__ == "__main__":
     test_symbol_dependent_cpu_view()
     test_symbol_dependent_gpu_global_array()
     test_symbol_dependent_pinned_array()
-    # test_symbol_dependent_gpu_view()
     test_symbol_dependent_array_in_map()

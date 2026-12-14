@@ -16,12 +16,16 @@ Covers the three pass extensions made for in-place ``a[i] = a[i] + b[i]``:
 Plus an e2e in-place RMW through the tile-node vectorizer.
 """
 
+import copy
+
 import numpy as np
 
 import dace
 from dace.memlet import Memlet
 from dace.transformation.dataflow import WCRToAugAssign
+from dace.transformation.passes.canonicalize.pipeline import canonicalize
 from dace.transformation.passes.vectorization.bypass_trivial_assign_tasklets import BypassTrivialAssignTasklets
+from dace.transformation.passes.vectorization.utils.pass_invariants import map_body_wcr_violations
 from tests.passes.vectorization.helpers.harness import N, run_vectorization_test
 from tests.passes.vectorization.helpers.pass_invariants import no_wcr_in_map_body, no_wcr_inside_nested_sdfgs
 
@@ -269,6 +273,40 @@ def test_no_wcr_inside_nested_sdfgs_boundary_duplicate_needs_explicit_allow():
     assert no_wcr_inside_nested_sdfgs(outer, allow_boundary_duplicates=True) is None
 
 
+# Cross-entry WCR diagnostic (TICKET-INV-CORR-3): batched map-exit plumbing.
+
+
+@dace.program
+def _batched_per_slot_reduction(data: dace.float64[16, 16], corr: dace.float64[16, 16]):
+    @dace.mapscope
+    def row(i: _[0:15]):
+        @dace.mapscope
+        def col(j: _[i + 1 : 16]):
+            @dace.map
+            def kmap(k: _[0:16]):
+                indi << data[k, i]
+                indj << data[k, j]
+                cov_ij >> corr(1, lambda x, y: x + y, 0)[i, j]
+                cov_ij = indi * indj
+
+
+# Reproducer: test(vectorization): cross-entry WCR diagnostic must not prescribe WCRToAugAssign (TICKET-INV-CORR-3)
+def test_cross_entry_wcr_message_names_lift_not_augassign():
+    """Batched map-exit plumbing names Lift, not AugAssign; true RMW keeps AugAssign."""
+    sdfg = _batched_per_slot_reduction.to_sdfg(simplify=True)
+    canonicalize(sdfg, validate=True)
+    sdfg.validate()
+    violations = [message for message, _ in map_body_wcr_violations(sdfg)]
+    assert violations, "expected the batched cross-entry WCR to be flagged"
+    assert all("carries WCR" in message for message in violations)
+    assert all("WCRToAugAssign does not apply" in message for message in violations)
+    assert all("LiftMapReductionToReduce" in message for message in violations)
+    probe = copy.deepcopy(sdfg)
+    assert probe.apply_transformations_repeated(WCRToAugAssign, permissive=False, validate=False) == 0
+    rmw = [message for message, _ in map_body_wcr_violations(_map_with_optional_body_wcr(body_wcr=True))]
+    assert rmw and all("via WCRToAugAssign before vectorizing" in message for message in rmw)
+
+
 # e2e: in-place RMW survives the tile-node vectorizer.
 
 
@@ -310,5 +348,6 @@ if __name__ == "__main__":
     test_no_wcr_inside_nested_sdfgs_detects_inner_wcr()
     test_no_wcr_inside_nested_sdfgs_allows_scalar_reduction_out()
     test_no_wcr_inside_nested_sdfgs_boundary_duplicate_needs_explicit_allow()
+    test_cross_entry_wcr_message_names_lift_not_augassign()
     test_inplace_rmw_e2e_tile_nodes()
     print("all WCR precondition tests passed")

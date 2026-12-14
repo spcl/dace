@@ -56,7 +56,7 @@ def cloudsc_init_affine(
             za[jk, jl] = pa[jk, jl] + PTSPHY * ptend_a[jk, jl]
 
 
-def test_cloudsc_init_affine(remainder_strategy, branch_mode):
+def test_cloudsc_init_affine(remainder_strategy):
     klev, klon = 16, 64
     pt = numpy.random.rand(klev, klon)
     pa = numpy.random.rand(klev, klon)
@@ -70,7 +70,6 @@ def test_cloudsc_init_affine(remainder_strategy, branch_mode):
         params={"KLEV": klev, "KLON": klon},
         sdfg_name="cloudsc_init_affine",
         remainder_strategy=remainder_strategy,
-        branch_mode=branch_mode,
     )
 
 
@@ -85,7 +84,7 @@ def cloudsc_species_init(
                 zqx[jm, jk, jl] = pclv[jm, jk, jl] + PTSPHY * ptend_cld[jm, jk, jl]
 
 
-def test_cloudsc_species_init(remainder_strategy, branch_mode):
+def test_cloudsc_species_init(remainder_strategy):
     nclv, klev, klon = 5, 16, 64
     pclv = numpy.random.rand(nclv, klev, klon)
     ptend_cld = numpy.random.rand(nclv, klev, klon)
@@ -96,7 +95,6 @@ def test_cloudsc_species_init(remainder_strategy, branch_mode):
         params={"NCLV": nclv, "KLEV": klev, "KLON": klon},
         sdfg_name="cloudsc_species_init",
         remainder_strategy=remainder_strategy,
-        branch_mode=branch_mode,
     )
 
 

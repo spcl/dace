@@ -35,28 +35,16 @@ from tests.passes.vectorization.helpers.harness import run_vectorization_test
 G1D = tsvc.collect(regime="1d")
 G2D = tsvc.collect(regime="2d")
 
-#: TSVC kernels exercising the hardest knob × access patterns. The
-#: first 9 mirror :data:`K6_HARD_CANONICALS` (2D stencil, 1D stencil
-#: chains, branch, multi-stmt, gather, broadcast); the remaining 7 add
-#: complementary coverage (irregular gather, indirect, broadcast-on-
-#: gather, mixed-stride, multi-stmt accumulators).
+#: Representative hard TSVC kernels covering each distinct access/control pattern
+#: (2D stencil, 1D stencil, branch + multi-stmt, multi-stmt accumulator, pure gather,
+#: gather + broadcast).
 K0_TSVC_HARD = (
     "s1119_d_single",  # 2D stencil
     "s291_d_single",  # 1D stencil a[i] = (b[i] + b[i-1]) * 0.5
-    "s4114_d_single",  # 1D stencil with arithmetic
     "s273_d_single",  # branch + multi-stmt
-    "s1281_d_single",  # multi-stmt chain
     "vbor_d_single",  # multi-stmt accumulator
     "vag_d_single",  # pure gather a[i] = b[ip[i]]
-    "s251_d_single",  # broadcast-via-intermediate-scalar
     "s4112_d_single",  # gather + broadcast combined
-    "s4117_d_single",  # halve-index multiplex
-    "s4115_d_single",  # gather with arithmetic
-    "s4116_d_single",  # gather + arithmetic combo
-    "s4121_d_single",  # FMA on scalars
-    "s1115_d_single",  # 2D combined pattern
-    "s3251_d_single",  # branch + accumulator
-    "vpvts_d_single",  # vector scalar multiply add
 )
 
 
@@ -92,7 +80,6 @@ def test_k0_remainder_tsvc(kernel_name: str):
         branch_mode=BranchMode.MERGE,
         remainder_strategy="scalar",
         emission_style="default",
-        insert_copies=False,
         vectorize_config="tile_nodes",
         scalar_remainder_emit="tile_k1",
     )

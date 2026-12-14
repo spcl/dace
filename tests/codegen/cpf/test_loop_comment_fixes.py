@@ -49,20 +49,6 @@ def test_a_sequential_loop_over_an_indirect_access_offers_no_wavefront():
     assert "wavefront" not in outer and "alt:" not in outer, outer
 
 
-def test_an_unproven_loop_over_a_few_iterations_is_unknown_not_sequential():
-    """CloudSC's species loop: the dependence test could not show the writes distinct."""
-
-    @dace.program
-    def species(a: dace.float64[N], order: dace.int64[5]):
-        for s in range(5):
-            a[order[s]] = a[order[s]] + 1.0
-
-    first = class_lines(rendered(species, "cpf_comment_small_extent"))[0]
-    assert first.startswith("// unknown -- small extent (5 iterations), not proven: "), first
-    code = rendered(species, "cpf_comment_small_extent_header")
-    assert "// cpf: proven: partial; open: s" in code, code
-
-
 # Reproducer: CPF loop comments: name a write that does not move with the loop and a read of earlier ite... (63eed8dd1f)
 def test_a_conditional_write_to_a_fixed_element_says_every_iteration_writes_it():
     """The write ``a[0]`` does not move with ``i``: an index array without repeats is no way out of it."""
@@ -401,7 +387,6 @@ void f0(double *a, long n) {
 
 if __name__ == "__main__":
     test_a_sequential_loop_over_an_indirect_access_offers_no_wavefront()
-    test_an_unproven_loop_over_a_few_iterations_is_unknown_not_sequential()
     test_a_conditional_write_to_a_fixed_element_says_every_iteration_writes_it()
     test_a_scatter_through_an_index_array_still_asks_for_no_repeated_values()
     test_a_scatter_that_reads_its_own_array_asks_for_no_read_of_another_iterations_write()

@@ -1,7 +1,7 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
 """Pins the INVARIANT the two CPU generators promise: the readable default and ``legacy`` are
 SPELLING choices over the identical program, never SEMANTIC ones. Where the rest of this directory
-(``test_codegen_style_flags.py``, ``test_scalar_decl_fused.py``, ...) each pin ONE construct's own
+(``test_scalar_decl_fused.py``, ``test_decl_placement.py``, ...) each pin ONE construct's own
 emitted TEXT, this module runs the FULL kernel -- default plus the legacy generator -- and requires
 every arm to COMPILE, RUN, and reproduce the exact same numbers as a numpy reference. A generator that
 silently changes the answer is a miscompile, and until now only a throwaway shell sweep caught it.
@@ -38,6 +38,7 @@ def option_matrix_sdfg(name: str) -> dace.SDFG:
     (each config arm gets its own build-cache entry) except when two calls are deliberately meant to be
     byte-comparable, in which case pass the SAME name to both (the name is baked into the output)."""
     sdfg = dace.SDFG(name)
+    sdfg.add_symbol("N", dace.int64)
     sdfg.add_array("A", [N], dace.float64)
     sdfg.add_array("B", [N], dace.float64)
     sdfg.add_scalar("s", dace.float64, transient=True, storage=dtypes.StorageType.Register)
@@ -95,6 +96,7 @@ def option_matrix_sdfg(name: str) -> dace.SDFG:
 
     # Nested SDFG #1: ONLY a full-array connector (offset 0, whole range, matching shape/strides).
     inner = dace.SDFG(f"{name}_inner")
+    inner.add_symbol("N", dace.int64)
     inner.add_array("io", [N], dace.float64)
     ist = inner.add_state("scale", is_start_block=True)
     ime, imx = ist.add_map("scale_m", {"k": "0:N"})
@@ -110,6 +112,7 @@ def option_matrix_sdfg(name: str) -> dace.SDFG:
 
     # Nested SDFG #2: a full-array connector PLUS a READ-ONLY SCALAR connector.
     inner2 = dace.SDFG(f"{name}_inner2")
+    inner2.add_symbol("N", dace.int64)
     inner2.add_array("io", [N], dace.float64)
     inner2.add_scalar("sc", dace.float64)
     ist2 = inner2.add_state("addsc", is_start_block=True)
@@ -216,10 +219,21 @@ def test_readonly_scalar_arg_binds_by_reference() -> None:
     assert "const double&  sc" in cpp_text("nv_const_scalar_abi")
 
 
+def test_index_helpers_are_int64_constexpr() -> None:
+    """Every ``<array>_idx`` helper computes in ``int64_t`` and is ``static DACE_HDFI constexpr``."""
+    helpers = [
+        line for line in cpp_text("nv_index_helpers").splitlines() if "_idx(" in line and "return" in line and "{" in line
+    ]
+    assert helpers
+    for line in helpers:
+        assert line.lstrip().startswith("static DACE_HDFI constexpr int64_t "), line
+
+
 if __name__ == "__main__":
     for arm_id, path, value in ARMS:
         test_arm_matches_numpy_reference(arm_id, path, value)
     test_heap_transient_declared_restrict()
     test_explicit_copy_always_lifts_in_readable()
     test_readonly_scalar_arg_binds_by_reference()
+    test_index_helpers_are_int64_constexpr()
     print("ok")

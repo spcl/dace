@@ -6,6 +6,7 @@ import pytest
 
 import dace
 from dace.frontend.python.common import DaceSyntaxError
+from dace.libraries.blas.nodes.batched_matmul import BatchedMatMul
 
 M, K, N, B1, B2 = 5, 3, 4, 2, 3
 
@@ -188,17 +189,13 @@ def test_matmul_1d_3d_refused():
         matmul_1d_3d.to_sdfg()
 
 
+# Reproducer: Frontend matmul, ufunc casting and where/arange fixes (8d749ff2cf)
+def test_batched_matmul_lowers_to_batched_matmul_node():
+    """The point of the batched path: it must reach ``BatchedMatMul``, not a loop of GEMMs."""
+    sdfg = matmul_3d_3d.to_sdfg(simplify=True)
+    sdfg.expand_library_nodes(recursive=False)
+    assert any(isinstance(node, BatchedMatMul) for node, _ in sdfg.all_nodes_recursive())
+
+
 if __name__ == "__main__":
-    test_matmul_2d_2d()
-    test_matmul_2d_2d_symbolic()
-    test_matmul_2d_1d()
-    test_matmul_1d_2d()
-    test_matmul_1d_1d()
-    test_matmul_3d_3d()
-    test_matmul_3d_2d()
-    test_matmul_2d_3d()
-    test_matmul_4d_4d()
-    test_matmul_in_map()
-    test_matmul_3d_1d_refused()
-    test_matmul_broadcast_batch()
-    test_matmul_1d_3d_refused()
+    pytest.main([__file__])

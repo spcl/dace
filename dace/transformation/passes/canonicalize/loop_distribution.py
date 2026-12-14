@@ -38,6 +38,7 @@ from dace.transformation.passes.analysis import loop_analysis
 from dace.transformation.passes.buffer_expansion import expand_iteration_private
 from dace.transformation.passes.canonicalize.dependences import (
     components,
+    decomposed,
     dependences,
     expansion_groups,
     output_merged_components,
@@ -942,9 +943,48 @@ def rmw_analyzable(body: Body) -> bool:
     return not has_conditional(body) and not has_interstate_assignments(body)
 
 
+def affine_point_in(subset: subsets.Subset, loop_var: str) -> bool:
+    # Whether every loop-variable-indexed dimension of ``subset`` is an affine point in it.
+    # A repeated element across iterations (``buf[j % 4]``) aliases, so only an affine
+    # point with nonzero slope names a different element per iteration; anything else
+    # (a range, a non-affine subscript) is undecidable here.
+    try:
+        ranges = list(subset.ndrange())
+    except Exception:
+        return False
+    for rb, re, _ in ranges:
+        for bound in (rb, re):
+            expr = bound.expr if isinstance(bound, symbolic.SymExpr) else bound
+            if not isinstance(expr, sympy.Basic):
+                try:
+                    expr = symbolic.pystr_to_symbolic(str(expr))
+                except Exception:
+                    return False
+            if loop_var not in (symbol.name for symbol in expr.free_symbols):
+                continue
+            try:
+                parts = decomposed(expr, loop_var)
+            except Exception:
+                return False
+            if parts is None:
+                return False
+            slope, _ = parts
+            if symbolic.simplify(slope) == 0:
+                return False
+    return True
+
+
 def iteration_distinct(subsets: Sequence[subsets.Subset | None], loop_var: str) -> bool:
-    """Whether ``subsets`` name a DIFFERENT element on every iteration of ``loop_var``."""
-    return bool(subsets) and all(sub is not None and loop_var in (str(s) for s in sub.free_symbols) for sub in subsets)
+    """Whether ``subsets`` name a DIFFERENT element on every iteration of ``loop_var``.
+
+    Merely mentioning the loop variable is not enough: a non-affine index such as
+    ``Mod(j, 4)`` repeats elements periodically, so equal subscripts at different
+    iterations alias and the stores are not distinct.
+    """
+    return bool(subsets) and all(
+        sub is not None and loop_var in (str(s) for s in sub.free_symbols) and affine_point_in(sub, loop_var)
+        for sub in subsets
+    )
 
 
 def carries_across_iterations(body: LoopRegion, name: str, in_names: dict[str, None], cone: Cone | None = None) -> bool:

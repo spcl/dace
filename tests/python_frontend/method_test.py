@@ -43,11 +43,6 @@ class MyTestClass:
     def static_withclass(A: dace.float64[20]):
         return A + MyTestClass.classvalue
 
-    @classmethod
-    @dace.method
-    def clsmethod(cls, A):
-        return A + cls.classvalue
-
 
 class MyTestCallAttributesClass:
     class SDFGMethodTestClass:
@@ -126,14 +121,6 @@ def test_static_withclass():
     # Modify value
     MyTestClass.classvalue = 3
     assert np.allclose(MyTestClass.static_withclass(A), A + 3)
-
-
-@pytest.mark.skip(reason="Python 3.13 removed chained @classmethods, making this impossible for now")
-def test_classmethod():
-    A = np.random.rand(20)
-    # Modify value first
-    MyTestClass.classvalue = 4
-    assert np.allclose(MyTestClass.clsmethod(A), A + 4)
 
 
 def test_nested_methods():
@@ -330,7 +317,6 @@ if __name__ == "__main__":
     test_callable()
     test_static()
     test_static_withclass()
-    # test_classmethod()
     test_nested_methods()
     test_decorator()
     test_sdfgattr_method_jit()

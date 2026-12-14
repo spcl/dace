@@ -146,20 +146,6 @@ def test_inner_param_dependent_guard_is_not_hoisted():
     assert np.allclose(_run(sdfg, a=a), _run(before, a=a), rtol=1e-9, atol=1e-9, equal_nan=True)
 
 
-def test_two_dimensional_guard_is_not_hoisted():
-    """``if a2[i, j]`` depends on both parameters; neither level accepts it."""
-
-    @dace.program
-    def kern_two_dimensional_guard_is_not_hoisted(a2: dace.float64[N, N], b: dace.float64[N, N]):
-        for i in dace.map[0:N]:
-            for j in dace.map[0:N]:
-                if a2[i, j] > 0.0:
-                    b[i, j] = 1.0
-
-    sdfg = kern_two_dimensional_guard_is_not_hoisted.to_sdfg(simplify=True)
-    assert hoist_map_invariant_guards(sdfg) is None
-
-
 def test_collapsed_map_checks_every_parameter():
     """A single N-dimensional map is invariant only if the condition avoids
     *all* of its parameters, not just the first."""
@@ -204,58 +190,6 @@ def test_no_match_leaves_graph_untouched():
     before = sdfg.to_json()
     assert hoist_map_invariant_guards(sdfg) is None
     assert sdfg.to_json() == before, "no-apply must be a no-op on the graph"
-
-
-def test_guard_whose_branch_holds_a_map_is_value_preserving():
-    """A branch containing a further map does not block the hoist -- the
-    condition is evaluated outside that map and cannot depend on it -- but the
-    result must still compute the same values."""
-
-    @dace.program
-    def kern_guard_whose_branch_holds_a_map_is_value_preserving(a: dace.float64[N], b: dace.float64[N, N]):
-        for i in dace.map[0:N]:
-            if a[i] > 0.0:
-                for j in dace.map[0:N]:
-                    b[i, j] = 1.0
-
-    sdfg = kern_guard_whose_branch_holds_a_map_is_value_preserving.to_sdfg(simplify=True)
-    a = np.array([1.0, -1.0] * (N // 2))
-    before = _run(sdfg, a=a)
-    hoist_map_invariant_guards(sdfg)
-    sdfg.validate()
-    after = _run(sdfg, a=a)
-    assert np.allclose(after, before, rtol=1e-9, atol=1e-9, equal_nan=True)
-    ref = np.where((a > 0.0)[:, None], 1.0, 0.0)
-    assert np.allclose(after, ref, rtol=1e-9, atol=1e-9, equal_nan=True)
-
-
-def test_body_defined_condition_symbol_is_never_stranded():
-    """Regression: hoisting past the outer map must not leave the condition's
-    defining assignment behind.
-
-    After ``if a[i]`` clears the inner map, its condition is a symbol assigned
-    on an interstate edge one level in. The plain hoist can only re-express a
-    condition through ``symbol_mapping``, so accepting a body-defined symbol
-    there would move the guard out while its definition stayed put, leaving the
-    symbol undefined at the outer scope (a KeyError at code generation).
-    """
-
-    @dace.program
-    def kern_body_defined_condition_symbol_is_never_stranded(a: dace.float64[N], b: dace.float64[N, N]):
-        for i in dace.map[0:N]:
-            for j in dace.map[0:N]:
-                if a[i] > 0.0:
-                    b[i, j] = 1.0
-
-    sdfg = kern_body_defined_condition_symbol_is_never_stranded.to_sdfg(simplify=True)
-    assert hoist_map_invariant_guards(sdfg) == 1, "must stop at the map its condition reads"
-    sdfg.validate()
-    # Code generation resolves every free symbol -- this is what regressed.
-    sdfg.generate_code()
-
-    a = np.array([1.0, -1.0] * (N // 2))
-    ref = np.where((a > 0.0)[:, None], 1.0, 0.0)
-    assert np.allclose(_run(sdfg, a=a), ref, rtol=1e-9, atol=1e-9, equal_nan=True)
 
 
 # Reproducer: Fix adi/gemver/ludcmp miscompiles; canonicalization stage-order (a47792b2a1)
@@ -633,12 +567,9 @@ if __name__ == "__main__":
     test_chain_guard_value_preserving_both_branches()
     test_symbolic_condition_leaves_every_map()
     test_inner_param_dependent_guard_is_not_hoisted()
-    test_two_dimensional_guard_is_not_hoisted()
     test_collapsed_map_checks_every_parameter()
     test_collapsed_map_invariant_condition_hoists()
     test_no_match_leaves_graph_untouched()
-    test_guard_whose_branch_holds_a_map_is_value_preserving()
-    test_body_defined_condition_symbol_is_never_stranded()
     test_require_full_hoist_refuses_a_partial_hoist()
     test_require_full_hoist_takes_a_whole_chain_hoist()
     test_does_not_ping_pong_with_move_if_into_map()

@@ -14,11 +14,12 @@ from dace.libraries.standard.nodes.reduce import Reduce
 from dace.transformation.passes.analysis.float_to_discrete import FloatToDiscreteFlow
 from dace.transformation.passes.canonicalize.pipeline import canonicalize
 
-N = dace.symbol("N")
+N = dace.symbol("N", dtype=dace.int64)
 
 
 def reduce_into(sdfg: dace.SDFG, wcr: str) -> dace.SDFGState:
     """``s = reduce(wcr, a)`` in a new start state."""
+    sdfg.add_symbol("N", dace.int64)
     sdfg.add_array("a", [N], dace.float64)
     sdfg.add_scalar("s", dace.float64, transient=True)
     state = sdfg.add_state("reduce", is_start_block=True)
@@ -43,7 +44,8 @@ def test_a_sum_compared_into_a_boolean_is_reported():
     sdfg.add_array("positive", [1], dace.bool_)
     copy_through_tasklet(sdfg, reduced, "y = x > 0", "positive")
 
-    (flow,) = FloatToDiscreteFlow().apply_pass(sdfg, {})
+    with pytest.warns(UserWarning, match="summation order"):
+        (flow,) = FloatToDiscreteFlow().apply_pass(sdfg, {})
     assert flow.source == "s" and flow.sinks == ["positive (bool)"]
 
 
@@ -55,12 +57,14 @@ def test_a_sum_deciding_a_branch_is_reported():
     sdfg.add_edge(reduced, taken, dace.InterstateEdge("s > 0"))
     sdfg.add_edge(reduced, sdfg.add_state("skipped"), dace.InterstateEdge("s <= 0"))
 
-    (flow,) = FloatToDiscreteFlow().apply_pass(sdfg, {})
+    with pytest.warns(UserWarning, match="summation order"):
+        (flow,) = FloatToDiscreteFlow().apply_pass(sdfg, {})
     assert flow.source == "s" and flow.sinks == ["the branch reduce -> taken", "the branch reduce -> skipped"]
 
 
 def test_a_sum_cast_through_a_map_wcr_into_an_integer_is_reported():
     sdfg = dace.SDFG("float_wcr_to_int")
+    sdfg.add_symbol("N", dace.int64)
     sdfg.add_array("a", [N], dace.float64)
     sdfg.add_scalar("s", dace.float64, transient=True)
     sdfg.add_array("n", [1], dace.int64)
@@ -75,7 +79,8 @@ def test_a_sum_cast_through_a_map_wcr_into_an_integer_is_reported():
     )
     copy_through_tasklet(sdfg, state, "y = int(x)", "n")
 
-    (flow,) = FloatToDiscreteFlow().apply_pass(sdfg, {})
+    with pytest.warns(UserWarning, match="summation order"):
+        (flow,) = FloatToDiscreteFlow().apply_pass(sdfg, {})
     assert flow.source == "s" and flow.sinks == ["n (int64)"]
 
 
@@ -183,6 +188,28 @@ def test_a_struct_sink_does_not_crash_the_boundary():
             canonicalize(sdfg)
 
 
+def test_an_access_copy_reports_flow_but_an_empty_ordering_edge_does_not():
+    """AccessNode->AccessNode with data carries the reassociation; an empty memlet is ordering only."""
+    for empty in (True, False):
+        sdfg = dace.SDFG("empty_ordering" if empty else "access_copy")
+        sdfg.add_symbol("N", dace.int64)
+        reduced = reduce_into(sdfg, "lambda x, y: x + y")
+        sdfg.add_array("n", [1], dace.int64)
+        state = sdfg.add_state_after(reduced)
+        reader, writer = state.add_read("s"), state.add_write("n")
+        state.add_edge(reader, None, writer, None, dace.Memlet() if empty else dace.Memlet("n[0]"))
+        sdfg.validate()
+        if empty:
+            with warnings.catch_warnings(record=True) as caught:
+                warnings.simplefilter("always")
+                assert FloatToDiscreteFlow().apply_pass(sdfg, {}) == []
+            assert not [w for w in caught if "summation order" in str(w.message)]
+        else:
+            with pytest.warns(UserWarning, match="summation order"):
+                (flow,) = FloatToDiscreteFlow().apply_pass(sdfg, {})
+            assert flow.source == "s" and flow.sinks == ["n (int64)"]
+
+
 if __name__ == "__main__":
     test_a_sum_compared_into_a_boolean_is_reported()
     test_a_sum_deciding_a_branch_is_reported()
@@ -195,3 +222,4 @@ if __name__ == "__main__":
     test_the_analysis_pass_warns_when_pinned_true()
     test_safe_flows_stay_silent_under_true_and_false()
     test_a_struct_sink_does_not_crash_the_boundary()
+    test_an_access_copy_reports_flow_but_an_empty_ordering_edge_does_not()

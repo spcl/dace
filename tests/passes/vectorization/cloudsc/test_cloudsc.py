@@ -17,10 +17,6 @@ from tests.passes.vectorization.helpers.harness import (
     run_vectorization_test,
 )
 
-#: Only ``insert_copies`` was ever read out of this; the discarded first element made half of
-#: every parametrization an exact duplicate run.
-OPT_PARAMS = [True, False]
-
 # Also run the cloudsc snippets through the K-dim tile-op path
 # (VectorizeCPUMultiDim). The ``vectorize_config`` fixture (conftest) adds a
 # ``tile_nodes`` arm to every test that takes it; the harness clean-skips the
@@ -94,64 +90,6 @@ def test_snippet_from_cloudsc_two(branch_mode, remainder_strategy, emission_styl
         remainder_strategy=remainder_strategy,
         emission_style=emission_style,
         vectorize_config=vectorize_config,
-    )
-
-
-def has_no_inner_maps(state: dace.SDFGState, map_entry: dace.nodes.MapEntry):
-    for inode in state.all_nodes_between(map_entry, state.exit_node(map_entry)):
-        if isinstance(inode, dace.nodes.MapEntry):
-            return False
-    return True
-
-
-def test_snippet_from_cloudsc_two_fuse_overlapping_loads(branch_mode, remainder_strategy):
-    dim_size = 64
-    A = numpy.random.random((2, dim_size, dim_size))
-    B = numpy.random.random((dim_size, dim_size))
-    c = 0.1
-    D = numpy.random.random((dim_size, dim_size))
-    E = numpy.random.random((dim_size, dim_size))
-
-    vectorized_sdfg = run_vectorization_test(
-        dace_func=cloudsc_snippet_two,
-        arrays={
-            "A": A,
-            "B": B,
-            "D": D,
-            "E": E,
-        },
-        params={"c": c, "N": dim_size},
-        vector_width=8,
-        sdfg_name="cloudsc_snippet_two_fuse_overlapping_loads",
-        branch_mode=branch_mode,
-        remainder_strategy=remainder_strategy,
-    )
-
-    # cloudsc_two reads ``A`` only at ``A[0, i, j]`` and ``A[1, i, j]``:
-    # these differ solely in the dim-0 *constant* (0 vs 1) of a
-    # ``(2, N, N)`` array, so they are DISJOINT memory regions, not
-    # overlapping windows. ``fuse_overlapping_loads`` fuses *overlapping*
-    # reads (stencil halos, e.g. jacobi2d ``A[i,j]`` / ``A[i+1,j]``);
-    # there is nothing to overlap-fuse here, and unioning two disjoint
-    # reads into an ``A[0:2, ...]`` bounding box would double the staged
-    # data for no benefit. So asserting "exactly one union access node
-    # between the maps" is invalid for this kernel — the standalone
-    # FuseOverlappingLoads pass correctly no-ops on disjoint subsets.
-    #
-    # The genuine contract here is: with ``fuse_overlapping_loads=True``
-    # on a disjoint-multi-subset branchy kernel, vectorization still
-    # succeeds and stays numerically correct. The e2e numerical compare
-    # is already enforced inside ``run_vectorization_test``; assert
-    # structurally that the kernel actually vectorized (a map strided by
-    # the vector width exists), not a bogus union.
-    vw_step_maps = [
-        n
-        for n, _ in vectorized_sdfg.all_nodes_recursive()
-        if isinstance(n, dace.nodes.MapEntry) and any(str(s) == "8" for start, end, s in n.map.range)
-    ]
-    assert vw_step_maps, (
-        "cloudsc_two did not vectorize under fuse_overlapping_loads=True: no map strided by "
-        "the vector width was produced"
     )
 
 
@@ -277,9 +215,7 @@ def snippet_three_inputs(ralvdcp: float | None = None):
     return arrays, scalars
 
 
-@pytest.mark.parametrize("opt_parameters", OPT_PARAMS)
-def test_snippet_from_cloudsc_three(opt_parameters, branch_mode, remainder_strategy, vectorize_config):
-    insert_copies = opt_parameters
+def test_snippet_from_cloudsc_three(branch_mode, remainder_strategy, vectorize_config):
     sdfg = _get_cloudsc_snippet_three(add_scalar=False)
     sdfg.name = "cloudsc_snippet_three"
     sdfg.validate()
@@ -292,20 +228,14 @@ def test_snippet_from_cloudsc_three(opt_parameters, branch_mode, remainder_strat
         params=scalars,
         vector_width=8,
         sdfg_name=sdfg.name,
-        insert_copies=insert_copies,
         branch_mode=branch_mode,
         remainder_strategy=remainder_strategy,
         vectorize_config=vectorize_config,
-        param_tag=f"param{OPT_PARAMS.index(opt_parameters)}",
     )
 
 
-@pytest.mark.parametrize("opt_parameters", OPT_PARAMS)
-def test_snippet_from_cloudsc_three_with_partial_subset(
-    opt_parameters, branch_mode, remainder_strategy, vectorize_config
-):
+def test_snippet_from_cloudsc_three_with_partial_subset(branch_mode, remainder_strategy, vectorize_config):
     """The map-range-dependent subset variant: the staged window moves with the tile base."""
-    insert_copies = opt_parameters
     sdfg = _get_cloudsc_snippet_three(add_scalar=False, map_range_dependent_subset=True)
     sdfg.name = "cloudsc_snippet_three_with_partial_subset"
     sdfg.validate()
@@ -318,18 +248,14 @@ def test_snippet_from_cloudsc_three_with_partial_subset(
         params=scalars,
         vector_width=8,
         sdfg_name=sdfg.name,
-        insert_copies=insert_copies,
         branch_mode=branch_mode,
         remainder_strategy=remainder_strategy,
         vectorize_config=vectorize_config,
-        param_tag=f"param{OPT_PARAMS.index(opt_parameters)}",
     )
 
 
-@pytest.mark.parametrize("opt_parameters", OPT_PARAMS)
-def test_snippet_from_cloudsc_three_with_scalar_use(opt_parameters, branch_mode, remainder_strategy, vectorize_config):
+def test_snippet_from_cloudsc_three_with_scalar_use(branch_mode, remainder_strategy, vectorize_config):
     """The variant whose body also reads a lane-uniform scalar (``ralvdcp``)."""
-    insert_copies = opt_parameters
     sdfg = _get_cloudsc_snippet_three(add_scalar=True)
     sdfg.name = "cloudsc_snippet_three_with_scalar_use"
     sdfg.validate()
@@ -342,11 +268,9 @@ def test_snippet_from_cloudsc_three_with_scalar_use(opt_parameters, branch_mode,
         params=scalars,
         vector_width=8,
         sdfg_name=sdfg.name,
-        insert_copies=insert_copies,
         branch_mode=branch_mode,
         remainder_strategy=remainder_strategy,
         vectorize_config=vectorize_config,
-        param_tag=f"param{OPT_PARAMS.index(opt_parameters)}",
     )
 
 

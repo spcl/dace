@@ -17,9 +17,8 @@ condition ``a[i] < 0.0``, whose ``i`` occurs only as a subscript index and which
 must STILL be rewritten.
 
 SCOPE: ``BranchNormalization`` is a SECOND flattening site that runs right after this pass; it now
-shares the same refusal (via ``condition_guards_iteration_symbol``), so the hole is closed
-end-to-end. That is pinned by ``test_branch_normalization_also_refuses_iteration_guard`` at the
-bottom; the numeric end-to-end contract lives in ``branch_norm_iteration_guard_test.py``.
+shares the same refusal (via ``condition_guards_iteration_symbol``) across both single-arm and
+two-arm disjoint lowering, pinned by the ``BranchNormalization`` tests at the bottom.
 """
 
 import dace
@@ -206,6 +205,31 @@ def test_branch_normalization_also_refuses_iteration_guard():
     assert len(_conditional_blocks(sdfg)) == 1
 
 
+def test_branch_normalization_refuses_two_arm_disjoint_iteration_guard():
+    """Two-arm disjoint ``if i < N-1: b[i]=a[i+1] else: c[i]=a[i]`` -- ``_split_two_arm_disjoint``
+    must also refuse an iteration guard instead of splitting and flattening it."""
+    sdfg = dace.SDFG("branch_norm_two_arm_iter_guard")
+    for name in ("a", "b", "c"):
+        sdfg.add_array(name, shape=(N,), dtype=dace.float64)
+    loop = LoopRegion("loop", loop_var="i", initialize_expr="i = 0", condition_expr="i < N", update_expr="i = i + 1")
+    sdfg.add_node(loop, is_start_block=True)
+    head = loop.add_state("head", is_start_block=True)
+    cb = ConditionalBlock("cb", sdfg=sdfg, parent=loop)
+    loop.add_node(cb)
+    loop.add_edge(head, cb, dace.InterstateEdge())
+    for cond, read_sub, dst in (("i < N - 1", "i + 1", "b"), (None, "i", "c")):
+        body = ControlFlowRegion(f"arm_{dst}", sdfg=sdfg)
+        st = body.add_state("s", is_start_block=True)
+        ra, wa = st.add_access("a"), st.add_access(dst)
+        tl = st.add_tasklet("cp", {"_a"}, {"_b"}, "_b = _a")
+        st.add_edge(ra, None, tl, "_a", dace.Memlet(f"a[{read_sub}]"))
+        st.add_edge(tl, "_b", wa, None, dace.Memlet(f"{dst}[i]"))
+        cb.add_branch(CodeBlock(cond) if cond is not None else None, body)
+    SameWriteSetIfElseToITECFG().apply_pass(sdfg, {})
+    assert BranchNormalization().apply_pass(sdfg, {}) is None
+    assert len(_conditional_blocks(sdfg)) == 1
+
+
 if __name__ == "__main__":
     test_direct_loop_symbol_guard_is_refused()
     test_transitive_loop_symbol_guard_is_refused()
@@ -216,3 +240,4 @@ if __name__ == "__main__":
     test_data_condition_still_rewritten()
     test_no_enclosing_iteration_scope_still_rewritten()
     test_branch_normalization_also_refuses_iteration_guard()
+    test_branch_normalization_refuses_two_arm_disjoint_iteration_guard()

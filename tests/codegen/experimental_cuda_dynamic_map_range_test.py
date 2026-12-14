@@ -11,6 +11,9 @@ either: ``int kidia = kidia;`` shadows the program argument with itself.
 
 import re
 
+import numpy as np
+import pytest
+
 import dace
 from dace import dtypes
 
@@ -82,6 +85,21 @@ def test_launch_site_does_not_self_initialise_a_program_argument():
     assert launch is not None, host_code
     for bound in ("kidia", "kfdia"):
         assert re.search(rf"\b{bound}\b", launch.group(1)), launch.group(1)
+
+
+@pytest.mark.gpu
+def test_dynamic_range_bounds_reach_the_kernel():
+    """End-to-end GPU run: dynamic range bounds scale only ``[kidia, kfdia]``."""
+    import cupy as cp
+
+    sdfg = build_dynamic_range_kernel_sdfg()
+    n = 32
+    a = cp.arange(n, dtype=np.float64)
+    b = cp.zeros(n, dtype=np.float64)
+    sdfg(a=a, b=b, kidia=np.int32(4), kfdia=np.int32(20), N=n)
+    expected = np.zeros(n)
+    expected[4:21] = 2.0 * np.arange(4, 21)
+    assert np.array_equal(b.get(), expected)
 
 
 if __name__ == "__main__":

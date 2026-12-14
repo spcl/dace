@@ -10,6 +10,7 @@ two-summand structure, or triangular output, so the universal generic lowering h
 import numpy as np
 
 import dace
+from dace import subsets
 from dace.libraries.blas.nodes.batched_matmul import BatchedMatMul
 from dace.libraries.blas.nodes.einsum import Einsum, SpecializeEinsum
 from dace.libraries.blas.nodes.symm import Symm
@@ -184,8 +185,40 @@ def test_shared_batch_axis_expands_to_batched_matmul() -> None:
     assert np.allclose(c, a @ bmat)
 
 
+def test_noncanonical_ranges_are_not_whole_array() -> None:
+    assert analysis.covers_whole_array(subsets.Range([(0, 3, 1)]), [4])
+    assert not analysis.covers_whole_array(subsets.Range([(0, 1, 1)]), [4])
+    assert not analysis.covers_whole_array(subsets.Range([(3, 0, -1)]), [4])
+    assert not analysis.covers_whole_array(subsets.Range([(1, 4, 1)]), [4])
+    assert not analysis.covers_whole_array(subsets.Range([(0, 2, 2)]), [2])
+    assert not analysis.covers_whole_array(subsets.Range([(0, 3, 2)]), [2])
+    assert not analysis.covers_whole_array(subsets.Range([(3, 0, -1), (0, 2, 1)]), [4, 3])
+
+
+def test_reversed_memlet_does_not_form_contraction() -> None:
+    sdfg = dace.SDFG("reversed_memlet_rejected")
+    sdfg.add_array("A", [4, 4], dace.float64)
+    sdfg.add_array("B", [4, 4], dace.float64)
+    sdfg.add_array("C", [4, 4], dace.float64)
+    state = sdfg.add_state()
+    node = Einsum("e")
+    node.einsum_str = "ik,kj->ij"
+    node.add_in_connector("_ein00")
+    node.add_in_connector("_ein01")
+    node.add_out_connector("_out")
+    state.add_node(node)
+    state.add_edge(
+        state.add_read("A"), None, node, "_ein00", dace.Memlet(data="A", subset=subsets.Range([(3, 0, -1), (0, 3, 1)]))
+    )
+    state.add_edge(state.add_read("B"), None, node, "_ein01", dace.Memlet("B"))
+    state.add_edge(node, "_out", state.add_write("C"), None, dace.Memlet("C"))
+    assert analysis.contraction_from_einsum(node, state, sdfg) is None
+
+
 if __name__ == "__main__":
     test_permutation_expands_to_transpose()
     test_square_gemm_stays_generic()
     test_rank_k_shapes_stay_generic()
     test_shared_batch_axis_expands_to_batched_matmul()
+    test_noncanonical_ranges_are_not_whole_array()
+    test_reversed_memlet_does_not_form_contraction()

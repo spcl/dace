@@ -159,27 +159,6 @@ def test_callback_from_module():
     assert diff <= 1e-5
 
 
-def sq(a):
-    return a * a
-
-
-@dace.program
-def tasklet_callback(A: dace.float64[N, N], B: dace.float64[N, N]):
-    for i, j in dace.map[0:N, 0:N]:
-        with dace.tasklet:
-            a << A[i, j]
-            b >> B[i, j]
-            b = sq(a)
-
-
-@pytest.mark.skip("Syntax is not yet supported")
-def test_callback_tasklet():
-    A = np.random.rand(24, 24)
-    B = np.random.rand(24, 24)
-    tasklet_callback(A, B)
-    assert np.allclose(A * A, B)
-
-
 def test_view_callback():
 
     @dace.program
@@ -1056,38 +1035,6 @@ def test_disallowed_callback_slice():
                 callback_in_condition.to_sdfg()
 
 
-@pytest.mark.skip("Test requires GUI")
-def test_matplotlib_with_compute():
-    """
-    Stacked bar plot example from Matplotlib using callbacks and pyobjects.
-    https://matplotlib.org/3.1.1/gallery/lines_bars_and_markers/bar_stacked.html#sphx-glr-gallery-lines-bars-and-markers-bar-stacked-py
-    """
-    import matplotlib.pyplot as plt
-
-    menMeans = (20, 35, 30, 35, 27)
-    womenMeans = (25, 32, 34, 20, 25)
-    menStd = (2, 3, 4, 1, 2)
-    womenStd = (3, 5, 2, 3, 3)
-
-    @dace
-    def tester():
-
-        ind = np.arange(5)  # the x locations for the groups
-        width = 0.35  # the width of the bars: can also be len(x) sequence
-
-        p1 = plt.bar(ind, menMeans, width, yerr=menStd)
-        p2 = plt.bar(ind, womenMeans, width, bottom=menMeans, yerr=womenStd)
-
-        plt.ylabel("Scores")
-        plt.title("Scores by group and gender")
-        plt.xticks(ind, ("G1", "G2", "G3", "G4", "G5"))
-        plt.yticks(np.arange(0, 81, 10))
-        plt.legend((p1[0], p2[0]), ("Men", "Women"))
-        plt.show()
-
-    tester()
-
-
 class _MyArrayLike:
     def __init__(self) -> None:
         self.array = np.random.rand(10)
@@ -1210,7 +1157,6 @@ if __name__ == "__main__":
     test_automatic_callback_inference_2()
     test_automatic_callback_method()
     test_callback_from_module()
-    # test_callback_tasklet()  # skipped by pytest
     test_view_callback()
     test_print()
     test_reorder()
@@ -1248,7 +1194,6 @@ if __name__ == "__main__":
     test_custom_generator_with_break()
     test_disallowed_callback_in_condition()
     test_disallowed_callback_slice()
-    # test_matplotlib_with_compute()  # skipped by pytest
     test_callback_with_arraylike_closure_object()
     test_callback_with_arraylike_object()
     test_callback_with_arraylike_object_typehints()

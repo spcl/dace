@@ -28,7 +28,10 @@ from dace.transformation.pass_pipeline import FixedPointPipeline, Pipeline
 from dace.transformation.passes import pattern_matching
 from dace.transformation.passes.analysis.scopes import ScopedSymbolResolver
 from dace.transformation.passes.canonicalize_nested_index_names import CanonicalizeNestedIndexNames
-from dace.transformation.passes.cpu_specialization.select_cpu_transfers import SelectCpuTransfers
+from dace.transformation.passes.cpu_specialization.decide_fork_join_parallelism import DecideForkJoinParallelism
+from dace.transformation.passes.cpu_specialization.specialize_transfers_under_threshold import (
+    SpecializeTransfersUnderThreshold,
+)
 from dace.transformation.passes.equalize_symbol_dtypes import equalize
 from dace.transformation.passes.gpu_shared_memory import PrivatizeKernelSharedMemory
 from dace.transformation.passes.gpu_specialization.codegen_preprocess_passes import InferDefaultSchedulesAndStorages
@@ -343,7 +346,7 @@ def lower_implicit_copies(sdfg: SDFG) -> None:
     # Expansion inherits the library node's schedule, so resolve the inserted nodes before expanding them.
     infer_types.set_default_schedule_and_storage_types(sdfg, None)
     # Pin the lifted copies' implementations here, so the expansion below needs no config query.
-    SelectCpuTransfers().apply_pass(sdfg, {})
+    SpecializeTransfersUnderThreshold().apply_pass(sdfg, {})
     # A masked tile copy is a copy too, but a CUDA Tile C++ kernel writes its own (``compiler.cuda.tile_backend``)
 
     expand_outside_tile_kernels(sdfg, predicate=lambda n: isinstance(n, CopyLibraryNode))
@@ -506,7 +509,7 @@ def lower_and_generate_code(sdfg: SDFG, validate: bool) -> list[CodeObject]:
 
     # Pin copy/fill implementations before any expansion reads them: the threshold
     # and re-entry decision lives here, not in the emitter.
-    SelectCpuTransfers().apply_pass(sdfg, {})
+    SpecializeTransfersUnderThreshold().apply_pass(sdfg, {})
     kernels = tile_kernels(sdfg)
     check_tile_toolchain(bool(kernels))
     for tile_kernel, _ in kernels:
@@ -570,6 +573,8 @@ def lower_and_generate_code(sdfg: SDFG, validate: bool) -> list[CodeObject]:
         InlineTaskletConnectors().apply_pass(sdfg, {})
         # A nested SDFG that stays gets data names apart from differently-strided parent arrays
         CanonicalizeNestedIndexNames().apply_pass(sdfg, {})
+        # Enforce fork/join thresholds late (covers direct compiles; idempotent after canonicalize).
+        DecideForkJoinParallelism().apply_pass(sdfg, {})
         if validate:
             sdfg.validate()
 

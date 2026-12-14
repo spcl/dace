@@ -1408,11 +1408,11 @@ def test_refusal_reason_follows_block_order_not_memory_addresses():
     assert all(reason.startswith("write to A0 ") for reason in reasons), reasons
 
 
-def test_invariant_dimensions_do_not_make_loop_writes_independent():
-    """LoopToMap does not apply to a loop with a symbolic-size GEMM temporary."""
+def invariant_temporary_sdfg(name):
+    """Loop over ``r`` whose body GEMS a whole ``tmp`` buffer that no iteration reads back."""
     from dace.libraries.blas import Gemm
 
-    sdfg = dace.SDFG("loop_invariant_library_temporary")
+    sdfg = dace.SDFG(name)
     sdfg.add_symbol("N", dace.int32)
     sdfg.add_array("A", ["N", "N"], dace.float64)
     sdfg.add_array("B", ["N", "N"], dace.float64)
@@ -1428,8 +1428,43 @@ def test_invariant_dimensions_do_not_make_loop_writes_independent():
     sdfg.remove_node(body)
     loop.add_node(body, is_start_block=True)
     sdfg.validate()
+    return sdfg, loop
 
-    assert sdfg.apply_transformations(LoopToMap) == 0
+
+def test_invariant_sized_temporary_is_privatized_per_iteration():
+    """An invariant-size GEMM temporary is privatized into the loop body, so the loop lifts.
+
+    The write is not independent across iterations (every iteration writes the whole
+    buffer), but no iteration ever reads it back, so privatizing it per iteration is
+    sound: the lifted map carries a per-iteration copy in the loop-body nested SDFG.
+    """
+    sdfg, loop = invariant_temporary_sdfg("loop_invariant_library_temporary")
+    xform = LoopToMap()
+    xform.setup_match(sdfg, sdfg.cfg_id, -1, {LoopToMap.loop: loop}, 0, override=True)
+    assert xform.can_be_applied(sdfg, 0, sdfg)
+    assert sdfg.apply_transformations([LoopToMap]) == 1
+    assert [c.label for c in sdfg.all_control_flow_regions(recursive=True) if isinstance(c, LoopRegion)] == []
+    maps = [n for n, _ in sdfg.all_nodes_recursive() if isinstance(n, nodes.MapEntry)]
+    assert len(maps) == 1 and maps[0].map.params == ["r"]
+    assert dace.symbolic.equal(maps[0].map.range.num_elements(), dace.symbol("N"))
+    holders = [sd for sd in sdfg.all_sdfgs_recursive() if "tmp" in sd.arrays and sd.arrays["tmp"].transient]
+    assert len(holders) == 1 and "tmp" not in sdfg.arrays
+    assert holders[0].arrays["tmp"].lifetime == dace.dtypes.AllocationLifetime.Scope
+    sdfg.validate()
+    assert sdfg.apply_transformations([LoopToMap]) == 0
+
+
+def test_shared_temporary_read_after_loop_stays_sequential():
+    """A temporary read after the loop cannot be privatized, so the shared write still refuses."""
+    sdfg, loop = invariant_temporary_sdfg("loop_shared_library_temporary")
+    sdfg.add_array("C", ["N", "N"], dace.float64)
+    tail = sdfg.add_state_after(loop, "tail")
+    tail.add_edge(tail.add_read("tmp"), None, tail.add_write("C"), None, dace.Memlet("tmp[0:N, 0:N]"))
+    sdfg.validate()
+    xform = LoopToMap()
+    xform.setup_match(sdfg, sdfg.cfg_id, -1, {LoopToMap.loop: loop}, 0, override=True)
+    assert not xform.can_be_applied(sdfg, 0, sdfg)
+    assert "not uniquely indexed" in xform.last_refusal.message
 
 
 def test_a_symbol_the_body_assigns_in_a_branch_keeps_its_declared_type():
@@ -1593,6 +1628,8 @@ if __name__ == "__main__":
     test_nested_sdfg_nested_loop()
     test_stride_symbol_propagated_to_nested_sdfg()
     test_loop_to_map_with_loop_invariant_if()
+    test_invariant_sized_temporary_is_privatized_per_iteration()
+    test_shared_temporary_read_after_loop_stays_sequential()
     test_dynamic_write_slab_separated_by_iteration_var()
     test_refuse_when_body_assigns_loop_range_symbol()
     test_symbolic_step_of_unknown_sign_stays_a_loop()

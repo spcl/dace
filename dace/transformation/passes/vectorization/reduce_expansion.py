@@ -18,6 +18,7 @@ from dace.libraries.standard.nodes.reduce import (
     ExpandReduceOpenMP,
     ExpandReducePure,
     Reduce,
+    stage_reduce_output_wcr,
 )
 from dace.optionals import required
 from dace.sdfg import SDFG, SDFGState
@@ -182,8 +183,10 @@ class ExpandReduceVectorized(pm.ExpandTransformation):
             # Vectorized kernel for the contiguous 1-D full-reduction-to-scalar
             # shape; other shapes fall back to pure expansion (still correct).
             # Loud-no-fallback policy applies to schedule/redtype, not to shape
-            # coverage within the sequential path.
+            # coverage within the sequential path. Stage an out-edge WCR first so
+            # the builder below sees a plain edge.
             opname = REDTYPE_TO_OP[redtype]
+            stage_reduce_output_wcr(node, state)
             vec = _build_vectorized_full_reduction(node, state, sdfg, opname)
             if vec is not None:
                 return vec

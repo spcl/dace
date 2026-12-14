@@ -31,12 +31,12 @@ def _build_inner_body_with_binop(op="+"):
         body_str = f"_o = {op}(_a, _b)"
     else:
         body_str = f"_o = _a {op} _b"
-    tasklet = instate.add_tasklet("body_tasklet", {"_a", "_b"}, {"_o"}, body_str)
+    tasklet = instate.add_tasklet("body_tasklet", ["_a", "_b"], ["_o"], body_str)
     instate.add_edge(a_inner, None, tasklet, "_a", Memlet("A[ii]"))
     instate.add_edge(b_inner, None, tasklet, "_b", Memlet("B[ii]"))
     instate.add_edge(tasklet, "_o", c_inner, None, Memlet("C[ii]"))
 
-    nsdfg = state.add_nested_sdfg(inner, {"A", "B"}, {"C"}, symbol_mapping={"ii": "ii"})
+    nsdfg = state.add_nested_sdfg(inner, ["A", "B"], ["C"], symbol_mapping={"ii": "ii"})
     a_outer = state.add_access("A")
     b_outer = state.add_access("B")
     c_outer = state.add_access("C")
@@ -124,11 +124,11 @@ def _build_inner_body_with_unop(op="abs"):
         body_str = "_o = -_a"
     else:
         body_str = f"_o = math.{op}(_a)"
-    tasklet = instate.add_tasklet("body_tasklet", {"_a"}, {"_o"}, body_str)
+    tasklet = instate.add_tasklet("body_tasklet", ["_a"], ["_o"], body_str)
     instate.add_edge(a_inner, None, tasklet, "_a", Memlet("A[ii]"))
     instate.add_edge(tasklet, "_o", c_inner, None, Memlet("C[ii]"))
 
-    nsdfg = state.add_nested_sdfg(inner, {"A"}, {"C"}, symbol_mapping={"ii": "ii"})
+    nsdfg = state.add_nested_sdfg(inner, ["A"], ["C"], symbol_mapping={"ii": "ii"})
     a_outer = state.add_access("A")
     c_outer = state.add_access("C")
     state.add_memlet_path(a_outer, me, nsdfg, dst_conn="A", memlet=Memlet("A[0:8]"))
@@ -187,13 +187,13 @@ def _build_inner_body_with_ite():
     t_inner = instate.add_access("T")
     e_inner = instate.add_access("E")
     o_inner = instate.add_access("O")
-    tasklet = instate.add_tasklet("ite_tasklet", {"_cond", "_t", "_e"}, {"_o"}, "_o = _t if _cond else _e")
+    tasklet = instate.add_tasklet("ite_tasklet", ["_cond", "_t", "_e"], ["_o"], "_o = _t if _cond else _e")
     instate.add_edge(c_inner, None, tasklet, "_cond", Memlet("Cond[ii]"))
     instate.add_edge(t_inner, None, tasklet, "_t", Memlet("T[ii]"))
     instate.add_edge(e_inner, None, tasklet, "_e", Memlet("E[ii]"))
     instate.add_edge(tasklet, "_o", o_inner, None, Memlet("O[ii]"))
 
-    nsdfg = state.add_nested_sdfg(inner, {"Cond", "T", "E"}, {"O"}, symbol_mapping={"ii": "ii"})
+    nsdfg = state.add_nested_sdfg(inner, ["Cond", "T", "E"], ["O"], symbol_mapping={"ii": "ii"})
     for name, an in (("Cond", state.add_access("Cond")), ("T", state.add_access("T")), ("E", state.add_access("E"))):
         state.add_memlet_path(an, me, nsdfg, dst_conn=name, memlet=Memlet(f"{name}[0:8]"))
     o_outer = state.add_access("O")
@@ -251,12 +251,12 @@ def _build_inner_body_with_tile_plus_scalar(op="+"):
     tile_an = instate.add_access("A_tile")
     scalar_an = instate.add_access("S_bridge")
     c_inner = instate.add_access("C")
-    tasklet = instate.add_tasklet("body_tasklet", {"_a", "_b"}, {"_o"}, f"_o = _a {op} _b")
+    tasklet = instate.add_tasklet("body_tasklet", ["_a", "_b"], ["_o"], f"_o = _a {op} _b")
     instate.add_edge(tile_an, None, tasklet, "_a", Memlet("A_tile[ii]"))
     instate.add_edge(scalar_an, None, tasklet, "_b", Memlet("S_bridge"))
     instate.add_edge(tasklet, "_o", c_inner, None, Memlet("C[ii]"))
 
-    nsdfg = state.add_nested_sdfg(inner, {"A"}, {"C"}, symbol_mapping={"ii": "ii"})
+    nsdfg = state.add_nested_sdfg(inner, ["A"], ["C"], symbol_mapping={"ii": "ii"})
     a_outer = state.add_access("A")
     c_outer = state.add_access("C")
     state.add_memlet_path(a_outer, me, nsdfg, dst_conn="A", memlet=Memlet("A[0:8]"))
@@ -299,10 +299,10 @@ def test_converter_unop_with_scalar_source_sets_scalar_kind():
     instate = inner.add_state("body")
     scalar_an = instate.add_access("S_bridge")
     c_inner = instate.add_access("C")
-    tasklet = instate.add_tasklet("body_tasklet", {"_a"}, {"_o"}, "_o = abs(_a)")
+    tasklet = instate.add_tasklet("body_tasklet", ["_a"], ["_o"], "_o = abs(_a)")
     instate.add_edge(scalar_an, None, tasklet, "_a", Memlet("S_bridge"))
     instate.add_edge(tasklet, "_o", c_inner, None, Memlet("C[ii]"))
-    nsdfg = state.add_nested_sdfg(inner, set(), {"C"}, symbol_mapping={"ii": "ii"})
+    nsdfg = state.add_nested_sdfg(inner, [], ["C"], symbol_mapping={"ii": "ii"})
     c_outer = state.add_access("C")
     state.add_memlet_path(me, nsdfg, memlet=Memlet())
     state.add_memlet_path(nsdfg, mx, c_outer, src_conn="C", memlet=Memlet("C[0:8]"))
@@ -336,12 +336,12 @@ def _build_inner_body_with_reduction(op="+"):
         body_str = f"_acc = {op}(_acc, _val)"
     else:
         body_str = f"_acc = _acc {op} _val"
-    tasklet = instate.add_tasklet("body_tasklet", {"_acc", "_val"}, {"_acc"}, body_str)
+    tasklet = instate.add_tasklet("body_tasklet", ["_acc", "_val"], ["_acc"], body_str)
     instate.add_edge(a_inner, None, tasklet, "_val", Memlet("A[ii]"))
     instate.add_edge(acc_inner_in, None, tasklet, "_acc", Memlet("Acc[0]"))
     instate.add_edge(tasklet, "_acc", acc_inner_out, None, Memlet("Acc[0]"))
 
-    nsdfg = state.add_nested_sdfg(inner, {"A", "Acc"}, {"Acc"}, symbol_mapping={"ii": "ii"})
+    nsdfg = state.add_nested_sdfg(inner, ["A", "Acc"], ["Acc"], symbol_mapping={"ii": "ii"})
     a_outer = state.add_access("A")
     acc_outer_in = state.add_access("Acc")
     acc_outer_out = state.add_access("Acc")
@@ -416,11 +416,11 @@ def test_widening_done_by_widen_accesses_pre_pass():
     a_in = instate.add_access("A")
     b_in = instate.add_access("B")
     mid = instate.add_access("mid_t")
-    tasklet = instate.add_tasklet("body_t", {"_a", "_b"}, {"_o"}, "_o = _a + _b")
+    tasklet = instate.add_tasklet("body_t", ["_a", "_b"], ["_o"], "_o = _a + _b")
     instate.add_edge(a_in, None, tasklet, "_a", Memlet("A[ii]"))
     instate.add_edge(b_in, None, tasklet, "_b", Memlet("B[ii]"))
     instate.add_edge(tasklet, "_o", mid, None, Memlet("mid_t[0]"))
-    nsdfg = state.add_nested_sdfg(inner, {"A", "B"}, set(), symbol_mapping={"ii": "ii"})
+    nsdfg = state.add_nested_sdfg(inner, ["A", "B"], [], symbol_mapping={"ii": "ii"})
     state.add_memlet_path(state.add_access("A"), me, nsdfg, dst_conn="A", memlet=Memlet("A[0:8]"))
     state.add_memlet_path(state.add_access("B"), me, nsdfg, dst_conn="B", memlet=Memlet("B[0:8]"))
     state.add_nedge(nsdfg, mx, Memlet())
@@ -453,11 +453,11 @@ def test_converter_leaves_length1_output_unchanged_for_all_scalar_binop():
     sb = instate.add_access("S_b")
     mid = instate.add_access("mid_t")
     c_in = instate.add_access("C")
-    binop_tasklet = instate.add_tasklet("body_t", {"_a", "_b"}, {"_o"}, "_o = _a + _b")
+    binop_tasklet = instate.add_tasklet("body_t", ["_a", "_b"], ["_o"], "_o = _a + _b")
     instate.add_edge(sa, None, binop_tasklet, "_a", Memlet("S_a"))
     instate.add_edge(sb, None, binop_tasklet, "_b", Memlet("S_b"))
     instate.add_edge(binop_tasklet, "_o", mid, None, Memlet("mid_t[0]"))
-    nsdfg = state.add_nested_sdfg(inner, set(), {"C"}, symbol_mapping={"ii": "ii"})
+    nsdfg = state.add_nested_sdfg(inner, [], ["C"], symbol_mapping={"ii": "ii"})
     state.add_nedge(me, nsdfg, Memlet())
     state.add_memlet_path(nsdfg, mx, state.add_access("C"), src_conn="C", memlet=Memlet("C[0:8]"))
     ConvertTaskletsToTileOps(widths=(8,)).apply_pass(sdfg, {})
@@ -483,10 +483,10 @@ def _build_inner_body_with_symbol_binop(body_str):
     instate = inner.add_state("body")
     a_in = instate.add_access("A")
     c_in = instate.add_access("C")
-    tasklet = instate.add_tasklet("body_t", {"_a"}, {"_o"}, body_str)
+    tasklet = instate.add_tasklet("body_t", ["_a"], ["_o"], body_str)
     instate.add_edge(a_in, None, tasklet, "_a", Memlet("A[ii]"))
     instate.add_edge(tasklet, "_o", c_in, None, Memlet("C[ii]"))
-    nsdfg = state.add_nested_sdfg(inner, {"A"}, {"C"}, symbol_mapping={"ii": "ii"})
+    nsdfg = state.add_nested_sdfg(inner, ["A"], ["C"], symbol_mapping={"ii": "ii"})
     a_outer = state.add_access("A")
     c_outer = state.add_access("C")
     state.add_memlet_path(a_outer, me, nsdfg, dst_conn="A", memlet=Memlet("A[0:8]"))
@@ -561,8 +561,8 @@ def _build_body_with_mask(body_str, n_in_conns=2, has_b_arr=True):
     mask_an = instate.add_access("_tile_iter_mask")
     instate.add_edge(mask_gen, "_o", mask_an, None, Memlet("_tile_iter_mask[0:8]"))
 
-    in_conns = {"_a", "_b"} if n_in_conns == 2 else ({"_a", "_b", "_c"} if n_in_conns == 3 else {"_a"})
-    tasklet = instate.add_tasklet("body_t", in_conns, {"_o"}, body_str)
+    in_conns = ["_a", "_b"] if n_in_conns == 2 else (["_a", "_b", "_c"] if n_in_conns == 3 else ["_a"])
+    tasklet = instate.add_tasklet("body_t", in_conns, ["_o"], body_str)
     a_in = instate.add_access("A")
     instate.add_edge(a_in, None, tasklet, "_a", Memlet("A[ii]"))
     if has_b_arr and "_b" in in_conns:
@@ -571,8 +571,8 @@ def _build_body_with_mask(body_str, n_in_conns=2, has_b_arr=True):
     c_in = instate.add_access("C")
     instate.add_edge(tasklet, "_o", c_in, None, Memlet("C[ii]"))
 
-    inputs = {"A", "B"} if has_b_arr else {"A"}
-    nsdfg = state.add_nested_sdfg(inner, inputs, {"C"}, symbol_mapping={"ii": "ii"})
+    inputs = ["A", "B"] if has_b_arr else ["A"]
+    nsdfg = state.add_nested_sdfg(inner, inputs, ["C"], symbol_mapping={"ii": "ii"})
     state.add_memlet_path(state.add_access("A"), me, nsdfg, dst_conn="A", memlet=Memlet("A[0:8]"))
     if has_b_arr:
         state.add_memlet_path(state.add_access("B"), me, nsdfg, dst_conn="B", memlet=Memlet("B[0:8]"))
@@ -651,10 +651,10 @@ def _build_body_with_zero_in_conn(body_str, add_symbol_N=True):
         inner.add_symbol("N", dace.int64)
     instate = inner.add_state("body")
     c_in = instate.add_access("C")
-    tasklet = instate.add_tasklet("body_t", set(), {"_o"}, body_str)
+    tasklet = instate.add_tasklet("body_t", [], ["_o"], body_str)
     instate.add_edge(tasklet, "_o", c_in, None, Memlet("C[ii]"))
     nsdfg = state.add_nested_sdfg(
-        inner, set(), {"C"}, symbol_mapping={"ii": "ii", "N": "N"} if add_symbol_N else {"ii": "ii"}
+        inner, [], ["C"], symbol_mapping={"ii": "ii", "N": "N"} if add_symbol_N else {"ii": "ii"}
     )
     c_outer = state.add_access("C")
     state.add_nedge(me, nsdfg, Memlet())

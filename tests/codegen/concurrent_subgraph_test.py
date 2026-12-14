@@ -48,8 +48,8 @@ def test_duplicate_codegen():
     state = sdfg.add_state()
 
     c_task = state.add_tasklet("c_task", inputs={"c"}, outputs={"d"}, code="d = c")
-    e_task = state.add_tasklet("e_task", inputs={"a", "d"}, outputs={"e"}, code="e = a + d")
-    f_task = state.add_tasklet("f_task", inputs={"b", "d"}, outputs={"f"}, code="f = b + d")
+    e_task = state.add_tasklet("e_task", inputs={"a": None, "d": None}, outputs={"e": None}, code="e = a + d")
+    f_task = state.add_tasklet("f_task", inputs={"b": None, "d": None}, outputs={"f": None}, code="f = b + d")
 
     _, A_arr = sdfg.add_array(
         "A",

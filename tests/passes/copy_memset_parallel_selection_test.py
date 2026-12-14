@@ -23,7 +23,6 @@ from dace.libraries.standard.helper import (
     is_short_loop,
 )
 from dace.libraries.standard.nodes.copy import CopyLibraryNode
-from dace.libraries.standard.nodes.fill import FillLibraryNode
 from dace.sdfg.state import LoopRegion
 
 N = dace.symbol("N")
@@ -59,76 +58,6 @@ def copy_libnode_sdfg(n):
     state.add_edge(ln, CopyLibraryNode.OUTPUT_CONNECTOR_NAME, state.add_access("dst"), None, dace.Memlet(f"dst[0:{n}]"))
     sdfg.validate()
     return sdfg, ln
-
-
-def memset_libnode_sdfg(n):
-    sdfg = dace.SDFG(f"memset_{n}")
-    sdfg.add_array("dst", [n], dace.float64, dace.dtypes.StorageType.CPU_Heap)
-    state = sdfg.add_state("s")
-    ln = FillLibraryNode(name="ms")
-    state.add_edge(ln, FillLibraryNode.OUTPUT_CONNECTOR_NAME, state.add_access("dst"), None, dace.Memlet(f"dst[0:{n}]"))
-    sdfg.validate()
-    return sdfg, ln
-
-
-@pin_threshold
-def test_large_copy_selects_mapped():
-    sdfg, ln = copy_libnode_sdfg(BIG_ELEMS)
-    sdfg.expand_library_nodes(recursive=True)
-    assert ln.implementation == "MappedTasklet"
-
-
-@pin_threshold
-def test_small_copy_selects_memcpy():
-    sdfg, ln = copy_libnode_sdfg(SMALL_ELEMS)
-    sdfg.expand_library_nodes(recursive=True)
-    assert ln.implementation == "MemcpyCPU"
-
-
-@pin_threshold
-def test_symbolic_copy_selects_mapped():
-    """A symbolic extent cannot be proven small, so it takes the parallel element map. Reading it
-    as "small" is what single-threaded every dynamically sized bulk copy."""
-    sdfg, ln = copy_libnode_sdfg(N)
-    sdfg.expand_library_nodes(recursive=True)
-    assert ln.implementation == "MappedTasklet"
-
-
-@pin_threshold
-def test_symbolic_memset_selects_pure():
-    sdfg, ln = memset_libnode_sdfg(N)
-    sdfg.expand_library_nodes(recursive=True)
-    assert ln.implementation == "pure"
-
-
-@pin_threshold
-def test_large_memset_selects_pure():
-    sdfg, ln = memset_libnode_sdfg(BIG_ELEMS)
-    sdfg.expand_library_nodes(recursive=True)
-    assert ln.implementation == "pure"
-
-
-@pin_threshold
-def test_small_memset_selects_cpu():
-    sdfg, ln = memset_libnode_sdfg(SMALL_ELEMS)
-    sdfg.expand_library_nodes(recursive=True)
-    assert ln.implementation == "CPU"
-
-
-def test_threshold_config_flips_selection():
-    """The selector reads the config live: a static copy at or above the threshold takes the
-    parallel element map, one below stays a single memcpy."""
-    orig = dace.config.Config.get("compiler", "cpu", "parallel_transfer_min_elements")
-    try:
-        dace.config.Config.set("compiler", "cpu", "parallel_transfer_min_elements", value=4096)
-        below, ln_below = copy_libnode_sdfg(2048)
-        below.expand_library_nodes(recursive=True)
-        assert ln_below.implementation == "MemcpyCPU"
-        at, ln_at = copy_libnode_sdfg(4096)
-        at.expand_library_nodes(recursive=True)
-        assert ln_at.implementation == "MappedTasklet"
-    finally:
-        dace.config.Config.set("compiler", "cpu", "parallel_transfer_min_elements", value=orig)
 
 
 # The size gate itself
@@ -243,13 +172,6 @@ def test_expansion_ignores_reentry():
 
 
 if __name__ == "__main__":
-    test_large_copy_selects_mapped()
-    test_small_copy_selects_memcpy()
-    test_symbolic_copy_selects_mapped()
-    test_symbolic_memset_selects_pure()
-    test_large_memset_selects_pure()
-    test_small_memset_selects_cpu()
-    test_threshold_config_flips_selection()
     test_size_gate_defaults_to_parallel(SMALL_ELEMS, False)
     test_size_gate_defaults_to_parallel(TEST_THRESHOLD - 1, False)
     test_size_gate_defaults_to_parallel(TEST_THRESHOLD, True)

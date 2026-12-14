@@ -75,11 +75,13 @@ def _declare_parent_symbols(
 ) -> None:
     """Declare the parent symbols actually free in ``exprs`` before any descriptor.
 
-    Only names the parent SDFG declares are declared, with its dtype/predicates/scale/shape and
-    constant provenance (never hardcoded); scope-bound names are not in ``parent_sdfg.symbols``
-    and stay undeclared, and no other parent symbol is copied. The common path walks nothing:
-    ``symbols_defined_at`` and ``scope_bound_names`` run once at most, only when a used name is
-    missing from the parent, with one cached result each.
+    Only names the parent SDFG declares are declared with its dtype/predicates/scale/shape and
+    constant provenance (never hardcoded); scope-bound names are not in ``parent_sdfg.symbols``.
+    A scope-owned name still needed by a descriptor shape (an enclosing loop iterator such as
+    covariance's ``i``) is declared with exactly the scope dtype from ``defined`` and gains no
+    assumptions, mapped onto the parent scope by the nested SDFG mapping. The common path walks
+    nothing: ``symbols_defined_at`` and ``scope_bound_names`` run once at most, only when a used
+    name is missing from the parent, with one cached result each.
     """
     free: dict[str, None] = {}
     for expr in exprs:
@@ -118,34 +120,42 @@ def _declare_parent_symbols(
         scope_names = scope_bound_names(parent_sdfg)
     except Exception:
         scope_names = set()
+    # Scalar/constant fallback only for names no scope owns; scope-owned names are handled below
+    # with exactly the scope dtype and never gain parent assumptions.
     remaining = [n for n in missing if n not in scope_names and n not in sdfg.symbols and n not in sdfg.arrays]
     if not remaining:
-        return
-    still: list[str] = []
-    for name in remaining:
-        arr = parent_sdfg.arrays.get(name)
-        try:
-            from dace import data as _data
+        still: list[str] = []
+    else:
+        still = []
+        for name in remaining:
+            arr = parent_sdfg.arrays.get(name)
+            try:
+                from dace import data as _data
 
-            is_scalar = isinstance(arr, _data.Scalar)
-        except Exception:
-            is_scalar = False
-        if is_scalar:
-            sdfg.add_symbol(name, arr.dtype)
-            continue
-        if name in parent_sdfg.constants_prop and name not in sdfg.constants_prop:
-            ctype, cval = parent_sdfg.constants_prop[name]
-            sdfg.add_constant(name, cval, ctype)
-            continue
-        still.append(name)
-    if not still or parent_state is None or node is None:
+                is_scalar = isinstance(arr, _data.Scalar)
+            except Exception:
+                is_scalar = False
+            if is_scalar:
+                sdfg.add_symbol(name, arr.dtype)
+                continue
+            if name in parent_sdfg.constants_prop and name not in sdfg.constants_prop:
+                ctype, cval = parent_sdfg.constants_prop[name]
+                sdfg.add_constant(name, cval, ctype)
+                continue
+            still.append(name)
+    # Scope-owned names (an enclosing LoopRegion iterator or map parameter) are never declared as
+    # ordinary parent symbols, but a descriptor shape naming one still needs it: declare it with
+    # exactly the scope dtype, gaining no assumptions, mapped onto the parent scope.
+    scoped = [n for n in missing if n in scope_names and n not in sdfg.symbols and n not in sdfg.arrays]
+    need_defined = sorted(set(still) | set(scoped))
+    if not need_defined or parent_state is None or node is None:
         return
     try:
         defined = parent_state.symbols_defined_at(node)
     except Exception:
         defined = {}
-    for name in still:
-        if name in sdfg.symbols or name in sdfg.arrays or name in scope_names:
+    for name in need_defined:
+        if name in sdfg.symbols or name in sdfg.arrays:
             continue
         if name in defined:
             sdfg.add_symbol(name, defined[name])

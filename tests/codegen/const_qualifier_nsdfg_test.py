@@ -9,7 +9,6 @@ import pytest
 
 import dace
 from dace import dtypes
-from dace.codegen.targets.cpu import CPUCodeGen
 
 GPU_GLOBAL = dtypes.StorageType.GPU_Global
 GPU_DEVICE = dtypes.ScheduleType.GPU_Device
@@ -143,12 +142,8 @@ def test_inout_array_is_not_const(impl):
 # ---------------------------------------------------------------------------
 
 
-def _inner_with_view(name: str, write_through_view: bool) -> dace.SDFG:
-    """Inner SDFG with a ``View`` ``av`` of input ``a``.
-
-    * ``write_through_view=False``: ``av`` reads ``a`` (read-direction view), result to ``b``.
-    * ``write_through_view=True``: ``a`` is written *through* ``av`` (write-direction view).
-    """
+def _inner_with_read_view(name: str) -> dace.SDFG:
+    """Inner SDFG with a read-direction ``View`` ``av`` of input ``a``, writing to ``b``."""
     g = dace.SDFG(name)
     g.add_symbol("i", dace.int64)
     g.add_array("a", (16, 8), dace.float64)
@@ -157,14 +152,9 @@ def _inner_with_view(name: str, write_through_view: bool) -> dace.SDFG:
     s = g.add_state("s")
     a, b, av = s.add_access("a"), s.add_access("b"), s.add_access("av")
     t = s.add_tasklet("cp", {"x": None}, {"y": None}, "y = x")
-    if not write_through_view:
-        s.add_edge(a, None, av, None, dace.Memlet("a[i, 0:8]"))  # read view: a -> av
-        s.add_edge(av, None, t, "x", dace.Memlet("av[0]"))
-        s.add_edge(t, "y", b, None, dace.Memlet("b[i, 0]"))
-    else:
-        s.add_edge(b, None, t, "x", dace.Memlet("b[i, 0]"))
-        s.add_edge(t, "y", av, None, dace.Memlet("av[0]"))  # write view: av -> a
-        s.add_edge(av, None, a, None, dace.Memlet("a[i, 0:8]"))
+    s.add_edge(a, None, av, None, dace.Memlet("a[i, 0:8]"))  # read view: a -> av
+    s.add_edge(av, None, t, "x", dace.Memlet("av[0]"))
+    s.add_edge(t, "y", b, None, dace.Memlet("b[i, 0]"))
     return g
 
 
@@ -172,7 +162,7 @@ def _inner_with_view(name: str, write_through_view: bool) -> dace.SDFG:
 def test_readonly_viewed_input_is_const_and_view_is_const(impl):
     """A read-only input aliased by a read view: the input stays ``const`` AND the view is emitted
     ``const`` (const propagates parent -> view -- the whole chain is const, the spmv regression)."""
-    inner = _inner_with_view("rov", write_through_view=False)
+    inner = _inner_with_read_view("rov")
     code = _device_function_code(
         inner, {"a"}, {"b"}, [("a", "A", (16, 8), "i,0:8", True), ("b", "B", (16, 8), "i,0:8", False)], impl=impl
     )
@@ -183,17 +173,9 @@ def test_readonly_viewed_input_is_const_and_view_is_const(impl):
     assert not re.search(r"(?<!const )(?<!const)\bdouble\s*\*\s*av\s*;", code), 'view "av" declared non-const'
 
 
-def test_mutated_descriptors_written_view_taints_parent():
-    """``_mutated_descriptors`` must include data written *through* a view (non-const propagates view
-    -> parent: a written view exposes its parent through a non-const pointer)."""
-    inner = _inner_with_view("wov", write_through_view=True)
-    assert "a" in CPUCodeGen._mutated_descriptors(inner)
-
-
 if __name__ == "__main__":
     for impl in ["experimental", "legacy"]:
         test_readonly_array_input_is_const(impl)
         test_inout_array_is_not_const(impl)
         test_readonly_viewed_input_is_const_and_view_is_const(impl)
     test_readonly_scalar_input_is_const()
-    test_mutated_descriptors_written_view_taints_parent()

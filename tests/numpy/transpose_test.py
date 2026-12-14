@@ -1,6 +1,5 @@
 # Copyright 2019-2023 ETH Zurich and the DaCe authors. All rights reserved.
 import numpy as np
-import pytest
 from common import compare_numpy_output
 
 import dace
@@ -49,17 +48,6 @@ def test_transpose():
     assert rel_error <= 1e-5
 
 
-# TODO: Enable after fixing HPTT in CI
-# @pytest.mark.hptt
-@pytest.mark.skip("HPTT is not supported in CI")
-def test_hptt():
-    with dace.config.set_temporary("library", "ttranspose", "default_implementation", value="HPTT"):
-        test_transpose_axes0()
-        test_transpose_axes1()
-        test_transpose_axes2()
-        test_transpose_none()
-
-
 def test_an_identity_transpose_is_the_array_itself():
     """numpy returns the array itself, as a view, for an identity permutation: no copy is made."""
 
@@ -106,6 +94,5 @@ if __name__ == "__main__":
     test_transpose()
     test_transpose_none()
     test_transpose_no()
-    test_hptt()
     test_an_identity_transpose_is_the_array_itself()
     test_a_tensordot_whose_axes_are_in_gemm_order_transposes_nothing()

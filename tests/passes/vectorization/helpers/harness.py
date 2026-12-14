@@ -16,7 +16,6 @@ import numpy
 import dace
 from dace import InterstateEdge
 from dace.properties import CodeBlock
-from dace.sdfg import ControlFlowRegion
 from dace.sdfg.sdfg import scope_bound_names
 from dace.sdfg.state import ConditionalBlock
 from dace.transformation.passes.canonicalize.pipeline import canonicalize
@@ -221,7 +220,6 @@ def run_vectorization_test(
     simplify=True,
     skip_simplify=None,
     sdfg_name=None,
-    insert_copies=True,
     cleanup=False,
     from_sdfg=False,
     no_inline=False,
@@ -318,13 +316,7 @@ def run_vectorization_test(
         else:
             base = getattr(dace_func, "name", None) or getattr(dace_func, "__name__", "kernel")
         sdfg_name = re.sub(r"\W+", "_", base).strip("_")
-    # ``insert_copies`` reaches no pass -- ``VectorizeConfig`` has no such field -- it only
-    # discriminates build dirs, so two callers that differ ONLY in it still get their own
-    # ``.dacecache/<name>/`` and cannot race CMake mid-configure under xdist.
-    tile_tag = f"_c{int(insert_copies)}"
-    sdfg_name = (
-        f"{sdfg_name}_{branch_mode.name.lower()}_{remainder_strategy}_{emission_style}_{vectorize_config}{tile_tag}"
-    )
+    sdfg_name = f"{sdfg_name}_{branch_mode.name.lower()}_{remainder_strategy}_{emission_style}_{vectorize_config}"
     if param_tag is not None:
         sdfg_name = f"{sdfg_name}_{param_tag}"
 
@@ -631,146 +623,6 @@ def _get_disjoint_chain_sdfg(trivial_if: bool, fortran_layout: bool = False) -> 
         map_entry.add_in_connector(f"IN_{input_name}")
         map_entry.add_out_connector(f"OUT_{input_name}")
     for output_name in {"zsolqa"}:
-        a = p_s1.add_access(output_name)
-        p_s1.add_edge(
-            map_exit, f"OUT_{output_name}", a, None, dace.memlet.Memlet.from_array(output_name, sd2.arrays[output_name])
-        )
-        p_s1.add_edge(
-            nsdfg,
-            output_name,
-            map_exit,
-            f"IN_{output_name}",
-            dace.memlet.Memlet.from_array(output_name, sd2.arrays[output_name]),
-        )
-        map_exit.add_in_connector(f"IN_{output_name}")
-        map_exit.add_out_connector(f"OUT_{output_name}")
-
-    nsdfg.sdfg.parent_nsdfg_node = nsdfg
-
-    sd1.validate()
-    sd2.validate()
-    return sd2, p_s1
-
-
-def _get_disjoint_chain_sdfg_two() -> dace.SDFG:
-    sd1 = dace.SDFG("disjoint_chain_two")
-    cb1 = ConditionalBlock("cond_if_cond_58", sdfg=sd1, parent=sd1)
-    ss1 = sd1.add_state(label="pre", is_start_block=True)
-    sd1.add_node(cb1, is_start_block=False)
-    sd1.add_symbol("N", dace.int64)
-
-    cfg1 = ControlFlowRegion(label="cond_58_true", sdfg=sd1, parent=cb1)
-    s1 = cfg1.add_state("main_1", is_start_block=True)
-    cfg2 = ControlFlowRegion(label="cond_58_false", sdfg=sd1, parent=cb1)
-    s2 = cfg2.add_state("main_2", is_start_block=True)
-
-    cb1.add_branch(
-        condition=CodeBlock("_if_cond_58 == 1"),
-        branch=cfg1,
-    )
-    cb1.add_branch(
-        condition=None,
-        branch=cfg2,
-    )
-    for arr_name, shape in [
-        ("zsolqa", (5, 5, N)),
-        ("zrainaut", (N,)),
-        ("zrainacc", (N,)),
-        ("ztp1", (N,)),
-    ]:
-        sd1.add_array(arr_name, shape, dace.float64)
-    sd1.add_scalar("rtt", dace.float64)
-    sd1.add_symbol("_if_cond_58", dace.float64)
-    sd1.add_symbol("_for_it_52", dace.int64)
-    sd1.add_edge(
-        src=ss1,
-        dst=cb1,
-        data=InterstateEdge(
-            assignments={
-                "_if_cond_58": "ztp1[_for_it_52] <= rtt",
-            },
-        ),
-    )
-
-    for state, d1_access_str, zsolqa_access_str, zsolqa_access_str_rev in [
-        (s1, "_for_it_52", "3,0,_for_it_52", "0,3,_for_it_52"),
-        (s2, "_for_it_52", "2,0,_for_it_52", "0,2,_for_it_52"),
-    ]:
-        zrainaut = state.add_access("zrainaut")
-        zrainacc = state.add_access("zrainacc")
-        zsolqa1 = state.add_access("zsolqa")
-        zsolqa2 = state.add_access("zsolqa")
-        zsolqa3 = state.add_access("zsolqa")
-        zsolqa4 = state.add_access("zsolqa")
-        zsolqa5 = state.add_access("zsolqa")
-        for i, (tasklet_code, in1, instr1, in2, instr2, out, outstr) in enumerate(
-            [
-                ("_out = _in1 + _in2", zrainaut, d1_access_str, zsolqa1, zsolqa_access_str, zsolqa2, zsolqa_access_str),
-                ("_out = _in1 + _in2", zrainacc, d1_access_str, zsolqa2, zsolqa_access_str, zsolqa3, zsolqa_access_str),
-                (
-                    "_out = (-_in1) + _in2",
-                    zrainaut,
-                    d1_access_str,
-                    zsolqa3,
-                    zsolqa_access_str_rev,
-                    zsolqa4,
-                    zsolqa_access_str_rev,
-                ),
-                (
-                    "_out = (-_in1) + _in2",
-                    zrainacc,
-                    d1_access_str,
-                    zsolqa4,
-                    zsolqa_access_str_rev,
-                    zsolqa5,
-                    zsolqa_access_str_rev,
-                ),
-            ]
-        ):
-            t1 = state.add_tasklet("t1", ["_in1", "_in2"], ["_out"], tasklet_code)
-            state.add_edge(in1, None, t1, "_in1", dace.memlet.Memlet(f"{in1.data}[{instr1}]"))
-            state.add_edge(in2, None, t1, "_in2", dace.memlet.Memlet(f"{in2.data}[{instr2}]"))
-            state.add_edge(t1, "_out", out, None, dace.memlet.Memlet(f"{out.data}[{outstr}]"))
-
-    sd1_s2 = sd1.add_state_after(cb1, label="extra")
-
-    z1 = sd1_s2.add_access("zrainacc")
-    z2 = sd1_s2.add_access("zrainacc")
-    t1 = sd1_s2.add_tasklet("increment", ["_in"], ["_out"], "_out = _in + 1")
-    sd1_s2.add_edge(z1, None, t1, "_in", dace.memlet.Memlet("zrainacc[_for_it_52]"))
-    sd1_s2.add_edge(t1, "_out", z2, None, dace.memlet.Memlet("zrainacc[_for_it_52]"))
-    sd1.validate()
-
-    sd2 = dace.SDFG("sd2")
-    sd2.add_symbol("N", dace.int64)
-    p_s1 = sd2.add_state("p_s1", is_start_block=True)
-
-    map_entry, map_exit = p_s1.add_map(name="map1", ndrange={"_for_it_52": dace.subsets.Range([(0, N - 1, 1)])})
-    nsdfg = p_s1.add_nested_sdfg(
-        sdfg=sd1,
-        inputs={"zsolqa", "ztp1", "zrainaut", "zrainacc", "rtt"},
-        outputs={"zsolqa", "zrainacc"},
-        symbol_mapping={"_for_it_52": "_for_it_52"},
-    )
-    for arr_name, shape in [("zsolqa", (5, 5, N)), ("zrainaut", (N,)), ("zrainacc", (N,)), ("ztp1", (N,))]:
-        sd2.add_array(arr_name, shape, dace.float64)
-    sd2.add_scalar("rtt", dace.float64)
-
-    for input_name in {"zsolqa", "ztp1", "zrainaut", "zrainacc", "rtt"}:
-        a = p_s1.add_access(input_name)
-        p_s1.add_edge(
-            a, None, map_entry, f"IN_{input_name}", dace.memlet.Memlet.from_array(input_name, sd2.arrays[input_name])
-        )
-        p_s1.add_edge(
-            map_entry,
-            f"OUT_{input_name}",
-            nsdfg,
-            input_name,
-            dace.memlet.Memlet.from_array(input_name, sd2.arrays[input_name]),
-        )
-        map_entry.add_in_connector(f"IN_{input_name}")
-        map_entry.add_out_connector(f"OUT_{input_name}")
-    for output_name in {"zsolqa", "zrainacc"}:
         a = p_s1.add_access(output_name)
         p_s1.add_edge(
             map_exit, f"OUT_{output_name}", a, None, dace.memlet.Memlet.from_array(output_name, sd2.arrays[output_name])
@@ -1153,105 +1005,6 @@ def _get_cloudsc_snippet_four():
         )
         m1_exit.add_out_connector(f"OUT_{arr}", force=True)
         m1_exit.add_in_connector(f"IN_{arr}", force=True)
-    undeclare_scope_bound_symbols(sdfg)
-    sdfg.validate()
-    return sdfg
-
-
-def _get_map_inside_nested_map():
-    klon = dace.symbolic.symbol("klon")
-    # Add all arrays to the SDFGs
-    in_arrays = set()
-    in_scalars = {
-        "kfdia",
-        "kidia",
-    }
-    out_arrays = {"int_array", "int_array2"}
-    arr_shapes = {
-        "int_array": ((klon, 5, 5), (1, klon, klon * 5), dace.int64),
-        "int_array2": ((klon, 5, 5), (1, klon, klon * 5), dace.int64),
-    }
-    scalar_dtypes = {
-        "kfdia": dace.int64,
-        "kidia": dace.int64,
-    }
-    outer_sdfg = dace.SDFG("outer")
-    inner_sdfg = dace.SDFG("inner")
-    inner_state = inner_sdfg.add_state("inner_compute_state", is_start_block=True)
-    outer_state = outer_sdfg.add_state("outer_compute_state", is_start_block=True)
-
-    symbols = {"i", "j", "k", "klev", "klon"}
-    for sym in symbols:
-        inner_sdfg.add_symbol(sym, dace.int64)
-        outer_sdfg.add_symbol(sym, dace.int64)
-
-    for sdfg in [inner_sdfg, outer_sdfg]:
-        for arr_name in in_arrays.union(out_arrays):
-            shape, strides, dtype = arr_shapes[arr_name]
-            sdfg.add_array(arr_name, shape, dtype, strides=strides, transient=False)
-        for scalar_name in in_scalars:
-            sdfg.add_scalar(scalar_name, scalar_dtypes[scalar_name], transient=False)
-
-    t, map_entry, map_exit = inner_state.add_mapped_tasklet(
-        name="assign",
-        map_ranges={"j": dace.subsets.Range([(0, 4, 1)]), "k": dace.subsets.Range([(kfdia - 1, kidia - 1, 1)])},
-        inputs=dict(),
-        code="_out = 0",
-        outputs={
-            "_out": dace.memlet.Memlet("int_array[k, j, i]"),
-        },
-        external_edges=True,
-        input_nodes=dict(),
-        output_nodes={
-            "int_array": inner_state.add_access("int_array"),
-        },
-    )
-    for scl_name in {"kfdia", "kidia"}:
-        an = inner_state.add_access(scl_name)
-        inner_state.add_edge(an, None, map_entry, scl_name, dace.memlet.Memlet(scl_name))
-        map_entry.add_in_connector(scl_name)
-
-    inner_symbol_mapping = {sym: sym for sym in symbols}
-    in_args = in_scalars
-    nsdfg = outer_state.add_nested_sdfg(inner_sdfg, sorted(in_args), sorted(out_arrays), inner_symbol_mapping)
-
-    m1_entry, m1_exit = outer_state.add_map(name="m1", ndrange={"i": "0:5:1"})
-
-    inner_sdfg.validate()
-
-    t2 = inner_state.add_tasklet("t2", set(), ["_out"], "_out = 1")
-    inner_state.add_edge(
-        t2, "_out", inner_state.add_access("int_array2"), None, dace.memlet.Memlet("int_array2[1,1,1]")
-    )
-
-    # Access nodes to map entry
-    for arr in in_arrays.union(in_scalars):
-        outer_state.add_edge(
-            outer_state.add_access(arr),
-            None,
-            m1_entry,
-            f"IN_{arr}",
-            dace.memlet.Memlet.from_array(arr, outer_state.sdfg.arrays[arr]),
-        )
-        m1_entry.add_in_connector(f"IN_{arr}")
-        outer_state.add_edge(
-            m1_entry, f"OUT_{arr}", nsdfg, arr, dace.memlet.Memlet.from_array(arr, outer_state.sdfg.arrays[arr])
-        )
-        m1_entry.add_out_connector(f"OUT_{arr}")
-    # Same for exit nodes
-    for arr in out_arrays:
-        outer_state.add_edge(
-            nsdfg, arr, m1_exit, f"IN_{arr}", dace.memlet.Memlet.from_array(arr, outer_state.sdfg.arrays[arr])
-        )
-        m1_exit.add_in_connector(f"IN_{arr}", force=True)
-        outer_state.add_edge(
-            m1_exit,
-            f"OUT_{arr}",
-            outer_state.add_access(arr),
-            None,
-            dace.memlet.Memlet.from_array(arr, outer_state.sdfg.arrays[arr]),
-        )
-        m1_exit.add_out_connector(f"OUT_{arr}", force=True)
     undeclare_scope_bound_symbols(sdfg)
     sdfg.validate()
     return sdfg

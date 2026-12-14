@@ -217,6 +217,381 @@ def _recognize_pure_wcr_reductions(
     return infos
 
 
+class BatchedPureWCRInfo:
+    """Top-level batched pure-WCR reduction into slots indexed by inner map params.
+
+    The chain ``product -> inner exits -> outer exit -> acc`` carries one WCR per
+    link (same op); the outer map holds reduction params (absent from the slot)
+    and batch params (identity-indexed in the slot), and every inner level is a
+    single-param unit-step batch map whose param the slot names exactly once.
+    """
+
+    __slots__ = (
+        "outer_me",
+        "outer_mx",
+        "links",
+        "levels",
+        "op",
+        "acc",
+        "out_link",
+        "outer_box",
+        "reduction",
+        "slot_index",
+        "slot_base",
+    )
+
+    def __init__(
+        self,
+        outer_me: nodes.MapEntry,
+        outer_mx: nodes.MapExit,
+        links: list,
+        levels: list,
+        op: str,
+        acc: str,
+        out_link,
+        outer_box,
+        reduction: list,
+        slot_index: list,
+        slot_base: list,
+    ) -> None:
+        self.outer_me = outer_me
+        self.outer_mx = outer_mx
+        self.links = links
+        self.levels = levels
+        self.op = op
+        self.acc = acc
+        self.out_link = out_link
+        self.outer_box = outer_box
+        self.reduction = reduction
+        self.slot_index = slot_index
+        self.slot_base = slot_base
+
+
+def batched_link_op(wcr: str) -> str | None:
+    # The ``+`` / ``*`` token for a chain-link WCR, or ``None`` when unsupported.
+    op = _REDTYPE_OP.get(detect_reduction_type(wcr))
+    if op is None or op not in IDENTITY or op not in _WCR_LAMBDA:
+        return None
+    return op
+
+
+def recognize_batched_pure_wcr(state: dace.SDFGState, outer_me: nodes.MapEntry) -> BatchedPureWCRInfo | None:
+    # Recognise a batched pure-WCR reduction whose outer map is top-level: reduction over outer
+    # params absent from the per-iteration slot, batch over the rest (identity-indexed) plus inner
+    # single-param maps. Single-level multi-slot shapes stay refused (direct tiling owns them).
+    if not isinstance(outer_me, dace.nodes.MapEntry):
+        return None
+    if state.entry_node(outer_me) is not None:
+        return None
+    outer_mx = state.exit_node(outer_me)
+    oparams = list(outer_me.map.params)
+    if len(oparams) < 1:
+        return None
+    scope = state.scope_dict()
+    links = [e for e in state.in_edges(outer_mx) if e.data is not None and e.data.wcr is not None]
+    if len(links) != 1 or not isinstance(links[0].src, nodes.MapExit):
+        return None
+    op = batched_link_op(links[0].data.wcr)
+    if op is None:
+        return None
+    acc = links[0].data.data
+    levels = []
+    cur = links[0].src
+    while isinstance(cur, nodes.MapExit):
+        cur_me = state.entry_node(cur)
+        if cur_me is None or len(cur_me.map.params) != 1:
+            return None
+        _, _, step = cur_me.map.range[-1]
+        if (step != 1) and (str(step) != "1"):
+            return None
+        parent = scope.get(cur_me)
+        while parent is not None and parent is not outer_me:
+            parent = scope.get(parent)
+        if parent is None:
+            return None
+        levels.append((cur_me, cur))
+        ins = [e for e in state.in_edges(cur) if e.data is not None and e.data.wcr is not None]
+        if len(ins) != 1 or batched_link_op(ins[0].data.wcr) != op:
+            return None
+        links.append(ins[0])
+        cur = ins[0].src
+    if len(levels) < 1:
+        return None
+    inner_edge = links[-1]
+    try:
+        slot_dims = list(inner_edge.data.subset)
+    except Exception:
+        return None
+    if inner_edge.data.subset is None or inner_edge.data.subset.num_elements() != 1:
+        return None
+    try:
+        syms_slot = {str(s) for s in required(inner_edge.data.subset).free_symbols}
+    except Exception:
+        return None
+    sdfg = state.sdfg
+    inner_params = [me.map.params[0] for me, _ in levels]
+    reduction = [p for p in oparams if p not in syms_slot]
+    batch = [p for p in oparams if p in syms_slot]
+    if not reduction:
+        return None
+    if not (syms_slot <= set(oparams) | set(inner_params) | set(sdfg.symbols)):
+        return None
+    slot_index = []
+    for dim in slot_dims:
+        try:
+            lb, ub, _ = dim
+        except Exception:
+            return None
+        if symbolic.equal(lb, ub) is not True:
+            return None
+        slot_index.append(lb)
+    uses: dict[str, int] = {}
+    for point in slot_index:
+        names = _free_syms(point)
+        if len(names) > 1:
+            return None
+        if len(names) == 1:
+            (name,) = tuple(names)
+            if name in reduction:
+                return None
+            if name in batch or name in inner_params:
+                if str(point).strip() != name:
+                    return None
+                uses[name] = uses.get(name, 0) + 1
+            elif name not in sdfg.symbols:
+                return None
+    for param in list(batch) + inner_params:
+        if uses.get(param, 0) != 1:
+            return None
+    # Every link must forward exactly the region produced below it: the innermost link carries the
+    # slot, each level out replaces its param by its range, and the outer link covers all inner params.
+    slot_param: list[str | None] = []
+    for point in slot_index:
+        names = _free_syms(point)
+        name = next(iter(names)) if len(names) == 1 else None
+        slot_param.append(name if name in inner_params else None)
+    expanded: dict[str, tuple] = {}
+    for idx in range(len(levels) - 1, -1, -1):
+        me, _ = levels[idx]
+        try:
+            edims = list(links[idx + 1].data.subset)
+        except Exception:
+            return None
+        if len(edims) != len(slot_dims):
+            return None
+        for pos, edim in enumerate(edims):
+            try:
+                elb, eub, estep = edim
+            except Exception:
+                return None
+            if str(estep).strip() != "1":
+                return None
+            pname = slot_param[pos]
+            if pname is not None and pname in expanded:
+                lb, ub = expanded[pname]
+                if symbolic.equal(elb, lb) is not True or symbolic.equal(eub, ub) is not True:
+                    return None
+            elif symbolic.equal(elb, slot_index[pos]) is not True or symbolic.equal(eub, slot_index[pos]) is not True:
+                return None
+        param = me.map.params[0]
+        lb, ub, _ = me.map.range[-1]
+        expanded[param] = (lb, ub)
+    try:
+        odims = list(links[0].data.subset)
+    except Exception:
+        return None
+    if len(odims) != len(slot_dims):
+        return None
+    for pos, odim in enumerate(odims):
+        try:
+            olb, oub, ostep = odim
+        except Exception:
+            return None
+        if str(ostep).strip() != "1":
+            return None
+        pname = slot_param[pos]
+        if pname is not None and pname in expanded:
+            lb, ub = expanded[pname]
+            if symbolic.equal(olb, lb) is not True or symbolic.equal(oub, ub) is not True:
+                return None
+        elif symbolic.equal(olb, slot_index[pos]) is not True or symbolic.equal(oub, slot_index[pos]) is not True:
+            return None
+    outs = [
+        e for e in state.out_edges(outer_mx) if e.data is not None and e.data.wcr is not None and e.data.data == acc
+    ]
+    if len(outs) != 1:
+        return None
+    out_link = outs[0]
+    if batched_link_op(out_link.data.wcr) != op:
+        return None
+    if not isinstance(out_link.dst, nodes.AccessNode) or out_link.dst.data != acc:
+        return None
+    outer_box = out_link.data.subset
+    oparams_index = {p: i for i, p in enumerate(oparams)}
+    for param in reduction:
+        lb, ub, _ = outer_me.map.range[oparams_index[param]]
+        if trip_depends_on_enclosing_map(state, outer_me, symbolic.simplify(ub - lb + 1)):
+            return None
+    try:
+        if not (set().union(*[_free_syms(s) for s in outer_box.size()]) <= set(sdfg.symbols)):
+            return None
+    except Exception:
+        return None
+    if any(e.data is not None and e.data.data == acc for e in state.out_edges(outer_me)):
+        return None
+    chain = set(links) | {out_link}
+    try:
+        inner = map_body_nodes(state, outer_me)
+    except Exception:
+        return None
+    if any(isinstance(n, nodes.AccessNode) and n.data == acc for n in inner):
+        return None
+    for node in inner:
+        if any(
+            e is not None and e.data is not None and e.data.data == acc and e not in chain
+            for e in state.all_edges(node)
+        ):
+            return None
+    # The innermost producer must be a tasklet (direct write below) or an access node with a single
+    # tasklet producer and no other data reader (its edge is retargeted and the node retired);
+    # anything else cannot feed the buffer soundly.
+    src = inner_edge.src
+    if isinstance(src, nodes.AccessNode):
+        producers = [e for e in state.in_edges(src) if e.data is not None and not e.data.is_empty()]
+        if len(producers) != 1 or not isinstance(producers[0].src, nodes.Tasklet):
+            return None
+        readers = [e for e in state.out_edges(src) if e.data is not None and not e.data.is_empty()]
+        if len(readers) != 1 or readers[0] is not inner_edge:
+            return None
+    elif not isinstance(src, nodes.Tasklet):
+        return None
+    slot_base = [d[0] for d in list(outer_box)]
+    return BatchedPureWCRInfo(
+        outer_me, outer_mx, links, levels, op, acc, out_link, outer_box, reduction, slot_index, slot_base
+    )
+
+
+def lift_batched_pure_wcr(state: dace.SDFGState, info: BatchedPureWCRInfo) -> bool:
+    # Stage per-iteration products in an identity-initialized buffer, fold them with one batched
+    # ``Reduce`` over the reduction axes, then add the partials onto the accumulator with an
+    # explicit fold map. A WCR on a single-writer Reduce edge is dropped by codegen, so the
+    # accumulation must be explicit to preserve pure-WCR semantics; uniform identity-init covers
+    # triangular batch ranges without a coverage proof (shortcut: skip the init only if profiling
+    # shows the rectangular memset matters).
+    sdfg = state.sdfg
+    outer_me, outer_mx = info.outer_me, info.outer_mx
+    op, acc = info.op, info.acc
+    oparams = list(outer_me.map.params)
+    oparams_index = {p: i for i, p in enumerate(oparams)}
+    trips, trip_lbs = [], []
+    for param in info.reduction:
+        lb, ub, _ = outer_me.map.range[oparams_index[param]]
+        trips.append(symbolic.simplify(ub - lb + 1))
+        trip_lbs.append(lb)
+    try:
+        box_sizes = list(info.outer_box.size())
+    except Exception:
+        return False
+    bufshape = trips + box_sizes
+    dtype = sdfg.arrays[acc].dtype
+    wcr = _WCR_LAMBDA[op]
+    try:
+        identity_val = float(IDENTITY[op])
+    except (TypeError, ValueError, KeyError):
+        return False
+    buf, _ = sdfg.add_transient(f"_batched_red_buf_{acc}", bufshape, dtype, find_new_name=True)
+    buf_an = state.add_access(buf)
+    init_idx = ",".join(f"__b{i}" for i in range(len(bufshape)))
+    _, init_exit, _ = state.add_mapped_tasklet(
+        f"_batched_red_zero_{acc}",
+        {f"__b{i}": f"0:{s}" for i, s in enumerate(bufshape)},
+        {},
+        f"__o = {identity_val:g}",
+        {"__o": Memlet(f"{buf}[{init_idx}]")},
+        external_edges=True,
+    )
+    state.add_edge(init_exit, None, outer_me, None, Memlet())
+    idx_str = ",".join(
+        [f"{r} - ({lb})" for r, lb in zip(info.reduction, trip_lbs)]
+        + [f"({s}) - ({o})" for s, o in zip(info.slot_index, info.slot_base)]
+    )
+    inner_edge = info.links[-1]
+    if isinstance(inner_edge.src, nodes.AccessNode):
+        priv_an = inner_edge.src
+        producers = [e for e in state.in_edges(priv_an) if e.data is not None and not e.data.is_empty()]
+        if len(producers) != 1 or not isinstance(producers[0].src, nodes.Tasklet):
+            return False
+        prod_tasklet, prod_conn = producers[0].src, producers[0].src_conn
+        state.remove_edge(producers[0])
+        state.remove_edge(inner_edge)
+        state.add_edge(prod_tasklet, prod_conn, buf_an, None, Memlet(f"{buf}[{idx_str}]"))
+        state.add_edge(prod_tasklet, None, inner_edge.dst, None, Memlet())
+        state.remove_node(priv_an)
+        try:
+            del sdfg.arrays[priv_an.data]
+        except KeyError:
+            pass
+    elif isinstance(inner_edge.src, nodes.Tasklet):
+        state.remove_edge(inner_edge)
+        state.add_edge(inner_edge.src, inner_edge.src_conn, buf_an, None, Memlet(f"{buf}[{idx_str}]"))
+        state.add_edge(inner_edge.src, None, inner_edge.dst, None, Memlet())
+    else:
+        return False
+    # Chain connector names, captured before the links are emptied below: the outer link's
+    # endpoints, then per level the link into that exit and the link out of it.
+    chain_conns: list[tuple] = [(outer_mx, info.links[0].dst_conn, True), (outer_mx, info.out_link.src_conn, False)]
+    for idx, (_, mx) in enumerate(info.levels):
+        chain_conns.append((mx, info.links[idx + 1].dst_conn, True))
+        chain_conns.append((mx, info.links[idx].src_conn, False))
+    for edge in info.links[:-1]:
+        edge.data = Memlet()
+        edge.src_conn = None
+        edge.dst_conn = None
+    state.add_edge(outer_mx, None, buf_an, None, Memlet())
+    red = state.add_reduce(wcr, axes=list(range(len(info.reduction))), identity=identity_val)
+    state.add_edge(buf_an, None, red, "_in", Memlet(f"{buf}[{','.join(f'0:{s}' for s in bufshape)}]"))
+    acc_node = info.out_link.dst
+    out_box = copy.deepcopy(info.out_link.data.subset)
+    state.remove_edge(info.out_link)
+    partial, _ = sdfg.add_transient(
+        f"_batched_red_partial_{acc}", list(info.outer_box.size()), dtype, find_new_name=True
+    )
+    partial_an = state.add_access(partial)
+    state.add_edge(
+        red, "_out", partial_an, None, Memlet(f"{partial}[{','.join(f'0:{s}' for s in info.outer_box.size())}]")
+    )
+    fold_idx = ",".join(f"__f{i}" for i in range(len(list(info.outer_box.size()))))
+    fold_ranges = {f"__f{i}": f"0:{s}" for i, s in enumerate(info.outer_box.size())}
+    outer_lbs = [d[0] for d in list(info.outer_box)]
+    inner_slot = ",".join(f"({o}) + __f{i}" for i, o in enumerate(outer_lbs))
+    _, _, _ = state.add_mapped_tasklet(
+        f"_batched_red_fold_{acc}",
+        fold_ranges,
+        {
+            "__in1": Memlet(f"{acc}[{inner_slot}]"),
+            "__in2": Memlet(f"{partial}[{fold_idx}]"),
+        },
+        f"__out = {wcr_augassign_body(wcr)}",
+        {"__out": Memlet(f"{acc}[{inner_slot}]")},
+        external_edges=True,
+        output_nodes={acc: acc_node},
+    )
+    for mx, conn, is_in in chain_conns:
+        if conn is None:
+            continue
+        used = (
+            any(e.dst_conn == conn for e in state.in_edges(mx))
+            if is_in
+            else any(e.src_conn == conn for e in state.out_edges(mx))
+        )
+        if not used:
+            try:
+                mx.remove_in_connector(conn) if is_in else mx.remove_out_connector(conn)
+            except Exception:
+                pass
+    return True
+
+
 class LiftMapReductionToReduce(ppl.Pass):
     """Lift map-carried scalar reductions to product-map + ``Reduce`` libnode.
 
@@ -232,6 +607,7 @@ class LiftMapReductionToReduce(ppl.Pass):
         rmw_only: bool = False,
         nested_only: bool = False,
         wcr_free_output: bool = False,
+        lift_batched: bool = False,
     ) -> None:
         super().__init__()
         self._vectorized = vectorized
@@ -248,6 +624,12 @@ class LiftMapReductionToReduce(ppl.Pass):
         #: Emit the fold without a WCR: ``Reduce(buf) -> _partial`` then ``acc = acc <op> _partial``, since
         #: an in-NSDFG WCR output edge would be dropped by the tile emitter. Value-preserving.
         self._wcr_free_output = wcr_free_output
+        #: Also lift top-level batched pure-WCR reductions (per-slot folds over outer
+        #: params into inner-indexed slots) when ``nested_only`` would otherwise skip
+        #: top-level maps. Scalar top-level lifts stay gated; only the batched path is
+        #: enabled. Default ``False`` (existing pipeline behavior unchanged); the
+        #: vectorizer sets it to enable exactly the batched path.
+        self._lift_batched = lift_batched
 
     def modifies(self) -> ppl.Modifies:
         return ppl.Modifies.Nodes | ppl.Modifies.Memlets | ppl.Modifies.Descriptors
@@ -272,7 +654,13 @@ class LiftMapReductionToReduce(ppl.Pass):
                 continue  # removed by an earlier lift in this sweep
             # ``nested_only``: skip a top-level reduction (kept as a map-exit WCR); only a
             # reduction trapped inside a body NSDFG needs materialising to a buffer + Reduce.
+            # Explicit ``lift_batched`` opt-in still lifts top-level batched per-slot folds
+            # (scalar top-level lifts stay gated).
             if self._nested_only and state.sdfg.parent_nsdfg_node is None:
+                if self._lift_batched and not self._rmw_only:
+                    batched = recognize_batched_pure_wcr(state, me)
+                    if batched is not None and lift_batched_pure_wcr(state, batched):
+                        count += 1
                 continue
             # Pure-WCR boundary reductions (``acc(CR:op)`` at MapExit, no carry-in); several independent
             # accumulators (azimint ``s += a[j]; cnt += 1``) lift in place. Tried before the RMW recognizer.
@@ -285,6 +673,10 @@ class LiftMapReductionToReduce(ppl.Pass):
                 if lifted:
                     count += 1
                     continue
+            batched = None if self._rmw_only else recognize_batched_pure_wcr(state, me)
+            if batched is not None and lift_batched_pure_wcr(state, batched):
+                count += 1
+                continue
             if self._pure_wcr_only:
                 continue
             info = recognize_map_reduction(state, me)

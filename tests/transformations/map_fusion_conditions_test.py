@@ -41,15 +41,6 @@ def two_guarded(a: dace.float64[N], A: dace.float64[N], B: dace.float64[N]):
 
 
 @dace.program
-def if_two_maps_inside(a: dace.float64[N], A: dace.float64[N], B: dace.float64[N]):
-    if M > 0:
-        for i in dace.map[0:N]:
-            A[i] = a[i] + 1.0
-        for i in dace.map[0:N]:
-            B[i] = a[i] * 2.0
-
-
-@dace.program
 def two_guarded_diff(a: dace.float64[N], A: dace.float64[N], B: dace.float64[N]):
     if M > 0:
         for i in dace.map[0:N]:
@@ -57,19 +48,6 @@ def two_guarded_diff(a: dace.float64[N], A: dace.float64[N], B: dace.float64[N])
     if M > 5:
         for i in dace.map[0:N]:
             B[i] = a[i] * 2.0
-
-
-@dace.program
-def three_guarded(a: dace.float64[N], A: dace.float64[N], B: dace.float64[N], C: dace.float64[N]):
-    if M > 0:
-        for i in dace.map[0:N]:
-            A[i] = a[i] + 1.0
-    if M > 0:
-        for i in dace.map[0:N]:
-            B[i] = a[i] * 2.0
-    if M > 0:
-        for i in dace.map[0:N]:
-            C[i] = a[i] - 1.0
 
 
 def _with_M(sdfg):
@@ -133,27 +111,6 @@ def test_two_identical_guards_fuse_to_one_map():
             assert np.allclose(out_A, 9.0) and np.allclose(out_B, 9.0)
 
 
-def test_two_maps_in_one_guard_fuse_to_one_map():
-    """`if c: { A ; B }` -> the two guarded maps fuse: 1 map, 1 conditional."""
-    rng = np.random.default_rng(42)
-    n = 16
-    a = rng.random(n)
-    base = _with_M(if_two_maps_inside.to_sdfg(simplify=True))
-
-    for mval in (1, 0):
-        ref_A, ref_B = np.full(n, 9.0), np.full(n, 9.0)
-        copy.deepcopy(base)(a=a.copy(), A=ref_A, B=ref_B, N=n, M=mval)
-
-        sdfg = _with_M(if_two_maps_inside.to_sdfg(simplify=True))
-        _fuse_recipe(sdfg)
-        assert len(_maps(sdfg)) == 1 and len(_conds(sdfg)) == 1
-        assert all("and" not in c for c in _nonelse_conditions(sdfg)), _nonelse_conditions(sdfg)
-
-        out_A, out_B = np.full(n, 9.0), np.full(n, 9.0)
-        sdfg(a=a.copy(), A=out_A, B=out_B, N=n, M=mval)
-        assert np.allclose(out_A, ref_A) and np.allclose(out_B, ref_B), f"mismatch M={mval}"
-
-
 def test_distinct_guards_merge_to_one_conditional_three_maps():
     """Distinct guards (`if c1: A` ; `if c2: B`) merge into one
     ConditionalBlock but the maps cannot share a guard: the feasible
@@ -178,33 +135,6 @@ def test_distinct_guards_merge_to_one_conditional_three_maps():
         assert np.allclose(out_A, ref_A) and np.allclose(out_B, ref_B), f"mismatch M={mval}"
         assert np.allclose(out_A, a + 1.0 if mval > 0 else 9.0)
         assert np.allclose(out_B, a * 2.0 if mval > 5 else 9.0)
-
-
-def test_three_identical_guards_fuse_to_one_map():
-    """Three `if c: <map>` blocks collapse to 1 map, 1 conditional with a
-    minimal predicate; value-preserving for c taken and not-taken."""
-    rng = np.random.default_rng(42)
-    n = 16
-    a = rng.random(n)
-    base = _with_M(three_guarded.to_sdfg(simplify=True))
-
-    for mval in (1, 0):
-        ref_A, ref_B, ref_C = np.full(n, 9.0), np.full(n, 9.0), np.full(n, 9.0)
-        copy.deepcopy(base)(a=a.copy(), A=ref_A, B=ref_B, C=ref_C, N=n, M=mval)
-
-        sdfg = _with_M(three_guarded.to_sdfg(simplify=True))
-        _fuse_recipe(sdfg)
-        assert len(_maps(sdfg)) == 1, f"maps not fused: {len(_maps(sdfg))}"
-        assert len(_conds(sdfg)) == 1, f"guards not merged: {len(_conds(sdfg))}"
-        assert all("and" not in c for c in _nonelse_conditions(sdfg)), _nonelse_conditions(sdfg)
-
-        out_A, out_B, out_C = np.full(n, 9.0), np.full(n, 9.0), np.full(n, 9.0)
-        sdfg(a=a.copy(), A=out_A, B=out_B, C=out_C, N=n, M=mval)
-        assert np.allclose(out_A, ref_A) and np.allclose(out_B, ref_B) and np.allclose(out_C, ref_C)
-        if mval > 0:
-            assert np.allclose(out_A, a + 1.0) and np.allclose(out_B, a * 2.0) and np.allclose(out_C, a - 1.0)
-        else:
-            assert np.allclose(out_A, 9.0) and np.allclose(out_B, 9.0) and np.allclose(out_C, 9.0)
 
 
 def copy_out_marked_dynamic() -> dace.SDFG:

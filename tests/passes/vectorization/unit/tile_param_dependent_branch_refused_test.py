@@ -130,7 +130,6 @@ def test_index_guard_kernel_matches_numpy(n):
     a, b, c, d = inputs_1d(n)
     ref = index_guard_reference(a, b, c, d, n)
     sdfg = vectorized(index_guard_kernel, f"index_guard_{n}")
-    run_isolated(sdfg, dict(a=a.copy(), b=b, c=c, d=d, N=n), [])
     work = a.copy()
     run_isolated(sdfg, dict(a=work, b=b, c=c, d=d, N=n), [(work, ref)])
 

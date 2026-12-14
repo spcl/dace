@@ -15,6 +15,7 @@ import sympy
 import dace
 import dace.library
 import dace.serialize
+from dace import data as dt
 from dace import dtypes, subsets
 from dace.codegen.common import global_code_id, sym2cpp
 from dace.codegen.prettycode import CodeIOStream
@@ -89,6 +90,64 @@ _ACC = "_reduce_acc"
 #: or a caller can name them without importing the node class.
 INPUT_CONNECTOR_NAME = "_in"
 OUTPUT_CONNECTOR_NAME = "_out"
+
+
+def declare_reduce_symbols(nested, parent_state, parent_sdfg, node, exprs, defined) -> None:
+    # Declare the parent symbols the fresh `_in`/`_out` descriptors use, before any `add_array`, so
+    # shape symbols keep their provenance instead of falling back to the default type. Only the
+    # names actually free in the shapes, strides and node properties are declared. A name the
+    # parent SDFG declares keeps its dtype with its predicates/scale; a scope-bound name (an
+    # enclosing loop iterator such as `_loop_it_0`, owned by its LoopRegion, never an SDFG symbol)
+    # keeps only the scope dtype from `defined` and gains no assumptions. `defined` is computed
+    # once by the caller and shared, never per symbol.
+    from dace.sdfg.symbol_repo import interstate_bound_names, scope_bound_names  # Avoid import loop
+
+    bound = scope_bound_names(parent_sdfg) | interstate_bound_names(parent_sdfg)
+    names: dict[str, None] = {}
+    groups: list = []
+    for item in list(exprs) + sorted(node.free_symbols):
+        if isinstance(item, (list, tuple)):
+            groups.extend(item)
+        else:
+            groups.append(item)
+    for item in groups:
+        if item is None:
+            continue
+        if isinstance(item, str):
+            if dtypes.validate_name(item):
+                names.setdefault(item, None)
+                continue
+            try:
+                item = dace.symbolic.pystr_to_symbolic(item)
+            except Exception:
+                continue
+        free = getattr(item, "free_symbols", None)
+        if free is None:
+            continue
+        try:
+            symbols = free() if callable(free) else free
+        except Exception:
+            continue
+        for sym in symbols:
+            names.setdefault(sym.name if isinstance(sym, dace.symbolic.symbol) else str(sym), None)
+    for name in sorted(names):
+        if name in nested.symbols or name in nested.arrays:
+            continue
+        if name in parent_sdfg.symbols and name not in bound:
+            nested.add_symbol(
+                name,
+                parent_sdfg.symbols[name],
+                predicates=parent_sdfg.symbol_repo.params.predicates.get(name, frozenset()),
+                scale=dace.symbolic.Scale.SMALL
+                if name in parent_sdfg.symbol_repo.small
+                else dace.symbolic.Scale.DEFAULT,
+            )
+            if name in parent_sdfg.symbol_repo.shape_declared:
+                nested.symbol_repo.shape_declared.add(name)
+        elif name in defined:
+            nested.add_symbol(name, defined[name])
+        elif isinstance(parent_sdfg.arrays.get(name), dt.Scalar):
+            nested.add_symbol(name, parent_sdfg.arrays[name].dtype)
 
 
 @dace.library.expansion
@@ -235,6 +294,7 @@ class ExpandReducePure(pm.ExpandTransformation):
     @staticmethod
     def expansion(node: "Reduce", state: SDFGState, sdfg: SDFG):
         node.validate(sdfg, state)
+        stage_reduce_output_wcr(node, state)
         outer_schedule, inner_schedule = ExpandReducePure.map_schedules(node, state, sdfg)
         inedge: graph.MultiConnectorEdge = node.input_edge(state)
         outedge: graph.MultiConnectorEdge = node.output_edge(state)
@@ -259,7 +319,9 @@ class ExpandReducePure(pm.ExpandTransformation):
         # ReduceExpansion's out-transient path builds -- the inner map rebinds it, and the boundary
         # memlet naming the OUTER symbol then reads the inner map's value. That is silent: every output
         # element comes out as the first one. Suffix the names until they are free at this scope.
-        taken = {str(s) for s in state.symbols_defined_at(node).keys()}
+        # `defined` is computed once and shared with the symbol declaration below, never per symbol.
+        defined = state.symbols_defined_at(node)
+        taken = {str(s) for s in defined.keys()}
         suffix = ""
         while any(
             "_o%d%s" % (i, suffix) in taken or "_i%d%s" % (i, suffix) in taken
@@ -290,13 +352,16 @@ class ExpandReducePure(pm.ExpandTransformation):
         )
         if flat:
             in_shape, in_strides = [functools.reduce(operator.mul, in_shape)], [in_strides[-1]]
+        out_shape = outsubset.size()
+        out_strides = [s for i, s in enumerate(output_data.strides) if i in osqdim]
+        declare_reduce_symbols(nsdfg, state, sdfg, node, [in_shape, in_strides, out_shape, out_strides], defined)
         nsdfg.add_array("_in", in_shape, input_data.dtype, strides=in_strides, storage=input_data.storage)
 
         nsdfg.add_array(
             "_out",
-            outsubset.size(),
+            out_shape,
             output_data.dtype,
-            strides=[s for i, s in enumerate(output_data.strides) if i in osqdim],
+            strides=out_strides,
             storage=output_data.storage,
         )
 
@@ -437,6 +502,7 @@ class ExpandReducePureSequentialDim(pm.ExpandTransformation):
     @staticmethod
     def expansion(node: "Reduce", state: SDFGState, sdfg: SDFG):
         node.validate(sdfg, state)
+        stage_reduce_output_wcr(node, state)
         inedge: graph.MultiConnectorEdge = node.input_edge(state)
         outedge: graph.MultiConnectorEdge = node.output_edge(state)
         insubset = dcpy(inedge.data.subset)
@@ -456,6 +522,15 @@ class ExpandReducePureSequentialDim(pm.ExpandTransformation):
         # Create nested SDFG. The connectors are the outer containers themselves and every memlet inside is
         # absolute, as the nested SDFG contract requires: a dimension that is not iterated keeps its begin.
         nsdfg = SDFG("reduce")
+        defined = state.symbols_defined_at(node)
+        declare_reduce_symbols(
+            nsdfg,
+            state,
+            sdfg,
+            node,
+            [input_data.shape, input_data.strides, output_data.shape, output_data.strides],
+            defined,
+        )
         nsdfg.add_datadesc("_in", dcpy(input_data))
         nsdfg.add_datadesc("_out", dcpy(output_data))
         nsdfg.arrays["_in"].transient = False
@@ -470,7 +545,7 @@ class ExpandReducePureSequentialDim(pm.ExpandTransformation):
         # The memlets carry the outer subsets verbatim, so the nested map parameters must not shadow a symbol they
         # use (an enclosing map's ``_o0``, for one)
         taken = {str(s) for s in inedge.data.subset.free_symbols | outedge.data.subset.free_symbols}
-        taken |= {str(sym) for sym in state.symbols_defined_at(node).keys()}
+        taken |= {str(sym) for sym in defined.keys()}
         prefix = "_"
         while any(name.startswith((prefix + "i", prefix + "o")) for name in taken):
             prefix += "_"
@@ -573,6 +648,51 @@ def stage_gpu_reduction_output(node: "Reduce", state: SDFGState, sdfg: SDFG):
     )
     staged = state.add_access(name)
     state.add_edge(node, outedge.src_conn, staged, None, dace.Memlet(f"{name}[0:1]"))
+    state.add_edge(staged, None, outedge.dst, outedge.dst_conn, dcpy(outedge.data))
+    state.remove_edge(outedge)
+
+
+def stage_reduce_output_wcr(node: "Reduce", state: SDFGState) -> None:
+    """Stage a WCR-carrying Reduce output through a same-storage transient.
+
+    A WCR on a Reduce output edge folds the old destination value in:
+    ``dst = wcr(dst, identity (+) fold(inputs))``. The expansions below
+    overwrite the output slot with the identity-seeded fold and emit a plain
+    final write, silently dropping the old value. Staging the node output into
+    a fresh transient keeps every expansion byte-identical (they see a plain
+    out edge), while the staged transient drains into the destination through
+    the original WCR memlet, which generic codegen folds correctly. No-op
+    unless all of these hold: the out edge carries a WCR, the node has an
+    identity, the edge writes its array directly, and the node sits at state
+    top level (a shared staged buffer under a parallel map would race).
+    Identity-free nodes keep their legacy fold-onto-output behavior.
+    """
+    outedge = node.output_edge(state)
+    if outedge.data is None or outedge.data.wcr is None:
+        return
+    if node.identity is None:
+        return
+    dst = outedge.dst
+    if not isinstance(dst, dace.nodes.AccessNode) or dst.data != outedge.data.data:
+        return
+    if state.entry_node(node) is not None:
+        return
+    sdfg = state.sdfg
+    out_desc = sdfg.arrays[outedge.data.data]
+    name, _ = sdfg.add_transient(
+        f"{node.label}_wcr_out",
+        outedge.data.subset.size(),
+        out_desc.dtype,
+        storage=out_desc.storage,
+        find_new_name=True,
+    )
+    staged = state.add_access(name)
+    node_memlet = dcpy(outedge.data)
+    node_memlet.data = name
+    node_memlet.subset = dace.subsets.Range.from_array(sdfg.arrays[name])
+    node_memlet.other_subset = None
+    node_memlet.wcr = None
+    state.add_edge(node, outedge.src_conn, staged, None, node_memlet)
     state.add_edge(staged, None, outedge.dst, outedge.dst_conn, dcpy(outedge.data))
     state.remove_edge(outedge)
 
@@ -720,11 +840,18 @@ class ExpandReduceOpenMP(pm.ExpandTransformation):
         dtypes.ReductionType.Max: "({a} < (({T}){x})) ? (({T}){x}) : {a}",
     }
 
+    #: NaN-propagating folds (the :func:`nan_propagating_type` WCRs): the new element wins when it is
+    #: NaN, so an operand NaN is never swallowed the way ``std::min``/``std::max`` swallow it.
+    NAN_COLUMN_FOLDS = {
+        dtypes.ReductionType.Min: "((({x} != {x}) || (({T}){x} < {a})) ? ({T}){x} : {a})",
+        dtypes.ReductionType.Max: "((({x} != {x}) || ({a} < ({T}){x})) ? ({T}){x} : {a})",
+    }
+
     #: Output elements per block of the column form: eight cache lines of doubles, one block per thread at a time.
     COLUMN_BLOCK = 64
 
     @staticmethod
-    def column_code(node: "Reduce", inedge, outedge, input_data, output_data, redtype) -> str | None:
+    def column_code(node: "Reduce", inedge, outedge, input_data, output_data, redtype, nan_type=None) -> str | None:
         """The column form of a partial reduction, or ``None`` where it does not apply.
 
         Reducing the strided axes of ``in[r, o]`` into a contiguous ``out[o]`` one output element at a time walks a
@@ -758,9 +885,9 @@ class ExpandReduceOpenMP(pm.ExpandTransformation):
         width = sym2cpp(sizes[axis])
         block = ExpandReduceOpenMP.COLUMN_BLOCK
         out = f"{_OUT}[_o * {out_stride}]"
-        fold = ExpandReduceOpenMP.COLUMN_FOLDS[redtype].format(
-            a=out, x=f"{_IN}[_r * {sym2cpp(strides[group[-1]])} + _o]", T=output_data.dtype.ctype
-        )
+        fold = (ExpandReduceOpenMP.NAN_COLUMN_FOLDS if nan_type is not None else ExpandReduceOpenMP.COLUMN_FOLDS)[
+            redtype
+        ].format(a=out, x=f"{_IN}[_r * {sym2cpp(strides[group[-1]])} + _o]", T=output_data.dtype.ctype)
         code = f"for (long _b = 0; _b < {width}; _b += {block}) {{\n"
         code += f"const long _e = (_b + {block} < {width}) ? (_b + {block}) : {width};\n"
         if node.identity is not None:
@@ -772,6 +899,7 @@ class ExpandReduceOpenMP(pm.ExpandTransformation):
     @staticmethod
     def expansion(node: "Reduce", state: SDFGState, sdfg: SDFG):
         node.validate(sdfg, state)
+        stage_reduce_output_wcr(node, state)
         inedge: graph.MultiConnectorEdge = node.input_edge(state)
         outedge: graph.MultiConnectorEdge = node.output_edge(state)
         insubset = dcpy(inedge.data.subset)
@@ -793,7 +921,10 @@ class ExpandReduceOpenMP(pm.ExpandTransformation):
             )
             return ExpandReducePure.expansion(node, state, sdfg)
 
-        redtype = detect_reduction_type(node.wcr, openmp=True)
+        # The recognised NaN-propagating folds lower exactly below (inline fold); every other
+        # reduction type goes through the detected builtin.
+        nan_type = nan_propagating_type(node.wcr)
+        redtype = nan_type or detect_reduction_type(node.wcr, openmp=True)
 
         if redtype in ExpandReduceOpenMP.BITWISE_REDUCTIONS:
             elemtype = output_data.dtype
@@ -844,7 +975,7 @@ class ExpandReduceOpenMP(pm.ExpandTransformation):
         def collapse_clause(ndims):
             return "collapse(%d) " % ndims if ndims > 1 else ""
 
-        columns = ExpandReduceOpenMP.column_code(node, inedge, outedge, input_data, output_data, redtype)
+        columns = ExpandReduceOpenMP.column_code(node, inedge, outedge, input_data, output_data, redtype, nan_type)
         if columns is not None:
             if not reentered:
                 columns = "#pragma omp parallel for schedule(static)\n" + columns
@@ -883,6 +1014,7 @@ class ExpandReduceOpenMP(pm.ExpandTransformation):
             bool(outer_red)
             and not outer_loops
             and not reentered
+            and nan_type is None
             and not numpy.issubdtype(output_data.dtype.type, numpy.complexfloating)
         )
         seed = seed_fmt.format(o=outexpr, t=output_data.dtype.ctype)
@@ -911,15 +1043,27 @@ class ExpandReduceOpenMP(pm.ExpandTransformation):
                 octr += 1
 
         count = functools.reduce(lambda a, b: a * b, [sizes[a] for a in group], 1)
+        base = _IN if not in_offset else "%s + %s" % (_IN, " + ".join(in_offset))
         call = "::dace::reduce::{seq}{fn}({base}, (long)({count}), (long)({stride}), {seed})".format(
             seq="seq::" if (outer_loops or reentered or outer_red) else "",
             fn=fname,
-            base=_IN if not in_offset else "%s + %s" % (_IN, " + ".join(in_offset)),
+            base=base,
             count=sym2cpp(count),
             stride=sym2cpp(strides[group[-1]]),
             seed=seed,
         )
-        if parallel_outer_red:
+        if nan_type is not None:
+            # The ``dace::reduce`` max/min entries and the ``reduction`` clause swallow an operand
+            # NaN (``std::max`` returns the accumulator), so fold the recognised NaN-propagating
+            # combine inline, seeded from the output element exactly as the runtime call is.
+            ctype = output_data.dtype.ctype
+            elem = f"({base})[_j * ({sym2cpp(strides[group[-1]])})]"
+            fold = ExpandReduceOpenMP.NAN_COLUMN_FOLDS[nan_type].format(a="_nacc", x=elem, T=ctype)
+            code += f"{ctype} _nacc = {seed};\n"
+            code += f"for (long _j = 0; _j < ({count}); ++_j) _nacc = {fold};\n"
+            code += f"{outexpr} = _nacc;\n"
+            code += "}\n" * len(outer_red)
+        elif parallel_outer_red:
             code += f"_acc = {call};\n" + "}\n" * len(outer_red)
             code += stmt.format(o=outexpr, call="_acc") + "\n"
         else:

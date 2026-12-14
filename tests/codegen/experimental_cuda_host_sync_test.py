@@ -7,6 +7,8 @@ Host-to-device copies need none: their consumer runs on the same stream. Codegen
 
 import re
 
+import pytest
+
 import dace
 from dace import dtypes
 
@@ -28,13 +30,15 @@ def _add_kernel(state: dace.SDFGState, label: str, scalar, dst: str) -> None:
     state.add_memlet_path(tasklet, exit_node, state.add_write(dst), src_conn="o", memlet=dace.Memlet(f"{dst}[i]"))
 
 
-def _scalar_readback_sdfg(name: str, num_kernels: int = 1) -> dace.SDFG:
+def _scalar_readback_sdfg(
+    name: str, num_kernels: int = 1, scalar_storage: dtypes.StorageType = dtypes.StorageType.Register
+) -> dace.SDFG:
     """``gA[0]`` copied back to a host scalar, which ``num_kernels`` kernels then consume by value."""
     sdfg = dace.SDFG(name)
     sdfg.add_array("gA", [16], dace.float64, storage=dtypes.StorageType.GPU_Global)
     for idx in range(num_kernels):
         sdfg.add_array(f"gB{idx}", [16], dace.float64, storage=dtypes.StorageType.GPU_Global)
-    sdfg.add_scalar("s", dace.float64, storage=dtypes.StorageType.Register, transient=True)
+    sdfg.add_scalar("s", dace.float64, storage=scalar_storage, transient=True)
 
     state = sdfg.add_state("readback")
     scalar = state.add_access("s")
@@ -58,6 +62,24 @@ def _host_upload_sdfg(name: str) -> dace.SDFG:
     entry, exit_node = state.add_map("k", dict(i="0:16"), schedule=dtypes.ScheduleType.GPU_Device)
     tasklet = state.add_tasklet("double", {"a": None}, {"o": None}, "o = a * 2.0")
     state.add_memlet_path(device, entry, tasklet, dst_conn="a", memlet=dace.Memlet("gA[i]"))
+    state.add_memlet_path(tasklet, exit_node, state.add_write("gB"), src_conn="o", memlet=dace.Memlet("gB[i]"))
+    sdfg.validate()
+    return sdfg
+
+
+def _device_to_device_sdfg(name: str) -> dace.SDFG:
+    """A device-to-device copy followed by a kernel on the same stream; no host ever reads it."""
+    sdfg = dace.SDFG(name)
+    sdfg.add_array("gA", [16], dace.float64, storage=dtypes.StorageType.GPU_Global)
+    sdfg.add_array("gC", [16], dace.float64, storage=dtypes.StorageType.GPU_Global, transient=True)
+    sdfg.add_array("gB", [16], dace.float64, storage=dtypes.StorageType.GPU_Global)
+
+    state = sdfg.add_state("d2d")
+    device = state.add_access("gC")
+    state.add_nedge(state.add_read("gA"), device, dace.Memlet("gA[0:16]"))
+    entry, exit_node = state.add_map("k", dict(i="0:16"), schedule=dtypes.ScheduleType.GPU_Device)
+    tasklet = state.add_tasklet("double", {"a": None}, {"o": None}, "o = a * 2.0")
+    state.add_memlet_path(device, entry, tasklet, dst_conn="a", memlet=dace.Memlet("gC[i]"))
     state.add_memlet_path(tasklet, exit_node, state.add_write("gB"), src_conn="o", memlet=dace.Memlet("gB[i]"))
     sdfg.validate()
     return sdfg
@@ -104,11 +126,23 @@ def _position(code: str, pattern: str) -> int:
 
 
 # Reproducer: fix: host-sync D2H copies at first cpu consumer (6d79741e06)
-def test_the_synchronization_is_lazy_rather_than_emitted_at_the_copy():
-    """Nothing is emitted at the copy site: the sync belongs to the consumer, not the producer."""
-    code = _generated_code(_scalar_readback_sdfg("d2h_lazy"))
-    copy_block = code[_position(code, r"MemcpyAsync\([^;]*DeviceToHost") : _position(code, _launch_call("k0"))]
-    assert copy_block.count("StreamSynchronize") == 1, "more than one synchronization guards a single copy"
+@pytest.mark.parametrize(
+    "scalar_storage",
+    [dtypes.StorageType.Register, dtypes.StorageType.CPU_Heap, dtypes.StorageType.CPU_Pinned],
+    ids=["register", "cpu_heap", "cpu_pinned"],
+)
+def test_the_synchronization_is_lazy_rather_than_emitted_at_the_copy(scalar_storage):
+    """Exactly one sync guards a D2H copy before its host consumer, naming the copy's stream (including pinned memory)."""
+    code = _generated_code(_scalar_readback_sdfg(f"d2h_lazy_{scalar_storage.name}", scalar_storage=scalar_storage))
+    copy = re.search(r"Memcpy(?:2D)?Async\([^;]*DeviceToHost[^;]*\)", code)
+    assert copy, "no device-to-host copy was emitted, so this test is anchored on nothing"
+    launch = _position(code, _launch_call("k0"))
+    between = code[copy.end() : launch]
+    assert between.count("StreamSynchronize") == 1, "more than one synchronization guards a single copy"
+    stream = copy.group(0).rsplit(",", 1)[1].strip().rstrip(")")
+    assert re.search(r"StreamSynchronize\(" + re.escape(stream) + r"\)", between), (
+        f"the synchronization before the kernel launch does not wait on {stream}"
+    )
 
 
 # Reproducer: fix: host-sync D2H copies at first cpu consumer (6d79741e06)
@@ -146,8 +180,21 @@ def test_a_host_to_device_copy_is_not_synchronized_before_the_kernel():
     )
 
 
+def test_a_device_to_device_copy_is_not_synchronized_before_the_kernel():
+    """No host reads a device-to-device copy destination, so a host wait would only serialize the stream."""
+    code = _generated_code(_device_to_device_sdfg("d2d_no_sync"))
+    copy = _position(code, r"Memcpy(?:2D)?Async\([^;]*DeviceToDevice")
+    launch = _position(code, _launch_call("k"))
+    assert "StreamSynchronize" not in code[copy:launch], (
+        "a device-to-device copy blocks the host before a kernel that the stream already orders after it"
+    )
+    assert "DeviceToHost" not in code, "the device-to-device fixture emitted a host copy after all"
+
+
 if __name__ == "__main__":
-    test_the_synchronization_is_lazy_rather_than_emitted_at_the_copy()
+    for storage in (dtypes.StorageType.Register, dtypes.StorageType.CPU_Heap, dtypes.StorageType.CPU_Pinned):
+        test_the_synchronization_is_lazy_rather_than_emitted_at_the_copy(storage)
     test_a_second_consumer_reuses_the_first_synchronization()
     test_a_host_tasklet_consumer_is_synchronized()
     test_a_host_to_device_copy_is_not_synchronized_before_the_kernel()
+    test_a_device_to_device_copy_is_not_synchronized_before_the_kernel()

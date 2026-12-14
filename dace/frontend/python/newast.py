@@ -3622,12 +3622,11 @@ class ProgramVisitor(ExtNodeVisitor):
                 raise DaceSyntaxError(self, node, f"Incompatible subsets {target_subset} and {op_subset}")
             if op_name:
                 op1 = state.add_read(op_name, debuginfo=self.current_lineinfo)
-                inp_conn = {"__inp"}
+                inp_conn = dict.fromkeys(["__inp", *input_memlets.keys()])
                 tasklet_code += f"__out{output_suffix} = __inp"
             else:
-                inp_conn = set()
+                inp_conn = dict.fromkeys(input_memlets.keys())
                 tasklet_code += f"__out{output_suffix} = {operand}"
-            inp_conn |= set(input_memlets.keys())
             op2 = state.add_write(target_name, debuginfo=self.current_lineinfo)
             tasklet = state.add_tasklet(
                 name=state.label, inputs=inp_conn, outputs={"__out"}, code=tasklet_code, debuginfo=self.current_lineinfo
@@ -3898,7 +3897,7 @@ class ProgramVisitor(ExtNodeVisitor):
             op1 = state.add_read(rtarget_name, debuginfo=self.current_lineinfo)
             if op_name:
                 op2 = state.add_read(op_name, debuginfo=self.current_lineinfo)
-                inp_conns = {"__in1", "__in2"}
+                inp_conns = {"__in1": None, "__in2": None}
                 tasklet_code += f"__out = {binop_expr('__in1', op, '__in2')}"
             else:
                 inp_conns = {"__in1": None}

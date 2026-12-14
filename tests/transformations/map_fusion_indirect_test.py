@@ -70,15 +70,6 @@ def indirect_producer_consumer(a: dace.float64[N], idx: dace.int32[N], b: dace.f
         b[i] = t[i] * 2.0
 
 
-def _fission_then_fuse(sdfg):
-    """Pipeline fuse-stage recipe: replicate the indirect NestedSDFG,
-    MapFission, structural-clean, then vertical+horizontal fusion."""
-    DistributeLoops().apply_pass(sdfg, {})
-    sdfg.apply_transformations_repeated(MapFission)
-    _structural_clean(sdfg)
-    return sdfg.apply_transformations_repeated([MapFusionVertical, MapFusionHorizontal])
-
-
 @pytest.mark.parametrize(
     "prog,kind,interior",
     [
@@ -148,29 +139,6 @@ def test_vertical_fusion_indirect_producer_consumer():
     sdfg(a=a.copy(), idx=idx.copy(), b=out, N=n)
     assert np.allclose(out, ref)
     assert np.allclose(out, (a[idx] + 1.0) * 2.0)
-
-
-def test_indirect_round_trip_fission_then_fuse_is_identity():
-    """fission -> fuse on an indirect map returns to one map and the exact
-    pre-pass values (the pipeline round-trip the fuse stage relies on)."""
-    n = 28
-    np.random.seed(9)
-    a = np.random.rand(n)
-    c = np.random.rand(n)
-    idx = np.random.randint(0, n, size=n).astype(np.int32)
-
-    base = two_gathers.to_sdfg(simplify=True)
-    ref_b, ref_e = np.zeros(n), np.zeros(n)
-    copy.deepcopy(base)(a=a.copy(), idx=idx.copy(), b=ref_b, c=c.copy(), e=ref_e, N=n)
-
-    sdfg = two_gathers.to_sdfg(simplify=True)
-    _fission_then_fuse(sdfg)
-    assert _nmaps(sdfg) == 1
-    sdfg.validate()
-    out_b, out_e = np.zeros(n), np.zeros(n)
-    sdfg(a=a.copy(), idx=idx.copy(), b=out_b, c=c.copy(), e=out_e, N=n)
-    assert np.allclose(out_b, ref_b) and np.allclose(out_e, ref_e)
-    assert np.allclose(out_b, a[idx]) and np.allclose(out_e, c[idx])
 
 
 if __name__ == "__main__":

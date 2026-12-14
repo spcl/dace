@@ -416,6 +416,7 @@ def test_branched_tail_where_literal_arm_typed_not_bare_double():
 
     sdfg.expand_library_nodes()
     cu = "\n".join(c.clean_code for c in sdfg.generate_code() if c.title == "CUDA")
+    assert "dace.float16(" not in cu, "a Python cast call leaked verbatim into device code"
     # The ternary is emitted as the conditional operator ``c ? t : e``.
     ite_calls = [line.strip() for line in cu.splitlines() if " ? " in line]
     assert ite_calls, "expected a scalar-remainder ITE ternary in the generated CUDA source"
@@ -575,9 +576,9 @@ def test_default_masked_tail_stencil_bitexact(width):
 
 @pytest.mark.gpu
 def test_branched_tail_where_literal_arm_bitexact():
-    """``np.where(A > 0, 0.0, A)`` over interior [1:N-1], N=1024 (extent 1022, non-divisible):
-    the tiled interior AND the scalar remainder both compile and run, bit-exact fp16 vs the
-    NumPy fp16 oracle. Belt-and-braces: success here proves the fix compiles and runs correctly
+    """``np.where(A > 0, 0.0, A)`` over interior [1:N-1], N in (1024, 1025) (extents 1022 even,
+    1023 odd): the tiled interior AND the scalar remainder both compile and run, bit-exact fp16 vs
+    the NumPy fp16 oracle. Belt-and-braces: success here proves the fix compiles and runs correctly
     on a real device, but the day-to-day regression guard is the CPU source-text test above
     (``test_branched_tail_where_literal_arm_typed_not_bare_double``), which needs neither nvcc
     nor a GPU and so actually runs in CI -- this one only runs under a dispatched GPU CI job."""
@@ -594,16 +595,18 @@ def test_branched_tail_where_literal_arm_bitexact():
         sdfg.expand_library_nodes()
         shutil.rmtree(os.path.join(".dacecache", sdfg.name), ignore_errors=True)
         csr = sdfg.compile()
-        n = 1024
-        rng = np.random.default_rng(0)
-        A = rng.standard_normal(n).astype(np.float16)
-        C = np.zeros(n, np.float16)
-        csr(A=cupy.asarray(A), C=(dC := cupy.asarray(C)), N=n)
-        got = cupy.asnumpy(dC)
-        exp = np.zeros(n, np.float16)
-        exp[1 : n - 1] = np.where(A[1 : n - 1] > 0, np.float16(0.0), A[1 : n - 1])
-        assert got.dtype == np.float16
-        assert np.array_equal(got.view(np.uint16), exp.view(np.uint16)), "not bit-exact vs numpy fp16"
+        for n in (1024, 1025):  # n=1025 -> interior extent 1023 (odd @ W=2), exercises the scalar tail
+            rng = np.random.default_rng(n)
+            A = rng.standard_normal(n).astype(np.float16)
+            C = np.zeros(n, np.float16)
+            csr(A=cupy.asarray(A), C=(dC := cupy.asarray(C)), N=n)
+            got = cupy.asnumpy(dC)
+            exp = np.zeros(n, np.float16)
+            exp[1 : n - 1] = np.where(A[1 : n - 1] > 0, np.float16(0.0), A[1 : n - 1])
+            assert got.dtype == np.float16
+            assert np.array_equal(got.view(np.uint16), exp.view(np.uint16)), (
+                f"N={n}: not bit-exact vs numpy fp16"
+            )
 
     work()
 

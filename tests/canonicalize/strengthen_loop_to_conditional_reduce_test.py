@@ -78,41 +78,22 @@ def test_guarded_sum_of_squares_lifts_and_is_bit_exact():
 
     a = np.array([1.0, -2.0, 3.0, -4.0, 5.0])
     expected = float(np.sum(a[a > 0.0] ** 2))  # 1 + 9 + 25 = 35
+    csdfg = sdfg.compile()
     b = np.zeros(1)
-    sdfg(a=a.copy(), b=b, N=a.size)
+    csdfg(a=a.copy(), b=b, N=a.size)
     assert b[0] == expected, f"got {b[0]}, expected {expected}"
 
-
-def test_guarded_sum_of_squares_bit_exact_against_sequential_reference():
-    """The lift is value-exact against an explicit SEQUENTIAL reference over a
-    non-trivial input (mixed signs, exact zeros -- the boundary of the ``> 0``
-    guard). Summation order is unchanged by the mask, so this is ``==``, never a
-    tolerance."""
-
-    @dace.program
-    def kernel_guarded_sum_of_squares_bit_exact_against_sequential_reference(a: dace.float64[N], b: dace.float64[1]):
-        s = 0.0
-        for i in range(N):
-            if a[i] > 0.0:
-                s = s + a[i] * a[i]
-        b[0] = s
-
-    sdfg = kernel_guarded_sum_of_squares_bit_exact_against_sequential_reference.to_sdfg(simplify=True)
-    assert lift_masked(sdfg, {}) == 1
-    sdfg.validate()
-
+    # Non-trivial mixed-sign input with exact zeros (boundary of ``> 0``): bit-exact vs sequential.
     rng = np.random.default_rng(31110)
-    a = rng.standard_normal(64)
-    a[::7] = 0.0  # exact zeros: the guard must exclude them (``> 0``, not ``>= 0``)
-
-    ref = 0.0  # sequential reference, same order as the loop
-    for x in a:
+    a2 = rng.standard_normal(64)
+    a2[::7] = 0.0
+    ref = 0.0
+    for x in a2:
         if x > 0.0:
             ref = ref + x * x
-
-    b = np.zeros(1)
-    sdfg(a=a.copy(), b=b, N=a.size)
-    assert b[0] == ref, f"got {b[0]!r}, expected {ref!r}"
+    b2 = np.zeros(1)
+    csdfg(a=a2.copy(), b=b2, N=a2.size)
+    assert b2[0] == ref, f"got {b2[0]!r}, expected {ref!r}"
 
 
 def test_guarded_product_of_computed_addend_lifts():

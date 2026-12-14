@@ -6,9 +6,8 @@ always for the same reason: ``__half`` is a class with a dozen implicit conversi
 that reaches C++ with the wrong type either fails to compile (``ITE`` has no
 ``std::common_type<double, dace::float16>``) or, worse, picks one of those conversions and narrows
 silently. The existing fp16 GPU tests cover the shifted load (``half_shifted_load_cudatest``), the
-remainder strategy (``branched_tail_remainder_cudatest``), the hop rules
-(``lib_nodes/tile_fp16_conversion_ambiguity_cudatest``) and one ternary
-(``fp16_ite_literal_arm_cudatest``). What none of them exercise is ordinary fp16 ARITHMETIC over
+remainder strategy (``branched_tail_remainder_cudatest``), and the hop rules
+(``lib_nodes/tile_fp16_conversion_ambiguity_cudatest``). What none of them exercise is ordinary fp16 ARITHMETIC over
 the whole tile-op set with the numbers actually checked.
 
 This module does that, one kernel per tile op the vectorizer emits -- binop, mixed-dtype binop,
@@ -172,13 +171,6 @@ def test_no_python_syntax_reaches_device_code():
         code = _device_code(_vectorized(program))
         leak = re.search(r"\bdace\.[A-Za-z_][A-Za-z_0-9]*\s*\(", code)
         assert leak is None, f"{program.name}: Python syntax leaked into device code: {leak.group(0)}"
-
-
-@pytest.mark.gpu
-@pytest.mark.parametrize("program", [_scale_add16, _mixed16, _select16, _sqrt16, _sum16])
-def test_generated_fp16_code_compiles(program):
-    """nvcc is where an fp16 conversion ambiguity surfaces; the host compiler never sees it."""
-    _vectorized(program, name=f"fp16_compile_{program.name}").compile()
 
 
 # GPU: the numbers, at extents that do and do not divide the vector width

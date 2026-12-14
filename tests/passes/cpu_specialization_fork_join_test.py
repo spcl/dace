@@ -74,6 +74,11 @@ def loop(container, label, end, var="it"):
 def one_map_sdfg(name, shape, ranges, loop_end=None, schedule=dtypes.ScheduleType.Default):
     """An SDFG holding one map, optionally wrapped in a ``for it in 0:loop_end`` loop."""
     sdfg = dace.SDFG(name)
+    for dim in shape:
+        for sym in dace.symbolic.free_symbols_and_functions(dim):
+            label = str(sym)
+            if label not in sdfg.symbols and label not in sdfg.arrays:
+                sdfg.add_symbol(label, dace.int64)
     sdfg.add_array("a", shape, dace.float64)
     if loop_end is not None and str(loop_end) not in sdfg.symbols and not str(loop_end).isdigit():
         sdfg.add_symbol(str(loop_end), dace.int64)
@@ -183,6 +188,8 @@ def test_map_re_entered_by_symbolic_loop_stays_parallel():
 def csr_segment_sdfg(name, in_loop):
     """A map over ``b:e`` with both ends read from ``indptr`` (a CSR row), in a ``for it in 0:N`` loop or at top level."""
     sdfg = dace.SDFG(name)
+    sdfg.add_symbol("N", dace.int64)
+    sdfg.add_symbol("M", dace.int64)
     sdfg.add_array("indptr", [N + 1], dace.int64)
     sdfg.add_array("a", [M], dace.float64)
     for bound in ("b", "e"):
@@ -219,12 +226,15 @@ def segment_wide_body_sdfg(name: str, wcr: str | None) -> tuple[dace.SDFG, nodes
     grid points; with ``wcr`` the map's exit folds each trip into ``a``."""
     inner = dace.SDFG(f"{name}_inner")
     inner.add_symbol("j", dace.int64)
+    inner.add_symbol("M", dace.int64)
     inner.add_array("a", [M, M], dace.float64)
     st = inner.add_state("scale", is_start_block=True)
     st.add_mapped_tasklet(
         "points", {"k": "0:M"}, {}, "out = 2.0 * k", {"out": dace.Memlet("a[j, k]")}, external_edges=True
     )
     sdfg = dace.SDFG(name)
+    sdfg.add_symbol("N", dace.int64)
+    sdfg.add_symbol("M", dace.int64)
     sdfg.add_array("indptr", [N + 1], dace.int64)
     sdfg.add_array("a", [M, M], dace.float64)
     for bound in ("b", "e"):
@@ -262,6 +272,8 @@ def test_a_data_segment_map_reducing_its_wide_body_stays_sequential():
 def segment_times_wide_sdfg(name: str) -> dace.SDFG:
     """QE cegterg's h_psi: a map over ``0:cnt`` bands, ``cnt`` read from data each trip, times ``0:M`` grid points."""
     sdfg = dace.SDFG(name)
+    sdfg.add_symbol("N", dace.int64)
+    sdfg.add_symbol("M", dace.int64)
     sdfg.add_array("counts", [N], dace.int64)
     sdfg.add_array("a", [N, M], dace.float64)
     sdfg.add_symbol("cnt", dace.int64)
@@ -287,6 +299,8 @@ def test_a_data_segment_times_a_wide_axis_stays_parallel_and_collapses():
 def test_library_node_over_a_data_segment_of_wide_rows_stays_parallel():
     """Rule 4 for a blackbox: ``cnt`` rows of ``M`` elements, ``cnt`` read from data each trip, is wide work."""
     sdfg = dace.SDFG("reduce_wide_segment")
+    sdfg.add_symbol("N", dace.int64)
+    sdfg.add_symbol("M", dace.int64)
     sdfg.add_array("counts", [N], dace.int64)
     sdfg.add_array("rows", [N, M], dace.float64)
     sdfg.add_array("acc", [N], dace.float64)
@@ -311,6 +325,8 @@ def test_library_node_over_a_data_segment_of_wide_rows_stays_parallel():
 def test_library_node_with_one_small_segment_memlet_over_wide_rows_stays_parallel(width):
     """``cnt`` rows of ``width`` into ``acc[0:cnt]``: wide work whether ``width`` is a size or read once before."""
     sdfg = dace.SDFG(f"reduce_segment_rows_{width}")
+    sdfg.add_symbol("N", dace.int64)
+    sdfg.add_symbol("M", dace.int64)
     sdfg.add_array("counts", [N], dace.int64)
     sdfg.add_array("sizes", [1], dace.int64)
     sdfg.add_array("rows", [N, M], dace.float64)
@@ -336,6 +352,8 @@ def test_library_node_with_one_small_segment_memlet_over_wide_rows_stays_paralle
 def csr_row_sum_sdfg() -> dace.SDFG:
     """sgs_pcg's ``s = s - A_data[k] * y[j]`` over a CSR row: a map over ``b:e`` adding into ``s`` in a row loop."""
     sdfg = dace.SDFG("csr_row_sum")
+    sdfg.add_symbol("N", dace.int64)
+    sdfg.add_symbol("M", dace.int64)
     sdfg.add_array("indptr", [N + 1], dace.int64)
     sdfg.add_array("a", [M], dace.float64)
     sdfg.add_array("s", [1], dace.float64)
@@ -370,6 +388,8 @@ def test_a_sequential_map_made_after_the_labels_says_it_reduces():
 def row_count_sdfg(name: str, count: str, assign_in_loop: bool) -> dace.SDFG:
     """A map over ``0:cnt`` in a ``for it in 0:N`` loop, ``cnt = count`` assigned in the loop body or once before it."""
     sdfg = dace.SDFG(name)
+    sdfg.add_symbol("N", dace.int64)
+    sdfg.add_symbol("M", dace.int64)
     sdfg.add_array("indptr", [N + 1], dace.int64)
     sdfg.add_array("a", [M], dace.float64)
     sdfg.add_symbol("cnt", dace.int64)
@@ -399,6 +419,8 @@ def test_a_counter_of_a_row_segment_goes_sequential(inner_reads_data):
     """amg_setup's ``csr_matmul`` copy-out: ``ntouch`` is reset every row and counts trips of the row's CSR segment,
     so ``0:ntouch`` is a row segment too (8.4M regions). A counter of a loop over ``0:M`` is not one."""
     sdfg = dace.SDFG("row_counter")
+    sdfg.add_symbol("N", dace.int64)
+    sdfg.add_symbol("M", dace.int64)
     sdfg.add_array("indptr", [N + 1], dace.int64)
     sdfg.add_array("a", [M], dace.float64)
     for name in ("cnt", "lo", "hi"):
@@ -446,6 +468,8 @@ def test_a_level_size_read_from_data_in_a_short_loop_stays_parallel():
     """amg_setup's level loop: 15 trips, each over a level of ``cnt`` rows read from data. Few trips of a data-sized
     extent are whole levels, not handfuls, so the map keeps its region."""
     sdfg = dace.SDFG("level_size")
+    sdfg.add_symbol("N", dace.int64)
+    sdfg.add_symbol("M", dace.int64)
     sdfg.add_array("indptr", [N + 1], dace.int64)
     sdfg.add_array("a", [M], dace.float64)
     sdfg.add_symbol("cnt", dace.int64)
@@ -498,9 +522,11 @@ def test_one_trip_map_releases_the_maps_in_its_body():
     map in its body keeps its region through schedule inference and the cost model instead of being pinned
     under it (``cloudsc_monolith``'s first vertical level, 3.7 s serial at 24 threads)."""
     inner = dace.SDFG("one_trip_body")
+    inner.add_symbol("N", dace.int64)
     inner.add_array("a", [N], dace.float64)
     map_state(inner, inner, "plane", ["0:N"])
     sdfg = dace.SDFG("one_trip_wrapper")
+    sdfg.add_symbol("N", dace.int64)
     sdfg.add_array("a", [N], dace.float64)
     state = sdfg.add_state("peeled", is_start_block=True)
     entry, exit_node = state.add_map("peeled", {"k": "14:Min(14, N - 1) + 1"})
@@ -515,9 +541,11 @@ def test_one_trip_map_releases_the_maps_in_its_body():
 def test_map_of_at_most_one_trip_by_the_sdfg_facts_is_released():
     """``K <= 1`` is a registry relation, not a numeric bound of the extent."""
     inner = dace.SDFG("facts_one_trip_body")
+    inner.add_symbol("N", dace.int64)
     inner.add_array("a", [N], dace.float64)
     map_state(inner, inner, "plane", ["0:N"])
     sdfg = dace.SDFG("facts_one_trip_wrapper")
+    sdfg.add_symbol("N", dace.int64)
     sdfg.add_symbol("K", dace.int64)
     sdfg.add_array("a", [N], dace.float64)
     k = dace.symbolic.pystr_to_symbolic("K")
@@ -552,17 +580,19 @@ def test_released_maps_get_their_own_staged_scalars():
     """Two maps of a one-trip body stage a value through one scalar transient ``t``: code generation declares it
     once outside both, shared by every thread once they run in parallel. Each released map gets its own copy."""
     inner = dace.SDFG("staged_body")
+    inner.add_symbol("N", dace.int64)
     inner.add_array("a", [N], dace.float64)
     inner.add_array("b", [N], dace.float64)
     inner.add_scalar("t", dace.float64, transient=True)
     first = staged_map_state(inner, "first", "a")
     inner.add_edge(first, staged_map_state(inner, "second", "b"), dace.InterstateEdge())
     sdfg = dace.SDFG("staged_wrapper")
+    sdfg.add_symbol("N", dace.int64)
     sdfg.add_array("a", [N], dace.float64)
     sdfg.add_array("b", [N], dace.float64)
     state = sdfg.add_state("peeled", is_start_block=True)
     entry, exit_node = state.add_map("peeled", {"k": "14:Min(14, N - 1) + 1"})
-    nsdfg = state.add_nested_sdfg(inner, {}, {"a", "b"}, symbol_mapping={"N": N})
+    nsdfg = state.add_nested_sdfg(inner, {}, {"a": None, "b": None}, symbol_mapping={"N": N})
     state.add_nedge(entry, nsdfg, dace.Memlet())
     for name in ("a", "b"):
         state.add_memlet_path(
@@ -584,6 +614,7 @@ def test_a_map_reading_a_shared_scalar_first_stays_under_its_parent():
     """A map whose scope reads the scalar ``t`` another state wrote, without writing it first, would read that
     state's value through a private copy: it is not released."""
     inner = dace.SDFG("carried_body")
+    inner.add_symbol("N", dace.int64)
     inner.add_array("a", [N], dace.float64)
     inner.add_scalar("t", dace.float64, transient=True)
     init = inner.add_state("init", is_start_block=True)
@@ -598,6 +629,7 @@ def test_a_map_reading_a_shared_scalar_first_stays_under_its_parent():
     use.add_memlet_path(copy_out, reader_exit, use.add_write("a"), src_conn="o", memlet=dace.Memlet("a[i]"))
     inner.validate()
     sdfg = dace.SDFG("carried_wrapper")
+    sdfg.add_symbol("N", dace.int64)
     sdfg.add_array("a", [N], dace.float64)
     state = sdfg.add_state("peeled", is_start_block=True)
     entry, exit_node = state.add_map("peeled", {"k": "14:Min(14, N - 1) + 1"})
@@ -612,6 +644,11 @@ def atoms_sdfg(name, outer, inner="0:N"):
     """``b[k, i] = 2 * a[k, i] + 1`` in a map over the atoms ``k`` (extent ``outer``) around a map over ``i``,
     both ``Default`` as canonicalization leaves them: ``newdxx_g``'s atom map around its ``ngms`` maps."""
     sdfg = dace.SDFG(name)
+    for extent in (outer, inner.split(":")[1]):
+        for sym in dace.symbolic.free_symbols_and_functions(extent):
+            label = str(sym)
+            if label not in sdfg.symbols and label not in sdfg.arrays:
+                sdfg.add_symbol(label, dace.int64)
     for array in ("a", "b"):
         sdfg.add_array(array, [outer, inner.split(":")[1]], dace.float64)
     state = sdfg.add_state("atoms")
@@ -686,6 +723,7 @@ def test_triangular_map_in_loop_stays_parallel():
     why it is a Map -- and its extent ``N - j - 1`` is symbolic, so it keeps its region. Reading it at the last iteration (empty) is an artifact of substituting the sweep variable with
     the same value as ``N``, not a property of the nest, so it must not pin the schedule."""
     sdfg = dace.SDFG("triangular")
+    sdfg.add_symbol("N", dace.int64)
     sdfg.add_array("a", [N], dace.float64)
     outer = loop(sdfg, "outer", "N", var="j")
     map_state(outer, sdfg, "body", ["j+1:N"])
@@ -713,6 +751,7 @@ def test_nested_parallel_map_is_always_sequentialized():
     """The rule inherited from the canonicalize finalize tail: an explicit ``CPU_Multicore`` map
     inside a parallel map forks a team per outer iteration, at any size."""
     sdfg = dace.SDFG("nested_parallel")
+    sdfg.add_symbol("N", dace.int64)
     sdfg.add_array("a", [N, N], dace.float64)
     state = sdfg.add_state()
     outer_entry, outer_exit = state.add_map("outer", dict(i="0:N"), schedule=dtypes.ScheduleType.CPU_Multicore)
@@ -734,6 +773,7 @@ def test_nested_parallel_canonical_form_is_valid():
     """Schedules are labels: canonical form may leave parallel maps nested and still validate, so
     resolving the nesting is a specialization and not a correctness repair."""
     sdfg = dace.SDFG("nested_parallel_valid")
+    sdfg.add_symbol("N", dace.int64)
     sdfg.add_array("a", [N, N], dace.float64)
     state = sdfg.add_state()
     outer_entry, outer_exit = state.add_map("outer", dict(i="0:N"), schedule=dtypes.ScheduleType.CPU_Multicore)
@@ -750,6 +790,7 @@ def test_nested_parallel_canonical_form_is_valid():
 def reduce_in_loop(name, loop_end):
     """An SDFG with one ``Reduce`` library node inside a ``for it in 0:loop_end`` loop."""
     sdfg = dace.SDFG(name)
+    sdfg.add_symbol("N", dace.int64)
     sdfg.add_array("row", [N], dace.float64)
     sdfg.add_array("acc", [1], dace.float64)
     outer = loop(sdfg, "outer", loop_end)
@@ -776,6 +817,8 @@ def test_library_node_in_long_loop_stays_parallel():
 def test_library_node_over_a_data_segment_in_a_loop_goes_sequential():
     """Rule 3 for a blackbox: a reduction over a CSR row, ``row[b:e]`` with both ends read from data each trip."""
     sdfg = dace.SDFG("reduce_csr_row")
+    sdfg.add_symbol("N", dace.int64)
+    sdfg.add_symbol("M", dace.int64)
     sdfg.add_array("indptr", [N + 1], dace.int64)
     sdfg.add_array("row", [M], dace.float64)
     sdfg.add_array("acc", [N], dace.float64)
@@ -802,13 +845,28 @@ def test_library_node_in_short_loop_stays_parallel():
     assert node.schedule == dtypes.ScheduleType.CPU_Multicore
 
 
-def transfer_sdfg(name, loop_end, kind, subset="0:N"):
-    """An SDFG with one copy / memset library node inside a ``for it in 0:loop_end`` loop."""
+def transfer_sdfg(name, loop_end, kind, subset="0:N", pre_assign=None):
+    """An SDFG with one copy / memset library node inside a ``for it in 0:loop_end`` loop.
+
+    ``pre_assign`` maps a size symbol to an expression of the loop variable (e.g.
+    ``{"cnt": "it + 1"}``): the loop first assigns it on an interstate edge, so a
+    trip-varying size never spells the scope-bound loop variable inside a memlet.
+    """
     sdfg = dace.SDFG(name)
+    sdfg.add_symbol("N", dace.int64)
+    if pre_assign:
+        for sym in pre_assign:
+            if sym not in sdfg.symbols and sym not in sdfg.arrays:
+                sdfg.add_symbol(sym, dace.int64)
     sdfg.add_array("src", [N], dace.float64)
     sdfg.add_array("dst", [N], dace.float64)
     container = sdfg if loop_end is None else loop(sdfg, "outer", loop_end)
-    state = container.add_state("body", is_start_block=True)
+    if pre_assign and loop_end is not None:
+        head = container.add_state("size_head", is_start_block=True)
+        state = container.add_state("body")
+        container.add_edge(head, state, dace.InterstateEdge(assignments=dict(pre_assign)))
+    else:
+        state = container.add_state("body", is_start_block=True)
     if kind == "copy":
         node = CopyLibraryNode(name="cpy")
         state.add_edge(
@@ -887,11 +945,11 @@ def test_passes_are_idempotent():
 def test_strided_re_entered_copy_is_a_sequential_element_map():
     """A non-contiguous copy has no single-``memcpy`` form: it expands to an element map, sequential because a
     long loop re-enters it."""
-    sdfg, node = transfer_sdfg("strided_copy_in_loop", "N", "copy", subset="0:it + 1:2")
+    sdfg, node = transfer_sdfg("strided_copy_in_loop", "N", "copy", subset="0:cnt:2", pre_assign={"cnt": "it + 1"})
     assert selected("copy", node, sdfg) == ("MappedTasklet", True)
     state = next(st for st in sdfg.states() if node in st.nodes())
     node.implementation = "MappedTasklet"
-    expanded = node.expand(state.sdfg, state)
+    expanded = node.expand(state)
     maps = [n for n, _ in state.sdfg.all_nodes_recursive() if isinstance(n, nodes.MapEntry)]
     assert expanded and maps and all(m.map.schedule == dtypes.ScheduleType.Sequential for m in maps)
 
@@ -912,6 +970,11 @@ def test_converting_re_entered_copy_is_not_memcpy():
 def short_map_over_a_pinned_inner_map(name, inner_end):
     """``map b in 0:BELOW { map (Sequential) j in 0:inner_end { a[b, j] = 1 } }``."""
     sdfg = dace.SDFG(name)
+    for extent in (BELOW_BREAK_EVEN, inner_end):
+        for sym in dace.symbolic.free_symbols_and_functions(extent):
+            label = str(sym)
+            if label not in sdfg.symbols and label not in sdfg.arrays:
+                sdfg.add_symbol(label, dace.int64)
     sdfg.add_array("a", [BELOW_BREAK_EVEN, inner_end], dace.float64)
     state = sdfg.add_state()
     oe, ox = state.add_map("outer", {"b": f"0:{BELOW_BREAK_EVEN}"})
@@ -1031,7 +1094,7 @@ if __name__ == "__main__":
     test_provably_short_loop_is_not_re_entry()
     test_nested_parallel_map_is_always_sequentialized()
     test_nested_parallel_canonical_form_is_valid()
-    test_threshold_zero_disables_the_cost_model()
+    test_runtime_guard_threshold_zero_disables_the_guard()
     test_library_node_in_long_loop_stays_parallel()
     test_library_node_over_a_data_segment_in_a_loop_goes_sequential()
     test_library_node_over_a_data_segment_of_wide_rows_stays_parallel()
@@ -1043,12 +1106,12 @@ if __name__ == "__main__":
     test_library_node_in_short_loop_stays_parallel()
     for kind, implementation in [("copy", "MemcpyCPU"), ("memset", "CPU")]:
         test_re_entered_transfer_collapses_to_libc(kind, implementation)
-    for kind in ["copy", "memset"]:
-        test_a_loop_that_keeps_the_transfer_size_does_not_sequentialize_it("copy")
-    test_a_loop_that_keeps_the_transfer_size_does_not_sequentialize_it("memset")
-    test_top_level_transfer_keeps_the_parallel_element_map(kind)
+    for kind, parallel in [("copy", "MappedTasklet"), ("memset", "pure")]:
+        test_a_loop_that_keeps_the_transfer_size_does_not_sequentialize_it(kind, parallel)
+    for kind, parallel in [("copy", "MappedTasklet"), ("memset", "pure")]:
+        test_top_level_transfer_keeps_the_parallel_element_map(kind, parallel)
     test_passes_are_idempotent()
-    test_strided_re_entered_copy_is_sequential_but_not_memcpy()
+    test_strided_re_entered_copy_is_a_sequential_element_map()
     test_converting_re_entered_copy_is_not_memcpy()
     test_a_short_map_over_a_pinned_inner_map_counts_the_whole_nest()
     test_a_runtime_guard_does_not_read_the_maps_own_iterator()

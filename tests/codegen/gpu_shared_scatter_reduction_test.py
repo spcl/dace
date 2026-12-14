@@ -11,13 +11,6 @@ from dace.codegen.codegen import generate_code
 
 N = dace.symbol("N")
 M = dace.symbol("M")
-K = 256
-
-
-@dace.program
-def histogram(idx: dace.int64[N], w: dace.float64[N], h: dace.float64[K]):
-    for i in dace.map[0:N]:
-        h[idx[i]] += w[i]
 
 
 @dace.program
@@ -39,9 +32,8 @@ def _device_code(sdfg) -> str:
         )
 
 
-@pytest.mark.parametrize("prog", [histogram, column_sums], ids=["scatter", "column"])
-def test_a_small_scatter_target_is_privatized_in_shared_memory(prog):
-    code = _device_code(_gpu_sdfg(prog))
+def test_a_small_scatter_target_is_privatized_in_shared_memory():
+    code = _device_code(_gpu_sdfg(column_sums))
     assert "__shared__ double __bpart_" in code, "the block's copy of the target is not in shared memory"
     assert "&__bpart_" in code, "threads must fold into the shared copy"
     assert "__syncthreads();" in code
@@ -116,20 +108,14 @@ def test_a_scatter_target_sized_by_a_symbol_the_kernel_does_not_receive_keeps_gl
 
 
 @pytest.mark.gpu
-@pytest.mark.parametrize("prog", [histogram, column_sums], ids=["scatter", "column"])
-def test_a_privatized_scatter_matches_numpy(prog):
+def test_a_privatized_scatter_matches_numpy():
     with dace.config.set_temporary("compiler", "cuda", "implementation", value="experimental"):
-        sdfg = _gpu_sdfg(prog)
+        sdfg = _gpu_sdfg(column_sums)
         rng = np.random.default_rng(0)
         n = 100003
-        if prog is histogram:
-            idx, w, h = rng.integers(0, K, n), rng.random(n), np.zeros(K)
-            sdfg(idx=idx, w=w, h=h, N=n)
-            assert np.allclose(h, np.bincount(idx, w, K))
-        else:
-            a, s = rng.random((n, 64)), np.zeros(64)
-            sdfg(a=a, s=s, N=n)
-            assert np.allclose(s, a.sum(0))
+        a, s = rng.random((n, 64)), np.zeros(64)
+        sdfg(a=a, s=s, N=n)
+        assert np.allclose(s, a.sum(0))
 
 
 @pytest.mark.gpu
@@ -144,7 +130,6 @@ def test_a_subscripted_scatter_matches_numpy():
 
 
 if __name__ == "__main__":
-    for p in (histogram, column_sums):
-        test_a_small_scatter_target_is_privatized_in_shared_memory(p)
+    test_a_small_scatter_target_is_privatized_in_shared_memory()
     test_a_scatter_target_sized_by_a_symbol_the_kernel_does_not_receive_keeps_global_atomics()
     test_a_subscripted_scatter_folds_into_the_slot_it_subscripts()

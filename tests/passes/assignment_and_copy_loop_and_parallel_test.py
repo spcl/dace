@@ -138,7 +138,7 @@ def zero_row_loop(z: dace.float64[3, N]):
 
 
 @temporarily_disable_autoopt_and_serialization
-def testzero_row_loop_lifts_to_one_memset_over_all_rows():
+def test_zero_row_loop_lifts_to_one_memset_over_all_rows():
     """The row map lifts to a row fill first; the loop around it then widens it to ``z[0:3, 0:N]``."""
     sdfg = zero_row_loop.to_sdfg(simplify=True)
 

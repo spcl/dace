@@ -779,17 +779,6 @@ def test_multidim_tuple_multidim_index():
         indexing_test.to_sdfg()
 
 
-@pytest.mark.skip("Combined basic and advanced indexing with writes is not supported")
-def test_multidim_tuple_multidim_index_write():
-    with pytest.raises(IndexError, match="could not be broadcast together"):
-
-        @dace.program
-        def indexing_test(A: dace.float64[N, M, N]):
-            A[:, (1, 2, 3, 4, 5, 7), (0, 1)] = 2
-
-        indexing_test.to_sdfg()
-
-
 def test_advanced_index_broadcasting():
 
     @dace.program
@@ -824,26 +813,6 @@ def test_combining_basic_and_advanced_indexing():
     sdfg = indexing_test.to_sdfg()
     assert tuple(sdfg.arrays["__return"].shape) == (3, 3, 3, 5, N, N, 2)
 
-    res = indexing_test(A, indices, indices2)
-
-    assert np.allclose(res, ref)
-
-
-@pytest.mark.skip("Combined basic and advanced indexing with writes is not supported")
-def test_combining_basic_and_advanced_indexing_write():
-
-    @dace.program
-    def indexing_test(A: dace.float64[N, N, N, N, N, N, N], indices: dace.int32[3, 3], indices2: dace.int32[3, 3, 3]):
-        A[:5, indices, indices2, ..., 1:3, 4] = 2
-
-    n = 6
-    A = np.random.rand(n, n, n, n, n, n, n)
-    indices = np.random.randint(0, n, size=(3, 3)).astype(np.int32)
-    indices2 = np.random.randint(0, n, size=(3, 3, 3)).astype(np.int32)
-    ref = np.copy(A)
-    A[:5, indices, indices2, ..., 1:3, 4] = 2
-
-    # Advanced indexing dimensions should be prepended to the shape
     res = indexing_test(A, indices, indices2)
 
     assert np.allclose(res, ref)
@@ -1050,10 +1019,8 @@ if __name__ == "__main__":
     test_multidim_tuple_index(True)
     test_multidim_tuple_index_longer()
     test_multidim_tuple_multidim_index()
-    test_multidim_tuple_multidim_index_write()
     test_advanced_index_broadcasting()
     test_combining_basic_and_advanced_indexing()
-    # test_combining_basic_and_advanced_indexing_write()
     test_combining_basic_and_advanced_indexing_with_newaxes()
     test_combining_basic_and_advanced_indexing_with_newaxes_2()
     test_index_array_with_integer_index_write_is_refused()

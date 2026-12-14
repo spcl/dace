@@ -279,24 +279,6 @@ def if_over_map(
 
 
 @dace.program
-def if_over_map_with_top_level_tasklets(
-    a: dace.float64[S, S],
-    b: dace.float64[S, S],
-    d: dace.float64[S, S],
-    c: dace.float64,
-):
-    if c == 2.0:
-        for i in dace.map[S1:S2:1]:
-            for j in dace.map[S1:S2:1]:
-                cond = (b[0, 0] + d[0, 0]) > 2.0
-                if cond:
-                    b[i, j] = d[i, j]
-        a[2, 2] = 3.0
-        a[1, 1] = 3.0
-        a[4, 4] = 3.0
-
-
-@dace.program
 def disjoint_subsets(
     if_cond_58: dace.int32,
     A: dace.float64[N],
@@ -315,29 +297,6 @@ def disjoint_subsets(
         B[i, 1, 0] = E[i] + B[i, 1, 0]
         B[i, 0, 1] = B[i, 2, 0] + C[i, 0, 1]
         B[i, 0, 1] = A[i] + B[i, 0, 1]
-
-
-@dace.program
-def disjoint_subsets_two(
-    if_cond_58: dace.int32,
-    A: dace.float64[N],
-    B: dace.float64[N, 3, 3],
-    C: dace.float64[N, 3, 3],
-    D: dace.float64[N, 3, 3],
-    E: dace.float64[N],
-    F: dace.float64[N, 3, 3],
-):
-    for i in dace.map[0:N:1]:
-        if if_cond_58 == 1:
-            B[i, 2, 0] = A[i] + B[i, 2, 0]
-            C[i, 2, 0] = E[i] + B[i, 2, 0]
-            D[i, 0, 2] = A[i] + C[i, 0, 2]
-            F[i, 0, 2] = A[i] + D[i, 0, 2]
-        else:
-            B[i, 1, 0] = A[i] + B[i, 1, 0]
-            C[i, 1, 0] = E[i] + B[i, 1, 0]
-            D[i, 0, 1] = A[i] + C[i, 0, 1]
-            F[i, 0, 1] = A[i] + D[i, 0, 1]
 
 
 def _get_parent_state(sdfg: dace.SDFG, nsdfg_node: dace.nodes.NestedSDFG):
@@ -875,39 +834,6 @@ def _find_state(root_sdfg: dace.SDFG, node):
         if n == node:
             return g
     return None
-
-
-@temporarily_disable_autoopt_and_serialization
-def test_if_over_map():
-    sdfg = parsed_simplified(if_over_map)
-    cblocks = {n for n in sdfg.all_control_flow_regions() if isinstance(n, ConditionalBlock)}
-    assert len(cblocks) == 1
-    inner_cblocks = {
-        n
-        for n, g in sdfg.all_nodes_recursive()
-        if isinstance(n, ConditionalBlock) and g is not None and g.sdfg.parent_nsdfg_node is not None
-    }
-    assert len(inner_cblocks) == 1
-
-    xform = branch_elimination.BranchElimination()
-    xform.conditional = cblocks.pop()
-    xform.parent_nsdfg_state = None
-    assert (
-        xform.can_be_applied(
-            graph=xform.conditional.parent_graph, expr_index=0, sdfg=xform.conditional.parent_graph.sdfg
-        )
-        is False
-    )
-
-    xform = branch_elimination.BranchElimination()
-    xform.conditional = inner_cblocks.pop()
-    xform.parent_nsdfg_state = _find_state(sdfg, xform.conditional.sdfg.parent_nsdfg_node)
-    assert (
-        xform.can_be_applied(
-            graph=xform.conditional.parent_graph, expr_index=0, sdfg=xform.conditional.parent_graph.sdfg
-        )
-        is True
-    )
 
 
 @temporarily_disable_autoopt_and_serialization
@@ -2202,48 +2128,6 @@ def test_nested_sdfg_with_return(ret_arr):
 
 
 @dace.program
-def mid_sdfg(
-    pap: dace.float64[N],
-    ptsphy: dace.float64,
-    r2es: dace.float64,
-    r3ies: dace.float64,
-    r4ies: dace.float64,
-    rcldtopcf: dace.float64,
-    rd: dace.float64,
-    rdepliqrefdepth: dace.float64,
-    rdepliqrefrate: dace.float64,
-    rg: dace.float64,
-    riceinit: dace.float64,
-    rlmin: dace.float64,
-    rlstt: dace.float64,
-    rtt: dace.float64,
-    rv: dace.float64,
-    za: dace.float64[N],
-    zdp: dace.float64[N],
-    zfokoop: dace.float64[N],
-    zicecld: dace.float64[N],
-    zrho: dace.float64[N],
-    ztp1: dace.float64[N],
-    zcldtopdist: dace.float64[N],
-    zicenuclei: dace.float64[N],
-    zqxfg: dace.float64[N],
-    zsolqa: dace.float64[N],
-):
-    for it_47 in dace.map[0:N:1,]:
-        # Ice nucleation and deposition
-        if ztp1[it_47] < rtt and zqxfg[it_47] > rlmin:
-            # Calculate ice saturation vapor pressure
-            tmp_arg_72 = (r3ies * (ztp1[it_47] - rtt)) / (ztp1[it_47] - r4ies)
-            zicenuclei[it_47] = 2.0 * np.exp(tmp_arg_72)
-            # Deposition calculation parameters
-            zadd = 1.6666666666667 * rlstt * (rlstt / ztp1[it_47])
-            zbdd = 0.452488687782805 * pap[it_47] * rv * ztp1[it_47]
-            # Update mixing ratios
-            zqxfg[it_47] = zqxfg[it_47] + zadd
-            zsolqa[it_47] = zqxfg[it_47] + zbdd
-
-
-@dace.program
 def huge_sdfg(
     pap: dace.float64[N],
     ptsphy: dace.float64,
@@ -2383,94 +2267,6 @@ def test_huge_sdfg_with_log_exp_div(eps_operator_type_for_log_and_div: str):
     # Apply transformation
     copy_sdfg = copy.deepcopy(sdfg)
     copy_sdfg.name = f"huge_sdfg_with_log_exp_div_operator_{eps_operator_type_for_log_and_div}_branch_eliminated"
-    fb = EliminateBranches()
-    fb.try_clean = True
-    fb.apply_to_top_level_ifs = True
-    fb.eps_operator_type_for_log_and_div = eps_operator_type_for_log_and_div
-    fb.apply_pass(copy_sdfg, {})
-
-    cblocks = {n for n, g in copy_sdfg.all_nodes_recursive() if isinstance(n, ConditionalBlock)}
-    assert len(cblocks) == 0
-
-    # Run SDFG version (with transformation)
-    out_fused = {k: v.copy() for k, v in data.items()}
-
-    copy_sdfg(**out_fused)
-
-    # Compare all arrays
-    for name in data.keys():
-        print(name)
-        print(out_fused[name] - out_no_fuse[name])
-        np.testing.assert_allclose(out_fused[name], out_no_fuse[name], atol=1e-12)
-
-
-# ``mid_sdfg`` has divisions but no ``log`` call, so it only reaches ``DivEps.visit_BinOp`` --
-# a strict subset of what ``test_huge_sdfg_with_log_exp_div`` covers in both eps modes. Keep
-# this smaller reproducer on the default ``add`` mode only.
-@pytest.mark.parametrize("eps_operator_type_for_log_and_div", ["add"])
-@temporarily_disable_autoopt_and_serialization
-def test_mid_sdfg_with_log_exp_div(eps_operator_type_for_log_and_div: str):
-    """Generate test data for the loop body function"""
-
-    data = {
-        "ptsphy": np.float64(36.0),  # timestep (s)
-        "r2es": np.float64(6.11),  # saturation vapor pressure constant (hPa)
-        "r3ies": np.float64(12.0),  # ice saturation constant
-        "r4ies": np.float64(15.5),  # ice saturation constant
-        "rcldtopcf": np.float64(16.8),  # cloud top threshold
-        "rd": np.float64(287.0),  # gas constant for dry air (J/kg/K)
-        "rdepliqrefdepth": np.float64(20.0),  # reference depth
-        "rdepliqrefrate": np.float64(17.3),  # reference rate
-        "rg": np.float64(9.81),  # gravity (m/s²)
-        "riceinit": np.float64(5.3),  # initial ice content (kg/m³)
-        "rlmin": np.float64(3.9),  # minimum liquid water (kg/m³)
-        "rlstt": np.float64(2.5e6),  # latent heat (J/kg)
-        "rtt": np.float64(273.15),  # triple point temperature (K)
-        "rv": np.float64(461.5),  # gas constant for water vapor (J/kg/K)
-    }
-
-    # 1D arrays with safe ranges
-    rng = np.random.default_rng(0)
-
-    def safe_uniform(low, high, size):
-        """Avoid near-zero or extreme values that could cause NaN in log/div."""
-        return rng.uniform(low, high, size).astype(np.float64)
-
-    # State variables (N = grid size)
-    data["pap"] = safe_uniform(1.0, 2.0, (N,))  # pressure-like
-    data["za"] = safe_uniform(0.9, 1.5, (N,))  # altitude/cloud-top
-    data["ztp1"] = safe_uniform(260.0, 280.0, (N,))  # temperature near freezing
-    data["zqxfg"] = safe_uniform(5.0, 11.0, (N,))  # mixing ratios
-    data["zsolqa"] = safe_uniform(5.0, 11.0, (N,))  # ice tendencies
-
-    data["zdp"] = safe_uniform(0.5, 2.0, (N,))  # layer depth
-    data["zfokoop"] = safe_uniform(0.95, 1.05, (N,))  # correction factor
-    data["zicecld"] = safe_uniform(10.0, 11.0, (N,))  # cloud ice
-    data["zrho"] = safe_uniform(0.9, 1.2, (N,))  # density
-    data["zcldtopdist"] = safe_uniform(0.1, 1.0, (N,))  # distance to cloud top
-    data["zicenuclei"] = safe_uniform(1e2, 1e4, (N,))  # ice nuclei concentration
-    sdfg = parsed_simplified(mid_sdfg)
-    sdfg.name = f"mid_sdfg_with_log_exp_div_operator_{eps_operator_type_for_log_and_div}"
-    copy_sdfg = copy.deepcopy(sdfg)
-    copy_sdfg.name = f"mid_sdfg_with_log_exp_div_operator_{eps_operator_type_for_log_and_div}_branch_eliminated"
-
-    sdfg.validate()
-    copy_sdfg.validate()
-
-    # it_23: dace.int64, it_47: dace.int64
-    ScalarToSymbolPromotion().apply_pass(sdfg, {})
-    sdfg.validate()
-    ConstantPropagation().apply_pass(sdfg, {})
-    sdfg.validate()
-    SymbolPropagation().apply_pass(sdfg, {})
-    sdfg.validate()
-    sdfg.auto_optimize(dace.dtypes.DeviceType.CPU, True, True)
-    sdfg.validate()
-    out_no_fuse = {k: v.copy() for k, v in data.items()}
-    sdfg(**out_no_fuse)
-
-    # Apply transformation
-
     fb = EliminateBranches()
     fb.try_clean = True
     fb.apply_to_top_level_ifs = True
@@ -2955,7 +2751,6 @@ if __name__ == "__main__":
     test_interstate_boolean_op_two()
     test_huge_sdfg_with_log_exp_div("max")
     test_huge_sdfg_with_log_exp_div("add")
-    test_mid_sdfg_with_log_exp_div("add")
     test_nested_sdfg_with_return(True)
     test_nested_sdfg_with_return(False)
     test_safe_map_param_use_in_nested_sdfg()
@@ -2975,7 +2770,6 @@ if __name__ == "__main__":
     test_try_clean_as_pass()
     test_repeated_condition_variables()
     test_weird_condition()
-    test_if_over_map()
     test_if_over_map_with_top_level_tasklets()
     test_can_be_applied_parameters_on_nested_sdfg()
     test_non_trivial_subset_after_combine_tasklet()

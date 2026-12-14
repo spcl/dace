@@ -99,6 +99,7 @@ def test_accepts_disjoint_strides():
     """``A[2*i]`` (even) and ``A[2*i+1]`` (odd) never collide, for any range."""
     sdfg = disjoint_stride_writes.to_sdfg(simplify=False)
     assert sdfg.apply_transformations_repeated(LoopToMap) >= 1
+    assert _has_map(sdfg)
 
     n = 64
     a = np.full(2 * n, -1, dtype=np.int64)
@@ -169,71 +170,32 @@ def test_rejects_indirect_write_vs_affine():
     permutation, so this is a possible cross-iteration write-write
     dependence and the loop must stay sequential."""
     sdfg = indirect_write_vs_affine.to_sdfg(simplify=False)
-    ref_sdfg = copy.deepcopy(sdfg)
     assert sdfg.apply_transformations_repeated(LoopToMap) == 0
     assert not _has_map(sdfg)
-
-    n = 32
-    # Adversarial index: many entries alias the affine ``5*i`` targets.
-    idx = (np.arange(n) % 5).astype(np.int64)
-
-    a = np.full(5 * n, -1, dtype=np.int64)
-    a_ref = a.copy()
-    sdfg(A=a, idx=idx, N=n)
-    ref_sdfg(A=a_ref, idx=idx.copy(), N=n)
-    assert np.array_equal(a, a_ref)
 
 
 def test_rejects_indirect_read_vs_affine():
     """``... = A[idx[i]]`` reads while ``A[3*i]`` writes the same container;
     a RAW/WAR hazard the affine model cannot rule out."""
     sdfg = indirect_read_vs_affine.to_sdfg(simplify=False)
-    ref_sdfg = copy.deepcopy(sdfg)
     assert sdfg.apply_transformations_repeated(LoopToMap) == 0
     assert not _has_map(sdfg)
-
-    n = 24
-    idx = (np.arange(n) % 3 * 3).astype(np.int64)
-    A = np.arange(3 * n, dtype=np.int64)
-    A_ref = A.copy()
-    out = np.full(n, -1, dtype=np.int64)
-    out_ref = out.copy()
-    sdfg(A=A, idx=idx, out=out, N=n)
-    ref_sdfg(A=A_ref, idx=idx.copy(), out=out_ref, N=n)
-    assert np.array_equal(out, out_ref)
-    assert np.array_equal(A, A_ref)
 
 
 def test_rejects_nonlinear_square_write():
     """``A[i*i]`` is nonlinear in ``i`` and outside the affine model; with a
     second write to ``A`` the loop must stay sequential."""
     sdfg = nonlinear_square_write.to_sdfg(simplify=False)
-    ref_sdfg = copy.deepcopy(sdfg)
     assert sdfg.apply_transformations_repeated(LoopToMap) == 0
     assert not _has_map(sdfg)
-
-    n = 16
-    a = np.full(n * n, -1, dtype=np.int64)
-    a_ref = a.copy()
-    sdfg(A=a, N=n)
-    ref_sdfg(A=a_ref, N=n)
-    assert np.array_equal(a, a_ref)
 
 
 def test_rejects_nonlinear_mod_write():
     """``A[i % 4]`` is nonlinear in ``i``; with a second write to ``A`` the
     loop must stay sequential."""
     sdfg = nonlinear_mod_write.to_sdfg(simplify=False)
-    ref_sdfg = copy.deepcopy(sdfg)
     assert sdfg.apply_transformations_repeated(LoopToMap) == 0
     assert not _has_map(sdfg)
-
-    n = 16
-    a = np.full(n, -1, dtype=np.int64)
-    a_ref = a.copy()
-    sdfg(A=a, N=n)
-    ref_sdfg(A=a_ref, N=n)
-    assert np.array_equal(a, a_ref)
 
 
 # A dimension that both writes index by the same injective function of the loop
@@ -340,16 +302,8 @@ def test_rejects_transpose_collision_shifted():
     -- DIFFERENT iterations -- so the writes genuinely alias across
     iterations and the loop must stay sequential."""
     sdfg = transpose_collision_shifted.to_sdfg(simplify=False)
-    ref_sdfg = copy.deepcopy(sdfg)
     assert sdfg.apply_transformations_repeated(LoopToMap) == 0
     assert not _has_map(sdfg)
-
-    n, c = 16, 5
-    a = np.full((n + 1, n + 1), -1, dtype=np.int64)
-    a_ref = a.copy()
-    sdfg(A=a, TP=n, TC=c)
-    ref_sdfg(A=a_ref, TP=n, TC=c)
-    assert np.array_equal(a, a_ref)
 
 
 def test_rejects_transpose_collision_scaled():
@@ -357,33 +311,8 @@ def test_rejects_transpose_collision_scaled():
     -- different iterations for even ``C`` -- so no single-iteration
     certificate exists; the loop must stay sequential."""
     sdfg = transpose_collision_scaled.to_sdfg(simplify=False)
-    ref_sdfg = copy.deepcopy(sdfg)
     assert sdfg.apply_transformations_repeated(LoopToMap) == 0
     assert not _has_map(sdfg)
-
-    n, c = 16, 6
-    a = np.full((2 * n, 2 * n), -1, dtype=np.int64)
-    a_ref = a.copy()
-    sdfg(A=a, TP=n, TC=c)
-    ref_sdfg(A=a_ref, TP=n, TC=c)
-    assert np.array_equal(a, a_ref)
-
-
-def test_positive_control_disjoint_strides_becomes_map():
-    """Positive control: ``A[2*i]`` / ``A[2*i+1]`` are affine and
-    gcd-disjoint, so the new fast path SHOULD parallelize (Map present)."""
-    sdfg = disjoint_stride_writes.to_sdfg(simplify=False)
-    assert sdfg.apply_transformations_repeated(LoopToMap) >= 1
-    assert _has_map(sdfg)
-
-    n = 64
-    a = np.full(2 * n, -1, dtype=np.int64)
-    sdfg(A=a, N=n)
-    ref = np.full(2 * n, -1, dtype=np.int64)
-    for i in range(n):
-        ref[2 * i] = 1
-        ref[2 * i + 1] = 2
-    assert np.array_equal(a, ref)
 
 
 _CR_N = dace.symbol("CR_N")

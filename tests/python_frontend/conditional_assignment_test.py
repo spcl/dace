@@ -2,7 +2,6 @@
 """Tests assignments in conditions."""
 
 import numpy as np
-import pytest
 
 import dace
 
@@ -28,46 +27,6 @@ def test_none_or_field_call():
     assert np.allclose(A, 7.0)
 
 
-@pytest.mark.skip("Needs Reference support")
-def test_none_or_field_assignment_globalarr():
-    globalarr = np.random.randn(10)
-
-    @dace.program
-    def func(A, B):
-        if B is None:
-            C = globalarr
-        else:
-            C = B
-        A[...] = C
-
-    B = np.random.randn(10)
-    A = np.ones((10,))
-    func(A, B)
-    assert np.allclose(A, B)
-    func(A, None)
-    assert np.allclose(A, globalarr)
-
-
-@pytest.mark.skip("Needs Reference support")
-def test_none_or_field_assignment_arr():
-
-    @dace.program
-    def func(A, B, arr):
-        if B is None:
-            C = arr
-        else:
-            C = B
-        A[...] = C
-
-    B = np.random.randn(10)
-    A = np.ones((10,))
-    arr = np.random.randn(10)
-    func(A, B, arr)
-    assert np.allclose(A, B)
-    func(A, None, arr)
-    assert np.allclose(A, arr)
-
-
 def test_none_arg():
 
     @dace.program
@@ -80,19 +39,6 @@ def test_none_arg():
     field = np.zeros((10,))
     some_func(field, None)
     assert np.allclose(field, 1.0)
-
-
-@pytest.mark.skip("Reference scalars unsupported in Python frontend (fails without simplification)")
-def test_maybe_none_scalar_arg():
-
-    @dace.program
-    def some_func(field, a_scalar):
-        if a_scalar is not None:
-            field[...] = a_scalar
-
-    field = np.zeros((10,))
-    some_func(field, 3.0)
-    assert np.allclose(field, 3.0)
 
 
 def test_default_arg():
@@ -218,10 +164,7 @@ def test_numpy_where_covers_the_data_case():
 
 if __name__ == "__main__":
     test_none_or_field_call()
-    # test_none_or_field_assignment_globalarr()
-    # test_none_or_field_assignment_arr()
     test_none_arg()
-    # test_maybe_none_scalar_arg()
     test_default_arg()
     test_kwarg_none()
     test_conditional_print()

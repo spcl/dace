@@ -919,8 +919,13 @@ def _create_einsum_internal(
         # OBJECTS, so a blanket ``setdefault(s, s)`` re-adds (and thus leaks) the
         # already-bound dimension symbols as parent free symbols -- which breaks
         # call-time symbol inference (the SDFG gains unsolvable free symbols).
-        sym_mapping = dict(strides)
-        for s in nsdfg.free_symbols:
+        # Only map what the built nest actually uses: one free-symbols query, then
+        # keep the stride keys it names. Unused keys (BATCH/sAB/... in unbatched
+        # shapes) would otherwise auto-declare dead symbols and warn as extra.
+        free = list(nsdfg.free_symbols)
+        needed = {str(s) for s in free}
+        sym_mapping = {k: v for k, v in strides.items() if k in needed}
+        for s in free:
             if str(s) not in sym_mapping:
                 sym_mapping[str(s)] = s
         # A runtime scalar alpha/beta (LiftContractions's ``_alpha``/``_beta`` connector,

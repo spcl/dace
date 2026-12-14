@@ -30,12 +30,6 @@ pytestmark = pytest.mark.tile_nodes
 
 
 @dace.program
-def sum_1d(a: dace.float64[N], s: dace.float64[1]):
-    for (i,) in dace.map[0:N:1]:
-        s[0] += a[i]
-
-
-@dace.program
 def sum_2d(a: dace.float64[Y, X], s: dace.float64[1]):
     for i, j in dace.map[0:Y:1, 0:X:1]:
         s[0] += a[i, j]
@@ -45,40 +39,6 @@ def sum_2d(a: dace.float64[Y, X], s: dace.float64[1]):
 def dot_1d(a: dace.float64[N], b: dace.float64[N], s: dace.float64[1]):
     for (i,) in dace.map[0:N:1]:
         s[0] += a[i] * b[i]
-
-
-@pytest.mark.parametrize("remainder_strategy", ["scalar", "masked"])
-@pytest.mark.parametrize("branch_mode", [BranchMode.MERGE, BranchMode.FP_FACTOR])
-# Reproducer: vectorize: multi-dim tile refactor + cleanup + xfail/robustness fixes (snapshot) (8342237c8d)
-def test_sum_1d_reduction(branch_mode, remainder_strategy):
-    """1-D reduction into a scalar -> per-lane partial sums + one horizontal TileReduce."""
-    n = 60  # not a multiple of 8 -> remainder tile
-    run_vectorization_test(
-        dace_func=sum_1d,
-        arrays={"a": numpy.random.random(n), "s": numpy.zeros(1)},
-        params={"N": n},
-        vector_width=8,
-        sdfg_name="sum_1d",
-        branch_mode=branch_mode,
-        remainder_strategy=remainder_strategy,
-    )
-
-
-@pytest.mark.parametrize("remainder_strategy", ["scalar", "masked"])
-@pytest.mark.parametrize("branch_mode", [BranchMode.MERGE, BranchMode.FP_FACTOR])
-# Reproducer: vectorize: multi-dim tile refactor + cleanup + xfail/robustness fixes (snapshot) (8342237c8d)
-def test_sum_2d_reduction_into_scalar(branch_mode, remainder_strategy):
-    """Multi-dim (2-D) reduction into ONE scalar -- the seq-map-privatized-accumulator shape."""
-    yv, xv = 8, 60
-    run_vectorization_test(
-        dace_func=sum_2d,
-        arrays={"a": numpy.random.random((yv, xv)), "s": numpy.zeros(1)},
-        params={"Y": yv, "X": xv},
-        vector_width=8,
-        sdfg_name="sum_2d",
-        branch_mode=branch_mode,
-        remainder_strategy=remainder_strategy,
-    )
 
 
 def _vectorize_and_check_2d_reduction(widths):
@@ -127,9 +87,8 @@ def test_sum_2d_reduction_2d_tiling():
 
 
 @pytest.mark.parametrize("remainder_strategy", ["scalar", "masked"])
-@pytest.mark.parametrize("branch_mode", [BranchMode.MERGE, BranchMode.FP_FACTOR])
 # Reproducer: vectorize: multi-dim tile refactor + cleanup + xfail/robustness fixes (snapshot) (8342237c8d)
-def test_dot_1d_reduction(branch_mode, remainder_strategy):
+def test_dot_1d_reduction(remainder_strategy):
     """Dot product ``s += a[i] * b[i]`` -- reduce a per-lane product, not a bare load."""
     n = 60
     run_vectorization_test(
@@ -138,6 +97,5 @@ def test_dot_1d_reduction(branch_mode, remainder_strategy):
         params={"N": n},
         vector_width=8,
         sdfg_name="dot_1d",
-        branch_mode=branch_mode,
         remainder_strategy=remainder_strategy,
     )

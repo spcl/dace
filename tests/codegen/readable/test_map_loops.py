@@ -31,6 +31,7 @@ def generate(sdfg, implementation):
 def map_sdfg(name, outputs=("B",), schedule=dace.dtypes.ScheduleType.Sequential, rng="0:N"):
     """One map per output, all with the parameter ``i``, so sibling counters share a name."""
     sdfg = dace.SDFG(name)
+    sdfg.add_symbol("N", dace.int64)
     sdfg.add_array("A", [N], dace.float64)
     state = sdfg.add_state()
     for k, out in enumerate(outputs):

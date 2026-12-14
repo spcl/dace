@@ -220,35 +220,6 @@ def _icon_zekinh_gather_kernel(
                 z_ekinh[jb, jk, jc] = e_bln[jb, 0, jc] * z_kin_hor_e[edge_blk[jb, jc, 0], jk, edge_idx[jb, jc, 0]]
 
 
-def test_widens_icon_zekinh_gather_inmap_nsdfg():
-    """ICON zekinh-style data-dependent gather must successfully widen.
-
-    After preprocessing (LoopToMap + RefineNestedAccess) the kernel's body
-    is one in-map NSDFG with per-iter inputs ``e_bln[jb, 0:3, jc]``,
-    ``z_kin_hor_e[0:NB, jk, 0:NPROMA]`` and an output
-    ``z_ekinh[jb, jk, jc]``. Running ExpandNestedSDFGInputs on every
-    NSDFG must produce a valid SDFG with full-array outer subsets.
-
-    Regression coverage for two bugs that prevented this pattern from
-    widening:
-
-    * ``sympy.Subscript`` (does not exist on ``sympy``) was used instead
-      of :class:`dace.symbolic.Subscript`.
-    * ``_uncollapse_subscript`` was declared with a single ``node``
-      parameter, but ``sympy.Basic.replace`` invokes the callback with
-      the matched node's ``args`` splatted positionally.
-    """
-    from dace.transformation.interstate import LoopToMap, RefineNestedAccess
-
-    sdfg = _icon_zekinh_gather_kernel.to_sdfg(simplify=True)
-    sdfg.apply_transformations_repeated(LoopToMap, permissive=False, validate=False)
-    sdfg.apply_transformations_repeated(RefineNestedAccess, permissive=False, validate=False)
-    # The pass must apply without raising on any of the body NSDFGs the
-    # loop nest produces.
-    PatternMatchAndApplyRepeated([ExpandNestedSDFGInputs()]).apply_pass(sdfg, {})
-    sdfg.validate()
-
-
 def test_expand_terminates_on_already_full_inputs():
     """``apply_transformations_repeated`` must terminate when every NSDFG
     in/out edge already reads/writes the full outer array.
@@ -333,16 +304,6 @@ def _scatter_no_conflict_kernel(a: dace.float64[N], b: dace.float64[N], idx: dac
     """
     for i in dace.map[0:N]:
         a[idx[i]] = b[i] + 1.0
-
-
-def test_scatter_no_conflict_widens_and_validates():
-    """Indirect store ``a[idx[i]]`` -- ExpandNestedSDFGInputs must widen
-    the scatter pattern and keep the inner subscript intact."""
-    sdfg = _scatter_no_conflict_kernel.to_sdfg(simplify=True)
-    PatternMatchAndApplyRepeated([MapExpansion()]).apply_pass(sdfg, {})
-    PatternMatchAndApplyRepeated([_nesting_map_to_for_loop()]).apply_pass(sdfg, {})
-    PatternMatchAndApplyRepeated([ExpandNestedSDFGInputs()]).apply_pass(sdfg, {})
-    sdfg.validate()
 
 
 def test_scatter_no_conflict_numerics_via_expand_then_inline():

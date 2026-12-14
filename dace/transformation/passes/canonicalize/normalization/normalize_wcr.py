@@ -571,10 +571,15 @@ class NormalizeWCR(ppl.Pass):
         state.add_edge(nsdfg, out_conn_name, out_edge.dst, out_edge.dst_conn, copy.deepcopy(out_edge.data))
         return True
 
-    def normalize_nested_reductions(self, sdfg: SDFG) -> int:
-        """Rewrite every map-body NestedSDFG reduction output (the write-only and read-write shapes)."""
+    def normalize_nested_reductions(self, sdfg: SDFG, sdfgs: list[SDFG] | None = None) -> int:
+        """Rewrite every map-body NestedSDFG reduction output (the write-only and read-write shapes).
+
+        :param sdfg: The SDFG to normalize.
+        :param sdfgs: Precomputed ``list(sdfg.all_sdfgs_recursive())``, shared across phases (see
+                      :meth:`apply_pass`); ``None`` enumerates it here.
+        """
         total = 0
-        for sd in sdfg.all_sdfgs_recursive():
+        for sd in sdfgs if sdfgs is not None else sdfg.all_sdfgs_recursive():
             for state in sd.states():
                 for nsdfg in [n for n in state.nodes() if isinstance(n, nodes.NestedSDFG)]:
                     total += self.normalize_nested_node(state, nsdfg)
@@ -874,10 +879,15 @@ class NormalizeWCR(ppl.Pass):
             seed.add_memlet_path(t, mx, w, src_conn="__out", memlet=Memlet(data=name, subset=idx))
         return True
 
-    def source_from_access_nodes(self, sdfg: SDFG) -> int:
-        """Source every WCR edge a NestedSDFG writes, or a Tasklet writes into a map exit, from a private AccessNode (:meth:`rewrite_wcr_sources`), then identity-seed each fresh accumulator they reduce into when every write into it is write-once (:meth:`seed_accumulator`)."""
+    def source_from_access_nodes(self, sdfg: SDFG, sdfgs: list[SDFG] | None = None) -> int:
+        """Source every WCR edge a NestedSDFG writes, or a Tasklet writes into a map exit, from a private AccessNode (:meth:`rewrite_wcr_sources`), then identity-seed each fresh accumulator they reduce into when every write into it is write-once (:meth:`seed_accumulator`).
+
+        :param sdfg: The SDFG to normalize.
+        :param sdfgs: Precomputed ``list(sdfg.all_sdfgs_recursive())``, shared across phases (see
+                      :meth:`apply_pass`); ``None`` enumerates it here.
+        """
         total = 0
-        for sd in list(sdfg.all_sdfgs_recursive()):
+        for sd in sdfgs if sdfgs is not None else list(sdfg.all_sdfgs_recursive()):
             requests: dict[str, list] = {}
             for state in list(sd.states()):
                 total += self.rewrite_wcr_sources(sd, state, requests)
@@ -897,8 +907,11 @@ class NormalizeWCR(ppl.Pass):
         :returns: ``None`` if nothing was rewritten; otherwise the counts under ``normalized_nested_reductions`` and
                   ``normalized_wcr_edges``.
         """
-        nested = self.normalize_nested_reductions(sdfg)
-        sourced = self.source_from_access_nodes(sdfg)
+        # One shared SDFG census for both phases: the nested rewrite creates states, nodes, edges
+        # and descriptors, but never a NestedSDFG/SDFG object, so the set cannot go stale between phases.
+        shared = list(sdfg.all_sdfgs_recursive())
+        nested = self.normalize_nested_reductions(sdfg, shared)
+        sourced = self.source_from_access_nodes(sdfg, shared)
         if nested == 0 and sourced == 0:
             return None
         if self.validate:

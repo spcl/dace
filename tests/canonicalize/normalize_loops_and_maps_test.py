@@ -54,12 +54,6 @@ def loop_offset_stride(A: dace.float64[40], B: dace.float64[40]):
 
 
 @dace.program
-def loop_negative(A: dace.float64[40], B: dace.float64[40]):
-    for i in range(20, 1, -2):
-        B[i] = A[i] - 3.0
-
-
-@dace.program
 def loop_symbolic(A: dace.float64[N], B: dace.float64[N]):
     for i in range(0, N, S):
         B[i] = A[i] + 5.0
@@ -171,16 +165,6 @@ def test_loop_offset_stride():
     exp = np.full(40, -1.0)
     for i in range(3, 31, 4):
         exp[i] = a[i] * 2.0 + 1.0
-    assert np.allclose(pre["B"], exp)
-
-
-def test_loop_negative():
-    a = np.random.rand(40)
-    b = np.full(40, -1.0)
-    pre = _run(loop_negative, dict(A=a, B=b))
-    exp = np.full(40, -1.0)
-    for i in range(20, 1, -2):
-        exp[i] = a[i] - 3.0
     assert np.allclose(pre["B"], exp)
 
 

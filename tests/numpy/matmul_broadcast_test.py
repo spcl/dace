@@ -77,21 +77,6 @@ def test_broadcast_rank_mismatch():
 
 
 # Reproducer: Frontend matmul, ufunc casting and where/arange fixes (8d749ff2cf)
-def test_equal_batches_still_work():
-    """The already-supported path must be unchanged by broadcast handling."""
-
-    rng = np.random.default_rng(42)
-
-    @dace.program
-    def kernel_equal_batches_still_work(a: dace.float64[3, 8, 5], b: dace.float64[3, 5, 4], res: dace.float64[3, 8, 4]):
-        res[:] = np.matmul(a, b)
-
-    a = rng.random((3, 8, 5))
-    b = rng.random((3, 5, 4))
-    run(kernel_equal_batches_still_work, a @ b, a=a, b=b)
-
-
-# Reproducer: Frontend matmul, ufunc casting and where/arange fixes (8d749ff2cf)
 def test_incompatible_batches_refused():
     """Dimensions that neither match nor are 1 have no broadcast, so they must be refused."""
     from dace.frontend.python.common import DaceSyntaxError
@@ -165,7 +150,6 @@ if __name__ == "__main__":
     test_broadcast_both_sides()
     test_broadcast_leading_one()
     test_broadcast_rank_mismatch()
-    test_equal_batches_still_work()
     test_incompatible_batches_refused()
     test_strided_lowering_refuses_a_stretched_batch()
     test_strided_lowering_accepts_distinct_batch_symbols()

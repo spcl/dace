@@ -27,6 +27,7 @@ def _build_wcr_scalar_sum(dtype=dace.float64) -> dace.SDFG:
     true Scalar descriptor -- the shape the OMP reduction clause requires.
     """
     sdfg = dace.SDFG("wcr_scalar_sum_" + dtype.to_string())
+    sdfg.add_symbol("N", dace.int64)
     sdfg.add_array("src", [N], dtype)
     sdfg.add_array("out", [1], dtype)
     sdfg.add_scalar("acc", dtype, transient=True)
@@ -69,44 +70,6 @@ def _compile_and_read_src(sdfg: dace.SDFG):
         return csdfg, f.read()
 
 
-def test_scalar_wcr_emits_omp_reduction_clause():
-    """The OMP pragma should include ``reduction(+:acc)`` for the scalar accumulator."""
-    sdfg = _build_wcr_scalar_sum()
-    csdfg, src = _compile_and_read_src(sdfg)
-
-    # The OMP pragma must include the reduction clause for the scalar accumulator.
-    pragma_lines = [l for l in src.splitlines() if "#pragma omp parallel for" in l]
-    assert any("reduction(+:" in l for l in pragma_lines), (
-        "expected reduction(+:...) clause in the OMP pragma -- got:\n" + "\n".join(pragma_lines)
-    )
-
-
-def test_scalar_wcr_does_not_emit_atomic_for_covered_target():
-    """The body must NOT call ``reduce_atomic`` for the WCR target covered by
-    the OMP ``reduction(...)`` clause -- the OMP runtime handles privatization +
-    final tree-reduce, an extra per-iter atomic is strictly wasted work."""
-    sdfg = _build_wcr_scalar_sum()
-    csdfg, src = _compile_and_read_src(sdfg)
-
-    # Some ``reduce_atomic`` call may legitimately exist elsewhere in the
-    # generated TU (other WCR writes), but specifically NOT on ``acc``.
-    bad = [l for l in src.splitlines() if "reduce_atomic" in l and "acc" in l]
-    assert not bad, "found per-iter atomic on the OMP-reduction-covered target:\n" + "\n".join(bad)
-
-
-def test_scalar_wcr_numerically_correct():
-    """End-to-end: the OMP-reduction code path computes the sum correctly."""
-    sdfg = _build_wcr_scalar_sum()
-    csdfg, _ = _compile_and_read_src(sdfg)
-
-    n = 1024
-    rng = np.random.default_rng(0)
-    src = rng.random(n)
-    out = np.array([0.0])
-    csdfg(src=src, out=out, N=n)
-    assert np.isclose(float(out[0]), float(src.sum()))
-
-
 def test_complex_scalar_wcr_declares_reduction_without_flag():
     """A complex scalar accumulator takes the ``declare reduction`` with ``openmp_array_reductions`` off: a plain
     ``reduction(+:acc)`` on ``dace::complex128`` does not compile (NestForge newdxx_g)."""
@@ -126,6 +89,7 @@ def test_multiple_omp_reducible_targets_emit_multiple_clauses():
     OpenMP (the single-target cap was dropped in c1f38eedc). The atomic path is skipped
     for the covered targets."""
     sdfg = dace.SDFG("wcr_two_scalars")
+    sdfg.add_symbol("N", dace.int64)
     sdfg.add_array("src", [N], dace.float64)
     sdfg.add_scalar("acc1", dace.float64, transient=True)
     sdfg.add_scalar("acc2", dace.float64, transient=True)
@@ -143,7 +107,7 @@ def test_multiple_omp_reducible_targets_emit_multiple_clauses():
     ms = sdfg.add_state("ms")
     sdfg.add_edge(init, ms, dace.InterstateEdge())
     me, mx = ms.add_map("m", dict(i="0:N"), schedule=dace.ScheduleType.CPU_Multicore)
-    t = ms.add_tasklet("two", {"v"}, {"r1", "r2"}, "r1 = v; r2 = 2.0 * v")
+    t = ms.add_tasklet("two", {"v"}, {"r1": None, "r2": None}, "r1 = v; r2 = 2.0 * v")
     ms.add_memlet_path(ms.add_read("src"), me, t, dst_conn="v", memlet=dace.Memlet("src[i]"))
     ms.add_memlet_path(
         t, mx, ms.add_write("acc1"), src_conn="r1", memlet=dace.Memlet("acc1[0]", wcr="lambda a, b: a + b")
@@ -177,6 +141,7 @@ def _build_op_sdfg(op_name: str, wcr: str, dtype: dace.typeclass, init: str) -> 
     :param init: Tasklet code for the seed write (e.g. ``'o = 0.0'``).
     """
     sdfg = dace.SDFG(f"wcr_scalar_{op_name}")
+    sdfg.add_symbol("N", dace.int64)
     sdfg.add_array("src", [N], dtype)
     sdfg.add_array("out", [1], dtype)
     sdfg.add_scalar("acc", dtype, transient=True)
@@ -295,14 +260,9 @@ PER_OP_CASES = [
 def test_per_operator_emits_correct_omp_reduction_clause(
     op_name, wcr, expected_op, dtype, init, gen_input, oracle, compare
 ):
-    """Each supported WCR op must produce the matching ``reduction(<op>:acc)``
-    clause AND compute the right numerical result. Pins three things at once:
-
-    1. ``detect_reduction_type`` correctly classifies the WCR lambda.
-    2. ``_REDUCTION_TO_OMP_OP`` maps that classification to the right OpenMP
-       operator token.
-    3. End-to-end runtime: the OMP per-thread privatize + final tree-reduce
-       computes the same result as the un-parallelised oracle.
+    """Each supported WCR op must emit ``reduction(<op>:acc)``, suppress per-iter
+    ``reduce_atomic`` on the covered target, pair with ``simd`` (except ``min``/``max``,
+    and never with an ``if(...)`` clause), and compute the right numerical result.
     """
     sdfg = _build_op_sdfg(op_name, wcr, dtype, init)
     csdfg, src = _compile_and_read_src(sdfg)
@@ -313,56 +273,24 @@ def test_per_operator_emits_correct_omp_reduction_clause(
         f"expected '{target_clause}' clause for op '{op_name}' (wcr={wcr!r}); got pragmas:\n" + "\n".join(pragma_lines)
     )
 
+    bad = [l for l in src.splitlines() if "reduce_atomic" in l and "acc" in l]
+    assert not bad, f"{op_name}: per-iter atomic on covered target:\n" + "\n".join(bad)
+
+    red_pragmas = [l for l in src.splitlines() if "reduction(" in l and "#pragma omp" in l and "declare" not in l]
+    assert red_pragmas, f"{op_name}: no reduction pragma emitted"
+    wants_simd = expected_op not in ("min", "max")
+    for line in red_pragmas:
+        assert (" simd " in line) == wants_simd, (
+            f"{op_name}: expected simd={wants_simd} on the combined construct; got: {line.strip()}"
+        )
+        assert not re.search(r"\bif\s*\(", line), f"{op_name}: if-clause on a combined construct: {line.strip()}"
+
     n = 1024
     src_arr = gen_input(n)
     out = np.zeros(1, dtype=src_arr.dtype)
     csdfg(src=src_arr, out=out, N=n)
     expected = oracle(src_arr)
     assert compare(out[0], expected), f"{op_name}: got {out[0]}, expected {expected}"
-
-
-@pytest.mark.parametrize(
-    "op_name,wcr,expected_op,dtype,init,gen_input,oracle,compare", PER_OP_CASES, ids=[c[0] for c in PER_OP_CASES]
-)
-def test_per_operator_suppresses_atomic_on_covered_target(
-    op_name, wcr, expected_op, dtype, init, gen_input, oracle, compare
-):
-    """For each supported op, the per-edge ``reduce_atomic`` must be skipped
-    on the OMP-reduction-covered target: the runtime's per-thread copy + final
-    tree-reduce makes an extra atomic on top strictly wasted work (and would
-    be wrong if the implementation privatised by value rather than pointer).
-    """
-    sdfg = _build_op_sdfg(op_name, wcr, dtype, init)
-    _, src = _compile_and_read_src(sdfg)
-    bad = [l for l in src.splitlines() if "reduce_atomic" in l and "acc" in l]
-    assert not bad, f"{op_name}: per-iter atomic on covered target:\n" + "\n".join(bad)
-
-
-@pytest.mark.parametrize(
-    "op_name,wcr,expected_op,dtype,init,gen_input,oracle,compare", PER_OP_CASES, ids=[c[0] for c in PER_OP_CASES]
-)
-def test_per_operator_reduction_clause_carries_simd(op_name, wcr, expected_op, dtype, init, gen_input, oracle, compare):
-    """The reduction clause is combined with ``simd``, except on ``min``/``max``.
-
-    Without ``simd`` the loop body is one serialized dependence chain -- measured 1.4x end to end
-    on a rerolled tsvc s352 dot at 8 threads, 2.4x on the bare kernel. The clause itself already
-    sanctions reassociation inside the combining op, so vector partial accumulators are legal for
-    every arithmetic/bitwise/logical operator. ``min``/``max`` are excluded for the same reason
-    ``dace/runtime/include/dace/reduction.h`` excludes them: no vectorizer folds the NaN-swallowing
-    select without reassociating comparisons, and clang warns about the transform it refused.
-    """
-    sdfg = _build_op_sdfg(op_name, wcr, dtype, init)
-    _, src = _compile_and_read_src(sdfg)
-    pragma_lines = [l for l in src.splitlines() if "reduction(" in l and "#pragma omp" in l and "declare" not in l]
-    assert pragma_lines, f"{op_name}: no reduction pragma emitted"
-    wants_simd = expected_op not in ("min", "max")
-    for line in pragma_lines:
-        assert (" simd " in line) == wants_simd, (
-            f"{op_name}: expected simd={wants_simd} on the combined construct; got: {line.strip()}"
-        )
-        # A bare ``if(...)`` on a combined ``parallel for simd`` binds to the simd part too on GCC
-        # and silently devectorizes; only the ``if(parallel: ...)`` form would be safe here.
-        assert not re.search(r"\bif\s*\(", line), f"{op_name}: if-clause on a combined construct: {line.strip()}"
 
 
 def test_unsupported_op_falls_back_to_atomic():
@@ -397,6 +325,7 @@ def test_length_one_array_target_falls_back_to_atomic():
     call contract, so a non-transient length-1 array is the case that still reaches the detector as
     a pointer -- i.e. the one this test is about."""
     sdfg = dace.SDFG("wcr_len1_array_target")
+    sdfg.add_symbol("N", dace.int64)
     sdfg.add_array("src", [N], dace.float64)
     sdfg.add_array("acc", [1], dace.float64)  # length-1 Array, NOT Scalar, NOT transient
     sdfg.add_array("out", [1], dace.float64)
@@ -468,6 +397,7 @@ def test_mixed_copy_and_reduce_map():
     well-formed (WCR) shape is correct."""
     N = dace.symbol("N")
     sdfg = dace.SDFG("mixed_copy_reduce")
+    sdfg.add_symbol("N", dace.int64)
     for arr in ("b", "c", "a"):
         sdfg.add_array(arr, [N], dace.float64)
     sdfg.add_scalar("d", dace.float64, transient=True)
@@ -517,6 +447,7 @@ def test_mixed_copy_and_product_reduce_detects_star_op():
     lambda (``a * b``), NOT hardcoded to ``+``. The element-wise copy coexists."""
     N = dace.symbol("N")
     sdfg = dace.SDFG("mixed_copy_prod")
+    sdfg.add_symbol("N", dace.int64)
     for arr in ("b", "c", "a"):
         sdfg.add_array(arr, [N], dace.float64)
     sdfg.add_scalar("p", dace.float64, transient=True)
@@ -704,7 +635,7 @@ def _build_wcr_array_sum_reads_target(dtype, flag: bool) -> dace.SDFG:
     st = sd.add_state()
     oe, ox = st.add_map("outer", dict(k="0:%d" % KK), schedule=dace.ScheduleType.CPU_Multicore)
     ie, ix = st.add_map("inner", dict(i="0:%d" % NR, j="0:%d" % NM))
-    t = st.add_tasklet("acc", {"xin", "ain"}, {"aout"}, "aout = xin + 0 * ain")
+    t = st.add_tasklet("acc", {"xin": None, "ain": None}, {"aout": None}, "aout = xin + 0 * ain")
     st.add_memlet_path(st.add_read("X"), oe, ie, t, dst_conn="xin", memlet=dace.Memlet(data="X", subset="k, i, j"))
     st.add_memlet_path(st.add_read("A"), oe, ie, t, dst_conn="ain", memlet=dace.Memlet(data="A", subset="i, j"))
     st.add_memlet_path(
@@ -868,6 +799,7 @@ def build_one_element_gather_sum() -> dace.SDFG:
     """tsvc ``s4115`` as Alloy outlines it: ``acc[0] += a[i] * b[ip[i]]`` over a parallel map into a NON-transient
     one-element array, the caller's pointer once the nest is a standalone function."""
     sd = dace.SDFG("wcr_one_element_gather")
+    sd.add_symbol("N", dace.int64)
     sd.add_array("a", [N], dace.float64)
     sd.add_array("b", [N], dace.float64)
     sd.add_array("ip", [N], dace.int32)
@@ -915,6 +847,7 @@ def test_two_maps_reducing_into_one_element_each_hold_their_own_local_scalar():
     """Sibling maps of one state reducing into the same one-element section (a vector body and its remainder) each
     declare their own local scalar in the one C scope they share."""
     sd = dace.SDFG("wcr_one_element_two_maps")
+    sd.add_symbol("N", dace.int64)
     sd.add_array("a", [N], dace.float64)
     sd.add_array("acc", [1], dace.float64)
     st = sd.add_state()
@@ -953,15 +886,10 @@ if __name__ == "__main__":
     test_mixed_copy_and_reduce_map()
     test_mixed_copy_and_product_reduce_detects_star_op()
     test_persistent_scalar_target_falls_back_to_atomic()
-    test_scalar_wcr_emits_omp_reduction_clause()
-    test_scalar_wcr_does_not_emit_atomic_for_covered_target()
-    test_scalar_wcr_numerically_correct()
     test_complex_scalar_wcr_declares_reduction_without_flag()
     test_multiple_omp_reducible_targets_emit_multiple_clauses()
     for case in PER_OP_CASES:
         test_per_operator_emits_correct_omp_reduction_clause(*case)
-        test_per_operator_suppresses_atomic_on_covered_target(*case)
-        test_per_operator_reduction_clause_carries_simd(*case)
     test_unsupported_op_falls_back_to_atomic()
     test_length_one_array_target_falls_back_to_atomic()
     test_array_wcr_emits_omp_array_section_clause()

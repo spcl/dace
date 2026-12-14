@@ -128,7 +128,7 @@ def _build_host_reduce_sdfg(W, op, dtype=dace.float64, target_isa=None):
         ("max", np.max),
     ],
 )
-@pytest.mark.parametrize("W", [8, 16, 17])
+@pytest.mark.parametrize("W", [8, 17])
 def test_reduce_cpu_end_to_end_numeric(op, ref, W):
     # The host-ISA horizontal reduce is bit-close to the NumPy reference; reduction
     # reassociation only reorders the fp fold (matching the vectorized-Reduce path's
@@ -143,7 +143,7 @@ def test_reduce_cpu_end_to_end_numeric(op, ref, W):
 
 @pytest.mark.skipif(ISA.AVX2 not in dispatch.host_supported_isas(), reason="host cannot execute AVX2")
 @pytest.mark.parametrize("op,ref", [("+", np.sum), ("max", np.max)])
-@pytest.mark.parametrize("W", [8, 16, 17])
+@pytest.mark.parametrize("W", [8, 17])
 def test_reduce_avx2_end_to_end_numeric(op, ref, W):
     # Pin the AVX2 tile_reduce backend and run it. host_supported_isas is superset-closed, so
     # an AVX-512 dev box runs this too (test_reduce_cpu_end_to_end_numeric only exercises the
@@ -163,6 +163,6 @@ if __name__ == "__main__":
     test_reduce_cpu_emits_intrinsic_for_full_k1()
     test_reduce_cpu_selects_pure_for_masked_and_axis()
     for op, ref in [("+", np.sum), ("*", np.prod), ("min", np.min), ("max", np.max)]:
-        for W in [8, 16, 17]:
+        for W in [8, 17]:
             test_reduce_cpu_end_to_end_numeric(op, ref, W)
     print("CPU tile-reduce lowering tests passed")

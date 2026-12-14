@@ -180,74 +180,6 @@ def test_a_nested_host_level_parent_read_numerics():
     np.testing.assert_allclose((h, out), ([1], [6]))
 
 
-# GPU -> GPU with no host iedge work: no sync state spliced between consecutive GPU states.
-
-
-@dace.program
-def two_gpu_kernels_chain(A: dace.float32[N], B: dace.float32[N], C: dace.float32[N]):
-    for i in dace.map[0:N]:
-        B[i] = A[i] * 2.0
-    for i in dace.map[0:N]:
-        C[i] = B[i] + 1.0
-
-
-@pytest.mark.gpu
-@pytest.mark.new_gpu_codegen_only
-def test_chain_of_gpu_kernels_one_sync_at_exit():
-    """Two GPU kernels in sequence with no host-side iedge work: stream 0 ordering is
-    enough; expect exactly one sync state (the program-end sync), not one per kernel."""
-    n_val = 64
-    rng = np.random.default_rng(1)
-    A = rng.standard_normal(n_val).astype(np.float32)
-    B = np.zeros(n_val, dtype=np.float32)
-    C = np.zeros(n_val, dtype=np.float32)
-
-    sdfg = gpu_stream_sdfg(two_gpu_kernels_chain)
-
-    # No more than one sync state per region-level sink.
-    sync_locations = all_sync_states(sdfg)
-    assert 1 <= len(sync_locations) <= 2, (
-        f"Expected at most one sync state per GPU sink in a linear-chain program, got {len(sync_locations)}"
-    )
-
-    # Numerical correctness (manual reference, no .f() since N is a symbol the Python
-    # frontend doesn't strip from the body).
-    sdfg(A=A.copy(), B=B, C=C, N=n_val)
-    B_ref = A * 2.0
-    C_ref = B_ref + 1.0
-    assert np.allclose(C, C_ref, rtol=1e-5, atol=1e-6)
-
-
-# End-to-end: split + auto strategy run through the full codegen pipeline; compile + run.
-
-
-@pytest.mark.gpu
-@pytest.mark.new_gpu_codegen_only
-def test_e2e_cpu_init_feeds_gpu_kernel_via_split():
-    """CPU computes a scalar (``s = x + 1``), GPU map uses it. After the codegen pipeline runs
-    its preprocess + scheduler chain, the resulting SDFG must compile and produce the right
-    numerical result. The split pass is responsible for moving the CPU init into its own state
-    so the scheduler doesn't fall back to per-component streams.
-    """
-
-    @dace.program
-    def init_then_kernel(A: dace.float32[N], B: dace.float32[N], x: dace.float32):
-        s = x + dace.float32(1.0)
-        for i in dace.map[0:N]:
-            B[i] = A[i] * s
-
-    n_val = 32
-    rng = np.random.default_rng(7)
-    A = rng.standard_normal(n_val).astype(np.float32)
-    x = np.float32(0.5)
-    expected = A * (x + np.float32(1.0))
-
-    sdfg = gpu_stream_sdfg(init_then_kernel)
-    B = np.zeros(n_val, dtype=np.float32)
-    sdfg(A=A.copy(), B=B, x=x, N=n_val)
-    assert np.allclose(B, expected, rtol=1e-5, atol=1e-6), f"B mismatch -- got {B[:4]}, expected {expected[:4]}"
-
-
 # Stencil chains: many GPU maps writing GPU transients that later maps read. Every node runs on stream 0, with one
 # stream sync at the sink of the SDFG, whatever the number of kernels and transients.
 
@@ -491,8 +423,6 @@ if __name__ == "__main__":
     test_gpu_resident_sink_exit_sync_dropped_when_opted_out()
     test_gpu_to_host_nonconsumer_edge_sync_gated_by_flag()
     test_synchronize_on_exit_as_strategy_argument()
-    test_chain_of_gpu_kernels_one_sync_at_exit()
-    test_e2e_cpu_init_feeds_gpu_kernel_via_split()
     test_multikernel_stencil_pipeline_one_sync_at_exit()
     test_host_visible_output_always_synced_even_when_opted_out()
     test_wired_stream_array_validates_without_an_uninitialized_transient_warning()

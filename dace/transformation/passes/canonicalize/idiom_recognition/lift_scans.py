@@ -600,6 +600,223 @@ def _read_survives_rewrite(
     return False
 
 
+def fission_blocked_scan_tasklets(loop: LoopRegion, owner: SDFG) -> bool:
+    """Fission multi-output scan-update tasklets blocking the scan match, so each output lifts as its own scan.
+
+    Two loop-carried prefix recurrences sharing one tasklet (independent scans over
+    distinct carriers, possibly sharing read-only inputs) are not one scan, and one
+    ``Scan`` node cannot hold two memory regions -- but each output lifts as its own
+    scan once isolated. This fissions exactly those tasklets, using the shared
+    :func:`~dace.transformation.passes.split_tasklets.plan_output_split` soundness
+    (backward slices, cross-output reads, same-array order) plus scan-side guards
+    (independent outputs, distinct carriers, full carrier coverage, classifiable
+    updates, admissible unit strides). The caller re-runs ``_match_all``
+    authoritatively. Only flat unmasked forward 1-D scans qualify; nested, masked,
+    strided, multi-write and coupled shapes keep the existing refusal, unchanged.
+    Returns whether anything was fissioned; ``False`` leaves the SDFG untouched.
+    """
+    from dace.transformation.passes.split_tasklets import (  # Avoid import loop (cf. loop_to_scan below)
+        SplitTasklets,
+        emit_output_split,
+    )
+
+    loop_var = loop.loop_variable
+    if not loop_var:
+        return False
+    if (
+        loop_analysis.get_init_assignment(loop) is None
+        or loop_analysis.get_loop_end(loop) is None
+        or loop_analysis.get_loop_stride(loop) != 1
+    ):
+        return False
+    # Whole-SDFG walk at most once, and only when a multi-output tasklet exists to split.
+    if not any(
+        isinstance(n, nodes.Tasklet) and len(n.out_connectors) > 1 for state in loop.states() for n in state.nodes()
+    ):
+        return False
+    symbol_lifted = SplitTasklets()._symbol_lifted_data(owner)
+    for state, inner_loop in descend_to_content_state_candidates(loop):
+        if inner_loop is not None or _enclosing_masked_conditional(state) is not None:
+            continue
+        plans = scan_fission_plans(state, loop, owner, loop_var, symbol_lifted)
+        if plans is None:
+            continue
+        for tasklet, tasklet_plans in plans:
+            emit_output_split(tasklet, state, tasklet_plans)
+        return True
+    return False
+
+
+def match_fissioned_output_carry(state, tasklet, plan, update, out_name, loop_var, scan_axis, write_others, k_w, facts):
+    """Carry edge and stride of one fissioned output, mirroring ``_find_scan_update_tasklet`` on the split tasklet.
+
+    The split tasklet keeps exactly ``plan``'s inputs (same connectors, deep-copied
+    subsets), so restricting the walk to those in-edges decides precisely what the
+    authoritative match will see after fission. Returns ``(carry_edge, stride)``.
+    """
+    in_edges = {}
+    for edge in state.in_edges(tasklet):
+        if edge.dst_conn in plan.input_reads and edge.data is not None and not edge.data.is_empty():
+            in_edges[edge.dst_conn] = edge
+    if sorted(in_edges) != sorted(plan.input_reads) or sorted(plan.input_reads) != list(update.operands):
+        return None
+    carry_edge = None
+    delta_edge = None
+    scan_stride = None
+    ambiguous = False
+    for edge in state.in_edges(tasklet):
+        if edge.dst_conn not in plan.input_reads or edge.data is None or edge.data.is_empty():
+            continue
+        src_name, src_subset = _resolve_input(state, edge)
+        if src_name == out_name and src_subset is not None:
+            r_axis, k_r_cand, r_others, r_coef = classify_subset(src_subset, loop_var)
+            if r_axis == scan_axis and _same_other_indices(r_others, write_others) and r_coef == 1:
+                try:
+                    diff = symbolic.simplify(k_w - k_r_cand)
+                except Exception:
+                    diff = None
+                stride_val = admissible_scan_stride(diff, facts)
+                if stride_val is not None:
+                    if carry_edge is not None:
+                        ambiguous = True
+                        break
+                    carry_edge = edge
+                    scan_stride = stride_val
+                    continue
+        if delta_edge is not None:
+            delta_edge = None
+            break
+        if src_name == out_name:
+            ambiguous = True
+            break
+        delta_edge = edge
+    if ambiguous or carry_edge is None or scan_stride is None:
+        return None
+    if scan_stride != 1 or (delta_edge is None and update.literal is None):
+        return None
+    return carry_edge, scan_stride
+
+
+def scan_fission_plans(state, loop, owner, loop_var, symbol_lifted):
+    """Validated fission plans for one flat unmasked content state, or None to keep the loop sequential.
+
+    Every carrier written in the state must come from exactly one output of a
+    splittable multi-output tasklet, each an independent scan update, with the
+    loop-level guards (carrier reads, distinct reads, surviving reads, interstate
+    bounds) holding on the current graph -- fission preserves reads, writes and
+    subsets, so the authoritative re-match decides identically. Anything else
+    (coupled or muxed outputs, non-scan updates, extra writers) refuses here, and
+    the caller falls through without touching the SDFG.
+    """
+    from dace.transformation.passes.split_tasklets import output_edges, plan_output_split
+
+    carriers = _find_carried_arrays(state, owner, loop_var)
+    if not carriers:
+        return None
+    multis = [
+        n
+        for n in state.nodes()
+        if isinstance(n, nodes.Tasklet) and len(n.out_connectors) > 1 and n.code.language == dtypes.Language.Python
+    ]
+    if not multis:
+        return None
+    facts = SymbolResolver().facts_at(state)
+    bound = {name for edge in loop.all_interstate_edges() for name in edge.data.assignments}
+    fission = []
+    covered = {}
+    severed = []
+    for tasklet in multis:
+        plans = plan_output_split(tasklet, state, symbol_lifted)
+        if plans is None:
+            out_edges_any = output_edges(tasklet, state)
+            if out_edges_any is None or any(
+                e.data is not None and e.data.data in carriers for e in state.out_edges(tasklet) if e.src_conn
+            ):
+                return None
+            continue
+        out_edges = output_edges(tasklet, state)
+        if out_edges is None:
+            return None
+        for plan in plans:
+            if plan.cross_reads:
+                return None
+            edge = out_edges.get(plan.out_conn)
+            if edge is None or edge.data is None or edge.data.subset is None:
+                return None
+            if not isinstance(edge.dst, nodes.AccessNode) or edge.dst.data not in carriers:
+                return None
+            out_name = edge.dst.data
+            if out_name in covered:
+                return None
+            scan_axis, k_w, write_others, write_coef = classify_subset(edge.data.subset, loop_var)
+            if scan_axis is None or k_w is None or write_others is None or write_coef != 1 or write_others:
+                return None
+            update = scan_update(
+                nodes.Tasklet(
+                    f"{tasklet.label}_scanprobe", dict.fromkeys(plan.input_reads), {plan.out_conn: None}, plan.code
+                )
+            )
+            if update is None:
+                return None
+            matched = match_fissioned_output_carry(
+                state, tasklet, plan, update, out_name, loop_var, scan_axis, write_others, k_w, facts
+            )
+            if matched is None:
+                return None
+            carry_edge, scan_stride = matched
+            k_r = symbolic.simplify(k_w - scan_stride)
+            if not carrier_reads_admissible(state, out_name, loop_var, scan_axis, write_others, k_w, k_r, 1):
+                return None
+            if bound & {str(s) for expr in (k_w, k_r) for s in as_basic(expr).free_symbols}:
+                return None
+            covered[out_name] = (tasklet, plan, edge, update, carry_edge)
+            severed.append(_carrier_read_edge(state, owner, carry_edge))
+        fission.append((tasklet, plans))
+    for name in carriers:
+        writes = [
+            e
+            for n in state.data_nodes()
+            if n.data == name
+            for e in state.in_edges(n)
+            if e.data is not None and e.data.subset is not None
+        ]
+        if len(writes) != 1 or writes[0].data.wcr is not None:
+            return None
+    if set(covered) != set(carriers):
+        return None
+    for st in loop.states():
+        for node in st.data_nodes():
+            if st.in_degree(node) == 0:
+                continue
+            desc = owner.arrays.get(node.data)
+            if desc is None or desc.transient:
+                continue
+            if node.data not in covered:
+                return None
+    carrier_reads = {name: set() for name in carriers}
+    for st in loop.states():
+        for n in st.data_nodes():
+            if n.data not in carriers:
+                continue
+            for e in st.out_edges(n):
+                if e.data is None or e.data.is_empty():
+                    continue
+                sub = e.data.subset if e.data.data == n.data else e.data.other_subset
+                carrier_reads[n.data].add(
+                    str(sub) if sub is not None else str(subsets.Range.from_array(n.sdfg.arrays[n.data]))
+                )
+    for subs in carrier_reads.values():
+        if len(subs) > 1:
+            return None
+    if _read_survives_rewrite(loop, owner, set(carriers), severed, []):
+        return None
+    for out_name, (tasklet, plan, edge, update, carry_edge) in covered.items():
+        read = _carrier_read_edge(state, owner, carry_edge)
+        if any(str(w.data.subset) == str(read.data.subset) for w in state.in_edges(read.src) if not w.data.is_empty()):
+            return None
+    return fission
+
+
 def _match_all(loop: LoopRegion, sdfg: SDFG, allow_multi_slot: bool = False) -> list[_Scan]:
     """Match every independent scan recurrence; refuse unless every loop-carried array matches (partial scans are unsafe)."""
     start = loop_analysis.get_init_assignment(loop)
@@ -3048,6 +3265,8 @@ class LiftScans(ppl.Pass):
                     # another if/else. Leave it as the original sequential loop.
                     continue
                 infos = _match_all(loop, owner, allow_multi_slot=True)
+                if not infos and fission_blocked_scan_tasklets(loop, owner):
+                    infos = _match_all(loop, owner, allow_multi_slot=True)
                 infos = [info for info in infos if _masked_scan_has_known_identity(info, owner)]
                 if self.target == "gpu" and residue_classes_too_narrow_for_gpu(infos):
                     # Matched, and deliberately not taken: leave the loop for LoopToMap / the

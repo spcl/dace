@@ -140,6 +140,7 @@ def mapped_state(container, label, target, expr, ranges, schedule=dtypes.Schedul
 def loop_over_map_sdfg(name):
     """``for it in 0:N { map i in 0:N: a[i] = 1.0 }`` -- the minimal hoistable shape."""
     sdfg = dace.SDFG(name)
+    sdfg.add_symbol("N", dace.int64)
     sdfg.add_array("a", [N], dace.float64)
     mapped_state(loop_region(sdfg, "outer", "N"), "body", "a", "1.0", ["0:N"])
     sdfg.validate()
@@ -290,6 +291,9 @@ def test_the_team_counts_the_iterations_of_a_sequential_map_inside_the_shared_on
     ones, so the team takes one thread per ``parallel_min_work_per_thread`` of the ``M * K`` iterations, not of M."""
     M, K = dace.symbol("M"), dace.symbol("K")
     sdfg = dace.SDFG("sized_team_inner_map")
+    sdfg.add_symbol("N", dace.int64)
+    sdfg.add_symbol("M", dace.int64)
+    sdfg.add_symbol("K", dace.int64)
     sdfg.add_array("a", [M, K], dace.float64)
     state = loop_region(sdfg, "outer", "N").add_state("body", is_start_block=True)
     entry, exit_ = state.add_map("shared", {"i": "0:M"}, schedule=dtypes.ScheduleType.CPU_Multicore)
@@ -314,6 +318,9 @@ def column_dot_sdfg(name, begin):
     """``for it in 0:N { map i in 0:M: out[i] = dot(b[begin:K]) }``: a tasklet reading a slice of ``K - begin`` elements."""
     M, K = dace.symbol("M"), dace.symbol("K")
     sdfg = dace.SDFG(name)
+    sdfg.add_symbol("N", dace.int64)
+    sdfg.add_symbol("M", dace.int64)
+    sdfg.add_symbol("K", dace.int64)
     sdfg.add_array("out", [M], dace.float64)
     sdfg.add_array("b", [K], dace.float64)
     state = loop_region(sdfg, "outer", "N").add_state("body", is_start_block=True)
@@ -362,6 +369,7 @@ def test_a_row_whose_length_moves_with_the_loop_leaves_the_team_at_its_default_s
     """``for it in 0:N { map i in it:N }``: no symbol ahead of the region bounds the row (a wavefront's rows are
     longest in the middle of the range), and a team sized too small costs more than the barriers of a large one."""
     sdfg = dace.SDFG("unsized_team_triangular")
+    sdfg.add_symbol("N", dace.int64)
     sdfg.add_array("a", [N], dace.float64)
     mapped_state(loop_region(sdfg, "outer", "N"), "body", "a", "1.0", ["it:N"])
     assert HoistParallelRegion().apply_pass(sdfg, {}) == 1
@@ -387,6 +395,7 @@ def test_nested_sdfg_inside_the_map_keeps_its_parent_pointers(monkeypatch):
     Validation reads that pointer -- the wavefront kernels, whose skewed body is a nested SDFG under the
     map, are the ones that found this. ``add_node`` re-homes it, without a whole-tree rebuild."""
     sdfg = dace.SDFG("nested_in_map")
+    sdfg.add_symbol("N", dace.int64)
     sdfg.add_array("a", [N], dace.float64)
     body = loop_region(sdfg, "outer", "N").add_state("body", is_start_block=True)
     inner = dace.SDFG("inner_nested_sdfg_inside_the_map_keeps_its_parent_pointers")
@@ -422,6 +431,7 @@ def test_top_level_sequential_map_in_the_loop_is_shared_out():
     """A ``Sequential`` map beside the parallel one would run P times in the team, so it becomes an ``omp for``
     too: the cost model sequentialized it to save a fork, and inside the team it costs a barrier instead."""
     sdfg = dace.SDFG("sequential_neighbour")
+    sdfg.add_symbol("N", dace.int64)
     sdfg.add_array("a", [N], dace.float64)
     sdfg.add_array("b", [N], dace.float64)
     outer = loop_region(sdfg, "outer", "N")
@@ -446,6 +456,7 @@ def test_a_map_the_team_shares_out_drops_its_no_thread_pragma_note():
     )
 
     sdfg = dace.SDFG("sequential_note_shared_out")
+    sdfg.add_symbol("N", dace.int64)
     sdfg.add_array("a", [N], dace.float64)
     sdfg.add_array("b", [N], dace.float64)
     outer = loop_region(sdfg, "outer", "N")
@@ -468,6 +479,7 @@ def persistent_scratch_sdfg(name, lifetime=dtypes.AllocationLifetime.Persistent)
     """``for it: { map i: b[i] = 1; seq map j: { scratch[0] = 2 j; b[j] = scratch[0] + 1 } }`` with ``scratch`` of
     ``lifetime``, as ``finalize_transient_storage`` leaves a sequential map body's scratch."""
     sdfg = dace.SDFG(name)
+    sdfg.add_symbol("N", dace.int64)
     sdfg.add_array("b", [N], dace.float64)
     sdfg.add_array("scratch", [N], dace.float64, transient=True, lifetime=lifetime)
     outer = loop_region(sdfg, "outer", "N")
@@ -503,7 +515,9 @@ def test_a_sequential_map_staging_through_a_persistent_scratch_gets_a_copy_per_t
     assert seq.map.schedule == WORKSHARED
     n = 4096
     b = np.zeros(n)
-    sdfg(b=b, N=n)
+    # Intentional notice: the team nest heap-allocates the symbolic scratch (not a miscompile).
+    with pytest.warns(UserWarning, match=r"Variable-length array scratch with size N\b.*allocated on the heap"):
+        sdfg(b=b, N=n)
     np.testing.assert_array_equal(b, 2.0 * np.arange(n) + 1.0)
 
 
@@ -512,6 +526,7 @@ def band_loop_scratch_sdfg(name):
     staging through a ``Persistent`` ``scratch[N]`` of its own: QE vexx's ``jblock`` map over its band loop."""
     inner = dace.SDFG(f"{name}_inner")
     inner.add_symbol("j", dace.int64)
+    inner.add_symbol("N", dace.int64)
     inner.add_array("o", [N], dace.float64)
     inner.add_array("scratch", [N], dace.float64, transient=True, lifetime=dtypes.AllocationLifetime.Persistent)
     st = inner.add_state("stage", is_start_block=True)
@@ -524,6 +539,7 @@ def band_loop_scratch_sdfg(name):
 
     body = dace.SDFG(f"{name}_body")
     body.add_symbol("j", dace.int64)
+    body.add_symbol("N", dace.int64)
     body.add_array("o", [N], dace.float64)
     trips = loop_region(body, "trips", "2", var="k")
     call = trips.add_state("call", is_start_block=True)
@@ -531,6 +547,7 @@ def band_loop_scratch_sdfg(name):
     call.add_edge(node, "o", call.add_write("o"), None, dace.Memlet("o[j]"))
 
     sdfg = dace.SDFG(name)
+    sdfg.add_symbol("N", dace.int64)
     sdfg.add_array("b", [N], dace.float64)
     outer = loop_region(sdfg, "outer", "N")
     mapped_state(outer, "par", "b", "1.0", ["0:N"])
@@ -558,7 +575,9 @@ def test_a_private_scratch_inside_a_loop_of_the_map_body_is_allocated_once_per_i
     assert seq.map.schedule == WORKSHARED
     n = 4096
     b = np.zeros(n)
-    sdfg(b=b, N=n)
+    # Intentional notice: the team nest heap-allocates the symbolic scratch (not a miscompile).
+    with pytest.warns(UserWarning, match=r"Variable-length array scratch with size N\b.*allocated on the heap"):
+        sdfg(b=b, N=n)
     np.testing.assert_array_equal(b, 2.0 * np.arange(n) + 1.0)
 
 
@@ -567,6 +586,7 @@ def test_a_sequential_map_reducing_into_its_output_is_not_shared_out():
     per-element critical section: 208 ms against 93 ms on one thread, 580 ms on 16 to 128. The map stays sequential:
     the parallel map may take a team, the reducing one never becomes an ``omp for``."""
     sdfg = dace.SDFG("sequential_reducing_map")
+    sdfg.add_symbol("N", dace.int64)
     sdfg.add_array("b", [N], dace.float64)
     sdfg.add_array("s", [1], dace.complex128)
     outer = loop_region(sdfg, "outer", "N")
@@ -603,6 +623,7 @@ def test_sequential_map_around_a_parallel_map_is_refused():
     """A ``Sequential`` map with a parallel map inside is a loop nest of its own, not a statement to share
     out: the team would run its inner region P times over."""
     sdfg = dace.SDFG("sequential_around_parallel")
+    sdfg.add_symbol("N", dace.int64)
     sdfg.add_array("a", [N], dace.float64)
     sdfg.add_array("b", [N, N], dace.float64)
     outer = loop_region(sdfg, "outer", "N")
@@ -626,6 +647,7 @@ def reduce_then_map_sdfg(name, extent):
     """``for it in 0:N { s = sum(x[0:extent]); map i in 0:N: a[i] = a[i] + s }``: the shape fusing ``newdxx_g``'s
     ``eigqts`` loop into its atom loop gives (an ``np.sum`` of a 3-vector before the parallel maps)."""
     sdfg = dace.SDFG(name)
+    sdfg.add_symbol("N", dace.int64)
     sdfg.add_array("x", [extent], dace.float64)
     sdfg.add_array("a", [N], dace.float64)
     sdfg.add_transient("s", [1], dace.float64)
@@ -662,9 +684,13 @@ def test_small_reduction_in_the_loop_runs_once_in_the_team():
     scope = state.entry_node(node)
     assert scope is not None and scope.map.schedule == dtypes.ScheduleType.CPU_Multicore
     assert node.schedule == dtypes.ScheduleType.Sequential
-    sdfg.validate()
+    # Intentional notice: same outlined-nest state as below; the oracle proves the value defined.
+    with pytest.warns(UserWarning, match=r'Use of uninitialized transient "s" in state "nested_sdfg_parent"'):
+        sdfg.validate()
     x, a = np.array([1.0, 2.0, 4.0]), np.zeros(37)
-    sdfg(x=x, a=a, N=37)
+    # Intentional notice: the outlined nest trips the conservative check; the oracle proves defined.
+    with pytest.warns(UserWarning, match=r'Use of uninitialized transient "s" in state "nested_sdfg_parent"'):
+        sdfg(x=x, a=a, N=37)
     assert np.allclose(a, 37 * 7.0)
 
 
@@ -679,6 +705,7 @@ def test_a_read_inside_a_map_narrows_a_whole_fill_over_the_map_range():
     from dace.libraries.standard.nodes.fill import FillLibraryNode
 
     sdfg = dace.SDFG("fill_read_in_scope")
+    sdfg.add_symbol("N", dace.int64)
     sdfg.add_transient("t", [N], dace.float64)
     sdfg.add_array("b", [N], dace.float64)
     fill_state = sdfg.add_state("fill")
@@ -704,6 +731,7 @@ def test_top_level_fill_in_the_loop_is_expanded_and_shared_out():
     from dace.libraries.standard.nodes.fill import FillLibraryNode
 
     sdfg = dace.SDFG("library_neighbour")
+    sdfg.add_symbol("N", dace.int64)
     sdfg.add_array("a", [N], dace.float64)
     sdfg.add_array("b", [N], dace.float64)
     outer = loop_region(sdfg, "outer", "N")
@@ -731,6 +759,7 @@ def test_a_fill_expanding_to_a_map_nest_shares_out_only_its_outer_map():
     from dace.libraries.standard.nodes.fill import FillLibraryNode
 
     sdfg = dace.SDFG("nested_fill_neighbour")
+    sdfg.add_symbol("N", dace.int64)
     sdfg.add_symbol("K", dace.int64)
     sdfg.set_symbol_scale("K", dace.symbolic.Scale.SMALL)
     sdfg.add_array("a", [N], dace.float64)
@@ -760,6 +789,7 @@ def test_a_loop_over_small_maps_only_gets_no_team():
     """A worksharing map over an 8-element literal splits nothing worth a barrier: rayleigh_ritz_rotation's Jacobi
     sweeps put one ``omp for`` around every scalar statement for such maps."""
     sdfg = dace.SDFG("small_maps_only")
+    sdfg.add_symbol("N", dace.int64)
     sdfg.add_array("a", [8], dace.float64)
     outer = loop_region(sdfg, "outer", "N")
     mapped_state(outer, "par", "a", "1.0", ["0:8"])
@@ -771,10 +801,12 @@ def test_a_loop_over_small_maps_only_gets_no_team():
 def test_top_level_nested_sdfg_in_the_loop_is_refused():
     """A nested SDFG beside the maps is a statement nothing can share out. Refuse."""
     sdfg = dace.SDFG("nested_neighbour")
+    sdfg.add_symbol("N", dace.int64)
     sdfg.add_array("a", [N], dace.float64)
     outer = loop_region(sdfg, "outer", "N")
     mapped_state(outer, "par", "a", "1.0", ["0:N"])
     inner = dace.SDFG("nested_neighbour_body")
+    inner.add_symbol("N", dace.int64)
     inner.add_array("o", [N], dace.float64)
     inner_state = inner.add_state("set", is_start_block=True)
     tasklet = inner_state.add_tasklet("set", {}, {"out"}, "out = 1.0")
@@ -793,6 +825,7 @@ def fill_read_by_control_flow_sdfg(name):
     from dace.libraries.standard.nodes.fill import FillLibraryNode
 
     sdfg = dace.SDFG(name)
+    sdfg.add_symbol("N", dace.int64)
     sdfg.add_transient("t", [N], dace.float64)
     sdfg.add_array("b", [N], dace.float64)
     sdfg.add_array("out", [1], dace.float64)
@@ -834,6 +867,7 @@ def test_a_narrowed_fill_alone_reports_the_pass_applied():
     from dace.libraries.standard.nodes.fill import FillLibraryNode
 
     sdfg = dace.SDFG("fill_narrowed_no_loop")
+    sdfg.add_symbol("N", dace.int64)
     sdfg.add_transient("t", [N], dace.float64)
     sdfg.add_array("b", [N], dace.float64)
     fill_state = sdfg.add_state("fill", is_start_block=True)
@@ -855,6 +889,7 @@ def converge_loop_sdfg(name):
     """``while err > 0.5: err = 0; for i in map: x[i] *= 0.5; err = max(err, x[i])``. Every thread of a team would
     test ``err`` while thread 0 resets it for the next trip, with no barrier between."""
     sdfg = dace.SDFG(name)
+    sdfg.add_symbol("N", dace.int64)
     sdfg.add_array("x", [N], dace.float64)
     sdfg.add_array("err", [1], dace.float64)
     loop = LoopRegion("converge", condition_expr="err[0] > 0.5")
@@ -894,6 +929,7 @@ def test_a_private_scalar_statement_runs_on_every_thread_without_a_barrier():
     """``s = 2 * c`` reads nothing the loop writes and writes a loop-local scalar: every thread computes its own
     ``s``, so it needs no one-iteration ``omp for`` (a barrier per trip), and the map reading ``s`` stays exact."""
     sdfg = dace.SDFG("private_scalar_statement")
+    sdfg.add_symbol("N", dace.int64)
     sdfg.add_array("a", [N], dace.float64)
     sdfg.add_scalar("c", dace.float64)
     sdfg.add_scalar("s", dace.float64, transient=True)
@@ -927,6 +963,7 @@ def test_a_one_element_reduction_in_the_team_reduces_into_the_shared_section():
     for it would be declared inside the region, private to each thread, and GCC rejects reducing into it (pagerank's
     ``sum(rank)`` after ``expand-library``)."""
     sdfg = dace.SDFG("team_one_element_reduction")
+    sdfg.add_symbol("N", dace.int64)
     sdfg.add_array("x", [N], dace.float64)
     sdfg.add_array("a", [N], dace.float64)
     sdfg.add_array("acc", [1], dace.float64)
@@ -973,6 +1010,7 @@ def test_scalar_recurrence_in_an_inner_loop_is_not_worth_a_team():
     team each statement becomes a one-iteration ``omp for`` -- a barrier per element of the inner loop
     against one fork saved per outer trip -- so the loop is left alone, copies and all."""
     sdfg = dace.SDFG("inner_scalar_recurrence")
+    sdfg.add_symbol("N", dace.int64)
     sdfg.add_array("a", [N], dace.float64)
     sdfg.add_array("b", [N], dace.float64)
     outer = loop_region(sdfg, "outer", "N")
@@ -996,6 +1034,7 @@ def test_loop_local_transient_crossing_two_map_scopes_stays_outside_the_nest():
     before the region opens and shared by the team.
     """
     sdfg = dace.SDFG("privatized_transient")
+    sdfg.add_symbol("N", dace.int64)
     sdfg.add_array("a", [N], dace.float64)
     sdfg.add_transient("t", [N], dace.float64)
     outer = loop_region(sdfg, "outer", "N")
@@ -1009,13 +1048,16 @@ def test_loop_local_transient_crossing_two_map_scopes_stays_outside_the_nest():
     (nest,) = [n for n in sdfg.all_nodes_recursive() if isinstance(n[0], nd.NestedSDFG)]
     assert "t" not in nest[0].sdfg.arrays or not nest[0].sdfg.arrays["t"].transient
     a = np.zeros(6)
-    sdfg(a=a, N=6)
+    # Intentional notice: the outlined nest trips the conservative check; the oracle proves defined.
+    with pytest.warns(UserWarning, match=r'Use of uninitialized transient "t" in state "nested_sdfg_parent"'):
+        sdfg(a=a, N=6)
     assert np.allclose(a, 2.0)
 
 
 def bulk_copy_in_loop_sdfg(name, copy):
     """``for it { map i: b[i] = 1.0; a = b }`` with the copy given as a memlet string."""
     sdfg = dace.SDFG(name)
+    sdfg.add_symbol("N", dace.int64)
     sdfg.add_array("a", [N], dace.float64)
     sdfg.add_array("b", [N], dace.float64)
     outer = loop_region(sdfg, "outer", "N")
@@ -1047,14 +1089,19 @@ def test_element_copy_naming_only_its_source_runs_as_an_assignment():
     """``s = t`` between two scalars, its memlet ``t[0]`` leaving the target implicit (its whole container): one
     element, so an assignment statement the team runs once, like a copy naming both elements."""
     sdfg = dace.SDFG("element_copy_implicit_target")
+    sdfg.add_symbol("N", dace.int64)
     sdfg.add_array("a", [N], dace.float64)
     sdfg.add_scalar("s", dace.float64)
     sdfg.add_scalar("t", dace.float64, transient=True)
     body = mapped_state(loop_region(sdfg, "outer", "N"), "par", "a", "1.0", ["0:N"])
     body.add_nedge(body.add_access("t"), body.add_access("s"), dace.Memlet("t[0]"))
-    sdfg.validate()
+    # Intentional notice: the edge under test names an unwritten source; nothing executes it.
+    with pytest.warns(UserWarning, match=r'Use of uninitialized transient "t" in state "par"'):
+        sdfg.validate()
     assert HoistParallelRegion().apply_pass(sdfg, {}) == 1
-    sdfg.validate()
+    # Intentional notice: the assignment still reads the unwritten source; nothing executes it.
+    with pytest.warns(UserWarning, match=r'Use of uninitialized transient "t" in state "par"'):
+        sdfg.validate()
     assert not any(
         isinstance(e.src, nd.AccessNode) and isinstance(e.dst, nd.AccessNode) and not e.data.is_empty()
         for e, _ in sdfg.all_edges_recursive()
@@ -1064,6 +1111,7 @@ def test_element_copy_naming_only_its_source_runs_as_an_assignment():
 def test_relinearizing_bulk_copy_in_the_loop_is_refused():
     """A copy that reshapes has no element-for-element map, so nothing shares it out."""
     sdfg = dace.SDFG("bulk_copy_reshape")
+    sdfg.add_symbol("N", dace.int64)
     sdfg.add_array("a", [N, 2], dace.float64)
     sdfg.add_array("b", [2 * N], dace.float64)
     outer = loop_region(sdfg, "outer", "N")
@@ -1076,6 +1124,7 @@ def test_relinearizing_bulk_copy_in_the_loop_is_refused():
 def test_loop_without_a_parallel_map_is_refused():
     """Nothing to distribute, so a team would only replicate work."""
     sdfg = dace.SDFG("all_sequential")
+    sdfg.add_symbol("N", dace.int64)
     sdfg.add_array("a", [N], dace.float64)
     mapped_state(loop_region(sdfg, "outer", "N"), "body", "a", "1.0", ["0:N"], schedule=dtypes.ScheduleType.Sequential)
     sdfg.validate()
@@ -1088,6 +1137,7 @@ def test_break_in_the_loop_is_refused():
     from dace.sdfg.state import BreakBlock
 
     sdfg = dace.SDFG("with_break")
+    sdfg.add_symbol("N", dace.int64)
     sdfg.add_array("a", [N], dace.float64)
     outer = loop_region(sdfg, "outer", "N")
     body = mapped_state(outer, "body", "a", "1.0", ["0:N"])
@@ -1156,6 +1206,7 @@ def test_strip_mine_reads_two_maps_by_their_offsets():
     """``t[i]`` over ``0:N-1`` and ``t[j - 1]`` over ``1:N`` are one position of one tile: the tile cuts each
     map's offsets from its begin, so the test compares offsets, not the parameters as spelled."""
     sdfg = dace.SDFG("tile_offsets")
+    sdfg.add_symbol("N", dace.int64)
     sdfg.add_array("a", [N, N], dace.float64)
     sdfg.add_transient("t", [N - 1], dace.float64)
     outer = loop_region(sdfg, "outer", "N - 1")
@@ -1166,13 +1217,16 @@ def test_strip_mine_reads_two_maps_by_their_offsets():
     assert tiled(sdfg) == 1
     a = np.random.default_rng(7).random((37, 37))
     ref = sweep_reference(a, lambda prev, cur: np.concatenate([cur[:1], 2.0 * prev[1:] + 1.0]))
-    matches_at_every_team_size(sdfg, {"a": ref}, a=a, N=37)
+    # Intentional notice: the tiled nest trips the conservative check; the oracle proves defined.
+    with pytest.warns(UserWarning, match=r'Use of uninitialized transient "t" in state "nested_sdfg_parent"'):
+        matches_at_every_team_size(sdfg, {"a": ref}, a=a, N=37)
 
 
 def scratch_in_the_body_sdfg(name):
     """``a[it + 1, i] = 2 * a[it, i] + 1`` through two map-local scratch arrays of extent ``N``: ``t`` at the
     column, ``s`` at a fixed position. Neither crosses the map boundary."""
     sdfg = dace.SDFG(name)
+    sdfg.add_symbol("N", dace.int64)
     sdfg.add_array("a", [N, N], dace.float64)
     for scratch in ("t", "s"):
         sdfg.add_transient(scratch, [N], dace.float64, lifetime=dtypes.AllocationLifetime.Scope)
@@ -1204,7 +1258,12 @@ def test_strip_mine_keeps_a_column_scratch_outside_the_tiles():
     assert sdfg.arrays["t"].transient and "t" in nest.in_connectors | nest.out_connectors
     assert nest.sdfg.arrays["s"].transient, "a scratch at a fixed position stays private to the tile"
     a = np.random.default_rng(3).random((37, 37))
-    matches_at_every_team_size(sdfg, {"a": sweep_reference(a, lambda prev, row: 2.0 * prev + 1.0)}, a=a, N=37)
+    ref = sweep_reference(a, lambda prev, row: 2.0 * prev + 1.0)
+    # Intentional notices: the tiled nest heap-allocates the symbolic scratch (not a miscompile),
+    # and its validation pass trips the conservative uninitialized check both oracle-proved defined.
+    with pytest.warns(UserWarning, match=r"Variable-length array s with size N\b.*allocated on the heap"):
+        with pytest.warns(UserWarning, match=r'Use of uninitialized transient "t" in state "nested_sdfg_parent"'):
+            matches_at_every_team_size(sdfg, {"a": ref}, a=a, N=37)
 
 
 def nested_scratch_sdfg(name):
@@ -1212,6 +1271,7 @@ def nested_scratch_sdfg(name):
     loop-local column scratch ``t[i]`` -- CLOUDSC's shape, whose scratch the statements reach only through a nested
     SDFG's boundary, where the memlet is the whole column."""
     body = dace.SDFG(f"{name}_body")
+    body.add_symbol("N", dace.int64)
     body.add_array("a", [N, N], dace.float64)
     body.add_array("t", [N], dace.float64)
     body.add_symbol("i", dace.int64)
@@ -1226,12 +1286,15 @@ def nested_scratch_sdfg(name):
     second.add_edge(add, "y", second.add_write("a"), None, dace.Memlet("a[it + 1, i]"))
 
     sdfg = dace.SDFG(name)
+    sdfg.add_symbol("N", dace.int64)
     sdfg.add_array("a", [N, N], dace.float64)
     sdfg.add_transient("t", [N], dace.float64, lifetime=dtypes.AllocationLifetime.Scope)
     outer = loop_region(sdfg, "outer", "N - 1")
     state = outer.add_state("sweep", is_start_block=True)
     entry, exit_ = state.add_map("sweep", {"i": "0:N"}, schedule=dtypes.ScheduleType.CPU_Multicore)
-    node = state.add_nested_sdfg(body, {"a", "t"}, {"a", "t"}, symbol_mapping={"i": "i", "it": "it", "N": "N"})
+    node = state.add_nested_sdfg(
+        body, {"a": None, "t": None}, {"a": None, "t": None}, symbol_mapping={"i": "i", "it": "it", "N": "N"}
+    )
     state.add_memlet_path(state.add_read("a"), entry, node, dst_conn="a", memlet=dace.Memlet("a[0:N, 0:N]"))
     state.add_memlet_path(state.add_read("t"), entry, node, dst_conn="t", memlet=dace.Memlet("t[0:N]"))
     state.add_memlet_path(node, exit_, state.add_write("a"), src_conn="a", memlet=dace.Memlet("a[0:N, 0:N]"))
@@ -1243,11 +1306,16 @@ def nested_scratch_sdfg(name):
 def test_strip_mine_keeps_a_scratch_a_nested_body_slices_outside_the_tiles():
     """The column scratch of a body the statement runs as a nested SDFG is allocated once too: its element
     accesses, read inside the nested SDFG, all name the tile's own column."""
-    sdfg = nested_scratch_sdfg("tile_nested_scratch")
+    # Intentional notice: sweep reads the hand-off before the nest writes it back (value dead on entry).
+    with pytest.warns(UserWarning, match=r'Use of uninitialized transient "t" in state "sweep"'):
+        sdfg = nested_scratch_sdfg("tile_nested_scratch")
     assert tiled(sdfg) == 1
     assert sdfg.arrays["t"].transient, "the column scratch stays in the outer SDFG, one buffer for every tile"
     a = np.random.default_rng(4).random((37, 37))
-    matches_at_every_team_size(sdfg, {"a": sweep_reference(a, lambda prev, _: 2.0 * prev + 1.0)}, a=a, N=37)
+    ref = sweep_reference(a, lambda prev, _: 2.0 * prev + 1.0)
+    # Intentional notice: the tiled nest trips the conservative check; the oracle proves defined.
+    with pytest.warns(UserWarning, match=r'Use of uninitialized transient "t" in state "nested_sdfg_parent"'):
+        matches_at_every_team_size(sdfg, {"a": ref}, a=a, N=37)
 
 
 def doubly_nested_sweep_sdfg(name, offset):
@@ -1257,6 +1325,7 @@ def doubly_nested_sweep_sdfg(name, offset):
     symbol (``a``/``b``/``c``, ``i``/``j``/``k``) and passes the whole array, so the boundary memlets are unions
     and only the innermost tasklet's memlets name the column."""
     leaf = dace.SDFG(f"{name}_leaf")
+    leaf.add_symbol("N", dace.int64)
     leaf.add_array("c", [N, N], dace.float64)
     for symbol in ("k", "row"):
         leaf.add_symbol(symbol, dace.int64)
@@ -1266,6 +1335,7 @@ def doubly_nested_sweep_sdfg(name, offset):
     state.add_edge(double, "y", state.add_write("c"), None, dace.Memlet("c[row + 1, k]"))
 
     middle = dace.SDFG(f"{name}_middle")
+    middle.add_symbol("N", dace.int64)
     middle.add_array("b", [N, N], dace.float64)
     for symbol in ("j", "it"):
         middle.add_symbol(symbol, dace.int64)
@@ -1275,6 +1345,7 @@ def doubly_nested_sweep_sdfg(name, offset):
     state.add_edge(node, "c", state.add_write("b"), None, dace.Memlet("b[0:N, 0:N]"))
 
     sdfg = dace.SDFG(name)
+    sdfg.add_symbol("N", dace.int64)
     sdfg.add_array("a", [N, N], dace.float64)
     outer = loop_region(sdfg, "outer", "N - 1")
     state = outer.add_state("sweep", is_start_block=True)
@@ -1318,6 +1389,7 @@ def test_strip_mine_refuses_a_column_shifted_by_a_symbol_the_nested_body_assigns
     about its value at either access. A symbol defined inside a nested SDFG is read as an axis of its own, never
     as the cut position, and the loop is refused."""
     body = dace.SDFG("tile_inner_symbol_body")
+    body.add_symbol("N", dace.int64)
     body.add_array("a", [N, N], dace.float64)
     body.add_transient("x", [1], dace.float64)
     for symbol in ("i", "it", "s"):
@@ -1335,6 +1407,7 @@ def test_strip_mine_refuses_a_column_shifted_by_a_symbol_the_nested_body_assigns
     body.add_edge(load, store, dace.InterstateEdge(assignments={"s": "0"}))
 
     sdfg = dace.SDFG("tile_inner_symbol")
+    sdfg.add_symbol("N", dace.int64)
     sdfg.add_array("a", [N, N], dace.float64)
     outer = loop_region(sdfg, "outer", "N - 1")
     state = outer.add_state("sweep", is_start_block=True)
@@ -1351,6 +1424,7 @@ def test_strip_mine_refuses_a_column_shifted_by_a_symbol_the_nested_body_assigns
 def test_strip_mine_runs_a_scalar_statement_in_every_tile():
     """A tasklet beside the maps writing a loop-local scalar is run by every tile on its own copy."""
     sdfg = dace.SDFG("tile_scalar_statement")
+    sdfg.add_symbol("N", dace.int64)
     sdfg.add_array("a", [N, N], dace.float64)
     sdfg.add_array("c", [1], dace.float64)
     sdfg.add_transient("s", [1], dace.float64)
@@ -1372,6 +1446,7 @@ def test_strip_mine_refuses_a_scalar_statement_reading_what_another_tile_writes(
     """``s = a[it, 0]`` reads the column tile 0 wrote on the previous trip -- ``s115``'s shape. The tile
     refuses, and the team hoist, which keeps the barrier, takes the loop."""
     sdfg = dace.SDFG("tile_cross_scalar")
+    sdfg.add_symbol("N", dace.int64)
     sdfg.add_array("a", [N, N], dace.float64)
     sdfg.add_transient("s", [1], dace.float64)
     outer = loop_region(sdfg, "outer", "N - 1")
@@ -1386,7 +1461,9 @@ def test_strip_mine_refuses_a_scalar_statement_reading_what_another_tile_writes(
     assert HoistParallelRegion().apply_pass(sdfg, {}) == 1
     a = np.random.default_rng(9).random((37, 37))
     ref = sweep_reference(a, lambda prev, cur: prev + prev[0])
-    matches_at_every_team_size(sdfg, {"a": ref}, a=a, N=37)
+    # Intentional notice: the tiled nest trips the conservative check; the oracle proves defined.
+    with pytest.warns(UserWarning, match=r'Use of uninitialized transient "s" in state "nested_sdfg_parent"'):
+        matches_at_every_team_size(sdfg, {"a": ref}, a=a, N=37)
 
 
 def test_strip_mine_narrows_a_whole_fill_to_what_is_read():
@@ -1395,6 +1472,7 @@ def test_strip_mine_narrows_a_whole_fill_to_what_is_read():
     from dace.libraries.standard.nodes.fill import FillLibraryNode
 
     sdfg = dace.SDFG("tile_fill_hull")
+    sdfg.add_symbol("N", dace.int64)
     sdfg.add_array("a", [N, N], dace.float64)
     sdfg.add_transient("t", [N], dace.float64)
     outer = loop_region(sdfg, "outer", "N - 1")
@@ -1409,7 +1487,9 @@ def test_strip_mine_narrows_a_whole_fill_to_what_is_read():
     assert tiled(sdfg) == 1
     a = np.random.default_rng(10).random((37, 37))
     ref = sweep_reference(a, lambda prev, cur: np.concatenate([cur[:1], prev[1:]]))
-    matches_at_every_team_size(sdfg, {"a": ref}, a=a, N=37)
+    # Intentional notice: the tiled nest trips the conservative check; the oracle proves defined.
+    with pytest.warns(UserWarning, match=r'Use of uninitialized transient "t" in state "nested_sdfg_parent"'):
+        matches_at_every_team_size(sdfg, {"a": ref}, a=a, N=37)
 
 
 def test_strip_mine_takes_a_row_fill_loop_as_one_map():
@@ -1420,6 +1500,7 @@ def test_strip_mine_takes_a_row_fill_loop_as_one_map():
     )
 
     sdfg = dace.SDFG("tile_row_fill")
+    sdfg.add_symbol("N", dace.int64)
     sdfg.add_array("a", [N, N], dace.float64)
     sdfg.add_transient("z", [3, N], dace.float64)
     outer = loop_region(sdfg, "outer", "N - 1")
@@ -1435,13 +1516,16 @@ def test_strip_mine_takes_a_row_fill_loop_as_one_map():
     assert not any(isinstance(n, nd.LibraryNode) for n, _ in sdfg.all_nodes_recursive())
     a = np.random.default_rng(11).random((37, 37))
     ref = sweep_reference(a, lambda prev, cur: prev.copy())
-    matches_at_every_team_size(sdfg, {"a": ref}, a=a, N=37)
+    # Intentional notice: the tiled nest trips the conservative check; the oracle proves defined.
+    with pytest.warns(UserWarning, match=r'Use of uninitialized transient "z" in state "nested_sdfg_parent"'):
+        matches_at_every_team_size(sdfg, {"a": ref}, a=a, N=37)
 
 
 def test_strip_mine_refuses_a_neighbour_read_between_two_maps():
     """``t[i]`` written by one map and ``t[i + 1]`` read by the next: the read crosses a tile edge within
     one trip, which only the barrier between the two ``omp for`` orders. The team hoist takes it."""
     sdfg = dace.SDFG("tile_neighbour_read")
+    sdfg.add_symbol("N", dace.int64)
     sdfg.add_array("a", [N, N], dace.float64)
     sdfg.add_transient("t", [N], dace.float64)
     outer = loop_region(sdfg, "outer", "N - 1")
@@ -1453,13 +1537,16 @@ def test_strip_mine_refuses_a_neighbour_read_between_two_maps():
     assert HoistParallelRegion().apply_pass(sdfg, {}) == 1
     a = np.random.default_rng(12).random((37, 37))
     ref = sweep_reference(a, lambda prev, cur: np.concatenate([prev[1:], cur[-1:]]))
-    matches_at_every_team_size(sdfg, {"a": ref}, a=a, N=37)
+    # Intentional notice: the tiled nest trips the conservative check; the oracle proves defined.
+    with pytest.warns(UserWarning, match=r'Use of uninitialized transient "t" in state "nested_sdfg_parent"'):
+        matches_at_every_team_size(sdfg, {"a": ref}, a=a, N=37)
 
 
 def test_strip_mine_refuses_maps_of_different_extents():
     """A map over ``0:N`` and one over ``0:N-1`` are cut at different offsets, so the same position lands in
     different tiles even where both index it alike."""
     sdfg = dace.SDFG("tile_extents")
+    sdfg.add_symbol("N", dace.int64)
     sdfg.add_array("a", [N, N], dace.float64)
     sdfg.add_transient("t", [N], dace.float64)
     outer = loop_region(sdfg, "outer", "N - 1")
@@ -1473,6 +1560,7 @@ def test_strip_mine_refuses_maps_of_different_extents():
 def test_strip_mine_refuses_an_accumulation_into_one_location():
     """``s += a[it, i]`` over the map writes one location from every tile. Refused."""
     sdfg = dace.SDFG("tile_accumulation")
+    sdfg.add_symbol("N", dace.int64)
     sdfg.add_array("a", [N, N], dace.float64)
     sdfg.add_array("s", [1], dace.float64)
     outer = loop_region(sdfg, "outer", "N")
@@ -1494,11 +1582,14 @@ def scatter_fold_sdfg():
     """``for it: map i: out[x[i], it] += v[i, it]``, the row ``x[i]`` read into a symbol of the map's nested body:
     cp2k_trs4's ``sink[x0[i0], t0, t1] += v`` after its block-row loop is demoted around the scatter map."""
     sdfg = dace.SDFG("tile_scatter_fold")
+    sdfg.add_symbol("N", dace.int64)
     sdfg.add_symbol("R", dace.int64)
     sdfg.add_array("x", [N], dace.int64)
     sdfg.add_array("v", [N, 8], dace.float64)
     sdfg.add_array("out", ["R", 8], dace.float64)
     body = dace.SDFG("fold_body")
+    body.add_symbol("N", dace.int64)
+    body.add_symbol("R", dace.int64)
     body.add_symbol("i", dace.int64)
     body.add_symbol("it", dace.int64)
     body.add_array("xi", [N], dace.int64)
@@ -1513,7 +1604,9 @@ def scatter_fold_sdfg():
     outer = loop_region(sdfg, "outer", "8")
     state = outer.add_state("scatter", is_start_block=True)
     entry, exit_ = state.add_map("rows", {"i": "0:N"}, schedule=dtypes.ScheduleType.CPU_Multicore)
-    node = state.add_nested_sdfg(body, {"xi", "vi"}, {"oi"}, symbol_mapping={"i": "i", "it": "it", "N": "N", "R": "R"})
+    node = state.add_nested_sdfg(
+        body, {"xi": None, "vi": None}, {"oi": None}, symbol_mapping={"i": "i", "it": "it", "N": "N", "R": "R"}
+    )
     state.add_memlet_path(state.add_read("x"), entry, node, dst_conn="xi", memlet=dace.Memlet("x[0:N]"))
     state.add_memlet_path(state.add_read("v"), entry, node, dst_conn="vi", memlet=dace.Memlet("v[0:N, 0:8]"))
     state.add_memlet_path(
@@ -1557,6 +1650,7 @@ def test_strip_mine_cuts_a_scatter_fold_along_its_rows():
 def test_strip_mine_takes_a_map_inside_a_conditional():
     """A trip that runs its map only on even ``it`` still keeps every column in its tile."""
     sdfg = dace.SDFG("tile_conditional")
+    sdfg.add_symbol("N", dace.int64)
     sdfg.add_array("a", [N, N], dace.float64)
     outer = loop_region(sdfg, "outer", "N - 1")
     branch = ConditionalBlock("even")
@@ -1578,6 +1672,7 @@ def test_strip_mine_refuses_a_branch_on_what_a_tile_writes():
     """Every tile tests ``a[it, 0] > 0.5`` itself, and only tile 0 wrote it on the previous trip. The team
     hoist, whose barrier orders that write before every thread's test, takes the loop."""
     sdfg = dace.SDFG("tile_data_branch")
+    sdfg.add_symbol("N", dace.int64)
     sdfg.add_array("a", [N, N], dace.float64)
     outer = loop_region(sdfg, "outer", "N - 1")
     branch = ConditionalBlock("big")
@@ -1601,6 +1696,7 @@ def test_strip_mine_reads_through_a_view_as_the_array_it_views(offset):
     """``v = a[it, :]; a[it + 1, i] = 2 * v[i + offset]``: the read is of ``a``, at the position the view
     binds. In place it stays in its tile; one to the right it is the neighbouring tile's column."""
     sdfg = dace.SDFG(f"tile_view_{offset}")
+    sdfg.add_symbol("N", dace.int64)
     sdfg.add_array("a", [N, N], dace.float64)
     sdfg.add_view("v", [N], dace.float64)
     outer = loop_region(sdfg, "outer", "N - 1")
@@ -1632,6 +1728,7 @@ def test_strip_mine_interchanges_an_outer_axis_whole():
     """``a[it + 1, b, i]`` over ``b`` then ``i``: ``b`` is not innermost, so the tile loop takes it whole, one
     position per tile, and the contiguous ``i`` map stays as it was inside the carry."""
     sdfg = dace.SDFG("tile_outer_axis")
+    sdfg.add_symbol("N", dace.int64)
     sdfg.add_array("a", [N, 5, N], dace.float64)
     outer = loop_region(sdfg, "outer", "N - 1")
     sweep_state(outer, "sweep", "a[it + 1, b, i]", "out = in0 * 2.0", {"b": "0:5", "i": "0:N"}, ["a[it, b, i]"])
@@ -1656,6 +1753,7 @@ def test_strip_mine_cuts_the_columns_above_an_inner_small_axis():
     into tiles; reading the inner ``b`` as the innermost axis moved them outside the carry whole, one column per
     tile and every trip of it at stride ``N`` (velocity_tendencies at one block: 13 teams over ``0:nproma``)."""
     sdfg = dace.SDFG("tile_columns_over_small_blocks")
+    sdfg.add_symbol("N", dace.int64)
     sdfg.add_symbol("nblks", dace.int64, scale=dace.symbolic.Scale.SMALL)
     sdfg.add_array("a", [N, "nblks", N], dace.float64)
     outer = loop_region(sdfg, "outer", "N - 1")
@@ -1716,11 +1814,13 @@ def species_sdfg(name, offset=0, guard=None, scalar_read=False):
     ``scalar_read`` adds ``u = ain[0]`` outside every map of the body."""
     extent = f"N - {offset}" if offset else "N"
     sdfg = dace.SDFG(name)
+    sdfg.add_symbol("N", dace.int64)
     sdfg.add_array("a", [N, 3, N], dace.float64)
     outer = loop_region(sdfg, "outer", "N - 1")
     state = outer.add_state("species", is_start_block=True)
 
     inner = dace.SDFG(f"{name}_body")
+    inner.add_symbol("N", dace.int64)
     inner.add_array("ain", [N], dace.float64)
     inner.add_array("aout", [N], dace.float64)
     inner.add_transient("t", [N], dace.float64)
@@ -1786,7 +1886,10 @@ def test_strip_mine_cuts_the_column_maps_inside_a_species_body():
     ]
     assert len(narrowed) == 2, "the column map and the copy's map are both cut"
     a = np.random.default_rng(14).random((37, 3, 37))
-    matches_at_every_team_size(sdfg, {"a": species_reference(a)}, a=a, N=37)
+    ref = species_reference(a)
+    # Intentional notice: the team nest heap-allocates the symbolic scratch (not a miscompile).
+    with pytest.warns(UserWarning, match=r"Variable-length array t with size N\b.*allocated on the heap"):
+        matches_at_every_team_size(sdfg, {"a": ref}, a=a, N=37)
 
 
 def test_strip_mine_refuses_a_neighbour_read_inside_a_species_body():
@@ -1795,7 +1898,10 @@ def test_strip_mine_refuses_a_neighbour_read_inside_a_species_body():
     assert tiled(sdfg) is None
     assert HoistParallelRegion().apply_pass(sdfg, {}) == 1
     a = np.random.default_rng(15).random((37, 3, 37))
-    matches_at_every_team_size(sdfg, {"a": species_reference(a, offset=1)}, a=a, N=37)
+    ref = species_reference(a, offset=1)
+    # Intentional notice: the team nest heap-allocates the symbolic scratch (not a miscompile).
+    with pytest.warns(UserWarning, match=r"Variable-length array t with size N\b.*allocated on the heap"):
+        matches_at_every_team_size(sdfg, {"a": ref}, a=a, N=37)
 
 
 def test_strip_mine_refuses_control_flow_reading_data_inside_a_species_body():
@@ -1810,7 +1916,9 @@ def test_strip_mine_refuses_control_flow_reading_data_inside_a_species_body():
         for s in range(3):
             if ref[it, s, 0] > 0.5:
                 ref[it + 1, s] = 2.0 * ref[it, s]
-    matches_at_every_team_size(sdfg, {"a": ref}, a=a, N=37)
+    # Intentional notice: the team nest heap-allocates the symbolic scratch (not a miscompile).
+    with pytest.warns(UserWarning, match=r"Variable-length array t with size N\b.*allocated on the heap"):
+        matches_at_every_team_size(sdfg, {"a": ref}, a=a, N=37)
 
 
 def test_strip_mine_refuses_a_scalar_statement_reading_a_column_inside_a_species_body():
@@ -1819,7 +1927,10 @@ def test_strip_mine_refuses_a_scalar_statement_reading_a_column_inside_a_species
     assert tiled(sdfg) is None
     assert HoistParallelRegion().apply_pass(sdfg, {}) == 1
     a = np.random.default_rng(16).random((37, 3, 37))
-    matches_at_every_team_size(sdfg, {"a": species_reference(a, scalar_read=True)}, a=a, N=37)
+    ref = species_reference(a, scalar_read=True)
+    # Intentional notice: the team nest heap-allocates the symbolic scratch (not a miscompile).
+    with pytest.warns(UserWarning, match=r"Variable-length array t with size N\b.*allocated on the heap"):
+        matches_at_every_team_size(sdfg, {"a": ref}, a=a, N=37)
 
 
 @pytest.mark.parametrize("name", TSVC_KERNELS)
@@ -1845,6 +1956,7 @@ def test_the_canonical_form_keeps_every_barrier(name):
 def test_a_loop_nested_inside_another_region_is_hoisted_in_its_own_graph():
     """The team is outlined from the graph that holds the loop, not from the SDFG (warpx_boris_push's shape)."""
     sdfg = dace.SDFG("nested_hoistable")
+    sdfg.add_symbol("N", dace.int64)
     sdfg.add_array("a", [N], dace.float64)
     sdfg.add_array("b", [N], dace.float64)
     outer = loop_region(sdfg, "outer", "N")
@@ -1852,6 +1964,7 @@ def test_a_loop_nested_inside_another_region_is_hoisted_in_its_own_graph():
     # A top-level nested SDFG in the outer body: the outer loop is refused here.
     prologue = outer.add_state("prologue", is_start_block=True)
     stamp = dace.SDFG("nested_hoistable_prologue")
+    stamp.add_symbol("N", dace.int64)
     stamp.add_array("o", [N], dace.float64)
     stamp_state = stamp.add_state("set", is_start_block=True)
     tasklet = stamp_state.add_tasklet("set", {}, {"out"}, "out = 2.0")
@@ -1903,6 +2016,7 @@ def test_strip_mine_declines_an_extent_the_loop_assigns():
     map's range, evaluated before the loop runs, where ``lo`` and ``hi`` have no value -- tiling it left them
     free in the parent (minife's ``row_offsets_index_2``). The cut is declined and the loop stays correct."""
     sdfg = dace.SDFG("tile_row_extent")
+    sdfg.add_symbol("N", dace.int64)
     sdfg.add_array("rp", [N + 1], dace.int64)
     sdfg.add_array("a", [N * N], dace.float64)
     sdfg.add_symbol("lo", dace.int64)
@@ -1976,7 +2090,7 @@ if __name__ == "__main__":
     test_strip_mine_refuses_a_branch_on_what_a_tile_writes()
     test_strip_mine_interchanges_an_outer_axis_whole()
     test_strip_mine_cuts_the_columns_above_an_inner_small_axis()
-    for case in [(768, 12, 64), (4096, 12, 176), (37, 24, 16), (100000, 24, 256)]:
+    for case in [(768, 12, 64), (4096, 12, 176), (37, 24, 2), (100000, 24, 256)]:
         test_tile_size_is_the_cache_tile_evened_out_over_the_threads(pytest.MonkeyPatch(), *case)
     test_strip_mine_reads_through_a_view_as_the_array_it_views(0)
     test_strip_mine_reads_through_a_view_as_the_array_it_views(1)

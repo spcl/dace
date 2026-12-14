@@ -48,19 +48,9 @@ def wavefront_2d(aa: dace.float64[N, N]):
 
 # Reproducer: fix(scatter,wavefront): scope LoopToMap to proven-safe loops via direct apply (2fada3d0d8)
 def test_wavefront_skew_rewrites_to_skewed_iterators_modified_inner_lifted_to_map():
-    """**Contract changed.** :class:`WavefrontSkew` now lifts the inner
-    ``p``-loop to a Map directly inside the pass (via the ``LoopToMap.apply``
-    utility -- sound by construction of the skew). After the pass:
-
-    * Exactly one LoopRegion remains -- the outer ``t``-loop, sequential.
-    * Its body contains a Map whose iteration symbol carries the ``p``-prefix.
-
-    Previous contract expected two LoopRegions (both ``t`` and ``p``) and
-    relied on a later ``LoopToMap`` stage to lift the inner; the in-pass
-    lift makes the parallel structure visible immediately, simplifies later
-    stages, and prevents a global permissive ``LoopToMap`` from accidentally
-    racing the outer ``t``-loop downstream.
-    """
+    """:class:`WavefrontSkew` lifts the inner ``p``-loop to a Map directly inside the pass
+    (leaving one sequential outer ``t``-loop), a follow-up ``LoopToMap`` keeps the ``t``-loop
+    sequential, and execution matches the sequential reference."""
     from dace.sdfg import nodes
 
     sdfg = wavefront_2d.to_sdfg(simplify=True)
@@ -73,20 +63,20 @@ def test_wavefront_skew_rewrites_to_skewed_iterators_modified_inner_lifted_to_ma
     assert loops[0].loop_variable.startswith(SKEW_T_PREFIX), (
         f"surviving loop should be the diagonal ``t``; got {loops[0].loop_variable}"
     )
-
     map_entries = [n for n, _ in sdfg.all_nodes_recursive() if isinstance(n, nodes.MapEntry)]
     assert len(map_entries) == 1, f"expected exactly 1 inner Map; got {len(map_entries)}"
-    map_node = map_entries[0].map
-    assert len(map_node.params) == 1 and map_node.params[0].startswith(SKEW_P_PREFIX), (
-        f"inner Map should iterate over ``p``; got params={map_node.params}"
+    assert len(map_entries[0].map.params) == 1 and map_entries[0].map.params[0].startswith(SKEW_P_PREFIX), (
+        f"inner Map should iterate over ``p``; got params={map_entries[0].map.params}"
     )
 
+    sdfg.apply_transformations_repeated(LoopToMap)
+    sdfg.validate()
+    assert sum(1 for n, _ in sdfg.all_nodes_recursive() if isinstance(n, nodes.MapEntry)) >= 1
+    loops = _loops(sdfg)
+    assert len(loops) == 1 and loops[0].loop_variable.startswith(SKEW_T_PREFIX), (
+        f"the diagonal t-loop must survive LoopToMap; got {[c.loop_variable for c in loops]}"
+    )
 
-def test_wavefront_skew_value_preserving():
-    """End-to-end: the skewed nest produces the same final ``aa`` as the
-    original Python reference (iteration ORDER changes -- elements on one
-    diagonal are visited in a different sequence -- but each element's
-    semantic source values are the same, so the numerics match)."""
     n = 8
     rng = np.random.default_rng(2111)
     aa0 = rng.standard_normal((n, n))
@@ -94,34 +84,9 @@ def test_wavefront_skew_value_preserving():
     for i in range(1, n):
         for j in range(1, n):
             ref[i, j] = (ref[i, j - 1] + ref[i - 1, j]) / 1.9
-
-    sdfg = wavefront_2d.to_sdfg(simplify=True)
-    WavefrontSkew().apply_pass(sdfg, {})
-    sdfg.validate()
     got = aa0.copy()
     sdfg(aa=got, N=n)
     assert np.allclose(got, ref)
-
-
-def test_wavefront_skew_then_l2m_parallelises_inner():
-    """After skewing, the inner loop has no loop-carried dependence, so
-    ``LoopToMap`` lifts it to a parallel Map."""
-    sdfg = wavefront_2d.to_sdfg(simplify=True)
-    WavefrontSkew().apply_pass(sdfg, {})
-    sdfg.apply_transformations_repeated(LoopToMap)
-    sdfg.validate()
-    from dace.sdfg import nodes
-
-    n_maps = sum(1 for n, _ in sdfg.all_nodes_recursive() if isinstance(n, nodes.MapEntry))
-    n_loops = len(_loops(sdfg))
-    assert n_maps >= 1, f"expected at least one parallel Map after skewing + LoopToMap; got maps={n_maps}"
-    # The diagonal ``t`` loop stays sequential -- and stays, full stop: zero loops here would mean
-    # ``LoopToMap`` lifted the sequential diagonal, which is the race this test exists to forbid.
-    loops = _loops(sdfg)
-    assert n_loops == 1, f"the diagonal t-loop must survive LoopToMap; got {[c.loop_variable for c in loops]}"
-    assert loops[0].loop_variable.startswith(SKEW_T_PREFIX), (
-        f"the surviving loop should be the diagonal ``t``; got {loops[0].loop_variable}"
-    )
 
 
 @dace.program
@@ -277,9 +242,8 @@ def seidel_perfect(aa: dace.float64[N, N]):
 
 
 def test_wavefront_skew_steep_gauss_seidel_lifts_inner_to_map():
-    """The steep ``tau = (2, 1)`` case: neither axis is parallel and neither
-    45-degree diagonal is legal, so the pass skews on the steeper diagonal and
-    lifts the inner ``p``-loop to a Map (one sequential ``t``-loop remains)."""
+    """The steep ``tau = (2, 1)`` case: skews on the steeper diagonal, lifts the inner ``p``-loop
+    to a Map, keeps the ``t``-loop sequential under ``LoopToMap``, and matches the reference."""
     from dace.sdfg import nodes
 
     sdfg = seidel_perfect.to_sdfg(simplify=True)
@@ -293,11 +257,14 @@ def test_wavefront_skew_steep_gauss_seidel_lifts_inner_to_map():
     assert len(map_entries) == 1
     assert map_entries[0].map.params[0].startswith(SKEW_P_PREFIX)
 
+    sdfg.apply_transformations_repeated(LoopToMap)
+    sdfg.validate()
+    assert sum(1 for n, _ in sdfg.all_nodes_recursive() if isinstance(n, nodes.MapEntry)) >= 1
+    loops = _loops(sdfg)
+    assert len(loops) == 1 and loops[0].loop_variable.startswith(SKEW_T_PREFIX), (
+        f"the diagonal t-loop must survive LoopToMap; got {[c.loop_variable for c in loops]}"
+    )
 
-def test_wavefront_skew_steep_gauss_seidel_value_preserving():
-    """End-to-end: the steep-skewed Gauss-Seidel nest reproduces the sequential
-    reference exactly (the int-division ``p`` bounds and the ISL ``dim_min`` /
-    ``dim_max`` ``t`` range must be right for this to hold)."""
     n = 10
     rng = np.random.default_rng(4711)
     aa0 = rng.standard_normal((n, n))
@@ -305,31 +272,9 @@ def test_wavefront_skew_steep_gauss_seidel_value_preserving():
     for i in range(1, n - 1):
         for j in range(1, n - 1):
             ref[i, j] = (ref[i, j - 1] + ref[i - 1, j] + ref[i - 1, j - 1] + ref[i - 1, j + 1]) / 4.0
-
-    sdfg = seidel_perfect.to_sdfg(simplify=True)
-    WavefrontSkew().apply_pass(sdfg, {})
-    sdfg.validate()
     got = aa0.copy()
     sdfg(aa=got, N=n)
     assert np.allclose(got, ref)
-
-
-def test_wavefront_skew_steep_then_l2m_keeps_one_sequential_loop():
-    """After the steep skew a subsequent ``LoopToMap`` finds the inner already a
-    Map and leaves the diagonal ``t``-loop sequential (pinned)."""
-    from dace.sdfg import nodes
-
-    sdfg = seidel_perfect.to_sdfg(simplify=True)
-    WavefrontSkew().apply_pass(sdfg, {})
-    sdfg.apply_transformations_repeated(LoopToMap)
-    sdfg.validate()
-    n_maps = sum(1 for n, _ in sdfg.all_nodes_recursive() if isinstance(n, nodes.MapEntry))
-    assert n_maps >= 1
-    loops = _loops(sdfg)
-    assert len(loops) == 1, f"the diagonal t-loop must survive LoopToMap; got {[c.loop_variable for c in loops]}"
-    assert loops[0].loop_variable.startswith(SKEW_T_PREFIX), (
-        f"the surviving loop should be the diagonal ``t``; got {loops[0].loop_variable}"
-    )
 
 
 @pytest.mark.parametrize("di, dj", [(0, 1), (1, 0), (1, -1), (-1, 1), (-1, -1)])
@@ -378,7 +323,7 @@ def gauss_seidel_5pt(aa: dace.float64[N, N]):
 def test_wavefront_skew_five_point_gauss_seidel_forward_reads_lifts_to_map():
     """The 5-point in-place Gauss-Seidel skews on the anti-diagonal despite its
     forward (anti-dependence) reads -- one sequential ``t``-loop + a parallel
-    inner ``p``-Map."""
+    inner ``p``-Map -- and reproduces the sequential reference exactly."""
     from dace.sdfg import nodes
 
     sdfg = gauss_seidel_5pt.to_sdfg(simplify=True)
@@ -390,11 +335,6 @@ def test_wavefront_skew_five_point_gauss_seidel_forward_reads_lifts_to_map():
     map_entries = [n for n, _ in sdfg.all_nodes_recursive() if isinstance(n, nodes.MapEntry)]
     assert len(map_entries) == 1 and map_entries[0].map.params[0].startswith(SKEW_P_PREFIX)
 
-
-def test_wavefront_skew_five_point_gauss_seidel_value_preserving():
-    """The anti-diagonal skew of the 5-point Gauss-Seidel reproduces the
-    sequential reference exactly -- the forward reads must be scheduled before
-    the overwrite for this to hold."""
     n = 12
     rng = np.random.default_rng(51)
     aa0 = rng.standard_normal((n, n))
@@ -402,10 +342,6 @@ def test_wavefront_skew_five_point_gauss_seidel_value_preserving():
     for i in range(1, n - 1):
         for j in range(1, n - 1):
             ref[i, j] = (ref[i, j - 1] + ref[i - 1, j] + ref[i, j + 1] + ref[i + 1, j]) / 4.0
-
-    sdfg = gauss_seidel_5pt.to_sdfg(simplify=True)
-    WavefrontSkew().apply_pass(sdfg, {})
-    sdfg.validate()
     got = aa0.copy()
     sdfg(aa=got, N=n)
     assert np.allclose(got, ref)
@@ -430,10 +366,8 @@ def _nussinov_oracle(seq, table):
 
 
 def test_wavefront_skew_fires_on_nussinov_through_full_pipeline():
-    """Regression guard: the full ``canonicalize`` pipeline (not just the isolated pass)
-    must skew the corpus ``nussinov`` -- ``WavefrontSkew`` fires at least once. Pins the
-    one real wavefront beneficiary against a pass-ordering regression (the class of change
-    that silently serialised nussinov before)."""
+    """Regression guard: the full ``canonicalize`` pipeline must skew the corpus ``nussinov``
+    (``WavefrontSkew`` fires at least once) and reproduce the sequential reference exactly."""
     from dace.transformation.passes.canonicalize.pipeline import canonicalize
     from dace.transformation.passes.parallelization.wavefront import skew as ws
 
@@ -453,28 +387,18 @@ def test_wavefront_skew_fires_on_nussinov_through_full_pipeline():
         ws.WavefrontSkew.apply_pass = original
     assert fired[0] >= 1, "WavefrontSkew did not fire on nussinov through the full pipeline"
 
-
-def test_wavefront_skew_nussinov_value_preserving_through_full_pipeline():
-    """The skewed, canonicalized ``nussinov`` reproduces the sequential reference exactly."""
-    from dace.transformation.passes.canonicalize.pipeline import canonicalize
-
     n = 40
     seq = np.array([(i + 1) % 4 for i in range(n)], dtype=np.int32)
     ref = _nussinov_oracle(seq, np.zeros((n, n), dtype=np.int32))
-
-    sdfg = corpus_nussinov.to_sdfg(simplify=True)
-    canonicalize(sdfg, validate=True, target="cpu")
     got = np.zeros((n, n), dtype=np.int32)
     sdfg(seq=seq.copy(), table=got, N=n)
     assert np.array_equal(got, ref)
 
 
 def test_wavefront_skew_five_point_absorbs_split_snapshot_through_full_pipeline():
-    """Regression guard for the snapshot-absorb path. Through the FULL pipeline
-    (not the isolated pass) ``BreakAntiDependence`` breaks the inner anti-dependence
-    ``aa[i, j+1]`` with a per-iteration snapshot ``aa_split_snap = aa`` in the
-    outer body. The skew folds the snapshot back into the live array and still
-    fires: no non-pinned residual loop survives and a parallel ``p``-Map is present."""
+    """Through the full pipeline, ``BreakAntiDependence``'s snapshot is absorbed back into the
+    live array, no non-pinned residual loop or ``_split_snap`` survives, a parallel ``p``-Map is
+    present, and results match the sequential reference across multiple sizes."""
     from dace.sdfg import nodes
     from dace.transformation.passes.canonicalize.pipeline import canonicalize
 
@@ -487,8 +411,6 @@ def test_wavefront_skew_five_point_absorbs_split_snapshot_through_full_pipeline(
     assert any(m.map.params[0].startswith(SKEW_P_PREFIX) for m in maps), (
         f"expected a parallel wavefront p-Map; got maps={[m.map.params for m in maps]}"
     )
-    # The absorbed snapshot must be gone -- no ``_split_snap`` access node, copy,
-    # nor descriptor survives (the terminal SimplifyPass runs ArrayElimination).
     snap_nodes = [
         n for n, _ in sdfg.all_nodes_recursive() if isinstance(n, nodes.AccessNode) and n.data.endswith("_split_snap")
     ]
@@ -497,16 +419,6 @@ def test_wavefront_skew_five_point_absorbs_split_snapshot_through_full_pipeline(
         f"snapshot descriptor not eliminated: {[n for n in sdfg.arrays if n.endswith('_split_snap')]}"
     )
 
-
-def test_wavefront_skew_five_point_snapshot_absorb_value_preserving():
-    """The snapshot-absorbed, fully-canonicalized 5-point Gauss-Seidel reproduces
-    the sequential reference exactly (the forward reads must still see the old
-    value -- the diagonal schedule guarantees the writer runs on a later
-    diagonal). Checked under multiple sizes."""
-    from dace.transformation.passes.canonicalize.pipeline import canonicalize
-
-    sdfg = gauss_seidel_5pt.to_sdfg(simplify=True)
-    canonicalize(sdfg, validate=True, target="cpu")
     csdfg = sdfg.compile()
     for n in (8, 13, 32):
         rng = np.random.default_rng(n)
@@ -818,25 +730,9 @@ def row_stencil_diagonal_read(aa: dace.float64[N, N], bb: dace.float64[N, N]):
             aa[i, j] = aa[i - 1, j - 1] + bb[i, j]
 
 
-@pytest.mark.parametrize("prog", [row_stencil_forward_read, row_stencil_diagonal_read])
-def test_sequential_outer_parallel_inner_row_stencil_lifts_inner_to_map(prog):
-    """Counter-cases of the wavefront family: an in-place stencil that writes row ``i`` and
-    reads only row ``i-1`` carries on the OUTER axis alone, so the inner ``j`` is DOALL and an
-    axis-aligned schedule already extracts all the parallelism -- ``WavefrontSkew`` correctly
-    refuses (``tau = (1, 0)`` is legal). The pipeline must then actually deliver that Map: the
-    per-dimension disjointness proof has to see that read row ``i-1`` can never be write row
-    ``i``, which needs the enclosing iterator to count as FIXED while the inner loop runs.
-    Both shapes previously canonicalized to two fully sequential loops and ZERO maps.
-    """
-    sdfg, loops, maps = _canon_structure(prog)
-    assert len(maps) >= 1, f"inner j must lift to a parallel Map; got maps={len(maps)} loops={len(loops)}"
-    assert len(loops) == 1, f"only the carried outer i may stay sequential; got {[l.loop_variable for l in loops]}"
-
-
-def test_row_stencil_forward_read_value_preserving():
-    """The lane-crossing read ``a[i-1, j+1]`` must keep its sequential outer axis: hoisting the
-    ``j`` Map OUT of the ``i`` loop would let lane ``j`` read what lane ``j+1`` writes one
-    iteration earlier."""
+def test_row_stencil_forward_read_lifts_inner_and_preserves_values():
+    """An in-place stencil carrying only on the outer axis keeps the outer ``i`` sequential,
+    lifts the inner ``j`` to a parallel Map, and preserves values."""
     n = 12
     rng = np.random.default_rng(1719)
     a0 = rng.standard_normal((n, n))
@@ -845,14 +741,15 @@ def test_row_stencil_forward_read_value_preserving():
         for j in range(0, n - 1):
             ref[i, j] = ref[i, j] + ref[i - 1, j] + ref[i - 1, j + 1]
 
-    sdfg, _loops_, maps = _canon_structure(row_stencil_forward_read)
-    assert len(maps) >= 1
+    sdfg, loops, maps = _canon_structure(row_stencil_forward_read)
+    assert len(maps) >= 1, f"inner j must lift to a parallel Map; got maps={len(maps)} loops={len(loops)}"
+    assert len(loops) == 1, f"only the carried outer i may stay sequential; got {[l.loop_variable for l in loops]}"
     got = a0.copy()
     sdfg(a=got, N=n)
     assert np.allclose(got, ref)
 
 
-def test_row_stencil_diagonal_read_value_preserving():
+def test_row_stencil_diagonal_read_lifts_inner_and_preserves_values():
     n = 12
     rng = np.random.default_rng(119)
     aa0 = rng.standard_normal((n, n))
@@ -862,8 +759,9 @@ def test_row_stencil_diagonal_read_value_preserving():
         for j in range(1, n):
             ref[i, j] = ref[i - 1, j - 1] + bb0[i, j]
 
-    sdfg, _loops_, maps = _canon_structure(row_stencil_diagonal_read)
-    assert len(maps) >= 1
+    sdfg, loops, maps = _canon_structure(row_stencil_diagonal_read)
+    assert len(maps) >= 1, f"inner j must lift to a parallel Map; got maps={len(maps)} loops={len(loops)}"
+    assert len(loops) == 1, f"only the carried outer i may stay sequential; got {[l.loop_variable for l in loops]}"
     got = aa0.copy()
     sdfg(aa=got, bb=bb0.copy(), N=n)
     assert np.allclose(got, ref)
@@ -1356,24 +1254,17 @@ def test_wavefront_skew_refuses_a_dynamic_map_input_in_a_statement():
 
 if __name__ == "__main__":
     test_wavefront_skew_rewrites_to_skewed_iterators_modified_inner_lifted_to_map()
-    test_wavefront_skew_value_preserving()
-    test_wavefront_skew_then_l2m_parallelises_inner()
     test_wavefront_skew_accepts_symbolic_offsets()
     test_wavefront_skew_emits_runtime_guard_for_unannotated_symbol()
     test_wavefront_skew_refuses_when_inner_already_parallel()
     with tempfile.TemporaryDirectory() as tmp:
         test_wavefront_skew_runtime_guard_traps_on_violation(pathlib.Path(tmp))
     test_wavefront_skew_steep_gauss_seidel_lifts_inner_to_map()
-    test_wavefront_skew_steep_gauss_seidel_value_preserving()
-    test_wavefront_skew_steep_then_l2m_keeps_one_sequential_loop()
     for di, dj in ((0, 1), (1, 0), (1, -1), (-1, 1), (-1, -1)):
         test_a_third_neighbour_read_in_either_direction_keeps_the_values(di, dj)
     test_wavefront_skew_five_point_gauss_seidel_forward_reads_lifts_to_map()
-    test_wavefront_skew_five_point_gauss_seidel_value_preserving()
     test_wavefront_skew_fires_on_nussinov_through_full_pipeline()
-    test_wavefront_skew_nussinov_value_preserving_through_full_pipeline()
     test_wavefront_skew_five_point_absorbs_split_snapshot_through_full_pipeline()
-    test_wavefront_skew_five_point_snapshot_absorb_value_preserving()
     test_split_snapshot_window_accepts_a_narrowed_copy_but_demands_identity_indexing()
     test_a_snapshot_with_another_reader_is_not_absorbed()
     test_wavefront_skew_symbolic_positive_forward_read_value_preserving()
@@ -1383,10 +1274,8 @@ if __name__ == "__main__":
     test_wavefront_skew_refuses_nest_threading_a_one_element_accumulator()
     for assignments in ({"y": "a[i - 1, j + 2]"}, {"y": "x", "x": "a[i, j]"}):
         test_wavefront_skew_refuses_nest_carrying_a_value_through_an_interstate_edge(assignments)
-    for prog in (row_stencil_forward_read, row_stencil_diagonal_read):
-        test_sequential_outer_parallel_inner_row_stencil_lifts_inner_to_map(prog)
-    test_row_stencil_forward_read_value_preserving()
-    test_row_stencil_diagonal_read_value_preserving()
+    test_row_stencil_forward_read_lifts_inner_and_preserves_values()
+    test_row_stencil_diagonal_read_lifts_inner_and_preserves_values()
     for prog, interchangeable in ((same_lane_carry, True), (lane_crossing_carry, False)):
         test_move_loop_into_map_refuses_lane_crossing_carry(prog, interchangeable)
     test_seidel_2d_ij_wavefront_skews_with_rebased_origins()

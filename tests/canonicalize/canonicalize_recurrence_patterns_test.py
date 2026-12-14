@@ -127,22 +127,9 @@ def _diagonally_dominant_tridiag(n, k, rng):
     return a, b, c, d
 
 
-def test_thomas_solve_value_preserving():
-    n, k = 5, 6
-    rng = np.random.default_rng(20)
-    a, b, c, d = _diagonally_dominant_tridiag(n, k, rng)
-    exp = _thomas_oracle(a, b, c, d)
-    sdfg = thomas_solve.to_sdfg(simplify=True)
-    canonicalize(sdfg, validate=True)
-    sdfg.validate()
-    x = np.zeros((n, k))
-    sdfg(a=a.copy(), b=b.copy(), c=c.copy(), d=d.copy(), x=x, N=n, K=k)
-    assert np.allclose(x, exp), "Thomas solve mis-canonicalized (carried vertical axis likely parallelized)"
-
-
-def test_thomas_solve_keeps_vertical_axis_sequential():
-    """The two ``jk`` sweeps are loop-carried, so both must still be ``LoopRegion`` s over ``K``
-    after canonicalize, with only the independent ``jc`` axis lifted to a Map."""
+def test_thomas_solve():
+    """Both carried ``jk`` sweeps stay sequential ``LoopRegion``s over ``K``, only the
+    independent ``jc`` axis maps, and execution matches the sequential oracle."""
     sdfg = thomas_solve.to_sdfg(simplify=True)
     canonicalize(sdfg, validate=True)
     sdfg.validate()
@@ -150,8 +137,15 @@ def test_thomas_solve_keeps_vertical_axis_sequential():
     assert len(carried_axis_loops(sdfg, "K")) == 2, (
         "a jk sweep was lifted to a Map -- parallelizing a Thomas sweep is a correctness bug"
     )
-    # cp and dp's zero init is a fill map now (fills stay maps): it reads nothing and carries no recurrence
     assert _work_maps(sdfg) == 1, f"only the independent jc axis may map; got {_work_maps(sdfg)} maps"
+
+    n, k = 5, 6
+    rng = np.random.default_rng(20)
+    a, b, c, d = _diagonally_dominant_tridiag(n, k, rng)
+    exp = _thomas_oracle(a, b, c, d)
+    x = np.zeros((n, k))
+    sdfg(a=a.copy(), b=b.copy(), c=c.copy(), d=d.copy(), x=x, N=n, K=k)
+    assert np.allclose(x, exp), "Thomas solve mis-canonicalized (carried vertical axis likely parallelized)"
 
 
 # Vertical flux prefix-scan / sedimentation
@@ -180,28 +174,23 @@ def _prefix_scan_oracle(fall):
     return flux
 
 
-def test_vertical_flux_prefix_scan_value_preserving():
-    n, k = 7, 8
-    rng = np.random.default_rng(21)
-    fall = rng.uniform(0.0, 1.0, (n, k))
-    exp = _prefix_scan_oracle(fall)
-    sdfg = vertical_flux_prefix_scan.to_sdfg(simplify=True)
-    canonicalize(sdfg, validate=True)
-    sdfg.validate()
-    flux = np.zeros((n, k))
-    sdfg(fall=fall.copy(), flux=flux, N=n, K=k)
-    assert np.allclose(flux, exp), "prefix-scan mis-canonicalized (carried level axis likely parallelized)"
-
-
-def test_vertical_flux_prefix_scan_keeps_level_axis_sequential():
-    """The downward ``k`` accumulation is loop-carried and must stay a
-    ``LoopRegion`` after canonicalize."""
+def test_vertical_flux_prefix_scan():
+    """The downward ``k`` accumulation stays a sequential ``LoopRegion``, only the column axis
+    maps, and execution matches the sequential oracle."""
     sdfg = vertical_flux_prefix_scan.to_sdfg(simplify=True)
     canonicalize(sdfg, validate=True)
     sdfg.validate()
     assert _nloops(sdfg) == 1, f"exactly the carried level sweep may survive, got {_nloops(sdfg)}"
     assert len(carried_axis_loops(sdfg, "K")) == 1, "the carried level accumulation was lifted to a Map"
     assert _nmaps(sdfg) == 1, f"only the independent column axis may map; got {_nmaps(sdfg)} maps"
+
+    n, k = 7, 8
+    rng = np.random.default_rng(21)
+    fall = rng.uniform(0.0, 1.0, (n, k))
+    exp = _prefix_scan_oracle(fall)
+    flux = np.zeros((n, k))
+    sdfg(fall=fall.copy(), flux=flux, N=n, K=k)
+    assert np.allclose(flux, exp), "prefix-scan mis-canonicalized (carried level axis likely parallelized)"
 
 
 # Loop-carried scratch SLOT across a fully unrolled loop

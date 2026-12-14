@@ -5,41 +5,6 @@ import dace
 from tests.utils import GPUStreamPipeline, stream_syncs
 
 
-def _build_simple_three_state_sdfg() -> dace.SDFG:
-    """Simpler ``cpu_pre -> gpu_mid -> cpu_post`` SDFG; ``gpu_mid`` wraps the GPU kernel
-    in a NestedSDFG so the outer state has no GPU-Device map of its own."""
-    sdfg = dace.SDFG("three_state_cpu_gpu_cpu")
-    sdfg.add_array("A", [16], dace.float32, storage=dace.dtypes.StorageType.GPU_Global)
-    sdfg.add_array("B", [16], dace.float32, storage=dace.dtypes.StorageType.GPU_Global)
-    sdfg.add_array("host_in", [1], dace.float32)
-    sdfg.add_array("host_out", [1], dace.float32)
-
-    cpu_pre = sdfg.add_state("cpu_pre", is_start_block=True)
-    t_pre = cpu_pre.add_tasklet("host_init", {}, {"__out": dace.pointer(dace.float32)}, "__out = 1.0")
-    cpu_pre.add_edge(t_pre, "__out", cpu_pre.add_write("host_in"), None, dace.Memlet("host_in[0]"))
-
-    gpu_mid = sdfg.add_state("gpu_mid")
-    inner = dace.SDFG("inner_kernel_build_simple_three_state_sdfg")
-    inner.add_array("a_in", [16], dace.float32, storage=dace.dtypes.StorageType.GPU_Global)
-    inner.add_array("b_out", [16], dace.float32, storage=dace.dtypes.StorageType.GPU_Global)
-    inner_st = inner.add_state("inner_state")
-    me, mx = inner_st.add_map("gpu_map", dict(i="0:16"), schedule=dace.dtypes.ScheduleType.GPU_Device)
-    kt = inner_st.add_tasklet("mul2", {"_a": dace.float32}, {"_b": dace.float32}, "_b = _a * 2.0")
-    inner_st.add_memlet_path(inner_st.add_read("a_in"), me, kt, dst_conn="_a", memlet=dace.Memlet("a_in[i]"))
-    inner_st.add_memlet_path(kt, mx, inner_st.add_write("b_out"), src_conn="_b", memlet=dace.Memlet("b_out[i]"))
-    nsdfg_node = gpu_mid.add_nested_sdfg(inner, {"a_in": None}, {"b_out": None}, {})
-    gpu_mid.add_edge(gpu_mid.add_read("A"), None, nsdfg_node, "a_in", dace.Memlet("A[0:16]"))
-    gpu_mid.add_edge(nsdfg_node, "b_out", gpu_mid.add_write("B"), None, dace.Memlet("B[0:16]"))
-
-    cpu_post = sdfg.add_state("cpu_post")
-    t_post = cpu_post.add_tasklet("host_fin", {}, {"__out": dace.pointer(dace.float32)}, "__out = 9.0")
-    cpu_post.add_edge(t_post, "__out", cpu_post.add_write("host_out"), None, dace.Memlet("host_out[0]"))
-
-    sdfg.add_edge(cpu_pre, gpu_mid, dace.InterstateEdge())
-    sdfg.add_edge(gpu_mid, cpu_post, dace.InterstateEdge())
-    return sdfg
-
-
 def _build_failed_validation_shape() -> dace.SDFG:
     """``cpu_pre -> gpu_kernel_state -> cpu_post``; ``gpu_kernel_state`` carries a
     ``GPU_Device`` map containing a ``GPU_ThreadBlock`` map and a ``NestedSDFG``."""
