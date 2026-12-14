@@ -701,6 +701,32 @@ class Tasklet(CodeNode):
         return self.has_side_effects(sdfg)
 
     def infer_connector_types(self, sdfg, state):
+        # If a MLIR tasklet, simply read out the types (it's explicit)
+        if self.code.language == dtypes.Language.MLIR:
+            # Inline import because mlir.utils depends on pyMLIR which may not be installed
+            # Doesn't cause crashes due to missing pyMLIR if a MLIR tasklet is not present
+            from dace.codegen.targets.mlir import utils
+
+            mlir_ast = utils.get_ast(self.code.code)
+            mlir_is_generic = utils.is_generic(mlir_ast)
+            mlir_entry_func = utils.get_entry_func(mlir_ast, mlir_is_generic)
+
+            mlir_result_type = utils.get_entry_result_type(mlir_entry_func, mlir_is_generic)
+            mlir_out_name = next(iter(self.out_connectors.keys()))
+
+            if self.out_connectors[mlir_out_name] is None or self.out_connectors[mlir_out_name].ctype == "void":
+                self.out_connectors[mlir_out_name] = utils.get_dace_type(mlir_result_type)
+            elif self.out_connectors[mlir_out_name] != utils.get_dace_type(mlir_result_type):
+                warnings.warn("Type mismatch between MLIR tasklet out connector and MLIR code")
+
+            for mlir_arg in utils.get_entry_args(mlir_entry_func, mlir_is_generic):
+                if self.in_connectors[mlir_arg[0]] is None or self.in_connectors[mlir_arg[0]].ctype == "void":
+                    self.in_connectors[mlir_arg[0]] = utils.get_dace_type(mlir_arg[1])
+                elif self.in_connectors[mlir_arg[0]] != utils.get_dace_type(mlir_arg[1]):
+                    warnings.warn("Type mismatch between MLIR tasklet in connector and MLIR code")
+
+            return
+
         # If a Python tasklet, use type inference to figure out all None output
         # connectors
         if all(cval.type is not None for cval in self.out_connectors.values()):

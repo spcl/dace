@@ -330,6 +330,7 @@ def has_module(name: str) -> bool:
 _MARKER_NEEDS = {
     "ai": lambda: "ANTHROPIC_API_KEY" in os.environ,
     "arm_cross": lambda: platform.machine() == "aarch64" or shutil.which("aarch64-linux-gnu-g++") is not None,
+    "mlir": lambda: shutil.which("mlir-opt") is not None,
     "scalapack": lambda: int(os.environ.get("OMPI_COMM_WORLD_SIZE", "1")) > 1,
     "sve": lambda: platform.machine() == "aarch64",
     "tensorflow": lambda: has_module("tensorflow"),
