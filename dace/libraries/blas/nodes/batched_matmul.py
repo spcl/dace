@@ -659,8 +659,8 @@ def cuda_ctype(dtype: dtypes.typeclass) -> str:
 
 
 @dace.library.expansion
-class ExpandBatchedMatMulGPUBLAS(ExpandTransformation):
-    environments = []
+class ExpandBatchedMatMulCuBLAS(ExpandTransformation):
+    environments = [environments.cublas.cuBLAS]
 
     @classmethod
     def gathered_expansion(cls, node, state, sdfg):
@@ -928,11 +928,6 @@ dace::blas::CheckCublasError({routine}(__dace_cublas_handle, CUBLAS_OP_{ta}, CUB
         # End of copy to GPU
 
         return tasklet
-
-
-@dace.library.expansion
-class ExpandBatchedMatMulCuBLAS(ExpandBatchedMatMulGPUBLAS):
-    environments = [environments.cublas.cuBLAS]
 
 
 ExpandBatchedMatMulHipBLAS = hip_dialect.hip_expansion(

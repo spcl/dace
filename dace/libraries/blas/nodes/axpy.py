@@ -157,13 +157,13 @@ class ExpandAxpyMKL(ExpandTransformation):
 
 
 @dace.library.expansion
-class ExpandAxpyGPUBLAS(ExpandTransformation):
+class ExpandAxpyCuBLAS(ExpandTransformation):
     """cuBLAS ``cublas?axpy(handle, n, &alpha, X, incX, Y, incY)`` with a prior ``copy`` into ``_res``."""
 
-    environments = []
+    environments = [environments.cublas.cuBLAS]
 
-    @classmethod
-    def expansion(cls, node, parent_state, parent_sdfg, **kwargs):
+    @staticmethod
+    def expansion(node, parent_state, parent_sdfg, **kwargs):
         node.validate(parent_sdfg, parent_state)
         x_outer = parent_sdfg.arrays[next(parent_state.in_edges_by_connector(node, "_x")).data.data]
         dtype = x_outer.dtype.base_type
@@ -177,7 +177,7 @@ class ExpandAxpyGPUBLAS(ExpandTransformation):
             return ExpandAxpyVectorized.expansion(node, parent_state, parent_sdfg, **kwargs)
         sx, sy = _axpy_strides(node, parent_sdfg, parent_state)
         n, a = node.n, node.a
-        code = cls.environments[0].handle_setup_code(node)
+        code = environments.cublas.cuBLAS.handle_setup_code(node)
         code += blas_helpers.cublas_host_scalar_mode(
             f"""
         {dtype.ctype} __alpha = {dtype.ctype}({a});
@@ -188,11 +188,6 @@ class ExpandAxpyGPUBLAS(ExpandTransformation):
         return dace.sdfg.nodes.Tasklet(
             node.name, node.in_connectors, node.out_connectors, code, language=dace.dtypes.Language.CPP
         )
-
-
-@dace.library.expansion
-class ExpandAxpyCuBLAS(ExpandAxpyGPUBLAS):
-    environments = [environments.cublas.cuBLAS]
 
 
 ExpandAxpyHipBLAS = hip_dialect.hip_expansion(

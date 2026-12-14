@@ -209,11 +209,11 @@ class ExpandGemvCUDABlock(ExpandTransformation):
 
 
 @dace.library.expansion
-class ExpandGemvGPUBLAS(ExpandTransformation):
-    environments = []
+class ExpandGemvCuBLAS(ExpandTransformation):
+    environments = [environments.cublas.cuBLAS]
 
-    @classmethod
-    def expansion(cls, node: "Gemv", state, sdfg, m=None, n=None, **kwargs):
+    @staticmethod
+    def expansion(node: "Gemv", state, sdfg, m=None, n=None, **kwargs):
         node.validate(sdfg, state)
 
         (
@@ -260,7 +260,7 @@ class ExpandGemvGPUBLAS(ExpandTransformation):
         # dace::complex128 pointers, which do not convert to cuDoubleComplex*.
         scal_func = func + "scal"
         func += "gemv"
-        call_prefix = cls.environments[0].handle_setup_code(node)
+        call_prefix = environments.cublas.cuBLAS.handle_setup_code(node)
         call_suffix = ""
 
         # Alpha and beta go in as host values, under host pointer mode for this call: under device mode rocBLAS
@@ -459,11 +459,6 @@ class ExpandGemvPBLAS(ExpandTransformation):
             sdfg = _gemNv_pblas.to_sdfg(simplify=False)
         sdfg.simplify()
         return sdfg
-
-
-@dace.library.expansion
-class ExpandGemvCuBLAS(ExpandGemvGPUBLAS):
-    environments = [environments.cublas.cuBLAS]
 
 
 ExpandGemvHipBLAS = hip_dialect.hip_expansion(
