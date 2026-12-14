@@ -7,7 +7,7 @@ import copy
 import re
 import time
 import warnings
-from collections.abc import Callable, Container, Generator, Iterable, Mapping, Sequence
+from collections.abc import Callable, Collection, Container, Generator, Iterable, Mapping, Sequence
 from typing import Any, Optional
 
 import numpy
@@ -1536,7 +1536,9 @@ def has_dynamic_map_inputs(state: SDFGState, map_entry: nd.MapEntry) -> bool:
     return len(dynamic_map_inputs(state, map_entry)) > 0
 
 
-def is_parallel(state: SDFGState, node: nd.Node | None = None) -> bool:
+def is_parallel(
+    state: SDFGState, node: nd.Node | None = None, schedules: Collection[dtypes.ScheduleType] | None = None
+) -> bool:
     """
     Returns True if a node or state are contained within a parallel
     section.
@@ -1544,22 +1546,26 @@ def is_parallel(state: SDFGState, node: nd.Node | None = None) -> bool:
     :param state: The state to test.
     :param node: An optional node in the state to test. If None, only checks
                  state.
+    :param schedules: The schedules that count as parallel. By default every schedule but ``Sequential`` does.
     :return: True if the state or node are located within a map scope that
-             is scheduled to run in parallel, False otherwise.
+             is scheduled to run in parallel, False otherwise. Scopes of the SDFGs nesting the state's SDFG count.
     """
-    if node is not None:
-        sdict = state.scope_dict()
-        curnode = node
-        while curnode is not None:
-            curnode = sdict[curnode]
-            if curnode.schedule != dtypes.ScheduleType.Sequential:
-                return True
-    if state.parent.parent is not None:
-        # Find nested SDFG node and continue recursion
-        nsdfg_node = next(n for n in state.parent.parent if isinstance(n, nd.NestedSDFG) and n.sdfg == state.parent)
-        return is_parallel(state.parent.parent, nsdfg_node)
-
-    return False
+    while True:
+        if node is not None:
+            sdict = state.scope_dict()
+            scope = sdict[node]
+            while scope is not None:
+                if (
+                    (scope.schedule in schedules)
+                    if schedules is not None
+                    else (scope.schedule != dtypes.ScheduleType.Sequential)
+                ):
+                    return True
+                scope = sdict[scope]
+        nsdfg_node = state.sdfg.parent_nsdfg_node
+        if nsdfg_node is None:
+            return False
+        state, node = state.sdfg.parent, nsdfg_node
 
 
 def find_input_arraynode(graph, edge):

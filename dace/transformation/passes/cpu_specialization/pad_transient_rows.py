@@ -35,8 +35,8 @@ SET_PERIOD_BYTES = 4096
 def row_major(desc: data.Array) -> bool:
     """Whether ``desc`` has the plain row-major layout, without padding or offset."""
     strides, total = desc.strides_from_layout(*reversed(range(len(desc.shape))))
-    same = all(symbolic.simplify(a - b) == 0 for a, b in zip(desc.strides, strides, strict=True))
-    return same and symbolic.simplify(desc.total_size - total) == 0 and desc.start_offset == 0
+    same = all(symbolic.provably_equal(a, b) for a, b in zip(desc.strides, strides, strict=True))
+    return same and symbolic.provably_equal(desc.total_size, total) and desc.start_offset == 0
 
 
 def may_alias(desc: data.Array) -> bool:

@@ -57,7 +57,6 @@ from dace.subsets import Range
 from dace.transformation import helpers as xfh
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation.dataflow.warp_tiling import bind_lane_symbol
-from dace.transformation.interstate.move_loop_into_map import same_value
 from dace.transformation.passes.gpu_specialization.block_tile_kernels import barrier, is_kernel, lane_strided_hint
 from dace.transformation.passes.move_array_out_of_kernel import move_array, plan_lift
 
@@ -92,14 +91,14 @@ class Refused(Exception):
 def column_dims(desc: data.Data, extent) -> list[int]:
     if not isinstance(desc, data.Array):
         return []
-    return [i for i, size in enumerate(desc.shape) if same_value(size, extent)]
+    return [i for i, size in enumerate(desc.shape) if symbolic.provably_equal(size, extent)]
 
 
 def lane_axis(entry: nodes.MapEntry, extent) -> int | None:
     """The parameter of ``entry`` that walks ``extent`` columns with unit step, the innermost such one."""
     found = None
     for i, (begin, end, step) in enumerate(entry.map.range):
-        if step == 1 and same_value(end - begin + 1, extent):
+        if step == 1 and symbolic.provably_equal(end - begin + 1, extent):
             found = i
     return found
 
@@ -117,7 +116,7 @@ def column_extent(state: SDFGState, kernel: nodes.MapEntry) -> Any | None:
             extent = symbolic.simplify(as_expr(end - begin + 1))
             if step != 1 or is_small or (extent.is_Number and extent < 32):
                 continue
-            key = next((k for k in counts if same_value(k, extent)), extent)
+            key = next((k for k in counts if symbolic.provably_equal(k, extent)), extent)
             counts[key] = counts.get(key, 0) + 1
     return max(counts, key=counts.get) if counts else None
 
@@ -194,7 +193,7 @@ def written_containers(region: Region, state: SDFGState, kernel: nodes.MapEntry)
 
 def full_columns(subset: Range, dim: int, extent) -> bool:
     begin, end, step = subset[dim]
-    return begin == 0 and step == 1 and same_value(end, extent - 1)
+    return begin == 0 and step == 1 and symbolic.provably_equal(end, extent - 1)
 
 
 def lane_column(subset: Range, dim: int, param: str, begin) -> bool:
@@ -203,7 +202,7 @@ def lane_column(subset: Range, dim: int, param: str, begin) -> bool:
     for i, (lo, hi, step) in enumerate(subset):
         mentions = p in symbolic.pystr_to_symbolic(lo).free_symbols | symbolic.pystr_to_symbolic(hi).free_symbols
         if i == dim:
-            if not (same_value(lo, hi) and same_value(lo, p - begin)):
+            if not (symbolic.provably_equal(lo, hi) and symbolic.provably_equal(lo, p - begin)):
                 return False
         elif mentions:
             return False
@@ -385,7 +384,7 @@ def check_nested_column(node: nodes.NestedSDFG, name: str, param, begin, extent)
     only."""
     inner = node.sdfg
     dims = column_dims(inner.arrays[name], extent)
-    lanes = [sym for sym, value in node.symbol_mapping.items() if same_value(value, param)]
+    lanes = [sym for sym, value in node.symbol_mapping.items() if symbolic.provably_equal(value, param)]
     if len(dims) != 1 or not lanes:
         raise Refused(f"nested SDFG {node.label} reaches '{name}' by no lane symbol")
     for state in inner.states():
@@ -413,7 +412,8 @@ def check_nested_column(node: nodes.NestedSDFG, name: str, param, begin, extent)
         codes = [edge.data.condition.as_string, *edge.data.assignments.values()]
         indices = [index for code in codes for index in subscripts(code, name)]
         if not all(
-            index is not None and any(same_value(index[dims[0]], symbolic.symbol(lane) - begin) for lane in lanes)
+            index is not None
+            and any(symbolic.provably_equal(index[dims[0]], symbolic.symbol(lane) - begin) for lane in lanes)
             for index in indices
         ):
             raise Refused(f"nested SDFG {node.label} reads '{name}' off its lane's column in its control flow")
@@ -429,7 +429,7 @@ def indexes_lane_column(edge, dim: int, lanes: list[str], begin) -> bool:
     return bool(indices) and all(
         index is not None
         and len(index) > dim
-        and any(same_value(index[dim], symbolic.symbol(lane) - begin) for lane in lanes)
+        and any(symbolic.provably_equal(index[dim], symbolic.symbol(lane) - begin) for lane in lanes)
         for index in indices
     )
 
@@ -598,7 +598,7 @@ def apply_lanes(state: SDFGState, kernel: nodes.MapEntry, region: Region, plan: 
     One chunk and chunked contract the per-thread buffers to the lane's column: the lane reuses its copy per chunk.
     """
     lanes = lane_count(region.extent)
-    one_chunk = same_value(region.extent, lanes)
+    one_chunk = symbolic.provably_equal(region.extent, lanes)
     body = kernel_body(state, kernel)
     strided = not one_chunk and (bool(plan.fences) or body is None)
     lifted = OrderedSet(plan.buffers) if strided else OrderedSet()

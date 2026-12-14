@@ -430,9 +430,7 @@ def same_size(first: Iterable[symbolic.SymbolicType], second: Iterable[symbolic.
     first, second = tuple(first), tuple(second)
     if first == second:
         return True
-    return len(first) == len(second) and all(
-        a == b or symbolic.simplify(a - b) == 0 for a, b in zip(first, second, strict=True)
-    )
+    return len(first) == len(second) and all(symbolic.provably_equal(a, b) for a, b in zip(first, second, strict=True))
 
 
 def squeezed_coordinates(subset: subsets.Range, size: Iterable[symbolic.SymbolicType]) -> list[symbolic.SymbolicType]:

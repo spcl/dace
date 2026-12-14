@@ -50,7 +50,7 @@ class MapInterchange(transformation.SingleStateTransformation):
         qlo, qhi, qstep = inner.range[0]
         # The parameters are names, but the bounds spell them at the dtype the maps declare.
         p = symbolic.resolve_symbol(outer.params[0], symbolic.symbols_in([qlo]))
-        if symbolic.simplify(pstep - 1) != 0 or symbolic.simplify(qstep - 1) != 0:
+        if not symbolic.provably_equal(pstep, 1) or not symbolic.provably_equal(qstep, 1):
             return None
         # The outer range must not lean on the inner parameter, and the inner END must not lean on
         # the outer one: this rewrite inverts a lower bound, nothing else.

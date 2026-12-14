@@ -204,7 +204,7 @@ def row_major_distinct(index: sympy.Expr, names: list[str], ranges: dict[str, An
     extents = {name: symbolic.simplify(ranges[name][1] - ranges[name][0] + 1) for name in names}
     return any(
         strides[order[0]].is_positive
-        and all(symbolic.simplify(strides[b] - strides[a] * extents[a]) == 0 for a, b in zip(order, order[1:]))
+        and all(symbolic.provably_equal(strides[b], strides[a] * extents[a]) for a, b in zip(order, order[1:]))
         for order in itertools.permutations(names)
     )
 
@@ -216,7 +216,7 @@ def owned_by_iteration(subset: subsets.Subset, params: list[str], ranges: dict[s
     flattening of them (:func:`row_major_distinct`)."""
     owners: list[str] = []
     for begin, end, step in subset.ndrange():
-        if symbolic.simplify(begin - end) != 0:
+        if not symbolic.provably_equal(begin, end):
             return False
         index = symbolic.pystr_to_symbolic(begin)
         named = [s for s in index.free_symbols if str(s) in params]

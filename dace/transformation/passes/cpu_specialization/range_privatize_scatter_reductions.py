@@ -15,6 +15,7 @@ from typing import Any
 from dace import SDFG, Memlet, data, dtypes, properties, subsets, symbolic
 from dace.frontend import operations
 from dace.sdfg import nodes
+from dace.sdfg import utils as sdutil
 from dace.sdfg.state import (
     BreakBlock,
     ConditionalBlock,
@@ -27,6 +28,9 @@ from dace.sdfg.state import (
 from dace.sdfg.tasklet_utils import tasklet_assignment
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation import transformation
+
+#: The schedules whose maps run on several threads of a CPU.
+PARALLEL_CPU_SCHEDULES = (dtypes.ScheduleType.CPU_Multicore, dtypes.ScheduleType.CPU_Persistent)
 
 #: Operators the lowering combines: each has an identity and a ``wcr_fixed`` update.
 RANGE_PRIVATIZABLE_OPS = frozenset(
@@ -828,20 +832,6 @@ def scatter_index_sources(
         return None
 
 
-def _in_parallel_scope(state: SDFGState, node: nodes.Node) -> bool:
-    """Whether ``node`` runs inside a parallel CPU scope, in its SDFG or any SDFG that nests it."""
-    parallel = (dtypes.ScheduleType.CPU_Multicore, dtypes.ScheduleType.CPU_Persistent)
-    while state is not None:
-        scope = state.entry_node(node)
-        while scope is not None:
-            if isinstance(scope, nodes.MapEntry) and scope.map.schedule in parallel:
-                return True
-            scope = state.entry_node(scope)
-        sdfg = state.sdfg
-        node, state = sdfg.parent_nsdfg_node, sdfg.parent
-    return False
-
-
 def range_private_accumulators(state: SDFGState, map_entry: nodes.MapEntry) -> dict[str, tuple]:
     """``{accumulator: (reduction type, ScatterIndexSources)}`` of the scatters ``map_entry`` can range-privatize.
 
@@ -856,7 +846,7 @@ def range_private_accumulators(state: SDFGState, map_entry: nodes.MapEntry) -> d
         return {}
     if symbolic.issymbolic(m.omp_chunk_size) or int(m.omp_chunk_size) > 0:
         return {}
-    if _in_parallel_scope(state, map_entry):
+    if sdutil.is_parallel(state, map_entry, PARALLEL_CPU_SCHEDULES):
         return {}
     read = {
         e.src.data for e in state.in_edges(map_entry) if isinstance(e.src, nodes.AccessNode) and not e.data.is_empty()

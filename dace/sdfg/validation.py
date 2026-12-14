@@ -829,10 +829,7 @@ def loop_carry_expr_equal(first, second):
     """Whether two symbolic expressions are exactly equal (symbolic, never string compare)."""
     from dace import symbolic
 
-    try:
-        return bool(symbolic.simplify(first - second) == 0)
-    except Exception:
-        return False
+    return symbolic.provably_equal(first, second)
 
 
 def loop_carry_proves_le(small, big, sdfg):

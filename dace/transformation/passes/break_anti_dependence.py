@@ -495,7 +495,7 @@ class BreakAntiDependence(ppl.Pass):
         """Whether an iteration-time ``offset`` spans more than ``loop``'s whole unit-stride range: the access it
         reaches is one no iteration makes (``a[i] = a[i + N // 2]`` for ``i < N // 2``), so it never aliases."""
         start, end, stride = _smt_loop_bounds(loop)
-        if start is None or end is None or stride is None or symbolic.simplify(stride - 1) != 0:
+        if start is None or end is None or stride is None or not symbolic.provably_equal(stride, 1):
             return False
         if facts is None:
             facts = self.offset_facts(loop, None)

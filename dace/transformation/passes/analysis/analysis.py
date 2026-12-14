@@ -1553,7 +1553,7 @@ def covers_full_extent(subset: Range | None, desc: dt.Data) -> bool:
     if not isinstance(subset, Range) or len(subset) != len(desc.shape):
         return False
     for (rb, re, rstep), size in zip(subset.ranges, desc.shape):
-        if symbolic.simplify(rstep - 1) != 0:
+        if not symbolic.provably_equal(rstep, 1):
             return False
         if symbolic.simplify(rb) != 0:
             return False
@@ -1607,11 +1607,9 @@ def nested_sdfg_writes_exactly(edge: Edge[Memlet]) -> bool:
                 ):
                     continue
                 if all(
-                    symbolic.simplify(a - b) == 0
+                    symbolic.provably_equal(outer_form(i), o)
                     for inner_bound, outer_bound in zip(subset.ranges, outer.ranges)
-                    for a, b in (
-                        symbolic.equalize_symbols_across(outer_form(i), o) for i, o in zip(inner_bound, outer_bound)
-                    )
+                    for i, o in zip(inner_bound, outer_bound)
                 ):
                     return True
     return False

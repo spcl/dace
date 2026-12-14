@@ -181,7 +181,9 @@ class ExpandReducePure(pm.ExpandTransformation):
     def row_major(shape: list[SymbolicType | int], strides: list[SymbolicType | int]) -> bool:
         """Whether ``strides`` lay ``shape`` out as one row-major block: each axis steps over the whole of the next
         one, so element ``k`` of the flattened block sits at ``k * strides[-1]``."""
-        return all(simplify(strides[i] - strides[i + 1] * shape[i + 1]) == 0 for i in range(len(shape) - 1))
+        return all(
+            dace.symbolic.provably_equal(strides[i], strides[i + 1] * shape[i + 1]) for i in range(len(shape) - 1)
+        )
 
     #: Upper bound on the blocks of a whole-array device reduction: about seven per compute unit of
     #: an MI300X (304) and fifteen per SM of an H100 (132), enough to keep the loads in flight.

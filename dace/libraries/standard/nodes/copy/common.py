@@ -941,14 +941,6 @@ def _memory_engine_edges(node: nodes.Node, state: dace.SDFGState):
     return in_edges[0], out_edges[0]
 
 
-def _sym_equal(a: symbolic.SymExpr, b: symbolic.SymExpr) -> bool:
-    """True if ``a`` and ``b`` are provably equal."""
-    try:
-        return bool(symbolic.simplify(symbolic.pystr_to_symbolic(a) - symbolic.pystr_to_symbolic(b)) == 0)
-    except TypeError:
-        return False
-
-
 def _tma_order(strides: list[symbolic.SymExpr]) -> list[int] | None:
     """Dimension order with the contiguous dimension first
 
@@ -956,9 +948,9 @@ def _tma_order(strides: list[symbolic.SymExpr]) -> list[int] | None:
     the outermost dimension must have stride 1. If the given strides are neither C nor Fortran ordered, ``None``
     is returned.
     """
-    if _sym_equal(strides[-1], 1):
+    if symbolic.provably_equal(strides[-1], 1):
         return list(reversed(range(len(strides))))
-    if _sym_equal(strides[0], 1):
+    if symbolic.provably_equal(strides[0], 1):
         return list(range(len(strides)))
     return None
 
@@ -973,7 +965,7 @@ def _unclamp(size: symbolic.SymExpr, extents: list[symbolic.SymExpr]) -> symboli
 
     def drop_bound(*args):
         # make sure to keep clamps that are not due to array bounds
-        rest = [a for a in args if not any(_sym_equal(a, bound) for bound in bounds)]
+        rest = [a for a in args if not any(symbolic.provably_equal(a, bound) for bound in bounds)]
         return sympy.Min(*rest) if rest else bounds[0]
 
     size = symbolic.pystr_to_symbolic(size)
@@ -1027,14 +1019,14 @@ def memory_engine_geometry(node: nodes.Node, state: dace.SDFGState) -> tuple[Mem
     for desc in (gdesc, sdesc):
         if not isinstance(desc, data.Array) or isinstance(desc, data.View):
             return None, f"both sides must be (non-view) arrays (got {type(desc).__name__})"
-        if not _sym_equal(desc.start_offset, 0):
+        if not symbolic.provably_equal(desc.start_offset, 0):
             return None, "arrays with a start offset are not supported"
     if len(gdesc.shape) > MEMORY_ENGINE_MAX_RANK:
         return (
             None,
             f"MemoryEngineBulk only supports up to {MEMORY_ENGINE_MAX_RANK} dimensions (got {len(gdesc.shape)})",
         )
-    if any(not _sym_equal(step, 1) for subset in (gsubset, ssubset) for _, _, step in subset.ranges):
+    if any(not symbolic.provably_equal(step, 1) for subset in (gsubset, ssubset) for _, _, step in subset.ranges):
         return None, "strided (step != 1) copies are not supported"
 
     gorder = _tma_order(gdesc.strides)
@@ -1049,19 +1041,23 @@ def memory_engine_geometry(node: nodes.Node, state: dace.SDFGState) -> tuple[Mem
     # The memory engine writes/reads the box densely: the shared region must be the box, packed in TMA order
     # (a partial tile clamps the shared region to the global bounds as well)
     ssizes = [_unclamp(size, gdesc.shape) for size in ssubset.size_exact()]
-    sdims = [d for d in sorder if not _sym_equal(ssizes[d], 1)]
-    squeezed_box = [b for b in box if not _sym_equal(b, 1)]
-    if len(sdims) != len(squeezed_box) or any(not _sym_equal(ssizes[d], b) for d, b in zip(sdims, squeezed_box)):
+    sdims = [d for d in sorder if not symbolic.provably_equal(ssizes[d], 1)]
+    squeezed_box = [b for b in box if not symbolic.provably_equal(b, 1)]
+    if len(sdims) != len(squeezed_box) or any(
+        not symbolic.provably_equal(ssizes[d], b) for d, b in zip(sdims, squeezed_box)
+    ):
         return None, (
             f"the shared region {list(ssizes)} does not match the global box {list(gsizes)} "
             "(reshapes and transposes are not supported)"
         )
-    if len(sdims) > 1 and _sym_equal(gdesc.strides[-1], 1) != _sym_equal(sdesc.strides[-1], 1):
+    if len(sdims) > 1 and symbolic.provably_equal(gdesc.strides[-1], 1) != symbolic.provably_equal(
+        sdesc.strides[-1], 1
+    ):
         # The engine stores the box in the global array's order, so a differently ordered shared array would be transposed
         return None, "the global and shared arrays have different memory orders (transposes are not supported)"
     packed = 1
     for d in sdims:
-        if not _sym_equal(sdesc.strides[d], packed):
+        if not symbolic.provably_equal(sdesc.strides[d], packed):
             return None, f"the shared region of {sname} is not packed"
         packed *= ssizes[d]
 

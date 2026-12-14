@@ -15,6 +15,7 @@ from dace.libraries.blas.nodes.gemm import Gemm
 from dace.libraries.blas.nodes.matmul import MatMul, _get_matmul_operands, compile_time_extent, is_gemm_shape
 from dace.libraries.linalg.nodes.ttranspose import TensorTranspose
 from dace.sdfg import nodes
+from dace.sdfg import utils as sdutil
 from dace.sdfg.narrowing import as_range
 from dace.sdfg.state import LoopRegion, SDFGState, SymbolResolver
 from dace.transformation import helpers as xfh
@@ -71,21 +72,13 @@ def small_gemm_in_repeated_scope(node: nodes.Node, state: SDFGState) -> bool:
         except ValueError:
             return False
     elif isinstance(node, (Einsum, TensorTranspose)):
-        return under_parallel_map(node, state) and matmul_extents_small(state, node, SMALL_MATMUL_DIM)
+        return sdutil.is_parallel(state, node) and matmul_extents_small(state, node, SMALL_MATMUL_DIM)
     elif not isinstance(node, Gemm):
         return False
     if not matmul_extents_small(state, node, SMALL_MATMUL_DIM):
         return False
     return any(
         isinstance(scope, (nodes.MapEntry, LoopRegion))
-        for scope in xfh.get_parent_map_and_loop_scopes(state.sdfg, node, state)
-    )
-
-
-def under_parallel_map(node: nodes.Node, state: SDFGState) -> bool:
-    """Some map enclosing ``node`` (across nested-SDFG boundaries) is parallel, so it can be the kernel."""
-    return any(
-        isinstance(scope, nodes.MapEntry) and scope.map.schedule != dtypes.ScheduleType.Sequential
         for scope in xfh.get_parent_map_and_loop_scopes(state.sdfg, node, state)
     )
 
@@ -130,7 +123,7 @@ class SpecializeSmallGemms(ppl.Pass):
                 if (
                     isinstance(node, (MatMul, Einsum))
                     and small_gemm_in_repeated_scope(node, state)
-                    and (not on_gpu or under_parallel_map(node, state))
+                    and (not on_gpu or sdutil.is_parallel(state, node))
                 ):
                     node.expand(state)
                     expanded = True
@@ -141,7 +134,7 @@ class SpecializeSmallGemms(ppl.Pass):
             if self.device == dtypes.DeviceType.CPU and "rowwise" in type(node).implementations:
                 node.implementation = "rowwise"
                 node.schedule = dtypes.ScheduleType.Sequential
-            elif self.device == dtypes.DeviceType.GPU and isinstance(node, Gemm) and under_parallel_map(node, state):
+            elif self.device == dtypes.DeviceType.GPU and isinstance(node, Gemm) and sdutil.is_parallel(state, node):
                 node.implementation = "pure"
             elif isinstance(node, TensorTranspose):
                 node.implementation = "pure"

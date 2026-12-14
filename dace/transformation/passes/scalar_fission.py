@@ -226,15 +226,7 @@ def has_wcr_write(state: SDFGState, node: nd.AccessNode) -> bool:
 
 def axis_equal(a, b) -> bool:
     """Whether two ``(begin, end, step)`` axis ranges are provably identical."""
-    return all(symbolic_equal(x, y) for x, y in zip(a, b))
-
-
-def symbolic_equal(a, b) -> bool:
-    """Whether ``a`` and ``b`` are provably equal (their difference simplifies to 0)."""
-    try:
-        return bool(symbolic.simplify(a - b) == 0)
-    except (TypeError, AttributeError):
-        return False
+    return all(symbolic.provably_equal(x, y) for x, y in zip(a, b))
 
 
 def subsets_cover(writes: list, read, facts: symbolic.Facts) -> bool:
@@ -277,12 +269,12 @@ def subsets_cover(writes: list, read, facts: symbolic.Facts) -> bool:
     while progressed:
         progressed = False
         for i, (b, e) in enumerate(intervals):
-            if symbolic_equal(b, frontier):
+            if symbolic.provably_equal(b, frontier):
                 frontier = e + 1
                 intervals.pop(i)
                 progressed = True
                 break
-    return symbolic_equal(frontier, re_ + 1)
+    return symbolic.provably_equal(frontier, re_ + 1)
 
 
 def point_subsets_equal(a: subsets.Range, b: subsets.Range) -> bool:

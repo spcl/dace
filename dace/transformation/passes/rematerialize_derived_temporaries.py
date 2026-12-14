@@ -62,7 +62,7 @@ def point_of(sub: subsets.Subset | None) -> list[symbolic.SymbolicType] | None:
 
 def same_point(lhs: list[symbolic.SymbolicType], rhs: list[symbolic.SymbolicType]) -> bool:
     """Whether two point subsets address the same element."""
-    return len(lhs) == len(rhs) and all(symbolic.simplify(a - b) == 0 for a, b in zip(lhs, rhs))
+    return len(lhs) == len(rhs) and all(symbolic.provably_equal(a, b) for a, b in zip(lhs, rhs))
 
 
 def point_memlet(container: str, point: list[symbolic.SymbolicType]) -> Memlet:

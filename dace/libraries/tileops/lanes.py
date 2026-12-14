@@ -358,13 +358,6 @@ def resolve_gather_deps(idx_shape: Sequence[int | sympy.Basic], widths: Sequence
         or ``None`` when the shape cannot be reconciled with ``widths``.
     """
 
-    def extents_equal(a: int | sympy.Expr, b: int | sympy.Expr) -> bool:
-        """Symbolic-safe extent equality."""
-        try:
-            return bool(dace.symbolic.simplify(a - b) == 0)
-        except Exception:
-            return a == b
-
     idx_shape = tuple(idx_shape)
     K = len(widths)
     # Scalar gather index (no lane dep): the literal ``(1,)`` shape. A
@@ -380,7 +373,7 @@ def resolve_gather_deps(idx_shape: Sequence[int | sympy.Basic], widths: Sequence
     for d in range(K):
         if idx_shape[d] == 1 or has_one_marker(idx_shape[d]):
             continue  # broadcast dim -- not a dependency
-        if not extents_equal(idx_shape[d], widths[d]):
+        if not dace.symbolic.provably_equal(idx_shape[d], widths[d]):
             return None  # non-marker extent disagrees with the tile width
         deps.append(d)
     return tuple(deps)

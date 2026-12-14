@@ -5069,7 +5069,7 @@ class CPUCodeGen(TargetCodeGenerator):
         if node.map.schedule != dtypes.ScheduleType.CPU_Multicore or len(node.map.range) != 1:
             return False
         begin, end, step = node.map.range[0]
-        return symbolic.simplify(end - begin) == 0
+        return symbolic.provably_equal(end, begin)
 
     def _generate_MapExit(
         self,

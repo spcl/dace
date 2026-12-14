@@ -40,7 +40,6 @@ from dace.sdfg.state import BreakBlock, ConditionalBlock, ContinueBlock, LoopReg
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation.dataflow.map_fission import MapFission
 from dace.transformation.interstate import map_loop_interchange as mli
-from dace.transformation.interstate.move_loop_into_map import same_value
 from dace.transformation.passes.analysis import loop_analysis
 
 
@@ -155,8 +154,8 @@ def column_maximum(body: SDFG, init: SDFGState, loop: LoopRegion, carrier: str, 
     if (
         source not in body.arrays
         or body.arrays[source].transient
-        or not same_value(row0, 0)
-        or not same_value(col, param)
+        or not symbolic.provably_equal(row0, 0)
+        or not symbolic.provably_equal(col, param)
     ):
         return None
     writes = [(state, w) for state in loop_states(loop) for w in copies_into(state, carrier)]
@@ -165,13 +164,15 @@ def column_maximum(body: SDFG, init: SDFGState, loop: LoopRegion, carrier: str, 
     state, (row, col) = writes[0][0], writes[0][1][1]
     var = loop.loop_variable
     offset = symbolic.simplify(symbolic.pystr_to_symbolic(row) - symbolic.pystr_to_symbolic(var))
-    if not same_value(col, param) or var in {str(s) for s in offset.free_symbols}:
+    if not symbolic.provably_equal(col, param) or var in {str(s) for s in offset.free_symbols}:
         return None
     # The rows the fold reads are 1 .. R-1
     start, end = loop_analysis.get_init_assignment(loop), loop_analysis.get_loop_end(loop)
     if start is None or end is None or loop_analysis.get_loop_stride(loop) != 1:
         return None
-    if not same_value(start + offset, 1) or not same_value(end + offset, body.arrays[source].shape[0] - 1):
+    if not symbolic.provably_equal(start + offset, 1) or not symbolic.provably_equal(
+        end + offset, body.arrays[source].shape[0] - 1
+    ):
         return None
     branch = state.parent_graph
     guard = branch.parent_graph
@@ -188,7 +189,7 @@ def column_maximum(body: SDFG, init: SDFGState, loop: LoopRegion, carrier: str, 
             copied = copies_into(candidate, name)
             if len(copied) != 1 or copied[0][0] != source or copied[0][1] is None:
                 continue
-            if not all(same_value(a, b) for a, b in zip(copied[0][1], [row, col])):
+            if not all(symbolic.provably_equal(a, b) for a, b in zip(copied[0][1], [row, col])):
                 continue
             spelled = ast.dump(ast.parse(condition.as_string).body[0])
             if any(spelled == ast.dump(ast.parse(g.format(x=name, c=carrier)).body[0]) for g in MAX_GUARDS):

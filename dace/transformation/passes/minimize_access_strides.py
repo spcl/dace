@@ -523,7 +523,7 @@ def reverse_descending_maps(sdfg: SDFG) -> int | None:
                 symbols = SymbolResolver()
                 for dim, param in enumerate(entry.map.params):
                     begin, end, step = entry.map.range[dim]
-                    if symbolic.simplify(step - 1) != 0:
+                    if not symbolic.provably_equal(step, 1):
                         continue  # lo + hi - p only re-covers the range at unit stride
                     signs = access_coefficients(state, entry, param, symbols)
                     if not signs or any(required(s) > 0 for s in signs):

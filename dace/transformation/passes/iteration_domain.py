@@ -53,14 +53,10 @@ def exact_trip_count(begin: Any, end: Any, step: Any) -> Any:
     return symbolic.simplify(quotient + remainder // stride + 1)
 
 
-def same_trip_count(first: Any, second: Any) -> bool:
-    return symbolic.simplify(first - second) == 0
-
-
 def equal_trip_counts(first: Sequence[RangeTriple], second: Sequence[RangeTriple]) -> bool:
     """Whether two ranges have the same number of dimensions and the same trip count in each."""
     return len(first) == len(second) and all(
-        same_trip_count(exact_trip_count(*a), exact_trip_count(*b)) for a, b in zip(first, second)
+        symbolic.provably_equal(exact_trip_count(*a), exact_trip_count(*b)) for a, b in zip(first, second)
     )
 
 
@@ -96,7 +92,7 @@ def step_equivalent_maps(first: nodes.MapEntry, second: nodes.MapEntry) -> bool:
     second_ranges = list(second.map.range.ranges)
     if first_ranges == second_ranges or len(first_ranges) != len(second_ranges):
         return False
-    if any(not same_trip_count(a[0], b[0]) for a, b in zip(first_ranges, second_ranges)):
+    if any(not symbolic.provably_equal(a[0], b[0]) for a, b in zip(first_ranges, second_ranges)):
         return False
     return equal_trip_counts(first_ranges, second_ranges)
 

@@ -202,13 +202,6 @@ def renamed(expr, rename: dict[str, str]):
     return expr.subs({s: symbolic.symbol(rename[str(s)]) for s in expr.free_symbols if str(s) in rename})
 
 
-def same_value(a, b) -> bool:
-    """Whether two expressions (or their strings) are one value: their difference simplifies to zero once same-named
-    symbols are one."""
-    a, b = symbolic.equalize_symbols(symbolic.pystr_to_symbolic(a), symbolic.pystr_to_symbolic(b))
-    return symbolic.simplify(a - b) == 0
-
-
 def lane_signature(
     subset: sbs.Range, rename: dict[str, str], lanes: list[str], invariant: OrderedSet
 ) -> tuple[LaneDim, ...] | None:
@@ -220,7 +213,7 @@ def lane_signature(
         hit = [j for j, lane in enumerate(lanes) if lane in names_of(begin) | names_of(end)]
         if not hit:
             continue
-        if len(hit) != 1 or not same_value(begin, end):
+        if len(hit) != 1 or not symbolic.provably_equal(begin, end):
             return None
         lane = next(s for s in begin.free_symbols if str(s) == lanes[hit[0]])
         offset = symbolic.simplify(begin - lane)
@@ -240,12 +233,14 @@ def footprint_signature(
         return axis_footprint(subset, ref, invariant)
     dims = []
     for d, (begin, end, step) in enumerate(subset.ndrange()):
-        if same_value(begin, end):
+        if symbolic.provably_equal(begin, end):
             continue
         hit = [
             j
             for j, (rb, re, rs) in enumerate(ref)
-            if same_value(step, 1) and same_value(rs, 1) and same_value(end - begin, re - rb)
+            if symbolic.provably_equal(step, 1)
+            and symbolic.provably_equal(rs, 1)
+            and symbolic.provably_equal(end - begin, re - rb)
         ]
         if len(hit) != 1:
             return None
@@ -267,7 +262,9 @@ def axis_footprint(subset: sbs.Range, ref: sbs.Range, invariant: OrderedSet) -> 
         hit = [
             j
             for j, (rb, re, rs) in enumerate(ref)
-            if same_value(step, 1) and same_value(rs, 1) and same_value(end - begin, re - rb)
+            if symbolic.provably_equal(step, 1)
+            and symbolic.provably_equal(rs, 1)
+            and symbolic.provably_equal(end - begin, re - rb)
         ]
         if len(hit) > 1:
             return None
@@ -301,7 +298,7 @@ def view_keeps_lane(loop: LoopRegion, view: str, ref: sbs.Range, invariant: Orde
     of the container it views, unshifted: a lane's elements of the view are then that lane's of the container."""
     sdfg = loop.sdfg
     own = axis_footprint(sbs.Range.from_array(sdfg.arrays[view]), ref, invariant)
-    if own is None or not all(same_value(offset, 0) for _, _, offset in own):
+    if own is None or not all(symbolic.provably_equal(offset, 0) for _, _, offset in own):
         return False
     for state in loop.states():
         for node in state.data_nodes():
@@ -326,7 +323,7 @@ def narrowed(subset: sbs.Range, sig: tuple[LaneDim, ...], spans: list[tuple]) ->
 
 
 def same_signature(a: tuple[LaneDim, ...], b: tuple[LaneDim, ...]) -> bool:
-    return len(a) == len(b) and all(x[:2] == y[:2] and same_value(x[2], y[2]) for x, y in zip(a, b))
+    return len(a) == len(b) and all(x[:2] == y[:2] and symbolic.provably_equal(x[2], y[2]) for x, y in zip(a, b))
 
 
 def viewed_name(state: SDFGState, access: nodes.AccessNode) -> str:
@@ -341,10 +338,10 @@ def viewed_name(state: SDFGState, access: nodes.AccessNode) -> str:
         return access.data
     whole = sbs.Range.from_array(arrays[viewed.data])
     same_shape = len(arrays[access.data].shape) == len(arrays[viewed.data].shape) and all(
-        same_value(x, y) for x, y in zip(arrays[access.data].shape, arrays[viewed.data].shape)
+        symbolic.provably_equal(x, y) for x, y in zip(arrays[access.data].shape, arrays[viewed.data].shape)
     )
     covers = edge.data.data == viewed.data and all(
-        same_value(x, y) for r, q in zip(edge.data.subset, whole) for x, y in zip(r, q)
+        symbolic.provably_equal(x, y) for r, q in zip(edge.data.subset, whole) for x, y in zip(r, q)
     )
     return viewed.data if same_shape and covers else access.data
 
@@ -410,7 +407,7 @@ def map_accesses(state: SDFGState, entry: nodes.MapEntry) -> list[tuple[str, sbs
         if nested is not None:
             at = path[0] if src is nested else path[-1]
             dims = [(b, x) for b, x, _ in at.data.subset.ndrange() if (names_of(b) | names_of(x)) & params]
-            if not dims or not all(same_value(b, x) for b, x in dims):
+            if not dims or not all(symbolic.provably_equal(b, x) for b, x in dims):
                 continue
             # Per direction: a point write connector says nothing of the reads behind a coarse read connector
             bound.setdefault(nested, OrderedSet()).add((at.data.data, src is nested))
@@ -550,8 +547,8 @@ def wide_fill_refusal(
     dims = list(edge.data.subset.ndrange())
     lane_dims = {d for d, _, _ in sig}
     for d, (begin, end, _) in enumerate(dims):
-        whole = same_value(begin, 0) and same_value(end, desc.shape[d] - 1)
-        if (d in lane_dims and not whole) or (d not in lane_dims and not same_value(begin, end)):
+        whole = symbolic.provably_equal(begin, 0) and symbolic.provably_equal(end, desc.shape[d] - 1)
+        if (d in lane_dims and not whole) or (d not in lane_dims and not symbolic.provably_equal(begin, end)):
             return f"{node.label} fills {data}[{edge.data.subset}], neither the lanes nor whole dimensions"
     if data in control_flow_reads_outside(loop, sdfg):
         return f"{data}, filled beyond the lanes, is read by control flow outside the loop"
@@ -598,7 +595,11 @@ def control_flow_reads_outside(loop: LoopRegion, sdfg: sd.SDFG) -> OrderedSet:
 def axis_dim(entry: nodes.MapEntry, axis: tuple, taken: tuple[int, ...] = ()) -> int | None:
     """The first dimension of ``entry``'s map spanning ``axis``, other than ``taken``, or ``None``."""
     return next(
-        (d for d, r in enumerate(entry.map.range) if d not in taken and all(same_value(x, y) for x, y in zip(r, axis))),
+        (
+            d
+            for d, r in enumerate(entry.map.range)
+            if d not in taken and all(symbolic.provably_equal(x, y) for x, y in zip(r, axis))
+        ),
         None,
     )
 
@@ -700,12 +701,14 @@ def lane_refusal(loop: LoopRegion, sdfg: sd.SDFG, facts: LaneFacts, axis: bool =
     renames = {}
     for state, entry in facts.lanes:
         own = sbs.Range([entry.map.range[d] for d in lane_dims[entry]])
-        if len(own) != len(ref) or not all(same_value(x, y) for r, q in zip(own, ref) for x, y in zip(r, q)):
+        if len(own) != len(ref) or not all(
+            symbolic.provably_equal(x, y) for r, q in zip(own, ref) for x, y in zip(r, q)
+        ):
             return f"map {entry.map.label} spans {entry.map.range}, not {ref}"
         renames[entry] = {entry.map.params[d]: lane for d, lane in zip(lane_dims[entry], lanes)}
         if any(not c.startswith("IN_") for c in entry.in_connectors):
             return f"map {entry.map.label} has a dynamic range"
-    if all(same_value(b, e) for b, e, _ in ref):
+    if all(symbolic.provably_equal(b, e) for b, e, _ in ref):
         return "the maps span a single lane"
     if not OrderedSet(str(s) for s in ref.free_symbols) <= invariant:
         return f"the lane range {ref} changes inside the loop"

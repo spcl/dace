@@ -44,7 +44,7 @@ def own_element(subset, lanes: set[str]) -> bool:
     """Whether ``subset`` names one element at the unshifted lanes, or element 0 of every dimension."""
     names = []
     for begin, end, step in subset.ndrange():
-        if symbolic.simplify(end - begin) != 0:
+        if not symbolic.provably_equal(end, begin):
             return False
         text = str(begin)
         if text in lanes:

@@ -18,7 +18,7 @@ def is_tile_shape(desc: dace.data.Data, widths: Sequence[int]) -> bool:
     shape = tuple(desc.shape)
     if len(shape) != len(widths):
         return False
-    return all(bool(dace.symbolic.simplify(s - w) == 0) for s, w in zip(shape, widths))
+    return all(dace.symbolic.provably_equal(s, w) for s, w in zip(shape, widths))
 
 
 def edge_moves_a_tile(edge: graph.MultiConnectorEdge[dace.Memlet], widths: Sequence[int]) -> bool:
@@ -42,7 +42,7 @@ def edge_moves_a_tile(edge: graph.MultiConnectorEdge[dace.Memlet], widths: Seque
     if len(size) < len(widths):
         return False
     split = len(size) - len(widths)
-    if any(not bool(dace.symbolic.simplify(s - 1) == 0) for s in size[:split]):
+    if any(not dace.symbolic.provably_equal(s, 1) for s in size[:split]):
         return False
     return dace.symbolic.shapes_equal(size[split:], tuple(widths))
 

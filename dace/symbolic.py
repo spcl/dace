@@ -1123,6 +1123,16 @@ def same_value(a: Any, b: Any) -> bool:
     return bool(plain[0] == plain[1])
 
 
+def provably_equal(a: Any, b: Any) -> bool:
+    """
+    Whether two expressions (or their strings) are provably one value: their difference simplifies to zero once
+    same-named symbols are one instance. ``False`` means "not proven", not "different". Unlike :func:`same_value`,
+    which compares structure only, this simplifies the difference, so ``2 * (N + 1)`` equals ``2 * N + 2``.
+    """
+    a, b = equalize_symbols(pystr_to_symbolic(a), pystr_to_symbolic(b))
+    return bool(simplify(a - b) == 0)
+
+
 def evaluate(expr: SymbolicType | int | float, symbols: dict[symbol | str, int | float]) -> int | float | numpy.number:
     """
     Evaluates an expression to a constant based on a mapping from symbols

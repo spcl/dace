@@ -62,7 +62,7 @@ from dace.transformation.passes.canonicalize.guarded_fusion import (
     merge_adjacent,
     symbolically_equal,
 )
-from dace.transformation.passes.iteration_domain import loop_trip_count, same_trip_count
+from dace.transformation.passes.iteration_domain import loop_trip_count
 from dace.transformation.passes.loop_fission import linear_blocks, single_compute_state
 
 
@@ -246,7 +246,7 @@ class LoopFusion(transformation.MultiStateTransformation):
             return False
         # Same start and stride: equal trip counts mean the iterators take the same values, however the
         #  last value is spelled (``i < 2*N`` and ``i <= 2*N - 1`` under stride 2).
-        return symbolically_equal(i1, i2) and same_trip_count(t1, t2)
+        return symbolically_equal(i1, i2) and symbolic.provably_equal(t1, t2)
 
     @staticmethod
     def _shares_symbols(first: LoopRegion, second: LoopRegion) -> bool:

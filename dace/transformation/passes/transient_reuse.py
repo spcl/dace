@@ -20,7 +20,7 @@ from dace.sdfg.state import (
     LoopRegion,
     ReturnBlock,
 )
-from dace.sdfg.utils import data_in_edges
+from dace.sdfg.utils import data_in_edges, is_parallel
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation.transformation import explicit_cf_compatible
 
@@ -169,7 +169,7 @@ def enclosing_schedules(sdfg: SDFG) -> list[dtypes.ScheduleType | None]:
 
 def inside_parallel_map(sdfg: SDFG) -> bool:
     """Whether ``sdfg`` runs inside a map scope of some enclosing SDFG that is not ``Sequential``."""
-    return any(schedule != dtypes.ScheduleType.Sequential for schedule in enclosing_schedules(sdfg))
+    return sdfg.parent_nsdfg_node is not None and is_parallel(sdfg.parent, sdfg.parent_nsdfg_node)
 
 
 def sharing_storages(sdfg: SDFG, global_storages: tuple) -> tuple:

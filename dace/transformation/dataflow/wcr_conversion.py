@@ -518,10 +518,7 @@ def _same_extent(shape_a, shape_b) -> bool:
     """Two symbolic shapes are provably the same extent, dim by dim."""
     if len(shape_a) != len(shape_b):
         return False
-    try:
-        return all(symbolic.simplify(a - b) == 0 for a, b in zip(shape_a, shape_b))
-    except (TypeError, ValueError):
-        return False
+    return all(symbolic.provably_equal(a, b) for a, b in zip(shape_a, shape_b))
 
 
 def nested_connector_subset(nsdfg_node: nodes.NestedSDFG, conn: str, writes: bool, boundary_subset=None):

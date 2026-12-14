@@ -6,8 +6,9 @@ import pytest
 
 import dace
 from dace.sdfg import nodes
+from dace.symbolic import provably_equal
 from dace.transformation.passes.fuse_maps import FuseMaps
-from dace.transformation.passes.iteration_domain import equal_trip_counts, exact_trip_count, same_trip_count
+from dace.transformation.passes.iteration_domain import equal_trip_counts, exact_trip_count
 
 N = dace.symbol("N", dtype=dace.int64, nonnegative=True)
 
@@ -23,7 +24,7 @@ N = dace.symbol("N", dtype=dace.int64, nonnegative=True)
     ],
 )
 def test_trip_counts_are_compared_exactly(first, second, equal):
-    assert same_trip_count(exact_trip_count(*first), exact_trip_count(*second)) == equal
+    assert provably_equal(exact_trip_count(*first), exact_trip_count(*second)) == equal
     assert equal_trip_counts([first], [second]) == equal
 
 
