@@ -480,25 +480,27 @@ class LevelScheduledLoops(ppl.Pass):
 
     def apply_pass(self, sdfg: SDFG, pipeline_results: dict[str, Any]) -> int | None:
         """:returns: how many loops were versioned, or ``None`` if none were."""
-        from dace.transformation.interstate.loop_to_map import LoopToMap
+        from dace.transformation.interstate.loop_to_map import LoopLift
         from dace.transformation.passes.loop_specialization import specialize_loop_under_condition
-        from dace.transformation.passes.parallelization.parallelize_loops import loop_parallelizes, parallelize_loop
+        from dace.transformation.passes.parallelization.parallelize_loops import LoopProbes, parallelize_loop
 
         guards = Config.get_bool("optimizer", "canonicalization", "guards")
         lifted = 0
+        # Probes of one unchanged graph share their analysis and verdicts; every versioning forgets its SDFG
+        probes = LoopProbes()
         for region in list(sdfg.all_control_flow_regions()):
             if not isinstance(region, LoopRegion) or region.sdfg is not sdfg or LevelLoop(region).segment() is None:
                 continue
-            probe = LoopToMap()
-            if loop_parallelizes(region, probe) or probe.last_refusal is None:
+            refusal = probes.refusal(region)
+            if refusal is None:
                 continue
-            target = probe.last_refusal.container
+            target = refusal.container
             schedule = None if not target else LevelLoop(region).prove(target)
             if schedule is None:
                 continue
-            probe = LoopToMap()
+            probe = LoopLift()
             probe.contract_arrays = probe.contract_reads = frozenset({target})
-            if not loop_parallelizes(region, probe):
+            if not probes.parallelizes(region, probe):
                 continue
             validity = not declared(region, schedule)
             if validity and not guards:
@@ -530,5 +532,6 @@ class LevelScheduledLoops(ppl.Pass):
             # it was, so the offload sees no host work beside a kernel
             specialize_loop_under_condition(anchor, condition, parallelize, sdfg)
             lift_checks(*loops)
+            probes.forget(sdfg)
             lifted += 1
         return lifted or None
