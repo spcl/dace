@@ -36,7 +36,7 @@ from dace import SDFG, dtypes, symbolic
 from dace.optionals import required
 from dace.sdfg import nodes
 from dace.sdfg.state import ConditionalBlock, ControlFlowBlock, ControlFlowRegion, LoopRegion, SDFGState
-from dace.sdfg.utils import scalar_like, structural_symbols
+from dace.sdfg.utils import scalar_like
 from dace.transformation.passes.analysis import canon_stats, loop_analysis, smt_dependence
 
 
@@ -46,7 +46,7 @@ class StepSlice:
 
     :ivar symbol: the carried symbol.
     :ivar values: every symbol and scalar the step defines, ``symbol`` included.
-    :ivar tables: the containers and non-structural scalar parameters the step reads; the loop defines none of them.
+    :ivar tables: the containers the step reads; the loop defines none of them.
     """
 
     symbol: str
@@ -181,7 +181,6 @@ def step_slice(loop: LoopRegion, symbol: str) -> tuple[frozenset[str], frozenset
     containers it reads that the loop does not define. ``None`` when it depends on a non-scalar container the loop
     writes, which the step could not recompute alone."""
     containers = loop.sdfg.arrays
-    symbolic_parameters = loop.sdfg.free_symbols - structural_symbols(loop.sdfg)
     found = definitions(loop)
     defined = {lhs for lhs, reads in found}
     needed = {symbol}
@@ -197,9 +196,7 @@ def step_slice(loop: LoopRegion, symbol: str) -> tuple[frozenset[str], frozenset
         needed = grown
     if any(name in containers and not scalar_like(containers[name]) for name in needed):
         return None
-    return frozenset(needed), frozenset(
-        name for name in reads - defined if name in containers or name in symbolic_parameters
-    )
+    return frozenset(needed), frozenset(name for name in reads - defined if name in containers)
 
 
 def unit_offset(index: str, symbol: str) -> sympy.Basic | None:

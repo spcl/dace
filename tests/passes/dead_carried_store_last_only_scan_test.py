@@ -497,7 +497,9 @@ def unread_store_of_a_forwarded_value() -> tuple[dace.SDFG, LoopRegion]:
 def test_an_unread_store_is_no_scan_and_leaves_the_loop_parallel():
     # Reproducer: CloudSC loop_jl_206 pinned sequential for zdqsicedt, a store nothing read after ForwardValues
     sdfg, loop = unread_store_of_a_forwarded_value()
-    assert _apply(sdfg) == 0
+    # The one change is dead-write elimination dropping the store; no scan sinks it after the loop
+    assert _apply(sdfg) == 1
+    assert not any(isinstance(n, dace.nodes.AccessNode) and n.data == "dead" for n, _ in sdfg.all_nodes_recursive())
     assert not loop.pinned_sequential
     a = np.arange(6, dtype=np.float64)
     out = np.zeros(6)
