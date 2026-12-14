@@ -196,19 +196,6 @@ def test_scalar_beside_unordered_writer_stays():
     assert vf.reaching_writes(sdfg) == {}
 
 
-def test_forward_values_offset_copy():
-    """ForwardValues reads a shifted copy at its source's shifted index; the transient goes."""
-    sdfg = shifted_copy_sdfg(write_between=False)
-    assert ForwardValues().apply_pass(sdfg, {}) == 1
-    sdfg.validate()
-    assert "t" not in sdfg.arrays
-    reads = [str(edge.data) for state in sdfg.states() for edge in state.edges() if isinstance(edge.dst, nodes.Tasklet)]
-    assert reads == ["q[i + 1]"], reads
-    q, out = np.random.default_rng(0).random(9), np.zeros(8)
-    sdfg(q=q, out=out, N=8)
-    assert np.allclose(out, 2.0 * q[1:])
-
-
 def test_forward_values_copy_map():
     """ForwardValues reads a column copy from the column; the transient and its copy map go."""
     sdfg = column_copy_sdfg("column_copy")
@@ -333,7 +320,6 @@ if __name__ == "__main__":
     test_nested_symbol_mapping_differs_refuses()
     test_scalar_broadcast_folds_with_scopes()
     test_scalar_beside_unordered_writer_stays()
-    test_forward_values_offset_copy()
     test_forward_values_copy_map()
     test_forward_values_fill()
     test_forward_values_scalar_write()

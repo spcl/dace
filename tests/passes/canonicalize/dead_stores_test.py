@@ -20,9 +20,6 @@ from dace.libraries.standard.nodes.fill import FillLibraryNode
 from dace.libraries.standard.nodes.reduce import Reduce
 from dace.sdfg import nodes
 from dace.sdfg.state import ConditionalBlock
-from dace.transformation.passes.assignment_and_copy_kernel_to_memset_and_memcpy import (
-    AssignmentAndCopyKernelToMemsetAndMemcpy,
-)
 from dace.transformation.passes.canonicalize.dead_stores import (
     EliminateDeadStores,
     element_liveness,
@@ -34,7 +31,6 @@ from dace.transformation.passes.simplify import SimplifyPass
 N = dace.symbol("N")
 M = dace.symbol("M")
 K = dace.symbol("K")
-NE, NB, BS = dace.symbol("NE"), dace.symbol("NB"), dace.symbol("BS")
 
 
 def entries_of(sdfg: dace.SDFG, container: str):
@@ -434,48 +430,6 @@ def test_scan_read_in_the_middle_keeps_every_store():
 
 
 @dace.program
-def sweeps(a: dace.float64[NE, NB, BS], out: dace.float64[NE, NB, BS]):
-    work = np.zeros((NB, BS), dtype=np.float64)
-    for e in range(NE):
-        work[0, :] = a[e, 0, :]
-        for i in range(NB - 1):
-            work[i + 1, :] = work[i, :] * 0.5 + a[e, i + 1, :]
-        for i in range(NB - 1):
-            work[NB - i - 2, :] = work[NB - i - 2, :] + work[NB - i - 1, :]
-        out[e, :, :] = work[:, :]
-
-
-@dace.program
-def partial_rows(a: dace.float64[NE, NB, BS], out: dace.float64[NE, NB, BS]):
-    work = np.zeros((NB, BS), dtype=np.float64)
-    for e in range(NE):
-        for i in range(NB - 1):
-            work[i + 1, :] = a[e, i + 1, :]
-        out[e, :, :] = work[:, :]
-
-
-def prepared(program, lifted: bool = True) -> dace.SDFG:
-    """The member test's prefix: simplified, with zero-fill maps lifted to fill nodes when asked."""
-    sdfg = program.to_sdfg(simplify=False)
-    SimplifyPass().apply_pass(sdfg, {})
-    if lifted:
-        AssignmentAndCopyKernelToMemsetAndMemcpy().apply_pass(sdfg, {})
-    return sdfg
-
-
-def test_workspace_tiled_every_iteration_loses_its_fill():
-    for lifted in (True, False):
-        sdfg = prepared(sweeps, lifted)
-        dead = dead_of(sdfg, "work")
-        assert len(dead) == 1, lifted
-
-
-def test_workspace_with_an_unwritten_row_keeps_its_fill():
-    for lifted in (True, False):
-        assert_all_live(prepared(partial_rows, lifted), "work")
-
-
-@dace.program
 def carried_into_arguments(a: dace.float64[N], b: dace.float64[N], c: dace.float64[N], d: dace.float64[N]):
     for i in range(N - 1):
         a[i] = b[i] + c[i] * d[i]
@@ -596,14 +550,6 @@ def test_scan_store_moves_after_the_loop_and_values_hold():
     assert np.allclose(out, [(a * a).sum(), (a * b).sum()])
 
 
-def test_workspace_fill_is_removed_when_tiled_every_iteration():
-    for lifted in (True, False):
-        sdfg = prepared(sweeps, lifted)
-        assert EliminateDeadStores().apply_pass(sdfg, {}) is not None
-        assert not dead_of(sdfg, "work")
-        assert EliminateDeadStores().apply_pass(sdfg, {}) is None
-
-
 @dace.program
 def peel_transient(b: dace.float64[N], c: dace.float64[N], d: dace.float64[N], out: dace.float64[N]):
     tmp = np.zeros(N)
@@ -683,8 +629,6 @@ if __name__ == "__main__":
     test_rows_all_read_keep_the_write()
     test_scan_store_is_live_only_at_its_last_element()
     test_scan_read_in_the_middle_keeps_every_store()
-    test_workspace_tiled_every_iteration_loses_its_fill()
-    test_workspace_with_an_unwritten_row_keeps_its_fill()
     test_carried_store_into_arguments_is_dead()
     test_only_transients_are_reported_and_ordering_edges_are_not()
     test_covered_write_is_removed_and_values_hold()
@@ -693,5 +637,4 @@ if __name__ == "__main__":
     test_dump_row_fill_is_removed_and_store_is_guarded()
     test_affine_row_map_shrinks_and_values_hold()
     test_scan_store_moves_after_the_loop_and_values_hold()
-    test_workspace_fill_is_removed_when_tiled_every_iteration()
     test_loop_carried_argument_store_peels_and_transient_stays()

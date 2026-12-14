@@ -11,6 +11,7 @@ The vectorizer runs ``canonicalize`` at its OWN entry, so a caller that canonica
 takes exactly this path on every kernel.
 """
 
+import numpy as np
 import pytest
 
 import dace
@@ -30,25 +31,69 @@ def guarded_elementwise(a: dace.float64[N], b: dace.float64[N], c: dace.float64[
 
 
 @dace.program
+def triangular_wavefront(a: dace.float64[N, N]):
+    """A map lifted on a proof ``LoopToMap`` cannot redo (a skewed wavefront)."""
+    for i in range(1, N):
+        for j in range(i, N):
+            a[i, j] = (a[i, j] + a[i - 1, j] + a[i, j - 1]) / 3.0
+
+
+@dace.program
+def threshold_pack(src: dace.float64[N], packed: dace.float64[N], count: dace.int64[1]):
+    """A stream compaction, lifted to a scan and a scatter map."""
+    n = 0
+    for i in range(N):
+        if src[i] > 0.0:
+            packed[n] = src[i] * 2.0
+            n = n + 1
+    count[0] = n
+
+
+@dace.program
 def nested_rows(a: dace.float64[M, N], b: dace.float64[M, N]):
     for j in range(M):
         for i in range(N):
             a[j, i] = a[j, i] + b[j, i] * 2.0
 
 
-def map_params(sdfg):
-    return sorted(tuple(m.map.params) for m, _ in sdfg.all_nodes_recursive() if isinstance(m, nd.MapEntry))
+def map_dims(sdfg):
+    """The dimensionality of every map, sorted: a second run may rename parameters, never drop a map."""
+    return sorted(len(m.map.params) for m, _ in sdfg.all_nodes_recursive() if isinstance(m, nd.MapEntry))
+
+
+def canonicalized_twice(program) -> dace.SDFG:
+    sdfg = program.to_sdfg(simplify=True)
+    canonicalize(sdfg, validate=True, peel_limit=4)
+    first = map_dims(sdfg)
+    assert first, "fixture stopped producing a map -- the round trip is no longer under test"
+
+    canonicalize(sdfg, validate=True, peel_limit=4)
+    assert map_dims(sdfg) == first, "a second canonicalize dropped a map the first one had proven parallel"
+    return sdfg
 
 
 @pytest.mark.parametrize("program", [guarded_elementwise, nested_rows], ids=["guarded", "nested"])
 def test_second_canonicalize_keeps_every_map(program):
-    sdfg = program.to_sdfg(simplify=True)
-    canonicalize(sdfg, validate=True, peel_limit=4)
-    first = map_params(sdfg)
-    assert first, "fixture stopped producing a map -- the round trip is no longer under test"
+    canonicalized_twice(program)
 
-    canonicalize(sdfg, validate=True, peel_limit=4)
-    assert map_params(sdfg) == first, "a second canonicalize dropped a map the first one had proven parallel"
+
+def test_a_wavefront_map_survives_a_second_canonicalization():
+    sdfg = canonicalized_twice(triangular_wavefront)
+    got = np.arange(36.0).reshape(6, 6).copy()
+    expected = got.copy()
+    for i in range(1, 6):
+        for j in range(i, 6):
+            expected[i, j] = (expected[i, j] + expected[i - 1, j] + expected[i, j - 1]) / 3.0
+    sdfg(a=got, N=6)
+    assert np.allclose(got, expected)
+
+
+def test_a_stream_compaction_map_survives_a_second_canonicalization():
+    sdfg = canonicalized_twice(threshold_pack)
+    src = np.array([1.0, -1.0, 2.0, -2.0, 3.0, 0.0])
+    packed, count = np.zeros(6), np.zeros(1, dtype=np.int64)
+    sdfg(src=src, packed=packed, count=count, N=6)
+    assert count[0] == 3 and np.array_equal(packed, [2.0, 4.0, 6.0, 0.0, 0.0, 0.0])
 
 
 def test_second_canonicalize_leaves_no_growing_subset():
