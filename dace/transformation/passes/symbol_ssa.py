@@ -2,6 +2,8 @@
 from collections import defaultdict, deque
 from typing import Any
 
+from networkx.utils import UnionFind
+
 from dace import SDFG, SDFGState, symbolic
 from dace.ordered import OrderedSet
 from dace.sdfg import nodes
@@ -272,22 +274,16 @@ class SymbolSSA(ppl.Pass):
         for name, defs in candidates.items():
             incoming = len(defs)
             arriving = flat.reaching({("edge", edge): index for index, edge in enumerate(defs)}, incoming)
-            parent = list(range(len(defs) + 1))
-
-            def find(i: int) -> int:
-                while parent[i] != i:
-                    parent[i] = parent[parent[i]]
-                    i = parent[i]
-                return i
+            uf = UnionFind(range(len(defs) + 1))
 
             uses = [point for point, reads in flat.reads.items() if name in reads and arriving[point]]
             for point in uses:
                 first, *rest = arriving[point]
                 for other in rest:
-                    parent[find(other)] = find(first)
-            roots = [find(d) for d in range(len(defs))]
-            if find(incoming) in roots:
-                keeper = find(incoming)
+                    uf.union(other, first)
+            roots = [uf[d] for d in range(len(defs))]
+            if uf[incoming] in roots:
+                keeper = uf[incoming]
             else:
                 live = [roots[d] for d in range(len(defs)) if d in arriving[flat.exit]]
                 keeper = live[-1] if live else roots[0]
@@ -302,11 +298,11 @@ class SymbolSSA(ppl.Pass):
             if not fresh:
                 continue
             for point in uses:
-                new_name = fresh.get(find(next(iter(arriving[point]))))
+                new_name = fresh.get(uf[next(iter(arriving[point]))])
                 if new_name is not None:
                     self.rename_use(point, name, new_name)
             for index, edge in enumerate(defs):
-                new_name = fresh.get(find(index))
+                new_name = fresh.get(uf[index])
                 if new_name is not None:
                     items = list(edge.data.assignments.items())
                     edge.data.assignments.clear()

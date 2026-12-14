@@ -5,6 +5,8 @@ import copy
 import re
 from typing import Any
 
+from networkx.utils import UnionFind
+
 import dace
 from dace import symbolic
 from dace.memlet import Memlet
@@ -722,39 +724,23 @@ class RerollUnrolledLoops(ppl.Pass):
         self, states: list[SDFGState], cut: list[dict[nodes.Node, None]]
     ) -> list[list[tuple[int, nodes.Node]]]:
         """Partition the body's non-boundary nodes into connected VALUE components."""
-        parent: dict[tuple[int, int], tuple[int, int]] = {}
-
-        def find(key: tuple[int, int]) -> tuple[int, int]:
-            while parent[key] != key:
-                parent[key] = parent[parent[key]]
-                key = parent[key]
-            return key
-
-        def union(a: tuple[int, int], b: tuple[int, int]) -> None:
-            ra, rb = find(a), find(b)
-            if ra != rb:
-                parent[rb] = ra
-
-        for si, st in enumerate(states):
-            for n in st.nodes():
-                if n not in cut[si]:
-                    key = (si, st.node_id(n))
-                    parent[key] = key
+        keys = [(si, st.node_id(n)) for si, st in enumerate(states) for n in st.nodes() if n not in cut[si]]
+        uf = UnionFind(keys)
         for si, st in enumerate(states):
             for e in st.edges():
                 if e.data is None or e.data.is_empty() or e.src in cut[si] or e.dst in cut[si]:
                     continue
-                union((si, st.node_id(e.src)), (si, st.node_id(e.dst)))
+                uf.union((si, st.node_id(e.src)), (si, st.node_id(e.dst)))
         first_seen: dict[str, tuple[int, int]] = {}
         for si, st in enumerate(states):
             for n in st.nodes():
                 if not isinstance(n, nodes.AccessNode) or n in cut[si]:
                     continue
                 key = (si, st.node_id(n))
-                union(first_seen.setdefault(n.data, key), key)
+                uf.union(first_seen.setdefault(n.data, key), key)
         groups: dict[tuple[int, int], list[tuple[int, nodes.Node]]] = {}
-        for key in sorted(parent):
-            groups.setdefault(find(key), []).append((key[0], states[key[0]].node(key[1])))
+        for key in sorted(keys):
+            groups.setdefault(uf[key], []).append((key[0], states[key[0]].node(key[1])))
         return list(groups.values())
 
     def _try_reroll_chain(self, loop: LoopRegion, step: int) -> bool:

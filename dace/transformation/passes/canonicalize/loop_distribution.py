@@ -13,6 +13,7 @@ from collections.abc import Callable
 from typing import Any
 
 import networkx as nx
+from networkx.utils import UnionFind
 
 from dace import SDFG, properties
 from dace.config import Config
@@ -118,16 +119,11 @@ def charge_body_edges(loop: LoopRegion, rw: dict) -> None:
 
 def assignment_coupled(
     loop: LoopRegion, order: list[ControlFlowBlock], assigns: dict[ControlFlowBlock, set[str]]
-) -> dict[ControlFlowBlock, ControlFlowBlock]:
-    """Union-find parents that already join the blocks a body-edge assignment couples."""
-    parent: dict[ControlFlowBlock, ControlFlowBlock] = {b: b for b in order}
+) -> UnionFind:
+    """Union-find over ``order`` that already joins the blocks a body-edge assignment couples."""
+    uf = UnionFind(order)
     if not any(assigns.values()) and not any(edge.data.assignments for edge in loop.edges()):
-        return parent
-
-    def root(x: ControlFlowBlock) -> ControlFlowBlock:
-        while parent[x] != x:
-            x = parent[x]
-        return x
+        return uf
 
     reads = {b: {str(sym) for sym in b.free_symbols} for b in order}
     for edge in loop.edges():
@@ -135,15 +131,15 @@ def assignment_coupled(
             continue
         readers = [b for b in order if set(edge.data.assignments) & reads[b]]
         for block in [edge.src, *readers]:
-            parent[root(block)] = root(edge.dst)
+            uf.union(block, edge.dst)
     # A symbol a block assigns inside itself (kmp's ``q = fail[q - 1]`` in a branch) is read by the next iteration
     # of every block that reads it: assigner and readers carry it together, so they stay in one loop
     for block in order:
         assigned = assigns[block]
         for other in order:
             if other is not block and assigned & (reads[other] | assigns[other]):
-                parent[root(other)] = root(block)
-    return parent
+                uf.union(other, block)
+    return uf
 
 
 def assigned_in(block: ControlFlowBlock) -> set[str]:
@@ -172,14 +168,8 @@ def forward_flow_groups(
     symbols = any(assigns.values()) or any(edge.data.assignments for edge in loop.edges())
     rw = {b: rw_subsets(b, lv, expanded, symbols) for b in order}
     charge_body_edges(loop, rw)
-    parent = assignment_coupled(loop, order, assigns)
+    uf = assignment_coupled(loop, order, assigns)
     flows: list[tuple[ControlFlowBlock, ControlFlowBlock]] = []
-
-    def find(x: ControlFlowBlock) -> ControlFlowBlock:
-        while parent[x] != x:
-            parent[x] = parent[parent[x]]
-            x = parent[x]
-        return x
 
     for i, bi in enumerate(order):
         writes_i, reads_i = rw[bi]
@@ -205,26 +195,26 @@ def forward_flow_groups(
                         break
                     flows.append((bi, bj))
             if merge:
-                parent[find(bi)] = find(bj)
+                uf.union(bi, bj)
 
-    groups = flow_ordered_groups(order, find, flows)
+    groups = flow_ordered_groups(order, uf, flows)
     return groups if len(groups) >= 2 else None
 
 
 def flow_ordered_groups(
     order: list[ControlFlowBlock],
-    find: Callable[[ControlFlowBlock], ControlFlowBlock],
+    uf: UnionFind,
     flows: list[tuple[ControlFlowBlock, ControlFlowBlock]],
 ) -> list[list[ControlFlowBlock]]:
     """The union-find classes of ``order``, each producer's class before its consumers'."""
     pos = {b: i for i, b in enumerate(order)}
     graph = nx.DiGraph()
-    graph.add_nodes_from(find(b) for b in order)
-    graph.add_edges_from((find(a), find(b)) for a, b in flows if find(a) is not find(b))
+    graph.add_nodes_from(uf[b] for b in order)
+    graph.add_edges_from((uf[a], uf[b]) for a, b in flows if uf[a] is not uf[b])
     condensed = nx.condensation(graph)
     members: dict[int, list[ControlFlowBlock]] = {c: [] for c in condensed.nodes}
     for b in order:
-        members[condensed.graph["mapping"][find(b)]].append(b)
+        members[condensed.graph["mapping"][uf[b]]].append(b)
     return [members[c] for c in nx.lexicographical_topological_sort(condensed, key=lambda c: pos[members[c][0]])]
 
 

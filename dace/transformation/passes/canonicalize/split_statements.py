@@ -11,6 +11,7 @@ from typing import Any, NamedTuple
 import islpy as isl
 import networkx as nx
 import sympy
+from networkx.utils import UnionFind
 
 from dace import SDFG, Memlet, dtypes, properties, subsets, symbolic
 from dace import data as dt
@@ -669,21 +670,15 @@ def merge_carried_groups(
 def independent_groups(body: Body, out_names: list[str], in_names: dict[str, None]) -> list[dict[str, None]]:
     """Partition ``out_names`` so two outputs share a group iff their producer cones overlap."""
     dep = {oc: _output_dependency(body, oc, in_names) for oc in out_names}
-    parent = {oc: oc for oc in out_names}
-
-    def find(x: str) -> str:
-        while parent[x] != x:
-            parent[x] = parent[parent[x]]
-            x = parent[x]
-        return x
+    uf = UnionFind(out_names)
 
     for i, a in enumerate(out_names):
         for b in out_names[i + 1 :]:
             if any(s in dep[b] for s in dep[a]):
-                parent[find(a)] = find(b)
+                uf.union(a, b)
     groups: dict[str, dict[str, None]] = {}
     for oc in out_names:
-        groups.setdefault(find(oc), {})[oc] = None
+        groups.setdefault(uf[oc], {})[oc] = None
     return list(groups.values())
 
 
@@ -1096,23 +1091,18 @@ def statement_groups(state: SDFGState, shared: list[nodes.AccessNode]) -> list[l
     """The statements of ``state``, in node order: nodes joined by value edges, each node of ``shared`` added to every
     statement that reads it."""
     # Over the nodes but the shared inputs: each starts as its own statement
-    parent: dict[nodes.Node, nodes.Node] = {n: n for n in state.nodes() if n not in shared}
-
-    def find(x: nodes.Node) -> nodes.Node:
-        # Up the union-find parents: the root names the statement
-        while parent[x] is not x:
-            x = parent[x]
-        return x
+    members = OrderedSet(n for n in state.nodes() if n not in shared)
+    uf = UnionFind(members)
 
     # Over the value edges: two nodes a value flows between belong to one statement
     for e in value_edges(state.edges()):
-        if e.src in parent and e.dst in parent:
-            parent[find(e.src)] = find(e.dst)
+        if e.src in members and e.dst in members:
+            uf.union(e.src, e.dst)
     groups: dict[nodes.Node, list[nodes.Node]] = {}
     # Over the nodes, in node order: each joins its statement's list
     for n in state.nodes():
-        if n in parent:
-            groups.setdefault(find(n), []).append(n)
+        if n in members:
+            groups.setdefault(uf[n], []).append(n)
     # Over the statements and the shared inputs: each statement keeps a copy of every input it reads
     return [grp + [n for n in shared if any(e.dst in grp for e in state.out_edges(n))] for grp in groups.values()]
 

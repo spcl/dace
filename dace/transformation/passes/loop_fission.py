@@ -12,6 +12,7 @@ import copy
 from typing import Any
 
 import sympy
+from networkx.utils import UnionFind
 
 from dace import SDFG, symbolic
 from dace.optionals import required
@@ -387,29 +388,20 @@ def independent_groups(
         if isinstance(n, nodes.AccessNode) and state.in_degree(n) == 0 and n.data not in written
     )
     core = [n for n in state.nodes() if n not in is_input]
-    parent: dict[nodes.Node, nodes.Node] = {n: n for n in core}
+    uf = UnionFind(core)
     loop_var = loop.loop_variable if loop is not None else None
-
-    def find(x):
-        while parent[x] != x:
-            parent[x] = parent[parent[x]]
-            x = parent[x]
-        return x
-
-    def union(a, b):
-        parent[find(a)] = find(b)
 
     # Connect non-input nodes by dataflow.
     for e in state.edges():
         if e.src not in is_input and e.dst not in is_input and e not in severed:
-            union(e.src, e.dst)
+            uf.union(e.src, e.dst)
 
     # Merge groups that touch a container written in the state. A re-read
     # through an input node binds to the group(s) of its consumers.
     def group_of(node):
         if node in is_input:
-            return [find(e.dst) for e in state.out_edges(node) if e.dst not in is_input]
-        return [find(node)]
+            return [uf[e.dst] for e in state.out_edges(node) if e.dst not in is_input]
+        return [uf[node]]
 
     for data in written:
         # Skip per-iter non-transient containers for the dependence-aware merge:
@@ -434,7 +426,7 @@ def independent_groups(
             for n in write_nodes:
                 reps += group_of(n)
             for r in reps[1:]:
-                union(reps[0], r)
+                uf.union(reps[0], r)
             continue
 
         access_nodes = sorted(
@@ -461,11 +453,11 @@ def independent_groups(
                         break
                 if dependent:
                     for r in reps2:
-                        union(reps1[0], r)
+                        uf.union(reps1[0], r)
 
     classes: dict[nodes.Node, list[nodes.Node]] = {}
     for n in core:
-        classes.setdefault(find(n), []).append(n)
+        classes.setdefault(uf[n], []).append(n)
     groups = []
     for members in classes.values():
         member_set = OrderedSet(members)
@@ -567,21 +559,14 @@ def conditional_groups(loop: LoopRegion) -> list[list[OrderedSet[int]]] | None:
     guard |= set().union(*(names_read_by_text(c.as_string) for c, br in cond.branches if c is not None))
     if guard & all_written:
         return None
-    root = {d: d for d in all_written}
-
-    def find(x):
-        while root[x] != x:
-            root[x] = root[root[x]]
-            x = root[x]
-        return x
-
+    uf = UnionFind(all_written)
     for part in parts:
         names = sorted(part[3] & all_written)
         for d in names[1:]:
-            root[find(d)] = find(names[0])
+            uf.union(d, names[0])
     classes: dict[str, list[OrderedSet[int]]] = {}
     for bi, kept, written, touched in parts:
-        per_branch = classes.setdefault(find(next(iter(written))), [OrderedSet() for br in cond.branches])
+        per_branch = classes.setdefault(uf[next(iter(written))], [OrderedSet() for br in cond.branches])
         per_branch[bi] |= kept
     return list(classes.values()) if len(classes) >= 2 else None
 
@@ -683,25 +668,18 @@ def independent_block_groups(loop: LoopRegion) -> list[list] | None:
         return None
     pos = {b: i for i, b in enumerate(order)}
     rw = {b: block_rw(b) for b in order}
-    parent: dict = {b: b for b in order}
-
-    def find(x):
-        while parent[x] != x:
-            parent[x] = parent[parent[x]]
-            x = parent[x]
-        return x
-
+    uf = UnionFind(order)
     written: set[str] = set()
     for _r, w in rw.values():
         written |= w
     for data in written:
         touch = [b for b in order if data in rw[b][0] or data in rw[b][1]]
         for b in touch[1:]:
-            parent[find(b)] = find(touch[0])
+            uf.union(b, touch[0])
 
     classes: dict = {}
     for b in order:
-        classes.setdefault(find(b), []).append(b)
+        classes.setdefault(uf[b], []).append(b)
     groups = sorted((sorted(g, key=lambda b: pos[b]) for g in classes.values()), key=lambda g: pos[g[0]])
     return groups if len(groups) >= 2 else None
 
