@@ -101,8 +101,8 @@ class SplitStateByGPUClass(ppl.Pass):
         return {InsertExplicitCopies}
 
     def apply_pass(self, sdfg: SDFG, pipeline_results: dict[str, Any]) -> dict[str, int] | None:
-        # Does not split a wired SDFG
-        """Splits every mixed root state it can; returns the number split, or None."""
+        """Splits every mixed root state it can; returns ``{"states_split": n}``, or None if it split none or the
+        SDFG is already wired."""
         if is_stream_wiring_applied(sdfg):
             return None
         # Root states only: the scheduler classifies loops, conditionals and nested SDFGs as a whole.
@@ -131,6 +131,7 @@ class SplitStateByGPUClass(ppl.Pass):
                 cpu_wccs.update(wcc)
             elif kind == NodeKind.GPU:
                 gpu_wccs.update(wcc)
+            # A NEUTRAL component (access nodes only) stays in the state
         before, gpu = cpu_wccs | prefixes, gpu_wccs | middles
         if not gpu or not (before or has_suffix):
             return False

@@ -495,6 +495,8 @@ if __name__ == "__main__":
     test_libnode_expansion_to_nested_sdfg_wires_inner_libnodes()
     test_preexpanded_legacy_ambient_stream_tasklet_is_wired()
     test_state_end_sync_refuses_a_stream_sink_without_an_assigned_writer()
+    test_rerun_after_sync_expansion_keeps_streams_and_syncs(AutoGPUStreamScheduler)
+    test_rerun_after_sync_expansion_keeps_streams_and_syncs(PerComponentGPUStreamScheduler)
     test_kernel_gets_a_stream_and_a_state_end_sync(
         dace.dtypes.ScheduleType.GPU_Persistent, dace.dtypes.StorageType.GPU_Global
     )

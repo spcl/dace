@@ -2,8 +2,8 @@
 """GPU stream scheduling strategies, which set ``Node.gpu_stream_id`` on the root SDFG, and the wiring primitives
 that :class:`GPUStreamWiring` applies afterwards.
 
-A strategy's ``assign_streams`` picks the stream of every node that issues GPU work; ``gpu_stream_id is None`` means
-the node issues none of its own. ``insert_syncs`` then adds the host waits where the host reads GPU results or
+A strategy's ``assign_streams`` picks the stream of every node that issues GPU work (the per-component strategy stamps
+every node of a GPU component, access nodes included); ``gpu_stream_id is None`` means the node is on no stream. ``insert_syncs`` then adds the host waits where the host reads GPU results or
 overwrites data queued GPU work may still use. :class:`PerComponentGPUStreamScheduler` gives each weakly connected
 component its own stream; :class:`AutoGPUStreamScheduler` puts everything on stream 0 and syncs between states.
 ``compiler.cuda.gpu_stream_scheduler`` selects one; :func:`configured_stream_scheduler` builds it.
@@ -26,7 +26,7 @@ from dace.sdfg import nodes
 from dace.sdfg.graph import NodeT
 from dace.sdfg.nodes import AccessNode, Node
 from dace.sdfg.scope import is_devicelevel_gpu
-from dace.sdfg.state import AbstractControlFlowRegion, BreakBlock, ContinueBlock, ReturnBlock
+from dace.sdfg.state import AbstractControlFlowRegion, BreakBlock, ContinueBlock, LoopRegion, ReturnBlock
 from dace.sdfg.utils import dfs_topological_sort
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation import transformation
@@ -77,7 +77,7 @@ class GPUStreamSchedulingStrategy(ppl.Pass):
         return self.assign_streams(sdfg)
 
     def assign_streams(self, sdfg: SDFG) -> dict[nodes.Node, int]:
-        """Sets ``gpu_stream_id`` on every node that needs a stream; returns the assignment."""
+        """Sets ``gpu_stream_id`` on the nodes the strategy puts on a stream; returns the assignment."""
         raise NotImplementedError(f"{type(self).__name__} did not implement assign_streams(sdfg).")
 
     def insert_syncs(self, sdfg: SDFG, assignments: dict[nodes.Node, int]):
@@ -201,11 +201,22 @@ class PerComponentGPUStreamScheduler(GPUStreamSchedulingStrategy):
                 continue
             if not edge_needs_state_end_sync(edge, parent):
                 continue
+            if edge.src not in assignments:
+                raise NotImplementedError(
+                    f"Cannot synchronize state {parent.label}: {edge.src} queues GPU work but has no stream"
+                )
             state_end.setdefault(parent, OrderedSet()).add(assignments[edge.src])
-            # The host must wait on the GPU stream before a non-sink host node reads the result.
-            if gpu_to_host_copy(edge, parent) and parent.out_degree(edge.dst) > 0:
+            # GPU work wrote host memory (a copy, a kernel on pinned memory) that a node of this state reads next:
+            # the host waits right after the write
+            if (
+                isinstance(edge.dst, nodes.AccessNode)
+                and not edge.data.is_empty()  # an empty edge orders the stream chain, it writes no data
+                and edge.dst.desc(parent).storage not in GPU_RESIDENT_STORAGES
+                and not in_scope_of(parent, edge.dst, dtypes.GPU_SCHEDULES)
+                and parent.out_degree(edge.dst) > 0
+            ):
                 per_node[edge.dst] = parent
-        return {s: ids for s, ids in state_end.items() if ids}, per_node
+        return state_end, per_node
 
 
 def gpu_to_host_copy(edge, state: SDFGState) -> bool:
@@ -233,7 +244,7 @@ def edge_needs_state_end_sync(edge, state: SDFGState) -> bool:
             and not both_within_gpu_kernel(state, src, dst)
         )
         # The kernel may write ``GPU_Global`` or host memory it can address (``CPU_Pinned``)
-        or (is_gpu_device_exit(src) and isinstance(dst, nodes.AccessNode))
+        or (is_gpu_device_exit(src) and isinstance(dst, nodes.AccessNode) and not edge.data.is_empty())
         or (is_gpu_copy_or_fill_libnode(src, state.sdfg, state) and STREAM_CONNECTOR in src.in_connectors)
         or is_already_lowered_gpu_runtime_call(src)
     )
@@ -279,8 +290,13 @@ def block_writes_gpu_accessed(block, gpu_accessed: OrderedSet) -> bool:
 def queued_gpu_accessed(region, gpu_block) -> OrderedSet:
     """Arrays the GPU work queued up to ``gpu_block`` reads or writes: ``gpu_block`` and the GPU blocks
     reaching it (conservatively, as if no sync separated them)."""
+    return arrays_accessed([gpu_block, *unsynced_gpu_predecessors(region, gpu_block, set())])
+
+
+def arrays_accessed(blocks) -> OrderedSet:
+    """Arrays that ``blocks`` read or write."""
     out: OrderedSet[str] = OrderedSet()
-    for block in [gpu_block, *unsynced_gpu_predecessors(region, gpu_block, set())]:
+    for block in blocks:
         read_set, write_set = block.read_and_write_sets()
         out |= read_set
         out |= write_set
@@ -465,6 +481,7 @@ class AutoGPUStreamScheduler(GPUStreamSchedulingStrategy):
         """
         gpu_written = self._gpu_written if level is root else collect_gpu_written_arrays(level)
         edges_to_splice: list[tuple[AbstractControlFlowRegion, Any]] = []
+        sync_states: OrderedSet[SDFGState] = OrderedSet()
         for region in level.all_control_flow_regions(recursive=True):
             if region.sdfg is not level:
                 continue  # a deeper SDFG is a level of its own, or device code
@@ -474,8 +491,18 @@ class AutoGPUStreamScheduler(GPUStreamSchedulingStrategy):
                     dst, level, gpu_written
                 )
                 if self.block_kind(src) != NodeKind.GPU:
-                    # GPU work queued before a host block is still in flight
-                    if host_read and unsynced_gpu_predecessors(region, src, set()):
+                    # GPU work queued before a host block is still in flight: wait before the first host access
+                    pending = unsynced_gpu_predecessors(region, src, set())
+                    if pending and (
+                        host_read
+                        or (
+                            self.block_kind(dst) != NodeKind.GPU
+                            and (
+                                block_reads_gpu_written(dst, gpu_written)
+                                or block_writes_gpu_accessed(dst, arrays_accessed(pending))
+                            )
+                        )
+                    ):
                         edges_to_splice.append((region, edge))
                     continue
                 # GPU -> host: only if the host reads GPU output or overwrites data queued GPU work touches
@@ -491,7 +518,21 @@ class AutoGPUStreamScheduler(GPUStreamSchedulingStrategy):
                     continue
                 edges_to_splice.append((region, edge))
 
-        return OrderedSet(
+        # The host evaluates a GPU loop's condition and update after each iteration's GPU work
+        for loop in level.all_control_flow_regions(recursive=True):
+            if not (isinstance(loop, LoopRegion) and loop.sdfg is level and self.block_kind(loop) == NodeKind.GPU):
+                continue
+            if not meta_reads_gpu_written(loop, level, gpu_written):
+                continue
+            for block in list(loop.nodes()):
+                if loop.out_degree(block) > 0 or isinstance(block, (BreakBlock, ReturnBlock)):
+                    continue
+                if isinstance(block, ContinueBlock):
+                    edges_to_splice.extend((loop, edge) for edge in loop.in_edges(block))
+                else:
+                    sync_states.add(append_program_end_sync_state(loop, block, stream_array_name))
+
+        return sync_states | OrderedSet(
             splice_sync_state_on_edge(region, edge, level, stream_array_name) for region, edge in edges_to_splice
         )
 
@@ -514,7 +555,7 @@ class AutoGPUStreamScheduler(GPUStreamSchedulingStrategy):
             pending = own + unsynced_gpu_predecessors(sdfg, block, sync_states)
             if not pending:
                 continue
-            host_visible = any(isinstance(b, SDFGState) and sink_writes_host_visible_output(b) for b in pending)
+            host_visible = any(sink_writes_host_visible_output(state) for b in pending for state in block_states(b))
             if host_visible or self.should_synchronize_on_exit():
                 append_program_end_sync_state(sdfg, block, stream_array_name)
 
@@ -620,13 +661,23 @@ def wire_stream_into_parent(level: SDFG, stream_name: str, memlet: dace.Memlet):
     while entry is not None:
         entries.append(entry)
         entry = scopes[entry]
-    src, src_conn = parent_state.add_access(stream_name), None
+    # A scope another nested SDFG already threaded keeps its one incoming stream edge
+    src, src_conn = None, None
     for entry in reversed(entries):
-        entry.add_in_connector(f"IN_{STREAM_CONNECTOR}")
-        entry.add_out_connector(f"OUT_{STREAM_CONNECTOR}")
-        parent_state.add_edge(src, src_conn, entry, f"IN_{STREAM_CONNECTOR}", copy.deepcopy(memlet))
+        if not any(e.dst_conn == f"IN_{STREAM_CONNECTOR}" for e in parent_state.in_edges(entry)):
+            entry.add_in_connector(f"IN_{STREAM_CONNECTOR}")
+            entry.add_out_connector(f"OUT_{STREAM_CONNECTOR}")
+            parent_state.add_edge(
+                src if src is not None else parent_state.add_access(stream_name),
+                src_conn,
+                entry,
+                f"IN_{STREAM_CONNECTOR}",
+                copy.deepcopy(memlet),
+            )
         src, src_conn = entry, f"OUT_{STREAM_CONNECTOR}"
-    parent_state.add_edge(src, src_conn, nsdfg_node, stream_name, memlet)
+    parent_state.add_edge(
+        src if src is not None else parent_state.add_access(stream_name), src_conn, nsdfg_node, stream_name, memlet
+    )
 
 
 def wire_stream_connectors(sdfg: SDFG, assignments: dict[Node, int]):
@@ -641,7 +692,8 @@ def wire_stream_connectors(sdfg: SDFG, assignments: dict[Node, int]):
 
 
 def connect_streams_in_state(state: SDFGState, assignments: dict[Node, int], stream_array_name: str):
-    """Chains the host-level stream consumers of ``state``, one chain per stream, in topological order."""
+    """Chains the host-level stream consumers and assigned library nodes of ``state``, one chain per stream, in
+    topological order."""
     topo_index: dict[Node, int] = {
         n: i for i, n in enumerate(dfs_topological_sort(state, sources=state.source_nodes()))
     }
@@ -650,7 +702,7 @@ def connect_streams_in_state(state: SDFGState, assignments: dict[Node, int], str
     for node in topo_index:
         stream_id = assignments.get(node)
         if stream_id is None:
-            continue
+            continue  # on no stream: issues no GPU work
         # Inside a kernel: on the kernel's stream already
         if any(innermost_enclosing_map(state, node, kernel) is not None for kernel in dtypes.GPU_KERNEL_SCHEDULES):
             continue
@@ -677,7 +729,7 @@ def build_chain(state: SDFGState, stream_id: int, stream_users: list[Node], stre
         in_conn = STREAM_CONNECTOR
 
         if has_stream_connector(entry):
-            continue
+            continue  # already wired, e.g., the stream an expanded library node passed down
 
         entry.add_in_connector(in_conn, dtypes.gpuStream_t)
 
