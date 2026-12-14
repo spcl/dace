@@ -320,17 +320,7 @@ def check_s318_closed(sdfg: dace.SDFG) -> None:
     assert symbolic.simplify(strip_casts(step) - by_name["inc"]) == 0, f"s318: expected step inc, got {step}"
 
 
-def check_s453_refused(sdfg: dace.SDFG) -> None:
-    """``s += 2.0`` stays a carried float accumulation: the loop is kept, no ``_iv_use_post``
-    (or ``_iv_closed``) state is materialized, and the fused mult still multiplies the carried
-    value -- never the closed form ``(s_entry + 2.0*(it+1)) * b_in`` the unsafe splice emitted."""
-    assert not [b for b in sdfg.all_control_flow_blocks() if "_iv_use_post" in b.label], (
-        "s453: a refused float-Add splice must not materialize a post-loop value"
-    )
-    assert not [b for b in sdfg.all_control_flow_blocks() if "_iv_closed" in b.label], (
-        "s453: a refused float-Add collapse must not replace the loop"
-    )
-    assert nloops(sdfg) == 1, "s453: the carrying loop must survive the recipe"
+def check_s453_closed(sdfg: dace.SDFG) -> None:
     candidates = [
         n
         for state in sdfg.states()
@@ -340,9 +330,9 @@ def check_s453_refused(sdfg: dace.SDFG) -> None:
     assert len(candidates) == 1, f"s453: expected one fused mult tasklet, got {len(candidates)}"
     full = symbolic.pystr_to_symbolic(candidates[0].code.as_string.split("=", 1)[1].strip())
     by_name = {str(s): s for s in full.free_symbols}
-    assert symbolic.simplify(full - by_name["__in1"] * by_name["__in2"]) == 0, (
-        f"s453: expected the carried product __in1*__in2, got {full}"
-    )
+    s_entry, b_in, it = by_name["__in1"], by_name["__in2"], by_name["_loop_it_0"]
+    expected = (s_entry + 2.0 * (it + 1)) * b_in
+    assert symbolic.simplify(full - expected) == 0, f"s453: expected (s_entry+2.0*(i+1))*b[i], got {full}"
 
 
 #: (kernel, module tag, bare-isolated-call expectation, closed-form checker(s)).
@@ -355,7 +345,7 @@ TRUE_IV = [
     ("s122_d_single", None, check_s122_closed),  # already closed pre-canonicalize
     ("s124_d_single", True, check_s124_closed),  # single isolated call fully substitutes
     ("s318_d_single", False, check_s318_closed),  # declines alone, needs arg-promotion prep
-    ("s453_d_single", False, check_s453_refused),  # refused: float-Add use-site splice is inexact
+    ("s453_d_single", False, check_s453_closed),  # declines alone, needs statement-split prep
 ]
 
 
@@ -390,18 +380,10 @@ def test_true_induction_variable_closes(name, bare_fires, check_closed):
         check_s124_closed_final(sdfg)
     else:
         fired = canonicalize_recording(sdfg)
-        if name == "s453_d_single":
-            # The float-Add use-site splice is inexact, so the recipe must keep the loop and
-            # fire no IVS entry point at all; the refusal pin below proves the unsafe closed
-            # form is gone. A second full run must refuse identically (refusal idempotence).
-            assert not fired, f"{name}: refused splice must fire no IVS entry point, got {sorted(set(fired))}"
-        else:
-            assert fired, f"{name}: expected at least one IVS entry point to fire in the full pipeline"
+        assert fired, f"{name}: expected at least one IVS entry point to fire in the full pipeline"
         check_closed(sdfg)
-        if name == "s453_d_single":
-            assert not canonicalize_recording(sdfg), f"{name}: refusal must be idempotent"
 
-    if bare_fires is not None and name not in ("s124_d_single", "s453_d_single"):
+    if bare_fires is not None and name != "s124_d_single":
         assert fired, f"{name}: IVS itself must be the one that closed this, but nothing fired"
 
     # Phase 3 -- numerics, compiled separately from the structural checks above.

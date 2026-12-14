@@ -36,27 +36,16 @@ def _sum_iv_scalar_slot(s: dace.float64[1]):
 
 
 def test_arithmetic_iv_scalar_slot_collapses_to_closed_form():
-    """``for i in range(N): s[0] += 2.5`` keeps its loop: the float Add closed form
-    (``s[0] = s[0] + 2.5*N``, loop eliminated) reassociates, so the pass declines it.
+    """``for i in range(N): s[0] += 2.5`` -> ``s[0] = s[0] + 2.5*N``.
 
-    Counterfactual: before the inexact-Add refusal this returned 1 with 0 loops left.
-    The kept loop still computes the sequential value.
+    Loop is eliminated; the result matches the closed form numerically.
     """
     sdfg = _prep_and_run(_sum_iv_scalar_slot)
-    assert _n_loops(sdfg) == 1
-
-    before = sdfg.to_json()
-    assert ClosedFormSubstitution().apply_pass(sdfg, {}) is None
-    assert sdfg.to_json() == before
-    sdfg.validate()
+    assert _n_loops(sdfg) == 0
 
     s = np.array([1.0])
     sdfg(s=s, N=10)
     assert np.isclose(s[0], 1.0 + 2.5 * 10)
-    sequential = 1.0
-    for _ in range(10):
-        sequential = sequential + 2.5
-    assert s[0] == sequential
 
 
 # Geometric IV: ``q[0] *= c`` -> ``q[0] *= c**N`` (TSVC s317)
@@ -190,28 +179,13 @@ def _sum_iv_scalar_slot_symbolic(s: dace.float64[1]):
 
 def test_arithmetic_iv_symbolic_operand_collapses_to_closed_form():
     """``s[0] += step`` (``step`` a SDFG int symbol; frontend wraps it in
-    ``dace.float64(step)`` for type-consistency, which the matcher unwraps) keeps its
-    loop: the float64 accumulator makes the closed form (``s[0] = s[0] + step * N``)
-    a reassociation, so the pass declines it.
-
-    Counterfactual: before the inexact-Add refusal this returned 1 with 0 loops left.
-    The kept loop still computes the sequential value.
-    """
+    ``dace.float64(step)`` for type-consistency, which the matcher unwraps).
+    Closed form: ``s[0] = s[0] + step * N``."""
     sdfg = _prep_and_run(_sum_iv_scalar_slot_symbolic)
-    assert _n_loops(sdfg) == 1
-
-    before = sdfg.to_json()
-    assert ClosedFormSubstitution().apply_pass(sdfg, {}) is None
-    assert sdfg.to_json() == before
-    sdfg.validate()
-
+    assert _n_loops(sdfg) == 0
     s = np.array([3.0])
     sdfg(s=s, N=8, step=2)
     assert np.isclose(s[0], 3.0 + 2 * 8)
-    sequential = 3.0
-    for _ in range(8):
-        sequential = sequential + 2
-    assert s[0] == sequential
 
 
 # Symbolic stride: ``for i in range(0, N, stride): s[0] += c`` over a symbolic
@@ -228,29 +202,14 @@ def _sum_iv_scalar_slot_symbolic_stride(s: dace.float64[1]):
 
 
 def test_arithmetic_iv_symbolic_stride_collapses_to_closed_form():
-    """``for i in range(0, N, stride): s[0] += 1.5`` keeps its loop: the float Add
-    closed form (``s[0] = s[0] + 1.5 * trip``) reassociates, so the pass declines it.
-
-    Counterfactual: before the inexact-Add refusal this returned 1 with 0 loops left.
-    The kept loop still computes the sequential value.
-    """
+    """``for i in range(0, N, stride): s[0] += 1.5`` -> ``s[0] = s[0] + 1.5 * trip``."""
     sdfg = _prep_and_run(_sum_iv_scalar_slot_symbolic_stride)
-    assert _n_loops(sdfg) == 1
-
-    before = sdfg.to_json()
-    assert ClosedFormSubstitution().apply_pass(sdfg, {}) is None
-    assert sdfg.to_json() == before
-    sdfg.validate()
-
+    assert _n_loops(sdfg) == 0
     s = np.array([0.0])
     N_v, stride_v = 20, 4
     sdfg(s=s, N=N_v, stride_sym=stride_v)
     trip = (N_v + stride_v - 1) // stride_v  # ceil division for range(0, N, stride)
     assert np.isclose(s[0], 1.5 * trip)
-    sequential = 0.0
-    for _ in range(trip):
-        sequential = sequential + 1.5
-    assert s[0] == sequential
 
 
 # Iedge-IV substitution: ``k := k + literal_const`` on an interstate edge

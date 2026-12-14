@@ -2478,27 +2478,21 @@ class ConvertTaskletsToTileOps(ppl.Pass):
         for first, second in zip(emitted, emitted[1:]):
             if (id(first), id(second)) not in seen_pairs:
                 seen_pairs.add((id(first), id(second)))
-                inner_state.add_nedge(first, second, dace.Memlet())
+                inner_state.add_order(first, second)
         first_node = emitted[0] if emitted else None
         for src, _ in order_in:
             if first_node is not None and (id(src), id(first_node)) not in seen_pairs:
                 seen_pairs.add((id(src), id(first_node)))
-                inner_state.add_nedge(src, first_node, dace.Memlet())
+                inner_state.add_order(src, first_node)
         for _, dst in order_out:
             for final in finals:
                 if (id(final), id(dst)) not in seen_pairs:
                     seen_pairs.add((id(final), id(dst)))
-                    inner_state.add_nedge(final, dst, dace.Memlet())
+                    inner_state.add_order(final, dst)
 
     def _decompose_shared_composites(self, inner_sdfg: SDFG) -> int:
-        # Decompose decomposable composites in every body state; best-effort per state.
-        decomposed = 0
-        for inner_state in inner_sdfg.states():
-            try:
-                decomposed += self._decompose_state_composites(inner_state)
-            except Exception:  # noqa: BLE001 - decline to the existing loud refusal
-                continue
-        return decomposed
+        # Decompose the decomposable composites of every body state.
+        return sum(self._decompose_state_composites(inner_state) for inner_state in inner_sdfg.states())
 
     def _convert_inner(self, inner_sdfg: SDFG, iter_vars: tuple[str, ...]) -> int:
         # Walk every state of ``inner_sdfg`` and convert recognised tasklets.

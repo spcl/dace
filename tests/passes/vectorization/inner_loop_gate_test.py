@@ -171,23 +171,35 @@ def test_conditional_over_the_tiled_param_is_refused_by_the_branch_gate():
 
 
 #: Per kernel, its maps after canon+vec as ``(label, schedule, step of the last dim, holds tile nodes)``, and the
-#: variables of the sequential loops that survive. adi's and deriche's sweeps carry a refused map scalar
-#: (``__no_vectorize``); lu's lane-uniform reductions inside its sweeps tile by 8 with a remainder map each.
+#: variables of the sequential loops that survive. lu's lane-uniform reductions inside its sweeps tile by 8 with a
+#: remainder map each.
 REAL_KERNEL_SHAPES = {
-    # The exact distribution splits each sweep's lane-uniform statements off into maps of their own, which tile
+    # The shift composites (adi's and deriche's multi-output recurrence tasklets) now decompose into tile ops, so
+    # every sweep map tiles with a remainder map and its loop is replicated per map.
     "adi": (
         [
-            # The zero init np.zeros is a fill map (fills stay maps) and tiles like any elementwise map
             ("_numpy_full__map", "CPU_Multicore", 8, True),
             ("_numpy_full__map__tile_main", "CPU_Multicore", 8, True),
-            ("single_state_body_0_map__no_vectorize", "CPU_Multicore", 1, False),
+            ("single_state_body_0_map", "CPU_Multicore", 8, True),
+            ("single_state_body_0_map__tile_main", "CPU_Multicore", 8, True),
             ("single_state_body_1_map", "CPU_Multicore", 8, True),
             ("single_state_body_1_map__tile_main", "CPU_Multicore", 8, True),
-            ("single_state_body_3_map__no_vectorize", "CPU_Multicore", 1, False),
+            ("single_state_body_3_map", "CPU_Multicore", 8, True),
+            ("single_state_body_3_map__tile_main", "CPU_Multicore", 8, True),
             ("single_state_body_5_map", "CPU_Multicore", 8, True),
             ("single_state_body_5_map__tile_main", "CPU_Multicore", 8, True),
         ],
-        ["_loop_it_0", "_loop_it_2", "_loop_it_3", "_loop_it_3", "_loop_it_5", "_loop_it_6", "_loop_it_6"],
+        [
+            "_loop_it_0",
+            "_loop_it_2",
+            "_loop_it_2",
+            "_loop_it_3",
+            "_loop_it_3",
+            "_loop_it_5",
+            "_loop_it_5",
+            "_loop_it_6",
+            "_loop_it_6",
+        ],
     ),
     "deriche": (
         [
@@ -195,10 +207,21 @@ REAL_KERNEL_SHAPES = {
             ("comp_iout2", "CPU_Multicore", 8, True),
             ("comp_iout2__tile_main", "CPU_Multicore", 8, True),
             ("comp_iout__tile_main", "CPU_Multicore", 8, True),
-            ("single_state_body_0_map__no_vectorize", "CPU_Multicore", 1, False),
-            ("single_state_body_1_map__no_vectorize", "CPU_Multicore", 1, False),
+            ("single_state_body_0_map", "CPU_Multicore", 8, True),
+            ("single_state_body_0_map__tile_main", "CPU_Multicore", 8, True),
+            ("single_state_body_1_map", "CPU_Multicore", 8, True),
+            ("single_state_body_1_map__tile_main", "CPU_Multicore", 8, True),
         ],
-        ["_loop_it_1", "_loop_it_3", "_loop_it_5", "_loop_it_7"],
+        [
+            "_loop_it_1",
+            "_loop_it_1",
+            "_loop_it_3",
+            "_loop_it_3",
+            "_loop_it_5",
+            "_loop_it_5",
+            "_loop_it_7",
+            "_loop_it_7",
+        ],
     ),
     "lu": (
         [
