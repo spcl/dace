@@ -174,11 +174,11 @@ def test_executable_non_grid_ceil_still_lowes() -> None:
 def test_tstring_literal_payload_survives_helper_rewrite() -> None:
     """A t-string literal naming a helper stays byte-identical while plain code still lowers."""
     helper = lambda m: f"DICT[{m[1]}]("
-    literal = 'y = t"a int_floor(x) b"\n'
+    literal = 'y = t"a py_floor(x) b"\n'
     assert code_only_sub(HELPER_CALL, helper, literal) == literal
-    control = 'y = f"a int_floor(x) b"\n'
+    control = 'y = f"a py_floor(x) b"\n'
     assert code_only_sub(HELPER_CALL, helper, control) == control
-    assert code_only_sub(HELPER_CALL, helper, "z = int_floor(x)\n") == "z = DICT[int_floor](x)\n"
+    assert code_only_sub(HELPER_CALL, helper, "z = py_floor(x)\n") == "z = DICT[py_floor](x)\n"
 
 
 def test_tstring_literal_payload_survives_float_rewrite() -> None:
@@ -196,17 +196,13 @@ def test_tstring_expression_hole_and_plain_code_still_rewrite() -> None:
     helper = lambda m: f"DICT[{m[1]}]("
     float_repl = lambda m: f'float("{m[1]}")'
     if hasattr(tokenize, "TSTRING_MIDDLE"):
-        assert code_only_sub(HELPER_CALL, helper, 'y = t"a {int_floor(x)} b"\n') == (
-            'y = t"a {DICT[int_floor](x)} b"\n'
-        )
-        assert code_only_sub(HELPER_CALL, helper, 'y = f"a {int_floor(x)} b"\n') == (
-            'y = f"a {DICT[int_floor](x)} b"\n'
-        )
+        assert code_only_sub(HELPER_CALL, helper, 'y = t"a {py_floor(x)} b"\n') == ('y = t"a {DICT[py_floor](x)} b"\n')
+        assert code_only_sub(HELPER_CALL, helper, 'y = f"a {py_floor(x)} b"\n') == ('y = f"a {DICT[py_floor](x)} b"\n')
     else:
-        assert code_only_sub(HELPER_CALL, helper, 'y = t"a {int_floor(x)} b"\n') == ('y = t"a {int_floor(x)} b"\n')
-    assert code_only_sub(HELPER_CALL, helper, "z = int_floor(x)\n") == "z = DICT[int_floor](x)\n"
+        assert code_only_sub(HELPER_CALL, helper, 'y = t"a {py_floor(x)} b"\n') == ('y = t"a {py_floor(x)} b"\n')
+    assert code_only_sub(HELPER_CALL, helper, "z = py_floor(x)\n") == "z = DICT[py_floor](x)\n"
     assert code_only_sub(FLOAT_CONSTANT, float_repl, "z = inf + nan\n") == 'z = float("inf") + float("nan")\n'
-    comment = "z = 1  # int_floor(x) inf\n"
+    comment = "z = 1  # py_floor(x) inf\n"
     assert code_only_sub(HELPER_CALL, helper, comment) == comment
     assert code_only_sub(FLOAT_CONSTANT, float_repl, comment) == comment
 

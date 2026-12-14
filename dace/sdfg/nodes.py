@@ -1037,19 +1037,7 @@ class NestedSDFG(CodeNode):
 
         # Validate undefined symbols; NoneSymbol is an optional-array marker, not a runtime symbol.
         if self.sdfg:
-            free_symbols, defined_symbols, _ = self.sdfg._used_symbols_internal(False)
-            symbols = {k for k in free_symbols if k not in connectors and k != "NoneSymbol"}
-            # Internal transient Views use symbols even when connectors are concrete, unless the
-            # nested SDFG defines them itself (interstate assignment or an enclosing scope).
-            from dace.sdfg.symbol_repo import scope_bound_names  # Avoid import loop
-
-            internal = (defined_symbols - self.sdfg.constants_prop.keys()) | scope_bound_names(self.sdfg)
-            symbols |= {
-                name
-                for desc in self.sdfg.arrays.values()
-                for s in desc.free_symbols
-                if (name := str(s)) != "NoneSymbol" and name not in internal
-            }
+            symbols = {k for k in self.sdfg.used_symbols(False) if k not in connectors and k != "NoneSymbol"}
             missing_symbols = [s for s in symbols if s not in self.symbol_mapping]
             if missing_symbols:
                 raise ValueError(f"Missing symbols on nested SDFG: {missing_symbols}")

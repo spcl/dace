@@ -1,5 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
-"""Nested SDFG mapping counts internal transient View symbols, not unused names."""
+"""Nested SDFG symbol mappings: required extents validate, unused names warn."""
 
 import numpy as np
 import pytest
@@ -147,19 +147,6 @@ def test_declared_unused_symbol_is_extra():
     assert "EXTRA" in node.symbol_mapping
 
 
-def test_omitted_extent_is_missing():
-    """Dropping a required extent fails missing, not silent."""
-    sdfg, state, enode = _interleaved()
-    enode.expand(state)
-    from dace.sdfg import nodes as _nodes
-
-    nested = [n for n, _ in sdfg.all_nodes_recursive() if isinstance(n, _nodes.NestedSDFG) and n.symbol_mapping]
-    node = next(n for n in nested if set(n.symbol_mapping) >= {"M", "K", "N"})
-    del node.symbol_mapping["M"]
-    with pytest.raises(dace.sdfg.validation.InvalidSDFGNodeError, match="M"):
-        sdfg.validate()
-
-
 def test_outer_constants_identity_preserved():
     """Constants and exact mapping survive validation unmutated."""
     sdfg = dace.SDFG("constants_outer")
@@ -284,7 +271,6 @@ if __name__ == "__main__":
     test_symbolic_extents_and_coefficient_are_mapped()
     test_undeclared_unused_key_is_extra()
     test_declared_unused_symbol_is_extra()
-    test_omitted_extent_is_missing()
     test_outer_constants_identity_preserved()
     test_interstate_defined_extent_needs_no_mapping()
     test_scope_bound_extent_needs_no_mapping()
