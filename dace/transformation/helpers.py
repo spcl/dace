@@ -476,9 +476,15 @@ def nest_state_subgraph(
             edge.data.data = new_edge.data.data
 
     # Add nested SDFG node to the input state
-    nested_sdfg = state.add_nested_sdfg(
-        nsdfg, set(input_names.values()) | input_arrays, set(output_names.values()) | output_arrays.keys()
-    )
+    nested_inputs = dict.fromkeys(sorted(set(input_names.values()) | input_arrays))
+    nested_outputs = dict.fromkeys(sorted(set(output_names.values()) | output_arrays.keys()))
+    nested_sdfg = state.add_nested_sdfg(nsdfg, nested_inputs, nested_outputs)
+    required_symbols = set(nsdfg.used_symbols(False))
+    for name in nested_inputs.keys() | nested_outputs.keys():
+        required_symbols.update(str(symbol) for symbol in nsdfg.arrays[name].free_symbols)
+    nested_sdfg.symbol_mapping = {
+        name: value for name, value in nested_sdfg.symbol_mapping.items() if name in required_symbols
+    }
 
     # Reconnect memlets to nested SDFG
     reconnected_in = set()
