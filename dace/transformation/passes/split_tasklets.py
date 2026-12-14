@@ -862,21 +862,6 @@ class SplitTasklets(ppl.Pass):
                     highest = max(highest, int(match.group(1)))
         return highest + 1
 
-    def token_split_variable_names(self, string_to_check: str) -> OrderedSet:
-        """
-        Split a code string into identifier tokens, dropping whitespace and brackets.
-
-        Used as a fallback when SymPy cannot parse the tasklet (e.g. nested comparisons).
-
-        :param string_to_check: The tasklet code to tokenize.
-        :returns: The set of identifier-like tokens in the string.
-        """
-        # Keep the delimiters so adjacent identifiers stay separated.
-        tokens = re.split(r"(\s+|[()\[\]])", string_to_check)
-        return OrderedSet(
-            token.strip() for token in tokens if token not in ["[", "]", "(", ")"] and token.isidentifier()
-        )
-
     def _add_missing_symbols(self, sdfg: SDFG) -> OrderedSet:
         """
         Register interstate-edge assignment targets that are not yet declared symbols.
@@ -1061,23 +1046,12 @@ class SplitTasklets(ppl.Pass):
                         continue
                     input_types.add(g.sdfg.arrays[ie.data.data].dtype)
 
-                # Collect symbolic types
-                try:
-                    tokens = c.as_string.split(" = ")
-                    assert len(tokens) == 2
-                    lhs = tokens[0].strip()
-                    rhs = tokens[1].strip()
-                    code_expr_rhs = dace.symbolic.SymExpr(rhs)
-                    code_expr_lhs = dace.symbolic.SymExpr(lhs)
-                    for free_sym in code_expr_rhs.free_symbols.union(code_expr_lhs.free_symbols):
-                        if str(free_sym) in g.sdfg.symbols:
-                            input_types.add(g.sdfg.symbols[str(free_sym)])
-                except Exception:
-                    # Nested comparisons might make symexpr / sympify crash
-                    code_tokens = self.token_split_variable_names(c.as_string)
-                    for free_sym in code_tokens:
-                        if str(free_sym) in g.sdfg.symbols:
-                            input_types.add(g.sdfg.symbols[str(free_sym)])
+                # Collect symbolic types: every name the assignment reads or writes that is an SDFG symbol.
+                for name in OrderedSet(
+                    node.id for node in ast.walk(ast.parse(c.as_string)) if isinstance(node, ast.Name)
+                ):
+                    if name in g.sdfg.symbols:
+                        input_types.add(g.sdfg.symbols[name])
 
                 # Loop-region iterators (e.g. ``_loop_it_0``) are int64 index
                 # variables -- the tile path materialises an int64 lane-id tile for
