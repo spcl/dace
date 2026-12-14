@@ -96,7 +96,7 @@ class ReverseReduce(BackwardImplementation):
 
         result = BackwardResult.empty()
 
-        return ReverseReduce.backward_reduction(
+        return ReverseReduce._backward_reduction(
             forward_node,
             context,
             result,
@@ -149,7 +149,7 @@ class ReverseReduce(BackwardImplementation):
         )
 
     @staticmethod
-    def backward_reduction(
+    def _backward_reduction(
         forward_node: Node,
         context: BackwardContext,
         result: BackwardResult,

@@ -3035,7 +3035,7 @@ def _get_used_symbols_impl(
         raise Exception(f"Unsupported scope type for get_constant_data: {type(scope)}")
 
 
-def specialize_scalar_impl(root: "dace.SDFG", sdfg: "dace.SDFG", scalars: dict[str, float | int | str]):
+def _specialize_scalar_impl(root: "dace.SDFG", sdfg: "dace.SDFG", scalars: dict[str, float | int | str]):
     # This function replaces the scalars named by <scalars> with their constant values
     # A scalar can appear on:
     # 1. Interstate Edge
@@ -3198,7 +3198,7 @@ def specialize_scalar_impl(root: "dace.SDFG", sdfg: "dace.SDFG", scalars: dict[s
         # By connector: one scalar can feed several
         inner = {ie.dst_conn: scalars[ie.data.data] for ie in in_edges if ie.data.data in scalars}
         if inner:
-            specialize_scalar_impl(root, nsdfg_node.sdfg, inner)
+            _specialize_scalar_impl(root, nsdfg_node.sdfg, inner)
 
 
 def values_interact(values: dict[str, float | int | str]) -> bool:
@@ -3258,10 +3258,10 @@ def specialize_scalars(sdfg: "dace.SDFG", values: Mapping[str, float | int | str
     if values_interact(scalars):
         # Cannot fold into one pass without changing the result -- keep the sequential meaning.
         for name, val in scalars.items():
-            specialize_scalar_impl(sdfg, sdfg, {name: val})
+            _specialize_scalar_impl(sdfg, sdfg, {name: val})
         return
 
-    specialize_scalar_impl(sdfg, sdfg, scalars)
+    _specialize_scalar_impl(sdfg, sdfg, scalars)
 
 
 def specialize_symbol(sdfg: "dace.SDFG", symbol_name: str, value: float | int | str):

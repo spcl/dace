@@ -300,16 +300,16 @@ class DaceNodeBackwardImplementations:
         code_str = tasklet.code.as_string
 
         # check if this is a conditional tasklet
-        if self.bwd_engine.conditional_tasklet(tasklet):
+        if self.bwd_engine._conditional_tasklet(tasklet):
             # we want to extract the if and else expressions and pass them to sympy
             if_expression, else_expression, conditional = ad_utils.extract_conditional_expressions(tasklet)
 
-            if_code, if_rev_inputs, if_rev_outputs, if_result = self.differentiate_code_symbolically(
+            if_code, if_rev_inputs, if_rev_outputs, if_result = self._differentiate_code_symbolically(
                 self.bwd_engine.sdfg, if_expression, state, tasklet, given_gradients, required_gradients
             )
 
             if else_expression:
-                else_code, else_rev_inputs, else_rev_outputs, else_result = self.differentiate_code_symbolically(
+                else_code, else_rev_inputs, else_rev_outputs, else_result = self._differentiate_code_symbolically(
                     self.bwd_engine.sdfg, else_expression, state, tasklet, given_gradients, required_gradients
                 )
                 assert else_rev_inputs == if_rev_inputs
@@ -347,7 +347,7 @@ class DaceNodeBackwardImplementations:
 
             result = if_result
         else:
-            code, rev_inputs, rev_outputs, result = self.differentiate_code_symbolically(
+            code, rev_inputs, rev_outputs, result = self._differentiate_code_symbolically(
                 self.bwd_engine.sdfg, code_str, state, tasklet, given_gradients, required_gradients
             )
             rev = nodes.Tasklet(
@@ -360,7 +360,7 @@ class DaceNodeBackwardImplementations:
             backward_state.add_node(rev)
         return rev, result
 
-    def differentiate_code_symbolically(
+    def _differentiate_code_symbolically(
         self,
         sdfg: dace.SDFG,
         code_str: str,

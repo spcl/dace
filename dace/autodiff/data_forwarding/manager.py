@@ -86,13 +86,13 @@ class DataForwardingManager:
         Iterate through all the data that needs to be forwarded to the backward pass states.
         """
         # Get the strategy decision for each data that needs to be forwarded to the backward pass
-        strategy_choice, recomputation_nsdfgs = self.get_overwrite_resolution_strategy()
+        strategy_choice, recomputation_nsdfgs = self._get_overwrite_resolution_strategy()
 
         # Make the connection according to the chosen strategy
         for index, (forward_state, backward_state, access_node, node, edge) in enumerate(
             self.bwd_generator.data_to_forward
         ):
-            self.connect_forward_accessnode(
+            self._connect_forward_accessnode(
                 forward_state,
                 backward_state,
                 access_node,
@@ -102,7 +102,7 @@ class DataForwardingManager:
                 strategy_choice[index],
             )
 
-    def get_overwrite_resolution_strategy(self) -> tuple[list[str], list[nodes.NestedSDFG | None]]:
+    def _get_overwrite_resolution_strategy(self) -> tuple[list[str], list[nodes.NestedSDFG | None]]:
         """
         Choose a strategy for resolving overwritten data that we need to forward to the backward pass.
         If the user wants a specific strategy, we use it.
@@ -124,7 +124,7 @@ class DataForwardingManager:
                 continue
 
             # Store the input
-            self.connect_forward_accessnode(forward_state, backward_state, access_node, node, edge, None, "store")
+            self._connect_forward_accessnode(forward_state, backward_state, access_node, node, edge, None, "store")
 
             # Remove this element from the list of the data to forward
             to_remove.append(i)
@@ -178,7 +178,7 @@ class DataForwardingManager:
             )
         return strategy_choice, recomputation_nsdfgs
 
-    def connect_forward_accessnode(
+    def _connect_forward_accessnode(
         self,
         forward_state: SDFGState,
         backward_state: SDFGState,
@@ -217,7 +217,7 @@ class DataForwardingManager:
             )
 
         # First, we check if the node has been overwritten
-        overwritten, recomputable = self.check_node_overwrite(forward_state=forward_state, node=forward_node)
+        overwritten, recomputable = self._check_node_overwrite(forward_state=forward_state, node=forward_node)
 
         # Boolean indicating whether we should fall back to storing
         fallback = False
@@ -250,7 +250,7 @@ class DataForwardingManager:
             # The data has been overwritten
             if not overwritten:
                 # We still have access to this data
-                self.connect_forward_accessnode_not_overwritten(
+                self._connect_forward_accessnode_not_overwritten(
                     forward_state, backward_state, forward_node, target_node, starting_edge
                 )
             else:
@@ -290,7 +290,7 @@ class DataForwardingManager:
             backward_state.remove_edge(read)
             backward_state.add_memlet_path(read.src, *entries, target, dst_conn=read.dst_conn, memlet=memlet)
 
-    def check_node_overwrite(self, forward_state: SDFGState, node: nodes.AccessNode) -> tuple[bool, bool]:
+    def _check_node_overwrite(self, forward_state: SDFGState, node: nodes.AccessNode) -> tuple[bool, bool]:
         """
         Given an AccessNode from the forward state, check if the data of this node has changed.
         We look at all the AccessNodes with the same data that occur after the 'node' parameter
@@ -400,7 +400,7 @@ class DataForwardingManager:
                 recomputable = True
         return overwritten, recomputable
 
-    def connect_forward_accessnode_not_overwritten(
+    def _connect_forward_accessnode_not_overwritten(
         self,
         forward_state: SDFGState,
         backward_state: SDFGState,
@@ -452,7 +452,7 @@ class DataForwardingManager:
             # If the destination is a map entry,
             if isinstance(dst, nodes.MapEntry):
                 # We need to get the corresponding map entry in the backward pass.
-                bwd_dst = self.bwd_generator.find_backward_entry_node_for_map_entry(
+                bwd_dst = self.bwd_generator._find_backward_entry_node_for_map_entry(
                     backward_state=backward_state, entry_node=dst
                 )
                 # Add the dst connector to the map
@@ -462,7 +462,7 @@ class DataForwardingManager:
             # If the destination is a map entry,
             if isinstance(src, nodes.MapEntry):
                 # We need to get the corresponding map entry in the backward pass.
-                bwd_src = self.bwd_generator.find_backward_entry_node_for_map_entry(
+                bwd_src = self.bwd_generator._find_backward_entry_node_for_map_entry(
                     backward_state=backward_state, entry_node=src
                 )
                 # Add the src connector to the map

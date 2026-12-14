@@ -519,7 +519,7 @@ def relocate_nodes(
 
 
 def propagate_connectors(state: dace.SDFGState, node: nodes.MapEntry | nodes.MapExit, connectors: list[str]) -> None:
-    """`propagation.propagate_node()` of `connectors`, given without prefix, only.
+    """`propagation._propagate_node()` of `connectors`, given without prefix, only.
 
     A fusion moves a connector with its memlet, which stays right: both Maps iterate the same range. The memlets it
     changes are those of a connector that now also carries the other Map's edges, and of an intermediate rebuilt behind

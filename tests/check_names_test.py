@@ -198,3 +198,32 @@ def test_all_mode_catches_the_preexisting_leading_underscore_name(git_repo: path
     )
     assert result.returncode == 1
     assert "_old" in result.stdout
+
+
+def test_diff_mode_accepts_a_name_the_file_already_binds(git_repo: pathlib.Path) -> None:
+    """An added line rebinding the existing `_old` is not a new name; a new `_fresh` is."""
+    (git_repo / "mod.py").write_text("def ok_func():\n    _old = 1\n    _old = 2\n    _fresh = 3\n    return _old\n")
+    run_git(["add", "mod.py"], git_repo)
+    result = subprocess.run(
+        [sys.executable, str(CHECK_NAMES_PATH), "mod.py"], cwd=git_repo, capture_output=True, text=True
+    )
+    assert result.returncode == 1
+    assert "_fresh" in result.stdout
+    assert "_old" not in result.stdout
+
+
+def test_known_from_accepts_a_name_the_upstream_branch_binds(git_repo: pathlib.Path) -> None:
+    """Restoring an upstream branch's `_private` name in a file is not adding a new name."""
+    run_git(["branch", "upstream"], git_repo)
+    run_git(["checkout", "-q", "upstream"], git_repo)
+    (git_repo / "mod.py").write_text("def _upstream_helper():\n    return 1\n")
+    run_git(["commit", "-q", "-am", "upstream"], git_repo)
+    run_git(["checkout", "-q", "-"], git_repo)
+    (git_repo / "mod.py").write_text("def _upstream_helper():\n    return 1\n")
+    run_git(["add", "mod.py"], git_repo)
+    command = [sys.executable, str(CHECK_NAMES_PATH), "mod.py"]
+    assert subprocess.run(command, cwd=git_repo, capture_output=True, text=True).returncode == 1
+    known = subprocess.run(
+        [*command[:2], "--known-from", "upstream", "mod.py"], cwd=git_repo, capture_output=True, text=True
+    )
+    assert known.returncode == 0, known.stdout

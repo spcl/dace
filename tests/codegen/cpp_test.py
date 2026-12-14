@@ -8,7 +8,7 @@ from operator import mul
 from dace import SDFG, Memlet, config, dtypes, symbol
 from dace.codegen import codegen
 from dace.codegen.targets import cpp
-from dace.codegen.targets.cpu import use_aligned_operator_new
+from dace.codegen.targets.cpu import _use_aligned_operator_new
 from dace.subsets import Range
 
 
@@ -192,7 +192,7 @@ def test_arrays_bigger_than_max_stack_size_get_deallocated():
         code = program_objects[0].clean_code
         # Consult the active cpp_standard: C++ >= 17 emits the aligned
         # new/delete forms, earlier standards the plain ones.
-        if use_aligned_operator_new(a_desc):
+        if _use_aligned_operator_new(a_desc):
             # The count is a literal or a size helper
             assert re.search(rf"A = dace::aligned_new_array<double>\([^;]*, {array_a_alignment}\);", code), (
                 "A is allocated on the heap."

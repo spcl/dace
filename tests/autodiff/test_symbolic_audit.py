@@ -26,7 +26,7 @@ N = dace.symbol("N", dtype=dace.int64)
 
 
 class BoundsGeneratorStub:
-    """The two attributes ``get_symbol_upper_bound_from_loop`` reads off the generator."""
+    """The two attributes ``_get_symbol_upper_bound_from_loop`` reads off the generator."""
 
     def __init__(self, sdfg: dace.SDFG):
         self.sdfg = sdfg
@@ -77,7 +77,7 @@ def test_stored_dimension_parse_keeps_integer_division():
     assert sympy.sympify("i//i").free_symbols == set()
 
     for dimension in ("i", "i//2", "i//i", "2*i"):
-        bound, loop_index = ad_store.get_symbol_upper_bound_from_loop(generator, dimension, [loop])
+        bound, loop_index = ad_store._get_symbol_upper_bound_from_loop(generator, dimension, [loop])
         assert loop_index == "i"
         assert bound == 10
 
@@ -191,10 +191,10 @@ def test_backward_pass_does_not_build_nested_sdfgs_from_sets():
 # Reproducer: fix(autodiff): dace symbols, explicit nested-SDFG symbol maps, ordered connectors (e301768284)
 def test_backward_pass_generator_forward_references_resolve():
     annotated = [
-        ad_store.get_symbol_upper_bound_from_loop,
+        ad_store._get_symbol_upper_bound_from_loop,
         ad_store.resolve_overwrite_with_store,
-        ad_store.store_data,
-        ad_store.connect_stored_data_to_target,
+        ad_store._store_data,
+        ad_store._connect_stored_data_to_target,
     ]
     for fn in annotated:
         # localns stands in for the ``if TYPE_CHECKING:`` import, which is absent at runtime by design.

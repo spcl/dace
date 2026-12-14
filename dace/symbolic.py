@@ -3357,7 +3357,7 @@ class _SerializedSymbolicParser(ast.NodeVisitor):
     """
 
     @staticmethod
-    def python_bool(value):
+    def _python_bool(value):
         """A SymPy truth value as a Python bool; other values unchanged."""
         if value is sympy.true:
             return True
@@ -3655,7 +3655,7 @@ class _SerializedSymbolicParser(ast.NodeVisitor):
             if not symname.startswith(_SERIALIZED_SYMBOL_PREFIX):
                 raise TypeError("symbol(...) expects its first argument to be a serialized symbol name")
             symname = symname[len(_SERIALIZED_SYMBOL_PREFIX) :]
-            kwargs = {kw.arg: self.python_bool(self.visit(kw.value)) for kw in node.keywords}
+            kwargs = {kw.arg: self._python_bool(self.visit(kw.value)) for kw in node.keywords}
             dtype = kwargs.pop("dtype", DEFAULT_SYMBOL_TYPE)
             return sympy_symbol(symname, dtype=dtype, **kwargs)
 

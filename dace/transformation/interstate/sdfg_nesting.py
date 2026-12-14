@@ -335,7 +335,7 @@ class InlineSDFG(transformation.SingleStateTransformation):
         return result
 
     @staticmethod
-    def can_drop_shared_paths(
+    def _can_drop_shared_paths(
         state: SDFGState, nested_sdfg: nodes.NestedSDFG, conn: str, no_source: bool, no_sink: bool
     ) -> bool:
         """
@@ -506,7 +506,7 @@ class InlineSDFG(transformation.SingleStateTransformation):
         # A shared connector may lack a source or sink access node, if its outer path can be dropped safely
         for conn in shared_connectors & ((in_connectors - valid_inpconns) | (out_connectors - valid_outconns)):
             no_source, no_sink = conn not in valid_inpconns, conn not in valid_outconns
-            if not self.can_drop_shared_paths(graph, nested_sdfg, conn, no_source, no_sink):
+            if not self._can_drop_shared_paths(graph, nested_sdfg, conn, no_source, no_sink):
                 return False
             valid_inpconns.add(conn)
             valid_outconns.add(conn)

@@ -68,25 +68,25 @@ def _trivial_cond_check_cached(code_string: str, val: bool) -> bool:
     return False
 
 
-def is_conjunction(expr) -> bool:
+def _is_conjunction(expr) -> bool:
     # ``pystr_to_symbolic`` yields dace's own conjunction operator (whose ``func`` is named ``AND``), not ``sympy.And``.
     return isinstance(expr, sympy.And) or (isinstance(expr, sympy.Basic) and expr.func.__name__ == "AND")
 
 
-def flatten_conjuncts(expr) -> list:
+def _flatten_conjuncts(expr) -> list:
     """All conjuncts of a (possibly nested) conjunction, flattened: conditional fusion nests its cartesian product as
     ``((c1 and c2) and c3)``, and an atom and its negation meet at any depth."""
-    if not is_conjunction(expr):
+    if not _is_conjunction(expr):
         return [expr]
-    return [atom for arg in expr.args for atom in flatten_conjuncts(arg)]
+    return [atom for arg in expr.args for atom in _flatten_conjuncts(arg)]
 
 
 def contradiction(expr) -> bool:
     """Whether ``expr`` is a conjunction holding an atom and its negation, the ``c and not c`` of conditional fusion's
     cartesian product for identical guards. False with free symbols too."""
-    if not is_conjunction(expr):
+    if not _is_conjunction(expr):
         return False
-    conjuncts = flatten_conjuncts(expr)
+    conjuncts = _flatten_conjuncts(expr)
     return any(sympy.Not(ci) == cj for i, ci in enumerate(conjuncts) for j, cj in enumerate(conjuncts) if i != j)
 
 

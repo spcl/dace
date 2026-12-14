@@ -288,14 +288,14 @@ def _min(pv: ProgramVisitor, sdfg: SDFG, state: SDFGState, a: str, axis=None, in
 @oprepo.replaces_method("Array", "max")
 @oprepo.replaces_method("Scalar", "max")
 @oprepo.replaces_method("View", "max")
-def ndarray_max(pv: ProgramVisitor, sdfg: SDFG, state: SDFGState, arr: str, **kwargs: Any) -> str:
+def _ndarray_max(pv: ProgramVisitor, sdfg: SDFG, state: SDFGState, arr: str, **kwargs: Any) -> str:
     return implement_ufunc_reduce(pv, None, sdfg, state, "maximum", [arr], method_reduce_kwargs(kwargs))[0]
 
 
 @oprepo.replaces_method("Array", "min")
 @oprepo.replaces_method("Scalar", "min")
 @oprepo.replaces_method("View", "min")
-def ndarray_min(pv: ProgramVisitor, sdfg: SDFG, state: SDFGState, arr: str, **kwargs: Any) -> str:
+def _ndarray_min(pv: ProgramVisitor, sdfg: SDFG, state: SDFGState, arr: str, **kwargs: Any) -> str:
     return implement_ufunc_reduce(pv, None, sdfg, state, "minimum", [arr], method_reduce_kwargs(kwargs))[0]
 
 

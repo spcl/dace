@@ -14,7 +14,7 @@ from dace.ordered import OrderedSet
 from dace.properties import EnumProperty, ListProperty, Property, make_properties
 from dace.sdfg import SDFG, dealias, nodes
 from dace.sdfg import utils as sdutil
-from dace.sdfg.propagation import propagate_node, propagate_subset
+from dace.sdfg.propagation import _propagate_node, propagate_subset
 from dace.sdfg.state import SDFGState, StateSubgraphView, SymbolResolver
 from dace.sdfg.utils import consolidate_edges_scope
 from dace.transformation import transformation
@@ -1367,8 +1367,8 @@ class SubgraphFusion(transformation.SubgraphTransformation):
         # propagate edges adjacent to global map entry and exit
         # if desired
         if self.propagate:
-            propagate_node(graph, global_map_entry)
-            propagate_node(graph, global_map_exit)
+            _propagate_node(graph, global_map_entry)
+            _propagate_node(graph, global_map_exit)
 
         # create a hook for outside access to global_map
         self._global_map_entry = global_map_entry

@@ -258,7 +258,7 @@ def extremum(values: list[Any], upper: bool, facts: symbolic.Facts) -> Any:
     return sp.Max(*kept, evaluate=False) if upper else sp.Min(*kept, evaluate=False)
 
 
-def through_symbol_mapping(subset: subsets.Subset, nsdfg_node: nodes.NestedSDFG) -> subsets.Subset:
+def _through_symbol_mapping(subset: subsets.Subset, nsdfg_node: nodes.NestedSDFG) -> subsets.Subset:
     """Copy of an inner ``subset`` in terms of the outer symbols; matches by name, so the inner
     symbol's dtype does not matter."""
     outer = copy.deepcopy(subset)
@@ -319,7 +319,7 @@ def nested_writes_iter_indexed(nsdfg_node, conn, itersym, a, b, step, span, star
                 dst_subset = e.data.get_dst_subset(e, state)
                 if dst_subset is None:
                     return False
-                outer = through_symbol_mapping(dst_subset, nsdfg_node)
+                outer = _through_symbol_mapping(dst_subset, nsdfg_node)
                 if not _check_range(outer, a, itersym, b, step, span) or moves_within_an_iteration(
                     outer, itersym, varying
                 ):
@@ -625,7 +625,7 @@ def exact_accesses(
             ranges = [tuple(resolved(sp.sympify(x), bindings, assigned) for x in dim) for dim in subset.ndrange()]
             if any(x is None for dim in ranges for x in dim):
                 return None
-            outer = through_symbol_mapping(subsets.Range(ranges), ns)
+            outer = _through_symbol_mapping(subsets.Range(ranges), ns)
             scope_params = {p for scope_entry in chain for p in scope_entry.map.params}
             guard = None if block is None else access_guard(block, ns, bindings, assigned, scope_params)
             # Propagation gives up on a clamped index, slowly: the hull bounds it directly
@@ -670,7 +670,7 @@ def read_subsets(
 def nested_write_subsets(nsdfg_node, conn) -> list[subsets.Subset]:
     """The writes to ``conn``'s array in ``nsdfg_node``'s own states, through its symbol mapping."""
     return [
-        through_symbol_mapping(e.data.get_dst_subset(e, state), nsdfg_node)
+        _through_symbol_mapping(e.data.get_dst_subset(e, state), nsdfg_node)
         for state in nsdfg_node.sdfg.states()
         for dn in state.data_nodes()
         if dn.data == conn
@@ -679,7 +679,7 @@ def nested_write_subsets(nsdfg_node, conn) -> list[subsets.Subset]:
     ]
 
 
-def nested_reads_match_writes(nsdfg_node, conn, itersym, a, b, step, writes, start, varying: set[str]) -> bool:
+def _nested_reads_match_writes(nsdfg_node, conn, itersym, a, b, step, writes, start, varying: set[str]) -> bool:
     """Whether every read of ``conn``'s array INSIDE ``nsdfg_node`` matches the SAME ``a*i+b``
     pattern as the writes, or is loop-invariant.
 
@@ -703,13 +703,13 @@ def nested_reads_match_writes(nsdfg_node, conn, itersym, a, b, step, writes, sta
                     continue
                 if isinstance(e.dst, nodes.NestedSDFG):
                     # The read enters another nested SDFG; descend.
-                    if not nested_reads_match_writes(e.dst, e.dst_conn, itersym, a, b, step, writes, start, varying):
+                    if not _nested_reads_match_writes(e.dst, e.dst_conn, itersym, a, b, step, writes, start, varying):
                         return False
                     continue
                 src_subset = e.data.get_src_subset(e, state)
                 if src_subset is None:
                     return False
-                outer = through_symbol_mapping(src_subset, nsdfg_node)
+                outer = _through_symbol_mapping(src_subset, nsdfg_node)
                 # Loop-invariant read (no itersym) -- safe, same value every iteration.
                 free = set()
                 for rb, re, _ in outer.ndrange():
@@ -1151,7 +1151,7 @@ def write_refusal(
             read_as = {e.src_conn, *(r.dst_conn for r in state.in_edges(e.src) if r.data.data == dn.data)}
             writes = nested_write_subsets(e.src, e.src_conn) if ok else []
             if ok and not all(
-                nested_reads_match_writes(e.src, c, itersym, a, b, step, writes, start, varying) for c in read_as
+                _nested_reads_match_writes(e.src, c, itersym, a, b, step, writes, start, varying) for c in read_as
             ):
                 ok = False
         if not ok and not permissive:
@@ -1330,7 +1330,7 @@ def read_before_written(
     flow_read = control_flow_reads(loop, ctx) & candidates
 
     def flow_reads(block: ControlFlowBlock) -> OrderedSet[str]:
-        reads = OrderedSet() if isinstance(block, SDFGState) else OrderedSet(own_reads(block, ctx))
+        reads = OrderedSet() if isinstance(block, SDFGState) else OrderedSet(_own_reads(block, ctx))
         # The edges into the block read their conditions and assignment values
         for edge in block.parent_graph.in_edges(block):
             reads.update(edge_read_symbols(edge.data, ctx))
@@ -2706,9 +2706,9 @@ def live_after_loop(ctx: LiftContext, loop: LoopRegion, names: set[str]) -> set[
                 first = index[region]
                 reset = min(positions(kills, first + 1, start - 1, level + 1), default=inf)
                 if (
-                    name in own_reads(region, ctx)
+                    name in _own_reads(region, ctx)
                     or positions(uses, first + 1, min(start - 1, reset), level + 1)
-                    or any(name in own_reads(r, ctx) and index.get(r, first) <= reset for r in chain[:level])
+                    or any(name in _own_reads(r, ctx) and index.get(r, first) <= reset for r in chain[:level])
                 ):
                     live.add(name)
     return live
@@ -2923,7 +2923,7 @@ def exhaustively_assigned(block: ConditionalBlock) -> set[str]:
     return set.intersection(*per_branch) if per_branch else set()
 
 
-def own_reads(block, ctx: Optional["LiftContext"]) -> set[str]:
+def _own_reads(block, ctx: Optional["LiftContext"]) -> set[str]:
     """The symbols ``block`` reads itself: a state's dataflow, a conditional's branch conditions, a loop's init,
     condition and update. A region's ``free_symbols`` also hold what its nested blocks read, possibly after a nested
     assignment; the walk visits those blocks on their own."""
@@ -2939,7 +2939,7 @@ def own_reads(block, ctx: Optional["LiftContext"]) -> set[str]:
     return set()
 
 
-def blocks_then_exits(order: list[ControlFlowBlock]) -> Iterator[tuple[ControlFlowBlock, bool]]:
+def _blocks_then_exits(order: list[ControlFlowBlock]) -> Iterator[tuple[ControlFlowBlock, bool]]:
     """``(block, False)`` for each block of ``order``, and ``(block, True)`` once everything nested in it has run: a
     region's out-edges are taken after its body, so a value its branches assign reaches them."""
     position = {block: i for i, block in enumerate(order)}
@@ -2975,11 +2975,11 @@ def symbols_assigned_before_use(
     if blocks is None:
         blocks = cfg_analysis.blockorder_topological_sort(loop, recursive=True, ignore_nonstate_blocks=False)
     # Blocks are visited in order, so a symbol not yet assigned in this iteration comes from the previous one.
-    for block, leaving in blocks_then_exits(list(blocks)):
+    for block, leaving in _blocks_then_exits(list(blocks)):
         if not leaving:
             # ``read_symbols()`` sees only interstate-edge reads; a read in the block's dataflow (``b[im]``) counts.
             try:
-                block_reads = own_reads(block, ctx)
+                block_reads = _own_reads(block, ctx)
             except Exception:
                 block_reads = set()
             used_before_assignment |= block_reads - symbols_that_may_be_used - closed

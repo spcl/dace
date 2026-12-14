@@ -1892,7 +1892,7 @@ class ProgramVisitor(ExtNodeVisitor):
             raise DaceSyntaxError(self, node, f"All arguments in primitive {node.name} must be annotated")
         return result
 
-    def parse_subprogram(
+    def _parse_subprogram(
         self, name, node, is_tasklet=False, extra_symbols=None, extra_map_symbols=None, extra_ranges=None
     ):
         extra_symbols = extra_symbols or {}
@@ -2055,7 +2055,7 @@ class ProgramVisitor(ExtNodeVisitor):
             if dec.endswith("scope"):  # @dace.mapscope or @dace.consumescope
                 # TODO: Now that we return the nested for-loop symbols,
                 # can we use them for something here?
-                sdfg, inputs, outputs, loop_symbols = self.parse_subprogram(
+                sdfg, inputs, outputs, loop_symbols = self._parse_subprogram(
                     node.name,
                     node,
                     extra_symbols=self._symbols_from_params(params, map_inputs),
@@ -2065,7 +2065,7 @@ class ProgramVisitor(ExtNodeVisitor):
                 name = f"{entry.label}_body"
                 # TODO: Now that we return the nested for-loop symbols,
                 # can we use them for something here?
-                sdfg, inputs, outputs, loop_symbols = self.parse_subprogram(
+                sdfg, inputs, outputs, loop_symbols = self._parse_subprogram(
                     name,
                     node,
                     True,
@@ -2863,7 +2863,7 @@ class ProgramVisitor(ExtNodeVisitor):
                 schedule=schedule,
             )
             # body = SDFG('MapBody')
-            body, inputs, outputs, symbols = self.parse_subprogram(
+            body, inputs, outputs, symbols = self._parse_subprogram(
                 self.name,
                 node,
                 extra_symbols=self._symbols_from_params(params, map_inputs),

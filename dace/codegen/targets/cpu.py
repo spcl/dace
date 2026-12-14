@@ -130,7 +130,7 @@ def restrict_qualifier(desc: data.Data, ctype: str) -> str:
     return "__restrict__ "
 
 
-def use_aligned_operator_new(desc: data.Data) -> bool:
+def _use_aligned_operator_new(desc: data.Data) -> bool:
     """Whether heap arrays are allocated with aligned ``operator new``.
 
     The function considers the selected C++ standard and the `alignment` property
@@ -3156,7 +3156,7 @@ class CPUCodeGen(TargetCodeGenerator):
         data_name: str | None = None,
     ) -> str:
         """C++ statement allocating a CPU heap array into ``alloc_name``, a pointer name or a declarator."""
-        if nodedesc is not None and use_aligned_operator_new(nodedesc):
+        if nodedesc is not None and _use_aligned_operator_new(nodedesc):
             if MiMalloc.enabled():
                 self._dispatcher.used_environments.add(MiMalloc.full_class_path())
             return f"{alloc_name} = dace::aligned_new_array<{ctype}>({arrsize}, {aligned_new_value(nodedesc)});\n"
@@ -3166,7 +3166,7 @@ class CPUCodeGen(TargetCodeGenerator):
         """C++ statement freeing a CPU heap array allocated by heap_alloc_stmt."""
         if not is_array:
             return f"delete {alloc_name};\n"
-        if nodedesc is not None and use_aligned_operator_new(nodedesc):
+        if nodedesc is not None and _use_aligned_operator_new(nodedesc):
             return f"dace::aligned_delete_array({alloc_name}, {aligned_new_value(nodedesc)});\n"
         return f"delete[] {alloc_name};\n"
 
