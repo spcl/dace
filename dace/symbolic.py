@@ -1209,9 +1209,6 @@ class int_floor(sympy.Function):
         :param y: Denominator.
         :return: Return value (literal or symbolic).
         """
-        if x.is_Integer and y.is_Integer and y != 0:
-            quotient = abs(x) // abs(y)
-            return quotient if (x >= 0) == (y > 0) else -quotient
         if x.is_Number and y.is_Number and y != 0:
             return sympy.Integer(x / y)
         if y.is_Number:
@@ -1607,7 +1604,6 @@ def sympy_intdiv_fix(expr):
     b = sympy.Wild("b", properties=[lambda k: (k.is_Symbol or k.is_Integer) and k != 1])
     c = sympy.Wild("c")
     d = sympy.Wild("d")
-    e = sympy.Wild("e", properties=[lambda k: isinstance(k, sympy.Basic) and not isinstance(k, sympy.Atom)])
 
     processed = 1
     while processed > 0:
@@ -1617,18 +1613,6 @@ def sympy_intdiv_fix(expr):
             m = ceil.match(sympy.ceiling(a / b))
             if m is not None:
                 nexpr = nexpr.subs(ceil, ceiling_division(m[a], m[b]))
-                processed += 1
-                continue
-            # Ceiling of ceiling: "ceil(ceil(c/d) / b)"
-            m = ceil.match(sympy.ceiling(int_ceil(c, d) / b))
-            if m is not None:
-                nexpr = nexpr.subs(ceil, ceiling_division(int_ceil(m[c], m[d]), m[b]))
-                processed += 1
-                continue
-            # Ceiling of ceiling: "ceil(a / ceil(c/d))"
-            m = ceil.match(sympy.ceiling(a / int_ceil(c, d)))
-            if m is not None:
-                nexpr = nexpr.subs(ceil, ceiling_division(m[a], int_ceil(m[c], m[d])))
                 processed += 1
                 continue
             # Match ceiling of multiplication with our custom integer functions
@@ -1642,13 +1626,7 @@ def sympy_intdiv_fix(expr):
                 nexpr = nexpr.subs(ceil, m[a] * int_ceil(m[c], m[d]))
                 processed += 1
                 continue
-            # Ceiling with composite expression at the numerator
-            m = ceil.match(sympy.ceiling(e / b))
-            if m is not None and m[e].is_integer:
-                nexpr = nexpr.subs(ceil, ceiling_division(m[e], m[b]))
-                processed += 1
-                continue
-            # sympy distributes the division of a sum, e.g. "ceiling((N - 9) / 2)": recombine it
+            # Composite numerator or divisor (nested ceilings included); sympy also distributes a sum, e.g. "ceiling((N - 9) / 2)": recombine it
             numerator, denominator = sympy.fraction(sympy.together(ceil.args[0]))
             if denominator != 1 and numerator.is_integer and denominator.is_integer:
                 nexpr = nexpr.subs(ceil, ceiling_division(numerator, denominator))
@@ -1661,25 +1639,7 @@ def sympy_intdiv_fix(expr):
                 nexpr = nexpr.subs(floor, py_floor(m[a], m[b]))
                 processed += 1
                 continue
-            # Floor of floor: "floor(floor(c/d) / b)"
-            m = floor.match(sympy.floor(py_floor(c, d) / b))
-            if m is not None:
-                nexpr = nexpr.subs(floor, py_floor(py_floor(m[c], m[d]), m[b]))
-                processed += 1
-                continue
-            # Floor of floor: "floor(a / floor(c/d))"
-            m = floor.match(sympy.floor(a / py_floor(c, d)))
-            if m is not None:
-                nexpr = nexpr.subs(floor, py_floor(m[a], py_floor(m[c], m[d])))
-                processed += 1
-                continue
-            # floor with composite expression
-            m = floor.match(sympy.floor(e / b))
-            if m is not None and m[e].is_integer:
-                nexpr = nexpr.subs(floor, py_floor(m[e], m[b]))
-                processed += 1
-                continue
-            # sympy distributes the division of a sum, e.g. "(N - 9) // 2" is "floor(N/2 - 9/2)": recombine it
+            # Composite numerator or divisor (nested floors included); sympy also distributes a sum, e.g. "(N - 9) // 2" is "floor(N/2 - 9/2)": recombine it
             numerator, denominator = sympy.fraction(sympy.together(floor.args[0]))
             if denominator != 1 and numerator.is_integer and denominator.is_integer:
                 nexpr = nexpr.subs(floor, py_floor(numerator, denominator))
