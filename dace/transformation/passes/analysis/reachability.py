@@ -13,6 +13,8 @@ import functools
 import itertools
 from collections.abc import Callable, Iterable, Iterator
 
+import networkx as nx
+
 from dace.optionals import required
 from dace.ordered import OrderedSet
 from dace.sdfg.sdfg import SDFG
@@ -173,64 +175,31 @@ def condensed_reach(
 ) -> dict[ControlFlowBlock, int]:
     """For each node, the bitset of the blocks it reaches over one or more edges, regions expanded.
 
-    Iterative Tarjan: a component is complete only after every component it reaches, so its bitset is
-    the OR over its outgoing edges of the target's expansion and the target's own bitset. A component
-    on a cycle also reaches each of its members.
+    The strongly connected components are condensed, then walked in reverse topological order: a
+    component's bitset is the OR over its outgoing edges of the target's expansion and the target's
+    own bitset. A component on a cycle also reaches each of its members.
     """
-    order: dict[ControlFlowBlock, int] = {}
-    low: dict[ControlFlowBlock, int] = {}
-    stack: list[ControlFlowBlock] = []
-    on_stack: dict[ControlFlowBlock, None] = {}
-    reach: dict[ControlFlowBlock, int] = {}
-    for root in nodes:
-        if root in order:
-            continue
-        order[root] = low[root] = len(order)
-        stack.append(root)
-        on_stack[root] = None
-        work = [(root, iter(successors[root]))]
-        while work:
-            node, children = work[-1]
-            descended = False
-            for child in children:
-                if child not in order:
-                    order[child] = low[child] = len(order)
-                    stack.append(child)
-                    on_stack[child] = None
-                    work.append((child, iter(successors[child])))
-                    descended = True
-                    break
-                if child in on_stack:
-                    low[node] = min(low[node], order[child])
-            if descended:
-                continue
-            work.pop()
-            if work:
-                parent = work[-1][0]
-                low[parent] = min(low[parent], low[node])
-            if low[node] != order[node]:
-                continue
-            component: dict[ControlFlowBlock, None] = {}
-            while True:
-                member = stack.pop()
-                del on_stack[member]
-                component[member] = None
-                if member is node:
-                    break
-            bits = 0
-            cyclic = len(component) > 1
-            for member in component:
-                for child in successors[member]:
-                    if child in component:
-                        cyclic = True
-                    else:
-                        bits |= numbering.expanded(child) | reach[child]
-            if cyclic:
-                for member in component:
-                    bits |= numbering.expanded(member)
-            for member in component:
-                reach[member] = bits
-    return reach
+    graph = nx.DiGraph()
+    graph.add_nodes_from(nodes)
+    graph.add_edges_from((node, child) for node in nodes for child in successors[node])
+    condensed = nx.condensation(graph)
+    mapping = condensed.graph["mapping"]
+    bits: dict[int, int] = {}
+    for component in reversed(list(nx.topological_sort(condensed))):
+        members = condensed.nodes[component]["members"]
+        value = 0
+        cyclic = len(members) > 1
+        for member in members:
+            for child in successors[member]:
+                if mapping[child] == component:
+                    cyclic = True
+                else:
+                    value |= numbering.expanded(child) | bits[mapping[child]]
+        if cyclic:
+            for member in members:
+                value |= numbering.expanded(member)
+        bits[component] = value
+    return {node: bits[mapping[node]] for node in nodes}
 
 
 class BlockReachability:

@@ -6,6 +6,7 @@ from dataclasses import dataclass, field
 from enum import Enum, auto
 from typing import NamedTuple
 
+import networkx as nx
 import sympy
 from sympy.core.function import AppliedUndef
 
@@ -543,22 +544,12 @@ class StateValues:
         """The access nodes of ``node``'s container upstream of it in the state's dataflow that are stored into,
         less those upstream of another such node."""
 
-        def ancestors(start: nodes.Node) -> set[nodes.Node]:
-            seen: set[nodes.Node] = set()
-            stack = [e.src for e in self.state.in_edges(start)]
-            while stack:
-                current = stack.pop()
-                if current not in seen:
-                    seen.add(current)
-                    stack.extend(e.src for e in self.state.in_edges(current))
-            return seen
-
         stores = [
             n
-            for n in ancestors(node)
+            for n in nx.ancestors(self.state.nx, node)
             if isinstance(n, nodes.AccessNode) and n.data == node.data and value_edges(self.state.in_edges(n))
         ]
-        shadowed = set().union(*(ancestors(n) for n in stores)) if stores else set()
+        shadowed = set().union(*(nx.ancestors(self.state.nx, n) for n in stores)) if stores else set()
         return [n for n in stores if n not in shadowed]
 
     def tasklet_value(
