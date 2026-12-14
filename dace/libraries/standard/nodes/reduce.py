@@ -661,11 +661,12 @@ def stage_reduce_output_wcr(node: "Reduce", state: SDFGState) -> None:
     final write, silently dropping the old value. Staging the node output into
     a fresh transient keeps every expansion byte-identical (they see a plain
     out edge), while the staged transient drains into the destination through
-    the original WCR memlet, which generic codegen folds correctly. No-op
-    unless all of these hold: the out edge carries a WCR, the node has an
-    identity, the edge writes its array directly, and the node sits at state
-    top level (a shared staged buffer under a parallel map would race).
-    Identity-free nodes keep their legacy fold-onto-output behavior.
+    the original WCR memlet, which generic codegen folds correctly. Inside a
+    scope the transient is scope-local (allocated per iteration, so a parallel
+    map does not share it) and drains through the edge to the scope exit. No-op
+    unless the out edge carries a WCR, the node has an identity, and the edge
+    writes its array directly or leaves through a map exit. Identity-free nodes
+    keep their legacy fold-onto-output behavior.
     """
     outedge = node.output_edge(state)
     if outedge.data is None or outedge.data.wcr is None:
@@ -673,17 +674,17 @@ def stage_reduce_output_wcr(node: "Reduce", state: SDFGState) -> None:
     if node.identity is None:
         return
     dst = outedge.dst
-    if not isinstance(dst, dace.nodes.AccessNode) or dst.data != outedge.data.data:
-        return
-    if state.entry_node(node) is not None:
+    writes_array = isinstance(dst, dace.nodes.AccessNode) and dst.data == outedge.data.data
+    if not writes_array and not isinstance(dst, dace.nodes.MapExit):
         return
     sdfg = state.sdfg
     out_desc = sdfg.arrays[outedge.data.data]
+    in_scope = state.entry_node(node) is not None
     name, _ = sdfg.add_transient(
         f"{node.label}_wcr_out",
         outedge.data.subset.size(),
         out_desc.dtype,
-        storage=out_desc.storage,
+        storage=dtypes.StorageType.Default if in_scope else out_desc.storage,
         find_new_name=True,
     )
     staged = state.add_access(name)

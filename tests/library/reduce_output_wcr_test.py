@@ -176,25 +176,23 @@ def test_lift_pure_wcr_nonzero_seed_folds_correctly():
     assert got["acc"][0] == 128.0
 
 
-def test_parallel_nested_output_wcr_stays_untouched():
-    """A Reduce nested in a parallel map is left alone: the staging guard declines."""
-    from dace.libraries.standard.nodes.reduce import stage_reduce_output_wcr
-
-    sdfg = dace.SDFG("reduce_out_wcr_nested")
-    sdfg.add_array("A", (8,), dace.float64, transient=False)
-    sdfg.add_array("arr", (1,), dace.float64, transient=False)
+# Reproducer (never remove): a Reduce nested in a map with an out-edge WCR overwrote the seeded output, [3, 3]
+# instead of [103, 203], because the staging declined every nested node (v1.2.0 RC handoff P0-3)
+@pytest.mark.parametrize("schedule", [dace.ScheduleType.Sequential, dace.ScheduleType.CPU_Multicore])
+def test_map_nested_output_wcr_accumulates_old_value(schedule):
+    sdfg = dace.SDFG(f"reduce_out_wcr_nested_{schedule.name.lower()}")
+    sdfg.add_array("A", (2, 3), dace.float64, transient=False)
+    sdfg.add_array("arr", (2,), dace.float64, transient=False)
     state = sdfg.add_state("s")
-    me, mx = state.add_map("k", {"i": "0:2"}, schedule=dace.ScheduleType.CPU_Multicore)
-    red = Reduce("sum", wcr="lambda a, b: a + b", axes=[0], identity=0)
-    state.add_memlet_path(state.add_access("A"), me, red, dst_conn="_in", memlet=Memlet("A[0:8]"))
-    state.add_edge(red, "_out", state.add_access("arr"), "_w", Memlet("arr[0]", wcr="lambda a, b: a + b"))
-    state.add_nedge(me, mx, dace.Memlet())
+    me, mx = state.add_map("outer", {"i": "0:2"}, schedule=schedule)
+    red = Reduce("sum", wcr="lambda a, b: a + b", axes=[1], identity=0)
+    state.add_memlet_path(state.add_access("A"), me, red, dst_conn="_in", memlet=Memlet("A[i, 0:3]"))
+    state.add_memlet_path(
+        red, mx, state.add_access("arr"), src_conn="_out", memlet=Memlet("arr[i]", wcr="lambda a, b: a + b")
+    )
     sdfg.validate()
-    before = dict(sdfg.arrays)
-    stage_reduce_output_wcr(red, state)
-    assert dict(sdfg.arrays) == before
-    assert red.output_edge(state).data.wcr is not None
-    sdfg.validate()
+    got = run_case(sdfg, {"A": np.ones((2, 3)), "arr": np.array([100.0, 200.0])})
+    assert np.array_equal(got["arr"], [103.0, 203.0])
 
 
 def test_vectorized_out_wcr_accumulates_old_value():
@@ -295,7 +293,8 @@ if __name__ == "__main__":
     test_dtype_preserved_across_widening_reduce()
     test_matches_sequential_oracle()
     test_lift_pure_wcr_nonzero_seed_folds_correctly()
-    test_parallel_nested_output_wcr_stays_untouched()
+    test_map_nested_output_wcr_accumulates_old_value(dace.ScheduleType.Sequential)
+    test_map_nested_output_wcr_accumulates_old_value(dace.ScheduleType.CPU_Multicore)
     test_vectorized_out_wcr_accumulates_old_value()
     test_vectorized_noncontiguous_delegates_with_wcr()
     test_vectorized_no_identity_folds_onto_output()
