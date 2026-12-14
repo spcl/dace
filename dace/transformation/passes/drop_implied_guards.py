@@ -10,7 +10,8 @@ The pattern is Fortran's early exit over a count of flags (ICON ``velocity_tende
 
 Map A adds a nonnegative amount per iteration and at least 1 where ``flag[i]`` holds, so ``flag[i]`` implies
 ``count != 0``: the ``count`` conjunct of map B's guard never changes the outcome and is dropped. ``count`` is then
-dead, and maps A and B can fuse. The guard is the CPU's early exit, so this is an optimization choice
+dead (:class:`DeadDataflowElimination` removes it), and maps A and B can fuse. The flag may be written by map A
+itself (also through a scalar a fused map passes on) or by an earlier map that map A and map B both read it from. The guard is the CPU's early exit, so this is an optimization choice
 (placement-dependent), not a canonicalization: callers apply it per match (:func:`implied_guards`,
 :func:`drop_implied_guard`) or everywhere (:class:`DropImpliedGuards`).
 """
@@ -30,6 +31,7 @@ from dace.sdfg import utils as sdutil
 from dace.sdfg.state import ConditionalBlock, ControlFlowRegion
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation.interstate.condition_fusion import flatten_and
+from dace.transformation.passes.dead_dataflow_elimination import DeadDataflowElimination
 
 
 @dataclasses.dataclass
@@ -64,12 +66,16 @@ def nonzero_when_positive(conjunct: sympy.Basic, name: str) -> bool:
 
 
 def map_body(state: SDFGState, entry: nodes.MapEntry) -> nodes.NestedSDFG | None:
-    """The one nested SDFG a one-parameter map runs (besides access nodes), or ``None``."""
+    """The one nested SDFG a one-parameter map runs directly in its scope (tasklets beside it are fine), or ``None``."""
     if len(entry.map.params) != 1:
         return None
     inner = state.scope_subgraph(entry, include_entry=False, include_exit=False).nodes()
     nested = [n for n in inner if isinstance(n, nodes.NestedSDFG)]
-    if len(nested) != 1 or any(not isinstance(n, (nodes.NestedSDFG, nodes.AccessNode)) for n in inner):
+    if (
+        len(nested) != 1
+        or any(isinstance(n, nodes.EntryNode) for n in inner)
+        or state.entry_node(nested[0]) is not entry
+    ):
         return None
     return nested[0]
 
@@ -80,7 +86,8 @@ def outer_index(nsdfg: nodes.NestedSDFG, index: tuple[sympy.Basic, ...]) -> tupl
 
 
 def predicate(sdfg: SDFG, symbol: str) -> Predicate | None:
-    """The single interstate assignment ``symbol = data[index]`` in ``sdfg`` (all regions, not nested SDFGs)."""
+    """The single interstate assignment ``symbol = data[index]`` (or ``symbol = data``, an empty index) in ``sdfg``
+    (all regions, not nested SDFGs)."""
     found = [
         edge.data.assignments[symbol]
         for region in sdfg.all_control_flow_regions(recursive=False)
@@ -93,6 +100,8 @@ def predicate(sdfg: SDFG, symbol: str) -> Predicate | None:
         expr = ast.parse(found[0], mode="eval").body
     except SyntaxError:
         return None
+    if isinstance(expr, ast.Name):
+        return Predicate(symbol, expr.id, ())
     if not isinstance(expr, ast.Subscript) or not isinstance(expr.value, ast.Name):
         return None
     parts = expr.slice.elts if isinstance(expr.slice, ast.Tuple) else [expr.slice]
@@ -258,6 +267,30 @@ def count_initialized_nonnegative(state: SDFGState, count_node: nodes.AccessNode
     return True
 
 
+def flag_element(
+    state: SDFGState, nest: nodes.NestedSDFG, writer: nodes.MapEntry, seen: Predicate
+) -> tuple[str, tuple[sympy.Basic, ...]] | None:
+    """The outer container and element the predicate ``seen`` of ``nest`` reads, or ``None``.
+
+    A subscripted predicate reads its connector's container at the mapped index. A bare one reads a scalar that
+    ``writer`` also stores into one element of a container (the flag a fused map passes through ``__map_fusion_flag``).
+    """
+    outer = [e for e in state.in_edges(nest) if e.dst_conn == seen.data]
+    if len(outer) != 1:
+        return None
+    source = state.memlet_path(outer[0])[0].src
+    if not isinstance(source, nodes.AccessNode):
+        return None
+    if seen.index:
+        if nest.sdfg.arrays[seen.data].shape != state.sdfg.arrays[source.data].shape:
+            return None
+        return source.data, outer_index(nest, seen.index)
+    stores = [e for e in state.out_edges(source) if e.dst is state.exit_node(writer) and e.data.wcr is None]
+    if len(stores) != 1 or stores[0].data.subset.num_elements() != 1:
+        return None
+    return stores[0].data.data, tuple(r[0] for r in stores[0].data.subset.ndrange())
+
+
 def flag_reaches_unchanged(
     state: SDFGState,
     counter: tuple[nodes.MapEntry, nodes.NestedSDFG],
@@ -265,42 +298,39 @@ def flag_reaches_unchanged(
     seen: Predicate,
     used: Predicate,
 ) -> bool:
-    """The flag element the guard reads is the one the count saw: same element, written only before the count
-    reads it, and by no one between the two maps."""
+    """The flag element the guard reads is the one the count saw: same element, and the map that writes the flag
+    is the counting map itself or an earlier one whose flag both maps read from the same access node."""
     centry, cnest = counter
     gentry, gnest = guarded
-    if seen.data not in cnest.in_connectors and seen.data not in cnest.out_connectors:
-        return False
     if writes(gnest.sdfg, used.data):
         return False
     cparam, gparam = (symbolic.pystr_to_symbolic(e.map.params[0]) for e in (centry, gentry))
-    seen_at = outer_index(cnest, seen.index)
-    used_at = tuple(i.subs(gparam, cparam) for i in outer_index(gnest, used.index))
+    seen_elem, used_elem = flag_element(state, cnest, centry, seen), flag_element(state, gnest, gentry, used)
+    if seen_elem is None or used_elem is None or seen_elem[0] != used_elem[0]:
+        return False
+    seen_at = seen_elem[1]
+    used_at = tuple(i.subs(gparam, cparam) for i in used_elem[1])
     if seen_at != used_at or cparam not in seen_at:
         return False
-    for name, nest in ((seen.data, cnest), (used.data, gnest)):
-        outer = [e for e in state.in_edges(nest) if e.dst_conn == name]
-        if nest.sdfg.arrays[name].shape != state.sdfg.arrays[state.memlet_path(outer[0])[0].src.data].shape:
-            return False
     region, edge = assignment_edge(cnest.sdfg, seen.symbol)
     if region is not cnest.sdfg:
         return False
     order = list(graphlib.topological_sort(region.nx))
-    for wstate, node in writes(cnest.sdfg, seen.data):
+    own = writes(cnest.sdfg, seen.data)
+    for wstate, node in own:
         if wstate.parent_graph is not region or order.index(wstate) > order.index(edge.src):
             return False
         for wedge in wstate.in_edges(node):
             index = tuple(outer_index(cnest, tuple(r[0] for r in wedge.data.subset.ndrange())))
             if wedge.data.subset.num_elements() != 1 or index != seen_at:
                 return False
-    gedges = [e for e in state.in_edges(gentry) if e.dst_conn and e.data.data == used.data]
-    for gedge in gedges:
-        source = state.memlet_path(gedge)[0].src
-        if not isinstance(source, nodes.AccessNode):
-            return False
-        if any(e.src is not state.exit_node(centry) for e in state.in_edges(source)):
-            return False
-    return True
+    sources = [state.memlet_path(e)[0].src for e in state.in_edges(gentry) if e.dst_conn and e.data.data == used.data]
+    if not all(isinstance(source, nodes.AccessNode) for source in sources):
+        return False
+    if own or not seen.index:
+        return all(e.src is state.exit_node(centry) for source in sources for e in state.in_edges(source))
+    counted = [state.memlet_path(e)[0].src for e in state.in_edges(cnest) if e.dst_conn == seen.data]
+    return all(source in counted for source in sources)
 
 
 def implied_guards(sdfg: SDFG) -> list[ImpliedGuard]:
@@ -350,7 +380,7 @@ def check(state, gentry, gnest, block, branch, conjunct) -> ImpliedGuard | None:
             continue
         for seen_symbol in assigned_symbols(cnest.sdfg):
             seen = predicate(cnest.sdfg, seen_symbol)
-            if seen is None or seen.data != used.data:
+            if seen is None:
                 continue
             if not flag_reaches_unchanged(state, (centry, cnest), (gentry, gnest), seen, used):
                 continue
@@ -408,4 +438,6 @@ class DropImpliedGuards(ppl.Pass):
             for guard in implied_guards(nested):
                 drop_implied_guard(guard)
                 dropped += 1
+        if dropped:
+            ppl.Pipeline([DeadDataflowElimination()]).apply_pass(sdfg, {})  # the count nobody reads now
         return dropped or None
