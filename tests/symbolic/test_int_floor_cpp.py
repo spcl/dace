@@ -129,6 +129,38 @@ def test_ceiling_division_of_a_nonnegative_symbol_keeps_int_ceil():
     assert symstr(sympy.ceiling((nonnegative + 3) / 4)) == "(int_ceil(K + 3, 4))"
 
 
+def test_unit_divisor_does_not_drop_the_rounding_of_a_fraction():
+    """Reproducer: ``ceiling(-N / py_floor(M, 2))`` lost its rounding through a divisor-of-minus-one shortcut."""
+    M = dace.symbol("M")
+    rewritten = symbolic.sympy_intdiv_fix(sympy.ceiling(-N / symbolic.py_floor(M, 2)))
+    assert rewritten.subs({N: 7, M: 6}) == -(-(-7) // (6 // 2))
+    assert symbolic.py_floor(N / M, 1).func is symbolic.py_floor
+    assert symbolic.int_floor(N / M, -1).func is symbolic.int_floor
+
+
+def test_floor_over_a_product_divisor_recombines():
+    """Reproducer: ``floor((4n - 3) / (2m))`` became ``py_floor(2*n - 3/2, m)``."""
+    M = dace.symbol("M")
+    rewritten = symbolic.sympy_intdiv_fix(sympy.floor((4 * N - 3) / (2 * M)))
+    for n in range(-9, 10):
+        for m in (-3, -1, 1, 2):
+            assert rewritten.subs({N: n, M: m}) == (4 * n - 3) // (2 * m)
+
+
+def test_nested_ceiling_rounds_up_for_a_negative_divisor():
+    """Reproducer: ``ceiling(ceiling(x) / -3)`` built a C++ ``int_ceil`` with a negative divisor."""
+    positive = dace.symbol("Q", positive=True)
+    rewritten = symbolic.sympy_intdiv_fix(sympy.ceiling(sympy.ceiling(positive / 3) / -3))
+    assert "int_ceil(int_ceil" not in symstr(rewritten)
+    for q in range(1, 20):
+        assert rewritten.subs(positive, q) == -(-(-(-q // 3)) // -3)
+
+
+def test_division_by_zero_stays_unevaluated():
+    assert symbolic.int_floor(7, 0).func is symbolic.int_floor
+    assert symbolic.py_floor(7, 0).func is symbolic.py_floor
+
+
 if __name__ == "__main__":
     test_floor_division_in_an_sdfg_string_is_int_floor()
     test_floor_division_on_symbols_is_py_floor_and_round_trips()
@@ -147,3 +179,7 @@ if __name__ == "__main__":
     test_ceiling_division_on_symbols_rounds_up_for_every_sign(N, 8)
     test_ceiling_division_on_symbols_rounds_up_for_every_sign(N + 1, 4)
     test_ceiling_division_of_a_nonnegative_symbol_keeps_int_ceil()
+    test_unit_divisor_does_not_drop_the_rounding_of_a_fraction()
+    test_floor_over_a_product_divisor_recombines()
+    test_nested_ceiling_rounds_up_for_a_negative_divisor()
+    test_division_by_zero_stays_unevaluated()

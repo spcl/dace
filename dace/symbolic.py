@@ -1002,6 +1002,7 @@ def swalk(expr, enter_functions=False):
 
 _builtin_userfunctions = {
     "int_floor",
+    "py_floor",
     "int_ceil",
     "ipow",
     "abs",
@@ -1211,18 +1212,12 @@ class int_floor(sympy.Function):
         if x.is_Integer and y.is_Integer and y != 0:
             quotient = abs(x) // abs(y)
             return quotient if (x >= 0) == (y > 0) else -quotient
-        if x.is_Number and y.is_Number:
-            quotient = x / y
-            if quotient.is_finite:
-                return sympy.Integer(quotient)
-            return x // y
+        if x.is_Number and y.is_Number and y != 0:
+            return sympy.Integer(x / y)
         if y.is_Number:
-            if y == 1:
-                return x
-            if y == -1:
-                return -x
             # Exact division is not a rounding operation at all -- return the quotient itself, so the
             # expression stays comparable and simplifiable instead of hiding behind an int_floor node.
+            # This also folds a divisor of 1 or -1, for an integer x only.
             quotient = x / y
             if quotient.is_integer:
                 return quotient
@@ -1240,10 +1235,6 @@ class py_floor(sympy.Function):
     def eval(cls, x, y):
         if x.is_Number and y.is_Number and y != 0:
             return x // y
-        if y.is_Number and y == 1:
-            return x
-        if y.is_Number and y == -1:
-            return -x
         quotient = x / y
         if quotient.is_integer:
             return quotient
@@ -1305,11 +1296,8 @@ class int_ceil(sympy.Function):
         if x.is_Number and y.is_Number:
             return sympy.ceiling(x / y)
         if y.is_Number:
-            # Mirrors int_floor: dividing by 1 is a no-op. Without this an unpadded (alignment == 1)
-            # descriptor keeps an int_ceil(N, 1) that never folds back to N.
-            if y == 1:
-                return x
-            # Exact division has nothing to round up, so it is just the quotient.
+            # Exact division has nothing to round up, so it is just the quotient. This folds int_ceil(N, 1),
+            # which an unpadded (alignment == 1) descriptor carries, back to an integer N.
             quotient = x / y
             if quotient.is_integer:
                 return quotient
@@ -1634,13 +1622,13 @@ def sympy_intdiv_fix(expr):
             # Ceiling of ceiling: "ceil(ceil(c/d) / b)"
             m = ceil.match(sympy.ceiling(int_ceil(c, d) / b))
             if m is not None:
-                nexpr = nexpr.subs(ceil, int_ceil(int_ceil(m[c], m[d]), m[b]))
+                nexpr = nexpr.subs(ceil, ceiling_division(int_ceil(m[c], m[d]), m[b]))
                 processed += 1
                 continue
             # Ceiling of ceiling: "ceil(a / ceil(c/d))"
             m = ceil.match(sympy.ceiling(a / int_ceil(c, d)))
             if m is not None:
-                nexpr = nexpr.subs(ceil, int_ceil(m[a], int_ceil(m[c], m[d])))
+                nexpr = nexpr.subs(ceil, ceiling_division(m[a], int_ceil(m[c], m[d])))
                 processed += 1
                 continue
             # Match ceiling of multiplication with our custom integer functions
@@ -1656,7 +1644,7 @@ def sympy_intdiv_fix(expr):
                 continue
             # Ceiling with composite expression at the numerator
             m = ceil.match(sympy.ceiling(e / b))
-            if m is not None:
+            if m is not None and m[e].is_integer:
                 nexpr = nexpr.subs(ceil, ceiling_division(m[e], m[b]))
                 processed += 1
                 continue
@@ -1687,7 +1675,7 @@ def sympy_intdiv_fix(expr):
                 continue
             # floor with composite expression
             m = floor.match(sympy.floor(e / b))
-            if m is not None:
+            if m is not None and m[e].is_integer:
                 nexpr = nexpr.subs(floor, py_floor(m[e], m[b]))
                 processed += 1
                 continue
