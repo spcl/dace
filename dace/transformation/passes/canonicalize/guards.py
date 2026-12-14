@@ -22,7 +22,7 @@ from dace import SDFG, InterstateEdge, dtypes, graphlib, subsets, symbolic
 from dace.data import Data, Scalar
 from dace.memlet import Memlet
 from dace.ordered import OrderedSet
-from dace.properties import CodeBlock, Property, make_properties
+from dace.properties import CodeBlock, ListProperty, Property, make_properties
 from dace.sdfg import nodes
 from dace.sdfg import utils as sdutil
 from dace.sdfg.graph import SubgraphView
@@ -2466,13 +2466,17 @@ class NormalizeGuards(ppl.Pass):
         default=False,
         desc="Run only the sink rows, ending with a splice of maps-only guards (incl. merged arms) into their maps.",
     )
+    rows = ListProperty(
+        element_type=int,
+        default=[1, 2, 3, 4, 5, 6],
+        desc="The rows this instance runs. Maximal fusion runs row 5 alone: row 4 would fold an ``if`` nested alone "
+        "in a branch into a three-armed chain before row 5 merges it, innermost first, into one selecting map.",
+    )
 
     def __init__(self, final_distribute: bool = False, rows: tuple[int, ...] = (1, 2, 3, 4, 5, 6)) -> None:
         super().__init__()
         self.final_distribute = final_distribute
-        # The rows this instance runs. Maximal fusion runs row 5 alone: row 4 would fold an ``if`` nested alone in a
-        # branch into a three-armed chain before row 5 merges it, innermost first, into one selecting map
-        self.rows = rows
+        self.rows = list(rows)
 
     def modifies(self) -> ppl.Modifies:
         return (
