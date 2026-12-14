@@ -658,6 +658,8 @@ def reduced(relation: Relation, integers: frozenset[str], substitution: dict[sym
 
 class DivisionKind(enum.Enum):
     FLOOR = enum.auto()
+    #: ``int_floor``: C's ``/``, which truncates
+    TRUNC = enum.auto()
     CEIL = enum.auto()
     MOD = enum.auto()
     #: SymPy's ``floor`` and ``ceiling`` of a real: exact, whatever the sign of their argument
@@ -675,10 +677,10 @@ class DivisionKind(enum.Enum):
 
 class Division(NamedTuple):
     """
-    An ``int_floor``, ``int_ceil`` or ``Mod`` in a query. ``int_floor`` floors like Python (``py_floor`` unless its
-    operands are provably nonnegative), so its bounds hold for every numerator over a positive denominator. ``%`` and
-    ``int_ceil`` divide like C++, with truncation (``dace::math::int_ceil`` is ``(x + y - 1) / y``), which agrees with
-    rounding down only for a nonnegative numerator over a positive denominator, so only there are their bounds known.
+    A ``py_floor``, ``int_floor``, ``int_ceil`` or ``Mod`` in a query. ``py_floor`` floors like Python, so its bounds
+    hold for every numerator over a positive denominator. ``int_floor``, ``%`` and ``int_ceil`` divide like C++, with
+    truncation (``dace::math::int_ceil`` is ``(x + y - 1) / y``), which agrees with rounding down only for a
+    nonnegative numerator over a positive denominator, so only there are their bounds known.
     """
 
     kind: DivisionKind
@@ -689,7 +691,7 @@ class Division(NamedTuple):
         """The lower (or upper) bounds of the quotient (or remainder), for a nonnegative numerator over a positive
         denominator."""
         x, y = self.numerator, self.denominator
-        if self.kind is DivisionKind.FLOOR:
+        if self.kind in (DivisionKind.FLOOR, DivisionKind.TRUNC):
             return ((x - y + 1) / y,) if lower else (x / y,)
         if self.kind is DivisionKind.CEIL:
             return (sympy.Integer(0), x / y) if lower else ((x + y - 1) / y, x)
@@ -709,8 +711,10 @@ def division_kind(atom: sympy.Expr) -> DivisionKind:
         return DivisionKind.REAL_CEIL
     if isinstance(atom, symbolic.int_sqrt):
         return DivisionKind.SQRT
-    if isinstance(atom, symbolic.int_floor):
+    if isinstance(atom, symbolic.py_floor):
         return DivisionKind.FLOOR
+    if isinstance(atom, symbolic.int_floor):
+        return DivisionKind.TRUNC
     if isinstance(atom, symbolic.int_ceil):
         return DivisionKind.CEIL
     return DivisionKind.MOD
@@ -738,7 +742,15 @@ def lowered(
     same division by the same placeholder), whose operands are rewritten through ``substitution``. This comes before
     anything rebuilds ``expr``, which would have SymPy rewrite a ``Mod`` by Python's rounding.
     """
-    division_types = (symbolic.int_floor, symbolic.int_ceil, sympy.Mod, sympy.floor, sympy.ceiling, symbolic.int_sqrt)
+    division_types = (
+        symbolic.int_floor,
+        symbolic.py_floor,
+        symbolic.int_ceil,
+        sympy.Mod,
+        sympy.floor,
+        sympy.ceiling,
+        symbolic.int_sqrt,
+    )
     while innermost := [
         atom for atom in expr.atoms(*division_types) if not any(arg.atoms(*division_types) for arg in atom.args)
     ]:
@@ -763,6 +775,7 @@ def lowered(
             quotient = cast(sympy.Expr, sympy.cancel(numerator / denominator))
             if division.kind in (
                 DivisionKind.FLOOR,
+                DivisionKind.TRUNC,
                 DivisionKind.MOD,
                 DivisionKind.REAL_FLOOR,
                 DivisionKind.REAL_CEIL,
@@ -804,7 +817,9 @@ def proves_sign(expr: sympy.Expr, divisions: dict[sympy.Symbol, Division], stric
         if known:
             bounds = division.bounds(lower=True)
             # A floored quotient of a nonnegative numerator by a positive denominator is nonnegative
-            if division.kind is DivisionKind.FLOOR and proves_sign(division.numerator, divisions, False):
+            if division.kind in (DivisionKind.FLOOR, DivisionKind.TRUNC) and proves_sign(
+                division.numerator, divisions, False
+            ):
                 bounds = (*bounds, sympy.Integer(0))
         elif positive and division.kind is DivisionKind.CEIL:
             # ``x / y`` is a lower bound of ``int_ceil(x, y)`` for any ``x``
@@ -848,7 +863,15 @@ def by_cases(expr: sympy.Expr, kind: RelationKind, extremum: sympy.Expr, facts: 
 
 def generalized_divisions(expr: sympy.Expr) -> sympy.Expr:
     """``expr`` with every division (and rounding) atom replaced by a fresh symbol, the same atom by the same one."""
-    division_types = (symbolic.int_floor, symbolic.int_ceil, sympy.Mod, sympy.floor, sympy.ceiling, symbolic.int_sqrt)
+    division_types = (
+        symbolic.int_floor,
+        symbolic.py_floor,
+        symbolic.int_ceil,
+        sympy.Mod,
+        sympy.floor,
+        sympy.ceiling,
+        symbolic.int_sqrt,
+    )
     atoms = sorted(expr.atoms(*division_types), key=str)
     if not atoms:
         return expr

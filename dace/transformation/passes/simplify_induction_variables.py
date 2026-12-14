@@ -144,9 +144,7 @@ def fold_self_referential_iedge_ivs(
             start_block = loop.start_block
         except ValueError:
             continue
-        norm_iter = symbolic.simplify(
-            symbolic.int_floor(symbolic.pystr_to_symbolic(loop.loop_variable) - start, stride)
-        )
+        norm_iter = symbolic.simplify(symbolic.py_floor(symbolic.pystr_to_symbolic(loop.loop_variable) - start, stride))
         src_is_empty_start = edge.src is start_block and isinstance(edge.src, SDFGState) and not edge.src.nodes()
         sinks = [b for b in loop.nodes() if loop.out_degree(b) == 0]
         dst_is_unique_empty_sink = (
@@ -230,7 +228,7 @@ def fold_nested_carried_symbols(
     if start is None or stride is None:
         return 0
     loop_var = symbolic.pystr_to_symbolic(loop.loop_variable)
-    norm_iter = symbolic.simplify(symbolic.int_floor(loop_var - start, stride))
+    norm_iter = symbolic.simplify(symbolic.py_floor(loop_var - start, stride))
 
     for name, (src_loop, per_iter) in list(nested_carries.items()):
         if src_loop not in immediate_nested:

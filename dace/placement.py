@@ -59,7 +59,7 @@ class SymbolicLambda:
         for expr in exprs:
             if not isinstance(expr, sympy.Expr):
                 raise ValueError(f"Lambda returned {expr!r}, not an integer expression")
-            # A DaCe symbol divisor makes ``//`` an int_floor; keep one spelling
+            # A DaCe symbol divisor makes ``//`` a py_floor; keep one spelling
             expr = symbolic.relax_int_floor(expr)
             try:
                 check_block_cyclic(expr, by_name)

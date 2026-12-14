@@ -1033,19 +1033,19 @@ class RerollUnrolledLoops(ppl.Pass):
         return any(a in writes for a in reads)
 
     @staticmethod
-    def simplify_int_floor(num: symbolic.SymbolicType, step: symbolic.SymbolicType) -> symbolic.SymbolicType:
-        """Pull exact integer multiples of positive integer ``step`` out of ``int_floor(num, step)``.
+    def simplify_py_floor(num: symbolic.SymbolicType, step: symbolic.SymbolicType) -> symbolic.SymbolicType:
+        """Pull exact integer multiples of positive integer ``step`` out of ``py_floor(num, step)``.
 
         For every integer ``a``, integer ``q``, and integer ``k >= 1``:
-        ``int_floor(k * q + a, k) == q + int_floor(a, k)``.
-        Thus ``int_floor(7 * NBLK - 1, 7)`` simplifies to ``NBLK - 1`` and
-        ``int_floor(N - 17, 17)`` simplifies to ``int_floor(N, 17) - 1``, while an unaligned
-        tail such as ``int_floor(N - 1, 5)`` stays intact.
+        ``py_floor(k * q + a, k) == q + py_floor(a, k)``.
+        Thus ``py_floor(7 * NBLK - 1, 7)`` simplifies to ``NBLK - 1`` and
+        ``py_floor(N - 17, 17)`` simplifies to ``py_floor(N, 17) - 1``, while an unaligned
+        tail such as ``py_floor(N - 1, 5)`` stays intact.
         """
         import sympy
 
         if not (step.is_Integer and int(step) > 0):
-            return symbolic.int_floor(num, step)
+            return symbolic.py_floor(num, step)
         k = int(step)
         expanded = sympy.expand(as_expr(num))
         terms = sympy.Add.make_args(expanded)
@@ -1073,14 +1073,14 @@ class RerollUnrolledLoops(ppl.Pass):
             quot_terms.append(sympy.Integer(q_c))
             const_total = r_c
         rem = sympy.Add(*rem_nonconst, sympy.Integer(const_total))
-        return sympy.Add(*quot_terms) + symbolic.int_floor(rem, step)
+        return sympy.Add(*quot_terms) + symbolic.py_floor(rem, step)
 
     def _rewrite_step(self, loop: LoopRegion, loop_var: str, g: int, m: int) -> None:
         """Rewrite a step-``S`` loop to step ``g`` over the flattened range."""
         loop_end = symbolic.pystr_to_symbolic(loop_analysis.get_loop_end(loop))
         init = symbolic.pystr_to_symbolic(loop_analysis.get_init_assignment(loop))
         step = symbolic.pystr_to_symbolic(loop_analysis.get_loop_stride(loop))
-        quot = self.simplify_int_floor(as_expr(loop_end) - as_expr(init), step)
+        quot = self.simplify_py_floor(as_expr(loop_end) - as_expr(init), step)
         last_i = init + step * quot
         new_excl = symbolic.simplify(as_expr(last_i) + m * g)
         loop.update_statement = dace.properties.CodeBlock(f"{loop_var} = {loop_var} + {g}")

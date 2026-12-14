@@ -67,7 +67,7 @@ def test_symbolic_array_strides_infer_an_integer_shape():
 
 def test_symbolic_array_strides_with_int_floor_infer_shape():
     """Reproducer: a DaCe Array descriptor has element strides (itemsize=1); dividing symbolic strides by 1 via
-    ``s // 1`` wrapped ``int_floor`` expressions in ``sympy.floor``, breaking symbol inference on nested calls."""
+    ``s // 1`` wrapped ``py_floor`` expressions in ``sympy.floor``, breaking symbol inference on nested calls."""
     batch = dace.symbol("batch_size", dtype=dace.int64, positive=True)
     heads = dace.symbol("n_heads", dtype=dace.int64, positive=True)
     seq_len = dace.symbol("seq_length", dtype=dace.int64, positive=True)
@@ -83,7 +83,7 @@ def test_symbolic_array_strides_with_int_floor_infer_shape():
     caller = dace.SDFG("caller")
     for sym in (batch, heads, seq_len, blk_len):
         caller.add_symbol(str(sym), sym.dtype)
-    chunks = dace.symbolic.int_floor(seq_len, blk_len) + 1
+    chunks = dace.symbolic.py_floor(seq_len, blk_len) + 1
     caller.add_array("x_in", [batch, heads, chunks], dace.float64)
     caller.add_array("out_in", [batch, heads, chunks, chunks], dace.float64)
 

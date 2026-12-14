@@ -3040,7 +3040,7 @@ def last_iteration(loop: LoopRegion) -> symbolic.SymbolicType | None:
     start, step = loop_analysis.get_init_assignment(loop), loop_analysis.get_loop_stride(loop)
     if end is None or start is None or step is None or step in (1, -1):
         return end
-    return symbolic.simplify(start + symbolic.int_floor(end - start, step) * step)
+    return symbolic.simplify(start + symbolic.py_floor(end - start, step) * step)
 
 
 def whole_container(sdfg: sd.SDFG, inner: memlet.Memlet) -> memlet.Memlet:

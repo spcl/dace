@@ -377,7 +377,7 @@ def test_predicate_builder_rejects_zero_divisors_and_unsafe_calls():
         "a[i] // 0 > 1",
         "a[i] % 0 == 0",
         "CMod(a[i], b[i]) == 0",
-        "int_floor(a[i], 0) > 0",
+        "py_floor(a[i], 0) > 0",
         "ext_fn(a[i]) > 0",
     ):
         stub = SimpleNamespace(inputs={}, reads={}, symbols=set())

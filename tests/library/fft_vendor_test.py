@@ -798,7 +798,7 @@ def test_the_gpu_fast_library_list_names_the_vendor_fft():
 
 
 def test_factor_of_a_computed_length_keeps_the_integer_division():
-    text = dace.symbolic.symstr(dft.in_floating_point("1 / int_floor(N, 2)"), cpp_mode=True)
+    text = dace.symbolic.symstr(dft.in_floating_point("1 / py_floor(N, 2)"), cpp_mode=True)
     assert "float64(N)" not in text and "float64(" in text
 
 

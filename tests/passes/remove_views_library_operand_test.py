@@ -137,19 +137,19 @@ def test_matmul_keeps_a_view_with_a_unit_row():
 
 # Reproducer: Extents compared by value at every view and transient removal site; counterexamples fixed;... (cc45541710)
 def test_a_whole_operand_spelled_with_int_floor_is_read_in_place_of_the_view():
-    """The Reduce reads all of ``pv``, its memlet spelled ``int_floor`` against the View's ``floor`` extent: a whole
+    """The Reduce reads all of ``pv``, its memlet spelled ``py_floor`` against the View's ``floor`` extent: a whole
     operand, so the View goes."""
     S = dace.symbol("S")
     sdfg = dace.SDFG("rv_libop_reduce_floor_spelling")
-    sdfg.add_array("P", ["(S - 7) // 2 + 1", 2], dace.float64)
+    sdfg.add_array("P", ["py_floor(S - 7, 2) + 1", 2], dace.float64)
     sdfg.add_array("out", [1], dace.float64)
     sdfg.add_view("pv", [(S - 7) // 2 + 1], dace.float64, strides=[2])
     state = sdfg.add_state()
     red = Reduce("red", "lambda a, b: a + b", axes=None, identity=0)
     state.add_node(red)
     pv = state.add_access("pv")
-    state.add_edge(state.add_read("P"), None, pv, "views", dace.Memlet("P[0:(S - 7) // 2 + 1, 1]"))
-    state.add_edge(pv, None, red, "_in", dace.Memlet("pv[0:(S - 7) // 2 + 1]"))
+    state.add_edge(state.add_read("P"), None, pv, "views", dace.Memlet("P[0:py_floor(S - 7, 2) + 1, 1]"))
+    state.add_edge(pv, None, red, "_in", dace.Memlet("pv[0:py_floor(S - 7, 2) + 1]"))
     state.add_edge(red, "_out", state.add_write("out"), None, dace.Memlet("out[0]"))
     sdfg.validate()
     RemoveViews().apply_pass(sdfg, {})

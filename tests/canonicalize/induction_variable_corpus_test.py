@@ -201,8 +201,8 @@ def tsvc25_program(name: str):
 #   row-major flatten index). ALREADY closed by the frontend's own simplify() -- to_sdfg(...,
 #   simplify=True) already reads/writes flat_2d_array[LEN_2D*i + j] directly; IVS never runs.
 # s122: k := k+j with j=1 loop-invariant, loop range(n1-1, LEN_1D, n3). Trip t at iteration i
-#   is int_floor(i-(n1-1), n3); k after t+1 increments is t+1, so the read b[LEN_1D-k]
-#   becomes b[LEN_1D - (int_floor(i-(n1-1),n3) + 1)]. ALSO already closed by simplify() (the
+#   is py_floor(i-(n1-1), n3); k after t+1 increments is t+1, so the read b[LEN_1D-k]
+#   becomes b[LEN_1D - (py_floor(i-(n1-1),n3) + 1)]. ALSO already closed by simplify() (the
 #   frontend's own scalar-to-symbol promotion resolves it) -- confirmed the same way as s125.
 # s124: j := j+1 in BOTH branches of the if/else (branch-uniform, not conditional -- see
 #   module docstring), j=-1 seed -> j(i) = i exactly. A SINGLE bare apply_pass call closes it
@@ -266,8 +266,8 @@ def check_s122_closed(sdfg: dace.SDFG) -> None:
     expr = strip_casts(raw.subs(subs))
     by_name = {str(s): s for s in expr.free_symbols}
     i, n1, n3, len1d = by_name["i"], by_name["n1"], by_name["n3"], by_name["LEN_1D"]
-    expected = len1d - (symbolic.int_floor(i - (n1 - 1), n3) + 1)
-    assert symbolic.simplify(expr - expected) == 0, f"s122: expected LEN_1D-(int_floor(i-n1+1,n3)+1), got {expr}"
+    expected = len1d - (symbolic.py_floor(i - (n1 - 1), n3) + 1)
+    assert symbolic.simplify(expr - expected) == 0, f"s122: expected LEN_1D-(py_floor(i-n1+1,n3)+1), got {expr}"
 
 
 def check_s124_closed(sdfg: dace.SDFG) -> None:

@@ -1080,7 +1080,7 @@ def shrink_map(sdfg: SDFG, state: SDFGState, edge: Any, axis: int, rows: Rows, b
     if step != 1:
         return False
     first = rows[0] - offset if scale == 1 else symbolic.int_ceil(rows[0] - offset, scale)
-    last = rows[1] - offset if scale == 1 else symbolic.int_floor(rows[1] - offset, scale)
+    last = rows[1] - offset if scale == 1 else symbolic.py_floor(rows[1] - offset, scale)
     facts = sdfg.facts()
     new_begin = begin if at_least(begin, first, facts) else first if at_least(first, begin, facts) else None
     new_end = end if at_least(last, end, facts) else last if at_least(end, last, facts) else None
@@ -1211,7 +1211,7 @@ def affine_row_live(
     if step != 1:
         return None
     first = rows[0] - offset if scale == 1 else symbolic.int_ceil(rows[0] - offset, scale)
-    last = rows[1] - offset if scale == 1 else symbolic.int_floor(rows[1] - offset, scale)
+    last = rows[1] - offset if scale == 1 else symbolic.py_floor(rows[1] - offset, scale)
     facts = sdfg.facts()
     new_begin = begin if at_least(begin, first, facts) else first if at_least(first, begin, facts) else None
     new_end = end if at_least(last, end, facts) else last if at_least(end, last, facts) else None

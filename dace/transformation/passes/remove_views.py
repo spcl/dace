@@ -268,7 +268,7 @@ class DimGroups:
             symbolic.equal(b, 0, is_length=False) is True and symbolic.equal(e, n - 1, is_length=False) is True
             for (b, e, _), n in zip(ranges, self.vshape)
         ]
-        ops = (symbolic.int_floor, sympy.Mod, operator.mul, operator.add)
+        ops = (symbolic.py_floor, sympy.Mod, operator.mul, operator.add)
         begins = self.indices([b for b, _, _ in ranges], *ops)
         ends = self.indices([e for _, e, _ in ranges], *ops)
         nfixed = len(self.fixed)
@@ -295,7 +295,7 @@ class DimGroups:
         """Whether the array indices of one view element need no division by a symbolic size (a tasklet
         subscripting the whole view addresses single elements)."""
         index = [symbolic.symbol(f"__dim_groups_{d}") for d in range(len(self.vshape))]
-        return _affine(self.indices(index, symbolic.int_floor, sympy.Mod, operator.mul, operator.add))
+        return _affine(self.indices(index, symbolic.py_floor, sympy.Mod, operator.mul, operator.add))
 
     def ast_indices(self, index: list[ast.expr]) -> list[ast.expr]:
         """``index``, Python AST of the view subscript, on the array."""
@@ -338,7 +338,7 @@ def _affine(exprs: list) -> bool:
     for expr in exprs:
         if not isinstance(expr, sympy.Basic):
             continue
-        for atom in expr.atoms(sympy.Mod, symbolic.int_floor):
+        for atom in expr.atoms(sympy.Mod, symbolic.py_floor, symbolic.int_floor):
             if atom.args[1].free_symbols:
                 return False
     return True
@@ -394,7 +394,7 @@ def _delinearize_flat(flat, astrides: list[int], array_shape: list[int]):
         return [flat]
     # int_floor, never `//`: `//` builds sympy floor(), which sympy distributes and sym2cpp then
     # prints without the floor, so each term truncates separately and the index lands off by one.
-    return [symbolic.int_floor(flat, astr) % shp for astr, shp in zip(astrides, array_shape)]
+    return [symbolic.py_floor(flat, astr) % shp for astr, shp in zip(astrides, array_shape)]
 
 
 def _reshape_subset(

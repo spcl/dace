@@ -2929,8 +2929,8 @@ def test_a_computed_affine_operand_still_gets_its_buffer():
 def test_a_read_ahead_is_refused_rather_than_guarded():
     """``a[i] = a[i + N // 2] + b[i]`` is an anti-dependence, not a carry, and must be refused.
 
-    The classifier decides by the SIGN of ``k_w - k_r``, and two things hid it. ``int_floor`` is
-    dace's own function, which sympy has no sign rule for, so ``-int_floor(N, 2)`` had no sign at
+    The classifier decides by the SIGN of ``k_w - k_r``, and two things hid it. ``py_floor`` is
+    dace's own function, which sympy has no sign rule for, so ``-py_floor(N, 2)`` had no sign at
     all; and a bare dace symbol carries integrality but nothing about its sign, so even spelled as
     ``floor`` the divisor could be zero. Undecided reads as ``'guard'`` -- the runtime
     specialization -- which buries an ordinary parallel loop in three branches that the
@@ -2942,13 +2942,13 @@ def test_a_read_ahead_is_refused_rather_than_guarded():
     N, M, K = (symbolic.symbol(s) for s in ("N", "M", "K"))
     # Canonicalization's contract, as the facts at the loop carry it
     facts = symbolic.contract_facts(N, M, K)
-    for distance in (-symbolic.int_floor(N, 2), -symbolic.int_floor(N, M), -N, -K, 0, -1):
+    for distance in (-symbolic.py_floor(N, 2), -symbolic.py_floor(N, M), -N, -K, 0, -1):
         assert carry_distance_kind(distance, facts) is None, f"{distance} is not a carry, but was not refused"
 
     # The converse must survive: a distance whose sign is genuinely unknown still owes its guard,
     # and a known positive one is a scan outright.
     assert carry_distance_kind(K, facts) == "guard"
-    assert carry_distance_kind(symbolic.int_floor(N, M), facts) == "guard"
+    assert carry_distance_kind(symbolic.py_floor(N, M), facts) == "guard"
     assert carry_distance_kind(1, facts) == "scan"
     assert carry_distance_kind(5, facts) == "scan"
 

@@ -644,7 +644,7 @@ _BINOP_SYMBOLS = {
     ast.Mult: "*",
     ast.Div: "/",
     ast.Pow: "**",
-    ast.FloorDiv: "int_floor",
+    ast.FloorDiv: "py_floor",
     ast.And: "and",
     ast.Or: "or",
 }

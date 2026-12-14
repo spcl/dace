@@ -80,7 +80,7 @@ class Triton(Dialect):
     function_decorator = "@triton.jit"
     # Triton's integer % truncates; the floored division subtracts the floored remainder first, so it is exact
     integer_ops = {
-        "int_floor": "(a - tile_py_mod(a, b)) // b",
+        "py_floor": "(a - tile_py_mod(a, b)) // b",
         "py_mod": "((a % b) + b) % b",
         "c_mod": "a % b",
     }

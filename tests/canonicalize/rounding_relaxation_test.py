@@ -3,7 +3,7 @@
 
 ``subsets.Range.intersects`` decides overlap with raw sympy relationals, and sympy gives up on a
 bound holding a ``floor``/``ceiling`` it cannot evaluate. So the two halves of a split at
-``int_floor(N, 2)`` -- which provably cannot overlap -- read as "may overlap", and every consumer
+``py_floor(N, 2)`` -- which provably cannot overlap -- read as "may overlap", and every consumer
 that needs a disjointness proof (``LoopToMap`` above all) refuses them.
 
 :func:`dace.symbolic.provably_nonnegative` closes that by REPLACING each rounding node with a bound
@@ -22,13 +22,13 @@ import pytest
 from dace import subsets, symbolic
 
 N = symbolic.pystr_to_symbolic("N")
-FLOOR = symbolic.int_floor(N, 2)
+FLOOR = symbolic.py_floor(N, 2)
 NO_FACTS = symbolic.Facts.none()
 CEIL = symbolic.int_ceil(N, 2)
 
 
 def test_relaxation_proves_both_halves_of_a_midpoint_split_disjoint():
-    """The two facts an index-set split at ``int_floor(N, 2)`` needs, neither decidable by sympy.
+    """The two facts an index-set split at ``py_floor(N, 2)`` needs, neither decidable by sympy.
 
     Lower half ``[0, x-1]`` writes ``[0, x-1]`` and reads ``[N-x, N-1]``: disjoint iff
     ``N - 2x >= 0``. Upper half ``[x+1, N-1]`` writes ``[x+1, N-1]`` and reads ``[0, N-2-x]``:
@@ -58,13 +58,13 @@ def test_relaxation_refuses_a_rounding_it_cannot_bound_one_sidedly():
     """SOUNDNESS. A rounding node nested inside another's argument, or one the expression is not
     affine in, has no independent extreme -- substituting a bound there does not weaken the whole
     in a known direction, so no answer may be given."""
-    nested = symbolic.int_floor(symbolic.int_floor(N, 2), 2)
+    nested = symbolic.py_floor(symbolic.py_floor(N, 2), 2)
     assert symbolic.provably_nonnegative(nested - N, NO_FACTS) is False
     assert symbolic.provably_nonnegative(FLOOR * FLOOR - N, NO_FACTS) is False
 
 
 def test_nonnegative_symbol_contract_is_opt_in():
-    """``int_floor(N, 2) >= 0`` needs ``N >= 0``, which is CANONICALIZATION's contract and not a
+    """``py_floor(N, 2) >= 0`` needs ``N >= 0``, which is CANONICALIZATION's contract and not a
     property of SDFGs at large. It must not be assumed by the default (library-wide) caller."""
     assert symbolic.provably_nonnegative(FLOOR, NO_FACTS) is False
     assert symbolic.provably_nonnegative(FLOOR, symbolic.contract_facts(N)) is True
@@ -84,7 +84,7 @@ def _rng(begin, end):
 
 def test_intersects_now_separates_the_two_halves_of_a_midpoint_split():
     """The end the whole relaxation exists for: the read range and the write range of each half of
-    a split at ``int_floor(N, 2)`` are reported DISJOINT instead of indeterminate."""
+    a split at ``py_floor(N, 2)`` are reported DISJOINT instead of indeterminate."""
     # lower half: reads [N-x, N-1], writes [0, x-1]
     assert subsets.intersects(_rng(N - FLOOR, N - 1), _rng(0, FLOOR - 1), NO_FACTS) is symbolic.Truth.FALSE
     # upper half: reads [0, N-2-x], writes [x+1, N-1]

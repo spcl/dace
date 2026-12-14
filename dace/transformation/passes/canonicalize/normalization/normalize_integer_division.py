@@ -1,7 +1,7 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
-"""One spelling of integer division: ``int_floor(a, b)`` in subsets and descriptors, C truncation on interstate edges.
+"""One spelling of integer division: ``py_floor(a, b)`` in subsets and descriptors, C truncation on interstate edges.
 
-Symbolic code spells ``a // b`` as ``int_floor(a, b)`` (see ``relax_int_floor``), but transformation code that applies
+Symbolic code spells Python's ``a // b`` as ``py_floor(a, b)`` (see ``relax_int_floor``), but transformation code that applies
 python's ``//`` to a compound sympy expression leaves ``sympy.floor(a / b)``, which codegen would emit as a float
 division. An interstate assignment ``nb = (n + 255) / 256`` between integers compiles to C's truncating division, yet
 every symbolic reader parses ``/`` as true division and distributes it (newdxx's block loop ran to the fraction
@@ -25,7 +25,7 @@ from dace.transformation.passes.scalar_to_symbol import truncate_integer_divisio
 
 
 def normalize(expr: symbolic.SymbolicType) -> symbolic.SymbolicType:
-    """``expr`` with every ``sympy.floor`` replaced by the equivalent ``int_floor``."""
+    """``expr`` with every ``sympy.floor`` replaced by the equivalent ``py_floor``."""
     if not isinstance(expr, sympy.Basic):
         return expr
     floors = expr.atoms(sympy.floor)
@@ -34,11 +34,11 @@ def normalize(expr: symbolic.SymbolicType) -> symbolic.SymbolicType:
     replacements = {}
     for node in floors:
         numerator, denominator = as_expr(sympy.together(node.args[0])).as_numer_denom()
-        # int_floor(a, b) equals floor(a / b) only for integer a and b, and int_floor(a, 1) folds to a: keep the
+        # py_floor(a, b) equals floor(a / b) only for integer a and b, and py_floor(a, 1) folds to a: keep the
         # floor of sqrt(N), 0.5*N or log(N), whose quotient is not one of two integers.
         if denominator == 1 or not (integral(numerator) and integral(denominator)):
             continue
-        replacements[node] = symbolic.int_floor(numerator, denominator)
+        replacements[node] = symbolic.py_floor(numerator, denominator)
     return expr.subs(replacements)
 
 
@@ -101,7 +101,7 @@ def truncate_edge_divisions(sdfg: SDFG) -> int:
 
 @transformation.explicit_cf_compatible
 class NormalizeIntegerDivision(ppl.Pass):
-    """Replace ``sympy.floor(a / b)`` with ``int_floor(a, b)`` wherever it can reach codegen, and an interstate
+    """Replace ``sympy.floor(a / b)`` with ``py_floor(a, b)`` wherever it can reach codegen, and an interstate
     assignment's ``/`` between integers with the truncation C computes."""
 
     CATEGORY: str = "Canonicalization"

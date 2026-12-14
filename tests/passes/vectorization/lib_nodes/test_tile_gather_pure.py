@@ -132,7 +132,7 @@ def test_tile_gather_rejects_invalid_replicate_factor():
 
     Divisibility of ``widths`` is deliberately NOT a constructor concern: a
     non-dividing (replicate-with-remainder) factor is legal and lowered by the
-    phase-aware expansion when the source begin is an ``int_floor`` under an
+    phase-aware expansion when the source begin is an ``py_floor`` under an
     enclosing map (see :func:`_phase_aware_lane_exprs`). A standalone plain-source
     non-dividing load instead raises ``NotImplementedError`` at *expansion*, not
     construction -- so the constructor must accept it."""

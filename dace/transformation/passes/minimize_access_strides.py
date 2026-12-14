@@ -367,12 +367,12 @@ def swap_loop_trapezoid(outer: LoopRegion, inner: LoopRegion) -> bool:
     positive = symbolic.ask(symbolic.predicate_relation(symbolic.Predicate.POSITIVE, required(c)), facts)
     if not symbolic.provably_integer(required(c), facts) or positive is not symbolic.Truth.TRUE:
         return False
-    # ``int_floor`` is a floor division: a negative numerator would round the wrong way, so the
+    # ``py_floor`` is a floor division, printed as C's ``/``, which rounds a negative numerator the wrong way: the
     # rewrite is only taken where the new outer loop starts at or above ``d``.
     if not symbolic.provably_nonnegative(required(c) * j0, facts):
         return False
 
-    floor_expr = symstr(symbolic.int_floor(pystr_to_symbolic(ivar) - d, c))
+    floor_expr = symstr(symbolic.py_floor(pystr_to_symbolic(ivar) - d, c))
     outer.loop_variable, inner.loop_variable = ivar, ovar
     outer.init_statement = CodeBlock(ivar + " = " + symstr(required(c) * j0 + d))
     outer.loop_condition = CodeBlock(ivar + " <= " + symstr(i1))
@@ -443,7 +443,7 @@ def bubble_loop_to_inner(chain: list[LoopRegion], pos: int) -> bool:
         revert()
         return False
     # A LEGAL interchange can still cost a parallel level: the trapezoid rewrite leaves the new outer loop a
-    # ``min``/``int_floor`` bound that ``LoopToMap`` will not take, trading two maps for one map and a loop.
+    # ``min``/``py_floor`` bound that ``LoopToMap`` will not take, trading two maps for one map and a loop.
     if sum(1 for loop in chain if loop_is_doall(loop)) < doall_before:
         revert()
         return False

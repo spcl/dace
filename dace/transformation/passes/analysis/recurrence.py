@@ -197,7 +197,7 @@ def sign_query(expr, facts: symbolic.Facts) -> tuple[Any, symbolic.Facts]:
     for node in sympy.preorder_traversal(expr):
         if isinstance(node, sympy.Pow) and node.exp.is_negative:
             divisors.update(sym.name for sym in free_symbols(as_expr(node.base)))
-        elif isinstance(node, (symbolic.int_floor, symbolic.int_ceil)):
+        elif isinstance(node, (symbolic.py_floor, symbolic.int_floor, symbolic.int_ceil)):
             divisors.update(sym.name for sym in free_symbols(as_expr(node.args[1])))
     positive = symbolic.Predicate.POSITIVE
     return expr, facts.with_relations(

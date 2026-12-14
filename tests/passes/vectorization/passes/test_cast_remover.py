@@ -3,9 +3,9 @@
 
 ``DaceCastRemover`` strips ``dace.intNN(...)`` / ``dace.floatNN(...)`` casts,
 keeping the cast value. It must match only true cast names — a loose
-``startswith`` prefix match also caught builtins such as ``int_floor`` /
+``startswith`` prefix match also caught builtins such as ``py_floor`` /
 ``int_ceil`` and replaced them with their first argument, silently dropping
-the divisor (TSVC s276's ``int_floor(LEN_1D, 2)`` lane condition became
+the divisor (TSVC s276's ``py_floor(LEN_1D, 2)`` lane condition became
 ``LEN_1D``).
 """
 
@@ -24,10 +24,10 @@ from dace.transformation.passes.vectorization.tasklet_preprocessing_passes impor
         ("x = int32(a)", "x = a"),
         ("x = int64(a + 1)", "x = a + 1"),
         ("x = dace.int32(a)", "x = a"),
-        # int_floor / int_ceil are NOT casts — they keep all their arguments.
-        ("x = int_floor(LEN_1D, 2)", "x = int_floor(LEN_1D, 2)"),
+        # py_floor / int_ceil are NOT casts — they keep all their arguments.
+        ("x = py_floor(LEN_1D, 2)", "x = py_floor(LEN_1D, 2)"),
         ("x = int_ceil(n, 4)", "x = int_ceil(n, 4)"),
-        ("x = dace.int_floor(n, 2)", "x = dace.int_floor(n, 2)"),
+        ("x = dace.py_floor(n, 2)", "x = dace.py_floor(n, 2)"),
     ],
 )
 def test_remove_int_casts_keeps_int_floor(src: str, expected: str):

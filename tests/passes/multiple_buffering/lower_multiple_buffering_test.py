@@ -232,9 +232,9 @@ def test_structure():
     # The main loop loads tile n + 2 into slot (n + 2) % 3, and the body reads tile n from slot n % 3
     (copy_edge,) = [e for state in produce.states() for e in state.edges()]
     assert str(copy_edge.data.subset) == "t + 8:t + 12"
-    assert str(copy_edge.data.other_subset.ranges[0][0]) == "Mod(int_floor(t, 4) + 2, 3)"
+    assert str(copy_edge.data.other_subset.ranges[0][0]) == "Mod(py_floor(t, 4) + 2, 3)"
     reads = [e.data for state in consume.states() for e in state.edges() if e.data.data == "buf"]
-    assert reads and all(str(memlet.subset.ranges[0][0]) == "Mod(int_floor(t, 4), 3)" for memlet in reads)
+    assert reads and all(str(memlet.subset.ranges[0][0]) == "Mod(py_floor(t, 4), 3)" for memlet in reads)
 
     # No placeholder slot symbol is left behind
     assert not any("__mb_slot" in str(sym) for sym in sdfg.used_symbols(all_symbols=True))
@@ -271,8 +271,8 @@ def test_lowered_loop_results():
     assert prologue_body.parent_graph is lowered.prologue and epilogue_body.parent_graph is lowered.epilogue
     assert produce.parent_graph is lowered.main and consume.parent_graph is lowered.main
     assert str(prologue_slot) == lowered.prologue.loop_variable
-    assert str(main_slot) == "Mod(int_floor(t, 4) + 2, 3)"
-    assert str(main_index) == str(epilogue_index) == "int_floor(t, 4)"
+    assert str(main_slot) == "Mod(py_floor(t, 4) + 2, 3)"
+    assert str(main_index) == str(epilogue_index) == "py_floor(t, 4)"
 
 
 def test_two_staged_buffers():

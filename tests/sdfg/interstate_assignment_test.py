@@ -101,7 +101,7 @@ def test_an_assignment_free_edge_defines_nothing_without_reading_the_arrays():
 
 
 def test_integer_division_survives_serialization():
-    """An integer ``/`` keeps C's truncation through ``to_json``: SymPy read it as ``int_floor(n, 256) + 0.99609375``."""
+    """An integer ``/`` keeps C's truncation through ``to_json``: SymPy read it as ``py_floor(n, 256) + 0.99609375``."""
     sdfg = dace.SDFG("interstate_division_roundtrip")
     sdfg.add_symbol("n", dace.int32)
     sdfg.add_array("out", [1], dace.int32)

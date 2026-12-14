@@ -1,4 +1,4 @@
-# Copyright 2019-2021 ETH Zurich and the DaCe authors. All rights reserved.
+# Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
 """Tests for reshaping and reinterpretation of existing arrays."""
 
 import numpy as np
@@ -202,7 +202,7 @@ def test_reinterpret_invalid():
 
 
 def test_reinterpret_symbolic_stride_uses_int_floor():
-    """View descriptors must divide with int_floor, never `//`.
+    """View descriptors must divide with py_floor, never `//`.
 
     `//` on a symbolic stride builds sympy `floor(expr / d)`, and sym2cpp prints that argument
     WITHOUT the floor, leaving each term of the sum to truncate on its own. A non-contiguous
@@ -221,8 +221,8 @@ def test_reinterpret_symbolic_stride_uses_int_floor():
         if isinstance(d, dace.data.View)
         for e in (*d.shape, *d.strides, d.total_size)
     ]
-    assert any("int_floor" in e for e in exprs), exprs
-    assert not any("floor" in e.replace("int_floor", "") for e in exprs), exprs
+    assert any("py_floor" in e for e in exprs), exprs
+    assert not any("floor" in e.replace("py_floor", "") for e in exprs), exprs
 
 
 B = dace.symbol("B")

@@ -153,7 +153,7 @@ def test_sym2cpp_emits_float32_literals():
 
 @pytest.mark.parametrize("rounding", [sympy.floor, sympy.ceiling])
 def test_compound_denominator_rounding(rounding):
-    """C's truncating int_floor/int_ceil cannot implement rounding with unknown operand signs."""
+    """C's truncating py_floor/int_ceil cannot implement rounding with unknown operand signs."""
     expr = rounding(symbolic.symbol("N") / (symbolic.symbol("M") + 1))
     assert symbolic.sympy_intdiv_fix(expr) == expr
 

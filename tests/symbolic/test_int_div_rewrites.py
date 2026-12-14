@@ -15,7 +15,16 @@ import sympy
 
 import dace
 from dace import dtypes
-from dace.symbolic import deserialize_symbolic, int_ceil, int_floor, pystr_to_symbolic, symbol, sympy_intdiv_fix, symstr
+from dace.symbolic import (
+    deserialize_symbolic,
+    int_ceil,
+    int_floor,
+    py_floor,
+    pystr_to_symbolic,
+    symbol,
+    sympy_intdiv_fix,
+    symstr,
+)
 
 N = pystr_to_symbolic("N")
 M = pystr_to_symbolic("M")
@@ -111,13 +120,16 @@ def test_ceiling_of_an_integer_prints_as_its_argument():
     assert isinstance(stored, sympy.ceiling)
     assert stored.args[0].is_integer
 
-    assert symstr(stored, cpp_mode=True) == "(py_floor(N, 2))"
+    assert symstr(stored, cpp_mode=True) == "(((N) / (2)))"
 
 
-@pytest.mark.parametrize("rounding,name", [(sympy.floor, "int_floor"), (sympy.ceiling, "int_ceil")])
-def test_division_by_an_integer_still_rewrites(rounding, name):
-    """The integer-division rewrite is unchanged where a real denominator is present."""
-    assert sympy_intdiv_fix(rounding(N / 8)).func.__name__ == name
+@pytest.mark.parametrize("rounding,expected", [(sympy.floor, py_floor(N, 8)), (sympy.ceiling, int_ceil(N, 8))])
+def test_division_by_an_integer_still_rewrites(rounding, expected):
+    """A real denominator keeps a typed integer function: Python's floor stays ``py_floor``, a ceiling is ``int_ceil``
+    (whose runtime helper rounds up for every sign)."""
+    rewritten = sympy_intdiv_fix(rounding(N / 8))
+    assert rewritten == expected
+    assert rewritten.is_integer
 
 
 @pytest.mark.parametrize("x,y,expected", [(17, 8, 3), (16, 8, 2), (1, 8, 1), (0, 8, 0)])
@@ -179,14 +191,14 @@ def test_a_strided_slice_extent_folds_to_its_trip_count():
     assert under(int_ceil(P * K + 1, P)) == K + 1
 
 
-def divide_in_a_program(name: str, numerator: str, p: int) -> int:
-    """The value the GENERATED program computes for ``int_floor(numerator, P)``."""
-    sdfg = dace.SDFG(f"intdiv_{name}")
+def divide_in_a_program(function: str, name: str, numerator: str, p: int) -> int:
+    """The value the GENERATED program computes for ``function(numerator, P)``."""
+    sdfg = dace.SDFG(f"intdiv_{function}_{name}")
     sdfg.add_symbol("P", dace.int64)
     sdfg.add_symbol("r", dace.int64)
     sdfg.add_array("out", [1], dace.int64)
     entry, body = sdfg.add_state(), sdfg.add_state()
-    sdfg.add_edge(entry, body, dace.InterstateEdge(assignments={"r": f"int_floor({numerator}, P)"}))
+    sdfg.add_edge(entry, body, dace.InterstateEdge(assignments={"r": f"{function}({numerator}, P)"}))
     tasklet = body.add_tasklet("write", {}, {"o"}, "o = r")
     body.add_edge(tasklet, "o", body.add_write("out"), None, dace.Memlet("out[0]"))
 
@@ -196,27 +208,14 @@ def divide_in_a_program(name: str, numerator: str, p: int) -> int:
 
 
 def test_int_floor_floors_in_the_generated_code():
-    """The semantics every rule above is measured against: ``int_floor`` is Python's ``//``, so a negative
-    numerator rounds down. That is why the split is gated on the numerator being nonnegative rather
-    than taken unconditionally: C integer division, which the generated code uses where the operands are
-    provably nonnegative, truncates."""
-    assert divide_in_a_program("negative", "3 - 2*P", 5) == -2, "int_floor floors"
+    """The semantics every rule above is measured against: ``int_floor`` is C's ``/``, which truncates, and
+    ``py_floor`` is Python's ``//``, so a negative numerator rounds down. That is why the ``int_floor`` split is gated
+    on the numerator being nonnegative rather than taken unconditionally."""
+    assert divide_in_a_program("py_floor", "negative", "3 - 2*P", 5) == -2, "py_floor floors"
+    assert divide_in_a_program("int_floor", "negative", "3 - 2*P", 5) == -1, "int_floor truncates"
     # Positive control: where truncation and flooring agree, the same path must still be right.
-    assert divide_in_a_program("positive", "2*P + 3", 5) == 2
-
-
-if __name__ == "__main__":
-    test_unit_denominator_folds_away()
-    for fn in (int_floor, int_ceil):
-        test_exact_division_yields_the_quotient(fn)
-        test_inexact_division_is_left_symbolic(fn)
-    for args in [(17, 8, 3), (16, 8, 2), (1, 8, 1), (0, 8, 0)]:
-        test_numeric_operands_fold(*args)
-    test_a_numerator_that_can_go_negative_is_never_split()
-    test_a_strided_slice_extent_folds_to_its_trip_count()
-    test_int_floor_floors_in_the_generated_code()
-    test_ceiling_of_index_arithmetic_is_integer_typed()
-    test_ceiling_of_a_float_valued_call_on_integer_symbols_stays_floating()
+    assert divide_in_a_program("py_floor", "positive", "2*P + 3", 5) == 2
+    assert divide_in_a_program("int_floor", "positive", "2*P + 3", 5) == 2
 
 
 def test_a_stored_rounding_over_an_integer_folds_in_the_normalizer_not_only_the_printer():
@@ -261,3 +260,61 @@ def test_a_constant_remainder_folds_over_a_provably_nonnegative_numerator():
 def test_a_constant_remainder_stays_unfolded_when_the_numerator_may_be_negative():
     """At ``K = 0`` the numerator is ``-1``: floor gives -1 but the generated C division gives 0."""
     assert isinstance(under(int_floor(2 * K - 1, 2)), int_floor)
+
+
+def test_py_floor_floors_a_negative_numerator_and_splits_exactly():
+    """``py_floor`` is Python's ``//``: ``floor((q*y + r) / y) == q + floor(r / y)`` holds for every sign, so the
+    split needs no assumption, where the truncating ``int_floor`` refuses it."""
+    assert py_floor(4 * N + 2, 4) == N
+    assert py_floor(-7, 2) == -4 and py_floor(7, -2) == -4 and py_floor(-7, -2) == 3 and py_floor(-8, 2) == -4
+    assert py_floor(3 - 5 * N, 5) == -N
+    assert py_floor(5 * N - 3, 5) == N - 1
+    assert int_floor(5 * N + 3, 5).func is int_floor
+    for n in range(-9, 10):
+        assert (5 * n + 3) // 5 == n and (3 - 5 * n) // 5 == -n and (5 * n - 3) // 5 == n - 1
+
+
+@pytest.mark.parametrize("fn", [int_floor, py_floor])
+def test_a_unit_divisor_folds_only_an_integer_dividend(fn):
+    assert fn(N, 1) == N
+    assert fn(N, -1) == -N
+    assert fn(N / M, 1).func is fn
+
+
+def test_int_floor_truncates_numbers_toward_zero():
+    assert int_floor(-7, 2) == -3 and int_floor(7, -2) == -3 and int_floor(-7, -2) == 3 and int_floor(-8, 2) == -4
+    assert int_floor(7, 2) == 3
+
+
+if __name__ == "__main__":
+    test_unit_denominator_folds_away()
+    for fn in (int_floor, int_ceil):
+        test_exact_division_yields_the_quotient(fn)
+        test_inexact_division_is_left_symbolic(fn)
+    for rounding in (sympy.floor, sympy.ceiling):
+        test_rounding_of_a_non_integer_expression_is_kept(rounding)
+    for rounding, call in ((sympy.floor, "floor"), (sympy.ceiling, "ceil")):
+        test_rounding_of_a_non_integer_expression_lowers_to_the_math_call(rounding, call)
+    test_ceiling_of_index_arithmetic_is_integer_typed()
+    test_ceiling_of_a_float_valued_call_on_integer_symbols_stays_floating()
+    test_ceiling_of_an_integer_prints_as_its_argument()
+    test_division_by_an_integer_still_rewrites(sympy.floor, py_floor(N, 8))
+    test_division_by_an_integer_still_rewrites(sympy.ceiling, int_ceil(N, 8))
+    for args in [(17, 8, 3), (16, 8, 2), (1, 8, 1), (0, 8, 0)]:
+        test_numeric_operands_fold(*args)
+    for fn in (int_floor, int_ceil):
+        test_a_divisor_that_may_be_zero_is_not_folded(fn)
+        test_exact_division_reaches_a_symbolic_divisor(fn)
+    test_an_inexact_split_needs_the_assumptions_that_make_truncation_flooring(int_floor, K)
+    test_an_inexact_split_needs_the_assumptions_that_make_truncation_flooring(int_ceil, K + 1)
+    test_a_numerator_that_can_go_negative_is_never_split()
+    test_a_strided_slice_extent_folds_to_its_trip_count()
+    test_int_floor_floors_in_the_generated_code()
+    test_a_stored_rounding_over_an_integer_folds_in_the_normalizer_not_only_the_printer()
+    test_a_stored_floor_over_an_integer_does_not_reach_cpp_as_a_floating_call()
+    test_a_constant_remainder_folds_over_a_provably_nonnegative_numerator()
+    test_a_constant_remainder_stays_unfolded_when_the_numerator_may_be_negative()
+    test_py_floor_floors_a_negative_numerator_and_splits_exactly()
+    for fn in (int_floor, py_floor):
+        test_a_unit_divisor_folds_only_an_integer_dividend(fn)
+    test_int_floor_truncates_numbers_toward_zero()

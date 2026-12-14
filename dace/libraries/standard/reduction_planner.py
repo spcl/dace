@@ -107,7 +107,7 @@ def simplify_input(shape, strides, axes):
         s = shape[rem[0]]
         for i in range(len(out_strides)):
             if (out_strides[i] > r) == True or r == 1 or expr_is_contained(r, out_strides[i]):
-                out_strides[i] = symbolic.int_floor(out_strides[i], s)
+                out_strides[i] = symbolic.py_floor(out_strides[i], s)
 
     return shape, strides, axes, out_shape, out_strides
 
@@ -316,7 +316,7 @@ def get_reduction_schedule(
         if use_mini_warps and (shape[contiguous_dimension] <= 16) == True:
             # we turn on mini_warps
             schedule.mini_warps = True
-            schedule.num_mini_warps = symbolic.int_floor(warp_size, shape[contiguous_dimension])
+            schedule.num_mini_warps = symbolic.py_floor(warp_size, shape[contiguous_dimension])
             # we now use 16 * schedule.num_mini_warps threads to compute 1 output element
             schedule.block = [16, shape[contiguous_dimension]]
             schedule.shared_mem_size = shape[contiguous_dimension]

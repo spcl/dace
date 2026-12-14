@@ -793,7 +793,7 @@ class BestEffortLoopPeeling(ppl.Pass):
 
         BOTH the floor and the ceil are returned because which of the two leaves both sides
         provably disjoint depends on the parity of the trip count, and the caller MEASURES rather
-        than guesses. Both are spelled ``int_floor`` (``ceil(a, b) == int_floor(a + b - 1, b)``) so
+        than guesses. Both are spelled ``py_floor`` (``ceil(a, b) == py_floor(a + b - 1, b)``) so
         no bare rational reaches the C printer, which distributes such an ``Add`` and truncates each
         term on its own -- a split point that would then disagree with the one just proven safe.
         """
@@ -832,7 +832,7 @@ class BestEffortLoopPeeling(ppl.Pass):
         if sol is None:
             return ()
         num, den = sol
-        return (symbolic.int_floor(num, den), symbolic.int_floor(num + den - 1, den))
+        return (symbolic.py_floor(num, den), symbolic.py_floor(num + den - 1, den))
 
     def _broadcast_conflict_split_points(self, loop: LoopRegion):
         """Iteration values ``x`` where a loop-invariant *broadcast read* collides
@@ -1152,7 +1152,7 @@ class BestEffortLoopPeeling(ppl.Pass):
     def _nonneg_in_loop(self, loop: LoopRegion, expr) -> bool:
         """Whether ``expr >= 0`` holds, unconditionally (:meth:`_provably_nonneg`) or from the
         nonnegative-symbol contract and floor/ceil bounds (:meth:`provably_nonneg_symbolic`, the ``x =
-        int_floor(N, 2)`` split points). A large trip count is not assumed: a split point ``N - 3`` lies below
+        py_floor(N, 2)`` split points). A large trip count is not assumed: a split point ``N - 3`` lies below
         the start of a loop that runs once, and ``[x + 1, end]`` would then run an iteration the loop never had."""
         if self._provably_nonneg(expr):
             return True
@@ -1188,7 +1188,7 @@ class BestEffortLoopPeeling(ppl.Pass):
 
         # A ``CodeBlock`` condition is PYTHON (``and``, not ``&&``), and the relation is rendered by
         # sympy's own printer -- not ``sym2cpp``, whose C ``/`` would turn an ``N // 2`` split point
-        # into a true division. ``int_floor`` and friends round-trip through ``pystr_to_symbolic``.
+        # into a true division. ``py_floor`` and friends round-trip through ``pystr_to_symbolic``.
         condition = " and ".join(f"({r})" for r in sorted(relations, key=str))
 
         def parallelize(par_loop, par_region, _owner):
@@ -1436,8 +1436,8 @@ class BestEffortLoopPeeling(ppl.Pass):
 
         This discharges the range-membership relations of an index-set split whose split point is
         a floor/ceil of a nonnegative loop bound -- the archetype being the ``a[N // 2]`` broadcast
-        conflict of ``s1113``, split at ``x = int_floor(N, 2)``. Both membership sides
-        (``0 <= int_floor(N, 2)`` and ``int_floor(N, 2) <= N``) hold for all ``N >= 0``, so the
+        conflict of ``s1113``, split at ``x = py_floor(N, 2)``. Both membership sides
+        (``0 <= py_floor(N, 2)`` and ``py_floor(N, 2) <= N``) hold for all ``N >= 0``, so the
         guard is redundant and the split applies unconditionally.
 
         The rounding relaxation itself lives in :func:`dace.symbolic.provably_nonnegative`, which

@@ -3,7 +3,7 @@
 
 ``a[i] = a[LEN_1D // 2] + b[i]`` broadcasts one element across the whole loop, so the read
 ``a[N // 2]`` conflicts with the write ``a[i]`` at exactly one iteration. ``BestEffortLoopPeeling``
-index-set-splits the loop at ``x = int_floor(N, 2)`` to carve that iteration out, which needs
+index-set-splits the loop at ``x = py_floor(N, 2)`` to carve that iteration out, which needs
 :meth:`BestEffortLoopPeeling._split_loop_at`'s range-membership contract.
 
 Historically both membership sides were left unproven -- ``_provably_nonneg`` only decides concrete
@@ -18,10 +18,10 @@ Two things close it, both pinned here:
    not the stricter ``x <= end`` -- at ``x == end + 1`` the ``before`` segment is exactly the whole
    loop and the clamped middle singleton and ``after`` are both empty.
 2. :meth:`BestEffortLoopPeeling.provably_nonneg_symbolic` discharges the resulting two sides,
-   ``0 <= int_floor(N, 2)`` and ``int_floor(N, 2) <= N``, from the canonicalization
+   ``0 <= py_floor(N, 2)`` and ``py_floor(N, 2) <= N``, from the canonicalization
    nonnegative-symbol contract plus the floor/ceil bounds. Both hold for EVERY ``N >= 0``.
 
-The distinction matters exactly at ``N == 0``: ``int_floor(0,2) = 0 <= end = -1`` is FALSE, so the
+The distinction matters exactly at ``N == 0``: ``py_floor(0,2) = 0 <= end = -1`` is FALSE, so the
 stricter bound is genuinely not always-true and must not be "proven". The loosened ``x <= end + 1``
 IS always-true, and the split is correct at ``N == 0`` because every segment is then empty. The
 edge-``N`` value test below pins that, so the closure rests on a bound that actually holds rather
@@ -78,14 +78,14 @@ def _guarded_fallback_loops(sdfg) -> int:
 
 # Reproducer: Fix five canonicalization miscompiles and close guarded-parallel fallbacks (ce6403bce4)
 def test_provably_nonneg_symbolic_discharges_the_floor_membership_sides():
-    """Both sides of the ``x = int_floor(N, 2)`` membership hold for every ``N >= 0``."""
+    """Both sides of the ``x = py_floor(N, 2)`` membership hold for every ``N >= 0``."""
     peel = BestEffortLoopPeeling(peel_limit=4)
     n = dace.symbolic.pystr_to_symbolic("LEN_1D")
-    x = dace.symbolic.pystr_to_symbolic("int_floor(LEN_1D, 2)")
-    # after side: start <= x, i.e. int_floor(N, 2) - 0 >= 0.
+    x = dace.symbolic.pystr_to_symbolic("py_floor(LEN_1D, 2)")
+    # after side: start <= x, i.e. py_floor(N, 2) - 0 >= 0.
     facts = dace.symbolic.contract_facts(n)  # the facts at a loop of ``LEN_1D`` iterations
     assert peel.provably_nonneg_symbolic(x, facts) is True
-    # before side against the TRUE bound: x <= end + 1, i.e. (N-1) + 1 - int_floor(N, 2) >= 0.
+    # before side against the TRUE bound: x <= end + 1, i.e. (N-1) + 1 - py_floor(N, 2) >= 0.
     assert peel.provably_nonneg_symbolic((n - 1) + 1 - x, facts) is True
 
 
@@ -94,7 +94,7 @@ def test_provably_nonneg_symbolic_rejects_the_over_strict_bound_and_false_claims
     """Soundness: the prover must NOT prove things that are false for some nonnegative ``N``."""
     peel = BestEffortLoopPeeling(peel_limit=4)
     n = dace.symbolic.pystr_to_symbolic("LEN_1D")
-    x = dace.symbolic.pystr_to_symbolic("int_floor(LEN_1D, 2)")
+    x = dace.symbolic.pystr_to_symbolic("py_floor(LEN_1D, 2)")
     # The STRICTER (historical) bound ``x <= end`` is genuinely false at N == 0 (0 <= -1), so it
     # must stay unproven -- this is what forces the closure onto the correct ``x <= end + 1``.
     k = dace.symbolic.pystr_to_symbolic("KOFF")
@@ -122,9 +122,9 @@ def test_split_range_relations_are_fully_discharged():
     # A broadcast conflict is one iteration wide, so this is the carve-a-singleton family, not the
     # two-way range-guard split (715dfeb83).
     assert middle_singleton is True, "broadcast-conflict split must carve the single conflicting iteration"
-    # The split point is the broadcast index itself, int_floor(LEN_1D, 2).
-    assert dace.symbolic.simplify(x - dace.symbolic.pystr_to_symbolic("int_floor(LEN_1D, 2)")) == 0, (
-        f"split point should be int_floor(LEN_1D, 2), got {x}"
+    # The split point is the broadcast index itself, py_floor(LEN_1D, 2).
+    assert dace.symbolic.simplify(x - dace.symbolic.pystr_to_symbolic("py_floor(LEN_1D, 2)")) == 0, (
+        f"split point should be py_floor(LEN_1D, 2), got {x}"
     )
     # Compared through the same untagged parse path as ``x`` above, so the assumption-tagged
     # symbol copies cancel (the module-level ``LEN_1D`` carries ``nonnegative=True``).
@@ -152,7 +152,7 @@ def test_broadcast_split_is_bit_exact_including_the_edge_trip_counts(n):
     """The unconditionally-split form reproduces the sequential result BIT-EXACTLY.
 
     ``n`` in ``{0, 1}`` are the cases the dropped guard used to divert to the sequential fallback
-    (``int_floor(n,2) <= n-1`` is false at 0 and only just holds at 1): the split must compute them
+    (``py_floor(n,2) <= n-1`` is false at 0 and only just holds at 1): the split must compute them
     correctly with no guard at all. There is no reduction here, so equality is exact, not just
     close -- any reassociation would be a real miscompile.
     """

@@ -885,7 +885,9 @@ def index_read_injective(subscript: ast.AST, region: LoopRegion) -> bool:
     if scale.is_nonzero:
         return True
     end = loop_analysis.get_loop_end(region)
-    return end is not None and any(str(call.args[1]) == str(scale) for call in end.atoms(symbolic.int_floor))
+    return end is not None and any(
+        str(call.args[1]) == str(scale) for call in end.atoms(symbolic.py_floor, symbolic.int_floor)
+    )
 
 
 def _classify_index_slice(desc: data.Array, dim_nodes: list[ast.AST], region: LoopRegion) -> ScatterIndexSlice | None:
@@ -921,7 +923,7 @@ def _classify_index_slice(desc: data.Array, dim_nodes: list[ast.AST], region: Lo
     if symbolic.simplify(elem_stride - 1) != 0:
         return None  # not contiguous -- unsafe for the flat-pointer conflict-check scan
 
-    extent = symbolic.simplify(symbolic.int_floor(end - init, lstride) + 1)
+    extent = symbolic.simplify(symbolic.py_floor(end - init, lstride) + 1)
     offset = symbolic.simplify(coeff * init + const)
     fixed: dict[int, str] = {d: astutils.unparse(node) for d, node in enumerate(dim_nodes) if d != dim}
     return ScatterIndexSlice(dim=dim, offset=str(offset), extent=str(extent), stride="1", fixed=fixed)
@@ -1364,7 +1366,7 @@ def joint_scatter_key(
     lstride = loop_analysis.get_loop_stride(loop)
     if init is None or end is None or lstride is None:
         return None
-    trip = symbolic.simplify(symbolic.int_floor(end - init, lstride) + 1)
+    trip = symbolic.simplify(symbolic.py_floor(end - init, lstride) + 1)
     desc = sdfg.arrays[write.target]
     active_map_dims, kept_target_dims, row_dims = project_independent_map_dims(plan, loop, write)
     key_strides, domain = compact_projected_layout(desc, kept_target_dims)

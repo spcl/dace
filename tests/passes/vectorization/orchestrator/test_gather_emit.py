@@ -76,7 +76,7 @@ def test_data_gather_with_elementwise_input_matches_reference(n):
 
 @pytest.mark.parametrize("n", [16, 17])
 def test_structured_int_floor_replication_matches_reference(n):
-    """``b[i // 2]`` (int_floor replication, STRUCTURED) lowers to a gather over
+    """``b[i // 2]`` (py_floor replication, STRUCTURED) lowers to a gather over
     a per-lane index map built by substitution and matches the reference."""
     rng = np.random.default_rng(seed=n)
     b = rng.random(n)

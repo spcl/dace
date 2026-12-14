@@ -45,6 +45,17 @@ def test_int_floor_is_at_most_the_quotient():
     assert ask("positive", "int_floor(N, 8) - N/8") is False
 
 
+def test_only_py_floor_is_bounded_without_a_sign():
+    """``N/8 - floor(N/8)`` is in [0, 1) for every integer ``N``, but C's truncation of a negative ``N`` rounds up."""
+    n = symbolic.symbol("N", dace.int64)
+    facts = symbolic.Facts((), frozenset({"N"}))
+    nonnegative = symbolic.Predicate.NONNEGATIVE
+    floored = symbolic.predicate_relation(nonnegative, n / 8 - symbolic.py_floor(n, 8))
+    truncated = symbolic.predicate_relation(nonnegative, n / 8 - symbolic.int_floor(n, 8))
+    assert symbolic.ask(floored, facts) is symbolic.Truth.TRUE
+    assert symbolic.ask(truncated, facts) is symbolic.Truth.UNKNOWN
+
+
 # Reproducer: symbolic.ask bounds Min, Max and the rounding heads; the divide fix mints DaCe's int_floor (772101470e)
 def test_floor_ceiling_and_mod():
     assert ask("nonnegative", "ceiling(N/3) - N/3") is True
@@ -63,15 +74,16 @@ def test_an_unbounded_symbol_stays_undecided():
 def test_int_floor_and_int_ceil_know_their_sign():
     n = dace.symbol("n")
     assert ask("nonnegative", symbolic.int_floor(n, 4), positive=frozenset({"n"})) is True
+    assert ask("nonnegative", symbolic.py_floor(n, 4), positive=frozenset({"n"})) is True
     assert ask("positive", symbolic.int_ceil(n, 4), positive=frozenset({"n"})) is True
 
 
 # Reproducer: symbolic.ask bounds Min, Max and the rounding heads; the divide fix mints DaCe's int_floor (772101470e)
-def test_divide_fix_writes_dace_int_floor():
-    """The printing fix that turns ``tid * (1/2)`` into a floor division mints DaCe's ``int_floor``, which
+def test_divide_fix_writes_dace_py_floor():
+    """The printing fix that turns ``tid * (1/2)`` into a floor division mints DaCe's ``py_floor``, which
     carries integrality and sign, not an undefined function of the same name."""
     fixed = symbolic.sympy_divide_fix(symbolic.pystr_to_symbolic("tid/2"))
-    assert isinstance(fixed, symbolic.int_floor), type(fixed)
+    assert isinstance(fixed, symbolic.py_floor), type(fixed)
     assert fixed.is_integer is True
 
 
@@ -87,8 +99,9 @@ if __name__ == "__main__":
     test_max_bounds_from_below()
     test_int_ceil_is_at_most_one_above_the_quotient()
     test_int_floor_is_at_most_the_quotient()
+    test_only_py_floor_is_bounded_without_a_sign()
     test_floor_ceiling_and_mod()
     test_an_unbounded_symbol_stays_undecided()
     test_int_floor_and_int_ceil_know_their_sign()
-    test_divide_fix_writes_dace_int_floor()
+    test_divide_fix_writes_dace_py_floor()
     test_an_undefined_symbol_has_no_bounds()

@@ -161,7 +161,7 @@ def test_python_int_becomes_the_sympy_integer_sympy_would_return(monkeypatch: py
         sympy.Symbol("N") / 2,
         sympy.Mod(sympy.Symbol("N"), 2),
         sympy.Min(sympy.Symbol("N"), sympy.Symbol("M")),
-        dace.symbolic.int_floor(sympy.Symbol("N"), 2),
+        dace.symbolic.py_floor(sympy.Symbol("N"), 2),
     ],
     ids=str,
 )

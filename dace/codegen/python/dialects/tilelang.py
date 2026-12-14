@@ -230,7 +230,7 @@ class TileLang(Dialect):
     module = "T"
     body_depth = 2
     functions = {
-        "int_floor": "T.floordiv",
+        "py_floor": "T.floordiv",
         "py_mod": "T.floormod",
         "c_mod": "T.truncmod",
         "int_ceil": "T.ceildiv",

@@ -59,6 +59,7 @@ INTEGRAL_OPERATIONS = (
     sympy.ceiling,
     sympy.Mod,
     dace.symbolic.int_floor,
+    dace.symbolic.py_floor,
     dace.symbolic.int_ceil,
     dace.symbolic.CMod,
 )

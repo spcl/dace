@@ -322,7 +322,7 @@ def trip_count(
     sdfg: SDFG,
 ) -> symbolic.SymbolicType:
     """How often ``loop`` over the inclusive ``[start, end]`` runs; an empty range runs it zero times."""
-    trip = symbolic.simplify(symbolic.int_floor(end - start, stride) + 1)
+    trip = symbolic.simplify(symbolic.py_floor(end - start, stride) + 1)
     return trip if loop_analysis.provably_runs(loop, 0, sdfg.facts()) else sympy.Max(0, trip)
 
 
@@ -483,7 +483,7 @@ def _replace_loop_with_closed_form(
 
 def trip_index(loop: LoopRegion, start: symbolic.SymbolicType, stride: symbolic.SymbolicType) -> symbolic.SymbolicType:
     """Trip index ``t`` of the iteration running with ``loop_variable``: ``loop_var == start + t*stride``."""
-    return symbolic.simplify(symbolic.int_floor(symbolic.pystr_to_symbolic(loop.loop_variable) - start, stride))
+    return symbolic.simplify(symbolic.py_floor(symbolic.pystr_to_symbolic(loop.loop_variable) - start, stride))
 
 
 class ReplaceConnectorWithClosedForm(ast.NodeTransformer):
@@ -948,7 +948,7 @@ def materialize_derived_value(
     if end is None:
         return
     start, stride = loop_analysis.get_init_assignment(loop), loop_analysis.get_loop_stride(loop)
-    last = end if start is None or stride is None else start + symbolic.int_floor(end - start, stride) * stride
+    last = end if start is None or stride is None else start + symbolic.py_floor(end - start, stride) * stride
     post_val = symbolic.symstr(rhs_expr.subs(symbolic.pystr_to_symbolic(loop.loop_variable), last))
     dsym_post = parent.add_state(loop.label + "_dsym_post")
     for oe in list(parent.out_edges(loop)):
@@ -1094,7 +1094,7 @@ def stepped_total(
         return numerator
     if not denominator.is_Integer:
         return None
-    return symbolic.int_floor(sympy.expand(numerator), denominator)
+    return symbolic.py_floor(sympy.expand(numerator), denominator)
 
 
 def iedge_body_offset(loop: LoopRegion, iv_edge: Any, sym_name: str, norm_iter: Any) -> Any | None:

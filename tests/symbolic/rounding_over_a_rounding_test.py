@@ -2,7 +2,7 @@
 """A rounding whose DENOMINATOR is itself a rounding call.
 
 ``sympy_intdiv_fix`` normalizes a sympy ``ceiling`` / ``floor`` into DaCe's ``int_ceil`` /
-``int_floor``, whose C++ spelling is an integer division that rounds the way the node names. The
+``py_floor``, whose C++ spelling is an integer division that rounds the way the node names. The
 arms that recognize a rounding call inside the expression have to be built from the REAL
 ``dace.symbolic.int_ceil`` class: ``sympy.Function('int_ceil')`` is an undefined function that
 prints identically and reports the same ``.func`` name, but is a different class, so a pattern
@@ -23,31 +23,31 @@ import sympy
 
 import dace
 from dace.subsets import Range
-from dace.symbolic import int_ceil, int_floor, symbol, sympy_intdiv_fix, symstr
+from dace.symbolic import int_ceil, py_floor, symbol, sympy_intdiv_fix, symstr
 
 N = symbol("N")
 M = symbol("M")
 T = symbol("T")
 
 #: All four combinations of an outer rounding over an inner one, with a bare symbol on top. The
-#: first two are what the deleted ``ceiling(a / int_ceil(c, d))`` and ``floor(a / int_floor(c, d))``
+#: first two are what the deleted ``ceiling(a / int_ceil(c, d))`` and ``floor(a / py_floor(c, d))``
 #: arms used to carry; the last two never had an arm at all, because every dedicated arm named the
 #: SAME head on both sides.
 SYMBOL_NUMERATOR = [
     (sympy.ceiling(N / int_ceil(M, T)), int_ceil(N, int_ceil(M, T))),
-    (sympy.floor(N / int_floor(M, T)), int_floor(N, int_floor(M, T))),
-    (sympy.ceiling(N / int_floor(M, T)), int_ceil(N, int_floor(M, T))),
-    (sympy.floor(N / int_ceil(M, T)), int_floor(N, int_ceil(M, T))),
+    (sympy.floor(N / py_floor(M, T)), py_floor(N, py_floor(M, T))),
+    (sympy.ceiling(N / py_floor(M, T)), int_ceil(N, py_floor(M, T))),
+    (sympy.floor(N / int_ceil(M, T)), py_floor(N, int_ceil(M, T))),
 ]
 
 #: The same four with a composite numerator -- a range chunked over a block size. Neither the
 #: symbol-numerator shape nor the symbol-denominator shape, so these went through the deleted
-#: ``e / int_ceil(c, d)`` and ``e / int_floor(c, d)`` arms, or through nothing at all.
+#: ``e / int_ceil(c, d)`` and ``e / py_floor(c, d)`` arms, or through nothing at all.
 COMPOSITE_NUMERATOR = [
     (sympy.ceiling((N - 2) / int_ceil(N - 2, T)), int_ceil(N - 2, int_ceil(N - 2, T))),
-    (sympy.floor((N - 2) / int_floor(M, T)), int_floor(N - 2, int_floor(M, T))),
-    (sympy.ceiling((N - 2) / int_floor(M, T)), int_ceil(N - 2, int_floor(M, T))),
-    (sympy.floor((N - 2) / int_ceil(M, T)), int_floor(N - 2, int_ceil(M, T))),
+    (sympy.floor((N - 2) / py_floor(M, T)), py_floor(N - 2, py_floor(M, T))),
+    (sympy.ceiling((N - 2) / py_floor(M, T)), int_ceil(N - 2, py_floor(M, T))),
+    (sympy.floor((N - 2) / int_ceil(M, T)), py_floor(N - 2, int_ceil(M, T))),
 ]
 
 #: Names the outer rounding then the inner one, so a failure says which pair broke.
@@ -91,7 +91,7 @@ def test_no_libm_rounding_call_reaches_cpp_for_an_integer_division(expr):
     """
     emitted = symstr(sympy_intdiv_fix(expr), cpp_mode=True)
     assert "ceil(" not in emitted.replace("int_ceil(", ""), emitted
-    assert "floor(" not in emitted.replace("int_floor(", "").replace("py_floor(", ""), emitted
+    assert "floor(" not in emitted.replace("py_floor(", "").replace("py_floor(", ""), emitted
 
 
 @pytest.mark.parametrize("expr", [sympy.floor(sympy.sin(N)), sympy.ceiling(sympy.sin(N))], ids=["floor", "ceiling"])
@@ -99,14 +99,14 @@ def test_a_rounding_with_nothing_to_divide_by_is_not_an_integer_division(expr):
     """The ``b != 1`` guard on the denominator, which widening the Wild must not cost.
 
     A Wild that admits ``1`` matches ``floor(e / b)`` against ``floor(sin(N))`` with ``b = 1`` and
-    rewrites it to ``int_floor(sin(N), 1)``, which prints as a division by one -- the rounding
+    rewrites it to ``py_floor(sin(N), 1)``, which prints as a division by one -- the rounding
     silently dropped (spcl/dace#2524). ``sin`` is a genuinely floating quantity, so the rounding
     here is real work, not a normalization artefact.
     """
     normalized = sympy_intdiv_fix(expr)
     assert normalized == expr, normalized
     assert not normalized.find(int_ceil), normalized
-    assert not normalized.find(int_floor), normalized
+    assert not normalized.find(py_floor), normalized
 
 
 #: Denominators the normalizer still gets wrong, with a witness point for each. Recorded rather
@@ -159,7 +159,7 @@ def trip_count_sdfg(inner) -> dace.SDFG:
     return sdfg
 
 
-@pytest.mark.parametrize("inner", [int_ceil, int_floor], ids=["over_ceil", "over_floor"])
+@pytest.mark.parametrize("inner", [int_ceil, py_floor], ids=["over_ceil", "over_floor"])
 @pytest.mark.parametrize("n,m,t", [(13, 4, 2), (100, 7, 3), (5, 4, 2), (17, 5, 2)])
 def test_a_rounding_over_a_rounding_range_end_compiles_and_counts(inner, n, m, t):
     """End to end: the loop compiles as an ``omp for`` and runs the arithmetic trip count.
@@ -184,5 +184,5 @@ if __name__ == "__main__":
         test_no_libm_rounding_call_reaches_cpp_for_an_integer_division(case[0])
     for expr in (sympy.floor(sympy.sin(N)), sympy.ceiling(sympy.sin(N))):
         test_a_rounding_with_nothing_to_divide_by_is_not_an_integer_division(expr)
-    for inner in (int_ceil, int_floor):
+    for inner in (int_ceil, py_floor):
         test_a_rounding_over_a_rounding_range_end_compiles_and_counts(inner, 13, 4, 2)

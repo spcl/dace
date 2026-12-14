@@ -515,7 +515,7 @@ class GenericSMemlet(SeparableMemletPattern):
             if node_rs != 1:
                 # Built on the symbols themselves: a string round trip re-parses them at the default dtype.
                 rb_sym, re_sym, rs_sym = (symbolic.pystr_to_symbolic(x) for x in (node_rb, node_re, node_rs))
-                pos_lastindex = rb_sym + symbolic.int_floor(re_sym - rb_sym, rs_sym) * rs_sym
+                pos_lastindex = rb_sym + symbolic.py_floor(re_sym - rb_sym, rs_sym) * rs_sym
                 neg_firstindex = pos_lastindex
 
             if isinstance(dim_exprs, list):
@@ -576,7 +576,7 @@ def trend_of(expr: sympy.Expr, param: sympy.Symbol, facts: symbolic.Facts) -> Tr
         return Trend.INCREASING
     if isinstance(expr, (sympy.Add, sympy.Min, sympy.Max)):
         return combined_trend([trend_of(arg, param, facts) for arg in expr.args])
-    if isinstance(expr, (symbolic.int_floor, symbolic.int_ceil)):
+    if isinstance(expr, (symbolic.py_floor, symbolic.int_floor, symbolic.int_ceil)):
         numerator, denominator = cast(tuple[sympy.Expr, sympy.Expr], expr.args)
         if denominator.has(param) or not symbolic.provably_le(sympy.Integer(1), denominator, facts):
             return Trend.UNKNOWN

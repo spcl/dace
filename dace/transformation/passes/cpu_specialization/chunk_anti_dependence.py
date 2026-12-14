@@ -568,7 +568,7 @@ class ChunkAntiDependence(ppl.Pass):
         tail_entry.map.range = subsets.Range([(first, chunk_end, 1)])
         # Off the OUTER chunk parameter, whose stride is C, not off the inner index, whose bounds are a Min and a
         # Max that no division would survive.
-        chunk_id = symbolic.int_floor(symbolic.pystr_to_symbolic(tail_outer.map.params[0]) - (lo + offset), chunk)
+        chunk_id = symbolic.py_floor(symbolic.pystr_to_symbolic(tail_outer.map.params[0]) - (lo + offset), chunk)
         self._redirect_to_seam(
             tail,
             snap,

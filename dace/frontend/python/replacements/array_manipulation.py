@@ -609,7 +609,7 @@ def pad(pv: ProgramVisitor, sdfg: SDFG, state: SDFGState, arr: str, pad_width, m
     # boundary: the fill opens none of its own unless it promoted a size.
     state = step_state(pv, pv.last_block)
     # symstr, not str: a width like ``k // 2`` prints as sympy's ``floor(k/2)`` under str and
-    # comes back a rational, where the subset parser wants ``int_floor``.
+    # comes back a rational, where the subset parser wants ``py_floor``.
     interior = ", ".join(
         f"{symbolic.symstr(lo)}:{symbolic.symstr(lo + extent)}" for extent, (lo, _) in zip(desc.shape, widths)
     )
@@ -845,7 +845,7 @@ def reshape(
         raise ValueError("can only specify one unknown dimension")
     if unknown:
         known = data._prod([s for i, s in enumerate(newshape) if i != unknown[0]])
-        newshape[unknown[0]] = symbolic.int_floor(data._prod(desc.shape), known)
+        newshape[unknown[0]] = symbolic.py_floor(data._prod(desc.shape), known)
     undecided = False
     if strides is None:
         # numpy's own rule: a view exactly when the new shape factors into the source's
@@ -982,13 +982,13 @@ def view(pv: ProgramVisitor, sdfg: SDFG, state: SDFGState, arr: str, dtype, type
     # Also, keep in mind that `old_size * (orig_bytes // view_bytes)` is different.
     # E.g., if `orig_bytes == 1 and view_bytes == 2`: `old_size * (1 // 2) == old_size * 0`.
     newshape = list(desc.shape)
-    # int_floor, never `//`: on a symbolic stride `//` builds sympy `floor(expr / d)`, whose argument
-    # sym2cpp prints WITHOUT the floor, leaving each term of the sum to truncate on its own.
+    # py_floor (Python's `//`) of the whole sum: sympy `floor(expr / d)` would split it into terms that each
+    # truncate on their own. Strides and sizes need not be provably nonnegative here, so no C `int_floor`.
     newstrides = [
-        symbolic.int_floor(s * orig_bytes, view_bytes) if i != contigdim else s for i, s in enumerate(desc.strides)
+        symbolic.py_floor(s * orig_bytes, view_bytes) if i != contigdim else s for i, s in enumerate(desc.strides)
     ]
     # don't use `*=`, because it will break the bracket
-    newshape[contigdim] = symbolic.int_floor(newshape[contigdim] * orig_bytes, view_bytes)
+    newshape[contigdim] = symbolic.py_floor(newshape[contigdim] * orig_bytes, view_bytes)
 
     newarr, _ = sdfg.add_view(
         arr,
@@ -997,7 +997,7 @@ def view(pv: ProgramVisitor, sdfg: SDFG, state: SDFGState, arr: str, dtype, type
         storage=desc.storage,
         strides=newstrides,
         allow_conflicts=desc.allow_conflicts,
-        total_size=symbolic.int_floor(desc.total_size_in_bytes, view_bytes),
+        total_size=symbolic.py_floor(desc.total_size_in_bytes, view_bytes),
         may_alias=desc.may_alias,
         alignment=desc.alignment,
         find_new_name=True,
@@ -1480,7 +1480,7 @@ def _split_core(
 
         # Sequence is not given, compute sections
         # Mimic behavior of array_split in numpy: Sections are [s+1 x N%s], s, ..., s
-        size = symbolic.int_floor(desc.shape[axis], indices_or_sections)
+        size = symbolic.py_floor(desc.shape[axis], indices_or_sections)
         remainder = symbolic.simplify(desc.shape[axis] % indices_or_sections, facts)
         sections = []
         offset = 0

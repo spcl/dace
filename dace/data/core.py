@@ -44,7 +44,7 @@ def _restate(expr: Any, replacements: dict[str, sp.Basic] | None) -> Any:
 
 def same_extent(first: Any, second: Any) -> bool:
     """Whether two extents are one value. One extent can reach a descriptor through an annotation and through a
-    symbol mapping in two spellings -- ``//`` as ``__int_floor`` or ``int_floor``, a symbol with or without the
+    symbol mapping in two spellings -- Python's ``//`` as ``py_floor`` or sympy ``floor``, a symbol with or without the
     assumptions it was declared with -- which plain ``==`` keeps apart; ``symbolic.equal`` compares by name."""
     if first == second:
         return True

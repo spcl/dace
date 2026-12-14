@@ -1,5 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
-"""A redundant copy whose extent is spelled ``floor`` in the descriptor and ``int_floor`` in the memlet still folds."""
+"""A redundant copy whose extent is spelled ``floor`` in the descriptor and ``py_floor`` in the memlet still folds."""
 
 import numpy as np
 
@@ -12,10 +12,10 @@ N = dace.symbol("N")
 K = dace.symbol("K")
 #: Python's ``//`` on an expression: sympy ``floor``, as a shape annotation spells it.
 EXTENT = (N - 7) // 2 + 1
-#: The parser's ``//``: ``int_floor``, as a memlet string spells it.
-RANGE = "0:(N - 7) // 2 + 1"
-#: The same extent declared through the parser: ``int_floor`` in a descriptor.
-PARSED_EXTENT = "(N - 7) // 2 + 1"
+#: The parser's ``py_floor``, as a memlet string spells it.
+RANGE = "0:py_floor(N - 7, 2) + 1"
+#: The same extent declared through the parser: ``py_floor`` in a descriptor.
+PARSED_EXTENT = "py_floor(N - 7, 2) + 1"
 #: ``N`` for which ``EXTENT`` is 8.
 SIZE = 21
 
@@ -70,7 +70,7 @@ def test_redundant_second_array_folds_a_copy_spelled_with_int_floor():
 
 # Reproducer: Extents compared by value at every view and transient removal site; counterexamples fixed;... (cc45541710)
 def test_a_copy_between_shapes_spelled_two_ways_is_no_reshape():
-    """``t`` declared ``int_floor``, ``B`` declared ``floor``: one shape, so ``t`` is removed, not turned into a View."""
+    """``t`` declared ``py_floor``, ``B`` declared ``floor``: one shape, so ``t`` is removed, not turned into a View."""
     sdfg, state = copy_sdfg("redundant_array_floor_spelling_no_reshape", True, transient_extent=PARSED_EXTENT)
     assert sdfg.apply_transformations(RedundantArray) == 1
     sdfg.validate()
@@ -80,7 +80,7 @@ def test_a_copy_between_shapes_spelled_two_ways_is_no_reshape():
 
 def view_into_array_sdfg(name: str, view_first: bool) -> dace.SDFG:
     """``map(2x) -> v -> B`` (``v`` a View of ``B``) when ``view_first``, else ``A -> v -> map(2x) -> B`` (``v`` a View
-    of ``A``); the View is declared ``floor``, the array it views ``int_floor``."""
+    of ``A``); the View is declared ``floor``, the array it views ``py_floor``."""
     sdfg = dace.SDFG(name)
     sdfg.add_array("A", [PARSED_EXTENT if not view_first else EXTENT], dace.float64)
     sdfg.add_array("B", [PARSED_EXTENT if view_first else EXTENT], dace.float64)
@@ -129,7 +129,7 @@ def test_a_view_read_from_its_array_whose_shape_is_spelled_floor_is_removed():
 
 # Reproducer: Extents compared by value at every view and transient removal site; counterexamples fixed;... (cc45541710)
 def test_a_whole_view_spelled_floor_before_a_library_node_is_removed():
-    """``v`` is all of ``A``, its extent spelled ``floor`` against ``A``'s ``int_floor``: an identity view, which a
+    """``v`` is all of ``A``, its extent spelled ``floor`` against ``A``'s ``py_floor``: an identity view, which a
     library node reads exactly as it read the View."""
     sdfg = dace.SDFG("remove_slice_view_floor_spelling")
     sdfg.add_array("A", [PARSED_EXTENT], dace.float64)
@@ -153,7 +153,7 @@ def test_a_whole_view_spelled_floor_before_a_library_node_is_removed():
 
 # Reproducer: Extents compared by value at every view and transient removal site; counterexamples fixed;... (cc45541710)
 def test_a_staging_copy_spelled_with_int_floor_is_folded():
-    """``t = src[n, :]`` inside a map, ``t`` declared ``floor`` and the copy written ``int_floor``: the copy covers
+    """``t = src[n, :]`` inside a map, ``t`` declared ``floor`` and the copy written ``py_floor``: the copy covers
     ``t`` and keeps its one dimension, so the readers take ``src``."""
     sdfg = dace.SDFG("staged_gather_floor_spelling")
     sdfg.add_array("src", [K, EXTENT], dace.float64)

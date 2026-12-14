@@ -16,7 +16,7 @@ from dace import nodes, subsets, symbolic
 from dace.sdfg import memlet_utils as mu
 
 IT, MP, H = (dace.symbol(name, dace.int64) for name in ("it", "mp", "H"))
-FH = symbolic.int_floor(H - MP, MP)
+FH = symbolic.py_floor(H - MP, MP)
 
 
 def evaluate(expr, values: dict[str, int]) -> int:
@@ -98,8 +98,8 @@ def test_a_symbolic_step_whose_size_is_only_equal_mathematically():
     dst, expected, subsets = copy_through_map(
         [2, 3, H, H],
         [2, 3, FH + 1, FH + 1],
-        "0:2, 0:3, it:it+mp*int_floor(H-mp, mp)+1:mp, it:it+mp*int_floor(H-mp, mp)+1:mp",
-        "0:2, 0:3, 0:int_floor(H-mp, mp)+1, 0:int_floor(H-mp, mp)+1",
+        "0:2, 0:3, it:it+mp*py_floor(H-mp, mp)+1:mp, it:it+mp*py_floor(H-mp, mp)+1:mp",
+        "0:2, 0:3, 0:py_floor(H-mp, mp)+1, 0:py_floor(H-mp, mp)+1",
         values,
     )
 

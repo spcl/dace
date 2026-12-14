@@ -43,7 +43,7 @@ def capped(node: StateScan, target: int):
     span = symbolic.pystr_to_symbolic(node.end) - symbolic.pystr_to_symbolic(node.begin)
     bound = symbolic.int_ceil(span, MIN_CHUNK_ITERATIONS)
     if node.kind is StateScanKind.FINITE:
-        bound = sympy.Min(bound, symbolic.int_floor(MAX_TABLE_ENTRIES, symbolic.pystr_to_symbolic(node.count)))
+        bound = sympy.Min(bound, symbolic.py_floor(MAX_TABLE_ENTRIES, symbolic.pystr_to_symbolic(node.count)))
     chunks = sympy.Min(target, sympy.Max(2, bound))
     # SymPy's construction cache can hand back an equal expression over a same-named symbol of another dtype: put the
     # node's own instances back (``xreplace``; ``subs`` sees the two as equal and keeps the stale one)

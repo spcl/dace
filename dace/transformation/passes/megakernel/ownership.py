@@ -244,7 +244,7 @@ def own_stride(
         entry.map.range = subsets.Range([(begin + (thread - begin - rest) % count, end, count)])
         return entry
     # The blocks ``q`` of the thread that overlap ``begin:end``, and the part of each inside it
-    first, last = symbolic.int_floor(begin + rest, block), symbolic.int_floor(end + rest, block)
+    first, last = symbolic.py_floor(begin + rest, block), symbolic.py_floor(end + rest, block)
     q = symbolic.pystr_to_symbolic(BLOCK_INDEX)
     entry.map.params = [BLOCK_INDEX, fastest]
     entry.map.range = subsets.Range(

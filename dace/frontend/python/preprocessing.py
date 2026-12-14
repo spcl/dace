@@ -1808,19 +1808,23 @@ def rename_locals_shadowing_closure_symbols(src_ast: ast.AST, closure: dict[str,
         node.id = renames.get(node.id, node.id)
 
 
-class ModuloConverter(ast.NodeTransformer):
-    """Rewrites Python's ``a % b`` to ``PyMod(a, b)``, since a bare ``%`` in an SDFG is C's."""
+class FlooredDivisionConverter(ast.NodeTransformer):
+    """Rewrites Python's ``a % b`` to ``PyMod(a, b)`` and ``a // b`` to ``PyFloor(a, b)``, since a bare ``%`` in an
+    SDFG is C's and a bare ``//`` in a symbolic string is C's truncating division."""
+
+    FUNCTIONS = {ast.Mod: "PyMod", ast.FloorDiv: "PyFloor"}
 
     def visit_BinOp(self, node: ast.BinOp) -> ast.AST:
         node = self.generic_visit(node)
-        if not isinstance(node.op, ast.Mod):
+        function = self.FUNCTIONS.get(type(node.op))
+        if function is None:
             return node
         # String formatting, not a modulo
         if isinstance(node.left, ast.JoinedStr) or (
             isinstance(node.left, ast.Constant) and isinstance(node.left.value, str)
         ):
             return node
-        call = ast.Call(func=ast.Name(id="PyMod", ctx=ast.Load()), args=[node.left, node.right], keywords=[])
+        call = ast.Call(func=ast.Name(id=function, ctx=ast.Load()), args=[node.left, node.right], keywords=[])
         return ast.copy_location(call, node)
 
 
@@ -1935,7 +1939,7 @@ def preprocess_dace_program(
                 print(astutils.unparse(src_ast))
             raise
 
-    src_ast = ModuloConverter().visit(src_ast)
+    src_ast = FlooredDivisionConverter().visit(src_ast)
 
     try:
         ctr = CallTreeResolver(closure_resolver.closure, resolved)

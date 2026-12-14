@@ -184,7 +184,7 @@ def test_add_one_spellings_collapse_to_single_unit_map():
             assert np.allclose(b, a + 1.0, rtol=1e-12, atol=1e-12), f"{prog.name} (N={n})"
 
 
-# --- Family 3: saxpy (reroll_saxpy7 simplifies exact 7*NBLK bound without int_floor) ---
+# --- Family 3: saxpy (reroll_saxpy7 simplifies exact 7*NBLK bound without py_floor) ---
 
 
 @dace.program
@@ -201,7 +201,7 @@ def saxpy_unrolled_7(a: dace.float64[7 * NBLK], b: dace.float64[7 * NBLK]):
 
 # Reproducer: CPF canonicalize: collapse prime-unrolled and split-accumulator spellings (E5) with regres... (74a4d75479)
 def test_saxpy_reroll_simplifies_exact_multiple_bound():
-    """Exact-multiple unrolled loops simplify ``7 * int_floor(7*NBLK - 1, 7) + 7`` to ``7*NBLK``."""
+    """Exact-multiple unrolled loops simplify ``7 * py_floor(7*NBLK - 1, 7) + 7`` to ``7*NBLK``."""
     sdfg = saxpy_unrolled_7.to_sdfg(simplify=False)
     declare_nonnegative_symbols(sdfg, ["NBLK"])
     canonicalize(sdfg, target="cpu", validate=True)

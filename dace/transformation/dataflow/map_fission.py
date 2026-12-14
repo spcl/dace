@@ -17,7 +17,7 @@ from dace.sdfg import nodes
 from dace.sdfg import utils as sdutil
 from dace.sdfg.propagation import propagate_memlets_state, propagate_subset
 from dace.sdfg.state import ConditionalBlock, LoopRegion, SymbolResolver
-from dace.symbolic import int_floor, pystr_to_symbolic
+from dace.symbolic import py_floor, pystr_to_symbolic
 from dace.transformation import helpers, transformation
 
 
@@ -845,15 +845,15 @@ class MapFission(transformation.SingleStateTransformation):
         ptypes = {p: ptypes[p] for p in outer_map.params}
         # Border-transient extent equals the iteration count per dimension.
         # Memlets that index border transients are normalized to
-        # `int_floor(p - iMin, step)` so the squeezed array remains in-bounds
+        # `py_floor(p - iMin, step)` so the squeezed array remains in-bounds
         # for strided maps. Symbolic steps are assumed non-negative.
         # `/` would be RATIONAL division: sympy distributes `(p - 1)/2` into
         # `p/2 - 1/2`, and the surviving `1/2` both makes the index non-integer
         # (C: "array subscript is not an integer") and shifts it by half an
-        # element. int_floor stays integral and agrees on every iterated value.
+        # element. py_floor stays integral and agrees on every iterated value.
         mapsize = outer_map.range.size()
         squeezed_idx = [
-            int_floor(pystr_to_symbolic(p) - iMin, step)
+            py_floor(pystr_to_symbolic(p) - iMin, step)
             for p, (iMin, _iMax, step) in zip(outer_map.params, outer_map.range.ranges)
         ]
 
