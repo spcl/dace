@@ -336,6 +336,7 @@ def test_work_depth_bails_on_nonlocal_exit(prog: DaceProgram):
 
 @pytest.mark.parametrize("outer_only", [False, True])
 def test_map_write_conflict_work(outer_only: bool):
+    """Count the reduction recorded only after the map exit in #2755."""
     sdfg = dace.SDFG("map_write_conflict_work")
     sdfg.add_array("x", [4], dace.float64)
     sdfg.add_array("out", [1], dace.float64)
@@ -356,7 +357,8 @@ def test_map_write_conflict_work(outer_only: bool):
 
     results = {}
     analyze_sdfg(sdfg, results, get_tasklet_work_depth, [], False)
-    assert results[get_uuid(sdfg)][0] == 8
+    assert results[get_uuid(sdfg)] == (8, 5)
+    assert results[get_uuid(tasklet, state)][1] == 2
 
 
 def test_work_depth_bails_on_unstructured_control_flow():
