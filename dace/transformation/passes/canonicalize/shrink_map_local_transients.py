@@ -12,6 +12,7 @@ from typing import Any
 from dace import SDFG, SDFGState, data, dtypes, properties, subsets, symbolic
 from dace.memlet import Memlet
 from dace.optionals import required
+from dace.ordered import OrderedSet
 from dace.sdfg import graph as gr
 from dace.sdfg import nodes
 from dace.sdfg import utils as sdutil
@@ -127,7 +128,7 @@ def uniform_subset(edges: list[gr.MultiConnectorEdge[Memlet]], name: str | None 
 
 def map_body_accesses(
     uses: Uses, name: str
-) -> tuple[SDFGState, list[gr.MultiConnectorEdge[Memlet]], dict[str, None]] | None:
+) -> tuple[SDFGState, list[gr.MultiConnectorEdge[Memlet]], OrderedSet[str]] | None:
     """The state and edges of ``name`` when its access nodes sit in ONE map body and every edge naming it lies in that
     body or in a map nested in it, with the symbols those nested maps define."""
     if len(uses.get(name, ())) != 1:
@@ -154,18 +155,18 @@ def map_body_accesses(
             # A View keeps the strides it was given, which a resized buffer no longer has
             if isinstance(node, nodes.AccessNode) and isinstance(node.desc(state.sdfg), data.View):
                 return None
-    defined: dict[str, None] = {}
+    defined: OrderedSet[str] = OrderedSet()
     for node in state.nodes():
         if isinstance(node, nodes.EntryNode) and node is not body and inside(node):
             if not isinstance(node, nodes.MapEntry):
                 return None
-            defined.update(dict.fromkeys(node.map.params))
-            defined.update(dict.fromkeys(c for c in node.in_connectors if not c.startswith("IN_")))
+            defined.update(node.map.params)
+            defined.update(c for c in node.in_connectors if not c.startswith("IN_"))
     return state, edges, defined
 
 
 def shared_dimensions(
-    edges: list[gr.MultiConnectorEdge[Memlet]], defined: dict[str, None]
+    edges: list[gr.MultiConnectorEdge[Memlet]], defined: OrderedSet[str]
 ) -> list[tuple | None] | None:
     """Per dimension, the range every edge names when it is one unit-step range through symbols outside ``defined``,
     else ``None`` (the dimension stays whole); ``None`` overall when an edge is a copy or no dimension is shared."""
@@ -187,7 +188,7 @@ def shared_dimensions(
     for dim, kept in enumerate(shared):
         if kept is None:
             continue
-        if kept[2] != 1 or any(symbolic.free_symbols_and_functions(b) & defined.keys() for b in kept[:2]):
+        if kept[2] != 1 or any(symbolic.free_symbols_and_functions(b) & defined for b in kept[:2]):
             shared[dim] = None
     return shared if any(kept is not None for kept in shared) else None
 
@@ -303,12 +304,12 @@ def map_bound_nest(sdfg: SDFG, uses: Uses, name: str) -> NestBinding | None:
                 if (inner.src is not edge.dst) if edge.src is node else (inner.dst is not edge.src):
                     return None
                 bound.append(inner)
-    nests = list(dict.fromkeys(e.dst if isinstance(e.dst, nodes.NestedSDFG) else e.src for e in bound))
+    nests = list(OrderedSet(e.dst if isinstance(e.dst, nodes.NestedSDFG) else e.src for e in bound))
     if len(nests) != 1 or not isinstance(nests[0], nodes.NestedSDFG):
         return None
     nest = nests[0]
     entry = sdict[nest]
-    connectors = list(dict.fromkeys(e.dst_conn if e.dst is nest else e.src_conn for e in bound))
+    connectors = list(OrderedSet(e.dst_conn if e.dst is nest else e.src_conn for e in bound))
     if not isinstance(entry, nodes.MapEntry) or sdict[entry] is not None or len(connectors) != 1:
         return None
     # A value read from outside may come from an earlier iteration of a loop around the map
@@ -359,12 +360,12 @@ SliceUses = list[tuple[SDFG, str, list[tuple[gr.MultiConnectorEdge[Memlet], tupl
 SliceBinding = tuple[NestBinding, list[int], SliceUses]
 
 #: Names that hold one value, the block index, in one SDFG or state.
-Names = dict[str, None]
+Names = OrderedSet[str]
 
 
 def aliases_in(nest: nodes.NestedSDFG, names: Names) -> Names:
     """The symbols of ``nest`` its symbol mapping binds to one of ``names`` of the parent."""
-    return {inner: None for inner, bound in nest.symbol_mapping.items() if str(bound) in names}
+    return OrderedSet(inner for inner, bound in nest.symbol_mapping.items() if str(bound) in names)
 
 
 def subset_sides(state: SDFGState, edge: gr.MultiConnectorEdge[Memlet], name: str) -> tuple[bool, ...] | None:
@@ -392,12 +393,12 @@ def subset_sides(state: SDFGState, edge: gr.MultiConnectorEdge[Memlet], name: st
 def names_of(state: SDFGState, names: Names) -> Names:
     """``names`` and each parameter in ``state`` of a map ranging over one of them alone (``map[__i0=__i0_lane_0]``),
     unless another map of ``state`` gives the same parameter another range."""
-    ranges: dict[str, dict[str, None]] = {}
+    ranges: dict[str, OrderedSet[str]] = {}
     for node in state.nodes():
         if isinstance(node, nodes.MapEntry):
             for param, (begin, end, step) in zip(node.map.params, node.map.range):
-                ranges.setdefault(param, {})[f"{begin}:{end}"] = None
-    held = dict(names)
+                ranges.setdefault(param, OrderedSet()).add(f"{begin}:{end}")
+    held = OrderedSet(names)
     grown = True
     while grown:
         grown = False
@@ -406,7 +407,7 @@ def names_of(state: SDFGState, names: Names) -> Names:
                 continue
             begin, end = next(iter(spans)).split(":")
             if begin == end and begin in held:
-                held[param] = None
+                held.add(param)
                 grown = True
     return held
 
@@ -483,7 +484,7 @@ def slice_private_binding(sdfg: SDFG, uses: Uses, name: str, code: dict[int, str
     dims: list[int] = []
     index: list[Names] = []
     for param in entry.map.params:
-        names = aliases_in(nest, {param: None})
+        names = aliases_in(nest, OrderedSet([param]))
         if not names:
             return None
         named = [

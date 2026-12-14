@@ -7,6 +7,7 @@ import numpy as np
 import pytest
 
 import dace
+from dace.ordered import OrderedSet
 from dace.transformation.passes.canonicalize.finalize import finalize_transient_storage
 from dace.transformation.passes.canonicalize.shrink_map_local_transients import (
     ShrinkMapLocalTransients,
@@ -387,7 +388,7 @@ def test_one_box_spelled_two_ways_is_one_box():
 # Reproducer: Extents compared by value at every view and transient removal site; counterexamples fixed;... (cc45541710)
 def test_a_dimension_spelled_two_ways_is_shared():
     _, edges = two_spellings_state("shared_dimensions_spelling")
-    shared = shared_dimensions(edges, {})
+    shared = shared_dimensions(edges, OrderedSet())
     assert shared is not None and all(kept is not None for kept in shared), shared
 
 

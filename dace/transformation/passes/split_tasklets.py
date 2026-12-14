@@ -517,7 +517,7 @@ class StraightLineBody:
 
     targets: list[str]
     values: list[ast.expr]
-    reads: list[dict[str, None]]
+    reads: list[OrderedSet[str]]
     defining: dict[str, int]
 
 
@@ -542,8 +542,8 @@ def assignment_targets(statements: list[ast.stmt]) -> list[str] | None:
     return targets
 
 
-def names_read(value: ast.expr) -> dict[str, None]:
-    return dict.fromkeys(node.id for node in ast.walk(value) if isinstance(node, ast.Name))
+def names_read(value: ast.expr) -> OrderedSet[str]:
+    return OrderedSet(node.id for node in ast.walk(value) if isinstance(node, ast.Name))
 
 
 def straight_line_body(tasklet: dace.nodes.Tasklet) -> StraightLineBody | None:
@@ -571,13 +571,13 @@ def producer_of(targets: list[str], name: str, before: int) -> int | None:
 
 def backward_slice(body: StraightLineBody, output: str) -> list[int] | None:
     """Body-ordered statements computing ``output``; ``None`` if it reads another output's non-final value."""
-    needed: dict[int, None] = {}
+    needed: OrderedSet[int] = OrderedSet()
     frontier = [body.defining[output]]
     while frontier:
         index = frontier.pop()
         if index in needed:
             continue
-        needed[index] = None
+        needed.add(index)
         for name in body.reads[index]:
             producer = producer_of(body.targets, name, index)
             if producer is None:
@@ -1186,17 +1186,17 @@ class SplitTasklets(ppl.Pass):
                 assert "False" not in rhs_vars
 
                 # Symbols read in the body become inlined values, not input connectors.
-                # ``dict.fromkeys`` and not a set: these names become the tasklet's input
+                # An ``OrderedSet`` and not a set: these names become the tasklet's input
                 # connectors and its in-edges, so their order is observable in the emitted SDFG.
-                rhs_vars = dict.fromkeys(v for v in rhs_vars if v not in available_symbols)
+                input_vars = OrderedSet(v for v in rhs_vars if v not in available_symbols)
                 assert len(lhs_vars) == 1
                 t = state.add_tasklet(
                     name=f"{tasklet.name}_split_{i}",
-                    inputs=dict.fromkeys(rhs_vars),
+                    inputs=dict.fromkeys(input_vars),
                     outputs=dict.fromkeys(lhs_vars),
                     code=ssa_statement,
                 )
-                for rhs_var in rhs_vars:
+                for rhs_var in input_vars:
                     t.add_in_connector(rhs_var)
                 for lhs_var in lhs_vars:
                     t.add_out_connector(lhs_var)

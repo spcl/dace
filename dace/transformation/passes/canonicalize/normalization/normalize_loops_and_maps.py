@@ -8,13 +8,14 @@
 * ``NormalizeLoopsAndMaps`` folds the stride too (``0:trip:1``, ``p -> b + s*p``); ``NormalizeStridedMaps`` does so
   for non-unit-step maps only (vectorization), and ``normalize_map`` aligns two maps for fusion."""
 
-from collections.abc import Iterable
+from collections.abc import Container, Iterable
 from typing import Any
 
 import sympy
 
 import dace
 from dace import SDFG, properties, subsets, symbolic
+from dace.ordered import OrderedSet
 from dace.properties import CodeBlock
 from dace.sdfg import nodes
 from dace.sdfg.replace import replace_properties_dict
@@ -33,7 +34,7 @@ from dace.transformation.passes.offset_loop_and_maps import (
 )
 
 
-def rebinds_params(node_list: Iterable[nodes.Node], params: dict[str, None]) -> bool:
+def rebinds_params(node_list: Iterable[nodes.Node], params: Container[str]) -> bool:
     """Whether a NestedSDFG under ``node_list`` binds one of ``params`` to a differently named inner symbol.
 
     :param node_list: Nodes of one scope / state.
@@ -56,8 +57,8 @@ def rebinds_params(node_list: Iterable[nodes.Node], params: dict[str, None]) -> 
 
 
 def descriptors_are_scope_local(node_list: Iterable[nodes.Node], sdfg: SDFG, repldict: dict[str, str]) -> bool:
-    scope_nodes = dict.fromkeys(node_list)
-    dependent = dict.fromkeys(
+    scope_nodes = OrderedSet(node_list)
+    dependent = OrderedSet(
         node.data
         for node in scope_nodes
         if isinstance(node, nodes.AccessNode)
@@ -75,7 +76,7 @@ def descriptors_are_scope_local(node_list: Iterable[nodes.Node], sdfg: SDFG, rep
 
 def shift_data_descriptors(node_list: Iterable[nodes.Node], sdfg: SDFG, repldict: dict[str, str]) -> None:
     nodes_in_scope = list(node_list)
-    accessed = dict.fromkeys(n.data for n in nodes_in_scope if isinstance(n, nodes.AccessNode))
+    accessed = OrderedSet(n.data for n in nodes_in_scope if isinstance(n, nodes.AccessNode))
     for name in accessed:
         desc = sdfg.arrays[name]
         if desc.transient and not repldict.keys().isdisjoint(str(s) for s in desc.free_symbols):
@@ -123,16 +124,16 @@ class NormalizeLoopAndMapOrigin(ppl.Pass):
     def apply_pass(self, sdfg: SDFG, pipeline_results: dict[str, Any]) -> int | None:
         """Rebase every Map/LoopRegion begin to 0 (recursively), keeping stride."""
         # Every symbol whose value varies in the program: iterators and interstate-assigned symbols
-        self.varying: dict[str, None] = {}
+        self.varying: OrderedSet[str] = OrderedSet()
         for region in sdfg.all_control_flow_regions(recursive=True):
             if isinstance(region, LoopRegion) and region.loop_variable:
-                self.varying[region.loop_variable] = None
+                self.varying.add(region.loop_variable)
             for edge in region.edges():
-                self.varying.update(dict.fromkeys(edge.data.assignments))
+                self.varying.update(edge.data.assignments)
         for node, owner in sdfg.all_nodes_recursive():
             if isinstance(node, nodes.MapEntry):
-                self.varying.update(dict.fromkeys(node.map.params))
-                self.varying.update(dict.fromkeys(node.in_connectors))
+                self.varying.update(node.map.params)
+                self.varying.update(node.in_connectors)
         rebased = self.visit_region(sdfg)
         if rebased == 0:
             return None
@@ -238,7 +239,7 @@ class NormalizeLoopAndMapOrigin(ppl.Pass):
         repldict = {str(var): f"({var} + ({symstr(start)}))"}
         body_nodes = [n for state in loop.states() for n in state.nodes()]
         if (
-            rebinds_params(body_nodes, dict.fromkeys([str(var)]))
+            rebinds_params(body_nodes, OrderedSet([str(var)]))
             or tasklets_assign(body_nodes, [str(var)])
             or not descriptors_are_scope_local(body_nodes, loop.sdfg, repldict)
         ):

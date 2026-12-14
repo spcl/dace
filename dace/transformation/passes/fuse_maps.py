@@ -1,4 +1,4 @@
-# Copyright 2019-2025 ETH Zurich and the DaCe authors. All rights reserved.
+# Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
 import collections
 import warnings
 from collections.abc import Callable, Iterator
@@ -8,6 +8,7 @@ import sympy
 
 from dace import SDFG, SDFGState, properties, symbolic, transformation
 from dace.config import Config
+from dace.ordered import OrderedSet
 from dace.sdfg import nodes
 from dace.sdfg.sdfg import forget_all_facts, memoize_facts
 from dace.sdfg.state import ControlFlowRegion
@@ -57,12 +58,12 @@ def _induced_matches(
     # Deduplicated successors, built from `state.edges()` because that is the order the collapsed
     # digraph's adjacency carried -- `out_edges()` can order one node's successors differently.
     # The generator dies before the caller applies anything, so the state cannot change under it.
-    adjacency: dict[nodes.Node, dict[nodes.Node, None]] = {}
+    adjacency: dict[nodes.Node, OrderedSet[nodes.Node]] = {}
     for edge in state.edges():
-        adjacency.setdefault(edge.src, {})[edge.dst] = None
-    no_successors: dict[nodes.Node, None] = {}
+        adjacency.setdefault(edge.src, OrderedSet()).add(edge.dst)
+    no_successors: OrderedSet[nodes.Node] = OrderedSet()
 
-    def successors(node: nodes.Node) -> dict[nodes.Node, None]:
+    def successors(node: nodes.Node) -> OrderedSet[nodes.Node]:
         return adjacency.get(node, no_successors)
 
     # The pattern node whose image supplies the candidates for each level, or None for a free level.
@@ -118,13 +119,11 @@ def align_step_equivalent_candidates(state: SDFGState) -> int:
         return 0
     scopes = state.scope_dict()
     inputs = {
-        entry: dict.fromkeys(e.src for e in state.in_edges(entry) if isinstance(e.src, nodes.AccessNode))
+        entry: OrderedSet(e.src for e in state.in_edges(entry) if isinstance(e.src, nodes.AccessNode))
         for entry in entries
     }
     outputs = {
-        entry: dict.fromkeys(
-            e.dst for e in state.out_edges(state.exit_node(entry)) if isinstance(e.dst, nodes.AccessNode)
-        )
+        entry: OrderedSet(e.dst for e in state.out_edges(state.exit_node(entry)) if isinstance(e.dst, nodes.AccessNode))
         for entry in entries
     }
     aligned = 0

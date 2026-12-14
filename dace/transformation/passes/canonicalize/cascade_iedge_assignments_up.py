@@ -6,6 +6,7 @@ from typing import Any
 
 from dace import SDFG, data
 from dace.frontend.python import astutils
+from dace.ordered import OrderedSet
 from dace.sdfg import nodes
 from dace.sdfg.sdfg import InterstateEdge
 from dace.sdfg.state import ConditionalBlock, ControlFlowBlock, ControlFlowRegion, LoopRegion, SDFGState, is_written
@@ -20,30 +21,30 @@ class HoistAnalysisCache:
     __slots__ = ("reads", "writes", "preds", "region_indices")
 
     def __init__(self) -> None:
-        self.reads: dict[int, dict[str, None] | None] = {}
-        self.writes: dict[int, tuple[dict[str, None], dict[str, None]]] = {}
-        self.preds: dict[tuple[int, int], dict[ControlFlowBlock, None]] = {}
-        self.region_indices: dict[int, tuple[dict[str, list[str]], dict[str, None]]] = {}
+        self.reads: dict[int, OrderedSet[str] | None] = {}
+        self.writes: dict[int, tuple[OrderedSet[str], OrderedSet[str]]] = {}
+        self.preds: dict[tuple[int, int], OrderedSet[ControlFlowBlock]] = {}
+        self.region_indices: dict[int, tuple[dict[str, list[str]], OrderedSet[str]]] = {}
 
-    def block_reads(self, block: ControlFlowBlock) -> dict[str, None] | None:
+    def block_reads(self, block: ControlFlowBlock) -> OrderedSet[str] | None:
         block_id = id(block)
         if block_id not in self.reads:
             self.reads[block_id] = _block_reads_symbols(block)
         return self.reads[block_id]
 
-    def block_writes(self, block: ControlFlowBlock) -> tuple[dict[str, None], dict[str, None]]:
+    def block_writes(self, block: ControlFlowBlock) -> tuple[OrderedSet[str], OrderedSet[str]]:
         block_id = id(block)
         if block_id not in self.writes:
             self.writes[block_id] = _block_writes(block)
         return self.writes[block_id]
 
-    def predecessors(self, parent: ControlFlowRegion, child: ControlFlowBlock) -> dict[ControlFlowBlock, None]:
+    def predecessors(self, parent: ControlFlowRegion, child: ControlFlowBlock) -> OrderedSet[ControlFlowBlock]:
         pred_key = (id(parent), id(child))
         if pred_key not in self.preds:
             self.preds[pred_key] = _predecessors_in(parent, child)
         return self.preds[pred_key]
 
-    def region_index(self, region: ControlFlowRegion) -> tuple[dict[str, list[str]], dict[str, None]]:
+    def region_index(self, region: ControlFlowRegion) -> tuple[dict[str, list[str]], OrderedSet[str]]:
         region_id = id(region)
         if region_id not in self.region_indices:
             self.region_indices[region_id] = build_region_index(region)
@@ -56,45 +57,45 @@ class HoistAnalysisCache:
         self.region_indices.clear()
 
 
-def names_read_by(expr: str) -> dict[str, None]:
+def names_read_by(expr: str) -> OrderedSet[str]:
     """Every name a string expression reads: symbols AND the data containers it subscripts."""
     try:
         visitor = astutils.TaskletFreeSymbolVisitor([])
         visitor.visit(ast.parse(expr.strip(), mode="eval"))
     except Exception:
-        return {}
+        return OrderedSet()
     # Consumed only by membership tests, so the visitor's unordered set cannot reach codegen.
-    return dict.fromkeys(visitor.free_symbols)
+    return OrderedSet(visitor.free_symbols)
 
 
-def _region_writes(region: ControlFlowRegion) -> tuple[dict[str, None], dict[str, None]]:
+def _region_writes(region: ControlFlowRegion) -> tuple[OrderedSet[str], OrderedSet[str]]:
     """All symbols (interstate assignments) and data containers written anywhere inside ``region`` and its descendants."""
-    asyms: dict[str, None] = {}
-    wdata: dict[str, None] = {}
+    asyms: OrderedSet[str] = OrderedSet()
+    wdata: OrderedSet[str] = OrderedSet()
     for e in region.all_interstate_edges():
-        asyms.update(dict.fromkeys(e.data.assignments.keys()))
+        asyms.update(e.data.assignments.keys())
     for inner in region.all_control_flow_regions():
         if isinstance(inner, LoopRegion) and inner.loop_variable:
-            asyms[str(inner.loop_variable)] = None
+            asyms.add(str(inner.loop_variable))
     for st in region.states():
         for n in st.nodes():
             if isinstance(n, nodes.AccessNode) and is_written(st, n):
-                wdata[n.data] = None
+                wdata.add(n.data)
     return asyms, wdata
 
 
-def build_region_index(region: ControlFlowRegion) -> tuple[dict[str, list[str]], dict[str, None]]:
+def build_region_index(region: ControlFlowRegion) -> tuple[dict[str, list[str]], OrderedSet[str]]:
     """Every interstate assignment's rhs, grouped by lhs, and every data name an access node writes, anywhere inside
     ``region``."""
     by_key: dict[str, list[str]] = {}
-    written: dict[str, None] = {}
+    written: OrderedSet[str] = OrderedSet()
     for e in region.all_interstate_edges():
         for lhs, rhs_value in e.data.assignments.items():
             by_key.setdefault(lhs, []).append(str(rhs_value))
     for st in region.states():
         for n in st.nodes():
             if isinstance(n, nodes.AccessNode) and is_written(st, n):
-                written[n.data] = None
+                written.add(n.data)
     return by_key, written
 
 
@@ -131,16 +132,16 @@ def _on_conditional_branch(cfg: ControlFlowRegion, dest: ControlFlowRegion, sdfg
     return False
 
 
-def _predecessors_in(parent: ControlFlowRegion, child: ControlFlowBlock) -> dict[ControlFlowBlock, None]:
+def _predecessors_in(parent: ControlFlowRegion, child: ControlFlowBlock) -> OrderedSet[ControlFlowBlock]:
     """Strict predecessors of a block within its parent region."""
-    out: dict[ControlFlowBlock, None] = {}
+    out: OrderedSet[ControlFlowBlock] = OrderedSet()
     stack = [child]
     while stack:
         cur = stack.pop()
         for e in parent.in_edges(cur):
             if e.src in out or e.src is child:
                 continue
-            out[e.src] = None
+            out.add(e.src)
             stack.append(e.src)
     return out
 
@@ -154,29 +155,29 @@ def _read_after(parent: ControlFlowRegion, child: ControlFlowBlock, key: str, ca
     return False
 
 
-def _block_reads_symbols(block: ControlFlowBlock) -> dict[str, None] | None:
+def _block_reads_symbols(block: ControlFlowBlock) -> OrderedSet[str] | None:
     """The symbols a block reads from outside it (state, region, etc.)."""
     try:
-        return dict.fromkeys(str(s) for s in block.free_symbols)
+        return OrderedSet(str(s) for s in block.free_symbols)
     except Exception:
         return None
 
 
-def _block_writes(block: ControlFlowBlock) -> tuple[dict[str, None], dict[str, None]]:
+def _block_writes(block: ControlFlowBlock) -> tuple[OrderedSet[str], OrderedSet[str]]:
     """All symbols assigned and data containers written anywhere inside a block."""
     if isinstance(block, (ControlFlowRegion, ConditionalBlock)):
         return _region_writes(block)
-    asyms: dict[str, None] = {}
-    wdata: dict[str, None] = {}
+    asyms: OrderedSet[str] = OrderedSet()
+    wdata: OrderedSet[str] = OrderedSet()
     if isinstance(block, SDFGState):
         for n in block.nodes():
             if isinstance(n, nodes.AccessNode) and is_written(block, n):
-                wdata[n.data] = None
+                wdata.add(n.data)
     return asyms, wdata
 
 
 def stays_invariant_inside(
-    child: ControlFlowRegion, key: str, rhs: str, rhs_syms: dict[str, None], sdfg: SDFG, cache: HoistAnalysisCache
+    child: ControlFlowRegion, key: str, rhs: str, rhs_syms: OrderedSet[str], sdfg: SDFG, cache: HoistAnalysisCache
 ) -> bool:
     """Whether ``key = rhs`` means the same before ``child`` as inside it."""
     # L1: any new symbol introduced by ``child`` (its loop variable, or any iedge assignment inside ``child`` other than
@@ -198,8 +199,8 @@ def stays_invariant_inside(
     if isinstance(child, LoopRegion) and any(isinstance(sdfg.arrays.get(name), data.Array) for name in rhs_syms):
         return False
     inner_asyms, inner_wdata = cache.block_writes(child)
-    inner_asyms = dict(inner_asyms)
-    inner_asyms.pop(key, None)  # discount the assignment we're moving
+    inner_asyms = inner_asyms.copy()
+    inner_asyms.discard(key)  # discount the assignment we're moving
     if any(s in inner_asyms for s in rhs_syms):
         return False
     if any(s in inner_wdata for s in rhs_syms):
@@ -208,7 +209,7 @@ def stays_invariant_inside(
 
 
 def predecessors_clear(
-    preds: dict[ControlFlowBlock, None], key: str, rhs_syms: dict[str, None], cache: HoistAnalysisCache
+    preds: OrderedSet[ControlFlowBlock], key: str, rhs_syms: OrderedSet[str], cache: HoistAnalysisCache
 ) -> bool:
     """Whether no block in ``preds`` reads ``key`` or writes ``key`` or a symbol of the rhs."""
     for b in preds:
@@ -226,10 +227,10 @@ def predecessors_clear(
 def parent_edges_clear(
     parent: ControlFlowRegion,
     child: ControlFlowRegion,
-    preds: dict[ControlFlowBlock, None],
+    preds: OrderedSet[ControlFlowBlock],
     key: str,
     rhs: str,
-    rhs_syms: dict[str, None],
+    rhs_syms: OrderedSet[str],
 ) -> bool:
     """Whether no edge of ``parent`` ahead of ``child`` reads ``key``, and none but ``child``'s in-edges assigns
     ``key`` another value or a symbol of the rhs."""
@@ -253,7 +254,7 @@ def legal_to_hoist_into(
     child: ControlFlowRegion,
     key: str,
     rhs: str,
-    rhs_syms: dict[str, None],
+    rhs_syms: OrderedSet[str],
     sdfg: SDFG,
     cache: HoistAnalysisCache,
 ) -> bool:
@@ -277,7 +278,7 @@ def _find_destination(
     legal under L1-L6."""
     rhs_syms = names_read_by(rhs)
     # legality scan (early-exit AND): iteration order does not affect the True/False outcome
-    for b in dict.fromkeys([*cache.predecessors(edge_region, origin), origin]):
+    for b in OrderedSet([*cache.predecessors(edge_region, origin), origin]):
         reads = cache.block_reads(b)
         if reads is None or key in reads:
             return None
@@ -314,7 +315,7 @@ def _find_destination(
     return dest
 
 
-def _edge_landing_order(existing: dict[str, str], key: str, rhs_syms: dict[str, None]) -> str:
+def _edge_landing_order(existing: dict[str, str], key: str, rhs_syms: OrderedSet[str]) -> str:
     """How ``key = rhs`` must be sequenced against the assignments already on a landing edge."""
     after = any(s in existing for s in rhs_syms if s != key)
     before = any(key in names_read_by(str(other_rhs)) for other_key, other_rhs in existing.items() if other_key != key)

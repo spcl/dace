@@ -15,6 +15,7 @@ from dace.frontend.operations import detect_reduction_type
 from dace.libraries.blas import nodes as blas
 from dace.libraries.linalg.nodes.tensordot import TensorDot
 from dace.memlet import Memlet
+from dace.ordered import OrderedSet
 from dace.sdfg import nodes
 from dace.sdfg.graph import MultiConnectorEdge
 from dace.sdfg.state import LoopRegion, SDFGState
@@ -151,7 +152,7 @@ class BodyMatcher:
     state: SDFGState
     axes: dict[str, Axis]
     state_counts: dict[str, int]
-    claimed: dict[nodes.Node, None]
+    claimed: OrderedSet[nodes.Node]
     wcr_sum: bool = False
 
     def outside_node(self, edge: MultiConnectorEdge[Memlet], incoming: bool) -> nodes.AccessNode | None:
@@ -219,7 +220,7 @@ class BodyMatcher:
             hops = self.state.in_edges(far) if incoming else self.state.out_edges(far)
             if len(hops) != 1 or (self.state.out_degree(far) if incoming else self.state.in_degree(far)) != 1:
                 return None
-            self.claimed[far] = None
+            self.claimed.add(far)
             hop_shape = [s for s in desc.shape if not symbolic.equal_valued(1, s)]
             edge = hops[0]
             if edge.data.is_empty() or edge.data.wcr is not None:
@@ -239,7 +240,7 @@ class BodyMatcher:
             extents = self.local_extents(operand)
             if len(extents) != len(hop_shape) or not all(same(a, b) for a, b in zip(extents, hop_shape)):
                 return None
-        self.claimed[root] = None
+        self.claimed.add(root)
         return operand
 
     def accumulation(self, edge: MultiConnectorEdge[Memlet]) -> Operand | None:
@@ -290,9 +291,9 @@ class BodyMatcher:
             source = self.outside_node(read, incoming=True)
             if source is None or source.data != root.data:
                 return None
-            self.claimed[source] = None
+            self.claimed.add(source)
         for n in (temp, entry, exit_node, tasklet, root):
-            self.claimed[n] = None
+            self.claimed.add(n)
         return Operand(root.data, dims, root)
 
     def summing_tasklet(
@@ -363,7 +364,7 @@ class BodyMatcher:
                 or any(not symbolic.equal_valued(1, n) for n in self.sdfg.arrays[hop.data].shape)
             ):
                 return None
-            self.claimed[hop] = None
+            self.claimed.add(hop)
             write = hops[0]
         root = self.outside_node(write, incoming=False)
         if root is None or self.is_local(root):
@@ -376,9 +377,9 @@ class BodyMatcher:
             source = self.outside_node(read, incoming=True)
             if source is None or source.data != root.data or read.data.data != root.data or read.data.subset != subset:
                 return None
-            self.claimed[source] = None
+            self.claimed.add(source)
         for n in (temp, tasklet, root):
-            self.claimed[n] = None
+            self.claimed.add(n)
         return Operand(root.data, dims, root)
 
 
@@ -725,7 +726,11 @@ def read_operands(
 
 
 def body_is_claimed(
-    state: SDFGState, loops: list[LoopRegion], chain: list[nodes.MapEntry], level: list[nodes.Node], claimed: dict
+    state: SDFGState,
+    loops: list[LoopRegion],
+    chain: list[nodes.MapEntry],
+    level: list[nodes.Node],
+    claimed: OrderedSet[nodes.Node],
 ) -> bool:
     """Every node of the body is part of the contraction, and no ordering edge touches the nest."""
     if any(n not in claimed for n in level if not isinstance(n, nodes.MapExit)):
@@ -805,7 +810,7 @@ def match_nest(
     if len(libs) != 1 or not isinstance(libs[0], CONTRACTION_TYPES):
         return None
     node = libs[0]
-    matcher = BodyMatcher(sdfg, state, axes, state_counts, {node: None})
+    matcher = BodyMatcher(sdfg, state, axes, state_counts, OrderedSet([node]))
     found = read_operands(matcher, node)
     if found is None:
         return None
@@ -868,7 +873,7 @@ def state_counts_of(sdfg: SDFG) -> dict[str, int]:
     """Each array name to its access-node count in ``sdfg``."""
     counts: dict[str, int] = {}
     for state in sdfg.states():
-        for name in dict.fromkeys(n.data for n in state.data_nodes()):
+        for name in OrderedSet(n.data for n in state.data_nodes()):
             counts[name] = counts.get(name, 0) + 1
     return counts
 

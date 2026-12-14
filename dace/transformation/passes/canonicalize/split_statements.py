@@ -117,7 +117,7 @@ def body_stage_index(body: Body, index: StageIndex) -> StageIndex:
 
 
 def staged_producer_edges(
-    body: Body, state: SDFGState, node: nodes.Node, input_names: dict[str, None], stage_index: StageIndex | None = None
+    body: Body, state: SDFGState, node: nodes.Node, input_names: OrderedSet[str], stage_index: StageIndex | None = None
 ) -> list[tuple[SDFGState, ValueEdge]]:
     """``(state, edge)`` for every VALUE producer of ``node``, following one staged transient back into the state that
     wrote it."""
@@ -131,10 +131,10 @@ def staged_producer_edges(
 #: ``(per-state names, states per name, always-outside, per-loop condition names, loop conditions per
 #: name, candidate positions, candidates no state or loop condition names)``.
 LocalTransientIndex = tuple[
-    dict[int, dict[str, None]],
+    dict[int, OrderedSet[str]],
     Counter[str],
-    dict[str, None],
-    dict[int, dict[str, None]],
+    OrderedSet[str],
+    dict[int, OrderedSet[str]],
     Counter[str],
     dict[str, int],
     list[str],
@@ -143,41 +143,41 @@ LocalTransientIndex = tuple[
 
 def local_transient_index(sdfg: SDFG) -> LocalTransientIndex:
     """One walk of ``sdfg`` answering :func:`loop_local_transients` for every loop it contains."""
-    state_names: dict[int, dict[str, None]] = {}
+    state_names: dict[int, OrderedSet[str]] = {}
     in_states: Counter[str] = Counter()
     for state in sdfg.states():
-        names = dict.fromkeys(n.data for n in state.data_nodes())
+        names = OrderedSet(n.data for n in state.data_nodes())
         state_names[id(state)] = names
-        in_states.update(names.keys())
-    always: dict[str, None] = {}
+        in_states.update(names)
+    always: OrderedSet[str] = OrderedSet()
     for e in sdfg.all_interstate_edges():
-        always.update(dict.fromkeys(s for s in e.data.free_symbols if s in sdfg.arrays))
-    cond_names: dict[int, dict[str, None]] = {}
+        always.update(s for s in e.data.free_symbols if s in sdfg.arrays)
+    cond_names: dict[int, OrderedSet[str]] = {}
     in_conditions: Counter[str] = Counter()
     for cfr in sdfg.all_control_flow_regions(recursive=True):
         if isinstance(cfr, ConditionalBlock):
             for cond, _ in cfr.branches:
                 if cond is not None:
-                    always.update(dict.fromkeys(s for s in cond.get_free_symbols() if s in sdfg.arrays))
+                    always.update(s for s in cond.get_free_symbols() if s in sdfg.arrays)
         elif isinstance(cfr, LoopRegion):
-            names = dict.fromkeys(s for s in cfr.loop_condition.get_free_symbols() if s in sdfg.arrays)
+            names = OrderedSet(s for s in cfr.loop_condition.get_free_symbols() if s in sdfg.arrays)
             cond_names[id(cfr)] = names
-            in_conditions.update(names.keys())
+            in_conditions.update(names)
     # Only these names can be local to any loop; the position keeps the answer in ``sdfg.arrays`` order.
     position = {nm: i for i, (nm, desc) in enumerate(sdfg.arrays.items()) if desc.transient and nm not in always}
     unnamed = [nm for nm in position if in_states[nm] == 0 and in_conditions[nm] == 0]
     return state_names, in_states, always, cond_names, in_conditions, position, unnamed
 
 
-def loop_local_transients(loop: LoopRegion, sdfg: SDFG, index: LocalTransientIndex | None = None) -> dict[str, None]:
+def loop_local_transients(loop: LoopRegion, sdfg: SDFG, index: LocalTransientIndex | None = None) -> OrderedSet[str]:
     """``sdfg``'s transients that nothing outside ``loop`` observes -- the loop's own temporaries."""
     state_names, in_states, _, cond_names, in_conditions, position, unnamed = index or local_transient_index(sdfg)
     inner: Counter[str] = Counter()
     for state in loop.states():
         names = state_names.get(id(state))
         if names is not None:
-            inner.update(names.keys())
-    own_cond = cond_names.get(id(loop), {})
+            inner.update(names)
+    own_cond = cond_names.get(id(loop), OrderedSet())
     # A name every state outside the loop leaves alone is one the loop's states all hold, or one no state holds.
     local = [
         nm
@@ -186,7 +186,7 @@ def loop_local_transients(loop: LoopRegion, sdfg: SDFG, index: LocalTransientInd
     ]
     local.extend(unnamed)
     local.extend(nm for nm in own_cond if nm in position and in_states[nm] == 0 and in_conditions[nm] == 1)
-    return dict.fromkeys(sorted(local, key=position.__getitem__))
+    return OrderedSet(sorted(local, key=position.__getitem__))
 
 
 @dataclass(slots=True)
@@ -208,7 +208,7 @@ class LoopSplitIndex:
             self.rebinding = loop_analysis.rebinding_loops(self.sdfg)
         return self.rebinding
 
-    def local_transients(self, loop: LoopRegion) -> dict[str, None]:
+    def local_transients(self, loop: LoopRegion) -> OrderedSet[str]:
         if self.local is None:
             self.local = local_transient_index(self.sdfg)
         return loop_local_transients(loop, self.sdfg, self.local)
@@ -220,34 +220,34 @@ class LoopSplitIndex:
         self.rebinding = None
 
 
-def _output_dependency(sdfg: SDFG, out_name: str, input_names: dict[str, None]) -> dict[str, None]:
+def _output_dependency(sdfg: SDFG, out_name: str, input_names: OrderedSet[str]) -> OrderedSet[str]:
     """Inner array names that feed ``out_name``, excluding pure shared inputs."""
-    deps: dict[str, None] = {}
+    deps: OrderedSet[str] = OrderedSet()
     stage_index: dict = {}
     for state in sdfg.states():
         writers = [n for n in state.nodes() if isinstance(n, nodes.AccessNode) and n.data == out_name]
-        seen: dict = {}
+        seen: OrderedSet[tuple[SDFGState, nodes.Node]] = OrderedSet()
         stack = [(state, w) for w in writers]
         while stack:
             st, node = stack.pop()
             if (st, node) in seen:
                 continue
-            seen[(st, node)] = None
+            seen.add((st, node))
             if isinstance(node, nodes.AccessNode):
                 if node.data in input_names:
                     continue
-                deps[node.data] = None
+                deps.add(node.data)
             stack.extend((s2, e.src) for s2, e in staged_producer_edges(sdfg, st, node, input_names, stage_index))
     return deps
 
 
-def output_input_reads(sdfg: SDFG, out_name: str, input_names: dict[str, None]) -> dict[str, None]:
+def output_input_reads(sdfg: SDFG, out_name: str, input_names: OrderedSet[str]) -> OrderedSet[str]:
     """Input-connector arrays whose values feed ``out_name``'s computation."""
-    reads: dict[str, None] = {}
+    reads: OrderedSet[str] = OrderedSet()
     stage_index: dict = {}
     for state in sdfg.states():
         writers = [n for n in state.nodes() if isinstance(n, nodes.AccessNode) and n.data == out_name]
-        seen: dict = dict.fromkeys((state, w) for w in writers)
+        seen: OrderedSet[tuple[SDFGState, nodes.Node]] = OrderedSet((state, w) for w in writers)
         stack = [
             (s2, e.src) for w in writers for s2, e in staged_producer_edges(sdfg, state, w, input_names, stage_index)
         ]
@@ -255,15 +255,15 @@ def output_input_reads(sdfg: SDFG, out_name: str, input_names: dict[str, None]) 
             st, node = stack.pop()
             if (st, node) in seen:
                 continue
-            seen[(st, node)] = None
+            seen.add((st, node))
             if isinstance(node, nodes.AccessNode) and node.data in input_names:
-                reads[node.data] = None
+                reads.add(node.data)
                 continue
             stack.extend((s2, e.src) for s2, e in staged_producer_edges(sdfg, st, node, input_names, stage_index))
     return reads
 
 
-def rmw_confined(body: Body, in_names: dict[str, None], rmw: list[str], groups: list[dict[str, None]]) -> bool:
+def rmw_confined(body: Body, in_names: OrderedSet[str], rmw: list[str], groups: list[OrderedSet[str]]) -> bool:
     """Whether every read-modify-write array is read ONLY by the group that writes it."""
     # A branch guard / index-symbol assignment is duplicated into EVERY clone and re-evaluated there against
     # already-updated data, and it is not dataflow, so the walk below cannot see which array it reads.
@@ -273,7 +273,7 @@ def rmw_confined(body: Body, in_names: dict[str, None], rmw: list[str], groups: 
     if body.num_states() != 1:
         return False
     for grp in groups:
-        reads: dict[str, None] = {}
+        reads: OrderedSet[str] = OrderedSet()
         for oc in grp:
             reads.update(output_input_reads(body, oc, in_names))
         if any(r in reads for r in rmw if r not in grp):
@@ -281,9 +281,9 @@ def rmw_confined(body: Body, in_names: dict[str, None], rmw: list[str], groups: 
     return True
 
 
-def rmw_stays_in_writer_group(node: nodes.NestedSDFG, rmw: list[str], groups: list[dict[str, None]]) -> bool:
+def rmw_stays_in_writer_group(node: nodes.NestedSDFG, rmw: list[str], groups: list[OrderedSet[str]]) -> bool:
     """:func:`rmw_confined` for a NestedSDFG body, whose inputs are its input connectors."""
-    return rmw_confined(node.sdfg, dict.fromkeys(node.in_connectors), rmw, groups)
+    return rmw_confined(node.sdfg, OrderedSet(node.in_connectors), rmw, groups)
 
 
 def edge_subset(edge: ValueEdge, name: str) -> subsets.Subset | None:
@@ -414,13 +414,13 @@ def conflict_directions(
     return found
 
 
-def output_read_edges(sdfg: SDFG, out_name: str, input_names: dict[str, None]) -> list[ConeRead]:
+def output_read_edges(sdfg: SDFG, out_name: str, input_names: OrderedSet[str]) -> list[ConeRead]:
     """``(state, access_node, edge)`` for every input array read in ``out_name``'s producer cone."""
     found = []
     stage_index: dict = {}
     for state in sdfg.states():
         writers = [n for n in state.nodes() if isinstance(n, nodes.AccessNode) and n.data == out_name]
-        seen: dict = dict.fromkeys((state, w) for w in writers)
+        seen: OrderedSet[tuple[SDFGState, nodes.Node]] = OrderedSet((state, w) for w in writers)
         stack = [pair for w in writers for pair in staged_producer_edges(sdfg, state, w, input_names, stage_index)]
         while stack:
             st, edge = stack.pop()
@@ -430,12 +430,12 @@ def output_read_edges(sdfg: SDFG, out_name: str, input_names: dict[str, None]) -
                 continue
             if (st, node) in seen:
                 continue
-            seen[(st, node)] = None
+            seen.add((st, node))
             stack.extend(staged_producer_edges(sdfg, st, node, input_names, stage_index))
     return found
 
 
-def read_cone(body: Body, out_name: str, in_names: dict[str, None], memo: Cone | None = None) -> list[ConeRead]:
+def read_cone(body: Body, out_name: str, in_names: OrderedSet[str], memo: Cone | None = None) -> list[ConeRead]:
     """:func:`output_read_edges` memoised per output name."""
     if memo is None:
         return output_read_edges(body, out_name, in_names)
@@ -460,7 +460,7 @@ def remove_scope(state: SDFGState, entry: nodes.EntryNode) -> None:
     xit = state.exit_node(entry)
     preds = [e.src for e in state.in_edges(entry) if e.data.is_empty()]
     succs = [e.dst for e in state.out_edges(xit) if e.data.is_empty()]
-    outer = dict.fromkeys([e.src for e in state.in_edges(entry)] + [e.dst for e in state.out_edges(xit)])
+    outer = OrderedSet([e.src for e in state.in_edges(entry)] + [e.dst for e in state.out_edges(xit)])
     state.remove_nodes_from(state.scope_subgraph(entry).nodes())
     for src in preds:
         for dst in succs:
@@ -561,7 +561,7 @@ def iteration_distinct(subsets: Sequence[subsets.Subset | None], loop_var: str) 
     return bool(subsets) and all(sub is not None and loop_var in (str(s) for s in sub.free_symbols) for sub in subsets)
 
 
-def carries_across_iterations(body: LoopRegion, name: str, in_names: dict[str, None], cone: Cone | None = None) -> bool:
+def carries_across_iterations(body: LoopRegion, name: str, in_names: OrderedSet[str], cone: Cone | None = None) -> bool:
     """Whether ``name``'s read-modify-write actually crosses iterations."""
     stores = write_subsets(body, name)
     if not iteration_distinct(stores, body.loop_variable):
@@ -583,14 +583,14 @@ def sees_written_value(states: list[SDFGState], name: str, state: SDFGState, nod
 
 
 def split_order(
-    body: LoopRegion, in_names: dict[str, None], rmw: list[str], groups: list[dict[str, None]], cone: Cone | None = None
-) -> list[dict[str, None]] | None:
+    body: LoopRegion, in_names: OrderedSet[str], rmw: list[str], groups: list[OrderedSet[str]], cone: Cone | None = None
+) -> list[OrderedSet[str]] | None:
     """``groups`` re-ordered so the split is legal, or ``None`` when no order is."""
     if len(groups) < 2 or not rmw_analyzable(body):
         return None
     states = body_compute_states(body) or []
     # ``before[i]`` are the groups that must run after group ``i``
-    after: list[dict[int, None]] = [{} for _ in groups]
+    after: list[OrderedSet[int]] = [OrderedSet() for grp in groups]
     constrained = False
     for name in rmw:
         writer = next((i for i, grp in enumerate(groups) if name in grp), None)
@@ -624,7 +624,7 @@ def split_order(
                     if len(directions) != 1 or None in directions:
                         return None
                     first = reader if required(directions.pop()) > 0 else writer
-                after[first][writer if first == reader else reader] = None
+                after[first].add(writer if first == reader else reader)
                 constrained = True
     if not constrained:
         return None
@@ -632,7 +632,7 @@ def split_order(
     return None if order is None else [groups[i] for i in order]
 
 
-def topological_group_order(after: list[dict[int, None]]) -> list[int] | None:
+def topological_group_order(after: list[OrderedSet[int]]) -> list[int] | None:
     """``after[i]`` naming the groups that must follow group ``i``, the groups in a legal order, or ``None`` when the
     constraints contradict each other."""
     graph = nx.DiGraph()
@@ -645,8 +645,8 @@ def topological_group_order(after: list[dict[int, None]]) -> list[int] | None:
 
 
 def merge_carried_groups(
-    body: LoopRegion, groups: list[dict[str, None]], rmw: list[str], in_names: dict[str, None], cone: Cone | None = None
-) -> list[dict[str, None]]:
+    body: LoopRegion, groups: list[OrderedSet[str]], rmw: list[str], in_names: OrderedSet[str], cone: Cone | None = None
+) -> list[OrderedSet[str]]:
     """``groups`` with the producer of a CARRIED value and everything that reads it merged into one."""
     merged = list(groups)
     for name in rmw:
@@ -668,7 +668,7 @@ def merge_carried_groups(
     return merged
 
 
-def independent_groups(body: Body, out_names: list[str], in_names: dict[str, None]) -> list[dict[str, None]]:
+def independent_groups(body: Body, out_names: list[str], in_names: OrderedSet[str]) -> list[OrderedSet[str]]:
     """Partition ``out_names`` so two outputs share a group iff their producer cones overlap."""
     dep = {oc: _output_dependency(body, oc, in_names) for oc in out_names}
     uf = UnionFind(out_names)
@@ -677,9 +677,9 @@ def independent_groups(body: Body, out_names: list[str], in_names: dict[str, Non
         for b in out_names[i + 1 :]:
             if any(s in dep[b] for s in dep[a]):
                 uf.union(a, b)
-    groups: dict[str, dict[str, None]] = {}
+    groups: dict[str, OrderedSet[str]] = {}
     for oc in out_names:
-        groups.setdefault(uf[oc], {})[oc] = None
+        groups.setdefault(uf[oc], OrderedSet()).add(oc)
     return list(groups.values())
 
 
@@ -701,22 +701,20 @@ def rewrites_a_global_it_reads(
 ) -> bool:
     """Whether the map reads a non-transient array it also writes (``t = A[i]; A[i] = t + B[i]; C[i] = t*2``): a
     clone per output would recompute ``t`` after another clone overwrote ``A[i]``."""
-    read_arrays = dict.fromkeys(
+    read_arrays = OrderedSet(
         e.data.data
         for e in state.in_edges(entry)
         if e.data is not None and e.data.data is not None and not cfg.arrays[e.data.data].transient
     )
-    write_arrays = dict.fromkeys(
+    write_arrays = OrderedSet(
         e.data.data
         for e in state.in_edges(xit)
         if e.data is not None and e.data.data is not None and not cfg.arrays[e.data.data].transient
     )
     write_arrays.update(
-        dict.fromkeys(
-            n.data
-            for n in inner
-            if isinstance(n, nodes.AccessNode) and state.in_degree(n) > 0 and not cfg.arrays[n.data].transient
-        )
+        n.data
+        for n in inner
+        if isinstance(n, nodes.AccessNode) and state.in_degree(n) > 0 and not cfg.arrays[n.data].transient
     )
     return any(a in write_arrays for a in read_arrays)
 
@@ -735,7 +733,7 @@ def clonable_leaf_body(cfg: SDFG, scope: Any, inner: list[nodes.Node]) -> bool:
 
 
 def pruned_group_clone(
-    node: nodes.NestedSDFG, grp: dict[str, None], simplify_cls: type[ppl.Pass]
+    node: nodes.NestedSDFG, grp: OrderedSet[str], simplify_cls: type[ppl.Pass]
 ) -> tuple[SDFG, list[str]] | None:
     """A copy of ``node``'s SDFG pruned to the outputs of ``grp``, and the input connectors it still reads."""
     # Pruned before it is wired: the surviving descriptors decide the connector set.
@@ -985,7 +983,7 @@ def enclosing_loop_variables(loop: LoopRegion) -> OrderedSet[str]:
     return names
 
 
-def guarded_groups(loop: LoopRegion, sdfg: SDFG, index: LoopSplitIndex) -> list[dict[str, None]] | None:
+def guarded_groups(loop: LoopRegion, sdfg: SDFG, index: LoopSplitIndex) -> list[OrderedSet[str]] | None:
     """One group per output of a loop body with a guarded branch, in an order the clones may run one after the other,
     or ``None``. A clone repeats every guard and every symbol assignment, which is what expands a scalar temporary
     per statement; an output another clone reads must be read at the one element it stores, in the same iteration,
@@ -1018,7 +1016,7 @@ def guarded_groups(loop: LoopRegion, sdfg: SDFG, index: LoopSplitIndex) -> list[
     ):
         return None
     outputs = sorted(body.stores, key=lambda name: min(a.site for a in body.stores[name]))
-    after: list[dict[int, None]] = [{} for name in outputs]
+    after: list[OrderedSet[int]] = [OrderedSet() for name in outputs]
     for writer, name in enumerate(outputs):
         stores = body.stores[name]
         for reader, other in enumerate(outputs):
@@ -1037,21 +1035,21 @@ def guarded_groups(loop: LoopRegion, sdfg: SDFG, index: LoopSplitIndex) -> list[
                 # stored, ``c[i]`` read in the other arm), the reader's first when it runs later.
                 directions = store_directions(reads, stores, offsets, loop)
                 if directions == OrderedSet([-1]):
-                    after[writer][reader] = None
+                    after[writer].add(reader)
                 elif directions == OrderedSet([1]):
-                    after[reader][writer] = None
+                    after[reader].add(writer)
                 elif directions is None or len(directions) > 0:
                     return None
                 continue
             first, last = min(a.site for a in stores), max(a.site for a in stores)
             if all(r.site < first for r in reads):
-                after[reader][writer] = None
+                after[reader].add(writer)
             elif all(r.site > last for r in reads):
-                after[writer][reader] = None
+                after[writer].add(reader)
             else:
                 return None
     order = topological_group_order(after)
-    return None if order is None else [{outputs[i]: None} for i in order]
+    return None if order is None else [OrderedSet([outputs[i]]) for i in order]
 
 
 def store_directions(
@@ -1182,7 +1180,7 @@ def ordered_statements(loop: LoopRegion, sdfg: SDFG, index: LoopSplitIndex) -> l
     # Over the statements: the loads and stores of each
     accesses = [statement_accesses(state, grp) for grp in groups]
     # Over the statements: none has a successor yet
-    after: list[dict[int, None]] = [{} for grp in groups]
+    after: list[OrderedSet[int]] = [OrderedSet() for grp in groups]
     coupled = False
     # Over the unordered pairs of statements: the order every dependence between the two asks
     pairs = [(i, j) for i in range(len(groups)) for j in range(i + 1, len(groups))]
@@ -1195,7 +1193,7 @@ def ordered_statements(loop: LoopRegion, sdfg: SDFG, index: LoopSplitIndex) -> l
         if order is None:
             return None
         if order:
-            after[i if order > 0 else j][j if order > 0 else i] = None
+            after[i if order > 0 else j].add(j if order > 0 else i)
             coupled = True
     # Statements with no dependence between them are the independent-output split's case
     if not coupled:
@@ -1221,25 +1219,25 @@ def split_statements_in_order(loop: LoopRegion, groups: list[list[int]]) -> None
     # Each copy keeps its group's nodes; pruned once spliced, as removal reads the SDFG's descriptors (tokens)
     for clone, keep in zip(clones, groups, strict=True):
         cstate = list(clone.nodes())[cidx]
-        kept = dict.fromkeys(keep)
+        kept = OrderedSet(keep)
         cstate.remove_nodes_from([n for k, n in enumerate(cstate.nodes()) if k not in kept])
 
 
-def body_reads_and_writes(states: list[SDFGState], local: Any) -> tuple[dict[str, None], dict[str, None]] | None:
+def body_reads_and_writes(states: list[SDFGState], local: Any) -> tuple[OrderedSet[str], OrderedSet[str]] | None:
     """The containers the body reads and writes by value, or ``None`` on a WCR store or a loop-local temporary read
     before the body writes it (a carried value no single clone holds)."""
     # Empty memlets are ORDERING edges, so they neither read nor write: counting one as a write
     # turns a plain input into a read-modify-write output and refuses the whole split.
-    reads: dict[str, None] = {}
-    writes: dict[str, None] = {}
+    reads: OrderedSet[str] = OrderedSet()
+    writes: OrderedSet[str] = OrderedSet()
     for state in states:
         for n in state.data_nodes():
             if value_edges(state.out_edges(n)):
-                reads[n.data] = None
+                reads.add(n.data)
             stores = producer_edges(state, n)
             if not stores:
                 continue
-            writes[n.data] = None
+            writes.add(n.data)
             # A WCR store is a reduction; it is not replicable per group.
             if any(e.data.wcr is not None for e in stores):
                 return None
@@ -1311,7 +1309,7 @@ class SplitStatements(ppl.Pass):
         return count
 
     @staticmethod
-    def _independent_output_groups(state: SDFGState, node: nodes.NestedSDFG) -> list[dict[str, None]] | None:
+    def _independent_output_groups(state: SDFGState, node: nodes.NestedSDFG) -> list[OrderedSet[str]] | None:
         """Partition ``node``'s output connectors into independent groups, or ``None`` to refuse."""
         out_conns = list(node.out_connectors)
         if len(out_conns) < 2:
@@ -1336,7 +1334,7 @@ class SplitStatements(ppl.Pass):
         # do not describe an opaque node's effects, and ``_split`` would then duplicate them.
         if has_opaque_code(node.sdfg):
             return None
-        in_names = dict.fromkeys(node.in_connectors)
+        in_names = OrderedSet(node.in_connectors)
         result = independent_groups(node.sdfg, out_conns, in_names)
         if rmw and not rmw_stays_in_writer_group(node, rmw, result):
             return None
@@ -1347,7 +1345,7 @@ class SplitStatements(ppl.Pass):
         parent_sdfg: SDFG,
         state: SDFGState,
         node: nodes.NestedSDFG,
-        groups: list[dict[str, None]],
+        groups: list[OrderedSet[str]],
         simplify_cls: type[ppl.Pass],
         rmw_read_is_dead: bool = False,
         cut_other_stores: bool = False,
@@ -1452,9 +1450,9 @@ class SplitStatements(ppl.Pass):
             inner = [n for n in scope.nodes() if n not in (entry, xit)]
         if rewrites_a_global_it_reads(cfg, state, entry, xit, inner) or not clonable_leaf_body(cfg, scope, inner):
             return False
-        before = dict.fromkeys(n for n in state.nodes() if isinstance(n, nodes.NestedSDFG))
+        before = OrderedSet(n for n in state.nodes() if isinstance(n, nodes.NestedSDFG))
         nsdfg_node = helpers.nest_state_subgraph(cfg, state, subgraph_cls(state, list(scope.nodes())))
-        groups = [dict.fromkeys([o]) for o in nsdfg_node.out_connectors if o in out_names]
+        groups = [OrderedSet([o]) for o in nsdfg_node.out_connectors if o in out_names]
         if len(groups) < 2:  # nesting coalesced the outputs onto one connector -- nothing to split
             return False
         SplitStatements._split(cfg, state, nsdfg_node, groups, simplify_cls)
@@ -1491,7 +1489,7 @@ class SplitStatements(ppl.Pass):
     @staticmethod
     def loop_output_groups(
         loop: LoopRegion, sdfg: SDFG, index: LoopSplitIndex
-    ) -> tuple[list[dict[str, None]], bool] | None:
+    ) -> tuple[list[OrderedSet[str]], bool] | None:
         """``(groups, ordered)`` for the loop, or ``None`` to refuse -- computed WITHOUT touching it."""
         states = splittable_loop_states(loop, sdfg, index)
         if states is None:
@@ -1503,7 +1501,7 @@ class SplitStatements(ppl.Pass):
             return None
         reads, writes = accesses
         out_names = [w for w in writes if w not in local]
-        in_names = dict.fromkeys(r for r in reads if r not in local)
+        in_names = OrderedSet(r for r in reads if r not in local)
         if len(out_names) < 2:
             return None
         groups = independent_groups(loop, out_names, in_names)
@@ -1526,15 +1524,15 @@ class SplitStatements(ppl.Pass):
     @staticmethod
     def _minimal_loops(
         body: LoopRegion,
-        groups: list[dict[str, None]],
+        groups: list[OrderedSet[str]],
         rmw: list[str],
-        in_names: dict[str, None],
+        in_names: OrderedSet[str],
         cone: Cone | None = None,
-    ) -> list[dict[str, None]] | None:
+    ) -> list[OrderedSet[str]] | None:
         """Coalesce the output groups into two loops: CARRIED and FREE."""
         recurrences = [n for n in rmw if carries_across_iterations(body, n, in_names, cone)]
-        carried: dict[str, None] = {}
-        free: dict[str, None] = {}
+        carried: OrderedSet[str] = OrderedSet()
+        free: OrderedSet[str] = OrderedSet()
         for grp in groups:
             (carried if any(o in recurrences for o in grp) else free).update(grp)
         if not carried or not free:
@@ -1545,7 +1543,7 @@ class SplitStatements(ppl.Pass):
     def _split_one_loop(
         sdfg: SDFG,
         loop: LoopRegion,
-        groups: list[dict[str, None]],
+        groups: list[OrderedSet[str]],
         ordered: bool,
         simplify_cls: type[ppl.Pass],
         helpers: ModuleType,
@@ -1556,11 +1554,11 @@ class SplitStatements(ppl.Pass):
         outer = helpers.nest_sdfg_subgraph(sdfg, subgraph_cls(loop.parent_graph, [loop]))
         node = next(n for n in outer.nodes() if isinstance(n, nodes.NestedSDFG))
         # The outlining decides the connector set itself
-        covered = dict.fromkeys(o for grp in groups for o in grp)
-        if dict.fromkeys(node.out_connectors) != covered:
+        covered = OrderedSet(o for grp in groups for o in grp)
+        if OrderedSet(node.out_connectors) != covered:
             inline_cls.apply_to(sdfg, nested_sdfg=node, save=False, verify=False)
             return False
-        before = dict.fromkeys(n for n in outer.nodes() if isinstance(n, nodes.NestedSDFG))
+        before = OrderedSet(n for n in outer.nodes() if isinstance(n, nodes.NestedSDFG))
         if ordered:
             clones = SplitStatements._split_ordered(outer, node, groups, simplify_cls)
             if clones is None:
@@ -1579,7 +1577,7 @@ class SplitStatements(ppl.Pass):
 
     @staticmethod
     def _split_ordered(
-        state: SDFGState, node: nodes.NestedSDFG, groups: list[dict[str, None]], simplify_cls: type[ppl.Pass]
+        state: SDFGState, node: nodes.NestedSDFG, groups: list[OrderedSet[str]], simplify_cls: type[ppl.Pass]
     ) -> list[nodes.NestedSDFG] | None:
         """Clone ``node`` once per group into CONSECUTIVE states; the clones, or ``None`` to refuse."""
         in_edges = list(state.in_edges(node))
@@ -1622,7 +1620,7 @@ class SplitStatements(ppl.Pass):
                 dst = e.dst if target is state else target.add_access(e.dst.data)
                 target.add_edge(clone, e.src_conn, dst, e.dst_conn, copy.deepcopy(e.data))
             clones.append(clone)
-        endpoints = dict.fromkeys([e.src for e in in_edges] + [e.dst for e in out_edges])
+        endpoints = OrderedSet([e.src for e in in_edges] + [e.dst for e in out_edges])
         for e in in_edges + out_edges:
             state.remove_edge(e)
         state.remove_node(node)

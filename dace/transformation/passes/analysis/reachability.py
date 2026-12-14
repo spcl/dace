@@ -109,7 +109,7 @@ class ReachSet(OrderedSet):
         return reach
 
     def lay_out(self) -> None:
-        items = list(dict.fromkeys(required(self.replay)()))
+        items = list(OrderedSet(required(self.replay)()))
         self.laid_out_items = items
         self.laid_out_map = dict(zip(items, range(len(items))))
         self.replay = None
@@ -161,12 +161,12 @@ def breadth_first_order(
     ``source`` itself is yielded only when a cycle leads back to it. Within a level, blocks come in
     the order the previous level's successor lists name them.
     """
-    seen: dict[ControlFlowBlock, None] = {}
+    seen: OrderedSet[ControlFlowBlock] = OrderedSet()
     frontier = [source]
     while frontier:
-        level = dict.fromkeys(itertools.chain.from_iterable(successors[block] for block in frontier))
+        level = OrderedSet(itertools.chain.from_iterable(successors[block] for block in frontier))
         frontier = [block for block in level if block not in seen]
-        seen.update(dict.fromkeys(frontier))
+        seen.update(frontier)
         yield from frontier
 
 
@@ -342,7 +342,7 @@ class BlockReachability:
     def closure_order(self, region: AbstractControlFlowRegion) -> list[ControlFlowBlock]:
         items = self.closure_items.get(region)
         if items is None:
-            items = list(dict.fromkeys(self.closure_sequence(region)))
+            items = list(OrderedSet(self.closure_sequence(region)))
             self.closure_items[region] = items
         return items
 

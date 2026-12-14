@@ -12,6 +12,7 @@ from dace import graphlib as nx
 from dace import properties, symbolic
 from dace.config import Config
 from dace.graphlib import isomorphism as iso
+from dace.ordered import OrderedSet
 from dace.sdfg import SDFG, SDFGState
 from dace.sdfg import graph as gr
 from dace.sdfg import nodes as nd
@@ -398,7 +399,7 @@ class PatternMatchAndApplyRepeated(PatternMatchAndApply):
         interstate, singlestate = self._metadata
         if interstate or not all(isinstance(x, xf.SingleStateTransformation) for x in self.transformations):
             raise ValueError("state_local matching takes single-state transformations only")
-        refused: dict[SDFGState, None] = {}
+        refused: OrderedSet[SDFGState] = OrderedSet()
         # Each frame is ``[region, child regions or None while its own states are walked, next child]``.
         stack: list[list] = [[sdfg, None, 0]]
         while stack:
@@ -422,7 +423,7 @@ class PatternMatchAndApplyRepeated(PatternMatchAndApply):
         sdfg: SDFG,
         region: ControlFlowRegion,
         singlestate: "TransformationData",
-        refused: dict[SDFGState, None],
+        refused: OrderedSet[SDFGState],
         pipeline_results: dict[str, Any],
     ) -> xf.PatternTransformation | None:
         """The first match among ``region``'s own states, marking every state that has none as refused."""
@@ -442,7 +443,7 @@ class PatternMatchAndApplyRepeated(PatternMatchAndApply):
             )
             if match is not None:
                 return match
-            refused[state] = None
+            refused.add(state)
         return None
 
     def apply_pass(self, sdfg: SDFG, pipeline_results: dict[str, Any]) -> dict[str, list[Any]]:

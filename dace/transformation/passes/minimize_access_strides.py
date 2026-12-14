@@ -66,6 +66,7 @@ import sympy
 from dace import SDFG, dtypes, properties, symbolic
 from dace import data as dt
 from dace.optionals import required
+from dace.ordered import OrderedSet
 from dace.properties import CodeBlock
 from dace.sdfg import nodes
 from dace.sdfg.propagation import propagate_memlets_sdfg
@@ -113,11 +114,11 @@ def access_begins(
     the symbol mapping. A body the frontend left nested (indirect reads through index tables) shows its strides
     this way; its own boundary memlets often cover whole arrays and say nothing."""
     outer = outer or {}
-    nested: dict[nodes.NestedSDFG, None] = dict.fromkeys(nested_nodes)
+    nested: OrderedSet[nodes.NestedSDFG] = OrderedSet(nested_nodes)
     for edge in edges:
         for node in (edge.src, edge.dst):
             if isinstance(node, nodes.NestedSDFG):
-                nested[node] = None
+                nested.add(node)
         memlet = edge.data
         if memlet is None or memlet.data is None:
             continue

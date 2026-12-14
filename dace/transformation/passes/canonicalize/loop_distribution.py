@@ -17,6 +17,7 @@ from networkx.utils import UnionFind
 
 from dace import SDFG, properties
 from dace.config import Config
+from dace.ordered import OrderedSet
 from dace.sdfg import nodes
 from dace.sdfg.state import (
     AbstractControlFlowRegion,
@@ -53,17 +54,17 @@ def interstate_reads(block: ControlFlowBlock) -> list[str]:
     if isinstance(block, SDFGState):
         return []
     arrays = block.sdfg.arrays
-    found: dict[str, None] = {}
+    found: OrderedSet[str] = OrderedSet()
     for edge in block.all_interstate_edges(recursive=True):
         # Sorted: free symbols are a set, and their hash order would order the reads the grouping visits.
-        found.update(dict.fromkeys(sorted(name for name in edge.data.free_symbols if name in arrays)))
+        found.update(sorted(name for name in edge.data.free_symbols if name in arrays))
     for region in block.all_control_flow_regions(recursive=True):
         if not isinstance(region, ConditionalBlock):
             continue
         for condition, branch in region.branches:
             if condition is None:
                 continue
-            found.update(dict.fromkeys(sorted(name for name in condition.get_free_symbols() if name in arrays)))
+            found.update(sorted(name for name in condition.get_free_symbols() if name in arrays))
     return list(found)
 
 
@@ -174,11 +175,11 @@ def forward_flow_groups(
     for i, bi in enumerate(order):
         writes_i, reads_i = rw[bi]
         # writes_i/reads_i are already ordered dicts
-        touched_i = dict.fromkeys([*writes_i, *reads_i])
+        touched_i = OrderedSet([*writes_i, *reads_i])
         for bj in order[i + 1 :]:
             writes_j, reads_j = rw[bj]
             merge = False
-            for x in dict.fromkeys(k for k in touched_i if k in writes_j or k in reads_j):
+            for x in OrderedSet(k for k in touched_i if k in writes_j or k in reads_j):
                 if x in writes_j:
                     # A store in the later block conflicts with the earlier one: split only when no conflict has the
                     # later block's instance in an earlier iteration, which ISL decides exactly

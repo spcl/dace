@@ -344,12 +344,12 @@ def offset_forwardable(
         return None
     region: ControlFlowRegion = state.parent_graph
     readers = [st for st, node in uses if node is not edge.dst]
-    blocks: dict[ControlFlowBlock, None] = {}
+    blocks: OrderedSet[ControlFlowBlock] = OrderedSet()
     for reader in readers:
         found = block_in(region, reader)
         if found is None:
             return None
-        blocks[found] = None
+        blocks.add(found)
     first, second = sdfg.arrays[edge.src.data], sdfg.arrays[edge.dst.data]
     if not readers_take_the_source(
         sdfg, uses, all(symbolic.equal(x, y) is True for x, y in zip(first.strides, second.strides))

@@ -197,7 +197,7 @@ class SplitFlatIterators(ppl.Pass):
                     plans[name] = plan
         # One split per iterator: a View that asks another one's iterator for different factors keeps its shape
         factors: dict[Scope, tuple] = {}
-        clash: dict[str, None] = {}
+        clash: OrderedSet[str] = OrderedSet()
         for name, (shape, accesses) in plans.items():
             flat = shape[len(sdfg.arrays[name].shape) - 1 :]
             for memlet, on_subset, scope, chain in accesses:
@@ -205,7 +205,7 @@ class SplitFlatIterators(ppl.Pass):
                     continue
                 outer = tuple(to_outer(n, chain) for n in flat)
                 if not same_shape(factors.setdefault(scope, outer), outer):
-                    clash.update(dict.fromkeys(n for n, plan in plans.items() if any(a[2] == scope for a in plan[1])))
+                    clash.update(n for n, plan in plans.items() if any(a[2] == scope for a in plan[1]))
         for name in clash:
             del plans[name]
         splits: dict[Scope, tuple[tuple, list[str], list[Chain]]] = {}

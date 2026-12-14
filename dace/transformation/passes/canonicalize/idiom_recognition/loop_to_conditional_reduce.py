@@ -13,6 +13,7 @@ import numpy as np
 from dace import SDFG, data, dtypes, properties, subsets, symbolic
 from dace import memlet as mm
 from dace.libraries.standard.nodes.scan import ScanOp
+from dace.ordered import OrderedSet
 from dace.sdfg import nodes
 from dace.sdfg.sdfg import InterstateEdge
 from dace.sdfg.state import ConditionalBlock, ControlFlowBlock, ControlFlowRegion, LoopRegion, SDFGState
@@ -60,7 +61,7 @@ class _Match(NamedTuple):
     identity_value: object
 
 
-def names_seen_outside(state: SDFGState, sdfg: SDFG) -> dict[str, None]:
+def names_seen_outside(state: SDFGState, sdfg: SDFG) -> OrderedSet[str]:
     """The data and symbols ``sdfg`` names outside ``state``'s writes: other states' access nodes, interstate edges,
     region conditions, and ``state``'s own sources."""
     seen = [dn.data for st in sdfg.states() if st is not state for dn in st.data_nodes()]
@@ -72,7 +73,7 @@ def names_seen_outside(state: SDFGState, sdfg: SDFG) -> dict[str, None]:
         for s in c.get_free_symbols()
     ]
     seen += [dn.data for dn in state.data_nodes() if state.in_degree(dn) == 0]
-    return dict.fromkeys(seen)
+    return OrderedSet(seen)
 
 
 @properties.make_properties
@@ -631,10 +632,10 @@ class LoopToConditionalReduce(ppl.Pass):
             subset.replace(values)
         return bounds is not None and self.subset_in_bounds(subset, desc, sdfg, bounds)
 
-    def _available_symbols(self, m: _Match, sdfg: SDFG) -> dict[str, None]:
+    def _available_symbols(self, m: _Match, sdfg: SDFG) -> OrderedSet[str]:
         """Names usable in a memlet subset at the update tasklet, taken from the DEFINED-symbol API rather than
         ``sdfg.symbols`` membership."""
-        return dict.fromkeys(
+        return OrderedSet(
             [*m.true_state.symbols_defined_at(m.upd_tasklet), *m.true_state.defined_symbols(), *sdfg.constants]
         )
 

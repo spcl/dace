@@ -19,6 +19,7 @@ from typing import Any
 
 from dace import SDFG, data, properties, subsets, symbolic
 from dace.memlet import Memlet
+from dace.ordered import OrderedSet
 from dace.sdfg import nodes
 from dace.sdfg import utils as sdutil
 from dace.sdfg.state import ControlFlowBlock, LoopRegion, SDFGState, is_written
@@ -224,7 +225,7 @@ def direct_readers(p: Producer) -> list[tuple[SDFGState, Any, dict[str, Any]]] |
         return None
     sdfg = p.state.sdfg
     readers = []
-    loops: dict[LoopRegion, None] = {}
+    loops: OrderedSet[LoopRegion] = OrderedSet()
     for state in sdfg.states():
         for node in state.data_nodes():
             if node.data != p.output or node is p.output_node:
@@ -236,7 +237,7 @@ def direct_readers(p: Producer) -> list[tuple[SDFGState, Any, dict[str, Any]]] |
                 if reader is None:
                     return None
                 readers.append(reader)
-                loops[top_block(state, p.state.parent_graph)] = None
+                loops.add(top_block(state, p.state.parent_graph))
     for nested in sdfg.all_sdfgs_recursive():
         if nested is not sdfg and p.output in nested.arrays:
             return None
@@ -260,10 +261,10 @@ def direct_inputs_unchanged(p: Producer, readers: list[tuple[SDFGState, Any, dic
     edge = region.out_edges(p.state)[0]
     if not edge.data.is_unconditional() or edge.data.assignments:
         return False
-    inputs = dict.fromkeys(m.data for m in p.inputs.values())
+    inputs = OrderedSet(m.data for m in p.inputs.values())
     if p.output in inputs or any(type(p.state.sdfg.arrays[name]) is not data.Array for name in inputs):
         return False
-    if loop_analysis.written_names(loop) & inputs.keys():
+    if loop_analysis.written_names(loop) & inputs:
         return False
     upstream = sdutil.find_upstream_nodes(p.entry, p.state)
     for node in p.state.data_nodes():

@@ -380,7 +380,7 @@ class IvSubstitutionFissionFixpoint(ppl.Pass):
         """``simplify.apply_pass(sdfg, {})`` without the tail of its confirming sweep."""
         names = simplify._pass_names
         state: dict[str, Any] = {}
-        settled: dict[str, None] = {}
+        settled: OrderedSet[str] = OrderedSet()
         changed = False
         sweep_changed = True
         while sweep_changed and len(settled) < len(names):
@@ -398,7 +398,7 @@ class IvSubstitutionFissionFixpoint(ppl.Pass):
                     settled.clear()
                     changed = sweep_changed = True
                     continue
-                settled[name] = None
+                settled.add(name)
                 if len(settled) == len(names):
                     break
         if changed:

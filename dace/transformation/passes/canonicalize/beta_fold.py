@@ -16,6 +16,7 @@ import sympy
 from dace import SDFG, data, symbolic
 from dace.libraries.blas import nodes as blas
 from dace.memlet import Memlet
+from dace.ordered import OrderedSet
 from dace.sdfg import nodes
 from dace.sdfg.graph import MultiConnectorEdge
 from dace.sdfg.state import SDFGState
@@ -212,14 +213,14 @@ def add_map(state: SDFGState, temp: nodes.AccessNode) -> AddMap | None:
     return AddMap(outer, read, written, scale, keep)
 
 
-def operand_names(state: SDFGState, node: nodes.LibraryNode) -> dict[str, None]:
+def operand_names(state: SDFGState, node: nodes.LibraryNode) -> OrderedSet[str]:
     """Every container ``node`` reads, a view's viewed array included."""
-    names: dict[str, None] = {}
+    names: OrderedSet[str] = OrderedSet()
     for edge in state.in_edges(node):
-        names[edge.data.data] = None
+        names.add(edge.data.data)
         if isinstance(edge.src, nodes.AccessNode):
-            names[edge.src.data] = None
-            names.update((e.data.data, None) for e in state.in_edges(edge.src) if e.data.data is not None)
+            names.add(edge.src.data)
+            names.update(e.data.data for e in state.in_edges(edge.src) if e.data.data is not None)
     return names
 
 
@@ -329,7 +330,7 @@ def fold_operand(sdfg: SDFG, state: SDFGState, node: nodes.LibraryNode, counts: 
     """Fold ``T = a * Y`` feeding a GEMM operand onto its ``alpha``; ``False`` (graph untouched) otherwise."""
     if not isinstance(node, (blas.MatMul, blas.Gemm)):
         return False
-    written = dict.fromkeys(e.data.data for e in state.out_edges(node) if not e.data.is_empty())
+    written = OrderedSet(e.data.data for e in state.out_edges(node) if not e.data.is_empty())
     for edge in state.in_edges(node):
         temp = edge.src
         if edge.dst_conn not in ("_a", "_b") or not isinstance(temp, nodes.AccessNode):
@@ -405,7 +406,7 @@ class BetaFold(ppl.Pass):
                     if counts is None:
                         counts = {}
                         for st in sd.states():
-                            for name in dict.fromkeys(n.data for n in st.data_nodes()):
+                            for name in OrderedSet(n.data for n in st.data_nodes()):
                                 counts[name] = counts.get(name, 0) + 1
                     while fold_operand(sd, state, node, counts):
                         count += 1

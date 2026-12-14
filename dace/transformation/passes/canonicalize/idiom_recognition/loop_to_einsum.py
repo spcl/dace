@@ -19,6 +19,7 @@ from dace.libraries.blas.nodes.gemm import Gemm
 from dace.libraries.blas.nodes.matmul import MatMul
 from dace.libraries.linalg.nodes.transpose import Transpose
 from dace.memlet import Memlet
+from dace.ordered import OrderedSet
 from dace.sdfg import nodes
 from dace.sdfg.graph import MultiConnectorEdge
 from dace.sdfg.state import ConditionalBlock, ControlFlowRegion, LoopRegion, SDFGState
@@ -333,7 +334,7 @@ def is_sum_tasklet(tasklet: nodes.Tasklet) -> bool:
 
 
 def _resolve(
-    state: SDFGState, sdfg: SDFG, edge: MultiConnectorEdge[Memlet], visited: dict[nodes.Node, None]
+    state: SDFGState, sdfg: SDFG, edge: MultiConnectorEdge[Memlet], visited: OrderedSet[nodes.Node]
 ) -> _Leaf | _Product | None:
     """The value flowing along ``edge``, chasing back through single-element transient staging scalars and product
     tasklets to the leaf array reads."""
@@ -350,17 +351,17 @@ def _resolve(
             return None
         # A scalar the nest only reads holds a value set before it (``scal_exxalfa``): a coefficient
         if desc.transient and _is_single_element(desc) and state.in_degree(src) == 0:
-            visited[src] = None
+            visited.add(src)
             got = _point_index(edge.data, src.data)
             return None if got is None else _Leaf(*got)
         if desc.transient and _is_single_element(desc):  # staging scalar: look through it
             if state.in_degree(src) != 1 or state.out_degree(src) != 1:
                 return None
-            visited[src] = None
+            visited.add(src)
             return _resolve(state, sdfg, state.in_edges(src)[0], visited)
         if state.in_degree(src) != 0:
             return None  # not a pure input to this nest
-        visited[src] = None
+        visited.add(src)
         got = _point_index(edge.data, src.data)
         return None if got is None else _Leaf(*got)
     if isinstance(src, nodes.Tasklet):
@@ -372,14 +373,14 @@ def _resolve(
     return None
 
 
-def resolve_part(state: SDFGState, sdfg: SDFG, tasklet: nodes.Tasklet, visited: dict[nodes.Node, None]) -> _Leaf | None:
+def resolve_part(state: SDFGState, sdfg: SDFG, tasklet: nodes.Tasklet, visited: OrderedSet[nodes.Node]) -> _Leaf | None:
     """The point read whose real or imaginary part (or masked value) ``tasklet`` takes, marked with it."""
     if tasklet in visited or state.out_degree(tasklet) != 1:
         return None
     edges = value_edges(state.in_edges(tasklet))
     if len(edges) != 1:
         return None
-    visited[tasklet] = None
+    visited.add(tasklet)
     leaf = _resolve(state, sdfg, edges[0], visited)
     mask = mask_of_tasklet(tasklet)
     # The part of a masked element is the masked part: ``re(merge(c, 0, P)) = merge(re(c), 0, P)``
@@ -389,7 +390,7 @@ def resolve_part(state: SDFGState, sdfg: SDFG, tasklet: nodes.Tasklet, visited: 
 
 
 def resolve_conjugate(
-    state: SDFGState, sdfg: SDFG, tasklet: nodes.Tasklet, visited: dict[nodes.Node, None]
+    state: SDFGState, sdfg: SDFG, tasklet: nodes.Tasklet, visited: OrderedSet[nodes.Node]
 ) -> _Leaf | None:
     """The point read ``tasklet`` conjugates, marked conjugated; ``None`` for a conjugated product."""
     if tasklet in visited or state.out_degree(tasklet) != 1:
@@ -397,7 +398,7 @@ def resolve_conjugate(
     edges = value_edges(state.in_edges(tasklet))
     if len(edges) != 1:
         return None
-    visited[tasklet] = None
+    visited.add(tasklet)
     leaf = _resolve(state, sdfg, edges[0], visited)
     if not isinstance(leaf, _Leaf) or leaf.part:
         return None
@@ -405,7 +406,7 @@ def resolve_conjugate(
 
 
 def _resolve_tasklet(
-    state: SDFGState, sdfg: SDFG, tasklet: nodes.Tasklet, visited: dict[nodes.Node, None]
+    state: SDFGState, sdfg: SDFG, tasklet: nodes.Tasklet, visited: OrderedSet[nodes.Node]
 ) -> _Product | SumTerm | None:
     """``tasklet`` as a product or a sum of its resolved inputs, or ``None``."""
     if tasklet in visited or state.out_degree(tasklet) != 1:
@@ -414,7 +415,7 @@ def _resolve_tasklet(
     adds = scale is None and is_sum_tasklet(tasklet)
     if scale is None and not adds:
         return None
-    visited[tasklet] = None
+    visited.add(tasklet)
     terms: list[_Leaf | _Product | SumTerm] = []
     for e in state.in_edges(tasklet):
         if e.data is None or e.data.is_empty():
@@ -478,7 +479,7 @@ def body_write(
 
 
 def fused_update(
-    state: SDFGState, sdfg: SDFG, tasklet: nodes.Tasklet, out_slot: list, visited: dict
+    state: SDFGState, sdfg: SDFG, tasklet: nodes.Tasklet, out_slot: list, visited: OrderedSet[nodes.Node]
 ) -> _Product | None:
     """The product one tasklet adds to the element it re-reads, ``__out = __prior + s * __a * __b`` (Fortran's
     ``y(i) = y(i) - a * c(k) * x(i, k)`` in one statement), or ``None``."""
@@ -503,14 +504,14 @@ def fused_update(
         return None
     if not as_basic(scale).is_Number:
         return None
-    visited[tasklet] = None
-    visited[prior[0].src] = None
+    visited.add(tasklet)
+    visited.add(prior[0].src)
     terms = [_resolve(state, sdfg, edge, visited) for edge in others]
     return None if any(t is None for t in terms) else _Product(scale, terms)
 
 
 def body_term(
-    state: SDFGState, sdfg: SDFG, out_edge: MultiConnectorEdge[Memlet], out_slot: list, visited: dict
+    state: SDFGState, sdfg: SDFG, out_edge: MultiConnectorEdge[Memlet], out_slot: list, visited: OrderedSet[nodes.Node]
 ) -> tuple[object, bool, bool] | None:
     """``(term, accumulates, negated)`` of the tasklet writing ``out_edge``: a WCR sum, an aug-assign that re-reads
     ``out_slot`` (``[array, idx]``), or a plain assignment."""
@@ -531,7 +532,7 @@ def body_term(
         term = _resolve_tasklet(state, sdfg, adder, visited)
         return None if term is None else (term, False, False)
     # Aug-assign encoding: one input re-reads the output slot, the other is the product.
-    visited[adder] = None
+    visited.add(adder)
     resolved = [_resolve(state, sdfg, e, visited) for e in in_edges]
     if any(r is None for r in resolved):
         return None
@@ -553,7 +554,7 @@ def body_value(nest: _Nest, sdfg: SDFG) -> _BodyValue | None:
     if got is None:
         return None
     out_array, out_idx = got
-    visited: dict = {}
+    visited: OrderedSet[nodes.Node] = OrderedSet()
     staged = out_edge.src
     # ``acc = acc + t`` writes its sum to a staging scalar first, which is copied to the output: look through it
     if isinstance(staged, nodes.AccessNode) and staged.data in sdfg.arrays:
@@ -562,7 +563,7 @@ def body_value(nest: _Nest, sdfg: SDFG) -> _BodyValue | None:
             return None
         if state.out_degree(staged) != 1 or out_edge.data.wcr is not None:
             return None
-        visited[staged] = None
+        visited.add(staged)
         out_edge = state.in_edges(staged)[0]
     if not isinstance(out_edge.src, nodes.Tasklet):
         return None
@@ -632,15 +633,15 @@ def contraction_operands(nest: _Nest, value: _BodyValue, axes: dict) -> tuple[li
         return None
     if any(t.array == value.array for t in [*tensors, *coeffs]):
         return None  # the output feeds its own contraction -- a real loop-carried dependence
-    out_chars = dict.fromkeys(i for i in value.idx if i != "0")
-    in_chars = dict.fromkeys(i for t in tensors for i in t.idx if i != "0")
+    out_chars = OrderedSet(i for i in value.idx if i != "0")
+    in_chars = OrderedSet(i for t in tensors for i in t.idx if i != "0")
     if not out_chars:
         return None  # scalar output: a dot / full reduction, LoopToReduce's domain
     if not all(c in in_chars for c in out_chars):
         return None  # an output index no operand carries -- a broadcast, not a contraction
     if all(c in out_chars for c in in_chars):
         return None  # no contracted axis: elementwise or an outer product
-    if in_chars != dict.fromkeys(axes):
+    if in_chars != OrderedSet(axes):
         return None  # an axis indexes nothing -- lifting would silently drop its repetition
     return tensors, coeffs
 
@@ -722,11 +723,11 @@ def _direct_transpose(nest: _Nest, sdfg: SDFG, value: _BodyValue) -> TransposeSp
         return None
     if any(axis.begin != 0 for axis in nest.axes):
         return None  # the whole-array check below assumes axes from 0
-    params = dict.fromkeys(a.param for a in nest.axes)
+    params = OrderedSet(a.param for a in nest.axes)
     read = value.leaves[0]
     if read.op():
         return None  # a conjugate or real-part transpose is not a ``Transpose``
-    if dict.fromkeys(read.idx) != params or dict.fromkeys(value.idx) != params:
+    if OrderedSet(read.idx) != params or OrderedSet(value.idx) != params:
         return None
     if read.idx != list(reversed(value.idx)):
         return None
@@ -961,7 +962,7 @@ class LoopToEinsum(ppl.Pass):
         )
         # A source the einsum does not read (the prior value of an accumulated ``X``) still orders the nest after its
         # producer: beta=1 reads ``X`` in place through the output edge.
-        for src in dict.fromkeys(e.src for e in state.in_edges(entry)):
+        for src in OrderedSet(e.src for e in state.in_edges(entry)):
             if isinstance(src, nodes.AccessNode) and not state.edges_between(src, node):
                 state.add_nedge(src, node, Memlet())
         state.remove_nodes_from(scope.nodes())
@@ -1018,7 +1019,7 @@ def written_in(region: ControlFlowRegion) -> set[str]:
     return {n.data for st in region.states() for n in st.data_nodes() if st.in_degree(n) > 0}
 
 
-def control_reads(nest: LoopRegion) -> dict[str, None]:
+def control_reads(nest: LoopRegion) -> OrderedSet[str]:
     """The containers the nest's loop bounds, guards and interstate bindings read."""
     arrays = nest.sdfg.arrays
     regions = list(nest.all_control_flow_regions())
@@ -1029,7 +1030,7 @@ def control_reads(nest: LoopRegion) -> dict[str, None]:
         if isinstance(r, (LoopRegion, ConditionalBlock))
         for m in r.get_meta_read_memlets(arrays, include_scalars=True)
     ]
-    return dict.fromkeys(m.data for m in memlets)
+    return OrderedSet(m.data for m in memlets)
 
 
 def guarded_work_state(nest: LoopRegion) -> tuple[ControlFlowRegion, SDFGState] | None:
@@ -1084,7 +1085,7 @@ def match(nest: LoopRegion) -> Product | None:
         return None
     # The count and fill copies evaluate the guards and bindings before the nest writes anything, so they pick
     # the iterations the nest picks only when nothing the nest writes is read there.
-    if control_reads(nest).keys() & written_in(nest):
+    if control_reads(nest) & written_in(nest):
         return None
     inside = set(branch.states())
     if any(n.data == result.data for st in sdfg.states() if st not in inside for n in st.data_nodes()):

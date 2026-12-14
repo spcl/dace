@@ -26,6 +26,7 @@ import sympy
 from dace import data, properties, subsets
 from dace.memlet import Memlet
 from dace.optionals import required
+from dace.ordered import OrderedSet
 from dace.sdfg import SDFG, SDFGState, nodes, propagation
 from dace.symbolic import as_expr
 from dace.transformation import pass_pipeline as ppl
@@ -410,11 +411,11 @@ def split_buffer(
             return [piece for (key, element), piece in per_node.items() if key == id(end)]
         return [end]
 
-    ordered: dict[int, None] = {}
+    ordered: OrderedSet[int] = OrderedSet()
     for state, edge, node, on_src in ordering:
         if id(edge) in ordered:
             continue
-        ordered[id(edge)] = None
+        ordered.add(id(edge))
         for src in ends(edge.src):
             for dst in ends(edge.dst):
                 state.add_edge(src, None, dst, None, Memlet())

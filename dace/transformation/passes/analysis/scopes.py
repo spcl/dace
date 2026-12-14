@@ -224,29 +224,29 @@ class CodegenAnalysisPipeline(ppl.Pipeline):
         super().__init__([StateReachability(), AllocationScopes(), AccessInstances()])
 
 
-def enclosing_loop_iterators(block: ControlFlowBlock) -> dict[str, None]:
+def enclosing_loop_iterators(block: ControlFlowBlock) -> OrderedSet[str]:
     """Iterators of the ``LoopRegion``s around ``block`` in its own SDFG: invariant inside it, declared by no symbol
     table."""
-    names: dict[str, None] = {}
+    names: OrderedSet[str] = OrderedSet()
     region = block.parent_graph
     while region is not None and not isinstance(region, SDFG):
         if isinstance(region, LoopRegion) and region.loop_variable:
-            names[region.loop_variable] = None
+            names.add(region.loop_variable)
         region = region.parent_graph
     return names
 
 
-def scoped_names(sdfg: SDFG) -> dict[str, None]:
+def scoped_names(sdfg: SDFG) -> OrderedSet[str]:
     """Every loop iterator and map parameter bound inside ``sdfg`` (not its nested SDFGs). No symbol table holds
     them, so a fresh name must be checked against these too."""
-    names: dict[str, None] = {}
+    names: OrderedSet[str] = OrderedSet()
     for region in sdfg.all_control_flow_regions():
         if isinstance(region, LoopRegion) and region.loop_variable:
-            names[region.loop_variable] = None
+            names.add(region.loop_variable)
     for state in sdfg.states():
         for node in state.nodes():
             if isinstance(node, nodes.MapEntry):
-                names.update(dict.fromkeys(node.map.params))
+                names.update(node.map.params)
     return names
 
 

@@ -19,6 +19,7 @@ from dace.frontend.python import astutils
 from dace.libraries.standard.nodes import ArgReduce
 from dace.libraries.standard.nodes.reduce import Reduce
 from dace.optionals import required
+from dace.ordered import OrderedSet
 from dace.sdfg import nodes
 from dace.sdfg.state import (
     BreakBlock,
@@ -209,9 +210,9 @@ class GuardReadWiring(ast.NodeTransformer):
                 return None
             base, coeff = aff
             return symbolic.simplify(base + coeff * loop_var)
-        assigned: dict[str, None] = {}
+        assigned: OrderedSet[str] = OrderedSet()
         for e in self.loop.all_interstate_edges():
-            assigned.update(dict.fromkeys((e.data.assignments or {}).keys()))
+            assigned.update((e.data.assignments or {}).keys())
         if any(str(s) in assigned for s in idx.free_symbols):
             return None  # a per-iteration symbol in the index is not loop-invariant
         return symbolic.simplify(idx)
@@ -1012,11 +1013,11 @@ class ArgMaxLift(ppl.Pass):
             return None
         # Every symbol feeding base / coeff must be loop-invariant: not assigned
         # on any body interstate edge (a varying stride/base breaks the closed form).
-        body_assigned: dict[str, None] = {}
+        body_assigned: OrderedSet[str] = OrderedSet()
         for e in loop.all_interstate_edges():
-            body_assigned.update(dict.fromkeys((e.data.assignments or {}).keys()))
+            body_assigned.update((e.data.assignments or {}).keys())
         # membership-only scan (early-exit), iteration order does not affect the result
-        for s in dict.fromkeys([*coeff.free_symbols, *base.free_symbols]):
+        for s in OrderedSet([*coeff.free_symbols, *base.free_symbols]):
             if str(s) in body_assigned:
                 return None
         return base, coeff
@@ -1027,7 +1028,7 @@ class ArgMaxLift(ppl.Pass):
         return None
 
     #: Recognised unary gather transforms ``f(g)`` -> the Python builtin name.
-    SUPPORTED_TRANSFORMS: dict[str, None] = dict.fromkeys(["abs"])
+    SUPPORTED_TRANSFORMS: OrderedSet[str] = OrderedSet(["abs"])
 
     def _extract_transform(self, node: ast.AST) -> tuple[str | None, str | None]:
         """Return ``(transform, name)`` for a possibly-transformed operand."""
@@ -1247,7 +1248,7 @@ class ArgMaxLift(ppl.Pass):
         preloop: dict[str, str] = {}
         parent = loop.parent_graph
         cur: ControlFlowBlock = loop
-        seen: dict = {}
+        seen: OrderedSet[Any] = OrderedSet()
         overwritten: set[str] = set()  # by a block between the binding and the loop: the binding is no longer live
         while True:
             ins = parent.in_edges(cur)
@@ -1265,7 +1266,7 @@ class ArgMaxLift(ppl.Pass):
             overwritten.update(e.data.assignments or {})  # a farther binding of it is shadowed
             if e.src in seen or not isinstance(e.src, (SDFGState, ControlFlowRegion)):
                 break
-            seen[e.src] = None
+            seen.add(e.src)
             overwritten.update(e.src.read_and_write_sets()[1])
             if isinstance(e.src, ControlFlowRegion):
                 overwritten.update(k for edge in e.src.all_interstate_edges() for k in edge.data.assignments)
@@ -1660,7 +1661,7 @@ class ArgMaxLift(ppl.Pass):
         tree = wiring.visit(tree)
         if wiring.refused:
             return None
-        connectors = dict.fromkeys(conn for conn, memlet in wiring.reads.values())
+        connectors = OrderedSet(conn for conn, memlet in wiring.reads.values())
         for node in ast.walk(tree):
             if not isinstance(node, ast.Name):
                 continue
@@ -1679,7 +1680,7 @@ class ArgMaxLift(ppl.Pass):
         parent = loop.parent_graph
         cur: ControlFlowBlock = loop
         rhs: str | None = None
-        walked: dict[Any, None] = {}
+        walked: OrderedSet[Any] = OrderedSet()
         while rhs is None:
             ins = parent.in_edges(cur)
             if len(ins) != 1:
@@ -1689,13 +1690,13 @@ class ArgMaxLift(ppl.Pass):
             if rhs is None:
                 if not isinstance(edge.src, SDFGState) or edge.src in walked:
                     return None  # a cycle has no single pre-loop value to read
-                walked[edge.src] = None
+                walked.add(edge.src)
                 cur = edge.src
         try:
             seed = symbolic.pystr_to_symbolic(str(rhs))
         except Exception:  # pragma: no cover -- defensive
             return None
-        blocked = dict.fromkeys([loop.loop_variable, idx_carrier, *bindings])
+        blocked = OrderedSet([loop.loop_variable, idx_carrier, *bindings])
         if any(str(s) in blocked for s in seed.free_symbols):
             return None
         try:

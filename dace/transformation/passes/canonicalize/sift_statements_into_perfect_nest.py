@@ -5,6 +5,7 @@ import copy
 
 from dace import SDFG, symbolic
 from dace.optionals import required
+from dace.ordered import OrderedSet
 from dace.properties import CodeBlock
 from dace.sdfg import nodes
 from dace.sdfg.sdfg import InterstateEdge
@@ -65,11 +66,11 @@ def _outer_axis_independent(outer: LoopRegion, inner: LoopRegion, pre: list[SDFG
     iv = str(outer.loop_variable)
     states: list[SDFGState] = list(pre) + list(post) + list(inner.states())
 
-    written: dict[str, None] = {}
+    written: OrderedSet[str] = OrderedSet()
     for st in states:
         for n in st.nodes():
             if isinstance(n, nodes.AccessNode) and st.in_degree(n) > 0:
-                written[n.data] = None
+                written.add(n.data)
 
     for st in states:
         for e in st.edges():
@@ -126,15 +127,15 @@ def _read_data(states) -> set[str]:
     return {n.data for st in states for n in st.data_nodes() if is_read(st, n)}
 
 
-def _body_written_names(inner: LoopRegion) -> dict[str, None]:
+def _body_written_names(inner: LoopRegion) -> OrderedSet[str]:
     """Symbols (interstate-edge LHS) and data containers written inside ``inner``'s body."""
-    names: dict[str, None] = {}
+    names: OrderedSet[str] = OrderedSet()
     for e in inner.all_interstate_edges(recursive=True):
-        names.update(dict.fromkeys(e.data.assignments.keys()))
+        names.update(e.data.assignments.keys())
     for st in inner.states():
         for n in st.nodes():
             if isinstance(n, nodes.AccessNode) and st.in_degree(n) > 0:
-                names[n.data] = None
+                names.add(n.data)
     return names
 
 
@@ -173,14 +174,14 @@ def _match(sdfg: SDFG) -> tuple[LoopRegion, LoopRegion, list[SDFGState], list[SD
         if _carries_statement_data(inner, pre, post):
             continue  # a reduction: lifted as it stands, see the module docstring
         # Refuse a sifted interstate assignment whose LHS the body reassigns.
-        sifted_lhs: dict[str, None] = {}
+        sifted_lhs: OrderedSet[str] = OrderedSet()
         pre_lhs: set[str] = set()
         edge_of = {(e.src, e.dst): e for e in outer.edges()}
         chain = pre + [inner] + post
         for k, (a, b) in enumerate(zip(chain, chain[1:])):
             e = edge_of.get((a, b))
             if e is not None:
-                sifted_lhs.update(dict.fromkeys(e.data.assignments.keys()))
+                sifted_lhs.update(e.data.assignments.keys())
                 if k < len(pre):
                     pre_lhs.update(e.data.assignments.keys())
         body_written = _body_written_names(inner)
@@ -188,7 +189,7 @@ def _match(sdfg: SDFG) -> tuple[LoopRegion, LoopRegion, list[SDFGState], list[SD
             continue
         # The inner header runs before any sifted statement, so it must not read what ``pre`` produces
         pre_written = _written_data(pre)
-        if loop_header_names(inner) & (pre_written | sifted_lhs.keys() | body_written.keys()):
+        if loop_header_names(inner) & (pre_written | sifted_lhs | body_written):
             continue
         # Guarded, ``pre`` defines its values at the first inner iteration only, and every later one reads them:
         # a carry that leaves the inner loop sequential, where the outer loop maps around the unsifted nest.
