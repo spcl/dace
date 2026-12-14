@@ -1,12 +1,14 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
-"""``Transpose`` must decline OpenBLAS when the linked CBLAS has no ``?omatcopy``.
+"""``Transpose`` must refuse OpenBLAS when the linked CBLAS has no ``?omatcopy``.
 
 ``cblas_domatcopy`` is an OpenBLAS/MKL extension, not part of CBLAS. Where the BLAS that gets
 linked is a reference netlib build, every gemm in the graph resolves and this one symbol does not,
 so the kernel configures, compiles, and dies at link time with "undefined reference to
 `cblas_domatcopy'". That took banded_mmt's whole canonicalized CPU form down while its GPU form
-(a vendor ``geam``) ran, so the CPU expansion asks whether the symbol exists before using it.
+(a vendor ``geam``) ran, so the CPU expansion asks whether the symbol exists before using it and raises when it does not.
 """
+
+import pytest
 
 import dace
 from dace.libraries.blas.environments import openblas
@@ -34,11 +36,11 @@ def expanded_code(sdfg: dace.SDFG) -> str:
     return sdfg.generate_code()[0].clean_code
 
 
-def test_openblas_transpose_falls_back_when_the_extension_is_absent(monkeypatch):
-    """The numerics of the fallback are pinned in ``transpose_unit_extent_test``; this pins the
-    CHOICE, which is what a machine without the extension needs and cannot link to check."""
+def test_openblas_transpose_raises_when_the_extension_is_absent(monkeypatch):
+    """A machine without the extension cannot link the call, so the expansion refuses and names the pure one."""
     monkeypatch.setattr(openblas, "exports_symbol", lambda symbol: False)
-    assert "cblas_domatcopy" not in expanded_code(transpose_sdfg("transpose_no_extension"))
+    with pytest.raises(NotImplementedError, match="does not export cblas_domatcopy"):
+        expanded_code(transpose_sdfg("transpose_no_extension"))
 
 
 def test_openblas_transpose_keeps_the_call_when_the_symbol_resolves(monkeypatch):

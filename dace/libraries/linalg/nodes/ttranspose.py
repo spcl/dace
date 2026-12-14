@@ -219,11 +219,10 @@ class ExpandHPTT(ExpandTransformation):
         # strides are no such product has no faithful call here.
         outer_inp, outer_out = outer_size(inp_shape, inp_tensor.strides), outer_size(out_shape, out_tensor.strides)
         if outer_inp is None or outer_out is None:
-            warnings.warn(
-                "HPTT takes no stride array, so it cannot transpose this subset of a larger "
-                "container, falling back to the pure implementation"
+            raise NotImplementedError(
+                f"TensorTranspose {node.label}: HPTT takes no stride array, so it cannot transpose this subset of a "
+                "larger container, select the 'pure' implementation for this node"
             )
-            return ExpandPure.expansion(node, parent_state, parent_sdfg)
         axes = ",".join([sym2cpp(a) for a in node.axes])
         shape = ",".join([sym2cpp(s) for s in inp_shape])
         dchar = blas_helpers.to_blastype(inp_tensor.dtype.type).lower()
@@ -369,12 +368,10 @@ class ExpandGPUTensor(ExpandTransformation):
             # Packedness is a property of the moved REGION: a slice of a packed container is not
             # itself packed, and this vendor writes the output densely whatever its strides say.
             if not datacore.strides_equal(datacore.packed_c_strides(out_shape), out_tensor.strides):
-                warnings.warn(
-                    f"{cls.vendor} permute ignores the output tensor's strides and would pack a "
-                    "non-packed output, falling back to the pure implementation (still a GPU map "
-                    "on GPU-resident data)"
+                raise NotImplementedError(
+                    f"TensorTranspose {node.label}: {cls.vendor} permute ignores the output tensor's strides and "
+                    "would pack a non-packed output, select the 'pure' implementation for this node"
                 )
-                return ExpandPure.expansion(node, parent_state, parent_sdfg)
             modes_a, modes_c = modes_a[::-1], modes_c[::-1]
             extent_a, extent_c = extent_a[::-1], extent_c[::-1]
             stride_a, stride_c = stride_a[::-1], stride_c[::-1]

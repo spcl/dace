@@ -74,24 +74,27 @@ def test_transpose_pure_handles_a_unit_extent(shape):
     run(shape, "pure")
 
 
-@pytest.mark.parametrize("shape", SHAPES)
+@pytest.mark.parametrize("shape", [(5, 1), (1, 5), (4, 3)])
 def test_transpose_openblas_handles_a_unit_extent(shape):
     assert blas_environments.openblas.OpenBLAS.is_installed(), "OpenBLAS is not installed"
     run(shape, "OpenBLAS")
 
 
 @pytest.mark.parametrize("implementation", ["MKL", "OpenBLAS", "cuBLAS"])
-def test_a_one_element_operand_never_reaches_a_blas_call(implementation):
-    """The degenerate case must be intercepted BEFORE the library call is emitted, on every BLAS
-    expansion -- including the ones this machine cannot build. Expanding to an SDFG rather than a
-    CPP tasklet is what says the interception happened."""
-    from dace.sdfg.nodes import NestedSDFG
-
+def test_a_one_element_operand_raises_on_every_blas_expansion(implementation):
+    """A one-element operand is a scalar to the codegen but a buffer to the BLAS call, so the expansion refuses it
+    before emitting the call, including on the expansions this machine cannot build."""
     sdfg = build((1, 1), implementation)
-    sdfg.expand_library_nodes()
-    assert any(isinstance(n, NestedSDFG) for n, _ in sdfg.all_nodes_recursive()), (
-        f"{implementation} emitted a library call for a one-element operand"
-    )
+    with pytest.raises(NotImplementedError, match="one-element operand"):
+        sdfg.expand_library_nodes()
+
+
+@pytest.mark.parametrize("implementation", ["HPTT", "CPU", "CUDA"])
+def test_differing_operand_types_raise_on_the_tensor_and_tiled_expansions(implementation):
+    sdfg = build((4, 3), implementation)
+    sdfg.arrays["out"].dtype = dace.float32
+    with pytest.raises(NotImplementedError, match="equal operand types"):
+        sdfg.expand_library_nodes()
 
 
 @pytest.mark.parametrize("implementation", ["MKL", "OpenBLAS", "cuBLAS"])
@@ -176,8 +179,12 @@ def test_a_device_resident_operand_expands_to_a_device_map():
 if __name__ == "__main__":
     for s in SHAPES:
         test_transpose_pure_handles_a_unit_extent(s)
+    for s in [(5, 1), (1, 5), (4, 3)]:
+        test_transpose_openblas_handles_a_unit_extent(s)
+    for impl in ("HPTT", "CPU", "CUDA"):
+        test_differing_operand_types_raise_on_the_tensor_and_tiled_expansions(impl)
     for impl in ("MKL", "OpenBLAS", "cuBLAS"):
-        test_a_one_element_operand_never_reaches_a_blas_call(impl)
+        test_a_one_element_operand_raises_on_every_blas_expansion(impl)
         test_a_genuine_matrix_still_reaches_the_blas_call(impl)
         test_a_strided_operand_reaches_the_blas_call_with_its_row_stride(impl)
     for impl in ("pure", "OpenBLAS"):
