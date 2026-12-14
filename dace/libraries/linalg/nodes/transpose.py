@@ -67,13 +67,17 @@ def _is_single_element(node, state, sdfg) -> bool:
     return symbolic.equal(m * n, 1) is True
 
 
-def refuse_single_element(node, state, sdfg, implementation: str) -> None:
-    """Raise for a one-element operand, which no vendor ``implementation`` can take (see :func:`_is_single_element`)."""
-    if _is_single_element(node, state, sdfg):
-        raise NotImplementedError(
-            f"Transpose {node.label}: {implementation} cannot transpose a one-element operand, "
-            "select the 'pure' implementation for this node"
-        )
+OMATCOPY_DTYPES = (dace.float32, dace.float64, dace.complex64, dace.complex128)
+
+
+def omatcopy_supports(dtype) -> bool:
+    """Whether ``?omatcopy`` exists for ``dtype``: only the four BLAS floating types."""
+    return dtype in OMATCOPY_DTYPES
+
+
+def single_element_copy(node, state, sdfg):
+    """The one-element transpose: a plain Python tasklet copy, which every vendor expansion emits itself."""
+    return ExpandTransposePure.make_sdfg(node, state, sdfg)
 
 
 def _leading_dimensions(node, state, sdfg):
@@ -173,7 +177,8 @@ class ExpandTransposeMKL(ExpandTransformation):
     def expansion(node, state, sdfg):
         node.validate(sdfg, state)
 
-        refuse_single_element(node, state, sdfg, "MKL")
+        if _is_single_element(node, state, sdfg):
+            return single_element_copy(node, state, sdfg)
 
         # A row that is not contiguous has no leading dimension (see :func:`_leading_dimensions`).
         leading = _leading_dimensions(node, state, sdfg)
@@ -221,7 +226,7 @@ class ExpandTransposeMKL(ExpandTransformation):
 @dace.library.expansion
 class ExpandTransposeHPTT(ExpandTransformation):
     """The 2-D transpose as a ``TensorTranspose`` on a tensor library (:attr:`tensor_implementation`): HPTT on the host,
-    a vectorized, threaded transpose. A one-element operand or differing operand types raise."""
+    a vectorized, threaded transpose. A one-element operand is a plain copy tasklet. Differing operand types take the pure copy, with a warning."""
 
     environments = []
     tensor_implementation = "HPTT"
@@ -231,13 +236,14 @@ class ExpandTransposeHPTT(ExpandTransformation):
         node.validate(sdfg, state)
         in_types = {sdfg.arrays[e.data.data].dtype for e in blas_helpers.data_in_edges(node, state)}
         out_types = {sdfg.arrays[e.data.data].dtype for e in blas_helpers.data_out_edges(node, state)}
-        refuse_single_element(node, state, sdfg, cls.tensor_implementation)
+        if _is_single_element(node, state, sdfg):
+            return single_element_copy(node, state, sdfg)
         if in_types != out_types:
-            raise NotImplementedError(
+            warnings.warn(
                 f"Transpose {node.label}: {cls.tensor_implementation} needs equal operand types, got "
-                f"{sorted(map(str, in_types))} and {sorted(map(str, out_types))}, "
-                "select the 'pure' implementation for this node"
+                f"{sorted(map(str, in_types))} and {sorted(map(str, out_types))}, using the pure expansion"
             )
+            return ExpandTransposePure.make_sdfg(node, state, sdfg)
         nested = ExpandTransposePure.make_sdfg(node, state, sdfg)
         body = nested.start_state
         body.remove_nodes_from(list(body.nodes()))
@@ -279,7 +285,8 @@ class ExpandTransposeOpenBLAS(ExpandTransformation):
     def expansion(node, state, sdfg):
         node.validate(sdfg, state)
 
-        refuse_single_element(node, state, sdfg, "OpenBLAS")
+        if _is_single_element(node, state, sdfg):
+            return single_element_copy(node, state, sdfg)
 
         # A row that is not contiguous has no leading dimension (see :func:`_leading_dimensions`).
         leading = _leading_dimensions(node, state, sdfg)
@@ -295,6 +302,9 @@ class ExpandTransposeOpenBLAS(ExpandTransformation):
             return ExpandTransposePure.make_sdfg(node, state, sdfg)
 
         dtype = node.dtype
+        if not omatcopy_supports(dtype):
+            warnings.warn(f"Transpose {node.label}: OpenBLAS has no omatcopy for {dtype}, using the pure expansion")
+            return ExpandTransposePure.make_sdfg(node, state, sdfg)
         cast = ""
         if dtype == dace.float32:
             func = "somatcopy"
@@ -320,10 +330,10 @@ class ExpandTransposeOpenBLAS(ExpandTransformation):
         # declined outright for "undefined reference to `cblas_domatcopy'" while its GPU form (a
         # vendor ``geam``) ran. Ask before committing to the call.
         if openblas.exports_symbol("cblas_" + func) is False:
-            raise NotImplementedError(
-                f"Transpose {node.label}: the linked CBLAS does not export cblas_{func}, "
-                "select the 'pure' implementation for this node"
+            warnings.warn(
+                f"Transpose {node.label}: the linked CBLAS does not export cblas_{func}, using the pure expansion"
             )
+            return ExpandTransposePure.make_sdfg(node, state, sdfg)
 
         _, _, (m, n), _ = _get_transpose_input(node, state, sdfg)
         # Adaptations for BLAS API
@@ -353,7 +363,8 @@ class ExpandTransposeGPUBLAS(ExpandTransformation):
         node.validate(sdfg, state)
         dtype = node.dtype
 
-        refuse_single_element(node, state, sdfg, "the GPU BLAS geam")
+        if _is_single_element(node, state, sdfg):
+            return single_element_copy(node, state, sdfg)
 
         # A row that is not contiguous has no leading dimension (see :func:`_leading_dimensions`).
         leading = _leading_dimensions(node, state, sdfg)
@@ -368,11 +379,10 @@ class ExpandTransposeGPUBLAS(ExpandTransformation):
         ):
             return ExpandTransposePure.make_sdfg(node, state, sdfg)
 
-        try:
-            func, cdtype, factort = blas_helpers.cublas_type_metadata(dtype)
-        except TypeError as ex:
-            warnings.warn(f"{ex}. Falling back to pure expansion")
+        if not blas_helpers.blas_supports_type(dtype):
+            warnings.warn(f"Transpose {node.label}: geam has no type {dtype}, using the pure expansion")
             return ExpandTransposePure.expansion(node, state, sdfg, **kwargs)
+        func, cdtype, factort = blas_helpers.cublas_type_metadata(dtype)
 
         func = func + "geam"
         cdtype = cls.cast_ctype(cdtype)
@@ -488,18 +498,27 @@ class ExpandTransposeCUDA(ExpandTransformation):
         out_edge, out_outer, _, (ostride, out_elem) = _get_transpose_output(node, state, sdfg)
         dtype = node.dtype
 
+        # ``ExpandTransformation.apply`` attaches THIS class's ``environments`` to whatever is returned, so a
+        # delegation resets them: the pure copy calls no kernel and must not carry the CUDA header.
+        if _is_single_element(node, state, sdfg):
+            ExpandTransposeCUDA.environments = []
+            return single_element_copy(node, state, sdfg)
         # The kernel indexes rows by a leading dimension and elements by 1, so a non-unit element
         # stride (a transposed VIEW handed in as the operand) is not addressable this way.
         if symbolic.equal(in_elem, 1) is not True or symbolic.equal(out_elem, 1) is not True:
-            raise NotImplementedError(
+            warnings.warn(
                 f"Transpose {node.label}: the tiled CUDA kernel needs unit element strides, got "
-                f"{in_elem} and {out_elem}, select the 'pure' implementation for this node"
+                f"{in_elem} and {out_elem}, using the pure expansion"
             )
+            ExpandTransposeCUDA.environments = []
+            return ExpandTransposePure.expansion(node, state, sdfg, **kwargs)
         if sdfg.arrays[in_edge.data.data].dtype != sdfg.arrays[out_edge.data.data].dtype:
-            raise NotImplementedError(
-                f"Transpose {node.label}: the tiled CUDA kernel needs equal operand types, "
-                "select the 'pure' implementation for this node"
+            warnings.warn(
+                f"Transpose {node.label}: the tiled CUDA kernel needs equal operand types, using the pure expansion"
             )
+            ExpandTransposeCUDA.environments = []
+            return ExpandTransposePure.make_sdfg(node, state, sdfg)
+        ExpandTransposeCUDA.environments = [TiledTranspose]
 
         idstr = global_code_id(sdfg, state, node)
         ctype = dtype.base_type.ctype

@@ -38,6 +38,40 @@ def outer_size(shape: Sequence[Any], strides: Sequence[Any]) -> list | None:
     return outer
 
 
+def is_single_element(shape: Sequence[Any]) -> bool:
+    """Whether a tensor of extents ``shape`` provably holds exactly one element (a symbolic extent answers False)."""
+    return symbolic.equal(symbolic.pystr_to_symbolic(sympy.Mul(*shape)), 1) is True
+
+
+def single_element_copy(node, parent_state, parent_sdfg):
+    """The one-element permutation as a plain Python tasklet: the codegen types a one-element subset as a SCALAR, so
+    a vendor call expecting a buffer would be handed a value."""
+    inp_tensor, out_tensor, inp_shape, out_shape = node.validate(parent_sdfg, parent_state)
+    sdfg = dace.SDFG(f"{node.label}_sdfg")
+    _, inp_arr = sdfg.add_array(
+        "_inp_tensor", inp_shape, inp_tensor.dtype, inp_tensor.storage, strides=inp_tensor.strides
+    )
+    _, out_arr = sdfg.add_array(
+        "_out_tensor", out_shape, out_tensor.dtype, out_tensor.storage, strides=out_tensor.strides
+    )
+    state = sdfg.add_state(f"{node.label}_state")
+    inputs = {"_inp"}
+    code = f"_out = {node.alpha} * _inp"
+    if node.beta != 0:
+        inputs.add("_inout")
+        code += f" + {node.beta} * _inout"
+    tasklet = state.add_tasklet(f"{node.label}_tasklet", inputs, {"_out"}, code)
+    state.add_edge(state.add_read("_inp_tensor"), None, tasklet, "_inp", dace.Memlet.from_array("_inp_tensor", inp_arr))
+    if node.beta != 0:
+        state.add_edge(
+            state.add_read("_out_tensor"), None, tasklet, "_inout", dace.Memlet.from_array("_out_tensor", out_arr)
+        )
+    state.add_edge(
+        tasklet, "_out", state.add_write("_out_tensor"), None, dace.Memlet.from_array("_out_tensor", out_arr)
+    )
+    return sdfg
+
+
 @library.expansion
 class ExpandPure(ExpandTransformation):
     """Implements the pure expansion of TensorTranspose library node."""
@@ -162,6 +196,8 @@ class ExpandCPU(ExpandTransformation):
     @staticmethod
     def expansion(node, parent_state, parent_sdfg):
         inp_tensor, out_tensor, inp_shape, out_shape = node.validate(parent_sdfg, parent_state)
+        if is_single_element(inp_shape):
+            return single_element_copy(node, parent_state, parent_sdfg)
         rank = len(inp_shape)
         if (
             rank != len(inp_tensor.strides)
@@ -215,14 +251,17 @@ class ExpandHPTT(ExpandTransformation):
     @staticmethod
     def expansion(node, parent_state, parent_sdfg):
         inp_tensor, out_tensor, inp_shape, out_shape = node.validate(parent_sdfg, parent_state)
+        if is_single_element(inp_shape):
+            return single_element_copy(node, parent_state, parent_sdfg)
         # HPTT takes a non-packed operand only as an "outer size" per mode, no stride array: a subset whose
         # strides are no such product has no faithful call here.
         outer_inp, outer_out = outer_size(inp_shape, inp_tensor.strides), outer_size(out_shape, out_tensor.strides)
         if outer_inp is None or outer_out is None:
-            raise NotImplementedError(
+            warnings.warn(
                 f"TensorTranspose {node.label}: HPTT takes no stride array, so it cannot transpose this subset of a "
-                "larger container, select the 'pure' implementation for this node"
+                "larger container, using the pure implementation"
             )
+            return ExpandPure.expansion(node, parent_state, parent_sdfg)
         axes = ",".join([sym2cpp(a) for a in node.axes])
         shape = ",".join([sym2cpp(s) for s in inp_shape])
         dchar = blas_helpers.to_blastype(inp_tensor.dtype.type).lower()
@@ -333,6 +372,8 @@ class ExpandGPUTensor(ExpandTransformation):
     def expansion(cls, node, parent_state, parent_sdfg):
         inp_tensor, out_tensor, inp_shape, out_shape = node.validate(parent_sdfg, parent_state)
 
+        if is_single_element(inp_shape):
+            return single_element_copy(node, parent_state, parent_sdfg)
         if node.beta != 0:
             return cls.permute_then_fold_beta(node, inp_tensor, out_tensor, inp_shape, out_shape)
 
@@ -368,10 +409,12 @@ class ExpandGPUTensor(ExpandTransformation):
             # Packedness is a property of the moved REGION: a slice of a packed container is not
             # itself packed, and this vendor writes the output densely whatever its strides say.
             if not datacore.strides_equal(datacore.packed_c_strides(out_shape), out_tensor.strides):
-                raise NotImplementedError(
+                warnings.warn(
                     f"TensorTranspose {node.label}: {cls.vendor} permute ignores the output tensor's strides and "
-                    "would pack a non-packed output, select the 'pure' implementation for this node"
+                    "would pack a non-packed output, using the pure implementation (still a GPU map on "
+                    "GPU-resident data)"
                 )
+                return ExpandPure.expansion(node, parent_state, parent_sdfg)
             modes_a, modes_c = modes_a[::-1], modes_c[::-1]
             extent_a, extent_c = extent_a[::-1], extent_c[::-1]
             stride_a, stride_c = stride_a[::-1], stride_c[::-1]
@@ -510,6 +553,10 @@ class ExpandTensorTransposeCUDA(ExpandTransformation):
     def expansion(node, state, sdfg, **kwargs):
 
         inp_tensor, out_tensor, inp_shape, out_shape = node.validate(sdfg, state)
+        if is_single_element(inp_shape):
+            # ``apply`` attaches THIS class's ``environments`` to whatever is returned: the copy calls no kernel
+            ExpandTensorTransposeCUDA.environments = []
+            return single_element_copy(node, state, sdfg)
         plain_swap = list(node.axes) == [1, 0] and len(inp_shape) == 2 and node.alpha == 1 and node.beta == 0
         if not plain_swap:
             # ``ExpandTransformation.apply`` attaches THIS class's ``environments`` to whatever is

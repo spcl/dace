@@ -1,13 +1,14 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
-"""``Transpose`` must refuse OpenBLAS when the linked CBLAS has no ``?omatcopy``.
+"""``Transpose`` must decline OpenBLAS when the linked CBLAS has no ``?omatcopy``.
 
 ``cblas_domatcopy`` is an OpenBLAS/MKL extension, not part of CBLAS. Where the BLAS that gets
 linked is a reference netlib build, every gemm in the graph resolves and this one symbol does not,
 so the kernel configures, compiles, and dies at link time with "undefined reference to
 `cblas_domatcopy'". That took banded_mmt's whole canonicalized CPU form down while its GPU form
-(a vendor ``geam``) ran, so the CPU expansion asks whether the symbol exists before using it and raises when it does not.
+(a vendor ``geam``) ran, so the CPU expansion asks whether the symbol exists before using it and warns and expands pure when it does not.
 """
 
+import numpy as np
 import pytest
 
 import dace
@@ -36,11 +37,30 @@ def expanded_code(sdfg: dace.SDFG) -> str:
     return sdfg.generate_code()[0].clean_code
 
 
-def test_openblas_transpose_raises_when_the_extension_is_absent(monkeypatch):
-    """A machine without the extension cannot link the call, so the expansion refuses and names the pure one."""
+def test_openblas_transpose_warns_and_stays_correct_when_the_extension_is_absent(monkeypatch):
+    """A machine without the extension cannot link the call: the expansion warns and emits the pure transpose."""
     monkeypatch.setattr(openblas, "exports_symbol", lambda symbol: False)
-    with pytest.raises(NotImplementedError, match="does not export cblas_domatcopy"):
-        expanded_code(transpose_sdfg("transpose_no_extension"))
+    sdfg = transpose_sdfg("transpose_no_extension")
+    with pytest.warns(UserWarning, match="does not export cblas_domatcopy"):
+        code = expanded_code(sdfg)
+    assert "cblas_domatcopy" not in code
+    a = np.arange(ROWS * COLUMNS, dtype=np.float64).reshape(ROWS, COLUMNS)
+    out = np.zeros((COLUMNS, ROWS))
+    sdfg(a=a.copy(), out=out)
+    assert np.array_equal(out, a.T)
+
+
+def test_openblas_transpose_warns_and_stays_correct_for_an_integer_type():
+    sdfg = transpose_sdfg("transpose_integer")
+    sdfg.arrays["a"].dtype = sdfg.arrays["out"].dtype = dace.int64
+    next(n for n, state in sdfg.all_nodes_recursive() if isinstance(n, Transpose)).dtype = dace.int64
+    with pytest.warns(UserWarning, match="no omatcopy for int64"):
+        code = expanded_code(sdfg)
+    assert "cblas_" not in code
+    a = np.arange(ROWS * COLUMNS, dtype=np.int64).reshape(ROWS, COLUMNS)
+    out = np.zeros((COLUMNS, ROWS), dtype=np.int64)
+    sdfg(a=a.copy(), out=out)
+    assert np.array_equal(out, a.T)
 
 
 def test_openblas_transpose_keeps_the_call_when_the_symbol_resolves(monkeypatch):
