@@ -634,6 +634,9 @@ def derive_parallelism(
                 ),
             )
         ]
+    # SSA leaves one definition per name, which is when propagation can substitute it (``j = j_0 + 1`` into ``b[j]``);
+    # the lifts above (a compaction's ``j = total``) write fresh definitions the ingest SSA never saw.
+    s += [(label, SymbolSSA())]
     # Single definitions forward before loops are judged.
     s += [(label, PropagateSymbols())]
     s += [(label, HoistSymbolAssignments())]

@@ -573,7 +573,7 @@ required:
 
                     parallel_min_work_per_region:
                         type: int
-                        default: 0
+                        default: 256
                         title: Parallel region break-even iterations
                         description: >
                             Iterations a top-level map must have to pay for the fork/join of
@@ -583,9 +583,8 @@ required:
                             graph, but its generated OpenMP region takes the serial branch
                             below this runtime count. An
                             enclosing loop is NOT a reason to sequentialize: it multiplies
-                            the parallel and the sequential cost alike. 0 assumes a fork costs
-                            nothing: every top-level map stays parallel unless nested
-                            parallelism or another safety rule sequentializes it.
+                            the parallel and the sequential cost alike. 0 disables the size
+                            rule, leaving only the nested-parallelism rule.
 
                     parallel_min_work_per_thread:
                         type: int
