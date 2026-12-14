@@ -27,7 +27,7 @@ from dace import Memlet
 from dace.config import set_temporary
 from dace.libraries.linalg import Cholesky, Solve
 from dace.transformation.auto.auto_optimize import set_fast_implementations
-from dace.transformation.dataflow import MapFusion
+from dace.transformation.dataflow import MapFusionVertical
 from dace.transformation.interstate import LoopToMap
 from tests.corpus.polybench import polybench
 
@@ -39,7 +39,7 @@ CODEGENS = ["legacy", "experimental"]
 def _cpu_pipeline(sdfg):
     sdfg.simplify()
     sdfg.apply_transformations_repeated(LoopToMap)
-    sdfg.apply_transformations_repeated(MapFusion)
+    sdfg.apply_transformations_repeated(MapFusionVertical)
     sdfg.simplify()
 
 

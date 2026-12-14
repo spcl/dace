@@ -283,6 +283,73 @@ def hull_copy_is_safe(node: "CopyLibraryNode", parent_state: dace.SDFGState) -> 
     return True
 
 
+def _wrapper_used_symbols(exprs: list[symbolic.SymExpr]) -> set[str]:
+    """Names the wrapper descriptors use: free symbols of collapsed shapes/strides."""
+    used: set[str] = set()
+    for expr in exprs:
+        if isinstance(expr, symbolic.SymExpr):
+            for part in (expr.expr, expr.approx):
+                if isinstance(part, sympy.Basic):
+                    used |= {str(s) for s in part.free_symbols}
+        elif isinstance(expr, sympy.Basic):
+            used |= {str(s) for s in expr.free_symbols}
+        elif isinstance(expr, str):
+            used |= symbolic.free_symbols_and_functions(expr)
+    return used
+
+
+def _declare_wrapper_symbols(
+    wrapper: dace.SDFG, parent_state: dace.SDFGState, node: "CopyLibraryNode", exprs: list[symbolic.SymExpr]
+) -> None:
+    """Declare in ``wrapper`` the parent symbols its descriptors use, with their dtype/predicates.
+
+    The wrapper is a nested SDFG whose arrays carry collapsed shapes/strides naming the parent's
+    symbols (``N``, ``LEN_1D``); leaving them undeclared makes ``add_array`` re-declare them at
+    the default type. Scope-bound names (map/loop iterators, dynamic connectors) are never SDFG
+    symbols, so they are skipped.
+    """
+    # Avoid import loop: symbol_repo imports nodes/state, so read it only here.
+    from dace.sdfg.symbol_repo import scope_bound_names
+
+    parent_sdfg = parent_state.sdfg
+    used = _wrapper_used_symbols(exprs) - set(wrapper.symbols.keys())
+    if not used:
+        return
+    scope_names = scope_bound_names(parent_sdfg)
+    defined = None
+    for name in sorted(used):
+        if name in wrapper.symbols or name in wrapper.arrays:
+            continue
+        if name in scope_names:
+            continue
+        if name in parent_sdfg.symbols:
+            dtype = parent_sdfg.symbols[name]
+            predicates = parent_sdfg.symbol_repo.params.predicates.get(name, frozenset())
+            scale = symbolic.Scale.SMALL if name in parent_sdfg.symbol_repo.small else symbolic.Scale.DEFAULT
+            wrapper.add_symbol(name, dtype, predicates=predicates, scale=scale)
+            if name in parent_sdfg.symbol_repo.shape_declared:
+                wrapper.symbol_repo.shape_declared.add(name)
+            if name in parent_sdfg.constants_prop and name not in wrapper.constants_prop:
+                ctype, cval = parent_sdfg.constants_prop[name]
+                wrapper.add_constant(name, cval, ctype)
+            continue
+        if defined is None:
+            try:
+                defined = parent_state.symbols_defined_at(node)
+            except Exception:
+                defined = {}
+        if name in defined and name not in scope_names:
+            wrapper.add_symbol(name, defined[name])
+            continue
+        arr = parent_sdfg.arrays.get(name)
+        if isinstance(arr, data.Scalar):
+            wrapper.add_symbol(name, arr.dtype)
+            continue
+        if name in parent_sdfg.constants_prop and name not in wrapper.constants_prop:
+            ctype, cval = parent_sdfg.constants_prop[name]
+            wrapper.add_constant(name, cval, ctype)
+
+
 def _make_expansion_sdfg(
     node: "CopyLibraryNode", parent_state: dace.SDFGState, allow_cross_storage: bool = False
 ) -> CopyExpansion:
@@ -304,6 +371,12 @@ def _make_expansion_sdfg(
     # C++ as an identifier (``dace/sdfg/sdfg.py`` sanitizes data names the same way).
     label = node.label.replace(".", "_")
     sdfg = dace.SDFG(f"{label}_sdfg")
+    _declare_wrapper_symbols(
+        sdfg,
+        parent_state,
+        node,
+        in_shape_collapsed + in_strides_collapsed + out_shape_collapsed + out_strides_collapsed,
+    )
     sdfg.add_array(inp_name, in_shape_collapsed, inp.dtype, inp.storage, strides=in_strides_collapsed)
     sdfg.add_array(out_name, out_shape_collapsed, out.dtype, out.storage, strides=out_strides_collapsed)
     # Match the ambient stream connector if the experimental GPU codegen wired one in.

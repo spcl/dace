@@ -1,10 +1,8 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
-"""``MarkTileDims`` -- validation-only: pick K innermost params per inner map, build a
-:class:`TileDimSpec` per candidate.
+"""Validate and record K innermost tiled dims per inner map.
 
-First per-map analysis step in the v2 orchestrator. Loud failure on any inner map that can't
-be K-dim tiled (step != 1, < K params, ...) so error points at the offending map, not a
-confusing downstream masked-tail failure.
+First per-map analysis step: loud failure on ineligible maps so the error points
+at the offending map. No SDFG mutation.
 """
 
 from typing import Any
@@ -30,13 +28,7 @@ from dace.transformation.passes.vectorization.utils.tile_dims import TileDimSpec
 
 @properties.make_properties
 class MarkTileDims(ppl.Pass):
-    """Validate + record K innermost tiled dims per inner map.
-
-    Per innermost map: take last ``K`` params (``K = len(widths)``), check step == 1 on each,
-    build a :class:`TileDimSpec` recording iter-vars, widths, original exclusive upper bounds.
-    Returns ``{MapEntry: TileDimSpec}`` for downstream passes. No SDFG mutation; failures raise
-    ``NotImplementedError`` naming the offending map by label.
-    """
+    """Validate + record K innermost tiled dims per inner map."""
 
     CATEGORY: str = "Vectorization Preparation"
 
@@ -111,18 +103,9 @@ class MarkTileDims(ppl.Pass):
         self.even_widths = list(even_widths)
 
     def modifies(self) -> ppl.Modifies:
-        """Read-only pass.
-
-        :returns: ``ppl.Modifies.Nothing``.
-        """
         return ppl.Modifies.Nothing
 
     def should_reapply(self, modified: ppl.Modifies) -> bool:
-        """Validation pass; never re-applies.
-
-        :param modified: Earlier passes' modifications (unused).
-        :returns: ``False``.
-        """
         return False
 
     def _classify_one(self, state: dace.SDFGState, map_entry: MapEntry) -> TileDimSpec | None:
@@ -179,13 +162,7 @@ class MarkTileDims(ppl.Pass):
         raise NotImplementedError(f"MarkTileDims: {msg}")
 
     def apply_pass(self, sdfg: dace.SDFG, _: dict[str, Any]) -> dict[MapEntry, TileDimSpec] | None:
-        """Walk every innermost map and record the K-dim spec.
-
-        :param sdfg: SDFG to analyze.
-        :param _: Pipeline-results placeholder (unused).
-        :returns: ``{MapEntry: TileDimSpec}`` per eligible inner map; ``None`` when none matched.
-        :raises NotImplementedError: When an inner map is ineligible and ``skip_ineligible`` False.
-        """
+        """Walk every innermost map and record its K-dim spec."""
         specs: dict[MapEntry, TileDimSpec] = {}
         # Safe: this loop only classifies, so the gate's whole-SDFG scan is shared, not O(maps^2).
         scan_cache: dict[int, Any] = {}

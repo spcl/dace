@@ -35,7 +35,7 @@ from dace.sdfg.tasklet_utils import tasklet_assignment
 from dace.sdfg.utils import data_in_edges, data_out_edges
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation import transformation
-from dace.transformation.dataflow.redundant_array import same_extent as shared_same_extent
+from dace.transformation.dataflow.redundant_array import same_extent
 from dace.transformation.passes.array_elimination import ArrayElimination
 
 
@@ -76,12 +76,7 @@ def view_source(sdfg: SDFG, name: str) -> bool:
 
 
 def source_written_between(source: str, writer_state: SDFGState) -> bool:
-    """Whether ``source`` is written in any state of the writer's SDFG besides ``writer_state``.
-
-    Moved from ForwardCopies' ``source_unwritten_until`` and ``unchanged`` and ForwardStoreToLoad's writer
-    checks: a value read later is the copied one only when no other state overwrites the source in between.
-    Writes inside ``writer_state`` itself are judged by the ordering checks of each pattern, not here.
-    """
+    """Whether ``source`` is written in any other state of the writer's SDFG."""
     owner: SDFG = writer_state.sdfg
     for state in owner.states():
         if state is writer_state:
@@ -93,13 +88,7 @@ def source_written_between(source: str, writer_state: SDFGState) -> bool:
 
 
 def nested_symbol_mapping_differs(state: SDFGState, edge: MultiConnectorEdge[Memlet]) -> bool:
-    """Whether the memlet tree of ``edge`` reaches a nested SDFG: its connector must match the whole container.
-
-    Moved from ForwardCopies' ``readers_take_the_source`` and FoldScalarReadCopies' ``read_by_tasklets``: a
-    scalar a nested SDFG reads cannot become the source element because the connector descriptor must match the
-    container it reads. Member EliminateCopyBack accepts a nested writer and restates its connector instead;
-    that case stays in its own matcher and is noted where the two disagree.
-    """
+    """Whether the memlet tree of ``edge`` reaches a nested SDFG."""
     return any(isinstance(leaf.dst, nodes.NestedSDFG) for leaf in state.memlet_tree(edge).leaves())
 
 
@@ -226,11 +215,6 @@ def fills(state: SDFGState, subset: subsets.Range, desc: data.Data) -> bool:
     """Whether ``subset`` is all of ``desc``, also when ``desc`` names a copy of a symbol on entry to ``state``."""
     whole = subsets.Range.from_array(desc)
     return same_extent(subset, whole) or same_extent(subset, held_extent(state, whole))
-
-
-def same_extent(first: Any, second: Any) -> bool:
-    """Whether two subsets or shapes cover the same extent (shared with redundant-array elimination)."""
-    return shared_same_extent(first, second)
 
 
 def offset_copy_subsets(
@@ -568,12 +552,7 @@ def mapped(found: CopyMap, inner: subsets.Range, element: bool) -> subsets.Range
 def restated_read(
     cmap: CopyMap, inner: subsets.Range, element: bool, state: SDFGState, node: nodes.Node
 ) -> subsets.Range:
-    """``inner`` restated in the source's index space; an element read of a gathered dimension drops the
-    clamps the reader's ranges cannot bind (``min(max(i, 0), N - 1)`` is ``i``).
-
-    Moved from ForwardCopies' ``forward_reads``: each halo reader recomputes its clamped index, which costs
-    a few integer operations and saves the transient's store and reload.
-    """
+    """``inner`` restated in the source's index space; gathered dims clamp under facts."""
     restated = mapped(cmap, inner, element)
     if element and any(not isinstance(item, str) for item in cmap.index):
         facts = SymbolResolver().facts_at(state, node)
@@ -842,11 +821,6 @@ def view_keeps_a_data_binding(state: SDFGState, view: nodes.AccessNode, dropped:
     return False
 
 
-def scalar_writers(state: SDFGState, name: str) -> list[nodes.Node]:
-    """The nodes through which ``state`` writes container ``name``."""
-    return [node for node in state.data_nodes() if node.data == name and state.in_degree(node) > 0]
-
-
 def consumer_end(state: SDFGState, consumer: nodes.Node) -> nodes.Node:
     """The node after which ``consumer`` has read the scalar: a tasklet itself, a scope its exit."""
     return state.exit_node(consumer) if isinstance(consumer, nodes.EntryNode) else consumer
@@ -927,7 +901,7 @@ def source_stable_for_consumers(
     viewed = sdutil.get_last_view_node(state, root).data if isinstance(source, data.View) else root.data
     if any(
         writer not in before and writer not in after and not written_apart(state, writer, subset, resolver)
-        for writer in scalar_writers(state, viewed)
+        for writer in writers(state, viewed)
     ):
         return False
     ends = [consumer_end(state, edge.dst) for edge in consumers if isinstance(edge.dst, nodes.EntryNode)]
@@ -1110,14 +1084,10 @@ def reaching_writes(
 ) -> dict[MultiConnectorEdge[Memlet], Source]:
     """Return every read with ONE reaching write that is a copy, a constant fill or a same-iteration store.
 
-    Reads without a unique source are absent. Reads only; never rewrites. ``scopes`` mirrors
-    ``FoldScalarReadCopies(scopes)``: when true (the FINISH stage at ``pipeline.py:1050``) a read copy
-    a map broadcasts also reads the source element; when false (the early stages at ``:295``, ``:637``)
-    only tasklet consumers do. The default covers every member, so the fused pass sees FINISH candidates.
-    ``fill_only`` keeps the Fill row alone: the recompose stage at ``pipeline.py:1005`` replaces
-    FillThroughCopies, so only copies of constant fills forward there; the Copy, Store and scalar rows
-    fire at their own members' call sites (tickets 10-S2..10-S5), never early where fusion expects the
-    intermediate.
+    Reads without a unique source are absent. Reads only; never rewrites.
+
+    :param scopes: also fold a read copy into the scopes it feeds.
+    :param fill_only: forward copies of constant fills only.
     """
     found: dict[MultiConnectorEdge[Memlet], Source] = {}
     for owner in sdfg.all_sdfgs_recursive():
@@ -1127,10 +1097,6 @@ def reaching_writes(
             for node in state.data_nodes():
                 accesses.setdefault(node.data, []).append((state, node))
         # Offset copies: each read of the copy at the shifted index reads the source.
-        # Conservative by design: offset_forwardable already proves the path-sensitive
-        # source_unwritten_until for the readers, and the coarse whole-SDFG source_written_between
-        # below stays as a second guard (it over-refuses when another state writes the source on a
-        # path no reader takes).
         if not fill_only:
             for state in owner.states():
                 for edge in list(state.edges()):
@@ -1254,15 +1220,6 @@ def reaching_writes(
                         continue
                     found[copy_edge] = Fill(value=str(fill.value))
         # Same-iteration stores: each read of the stored element reads the tasklet output.
-        # Member ForwardStoreToLoad also accepts an access-node store; that case reads the stored array
-        # element, so the analysis records it as a Copy of that element (the two members agree on the value,
-        # they disagree on whether the store needs a register: Store keeps one, Copy reads the array).
-        # A tasklet store keeps the register: the reader must not reload the array, or the array
-        # read-after-write keeps the producer and its consumer in different maps (s319 needs both
-        # a_fwd and b_fwd to fuse to ONE map; a Copy of the stored element leaves TWO). The array
-        # still lands in memory through the register, so writes to it in other states (s319's
-        # b[0] = sum tail) do not stand in for this iteration's value: no cross-state guard here,
-        # matching ForwardStoreToLoad, which never had one.
         for state, loop_variables in ({} if fill_only else loop_body_states(owner)).items():
             for node in list(state.data_nodes()):
                 match = forwardable_store(state, node, loop_variables)
@@ -1277,13 +1234,14 @@ def reaching_writes(
                     continue
                 if source_written_between(node.data, state):
                     continue
+                source_subset = write.data.get_src_subset(write, state)
+                if not isinstance(source_subset, subsets.Range):
+                    continue
                 for read in reads:
                     if nested_symbol_mapping_differs(state, read):
                         continue
-                    found[read] = Copy(src=write.src.data, subset=copy_module.deepcopy(write_subset))
+                    found[read] = Copy(src=write.src.data, subset=copy_module.deepcopy(source_subset))
         # Copy-backs: the copy into the original array reads the transient the map filled.
-        # The rewrite writes the target in place, so the analysis records the copy as reading the target's
-        # subset: the value lands there either way. Member EliminateCopyBack refuses what in_place refuses.
         for state in [] if fill_only else owner.states():
             uses = Counter(node.data for inner in owner.states() for node in inner.data_nodes())
             for region in owner.all_control_flow_regions():
@@ -1307,8 +1265,6 @@ def reaching_writes(
                     continue
                 found[back.copy_edge] = Copy(src=back.copy_edge.dst.data, subset=copy_module.deepcopy(subset))
         # Scalar copies: reads fold to the source element, results to the producing tasklet.
-        # Member FoldScalarReadCopies runs scopes=False early (:295, :637) and scopes=True at FINISH
-        # (:1050): only the latter folds a copy a map broadcasts, via EntryNode consumers.
         counts = scalar_counts(owner)
         resolver = SymbolResolver()
         for state in [] if fill_only else owner.states():
@@ -1516,6 +1472,20 @@ def forward_scalar_write(state: SDFGState, read: MultiConnectorEdge[Memlet], sou
     written = scalar_write_subset(read)
     if written is None:
         return False
+    forwarded: list[tuple[MultiConnectorEdge[Memlet], Memlet]] = []
+    for consumer in state.out_edges(scalar):
+        if consumer is read:
+            continue
+        memlet = copy_module.deepcopy(consumer.data)
+        if not memlet.is_empty():
+            if memlet.data == scalar.data:
+                memlet.data = read.dst.data
+                memlet.subset = copy_module.deepcopy(written)
+            elif isinstance(consumer.dst, nodes.AccessNode) and memlet.data == consumer.dst.data:
+                memlet.other_subset = copy_module.deepcopy(written)
+            else:
+                return False
+        forwarded.append((consumer, memlet))
     state.add_edge(
         produce.src,
         produce.src_conn,
@@ -1523,8 +1493,12 @@ def forward_scalar_write(state: SDFGState, read: MultiConnectorEdge[Memlet], sou
         read.dst_conn,
         Memlet(data=read.dst.data, subset=copy_module.deepcopy(written)),
     )
-    if scalar in state.nodes():
-        state.remove_node(scalar)
+    for consumer, memlet in forwarded:
+        state.add_edge(read.dst, None, consumer.dst, consumer.dst_conn, memlet)
+    for before in state.in_edges(scalar):
+        if before.data.is_empty():
+            state.add_nedge(before.src, read.dst, Memlet())
+    state.remove_node(scalar)
     return True
 
 
@@ -1672,6 +1646,16 @@ def forward_copy(
             if not still:
                 owner.remove_data(back.transient.data, validate=False)
         return True
+    if isinstance(read.src, nodes.AccessNode) and read.src.data != source.src:
+        fills = [edge for edge in state.in_edges(read.src) if not edge.data.is_empty()]
+        if len(fills) == 1:
+            root = state.memlet_path(fills[0])[0].src
+            if isinstance(root, nodes.AccessNode) and root.data != source.src:
+                # A copy-map transient is filled through its copy body: the path root is the
+                # intermediate, not the source. The copy map itself proves the value.
+                found_map = copy_map(owner, state, read.src)
+                if found_map is None or found_map.source.data != source.src:
+                    return False
     copy_name = read.data.data
     if isinstance(read.src, nodes.AccessNode) and read.src.data != source.src:
         copy_name = read.src.data
@@ -1708,9 +1692,6 @@ def forward_copy(
         src_nodes = [node for node in state.data_nodes() if node.data == source.src]
         fills = [edge for edge in state.in_edges(copy_node) if not edge.data.is_empty()]
         if isinstance(owner.arrays.get(copy_node.data), data.Scalar) and len(fills) == 1:
-            # Moved from FoldScalarReadCopies' ``fold``: a scalar's readers stay where the scalar
-            # sat, fed by whatever fed it (a map entry keeps its scope); a source access node
-            # outside that scope cannot feed them directly. Every tree edge reads the same source element.
             for tree_edge in [read, *downstream]:
                 tree_edge.data.data = source.src
                 tree_edge.data.subset = copy_module.deepcopy(new_subset)
@@ -1785,8 +1766,6 @@ def cleanup_copy_transient(owner: SDFG, transient_name: str) -> None:
             outgoing = [edge for edge in list(state.out_edges(transient)) if not edge.data.is_empty()]
             if outgoing:
                 continue
-            # Moved from FoldScalarReadCopies' ``fold``: an empty edge out of the scalar orders a later
-            # node after the read; a node it alone kept inside a scope stays inside it.
             entry = state.entry_node(transient)
             for edge in list(state.out_edges(transient)):
                 if edge.data.is_empty():
@@ -1818,13 +1797,8 @@ class ForwardValues(ppl.Pass):
         dtype=bool, default=False, desc="Forward copies of constant fills only (the recompose stage)"
     )
 
-    def __init__(self, scopes: bool = False, fill_only: bool = False):
-        """Create the forwarder; ``scopes`` mirrors ``FoldScalarReadCopies(scopes)`` (FINISH only).
-
-        ``fill_only`` keeps the Fill row alone: the recompose stage replaces FillThroughCopies, so
-        only constant-fill copies forward there; the Copy, Store and scalar rows fire at their own
-        members' call sites (tickets 10-S2..10-S5), never early where fusion expects the intermediate.
-        """
+    def __init__(self, scopes: bool = False, fill_only: bool = False) -> None:
+        """Create the forwarder; ``scopes`` also folds into scopes, ``fill_only`` fills only."""
         super().__init__()
         self.scopes = scopes
         self.fill_only = fill_only

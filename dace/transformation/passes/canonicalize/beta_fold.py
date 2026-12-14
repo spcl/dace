@@ -1,11 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
-"""Fold the elementwise scaling around a contraction library node onto its ``alpha`` and ``beta``.
-
-- ``X = b * X + a * T`` after the node that writes ``T``: the node writes ``X`` with ``alpha * a`` and ``beta = b``.
-- ``T = a * Y`` feeding one operand: the node reads ``Y`` with ``alpha * a``.
-
-``a`` and ``b`` are numbers, or a runtime scalar a GEMM reads through its ``_alpha`` / ``_beta`` connector.
-"""
+"""Fold elementwise scaling around a contraction onto its ``alpha``/``beta``."""
 
 import copy
 from dataclasses import dataclass
@@ -21,7 +15,7 @@ from dace.sdfg.graph import MultiConnectorEdge
 from dace.sdfg.state import SDFGState
 from dace.sdfg.utils import data_in_edges, data_out_edges
 from dace.transformation import pass_pipeline as ppl
-from dace.transformation.passes.canonicalize.idiom_recognition.loop_to_einsum import tasklet_expr
+from dace.transformation.passes.canonicalize.idiom_recognition.contraction import tasklet_expr
 from dace.transformation.transformation import explicit_cf_compatible
 
 
@@ -35,8 +29,7 @@ class Coefficient:
 
 @dataclass(slots=True)
 class ScopeValue:
-    """What a map chain down to its tasklets stores: ``value`` over one symbol per read container, the reads by
-    name (inner edges at the innermost entry), and the one write edge into the innermost exit."""
+    """What a map chain down to its tasklets stores: ``value`` over one symbol per read container, the reads by name (inner edges at the innermost entry), and the one write edge into the innermost exit."""
 
     params: list[str]
     ranges: list
@@ -140,8 +133,7 @@ def coefficient(expr: Any, scalars: dict[str, MultiConnectorEdge]) -> Coefficien
 
 
 def scalar_reads(state: SDFGState, value: ScopeValue, exclude: tuple[str, ...]) -> dict[str, MultiConnectorEdge] | None:
-    """The outer edges of the single-element reads of ``value`` other than ``exclude``, by name; ``None`` when a
-    read is neither."""
+    """The outer edges of the single-element reads of ``value`` other than ``exclude``, by name; ``None`` when a read is neither."""
     scalars: dict[str, MultiConnectorEdge] = {}
     for name, edge in value.reads.items():
         if name in exclude:
@@ -236,8 +228,7 @@ def same_layout(a: data.Data, b: data.Data) -> bool:
 def whole_temp_output(
     sdfg: SDFG, state: SDFGState, node: nodes.LibraryNode, counts: dict[str, int]
 ) -> tuple[Any, Any, nodes.AccessNode] | None:
-    """The edge into ``T``, the view hop (or ``None``) and ``T``, when ``node``'s one output writes the whole of a
-    transient ``T`` used in this state alone, directly or through one view."""
+    """The edge into ``T``, the view hop (or ``None``) and ``T``, when ``node``'s one output writes the whole of a transient ``T`` used in this state alone, directly or through one view."""
     outs = data_out_edges(state, node)
     if len(outs) != 1 or len(state.out_edges(node)) != 1 or not isinstance(outs[0].dst, nodes.AccessNode):
         return None

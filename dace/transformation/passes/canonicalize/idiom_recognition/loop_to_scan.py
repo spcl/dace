@@ -1,103 +1,54 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
-"""Lift a sequential prefix-scan loop to a ``Scan`` library node.
+"""Composite-body and scalar-carry scan matchers used by :class:`LiftScans`.
 
-A loop body shaped like ::
-
-    for i in range(start, end + 1):
-        out[i + 1, jl, ...] = out[i, jl, ...] OP delta[i + d, jl, ...]
-
-is the textbook inclusive prefix scan along the ``i`` axis: ``out[i+1]`` is the
-running reduction of ``delta[start+d .. i+d]`` combined with the seed ``out[start]``.
-This pass detects that shape and replaces the loop with three sibling states:
-
-1. **delta-build** -- a ``Map`` over the iteration range that copies ``delta[i+d, ...]``
-   into a fresh 1-D transient ``_scan_in_<out>`` (size = trip count).
-2. **scan** -- a :class:`~dace.libraries.standard.nodes.scan.Scan` libnode that
-   computes ``_scan_out_<out>`` from ``_scan_in_<out>`` (CPU expansion = OpenMP 5.0
-   parallel scan; CUDA expansion = ``gpucub::DeviceScan``).
-3. **seed-add** -- a ``Map`` that writes ``out[i+1, jl, ...] = seed + _scan_out_<out>[i]``
-   where ``seed = out[start, jl, ...]`` (the pre-loop value at the read end of the chain).
-
-A computed delta (``out[i+1] = out[i] + a[i] * b[i] + c[i]``) is built into the delta
-buffer first. A first-order LINEAR recurrence (``a[i] = a[i] + a[i-1] * b[i]``) lifts
-as ``op=AFFINE``: :func:`match_affine_scan` proves linearity in the carry symbolically.
-The SECOND-order one (``a[i] = a[i] + a[i-1] * b[i] + a[i-2] * c[i]``)
-lifts as ``op=LINEAR2``, whose carry is the affine map of the pair ``(a[i-1], a[i-2])``.
-
-Compatibility with :class:`~dace.transformation.passes.loop_to_reduce.LoopToReduce`:
-``LoopToReduce``'s tasklet matcher refuses any loop whose write subset depends on the
-loop variable (its check at the ``_uses(write_subset, loop_var_sym)`` line). The scan
-shape *requires* that dependence (``out[i+1]``), so the two pass matchers do not
-overlap -- ``LoopToReduce`` declines, ``LoopToScan`` claims. Run order: ``LoopToReduce``
-first, ``LoopToScan`` second, then ``LoopToMap``.
-
-Constraint inherited from :class:`~dace.transformation.passes.promote_constant_index_access.\
-PromoteConstantIndexAccess`: the rewrite is sound only when no extra per-iteration
-state needs ``lastprivate`` semantics to be observable post-loop. The single-tasklet
-v1 shape satisfies this trivially -- the only carry is the scan recurrence itself,
-captured by the Scan libnode -- but the matcher checks the body explicitly and refuses
-on any other carried writes to non-transient arrays.
+These are separate spellings of the scan idiom, not a separate pass. The family driver
+runs them between its general scan rounds because their rewrites can expose another
+array-carried or affine scan.
 """
 
 import ast
 import copy
-from collections.abc import Sequence
+from collections.abc import Callable
 from typing import Any, NamedTuple
 
-import sympy
-
 import dace
-from dace import SDFG, data, dtypes, properties, subsets, symbolic
+from dace import SDFG, dtypes, subsets, symbolic
 from dace import memlet as mm
 from dace.libraries.standard.nodes.scan import (
-    COEF2_CONNECTOR_NAME,
-    COEF_CONNECTOR_NAME,
-    DEN_CONNECTOR_NAME,
     INIT_CONNECTOR_NAME,
     INPUT_CONNECTOR_NAME,
     OUTPUT_CONNECTOR_NAME,
     Scan,
     ScanOp,
-    in_connector,
-    init_connector,
-    out_connector,
 )
 from dace.optionals import required
-from dace.ordered import OrderedSet
 from dace.properties import CodeBlock
 from dace.sdfg import nodes
-from dace.sdfg.narrowing import as_basic, as_expr, as_loop, as_state
+from dace.sdfg.narrowing import as_basic, as_expr
 from dace.sdfg.propagation import propagate_memlets_sdfg
-from dace.sdfg.sdfg import InterstateEdge
 from dace.sdfg.state import (
     ConditionalBlock,
-    ControlFlowBlock,
     ControlFlowRegion,
     LoopRegion,
     SDFGState,
     SymbolResolver,
-    block_writes,
     is_written,
 )
 
 # Re-export the supported associative ops via :class:`ScanOp`; the matcher recognises
 # the same four ops the libnode expansions cover.
-from dace.sdfg.tasklet_utils import tasklet_assignment
+from dace.sdfg.tasklet_utils import copy_input_connector, tasklet_assignment
 from dace.sdfg.utils import data_in_edges, data_out_edges, scalar_like
-from dace.transformation import pass_pipeline as ppl
-from dace.transformation import transformation as xf
-from dace.transformation.interstate.state_fusion_with_happens_before import StateFusionExtended
-from dace.transformation.passes.analysis import canon_stats, loop_analysis
+from dace.transformation.passes.analysis import loop_analysis
 from dace.transformation.passes.analysis.recurrence import (
-    Leaf,
-    carry_distance_kind,
     classify_subset,
-    fold_identity,
     scan_update,
-    split_recurrence,
-    value_walk,
 )
-from dace.transformation.passes.canonicalize.idiom_recognition.candidates import candidate_loops, index_loops
+from dace.transformation.passes.canonicalize.idiom_recognition.candidates import (
+    candidate_loops,
+    index_loops,
+    selected_loop_candidates,
+)
 from dace.transformation.passes.canonicalize.idiom_recognition.lift_scans import (
     _DELTA_BUF_PREFIX,
     _SCAN_BUF_PREFIX,
@@ -105,60 +56,24 @@ from dace.transformation.passes.canonicalize.idiom_recognition.lift_scans import
     _acc_used_outside_body,
     _build_subset,
     _carrier_read_edge,
-    _descend_to_content_state,
     _emit_scan_nested,
     _emit_seed_add_nested,
     _find_carried_arrays,
     _find_carried_write_an,
     _lift_nonempty,
-    _match_one_carrier,
     _read_survives_rewrite,
     _resolve_input,
     _same_other_indices,
     _Scan,
     _trip,
     contiguous_scan_span,
+    descend_to_content_state_candidates,
+    match_carrier_slots,
 )
-from dace.transformation.passes.loop_specialization import specialize_loop_under_condition
-from dace.transformation.passes.parallelization.parallelize_loops import loop_parallelizes, parallelize_loop
-
-#: Prefix for the per-iteration transient buffers the rewrite allocates.
-_DELTA_BUF_PREFIX = "_scan_in_"
-_SCAN_BUF_PREFIX = "_scan_out_"
-_SEED_SCALAR_PREFIX = "_scan_seed_"
-
-
 
 
 class _CompositeBodyScan(NamedTuple):
-    """A composite-body scan match (cloudsc ``for_1133`` shape).
-
-    The outer body has a carry-copy state writing ``carrier[*, loop_var] =
-    carrier[*, loop_var - 1]`` via an identity-assign tasklet, plus one or more
-    sibling accumulate states (possibly inside nested LoopRegions) writing
-    ``carrier[*, loop_var] += per-iter-term``. Net recurrence:
-    ``carrier[*, loop_var] = carrier[*, loop_var - 1] + sum(terms)`` -- a
-    standard prefix scan, but expressed as multiple body writes rather than a
-    single binop tasklet. The accumulate inner loops stay as loops in the
-    rewrite -- only the outer scan recurrence gets lifted.
-
-    :param out_name: The carrier array name.
-    :param scan_axis: Carrier axis along which the prefix scan runs.
-    :param other_indices: Non-scan-axis carrier indices ``(axis, expr)`` --
-        loop-invariant constants or enclosing-scope symbols (NOT the inner
-        loop's iterator -- composite bodies typically write the carrier at a
-        per-(inner-iter, scan-axis) slot, e.g. ``pfsqif[jl, jk]``).
-    :param iter_start: Loop start (inclusive).
-    :param iter_end: Loop end (inclusive).
-    :param carry_copy_state: The state whose identity-assign tasklet writes
-        ``carrier[*, loop_var] = carrier[*, loop_var - 1]``. The rewrite mutates
-        this tasklet to emit ``0`` and severs the carrier-read input.
-    :param carry_copy_tasklet: The identity-assign tasklet to mutate.
-    :param carry_copy_carry_anchor: The AccessNode the carry input enters; used
-        for orphan cleanup after the rewrite severs the carrier-read chain.
-    :param carry_copy_in_conn: The tasklet's carrier-read input connector.
-    :param carry_copy_out_conn: The tasklet's output connector.
-    """
+    """Composite-body scan: carry-copy plus accumulating writes forming one prefix sum."""
 
     out_name: str
     scan_axis: int
@@ -174,53 +89,7 @@ class _CompositeBodyScan(NamedTuple):
 
 
 class _ScalarCarryScan(NamedTuple):
-    """A successfully matched scalar-carry prefix-scan loop (TSVC s3112 family).
-
-    Shape (after ``TrivialTaskletElimination``)::
-
-        acc(read, scalar) ──[acc[0]]──> Tasklet(__out = __acc OP __delta)
-                                              ↑
-                                       delta source AN reading delta[i + delta_offset, ...]
-        Tasklet ──[interm[0]]──> interm(scalar transient) ──[acc[0]]──> acc(write)
-        acc(write) ──[out[i + out_offset, ...]]──> out  (per-iter prefix output)
-
-    The carry is the SCALAR ``acc``; the per-iter output ``out`` is read
-    from the post-RMW value of ``acc`` (inclusive scan semantics). Each
-    iteration computes ``acc_i = acc_{i-1} OP delta[i + delta_offset]`` and
-    emits ``out[i + out_offset, ...] = acc_i``.
-
-    Distinct from :class:`_Scan` (array-carry, where the same array name is
-    both the carrier and the per-iter output written at offset
-    ``out[i + k_w, ...]`` while reading ``out[i + k_r, ...]``). See the
-    array-carry tuple's docstring for that companion shape.
-
-    :param op: The associative reduction op (one of :class:`ScanOp`).
-    :param acc_name: The scalar accumulator's data name.
-    :param out_name: The per-iter output array's data name.
-    :param out_scan_axis: Which dimension of ``out`` carries the loop iter.
-    :param out_offset: Constant offset on ``out_scan_axis`` (the per-iter
-        write subset is ``out[loop_var + out_offset, ...]``).
-    :param out_other_indices: ``(axis, sympy_expr)`` for non-iter axes of
-        ``out`` (must be loop-invariant), same convention as
-        :class:`_Scan.other_indices`.
-    :param delta_name: The per-iter delta-gather array's data name.
-    :param delta_scan_axis: Which dimension of ``delta`` carries the loop iter.
-    :param delta_offset: Constant offset on ``delta_scan_axis``.
-    :param delta_other_indices: Non-iter axes of ``delta`` (loop-invariant).
-    :param iter_start: Loop start expr.
-    :param iter_end: Loop inclusive end expr.
-    :param body_state: The single content state inside the loop body.
-    :param scan_update_tasklet: Tasklet whose body is ``__out = __acc OP __delta``.
-    :param acc_in_conn: The tasklet's accumulator-input connector.
-    :param delta_in_conn: The tasklet's delta-input connector.
-    :param out_conn: The tasklet's output connector.
-    :param acc_read_an: The accumulator's READ AccessNode in the body.
-    :param acc_write_an: The accumulator's WRITE AccessNode in the body
-        (whose outgoing edge feeds the per-iter ``out`` write).
-    :param acc_used_post_loop: ``True`` if any state OUTSIDE the loop body
-        reads ``acc`` -- in which case the rewrite emits a post-loop
-        writeback ``acc[0] = scan_out[trip - 1]``.
-    """
+    """Scalar-carry prefix scan with a scalar accumulator and a per-iteration output array."""
 
     op: ScanOp
     acc_name: str
@@ -247,305 +116,54 @@ class _ScalarCarryScan(NamedTuple):
     exclusive: bool = False
 
 
-@properties.make_properties
-@xf.explicit_cf_compatible
-class LoopToScan(ppl.Pass):
-    """Lift prefix-scan loops to a :class:`Scan` libnode.
-
-    Pattern: a ``LoopRegion`` with a unit-stride loop variable whose single-state body
-    holds a single tasklet ``out[i+1, ...] = out[i, ...] OP delta[i+d, ...]`` for one
-    of the associative ops ``+``, ``*``, ``max``, ``min``. The write and the carried
-    read must address the same array on the same scan axis, the read offset must be
-    exactly one less than the write offset, and the non-scan-axis indices must match
-    exactly between read and write and must not depend on the loop variable.
-
-    The body must not write any other non-transient array (any such write would
-    require ``lastprivate``-style preservation that the rewrite doesn't support).
-    """
-
-    CATEGORY: str = "Optimization Preparation"
-
-    interchange_carry_with_map = properties.Property(
-        dtype=bool,
-        default=False,
-        desc=(
-            "If True, also detect the Map-wrapped carry shape (outer carry-axis "
-            "``LoopRegion`` whose body is a single state containing exactly one "
-            "Map -- the post-``LoopToMap`` form of the cloudsc ``for_1133`` "
-            "kernel) and lift it via loop interchange: the outer ``LoopRegion`` "
-            "becomes the new outer parallel ``Map``, and a per-column 1-D "
-            "``Scan`` libnode replaces the carry loop inside. Off by default; "
-            "opt in for A/B perf comparison against the unchanged "
-            "post-``LoopToMap`` shape (outer carry-``LoopRegion`` + inner "
-            "parallel Map)."
-        ),
-    )
-
-    lift_nested_scan = properties.Property(
-        dtype=bool,
-        default=False,
-        desc=(
-            "Controls the NESTED (vector) scan shape ``for j: for i: a[j,i] = "
-            "a[j-1,i] OP b[j,i]`` -- a carry loop ``j`` wrapping a data-parallel "
-            "inner loop ``i``. With the default ``False`` the lift is REFUSED when "
-            "the inner loop is parallelizable: the carry loop is left as a plain "
-            "sequential ``LoopRegion`` and the inner loop is mapped by ``LoopToMap`` "
-            "(``for j(seq): map[i]``) -- a contiguous unit-stride map with no ``Scan`` "
-            "libnode, the preferred shape after ``MinimizeAccessStrides`` interchanges "
-            "the unit-stride axis innermost. Set ``True`` to still lift the vector "
-            "scan (a ``Scan`` with a Map over the inner axis). Non-parallelizable "
-            "inner loops are lifted regardless (there is no map to keep)."
-        ),
-    )
-
-    target = properties.Property(
-        dtype=str,
-        default="cpu",
-        choices=["cpu", "gpu"],
-        desc=(
-            "Target policy for the lift, mirroring ``WavefrontSkew.target``. Matching is "
-            "target-independent; this decides only whether a match is worth taking. ``'gpu'`` "
-            "refuses the CONSTANT-stride residue-class scan, whose exposed width is that "
-            "constant -- see :func:`residue_classes_too_narrow_for_gpu` for the measurements."
-        ),
-    )
-
-    def __init__(
-        self,
-        interchange_carry_with_map: bool = False,
-        lift_nested_scan: bool = False,
-        target: str = "cpu",
-        only: list[LoopRegion] | None = None,
-    ):
-        super().__init__()
-        self.interchange_carry_with_map = interchange_carry_with_map
-        self.lift_nested_scan = lift_nested_scan
-        self.target = target
-        # When given, only these loops are candidates (the segments a split left behind).
-        self._only = only
-
-    def modifies(self) -> ppl.Modifies:
-        return ppl.Modifies.CFG | ppl.Modifies.Descriptors | ppl.Modifies.Nodes | ppl.Modifies.Memlets
-
-    def should_reapply(self, _modified: ppl.Modifies) -> bool:
-        return False
-
-    def depends_on(self):
-        return set()
-
-
-
-
-    def apply_pass(self, sdfg: SDFG, pipeline_results: dict[str, Any]) -> int | None:
-        """Lift the residual composite-body and scalar-carry loops (see class docstring).
-
-        :returns: The number of loops lifted, or ``None`` when none was.
-        """
-        count = 0
-        # Optional interchange pre-pass (unchanged from the former full ``LoopToScan``): relocate
-        # the carry LoopRegion into the per-column Map. Tracked by id so the matcher pass below
-        # leaves the relocated loops alone.
-        interchanged_loop_ids = set()
-        if self._only is not None:
-            if not self._only:
-                return None
-            candidates = {id(loop) for loop in self._only}
-            keep = lambda entry: id(entry.loop) in candidates and bool(entry.loop.loop_variable)
-        else:
-            keep = lambda entry: bool(entry.loop.loop_variable)
-        if self.interchange_carry_with_map:
-            for loop, parent, owner in [e for e in candidate_loops(sdfg, pipeline_results) if keep(e)]:
-                shape = _detect_carry_loop_with_inner_map(loop)
-                if shape is None:
-                    continue
-                relocated = _rewrite_interchange_carry_with_map(shape)
-                if relocated is None:
-                    continue
-                if isinstance(relocated, LoopRegion):
-                    interchanged_loop_ids.add(id(relocated))
-                count += 1
-
-        for loop, parent, owner in [e for e in index_loops(sdfg) if keep(e)]:
-            if id(loop) in interchanged_loop_ids:
+def lift_composite_and_scalar_carries(
+    sdfg: SDFG,
+    pipeline_results: dict[str, Any],
+    interchange_carry_with_map: bool,
+    only: list[LoopRegion] | None,
+) -> int:
+    """Lift composite-body, scalar-carry and map-interchange scan spellings; returns how many loops were lifted."""
+    count = 0
+    interchanged_loop_ids = set()
+    if only is not None and not only:
+        return 0
+    if interchange_carry_with_map:
+        for loop, parent, owner in selected_loop_candidates(candidate_loops(sdfg, pipeline_results), only):
+            shape = _detect_carry_loop_with_inner_map(loop)
+            if shape is None:
                 continue
-            if loop.pinned_sequential:
+            relocated = _rewrite_interchange_carry_with_map(shape)
+            if relocated is None:
                 continue
-            # The COMPOSITE-BODY shape (cloudsc ``for_1133``): outer body has
-            # a carry-copy state + sibling accumulate states writing the same
-            # carrier (see :func:`_match_composite_body`).
-            comp = _match_composite_body(loop, owner)
-            if comp is not None:
-                if _lift_nonempty(
-                    parent, loop, owner, lambda region: _rewrite_composite_body(region, loop, comp, owner)
-                ):
-                    count += 1
-                    continue
-            # The scalar-carry shape (TSVC s3112: scalar accumulator whose post-RMW value is
-            # written to a per-iter array slot; see :func:`_match_scalar_carry`).
-            sc = _match_scalar_carry(loop, owner)
-            if sc is not None:
-                _lift_nonempty(parent, loop, owner, lambda region: _rewrite_scalar_carry(region, loop, sc, owner))
-                count += 1
-                continue
-        if count > 0:
-            propagate_memlets_sdfg(sdfg)
-        return count or None
+            if isinstance(relocated, LoopRegion):
+                interchanged_loop_ids.add(id(relocated))
+            count += 1
 
-
-
-
-
-
-
-
-
-
-
-
-
-
-def fuse_body_states(loop: LoopRegion) -> int:
-    """Body-local state fusion: merge adjacent SDFGStates inside ``loop`` when
-    the existing ``StateFusionExtended`` transformation would accept the fuse.
-
-    Whole-SDFG ``StateFusion`` doesn't reach into LoopRegion bodies via
-    ``match_patterns`` (it's a top-level ``MultiStateTransformation``); this
-    helper does the same merge directly on the body. Required for the v5 case
-    -- the cloudsc ``pfsqrf`` inner loop's body has two content states joined
-    by a no-op iedge that the single-content-state matcher otherwise refuses.
-
-    The safety check delegates to ``StateFusionExtended.can_be_applied``
-    rather than re-implementing a hand-rolled subset of its analysis. The
-    extended variant already understands RAW / WAW hazards between the two
-    states' read/write sets and refuses when the merge would race a sibling
-    carried scalar (TSVC s252 ``t = s`` carry after ``a[i] = s + t`` -- the
-    s1-reads-``t`` / s2-writes-``t`` pattern collapses into one state with
-    no ordering edge between the two ``t`` AccessNodes, and codegen
-    schedules the write before the read, breaking the carry).
-
-    :param loop: The LoopRegion to mutate in place.
-    :returns: The number of fusions performed.
-    """
-    owner_sdfg = loop.sdfg
-    n_fused = 0
-    while True:
-        blocks = loop.nodes()
-        if not all(isinstance(b, SDFGState) for b in blocks):
-            return n_fused
-        states = [as_state(b) for b in blocks]
-        # Find a fusion candidate: a pair (s1, s2) with one s1->s2 edge, both
-        # states non-empty, and the ``StateFusionExtended`` matcher's checks
-        # all green. The matcher takes the parent CFG region as ``graph`` and
-        # the owning SDFG separately.
-        cand = None
-        for s1 in states:
-            outs = loop.out_edges(s1)
-            if len(outs) != 1:
-                continue
-            e = outs[0]
-            if e.data is None:
-                continue
-            s2 = e.dst
-            if not isinstance(s2, SDFGState):
-                continue
-            if len(loop.in_edges(s2)) != 1:
-                continue
-            if s1.is_empty() or s2.is_empty():
-                continue
-            xform = StateFusionExtended()
-            xform.first_state = s1
-            xform.second_state = s2
-            try:
-                accepts = xform.can_be_applied(loop, expr_index=0, sdfg=owner_sdfg)
-            except Exception:
-                accepts = False
-            # A verdict of True can be CONDITIONAL: the matcher records the WAR / WAW /
-            # seed-before-accumulate orderings its own ``apply`` would then wire as empty
-            # happens-before edges. ``_merge_state_into`` below is a plain node-gluing merge that
-            # wires none of them, so honouring only the boolean would drop exactly the ordering
-            # the verdict was conditioned on -- and gluing a seed write onto the accumulate that
-            # reads it back leaves one AccessNode with two unordered writers.
-            if not accepts or xform.connections_to_make:
-                continue
-            cand = (s1, s2, e)
-            break
-        if cand is None:
-            return n_fused
-        s1, s2, iedge = cand
-        _merge_state_into(s1, s2)
-        for oe in list(loop.out_edges(s2)):
-            loop.add_edge(s1, oe.dst, oe.data)
-            loop.remove_edge(oe)
-        loop.remove_edge(iedge)
-        loop.remove_node(s2)
-        n_fused += 1
-
-
-def _merge_state_into(s1: SDFGState, s2: SDFGState):
-    """Move all of ``s2``'s nodes/edges into ``s1``, gluing same-``data`` AccessNodes
-    so dataflow read-after-write order is preserved.
-
-    For each AccessNode in ``s2`` that names data written in ``s1``, the s2 node is
-    aliased to the s1 write node (so s2's read sees s1's write). All other s2 nodes
-    move to s1 unchanged. Edges are then re-added on s1 using the alias-mapped
-    endpoints, and ``s2`` is left empty (the caller removes it from the parent CFG).
-    """
-    # data -> s1's write-side AccessNode (the one with incoming edges).
-    s1_writes = {n.data: n for n in s1.data_nodes() if is_written(s1, n)}
-    # Snapshot before mutating: s2's nodes and edges, plus the per-node classification.
-    s2_nodes = list(s2.nodes())
-    s2_edges = list(s2.edges())
-    relocate = {}
-    for n in s2_nodes:
-        if isinstance(n, nodes.AccessNode) and n.data in s1_writes and s2.out_degree(n) > 0 and s2.in_degree(n) == 0:
-            relocate[n] = s1_writes[n.data]
-    # Drop s2's edges first (so the upcoming node moves don't leave stale incidences).
-    for e in s2_edges:
-        s2.remove_edge(e)
-    # Move every non-aliased s2 node to s1.
-    for n in s2_nodes:
-        if n in relocate:
-            s2.remove_node(n)
+    for loop, parent, owner in selected_loop_candidates(index_loops(sdfg), only):
+        if id(loop) in interchanged_loop_ids or loop.pinned_sequential:
             continue
-        s2.remove_node(n)
-        s1.add_node(n)
-    # Re-add the edges on s1, mapping endpoints through ``relocate``.
-    for e in s2_edges:
-        src = relocate.get(e.src, e.src)
-        dst = relocate.get(e.dst, e.dst)
-        s1.add_edge(src, e.src_conn, dst, e.dst_conn, e.data)
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
+        composite = _match_composite_body(loop, owner)
+        if composite is not None:
+            if _lift_nonempty(
+                parent, loop, owner, lambda region: _rewrite_composite_body(region, loop, composite, owner)
+            ):
+                count += 1
+                continue
+        scalar = _match_scalar_carry(loop, owner)
+        if scalar is not None:
+            _lift_nonempty(parent, loop, owner, lambda region: _rewrite_scalar_carry(region, loop, scalar, owner))
+            count += 1
+    if count:
+        propagate_memlets_sdfg(sdfg)
+    return count
 
 
 # Loop-interchange path for the Map-wrapped carry shape (cloudsc for_1133).
-# Gated by the ``LoopToScan.interchange_carry_with_map`` Property.
+# Gated by the ``LiftScans.interchange_carry_with_map`` Property.
 
 
 class _CarryMapShape(NamedTuple):
-    """Description of an outer carry-``LoopRegion`` whose body is a single
-    state containing exactly one parallel ``Map``, the post-``LoopToMap``
-    shape of the cloudsc ``for_1133`` kernel."""
+    """Outer carry loop whose body holds the carry inside a Map."""
 
     loop: LoopRegion  # outer carry-axis LoopRegion (e.g. jk in 1:KLEV)
     parent: ControlFlowRegion  # parent of ``loop`` (insertion site for the rewrite)
@@ -561,22 +179,7 @@ class _CarryMapShape(NamedTuple):
 
 
 def _detect_carry_loop_with_inner_map(loop: LoopRegion) -> _CarryMapShape | None:
-    """Recognise the Map-wrapped carry shape.
-
-    Required structure:
-      - ``loop`` is a ``LoopRegion`` with a unit-stride loop variable (the
-        carry axis, e.g. ``jk``).
-      - ``loop`` body contains exactly one ``SDFGState`` with computation.
-      - That state contains exactly one ``MapEntry``/``MapExit`` pair (the
-        parallel axis, e.g. ``jl``) and exactly one ``NestedSDFG`` whose
-        outer connections route through that Map.
-      - The NestedSDFG body is a single ``SDFGState`` whose memlets refer
-        to the carry axis via ``symbol_mapping``.
-      - The inner state matches the single-carrier scan-update pattern
-        (re-uses :func:`_match_one_carrier`).
-
-    Returns the shape description, or ``None`` if any condition fails.
-    """
+    """Recognise a carry loop wrapped around a single Map plus NestedSDFG."""
     # 1. Unit-stride loop variable.
     if not loop.loop_variable:
         return None
@@ -641,9 +244,10 @@ def _detect_carry_loop_with_inner_map(loop: LoopRegion) -> _CarryMapShape | None
         return None
     inner_carrier_name = inner_carriers[0]
     # 7. Match the scan-update pattern on the inner state using the inner alias.
-    inner_match = _match_one_carrier(inner_carry_name, inner_state, inner_carrier_name, iter_start, iter_end)
-    if inner_match is None:
+    slots = match_carrier_slots(inner_carry_name, inner_sdfg, inner_state, inner_carrier_name, iter_start, iter_end)
+    if not slots:
         return None
+    inner_match = slots[0]
     return _CarryMapShape(
         loop=loop,
         parent=parent,
@@ -658,33 +262,7 @@ def _detect_carry_loop_with_inner_map(loop: LoopRegion) -> _CarryMapShape | None
 
 
 def _rewrite_interchange_carry_with_map(shape: _CarryMapShape) -> LoopRegion | None:
-    """Loop-interchange rewrite: relocate the outer carry ``LoopRegion[jk]``
-    from outside the inner Map into the NestedSDFG, where it becomes a
-    sequential per-thread carry loop.
-
-    Before::
-
-        LoopRegion[jk]
-          state
-            MapEntry[jl]
-              NestedSDFG
-                state  -- carry tasklet:  out[jk, jl] = out[jk-1, jl] OP delta[jk, jl]
-              MapExit[jl]
-
-    After::
-
-        state                              <-- new parent-graph state
-          MapEntry[jl]                     <-- now parallel outer
-            NestedSDFG
-              LoopRegion[jk]               <-- relocated, runs sequentially per thread
-                state  -- same tasklet
-            MapExit[jl]
-
-    Zero new buffers, zero new tasklets, zero copies. The carry runs as
-    a plain sequential loop INSIDE the parallel Map on the host AND inside
-    the GPU kernel per thread; the accumulator lives in a register and the
-    array reads/writes go straight to ``pfsqrf`` / ``delta`` global memory.
-    """
+    """Interchange the carry loop inside the Map so each thread runs it sequentially."""
     parent = shape.parent
     loop = shape.loop
     nsdfg_node = shape.nsdfg
@@ -767,21 +345,7 @@ def _rewrite_interchange_carry_with_map(shape: _CarryMapShape) -> LoopRegion | N
 
 
 def _walk_back_to_computation(state: SDFGState, sdfg: SDFG, src_node, carrier: str):
-    """Walk backward from a non-transient carrier write through transient
-    intermediates and identity-assign (``__out = __inp``) tasklets, looking for
-    the first non-identity computational tasklet (a BinOp) OR a pure data
-    copy from the carrier itself. Returns ``(primary, in_edges, carry_in_edge)``
-    where ``primary`` is either a Tasklet (BinOp / identity) or an AccessNode
-    (pure data copy from carrier -- the post-TrivialTaskletElimination
-    carry-copy shape ``pfsqif -> pfsqif_index -> pfsqif``).
-
-    Stops on any branch / multi-input chain other than the identity-assign
-    pattern. The walk's primary purpose is to surface the SAME computational
-    binop that the matcher would have seen on a flat body, even when the
-    frontend has wrapped the carrier write in an extra ``assign_NN`` copy
-    tasklet (the cloudsc ``slice_pfsqXf`` shape) -- and to also accept the
-    post-TTE pure-AN-chain form where the assign tasklet has been folded away.
-    """
+    """Walk back through copies to the computational tasklet or carrier read."""
     cur = src_node
     seen = set()
     incoming_edge = None  # edge whose dst is ``cur`` (or last-traversed transient)
@@ -832,21 +396,7 @@ def _walk_back_to_computation(state: SDFGState, sdfg: SDFG, src_node, carrier: s
 
 
 def _match_composite_body(loop: LoopRegion, sdfg: SDFG) -> _CompositeBodyScan | None:
-    """Detect the composite-body scan shape (cloudsc ``for_1133``).
-
-    The outer body has:
-    * a carry-copy state with a single identity-assign tasklet (``__out =
-      __inp``) reading the carrier at ``[*, loop_var - 1]`` and writing
-      ``[*, loop_var]``; AND
-    * at least one accumulate state (possibly inside a nested LoopRegion)
-      with a binop tasklet whose carry input is the carrier at ``[*, loop_var]``
-      and whose write is also to ``[*, loop_var]`` (read-then-modify the same
-      slot, accumulating a delta into the level just initialised by the
-      carry-copy).
-
-    Returns the match info if both shapes are present on the SAME carrier,
-    otherwise ``None``.
-    """
+    """Match a carry-copy state plus accumulating writes on one carrier."""
     start = loop_analysis.get_init_assignment(loop)
     end = loop_analysis.get_loop_end(loop)
     stride = loop_analysis.get_loop_stride(loop)
@@ -1001,22 +551,7 @@ def _match_composite_body(loop: LoopRegion, sdfg: SDFG) -> _CompositeBodyScan | 
 
 
 def _rewrite_composite_body(parent: ControlFlowRegion, loop: LoopRegion, info: _CompositeBodyScan, sdfg: SDFG) -> bool:
-    """Rewrite a composite-body scan into a vector-scan-layout chain.
-
-    The crucial design point: the post-loop ``Scan`` libnode walks its input
-    LINEARLY in memory. Reading the carrier's sliced region directly (e.g.
-    ``pfsqif[0:KLON, 1:KLEV + 1]`` for the cloudsc shape) gives a NON-contiguous
-    walk -- the scan reads past the slice on every row boundary. To keep the
-    Scan correct we allocate a FRESH contiguous ``delta_buf`` shaped
-    ``[trip, inner_size]`` and mutate the body's carrier writes to land in
-    that buffer instead of the carrier. Then the standard ``Scan(stride =
-    inner_size)`` + ``Map`` seed-add (the same as the nested-scan rewrite)
-    handles the post-loop work over a linearly contiguous buffer.
-
-    Returns ``True`` on successful rewrite, ``False`` if the rewrite cannot
-    proceed (e.g. inner-loop range cannot be determined). The caller treats a
-    ``False`` return as "skip this loop; try other matchers".
-    """
+    """Rewrite a composite body into a contiguous delta buffer plus Scan and seed-add."""
 
     # Determine the inner-loop variable and its range. The inner var is the
     # symbol in ``other_indices`` whose value comes from an enclosing
@@ -1091,19 +626,13 @@ def _rewrite_composite_body(parent: ControlFlowRegion, loop: LoopRegion, info: _
         parent.remove_edge(e)
         parent.add_edge(s_apply, e.dst, e.data)
 
-    _emit_scan_nested(s_scan, synth, delta_buf, scan_buf, trip, inner_start, inner_end)
+    _emit_scan_nested(s_scan, sdfg, synth, delta_buf, scan_buf, trip, inner_var, inner_start, inner_end)
     _emit_seed_add_nested(s_apply, sdfg, synth, scan_buf, trip, inner_var, inner_start, inner_end)
     return True
 
 
 def _find_composite_inner_loop_range(info: _CompositeBodyScan):
-    """Find the inner-loop range used by the composite-body carrier writes.
-
-    Walks the parent_graph chain of the carry-copy state for a ``LoopRegion``
-    whose ``loop_variable`` appears in ``info.other_indices`` and whose
-    iteration is unit-stride. Returns ``(inner_var, inner_start, inner_end)``
-    or ``None`` if no such range can be determined.
-    """
+    """Inner-loop range covering the composite carrier writes."""
     other_syms = set()
     for _axis, expr in info.other_indices:
         try:
@@ -1126,12 +655,7 @@ def _find_composite_inner_loop_range(info: _CompositeBodyScan):
 def _composite_replace_carry_copy(
     info: _CompositeBodyScan, delta_buf: str, outer_var: str, inner_var: str, inner_start: Any
 ) -> bool:
-    """Mutate the carry-copy state so its single carrier-write becomes a
-    ``0``-emit tasklet writing ``delta_buf[outer_var - iter_start, inner_var
-    - inner_start]``. Severs the carrier-read chain entirely.
-
-    Returns ``True`` on success.
-    """
+    """Replace the carry copy with a zero emit into the delta buffer."""
     state = info.carry_copy_state
     write_an = _find_carried_write_an(state, info.out_name)
     if write_an is None:
@@ -1194,14 +718,7 @@ def _composite_redirect_carrier_to_delta_buf(
     inner_var: str,
     inner_start: Any,
 ):
-    """Replace each carrier ``AccessNode`` in ``state`` with a FRESH ``delta_buf``
-    ``AccessNode`` and update only the BOUNDARY edges' memlets (the edges that
-    touched the carrier AN). Intermediate transients (``pfsqif_index_0`` /
-    ``pfsqif_slice_plus_*``) keep their original 1-D scalar-slice shapes and
-    their interior memlets stay untouched. Element counts match (1 -> 1) on
-    every boundary edge, so the post-rewrite SDFG validates and codegens
-    correctly.
-    """
+    """Retarget carrier accesses to the delta buffer."""
     outer_idx = symbolic.simplify(symbolic.pystr_to_symbolic(outer_var) - info.iter_start)
     inner_idx = symbolic.simplify(symbolic.pystr_to_symbolic(inner_var) - inner_start)
     new_subset = subsets.Range([(outer_idx, outer_idx, 1), (inner_idx, inner_idx, 1)])
@@ -1221,46 +738,15 @@ def _composite_redirect_carrier_to_delta_buf(
 
 
 def _match_scalar_carry(loop: LoopRegion, sdfg: SDFG) -> _ScalarCarryScan | None:
-    """Match the scalar-carry prefix-scan shape (TSVC s3112).
-
-    Shape::
-
-        acc(read) → Tasklet(__out = __acc OP __delta) → acc(write) → out[i + d, ...]
-                              ↑
-                       delta source AN at delta[i + d', ...]
-
-    Where:
-
-    * ``acc`` is a transient ``Scalar`` (or length-1 ``Array``) read+written in
-      the body via a single RMW tasklet.
-    * The post-RMW value of ``acc`` (its write AN) feeds a SINGLE per-iter
-      write of one non-transient array ``out`` at ``out[loop_var + out_offset,
-      ...]`` (possibly via TrivialTaskletElimination-folded AN-AN copies).
-    * The op is one of ``+`` / ``*`` / ``max`` / ``min``.
-    * The delta arrives via a non-transient array ``delta[loop_var + d', ...]``
-      (gathered into a transient slice; same shape as the array-carry matcher's
-      ``_resolve_input``).
-    * The body must not write any other non-transient array.
-
-    Refusals:
-
-    * Loop stride != 1 (mirrors array-carry matcher).
-    * Body has any block other than the single content state (no nested
-      LoopRegion / ConditionalBlock).
-    * ``acc`` not a transient scalar / length-1 array.
-    * Multiple writes to ``acc`` in the body (only single-RMW chains).
-    * Multiple writes from ``acc`` to per-iter outputs (more than one prefix
-      emitter is out of scope for v1).
-    * The non-RMW reader of ``acc`` is anything other than the per-iter
-      output write -- e.g. ``c[i] = sum * 2`` would refuse.
-    """
+    """Match a scalar-accumulator prefix scan with a per-iteration output write."""
     start = loop_analysis.get_init_assignment(loop)
     end = loop_analysis.get_loop_end(loop)
     stride = loop_analysis.get_loop_stride(loop)
     if start is None or end is None or stride is None or stride != 1:
         return None
 
-    state, inner_loop = _descend_to_content_state(loop)
+    candidates = descend_to_content_state_candidates(loop)
+    state, inner_loop = candidates[0] if candidates else (None, None)
     if state is None or inner_loop is not None or state.parent_graph is not loop:
         return None  # v1 keeps narrow on flat bodies; nested-scalar-carry is a follow-up.
     for n in state.nodes():
@@ -1291,9 +777,7 @@ def _match_scalar_carry(loop: LoopRegion, sdfg: SDFG) -> _ScalarCarryScan | None
 
 
 def _find_scalar_carry_candidates(state: SDFGState, sdfg: SDFG) -> list[str]:
-    """Names of transient scalars (or length-1 arrays) read AND written in
-    ``state`` -- the candidate accumulators. Sorted for determinism.
-    """
+    """Transient scalars read and written as candidate accumulators."""
     candidates: set = set()
     reads: set = set()
     writes: set = set()
@@ -1315,10 +799,7 @@ def _find_scalar_carry_candidates(state: SDFGState, sdfg: SDFG) -> list[str]:
 def _match_one_scalar_carry(
     loop: LoopRegion, sdfg: SDFG, state: SDFGState, acc_name: str, iter_start: Any, iter_end: Any, loop_var: str
 ) -> _ScalarCarryScan | None:
-    """Match the scalar-carry shape for one candidate accumulator ``acc_name``.
-
-    Returns ``None`` on any refusal.
-    """
+    """Match one scalar accumulator with its delta gather and output write."""
     # Locate the unique READ AN (in_degree == 0, out_degree > 0) and unique WRITE
     # AN (in_degree > 0, out_degree > 0 -- the write AN also feeds the per-iter
     # output, so out_degree must be > 0; pure sink ANs are not the target shape).
@@ -1361,7 +842,7 @@ def _match_one_scalar_carry(
     acc_in_edges = [e for e in state.in_edges(tasklet) if e.dst_conn == acc_in_conn]
     if len(acc_in_edges) != 1:
         return None
-    if not _input_traces_to(state, acc_in_edges[0].src, read_an):
+    if not trace_copy_chain(state, acc_in_edges[0].src, lambda node: node is read_an):
         return None
 
     # The delta_in_conn's source must trace back to a per-iter gather of a
@@ -1433,11 +914,7 @@ def _match_one_scalar_carry(
 
 
 def _trace_back_to_rmw_tasklet(state: SDFGState, write_an: nodes.AccessNode, acc_name: str):
-    """Walk back from ``write_an`` through at most one transient single-use
-    intermediate scalar AN to the RMW tasklet. Returns
-    ``(tasklet, acc_in_conn, delta_in_conn, out_conn, op)`` on success or
-    ``(None, None, None, None, None)`` on any refusal.
-    """
+    """Read-modify-write tasklet behind a scalar accumulator write."""
     ins = list(state.in_edges(write_an))
     if len(ins) != 1:
         return None, None, None, None, None
@@ -1466,7 +943,7 @@ def _trace_back_to_rmw_tasklet(state: SDFGState, write_an: nodes.AccessNode, acc
     acc_conn: str | None = None
     delta_conn: str | None = None
     for e in in_data_edges:
-        if _source_is_acc(state, e.src, acc_name):
+        if trace_copy_chain(state, e.src, lambda node: isinstance(node, nodes.AccessNode) and node.data == acc_name):
             if acc_conn is not None:
                 return None, None, None, None, None
             acc_conn = e.dst_conn
@@ -1495,34 +972,26 @@ def _feeds(state: SDFGState, node, target) -> bool:
     return False
 
 
-def _identity_input(state: SDFGState, node) -> Any:
+def _identity_input(state: SDFGState, node: Any) -> Any:
     """The one data edge into ``node`` when it is a copy tasklet (``out = in``), else ``None``."""
-    if not isinstance(node, nodes.Tasklet) or len(node.out_connectors) != 1:
+    if not isinstance(node, nodes.Tasklet) or len(node.out_connectors) != 1 or len(node.in_connectors) != 1:
         return None
     ins = [e for e in state.in_edges(node) if e.data is not None and not e.data.is_empty()]
-    if len(ins) != 1 or len(node.in_connectors) != 1:
+    if len(ins) != 1:
         return None
-    assign = tasklet_assignment(node)
-    if assign is None:
-        return None
-    target, value = assign.targets[0], assign.value
-    if not (isinstance(target, ast.Name) and target.id in node.out_connectors):
-        return None
-    if not (isinstance(value, ast.Name) and value.id == ins[0].dst_conn):
-        return None
-    return ins[0]
+    copied = copy_input_connector(node)
+    return ins[0] if copied is not None and copied == ins[0].dst_conn else None
 
 
-def _source_is_acc(state: SDFGState, src, acc_name: str) -> bool:
-    """``True`` iff ``src`` is, or traces back through identity transient ANs to,
-    an AccessNode of ``acc_name``."""
+def trace_copy_chain(state: SDFGState, src: Any, matches: Callable[[Any], bool]) -> bool:
+    """Whether ``src`` satisfies ``matches`` directly or via single-input AccessNode / copy-tasklet hops."""
     cur = src
-    seen = set()
+    seen: set[Any] = set()
     while cur not in seen:
         seen.add(cur)
+        if matches(cur):
+            return True
         if isinstance(cur, nodes.AccessNode):
-            if cur.data == acc_name:
-                return True
             ins = list(state.in_edges(cur))
             if len(ins) != 1:
                 return False
@@ -1535,40 +1004,8 @@ def _source_is_acc(state: SDFGState, src, acc_name: str) -> bool:
     return False
 
 
-def _input_traces_to(state: SDFGState, src, target_an: nodes.AccessNode) -> bool:
-    """``True`` iff ``src`` is ``target_an`` directly, or transitively via
-    transient AN passthroughs (in=1, out=1) lands at ``target_an``."""
-    cur = src
-    seen = set()
-    while cur not in seen:
-        seen.add(cur)
-        if cur is target_an:
-            return True
-        if not isinstance(cur, nodes.AccessNode):
-            copied = _identity_input(state, cur)
-            if copied is None:
-                return False
-            cur = copied.src
-            continue
-        ins = list(state.in_edges(cur))
-        if len(ins) != 1:
-            return False
-        cur = ins[0].src
-    return False
-
-
 def _resolve_per_iter_gather(state: SDFGState, edge, sdfg: SDFG, loop_var: str):
-    """Trace ``edge`` (a tasklet input edge) back through transient ANs to the
-    source non-transient array and the gather subset. Returns
-    ``(arr_name, scan_axis, scan_offset, other_indices)`` or ``None`` if the
-    subset doesn't classify as a loop-variable affine-axis-with-offset gather.
-
-    The gather's array-level subset lives on the edge connecting the source
-    non-transient AN to the first transient intermediate (memlet
-    ``data=arr, subset=arr[...]``), not on any later edge in the chain --
-    transient-to-tasklet edges carry ``data=transient, subset=[0]`` after
-    ``TrivialTaskletElimination`` folds the copy tasklets.
-    """
+    """Per-iteration gather array and offsets behind a delta edge."""
     cur = edge.src
     last_edge = edge
     seen = set()
@@ -1614,19 +1051,7 @@ def _resolve_per_iter_gather(state: SDFGState, edge, sdfg: SDFG, loop_var: str):
 
 
 def _resolve_per_iter_write(state: SDFGState, edge, sdfg: SDFG, loop_var: str):
-    """Trace ``edge`` (an out-edge of the acc-write AN) forward through any
-    transient pass-through ANs to the destination non-transient array, and
-    classify the write subset on the loop iterator. Returns
-    ``(arr_name, scan_axis, offset, other_indices)`` or ``None`` if no
-    well-defined per-iter write reaches a non-transient destination.
-
-    Refuses when:
-
-    * the destination's subset on ``loop_var`` doesn't have the affine
-      single-point shape ``(loop_var + const, ...)`` on exactly one axis;
-    * the chain ever splits / hits a tasklet (anything other than direct
-      AN-AN memlets to passthrough transients).
-    """
+    """Per-iteration output array and offsets fed by an accumulator write."""
     cur_edge = edge
     seen = set()
     while True:
@@ -1664,135 +1089,8 @@ def _repeated_by_a_loop(loop: LoopRegion) -> bool:
     return parent is not None
 
 
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
 def _rewrite_scalar_carry(parent: ControlFlowRegion, loop: LoopRegion, info: _ScalarCarryScan, sdfg: SDFG):
-    """Rewrite a scalar-carry prefix-scan loop into three sibling states.
-
-    1. **delta-build** -- Map over the iter range copying
-       ``delta[i + delta_offset, ...]`` into a fresh 1-D transient
-       ``_scan_in_<out>[i - iter_start]``.
-    2. **scan** -- :class:`Scan` libnode reading ``_scan_in_<out>`` with init
-       connector wired to ``acc[0]`` (the accumulator's value at loop entry),
-       writing inclusive prefix into ``_scan_out_<out>``.
-    3. **out-write** -- Map over the iter range copying
-       ``_scan_out_<out>[i - iter_start]`` into ``out[i + out_offset, ...]``.
-
-    If ``info.acc_used_post_loop`` is ``True``, a fourth state writes the
-    last scan output ``_scan_out_<out>[trip - 1]`` back into ``acc[0]`` so
-    downstream readers of ``acc`` see the final running value (matches the
-    pre-rewrite sequential post-loop scalar value).
-    """
+    """Rewrite a scalar carry into delta-build plus Scan plus output write."""
 
     out_desc = sdfg.arrays[info.out_name]
     delta_desc = sdfg.arrays[info.delta_name]
@@ -1947,19 +1245,7 @@ def _emit_scalar_carry_scan(
     out_name: str,
     out_span: subsets.Range,
 ):
-    """Run the ``Scan`` libnode with the accumulator's pre-loop value wired into
-    the optional ``_scan_init`` connector. Inclusive semantics +
-    ``acc[0]`` seed make ``out[i] = acc_initial OP in[0] OP ... OP in[i]``.
-
-    ``in_name`` / ``out_name`` are the staging buffers, or the delta source and the output array
-    themselves when :func:`contiguous_scan_span` found the copies around them to be redundant;
-    ``in_span`` / ``out_span`` are the matching subsets either way.
-
-    The seed is read into a per-instance scalar transient to keep the libnode's
-    init-connector edge a clean Scalar memlet (the same pattern
-    :func:`emit_direct_write_scan` uses). An exclusive scan runs unseeded and the
-    out-write adds the seed (:func:`_emit_scalar_carry_out_write`).
-    """
+    """Scan with the accumulator seed wired in."""
     node = Scan(name=f"{state.label}_op", op=info.op, exclusive=info.exclusive)
     state.add_node(node)
     delta_read = state.add_read(in_name)
@@ -2021,11 +1307,7 @@ def _emit_scalar_carry_acc_post(
     delta_name: str | None = None,
     last_delta: Any = None,
 ):
-    """Copy the scan's LAST written element into ``acc[0]`` so downstream readers of
-    ``acc`` see the post-loop running value. Single-tasklet state, no Map (it's
-    a scalar move). ``scan_name``/``last`` name the staging buffer's final slot, or the output
-    array's, when the buffer was elided. For an exclusive scan, ``delta_name[last_delta]`` is the
-    last update, combined into the written value."""
+    """Write back the final accumulator value when it is read downstream."""
     scan_read = state.add_read(scan_name)
     acc_write = state.add_write(info.acc_name)
     inputs = {"__v"} if last_delta is None else {"__v", "__d"}
@@ -2080,31 +1362,3 @@ def _emit_scalar_carry_acc_post(
 
 #: Prefix for the per-iteration COEFFICIENT buffer, the affine sibling of ``_DELTA_BUF_PREFIX``.
 _COEF_BUF_PREFIX = "_scan_coef_"
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-

@@ -37,16 +37,17 @@ import sympy
 
 from dace import SDFG, Memlet, SDFGState, data, dtypes, properties, subsets, symbolic
 from dace.libraries.standard.nodes.copy import CopyLibraryNode
+from dace.ordered import OrderedSet
 from dace.sdfg import nodes
+from dace.sdfg import utils as sdutil
+from dace.sdfg.graph import MultiConnectorEdge
 from dace.transformation import helpers as xfh
 from dace.transformation import pass_pipeline as ppl
+from dace.transformation import transformation
 from dace.transformation.dataflow.add_threadblock_map import AddThreadBlockMap
 from dace.transformation.dataflow.local_storage import InLocalStorage, OutLocalStorage
 from dace.transformation.passes.gpu_specialization.block_tile_kernels import is_kernel
 from dace.transformation.passes.shared_memory_synchronization import BARRIER
-from dace.ordered import OrderedSet
-from dace.sdfg import utils as sdutil
-from dace.transformation import transformation
 
 #: Prefix of the shared buffers the pass creates.
 SHARED_PREFIX = "shm_"
@@ -253,29 +254,47 @@ class StageThreadBlockData(ppl.Pass):
         state.add_edge(barrier, None, block, None, Memlet())
         return [name for name, _ in candidates]
 
-    def copy_in(self, state: SDFGState, kernel: nodes.MapEntry, buffer: nodes.AccessNode) -> CopyLibraryNode:
-        """Replace the edge ``kernel -> buffer`` by a block-collective copy of the region, clipped to the array."""
-        sdfg = state.sdfg
-        (edge,) = [e for e in state.out_edges(kernel) if e.dst is buffer]
-        source = sdfg.arrays[edge.data.data]
-        region = clipped(edge.data.subset, list(source.shape))
+    def collective_copy(
+        self, state: SDFGState, edge: MultiConnectorEdge[Memlet], buffer: nodes.AccessNode, loading: bool
+    ) -> CopyLibraryNode:
+        """Replace ``edge`` between a kernel boundary and ``buffer`` with a clipped block-collective copy."""
+        target = state.sdfg.arrays[edge.data.data]
+        region = clipped(edge.data.subset, list(target.shape))
         local = copy.deepcopy(region)
         local.offset(subsets.Range.from_indices([begin for begin, _, _ in region.ranges]), True)
-        node = CopyLibraryNode(f"stage_{edge.data.data}", sync=False, aligned_words=self.aligned_words)
+        prefix = "stage" if loading else "unstage"
+        node = CopyLibraryNode(f"{prefix}_{edge.data.data}", sync=False, aligned_words=self.aligned_words)
         node.implementation = "SharedMemoryCollective"
         state.add_node(node)
-        state.add_edge(
-            kernel,
-            edge.src_conn,
-            node,
-            CopyLibraryNode.INPUT_CONNECTOR_NAME,
-            Memlet(data=edge.data.data, subset=region),
-        )
-        state.add_edge(
-            node, CopyLibraryNode.OUTPUT_CONNECTOR_NAME, buffer, None, Memlet(data=buffer.data, subset=local)
-        )
+        if loading:
+            state.add_edge(
+                edge.src,
+                edge.src_conn,
+                node,
+                CopyLibraryNode.INPUT_CONNECTOR_NAME,
+                Memlet(data=edge.data.data, subset=region),
+            )
+            state.add_edge(
+                node, CopyLibraryNode.OUTPUT_CONNECTOR_NAME, buffer, None, Memlet(data=buffer.data, subset=local)
+            )
+        else:
+            state.add_edge(
+                buffer, None, node, CopyLibraryNode.INPUT_CONNECTOR_NAME, Memlet(data=buffer.data, subset=local)
+            )
+            state.add_edge(
+                node,
+                CopyLibraryNode.OUTPUT_CONNECTOR_NAME,
+                edge.dst,
+                edge.dst_conn,
+                Memlet(data=edge.data.data, subset=region),
+            )
         state.remove_edge(edge)
         return node
+
+    def copy_in(self, state: SDFGState, kernel: nodes.MapEntry, buffer: nodes.AccessNode) -> CopyLibraryNode:
+        """Replace the edge ``kernel -> buffer`` by a block-collective copy of the region, clipped to the array."""
+        (edge,) = [e for e in state.out_edges(kernel) if e.dst is buffer]
+        return self.collective_copy(state, edge, buffer, loading=True)
 
     def stage_writes(self, state: SDFGState, kernel: nodes.MapEntry, block: nodes.MapEntry, budget: list[int]) -> list:
         """Stage the regions ``block`` writes; returns the arrays staged."""
@@ -315,25 +334,8 @@ class StageThreadBlockData(ppl.Pass):
     def copy_out(self, state: SDFGState, kernel_exit: nodes.MapExit, buffer: nodes.AccessNode) -> CopyLibraryNode:
         """Replace the edge ``buffer -> kernel_exit`` by a block-collective copy of the region, clipped to the
         array."""
-        sdfg = state.sdfg
         (edge,) = [e for e in state.out_edges(buffer) if e.dst is kernel_exit]
-        target = sdfg.arrays[edge.data.data]
-        region = clipped(edge.data.subset, list(target.shape))
-        local = copy.deepcopy(region)
-        local.offset(subsets.Range.from_indices([begin for begin, _, _ in region.ranges]), True)
-        node = CopyLibraryNode(f"unstage_{edge.data.data}", sync=False, aligned_words=self.aligned_words)
-        node.implementation = "SharedMemoryCollective"
-        state.add_node(node)
-        state.add_edge(buffer, None, node, CopyLibraryNode.INPUT_CONNECTOR_NAME, Memlet(data=buffer.data, subset=local))
-        state.add_edge(
-            node,
-            CopyLibraryNode.OUTPUT_CONNECTOR_NAME,
-            kernel_exit,
-            edge.dst_conn,
-            Memlet(data=edge.data.data, subset=region),
-        )
-        state.remove_edge(edge)
-        return node
+        return self.collective_copy(state, edge, buffer, loading=False)
 
 
 #: The value every free symbol takes when deciding reuse: sizes are assumed large.

@@ -1,5 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
-"""ParallelizeUnderConstraint: specialize a symbolic-stride loop into
+"""The VersionUnderPremises constraint row: specialize a symbolic-stride loop into
 ``if cond: parallel-Map else: sequential-loop``.
 
 A symbolic-stride write is data-parallel iff its stride coefficient is nonzero. The
@@ -27,9 +27,10 @@ from dace.sdfg import nodes
 from dace.sdfg.state import ConditionalBlock, LoopRegion
 from dace.transformation.passes.canonicalize.pipeline import canonicalize
 from dace.transformation.passes.parallelization.contracts.under_constraint import (
-    ParallelizeUnderConstraint,
     nondecreasing_check,
+    symbolic_stride_condition,
 )
+from dace.transformation.passes.parallelization.contracts.versioning import VersionUnderPremises
 
 N = dace.symbol("N")
 S = dace.symbol("S")
@@ -50,15 +51,21 @@ def symbolic_stride_store(src: dace.float64[N], dst: dace.float64[S * N], scale:
         dst[i * S] = src[i] * scale
 
 
-def _has_map(region):
+def constraint_pass():
+    return VersionUnderPremises(
+        columns=False, disjoint=False, segments=False, tails=False, levels=False, symmetric=False
+    )
+
+
+def has_map(region):
     return any(isinstance(n, nodes.MapEntry) for n, _ in region.all_nodes_recursive())
 
 
-def _sequential_loops(region):
+def sequential_loops(region):
     return [r for r in region.all_control_flow_regions(recursive=True) if isinstance(r, LoopRegion) and r.loop_variable]
 
 
-def _specialize_conditional(sdfg):
+def specialize_conditional(sdfg):
     """The single ``if cond: parallel else: sequential`` conditional this pass emits, as
     ``(condition_string, parallel_region, sequential_region)``. First branch holds a Map;
     else branch (condition ``None``) keeps a sequential loop."""
@@ -71,13 +78,13 @@ def _specialize_conditional(sdfg):
     return cond.as_string, par_region, seq_region
 
 
-def _single_state_stride_loop(read_subset):
+def single_state_stride_loop(read_subset):
     """One-state ``for i`` loop writing ``a[S*i]`` and (when ``read_subset`` given)
     reading ``a[read_subset]`` -- minimal fixture for
-    :meth:`ParallelizeUnderConstraint.symbolic_stride_condition`.
+    ``symbolic_stride_condition``.
 
     ``read_subset=None`` = plain store, ``'S*i'`` = in-place RMW, ``'S*i - 1'`` =
-    loop-carried recurrence.
+    loop-carried recurrence. The matcher is ``symbolic_stride_condition``.
     """
     sdfg = dace.SDFG("stride_loop_single_state_stride_loop")
     sdfg.add_array("a", [N], dace.float64)
@@ -103,12 +110,12 @@ def test_symbolic_stride_specializes_if_par_else_seq():
     sdfg = affine_stride_rmw.to_sdfg(simplify=True)
     canonicalize(sdfg, validate=True)
 
-    cond, par_region, seq_region = _specialize_conditional(sdfg)
+    cond, par_region, seq_region = specialize_conditional(sdfg)
     assert "inc" in cond and "!= 0" in cond, f"true branch must be guarded by inc != 0: {cond!r}"
-    assert _has_map(par_region), "the inc != 0 branch must be the loop lifted to a Map"
+    assert has_map(par_region), "the inc != 0 branch must be the loop lifted to a Map"
     reduces = [n for n, parent in seq_region.all_nodes_recursive() if isinstance(n, Reduce)]
     assert reduces, "the inc == 0 branch of an associative sum must lift to a parallel Reduce"
-    assert not _sequential_loops(seq_region), "lifting inc == 0 leaves no sequential loop in the else branch"
+    assert not sequential_loops(seq_region), "lifting inc == 0 leaves no sequential loop in the else branch"
     assert all(e.data.wcr is None for s in par_region.states() for e in s.edges()), (
         "the parallel-branch Map must carry no WCR"
     )
@@ -149,20 +156,18 @@ def test_symbolic_stride_condition_matches_store_and_rmw_excludes_recurrence():
     """The structural matcher admits an injective symbolic-stride write -- a plain
     store *or* a same-subset read-modify-write -- and refuses a loop-carried
     recurrence (the array read at a subset other than the one written)."""
-    inst = ParallelizeUnderConstraint()
-
-    store_sdfg, store_loop = _single_state_stride_loop(read_subset=None)
-    assert inst.symbolic_stride_condition(store_loop, store_sdfg) == "(S) != 0", (
+    store_sdfg, store_loop = single_state_stride_loop(read_subset=None)
+    assert symbolic_stride_condition(store_loop, store_sdfg) == "(S) != 0", (
         "a plain symbolic-stride store is parallel iff S != 0"
     )
 
-    rmw_sdfg, rmw_loop = _single_state_stride_loop(read_subset="S*i")
-    assert inst.symbolic_stride_condition(rmw_loop, rmw_sdfg) == "(S) != 0", (
+    rmw_sdfg, rmw_loop = single_state_stride_loop(read_subset="S*i")
+    assert symbolic_stride_condition(rmw_loop, rmw_sdfg) == "(S) != 0", (
         "a same-subset read-modify-write (s171) is parallel iff S != 0"
     )
 
-    rec_sdfg, rec_loop = _single_state_stride_loop(read_subset="S*i - 1")
-    assert inst.symbolic_stride_condition(rec_loop, rec_sdfg) is None, (
+    rec_sdfg, rec_loop = single_state_stride_loop(read_subset="S*i - 1")
+    assert symbolic_stride_condition(rec_loop, rec_sdfg) is None, (
         "a loop-carried recurrence (read at a different subset) must be excluded"
     )
 
@@ -204,8 +209,8 @@ def test_constraint_answers_only_for_its_strided_write():
         strided_store_over_inner_loop,
     ):
         sdfg = program.to_sdfg(simplify=True)
-        ParallelizeUnderConstraint().apply_pass(sdfg, {})
-        assert not _has_map(sdfg), f"{program.name}: the constraint does not cover this conflict"
+        constraint_pass().apply_pass(sdfg, {})
+        assert not has_map(sdfg), f"{program.name}: the constraint does not cover this conflict"
 
 
 # Reproducer: Canonicalization + vectorization: Symm BLAS lift, WCR nested-reduction fix, pow/ipow cleanup (9b80c9ac52)
@@ -213,11 +218,11 @@ def test_symbolic_stride_store_specializes_if_par_else_seq():
     sdfg = symbolic_stride_store.to_sdfg(simplify=True)
     canonicalize(sdfg, validate=True)
 
-    cond, par_region, seq_region = _specialize_conditional(sdfg)
+    cond, par_region, seq_region = specialize_conditional(sdfg)
     assert "S" in cond and "!= 0" in cond, f"true branch must be guarded by S != 0: {cond!r}"
-    assert _has_map(par_region), "the S != 0 branch must lift the store to a Map"
-    assert _sequential_loops(seq_region), "the else branch must keep the original sequential loop"
-    assert all(l.pinned_sequential for l in _sequential_loops(seq_region))
+    assert has_map(par_region), "the S != 0 branch must lift the store to a Map"
+    assert sequential_loops(seq_region), "the else branch must keep the original sequential loop"
+    assert all(l.pinned_sequential for l in sequential_loops(seq_region))
     assert all(e.data.wcr is None for s in par_region.states() for e in s.edges()), (
         "the parallel-branch Map must carry no WCR"
     )
@@ -249,8 +254,8 @@ def test_assume_constraint_emits_only_map():
 
     cbs = [n for n, _ in sdfg.all_nodes_recursive() if isinstance(n, ConditionalBlock)]
     assert not cbs, f"assume mode must emit no specialization ConditionalBlock; got {len(cbs)}"
-    assert _has_map(sdfg), "the loop must be lifted to a Map"
-    assert not [l for l in _sequential_loops(sdfg) if l.pinned_sequential], (
+    assert has_map(sdfg), "the loop must be lifted to a Map"
+    assert not [l for l in sequential_loops(sdfg) if l.pinned_sequential], (
         "assume mode must leave no pinned sequential fallback"
     )
 
@@ -268,15 +273,15 @@ def test_guarded_region_counts_as_parallel():
     reducible ``inc == 0`` fallback to ``Reduce``, so neither leaves any residual sequential loop."""
     store_sdfg = symbolic_stride_store.to_sdfg(simplify=True)
     canonicalize(store_sdfg, validate=True)
-    store_loops = _sequential_loops(store_sdfg)
+    store_loops = sequential_loops(store_sdfg)
     assert any(loop.pinned_sequential for loop in store_loops), "the plain-store fallback loop must be pinned"
     assert not [loop for loop in store_loops if not loop.pinned_sequential]
-    assert _has_map(store_sdfg), "the parallel-branch Map must be present"
+    assert has_map(store_sdfg), "the parallel-branch Map must be present"
 
     rmw_sdfg = affine_stride_rmw.to_sdfg(simplify=True)
     canonicalize(rmw_sdfg, validate=True)
-    assert not _sequential_loops(rmw_sdfg), "s171 lifts both arms (Map and Reduce), leaving no sequential loop"
-    assert _has_map(rmw_sdfg), "the parallel-branch Map must be present"
+    assert not sequential_loops(rmw_sdfg), "s171 lifts both arms (Map and Reduce), leaving no sequential loop"
+    assert has_map(rmw_sdfg), "the parallel-branch Map must be present"
 
 
 def test_guards_off_keeps_symbolic_stride_store_sequential():
@@ -287,8 +292,8 @@ def test_guards_off_keeps_symbolic_stride_store_sequential():
         canonicalize(sdfg, validate=True)
     conditionals = [b for b in sdfg.all_control_flow_blocks() if isinstance(b, ConditionalBlock)]
     assert not conditionals, f"guards off must emit no guard conditional: {conditionals}"
-    assert not _has_map(sdfg), "without the S != 0 guard the store must not become a Map"
-    assert _sequential_loops(sdfg), "the store loop must stay sequential"
+    assert not has_map(sdfg), "without the S != 0 guard the store must not become a Map"
+    assert sequential_loops(sdfg), "the store loop must stay sequential"
     n, s = 16, 2
     src = np.arange(n, dtype=np.float64)
     dst = np.zeros(s * n)
@@ -330,6 +335,7 @@ def test_nondecreasing_check_tolerates_kernel_arrays_named_like_connectors():
 
 if __name__ == "__main__":
     test_symbolic_stride_specializes_if_par_else_seq()
+    test_value_preserving_under_zero_stride_reduction()
     test_value_preserving_under_nonzero_stride()
     test_symbolic_stride_condition_matches_store_and_rmw_excludes_recurrence()
     test_constraint_answers_only_for_its_strided_write()

@@ -6,27 +6,30 @@ node (beta 0 or 1 from the zero-prior analysis). Everything else is a property o
 reads to pick the implementation.
 """
 
+import ast
 import string
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, NamedTuple, Union
+
+import sympy
 
 from dace import SDFG, data, dtypes, subsets, symbolic
 from dace.frontend.operations import detect_reduction_type
+from dace.frontend.python import astutils
 from dace.libraries.blas import nodes as blas
 from dace.libraries.linalg.nodes.tensordot import TensorDot
 from dace.memlet import Memlet
 from dace.sdfg import nodes
 from dace.sdfg.graph import MultiConnectorEdge
+from dace.sdfg.narrowing import as_basic, as_expr
 from dace.sdfg.state import LoopRegion, SDFGState
-from dace.sdfg.utils import data_out_edges, enclosing_loops
+from dace.sdfg.utils import data_out_edges, enclosing_loops, value_edges
+from dace.symbolic import pystr_to_symbolic
 from dace.transformation.dataflow.wcr_conversion import sole_access
 from dace.transformation.passes.analysis import loop_analysis
 from dace.transformation.passes.canonicalize.annotate_loop_kinds import CONTRACTION_TYPES
-from dace.transformation.passes.canonicalize.idiom_recognition import loop_to_einsum
-from dace.transformation.passes.canonicalize.idiom_recognition.loop_to_einsum import is_sum_tasklet
-from dace.transformation.passes.canonicalize.loop_distribution import value_edges
-from dace.transformation.passes.canonicalize.loop_iteration_value import perfect_nest
-from dace.transformation.passes.canonicalize.zero_prior import ZeroStore, zero_before_block
+from dace.transformation.passes.canonicalize.loop_iteration_value import is_single_element, perfect_nest
+from dace.transformation.passes.canonicalize.zero_prior import ZeroStore, fold_zero_beta
 
 if TYPE_CHECKING:
     from dace.libraries.blas.nodes.einsum import Einsum
@@ -53,7 +56,7 @@ class Point:
 class Operand:
     """An access of ``array``: per dimension the nest variable indexing it, a ``Point``, or ``None`` (full range).
 
-    ``dims`` is positional: entry ``i`` describes array dimension ``i``. Later tickets keep this layout.
+    ``dims`` is positional: entry ``i`` describes array dimension ``i``.
     """
 
     array: str
@@ -170,33 +173,6 @@ class BodyMatcher:
             and sum(1 for n in self.state.data_nodes() if n.data == node.data) == 1
         )
 
-    def classify(self, array: str, subset: subsets.Subset) -> list[str | Point | None] | None:
-        desc = self.sdfg.arrays[array]
-        if not isinstance(subset, subsets.Range) or len(subset) != len(desc.shape):
-            return None
-        dims: list[str | Point | None] = []
-        for (begin, end, step), extent in zip(subset, desc.shape):
-            names = {str(s) for s in symbolic.pystr_to_symbolic(begin).free_symbols} | {
-                str(s) for s in symbolic.pystr_to_symbolic(end).free_symbols
-            }
-            if str(begin) in self.axes and str(end) == str(begin):
-                if str(begin) in dims:
-                    return None
-                dims.append(str(begin))
-            elif not names & self.axes.keys() and str(begin) == str(end):
-                dims.append(Point(begin))
-            elif (
-                not names & self.axes.keys()
-                and symbolic.equal_valued(1, step)
-                and symbolic.equal_valued(0, begin)
-                and same(end, extent - 1)
-                and not symbolic.equal_valued(1, extent)
-            ):
-                dims.append(None)
-            else:
-                return None
-        return dims
-
     def local_extents(self, operand: Operand) -> list[Any]:
         shape = self.sdfg.arrays[operand.array].shape
         return [s for s, d in zip(shape, operand.dims) if d is None]
@@ -231,7 +207,7 @@ class BodyMatcher:
         subset = memlet.subset if memlet.data == root.data else memlet.other_subset
         if memlet.data != root.data and hop_shape is None:
             return None
-        dims = self.classify(root.data, subset) if subset is not None else None
+        dims = spec_operand_dims(self.sdfg, root.data, subset, self.axes) if subset is not None else None
         if dims is None:
             return None
         operand = Operand(root.data, dims, root)
@@ -280,7 +256,7 @@ class BodyMatcher:
         region = subsets.Range(
             [(0, n - 1, 1) if str(b) in params else (b, b, 1) for (b, end, step), n in zip(write.subset, shape)]
         )
-        dims = self.classify(root.data, region)
+        dims = spec_operand_dims(self.sdfg, root.data, region, self.axes)
         if dims is None:
             return None
         extents = [n for n, d in zip(shape, dims) if d is None]
@@ -294,6 +270,17 @@ class BodyMatcher:
         for n in (temp, entry, exit_node, tasklet, root):
             self.claimed[n] = None
         return Operand(root.data, dims, root)
+
+    def accumulation_is_sum(
+        self, tasklet: nodes.Tasklet, write: Memlet, reads: list[MultiConnectorEdge[Memlet]]
+    ) -> bool:
+        """Whether ``tasklet`` adds ``reads`` to its write: by a WCR sum (marks ``wcr_sum``) or as a sum tasklet."""
+        if write.wcr is not None:
+            if reads or not is_copy_tasklet(tasklet) or detect_reduction_type(write.wcr) != dtypes.ReductionType.Sum:
+                return False
+            self.wcr_sum = True
+            return True
+        return len(reads) == 1 and is_sum_tasklet(tasklet)
 
     def summing_tasklet(
         self, temp: nodes.AccessNode, entry: nodes.MapEntry, exit_node: nodes.MapExit, temp_shape: list
@@ -319,15 +306,9 @@ class BodyMatcher:
         other_reads = [e for e in self.state.in_edges(tasklet) if e.data.data != temp.data]
         if len(temp_reads) != 1 or [str(b) for b, end, step in temp_reads[0].data.subset] != entry.map.params:
             return None
-        if write.wcr is not None:
-            if (
-                other_reads
-                or not is_copy_tasklet(tasklet)
-                or detect_reduction_type(write.wcr) != dtypes.ReductionType.Sum
-            ):
-                return None
-            self.wcr_sum = True
-        elif len(other_reads) != 1 or not is_sum_tasklet(tasklet) or other_reads[0].data.subset != write.subset:
+        if not self.accumulation_is_sum(tasklet, write, other_reads) or (
+            write.wcr is None and other_reads[0].data.subset != write.subset
+        ):
             return None
         if write.data == temp.data:
             return None
@@ -343,15 +324,7 @@ class BodyMatcher:
         if len(writes) != 1 or self.state.in_degree(tasklet) != len(reads) + 1:
             return None
         write = writes[0]
-        if write.data.wcr is not None:
-            if (
-                reads
-                or not is_copy_tasklet(tasklet)
-                or detect_reduction_type(write.data.wcr) != dtypes.ReductionType.Sum
-            ):
-                return None
-            self.wcr_sum = True
-        elif len(reads) != 1 or not is_sum_tasklet(tasklet):
+        if not self.accumulation_is_sum(tasklet, write.data, reads):
             return None
         hop = write.dst
         if write.data.wcr is None and self.is_local(hop):
@@ -369,7 +342,7 @@ class BodyMatcher:
         if root is None or self.is_local(root):
             return None
         subset = write.data.subset if write.data.data == root.data else write.data.other_subset
-        dims = self.classify(root.data, subset) if subset is not None else None
+        dims = spec_operand_dims(self.sdfg, root.data, subset, self.axes) if subset is not None else None
         if dims is None or None in dims:
             return None
         for read in reads:
@@ -382,8 +355,99 @@ class BodyMatcher:
         return Operand(root.data, dims, root)
 
 
-def scalar_loop_axis(loop: LoopRegion) -> loop_to_einsum._Axis | None:
-    """``loop`` as one unit-stride scalar-matcher axis, or ``None`` when it is not one (LoopToEinsum's rule)."""
+class EinsumSpec(NamedTuple):
+    """Everything needed to rebuild an ``Einsum`` node on the original arrays."""
+
+    einsum_str: str
+    alpha: object
+    beta: object
+    inputs: list[tuple[str, str, subsets.Subset, object]]  # (connector, array, subset, dtype)
+    output: tuple[str, str, subsets.Subset, object]  # (connector, array, subset, dtype)
+    #: ``(connector, op, mask)`` for each operand read through ``op`` (``conj``, ``real``, ``imag`` or ``mask``, the
+    #: element where ``mask`` holds, zero elsewhere): a copy prepares it.
+    prepared: tuple[tuple[str, str, str], ...] = ()
+
+
+class TransposeSpec(NamedTuple):
+    """Everything needed to rebuild a ``Transpose`` node on the original arrays."""
+
+    src: str
+    dst: str
+    dtype: object
+    src_subset: subsets.Subset
+    dst_subset: subsets.Subset
+
+
+def sweeps_whole_array(order: list[str], ends: dict[str, object], desc: data.Data) -> bool:
+    """Whether ``order`` (one parameter per axis, each running ``0 .. ends[param]``) covers all of ``desc``."""
+    return all(
+        symbolic.simplify(pystr_to_symbolic(ends[p]) - (extent - 1)) == 0 for p, extent in zip(order, desc.shape)
+    )
+
+
+#: Index letters, in the order the fused-map lift hands them out (kept identical so a
+#: directly-matched einsum string is spelled the way the post-map lift spells it).
+EINSUM_CHARS = "ijklmnopqrstuvwxyzabcdefgh"
+
+
+class ScalarAxis(NamedTuple):
+    """One iteration dimension of a nest: ``param`` runs ``begin .. begin + end`` inclusive, step 1."""
+
+    param: str
+    end: object
+    #: The first value (a Fortran loop starts at 1); indices read ``param - begin`` as the axis.
+    begin: object = 0
+
+
+class Nest(NamedTuple):
+    """A matched iteration nest: its axes and the innermost scope holding the compute."""
+
+    axes: list[ScalarAxis]
+    state: SDFGState
+    entry: nodes.MapEntry | None
+
+
+class Leaf(NamedTuple):
+    """An array read at a single point: ``array`` indexed by one expression per axis."""
+
+    array: str
+    idx: list[str]
+    #: Whether the value read is the complex conjugate of the element.
+    conjugate: bool = False
+    #: Per dimension, the loop-invariant offset added to its axis (``A[i + nbase, l]``); empty for none.
+    offsets: tuple[str, ...] = ()
+    #: ``real`` or ``imag`` when the value read is that part of the element, else empty.
+    part: str = ""
+    #: The predicate on ``__in`` (the element) under which the element counts, zero elsewhere; empty for none.
+    mask: str = ""
+
+    def op(self) -> str:
+        """What the operand copy applies to the element, empty for none."""
+        return "conj" if self.conjugate else (self.part or ("mask" if self.mask else ""))
+
+
+class Product(NamedTuple):
+    """A tasklet-level product: ``scale`` (a number) times every term."""
+
+    scale: object
+    terms: list[Union[Leaf, "Product", "SumTerm"]]
+
+
+class SumTerm(NamedTuple):
+    """A tasklet-level sum of two terms."""
+
+    terms: list[Union[Leaf, Product, "SumTerm"]]
+
+
+#: The casts that keep every value they convert (to the widest real and complex types).
+WIDEST_CASTS = ("float64", "complex128")
+
+#: The tasklet codes reading one part of a complex value.
+PART_CODES = {"real": "__out = __in.real", "imag": "__out = __in.imag"}
+
+
+def scalar_loop_axis(loop: LoopRegion) -> ScalarAxis | None:
+    """``loop`` as one unit-stride axis, or ``None`` if it is not one."""
     if loop.inverted or not loop.loop_variable:
         return None
     init = loop_analysis.get_init_assignment(loop)
@@ -391,40 +455,39 @@ def scalar_loop_axis(loop: LoopRegion) -> loop_to_einsum._Axis | None:
     stride = loop_analysis.get_loop_stride(loop)
     if init is None or end is None or stride is None:
         return None
-    if stride != 1 or any(
-        str(free) == loop.loop_variable for free in symbolic.pystr_to_symbolic(end - init).free_symbols
-    ):
+    if stride != 1 or any(str(free) == loop.loop_variable for free in pystr_to_symbolic(end - init).free_symbols):
         return None
-    return loop_to_einsum._Axis(loop.loop_variable, symbolic.simplify(end - init), init)
+    return ScalarAxis(loop.loop_variable, symbolic.simplify(end - init), init)
 
 
-def scalar_map_axes(entry: nodes.MapEntry) -> list[loop_to_einsum._Axis] | None:
-    """A map's params as scalar-matcher axes (LoopToEinsum's rule: no dynamic inputs, unit step from 0)."""
-    if any(not conn.startswith("IN_") for conn in entry.in_connectors):
+def scalar_map_axes(entry: nodes.MapEntry, allow_scoped_points: bool = False) -> list[ScalarAxis] | None:
+    """A map's params as axes -- one MapEntry carries SEVERAL, unlike a LoopRegion."""
+    if not allow_scoped_points and any(not conn.startswith("IN_") for conn in entry.in_connectors):
         return None  # a dynamic map input can vary across the nest, so no index naming it is invariant
     axes = []
     for param, rng in zip(entry.map.params, entry.map.range):
         if rng[0] != 0 or rng[2] != 1:
             return None
-        axes.append(loop_to_einsum._Axis(param, rng[1]))
+        axes.append(ScalarAxis(param, rng[1]))
     return axes
 
 
-def descend_scalar_maps(
-    state: SDFGState, axes: list[loop_to_einsum._Axis], entry: nodes.MapEntry | None
-) -> loop_to_einsum._Nest | None:
-    """Follow one chain of nested map scopes down from ``entry`` (or the top level), appending params to ``axes``."""
+def descend_maps(
+    state: SDFGState, axes: list[ScalarAxis], entry: nodes.MapEntry | None, allow_scoped_points: bool = False
+) -> Nest | None:
+    """Follow one chain of nested map scopes down from ``entry`` (or from ``state``'s top level when it is ``None``),
+    appending each map's params to ``axes``."""
     children = state.scope_children()
     while True:
         if entry is not None:
-            more = scalar_map_axes(entry)
+            more = scalar_map_axes(entry, allow_scoped_points)
             if more is None:
                 return None
             axes.extend(more)
         level = [n for n in children[entry] if not isinstance(n, nodes.MapExit)]
         inner = [n for n in level if isinstance(n, nodes.MapEntry)]
         if not inner:
-            return loop_to_einsum._Nest(axes, state, entry)
+            return Nest(axes, state, entry)
         if len(inner) != 1 or any(isinstance(n, (nodes.Tasklet, nodes.NestedSDFG, nodes.LibraryNode)) for n in level):
             return None
         # A copy at this level is compute too; only the body's own reads and writes go with the nest
@@ -437,18 +500,632 @@ def descend_scalar_maps(
         entry = inner[0]
 
 
-def scalar_nest_of_loop(root: LoopRegion) -> loop_to_einsum._Nest | None:
-    """The scalar-matcher iteration nest rooted at a ``LoopRegion``."""
+def nest_of(root: LoopRegion) -> Nest | None:
+    """The iteration nest rooted at a ``LoopRegion``."""
     nest = perfect_nest(root)
     if nest is None:
         return None
     axes = [scalar_loop_axis(loop) for loop in nest[0]]
-    return None if None in axes else descend_scalar_maps(nest[1], axes, None)
+    return None if None in axes else descend_maps(nest[1], axes, None)
 
 
-def scalar_nest_of_map(state: SDFGState, entry: nodes.MapEntry) -> loop_to_einsum._Nest | None:
-    """The scalar-matcher iteration nest of a map-form contraction rooted at ``entry``."""
-    return descend_scalar_maps(state, [], entry)
+def nest_of_map(state: SDFGState, entry: nodes.MapEntry, allow_scoped_points: bool = False) -> Nest | None:
+    """The iteration nest of a map-form contraction rooted at ``entry``."""
+    return descend_maps(state, [], entry, allow_scoped_points)
+
+
+def point_index(memlet: Memlet, expect_data: str | None = None) -> tuple[str, list[str]] | None:
+    """``(array, one index expression per axis)`` for a single-element point access, else ``None``."""
+    if memlet is None or memlet.is_empty() or memlet.data is None or memlet.dynamic:
+        return None
+    if expect_data is not None and memlet.data != expect_data:
+        return None
+    subset = memlet.subset
+    if subset is None or subset.num_elements() != 1:
+        return None
+    idx = []
+    for rb, re_, range_step in subset.ndrange():
+        if rb != re_:
+            return None
+        idx.append(str(rb).strip())
+    return memlet.data, idx
+
+
+def tasklet_expr(tasklet: nodes.Tasklet) -> symbolic.SymbolicType | None:
+    """The tasklet's single assigned expression as a sympy expression, or ``None``."""
+    if tasklet.code.language != dtypes.Language.Python:
+        return None
+    code = tasklet.code.code
+    if not isinstance(code, list) or len(code) != 1:
+        return None
+    stmt = code[0]
+    if not isinstance(stmt, (ast.Assign, ast.AnnAssign)) or stmt.value is None:
+        return None
+    if len(tasklet.out_connectors) != 1:
+        return None
+    try:
+        expr = pystr_to_symbolic(astutils.unparse(stmt.value))
+    except (TypeError, ValueError, AttributeError, sympy.SympifyError):
+        return None
+    # A comparison / logical tasklet (``__out = __in1 > __in2``) parses to a sympy RELATIONAL or BooleanFunction, which
+    # cannot be divided or subtracted -- and is never a contraction anyway.
+    if expr.is_Relational or isinstance(expr, sympy.logic.boolalg.BooleanFunction):
+        return None
+    return expr
+
+
+def product_scale(tasklet: nodes.Tasklet) -> sympy.Basic | None:
+    """The coefficient of a tasklet that multiplies ALL of its inputs together (``__out = 2.5 * __in2`` -> ``2.5``;
+    ``__out = __in1 * __in2`` -> ``1``), else ``None``."""
+    expr = tasklet_expr(tasklet)
+    if expr is None or not tasklet.in_connectors:
+        return None
+    # A cast to the widest real or complex type keeps the value: ``complex128(alpha) * c`` is ``alpha * c``
+    expr = expr.replace(
+        lambda f: isinstance(f, sympy.Function) and str(f.func) in WIDEST_CASTS and len(f.args) == 1,
+        lambda f: f.args[0],
+    )
+    expected = 1
+    for conn in tasklet.in_connectors:
+        expected *= pystr_to_symbolic(conn)
+    try:
+        ratio = symbolic.simplify(expr / expected)
+    except (TypeError, ValueError, ZeroDivisionError):
+        return None
+    return ratio if as_basic(ratio).is_Number or isinstance(ratio, symbolic.symbol) else None
+
+
+def subtraction_minuend(tasklet: nodes.Tasklet) -> str | None:
+    """The connector ``__in1`` of ``__out = __in1 - __in2`` -- a ``-=`` read/add/write -- else ``None``."""
+    conns = list(tasklet.in_connectors)
+    expr = tasklet_expr(tasklet)
+    if len(conns) != 2 or expr is None:
+        return None
+    first, second = (as_expr(pystr_to_symbolic(c)) for c in conns)
+    try:
+        if symbolic.simplify(expr - first + second) == 0:
+            return conns[0]
+        return conns[1] if symbolic.simplify(expr - second + first) == 0 else None
+    except (TypeError, ValueError):
+        return None
+
+
+def is_conj_tasklet(tasklet: nodes.Tasklet) -> bool:
+    """``__out = conj(__in)``: one input, conjugated."""
+    if len(tasklet.in_connectors) != 1 or tasklet.code.language != dtypes.Language.Python:
+        return False
+    code = tasklet.code.code
+    if not isinstance(code, list) or len(code) != 1 or not isinstance(code[0], ast.Assign):
+        return False
+    call = code[0].value
+    return (
+        isinstance(call, ast.Call)
+        and astutils.unparse(call.func) in ("conj", "np.conj", "numpy.conj", "conjugate", "np.conjugate")
+        and len(call.args) == 1
+        and not call.keywords
+        and isinstance(call.args[0], ast.Name)
+        and call.args[0].id in tasklet.in_connectors
+    )
+
+
+def part_of_tasklet(tasklet: nodes.Tasklet) -> str:
+    """``real`` / ``imag`` for ``__out = __in.real`` / ``__out = __in.imag`` (any connector names), else empty."""
+    if len(tasklet.in_connectors) != 1 or tasklet.code.language != dtypes.Language.Python:
+        return ""
+    code = tasklet.code.code
+    if not isinstance(code, list) or len(code) != 1 or not isinstance(code[0], ast.Assign):
+        return ""
+    value = code[0].value
+    if isinstance(value, ast.Attribute) and isinstance(value.value, ast.Name) and value.attr in PART_CODES:
+        return value.attr if value.value.id in tasklet.in_connectors else ""
+    return ""
+
+
+def mask_of_tasklet(tasklet: nodes.Tasklet) -> str:
+    """The predicate ``P`` of ``__out = __in if P else 0`` (the element where ``P`` holds, zero elsewhere), else
+    empty."""
+    if list(tasklet.in_connectors) != ["__in"] or tasklet.code.language != dtypes.Language.Python:
+        return ""
+    code = tasklet.code.code
+    if not isinstance(code, list) or len(code) != 1 or not isinstance(code[0], ast.Assign):
+        return ""
+    value = code[0].value
+    if not isinstance(value, ast.IfExp) or not isinstance(value.body, ast.Name) or value.body.id != "__in":
+        return ""
+    if not isinstance(value.orelse, ast.Constant) or value.orelse.value != 0:
+        return ""
+    return astutils.unparse(value.test)
+
+
+def is_sum_tasklet(tasklet: nodes.Tasklet) -> bool:
+    """``__out = __in1 + __in2`` -- the read/add/write half of an aug-assign."""
+    conns = list(tasklet.in_connectors)
+    if len(conns) != 2:
+        return False
+    expr = tasklet_expr(tasklet)
+    if expr is None:
+        return False
+    try:
+        return symbolic.simplify(expr - pystr_to_symbolic(conns[0]) - as_expr(pystr_to_symbolic(conns[1]))) == 0
+    except (TypeError, ValueError):
+        return False
+
+
+def resolve(
+    state: SDFGState, sdfg: SDFG, edge: MultiConnectorEdge[Memlet], visited: dict[nodes.Node, None]
+) -> Leaf | Product | None:
+    """The value flowing along ``edge``, chasing back through single-element transient staging scalars and product
+    tasklets to the leaf array reads."""
+    src = edge.src
+    if isinstance(src, nodes.MapEntry):  # scope boundary: the inner memlet is the point read
+        origin = state.memlet_path(edge)[0].src
+        if not isinstance(origin, nodes.AccessNode):
+            return None
+        got = point_index(edge.data, origin.data)
+        return None if got is None else Leaf(*got)
+    if isinstance(src, nodes.AccessNode):
+        desc = sdfg.arrays.get(src.data)
+        if desc is None:
+            return None
+        # A scalar the nest only reads holds a value set before it (``scal_exxalfa``): a coefficient
+        if desc.transient and is_single_element(desc) and state.in_degree(src) == 0:
+            visited[src] = None
+            got = point_index(edge.data, src.data)
+            return None if got is None else Leaf(*got)
+        if desc.transient and is_single_element(desc):  # staging scalar: look through it
+            if state.in_degree(src) != 1 or state.out_degree(src) != 1:
+                return None
+            visited[src] = None
+            return resolve(state, sdfg, state.in_edges(src)[0], visited)
+        if state.in_degree(src) != 0:
+            return None  # not a pure input to this nest
+        visited[src] = None
+        got = point_index(edge.data, src.data)
+        return None if got is None else Leaf(*got)
+    if isinstance(src, nodes.Tasklet):
+        if is_conj_tasklet(src):
+            return resolve_conjugate(state, sdfg, src, visited)
+        if part_of_tasklet(src) or mask_of_tasklet(src):
+            return resolve_part(state, sdfg, src, visited)
+        return resolve_tasklet(state, sdfg, src, visited)
+    return None
+
+
+def resolve_part(state: SDFGState, sdfg: SDFG, tasklet: nodes.Tasklet, visited: dict[nodes.Node, None]) -> Leaf | None:
+    """The point read whose real or imaginary part (or masked value) ``tasklet`` takes, marked with it."""
+    if tasklet in visited or state.out_degree(tasklet) != 1:
+        return None
+    edges = value_edges(state.in_edges(tasklet))
+    if len(edges) != 1:
+        return None
+    visited[tasklet] = None
+    leaf = resolve(state, sdfg, edges[0], visited)
+    mask = mask_of_tasklet(tasklet)
+    # The part of a masked element is the masked part: ``re(merge(c, 0, P)) = merge(re(c), 0, P)``
+    if not isinstance(leaf, Leaf) or leaf.conjugate or leaf.part or (leaf.mask and mask):
+        return None
+    return leaf._replace(part=part_of_tasklet(tasklet), mask=mask or leaf.mask)
+
+
+def resolve_conjugate(
+    state: SDFGState, sdfg: SDFG, tasklet: nodes.Tasklet, visited: dict[nodes.Node, None]
+) -> Leaf | None:
+    """The point read ``tasklet`` conjugates, marked conjugated; ``None`` for a conjugated product."""
+    if tasklet in visited or state.out_degree(tasklet) != 1:
+        return None
+    edges = value_edges(state.in_edges(tasklet))
+    if len(edges) != 1:
+        return None
+    visited[tasklet] = None
+    leaf = resolve(state, sdfg, edges[0], visited)
+    if not isinstance(leaf, Leaf) or leaf.part:
+        return None
+    return leaf._replace(conjugate=not leaf.conjugate)
+
+
+def resolve_tasklet(
+    state: SDFGState, sdfg: SDFG, tasklet: nodes.Tasklet, visited: dict[nodes.Node, None]
+) -> Product | SumTerm | None:
+    """``tasklet`` as a product or a sum of its resolved inputs, or ``None``."""
+    if tasklet in visited or state.out_degree(tasklet) != 1:
+        return None
+    scale = product_scale(tasklet)
+    adds = scale is None and is_sum_tasklet(tasklet)
+    if scale is None and not adds:
+        return None
+    visited[tasklet] = None
+    terms: list[Leaf | Product | SumTerm] = []
+    for e in state.in_edges(tasklet):
+        if e.data is None or e.data.is_empty():
+            return None
+        term = resolve(state, sdfg, e, visited)
+        if term is None:
+            return None
+        terms.append(term)
+    if not terms:
+        return None
+    return SumTerm(terms) if adds else Product(scale, terms)
+
+
+def summands(term: Leaf | Product | SumTerm) -> list[tuple[object, list[Leaf]]]:
+    """``(numeric coefficient, operand leaves)`` of each product in a resolved term, its products distributed over
+    its sums."""
+    if isinstance(term, Leaf):
+        return [(sympy.Integer(1), [term])]
+    if isinstance(term, SumTerm):
+        return [summand for sub in term.terms for summand in summands(sub)]
+    expanded = [(term.scale, [])]
+    for sub in term.terms:
+        expanded = [(c * sc, ls + sls) for c, ls in expanded for sc, sls in summands(sub)]
+    return expanded
+
+
+class BodyValue(NamedTuple):
+    """What the nest's innermost body computes: ``coeff * prod(leaves)`` accumulated
+    (or assigned, when ``accumulates`` is False) into ``array`` at ``idx``."""
+
+    array: str
+    idx: list[str]
+    coeff: object
+    leaves: list[Leaf]
+    accumulates: bool
+    write_node: nodes.AccessNode | None
+    #: The further summands ``(coeff, leaves)`` of a sum of products, each accumulated like the first.
+    more: tuple[tuple[object, list[Leaf]], ...] = ()
+
+
+def body_write(
+    state: SDFGState, sdfg: SDFG, entry: nodes.MapEntry | None, body: list[nodes.Node]
+) -> tuple[MultiConnectorEdge[Memlet], nodes.AccessNode | None] | None:
+    """The single value edge the body writes out with, and its access node (out of the scope for a map nest)."""
+    if entry is not None:
+        out_edges = value_edges(state.in_edges(state.exit_node(entry)))
+        if len(out_edges) != 1:
+            return None
+        tail = state.memlet_path(out_edges[0])[-1].dst
+        return out_edges[0], tail if isinstance(tail, nodes.AccessNode) else None
+    written = [
+        n
+        for n in body
+        if isinstance(n, nodes.AccessNode)
+        and state.in_degree(n) > 0
+        and not (sdfg.arrays[n.data].transient and is_single_element(sdfg.arrays[n.data]))
+    ]
+    if len(written) != 1 or state.out_degree(written[0]) != 0 or state.in_degree(written[0]) != 1:
+        return None
+    return state.in_edges(written[0])[0], written[0]
+
+
+def fused_update(
+    state: SDFGState,
+    sdfg: SDFG,
+    tasklet: nodes.Tasklet,
+    out_slot: list[str | list[str]],
+    visited: dict[nodes.Node, None],
+) -> Product | None:
+    """The product one tasklet adds to the element it re-reads, ``__out = __prior + s * __a * __b`` (Fortran's
+    ``y(i) = y(i) - a * c(k) * x(i, k)`` in one statement), or ``None``."""
+    expr = tasklet_expr(tasklet)
+    in_edges = value_edges(state.in_edges(tasklet))
+    if expr is None or len(in_edges) < 3 or tasklet in visited:
+        return None
+    prior = [
+        e for e in in_edges if point_index(e.data) == (out_slot[0], out_slot[1]) and isinstance(e.src, nodes.AccessNode)
+    ]
+    if len(prior) != 1:
+        return None
+    others = [e for e in in_edges if e is not prior[0]]
+    product = sympy.Integer(1)
+    for edge in others:
+        product *= pystr_to_symbolic(edge.dst_conn)
+    try:
+        scale = symbolic.simplify((expr - pystr_to_symbolic(prior[0].dst_conn)) / product)
+    except (TypeError, ValueError, ZeroDivisionError):
+        return None
+    if not as_basic(scale).is_Number:
+        return None
+    visited[tasklet] = None
+    visited[prior[0].src] = None
+    terms = [resolve(state, sdfg, edge, visited) for edge in others]
+    return None if any(t is None for t in terms) else Product(scale, terms)
+
+
+def body_term(
+    state: SDFGState,
+    sdfg: SDFG,
+    out_edge: MultiConnectorEdge[Memlet],
+    out_slot: list[str | list[str]],
+    visited: dict[nodes.Node, None],
+) -> tuple[object, bool, bool] | None:
+    """``(term, accumulates, negated)`` of the tasklet writing ``out_edge``: a WCR sum, an aug-assign that re-reads
+    ``out_slot`` (``[array, idx]``), or a plain assignment."""
+    if out_edge.data.wcr is not None:
+        # WCR encoding: the producing tasklet IS the product, the sum lives on the edge.
+        if detect_reduction_type(out_edge.data.wcr) != dtypes.ReductionType.Sum:
+            return None
+        term = resolve_tasklet(state, sdfg, out_edge.src, visited)
+        return None if term is None else (term, True, False)
+    adder = out_edge.src
+    in_edges = value_edges(state.in_edges(adder))
+    minuend = subtraction_minuend(adder)
+    if (minuend is None and not is_sum_tasklet(adder)) or len(in_edges) != 2:
+        fused = fused_update(state, sdfg, adder, out_slot, visited)
+        if fused is not None:
+            return fused, True, False
+        # Plain assignment (the pure-copy / transpose shape).
+        term = resolve_tasklet(state, sdfg, adder, visited)
+        return None if term is None else (term, False, False)
+    # Aug-assign encoding: one input re-reads the output slot, the other is the product.
+    visited[adder] = None
+    resolved = [resolve(state, sdfg, e, visited) for e in in_edges]
+    if any(r is None for r in resolved):
+        return None
+    prior = [i for i, r in enumerate(resolved) if isinstance(r, Leaf) and [r.array, r.idx] == out_slot and not r.op()]
+    if len(prior) != 1 or minuend not in (None, in_edges[prior[0]].dst_conn):
+        return None
+    return resolved[1 - prior[0]], True, minuend is not None
+
+
+def body_value(nest: Nest, sdfg: SDFG) -> BodyValue | None:
+    """Read the nest's body as one accumulate-or-assign of a product, or ``None``."""
+    state, entry = nest.state, nest.entry
+    body = [n for n in state.scope_children()[entry] if not isinstance(n, (nodes.MapEntry, nodes.MapExit))]
+    found = body_write(state, sdfg, entry, body)
+    if found is None:
+        return None
+    out_edge, write_node = found
+    got = point_index(out_edge.data, None if write_node is None else write_node.data)
+    if got is None:
+        return None
+    out_array, out_idx = got
+    visited: dict = {}
+    staged = out_edge.src
+    # ``acc = acc + t`` writes its sum to a staging scalar first, which is copied to the output: look through it
+    if isinstance(staged, nodes.AccessNode) and staged.data in sdfg.arrays:
+        desc = sdfg.arrays[staged.data]
+        if not (desc.transient and is_single_element(desc)) or state.in_degree(staged) != 1:
+            return None
+        if state.out_degree(staged) != 1 or out_edge.data.wcr is not None:
+            return None
+        visited[staged] = None
+        out_edge = state.in_edges(staged)[0]
+    if not isinstance(out_edge.src, nodes.Tasklet):
+        return None
+    decoded = body_term(state, sdfg, out_edge, [out_array, out_idx], visited)
+    if decoded is None:
+        return None
+    term, accumulates, negated = decoded
+    if any(n not in visited and not (entry is None and n is write_node) for n in body):
+        return None  # the body computes something the lifted node would drop
+    sign = -1 if negated else 1
+    (coeff, leaves), *more = [(sign * c, ls) for c, ls in summands(term)]
+    return BodyValue(out_array, out_idx, coeff, leaves, accumulates, write_node, tuple(more))
+
+
+def axis_subset(idx: list[str], axes: dict[str, ScalarAxis], offsets: tuple[str, ...] = ()) -> subsets.Range:
+    """The whole-operand range a point access ``idx`` sweeps over the nest -- what
+    memlet propagation out of the equivalent map produces, and what the fused-map contraction lift hands the
+    ``Einsum`` node -- each dimension shifted by its ``offsets`` entry."""
+    shifts = [pystr_to_symbolic(o) for o in offsets] if offsets else [0] * len(idx)
+    return subsets.Range(
+        [(shift, shift, 1) if i == "0" else (shift, axes[i].end + shift, 1) for i, shift in zip(idx, shifts)]
+    )
+
+
+def split_axis_offset(index: str, axes: dict[str, ScalarAxis]) -> tuple[str, str] | None:
+    """``(axis, offset)`` for an index ``axis + offset`` whose offset names no axis (``"0"`` for a plain axis or the
+    literal ``0``; axis ``"0"`` for a fixed coordinate such as ``V[k - 1, j, l]``), else ``None``."""
+    if index == "0" or index in axes:
+        return index, "0" if index == "0" else str(axes[index].begin)
+    expr = pystr_to_symbolic(index)
+    named = [free for free in expr.free_symbols if str(free) in axes]
+    if not named:
+        return "0", index
+    if len(named) != 1:
+        return None
+    offset = sympy.expand(expr - named[0])
+    if any(str(free) in axes for free in offset.free_symbols):
+        return None  # a scaled axis (``2*i``): not an offset
+    return str(named[0]), str(offset + pystr_to_symbolic(axes[str(named[0])].begin))
+
+
+def with_axis_offsets(leaf: Leaf, axes: dict[str, ScalarAxis]) -> Leaf | None:
+    """``leaf`` indexed by plain axes, the offsets it adds to them recorded, or ``None`` for another index."""
+    parts = [split_axis_offset(i, axes) for i in leaf.idx]
+    if any(part is None for part in parts):
+        return None
+    return leaf._replace(idx=[part[0] for part in parts], offsets=tuple(part[1] for part in parts))
+
+
+def contraction_operands(
+    nest: Nest, value: BodyValue, axes: dict[str, ScalarAxis], allow_outer: bool = False
+) -> tuple[list[Leaf], list[Leaf]] | None:
+    """The tensor operands and the at most one scalar coefficient of a contraction over every axis, or ``None``."""
+    # Rectangular iteration space: a parameter-dependent bound (a triangular syrk-style
+    # nest) contracts over less than the full product the einsum expansion assumes.
+    for axis in nest.axes:
+        bounds = pystr_to_symbolic(axis.end).free_symbols | pystr_to_symbolic(axis.begin).free_symbols
+        if any(str(s) in axes for s in bounds):
+            return None
+    tensors, coeffs = [], []
+    for leaf in value.leaves:
+        if any(i != "0" and i not in axes for i in leaf.idx):
+            return None  # an index that is not an axis parameter
+        (tensors if any(i != "0" for i in leaf.idx) else coeffs).append(leaf)
+    # >=2 tensor operands: a single one is a copy / transpose / reduction, not a matmul.
+    if len(tensors) < 2 or len(coeffs) > 1 or any(c.op() for c in coeffs):
+        return None
+    if any(i != "0" and i not in axes for i in value.idx):
+        return None
+    if any(t.array == value.array for t in [*tensors, *coeffs]):
+        return None  # the output feeds its own contraction -- a real loop-carried dependence
+    out_chars = dict.fromkeys(i for i in value.idx if i != "0")
+    in_chars = dict.fromkeys(i for t in tensors for i in t.idx if i != "0")
+    if not out_chars:
+        return None  # scalar output: a dot / full reduction, the reduction row's domain
+    if not all(c in in_chars for c in out_chars):
+        return None  # an output index no operand carries -- a broadcast, not a contraction
+    if all(c in out_chars for c in in_chars):
+        if not allow_outer or any(dict.fromkeys(i for i in t.idx if i != "0") == out_chars for t in tensors):
+            return None  # elementwise work, or an outer product outside its fused-map row
+    if in_chars != dict.fromkeys(axes):
+        return None  # an axis indexes nothing -- lifting would silently drop its repetition
+    return tensors, coeffs
+
+
+def einsum_subscripts(operands: list[list[str]], out_idx: list[str]) -> str:
+    """``"ab,bc->ac"`` for the operand and output index lists, letters in order of first use."""
+    mapping: dict[str, str] = {}
+
+    def term(idx: list[str]) -> str:
+        for i in idx:
+            if i != "0" and i not in mapping:
+                mapping[i] = EINSUM_CHARS[len(mapping)]
+        return "".join(mapping[i] for i in idx if i != "0")
+
+    terms = [term(idx) for idx in operands]
+    return f"{','.join(terms)}->{term(out_idx)}"
+
+
+def direct_einsum(
+    nest: Nest, sdfg: SDFG, value: BodyValue, repeats: bool, allow_outer: bool = False
+) -> list[EinsumSpec] | None:
+    """The ``Einsum`` specs for an accumulated contraction, one per summand in order, or ``None``."""
+    axes = {a.param: a for a in nest.axes}
+    if len(axes) != len(nest.axes):
+        return None  # a repeated parameter -- indices would be ambiguous
+    out = with_axis_offsets(Leaf(value.array, value.idx), axes)
+    leaves = [with_axis_offsets(leaf, axes) for leaf in value.leaves]
+    if out is None or any(leaf is None for leaf in leaves):
+        return None
+    out_chars = dict.fromkeys(i for i in out.idx if i != "0")
+    in_chars = dict.fromkeys(i for leaf in leaves for i in leaf.idx if i != "0")
+    contracted = any(i not in out_chars for i in in_chars)
+    if contracted:
+        if not value.accumulates or (repeats and value.write_node is not None and value.write_node.setzero):
+            return None
+        beta = fold_coefficient(sdfg, value.array, value.write_node, repeats)
+    else:
+        if (
+            not allow_outer
+            or value.accumulates
+            or value.more
+            or nest.entry is None
+            or nest.state.entry_node(nest.entry) is not None
+            or any(o != "0" for o in out.offsets)
+            or any(o != "0" for leaf in leaves for o in leaf.offsets)
+        ):
+            return None
+        beta = 0.0
+    output = ("_out", value.array, axis_subset(out.idx, axes, out.offsets), None)
+    specs = []
+    for coeff, summand in [(value.coeff, value.leaves), *value.more]:
+        spec = summand_einsum(
+            nest, value._replace(coeff=coeff, leaves=summand, idx=out.idx), axes, beta, output, allow_outer
+        )
+        if spec is None:
+            return None
+        specs.append(spec)
+        beta = 1.0  # every further summand adds onto the first
+    return specs
+
+
+def summand_einsum(
+    nest: Nest,
+    value: BodyValue,
+    axes: dict[str, ScalarAxis],
+    beta: object,
+    output: tuple[str, str, subsets.Subset, object],
+    allow_outer: bool = False,
+) -> EinsumSpec | None:
+    """The ``Einsum`` spec of one summand ``value.coeff * prod(value.leaves)``, or ``None``."""
+    leaves = [with_axis_offsets(leaf, axes) for leaf in value.leaves]
+    if any(leaf is None for leaf in leaves):
+        return None
+    operands = contraction_operands(nest, value._replace(leaves=leaves), axes, allow_outer)
+    if operands is None:
+        return None
+    tensors, coeffs = operands
+    tensors.sort(key=lambda t: (t.array, tuple(t.idx), t.offsets, t.op()))  # canonical operand order
+    indices = dict.fromkeys(i for t in tensors for i in t.idx if i != "0")
+    indices.update(dict.fromkeys(i for i in value.idx if i != "0"))
+    if len(indices) > len(EINSUM_CHARS):
+        return None
+    einsum_str = einsum_subscripts([t.idx for t in tensors], value.idx)
+    # Connector names are chosen so SORTED order is operand order: the ``Einsum``
+    # expansion feeds ``*sorted(inputs)`` to the contraction, so the two must agree.
+    inputs = [(f"_ein{i:02d}", t.array, axis_subset(t.idx, axes, t.offsets), None) for i, t in enumerate(tensors)]
+    prepared = tuple((f"_ein{i:02d}", t.op(), t.mask) for i, t in enumerate(tensors) if t.op())
+    if coeffs:
+        inputs.append(("_alpha", coeffs[0].array, axis_subset(coeffs[0].idx, axes, coeffs[0].offsets), None))
+    return EinsumSpec(einsum_str, value.coeff, beta, inputs, output, prepared)
+
+
+def fold_coefficient(sdfg: SDFG, array: str, write_node: nodes.AccessNode | None, repeats: bool) -> float:
+    """The ``Einsum``'s ``beta``: ``out = alpha*contraction + beta*out_prior``."""
+    if write_node is not None and write_node.setzero:
+        return 0.0
+    # Scoped to THIS sdfg so a same-named array in an unrelated nested SDFG cannot false-positive a prior writer.
+    has_prior_writer = any(
+        n.data == array and n is not write_node and value_edges(st.in_edges(n))
+        for st in sdfg.states()
+        for n in st.data_nodes()
+    )
+    return 1.0 if (has_prior_writer or repeats or not sdfg.arrays[array].transient) else 0.0
+
+
+def direct_transpose(nest: Nest, sdfg: SDFG, value: BodyValue) -> TransposeSpec | None:
+    """The ``Transpose`` spec for a pure 2-D cross-array transposed copy, or ``None``."""
+    if value.accumulates or len(nest.axes) != 2 or len(value.leaves) != 1 or value.coeff != 1 or value.more:
+        return None
+    if any(axis.begin != 0 for axis in nest.axes):
+        return None  # the whole-array check below assumes axes from 0
+    params = dict.fromkeys(a.param for a in nest.axes)
+    read = value.leaves[0]
+    if read.op():
+        return None  # a conjugate or real-part transpose is not a ``Transpose``
+    if dict.fromkeys(read.idx) != params or dict.fromkeys(value.idx) != params:
+        return None
+    if read.idx != list(reversed(value.idx)):
+        return None
+    src, dst = read.array, value.array
+    if src == dst:
+        return None  # in-place symmetrization is LiftSymmetrize's domain
+    sdesc, ddesc = sdfg.arrays.get(src), sdfg.arrays.get(dst)
+    if sdesc is None or ddesc is None or len(sdesc.shape) != 2 or len(ddesc.shape) != 2:
+        return None
+    if sdesc.dtype != ddesc.dtype:
+        return None
+    ends = {a.param: a.end for a in nest.axes}
+    if not sweeps_whole_array(read.idx, ends, sdesc) or not sweeps_whole_array(value.idx, ends, ddesc):
+        return None  # the node transposes whole arrays; a partial nest would overwrite the rest
+    return TransposeSpec(src, dst, sdesc.dtype, subsets.Range.from_array(sdesc), subsets.Range.from_array(ddesc))
+
+
+def may_hold_map_contraction(state: SDFGState) -> bool:
+    """Cheap NECESSARY condition for a map-form contraction, in ONE node walk: the state must hold a map AND a
+    multiplication."""
+    has_map, has_mul = False, False
+    for node in state.nodes():
+        if isinstance(node, nodes.MapEntry):
+            has_map = True
+        elif isinstance(node, nodes.Tasklet) and "*" in node.code.as_string:
+            has_mul = True
+        if has_map and has_mul:
+            return True
+    return False
+
+
+def match_loop_nest(
+    nest: Nest | None, sdfg: SDFG, repeats: bool, allow_outer: bool = False
+) -> list[EinsumSpec] | TransposeSpec | None:
+    """The ``EinsumSpec`` list / ``TransposeSpec`` read directly off ``nest``, or ``None``."""
+    if nest is None or len(nest.axes) < 2:
+        return None
+    value = body_value(nest, sdfg)
+    if value is None:
+        return None
+    return direct_einsum(nest, sdfg, value, repeats, allow_outer) or direct_transpose(nest, sdfg, value)
 
 
 def nest_repeats(sdfg: SDFG, nest: LoopRegion | nodes.MapEntry, state: SDFGState | None) -> bool:
@@ -460,10 +1137,7 @@ def nest_repeats(sdfg: SDFG, nest: LoopRegion | nodes.MapEntry, state: SDFGState
 
 
 def access_of(sdfg: SDFG, array: str) -> nodes.AccessNode | None:
-    """The first access on ``array`` in ``sdfg``: the operand root the analysis reports.
-
-    Rewrites resolve the exact in-nest root; the analysis only needs one access per array.
-    """
+    """The first access on ``array`` in ``sdfg``: the operand root the analysis reports."""
     for nest_state in sdfg.states():
         for node in nest_state.data_nodes():
             if node.data == array:
@@ -475,7 +1149,7 @@ def spec_operand_dims(
     sdfg: SDFG, array: str, subset: subsets.Subset | None, axes: dict[str, Axis]
 ) -> list[str | Point | None] | None:
     """Operand dims for a whole-operand range: the axis param for a swept point, a ``Point`` for a fixed index,
-    ``None`` for a full range (the ``BodyMatcher.classify`` cases)."""
+    ``None`` for a full range."""
     desc = sdfg.arrays[array]
     if not isinstance(subset, subsets.Range) or len(subset) != len(desc.shape):
         return None
@@ -503,67 +1177,22 @@ def spec_operand_dims(
     return dims
 
 
-def contraction_from_spec(
-    sdfg: SDFG,
-    record: loop_to_einsum._Nest,
-    spec: loop_to_einsum.EinsumSpec,
-    loop_count: int,
-    output_root: nodes.AccessNode | None,
-) -> Contraction | None:
-    """The shared ``Contraction`` for one plain scalar spec: axes from the nest, dims from the spec subsets."""
-    axes = {
-        axis.param: Axis(axis.param, axis.begin, axis.end, index >= loop_count)
-        for index, axis in enumerate(record.axes)
-    }
-    operands: list[Operand] = []
-    for conn, array, subset, dtype in spec.inputs:
-        dims = spec_operand_dims(sdfg, array, subset, axes)
-        root = access_of(sdfg, array)
-        if dims is None or root is None:
-            return None
-        operands.append(Operand(array, dims, root))
-    out_conn, out_array, out_subset, out_dtype = spec.output
-    out_dims = spec_operand_dims(sdfg, out_array, out_subset, axes)
-    if out_dims is None or output_root is None or output_root.data != out_array:
-        return None
-    return Contraction(
-        spec.einsum_str, spec.alpha, spec.beta, operands, Operand(out_array, out_dims, output_root), axes
-    )
-
-
-def scalar_contraction(
-    sdfg: SDFG, nest: LoopRegion | nodes.MapEntry, state: SDFGState | None = None
-) -> Contraction | None:
-    """The contraction for a scalar (tasklet) nest body, or ``None`` when the nest has none.
-
-    Only one plain einsum becomes a ``Contraction`` here: a transpose is the pure-permutation row, several specs the
-    multi-sum row, and a prepared operand the conjugated/real-part/masked row (later family tickets).
-    """
+def scalar_record(nest: LoopRegion | nodes.MapEntry, state: SDFGState | None = None) -> Nest | None:
+    """The scalar-matcher iteration nest of ``nest``, or ``None`` when it is not one."""
     if isinstance(nest, LoopRegion):
-        record = scalar_nest_of_loop(nest)
-        if record is None:
-            return None
-        found = perfect_nest(nest)
-        loop_count = len(found[0]) if found is not None else 0
-    elif isinstance(nest, nodes.MapEntry):
-        if state is None:
-            return None
-        record = scalar_nest_of_map(state, nest)
-        if record is None:
-            return None
-        loop_count = 0
-    else:
-        return None
-    matched = loop_to_einsum.match_loop_nest(record, sdfg, nest_repeats(sdfg, nest, state))
-    if not isinstance(matched, list) or len(matched) != 1 or matched[0].prepared:
-        return None
-    value = loop_to_einsum.body_value(record, sdfg)
-    output_root = (
-        value.write_node
-        if value is not None and value.write_node is not None
-        else access_of(sdfg, matched[0].output[1])
-    )
-    return contraction_from_spec(sdfg, record, matched[0], loop_count, output_root)
+        return nest_of(nest)
+    if isinstance(nest, nodes.MapEntry):
+        return None if state is None else nest_of_map(state, nest)
+    return None
+
+
+def scalar_specs(
+    sdfg: SDFG, nest: LoopRegion | nodes.MapEntry, state: SDFGState | None = None
+) -> list[EinsumSpec] | TransposeSpec | None:
+    """The scalar matcher's specs for ``nest``: one per summand of a contraction (prepared operands included),
+    a transpose spec, or ``None``. The rewrite side is ``LiftContractions``' scalar row."""
+    record = scalar_record(nest, state)
+    return None if record is None else match_loop_nest(record, sdfg, nest_repeats(sdfg, nest, state))
 
 
 def loop_axis(loop: LoopRegion) -> Axis | None:
@@ -823,12 +1452,10 @@ def match_nest(
     if contracted and not symbolic.equal_valued(1, beta):
         return None
     # Summing onto zeros stored just before the nest (``C[:] = 0``) is overwriting; covered, they are dead.
-    zeros = zero_before_block(loops[0], output.array) if loops and symbolic.equal_valued(1, beta) else None
-    region = None if zeros is None else widened(sdfg, output, axes)
-    if zeros is None or not zeros.subset.covers_precise(region, sdfg.facts()):
-        return Contraction(einsum, alpha, beta, operands, output, axes)
-    dead = None if zeros.observed or not region.covers_precise(zeros.subset, sdfg.facts()) else zeros
-    return Contraction(einsum, alpha, 0, operands, output, axes, dead)
+    if loops:
+        beta, dead = fold_zero_beta(loops[0], output.array, widened(sdfg, output, axes), beta)
+        return Contraction(einsum, alpha, beta, operands, output, axes, dead)
+    return Contraction(einsum, alpha, beta, operands, output, axes)
 
 
 def nest_einsum(
@@ -897,19 +1524,6 @@ def library_contraction(
             return None
         return match_nest(sdfg, state, [], chain, state_counts_of(sdfg))
     return None
-
-
-def contraction_of(sdfg: SDFG, nest: LoopRegion | nodes.MapEntry, state: SDFGState | None = None) -> Contraction | None:
-    """The contraction ``nest`` computes, or ``None`` when it computes none.
-
-    Scalar (tasklet) bodies use LoopToEinsum's matcher first, nests around a contraction library node second.
-    ``sdfg`` owns the nest's arrays; ``state`` holds ``nest`` when it is a ``MapEntry`` (a map entry names no state
-    or SDFG on its own).
-    """
-    found = scalar_contraction(sdfg, nest, state)
-    if found is not None:
-        return found
-    return library_contraction(sdfg, nest, state)
 
 
 def split_terms(einsum_str: str) -> tuple[list[str], str] | None:
@@ -1008,7 +1622,7 @@ def symmetric_operand(contraction: Contraction, sdfg: SDFG) -> Operand | None:
     """The symmetric operand of a matrix product with one square operand, else ``None``.
 
     Side L when the first operand is the square one, side R when the second is. Squareness is shape only;
-    the values' symmetry is a premise a later ticket adds (the caller must ensure it). Both square stays a
+    the values' symmetry is a premise (the caller must ensure it). Both square stays a
     plain product: nothing distinguishes which side the symmetric one is on.
     """
     parts = gemm_parts(contraction, sdfg)
@@ -1027,43 +1641,25 @@ def rank_k_update(contraction: Contraction, sdfg: SDFG) -> str | None:
 
     Both operands share one summed index with the free indices in the square 2-D output, and both read it in
     the same orientation (``ik,jk`` or ``ki,kj``): a plain ``ik,kj`` product is a gemm, not a rank-k update.
-    Only the stored triangle is updated; the other triangle keeps the prior output (a premise a later ticket adds).
+    Only the stored triangle is updated; the other triangle keeps the prior output (a premise the caller ensures).
     """
+    parts = gemm_parts(contraction, sdfg)
+    if parts is None:
+        return None
+    left, right, left_free, right_free, summed, operand_extents = parts
+    if left_free == right_free:
+        return None
     split = split_terms(contraction.einsum_str)
-    if split is None or len(contraction.operands) != 2:
+    if split is None:
         return None
-    terms, output = split
-    if len(terms) != 2:
-        return None
-    left_term, right_term = terms
-    if len(left_term) != 2 or len(right_term) != 2 or len(output) != 2:
-        return None
-    if len(set(left_term)) != 2 or len(set(right_term)) != 2 or len(set(output)) != 2:
-        return None
-    shared = set(left_term) & set(right_term) - set(output)
-    if len(shared) != 1:
-        return None
-    (summed,) = shared
-    left_free = [c for c in left_term if c != summed]
-    right_free = [c for c in right_term if c != summed]
-    if len(left_free) != 1 or len(right_free) != 1 or set(left_free + right_free) != set(output):
-        return None
-    if left_free[0] == right_free[0]:
-        return None
+    left_term, right_term = split[0]
     # Same orientation: the summed index sits on the same side of the free one in both operands.
-    if (left_term.index(summed) > left_term.index(left_free[0])) != (
-        right_term.index(summed) > right_term.index(right_free[0])
+    # A plain gemm reads the second operand untransposed (``kj``); rank-k reads it transposed (``jk``).
+    if (left_term.index(summed) > left_term.index(left_free)) != (
+        right_term.index(summed) > right_term.index(right_free)
     ):
         return None
-    # A plain gemm reads the second operand untransposed (``kj``); rank-k reads it transposed (``jk``).
-    left, right = contraction.operands
-    if len(sdfg.arrays[left.array].shape) != 2 or len(sdfg.arrays[right.array].shape) != 2:
-        return None
-    if len(sdfg.arrays[contraction.output.array].shape) != 2:
-        return None
     if not same(sdfg.arrays[contraction.output.array].shape[0], sdfg.arrays[contraction.output.array].shape[1]):
-        return None
-    if letter_extents(contraction, sdfg) is None:
         return None
     return "syrk" if left.array == right.array else "syr2k"
 
@@ -1090,15 +1686,26 @@ def shared_batch_axis(contraction: Contraction) -> str | None:
 
 
 def covers_whole_array(subset: subsets.Subset | None, shape: list[Any]) -> bool:
-    """Whether ``subset`` spans all of ``shape``: the specializations below write whole arrays, while the generic
-    contraction path handles strided windows (a sub-rectangle keeps its row pitch) through subset-derived strides."""
+    """Whether ``subset`` is the canonical forward whole-array range of ``shape``.
+
+    Each dimension must run ``0 .. extent-1`` step 1 (no reversed, shifted, or strided full-cardinality ranges):
+    the specializations below wire ``Memlet.from_array`` (canonical order) and build axes ``0..extent-1``, so a
+    noncanonical range would be silently reordered. The generic contraction path handles those subsets through
+    subset-derived strides."""
     if subset is None or not isinstance(subset, subsets.Range):
         return False
-    try:
-        size = subset.size()
-    except Exception:
+    if len(subset.ranges) != len(shape):
         return False
-    return len(size) == len(shape) and all(same(extent, dim) for extent, dim in zip(size, shape))
+    for (begin, end, step), extent in zip(subset.ranges, shape):
+        if not symbolic.equal_valued(0, begin):
+            return False
+        if not symbolic.equal_valued(1, step):
+            return False
+        if not same(end, symbolic.pystr_to_symbolic(extent) - 1):
+            return False
+    if any(not symbolic.equal_valued(1, tile) for tile in subset.tile_sizes):
+        return False
+    return True
 
 
 def contraction_from_einsum(node: "Einsum", state: SDFGState, sdfg: SDFG) -> Contraction | None:
@@ -1107,7 +1714,7 @@ def contraction_from_einsum(node: "Einsum", state: SDFGState, sdfg: SDFG) -> Con
     Terms pair with the sorted input connectors (the order the expansion feeds the contraction); axes run
     ``0 .. extent - 1`` from the parent shapes, all dims are index letters (no ``Point``/``None``: the node
     carries no triangular or partial-range information). Roots are the in-nest accesses where found, else the
-    first access on the array (the ``access_of`` limitation task 14-A notes for rewrites). Only whole-array,
+    first access on the array. Only whole-array,
     externally produced operands qualify: partial windows and prepared (conjugated, masked) copies stay on the
     generic path, which handles their subsets and staging.
     """

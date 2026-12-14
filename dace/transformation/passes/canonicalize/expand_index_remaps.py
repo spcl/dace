@@ -27,8 +27,7 @@ def _is_reshape(state, node: Transpose) -> bool:
 @properties.make_properties
 @transformation.explicit_cf_compatible
 class ExpandIndexRemaps(ppl.Pass):
-    """Expand every :data:`INDEX_REMAPS` and :data:`ELEMENTWISE_SELECTS` node to its pure map (a nested SDFG the next
-    inlining step dissolves)."""
+    """Expand every :data:`INDEX_REMAPS` and :data:`ELEMENTWISE_SELECTS` node to its pure map (a nested SDFG the next inlining step dissolves)."""
 
     CATEGORY: str = "Canonicalization"
 

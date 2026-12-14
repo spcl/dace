@@ -51,7 +51,7 @@ SPELLINGS = {
         "tilelang": ["bx * 512", "_tile_iter_mask[lane0]", "T.Kernel(T.ceildiv(N, 512)"],
     },
     "gemm": {
-        "triton": ["tl.full([16, 16], (0.0), tl.float32)", "tl.dot(A_tile, B_tile)"],
+        "triton": ["tl.full([16, 16], (0.0), tl.float32)", 'tl.dot(A_tile, B_tile, input_precision="ieee")'],
         "cutile": ["ct.full((16, 16), (0.0), ct.float32)", "ct.matmul(A_tile, B_tile)"],
         "tilelang": ["A_tile = T.alloc_shared((16, 16,)", "T.gemm(A_tile, B_tile, acc)"],
     },
@@ -1222,7 +1222,12 @@ def test_a_scatter_combined_by_a_max_leaves_the_map_untiled():
         if isinstance(edge.data, dace.Memlet) and edge.data.wcr is not None:
             edge.data.wcr = "lambda x, y: max(x, y)"
     offload_to_gpu(sdfg)
-    VectorizeGPUMultiDim(VectorizeConfig(widths=(4,), tile_programs=True)).apply_pass(sdfg, {})
+    with pytest.warns(UserWarning, match=r"leaving map.*loose WCR.*max|tiled nothing") as record:
+        VectorizeGPUMultiDim(VectorizeConfig(widths=(4,), tile_programs=True)).apply_pass(sdfg, {})
+
+    assert any("leaving map" in str(w.message) and "loose WCR" in str(w.message) for w in record)
+    assert any("tiled nothing" in str(w.message) for w in record)
+    assert len(record) == 2
 
     assert not any(isinstance(node, TileOp) for node, parent in sdfg.all_nodes_recursive())
 
@@ -1268,7 +1273,12 @@ def test_a_compaction_stores_only_the_lanes_its_guard_keeps(dialect: str):
 
 def test_a_guard_a_read_needs_leaves_the_map_untiled():
     """``a[idx[i]]`` is in range only where ``idx[i] >= 0``: a mask on the store would not keep the read in range."""
-    sdfg = vectorized_gpu_sdfg(guarded_gather, tile_programs=True)
+    with pytest.warns(UserWarning, match=r"leaving map.*lane-varying guard|tiled nothing") as record:
+        sdfg = vectorized_gpu_sdfg(guarded_gather, tile_programs=True)
+
+    assert any("leaving map" in str(w.message) and "lane-varying guard" in str(w.message) for w in record)
+    assert any("tiled nothing" in str(w.message) for w in record)
+    assert len(record) == 2
 
     assert not any(isinstance(node, TileOp) for node, parent in sdfg.all_nodes_recursive())
 
@@ -1612,6 +1622,86 @@ def test_a_thread_lowered_kernel_keeps_the_nested_reduction_a_reduce_node():
     assert any(isinstance(n, Reduce) for n, _ in sdfg.all_nodes_recursive())
 
 
+def mixed_serial_sdfg() -> dace.SDFG:
+    sdfg = dace.SDFG("mixed_serial")
+    for name, shape in (("A", [16]), ("B", [16]), ("x", [16]), ("S", [1])):
+        sdfg.add_array(name, shape, dace.float64, storage=dace.StorageType.GPU_Global)
+    state = sdfg.add_state(is_start_block=True)
+    tasklet = state.add_tasklet(
+        "body",
+        {"a": None, "v": None},
+        {"o1": None, "o2": None, "o3": None},
+        "o1 = a + 1.0\no2 = a * 2.0\no3 = v",
+    )
+    entry, exit_node = state.add_map("body_map", {"i": "0:16"}, schedule=dace.ScheduleType.GPU_Device)
+    a_read, x_read = state.add_read("A"), state.add_read("x")
+    a_write, b_write, s_write = state.add_write("A"), state.add_write("B"), state.add_write("S")
+    state.add_memlet_path(a_read, entry, tasklet, dst_conn="a", memlet=dace.Memlet("A[i]"))
+    state.add_memlet_path(x_read, entry, tasklet, dst_conn="v", memlet=dace.Memlet("x[i]"))
+    state.add_memlet_path(tasklet, exit_node, a_write, src_conn="o1", memlet=dace.Memlet("A[i]"))
+    state.add_memlet_path(tasklet, exit_node, b_write, src_conn="o2", memlet=dace.Memlet("B[i]"))
+    state.add_memlet_path(
+        tasklet, exit_node, s_write, src_conn="o3", memlet=dace.Memlet("S[0]", wcr="lambda a, b: a + b")
+    )
+    return sdfg
+
+
+def register_broadcast_check_sdfg() -> dace.SDFG:
+    from dace.libraries.tileops import TileGather, TileScatter  # Avoid import loop
+
+    sdfg = dace.SDFG("register_tile_broadcast_check")
+    sdfg.add_array("y", [16], dace.float32, storage=dace.StorageType.GPU_Global)
+    sdfg.add_transient("src", [4], dace.float32, storage=dace.StorageType.Register)
+    sdfg.add_transient("dst", [4], dace.float32, storage=dace.StorageType.Register)
+    state = sdfg.add_state(is_start_block=True)
+    entry, exit_node = state.add_map("blocks", {"i": "0:16:4"}, schedule=dace.ScheduleType.GPU_Device)
+    src, dst = state.add_access("src"), state.add_access("dst")
+    fill = TileGather("fill", widths=(4,), src_kind="Symbol", src_expr="3.0")
+    reuse = TileGather("reuse", widths=(4,), src_kind="Scalar")
+    store = TileScatter("store", widths=(4,))
+    for node in (fill, reuse, store):
+        node.group = TileGroup.BLOCK
+        state.add_node(node)
+    state.add_edge(fill, "_dst", src, None, dace.Memlet("src[0:4]"))
+    state.add_edge(src, None, reuse, "_src", dace.Memlet("src[0:4]"))
+    state.add_edge(reuse, "_dst", dst, None, dace.Memlet("dst[0:4]"))
+    state.add_edge(dst, None, store, "_src", dace.Memlet("dst[0:4]"))
+    state.add_edge(entry, None, fill, None, dace.Memlet())
+    state.add_memlet_path(store, exit_node, state.add_access("y"), src_conn="_dst", memlet=dace.Memlet("y[i:i+4]"))
+    return sdfg
+
+
+def test_a_rewritten_kernel_in_other_dialects_ignores_serial_without_a_barrier():
+    from dace.codegen.python.dialects import cutile, tilelang  # Avoid import loop
+
+    plain = cutile.CuTile().launch("k", ["g"], ["a"], ["s"], serial=False)
+    assert cutile.CuTile().launch("k", ["g"], ["a"], ["s"], serial=True) == plain
+    assert tilelang.TileLang().launch("k", ["g"], ["a"], ["s"], serial=True) == tilelang.TileLang().launch(
+        "k", ["g"], ["a"], ["s"], serial=False
+    )
+    assert cutile.CuTile().stored_array("    tl.store(A + x)") is None
+    assert tilelang.TileLang().stored_array("    tl.store(A + x)") is None
+    assert cutile.CuTile().barrier == "" and tilelang.TileLang().barrier == ""
+    for dialect in ("cutile", "tilelang"):
+        with tile_backend(dialect):
+            source = mixed_serial_sdfg().generate_code()[0].clean_code
+        assert "num_warps" not in source and "debug_barrier" not in source
+
+
+def test_scalar_stores_use_one_lane_while_tile_stores_keep_wider_lanes():
+    with tile_backend("tilelang"):
+        scalar_source = mixed_serial_sdfg().generate_code()[0].clean_code
+        tile_source = register_broadcast_check_sdfg().generate_code()[0].clean_code
+    assert scalar_source.count("for lane in T.Parallel(1):") == 3
+    scalar_lines = [line.strip() for line in scalar_source.splitlines()]
+    for store in ("B[i * 1] =", "A[(i) * 1] =", "T.atomic_add(S["):
+        index = next(i for i, line in enumerate(scalar_lines) if store in line)
+        assert scalar_lines[index - 1] == "for lane in T.Parallel(1):"
+    assert "for lane0 in T.Parallel(4):" in tile_source
+    assert "for lane in T.Parallel(1):" not in tile_source
+    assert "y[(i + 1 * lane0) * 1] = dst[lane0]" in tile_source
+
+
 if __name__ == "__main__":
     for tile_dialect in ("triton", "cutile", "tilelang"):
         test_floored_index_helpers_round_negative_operands_down(tile_dialect)
@@ -1622,12 +1712,57 @@ if __name__ == "__main__":
     test_a_register_a_sequential_map_indexes_in_a_kernel_is_one_scalar_per_element()
     test_tasklets_of_a_kernel_bind_connector_names_of_their_own()
     test_a_kernel_takes_no_array_only_an_unread_nested_connector_binds()
-    # TileLang, which has no product reduction, runs under pytest
+    # TileLang product reduction stays pytest-only (strict xfail: no product reduction)
     for dialect in ("triton", "cutile"):
         test_a_vectorized_map_with_a_ragged_tail_runs_as_one_masked_kernel(dialect)
         test_a_blocked_gemm_accumulates_a_tile_product_in_a_loop(dialect)
         test_elementwise_tiles_and_a_row_sum_store_one_element(dialect)
         test_reductions_and_scans_match_numpy(dialect)
+        test_a_sum_accumulated_by_every_program_adds_atomically(dialect)
+        test_two_kernels_of_one_label_stay_two_kernels(dialect)
+        test_a_row_gather_over_a_two_dim_tile_reads_every_indexed_row(dialect)
+        test_a_load_through_an_index_tile_reads_every_indexed_element(dialect)
+        test_a_store_through_an_index_tile_writes_every_indexed_element(dialect)
+        test_a_kernel_inside_a_host_loop_reads_the_loop_iterator(dialect)
+        test_a_kernel_over_an_empty_map_launches_nothing(dialect)
+        test_a_map_inside_a_kernel_keeps_block_tiles_when_a_program_runs_each_tile(dialect)
+        test_a_kernel_reduction_keeps_block_tiles_when_a_program_runs_each_tile(dialect)
+        test_an_index_a_kernel_assigns_between_states_is_read_from_its_global_array(dialect)
+        test_a_scalar_index_argument_reaches_a_tile_kernel_as_a_symbol(dialect)
+        test_a_lane_invariant_tile_node_stores_the_one_global_element_it_writes(dialect)
+        test_a_lane_uniform_loop_runs_inside_the_tile_kernel(dialect)
+        test_a_scatter_add_adds_every_lane_atomically(dialect)
+        test_a_compaction_stores_only_the_lanes_its_guard_keeps(dialect)
+        test_a_scalar_condition_reaches_every_lane_through_a_tile_node(dialect)
+        test_a_row_value_reaches_every_column_of_a_two_dim_tile(dialect)
+        test_a_two_dim_expression_gather_reaches_every_dialect_as_tile_iotas(dialect)
+        test_a_two_dim_tile_kernel_masks_an_extent_its_tiles_do_not_divide(dialect)
+        test_a_gpu_map_without_tile_ops_runs_one_program_per_iteration(dialect)
+        test_a_kernel_takes_a_scalar_an_earlier_state_computed_by_value(dialect)
+        test_a_while_loop_in_a_kernel_is_a_while_with_its_test(dialect)
+        test_a_map_bounded_by_the_minimum_of_three_symbols_runs_every_iteration(dialect)
+        test_a_gather_through_a_narrow_unsigned_index_tile_reads_every_indexed_element(dialect)
+        test_a_literal_side_of_a_ternary_takes_the_element_type_of_the_other_side(dialect)
+        test_a_scalar_kernel_tasklet_spells_python_builtins_as_dialect_calls(dialect, "o = abs(v)", np.abs)
+        test_a_scalar_kernel_tasklet_spells_python_builtins_as_dialect_calls(dialect, "o = v ** 2", np.square)
+        test_a_scalar_kernel_tasklet_spells_python_builtins_as_dialect_calls(
+            dialect, "o = abs(v) ** 0.5", lambda v: np.abs(v) ** 0.5
+        )
+        test_a_scalar_kernel_tasklet_spells_python_builtins_as_dialect_calls(
+            dialect, "o = v + float64(1)", lambda v: v + 1
+        )
+        test_a_scalar_kernel_tasklet_spells_python_builtins_as_dialect_calls(
+            dialect, "o = max(v, 0.5, -0.5)", lambda v: np.maximum(v, 0.5)
+        )
+        test_a_scalar_kernel_tasklet_indexes_a_window_of_a_global_array(dialect)
+        test_a_scalar_kernel_spells_a_dace_dtype_call_as_the_dialect_cast(dialect)
+        test_a_masked_write_in_a_scalar_kernel_leaves_the_other_elements(dialect)
+        test_a_loop_bounded_by_the_tiled_param_runs_one_program_per_iteration(dialect)
+    # Ordinary TileLang direct cases: every shared-loop test except the product-reduction xfail above
+    for dialect in ("tilelang",):
+        test_a_vectorized_map_with_a_ragged_tail_runs_as_one_masked_kernel(dialect)
+        test_a_blocked_gemm_accumulates_a_tile_product_in_a_loop(dialect)
+        test_elementwise_tiles_and_a_row_sum_store_one_element(dialect)
         test_a_sum_accumulated_by_every_program_adds_atomically(dialect)
         test_two_kernels_of_one_label_stay_two_kernels(dialect)
         test_a_row_gather_over_a_two_dim_tile_reads_every_indexed_row(dialect)
@@ -1686,4 +1821,8 @@ if __name__ == "__main__":
         False, RemainderStrategy.SCALAR_POSTAMBLE
     )
     test_a_reduction_nested_in_a_kernel_folds_its_tiles_into_the_accumulator("triton")
+    test_a_reduction_nested_in_a_kernel_folds_its_tiles_into_the_accumulator("tilelang")
+    # cuTile loop bounds of two integer types stays pytest-only (strict xfail)
     test_a_thread_lowered_kernel_keeps_the_nested_reduction_a_reduce_node()
+    test_a_rewritten_kernel_in_other_dialects_ignores_serial_without_a_barrier()
+    test_scalar_stores_use_one_lane_while_tile_stores_keep_wider_lanes()

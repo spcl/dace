@@ -1,6 +1,6 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
-"""``MoveIfIntoMap``: ``map i: { guard; if c: map j }`` becomes ``map i: map j: { guard; if c }``, one test per shape
-of guard, plus the shapes it must refuse."""
+"""Row 3 of ``NormalizeGuards`` sinking a guard into its maps: ``map i: { guard; if c: map j }`` becomes
+``map i: map j: { guard; if c }``, one test per shape of guard, plus the shapes it must refuse."""
 
 import copy
 
@@ -13,8 +13,8 @@ from dace.sdfg.nodes import MapEntry, NestedSDFG
 from dace.sdfg.sdfg import InterstateEdge
 from dace.sdfg.state import ConditionalBlock, ControlFlowRegion
 from dace.transformation.dataflow import MapCollapse
-from dace.transformation.interstate import InlineSDFG, MoveIfIntoMap
-from dace.transformation.interstate.move_if_into_map import GuardMatch
+from dace.transformation.interstate import InlineSDFG
+from dace.transformation.passes.canonicalize.guards import GuardMatch, NormalizeGuards, guard_fits_map
 
 N, M = 6, 5
 
@@ -41,7 +41,7 @@ def move_if_flag_guard(A: dace.float64[N, M], B: dace.float64[N, M], flag: dace.
 def test_a_flag_guard_moves_into_the_inner_map():
     sdfg = move_if_flag_guard.to_sdfg(simplify=True)
     reference = copy.deepcopy(sdfg)
-    assert sdfg.apply_transformations_repeated(MoveIfIntoMap) == 1
+    assert NormalizeGuards().sink_guards_to_maps(sdfg) == 1
     sdfg.validate()
     assert guarding_maps(sdfg) == [["j"]]
 
@@ -64,7 +64,7 @@ def move_if_outer_parameter_guard(A: dace.float64[N, M], B: dace.float64[N, M], 
 
 def test_a_guard_on_the_outer_parameter_is_evaluated_per_inner_iteration():
     sdfg = move_if_outer_parameter_guard.to_sdfg(simplify=True)
-    assert sdfg.apply_transformations_repeated(MoveIfIntoMap) == 1
+    assert NormalizeGuards().sink_guards_to_maps(sdfg) == 1
     sdfg.validate()
     assert guarding_maps(sdfg) == [["j"]]
 
@@ -86,7 +86,7 @@ def move_if_sibling_maps(A: dace.float64[N, M], B: dace.float64[N, M], C: dace.f
 
 def test_every_sibling_map_under_the_guard_gets_its_own_copy():
     sdfg = move_if_sibling_maps.to_sdfg(simplify=True)
-    assert sdfg.apply_transformations_repeated(MoveIfIntoMap) == 1
+    assert NormalizeGuards().sink_guards_to_maps(sdfg) == 1
     sdfg.validate()
     assert guarding_maps(sdfg) == [["j"], ["k"]]
 
@@ -109,7 +109,7 @@ def move_if_data_guard(a: dace.float64[N], b: dace.float64[N, M], thr: dace.floa
 def test_a_guard_assigned_from_data_moves_in_with_that_data():
     """The frontend assigns ``a_index = a[i]`` on an interstate edge; ``a`` is piped into the inner map."""
     sdfg = move_if_data_guard.to_sdfg(simplify=True)
-    assert sdfg.apply_transformations_repeated(MoveIfIntoMap) == 1
+    assert NormalizeGuards().sink_guards_to_maps(sdfg) == 1
     sdfg.validate()
     assert guarding_maps(sdfg) == [["j"]]
 
@@ -169,7 +169,7 @@ def test_a_guard_computed_by_a_state_moves_in_and_the_levels_collapse_into_one_m
     sdfg = levmask_guarded_rows(implicit_entry)
     sdfg.validate()
     reference = copy.deepcopy(sdfg)
-    assert sdfg.apply_transformations_repeated(MoveIfIntoMap) == 1
+    assert NormalizeGuards().sink_guards_to_maps(sdfg) == 1
     sdfg.validate()
     body = next(n.sdfg for n, _ in sdfg.all_nodes_recursive() if isinstance(n, NestedSDFG))
     assert "if_cond" not in body.arrays, "the guard transient stays in the outer body"
@@ -200,7 +200,7 @@ def move_if_map_nest(b: dace.float64[N, M], flag: dace.int64):
 
 def test_a_guard_over_a_map_nest_moves_under_the_innermost_map():
     sdfg = move_if_map_nest.to_sdfg(simplify=True)
-    assert sdfg.apply_transformations_repeated(MoveIfIntoMap) == 2
+    assert NormalizeGuards().sink_guards_to_maps(sdfg) == 2
     sdfg.validate()
     assert guarding_maps(sdfg) == [["k"]]
 
@@ -223,7 +223,7 @@ def move_if_symbol_guard_and_range(b: dace.float64[N]):
 
 def test_a_guard_symbol_the_inner_range_uses_stays_declared():
     sdfg = move_if_symbol_guard_and_range.to_sdfg(simplify=True)
-    assert sdfg.apply_transformations_repeated(MoveIfIntoMap) == 1
+    assert NormalizeGuards().sink_guards_to_maps(sdfg) == 1
     sdfg.validate()
 
     out = np.zeros(N)
@@ -371,7 +371,7 @@ def copy_beside_the_inner_map() -> dace.SDFG:
 def test_a_refused_shape_leaves_the_graph_untouched(build):
     sdfg = build()
     before = sdfg.to_json()
-    assert sdfg.apply_transformations_repeated(MoveIfIntoMap) == 0
+    assert NormalizeGuards().sink_guards_to_maps(sdfg) == 0
     assert sdfg.to_json() == before
 
 
@@ -387,8 +387,8 @@ def test_a_body_reading_the_guards_data_from_the_entry_refuses_the_move():
     state.add_memlet_path(state.add_read("y"), entry, tasklet, dst_conn="v", memlet=dace.Memlet("y[i]"))
     state.add_memlet_path(tasklet, exit_, state.add_write("b"), src_conn="w", memlet=dace.Memlet("b[i]"))
     match = GuardMatch(sdfg, state, [], {"y"}, set(), set(), set())
-    assert not MoveIfIntoMap.fits(match, entry)
-    assert MoveIfIntoMap.fits(GuardMatch(sdfg, state, [], {"flag"}, set(), set(), set()), entry)
+    assert not guard_fits_map(match, entry)
+    assert guard_fits_map(GuardMatch(sdfg, state, [], {"flag"}, set(), set(), set()), entry)
 
 
 if __name__ == "__main__":

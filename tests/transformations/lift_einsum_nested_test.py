@@ -4,7 +4,7 @@ import numpy as np
 import dace
 from dace.libraries.blas import nodes as blas
 from dace.sdfg import propagation
-from dace.transformation.dataflow import LiftEinsum
+from dace.transformation.passes.canonicalize.idiom_recognition.lift_contractions import LiftContractions
 
 
 def batch_of_products(name: str, output: str) -> dace.SDFG:
@@ -35,7 +35,7 @@ def batch_of_products(name: str, output: str) -> dace.SDFG:
 
 def test_contraction_under_an_enclosing_map_lifts_per_slice():
     sdfg = batch_of_products("lift_einsum_nested_slice", "o")
-    assert sdfg.apply_transformations(LiftEinsum, options={"per_slice": True}) == 1
+    assert (LiftContractions(after_fusion="cpu").apply_pass(sdfg, {}) or 0) == 1
     state = sdfg.start_state
     einsum = next(n for n in state.nodes() if isinstance(n, blas.Einsum))
     assert isinstance(state.entry_node(einsum), dace.nodes.MapEntry)
@@ -49,7 +49,7 @@ def test_contraction_under_an_enclosing_map_lifts_per_slice():
 
 def test_enclosing_map_the_output_does_not_index_stays_a_reduction():
     sdfg = batch_of_products("lift_einsum_nested_shared", "0")
-    assert sdfg.apply_transformations(LiftEinsum, options={"per_slice": True}) == 0
+    assert (LiftContractions(after_fusion="cpu").apply_pass(sdfg, {}) or 0) == 0
 
 
 def test_outer_product_under_an_enclosing_map_stays_a_map():
@@ -68,7 +68,7 @@ def test_outer_product_under_an_enclosing_map_stays_a_map():
     state.add_memlet_path(tasklet, inner_exit, outer_exit, c, src_conn="z", memlet=dace.Memlet("C[p, i, j]"))
     sdfg.fill_scope_connectors()
     propagation.propagate_memlets_sdfg(sdfg)
-    assert sdfg.apply_transformations(LiftEinsum, options={"per_slice": True}) == 0
+    assert (LiftContractions(after_fusion="cpu").apply_pass(sdfg, {}) or 0) == 0
 
 
 def local_outer_product(name: str, enclosed: bool) -> dace.SDFG:
@@ -100,12 +100,43 @@ def local_outer_product(name: str, enclosed: bool) -> dace.SDFG:
 
 def test_outer_product_of_local_operands_under_an_enclosing_map_stays_a_map():
     sdfg = local_outer_product("lift_einsum_local_outer_enclosed", enclosed=True)
-    assert sdfg.apply_transformations(LiftEinsum, options={"per_slice": True}) == 0
+    assert (LiftContractions(after_fusion="cpu").apply_pass(sdfg, {}) or 0) == 0
 
 
 def test_outer_product_of_local_operands_at_top_level_lifts():
     sdfg = local_outer_product("lift_einsum_local_outer_top", enclosed=False)
-    assert sdfg.apply_transformations(LiftEinsum, options={"per_slice": True}) == 1
+    assert (LiftContractions(after_fusion="cpu").apply_pass(sdfg, {}) or 0) == 1
+
+
+def test_after_fusion_declines_a_27_axis_contraction_and_keeps_the_map():
+    names = [f"p{i:02d}" for i in range(27)]
+    a_idx, b_idx, out_idx = names[:13], names[12:], names[:12]
+    sdfg = dace.SDFG("lift_einsum_many_axes_27")
+    for name, idx in (("A", a_idx), ("B", b_idx), ("C", out_idx)):
+        sdfg.add_array(name, [1] * len(idx), dace.float64)
+    state = sdfg.add_state()
+    a, b, c = state.add_read("A"), state.add_read("B"), state.add_write("C")
+    entry, exit_ = state.add_map("many", dict.fromkeys(names, "0:1"))
+    tasklet = state.add_tasklet("product", {"x", "y"}, {"z"}, "z = x * y")
+    state.add_memlet_path(a, entry, tasklet, dst_conn="x", memlet=dace.Memlet(f"A[{','.join(a_idx)}]"))
+    state.add_memlet_path(b, entry, tasklet, dst_conn="y", memlet=dace.Memlet(f"B[{','.join(b_idx)}]"))
+    state.add_memlet_path(
+        tasklet,
+        exit_,
+        c,
+        src_conn="z",
+        memlet=dace.Memlet(f"C[{','.join(out_idx)}]", wcr="lambda a, b: a + b"),
+    )
+    sdfg.fill_scope_connectors()
+    propagation.propagate_memlets_sdfg(sdfg)
+    sdfg.validate()
+
+    assert (LiftContractions(after_fusion="cpu").apply_pass(sdfg, {}) or 0) == 0
+    sdfg.validate()
+    assert entry in state.nodes()
+    assert exit_ in state.nodes()
+    assert tasklet in state.nodes()
+    assert len(entry.map.params) == 27
 
 
 if __name__ == "__main__":
@@ -114,3 +145,4 @@ if __name__ == "__main__":
     test_outer_product_under_an_enclosing_map_stays_a_map()
     test_outer_product_of_local_operands_under_an_enclosing_map_stays_a_map()
     test_outer_product_of_local_operands_at_top_level_lifts()
+    test_after_fusion_declines_a_27_axis_contraction_and_keeps_the_map()

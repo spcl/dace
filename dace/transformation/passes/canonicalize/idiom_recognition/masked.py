@@ -1,4 +1,4 @@
-# Copyright 2026 ETH Zurich and the DaCe authors. All rights reserved.
+# Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
 """Turn a guard on an accumulation's coefficient into a masked coefficient.
 
 ``if P(c[k]): y[i] = y[i] - a * c[k] * X[i, k]`` becomes ``y[i] = y[i] - a * merge(c[k], 0, P(c[k])) * X[i, k]``:
@@ -6,7 +6,7 @@ the read of ``c[k]`` goes through ``__out = __in if P(__in) else 0`` and the gua
 lifts to a matrix-vector product (QE ``add_nlxx_pot``: ``IF (ABS(deexx(ikb)) < eps_occ) CYCLE``). A branch on a
 loop-invariant condition then left alone in the loop body is unswitched out of that one loop.
 
-The rewrite assumes a well-structured program, as CPF does: no signed zeros, NaNs or Infs. There, a term whose
+The rewrite assumes a well-structured program: no signed zeros, NaNs or Infs. There, a term whose
 coefficient is zero adds zero, so running the body with ``c[k] = 0`` is skipping it. The pass checks that the guard
 reads one element ``c[k]`` and nothing else, and that every store of the guarded body rewrites the element it reads
 (``y = y + t``, or a WCR sum) with a ``t`` that vanishes when ``c[k]`` is zero.
@@ -14,21 +14,18 @@ reads one element ``c[k]`` and nothing else, and that every store of the guarded
 
 import ast
 import copy
-from typing import Any
 
 import sympy
 from sympy.core.function import AppliedUndef
 
-from dace import SDFG, InterstateEdge, Memlet, dtypes, symbolic
+from dace import SDFG, InterstateEdge, Memlet, dtypes, subsets, symbolic
 from dace.frontend.operations import detect_reduction_type
 from dace.frontend.python import astutils
 from dace.sdfg import nodes
 from dace.sdfg import utils as sdutil
 from dace.sdfg.graph import MultiConnectorEdge
-from dace.sdfg.state import ConditionalBlock, ControlFlowRegion, LoopRegion, SDFGState
-from dace.transformation import pass_pipeline as ppl
+from dace.sdfg.state import ConditionalBlock, ControlFlowBlock, ControlFlowRegion, LoopRegion, SDFGState
 from dace.transformation.interstate.move_loop_invariant_if_up import MoveLoopInvariantIfUp
-from dace.transformation.transformation import explicit_cf_compatible
 
 #: The symbols standing for the coefficient element and for the element a store rewrites.
 COEFF, PRIOR = sympy.Symbol("__masked_coeff"), sympy.Symbol("__masked_prior")
@@ -69,7 +66,8 @@ def tasklet_value(tasklet: nodes.Tasklet) -> sympy.Basic | None:
         return None
 
 
-def same_element(memlet: Memlet, array: str, index: tuple) -> bool:
+def same_element(memlet: Memlet, array: str, index: tuple[sympy.Basic, ...]) -> bool:
+    """Whether ``memlet`` reads exactly the single element ``array[index]``."""
     if memlet.data != array or memlet.subset is None or memlet.subset.num_elements() != 1:
         return False
     points = [begin for begin, end, step in memlet.subset.ndrange()]
@@ -79,9 +77,9 @@ def same_element(memlet: Memlet, array: str, index: tuple) -> bool:
 def value_of(
     state: SDFGState,
     edge: MultiConnectorEdge[Memlet],
-    coeff: tuple,
+    coeff: tuple[str, tuple[sympy.Basic, ...]],
     prior: Memlet | None,
-    leaves: list,
+    leaves: list[sympy.Symbol],
     staged: dict[str, sympy.Basic],
 ) -> sympy.Basic | None:
     """What ``edge`` carries, in terms of ``COEFF`` (the coefficient element), ``PRIOR`` (the stored element), the
@@ -120,7 +118,12 @@ def value_of(
         return None  # sympy cannot compose them (a ``Max`` of a non-comparable value)
 
 
-def readers_follow_writer(states: list[SDFGState], name: str, write_state: SDFGState, dominators: dict) -> bool:
+def readers_follow_writer(
+    states: list[SDFGState],
+    name: str,
+    write_state: SDFGState,
+    dominators: dict[ControlFlowBlock, set[ControlFlowBlock]],
+) -> bool:
     """Whether one writer reaches every bare read of ``name`` on every control-flow path."""
     readers = [
         state
@@ -133,7 +136,7 @@ def readers_follow_writer(states: list[SDFGState], name: str, write_state: SDFGS
     return write_state not in readers and all(write_state in dominators.get(state, ()) for state in readers)
 
 
-def staged_values(states: list[SDFGState], coeff: tuple) -> dict[str, sympy.Basic]:
+def staged_values(states: list[SDFGState], coeff: tuple[str, tuple[sympy.Basic, ...]]) -> dict[str, sympy.Basic]:
     """The value of each transient scalar that exactly one access node of ``states`` writes, by one edge."""
     writers: dict[str, list] = {}
     for state in states:
@@ -209,17 +212,15 @@ def loaded_symbols(sdfg: SDFG) -> set[str]:
 
 def access_checked(
     state: SDFGState,
-    edge,
-    read_subset,
-    coeff: tuple,
+    edge: MultiConnectorEdge[Memlet],
+    read_subset: subsets.Subset,
+    coeff: tuple[str, tuple[sympy.Basic, ...]],
     assigned: dict[str, sympy.Basic],
     loaded: set[str],
     written: set[str],
 ) -> bool:
-    """Whether the read ``edge`` makes needs no guard although a loaded symbol indexes it: the branch never writes the
-    data, and each index naming a loaded symbol is an index of the guard's own element in a dimension of the same
-    extent. The guard reads that element on every path, so the index is in range there and here (an access-checked
-    read: QE ``vkb[ig, ikb]`` beside the guard's ``deexx[ikb]``)."""
+    """Whether read ``edge`` needs no guard at a loaded index: the branch never writes the data, and each such
+    index matches the guard's element in a same-extent dimension (QE ``vkb[ig, ikb]`` by ``deexx[ikb]``)."""
     arrays = state.sdfg.arrays
     if edge.data.data in written or coeff[0] not in arrays:
         return False
@@ -242,15 +243,14 @@ def access_checked(
 
 def vanishes(
     state: SDFGState,
-    coeff: tuple,
+    coeff: tuple[str, tuple[sympy.Basic, ...]],
     staged: dict[str, sympy.Basic],
     loaded: set[str],
     assigned: dict[str, sympy.Basic] | None = None,
     written: set[str] | None = None,
 ) -> bool:
-    """Whether every store in ``state`` leaves its element as it was when the coefficient element is zero, through
-    an index no array read gives: a masked scatter lifts to nothing and writes a zero where the guard skipped. A read
-    at a loaded index is speculated only when it is access-checked (:func:`access_checked`)."""
+    """Whether every store in ``state`` keeps its element when the coefficient is zero; a loaded index is read
+    only when access-checked (:func:`access_checked`)."""
     for edge in state.edges():
         if not isinstance(edge.src, nodes.AccessNode) or edge.data.is_empty():
             continue
@@ -290,7 +290,7 @@ def vanishes(
     return True
 
 
-def guard_element(predicate: sympy.Basic) -> tuple[tuple, sympy.Basic] | None:
+def guard_element(predicate: sympy.Basic) -> tuple[tuple[str, tuple[sympy.Basic, ...]], sympy.Basic] | None:
     """``((array, index), P(__in))`` when ``predicate`` reads exactly one array element, else ``None``."""
     found = None
     for read in predicate.atoms(symbolic.Subscript):
@@ -331,7 +331,7 @@ def python_spelling(predicate: sympy.Basic) -> str | None:
     return None if "math." in source or "numpy." in source else source
 
 
-def mask_reads(state: SDFGState, coeff: tuple, predicate: str) -> None:
+def mask_reads(state: SDFGState, coeff: tuple[str, tuple[sympy.Basic, ...]], predicate: str) -> None:
     """Route every read of the coefficient element in ``state`` through ``__out = __in if P else 0``."""
     sdfg = state.sdfg
     for edge in [e for e in state.edges() if isinstance(e.src, nodes.AccessNode) and same_element(e.data, *coeff)]:
@@ -363,83 +363,65 @@ def names_used(sdfg: SDFG, skip: ConditionalBlock) -> set[str]:
     return used
 
 
-@explicit_cf_compatible
-class MaskGuardedAccumulation(ppl.Pass):
-    """Replace a guard on an accumulation's coefficient by a masked read of the coefficient (module docstring)."""
-
-    CATEGORY: str = "Canonicalization"
-
-    def modifies(self) -> ppl.Modifies:
-        return ppl.Modifies.CFG | ppl.Modifies.Nodes | ppl.Modifies.Edges | ppl.Modifies.Descriptors
-
-    def should_reapply(self, modified: ppl.Modifies) -> bool:
-        return bool(modified & ppl.Modifies.CFG)
-
-    def apply_pass(self, sdfg: SDFG, pipeline_results: dict[str, Any]) -> int | None:
-        count = 0
-        # all_control_flow_blocks(recursive=True) also enters nested SDFGs: each block is unguarded in its own SDFG
-        for block in [b for b in sdfg.all_control_flow_blocks(recursive=True) if isinstance(b, ConditionalBlock)]:
-            count += self.unguard(block.sdfg, block)
-        return count or None
-
-    def unguard(self, sdfg: SDFG, cond: ConditionalBlock) -> int:
-        region = cond.parent_graph
-        if not isinstance(region, ControlFlowRegion) or len(cond.branches) != 1 or region.in_degree(cond) != 1:
-            return 0
-        condition, branch = cond.branches[0]
-        edge = region.in_edges(cond)[0]
-        prep = edge.src
-        if (
-            condition is None
-            or not isinstance(prep, SDFGState)
-            or prep.number_of_nodes()
-            or region.out_degree(prep) != 1
-        ):
-            return 0
-        if not edge.data.is_unconditional():
-            return 0
-        assigned = {name: symbolic.pystr_to_symbolic(value) for name, value in edge.data.assignments.items()}
-        predicate = symbolic.pystr_to_symbolic(condition.as_string)
-        predicate = predicate.xreplace({f: assigned[str(f)] for f in predicate.free_symbols if str(f) in assigned})
-        found = guard_element(predicate)
-        if found is None:
-            return 0
-        coeff, tested = found
-        if coeff[0] not in sdfg.arrays:
-            return 0
-        if any(e.data.assignments for r in branch.all_control_flow_regions() for e in r.edges()):
-            return 0  # the body sets a symbol (an argmax's ``maxv = a[i]``): a store the masked read cannot undo
-        states = [b for b in branch.all_control_flow_blocks(recursive=True) if isinstance(b, SDFGState)]
-        if not states or live_out_scalar_write(sdfg, states):
-            return 0
-        staged = staged_values(states, coeff)
-        loaded = loaded_symbols(sdfg)
-        written = {n.data for state in states for n in state.data_nodes() if state.in_degree(n)}
-        if not all(vanishes(state, coeff, staged, loaded, assigned, written) for state in states):
-            return 0
-        if any(node.data == coeff[0] and state.in_degree(node) for state in states for node in state.data_nodes()):
-            return 0  # the body writes the coefficient array
-        if set(assigned) & names_used(sdfg, cond):
-            return 0  # a guard symbol is read elsewhere: dropping its assignment would leave it undefined
-        source = python_spelling(tested)
-        if source is None:
-            return 0
-        for state in states:
-            mask_reads(state, coeff, source)
-        # prep -> branch body -> cond's successors
-        was_start = region.start_block is cond
-        out_edges = list(region.out_edges(cond))
-        region.remove_node(cond)
-        region.add_node(branch, is_start_block=was_start)
-        region.add_edge(prep, branch, type(edge.data)())
-        for out in out_edges:
-            region.add_edge(branch, out.dst, out.data)
-        branch.inline()
-        if isinstance(region, LoopRegion):
-            # A branch on a loop-invariant condition left alone in the body (QE's ``gamma_only``) goes above the loop,
-            # so the contraction under it is a perfect nest
-            MoveLoopInvariantIfUp.hoist(region)
-        return 1
+def mask_guards(sdfg: SDFG) -> int:
+    """Replace guards on accumulation coefficients by masked reads; return how many guards were removed."""
+    count = 0
+    # all_control_flow_blocks(recursive=True) also enters nested SDFGs: each block is unguarded in its own SDFG
+    for block in [b for b in sdfg.all_control_flow_blocks(recursive=True) if isinstance(b, ConditionalBlock)]:
+        count += unguard(block.sdfg, block)
+    return count
 
 
-__all__ = ["MaskGuardedAccumulation"]
+def unguard(sdfg: SDFG, cond: ConditionalBlock) -> int:
+    """Mask a guard on an accumulation coefficient and drop it; returns 1 when ``cond`` was rewritten, else 0."""
+    region = cond.parent_graph
+    if not isinstance(region, ControlFlowRegion) or len(cond.branches) != 1 or region.in_degree(cond) != 1:
+        return 0
+    condition, branch = cond.branches[0]
+    edge = region.in_edges(cond)[0]
+    prep = edge.src
+    if condition is None or not isinstance(prep, SDFGState) or prep.number_of_nodes() or region.out_degree(prep) != 1:
+        return 0
+    if not edge.data.is_unconditional():
+        return 0
+    assigned = {name: symbolic.pystr_to_symbolic(value) for name, value in edge.data.assignments.items()}
+    predicate = symbolic.pystr_to_symbolic(condition.as_string)
+    predicate = predicate.xreplace({f: assigned[str(f)] for f in predicate.free_symbols if str(f) in assigned})
+    found = guard_element(predicate)
+    if found is None:
+        return 0
+    coeff, tested = found
+    if coeff[0] not in sdfg.arrays:
+        return 0
+    if any(e.data.assignments for r in branch.all_control_flow_regions() for e in r.edges()):
+        return 0  # the body sets a symbol (an argmax's ``maxv = a[i]``): a store the masked read cannot undo
+    states = [b for b in branch.all_control_flow_blocks(recursive=True) if isinstance(b, SDFGState)]
+    if not states or live_out_scalar_write(sdfg, states):
+        return 0
+    staged = staged_values(states, coeff)
+    loaded = loaded_symbols(sdfg)
+    written = {n.data for state in states for n in state.data_nodes() if state.in_degree(n)}
+    if not all(vanishes(state, coeff, staged, loaded, assigned, written) for state in states):
+        return 0
+    if any(node.data == coeff[0] and state.in_degree(node) for state in states for node in state.data_nodes()):
+        return 0  # the body writes the coefficient array
+    if set(assigned) & names_used(sdfg, cond):
+        return 0  # a guard symbol is read elsewhere: dropping its assignment would leave it undefined
+    source = python_spelling(tested)
+    if source is None:
+        return 0
+    for state in states:
+        mask_reads(state, coeff, source)
+    was_start = region.start_block is cond
+    out_edges = list(region.out_edges(cond))
+    region.remove_node(cond)
+    region.add_node(branch, is_start_block=was_start)
+    region.add_edge(prep, branch, type(edge.data)())
+    for out in out_edges:
+        region.add_edge(branch, out.dst, out.data)
+    branch.inline()
+    if isinstance(region, LoopRegion):
+        # A branch on a loop-invariant condition left alone in the body (QE's ``gamma_only``) goes above the loop,
+        # so the contraction under it is a perfect nest
+        MoveLoopInvariantIfUp.hoist(region)
+    return 1

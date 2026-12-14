@@ -308,14 +308,13 @@ def test_require_full_hoist_takes_a_whole_chain_hoist():
 def test_does_not_ping_pong_with_move_if_into_map():
     """The two passes must not trade the same guard back and forth.
 
-    ``MoveIfIntoMap`` pushes a guard down into inner maps to co-locate them for
+    The row-3 guard sink pushes a guard down into inner maps to co-locate them for
     fusion, producing ``map i: { if c: { map j } }``. Hoisting that guard back
     one level would undo the push, and repeatedly applying both would never
     converge. Hoisting is therefore only taken when the guard clears the whole
-    chain -- a move ``MoveIfIntoMap`` does not reverse.
+    chain -- a move the sink does not reverse.
     """
-    from dace.transformation.interstate.move_if_into_map import MoveIfIntoMap
-    from dace.transformation.passes.pattern_matching import PatternMatchAndApplyRepeated
+    from dace.transformation.passes.canonicalize.guards import NormalizeGuards
 
     @dace.program
     def kern_does_not_ping_pong_with_move_if_into_map(a: dace.float64[N], b: dace.float64[N, N], thr: dace.float64):
@@ -329,12 +328,12 @@ def test_does_not_ping_pong_with_move_if_into_map():
     ref = np.where((a > 0.0)[:, None], 1.0, 0.0)
 
     for _round in range(4):
-        pushed = PatternMatchAndApplyRepeated([MoveIfIntoMap()]).apply_pass(sdfg, {})
+        pushed = NormalizeGuards().sink_guards_to_maps(sdfg)
         hoisted = hoist_map_invariant_guards(sdfg)
         if not pushed and not hoisted:
             break
     else:
-        pytest.fail("MoveIfIntoMap and hoist_map_invariant_guards did not converge")
+        pytest.fail("The row-3 sink and hoist_map_invariant_guards did not converge")
 
     sdfg.validate()
     out = np.zeros((N, N))
@@ -345,7 +344,7 @@ def test_does_not_ping_pong_with_move_if_into_map():
 # Reproducer: Fix adi/gemver/ludcmp miscompiles; canonicalization stage-order (a47792b2a1)
 def test_partial_hoist_over_a_branch_with_maps_is_refused():
     """A guard over a branch holding a map is only hoisted if it clears the
-    whole chain; a partial hoist would undo ``MoveIfIntoMap``'s co-location."""
+    whole chain; a partial hoist would undo the row-3 sink's co-location."""
 
     @dace.program
     def kern_partial_hoist_over_a_branch_with_maps_is_refused(a: dace.float64[N], b: dace.float64[N, N]):

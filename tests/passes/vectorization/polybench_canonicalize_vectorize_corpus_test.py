@@ -100,7 +100,7 @@ def test_polybench_corpus(name, phase):
         _multidim_pass(name).apply_pass(sdfg, {})
         assert_tiled_unless_pinned(sdfg, canon, name, UNTILED_KERNELS)
     # Per-(kernel, phase) name: concurrent xdist builds must not share .dacecache (race -> spurious
-    # CompilationError), matching the ``*_simplify_multidim`` sibling.
+    # CompilationError), matching :mod:`tests.passes.vectorization.polybench_normalize_wcr_corpus_test`.
     sdfg.name = f"{sdfg.name}_{phase}"
     sdfg.validate()
     got = polybench.run(sdfg, call_arrays, psize)

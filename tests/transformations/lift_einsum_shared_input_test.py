@@ -1,5 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
-"""``LiftEinsum`` on a map whose two operands read ONE map input: ``np.sum(c * c, axis=1)`` (kmeans).
+"""``LiftContractions`` on a map whose two operands read ONE map input: ``np.sum(c * c, axis=1)`` (kmeans).
 
 The operands were keyed by the map connector they enter through, so the second overwrote the first
 and the lifted einsum kept one of its two inputs wired: ``Dangling in-connector __in1``.
@@ -9,7 +9,7 @@ import numpy as np
 
 import dace
 from dace.libraries.blas import Einsum
-from dace.transformation.dataflow.lift_einsum import LiftEinsum
+from dace.transformation.passes.canonicalize.idiom_recognition.lift_contractions import LiftContractions
 
 M, N = (dace.symbol(s) for s in "MN")
 
@@ -46,7 +46,7 @@ def row_square_norms(zero_first: bool = False) -> dace.SDFG:
 
 def test_both_operands_of_one_map_input_are_wired():
     sdfg = row_square_norms()
-    assert sdfg.apply_transformations(LiftEinsum) == 1
+    assert (LiftContractions(after_fusion="cpu").apply_pass(sdfg, {}) or 0) == 1
     sdfg.validate()
     m, n = 5, 7
     c = np.random.default_rng(0).random((m, n))
@@ -60,7 +60,7 @@ def test_zeroing_ordered_before_the_map_becomes_an_overwrite():
     and the zeroing, which it covers, goes. ``out`` starts at 3.0, so a fold onto it would show."""
     sdfg = row_square_norms(zero_first=True)
     state = sdfg.start_state
-    assert sdfg.apply_transformations(LiftEinsum) == 1
+    assert (LiftContractions(after_fusion="cpu").apply_pass(sdfg, {}) or 0) == 1
     sdfg.validate()
     einsum = next(n for n in state.nodes() if isinstance(n, Einsum))
     assert dace.symbolic.equal_valued(0, einsum.beta)

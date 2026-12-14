@@ -20,11 +20,12 @@ from dace.sdfg.narrowing import as_basic, as_expr, as_state
 from dace.sdfg.sdfg import InterstateEdge
 from dace.sdfg.state import ConditionalBlock, ControlFlowBlock, ControlFlowRegion, LoopRegion
 from dace.sdfg.tasklet_utils import tasklet_assignment
+from dace.sdfg.utils import value_edges
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation import transformation as xf
 from dace.transformation.interstate.loop_peeling import LoopPeeling
 from dace.transformation.passes.analysis import loop_analysis
-from dace.transformation.passes.canonicalize.loop_distribution import value_edges
+from dace.transformation.passes.analysis.recurrence import split_linear_in_carry
 from dace.transformation.passes.loop_fission import linear_blocks
 from dace.transformation.passes.loop_to_reduce import (
     chase_forward_to_accum,
@@ -45,8 +46,7 @@ CLOSED_FORM: dict[type[ast.operator], Callable[[str, str, str], str]] = {
 
 
 class _UnwrapTypecasts(ast.NodeTransformer):
-    """Strip ``dace.<typeclass>(x)`` calls -- the frontend's defensive type casts around symbolic operands (e.g. ``__in1
-    + dace.float64(step)``) -- by replacing each such call with its single argument."""
+    """Strip frontend ``dace.<type>(x)`` casts to their argument."""
 
     TYPECAST_NAMES: dict[str, None] = dict.fromkeys(dtypes.TYPECLASS_STRINGS)
 
@@ -67,8 +67,8 @@ class _UnwrapTypecasts(ast.NodeTransformer):
 
 @properties.make_properties
 @xf.explicit_cf_compatible
-class InductionVariableSubstitution(ppl.Pass):
-    """Eliminate a single-tasklet ``acc = acc OP const`` loop via closed form."""
+class ClosedFormSubstitution(ppl.Pass):
+    """Replace data recurrences with closed forms; interstate symbols use sibling helpers, rotations stay in LoopCarriedRotationSubstitution."""
 
     def modifies(self) -> ppl.Modifies:
         return ppl.Modifies.CFG | ppl.Modifies.Nodes | ppl.Modifies.Memlets
@@ -89,8 +89,7 @@ class InductionVariableSubstitution(ppl.Pass):
                 # An early exit makes the trip count data-dependent.
                 if loop_analysis.loop_jumps(node):
                     continue
-                # The SDFG that declares the loop's symbols: a loop in a nested SDFG (QE ylmr2's ``lm``, qvan_init's
-                # ``ijh``) counts with symbols the root SDFG does not have.
+                # Nested loops count with their owner SDFG symbols.
                 owner = node.sdfg
                 if id(owner) not in free_symbols_of:
                     free_symbols_of[id(owner)] = owner.free_symbols
@@ -105,7 +104,7 @@ class InductionVariableSubstitution(ppl.Pass):
                     or _try_substitute_iedge_iv(region, node, owner, owner_free_symbols)
                     or _try_substitute_derived_symbol(region, node, owner, owner_free_symbols)
                     or _hoist_branch_uniform_iv(region, node, owner, owner_free_symbols)
-                    or sink_chained_rewrite(region, node, owner, owner_free_symbols)
+                    or sink_chained_iv_update(node, owner)
                 ):
                     count += 1
                     progressed = True
@@ -116,7 +115,7 @@ class InductionVariableSubstitution(ppl.Pass):
 
 
 def sink_chained_iv_update(loop: LoopRegion, sdfg: SDFG) -> bool:
-    """Move a counter update that reaches its step through SSA temporaries to the bottom of the body."""
+    """Move a chained counter update to the loop bottom."""
     order = linear_blocks(loop, allow_assignments=True) if loop.loop_variable else None
     if order is None:
         return False
@@ -136,7 +135,7 @@ def sink_chained_iv_update(loop: LoopRegion, sdfg: SDFG) -> bool:
 def straddled_counter_step(
     loop: LoopRegion, sdfg: SDFG, chain: list[Edge[InterstateEdge]], position: int, writers: dict[str, int]
 ) -> symbolic.SymbolicType | None:
-    """The constant step of the counter edge ``chain[position]`` updates, if its reads straddle that edge."""
+    """Constant step of a straddled counter edge, if reads straddle it."""
     edge = chain[position]
     if len(edge.data.assignments) != 1:
         return None
@@ -169,7 +168,7 @@ def move_update_to_bottom(
     position: int,
     step: symbolic.SymbolicType,
 ) -> None:
-    """Drop the counter update on ``chain[position]``: later blocks read ``k + step``, a new bottom edge bumps ``k``."""
+    """Drop a counter update mid-body; later blocks read k+step, bottom bumps k."""
     edge = chain[position]
     (name,) = edge.data.assignments
     bumped = f"({name} + {symbolic.symstr(step)})"
@@ -185,12 +184,7 @@ def move_update_to_bottom(
 def merge_split_increments(
     parent: ControlFlowRegion, loop: LoopRegion, sdfg: SDFG, sdfg_free_symbols: set[str]
 ) -> bool:
-    """Fold two bumps of one counter on the body's chain into the second: ``k += a; R; k += b`` -> ``R[k := k + a];
-    k += a + b``.
-
-    QE ylmr2's ``l`` loop bumps ``lm`` before its ``m`` loop and, once that loop is substituted, by ``2*l`` after it:
-    one writer per counter is what the edge induction-variable match needs.
-    """
+    """Fold two bumps of one counter into the second; one writer per counter for edge-IV matching."""
     if not loop.loop_variable:
         return False
     order = linear_blocks(loop, allow_assignments=True)
@@ -222,13 +216,8 @@ def merge_split_increments(
     return False
 
 
-def sink_chained_rewrite(parent: ControlFlowRegion, loop: LoopRegion, sdfg: SDFG, sdfg_free_symbols: set[str]) -> bool:
-    """:func:`sink_chained_iv_update` in the signature the other rewrites share."""
-    return sink_chained_iv_update(loop, sdfg)
-
-
 def _try_substitute(parent: ControlFlowRegion, loop: LoopRegion, sdfg: SDFG, sdfg_free_symbols: set[str]) -> bool:
-    """Return True if the loop matched and was replaced; False otherwise."""
+    """Replace a matching loop with its closed form."""
     info = _extract_iv(loop, sdfg, sdfg_free_symbols)
     if info is None:
         return False
@@ -243,8 +232,7 @@ def _try_substitute(parent: ControlFlowRegion, loop: LoopRegion, sdfg: SDFG, sdf
 
 
 def _is_loop_invariant_symbol(name: str, loop: LoopRegion, sdfg: SDFG, sdfg_free_symbols: set[str]) -> bool:
-    """Whether ``name`` refers to an SDFG symbol/constant that the loop does not redefine in its body (so its value is
-    stable across iterations)."""
+    """Whether a name is an SDFG symbol the loop never redefines."""
     if name == loop.loop_variable:
         return False
     if name not in sdfg.symbols and name not in sdfg.constants and name not in sdfg_free_symbols:
@@ -256,7 +244,7 @@ def _is_loop_invariant_symbol(name: str, loop: LoopRegion, sdfg: SDFG, sdfg_free
 def step_is_loop_invariant(
     step_names: Iterable[object], loop: LoopRegion, sdfg: SDFG, sdfg_free_symbols: set[str]
 ) -> bool:
-    """Whether a candidate IV STEP, built from ``step_names``, is loop-invariant."""
+    """Whether a candidate step is loop-invariant."""
     return all(_is_loop_invariant_symbol(str(s), loop, sdfg, sdfg_free_symbols) for s in step_names)
 
 
@@ -272,6 +260,54 @@ class TaskletIV(NamedTuple):
     ]  #: the carried read edge into the tasklet (``in_edge.dst`` is the tasklet itself)
     write_edge: MultiConnectorEdge[mm.Memlet]  #: the tasklet's update write edge
     reads_accum: bool  #: the carried read traces back to ``accum[subset]`` (a true recurrence)
+
+
+def has_bounded_trip_count(loop: LoopRegion, sdfg: SDFG) -> bool:
+    """Whether trip count is a provable nonnegative integer."""
+    start = loop_analysis.get_init_assignment(loop)
+    end = loop_analysis.get_loop_end(loop)
+    stride = loop_analysis.get_loop_stride(loop)
+    if start is None or end is None or stride is None or stride == 0:
+        return False
+    try:
+        trips = symbolic.evaluate(trip_count(loop, start, end, stride, sdfg), sdfg.constants)
+    except (TypeError, ValueError, sympy.SympifyError):
+        return False
+    if isinstance(trips, (int, np.integer)):
+        return trips >= 0
+    # ``is_nonnegative`` is a three-valued sympy fact: ``None`` when unknown, which refuses.
+    return isinstance(trips, sympy.Integer) and bool(trips.is_nonnegative)
+
+
+def geometric_form_is_safe(loop: LoopRegion, sdfg: SDFG, factor: Any) -> bool:
+    """Numeric factor in [-1, 1] cannot overflow; symbolic factors or trip counts refuse."""
+    return (
+        has_bounded_trip_count(loop, sdfg)
+        and isinstance(factor, (int, float))
+        and not isinstance(factor, bool)
+        and (isinstance(factor, int) or np.isfinite(factor))
+        and abs(factor) <= 1
+    )
+
+
+def carried_closed_form(loop: LoopRegion, iv: TaskletIV, sdfg: SDFG) -> type[ast.operator] | None:
+    """Classify an IV from the carried-value record; geometric needs safety proof."""
+    # Lazy: carried -> contraction -> loop_distribution imports this module's rewrite helpers.
+    from dace.transformation.passes.canonicalize.idiom_recognition.carried import ACC_PREV, carried_values
+
+    for carried in carried_values(loop):
+        if carried.container != iv.accum or str(carried.subset) != iv.subset or carried.guard is not None:
+            continue
+        split = split_linear_in_carry(carried.update, ACC_PREV)
+        if split is None:
+            return None
+        coefficient, offset = split
+        if symbolic.simplify(offset) == 0 and iv.op_type is ast.Mult:
+            return ast.Mult if geometric_form_is_safe(loop, sdfg, iv.const_val) else None
+        if symbolic.simplify(coefficient - 1) == 0:
+            return ast.Add if iv.op_type is ast.Add else None
+        return None
+    return None
 
 
 def _extract_iv(
@@ -305,7 +341,7 @@ def _extract_iv(
     if start is None or end is None or stride is None:
         return None
     iv = extract_tasklet_iv(tasklet, state, loop, sdfg, sdfg_free_symbols)
-    if iv is None or not iv.reads_accum:
+    if iv is None or not iv.reads_accum or carried_closed_form(loop, iv, sdfg) != iv.op_type:
         return None
     # The whole loop goes: a sink other than the accumulator is a copy of its running value that would go with it
     if any(n.data != iv.accum for n in state.sink_nodes()):
@@ -321,7 +357,7 @@ def trip_count(
     stride: symbolic.SymbolicType,
     sdfg: SDFG,
 ) -> symbolic.SymbolicType:
-    """How often ``loop`` over the inclusive ``[start, end]`` runs; an empty range runs it zero times."""
+    """Trip count over inclusive [start, end]; zero when provably empty."""
     trip = symbolic.simplify(symbolic.int_floor(end - start, stride) + 1)
     return trip if loop_analysis.provably_runs(loop, 0, sdfg.facts()) else sympy.Max(0, trip)
 
@@ -329,8 +365,7 @@ def trip_count(
 def tasklet_increment(
     tasklet: nodes.Tasklet, loop: LoopRegion, sdfg: SDFG, sdfg_free_symbols: set[str]
 ) -> tuple[type, str, Any] | None:
-    """The operator, the carrier connector and the loop-invariant increment (a number or source text) of a Python
-    tasklet ``__out = __in OP step``."""
+    """Operator, carrier and loop-invariant step of a Python tasklet."""
     if tasklet.code.language != dtypes.Language.Python:
         return None
 
@@ -379,7 +414,7 @@ def tasklet_increment(
 def extract_tasklet_iv(
     tasklet: nodes.Tasklet, state: SDFGState, loop: LoopRegion, sdfg: SDFG, sdfg_free_symbols: set[str]
 ) -> TaskletIV | None:
-    """Match ONE tasklet against the ``__out = __in OP const`` IV shape, ignoring its siblings."""
+    """Match one tasklet against the __out = __in OP const shape."""
     increment = tasklet_increment(tasklet, loop, sdfg, sdfg_free_symbols)
     if increment is None:
         return None
@@ -447,7 +482,7 @@ def closed_form_state(
     closed_form: str,
     is_start_block: bool = False,
 ) -> SDFGState:
-    """A fresh state whose single tasklet writes ``closed_form`` back to ``accum_name[accum_subset]``."""
+    """Fresh state writing a closed form back to the accumulator."""
 
     new_state = parent.add_state(label, is_start_block=is_start_block)
     accum_r = new_state.add_read(accum_name)
@@ -482,7 +517,7 @@ def _replace_loop_with_closed_form(
 
 
 def trip_index(loop: LoopRegion, start: symbolic.SymbolicType, stride: symbolic.SymbolicType) -> symbolic.SymbolicType:
-    """Trip index ``t`` of the iteration running with ``loop_variable``: ``loop_var == start + t*stride``."""
+    """Trip index of the iteration running with the loop variable."""
     return symbolic.simplify(symbolic.int_floor(symbolic.pystr_to_symbolic(loop.loop_variable) - start, stride))
 
 
@@ -500,7 +535,7 @@ class ReplaceConnectorWithClosedForm(ast.NodeTransformer):
 
 
 def splice_closed_form(tasklet: nodes.Tasklet, conn: str, closed_form: str) -> None:
-    """Rewrite ``tasklet`` so every read of ``conn`` evaluates the IV's closed form instead."""
+    """Rewrite a tasklet so connector reads evaluate the closed form."""
     tree = ReplaceConnectorWithClosedForm(conn, closed_form).visit(ast.parse((tasklet.code.as_string or "").strip()))
     ast.fix_missing_locations(tree)
     tasklet.code = properties.CodeBlock(astutils.unparse(tree), dtypes.Language.Python)
@@ -523,7 +558,7 @@ class UseSitePlan(NamedTuple):
 def landing_version(
     state: SDFGState, sdfg: SDFG, iv: TaskletIV, pre_node: nodes.AccessNode
 ) -> tuple[list[nodes.AccessNode], nodes.AccessNode] | None:
-    """The staging transients the update's write passes on its way to the accumulator, and the version it lands on."""
+    """Staging transients into the accumulator version an update lands on."""
     chain: list[nodes.AccessNode] = []
     cur = iv.write_edge.dst
     while isinstance(cur, nodes.AccessNode) and cur.data != iv.accum:
@@ -540,8 +575,7 @@ def landing_version(
 def slot_reads(
     state: SDFGState, iv: TaskletIV, entry_versions: list[nodes.AccessNode], post_node: nodes.AccessNode
 ) -> tuple[list[MultiConnectorEdge[mm.Memlet]], list[MultiConnectorEdge[mm.Memlet]]] | None:
-    """The reads of the entry versions and of the updated version, each a whole-slot read by a parseable Python
-    tasklet the closed form can be spliced into."""
+    """Entry-version and updated-version reads splicible with the closed form."""
     pre_reads: list[MultiConnectorEdge[mm.Memlet]] = []
     post_reads: list[MultiConnectorEdge[mm.Memlet]] = []
     for node in entry_versions + [post_node]:
@@ -565,7 +599,7 @@ def slot_reads(
 
 
 def plan_use_site_substitution(state: SDFGState, sdfg: SDFG, iv: TaskletIV) -> UseSitePlan | None:
-    """Validate that ``iv``'s recurrence can be expanded at its use sites, and enumerate them."""
+    """Validate a use-site expansion and enumerate its reads."""
     pre_node = iv.in_edge.src
     if not isinstance(pre_node, nodes.AccessNode) or pre_node.data != iv.accum:
         return None  # the carried read is staged through a transient -> entry value not directly readable
@@ -606,7 +640,7 @@ def plan_use_site_substitution(state: SDFGState, sdfg: SDFG, iv: TaskletIV) -> U
 def try_substitute_use_site_iv(
     parent: ControlFlowRegion, loop: LoopRegion, sdfg: SDFG, sdfg_free_symbols: set[str]
 ) -> bool:
-    """Expand a DATA accumulator's closed form at every use site, then delete the recurrence."""
+    """Expand a data accumulator closed form at use sites."""
     if not loop.loop_variable:
         return False
     # Body shape first -- the three bound parses below are sympy round trips.
@@ -631,7 +665,7 @@ def try_substitute_use_site_iv(
 
     for tasklet in tasklets:
         iv = extract_tasklet_iv(tasklet, state, loop, sdfg, sdfg_free_symbols)
-        if iv is None or not iv.reads_accum:
+        if iv is None or not iv.reads_accum or carried_closed_form(loop, iv, sdfg) != iv.op_type:
             continue
         plan = plan_use_site_substitution(state, sdfg, iv)
         if plan is None:
@@ -651,7 +685,7 @@ def apply_use_site_substitution(
     end: symbolic.SymbolicType,
     stride: symbolic.SymbolicType,
 ) -> None:
-    """Commit the rewrite :func:`plan_use_site_substitution` validated."""
+    """Commit a validated use-site rewrite."""
 
     t = trip_index(loop, start, stride)
     # Splice first (the edges still name their consumer + connector), then re-point.
@@ -694,7 +728,7 @@ def _symbol_updated_in_other_loop(loop: LoopRegion, sym_name: str) -> bool:
 
 
 def branch_increments(br: ControlFlowRegion) -> dict[str, list[tuple[Edge[InterstateEdge], symbolic.SymbolicType]]]:
-    """Per symbol, the interstate edges of ``br`` that add a number to it, with that number."""
+    """Per-symbol interstate increments adding a number, with deltas."""
     incs: dict[str, list[tuple[Edge[InterstateEdge], symbolic.SymbolicType]]] = {}
     for e in br.edges():
         for lhs, rhs in (e.data.assignments or {}).items():
@@ -718,8 +752,7 @@ def uniform_increment(
     sdfg: SDFG,
     sdfg_free_symbols: set[str],
 ) -> tuple[Any, str] | None:
-    """The step every branch adds to ``sym`` once, and the side of the conditional the hoisted increment goes on:
-    ``'after'`` (increment then read, s124) hoists before it, ``'before'`` after it."""
+    """Common step every branch adds and which side the hoist goes on."""
     if sym == loop.loop_variable or (sym not in sdfg.symbols and sym not in sdfg_free_symbols):
         return None
     if any(len(p[sym]) != 1 for p in per):
@@ -743,7 +776,7 @@ def uniform_increment(
 
 
 def hoist_increment(loop: LoopRegion, cb: ConditionalBlock, per: list[dict], sym: str, step: Any, side: str) -> None:
-    """Strip ``sym``'s increment from every branch and plant one interstate edge on ``side`` of ``cb``."""
+    """Strip a symbol increment from branches onto one side edge."""
     for p in per:
         e, _ = p[sym][0]
         assigns = dict(e.data.assignments)
@@ -770,8 +803,7 @@ def hoist_increment(loop: LoopRegion, cb: ConditionalBlock, per: list[dict], sym
 def _hoist_branch_uniform_iv(
     parent: ControlFlowRegion, loop: LoopRegion, sdfg: SDFG, sdfg_free_symbols: set[str]
 ) -> bool:
-    """Hoist an increment every branch of a body ``ConditionalBlock`` performs identically onto one iedge, before the
-    conditional for post-increment reads and after it for pre-increment reads."""
+    """Hoist a branch-uniform increment onto one interstate edge."""
     for cb in [b for b in loop.nodes() if isinstance(b, ConditionalBlock)]:
         conds = [c for c, _ in cb.branches]
         branches = [br for _, br in cb.branches]
@@ -790,53 +822,18 @@ def _hoist_branch_uniform_iv(
     return False
 
 
-def _consistent_use_side(loop: LoopRegion, iv_edge: Edge[InterstateEdge], sym_name: str) -> str | None:
-    """Which side of the IV increment ``iv_edge`` every use of ``sym_name`` runs on."""
+def partition_uses(
+    loop: LoopRegion, iv_edge: Edge[InterstateEdge], sym_name: str, reject_cycle: bool = False
+) -> tuple[list[ControlFlowBlock | Edge[InterstateEdge]], list[ControlFlowBlock | Edge[InterstateEdge]]] | None:
+    """Split body uses strictly before and after an increment edge."""
     before = dict.fromkeys(sdutil.dfs_conditional(loop, sources=[iv_edge.src], reverse=True))
     before[iv_edge.src] = None
     after = dict.fromkeys(sdutil.dfs_conditional(loop, sources=[iv_edge.dst]))
     after[iv_edge.dst] = None
-
-    saw_before = saw_after = False
-    # Block uses: any body block that reads ``sym``
+    early: list[ControlFlowBlock | Edge[InterstateEdge]] = []
+    late: list[ControlFlowBlock | Edge[InterstateEdge]] = []
     for b in loop.nodes():
-        if sym_name in (str(s) for s in b.free_symbols):
-            if b in before:
-                saw_before = True
-            elif b in after:
-                saw_after = True
-            else:
-                return None  # neither strictly before nor after the increment
-    # Interstate-edge uses (RHS assignments / condition), excluding the IV edge.
-    for e in loop.edges():
-        if e is iv_edge or sym_name not in (str(s) for s in e.data.free_symbols):
-            continue
-        if e.dst in before:  # the edge completes at-or-before the increment's source
-            saw_before = True
-        elif e.src in after:  # the edge starts at-or-after the increment's destination
-            saw_after = True
-        else:
-            return None
-    if saw_before and saw_after:
-        return None  # straddles the increment -> per-block offsets needed (unsupported)
-    if saw_before:
-        return "before"
-    if saw_after:
-        return "after"
-    return "unused"  # no body use -> either offset reproduces the (absent) reads
-
-
-def straddling_uses(loop: LoopRegion, iv_edge: Edge[InterstateEdge], sym_name: str) -> tuple[list, list] | None:
-    """The blocks and edges that read ``sym_name`` before and after the increment ``iv_edge``, when every use lies
-    strictly on one side (QE ylmr2's ``lm``, read on both sides of its merged bump); ``iv_edge`` reads the old value."""
-    before = dict.fromkeys(sdutil.dfs_conditional(loop, sources=[iv_edge.src], reverse=True))
-    before[iv_edge.src] = None
-    after = dict.fromkeys(sdutil.dfs_conditional(loop, sources=[iv_edge.dst]))
-    after[iv_edge.dst] = None
-    early: list = [iv_edge]
-    late: list = []
-    for b in loop.nodes():
-        if b in before and b in after:
+        if reject_cycle and b in before and b in after:
             return None  # the increment sits on a cycle
         if sym_name in (str(s) for s in b.free_symbols):
             if b in before:
@@ -844,21 +841,45 @@ def straddling_uses(loop: LoopRegion, iv_edge: Edge[InterstateEdge], sym_name: s
             elif b in after:
                 late.append(b)
             else:
-                return None
+                return None  # neither strictly before nor after the increment
     for e in loop.edges():
         if e is iv_edge or sym_name not in (str(s) for s in e.data.free_symbols):
             continue
-        if e.dst in before:
+        if e.dst in before:  # the edge completes at-or-before the increment's source
             early.append(e)
-        elif e.src in after:
+        elif e.src in after:  # the edge starts at-or-after the increment's destination
             late.append(e)
         else:
             return None
     return early, late
 
 
+def _consistent_use_side(loop: LoopRegion, iv_edge: Edge[InterstateEdge], sym_name: str) -> str | None:
+    """Which side of an increment every use runs on."""
+    sides = partition_uses(loop, iv_edge, sym_name)
+    if sides is None:
+        return None
+    early, late = sides
+    if early and late:
+        return None  # straddles the increment -> per-block offsets needed (unsupported)
+    if early:
+        return "before"
+    if late:
+        return "after"
+    return "unused"  # no body use -> either offset reproduces the (absent) reads
+
+
+def straddling_uses(loop: LoopRegion, iv_edge: Edge[InterstateEdge], sym_name: str) -> tuple[list, list] | None:
+    """Reads before and after the increment when every use lies strictly on one side."""
+    sides = partition_uses(loop, iv_edge, sym_name, reject_cycle=True)
+    if sides is None:
+        return None
+    early, late = sides
+    return [iv_edge, *early], late
+
+
 def _preloop_symbol_value(parent: ControlFlowRegion, loop: LoopRegion, sym_name: str) -> symbolic.SymbolicType | None:
-    """The value ``sym_name`` holds on ENTRY to ``loop``, or ``None`` if it is not locally provable."""
+    """Value a symbol holds on loop entry, if locally provable."""
     in_edges = list(parent.in_edges(loop))
     if not in_edges:
         return None
@@ -882,8 +903,7 @@ def _preloop_symbol_value(parent: ControlFlowRegion, loop: LoopRegion, sym_name:
 def derived_definition(
     loop: LoopRegion, e: Any, sdfg: SDFG, sdfg_free_symbols: set[str]
 ) -> tuple[str, symbolic.SymbolicType] | None:
-    """``(sym, f)`` when the unconditional edge ``e`` alone defines the SDFG symbol ``sym := f(i)`` from the loop
-    variable and loop invariants."""
+    """Single unconditional sym := f(i) definition from loop invariants."""
     loop_var = loop.loop_variable
     if e.data.condition.as_string not in ("1", "True", "(1)") or len(e.data.assignments) != 1:
         return None
@@ -894,8 +914,7 @@ def derived_definition(
         rhs_expr = symbolic.pystr_to_symbolic(rhs)
     except Exception:
         return None
-    # An array-dependent value is a data gather: inlined, it would put an array read in memlet subsets
-    # (cloudsc's ``iorder_at = IORDER(JL,JM)``).
+    # Array-dependent values are data gathers and would put array reads in subsets.
     if symbolic.arrays(rhs):
         return None
     free = dict.fromkeys(str(s) for s in rhs_expr.free_symbols)
@@ -905,8 +924,7 @@ def derived_definition(
         return None  # depends on another loop-carried symbol -> substitute that first (fixed point)
     if any(oe is not e and sym in (oe.data.assignments or {}) for oe in loop.all_interstate_edges()):
         return None  # sym written elsewhere (incl. a NESTED loop, s141) -> not a clean single definition
-    # A container's shape (a view sized per iteration, QE vexx's ``prhoc_d(1:nrxxs*jcurr)``) is not inside the loop,
-    # so inlining ``sym`` into the body leaves the descriptor naming a symbol nothing assigns any more.
+    # Container shapes live outside the loop; inlining would strand the descriptor on an unassigned symbol.
     if any(sym in {str(s) for s in desc.free_symbols} for desc in sdfg.arrays.values()):
         return None
     return sym, rhs_expr
@@ -915,8 +933,7 @@ def derived_definition(
 def derived_body_value(
     parent: ControlFlowRegion, loop: LoopRegion, e: Any, sym: str, rhs_expr: symbolic.SymbolicType
 ) -> symbolic.SymbolicType | None:
-    """The value of ``sym`` the body's uses read: ``f(i)`` after the definition, ``f(i - stride)`` before it when the
-    definition runs every iteration and the entry value is ``f(start - stride)``."""
+    """Body value of a derived symbol: f(i) after, f(i-stride) before when entry matches."""
     side = _consistent_use_side(loop, e, sym)
     if side in ("after", "unused"):
         return rhs_expr
@@ -940,8 +957,7 @@ def derived_body_value(
 def materialize_derived_value(
     parent: ControlFlowRegion, loop: LoopRegion, sym: str, rhs_expr: symbolic.SymbolicType
 ) -> None:
-    """Assign the last iteration's ``sym`` after the loop, kept from before it when the loop may not run and a reader
-    follows."""
+    """Assign the last-iteration value after the loop, guarding empty trips."""
     end = loop_analysis.get_loop_end(loop)
     if end is None:
         return
@@ -973,7 +989,7 @@ def materialize_derived_value(
 def _try_substitute_derived_symbol(
     parent: ControlFlowRegion, loop: LoopRegion, sdfg: SDFG, sdfg_free_symbols: set[str]
 ) -> bool:
-    """Inline a symbol defined purely by a loop-variable expression (``sym := f(i)``, no self-reference)."""
+    """Inline a loop-variable-defined symbol."""
     if not loop.loop_variable:
         return False
     for e in loop.edges():
@@ -992,8 +1008,7 @@ def _try_substitute_derived_symbol(
 
 
 def staged_iedge_rhs(rhs: str, src_state: SDFGState, sdfg: SDFG) -> symbolic.SymbolicType | None:
-    """The arithmetic an interstate assignment's RHS stands for when it is staged through a transient, or ``None`` when
-    ``rhs`` is not such a staging and should be read as written."""
+    """Arithmetic an interstate RHS stands for through a staging transient, else None."""
     desc = sdfg.arrays.get(rhs)
     if desc is None or not desc.transient or desc.total_size != 1 or not isinstance(src_state, SDFGState):
         return None
@@ -1023,15 +1038,13 @@ def staged_iedge_rhs(rhs: str, src_state: SDFGState, sdfg: SDFG) -> symbolic.Sym
 
 
 def iedge_iv(loop: LoopRegion, sdfg: SDFG, sdfg_free_symbols: set[str]) -> tuple[Any, str, Any] | None:
-    """The body's one unconditional interstate edge ``sym := sym + step``, ``sym`` and ``step``: ``sym`` an SDFG
-    symbol no other edge writes, ``step`` a literal or loop-invariant."""
+    """Single unconditional sym := sym + step edge with SDFG-symbol sym, else None."""
     iv_candidate = None
     for e in loop.edges():
         if e.data.condition.as_string not in ("1", "True", "(1)"):
             return None
         for lhs, rhs in e.data.assignments.items():
-            # QE qvan_init's ``ijh := ijh + 1`` shares its edge with ``mb := indv(jh, nt)``; validation keeps the
-            # siblings from reading the counter.
+            # Shared edges with siblings; validation keeps siblings from reading the counter.
             diff = edge_step(lhs, rhs, e, loop, sdfg, sdfg_free_symbols)
             if diff is None:
                 continue
@@ -1045,7 +1058,7 @@ def iedge_iv(loop: LoopRegion, sdfg: SDFG, sdfg_free_symbols: set[str]) -> tuple
 
 
 def edge_step(lhs: str, rhs: str, edge: Any, loop: LoopRegion, sdfg: SDFG, sdfg_free_symbols: set[str]) -> Any | None:
-    """The step of ``lhs := rhs`` when it is ``lhs := lhs + step`` with an admissible step, else ``None``."""
+    """Step of lhs := lhs + step with an admissible invariant step, else None."""
     try:
         staged = staged_iedge_rhs(rhs, edge.src, sdfg)
         rhs_expr = symbolic.pystr_to_symbolic(rhs) if staged is None else staged
@@ -1071,8 +1084,7 @@ def edge_step(lhs: str, rhs: str, edge: Any, loop: LoopRegion, sdfg: SDFG, sdfg_
 def stepped_total(
     step: Any, loop: LoopRegion, start: symbolic.SymbolicType, stride: symbolic.SymbolicType, trips: Any
 ) -> Any | None:
-    """What ``trips`` iterations add with ``sym := sym + step``: ``trips * step`` for a loop-invariant step, the closed
-    sum for a step polynomial in the loop variable (QE ylmr2's ``lm := lm + 2*l + 1``), ``None`` for any other."""
+    """Total of sym := sym + step over trips; closed sum for loop-variable polynomials."""
     itervar = symbolic.pystr_to_symbolic(loop.loop_variable)
     if itervar not in as_basic(step).free_symbols:
         return trips * step
@@ -1096,8 +1108,7 @@ def stepped_total(
 
 
 def iedge_body_offset(loop: LoopRegion, iv_edge: Any, sym_name: str, norm_iter: Any) -> Any | None:
-    """The trips of the increment the body sees: one more when the increment leaves the empty start block or every
-    use follows it (s128), the trip index when it enters the unique empty sink (s318) or every use precedes it."""
+    """Body-visible trips: +1 at top (s128) or from empty start, index at bottom/sink (s318)."""
     src_is_empty_start = (
         iv_edge.src is loop.start_block and isinstance(iv_edge.src, SDFGState) and not iv_edge.src.nodes()
     )
@@ -1132,7 +1143,7 @@ def iedge_body_offset(loop: LoopRegion, iv_edge: Any, sym_name: str, norm_iter: 
 def _try_substitute_iedge_iv(
     parent: ControlFlowRegion, loop: LoopRegion, sdfg: SDFG, sdfg_free_symbols: set[str]
 ) -> bool:
-    """Substitute an interstate-edge IV ``sym := sym +/- step`` in the loop body by its closed form."""
+    """Substitute an interstate-edge IV by its closed form."""
     if not loop.loop_variable:
         return False
     iv_candidate = iedge_iv(loop, sdfg, sdfg_free_symbols)
@@ -1213,9 +1224,7 @@ def _try_substitute_iedge_iv(
     return True
 
 
-# Loop-carried ROTATION substitution: a delay line -> a shifted array read (TSVC s254):: x = b[N-1] for i in range(N):
-# a[i] = (b[i] + x) * 0.5 # x holds b[i-1] here x = b[i] becomes a peeled first iteration plus a DOALL loop reading
-# ``b[i-1]``.
+# Loop-carried ROTATION: a delay line becomes a shifted array read via a peeled first iteration.
 
 #: How far the update's stored value may be chased back through staging transients before giving up.
 ROTATION_CHASE_LIMIT = 4
@@ -1266,7 +1275,7 @@ def _subset_at(edge: MultiConnectorEdge[mm.Memlet], node: nodes.AccessNode) -> s
 
 
 def rotation_body_chain(loop: LoopRegion) -> list[SDFGState] | None:
-    """The loop body as a straight-line list of states, or ``None`` if it is not one."""
+    """Loop body as a straight-line state list, else None."""
     blocks = loop.nodes()
     if not blocks or any(not isinstance(b, SDFGState) for b in blocks):
         return None
@@ -1330,7 +1339,7 @@ def _body_writes(chain: list[SDFGState], container: str) -> list[tuple[int, SDFG
 
 
 def pure_producer(sdfg: SDFG, tasklet: nodes.Tasklet, out_conn: str | None, loop_var: symbolic.SymbolicType) -> bool:
-    """Whether ``tasklet`` may be EVALUATED A SECOND TIME, on another iteration's inputs."""
+    """Whether a tasklet may be re-evaluated on other inputs."""
     if len(tasklet.out_connectors) != 1 or out_conn is None or out_conn not in tasklet.out_connectors:
         return False
     if tasklet.code.language != dtypes.Language.Python:
@@ -1356,7 +1365,7 @@ def pure_producer(sdfg: SDFG, tasklet: nodes.Tasklet, out_conn: str | None, loop
 def staged_write(
     sdfg: SDFG, chain: list[SDFGState], reader_si: int, reader_node: nodes.AccessNode, reader_sub: subsets.Subset
 ) -> tuple[int, SDFGState, nodes.AccessNode, MultiConnectorEdge[mm.Memlet]] | None:
-    """The body write whose value the read of ``reader_node[reader_sub]`` provably sees."""
+    """Body write whose value a read provably sees."""
     desc = sdfg.arrays.get(reader_node.data)
     if desc is None or not desc.transient:
         return None  # a non-transient may also be written from outside the body's dataflow
@@ -1386,7 +1395,7 @@ def remat_source(
     reader_sub: subsets.Subset,
     depth: int,
 ) -> RematSource | None:
-    """The clone chain that recomputes, at ``i - stride``, the value read at ``reader_node``."""
+    """Clone chain recomputing a read at i-stride."""
     if depth >= ROTATION_CHASE_LIMIT:
         return None
     found = staged_write(sdfg, chain, reader_si, reader_node, reader_sub)
@@ -1423,7 +1432,7 @@ def remat_source(
 
 
 def remat_shifts(source: RematSource) -> int:
-    """Leaf reads in the clone chain that actually move with the iteration variable."""
+    """Leaf reads moving with the iteration variable."""
     return sum(int(inp.moved) + (remat_shifts(inp.source) if inp.source is not None else 0) for inp in source.inputs)
 
 
@@ -1436,7 +1445,7 @@ def rematerializable_producer(
     wsi: int,
     write_edge: MultiConnectorEdge[mm.Memlet],
 ) -> RematSource | None:
-    """The producer whose re-evaluation at ``i - stride`` equals the value ``write_edge`` stores."""
+    """Producer whose re-evaluation at i-stride equals a stored value."""
     # Cheap structural refusals first; the dataflow walk and the symbolic shift come last.
     stage = write_edge.src
     if not isinstance(stage, nodes.AccessNode):
@@ -1471,9 +1480,7 @@ def shifted_source(
     chase: list[tuple[SDFGState, nodes.AccessNode]],
     touched: dict[str, None],
 ) -> tuple[str, Any] | None:
-    """Chase the stored value back to an array element indexed by the iteration variable, looking only through a staging
-    transient whose own single write already ran: an accumulation and a value written later in the body dead-end here.
-    """
+    """Chase a stored value to an iteration-indexed array element through staging transients."""
     cur_si, cur_node, cur_sub = wsi, write_edge.src, _subset_at(write_edge, write_edge.src)
     src_data = src_subset = None
     for _ in range(ROTATION_CHASE_LIMIT):
@@ -1517,8 +1524,7 @@ def shifted_source(
 def entry_value_reads(
     chain: list[SDFGState], accum: str, wsi: int, write_state: SDFGState, post_node: nodes.AccessNode, write_edge: Any
 ) -> list[tuple[SDFGState, nodes.AccessNode]] | None:
-    """(4) The reads of ``accum`` in the body when each sees the entry value, the slot the update writes, by dataflow
-    and block order: none reads the updated version or is ordered after it."""
+    """Reads seeing the entry value; none observes the update."""
     reads: list[tuple[SDFGState, nodes.AccessNode]] = []
     reachable_from_write = dict.fromkeys(sdutil.dfs_conditional(write_state, sources=[post_node]))
     written_slot = str(_subset_at(write_edge, post_node))
@@ -1548,7 +1554,7 @@ def plan_rotation(
     accum: str,
     stride: symbolic.SymbolicType,
 ) -> RotationPlan | None:
-    """Validate that ``accum`` is a delay line and enumerate the rewrite."""
+    """Validate a delay line and enumerate its rewrite."""
     desc = sdfg.arrays.get(accum)
     if desc is None or not desc.transient or constant_element_count(subsets.Range.from_array(desc), sdfg.facts()) != 1:
         return None
@@ -1600,7 +1606,7 @@ def plan_rotation(
 
 
 def delete_rotation_update(chain: list[SDFGState], plan: RotationPlan) -> None:
-    """Drop the delay line's update -- and the staging nodes only it kept alive -- from the body."""
+    """Drop a delay-line update and its staging nodes."""
     for st, n in plan.chase:
         if n in dict.fromkeys(st.nodes()):
             st.remove_node(n)
@@ -1614,7 +1620,7 @@ def delete_rotation_update(chain: list[SDFGState], plan: RotationPlan) -> None:
 
 
 def shift_rotation_reads(plan: RotationPlan) -> None:
-    """Rewire every read of the carried scalar to the source element one stride back."""
+    """Rewire carried-scalar reads to the source element one stride back."""
 
     src_data, src_subset = plan.src_data, plan.src_subset
     assert src_data is not None and src_subset is not None  # the caller dispatches on plan.remat
@@ -1636,7 +1642,7 @@ def shift_rotation_reads(plan: RotationPlan) -> None:
 
 
 def emit_remat_clone(sdfg: SDFG, st: SDFGState, source: RematSource, hint: str) -> nodes.AccessNode:
-    """Build one fresh evaluation of ``source`` in ``st`` and return the access node holding its result."""
+    """Build one fresh evaluation of a producer."""
 
     producer = source.producer
     clone = nodes.Tasklet(
@@ -1667,7 +1673,7 @@ def emit_remat_clone(sdfg: SDFG, st: SDFGState, source: RematSource, hint: str) 
 
 
 def rematerialize_rotation_reads(sdfg: SDFG, plan: RotationPlan) -> None:
-    """Replace every read of the carried scalar by a fresh evaluation of its producer at ``i - stride``."""
+    """Replace carried reads by fresh producer evaluations at i-stride."""
 
     remat = plan.remat
     assert remat is not None  # the caller dispatches on plan.remat
@@ -1684,7 +1690,7 @@ def rematerialize_rotation_reads(sdfg: SDFG, plan: RotationPlan) -> None:
 
 
 def try_substitute_rotation(parent: ControlFlowRegion, loop: LoopRegion, sdfg: SDFG, budget: dict[Any, int]) -> bool:
-    """Peel one iteration off ``loop`` and close one carried delay line."""
+    """Peel one iteration and close one carried delay line."""
     if not loop.loop_variable or loop.inverted or budget.get(loop, 0) <= 0:
         return False
     # Body shape first: a scan of the loop's own blocks, against three sympy round trips.
@@ -1738,7 +1744,7 @@ def try_substitute_rotation(parent: ControlFlowRegion, loop: LoopRegion, sdfg: S
 @properties.make_properties
 @xf.explicit_cf_compatible
 class LoopCarriedRotationSubstitution(ppl.Pass):
-    """Replace a loop-carried delay-line scalar by its closed form one iteration back."""
+    """Replace loop-carried delay-line scalars by their one-back closed form."""
 
     CATEGORY: str = "Optimization Preparation"
 

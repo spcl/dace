@@ -26,8 +26,8 @@ from dace.sdfg.state import (
     SDFGState,
     is_written,
 )
+from dace.sdfg.utils import value_edges
 from dace.transformation.passes.analysis import loop_analysis
-from dace.transformation.passes.canonicalize.loop_distribution import value_edges
 
 #: Evaluation steps one summary may take; a body that needs more is not a BLAS kernel.
 MAX_STEPS = 20000
@@ -73,8 +73,7 @@ def read_array(read: AppliedUndef) -> str:
 
 
 def canonical(expr: sympy.Expr) -> sympy.Expr:
-    """``expr`` expanded, with every ``Sum`` over a canonical variable, split over its terms and with the factors
-    that do not depend on its variable pulled out -- so two spellings of one value compare equal."""
+    """``expr`` expanded, with every ``Sum`` over a canonical variable, split over its terms and with the factors that do not depend on its variable pulled out -- so two spellings of one value compare equal."""
     expr = sympy.expand(expr)
     if not expr.has(sympy.Sum):
         return expr
@@ -143,8 +142,7 @@ def point_indices(subset: subsets.Subset | None) -> list[sympy.Expr]:
 
 
 def chain(region: ControlFlowRegion) -> list[ControlFlowBlock]:
-    """The region's blocks in execution order; :class:`Refused` unless they form one unconditional chain without
-    interstate assignments."""
+    """The region's blocks in execution order; :class:`Refused` unless they form one unconditional chain without interstate assignments."""
     blocks: list[ControlFlowBlock] = []
     block = region.start_block
     while block is not None:
@@ -178,8 +176,7 @@ def loop_step(loop: LoopRegion) -> int:
 
 
 def single_body_block(region: ControlFlowRegion) -> ControlFlowBlock | None:
-    """The one block of ``region`` that is not an empty state, or ``None`` when it holds more than that or an edge
-    inside it carries a condition or an assignment: then the body is more than straight-line dataflow."""
+    """The one block of ``region`` that is not an empty state, or ``None`` when it holds more than that or an edge inside it carries a condition or an assignment: then the body is more than straight-line dataflow."""
     if any(e.data.assignments or not e.data.is_unconditional() for e in region.edges()):
         return None
     blocks = [b for b in region.nodes() if not (isinstance(b, SDFGState) and b.number_of_nodes() == 0)]
@@ -288,9 +285,7 @@ class IterationEvaluator:
         return None
 
     def value_range(self, x: sympy.Expr) -> tuple[sympy.Expr, sympy.Expr]:
-        """``(lo, hi)`` bounding ``x``: a bounded symbol's range, carried through an expression affine in exactly one
-        bounded symbol with a numeric coefficient (``q - k - 1`` reads a slice temporary at the offset of ``q``);
-        ``(x, x)`` otherwise."""
+        """``(lo, hi)`` bounding ``x``: a bounded symbol's range, carried through an expression affine in exactly one bounded symbol with a numeric coefficient (``q - k - 1`` reads a slice temporary at the offset of ``q``); ``(x, x)`` otherwise."""
         if isinstance(x, sympy.Symbol):
             return self.facts.get(x, (x, x))
         bounded = [s for s in x.free_symbols if s in self.facts]
@@ -529,9 +524,7 @@ class StateValues:
         raise Refused(f"value produced by {type(src).__name__}")
 
     def unstored(self, node: nodes.AccessNode, index: tuple[sympy.Expr, ...]) -> sympy.Expr:
-        """The value of ``index`` at ``node`` where ``node``'s own producer (if any) does not store it: what the
-        nearest store of the container upstream in the state left there (an ordering edge ties a read to the copy
-        that fills a scalar), or, with none, its value before the state."""
+        """The value of ``index`` at ``node`` where ``node``'s own producer (if any) does not store it: what the nearest store of the container upstream in the state left there (an ordering edge ties a read to the copy that fills a scalar), or, with none, its value before the state."""
         upstream = self.nearest_upstream_stores(node)
         if not upstream:
             return self.evaluator.before(self.frame, self.pos, node.data, index)
@@ -540,8 +533,7 @@ class StateValues:
         return self.value_at(upstream[0], index)
 
     def nearest_upstream_stores(self, node: nodes.AccessNode) -> list[nodes.AccessNode]:
-        """The access nodes of ``node``'s container upstream of it in the state's dataflow that are stored into,
-        less those upstream of another such node."""
+        """The access nodes of ``node``'s container upstream of it in the state's dataflow that are stored into, less those upstream of another such node."""
 
         def ancestors(start: nodes.Node) -> set[nodes.Node]:
             seen: set[nodes.Node] = set()
@@ -564,8 +556,7 @@ class StateValues:
     def tasklet_value(
         self, tasklet: nodes.Tasklet, out_conn: str, params: dict[sympy.Symbol, sympy.Expr]
     ) -> sympy.Expr:
-        """``tasklet``'s assignment to ``out_conn``, its inputs resolved, with the map parameters bound to
-        ``params``."""
+        """``tasklet``'s assignment to ``out_conn``, its inputs resolved, with the map parameters bound to ``params``."""
         if tasklet.code.language is not dtypes.Language.Python:
             raise Refused("non-Python tasklet")
         lines = [ln.strip() for ln in (tasklet.code.as_string or "").splitlines() if ln.strip()]
@@ -749,8 +740,7 @@ def full_memlet(sdfg: SDFG, name: str) -> mm.Memlet:
 
 
 def replace_loop_with_state(parent: ControlFlowRegion, loop: LoopRegion, label: str) -> SDFGState:
-    """Splice ``loop`` out of ``parent``, replacing it with a fresh (returned) state that inherits the loop's in/out
-    interstate edges."""
+    """Splice ``loop`` out of ``parent``, replacing it with a fresh (returned) state that inherits the loop's in/out interstate edges."""
     was_start = parent.start_block is loop
     in_edges = list(parent.in_edges(loop))
     out_edges = list(parent.out_edges(loop))
@@ -775,9 +765,7 @@ def adjacent_scale(
     key: object,
     after: bool,
 ) -> tuple[LoopRegion, Scale] | None:
-    """The loop next to ``loop`` (the one after it when ``after``) and its factor ``s``, when that loop only stores
-    ``s * output`` over the write region ``key`` (what ``region`` maps its summary to) and an unconditional edge
-    without assignments joins the two. Distribution splits a BLAS update's ``C *= beta`` from it."""
+    """The loop next to ``loop`` (the one after it when ``after``) and its factor ``s``, when that loop only stores ``s * output`` over the write region ``key`` (what ``region`` maps its summary to) and an unconditional edge without assignments joins the two."""
     edges = parent.out_edges(loop) if after else parent.in_edges(loop)
     if len(edges) != 1 or edges[0].data.assignments or not edges[0].data.is_unconditional():
         return None
@@ -822,9 +810,7 @@ def splice_blas_update(
     alpha: Scale,
     beta: Scale | None,
 ) -> None:
-    """Replace ``loop`` by a state holding ``node``, a BLAS update ``_Cout = alpha * op(operands) + beta * _Cin`` whose
-    coefficients are symbols: whole-array ``operands`` (connector to container), ``output`` as ``_Cin`` and as the
-    written ``_Cout``."""
+    """Replace ``loop`` by a state holding ``node``, a BLAS update ``_Cout = alpha * op(operands) + beta * _Cin`` whose coefficients are symbols: whole-array ``operands`` (connector to container), ``output`` as ``_Cin`` and as the written ``_Cout``."""
     sdfg = parent.sdfg
     state = replace_loop_with_state(parent, loop, node.label)
     assignments: dict[str, str] = {}

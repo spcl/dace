@@ -20,6 +20,7 @@ def shifted_copy_sdfg(write_between: bool) -> dace.SDFG:
     """``t = q[1:N+1]`` in one state, ``out[i] = t[i] * 2`` in the next; with ``write_between`` a state between them
     sets ``q[:] = 0``."""
     sdfg = dace.SDFG("shifted_copy_" + ("written" if write_between else "clean"))
+    sdfg.add_symbol("N", dace.int64)
     sdfg.add_array("q", [N + 1], dace.float64)
     sdfg.add_array("out", [N], dace.float64)
     sdfg.add_transient("t", [N], dace.float64)
@@ -78,6 +79,7 @@ def test_a_device_to_host_transfer_is_not_forwarded():
 def test_rebound_offset_symbol_keeps_the_copy():
     """``t = q[k:k + N]; k = k + 1; out = t``: reading ``q`` at ``k`` afterwards would read the next window."""
     sdfg = dace.SDFG("shifted_copy_rebound")
+    sdfg.add_symbol("N", dace.int64)
     sdfg.add_array("q", [N + 4], dace.float64)
     sdfg.add_array("out", [N], dace.float64)
     sdfg.add_transient("t", [N], dace.float64)
@@ -133,6 +135,7 @@ def copy_then_loop_sdfg(name: str, write_in_loop: bool) -> dace.SDFG:
     """``t = q[1:N+1]``, then a loop over ``k`` whose body sets ``out[i] = t[i] * 2``; with ``write_in_loop`` a second
     body state sets ``q[:] = 0`` after the read, so the next trip would read the zeroed source."""
     sdfg = dace.SDFG(name)
+    sdfg.add_symbol("N", dace.int64)
     sdfg.add_array("q", [N + 1], dace.float64)
     sdfg.add_array("out", [N], dace.float64)
     sdfg.add_transient("t", [N], dace.float64)
@@ -185,6 +188,7 @@ def test_a_copy_whose_extent_is_spelled_floor_is_forwarded():
     value, so the copy covers ``t`` and is forwarded."""
     extent = (N - 7) // 2 + 1
     sdfg = dace.SDFG("shifted_copy_floor_extent")
+    sdfg.add_symbol("N", dace.int64)
     sdfg.add_array("q", [extent + 1], dace.float64)
     sdfg.add_array("out", [extent], dace.float64)
     sdfg.add_transient("t", [extent], dace.float64)
@@ -221,6 +225,7 @@ def test_an_offset_symbol_rebound_inside_a_branch_keeps_the_copy():
     """``t = q[k:k + N]``, then a branch whose arm sets ``k = k + 1`` before it reads ``t``: ``q`` at ``k`` there is the
     next window."""
     sdfg = dace.SDFG("shifted_copy_rebound_in_branch")
+    sdfg.add_symbol("N", dace.int64)
     sdfg.add_array("q", [N + 4], dace.float64)
     sdfg.add_array("out", [N], dace.float64)
     sdfg.add_transient("t", [N], dace.float64)
@@ -249,6 +254,8 @@ def snapshot_shaped_copy_sdfg(name: str, rebind: bool) -> dace.SDFG:
     and setting ``n = n - 1`` after, as the frontend sizes ``np.copy(a[:n, :k])`` by a copy of ``n``; with
     ``rebind``, ``n = n - 1`` also runs between ``s = n`` and the copy."""
     sdfg = dace.SDFG(name)
+    sdfg.add_symbol("N", dace.int64)
+    sdfg.add_symbol("K", dace.int64)
     sdfg.add_array("a", [N + 2, K + 3], dace.float64)
     sdfg.add_array("b", [K, 4], dace.float64)
     sdfg.add_array("c", [N, 4], dace.float64)

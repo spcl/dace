@@ -45,9 +45,7 @@ def mixed_host_gpu_sdfg() -> dace.SDFG:
     inner.add_array("c", [1], dace.float32, storage=dace.dtypes.StorageType.GPU_Global)
     istate = inner.add_state("mixed")
     # Host-side bare tasklet (no GPU map ancestor inside the inner SDFG).
-    t = istate.add_tasklet(
-        "host_tasklet", {}, {"__out": dace.pointer(dace.float32)}, "__out = 0.0", language=dace.Language.CPP
-    )
+    t = istate.add_tasklet("host_tasklet", {}, {"__out": dace.pointer(dace.float32)}, "__out = 0.0")
     cw = istate.add_write("c")
     istate.add_edge(t, "__out", cw, None, dace.Memlet("c[0]"))
     # GPU_Device map alongside it.
@@ -119,9 +117,7 @@ def nested_host_level(parent_read: bool):
         inner.add_array("r", [1], dace.float32, storage=dace.StorageType.CPU_Heap, transient=True)
         reader = inner.add_state_after(second, "child_host")
 
-    host = reader.add_tasklet(
-        "host_reader", {"_h": dace.float32}, {"_out": dace.float32}, "_out = _h + 5.0f;", language=dace.Language.CPP
-    )
+    host = reader.add_tasklet("host_reader", {"_h": dace.float32}, {"_out": dace.float32}, "_out = _h + 5.0")
     host_input = "H" if parent_read else "h"
     host_output = "OUT" if parent_read else "r"
     reader.add_edge(reader.add_read(host_input), None, host, "_h", dace.Memlet(f"{host_input}[0]"))
@@ -441,7 +437,7 @@ def _build_gpu_then_host_nonconsumer():
     s0.add_memlet_path(s0.add_read("A"), me, t, dst_conn="a", memlet=dace.Memlet("A[i]"))
     s0.add_memlet_path(t, mx, s0.add_write("B"), src_conn="o", memlet=dace.Memlet("B[i]"))
     s1 = sdfg.add_state_after(s0, "host_finalize")
-    ht = s1.add_tasklet("host", {}, {"o": None}, "o = 3.14f;", language=dace.Language.CPP)
+    ht = s1.add_tasklet("host", {}, {"o": None}, "o = 3.14")
     s1.add_edge(ht, "o", s1.add_write("h"), None, dace.Memlet("h[0]"))
     return sdfg
 

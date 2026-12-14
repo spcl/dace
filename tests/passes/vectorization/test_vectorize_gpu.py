@@ -26,8 +26,7 @@ from dace.transformation.interstate import LoopToMap
 from dace.transformation.passes.canonicalize.finalize import offload_to_gpu
 from dace.transformation.passes.vectorization.config import VectorizeConfig
 from dace.transformation.passes.vectorization.enums import ISA, RemainderStrategy
-from dace.transformation.passes.vectorization.vectorize_multi_dim import TILE_NODE_TYPES
-from dace.transformation.passes.vectorization.vectorize_multi_dim import VectorizeGPUMultiDim
+from dace.transformation.passes.vectorization.vectorize_multi_dim import TILE_NODE_TYPES, VectorizeGPUMultiDim
 
 N = dace.symbol("N")
 M = dace.symbol("M")
@@ -52,7 +51,7 @@ def _device_assembly(tmp_path, body: str) -> str:
     src.write_text('#include "dace/dace.h"\n#include "dace/tile_ops/cuda.h"\n' + body)
     inc = str(Path(dace.__file__).parent / "runtime" / "include")
     if backend == "cuda":
-        cmd = ["nvcc", "-I", inc, "-ptx", "-arch=sm_80", str(src), "-o", str(out)]
+        cmd = ["nvcc", "-std=c++20", "-I", inc, "-ptx", "-arch=sm_80", str(src), "-o", str(out)]
     else:
         arch = (dace.Config.get("compiler", "cuda", "hip_arch") or "gfx942").split(",")[0].strip()
         cmd = ["hipcc", "-I", inc, "-x", "hip", "-O3", "--cuda-device-only", "-S", f"--offload-arch={arch}"]
@@ -430,13 +429,17 @@ if __name__ == "__main__":
     import tempfile
 
     test_assume_even_single_strided_gpu_map_no_mask()
+    test_a_block_tile_bounds_its_lanes_only_where_nothing_else_keeps_it_inside_its_map(True, True)
+    test_a_block_tile_bounds_its_lanes_only_where_nothing_else_keeps_it_inside_its_map(False, False)
     test_deferred_tile_nodes_are_cuda_stamped(TileGroup.BLOCK, "block", 2)
     test_deferred_tile_nodes_are_cuda_stamped(TileGroup.THREAD, "cuda", 1)
     test_scalar_cast_constant_broadcasts()
+    test_a_narrow_float_outside_numpy_s_hierarchy_still_vectorizes()
     test_gpu_half2_emits_tile_ops_in_device_tu()
     test_gpu_half2_compiles("add16", _add16)
     test_gpu_half2_compiles("jacobi2d16", _jacobi2d16)
     test_gpu_half2_compiles("heat3d16", _heat3d16)
+    test_the_device_file_defines_each_index_helper_once()
     test_gpu_reduction_uses_gpu_expansion()
     test_a_scatter_add_tile_adds_its_lanes_atomically()
     test_gpu_half2_lowers_to_native_f16x2(Path(tempfile.mkdtemp()))

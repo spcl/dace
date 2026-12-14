@@ -103,8 +103,7 @@ TARGET_DEVICE = {"cpu": dtypes.DeviceType.CPU, "gpu": dtypes.DeviceType.GPU}
 
 
 def blas_addresses(node: nodes.LibraryNode, state: SDFGState) -> bool:
-    """Whether a BLAS call can take every matrix operand of ``node`` as it is laid out: BLAS names a matrix by a
-    pointer and one leading dimension, so each operand needs a unit stride on one of its matrix axes."""
+    """Whether a BLAS call can take every matrix operand of ``node`` as it is laid out: BLAS names a matrix by a pointer and one leading dimension, so each operand needs a unit stride on one of its matrix axes."""
     try:
         operands = _get_matmul_operands(node, state, state.sdfg)
     except ValueError:
@@ -113,8 +112,7 @@ def blas_addresses(node: nodes.LibraryNode, state: SDFGState) -> bool:
 
 
 def canonicalize_fast_library_priority(device: dtypes.DeviceType) -> list[str]:
-    """The fast implementations canonicalize selects, in ``find_fast_library``'s order (the two pipelines are compared
-    column against column), restricted to the libraries installed on this host."""
+    """The fast implementations canonicalize selects, in ``find_fast_library``'s order (the two pipelines are compared column against column), restricted to the libraries installed on this host."""
     if device == dtypes.DeviceType.GPU:
         # The canonical form does not depend on the host: one without a GPU toolchain takes the CUDA row, whose
         # names the HIP dialect renders as hipBLAS/hipTensor.
@@ -152,8 +150,7 @@ class SilentPureLowering(RuntimeError):
 
 
 def refuse_silent_pure(sdfg: SDFG, device: dtypes.DeviceType) -> None:
-    """Raise :class:`SilentPureLowering` for every top-level library node left on ``pure`` whose type has one of the
-    device's fast lowerings."""
+    """Raise :class:`SilentPureLowering` for every top-level library node left on ``pure`` whose type has one of the device's fast lowerings."""
     fast = (
         set(find_fast_library(device)) - {"pure"} if device == dtypes.DeviceType.GPU else set(CPU_FAST_IMPLEMENTATIONS)
     )
@@ -183,8 +180,7 @@ def gemm_dtype(node: Gemm, state: SDFGState) -> dtypes.typeclass:
 
 
 def libxsmm_batched_product(node: BatchedMatMul, state: SDFGState) -> bool:
-    """Whether ``node`` multiplies real matrices with no constant extent past
-    :data:`~dace.symbolic_facts.SMALL_CONSTANT_EXTENT`: LIBXSMM hands a large shape to BLAS itself."""
+    """Whether ``node`` multiplies real matrices with no constant extent past :data:`~dace.symbolic_facts.SMALL_CONSTANT_EXTENT`: LIBXSMM hands a large shape to BLAS itself."""
     edges = [e for e in state.in_edges(node) if e.dst_conn in ("_a", "_b")]
     if len(edges) != 2:
         return False
@@ -260,9 +256,7 @@ def cpu_library_choice(
 
 
 def gpu_scope_implementation(node: nodes.LibraryNode, state: SDFGState, sdfg: SDFG, impls: dict) -> str | None:
-    """A GPU ``Scan`` or ``Symmetrize``: ``pure`` inside a kernel (``ExpandCUDA`` emits a host-side call; the
-    triangular walk is cheaper there), the ``CUDA`` expansion at host level, where ``pure`` would index ``GPU_Global``
-    operands from the host."""
+    """A GPU ``Scan`` or ``Symmetrize``: ``pure`` inside a kernel (``ExpandCUDA`` emits a host-side call; the triangular walk is cheaper there), the ``CUDA`` expansion at host level, where ``pure`` would index ``GPU_Global`` operands from the host."""
     if libnode_is_device_code(node, state, sdfg):
         return "pure"
     return "CUDA" if "CUDA" in impls else node.implementation
@@ -274,9 +268,7 @@ def canonicalize_set_fast_implementations(
     small_dim: int = SMALL_MATMUL_DIM,
     selects: Callable[[nodes.LibraryNode, SDFGState], bool] | None = None,
 ) -> None:
-    """Select every library node's fast implementation (:func:`canonicalize_fast_library_priority`), then the per-node
-    overrides below; a GEMM/MatMul whose every extent is a constant of at most ``small_dim`` takes the inlined
-    ``rowwise`` loop nest."""
+    """Select every library node's fast implementation (:func:`canonicalize_fast_library_priority`), then the per-node overrides below; a GEMM/MatMul whose every extent is a constant of at most ``small_dim`` takes the inlined ``rowwise`` loop nest."""
     if device == dtypes.DeviceType.GPU and selects is None:
         canonicalize_set_fast_implementations(
             sdfg, dtypes.DeviceType.CPU, small_dim, lambda node, state: libnode_on_host(node, state, sdfg)
@@ -384,10 +376,7 @@ def allocated_unconditionally(sdfg: SDFG, name: str) -> bool:
 
 
 def finalize_transient_storage(sdfg: SDFG, device: dtypes.DeviceType) -> None:
-    """Finalize the storage of a canonicalized (or vectorized) SDFG's transients, in place: map-body-local transients
-    shrink to the box they name, length-1 arrays become scalars, small constant-size scratch moves to registers,
-    independent top-level transients become persistent, map- and loop-scoped arrays are pinned to the stack on the CPU,
-    and device transients come from the stream-ordered pool on the GPU."""
+    """Finalize the storage of a canonicalized (or vectorized) SDFG's transients, in place: map-body-local transients shrink to the box they name, length-1 arrays become scalars, small constant-size scratch moves to registers, independent top-level transients become persistent, map- and loop-scoped arrays are pinned to the stack on the CPU, and device transients come from the stream-ordered pool on the GPU."""
     # Codegen cannot emit a call in an OpenMP loop header; the analyses before needed it in the range.
     HoistLoopRangeCalls().apply_pass(sdfg, {})
     # Before the length-one conversion and storage inference, so a per-iteration transient lands on one element.
@@ -450,13 +439,7 @@ def is_kernel_scope(node: nodes.Node) -> bool:
 
 
 def place_kernel_buffers_on_device(sdfg: SDFG) -> list[str]:
-    """Move to device memory every host transient array that only kernels and copies touch: one a kernel writes or
-    reads at its boundary while the access node sits in host code, as in the body of a map over a few blocks that
-    runs sequentially on the host and launches the maps inside it (a buffer MapFusion leaves between such a kernel
-    and the copy out of it). Left on the host, the kernel writes host memory (SC40 CUDA icon_velocity_tendencies:
-    an illegal memory access). An array host code also reads or writes (a tasklet, a library node) stays.
-
-    :returns: the moved arrays, as ``<sdfg name>.<array>``."""
+    """Move to device memory every host transient array that only kernels and copies touch: one a kernel writes or reads at its boundary while the access node sits in host code, as in the body of a map over a few blocks that runs sequentially on the host and launches the maps inside it (a buffer MapFusion leaves between such a kernel and the copy out of it)."""
     moved = []
     host_storages = (dtypes.StorageType.Default, dtypes.StorageType.CPU_Heap)
     for nested in sdfg.all_sdfgs_recursive():
@@ -493,8 +476,7 @@ def place_kernel_buffers_on_device(sdfg: SDFG) -> list[str]:
 
 
 def pool_gpu_transients(sdfg: SDFG) -> int:
-    """Allocate every device transient array (views and External ones excepted) from the stream-ordered memory
-    pool; returns how many containers were marked."""
+    """Allocate every device transient array (views and External ones excepted) from the stream-ordered memory pool; returns how many containers were marked."""
     marked = 0
     for nested in sdfg.all_sdfgs_recursive():
         for desc in nested.arrays.values():
@@ -521,8 +503,7 @@ def outermost_map(state: SDFGState, node: nodes.Node) -> nodes.EntryNode | None:
 
 
 def force_map_scoped_registers(sdfg: SDFG, in_map: bool = False) -> int:
-    """Pin every transient array allocated inside a map body to ``StorageType.Register(force=True)``: it lives for one
-    iteration, and unforced, codegen moves a symbolically sized one to the heap."""
+    """Pin every transient array allocated inside a map body to ``StorageType.Register(force=True)``: it lives for one iteration, and unforced, codegen moves a symbolically sized one to the heap."""
     homes: dict[str, set[tuple[SDFGState, nodes.EntryNode | None]]] = {}
     pinned = 0
     for state in sdfg.states():
@@ -569,8 +550,7 @@ def force_registers(sdfg: SDFG, host_only: bool = False) -> int:
 
 
 def force_loop_scoped_registers(sdfg: SDFG, sdfgs: list[SDFG] | None = None) -> int:
-    """Take every transient array a sequential loop allocates once per iteration off the per-iteration heap: one of a
-    size fixed on entry to the program is allocated once per call, every other one becomes a stack VLA."""
+    """Take every transient array a sequential loop allocates once per iteration off the per-iteration heap: one of a size fixed on entry to the program is allocated once per call, every other one becomes a stack VLA."""
     moved = 0
     for sd in sdfg.all_sdfgs_recursive() if sdfgs is None else sdfgs:
         homes: dict[str, set[SDFGState]] = {}
@@ -625,8 +605,7 @@ def vector_operands(state: SDFGState, node: nodes.LibraryNode) -> bool:
 
 
 def expand_gathered_dots(sdfg: SDFG) -> int:
-    """Expand each DOT a map of its own state feeds, then fuse that map into the product: a gathered operand has a
-    per-row extent no kernel may allocate, and the expanded register sum takes the gather into the multiply."""
+    """Expand each DOT a map of its own state feeds, then fuse that map into the product: a gathered operand has a per-row extent no kernel may allocate, and the expanded register sum takes the gather into the multiply."""
     count = 0
     while True:
         found = next(
@@ -659,8 +638,7 @@ def expand_gathered_dots(sdfg: SDFG) -> int:
 
 
 def recompute_fuse_for_gpu(sdfg: SDFG) -> int:
-    """Fuse producer->consumer map chains into one map recomputing each intermediate in registers (``OTFMapFusion`` to
-    fixpoint): on the device the intermediates' global-memory round trips bound the time."""
+    """Fuse producer->consumer map chains into one map recomputing each intermediate in registers (``OTFMapFusion`` to fixpoint): on the device the intermediates' global-memory round trips bound the time."""
     # The offload validates once at its end. A producer the consumer reads at every iteration of one of its axes
     # stays a map of its own: fused, it would undo what loop-invariant code motion hoisted (QE ``addusxx_g``'s phase
     # ``eigqts(na)``, a sine and a cosine per atom, recomputed by every thread of every species).
@@ -670,8 +648,7 @@ def recompute_fuse_for_gpu(sdfg: SDFG) -> int:
 
 
 def unroll_short_loops(sdfg: SDFG) -> None:
-    """Fully unroll every constant-trip loop of at most ``optimizer.canonicalization.unroll_limit`` iterations
-    (``ShortLoopUnroll``), in every SDFG, the innermost first."""
+    """Fully unroll every constant-trip loop of at most ``optimizer.canonicalization.unroll_limit`` iterations (``ShortLoopUnroll``), in every SDFG, the innermost f."""
     for nested in reversed(list(sdfg.all_sdfgs_recursive())):
         ShortLoopUnroll().apply_pass(nested, {})
     # A copy reads its tables at a literal index, its guard too: the copies a guard rules out go before the indices
@@ -683,13 +660,7 @@ def unroll_short_loops(sdfg: SDFG) -> None:
 
 
 def offload_to_gpu(sdfg: SDFG, validate: bool = False, tile_programs: bool = False, specialize: bool = True) -> None:
-    """Move a canonicalized SDFG onto the GPU, in place. A map the caller made ``Sequential`` around maps stays a host
-    loop, the maps inside it the kernels, and so does a map over a small extent (:func:`small_maps`).
-
-    :param specialize: ``False`` offloads only: storage, the device move and the extents a kernel needs to own its
-                       buffers, with no GPU rewrite and the default block size (pass the same to
-                       :func:`finalize_for_target`).
-    """
+    """Move a canonicalized SDFG onto the GPU, in place."""
     Config.set("compiler", "cuda", "max_concurrent_streams", value=-1)
     if specialize:
         unroll_short_loops(sdfg)
@@ -779,8 +750,7 @@ def specialize_after_offload(sdfg: SDFG, tile_programs: bool) -> None:
 
 
 def assert_offloaded(sdfg: SDFG) -> None:
-    """Raise unless ``sdfg`` has a ``GPU_Device`` map or a ``GPU_Global`` array: finalizing a host graph for the GPU
-    would yield a CPU graph with a GPU label."""
+    """Raise unless ``sdfg`` has a ``GPU_Device`` map or a ``GPU_Global`` array: finalizing a host graph for the GPU would yield a CPU graph with a GPU label."""
     offloadable = False
     for node, _ in sdfg.all_nodes_recursive():
         if isinstance(node, nodes.MapEntry) and node.map.schedule == dtypes.ScheduleType.GPU_Device:
@@ -801,8 +771,7 @@ def assert_offloaded(sdfg: SDFG) -> None:
 
 
 def assert_no_nested_parallel_maps(sdfg: SDFG, device: dtypes.DeviceType) -> None:
-    """Raise when a map or library node on the device's parallel schedule (``CPU_Multicore``, ``GPU_Device``) sits
-    inside a map of the same schedule, across nested SDFGs: only top-level maps parallelize."""
+    """Raise when a map or library node on the device's parallel schedule (``CPU_Multicore``, ``GPU_Device``) sits inside a map of the same schedule, across nested SDFGs: only top-level maps parallelize."""
     parallel = dtypes.ScheduleType.GPU_Device if device == dtypes.DeviceType.GPU else dtypes.ScheduleType.CPU_Multicore
     for node, state in sdfg.all_nodes_recursive():
         if isinstance(node, nodes.MapEntry):
@@ -824,21 +793,13 @@ def assert_no_nested_parallel_maps(sdfg: SDFG, device: dtypes.DeviceType) -> Non
 
 
 def codegen_aids(sdfg: SDFG, device: dtypes.DeviceType) -> None:
-    """Rewrites that reshape only the code a compiler sees: on the CPU, a parallel map's per-element ``if``/``else``
-    becomes selects (``IfConvertParallelMapBodies``)."""
+    """Rewrites that reshape only the code a compiler sees: on the CPU, a parallel map's per-element ``if``/``else`` becomes selects (``IfConvertParallelMapBodies``)."""
     if device == dtypes.DeviceType.CPU:
         IfConvertParallelMapBodies().apply_pass(sdfg, {})
 
 
 def finalize_for_target(sdfg: SDFG, target: str = "cpu", validate: bool = False, specialize: bool = True) -> SDFG:
-    """Apply the performance tail to a canonicalized ``sdfg``, in place: the target's specialization, fast library
-    implementations (expanded at codegen) and transient storage.
-
-    :param specialize: ``False`` yields the unspecialized form: default schedules (top-level maps parallel, nested
-                       ones sequential), the fast library implementations and the transient storage, with no CPU or
-                       GPU specialization pass, so an array scatter stays a WCR the code generator lowers to
-                       atomics. On the GPU, offload with the same flag (:func:`offload_to_gpu`).
-    """
+    """Apply the performance tail to a canonicalized ``sdfg``, in place: the target's specialization, fast library implementations (expanded at codegen) and transient storage."""
     if target not in TARGET_DEVICE:
         raise ValueError(f"target must be one of {sorted(TARGET_DEVICE)}; got {target!r}")
 
@@ -901,8 +862,7 @@ def finalize_stages(sdfg: SDFG, device: dtypes.DeviceType, specialize: bool = Tr
 
 
 def specialize_schedules(sdfg: SDFG, device: dtypes.DeviceType) -> None:
-    """The target's specialization passes of :func:`finalize_stages`, which decide the schedules the library
-    selection then reads."""
+    """The target's specialization passes of :func:`finalize_stages`, which decide the schedules the library selection then reads."""
     from dace.transformation.passes.gpu_specialization.gate_inner_loop_scatter_guards import (
         GateInnerLoopScatterGuards,
     )

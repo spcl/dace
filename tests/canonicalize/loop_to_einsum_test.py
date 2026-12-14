@@ -1,5 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
-"""Unit tests for the ``LoopToEinsum`` canonicalization pass.
+"""Unit tests for the scalar contraction lift (``LiftContractions``' scalar row).
 
 The pass lifts a contraction loop nest (matvec / transposed matvec / matmul) to a
 single ``Einsum`` library node, and a pure matrix-transpose nest to a
@@ -32,7 +32,6 @@ from dace.sdfg.state import LoopRegion
 from dace.transformation.dataflow.map_for_loop import MapToForLoop
 from dace.transformation.dataflow.wcr_conversion import WCRToAugAssign
 from dace.transformation.passes.canonicalize.idiom_recognition.lift_contractions import LiftContractions
-from dace.transformation.passes.canonicalize.idiom_recognition.loop_to_einsum import LoopToEinsum
 from dace.transformation.passes.canonicalize.symmetrize import LiftSymmetrize
 from dace.transformation.passes.pattern_matching import PatternMatchAndApplyRepeated
 
@@ -191,7 +190,7 @@ def test_matvec_lifts():
     """``y[i] += A[i,j]*x[j]`` lifts to one Einsum (``ij,j->i`` = A@x); the loop
     nest is gone and the result matches numpy."""
     sdfg = matvec.to_sdfg(simplify=True)
-    LoopToEinsum().apply_pass(sdfg, {})
+    LiftContractions().apply_pass(sdfg, {})
     assert _n_einsum(sdfg) == 1, "the matvec nest must lift to exactly one Einsum node"
     assert _n_loops(sdfg) == 0, "no sequential loop should remain"
     sdfg.validate()
@@ -206,7 +205,7 @@ def test_matvec_lifts():
 def test_transposed_matvec_lifts():
     """``y[j] += A[i,j]*x[i]`` lifts to one Einsum (``ij,i->j`` = A^T@x)."""
     sdfg = transposed_matvec.to_sdfg(simplify=True)
-    LoopToEinsum().apply_pass(sdfg, {})
+    LiftContractions().apply_pass(sdfg, {})
     assert _n_einsum(sdfg) == 1, "the transposed-matvec nest must lift to exactly one Einsum node"
     assert _n_loops(sdfg) == 0, "no sequential loop should remain"
     sdfg.validate()
@@ -221,7 +220,7 @@ def test_transposed_matvec_lifts():
 def test_matmul_lifts():
     """``C[i,j] += A[i,k]*B[k,j]`` lifts to one Einsum (``ij,jk->ik`` = A@B)."""
     sdfg = matmul.to_sdfg(simplify=True)
-    LoopToEinsum().apply_pass(sdfg, {})
+    LiftContractions().apply_pass(sdfg, {})
     assert _n_einsum(sdfg) == 1, "the matmul nest must lift to exactly one Einsum node"
     assert _n_loops(sdfg) == 0, "no sequential loop should remain"
     sdfg.validate()
@@ -237,7 +236,7 @@ def test_transpose_lifts():
     """``B[i,j] = A[j,i]`` lifts to one Transpose node; result is bit-exact vs A.T
     (a pure copy reorders nothing)."""
     sdfg = matrix_transpose.to_sdfg(simplify=True)
-    LoopToEinsum().apply_pass(sdfg, {})
+    LiftContractions().apply_pass(sdfg, {})
     assert _n_transpose(sdfg) == 1, "the transpose nest must lift to exactly one Transpose node"
     assert _n_einsum(sdfg) == 0, "a transpose is not a contraction -- no Einsum"
     assert _n_loops(sdfg) == 0, "no sequential loop should remain"
@@ -255,7 +254,7 @@ def test_non_contraction_noop():
     / Transpose is emitted, the loop is left intact, and it still runs correctly."""
     sdfg = elementwise.to_sdfg(simplify=True)
     loops_before = _n_loops(sdfg)
-    LoopToEinsum().apply_pass(sdfg, {})
+    LiftContractions().apply_pass(sdfg, {})
     assert _n_einsum(sdfg) == 0, "an elementwise loop must not lift to an Einsum"
     assert _n_transpose(sdfg) == 0, "an elementwise loop must not lift to a Transpose"
     assert _n_loops(sdfg) == loops_before, "the non-contraction loop must be left unchanged"
@@ -274,7 +273,7 @@ def test_reset_then_transposed_matvec_lifts():
     lift to one Einsum that FOLDS onto the reset value (beta=1), giving A^T@t. The
     reset loop is not a contraction and is left alone."""
     sdfg = reset_then_transposed_matvec.to_sdfg(simplify=True)
-    LoopToEinsum().apply_pass(sdfg, {})
+    LiftContractions().apply_pass(sdfg, {})
     einsums = [n for n, _ in sdfg.all_nodes_recursive() if isinstance(n, Einsum)]
     assert len(einsums) == 1, "the transposed matvec must lift to exactly one Einsum node"
     assert einsums[0].einsum_str == "ij,i->j"
@@ -299,10 +298,10 @@ def test_atax_style_outer_axis_accumulate_lifts():
     writer -- that is the correct ``+=`` semantics (beta=0 would drop a nonzero caller y)."""
     sdfg = outer_axis_accumulate.to_sdfg(simplify=True)
     # Reproduce the reduce-stage de-WCR (-> direct tasklet->tasklet edge) and the
-    # map->loop lowering that precede the loop_to_x stage LoopToEinsum runs in.
+    # map->loop lowering that precede the lift stage the scalar row runs in.
     PatternMatchAndApplyRepeated([WCRToAugAssign()]).apply_pass(sdfg, {})
     sdfg.apply_transformations_repeated(MapToForLoop, validate=False, validate_all=False)
-    LoopToEinsum().apply_pass(sdfg, {})
+    LiftContractions().apply_pass(sdfg, {})
     einsums = [n for n, _ in sdfg.all_nodes_recursive() if isinstance(n, Einsum)]
     assert len(einsums) == 1, "the outer-axis transposed matvec must lift to exactly one Einsum node"
     assert einsums[0].einsum_str == "ij,i->j"
@@ -323,7 +322,7 @@ def test_alpha_scaled_matmul_lifts():
     ``alpha``, collected across the SPLIT product tasklets the frontend emits
     (``__tmp0 = 2.5*A``; ``__tmp1 = __tmp0*B``) rather than one fused tasklet."""
     sdfg = alpha_matmul.to_sdfg(simplify=True)
-    LoopToEinsum().apply_pass(sdfg, {})
+    LiftContractions().apply_pass(sdfg, {})
     einsums = [n for n, _ in sdfg.all_nodes_recursive() if isinstance(n, Einsum)]
     assert len(einsums) == 1, "the alpha-scaled matmul must lift to exactly one Einsum node"
     assert einsums[0].einsum_str == "ij,jk->ik"
@@ -341,7 +340,7 @@ def test_alpha_scaled_matmul_lifts():
 def test_4d_tensor_contraction_lifts():
     """A 4-D nest whose contracted axis is the INNERMOST of four: ``ijl,lk->ijk``."""
     sdfg = tensor_contraction.to_sdfg(simplify=True)
-    LoopToEinsum().apply_pass(sdfg, {})
+    LiftContractions().apply_pass(sdfg, {})
     einsums = [n for n, _ in sdfg.all_nodes_recursive() if isinstance(n, Einsum)]
     assert len(einsums) == 1, "the 4-D contraction must lift to exactly one Einsum node"
     assert einsums[0].einsum_str == "ijk,kl->ijl"
@@ -360,7 +359,7 @@ def test_map_form_contraction_lifts():
     no LoopRegion anywhere. The nest is still recognised and the map scope is replaced
     in place."""
     sdfg = map_matmul.to_sdfg(simplify=True)
-    LoopToEinsum().apply_pass(sdfg, {})
+    LiftContractions().apply_pass(sdfg, {})
     einsums = [n for n, _ in sdfg.all_nodes_recursive() if isinstance(n, Einsum)]
     assert len(einsums) == 1, "the map-form contraction must lift to exactly one Einsum node"
     assert einsums[0].einsum_str == "ij,jk->ik"
@@ -379,7 +378,7 @@ def test_map_form_contraction_lifts():
 def test_mixed_loop_and_map_contraction_lifts():
     """A loop wrapping a map: the axes come from BOTH constructs and form one nest."""
     sdfg = mixed_loop_map_matmul.to_sdfg(simplify=True)
-    LoopToEinsum().apply_pass(sdfg, {})
+    LiftContractions().apply_pass(sdfg, {})
     einsums = [n for n, _ in sdfg.all_nodes_recursive() if isinstance(n, Einsum)]
     assert len(einsums) == 1, "the mixed loop+map nest must lift to exactly one Einsum node"
     assert einsums[0].einsum_str == "ij,jk->ik"
@@ -406,7 +405,7 @@ def test_refused_shapes(program, reason):
     ``LiftContractions``' rank-k row claims earlier in the pipeline."""
     sdfg = program.to_sdfg(simplify=True)
     loops_before = _n_loops(sdfg)
-    LoopToEinsum().apply_pass(sdfg, {})
+    LiftContractions().apply_pass(sdfg, {})
     assert _n_einsum(sdfg) == 0, reason
     assert _n_transpose(sdfg) == 0, reason
     assert _n_loops(sdfg) == loops_before, "the refused nest must be left untouched"
@@ -415,7 +414,7 @@ def test_refused_shapes(program, reason):
 
 def test_a_subtracting_contraction_is_lifted_with_a_negative_alpha():
     sdfg = subtracting_matmul.to_sdfg(simplify=True)
-    LoopToEinsum().apply_pass(sdfg, {})
+    LiftContractions().apply_pass(sdfg, {})
     assert _n_einsum(sdfg) == 1
     rng = np.random.default_rng(0)
     A, B, C = (rng.random((7, 7)) for name in "ABC")
@@ -444,7 +443,7 @@ def test_ordering_memlet_is_not_a_prior_writer():
     last = list(sdfg.states())[-1]
     last.add_edge(next(iter(last.data_nodes())), None, last.add_access("Eacc"), None, dace.Memlet())
 
-    assert LoopToEinsum().apply_pass(sdfg, {}) == 1
+    assert LiftContractions().apply_pass(sdfg, {}) == 1
     betas = [nd.beta for nd, _ in sdfg.all_nodes_recursive() if isinstance(nd, Einsum)]
     assert betas == [0.0], f"ordering memlet was read as a prior writer: beta={betas}"
     sdfg.validate()
@@ -472,7 +471,7 @@ def test_map_form_lift_refuses_a_boundary_ordering_memlet():
     state.add_edge(anchor, None, me, None, dace.Memlet())
     sdfg.validate()
 
-    assert LoopToEinsum().apply_pass(sdfg, {}) is None, "the lift must decline"
+    assert LiftContractions().apply_pass(sdfg, {}) is None, "the lift must decline"
     assert _n_einsum(sdfg) == 0
     assert state.edges_between(anchor, me), "the ordering memlet must survive the refusal"
     sdfg.validate()
@@ -497,9 +496,7 @@ def transpose4(A: dace.float64[4, 4], B: dace.float64[4, 4]):
             B[i, j] = A[j, i]
 
 
-@pytest.mark.parametrize(
-    "prog, lift", [(symmetrize4, LiftSymmetrize), (transpose4, LiftContractions), (transpose4, LoopToEinsum)]
-)
+@pytest.mark.parametrize("prog, lift", [(symmetrize4, LiftSymmetrize), (transpose4, LiftContractions)])
 def test_a_nest_in_a_nested_sdfg_is_lifted_over_the_nested_sdfgs_own_arrays(prog, lift):
     """The lift reads the nested SDFG's descriptors, not same-named ones of its parent. The connectors bind
     differently named outer containers (No-View lets only the name differ), so a parent lookup finds nothing."""
@@ -541,7 +538,7 @@ def test_a_transpose_of_the_leading_block_is_not_lifted_to_a_whole_matrix_transp
     expected = B.copy()
     expected[:3, :3] = A[:3, :3].T
 
-    LoopToEinsum().apply_pass(sdfg, {})
+    LiftContractions().apply_pass(sdfg, {})
 
     assert _n_transpose(sdfg) == 0
     sdfg(A=A, B=B, N=3, M=5)
@@ -564,7 +561,7 @@ def test_a_contraction_over_part_of_its_output_keeps_the_rest():
     expected[:4, :3] += A[:4, :4] @ B[:4, :3]
 
     sdfg = partial_matmul.to_sdfg(simplify=True)
-    LoopToEinsum().apply_pass(sdfg, {})
+    LiftContractions().apply_pass(sdfg, {})
 
     assert _n_einsum(sdfg) == 1
     sdfg(C=C, A=A, B=B, N=5, M=4)
@@ -582,7 +579,7 @@ def test_a_coefficient_read_from_the_output_is_no_contraction():
                     C[i, j] += C[0, 0] * A[i, k] * B[k, j]
 
     sdfg = self_scaled.to_sdfg(simplify=True)
-    LoopToEinsum().apply_pass(sdfg, {})
+    LiftContractions().apply_pass(sdfg, {})
     assert _n_einsum(sdfg) == 0
 
 
@@ -606,7 +603,7 @@ def test_a_copy_above_the_innermost_map_keeps_the_nest():
         external_edges=True,
         input_nodes={"tmp": tmp},
     )
-    assert not LoopToEinsum().apply_pass(sdfg, {})
+    assert not LiftContractions().apply_pass(sdfg, {})
 
 
 @dace.program
@@ -627,7 +624,7 @@ def test_a_contraction_under_an_enclosing_loop_lifts_and_keeps_accumulating():
         x_ref[0] += 1
         want += A @ x_ref
     sdfg = matvec_in_a_time_loop.to_sdfg(simplify=True)
-    assert LoopToEinsum().apply_pass(sdfg, {}) == 1
+    assert LiftContractions().apply_pass(sdfg, {}) == 1
     sdfg(A=A, x=x, y=y, N=n, M=m)
     assert np.allclose(y, want)
 
@@ -668,7 +665,7 @@ def test_a_contraction_of_a_conjugated_operand_lifts_to_one_einsum(side: str):
     copy of the operand, not a loop nest around a complex multiply."""
     prog = conjugate_left_overlap if side == "left" else conjugate_right_overlap
     sdfg = prog.to_sdfg(simplify=True)
-    assert LoopToEinsum().apply_pass(sdfg, {}) == 1
+    assert LiftContractions().apply_pass(sdfg, {}) == 1
     assert sum(isinstance(n, Einsum) for n, owner in sdfg.all_nodes_recursive()) == 1
     assert not any(isinstance(r, LoopRegion) for r in sdfg.all_control_flow_regions(recursive=True))
     n, m = 5, 9
@@ -682,7 +679,7 @@ def test_a_contraction_of_a_conjugated_operand_lifts_to_one_einsum(side: str):
 def test_a_conjugate_transpose_is_no_transpose():
     """``B[i, j] = conj(A[j, i])`` is not a ``Transpose``: lifting it as one would drop the conjugate."""
     sdfg = conjugate_transpose.to_sdfg(simplify=True)
-    LoopToEinsum().apply_pass(sdfg, {})
+    LiftContractions().apply_pass(sdfg, {})
     assert not any(isinstance(n, Transpose) for n, owner in sdfg.all_nodes_recursive())
     a, other = complex_operands(4, 4)
     b = np.zeros((4, 4), dtype=np.complex128)

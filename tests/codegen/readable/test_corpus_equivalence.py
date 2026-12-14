@@ -4,7 +4,7 @@
 For each curated kernel from the polybench, tsvc and tsvc_2_5 corpora:
 
 1. build a fresh SDFG through the corpus loader,
-2. apply the standard pipeline ``simplify`` + ``LoopToMap`` + ``MapFusion``
+2. apply the standard pipeline ``simplify`` + ``LoopToMap`` + ``MapFusionVertical``
    (plus ``apply_gpu_transformations`` for the GPU target),
 3. compile + run it under ``compiler.cpu.implementation = legacy`` and again
    under ``experimental``, on the SAME inputs,
@@ -30,7 +30,7 @@ import copy
 import pytest
 
 import dace
-from dace.transformation.dataflow import MapFusion
+from dace.transformation.dataflow import MapFusionVertical
 from dace.transformation.interstate import LoopToMap
 from tests.codegen.readable.conftest import (
     EXPERIMENTAL,
@@ -65,14 +65,14 @@ CASES = (
 
 
 def apply_pipeline(sdfg, target):
-    """Standard optimization pipeline: ``simplify`` + ``LoopToMap`` + ``MapFusion`` +
-    length-1-array -> scalar (transient single-element buffers, incl. (1, 1) MapFusion
+    """Standard optimization pipeline: ``simplify`` + ``LoopToMap`` + ``MapFusionVertical`` +
+    length-1-array -> scalar (transient single-element buffers, incl. (1, 1) MapFusionVertical
     scratch), applied to BOTH code generators so the comparison isolates the codegen."""
     from dace.transformation.passes.length_one_array_scalar_conversion import ConvertLengthOneArraysToScalars
 
     sdfg.simplify()
     sdfg.apply_transformations_repeated(LoopToMap)
-    sdfg.apply_transformations_repeated(MapFusion)
+    sdfg.apply_transformations_repeated(MapFusionVertical)
     ConvertLengthOneArraysToScalars(single_element=True).apply_pass(sdfg, {})
     sdfg.simplify()
     if target == "gpu":

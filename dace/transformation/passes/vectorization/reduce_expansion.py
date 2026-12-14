@@ -1,21 +1,9 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
 """``"vectorized"`` implementation for the standard ``Reduce`` library node.
 
-The vectorization pipeline lifts a recognised accumulator pattern into a
-``dace.libraries.standard.nodes.Reduce`` with ``implementation="vectorized"``;
-this module registers that implementation. :class:`ExpandReduceVectorized` is a
-schedule-aware dispatcher (single ``ExpandTransformation``, as the DaCe library
-API requires):
-
-- ``Sequential`` / ``Default`` -> vectorized sequential reduction (per-lane
-  vector accumulator folded by one ``horizontal_reduce_<op>`` intrinsic).
-- ``CPU_Multicore`` -> :class:`ExpandReduceOpenMP`; its
-  ``#pragma omp parallel for reduction(...)`` owns per-thread accumulators +
-  cross-thread combine (thread count = OpenMP runtime concern,
-  ``omp_get_max_threads()``, never an SDFG symbol; no manual ``M/NUM_CORES`` tiling).
-- Any other schedule (GPU, MPI, Snitch, ...) or unsupported reduction op -> raise
-  ``NotImplementedError``. An unexpected schedule or a non-associative / custom
-  reduction must surface, not be silently mis-lowered.
+Schedule-aware dispatcher: Sequential/Default -> vectorized sequential fold;
+CPU_Multicore -> OpenMP expansion; any other schedule or unsupported op raises
+instead of mis-lowering.
 """
 
 from collections.abc import Callable

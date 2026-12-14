@@ -288,7 +288,7 @@ def reads_data(value, owner: SDFG) -> bool:
     return bool(free_symbol_names(value) & set(owner.arrays))
 
 
-def consistent_bindings(sd: SDFG) -> dict[str, str | None]:
+def consistent_bindings(sd: SDFG | ControlFlowRegion) -> dict[str, str | None]:
     """Every symbol ``sd``'s interstate edges bind, mapped to the RHS all its binding edges agree
     on -- or ``None`` where they disagree or the binding is self-referential (``i = i + 1``).
 

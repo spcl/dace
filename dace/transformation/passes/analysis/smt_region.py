@@ -60,7 +60,9 @@ class RegionEncoder:
     def __init__(self, loop: LoopRegion, step: StepSlice, width: int = smt_body.DEFAULT_WIDTH):
         sdfg = loop.sdfg
         self.values = step.values
-        self.arrays = {name: sdfg.arrays[name] for name in step.tables | (step.values & sdfg.arrays.keys())}
+        self.arrays = {
+            name: sdfg.arrays[name] for name in step.tables | (step.values & sdfg.arrays.keys()) if name in sdfg.arrays
+        }
         self.symbols = {loop.loop_variable: dtypes.int64, **sdfg.symbols}
         self.iterate = loop.loop_variable
         self.width = width

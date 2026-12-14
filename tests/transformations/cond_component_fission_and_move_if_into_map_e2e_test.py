@@ -6,7 +6,7 @@ in a subset of dimensions.
 * :class:`DistributeLoops` (a ``ppl.Pass``) replicates a
   MapFission-blocking guarding conditional once per independent output so the
   surrounding map can subsequently fission.
-* :class:`MoveIfIntoMap` (a ``PatternTransformation``) pushes a map-invariant
+* Row 3 of ``NormalizeGuards`` (the guard sink) pushes a map-invariant
   guard into the map scope, and must refuse to hoist a guard that depends on
   the map index.
 
@@ -23,7 +23,7 @@ import numpy as np
 import dace
 from dace.sdfg.nodes import MapEntry, NestedSDFG
 from dace.sdfg.state import ConditionalBlock
-from dace.transformation.interstate.move_if_into_map import MoveIfIntoMap
+from dace.transformation.passes.canonicalize.guards import NormalizeGuards
 from dace.transformation.passes.canonicalize.loop_distribution import DistributeLoops
 
 N = dace.symbol("N")
@@ -259,12 +259,12 @@ def test_conditional_component_fission_three_outputs():
         np.testing.assert_allclose(got_g, exp_g, rtol=1e-12, err_msg=f"g mismatch active={active_val}")
 
 
-# B) MoveIfIntoMap
+# B) Row 3 guard sink
 
 
 def test_move_if_into_map_contract_on_frontend_shape():
-    """``MoveIfIntoMap`` is a *mid-pipeline interstate* pass: its
-    ``can_be_applied`` requires the ``ConditionalBlock`` to already sit in a
+    """The row-3 guard sink is a *mid-pipeline* pass: its match requires
+    the ``ConditionalBlock`` to already sit in a
     NestedSDFG whose enclosing state's entry is a ``MapEntry`` (a shape
     earlier canonicalize stages build), so it is a provable **no-op** on the
     raw Python-frontend shape ``if c: for i,k in dace.map: ...`` (the guard
@@ -280,9 +280,9 @@ def test_move_if_into_map_contract_on_frontend_shape():
     sdfg.validate()
     assert _top_level_conditional_blocks(sdfg) >= 1
 
-    applied = sdfg.apply_transformations_repeated(MoveIfIntoMap)
+    applied = NormalizeGuards().sink_guards_to_maps(sdfg)
     assert applied == 0, (
-        "MoveIfIntoMap must refuse the top-level frontend shape "
+        "The row-3 sink must refuse the top-level frontend shape "
         f"(guard not yet inside a map's NestedSDFG), got {applied}"
     )
     sdfg.validate()
@@ -297,7 +297,7 @@ def test_move_if_into_map_contract_on_frontend_shape():
 
 
 def test_move_if_into_map_index_dependent_does_not_hoist():
-    """The guard depends on the map index (``i % 2 == 0``): MoveIfIntoMap
+    """The guard depends on the map index (``i % 2 == 0``): the row-3 sink
     must NOT hoist it over/out of the index-defining map. The guard stays
     inside the map and the kernel remains numerically correct."""
     n, l = 12, 4
@@ -308,11 +308,10 @@ def test_move_if_into_map_index_dependent_does_not_hoist():
     sdfg = move_if_index_dependent.to_sdfg(simplify=True)
     sdfg.validate()
 
-    # The guard reads the outer map index; MoveIfIntoMap's invariance guard
-    # must reject the match (it would be unsound to evaluate ``i % 2`` once
-    # outside the per-iteration body).
-    applied = sdfg.apply_transformations_repeated(MoveIfIntoMap)
-    assert applied == 0, f"MoveIfIntoMap must NOT hoist an index-dependent guard, got {applied}"
+    # The guard reads the outer map index; the sink's match must reject it
+    # (it would be unsound to evaluate ``i % 2`` once outside the per-iteration body).
+    applied = NormalizeGuards().sink_guards_to_maps(sdfg)
+    assert applied == 0, f"The row-3 sink must NOT hoist an index-dependent guard, got {applied}"
     sdfg.validate()
 
     # The guard must remain inside the index-defining map scope.

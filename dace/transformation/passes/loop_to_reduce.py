@@ -42,8 +42,6 @@ from dace.sdfg.state import (
 )
 from dace.sdfg.utils import enclosing_loops, innermost_loop
 from dace.symbolic import Subscript
-from dace.transformation import pass_pipeline as ppl
-from dace.transformation import transformation as xf
 from dace.transformation.dataflow.wcr_conversion import AugAssignToWCR, sole_access
 from dace.transformation.interstate.loop_to_map import (
     exact_accesses,
@@ -121,95 +119,46 @@ class _Reduction(NamedTuple):
     array_subset: subsets.Subset
 
 
-@properties.make_properties
-@xf.explicit_cf_compatible
-class LoopToReduce(ppl.Pass):
-    """Lift scalar-accumulator loops to Reduction library nodes."""
+def lift_scalar_reductions(
+    sdfg: SDFG, permissive: bool = False, prefer: str = "reduce-libnode", only: list[LoopRegion] | None = None
+) -> int | None:
+    """Lift scalar-accumulator loops to ``Reduce`` nodes or WCR-scalar loops.
 
-    permissive = properties.Property(
-        dtype=bool,
-        default=False,
-        category="Applicability",
-        desc="Enable extractors that make semantic assumptions about input "
-        "data (e.g. the ``any``/``all`` conditional-const-assign pattern "
-        "which assumes the guard array is 0/1-valued).",
-    )
+    :returns: The number of reductions lifted, zero for a distributing-only rewrite, or ``None`` for no change.
+    """
+    count = 0
+    selected = None if only is None else {id(loop) for loop in only}
+    if selected is not None and not selected:
+        return None
+    # One loop per accumulator first: the matcher takes one update per loop.
+    # shortcut: not under ``only``, whose loop ids a split would replace; distribute there too if a segment needs it.
+    distributed = distribute_accumulator_loops(sdfg) if selected is None else 0
+    # The matcher reads the facts of each loop's SDFG; they are derived once per SDFG between lifts
+    with memoize_facts(sdfg):
+        # Innermost first: an outer loop whose body is the ``Reduce`` its inner loop became widens that ``Reduce``
+        for node, parent in reversed(list(sdfg.all_nodes_recursive())):
+            if not isinstance(node, LoopRegion) or (selected is not None and id(node) not in selected):
+                continue
+            info = _extract(node, _owner_sdfg(parent), permissive=permissive)
+            if info is None:
+                continue
+            with memoize_facts(sdfg, active=False):
+                if prefer == "wcr-scalar":
+                    # Lift even a pinned (nested) reduction; ``_lift_wcr_scalar`` carries the pin
+                    # onto the new loop so the downstream ``LoopToMap`` keeps it sequential.
+                    _lift_wcr_scalar(parent, node, info)
+                else:
+                    _lift(parent, node, info)
+            forget_all_facts(sdfg)
+            count += 1
 
-    prefer = properties.Property(
-        dtype=str,
-        default="reduce-libnode",
-        choices=("reduce-libnode", "wcr-scalar"),
-        desc="Emission strategy. ``reduce-libnode`` (default) emits a single "
-        "``Reduce`` library node; ``wcr-scalar`` keeps a LoopRegion that "
-        "accumulates into a transient scalar with WCR, plus init + writeback "
-        "states. The wcr-scalar form lets downstream ``LoopToMap`` parallelize "
-        "the loop into a Map+WCR-on-scalar shape that the WCR codegen lowers "
-        "to ``#pragma omp parallel for reduction(op:scalar)`` -- the right "
-        "lowering for accumulator ops the ``Reduce`` libnode cannot express.",
-    )
-
-    def __init__(self, permissive: bool = False, prefer: str = "reduce-libnode", only: list | None = None):
-        super().__init__()
-        self.permissive = permissive
-        self.prefer = prefer
-        # When given, only these loops are candidates (the segments a split left behind).
-        self._only = only
-
-    def modifies(self) -> ppl.Modifies:
-        return ppl.Modifies.CFG | ppl.Modifies.Nodes | ppl.Modifies.Memlets
-
-    def should_reapply(self, modified: ppl.Modifies) -> bool:
-        return bool(modified & ppl.Modifies.CFG)
-
-    def apply_pass(self, sdfg: SDFG, _) -> int | None:
-        """Lift reduction loops to ``Reduce`` library nodes.
-
-        :returns: The number of reductions lifted, or ``None`` when none was and no loop was split -- in which
-                  case the SDFG is left untouched.
-
-        ``apply_pass`` returning ``None`` means "did not modify the SDFG", and callers act
-        on it: the pipeline skips its per-stage ``validate()`` and leaves ``self._modified``
-        alone, so cached analyses are reused and a ``FixedPointPipeline`` stops iterating.
-        The normalization the matcher needs therefore does NOT live here -- it is
-        :class:`~dace.transformation.passes.canonicalize.idiom_recognition.lift_preprocess.LiftPreprocess` (uniform augassign
-        bodies), which the canonicalization pipeline runs before this pass and which a direct
-        caller must run itself. The multi-tasklet shapes this matcher refuses belong to
-        :class:`RetargetWCRAccumulator`, run after. Mirrored in ``LoopToScan``.
-        """
-        count = 0
-        only = None if self._only is None else {id(loop) for loop in self._only}
-        if only is not None and not only:
-            return None
-        # One loop per accumulator first: the matcher takes one update per loop.
-        # shortcut: not under ``only``, whose loop ids a split would replace; distribute there too if a segment needs it.
-        distributed = distribute_accumulator_loops(sdfg) if only is None else 0
-        # The matcher reads the facts of each loop's SDFG; they are derived once per SDFG between lifts
-        with memoize_facts(sdfg):
-            # Innermost first: an outer loop whose body is the ``Reduce`` its inner loop became widens that ``Reduce``
-            for node, parent in reversed(list(sdfg.all_nodes_recursive())):
-                if not isinstance(node, LoopRegion) or (only is not None and id(node) not in only):
-                    continue
-                info = _extract(node, _owner_sdfg(parent), permissive=self.permissive)
-                if info is None:
-                    continue
-                with memoize_facts(sdfg, active=False):
-                    if self.prefer == "wcr-scalar":
-                        # Lift even a pinned (nested) reduction; ``_lift_wcr_scalar`` carries the pin
-                        # onto the new loop so the downstream ``LoopToMap`` keeps it sequential.
-                        _lift_wcr_scalar(parent, node, info)
-                    else:
-                        _lift(parent, node, info)
-                forget_all_facts(sdfg)
-                count += 1
-
-        if count > 0:
-            # Narrow memlets on the new ``Reduce`` libnode + read/write edges: lifting
-            # uses array-extent memlets, propagation collapses to the reduction-axis
-            # range so codegen / DCE see the tight subset.
-
-            propagate_memlets_sdfg(sdfg)
-        # A split that lifted nothing still changed the graph: 0, not ``None``
-        return count if count or distributed else None
+    if count > 0:
+        # Narrow memlets on the new ``Reduce`` libnode + read/write edges: lifting
+        # uses array-extent memlets, propagation collapses to the reduction-axis
+        # range so codegen / DCE see the tight subset.
+        propagate_memlets_sdfg(sdfg)
+    # A split that lifted nothing still changed the graph: 0, not ``None``
+    return count if count or distributed else None
 
 
 def writes_only_accumulators(loop: LoopRegion) -> bool:
@@ -287,31 +236,19 @@ def distribute_accumulator_loops(sdfg: SDFG) -> int:
     return count
 
 
-@xf.explicit_cf_compatible
-class AccumulatorCopyChainToWCR(ppl.Pass):
-    """Collapse each frontend accumulator copy chain into a single WCR write
-    (:func:`collapse_accumulator_chains`), then privatize the loop accumulators those writes leave into
-    transient scalars (:func:`retarget_wcr_accumulators`).
+def accumulator_copies_to_wcr(sdfg: SDFG) -> int | None:
+    """Collapse frontend accumulator copy chains, then privatize their WCR writes.
 
-    Run it after ``LoopToReduce(prefer='wcr-scalar')``, never before: the collapse destroys the augassign tasklet
-    shape that matcher claims, and a ``LoopToReduce`` after it mis-claims the interleaved two-accumulator shape.
+    This runs after scalar reductions in WCR-scalar mode: collapsing first destroys the update shape and mis-claims
+    interleaved accumulators.
+
+    :returns: The number of rewrites, or ``None`` if the SDFG was left untouched.
     """
-
-    CATEGORY: str = "Optimization Preparation"
-
-    def modifies(self) -> ppl.Modifies:
-        return ppl.Modifies.CFG | ppl.Modifies.Nodes | ppl.Modifies.Memlets
-
-    def should_reapply(self, _modified: ppl.Modifies) -> bool:
-        return False
-
-    def apply_pass(self, sdfg: SDFG, _) -> int | None:
-        """:returns: The number of rewrites, or ``None`` if the SDFG was left untouched."""
-        count = collapse_accumulator_chains(sdfg) + (retarget_wcr_accumulators(sdfg) or 0)
-        # After the chain matchers, which read the staging scalars this folds
-        if forward_element_stores(sdfg):
-            count += 1 + _augassign_to_wcr_per_state(sdfg) + (retarget_wcr_accumulators(sdfg) or 0)
-        return count or None
+    count = collapse_accumulator_chains(sdfg) + (retarget_wcr_accumulators(sdfg) or 0)
+    # After the chain matchers, which read the staging scalars this folds
+    if forward_element_stores(sdfg):
+        count += 1 + _augassign_to_wcr_per_state(sdfg) + (retarget_wcr_accumulators(sdfg) or 0)
+    return count or None
 
 
 def collapse_accumulator_chains(sdfg: SDFG) -> int:
@@ -334,8 +271,8 @@ def retarget_wcr_accumulators(sdfg: SDFG) -> int | None:
     """Privatize each loop's in-body WCR accumulator write into a transient scalar.
 
     Multi-tasklet ``compute then accumulate`` shapes (TSVC s313/vdotr ``dot[0] += a[i]*b[i]``, s4115 gather+sum)
-    do not match ``LoopToReduce``'s single-tasklet matcher, which refuses them by design (relaxing it would lift GEMM
-    contractions to a ``Reduce`` libnode, bypassing ``LiftEinsum``); this claims them, emitting the ``wcr-scalar``
+    do not match ``the scalar-reduction row``'s single-tasklet matcher, which refuses them by design (relaxing it would lift GEMM
+    contractions to a ``Reduce`` libnode, bypassing ``LiftContractions``); this claims them, emitting the ``wcr-scalar``
     shape ``LoopToMap`` lowers to an OpenMP ``reduction(op:scalar)`` clause. It needs the copy chains collapsed
     (:func:`collapse_accumulator_chains`).
 
@@ -995,7 +932,7 @@ def _augassign_to_wcr_per_state(sdfg: SDFG) -> int:
     final matchless round for parity: cheap here since it is the same direct walk, not VF2.
 
     ``permissive=False`` is required: permissive mode matches scan-shape bodies (TSVC
-    recurrence_down ``b[i] = b[i+1] + a[i]`` after ``LoopToScan``) as reductions and rewrites
+    recurrence_down ``b[i] = b[i+1] + a[i]`` after ``LiftScans``) as reductions and rewrites
     them to WCR writes later parallelised -> carried dependence lost, off-by-one. Pinned by
     the descending-recurrence value-preservation test.
     """
@@ -1333,7 +1270,8 @@ def _extract(loop: LoopRegion, sdfg: SDFG, permissive: bool = False) -> _Reducti
     # does NOT lift GEMM/tensor contractions: ``for k: c[i,j] += a[i,k] * b[k,j]`` gives
     # either 2 tasklets (Mul then Add) or 1 tasklet with 3 data inputs (acc + 2 gathers),
     # both refused -> contraction goes to ``LoopToMap`` + WCR, the canonical input for
-    # :class:`~dace.transformation.dataflow.lift_einsum.LiftEinsum` (``ik,kj->ij``).
+    # :class:`~dace.transformation.passes.canonicalize.idiom_recognition.lift_contractions.LiftContractions`
+    # (``ik,kj->ij``).
     # Relaxing the 2-input constraint without contraction-detection would silently turn
     # matmuls into ``Reduce`` libnodes, bypassing that BLAS path.
     if len(blocks) == 1 and isinstance(blocks[0], SDFGState):
@@ -1465,13 +1403,13 @@ def _extract(loop: LoopRegion, sdfg: SDFG, permissive: bool = False) -> _Reducti
         # the fold: the scalarised prefix-sum ``acc = acc + a[i]; a[i+1] = acc`` writes the
         # running value into ``a`` every step, and ``sum = sum + a[i]; b[i] = sum`` writes it
         # into ``b``. A single ``Reduce`` emits one final value, never the running sequence, so
-        # collapsing either shape drops the scan outputs -- leave it for LoopToScan. ``array`` is
+        # collapsing either shape drops the scan outputs -- leave it for LiftScans. ``array`` is
         # deliberately NOT exempt: the writeback into the folded array is exactly the scan tell
         # (surfaced once the pipeline stamps out intra-iteration scalar intermediates and inlines
         # NestedSDFGs, so a non-transient writeback is always a visible AccessNode here). Only the
         # accumulator (and its loop-local transient staging copy) may be written.
         # A pure reduction writes ONLY the accumulator; any OTHER write is a per-iteration output, and a
-        # single ``Reduce`` (one final value) would drop the running sequence -- leave it for LoopToScan.
+        # single ``Reduce`` (one final value) would drop the running sequence -- leave it for LiftScans.
         # Refuse when the body also:
         #   (a) writes any live (non-transient) array -- the scalarised prefix ``sum = sum + a[i];
         #       b[i] = sum`` and the writeback ``a[i+1] = c`` (881e55d79); or
@@ -1607,8 +1545,6 @@ def _extract(loop: LoopRegion, sdfg: SDFG, permissive: bool = False) -> _Reducti
 def _lift(parent: ControlFlowRegion, loop: LoopRegion, info: _Reduction):
     """Replace ``loop`` with a ``Reduce``. Data-descriptor accumulator -> write directly;
     symbol accumulator -> synthesize a transient scalar, seed from the symbol, assign back on exit."""
-    import dace
-
     root = _owner_sdfg(parent)
     facts = root.facts()
     fsyms = set(root.free_symbols)
@@ -1834,6 +1770,9 @@ def _extract_wcr_body(loop: LoopRegion, sdfg: SDFG):
                 continue
             if any(str(s) in loop_iedge_assignees for s in e.data.subset.free_symbols):
                 continue
+            # A constant increment is a geometric/arithmetic IV, not an array fold for this retarget to privatize.
+            if isinstance(e.src, nodes.Tasklet) and not e.src.in_connectors:
+                continue
             candidates.append((state, e, e.dst.data, copy.deepcopy(e.data.subset)))
     if len(candidates) != 1:
         return None
@@ -1857,7 +1796,7 @@ def slot_accessed_besides(
     read-modify-write chain on the slot accumulates there and the writeback then overwrites it, and a
     read sees a value that is missing this loop's terms. seissol_tensor_contraction has the first
     case: after ``ShortLoopUnroll`` its ``l`` loop body holds nine accumulations into one output slot,
-    only the last of which ``AccumulatorCopyChainToWCR`` turned into a WCR write. CloudSC's ``zexplicit = 0.0`` beside
+    only the last of which ``the accumulator-chain row`` turned into a WCR write. CloudSC's ``zexplicit = 0.0`` beside
     its chain is the same: retargeted, every ``zqxn[jm, jl]`` read a running total. cp2k_grid_integrate
     has the second: its ``l`` loop reads the running ``binomial_k_lxa`` product that the enclosing
     ``k`` loop's chain accumulates, so a retarget froze it at its seed. A read can also sit in an
@@ -1915,6 +1854,42 @@ def staged_elsewhere(sdfg: SDFG, loop: LoopRegion, staged: list[nodes.AccessNode
     return loop_analysis.read_outside(sdfg, loop, names, names)
 
 
+def wrap_private_accumulator(
+    parent: ControlFlowRegion, loop: LoopRegion, accum_name: str, accum_subset: subsets.Subset, priv_name: str
+) -> None:
+    """Wrap one privatized loop in its seed and write-back states, preserving external edges in place."""
+    was_start = parent.start_block is loop
+    in_edges = list(parent.in_edges(loop))
+    out_edges = list(parent.out_edges(loop))
+
+    init_state = parent.add_state(loop.label + "_priv_init", is_start_block=was_start)
+    init_state.add_edge(
+        init_state.add_read(accum_name),
+        None,
+        init_state.add_write(priv_name),
+        None,
+        mm.Memlet(data=accum_name, subset=copy.deepcopy(accum_subset)),
+    )
+    wb_state = parent.add_state(loop.label + "_priv_wb")
+    wb_state.add_edge(
+        wb_state.add_read(priv_name),
+        None,
+        wb_state.add_write(accum_name),
+        None,
+        mm.Memlet(data=accum_name, subset=copy.deepcopy(accum_subset)),
+    )
+
+    for e in in_edges:
+        parent.remove_edge(e)
+        parent.add_edge(e.src, init_state, e.data)
+    parent.add_edge(init_state, loop, dace.InterstateEdge())
+    parent.add_edge(loop, wb_state, dace.InterstateEdge())
+    for e in out_edges:
+        parent.remove_edge(e)
+        parent.add_edge(wb_state, e.dst, e.data)
+    expose_as_input(_owner_sdfg(parent), accum_name)
+
+
 def _lift_wcr_scalar_retarget(
     parent: ControlFlowRegion,
     loop: LoopRegion,
@@ -1937,19 +1912,6 @@ def _lift_wcr_scalar_retarget(
     desc = root.arrays[accum_name]
     priv_name, _ = root.add_scalar(f"_priv_{accum_name}", dtype=desc.dtype, transient=True, find_new_name=True)
 
-    was_start = parent.start_block is loop
-    in_edges = list(parent.in_edges(loop))
-    out_edges = list(parent.out_edges(loop))
-
-    init_state = parent.add_state(loop.label + "_priv_init", is_start_block=was_start)
-    init_state.add_edge(
-        init_state.add_read(accum_name),
-        None,
-        init_state.add_write(priv_name),
-        None,
-        mm.Memlet(data=accum_name, subset=copy.deepcopy(accum_subset)),
-    )
-
     accum_sink = wcr_edge.dst
     wcr_state.remove_edge(wcr_edge)
     priv_an = wcr_state.add_write(priv_name)
@@ -1963,24 +1925,7 @@ def _lift_wcr_scalar_retarget(
     if wcr_state.degree(accum_sink) == 0:
         wcr_state.remove_node(accum_sink)
 
-    wb_state = parent.add_state(loop.label + "_priv_wb")
-    wb_state.add_edge(
-        wb_state.add_read(priv_name),
-        None,
-        wb_state.add_write(accum_name),
-        None,
-        mm.Memlet(data=accum_name, subset=copy.deepcopy(accum_subset)),
-    )
-
-    for e in in_edges:
-        parent.remove_edge(e)
-        parent.add_edge(e.src, init_state, e.data)
-    parent.add_edge(init_state, loop, dace.InterstateEdge())
-    parent.add_edge(loop, wb_state, dace.InterstateEdge())
-    for e in out_edges:
-        parent.remove_edge(e)
-        parent.add_edge(wb_state, e.dst, e.data)
-    expose_as_input(root, accum_name)
+    wrap_private_accumulator(parent, loop, accum_name, accum_subset, priv_name)
 
 
 def _extract_multi_state_chain(loop: LoopRegion, sdfg: SDFG):
@@ -2194,34 +2139,4 @@ def _lift_multi_state_chain(parent: ControlFlowRegion, loop: LoopRegion, info):
         return
 
     # wrap the loop with init + writeback states
-    was_start = parent.start_block is loop
-    in_edges = list(parent.in_edges(loop))
-    out_edges = list(parent.out_edges(loop))
-
-    init_state = parent.add_state(loop.label + "_priv_init", is_start_block=was_start)
-    init_state.add_edge(
-        init_state.add_read(accum_name),
-        None,
-        init_state.add_write(priv_name),
-        None,
-        mm.Memlet(data=accum_name, subset=copy.deepcopy(accum_subset)),
-    )
-
-    wb_state = parent.add_state(loop.label + "_priv_wb")
-    wb_state.add_edge(
-        wb_state.add_read(priv_name),
-        None,
-        wb_state.add_write(accum_name),
-        None,
-        mm.Memlet(data=accum_name, subset=copy.deepcopy(accum_subset)),
-    )
-
-    for e in in_edges:
-        parent.remove_edge(e)
-        parent.add_edge(e.src, init_state, e.data)
-    parent.add_edge(init_state, loop, dace.InterstateEdge())
-    parent.add_edge(loop, wb_state, dace.InterstateEdge())
-    for e in out_edges:
-        parent.remove_edge(e)
-        parent.add_edge(wb_state, e.dst, e.data)
-    expose_as_input(root, accum_name)
+    wrap_private_accumulator(parent, loop, accum_name, accum_subset, priv_name)

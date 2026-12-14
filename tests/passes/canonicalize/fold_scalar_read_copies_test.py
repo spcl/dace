@@ -148,6 +148,7 @@ def test_a_copy_ordering_the_overwrite_through_an_order_tasklet_in_a_map_stays()
     """TSVC s1251: inside a map, the snapshot orders the overwrite of ``A[i]`` only through an empty tasklet
     (InlineSDFG's stand-in for an ordering access node); the tasklet writes nothing, yet it carries the order."""
     sdfg = dace.SDFG("copy_ordering_through_an_order_tasklet")
+    sdfg.add_symbol("N", dace.int64)
     sdfg.add_array("A", [N], dace.float64)
     sdfg.add_array("B", [N], dace.float64)
     sdfg.add_scalar("s", dace.float64, transient=True)
@@ -169,6 +170,7 @@ def test_a_copy_ordering_the_overwrite_through_an_order_tasklet_in_a_map_stays()
 
 def test_a_writer_only_the_dropped_ordering_edge_kept_in_its_map_stays_in_it():
     sdfg = dace.SDFG("writer_kept_in_its_map")
+    sdfg.add_symbol("N", dace.int64)
     sdfg.add_array("A", [2 * N], dace.float64)
     sdfg.add_array("B", [N], dace.float64)
     sdfg.add_scalar("s", dace.float64, transient=True)
@@ -278,6 +280,7 @@ def nested_store(name: str) -> dace.SDFG:
     """``y[i] = x`` with the scalar ``x`` a nested SDFG's own descriptor."""
     inner = dace.SDFG(name)
     inner.add_scalar("x", dace.float64)
+    inner.add_symbol("N", dace.int64)
     inner.add_array("y", [N], dace.float64)
     inner.add_symbol("i", dace.int64)
     state = inner.add_state()
@@ -300,6 +303,7 @@ def broadcast_by_a_map(
     runs on ``schedule``."""
     sdfg = dace.SDFG(name)
     sdfg.add_array("A", [2, 2] if matrix else [2], dace.float64, storage=storage)
+    sdfg.add_symbol("N", dace.int64)
     sdfg.add_array("B", [N], dace.float64, storage=storage)
     sdfg.add_scalar("s", dace.float64, transient=True)
     state = sdfg.add_state()

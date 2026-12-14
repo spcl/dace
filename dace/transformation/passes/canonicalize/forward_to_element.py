@@ -1,50 +1,11 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
-"""Forward a scalar staged on its way into one array element into that element: the element holds the value from the
-first write on, so the lifts and fusion see one spelling of an update. Three cases, one pass:
+"""Forward a scalar staged on its way into one array element into that element.
 
-1. **Loop accumulator.** Accumulate into the output element instead of a scalar copied to it after the loop.
-
-``acc = c; for l: acc = acc + A(l) * B(l); C[idx] = acc`` becomes ``C[idx] = c; for l: C[idx] = C[idx] + A(l) * B(l)``.
-Both spellings of a dot or matrix product then reach the lifts in one form: ``LoopToEinsum`` matches an update of the
-output element, never a scalar staged after the loop. Only a contraction is forwarded (a tasklet multiplying two
-arrays' values): a plain sum or a conditional one stays in its scalar, a register, as the row-sum lowering wants.
-
-A copy-out that scales the scalar and adds a term ``C[idx] = a * acc + g`` (``a`` a number, ``g`` reading no value
-the loop writes) becomes ``acc = c; C[idx] = a * acc + g; for l: C[idx] = C[idx] + a * (A(l) * B(l))``: QE's
-gamma-point overlap ``2 * acc - A[i, 0] * B[j, 0]``.
-
-A zero seed added to the element ``acc = 0; for l: acc = acc + A(l) * B(l); C[idx] = C[idx] + acc`` becomes
-``for l: C[idx] = C[idx] + A(l) * B(l)``: the copy-out is the identity on ``C[idx]``, so neither a fill nor a
-staged update stays behind.
-
-The rewrite keeps every value: ``acc`` is a transient scalar that only the three blocks touch, the loop never
-accesses ``C``, ``idx`` reads nothing the loop assigns, and ``acc`` and ``C`` share a dtype, so the loop leaves the
-same value in ``C[idx]`` (``c`` when it runs no trip).
-
-2. **Staged copy.** A transient scalar that one state computes and then copies whole into one array element is that element.
-
-``m = 0; map: m max= f(j); X[s] = m`` becomes ``X[s] = 0; map: X[s] max= f(j)``, and ``m = Reduce(A); X[s] = m``
-becomes ``X[s] = Reduce(A)``: the reduction writes its destination, with no scalar between (ICON velocity's
-per-block CFL maximum ``vcflmax(jb) = maxvcfl``).
-
-``RedundantArray`` cannot fold the copy: the scalar has a second access node (its seed), and a ``Scalar`` is not an
-``Array``. The rewrite keeps every value: only this state touches the scalar, every write of it reaches the copy,
-and the state touches the target container only through the copy's destination, so nothing observes ``X[s]``
-between the first write of the scalar and the copy.
-
-3. **Map sum.** Sum a map's reduction into the element its staged scalar is added to.
-
-``acc = 0; for j in map: acc += f(j); X[s] = X[s] + acc`` becomes ``for j in map: X[s] += f(j)`` (a ``+`` WCR on
-``X[s]``). Inside an outer map over ``i`` (``s`` naming ``X[i]``) the outer body is then the inner map alone and
-``MapCollapse`` makes one map over ``(i, j)`` with a reduction axis ``j``: QE's newdxx sums ``ig`` per ``ih``. CPU
-specialization still runs the reduction in a register (the owner axis on the threads), GPU gives each block one
-``i`` and splits ``j`` over its threads.
-
-Only the in-place update is forwarded: the zero seed and ``X[s] + acc`` add the sum to the value ``X[s]`` holds, so
-``X[s]`` needs no fill. The rewrite keeps every value: ``acc`` is a transient scalar only these nodes touch, the seed
-is the identity of ``+``, and no node in the outer scope but the update touches ``X``, so nothing observes
-``X[s]`` between the terms.
-"""
+Three cases: loop accumulator into its copy-out element (contractions only, so the
+lifts see one update spelling); staged scalar a state copies into one element;
+zero-seeded scalar a map sums into the element it is added to. Refuses when the
+scalar is read elsewhere, the loop touches the target, dtypes differ, or the
+accumulation is not a contraction/product sum."""
 
 import ast
 import copy
@@ -63,8 +24,7 @@ from dace.sdfg.state import ConditionalBlock, ControlFlowRegion, LoopRegion, SDF
 from dace.sdfg.tasklet_utils import tasklet_assignment
 from dace.sdfg.utils import data_in_edges
 from dace.transformation import pass_pipeline as ppl
-from dace.transformation.passes.canonicalize.idiom_recognition.contraction import is_copy_tasklet
-from dace.transformation.passes.canonicalize.idiom_recognition.loop_to_einsum import tasklet_expr
+from dace.transformation.passes.canonicalize.idiom_recognition.contraction import is_copy_tasklet, tasklet_expr
 from dace.transformation.transformation import explicit_cf_compatible
 
 
@@ -75,8 +35,7 @@ def is_scalar_transient(sdfg: SDFG, name: str) -> bool:
 
 
 def plain_edge(region: ControlFlowRegion, src: Any, dst: Any, assigning: bool = False) -> bool:
-    """Whether ``src`` reaches ``dst`` by one unconditional edge, and by no other edge; without assignments unless
-    ``assigning``."""
+    """Whether ``src`` reaches ``dst`` by one unconditional edge, and by no other edge; without assignments unless ``assigning``."""
     edges = region.edges_between(src, dst)
     return (
         len(edges) == 1
@@ -98,8 +57,7 @@ def constant_store(sdfg: SDFG, state: SDFGState) -> str | None:
 
 
 def copy_out(state: SDFGState, scalar: str) -> tuple[str, subsets.Subset] | None:
-    """``(C, idx)`` when ``state`` only copies ``scalar`` into one element ``C[idx]`` (directly, or through a copy
-    tasklet ``__out = __inp``), else None."""
+    """``(C, idx)`` when ``state`` only copies ``scalar`` into one element ``C[idx]`` (directly, or through a copy tasklet ``__out = __inp``), else None."""
     accesses = [n for n in state.nodes() if isinstance(n, nodes.AccessNode)]
     copies = [n for n in state.nodes() if is_copy_tasklet(n)]
     if len(accesses) != 2 or state.number_of_nodes() != 2 + len(copies) or len(copies) > 1:
@@ -157,8 +115,7 @@ def value_of(
 
 
 def affine_out(sdfg: SDFG, state: SDFGState, scalar: str) -> tuple[str, subsets.Subset, sympy.Basic] | None:
-    """``(C, idx, a)`` when ``state`` only writes one element ``C[idx] = a * scalar + g``, ``a`` a nonzero number and
-    ``g`` free of ``scalar``, else None."""
+    """``(C, idx, a)`` when ``state`` only writes one element ``C[idx] = a * scalar + g``, ``a`` a nonzero number and ``g`` free of ``scalar``, else None."""
     sinks = [n for n in state.data_nodes() if state.out_degree(n) == 0]
     reads = [n for n in state.data_nodes() if n.data == scalar]
     if len(sinks) != 1 or len(reads) != 1 or state.in_degree(reads[0]) or state.in_degree(sinks[0]) != 1:
@@ -194,8 +151,7 @@ def stores_zero(state: SDFGState) -> bool:
 
 
 def adds_to_itself(sdfg: SDFG, state: SDFGState, scalar: str) -> bool:
-    """Whether ``state`` is ``C[e] = C[e] + scalar``: it reads one element, the one it writes, and adds the scalar to
-    it through copies and scalar temporaries."""
+    """Whether ``state`` is ``C[e] = C[e] + scalar``: it reads one element, the one it writes, and adds the scalar to it through copies and scalar temporaries."""
     sinks = [n for n in state.data_nodes() if state.out_degree(n) == 0]
     reads = [n for n in state.data_nodes() if state.in_degree(n) == 0 and n.data != scalar]
     if len(sinks) != 1 or state.in_degree(sinks[0]) != 1 or len(reads) != 1 or reads[0].data != sinks[0].data:
@@ -274,8 +230,7 @@ def access_data(node: nodes.Node) -> str | None:
 
 
 def array_reads_upstream(sdfg: SDFG, state: SDFGState, node: nodes.Node) -> int:
-    """How many element reads of arrays (not staged scalars) feed ``node`` in ``state``, through tasklets and the
-    scalars between them."""
+    """How many element reads of arrays (not staged scalars) feed ``node`` in ``state``, through tasklets and the scalars between them."""
     reads, frontier, seen = 0, [node], set()
     while frontier:
         current = frontier.pop()
@@ -307,9 +262,7 @@ def upstream_tasklets(sdfg: SDFG, state: SDFGState, node: nodes.Node) -> list[no
 
 
 def accumulates_a_product(sdfg: SDFG, states: list[SDFGState], scalar: str) -> bool:
-    """Whether the update of ``scalar`` adds a product of two array element reads (``acc += A[i, l] * B[j, l]``,
-    ``conj`` allowed on either): the update of a contraction, which the lifts take only as an update of its output
-    element. A plain or conditional sum stays staged in its scalar, a register."""
+    """Whether the update of ``scalar`` adds a product of two array element reads (``acc += A[i, l] * B[j, l]``, ``conj`` allowed on either): the update of a contraction, which the lifts take only as an update of its output element."""
     for state in states:
         for update in (n for n in state.nodes() if isinstance(n, nodes.Tasklet)):
             # The sum may go to a staging scalar copied back into ``scalar`` (``acc = acc + t``)
@@ -405,8 +358,7 @@ class LoopAccumulator:
         element: subsets.Subset,
         slope: sympy.Basic,
     ) -> int:
-        """Run the affine copy-out ``out`` before ``loop``, then accumulate ``slope`` times each term into
-        ``target[element]``."""
+        """Run the affine copy-out ``out`` before ``loop``, then accumulate ``slope`` times each term into ``target[element]``."""
         written = {n.data for s in body for n in s.data_nodes() if s.in_degree(n)}
         accessed = {n.data for s in body for n in s.data_nodes()}
         out_reads = {n.data for n in out.data_nodes() if not out.in_degree(n)} - {scalar}
@@ -434,8 +386,7 @@ class LoopAccumulator:
 def element_copy(
     sdfg: SDFG, state: SDFGState, scalar: list[nodes.AccessNode]
 ) -> tuple[MultiConnectorEdge[Memlet], nodes.AccessNode, subsets.Range] | None:
-    """The one copy of the scalar into an element of another container, directly or out of its scope, the copy's
-    destination, and that element; else None."""
+    """The one copy of the scalar into an element of another container, directly or out of its scope, the copy's destination, and that element; else None."""
     reads = [e for n in scalar for e in state.out_edges(n) if not e.data.is_empty()]
     if len(reads) != 1 or reads[0].data.wcr is not None:
         return None
@@ -654,8 +605,7 @@ class MapSum:
     def zero_seed_update(
         state: SDFGState, summed: nodes.AccessNode, seeded: nodes.AccessNode
     ) -> tuple[MultiConnectorEdge, MultiConnectorEdge, list[nodes.Node]] | None:
-        """``acc = 0; map: acc += t; X[s] = X[s] + acc``: the update's read and write of ``X[s]`` and the nodes that
-        go, else None."""
+        """``acc = 0; map: acc += t; X[s] = X[s] + acc``: the update's read and write of ``X[s]`` and the nodes that go, else None."""
         update = state.out_edges(summed)[0].dst
         if not isinstance(update, nodes.Tasklet) or not adds_operands(update) or state.out_degree(update) != 1:
             return None
@@ -669,8 +619,7 @@ class MapSum:
     def element_seed_writeback(
         state: SDFGState, summed: nodes.AccessNode, seeded: nodes.AccessNode
     ) -> tuple[MultiConnectorEdge, MultiConnectorEdge, list[nodes.Node]] | None:
-        """``acc = X[s]; map: acc += t; X[s] = acc`` (a privatized accumulator): the seed's read and the write-back
-        of ``X[s]`` and the nodes that go, else None."""
+        """``acc = X[s]; map: acc += t; X[s] = acc`` (a privatized accumulator): the seed's read and the write-back of ``X[s]`` and the nodes that go, else None."""
         doomed: list[nodes.Node] = [summed, seeded]
         write = state.out_edges(summed)[0]
         if is_copy_tasklet(write.dst) and state.out_degree(write.dst) == 1:
@@ -690,8 +639,7 @@ class MapSum:
 
     @staticmethod
     def drop_read(state: SDFGState, read: MultiConnectorEdge) -> None:
-        """Remove ``read`` and, when nothing else uses it, the path that brought the element to it, through every
-        enclosing map entry."""
+        """Remove ``read`` and, when nothing else uses it, the path that brought the element to it, through every enclosing map entry."""
         state.remove_edge(read)
         src = read.src
         # An empty memlet that only kept the node in its scope orders nothing once the node feeds nothing: kept, it

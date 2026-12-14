@@ -60,8 +60,7 @@ def one_armed_fallback(nested_conditional: bool = False) -> dace.SDFG:
         "scatter",
         {"a": None, "k": None, "c_in": None},
         {"c_out": None},
-        "c_out[k] = c_in[k] + a;",
-        language=dace.Language.CPP,
+        "c_out[k] = c_in[k] + a",
     )
     body.add_edge(body.add_read("A"), None, scatter, "a", Memlet("A[j]"))
     body.add_edge(body.add_read("idx"), None, scatter, "k", Memlet("idx[j]"))

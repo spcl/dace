@@ -1,30 +1,11 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
-"""``RestoreUntiledMapStride`` -- give back step 1 to a map the tile emitters never tiled.
+"""Give step 1 back to a map the tile emitters never tiled.
 
-:class:`~dace.transformation.passes.vectorization.stride_map_by_tile_widths.StrideMapByTileWidths`
-sets ``step = W`` on every map the shared candidate gate admits, and the emitters that turn the
-body into ``W`` lanes select through a SECOND predicate of their own: the scope must be exactly one
-body ``NestedSDFG``. Whenever the two disagree the map keeps ``step = W`` over a body that still
-computes ONE element, so ``W - 1`` of every ``W`` iterations are simply never executed -- a silent
-wrong answer, not a slow one.
-
-That disagreement is reachable: every body predicate behind the gate reads
-``SDFGState.all_nodes_between``, which returns an EMPTY set as soon as the body holds a node with
-no out-edge (``dace/sdfg/graph.py:441``) -- routine for a dead-end transient. Read as "the body",
-the empty set makes the gate answer vacuously and makes
-:class:`~dace.transformation.passes.vectorization.nest_innermost_map_body.NestInnermostMapBodyIntoNSDFG`
-skip the map as "empty", so the body NSDFG the emitters require is never built. CloudSC hits it: at
-width 8 one kernel region came out strided with a scalar body and computed one column in eight.
-
-Restoring the step is EXACT. The map's body was never rewritten, and a remainder split preserves
-the union of the two ranges, so a step-1 interior plus a step-1 tail iterate precisely the original
-range. A map that WAS tiled keeps everything: it is recognised by the tile library nodes in its
-scope.
-
-Fail-closed on the third case -- no tile op but a body that was already widened. Un-striding a
-widened body would run per-lane buffers under a step-1 map, so the kernel is refused with
-:class:`~dace.transformation.passes.vectorization.utils.errors.VectorizeUnsupported` and the
-orchestrator hands the caller back their pristine input.
+Striding sets ``step = W`` on every candidate map, but the emitters tile only
+single-``NestedSDFG`` bodies. A strided map over a scalar body would silently
+skip ``W - 1`` of every ``W`` iterations, so restore its step here. Tiled maps
+are recognised by the tile nodes in their scope. Fail closed when the body
+was already widened: un-striding it would miscompile, so refuse the kernel.
 """
 
 from typing import Any
@@ -40,12 +21,7 @@ from dace.transformation.passes.vectorization.utils.map_predicates import check_
 
 @properties.make_properties
 class RestoreUntiledMapStride(ppl.Pass):
-    """Undo the tile stride on every map that came out of the emit stage untiled.
-
-    Runs after the emitters, so "tiled" is answered by what is actually in the graph -- a tile
-    library node in the map's scope -- rather than by re-deriving a predicate over a body the
-    emitters have been rewriting.
-    """
+    """Undo the tile stride on every map the emitters left untiled."""
 
     CATEGORY: str = "Vectorization"
 
@@ -66,27 +42,13 @@ class RestoreUntiledMapStride(ppl.Pass):
         self.widths = list(widths)
 
     def modifies(self) -> ppl.Modifies:
-        """Rewrites map ranges.
-
-        :returns: ``ppl.Modifies.Scopes``.
-        """
         return ppl.Modifies.Scopes
 
     def should_reapply(self, modified: ppl.Modifies) -> bool:
-        """Idempotent -- the maps it repairs no longer match.
-
-        :param modified: Earlier passes' modifications (unused).
-        :returns: ``False``.
-        """
         return False
 
     def steps_match_widths(self, map_entry: MapEntry, widths: tuple[int, ...]) -> bool:
-        """Do the tiled dims of ``map_entry`` step by ``widths``?
-
-        :param map_entry: The map to inspect.
-        :param widths: The map's own tile widths (:func:`map_tile_widths`).
-        :returns: ``True`` when every one of the tiled innermost steps equals its width.
-        """
+        """Whether the tiled dims of ``map_entry`` step by ``widths``."""
         ranges = list(map_entry.map.range.ranges)
         if not widths or len(ranges) < len(widths):
             return False
@@ -106,16 +68,7 @@ class RestoreUntiledMapStride(ppl.Pass):
         return list(state.scope_subgraph(map_entry, include_entry=False, include_exit=False).nodes())
 
     def body_was_widened(self, scope: list[dace.nodes.Node], widths: tuple[int, ...]) -> bool:
-        """Did the widener already give this body per-lane buffers?
-
-        A widened body carries the iteration mask, or a transient whose innermost extent is the
-        tile width (its whole tile shape when that width is 1, which any one-element dim has). Either one means the
-        step is load-bearing and must not be taken away.
-
-        :param scope: The map scope's nodes.
-        :param widths: The map's tile widths.
-        :returns: ``True`` when a per-lane artifact is present.
-        """
+        """Whether the widener already gave this body per-lane buffers."""
         tile = [str(w) for w in (widths if widths[-1] == 1 else widths[-1:])]
         for node in scope:
             if isinstance(node, TileMaskGen):
@@ -128,24 +81,13 @@ class RestoreUntiledMapStride(ppl.Pass):
         return False
 
     def restore_step(self, map_entry: MapEntry, K: int) -> None:
-        """Put the K innermost steps of ``map_entry`` back to 1.
-
-        :param map_entry: The map to repair.
-        :param K: The number of tiled innermost dims.
-        """
+        """Put the K innermost steps of ``map_entry`` back to 1."""
         ranges = list(map_entry.map.range.ranges)
         repaired = [(lb, ub, symbolic.SymExpr(1)) for (lb, ub, _step) in ranges[-K:]]
         map_entry.map.range = subsets.Range(ranges[:-K] + repaired)
 
     def apply_pass(self, sdfg: dace.SDFG, _: dict[str, Any]) -> int | None:
-        """Repair every W-strided map the emitters left untiled.
-
-        :param sdfg: SDFG to transform in place.
-        :param _: Pipeline-results placeholder (unused).
-        :returns: Number of maps repaired, or ``None`` when none needed it.
-        :raises VectorizeUnsupported: When an untiled map's body was already widened, so the
-            stride cannot be taken away and the kernel has to be refused whole.
-        """
+        """Repair every W-strided map the emitters left untiled."""
         repaired = 0
         for node, graph in list(sdfg.all_nodes_recursive()):
             if not isinstance(node, MapEntry) or not isinstance(graph, dace.SDFGState):

@@ -11,7 +11,7 @@ import sympy
 import dace
 from dace import symbolic
 from dace.ordered import OrderedSet
-from dace.sdfg import nodes
+from dace.sdfg import nodes, tasklet_utils
 from dace.sdfg import utils as sdutil
 from dace.sdfg.narrowing import as_expr
 from dace.sdfg.state import ConditionalBlock, ControlFlowRegion, LoopRegion, SDFGState, SymbolResolver
@@ -35,12 +35,7 @@ SCRATCH_PLACEHOLDER = "__scratch__"
 
 
 def ceil_to_int_floor(expr: symbolic.SymbolicType) -> symbolic.SymbolicType:
-    """Rewrite DaCe ``int_ceil(a, k)`` with positive integer constant ``k`` to ``int_floor(a + k - 1, k)``.
-
-    Exact for all integers ``a`` and ``k >= 1``; lets :func:`dace.symbolic.provably_le` reason
-    over ``WhileToFor``'s exit values (e.g. ``17 * Max(0, int_ceil(N - 16, 17))``) using its
-    existing ``int_floor`` rules.
-    """
+    """Rewrite DaCe ``int_ceil(a, k)`` with positive integer constant ``k`` to ``int_floor(a + k - 1, k)``."""
     return expr.replace(
         lambda x: x.func.__name__ == "int_ceil" and len(x.args) == 2 and x.args[1].is_Integer and int(x.args[1]) > 0,
         lambda x: symbolic.int_floor(x.args[0] + x.args[1] - 1, x.args[1]),
@@ -48,14 +43,7 @@ def ceil_to_int_floor(expr: symbolic.SymbolicType) -> symbolic.SymbolicType:
 
 
 def int_floor_to_sympy(expr: symbolic.SymbolicType) -> symbolic.SymbolicType:
-    """Rewrite DaCe ``int_floor`` / ``int_ceil`` sub-terms as SymPy ``floor`` / ``ceiling``.
-
-    ``int_floor`` and ``int_ceil`` are opaque to :func:`sympy.simplify`, so genuine identities
-    such as ``int_floor(N - 11, 11) + 1 == int_floor(N, 11)`` or
-    ``int_ceil(N - 16, 17) == int_floor(N, 17)`` are left unproven. SymPy's ``floor`` knows
-    ``floor(x + k) == floor(x) + k`` for integer ``k``, which is what an adjacency check between
-    a tile bound and a remainder start needs.
-    """
+    """Rewrite DaCe ``int_floor`` / ``int_ceil`` sub-terms as SymPy ``floor`` / ``ceiling``."""
     expr = ceil_to_int_floor(expr)
     expr = expr.replace(
         lambda x: x.func.__name__ == "int_floor" and len(x.args) == 2, lambda x: sympy.floor(x.args[0] / x.args[1])
@@ -95,16 +83,8 @@ def simplify_extrema(expr: symbolic.SymbolicType, facts: symbolic.Facts | None) 
 
 
 def symbolically_equal(a: symbolic.SymbolicType, b: symbolic.SymbolicType, facts: symbolic.Facts | None = None) -> bool:
-    """Whether two symbolic expressions are provably equal, floor/ceil/facts-aware.
-
-    :param a: First expression.
-    :param b: Second expression.
-    :param facts: Optional scope symbol facts (e.g. ``N >= 0`` for ``Max(0, int_ceil(...))``).
-    :returns: ``True`` iff ``a - b`` simplifies to zero, else ``False``.
-    """
+    """Whether two symbolic expressions are provably equal, floor/ceil/facts-aware."""
     try:
-        # The two expressions come from different sources (two memlets, a subset against a reparsed bound), so a shared
-        # name can carry two symbol instances with different dtypes.
         pa, pb = symbolic.equalize_symbols_across(symbolic.pystr_to_symbolic(a), symbolic.pystr_to_symbolic(b))
         diff = symbolic.simplify(as_expr(pa) - as_expr(pb))
         if diff == 0:
@@ -197,22 +177,7 @@ def assoc_op(node: nodes.Node) -> str | None:
     """Op string (``'+'`` or ``'*'``) if ``node`` is a binary associative+commutative tasklet; else ``None``."""
     if not isinstance(node, nodes.Tasklet):
         return None
-    code = node.code.as_string.strip()
-    if "=" not in code:
-        return None
-    lhs, rhs = code.split("=", 1)
-    if lhs.strip() != "__out":
-        return None
-    try:
-        expr = symbolic.pystr_to_symbolic(rhs.strip())
-    except Exception:
-        return None
-    conns = dict.fromkeys(node.in_connectors)
-    if len(conns) != 2 or dict.fromkeys(str(s) for s in expr.free_symbols) != conns:
-        return None
-    if len(expr.args) != 2 or not all(arg.is_Symbol for arg in expr.args):
-        return None
-    info = SPLIT_ACC_IDENTITY.get(type(expr).__name__)
+    info = SPLIT_ACC_IDENTITY.get(tasklet_utils.binary_operation_kind(node))
     return info[0] if info is not None else None
 
 
@@ -284,13 +249,7 @@ def single_carried_scalar_op(state: SDFGState, name: str) -> str | None:
 def fold_split_accumulator(
     first: LoopRegion, init_state: SDFGState, second: LoopRegion, post: SDFGState, apply: bool
 ) -> bool:
-    """Whether ``first (acc OP= f(i)) -> init_state (tail = id) -> second (tail OP= f(i)) -> post (... acc OP tail)``
-    fuses into one loop, and, with ``apply``, fuse it.
-
-    Hand-unrolled reductions often accumulate the remainder into a fresh ``tail = 0.0`` and add ``tail`` into the final
-    sum after the remainder loop. Redirecting ``second`` into ``acc`` and dropping the redundant ``+ tail`` exposes the
-    adjacent-loop merge.
-    """
+    """Whether the split-accumulator chain fuses into one loop, and, with ``apply``, fuse it."""
     cfg = first.parent_graph
     links = cfg.edges_between(first, init_state)
     out2 = cfg.out_edges(second)
@@ -308,9 +267,6 @@ def fold_split_accumulator(
         return False
     if link2.dst is not second or len(cfg.in_edges(second)) != 1:
         return False
-    # ``WhileToFor`` leaves the first loop's exit-value assignment to ``i`` on ``link1`` when
-    # ``init_state`` sits between the two loops; it is dead when ``second`` immediately
-    # re-initializes ``i`` and ``init_state`` never reads ``i``.
     if link1.data.assignments:
         if set(link1.data.assignments) != {second.loop_variable}:
             return False
@@ -459,16 +415,14 @@ def fold_split_accumulator(
     post.remove_node(tail_tasklet)
     post.remove_node(tail_leaf)
 
-    # 3. Drop ``init_state`` and fuse ``first`` + ``second``.
+    # 3. Drop ``init_state`` and fuse.
     cfg.remove_node(init_state)
     merge_adjacent(cfg, first, second)
     return True
 
 
 def single_body_state(loop: LoopRegion) -> SDFGState | None:
-    """The loop's one non-empty body state, or ``None`` if the body is not a
-    single compute state (empty connective states are tolerated, their edges
-    must not decide or assign anything: those are not compared)."""
+    """The loop's one non-empty body state, or ``None``."""
     blocks = list(loop.nodes())
     if not all(isinstance(b, SDFGState) for b in blocks):
         return None
@@ -481,8 +435,7 @@ def single_body_state(loop: LoopRegion) -> SDFGState | None:
 
 
 def bodies_match(first: LoopRegion, second: LoopRegion, scratch_index: ScratchIndex) -> bool:
-    """Whether the two loops' single body states compute the same values into the same places,
-    up to their iteration variable and body-local scratch names."""
+    """Whether the two loops compute the same values into the same places."""
     s1 = single_body_state(first)
     s2 = single_body_state(second)
     if s1 is None or s2 is None:
@@ -494,8 +447,7 @@ def bodies_match(first: LoopRegion, second: LoopRegion, scratch_index: ScratchIn
 
 
 def body_scratch(loop: LoopRegion, body_state: SDFGState, scratch_index: ScratchIndex) -> dict[str, None]:
-    """Transient data names used ONLY inside ``body_state`` -- i.e. not referenced by any other block of the owning
-    SDFG (not carried across iterations, not read/written outside the loop)."""
+    """Transient data names used only inside ``body_state``."""
     root = loop
     while root.parent_graph is not None:
         root = root.parent_graph
@@ -574,9 +526,7 @@ def scratch_index_of(sdfg: dace.SDFG) -> ScratchIndex:
 
 
 def adjacent_identical(first: LoopRegion, second: LoopRegion) -> bool:
-    """Whether ``first`` then ``second`` are unit-stride, structurally identical, cover adjacent index ranges
-    ``[A, B)`` and ``[B, C)``, and nothing outside reads the iterator value the fusion changes. Such a pair runs the
-    same bodies in the same order as the one loop over ``[A, C)``, so no dependence can break."""
+    """Whether ``first`` then ``second`` are unit-stride, identical, and cover adjacent ranges."""
     for loop in (first, second):
         if not loop.loop_variable or loop.inverted:
             return False
@@ -585,14 +535,12 @@ def adjacent_identical(first: LoopRegion, second: LoopRegion) -> bool:
             return False
         if loop_analysis.get_init_assignment(loop) is None or loop_analysis.get_loop_end(loop) is None:
             return False
-    # Adjacency: first's exclusive end (last value + 1) == second's start.
     facts = SymbolResolver().facts_at(first.parent_graph)
     first_end_excl = symbolic.simplify(as_expr(symbolic.pystr_to_symbolic(loop_analysis.get_loop_end(first))) + 1)
     if not symbolically_equal(first_end_excl, loop_analysis.get_init_assignment(second), facts):
         return False
     if not bodies_match(first, second, scratch_index_of(first.sdfg)):
         return False
-    # A shared name exits with the value it had after ``second``, which the fused loop keeps.
     names = (first, second) if first.loop_variable != second.loop_variable else ()
     return not any(loop_analysis.counter_used_outside_loop(l.loop_variable, l, l.sdfg) for l in names)
 

@@ -1,21 +1,10 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
-"""Split a small transient buffer whose every access is a constant element into one scalar per element.
+"""Split a small constant-indexed transient buffer into one scalar per element.
 
-A fused map keeps a per-iteration buffer such as CloudSC's ``__map_fusion_zpfplsx[2, 1, 1]``: tasklets write and
-read single elements (``B[k, 0, 0]``) and one copy moves a range of them out (``B[0:2, 0, 0] -> A[2:4, k, i]``).
-Vectorized, every element holds one value per lane, so the buffer would have to grow a lane axis and every
-consumer would have to slice it. As one scalar per element it is the per-lane temporary the tile pipeline already
-widens, and the range copy becomes one element copy per scalar::
-
-    B[0, 0, 0] = x; B[1, 0, 0] = y; A[2:4, k, i] <- B[0:2, 0, 0]
-    ->  B_0 = x;  B_1 = y;  A[2, k, i] <- B_0;  A[3, k, i] <- B_1
-
-Only exact cases are split: a transient ``Array`` of constant shape (at most :data:`MAX_ELEMENTS` elements) whose
-accesses are all access nodes connected to tasklets or to other access nodes, every edge naming constant elements
-of it and, for a range, a matching range of the other array (the same extents once unit dimensions are dropped).
-Anything else -- a map, nested SDFG or library node neighbour, a WCR, an ordering edge, an interstate read, a
-compile-time constant (its values live in ``constants_prop``) -- leaves the buffer as it is. With ``nested``, a nested SDFG that takes the whole buffer through a connector is split with it:
-the connector becomes one per element, and the buffer it names inside is split the same way.
+Vectorized, every element holds one value per lane, so one scalar per element is
+the per-lane shape the widener expects. Only exact cases split: constant-shape
+transient (at most ``MAX_ELEMENTS``) with constant-element accesses; WCR, maps,
+library nodes, and interstate reads leave it alone.
 """
 
 from itertools import product
@@ -430,5 +419,5 @@ def split_buffer(
                 state.add_nedge(piece, state.exit_node(entry), Memlet())
     for state, node in accesses:
         state.remove_node(node)
-    del sdfg.arrays[name]
+    sdfg.remove_data(name, validate=False)
     return scalars

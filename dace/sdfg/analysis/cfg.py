@@ -22,6 +22,20 @@ from dace.sdfg.state import (
 )
 
 
+def conjoin(conditions: list[sp.Basic]) -> sp.Basic:
+    """The conjunction of ``conditions``; folds with DaCe's ``AND`` when ``sp.And`` rejects its nodes."""
+    try:
+        return sp.And(*conditions)
+    except TypeError:
+        # ``sp.And`` rejects DaCe's own ``AND`` / ``OR`` nodes -- ``pystr_to_symbolic`` builds them with
+        # ``evaluate=False`` and sympy does not count a Function as Boolean. Fold with DaCe's connective
+        # instead of dropping the guard; both consumers understand it.
+        out = conditions[0]
+        for cond in conditions[1:]:
+            out = symbolic.AND(out, cond)
+        return out
+
+
 def collect_enclosing_conditions(block: ControlFlowBlock, stop: ControlFlowRegion | None = None) -> sp.Basic:
     """The conjunction of branch conditions that must hold for ``block`` to execute.
 
@@ -71,22 +85,13 @@ def collect_enclosing_conditions(block: ControlFlowBlock, stop: ControlFlowRegio
                         if negated is not None:
                             negs.append(negated)
                 if negs:
-                    conditions.append(sp.And(*negs) if len(negs) > 1 else negs[0])
+                    conditions.append(conjoin(negs))
         current = parent
     if not conditions:
         return sp.true
     if len(conditions) == 1:
         return conditions[0]
-    try:
-        return sp.And(*conditions)
-    except TypeError:
-        # ``sp.And`` rejects DaCe's own ``AND`` / ``OR`` nodes -- ``pystr_to_symbolic`` builds
-        # them with ``evaluate=False`` and sympy does not count a Function as Boolean. Fold with
-        # DaCe's connective instead of dropping the guard; both consumers understand it.
-        out = conditions[0]
-        for cond in conditions[1:]:
-            out = symbolic.AND(out, cond)
-        return out
+    return conjoin(conditions)
 
 
 def parse_condition(cond_str: str) -> sp.Basic | None:
@@ -521,50 +526,31 @@ def block_parent_tree(
             # this cycle.
             oa, ob = out_edges[0].dst, out_edges[1].dst
 
-            reachable_a = False
-            a_reached_guard = False
+            def reaches_back_edge(start: ControlFlowBlock) -> bool:
+                reachable = False
+                reached_guard = False
 
-            def cond_a(parent, child):
-                nonlocal reachable_a
-                nonlocal a_reached_guard
-                if reachable_a:  # If last state has been reached, stop traversal
-                    return False
-                if parent is laststate or child is laststate:  # Reached back edge
-                    reachable_a = True
-                    a_reached_guard = True
-                    return False
-                if oa not in alldoms[child]:  # Traversed outside of the loop
-                    return False
-                if child is guard:  # Traversed back to guard
-                    a_reached_guard = True
-                    return False
-                return True  # Keep traversing
+                def cond(parent: ControlFlowBlock, child: ControlFlowBlock) -> bool:
+                    nonlocal reachable, reached_guard
+                    if reachable:  # If last state has been reached, stop traversal
+                        return False
+                    if parent is laststate or child is laststate:  # Reached back edge
+                        reachable = True
+                        reached_guard = True
+                        return False
+                    if start not in alldoms[child]:  # Traversed outside of the loop
+                        return False
+                    if child is guard:  # Traversed back to guard
+                        reached_guard = True
+                        return False
+                    return True  # Keep traversing
 
-            reachable_b = False
-            b_reached_guard = False
-
-            def cond_b(parent, child):
-                nonlocal reachable_b
-                nonlocal b_reached_guard
-                if reachable_b:  # If last state has been reached, stop traversal
-                    return False
-                if parent is laststate or child is laststate:  # Reached back edge
-                    reachable_b = True
-                    b_reached_guard = True
-                    return False
-                if ob not in alldoms[child]:  # Traversed outside of the loop
-                    return False
-                if child is guard:  # Traversed back to guard
-                    b_reached_guard = True
-                    return False
-                return True  # Keep traversing
-
-            list(sdutil.dfs_conditional(cfg, (oa,), cond_a))
-            list(sdutil.dfs_conditional(cfg, (ob,), cond_b))
+                list(sdutil.dfs_conditional(cfg, (start,), cond))
+                return reached_guard and reachable
 
             # Check which candidate states led back to guard
-            is_a_begin = a_reached_guard and reachable_a
-            is_b_begin = b_reached_guard and reachable_b
+            is_a_begin = reaches_back_edge(oa)
+            is_b_begin = reaches_back_edge(ob)
 
             loop_state = None
             exit_state = None

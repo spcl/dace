@@ -1,42 +1,26 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
 """End-to-end pass: detect scatter loops, guard their index arrays, parallelize.
 
-A *scatter loop* is a ``LoopRegion`` whose body writes to a non-transient array at
-an index of the form ``arr[idx[f(i)]]`` -- the write slot is data-dependent
-through an index array ``idx`` read at a (possibly strided) function of the loop
-variable. ``LoopToMap`` refuses such loops by default because two iterations may
-write the same slot; the user's contract is that ``idx`` is a permutation (no
-duplicates -> no write-write race), and ``LoopToMap``'s ``permissive`` mode lifts
-the loop under that assumption.
+A *scatter loop* is a ``LoopRegion`` writing a non-transient array at an index of the
+form ``arr[idx[f(i)]]`` -- the write slot is data-dependent through an index array
+``idx`` read at a function of the loop variable. ``LoopToMap`` refuses such loops by
+default (two iterations may write the same slot); the user's contract is that ``idx``
+is a permutation (no duplicates -> no write-write race), and ``LoopToMap``'s
+``permissive`` mode lifts the loop under that assumption.
 
-This pass operationalises that contract end-to-end:
+This pass operationalises that contract end-to-end: detect every scatter loop (an
+interstate-bound index ``sym := idx[f(i)]``, an inline subscript ``idx[f(i)]`` in a
+write subset, or a nested-SDFG write tracing back to an integer array read at
+``[f(i)]``); guard each ``idx`` via
+:func:`~dace.transformation.passes.scatter_conflict_guard.insert_scatter_guard`;
+then lift with ``LoopToMap`` in ``permissive`` mode.
 
-1. **Detect** every scatter loop in the SDFG (see
-   :func:`_scatter_idx_arrays_for_loop`), recognising the three lowered forms a
-   ``out[idx[f(i)]] = ...`` scatter takes: an interstate-bound index
-   (``sym := idx[f(i)]`` used in a write subset), an inline-subscript index
-   (``idx[f(i)]`` written literally inside a write-memlet subset), and a
-   nested-SDFG data-dependent write whose index traces back to an integer array
-   read at ``[f(i)]``. ``f(i)`` is any expression referencing the loop variable,
-   so both unit-stride (``idx[i]``) and symbolic-stride (``idx[SSYM*i]``)
-   scatters are covered. The union of source-array names is the set of ``idx``
-   arrays.
-
-   A write whose slot takes MORE THAN ONE index (``out[xi[j], yi[j]]``) is not covered by any of
-   the three: see :func:`joint_scatter_writes_for_loop`, which keys it across all of its
-   dimensions instead, because per-array guards ask each index to be a permutation on its own and
-   that is stronger than the loop needs.
-
-   An indirect write carrying a WCR is skipped by all four (see
-   :func:`indirect_write_needs_injectivity`): an accumulation is correct under colliding indices,
-   so demanding a permutation of it would abort on inputs the program computes correctly.
-2. **Guard** each detected ``idx`` array via
-   :func:`~dace.transformation.passes.scatter_conflict_guard.insert_scatter_guard`,
-   which inserts a ``ScatterConflictCheck`` + ``std::abort()`` at the earliest legal CFG state
-   (right before the scatter when an enclosing loop rewrites the index array).
-3. **Parallelize** by applying ``LoopToMap`` in ``permissive`` mode, which lifts
-   the scatter loops (and any other previously refused permissive cases) into
-   parallel Maps.
+A write whose slot takes MORE THAN ONE index (``out[xi[j], yi[j]]``) is keyed across
+all of its dimensions instead (see :func:`joint_scatter_writes_for_loop`): per-array
+guards would ask each index to be a permutation on its own, stronger than the loop
+needs. An indirect write carrying a WCR is skipped: an accumulation is correct under
+colliding indices, so demanding a permutation of it would abort on inputs the program
+computes correctly.
 
 The ordering is intentional: guards are emitted *before* permissive lifts, so on
 collision the abort fires before any consumer reads the corrupted output.
@@ -477,11 +461,7 @@ SCATTER_REFUSALS = frozenset({Refusal.NON_UNIQUE_WRITE, Refusal.OVERLAPPING_WRIT
 
 
 def detect_scatter_idx_arrays(sdfg: SDFG) -> set[str]:
-    """Find every ``idx`` array name used as an indirect-write index in any LoopRegion.
-
-    See :func:`detect_scatter_loops_and_idx_arrays` for the underlying scan; this
-    helper drops the loops set and returns only the idx-array names.
-    """
+    """Every ``idx`` array name used as an indirect-write index in any LoopRegion."""
     _, idx_arrays, sliced_guards, _joint = detect_scatter_loops_and_idx_arrays(sdfg)
     return idx_arrays | {idx_name for _loop, idx_name, _index_slice in sliced_guards}
 
@@ -637,21 +617,17 @@ def scratch_scatter(sdfg: SDFG, idx_name: str, targets: set[str]) -> bool:
 
 
 def _scatter_idx_arrays_for_loop(region: LoopRegion, sdfg: SDFG) -> set[str]:
-    """Return the scatter index-array names driving an indirect WRITE in ``region``.
-
-    Names only; see :func:`_scatter_idx_targets_for_loop` for the scan and for which arrays
-    each index writes through.
-    """
+    """The scatter index-array names driving an indirect WRITE in ``region``."""
     return set(_scatter_idx_targets_for_loop(region, sdfg))
 
 
 def _scatter_idx_targets_for_loop(
     region: LoopRegion, sdfg: SDFG, window_1d: bool = False
 ) -> dict[str, tuple[set[str], ScatterIndexSlice | None]]:
-    """Map each scatter index-array name driving an indirect WRITE in ``region`` to the arrays
+    """Map each index-array name driving an indirect WRITE in ``region`` to the arrays
     it writes through, plus (for a rank>=2 index array) the 1-D window the guard should scan.
 
-    Recognises the three lowered forms an ``out[idx[f(i)]] = ...`` scatter takes,
+    Recognises the lowered forms an ``out[idx[f(i)]] = ...`` scatter takes,
     where ``f(i)`` is any expression referencing the loop variable (a bare
     ``idx[i]`` or a strided ``idx[c*i + d]``):
 

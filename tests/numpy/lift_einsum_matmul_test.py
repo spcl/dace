@@ -1,9 +1,9 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
-"""LiftEinsum on the matmul family (gemm / 2mm / 3mm), end to end.
+"""``LiftContractions`` on the matmul family (gemm / 2mm / 3mm), end to end.
 
 Two paths per kernel, both checked against a numpy oracle:
 
-* ``direct``  -- ``LiftEinsum`` applied to the post-simplify SDFG, then expanded.
+* ``direct``  -- the fused-map row applied to the post-simplify SDFG, then expanded.
 * ``canon``   -- the full ``canonicalize`` + ``finalize_for_target`` pipeline,
                  which now contains the ``lift`` stage (so matmuls auto-lift).
 
@@ -18,8 +18,8 @@ import pytest
 
 import dace
 import dace.libraries.blas as blas
-from dace.transformation.dataflow.lift_einsum import LiftEinsum
 from dace.transformation.passes.canonicalize.finalize import finalize_for_target
+from dace.transformation.passes.canonicalize.idiom_recognition.lift_contractions import LiftContractions
 from dace.transformation.passes.canonicalize.pipeline import canonicalize
 from dace.transformation.passes.vectorization.config import VectorizeConfig
 from dace.transformation.passes.vectorization.enums import ISA, RemainderStrategy
@@ -206,7 +206,7 @@ def bmm_ovr(C: dace.float64[NB, M, N], A: dace.float64[NB, M, K], Bt: dace.float
 def bmm_acc(C: dace.float64[NB, M, N], A: dace.float64[NB, M, K], Bt: dace.float64[NB, K, N]):
     """C[b] += A[b] @ Bt[b] for every batch b -- C is a pre-filled INPUT with NO in-SDFG
     initializer (beta=1): the batched counterpart to gemm_acc, and the nonzero-prior half of the
-    canon batched-accumulate regression. LoopToEinsum/LiftEinsum set Einsum.beta=1 whenever the
+    canon batched-accumulate regression. LiftContractions set Einsum.beta=1 whenever the
     accumulator has a prior writer, which reaches SpecializeMatMul's batched branch and then
     BatchedMatMul(beta=1)."""
 
@@ -329,7 +329,7 @@ def _mark_setzero(sdfg, data):
     """Mark every written ``data`` accumulator as zero-initialized.
 
     Models what a real pass does (the frontend drops the WCR identity arg), so the
-    ``gemm_ovr`` accumulator hits the case-1 beta=0 (overwrite) path in LiftEinsum.
+    ``gemm_ovr`` accumulator hits the case-1 beta=0 (overwrite) path in LiftContractions.
     """
     for st in sdfg.states():
         for nd in st.nodes():
@@ -343,7 +343,7 @@ def test_lift_direct(name):
     sdfg = prog.to_sdfg(simplify=True)
     if name in ("gemm_ovr", "gemv"):  # model the zero-init accumulator (setzero -> beta=0)
         _mark_setzero(sdfg, out_name)
-    sdfg.apply_transformations_repeated(LiftEinsum)
+    (LiftContractions(after_fusion="cpu").apply_pass(sdfg, {}) or 0)
     n_einsum = sum(1 for st in sdfg.states() for nd in st.nodes() if isinstance(nd, blas.Einsum))
     assert n_einsum == n_contractions, f"expected {n_contractions} Einsum nodes, got {n_einsum}"
     sdfg.expand_library_nodes()
@@ -353,7 +353,7 @@ def test_lift_direct(name):
 
 @pytest.mark.parametrize("name", list(_CASES))
 def test_lift_idempotent(name):
-    """Lifting is idempotent: a SECOND ``LiftEinsum`` on an already-lifted SDFG is a
+    """Lifting is idempotent: a SECOND ``LiftContractions`` on an already-lifted SDFG is a
     clean no-op (the contraction is now an ``Einsum`` node, no longer a matchable
     map), and the twice-lifted SDFG still expands + runs correctly.
 
@@ -364,13 +364,13 @@ def test_lift_idempotent(name):
     sdfg = prog.to_sdfg(simplify=True)
     if name == "gemm_ovr":
         _mark_setzero(sdfg, out_name)
-    first = sdfg.apply_transformations_repeated(LiftEinsum)
+    first = LiftContractions(after_fusion="cpu").apply_pass(sdfg, {}) or 0
     n_after_first = sum(1 for st in sdfg.states() for nd in st.nodes() if isinstance(nd, blas.Einsum))
     assert n_after_first == n_contractions, f"first lift: expected {n_contractions} Einsum, got {n_after_first}"
     # Re-run to fixpoint: no contraction maps remain, so nothing is lifted and the
     # Einsum node count is unchanged.
-    second = sdfg.apply_transformations_repeated(LiftEinsum)
-    assert second == 0, f"second LiftEinsum re-lifted {second} time(s); must be a no-op"
+    second = LiftContractions(after_fusion="cpu").apply_pass(sdfg, {}) or 0
+    assert second == 0, f"second LiftContractions re-lifted {second} time(s); must be a no-op"
     n_after_second = sum(1 for st in sdfg.states() for nd in st.nodes() if isinstance(nd, blas.Einsum))
     assert n_after_second == n_contractions, f"second lift changed Einsum count {n_after_first}->{n_after_second}"
     sdfg.expand_library_nodes()
@@ -381,7 +381,7 @@ def test_lift_idempotent(name):
 @pytest.mark.parametrize("name", list(_CASES))
 def test_vectorize_on_prelifted(name):
     """The multi-dim vectorizer accepts an SDFG whose contractions a PRIOR pass
-    already lifted to ``Einsum`` nodes: its own internal ``LiftEinsum`` is a no-op on
+    already lifted to ``Einsum`` nodes: its own internal ``LiftContractions`` is a no-op on
     the existing nodes, and the finalize/expand tail still lowers them correctly.
 
     Models the standalone-after-canonicalize path -- the vectorizer must not assume
@@ -393,7 +393,7 @@ def test_vectorize_on_prelifted(name):
         pytest.skip("gemm_ovr setzero injection is a direct-lift mechanism test")
     sdfg = prog.to_sdfg(simplify=True)
     # Pre-lift: the contractions are Einsum nodes BEFORE the vectorizer runs.
-    sdfg.apply_transformations_repeated(LiftEinsum)
+    (LiftContractions(after_fusion="cpu").apply_pass(sdfg, {}) or 0)
     assert sum(1 for st in sdfg.states() for nd in st.nodes() if isinstance(nd, blas.Einsum)) == n_contractions
     VectorizeCPUMultiDim(
         VectorizeConfig(widths=(8,), target_isa=ISA.SCALAR, remainder_strategy=RemainderStrategy.SCALAR_POSTAMBLE)

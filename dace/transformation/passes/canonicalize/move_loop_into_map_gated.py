@@ -19,8 +19,7 @@ from dace.transformation.passes.scope_write_through import copy_map_input
 
 
 def stride_costs(loop: LoopRegion, sdfg: SDFG) -> tuple[tuple[float, float], tuple[float, float]] | None:
-    """Contiguity scores ``(min_home_stride, total_home_stride)`` of the loop variable and of the best parameter of
-    the maps in ``loop``'s body (smaller is more contiguous), or ``None`` without a map."""
+    """Contiguity scores ``(min_home_stride, total_home_stride)`` of the loop variable and of the best parameter of the maps in ``loop``'s body (smaller is more contiguous), or ``None`` without a map."""
     lanes = lane_maps(loop)
     if not lanes:
         return None
@@ -54,11 +53,7 @@ def repeats_body(loop: LoopRegion) -> bool:
 
 
 def slices_on_plain_lanes(loop: LoopRegion) -> bool:
-    """GPU: whether ``loop``'s body, refused by the plain lane analysis, passes the analysis over every shared axis
-    with the lanes the plain one would take: every top-level map spans the lanes in all its dimensions, so the thread
-    grid is the same, and only the code outside the maps covers a slice per lane along the other dimensions. A map
-    keeping a dimension inside its lane would shrink the grid, and a view would alias across it: both refuse. A copy
-    map counts as code outside the maps."""
+    """GPU: whether ``loop``'s body, refused by the plain lane analysis, passes the analysis over every shared axis with the lanes the plain one would take: every top-level map spans the lanes in all its dimensions, so the thread grid is the same, and only the code outside the maps covers a slice per lane along the other dimensions."""
     sdfg = loop.sdfg
     if analyze_lanes(loop, sdfg).refusal is None:
         return False

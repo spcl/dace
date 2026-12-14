@@ -1,5 +1,5 @@
 # Copyright 2026 ETH Zurich and the DaCe authors. All rights reserved.
-"""A NaN-propagating max fold (ArgMaxLift's ``np.max`` row reduction) lowers to one block per row inside the kernel.
+"""A NaN-propagating max fold (arg-reduction phase's ``np.max`` row reduction) lowers to one block per row inside the kernel.
 
 Reproducer: cross_entropy_loss's row max refused the block lowering as a ``Custom`` reduction, so the offload kept the
 map over rows on the host and issued one device-wide reduction per row (GH200: 3038 ms against 15 ms).

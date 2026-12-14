@@ -125,23 +125,25 @@ def test_duplicate_codegen():
 
 
 def test_cpu_target_honours_openmp_sections():
-    """A plain CPU SDFG that asks for ``#pragma omp parallel sections`` gets them: the knob is
-    live for every CPU target, not a Snitch-only no-op."""
+    """A plain CPU SDFG that asks for ``#pragma omp parallel sections`` gets them on the legacy
+    generator: the knob is live there, not a Snitch-only no-op. The experimental readable
+    generator never emits sections, even when asked (see ``test_readable_opts_out_of_omp_sections``)."""
     sdfg = two_concurrent_components.to_sdfg(simplify=True)
     assert [st for st in sdfg.states() if len(concurrent_subgraphs(st)) > 1], "fixture has no components to wrap"
 
-    code = generated_code(with_sections_requested(sdfg))
-    assert "#pragma omp parallel sections" in code
-    assert "#pragma omp section" in code
-    # Gated: an SDFG that does not ask for it gets the components emitted back to back.
-    off = copy.deepcopy(sdfg)
-    for sd in off.all_sdfgs_recursive():
-        sd.openmp_sections = False
-    off_code = generated_code(off)
-    assert "omp parallel sections" not in off_code
-    # Either way the parallelism has to still be there, in the maps -- one per component.
-    assert code.count("#pragma omp parallel for") == 2
-    assert off_code.count("#pragma omp parallel for") == 2
+    with dace.config.set_temporary("compiler", "cpu", "implementation", value="legacy"):
+        code = generated_code(with_sections_requested(sdfg))
+        assert "#pragma omp parallel sections" in code
+        assert "#pragma omp section" in code
+        # Gated: an SDFG that does not ask for it gets the components emitted back to back.
+        off = copy.deepcopy(sdfg)
+        for sd in off.all_sdfgs_recursive():
+            sd.openmp_sections = False
+        off_code = generated_code(off)
+        assert "omp parallel sections" not in off_code
+        # Either way the parallelism has to still be there, in the maps -- one per component.
+        assert code.count("#pragma omp parallel for") == 2
+        assert off_code.count("#pragma omp parallel for") == 2
 
     rng = np.random.default_rng(1234)
     A, B = rng.random(64), rng.random(64)
@@ -150,6 +152,14 @@ def test_cpu_target_honours_openmp_sections():
     # A single fp64 add / multiply-by-two is exact, so the oracle comparison needs no tolerance.
     assert np.array_equal(C, A + 1.0)
     assert np.array_equal(D, B * 2.0)
+
+
+def test_readable_opts_out_of_omp_sections():
+    """The experimental readable generator never emits sections, even when asked."""
+    sdfg = two_concurrent_components.to_sdfg(simplify=True)
+    assert [st for st in sdfg.states() if len(concurrent_subgraphs(st)) > 1], "fixture has no components to wrap"
+    with dace.config.set_temporary("compiler", "cpu", "implementation", value="experimental_readable"):
+        assert "omp parallel sections" not in generated_code(with_sections_requested(sdfg))
 
 
 def test_canonicalize_opts_out_of_omp_sections():
@@ -163,9 +173,13 @@ def test_canonicalize_opts_out_of_omp_sections():
 
         assert not any(sd.openmp_sections for sd in sdfg.all_sdfgs_recursive())
         assert "omp parallel sections" not in generated_code(sdfg)
-        # Not vacuous: the SAME canonicalized SDFG does emit the construct if the knob is
-        # forced back on, so the opt-out is what keeps it out -- not the shape of the output.
-        assert "#pragma omp parallel sections" in generated_code(with_sections_requested(sdfg))
+        # Not vacuous: the SAME canonicalized SDFG does emit the construct on the legacy
+        # generator if the knob is forced back on, so the opt-out is what keeps it out --
+        # not the shape of the output. The readable generator never emits it, even forced.
+        with dace.config.set_temporary("compiler", "cpu", "implementation", value="legacy"):
+            assert "#pragma omp parallel sections" in generated_code(with_sections_requested(sdfg))
+        with dace.config.set_temporary("compiler", "cpu", "implementation", value="experimental_readable"):
+            assert "omp parallel sections" not in generated_code(with_sections_requested(sdfg))
 
         rng = np.random.default_rng(1234)
         A, B = rng.random(64), rng.random(64)
@@ -187,9 +201,10 @@ def test_vectorize_opts_out_of_omp_sections():
         # Not vacuous: the vectorizer moves the concurrent components into the nested map-body
         # SDFGs (top level keeps one tile-main and one remainder scope), so the state with
         # components to wrap is found recursively -- forcing the knob back on over the whole
-        # tree does emit the construct.
+        # tree does emit the construct on the legacy generator (the readable one never does).
         assert [st for sd in sdfg.all_sdfgs_recursive() for st in sd.states() if len(concurrent_subgraphs(st)) > 1]
-        assert "#pragma omp parallel sections" in generated_code(with_sections_requested(sdfg))
+        with dace.config.set_temporary("compiler", "cpu", "implementation", value="legacy"):
+            assert "#pragma omp parallel sections" in generated_code(with_sections_requested(sdfg))
 
         rng = np.random.default_rng(1234)
         A, B = rng.random(64), rng.random(64)
@@ -202,5 +217,6 @@ def test_vectorize_opts_out_of_omp_sections():
 if __name__ == "__main__":
     test_duplicate_codegen()
     test_cpu_target_honours_openmp_sections()
+    test_readable_opts_out_of_omp_sections()
     test_canonicalize_opts_out_of_omp_sections()
     test_vectorize_opts_out_of_omp_sections()

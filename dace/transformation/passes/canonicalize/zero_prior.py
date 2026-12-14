@@ -1,11 +1,10 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
-"""The zeros a contraction sums onto: the store of ``0`` that leaves an accumulator at the sum's identity just before an
-``Einsum`` adds into it."""
+"""Fold beta onto covering zero stores; drop dead zeros."""
 
 import ast
 from dataclasses import dataclass
 
-from dace import Memlet, dtypes, nodes, subsets
+from dace import Memlet, dtypes, nodes, subsets, symbolic
 from dace.libraries.standard.nodes.fill.node import FillLibraryNode
 from dace.sdfg.state import ControlFlowBlock, SDFGState
 from dace.sdfg.utils import data_in_edges
@@ -13,8 +12,7 @@ from dace.sdfg.utils import data_in_edges
 
 @dataclass(slots=True)
 class ZeroStore:
-    """A store of ``0`` into ``node``, the access node it lands in, over ``subset``; ``observed`` when anything but
-    the sum reads the zeros."""
+    """A store of ``0`` into ``node``, the access node it lands in, over ``subset``; ``observed`` when anything but the sum reads the zeros."""
 
     state: SDFGState
     node: nodes.AccessNode
@@ -80,8 +78,7 @@ def zero_store(state: SDFGState, node: nodes.AccessNode) -> ZeroStore | None:
 
 
 def zero_before_scope(state: SDFGState, out_node: nodes.AccessNode, entry: nodes.Node) -> ZeroStore | None:
-    """The zeros ``out_node``'s array holds when the scope ``entry`` (or node) summing into ``out_node`` starts, stored
-    in this state: ordered before ``entry``, every other access of the array before the zeros or after the sum."""
+    """The zeros ``out_node``'s array holds when the scope ``entry`` (or node) summing into ``out_node`` starts, stored in this state: ordered before ``entry``, every other access of the array before the zeros or after the sum."""
     name = out_node.data
     others = [n for n in state.data_nodes() if n.data == name and n is not out_node]
     for node in others:
@@ -98,8 +95,7 @@ def zero_before_scope(state: SDFGState, out_node: nodes.AccessNode, entry: nodes
 
 
 def zero_before_block(block: ControlFlowBlock, name: str) -> ZeroStore | None:
-    """The zeros array ``name`` holds when ``block`` starts, stored by an earlier state of ``block``'s region and not
-    touched since (module docstring)."""
+    """The zeros array ``name`` holds when ``block`` starts, stored by an earlier state of ``block``'s region and not touched since (module docstring)."""
     region = block.parent_graph
     current = block
     while True:
@@ -119,3 +115,21 @@ def zero_before_block(block: ControlFlowBlock, name: str) -> ZeroStore | None:
         if found is None or current.entry_node(last[0]) is not None:
             return None
         return found
+
+
+def fold_zero_store(
+    zeros: ZeroStore | None, output: subsets.Subset, beta: object, facts: symbolic.Facts
+) -> tuple[object, ZeroStore | None]:
+    """Fold an accumulated beta onto covering zeros; return dead zeros when removal is also safe."""
+    if zeros is None or not zeros.subset.covers_precise(output, facts):
+        return beta, None
+    dead = None if zeros.observed or not output.covers_precise(zeros.subset, facts) else zeros
+    return 0, dead
+
+
+def fold_zero_beta(
+    block: ControlFlowBlock, array: str, output: subsets.Subset, beta: object
+) -> tuple[object, ZeroStore | None]:
+    """Fold an accumulated beta onto covering zeros; return dead zeros when removal is also safe."""
+    zeros = zero_before_block(block, array) if symbolic.equal_valued(1, beta) else None
+    return fold_zero_store(zeros, output, beta, block.sdfg.facts())

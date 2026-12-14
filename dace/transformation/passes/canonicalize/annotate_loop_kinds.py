@@ -142,8 +142,7 @@ WAVEFRONT_TILE_INTERIOR = (
 
 
 def skew_label(a: int, b: int, step: str, unit: str = "") -> str:
-    """What step ``step`` of the diagonal runs: ``step t runs the points with row + column = t of the original nest``;
-    ``unit`` is ``"tile "`` for a diagonal of tiles."""
+    """What step ``step`` of the diagonal runs: ``step t runs the points with row + column = t of the original nest``; ``unit`` is ``\"tile \"`` for a diagonal of tiles."""
 
     def term(coeff: int, name: str) -> str:
         return name if abs(coeff) == 1 else f"{abs(coeff)}*{name}"
@@ -166,8 +165,7 @@ def tile_label(bi: int, bj: int) -> str:
 
 
 def refusal_reason(loop: LoopRegion, session: Any = None) -> LoopRefusal | str | None:
-    """Why ``LoopToMap`` would refuse ``loop`` (its :class:`LoopRefusal`), ``None`` if it would accept, or the text of
-    why it was never examined; ``session`` the :class:`ProbeSession` the caller's probes share."""
+    """Why ``LoopToMap`` would refuse ``loop`` (its :class:`LoopRefusal`), ``None`` if it would accept, or the text of why it was never examined; ``session`` the :class:`ProbeSession` the caller's probes share."""
     if not loop.loop_variable:
         return NO_COUNTER
 
@@ -203,8 +201,7 @@ CARRYING_ACCESS = re.compile(r"^(RAW|WAR|WAW) on (.+?)( \(example.*\))?$")
 
 
 def proven_reason(access: str) -> str:
-    """``on a[j]: <what the order protects> (example ...)`` from ``WAW on a[j] (example ...)``; another access
-    (a carried scalar) as ``: <access>``."""
+    """``on a[j]: <what the order protects> (example ...)`` from ``WAW on a[j] (example ...)``; another access (a carried scalar) as ``: <access>``."""
     found = CARRYING_ACCESS.match(access)
     if found is None:
         return f": {access}"
@@ -213,8 +210,7 @@ def proven_reason(access: str) -> str:
 
 
 def carrying_access(refusal: LoopRefusal | str) -> str:
-    """``refusal`` as the ACCESS that carries it: ``RAW on aa[_loop_it_1 - 1, 8:LEN_2D]``; any other refusal as its
-    message, whole."""
+    """``refusal`` as the ACCESS that carries it: ``RAW on aa[_loop_it_1 - 1, 8:LEN_2D]``; any other refusal as its message, whole."""
     if isinstance(refusal, str):
         return refusal
     if refusal.kind is Refusal.CARRIED_DEPENDENCE and refusal.container is not None and refusal.reads:
@@ -234,8 +230,7 @@ SELF_RECURRENT = re.compile(r"\(assignment (.+)\)$")
 
 
 def carried_symbol_text(refusal: LoopRefusal) -> str:
-    """The carried symbol of a ``CARRIED_SYMBOL`` refusal in the loop's words: its assignment (``pos = pos + 1``),
-    else the symbols an iteration reads before it assigns them."""
+    """The carried symbol of a ``CARRIED_SYMBOL`` refusal in the loop's words: its assignment (``pos = pos + 1``), else the symbols an iteration reads before it assigns them."""
     found = SELF_RECURRENT.search(refusal.message)
     if found is not None:
         return found.group(1)
@@ -258,8 +253,7 @@ SHORT_INDEX = 40
 
 
 def order_requirement(refusal: LoopRefusal) -> str | None:
-    """The class line of a loop whose order the program itself requires, or ``None``: an ordered call, or an exit that
-    ends the loop early."""
+    """The class line of a loop whose order the program itself requires, or ``None``: an ordered call, or an exit that ends the loop early."""
     if refusal.kind is Refusal.ORDERED_SIDE_EFFECT:
         found = ORDERED_EFFECT.search(refusal.message)
         name = found.group(1) if found is not None else "a call in the body"
@@ -288,11 +282,7 @@ UNSHOWN_TAIL = (
 
 
 def unproven_reason(refusal: LoopRefusal, loop: LoopRegion | None = None) -> str:
-    """The reason of an ``unknown`` loop, one template for every refusal: what the test could not show, naming the
-    array or symbol; ``parallel if`` the condition that would settle it; ``otherwise`` what goes wrong.
-    ``loop`` tells a write that stays on the same elements in every iteration from one the test could not show
-    distinct: only a subset made of values fixed before the loop (a constant, a size) is the same in every iteration,
-    an index loaded from an array is not."""
+    """The reason of an ``unknown`` loop, one template for every refusal: what the test could not show, naming the array or symbol; ``parallel if`` the condition that would settle it; ``otherwise`` what goes wrong."""
     kind = refusal.kind
     written = quoted(refusal.container, refusal.writes[0] if refusal.writes else None)
     read = quoted(refusal.container, refusal.reads[0] if refusal.reads else None)
@@ -355,9 +345,7 @@ def unproven_reason(refusal: LoopRefusal, loop: LoopRegion | None = None) -> str
 
 
 def blocked_read(refusal: LoopRefusal, loop: LoopRegion | None, read: str) -> str:
-    """What keeps the solver from the one read of a carried-dependence refusal, as an opening of the reason, or ``""``:
-    an index the loop assigns (:attr:`Reason.ASSIGNED_INDEX`), or a read the test saw only as a range
-    (:attr:`Reason.RANGE_READ`)."""
+    """What keeps the solver from the one read of a carried-dependence refusal, as an opening of the reason, or ``\"\"``: an index the loop assigns (:attr:`Reason.ASSIGNED_INDEX`), or a read the test saw only as a range (:attr:`Reason.RANGE_READ`)."""
     if not refusal.reads or loop is None:
         return ""
     subset = refusal.reads[0]
@@ -424,8 +412,7 @@ class Access(NamedTuple):
 
 
 class Body(NamedTuple):
-    """What :func:`walk_body` collects: element accesses, names that vary within one iteration, the
-    params of maps, and whether some map range moves with the loop."""
+    """What :func:`walk_body` collects: element accesses, names that vary within one iteration, the params of maps, and whether some map range moves with the loop."""
 
     accesses: list[Access]
     varying: OrderedSet[str]
@@ -434,8 +421,7 @@ class Body(NamedTuple):
 
 
 def as_loop_names(expr: symbolic.SymbolicType, mapping: dict[str, sympy.Expr]) -> sympy.Expr:
-    """``expr`` rewritten through ``mapping`` (inner name -> outer expression) and reparsed, so one name is one symbol
-    instance whichever scope minted it."""
+    """``expr`` rewritten through ``mapping`` (inner name -> outer expression) and reparsed, so one name is one symbol instance whichever scope minted it."""
     expr = symbolic.pystr_to_symbolic(str(expr.expr if isinstance(expr, symbolic.SymExpr) else expr))
     repl = {sym: mapping[sym.name] for sym in free_symbols(as_basic(expr)) if sym.name in mapping}
     expr = expr.subs(repl, simultaneous=True) if repl else expr
@@ -553,8 +539,7 @@ def walk_body(
 
 
 def unconditional_states(region: ControlFlowRegion) -> Iterator[SDFGState]:
-    """The states under ``region`` outside every branch: a branch body may never run, so an access in it proves no
-    dependence by pattern (a solver witness takes the branch condition along instead, see :func:`region_sites`)."""
+    """The states under ``region`` outside every branch: a branch body may never run, so an access in it proves no dependence by pattern (a solver witness takes the branch condition along instead, see :func:`region_sites`)."""
     for block in region.nodes():
         if isinstance(block, SDFGState):
             yield block
@@ -613,9 +598,7 @@ def proven_carrying_access(loop: LoopRegion) -> str | None:
 
 
 def pattern_witness(loop: LoopRegion, steps: Any) -> str:
-    """`` (witness: i=0 and i=1)``: the first iteration of ``loop`` and the one ``steps`` iterations later, the pair a
-    pattern-matched dependence (a constant distance, a carried symbol) conflicts on whenever the loop runs that far;
-    empty when the loop has no constant-stride counter to name them by."""
+    """`` (witness: i=0 and i=1)``: the first iteration of ``loop`` and the one ``steps`` iterations later, the pair a pattern-matched dependence (a constant distance, a carried symbol) conflicts on whenever the loop runs that far; empty when the loop has no constant-stride counter to name them by."""
     start, stride = loop_analysis.get_init_assignment(loop), loop_analysis.get_loop_stride(loop)
     if not loop.loop_variable or start is None or stride is None or not as_basic(stride).is_Integer:
         return ""
@@ -671,8 +654,7 @@ COPY_NODE = "CopyLibraryNode"
 
 
 def copy_node(state: SDFGState, node: nodes.Node) -> bool:
-    """Whether ``node`` copies one range into another: a copy library node, or a tasklet of one input and one output
-    (a copy's device lowering, ``gpuMemcpyAsync``) whose memlets each cover their whole range."""
+    """Whether ``node`` copies one range into another: a copy library node, or a tasklet of one input and one output (a copy's device lowering, ``gpuMemcpyAsync``) whose memlets each cover their whole range."""
     if type(node).__name__ == COPY_NODE:
         return True
     if not isinstance(node, nodes.Tasklet) or state.in_degree(node) != 1 or state.out_degree(node) != 1:
@@ -700,8 +682,7 @@ def copy_sites(
     iters: tuple,
     seed: int,
 ) -> list[Site]:
-    """Both ends of an array copy as sites, each range dimension a fresh iterator over that range. A copy library
-    node's two edges are one end each: what it reads and what it writes."""
+    """Both ends of an array copy as sites, each range dimension a fresh iterator over that range."""
     product = type(edge.dst).__name__ in ("Dot", "MatMul") and isinstance(edge.dst, nodes.LibraryNode)
     copy_in = copy_node(state, edge.dst) and isinstance(edge.src, nodes.AccessNode)
     copy_out = copy_node(state, edge.src) and isinstance(edge.dst, nodes.AccessNode)
@@ -746,8 +727,7 @@ def state_sites(
     guard: smt_dependence.Guard | None = (),
     terms: dict[str, sympy.Basic] | None = None,
 ) -> None:
-    """The element accesses of ``state`` and of the nested SDFGs in it, under ``iters`` and their maps; ``guard`` and
-    ``terms`` as :func:`region_sites`."""
+    """The element accesses of ``state`` and of the nested SDFGs in it, under ``iters`` and their maps; ``guard`` and ``terms`` as :func:`region_sites`."""
     terms = mapping if terms is None else terms
     for edge in state.edges():
         scoped = edge.dst if isinstance(edge.dst, nodes.Tasklet) or isinstance(edge.src, nodes.EntryNode) else edge.src
@@ -776,9 +756,7 @@ def region_sites(
     guard: smt_dependence.Guard | None = (),
     terms: dict[str, sympy.Basic] | None = None,
 ) -> None:
-    """Fill ``out`` with the accesses under ``region``, each with the branch conditions it runs under on top of
-    ``guard``. ``terms`` is ``mapping`` for branch conditions only (``None``: ``mapping``): it also holds the values
-    interstate edges assign, which may be conditions themselves (``c = flag[k] != 0``)."""
+    """Fill ``out`` with the accesses under ``region``, each with the branch conditions it runs under on top of ``guard``."""
     terms = mapping if terms is None else terms
     known = assigned_values(region, arrays, terms)
     for block in region.nodes():
@@ -815,9 +793,7 @@ def assigned_names(block: ControlFlowBlock) -> set[str]:
 def assigned_values(
     region: ControlFlowRegion, arrays: ArrayBindings, mapping: dict[str, sympy.Expr]
 ) -> dict[ControlFlowBlock, dict[str, sympy.Basic | None]]:
-    """For each block of ``region``, the symbols an interstate edge of ``region`` assigns before it, in the loop's
-    names: a value every path to the block sets, or ``None`` when the paths disagree or the value reads something
-    the loop cannot name. A symbol missing keeps the value it had when ``region`` began."""
+    """For each block of ``region``, the symbols an interstate edge of ``region`` assigns before it, in the loop's names: a value every path to the block sets, or ``None`` when the paths disagree or the value reads something the loop cannot name."""
     if not region.edges():
         return {}
     order = list(sdutil.dfs_topological_sort(region, [region.start_block]))
@@ -845,8 +821,7 @@ def assigned_values(
 
 
 def in_loop_terms(text: str, arrays: ArrayBindings, mapping: dict[str, sympy.Expr]) -> sympy.Basic | None:
-    """``text``, a branch condition or an assigned value, in the loop's names: each array element it reads named in the
-    loop SDFG's container; ``None`` when it reads an array the loop has no name for."""
+    """``text``, a branch condition or an assigned value, in the loop's names: each array element it reads named in the loop SDFG's container; ``None`` when it reads an array the loop has no name for."""
     expr = symbolic.pystr_to_symbolic(text)
     if not isinstance(expr, sympy.Basic):
         return sympy.sympify(expr)
@@ -863,8 +838,7 @@ def in_loop_terms(text: str, arrays: ArrayBindings, mapping: dict[str, sympy.Exp
 
 
 def size_symbols(sdfg: SDFG) -> set[str]:
-    """The symbols a conflict witness may choose a value for: those the argument arrays' shapes are written in, and
-    those that only bound a loop (a trip count such as ``TSTEPS``), less any the program assigns."""
+    """The symbols a conflict witness may choose a value for: those the argument arrays' shapes are written in, and those that only bound a loop (a trip count such as ``TSTEPS``), less any the program assigns."""
     shapes = {
         s.name
         for desc in sdfg.arrays.values()
@@ -896,16 +870,14 @@ def size_symbols(sdfg: SDFG) -> set[str]:
 
 
 def fixed_symbols(loop: LoopRegion) -> set[str]:
-    """The symbols of ``loop``'s SDFG that nothing inside ``loop`` assigns: a value set before the loop runs or passed
-    by the caller (a column index), the same in every iteration."""
+    """The symbols of ``loop``'s SDFG that nothing inside ``loop`` assigns: a value set before the loop runs or passed by the caller (a column index), the same in every iteration."""
     assigned = {name for edge in loop.all_interstate_edges(recursive=True) for name in edge.data.assignments}
     loops = [r for r in loop.all_control_flow_regions(recursive=True) if isinstance(r, LoopRegion)]
     return set(loop.sdfg.symbols) - assigned - {r.loop_variable for r in loops} - set(loop.sdfg.constants)
 
 
 def outer_containers(sdfg: SDFG, name: str) -> list[nodes.AccessNode] | None:
-    """The access nodes every caller of ``sdfg`` binds its argument ``name`` to, ``None`` unless each one is an access
-    node (``sdfg`` is the top SDFG, or the binding is not a plain container)."""
+    """The access nodes every caller of ``sdfg`` binds its argument ``name`` to, ``None`` unless each one is an access node (``sdfg`` is the top SDFG, or the binding is not a plain container)."""
     node, state = sdfg.parent_nsdfg_node, sdfg.parent
     if node is None or not isinstance(state, SDFGState) or node not in state.nodes():
         return None
@@ -917,8 +889,7 @@ def outer_containers(sdfg: SDFG, name: str) -> list[nodes.AccessNode] | None:
 
 
 def is_scratch(sdfg: SDFG, name: str) -> bool:
-    """Whether container ``name`` of ``sdfg`` is scratch: a transient here, or an argument of a nested SDFG that every
-    caller binds to scratch."""
+    """Whether container ``name`` of ``sdfg`` is scratch: a transient here, or an argument of a nested SDFG that every caller binds to scratch."""
     desc = sdfg.arrays.get(name)
     if desc is None:
         return False
@@ -929,8 +900,7 @@ def is_scratch(sdfg: SDFG, name: str) -> bool:
 
 
 def is_free_input(sdfg: SDFG, name: str) -> bool:
-    """Whether container ``name`` of ``sdfg`` is input the program never computes: not a transient, not written in
-    ``sdfg``, and, as an argument of a nested SDFG, bound by every caller to such a container."""
+    """Whether container ``name`` of ``sdfg`` is input the program never computes: not a transient, not written in ``sdfg``, and, as an argument of a nested SDFG, bound by every caller to such a container."""
     desc = sdfg.arrays.get(name)
     if desc is None or desc.transient or array_facts.writes(sdfg, name):
         return False
@@ -941,8 +911,7 @@ def is_free_input(sdfg: SDFG, name: str) -> bool:
 
 
 class Search(NamedTuple):
-    """What the witness search found: the label of a witnessed dependence, else the computed values the one conflict it
-    found rests on, if any."""
+    """What the witness search found: the label of a witnessed dependence, else the computed values the one conflict it found rests on, if any."""
 
     label: str | None = None
     blocker: str | None = None
@@ -954,8 +923,7 @@ class Search(NamedTuple):
 
 
 def declared_conditions(loop: LoopRegion, traps: list[tuple[str, set[str]]]) -> smt_dependence.Guard:
-    """What ``loop``'s program declares of its symbols, as conditions a witness must satisfy: the entry ``abort()``
-    guards that reach ``loop``'s function (``traps``), and the relations assumed of its symbols."""
+    """What ``loop``'s program declares of its symbols, as conditions a witness must satisfy: the entry ``abort()`` guards that reach ``loop``'s function (``traps``), and the relations assumed of its symbols."""
     relations = {
         symbolic_facts.RelationKind.LT: sympy.Lt,
         symbolic_facts.RelationKind.LE: sympy.Le,
@@ -968,10 +936,7 @@ def declared_conditions(loop: LoopRegion, traps: list[tuple[str, set[str]]]) -> 
 
 
 def witnessed_carrying_access(loop: LoopRegion, traps: list[tuple[str, set[str]]] | None = None) -> str | None:
-    """``RAW on A[k, j] (witness: N=3, k=0 and k=1)`` when the solver finds two iterations of ``loop`` that touch one
-    element of an argument array, choosing values for array sizes only; a parameter the caller fixes may appear
-    when the conflict holds for every in-bounds value of it, and so may an array the program fills before the loop,
-    when it holds for every content its range allows."""
+    """``RAW on A[k, j] (witness: N=3, k=0 and k=1)`` when the solver finds two iterations of ``loop`` that touch one element of an argument array, choosing values for array sizes only; a parameter the caller fixes may appear when the conflict holds for every in-bounds value of it, and so may an array the program fills before the loop, when it holds for every content its range allows."""
     return witness_search(loop, traps).label
 
 
@@ -1073,9 +1038,7 @@ def witness_search(loop: LoopRegion, traps: list[tuple[str, set[str]]] | None = 
 
 
 def merged_branches(sites: list[Site]) -> list[Site]:
-    """``sites`` with every pair that differs only in the sign of one branch condition merged into one site without
-    that condition: an access copied into both branches of an if/else (a hoisted guard) happens either way, even when
-    the condition reads computed values the solver cannot take."""
+    """``sites`` with every pair that differs only in the sign of one branch condition merged into one site without that condition: an access copied into both branches of an if/else (a hoisted guard) happens either way, even when the condition reads computed values the solver cannot take."""
     merged = list(sites)
     changed = True
     # Each round merges disjoint pairs; nested branches (``if/elif/else``) take one round per level.
@@ -1099,8 +1062,7 @@ def merged_branches(sites: list[Site]) -> list[Site]:
 
 
 def guard_reading_written(loop: LoopRegion, sites: list[Site]) -> str | None:
-    """``the guard aa[0, j] reads aa`` for the first branch condition under ``loop`` that reads, directly or through a
-    scalar its state loads, a container the loop writes; else ``None``."""
+    """``the guard aa[0, j] reads aa`` for the first branch condition under ``loop`` that reads, directly or through a scalar its state loads, a container the loop writes; else ``None``."""
     written = OrderedSet(site.access.array for site in sites if site.access.write)
     for site in sites:
         for term, unused_holds in site.guard or ():
@@ -1125,9 +1087,7 @@ def guard_reading_written(loop: LoopRegion, sites: list[Site]) -> str | None:
 
 
 def input_guard(loop: LoopRegion, guard: smt_dependence.Guard | None) -> smt_dependence.Guard | None:
-    """``guard`` when every array it reads is integer data nothing under ``loop`` writes and that the witness search can
-    take as it is: input the witness may choose, a table of the SDFG's constants, or (one-dimensional) an array the
-    program fills before ``loop``; else ``None``."""
+    """``guard`` when every array it reads is integer data nothing under ``loop`` writes and that the witness search can take as it is: input the witness may choose, a table of the SDFG's constants, or (one-dimensional) an array the program fills before ``loop``; else ``None``."""
     if not guard:
         return guard
     written = {
@@ -1155,16 +1115,12 @@ def guard_arrays(guard: smt_dependence.Guard) -> OrderedSet[str]:
 
 
 def flows_into(read: Site, write: Site) -> bool:
-    """Whether ``write`` is downstream of ``read`` in one state under the same iterators, so in every instance of the
-    two the read happens first."""
+    """Whether ``write`` is downstream of ``read`` in one state under the same iterators, so in every instance of the two the read happens first."""
     return read.state is write.state and read.iters == write.iters and write.node in read.state.bfs_nodes(read.node)
 
 
 def unseen_writes(region: ControlFlowRegion) -> set[str]:
-    """The containers of ``region``'s SDFG that some write under ``region`` stores to without a site
-    :func:`region_sites` sees: a write that may not happen, a library node writing, a tasklet writing more than one
-    element, a write in a loop without a constant-stride counter, or such a write inside a nested SDFG (named by the
-    container the nested SDFG writes out to). A write under a branch is a site with its condition."""
+    """The containers of ``region``'s SDFG that some write under ``region`` stores to without a site :func:`region_sites` sees: a write that may not happen, a library node writing, a tasklet writing more than one element, a write in a loop without a constant-stride counter, or such a write inside a nested SDFG (named by the container the nested SDFG writes out to)."""
     found: set[str] = set()
     for block in region.all_control_flow_blocks():
         if isinstance(block, LoopRegion) and block.loop_variable and loop_range(block, {}) is None:
@@ -1203,10 +1159,7 @@ def array_extent(sdfg: SDFG, name: str, dims: int) -> tuple[sympy.Expr | None, .
 
 
 def rewritten_in_iteration(read: Site, sites: list[Site]) -> bool:
-    """Whether some write of the same iteration stores the very element ``read`` loads before the read: at the same
-    index under the same iterators, or, unconditionally, over a range of each dimension that covers the range the read
-    spans (a time loop's ``b[1:N-1] = f(a)`` then ``a[1:N-1] = b[1:N-1]``, its copy under an iterator of its own). A
-    write after the read leaves the read an earlier iteration's value."""
+    """Whether some write of the same iteration stores the very element ``read`` loads before the read: at the same index under the same iterators, or, unconditionally, over a range of each dimension that covers the range the read spans (a time loop's ``b[1:N-1] = f(a)`` then ``a[1:N-1] = b[1:N-1]``, its copy under an iterator of its own)."""
     return any(
         site.access.write
         and site.access.array == read.access.array
@@ -1227,8 +1180,7 @@ def rewritten_in_iteration(read: Site, sites: list[Site]) -> bool:
 
 
 def covers(write: Site, read: Site) -> bool:
-    """Whether, in one iteration of the carrying loop (the first iterator, which both sites share), ``write`` stores
-    every element ``read`` loads: per dimension, the contiguous range its index spans holds the read's."""
+    """Whether, in one iteration of the carrying loop (the first iterator, which both sites share), ``write`` stores every element ``read`` loads: per dimension, the contiguous range its index spans holds the read's."""
     if not write.iters or not read.iters or write.iters[0] != read.iters[0]:
         return False
     for written, loaded in zip(write.access.index, read.access.index):
@@ -1243,8 +1195,7 @@ def covers(write: Site, read: Site) -> bool:
 
 
 def index_span(expr: Any, inner: tuple[smt_dependence.IterRange, ...]) -> tuple[sympy.Expr, sympy.Expr] | None:
-    """The first and last value ``expr`` takes over the iterators ``inner``, when it is a point or moves with one
-    unit-step iterator at slope 1, so it covers every value in between; else ``None``."""
+    """The first and last value ``expr`` takes over the iterators ``inner``, when it is a point or moves with one unit-step iterator at slope 1, so it covers every value in between; else ``None``."""
     expr = as_basic(sympy.sympify(expr))
     moving = [it for it in inner if it[0] in free_names(expr)]
     if not moving:
@@ -1259,8 +1210,7 @@ def index_span(expr: Any, inner: tuple[smt_dependence.IterRange, ...]) -> tuple[
 
 
 def written_before(write: Site, read: Site) -> bool:
-    """Whether every iteration runs ``write`` before ``read``: in one state, the read downstream of the write; else
-    the write's block precedes the read's in the innermost region holding both."""
+    """Whether every iteration runs ``write`` before ``read``: in one state, the read downstream of the write; else the write's block precedes the read's in the innermost region holding both."""
     if write.state is None or read.state is None:
         return False
     if write.state is read.state:
@@ -1291,14 +1241,12 @@ def enclosing(block: Any) -> Any:
 
 
 def site_text(site: Site) -> str:
-    """``A[k, 0:k]``: the site's index, each iterator inside the carrying loop written as its range, since the
-    rendering may rename it."""
+    """``A[k, 0:k]``: the site's index, each iterator inside the carrying loop written as its range, since the rendering may rename it."""
     return f"{site.access.array}[{', '.join(index_text(e, site.iters[1:]) for e in site.access.index)}]"
 
 
 def index_text(expr: sympy.Expr, inner: tuple[smt_dependence.IterRange, ...]) -> str:
-    """``expr`` with the one unit-step iterator of ``inner`` it adds, as a range: ``j + 1`` -> ``1:N + 1``; a copy's
-    iterator, which the rendering has no name for, always as its range."""
+    """``expr`` with the one unit-step iterator of ``inner`` it adds, as a range: ``j + 1`` -> ``1:N + 1``; a copy's iterator, which the rendering has no name for, always as its range."""
     found = [(name, begin, end) for name, begin, end, step in inner if step == 1 and name in free_names(expr)]
     copies = [it for it in inner if it[0].startswith(COPY_ITERATOR) and it[0] in free_names(expr)]
     if len(found) != 1 or copies and found[0][0] != copies[0][0]:
@@ -1315,8 +1263,7 @@ COPY_ITERATOR = "__copy"
 
 
 def copy_range_text(expr: sympy.Expr, copies: list[smt_dependence.IterRange]) -> str:
-    """``expr`` with its first copy iterator written as the range it covers, ``lo:hi + 1:stride``, and any other one
-    as ``lo..hi``: the rendering has no name for either."""
+    """``expr`` with its first copy iterator written as the range it covers, ``lo:hi + 1:stride``, and any other one as ``lo..hi``: the rendering has no name for ei."""
     name, begin, end, step = copies[0]
     var = next(s for s in expr.free_symbols if str(s) == name)
     slope = sympy.diff(expr, var) * step
@@ -1344,8 +1291,7 @@ def conflict_label(first: Site, second: Site, witness: dict[str, int], carrier: 
 
 
 def loop_hint(loop: LoopRegion, session: Any = None, traps: list[tuple[str, set[str]]] | None = None) -> str:
-    """The hint text naming what kind of loop ``loop`` is; ``session`` as :func:`refusal_reason`; ``traps`` the entry
-    ``abort()`` guards its function rests on, which a witness must satisfy."""
+    """The hint text naming what kind of loop ``loop`` is; ``session`` as :func:`refusal_reason`; ``traps`` the entry ``abort()`` guards its function rests on, which a witness must satisfy."""
     reason = refusal_reason(loop, session)
     if reason is None:
         if loop.pinned_sequential:
@@ -1397,9 +1343,7 @@ def unproven_hint(loop: LoopRegion, reason: str) -> str:
 
 
 def recurrence_before_rewrite(loop: LoopRegion) -> str | None:
-    """The ``sequential`` label of ``loop`` when its body as it stands proves a carried dependence, naming only the
-    array: a pass about to rewrite the body (a wavefront skew) records it, because the rewritten body's accesses are
-    guarded and prove nothing, and its counters are gone."""
+    """The ``sequential`` label of ``loop`` when its body as it stands proves a carried dependence, naming only the array: a pass about to rewrite the body (a wavefront skew) records it, because the rewritten body's accesses are guarded and prove nothing, and its counters are gone."""
     reason = refusal_reason(loop)
     if reason is None or isinstance(reason, str):
         return None
@@ -1411,8 +1355,7 @@ def recurrence_before_rewrite(loop: LoopRegion) -> str | None:
 
 
 def parallel_loop_hint(loop: LoopRegion) -> str:
-    """``PARALLEL`` for a loop ``LoopToMap`` accepts, or ``REDUCTION`` when its body accumulates through a WCR write
-    two iterations may share; either names the loop-local containers each iteration writes."""
+    """``PARALLEL`` for a loop ``LoopToMap`` accepts, or ``REDUCTION`` when its body accumulates through a WCR write two iterations may share; either names the loop-local containers each iteration writes."""
     states = list(loop.states())
     private = loop_private(loop, states)
     reductions = OrderedSet(
@@ -1425,8 +1368,7 @@ def parallel_loop_hint(loop: LoopRegion) -> str:
 
 
 def moving_names(loop: LoopRegion) -> list[str]:
-    """The names that change within one iteration of ``loop``: inner loop counters, map parameters and interstate
-    assignments at any depth. A write index that adds one of them to the counter is not shown injective."""
+    """The names that change within one iteration of ``loop``: inner loop counters, map parameters and interstate assignments at any depth."""
     names = OrderedSet(name for edge in loop.all_interstate_edges(recursive=True) for name in edge.data.assignments)
     for region in loop.all_control_flow_regions(recursive=True):
         if isinstance(region, LoopRegion) and region is not loop and region.loop_variable:
@@ -1439,8 +1381,7 @@ def moving_names(loop: LoopRegion) -> list[str]:
 
 
 def distinct_per_iteration(subset: Subset | None, params: list[str], varying: list[str] | None = None) -> bool:
-    """Whether two iterations over ``params`` always write different elements of ``subset``: each parameter indexes
-    a dimension of its own, ``c * p + offset`` with a constant ``c != 0`` and no other parameter or ``varying`` name."""
+    """Whether two iterations over ``params`` always write different elements of ``subset``: each parameter indexes a dimension of its own, ``c * p + offset`` with a constant ``c != 0`` and no other parameter or ``varying`` name."""
     if subset is None:
         return False
     points = [as_basic(begin) for begin, end, step in subset.ndrange() if begin == end]
@@ -1464,8 +1405,7 @@ def reduction_text(wcr: str, name: str) -> str:
 
 
 def wcr_writes(states: list[SDFGState]) -> list[tuple[str, str, Subset]]:
-    """``(container, wcr, subset)`` of every accumulating write in ``states``; a nested SDFG's as the memlet that
-    leaves it."""
+    """``(container, wcr, subset)`` of every accumulating write in ``states``; a nested SDFG's as the memlet that leaves it."""
     found = []
     for state in states:
         found.extend(
@@ -1485,8 +1425,7 @@ def wcr_writes(states: list[SDFGState]) -> list[tuple[str, str, Subset]]:
 
 
 def loop_private(loop: LoopRegion, states: list[SDFGState]) -> list[str]:
-    """The transients only ``loop`` accesses that an iteration writes outside every map, at an element the counter does
-    not move: one buffer the rendering declares before the loop, which ``LoopToMap`` would privatize."""
+    """The transients only ``loop`` accesses that an iteration writes outside every map, at an element the counter does not move: one buffer the rendering declares before the loop, which ``LoopToMap`` would privatize."""
     sdfg = loop.sdfg
     inside = OrderedSet(states)
     outside = OrderedSet(n.data for state in sdfg.states() if state not in inside for n in state.data_nodes())
@@ -1506,9 +1445,7 @@ def loop_private(loop: LoopRegion, states: list[SDFGState]) -> list[str]:
 
 
 def carriers(loop: LoopRegion) -> dict[str, str | None]:
-    """The containers that carry values from one iteration of ``loop`` to the next, each with the container a whole
-    copy writes it from (``x`` carried as ``x = y``) or ``None``: written in the body, and read as input by the first
-    state of the body that touches them, so the read sees the previous iteration's write."""
+    """The containers that carry values from one iteration of ``loop`` to the next, each with the container a whole copy writes it from (``x`` carried as ``x = y``) or ``None``: written in the body, and read as input by the first state of the body that touches them, so the read sees the previous iteration's write."""
     seen: OrderedSet[str] = OrderedSet()
     exposed: OrderedSet[str] = OrderedSet()
     written: dict[str, str | None] = {}
@@ -1533,8 +1470,7 @@ def carriers(loop: LoopRegion) -> dict[str, str | None]:
 
 
 def carrier_note(loop: LoopRegion, access: str) -> str:
-    """``; x carries the values to the next iteration (x = y)`` for the carriers of ``loop`` other than the container
-    ``access`` names, or ``""``."""
+    """``; x carries the values to the next iteration (x = y)`` for the carriers of ``loop`` other than the container ``access`` names, or ``\"\"``."""
     named = re.search(r"on (\w+)\[", access) or re.search(r"on (\w+)", access)
     if access.startswith("WAW"):  # an output conflict names no value handed on: the carrier still says which
         named = None
@@ -1546,8 +1482,7 @@ def carrier_note(loop: LoopRegion, access: str) -> str:
 
 
 def proof_of_carry(loop: LoopRegion, reason: LoopRefusal, witnessed: str | None) -> str | None:
-    """The access that proves ``loop`` carries a dependence, or ``None``: the solver ``witnessed`` (its
-    :func:`witness_search` label), else a constant distance or a carried symbol ``LoopToMap`` named."""
+    """The access that proves ``loop`` carries a dependence, or ``None``: the solver ``witnessed`` (its :func:`witness_search` label), else a constant distance or a carried symbol ``LoopToMap`` named."""
     if witnessed is not None:
         # An output conflict says less than a value handed on: a flow or anti dependence, when one is proven, wins
         return (witnessed.startswith("WAW") and proven_carrying_access(loop)) or witnessed
@@ -1570,8 +1505,7 @@ def proof_of_carry(loop: LoopRegion, reason: LoopRefusal, witnessed: str | None)
 
 
 def assigned_under_branch(loop: LoopRegion, symbols: Iterable[str]) -> bool:
-    """Whether a branch inside ``loop`` encloses an assignment of one of ``symbols``: a branch elsewhere in the body
-    (QE vexx's ``if (arr35 >= mb)`` beside ``ijh = ijh + 1``) does not let an iteration skip it."""
+    """Whether a branch inside ``loop`` encloses an assignment of one of ``symbols``: a branch elsewhere in the body (QE vexx's ``if (arr35 >= mb)`` beside ``ijh = ijh + 1``) does not let an iteration skip it."""
     names = set(symbols)
     for region in loop.all_control_flow_regions():
         if not any(names & e.data.assignments.keys() for e in region.edges()):
@@ -1597,8 +1531,7 @@ GUARD_HEAD = re.compile(r"^if (.*):\s*$", re.MULTILINE)
 
 
 def entry_traps(sdfg: SDFG) -> list[tuple[str, set[str]]]:
-    """``(predicate, names)`` for every abort guard in ``sdfg``'s own states: what the program assumes, and the symbols
-    it names."""
+    """``(predicate, names)`` for every abort guard in ``sdfg``'s own states: what the program assumes, and the symbols it names."""
     guards = [node for state in sdfg.states() for node in state.nodes() if tasklet_utils.is_abort_guard(node)]
     return [trap for trap in map(guard_trap, guards) if trap is not None]
 
@@ -1615,8 +1548,7 @@ def guard_trap(node: nodes.Tasklet) -> tuple[str, set[str]] | None:
 
 
 def function_traps(sdfg: SDFG, inherited: list[tuple[str, set[str]]], out: dict[int, list]) -> None:
-    """Fill ``out`` (by ``id``) with the traps every function under ``sdfg`` may rest on, in its own names: a caller's
-    trap passes into a nested SDFG through its symbol mapping, and is dropped there if a symbol has no inner name."""
+    """Fill ``out`` (by ``id``) with the traps every function under ``sdfg`` may rest on, in its own names: a caller's trap passes into a nested SDFG through its symbol mapping, and is dropped there if a symbol has no inner name."""
     # A symbol the function's code never uses is not one of its parameters in the rendering either.
     used = OrderedSet(str(name) for name in sdfg.used_symbols(all_symbols=False)) if inherited else OrderedSet()
     traps = [(held, names) for held, names in inherited if names <= used] + entry_traps(sdfg)
@@ -1649,9 +1581,7 @@ def map_names(state: SDFGState, entry: nodes.MapEntry) -> set[str]:
 
 
 def map_reductions(state: SDFGState, entry: nodes.MapEntry) -> list[str]:
-    """``+ into s`` for every container the map accumulates into, through a WCR edge leaving its exit or a WCR write
-    inside a nested SDFG in its scope, in name order; not where every write provably lands on a different element per
-    iteration."""
+    """``+ into s`` for every container the map accumulates into, through a WCR edge leaving its exit or a WCR write inside a nested SDFG in its scope, in name order; not where every write provably lands on a different element per iteration."""
     found: OrderedSet[str] = OrderedSet()
     params = list(entry.map.params)
     # Marked non-atomic where the CPU axes split proved the scatter distinct per iteration of this map
@@ -1674,8 +1604,7 @@ def map_reductions(state: SDFGState, entry: nodes.MapEntry) -> list[str]:
 
 
 class NestedOutput(NamedTuple):
-    """A container outside a map that a nested SDFG in the map's scope writes: the accumulation operator if it
-    accumulates, and the subsets of its writes inside, in the map's names."""
+    """A container outside a map that a nested SDFG in the map's scope writes: the accumulation operator if it accumulates, and the subsets of its writes inside, in the map's names."""
 
     container: str
     wcr: str | None
@@ -1701,9 +1630,7 @@ def nested_outputs(state: SDFGState, entry: nodes.MapEntry) -> list[NestedOutput
 
 
 def writes_through(state: SDFGState, edge: MultiConnectorEdge[Memlet]) -> list[Subset | None]:
-    """The subsets the nested SDFG at the source of ``edge`` writes through it, in the caller's indices and through
-    any deeper nested SDFG; ``None`` for a dynamic write whose elements are not known there. Through a view of part of
-    the container the inner indices start elsewhere, so the memlet of ``edge`` bounds the writes instead."""
+    """The subsets the nested SDFG at the source of ``edge`` writes through it, in the caller's indices and through any deeper nested SDFG; ``None`` for a dynamic write whose elements are not known there."""
     node = edge.src
     outer, inner = state.sdfg.arrays[edge.data.data], node.sdfg.arrays[edge.src_conn]
     whole = str(edge.data.subset) == str(Range.from_array(outer))
@@ -1736,9 +1663,7 @@ def as_outer(subset: Subset, mapping: dict[str, Any]) -> Subset:
 
 
 def shared_buffers(state: SDFGState, entry: nodes.MapEntry) -> list[str]:
-    """Transients outside the map that a nested SDFG in its scope writes, without accumulating, at elements no map
-    parameter moves: every iteration writes the same elements, so the iterations share one buffer (a scratch lifted
-    out of the nested SDFG), and a parallel run needs a copy per iteration."""
+    """Transients outside the map that a nested SDFG in its scope writes, without accumulating, at elements no map parameter moves: every iteration writes the same elements, so the iterations share one buffer (a scratch lifted out of the nested SDFG), and a parallel run needs a copy per iteration."""
     params = OrderedSet(entry.map.params)
     found: OrderedSet[str] = OrderedSet()
     for call in nested_outputs(state, entry):
@@ -1751,8 +1676,7 @@ def shared_buffers(state: SDFGState, entry: nodes.MapEntry) -> list[str]:
 
 
 def parallel_hint(state: SDFGState, entry: nodes.MapEntry, traps: list[tuple[str, set[str]]]) -> str:
-    """``PARALLEL``, or ``REDUCTION`` for a map that accumulates, naming the entry traps whose symbols the map's
-    element accesses use."""
+    """``PARALLEL``, or ``REDUCTION`` for a map that accumulates, naming the entry traps whose symbols the map's element accesses use."""
     if entry.map.schedule == dtypes.ScheduleType.CPU_Persistent:
         return TEAM
     first = PARALLEL
@@ -1769,9 +1693,7 @@ def parallel_hint(state: SDFGState, entry: nodes.MapEntry, traps: list[tuple[str
 
 
 def expanded_map_hint(state: SDFGState, entry: nodes.MapEntry, original: str | None) -> str | None:
-    """The hint of one map of the nest ``MapExpansion`` made of a labelled map (``original``): its class line
-    re-derived for its own parameters, as :func:`parallel_hint` would, keeping the entry traps the original line rests
-    on; the outermost map keeps the original's notes. ``None`` when the original had no class line."""
+    """The hint of one map of the nest ``MapExpansion`` made of a labelled map (``original``): its class line re-derived for its own parameters, as :func:`parallel_hint` would, keeping the entry traps the original line rests on; the outermost map keeps the original's notes."""
     lines = (original or "").split("\n")
     if not lines[0].startswith(
         (LoopClass.PARALLEL.prefix + Reason.INDEPENDENT.value, LoopClass.PARALLEL.prefix + Reason.REDUCTION.value)
@@ -1792,8 +1714,7 @@ PARTIALLY_READ = "contraction: only {read} of its {size} output elements are rea
 
 
 def partially_read_hint(state: SDFGState, node: nodes.LibraryNode) -> str | None:
-    """:data:`PARTIALLY_READ` for a contraction library node whose one output, a transient, is read only in
-    ``state`` and by fewer elements than it holds (not provably all of them), else ``None``."""
+    """:data:`PARTIALLY_READ` for a contraction library node whose one output, a transient, is read only in ``state`` and by fewer elements than it holds (not provably all of them), else ``None``."""
     if not isinstance(node, CONTRACTION_TYPES):
         return None
     written = data_out_edges(state, node)
@@ -1817,11 +1738,7 @@ def partially_read_hint(state: SDFGState, node: nodes.LibraryNode) -> str | None
 
 
 def require_classes(sdfg: SDFG) -> None:
-    """Raise unless every Map and LoopRegion in ``sdfg`` opens its hint with its class: the rendering's header
-    promises one comment per loop, and a loop without one reads as nothing anybody checked.
-
-    :raises RuntimeError: naming the loops and maps without a class.
-    """
+    """Raise unless every Map and LoopRegion in ``sdfg`` opens its hint with its class: the rendering's header promises one comment per loop, and a loop without one reads as nothing anybody checked."""
     missing = [
         node.label
         for node, parent in sdfg.all_nodes_recursive()

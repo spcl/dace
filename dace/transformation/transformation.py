@@ -294,7 +294,7 @@ class PatternTransformation(TransformationBase, Generic[GraphT]):
             return type(self).__name__ < type(other).__name__
 
         self_ids = iter(self.subgraph.values())
-        other_ids = iter(self.subgraph.values())
+        other_ids = iter(other.subgraph.values())
 
         try:
             self_id = next(self_ids)

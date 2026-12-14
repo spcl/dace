@@ -129,7 +129,7 @@ def fold_self_referential_iedge_ivs(
         if {str(s) for s in step.free_symbols} & {loop.loop_variable, *iv_edge_sites}:
             continue
         # Only fold when the counter is dead after the loop. If its post-loop
-        # value is consumed, InductionVariableSubstitution owns the rewrite (it
+        # value is consumed, ClosedFormSubstitution owns the rewrite (it
         # materialises the exit value); folding here would drop the update.
         if (
             not symbol_is_dead_outside_loop(loop, name)

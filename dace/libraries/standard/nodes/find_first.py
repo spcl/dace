@@ -213,6 +213,33 @@ class ExpandFindFirstPure(ExpandTransformation):
         node.validate(parent_sdfg, parent_state)
         refuse_wrong_machine(node, parent_state, parent_sdfg, want_device=False)
         nsdfg = dace.SDFG(f"{node.label}_pure")
+        defined = parent_state.symbols_defined_at(node)
+        by_name: dict[str, object] = {}
+        for edge in (*parent_state.in_edges(node), *parent_state.out_edges(node)):
+            if edge.data.data in parent_sdfg.arrays:
+                for sym in parent_sdfg.arrays[edge.data.data].free_symbols:
+                    by_name.setdefault(str(sym), sym)
+        for name in sorted(set(node.free_symbols) | set(by_name)):
+            if name == INDEX_NAME or name in nsdfg.symbols or name in nsdfg.arrays:
+                continue
+            if name in parent_sdfg.symbols:
+                # The parent repository is authoritative: a descriptor instance re-minted from a
+                # bare name carries the default type (gotcha #3), so it must not precede the repo.
+                dtype = parent_sdfg.symbols[name]
+                predicates = parent_sdfg.symbol_repo.params.predicates.get(name, frozenset())
+                scale = symbolic.Scale.SMALL if name in parent_sdfg.symbol_repo.small else symbolic.Scale.DEFAULT
+                nsdfg.add_symbol(name, dtype, predicates=predicates, scale=scale)
+                if name in parent_sdfg.symbol_repo.shape_declared:
+                    nsdfg.symbol_repo.shape_declared.add(name)
+                if name in parent_sdfg.constants_prop and name not in nsdfg.constants_prop:
+                    ctype, cval = parent_sdfg.constants_prop[name]
+                    nsdfg.add_constant(name, cval, ctype)
+            elif name in by_name:
+                nsdfg.add_symbol(by_name[name])
+            elif name in defined:
+                nsdfg.add_symbol(name, defined[name])
+            elif isinstance(parent_sdfg.arrays.get(name), dace.data.Scalar):
+                nsdfg.add_symbol(name, parent_sdfg.arrays[name].dtype)
         scalars: dict[str, Memlet] = {}
         for edge in parent_state.in_edges(node):
             if edge.dst_conn is None:

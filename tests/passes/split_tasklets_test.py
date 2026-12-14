@@ -1252,29 +1252,8 @@ def test_split_keeps_tasklet_the_splitter_declines(body: str):
     sdfg.validate()
 
 
-if __name__ == "__main__":
-    for _body in declined_bodies:
-        test_to_ssa_declines_multi_statement_body(_body)
-        test_split_keeps_tasklet_the_splitter_declines(_body)
-    test_split_infers_complex_intermediate_with_int_symbol()
-    test_split_function_call_intermediate_uses_operand_type()
-    for _dt in [dace.float16, dace.int8, dace.complex64]:
-        test_split_infers_intermediate_dtype_rigorously(_dt)
-    test_symbol_in_tasklet()
-    test_branch_fusion_tasklets()
-    test_branch_fusion_tasklets_two()
-    test_expressions_with_nested_sdfg_and_explicit_typecast()
-    test_expressions_with_typecast_first_in_map()
-    for expression_str, expected_num_statements in example_expressions:
-        test_single_tasklet_split(expression_str, expected_num_statements)
-    for expression_strs, expected_num_statements in example_double_expressions:
-        test_double_tasklet_split(expression_strs, expected_num_statements)
-    for expression_strs, expected_num_statements in example_symbol_only_expressions:
-        test_single_tasklet_symbol_only_split(expression_str, expected_num_statements)
-    test_complex_expression()
-    test_complex_expression_with_scalars()
-    test_ordering_edges_survive_alongside_data_connections("out = inp + 1.0 + 2.0", 0, [])
-    test_ordering_edges_survive_alongside_data_connections("out = dace.float64(S) + inp", 1, ["input"])
+# Direct runner lives at end of file (after all test definitions) so late-defined
+# tests are covered; see the trailing `if __name__ == "__main__":` block.
 
 # Per user direction 2026-06-09: ensure SplitTasklets handles ANY function call by lifting
 # arguments to SSA. The legacy allowlist (``log`` / ``exp`` / ...) made unfamiliar function
@@ -1502,3 +1481,55 @@ def test_conditional_with_an_unassignable_branch_is_declined():
 def test_multi_statement_body_without_a_conditional_is_still_declined():
     """The annotation-then-assignment shape must keep being left intact."""
     assert to_ssa("_out: dace.float64\n_out = a * b") == []
+
+
+if __name__ == "__main__":
+    for _body in declined_bodies:
+        test_to_ssa_declines_multi_statement_body(_body)
+        test_split_keeps_tasklet_the_splitter_declines(_body)
+    test_split_infers_complex_intermediate_with_int_symbol()
+    test_split_function_call_intermediate_uses_operand_type()
+    for _dt in [dace.float16, dace.int8, dace.complex64]:
+        test_split_infers_intermediate_dtype_rigorously(_dt)
+    test_symbol_in_tasklet()
+    test_branch_fusion_tasklets()
+    test_branch_fusion_tasklets_two()
+    test_expressions_with_nested_sdfg_and_explicit_typecast()
+    test_expressions_with_typecast_first_in_map()
+    for _id, _expression_str, _expected_num_statements in example_expressions:
+        test_single_tasklet_split(_id, _expression_str, _expected_num_statements)
+    for _id, _expression_strs, _expected_num_statements in example_double_expressions:
+        test_double_tasklet_split(_id, _expression_strs, _expected_num_statements)
+    for _id, _expression_str, _expected_num_statements in example_symbol_only_expressions:
+        test_single_tasklet_symbol_only_split(_id, _expression_str, _expected_num_statements)
+    test_complex_expression()
+    test_complex_expression_with_scalars()
+    test_ordering_edges_survive_alongside_data_connections("out = inp + 1.0 + 2.0", 0, [])
+    test_ordering_edges_survive_alongside_data_connections("out = dace.float64(S) + inp", 1, ["input"])
+    test_split_does_not_treat_ite_as_variable("_o = ITE(_c, _t, _e)", {"_c", "_t", "_e"})
+    test_split_does_not_treat_ite_as_variable("_o = ITE((LEN_1D > 10), _t, _e)", {"_t", "_e"})
+    test_split_does_not_treat_ite_as_variable("_o = ITE(_c, _t + 1.0, _e * 2.0)", {"_c", "_t", "_e"})
+    test_split_comparison_intermediate_is_bool()
+    test_split_cast_intermediate_is_double()
+    test_to_ssa_preserves_int_floor_call()
+    test_to_ssa_temp_names_do_not_collide_with_input()
+    test_to_ssa_multi_input_function_split("out = foo(a, b, c, d)", 1)
+    test_to_ssa_multi_input_function_split("out = foo(a + 1, b + 1, c + 1, d + 1)", 5)
+    test_to_ssa_multi_input_function_split("out = foo(a, b + 1, c, d)", 2)
+    test_to_ssa_multi_input_function_split("out = int_floor(a + 1, 2)", 2)
+    for _body_expr in [
+        "_c = sqrt(_a * _a + _b * _b)",
+        "_c = tanh(_a) * _b",
+        "_c = my_custom_func(_a, _b)",
+        "_c = sin(cos(_a + _b))",
+    ]:
+        test_split_handles_arbitrary_function_calls(_body_expr)
+    test_split_anchors_symbol_only_substatement_into_map_scope()
+    test_add_missing_symbols_honors_integer_cast()
+    test_second_run_does_not_reuse_first_runs_split_scalars()
+    test_split_is_deterministic_under_a_randomised_hash_seed()
+    test_if_then_statement_folds_to_ite()
+    test_if_then_else_statement_folds_to_ite()
+    test_if_then_without_a_previous_value_is_declined()
+    test_conditional_with_an_unassignable_branch_is_declined()
+    test_multi_statement_body_without_a_conditional_is_still_declined()

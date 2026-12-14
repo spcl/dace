@@ -554,7 +554,8 @@ class SymbolRepo:
                 raise InvalidSDFGError(f"Symbol facts name undeclared symbols {sorted(named - visible)}", sdfg, None)
             for data_name, data_facts in scope.data.items():
                 desc = sdfg.arrays.get(data_name)
-                if desc is None or desc.transient:
+                derived = all(fact.source in (PremiseSource.INFERRED, PremiseSource.CHECKED) for fact in data_facts)
+                if desc is None or (desc.transient and not derived):
                     raise InvalidSDFGError(
                         f'Data facts name "{data_name}", which is not a container the SDFG takes', sdfg, None
                     )

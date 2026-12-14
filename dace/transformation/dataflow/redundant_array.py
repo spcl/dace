@@ -811,7 +811,7 @@ class RedundantArray(pm.SingleStateTransformation):
             graph.remove_edge(e1)
             graph.remove_node(in_array)
             if in_array.data in sdfg.arrays:
-                del sdfg.arrays[in_array.data]
+                sdfg.remove_data(in_array.data, validate=False)
             return
 
         # NOTE: This is probably wrong! Since we replace `in_array` with a View the view must
@@ -1457,7 +1457,7 @@ class RedundantSecondArray(pm.SingleStateTransformation):
                 graph.remove_edge(e1)
                 graph.remove_node(out_array)
                 if out_array.data in sdfg.arrays:
-                    del sdfg.arrays[out_array.data]
+                    sdfg.remove_data(out_array.data, validate=False)
                 # If first node is now isolated, remove it
                 if len(graph.all_edges(in_array)) == 0:
                     graph.remove_node(in_array)
@@ -2592,7 +2592,7 @@ class RedundantMapReadCopy(pm.SingleStateTransformation):
                     rebind_nested(sdfg, leaf.dst, leaf.dst_conn, name, source, kept)
         graph.remove_edge(edge)
         graph.remove_node(node)
-        del sdfg.arrays[node.data]
+        sdfg.remove_data(node.data, validate=False)
 
 
 def rebind_nested(sdfg: SDFG, nested: nodes.NestedSDFG, connector: str, name: str, source, kept) -> None:

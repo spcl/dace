@@ -24,7 +24,7 @@ import dace
 from dace.properties import CodeBlock
 from dace.sdfg import nodes as nd
 from dace.sdfg.state import ConditionalBlock, ControlFlowRegion, LoopRegion
-from dace.transformation.passes.canonicalize.idiom_recognition.carried import LiftReductions
+from dace.transformation.passes.canonicalize.idiom_recognition.carried import lift_masked
 
 N = dace.symbol("N")
 
@@ -62,7 +62,7 @@ def test_guarded_sum_of_squares_lifts_and_is_bit_exact():
         b[0] = s
 
     sdfg = kernel_guarded_sum_of_squares_lifts_and_is_bit_exact.to_sdfg(simplify=True)
-    res = LiftReductions().apply_pass(sdfg, {})
+    res = lift_masked(sdfg, {})
     assert res == 1, "computed-addend guarded reduction must LIFT, not refuse"
     sdfg.validate()
 
@@ -98,7 +98,7 @@ def test_guarded_sum_of_squares_bit_exact_against_sequential_reference():
         b[0] = s
 
     sdfg = kernel_guarded_sum_of_squares_bit_exact_against_sequential_reference.to_sdfg(simplify=True)
-    assert LiftReductions().apply_pass(sdfg, {}) == 1
+    assert lift_masked(sdfg, {}) == 1
     sdfg.validate()
 
     rng = np.random.default_rng(31110)
@@ -128,7 +128,7 @@ def test_guarded_product_of_computed_addend_lifts():
         b[0] = p
 
     sdfg = kernel_guarded_product_of_computed_addend_lifts.to_sdfg(simplify=True)
-    assert LiftReductions().apply_pass(sdfg, {}) == 1
+    assert lift_masked(sdfg, {}) == 1
     sdfg.validate()
     assert not _has_conditional_block(sdfg)
 
@@ -159,7 +159,7 @@ def test_guard_reads_a_different_element_than_the_addend_lifts():
         out[0] = s
 
     sdfg = kernel_guard_reads_a_different_element_than_the_addend_lifts.to_sdfg(simplify=True)
-    assert LiftReductions().apply_pass(sdfg, {}) == 1
+    assert lift_masked(sdfg, {}) == 1
     sdfg.validate()
     assert not _has_conditional_block(sdfg)
 
@@ -237,6 +237,7 @@ def _build_iedge_symbol_guard_sdfg() -> dace.SDFG:
     gather symbols globally), but the Fortran frontend and hand-built IR do.
     """
     sdfg = dace.SDFG("iedge_symbol_guard")
+    sdfg.add_symbol("N", N.dtype)
     sdfg.add_array("a", [N], dace.float64)
     sdfg.add_array("out", [1], dace.float64)
     sdfg.add_scalar("s", dace.float64, transient=True)
@@ -260,7 +261,7 @@ def _build_iedge_symbol_guard_sdfg() -> dace.SDFG:
     body.add_edge(body.add_read("a"), None, mul, "__x", dace.Memlet("a[i]"))
     prod_an = body.add_access("prod")
     body.add_edge(mul, "__p", prod_an, None, dace.Memlet("prod[0]"))
-    upd = body.add_tasklet("upd", {"__lhs", "__rhs"}, {"__out"}, "__out = (__lhs + __rhs)")
+    upd = body.add_tasklet("upd", dict.fromkeys(("__lhs", "__rhs")), {"__out": None}, "__out = (__lhs + __rhs)")
     body.add_edge(body.add_read("s"), None, upd, "__lhs", dace.Memlet("s[0]"))
     body.add_edge(prod_an, None, upd, "__rhs", dace.Memlet("prod[0]"))
     body.add_edge(upd, "__out", body.add_write("s"), None, dace.Memlet("s[0]"))
@@ -287,7 +288,7 @@ def test_guard_symbol_bound_by_an_interstate_edge_lifts():
     sdfg = _build_iedge_symbol_guard_sdfg()
     assert "off" not in sdfg.symbols, "premise: the guard's symbol is NOT a global SDFG symbol"
 
-    res = LiftReductions().apply_pass(sdfg, {})
+    res = lift_masked(sdfg, {})
     assert res == 1, "an interstate-edge-bound guard symbol is defined at the guard -- must LIFT, not refuse"
     sdfg.validate()
     assert not _has_conditional_block(sdfg)
@@ -329,8 +330,8 @@ def test_refuses_indirect_guard_read():
         b[0] = s
 
     sdfg = kernel_refuses_indirect_guard_read.to_sdfg(simplify=True)
-    res = LiftReductions().apply_pass(sdfg, {})
-    assert res is None, "indirect guard read is not expressible as a memlet subset -- must refuse"
+    res = lift_masked(sdfg, {})
+    assert res == 0, "indirect guard read is not expressible as a memlet subset -- must refuse"
     sdfg.validate()
 
     a = np.array([1.0, -2.0, 3.0, -4.0, 5.0])

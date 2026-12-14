@@ -12,6 +12,7 @@ by one ``Scan`` with ``segments = rows``. The staging and apply maps collapse in
 kernels, and the scans run as one batched device call.
 """
 
+import copy
 from typing import Any
 
 from dace import SDFG, dtypes, properties, subsets, symbolic
@@ -100,6 +101,22 @@ def replace_row_map(state: SDFGState, entry: nodes.MapEntry, scan: Scan) -> bool
     return True
 
 
+def fission_then_replace_succeeds(sdfg: SDFG, state: SDFGState, entry: nodes.MapEntry, scan: Scan) -> bool:
+    """Whether fissioning ``entry`` lets ``replace_row_map`` batch ``scan``, tried on a copy so a decline leaves ``sdfg`` unchanged."""
+    state_index = next(i for i, block in enumerate(sdfg.states()) if block is state)
+    entry_index = next(i for i, node in enumerate(state.nodes()) if node is entry)
+    scan_index = next(i for i, node in enumerate(state.nodes()) if node is scan)
+    trial = copy.deepcopy(sdfg)
+    trial_state = list(trial.states())[state_index]
+    trial_entry = trial_state.nodes()[entry_index]
+    trial_scan = trial_state.nodes()[scan_index]
+    MapFission.apply_to(trial_state.sdfg, map_entry=trial_entry, save=False)
+    trial_scan_entry = trial_state.entry_node(trial_scan)
+    if trial_scan_entry is None:
+        return False
+    return replace_row_map(trial_state, trial_scan_entry, trial_scan)
+
+
 @properties.make_properties
 class BatchRowScans(ppl.Pass):
     """Fission every host map around a row ``Scan`` and batch the scans into one segmented ``Scan``."""
@@ -126,6 +143,8 @@ class BatchRowScans(ppl.Pass):
         for state in list(sdfg.states()):
             for entry, scan in self.row_scan_maps(state):
                 if not MapFission.can_be_applied_to(state.sdfg, map_entry=entry):
+                    continue
+                if not fission_then_replace_succeeds(sdfg, state, entry, scan):
                     continue
                 before = set(state.scope_children()[None])
                 MapFission.apply_to(state.sdfg, map_entry=entry, save=False)

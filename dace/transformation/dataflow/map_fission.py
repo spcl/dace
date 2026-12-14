@@ -171,24 +171,6 @@ class MapFission(transformation.SingleStateTransformation):
             }
 
     @staticmethod
-    def _internal_border_arrays(total_components, subgraphs):
-        """Returns the set of border arrays that appear between computational
-        components (i.e., without sources and sinks)."""
-        inputs = set()
-        outputs = set()
-
-        for components, subgraph in zip(total_components, subgraphs):
-            for component_in, component_out in components:
-                for e in subgraph.in_edges(component_in):
-                    if isinstance(e.src, nodes.AccessNode):
-                        inputs.add(e.src.data)
-                for e in subgraph.out_edges(component_out):
-                    if isinstance(e.dst, nodes.AccessNode):
-                        outputs.add(e.dst.data)
-
-        return inputs & outputs
-
-    @staticmethod
     def iteration_invariant_copies(state: sd.SDFGState, map_entry: nodes.MapEntry, subgraph, border_arrays) -> set[str]:
         """Border transients written only by copies from ``map_entry`` that read no map parameter.
 
@@ -510,16 +492,6 @@ class MapFission(transformation.SingleStateTransformation):
                 code.as_string = rewrite(code.as_string)
             for edge in region.edges():
                 edge.data.assignments = {k: rewrite(v) for k, v in edge.data.assignments.items()}
-
-    @staticmethod
-    def _outside_map(node, scope_dict, entry_nodes):
-        """Returns True iff node is not in any of the scopes spanned by
-        entry_nodes."""
-        while scope_dict[node] is not None:
-            if scope_dict[node] in entry_nodes:
-                return False
-            node = scope_dict[node]
-        return True
 
     def can_be_applied(self, graph, expr_index, sdfg, permissive=False):
         map_node = self.map_entry
@@ -993,7 +965,7 @@ class MapFission(transformation.SingleStateTransformation):
             # Create new arrays for scalars
             for scalar, edges in scalars.items():
                 desc = parent.arrays[scalar]
-                del parent.arrays[scalar]
+                parent.remove_data(scalar, validate=False)
                 name, newdesc = parent.add_transient(
                     scalar,
                     mapsize,

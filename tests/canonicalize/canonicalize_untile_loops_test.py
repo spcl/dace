@@ -827,7 +827,7 @@ def test_symbolic_tile_nonunit_inner_stride_collapses_under_assumption():
     own inner tile overshoots). Value-preserving when the tile divides evenly."""
     import sympy
 
-    from dace.transformation.passes.canonicalize.tracked_assumptions import tracked_assumptions
+    from dace.transformation.tracked_assumptions import tracked_assumptions
 
     BS = dace.symbol("BS")
 

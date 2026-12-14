@@ -302,8 +302,8 @@ template <typename C, typename R>
 static DACE_HDFI C complex_atomic_add(C* ptr, const C& value) {
 #ifdef DACE_USE_GPU_ATOMICS
   R* parts = reinterpret_cast<R*>(ptr);
-  R old_real = atomicAdd(parts, value.real());
-  R old_imag = atomicAdd(parts + 1, value.imag());
+  R old_real = _wcr_fixed<ReductionType::Sum, R>::reduce_atomic(parts, value.real());
+  R old_imag = _wcr_fixed<ReductionType::Sum, R>::reduce_atomic(parts + 1, value.imag());
   return C(old_real, old_imag);
 #else
   C old;

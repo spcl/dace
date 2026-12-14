@@ -81,6 +81,9 @@ def fusible(state: SDFGState, chain: list) -> list[tuple] | None:
     if any(src_axes is None or dst_axes is None for _, _, src_axes, dst_axes in shaped):
         return None
     extents = [size for _, size in shaped[0][2]]
+    if len(extents) == 0:
+        # No copied axis leaves no legal map: Map.validate requires at least one parameter.
+        return None
     for _, _, src_axes, dst_axes in shaped:
         for axes in (src_axes, dst_axes):
             if len(axes) != len(extents) or any(

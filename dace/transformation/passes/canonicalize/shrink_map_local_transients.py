@@ -1,10 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
-"""Shrink a transient that only ever lives inside one map body down to the box that body touches.
-
-A transient a map only hands to the nested SDFG of its body, one element per iteration (``on[lane]`` under
-``map[lane]``), is private to each iteration: it moves into that nested SDFG as a one-element transient. One slice
-per iteration (``t[b, 0:K, 0:N]`` under a host ``map[b]``) moves in the same way as the body's ``(K, N)`` descriptor:
-each thread keeps one block's slice, not every block's (cloudsc_monolith's temporaries)."""
+"""Shrink map-body-local transients to the box the body touches."""
 
 import re
 from typing import Any
@@ -94,8 +89,7 @@ def map_local_accesses(uses: Uses, name: str) -> tuple[SDFGState, list[gr.MultiC
 
 
 def named_by_other_side(state: SDFGState, name: str) -> bool:
-    """Whether an edge at an access node of ``name`` in ``state`` is a copy whose memlet names the other container: its
-    subset of ``name`` is implicit or an ``other_subset``, out of what the box is read from and what is rewritten."""
+    """Whether an edge at an access node of ``name`` in ``state`` is a copy whose memlet names the other container: its subset of ``name`` is implicit or an ``other_subset``, out of what the box is read from and what is rewritten."""
     return any(
         e.data.data != name and not e.data.is_empty()
         for node in state.data_nodes()
@@ -105,8 +99,7 @@ def named_by_other_side(state: SDFGState, name: str) -> bool:
 
 
 def uniform_subset(edges: list[gr.MultiConnectorEdge[Memlet]], name: str | None = None) -> subsets.Range | None:
-    """The one subset every edge in ``edges`` reads or writes, or ``None`` when they disagree. With ``name``, a copy
-    named by the other container contributes its other subset, the one of ``name``."""
+    """The one subset every edge in ``edges`` reads or writes, or ``None`` when they disagree."""
     shared: subsets.Range | None = None
     for edge in edges:
         memlet = edge.data
@@ -128,8 +121,7 @@ def uniform_subset(edges: list[gr.MultiConnectorEdge[Memlet]], name: str | None 
 def map_body_accesses(
     uses: Uses, name: str
 ) -> tuple[SDFGState, list[gr.MultiConnectorEdge[Memlet]], dict[str, None]] | None:
-    """The state and edges of ``name`` when its access nodes sit in ONE map body and every edge naming it lies in that
-    body or in a map nested in it, with the symbols those nested maps define."""
+    """The state and edges of ``name`` when its access nodes sit in ONE map body and every edge naming it lies in that body or in a map nested in it, with the symbols those nested maps define."""
     if len(uses.get(name, ())) != 1:
         return None
     ((state, edges, nodes_here),) = uses[name]
@@ -167,8 +159,7 @@ def map_body_accesses(
 def shared_dimensions(
     edges: list[gr.MultiConnectorEdge[Memlet]], defined: dict[str, None]
 ) -> list[tuple | None] | None:
-    """Per dimension, the range every edge names when it is one unit-step range through symbols outside ``defined``,
-    else ``None`` (the dimension stays whole); ``None`` overall when an edge is a copy or no dimension is shared."""
+    """Per dimension, the range every edge names when it is one unit-step range through symbols outside ``defined``, else ``None`` (the dimension stays whole); ``None`` overall when an edge is a copy or no dimension is shared."""
     shared: list[tuple | None] | None = None
     for edge in edges:
         memlet = edge.data
@@ -285,8 +276,7 @@ NestBinding = tuple[SDFGState, list[gr.MultiConnectorEdge[Memlet]], nodes.Nested
 
 
 def map_bound_nest(uses: Uses, name: str) -> NestBinding | None:
-    """How ``name`` is bound to the nested SDFG of one top-level map through one connector, when that is its only
-    use: not written before the map in a loop and not read after it."""
+    """How ``name`` is bound to the nested SDFG of one top-level map through one connector, when that is its only use: not written before the map in a loop and not read after it."""
     if len(uses.get(name, ())) != 1:
         return None
     ((state, _, nodes_here),) = uses[name]
@@ -318,8 +308,7 @@ def map_bound_nest(uses: Uses, name: str) -> NestBinding | None:
 
 
 def lane_private_binding(uses: Uses, name: str, code: dict[int, str]) -> LaneBinding | None:
-    """How ``name`` is bound to the nested SDFG of one top-level map (:func:`map_bound_nest`): one element per
-    iteration, indexed by every map parameter."""
+    """How ``name`` is bound to the nested SDFG of one top-level map (:func:`map_bound_nest`): one element per iteration, indexed by every map parameter."""
     found = map_bound_nest(uses, name)
     if found is None:
         return None
@@ -368,9 +357,7 @@ def aliases_in(nest: nodes.NestedSDFG, names: Names) -> Names:
 
 
 def subset_sides(state: SDFGState, edge: gr.MultiConnectorEdge[Memlet], name: str) -> tuple[bool, ...] | None:
-    """The sides of ``edge``'s memlet holding a subset of ``name`` (``True`` the ``other_subset``), read at the ends of
-    its memlet path; empty when one is implicit or a View, which a reshape cannot rewrite, and ``None`` when the edge
-    does not name ``name``."""
+    """The sides of ``edge``'s memlet holding a subset of ``name`` (``True`` the ``other_subset``), read at the ends of its memlet path; empty when one is implicit or a View, which a reshape cannot rewrite, and ``None`` when the edge does not name ``name``."""
     memlet = edge.data
     if memlet.is_empty():
         return None
@@ -390,8 +377,7 @@ def subset_sides(state: SDFGState, edge: gr.MultiConnectorEdge[Memlet], name: st
 
 
 def names_of(state: SDFGState, names: Names) -> Names:
-    """``names`` and each parameter in ``state`` of a map ranging over one of them alone (``map[__i0=__i0_lane_0]``),
-    unless another map of ``state`` gives the same parameter another range."""
+    """``names`` and each parameter in ``state`` of a map ranging over one of them alone (``map[__i0=__i0_lane_0]``), unless another map of ``state`` gives the same parameter another range."""
     ranges: dict[str, dict[str, None]] = {}
     for node in state.nodes():
         if isinstance(node, nodes.MapEntry):
@@ -421,9 +407,7 @@ def summarizes(edge: gr.MultiConnectorEdge[Memlet]) -> bool:
 def block_indexed_uses(
     sdfg: SDFG, name: str, dims: list[int], index: list[Names], code: dict[int, str], found: SliceUses
 ) -> bool:
-    """Collect into ``found`` every edge naming ``name`` in ``sdfg`` and the nests it is bound into, when each access
-    indexes dimension ``dims[k]`` at one of ``index[k]`` alone (:func:`names_of`), names no assignment of ``sdfg``
-    changes. An edge summarizing accesses (:func:`summarizes`) may name a wider range there."""
+    """Collect into ``found`` every edge naming ``name`` in ``sdfg`` and the nests it is bound into, when each access indexes dimension ``dims[k]`` at one of ``index[k]`` alone (:func:`names_of`), names no assignment of ``sdfg`` changes."""
     if any(sd is sdfg and n == name for sd, n, uses in found) or named_in_text(sdfg, name, code):
         return False
     if not box_is_invariant(sdfg, subsets.Range([(a, a, 1) for names in index for a in names])):
@@ -462,9 +446,7 @@ def block_indexed_uses(
 
 
 def slice_private_binding(sdfg: SDFG, uses: Uses, name: str, code: dict[int, str]) -> SliceBinding | None:
-    """How ``name`` is bound to the nested SDFG of one top-level host map (:func:`map_bound_nest`): one block per
-    iteration, each map parameter indexing one dimension (``t[i, 0:K, 0:N]`` under ``map[i]``) in every access of
-    the body, its nests included."""
+    """How ``name`` is bound to the nested SDFG of one top-level host map (:func:`map_bound_nest`): one block per iteration, each map parameter indexing one dimension (``t[i, 0:K, 0:N]`` under ``map[i]``) in every access of the body, its nests included."""
     found = map_bound_nest(uses, name)
     if found is None:
         return None
@@ -506,8 +488,7 @@ def slice_private_binding(sdfg: SDFG, uses: Uses, name: str, code: dict[int, str
 
 
 def localize_slice(sdfg: SDFG, name: str, binding: SliceBinding) -> None:
-    """Move ``name`` into the nested SDFG of ``binding`` as one block: the block dimensions become extent one in the
-    body and every nest it is bound into, so each iteration allocates its own block."""
+    """Move ``name`` into the nested SDFG of ``binding`` as one block: the block dimensions become extent one in the body and every nest it is bound into, so each iteration allocates its own block."""
     (state, bound, nest, inner), dims, reshaped = binding
     for sd, conn, edges in reshaped:
         desc = sd.arrays[conn]
@@ -650,8 +631,7 @@ class ShrinkMapLocalTransients(ppl.Pass):
 
     @staticmethod
     def shrink_shared_dimensions(sdfg: SDFG, uses: Uses, name: str, desc: data.Array, code: dict[int, str]) -> bool:
-        """Resize ``name`` in the dimensions every access names alike (``t[i, 0:K]`` written, ``t[i, k]`` read under
-        ``map[i]``: the ``i`` dimension), keeping the others whole."""
+        """Resize ``name`` in the dimensions every access names alike (``t[i, 0:K]`` written, ``t[i, k]`` read under ``map[i]``: the ``i`` dimension), keeping the others whole."""
         if desc.storage == dtypes.StorageType.GPU_Global or any(o != 0 for o in desc.offset):
             return False
         # The kept dimensions keep their layout: a packed row- or column-major buffer stays one

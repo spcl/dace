@@ -15,12 +15,10 @@ from collections.abc import Callable
 import dace
 from dace import SDFGState
 from dace.libraries.standard.nodes import Reduce
-from dace.sdfg.state import LoopRegion
 from dace.transformation.passes.analysis.map_scope import map_body_nodes
 from dace.transformation.passes.vectorization.utils.map_predicates import (
     is_vectorizable_map,
     map_body_has_foreign_language_tasklet,
-    map_body_has_inner_loop,
     map_body_has_library_node,
     map_body_has_mixed_conditional_tasklet,
     map_body_per_lane_subsets,
@@ -79,15 +77,6 @@ def flat_body_sdfg() -> dace.SDFG:
     """A body nest that is pure dataflow -- the shape the tile emitters can widen."""
     inner = body_sdfg_shell()
     fill_body_write(inner.add_state("compute", is_start_block=True), "0")
-    return inner
-
-
-def sweeping_body_sdfg() -> dace.SDFG:
-    """A body nest whose write sits under a sequential ``LoopRegion`` -- a carried recurrence."""
-    inner = body_sdfg_shell()
-    loop = LoopRegion("sweep", f"j < {N}", "j", "j = 1", "j = j + 1", sdfg=inner)
-    inner.add_node(loop, is_start_block=True)
-    fill_body_write(loop.add_state("compute", is_start_block=True), "j")
     return inner
 
 
@@ -176,22 +165,6 @@ def test_elementwise_map_ending_in_a_scratch_scalar_holds_no_foreign_language_ta
     )
 
 
-def test_map_sweeping_a_sequential_loop_is_refused_although_the_body_ends_in_a_scratch_scalar() -> None:
-    _, state, map_entry = map_with_scratch_sink(nested_sdfg_body(sweeping_body_sdfg))
-    nest = next(n for n in map_body_nodes(state, map_entry) if isinstance(n, dace.nodes.NestedSDFG))
-
-    assert map_body_has_inner_loop(state, map_entry) is True
-    assert any(isinstance(r, LoopRegion) for r in nest.sdfg.all_control_flow_regions(recursive=True))
-
-
-def test_pure_dataflow_nest_ending_in_a_scratch_scalar_holds_no_inner_loop() -> None:
-    _, state, map_entry = map_with_scratch_sink(nested_sdfg_body(flat_body_sdfg))
-    nest = next(n for n in map_body_nodes(state, map_entry) if isinstance(n, dace.nodes.NestedSDFG))
-
-    assert map_body_has_inner_loop(state, map_entry) is False
-    assert not any(isinstance(r, LoopRegion) for r in nest.sdfg.all_control_flow_regions(recursive=True))
-
-
 def test_tasklet_mixing_a_statement_with_a_branch_is_refused_although_the_body_ends_in_a_scratch_scalar() -> None:
     _, state, map_entry = map_with_scratch_sink(mixed_conditional_tasklet_body)
 
@@ -225,3 +198,16 @@ def test_the_shared_tile_gate_refuses_a_library_node_body_ending_in_a_scratch_sc
     _, state, map_entry = map_with_scratch_sink(reduce_library_node_body)
 
     assert is_vectorizable_map(state, map_entry, K=1) is False
+
+
+if __name__ == "__main__":
+    test_scratch_scalar_fixture_has_the_write_only_shape_the_gates_tripped_on()
+    test_map_wrapping_a_reduce_is_refused_although_the_body_ends_in_a_scratch_scalar()
+    test_elementwise_map_ending_in_a_scratch_scalar_holds_no_library_node()
+    test_map_wrapping_a_cpp_tasklet_is_refused_although_the_body_ends_in_a_scratch_scalar()
+    test_elementwise_map_ending_in_a_scratch_scalar_holds_no_foreign_language_tasklet()
+    test_tasklet_mixing_a_statement_with_a_branch_is_refused_although_the_body_ends_in_a_scratch_scalar()
+    test_single_statement_tasklet_ending_in_a_scratch_scalar_is_not_a_mixed_conditional()
+    test_per_lane_write_inside_a_body_nest_is_enumerated_although_the_body_ends_in_a_scratch_scalar()
+    test_a_body_without_a_nest_yields_only_the_map_exit_boundary_write()
+    test_the_shared_tile_gate_refuses_a_library_node_body_ending_in_a_scratch_scalar()

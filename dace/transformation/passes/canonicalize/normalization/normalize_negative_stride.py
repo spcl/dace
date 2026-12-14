@@ -1,5 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
-"""Rewrite negative-stride ``LoopRegion`` loops into positive-stride form, substituting the old iterator in the body."""
+"""Rewrite negative-stride loops into positive-stride form."""
 
 from typing import Any
 

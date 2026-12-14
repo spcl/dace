@@ -74,7 +74,7 @@ INPUT_CONNECTOR_NAME = "_scan_in"
 OUTPUT_CONNECTOR_NAME = "_scan_out"
 #: Optional seed input. When wired, the expansion emits an inclusive scan
 #: with an initial accumulator value (``out[k] = init OP in[0] OP ... OP in[k]``),
-#: which lets the LoopToScan rewrite skip its separate seed-add Map. At ``stride = S > 1``
+#: which lets the LiftScans rewrite skip its separate seed-add Map. At ``stride = S > 1``
 #: it carries ``S`` values, one per residue class: class ``k`` starts at ``init[k] OP in[k]``.
 INIT_CONNECTOR_NAME = "_scan_init"
 
@@ -123,7 +123,7 @@ class ScanOp(enum.Enum):
     #:
     #: Only linearity in the carry makes the map close under composition. ``out[k] = f(out[k-1])``
     #: for a nonlinear ``f`` is still associative under composition, but the carry is then the
-    #: whole function and there is nothing of bounded width to scan over; ``LoopToScan``'s matcher
+    #: whole function and there is nothing of bounded width to scan over; ``LiftScans``'s matcher
     #: proves linearity symbolically before it ever builds these buffers.
     AFFINE = "affine"
     #: ``out[k] = c[k] * out[k-1] + c2[k] * out[k-2] + d[k]`` -- the SECOND-order linear recurrence.
@@ -300,25 +300,25 @@ def linear2_tasklet(node: "Scan", state: dace.SDFGState, sdfg: dace.SDFG, out_de
     )
     if parallel:
         code = f"::dace::scan::inclusive_linear2({c1}, {c2}, {d}, {o}, static_cast<long>({n_expr}), {init});"
+        language = dace.Language.CPP
     else:
-        ctype = out_desc.dtype.ctype
         code = (
-            f"{{ const long _n = static_cast<long>({n_expr});\n"
-            f"  {ctype} _p = {init}[1], _q = {init}[0];\n"
-            f"  for (long _k = 0; _k < _n; ++_k) {{\n"
-            f"      const {ctype} _y = {c1}[_k] * _p + {c2}[_k] * _q + {d}[_k];\n"
-            f"      {o}[_k] = _y;\n"
-            f"      _q = _p;\n"
-            f"      _p = _y;\n"
-            f"  }}\n"
-            f"}}"
+            f"_n = {n_expr}\n"
+            f"_p = {init}[1]\n"
+            f"_q = {init}[0]\n"
+            f"for _k in range(_n):\n"
+            f"    _y = {c1}[_k] * _p + {c2}[_k] * _q + {d}[_k]\n"
+            f"    {o}[_k] = _y\n"
+            f"    _q = _p\n"
+            f"    _p = _y"
         )
+        language = dace.Language.Python
     return nodes.Tasklet(
         node.name,
         inputs=dict.fromkeys([d, c1, c2, init]),
         outputs={o: None},
         code=code,
-        language=dace.Language.CPP,
+        language=language,
     )
 
 
@@ -336,23 +336,22 @@ def moebius_tasklet(node: "Scan", state: dace.SDFGState, sdfg: dace.SDFG, out_de
     # The sequential form walks the positions in order, one division each
     if parallel:
         code = f"::dace::scan::inclusive_moebius({p1}, {p0}, {q1}, {q0}, {o}, static_cast<long>({n_expr}), {init});"
+        language = dace.Language.CPP
     else:
-        ctype = out_desc.dtype.ctype
         code = (
-            f"{{ const long _n = static_cast<long>({n_expr});\n"
-            f"  {ctype} _x = {init};\n"
-            f"  for (long _k = 0; _k < _n; ++_k) {{\n"
-            f"      _x = ({p1}[_k] * _x + {p0}[_k]) / ({q1}[_k] * _x + {q0}[_k]);\n"
-            f"      {o}[_k] = _x;\n"
-            f"  }}\n"
-            f"}}"
+            f"_n = {n_expr}\n"
+            f"_x = {init}\n"
+            f"for _k in range(_n):\n"
+            f"    _x = ({p1}[_k] * _x + {p0}[_k]) / ({q1}[_k] * _x + {q0}[_k])\n"
+            f"    {o}[_k] = _x"
         )
+        language = dace.Language.Python
     return nodes.Tasklet(
         node.name,
         inputs=dict.fromkeys([p0, p1, q1, q0, init]),
         outputs={o: None},
         code=code,
-        language=dace.Language.CPP,
+        language=language,
     )
 
 
@@ -1632,7 +1631,7 @@ def batched_cuda_tasklet(node: "Scan", state: dace.SDFGState, sdfg: dace.SDFG, o
     ``gpucub::DeviceScan`` scans one contiguous sequence, so it cannot serve either: CUB has a
     segmented reduce and a segmented sort but no segmented scan, and driving the scans through
     separate ``DeviceScan`` calls would be one launch per scan for the shapes that produce most of
-    them (``LoopToScan``'s composite body, where ``s`` is the inner size and runs to 1e5; a map of
+    them (``LiftScans``'s composite body, where ``s`` is the inner size and runs to 1e5; a map of
     row scans, 13482 rows in ``safety_map_of_scans``). ``dace::cuda_scan::strided_inclusive_<op>`` /
     ``segmented_inclusive_<op>`` (:file:`dace/runtime/include/dace/cuda/scan.cuh`) give many
     interleaved classes one thread each and cut every other scan into chunks scanned in three phases
@@ -2188,7 +2187,7 @@ class Scan(nodes.LibraryNode):
     OUTPUT_CONNECTOR_NAME = OUTPUT_CONNECTOR_NAME
     #: Optional scalar input connector; wire to a length-1 / scalar read to make
     #: the inclusive scan fold an explicit init value in (``out[k] = init OP in[0]
-    #: OP ... OP in[k]``). Lets LoopToScan skip its seed-add Map.
+    #: OP ... OP in[k]``). Lets LiftScans skip its seed-add Map.
     INIT_CONNECTOR_NAME = INIT_CONNECTOR_NAME
 
     op = EnumProperty(dtype=ScanOp, default=ScanOp.SUM, desc="Associative binary op for the scan.")
@@ -2272,7 +2271,7 @@ class Scan(nodes.LibraryNode):
         self.exclusive = exclusive
         self.identity = identity
         # Every Scan carries the same device trade, whichever rewrite produced it, so this is set
-        # once here rather than at each of LoopToScan's construction sites. A scan does more work
+        # once here rather than at each of LiftScans' construction sites. A scan does more work
         # than the sequential loop it replaces: it wins where there are threads to spare and loses
         # where the loop was already the cheap way to spend a core. Canonicalization takes the
         # parallel form and records the reverse for a specializing pass to consider.

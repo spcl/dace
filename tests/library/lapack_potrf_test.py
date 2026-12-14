@@ -27,6 +27,7 @@ def make_sdfg(implementation, dtype, storage=dace.StorageType.Default):
     transient = storage != dace.StorageType.Default
 
     sdfg = dace.SDFG(f"matrix_choleskyfact_potrf_{implementation}_{str(dtype)}")
+    sdfg.add_symbol("n", dace.int64)
     state = sdfg.add_state("dataflow")
 
     xhost_arr = sdfg.add_array("x", [n, n], dtype, storage=dace.StorageType.Default)

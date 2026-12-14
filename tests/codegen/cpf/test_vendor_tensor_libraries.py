@@ -26,7 +26,7 @@ SIZE = 40
 
 
 def stacked_accumulation(name: str) -> dace.SDFG:
-    """``acc[j] += sum_s q[s, j] * t[j]``: the Einsum ``loop_to_einsum`` lifts a stacked accumulation to."""
+    """``acc[j] += sum_s q[s, j] * t[j]``: the Einsum the scalar contraction row lifts a stacked accumulation to."""
     sdfg = dace.SDFG(name)
     sdfg.add_array("q", [6, N], dace.float64)
     sdfg.add_array("t", [N], dace.float64)

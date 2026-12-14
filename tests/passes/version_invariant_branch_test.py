@@ -1,6 +1,6 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
-"""ParallelizeUnderConstraint versions a loop on the condition of the one branch that stores what kept it a loop, when
-the loop leaves that condition unchanged: ``if (!cond) { parallel, without the branch } else { the loop }``.
+"""The VersionUnderPremises constraint row versions a loop on the condition of the one branch that stores what kept
+it a loop, when the loop leaves that condition unchanged: ``if (!cond) { parallel, without the branch } else { loop }``.
 
 CloudSC's column loop over ``jl`` stores ``ZVQX(NCLDQI)`` only under ``IF (LAERICESED .AND. JM == NCLDQI)``, a flag no
 iteration changes; with the flag off, every iteration is independent.
@@ -11,9 +11,15 @@ import numpy as np
 import dace
 from dace.sdfg.state import ConditionalBlock, LoopRegion
 from dace.transformation.interstate import LoopToMap
-from dace.transformation.passes.parallelization.contracts.under_constraint import ParallelizeUnderConstraint
+from dace.transformation.passes.parallelization.contracts.versioning import VersionUnderPremises
 
 N = dace.symbol("N")
+
+
+def constraint_pass():
+    return VersionUnderPremises(
+        columns=False, disjoint=False, segments=False, tails=False, levels=False, symmetric=False
+    )
 
 
 @dace.program
@@ -43,7 +49,7 @@ def test_a_loop_storing_only_under_an_invariant_flag_is_versioned_on_it():
     xf.loop = loop
     assert not xf.can_be_applied(sdfg, 0, sdfg)
 
-    assert ParallelizeUnderConstraint().apply_pass(sdfg, {}) == 1
+    assert constraint_pass().apply_pass(sdfg, {}) == 1
     sdfg.validate()
     versions = [b for b in sdfg.nodes() if isinstance(b, ConditionalBlock)]
     assert len(versions) == 1
@@ -78,7 +84,7 @@ def flag_stores_shared_in_a_map(flag: dace.int32, a: dace.float64[M, N], v: dace
 # map (velocity_tendencies, __gather8_o)
 def test_a_loop_in_a_nested_sdfg_is_versioned_in_its_own_sdfg():
     sdfg = flag_stores_shared_in_a_map.to_sdfg(simplify=True)
-    assert ParallelizeUnderConstraint().apply_pass(sdfg, {}) == 1
+    assert constraint_pass().apply_pass(sdfg, {}) == 1
     sdfg.validate()
     rng = np.random.default_rng(1)
     for flag in (0, 1):
@@ -103,7 +109,7 @@ def flag_changes_in_loop(a: dace.float64[N], v: dace.float64[4], b: dace.float64
 
 def test_a_branch_on_a_condition_the_loop_changes_is_not_versioned():
     sdfg = flag_changes_in_loop.to_sdfg(simplify=True)
-    assert ParallelizeUnderConstraint().apply_pass(sdfg, {}) is None
+    assert constraint_pass().apply_pass(sdfg, {}) is None
 
 
 @dace.program
@@ -119,7 +125,7 @@ def flag_stores_shared_around_a_loop(flag: dace.int32, a: dace.float64[N, M], v:
 # (qe_vexx_k after SplitFlatIterators nested a loop in a new one; KeyError)
 def test_a_loop_inside_a_versioned_loop_is_not_probed_after_it():
     sdfg = flag_stores_shared_around_a_loop.to_sdfg(simplify=True)
-    assert ParallelizeUnderConstraint().apply_pass(sdfg, {}) == 1
+    assert constraint_pass().apply_pass(sdfg, {}) == 1
     sdfg.validate()
     rng = np.random.default_rng(2)
     for flag in (0, 1):

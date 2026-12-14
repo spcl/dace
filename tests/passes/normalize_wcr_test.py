@@ -295,6 +295,11 @@ def test_micro_single_accumulator_sum():
     assert res is not None
     assert_cfg_list_matches_reset(sdfg)
     assert not _write_only_scalar_wcr_conns(sdfg)
+    (body,) = [n for n, _ in sdfg.all_nodes_recursive() if isinstance(n, nodes.NestedSDFG)]
+    assert "_nnr_priv_acc_out" in body.sdfg.arrays, "the still-masked write keeps a seeded body-local partial"
+    assert {b.label for b in body.sdfg.nodes()} == {"ifb", "_nnr_seed", "_nnr_copyback"}, (
+        "seed -> masked accumulate -> copyback, the three-state fork"
+    )
     sdfg.validate()
 
     rng = np.random.default_rng(0)
@@ -395,6 +400,11 @@ def test_micro_two_independent_reductions_normalize():
     res = NormalizeWCR().apply_pass(sdfg, {})
     assert res is not None
     assert not _write_only_scalar_wcr_conns(sdfg), "both reductions must be normalized off the connectors"
+    (body,) = [n for n, _ in sdfg.all_nodes_recursive() if isinstance(n, nodes.NestedSDFG)]
+    assert not [a for a in body.sdfg.arrays if a.startswith("_nnr_priv_")], (
+        "unconditional write-once drops the WCR instead of seeding a body-local partial"
+    )
+    assert [b.label for b in body.sdfg.nodes()] == ["c"], "the drop-WCR fork keeps the single-state body"
     sdfg.validate()
     a1, a2, d1, d2 = _run_two_reductions(sdfg)
     assert np.isclose(a1[0], d1.sum()) and np.isclose(a2[0], d2.sum())

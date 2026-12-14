@@ -1,6 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
-"""One iteration-domain spelling: negative strides flipped positive, flat View iterators split per dimension,
-hand-unrolled lanes re-rolled, hand tiling collapsed, begins rebased to 0 keeping the stride."""
+"""One iteration-domain spelling: positive strides, split flat iterators, re-rolled lanes, collapsed tiling, zero-based begins."""
 
 import math
 from collections.abc import Iterable
@@ -28,8 +27,11 @@ from dace.transformation.passes.canonicalize.untile_loops import UntileLoops
 from dace.transformation.passes.offset_loop_and_maps import add_to_rhs, tasklets_assign
 
 
-def rebinds_params(node_list: Iterable[nodes.Node], params: dict[str, None]) -> bool:
-    """Whether a NestedSDFG under ``node_list`` binds a shifted parameter to a differently named inner symbol."""
+def rebinds_params(node_list: Iterable[nodes.Node], repldict: dict[str, str]) -> bool:
+    """Whether a NestedSDFG under ``node_list`` rebinds a shifted parameter or lacks a symbol introduced by its shift."""
+    shift_syms = {
+        param: {str(s) for s in pystr_to_symbolic(expr).free_symbols} - {param} for param, expr in repldict.items()
+    }
     for node in node_list:
         if not isinstance(node, nodes.NestedSDFG):
             continue
@@ -37,16 +39,33 @@ def rebinds_params(node_list: Iterable[nodes.Node], params: dict[str, None]) -> 
             if str(inner) == str(outer):
                 continue
             outer_symbols = (str(s) for s in pystr_to_symbolic(str(outer)).free_symbols)
-            if str(inner) in params or any(s in params for s in outer_symbols):
+            if str(inner) in repldict or any(s in repldict for s in outer_symbols):
+                return True
+        # Descending keeps the identity binding ``param -> param`` and substitutes ``param + start`` inside the nested
+        # SDFG, which requires every symbol in ``start`` to already be identity-bound in ``node.symbol_mapping``.
+        for param, extra in shift_syms.items():
+            if param in node.symbol_mapping and any(
+                sym not in node.symbol_mapping or str(node.symbol_mapping[sym]) != sym for sym in extra
+            ):
                 return True
         # Every binding is the identity, so the same names carry through -- keep checking down.
-        if rebinds_params([n for state in node.sdfg.states() for n in state.nodes()], params):
+        if rebinds_params([n for state in node.sdfg.states() for n in state.nodes()], repldict):
             return True
     return False
 
 
 def descriptors_are_scope_local(node_list: Iterable[nodes.Node], sdfg: SDFG, repldict: dict[str, str]) -> bool:
     scope_nodes = dict.fromkeys(node_list)
+    if any(
+        isinstance(node, nodes.NestedSDFG)
+        and any(
+            conn in node.sdfg.arrays
+            and not repldict.keys().isdisjoint(str(s) for s in node.sdfg.arrays[conn].free_symbols)
+            for conn in (*node.in_connectors, *node.out_connectors)
+        )
+        for node in scope_nodes
+    ):
+        return False
     dependent = dict.fromkeys(
         node.data
         for node in scope_nodes
@@ -188,7 +207,7 @@ def rebase_loop(loop: LoopRegion, varying: dict[str, None]) -> int:
     repldict = {str(var): f"({var} + ({symstr(start)}))"}
     body_nodes = [n for state in loop.states() for n in state.nodes()]
     if (
-        rebinds_params(body_nodes, dict.fromkeys([str(var)]))
+        rebinds_params(body_nodes, repldict)
         or tasklets_assign(body_nodes, [str(var)])
         or not descriptors_are_scope_local(body_nodes, loop.sdfg, repldict)
     ):
@@ -232,8 +251,7 @@ def to_outer(expr: Any, chain: Chain) -> Any:
 
 
 def enclosing_scope(state: SDFGState, node: nodes.Node, name: str, size: Any) -> tuple[Scope, Chain] | None:
-    """The map or loop around ``node`` that binds ``name`` to ``0:size`` in unit steps, or None; past the SDFG's
-    boundary when ``name`` is a symbol its nested SDFG node maps from an enclosing iterator."""
+    """The map or loop around ``node`` that binds ``name`` to ``0:size`` in unit steps, or None; past the SDFG's boundary when ``name`` is a symbol its nested SDFG node maps from an enclosing iterator."""
     sdict = state.scope_dict()
     entry = sdict[node]
     while entry is not None:
@@ -268,9 +286,7 @@ def enclosing_scope(state: SDFGState, node: nodes.Node, name: str, size: Any) ->
 
 
 def view_accesses(sdfg: SDFG, name: str) -> tuple[tuple, list[Access]] | None:
-    """``(shape, accesses)`` when every access of View ``name`` reads or writes a whole C-contiguous N-D array of
-    ``shape`` as ``(*lead, prod(rest))``, its leading dimensions kept and the rest flat, and is either whole on a map
-    boundary or a single element whose flat index is a ``0:prod(rest)`` iterator, else None."""
+    """``(shape, accesses)`` when every access of View ``name`` reads or writes a whole C-contiguous N-D array of ``shape`` as ``(*lead, prod(rest))``, its leading dimensions kept and the rest flat, and is either whole on a map boundary or a single element whose flat index is a ``0:prod(rest)`` iterator, else None."""
     vdesc = sdfg.arrays[name]
     if any(symbolic.equal(x, y) is not True for x, y in zip(vdesc.strides, c_strides(tuple(vdesc.shape)))):
         return None
@@ -330,8 +346,7 @@ def same_shape(first: tuple, second: tuple) -> bool:
 
 
 def element_access(state: SDFGState, edge: Any, name: str, vshape: tuple, reads: bool) -> Access | None:
-    """The View side of ``edge``: whole on a map boundary, or one element whose flat index is a splittable
-    iterator."""
+    """The View side of ``edge``: whole on a map boundary, or one element whose flat index is a splittable iterator."""
     memlet = edge.data
     on_subset = memlet.data == name
     subset = side(memlet, on_subset)
@@ -351,8 +366,7 @@ def element_access(state: SDFGState, edge: Any, name: str, vshape: tuple, reads:
 
 
 def split_flat_iterators(sdfg: SDFG) -> int:
-    """Split every flat-View iterator in ``sdfg`` and its nested SDFGs; return how many Views took their array's
-    shape."""
+    """Split every flat-View iterator in ``sdfg`` and its nested SDFGs; return how many Views took their array's shape."""
     return sum(split_flat_view(sd) for sd in sdfg.all_sdfgs_recursive())
 
 
@@ -435,9 +449,7 @@ def control_flow_names(sdfg: SDFG) -> OrderedSet[str]:
 
 
 def split_iterator(sdfg: SDFG, owner: Any, it: str, shape: tuple, names: list[str]) -> None:
-    """Rebind ``it`` of ``owner`` (a map entry or loop) to ``sum(i_d * stride_d)``: one map dimension, or one loop of
-    a nest, per name. Nested SDFGs are substituted only through their symbol maps (shallow), as the subgraph replace
-    they replace did; their interiors keep the bound name the new names are mapped onto in ``split_flat_view``."""
+    """Rebind ``it`` of ``owner`` (a map entry or loop) to ``sum(i_d * stride_d)``: one map dimension, or one loop of a nest, per name."""
     value = sum(symbolic.symbol(n) * st for n, st in zip(names, c_strides(shape)))
     if isinstance(owner, nodes.MapEntry):
         k = owner.map.params.index(it)

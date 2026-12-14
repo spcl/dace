@@ -92,6 +92,12 @@ owns the expanded (WCR-nest) form -- nests public MapCollapse refuses (Sequentia
 its forced collapse, after its own gate (exact range agreement, exclusive transient, WCR present, matching subsets) --
 so 19-F may only delete it with that gate covered. Extra check: fire_compare `seconds` for FuseScopes not above FuseMaps (215 s base).
 
+**19-F offset review: ACCEPT.** FuseScopes' loop row is the old FuseLoops rewrite over the unchanged LoopFusion legality
+kernel; offsets are preserved verbatim or refused, never rebased. A nine-case numerical probe covering same-range,
+read-ahead/behind, offset-start, renamed-iterator, adjacent-range and map/shared-axis cases passed with exact outputs,
+and `fuse_loops_test.py + fuse_loops_numpy_test.py` passed **11/11**. This closes the semantic eyeball only; the full
+pipeline suites, GPU reorder path and fire-compare timing remain final-tree acceptance gates.
+
 ## Done when
 
 One distribution pass and one fusion driver over one dependence analysis, members deleted or reduced to surgery

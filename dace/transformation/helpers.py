@@ -803,24 +803,55 @@ def nest_state_subgraph(
 
     # Scope symbols are declared with their types before the descriptors, which would declare them default-typed.
     # Only what the moved nodes or their containers name: an unused one would become a free symbol outside.
-    symbols_at_top = state.symbols_defined_at(top_scopenode)
+    # Reuse one state walk: enclosing LoopRegions/interstate names come from it, the top dataflow
+    # scope adds its own params next (a top-level `None` defines nothing, regions still count).
+    state_symbols = state.symbols_defined_at_state()
+    symbols_at_top = state.symbols_defined_at(top_scopenode, state_symbols=state_symbols)
     if isinstance(top_scopenode, nodes.EntryNode):
         symbols_at_top.update(top_scopenode.new_symbols(sdfg, state, symbols_at_top))
     used_symbols = StateSubgraphView(state, subgraph.nodes()).used_symbols(all_symbols=False)
     nested_data = {n.data for n in subgraph.nodes() if isinstance(n, nodes.AccessNode)}
     nested_data |= {e.data.data for e in [*inputs, *outputs] if e.data.data is not None}
     used_symbols |= {str(s) for name in nested_data for s in sdfg.arrays[name].free_symbols}
+    # Names the moved scopes bind (map/consume params, dynamic connectors): scope-bound inside the nest, so a
+    # transient shaped by one (``i + 1``) must not declare it default-typed via ``add_datadesc``.
+    # Outer scope names (e.g. an outer map `i` a nested inner map names) are scope-bound in the
+    # parent and map across the boundary: never globally declared, but also passed as bound names
+    # so an `i + 1` descriptor added before any scope exists does not default-declare them.
+    inner_bound: set[str] = set(bound_inside)
+    for _node in subgraph.nodes():
+        if isinstance(_node, nodes.EntryNode):
+            inner_bound |= _node.new_symbol_names(sdfg, state)
+    outer_scope_names = {
+        v for v in set(state_symbols) | set(symbols_at_top) if v not in sdfg.symbols and v not in sdfg.arrays
+    }
+    nest_bound = inner_bound | outer_scope_names
+    # Hoisted parent assumptions: one fetch, not a walk per declared symbol.
+    parent_predicates = sdfg.symbol_repo.params.predicates
+    parent_small = sdfg.symbol_repo.small
+    parent_shape_declared = sdfg.symbol_repo.shape_declared
     # Ordered: this drives ``add_symbol`` order, which is the nested SDFG's symbol order.
+    # Only independent outer extents (true SDFG symbols) are declared here, with parent
+    # assumptions; scope-bound names stay mapped/scope-bound, never globally declared.
     for v in dict.fromkeys([*symbols_at_top, *sdfg.symbols]):
-        if v in nsdfg.symbols or v in bound_inside or v not in used_symbols:
+        if v in nsdfg.symbols or v in nest_bound or v not in used_symbols:
             continue
-        nsdfg.add_symbol(v, (sdfg.symbols[v] if v in sdfg.symbols else symbols_at_top[v]).dtype)
+        if v not in sdfg.symbols:
+            continue
+        nsdfg.add_symbol(
+            v,
+            sdfg.symbols[v],
+            predicates=parent_predicates.get(v, frozenset()),
+            scale=symbolic.Scale.SMALL if v in parent_small else symbolic.Scale.DEFAULT,
+        )
+        if v in parent_shape_declared:
+            nsdfg.symbol_repo.shape_declared.add(v)
 
     # Transients are added to the nested graph as-is. Copied, not shared: the parent keeps its own
     # descriptor whenever the transient has another user (below), and one descriptor object living
     # in two SDFGs is what validation rejects as a duplicate reference.
     for name in subgraph_transients:
-        nsdfg.add_datadesc(name, copy.deepcopy(sdfg.arrays[name]))
+        nsdfg.add_datadesc(name, copy.deepcopy(sdfg.arrays[name]), bound_names=nest_bound)
 
     # Input/output data that are not source/sink nodes are added to the graph
     # as non-transients
@@ -829,7 +860,7 @@ def nest_state_subgraph(
     for name in dict.fromkeys([*input_arrays, *output_arrays]):
         datadesc = copy.deepcopy(sdfg.arrays[name])
         datadesc.transient = False
-        nsdfg.add_datadesc(name, datadesc)
+        nsdfg.add_datadesc(name, datadesc, bound_names=nest_bound)
 
     def boundary_descriptor(name: str) -> dace.data.Data:
         """A View is a view only next to the data it views; the parent keeps its ``views`` edge, so inside the
@@ -849,7 +880,9 @@ def nest_state_subgraph(
             continue
         name = edge.data.data
         if name not in nested_names:
-            nested_names[name] = nsdfg.add_datadesc(name, boundary_descriptor(name), find_new_name=True)
+            nested_names[name] = nsdfg.add_datadesc(
+                name, boundary_descriptor(name), find_new_name=True, bound_names=nest_bound
+            )
         new_name = nested_names[name]
         input_names[edge] = new_name
     for edge in outputs:
@@ -857,7 +890,9 @@ def nest_state_subgraph(
             continue
         name = edge.data.data
         if name not in nested_names:
-            nested_names[name] = nsdfg.add_datadesc(name, boundary_descriptor(name), find_new_name=True)
+            nested_names[name] = nsdfg.add_datadesc(
+                name, boundary_descriptor(name), find_new_name=True, bound_names=nest_bound
+            )
         new_name = nested_names[name]
         output_names[edge] = new_name
     ###################

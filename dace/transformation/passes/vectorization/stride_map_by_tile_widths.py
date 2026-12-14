@@ -34,12 +34,7 @@ from dace.transformation.passes.vectorization.utils.tile_dims import TileDimSpec
 
 @properties.make_properties
 class StrideMapByTileWidths(ppl.Pass):
-    """Stride every K-dim eligible inner map's innermost dims by ``widths``.
-
-    Walks each inner map flagged by :class:`MarkTileDims`, replaces the step on
-    the K innermost dims with the matching ``widths`` entry. Outer dims keep
-    their original step.
-    """
+    """Stride every K-dim eligible inner map by ``widths``."""
 
     CATEGORY: str = "Vectorization Preparation"
 
@@ -60,22 +55,12 @@ class StrideMapByTileWidths(ppl.Pass):
         self.widths = list(widths)
 
     def modifies(self) -> ppl.Modifies:
-        """Pass rewrites map ranges.
-
-        :returns: ``ppl.Modifies.Scopes``.
-        """
         return ppl.Modifies.Scopes
 
     def should_reapply(self, modified: ppl.Modifies) -> bool:
-        """Idempotent -- runs once.
-
-        :param modified: Modifications produced by earlier passes (unused).
-        :returns: ``False``.
-        """
         return False
 
     def _stride_one(self, map_entry: MapEntry, widths: tuple[int, ...]) -> bool:
-        # Stride the K innermost dims of ``map_entry`` by ``widths``.
         K = len(widths)
         ranges = list(map_entry.map.range.ranges)
         if len(ranges) < K:
@@ -95,15 +80,7 @@ class StrideMapByTileWidths(ppl.Pass):
         return True
 
     def apply_pass(self, sdfg: dace.SDFG, pipeline_results: dict[str, Any] | None) -> int | None:
-        """Walk every innermost map; stride those that MarkTileDims tagged.
-
-        :param sdfg: SDFG to transform in place.
-        :param pipeline_results: When the orchestrator ran
-            :class:`MarkTileDims` earlier, the spec dict is fetched
-            from here under the key ``"MarkTileDims"``; otherwise every
-            innermost map with enough params is treated as eligible.
-        :returns: Number of maps rewritten, or ``None`` if none.
-        """
+        """Stride every map ``MarkTileDims`` tagged."""
         specs: dict[MapEntry, TileDimSpec] | None = None
         if pipeline_results and "MarkTileDims" in pipeline_results:
             specs = pipeline_results["MarkTileDims"]

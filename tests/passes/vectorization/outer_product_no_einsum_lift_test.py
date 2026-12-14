@@ -5,8 +5,8 @@ An outer product ``A[i, j] = u[i] * v[j]`` (einsum ``i,j->ij``) has no contracte
 index -- every output element is independent. Lifting it to an Einsum / GEMM
 node makes a K=1 matrix multiply, which is no BLAS win and which the tile
 widener mis-lowers (unbound inner dimensions -> illegal DGEMM leading
-dimension, gemver's rank-2 update). ``LiftEinsum(contraction_only=True)`` refuses
-it so it tiles per-lane like any other elementwise broadcast.
+dimension, gemver's rank-2 update). The fused-map row of ``LiftContractions`` refuses it so it tiles per-lane like
+any other elementwise broadcast.
 """
 
 import copy
@@ -16,8 +16,7 @@ import pytest
 import tests.corpus.measure_parallelization as mp
 from dace.libraries.blas.nodes.matmul import MatMul
 from dace.sdfg.nodes import LibraryNode
-from dace.transformation.dataflow.lift_einsum import LiftEinsum
-from dace.transformation.passes.pattern_matching import PatternMatchAndApplyRepeated
+from dace.transformation.passes.canonicalize.idiom_recognition.lift_contractions import LiftContractions
 
 N = 16
 
@@ -42,7 +41,8 @@ def test_existing_matmul_contractions_are_untouched():
     matmuls_before = sum(
         1 for s in sd.all_sdfgs_recursive() for st in s.states() for n in st.nodes() if isinstance(n, MatMul)
     )
-    PatternMatchAndApplyRepeated([LiftEinsum(contraction_only=True)]).apply_pass(sd, {})
+    # Exercise the absorbed lift's pipeline site, not the unrelated FUSED_GEMV row that intentionally lowers a MatMul.
+    assert LiftContractions(after_fusion="cpu").apply_pass(sd, {}) == 2
     matmuls_after = sum(
         1 for s in sd.all_sdfgs_recursive() for st in s.states() for n in st.nodes() if isinstance(n, MatMul)
     )

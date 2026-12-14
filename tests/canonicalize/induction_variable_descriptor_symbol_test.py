@@ -1,5 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
-"""``InductionVariableSubstitution`` must not inline a derived symbol that a container's shape names.
+"""``ClosedFormSubstitution`` must not inline a derived symbol that a container's shape names.
 
 ``m := i + 1`` on the loop's edge is a derived symbol. Inlining it replaces its uses inside the loop and drops the
 assignment, but a transient sized ``[m]`` is a descriptor of the SDFG, not a node of the loop: it kept naming ``m``,
@@ -11,7 +11,7 @@ import numpy as np
 
 import dace
 from dace.sdfg.state import LoopRegion
-from dace.transformation.passes.canonicalize.induction_variable_substitution import InductionVariableSubstitution
+from dace.transformation.passes.canonicalize.induction_variable_substitution import ClosedFormSubstitution
 
 N = dace.symbol("N")
 
@@ -41,14 +41,14 @@ def build_sdfg() -> dace.SDFG:
 
 def test_a_symbol_a_shape_names_stays_assigned():
     sdfg = build_sdfg()
-    InductionVariableSubstitution().apply_pass(sdfg, {})
+    ClosedFormSubstitution().apply_pass(sdfg, {})
     sdfg.validate()
     assert "m" not in {str(s) for s in sdfg.free_symbols}, sdfg.free_symbols
 
 
 def test_a_symbol_a_shape_names_keeps_its_values():
     sdfg = build_sdfg()
-    InductionVariableSubstitution().apply_pass(sdfg, {})
+    ClosedFormSubstitution().apply_pass(sdfg, {})
     b = np.zeros(5)
     sdfg(B=b, N=5)
     assert np.array_equal(b, np.arange(1, 6, dtype=np.float64))

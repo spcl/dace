@@ -89,7 +89,8 @@ MULTIDIM_KNOBS = [
 ]
 
 # Kernels whose canonical 2-D map contains a 1-D array indexed by a linearized
-# combination of the two map params (e.g. TSVC s125 ``flat[i*LEN_2D + j]``).
+# combination of the two map params (TSVC s125: source ``flat[k]`` with ``k``
+# induction, canonical ``LEN_2D*_loop_it_0 + _loop_it_1``).
 # A K=2 tile would see the single array dim as jointly-affine in both iter-vars
 # and would be refused; vectorizing the inner (unit-stride) dim alone is both
 # correct and contiguous. Force K=1 for these kernels.

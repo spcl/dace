@@ -35,8 +35,8 @@ from dace.transformation.passes.canonicalize.premises.assume_symbol_constraints 
     declare_nonnegative_symbols,
     insert_assumption_guards,
 )
-from dace.transformation.passes.canonicalize.tracked_assumptions import record_assumption, tracked_assumptions
 from dace.transformation.passes.scalar_to_symbol import ScalarToSymbolPromotion
+from dace.transformation.tracked_assumptions import record_assumption, tracked_assumptions
 from tests.sdfg.cfg_list_in_place_test import assert_tree_consistent
 
 
@@ -387,6 +387,7 @@ def test_a_declared_scalar_argument_promoted_to_a_symbol_is_assumed_nonnegative(
 
 if __name__ == "__main__":
     test_emits_guard_as_first_state()
+    test_a_symbol_read_only_by_a_branch_is_not_trapped()
     test_idempotent()
     test_noop_without_signed_int_symbols()
     test_pass_wrapper_matches_helper()

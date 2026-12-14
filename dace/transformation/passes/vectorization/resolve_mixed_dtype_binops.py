@@ -1,34 +1,10 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
-"""Resolve mixed-dtype binary tasklets by inserting explicit type-cast tasklets.
+"""Resolve mixed-dtype binary tasklets by inserting explicit cast tasklets.
 
-The walker-primary tile pipeline locks a single dtype per lib node (design 6.2): a
-``TileBinop``'s two operands and its output must all share one dtype. A frontend binop
-whose operands differ in dtype (``int64 + float64``) would otherwise reach
-``ConvertTaskletsToTileOps`` and hit its ``NotImplementedError`` mixed-dtype guard.
-
-This pass runs AFTER ``SplitTasklets`` (so every arithmetic tasklet is a single
-primitive op ``_o = _a <op> _b``) and BEFORE the tile conversion. For each such tasklet
-it promotes the operands to a common dtype and inserts the required casts, following
-NumPy promotion (``dace.dtypes.result_type_of``):
-
-* int + float  -> promote the int operand to the float type;
-* int + int    -> widen the narrower to the wider int;
-* float + float-> widen the narrower to the wider float.
-
-A cast is materialised as a unary tasklet ``_co = dace.<dtype>(_ci)`` writing a register
-transient of the promoted dtype -- the tile converter already lowers a dtype-cast call to
-a ``TileUnop``. An arithmetic op computes at the promoted dtype and, when the destination
-array's dtype differs, a cast tasklet stores the promoted result back into it -- a downcast
-when the destination is narrower or a widening store when it is wider (matching the
-frontend's implicit assignment cast, so the result stays bit-exact with the unvectorized
-reference). Comparison ops keep their ``bool`` output untouched; only their operands are
-unified.
-
-The same guard applies to a ternary blend ``_o = ITE(_c, _t, _e)`` / ``_o = _t if _c else
-_e`` (lowers to ``TileITE``) and the masked write ``_o = IT(_c, _val)`` (lowers to a masked
-``TileScatter``): each connector arm is cast to the OUTPUT dtype when it differs, mirroring the
-frontend's implicit per-arm assignment cast -- these two forms are NOT ``ast.BinOp`` /
-``ast.Compare``, so they need their own detector rather than reusing the binop one.
+The tile pipeline locks one dtype per lib node. Promote operands to the NumPy
+common dtype and cast the result back when the destination differs, so
+``ConvertTaskletsToTileOps`` never sees a mixed-dtype op. Same treatment for
+``ITE`` blends and ``IT`` masked writes.
 """
 
 import ast
@@ -242,11 +218,11 @@ class ResolveMixedDtypeBinops(ppl.Pass):
                 return False
 
             if need_a:
-                self._insert_operand_cast(state, tasklet, a_edge, a_conn, promoted)
+                self.insert_cast_edge(state, tasklet, a_edge, a_conn, promoted, promoted, is_output=False)
             if need_b:
-                self._insert_operand_cast(state, tasklet, b_edge, b_conn, promoted)
+                self.insert_cast_edge(state, tasklet, b_edge, b_conn, promoted, promoted, is_output=False)
             if need_out:
-                self._insert_output_cast(state, tasklet, out_edge, out_conn, promoted, out_dt)
+                self.insert_cast_edge(state, tasklet, out_edge, out_conn, promoted, out_dt, is_output=True)
             return True
         if self.resolve_logical_operands(state, tasklet):
             return True
@@ -257,24 +233,7 @@ class ResolveMixedDtypeBinops(ppl.Pass):
         return self._resolve_assign(state, tasklet)
 
     def resolve_logical_operands(self, state: SDFGState, tasklet: nodes.Tasklet) -> bool:
-        """Cast to bool every operand of an ``and`` / ``or`` that the two-operand detector declined.
-
-        ``binop_operands`` matches exactly two input connectors holding a two-value ``BoolOp``.
-        A logical tasklet outside that shape -- one whose other operand is a literal or a Symbol,
-        so only ONE connector carries data -- walks past it, and a Fortran ``LOGICAL`` arriving as
-        an int then reaches the ``&&`` ``TileBinop`` un-cast. That fails the
-        ``logical_binops_are_bool`` invariant, which aborts the whole SDFG's vectorization rather
-        than the one kernel (CloudSC's ``ldcum``).
-
-        Arity is not what decides the dtype here: bool in / bool out is the operator's contract
-        however many operands it has, and ``&&`` lowers to a BITWISE ``&`` (tile_binop.py), which
-        agrees with logical ``&&`` only on canonical 0/1 or all-ones operands. Casting is what
-        canonicalises them, so it is a correctness fix and not a formality.
-
-        :param state: the state owning ``tasklet``.
-        :param tasklet: the candidate.
-        :returns: True when a cast was inserted.
-        """
+        """Cast every ``and``/``or`` operand to bool (bool in/bool out is the contract)."""
         if not is_logical(tasklet):
             return False
         sdfg = state.sdfg
@@ -283,7 +242,7 @@ class ResolveMixedDtypeBinops(ppl.Pass):
             if edge.dst_conn is None or edge.data is None or edge.data.data is None:
                 continue
             if sdfg.arrays[edge.data.data].dtype != dtypes.bool_:
-                self._insert_operand_cast(state, tasklet, edge, edge.dst_conn, dtypes.bool_)
+                self.insert_cast_edge(state, tasklet, edge, edge.dst_conn, dtypes.bool_, dtypes.bool_, is_output=False)
                 changed = True
         # The result is bool by the same contract; a destination of another dtype takes the store
         # cast, which keeps the lib node's ``_c`` bool without changing what lands in memory.
@@ -292,7 +251,7 @@ class ResolveMixedDtypeBinops(ppl.Pass):
                 continue
             out_dt = sdfg.arrays[edge.data.data].dtype
             if out_dt != dtypes.bool_:
-                self._insert_output_cast(state, tasklet, edge, edge.src_conn, dtypes.bool_, out_dt)
+                self.insert_cast_edge(state, tasklet, edge, edge.src_conn, dtypes.bool_, out_dt, is_output=True)
                 changed = True
         return changed
 
@@ -304,7 +263,7 @@ class ResolveMixedDtypeBinops(ppl.Pass):
         RAW, with no cast. An arm whose source differs from the destination dtype must be cast
         here, before ``ConvertTaskletsToTileOps`` wires it straight into the lib node.
 
-        A literal/Symbol arm (no connector, so the loop below never sees it) is NOT touched
+        A literal/Symbol arm is NOT touched
         here -- it is left for the pure/ISA expansion to cast inline, exactly as today. A
         tasklet that never reaches that conversion (the untiled remainder of a branched split
         stays a scalar ``ITE(...)`` tasklet forever) needs the SAME casting for its literal arm,
@@ -331,7 +290,7 @@ class ResolveMixedDtypeBinops(ppl.Pass):
             if edge is None:
                 continue
             if required(sdfg.arrays[required(edge.data.data)]).dtype != out_dt:
-                self._insert_operand_cast(state, tasklet, edge, conn, out_dt)
+                self.insert_cast_edge(state, tasklet, edge, conn, out_dt, out_dt, is_output=False)
                 changed = True
         # The condition is NOT an arm and does not follow the output dtype: ``TileITE``'s ``_mask``
         # connector is bool by contract, and the converter asserts it. A condition lifted from a
@@ -342,7 +301,7 @@ class ResolveMixedDtypeBinops(ppl.Pass):
         if cond_conn is not None:
             cond_edge = in_edges.get(cond_conn)
             if cond_edge is not None and required(sdfg.arrays[required(cond_edge.data.data)]).dtype != dtypes.bool_:
-                self._insert_operand_cast(state, tasklet, cond_edge, cond_conn, dtypes.bool_)
+                self.insert_cast_edge(state, tasklet, cond_edge, cond_conn, dtypes.bool_, dtypes.bool_, is_output=False)
                 changed = True
         return changed
 
@@ -365,7 +324,7 @@ class ResolveMixedDtypeBinops(ppl.Pass):
         out_dt = required(sdfg.arrays[required(out_edges[0].data.data)]).dtype
         if required(sdfg.arrays[required(val_edge.data.data)]).dtype == out_dt:
             return False
-        self._insert_operand_cast(state, tasklet, val_edge, val_conn, out_dt)
+        self.insert_cast_edge(state, tasklet, val_edge, val_conn, out_dt, out_dt, is_output=False)
         return True
 
     def _resolve_assign(self, state: SDFGState, tasklet: nodes.Tasklet) -> bool:
@@ -402,48 +361,30 @@ class ResolveMixedDtypeBinops(ppl.Pass):
         )
         return name
 
-    def _insert_operand_cast(
+    def insert_cast_edge(
         self,
         state: SDFGState,
         tasklet: nodes.Tasklet,
         edge: MultiConnectorEdge[Memlet],
         conn: str,
-        promoted: dtypes.typeclass,
+        tmp_dtype: dtypes.typeclass,
+        cast_dtype: dtypes.typeclass,
+        is_output: bool,
     ) -> None:
-        # Route operand ``edge`` through ``_co = dace.<promoted>(_ci)`` so ``tasklet``'s ``conn`` reads a promoted-dtype
-        # transient instead of the narrower source.
-        sdfg = state.sdfg
-        tmp = self._new_scalar(sdfg, promoted)
+        """Splice a scalar cast tasklet onto ``edge`` (before ``tasklet`` on inputs, after on outputs)."""
+        tmp = self._new_scalar(state.sdfg, tmp_dtype)
         cast = state.add_tasklet(
-            f"{tasklet.label}_cast_{conn}", {"_ci"}, {"_co"}, f"_co = dace.{_cast_name(promoted)}(_ci)"
+            f"{tasklet.label}_cast_{conn}", {"_ci"}, {"_co"}, f"_co = dace.{_cast_name(cast_dtype)}(_ci)"
         )
         tmp_an = state.add_access(tmp)
-        state.add_edge(edge.src, edge.src_conn, cast, "_ci", dace.Memlet.from_memlet(edge.data))
-        state.add_edge(cast, "_co", tmp_an, None, dace.Memlet(tmp))
-        state.add_edge(tmp_an, None, tasklet, conn, dace.Memlet(tmp))
-        state.remove_edge(edge)
-
-    def _insert_output_cast(
-        self,
-        state: SDFGState,
-        tasklet: nodes.Tasklet,
-        edge: MultiConnectorEdge[Memlet],
-        conn: str,
-        promoted: dtypes.typeclass,
-        out_dt: dtypes.typeclass,
-    ) -> None:
-        # Compute at ``promoted`` into a fresh transient, then ``_co = dace.<out_dt>(_ci)`` stores the result into the
-        # original destination, casting to its dtype (a downcast when it is narrower than ``promoted``, a widening store
-        # when it is wider).
-        sdfg = state.sdfg
-        tmp = self._new_scalar(sdfg, promoted)
-        cast = state.add_tasklet(
-            f"{tasklet.label}_cast_{conn}", {"_ci"}, {"_co"}, f"_co = dace.{_cast_name(out_dt)}(_ci)"
-        )
-        tmp_an = state.add_access(tmp)
-        state.add_edge(tasklet, conn, tmp_an, None, dace.Memlet(tmp))
-        state.add_edge(tmp_an, None, cast, "_ci", dace.Memlet(tmp))
-        state.add_edge(cast, "_co", edge.dst, edge.dst_conn, dace.Memlet.from_memlet(edge.data))
+        if is_output:
+            state.add_edge(tasklet, conn, tmp_an, None, dace.Memlet(tmp))
+            state.add_edge(tmp_an, None, cast, "_ci", dace.Memlet(tmp))
+            state.add_edge(cast, "_co", edge.dst, edge.dst_conn, dace.Memlet.from_memlet(edge.data))
+        else:
+            state.add_edge(edge.src, edge.src_conn, cast, "_ci", dace.Memlet.from_memlet(edge.data))
+            state.add_edge(cast, "_co", tmp_an, None, dace.Memlet(tmp))
+            state.add_edge(tmp_an, None, tasklet, conn, dace.Memlet(tmp))
         state.remove_edge(edge)
 
 

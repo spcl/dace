@@ -43,7 +43,7 @@ def _count(program):
     """Canonicalize the program's simplified SDFG; return ``(for_loops, maps)``.
 
     A guarded-parallel region -- ``if cond: parallel-Map else: sequential-loop``
-    emitted by ParallelizeUnderConstraint / ScatterToGuardedMaps / the
+    emitted by VersionUnderPremises / ScatterToGuardedMaps / the
     conditional-parallelization family -- is counted as PARALLEL: its parallel Map
     is tallied in ``maps`` and its sequential fallback is EXCLUDED from ``loops``.
     Both fallback forms carry ``LoopRegion.pinned_sequential = True`` (the
@@ -86,4 +86,4 @@ def test_loop_map_ratio_table():
 
 
 if __name__ == "__main__":
-    print("\n".join(loop_map_table()))
+    test_loop_map_ratio_table()

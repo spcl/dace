@@ -257,6 +257,15 @@ def test_s2251_carried_scalar_stays_with_its_reader_and_then_rotates():
     assert_matches_reference(kernel, sdfg)
 
 
+def test_s2251_peel_limit_zero_keeps_the_carried_loop():
+    kernel = tsvc.collect(name="s2251_d_single")[0]
+    sdfg = tsvc.to_sdfg(kernel, "dist_s2251_peel0", simplify=True)
+    canonicalize(sdfg, validate=True, peel_limit=0)
+    loops = residual_loops(sdfg)
+    assert len(loops) == 1 and written_arrays(loops[0]) == ["a"]
+    assert_matches_reference(kernel, sdfg)
+
+
 def test_s222_elementwise_statement_is_peeled_off_the_recurrence():
     """``a[i] += b[i]*c[i]; e[i] = e[i-1]*e[i-1]; a[i] -= b[i]*c[i]``.
 

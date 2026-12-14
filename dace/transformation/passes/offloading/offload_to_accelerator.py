@@ -44,10 +44,10 @@ from dace.transformation import pass_pipeline as ppl
 from dace.transformation.dataflow import MapCollapse, MapFission, TrivialMapElimination
 from dace.transformation.helpers import isolate_nested_sdfg, isolate_small_map_axes, nest_sdfg_subgraph
 from dace.transformation.interstate.map_loop_interchange import isolate_map
-from dace.transformation.interstate.move_if_into_map import MoveIfIntoMap
 from dace.transformation.interstate.sdfg_nesting import InlineSDFG
 from dace.transformation.passes import FuseMaps
 from dace.transformation.passes.analysis import loop_analysis
+from dace.transformation.passes.canonicalize.guards import move_guards_into_maps
 from dace.transformation.passes.constant_tables import ConstantTables
 from dace.transformation.passes.cpu_specialization.decide_cpu_parallel_axes import (
     data_derived,
@@ -1554,7 +1554,11 @@ class OffloadToAccelerator(ppl.Pass):
         held = [node for node in state.scope_children()[part] if isinstance(node, nodes.NestedSDFG)]
         if len(held) != 1:
             return
-        held[0].sdfg.apply_transformations_repeated([MoveIfIntoMap, InlineSDFG], validate=False)
+        while True:
+            moved = move_guards_into_maps(held[0].sdfg)
+            inlined = held[0].sdfg.apply_transformations_repeated([InlineSDFG], validate=False)
+            if not moved and not inlined:
+                break
         if InlineSDFG.can_be_applied_to(state.sdfg, nested_sdfg=held[0]):
             InlineSDFG.apply_to(state.sdfg, nested_sdfg=held[0])
 

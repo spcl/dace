@@ -98,7 +98,7 @@ def _build_failed_validation_shape() -> dace.SDFG:
     # alongside a GPU_Device map whose body contains a NestedSDFG.
     stmt_0 = sdfg.add_state("stmt_0")
 
-    deref = stmt_0.add_tasklet("tlet_1_deref", {}, {"out": None}, "out = 1.0;", language=dace.Language.CPP)
+    deref = stmt_0.add_tasklet("tlet_1_deref", {}, {"out": None}, "out = 1.0")
     deref.out_connectors = {"out": dace.float64}
     stmt_0.add_edge(deref, "out", stmt_0.add_write("S_M_0"), None, dace.Memlet("S_M_0[0]"))
 

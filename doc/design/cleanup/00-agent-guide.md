@@ -104,6 +104,13 @@ EOF
 
 - Typed Python (annotate every function), no `getattr`/`hasattr`, no names starting with `_`, no bare `_` variable.
 - `OrderedSet` (`from ordered_set import OrderedSet`) or `dict`, never `set`, when the result is iterated.
+- Keep this cleanup to canonicalization/vectorization passes, tile library nodes, new Python backends/codegens and their
+  directly related extensions/tests. Do not migrate or redesign core DaCe serialization or other core features. A necessary
+  core bug fix is a separate, narrowly scoped ticket, not incidental cleanup.
+- Do not reinvent generic algorithms or data structures: prefer a suitable existing dependency before adding bespoke
+  graph, ordering, numerical or serialization code. Any replacement must preserve exact semantics and pass equivalence tests; benchmark
+  hot paths. Check current upstream maintenance and support, dependency costs and container/runtime impact first. Do not add a dependency
+  merely to save a few lines; a new dependency must be required by the ticket and declared in the correct runtime or development extra.
 - Top-level imports only. A lazy (in-function) import only for a real import cycle, with a WHY comment citing the
   modules involved; typing-only imports go under `TYPE_CHECKING`.
 - Code must pass mypy and pyright: follow their suggestions, never silence them with `# type: ignore` or
@@ -129,8 +136,8 @@ EOF
   case).
 - A bug you find gets a new test that fails before your fix and passes after.
 - FUSE = DELETE: a family switch deletes the member file, its import and its direct tests in the same commit.
-  Exceptions need owner sign-off; current ones: BranchElimination, UntileLoops/Maps, WhileToFor, LiftEinsum,
-  MapFusionVertical surgery, FuseMaps driver.
+  Exceptions need owner sign-off; current ones: BranchElimination, UntileLoops/Maps, WhileToFor, MapFusionVertical
+  surgery, FuseMaps driver.
 
 ## 8. When to stop and report
 

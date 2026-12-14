@@ -19,6 +19,7 @@ def column_copy_sdfg(name: str, reader_writes_source: bool = False) -> dace.SDFG
     """``t[0, i] = pos[i, 2]``; ``out[i, j] = t[0, j] - pos[i, 2]``; then ``pos[i, 2] = out[i, 0]`` (``2 * t[0, i]``
     with ``reader_writes_source``)."""
     sdfg = dace.SDFG(name)
+    sdfg.add_symbol("N", dace.int64)
     sdfg.add_array("pos", [N, 3], dace.float64)
     sdfg.add_array("out", [N, N], dace.float64)
     sdfg.add_transient("t", [1, N], dace.float64)
@@ -101,6 +102,7 @@ def halo_sdfg(name: str, body: str = "copy", in_place: bool = False) -> dace.SDF
     tasklet with that code); ``out = padded`` centre plus west in the same state, ``out += north + south`` in the next
     (``in_place``: the next state writes ``T``)."""
     sdfg = dace.SDFG(name)
+    sdfg.add_symbol("N", dace.int64)
     sdfg.add_array("T", [N, N], dace.float64)
     sdfg.add_array("out", [N, N], dace.float64)
     sdfg.add_transient("padded", [N + 2, N + 2], dace.float64)
@@ -216,6 +218,7 @@ def test_a_halo_gather_written_with_wcr_is_kept():
 def test_a_seed_copy_folded_into_by_a_wcr_state_is_kept():
     """``peak = src`` in one state, ``peak = max(peak, rows)`` as a WCR then a read in the next (jagged_softmax)."""
     sdfg = dace.SDFG("seed_then_wcr_max")
+    sdfg.add_symbol("N", dace.int64)
     sdfg.add_array("src", [N], dace.float64)
     sdfg.add_array("rows", [N], dace.float64)
     sdfg.add_array("out", [N], dace.float64)

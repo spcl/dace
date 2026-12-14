@@ -187,7 +187,7 @@ def test_a_nested_body_scratch_shrinks_to_the_box_its_symbol_names():
 
 
 # Reproducer: a nest's scratch copied out by the other container's memlet stayed full-size (warpx field gather's
-# ``xint`` once DistributeIfIntoMaps nested its guarded map bodies)
+# ``xint`` once the row-3 sink nested its guarded map bodies)
 def test_a_nested_scratch_copied_out_by_the_other_containers_memlet_shrinks():
     sdfg = scratch_inside_a_nested_body(copy=True)
     assert ShrinkMapLocalTransients().apply_pass(sdfg, {}) == 1
@@ -623,6 +623,7 @@ if __name__ == "__main__":
     test_finalize_leaves_no_symbolically_sized_stack_array()
     test_a_kernel_local_device_scratch_shrinks_to_a_register()
     test_a_host_map_leaves_its_device_scratch_alone()
+    test_a_shrunk_kernel_scratch_computes_the_values()
     test_a_nested_body_scratch_shrinks_to_the_box_its_symbol_names()
     test_a_nested_scratch_copied_out_by_the_other_containers_memlet_shrinks()
     test_a_nested_scratch_whose_symbol_is_reassigned_keeps_its_extent()

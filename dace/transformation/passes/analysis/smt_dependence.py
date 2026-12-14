@@ -930,9 +930,7 @@ def declared_element_terms(facts: Any, array: Any, xs: list[Any], sym_cache: dic
             low, high = declared_bound(fact.lo, sym_cache), declared_bound(fact.hi, sym_cache)
             for a, b in pairs:
                 for first, second in ((a, b), (b, a)):
-                    inside = [
-                        c for c in (low is None or low <= first, high is None or second <= high) if c is not True
-                    ]
+                    inside = [c for c in (low is None or low <= first, high is None or second <= high) if c is not True]
                     terms.append(
                         z.Implies(z.And(first <= second, *inside), z.Select(array, first) <= z.Select(array, second))
                     )

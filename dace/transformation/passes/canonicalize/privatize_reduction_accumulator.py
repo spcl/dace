@@ -1,12 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
-"""Privatize a WCR into an array element (``dot[0]``, after the reduction-to-WCR-map stage) to a transient scalar
-seeded from the element before the map and written back after it, so CPU codegen emits an OpenMP
-``reduction(op:scalar)`` clause instead of an atomic per iteration. The seed read and the writeback are
-unconditional, so the rewrite holds when the map runs no iteration.
-
-``FoldSequentialPrivateAccumulators`` undoes it before code generation where the map stayed sequential and no
-clause takes the scalar.
-"""
+"""Privatize a WCR into an array element to a seeded scalar for OpenMP reduction."""
 
 from dace import SDFG, data, dtypes, subsets
 from dace import memlet as mm
@@ -21,8 +14,7 @@ from dace.transformation.transformation import explicit_cf_compatible
 
 
 def order_after_writeback(state: SDFGState, arr_node: nodes.AccessNode, after_map) -> None:
-    """Order every access to ``arr_node``'s container that followed the map behind the in-state writeback into
-    ``arr_node``: the map's WCR wrote the slot before it ended, the writeback copy only runs once the map has."""
+    """Order every access to ``arr_node``'s container that followed the map behind the in-state writeback into ``arr_node``: the map's WCR wrote the slot before it ended, the writeback copy only runs once the map has."""
     behind, scope = set(state.bfs_nodes(arr_node)), state.scope_dict()
     for n in after_map:
         if not isinstance(n, nodes.AccessNode) or n.data != arr_node.data or n in behind:
@@ -38,8 +30,7 @@ def order_after_writeback(state: SDFGState, arr_node: nodes.AccessNode, after_ma
 def reduction_slot(
     state: SDFGState, map_exit: nodes.MapExit, wcr_edge: MultiConnectorEdge[mm.Memlet]
 ) -> tuple[MultiConnectorEdge[mm.Memlet], list[MultiConnectorEdge[mm.Memlet]]] | None:
-    """The map exit's out-edge to the array and the in-scope edges of the path, when ``wcr_edge`` reduces into one
-    array element, the same for every iteration, of a map in the state's top scope."""
+    """The map exit's out-edge to the array and the in-scope edges of the path, when ``wcr_edge`` reduces into one array element, the same for every iteration, of a map in the state's top scope."""
     if wcr_edge.data is None or wcr_edge.data.wcr is None:
         return None
     in_conn = wcr_edge.dst_conn
@@ -75,8 +66,7 @@ def reduction_slot(
 
 
 def in_state_seed(state: SDFGState, arr_node: nodes.AccessNode, after_map: dict) -> nodes.AccessNode | None:
-    """The access node of a plain write of ``arr_node``'s container ahead of the map in ``state`` (the kernel's own
-    ``acc[c] = init``), which seeds the scalar instead of the buffer's prior contents."""
+    """The access node of a plain write of ``arr_node``'s container ahead of the map in ``state`` (the kernel's own ``acc[c] = init``), which seeds the scalar instead of the buffer's prior contents."""
     for n in state.nodes():
         if not isinstance(n, nodes.AccessNode) or n is arr_node or n.data != arr_node.data:
             continue
@@ -95,8 +85,7 @@ def in_state_seed(state: SDFGState, arr_node: nodes.AccessNode, after_map: dict)
 def privatize_reduction_accumulator(
     state: SDFGState, map_exit: nodes.MapExit, wcr_edge: MultiConnectorEdge[mm.Memlet]
 ) -> bool:
-    """Rewrite one map's WCR write into an array element as a WCR into a transient scalar, seeded before the map and
-    written back after it."""
+    """Rewrite one map's WCR write into an array element as a WCR into a transient scalar, seeded before the map and written back after it."""
     slot = reduction_slot(state, map_exit, wcr_edge)
     if slot is None:
         return False
@@ -170,9 +159,7 @@ def single_element(desc: data.Data) -> bool:
 
 
 def privatized_slot(state: SDFGState, written: nodes.AccessNode) -> tuple[nodes.AccessNode, nodes.AccessNode] | None:
-    """``(seed, writeback)`` when ``written`` is the private scalar a sequential map's WCR reduces into, seeded in
-    ``state`` from a single-element container ``x`` and written back to it, and nothing else in the SDFG touches the
-    scalar or, in ``state``, ``x``: the access node of ``x`` the seed reads and the one the writeback writes."""
+    """``(seed, writeback)`` when ``written`` is the private scalar a sequential map's WCR reduces into, seeded in ``state`` from a single-element container ``x`` and written back to it, and nothing else in the SDFG touches the scalar or, in ``state``, ``x``: the access node of ``x`` the seed reads and the one the writeback writes."""
     sdfg = state.sdfg
     desc = sdfg.arrays[written.data]
     if not desc.transient or not isinstance(desc, data.Scalar):
@@ -223,10 +210,7 @@ def privatized_slot(state: SDFGState, written: nodes.AccessNode) -> tuple[nodes.
 
 @explicit_cf_compatible
 class FoldSequentialPrivateAccumulators(ppl.Pass):
-    """Undo :func:`privatize_reduction_accumulator` where nothing takes the private scalar: a sequential map that
-    no ``simd`` clause vectorizes reduces into the single-element container it was seeded from and written back to.
-    The scalar exists for an OpenMP ``reduction`` clause; without one it is two staging copies (``priv = x; ...;
-    x = priv``). Same accumulation, in the same order."""
+    """Undo :func:`privatize_reduction_accumulator` where nothing takes the private scalar: a sequential map that no ``simd`` clause vectorizes reduces into the single-element container it was seeded from and written back to."""
 
     CATEGORY: str = "Code Generation Preparation"
 

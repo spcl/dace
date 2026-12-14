@@ -32,8 +32,7 @@ def inside(block: ControlFlowBlock, loop: LoopRegion) -> bool:
 
 
 def read_outside(loop: LoopRegion, name: str, skip_body: bool = False) -> bool:
-    """Whether anything other than ``loop``'s condition and the assignments to ``name`` reads ``name``; with
-    ``skip_body``, anything outside ``loop``."""
+    """Whether anything other than ``loop``'s condition and the assignments to ``name`` reads ``name``; with ``skip_body``, anything outside ``loop``."""
     root = loop.sdfg
     # A loop that binds ``name`` itself reads its own counter there, not this one's value.
     binders = [
@@ -74,8 +73,7 @@ def inlined_condition(loop: LoopRegion) -> tuple[sympy.Basic, str | None] | None
 
 
 def enters_as(loop: LoopRegion, cond_symbol: str, cond, name: str, start) -> bool:
-    """Whether the condition symbol enters ``loop`` holding ``cond`` at the counter's start: the loop head evaluates
-    ``cond`` in place of the symbol from then on, so the first test must agree with it."""
+    """Whether the condition symbol enters ``loop`` holding ``cond`` at the counter's start: the loop head evaluates ``cond`` in place of the symbol from then on, so the first test must agree with it."""
     entry = start_edge(loop, cond_symbol)
     if entry is None:
         return False
@@ -96,8 +94,7 @@ def later_blocks(region: ControlFlowRegion, start: ControlFlowBlock) -> list[Con
 
 
 def bump(loop: LoopRegion, name: str, cond_symbol: str | None):
-    """``(edge, step)`` when the body adds a constant to ``name`` once, at the top level of its body, after which
-    only the condition symbol's assignment reads ``name``; else ``None``."""
+    """``(edge, step)`` when the body adds a constant to ``name`` once, at the top level of its body, after which only the condition symbol's assignment reads ``name``; else ``None``."""
     edges = body_edges(loop, name)
     if len(edges) != 1 or edges[0] not in loop.edges():
         return None
@@ -163,9 +160,7 @@ def convert(loop: LoopRegion) -> bool:
 
 
 def start_edge(loop: LoopRegion, name: str):
-    """The nearest edge before ``loop`` that assigns ``name``, up a chain of single unconditional edges through
-    blocks that assign nothing to it; ``None`` when the chain branches first, the value reads ``name``, or the chain
-    changes what the value reads (the loop header would evaluate it afresh)."""
+    """The nearest edge before ``loop`` that assigns ``name``, up a chain of single unconditional edges through blocks that assign nothing to it; ``None`` when the chain branches first, the value reads ``name``, or the chain changes what the value reads (the loop header would evaluate it afresh)."""
     region, block = loop.parent_graph, loop
     changed = {name}
     while True:
@@ -200,8 +195,7 @@ def exit_value(cond, name: str, start, step: int):
 
 
 def solved_for(cond, name: str):
-    """``cond`` as ``name <rel> bound`` when it is a comparison linear in ``name`` with coefficient 1 or -1, the
-    spelling the loop analyses read; else ``cond`` unchanged."""
+    """``cond`` as ``name <rel> bound`` when it is a comparison linear in ``name`` with coefficient 1 or -1, the spelling the loop analyses read; else ``cond`` unch."""
     if not isinstance(cond, sympy.core.relational.Relational) or isinstance(cond, (sympy.Eq, sympy.Ne)):
         return cond
     var = symbolic.pystr_to_symbolic(name)

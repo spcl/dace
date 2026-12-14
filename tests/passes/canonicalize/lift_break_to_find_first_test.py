@@ -1,5 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
-"""LiftBreakToFindFirst: an early-exit loop becomes FindFirst, a loop below the hit and the effect once."""
+"""The find-first row: an early-exit loop becomes FindFirst, a loop below the hit and the effect once."""
 
 import numpy as np
 import pytest
@@ -7,7 +7,7 @@ import pytest
 import dace
 from dace.libraries.standard.nodes.find_first import FindFirst
 from dace.sdfg.state import BreakBlock, LoopRegion
-from dace.transformation.passes.canonicalize.idiom_recognition.lift_break_to_find_first import LiftBreakToFindFirst
+from dace.transformation.passes.canonicalize.idiom_recognition.carried import LiftReductions, ReductionPhase
 
 N = dace.symbol("N", dace.int64)
 
@@ -64,7 +64,7 @@ def body_then_break(a: dace.float64[N], b: dace.float64[N], c: dace.float64[N]):
 
 
 @dace.program
-def test_reads_what_the_body_writes(a: dace.float64[N], b: dace.float64[N]):
+def reads_what_the_body_writes(a: dace.float64[N], b: dace.float64[N]):
     for i in range(N - 1):
         a[i + 1] = a[i] + b[i]
         if a[i] > 2.0:
@@ -83,7 +83,7 @@ def divides_by_data(a: dace.int64[N], out_index: dace.int64[1]):
 def lifted(program, name: str, chunk: int = 64) -> tuple[dace.SDFG, int | None]:
     sdfg = program.to_sdfg(simplify=True)
     sdfg.name = name
-    result = LiftBreakToFindFirst(chunk=chunk).apply_pass(sdfg, {})
+    result = LiftReductions(phase=ReductionPhase.FIND_FIRST, chunk=chunk).apply_pass(sdfg, {})
     sdfg.validate()
     return sdfg, result
 
@@ -136,7 +136,7 @@ def test_the_body_runs_exactly_below_the_hit(program, hit, chunk):
 
 
 def test_a_test_that_reads_what_the_body_writes_is_refused():
-    sdfg, result = lifted(test_reads_what_the_body_writes, "lift_ff_refused")
+    sdfg, result = lifted(reads_what_the_body_writes, "lift_ff_refused")
     assert result is None and has_break(sdfg) and not find_firsts(sdfg)
 
 
@@ -368,9 +368,10 @@ def test_predicate_builder_rejects_zero_divisors_and_unsafe_calls():
     import ast
     from types import SimpleNamespace
 
-    from dace.transformation.passes.canonicalize.idiom_recognition.lift_break_to_find_first import PredicateBuilder
+    from dace.transformation.passes.canonicalize.idiom_recognition.find_first import PredicateBuilder
 
     sdfg = dace.SDFG("pred_safety")
+    sdfg.add_symbol("N", dace.int64)
     sdfg.add_array("a", [N], dace.int64)
     sdfg.add_array("b", [N], dace.int64)
     for bad_expr in (
@@ -387,6 +388,65 @@ def test_predicate_builder_rejects_zero_divisors_and_unsafe_calls():
     ok_stub = SimpleNamespace(inputs={}, reads={}, symbols=set())
     ok_builder = PredicateBuilder(sdfg, "i", {}, ok_stub)
     ok_builder.visit(ast.parse("CMod(a[i], 4) == 0 and abs(a[i]) > 1", mode="eval").body)
+
+
+def pure_provenance_sdfg() -> tuple[dace.SDFG, dace.SDFGState, FindFirst]:
+    sdfg = dace.SDFG("ff_provenance_parent_first")
+    sdfg.add_symbol("N", dace.int64, predicates=frozenset({dace.symbolic.Predicate.POSITIVE}))
+    sdfg.add_array("a", ["N"], dace.float64)
+    sdfg.add_scalar("o", dace.int64)
+    state = sdfg.add_state("s", is_start_block=True)
+    node = FindFirst("ff", predicate="a[__i] > 0", begin=0, end="N")
+    node.add_in_connector("a")
+    state.add_node(node)
+    state.add_edge(state.add_read("a"), None, node, "a", dace.Memlet("a[0:N]"))
+    state.add_edge(node, "_out_idx", state.add_write("o"), None, dace.Memlet("o[0]"))
+    return sdfg, state, node
+
+
+def test_pure_expansion_takes_the_parent_dtype_not_the_descriptor_default():
+    """The nested symbol takes the parent repository dtype+predicates, not the descriptor default."""
+    from dace.libraries.standard.nodes.find_first import INDEX_NAME, ExpandFindFirstPure
+
+    sdfg, state, node = pure_provenance_sdfg()
+    (instance,) = sdfg.arrays["a"].free_symbols
+    assert instance.declaration.dtype != sdfg.symbols["N"]
+    nsdfg = ExpandFindFirstPure.expansion(node, state, sdfg)
+    assert nsdfg.symbols["N"] == dace.int64
+    assert dace.symbolic.Predicate.POSITIVE in nsdfg.symbol_repo.params.predicates.get("N", frozenset())
+    assert INDEX_NAME not in nsdfg.symbols
+    nsdfg.validate()
+    a = np.zeros(3)
+    a[1] = 0.95
+    out = np.zeros(1, np.int64)
+    nsdfg(a=a, _out_idx=out, N=3)
+    assert out[0] == 1
+
+
+def test_pure_expansion_still_declares_a_symbol_only_the_descriptor_names():
+    """A symbol the repository lacks (interstate-defined) still reaches the nest via the descriptor."""
+    from dace.libraries.standard.nodes.find_first import ExpandFindFirstPure
+
+    sdfg = dace.SDFG("ff_provenance_descriptor_fallback")
+    sdfg.add_symbol("N", dace.int64)
+    sdfg.add_array("a", ["N"], dace.float64)
+    sdfg.add_scalar("o", dace.int64)
+    head = sdfg.add_state("head", is_start_block=True)
+    state = sdfg.add_state("search")
+    sdfg.add_edge(head, state, dace.InterstateEdge(assignments={"K": "N"}))
+    sdfg.add_array("b", ["K"], dace.float64)
+    node = FindFirst("ff", predicate="a[__i] + b[__i] > 0", begin=0, end="K")
+    node.add_in_connector("a")
+    node.add_in_connector("b")
+    state.add_node(node)
+    state.add_edge(state.add_read("a"), None, node, "a", dace.Memlet("a[0:N]"))
+    state.add_edge(state.add_read("b"), None, node, "b", dace.Memlet("b[0:K]"))
+    state.add_edge(node, "_out_idx", state.add_write("o"), None, dace.Memlet("o[0]"))
+    sdfg.validate()
+    assert "K" not in sdfg.symbols
+    nsdfg = ExpandFindFirstPure.expansion(node, state, sdfg)
+    assert "K" in nsdfg.symbols
+    nsdfg.validate()
 
 
 if __name__ == "__main__":
@@ -418,3 +478,6 @@ if __name__ == "__main__":
             test_a_first_match_without_break_is_a_find_first_guarded_by_its_sentinel(program, positions)
     for program in (counts_matches, marks_every_match, sentinel_reopens, record_feeds_the_test):
         test_a_record_that_is_not_last_wins_is_refused(program)
+    test_predicate_builder_rejects_zero_divisors_and_unsafe_calls()
+    test_pure_expansion_takes_the_parent_dtype_not_the_descriptor_default()
+    test_pure_expansion_still_declares_a_symbol_only_the_descriptor_names()

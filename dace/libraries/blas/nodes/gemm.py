@@ -9,7 +9,7 @@ import numpy as np
 
 import dace.library
 import dace.sdfg.nodes
-from dace import SDFG, SDFGState, cpf_lowering, dtypes, properties
+from dace import SDFG, SDFGState, cpf_lowering, dtypes, properties, symbolic
 from dace import data as dt
 from dace import memlet as mm
 from dace.codegen.common import global_code_id
@@ -212,6 +212,39 @@ def _operand_window(edge, desc, shape, strides):
     return window, stepped_strides(desc, edge.data.subset), index
 
 
+def _declare_parent_symbols(nested: SDFG, parent_sdfg: SDFG, exprs) -> None:
+    # Only names actually free in the nested shapes/strides/coefficients, typed as the parent types them.
+    free: dict[str, None] = {}
+    for expr in exprs:
+        if expr is None:
+            continue
+        if isinstance(expr, str):
+            if dtypes.validate_name(expr):
+                free.setdefault(expr, None)
+                continue
+            try:
+                expr = pystr_to_symbolic(expr)
+            except Exception:
+                continue
+        try:
+            symbolic.free_symbol_names(expr, free)
+        except Exception:
+            continue
+    for name in sorted(free):
+        if name in nested.symbols or name in nested.arrays:
+            continue
+        if name in parent_sdfg.symbols:
+            try:
+                predicates = parent_sdfg.symbol_repo.params.predicates.get(name, frozenset())
+            except Exception:
+                predicates = frozenset()
+            try:
+                scale = symbolic.Scale.SMALL if name in parent_sdfg.symbol_repo.small else symbolic.Scale.DEFAULT
+            except Exception:
+                scale = symbolic.Scale.DEFAULT
+            nested.add_symbol(name, parent_sdfg.symbols[name], predicates=predicates, scale=scale)
+
+
 @dace.library.expansion
 class ExpandGemmPure(ExpandTransformation):
     environments = []
@@ -259,6 +292,27 @@ class ExpandGemmPure(ExpandTransformation):
         window_a, strides_a, index_a = _operand_window(edge_a, outer_array_a, shape_a, strides_a)
         window_b, strides_b, index_b = _operand_window(edge_b, outer_array_b, shape_b, strides_b)
         window_c, strides_c, index_c = _operand_window(edge_c, outer_array_c, shape_c, strides_c)
+        _declare_parent_symbols(
+            sdfg,
+            parent_sdfg,
+            [
+                window_a,
+                window_b,
+                window_c,
+                strides_a,
+                strides_b,
+                strides_c,
+                outer_array_a.shape,
+                outer_array_b.shape,
+                outer_array_c.shape,
+                M,
+                K,
+                N,
+                node.alpha,
+                node.beta,
+            ]
+            + sorted(node.free_symbols),
+        )
         # The operands' own typeclasses: ``add_array`` maps only numpy's scalar types, not ``ml_dtypes``' bfloat16.
         _, array_a = sdfg.add_array(
             "_a", window_a, outer_array_a.dtype, strides=strides_a, storage=outer_array_a.storage
@@ -636,6 +690,27 @@ class ExpandGemmCUDABlock(ExpandTransformation):
             )
 
         sdfg = dace.SDFG(node.label + "_block")
+        _declare_parent_symbols(
+            sdfg,
+            parent_sdfg,
+            [
+                shape_a,
+                shape_b,
+                shape_c,
+                strides_a,
+                strides_b,
+                strides_c,
+                desc_a.shape,
+                desc_b.shape,
+                desc_c.shape,
+                M,
+                K,
+                N,
+                node.alpha,
+                node.beta,
+            ]
+            + sorted(node.free_symbols),
+        )
         sdfg.add_array("_a", shape_a, desc_a.dtype, strides=strides_a, storage=desc_a.storage)
         sdfg.add_array("_b", shape_b, desc_b.dtype, strides=strides_b, storage=desc_b.storage)
         sdfg.add_array("_c", shape_c, desc_c.dtype, strides=strides_c, storage=desc_c.storage)
@@ -1195,6 +1270,24 @@ class ExpandGemmGPUBLAS(ExpandTransformation):
         boxes = {e.dst_conn: e.data for e in state.in_edges(node) if e.dst_conn in ("_a", "_b")}
         boxes["_c"] = next(e for e in state.out_edges(node) if e.src_conn == "_c").data
         nsdfg = dace.SDFG("nested_gemm")
+        _declare_parent_symbols(
+            nsdfg,
+            sdfg,
+            [
+                boxes["_a"].subset.size(),
+                boxes["_b"].subset.size(),
+                boxes["_c"].subset.size(),
+                adesc.strides,
+                bdesc.strides,
+                cdesc.strides,
+                adesc.shape,
+                bdesc.shape,
+                cdesc.shape,
+                node.alpha,
+                node.beta,
+            ]
+            + sorted(node.free_symbols),
+        )
         for name in ("_a", "_b", "_c"):
             desc = sdfg.arrays[boxes[name].data]
             if isinstance(desc, dt.View):

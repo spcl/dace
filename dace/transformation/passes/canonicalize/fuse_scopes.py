@@ -1,11 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
-"""Fuse adjacent scopes: sequential loops, same-space maps, and maps over shared axes.
-
-Same-space map fusion stays in ``FuseMaps``, which owns its enumeration and legality gates;
-this pass owns the loop and shared-axes rows and runs each row to its own fixpoint. The surgeries
-stay in ``LoopFusion`` and ``MapFusionVertical``/``MapFusionHorizontal``, whose legality checks
-decide every pair as the retired ``FuseLoops``/``FuseMapsAtSharedAxes`` did.
-"""
+"""Fuse adjacent scopes: sequential loops, same-space maps, and maps over shared axes."""
 
 from typing import Any
 

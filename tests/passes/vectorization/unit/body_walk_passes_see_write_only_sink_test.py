@@ -29,13 +29,11 @@ from dace.transformation.passes.vectorization.lift_map_reduction import LiftMapR
 from dace.transformation.passes.vectorization.nest_innermost_map_body import NestInnermostMapBodyIntoNSDFG
 from dace.transformation.passes.vectorization.reduction_scalar_local_prep import PrepareReductionForWidening
 from dace.transformation.passes.vectorization.stage_global_array_through_scalars import StageGlobalArrayThroughScalars
-from dace.transformation.passes.vectorization.utils.map_predicates import (
-    get_single_nsdfg_inside_map,
-    map_consists_of_single_nsdfg_or_no_nsdfg,
-)
-from dace.transformation.passes.vectorization.utils.pass_invariants import assert_invariant, no_wcr_in_map_body
+from dace.transformation.passes.vectorization.utils.map_predicates import get_single_nsdfg_inside_map
+from dace.transformation.passes.vectorization.utils.pass_invariants import assert_invariant
 from dace.transformation.passes.vectorization.utils.reductions import recognize_map_reduction
 from dace.transformation.passes.vectorization.vectorize_multi_dim import VectorizeCPUMultiDim
+from tests.passes.vectorization.helpers.pass_invariants import no_wcr_in_map_body
 
 N = 16
 SINK = "zanew_0"
@@ -136,6 +134,7 @@ def elementwise_scaled_sdfg_with_surviving_sink() -> dace.SDFG:
     """``B[i] = A[i] * 2 + 1`` plus a scratch scalar a later state reads, so no DCE removes it."""
     sym_n = dace.symbol("N", dtype=dace.int64)
     sdfg = dace.SDFG("surviving_sink")
+    sdfg.add_symbol("N", dace.int64)
     sdfg.add_array("A", [sym_n], dace.float64)
     sdfg.add_array("B", [sym_n], dace.float64)
     sdfg.add_array("last", [1], dace.float64)
@@ -240,7 +239,6 @@ def test_a_body_nest_beside_a_scratch_scalar_is_not_a_single_nsdfg_body() -> Non
     _, state, map_entry = nested_body_map(with_sink=True)
 
     assert walk_is_degenerate(state, map_entry)
-    assert map_consists_of_single_nsdfg_or_no_nsdfg(state, map_entry) is False
     assert get_single_nsdfg_inside_map(state, map_entry) is None
     assert sum(isinstance(n, nodes.NestedSDFG) for n in map_body_nodes(state, map_entry)) == 1
 
@@ -249,7 +247,6 @@ def test_a_body_that_is_only_a_nest_is_recognized_as_a_single_nsdfg_body() -> No
     _, state, map_entry = nested_body_map(with_sink=False)
     nest = next(n for n in map_body_nodes(state, map_entry) if isinstance(n, nodes.NestedSDFG))
 
-    assert map_consists_of_single_nsdfg_or_no_nsdfg(state, map_entry) is True
     assert get_single_nsdfg_inside_map(state, map_entry) is nest
 
 
@@ -257,7 +254,6 @@ def test_a_bare_tasklet_body_ending_in_a_scratch_scalar_holds_no_nest() -> None:
     _, state, map_entry = elementwise_map(with_sink=True)
 
     assert walk_is_degenerate(state, map_entry)
-    assert map_consists_of_single_nsdfg_or_no_nsdfg(state, map_entry) is True
     assert get_single_nsdfg_inside_map(state, map_entry) is None
 
 
@@ -473,3 +469,27 @@ def test_an_opaque_body_nest_carrying_a_scalar_accumulator_is_recognized_as_a_re
 
     assert info is not None
     assert info.op == "+"
+
+
+if __name__ == "__main__":
+    test_scatter_reduction_is_reported_although_the_body_ends_in_a_scratch_scalar()
+    test_the_wcr_free_precondition_raises_on_a_scatter_body_ending_in_a_scratch_scalar()
+    test_elementwise_body_ending_in_a_scratch_scalar_carries_no_write_conflict()
+    test_a_body_nest_beside_a_scratch_scalar_is_not_a_single_nsdfg_body()
+    test_a_body_that_is_only_a_nest_is_recognized_as_a_single_nsdfg_body()
+    test_a_bare_tasklet_body_ending_in_a_scratch_scalar_holds_no_nest()
+    test_a_body_ending_in_a_scratch_scalar_is_left_unnested_so_the_emitters_stay_away()
+    test_a_map_body_ending_in_a_scratch_scalar_computes_every_element()
+    test_a_map_with_nothing_in_its_scope_is_left_unnested()
+    test_a_body_already_nested_beside_its_reduction_partial_is_not_renested()
+    test_a_body_writing_only_the_addend_of_its_reduction_partial_is_not_nested_yet()
+    test_a_bare_tasklet_body_beside_a_scratch_scalar_is_not_an_already_nested_reduction()
+    test_a_map_nesting_another_map_is_no_pure_wcr_candidate_although_it_ends_in_a_scratch_scalar()
+    test_an_innermost_map_ending_in_a_scratch_scalar_still_passes_the_pure_wcr_map_guards()
+    test_the_dynamic_range_wrap_keeps_the_fill_body_inside_its_own_map()
+    test_a_map_holding_a_body_nest_is_ineligible_for_staging_although_it_ends_in_a_scratch_scalar()
+    test_a_flat_map_body_ending_in_a_scratch_scalar_stays_eligible_and_is_enumerated()
+    test_a_map_nesting_another_map_is_no_widening_candidate_although_it_ends_in_a_scratch_scalar()
+    test_an_innermost_map_ending_in_a_scratch_scalar_stays_a_widening_candidate()
+    test_a_map_nesting_another_map_is_not_recognized_as_a_carried_reduction()
+    test_an_opaque_body_nest_carrying_a_scalar_accumulator_is_recognized_as_a_reduction()

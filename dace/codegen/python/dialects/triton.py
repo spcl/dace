@@ -157,7 +157,7 @@ class Triton(Dialect):
         return f"tl.cast({value} + tl.zeros({list(widths)}, {self.cast_type(dtype)}), {self.cast_type(dtype)})"
 
     def dot(self, a: str, b: str) -> str:
-        return f"tl.dot({a}, {b})"
+        return f'tl.dot({a}, {b}, input_precision="ieee")'
 
     def reduce(self, op: str, value: str, axis: int | None, rank: int) -> str:
         if op == "*":

@@ -13,7 +13,7 @@ and one small subclass per target. No printed text is parsed again to repair it.
 |---|---|---|
 | `DaceSympyPrinter` behind `symstr` / `sym2cpp` | `dace/symbolic.py:4475` (~570 lines), `dace/codegen/common.py:69` | one class prints C++ AND Python: 41 `if self.cpp_mode` branches; C++ dialects (`cpf_lowering.Dialect`: RUNTIME, standalone C) are a second axis |
 | `SDFGPythonPrinter` | `dace/frontend/python/astutils.py:252` | a second Python printer (SymPy `PythonCodePrinter`, `Mod` as `PyMod`) used by `astutils.unparse` |
-| bare `sympy.pycode` | `transformation/interstate/branch_elimination.py:1121`, `sdfg/tasklet_utils.py:416,422`, `sdfg/type_inference.py:142,150`, `canonicalize/idiom_recognition/mask_guarded_accumulation.py:313,323` | SymPy's own spelling: `Mod` is floored, no DaCe functions (`int_floor`), so the result depends on the call site |
+| bare `sympy.pycode` | `transformation/interstate/branch_elimination.py:1121`, `sdfg/tasklet_utils.py:416,422`, `sdfg/type_inference.py:142,150`, `canonicalize/idiom_recognition/masked.py:313,323` | SymPy's own spelling: `Mod` is floored, no DaCe functions (`int_floor`), so the result depends on the call site |
 | Python backend repairs | `codegen/python/emit.py` `expr()`: `symstr(cpp_mode=False)` then `reciprocals`, `binary_extrema`, `c_modulo`, and `integer_code` for bounds | prints, parses, rewrites, unparses up to four times per expression |
 | CUDA Tile C++ | `codegen/python/dialects/cuda_tile_cpp.py` `cpp()`, `CppKernelEmitter.expression` | Python text, then `cppunparse.pyexpr2cpp`, then regexes for templates and namespaces |
 

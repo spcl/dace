@@ -118,6 +118,7 @@ from typing import Any
 import sympy
 
 from dace import SDFG, Memlet, data, dtypes, properties, subsets, symbolic
+from dace.config import Config
 from dace.libraries.standard.nodes import FillLibraryNode, MergeLibraryNode, Reduce
 from dace.ordered import OrderedSet
 from dace.sdfg import memlet_utils, nodes
@@ -1009,7 +1010,11 @@ def outline(loop: LoopRegion, sdfg: SDFG, keep_outside: set[str]) -> None:
                     xfh.wrap_code_node_in_unit_map(block, node, WORKSHARED, "_single")
     team, _ = xfh.wrap_code_node_in_unit_map(state, nsdfg, dtypes.ScheduleType.CPU_Persistent, "_team")
     if work is not None:
-        team.map.omp_team_work = work
+        share = int(Config.get("compiler", "cpu", "parallel_min_work_per_thread"))
+        if share > 0:
+            team.map.omp_team_work = work / sympy.Integer(share)
+        else:
+            team.map.omp_team_work = 0
 
 
 def distribute_over_components(loop: LoopRegion) -> list[LoopRegion] | None:

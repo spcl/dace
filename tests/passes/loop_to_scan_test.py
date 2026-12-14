@@ -1,5 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
-"""Tests for :class:`~dace.transformation.passes.canonicalize.idiom_recognition.loop_to_scan.LoopToScan`."""
+"""Tests for :class:`~dace.transformation.passes.canonicalize.idiom_recognition.lift_scans.LiftScans`."""
 
 import copy
 import re
@@ -12,7 +12,6 @@ from dace.libraries.standard.nodes.scan import Scan, ScanOp, in_connector, init_
 from dace.sdfg.state import ConditionalBlock, LoopRegion
 from dace.transformation.passes.canonicalize.idiom_recognition.lift_preprocess import LiftPreprocess
 from dace.transformation.passes.canonicalize.idiom_recognition.lift_scans import LiftScans
-from dace.transformation.passes.canonicalize.idiom_recognition.loop_to_scan import LoopToScan
 from dace.transformation.passes.canonicalize.pipeline import canonicalize
 from tests.sdfg.cfg_list_in_place_test import assert_tree_consistent
 
@@ -131,7 +130,12 @@ def test_exclusive_running_sum_with_its_total_lifts():
     """``b[i] = s; s = s + a[i]`` stores the sum BEFORE the update: an exclusive scan seeded with ``s``. The total
     read after the loop (``b[N] = s``, the CSR row-pointer tail) is the last exclusive value plus the last delta."""
     sdfg = exclusive_running_sum_sdfg()
-    assert LoopToScan().apply_pass(sdfg, {}) == 1
+    assert (
+        LiftScans(
+            lift_counter=False, lift_compaction=False, lift_finite=False, lift_scan=False, lift_residual=True
+        ).apply_pass(sdfg, {})
+        == 1
+    )
     sdfg.validate()
     scans = [n for n, _ in sdfg.all_nodes_recursive() if isinstance(n, Scan)]
     assert len(scans) == 1 and scans[0].exclusive and scans[0].op is ScanOp.SUM
@@ -926,7 +930,9 @@ def test_a_scalar_carry_under_a_branch_is_no_scan():
 
     sdfg = masked_carry.to_sdfg(simplify=True)
     LiftPreprocess().apply_pass(sdfg, {})
-    assert not LoopToScan().apply_pass(sdfg, {})
+    assert not LiftScans(
+        lift_counter=False, lift_compaction=False, lift_finite=False, lift_scan=False, lift_residual=True
+    ).apply_pass(sdfg, {})
 
 
 def test_v6_negative_write_offset_scan_with_outer_axis():
@@ -1035,7 +1041,14 @@ def test_cloudsc_for_1133_detection_off_keeps_post_l2m_shape():
 
     sdfg = _build_for_1133_post_l2m_sdfg()
     LiftPreprocess().apply_pass(sdfg, {})
-    LoopToScan(interchange_carry_with_map=False).apply_pass(sdfg, {})
+    LiftScans(
+        lift_counter=False,
+        lift_compaction=False,
+        lift_finite=False,
+        lift_scan=False,
+        lift_residual=True,
+        interchange_carry_with_map=False,
+    ).apply_pass(sdfg, {})
     sdfg.validate()
     n_loops = sum(1 for r in sdfg.all_control_flow_regions() if isinstance(r, LoopRegion))
     n_maps = sum(1 for n, _ in sdfg.all_nodes_recursive() if isinstance(n, dace.sdfg.nodes.MapEntry))
@@ -1074,7 +1087,14 @@ def test_cloudsc_for_1133_detection_on_interchanges_to_map_over_scan():
 
     sdfg = _build_for_1133_post_l2m_sdfg()
     LiftPreprocess().apply_pass(sdfg, {})
-    LoopToScan(interchange_carry_with_map=True).apply_pass(sdfg, {})
+    LiftScans(
+        lift_counter=False,
+        lift_compaction=False,
+        lift_finite=False,
+        lift_scan=False,
+        lift_residual=True,
+        interchange_carry_with_map=True,
+    ).apply_pass(sdfg, {})
     sdfg.validate()
     n_loops_top = sum(1 for r in sdfg.all_control_flow_regions() if isinstance(r, LoopRegion))
     n_maps = sum(1 for n, _ in sdfg.all_nodes_recursive() if isinstance(n, dace.sdfg.nodes.MapEntry))
@@ -1112,6 +1132,31 @@ def test_cloudsc_for_1133_detection_on_interchanges_to_map_over_scan():
     )
 
 
+def test_for_1133_interchange_exposes_a_scan_in_the_same_family_call():
+    """The residual interchange hands its relocated carry to the following general round."""
+    sdfg = _build_for_1133_post_l2m_sdfg()
+    LiftPreprocess().apply_pass(sdfg, {})
+    result = LiftScans(
+        lift_counter=False,
+        lift_compaction=False,
+        lift_finite=False,
+        lift_residual=True,
+        interchange_carry_with_map=True,
+    ).apply_pass(sdfg, {})
+    sdfg.validate()
+
+    assert result == 2
+    assert _num_scan_nodes(sdfg) == 1
+
+    rng = np.random.default_rng(1133)
+    initial = rng.standard_normal((6, 4))
+    delta = rng.standard_normal((6, 4))
+    expected = _for_1133_oracle(6, 4, initial, delta)
+    actual = initial.copy()
+    sdfg(pfsqrf=actual, delta=delta.copy(), KLEV=6, KLON=4)
+    np.testing.assert_allclose(actual, expected)
+
+
 def test_cloudsc_for_1133_shape_after_inner_l2m():
     """Original blocker test, historical name. Calls ``LoopToScan()`` with the knob
     opted in -- previously the default refused this (xfail-strict); the interchange path
@@ -1119,7 +1164,14 @@ def test_cloudsc_for_1133_shape_after_inner_l2m():
     """
     sdfg = _build_for_1133_post_l2m_sdfg()
     LiftPreprocess().apply_pass(sdfg, {})
-    res = LoopToScan(interchange_carry_with_map=True).apply_pass(sdfg, {})
+    res = LiftScans(
+        lift_counter=False,
+        lift_compaction=False,
+        lift_finite=False,
+        lift_scan=False,
+        lift_residual=True,
+        interchange_carry_with_map=True,
+    ).apply_pass(sdfg, {})
     sdfg.validate()
     assert res is not None and res >= 1, (
         f"LoopToScan should lift the for_1133 prefix-sum shape once the inner column loop is a Map; got res={res}."
@@ -1145,7 +1197,14 @@ def test_cloudsc_for_1133_interchange_survives_symbol_mapping_alias():
     nsdfg_node.symbol_mapping["jk_alias"] = nsdfg_node.symbol_mapping.pop("jk")
     nsdfg_node.sdfg.replace("jk", "jk_alias")
 
-    res = LoopToScan(interchange_carry_with_map=True).apply_pass(sdfg, {})
+    res = LiftScans(
+        lift_counter=False,
+        lift_compaction=False,
+        lift_finite=False,
+        lift_scan=False,
+        lift_residual=True,
+        interchange_carry_with_map=True,
+    ).apply_pass(sdfg, {})
     sdfg.validate()
     assert res is not None and res >= 1
 
@@ -1208,7 +1267,7 @@ def test_outer_body_with_extra_content_state_alongside_inner_loop():
 
 def test_inner_loop_with_multi_state_body():
     """Inner column loop body has multiple content statements at the Python
-    level (split into separate frontend states pre-simplify). ``_fuse_body_states``
+    level (split into separate frontend states pre-simplify). ``fuse_body_states``
     + the existing transient-chain walk together handle the post-simplify shape.
     Positive lockdown: confirms the matcher accepts the multi-statement inner."""
     KLEV, KLON = (dace.symbol(s) for s in ["KLEV", "KLON"])
@@ -1326,7 +1385,9 @@ def test_cloudsc_for_1133_shape_reverse_engineered_from_fortran():
 
     sdfg = cloudsc_like.to_sdfg(simplify=True)
     LiftPreprocess().apply_pass(sdfg, {})
-    res = LoopToScan().apply_pass(sdfg, {})
+    res = LiftScans(
+        lift_counter=False, lift_compaction=False, lift_finite=False, lift_scan=False, lift_residual=True
+    ).apply_pass(sdfg, {})
     sdfg.validate()
     assert res is not None and res >= 1, (
         f"LoopToScan should lift the cloudsc-like for_1133 body shape; got "
@@ -1492,7 +1553,9 @@ def test_scalar_carry_inclusive_sum_s3112():
     sdfg = s3112.to_sdfg(simplify=True)
     assert _num_loops(sdfg) == 1
     LiftPreprocess().apply_pass(sdfg, {})
-    res = LoopToScan().apply_pass(sdfg, {})
+    res = LiftScans(
+        lift_counter=False, lift_compaction=False, lift_finite=False, lift_scan=False, lift_residual=True
+    ).apply_pass(sdfg, {})
     sdfg.validate()
     assert res == 1
     assert _num_scan_nodes(sdfg) == 1
@@ -1518,7 +1581,9 @@ def test_scalar_carry_inclusive_product():
 
     sdfg = kernel.to_sdfg(simplify=True)
     LiftPreprocess().apply_pass(sdfg, {})
-    res = LoopToScan().apply_pass(sdfg, {})
+    res = LiftScans(
+        lift_counter=False, lift_compaction=False, lift_finite=False, lift_scan=False, lift_residual=True
+    ).apply_pass(sdfg, {})
     sdfg.validate()
     assert res == 1
     assert _num_scan_nodes(sdfg) == 1
@@ -1544,7 +1609,9 @@ def test_scalar_carry_inclusive_max():
 
     sdfg = kernel.to_sdfg(simplify=True)
     LiftPreprocess().apply_pass(sdfg, {})
-    res = LoopToScan().apply_pass(sdfg, {})
+    res = LiftScans(
+        lift_counter=False, lift_compaction=False, lift_finite=False, lift_scan=False, lift_residual=True
+    ).apply_pass(sdfg, {})
     sdfg.validate()
     assert res == 1
     assert _num_scan_nodes(sdfg) == 1
@@ -1569,7 +1636,9 @@ def test_scalar_carry_inclusive_min():
 
     sdfg = kernel.to_sdfg(simplify=True)
     LiftPreprocess().apply_pass(sdfg, {})
-    res = LoopToScan().apply_pass(sdfg, {})
+    res = LiftScans(
+        lift_counter=False, lift_compaction=False, lift_finite=False, lift_scan=False, lift_residual=True
+    ).apply_pass(sdfg, {})
     sdfg.validate()
     assert res == 1
     assert _num_scan_nodes(sdfg) == 1
@@ -1597,7 +1666,9 @@ def test_scalar_carry_refuses_extra_non_prefix_use():
 
     sdfg = kernel.to_sdfg(simplify=True)
     LiftPreprocess().apply_pass(sdfg, {})
-    res = LoopToScan().apply_pass(sdfg, {})
+    res = LiftScans(
+        lift_counter=False, lift_compaction=False, lift_finite=False, lift_scan=False, lift_residual=True
+    ).apply_pass(sdfg, {})
     # Refused -- the original loop survives, no Scan emitted.
     assert res is None or res == 0
     assert _num_scan_nodes(sdfg) == 0
@@ -1617,7 +1688,9 @@ def test_scalar_carry_refuses_overwrite_not_rmw():
 
     sdfg = kernel.to_sdfg(simplify=True)
     LiftPreprocess().apply_pass(sdfg, {})
-    res = LoopToScan().apply_pass(sdfg, {})
+    res = LiftScans(
+        lift_counter=False, lift_compaction=False, lift_finite=False, lift_scan=False, lift_residual=True
+    ).apply_pass(sdfg, {})
     assert res is None or res == 0
     assert _num_scan_nodes(sdfg) == 0
 
@@ -1638,7 +1711,9 @@ def test_scalar_carry_acc_used_post_loop_emits_writeback():
 
     sdfg = kernel.to_sdfg(simplify=True)
     LiftPreprocess().apply_pass(sdfg, {})
-    res = LoopToScan().apply_pass(sdfg, {})
+    res = LiftScans(
+        lift_counter=False, lift_compaction=False, lift_finite=False, lift_scan=False, lift_residual=True
+    ).apply_pass(sdfg, {})
     sdfg.validate()
     assert res == 1
     assert _num_scan_nodes(sdfg) == 1
@@ -1666,7 +1741,9 @@ def test_scalar_carry_acc_not_used_post_loop_no_writeback():
 
     sdfg = kernel.to_sdfg(simplify=True)
     LiftPreprocess().apply_pass(sdfg, {})
-    res = LoopToScan().apply_pass(sdfg, {})
+    res = LiftScans(
+        lift_counter=False, lift_compaction=False, lift_finite=False, lift_scan=False, lift_residual=True
+    ).apply_pass(sdfg, {})
     sdfg.validate()
     assert res == 1
     # Inspect: the rewrite added the scan state, plus whichever staging states its buffers
@@ -1702,7 +1779,9 @@ def test_scalar_carry_preserves_iedge_assignments_on_loop_boundary():
     loop_label = loop.label
 
     LiftPreprocess().apply_pass(sdfg, {})
-    LoopToScan().apply_pass(sdfg, {})
+    LiftScans(
+        lift_counter=False, lift_compaction=False, lift_finite=False, lift_scan=False, lift_residual=True
+    ).apply_pass(sdfg, {})
 
     # After the rewrite, the marker must still be on an iedge feeding the new head state.
     # The head is found STRUCTURALLY -- the one state of the rewritten chain that is entered
@@ -1763,7 +1842,6 @@ def test_refuses_when_carrier_has_sibling_seed_write_forward():
     codegen built a carry buffer whose seed slot wasn't populated from the sibling write,
     so output diverged from the oracle. Asserts (a) no ``Scan`` libnode, (b) end-to-end
     match vs the sequential oracle."""
-    from dace.transformation.passes.canonicalize.idiom_recognition.lift_scans import LiftScans
 
     n, k = 7, 8
     sdfg = _prefix_scan_with_outside_seed.to_sdfg(simplify=True)
@@ -1794,7 +1872,6 @@ def test_refuses_when_carrier_has_sibling_seed_write_backward():
     ``NormalizeNegativeStride`` rewrites to forward iteration; the matcher sees a coef=-1
     carry-read; the sibling-seed-write check on the original ``x[K-1] = ...`` initialiser
     also covers this."""
-    from dace.transformation.passes.canonicalize.idiom_recognition.lift_scans import LiftScans
 
     n, k = 4, 6
     sdfg = _backward_recurrence_with_outside_seed.to_sdfg(simplify=True)
@@ -1851,7 +1928,6 @@ def test_lifts_forward_flat_1d_scan_with_in_kernel_seed(prog, seed_len):
     untouched seed slot from the live array. Asserts a single Scan libnode (the
     stride-``seed_len`` residue classes are encoded in one Scan's ``stride``) and
     end-to-end numeric match vs the sequential oracle."""
-    from dace.transformation.passes.canonicalize.idiom_recognition.lift_scans import LiftScans
 
     sdfg = prog.to_sdfg(simplify=True)
     LiftPreprocess().apply_pass(sdfg, {})
@@ -1890,7 +1966,6 @@ def test_refuses_multi_step_recurrence_with_multiple_carrier_reads():
     single 1-step carry buffer; a second read of the carrier at a different
     subset stays as a direct array load and sees the wrong value once the
     scan reorders iterations."""
-    from dace.transformation.passes.canonicalize.idiom_recognition.lift_scans import LiftScans
 
     n = 21
     sdfg = _two_step_descending_recurrence.to_sdfg(simplify=True)
@@ -1917,7 +1992,7 @@ def test_refuses_multi_step_recurrence_with_multiple_carrier_reads():
 
 # Reproducer: fix(canonicalize): slices 2.4b-B + 2.4b-C for s252/s254/s255/s1251.b (80dcd5d093)
 def test_fuse_body_states_refuses_carry_through_state_boundary():
-    """``_fuse_body_states`` must NOT merge two adjacent body states when the first reads
+    """``fuse_body_states`` must NOT merge two adjacent body states when the first reads
     a scalar the second writes (TSVC s252: ``a[i] = s + t`` in state 1 then ``t = s`` in
     state 2). The iedge orders the carry read before its write; collapsing removes that
     ordering, so codegen schedules ``t = s`` before ``s + t`` and the add sees the NEW
@@ -2568,7 +2643,9 @@ def carry_repeated_by_a_loop(a: dace.float64[N], out: dace.float64[N]):
 def test_an_accumulator_survives_the_next_run_of_its_loop():
     sdfg = carry_repeated_by_a_loop.to_sdfg(simplify=True)
     LiftPreprocess().apply_pass(sdfg, {})
-    LoopToScan().apply_pass(sdfg, {})
+    LiftScans(
+        lift_counter=False, lift_compaction=False, lift_finite=False, lift_scan=False, lift_residual=True
+    ).apply_pass(sdfg, {})
     a, out = np.arange(1.0, 9.0), np.zeros(8)
     sdfg(a=a, out=out, N=8)
     assert np.allclose(out, 2 * a.sum() + np.cumsum(a))
@@ -3036,10 +3113,20 @@ def test_an_in_place_running_sum_reads_only_what_it_has_not_stored():
 
     sdfg = same_slot.to_sdfg(simplify=True)
     LiftPreprocess().apply_pass(sdfg, {})
-    assert LoopToScan().apply_pass(sdfg, {}) == 1
+    assert (
+        LiftScans(
+            lift_counter=False, lift_compaction=False, lift_finite=False, lift_scan=False, lift_residual=True
+        ).apply_pass(sdfg, {})
+        == 1
+    )
     sdfg = earlier_slot.to_sdfg(simplify=True)
     LiftPreprocess().apply_pass(sdfg, {})
-    assert LoopToScan().apply_pass(sdfg, {}) is None
+    assert (
+        LiftScans(
+            lift_counter=False, lift_compaction=False, lift_finite=False, lift_scan=False, lift_residual=True
+        ).apply_pass(sdfg, {})
+        is None
+    )
 
 
 def test_a_scalar_scan_keeps_a_transient_its_loop_also_fills():
@@ -3057,4 +3144,9 @@ def test_a_scalar_scan_keeps_a_transient_its_loop_also_fills():
 
     sdfg = side_store.to_sdfg(simplify=True)
     LiftPreprocess().apply_pass(sdfg, {})
-    assert LoopToScan().apply_pass(sdfg, {}) is None
+    assert (
+        LiftScans(
+            lift_counter=False, lift_compaction=False, lift_finite=False, lift_scan=False, lift_residual=True
+        ).apply_pass(sdfg, {})
+        is None
+    )

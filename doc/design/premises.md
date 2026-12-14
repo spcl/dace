@@ -21,16 +21,16 @@ answer only inside its arm.
 There are two families.
 
 * Symbol premises. A sign predicate, a scale, or a relation between symbols. Kinds: `Predicate` (5), `Scale` (2), `RelationKind` (6) in `dace/symbolic_facts.py:17-57`.
-* Data premises. A property of the contents of one container. Kinds: `PremiseKind` (16 members) in `dace/symbolic_facts.py:60-112`. A data premise is stored as a `Premise` tuple (`dace/symbolic_facts.py:115-126`) with fields `kind`, `lo`, `hi`, `sentinel`, `segments`, `width`, `partners`, `grid`.
+* Data premises. A property of the contents of one container. Kinds: `PremiseKind` (16 members) in `dace/symbolic_facts.py`. A data premise is a `Premise` dataclass with fields `kind`, `lo`, `hi`, `sentinel`, `segments`, `width`, `partners`, `grid`, plus `source` (a `PremiseSource`: `DECLARED`, `INFERRED`, or `CHECKED`) and `origin` (the blocks or reason establishing an inferred premise). `source` and `origin` do not take part in equality.
 
-In this ticket code identifiers stay as they are (`Premise`, `PremiseKind`, `ArrayFact`, `facts=`, `data_facts_at`); only the prose name for the concept is "premise".
+The code identifiers are `Premise`, `PremiseKind`, `PremiseSource`, `facts=`, `data_facts_at`; `array_facts.Fact` is a `(container, Premise)` pair alias. The prose name for the concept is "premise".
 
 Where premises are stored:
 
 * Symbol premises live in the `SymbolRepo` of the SDFG: `params.predicates`, `params.relations`, `small`, `runtime_assumptions` (`dace/sdfg/symbol_repo.py:255-272`).
 * DECLARED data premises live in `SymbolRepo.data`, a map from container name to an ordered set of `Premise` (`dace/sdfg/symbol_repo.py:272-290`). They hold on entry to the SDFG only. `SymbolResolver.data_facts_at` returns them at a block while no earlier block writes the container, and it translates them into nested SDFGs (`dace/sdfg/state.py:3961-4000`).
-* INFERRED data premises for containers the program writes are not stored. `array_facts.facts_at` computes them on demand as `ArrayFact` (`dace/transformation/passes/analysis/array_facts.py:1187-1221`) and appends the declared ones with `declared_facts` (`:1224`).
-* CHECKED premises are recorded nowhere today: `specialize_loop_under_condition` builds `if check: fast else: original`, but the fast arm does not know what the check established, so a nested pass cannot use it and may test it again.
+* INFERRED data premises for containers the program writes are either recorded in `SymbolRepo.data` by `InferPremises` (inferred signs, and `NONNEGATIVE` for unsigned arguments) or computed on demand. `array_facts.facts_at` computes them on demand as `Premise` with `source=INFERRED` (`dace/transformation/passes/analysis/array_facts.py`) and appends the declared ones with `declared_facts`.
+* CHECKED data premises are recorded on the fast arm by `specialize_loop_under_condition`: `source=CHECKED` claims established by the run-time test are visible inside that arm only, so a nested pass sees them and does not test them again.
 
 How to declare a premise:
 
@@ -59,11 +59,11 @@ Validation. `check_data_fact` rejects a premise that cannot hold for the contain
 
 How proofs read the premises. Symbol premises become a `Facts` object, which `symbolic.ask`, `holds`, `provably_*` read (`dace/symbolic_facts.py:253-409`, `:902-1036`). Data premises become z3 axioms over the array reads of a dependence query (`array_facts.fact_axioms`, `array_facts.py:1556-1627`, and `smt_dependence.declared_element_terms`, `smt_dependence.py:900-940`).
 
-Run-time checks. Symbol premises are checked on every call by the generated `__dace_check_assumptions_<name>` (`dace/sdfg/symbol_repo.py:563-610`, `dace/codegen/targets/framecode.py:516-529`). Data premises are never checked by generated entry code. A pass that needs a data premise either trusts the declaration or versions the loop on a check it builds itself with `specialize_loop_under_condition` (`dace/transformation/passes/loop_specialization.py:268-330`): `if check: parallel else: original loop`. The config key `optimizer.canonicalization.guards` (default true, `dace/config_schema.yml:144`) turns the versioning off. The host-side `premises.check` (`dace/premises/spec.py:178`) has no caller in `dace/`. Only `tests/premises/premises_test.py:48` calls it.
+Run-time checks. Symbol premises are checked on every call by the generated `__dace_check_assumptions_<name>` (`dace/sdfg/symbol_repo.py:563-610`, `dace/codegen/targets/framecode.py:516-529`). Data premises are never checked by generated entry code. A pass that needs a data premise either trusts the declaration or versions the loop on a check it builds itself with `specialize_loop_under_condition` (`dace/transformation/passes/loop_specialization.py:269-431`): `if check: parallel else: original loop`, with the tested claim recorded as a `CHECKED` premise on the fast arm. The config key `optimizer.canonicalization.guards` (default true, `dace/config_schema.yml:144`) turns the versioning off. The host-side `premises.check` (`dace/premises/spec.py:178`) has no caller in `dace/`. Only `tests/premises/premises_test.py:48` calls it.
 
-## 2. Data fact kinds
+## 2. Data premise kinds
 
-Notation. "Declared by" lists code that creates the fact from a user request. "Derived by" lists analyses that create the same kind for containers the program writes. "Consumed by" lists passes that read it.
+Notation. "Declared by" lists code that creates the premise from a user request. "Inferred by" lists analyses that create the same kind for containers the program writes. "Consumed by" lists passes that read it.
 
 Producers common to every kind: `sdfg.add_data_assumption` (`sdfg.py:1427`), `sdfg.set_data_assumptions` (`sdfg.py:1437`), `add_array(assumptions=)` (`sdfg.py:2690`), `@dace.program(facts=)` (`parser.py:218`). Not repeated below.
 
@@ -71,22 +71,22 @@ Producers common to every kind: `sdfg.add_data_assumption` (`sdfg.py:1427`), `sd
 
 * Meaning. The entries other than `sentinel` are pairwise distinct and lie in `[lo, hi]` (`symbolic_facts.py:63-65`). Example: `perm = [2, 0, 1]` is injective with `lo=0, hi=2`. `permutation(lo, hi)` builds one without sentinel (`symbolic_facts.py:189`).
 * Declared by. Premise `injective` (`builtin.py:180-192`) and premise `permutation` (`builtin.py:193-210`, adds `[0, N-1]`). The bench maps `PERMUTATION` and `INJECTIVE` to it (`hpcagent_bench/array_facts.py:92-96`).
-* Derived by. `injective_fact`: a scatter of distinct iteration values after a constant fill, with the fill as sentinel (`array_facts.py:346-366`). `row_copy_fact`: a whole copy of one row of a `ROW_INJECTIVE` input (`array_facts.py:426-435`).
+* Inferred by. `injective_fact`: a scatter of distinct iteration values after a constant fill, with the fill as sentinel (`array_facts.py:346-366`). `row_copy_fact`: a whole copy of one row of a `ROW_INJECTIVE` input (`array_facts.py:426-435`).
 * Consumed by.
   * `array_facts.fact_axioms` adds `x != y => A[x] != A[y]` and the range axiom (`array_facts.py:1613-1621`).
   * `smt_dependence.declared_element_terms` does the same for witness search (`smt_dependence.py:918-929`).
   * `wcr_conversion.injective_entries` answers whether a gather index is injective, which lets a WCR drop (`wcr_conversion.py:378-385`). Callers: `wcr_conversion.py:167`, `:404`, `move_if_into_loop.py:104`, `owner_axes.py:140`, `:173`.
   * `narrow_index_arrays.bounded_by_premise` reads `lo, hi` to narrow an index array to int32 (`narrow_index_arrays.py:41-50`).
   * `equality_guarded_axis.bounded_within` reads `lo, hi` (`equality_guarded_axis.py:101-110`).
-  * `check_data_fact` rejects a sentinel-free fact whose range is smaller than the extent (`sdfg.py:1495-1505`).
-* Run-time check. With no declared fact, `ScatterToGuardedMaps` versions each scatter loop on a duplicate count of the index array, built from a sort plus a duplicate count, so O(n log n) (`guarded_scatter.py:92-110`, contract "permutation or abort" with `emit_unparallelized_else_branch` off). It is a check of the same property, but it does not produce an `INJECTIVE` fact for later passes.
+  * `check_data_fact` rejects a sentinel-free premise whose range is smaller than the extent (`sdfg.py:1495-1505`).
+* Run-time check. With no declared premise, `ScatterToGuardedMaps` versions each scatter loop on a duplicate count of the index array, built from a sort plus a duplicate count, so O(n log n) (`guarded_scatter.py:92-110`, contract "permutation or abort" with `emit_unparallelized_else_branch` off). It is a check of the same property, but it does not produce an `INJECTIVE` premise for later passes.
 * Declared today. Bench: yes (`INJECTIVE`, `PERMUTATION`).
 
 ### NONDECREASING
 
 * Meaning. `A[x] <= A[y]` for `lo <= x <= y <= hi` (`symbolic_facts.py:66-67`). Example: CSR row pointers `[0, 2, 2, 5]` with `lo=0, hi=3`.
 * Declared by. Premise `nondecreasing` and `nondecreasing_last_axis` (`builtin.py:129-166`). Only rank 1 is stated to DaCe (`builtin.py:132`). Bench maps `NONDECREASING` and `NONDECREASING_LAST_AXIS` (`hpcagent_bench/array_facts.py:97-101`). Premise `segment_injective` does not declare it. A CSR pair needs two premises.
-* Derived by. `scan_fact` (prefix max or prefix sum of nonnegative values, `array_facts.py:509-532`), `copied_nondecreasing` (`:650-688`), `nondecreasing_fact` (`:691-745`).
+* Inferred by. `scan_fact` (prefix max or prefix sum of nonnegative values, `array_facts.py:509-532`), `copied_nondecreasing` (`:650-688`), `nondecreasing_fact` (`:691-745`).
 * Consumed by.
   * `fact_axioms` (`array_facts.py:1623`) and `declared_element_terms` (`smt_dependence.py:930-940`).
   * `wcr_conversion` takes the ragged segment `[T[e], T[e+1])` as a bound on the store row (`wcr_conversion.py:211-215`).
@@ -99,21 +99,19 @@ Producers common to every kind: `sdfg.add_data_assumption` (`sdfg.py:1427`), `sd
 
 * Meaning. Every entry is `>= 0` (`symbolic_facts.py:68-69`). Example: `[0, 3, 7]`. Any rank.
 * Declared by. Premise `nonnegative` (`builtin.py:112-124`, symbol or array). Bench: `NONNEGATIVE` (`hpcagent_bench/array_facts.py:101-103`, the `else` branch).
-* Derived by. `nonnegative_containers`, for transients and symbols whose every store is provably nonnegative, added in `facts_at` (`array_facts.py:928-1002`, `:1210-1212`).
-* Producer: `InferSignFacts` (values the program computes: clips at zero, squares).
+* Inferred by. `nonnegative_containers`, for transients and symbols whose every store is provably nonnegative, added in `facts_at` (`array_facts.py:928-1002`, `:1210-1212`). `InferSignFacts` records `NONNEGATIVE` with `source=INFERRED` for values the program computes (clips at zero, squares).
 * Consumed by.
   * `fact_axioms` (`array_facts.py:1609`), `element_range` (`smt_dependence.py:878`).
   * `SignPremises.declared` folds `abs`, `max(c, x)`, `min(c, x)` and sign tests in tasklets (`sign_premises.py:167-180`).
   * `scan_fact` accepts a prefix sum only over nonnegative input (`array_facts.py:522`).
-* Run-time check. None for the data fact.
+* Run-time check. None for the data premise.
 * Declared today. Bench: yes.
 
 ### POSITIVE
 
 * Meaning. Every entry is `> 0` (`symbolic_facts.py:102-103`).
 * Declared by. Premise `positive` (`builtin.py:102-111`). Nothing in the bench or in `dace/` declares it for an array.
-* Derived by. Nothing.
-* Producer: none inferred; `InferSignFacts` records `NONNEGATIVE` for values the program computes, never `POSITIVE`.
+* Inferred by. Nothing records `POSITIVE`; `InferSignFacts` records only `NONNEGATIVE` for values the program computes.
 * Consumed by. `element_range` (`smt_dependence.py:880`, bound `>= 1`) and `SignPremises.declared` (`sign_premises.py:175-178`, also a `BOUNDED` with `lo > 0`). `fact_axioms` has no `POSITIVE` branch, so the dependence solver ignores it (`array_facts.py:1609-1627`).
 * Run-time check. None.
 * Declared today. Never declared.
@@ -122,7 +120,7 @@ Producers common to every kind: `sdfg.add_data_assumption` (`sdfg.py:1427`), `sd
 
 * Meaning. Every entry lies in `[lo, hi]`, an open side is `None` (`symbolic_facts.py:73-74`). Example: an index array with `lo=0, hi=N-1`.
 * Declared by. Premise `bounded` (`builtin.py:212-237`).
-* Derived by. `bounded_facts`, for one-dimensional integer transients with bounded stores (`array_facts.py:1154-1184`).
+* Inferred by. `bounded_facts`, for one-dimensional integer transients with bounded stores (`array_facts.py:1154-1184`).
 * Consumed by. `fact_axioms` (`array_facts.py:1611`), `element_range` (`smt_dependence.py:882-897`), `SignPremises.declared` (`sign_premises.py:175-178`), `narrow_index_arrays` (`:42`), `equality_guarded_axis` (`:102`).
 * Run-time check. None.
 * Declared today. Never declared.
@@ -131,10 +129,10 @@ Producers common to every kind: `sdfg.add_data_assumption` (`sdfg.py:1427`), `sd
 
 * Meaning. Entries are pairwise distinct inside each segment `[segments[r], segments[r+1])` (`symbolic_facts.py:70-72`). Example: CSR `indices` with `indptr=[0,2,2,5]` and `indices=[1,4, 0,3,2]`.
 * Declared by. Premise `segment_injective` (`builtin.py:239-262`). The bench has a `csr` group, see Gaps.
-* Derived by. Nothing.
+* Inferred by. Nothing.
 * Consumed by. `fact_axioms` only (`array_facts.py:1581-1593`). Instances grow with rows times index pairs.
-* Run-time check. None for the fact itself.
-* Declared today. Not declared as a fact. The bench emits a key `"csr"` that this tree's `register_data_facts` does not handle (Gaps item 7).
+* Run-time check. None for the premise itself.
+* Declared today. Not declared as a premise. The bench emits a key `"csr"` that this tree's `register_data_facts` does not handle (Gaps item 7).
 
 ### COLOR_INJECTIVE
 
@@ -148,7 +146,7 @@ Producers common to every kind: `sdfg.add_data_assumption` (`sdfg.py:1427`), `sd
 
 * Meaning. Half of a valid level schedule, declared on two containers. On the row order `Q` with `segments` the level pointers `P`, level `l` holds rows `Q[P[l]..P[l+1]]`, none twice. On the column indices `J` with `segments` the row pointers `R`, every nonzero `(i, j)`, `j != i` has `level(j) < level(i)` (`symbolic_facts.py:78-82`).
 * Declared by. `facts={"level_schedule": (row_ptr, col_idx, order, level_ptr)}` (`parser.py:227-231`). Nothing in the bench.
-* Consumed by. `level_scheduled_loops.declared` (`level_scheduled_loops.py:239-249`). It demands that exactly two such facts exist in the program.
+* Consumed by. `level_scheduled_loops.declared` (`level_scheduled_loops.py:239-249`). It demands that exactly two such premises exist in the program.
 * Run-time check. Without a declaration, `add_level_check`: an O(levels) cost cut-off, then an O(nnz) validity check (`level_scheduled_loops.py:270-282`). A failure runs the sequential arm.
 * Declared today. Never declared.
 
@@ -157,14 +155,14 @@ Producers common to every kind: `sdfg.add_data_assumption` (`sdfg.py:1427`), `sd
 * Meaning. Any rank. Entries are pairwise distinct inside each row along the last axis. Rows may share values (`symbolic_facts.py:84-85`). Example: `[[0,1],[1,0]]`.
 * Declared by. Nothing in `dace/` or the bench. Tests only (`tests/passes/row_injective_facts_test.py:17`).
 * Consumed by. `fact_axioms` via `row_injective_axioms` (`array_facts.py:1575-1577`, `:1630-1645`). `row_copy_fact` requires it on the source (`array_facts.py:433`).
-* Run-time check. `ScatterToGuardedMaps` checks every row of a two-dimensional input once at entry, O(rows x cols), for a copy of one row (`guarded_scatter.py:238-239`, `row_guard_source` `:1907`). It does not record the fact.
+* Run-time check. `ScatterToGuardedMaps` checks every row of a two-dimensional input once at entry, O(rows x cols), for a copy of one row (`guarded_scatter.py:238-239`, `row_guard_source` `:1907`). It does not record the premise.
 * Declared today. Never declared.
 
 ### DISJOINT_SEGMENTS
 
 * Meaning. Segments `[A[x], A[x]+width)` for `lo <= x <= hi` ascend without overlap: `A[x]+width <= A[y]` for `x < y` (`symbolic_facts.py:86-88`). Example: `A=[0,4,8]`, `width=4`.
-* Declared by. `disjoint_segments()` helper (`symbolic_facts.py:194`). No production caller. Passes copy a declared fact into nested SDFGs (`disjoint_segments.py:90-102`).
-* Derived by. `segments_fact` from a running sum of widths (`array_facts.py:748-807`), `checked_fact` and `flag_fact` after a `GuardDisjointSegments` check (`:810-858`), `segment_hypotheses` as a hypothesis the solver proves under (`:1519-1553`).
+* Declared by. `disjoint_segments()` helper (`symbolic_facts.py:194`). No production caller. Passes copy a declared premise into nested SDFGs (`disjoint_segments.py:90-102`).
+* Inferred by. `segments_fact` from a running sum of widths (`array_facts.py:748-807`), `checked_fact` and `flag_fact` after a `GuardDisjointSegments` check (`:810-858`), `segment_hypotheses` as a hypothesis the solver proves under (`:1519-1553`).
 * Consumed by. `fact_axioms` (`array_facts.py:1625`), `wcr_conversion` (`:209-210`, the width bounds the store row), `GuardDisjointSegments` (`disjoint_segments.py`).
 * Run-time check. `add_segment_check`: one parallel pass counting pairs with `T[x+1] < T[x] + W`, O(len(T)) (`disjoint_segments.py:54-75`). The footprints case, `GuardDisjointSegments(footprints=True)`, is O(1) (`disjoint_segments.py:268`).
 * Declared today. Never declared. Only derived and checked.
@@ -213,7 +211,7 @@ Producers common to every kind: `sdfg.add_data_assumption` (`sdfg.py:1427`), `sd
 
 * Meaning. Along the last axis, within `[lo, hi]`, the zero entries form a suffix: `A[.., x] == 0` implies `A[.., y] == 0` for `x <= y` (`symbolic_facts.py:109-112`). Example: band occupations `[0.9, 0.4, 0, 0]`.
 * Declared by. Tests only (`tests/passes/canonicalize/zero_tail_loop_bound_test.py:23`).
-* Consumed by. `zero_tail_loop_bound.premise` (`zero_tail_loop_bound.py:506-516`) and the pass gate (`:598-606`), which skips the whole pass when no fact exists.
+* Consumed by. `zero_tail_loop_bound.premise` (`zero_tail_loop_bound.py:506-516`) and the pass gate (`:598-606`), which skips the whole pass when no premise exists.
 * Run-time check. `zero_tail_check`: O(n) count of positions where a zero is followed by a nonzero (`zero_tail_loop_bound.py:548-565`).
 * Declared today. Never declared.
 
@@ -254,9 +252,9 @@ Producers common to every kind: `sdfg.add_data_assumption` (`sdfg.py:1427`), `sd
 * Run-time check. Declared relations over symbols the program takes are checked at call time in `__dace_check_assumptions_*`, O(1) each (`symbol_repo.py:581-584`, `:601-607`). Relations that name a loop iterator are skipped (`symbol_repo.py:566-568`).
 * Declared today. Bench: no relation is declared. `SMALL` also adds `s < 64` via the premise path only.
 
-## 4. Premise registry names to fact kinds
+## 4. Premise registry names to premise kinds
 
-| Premise name | Subject | Fact it declares | `dace/premises/builtin.py` |
+| Premise name | Subject | Premise it declares | `dace/premises/builtin.py` |
 | --- | --- | --- | --- |
 | `small` | symbol | `Scale.SMALL` plus `s < 64` | `:61-85` |
 | `positive` | symbol or array | `0 < s` or `POSITIVE` | `:102-111` |
@@ -269,7 +267,7 @@ Producers common to every kind: `sdfg.add_data_assumption` (`sdfg.py:1427`), `sd
 | `segment_injective` | two arrays | `SEGMENT_INJECTIVE` | `:249-262` |
 | `relation` | symbols | any `Relation` | `:303-313` |
 
-Ten fact kinds have no premise name: `COLOR_INJECTIVE`, `LEVEL_SCHEDULE`, `ROW_INJECTIVE`, `DISJOINT_SEGMENTS`, `SYMMETRIC_ADJACENCY`, `COLUMN_INJECTIVE`, `HERMITIAN`, `UNIQUE_PAIRS`, `SYMMETRIC_LAST_TWO_AXES`, `ZERO_TAIL`. Only `facts=` can state them. Only `level_schedule` has a shortcut key.
+Ten premise kinds have no premise name: `COLOR_INJECTIVE`, `LEVEL_SCHEDULE`, `ROW_INJECTIVE`, `DISJOINT_SEGMENTS`, `SYMMETRIC_ADJACENCY`, `COLUMN_INJECTIVE`, `HERMITIAN`, `UNIQUE_PAIRS`, `SYMMETRIC_LAST_TWO_AXES`, `ZERO_TAIL`. Only `facts=` can state them. Only `level_schedule` has a shortcut key.
 
 ## 5. Summary table
 
@@ -282,11 +280,11 @@ Ten fact kinds have no premise name: `COLOR_INJECTIVE`, `LEVEL_SCHEDULE`, `ROW_I
 | NONNEGATIVE | premise `nonnegative`, `facts=` | `fact_axioms`, `element_range`, `SignPremises`, `scan_fact` | none | yes |
 | POSITIVE | premise `positive`, `facts=` | `element_range`, `SignPremises` | none | never |
 | BOUNDED | premise `bounded`, `facts=` | `fact_axioms`, `element_range`, `SignPremises`, `narrow_index_arrays`, `equality_guarded_axis` | none | never |
-| SEGMENT_INJECTIVE | premise `segment_injective`, `facts=` | `fact_axioms` | none | never as a fact (`csr` key mismatch) |
+| SEGMENT_INJECTIVE | premise `segment_injective`, `facts=` | `fact_axioms` | none | never as a premise (`csr` key mismatch) |
 | COLOR_INJECTIVE | `facts=` only | keyed scatter (deleted in working tree) | O(n) tag array (deleted) | never |
 | LEVEL_SCHEDULE | `facts={"level_schedule"}` | `level_scheduled_loops` | O(levels) then O(nnz) | never |
 | ROW_INJECTIVE | `facts=` only | `fact_axioms`, `row_copy_fact` | O(rows x cols) for the row-copy case only | never |
-| DISJOINT_SEGMENTS | `facts=` only, derived | `fact_axioms`, `wcr_conversion`, `GuardDisjointSegments` | O(n), O(1) for footprints | never |
+| DISJOINT_SEGMENTS | `facts=` only, inferred | `fact_axioms`, `wcr_conversion`, `GuardDisjointSegments` | O(n), O(1) for footprints | never |
 | SYMMETRIC_ADJACENCY | `facts=` only | `symmetric_gather` | O(entities x degree^2) | never |
 | COLUMN_INJECTIVE | `facts=` only | `fact_axioms`, `wcr_conversion`, `injective_columns` | O(n), checks strictly increasing | never |
 | HERMITIAN | `facts=` only | `hermitian` (lowering ingest hook + expansion) | O(n) per count | never |
@@ -299,22 +297,21 @@ Ten fact kinds have no premise name: `COLOR_INJECTIVE`, `LEVEL_SCHEDULE`, `ROW_I
 
 ## 6. Gaps
 
-1. Kinds with no producer in `dace/` or the bench (tests and user `facts=` only): `COLOR_INJECTIVE`, `ROW_INJECTIVE`, `SYMMETRIC_ADJACENCY`, `COLUMN_INJECTIVE`, `HERMITIAN`, `UNIQUE_PAIRS`, `SYMMETRIC_LAST_TWO_AXES`, `ZERO_TAIL`, `LEVEL_SCHEDULE`. Without a premise name, a manifest cannot request them. `POSITIVE`, `BOUNDED` and `SEGMENT_INJECTIVE` have a premise name but the bench never uses it. The bench declares only 3 of 16 data kinds (`INJECTIVE`, `NONDECREASING`, `NONNEGATIVE`), and `PERMUTATION` is `INJECTIVE` with a range.
+1. Kinds with no producer in `dace/` or the bench (tests and user `facts=` only): `COLOR_INJECTIVE`, `ROW_INJECTIVE`, `SYMMETRIC_ADJACENCY`, `COLUMN_INJECTIVE`, `HERMITIAN`, `UNIQUE_PAIRS`, `SYMMETRIC_LAST_TWO_AXES`, `ZERO_TAIL`, `LEVEL_SCHEDULE`. Without a premise name, a manifest cannot request them. `POSITIVE`, `BOUNDED` and `SEGMENT_INJECTIVE` have a premise name but the bench never uses it. The bench declares only 3 of 16 premise kinds (`INJECTIVE`, `NONDECREASING`, `NONNEGATIVE`), and `PERMUTATION` is `INJECTIVE` with a range.
 2. Symbol predicates `NEGATIVE`, `NONPOSITIVE`, `NONZERO` have no declarer. Passes only ask them through `predicate_relation`. `SIGN_PREDICATES` lists the first two but not `NONZERO` (`assume_symbols_nonnegative.py:19-26`).
 3. Kinds with no consumer after the working-tree deletion: `COLOR_INJECTIVE`. Kinds whose only consumer is the dependence solver axioms: `SEGMENT_INJECTIVE`, `UNIQUE_PAIRS`. `UNIQUE_PAIRS` has a consumer and no producer, so the consumer is dead code today.
 4. `POSITIVE` is read by `element_range` and `SignPremises`, but `fact_axioms` has no branch for it. A declared `POSITIVE` array gives the dependence solver no axiom, while `NONNEGATIVE` does (`array_facts.py:1609`).
-5. Data facts have no entry check. Symbol facts have one (`__dace_check_assumptions_*`), a declared data fact that is wrong gives silent wrong results. The host check `premises.check` exists but nothing in `dace/` calls it. Only the bench checks arrays (`hpcagent_bench/array_facts.py:check`).
+5. Data premises have no entry check. Symbol premises have one (`__dace_check_assumptions_*`), a declared data premise that is wrong gives silent wrong results. The host check `premises.check` exists but nothing in `dace/` calls it. Only the bench checks arrays (`hpcagent_bench/array_facts.py:check`).
 6. Duplicate mechanisms.
    * Sympy assumptions versus the symbol repository. `SetSymbolNonnegativeAssumptions` still says "Set the SymPy `nonnegative=True` assumption" in its docstring but writes `Predicate.NONNEGATIVE` into the repository (`assume_symbols_nonnegative.py:106-113`). `symbolic.contract_facts` builds a third copy of "every symbol is a nonnegative integer" for callers without an SDFG (`symbolic.py:5473-5495`).
    * The nonnegativity request lives twice. `declare_nonnegative_symbols` stores a frozenset in a private attribute of the root SDFG that serialization drops (`assume_symbols_nonnegative.py:28-47`), then the pass copies it into `Predicate.NONNEGATIVE`. The guard pass reads both (`:162-175`).
-   * Run-time assumptions live twice. `SymbolRepo.runtime_assumptions` is serialized and checked at call time. `tracked_assumptions` (`record_assumption`, attribute `_tracked_assumptions`) feeds the abort guard state (`tracked_assumptions.py:9-30`, `assume_symbols_nonnegative.py:164-203`).
+   * Run-time assumptions live twice. `SymbolRepo.runtime_assumptions` is serialized and checked at call time. `tracked_assumptions` (`record_assumption`, attribute `_tracked_assumptions`) feeds the abort guard state (`dace/transformation/tracked_assumptions.py:9-30`, `assume_symbols_nonnegative.py:164-203`).
    * Two ways to state sign facts on arrays and symbols: `facts=` and `premises=`. `nondecreasing_last_axis` declares nothing for rank above 1 (`builtin.py:129-134`).
    * `SignPremises`, `element_range` and `nonnegative_containers` each reimplement "which arrays are nonnegative" (`sign_premises.py:167`, `smt_dependence.py:876-897`, `array_facts.py:928`).
-   * `ArrayFact` (`array_facts.py:68`) repeats `Premise` without `partners` and `grid`, so `HERMITIAN` cannot pass through it.
-   * Shape rules for a fact repeat in `sdfg.check_data_fact` (`sdfg.py:1448-1505`) and `SymbolRepo.validate` (`symbol_repo.py:487-510`) with different "elementwise" tuples. The first excludes `SYMMETRIC_ADJACENCY` and the second includes it.
+   * Shape rules for a premise repeat in `sdfg.check_data_fact` (`sdfg.py:1448-1505`) and `SymbolRepo.validate` (`symbol_repo.py:487-510`) with different "elementwise" tuples. The first excludes `SYMMETRIC_ADJACENCY` and the second includes it.
    * `array_facts` module docstring lists 8 kinds (`array_facts.py:5-14`), the enum has 16.
 7. Bench interface mismatch. `dace_facts` returns `result["csr"] = [(indptr, indices), ...]` (`hpcagent_bench/array_facts.py:112-113`). `register_data_facts` treats every key but `"level_schedule"` as a container name (`parser.py:227-234`), and its docstring says CSR is stated with premises. Unless the pinned DaCe handles `"csr"`, this raises `KeyError` for container `csr`. The bench never uses `premises=`. The fix is to emit `NONDECREASING` on `indptr` and `SEGMENT_INJECTIVE` on `indices` through `facts=` or `premises=`.
-8. Facts an analysis could infer at pipeline start, before `canonicalize` runs. Today only transients get derived facts. Inputs get none.
+8. Premises an analysis could infer at pipeline start, before `canonicalize` runs. Today only transients get inferred premises. Inputs get none.
    * `NONNEGATIVE` and `BOUNDED [0, extent-1]` for an index array `idx` that an always-executed access reads as `A[idx[i]]` over an in-bounds access. `DeclareInBoundsExtents` already finds in-bounds accesses with `always_runs` for symbols (`in_bounds_facts.py:90-134`) and could extend to index arrays. This holds only under the program's own no-out-of-bounds assumption.
    * `NONNEGATIVE` and `BOUNDED` from the dtype of unsigned or small-integer input arrays, as `symbol_repo.py:161` does for unsigned symbols.
    * `POSITIVE` for a symbol that is a size of a descriptor with a nonempty always-executed access (already done for lower bounds above 1 only, `in_bounds_facts.py:130-134`).

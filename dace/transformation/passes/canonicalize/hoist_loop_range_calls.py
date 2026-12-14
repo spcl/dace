@@ -71,8 +71,7 @@ class HoistLoopRangeCalls(ppl.Pass):
         step: symbolic.SymbolicType,
         resolver: scopes.ScopedSymbolResolver,
     ) -> dtypes.typeclass:
-        """The dtype the minted step symbol must be DECLARED with, so the declaration and the instance placed in the
-        range are one symbol."""
+        """The dtype the minted step symbol must be DECLARED with, so the declaration and the instance placed in the range are one symbol."""
         operands = [
             resolver.resolve_dtype(sym.name, state.sdfg, state, entry)
             for sym in sorted(symbolic.pystr_to_symbolic(str(step)).free_symbols, key=lambda s: s.name)

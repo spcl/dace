@@ -18,6 +18,7 @@ from dace.transformation.passes.canonicalize.dependences import (
     Dependence,
     DepKind,
     Statement,
+    components,
     dependences,
 )
 
@@ -98,6 +99,15 @@ def backward_carried(x: dace.float64[N, N], t: dace.float64[N, N], b: dace.float
 
 
 @dace.program
+def ascending_then_descending_index(p: dace.float64[N, N], a: dace.float64[N, N], b: dace.float64[N, N]):
+    for i in range(N):
+        for j in range(1, N - 1):
+            p[i, j] = a[i, j] + 1.0
+        for k in range(N - 2):
+            b[i, k] = p[i, N - 3 - k] + 1.0
+
+
+@dace.program
 def range_footprint(x: dace.float64[N, N], t: dace.float64[N], b: dace.float64[N, N]):
     for i in range(N):
         x[:, i] = b[:, i] * 2.0
@@ -158,6 +168,17 @@ def test_per_iteration_producer_consumer_is_a_zero_flow():
     matches = find_deps(statements, deps, "x", DepKind.FLOW)
     assert len(matches) == 1
     assert matches[0].distance is not None and all(part == 0 for part in matches[0].distance)
+
+
+def test_descending_consumer_of_ascending_producer_is_a_zero_flow():
+    """The backward sweep reads the forward sweep's row in the same outer iteration: FLOW 0, split."""
+    sdfg = ascending_then_descending_index.to_sdfg(simplify=True)
+    statements, deps = dependences(top_loop(sdfg), ("i",))
+    assert len(statements) == 2
+    matches = [dep for dep in find_deps(statements, deps, "p", DepKind.FLOW) if (dep.src, dep.dst) == (0, 1)]
+    assert len(matches) == 1
+    assert matches[0].distance is not None and all(part == 0 for part in matches[0].distance)
+    assert components(statements, deps) == [[0], [1]]
 
 
 def test_range_footprint_is_an_unknown_flow():
@@ -549,6 +570,36 @@ def test_symbol_assignment_couples_the_reader_to_the_charged_block():
     assert matches[0].distance is None
 
 
+def test_interstate_array_read_is_kept_when_block_also_writes_via_memlet() -> None:
+    """A block that writes ``zmin`` via a memlet and reads ``zmin`` via an interstate edge must report the read."""
+    sdfg = dace.SDFG("interstate_read_with_memlet_write")
+    sdfg.add_symbol("N", dace.int64)
+    sdfg.add_symbol("zmin_val", dace.float64)
+    sdfg.add_array("zmin", (N,), dace.float64)
+    outer = LoopRegion("outer", "m < 5", "m", "m = 0", "m = m + 1")
+    sdfg.add_node(outer, is_start_block=True)
+    init_loop = LoopRegion("init", "k0 < N", "k0", "k0 = 0", "k0 = k0 + 1")
+    outer.add_node(init_loop, is_start_block=True)
+    s_init = init_loop.add_state("s_init", is_start_block=True)
+    t_init = s_init.add_tasklet("t_init", {}, {"o"}, "o = 1e32")
+    s_init.add_edge(t_init, "o", s_init.add_write("zmin"), None, dace.Memlet("zmin[k0]"))
+
+    upd_loop = LoopRegion("upd", "k1 < N", "k1", "k1 = 0", "k1 = k1 + 1")
+    outer.add_node(upd_loop)
+    s_read = upd_loop.add_state("s_read", is_start_block=True)
+    s_write = upd_loop.add_state("s_write")
+    upd_loop.add_edge(s_read, s_write, InterstateEdge(assignments={"zmin_val": "zmin[k1]"}))
+    t_upd = s_write.add_tasklet("t_upd", {}, {"o"}, "o = zmin_val + 1.0")
+    s_write.add_edge(t_upd, "o", s_write.add_write("zmin"), None, dace.Memlet("zmin[k1]"))
+    outer.add_edge(init_loop, upd_loop, InterstateEdge())
+    sdfg.validate()
+
+    statements, deps = dependences(outer, ("m",))
+    assert "zmin" in read_names(statements[1])
+    assert find_deps(statements, deps, "zmin", DepKind.FLOW)
+    assert components(statements, deps) == [[0, 1]]
+
+
 def test_dependences_are_deterministic():
     """The same body reports the same statements and dependences on every run."""
     sdfg = chain_plus_independent.to_sdfg(simplify=True)
@@ -563,6 +614,7 @@ def test_dependences_are_deterministic():
 if __name__ == "__main__":
     test_backward_cross_child_read_is_a_nonzero_anti()
     test_per_iteration_producer_consumer_is_a_zero_flow()
+    test_descending_consumer_of_ascending_producer_is_a_zero_flow()
     test_range_footprint_is_an_unknown_flow()
     test_four_children_link_only_along_the_chain()
     test_component_straddling_an_independent_sibling()
@@ -581,5 +633,6 @@ if __name__ == "__main__":
     test_wcr_counts_as_a_read_and_a_write()
     test_ordering_edges_carry_no_dependence()
     test_symbol_assignment_couples_the_reader_to_the_charged_block()
+    test_interstate_array_read_is_kept_when_block_also_writes_via_memlet()
     test_dependences_are_deterministic()
     print("dependences tests ok")

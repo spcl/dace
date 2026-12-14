@@ -26,7 +26,7 @@ import pytest
 import dace
 from dace.libraries.tileops.dispatch import detect_host_isa
 from dace.sdfg import nodes as nd
-from dace.transformation.dataflow import MapFusion
+from dace.transformation.dataflow import MapFusionVertical
 from dace.transformation.interstate import LoopToMap
 from dace.transformation.passes.canonicalize.pipeline import canonicalize
 from dace.transformation.passes.vectorization.config import VectorizeConfig
@@ -68,7 +68,7 @@ def _base(prog):
     sdfg = prog.to_sdfg(simplify=False)
     sdfg.simplify(validate=True)
     sdfg.apply_transformations_repeated(LoopToMap)
-    sdfg.apply_transformations_repeated(MapFusion)
+    sdfg.apply_transformations_repeated(MapFusionVertical)
     sdfg.simplify(validate=True)
     return sdfg
 

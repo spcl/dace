@@ -31,11 +31,9 @@ from dace.sdfg.state import ConditionalBlock
 from dace.transformation.passes.canonicalize.pipeline import canonicalize
 from dace.transformation.passes.vectorization.config import VectorizeConfig
 from dace.transformation.passes.vectorization.enums import BranchMode, RemainderStrategy
-from dace.transformation.passes.vectorization.utils.pass_invariants import (
-    no_conditional_interstate_assign_on_widened_data,
-)
 from dace.transformation.passes.vectorization.vectorize_multi_dim import VectorizeCPUMultiDim
 from tests.npbench.misc.azimint_naive_test import dace_azimint_naive, initialize, numpy_azimint_naive
+from tests.passes.vectorization.helpers.pass_invariants import no_conditional_interstate_assign_on_widened_data
 
 WIDTHS = (8,)
 

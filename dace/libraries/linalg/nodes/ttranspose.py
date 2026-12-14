@@ -38,6 +38,28 @@ def outer_size(shape: Sequence[Any], strides: Sequence[Any]) -> list | None:
     return outer
 
 
+def declare_parent_symbols(sdfg, parent_sdfg, exprs) -> None:
+    """Declare the parent symbols actually free in ``exprs`` before any descriptor."""
+    free: dict[str, None] = {}
+    for expr in exprs:
+        if expr is None:
+            continue
+        symbolic.free_symbol_names(expr, free)
+    for name in sorted(free):
+        if name in sdfg.symbols or name in sdfg.arrays:
+            continue
+        if name in parent_sdfg.symbols:
+            try:
+                predicates = parent_sdfg.symbol_repo.params.predicates.get(name, frozenset())
+            except Exception:
+                predicates = frozenset()
+            try:
+                scale = symbolic.Scale.SMALL if name in parent_sdfg.symbol_repo.small else symbolic.Scale.DEFAULT
+            except Exception:
+                scale = symbolic.Scale.DEFAULT
+            sdfg.add_symbol(name, parent_sdfg.symbols[name], predicates=predicates, scale=scale)
+
+
 @library.expansion
 class ExpandPure(ExpandTransformation):
     """Implements the pure expansion of TensorTranspose library node."""
@@ -49,6 +71,11 @@ class ExpandPure(ExpandTransformation):
         inp_tensor, out_tensor, inp_shape, out_shape = node.validate(parent_sdfg, parent_state)
 
         sdfg = dace.SDFG(f"{node.label}_sdfg")
+        declare_parent_symbols(
+            sdfg,
+            parent_sdfg,
+            [inp_shape, out_shape, inp_tensor.strides, out_tensor.strides, node.alpha, node.beta],
+        )
         # Shape from the memlet, strides from the container: the connector sees the SUBSET the edge
         # carries, laid out the way the array it is cut from is laid out.
         _, inp_arr = sdfg.add_array(
@@ -101,6 +128,11 @@ class ExpandCUDABlock(ExpandTransformation):
     def expansion(node, parent_state, parent_sdfg):
         inp_tensor, out_tensor, inp_shape, out_shape = node.validate(parent_sdfg, parent_state)
         sdfg = dace.SDFG(f"{node.label}_sdfg")
+        declare_parent_symbols(
+            sdfg,
+            parent_sdfg,
+            [inp_shape, out_shape, inp_tensor.strides, out_tensor.strides, node.alpha, node.beta],
+        )
         sdfg.add_array("_inp_tensor", inp_shape, inp_tensor.dtype, inp_tensor.storage, strides=inp_tensor.strides)
         sdfg.add_array("_out_tensor", out_shape, out_tensor.dtype, out_tensor.storage, strides=out_tensor.strides)
         state = sdfg.add_state(f"{node.label}_state")
@@ -297,10 +329,15 @@ class ExpandGPUTensor(ExpandTransformation):
     fastest_mode_first = False
 
     @classmethod
-    def permute_then_fold_beta(cls, node, inp_tensor, out_tensor, inp_shape, out_shape) -> dace.SDFG:
+    def permute_then_fold_beta(cls, node, inp_tensor, out_tensor, inp_shape, out_shape, parent_sdfg) -> dace.SDFG:
         """``C = alpha*perm(A) + beta*C`` as this vendor's permute into a scratch tensor, then a device map
         ``C = scratch + beta*C``."""
         sdfg = dace.SDFG(f"{node.label}_beta_sdfg")
+        declare_parent_symbols(
+            sdfg,
+            parent_sdfg,
+            [inp_shape, out_shape, inp_tensor.strides, out_tensor.strides, node.alpha, node.beta],
+        )
         _, inp_arr = sdfg.add_array(
             "_inp_tensor", inp_shape, inp_tensor.dtype, inp_tensor.storage, strides=inp_tensor.strides
         )
@@ -335,7 +372,7 @@ class ExpandGPUTensor(ExpandTransformation):
         inp_tensor, out_tensor, inp_shape, out_shape = node.validate(parent_sdfg, parent_state)
 
         if node.beta != 0:
-            return cls.permute_then_fold_beta(node, inp_tensor, out_tensor, inp_shape, out_shape)
+            return cls.permute_then_fold_beta(node, inp_tensor, out_tensor, inp_shape, out_shape, parent_sdfg)
 
         ndim = len(inp_shape)
         dtype = inp_tensor.dtype.base_type

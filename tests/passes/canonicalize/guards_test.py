@@ -6,13 +6,14 @@ Covers the member test programs: MoveIfIntoLoop guards over loops and their loop
 (tests/passes/canonicalize/select_branch_maps_test.py), SelectSameElementStores chains and the lone-store refusal
 (tests/canonicalize/select_same_element_stores_test.py), constant and dynamic guards (tests/passes/lift_trivial_if_test.py),
 coexisting index guards (tests/canonicalize/canonicalize_coexisting_guards_test.py) and the split-merge guards
-(tests/canonicalize/guarded_statement_split_merge_test.py).
+(tests/canonicalize/guarded_statement_split_merge_test.py). The branch-map selection and the any-chain splice of
+``NormalizeGuards`` rows 3-4 are covered directly at the end.
 """
 
 from typing import Any
 
 import dace
-from dace import SDFG, ControlFlowRegion
+from dace import SDFG, ControlFlowRegion, InterstateEdge
 from dace.properties import CodeBlock
 from dace.sdfg import nodes
 from dace.sdfg.state import ConditionalBlock, LoopRegion
@@ -22,6 +23,8 @@ from dace.transformation.passes.canonicalize.guards import (
     GuardFact,
     NormalizeGuards,
     guard_facts,
+    guarded_chains,
+    split_off_first_map,
 )
 from dace.transformation.passes.move_if_into_loop import MoveIfIntoLoop
 
@@ -227,14 +230,14 @@ def test_nested_guards_found() -> None:
 
 
 def test_branch_maps_are_maps_only() -> None:
-    """Row 5 maps-only shape: an if/else of same-range maps is two maps-only arms at the top."""
+    """Row 4 maps-only shape: an if/else of same-range maps is two maps-only arms at the top."""
     sdfg, facts = facts_for(limiter)
     assert len(facts) == 1
     fact = facts[0]
     assert "M" in fact.reads
     assert isinstance(fact.invariant_up_to, SDFG)
     assert fact.arms == (ArmKind.MAPS_ONLY, ArmKind.MAPS_ONLY)
-    assert NormalizeGuards().if_convert(sdfg) == 1
+    assert NormalizeGuards().merge_guards(sdfg) == 1
 
 
 def test_unsafe_branch_still_found_but_member_refuses() -> None:
@@ -435,6 +438,146 @@ def test_equality_row_ignores_non_pattern() -> None:
     assert len(all_guards(sdfg)) == 1
 
 
+def branch_maps_sdfg() -> tuple[SDFG, SDFG, ConditionalBlock]:
+    """``map i: nested { if s > 0: map k: B[i,k] = k else: map k: B[i,k] = -k }``, with the nested SDFG and block."""
+    sdfg = dace.SDFG("branch_maps")
+    sdfg.add_array("B", [3, 2], dace.float64)
+    sdfg.add_symbol("s", dace.int64)
+    state = sdfg.add_state("main", is_start_block=True)
+    outer, outer_exit = state.add_map("outer", {"i": "0:3"})
+    inner = dace.SDFG("inner")
+    inner.add_array("B", [3, 2], dace.float64)
+    inner.add_symbol("i", dace.int64)
+    inner.add_symbol("s", dace.int64)
+    block = ConditionalBlock("guard")
+    inner.add_node(block, is_start_block=True)
+    for label, condition, value in (("then", "s > 0", "k"), ("else", None, "-k")):
+        region = ControlFlowRegion(label, sdfg=inner)
+        arm = region.add_state(label + "_arm", is_start_block=True)
+        entry, exit_node = arm.add_map(label + "_map", {"k": "0:2"})
+        tasklet = arm.add_tasklet(label + "_tasklet", {}, {"out"}, f"out = {value}")
+        arm.add_edge(entry, None, tasklet, None, dace.Memlet())
+        arm.add_memlet_path(tasklet, exit_node, arm.add_write("B"), src_conn="out", memlet=dace.Memlet("B[i, k]"))
+        block.add_branch(CodeBlock(condition) if condition is not None else None, region)
+    nested = state.add_nested_sdfg(inner, {}, {"B": None}, symbol_mapping={"i": "i", "s": "s"})
+    state.add_edge(outer, None, nested, None, dace.Memlet())
+    state.add_memlet_path(nested, outer_exit, state.add_write("B"), src_conn="B", memlet=dace.Memlet("B[0:3, 0:2]"))
+    return sdfg, inner, block
+
+
+def test_branch_map_pair_is_selected_once() -> None:
+    """One round of row 4 selects the pair once: no ``_0`` duplicate selects, one copy of the else body."""
+    sdfg, inner, block = branch_maps_sdfg()
+    normalize = NormalizeGuards()
+    assert normalize.merge_guards(sdfg) == 1
+    arm = list(block.branches[0][1].states())[0]
+    assert sum(1 for node in arm.nodes() if isinstance(node, nodes.Tasklet) and node.label == "else_tasklet") == 1
+    assert len([name for name in inner.arrays if name.startswith("__select_")]) == 2
+    assert normalize.if_convert(sdfg) == 0
+    assert not [name for name in inner.arrays if name.startswith("__select_") and name.endswith("_0")]
+
+
+def elif_maps_sdfg() -> tuple[SDFG, SDFG, ConditionalBlock]:
+    """``map i: nested { producer; if c0 > 0: map k elif c1 > 0: map k else: map k }``, the chain beside a map."""
+    sdfg = dace.SDFG("elif_maps")
+    sdfg.add_array("B", [3, 2], dace.float64)
+    state = sdfg.add_state("main", is_start_block=True)
+    outer, outer_exit = state.add_map("outer", {"i": "0:3"})
+    inner = dace.SDFG("inner")
+    inner.add_array("B", [3, 2], dace.float64)
+    inner.add_scalar("c0", dace.int64, transient=True)
+    inner.add_scalar("c1", dace.int64, transient=True)
+    inner.add_symbol("i", dace.int64)
+    producer = inner.add_state("producer", is_start_block=True)
+    producer_entry, producer_exit = producer.add_map("producer_map", {"k": "0:2"})
+    producer_tasklet = producer.add_tasklet("producer_tasklet", {}, {"out"}, "out = k")
+    producer.add_edge(producer_entry, None, producer_tasklet, None, dace.Memlet())
+    producer.add_memlet_path(
+        producer_tasklet, producer_exit, producer.add_write("B"), src_conn="out", memlet=dace.Memlet("B[i, k]")
+    )
+    block = ConditionalBlock("chain")
+    inner.add_node(block)
+    inner.add_edge(producer, block, InterstateEdge())
+    for index, condition in enumerate(("c0 > 0", "c1 > 0", None)):
+        region = ControlFlowRegion(f"arm{index}", sdfg=inner)
+        arm = region.add_state(f"arm{index}_state", is_start_block=True)
+        entry, exit_node = arm.add_map(f"arm{index}_map", {"k": "0:2"})
+        tasklet = arm.add_tasklet(f"arm{index}_tasklet", {}, {"out"}, f"out = {index}")
+        arm.add_edge(entry, None, tasklet, None, dace.Memlet())
+        arm.add_memlet_path(tasklet, exit_node, arm.add_write("B"), src_conn="out", memlet=dace.Memlet("B[i, k]"))
+        block.add_branch(CodeBlock(condition) if condition is not None else None, region)
+    nested = state.add_nested_sdfg(inner, {}, {"B": None}, symbol_mapping={"i": "i"})
+    state.add_edge(outer, None, nested, None, dace.Memlet())
+    state.add_memlet_path(nested, outer_exit, state.add_write("B"), src_conn="B", memlet=dace.Memlet("B[0:3, 0:2]"))
+    return sdfg, inner, block
+
+
+def test_any_chain_reads_only_the_conditions_its_branch_evaluates() -> None:
+    """Branch ``i`` of an elif chain takes connectors for ``c0..ci``, never for a later condition."""
+    sdfg, inner, block = elif_maps_sdfg()
+    found = guarded_chains(block, any_chain=True)
+    assert found is not None
+    assert [sorted(match.reads) for branch_conditions, branch_states, match in found] == [
+        ["c0"],
+        ["c0", "c1"],
+        ["c0", "c1"],
+    ]
+
+
+def test_final_distribute_splices_an_elif_chain_into_its_maps() -> None:
+    """``final_distribute`` splices the chain: one guarded map per branch, each with its own guard conjunction."""
+    sdfg, inner, block = elif_maps_sdfg()
+    assert NormalizeGuards(final_distribute=True).apply_pass(sdfg, {}) == 1
+    assert block not in inner.nodes()
+    per_map: dict[str, tuple[list[str], set[str]]] = {}
+    for state in inner.states():
+        entry = next(node for node in state.nodes() if isinstance(node, nodes.MapEntry))
+        nested = next(
+            (node for node in state.scope_subgraph(entry).nodes() if isinstance(node, nodes.NestedSDFG)), None
+        )
+        if nested is None:
+            continue
+        conditions = sorted(
+            cond.as_string
+            for guard in nested.sdfg.all_control_flow_blocks()
+            if isinstance(guard, ConditionalBlock)
+            for cond, branch_region in guard.branches
+            if cond is not None
+        )
+        per_map[entry.map.label] = (conditions, set(nested.sdfg.arrays))
+    assert per_map["arm0_map"] == (["(c0 > 0)"], {"B", "c0"})
+    assert per_map["arm1_map"] == (["(c1 > 0)", "(not (c0 > 0))"], {"B", "c0", "c1"})
+    assert per_map["arm2_map"] == (["(not (c0 > 0))", "(not (c1 > 0))"], {"B", "c0", "c1"})
+
+
+def test_split_off_first_map_keeps_shared_write_valid() -> None:
+    """Splitting a map that shares an output AccessNode with a sibling map must leave no isolated node behind."""
+    sdfg = SDFG("split_shared_write")
+    sdfg.add_symbol("flag", dace.int32)
+    sdfg.add_array("A", [8], dace.float64)
+    state = sdfg.add_state("body")
+    shared_out = state.add_write("A")
+    for idx in range(2):
+        me, mx = state.add_map(f"m{idx}", {"i": "0:4"})
+        inner = SDFG(f"inner_{idx}")
+        inner.add_symbol("flag", dace.int32)
+        inner.add_symbol("i", dace.int32)
+        inner.add_array("A", [8], dace.float64)
+        cb = ConditionalBlock(f"cb_{idx}")
+        branch = ControlFlowRegion(f"br_{idx}", sdfg=inner)
+        bs = branch.add_state(f"bs_{idx}", is_start_block=True)
+        t = bs.add_tasklet(f"t_{idx}", {}, {"o"}, f"o = {float(idx + 1)}")
+        bs.add_edge(t, "o", bs.add_write("A"), None, dace.Memlet(f"A[i + {idx * 4}]"))
+        cb.add_branch(CodeBlock("flag > 0"), branch)
+        inner.add_node(cb, is_start_block=True)
+        ns = state.add_nested_sdfg(inner, set(), {"A"}, symbol_mapping={"flag": "flag", "i": "i"})
+        state.add_nedge(me, ns, dace.Memlet())
+        state.add_memlet_path(ns, mx, shared_out, src_conn="A", memlet=dace.Memlet(f"A[{idx * 4}:{idx * 4 + 4}]"))
+    sdfg.validate()
+    assert split_off_first_map(sdfg) is True
+    sdfg.validate()
+
+
 if __name__ == "__main__":
     test_guard_over_loop_found()
     test_loop_variant_guard_stays_inside()
@@ -462,3 +605,7 @@ if __name__ == "__main__":
     test_normalize_keeps_lone_store()
     test_normalize_keeps_unsafe_branch()
     test_equality_row_ignores_non_pattern()
+    test_branch_map_pair_is_selected_once()
+    test_any_chain_reads_only_the_conditions_its_branch_evaluates()
+    test_final_distribute_splices_an_elif_chain_into_its_maps()
+    test_split_off_first_map_keeps_shared_write_valid()

@@ -15,9 +15,7 @@ def _build_simple_three_state_sdfg() -> dace.SDFG:
     sdfg.add_array("host_out", [1], dace.float32)
 
     cpu_pre = sdfg.add_state("cpu_pre", is_start_block=True)
-    t_pre = cpu_pre.add_tasklet(
-        "host_init", {}, {"__out": dace.pointer(dace.float32)}, "__out = 1.0f;", language=dace.Language.CPP
-    )
+    t_pre = cpu_pre.add_tasklet("host_init", {}, {"__out": dace.pointer(dace.float32)}, "__out = 1.0")
     cpu_pre.add_edge(t_pre, "__out", cpu_pre.add_write("host_in"), None, dace.Memlet("host_in[0]"))
 
     gpu_mid = sdfg.add_state("gpu_mid")
@@ -34,9 +32,7 @@ def _build_simple_three_state_sdfg() -> dace.SDFG:
     gpu_mid.add_edge(nsdfg_node, "b_out", gpu_mid.add_write("B"), None, dace.Memlet("B[0:16]"))
 
     cpu_post = sdfg.add_state("cpu_post")
-    t_post = cpu_post.add_tasklet(
-        "host_fin", {}, {"__out": dace.pointer(dace.float32)}, "__out = 9.0f;", language=dace.Language.CPP
-    )
+    t_post = cpu_post.add_tasklet("host_fin", {}, {"__out": dace.pointer(dace.float32)}, "__out = 9.0")
     cpu_post.add_edge(t_post, "__out", cpu_post.add_write("host_out"), None, dace.Memlet("host_out[0]"))
 
     sdfg.add_edge(cpu_pre, gpu_mid, dace.InterstateEdge())
@@ -55,9 +51,7 @@ def _build_failed_validation_shape() -> dace.SDFG:
 
     # State 1 (CPU): host init.
     cpu_pre = sdfg.add_state("cpu_pre", is_start_block=True)
-    t_pre = cpu_pre.add_tasklet(
-        "host_init", {}, {"__out": dace.pointer(dace.float32)}, "__out = 1.0f;", language=dace.Language.CPP
-    )
+    t_pre = cpu_pre.add_tasklet("host_init", {}, {"__out": dace.pointer(dace.float32)}, "__out = 1.0")
     cpu_pre.add_edge(t_pre, "__out", cpu_pre.add_write("host_in"), None, dace.Memlet("host_in[0]"))
 
     # State 2 (GPU): a GPU_Device map with a thread block map and a NestedSDFG inside.
@@ -93,9 +87,7 @@ def _build_failed_validation_shape() -> dace.SDFG:
 
     # State 3 (CPU): host finalize.
     cpu_post = sdfg.add_state("cpu_post")
-    t_post = cpu_post.add_tasklet(
-        "host_fin", {}, {"__out": dace.pointer(dace.float32)}, "__out = 9.0f;", language=dace.Language.CPP
-    )
+    t_post = cpu_post.add_tasklet("host_fin", {}, {"__out": dace.pointer(dace.float32)}, "__out = 9.0")
     cpu_post.add_edge(t_post, "__out", cpu_post.add_write("host_out"), None, dace.Memlet("host_out[0]"))
 
     sdfg.add_edge(cpu_pre, gpu_state, dace.InterstateEdge())

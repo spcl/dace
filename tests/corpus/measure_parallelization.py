@@ -11,7 +11,7 @@ for each, the number of sequential ``LoopRegion`` / parallel ``MapEntry`` /
 The headline parallelism metric is the number of **residual sequential loops**
 after canonicalize (fewer == more parallel), where a loop that is only the
 sequential fallback of a runtime guard ``if cond: <Map> else: <seq loop>``
-(``ParallelizeUnderConstraint`` / ``ScatterToGuardedMaps``) is NOT counted as
+(``VersionUnderPremises`` / ``ScatterToGuardedMaps``) is NOT counted as
 sequential -- the kernel WAS parallelized, under a predicate.
 
 Two orthogonal facets, selectable:

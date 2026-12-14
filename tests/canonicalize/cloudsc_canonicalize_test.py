@@ -14,12 +14,14 @@ self-contained is the whole point. The parse this falls back to is minutes long,
 ``integration``.
 """
 
+from itertools import groupby
+
 import pytest
 
 import dace
 from dace.sdfg import nodes
 from dace.sdfg.state import LoopRegion
-from dace.transformation.passes.canonicalize.pipeline import CANONICALIZE_STAGES, DERIVE_PARALLELISM
+from dace.transformation.passes.canonicalize.pipeline import DERIVE_PARALLELISM, build_stages
 from tests.corpus.cloudsc.generate_data_for_cloudsc import build_cloudsc_sdfg
 
 pytestmark = pytest.mark.integration
@@ -40,10 +42,12 @@ def test_the_loop_centric_stages_expose_parallelism_in_cloudsc():
     sdfg.validate()  # fixture must start valid
     loops_before, maps_before = residual_loops(sdfg), map_entries(sdfg)
 
-    last_parallelize = max(i for i, (label, _) in enumerate(CANONICALIZE_STAGES) if label == DERIVE_PARALLELISM)
+    stages = build_stages()
+    last_parallelize = max(i for i, (label, stage_spec) in enumerate(stages) if label == DERIVE_PARALLELISM)
     applied = []
-    for label, factory in CANONICALIZE_STAGES[: last_parallelize + 1]:
-        applied.extend((label, type(unit).__name__) for unit in factory() if unit.apply_pass(sdfg, {}) is not None)
+    for label, group in groupby(stages[: last_parallelize + 1], key=lambda item: item[0]):
+        units = [unit for stage_label, unit in group]
+        applied.extend((label, type(unit).__name__) for unit in units if unit.apply_pass(sdfg, {}) is not None)
         sdfg.validate()  # each stage boundary must preserve a valid SDFG
 
     assert applied, "not one stage through derive_parallelism rewrote anything"

@@ -1,5 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
-"""Strengthening tests for InductionVariableSubstitution.
+"""Strengthening tests for ClosedFormSubstitution.
 
 Every hunt here is the same one-sided assumption: the pass used to admit only ONE of the
 two legal answers about where an IV's value comes from, and refuse otherwise.
@@ -37,7 +37,7 @@ import pytest
 import dace
 from dace.properties import CodeBlock
 from dace.sdfg.state import ConditionalBlock, ControlFlowRegion, LoopRegion
-from dace.transformation.passes.canonicalize.induction_variable_substitution import InductionVariableSubstitution
+from dace.transformation.passes.canonicalize.induction_variable_substitution import ClosedFormSubstitution
 
 
 def _build_use_before_increment_sdfg(n: int) -> dace.SDFG:
@@ -116,7 +116,7 @@ def test_branch_uniform_hoist_use_before_increment():
     c = rng.random(n)
 
     sdfg = _build_use_before_increment_sdfg(n)
-    assert InductionVariableSubstitution().apply_pass(sdfg, {}) is not None, (
+    assert ClosedFormSubstitution().apply_pass(sdfg, {}) is not None, (
         "read-before-increment branch-uniform IV must be hoisted + closed, not refused"
     )
     sdfg.validate()
@@ -190,7 +190,7 @@ def test_unused_iv_is_liftable_not_ambiguous():
     b, c, d = rng.random(n), rng.random(n), rng.random(n + 1)
 
     sdfg = _build_unused_iv_sdfg()
-    assert InductionVariableSubstitution().apply_pass(sdfg, {}) is not None, (
+    assert ClosedFormSubstitution().apply_pass(sdfg, {}) is not None, (
         "an IV with NO body use must lift (either offset is correct), not be refused as ambiguous"
     )
     sdfg.validate()
@@ -254,7 +254,7 @@ def test_derived_iv_use_before_definition_lifts():
     b = np.random.default_rng(2).random(n)
 
     sdfg = _build_use_before_definition_sdfg("0")
-    assert InductionVariableSubstitution().apply_pass(sdfg, {}) is not None, (
+    assert ClosedFormSubstitution().apply_pass(sdfg, {}) is not None, (
         "use-before-definition derived IV with an agreeing seed must lift, not be refused"
     )
     sdfg.validate()
@@ -273,7 +273,7 @@ def test_derived_iv_use_before_definition_disagreeing_seed_refuses():
     b = np.random.default_rng(3).random(n)
 
     sdfg = _build_use_before_definition_sdfg("3")  # f(-1) == 0 != 3
-    assert InductionVariableSubstitution().apply_pass(sdfg, {}) is None, (
+    assert ClosedFormSubstitution().apply_pass(sdfg, {}) is None, (
         "a seed disagreeing with the lagged closed form must be refused, not lifted"
     )
     assert _carries_symbol(sdfg, "k"), "``k`` must stay loop-carried when the lift is refused"
@@ -337,7 +337,7 @@ def test_symbolic_start_and_stride_counter_lifts():
     b = np.random.default_rng(4).random(n)
 
     sdfg = _build_symbolic_stride_counter_sdfg()
-    assert InductionVariableSubstitution().apply_pass(sdfg, {}) is not None, (
+    assert ClosedFormSubstitution().apply_pass(sdfg, {}) is not None, (
         "a symbolic stride does not stop the counter having a closed form -- it must lift"
     )
     sdfg.validate()
@@ -418,7 +418,7 @@ def test_unconditional_data_iv_twin_lifts():
     b = np.random.default_rng(6).random(n)
 
     sdfg = _build_guarded_data_iv_sdfg(n, guarded=False)
-    assert InductionVariableSubstitution().apply_pass(sdfg, {}) is not None, (
+    assert ClosedFormSubstitution().apply_pass(sdfg, {}) is not None, (
         "the unconditional twin is the use-site expansion's shape and must lift"
     )
     sdfg.validate()
@@ -437,7 +437,7 @@ def test_conditional_data_iv_update_refuses():
     b = np.random.default_rng(5).random(n)
 
     sdfg = _build_guarded_data_iv_sdfg(n, guarded=True)
-    assert InductionVariableSubstitution().apply_pass(sdfg, {}) is None, (
+    assert ClosedFormSubstitution().apply_pass(sdfg, {}) is None, (
         "a conditionally-updated accumulator has no closed form in the loop variable -- must refuse"
     )
     sdfg.validate()

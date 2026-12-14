@@ -11,6 +11,7 @@ over Tile/Scalar/Symbol operands.
 import ast
 import copy
 import re
+from collections.abc import Iterable
 from enum import Enum
 from typing import Any, NamedTuple
 
@@ -418,6 +419,70 @@ def expression_names(expr: str) -> set[str]:
     return {node.id for node in ast.walk(ast.parse(expr, mode="eval")) if isinstance(node, ast.Name)}
 
 
+def match_binary_forms(
+    body: str, out_conn: str, a: str, b: str, ops: Iterable[str], allow_function_form: bool = True
+) -> tuple[str, str, str] | None:
+    """Match ``body`` against infix or function-form ``out_conn = lhs <op> rhs``; returns ``(lhs, rhs, op)``."""
+    pairs = ((a, b), (b, a)) if a != b else ((a, b),)
+    for op in ops:
+        for lhs, rhs in pairs:
+            if op in FUNCTION_FORM_BINOPS:
+                if not allow_function_form:
+                    continue
+                forms = tuple(
+                    form
+                    for name in call_spellings(op)
+                    for form in (f"{out_conn} = {name}({lhs}, {rhs})", f"{out_conn} = ({name}({lhs}, {rhs}))")
+                )
+            else:
+                forms = (f"{out_conn} = {lhs} {op} {rhs}", f"{out_conn} = ({lhs} {op} {rhs})")
+            if body in forms:
+                return lhs, rhs, op
+    return None
+
+
+def split_top_level(text: str, sep: str) -> tuple[str, str] | None:
+    """Split ``text`` at the first occurrence of ``sep`` outside parentheses; ``None`` if absent or either side empty."""
+    depth = 0
+    step = len(sep)
+    for i in range(len(text) - step + 1):
+        ch = text[i]
+        if ch == "(":
+            depth += 1
+        elif ch == ")":
+            depth -= 1
+        elif depth == 0 and text[i : i + step] == sep:
+            left, right = text[:i].strip(), text[i + step :].strip()
+            return (left, right) if left and right else None
+    return None
+
+
+def parse_unary_rhs(rhs: str, allow_not: bool = False) -> tuple[str, str] | None:
+    """Parse unary RHS ``cast(e)``, ``-e``, optional ``not e``, or ``op(e)`` into ``(op, operand)``."""
+    rhs = unwrapped(rhs.strip())
+    hit = _cast_call_inner(rhs)
+    if hit is not None:
+        return hit[0], hit[1]
+    if rhs.startswith("-"):
+        expr = unwrapped(rhs[1:].strip())
+        if expr:
+            return "neg", expr
+    if allow_not and rhs.startswith("not "):
+        expr = unwrapped(rhs[4:].strip())
+        if expr:
+            return "not", expr
+    for op in SUPPORTED_UNOPS:
+        if op in ("neg", "not"):
+            continue
+        for pref in (op, f"math.{op}", f"std::{op}"):
+            argument = call_argument(rhs, f"{pref}(")
+            if argument is not None:
+                expr = unwrapped(argument.strip())
+                if expr:
+                    return op, expr
+    return None
+
+
 class IteMatch(NamedTuple):
     """A ternary if-then-else tasklet: ``out_conn = cond ? then_arg : else_arg``.
 
@@ -594,47 +659,18 @@ class ConvertTaskletsToTileOps(ppl.Pass):
 
     def _detect_binop(self, tasklet: Tasklet) -> BinopMatch | None:
         # If ``tasklet`` is a simple binary ``_out = _a <op> _b`` body, return ``(out_conn, a_conn, b_conn, op)``.
-        if len(tasklet.out_connectors) != 1:
+        if len(tasklet.out_connectors) != 1 or len(tasklet.in_connectors) not in (1, 2):
             return None
-        if len(tasklet.in_connectors) == 1:
-            # Same-connector-twice shape: ``_out = _a <op> _a``.
-            body = stripped_tasklet_body(tasklet)
-            out_conn = next(iter(tasklet.out_connectors))
-            a_conn = next(iter(tasklet.in_connectors))
-            body = normalize_python_tasklet_body(body)
-            if body is None:
-                return None
-            for op in _SUPPORTED_BINOPS:
-                if op in FUNCTION_FORM_BINOPS:
-                    continue
-                for form in (f"{out_conn} = {a_conn} {op} {a_conn}", f"{out_conn} = ({a_conn} {op} {a_conn})"):
-                    if body == form:
-                        return BinopMatch(out_conn, a_conn, a_conn, op)
-            return None
-        if len(tasklet.in_connectors) != 2:
-            return None
-        body = stripped_tasklet_body(tasklet)
-        out_conn = next(iter(tasklet.out_connectors))
-        in_conns = list(tasklet.in_connectors)
-        body = normalize_python_tasklet_body(body)
+        body = normalize_python_tasklet_body(stripped_tasklet_body(tasklet))
         if body is None:
             return None
-        # Try every op against both operand orderings. DaCe wraps the RHS in parens
-        # (``_o = (_a + _b)``); accept both. Function-form ops use ``op(a, b)`` (this
-        # covers ``pow`` / ``ipow``); ``**`` keeps the bare-operator infix case for the
-        # non-literal-integer exponents PowerOperatorExpansion deliberately leaves alone.
-        for op in _SUPPORTED_BINOPS:
-            for a, b in (in_conns, list(reversed(in_conns))):
-                if op in FUNCTION_FORM_BINOPS:
-                    forms = tuple(f"{out_conn} = {name}({a}, {b})" for name in call_spellings(op))
-                    forms += tuple(f"{out_conn} = ({name}({a}, {b}))" for name in call_spellings(op))
-                elif op == "**":
-                    forms = (f"{out_conn} = {a} ** {b}", f"{out_conn} = ({a} ** {b})")
-                else:
-                    forms = (f"{out_conn} = {a} {op} {b}", f"{out_conn} = ({a} {op} {b})")
-                if body in forms:
-                    return BinopMatch(out_conn, a, b, op)
-        return None
+        out_conn = next(iter(tasklet.out_connectors))
+        in_conns = list(tasklet.in_connectors)
+        a_conn, b_conn = (in_conns[0], in_conns[0]) if len(in_conns) == 1 else (in_conns[0], in_conns[1])
+        hit = match_binary_forms(
+            body, out_conn, a_conn, b_conn, _SUPPORTED_BINOPS, allow_function_form=len(in_conns) == 2
+        )
+        return BinopMatch(out_conn, hit[0], hit[1], hit[2]) if hit is not None else None
 
     def _detect_fma(self, tasklet: Tasklet) -> FmaMatch | None:
         # If ``tasklet`` is a fused multiply-add ``__out = fma(__a, __b, __c)`` over three data connectors, return
@@ -866,31 +902,8 @@ class ConvertTaskletsToTileOps(ppl.Pass):
             return None
         body = stripped_tasklet_body(tasklet)
         out_conn = next(iter(tasklet.out_connectors))
-        rhs = body[len(f"{out_conn} = ") :]
-        rhs = unwrapped(rhs)
-        # Explicit dtype cast ``_o = dace.float64(<expr>)`` -> TileUnop kind_a=Symbol,
-        # op = the dtype name.
-        hit = _cast_call_inner(rhs)
-        if hit is not None:
-            return out_conn, hit[0], hit[1]
-        # Negation: ``_o = -<expr>`` / ``_o = (- <expr>)``.
-        if rhs.startswith("-"):
-            expr = rhs[1:].strip()
-            expr = unwrapped(expr)
-            if expr:
-                return out_conn, "neg", expr
-        # Function-form: ``_o = <op>(<expr>)`` (DaCe may wrap the argument in extra parens).
-        for op in SUPPORTED_UNOPS:
-            if op == "neg":
-                continue
-            for pref in (op, f"math.{op}", f"std::{op}"):
-                argument = call_argument(rhs, f"{pref}(")
-                if argument is not None:
-                    expr = argument.strip()
-                    expr = unwrapped(expr)
-                    if expr:
-                        return out_conn, op, expr
-        return None
+        hit = parse_unary_rhs(body[len(f"{out_conn} = ") :], allow_not=False)
+        return (out_conn, hit[0], hit[1]) if hit is not None else None
 
     def _detect_binop_with_two_symbols(self, tasklet: Tasklet) -> TwoSymbolsBinopMatch | None:
         # If ``tasklet`` is a 0-in-connector binary symbol body (``_o = <expr_a> <op> <expr_b>`` or ``_o =
@@ -899,52 +912,20 @@ class ConvertTaskletsToTileOps(ppl.Pass):
             return None
         body = stripped_tasklet_body(tasklet)
         out_conn = next(iter(tasklet.out_connectors))
-        rhs = body[len(f"{out_conn} = ") :]
-        rhs = unwrapped(rhs)
+        rhs = unwrapped(body[len(f"{out_conn} = ") :])
         for op in _SUPPORTED_BINOPS:
             if op in FUNCTION_FORM_BINOPS:
                 for prefix in tuple(f"{name}(" for name in call_spellings(op)):
                     argument = call_argument(rhs, prefix)
                     if argument is None:
                         continue
-                    inner = argument
-                    # Split on the top-level comma (both exprs paren/identifier-shaped).
-                    depth = 0
-                    split_idx = -1
-                    for i, ch in enumerate(inner):
-                        if ch == "(":
-                            depth += 1
-                        elif ch == ")":
-                            depth -= 1
-                        elif ch == "," and depth == 0:
-                            split_idx = i
-                            break
-                    if split_idx >= 0:
-                        expr_a = inner[:split_idx].strip()
-                        expr_b = inner[split_idx + 1 :].strip()
-                        if expr_a and expr_b:
-                            return TwoSymbolsBinopMatch(out_conn, op, expr_a, expr_b)
+                    parts = split_top_level(argument, ",")
+                    if parts is not None:
+                        return TwoSymbolsBinopMatch(out_conn, op, parts[0], parts[1])
             else:
-                sep = f" {op} "
-                if sep not in rhs:
-                    continue
-                # Top-level split on the op (skip nested exprs).
-                depth = 0
-                split_idx = -1
-                token_len = len(sep)
-                for i in range(len(rhs) - token_len + 1):
-                    if rhs[i] == "(":
-                        depth += 1
-                    elif rhs[i] == ")":
-                        depth -= 1
-                    elif depth == 0 and rhs[i : i + token_len] == sep:
-                        split_idx = i
-                        break
-                if split_idx >= 0:
-                    expr_a = rhs[:split_idx].strip()
-                    expr_b = rhs[split_idx + token_len :].strip()
-                    if expr_a and expr_b:
-                        return TwoSymbolsBinopMatch(out_conn, op, expr_a, expr_b)
+                parts = split_top_level(rhs, f" {op} ")
+                if parts is not None:
+                    return TwoSymbolsBinopMatch(out_conn, op, parts[0], parts[1])
         return None
 
     def _detect_unop(self, tasklet: Tasklet) -> tuple[str, str, str] | None:
@@ -955,36 +936,11 @@ class ConvertTaskletsToTileOps(ppl.Pass):
         body = stripped_tasklet_body(tasklet)
         out_conn = next(iter(tasklet.out_connectors))
         a_conn = next(iter(tasklet.in_connectors))
-        # Explicit dtype cast ``_o = dace.float64(_a)`` -> TileUnop whose op IS the dtype
-        # name. DaCe may wrap the RHS in an extra paren layer; try as-is and stripped.
-        rhs = body[len(f"{out_conn} = ") :].strip()
-        for cand in (rhs, unwrapped(rhs) if call_argument(rhs, "(") is not None else None):
-            if not cand:
-                continue
-            hit = _cast_call_inner(cand)
-            if hit is not None and hit[1] == a_conn:
-                return out_conn, a_conn, hit[0]
-        # Negation: ``_o = -_a`` / ``(-_a)`` / ``(- _a)`` (DaCe may space the unary minus).
-        for form in (f"{out_conn} = -{a_conn}", f"{out_conn} = (-{a_conn})", f"{out_conn} = (- {a_conn})"):
-            if body == form:
-                return out_conn, a_conn, "neg"
-        # Logical NOT: Python ``not _a`` (keyword, not call). ``SameWriteSetIfElseToITECFG``
-        # emits ``_o = (not _c_0)`` -> per-lane TileUnop(op='!'). Body is Python, so only
-        # ``not`` appears (never C ``!``).
-        for form in (f"{out_conn} = not {a_conn}", f"{out_conn} = (not {a_conn})"):
-            if body == form:
-                return out_conn, a_conn, "not"
-        # Function-call ops: ``abs(_a)`` / ``math.exp(_a)`` / etc. Accept bare name and
-        # ``math.`` / ``std::`` prefixes (in case RemoveMathCall didn't run / wasn't needed).
-        for op in SUPPORTED_UNOPS:
-            if op in ("neg", "not"):
-                continue
-            prefixes = (op, f"math.{op}", f"std::{op}")
-            for pref in prefixes:
-                for form in (f"{out_conn} = {pref}({a_conn})", f"{out_conn} = ({pref}({a_conn}))"):
-                    if body == form:
-                        return out_conn, a_conn, op
-        return None
+        prefix = f"{out_conn} = "
+        if not body.startswith(prefix):
+            return None
+        hit = parse_unary_rhs(body[len(prefix) :], allow_not=True)
+        return (out_conn, a_conn, hit[0]) if hit is not None and hit[1] == a_conn else None
 
     def _operand_kind(self, inner_state: SDFGState, edge: MultiConnectorEdge[Memlet]) -> str:
         # Classify the lib-node operand kind from the source descriptor (design 6.5): Scalar / length-1 Array source ->
@@ -1014,35 +970,13 @@ class ConvertTaskletsToTileOps(ppl.Pass):
         out_conn = next(iter(tasklet.out_connectors))
         if out_conn not in tasklet.in_connectors:
             return None
-        # The "other" in-connector is the tile-shape input feeding the reduction.
         other_conns = [c for c in tasklet.in_connectors if c != out_conn]
         if len(other_conns) != 1:
             return None
-        other_conn = other_conns[0]
-        body = stripped_tasklet_body(tasklet)
-        for op in _SUPPORTED_REDUCE_OPS:
-            if op in FUNCTION_FORM_BINOPS:
-                forms = tuple(
-                    f"{out_conn} = {name}({x}, {y})"
-                    for name in call_spellings(op)
-                    for x, y in ((out_conn, other_conn), (other_conn, out_conn))
-                )
-                forms += tuple(
-                    f"{out_conn} = ({name}({x}, {y}))"
-                    for name in call_spellings(op)
-                    for x, y in ((out_conn, other_conn), (other_conn, out_conn))
-                )
-                forms += ()
-            else:
-                forms = (
-                    f"{out_conn} = {out_conn} {op} {other_conn}",
-                    f"{out_conn} = ({out_conn} {op} {other_conn})",
-                    f"{out_conn} = {other_conn} {op} {out_conn}",
-                    f"{out_conn} = ({other_conn} {op} {out_conn})",
-                )
-            if body in forms:
-                return out_conn, other_conn, op
-        return None
+        hit = match_binary_forms(
+            stripped_tasklet_body(tasklet), out_conn, out_conn, other_conns[0], _SUPPORTED_REDUCE_OPS
+        )
+        return (out_conn, other_conns[0], hit[2]) if hit is not None else None
 
     def _detect_augassign_reduction(self, inner_state: SDFGState, tasklet: Tasklet) -> tuple[str, str, str] | None:
         # Recognize the standard ``WCRToAugAssign`` reduction ``__out = __in1 op __in2``.
@@ -1052,28 +986,10 @@ class ConvertTaskletsToTileOps(ppl.Pass):
         if out_conn in tasklet.in_connectors:
             return None  # same-connector RMW -> _detect_reduction owns it
         a, b = list(tasklet.in_connectors)
-        body = stripped_tasklet_body(tasklet)
-        matched_op = None
-        for op in _SUPPORTED_REDUCE_OPS:
-            if op in FUNCTION_FORM_BINOPS:
-                forms = tuple(
-                    f"{out_conn} = {name}({x}, {y})" for name in call_spellings(op) for x, y in ((a, b), (b, a))
-                )
-                forms += tuple(
-                    f"{out_conn} = ({name}({x}, {y}))" for name in call_spellings(op) for x, y in ((a, b), (b, a))
-                )
-            else:
-                forms = (
-                    f"{out_conn} = {a} {op} {b}",
-                    f"{out_conn} = ({a} {op} {b})",
-                    f"{out_conn} = {b} {op} {a}",
-                    f"{out_conn} = ({b} {op} {a})",
-                )
-            if body in forms:
-                matched_op = op
-                break
-        if matched_op is None:
+        hit = match_binary_forms(stripped_tasklet_body(tasklet), out_conn, a, b, _SUPPORTED_REDUCE_OPS)
+        if hit is None:
             return None
+        matched_op = hit[2]
         out_edges = data_out_edges(inner_state, tasklet)
         in_edges = data_in_edges(inner_state, tasklet)
         if len(out_edges) != 1 or a not in in_edges or b not in in_edges:
@@ -1543,7 +1459,7 @@ class ConvertTaskletsToTileOps(ppl.Pass):
                 an = self._materialise_symbol_to_tile(inner_state, arg, iter_vars, out_edge)
                 return "Tile", None, (an, None, dace.Memlet(f"{an.data}[{subset}]"))
             edge = in_edges[arg]
-            if self._is_scalar_or_len1_source(inner_state, edge):
+            if is_scalar_or_len1_source(inner_state, edge):
                 bname = self._broadcast_scalar_to_tile(inner_state, edge, dtype=out_dtype)
                 ban = next(n for n in inner_state.nodes() if isinstance(n, AccessNode) and n.data == bname)
                 return "Tile", None, (ban, None, dace.Memlet(f"{bname}[{subset}]"))
@@ -1571,7 +1487,7 @@ class ConvertTaskletsToTileOps(ppl.Pass):
             # comparison like ``FLAG > 0``) is broadcast to a full bool tile (design 7.5) --
             # TileITE's pure expansion expects one.
             cond_edge = in_edges[cond_arg]
-            if self._is_scalar_or_len1_source(inner_state, cond_edge):
+            if is_scalar_or_len1_source(inner_state, cond_edge):
                 broadcast_name = self._broadcast_scalar_to_tile(inner_state, cond_edge, dtype=dace.bool_)
                 existing = next(
                     (n for n in inner_state.nodes() if isinstance(n, AccessNode) and n.data == broadcast_name), None
@@ -1692,7 +1608,7 @@ class ConvertTaskletsToTileOps(ppl.Pass):
 
     def _resolve_cond_tile(self, inner_state: SDFGState, cond_edge: MultiConnectorEdge[Memlet]) -> AccessNode:
         # Resolve the masked-write condition to a ``widths``-shaped bool tile AccessNode.
-        if self._is_scalar_or_len1_source(inner_state, cond_edge):
+        if is_scalar_or_len1_source(inner_state, cond_edge):
             bname = self._broadcast_scalar_to_tile(inner_state, cond_edge, dtype=dace.bool_)
             existing = next((n for n in inner_state.nodes() if isinstance(n, AccessNode) and n.data == bname), None)
             return existing if existing is not None else inner_state.add_access(bname)
@@ -1704,11 +1620,6 @@ class ConvertTaskletsToTileOps(ppl.Pass):
             store.has_mask = True
             store.add_in_connector("_mask")
         self._wire_mask(inner_state, store, cond_an)
-
-    def _is_scalar_or_len1_source(self, inner_state: SDFGState, edge: MultiConnectorEdge[Memlet]) -> bool:
-        # Return True when ``edge.src`` reads a Scalar or length-1 Array (the "scalar" side of the
-        # transients-are-full-tile-or-scalar invariant).
-        return is_scalar_or_len1_source(inner_state, edge)
 
     def _broadcast_scalar_to_tile(
         self, inner_state: SDFGState, src_edge: MultiConnectorEdge[Memlet], dtype: dtypes.typeclass
@@ -1785,6 +1696,31 @@ class ConvertTaskletsToTileOps(ppl.Pass):
         inner_state.add_edge(tasklet, "_out", out_an, None, Memlet(f"{arr_name}[{out_subset}]"))
         return arr_name
 
+    def finish_tasklet_conversion(
+        self,
+        inner_state: SDFGState,
+        tasklet: Tasklet,
+        lib_node: LibraryNode,
+        out_conn: str,
+        in_edges: dict[str, MultiConnectorEdge[Memlet]],
+        out_edges: list[MultiConnectorEdge[Memlet]],
+        mask_an: AccessNode | None,
+    ) -> bool:
+        """Wire ``lib_node``'s mask and output, remove ``tasklet`` and its edges, and reanchor order edges."""
+        out_edge = out_edges[0]
+        self._wire_mask(inner_state, lib_node, mask_an)
+        if self._ensure_output_widened(inner_state, out_edge, lib_node):
+            subset_str = ", ".join(f"0:{w}" for w in self.body_widths)
+            out_memlet = dace.Memlet(f"{out_edge.dst.data}[{subset_str}]")
+        else:
+            out_memlet = dace.Memlet.from_memlet(out_edge.data)
+        inner_state.add_edge(lib_node, out_conn, out_edge.dst, out_edge.dst_conn, out_memlet)
+        for edge in list(in_edges.values()) + out_edges:
+            inner_state.remove_edge(edge)
+        reanchor_order_edges(inner_state, tasklet, lib_node)
+        inner_state.remove_node(tasklet)
+        return True
+
     def _convert_binop(self, inner_state: SDFGState, tasklet: Tasklet, detected: BinopMatch) -> bool:
         out_conn, a_conn, b_conn, op = detected
         # A two-tile power ``a ** b`` has a per-lane (runtime) exponent -- not a provable
@@ -1831,25 +1767,9 @@ class ConvertTaskletsToTileOps(ppl.Pass):
             has_mask=mask_an is not None,
         )
         inner_state.add_node(binop)
-        self._wire_mask(inner_state, binop, mask_an)
         inner_state.add_edge(a_edge.src, a_edge.src_conn, binop, "_a", dace.Memlet.from_memlet(a_edge.data))
         inner_state.add_edge(b_edge.src, b_edge.src_conn, binop, "_b", dace.Memlet.from_memlet(b_edge.data))
-        _was_widened = self._ensure_output_widened(inner_state, out_edge, binop)
-
-        if _was_widened:
-            _subset_str = ", ".join(f"0:{w}" for w in self.body_widths)
-
-            _out_memlet = dace.Memlet(f"{out_edge.dst.data}[{_subset_str}]")
-
-        else:
-            _out_memlet = dace.Memlet.from_memlet(out_edge.data)
-
-        inner_state.add_edge(binop, "_c", out_edge.dst, out_edge.dst_conn, _out_memlet)
-        for edge in list(in_edges.values()) + out_edges:
-            inner_state.remove_edge(edge)
-        reanchor_order_edges(inner_state, tasklet, binop)
-        inner_state.remove_node(tasklet)
-        return True
+        return self.finish_tasklet_conversion(inner_state, tasklet, binop, "_c", in_edges, out_edges, mask_an)
 
     def _convert_fma(self, inner_state: SDFGState, tasklet: Tasklet, detected: FmaMatch) -> bool:
         # Replace a ``__out = fma(__a, __b, __c)`` tasklet with a :class:`TileFMA` node (``a*b + c``).
@@ -1887,22 +1807,10 @@ class ConvertTaskletsToTileOps(ppl.Pass):
             has_mask=mask_an is not None,
         )
         inner_state.add_node(fma)
-        self._wire_mask(inner_state, fma, mask_an)
         inner_state.add_edge(a_edge.src, a_edge.src_conn, fma, "_a", dace.Memlet.from_memlet(a_edge.data))
         inner_state.add_edge(b_edge.src, b_edge.src_conn, fma, "_b", dace.Memlet.from_memlet(b_edge.data))
         inner_state.add_edge(c_edge.src, c_edge.src_conn, fma, "_c", dace.Memlet.from_memlet(c_edge.data))
-        _was_widened = self._ensure_output_widened(inner_state, out_edge, fma)
-        if _was_widened:
-            _subset_str = ", ".join(f"0:{w}" for w in self.body_widths)
-            _out_memlet = dace.Memlet(f"{out_edge.dst.data}[{_subset_str}]")
-        else:
-            _out_memlet = dace.Memlet.from_memlet(out_edge.data)
-        inner_state.add_edge(fma, "_o", out_edge.dst, out_edge.dst_conn, _out_memlet)
-        for edge in list(in_edges.values()) + out_edges:
-            inner_state.remove_edge(edge)
-        reanchor_order_edges(inner_state, tasklet, fma)
-        inner_state.remove_node(tasklet)
-        return True
+        return self.finish_tasklet_conversion(inner_state, tasklet, fma, "_o", in_edges, out_edges, mask_an)
 
     def _classify_power_op(
         self,
@@ -1944,7 +1852,6 @@ class ConvertTaskletsToTileOps(ppl.Pass):
         out_edges = data_out_edges(inner_state, tasklet)
         if a_conn not in in_edges or not out_edges:
             return False
-        out_edge = out_edges[0]
         a_edge = in_edges[a_conn]
         # A power keeps its ``**`` (or ``pow``) form until here; classify it per operand from
         # the base dtype + exponent -- integer base & integer exponent -> ``ipow`` (exact
@@ -1982,23 +1889,7 @@ class ConvertTaskletsToTileOps(ppl.Pass):
             inner_state.add_edge(a_edge.src, a_edge.src_conn, binop, "_b", dace.Memlet.from_memlet(a_edge.data))
             if sym_kind == "Tile":
                 self._wire_materialised_tile(inner_state, binop, "_a", sym_an_name)
-        self._wire_mask(inner_state, binop, mask_an)
-        _was_widened = self._ensure_output_widened(inner_state, out_edge, binop)
-
-        if _was_widened:
-            _subset_str = ", ".join(f"0:{w}" for w in self.body_widths)
-
-            _out_memlet = dace.Memlet(f"{out_edge.dst.data}[{_subset_str}]")
-
-        else:
-            _out_memlet = dace.Memlet.from_memlet(out_edge.data)
-
-        inner_state.add_edge(binop, "_c", out_edge.dst, out_edge.dst_conn, _out_memlet)
-        for edge in list(in_edges.values()) + out_edges:
-            inner_state.remove_edge(edge)
-        reanchor_order_edges(inner_state, tasklet, binop)
-        inner_state.remove_node(tasklet)
-        return True
+        return self.finish_tasklet_conversion(inner_state, tasklet, binop, "_c", in_edges, out_edges, mask_an)
 
     def _wire_materialised_tile(
         self, inner_state: SDFGState, lib_node: LibraryNode, dst_conn: str, tile_name: str
@@ -2080,7 +1971,6 @@ class ConvertTaskletsToTileOps(ppl.Pass):
         out_edges = data_out_edges(inner_state, tasklet)
         if not out_edges:
             return False
-        out_edge = out_edges[0]
         sym_kind, sym_expr, sym_an_name = self._resolve_symbol_operand(inner_state, symbol_expr, iter_vars)
         # Mask-when-partial.
         mask_an = self._find_mask_an(inner_state)
@@ -2095,23 +1985,7 @@ class ConvertTaskletsToTileOps(ppl.Pass):
         inner_state.add_node(unop)
         if sym_kind == "Tile":
             self._wire_materialised_tile(inner_state, unop, "_a", sym_an_name)
-        self._wire_mask(inner_state, unop, mask_an)
-        _was_widened = self._ensure_output_widened(inner_state, out_edge, unop)
-
-        if _was_widened:
-            _subset_str = ", ".join(f"0:{w}" for w in self.body_widths)
-
-            _out_memlet = dace.Memlet(f"{out_edge.dst.data}[{_subset_str}]")
-
-        else:
-            _out_memlet = dace.Memlet.from_memlet(out_edge.data)
-
-        inner_state.add_edge(unop, "_c", out_edge.dst, out_edge.dst_conn, _out_memlet)
-        for edge in out_edges:
-            inner_state.remove_edge(edge)
-        reanchor_order_edges(inner_state, tasklet, unop)
-        inner_state.remove_node(tasklet)
-        return True
+        return self.finish_tasklet_conversion(inner_state, tasklet, unop, "_c", {}, out_edges, mask_an)
 
     def _convert_binop_with_two_symbols(
         self, inner_state: SDFGState, tasklet: Tasklet, detected: TwoSymbolsBinopMatch, iter_vars: tuple[str, ...]
@@ -2121,7 +1995,6 @@ class ConvertTaskletsToTileOps(ppl.Pass):
         out_edges = data_out_edges(inner_state, tasklet)
         if not out_edges:
             return False
-        out_edge = out_edges[0]
         kind_a, sym_expr_a, an_a = self._resolve_symbol_operand(inner_state, expr_a_str, iter_vars)
         kind_b, sym_expr_b, an_b = self._resolve_symbol_operand(inner_state, expr_b_str, iter_vars)
         # Mask-when-partial.
@@ -2141,23 +2014,7 @@ class ConvertTaskletsToTileOps(ppl.Pass):
             self._wire_materialised_tile(inner_state, binop, "_a", an_a)
         if kind_b == "Tile":
             self._wire_materialised_tile(inner_state, binop, "_b", an_b)
-        self._wire_mask(inner_state, binop, mask_an)
-        _was_widened = self._ensure_output_widened(inner_state, out_edge, binop)
-
-        if _was_widened:
-            _subset_str = ", ".join(f"0:{w}" for w in self.body_widths)
-
-            _out_memlet = dace.Memlet(f"{out_edge.dst.data}[{_subset_str}]")
-
-        else:
-            _out_memlet = dace.Memlet.from_memlet(out_edge.data)
-
-        inner_state.add_edge(binop, "_c", out_edge.dst, out_edge.dst_conn, _out_memlet)
-        for edge in out_edges:
-            inner_state.remove_edge(edge)
-        reanchor_order_edges(inner_state, tasklet, binop)
-        inner_state.remove_node(tasklet)
-        return True
+        return self.finish_tasklet_conversion(inner_state, tasklet, binop, "_c", {}, out_edges, mask_an)
 
     def _convert_unop(self, inner_state: SDFGState, tasklet: Tasklet, detected: tuple[str, str, str]) -> bool:
         out_conn, a_conn, op = detected
@@ -2165,7 +2022,6 @@ class ConvertTaskletsToTileOps(ppl.Pass):
         out_edges = data_out_edges(inner_state, tasklet)
         if a_conn not in in_edges or not out_edges:
             return False
-        out_edge = out_edges[0]
         a_edge = in_edges[a_conn]
         kind_a = self._operand_kind(inner_state, a_edge)
         # Output transient shape is pre-determined by WidenAccesses.
@@ -2179,24 +2035,8 @@ class ConvertTaskletsToTileOps(ppl.Pass):
             has_mask=mask_an is not None,
         )
         inner_state.add_node(unop)
-        self._wire_mask(inner_state, unop, mask_an)
         inner_state.add_edge(a_edge.src, a_edge.src_conn, unop, "_a", dace.Memlet.from_memlet(a_edge.data))
-        _was_widened = self._ensure_output_widened(inner_state, out_edge, unop)
-
-        if _was_widened:
-            _subset_str = ", ".join(f"0:{w}" for w in self.body_widths)
-
-            _out_memlet = dace.Memlet(f"{out_edge.dst.data}[{_subset_str}]")
-
-        else:
-            _out_memlet = dace.Memlet.from_memlet(out_edge.data)
-
-        inner_state.add_edge(unop, "_c", out_edge.dst, out_edge.dst_conn, _out_memlet)
-        for edge in list(in_edges.values()) + out_edges:
-            inner_state.remove_edge(edge)
-        reanchor_order_edges(inner_state, tasklet, unop)
-        inner_state.remove_node(tasklet)
-        return True
+        return self.finish_tasklet_conversion(inner_state, tasklet, unop, "_c", in_edges, out_edges, mask_an)
 
     def _convert_inner(self, inner_sdfg: SDFG, iter_vars: tuple[str, ...]) -> int:
         # Walk every state of ``inner_sdfg`` and convert recognised tasklets.

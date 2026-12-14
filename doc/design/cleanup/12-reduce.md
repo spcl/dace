@@ -93,12 +93,14 @@ recognizer it replaces; pipeline call sites become pre-steps inside it:
 | S5 | CarriedAccumulationToWCR | ARRAY_REDUCE | `pipeline.py:876` |
 | S6 | LiftLoopCarriedReduction | ARRAY_REDUCE (keep its symbolic-trip-count refusal) | `recognize.py:53` |
 | S7 | LoopToConditionalReduce | MASKED_REDUCE | `recognize.py:52` |
-| S8 | MaskGuardedAccumulation | MASKED_REDUCE | `recognize.py:67` |
+| S8 | MaskGuardedAccumulation | MASKED_REDUCE | `recognize.py:67` | **DONE:** the mask helper is `masked.py`; both the pre-contraction phase and the reduction family use `LiftReductions`, and the old pass class/module are deleted. |
 | S9 | LoopToReduce + AccumulatorCopyChainToWCR | REDUCE | `recognize.py:48`, `pipeline.py:861` |
-| S10 | ArgMaxLift | ARG_REDUCE (tie rule = a field of the row) | `recognize.py:51` |
-| S11 | LiftBreakToFindFirst | FIND_FIRST | `pipeline.py:656` |
+| S10 | ArgMaxLift | ARG_REDUCE (tie rule = a field of the row) | `recognize.py:51` | **BLOCKED / NOT ACCEPTED:** `LiftReductions` owns `tie_break` and the `ARG_REDUCTIONS` phase; the old pass class is deleted and its implementation is the internal `ArgReductionLift` mixed into `LiftReductions`. Blocked until the unchanged species-sort focused group is 143/143 and the current-byte gates pass on the final bytes. |
+| S11 | LiftBreakToFindFirst | FIND_FIRST | `pipeline.py:656` | **DONE:** `FindFirstLift` is a helper of `LiftReductions`; the ingest phase and family default share it, and the old pass class/module are deleted. |
 
-S10 keeps `tests/canonicalize/arg_max_lift_index_offset_test.py` and `canonicalize_arg_max_lift_test.py` unchanged.
+S10 re-points every direct pass use in `tests/canonicalize/arg_max_lift_index_offset_test.py`,
+`canonicalize_arg_max_lift_test.py`, and `strengthen_arg_max_lift_test.py` to `LiftReductions` with the
+`ARG_REDUCTIONS` phase. Matcher-only and static-helper assertions stay intact.
 Warning for S6-S9: `recognize.recurrence_recognizers()` indexes its list by position (commenting one out raised
 `IndexError` on `recurrences[5]` on 12-09). Replace entries, never only remove them, and fix the indices in the same
 commit.

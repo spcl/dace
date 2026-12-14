@@ -16,7 +16,7 @@ from dace.sdfg import nodes
 from dace.sdfg.dealias import convert_legacy_nested_sdfgs
 from dace.sdfg.state import ConditionalBlock, ControlFlowRegion, LoopRegion
 from dace.transformation import pass_pipeline as ppl
-from dace.transformation.dataflow import MapExpansion, MapFusion, MapFusionVertical
+from dace.transformation.dataflow import MapExpansion, MapFusionVertical
 from dace.transformation.dataflow.map_fusion_helper import is_node_reachable_from
 from dace.transformation.passes import FuseMaps
 from dace.transformation.passes.dead_dataflow_elimination import DeadDataflowElimination
@@ -533,6 +533,76 @@ def test_fusion_with_empty_memlet():
     compile_and_run_sdfg(sdfg, A=A, B=B, out=val, N=1024)
     ref = A @ B
     assert np.allclose(val[0], ref)
+
+
+def test_fusion_of_seeded_reduction_preserves_copy_out_numerics():
+    """A seeded reduction's plain copy-out remains numerically correct after producer fusion.
+
+    This is the ``LoopToReduce``/``LoopToMap`` shape: the inner MapExit has a WCR IN edge and a plain
+    OUT edge into the seed-initialized private scalar. Propagation derives WCR for that OUT edge too;
+    the enclosing Map still privatizes the scalar and initializes it on every iteration.
+    """
+    sdfg = dace.SDFG("fusion_of_seeded_reduction")
+    sdfg.add_array("a", (3, 4), dace.float64)
+    sdfg.add_array("out", (3,), dace.float64)
+    sdfg.add_array("tmp", (3, 4), dace.float64, transient=True)
+    sdfg.add_scalar("_priv_out", dace.float64, transient=True)
+    state = sdfg.add_state(is_start_block=True)
+
+    outer_entry, outer_exit = state.add_map("outer", {"i": "0:3"})
+    a = state.add_read("a")
+    state.add_edge(a, None, outer_entry, "IN_a", dace.Memlet("a[0:3, 0:4]"))
+    outer_entry.add_scope_connectors("a")
+    outer_exit.add_scope_connectors("out")
+    state.add_edge(outer_exit, "OUT_out", state.add_write("out"), None, dace.Memlet("out[0:3]"))
+
+    private_seed = state.add_access("_priv_out")
+    seed = state.add_tasklet("seed", {}, {"_out": None}, "_out = 5.0")
+    state.add_nedge(outer_entry, seed, dace.Memlet())
+    state.add_edge(seed, "_out", private_seed, None, dace.Memlet("_priv_out[0]"))
+
+    producer_entry, producer_exit = state.add_map("producer", {"j": "0:4"})
+    producer = state.add_tasklet("produce", {"_a": None}, {"_tmp": None}, "_tmp = _a * _a")
+    state.add_edge(outer_entry, "OUT_a", producer_entry, "IN_a", dace.Memlet("a[i, 0:4]"))
+    producer_entry.add_scope_connectors("a")
+    state.add_edge(producer_entry, "OUT_a", producer, "_a", dace.Memlet("a[i, j]"))
+    state.add_edge(producer, "_tmp", producer_exit, "IN_tmp", dace.Memlet("tmp[i, j]"))
+    producer_exit.add_scope_connectors("tmp")
+    tmp = state.add_access("tmp")
+    state.add_edge(producer_exit, "OUT_tmp", tmp, None, dace.Memlet("tmp[i, 0:4]"))
+
+    reduce_entry, reduce_exit = state.add_map("reduce", {"j": "0:4"})
+    reduce = state.add_tasklet("reduce", {"_a": None, "_tmp": None}, {"_priv": None}, "_priv = _tmp + 0 * _a")
+    outer_entry.add_in_connector("IN_a_reduce")
+    state.add_edge(state.add_read("a"), None, outer_entry, "IN_a_reduce", dace.Memlet("a[0:3, 0:4]"))
+    outer_entry.add_out_connector("OUT_a_reduce")
+    state.add_edge(outer_entry, "OUT_a_reduce", reduce_entry, "IN_a_reduce", dace.Memlet("a[i, 0:4]"))
+    reduce_entry.add_scope_connectors("a_reduce")
+    state.add_edge(reduce_entry, "OUT_a_reduce", reduce, "_a", dace.Memlet("a[i, j]"))
+    state.add_edge(tmp, None, reduce_entry, "IN_tmp", dace.Memlet("tmp[i, 0:4]"))
+    reduce_entry.add_scope_connectors("tmp")
+    state.add_edge(reduce_entry, "OUT_tmp", reduce, "_tmp", dace.Memlet("tmp[i, j]"))
+    state.add_nedge(private_seed, reduce_entry, dace.Memlet())
+    wcr = "lambda a, b: a + b"
+    state.add_edge(reduce, "_priv", reduce_exit, "IN__priv_out", dace.Memlet("_priv_out[0]", wcr=wcr))
+    reduce_exit.add_scope_connectors("_priv_out")
+    private_result = state.add_access("_priv_out")
+    state.add_edge(reduce_exit, "OUT__priv_out", private_result, None, dace.Memlet("_priv_out[0]"))
+    state.add_edge(private_result, None, outer_exit, "IN_out", dace.Memlet("out[i]", other_subset="0"))
+    sdfg.validate()
+
+    a_value = np.arange(12, dtype=np.float64).reshape(3, 4) + 1
+    expected = 5 + (a_value * a_value).sum(axis=1)
+    out = np.zeros(3)
+    compile_and_run_sdfg(sdfg, a=a_value, out=out)
+    assert np.array_equal(out, expected)
+
+    assert sdfg.apply_transformations(MapFusionVertical(), validate_all=True) == 1
+    propagated = next(edge for edge in state.out_edges(reduce_exit) if edge.dst is private_result)
+    assert propagated.data.wcr == wcr
+    out[:] = 0
+    compile_and_run_sdfg(sdfg, a=a_value, out=out)
+    assert np.array_equal(out, expected)
 
 
 def test_fusion_with_nested_sdfg_0():
@@ -4051,11 +4121,6 @@ def test_fusion_keeps_ordering_that_ran_through_the_intermediate():
     assert np.allclose(res["B"], (a + 1.0) * 2.0), "fusing changed the result"
 
 
-def test_map_fusion_is_deprecated() -> None:
-    with pytest.deprecated_call(match="MapFusion is deprecated"):
-        MapFusion()
-
-
 def test_map_fusion_refuses_a_nested_producer_updating_the_whole_intermediate_in_place():
     """The first Map's nested SDFG adds 1 to all of ``x`` in every iteration, through an in and out connector
     claiming the whole array. The second Map's iteration ``i`` must read ``x`` after the last update, so the Maps
@@ -4742,6 +4807,27 @@ def test_a_write_in_a_loop_that_always_runs_defines_the_intermediate():
     assert np.allclose(t, a[:, 2] * 2.0) and np.allclose(b, a[:, 2] * 2.0 + 1.0)
 
 
+def test_exclusive_fusion_purges_removed_intermediate_data_facts() -> None:
+    """Exclusive vertical fusion removing a transient must purge its ``symbol_repo`` data facts."""
+    from dace.sdfg.symbol_repo import Premise, PremiseKind, PremiseSource
+
+    @dace.program
+    def chain_with_fact(a: dace.float64[16], out: dace.float64[16]):
+        t = np.empty(16, dtype=np.float64)
+        for i in dace.map[0:16]:
+            t[i] = a[i] * a[i]
+        for i in dace.map[0:16]:
+            out[i] = t[i] + 1.0
+
+    sdfg = chain_with_fact.to_sdfg(simplify=True)
+    sdfg.symbol_repo.add_data_fact("t", Premise(PremiseKind.NONNEGATIVE, source=PremiseSource.INFERRED))
+    sdfg.validate()
+    assert sdfg.apply_transformations_repeated(MapFusionVertical) == 1
+    assert "t" not in sdfg.arrays
+    assert "t" not in sdfg.symbol_repo.data
+    sdfg.validate()
+
+
 if __name__ == "__main__":
     test_map_fusion_refuses_a_nested_producer_updating_the_whole_intermediate_in_place()
     test_fusion_intrinsic_memlet_direction()
@@ -4766,6 +4852,7 @@ if __name__ == "__main__":
     test_fusion_with_transient_scalar()
     test_fusion_with_inverted_indices()
     test_fusion_with_empty_memlet()
+    test_fusion_of_seeded_reduction_preserves_copy_out_numerics()
     test_fusion_with_nested_sdfg_0()
     test_interstate_fusion()
     test_fusion_with_nested_sdfg_1()
@@ -4802,7 +4889,6 @@ if __name__ == "__main__":
     test_fusion_empty_memlet_ordering(ordering_only=True, both=False)
     test_fusion_empty_memlet_ordering(ordering_only=False, both=True)
     test_fusion_keeps_ordering_that_ran_through_the_intermediate()
-    test_map_fusion_is_deprecated()
     test_map_fusion_symbolic_intermediate(allow_intermediates_with_symbolic_size=True)
     test_map_fusion_symbolic_intermediate(allow_intermediates_with_symbolic_size=False)
     test_map_fusion_multiple_top_level_connections_multi_producer(True)
@@ -4823,3 +4909,4 @@ if __name__ == "__main__":
     test_a_node_only_the_first_map_ordered_stays_in_the_enclosing_scope()
     test_a_read_node_only_the_first_map_ordered_stays_after_the_fused_map()
     test_a_write_in_a_loop_that_always_runs_defines_the_intermediate()
+    test_exclusive_fusion_purges_removed_intermediate_data_facts()

@@ -12,7 +12,6 @@ import sympy
 from dace import SDFG, InterstateEdge, Memlet, SDFGState, dtypes, properties, symbolic
 from dace import data as dt
 from dace import graphlib as nx
-from dace import graphlib as nxsp
 from dace.ordered import OrderedSet
 from dace.sdfg import nodes as nd
 from dace.sdfg import utils as sdutil
@@ -557,7 +556,7 @@ class SymbolWriteScopes(ppl.ControlFlowRegionPass):
             else:
                 dom_edge = None
                 for cand in oedges:
-                    if nxsp.has_path(n_block.parent_graph.nx, cand.dst, last_block):
+                    if nx.has_path(n_block.parent_graph.nx, cand.dst, last_block):
                         if dom_edge is not None:
                             dom_edge = None
                             break

@@ -1,19 +1,9 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
-"""InsertTileLoadStore -- boundary lib-node insertion + scalar bridge dispatch (design section 3 + 3.3).
+"""Stage per-tile-subset accesses through fresh transients at body boundaries.
 
-Per tile-tagged Map body NSDFG, walk every non-transient AccessNode; stage each
-per-tile-subset access through a fresh transient shaped per the per-dim lattice (section 4):
-
-* CONSTANT every tile dim -> ``Scalar`` (or len-1 Array) transient. Direct AN -> AN
-  scalar copy (no tasklet); lib node consumes it as ``Scalar`` operand w/ hardware splat.
-* >=1 dim in {LINEAR, AFFINE, REPLICATE, MODULAR} -> ``(K_0, ..., K_{K-1})`` Array
-  transient. AN -> TileGather -> transient (read) / transient -> TileScatter -> AN (write).
-* Any dim GATHER -> same tile-shape transient; TileGather / TileScatter carries
-  ``gather_dims=...`` + variable-shape ``_idx_<d>`` connectors fed by PreparePerLaneIndices.
-
-Inside-body counterpart of STAGE_GLOBAL_THROUGH_SCALARS_SPEC.md: outer global accesses
-flow through staged transients, lib nodes at the body boundary. No non-transient
-AccessNode survives mid-body dataflow.
+Constant accesses use scalar bridges; strided/affine/replicate/modular and
+gather/scatter dims use tile-shape transients behind ``TileGather``/``TileScatter``
+lib nodes. No non-transient access survives mid-body dataflow afterwards.
 """
 
 import ast

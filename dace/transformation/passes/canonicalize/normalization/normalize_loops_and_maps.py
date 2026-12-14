@@ -1,7 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
-"""Iteration-space normalization of Map ranges and LoopRegion counters, on the substitution helpers of
-:mod:`~dace.transformation.passes.offset_loop_and_maps`: ``NormalizeLoopsAndMaps`` folds begin and stride
-(``0:trip:1``, ``p -> b + s*p``); ``NormalizeStridedMaps`` does so for non-unit-step maps only (vectorization)."""
+"""Normalize map ranges and loop counters to ``0:trip:1``."""
 
 from typing import Any
 
@@ -83,9 +81,7 @@ class NormalizeLoopsAndMaps(ppl.Pass):
                 new_mapping = {}
                 for k, v in n.symbol_mapping.items():
                     vsym = dace.symbolic.pystr_to_symbolic(str(v))
-                    # AGENT EXPERIMENT B: identity binding of a rewritten param -> push the
-                    # ``b + s*p`` substitution INTO the nested SDFG so the strided index stays
-                    # VISIBLE in its memlets, instead of hiding it in ``symbol_mapping``.
+                    # Identity binding of a rewritten param: push the ``b + s*p`` substitution into the nested SDFG so the strided index stays visible in its memlets, instead of hiding it in ``symbol_mapping``.
                     if vsym in subsdict and str(k) == str(vsym):
                         n.sdfg.replace_dict({str(k): repldict[str(vsym)]})
                         new_mapping[k] = vsym
@@ -140,8 +136,7 @@ class NormalizeLoopsAndMaps(ppl.Pass):
 
 @transformation.explicit_cf_compatible
 class NormalizeStridedMaps(NormalizeLoopsAndMaps):
-    """Normalize only maps that carry a NON-UNIT step to ``0:trip:1``, folding the step into the index (``a[i]`` under
-    ``0:N:2`` -> ``a[2*k]`` under ``0:int_floor(N-1,2)+1:1``)."""
+    """Normalize only maps that carry a NON-UNIT step to ``0:trip:1``, folding the step into the index (``a[i]`` under ``0:N:2`` -> ``a[2*k]`` under ``0:int_floor(N-1,2)+1:1``)."""
 
     def apply_pass(self, sdfg: dace.SDFG, pipeline_results: dict[str, Any]) -> int | None:
         """Normalize every map with a non-unit step; leave unit-step maps and

@@ -1,28 +1,12 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
-"""K-dim tile specification for the v2 multi-dim vectorization track.
-
-A frozen :class:`TileDimSpec` describes which K innermost map parameters are tiled,
-with their widths and original exclusive upper bounds. Consumed by the prep and
-emitter passes; this module contains no SDFG mutation.
-"""
+"""K-dim tile specification for the multi-dim vectorization track."""
 
 from dataclasses import dataclass
 
 
 @dataclass(frozen=True, slots=True)
 class TileDimSpec:
-    """Per-map tile specification.
-
-    All three tuples have the same length ``K`` and are ordered
-    innermost-last (matches ``map.params[-K:]``). ``global_ubs`` are
-    the original exclusive upper bounds captured *before* any
-    remainder split, so the mask init has a stable reference.
-
-    :param iter_vars: Per-dim outer-map iter-var name.
-    :param widths: Per-dim tile width.
-    :param global_ubs: Per-dim exclusive upper-bound expression
-        (string form so symbolic expressions survive serialization).
-    """
+    """Per-map tile spec (``iter_vars``/``widths``/``global_ubs`` aligned, innermost-last)."""
 
     iter_vars: tuple[str, ...]
     widths: tuple[int, ...]
@@ -39,5 +23,5 @@ class TileDimSpec:
 
     @property
     def K(self) -> int:
-        """Return the number of tiled dimensions (1, 2, or 3)."""
+        """Number of tiled dimensions."""
         return len(self.widths)

@@ -1,13 +1,12 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
-"""Lift TSVC-style ``if a[i] OP bestv: bestv = a[i]`` argmax/argmin loops to a
-:class:`~dace.libraries.standard.nodes.reduce.Reduce` libnode."""
+"""Match and rewrite argmax/argmin loops for ``LiftReductions``' arg-reduction phase."""
 
 import ast
 import copy
 import functools
 import operator
 import re
-from typing import Any, NamedTuple, TypeVar
+from typing import Any, ClassVar, NamedTuple, TypeVar
 
 import numpy as np
 import sympy
@@ -31,8 +30,6 @@ from dace.sdfg.state import (
     is_written,
 )
 from dace.sdfg.utils import scalar_like
-from dace.transformation import pass_pipeline as ppl
-from dace.transformation import transformation as xf
 from dace.transformation.dataflow.wcr_conversion import AugAssignToWCR
 from dace.transformation.passes.analysis import loop_analysis
 from dace.transformation.passes.analysis.recurrence import (
@@ -73,7 +70,7 @@ STRICT_WCR: dict[dtypes.ReductionType, str] = {
 
 class PartialReduction(NamedTuple):
     """A reduction nest of any depth folding into one element ``carrier[K]``
-    (:meth:`ArgMaxLift.match_partial_reduction`)."""
+    (:meth:`LiftReductions.match_partial_reduction`)."""
 
     loops: list[LoopRegion]
     parent: ControlFlowRegion
@@ -87,7 +84,7 @@ class PartialReduction(NamedTuple):
 
 class MaskedArgReduction(NamedTuple):
     """A guarded argmin / argmax ``if mask and source[I] OP carrier[K]: index[J] = i; carrier[K] = source[I]``
-    (:meth:`ArgMaxLift.match_masked_arg`), over the loop ``reduced``; ``column`` is an independent loop between it and
+    (:meth:`LiftReductions.match_masked_arg`), over the loop ``reduced``; ``column`` is an independent loop between it and
     the guard, which the rewrite makes the outer one."""
 
     reduced: LoopRegion
@@ -203,7 +200,7 @@ class GuardReadWiring(ast.NodeTransformer):
         if loop_var in idx.free_symbols:
             # Reuses the affine gather parser, so an indirection ``a[b[i]]`` is
             # refused exactly where the value paths refuse it.
-            aff = ArgMaxLift._affine_index_in_loop_var(idx_str, self.loop.loop_variable, self.loop)
+            aff = ArgReductionLift._affine_index_in_loop_var(idx_str, self.loop.loop_variable, self.loop)
             if aff is None:
                 return None
             base, coeff = aff
@@ -301,28 +298,11 @@ def neutral_extreme(numeric_type: type, op: dtypes.ReductionType) -> int | float
     return numeric_type(limits.min if op == dtypes.ReductionType.Max else limits.max).item()
 
 
-@properties.make_properties
-@xf.explicit_cf_compatible
-class ArgMaxLift(ppl.Pass):
-    """Lift TSVC-style argmax/argmin loops to :class:`Reduce` libnodes."""
+class ArgReductionLift:
+    """Arg-reduction matching and rewriting mixed into ``LiftReductions``."""
 
-    CATEGORY: str = "Optimization Preparation"
-
-    tie_break = properties.Property(
-        dtype=str,
-        default="infer",
-        choices=["infer", "first", "last"],
-        desc="Which of several equal extremes the tracked index refers to. 'infer' (default) derives it from the "
-        "guard's strictness -- strict (> / <) keeps the FIRST occurrence, non-strict (>= / <=) the LAST -- "
-        "reproducing the sequential loop. 'first' / 'last' pin the rule explicitly. Only meaningful when an "
-        "index is tracked: the extreme VALUE is the same either way.",
-    )
-
-    def __init__(self, tie_break: str = "infer", only: list | None = None) -> None:
-        super().__init__()
-        self.tie_break = tie_break
-        # When given, only these loops are candidates (the segments a split left behind).
-        self._only = only
+    tie_break: str
+    _only: list[LoopRegion] | None
 
     def _resolve_last_wins(self, op_ast: CompareOp, has_index: bool) -> bool:
         """The tie rule for this match: True -> keep the LAST occurrence of the extreme (``tie='last'``), False -> the
@@ -345,20 +325,12 @@ class ArgMaxLift(ppl.Pass):
             return any(self._contains_break(n) for n in block.nodes())
         return False
 
-    def modifies(self) -> ppl.Modifies:
-        return ppl.Modifies.CFG | ppl.Modifies.Descriptors | ppl.Modifies.Nodes | ppl.Modifies.Memlets
-
-    def should_reapply(self, modified: ppl.Modifies) -> bool:
-        return False
-
-    def depends_on(self) -> list[type[ppl.Pass] | ppl.Pass]:
-        return []
-
-    def apply_pass(self, sdfg: SDFG, pipeline_results: dict[str, Any]) -> int | None:
+    def apply_arg_reductions(self, sdfg: SDFG, pipeline_results: dict[str, Any]) -> int:
+        """Lift every selected arg-reduction; return how many loops changed."""
         rewritten = 0
         only = None if self._only is None else {id(loop) for loop in self._only}
         if only is not None and not only:
-            return None
+            return 0
         replaced: set[int] = set()  # every region under a loop a rewrite removed
         for entry in candidate_loops(sdfg, pipeline_results):
             sd, region = entry.owner, entry.loop
@@ -403,7 +375,7 @@ class ArgMaxLift(ppl.Pass):
                 replaced.update(id(r) for r in region.all_control_flow_regions())
                 self.rewrite_masked_arg(ma, sd)
                 rewritten += 1
-        return rewritten or None
+        return rewritten
 
     def guarded_loop_skeleton(self, loop: LoopRegion) -> LoopSkeleton | None:
         """The gate every payload analysis in this pass shares."""
@@ -1026,7 +998,7 @@ class ArgMaxLift(ppl.Pass):
         return None
 
     #: Recognised unary gather transforms ``f(g)`` -> the Python builtin name.
-    SUPPORTED_TRANSFORMS: dict[str, None] = dict.fromkeys(["abs"])
+    SUPPORTED_TRANSFORMS: ClassVar[dict[str, None]] = dict.fromkeys(["abs"])
 
     def _extract_transform(self, node: ast.AST) -> tuple[str | None, str | None]:
         """Return ``(transform, name)`` for a possibly-transformed operand."""
@@ -1218,7 +1190,7 @@ class ArgMaxLift(ppl.Pass):
             if isinstance(n, SDFGState) and len(n.nodes()) > 0:
                 return False, None, 0
             if not isinstance(n, SDFGState):
-                return False, None, 0  # nested control flow not supported in v1
+                return False, None, 0  # nested control flow unsupported
         return carrier_write_seen, idx_carrier, idx_offset
 
     @staticmethod
@@ -2405,4 +2377,4 @@ class ArgMaxLift(ppl.Pass):
         replace_loop(parent, loop, first, last)
 
 
-__all__ = ["ArgMaxLift"]
+__all__ = ["NAN_PROPAGATING_WCR"]

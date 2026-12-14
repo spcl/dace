@@ -3,8 +3,11 @@
 
 import dataclasses
 
+import numpy as np
+
 import dace
 from dace import symbolic
+from dace.libraries.standard.nodes.scan import Scan, ScanOp
 from dace.sdfg.state import LoopRegion
 from dace.transformation.passes.canonicalize.idiom_recognition.carried import (
     ScanRow,
@@ -209,11 +212,10 @@ def test_lift_scans_default_params():
 
 
 def test_lift_scans_lifts_a_compaction():
-    """The affine/finite-state programs decide only; the compaction program lifts natively and validates."""
-    for program in (prefix_sum, automaton):
-        sdfg = program.to_sdfg(simplify=True)
-        assert LiftScans().apply_pass(sdfg, {}) is None
-        sdfg.validate()
+    """The finite-state program decides only; the compaction program lifts natively and validates."""
+    sdfg = automaton.to_sdfg(simplify=True)
+    assert LiftScans().apply_pass(sdfg, {}) is None
+    sdfg.validate()
     sdfg = compact.to_sdfg(simplify=True)
     assert LiftScans().apply_pass(sdfg, {}) == 1
     sdfg.validate()
@@ -221,13 +223,24 @@ def test_lift_scans_lifts_a_compaction():
 
 
 def test_lift_scans_lifts_the_affine_row():
-    """13-S4a: the affine array-carry program lifts natively; the finite-state program still decides only."""
+    """13-S4a: the affine array-carry program lifts to one inclusive SUM scan matching the sequential oracle."""
     sdfg = prefix_sum.to_sdfg(simplify=True)
     assert LiftScans().apply_pass(sdfg, {}) == 1
     sdfg.validate()
-    sdfg = automaton.to_sdfg(simplify=True)
-    assert LiftScans().apply_pass(sdfg, {}) is None
-    sdfg.validate()
+    scans = [node for node, _ in sdfg.all_nodes_recursive() if isinstance(node, Scan)]
+    assert len(scans) == 1
+    assert scans[0].op is ScanOp.SUM
+    assert scans[0].exclusive is False
+    assert len(loops_of(sdfg)) == 1
+    n = 16
+    delta = np.random.default_rng(0).uniform(-1.0, 1.0, size=n)
+    got = np.zeros(n + 1)
+    got[0] = 0.5
+    expected = got.copy()
+    for i in range(n):
+        expected[i + 1] = expected[i] + delta[i]
+    sdfg(out=got, delta=delta, N=n)
+    assert np.allclose(got, expected)
 
 
 if __name__ == "__main__":

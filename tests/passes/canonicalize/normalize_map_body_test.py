@@ -225,12 +225,62 @@ def test_siblings_joined_through_a_tasklet_stay_apart():
     convert_legacy_nested_sdfgs(sdfg)
     sdfg.validate()
 
-    NormalizeMapBody().apply_pass(sdfg, {})
+    assert NormalizeMapBody().apply_pass(sdfg, {}) is None, "a cycle-risk pair must refuse the merge"
+    assert sum(1 for n in state.nodes() if isinstance(n, nodes.NestedSDFG)) == 2, "both siblings stay apart"
+    assert triple in state.nodes(), "the tasklet between the siblings is preserved"
+    assert any(e.dst is triple for e in state.edges()) and any(e.src is triple for e in state.edges()), (
+        "the through-tasklet edges are preserved"
+    )
     sdfg.validate()
     X = np.random.default_rng(1).random(8)
     B = np.zeros(8)
     sdfg(X=X.copy(), B=B, N=8)
     assert np.allclose(B, 3 * (X + 2.0) + 2.0)
+
+
+def test_a_third_sibling_merges_past_a_cycle_risk_pair():
+    """``first -> tasklet -> second`` refuses the merge (a cycle), but an independent ``third``
+    still merges into ``first``: the pass skips the linked pair (``continue``) instead of stopping
+    (``break``), and the through-tasklet edges are preserved."""
+    n = 8
+    sdfg = dace.SDFG("merge_past_cycle_risk")
+    for arr in ("X", "B", "C"):
+        sdfg.add_array(arr, [n], dace.float64)
+    sdfg.add_array("t", [n], dace.float64, transient=True)
+    sdfg.add_array("u", [n], dace.float64, transient=True)
+    state = sdfg.add_state()
+    me, mx = state.add_map("m", {"i": f"0:{n}"})
+    first = state.add_nested_sdfg(_sibling_nsdfg("first", False, False), {"x"}, {"o"})
+    second = state.add_nested_sdfg(_sibling_nsdfg("second", False, False), {"x"}, {"o"})
+    third = state.add_nested_sdfg(_sibling_nsdfg("third", False, False), {"x"}, {"o"})
+    triple = state.add_tasklet("triple", {"a"}, {"b"}, "b = 3 * a")
+    t, u = state.add_access("t"), state.add_access("u")
+    state.add_memlet_path(state.add_read("X"), me, first, dst_conn="x", memlet=dace.Memlet("X[i]"))
+    state.add_edge(first, "o", t, None, dace.Memlet("t[i]"))
+    state.add_edge(t, None, triple, "a", dace.Memlet("t[i]"))
+    state.add_edge(triple, "b", u, None, dace.Memlet("u[i]"))
+    state.add_edge(u, None, second, "x", dace.Memlet("u[i]"))
+    state.add_memlet_path(second, mx, state.add_write("B"), src_conn="o", memlet=dace.Memlet("B[i]"))
+    state.add_memlet_path(state.add_read("X"), me, third, dst_conn="x", memlet=dace.Memlet("X[i]"))
+    state.add_memlet_path(third, mx, state.add_write("C"), src_conn="o", memlet=dace.Memlet("C[i]"))
+    convert_legacy_nested_sdfgs(sdfg)
+    sdfg.validate()
+
+    assert NormalizeMapBody().apply_pass(sdfg, {}) == 1, "the independent third sibling must merge past the pair"
+    nested = [nd for nd in state.nodes() if isinstance(nd, nodes.NestedSDFG)]
+    assert len(nested) == 2, f"partial merge leaves two nested SDFGs, got {len(nested)}"
+    assert triple in state.nodes(), "the tasklet between the refused pair is preserved"
+    assert any(e.dst is triple for e in state.edges()) and any(e.src is triple for e in state.edges()), (
+        "the through-tasklet edges are preserved"
+    )
+    sdfg.validate()
+
+    rng = np.random.default_rng(1)
+    X = rng.random(n)
+    B, C = np.zeros(n), np.zeros(n)
+    sdfg(X=X.copy(), B=B, C=C)
+    assert np.allclose(B, 3 * (X + 2.0) + 2.0)
+    assert np.allclose(C, X + 2.0)
 
 
 @dace.program
@@ -804,6 +854,7 @@ if __name__ == "__main__":
     test_merge_siblings_data_vs_connector_name_collision()
     test_merge_siblings_carries_a_constant_of_the_tail()
     test_siblings_joined_through_a_tasklet_stay_apart()
+    test_a_third_sibling_merges_past_a_cycle_risk_pair()
     test_merge_siblings_preserves_deep_nested_state_backpointers()
     test_data_dependent_siblings_merge_without_a_cycle()
     test_ordering_memlet_into_sibling_keeps_no_connector()

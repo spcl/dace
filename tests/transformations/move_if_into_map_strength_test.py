@@ -1,5 +1,5 @@
 # Copyright 2019-2024 ETH Zurich and the DaCe authors. All rights reserved.
-"""Tests for the generalized ``MoveIfIntoMap`` transformation.
+"""Tests for the generalized row-3 guard sink into maps.
 
 A conditional that guards inner maps inside an outer map's body is pushed
 into each inner map, exposing the maps to fusion/collapse. The pass now
@@ -18,7 +18,7 @@ import pytest
 
 import dace
 from dace.sdfg.state import ConditionalBlock
-from dace.transformation.interstate.move_if_into_map import MoveIfIntoMap
+from dace.transformation.passes.canonicalize.guards import NormalizeGuards
 
 N, M = dace.symbol("N"), dace.symbol("M")
 
@@ -85,7 +85,7 @@ def test_two_sibling_guarded_maps_pushed_in():
     ref_off = run(copy.deepcopy(sdfg), 0)
 
     conds_before = _num_conditional_blocks(sdfg)
-    applied = sdfg.apply_transformations_repeated(MoveIfIntoMap)
+    applied = NormalizeGuards().sink_guards_to_maps(sdfg)
     assert applied >= 1
     sdfg.validate()
 
@@ -112,7 +112,7 @@ def test_single_guarded_map_pushed_in():
     ref = np.zeros((n, m))
     copy.deepcopy(sdfg)(flag=np.int32(1), A=a.copy(), B=ref, N=n, M=m)
 
-    assert sdfg.apply_transformations_repeated(MoveIfIntoMap) >= 1
+    assert NormalizeGuards().sink_guards_to_maps(sdfg) >= 1
     sdfg.validate()
 
     out = np.zeros((n, m))
@@ -120,7 +120,7 @@ def test_single_guarded_map_pushed_in():
     assert np.allclose(out, ref) and np.allclose(out, a + 1.0)
 
 
-# Reproducer: fix(transformation): MoveIfIntoMap pushes outer-map-param conditions into the inner map (a5f6366f62)
+# Reproducer: fix(transformation): the guard sink pushes outer-map-param conditions into the inner map (a5f6366f62)
 def test_condition_on_outer_param_pushed_in():
     """A condition that varies with the outer map parameter (``if j > 0``) is
     pushed DOWN into the inner map, not hoisted up: the guard is replicated
@@ -137,7 +137,7 @@ def test_condition_on_outer_param_pushed_in():
     copy.deepcopy(sdfg)(A=a.copy(), B=ref, N=n, M=m)
 
     conds_before = _num_conditional_blocks(sdfg)
-    assert sdfg.apply_transformations_repeated(MoveIfIntoMap) >= 1
+    assert NormalizeGuards().sink_guards_to_maps(sdfg) >= 1
     sdfg.validate()
     # The guard is pushed inside the inner map (never dropped, no outer-level
     # guard left separating the maps).
@@ -164,7 +164,7 @@ def test_three_sibling_guarded_maps_pushed_in():
 
     ref_on = run(copy.deepcopy(sdfg), 1)
 
-    assert sdfg.apply_transformations_repeated(MoveIfIntoMap) >= 1
+    assert NormalizeGuards().sink_guards_to_maps(sdfg) >= 1
     sdfg.validate()
 
     b1, c1, d1 = run(sdfg, 1)

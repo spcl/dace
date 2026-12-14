@@ -9,7 +9,11 @@ ATTR = "_tracked_assumptions"
 
 
 def record_assumption(sdfg: SDFG, relation: symbolic.SymbolicType) -> None:
-    """Record ``relation`` (a sympy boolean that must hold at runtime) on ``sdfg``."""
+    """Record ``relation`` (a sympy boolean that must hold at runtime) on ``sdfg``.
+
+    :param sdfg: The SDFG the assumption is recorded on.
+    :param relation: The relation that must hold at runtime; one that simplifies to true is dropped.
+    """
     relation = symbolic.simplify(relation)
     if relation == True:  # noqa: E712 -- sympy ``S.true`` compares equal to ``True``
         return
@@ -22,7 +26,11 @@ def record_assumption(sdfg: SDFG, relation: symbolic.SymbolicType) -> None:
 
 
 def tracked_assumptions(sdfg: SDFG) -> list[symbolic.SymbolicType]:
-    """The relations recorded on ``sdfg`` via :func:`record_assumption` (a copy)."""
+    """The relations recorded on ``sdfg`` via :func:`record_assumption` (a copy).
+
+    :param sdfg: The SDFG to read the recorded assumptions from.
+    :returns: A copy of the recorded relations, empty when none were recorded.
+    """
     return list(vars(sdfg).get(ATTR, ()))
 
 

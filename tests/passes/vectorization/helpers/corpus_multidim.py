@@ -1,19 +1,19 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
-"""Shared harness for the ``simplify -> loop2map -> mapfusion`` then multi-dim
-tile-op vectorization corpus (npbench + polybench).
+"""Shared harness for the ``simplify -> LoopToMap -> MapFusionVertical/MapFusionHorizontal``
+then multi-dim tile-op vectorization corpus.
 
-The two corpus test files (``npbench_simplify_multidim_vectorize_corpus_test.py``
-and ``polybench_simplify_multidim_vectorize_corpus_test.py``) share:
+The current consumer is ``polybench_normalize_wcr_corpus_test.py`` (via
+:func:`base_pipeline`); it shares:
 
 * :func:`base_pipeline` -- the light base transform (``simplify`` +
-  ``LoopToMap`` + ``MapFusion``) applied to a fresh SDFG. The base SDFG is the
+  ``LoopToMap`` + ``MapFusionVertical`` + ``MapFusionHorizontal``) applied to a fresh SDFG. The base SDFG is the
   numerically-checkable starting point AND the shared root every vectorize
   config deep-copies.
 * :func:`select_widths` -- per-kernel tile widths: ``(8, 8)`` when every
   innermost map has >= 2 params, else ``(8,)`` (mixed-K within one SDFG is
   unsupported by the tile pipeline, so any 1-D map pins the whole SDFG to K=1).
 * :data:`CONFIGS` / :data:`PHASES` -- the 4 vectorize configs
-  (``{AVX512, SCALAR} x {merge, fp_factor}``, all ``scalar_postamble``
+  (``{hostsimd, scalar} x {merge, fpfac}``, all ``scalar_postamble``
   remainder) plus the ``base`` (no-vectorize) phase.
 * :func:`phases_for` -- the phases to run for ONE kernel: the ``fp_factor``
   configs are generated only for kernels that carry a conditional (see

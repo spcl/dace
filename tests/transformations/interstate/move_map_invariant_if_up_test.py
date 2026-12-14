@@ -1,12 +1,12 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
 """Tests for row 2 (``hoist_map_invariant_guards``) -- hoisting a map-invariant guard out of
-its enclosing map (the inverse of ``MoveIfIntoMap`` / the map analogue of
+its enclosing map (the inverse of the row-3 guard sink / the map analogue of
 ``MoveLoopInvariantIfUp``).
 
 Each test builds the collapsed-map input form by running the canonicalize
-pipeline up to (but excluding) the terminal ``hoist_guards`` stage, applies the
-pass directly, and checks the structural contract plus value-preservation
-against the un-transformed reference.
+pipeline up to (but excluding) fusion, whose guard normalization could already
+hoist it, applies the pass directly, and checks the structural contract plus
+value-preservation against the un-transformed reference.
 """
 
 import numpy as np
@@ -14,8 +14,9 @@ import pytest
 
 import dace
 from dace.sdfg.state import ConditionalBlock
+from dace.transformation.dataflow import MapCollapse
 from dace.transformation.passes.canonicalize.guards import hoist_map_invariant_guards
-from dace.transformation.passes.canonicalize.pipeline import build_stages
+from dace.transformation.passes.canonicalize.pipeline import FUSE, build_stages
 
 N = dace.symbol("N")
 
@@ -46,13 +47,13 @@ def data_dependent_mask(a: dace.float64[N], b: dace.float64[N], thr: dace.float6
 
 
 def _collapsed_form(prog):
-    """Run canonicalize stages up to (excluding) ``hoist_guards`` so the
-    fully-parallel nest is a collapsed map still carrying its guard inside."""
+    """Build the collapsed map still carrying its guard, before fusion can hoist that guard itself."""
     sdfg = prog.to_sdfg(simplify=True)
     for label, unit in build_stages(target="gpu"):
-        if label == "hoist_guards":
+        if label == FUSE:
             break
         unit.apply_pass(sdfg, {})
+    sdfg.apply_transformations_repeated(MapCollapse)
     return sdfg
 
 

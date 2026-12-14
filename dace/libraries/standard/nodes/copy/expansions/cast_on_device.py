@@ -6,7 +6,12 @@ import copy
 import dace
 from dace import dtypes, library
 from dace.libraries.standard.helper import GPU_RESIDENT_STORAGES
-from dace.libraries.standard.nodes.copy.common import INPUT_CONNECTOR_NAME, OUTPUT_CONNECTOR_NAME, _make_expansion_sdfg
+from dace.libraries.standard.nodes.copy.common import (
+    INPUT_CONNECTOR_NAME,
+    OUTPUT_CONNECTOR_NAME,
+    _declare_wrapper_symbols,
+    _make_expansion_sdfg,
+)
 from dace.libraries.standard.nodes.copy.node import CopyLibraryNode
 from dace.transformation.transformation import ExpandTransformation
 
@@ -32,6 +37,16 @@ class ExpandCastOnDevice(ExpandTransformation):
 
         # The inner copies' connectors are named like the wrapper's arrays, so they live one level down.
         inner = dace.SDFG(f"{ctx.sdfg.name}_cast")
+        _declare_wrapper_symbols(
+            inner,
+            parent_state,
+            node,
+            list(ctx.sdfg.arrays[ctx.inp_name].shape)
+            + list(ctx.sdfg.arrays[ctx.inp_name].strides)
+            + list(ctx.sdfg.arrays[ctx.out_name].shape)
+            + list(ctx.sdfg.arrays[ctx.out_name].strides)
+            + list(shape),
+        )
         inner.add_datadesc("src", copy.deepcopy(ctx.sdfg.arrays[ctx.inp_name]))
         inner.add_datadesc("dst", copy.deepcopy(ctx.sdfg.arrays[ctx.out_name]))
         _, stage = inner.add_transient("stage", shape, host.dtype, dtypes.StorageType.GPU_Global)

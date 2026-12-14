@@ -11,6 +11,7 @@ from dace.sdfg.propagation import propagate_memlet
 from dace.sdfg.state import SymbolResolver
 from dace.symbolic import symlist
 from dace.transformation import transformation
+from dace.transformation.tracked_assumptions import record_assumption
 
 
 @make_properties
@@ -229,8 +230,6 @@ class MapInterchange(transformation.SingleStateTransformation):
         emits the matching runtime trap -- the same discipline the modular-wrap split uses for
         ``K < N``.
         """
-        from dace.transformation.passes.canonicalize.tracked_assumptions import record_assumption
-
         param, plo, phi, slope, base = trapezoid
         # After the swap the node that WAS inner sits outermost, still carrying its own map.
         new_outer, new_inner = self.inner_map_entry.map, self.outer_map_entry.map

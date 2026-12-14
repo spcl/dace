@@ -1,35 +1,12 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
 """Bypass trivial ``AN -> [_out=_in] -> AN`` assign tasklets.
 
-A trivial assign tasklet whose body is exactly ``_out = _in`` (one input
-connector, one output connector) and whose only incoming / outgoing edge
-each connects to an :class:`~dace.sdfg.nodes.AccessNode` is a pure copy.
-DaCe's tasklet codegen for a Python-language ``_out = _in`` body with
-tile-pointer connectors emits ``_out = _in;`` -- a *pointer* reassignment
-of the local variable; the destination transient is never actually
-written. This pass exposes the rewrite as a standalone pipeline step so the
-multi-dim K=1 / K=2 paths can call it directly.
+A trivial assign tasklet (``_out = _in``) with access nodes on both sides is a
+pure copy. Bypass it by routing the producer/consumer of the transient side
+directly, collapsing duplicate copies of the same element first. Guards keep
+SSA-like chains, accumulations, and scope edges intact.
 
-Two rewrites, in order:
-
-1. **Dedup** -- when several trivial assign tasklets copy the same
-   source element into the same destination element (e.g. ``fp_factor``
-   branch lowering emitting one cond-to-merge chain per arm side-by-side),
-   collapse them to ONE. Without this step the source's ``out_degree`` would
-   exceed 1 and the bypass below would refuse it.
-2. **Bypass** -- when at least one side is a transient AND
-   ``out_degree(src) == 1`` AND ``in_degree(dst) == 1``, drop the
-   tasklet and route the producer / consumer of the transient side
-   directly. The single-consumer / single-producer guard keeps
-   SSA-like reassignment chains intact (``c1 = c[i]; ...; c1 =
-   c1*d1*e1 + ...`` -- bypassing would fold two assignments onto one
-   AccessNode and pick up the wrong value). A producer that ACCUMULATES
-   into the transient is refused outright: its seed is a separate store
-   the bypass cannot carry along.
-
-The pass is body-NSDFG-scoped: the outer SDFG's ``AN -> AN`` edges may
-be scatter / gather staging, so they stay untouched. Mirrors
-:class:`EliminateDeadCopies`'s scoping.
+Body-NSDFG-scoped: outer ``AN -> AN`` edges may be gather/scatter staging.
 """
 
 import copy
@@ -51,9 +28,6 @@ from dace.transformation.passes.vectorization.utils.pass_invariants import (
     no_duplicate_connector_edges,
     no_memlet_dim_mismatch,
 )
-
-# is_assign_tasklet was previously imported from emit_tile_ops (deleted in the walker-primary
-# migration). The matcher is inlined below.
 
 
 def is_assign_tasklet(t: dace.nodes.Node) -> bool:

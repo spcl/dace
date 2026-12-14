@@ -1,10 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
-"""One read per element: tasklets that read one array element through one map-entry connector or one access node
-read it from a scalar the element is copied into once.
-
-Fusion joins maps that each read ``A[i, j]``, so the fused body reads the element once per former map (cloudsc_tidy's
-``zqx_l`` four times). :class:`~dace.transformation.dataflow.DeduplicateAccess` buffers overlapping stencil windows and
-checks no write, so it does not fit here."""
+"""Merge duplicate reads of one container."""
 
 import ast
 import copy
@@ -41,8 +36,7 @@ def in_scope(scopes: dict, node: nodes.Node, scope: nodes.EntryNode | None) -> b
 def reads_precede_writes(
     state: SDFGState, source: nodes.Node, reads: list[MultiConnectorEdge[Memlet]], scopes: dict
 ) -> bool:
-    """Whether every write of the read container in the readers' scope runs before ``source`` or after every reader
-    (a reader that also writes it counts as after): then one read before all readers sees what each of them saw."""
+    """Whether every write of the read container in the readers' scope runs before ``source`` or after every reader (a reader that also writes it counts as after): then one read before all readers sees what each of them saw."""
     name = reads[0].data.data
     scope = source if isinstance(source, nodes.EntryNode) else scopes[source]
     before = reachable_nodes(state, source, forward=False) | {source}
@@ -65,8 +59,7 @@ def reads_precede_writes(
 
 
 def copied_scalar(sdfg: SDFG, state: SDFGState, edge: MultiConnectorEdge[Memlet]) -> nodes.AccessNode | None:
-    """The transient scalar ``edge``'s reader copies the element into, when the reader is a copy tasklet
-    (``out = in``) whose one output is that scalar, of the element's type, written nowhere else in ``state``."""
+    """The transient scalar ``edge``'s reader copies the element into, when the reader is a copy tasklet (``out = in``) whose one output is that scalar, of the element's type, written nowhere else in ``state``."""
     tasklet = edge.dst
     code = tasklet.code.code if tasklet.code.language == dtypes.Language.Python else None
     if not isinstance(code, list) or len(code) != 1 or not isinstance(code[0], ast.Assign):
@@ -87,12 +80,7 @@ def copied_scalar(sdfg: SDFG, state: SDFGState, edge: MultiConnectorEdge[Memlet]
 
 
 def merge(sdfg: SDFG, state: SDFGState, reads: list[MultiConnectorEdge[Memlet]]) -> None:
-    """Copy the element ``reads`` share into a fresh scalar once, by a tasklet, and point every reader at the scalar.
-    A reader that already copies the element into a scalar (a guard's ``y_index = y[i]``) is that copy: the others
-    read its scalar, so no copy of a copy is left. A copy that another reader reaches is not reused: that reader
-    would read the copy's scalar in a cycle.
-
-    A tasklet, not an access-node copy: a single-element copy stays a tasklet in the canonical form."""
+    """Copy the element ``reads`` share into a fresh scalar once, by a tasklet, and point every reader at the scalar."""
     for edge in reads:
         scalar = copied_scalar(sdfg, state, edge)
         if scalar is None or any(edge.dst in reachable_nodes(state, other.dst) for other in reads if other is not edge):
@@ -137,9 +125,7 @@ def merge_in_state(sdfg: SDFG, state: SDFGState) -> int:
 
 @transformation.explicit_cf_compatible
 class MergeDuplicateReads(ppl.Pass):
-    """Read each array element once per state and map iteration: tasklets reading one element through one map-entry
-    connector or one access node share one scalar copy of it, unless a write of the container in the readers' scope
-    may land between the reads."""
+    """Read each array element once per state and map iteration: tasklets reading one element through one map-entry connector or one access node share one scalar copy of it, unless a write of the container in the readers' scope may land between the reads."""
 
     CATEGORY: str = "Canonicalization"
 

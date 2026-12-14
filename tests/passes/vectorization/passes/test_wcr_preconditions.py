@@ -22,11 +22,8 @@ import dace
 from dace.memlet import Memlet
 from dace.transformation.dataflow import WCRToAugAssign
 from dace.transformation.passes.vectorization.bypass_trivial_assign_tasklets import BypassTrivialAssignTasklets
-from dace.transformation.passes.vectorization.utils.pass_invariants import (
-    no_wcr_in_map_body,
-    no_wcr_inside_nested_sdfgs,
-)
 from tests.passes.vectorization.helpers.harness import N, run_vectorization_test
+from tests.passes.vectorization.helpers.pass_invariants import no_wcr_in_map_body, no_wcr_inside_nested_sdfgs
 
 
 def _all_edges_wcr_free(sdfg: dace.SDFG) -> bool:
@@ -230,6 +227,48 @@ def test_no_wcr_inside_nested_sdfgs_allows_scalar_reduction_out():
     assert no_wcr_inside_nested_sdfgs(outer) is None
 
 
+# Reproducer: test(vectorization): WCR preconditions + AN->AN subset-aliasing fix (c2689967c8)
+def test_no_wcr_inside_nested_sdfgs_boundary_duplicate_needs_explicit_allow():
+    """Parent duplicates the child WCR so explicit allow passes but default flags."""
+    wcr = "lambda x, y: x + y"
+    outer = dace.SDFG("outer_boundary_duplicate")
+    outer.add_array("P_outer", (8,), dace.float64)
+    outer.add_array("A", (8,), dace.float64)
+    outer.add_symbol("i", dace.int64)
+    ostate = outer.add_state("o")
+    body = dace.SDFG("body_boundary_duplicate")
+    body.add_array("P", (8,), dace.float64)
+    body.add_array("A", (8,), dace.float64)
+    body.add_symbol("i", dace.int64)
+    bstate = body.add_state("b")
+    p = bstate.add_access("P")
+    a = bstate.add_access("A")
+    child_m = Memlet("A[i]")
+    child_m.wcr = wcr
+    bstate.add_edge(p, None, a, None, child_m)
+    nsdfg = ostate.add_nested_sdfg(body, {"P"}, {"A"}, {})
+    p_out = ostate.add_access("P_outer")
+    a_out = ostate.add_access("A")
+    ostate.add_edge(p_out, None, nsdfg, "P", Memlet("P_outer[i]"))
+    parent_m = Memlet("A[i]")
+    parent_m.wcr = wcr
+    ostate.add_edge(nsdfg, "A", a_out, None, parent_m)
+    outer.validate()
+    child_wcr = [e for e in bstate.edges() if e.data is not None and e.data.wcr is not None]
+    assert len(child_wcr) == 1
+    assert isinstance(child_wcr[0].dst, dace.nodes.AccessNode) and child_wcr[0].dst.data == "A"
+    parent_wcr = [e for e in ostate.edges() if e.data is not None and e.data.wcr is not None]
+    assert len(parent_wcr) == 1
+    assert isinstance(parent_wcr[0].src, dace.nodes.NestedSDFG)
+    assert parent_wcr[0].data.wcr == wcr and child_wcr[0].data.wcr == wcr
+    assert not _all_edges_wcr_free(outer)
+    assert no_wcr_inside_nested_sdfgs(outer) is not None
+    flagged = no_wcr_inside_nested_sdfgs(outer, allow_boundary_duplicates=False)
+    assert flagged is not None and "carries WCR" in flagged and "P -> A" in flagged
+    assert "body_boundary_duplicate" in flagged
+    assert no_wcr_inside_nested_sdfgs(outer, allow_boundary_duplicates=True) is None
+
+
 # e2e: in-place RMW survives the tile-node vectorizer.
 
 
@@ -270,5 +309,6 @@ if __name__ == "__main__":
     test_no_wcr_in_map_body_allows_boundary_reduction()
     test_no_wcr_inside_nested_sdfgs_detects_inner_wcr()
     test_no_wcr_inside_nested_sdfgs_allows_scalar_reduction_out()
+    test_no_wcr_inside_nested_sdfgs_boundary_duplicate_needs_explicit_allow()
     test_inplace_rmw_e2e_tile_nodes()
     print("all WCR precondition tests passed")

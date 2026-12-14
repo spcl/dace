@@ -24,21 +24,7 @@ from dace.sdfg.utils import data_in_edges, data_out_edges
 
 
 def classify_subset(subset: subsets.Subset | None, loop_var: str):
-    """Return ``(scan_axis, offset, non_scan_indices, coef)`` for ``subset``, or
-    ``(None, None, None, 0)`` if the subset doesn't fit the v1 shape.
-
-    The "v1 shape": every dimension is a single point (``lo == hi``, stride 1),
-    *exactly one* axis depends on ``loop_var`` (linearly with constant offset),
-    all other axes are loop-invariant.
-
-    ``coef`` is the coefficient of ``loop_var`` on the scan axis -- ``+1`` for
-    the canonical forward case (``loop_var + k``) or ``-1`` for the reverse
-    case (``c - loop_var`` -- the cloudsc ``for_1079`` backward shape after
-    :class:`NormalizeNegativeStride` rewrites the loop but leaves the body
-    subsets in their original form). When ``coef == -1`` the returned
-    ``offset`` is the constant ``c`` (i.e. the array position visited at the
-    first iteration); when ``coef == +1`` it is the canonical ``k`` offset.
-    """
+    """Split a subset into scan axis, constant offset and coefficient plus loop-invariant axes."""
     if not isinstance(subset, subsets.Range):
         return None, None, None, 0
     loop_var_sym = symbolic.pystr_to_symbolic(loop_var)
@@ -84,12 +70,7 @@ LEAF_PREFIX = "__aff_in"
 
 
 class Leaf(NamedTuple):
-    """One array read the recurrence's value is built from.
-
-    :param node: The AccessNode read.
-    :param conn: Its source connector (``None`` for a plain AccessNode).
-    :param memlet: The read's memlet, to be copied onto the rebuilt tasklets' edges.
-    """
+    """One array read a recurrence value is built from."""
 
     node: nodes.AccessNode
     conn: str | None
@@ -101,18 +82,7 @@ class Refused(Exception):
 
 
 def tasklet_symbolic_output(tasklet: nodes.Tasklet, out_conn: str) -> Any | None:
-    """The symbolic value ``tasklet`` writes to ``out_conn``, as an expression over its inputs.
-
-    Straight-line Python assignments only, substituted forward in order so intermediate names
-    disappear and the result is expressed purely in input connectors. Anything else -- a branch,
-    an augmented assignment, a subscript target, a call the symbolic parser will not take -- is
-    declined rather than approximated: this expression is what the linearity proof runs on, so a
-    partial reading of the body would prove the wrong thing.
-
-    :param tasklet: The candidate tasklet.
-    :param out_conn: The output connector whose value is wanted.
-    :returns: The symbolic expression, or ``None`` when the body is not straight-line arithmetic.
-    """
+    """Symbolic value a tasklet writes, as an expression over its inputs."""
     if tasklet.language != dtypes.Language.Python:
         return None
     try:
@@ -143,24 +113,7 @@ def tasklet_symbolic_output(tasklet: nodes.Tasklet, out_conn: str) -> Any | None
 
 
 def carry_distance_kind(distance: Any, facts: symbolic.Facts) -> str | None:
-    """Classify a carrier read's distance behind the write: ``'scan'``, ``'guard'``, or ``None``.
-
-    At distance ``S >= 1`` the loop is a scan -- ``S`` independent unit-stride affine scans, one
-    per residue class of the index mod ``S``, which is what the libnode's ``stride`` expresses.
-
-    At ``S <= 0`` it is not a carry at all: ``S == 0`` reads what this iteration writes, and
-    ``S < 0`` reads what a LATER one writes, which is an anti-dependence -- parallel once the read
-    window is snapshotted, and a different pass's job. Refused here rather than mis-lifted.
-
-    A SYMBOLIC distance is neither until the value is known, so it returns ``'guard'``: the lift
-    is real but only under ``S >= 1``, and the caller owes the runtime specialization that
-    establishes it (:meth:`LiftScans.specialize_affine_by_distance`).
-
-    :param distance: ``k_w - k_r``, the carry's reach.
-    :param facts: The facts at the loop.
-    :returns: ``'scan'`` to lift unconditionally, ``'guard'`` to lift under a runtime test, or
-              ``None`` to refuse.
-    """
+    """Carry distance class: scan, guard, or unusable."""
     simplified = symbolic.simplify(distance)
     if isinstance(simplified, sympy.Basic) and simplified.is_Integer or isinstance(simplified, int):
         return "scan" if int(simplified) >= 1 else None
@@ -174,25 +127,7 @@ def carry_distance_kind(distance: Any, facts: symbolic.Facts) -> str | None:
 
 
 def sign_query(expr, facts: symbolic.Facts) -> tuple[Any, symbolic.Facts]:
-    """``expr`` and the facts to ask its SIGN under.
-
-    Two things stand between a distance and its sign, and a read-AHEAD needs both cleared. Its
-    distance is minus a trip count, so leaving it undecided sends an ordinary parallel loop through
-    the runtime specialization -- three branches the anti-dependence pass can no longer reach --
-    instead of refusing it as the anti-dependence it is.
-
-    ``int_floor`` is bounded by the prover itself (an integer floor, kept as such: spelled as SymPy's
-    ``floor(N / 2)`` it loses its integrality and ``-floor(N / 2) <= 0`` no longer follows for ``N < 2``).
-    And a bare dace symbol carries nothing about its sign: the facts at the loop say what canonicalization
-    assumes (every symbol nonnegative unless declared possibly negative), and a symbol under a DIVISOR is
-    added positive, since a divisor left merely nonnegative may be zero and ``floor(N / M)`` is then
-    undefined. The stronger fact stays confined to divisors: declaring every symbol positive would
-    decide a bare carry distance ``K`` to be a scan without the runtime test that establishes it.
-
-    :param expr: the distance.
-    :param facts: The facts at the loop.
-    :returns: the expression to ask about, and the facts to ask it under.
-    """
+    """Sign query over an expression under the loop facts."""
     divisors: set[str] = set()
     for node in sympy.preorder_traversal(expr):
         if isinstance(node, sympy.Pow) and node.exp.is_negative:
@@ -215,27 +150,7 @@ def value_walk(
     max_carries: int = 1,
     direction: int = 1,
 ):
-    """Compose the whole straight-line chain behind ``write_edge`` into one symbolic expression.
-
-    Tasklets contribute their code, transient scalars written once in this state are walked
-    through, and every other read becomes a LEAF: a fresh synthetic connector standing for that
-    array access. The carrier read at ``i + k_w - 1`` becomes the distinguished CARRY leaf.
-
-    Refuses anything whose value is not fully determined here: a node whose result is consumed
-    somewhere else as well (removing it would break that consumer), a non-Python tasklet, a
-    tasklet with several outputs, or a second read of the carrier at a different offset -- that
-    last is a higher-order recurrence, liftable only with a wider carry.
-
-    :param state: The body state.
-    :param sdfg: SDFG owning the state.
-    :param write_edge: The edge storing to the carrier.
-    :param out_name: The carrier array.
-    :param loop_var: The loop iteration variable.
-    :param k_w: Constant offset of the carrier write.
-    :param max_carries: How many distinct carry offsets to accept (2 for the second-order recurrence).
-    :returns: ``(expr, leaves, chain, carries, reads)`` with ``carries`` mapping each distinct carry
-              offset ``k_r`` to its leaf name, or ``None`` when not liftable.
-    """
+    """Compose the straight-line chain behind a write into one symbolic expression."""
     leaves: dict[str, Leaf] = {}
     chain: list[Any] = []
     carry: dict[Any, str] = {}  # simplified k_r -> leaf name, per distinct carry offset
@@ -301,13 +216,7 @@ def value_walk(
 
 
 def check_leaf_is_one_element(edge) -> None:
-    """Refuse a leaf read that is not ONE element on the array side.
-
-    Every leaf is rebuilt as an edge into a scalar tasklet connector. A copy edge carrying a
-    multi-element region and an ``other_subset`` is a real copy, not a scalar read; it stays an
-    AccessNode-to-AccessNode path for the copy lowering at codegen to handle, and the matcher
-    declines it rather than flattening it into a connector read that means something narrower.
-    """
+    """Refuse leaf reads that are not one element on the array side."""
     array_subset = edge.data.subset if edge.data.data == edge.src.data else edge.data.other_subset
     if array_subset is None:
         raise Refused("leaf read names neither side of its memlet")
@@ -317,11 +226,7 @@ def check_leaf_is_one_element(edge) -> None:
 
 
 def wire_through(state: SDFGState, src: nodes.AccessNode, out_name: str) -> tuple[list[Any], Any] | None:
-    """``(wire nodes, edge feeding them)`` when ``src`` is a transient wire the value walk passes through.
-
-    A transient written exactly once here and read exactly once is a wire, not a value; so is the
-    split pair :func:`split_access_writer` finds.
-    """
+    """Wire nodes a value walk passes through."""
     desc = state.sdfg.arrays.get(src.data)
     in_edges = data_in_edges(state, src)
     # Ordering edges out of it are checked by :func:`affine_wire_is_private` once the chain is known
@@ -340,17 +245,7 @@ def wire_through(state: SDFGState, src: nodes.AccessNode, out_name: str) -> tupl
 
 
 def carry_offset(subset: Any, loop_var: str, k_w: Any, state: SDFGState, direction: int = 1) -> Any | None:
-    """The offset ``k_r`` of a carrier read ``out[i + k_r]`` that is a carry, or ``None``. A reverse sweep
-    (``direction == -1``) reads ``out[k_r - i]`` after writing ``out[k_w - i]``, so its distance is ``k_r - k_w``.
-
-    The shape checks come first and short-circuit: a subset this does not classify hands back
-    ``k_r = None``, and the distance below would raise on it rather than refuse.
-
-    The carry may then reach back any POSITIVE distance: at distance S the recurrence is S
-    independent unit-stride ones, one per residue class of the index mod S, and the libnode scans
-    them as such. Zero or negative is not a carry at all -- it reads what this iteration or a later
-    one writes -- and a distance whose sign is unknown is decided by the caller's specialization.
-    """
+    """Carry offset of a carrier read, or None when it is not a carry."""
     axis, k_r, others, coef = classify_subset(subset, loop_var)
     if axis != 0 or coef != direction or others or k_r is None:
         return None
@@ -360,12 +255,7 @@ def carry_offset(subset: Any, loop_var: str, k_w: Any, state: SDFGState, directi
 
 
 def split_access_writer(state: SDFGState, node: nodes.AccessNode) -> nodes.AccessNode | None:
-    """The twin AccessNode a frontend-split transient read takes its value from, or ``None``.
-
-    Two reads of one carrier (``a[i] + a[i-1]*b[i]``) leave each slice transient as TWO nodes: one
-    written by the copy, one read by the tasklet, joined only by an ordering edge. The value walk
-    follows that edge as a wire when the twin is written exactly once and read by nothing else.
-    """
+    """Twin access a frontend-split transient read takes its value from."""
     if not state.sdfg.arrays[node.data].transient or state.out_degree(node) != 1:
         return None
     if any(not e.data.is_empty() for e in state.in_edges(node)):
@@ -381,12 +271,7 @@ def split_access_writer(state: SDFGState, node: nodes.AccessNode) -> nodes.Acces
 
 
 def reads_the_pre_loop_value(edge, loop_var: str, k_w: Any, direction: int = 1) -> bool:
-    """Whether a carrier read sits at or AHEAD of the write (``out[i + k]``, constant ``k >= k_w``).
-
-    No earlier iteration writes that element, so the read sees the value the loop entered with:
-    an ordinary per-iteration operand of the recurrence, not a carry. TSVC s321
-    ``a[i] = a[i] + a[i-1]*b[i]`` reads ``a[i]`` that way, and its delta is that read.
-    """
+    """Whether a carrier read sits at or ahead of the write."""
     subset = edge.data.subset if edge.data.data == edge.src.data else edge.data.other_subset
     axis, k_r, others, coef = classify_subset(subset, loop_var)
     if axis != 0 or coef != direction or others or k_r is None:
@@ -396,18 +281,7 @@ def reads_the_pre_loop_value(edge, loop_var: str, k_w: Any, direction: int = 1) 
 
 
 def split_linear_in_carry(expr: Any, carry: str) -> tuple | None:
-    """Split ``expr`` into ``(coefficient, offset)`` with ``expr == coefficient * carry + offset``.
-
-    The proof, not a pattern match. ``diff`` gives a candidate coefficient for ANY expression;
-    what decides linearity is that the coefficient is free of the carry and that the residual
-    vanishes identically. ``carry**2`` differentiates to ``2*carry``, ``sin(carry)`` to
-    ``cos(carry)``, ``Max(carry, w)`` to a Heaviside in the carry -- each drags the carry into the
-    coefficient and is refused there.
-
-    :param expr: The recurrence's composed value.
-    :param carry: Name of the leaf holding ``out[i + k_r]``.
-    :returns: ``(coef, offset)``, or ``None`` when the value is not linear in the carry.
-    """
+    """Split an expression into coefficient and offset linear in the carry."""
     sym = symbolic.pystr_to_symbolic(carry)
     if sym not in expr.free_symbols:
         return None
@@ -424,13 +298,7 @@ def split_linear_in_carry(expr: Any, carry: str) -> tuple | None:
 
 
 def python_code_for(expr: Any) -> str | None:
-    """Render ``expr`` as a Python tasklet expression, or ``None`` if it does not round-trip.
-
-    The round-trip is the point: the rebuilt tasklets must compute what the matcher proved about,
-    and the symbolic printer is not contractually a Python emitter -- an expression carrying a
-    function the parser will not read back is refused here rather than emitted as code that means
-    something else.
-    """
+    """Render an expression as Python tasklet code, or None."""
     text = str(expr)
     try:
         if symbolic.simplify(symbolic.pystr_to_symbolic(text) - expr) != 0:
@@ -441,13 +309,7 @@ def python_code_for(expr: Any) -> str | None:
 
 
 def split_recurrence(expr: Any, carries: dict[Any, str], k_w: Any, trip: Any) -> tuple | None:
-    """``(coef_code, coef2_code, delta_code, k_r)`` of a first- or second-order linear recurrence, or ``None``.
-
-    One carry is the first-order recurrence at any carry distance (``coef2_code`` is ``None``). Two must
-    sit at ``k_w - 1`` and ``k_w - 2``, with ``expr`` linear in each and no product of the two (TSVC
-    s322 ``a[i] = a[i] + a[i-1]*b[i] + a[i-2]*c[i]``); the scan then needs at least two elements, since
-    a one-element operand reaches the libnode as a scalar.
-    """
+    """Coefficient, second coefficient, delta and carry offset of a linear recurrence."""
     if len(carries) == 1:
         k_r, name = next(iter(carries.items()))
         split = split_linear_in_carry(expr, name)
@@ -473,13 +335,7 @@ def split_recurrence(expr: Any, carries: dict[Any, str], k_w: Any, trip: Any) ->
 
 
 def split_linear_fractional(expr: Any, carry: str, k_r: Any, k_w: Any, trip: Any) -> tuple | None:
-    """``(p1, q1, p0, k_r, q0)`` codes of ``expr == (p1 * carry + p0) / (q1 * carry + q0)``, or ``None``.
-
-    The first-order linear-fractional (Moebius) recurrence ``x[i] = (p1[i] x[i-1] + p0[i]) / (q1[i] x[i-1] + q0[i])``
-    lifts as a scan of 2x2 matrix products: the numerator and the denominator are each
-    proven linear in the carry, and the denominator must read it (else the value is affine, handled above). Only at
-    carry distance 1 and over at least two elements, since a one-element operand reaches the libnode as a scalar.
-    """
+    """Numerator/denominator coefficients of a linear-fractional recurrence."""
     if symbolic.simplify(k_w - k_r) != 1 or isinstance(trip, (int, sympy.Integer)) and int(trip) < 2:
         return None
     sym = symbolic.pystr_to_symbolic(carry)
@@ -499,13 +355,7 @@ SCAN_HEADS = {sympy.Add: ScanOp.SUM, sympy.Mul: ScanOp.PRODUCT, sympy.Max: ScanO
 
 
 class ScanUpdate(NamedTuple):
-    """A tasklet whose value is ``a OP b`` for an associative ``OP``.
-
-    :param op: The operator.
-    :param out_conn: The output connector the value goes to.
-    :param operands: The input connectors combined, in connector order.
-    :param literal: The numeric second operand of ``a + c`` or ``a * c`` as Python source, else ``None``.
-    """
+    """Tasklet computing one associative update of bare operands."""
 
     op: ScanOp
     out_conn: str
@@ -514,12 +364,7 @@ class ScanUpdate(NamedTuple):
 
 
 def scan_update(tasklet: nodes.Tasklet) -> ScanUpdate | None:
-    """Classify ``tasklet``'s value (:func:`tasklet_symbolic_output`) as one associative update of bare operands.
-
-    Each operand is an input connector, or, for ``+`` and ``*``, one integer or float literal (``a - 0.5`` is
-    ``a + -0.5``). Anything else (a cast, a nested operation, a third operand) is not an update the scan rewrite
-    can replace by its delta, so it is refused.
-    """
+    """Classify a tasklet value as one associative update of bare operands."""
     if len(tasklet.out_connectors) != 1:
         return None
     out_conn = next(iter(tasklet.out_connectors))
@@ -558,13 +403,7 @@ SCAN_FOLD_OPERATOR: dict[ScanOp, str] = {ScanOp.SUM: "+", ScanOp.PRODUCT: "*", S
 
 
 def fold_identity(op: str | ScanOp, dtype: dtypes.typeclass) -> Any:
-    """The seed of a fold over ``op`` at ``dtype``: the value one more ``acc = acc op seed`` leaves unchanged, or
-    ``None`` when ``dtype`` has none the code generators can spell.
-
-    ``op`` is ``+ - * min max and or`` or a scalar :class:`ScanOp` (``-`` seeds as ``+``: ``acc - x`` folds a sum).
-    Integers seed ``min``/``max`` with their exact ``iinfo`` bounds (a float ``inf`` would be cut when stored), floats
-    with ``inf``/``-inf`` as ``::dace::scan::detail::min_identity``/``max_identity`` do, and a logical fold starts
-    from the truth value it cannot change, a bool when the accumulator is one."""
+    """Identity seed of a fold op at a dtype."""
     if isinstance(op, ScanOp):
         op = SCAN_FOLD_OPERATOR.get(op, "")
     nptype = dtype.as_numpy_dtype()
@@ -585,12 +424,7 @@ def fold_identity(op: str | ScanOp, dtype: dtypes.typeclass) -> Any:
 
 
 def carried_fold(expr: Any, carry: str) -> tuple[ScanOp, Any] | None:
-    """``(op, rest)`` with ``expr == carry OP rest`` and ``rest`` free of ``carry``, ``OP`` associative, or ``None``.
-
-    ``carry`` must be one bare argument of the head: ``s + a + b`` folds ``a + b``, ``s - y`` folds ``-y``, while
-    ``y - s``, ``s * s`` and ``s + s * y`` read the carry other than as the fold's accumulator and are refused, as is a
-    division ``s / y``.
-    """
+    """Fold of a carry expression with the rest free of the carry."""
     fold = split_fold(expr, carry, SCAN_HEADS)
     if fold is None:
         return None

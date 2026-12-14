@@ -1,17 +1,10 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
-"""``PropagateIndexSubsets`` -- inline promoted index symbols back into memlet subsets.
+"""Inline promoted index symbols back into memlet subsets.
 
-Frontend promotes computed index ``i + offset`` -> scalar (``i_plus_offset``, tasklet-written)
--> symbol (``__sym = i_plus_offset`` on iedge) used in subset ``A[__sym]``. Opaque symbol hides
-iter-var ``i`` from tile-access classifier -> mis-staged access. Fix: inline promoted index back
-to original arithmetic (``A[__sym]`` / ``A[i_plus_offset]`` -> ``A[i + offset]``) via
-:func:`~dace.transformation.passes.vectorization.utils.tile_access.propagate_subset` -> direct
-access, widens to dense load.
-
-Data-dependent indices (gather ``A[idx[i]]``) left untouched: keep symbol, flow to gather
-machinery. Run AFTER if-condition mask lowering (flat single-level body states -> reaching-def
-walk complete), BEFORE tiling passes (widening sees direct subset). Pairs: ``SymbolPropagation``
-(folds ``__sym`` layer) before, ``RemoveUnusedSymbols`` (sweeps dead promotion symbols) after.
+The frontend promotes ``i + offset`` through a scalar and symbol, hiding the
+iter-var from the tile-access classifier. Inline the promotion back to the
+original arithmetic so the access widens to a dense load. Data-dependent
+indices (``A[idx[i]]``) are left untouched for gather machinery.
 """
 
 from typing import Any
@@ -57,7 +50,7 @@ def may_rewrite(subset: subsets.Subset, defs: dict[str, Any], memo: dict[int | s
 
 
 class PropagateIndexSubsets(ppl.Pass):
-    """Inline promoted index symbols into memlet subsets (dense-access recovery)."""
+    """Inline promoted index symbols into memlet subsets."""
 
     CATEGORY: str = "Vectorization Preparation"
 

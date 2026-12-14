@@ -431,6 +431,25 @@ def test_map_whose_tasklet_assigns_the_parameter_is_left_unchanged():
     assert sdfg.to_json() == before
 
 
+def test_refused_map_rebase_keeps_the_range_object_identical():
+    """A tasklet assigning the map parameter refuses the rebase before touching anything:
+    the range object is IDENTICAL (``is``), not merely equal, and the body is untouched."""
+    sdfg = dace.SDFG("tasklet_assigns_param_origin")
+    sdfg.add_array("B", [4], dace.float64)
+    state = sdfg.add_state()
+    tasklet, entry, _ = state.add_mapped_tasklet(
+        "m", {"i": "1:4"}, {}, "i = i + 1\nb = i", {"b": dace.Memlet("B[i]")}, external_edges=True
+    )
+    before_range = entry.map.range
+    before_code = tasklet.code.as_string
+    before = sdfg.to_json()
+
+    assert NormalizeIterationDomains().apply_pass(sdfg, {}) is None
+    assert entry.map.range is before_range, "a refused rebase must not rebuild the range"
+    assert tasklet.code.as_string == before_code, "a refused rebase must not touch the body"
+    assert sdfg.to_json() == before
+
+
 @pytest.mark.parametrize("normalizer", [NormalizeIterationDomains, NormalizeLoopsAndMaps])
 def test_loop_whose_body_reassigns_its_start_symbol_is_left_unchanged(normalizer):
     """``for i = K; ...`` with ``K = K + 1`` in the body: ``a[i + K]`` would read the moved ``K``."""
@@ -563,6 +582,7 @@ if __name__ == "__main__":
         test_rebased_map_shifts_the_parameter_in_every_statement_of_a_tasklet(language, code, rewritten, expected)
     test_rebased_loop_counter_is_shifted_inside_calls_in_loop_and_branch_conditions()
     test_map_whose_tasklet_assigns_the_parameter_is_left_unchanged()
+    test_refused_map_rebase_keeps_the_range_object_identical()
     test_loop_whose_body_reassigns_its_start_symbol_is_left_unchanged(NormalizeIterationDomains)
     test_loop_whose_body_reassigns_its_start_symbol_is_left_unchanged(NormalizeLoopsAndMaps)
     test_default_canonicalize_rebases_one_based_loops_to_zero("cpu")

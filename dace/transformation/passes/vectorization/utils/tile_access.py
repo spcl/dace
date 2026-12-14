@@ -1,57 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
-"""K-dim tile access classifier for the vectorization tile pipeline.
-
-:func:`classify_tile_access`: given a memlet subset, the K tile iter-vars, optionally the inner
-SDFG, how does access vary as the K-dim tile iterates its (W_0, ..., W_{K-1}) lanes?
-
-Target-isa-agnostic, no SDFG mutation. Sole output = :class:`TileAccess` record; emitter consumes
-it to pick a tile lib node (``TileGather`` / ``TileLoadStrided`` / ``TileGather`` (``gather_dims``) /
-``TileScatter`` / ``TileScatter`` (``gather_dims``) / ``TileBroadcast``). Arch intrinsics live in
-lib-node expansions.
-
-Per-dim classification
-----------------------
-
-Each subset dim tagged independently as a :class:`PerDimKind`:
-
-* **BROADCAST** -- no tile iter-var in dim expr (loop-invariant; one element splats to all lanes).
-* **STRUCTURED_1** -- one tile iter-var as direct top-level symbol, identity coeff
-  (``iter_var + c``): lane ``l`` reads ``addr + l * elem_size``.
-* **AFFINE** -- iter-var(s) as direct symbols, non-unit coeff (``2*i + 3``) or combined (``i + j``).
-  Emitter picks strided-load / loop-of-loads / GATHER fallback per arch.
-* **GATHER** -- tile iter-var inside a :class:`Subscript` (``arr[idx[i]]``). Data-dependent; always
-  lowers to TileGather (gather_dims).
-
-Whole-subset composition (DIAGONAL / TRANSPOSE flags)
------------------------------------------------------
-
-Whole-subset kind = strongest per-dim kind, order ``GATHER > AFFINE > STRUCTURED > BROADCAST``.
-Two composition flags:
-
-* **diagonal** -- a STRUCTURED_1 iter-var is direct symbol in multiple dims (``arr[i, i]``).
-* **transpose** -- STRUCTURED_1 iter-vars in non-canonical permutation of ``spec.iter_vars``.
-
-Both informational; per locked design both fold into ``TileGather`` (``gather_dims``) today
-(diagonal → 1-D index tile; transpose → permuted index tile or transpose intrinsic).
-
-dim_strides convention
-----------------------
-
-Non-GATHER dims expose the per-dim coefficient as ``dim_strides`` for load/store lib nodes:
-
-* ``0`` -- BROADCAST (dim invariant per lane; splat).
-* ``1`` -- STRUCTURED_1 (lane ``l`` reads index ``l`` more).
-* ``c > 1`` -- AFFINE with coefficient ``c``.
-
-Mixed-rank broadcasts (K=0->K=2 full splat; K=1->K=2 one-dim broadcast; ...) drop out
-automatically: BROADCAST dims get ``dim_stride = 0``, expansion replicates across lanes.
-
-Gather-side composition rule
-----------------------------
-
-ANY GATHER dim → whole-subset kind GATHER. Non-GATHER dims fold into the gather's index expr inline
-(structured dims contribute affine sub-exprs; no separate index tile).
-"""
+"""K-dim tile access classifier for the vectorization tile pipeline."""
 
 import ast
 import enum
@@ -102,8 +50,7 @@ class PerDimKind(enum.Enum):
 
 
 class TileAccessKind(enum.Enum):
-    """Whole-subset kind: strongest per-dim kind wins, order ``GATHER > AFFINE > STRUCTURED >
-    BROADCAST``. DIAGONAL / TRANSPOSE compositions tagged on :class:`TileAccess` for emitter info."""
+    """Whole-subset kind (strongest per-dim kind wins)."""
 
     BROADCAST = "broadcast"
     STRUCTURED = "structured"
@@ -113,8 +60,7 @@ class TileAccessKind(enum.Enum):
 
 @dataclass(frozen=True, slots=True)
 class TileAccess:
-    """Result of :func:`classify_tile_access` (data only). Emitter reads it + surrounding scope
-    (mask availability, target_isa) to pick a lib node and wire its properties."""
+    """Result of classify_tile_access (data only)."""
 
     #: Whole-subset kind (strongest per-dim kind).
     kind: TileAccessKind
@@ -177,8 +123,7 @@ ScanCache: TypeAlias = tuple[
 
 
 def _safe_sympify(expr: object) -> sympy.Expr | None:
-    """Best-effort sympify. ``None`` on failure (caller treats unparseable exprs as opaque --
-    typically GATHER or refused)."""
+    """Best-effort sympify; ``None`` on failure."""
     try:
         return symbolic.pystr_to_symbolic(str(expr))
     except Exception:
@@ -186,8 +131,7 @@ def _safe_sympify(expr: object) -> sympy.Expr | None:
 
 
 def _memo_sympify(text: str, memo: dict[str, sympy.Expr | None]) -> sympy.Expr | None:
-    """:func:`_safe_sympify` behind a string-keyed memo. Safe anywhere: the parse is a pure
-    function of the string."""
+    """String-keyed memoised sympify."""
     if text in memo:
         return memo[text]
     expr = _safe_sympify(text)
@@ -196,10 +140,7 @@ def _memo_sympify(text: str, memo: dict[str, sympy.Expr | None]) -> sympy.Expr |
 
 
 def _direct_symbols(expr: sympy.Expr) -> set[str]:
-    """Symbol names appearing OUTSIDE any gather Subscript in ``expr``. Math functions on iter-vars
-    (``floor(i / 4)``, ``exp(i)``) still expose ``i`` as direct (iter-var in address arithmetic, no
-    memory load; affine-coeff analysis catches non-affine cases). :class:`~dace.symbolic.Subscript`
-    = only stop boundary (explicit data-dependent access)."""
+    """Symbol names appearing outside any gather Subscript in ``expr``."""
     if expr is None:
         return set()
     if isinstance(expr, sympy.Symbol):
@@ -236,11 +177,7 @@ _CAST_PREFIX_RE = re.compile(
 
 
 def _strip_casts(expr: sympy.Expr) -> sympy.Expr:
-    """Collapse dtype-cast Function nodes (``int64(i)`` -> ``i``) in ``expr``.
-
-    Cast = no-op for index arithmetic but hides affine structure (``int64(i) + c`` not recognised as
-    ``i + c``). Done at sympy level per the "parse with dace.symbolic" convention.
-    """
+    """Collapse dtype-cast Function nodes in ``expr``."""
     if expr is None:
         return expr
     try:
@@ -252,38 +189,12 @@ def _strip_casts(expr: sympy.Expr) -> sympy.Expr:
 
 
 def _sympify_tasklet_rhs(text: str) -> sympy.Expr | None:
-    """Parse a tasklet/interstate RHS to a sympy expr, casts collapsed.
-
-    Strip only the unparseable ``dace.``/``np.`` prefix textually, then defer to
-    :func:`dace.symbolic.pystr_to_symbolic` + sympy-level cast collapse.
-    """
+    """Parse a tasklet/interstate RHS to sympy, casts collapsed."""
     return _strip_casts(_safe_sympify(_CAST_PREFIX_RE.sub("", text)))
 
 
 def reaching_ise_assignment(state: SDFGState, symbol: str) -> str | None:
-    """Backward-walk the (flat) state graph from ``state`` for the nearest interstate-edge
-    assignment of ``symbol`` (its reaching definition).
-
-    Frontend emits one ``__sym_i_plus_offset1 = <local>`` per program point (read-b, read-a,
-    write-a), so symbol is multiply-assigned across the body; only the assignment on the path into
-    ``state`` is right.
-
-    Flat-states pre-condition: after if-condition mask lowering the body CFG is one level of plain
-    states, so a one-level BFS over ``state``'s region edges is a complete reaching-def (no
-    parent-CFG ascent).
-
-    Before that lowering the pre-condition does not hold: an ``if`` block between the assignment and
-    ``state`` can reassign ``symbol`` on one branch (an index clamped to ``0`` or ``n - 1`` at the
-    border of a grid). The walk cannot say which assignment reaches ``state``, and returning the one
-    on the region edge silently drops the clamp. So when it walks past a nested region (conditional,
-    loop or plain) that assigns ``symbol`` anywhere inside it, it returns ``None``: unresolved, the
-    symbol stays in the subset.
-
-    :param state: The access state (an :class:`SDFGState`).
-    :param symbol: Symbol whose reaching definition is sought.
-    :returns: RHS expression string, or ``None`` when no assignment reaches or when a nested region
-        on the way also assigns ``symbol``.
-    """
+    """Nearest interstate-edge assignment of ``symbol`` reaching ``state``."""
     region = state.parent_graph
     if region is None:
         return None
@@ -310,28 +221,7 @@ def reaching_ise_assignment(state: SDFGState, symbol: str) -> str | None:
 def build_symbol_definition_map(
     inner_sdfg: SDFG | None, state: SDFGState | None = None, scan_cache: dict[int, ScanCache] | None = None
 ) -> dict[str, sympy.Expr]:
-    """Map ``symbol_name -> defining sympy expression`` for symbols resolvable within ``inner_sdfg``
-    (optionally reaching-def-disambiguated at ``state``).
-
-    Two definition sources (frontend promotes a computed index like ``i + offset1`` through BOTH into
-    a memlet subset):
-
-    1. **Interstate-edge assignments** ``sym = rhs``. Uniquely-assigned → recorded directly.
-       Multiply-assigned (one ``__sym_i_plus_offset1`` per program point) → disambiguated by reaching
-       def at ``state`` when given, else omitted (unresolved).
-    2. **Scalar AccessNodes written by a single tasklet** ``__out = <body>``. Body input connectors
-       rewritten to source data names (``__in2`` -> ``offset1``) via :meth:`subs`, casts collapsed,
-       so recorded expr is in terms of source arrays/scalars + directly-read symbols (map iter-var
-       ``i`` appears verbatim).
-
-    Ambiguity resolved toward omission: unresolvable symbol absent from map, so
-    :func:`resolve_index_expr` leaves it as-is (correctness-preserving fallback).
-
-    :param inner_sdfg: Body SDFG to scan; ``None`` yields an empty map.
-    :param state: Optional access state for reaching-def disambiguation of multiply-assigned
-        interstate symbols.
-    :returns: ``{name: sympy.Expr}`` of resolvable symbols.
-    """
+    """Map ``symbol -> defining sympy expr`` resolvable within ``inner_sdfg``."""
     if inner_sdfg is None:
         return {}
 
@@ -505,21 +395,7 @@ def build_symbol_definition_map(
 def resolve_index_expr(
     expr: sympy.Expr, inner_sdfg: SDFG | None, _defs: dict[str, sympy.Expr] | None = None, _max_depth: int = 16
 ) -> sympy.Expr:
-    """Resolve promoted index symbols in ``expr`` back to their defining arithmetic so iter-var
-    dependence is visible to the classifier.
-
-    Frontend promotes a computed index ``i + offset1`` to a scalar then to a symbol
-    ``__sym_i_plus_offset1`` in the memlet subset; classifier would else see that opaque symbol as
-    loop-invariant. Substitutes each resolvable free symbol (see
-    :func:`build_symbol_definition_map`) with its definition, recursively, to a fixpoint or
-    ``_max_depth``. Cycle/ambiguity safe: unresolvable symbols untouched.
-
-    :param expr: The (sympified) index expression to resolve.
-    :param inner_sdfg: Body SDFG carrying the definitions.
-    :param _defs: Precomputed definition map (internal; built once per subset).
-    :param _max_depth: Substitution-iteration cap (cycle guard).
-    :returns: Resolved expression (or ``expr`` unchanged if nothing resolves).
-    """
+    """Resolve promoted index symbols in ``expr`` back to defining arithmetic."""
     if expr is None:
         return expr
     defs = build_symbol_definition_map(inner_sdfg) if _defs is None else _defs
@@ -540,17 +416,7 @@ def resolve_index_expr(
 
 
 def _scalar_loaded_from_array(sdfg: SDFG, name: str, memo: dict[str, bool] | None = None) -> bool:
-    """True if ``name`` is a transient Scalar whose value is loaded from a (non-Scalar) Array -- a
-    gather-index scalar (``N__slice = Xiv[j]``, written by a memlet COPY). The frontend promotes such
-    a scalar to a subset symbol (``__sym_N__slice = N__slice``); ``build_symbol_definition_map``
-    source 2 only rewrites TASKLET-defined scalars to their source array, so a COPY-defined one is
-    missed and the array name never surfaces. The scalar is state-local, so inlining it into a later
-    state's subset references it out of scope (undeclared-identifier compile error) -- keep the
-    promoted symbol instead.
-
-    :param memo: Optional ``{name: bool}`` memo for one UNMUTATED ``sdfg``; without it every free
-        symbol of every memlet bound pays a full SDFG scan.
-    """
+    """True if ``name`` is a transient Scalar loaded from a non-Scalar Array."""
     if memo is not None:
         hit = memo.get(name)
         if hit is not None:
@@ -562,7 +428,7 @@ def _scalar_loaded_from_array(sdfg: SDFG, name: str, memo: dict[str, bool] | Non
 
 
 def _scan_scalar_loaded_from_array(sdfg: SDFG, name: str) -> bool:
-    """Uncached body of :func:`_scalar_loaded_from_array`."""
+    """Uncached body of _scalar_loaded_from_array."""
     import dace.data as dt
 
     desc = sdfg.arrays.get(name)
@@ -590,17 +456,7 @@ def _scan_scalar_loaded_from_array(sdfg: SDFG, name: str) -> bool:
 
 
 def expr_is_data_dependent(expr: sympy.Expr, sdfg: SDFG, memo: dict[str, bool] | None = None) -> bool:
-    """True if ``expr`` is a data-dependent index -- reads an array value (a gather like ``idx[i]``),
-    so must NOT be inlined into a memlet subset (stays gather form for the gather machinery).
-
-    Detected three ways: a :class:`~dace.symbolic.Subscript` node anywhere, a free symbol naming a
-    non-Scalar :class:`~dace.data.Array` descriptor (resolver rewrites a gather scalar's defining
-    tasklet to read the source array name, so ``idx`` shows up as a free symbol), or a transient
-    Scalar loaded from an Array (a copy-defined gather-index scalar the tasklet-only rewrite misses).
-
-    :param memo: Optional gather-scalar memo for ``sdfg``, forwarded to
-        :func:`_scalar_loaded_from_array` (see its contract).
-    """
+    """True if ``expr`` is a data-dependent index (gather)."""
     if expr is None:
         return False
     import dace.data as dt
@@ -626,27 +482,7 @@ def propagate_subset(
     defs: dict[str, sympy.Expr] | None = None,
     data_dep_memo: dict[str, bool] | None = None,
 ) -> Range | None:
-    """Rewrite a memlet ``subset`` by inlining promoted index symbols back to their original
-    arithmetic (``A[__sym]`` / ``A[i_plus_offset]`` -> ``A[i+offset]``) so access is direct, widens
-    to a dense load.
-
-    Each range bound resolved via :func:`resolve_index_expr` (crossing interstate-edge assignments +
-    scalar-defining tasklets, reaching-def via ``state``). Bound left untouched when its resolved
-    form is data-dependent (:func:`expr_is_data_dependent`) -- a genuine gather index that must keep
-    its symbol/Subscript for the gather machinery.
-
-    :param subset: The memlet :class:`~dace.subsets.Range` to rewrite.
-    :param inner_sdfg: Body SDFG carrying the symbol/scalar definitions.
-    :param state: Access state for reaching-def disambiguation.
-    :param defs: The ``build_symbol_definition_map(inner_sdfg, state)`` result, when the caller
-                 already holds it. A caller rewriting every subset of a state builds it once and
-                 passes it here rather than paying for a whole-SDFG scan per subset; the map is a
-                 function of ``(inner_sdfg, state)`` only, and a subset rewrite does not change it.
-                 ``None`` builds it here, as before.
-    :param data_dep_memo: Gather-scalar memo for ``inner_sdfg`` (see
-        :func:`_scalar_loaded_from_array`); ``None`` scopes a fresh one to this subset.
-    :returns: A new :class:`~dace.subsets.Range` if anything changed, else ``None``.
-    """
+    """Rewrite a memlet subset by inlining promoted index symbols."""
     if inner_sdfg is None or not isinstance(subset, Range):
         return None
     if defs is None:
@@ -687,20 +523,7 @@ def propagate_subset(
 def is_tile_dependent(
     symbol: str, iter_vars: set[str], inner_sdfg: SDFG | None, memo: dict[str, bool] | None = None
 ) -> bool:
-    """True iff ``symbol`` transitively depends on a tile iter-var (section 4.2 join rule).
-
-    Depends via interstate-edge assignments in ``inner_sdfg``. Same relation codegen uses for
-    per-lane materialisation, reused as ground truth for GATHER fallback. Walks
-    ``inner_sdfg.all_interstate_edges()`` collecting ``edge.data.assignments``, follows RHS free
-    symbols transitively. ``memo`` caches per-symbol results.
-
-    :param symbol: Symbol name to test.
-    :param iter_vars: The K tile iter-var names.
-    :param inner_sdfg: Body NSDFG (assignments live on its interstate edges). ``None`` → only the
-        direct ``symbol in iter_vars`` check fires.
-    :param memo: Optional shared memo across calls.
-    :returns: ``True`` if ``symbol`` is (transitively) tile-dependent.
-    """
+    """True if ``symbol`` transitively depends on a tile iter-var."""
     if symbol in iter_vars:
         return True
     if inner_sdfg is None:
@@ -724,29 +547,8 @@ def is_tile_dependent(
     return memo[symbol]
 
 
-def classify_symbols(expr: sympy.Expr, iter_vars: Sequence[str], inner_sdfg: SDFG | None) -> dict[str, bool]:
-    """Per-symbol tile-dependence map for every symbol in ``expr``.
-
-    :param expr: The expression to walk.
-    :param iter_vars: Tile iter-var names.
-    :param inner_sdfg: Body NSDFG carrying interstate assignments.
-    :returns: ``{symbol_name: is_tile_dependent}`` for every free symbol in ``expr``. Tile
-        iter-vars appear in the map (always ``True``).
-    """
-    if expr is None:
-        return {}
-    iter_var_set = set(iter_vars)
-    memo: dict[str, bool] = {}
-    out: dict[str, bool] = {}
-    for fs in expr.free_symbols:
-        name = str(fs)
-        out[name] = is_tile_dependent(name, iter_var_set, inner_sdfg, memo)
-    return out
-
-
 def _gather_subscripts(expr: sympy.Expr) -> list[symbolic.Subscript]:
-    """Every :class:`Subscript` node anywhere in ``expr``. Detects data-dependent indices
-    (``arr[idx[i]]``)."""
+    """Every Subscript node in ``expr``."""
     if expr is None:
         return []
     result: list[symbolic.Subscript] = []
@@ -760,10 +562,7 @@ def _gather_subscripts(expr: sympy.Expr) -> list[symbolic.Subscript]:
 
 
 def _find_named_symbol(expr: sympy.Expr, var_name: str) -> sympy.Symbol | None:
-    """Actual :class:`sympy.Symbol` instance in ``expr`` named ``var_name``. DaCe's ``symbol``
-    subclasses :class:`sympy.Symbol` but doesn't compare equal to a fresh ``sympy.Symbol``;
-    :func:`sympy.Poly` then treats the mismatched generator as opaque (degree 0). Picking the real
-    symbol out of ``expr.free_symbols`` lets Poly see the variable."""
+    """Actual sympy Symbol in ``expr`` named ``var_name``."""
     if expr is None:
         return None
     for s in expr.free_symbols:
@@ -773,8 +572,7 @@ def _find_named_symbol(expr: sympy.Expr, var_name: str) -> sympy.Symbol | None:
 
 
 def affine_coeff_for(expr: sympy.Expr, var_name: str) -> sympy.Expr | None:
-    """Coefficient of ``var_name`` in ``expr`` if ``expr`` is affine in it (``expr = coeff * var +
-    rest``, ``rest`` free of ``var_name``). ``None`` if non-affine or unresolvable."""
+    """Coefficient of ``var_name`` if ``expr`` is affine in it, else ``None``."""
     if expr is None:
         return None
     sym = _find_named_symbol(expr, var_name) or symbolic.pystr_to_symbolic(var_name)
@@ -790,8 +588,7 @@ def affine_coeff_for(expr: sympy.Expr, var_name: str) -> sympy.Expr | None:
 
 
 def affine_offset_for(expr: sympy.Expr, var_name: str) -> sympy.Expr | None:
-    """Constant term of ``expr`` w.r.t. ``var_name`` (the ``c`` in ``coeff * var + c``). ``None`` if
-    non-affine."""
+    """Constant term of ``expr`` in ``var_name`` if affine, else ``None``."""
     if expr is None:
         return None
     sym = _find_named_symbol(expr, var_name) or symbolic.pystr_to_symbolic(var_name)
@@ -805,16 +602,7 @@ def affine_offset_for(expr: sympy.Expr, var_name: str) -> sympy.Expr | None:
 
 
 def detect_replicate_factor(expr: sympy.Expr, var_name: str) -> int | None:
-    """Detect ``int_floor(var + c0, k)`` with ``c0 % k == 0`` at the top of ``expr``; return the
-    divisor ``k``.
-
-    ``None`` when: not an ``int_floor`` / ``int_ceil`` call, divisor not a concrete positive integer,
-    or dividend not affine in ``var_name``.
-
-    Within-dim replicate: dim still walks the source array (not a full-dim broadcast), but every
-    ``k`` consecutive lanes share one source element. Codegen reads a ``W / k``-element contracted
-    box, group-broadcasts.
-    """
+    """Divisor ``k`` for ``int_floor(var + c0, k)`` replication, else ``None``."""
     if expr is None:
         return None
     fname = type(expr).__name__
@@ -855,12 +643,7 @@ def detect_replicate_factor(expr: sympy.Expr, var_name: str) -> int | None:
 
 
 def detect_modular_factor(expr: sympy.Expr, var_name: str) -> int | None:
-    """Detect ``(c * var + c0) % N`` -- the MODULAR per-dim pattern.
-
-    Returns ``N`` (positive integer) when ``expr`` is a Mod / mod call with positive-integer RHS and
-    LHS affine in ``var_name``; else ``None``. Tile-aligned cases (``N | c * W_p``) detected later by
-    the classifier so MODULAR can reduce to LINEAR.
-    """
+    """Modulus ``N`` for ``(c*var + c0) % N``, else ``None``."""
     if expr is None:
         return None
     fname = type(expr).__name__
@@ -881,9 +664,7 @@ def detect_modular_factor(expr: sympy.Expr, var_name: str) -> int | None:
 
 
 def _resolve_gather_index_an(inner_sdfg: SDFG | None, expr: sympy.Expr) -> nodes.AccessNode | None:
-    """If ``expr`` has exactly one Subscript whose base is an array name in ``inner_sdfg.arrays``,
-    return an :class:`AccessNode` for that array from any state. ``None`` when there are zero /
-    multiple subscripts, the base isn't an array, or no AccessNode exists."""
+    """AccessNode for the single-Subscript base array in ``expr``, if resolvable."""
     if inner_sdfg is None or expr is None:
         return None
     subs = _gather_subscripts(expr)
@@ -910,23 +691,7 @@ def classify_tile_access(
     state: SDFGState | None = None,
     sym_defs: dict[str, sympy.Expr] | None = None,
 ) -> TileAccess:
-    """Classify a memlet subset for tile lib-node dispatch.
-
-    :param subset: The :class:`Range` to classify (typically a memlet's ``subset``).
-    :param iter_vars: The K tile iter-var names, in tile-lane order (innermost-last by convention).
-    :param inner_sdfg: Optional inner SDFG to resolve GATHER index AccessNodes and promoted index
-        symbols. ``None`` outside the body context (gather-index field left empty).
-    :param state: Optional access state; disambiguates multiply-assigned promoted index symbols by
-        reaching definition (one ``__sym_i_plus_offset1`` per program point).
-    :param sym_defs: The symbol-definition map for ``(inner_sdfg, state)``, when the caller already
-        has one. Building it scans every interstate edge and scalar write in the body, which is
-        wasted work for a caller classifying many subsets of the SAME body -- the per-lane subset
-        walk over a large tiled state does exactly that, and rebuilding it per subset made the
-        predicate quadratic. Not cached across calls on purpose: passes mutate the body between
-        them, and a stale map would silently mis-classify an access.
-    :returns: A :class:`TileAccess` record. Always returns, never raises. Unrecognisable patterns
-        degrade to GATHER (correctness fallback).
-    """
+    """Classify a memlet subset for tile lib-node dispatch (never raises; GATHER fallback)."""
     iter_var_set: set[str] = set(iter_vars)
 
     per_dim_kind: list[PerDimKind] = []
@@ -1192,15 +957,7 @@ def classify_tile_access(
 
 
 def _holds_one_value(desc: dt.Data) -> bool:
-    """Whether ``desc`` holds exactly one element -- a ``Scalar``, or an ``Array`` whose every
-    dimension simplifies to 1 (the ``(1,)`` / ``(1, 1)`` frontend artifacts).
-
-    Mirrors ``WidenAccesses._is_widenable``, which decides the same shapes are tile-widenable;
-    importing it here would close an import cycle, and the question is about the descriptor alone.
-
-    :param desc: the data descriptor to test.
-    :returns: ``True`` when the descriptor carries a single value.
-    """
+    """Whether ``desc`` holds exactly one element."""
     if isinstance(desc, dt.Scalar):
         return True
     if isinstance(desc, dt.Array):
@@ -1215,8 +972,7 @@ def _holds_one_value(desc: dt.Data) -> bool:
 
 
 def pair_window(desc: dt.Data, window: Subset) -> bool:
-    """Whether ``window`` takes the whole trailing size-2 dim of ``desc`` (a float pair, a complex number), which a tile
-    keeps whole after its lanes."""
+    """Whether ``window`` takes the whole trailing size-2 dim of ``desc``."""
     ranges = as_range(window).ranges
     if not isinstance(desc, dt.Array) or len(ranges) < 2 or len(ranges) != len(desc.shape):
         return False
@@ -1225,7 +981,7 @@ def pair_window(desc: dt.Data, window: Subset) -> bool:
 
 
 def indexes_connector(node: nodes.Node, conn: str | None) -> bool:
-    """Whether ``node``, if a tasklet, subscripts its connector ``conn`` in its body."""
+    """Whether ``node``, if a tasklet, subscripts its connector ``conn``."""
     if not isinstance(node, nodes.Tasklet):
         return True
     return node.language is dtypes.Language.Python and any(
@@ -1235,8 +991,7 @@ def indexes_connector(node: nodes.Node, conn: str | None) -> bool:
 
 
 def pair_buffer(sdfg: SDFG, name: str) -> bool:
-    """Whether the transient ``name`` holds one float pair (a complex number), shape ``(1..., 2)``, which every memlet
-    takes whole and every tasklet indexes: per lane it widens to a ``(widths..., 2)`` pair tile."""
+    """Whether transient ``name`` holds one float pair widened per lane to ``(widths, 2)``."""
     desc = sdfg.arrays[name]
     if not (isinstance(desc, dt.Array) and desc.transient and len(desc.shape) >= 1 and desc.shape[-1] == 2):
         return False
@@ -1257,19 +1012,7 @@ def pair_buffer(sdfg: SDFG, name: str) -> bool:
 
 
 def data_is_lane_indexed(inner_sdfg: SDFG, name: str, iter_vars: Sequence[str]) -> bool:
-    """True iff some memlet indexes ``name`` BY a tile iter-var.
-
-    Such a transient carries the lane axis in its OWN indexing -- CloudSC's ``zsolqa[jm, jn, jl]``,
-    shape ``(nclv, nclv, klon)`` -- so it holds a whole lane DIMENSION, not one value per lane. It
-    is already the shape the tile machinery reads: widening it to ``(W, ...)`` would add a second
-    lane axis. A genuine per-lane buffer (a sliding window ``tmp[0:2] = a[i:i+2]``) indexes ``tmp``
-    by constants and is NOT lane-indexed by this test.
-
-    :param inner_sdfg: the body SDFG whose memlets are inspected.
-    :param name: the data name to test.
-    :param iter_vars: the K tile iter-var names.
-    :returns: whether the lane axis is part of the data's own indexing.
-    """
+    """True if some memlet indexes ``name`` by a tile iter-var."""
     desc = inner_sdfg.arrays.get(name)
     if desc is None:
         return False

@@ -218,6 +218,132 @@ def test_an_arm_copying_a_scalar_through_a_destination_memlet_is_a_select():
         assert_matches({"y": np.array([want])}, {"y": y})
 
 
+@dace.program
+def two_demoted_guards(
+    a: dace.float64[NC],
+    b: dace.float64[NC],
+    c: dace.float64[NC],
+    d: dace.float64[NC],
+    g_arr: dace.float64[NC],
+    h_arr: dace.float64[NC],
+):
+    for i in range(NC):
+        lo = g_arr[i]
+        hi = h_arr[i]
+        if lo < 0.0:
+            b[i] = a[i] + d[i] * d[i]
+        elif hi > 0.0:
+            a[i] = c[i] + d[i] * d[i]
+
+
+def test_two_demoted_guards_wire_connectors_in_sorted_order():
+    """The demoted guards of one chain wire in sorted order: ``demoted_guards`` iterated the plain ``tested``
+    set, so two guards wired their connectors in a hash-seed dependent order (a private probe read a
+    different key order per seed). A select's input connectors are the mapping's value order."""
+    from dace.sdfg import nodes
+
+    sdfg = select_form(two_demoted_guards)
+    selects = [
+        n for n, parent in sdfg.all_nodes_recursive() if isinstance(n, nodes.Tasklet) and n.label.startswith("select_")
+    ]
+    assert selects, sdfg
+    for select in selects:
+        wired = [str(conn) for conn in select.in_connectors if str(conn).startswith("_in_")]
+        assert wired == ["_in_hi", "_in_lo"], wired
+    rng = np.random.default_rng(8)
+    a, c, d, g_arr, h_arr = (rng.normal(size=48) for index in range(5))
+    b = rng.normal(size=48)
+    negative, other = g_arr < 0.0, (~(g_arr < 0.0)) & (h_arr > 0.0)
+    expected_a, expected_b = a.copy(), b.copy()
+    expected_b[negative] = a[negative] + d[negative] ** 2
+    expected_a[other] = c[other] + d[other] ** 2
+    sdfg(a=a, b=b, c=c, d=d, g_arr=g_arr, h_arr=h_arr, NC=48)
+    assert_matches({"a": expected_a, "b": expected_b}, {"a": a, "b": b})
+
+
+@dace.program
+def late_guard(a: dace.float64[NC], b: dace.float64[NC], c: dace.float64[NC], d: dace.float64[NC], e: dace.float64[NC]):
+    g = 0.0
+    for i in range(NC):
+        if g < 0.0:
+            b[i] = a[i] + d[i] * d[i]
+        else:
+            a[i] = c[i] + d[i] * e[i]
+        g = c[i]
+
+
+def test_a_guard_written_after_the_conditional_keeps_the_branch():
+    """A guard whose only write follows the conditional is not fresh per iteration: the existential loop-wide
+    write scan accepted it anyway, so the conversion wired a read of a not-yet-written scalar. The branch
+    stays and no select carries a guard connector."""
+    from dace.sdfg import nodes
+
+    sdfg = select_form(late_guard)
+    assert any(isinstance(b, ConditionalBlock) for b in sdfg.all_control_flow_blocks(recursive=True)), sdfg
+    assert not any(
+        isinstance(n, nodes.Tasklet) and any(str(conn).startswith("_in_") for conn in n.in_connectors)
+        for n, parent in sdfg.all_nodes_recursive()
+    ), sdfg
+    rng = np.random.default_rng(9)
+    a, c, d, e = (rng.normal(size=40) for index in range(4))
+    b = rng.normal(size=40)
+    expected_a, expected_b = a.copy(), b.copy()
+    g = 0.0
+    for i in range(40):
+        if g < 0.0:
+            expected_b[i] = expected_a[i] + d[i] * d[i]
+        else:
+            expected_a[i] = c[i] + d[i] * e[i]
+        g = c[i]
+    sdfg(a=a, b=b, c=c, d=d, e=e, NC=40)
+    assert_matches({"a": expected_a, "b": expected_b}, {"a": a, "b": b})
+
+
+@dace.program
+def one_path_guard(
+    a: dace.float64[NC],
+    b: dace.float64[NC],
+    c: dace.float64[NC],
+    d: dace.float64[NC],
+    e: dace.float64[NC],
+    f: dace.float64[NC],
+):
+    g = -1.0
+    for i in range(NC):
+        if f[i] > 0.5:
+            g = c[i]
+        if g < 0.0:
+            b[i] = a[i] + d[i] * d[i]
+        else:
+            a[i] = c[i] + d[i] * e[i]
+
+
+def test_a_guard_written_on_one_path_only_keeps_the_branch():
+    """A guard written on one branch of an earlier conditional is not fresh on every path: the conversion
+    declined, so no select carries a guard connector and the guarded read stays conditional."""
+    from dace.sdfg import nodes
+
+    sdfg = select_form(one_path_guard)
+    assert not any(
+        isinstance(n, nodes.Tasklet) and any(str(conn).startswith("_in_") for conn in n.in_connectors)
+        for n, parent in sdfg.all_nodes_recursive()
+    ), sdfg
+    rng = np.random.default_rng(10)
+    a, c, d, e, f = (rng.normal(size=40) for index in range(5))
+    b = rng.normal(size=40)
+    expected_a, expected_b = a.copy(), b.copy()
+    g = -1.0
+    for i in range(40):
+        if f[i] > 0.5:
+            g = c[i]
+        if g < 0.0:
+            expected_b[i] = expected_a[i] + d[i] * d[i]
+        else:
+            expected_a[i] = c[i] + d[i] * e[i]
+    sdfg(a=a, b=b, c=c, d=d, e=e, f=f, NC=40)
+    assert_matches({"a": expected_a, "b": expected_b}, {"a": a, "b": b})
+
+
 if __name__ == "__main__":
     test_an_if_else_if_chain_storing_one_element_is_one_select()
     test_an_if_else_whose_arm_copies_the_element_is_a_select_after_canonicalize()
@@ -226,3 +352,6 @@ if __name__ == "__main__":
     test_an_if_else_storing_different_arrays_is_one_map_of_selects()
     test_an_arm_reading_its_own_store_keeps_the_branch()
     test_an_arm_copying_a_scalar_through_a_destination_memlet_is_a_select()
+    test_two_demoted_guards_wire_connectors_in_sorted_order()
+    test_a_guard_written_after_the_conditional_keeps_the_branch()
+    test_a_guard_written_on_one_path_only_keeps_the_branch()

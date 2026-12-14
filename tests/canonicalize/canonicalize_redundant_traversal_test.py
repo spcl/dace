@@ -28,7 +28,7 @@ part that survives being measured somewhere else.
 What each kernel pays, and what one of them stopped paying:
 
 * ``ext_break_post_body`` (TSVC ``s482``) and ``ext_break_find_first`` (``s481``) -- lifted to a
-  CHUNKED find-first (:class:`~dace.transformation.passes.canonicalize.idiom_recognition.lift_break_to_find_first.LiftBreakToFindFirst`).
+  CHUNKED find-first (:class:`~dace.transformation.passes.canonicalize.idiom_recognition.find_first.FindFirstLift`).
   An earlier lowering put one whole-array ``FindFirst`` in front of the body map, and on ``s482``,
   whose predicate ``c[i] > b[i]`` names the same arrays as the body ``a[i] += b[i] * c[i]``, that
   was three extra streams for a form measuring 0.70x; it was withdrawn. The chunked form searches
@@ -317,3 +317,18 @@ def test_s243_nested_body_gets_the_per_chunk_seam():
     buffers = anti_dependence_buffers(canonical_sdfg("s243_d_single"))
     assert list(buffers) == ["a_antidep_seam"], buffers
     assert buffers["a_antidep_seam"] < N // 1000, buffers
+
+
+if __name__ == "__main__":
+    test_s482_break_loop_buys_no_traversal()
+    test_s481_break_loop_buys_no_traversal()
+    test_war_unit_snapshot_is_a_per_chunk_seam()
+    test_s1244_gets_the_per_chunk_seam()
+    test_s319_accumulates_in_the_map_that_writes()
+    test_s482_search_should_not_restream_the_body_arrays()
+    test_s422_shifted_write_gets_the_per_chunk_seam()
+    test_s423_wide_shifted_write_gets_the_per_chunk_seam()
+    test_s112_read_behind_gets_the_per_chunk_seam()
+    test_s116_stepped_nested_body_gets_the_per_chunk_seam()
+    test_s211_distributed_writer_gets_the_per_chunk_seam()
+    test_s243_nested_body_gets_the_per_chunk_seam()

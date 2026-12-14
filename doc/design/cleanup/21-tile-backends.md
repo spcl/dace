@@ -42,6 +42,12 @@ walker and one `Dialect` interface (`codegen/python/kernel.py`, `emit.py`); each
   ault25 (Triton) within 15% of the hand-written kernels; if not, keep Triton's hand-written kernel as the Triton
   implementation and use tile ops for the others.
 
+**21-B source port: DONE.** `tile_expansions.py` now supplies the shared `TileOps` expansion for every dialect;
+`triton_expansions.py`, its test home, and all selection shims are deleted. Local evidence covers 126 generated and
+syntax-checked kernels, six library-source checks, and **54 + 46 + 2** passing host tests, including the no-identity
+Reduce CuPy-fallback regression. GPU numerics, Triton L-size timing and CUDA-13 cuTile execution remain unverified;
+they are acceptance gates, not skipped passes.
+
 ## Ticket 21-C: the two cuTile lowerings accept and refuse the same operations
 
 - Build one case list (tile op kind x dtype x shape class) from `libraries/tileops/ops.py` and the dialects' `functions`

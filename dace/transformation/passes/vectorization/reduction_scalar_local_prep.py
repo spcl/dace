@@ -1,17 +1,9 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
-"""Scalar-localize an array-slot reduction accumulator so the tile widener can widen it.
+"""Scalar-localize an array-slot reduction accumulator so the widener can widen it.
 
-The widener folds a map-body reduction into per-lane partials plus one ``TileReduce`` only when
-the accumulator is a scalar variable. A map-exit WCR into one element of a multi-element array
-(``s[3] += a[i] * b[i]``) has none, so the vectorizer would refuse. This pass rewrites it to a
-private scalar accumulator seeded from the slot, with a writeback afterwards, via
-:func:`~dace.transformation.passes.canonicalize.privatize_reduction_accumulator.privatize_reduction_accumulator`;
-seed and writeback stay in the outer scope so the map body remains one dataflow state.
-
-Fires only when it enables widening: a genuine multi-element array slot, an associative op
-(``+`` / ``*`` / ``min`` / ``max``), a loop-invariant slot, on an innermost unit-step map. A
-recurrence that reads the accumulator in the body is not a map-exit WCR and never matches; the
-rewrite is value-preserving, also for zero iterations.
+Rewrites a map-exit WCR into one array element as a private scalar accumulator
+with seed and writeback, via ``privatize_reduction_accumulator``. Only fires when
+it enables widening: multi-element slot, associative op, loop-invariant slot.
 """
 
 from typing import Any

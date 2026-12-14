@@ -1,30 +1,10 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
-"""Normalize a masked-write bare-if tasklet to the first-class ``IT`` function form.
+"""Normalize a masked-write bare-if tasklet to the ``IT`` function form.
 
-Python frontend lowers a boolean-masked assignment ``A[mask] = value``
-(``dace/frontend/python/newast.py``: ``tasklet_code += 'if __in_cond:\\n    '``) to a tasklet
-whose body is a bare ``if`` with no else::
-
-    if __in_cond:
-        __out = value            # __out writes A[i]; when !cond, A[i] left as-is
-
-A bare ``if`` STATEMENT is not straight-line -> ``SplitTasklets`` mis-splits it and every op
-detector in ``ConvertTaskletsToTileOps`` (expect ``lhs = rhs`` bodies) skips it. Rewrite to a
-first-class conditional-write function: single straight-line expression analysed uniformly like
-``ITE``::
-
-    __out = IT(__in_cond, value)
-
-``IT(cond, e)`` = write-only ternary: write ``e`` where ``cond``, else leave destination
-unchanged. Unlike ``ITE(cond, t, e)`` it has NO else arm -> never reads the old value;
-``ConvertTaskletsToTileOps`` lowers it to a masked ``TileScatter`` (``cond`` mask gates the store,
-inactive lanes untouched). Runs in vectorize prep, before ``SplitTasklets``.
-
-``IT`` is a first-class primitive, not a tile-only marker: :mod:`dace.codegen.cppunparse` unparses
-``out = IT(c, v)`` to the guarded statement ``if (c) { out = v; }``, so it lowers correctly in a
-scalar / remainder-tail scope too (where the tile passes never run). It has to be a statement
-rather than a function like ``ITE`` precisely because it has no else arm -- there is no value to
-return when the predicate is false.
+The frontend lowers ``A[mask] = value`` to a bare ``if __in_cond: __out = value``,
+which no op detector matches. Rewrite to ``__out = IT(__in_cond, value)``: a
+write-only ternary lowered to a masked ``TileScatter``. ``IT`` is first-class
+(``cppunparse`` renders it as a guarded statement), so scalar tails lower too.
 """
 
 import ast
@@ -44,8 +24,7 @@ from dace.transformation import pass_pipeline as ppl
 
 
 class NormalizeMaskedWriteTasklets(ppl.Pass):
-    """Rewrite every masked-write bare-if tasklet (``if cond: out = e``) into the
-    ``out = IT(cond, e)`` function form. See the module docstring."""
+    """Rewrite masked-write bare-if tasklets to ``out = IT(cond, value)``."""
 
     CATEGORY: str = "Vectorization Preparation"
 
@@ -234,29 +213,7 @@ class IfExpToITE(ast.NodeTransformer):
 
 
 class NormalizeTernaryTasklets(ppl.Pass):
-    """Rewrite a tasklet-body Python ternary (``out = t if cond else e``) into the first-class
-    ``out = ITE(cond, t, e)`` function form.
-
-    ``SplitTasklets`` (:mod:`dace.transformation.passes.split_tasklets`, ``ASTSplitter``) already
-    knows how to lower a ternary to ``ITE`` -- but only as a BY-PRODUCT of splitting a
-    multi-operation body into single-op SSA statements. When the ternary IS the whole body,
-    ``to_ssa`` collapses it to exactly one SSA line, and ``SplitTasklets`` treats that as
-    "already split" (its ``len(ssa_statements) > 1`` gate) and leaves the ORIGINAL raw ternary in
-    place. A flat ``_o = _t if _cond else 0.0`` (or a Symbol arm, or any parenthesisation /
-    whitespace variant) therefore reaches ``ConvertTaskletsToTileOps`` unrewritten, where
-    ``_detect_ite``'s raw-ternary branch only fires for an EXACT permutation of three
-    IN-CONNECTOR names -- a literal or Symbol arm (n_in in (1, 2)) is missed entirely, even
-    though the equivalent ``ITE(...)`` call spelling is already handled for those arities.
-
-    This pass closes the gap at the body-text level: the tasklet's sole assignment is parsed,
-    and if its RHS is a top-level ``ast.IfExp`` (nested arms rewritten too, innermost first), it is
-    rewritten to the composed ``ITE(cond, t, e)`` call. Purely a text rewrite -- each arm
-    (in-connector, free symbol, or literal/constant expression) passes through ``ast.unparse``
-    verbatim, so no connector is invented, renamed, or dropped, and no symbol is touched. Runs in
-    vectorize prep alongside :class:`NormalizeMaskedWriteTasklets` (same IT/ITE family, same
-    prep slot) -- but unlike ``IT``, ``ITE`` always writes one of its two arms (no masking
-    semantics), so this pass needs no tiled-vs-scalar-tail distinction.
-    """
+    """Rewrite a tasklet-body ternary to ``out = ITE(cond, t, e)``."""
 
     CATEGORY: str = "Vectorization Preparation"
 

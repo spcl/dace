@@ -1,8 +1,8 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
 """Wrap each innermost map body in a single NestedSDFG.
 
-Precondition for remainder-split + iteration-mask passes: every innermost map
-body becomes one uniform unit.
+Precondition for remainder-split and mask passes: one uniform body unit per map.
+Provably-divisible trips stay un-nested unless the masked-tail path needs a body.
 """
 
 from typing import Any

@@ -35,8 +35,7 @@ def reach_bits(state: SDFGState, order: list[nodes.Node], index: dict[nodes.Node
 
 
 class StateFacts:
-    """What the decisions in one state read and no drop, reroute or split changes: the data each view aliases and each
-    node's accesses."""
+    """What the decisions in one state read and no drop, reroute or split changes: the data each view aliases and each node's accesses."""
 
     def __init__(self, state: SDFGState) -> None:
         self.state = state
@@ -60,8 +59,7 @@ def viewed_data(state: SDFGState) -> dict[str, str | None]:
 
 
 def accesses(state: SDFGState, node: nodes.Node, roots: dict[str, str | None]) -> tuple[set[str], set[str]] | None:
-    """``(touched, written)`` data of ``node``, views resolved to what they alias; ``None`` where a view does not
-    resolve or the node has an ordered side effect, which no data shows."""
+    """``(touched, written)`` data of ``node``, views resolved to what they alias; ``None`` where a view does not resolve or the node has an ordered side effect, which no data shows."""
     if isinstance(node, nodes.CodeNode) and node.has_ordered_side_effects(state.sdfg):
         return None
     if isinstance(node, nodes.AccessNode):
@@ -100,8 +98,7 @@ def conflict(left: tuple[set[str], set[str]] | None, right: tuple[set[str], set[
 def lost_conflicts(
     state: SDFGState, edge: MultiConnectorEdge[Memlet], facts: StateFacts
 ) -> list[tuple[nodes.Node, nodes.Node]] | None:
-    """The ``(before, after)`` pairs of conflicting nodes that only the ordering ``edge`` keeps ordered, or ``None``
-    when the edge also keeps an endpoint in the state or in its scope."""
+    """The ``(before, after)`` pairs of conflicting nodes that only the ordering ``edge`` keeps ordered, or ``None`` when the edge also keeps an endpoint in the state or in its scope."""
     if state.degree(edge.src) < 2 or state.degree(edge.dst) < 2:
         return None  # the edge is all that keeps an endpoint in the state
     scope = state.scope_dict()
@@ -134,9 +131,7 @@ def guards_nothing(state: SDFGState, edge: MultiConnectorEdge[Memlet], facts: St
 
 
 def own_access(state: SDFGState, node: nodes.NestedSDFG, access: nodes.AccessNode, outgoing: bool) -> list:
-    """``node``'s data edges into (``outgoing``) or out of ``access``, when ``access`` can hand them to an access node
-    of its own: a non-view sink (source) with other writers (readers), whose in-edges (out-edges) are unordered among
-    themselves."""
+    """``node``'s data edges into (``outgoing``) or out of ``access``, when ``access`` can hand them to an access node of its own: a non-view sink (source) with other writers (readers), whose in-edges (out-edges) are unordered among themselves."""
     if isinstance(access.desc(state.sdfg), data.View):
         return []
     if (state.out_degree(access) if outgoing else state.in_degree(access)) > 0:
@@ -167,8 +162,7 @@ def data_neighbors(state: SDFGState, node: nodes.Node) -> tuple[list[nodes.Node]
 
 
 def route_through_data(state: SDFGState, node: nodes.NestedSDFG, facts: StateFacts) -> bool:
-    """Drop ``node``'s blocking ordering edges that guard nothing, and replace the others by edges through its data
-    access nodes if that keeps the state acyclic."""
+    """Drop ``node``'s blocking ordering edges that guard nothing, and replace the others by edges through its data access nodes if that keeps the state acyclic."""
     dropped = drop_unguarding_edges(state, node, facts)
     ins, outs = blocking_ordering_edges(state, node)
     if not ins and not outs:

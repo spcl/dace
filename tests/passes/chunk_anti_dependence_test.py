@@ -299,6 +299,13 @@ def test_the_seam_holds_exactly_one_slot_per_thread_plus_one():
     assert not sympy.sympify(shape[0]).find(sympy.ceiling), f"a raw ceiling survived: {shape[0]}"
 
 
+def test_equal_sized_chunks_use_static_schedules():
+    sdfg = _canonical(_shift)
+    assert ChunkAntiDependence().apply_pass(sdfg, {}) == 1
+    maps = _chunk_maps(sdfg)
+    assert maps and all(m.omp_schedule == dtypes.OMPScheduleType.Static for m in maps)
+
+
 def test_short_constant_extent_stays_bit_exact():
     """The shrunk chunk still lands its seams where the reads cross, at a size that does not divide."""
     sdfg = _canonical(_shift_fixed)
@@ -789,7 +796,7 @@ def _subset_sum(items: dace.int64[N], target: dace.int64[1], count: dace.int64[1
         v = items[d]
         if v <= goal:
             prev[:] = ways
-            ways[v:] = ways[v:] + prev[:goal + 1 - v]
+            ways[v:] = ways[v:] + prev[: goal + 1 - v]
     count[0] = ways[goal]
 
 
@@ -798,14 +805,13 @@ def test_symbolic_read_behind_chunks_the_scicomp_subset_sum():
     from dace.transformation.passes.canonicalize.finalize import finalize_for_target
     from dace.transformation.passes.canonicalize.pipeline import canonicalize
 
-    reference = canonicalize(
-        _subset_sum.to_sdfg(simplify=True), target="cpu", validate=True, nonnegative_symbols=["N"]
-    )
+    reference = canonicalize(_subset_sum.to_sdfg(simplify=True), target="cpu", validate=True, nonnegative_symbols=["N"])
     sdfg = canonicalize(_subset_sum.to_sdfg(simplify=True), target="cpu", validate=True, nonnegative_symbols=["N"])
     assert ChunkAntiDependence().apply_pass(sdfg, {}) == 1
     finalize_for_target(sdfg, "cpu")
     sdfg.validate()
     assert "ways_antidep_seam" in sdfg.arrays
+    assert str(_seam_buffer(sdfg).shape[1]) == "goal + 1"
     assert "prev_0" not in sdfg.arrays
     assert not any(name.endswith("_split_snap") or "_antidep_snap" in name for name in sdfg.arrays)
 

@@ -312,18 +312,184 @@ def fused_stencil(program) -> tuple[dace.SDFG, dace.SDFG]:
 
 
 @pytest.mark.parametrize("program", [stencil[0] for stencil in STENCILS], ids=STENCIL_IDS)
-def test_a_stencil_time_loop_is_one_cooperative_launch_with_two_grid_syncs(program):
-    """One launch runs every time step: a barrier after the first stencil (the second reads its output) and one at
-    the end of the step (the next step reads the second stencil's output)."""
+def test_a_stencil_time_loop_is_one_cooperative_launch_with_grid_syncs_between_stages(program):
+    """One launch runs every time step: a barrier after the first stencil (the second reads its output), one after
+    the second stencil (the slice copy it writes through a transient reads its output: the copy is a stage of its
+    own, never inside the second stencil's state, where every thread would run it while others still write), and
+    one at the end of the step (the next step reads the copied output)."""
     fused = fused_stencil(program)[1]
     syncs = [n for n, s in fused.all_nodes_recursive() if isinstance(n, Sync)]
-    assert len(syncs) == 2
+    assert len(syncs) == 3
+    for node, parent_state in fused.all_nodes_recursive():
+        if isinstance(node, dace.nodes.NestedSDFG):
+            for st in node.sdfg.states():
+                has_kernel = any(isinstance(n, dace.nodes.MapEntry) for n in st.nodes())
+                has_copy = any(
+                    isinstance(e.src, dace.nodes.AccessNode)
+                    and isinstance(e.dst, dace.nodes.AccessNode)
+                    and st.entry_node(e.src) is None
+                    and st.entry_node(e.dst) is None
+                    for e in st.edges()
+                )
+                assert not (has_kernel and has_copy), st.label
     with new_gpu_codegen():
         code = "\n".join(obj.clean_code for obj in fused.generate_code())
     assert code.count("LaunchCooperativeKernel(") == 1 and "LaunchKernel(" not in code
-    assert code.count("cooperative_groups::this_grid().sync();") == 2
+    assert code.count("cooperative_groups::this_grid().sync();") == 3
     # The flat index is as wide as the iteration space needs (int for an int32 extent)
     assert len(re.findall(r"for \((int|int64_t) __mk_g = __mk_tid;", code)) == 2
+
+
+def test_a_slice_copy_after_the_last_kernel_is_its_own_stage():
+    """``B = A + 1; Tmp = B + 1; A = Tmp`` in one state: the copy edge ``Tmp -> A`` runs on every megakernel
+    thread, so it is fissioned into a trailing stage behind a grid barrier instead of staying in the second
+    kernel's state, with ``sync_all`` off as well as on."""
+    for sync_all in (True, False):
+        sdfg = gpu_sdfg("megakernel_trailing_copy")
+        sdfg.add_array("Tmp", [N], dace.float64, storage=dace.StorageType.GPU_Global, transient=True)
+        state = sdfg.add_state("kernels", is_start_block=True)
+        add_stages(state, [("A", "B"), ("B", "Tmp")])
+        state.add_edge(state.add_read("Tmp"), None, state.add_write("A"), None, dace.Memlet("A[0:N]"))
+        sdfg.validate()
+
+        assert InsertGridSyncs(sync_all=sync_all, ownership=False).apply_pass(sdfg, {}) == 2
+        sdfg.validate()
+
+        def kind(block) -> str:
+            if any(isinstance(n, Sync) for n in block.nodes()):
+                return "sync"
+            if any(isinstance(n, dace.nodes.MapEntry) for n in block.nodes()):
+                return "kernel"
+            return "copy"
+
+        def copies(block) -> list[tuple[str, str]]:
+            return [
+                (e.src.data, e.dst.data)
+                for e in block.edges()
+                if isinstance(e.src, dace.nodes.AccessNode)
+                and isinstance(e.dst, dace.nodes.AccessNode)
+                and block.entry_node(e.src) is None
+                and block.entry_node(e.dst) is None
+                and not e.data.is_empty()
+            ]
+
+        blocks = linear_chain(sdfg)
+        assert [kind(b) for b in blocks] == ["kernel", "sync", "kernel", "sync", "copy"]
+        assert copies(blocks[-1]) == [("Tmp", "A")]
+        assert all(not copies(b) for b in blocks if kind(b) == "kernel")
+
+
+def test_a_lone_kernel_without_a_copy_is_not_split():
+    sdfg = gpu_sdfg("megakernel_lone_kernel")
+    state = sdfg.add_state("kernels", is_start_block=True)
+    add_kernel(state, "k0")
+    sdfg.validate()
+
+    assert InsertGridSyncs().apply_pass(sdfg, {}) is None
+    assert linear_chain(sdfg) == [state]
+
+
+def cpu_megakernel_sdfg(name: str, tmp_transient: bool = True) -> dace.SDFG:
+    sdfg = dace.SDFG(name)
+    for array in "ABC":
+        sdfg.add_array(array, [N], dace.float64)
+    if tmp_transient:
+        sdfg.add_transient("Tmp", [N], dace.float64)
+    else:
+        sdfg.add_array("Tmp", [N], dace.float64)
+    return sdfg
+
+
+def add_cpu_kernel(state: dace.SDFGState, label: str, src: str, dst: str, latest: dict | None = None) -> None:
+    inputs = {src: latest[src]} if latest is not None and src in latest else None
+    tasklet, map_entry, exit_ = state.add_mapped_tasklet(
+        label,
+        {"i": "0:N"},
+        {"a": dace.Memlet(f"{src}[i]")},
+        "b = a + 1",
+        {"b": dace.Memlet(f"{dst}[i]")},
+        schedule=dace.ScheduleType.CPU_Multicore,
+        input_nodes=inputs,
+        external_edges=True,
+    )
+    if latest is not None:
+        latest[dst] = state.out_edges(exit_)[0].dst
+
+
+def add_cpu_copy(state: dace.SDFGState, src: str, dst: str, latest: dict | None = None) -> None:
+    write = state.add_write(dst)
+    state.add_edge(state.add_read(src), None, write, None, dace.Memlet(f"{dst}[0:N]"))
+    if latest is not None:
+        latest[dst] = write
+
+
+def run_cpu_megakernel(sdfg: dace.SDFG, extra: dict | None = None) -> None:
+    inputs = {"A": np.full(1000, 1.0), "B": np.full(1000, 100.0), "C": np.full(1000, 200.0)} | (extra or {})
+    want = copy.deepcopy(inputs)
+    sdfg(N=1000, **want)
+    fused = copy.deepcopy(sdfg)
+    fused.name = f"{sdfg.name}_fused"
+    assert len(MegaKernelOptimization(device=dace.dtypes.DeviceType.CPU).apply_pass(fused, {})) == 1
+    fused.validate()
+    got = copy.deepcopy(inputs)
+    fused(N=1000, **got)
+    for name in inputs:
+        np.testing.assert_array_equal(got[name], want[name])
+
+
+def test_a_middle_slice_copy_runs_before_the_kernel_that_reads_it():
+    sdfg = cpu_megakernel_sdfg("megakernel_cpu_middle_copy")
+    state = sdfg.add_state("kernels", is_start_block=True)
+    latest: dict = {}
+    add_cpu_kernel(state, "k1", "A", "Tmp", latest)
+    add_cpu_copy(state, "Tmp", "B", latest)
+    add_cpu_kernel(state, "k2", "B", "C", latest)
+    add_cpu_kernel(state, "k3", "C", "A", latest)
+    run_cpu_megakernel(sdfg)
+
+
+def test_a_middle_slice_copy_with_a_trailing_copy_of_the_same_scratch_matches():
+    sdfg = cpu_megakernel_sdfg("megakernel_cpu_middle_and_trailing_copy")
+    state = sdfg.add_state("kernels", is_start_block=True)
+    latest: dict = {}
+    add_cpu_kernel(state, "k1", "A", "Tmp", latest)
+    add_cpu_copy(state, "Tmp", "B")
+    add_cpu_kernel(state, "k2", "B", "Tmp", latest)
+    add_cpu_copy(state, "Tmp", "A")
+    run_cpu_megakernel(sdfg)
+
+
+def test_a_single_kernel_slice_copy_matches_the_kernel_version():
+    sdfg = cpu_megakernel_sdfg("megakernel_cpu_single_kernel_copy")
+    state = sdfg.add_state("kernels", is_start_block=True)
+    latest: dict = {}
+    add_cpu_kernel(state, "k1", "A", "Tmp", latest)
+    add_cpu_copy(state, "Tmp", "A")
+    run_cpu_megakernel(sdfg)
+
+
+def test_an_early_slice_copy_of_a_reused_name_stays_early():
+    sdfg = cpu_megakernel_sdfg("megakernel_cpu_early_copy", tmp_transient=False)
+    state = sdfg.add_state("kernels", is_start_block=True)
+    latest: dict = {}
+    add_cpu_copy(state, "Tmp", "B")
+    add_cpu_kernel(state, "k1", "B", "C", latest)
+    add_cpu_kernel(state, "k2", "A", "Tmp", latest)
+    run_cpu_megakernel(sdfg, {"Tmp": np.full(1000, 10.0)})
+
+
+def test_a_copy_sharing_its_destination_with_a_kernel_stays_in_place():
+    """Fission cannot cut a copy from a kernel that writes its same destination node; leave the original state valid."""
+    for shared_reader in (False, True):
+        sdfg = cpu_megakernel_sdfg(f"megakernel_cpu_shared_copy_destination_{shared_reader}", tmp_transient=False)
+        state = sdfg.add_state("kernels", is_start_block=True)
+        latest: dict = {}
+        add_cpu_kernel(state, "k1", "A", "B", latest)
+        state.add_edge(state.add_read("Tmp"), None, latest["B"], None, dace.Memlet("B[0:N]"))
+        add_cpu_kernel(state, "k2", "B", "C", latest if shared_reader else None)
+        sdfg.validate()
+        # Both writes produce two, so the shared-writer input itself has one deterministic result.
+        run_cpu_megakernel(sdfg, {"Tmp": np.full(1000, 2.0)})
 
 
 @pytest.mark.gpu
@@ -539,10 +705,11 @@ def test_independent_host_scalar_states_hoist_past_a_kernel_and_stop():
 
 
 @pytest.mark.parametrize("program, dtype, rank, size", STENCILS, ids=STENCIL_IDS)
-def test_a_cpu_stencil_time_loop_is_one_omp_team_with_two_barriers(program, dtype, rank, size):
-    """On the CPU, the time loop runs in one ``omp parallel`` team and the two grid barriers become ``omp barrier``s.
-    The first stencil is an ``omp for nowait``; the second keeps its loop's barrier, because the copy back into the
-    stencil's input reads what every thread wrote. Static scheduling gives a thread the same iterations in every stage."""
+def test_a_cpu_stencil_time_loop_is_one_omp_team_with_barriers_between_stages(program, dtype, rank, size):
+    """On the CPU, the time loop runs in one ``omp parallel`` team and the grid barriers become ``omp barrier``s.
+    Both stencils are ``omp for nowait``; the slice copy back into the stencil's input is a stage of its own behind
+    a barrier, because it reads what every thread wrote. Static scheduling gives a thread the same iterations in
+    every stage."""
     sdfg = program.to_sdfg(simplify=True)
     auto_optimize(sdfg, dace.dtypes.DeviceType.CPU)
     fused = copy.deepcopy(sdfg)
@@ -554,7 +721,7 @@ def test_a_cpu_stencil_time_loop_is_one_omp_team_with_two_barriers(program, dtyp
 
     code = fused.generate_code()[0].clean_code
     assert code.count("#pragma omp parallel") == 1
-    assert code.count("#pragma omp for nowait schedule(static)") == 1 and code.count("#pragma omp barrier") == 2
+    assert code.count("#pragma omp for nowait schedule(static)") == 2 and code.count("#pragma omp barrier") == 3
 
     rng = np.random.default_rng(0)
     inputs = {name: rng.random((size,) * rank).astype(dtype) for name in "AB"}
@@ -771,6 +938,7 @@ if __name__ == "__main__":
     test_a_time_loop_of_stencil_kernels_is_one_chain(heat_3d_test.heat_3d_kernel)
     test_a_kernel_state_with_a_view_forms_no_chain()
     test_host_work_between_loops_splits_them_into_two_chains()
+    test_a_loop_that_breaks_still_finds_its_kernel()
     test_a_loop_whose_condition_reads_data_keeps_only_its_body()
     test_the_cooperative_properties_survive_serialization()
     test_a_cooperative_kernel_launches_cooperatively_and_sizes_its_grid()
@@ -783,7 +951,14 @@ if __name__ == "__main__":
     test_sync_all_separates_independent_stages_too()
     test_a_small_dimension_stays_a_loop_in_every_thread()
     for program in [stencil[0] for stencil in STENCILS]:
-        test_a_stencil_time_loop_is_one_cooperative_launch_with_two_grid_syncs(program)
+        test_a_stencil_time_loop_is_one_cooperative_launch_with_grid_syncs_between_stages(program)
+    test_a_slice_copy_after_the_last_kernel_is_its_own_stage()
+    test_a_lone_kernel_without_a_copy_is_not_split()
+    test_a_middle_slice_copy_runs_before_the_kernel_that_reads_it()
+    test_a_middle_slice_copy_with_a_trailing_copy_of_the_same_scratch_matches()
+    test_a_single_kernel_slice_copy_matches_the_kernel_version()
+    test_an_early_slice_copy_of_a_reused_name_stays_early()
+    test_a_copy_sharing_its_destination_with_a_kernel_stays_in_place()
     for stencil in STENCILS:
         test_the_fused_stencil_matches_the_kernel_per_step_version(*stencil)
     test_kernels_in_a_nested_sdfg_under_a_host_loop_form_a_chain()
@@ -791,8 +966,9 @@ if __name__ == "__main__":
     test_kernels_split_by_a_reassigned_bound_become_one_state_and_one_megakernel()
     test_kernels_split_by_a_reassigned_bound_match_as_one_megakernel()
     test_a_bound_the_host_reads_after_the_kernels_stays_on_the_host()
+    test_independent_host_scalar_states_hoist_past_a_kernel_and_stop()
     for stencil in STENCILS:
-        test_a_cpu_stencil_time_loop_is_one_omp_team_with_two_barriers(*stencil)
+        test_a_cpu_stencil_time_loop_is_one_omp_team_with_barriers_between_stages(*stencil)
     for column_read in COLUMN_READS:
         test_a_stage_reading_only_its_own_column_needs_no_grid_barrier(*column_read)
     for column_read in COLUMN_READS:

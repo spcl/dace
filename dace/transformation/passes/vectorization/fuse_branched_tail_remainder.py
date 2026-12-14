@@ -1,25 +1,9 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
-"""``FuseBranchedTailRemainder`` -- GPU-only post-transform that fuses a tiled main map and its
-remainder map into ONE map whose body is a ``ConditionalBlock`` (full tile -> mask-free tile ops,
-else -> the remainder body), so the pair is one kernel launch and only the partial tile diverges.
+"""Fuse a tiled main map and its remainder map into ONE map with an ``if/else`` body.
 
-The ``else`` arm is, per strategy:
-
-* ``branched_masked_tail`` (GPU K=1 default): the W-strided masked tile map
-  :class:`SplitMapForTileRemainder` peels with ``tail_mode='masked_branch'`` (``__masked_tail``),
-  so no scalar loop is emitted anywhere in the kernel.
-* ``branched_tail``: the step-1 ``__scalar_tail`` map, reused inside a ``Sequential`` lane loop.
-
-Mechanism::
-
-    for each tile-start s over [lb : ub : W]:      # ONE GPU_Device map
-        if (s + W - 1) <= ub:  <MASK-FREE tile body>        # __tile_main NSDFG, unchanged
-        else:                  <MASKED tile body>           # __masked_tail NSDFG, unchanged
-                          -or- for t in [s : ub]: <scalar body>   # __scalar_tail NSDFG
-
-Both bodies are reused unchanged: only the one partial tile start reaches the ``else``, and it is
-exactly the start the peeled slab would have run. Runs last in the GPU pipeline. Scope: K=1 (outer
-prefix params allowed); a pair whose bodies are not single fusable nested SDFGs stays two maps.
+Full tile -> mask-free tile ops; else -> masked tile (``branched_masked_tail``,
+GPU K=1 default) or scalar lane loop (``branched_tail``). Both bodies are
+reused unchanged; only the partial tile start reaches the ``else``. K=1 only.
 """
 
 import copy
@@ -44,9 +28,7 @@ _TAIL_MARKERS: tuple[str, ...] = (MASKED_TAIL_MARKER, SCALAR_TAIL_MARKER)
 
 
 def connector_symbol_mapping(nsdfg: NestedSDFG, mapping: dict[str, Any]) -> dict[str, Any]:
-    """A copy of ``mapping`` that also maps, to itself, every symbol a connector's descriptor in ``nsdfg``
-    names: a reused body is placed where those symbols carry the same name, and a No-View nested SDFG must
-    map every symbol its boundary descriptors use."""
+    """Copy ``mapping`` plus identity entries for symbols the connector descriptors name."""
     result = copy.deepcopy(mapping)
     for conn in list(nsdfg.in_connectors) + list(nsdfg.out_connectors):
         for sym in sorted(str(s) for s in nsdfg.sdfg.arrays[conn].free_symbols):
@@ -282,22 +264,29 @@ class FuseBranchedTailRemainder(ppl.Pass):
         outer_data = {e.dst_conn: e.data.data for e in state.in_edges(main_nsdfg)}
         outer_data.update({e.src_conn: e.data.data for e in state.out_edges(main_nsdfg)})
         conn_arrays = dict.fromkeys(list(main_nsdfg.in_connectors) + list(main_nsdfg.out_connectors))
-        for name in conn_arrays:
-            desc = copy.deepcopy(sd.arrays[required(outer_data[name])])
-            desc.transient = False
-            body.add_datadesc(name, desc)
 
         # Symbols the two reused bodies reference from the outer (fused-map) scope. Sorted per
         # mapping value, because ``free_symbols`` is an unordered sympy set and the insertion order
-        # here is observable in the emitted declarations.
+        # here is observable in the emitted declarations. Declared BEFORE the descriptors so
+        # their shapes (e.g. ``N``) never auto-declare at the default type.
         outer_syms = dict.fromkeys(main_entry.map.params)  # every fused-map param is a body symbol
         for nsdfg in (main_nsdfg, rem_nsdfg):
             for value in nsdfg.symbol_mapping.values():
                 free = symbolic.pystr_to_symbolic(str(value)).free_symbols
                 outer_syms.update(dict.fromkeys(sorted(str(s) for s in free)))
+        # Boundary shapes and the reused extent bound live in the outer scope too.
+        for name in conn_arrays:
+            outer_desc = sd.arrays[required(outer_data[name])]
+            outer_syms.update(dict.fromkeys(sorted(str(s) for s in outer_desc.free_symbols)))
+        outer_syms.update(dict.fromkeys(sorted(str(s) for s in symbolic.pystr_to_symbolic(str(tail_ub)).free_symbols)))
         for s in outer_syms:
             if s not in body.symbols:
                 body.add_symbol(s, self._symbol_dtype(resolver, sd, s, state, main_nsdfg))
+
+        for name in conn_arrays:
+            desc = copy.deepcopy(sd.arrays[required(outer_data[name])])
+            desc.transient = False
+            body.add_datadesc(name, desc)
 
         cond_block = ConditionalBlock(f"{base}_remainder_cond", sdfg=body)
         body.add_node(cond_block, ensure_unique_name=True)

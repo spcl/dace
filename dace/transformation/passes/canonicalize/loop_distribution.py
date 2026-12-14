@@ -1,14 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
-"""Loop distribution and statement fission over one shared dependence analysis.
-
-Distribution: every loop body is split into one loop per strongly connected component of
-its dependence graph (:func:`~dace.transformation.passes.canonicalize.dependences.components`
-over :func:`~dace.transformation.passes.canonicalize.dependences.dependences`), so each part
-that can be parallel is a perfect nest. Statement fission is the same decision at statement
-granularity: one perfect nest per independent output statement, including inside ifs and
-gathers. :class:`DistributeLoops` runs statement fission, the distribution fixpoint and the
-conditional last-value split, in that order.
-"""
+"""Loop distribution and statement fission over one shared dependence analysis."""
 
 import copy
 import functools
@@ -28,7 +19,7 @@ from dace.ordered import OrderedSet
 from dace.sdfg import narrowing, nodes
 from dace.sdfg import utils as sdutil
 from dace.sdfg.analysis import polyhedral_isl
-from dace.sdfg.graph import MultiConnectorEdge, SubgraphView
+from dace.sdfg.graph import SubgraphView
 from dace.sdfg.sdfg import memlets_in_ast
 from dace.sdfg.state import (
     ConditionalBlock,
@@ -37,10 +28,10 @@ from dace.sdfg.state import (
     LoopRegion,
     SDFGState,
 )
-from dace.sdfg.utils import data_in_edges, data_out_edges, enclosing_loops
+from dace.sdfg.utils import ValueEdge, data_in_edges, data_out_edges, enclosing_loops, value_edges
 from dace.transformation import helpers, transformation
 from dace.transformation import pass_pipeline as ppl
-from dace.transformation.interstate import InlineMultistateSDFG, InlineSDFG
+from dace.transformation.interstate import InlineMultistateSDFG
 from dace.transformation.interstate.trivial_loop_elimination import TrivialLoopElimination
 from dace.transformation.passes import loop_fission
 from dace.transformation.passes.analysis import loop_analysis
@@ -53,6 +44,9 @@ from dace.transformation.passes.canonicalize.dependences import (
     region_setup,
     state_has_dropped_access,
     statement_dependences,
+)
+from dace.transformation.passes.canonicalize.induction_variable_substitution import (
+    LoopCarriedRotationSubstitution,
 )
 from dace.transformation.passes.canonicalize.sift_statements_into_perfect_nest import sift_imperfect_nests
 from dace.transformation.passes.loop_fission import LoopFission, linear_blocks, per_iter_axes
@@ -191,12 +185,7 @@ def eliminate_trivial_loops(sdfg: SDFG, verdicts: dict[LoopHeader, bool]) -> int
 
 
 def level_parallel(blocks: list[ControlFlowBlock], loop_var: str | None, arrays: dict[str, Any]) -> bool:
-    """Whether ``loop_var`` carries no dependence for ``blocks`` on their own.
-
-    :param blocks: The body blocks to judge together.
-    :param loop_var: The enclosing loop's iteration variable.
-    :param arrays: The owning SDFG's data descriptors, to tell a transient from a real container.
-    """
+    """Whether ``loop_var`` carries no dependence for ``blocks`` on their own."""
     writes: dict[str, frozenset[int]] = {}
     reads: dict[str, frozenset[int]] = {}
     for block in blocks:
@@ -211,11 +200,7 @@ def level_parallel(blocks: list[ControlFlowBlock], loop_var: str | None, arrays:
 
 
 def parallel_level_diagnostic(loop: LoopRegion, groups: list[list[ControlFlowBlock]]) -> tuple[int, int]:
-    """``(fused, distributed)`` parallel levels at ``loop``'s own level, for the split ``groups``.
-
-    :param loop: The loop being distributed.
-    :param groups: The legal group partition of its body blocks.
-    """
+    """``(fused, distributed)`` parallel levels at ``loop``'s own level, for the split ``groups``."""
     loop_var = loop.loop_variable
     arrays = loop.sdfg.arrays
     fused = int(level_parallel([block for group in groups for block in group], loop_var, arrays))
@@ -234,18 +219,7 @@ def dependence_component_groups(
     tried: "weakref.WeakSet[LoopRegion] | None" = None,
     expanded_buffers: dict[int, list[str]] | None = None,
 ) -> list[list[ControlFlowBlock]] | None:
-    """Partition ``loop``'s body blocks into its dependence components (shared analysis).
-
-    One group per :func:`~dace.transformation.passes.canonicalize.dependences.components`
-    partition of :func:`~dace.transformation.passes.canonicalize.dependences.dependences`, in
-    dependence order. When the components do not split, the expansion-aware grouping of the
-    shared analysis (:func:`~dace.transformation.passes.canonicalize.dependences.expansion_groups`)
-    selects the coupling transients to give one slot per iteration; they are expanded here and
-    the components recomputed on the expanded loop, once per loop (``tried``). Refuses
-    (``None``) what the emission cannot carry: a loop without a fixed iteration space, or a
-    body that is not a plain chain of at least two blocks. Assignment-carrying bodies group
-    only through the expansion path, as the forward-flow grouping judged them.
-    """
+    """Partition ``loop``'s body blocks into its dependence components, or ``None`` to refuse."""
     if not loop.loop_variable or not loop_analysis.fixed_iteration_space(loop):
         return None
     if linear_blocks(loop, allow_assignments=True) is None:
@@ -262,8 +236,6 @@ def dependence_component_groups(
     groups = components(statements, deps) if linear_blocks(loop) is not None else []
     expanded_here = expanded_buffers.get(id(loop.sdfg), []) if expanded_buffers is not None else []
     if expanded_here and linear_blocks(loop) is not None:
-        # A buffer this pass already expanded: its writers stay merged (see
-        # output_merged_components), in later rounds as in the expansion round itself.
         axes = (loop.loop_variable,)
         statements, params_of, bound, smt = region_setup(loop, axes)
         deps = statement_dependences(statements, axes, params_of, bound, smt)
@@ -305,17 +277,9 @@ def distribute_loops(
     diagnostics: list[tuple[str, int, int]] | None = None,
     grouping: Callable[[LoopRegion], list[list[ControlFlowBlock]] | None] = dependence_component_groups,
 ) -> int:
-    """Distribute every loop of ``sdfg`` whose body splits into more than one dependence component.
-
-    :param sdfg: The SDFG to transform in place.
-    :param diagnostics: When given, one ``(label, fused, distributed)`` parallel-level record is
-                        appended per split (:func:`parallel_level_diagnostic`).
-    :param grouping: The statement partition of one loop body, ``None`` when it does not split.
-    :returns: The number of loops distributed.
-    """
+    """Distribute every loop of ``sdfg`` whose body splits into more than one dependence component."""
     count = 0
     changed = True
-    # ``grouping`` reads the loop alone, so a refusal stands until a fission inside the loop changes its body.
     refused: set[LoopRegion] = set()
     while changed:
         changed = False
@@ -329,7 +293,6 @@ def distribute_loops(
             if diagnostics is not None:
                 diagnostics.append((loop.label,) + parallel_level_diagnostic(loop, groups))
             refused -= set(enclosing_loops(loop, across_nested=True))
-            # ``add_node`` re-homes each per-group ``copy.deepcopy(loop)`` clone, nested SDFGs included.
             LoopFission._fission_blocks(loop, groups)
             count += 1
             changed = True
@@ -338,24 +301,17 @@ def distribute_loops(
 
 
 def split_statements(sdfg: SDFG) -> int:
-    """Split loop bodies into one perfect nest per independent output statement.
-
-    Per-output replication of NestedSDFGs blocking MapFission (statements inside ifs and
-    gathers), then straight-line, guarded and ordered loop statement fission. Map fission
-    is opt-in via :func:`split_map_bodies` and never runs in the pipeline.
-    """
+    """Split loop bodies into one perfect nest per independent output statement."""
     count = replicate_components(sdfg)
     count += split_loop_bodies(sdfg)
     return count
 
 
 def split_last_values(sdfg: SDFG) -> int:
-    """Split every loop whose only refusal is a conditional last-value scalar; the number split."""
+    """Split every loop whose only refusal is a conditional last-value scalar."""
     split = 0
-    # Each SDFG, nested ones included, holds its own loops
     for owner in list(sdfg.all_sdfgs_recursive()):
         loops = [r for r in owner.all_control_flow_regions() if isinstance(r, LoopRegion) and r.loop_variable]
-        # Each loop is split at most once, on its own refusal
         for loop in loops:
             found = conditional_store(owner, loop)
             if found is None:
@@ -373,17 +329,7 @@ def split_last_values(sdfg: SDFG) -> int:
 @properties.make_properties
 @transformation.explicit_cf_compatible
 class DistributeLoops(ppl.Pass):
-    """Distribute loops and split statements over the shared dependence analysis.
-
-    One pass, three rows in order: statement fission (one perfect nest per independent
-    output statement, including inside ifs and gathers, and one loop per ordered statement
-    group), loop distribution to a fixpoint over the dependence components of each body
-    (with guard motion, trivial-loop elimination and, on GPU, sinking what distribution
-    cannot separate), and the conditional last-value split last. Returns the number of
-    rewrites: loops whose statements split, loops distributed and last values split; a
-    fixpoint that only moved guards, sank statements or dropped trivial loops counts as
-    one when nothing else fired.
-    """
+    """Distribute loops and split statements over the shared dependence analysis."""
 
     CATEGORY: str = "Canonicalization"
 
@@ -394,10 +340,17 @@ class DistributeLoops(ppl.Pass):
         desc="Target policy: 'gpu' also sinks outer statements into the inner "
         "loop to expose the outer axis; 'cpu' distributes only.",
     )
+    peel_limit = properties.Property(
+        dtype=int,
+        default=4,
+        desc="Peel budget for the carried rotation re-run on a split's output (0 disables it); "
+        "the pipeline threads its peel_limit here.",
+    )
 
-    def __init__(self, target: str = "cpu") -> None:
+    def __init__(self, target: str = "cpu", peel_limit: int = 4) -> None:
         super().__init__()
         self.target = target
+        self.peel_limit = peel_limit
 
     def modifies(self) -> ppl.Modifies:
         return ppl.Modifies.Everything
@@ -413,6 +366,8 @@ class DistributeLoops(ppl.Pass):
         expanded_buffers: dict[int, list[str]] = {}
         distributed, guard_changed = self.distribution_fixpoint(sdfg, tried, expanded_buffers)
         count = split_statements(sdfg) + distributed + split_last_values(sdfg)
+        if count:
+            count += LoopCarriedRotationSubstitution(self.peel_limit).apply_pass(sdfg, pipeline_results) or 0
         if count == 0 and guard_changed:
             count = 1
         return count or None
@@ -453,8 +408,6 @@ class DistributeLoops(ppl.Pass):
         return distributed, guard_changed
 
 
-#: An edge of a body state that carries a value.
-ValueEdge = MultiConnectorEdge[Memlet]
 #: ``(state, access node, edge)`` of one input read in an output's producer cone.
 ConeRead = tuple[SDFGState, nodes.AccessNode, ValueEdge]
 #: What the statement analysis walks: a nested SDFG's body, or a loop that is split in place.
@@ -504,11 +457,6 @@ def has_conditional(sdfg: SDFG) -> bool:
 def has_interstate_assignments(sdfg: SDFG) -> bool:
     """Whether ``sdfg`` has any interstate edge carrying an assignment."""
     return any(e.data.assignments for e in sdfg.all_interstate_edges())
-
-
-def value_edges(edges: Iterable[MultiConnectorEdge[Memlet]]) -> list[ValueEdge]:
-    """The edges of ``edges`` that carry a VALUE, dropping the empty-memlet ordering edges."""
-    return [e for e in edges if e.data is not None and not e.data.is_empty()]
 
 
 def producer_edges(state: SDFGState, node: nodes.Node) -> list[ValueEdge]:
@@ -642,6 +590,24 @@ class LoopSplitIndex:
         self.rebinding = None
 
 
+def masked_store(state: SDFGState, node: nodes.AccessNode, out_name: str) -> bool:
+    """Whether ``node`` is a masked store of ``out_name``: its tasklet writer reads the same element it writes.
+
+    A converted select chain's writer keeps the old value of its own target (the value the arm that
+    does not run keeps); a shifted read (``a[i - 1]`` feeding ``a[i]``) is a carry, not a masked store.
+    """
+    for edge in producer_edges(state, node):
+        writer = edge.src
+        if not isinstance(writer, nodes.Tasklet):
+            continue
+        written = edge_subset(edge, out_name)
+        for read_edge in state.in_edges(writer):
+            if isinstance(read_edge.src, nodes.AccessNode) and read_edge.src.data == out_name:
+                if access_offset(edge_subset(read_edge, out_name), written) == 0:
+                    return True
+    return False
+
+
 def output_dependency(sdfg: SDFG, out_name: str, input_names: dict[str, None]) -> dict[str, None]:
     """Inner array names that feed ``out_name``, excluding pure shared inputs."""
     deps: dict[str, None] = {}
@@ -656,7 +622,11 @@ def output_dependency(sdfg: SDFG, out_name: str, input_names: dict[str, None]) -
                 continue
             seen[(st, node)] = None
             if isinstance(node, nodes.AccessNode):
-                if node.data in input_names:
+                # A masked store keeps the old value of its own target, which lists the output among the inputs:
+                # cross the node instead of stopping there, so the walk sees what computes the stored value -- a
+                # guard the whole converted chain shares, a value another arm feeds. A shifted read is a carry:
+                # stopping there keeps a recurrence's shared temporaries out of the other outputs' cones.
+                if node.data in input_names and (node.data != out_name or not masked_store(st, node, out_name)):
                     continue
                 deps[node.data] = None
             stack.extend((s2, e.src) for s2, e in staged_producer_edges(sdfg, st, node, input_names, stage_index))
@@ -801,13 +771,10 @@ def conflict_directions(
     if not isinstance(stride, sympy.Integer) or stride == 0:
         return None
     var = loop.loop_variable
-    # Over both points and the bounds: one sympy expression each, to read their symbols and render them for ISL
     exprs = [narrowing.as_expr(e) for e in [*one, *two, start, end]]
-    # Over the symbols of every expression: their names, which become ISL parameters
     names = OrderedSet(s.name for e in exprs for s in narrowing.free_symbols(e))
     k1, k2 = f"{var}_k1", f"{var}_k2"
     assigned = loop_assigned(loop)
-    # Over the symbol names: a clash with the count names or a symbol the body assigns makes the relation unsound
     if any(name in (k1, k2) or name in assigned for name in names):
         return None
     if var in symbolic.free_symbols_and_functions(start):
@@ -815,17 +782,14 @@ def conflict_directions(
     params = sorted(names - {var})
     cons: list[sympy.Expr] = []
     at: dict[str, sympy.Expr] = {}
-    # Over the two instances: each one's counter ``start + stride * k`` after ``k >= 0`` steps, still within ``end``
     for k in (k1, k2):
         at[k] = exprs[-2] + int(stride) * sympy.Symbol(k, integer=True)
         cons += [sympy.Symbol(k, integer=True), exprs[-1] - at[k] if stride > 0 else at[k] - exprs[-1]]
-    # Over the dimensions of the two points: equal subscripts in every one make both instances touch one element
     for a, b in zip(one, two):
         diff = polyhedral_isl.subs_by_name(a, {var: at[k1]}) - polyhedral_isl.subs_by_name(b, {var: at[k2]})
         cons += [diff, -diff]
     kk1, kk2 = sympy.Symbol(k1, integer=True), sympy.Symbol(k2, integer=True)
     found: OrderedSet[int] = OrderedSet()
-    # Over the three signs of ``k2 - k1``: one exact emptiness query each says whether a conflict has that sign
     for sign, extra in ((-1, [kk1 - kk2 - 1]), (0, [kk2 - kk1, kk1 - kk2]), (1, [kk2 - kk1 - 1])):
         try:
             empty = polyhedral_isl.is_domain_empty([k1, k2], params, cons + extra)
@@ -1098,6 +1062,36 @@ def merge_carried_groups(
     return merged
 
 
+def outermost_condition(code: str) -> str | None:
+    """The first ``if (...)`` test of ``code``, paren-matched, or ``None`` when ``code`` tests nothing."""
+    start = code.find(" if (")
+    if start < 0:
+        return None
+    depth = 0
+    for index in range(start + 4, len(code)):
+        if code[index] == "(":
+            depth += 1
+        elif code[index] == ")":
+            depth -= 1
+            if depth == 0:
+                return code[start + 5 : index]
+    return None
+
+
+def select_conditions(body: Body, out_names: list[str]) -> dict[str, str | None]:
+    """The guard each output's writer selects over, or ``None`` when the writer is no select."""
+    conditions: dict[str, str | None] = dict.fromkeys(out_names)
+    for state in body.states():
+        for node in state.nodes():
+            if not isinstance(node, nodes.AccessNode) or node.data not in conditions or conditions[node.data]:
+                continue
+            for edge in state.in_edges(node):
+                if isinstance(edge.src, nodes.Tasklet):
+                    conditions[node.data] = outermost_condition(edge.src.code.as_string)
+                    break
+    return conditions
+
+
 def independent_groups(body: Body, out_names: list[str], in_names: dict[str, None]) -> list[dict[str, None]]:
     """Partition ``out_names`` so two outputs share a group iff their producer cones overlap."""
     dep = {oc: output_dependency(body, oc, in_names) for oc in out_names}
@@ -1113,61 +1107,17 @@ def independent_groups(body: Body, out_names: list[str], in_names: dict[str, Non
         for b in out_names[i + 1 :]:
             if any(s in dep[b] for s in dep[a]):
                 parent[find(a)] = find(b)
+    # A converted select chain: arms selecting over one guard are one statement (a masked store each -- the value
+    # the arm that does not run keeps), so the fission keeps them one loop rather than one loop per output.
+    guards = select_conditions(body, out_names)
+    for i, a in enumerate(out_names):
+        for b in out_names[i + 1 :]:
+            if guards[a] is not None and guards[a] == guards[b]:
+                parent[find(a)] = find(b)
     groups: dict[str, dict[str, None]] = {}
     for oc in out_names:
         groups.setdefault(find(oc), {})[oc] = None
     return list(groups.values())
-
-
-def plain_map_outputs(state: SDFGState, xit: nodes.MapExit) -> list[str] | None:
-    """The distinct containers written through ``xit``, or ``None`` when one is written by a reduction."""
-    out_names: list[str] = []
-    for e in state.in_edges(xit):
-        if e.data is None or e.data.data is None:
-            continue
-        if e.data.wcr is not None:
-            return None
-        if e.data.data not in out_names:
-            out_names.append(e.data.data)
-    return out_names
-
-
-def rewrites_a_global_it_reads(
-    cfg: SDFG, state: SDFGState, entry: nodes.MapEntry, xit: nodes.MapExit, inner: list[nodes.Node]
-) -> bool:
-    """Whether the map reads a non-transient array it also writes (``t = A[i]; A[i] = t + B[i]; C[i] = t*2``): a
-    clone per output would recompute ``t`` after another clone overwrote ``A[i]``."""
-    read_arrays = dict.fromkeys(
-        e.data.data
-        for e in state.in_edges(entry)
-        if e.data is not None and e.data.data is not None and not cfg.arrays[e.data.data].transient
-    )
-    write_arrays = dict.fromkeys(
-        e.data.data
-        for e in state.in_edges(xit)
-        if e.data is not None and e.data.data is not None and not cfg.arrays[e.data.data].transient
-    )
-    write_arrays.update(
-        dict.fromkeys(
-            n.data
-            for n in inner
-            if isinstance(n, nodes.AccessNode) and state.in_degree(n) > 0 and not cfg.arrays[n.data].transient
-        )
-    )
-    return any(a in write_arrays for a in read_arrays)
-
-
-def clonable_leaf_body(cfg: SDFG, scope: Any, inner: list[nodes.Node]) -> bool:
-    """Whether a map body can be recomputed per output: no view, no nested map or NestedSDFG, no opaque code."""
-    if any(
-        isinstance(cfg.arrays[n.data], data.View)
-        for n in scope.nodes()
-        if isinstance(n, nodes.AccessNode) and n.data in cfg.arrays
-    ):
-        return False
-    if not inner or any(isinstance(n, (nodes.NestedSDFG, nodes.MapEntry, nodes.MapExit)) for n in inner):
-        return False
-    return not any(is_opaque_code(n, cfg) for n in inner)
 
 
 def pruned_group_clone(node: nodes.NestedSDFG, grp: dict[str, None]) -> tuple[SDFG, list[str]] | None:
@@ -1463,7 +1413,6 @@ def guarded_groups(loop: LoopRegion, sdfg: SDFG, index: LoopSplitIndex) -> list[
                 continue
             if not iteration_distinct([a.subset for a in stores], loop.loop_variable):
                 return None
-            # Over every read and store pair: the constant offset between the two, ``None`` when not constant
             offsets = OrderedSet(access_offset(r.subset, w.subset) for r in reads for w in stores)
             if offsets != OrderedSet([0]):
                 # A read at a constant offset from the stores sees another iteration's store: the iteration that runs
@@ -1496,16 +1445,12 @@ def store_directions(
     if 0 in offsets:
         return None
     if None not in offsets:
-        # Over every read and store pair: the iteration the store hitting the read element runs in, from the offset
         constant = [iteration_direction(r.subset, w.subset, loop) for r in reads for w in stores]
-        # Over those directions: all of them, once every one is decided
         return None if None in constant else OrderedSet(d for d in constant if d is not None)
     # Not a constant offset (``c[i]`` read, ``c[2 * i + 1]`` stored): ISL decides where every store hitting a read
     # element runs, and a store in the read's own iteration has no clone order.
     found: OrderedSet[int] = OrderedSet()
-    # Over the reads: every store below may hit the element each one reads
     for r in reads:
-        # Over the stores: where the one hitting the read element runs
         for w in stores:
             directions = conflict_directions(r.subset, w.subset, loop)
             if directions is None or 0 in directions:
@@ -1516,35 +1461,59 @@ def store_directions(
 
 def shared_inputs(state: SDFGState) -> list[nodes.AccessNode]:
     """The source nodes of containers ``state`` never writes: every statement reading one gets its own copy."""
-    # Over the access nodes: the containers some value edge stores into
     written = OrderedSet(n.data for n in state.data_nodes() if value_edges(state.in_edges(n)))
-    # Over the access nodes: the sources of containers nothing stores, which no statement order depends on
     return [n for n in state.data_nodes() if state.in_degree(n) == 0 and n.data not in written]
 
 
 def statement_groups(state: SDFGState, shared: list[nodes.AccessNode]) -> list[list[nodes.Node]]:
     """The statements of ``state``, in node order: nodes joined by value edges, each node of ``shared`` added to every
     statement that reads it."""
-    # Over the nodes but the shared inputs: each starts as its own statement
     parent: dict[nodes.Node, nodes.Node] = {n: n for n in state.nodes() if n not in shared}
 
     def find(x: nodes.Node) -> nodes.Node:
-        # Up the union-find parents: the root names the statement
         while parent[x] is not x:
             x = parent[x]
         return x
 
-    # Over the value edges: two nodes a value flows between belong to one statement
     for e in value_edges(state.edges()):
         if e.src in parent and e.dst in parent:
             parent[find(e.src)] = find(e.dst)
     groups: dict[nodes.Node, list[nodes.Node]] = {}
-    # Over the nodes, in node order: each joins its statement's list
     for n in state.nodes():
         if n in parent:
             groups.setdefault(find(n), []).append(n)
-    # Over the statements and the shared inputs: each statement keeps a copy of every input it reads
     return [grp + [n for n in shared if any(e.dst in grp for e in state.out_edges(n))] for grp in groups.values()]
+
+
+def merge_select_arms(groups: list[list[nodes.Node]]) -> list[list[nodes.Node]]:
+    """``groups`` with the arms of one converted select chain joined into one statement group.
+
+    Arms selecting over one guard are one statement (a masked store each -- the value the arm that
+    does not run keeps), so the fission keeps them one loop rather than one loop per arm.
+    """
+    owner: dict[str, int] = {}
+    parent = list(range(len(groups)))
+
+    def find(x: int) -> int:
+        while parent[x] != x:
+            x = parent[x]
+        return x
+
+    for position, grp in enumerate(groups):
+        for node in grp:
+            if not isinstance(node, nodes.Tasklet):
+                continue
+            condition = outermost_condition(node.code.as_string)
+            if condition is None:
+                continue
+            if condition in owner:
+                parent[find(position)] = find(owner[condition])
+            else:
+                owner[condition] = position
+    joined: dict[int, list[nodes.Node]] = {}
+    for position, grp in enumerate(groups):
+        joined.setdefault(find(position), []).extend(grp)
+    return [joined[root] for root in sorted(joined)]
 
 
 def statement_accesses(
@@ -1552,16 +1521,13 @@ def statement_accesses(
 ) -> list[tuple[str, subsets.Subset | None, bool, nodes.AccessNode]] | None:
     """``(container, subset, is_write, node)`` per value edge at an access node of ``grp``; ``None`` on a WCR store."""
     found = []
-    # Over the statement's nodes: its access nodes hold every load and store it makes
     for n in grp:
         if not isinstance(n, nodes.AccessNode):
             continue
-        # Over the edges into the node: its stores
         for e in value_edges(state.in_edges(n)):
             if e.data.wcr is not None:
                 return None
             found.append((n.data, e.data.get_dst_subset(e, state), True, n))
-        # Over the edges out of the node: its loads
         found.extend((n.data, e.data.get_src_subset(e, state), False, n) for e in value_edges(state.out_edges(n)))
     return found
 
@@ -1574,9 +1540,7 @@ def pair_order(
     """``1`` when every conflicting instance pair of two statements runs the first statement's instance first, ``-1``
     when every one runs the second's first, ``0`` without a conflict, ``None`` when mixed or undecidable."""
     first_first = second_first = False
-    # Over the first statement's accesses: each may conflict with one of the second's
     for container, sub1, write1, node1 in accesses[0]:
-        # Over the second statement's accesses: a pair on one container with a store conflicts
         for other, sub2, write2, node2 in accesses[1]:
             if container != other or not (write1 or write2):
                 continue
@@ -1605,27 +1569,26 @@ def ordered_statements(loop: LoopRegion, sdfg: SDFG, index: LoopSplitIndex) -> l
     otherwise. A statement loop that runs whole before another holds every instance that ran first in the fused loop."""
     if splittable_loop_states(loop, sdfg, index) is None:
         return None
-    # Over the body edges: a symbol one assigns is read by statements the relation cannot see
     if any(e.data.assignments for e in loop.edges()):
         return None
     state = loop_fission.single_compute_state(loop)
     if state is None:
         return None
-    # Over the nodes: a scope's nodes are joined by ordering edges too, which the statement grouping does not follow
     if any(isinstance(n, (nodes.EntryNode, nodes.ExitNode)) for n in state.nodes()):
         return None
     shared = shared_inputs(state)
     groups = statement_groups(state, shared)
     if len(groups) < 2:
         return None
-    # Over the statements: the loads and stores of each
+    # A converted select chain: arms selecting over one guard are one statement (a masked store each -- the value
+    # the arm that does not run keeps), so the fission keeps them one loop rather than one loop per arm.
+    groups = merge_select_arms(groups)
+    if len(groups) < 2:
+        return None
     accesses = [statement_accesses(state, grp) for grp in groups]
-    # Over the statements: none has a successor yet
     after: list[dict[int, None]] = [{} for grp in groups]
     coupled = False
-    # Over the unordered pairs of statements: the order every dependence between the two asks
     pairs = [(i, j) for i in range(len(groups)) for j in range(i + 1, len(groups))]
-    # Over those pairs: each adds the order it asks, or refuses
     for i, j in pairs:
         acc_i, acc_j = accesses[i], accesses[j]
         if acc_i is None or acc_j is None:
@@ -1639,10 +1602,8 @@ def ordered_statements(loop: LoopRegion, sdfg: SDFG, index: LoopSplitIndex) -> l
     # Statements with no dependence between them are the independent-output split's case
     if not coupled:
         return None
-    # Over the nodes: each one's index, which survives the copy of the loop
     position = {n: k for k, n in enumerate(state.nodes())}
     order = topological_group_order(after)
-    # Over the statements in order: the indices of the nodes each keeps
     return None if order is None else [sorted(position[n] for n in groups[k]) for k in order]
 
 
@@ -1651,7 +1612,6 @@ def split_statements_in_order(loop: LoopRegion, groups: list[list[int]]) -> None
     state = required(loop_fission.single_compute_state(loop))
     cidx = list(loop.nodes()).index(state)
     clones: list[LoopRegion] = []
-    # Over the statement groups in order: each gets a copy of the loop
     for gi in range(len(groups)):
         clone = copy.deepcopy(loop)
         clone.label = f"{loop.label}_stmt{gi}"
@@ -1799,58 +1759,8 @@ def split_nested_sdfg(
     state.remove_node(node)
 
 
-def split_map_bodies(sdfg: SDFG) -> int | None:
-    """Map analogue of the loop statement split: fission a STRAIGHT-LINE map writing >=2 global outputs into one map
-    per output, so each is a self-contained statement."""
-    count = 0
-    for cfg in list(sdfg.all_sdfgs_recursive()):
-        for state in list(cfg.states()):
-            entries = [n for n in state.nodes() if isinstance(n, nodes.MapEntry) and state.entry_node(n) is None]
-            for entry in entries:
-                if entry not in state.nodes():  # a prior split in this state removed/replaced it
-                    continue
-                if split_one_map(cfg, state, entry):
-                    count += 1
-    return count or None
-
-
-@staticmethod
-def split_one_map(cfg: ControlFlowRegion, state: SDFGState, entry: nodes.MapEntry) -> bool:
-    """Split one straight-line multi-output map into one flat map per output: nest the scope, clone it per output
-    with :meth:`_split`, and inline back only the clones this call made."""
-    xit = state.exit_node(entry)
-    out_names = plain_map_outputs(state, xit)
-    if out_names is None or len(out_names) < 2:
-        return False
-    scope = state.scope_subgraph(entry, include_entry=True, include_exit=True)
-    inner = [n for n in scope.nodes() if n not in (entry, xit)]
-    # A plain dataflow NestedSDFG body (``A[i]=..; B[i]=A[i]*2``) is inlined first, so its flat tasklets show the
-    # write precedes the read. A conditional or indirection-symbol body is _replicate_components' job.
-    if (
-        len(inner) == 1
-        and isinstance(inner[0], nodes.NestedSDFG)
-        and not has_conditional(inner[0].sdfg)
-        and not has_interstate_assignments(inner[0].sdfg)
-    ):
-        InlineSDFG.apply_to(cfg, nested_sdfg=inner[0], save=False, verify=False)
-        scope = state.scope_subgraph(entry, include_entry=True, include_exit=True)
-        inner = [n for n in scope.nodes() if n not in (entry, xit)]
-    if rewrites_a_global_it_reads(cfg, state, entry, xit, inner) or not clonable_leaf_body(cfg, scope, inner):
-        return False
-    before = dict.fromkeys(n for n in state.nodes() if isinstance(n, nodes.NestedSDFG))
-    nsdfg_node = helpers.nest_state_subgraph(cfg, state, SubgraphView(state, list(scope.nodes())))
-    groups = [dict.fromkeys([o]) for o in nsdfg_node.out_connectors if o in out_names]
-    if len(groups) < 2:  # nesting coalesced the outputs onto one connector -- nothing to split
-        return False
-    split_nested_sdfg(cfg, state, nsdfg_node, groups)
-    for clone in [n for n in state.nodes() if isinstance(n, nodes.NestedSDFG) and n not in before]:
-        InlineSDFG.apply_to(cfg, nested_sdfg=clone, save=False, verify=False)
-    return True
-
-
 def split_loop_bodies(sdfg: SDFG) -> int:
-    """Loop analogue of :meth:`_split_map_bodies`: fission a STRAIGHT-LINE loop writing >=2 outputs into one LOOP
-    per independent output."""
+    """Fission a straight-line loop writing at least two outputs into one loop per independent output."""
     count = 0
     for cfg in list(sdfg.all_sdfgs_recursive()):
         # Both indices are whole-SDFG walks; most loops are refused before reading either.
@@ -2215,10 +2125,8 @@ __all__ = [
     "level_parallel",
     "parallel_level_diagnostic",
     "separates_ordered_side_effects",
-    "split_map_bodies",
     "split_last_values",
     "split_statements",
     "split_statements_in_order",
     "suppress_writes",
-    "value_edges",
 ]

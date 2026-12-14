@@ -1,6 +1,7 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
-"""Grid barriers of a persistent megakernel body: every kernel becomes a stage of its own, and a ``Sync(GRID)``
-separates two stages wherever the later one may read what the earlier one wrote or write what it read or wrote.
+"""Grid barriers of a persistent megakernel body: every kernel and top-level copy becomes a stage of its own, and a
+``Sync(GRID)`` separates two stages wherever the later one may read what the earlier one wrote or write what it read
+or wrote.
 
 The body is a hierarchical linear CFG (see ``discovery``), so one walk in program order sees every pair of stages that
 can follow each other, plus the wrap-around of every loop: from the end of an iteration to the start of the next.
@@ -11,6 +12,7 @@ the body holds no views (``discovery.device_state``), so stage accesses by conta
 """
 
 from dace import SDFG, SDFGState, dtypes, properties
+from dace import data as dt
 from dace.libraries.standard.nodes.sync import Sync, SyncScope
 from dace.sdfg import nodes
 from dace.sdfg import utils as sdutil
@@ -37,12 +39,49 @@ Barrier = tuple[ControlFlowRegion, ControlFlowBlock | None, ControlFlowBlock | N
 
 
 def split_into_stages(state: SDFGState, target: Target) -> list[SDFGState]:
-    """Moves every kernel of ``state`` but the last into a state of its own before ``state``, in dataflow order."""
-    kernels = [n for n in sdutil.dfs_topological_sort(state) if is_kernel(n, state, target)]
-    stages = [
-        xfh.state_fission(SubgraphView(state, state.scope_subgraph(k).nodes()), label=f"stage_{k.label}")
-        for k in kernels[:-1]
-    ]
+    """Moves every kernel and nonempty top-level copy of ``state`` but its last segment into a state of its own
+    before ``state``, in dataflow order; the last segment stays in ``state``.
+
+    A copy is segmented at its destination access node, at that node's dataflow position: fissioning it pulls
+    the source access node in as its producer, while a destination a later kernel reads through the same node
+    is duplicated at the fission boundary, so the copy keeps its place between the segments around it instead
+    of drifting into the residual state. Chain states hold only kernels and access nodes at the top level
+    (``discovery.device_state``), so kernels and copies are all there is to segment; empty memlets only order
+    nodes and are left in place.
+    """
+    order = list(sdutil.dfs_topological_sort(state))
+    kernels = [n for n in order if is_kernel(n, state, target)]
+    if not kernels:
+        return [state]
+    owner = {n: k for k in kernels for n in state.scope_subgraph(k).nodes()}
+    copy_dsts = {
+        id(e.dst): e.dst
+        for e in state.edges()
+        if not e.data.is_empty()
+        and isinstance(e.src, nodes.AccessNode)
+        and isinstance(e.dst, nodes.AccessNode)
+        and e.src not in owner
+        and e.dst not in owner
+        # A kernel also writing this destination makes its fission consume the shared node; leave that copy in place.
+        and all(iedge.data.is_empty() or iedge.src not in owner for iedge in state.in_edges(e.dst))
+        and state.entry_node(e.src) is None
+        and state.entry_node(e.dst) is None
+        and not isinstance(e.src.desc(state.sdfg), dt.View)
+        and not isinstance(e.dst.desc(state.sdfg), dt.View)
+    }
+    segments: list[tuple[str, list]] = []  # label, nodes
+    seen_kernels: set[int] = set()
+    seen_copies: set[int] = set()
+    for node in order:
+        if node in owner:
+            kernel = owner[node]
+            if id(kernel) not in seen_kernels:
+                seen_kernels.add(id(kernel))
+                segments.append((f"stage_{kernel.label}", list(state.scope_subgraph(kernel).nodes())))
+        elif id(node) in copy_dsts and id(node) not in seen_copies:
+            seen_copies.add(id(node))
+            segments.append((f"stage_{node.data}_copy", [node]))
+    stages = [xfh.state_fission(SubgraphView(state, seg_nodes), label=label) for label, seg_nodes in segments[:-1]]
     return stages + [state]
 
 
@@ -195,8 +234,8 @@ def best_plan(sdfg: SDFG, target: Target, small: set[str]) -> tuple[OwnershipPla
 @properties.make_properties
 @transformation.explicit_cf_compatible
 class InsertGridSyncs(ppl.Pass):
-    """Splits a megakernel body (a hierarchical linear CFG of kernels) into one stage per kernel and adds the grid
-    barriers between dependent stages, or between all stages with ``sync_all``. With ``ownership``, it picks the
+    """Splits a megakernel body (a hierarchical linear CFG of kernels) into one stage per kernel and copy and adds
+    the grid barriers between dependent stages, or between all stages with ``sync_all``. With ``ownership``, it picks the
     thread ownership of the stages (``ownership.py``) that needs the fewest barriers; ``plan`` keeps it for the
     lowering. Returns the number of barriers added."""
 
@@ -241,7 +280,7 @@ class InsertGridSyncs(ppl.Pass):
     def apply_pass(self, sdfg: SDFG, pipeline_results: dict) -> int | None:
         target = TARGETS[self.device]
         for state in list(sdfg.states()):
-            if sum(is_kernel(n, state, target) for n in state.nodes()) > 1:
+            if sum(is_kernel(n, state, target) for n in state.nodes()) >= 1:
                 split_into_stages(state, target)
         if self.ownership and not self.sync_all:
             self._plan, placer = best_plan(sdfg, target, self.small_symbols)

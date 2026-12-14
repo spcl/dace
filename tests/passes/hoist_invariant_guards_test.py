@@ -74,7 +74,7 @@ def strided_update(a: dace.float64[N * 4], b: dace.float64[N]):
 
 
 def versioning_guard(sdfg: dace.SDFG) -> ConditionalBlock:
-    """The guard ``ParallelizeUnderConstraint`` emits: one branch a Map, the other a sequential LoopRegion."""
+    """The guard ``VersionUnderPremises`` emits: one branch a Map, the other a sequential LoopRegion."""
     for block in conditionals(sdfg):
         branches = [region for _, region in block.branches]
         has_map = [any(isinstance(n, nodes.MapEntry) for n, _ in region.all_nodes_recursive()) for region in branches]

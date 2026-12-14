@@ -7,7 +7,6 @@ Covers:
 * ``is_tile_dependent`` one-hop transitive (sym <- i + 3 -> tile-dependent).
 * ``is_tile_dependent`` two-hop transitive (sym2 <- syma + 1, sym <- i -> tile-dep).
 * ``is_tile_dependent`` outer-scope (sym <- N + 1 -> not tile-dependent).
-* ``classify_symbols`` per-symbol map shape.
 * End-to-end classifier integration: ``a[2*syma + 1]`` with ``sym`` tile-dep
   classifies as GATHER instead of CONSTANT/AFFINE.
 """
@@ -16,7 +15,6 @@ import dace
 from dace.subsets import Range
 from dace.transformation.passes.vectorization.utils.tile_access import (
     PerDimKind,
-    classify_symbols,
     classify_tile_access,
     is_tile_dependent,
 )
@@ -74,16 +72,6 @@ def test_outer_scope_chain_stays_outer():
     sdfg = _build_body_with_assign("syma", "N + 1")
     sdfg.add_symbol("N", dace.int64)
     assert is_tile_dependent("syma", {"i", "j"}, inner_sdfg=sdfg) is False
-
-
-def test_classify_symbols_returns_per_symbol_map():
-    """``classify_symbols`` returns ``{name: bool}`` for every free symbol."""
-    sdfg = _build_body_with_assign("syma", "i + 3")
-    sdfg.add_symbol("N", dace.int64)
-    expr = dace.symbolic.pystr_to_symbolic("2*syma + N + 1")
-    out = classify_symbols(expr, iter_vars=("i", "j"), inner_sdfg=sdfg)
-    assert out.get("syma") is True
-    assert out.get("N") is False
 
 
 def test_classifier_inlines_affine_symbol_to_affine():
@@ -147,3 +135,16 @@ def test_tasklet_computed_index_from_gathered_value_is_a_gather() -> None:
     subset = Range.from_string("__sym_k")
     record = classify_tile_access(subset, iter_vars=("i",), inner_sdfg=sdfg, state=use)
     assert record.per_dim_kind == (PerDimKind.GATHER,)
+
+
+if __name__ == "__main__":
+    test_direct_iter_var_is_tile_dependent()
+    test_outer_scope_symbol_is_not_tile_dependent()
+    test_one_hop_transitive_is_tile_dependent()
+    test_two_hop_transitive_is_tile_dependent()
+    test_outer_scope_chain_stays_outer()
+    test_classifier_inlines_affine_symbol_to_affine()
+    test_classifier_data_dependent_symbol_forces_gather()
+    test_classifier_transitive_data_dependent_symbol_forces_gather()
+    test_classifier_outer_scope_symbol_does_not_force_gather()
+    test_tasklet_computed_index_from_gathered_value_is_a_gather()

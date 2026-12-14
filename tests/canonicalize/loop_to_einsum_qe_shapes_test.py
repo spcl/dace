@@ -20,8 +20,8 @@ from dace.memlet import Memlet
 from dace.properties import CodeBlock
 from dace.sdfg.state import ConditionalBlock, ControlFlowRegion, LoopRegion
 from dace.transformation.passes.canonicalize.forward_to_element import ForwardToElement
-from dace.transformation.passes.canonicalize.idiom_recognition.loop_to_einsum import LoopToEinsum
-from dace.transformation.passes.canonicalize.idiom_recognition.mask_guarded_accumulation import MaskGuardedAccumulation
+from dace.transformation.passes.canonicalize.idiom_recognition.carried import LiftReductions, ReductionPhase
+from dace.transformation.passes.canonicalize.idiom_recognition.lift_contractions import LiftContractions
 from dace.transformation.passes.canonicalize.pipeline import canonicalize
 
 N = dace.symbol("N")
@@ -177,7 +177,7 @@ def gamma_reference(a: np.ndarray, b: np.ndarray) -> np.ndarray:
 
 def test_an_operand_read_at_a_fixed_coordinate_lifts():
     sdfg = fixed_coordinate_overlap.to_sdfg(simplify=True)
-    assert LoopToEinsum().apply_pass(sdfg, {}) == 1
+    assert LiftContractions().apply_pass(sdfg, {}) == 1
     assert len(einsums(sdfg)) == 1
     n, m, p, k = 4, 6, 3, 2
     x, other = complex_operands(n, m)
@@ -190,7 +190,7 @@ def test_an_operand_read_at_a_fixed_coordinate_lifts():
 
 def test_a_sum_of_part_products_lifts_to_one_einsum_per_product():
     sdfg = part_overlap.to_sdfg(simplify=True)
-    assert LoopToEinsum().apply_pass(sdfg, {}) == 1
+    assert LiftContractions().apply_pass(sdfg, {}) == 1
     lifted = einsums(sdfg)
     assert len(lifted) == 2 and all(e.einsum_str == "ij,kj->ik" for e in lifted)
     assert not any(isinstance(r, LoopRegion) for r in sdfg.all_control_flow_regions(recursive=True))
@@ -249,13 +249,13 @@ def test_a_guard_on_the_coefficient_becomes_a_masked_gemv():
 def test_a_guard_on_a_value_that_is_no_factor_stays():
     sdfg = guarded_sum.to_sdfg(simplify=True)
     canonicalize(sdfg, target="cpu", stages=["ingest", "normalize_statements"])  # the form the lift stage sees
-    assert MaskGuardedAccumulation().apply_pass(sdfg, {}) is None
+    assert LiftReductions(phase=ReductionPhase.MASK_GUARDS).apply_pass(sdfg, {}) is None
     sdfg = guarded_gemv.to_sdfg(simplify=True)
     canonicalize(sdfg, target="cpu", stages=["ingest", "normalize_statements"])
-    assert MaskGuardedAccumulation().apply_pass(sdfg, {}) == 1
+    assert LiftReductions(phase=ReductionPhase.MASK_GUARDS).apply_pass(sdfg, {}) == 1
 
 
-# Reproducer: MaskGuardedAccumulation kept a copy's destination subset on the masked read (CloudSC zqx, ault 926864)
+# Reproducer: The masked-reduction row kept a copy's destination subset on the masked read (CloudSC zqx, ault 926864)
 def test_a_coefficient_copied_into_a_scalar_is_masked_on_its_copy():
     sdfg = guarded_gemv_by_column.to_sdfg(simplify=True)
     canonicalize(sdfg, target="cpu", stages=["ingest", "normalize_statements"])
@@ -281,7 +281,7 @@ def test_a_coefficient_copied_into_a_scalar_is_masked_on_its_copy():
     state.add_edge(copy_node, None, read.dst, read.dst_conn, Memlet("c_copy[0]"))
     state.remove_edge(read)
     sdfg.validate()
-    assert MaskGuardedAccumulation().apply_pass(sdfg, {}) == 1
+    assert LiftReductions(phase=ReductionPhase.MASK_GUARDS).apply_pass(sdfg, {}) == 1
     sdfg.validate()
     n, k = 6, 5
     x, c = guarded_operands(n, k)
@@ -290,7 +290,7 @@ def test_a_coefficient_copied_into_a_scalar_is_masked_on_its_copy():
     assert np.allclose(y, 1 - 0.5 * x @ np.where(np.abs(c) >= 1e-8, c, 0), rtol=1e-13, atol=1e-13)
 
 
-# Reproducer: MaskGuardedAccumulation read an ordering edge into the stored array as a store (CloudSC, ault 926832)
+# Reproducer: The masked-reduction row read an ordering edge into the stored array as a store (CloudSC, ault 926832)
 def test_an_ordering_edge_into_the_stored_element_is_no_store():
     sdfg = guarded_gemv.to_sdfg(simplify=True)
     canonicalize(sdfg, target="cpu", stages=["ingest", "normalize_statements"])
@@ -304,7 +304,7 @@ def test_an_ordering_edge_into_the_stored_element_is_no_store():
     )
     read = next(n for n in state.data_nodes() if n.data == "X")
     state.add_edge(read, None, store, None, Memlet())  # CloudSC: an ordering edge into a stored array
-    assert MaskGuardedAccumulation().apply_pass(sdfg, {}) == 1
+    assert LiftReductions(phase=ReductionPhase.MASK_GUARDS).apply_pass(sdfg, {}) == 1
 
 
 def test_the_nonlocal_exchange_potential_lifts_under_its_invariant_branch():
@@ -336,8 +336,8 @@ def test_the_nonlocal_exchange_potential_lifts_under_its_invariant_branch():
 
 def test_the_fortran_nonlocal_exchange_potential_lifts_to_a_masked_gemv():
     sdfg = fortran_nlxx_pot()
-    assert MaskGuardedAccumulation().apply_pass(sdfg, {}) == 1
-    assert LoopToEinsum().apply_pass(sdfg, {}) == 1
+    assert LiftReductions(phase=ReductionPhase.MASK_GUARDS).apply_pass(sdfg, {}) == 1
+    assert LiftContractions().apply_pass(sdfg, {}) == 1
     assert len(einsums(sdfg)) == 1
     n, k, nh = 6, 7, 4
     x, d = guarded_operands(n, k)

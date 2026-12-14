@@ -1,5 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
-"""ArgMaxLift lifts an index carrier ``idx := i + c`` as it lifts ``idx := i``: NormalizeLoopAndMapOrigin rebases
+"""LiftReductions lifts an index carrier ``idx := i + c`` as it lifts ``idx := i``: NormalizeLoopAndMapOrigin rebases
 ``range(1, n)`` to ``range(0, n - 1)``, so the position the body records becomes ``i + 1`` and the gather ``a[i + 1]``."""
 
 import numpy as np
@@ -8,7 +8,7 @@ import pytest
 import dace
 from dace.libraries.standard.nodes import ArgReduce
 from dace.sdfg.state import LoopRegion
-from dace.transformation.passes.canonicalize.idiom_recognition.arg_max_lift import ArgMaxLift
+from dace.transformation.passes.canonicalize.idiom_recognition.carried import LiftReductions
 from dace.transformation.passes.canonicalize.pipeline import canonicalize
 
 N = dace.symbol("N")
@@ -52,7 +52,7 @@ def loops(sdfg: dace.SDFG) -> int:
     return sum(1 for r in sdfg.all_control_flow_regions() if isinstance(r, LoopRegion) and r.loop_variable)
 
 
-# Reproducer: ArgMaxLift took only idx := i, so after NormalizeLoopAndMapOrigin (idx := _loop_it_0 + 1, a[_loop_it_0 + 1]) the TSVC argmax loops stayed sequential (s315/s318, induction_variable_corpus s318, CI 5b74516f70)
+# Reproducer: LiftReductions took only idx := i, so after NormalizeLoopAndMapOrigin (idx := _loop_it_0 + 1, a[_loop_it_0 + 1]) the TSVC argmax loops stayed sequential (s315/s318, induction_variable_corpus s318, CI 5b74516f70)
 @pytest.mark.parametrize("origin", [False, True])
 @pytest.mark.parametrize("program", [argmax_from_one, abs_argmax_from_one])
 def test_an_argmax_from_one_lifts_with_either_origin(program, origin: bool):
@@ -78,13 +78,13 @@ def test_a_last_position_from_two_lifts_with_either_origin(origin: bool):
         assert b[0] == (negative[-1] if negative else -1)
 
 
-# Reproducer: ArgMaxLift subtracted the loop variable from a guarded flag write ``x = not y``, TypeError
+# Reproducer: LiftReductions subtracted the loop variable from a guarded flag write ``x = not y``, TypeError
 # "unsupported operand type(s) for -: 'Not' and 'symbol'" (QE vexx_k render, L sweep 927060)
 @pytest.mark.parametrize("rhs", ["not done", "i > 3"])
-def test_a_flag_is_no_index_offset(rhs: str):
+def test_a_flag_is_no_index_offset(rhs: str) -> None:
     loop = LoopRegion("scan", "i < N", "i", "i = 0", "i = i + 1")
-    assert ArgMaxLift.loop_var_offset(rhs, loop) is None
-    assert ArgMaxLift.loop_var_offset("i + 2", loop) == 2
+    assert LiftReductions.loop_var_offset(rhs, loop) is None
+    assert LiftReductions.loop_var_offset("i + 2", loop) == 2
 
 
 if __name__ == "__main__":

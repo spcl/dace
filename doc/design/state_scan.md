@@ -19,8 +19,9 @@ composition is cheap in two cases, and canonicalization lifts both to a `StateSc
 - `libraries/standard/nodes/state_scan.py`: `StateScan`. One SDFG expansion for every device: summarize blocks
   in parallel, compose on one thread, run the blocks again from their start states. `CPU` uses `CPU_Multicore`
   maps, `CUDA` uses `GPU_Device` maps (CUDA and HIP), `pure` uses sequential maps.
-- `passes/loop_to_state_scan.py`: `LoopToStateScan`, in the `lift_semantics` stage after `LoopToScan`. It puts the
-  scan in front of the loop and has every iteration read its start state, so `LoopToMap` parallelizes the loop.
+- `passes/canonicalize/idiom_recognition/lift_scans.py`: `LiftScans`'s FINITE_STATE row (`lift_finite`, formerly
+  `LoopToStateScan`), in the scan family's finite/general -> residual -> finite/general sequence. It puts the scan
+  in front of the loop and has every iteration read its start state, so `LoopToMap` parallelizes the loop.
 
 ## Rules
 

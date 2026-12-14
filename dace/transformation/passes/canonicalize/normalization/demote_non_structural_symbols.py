@@ -1,15 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
-"""Keep as symbols only what iteration domains and data accesses are written in; demote the rest to scalars.
-
-A symbol is the IR's statement that a value shapes the graph: an array extent, a memlet subset, a map range, a loop's
-bounds. A value an interstate edge assigns that does none of this (a counter such as ICON's ``clip_count = clip_count
-+ 1``, a guard, a scale factor) is data spelled as a symbol. Loop analyses cannot see it as data flow, so a loop that
-merely updates it reads as carrying a symbol and stays sequential; as a scalar it is an ordinary write the reduction
-and privatization passes handle.
-
-A boolean stays a symbol: it is almost always a branch guard, i.e. control flow, and as a scalar every condition that
-tests it becomes a data read the control-flow passes must carry along.
-"""
+"""Demote loop-carried non-structural symbols to scalars."""
 
 import ast
 import dataclasses
@@ -30,12 +20,7 @@ from dace.transformation.interstate import StateFusionExtended
 
 @dataclasses.dataclass(slots=True)
 class StructuralSymbols:
-    """:func:`~dace.sdfg.utils.structural_symbols` of one SDFG, kept current across add-only rewrites.
-
-    ``names`` is the symbol set; the other fields record what it already covers, so
-    :func:`extend_structural_symbols` scans only what a rewrite added. A demotion adds a scalar, states, access
-    nodes, tasklets and edges and removes or edits nothing the scan reads, so the extended set equals a rebuild.
-    """
+    """:func:`~dace.sdfg.utils.structural_symbols` of one SDFG, kept current across add-only rewrites."""
 
     names: set[str] = dataclasses.field(default_factory=set)
     arrays: dict[str, None] = dataclasses.field(default_factory=dict)
@@ -49,10 +34,7 @@ class StructuralSymbols:
 
 
 def extend_structural_symbols(sd: SDFG, found: StructuralSymbols) -> None:
-    """Add to ``found`` the structural uses of every descriptor, region, map and edge of ``sd`` it has not seen.
-
-    Mirrors :func:`~dace.sdfg.utils.structural_symbols` at the same depth; from an empty ``found`` it is that scan.
-    """
+    """Add to ``found`` the structural uses of every descriptor, region, map and edge of ``sd`` it has not seen."""
     for name, desc in sd.arrays.items():
         if name not in found.arrays:
             found.arrays[name] = None
@@ -94,10 +76,7 @@ def extend_structural_symbols(sd: SDFG, found: StructuralSymbols) -> None:
 
 
 def is_boolean_symbol(sd: SDFG, name: str) -> bool:
-    """Whether ``name`` is declared ``bool``, or every value ``sd``'s interstate edges assign it is boolean: a
-    comparison, a ``not``/``and``/``or``, a ``True``/``False`` literal, or a read of a ``bool`` array or scalar.
-    The frontend declares a symbol assigned from a ``bool`` array element as an integer, so the dtype alone misses it.
-    """
+    """Whether ``name`` is declared ``bool``, or every value ``sd``'s interstate edges assign it is boolean: a comparison, a ``not``/``and``/``or``, a ``True``/``False`` literal, or a read of a ``bool`` array or scalar."""
     if sd.symbols[name] == dtypes.bool:
         return True
 
@@ -121,12 +100,7 @@ def is_boolean_symbol(sd: SDFG, name: str) -> bool:
 
 
 def demote_symbols(sdfg: SDFG, candidates: Callable[[SDFG], Iterable[str]], booleans: bool = False) -> int:
-    """Demote to a transient scalar each symbol ``candidates`` names in an SDFG of ``sdfg``, a boolean one only with
-    ``booleans``, unless the graph's structure is built from it (an array shape, a memlet subset, a map range, a
-    loop's iteration domain, a nested SDFG's mapping) or it cannot become a transient.
-
-    :returns: How many symbols were demoted.
-    """
+    """Demote to a transient scalar each symbol ``candidates`` names in an SDFG of ``sdfg``, a boolean one only with ``booleans``, unless the graph's structure is built from it (an array shape, a memlet subset, a map range, a loop's iteration domain, a nested SDFG's mapping) or it cannot become a transient."""
     demoted = 0
     for sd in sdfg.all_sdfgs_recursive():
         # Both gates answer from a whole-SDFG scan, asked once per unmutated span. A demotion only adds to what
@@ -171,12 +145,7 @@ def assigned_symbols(sd: SDFG) -> OrderedSet[str]:
 
 
 def loop_carried_symbols(sd: SDFG) -> OrderedSet[str]:
-    """Every symbol a loop body of ``sd`` updates from itself: ``count := count + 1``, or through the symbols the same loop
-    assigns on the way (``count_0 := count + 1; count := count_0``).
-
-    A value assigned once (a scale factor, a copy of data) carries nothing between iterations; demoting it only turns
-    a symbol read into a tasklet, so it stays a symbol.
-    """
+    """Every symbol a loop body of ``sd`` updates from itself: ``count := count + 1``, or through the symbols the same loop assigns on the way (``count_0 := count + 1; count := count_0``)."""
     carried: OrderedSet[str] = OrderedSet()
     for loop in sd.all_control_flow_regions(recursive=True):
         if not isinstance(loop, LoopRegion):
@@ -203,13 +172,7 @@ def loop_carried_symbols(sd: SDFG) -> OrderedSet[str]:
 
 
 def fuse_with_neighbour(states: Iterable[SDFGState]) -> None:
-    """Fuse each state a demotion added into the state it leads to and the one leading to it, where legal.
-
-    An accumulator symbol's load and store are interstate assignments, so their demoted forms sit in states of their
-    own: ``o[b] = o[b] + 1`` became a read state and a write state, and a sum a later branch reads (bicgstab's stop
-    test) a compute state and a store state, and ``AugAssignToWCR``, which matches one state, never saw an accumulation
-    in either. A float accumulator that is no symbol kept its single state.
-    """
+    """Fuse each state a demotion added into the state it leads to and the one leading to it, where legal."""
     # The fusion canonicalization runs everywhere else (``FuseStates``): one canon fuses by one rule.
 
     def fuse(first: SDFGState, second: SDFGState, graph: AbstractControlFlowRegion) -> bool:
@@ -248,8 +211,7 @@ def fuse_with_neighbour(states: Iterable[SDFGState]) -> None:
 @properties.make_properties
 @transformation.explicit_cf_compatible
 class DemoteNonStructuralSymbols(ppl.Pass):
-    """Demote every non-boolean symbol a loop updates from itself and no iteration domain or data access is written in to a
-    scalar; a symbol assigned once stays a symbol."""
+    """Demote every non-boolean symbol a loop updates from itself and no iteration domain or data access is written in to a scalar; a symbol assigned once stays a s."""
 
     CATEGORY: str = "Canonicalization"
 

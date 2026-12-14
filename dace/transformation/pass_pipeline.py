@@ -136,7 +136,9 @@ class Pass:
 
     @staticmethod
     def from_json(json_obj: dict[str, Any], context: dict[str, Any] = None) -> "Pass":
-        pss = next(ext for ext in Pass.subclasses_recursive() if ext.__name__ == json_obj["transformation"])
+        pss = next((ext for ext in Pass.subclasses_recursive() if ext.__name__ == json_obj["transformation"]), None)
+        if pss is None:
+            raise TypeError(f"Unknown Pass {json_obj['transformation']!r}: no such class in any imported module")
 
         # Reconstruct the pass.
         ret = pss()

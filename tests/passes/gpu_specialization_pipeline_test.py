@@ -107,7 +107,7 @@ def test_is_inside_gpu_device_kernel_false_for_sibling_consumer():
     # Kernel scope writing into G.
     g_in = state.add_access("G")
     me, mx = state.add_map("k", dict(i="0:16"), schedule=dtypes.ScheduleType.GPU_Device)
-    tasklet = state.add_tasklet("w", set(), {"g": None}, "g = 1.0f;", language=dtypes.Language.CPP)
+    tasklet = state.add_tasklet("w", set(), {"g": None}, "g = 1.0")
     state.add_edge(me, None, tasklet, None, Memlet())
     mx.add_in_connector("IN_G")
     mx.add_out_connector("OUT_G")

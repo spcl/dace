@@ -16,7 +16,7 @@ linear-algebra recognizer.
 |---|---|---|---|
 | LoopToEinsum | `idiom_recognition/loop_to_einsum.py` (1,240) | `recognize.py:67`, `:74` (gathered, GPU) | scalar contraction nest; transpose nest; gathered guarded products to BatchedMatMul |
 | NestToContraction | `idiom_recognition/nest_to_contraction.py` (719) | `recognize.py:67` | a nest AROUND a contraction library node (map of gemms, loop of dots) |
-| LiftEinsum | `dace/transformation/dataflow/lift_einsum.py` (430) | `pipeline.py:970` | a map+WCR dataflow pattern to Einsum (main-owned transformation) |
+| LiftEinsum | `dace/transformation/dataflow/lift_einsum.py` (430 before 14-M) | `pipeline.py:970` | a map+WCR dataflow pattern to Einsum (absorbed and deleted by 14-M) |
 | LoopToTranspose | `idiom_recognition/loop_to_transpose.py` (351) | `recognize.py:67` | pure permutation nest |
 | LoopToSymm | `idiom_recognition/loop_to_symm.py` (258) | `recognize.py:62` | symmetric matrix multiply |
 | LoopToRankKUpdate | `idiom_recognition/loop_to_rank_k_update.py` (241) | `recognize.py:62` | Syrk / Syr2k |
@@ -81,7 +81,9 @@ still BEFORE the einsum lift. **14-Y**: DONE (b): `LoopToSymmetrize` is not a co
 single non-accumulating operand is no product), and a whole-array `ij->ji` transpose is a different computation from
 mirroring one triangle (they agree only on already-symmetric input), so the transpose row cannot cover it. The
 `pairs=True` pair-sum fold is a sum reassociation with run-time symmetry checks, likewise no contraction property.
-LiftEinsum (main-owned) stays.
+**14-M**: owner-approved absorption moved the fused-map `LiftEinsum` behavior into `LiftContractions(after_fusion=...)`
+and deleted the old transformation and public export. Free symbolic alpha, outer products, CPU `per_slice`, zero-fill
+folding, and ordering behavior are covered by the original numerical and structural tests.
 
 ## Done when
 

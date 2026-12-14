@@ -316,7 +316,7 @@ def specialize_loop_under_condition(
     # keep re-parenting simple and leave no stale refs to the removed loop.
     par_loop = copy.deepcopy(loop)
     # The clone runs only under ``condition``, which is what ``parallelize`` proves the parallel form under: a pin
-    # ``loop`` carries as an earlier specialization's fallback does not hold there (LoopToScan's ``K < 0`` fallback,
+    # ``loop`` carries as an earlier specialization's fallback does not hold there (LiftScans's ``K < 0`` fallback,
     # versioned again on ``0 <= K`` by BreakAntiDependence)
     par_loop.pinned_sequential = False
     seq_loop = copy.deepcopy(loop)

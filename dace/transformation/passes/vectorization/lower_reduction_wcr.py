@@ -1,14 +1,8 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
 """Lower a map-body reduction WCR into the tile-foldable aug-assign form.
 
-Nesting an innermost map body duplicates its reduction WCR onto an inner
-``src -[wcr]-> acc`` edge, a loose reduction the tile emitter cannot fold.
-Rewrite it to ``acc = acc <op> src`` (tile-in + scalar-out), which
-``ConvertTaskletsToTileOps`` folds to a ``TileReduce``. The cross-tile reduction
-stays on the boundary ``NSDFG -> AccessNode -[wcr]-> MapExit`` chain.
-
-``WCRToAugAssign`` refuses this rewrite generically; it is sound here only
-because the tile emitter folds the result to a ``TileReduce``.
+Rewrites ``src -[wcr]-> acc`` to ``acc = acc <op> src`` so the tile emitter folds
+it to ``TileReduce``; the cross-tile reduction stays on the boundary chain.
 """
 
 import copy
@@ -22,8 +16,7 @@ from dace.transformation.passes.vectorization.utils.map_predicates import is_sca
 
 
 def boundary_reduces(inner_sdfg: SDFG, name: str) -> bool:
-    """Whether the enclosing NestedSDFG's output connector ``name`` reduces across iterations: its edge carries a WCR,
-    or feeds a partial access node that does."""
+    """Whether output connector ``name`` reduces across iterations."""
     nsdfg, state = inner_sdfg.parent_nsdfg_node, inner_sdfg.parent
     if nsdfg is None or state is None:
         return False
@@ -36,15 +29,7 @@ def boundary_reduces(inner_sdfg: SDFG, name: str) -> bool:
 
 
 def lower_reduction_wcr_in_body(inner_sdfg: SDFG, tiled: bool = True) -> int:
-    """Resolve every ``src -[wcr]-> acc`` reduction edge in ``inner_sdfg`` (``src`` an access node or a tasklet),
-    leaving no loose WCR.
-
-    :param inner_sdfg: The body NestedSDFG to rewrite in place.
-    :param tiled: ``True`` rewrites to ``acc = acc <op> src`` (folds to ``TileReduce``).
-        ``False`` (step-1 postamble, never tiled) just drops the WCR: the boundary chain
-        already sums across iterations.
-    :returns: Number of reduction WCR edges resolved.
-    """
+    """Resolve every ``src -[wcr]-> acc`` edge in ``inner_sdfg`` (tiled: foldable form)."""
     rewritten = 0
     for state in inner_sdfg.states():
         for edge in list(state.edges()):

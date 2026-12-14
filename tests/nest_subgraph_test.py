@@ -205,6 +205,7 @@ def test_nesting_a_map_body_whose_last_write_feeds_the_exit_adds_no_self_copy():
     """A map body whose own access node of ``A`` feeds the map exit: inside the nested SDFG that node
     already writes the ``A`` connector, so no ``A -> A`` copy into a second node may appear."""
     sdfg = dace.SDFG("nest_body_last_write_feeds_exit")
+    sdfg.add_symbol("N", dace.int32)
     sdfg.add_array("A", [N], dace.float64)
     state = sdfg.add_state()
     me, mx = state.add_map("m", dict(i="0:N"))
@@ -253,7 +254,7 @@ def test_nesting_a_map_keeps_the_ordering_edge_that_orders_an_earlier_read_befor
     sdfg.validate()
 
     nested = nest_state_subgraph(sdfg, state, state.scope_subgraph(me))
-    assert any(e.dst is nested for e in state.out_edges(read))
+    assert nested in state.ordering_neighbors(read)[1]
     sdfg.validate()
 
     A, B, C = np.full(4, 5.0), np.arange(4.0) + 10, np.zeros(1)
@@ -368,6 +369,7 @@ def test_nesting_a_map_body_drops_a_node_whose_edges_all_cross_the_boundary():
     """qe_regterg: a read of ``A`` ordered after the map entry and copied to the exit has no edge inside the nest, so
     it was left an isolated node there."""
     sdfg = dace.SDFG("nest_boundary_only_node")
+    sdfg.add_symbol("N", dace.int32)
     sdfg.add_array("A", [N], dace.float64)
     state = sdfg.add_state()
     me, mx = state.add_map("m", dict(i="0:N"))

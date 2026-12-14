@@ -61,8 +61,7 @@ class ReorderStateForLoopFusion(ppl.Pass):
 
     @staticmethod
     def candidates(cfg: ControlFlowRegion) -> list[Candidate]:
-        """Every ``loop1 -> state -> loop2`` chain directly inside ``cfg`` whose edges allow the move (items 8,
-        9, 10, 12)."""
+        """Every ``loop1 -> state -> loop2`` chain directly inside ``cfg`` whose edges allow the move (items 8, 9, 10, 12)."""
         found: list[Candidate] = []
         start = cfg.start_block
         for state in cfg.nodes():
@@ -102,8 +101,7 @@ class ReorderStateForLoopFusion(ppl.Pass):
 
     @staticmethod
     def access_sets(block: SDFGState | LoopRegion, arrays: Any) -> tuple[set[str], set[str]]:
-        """Containers ``block`` reads and writes: access nodes, plus data read by its loop headers, branch
-        conditions and inner interstate edges."""
+        """Containers ``block`` reads and writes: access nodes, plus data read by its loop headers, branch conditions and inner interstate edges."""
         reads: set[str] = set()
         writes: set[str] = set()
         states = [block] if isinstance(block, SDFGState) else block.states()

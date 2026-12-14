@@ -1,22 +1,10 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
 """Shared guard analysis and the joint guard rewrite for the conditionals family.
 
-Normal form: (1) A guard sits at the outermost scope where its condition is invariant (hoisted out of maps and
-loops, or pushed into them when it is not invariant there). (2) Guards with equal or opposite conditions are merged.
-(3) A guard whose arms only store values becomes a select (masked write) inside one map. (4) A guard with a constant
-condition is gone.
-
-``guard_facts`` only computes facts, it never rewrites. ``NormalizeGuards`` runs the six design rows over those
-facts to a fixpoint; row 4's merge and row 5 run their inlined rewrites, the remaining member passes keep their
-call sites until their S-tickets switch them over, and row 4 calls the kept ``ConditionFusion`` in matching-only
-mode for the consecutive and nested fusions the merge does not cover.
-
-Row 6 binds a map axis whose body runs only where the axis equals a loaded value (QE ``ityp[na] == nt``): at
-most one iteration over that axis does work, so the axis is dropped and its parameter bound to the loaded value
-behind a range guard (dropped when a fact bounds the array within the axis range). Legality: the body is one
-nested SDFG whose last block is a single-branch conditional, the blocks before it write only transients, and
-the guard term ``x == p`` has ``x`` a transient scalar loaded once from an array the body does not write, at
-an index free of ``p``.
+Normal form: (1) a guard sits at its outermost invariant scope; (2) equal/opposite guards merge;
+(3) store-only arms become selects in one map; (4) constant guards fold. ``guard_facts`` only
+computes facts; ``NormalizeGuards`` runs the six design rows to a fixpoint. Row 6 drops a map axis
+whose body runs only where the axis equals a loaded value.
 """
 
 import ast
@@ -24,50 +12,54 @@ import copy
 import enum
 import re
 from collections import deque
-from dataclasses import dataclass
+from collections.abc import Iterable, Mapping
+from dataclasses import dataclass, replace
 from typing import Any
 
 import sympy
 
-from dace import SDFG, InterstateEdge, dtypes, subsets, symbolic
-from dace.data import Scalar
+from dace import SDFG, InterstateEdge, dtypes, graphlib, subsets, symbolic
+from dace.data import Data, Scalar
 from dace.memlet import Memlet
 from dace.ordered import OrderedSet
-from dace.properties import CodeBlock
+from dace.properties import CodeBlock, Property, make_properties
 from dace.sdfg import nodes
+from dace.sdfg import utils as sdutil
+from dace.sdfg.graph import SubgraphView
+from dace.sdfg.narrowing import as_map_entry
+from dace.sdfg.propagation import propagate_memlets_sdfg, propagate_memlets_state
+from dace.sdfg.scope import is_devicelevel_gpu
 from dace.sdfg.state import (
     ConditionalBlock,
+    ControlFlowBlock,
     ControlFlowRegion,
     LoopRegion,
     SDFGState,
     SymbolResolver,
+    block_writes,
     is_written,
     rehome_claimed_block,
 )
-from dace.sdfg import utils as sdutil
-from dace.sdfg.graph import SubgraphView
-from dace.sdfg.narrowing import as_map_entry
-from dace.sdfg.propagation import propagate_memlets_sdfg
-from dace.sdfg.scope import is_devicelevel_gpu
 from dace.sdfg.tasklet_utils import integer_division
 from dace.symbolic_facts import PremiseKind
+from dace.transformation import helpers as xfh
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation import transformation
 from dace.transformation.helpers import nest_state_subgraph, state_fission
 from dace.transformation.interstate.condition_fusion import ConditionFusion
-from dace.transformation.interstate.move_if_into_map import MoveIfIntoMap
 from dace.transformation.interstate.move_loop_invariant_if_up import MoveLoopInvariantIfUp, decide_known_guards
+from dace.transformation.interstate.state_fusion import keep_start_block
 from dace.transformation.passes.analysis.analysis import names_read_by_text
-from dace.transformation.passes.canonicalize.distribute_if_into_maps import DistributeIfIntoMaps
+from dace.transformation.passes.canonicalize.normalization.normalize_wcr import NormalizeWCR
 from dace.transformation.passes.cpu_specialization.interchange_loops_into_lane_maps import move_blocks
 from dace.transformation.passes.lift_trivial_if import LiftTrivialIf
 from dace.transformation.passes.loop_fission import linear_blocks
 from dace.transformation.passes.loop_invariant_code_motion import subset_in_bounds
-from dace.transformation.passes.pattern_matching import PatternApplyOnceEverywhere, PatternMatchAndApplyRepeated
+from dace.transformation.passes.pattern_matching import PatternMatchAndApplyRepeated
 
 
 class ArmKind(enum.Enum):
-    """What one branch arm holds, as rows of the future single rewrite."""
+    """One branch arm shape."""
 
     STORES_ONLY = 1
     ONE_ELEMENT = 2
@@ -92,7 +84,7 @@ UNKNOWN_CONDITION: sympy.Basic = sympy.Symbol("__unknown_guard_condition")
 
 
 def first_condition(block: ConditionalBlock) -> CodeBlock | None:
-    """The first conditioned branch of ``block``, else None for an unguarded block."""
+    """First conditioned branch, else None."""
     for pair in block.branches:
         if pair[0] is not None:
             return pair[0]
@@ -100,12 +92,12 @@ def first_condition(block: ConditionalBlock) -> CodeBlock | None:
 
 
 def symbolic_condition(text: str) -> sympy.Basic:
-    """The SymPy form of guard ``text`` with the house parser, never sympify."""
+    """SymPy form of guard text via the house parser."""
     return symbolic.pystr_to_symbolic(text)
 
 
 def branch_conditions(block: ConditionalBlock) -> tuple[sympy.Basic | None, ...]:
-    """The parsed condition of every branch of ``block`` in order, ``None`` for an ``else`` branch."""
+    """Parsed condition per branch, None for else."""
     parsed: list[sympy.Basic | None] = []
     for cond, branch in block.branches:
         if cond is None:
@@ -120,7 +112,7 @@ def branch_conditions(block: ConditionalBlock) -> tuple[sympy.Basic | None, ...]
 
 
 def condition_reads(owner: SDFG, cond: CodeBlock) -> tuple[str, ...]:
-    """Sorted names the guard reads: containers plus symbols (member MoveIfIntoMap.names_read)."""
+    """Sorted names the guard reads."""
     found: OrderedSet[str] = OrderedSet()
     for name in cond.get_free_symbols():
         found.add(str(name))
@@ -139,7 +131,7 @@ def condition_reads(owner: SDFG, cond: CodeBlock) -> tuple[str, ...]:
 
 
 def enclosing_entries(state: SDFGState, node: nodes.Node) -> list[nodes.MapEntry]:
-    """Map entries enclosing ``node`` in ``state``, innermost first."""
+    """Enclosing map entries, innermost first."""
     entries: list[nodes.MapEntry] = []
     scope = state.entry_node(node)
     while scope is not None:
@@ -150,13 +142,7 @@ def enclosing_entries(state: SDFGState, node: nodes.Node) -> list[nodes.MapEntry
 
 
 def invariant_scope(block: ConditionalBlock, reads: OrderedSet[str]) -> ControlFlowRegion | nodes.MapEntry | None:
-    """Outermost scope where all of ``reads`` are unchanged.
-
-    A loop that binds a read and a map whose parameter a read names both define that name, so the guard must stay
-    inside them (members MoveIfIntoLoop.match_guard and condition_invariant refuse to cross).
-    An interstate assignment to a read clobbers it, so the guard stays below that edge. Anything else promotes
-    outward to the owning SDFG.
-    """
+    """Outermost scope where reads are unchanged; binding loops/maps and clobbering edges stop promotion."""
     owner = block.sdfg
     start = block.parent_graph
     if owner is None or start is None:
@@ -194,7 +180,7 @@ def invariant_scope(block: ConditionalBlock, reads: OrderedSet[str]) -> ControlF
 
 
 def sole_state(region: ControlFlowRegion) -> SDFGState | None:
-    """One non-empty state of straight-line ``region`` binding nothing (member SelectBranchMaps.sole_work_state)."""
+    """Single non-empty straight-line state, else None."""
     for edge in region.edges():
         if edge.data.assignments or not edge.data.is_unconditional():
             return None
@@ -206,7 +192,7 @@ def sole_state(region: ControlFlowRegion) -> SDFGState | None:
 
 
 def is_elementwise(state: SDFGState, entry: nodes.MapEntry) -> bool:
-    """Whether the map holds only scalar tasklets and writes only from tasklets (member SelectBranchMaps)."""
+    """Whether the map holds only scalar tasklets writing single elements without WCR."""
     scope = state.scope_subgraph(entry)
     body = [node for node in scope.nodes() if node is not entry and node is not state.exit_node(entry)]
     for node in body:
@@ -230,7 +216,7 @@ def is_elementwise(state: SDFGState, entry: nodes.MapEntry) -> bool:
 
 
 def branch_map_of(region: ControlFlowRegion) -> tuple[SDFGState, nodes.MapEntry] | None:
-    """Single top-level map of ``region`` when the contract admits it (member SelectBranchMaps.branch_map)."""
+    """Single top-level elementwise map of ``region``, else None."""
     state = sole_state(region)
     if state is None:
         return None
@@ -255,7 +241,7 @@ def branch_map_of(region: ControlFlowRegion) -> tuple[SDFGState, nodes.MapEntry]
 
 
 def single_store(sdfg: SDFG, state: SDFGState) -> tuple[nodes.AccessNode, Any] | None:
-    """One element store of ``state`` with its edge (member SelectSameElementStores.arm_store)."""
+    """Single provably-one-element store of ``state`` with its edge."""
     stores = [node for node in state.data_nodes() if state.in_degree(node) > 0 and state.out_degree(node) == 0]
     if len(stores) != 1 or state.in_degree(stores[0]) != 1:
         return None
@@ -291,7 +277,7 @@ def single_store(sdfg: SDFG, state: SDFGState) -> tuple[nodes.AccessNode, Any] |
 
 
 def is_stores_only(region: ControlFlowRegion) -> bool:
-    """Whether every block only writes through tasklets, with no maps or control (stores-only row)."""
+    """Whether every block only writes through tasklets, with no maps or control."""
     blocks = list(region.nodes())
     if not blocks:
         return False
@@ -318,7 +304,7 @@ def is_stores_only(region: ControlFlowRegion) -> bool:
 
 
 def classify_arm(sdfg: SDFG, region: ControlFlowRegion) -> ArmKind:
-    """Kind of one arm region, map first, then single element, then stores, else mixed."""
+    """Kind of one arm region: map first, then single element, then stores, else mixed."""
     if branch_map_of(region) is not None:
         return ArmKind.MAPS_ONLY
     state = sole_state(region)
@@ -421,10 +407,53 @@ def read_subset(edge: Any, state: SDFGState) -> subsets.Subset:
     return src if src is not None else edge.data.get_dst_subset(edge, state)
 
 
+def innermost_loop(sdfg: SDFG, block: ConditionalBlock) -> LoopRegion | None:
+    """The innermost loop around ``block`` within ``sdfg``, or ``None`` outside every loop."""
+    region = block.parent_graph
+    while region is not None and region is not sdfg:
+        if isinstance(region, LoopRegion):
+            return region
+        region = region.parent_graph
+    return None
+
+
+def fresh_before_conditional(loop: LoopRegion, block: ConditionalBlock, name: str) -> bool:
+    """Whether one state of ``loop`` writes ``name`` and dominates ``block``, so the conditional reads this iteration's value."""
+    writers = [s for s in loop.all_control_flow_blocks() if isinstance(s, SDFGState) and block_writes(s, name)]
+    if len(writers) != 1:
+        return False
+    try:
+        dominators = graphlib.immediate_dominators(loop.nx, loop.start_block)
+    except (ValueError, graphlib.NetworkXError):
+        return False
+    seen: set[ControlFlowBlock] = set()
+    node: ControlFlowBlock | None = block
+    while node is not None and node not in seen:
+        seen.add(node)
+        node = dominators.get(node)
+    return writers[0] in seen
+
+
+def demoted_guards(sdfg: SDFG, block: ConditionalBlock, tested: set[str]) -> dict[str, str]:
+    """The demoted guard scalars among ``tested``, each with the select's connector its test reads."""
+    loop = innermost_loop(sdfg, block)
+    if loop is None:
+        return {}
+    return {
+        name: f"_in_{name}"
+        for name in sorted(tested)
+        if isinstance(sdfg.arrays.get(name), Scalar)
+        and sdfg.arrays[name].transient
+        and fresh_before_conditional(loop, block, name)
+    }
+
+
 def stores_safe_unguarded(sdfg: SDFG, block: ConditionalBlock, arms: list[ChainArm]) -> bool:
     """Whether every chain arm may run on every path: no integer division, conditions over symbols only."""
     tested = {str(symbol) for cond, state in arms if cond is not None for symbol in cond.get_free_symbols()}
-    if tested & set(sdfg.arrays):
+    # A demoted guard reads a scalar the loop writes fresh each iteration: only the remaining containers refuse.
+    demoted = demoted_guards(sdfg, block, tested)
+    if (tested & set(sdfg.arrays)) - set(demoted):
         return False
     facts: symbolic.Facts | None = None
     for cond, state in arms:
@@ -443,6 +472,16 @@ def stores_safe_unguarded(sdfg: SDFG, block: ConditionalBlock, arms: list[ChainA
     return True
 
 
+def body_written(region: ControlFlowRegion) -> set[str]:
+    """The containers a value edge writes somewhere under ``region``."""
+    return {
+        node.data
+        for state in [block for block in region.all_control_flow_blocks() if isinstance(block, SDFGState)]
+        for node in state.data_nodes()
+        if is_written(state, node)
+    }
+
+
 def chain_iteration_invariant(sdfg: SDFG, block: ConditionalBlock, arms: list[ChainArm]) -> bool:
     """Whether ``block`` sits in a loop or map body and no condition changes per iteration: hoisting beats a select."""
     tested = {str(symbol) for cond, state in arms if cond is not None for symbol in cond.get_free_symbols()}
@@ -453,6 +492,8 @@ def chain_iteration_invariant(sdfg: SDFG, block: ConditionalBlock, arms: list[Ch
         if isinstance(region, LoopRegion):
             iterating = True
             inner = {key for edge in region.all_interstate_edges() for key in edge.data.assignments}
+            # A demoted guard no longer has its interstate assignment: the body's dataflow writes it instead.
+            inner |= body_written(region)
             if str(region.loop_variable) in tested or tested & inner:
                 return False
         region = region.parent_graph
@@ -528,17 +569,34 @@ def convert_same_element_chain(sdfg: SDFG, block: ConditionalBlock) -> int:
         return 0
     has_else = arms[-1][0] is None
     parent = block.parent_graph
-    merged = parent.add_state(f"{block.label}_select", is_start_block=parent.start_block is block)
     conds = [cond for cond, state in arms]
+    # A demoted guard is a scalar container now: spell its test over the wired connector the select reads.
+    tested = {str(symbol) for cond, state in arms if cond is not None for symbol in cond.get_free_symbols()}
+    # The guards come from the pristine graph the safety check walked, before the merged state joins the loop.
+    guards = demoted_guards(sdfg, block, tested)
+    merged = parent.add_state(f"{block.label}_select", is_start_block=parent.start_block is block)
+    rewired: list[CodeBlock | None] = []
+    for cond in conds:
+        if cond is None:
+            rewired.append(None)
+            continue
+        text = cond.as_string
+        for name, connector in guards.items():
+            text = re.sub(rf"\b{re.escape(name)}\b", connector, text)
+        rewired.append(CodeBlock(text))
     selects: dict[str, nodes.Tasklet] = {}
     for (name, element), storing in targets.items():
         keeps_old = not has_else or len(storing) != len(arms)
         selects[name] = merged.add_tasklet(
             f"select_{name}",
-            {f"__v{i}": None for i in storing} | ({"__old": None} if keeps_old else {}),
+            {f"__v{i}": None for i in storing}
+            | ({"__old": None} if keeps_old else {})
+            | dict.fromkeys(guards.values()),
             {"__o": None},
-            select_code(conds, has_else, None if len(targets) == 1 else storing),
+            select_code(rewired, has_else, None if len(targets) == 1 else storing),
         )
+        for guard, connector in guards.items():
+            merged.add_edge(merged.add_read(guard), None, selects[name], connector, Memlet(f"{guard}[0]"))
         if keeps_old:
             merged.add_edge(merged.add_read(name), None, selects[name], "__old", Memlet(f"{name}[{element}]"))
         merged.add_edge(selects[name], "__o", merged.add_write(name), None, Memlet(data=name, subset=element))
@@ -831,15 +889,14 @@ def try_merge_branch_maps(sdfg: SDFG, block: ConditionalBlock, arrays: set[str])
 
 
 def single_guard(block: ConditionalBlock) -> tuple[CodeBlock, ControlFlowRegion] | None:
-    """The one ``(condition, body)`` of a block with a single, non-``else`` branch, else ``None``."""
+    """The single conditioned branch of a block, else None."""
     if len(block.branches) != 1 or block.branches[0][0] is None:
         return None
     return block.branches[0]
 
 
 def changed_by(block: ConditionalBlock) -> set[str]:
-    """The names ``block`` may change: the symbols it assigns, the loop variables its loops leave set, and the
-    containers it writes."""
+    """Names a block may change: assigned symbols, loop variables, written containers."""
     changed: set[str] = set()
     for edge in block.all_interstate_edges(recursive=True):
         changed |= edge.data.assignments.keys()
@@ -856,7 +913,7 @@ Verdicts = dict[tuple[str, str], str | None]
 
 
 def guard_relation(guard: str, other: str, verdicts: Verdicts) -> str | None:
-    """Whether ``other`` is provably ``'equal'`` or ``'opposite'`` to ``guard``, memoized in ``verdicts``."""
+    """Whether other is provably equal or opposite to guard."""
     key = (guard, other)
     if key not in verdicts:
         if symbolic.guards_equal(guard, other):
@@ -869,7 +926,7 @@ def guard_relation(guard: str, other: str, verdicts: Verdicts) -> str | None:
 
 
 def merge_consecutive(first: ConditionalBlock, second: ConditionalBlock, verdicts: Verdicts | None = None) -> bool:
-    """Merge ``second`` into ``first`` when their guards are equal or opposite. ``False`` if they stay apart."""
+    """Merge a second guard into the first when equal or opposite."""
     region = first.parent_graph
     if region.out_degree(first) != 1 or region.in_degree(second) != 1:
         return False
@@ -936,8 +993,7 @@ SAFE_LOAD_NODES = (
 
 
 def hoist_loads(outer: ConditionalBlock, inner: ConditionalBlock) -> bool:
-    """Move the symbol loads between ``outer``'s test and ``inner`` above ``outer``, leaving ``inner`` alone in the
-    branch (dbcsr's ``if a_bid >= 0: {b_bid = b_index[ib, 2]; if b_bid >= 0: ...}``)."""
+    """Move symbol loads between outer and inner tests above the outer guard."""
     branch = inner.parent_graph
     order = linear_blocks(branch, allow_assignments=True)
     if order is None or order[-1] is not inner or any(b.number_of_nodes() for b in order[:-1]):
@@ -977,8 +1033,7 @@ def hoist_loads(outer: ConditionalBlock, inner: ConditionalBlock) -> bool:
 
 
 def flatten_nested(inner: ConditionalBlock) -> bool:
-    """Fold ``inner`` into the guard around it when it is alone in that guard's only branch, or only loads that
-    :func:`hoist_loads` moves above that guard precede it."""
+    """Fold a guard alone in its parent branch into the parent guard."""
     branch = inner.parent_graph
     outer = branch.parent_graph if branch is not None else None
     if not isinstance(outer, ConditionalBlock):
@@ -998,7 +1053,7 @@ def flatten_nested(inner: ConditionalBlock) -> bool:
 
 
 def flatten_else(inner: ConditionalBlock) -> bool:
-    """Lift ``inner``'s branches into the guard around it when ``inner`` is alone in that guard's ``else``."""
+    """Lift branches of a guard alone in an else into the parent."""
     branch = inner.parent_graph
     outer = branch.parent_graph if branch is not None else None
     if not isinstance(outer, ConditionalBlock) or branch.number_of_nodes() != 1:
@@ -1014,7 +1069,7 @@ def flatten_else(inner: ConditionalBlock) -> bool:
 
 
 def attached(region: ControlFlowRegion) -> bool:
-    """Whether ``region`` is still part of its SDFG: a merge empties and detaches the branches it dissolves."""
+    """Whether a region is still part of its SDFG."""
     while not isinstance(region, SDFG):
         parent = region.parent_graph
         if parent is None:
@@ -1029,9 +1084,7 @@ def attached(region: ControlFlowRegion) -> bool:
 
 
 def merge_region(region: ControlFlowRegion, pending: deque[ControlFlowRegion], verdicts: Verdicts) -> int:
-    """Apply every merge rooted at a guard of ``region``, consecutive guards before nested ones, and queue onto
-    ``pending`` the regions a merge changed elsewhere: the body that received a second body's blocks, the region of
-    the guard a nested one folded into."""
+    """Apply merges rooted at a region guards and queue changed regions."""
     merged = 0
     progress = True
     # The guard a nested one folds into, read before the fold detaches ``region`` from it.
@@ -1061,8 +1114,7 @@ def merge_region(region: ControlFlowRegion, pending: deque[ControlFlowRegion], v
 
 
 def merge_equal_or_opposite_guards(sdfg: SDFG) -> int | None:
-    """Merge every guard of ``sdfg`` and its nested SDFGs whose neighbours are equal or opposite, and fold a guard
-    nested alone into the guard around it, to a fixpoint. ``None`` when nothing merges."""
+    """Merge equal and opposite guards and fold nested-alone guards to a fixpoint."""
     merged = 0
     # Every region once, nested SDFGs included
     pending = deque(sdfg.all_control_flow_regions(recursive=True))
@@ -1073,7 +1125,7 @@ def merge_equal_or_opposite_guards(sdfg: SDFG) -> int | None:
 
 
 def equality_term(term: ast.expr, param: str) -> str | None:
-    """The name ``x`` of a guard term ``x == param``, ``param == x`` or ``not (x != param)``, else ``None``."""
+    """Name x of guard term x == param, else None."""
     if isinstance(term, ast.UnaryOp) and isinstance(term.op, ast.Not):
         inner = term.operand
         wanted: type[ast.cmpop] = ast.NotEq
@@ -1092,7 +1144,7 @@ def equality_term(term: ast.expr, param: str) -> str | None:
 
 
 def conjuncts(condition: str) -> list[ast.expr] | None:
-    """The top-level ``and`` terms of ``condition``, or ``None`` if it does not parse as one expression."""
+    """Top-level and-terms of a condition, or None."""
     try:
         tree = ast.parse(condition, mode="eval").body
     except SyntaxError:
@@ -1101,11 +1153,7 @@ def conjuncts(condition: str) -> list[ast.expr] | None:
 
 
 def scalar_load(inner: SDFG, name: str, param: str) -> tuple[str, subsets.Subset] | None:
-    """The ``(array, index)`` the transient scalar ``name`` is loaded from, the one write of ``name`` in ``inner``:
-    a copy from an array ``inner`` never writes, at an index free of ``param``. ``None`` otherwise.
-
-    The load may instead ride the one interstate assignment of the symbol ``name`` (``name = A[i]``), which the
-    symbol-normalization spellings leave where a demoted scalar copy stood."""
+    """Single write loading transient scalar ``name`` from an array it never writes, at a ``param``-free index."""
     desc = inner.arrays.get(name)
     if desc is None:
         values = [
@@ -1155,7 +1203,7 @@ def scalar_load(inner: SDFG, name: str, param: str) -> tuple[str, subsets.Subset
 
 
 def bounded_within(inner: SDFG, array: str, low: Any, high: Any) -> bool:
-    """Whether a fact on ``array`` puts every entry in ``[low, high]``."""
+    """Whether a data fact bounds every array entry in [low, high]."""
     for fact in SymbolResolver().data_facts_at(inner.start_block, array):
         if fact.kind not in (PremiseKind.BOUNDED, PremiseKind.INJECTIVE) or fact.sentinel is not None:
             continue
@@ -1167,8 +1215,7 @@ def bounded_within(inner: SDFG, array: str, low: Any, high: Any) -> bool:
 
 
 def widen(memlet: Any, param: str, low: Any, high: Any, shape: Any) -> None:
-    """``memlet`` over every value ``param`` takes in ``[low, high]``: a dimension indexed by ``param`` alone spans that
-    range, any other dimension naming it the whole extent; dynamic, as the body reads one of them."""
+    """Widen a memlet over every value a param takes in [low, high]."""
     ranges = []
     for (start, stop, step), extent in zip(memlet.subset.ndrange(), shape):
         named = {str(s) for s in symbolic.pystr_to_symbolic(str(start)).free_symbols} | {
@@ -1194,7 +1241,7 @@ def bind_equality_guarded_axis(
     guard: ConditionalBlock,
     rest: list[ast.expr],
 ) -> None:
-    """Drop axis ``index`` of ``entry`` and bind its parameter in ``nsdfg`` to the loaded value."""
+    """Drop an equality-guarded axis and bind its param to the loaded value."""
     param = entry.map.params[index]
     low, high = bounds
     inner = nsdfg.sdfg
@@ -1237,7 +1284,7 @@ def bind_equality_guarded_axis(
 
 
 def equality_guarded_axis_rewrite(state: SDFGState, entry: nodes.MapEntry) -> bool:
-    """Rewrite the first axis of ``entry`` that qualifies; whether one did."""
+    """Rewrite the first qualifying axis, if any."""
     # Cheapest first: a map of at least two axes whose whole body is one nested SDFG.
     if len(entry.map.params) < 2:
         return False
@@ -1277,24 +1324,12 @@ def equality_guarded_axis_rewrite(state: SDFGState, entry: nodes.MapEntry) -> bo
 
 
 def identifiers_in(expr: str) -> set[str]:
-    """Every bare identifier appearing in an expression source.
-
-    Used instead of sympy free symbols because a lifted expression may contain
-    a subscripted data access (``a[i]``), which sympy does not read as a symbol.
-
-    :param expr: The expression source.
-    :returns: The identifier names it mentions.
-    """
+    """Bare identifiers in expression source."""
     return set(re.findall(r"\b[A-Za-z_]\w*\b", expr))
 
 
 def single_meaningful_conditional(inner: SDFG) -> ConditionalBlock | None:
-    """The inner SDFG's sole ``ConditionalBlock`` if every other block is an
-    empty ``SDFGState``; else ``None``.
-
-    :param inner: A map body's nested SDFG.
-    :returns: The guarding ``ConditionalBlock`` or ``None``.
-    """
+    """Sole conditional block when every other block is an empty state, else None."""
     cbs = [b for b in inner.nodes() if isinstance(b, ConditionalBlock)]
     if len(cbs) != 1:
         return None
@@ -1307,13 +1342,7 @@ def single_meaningful_conditional(inner: SDFG) -> ConditionalBlock | None:
 
 
 def resolve_through_mapping(cond: CodeBlock, symbol_mapping: dict[str, Any]) -> tuple[str, set[str]]:
-    """Rewrite ``cond`` from inner-SDFG symbol names to the enclosing scope's
-    names via ``symbol_mapping`` and return its resolved free symbols.
-
-    :param cond: The branch condition (in inner-SDFG symbol names).
-    :param symbol_mapping: The nested SDFG's inner-to-outer symbol mapping.
-    :returns: ``(resolved_condition_string, resolved_free_symbol_names)``.
-    """
+    """Rewrite ``cond`` to outer-scope names via mapping; return text and free symbols."""
     expr = symbolic.pystr_to_symbolic(cond.as_string)
     # Simultaneous: the outer names may swap the inner ones (``{i: j, j: i}``).
     repl = {
@@ -1326,13 +1355,7 @@ def resolve_through_mapping(cond: CodeBlock, symbol_mapping: dict[str, Any]) -> 
 
 
 def inner_assignments(ns: nodes.NestedSDFG) -> dict[str, str]:
-    """Every symbol assigned on an interstate edge inside a map body, mapped to
-    its defining expression.
-
-    :param ns: The map body's nested SDFG.
-    :returns: ``{symbol: rhs_expression}``; a symbol assigned more than once
-              maps to ``None`` (it is not a single stable definition).
-    """
+    """Symbols assigned on body edges; multi-assigned map to None."""
     defs: dict[str, str] = {}
     for e in ns.sdfg.all_interstate_edges():
         for lhs, rhs in e.data.assignments.items():
@@ -1341,16 +1364,7 @@ def inner_assignments(ns: nodes.NestedSDFG) -> dict[str, str]:
 
 
 def connector_reads(ns: nodes.NestedSDFG, state: SDFGState) -> dict[str, set[str]]:
-    """The free symbols of the memlet subset feeding each of ``ns``'s inputs.
-
-    An interstate assignment inside the body may read one of these connectors
-    by name; whether that read is map-invariant is decided by whether the
-    memlet bringing the data in mentions a map parameter.
-
-    :param ns: The nested SDFG node.
-    :param state: The state ``ns`` lives in.
-    :returns: ``{connector_name: symbols_used_by_its_incoming_memlet}``.
-    """
+    """Free symbols per input connector memlet."""
     reads: dict[str, set[str]] = {}
     for e in state.in_edges(ns):
         if e.dst_conn is None or e.data.is_empty():
@@ -1363,33 +1377,7 @@ def connector_reads(ns: nodes.NestedSDFG, state: SDFGState) -> dict[str, set[str
 def condition_invariant(
     cond: CodeBlock, ns: nodes.NestedSDFG, state: SDFGState, map_params: set[str], allow_inner_defs: bool = True
 ) -> bool:
-    """Report whether ``cond`` picks the same branch for every element of the map.
-
-    A condition symbol qualifies in one of two ways:
-
-    * it is threaded in through ``symbol_mapping``, and once resolved to the
-      enclosing scope's names it mentions no map parameter; or
-    * it is defined by an interstate assignment inside the body, and every name
-      that definition reads is itself invariant -- a data container entering
-      through a connector whose memlet subset is free of map parameters (the
-      ``a[i]`` read inside ``map j``), or another qualifying symbol.
-
-    Anything else -- a symbol defined nowhere visible, a multiply-assigned
-    symbol, or a read whose memlet is indexed by a map parameter (a genuine
-    per-element mask) -- is not invariant.
-
-    :param cond: The branch condition, in inner-SDFG names.
-    :param ns: The map body's nested SDFG.
-    :param state: The state ``ns`` lives in.
-    :param map_params: Parameter names of the map being hoisted out of.
-    :param allow_inner_defs: Whether a condition symbol may be defined by an
-        interstate assignment inside the body. Only the isolation path may
-        allow this -- it lifts those definitions to the new level. The plain
-        hoist re-expresses the condition through ``symbol_mapping`` alone, so
-        accepting a body-defined symbol there would move the guard and strand
-        its definition behind, leaving the symbol undefined at the new scope.
-    :returns: ``True`` if the condition is invariant w.r.t. ``map_params``.
-    """
+    """Whether ``cond`` is invariant over the map; per-element masks refuse. Body defs only with ``allow_inner_defs``."""
     defs = inner_assignments(ns)
     reads = connector_reads(ns, state)
     mapping = ns.symbol_mapping
@@ -1451,23 +1439,14 @@ def condition_invariant(
 
 
 def free_names(expr: str) -> frozenset[str]:
-    """The names an interstate-assignment right-hand side reads, containers it subscripts (``a`` in ``a[i]``) included.
-
-    :param expr: The expression source.
-    :returns: The set of names it reads.
-    """
+    """Names an interstate RHS reads, including subscripted containers."""
     return names_read_by_text(expr)
 
 
 def sole_map_hoist_candidate(
     sdfg: SDFG, require_full_hoist: bool = False, target: nodes.MapEntry | None = None
 ) -> tuple[SDFGState, nodes.MapEntry, nodes.NestedSDFG, ConditionalBlock] | None:
-    """Find a single-map state whose map body is one ``nodes.NestedSDFG`` guarding a
-    map-invariant ``ConditionalBlock``.
-
-    :param sdfg: The SDFG to scan (recursively).
-    :returns: ``(state, map_entry, nsdfg, cond_block)`` or ``None``.
-    """
+    """Single-map state whose body is one invariant guard."""
     # ``allow_inner_defs=False``: this path re-expresses the condition through
     # ``symbol_mapping`` only, so a body-defined condition symbol would be left
     # behind undefined. Those reach the guard via ``inner_hoist_candidate`` instead.
@@ -1478,8 +1457,7 @@ def sole_map_hoist_candidate(
 
 
 def sole_top_level_map(st: SDFGState, me: nodes.MapEntry) -> bool:
-    """Whether ``me`` is the only top-level map of ``st`` and every other top-level node is an access node wired
-    through it, so the whole state can be replaced by a conditional."""
+    """Whether the state is one top map wired through access nodes only."""
     top = [n for n in st.nodes() if st.entry_node(n) is None]
     if len([n for n in top if isinstance(n, nodes.MapEntry)]) != 1:
         return False
@@ -1503,8 +1481,7 @@ def sole_top_level_map(st: SDFGState, me: nodes.MapEntry) -> bool:
 def match_equal_guards(
     sdfg: SDFG, target: nodes.MapEntry | None = None
 ) -> tuple[SDFGState, nodes.MapEntry, list[nodes.NestedSDFG]] | None:
-    """A single-map state whose map body holds unguarded work next to guard nested SDFGs that unswitch together
-    (module docstring); ``(state, map_entry, guard_nsdfgs)`` or ``None``."""
+    """Single-map state whose guards unswitch together."""
     for sd in sdfg.all_sdfgs_recursive():
         for st in sd.states():
             for me in [n for n in st.nodes() if isinstance(n, nodes.MapEntry) and st.entry_node(n) is None]:
@@ -1517,7 +1494,7 @@ def match_equal_guards(
 
 
 def equal_guards_at(st: SDFGState, me: nodes.MapEntry) -> list[nodes.NestedSDFG] | None:
-    """The guard nested SDFGs of ``me``'s body if they unswitch together with the rest of the body, else ``None``."""
+    """Guard nested SDFGs of a map body that unswitch together, else None."""
     body = [n for n in st.nodes() if st.entry_node(n) is me]
     if any(not isinstance(n, (nodes.NestedSDFG, nodes.Tasklet, nodes.AccessNode, nodes.MapExit)) for n in body):
         return None
@@ -1557,14 +1534,13 @@ def equal_guards_at(st: SDFGState, me: nodes.MapEntry) -> list[nodes.NestedSDFG]
 
 
 def source_written(st: SDFGState, edge, written: set[str]) -> bool:
-    """Whether the container at the outer end of ``edge``'s memlet path is written by the map."""
+    """Whether the outer end of an edge memlet path is written by the map."""
     source = st.memlet_path(edge)[0].src
     return isinstance(source, nodes.AccessNode) and source.data in written
 
 
 def outer_condition(st: SDFGState, ns: nodes.NestedSDFG, cond: CodeBlock) -> str:
-    """``cond`` in the names of the scope outside the map: symbols through ``symbol_mapping``, connectors as the
-    element the map brings in."""
+    """Guard condition in outer-scope names; connectors as the brought-in element."""
     resolved, resolved_syms = resolve_through_mapping(cond, ns.symbol_mapping)
     for e in st.in_edges(ns):
         if e.dst_conn is not None and not e.data.is_empty() and e.dst_conn in identifiers_in(resolved):
@@ -1576,23 +1552,14 @@ def outer_condition(st: SDFGState, ns: nodes.NestedSDFG, cond: CodeBlock) -> str
 
 
 def branch_holds_a_map(cb: ConditionalBlock) -> bool:
-    """Report whether any branch of the conditional contains a map.
-
-    :param cb: The guarding conditional block.
-    :returns: ``True`` if a ``nodes.MapEntry`` appears in any branch.
-    """
+    """Whether any branch contains a map."""
     return any(
         isinstance(n, nodes.MapEntry) for cond, branch in cb.branches for bst in branch.states() for n in bst.nodes()
     )
 
 
 def enclosing_map_params(st: SDFGState, me: nodes.MapEntry) -> set[str]:
-    """Parameters of every map enclosing ``me`` in its own state.
-
-    :param st: The state holding the map.
-    :param me: The innermost map entry.
-    :returns: The union of the enclosing maps' parameter names.
-    """
+    """Params of every map enclosing a node."""
     params: set[str] = set()
     scope = st.entry_node(me)
     while scope is not None:
@@ -1604,17 +1571,7 @@ def enclosing_map_params(st: SDFGState, me: nodes.MapEntry) -> set[str]:
 def hoist_candidates(
     sdfg: SDFG, allow_inner_defs: bool = True, require_full_hoist: bool = False, target: nodes.MapEntry | None = None
 ):
-    """Yield every ``(state, map_entry, nsdfg, cond_block)`` whose guard is
-    invariant w.r.t. that map's own parameters, at any scope depth.
-
-    :param sdfg: The SDFG to scan (recursively).
-    :param allow_inner_defs: Whether a condition symbol may be body-defined.
-    :param require_full_hoist: Accept only guards that clear the *whole* map
-        chain -- invariant w.r.t. every enclosing map's parameters too, so the
-        nest is not split partway up.
-    :param target: Yield only the candidate at this map entry, if given.
-    :returns: An iterator of candidate tuples.
-    """
+    """Yield every map-body guard invariant over its own map params."""
     # ``states()`` stops at the nested-SDFG boundary, so recurse explicitly:
     # after an inner map is isolated, its guard lives one nesting level down.
     for sd in sdfg.all_sdfgs_recursive():
@@ -1628,17 +1585,17 @@ def hoist_candidates(
 def hoistable_at(
     st: SDFGState, me: nodes.MapEntry, allow_inner_defs: bool, require_full_hoist: bool
 ) -> tuple[SDFGState, nodes.MapEntry, nodes.NestedSDFG, ConditionalBlock] | None:
-    """The candidate at ``me`` if :func:`hoist_candidates` would yield it."""
+    """Hoist candidate at one map entry."""
     cand = candidate_at(st, me, allow_inner_defs)
     if cand is None:
         return None
     # A guard whose branch still contains a map is exactly what
-    # ``MoveIfIntoMap`` produces when it pushes a guard down to
+    # the row-3 guard sink produces when it pushes a guard down to
     # co-locate inner maps for fusion. Hoisting it back one level
     # would undo that and the two passes would trade the guard back
     # and forth. Taking it only when it clears the ENTIRE chain
     # breaks the tie: the guard leaves the nest altogether, which
-    # is a strict win and not a move ``MoveIfIntoMap`` will reverse
+    # is a strict win and not a move the sink will reverse
     # (it only ever pushes a guard into maps below it).
     if require_full_hoist or branch_holds_a_map(cand[3]):
         outer = enclosing_map_params(st, me)
@@ -1652,14 +1609,7 @@ def hoistable_at(
 
 
 def split_map_producers(sdfg: SDFG, require_full_hoist: bool = False, target: nodes.MapEntry | None = None) -> bool:
-    """Move the dataflow that only feeds a hoistable map into a state of its own, before it.
-
-    A demoted guard is written into a scalar right before the map that reads it, and state fusion puts that write in
-    the map's state, where :func:`sole_map_hoist_candidate` refuses the state for holding more than the map.
-    Splitting it off leaves the single-map state the hoist needs; the producer still runs first, unconditionally.
-
-    :returns: Whether a state was split.
-    """
+    """Split producer dataflow off a hoistable single-map state."""
     for st, me, *guard in hoist_candidates(sdfg, False, require_full_hoist, target):
         if st.entry_node(me) is not None:
             continue
@@ -1678,17 +1628,7 @@ def split_map_producers(sdfg: SDFG, require_full_hoist: bool = False, target: no
 
 
 def split_off_first_map(sdfg: SDFG, require_full_hoist: bool = False, target: nodes.MapEntry | None = None) -> bool:
-    """Give a hoistable top-level map a state of its own: move the first map of its state, with what it reads, into
-    a new state before it.
-
-    Canonicalization pushes every guard into its map, so independent guarded maps share one state, where
-    :func:`sole_map_hoist_candidate` refuses the state for holding more than the map. A map that nothing else in
-    the state feeds can always run first; splitting maps off one at a time, upstream first, leaves single-map
-    states the hoist takes. The states merge again after the hoist where they still can (``FuseStates`` in
-    :func:`hoist_invariant_guards`).
-
-    :returns: Whether a state was split.
-    """
+    """Split a hoistable map with its reads into its own state."""
     for st, me, *guard in hoist_candidates(sdfg, False, require_full_hoist, target):
         if st.entry_node(me) is not None:
             continue
@@ -1707,11 +1647,16 @@ def split_off_first_map(sdfg: SDFG, require_full_hoist: bool = False, target: no
             readers = [e.src for e in st.in_edges(first) if isinstance(e.src, nodes.AccessNode)]
             # A node other maps write as well would pull them along: running first, this map writes one of its own
             first_exit = st.exit_node(first)
-            for edge in st.out_edges(first_exit):
-                if any(e.src is not first_exit for e in st.in_edges(edge.dst)):
+            writers: list[nodes.AccessNode] = []
+            for edge in list(st.out_edges(first_exit)):
+                if isinstance(edge.dst, nodes.AccessNode) and any(
+                    e.src is not first_exit for e in st.in_edges(edge.dst)
+                ):
                     st.remove_edge(edge)
-                    st.add_edge(first_exit, edge.src_conn, st.add_access(edge.dst.data), edge.dst_conn, edge.data)
-            state_fission(SubgraphView(st, list(scope) + readers))
+                    writer = st.add_access(edge.dst.data)
+                    st.add_edge(first_exit, edge.src_conn, writer, edge.dst_conn, edge.data)
+                    writers.append(writer)
+            state_fission(SubgraphView(st, list(scope) + readers + writers), allow_isolated_nodes=False)
             return bool(st.nodes())
     return False
 
@@ -1719,12 +1664,7 @@ def split_off_first_map(sdfg: SDFG, require_full_hoist: bool = False, target: no
 def candidate_at(
     st: SDFGState, me: nodes.MapEntry, allow_inner_defs: bool = True
 ) -> tuple[SDFGState, nodes.MapEntry, nodes.NestedSDFG, ConditionalBlock] | None:
-    """The candidate rooted at one map entry, if it qualifies.
-
-    :param st: The state holding the map.
-    :param me: The map entry to test.
-    :returns: The candidate tuple, or ``None``.
-    """
+    """Hoist candidate rooted at one map entry."""
     body = [n for n in st.nodes() if st.entry_node(n) is me]
     nsdfgs = [n for n in body if isinstance(n, nodes.NestedSDFG)]
     if len(nsdfgs) != 1 or any(not isinstance(n, (nodes.NestedSDFG, nodes.MapExit, nodes.AccessNode)) for n in body):
@@ -1755,12 +1695,7 @@ def candidate_at(
 def inner_hoist_candidate(
     sdfg: SDFG, require_full_hoist: bool = False, target: nodes.MapEntry | None = None
 ) -> tuple[SDFGState, nodes.MapEntry, nodes.NestedSDFG, ConditionalBlock] | None:
-    """Find a guard that is invariant w.r.t. an *inner* map of a chain, so it
-    can be hoisted to sit between that map and its parent.
-
-    :param sdfg: The SDFG to scan (recursively).
-    :returns: ``(state, map_entry, nsdfg, cond_block)`` or ``None``.
-    """
+    """Guard invariant over an inner map of a chain."""
     for st, me, ns, cb in hoist_candidates(sdfg, True, require_full_hoist, target):
         if st.entry_node(me) is None:
             continue
@@ -1771,21 +1706,7 @@ def inner_hoist_candidate(
 
 
 def liftable_prelude(ns: nodes.NestedSDFG, state: SDFGState, map_params: set[str]) -> dict[str, str] | None:
-    """Re-express the body's interstate assignments in the scope *outside* the map.
-
-    A condition symbol defined inside the body (``__tmp0 = __conn > 0``) has to
-    be computable one level out before the guard can move there. Each connector
-    name in the definition is replaced by the data expression its memlet reads
-    (``__conn`` -> ``a[i]``), which is valid outside the map precisely because
-    the invariance check already established that subset mentions no map
-    parameter.
-
-    :param ns: The map body's nested SDFG.
-    :param state: The state ``ns`` lives in.
-    :param map_params: Parameter names of the map being hoisted out of.
-    :returns: ``{symbol: outer_expression}``, or ``None`` if any definition
-              cannot be expressed outside the map.
-    """
+    """Body assignments re-expressed outside the map; None when a def needs map params."""
     conn_expr: dict[str, str] = {}
     for e in state.in_edges(ns):
         if e.dst_conn is None or e.data.is_empty() or e.data.data is None:
@@ -1818,27 +1739,12 @@ def liftable_prelude(ns: nodes.NestedSDFG, state: SDFGState, map_params: set[str
 
 
 def substitute_name(expr: str, name: str, replacement: str) -> str:
-    """Replace a whole-word symbol name inside an expression source.
-
-    Done textually rather than symbolically because the replacement may be a
-    subscripted data access (``a[i]``), which is not a sympy symbol.
-
-    :param expr: The expression source.
-    :param name: The name to replace.
-    :param replacement: The text to put in its place.
-    :returns: The rewritten expression source.
-    """
+    """Whole-word name replacement for subscripted connectors sympy cannot name."""
     return re.sub(rf"\b{re.escape(name)}\b", f"({replacement})", expr)
 
 
 def replace_conditional_with_branch(inner: SDFG, cb_label: str, branch: ControlFlowRegion):
-    """Splice ``branch``'s body into ``inner`` in place of the conditional
-    block named ``cb_label`` (the inner SDFG's only meaningful block).
-
-    :param inner: The map body's nested SDFG (a copy local to one branch).
-    :param cb_label: Label of the conditional block to remove.
-    :param branch: The branch control-flow region whose body replaces it.
-    """
+    """Splice a branch body in place of a conditional block."""
     cb = next(b for b in inner.nodes() if isinstance(b, ConditionalBlock) and b.label == cb_label)
     cb_was_start = inner.start_block is cb
     in_edges = [(e.src, copy.deepcopy(e.data)) for e in inner.in_edges(cb)]
@@ -1872,21 +1778,7 @@ def replace_conditional_with_branch(inner: SDFG, cb_label: str, branch: ControlF
 
 
 def isolate_inner_map(st: SDFGState, me: nodes.MapEntry, ns: nodes.NestedSDFG, cb: ConditionalBlock) -> bool:
-    """Wrap an inner map in a ``nodes.NestedSDFG`` and lift its guard's defining
-    assignments to that new level.
-
-    A ``ConditionalBlock`` cannot live inside a map scope -- only dataflow
-    nodes can -- so the guard cannot simply be placed between the two maps.
-    Wrapping the inner map gives the guard a control-flow graph to land in
-    that is still inside the parent map, and reduces the chain case to the
-    single-map case handled by ``_move``.
-
-    :param st: The state holding the map chain.
-    :param me: The inner map's entry node.
-    :param ns: The inner map body's nested SDFG.
-    :param cb: The invariant guarding conditional.
-    :returns: ``True`` if the map was isolated (caller should re-match).
-    """
+    """Wrap an inner map in a nested SDFG so its guard can land between maps; maps cannot hold conditionals."""
     map_params = {str(p) for p in me.map.params}
     if liftable_prelude(ns, st, map_params) is None:
         return False
@@ -1948,14 +1840,7 @@ def isolate_inner_map(st: SDFGState, me: nodes.MapEntry, ns: nodes.NestedSDFG, c
 
 
 def move_map_guard(st: SDFGState, me: nodes.MapEntry, ns: nodes.NestedSDFG, cb: ConditionalBlock):
-    """Replace ``st`` with ``if c: { map: A } [else: { map: B }]`` in its
-    parent CFG, one map copy per branch of ``cb``.
-
-    :param st: The single-map state being replaced.
-    :param me: The map entry whose body holds the guard.
-    :param ns: The map body's nested SDFG.
-    :param cb: The map-invariant guarding conditional block.
-    """
+    """Replace a single-map state with one map copy per guard branch."""
     cfg = st.parent_graph
     in_edges = list(cfg.in_edges(st))
     out_edges = list(cfg.out_edges(st))
@@ -1992,7 +1877,7 @@ def replace_state_with_guard(
 
 
 def move_equal_map_guards(st: SDFGState, me: nodes.MapEntry, guards: list[nodes.NestedSDFG]):
-    """Replace ``st`` with ``if c: { map: body, every guard inlined } [else: { map: body without the guards }]``."""
+    """Unswitch equal guards holding unguarded work beside them."""
     cfg = st.parent_graph
     in_edges = list(cfg.in_edges(st))
     out_edges = list(cfg.out_edges(st))
@@ -2014,8 +1899,7 @@ def move_equal_map_guards(st: SDFGState, me: nodes.MapEntry, guards: list[nodes.
     for ns in [skipped.node(node_id) for node_id in conditionals]:
         # What a guard writes through an access node in the body reaches only the exit (``equal_guards_at``)
         results = {e.dst for e in skipped.out_edges(ns) if isinstance(e.dst, nodes.AccessNode)}
-        # A guard that updates a body value in place (``t = init; if c: t = max(t, a[i])``) leaves it unchanged
-        # when skipped: the value it read goes to the exit in its place (velocity_tendencies' ``vcflmax``)
+        # In-place updates leave the old value when skipped: the read value goes to the exit.
         for out in [e for e in skipped.out_edges(ns) if isinstance(e.dst, nodes.MapExit)]:
             kept = next(
                 (
@@ -2055,14 +1939,7 @@ def move_equal_map_guards(st: SDFGState, me: nodes.MapEntry, guards: list[nodes.
 def hoist_map_invariant_guards(
     sdfg: SDFG, require_full_hoist: bool = False, target: nodes.MapEntry | None = None
 ) -> int | None:
-    """Hoist map-invariant guards out of their maps until none remain (row 2).
-
-    A map whose body is one nested SDFG holding only a guard whose conditions are invariant w.r.t. that map (per
-    map, so a guard may stop between levels of a chain) becomes one map copy per branch under the guard above it.
-    A body holding unguarded work beside guards with provably equal, map-invariant conditions unswitches the same
-    way. ``require_full_hoist`` accepts only a guard that clears the whole enclosing chain. Returns the hoisted
-    count plus structural changes that hoisted none (an isolation a later refusal strands), or ``None``.
-    """
+    """Hoist map-invariant guards out of maps to a fixpoint (row 2)."""
     count = 0
     structural_changes = 0
     isolated: set[tuple[int, str]] = set()
@@ -2107,20 +1984,10 @@ def hoist_map_invariant_guards(
 
 
 def hoist_invariant_guards(sdfg: SDFG, require_full_hoist: bool) -> None:
-    """The specialization step for guards: hoist every invariant guard as far up as it goes -- out of loops, then out
-    of maps (one map copy per branch) -- then run canonicalization's maximal fusion on what that leaves.
-
-    Canonicalization pushes guards inward (``MoveIfIntoLoop``, ``MoveIfIntoMap``); how far back up a guard should go
-    is a target decision, so it is made here, after canonicalization.
-
-    :param sdfg: The canonicalized SDFG, in place.
-    :param require_full_hoist: Hoist a guard only if it leaves every enclosing scope (GPU: a guard stalled between
-                               two maps splits the kernel).
-    """
+    """Hoist invariant guards out of loops then maps, then maximal fusion."""
     from dace.transformation.passes.canonicalize.pipeline import maximal_fusion
 
-    # A map body holding equal consecutive guards (fused guarded maps) is one guard to the hoist only once merged:
-    # warpx kept 36 per-particle maps under ``if bx_type == 1 and depos_order == k`` unhoisted.
+    # Equal consecutive guards merge into one before the hoist.
     merge_equal_or_opposite_guards(sdfg)
     hoisted = MoveLoopInvariantIfUp(require_full_hoist=require_full_hoist).apply_pass(sdfg, {})
     hoisted_out_of_maps = hoist_map_invariant_guards(sdfg, require_full_hoist=require_full_hoist)
@@ -2128,14 +1995,459 @@ def hoist_invariant_guards(sdfg: SDFG, require_full_hoist: bool) -> None:
     decided = decide_known_guards(sdfg) if hoisted or hoisted_out_of_maps else 0
     if not hoisted_out_of_maps and not decided:
         return
-    # A decided guard leaves its nest's writes marked dynamic (one may not happen), which refuses every fusion through
-    # them: warpx kept 312 per-particle intermediates. Propagation re-derives them from the guard-free bodies.
+    # Decided guards leave writes dynamic, refusing fusion; propagation re-derives from guard-free bodies.
     propagate_memlets_sdfg(sdfg)
     # Two maps under the same guard come out as two ``if c`` blocks: canonicalization's own maximal fusion merges the
     # guards, inlines the bodies and fuses the maps.
     maximal_fusion("gpu" if require_full_hoist else "cpu").apply_pass(sdfg, {})
 
 
+@dataclass(slots=True)
+class GuardMatch:
+    """What the row-3 sink moves: the guard chain and the names it reads, writes and assigns."""
+
+    enclosing: SDFG
+    branch_state: SDFGState
+    chain: list[SDFGState]
+    reads: set[str]
+    locals: set[str]
+    assigned: set[str]
+    symbols: set[str]
+
+
+def single_meaningful_state(region: ControlFlowRegion) -> SDFGState | None:
+    """One non-empty state joined by plain edges, else None."""
+    if any(not isinstance(b, SDFGState) for b in region.nodes()):
+        return None
+    if any(not e.data.is_unconditional() or e.data.assignments for e in region.edges()):
+        return None
+    non_empty = [s for s in region.nodes() if not s.is_empty()]
+    return non_empty[0] if len(non_empty) == 1 else None
+
+
+def sibling_maps(state: SDFGState) -> list[nodes.MapEntry] | None:
+    """Top-level maps when the rest is access nodes, else None."""
+    scope = state.scope_dict()
+    top = [n for n in state.nodes() if scope[n] is None]
+    entries = [n for n in top if isinstance(n, nodes.MapEntry)]
+    exits = {state.exit_node(me) for me in entries}
+    if not entries or any(not isinstance(n, nodes.AccessNode) for n in top if n not in exits and n not in entries):
+        return None
+    if any(isinstance(e.src, nodes.AccessNode) and isinstance(e.dst, nodes.AccessNode) for e in state.edges()):
+        return None
+    if any(
+        all(isinstance(n, nodes.AccessNode) for n in state.all_nodes_between(me, state.exit_node(me))) for me in entries
+    ):
+        return None
+    return entries
+
+
+def guard_chain(enclosing: SDFG, cond_block: ConditionalBlock) -> list[SDFGState] | None:
+    """Linear chain of states into a conditional, else None."""
+    chain: list[SDFGState] = []
+    block: ControlFlowRegion = cond_block
+    while enclosing.in_degree(block) == 1:
+        edge = enclosing.in_edges(block)[0]
+        pred = edge.src
+        if not isinstance(pred, SDFGState) or enclosing.out_degree(pred) != 1 or not edge.data.is_unconditional():
+            return None
+        if any(not isinstance(n, (nodes.AccessNode, nodes.Tasklet)) for n in pred.nodes()):
+            return None
+        chain.insert(0, pred)
+        block = pred
+    return chain if enclosing.in_degree(block) == 0 else None
+
+
+def single_body_nsdfg(state: SDFGState, entry: nodes.MapEntry) -> nodes.NestedSDFG:
+    """Nested SDFG forming a map body; nest first if needed."""
+    body = list(state.all_nodes_between(entry, state.exit_node(entry)))
+    code = [n for n in body if not isinstance(n, nodes.AccessNode)]
+    if len(code) == 1 and isinstance(code[0], nodes.NestedSDFG):
+        return code[0]
+    return xfh.nest_state_subgraph(state.sdfg, state, SubgraphView(state, body))
+
+
+def names_read(expr: str, arrays: Mapping[str, Data]) -> tuple[set[str], set[str]]:
+    """Data containers and symbols an expression reads."""
+    data = symbolic.arrays(expr) | symbolic.scalars(expr, arrays)
+    return data, symbolic.free_symbols_and_functions(expr) - data
+
+
+def edges_read(edges: list[Any], arrays: Mapping[str, Data]) -> tuple[set[str], set[str]]:
+    """Data and symbols edge conditions and assignments read."""
+    read = [
+        names_read(expr, arrays) for e in edges for expr in (e.data.condition.as_string, *e.data.assignments.values())
+    ]
+    return set().union(*(data for data, symbols in read)), set().union(*(symbols for data, symbols in read))
+
+
+def descriptor_symbols(arrays: Mapping[str, Data], names: Iterable[str]) -> set[str]:
+    """Shape and stride symbols of named containers."""
+    return {str(s) for name in names for s in arrays[name].free_symbols}
+
+
+def guard_footprint(
+    enclosing: SDFG, cond_block: ConditionalBlock, branch_state: SDFGState, chain: list[SDFGState]
+) -> GuardMatch:
+    """What a guard chain and condition read, write, assign and use."""
+    guard_edges = [e for b in chain for e in enclosing.out_edges(b)]
+    reads, symbols = names_read(cond_block.branches[0][0].as_string, enclosing.arrays)
+    edge_reads, edge_symbols = edges_read(guard_edges, enclosing.arrays)
+    reads |= edge_reads
+    symbols |= edge_symbols
+    written: set[str] = set()
+    early: set[str] = set()
+    for state in chain:
+        state_reads, state_writes = state.read_and_write_sets()
+        # A name read before the chain writes it needs the incoming value: an in-place update
+        early |= state_reads - written
+        written |= state_writes
+        symbols |= state.used_symbols(all_symbols=True)
+    assigned = {name for e in guard_edges for name in e.data.assignments}
+    reads = (reads - written) | early
+    symbols |= descriptor_symbols(enclosing.arrays, reads)
+    return GuardMatch(enclosing, branch_state, chain, reads, written, assigned, symbols - assigned)
+
+
+def outside_guard(match: GuardMatch) -> tuple[set[str], set[str]]:
+    """Data and symbols the outer body reads outside the guard."""
+    enclosing = match.enclosing
+    guard_edges = [e for b in match.chain for e in enclosing.out_edges(b)]
+    outside_edges = [e for e in enclosing.edges() if e not in guard_edges]
+    reads, symbols = edges_read(outside_edges, enclosing.arrays)
+    symbols |= {name for e in outside_edges for name in e.data.assignments}
+    symbols |= match.branch_state.used_symbols(all_symbols=True) | descriptor_symbols(
+        enclosing.arrays, enclosing.arrays
+    )
+    return reads, symbols
+
+
+def private_to_guard(match: GuardMatch) -> bool:
+    """Whether the guard can leave the body: private names and writes."""
+    enclosing = match.enclosing
+    body_reads, body_writes = match.branch_state.read_and_write_sets()
+    outside_reads, outside_syms = outside_guard(match)
+    if any(not enclosing.arrays[n].transient for n in match.locals):
+        return False
+    # ``declare_guard_names`` drops the parent's value of an assigned symbol, which the guard may read
+    if match.assigned & enclosing.parent_nsdfg_node.symbol_mapping.keys():
+        return False
+    if match.locals & (body_reads | body_writes | outside_reads) or match.reads & body_writes:
+        return False
+    return not match.assigned & outside_syms and (match.symbols | match.assigned) <= enclosing.symbols.keys()
+
+
+def guard_fits_map(match: GuardMatch, entry: nodes.MapEntry) -> bool:
+    """Whether guard names enter a map body without clashes."""
+    state = match.branch_state
+    scope = state.scope_subgraph(entry, include_entry=False, include_exit=False)
+    # The boundary edges too: a body node reading straight from the entry already holds the name as a connector.
+    edges = (*scope.edges(), *state.out_edges(entry), *state.in_edges(state.exit_node(entry)))
+    names = {e.data.data for e in edges if e.data.data is not None}
+    symbols = set(scope.free_symbols)
+    for node in scope.nodes():
+        if isinstance(node, nodes.NestedSDFG):
+            names |= node.sdfg.arrays.keys()
+            symbols |= node.sdfg.symbols.keys()
+            # The moved guard reads the parent's value; a body that rebinds the name reads another
+            if any(str(node.symbol_mapping.get(name, name)) != name for name in match.symbols):
+                return False
+    return not (match.reads | match.locals) & names and not match.assigned & symbols
+
+
+def declare_guard_names(match: GuardMatch, nsdfg: nodes.NestedSDFG) -> None:
+    """Declare guard data and symbols in a nested SDFG."""
+    inner, enclosing = nsdfg.sdfg, match.enclosing
+    for name in match.reads | match.locals:
+        if name not in inner.arrays:
+            desc = copy.deepcopy(enclosing.arrays[name])
+            desc.transient = name in match.locals
+            inner.add_datadesc(name, desc)
+    for name in match.symbols | match.assigned:
+        if name not in inner.symbols:
+            inner.add_symbol(name, enclosing.symbols[name])
+    for name in match.symbols:
+        nsdfg.symbol_mapping.setdefault(name, name)
+    for name in match.assigned:
+        nsdfg.symbol_mapping.pop(name, None)
+
+
+def wrap_in_condition(inner: SDFG, label: str, condition: str) -> ConditionalBlock:
+    """Move SDFG blocks into the branch of a new if."""
+    body = ControlFlowRegion(label=f"{label}_body")
+    blocks, edges, start = list(inner.nodes()), list(inner.edges()), inner.start_block
+    inner.remove_nodes_from(blocks)
+    for b in blocks:
+        body.add_node(b, is_start_block=b is start)
+    for e in edges:
+        body.add_edge(e.src, e.dst, e.data)
+    moved = ConditionalBlock(label=f"{label}_moved")
+    moved.add_branch(CodeBlock(condition), body)
+    return moved
+
+
+def guard_inner_body(match: GuardMatch, cond_block: ConditionalBlock, nsdfg: nodes.NestedSDFG) -> None:
+    """Wrap a nested body in the guard condition and chain."""
+    declare_guard_names(match, nsdfg)
+    inner, enclosing = nsdfg.sdfg, match.enclosing
+    moved = wrap_in_condition(inner, cond_block.label, cond_block.branches[0][0].as_string)
+    guard_edges = [e for s in match.chain for e in enclosing.out_edges(s)]
+    if all(s.is_empty() for s in match.chain) and not any(e.data.assignments for e in guard_edges):
+        inner.add_node(moved, is_start_block=True, ensure_unique_name=True)
+        return
+    copies = {s: copy.deepcopy(s) for s in match.chain}
+    for i, s in enumerate(match.chain):
+        inner.add_node(copies[s], is_start_block=i == 0, ensure_unique_name=True)
+    inner.add_node(moved, ensure_unique_name=True)
+    for e in guard_edges:
+        dst = moved if e.dst is cond_block else copies[e.dst]
+        inner.add_edge(copies[e.src], dst, InterstateEdge(assignments=dict(e.data.assignments)))
+
+
+def move_guard_match(cond_block: ConditionalBlock) -> GuardMatch | None:
+    """Guard movable into inner maps, or None when a refusal keeps it."""
+    if len(cond_block.branches) != 1 or cond_block.branches[0][0] is None:
+        return None
+    enclosing = cond_block.parent_graph
+    if not isinstance(enclosing, SDFG) or enclosing.parent_nsdfg_node is None or enclosing.parent is None:
+        return None
+    if enclosing.parent.entry_node(enclosing.parent_nsdfg_node) is None:
+        return None
+    branch_state = single_meaningful_state(cond_block.branches[0][1])
+    if branch_state is None or sibling_maps(branch_state) is None:
+        return None
+    chain = guard_chain(enclosing, cond_block)
+    if chain is None:
+        return None
+    trailing = set(enclosing.nodes()) - set(chain) - {cond_block}
+    if any(not isinstance(b, SDFGState) or not b.is_empty() for b in trailing):
+        return None
+    match = guard_footprint(enclosing, cond_block, branch_state, chain)
+    if not private_to_guard(match):
+        return None
+    return match if all(guard_fits_map(match, me) for me in sibling_maps(branch_state)) else None
+
+
+def apply_guard_move(match: GuardMatch, cond_block: ConditionalBlock) -> None:
+    """Push a guard and chain into every sibling map."""
+    enclosing, state = match.enclosing, match.branch_state
+    for entry in sibling_maps(state):
+        nsdfg = single_body_nsdfg(state, entry)
+        # The nest repeats a body reduction on its boundary; surface it the way NormalizeWCR does
+        NormalizeWCR().normalize_nested_node(state, nsdfg)
+        guard_inner_body(match, cond_block, nsdfg)
+        for name in sorted(match.reads):
+            nsdfg.add_in_connector(name)
+            state.add_memlet_path(
+                state.add_read(name),
+                entry,
+                nsdfg,
+                memlet=Memlet.from_array(name, enclosing.arrays[name]),
+                dst_conn=name,
+            )
+    cond_block.branches[0][1].remove_node(state)
+    enclosing.add_node(state, ensure_unique_name=True)
+    for e in enclosing.out_edges(cond_block):
+        enclosing.add_edge(state, e.dst, e.data)
+    enclosing.remove_nodes_from([cond_block, *match.chain])
+    enclosing.remove_nodes_from([b for b in enclosing.nodes() if b is not state and not enclosing.degree(b)])
+    keep_start_block(enclosing, state)
+    for name in match.locals:
+        enclosing.remove_data(name, validate=False)
+    for name in match.assigned & enclosing.symbols.keys():
+        enclosing.remove_symbol(name)
+
+
+def move_guards_into_maps(sdfg: SDFG) -> int:
+    """Sink every matching guard one map level in."""
+    moved = 0
+    for nested in sdfg.all_sdfgs_recursive():
+        for block in [item for item in nested.all_control_flow_blocks() if isinstance(item, ConditionalBlock)]:
+            match = move_guard_match(block)
+            if match is None:
+                continue
+            apply_guard_move(match, block)
+            moved += 1
+    return moved
+
+
+def map_chain(region: ControlFlowRegion) -> list[SDFGState] | None:
+    """States in order when a region is a plain chain of sibling maps."""
+    states = [b for b in region.nodes() if isinstance(b, SDFGState)]
+    if len(states) != len(region.nodes()) or len(region.edges()) != len(states) - 1:
+        return None
+    if any(not e.data.is_unconditional() or e.data.assignments for e in region.edges()):
+        return None
+    order = [region.start_block]
+    while region.out_degree(order[-1]) == 1:
+        order.append(region.out_edges(order[-1])[0].dst)
+    if len(order) != len(states):
+        return None
+    full = [s for s in order if not s.is_empty()]
+    if not full or any(sibling_maps(s) is None for s in full):
+        return None
+    return full
+
+
+def condition_footprint(
+    enclosing: SDFG, condition: str, region: ConditionalBlock, state: SDFGState, checked: str | None = None
+) -> GuardMatch | None:
+    """What a distributed condition reads when invariant over region maps."""
+    reads, symbols = names_read(condition, enclosing.arrays)
+    symbols |= descriptor_symbols(enclosing.arrays, reads)
+    checked_reads, checked_symbols = (reads, symbols) if checked is None else names_read(checked, enclosing.arrays)
+    checked_symbols |= descriptor_symbols(enclosing.arrays, checked_reads)
+    written = {n.data for s in region.states() for n in s.data_nodes() if s.in_degree(n) > 0}
+    if (checked_reads | checked_symbols) & written or not symbols <= enclosing.symbols.keys():
+        return None
+    return GuardMatch(enclosing, state, [], reads, set(), set(), symbols)
+
+
+def guard_maps(match: GuardMatch, label: str, conditions: list[str], states: list[SDFGState]) -> None:
+    """Move a condition into every map of given states."""
+    for state in states:
+        for entry in sibling_maps(state):
+            nsdfg = single_body_nsdfg(state, entry)
+            NormalizeWCR().normalize_nested_node(state, nsdfg)
+            declare_guard_names(match, nsdfg)
+            for condition in reversed(conditions):
+                moved = wrap_in_condition(nsdfg.sdfg, label, condition)
+                nsdfg.sdfg.add_node(moved, is_start_block=True, ensure_unique_name=True)
+            for name in sorted(match.reads):
+                nsdfg.add_in_connector(name)
+                state.add_memlet_path(
+                    state.add_read(name),
+                    entry,
+                    nsdfg,
+                    memlet=Memlet.from_array(name, match.enclosing.arrays[name]),
+                    dst_conn=name,
+                )
+            # A false condition writes nothing: the old values stay, which the producers before must see
+            for out in state.out_edges(nsdfg):
+                for edge in state.memlet_path(out):
+                    edge.data.dynamic = True
+        # Each iteration's own elements, not the whole containers nesting the body bound: fusion reads them per element
+        propagate_memlets_state(state.sdfg, state)
+
+
+def touched(state: SDFGState, entry: nodes.MapEntry) -> set[str]:
+    """Containers a map reads or writes."""
+    edges = (*state.in_edges(entry), *state.out_edges(state.exit_node(entry)))
+    return {e.data.data for e in edges if not e.data.is_empty()}
+
+
+def before_condition(cb: ConditionalBlock) -> OrderedSet[ControlFlowBlock]:
+    """Blocks beside a guard running before its condition symbols are assigned."""
+    reads = OrderedSet(str(s) for c, branch in cb.branches if c is not None for s in c.get_free_symbols())
+    excluded: OrderedSet[ControlFlowBlock] = OrderedSet()
+    block: ControlFlowBlock = cb
+    while True:
+        region = block.parent_graph
+        upstream = {block} | graphlib.ancestors(region.nx, block)
+        for edge in region.edges():
+            if edge.dst in upstream and not reads.isdisjoint(edge.data.assignments.keys()):
+                excluded.update({edge.src} | graphlib.ancestors(region.nx, edge.src))
+        owner = region.parent_graph
+        if not isinstance(owner, ConditionalBlock):
+            return excluded
+        block = owner
+
+
+def has_neighbour(cb: ConditionalBlock, states: list[SDFGState]) -> bool:
+    """Whether a beside state holds a top-level map over a branch range sharing data."""
+    branch = [(s, me) for s in states for me in sibling_maps(s)]
+    excluded = before_condition(cb)
+    for st in beside_branch(cb):
+        if st in excluded:
+            continue
+        for n in st.nodes():
+            if not isinstance(n, nodes.MapEntry) or st.entry_node(n) is not None:
+                continue
+            if any(n.map.range == me.map.range and touched(st, n) & touched(s, me) for s, me in branch):
+                return True
+    return False
+
+
+def guarded_chains(
+    cb: ConditionalBlock, any_chain: bool = False
+) -> list[tuple[list[str], list[SDFGState], GuardMatch]] | None:
+    """Per-branch guards, map states and footprints, or None."""
+    if not cb.branches or cb.branches[0][0] is None:
+        return None
+    texts = [cond.as_string if cond is not None else None for cond, region in cb.branches]
+    if not any_chain and (len(texts) not in (1, 2) or (len(texts) == 2 and texts[1] is not None)):
+        return None
+    if any(t is None for t in texts[:-1]):
+        return None
+    # Every condition the chain may read: the branch's own and the negations before it. The write screen checks it whole.
+    combined = " or ".join(f"({t})" for t in texts if t is not None)
+    found = []
+    for i, (branch_condition, region) in enumerate(cb.branches):
+        states = map_chain(region)
+        if states is None:
+            return None
+        if any_chain:
+            guards = [f"not ({t})" for t in texts[:i] if t is not None]
+            guards += [texts[i]] if texts[i] is not None else []
+        else:
+            guards = [texts[0] if i == 0 else f"not ({texts[0]})"]
+        # ``B``'s guard is read after ``A`` ran: no branch may change what a condition reads
+        evaluated = texts[0] if not any_chain else " and ".join(f"({guard})" for guard in guards)
+        match = condition_footprint(cb.sdfg, evaluated, cb, states[0], checked=combined if any_chain else None)
+        if match is None:
+            return None
+        found.append((guards, states, match))
+    if not has_neighbour(cb, [s for f in found for s in f[1]]):
+        return None
+    return found
+
+
+def distribute_guard(cb: ConditionalBlock, any_chain: bool = False) -> bool:
+    """Replace a guard by the guarded map states of its branches."""
+    if merge_match(cb.sdfg, cb, set(cb.sdfg.arrays)) is not None:
+        return False
+    found = guarded_chains(cb, any_chain)
+    if found is None:
+        return False
+    for guards, states, match in found:
+        for state in states:
+            if not all(guard_fits_map(replace(match, branch_state=state), me) for me in sibling_maps(state)):
+                return False
+    parent = cb.parent_graph
+    in_edges, out_edges = list(parent.in_edges(cb)), list(parent.out_edges(cb))
+    is_start = parent.start_block is cb
+    chain: list[SDFGState] = []
+    for guards, states, match in found:
+        guard_maps(match, cb.label, guards, states)
+        for state in states:
+            state.parent_graph.remove_node(state)
+            parent.add_node(state, ensure_unique_name=True)
+            chain.append(state)
+    for a, b in zip(chain, chain[1:]):
+        parent.add_edge(a, b, InterstateEdge())
+    for e in in_edges:
+        parent.add_edge(e.src, chain[0], e.data)
+    for e in out_edges:
+        parent.add_edge(chain[-1], e.dst, e.data)
+    parent.remove_node(cb)
+    if is_start:
+        keep_start_block(parent, chain[0])
+    return True
+
+
+def distribute_guards_into_maps(sdfg: SDFG, any_chain: bool = False) -> int:
+    """Distribute every maps-only guard into its branch maps."""
+    moved = 0
+    while True:
+        for cb in reversed(list(sdfg.all_control_flow_regions(recursive=True))):
+            if isinstance(cb, ConditionalBlock) and distribute_guard(cb, any_chain):
+                moved += 1
+                break
+        else:
+            return moved
+
+
+@make_properties
 @transformation.explicit_cf_compatible
 class NormalizeGuards(ppl.Pass):
     """The six conditionals-family rows applied to a fixpoint, in design order.
@@ -2143,12 +2455,21 @@ class NormalizeGuards(ppl.Pass):
     Rows: (1) fold constant conditions, (2) hoist each guard to its invariance level, (3) sink a guard whose arms
     are only maps into those maps, (4) merge equal or opposite neighbours and fold a guard nested alone, (5)
     if-convert arms that only store, (6) bind a map axis a guard compares to a loaded value. Each row screens on
-    the facts and keeps its refusals; rows 1 and 3 delegate to their member passes, rows 2, 5 and 6 run their
-    inlined rewrites, and row 4 runs the inlined guard merge plus ``ConditionFusion`` in matching-only mode;
-    remaining members keep their call sites until their S-tickets switch them over.
+    the facts and keeps its refusals. Rows 2, 3, 5 and 6 own their rewrites; row 1 delegates to the general
+    ``LiftTrivialIf`` pass, and row 4 runs the inlined guard merge plus ``ConditionFusion`` in matching-only mode.
     """
 
     CATEGORY: str = "Canonicalization"
+
+    final_distribute = Property(
+        dtype=bool,
+        default=False,
+        desc="Run only the sink rows, ending with a splice of maps-only guards (incl. merged arms) into their maps.",
+    )
+
+    def __init__(self, final_distribute: bool = False) -> None:
+        super().__init__()
+        self.final_distribute = final_distribute
 
     def modifies(self) -> ppl.Modifies:
         return (
@@ -2181,18 +2502,35 @@ class NormalizeGuards(ppl.Pass):
 
     def sink_guards_to_maps(self, sdfg: SDFG) -> int:
         """Row 3: sink a guard whose arms hold only maps into those maps, nested-guard case included."""
-        if not any(all(kind is ArmKind.MAPS_ONLY for kind in fact.arms) for fact in guard_facts(sdfg)):
-            return 0
-        moved = count_rewrites(PatternApplyOnceEverywhere([MoveIfIntoMap()]).apply_pass(sdfg, {}))
-        return moved + count_rewrites(DistributeIfIntoMaps().apply_pass(sdfg, {}))
+        total = 0
+        while True:
+            moved = move_guards_into_maps(sdfg)
+            if any(all(kind is ArmKind.MAPS_ONLY for kind in fact.arms) for fact in guard_facts(sdfg)):
+                moved += distribute_guards_into_maps(sdfg)
+            total += moved
+            if moved == 0:
+                return total
+
+    def merge_branch_map_pairs(self, sdfg: SDFG) -> int:
+        """Merge if/else map pairs before condition fusion flattens a nested pair into an elif chain."""
+        merged = 0
+        for nested in sdfg.all_sdfgs_recursive():
+            arrays = set(nested.arrays)
+            for block in [item for item in nested.all_control_flow_blocks() if isinstance(item, ConditionalBlock)]:
+                merged += try_merge_branch_maps(nested, block, arrays)
+        return merged
 
     def merge_guards(self, sdfg: SDFG) -> int:
         """Row 4: merge equal or opposite neighbours and fold a guard nested alone, over per-branch conditions."""
         if not guard_facts(sdfg):
             return 0
+        merged = count_rewrites(merge_equal_or_opposite_guards(sdfg))
+        selected = self.merge_branch_map_pairs(sdfg)
+        if selected:
+            # Fold the branch just made constant before fusing its neighbours into an unmergeable elif chain.
+            return merged + selected
         fusion = ConditionFusion()
         fusion.matching_only = True
-        merged = count_rewrites(merge_equal_or_opposite_guards(sdfg))
         return merged + count_rewrites(PatternMatchAndApplyRepeated([fusion]).apply_pass(sdfg, {}))
 
     def if_convert(self, sdfg: SDFG) -> int:
@@ -2208,10 +2546,6 @@ class NormalizeGuards(ppl.Pass):
             for block in [item for item in nested.all_control_flow_blocks() if isinstance(item, ConditionalBlock)]:
                 if block.parent_graph is not None and block in block.parent_graph.nodes():
                     converted += convert_same_element_chain(nested, block)
-        for nested in sdfg.all_sdfgs_recursive():
-            arrays = set(nested.arrays)
-            for block in [item for item in nested.all_control_flow_blocks() if isinstance(item, ConditionalBlock)]:
-                converted += try_merge_branch_maps(nested, block, arrays)
         return converted
 
     def bind_equality_guarded_axes(self, sdfg: SDFG) -> int:
@@ -2233,6 +2567,11 @@ class NormalizeGuards(ppl.Pass):
         :param pipeline_results: Results of prior passes in the pipeline (unused).
         :returns: How many guards were rewritten, or ``None`` when nothing changed.
         """
+        if self.final_distribute:
+            # Row 4 merges the guards row 3 spliced back over consecutive maps; splice once here, after the sink.
+            total = self.sink_guards_to_maps(sdfg)
+            total += distribute_guards_into_maps(sdfg, any_chain=True)
+            return total or None
         total = 0
         while True:
             progress = 0

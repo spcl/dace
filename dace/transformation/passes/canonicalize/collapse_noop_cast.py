@@ -23,8 +23,7 @@ def string_to_typeclass() -> dict[str, dtypes.typeclass]:
 def noop_cast_candidate(
     code: CodeBlock, casts: dict[str, dtypes.typeclass]
 ) -> tuple[str, ast.AST, dtypes.typeclass] | None:
-    """If ``code`` is a single ``x = cast(y)`` with ``y`` a data/symbol reference and ``cast`` a dtype conversion,
-    return ``(target_conn, arg_ast, cast_dtype)``; else ``None``."""
+    """If ``code`` is a single ``x = cast(y)`` with ``y`` a data/symbol reference and ``cast`` a dtype conversion, return ``(target_conn, arg_ast, cast_dtype)``; else ``None``."""
     body = code.code
     if len(body) != 1 or not isinstance(body[0], ast.Assign):
         return None
@@ -45,8 +44,7 @@ def noop_cast_candidate(
 
 
 def identity_product_candidate(code: CodeBlock) -> tuple[str, ast.AST, ast.Constant] | None:
-    """``(target_conn, y, literal)`` if ``code`` is a single ``x = 1 * y`` or ``x = y * 1`` with ``y`` a data/symbol
-    reference and the literal numerically one; else ``None``."""
+    """``(target_conn, y, literal)`` if ``code`` is a single ``x = 1 * y`` or ``x = y * 1`` with ``y`` a data/symbol reference and the literal numerically one; else ``None``."""
     body = code.code
     if len(body) != 1 or not isinstance(body[0], ast.Assign):
         return None
@@ -82,8 +80,7 @@ def base_name(arg: ast.AST) -> str:
 def destination_dtype(
     state: SDFGState, tasklet: nodes.Tasklet, out_conn: str, sdfg: SDFG, resolver: scopes.ScopedSymbolResolver
 ) -> dtypes.typeclass | scopes.UndeterminedDType:
-    """The declared dtype ``x`` is written into: the dtype of the array the output
-    connector ``out_conn`` feeds, or :data:`~dace.transformation.passes.analysis.scopes.UNDETERMINED`."""
+    """The declared dtype ``x`` is written into: the dtype of the array the output connector ``out_conn`` feeds, or :data:`~dace.transformation.passes.analysis.scopes.UNDETERMINED`."""
     for edge in state.out_edges(tasklet):
         if edge.src_conn == out_conn and edge.data is not None and edge.data.data is not None:
             return resolver.resolve_dtype_or_undetermined(edge.data.data, sdfg, state, tasklet, out_conn, edge)
@@ -93,8 +90,7 @@ def destination_dtype(
 def source_dtype(
     state: SDFGState, tasklet: nodes.Tasklet, in_name: str, sdfg: SDFG, resolver: scopes.ScopedSymbolResolver
 ) -> dtypes.typeclass | scopes.UndeterminedDType:
-    """The dtype of the value ``y`` reads: the array behind the matching input connector, or -- when ``y`` is a free
-    symbol rather than a connector -- the symbol's dtype."""
+    """The dtype of the value ``y`` reads: the array behind the matching input connector, or -- when ``y`` is a free symbol rather than a connector -- the symbol's dtype."""
     for edge in state.in_edges(tasklet):
         if edge.dst_conn == in_name and edge.data is not None and edge.data.data is not None:
             return resolver.resolve_dtype_or_undetermined(edge.data.data, sdfg, state, tasklet, in_name, edge)
@@ -103,9 +99,7 @@ def source_dtype(
 
 @transformation.explicit_cf_compatible
 class CollapseNoOpCast(ppl.Pass):
-    """Rewrite a no-op cast tasklet ``x = cast(y)`` into the plain assignment ``x = y`` -- only when ``y`` is a
-    non-constant data/symbol reference and source, destination and cast-target dtype all coincide (the cast is identity
-    and the store is exact)."""
+    """Rewrite a no-op cast tasklet ``x = cast(y)`` into the plain assignment ``x = y`` -- only when ``y`` is a non-constant data/symbol reference and source, destination and cast-target dtype all coincide (the cast is identity and the store is exact)."""
 
     CATEGORY: str = "Canonicalization"
 

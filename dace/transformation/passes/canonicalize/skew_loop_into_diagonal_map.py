@@ -1,16 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
-"""A sequential loop ``i`` around a one-parameter map ``j`` whose every dependence has the uniform distance
-``(d, c*d)`` becomes ONE map over the diagonals ``w = j - c*i``, each running its chain of ``i`` in order.
-
-``for i: map j: a[i, j] = a[i - 1, j - 1] + b[i, j]`` (TSVC s119) launches one kernel per ``i``. Every dependence
-stays on one diagonal ``j - i``, so the diagonals are independent: after the skew ``j = w + c*i`` no dependence
-crosses ``w`` and :class:`~dace.transformation.interstate.move_loop_into_map.MoveLoopIntoMap` moves the loop into
-the map, with the bounds of ``i`` clipped to the diagonal. A dependence is the distance between a store and a load
-(or a second store) of one container, solved exactly from their affine subscripts; a subscript that is not affine in
-``(i, j)``, a pair whose distance is not one constant vector, or two distances of different slopes refuses.
-
-Reference: Wolf & Lam, TPDS '91 (unimodular skewing and interchange).
-"""
+"""Skew a sequential loop over a one-parameter map onto diagonals when all dependences share one slope."""
 
 from typing import Any
 
@@ -110,8 +99,7 @@ def slope(loop: LoopRegion, state: SDFGState, entry: nodes.MapEntry) -> int | No
 
 @transformation.explicit_cf_compatible
 class SkewLoopIntoDiagonalMap(ppl.Pass):
-    """Turn each sequential loop over a map whose dependences all lie on one diagonal into a map over the diagonals
-    with the loop inside (module docstring)."""
+    """Turn each sequential loop over a map whose dependences all lie on one diagonal into a map over the diagonals with the loop inside (module docstring)."""
 
     CATEGORY: str = "Parallelization"
 

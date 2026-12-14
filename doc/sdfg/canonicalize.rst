@@ -199,8 +199,7 @@ the form gets the class its rendering comment states, for example ``sequential_w
 known), ``guarded_fallback``, or ``never_examined``. A dict argument is filled with the record; a path gets the
 record appended as one JSON line. Without ``stats``, the pipeline does the same work and records nothing.
 
-To find the stage that broke a program, use
-:func:`~dace.transformation.passes.canonicalize.debug.first_failing_stage`. It canonicalizes a copy stage by stage,
-runs the SDFG on random inputs after every stage, and returns the first stage whose result is invalid or differs from
-the input program. ``CanonicalizationPipeline(dump_dir=...)`` saves the SDFG after every stage for inspection, and
-``validate_all=True`` validates after every stage.
+To find the stage that broke a program, pass ``validate_all=True`` to
+:class:`~dace.transformation.passes.canonicalize.pipeline.CanonicalizationPipeline`: it validates after every stage
+that reported a modification and so pinpoints the stage that produced an invalid SDFG. ``dump_dir=...`` saves the
+SDFG after every stage for inspection, and ``validate=True`` validates the final result.

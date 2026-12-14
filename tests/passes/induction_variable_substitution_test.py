@@ -1,12 +1,12 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
-"""Tests for ``InductionVariableSubstitution``."""
+"""Tests for ``ClosedFormSubstitution``."""
 
 import numpy as np
 
 import dace
 from dace.sdfg.state import LoopRegion
 from dace.transformation.dataflow.trivial_tasklet_elimination import TrivialTaskletElimination
-from dace.transformation.passes.canonicalize.induction_variable_substitution import InductionVariableSubstitution
+from dace.transformation.passes.canonicalize.induction_variable_substitution import ClosedFormSubstitution
 from dace.transformation.passes.pattern_matching import PatternMatchAndApplyRepeated
 from dace.transformation.passes.unique_loop_iterators import UniqueLoopIterators
 
@@ -17,7 +17,7 @@ def _prep_and_run(prog) -> dace.SDFG:
     """Build simplified SDFG, run ``TrivialTaskletElim`` (matches canon order), then IV substitution."""
     sdfg = prog.to_sdfg(simplify=True)
     PatternMatchAndApplyRepeated([TrivialTaskletElimination()]).apply_pass(sdfg, {})
-    InductionVariableSubstitution().apply_pass(sdfg, {})
+    ClosedFormSubstitution().apply_pass(sdfg, {})
     sdfg.validate()
     return sdfg
 
@@ -53,19 +53,47 @@ def test_arithmetic_iv_scalar_slot_collapses_to_closed_form():
 
 @dace.program
 def _mult_iv_scalar_slot(q: dace.float64[1]):
-    for i in range(N):
+    for i in range(50):
         q[0] = q[0] * 0.99
 
 
 def test_geometric_iv_scalar_slot_collapses_to_closed_form():
-    """TSVC s317 shape: ``for i in range(N): q[0] *= 0.99`` -> ``q[0] *= 0.99**N``."""
+    """A bounded, non-growing recurrence becomes ``q[0] *= 0.99**50``."""
     sdfg = _prep_and_run(_mult_iv_scalar_slot)
     assert _n_loops(sdfg) == 0
 
     q = np.array([1.0])
-    sdfg(q=q, N=50)
+    sdfg(q=q)
     expected = 1.0 * 0.99**50
     assert np.isclose(q[0], expected)
+
+
+@dace.program
+def _mult_iv_unbounded(q: dace.float64[1]):
+    for i in range(N):
+        q[0] = q[0] * 0.99
+
+
+def test_geometric_iv_with_unbounded_trip_count_is_refused():
+    sdfg = _prep_and_run(_mult_iv_unbounded)
+    assert _n_loops(sdfg) == 1
+    q = np.array([1.0])
+    sdfg(q=q, N=50)
+    assert np.isclose(q[0], 0.99**50)
+
+
+@dace.program
+def _mult_iv_may_overflow(q: dace.int64[1]):
+    for i in range(4):
+        q[0] = q[0] * 2
+
+
+def test_geometric_iv_that_may_overflow_is_refused():
+    sdfg = _prep_and_run(_mult_iv_may_overflow)
+    assert _n_loops(sdfg) == 1
+    q = np.array([1], dtype=np.int64)
+    sdfg(q=q)
+    assert q[0] == 16
 
 
 # Array-slot accumulator on a multi-element array: the IV touches only [0]
@@ -73,7 +101,7 @@ def test_geometric_iv_scalar_slot_collapses_to_closed_form():
 
 @dace.program
 def _mult_iv_array_slot(q: dace.float64[N]):
-    for i in range(N // 2):
+    for i in range(50):
         q[0] = q[0] * 0.99
 
 
@@ -369,7 +397,7 @@ def test_iedge_iv_bottom_symbolic_step():
     closed to ``a[k + (i-0)*inc]`` (pre-increment, offset ``i``). TSVC s318 shape."""
     sdfg, loop = _build_iedge_iv_loop("iv_bot_sym", "k + inc", at_bottom=True)
     sdfg.validate()
-    assert InductionVariableSubstitution().apply_pass(sdfg, {}) == 1
+    assert ClosedFormSubstitution().apply_pass(sdfg, {}) == 1
     sdfg.validate()
     # a[k + i*inc]: subtract expected -> 0.
     got = symbolic.pystr_to_symbolic(_gather_rhs(loop).split("[", 1)[1].rsplit("]", 1)[0])
@@ -382,7 +410,7 @@ def test_iedge_iv_top_symbolic_step():
     the closed form is ``a[k + (i+1)*inc]`` (offset ``i+1``)."""
     sdfg, loop = _build_iedge_iv_loop("iv_top_sym", "k + inc", at_bottom=False)
     sdfg.validate()
-    assert InductionVariableSubstitution().apply_pass(sdfg, {}) == 1
+    assert ClosedFormSubstitution().apply_pass(sdfg, {}) == 1
     sdfg.validate()
     got = symbolic.pystr_to_symbolic(_gather_rhs(loop).split("[", 1)[1].rsplit("]", 1)[0])
     expected = symbolic.pystr_to_symbolic("k + (i + 1)*inc")
@@ -393,7 +421,7 @@ def test_iedge_iv_bottom_literal_step():
     """Update-at-bottom + literal step ``k := k + 3`` -> ``a[k + 3*i]``."""
     sdfg, loop = _build_iedge_iv_loop("iv_bot_lit", "k + 3", at_bottom=True)
     sdfg.validate()
-    assert InductionVariableSubstitution().apply_pass(sdfg, {}) == 1
+    assert ClosedFormSubstitution().apply_pass(sdfg, {}) == 1
     got = symbolic.pystr_to_symbolic(_gather_rhs(loop).split("[", 1)[1].rsplit("]", 1)[0])
     assert symbolic.simplify(got - symbolic.pystr_to_symbolic("k + 3*i")) == 0
 
@@ -403,7 +431,7 @@ def test_iedge_iv_whose_step_is_another_counter_is_summed():
     ``m + i``, ``k``'s step is linear in ``i`` and sums to ``k + i*m + i*(i - 1)/2``, exact for odd ``i`` too."""
     sdfg, loop = _build_iedge_iv_loop("iv_variant", "k + m", at_bottom=True, extra_body_iv=("m", "m + 1"))
     sdfg.validate()
-    InductionVariableSubstitution().apply_pass(sdfg, {})
+    ClosedFormSubstitution().apply_pass(sdfg, {})
     sdfg.validate()
     got = symbolic.pystr_to_symbolic(_gather_rhs(loop).split("[", 1)[1].rsplit("]", 1)[0])
     i, k, m = (symbolic.pystr_to_symbolic(name) for name in ("i", "k", "m"))
@@ -446,7 +474,7 @@ def test_between_blocks_iv_pre_increment():
     form ``a[k + i]`` (offset i)."""
     sdfg, loop = _build_between_blocks_iv("bb_pre", use_before=True, use_after=False)
     sdfg.validate()
-    assert InductionVariableSubstitution().apply_pass(sdfg, {}) is not None
+    assert ClosedFormSubstitution().apply_pass(sdfg, {}) is not None
     sdfg.validate()
     assert symbolic.simplify(_idx(loop) - symbolic.pystr_to_symbolic("k + i")) == 0, f"got {_idx(loop)}"
 
@@ -456,7 +484,7 @@ def test_between_blocks_iv_post_increment():
     form ``a[k + i + 1]`` (offset i+1)."""
     sdfg, loop = _build_between_blocks_iv("bb_post", use_before=False, use_after=True)
     sdfg.validate()
-    assert InductionVariableSubstitution().apply_pass(sdfg, {}) is not None
+    assert ClosedFormSubstitution().apply_pass(sdfg, {}) is not None
     sdfg.validate()
     assert symbolic.simplify(_idx(loop) - symbolic.pystr_to_symbolic("k + i + 1")) == 0, f"got {_idx(loop)}"
 
@@ -469,7 +497,7 @@ def test_between_blocks_iv_mixed_uses_take_their_own_offsets():
     counter (``k = k + 1`` before each copy), which used to stay a carried symbol."""
     sdfg, loop = _build_between_blocks_iv("bb_mixed", use_before=True, use_after=True)
     sdfg.validate()
-    assert InductionVariableSubstitution().apply_pass(sdfg, {}) is not None
+    assert ClosedFormSubstitution().apply_pass(sdfg, {}) is not None
     sdfg.validate()
     assert not [e for e in loop.edges() if "k" in (e.data.assignments or {})], "the carried update must be gone"
     reads = [e.data.assignments["g"] for e in loop.edges() if "g" in (e.data.assignments or {})]
@@ -509,7 +537,7 @@ def test_derived_symbol_inlined():
     """``m := 2*i + c`` (no self-reference) is inlined into ``a[m]`` -> ``a[2*i + c]``."""
     sdfg, loop = _build_derived_symbol_loop("derived")
     sdfg.validate()
-    assert InductionVariableSubstitution().apply_pass(sdfg, {}) is not None
+    assert ClosedFormSubstitution().apply_pass(sdfg, {}) is not None
     sdfg.validate()
     assert symbolic.simplify(_idx(loop) - symbolic.pystr_to_symbolic("2*i + c")) == 0, f"got {_idx(loop)}"
 
@@ -519,7 +547,7 @@ def test_derived_symbol_self_reference_is_not_derived():
     it must go through the IV path (closed form), not be inlined verbatim."""
     sdfg, loop = _build_iedge_iv_loop("dsym_selfref", "k + 1", at_bottom=True)
     sdfg.validate()
-    assert InductionVariableSubstitution().apply_pass(sdfg, {}) == 1
+    assert ClosedFormSubstitution().apply_pass(sdfg, {}) == 1
     sdfg.validate()
     # closed form (pre-increment offset i), not the verbatim ``k + 1``.
     assert symbolic.simplify(_idx(loop) - symbolic.pystr_to_symbolic("k + i")) == 0, f"got {_idx(loop)}"
@@ -555,7 +583,7 @@ def test_derived_symbol_rewritten_in_nested_loop_not_inlined():
     inner.add_edge(i1, i2, dace.InterstateEdge(assignments={"k": "k + 1"}))  # inner counter update
     sdfg.validate()
 
-    InductionVariableSubstitution().apply_pass(sdfg, {})
+    ClosedFormSubstitution().apply_pass(sdfg, {})
     sdfg.validate()
     init_k = [e for e in outer.edges() if e.dst is inner and "k" in (e.data.assignments or {})]
     assert len(init_k) == 1, "the outer k-init must survive -- k is re-written in the nested loop"
@@ -650,7 +678,7 @@ def test_array_load_not_inlined_as_iv_handbuilt():
     b = s_use.add_access("B")
     s_use.add_edge(t, "o", b, None, dace.Memlet("B[jl, idx]"))
 
-    InductionVariableSubstitution().apply_pass(sdfg, {})
+    ClosedFormSubstitution().apply_pass(sdfg, {})
 
     # ``idx`` stays a plain symbol in the subset; the load stays on the interstate edge.
     b_subsets = [
@@ -682,7 +710,7 @@ def test_a_wcr_accumulator_is_not_an_induction_variable():
     copy.deepcopy(sdfg)(acc=ref)
     assert np.isclose(ref[0], 1.99**n), ref  # acc = wcr(acc, acc*0.99) = acc * 1.99
 
-    assert InductionVariableSubstitution().apply_pass(sdfg, {}) is None
+    assert ClosedFormSubstitution().apply_pass(sdfg, {}) is None
     assert [type(b).__name__ for b in sdfg.nodes()] == ["LoopRegion"]
     got = np.array([1.0])
     sdfg(acc=got)
@@ -709,17 +737,17 @@ def counter_after_loop_sdfg(name: str, entry: str, start: str, step: str) -> dac
 
 def test_a_counter_of_a_loop_that_does_not_run_keeps_its_entry_value():
     sdfg = counter_after_loop_sdfg("counter_zero_trip", "0", "3", "k + 1")
-    assert InductionVariableSubstitution().apply_pass(sdfg, {})
+    assert ClosedFormSubstitution().apply_pass(sdfg, {})
     for n, expected in ((1, 0.0), (5, 2.0)):
         out = np.zeros(1)
         sdfg(O=out, n=n)
         assert out[0] == expected
 
 
-# Reproducer: InductionVariableSubstitution: a loop that does not run leaves a derived symbol's entry value (48dce3a0fc)
+# Reproducer: ClosedFormSubstitution: a loop that does not run leaves a derived symbol's entry value (48dce3a0fc)
 def test_a_derived_symbol_of_a_loop_that_does_not_run_keeps_its_entry_value():
     sdfg = counter_after_loop_sdfg("derived_zero_trip", "5", "0", "i")
-    assert InductionVariableSubstitution().apply_pass(sdfg, {})
+    assert ClosedFormSubstitution().apply_pass(sdfg, {})
     for n, expected in ((0, 5.0), (3, 2.0)):
         out = np.zeros(1)
         sdfg(O=out, n=n)
@@ -737,7 +765,7 @@ def test_iedge_iv_inside_a_nested_sdfg_is_substituted():
     nested = state.add_nested_sdfg(inner, {"a"}, set(), symbol_mapping={"N": "N"})
     state.add_edge(state.add_read("a"), None, nested, "a", dace.Memlet("a[0:N]"))
     outer.validate()
-    assert InductionVariableSubstitution().apply_pass(outer, {}) == 1
+    assert ClosedFormSubstitution().apply_pass(outer, {}) == 1
     outer.validate()
     got = symbolic.pystr_to_symbolic(_gather_rhs(loop).split("[", 1)[1].rsplit("]", 1)[0])
     assert symbolic.simplify(got - symbolic.pystr_to_symbolic("k + 3*i")) == 0
@@ -748,7 +776,7 @@ def test_iedge_iv_with_a_step_linear_in_the_loop_variable_is_summed():
     """``k := k + 2*i + 1`` adds the odd numbers: the gather before the update reads ``a[k + i**2]``."""
     sdfg, loop = _build_iedge_iv_loop("iv_odd", "k + 2*i + 1", at_bottom=True)
     sdfg.validate()
-    assert InductionVariableSubstitution().apply_pass(sdfg, {}) == 1
+    assert ClosedFormSubstitution().apply_pass(sdfg, {}) == 1
     sdfg.validate()
     got = symbolic.pystr_to_symbolic(_gather_rhs(loop).split("[", 1)[1].rsplit("]", 1)[0])
     assert symbolic.simplify(got - symbolic.pystr_to_symbolic("k + i**2")) == 0
@@ -796,7 +824,7 @@ def test_a_counter_bumped_twice_per_iteration_is_merged_and_substituted():
     """``k += 1; g1 = a[k]; k += 2*i; g2 = a[k]`` over ``i`` from 1: before iteration ``i``, ``k = i**2 - 1``."""
     sdfg, loop = chain_loop_sdfg("iv_split", "1", [{"k": "k + 1"}, {"g1": "a[k]"}, {"k": "k + 2*i"}, {"g2": "a[k]"}])
     sdfg.validate()
-    assert InductionVariableSubstitution().apply_pass(sdfg, {})
+    assert ClosedFormSubstitution().apply_pass(sdfg, {})
     sdfg.validate()
     assert counter_writers(loop) == 0
     assert symbolic.simplify(gather_index(loop, "g1") - symbolic.pystr_to_symbolic("k + i**2")) == 0
@@ -808,7 +836,7 @@ def test_a_counter_on_an_edge_with_other_assignments_is_substituted():
     """``k += 3`` next to the data-dependent ``m = a[i]`` on one edge: the counter closes, ``m`` stays on the edge."""
     sdfg, loop = chain_loop_sdfg("iv_shared", "0", [{"k": "k + 3", "m": "a[i]"}, {"g": "a[k + m]"}])
     sdfg.validate()
-    assert InductionVariableSubstitution().apply_pass(sdfg, {})
+    assert ClosedFormSubstitution().apply_pass(sdfg, {})
     sdfg.validate()
     assert counter_writers(loop) == 0
     assert any(edge.data.assignments.get("m") == "a[i]" for edge in loop.all_interstate_edges())
@@ -842,7 +870,7 @@ def exit_value_loop(name: str, steps: tuple[str, ...], reader: str) -> dace.SDFG
 
 def test_a_counter_read_after_its_loop_holds_its_closed_form_exit_value():
     sdfg = exit_value_loop("iv_exit_value", ("step",), "k")
-    InductionVariableSubstitution().apply_pass(sdfg, {})
+    ClosedFormSubstitution().apply_pass(sdfg, {})
     sdfg.validate()
     out = np.zeros(1, dtype=np.int64)
     sdfg(out=out, N=5, step=3)
@@ -851,7 +879,7 @@ def test_a_counter_read_after_its_loop_holds_its_closed_form_exit_value():
 
 def test_a_counter_of_a_loop_that_runs_no_iteration_keeps_its_exit_value_at_the_seed():
     sdfg = exit_value_loop("iv_exit_value_empty", ("step",), "k")
-    InductionVariableSubstitution().apply_pass(sdfg, {})
+    ClosedFormSubstitution().apply_pass(sdfg, {})
     out = np.zeros(1, dtype=np.int64)
     sdfg(out=out, N=0, step=3)
     assert out[0] == 0, out
@@ -875,7 +903,7 @@ def test_a_counter_stepped_by_an_enclosing_iterator_has_its_exit_value_read_per_
     tasklet = post.add_tasklet("write_k", {}, {"o"}, "o = k")
     post.add_edge(tasklet, "o", post.add_write("out"), None, dace.Memlet("out[j]"))
 
-    InductionVariableSubstitution().apply_pass(sdfg, {})
+    ClosedFormSubstitution().apply_pass(sdfg, {})
     sdfg.validate()
     out = np.zeros(3, dtype=np.int64)
     sdfg(out=out, N=4)
@@ -930,7 +958,7 @@ def test_a_counter_exit_value_counts_each_trip_once():
     """The exit value is the PRE-loop seed plus step * trips: counting the trips onto the exit value counted each twice
     (ls3df_scf)."""
     sdfg = count_trips.to_sdfg(simplify=True)
-    InductionVariableSubstitution().apply_pass(sdfg, {})
+    ClosedFormSubstitution().apply_pass(sdfg, {})
     out = np.zeros(1)
     sdfg(out=out)
     assert out[0] == 6, out
@@ -939,7 +967,7 @@ def test_a_counter_exit_value_counts_each_trip_once():
 def test_a_loop_left_by_break_keeps_its_counted_exit_value():
     """A break makes the trip count data-dependent: the closed form over the full range is not the exit value."""
     sdfg = count_trips_until_negative.to_sdfg(simplify=True)
-    InductionVariableSubstitution().apply_pass(sdfg, {})
+    ClosedFormSubstitution().apply_pass(sdfg, {})
     out = np.zeros(1)
     sdfg(a=np.array([1.0, 2.0, -3.0, 4.0, 5.0, 6.0]), out=out, N=6)
     assert out[0] == 3, out
@@ -958,7 +986,7 @@ def test_a_loop_whose_body_moves_its_bound_keeps_its_counted_exit_value():
     after = sdfg.add_state_after(loop, "after")
     after.add_edge(after.add_tasklet("t", {}, {"o"}, "o = k"), "o", after.add_write("out"), None, dace.Memlet("out[0]"))
 
-    InductionVariableSubstitution().apply_pass(sdfg, {})
+    ClosedFormSubstitution().apply_pass(sdfg, {})
     out = np.zeros(1, dtype=np.int64)
     sdfg(out=out, M=10, k=0)
     assert out[0] == 10, out

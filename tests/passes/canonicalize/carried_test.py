@@ -7,7 +7,7 @@ import numpy as np
 import sympy
 
 import dace
-from dace import symbolic
+from dace import InterstateEdge, symbolic
 from dace.libraries.standard.nodes.find_first import FindFirst
 from dace.libraries.standard.nodes.reduce import Reduce
 from dace.properties import CodeBlock
@@ -16,9 +16,12 @@ from dace.sdfg.state import ConditionalBlock, LoopRegion
 from dace.transformation.passes.canonicalize.idiom_recognition.carried import (
     ACC_PREV,
     LiftReductions,
+    ReductionPhase,
     Row,
     carried_values,
     classify,
+    conditional_match,
+    resolve_guard_cond,
 )
 from dace.transformation.passes.canonicalize.value_forwarding import ForwardValues
 
@@ -31,6 +34,12 @@ Q = dace.symbol("Q")
 NT = dace.symbol("NT")
 KL = dace.symbol("KL")
 NC = dace.symbol("NC")
+
+
+def test_lift_reductions_constructs_every_phase() -> None:
+    """Every reduction phase is accepted directly and preserved by the family pass."""
+    for phase in ReductionPhase:
+        assert LiftReductions(phase=phase).phase is phase
 
 
 def loops_of(sdfg: dace.SDFG) -> list[LoopRegion]:
@@ -126,7 +135,7 @@ def masked_accumulation(y: dace.float64[1], c: dace.float64[K], x: dace.float64[
 
 
 def test_coefficient_guard_is_carried():
-    """MaskGuardedAccumulation: a guarded ``y -= c * x`` still carries ``y``."""
+    """the masked-reduction row: a guarded ``y -= c * x`` still carries ``y``."""
     sdfg = masked_accumulation.to_sdfg(simplify=True)
     (loop,) = loops_of(sdfg)
     carried = by_container(loop)["y"]
@@ -239,8 +248,8 @@ def argmax(a: dace.float64[N], out: dace.float64[2]):
     out[1] = float(index)
 
 
-def test_argmax_pair_is_carried():
-    """ArgMaxLift: the best value updates under the comparison guard (the index rides symbols)."""
+def test_argmax_pair_is_carried() -> None:
+    """arg-reduction phase: the best value updates under the comparison guard (the index rides symbols)."""
     sdfg = argmax.to_sdfg(simplify=True)
     (loop,) = loops_of(sdfg)
     table = by_container(loop)
@@ -260,7 +269,7 @@ def capture(a: dace.float64[N], out_index: dace.int64[1], out_value: dace.float6
 
 
 def test_early_exit_record_is_carried():
-    """LiftBreakToFindFirst: the recorded index is carried under the hit guard."""
+    """The find-first row: the recorded index is carried under the hit guard."""
     sdfg = capture.to_sdfg(simplify=True)
     (loop,) = loops_of(sdfg)
     carried = by_container(loop)["out_index"]
@@ -307,7 +316,7 @@ def test_classify_plain_reduce():
 
 
 def test_classify_masked_reduce():
-    """The masked row and MaskGuardedAccumulation: a guarded fold is masked."""
+    """The masked row and the masked-reduction row: a guarded fold is masked."""
     sdfg = guarded_sum.to_sdfg(simplify=True)
     (loop,) = loops_of(sdfg)
     assert classify(by_container(loop)["s"]) is Row.MASKED_REDUCE
@@ -347,8 +356,8 @@ def test_classify_array_reduce():
     assert classify(by_container(loop)["out"]) is Row.ARRAY_REDUCE
 
 
-def test_classify_arg_reduce():
-    """ArgMaxLift: the ``best`` value a guard compares against is an arg reduction (the index rides a symbol)."""
+def test_classify_arg_reduce() -> None:
+    """arg-reduction phase: the ``best`` value a guard compares against is an arg reduction (the index rides a symbol)."""
     sdfg = argmax.to_sdfg(simplify=True)
     (loop,) = loops_of(sdfg)
     table = by_container(loop)
@@ -366,8 +375,8 @@ def argmax_array_index(a: dace.float64[N], out_best: dace.float64[1], out_index:
     out_best[0] = best
 
 
-def test_classify_arg_reduce_pair():
-    """ArgMaxLift with an array index: both halves of the ``(best, index)`` pair are an arg reduction."""
+def test_classify_arg_reduce_pair() -> None:
+    """arg-reduction phase with an array index: both halves of the ``(best, index)`` pair are an arg reduction."""
     sdfg = argmax_array_index.to_sdfg(simplify=True)
     (loop,) = loops_of(sdfg)
     table = by_container(loop)
@@ -383,7 +392,7 @@ def test_classify_logical():
 
 
 def test_classify_find_first():
-    """LiftBreakToFindFirst: the index and the value an early-exit loop records are find-first."""
+    """The find-first row: the index and the value an early-exit loop records are find-first."""
     sdfg = capture.to_sdfg(simplify=True)
     (loop,) = loops_of(sdfg)
     table = by_container(loop)
@@ -438,6 +447,28 @@ def test_lift_plain_reduce():
     out = np.zeros(1)
     sdfg(a=a, out=out, N=n)
     assert np.isclose(out[0], a.sum())
+
+
+def test_cyclic_guard_bindings_refuse_instead_of_recursing():
+    """A cyclic interstate binding is unresolved and cannot leak into a masked tasklet."""
+    sdfg = guarded_sum.to_sdfg(simplify=True)
+    sdfg.add_symbol("b_index", dace.float64)
+    (loop,) = loops_of(sdfg)
+    match = conditional_match(loop, sdfg)
+    assert match is not None
+    start = loop.start_block
+    (edge,) = list(loop.edges())
+    target = edge.dst
+    mid = loop.add_state("mid_empty", is_start_block=False)
+    loop.remove_edge(edge)
+    loop.add_edge(start, mid, InterstateEdge(assignments={"a_index": "b_index"}))
+    loop.add_edge(mid, target, InterstateEdge(assignments={"b_index": "a_index"}))
+    match = dataclasses.replace(match, cond_codeblock=CodeBlock("a_index > 0"))
+    assert resolve_guard_cond(match, sdfg, {}) is None
+    assert LiftReductions(phase=ReductionPhase.MASK_GUARDS).apply_pass(sdfg, {}) is None
+    sdfg.validate()
+    assert LiftReductions(phase=ReductionPhase.MASK_GUARDS).apply_pass(sdfg, {}) is None
+    sdfg.validate()
 
 
 def test_lift_masked_reduce():
@@ -596,6 +627,7 @@ def test_lift_ignores_scans_and_copies():
 
 
 if __name__ == "__main__":
+    test_lift_reductions_constructs_every_phase()
     test_scalar_sum_is_carried_without_guard()
     test_copy_chain_resolves_to_the_accumulator()
     test_guarded_sum_carries_its_guard()
@@ -613,6 +645,7 @@ if __name__ == "__main__":
     test_classify_plain_reduce()
     test_classify_masked_reduce()
     test_classify_opaque_guard_is_masked()
+    test_lift_opaque_guard_refuses_instead_of_crashing()
     test_classify_array_reduce()
     test_classify_arg_reduce()
     test_classify_arg_reduce_pair()
@@ -620,6 +653,7 @@ if __name__ == "__main__":
     test_classify_find_first()
     test_classify_scan_is_none()
     test_classify_unguarded_store_is_none()
+    test_cyclic_guard_bindings_refuse_instead_of_recursing()
     test_lift_plain_reduce()
     test_lift_masked_reduce()
     test_lift_masked_coefficient()

@@ -12,13 +12,19 @@ numerically-correct expand+compile for the two supported schedules,
 and the loud raises.
 """
 
+import os
+import subprocess
+import sys
+import textwrap
+from pathlib import Path
+
 import numpy as np
 import pytest
 
 import dace
 
-# Importing the vectorization package registers the implementation.
-import dace.transformation.passes.vectorization  # noqa: F401
+# Importing the pass that emits vectorized Reduce nodes registers their implementation.
+import dace.transformation.passes.vectorization.lift_map_reduction  # noqa: F401
 from dace import dtypes
 from dace.libraries.standard.nodes.reduce import Reduce
 from dace.transformation.passes.vectorization.reduce_expansion import (
@@ -31,6 +37,42 @@ N = dace.symbol("N")
 def test_vectorized_implementation_is_registered():
     assert Reduce.implementations.get("vectorized") is ExpandReduceVectorized
     assert ExpandReduceVectorized._match_node is Reduce
+
+
+def test_package_import_registers_vectorized_reduce_without_lift_pass():
+    """Fresh interpreter: package import alone registers the expansion; registration is process-global, so only a subprocess proves the import path."""
+    script = textwrap.dedent(
+        """\
+        import sys
+        import dace
+        import dace.transformation.passes.vectorization
+        assert 'dace.transformation.passes.vectorization.lift_map_reduction' not in sys.modules
+        from dace import dtypes
+        from dace.libraries.standard.nodes.reduce import Reduce
+        assert 'vectorized' in Reduce.implementations, sorted(Reduce.implementations)
+        N = dace.symbol('N')
+        sdfg = dace.SDFG('vecred_package_import')
+        sdfg.add_array('A', [N], dace.float64)
+        sdfg.add_array('out', [1], dace.float64)
+        st = sdfg.add_state()
+        rnode = Reduce('reduce_sum', wcr='lambda a, b: a + b', axes=[0], identity=0.0)
+        rnode.implementation = 'vectorized'
+        rnode.schedule = dtypes.ScheduleType.Sequential
+        st.add_node(rnode)
+        st.add_edge(st.add_read('A'), None, rnode, '_in', dace.Memlet('A[0:N]'))
+        st.add_edge(rnode, '_out', st.add_write('out'), None, dace.Memlet('out[0]'))
+        sdfg.expand_library_nodes()
+        assert not any(isinstance(n, Reduce) for n, _ in sdfg.all_nodes_recursive())
+        codes = [n.code.as_string for n, _ in sdfg.all_nodes_recursive() if isinstance(n, dace.nodes.Tasklet)]
+        assert any('horizontal_reduce_add' in c for c in codes), codes
+        """
+    )
+    repo_root = str(Path(__file__).resolve().parents[4])
+    env = dict(os.environ)
+    env["PYTHONHASHSEED"] = "0"
+    env["PYTHONPATH"] = repo_root + (os.pathsep + env["PYTHONPATH"] if env.get("PYTHONPATH") else "")
+    result = subprocess.run([sys.executable, "-c", script], cwd=repo_root, env=env, capture_output=True, text=True)
+    assert result.returncode == 0, result.stdout + result.stderr
 
 
 def _sum_sdfg(schedule):

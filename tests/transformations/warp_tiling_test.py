@@ -121,7 +121,8 @@ def test_warp_reduction_counts_the_initial_value_once():
         for node, parent in sdfg.all_nodes_recursive()
         if isinstance(node, dace.nodes.Tasklet) and node.label == "lane_partial_seed"
     ]
-    assert len(seeds) == 1 and seeds[0].code.as_string.strip() == "__out = double(0.0);"
+    assert len(seeds) == 1 and seeds[0].code.as_string.strip() == "__out = dace.float64(0.0)"
+    assert seeds[0].language == dace.dtypes.Language.Python
 
     m, n = 37, 300
     rng = np.random.default_rng(0)

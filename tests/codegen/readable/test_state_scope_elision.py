@@ -13,7 +13,7 @@ import numpy as np
 
 import dace
 from dace.codegen.targets.framecode import DaCeCodeGenerator
-from dace.transformation.dataflow import MapFusion
+from dace.transformation.dataflow import MapFusionVertical
 from dace.transformation.interstate import LoopToMap
 from tests.codegen.readable.conftest import (
     EXPERIMENTAL,
@@ -123,7 +123,7 @@ def test_pure_map_bit_exact():
                 s = _pure_map_sdfg()
                 s.simplify()
                 s.apply_transformations_repeated(LoopToMap)
-                s.apply_transformations_repeated(MapFusion)
+                s.apply_transformations_repeated(MapFusionVertical)
                 csdfg = s.compile()
             rng = np.random.default_rng(0)
             a, b, out = rng.random(32), rng.random(32), np.zeros(32)

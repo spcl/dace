@@ -6,6 +6,7 @@ import contextlib
 import copy
 import functools
 from collections.abc import Callable, Iterator
+from typing import Any
 
 import pytest
 
@@ -278,7 +279,7 @@ FLOAT_COMPARISONS = [op for op in BINARY_OPS if op in COMPARISON_BINOPS]
 FLOAT_UNOP_OPS = [op for op in UNARY_OPS if op not in ("pair_first", "pair_second", "not")]
 
 
-def parity_case(build: str, op: str = "", xfail: str = "") -> pytest.ParameterSet:
+def parity_case(build: str, op: str = "", xfail: str = "") -> Any:
     """One case of the agreement list: ``build`` with the node op swapped to ``op`` (or as built when empty)."""
     marks = [pytest.mark.xfail(reason=xfail, strict=True)] if xfail else []
     return pytest.param(build, op, marks=marks, id=f"{build}-{op}" if op else build)
@@ -332,8 +333,6 @@ def built(build: str) -> dace.SDFG:
 
 @pytest.mark.cutile
 @pytest.mark.cuda_tile
-# The fused masked tail rebuilds its body SDFG without the outer symbols; the vectorizer redeclares them there.
-@pytest.mark.filterwarnings("ignore:Symbol .* of data descriptor .* is not declared:UserWarning")
 @pytest.mark.parametrize("build,op", PARITY_CASES)
 def test_cutile_and_cuda_tile_cpp_accept_the_same_tile_ops(build: str, op: str) -> None:
     sdfg = copy.deepcopy(built(build))
@@ -348,7 +347,8 @@ def test_cutile_and_cuda_tile_cpp_accept_the_same_tile_ops(build: str, op: str) 
 
 
 if __name__ == "__main__":
-    test_an_ampere_or_newer_target_builds_tile_code("80")
+    for architecture in ["80", "89", "100", "120"]:
+        test_an_ampere_or_newer_target_builds_tile_code(architecture)
     test_a_pre_ampere_target_is_refused()
     test_a_full_reduction_of_a_two_dim_tile_folds_both_dims()
     for minmax in ["min", "max"]:

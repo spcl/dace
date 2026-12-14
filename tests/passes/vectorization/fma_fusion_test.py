@@ -27,8 +27,7 @@ from dace.transformation.passes.canonicalize.finalize import offload_to_gpu
 from dace.transformation.passes.vectorization.config import VectorizeConfig
 from dace.transformation.passes.vectorization.enums import ISA
 from dace.transformation.passes.vectorization.fuse_multiply_add import FuseMultiplyAdd
-from dace.transformation.passes.vectorization.vectorize_multi_dim import VectorizeCPUMultiDim
-from dace.transformation.passes.vectorization.vectorize_multi_dim import VectorizeGPUMultiDim
+from dace.transformation.passes.vectorization.vectorize_multi_dim import VectorizeCPUMultiDim, VectorizeGPUMultiDim
 from tests.gpu_device_compile import PACKED_HALF_FMA, device_compile
 
 N = dace.symbol("N")
@@ -194,6 +193,9 @@ def test_gpu_fma_runs_fp16():
 
 
 if __name__ == "__main__":
+    import tempfile
+    from pathlib import Path
+
     test_fma_symbolic_function()
     test_fuse_pass_rewrites_mul_add_to_fma()
     test_fuse_pass_refuses_reused_intermediate()
@@ -202,4 +204,6 @@ if __name__ == "__main__":
     for dt in (dace.float32, dace.float64):
         test_cpu_fma_lowers_and_runs(dt)
         test_cpu_fma_lowers_and_runs_on_the_host_isa(dt)
+    test_gpu_fma_lowers_to_native_packed_half_fma(Path(tempfile.mkdtemp()))
+    test_gpu_fma_runs_fp16()
     print("fma fusion tests ok")

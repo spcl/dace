@@ -219,6 +219,34 @@ def test_a_lone_nested_sdfg_beside_a_write_only_scratch_is_left_alone():
     sdfg.validate()
 
 
+def test_rebasing_is_refused_when_nested_sdfg_connector_or_shift_symbol_would_desync():
+    """Rebasing a loop ``i = start .. N`` when a body NestedSDFG binds ``i`` without ``start`` (or connects a
+    transient whose shape depends on ``i``) must refuse rather than desynchronizing the nested descriptor."""
+    from dace.sdfg.state import LoopRegion
+
+    inner = SDFG("inner")
+    inner.add_symbol("i", dace.int64)
+    inner.add_array("buf", ["i + 1"], dace.float64)
+    istate = inner.add_state("is")
+    t = istate.add_tasklet("zero", {}, {"out"}, "out = 0.0")
+    istate.add_edge(t, "out", istate.add_write("buf"), None, Memlet("buf[0]"))
+
+    sdfg = SDFG("outer_symbolic_rebase")
+    sdfg.add_symbol("start", dace.int64)
+    sdfg.add_symbol("N", dace.int64)
+    sdfg.add_array("buf", ["i + 1"], dace.float64, transient=True)
+    loop = LoopRegion("L", "i < N", "i", "i = start", "i = i + 1")
+    sdfg.add_node(loop, is_start_block=True)
+    state = loop.add_state("body", is_start_block=True)
+    nsdfg = state.add_nested_sdfg(inner, {}, {"buf"}, {"i": "i"})
+    state.add_edge(nsdfg, "buf", state.add_write("buf"), None, Memlet("buf[0:i + 1]"))
+    sdfg.validate()
+
+    assert NormalizeIterationDomains().apply_pass(sdfg, {}) is None
+    assert loop.init_statement.as_string == "i = start"
+    sdfg.validate()
+
+
 if __name__ == "__main__":
     test_a_map_scope_holding_nothing_counts_zero_body_nodes()
     test_a_write_only_scratch_scalar_is_a_map_body_node()
@@ -226,3 +254,4 @@ if __name__ == "__main__":
     test_rebasing_is_refused_when_a_scratch_bearing_body_rebinds_the_map_parameter()
     test_sibling_nested_sdfgs_beside_a_write_only_scratch_are_still_merged()
     test_a_lone_nested_sdfg_beside_a_write_only_scratch_is_left_alone()
+    test_rebasing_is_refused_when_nested_sdfg_connector_or_shift_symbol_would_desync()

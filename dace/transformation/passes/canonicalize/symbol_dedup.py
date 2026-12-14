@@ -42,8 +42,7 @@ class SymbolDedup(ppl.Pass):
         return f"Deduplicated {pass_retval or 0} interstate-edge symbol(s)."
 
     def _normalize_rhs(self, rhs: object) -> str:
-        """Normalize an assignment RHS so equal-but-differently-formatted
-        expressions compare equal; fall back to the raw text if it will not parse."""
+        """Normalize an assignment RHS so equal-but-differently-formatted expressions compare equal; fall back to the raw text if it will not parse."""
         text = str(rhs)
         try:
             return str(pystr_to_symbolic(text))
@@ -51,8 +50,7 @@ class SymbolDedup(ppl.Pass):
             return text.strip()
 
     def _protected_symbols(self, sdfg: SDFG) -> dict[str, None]:
-        """Symbols that must never be dropped: externally-required free symbols and
-        parameters bound by the parent nested-SDFG mapping."""
+        """Symbols that must never be dropped: externally-required free symbols and parameters bound by the parent nested-SDFG mapping."""
         protected: dict[str, None] = dict.fromkeys(map(str, sdfg.free_symbols))
         nsdfg = sdfg.parent_nsdfg_node
         if nsdfg is not None:

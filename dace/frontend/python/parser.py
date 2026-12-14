@@ -123,9 +123,10 @@ def infer_symbols_from_datadescriptor(
             desc_strides = [] if isinstance(desc, data.DistributedDescriptor) else desc.strides
             given_strides = []
             if hasattr(arg_val, "strides"):
-                # NumPy arrays use bytes in strides
+                # NumPy arrays use bytes in strides; DaCe descriptors already carry element strides (factor == 1),
+                # and dividing symbolic strides containing ``int_floor`` by 1 wraps them in ``sympy.floor(...)``.
                 factor = getattr(arg_val, "itemsize", 1)
-                given_strides = [s // factor for s in arg_val.strides]
+                given_strides = list(arg_val.strides) if factor == 1 else [s // factor for s in arg_val.strides]
             given_offset = list(arg_val.offset) if hasattr(arg_val, "offset") else []
 
             # On a rank mismatch (e.g. a rank-4 view with a length-1 axis passed to a rank-3 nested

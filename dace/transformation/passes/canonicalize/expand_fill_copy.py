@@ -1,8 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
-"""Fill and copy library nodes as the maps they stand for, so fusion joins them with their producers and consumers.
-
-A copy edge between two access nodes (the frontend's ``b[i, :] = a[i, :]``) first becomes a copy library node, so it
-is a map too: canonicalize keeps no copy edge of more than one element (one-element copies are the scalar folds')."""
+"""Expand fill/copy library nodes and multi-element copies to maps for fusion."""
 
 from typing import Any
 
@@ -48,9 +45,7 @@ def only_read_by(sdfg: SDFG, edge: MultiConnectorEdge) -> bool:
 
 
 def copy_edge_to_lift(state: SDFGState, edge: MultiConnectorEdge) -> bool:
-    """Whether the access-node copy ``edge`` becomes a copy library node that :func:`expands_to_map`: more than one
-    element, between two arrays (no view) of one storage and of one rank once collapsed, out of data more than this
-    copy reads."""
+    """Whether the access-node copy ``edge`` becomes a copy library node that :func:`expands_to_map`: more than one element, between two arrays (no view) of one storage and of one rank once collapsed, out of data more than this copy reads."""
     if not isinstance(edge.src, nodes.AccessNode) or not isinstance(edge.dst, nodes.AccessNode):
         return False
     memlet = edge.data

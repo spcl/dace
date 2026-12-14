@@ -20,13 +20,16 @@ from dace import dtypes, memlet, nodes, properties, subsets, symbolic
 from dace import sdfg as sd
 from dace.config import Config
 from dace.cpf_lowering import LoopClass
+from dace.libraries.standard.nodes.reduce import Reduce
+from dace.libraries.standard.nodes.scan import Scan
+from dace.libraries.standard.nodes.state_scan import StateScan
 from dace.ordered import OrderedSet
 from dace.sdfg import SDFG, InterstateEdge, SDFGState, dealias
 from dace.sdfg import graph as gr
 from dace.sdfg import utils as sdutil
 from dace.sdfg.analysis import cfg as cfg_analysis
 from dace.sdfg.narrowing import as_basic
-from dace.sdfg.propagation import propagate_memlet, propagate_subset
+from dace.sdfg.propagation import align_memlet, propagate_memlet, propagate_subset
 from dace.sdfg.sdfg import interstate_bound_names, scope_bound_names
 from dace.sdfg.state import (
     AbstractControlFlowRegion,
@@ -3243,13 +3246,16 @@ class LoopLift:
             for loop_state in loop_states:
                 if any(isinstance(n.desc(sdfg), dt.StructureView) for n in loop_state.data_nodes()):
                     return refuse(Refusal.UNSUPPORTED_BODY, f"loop body contains a StructureView in state {loop_state}")
-        # Does not privatize symbolic-size transients of library nodes
+        # Does not privatize symbolic-size transients of external/BLAS library nodes (doitgen's GPU regression);
+        # standard parallel primitives (Reduce, Scan, StateScan) have loop/block-scoped expansions that canonicalize
+        # lifts inside outer maps (lavamd boxes, s126, batched_dfa).
         for loop_state in loop_states:
             for edge in loop_state.edges():
                 library = edge.src if isinstance(edge.src, nodes.LibraryNode) else edge.dst
                 access = edge.dst if library is edge.src else edge.src
                 if (
                     isinstance(library, nodes.LibraryNode)
+                    and not isinstance(library, (Reduce, Scan, StateScan))
                     and isinstance(access, nodes.AccessNode)
                     and access.desc(sdfg).transient
                     and any(not isinstance(size, (int, sp.Integer)) for size in access.desc(sdfg).shape)
@@ -3933,8 +3939,6 @@ class LoopLift:
         varying: set[str],
         write_guards: dict[int, sp.Basic] | None = None,
     ):
-        from dace.sdfg.propagation import align_memlet, propagate_subset
-
         a = sp.Wild("a", exclude=[itersym])
         b = sp.Wild("b", exclude=[itersym])
         lift_ctx = self.lift_context
@@ -4110,7 +4114,6 @@ class LoopLift:
         # Precomputed per-SDFG analysis, when a pass supplies it (see :class:`LiftContext`).
         # Everything read from it here is a value ``apply`` would otherwise recompute per lift.
         lift_ctx: LiftContext | None = self.lift_context
-        from dace.sdfg.propagation import align_memlet
 
         canon_stats.lifted(self.loop, self.used_solver)
 

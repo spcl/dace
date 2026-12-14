@@ -1,5 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
-"""Normalize a map body to a single NestedSDFG (or all tasklets)."""
+"""Normalize a map body to a single NestedSDFG."""
 
 import copy
 from collections import Counter
@@ -21,8 +21,7 @@ from dace.utils import find_new_name
 def _map_body_nsdfgs(
     state: SDFGState, map_entry: nodes.MapEntry, order_of: Callable[[SDFGState], dict[nodes.Node, int]]
 ) -> list[nodes.NestedSDFG]:
-    """The NestedSDFG nodes in ``map_entry``'s OWN scope, in dependency (topological) order so a producer is always
-    merged before its consumer."""
+    """The NestedSDFG nodes in ``map_entry``'s OWN scope, in dependency (topological) order so a producer is always merged before its consumer."""
     # THIS scope only: ``scope_children`` lists exactly the nodes whose scope is ``map_entry``.
     nsdfgs = [n for n in state.scope_children()[map_entry] if isinstance(n, nodes.NestedSDFG)]
     if len(nsdfgs) < 2:
@@ -41,8 +40,7 @@ def _map_body_size(state: SDFGState, map_entry: nodes.MapEntry) -> int:
 
 
 def _uniquify_data_against(inner: SDFG, taken_data: Iterable[str]) -> dict[str, str]:
-    """Rename ``inner``'s data descriptors that collide with ``taken_data`` to fresh names, so ``inner`` can be spliced
-    into another SDFG without a clash."""
+    """Rename ``inner``'s data descriptors that collide with ``taken_data`` to fresh names, so ``inner`` can be spliced into another SDFG without a clash."""
     drepl = {}
     for name in list(inner.arrays.keys()):
         if name in taken_data:
@@ -125,8 +123,7 @@ def bound_apart(keep: nodes.NestedSDFG, drop: nodes.NestedSDFG) -> dict[str, str
 
 
 def bound_apart_in_tail(base: SDFG, tail: SDFG) -> dict[str, str]:
-    """Fresh names for the parameters a scope of ``tail`` binds that ``base`` declares as symbols: sequenced into
-    ``base``, such a scope would bind a symbol of the merged body."""
+    """Fresh names for the parameters a scope of ``tail`` binds that ``base`` declares as symbols: sequenced into ``base``, such a scope would bind a symbol of the merged body."""
     clash = base.symbols.keys() & scope_bound_names(tail)
     taken = dict.fromkeys(
         [*base.symbols, *base.arrays, *tail.symbols, *tail.arrays, *scope_bound_names(base), *scope_bound_names(tail)]
@@ -141,8 +138,7 @@ def bound_apart_in_tail(base: SDFG, tail: SDFG) -> dict[str, str]:
 def linked_through_other_nodes(
     state: SDFGState, keep: nodes.NestedSDFG, drop: nodes.NestedSDFG, carriers: set[nodes.Node]
 ) -> bool:
-    """Whether a path inside their map scope leads from ``keep`` to ``drop`` other than through a carrier's own edge to
-    ``drop``: the other readers of a published carrier are on such paths."""
+    """Whether a path inside their map scope leads from ``keep`` to ``drop`` other than through a carrier's own edge to ``drop``: the other readers of a published carrier are on such paths."""
     scope_exit = state.exit_node(state.entry_node(keep))
     stack = [e.dst for e in state.out_edges(keep) if e.dst not in carriers]
     stack += [e.dst for carrier in carriers for e in state.out_edges(carrier) if e.dst is not drop]
@@ -183,8 +179,7 @@ def reserved_identifiers(base: SDFG) -> dict[str, None]:
 
 
 def alias_onto_keep(tail: SDFG, drepl: dict[str, str], aliases: dict[str, str]) -> None:
-    """Rename each ``drop`` connector's container in ``tail`` to the ``keep`` connector it aliases, recording it in
-    ``drepl``."""
+    """Rename each ``drop`` connector's container in ``tail`` to the ``keep`` connector it aliases, recording it in ``drepl``."""
     for drop_conn, keep_conn in aliases.items():
         renamed = drepl.get(drop_conn, drop_conn)
         if renamed != keep_conn:

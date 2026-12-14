@@ -1,5 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
-"""Revert every conflict-free WCR back to an explicit augmented assignment."""
+"""Revert conflict-free WCR back to explicit augmented assignment."""
 
 from collections.abc import Callable, Iterator
 from typing import Any

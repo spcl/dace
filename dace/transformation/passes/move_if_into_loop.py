@@ -1,9 +1,8 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
 """Push a loop-invariant guarding conditional into the loop body.
 
-The ``LoopRegion`` analogue of ``MoveIfIntoMap``: ``if c: { prep; for i:
-body }`` becomes ``for i: { if c: { prep; body } }`` so later fission/fusion
-can cross the conditional. Applied to a fixpoint, so a stack of nested
+``if c: { prep; for i: body }`` becomes ``for i: { if c: { prep; body } }``
+so later fission/fusion can cross the conditional. Applied to a fixpoint, so a stack of nested
 guards (``if c1: if c2: for i: ...``) is pushed in one level at a time --
 including conditions the frontend materializes via loop-invariant prep
 states and interstate-edge assignments. Conservative: it only fires on a
@@ -24,8 +23,8 @@ subgraph stays guarded, one duplicated guard per sibling -- and is value-
 preserving for a single-branch (no-else) guard whose condition is invariant
 w.r.t. every sibling loop: guard true => every sibling runs (as before),
 guard false => none runs (as before). The single-iteration wrappers are
-spliced back out by the canonicalize pipeline's ``untrivialize`` stage
-(``TrivialLoopElimination``) before ``LoopToMap``. Because the guard always
+spliced back out by the canonicalize pipeline's ``TrivialLoopElimination``
+stage before ``LoopToMap``. Because the guard always
 sits inside a loop (a real sibling loop, or the trivial wrapper of a bare
 sibling), no top-level ``ConditionalBlock`` is ever produced -- so the path
 fires regardless of nesting level (including a top-level guarded body).
@@ -424,7 +423,8 @@ def match_imperfect(
 
     Distinct from :func:`match_guard`, which only takes ``[prep..., one loop]``; here the guard is duplicated into
     every sibling (bare states first wrapped in a trivial single-iteration loop, so the duplicated guard sits *inside*
-    that loop -- never a top-level ``ConditionalBlock``; the wrapper is spliced out later by the ``untrivialize`` stage).
+    that loop -- never a top-level ``ConditionalBlock``; the wrapper is spliced out later by
+    ``TrivialLoopElimination``).
     The condition must be invariant w.r.t. every sibling loop and unclobbered by any sibling bare state. A region
     carrying an interstate-edge assignment is a no-op (the assignment cannot be moved under the per-sibling guards, so
     it would run unconditionally) and a loud warning is emitted.

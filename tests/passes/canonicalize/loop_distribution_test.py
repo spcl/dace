@@ -31,7 +31,7 @@ from dace.sdfg import utils as sdutil
 from dace.sdfg.state import LoopRegion, SDFGState
 from dace.transformation.interstate import LoopToMap
 from dace.transformation.interstate.trivial_loop_elimination import TrivialLoopElimination
-from dace.transformation.passes.canonicalize.induction_variable_substitution import InductionVariableSubstitution
+from dace.transformation.passes.canonicalize.induction_variable_substitution import ClosedFormSubstitution
 from dace.transformation.passes.canonicalize.loop_distribution import (
     DistributeLoops,
     dependence_component_groups,
@@ -159,7 +159,7 @@ def close_induction_variables(sdfg):
     """Run the pipeline's IV-closing passes ahead of the distribution, exactly as the 'reduce' stage
     does before 'fission'."""
     SimplifyPass().apply_pass(sdfg, {})
-    InductionVariableSubstitution().apply_pass(sdfg, {})
+    ClosedFormSubstitution().apply_pass(sdfg, {})
     return sdfg
 
 
@@ -402,7 +402,7 @@ def test_induction_variable_decides_the_verdict(name):
     interstate edge inside the body, ``flat_2d_array[k - 1]`` is not an affine function of the
     iteration and cloning the loop would run the increment once per clone -- so the body is refused
     for carrying an assignment at all, before any dependence question is asked. Once
-    ``InductionVariableSubstitution`` closes ``k`` the blocker is gone and the nest distributes like
+    ``ClosedFormSubstitution`` closes ``k`` the blocker is gone and the nest distributes like
     any other.
 
     Which of the two states the tree is in is READ OFF THE SDFG rather than assumed: the IV passes

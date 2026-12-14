@@ -87,8 +87,7 @@ def is_order_hub(node: nodes.Node) -> bool:
 
 
 def dissolve_hubs(state: SDFGState) -> int:
-    """Remove every order hub of ``state`` that orders nothing another path does not; one with a single predecessor or
-    successor becomes direct edges."""
+    """Remove every order hub of ``state`` that orders nothing another path does not; one with a single predecessor or successor becomes direct edges."""
     removed = 0
     for hub in [n for n in state.nodes() if is_order_hub(n)]:
         ins, outs = state.in_edges(hub), state.out_edges(hub)
@@ -118,8 +117,7 @@ def outermost(scope: dict[nodes.Node, nodes.Node | None], node: nodes.Node) -> n
 
 
 def ordered_points(state: SDFGState, node: nodes.Node) -> list[nodes.Node]:
-    """The nodes an ordering edge must reach to order ``node``: a written access node is written by its producers,
-    and an edge into the access node alone leaves them free (``t = w`` ran before ``a = s + t`` read the old ``t``)."""
+    """The nodes an ordering edge must reach to order ``node``: a written access node is written by its producers, and an edge into the access node alone leaves them free (``t = w`` ran before ``a = s + t`` read the old ``t``)."""
     if isinstance(node, nodes.AccessNode):
         producers = [edge.src for edge in state.in_edges(node) if not edge.data.is_empty()]
         if producers:
@@ -128,11 +126,7 @@ def ordered_points(state: SDFGState, node: nodes.Node) -> list[nodes.Node]:
 
 
 def drop_unguarding_edges(state: SDFGState) -> int:
-    """Remove each ordering edge between pure dataflow nodes (:func:`pure_dataflow`) that orders no conflicting pair
-    another path does not, and move one that does onto the pairs it orders: from its source straight to each
-    conflicting node (or the scope holding it). State fusion orders every sink of the first state before every source
-    of the second, so ``gem``'s ``phi = 0`` reached the kernel that accumulates into ``phi`` through the hoisted
-    ``neg_kappa = -kappa``: moved, the scalar work is free of the array, and on a GPU it stays host work."""
+    """Remove each ordering edge between pure dataflow nodes (:func:`pure_dataflow`) that orders no conflicting pair another path does not, and move one that does onto the pairs it orders: from its source straight to each conflicting node (or the scope holding it)."""
     edges = [
         e for e in state.edges() if is_ordering_edge(e) and pure_dataflow(state, e.src) and pure_dataflow(state, e.dst)
     ]
@@ -167,8 +161,7 @@ def drop_unguarding_edges(state: SDFGState) -> int:
 
 
 def drop_unguarded_nest_edges(state: SDFGState) -> int:
-    """Remove the ordering edges of each nested SDFG in ``state`` that ``InlineSDFG`` refuses, when none of them guards
-    anything: the nest becomes inlinable."""
+    """Remove the ordering edges of each nested SDFG in ``state`` that ``InlineSDFG`` refuses, when none of them guards anything: the nest becomes inlinable."""
     blocked = [n for n in state.nodes() if isinstance(n, nodes.NestedSDFG) and any(blocking_ordering_edges(state, n))]
     if not blocked:
         return 0
@@ -231,9 +224,7 @@ def reduce_state(state: SDFGState) -> int:
 
 @transformation.explicit_cf_compatible
 class RedundantOrderingEdgeElimination(ppl.Pass):
-    """Remove ordering (empty-memlet) edges implied by another path in the same state, and nested SDFGs' ordering
-    edges that guard nothing. The GPU offload also drops those between pure dataflow nodes
-    (:func:`drop_unguarding_edges`): canonicalization keeps them, loop distribution groups statements by them."""
+    """Remove ordering (empty-memlet) edges implied by another path in the same state, and nested SDFGs' ordering edges that guard nothing."""
 
     CATEGORY: str = "Canonicalization"
 

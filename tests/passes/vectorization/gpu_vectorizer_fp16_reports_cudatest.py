@@ -22,7 +22,7 @@ import pytest
 
 import dace
 from dace.transformation.auto import auto_optimize as aopt
-from dace.transformation.dataflow import MapFusion
+from dace.transformation.dataflow import MapFusionVertical
 from dace.transformation.interstate import LoopToMap
 from dace.transformation.passes.vectorization.config import VectorizeConfig
 from dace.transformation.passes.vectorization.enums import RemainderStrategy
@@ -153,7 +153,7 @@ def vectorized_vadv(extents: dict) -> dace.SDFG:
     sdfg.specialize(extents)
     sdfg = aopt.auto_optimize(sdfg, dace.DeviceType.CPU)
     sdfg.apply_transformations_repeated(LoopToMap)
-    sdfg.apply_transformations_repeated(MapFusion)
+    sdfg.apply_transformations_repeated(MapFusionVertical)
     sdfg.simplify()
     sdfg.apply_gpu_transformations(simplify=False)
     sdfg.simplify()

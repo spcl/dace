@@ -1,30 +1,10 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
 """Lift a scalar reduction carried across an innermost map to a ``Reduce`` libnode.
 
-The spmv row reduction ``for idx: acc = acc + data[idx] * x[indices[idx]]`` is an
-innermost map whose body (an indirect-access NestedSDFG that cannot be inlined)
-reads scalar ``acc[0]`` at map entry and writes it at map exit -- a loop-carried
-RMW. The tile vectorizer cannot widen a loop-carried scalar RMW directly (the
-partial sums would never fold across lanes), so express it as the canonical
-product-map + ``Reduce`` the vectorizer lowers correctly.
-
-Feed-identity lift, WITHOUT touching the opaque body:
-
-1. Accumulator is pre-seeded to the op identity; feed that identity (broadcast,
-   not carried) into the map, so the body computes ``identity (op) expr == expr``
-   -- just the per-iteration product, gather included.
-2. Per-iteration result -> fresh 1-D buffer ``acc_buf[idx-lb]`` instead of the scalar.
-3. A ``Reduce`` libnode folds ``acc_buf`` into the accumulator
-   (``implementation="vectorized"`` -> :class:`ExpandReduceVectorized`, a
-   self-contained ``horizontal_reduce_<op>`` kernel with a scalar tail).
-
-The product-fill map is then an ordinary gather + product map the vectorizer
-strides (scalar remainder keeps the gather tail in-range); ``Reduce`` carries its
-own vectorized fold + scalar tail.
-
-Detection: :func:`recognize_map_reduction`. Only accumulators pre-initialised to
-the op identity are lifted, so seeding the fold with the identity reproduces the
-original ``init (op) fold``.
+Feed-identity lift, without touching the opaque body: seed the accumulator
+with the op identity, fill a per-iteration product buffer, and fold it with a
+``Reduce`` (``implementation="vectorized"``). Only accumulators pre-seeded to
+the identity are lifted.
 """
 
 import ast
@@ -43,6 +23,7 @@ from dace.sdfg.utils import data_in_edges
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation.dataflow.wcr_conversion import wcr_augassign_body
 from dace.transformation.passes.analysis.map_scope import map_body_nodes
+from dace.transformation.passes.vectorization import reduce_expansion  # noqa: F401
 from dace.transformation.passes.vectorization.utils.reductions import (
     IDENTITY,
     MapReductionInfo,

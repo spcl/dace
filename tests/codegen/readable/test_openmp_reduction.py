@@ -22,7 +22,7 @@ import pytest
 
 import dace
 from dace.libraries.standard.nodes.reduce import Reduce
-from dace.transformation.dataflow import MapFusion
+from dace.transformation.dataflow import MapFusionVertical
 from dace.transformation.interstate import LoopToMap
 from tests.codegen.readable.conftest import (
     EXPERIMENTAL,
@@ -215,7 +215,7 @@ def test_scalar_reduction_kernel_compiles(kernel):
         with use_implementation(EXPERIMENTAL):
             sdfg = _load_npbench(*_SCALAR_REDUCTION_KERNELS[kernel]).to_sdfg(simplify=True)
             sdfg.apply_transformations_repeated(LoopToMap)
-            sdfg.apply_transformations_repeated(MapFusion)
+            sdfg.apply_transformations_repeated(MapFusionVertical)
             sdfg.simplify()
             for n, _ in sdfg.all_nodes_recursive():
                 if isinstance(n, Reduce):

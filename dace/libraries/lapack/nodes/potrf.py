@@ -4,15 +4,52 @@ import copy
 import dace.library
 import dace.properties
 import dace.sdfg.nodes
-from dace import dtypes
+from dace import SDFG, dtypes, symbolic
+from dace.codegen.common import global_code_id
 from dace.libraries import hip_dialect
 from dace.libraries.blas import blas_helpers
 from dace.libraries.blas import environments as blas_environments
 from dace.libraries.lapack import block as lapack_block
 from dace.libraries.lapack import environments
 from dace.libraries.lapack.block import BLOCK_LAPACK, ExpandLapackBlock
+from dace.libraries.standard.block_reduce import add_lane_tasklet
 from dace.ordered import OrderedSet
 from dace.transformation.transformation import ExpandTransformation
+
+
+def _declare_parent_symbols(nested: SDFG, parent_sdfg: SDFG, exprs) -> None:
+    # Only names actually free in the nested shapes/strides, typed as the parent types them.
+    free: dict[str, None] = {}
+    for expr in exprs:
+        if expr is None:
+            continue
+        if isinstance(expr, str):
+            if dtypes.validate_name(expr):
+                free.setdefault(expr, None)
+                continue
+            try:
+                from dace.symbolic import pystr_to_symbolic
+
+                expr = pystr_to_symbolic(expr)
+            except Exception:
+                continue
+        try:
+            symbolic.free_symbol_names(expr, free)
+        except Exception:
+            continue
+    for name in sorted(free):
+        if name in nested.symbols or name in nested.arrays:
+            continue
+        if name in parent_sdfg.symbols:
+            try:
+                predicates = parent_sdfg.symbol_repo.params.predicates.get(name, frozenset())
+            except Exception:
+                predicates = frozenset()
+            try:
+                scale = symbolic.Scale.SMALL if name in parent_sdfg.symbol_repo.small else symbolic.Scale.DEFAULT
+            except Exception:
+                scale = symbolic.Scale.DEFAULT
+            nested.add_symbol(name, parent_sdfg.symbols[name], predicates=predicates, scale=scale)
 
 
 @dace.library.expansion
@@ -136,6 +173,32 @@ class ExpandPotrfBlock(ExpandLapackBlock):
             + f"const int __info = dace::block_lapack::potrf({lapack_block.mat(ops, '_xout')}, {lapack_block.order(ops, '_xin')}, {lower});\n"
             + lapack_block.info_code(ops, "__info")
         )
+
+    @classmethod
+    def expansion(cls, node, parent_state, parent_sdfg, **kwargs):
+        reason = cls.refusal(node, parent_state, parent_sdfg)
+        if reason is not None:
+            raise NotImplementedError(f"{node.label}: no thread-block lowering, {reason}")
+        ops = lapack_block.operands(node, parent_state, parent_sdfg)
+        for conn in [c for c in node.out_connectors if c not in ops]:
+            node.remove_out_connector(conn)
+        sdfg = SDFG(node.label + "_block")
+        _declare_parent_symbols(
+            sdfg,
+            parent_sdfg,
+            [item for op in ops.values() for item in (op.shape, op.strides, op.desc.shape)]
+            + [node.n]
+            + sorted(node.free_symbols),
+        )
+        for conn, op in ops.items():
+            sdfg.add_array(conn, op.shape, op.desc.dtype, strides=op.strides, storage=op.desc.storage)
+        reads = {lapack_block.pointer(c, True): c for c, op in ops.items() if op.is_input}
+        writes = {
+            lapack_block.pointer(c, False): c for c, op in ops.items() if not op.is_input or c in node.out_connectors
+        }
+        code = cls.body(node, ops, global_code_id(parent_sdfg, parent_state, node))
+        add_lane_tasklet(sdfg, node.label, code, reads, writes)
+        return sdfg
 
 
 @dace.library.node

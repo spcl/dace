@@ -93,11 +93,8 @@ def test_icon_zekinh_gather(remainder_strategy, branch_mode, emission_style):
     # BUG #2b FIXED (masked-merge): the ICON gather has TWO lane-variant
     # gathered index components (edge_blk dim-0 + edge_idx dim-2, both
     # indexed by jc) — a multi-variable gather with no hardware
-    # intrinsic. GenerateIterationMask._lane_variant_indirect_dim_count
-    # detects >=2 such components and auto-degrades the masked remainder
-    # to a scalar tail (universally safe). A single-index gather
-    # (count<=1, e.g. spmv x[idx[i]]) keeps the R2 masked-gather
-    # intrinsic path — non-regressing.
+    # intrinsic. Exercise the multi-component gather through the masked
+    # remainder path; spmv x[idx[i]] covers the corresponding single-index case.
     nb, nlev, nproma = 2, 16, 64
     e_bln = numpy.random.rand(nb, 3, nproma)
     # Valid 0-based index tables into [NB] (blk) and [NPROMA] (idx).

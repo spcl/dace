@@ -14,7 +14,7 @@ rewrite reads facts, never re-derives them.
 | Pass | File (lines) | Call site | Premise | Rewrite |
 |---|---|---|---|---|
 | ScatterToGuardedMaps | `parallelization/contracts/guarded_scatter.py` (2,044) | `pipeline.py:848` | scatter targets injective per array | per-array run-time guards, then lift to maps |
-| ParallelizeUnderConstraint | `parallelization/contracts/under_constraint.py` (782) | `:835` | a symbolic constraint (e.g. `N <= M`) | `if cond: map else: loop` |
+| ParallelizeUnderConstraint (16-S7) | `parallelization/contracts/versioning.py` (`CONSTRAINT_ROW`; matchers stay in `under_constraint.py`) | `:730` site becomes `VersionUnderPremises(constraints=True, assume_constraints=…, lift_reductions=…)`, other sites cross-add `constraints=False` | a symbolic constraint (e.g. `N <= M`), a carried distance, a monotone pointer, an invariant storing branch | `if cond: map else: loop` (pinned fallback; zero-stride arm lifts to a reduction) |
 | SegmentConfinedLoops | `canonicalize/segment_confined_loops.py` (735) | `:892` | writes confined to the loop's segment | lift behind an entry guard |
 | ZeroTailLoopBound | `canonicalize/zero_tail_loop_bound.py` (638) | `:660` | ZERO_TAIL | cut the loop at the first zero (keep, owner) |
 | LevelScheduledLoops | `canonicalize/level_scheduled_loops.py` (534) | `:895` | LEVEL_SCHEDULE | row doall per level |
@@ -79,7 +79,14 @@ One walk over candidate loops, contracts in order, checks hoisted per container 
 
 **16-S2 .. 16-S8** (template S): InjectiveColumnScatters (`:833`), LevelScheduledLoops (`:895`),
 SegmentConfinedLoops (`:892`), ZeroTailLoopBound (`:660`, kept as a row), SymmetricScatterToGather (`:764`, kept as a
-row), ParallelizeUnderConstraint (`:835`), ScatterToGuardedMaps (`:848`, largest, last). Extra check per ticket:
+row), ParallelizeUnderConstraint (`:835`), ScatterToGuardedMaps (`:848`, largest, last). **S7 is DONE:** the constraint
+row lives in `VersionUnderPremises`, its matchers remain in `under_constraint.py`, direct legacy consumers keep the
+constraint behavior, and non-constraint pipeline sites explicitly disable that row. **S8 is DONE by an explicit
+non-absorption decision:** `ScatterToGuardedMaps` is the sole owner of multi-array duplicate detection, sliced/rebuilt
+and joint-key checks, sequential-versus-abort policies and their dispatcher emission. Those checks are inserted at
+specific dataflow positions and are not the table's reusable hoisted predicate plus fast-arm rewrite. Making it a
+row would either duplicate that machinery or turn the table into a second scatter orchestration framework, so the
+distinct pass remains without an alias or wrapper. Extra check per ticket:
 fire_compare `seconds` of the row is not above the member's (InjectiveColumnScatters was 95 s for 1 fire).
 Tests to run in every ticket: `tests/canonicalize/smt_required_parallel_test.py`, `tsvc_loop_map_ratio_test.py`,
 `tests/passes/disjoint_footprints_test.py`, `column_injective_facts_test.py`,
@@ -91,5 +98,8 @@ delete the pass. One commit each.
 
 ## Done when
 
-One pass with a contract table, members reduced to rows, premises.md lists the contract per fact kind, sweep: same
-loops versioned per kernel, checks hoisted (no check inside a loop), equal outputs, canonicalize time not higher.
+One pass with a contract table for predicates that fit its common walk/hoist/fast-arm protocol; semantically
+self-contained rewrites remain separate owners. In particular, `ScatterToGuardedMaps` retains its multi-guard and
+collision-policy orchestration rather than duplicating it inside a contract row. `premises.md` lists the contract
+per fact kind; sweep: same loops versioned per kernel, checks hoisted where the common protocol applies, equal
+outputs, canonicalize time not higher.

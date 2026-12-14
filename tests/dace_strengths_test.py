@@ -20,7 +20,7 @@ from dace.sdfg import nodes
 from dace.sdfg.state import LoopRegion
 from dace.transformation.passes.canonicalize.idiom_recognition.lift_preprocess import LiftPreprocess
 from dace.transformation.passes.canonicalize.idiom_recognition.lift_scans import LiftScans
-from dace.transformation.passes.canonicalize.induction_variable_substitution import InductionVariableSubstitution
+from dace.transformation.passes.canonicalize.induction_variable_substitution import ClosedFormSubstitution
 
 N = dace.symbol("N")
 
@@ -90,17 +90,16 @@ def test_multiplicative_recurrence_collapses_to_closed_form():
     so ``IndVarSimplify`` leaves this loop alone and the only recourse is full
     unrolling.
 
-    DaCe's :class:`InductionVariableSubstitution` recognises the multiplicative
+    DaCe's :class:`ClosedFormSubstitution` recognises the multiplicative
     pattern via SymPy and replaces the loop with a single tasklet."""
     # STRENGTH: symbolic recurrence closed-form folding. SymPy's algebraic
     # backbone lets DaCe represent *non*-polynomial recurrences. LLVM's SCEV
     # is restricted to AddRec chrecs (polynomial in trip count).
     sdfg = dace.SDFG("mult_iv")
     sdfg.add_array("acc", [1], dace.float64)
-    sdfg.add_symbol("M", dace.int32)
     init = sdfg.add_state("init", is_start_block=True)
     loop = LoopRegion(
-        "mult_loop", initialize_expr="i = 0", condition_expr="i < M", update_expr="i = i + 1", loop_var="i"
+        "mult_loop", initialize_expr="i = 0", condition_expr="i < 50", update_expr="i = i + 1", loop_var="i"
     )
     sdfg.add_node(loop)
     sdfg.add_edge(init, loop, dace.InterstateEdge())
@@ -112,13 +111,13 @@ def test_multiplicative_recurrence_collapses_to_closed_form():
     body.add_edge(t, "_o", w, None, dace.Memlet(data="acc", subset="0"))
     sdfg.validate()
 
-    InductionVariableSubstitution().apply_pass(sdfg, {})
+    ClosedFormSubstitution().apply_pass(sdfg, {})
     sdfg.validate()
 
     surviving_loops = [r for r in sdfg.all_control_flow_regions() if isinstance(r, LoopRegion) and r.loop_variable]
     assert len(surviving_loops) == 0, (
         "IVSub should have collapsed the multiplicative recurrence to its closed form "
-        f"``acc *= 0.99 ** M``; {len(surviving_loops)} loops survived."
+        f"``acc *= 0.99 ** 50``; {len(surviving_loops)} loops survived."
     )
 
 

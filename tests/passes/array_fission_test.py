@@ -481,7 +481,7 @@ def _beta_libnode_sdfg(beta):
     """A minimal SDFG: a BLAS-style ``LibraryNode`` (``Einsum``, standing in for the whole
     Gemm/Gemv/Symm/... family that carries the same ``beta`` property) writes the full extent of
     a transient with the given ``beta``. No incoming edge represents the fold -- exactly what
-    ``LiftEinsum`` emits: the node's own expansion reads-then-writes the output buffer in place.
+    ``LiftContractions`` emits: the node's own expansion reads-then-writes the output buffer in place.
     """
     import dace.libraries.blas as blas
 
@@ -507,7 +507,7 @@ def test_beta_accumulate_libnode_is_refused():
     """Negative: a ``LibraryNode`` that folds onto its output's PRIOR value through a non-zero
     ``beta`` property (the whole BLAS accumulate family -- Gemm/Gemv/Symm/Syrk/Einsum) is a
     read-modify-write with NO explicit read edge to show it, unlike a WCR memlet. Missing this
-    let ``ArrayFission`` version a ``LiftEinsum``-produced accumulator (k2mm's chained-matmul
+    let ``ArrayFission`` version a ``LiftContractions``-produced accumulator (k2mm's chained-matmul
     intermediate) into two unrelated containers -- the zero-init writer and the accumulate
     writer -- so the accumulate read uninitialized memory instead of the zeroed value."""
     sdfg = _beta_libnode_sdfg(beta=1.0)

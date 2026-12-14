@@ -84,8 +84,7 @@ def _region_writes(region: ControlFlowRegion) -> tuple[dict[str, None], dict[str
 
 
 def build_region_index(region: ControlFlowRegion) -> tuple[dict[str, list[str]], dict[str, None]]:
-    """Every interstate assignment's rhs, grouped by lhs, and every data name an access node writes, anywhere inside
-    ``region``."""
+    """Every interstate assignment's rhs, grouped by lhs, and every data name an access node writes, anywhere inside ``region``."""
     by_key: dict[str, list[str]] = {}
     written: dict[str, None] = {}
     for e in region.all_interstate_edges():
@@ -119,9 +118,7 @@ def _meets_binding_rule(dest: ControlFlowRegion, sdfg: SDFG) -> bool:
 
 
 def _on_conditional_branch(cfg: ControlFlowRegion, dest: ControlFlowRegion) -> bool:
-    """True iff the chain from ``cfg`` up to (but not including) ``dest``
-    passes through a ``ConditionalBlock`` branch -- the iedge would not be
-    unconditionally executed under ``dest`` (L5)."""
+    """True iff the chain from ``cfg`` up to (but not including) ``dest`` passes through a ``ConditionalBlock`` branch -- the iedge would not be unconditionally executed under ``dest`` (L5)."""
     g = cfg
     while g is not None and g is not dest:
         p = g.parent_graph
@@ -231,8 +228,7 @@ def parent_edges_clear(
     rhs: str,
     rhs_syms: dict[str, None],
 ) -> bool:
-    """Whether no edge of ``parent`` ahead of ``child`` reads ``key``, and none but ``child``'s in-edges assigns
-    ``key`` another value or a symbol of the rhs."""
+    """Whether no edge of ``parent`` ahead of ``child`` reads ``key``, and none but ``child``'s in-edges assigns ``key`` another value or a symbol of the rhs."""
     for e in parent.edges():
         if e.src in preds and key in e.data.read_symbols():
             return False  # L3: an edge ahead of ``child`` would observe the moved assignment
@@ -273,8 +269,7 @@ def legal_to_hoist_into(
 def _find_destination(
     edge_region: ControlFlowRegion, key: str, rhs: str, sdfg: SDFG, origin: ControlFlowBlock, cache: HoistAnalysisCache
 ) -> ControlFlowRegion | None:
-    """Walk up the ``parent_graph`` chain from ``edge_region`` to find the outermost ancestor ``D`` where the move is
-    legal under L1-L6."""
+    """Walk up the ``parent_graph`` chain from ``edge_region`` to find the outermost ancestor ``D`` where the move is legal under L1-L6."""
     rhs_syms = names_read_by(rhs)
     # legality scan (early-exit AND): iteration order does not affect the True/False outcome
     for b in dict.fromkeys([*cache.predecessors(edge_region, origin), origin]):
@@ -395,8 +390,7 @@ def _cascade_once(sdfg: SDFG) -> int:
 
 
 def _hoist_to_body_head(sdfg: SDFG) -> int:
-    """Move ``key = rhs`` off the edge leaving a loop body's first state onto the body's entry, when that state neither
-    reads ``key`` nor writes anything ``rhs`` reads."""
+    """Move ``key = rhs`` off the edge leaving a loop body's first state onto the body's entry, when that state neither reads ``key`` nor writes anything ``rhs`` re."""
     moved = 0
     for loop in list(sdfg.all_control_flow_regions(recursive=True)):
         if not isinstance(loop, LoopRegion):
@@ -436,8 +430,7 @@ def _hoist_to_body_head(sdfg: SDFG) -> int:
 
 @transformation.explicit_cf_compatible
 class CascadeInterstateEdgeAssignmentsUp(ppl.Pass):
-    """Cascade invariant interstate-edge symbol assignments past every enclosing ``LoopRegion`` (all-or-nothing upward;
-    fixpoint)."""
+    """Cascade invariant interstate-edge symbol assignments past every enclosing ``LoopRegion`` (all-or-nothing upward; fixpoint)."""
 
     CATEGORY: str = "Canonicalization"
 
@@ -463,8 +456,7 @@ class CascadeInterstateEdgeAssignmentsUp(ppl.Pass):
 
 @transformation.explicit_cf_compatible
 class HoistAssignmentsToLoopBodyHead(ppl.Pass):
-    """Move a loop body's per-iteration interstate assignment above the body's first state when that state neither
-    reads its symbol nor writes its inputs, so the states it separated can fuse (see :func:`_hoist_to_body_head`)."""
+    """Move a loop body's per-iteration interstate assignment above the body's first state when that state neither reads its symbol nor writes its inputs, so the states it separated can fuse (see :func:`_hoist_to_body_head`)."""
 
     CATEGORY: str = "Canonicalization"
 

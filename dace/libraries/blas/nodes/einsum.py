@@ -77,51 +77,6 @@ def _transpose_specialization(sdfg: SDFG, state: SDFGState, term: str, out_term:
     return True
 
 
-def _symm_specialization(
-    sdfg: SDFG, state: SDFGState, ordered: list[str], output: str, coeffs: dict, left_is_symm: bool
-) -> bool:
-    """Emit a ``Symm`` node: the square operand is symmetric (lower triangle stored)."""
-    from dace.libraries.blas.nodes.symm import Symm
-
-    conns = ordered if left_is_symm else [ordered[1], ordered[0]]
-    dtype = sdfg.arrays[output].dtype
-    if any(sdfg.arrays[c].dtype != dtype for c in ordered):
-        return False
-    node = Symm("einsum_symm", side=not left_is_symm, uplo=False, alpha=coeffs["alpha"], beta=coeffs["beta"])
-    state.add_node(node)
-    state.add_edge(state.add_read(conns[0]), None, node, "_A", Memlet.from_array(conns[0], sdfg.arrays[conns[0]]))
-    state.add_edge(state.add_read(conns[1]), None, node, "_B", Memlet.from_array(conns[1], sdfg.arrays[conns[1]]))
-    state.add_edge(state.add_read(output), None, node, "_Cin", Memlet.from_array(output, sdfg.arrays[output]))
-    state.add_edge(node, "_Cout", state.add_write(output), None, Memlet.from_array(output, sdfg.arrays[output]))
-    return True
-
-
-def _rank_k_specialization(
-    sdfg: SDFG, state: SDFGState, kind: str, ordered: list[str], output: str, coeffs: dict, trans: bool
-) -> bool:
-    """Emit a ``Syrk`` (``kind == "syrk"``) or ``Syr2k`` node updating the lower triangle."""
-    if kind == "syrk":
-        from dace.libraries.blas.nodes.syrk import Syrk
-
-        node = Syrk("einsum_syrk", uplo=False, transA=trans, alpha=coeffs["alpha"], beta=coeffs["beta"])
-        state.add_node(node)
-        state.add_edge(
-            state.add_read(ordered[0]), None, node, "_A", Memlet.from_array(ordered[0], sdfg.arrays[ordered[0]])
-        )
-        state.add_edge(state.add_read(output), None, node, "_Cin", Memlet.from_array(output, sdfg.arrays[output]))
-        state.add_edge(node, "_Cout", state.add_write(output), None, Memlet.from_array(output, sdfg.arrays[output]))
-        return True
-    from dace.libraries.blas.nodes.syr2k import Syr2k
-
-    node = Syr2k("einsum_syr2k", uplo=False, transA=trans, alpha=coeffs["alpha"], beta=coeffs["beta"])
-    state.add_node(node)
-    for conn, target in zip(ordered, ("_A", "_B")):
-        state.add_edge(state.add_read(conn), None, node, target, Memlet.from_array(conn, sdfg.arrays[conn]))
-    state.add_edge(state.add_read(output), None, node, "_Cin", Memlet.from_array(output, sdfg.arrays[output]))
-    state.add_edge(node, "_Cout", state.add_write(output), None, Memlet.from_array(output, sdfg.arrays[output]))
-    return True
-
-
 def _batched_specialization(
     sdfg: SDFG,
     state: SDFGState,
@@ -224,9 +179,14 @@ class SpecializeEinsum(xf.ExpandTransformation):
         coeffs = {"alpha": node.alpha, "beta": node.beta}
         coeff_assignments = {}
 
-        # Add the given arrays (as given by memlets) to the expansion SDFG
+        # Add the given arrays (as given by memlets) to the expansion SDFG.
+        # Descriptors reuse the true post-squeeze subset sizes/strides; declare only those
+        # symbols (plus alpha/beta) with the parent's dtype/predicates/scale before any
+        # add_array, so no EXTRA_UNUSED parent symbol leaks and assumptions are kept.
         inputs = []
         output = None
+        in_infos: list = []
+        out_infos: list = []
         for e in parent_state.in_edges(node):
             if e.data.is_empty():
                 continue
@@ -242,14 +202,9 @@ class SpecializeEinsum(xf.ExpandTransformation):
             inputs.append(e.dst_conn)
             insubset = deepcopy(e.data.src_subset)
             isqdim = insubset.squeeze()
-            sdfg.add_array(
-                e.dst_conn,
-                insubset.size(),
-                desc.dtype,
-                strides=[s for i, s in enumerate(desc.strides) if i in isqdim],
-                storage=desc.storage,
-            )
-
+            size = insubset.size()
+            strides = [s for i, s in enumerate(desc.strides) if i in isqdim]
+            in_infos.append((e.dst_conn, size, desc.dtype, strides, desc.storage))
         for e in parent_state.out_edges(node):
             if e.data.is_empty():
                 continue
@@ -257,22 +212,37 @@ class SpecializeEinsum(xf.ExpandTransformation):
             desc = parent_sdfg.arrays[e.data.data]
             outsubset = deepcopy(e.data.dst_subset)
             osqdim = outsubset.squeeze()
-            sdfg.add_array(
-                output,
-                outsubset.size(),
-                desc.dtype,
-                strides=[s for i, s in enumerate(desc.strides) if i in osqdim],
-                storage=desc.storage,
-            )
+            size = outsubset.size()
+            strides = [s for i, s in enumerate(desc.strides) if i in osqdim]
+            out_infos.append((output, size, desc.dtype, strides, desc.storage))
+        from dace.libraries.blas.nodes.gemv import _declare_parent_symbols as _declare_gemv_parents
+
+        _declare_gemv_parents(
+            sdfg,
+            parent_sdfg,
+            [size for _, size, _, _, _ in in_infos + out_infos]
+            + [strides for _, _, _, strides, _ in in_infos + out_infos]
+            + [node.alpha, node.beta]
+            + sorted(node.free_symbols),
+            parent_state,
+            node,
+        )
+        for conn, size, dtype, strides, storage in in_infos:
+            sdfg.add_array(conn, size, dtype, strides=strides, storage=storage)
+        for conn, size, dtype, strides, storage in out_infos:
+            sdfg.add_array(conn, size, dtype, strides=strides, storage=storage)
         #######################################
 
         # Bind each promoted coefficient symbol from its scalar array before the einsum.
         if coeff_assignments:
             sdfg.add_state_before(state, "einsum_coeffs", assignments=coeff_assignments)
 
-        # Contraction properties (transpose, symmetric, rank-k, batch) specialize to their BLAS nodes before
-        # the generic contraction path below. The analysis import is local: that module reaches this one through
-        # LoopToEinsum, so a top-level import would cycle.
+        # Contraction properties (transpose, batch) specialize to their BLAS nodes before the generic
+        # contraction path below. Whole-array Symm/Syrk/Syr2k are deliberately absent: that route cannot
+        # establish value symmetry, the two-summand structure, or triangular output, so the universal generic
+        # lowering handles those shapes. The loop-form lifters keep the optimized routes with proven premises.
+        # The analysis import is local: that module reaches this one through the contraction lift, so a top-level
+        # import would cycle.
         from dace.transformation.passes.canonicalize.idiom_recognition import contraction as analysis
 
         contraction = analysis.contraction_from_einsum(node, parent_state, parent_sdfg)
@@ -283,20 +253,6 @@ class SpecializeEinsum(xf.ExpandTransformation):
                 terms, out_term = split
                 if analysis.is_permutation(contraction):
                     if _transpose_specialization(sdfg, state, terms[0], out_term, ordered[0], output):
-                        return sdfg
-                kind = analysis.rank_k_update(contraction, parent_sdfg)
-                if kind is not None:
-                    left_term = terms[0]
-                    summed = next(c for c in left_term if c not in out_term)
-                    free = next(c for c in left_term if c != summed)
-                    if _rank_k_specialization(
-                        sdfg, state, kind, ordered, output, coeffs, left_term.index(summed) < left_term.index(free)
-                    ):
-                        return sdfg
-                symm = analysis.symmetric_operand(contraction, parent_sdfg)
-                if symm is not None:
-                    left_is_symm = symm.array == contraction.operands[0].array
-                    if _symm_specialization(sdfg, state, ordered, output, coeffs, left_is_symm):
                         return sdfg
                 batch = analysis.shared_batch_axis(contraction)
                 if batch is not None and any(c not in out_term for term in terms for c in term):
@@ -388,7 +344,7 @@ class ExpandEinsumCUDABlock(xf.ExpandTransformation):
         outputs = list(node.out_connectors)
         if len(inputs) != len(node.in_connectors) or len(inputs) != len(parsed.inputs) or len(outputs) != 1:
             return SpecializeEinsum.expansion(node, parent_state, parent_sdfg)
-        extents = {}
+        infos: list = []
         for conn, term in zip(inputs + outputs, parsed.inputs + [parsed.output]):
             edge = next(e for e in parent_state.all_edges(node) if conn in (e.dst_conn, e.src_conn))
             desc = parent_sdfg.arrays[edge.data.data]
@@ -397,7 +353,22 @@ class ExpandEinsumCUDABlock(xf.ExpandTransformation):
             shape, strides = subset.size(), [desc.strides[d] * edge.data.subset[d][2] for d in dims]
             if len(shape) != len(term) or desc.dtype.veclen > 1:
                 return SpecializeEinsum.expansion(node, parent_state, parent_sdfg)
-            sdfg.add_array(conn, shape, desc.dtype, strides=strides, storage=desc.storage)
+            infos.append((conn, term, shape, strides, desc.dtype, desc.storage))
+        from dace.libraries.blas.nodes.gemv import _declare_parent_symbols as _declare_gemv_parents
+
+        _declare_gemv_parents(
+            sdfg,
+            parent_sdfg,
+            [shape for _, _, shape, _, _, _ in infos]
+            + [strides for _, _, _, strides, _, _ in infos]
+            + [node.alpha, node.beta]
+            + sorted(node.free_symbols),
+            parent_state,
+            node,
+        )
+        extents = {}
+        for conn, term, shape, strides, dtype, storage in infos:
+            sdfg.add_array(conn, shape, dtype, strides=strides, storage=storage)
             for letter, extent in zip(term, shape):
                 extents.setdefault(letter, extent)
         index = {letter: f"__e{letter}" for letter in extents}

@@ -114,9 +114,10 @@ def test_symbolic_extent_stays_parallel():
 def test_a_symbolic_map_enters_a_team_only_when_its_runtime_extent_pays_for_one():
     """A symbolic extent is not necessarily large. Preserve the parallel map for large inputs, but let small inputs
     take OpenMP's serial path instead of choosing one of those costs statically."""
-    sdfg = one_map_sdfg("symbolic_runtime_guard", [N], ["0:N"], loop_end=N)
-    DecideCpuParallelAxes().apply_pass(sdfg, {})
-    code = "\n".join(obj.clean_code for obj in sdfg.generate_code() if obj.language == "cpp")
+    with dace.config.set_temporary("compiler", "cpu", "parallel_min_work_per_region", value=256):
+        sdfg = one_map_sdfg("symbolic_runtime_guard", [N], ["0:N"], loop_end=N)
+        DecideCpuParallelAxes().apply_pass(sdfg, {})
+        code = "\n".join(obj.clean_code for obj in sdfg.generate_code() if obj.language == "cpp")
     pragma = next(line.strip() for line in code.splitlines() if line.strip().startswith("#pragma omp parallel for"))
     assert re.search(r"\bif\(", pragma), pragma
 
@@ -151,7 +152,8 @@ def test_the_work_guard_counts_every_sequential_map_of_the_body():
         outer_exit.add_in_connector(f"IN_a_{name}")
         outer_exit.add_out_connector(f"OUT_a_{name}")
         state.add_edge(outer_exit, f"OUT_a_{name}", write, None, dace.Memlet("a[0:N, 0:M]"))
-    DecideCpuParallelAxes().apply_pass(sdfg, {})
+    with dace.config.set_temporary("compiler", "cpu", "parallel_min_work_per_region", value=256):
+        DecideCpuParallelAxes().apply_pass(sdfg, {})
     guard = str(outer_entry.map.omp_parallel_if)
     assert "M" in guard, guard
 

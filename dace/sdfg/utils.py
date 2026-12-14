@@ -7,7 +7,7 @@ import copy
 import re
 import time
 import warnings
-from collections.abc import Callable, Container, Generator, Mapping, Sequence
+from collections.abc import Callable, Container, Generator, Iterable, Mapping, Sequence
 from typing import Any, Optional
 
 import numpy
@@ -3430,6 +3430,15 @@ def subscript_index_symbols(code: ast.AST | list[ast.AST], containers: Container
 def scalar_like(desc: dt.Data | None) -> bool:
     """Whether ``desc`` is a ``Scalar`` or a one-element ``Array`` of shape ``(1,)``."""
     return isinstance(desc, dt.Scalar) or (isinstance(desc, dt.Array) and tuple(desc.shape) == (1,))
+
+
+#: An edge of a dataflow state that carries a value.
+ValueEdge = MultiConnectorEdge[mm.Memlet]
+
+
+def value_edges(edges: Iterable[MultiConnectorEdge[mm.Memlet]]) -> list[ValueEdge]:
+    """The edges of ``edges`` that carry a value, dropping empty-memlet ordering edges."""
+    return [e for e in edges if e.data is not None and not e.data.is_empty()]
 
 
 def data_in_edges(state: SDFGState, node: Node) -> list[MultiConnectorEdge]:

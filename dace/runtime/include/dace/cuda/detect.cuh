@@ -168,8 +168,12 @@ inline gpuError_t detect_collision_device(const T* idx, long long n, TagT* owner
   status = gpuMemsetAsync(flag, 0, sizeof(unsigned long long), stream);
   if (status != gpuSuccess) return status;
   detect_tag_kernel<<<static_cast<unsigned>(blocks), DETECT_BLOCK_THREADS, 0, stream>>>(idx, n, owner, capacity);
+  status = gpuGetLastError();
+  if (status != gpuSuccess) return status;
   detect_verify_kernel<<<static_cast<unsigned>(blocks), DETECT_BLOCK_THREADS, 0, stream>>>(idx, n, owner, capacity,
                                                                                            flag);
+  status = gpuGetLastError();
+  if (status != gpuSuccess) return status;
 
   unsigned long long host_flag = 0;
   status = gpuMemcpyAsync(&host_flag, flag, sizeof(unsigned long long), gpuMemcpyDeviceToHost, stream);
@@ -252,6 +256,8 @@ inline gpuError_t detect_hash_device(const T* idx, long long n, long long cols, 
   if (status != gpuSuccess) return status;
   detect_hash_kernel<<<static_cast<unsigned>(blocks), DETECT_BLOCK_THREADS, 0, stream>>>(idx, n, cols, capacity,
                                                                                          keys, slots - 1, flag);
+  status = gpuGetLastError();
+  if (status != gpuSuccess) return status;
 
   unsigned long long host_flag = 0;
   status = gpuMemcpyAsync(&host_flag, flag, sizeof(unsigned long long), gpuMemcpyDeviceToHost, stream);
@@ -307,6 +313,8 @@ inline gpuError_t detect_all_positive_device(const T* a, long long n, int64_t* o
   status = gpuMemsetAsync(bad, 0, sizeof(unsigned long long), stream);
   if (status != gpuSuccess) return status;
   detect_all_positive_kernel<<<static_cast<unsigned>(blocks), DETECT_BLOCK_THREADS, 0, stream>>>(a, n, bad);
+  status = gpuGetLastError();
+  if (status != gpuSuccess) return status;
 
   unsigned long long host_bad = 0;
   status = gpuMemcpyAsync(&host_bad, bad, sizeof(unsigned long long), gpuMemcpyDeviceToHost, stream);
@@ -343,6 +351,8 @@ inline gpuError_t find_first_index_device(long long begin, long long end, Pred p
   status = gpuMemcpyAsync(result, &sentinel, sizeof(unsigned long long), gpuMemcpyHostToDevice, stream);
   if (status != gpuSuccess) return status;
   find_first_kernel<<<static_cast<unsigned>(blocks), DETECT_BLOCK_THREADS, 0, stream>>>(begin, end, pred, result);
+  status = gpuGetLastError();
+  if (status != gpuSuccess) return status;
 
   unsigned long long host_result = sentinel;
   status = gpuMemcpyAsync(&host_result, result, sizeof(unsigned long long), gpuMemcpyDeviceToHost, stream);

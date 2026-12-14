@@ -99,6 +99,29 @@ def test_a_transpose_of_a_strided_window_writes_only_the_window():
     np.testing.assert_array_equal(y, want)
 
 
+def test_a_symbolic_transpose_declares_the_parent_symbol_with_its_dtype():
+    """Symbolic extents reuse the parent symbol: the nested SDFG declares ``N`` with its dtype."""
+    N = dace.symbol("N", dtype=dace.int64)
+    sdfg = dace.SDFG("ttranspose_symbolic_dtype")
+    sdfg.add_symbol(N)
+    sdfg.add_array("x", [N, N], dace.float64)
+    sdfg.add_array("y", [N, N], dace.float64)
+    state = sdfg.add_state()
+    node = TensorTranspose("t", axes=[1, 0])
+    state.add_node(node)
+    state.add_edge(state.add_read("x"), None, node, "_inp_tensor", dace.Memlet("x[0:N, 0:N]"))
+    state.add_edge(node, "_out_tensor", state.add_write("y"), None, dace.Memlet("y[0:N, 0:N]"))
+    sdfg.expand_library_nodes()
+    nested = [n.sdfg for n, _ in sdfg.all_nodes_recursive() if isinstance(n, dace.nodes.NestedSDFG)]
+    assert nested, "pure transpose must expand to a nested SDFG"
+    assert nested[0].symbols["N"] == dace.int64
+    rng = np.random.default_rng(7)
+    x = rng.random((4, 4))
+    y = np.zeros((4, 4))
+    sdfg(x=x, y=y, N=4)
+    np.testing.assert_array_equal(y, x.T)
+
+
 def test_the_cpu_expansion_calls_dace_ttranspose():
     sdfg, state, node = transpose_sdfg("ttranspose_call", (4, 8, 3), (2, 0, 1), dace.float64, 1.0, 0.0)
     code = ExpandCPU.expansion(node, state, sdfg).code.as_string
@@ -126,6 +149,7 @@ def test_a_2d_transpose_node_takes_the_cpu_kernel():
 
 
 if __name__ == "__main__":
+    test_a_symbolic_transpose_declares_the_parent_symbol_with_its_dtype()
     for kind in (dace.float64, dace.float32, dace.complex64, dace.complex128, dace.int64):
         for name in sorted(CASES):
             test_a_cpu_transpose_matches_numpy(name, kind)

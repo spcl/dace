@@ -1,13 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
-"""Unit tests for ``LaneIdScheme`` Option B chunked form, ``TileNameScheme``
-and the ``assert_no_laneid_in_tile_path`` audit helper.
-
-After Step A.1, the legacy ``TileLaneScheme`` is replaced by the unified
-``LaneIdScheme`` whose chunked ``_lane<d>id_<n>`` form covers K=1 and
-K>=2 under one scheme. The v2 K-dim tile-op track never mints per-lane
-scalars; this audit is the load-bearing invariant that catches accidental
-leaks from a buggy prep pass.
-"""
+"""Unit tests for lane/tile naming and the no-per-lane-scalars audit."""
 
 import pytest
 
@@ -45,10 +37,7 @@ def test_parse_chunks_returns_none_for_non_lane_name():
     assert LaneIdScheme.parse_chunks("foo_lane0id_x") is None
 
 
-def test_is_lane_fanned_accepts_legacy_1d_laneid():
-    """The legacy 1D ``LaneIdScheme.make`` form is also recognised."""
-    legacy = LaneIdScheme.make("bar", 3)
-    assert LaneIdScheme.is_lane_fanned(legacy)
+def test_is_lane_fanned_accepts_chunked_laneid():
     assert LaneIdScheme.is_lane_fanned(LaneIdScheme.make_dim("bar", 0, 3))
     assert LaneIdScheme.is_lane_fanned(LaneIdScheme.make_multi("bar", [(0, 3)]))
     assert not LaneIdScheme.is_lane_fanned("plain_name")
@@ -82,14 +71,6 @@ def test_assert_no_laneid_passes_on_clean_sdfg():
     assert_no_laneid_in_tile_path(sdfg)
 
 
-def test_assert_no_laneid_flags_legacy_1d_lane_in_arrays():
-    """The audit catches a leaked 1D ``_laneid_<i>`` array name."""
-    sdfg = dace.SDFG("leaked_1d")
-    sdfg.add_array("a_laneid_3", (1,), dace.float64)
-    with pytest.raises(AssertionError, match="leaked"):
-        assert_no_laneid_in_tile_path(sdfg)
-
-
 def test_assert_no_laneid_flags_chunked_form_in_symbols():
     """The audit catches a leaked Option B chunked-form symbol."""
     sdfg = dace.SDFG("leaked_kdim")
@@ -103,8 +84,24 @@ def test_assert_no_laneid_walks_nested_sdfgs():
     outer = dace.SDFG("outer_clean")
     outer.add_array("X", (4,), dace.float64)
     inner = dace.SDFG("inner_leaked")
-    inner.add_array("y_laneid_0", (1,), dace.float64)
+    inner.add_array("y_lane0id_0", (1,), dace.float64)
     state = outer.add_state("main")
     state.add_nested_sdfg(inner, inputs=set(), outputs=set())
     with pytest.raises(AssertionError, match="leaked"):
         assert_no_laneid_in_tile_path(outer)
+
+
+if __name__ == "__main__":
+    test_make_multi_parse_chunks_roundtrip(((0, 0),))
+    test_make_multi_parse_chunks_roundtrip(((0, 3),))
+    test_make_multi_parse_chunks_roundtrip(((0, 1), (1, 2)))
+    test_make_multi_parse_chunks_roundtrip(((0, 0), (1, 1), (2, 7)))
+    test_make_multi_parse_chunks_roundtrip(((0, 4), (1, 0), (2, 2)))
+    test_make_multi_empty_yields_base()
+    test_parse_chunks_returns_none_for_non_lane_name()
+    test_is_lane_fanned_accepts_chunked_laneid()
+    test_tile_name_scheme_make_roundtrip()
+    test_tile_name_scheme_is_tile_transient()
+    test_assert_no_laneid_passes_on_clean_sdfg()
+    test_assert_no_laneid_flags_chunked_form_in_symbols()
+    test_assert_no_laneid_walks_nested_sdfgs()

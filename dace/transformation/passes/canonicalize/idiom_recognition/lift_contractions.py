@@ -3,28 +3,39 @@
 
 A loop or map nest computing ``C[out] (+)= prod(A_k[idx_k])`` over summed indices becomes one library node;
 each row below is one property of that contraction (a predicate in
-:mod:`dace.transformation.passes.canonicalize.idiom_recognition.contraction`) with the member pass it replaces.
+:mod:`dace.transformation.passes.canonicalize.idiom_recognition.contraction`).
 The rewrite is one function over the row; a new kernel adds a row, never a pass.
 
-| Row | Property | Replaces | Emits |
-|---|---|---|---|
-| PERMUTATION | ``is_permutation``: one operand, a permuted index, no sum | ``LoopToTranspose`` | ``Transpose`` / ``TensorTranspose`` |
-| RANK_K_UPDATE | ``rank_k_update``: ``C += A A^T`` (syrk) or ``C += A B^T + B A^T`` (syr2k) into a triangle | ``LoopToRankKUpdate`` | ``Syrk`` / ``Syr2k`` |
-| SYMMETRIC_OPERAND | ``symmetric_operand``: exactly one square operand (the symmetric one) | ``LoopToSymm`` | ``Symm`` |
-| FUSED_GEMV | elementwise producer feeding one operand: a matrix-vector product over a private elementwise matrix | ``FuseElementwiseIntoGemv`` | an init map and a WCR accumulation map, for fusion with the producer |
-| NESTED_LIBNODE | ``library_contraction``: nest around one contraction library node, index maps composed | ``NestToContraction`` | ``Einsum`` |
+| Row | Property | Emits |
+|---|---|---|
+| PERMUTATION | ``is_permutation``: one operand, a permuted index, no sum | ``Transpose`` / ``TensorTranspose`` |
+| RANK_K_UPDATE | ``rank_k_update``: ``C += A A^T`` (syrk) or ``C += A B^T + B A^T`` (syr2k) into a triangle | ``Syrk`` / ``Syr2k`` |
+| SYMMETRIC_OPERAND | ``symmetric_operand``: exactly one square operand (the symmetric one) | ``Symm`` |
+| FUSED_GEMV | elementwise producer feeding one operand: a matrix-vector product over a private elementwise matrix | an init map and a WCR accumulation map, for fusion with the producer |
+| NESTED_LIBNODE | ``library_contraction``: nest around one contraction library node, index maps composed | ``Einsum`` |
+| SCALAR_CONTRACTION | ``scalar_specs``: a tasklet-bodied nest (summands, prepared operands included), plus fused map products after fusion | ``Einsum`` (one per summand) / ``Transpose`` |
+| GATHERED_PRODUCTS | guarded gathered ``MatMul``/``Gemm`` products in a compaction nest (GPU site only) | one ``BatchedMatMul`` over the gathered pairs |
 """
 
-import dataclasses
-from collections.abc import Sequence
-from typing import Any, NamedTuple
+from __future__ import annotations
 
+import ast
+import copy
+import dataclasses
+import re
+from collections.abc import Sequence
+from typing import TYPE_CHECKING, Any, NamedTuple
+
+import numpy
 import sympy
 from sympy.core.function import AppliedUndef
 
 import dace
-from dace import data, subsets, symbolic
+from dace import data, dtypes, subsets, symbolic
+from dace.frontend.python import astutils
+from dace.libraries.blas.nodes.batched_matmul import BATCH_INDEX, BatchedMatMul
 from dace.libraries.blas.nodes.einsum import Einsum
+from dace.libraries.blas.nodes.gemm import Gemm
 from dace.libraries.blas.nodes.matmul import MatMul
 from dace.libraries.blas.nodes.symm import Symm
 from dace.libraries.blas.nodes.syr2k import Syr2k
@@ -33,17 +44,32 @@ from dace.libraries.linalg.nodes.transpose import Transpose
 from dace.libraries.linalg.nodes.ttranspose import TensorTranspose
 from dace.memlet import Memlet
 from dace.sdfg import nodes
-from dace.sdfg.graph import MultiConnectorEdge
+from dace.sdfg.graph import Edge, MultiConnectorEdge
 from dace.sdfg.narrowing import as_basic, as_expr
-from dace.sdfg.state import ControlFlowRegion, LoopRegion, SDFGState, SymbolResolver
+from dace.sdfg.state import (
+    ConditionalBlock,
+    ControlFlowBlock,
+    ControlFlowRegion,
+    LoopRegion,
+    SDFGState,
+    SymbolResolver,
+)
+from dace.sdfg.utils import enclosing_loops, value_edges
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation.passes.analysis import loop_analysis
 from dace.transformation.passes.canonicalize.annotate_loop_kinds import CONTRACTION_TYPES
 from dace.transformation.passes.canonicalize.idiom_recognition.candidates import candidate_loops, index_loops
 from dace.transformation.passes.canonicalize.idiom_recognition.contraction import (
+    PART_CODES,
     Contraction,
+    EinsumSpec,
+    TransposeSpec,
     library_contraction,
     match_copy_chain,
+    match_loop_nest,
+    may_hold_map_contraction,
+    nest_of_map,
+    scalar_specs,
     widened,
 )
 from dace.transformation.passes.canonicalize.loop_iteration_value import (
@@ -71,8 +97,12 @@ from dace.transformation.passes.canonicalize.loop_iteration_value import (
     transients_dead_outside,
     unit_stride,
 )
+from dace.transformation.passes.canonicalize.zero_prior import fold_zero_beta, fold_zero_store, zero_before_scope
 from dace.transformation.transformation import explicit_cf_compatible
 from dace.utils import find_new_name
+
+if TYPE_CHECKING:
+    from dace.transformation.passes.canonicalize.idiom_recognition.lift_scans import NestLevel
 
 
 def const_pos_int(value: symbolic.SymbolicType) -> int | None:
@@ -293,8 +323,7 @@ def rank_k_operands(terms: list[Pairing]) -> list[str] | None:
 
 
 def reduction_outside(sdfg: dace.SDFG, loop: LoopRegion) -> tuple[Summary, sympy.Expr] | None:
-    """``for k: <one triangle nest adding a term of k to C>`` (stride permutation moves the inner product loop out
-    once distribution has split ``C *= beta`` away): the inner nest's summary and its value summed over ``k``."""
+    """``for k: <one triangle nest adding a term of k to C>``: the inner nest's summary and its value summed over ``k``."""
     body = loop.nodes()
     if len(body) != 1 or not isinstance(body[0], LoopRegion) or not unit_stride(loop):
         return None
@@ -506,8 +535,7 @@ def split_pair(
     sdfg: dace.SDFG, parent: ControlFlowRegion, loop: LoopRegion
 ) -> tuple[Summary, LoopRegion, Summary, Summary] | None:
     """The summary of ``loop`` and the next loop as one nest, that loop, and the two loops' own summaries, when each
-    stores one domain of the same output over the same rows: distribution splits symm's scatter from its row
-    finish."""
+    stores one domain of the same output over the same rows."""
     edges = parent.out_edges(loop)
     if len(edges) != 1 or edges[0].data.assignments or not edges[0].data.is_unconditional():
         return None
@@ -535,8 +563,8 @@ def split_pair(
 
 
 def match_symm(sdfg: dace.SDFG, loop: LoopRegion, parent: ControlFlowRegion | None = None) -> SymmMatch | None:
-    """The symm ``loop`` computes; with ``parent``, also over ``loop`` and the next loop when distribution split the
-    two (:attr:`SymmMatch.folded` names that loop)."""
+    """The symm ``loop`` computes; with ``parent``, also over ``loop`` and the next loop when split in two
+    (:attr:`SymmMatch.folded` names that loop)."""
     folded = None
     try:
         summary = summarize(sdfg, loop)
@@ -587,50 +615,621 @@ def replace_symm(parent: ControlFlowRegion, loop: LoopRegion, match: SymmMatch) 
     splice_blas_update(parent, loop, node, {"_A": match.a, "_B": match.b}, match.c, match.alpha, match.beta)
 
 
+def wire_einsum(
+    state: SDFGState,
+    label: str,
+    einsum_str: str,
+    alpha: object,
+    beta: object,
+    inputs: list[tuple[str, object, nodes.Node, str | None, Memlet]],
+    output: tuple[str, object, nodes.Node, str | None, Memlet],
+) -> Einsum:
+    """Create and wire one Einsum without changing its callers' access-node or memlet policy."""
+    node = Einsum(label)
+    node.einsum_str = einsum_str
+    node.alpha = alpha
+    node.beta = beta
+    state.add_node(node)
+    for conn, dtype, source, source_conn, memlet in inputs:
+        node.add_in_connector(conn, dtype)
+        state.add_edge(source, source_conn, node, conn, memlet)
+    out_conn, out_dtype, destination, destination_conn, out_memlet = output
+    node.add_out_connector(out_conn, out_dtype)
+    state.add_edge(node, out_conn, destination, destination_conn, out_memlet)
+    return node
+
+
 def add_einsum(
     sdfg: dace.SDFG, state: SDFGState, label: str, contraction: Contraction, reuse: bool
 ) -> nodes.LibraryNode:
     """Wire ``contraction`` as one ``Einsum`` node: fresh accesses for a loop lift, in-nest roots for a map lift."""
     axes = contraction.axes
-    node = Einsum(label)
-    node.einsum_str = contraction.einsum_str
-    node.alpha = contraction.alpha
-    node.beta = contraction.beta
-    state.add_node(node)
     reads: dict[str, nodes.AccessNode] = {}
+    inputs = []
     for i, operand in enumerate(contraction.operands):
-        conn = f"_ein{i:02d}"
-        node.add_in_connector(conn)
         if not reuse and operand.array not in reads:
             reads[operand.array] = state.add_read(operand.array)
-        src = operand.root if reuse else reads[operand.array]
-        state.add_edge(src, None, node, conn, Memlet(data=operand.array, subset=widened(sdfg, operand, axes)))
+        source = operand.root if reuse else reads[operand.array]
+        memlet = Memlet(data=operand.array, subset=widened(sdfg, operand, axes))
+        inputs.append((f"_ein{i:02d}", None, source, None, memlet))
     output = contraction.output
-    node.add_out_connector("_out")
-    dst = output.root if reuse else state.add_write(output.array)
-    state.add_edge(node, "_out", dst, None, Memlet(data=output.array, subset=widened(sdfg, output, axes)))
-    return node
+    destination = output.root if reuse else state.add_write(output.array)
+    out_memlet = Memlet(data=output.array, subset=widened(sdfg, output, axes))
+    return wire_einsum(
+        state,
+        label,
+        contraction.einsum_str,
+        contraction.alpha,
+        contraction.beta,
+        inputs,
+        ("_out", None, destination, None, out_memlet),
+    )
+
+
+def operand_code(op: str, mask: str) -> str:
+    """The tasklet that prepares one element of an operand read through ``op`` where ``mask`` holds, zero elsewhere."""
+    value = {"conj": "conj(__in)", "real": "__in.real", "imag": "__in.imag"}.get(op, "__in")
+    return f"__out = {value} if ({mask}) else 0" if mask else f"__out = {value}"
+
+
+@explicit_cf_compatible
+def prepared_copy(
+    state: SDFGState, source: nodes.AccessNode, subset: subsets.Range, op: str, mask: str = ""
+) -> tuple[nodes.AccessNode, subsets.Range]:
+    """A transient holding ``op`` (``conj``, ``real`` or ``imag``) of ``source[subset]``, written by one elementwise
+    map in ``state``, and its whole range: the operand is prepared once, in ``O(size)``, before the contraction reads it."""
+    sdfg = state.sdfg
+    desc = sdfg.arrays[source.data]
+    sizes = subset.size()
+    # The part of a complex element is its real base type
+    dtype = (
+        desc.dtype
+        if op not in PART_CODES
+        else dtypes.dtype_to_typeclass(numpy.zeros(1, desc.dtype.type).real.dtype.type)
+    )
+    name, staged_desc = sdfg.add_transient(f"{source.data}_{op}", sizes, dtype, find_new_name=True)
+    params = [f"__conj{d}" for d in range(len(sizes))]
+    ranges = {p: f"0:{symbolic.symstr(size)}" for p, size in zip(params, sizes)}
+    # A subset object, since a begin can hold a subscript (``ofsbeta[ityp]``) a memlet string cannot
+    point = subsets.Range(
+        [(begin + symbolic.pystr_to_symbolic(p),) * 2 + (1,) for p, (begin, end, step) in zip(params, subset.ranges)]
+    )
+    copy_node = state.add_access(name)
+    state.add_mapped_tasklet(
+        f"{name}_map",
+        ranges,
+        {"__in": Memlet(data=source.data, subset=point)},
+        operand_code(op, mask),
+        {"__out": Memlet(f"{name}[{', '.join(params)}]")},
+        external_edges=True,
+        input_nodes={source.data: source},
+        output_nodes={name: copy_node},
+    )
+    return copy_node, subsets.Range.from_array(sdfg.arrays[name])
+
+
+class GatheredOperand(NamedTuple):
+    """An operand pool or shared matrix, with the index expression one iteration reads it at (``None`` if shared)."""
+
+    data: str
+    index: Any
+
+
+class Product(NamedTuple):
+    """One guarded gathered matrix product of a nest: its loop, work state, operands and guard bindings."""
+
+    nest: LoopRegion
+    branch: ControlFlowRegion
+    state: SDFGState
+    node: nodes.LibraryNode
+    operands: dict[str, GatheredOperand]
+    result: nodes.AccessNode
+    # Guard bindings inlined before cloning, fully resolved: later scalar demotion cannot rewrite the guard.
+    bindings: dict[str, str]
+
+
+def gathered_operand(state: SDFGState, node: nodes.LibraryNode, conn: str) -> GatheredOperand | None:
+    """The pool read at one index, or the whole shared matrix, ``node`` reads on ``conn``."""
+    edge = next((e for e in state.in_edges(node) if e.dst_conn == conn), None)
+    if edge is None or not isinstance(edge.src, nodes.AccessNode) or edge.data.subset is None:
+        return None
+    desc = state.sdfg.arrays[edge.data.data]
+    ranges = edge.data.subset.ranges
+    full = [r == (0, extent - 1, 1) for r, extent in zip(ranges, desc.shape)]
+    if len(ranges) == 2 and all(full):
+        return GatheredOperand(edge.data.data, None)
+    if len(ranges) == 3 and all(full[1:]) and ranges[0][0] == ranges[0][1]:
+        return GatheredOperand(edge.data.data, ranges[0][0])
+    return None
+
+
+def bindings_only(blocks: Sequence[ControlFlowBlock]) -> bool:
+    """Whether ``blocks`` only bind symbols: copies of them may run again without repeating any work."""
+    return all(isinstance(b, SDFGState) and not b.number_of_nodes() for b in blocks)
+
+
+def written_in(region: ControlFlowRegion) -> set[str]:
+    """The containers written inside ``region``."""
+    return {n.data for st in region.states() for n in st.data_nodes() if st.in_degree(n) > 0}
+
+
+def control_reads(nest: LoopRegion) -> dict[str, None]:
+    """The containers the nest's loop bounds, guards and interstate bindings read."""
+    arrays = nest.sdfg.arrays
+    regions = list(nest.all_control_flow_regions())
+    memlets = [m for r in regions for e in r.edges() for m in e.data.get_read_memlets(arrays, include_scalars=True)]
+    memlets += [
+        m
+        for r in regions
+        if isinstance(r, (LoopRegion, ConditionalBlock))
+        for m in r.get_meta_read_memlets(arrays, include_scalars=True)
+    ]
+    return dict.fromkeys(m.data for m in memlets)
+
+
+def safe_guard_bindings(
+    nest: LoopRegion,
+    levels: Sequence[NestLevel],
+    guard: ConditionalBlock,
+    branch: ControlFlowRegion,
+    prefix: list[ControlFlowBlock],
+    work: SDFGState,
+) -> dict[str, str] | None:
+    """Guard bindings safe to inline before cloning, fully resolved, or ``None`` when the nest is not safe to lift.
+
+    A guard-read symbol bound in the nest may be inlined only when every binding of it sits on an edge into a level
+    preamble (or into the guard/child) and its resolved RHS names no symbol the nest binds. Any other guard-read bound
+    symbol, a chained RHS through an unsafe binding, a non-Python condition, or a bound symbol read before assignment
+    on the dominating path (a carry-in the clones would leave uninitialized) declines the match.
+    """
+    condition = guard.branches[0][0]
+    if condition is None or condition.language is not dtypes.Language.Python:
+        return None
+    sdfg = nest.sdfg
+    loop_vars = {
+        r.loop_variable
+        for r in nest.all_control_flow_regions(recursive=True)
+        if isinstance(r, LoopRegion) and r.loop_variable
+    }
+    dom_groups: list[list] = []
+    dom_ids: set[int] = set()
+    for level in levels:
+        edges = []
+        for blk in (*level.preamble, level.child):
+            for e in level.loop.in_edges(blk):
+                edges.append(e)
+                dom_ids.add(id(e))
+        dom_groups.append(edges)
+    prefix_edges: list = []
+    prefix_ids: set[int] = set()
+    for blk in (*prefix, work):
+        for e in branch.in_edges(blk):
+            prefix_edges.append(e)
+            prefix_ids.add(id(e))
+    all_edges = list(nest.all_interstate_edges())
+    bound = {
+        name for e in all_edges for name in e.data.assignments if name not in loop_vars and name not in sdfg.arrays
+    }
+
+    def reads(edge: Edge[dace.InterstateEdge]) -> set[str]:
+        out: set[str] = set()
+        for value in edge.data.assignments.values():
+            if value:
+                out |= symbolic.free_symbols_and_functions(value)
+        return out & bound
+
+    def lhs(edge: Edge[dace.InterstateEdge]) -> set[str]:
+        return set(edge.data.assignments) & bound
+
+    def meta_reads(region: LoopRegion) -> set[str]:
+        out: set[str] = set()
+        for code in region.get_meta_codeblocks():
+            out |= code.get_free_symbols()
+        return out & bound
+
+    # Dominating path first: level preambles in nest order, then the branch prefix up to (and into) the work state.
+    # A bound symbol read before assignment on this path is a carry-in; clones would rename it uninitialized.
+    cum: set[str] = set()
+    for level, edges in zip(levels, dom_groups):
+        if meta_reads(level.loop) - cum:
+            return None
+        for e in edges:
+            if reads(e) - cum:
+                return None
+            cum |= lhs(e)
+    for e in prefix_edges:
+        if reads(e) - cum:
+            return None
+        cum |= lhs(e)
+    pre_work = set(cum)
+    other_edges = [e for e in all_edges if id(e) not in dom_ids and id(e) not in prefix_ids]
+    for e in other_edges:
+        if reads(e) - pre_work:
+            return None
+    skip = {id(b) for level in levels for b in level.preamble} | {id(b) for b in prefix}
+    for region in nest.all_control_flow_regions():
+        for st in region.states():
+            if id(st) in skip:
+                continue
+            seen: set[str] = set()
+            for node in st.nodes():
+                if isinstance(node, nodes.Tasklet):
+                    seen |= node.code.get_free_symbols()
+                elif isinstance(node, nodes.LibraryNode):
+                    seen |= {str(s) for s in node.free_symbols}
+            for e in st.edges():
+                for subset in (e.data.subset, e.data.other_subset):
+                    if subset is not None:
+                        seen |= {str(s) for s in subset.free_symbols}
+            # A symbol assigned on every incoming edge is rebound before this state executes, in each clone too;
+            # unlike a carry-in, its reads need no value or symbol mapping from outside the nest.
+            incoming = list(st.parent_graph.in_edges(st))
+            locally_bound = (
+                set.intersection(*(lhs(e) for e in incoming))
+                if incoming and not SymbolResolver.starts(st.parent_graph, st)
+                else set()
+            )
+            if seen & bound - pre_work - locally_bound:
+                return None
+    level_loops = {id(level.loop) for level in levels}
+    for region in nest.all_control_flow_regions(recursive=True):
+        if isinstance(region, LoopRegion) and id(region) not in level_loops:
+            if meta_reads(region) - pre_work:
+                return None
+        elif isinstance(region, ConditionalBlock) and region is not guard:
+            for cond, branch_region in region.branches:
+                if cond is not None and cond.get_free_symbols() & bound - pre_work:
+                    return None
+    # Resolve guard bindings to a fixpoint through dominating edges only.
+    dom_rhs: dict[str, str | None] = {}
+    for edges in dom_groups:
+        for e in edges:
+            for name, value in e.data.assignments.items():
+                if name in bound:
+                    dom_rhs[name] = value if name not in dom_rhs or dom_rhs[name] == value else None
+    non_dom = {name for e in (*prefix_edges, *other_edges) for name in e.data.assignments} & bound
+    memo: dict[str, str] = {}
+
+    def resolve(name: str, seen: set[str]) -> str | None:
+        if name in memo:
+            return memo[name]
+        if name in seen:
+            return None
+        rhs = dom_rhs.get(name)
+        if rhs is None or name in non_dom:
+            return None
+        frees = symbolic.free_symbols_and_functions(rhs) & bound
+        if name in frees:
+            return None
+        out = rhs
+        for free in frees:
+            sub = resolve(free, seen | {name})
+            if sub is None:
+                return None
+            tree = ast.parse(out, mode="eval").body
+            out = astutils.unparse(astutils.ASTFindReplace({free: f"({sub})"}).visit(tree))
+        memo[name] = out
+        return out
+
+    bindings: dict[str, str] = {}
+    for name in condition.get_free_symbols() & bound:
+        resolved = resolve(name, set())
+        if resolved is None:
+            return None
+        bindings[name] = f"({resolved})"
+    return bindings
+
+
+def guarded_work_state(
+    nest: LoopRegion,
+) -> tuple[ControlFlowRegion, SDFGState, dict[str, str]] | None:
+    """The one-branch guard of a compaction-shaped ``nest`` and the first state of that branch doing work, when
+    everything else around it only binds symbols."""
+    # Avoid import loop: lift_scans reaches this module through the codegen targets
+    from dace.transformation.passes.canonicalize.idiom_recognition.lift_scans import LiftScans
+
+    scans = LiftScans()
+    found = scans.match_nest(nest)
+    if found is None:
+        return None
+    levels, guard = found
+    if not all(bindings_only((*level.preamble, *level.tail)) for level in levels):
+        return None
+    if len(guard.branches) != 1 or guard.branches[0][0] is None:
+        return None
+    branch = guard.branches[0][1]
+    chain = scans.body_chain(branch)
+    if chain is None:
+        return None
+    at = next((i for i, b in enumerate(chain) if isinstance(b, SDFGState) and b.number_of_nodes()), None)
+    if at is None or not bindings_only(chain[:at]):
+        return None
+    bindings = safe_guard_bindings(nest, levels, guard, branch, chain[:at], chain[at])
+    if bindings is None:
+        return None
+    return branch, chain[at], bindings
+
+
+def match_gathered_product(nest: LoopRegion) -> Product | None:
+    """The guarded gathered matrix product ``nest`` computes, or ``None`` when it computes none."""
+    found = guarded_work_state(nest)
+    if found is None:
+        return None
+    branch, state, bindings = found
+    libs = [n for n in state.nodes() if not isinstance(n, nodes.AccessNode)]
+    if len(libs) != 1 or not isinstance(libs[0], (MatMul, Gemm)):
+        return None
+    node = libs[0]
+    if isinstance(node, Gemm) and (not symbolic.equal_valued(0, node.beta) or "_cin" in node.in_connectors):
+        return None
+    operands = {conn: gathered_operand(state, node, conn) for conn in ("_a", "_b")}
+    if any(op is None for op in operands.values()) or all(op.index is None for op in operands.values()):
+        return None
+    (out,) = state.out_edges(node)
+    result = out.dst
+    sdfg = state.sdfg
+    desc = sdfg.arrays[result.data]
+    if not (isinstance(result, nodes.AccessNode) and desc.transient and len(desc.shape) == 2):
+        return None
+    if out.data.subset.ranges != [(0, extent - 1, 1) for extent in desc.shape]:
+        return None
+    if {op.data for op in operands.values()} & written_in(nest):
+        return None
+    # The count and fill copies evaluate the guards and bindings before the nest writes anything, so they pick
+    # the iterations the nest picks only when nothing the nest writes is read there.
+    if control_reads(nest).keys() & written_in(nest):
+        return None
+    inside = set(branch.states())
+    if any(n.data == result.data for st in sdfg.states() if st not in inside for n in st.data_nodes()):
+        return None
+    return Product(nest, branch, state, node, operands, result, bindings)
+
+
+def append_into(branch: ControlFlowRegion, state: SDFGState, cursor: str) -> None:
+    """Bump ``cursor`` on the way into ``state``, the one path through ``branch``."""
+    edges = branch.in_edges(state)
+    if not edges:
+        branch.add_state_before(state, f"{state.label}_append", is_start_block=True)
+        edges = branch.in_edges(state)
+    (edge,) = edges
+    edge.data.assignments[cursor] = f"{cursor} + 1"
+
+
+def read_from(branch: ControlFlowRegion, result: str, products: str, cursor: str) -> None:
+    """Every access to ``result`` in ``branch`` becomes one to the ``cursor``-th product of ``products``."""
+    at = (symbolic.pystr_to_symbolic(cursor),) * 2 + (1,)
+    for state in branch.states():
+        for edge in state.edges():
+            ends = (edge.src, edge.dst)
+            if edge.data.data == result:
+                edge.data.data = products
+                edge.data.subset = subsets.Range([at, *edge.data.subset.ranges])
+            elif edge.data.other_subset is not None and any(
+                isinstance(n, nodes.AccessNode) and n.data == result for n in ends
+            ):
+                edge.data.other_subset = subsets.Range([at, *edge.data.other_subset.ranges])
+        for access in state.data_nodes():
+            if access.data == result:
+                access.data = products
+
+
+def drop_after(branch: ControlFlowRegion, state: SDFGState) -> None:
+    """Remove every block of ``branch`` after ``state`` in BFS order."""
+    after = list(branch.bfs_nodes(state))[1:]
+    for block in after:
+        branch.remove_node(block)
+
+
+def clone(
+    product: Product, parent: ControlFlowRegion, role: str
+) -> tuple[LoopRegion, ControlFlowRegion, SDFGState, dict[str, str]]:
+    """Deepcopy ``product.nest`` into ``parent`` with its loop iterators and binding symbols freshened.
+
+    The count and fill copies re-bind the nest's counters under fresh names
+    declared in the parent SDFG: with the originals shared, every copy assigns the same symbol.
+    Symbols the nest only reads (bound outside it) keep their
+    names. Returns the rename map so the fill copy's index stores read the fresh names.
+    """
+    # Avoid import cycle: scopes reaches this module through the codegen targets.
+    from dace.transformation.passes.analysis.scopes import ScopedSymbolResolver
+
+    sdfg = product.state.sdfg
+    memo: dict[int, Any] = {}
+    nest = copy.deepcopy(product.nest, memo)
+    parent.add_node(nest, ensure_unique_name=True)
+    loop_vars: dict[str, None] = {}
+    for region in nest.all_control_flow_regions(recursive=True):
+        if isinstance(region, LoopRegion) and region.loop_variable:
+            loop_vars[region.loop_variable] = None
+    bound: dict[str, None] = {}
+    for edge in nest.all_interstate_edges():
+        for name in edge.data.assignments:
+            if name not in loop_vars and name not in sdfg.arrays:
+                bound[name] = None
+    repl: dict[str, str] = {}
+    resolver = ScopedSymbolResolver()
+    for name in [*loop_vars, *bound]:
+        fresh = f"{name}_batched_{role}"
+        while fresh in sdfg.symbols or fresh in sdfg.arrays or fresh in repl.values():
+            fresh += "_"
+        repl[name] = fresh
+        if name in bound:
+            # UndeterminedSymbolDType (raised, naming the symbol) is the safe answer: a default dtype here
+            # would silently miscompile a float/bool scoped symbol, so the refusal is let through.
+            dtype = resolver.resolve_dtype(name, sdfg)
+            sdfg.add_symbol(fresh, dtype)
+    if repl:
+        for region in nest.all_control_flow_regions(recursive=True):
+            region.replace_meta_accesses(repl)
+            region.replace_dict(repl)
+    return nest, memo[id(product.branch)], memo[id(product.state)], repl
+
+
+def rewrite_gathered_product(product: Product) -> None:
+    """Turn ``product`` into one ``BatchedMatMul`` over its gathered pairs, with counting and filling clones."""
+    # Avoid import loop: lift_scans reaches this module through the codegen targets
+    from dace.transformation.passes.canonicalize.idiom_recognition.lift_scans import COUNT_DTYPE
+
+    sdfg = product.state.sdfg
+    parent = product.nest.parent_graph
+    node, result = product.node, product.result
+    was_start = parent.start_block is product.nest
+    names = {}
+    for role in ("count", "fill", "use", "npairs"):
+        names[role] = sdfg.find_new_symbol(f"batched_{role}")
+        sdfg.add_symbol(names[role], COUNT_DTYPE)
+    npairs = symbolic.pystr_to_symbolic(names["npairs"])
+
+    # Count the guarded iterations
+    counting, branch, state, count_repl = clone(product, parent, "count")
+    drop_after(branch, state)
+    state.remove_nodes_from(list(state.nodes()))
+    append_into(branch, state, names["count"])
+
+    # Gather the indices of each product's operands
+    filling, branch, state, fill_repl = clone(product, parent, "fill")
+    drop_after(branch, state)
+    state.remove_nodes_from(list(state.nodes()))
+    append_into(branch, state, names["fill"])
+    indices = {}
+    for conn, op in product.operands.items():
+        if op.index is None:
+            continue
+        indices[conn], unused = sdfg.add_array(
+            f"batched_index{conn}", [npairs], COUNT_DTYPE, transient=True, find_new_name=True
+        )
+        index_str = str(op.index)
+        for original, fresh in fill_repl.items():
+            index_str = re.sub(rf"\b{re.escape(original)}\b", fresh, index_str)
+        store = state.add_tasklet(f"store{conn}", {}, {"__out"}, f"__out = {index_str}")
+        state.add_edge(
+            store, "__out", state.add_write(indices[conn]), None, Memlet(f"{indices[conn]}[{names['fill']}]")
+        )
+
+    # One batched product of them all
+    desc = sdfg.arrays[result.data]
+    products, unused = sdfg.add_array(
+        f"batched_{result.data}", [npairs, *desc.shape], desc.dtype, transient=True, find_new_name=True
+    )
+    batched_state = parent.add_state(f"{node.label}_batched")
+    batched = BatchedMatMul(f"{node.label}_batched")
+    batched.transA, batched.transB = (node.transA, node.transB) if isinstance(node, Gemm) else (False, False)
+    batched.alpha = node.alpha if isinstance(node, Gemm) else 1
+    batched_state.add_node(batched)
+    for conn, op in product.operands.items():
+        src = sdfg.arrays[op.data]
+        batched_state.add_edge(batched_state.add_read(op.data), None, batched, conn, Memlet.from_array(op.data, src))
+        if conn in indices:
+            batched.add_in_connector(BATCH_INDEX[conn])
+            batched_state.add_edge(
+                batched_state.add_read(indices[conn]),
+                None,
+                batched,
+                BATCH_INDEX[conn],
+                Memlet.from_array(indices[conn], sdfg.arrays[indices[conn]]),
+            )
+    batched_state.add_edge(
+        batched, "_c", batched_state.add_write(products), None, Memlet.from_array(products, sdfg.arrays[products])
+    )
+
+    # The original nest reads its product from the batch, in place of its own
+    state = product.state
+    for edge in state.in_edges(node):
+        state.remove_edge(edge)
+        if state.degree(edge.src) == 0:
+            state.remove_node(edge.src)
+    state.remove_node(node)
+    if state.degree(result) == 0:
+        state.remove_node(result)
+    read_from(product.branch, result.data, products, names["use"])
+    sdfg.remove_data(result.data, validate=False)
+    append_into(product.branch, state, names["use"])
+
+    # count -> fill -> batched product -> use, where the nest was
+    entry = parent.add_state_before(product.nest, f"{node.label}_count", is_start_block=was_start)
+    parent.remove_edge(next(iter(parent.edges_between(entry, product.nest))))
+    parent.add_edge(entry, counting, dace.InterstateEdge(assignments={names["count"]: "-1"}))
+    counted = {names["npairs"]: f"{names['count']} + 1", names["fill"]: "-1"}
+    parent.add_edge(counting, filling, dace.InterstateEdge(assignments=counted))
+    parent.add_edge(filling, batched_state, dace.InterstateEdge())
+    parent.add_edge(batched_state, product.nest, dace.InterstateEdge(assignments={names["use"]: "-1"}))
+
+
+def batch_gathered_products(sdfg: dace.SDFG, pipeline_results: dict[str, Any]) -> int | None:
+    """Turn each guarded gathered matrix product of a loop nest into one ``BatchedMatMul`` over the guarded pairs."""
+    rewritten = 0
+    # Outermost first: a rewritten nest is not revisited, its copies are new blocks
+    for entry in candidate_loops(sdfg, pipeline_results):
+        region = entry.loop
+        if not isinstance(region, LoopRegion) or not region.loop_variable:
+            continue
+        if isinstance(entry.parent, LoopRegion):
+            continue
+        product = match_gathered_product(region)
+        if product is not None:
+            rewrite_gathered_product(product)
+            rewritten += 1
+    return rewritten or None
+
+
+def nest_transient_escapes(
+    sdfg: dace.SDFG, nest_states: list[SDFGState], nest_nodes: dict[nodes.Node, None], output_array: str
+) -> bool:
+    """Whether a transient written inside the nest (other than its output) is read after the nest.
+
+    The scalar matcher stages values through transient scalars and reads them back inside the body; when such a
+    staging scalar is also read after the nest (``t = A[j, i]; B[i, j] = t`` … ``out[0] = t``), splicing the nest
+    out would strand that later read on a value nothing writes.
+    """
+    written: dict[str, None] = {}
+    for state in nest_states:
+        for node in state.data_nodes():
+            if node in nest_nodes and state.in_degree(node) > 0 and node.data != output_array:
+                desc = sdfg.arrays.get(node.data)
+                if desc is not None and desc.transient:
+                    written[node.data] = None
+    if not written:
+        return False
+    for owner in sdfg.all_sdfgs_recursive():
+        for state in owner.states():
+            for node in state.data_nodes():
+                if node.data in written and node not in nest_nodes and value_edges(state.out_edges(node)):
+                    return True
+    return False
 
 
 @explicit_cf_compatible
 class LiftContractions(ppl.Pass):
     """Lift a contraction nest to its library node.
 
-    PERMUTATION row (moved from ``LoopToTranspose``): a pure tensor-permutation loop nest becomes a ``Transpose``
+    PERMUTATION row: a pure tensor-permutation loop nest becomes a ``Transpose``
     (2-D) or ``TensorTranspose`` (N-D) library node.
-    RANK_K_UPDATE row (moved from ``LoopToRankKUpdate``): a hand-written symmetric rank-k / rank-2k update nest
+    RANK_K_UPDATE row: a hand-written symmetric rank-k / rank-2k update nest
     becomes a ``Syrk`` / ``Syr2k`` node.
-    SYMMETRIC_OPERAND row (moved from ``LoopToSymm``): a hand-written symmetric matrix-multiply nest becomes a
+    SYMMETRIC_OPERAND row: a hand-written symmetric matrix-multiply nest becomes a
     ``Symm`` node.
-    FUSED_GEMV row (moved from ``FuseElementwiseIntoGemv``): a matrix-vector product over an elementwise map's
+    FUSED_GEMV row: a matrix-vector product over an elementwise map's
     private matrix becomes an init map and a WCR accumulation map, so fusion removes the matrix.
-    NESTED_LIBNODE row (moved from ``NestToContraction``): a perfect loop or map nest around one contraction library
+    NESTED_LIBNODE row: a perfect loop or map nest around one contraction library
     node becomes one ``Einsum`` with the index maps composed.
+    SCALAR_CONTRACTION row: a tasklet-bodied contraction nest becomes one ``Einsum``
+    per summand (prepared operands staged by a copy), a pure 2-D transpose nest a ``Transpose``.
+    GATHERED_PRODUCTS row (``gathered=True``): each guarded product of
+    rows gathered by index becomes one ``BatchedMatMul``; runs only at the GPU site in ``recognize``, after the
+    guards merge into one per nest.
     """
 
     CATEGORY: str = "Canonicalization"
 
+    def __init__(self, gathered: bool = False, scalar: bool = True, after_fusion: str | None = None) -> None:
+        super().__init__()
+        self.gathered = gathered
+        self.scalar = scalar
+        self.after_fusion = after_fusion
+
     def modifies(self) -> ppl.Modifies:
+        if self.gathered:
+            return ppl.Modifies.Everything
         return ppl.Modifies.CFG | ppl.Modifies.Nodes | ppl.Modifies.Edges | ppl.Modifies.Memlets
 
     def should_reapply(self, modified: ppl.Modifies) -> bool:
@@ -639,14 +1238,21 @@ class LiftContractions(ppl.Pass):
         return bool(modified & ppl.Modifies.CFG)
 
     def apply_pass(self, sdfg: dace.SDFG, pipeline_results: dict[str, Any]) -> int | None:
+        if self.gathered:
+            return batch_gathered_products(sdfg, pipeline_results)
+        if self.after_fusion is not None:
+            count = self.lift_scalar_maps(sdfg, per_slice=self.after_fusion == "cpu", fused=True)
+            return count or None
         count = 0
+        lifted: dict[LoopRegion, None] = {}
         for entry in candidate_loops(sdfg, pipeline_results):
             # A lift of an enclosing nest removed this loop with it
+            if any(outer in lifted for outer in enclosing_loops(entry.loop, across_nested=True)):
+                continue
             if entry.loop in entry.parent.nodes() and self.try_lift(entry.parent, entry.loop, entry.owner):
                 count += 1
-        # NESTED_LIBNODE row: a nest around one contraction library node becomes one ``Einsum``. Fresh index
-        # after the permutation lifts above removed loops with them. This precedes the FUSED_GEMV row, matching
-        # NestToContraction's earlier pipeline site.
+                lifted[entry.loop] = None
+        # NESTED_LIBNODE row: a nest around one contraction library node becomes one ``Einsum``.
         indexed = index_loops(sdfg)
         for sd in sdfg.all_sdfgs_recursive():
             if not any(isinstance(n, CONTRACTION_TYPES) for state in sd.states() for n in state.nodes()):
@@ -656,18 +1262,209 @@ class LiftContractions(ppl.Pass):
             if lifted:
                 count += lifted
                 indexed = index_loops(sdfg)
+        if self.scalar:
+            count += self.lift_scalar_maps(sdfg)
         count += self.lower_fused_gemvs(sdfg)
         return count or None
 
     def try_lift(self, cfg: ControlFlowRegion, outer: LoopRegion, sdfg: dace.SDFG) -> bool:
-        # One family pass, three disjoint rows (copies vs triangle updates vs symmetric-operand products): the
-        # permutation check is syntactic and runs first; symmetric-operand runs before rank-k, preserving the old
-        # :62 pass order in which ``LoopToSymm`` claimed a nest before ``LoopToRankKUpdate`` saw it.
-        return (
+        # One family pass, disjoint rows (copies vs triangle updates vs symmetric-operand products vs scalar
+        # tasklet bodies): the permutation check is syntactic and runs first; symmetric-operand runs before
+        # rank-k. The scalar row runs last.
+        if (
             self.try_permutation(cfg, outer, sdfg)
             or self.try_symm(cfg, outer, sdfg)
             or self.try_rank_k(cfg, outer, sdfg)
-        )
+        ):
+            return True
+        return self.scalar and self.try_scalar(cfg, outer, sdfg)
+
+    def try_scalar(self, cfg: ControlFlowRegion, outer: LoopRegion, sdfg: dace.SDFG) -> bool:
+        """The SCALAR_CONTRACTION row: a tasklet-bodied nest read as one product per summand, or a pure transpose."""
+        specs = scalar_specs(sdfg, outer)
+        if specs is None:
+            return False
+        output_array = specs[0].output[1] if isinstance(specs, list) else specs.dst
+        nest_states = [st for region in outer.all_control_flow_regions() for st in region.states()]
+        nest_nodes = {n: None for st in nest_states for n in st.nodes()}
+        if nest_transient_escapes(sdfg, nest_states, nest_nodes, output_array):
+            return False  # a staging transient the nest writes is read after it; splicing would strand that read
+        if isinstance(specs, list):
+            self.replace_scalar_with_einsum(cfg, outer, specs)
+        else:
+            self.replace_with_transpose_spec(cfg, outer, specs)
+        return True
+
+    @staticmethod
+    def fused_map_memlets(state: SDFGState, entry: nodes.MapEntry, per_slice: bool) -> bool:
+        """Whether one fused tasklet has exactly the point memlets the map lift can represent."""
+        body = [n for n in state.scope_children()[entry] if not isinstance(n, nodes.MapExit)]
+        if len(body) != 1 or not isinstance(body[0], nodes.Tasklet):
+            return False
+        tasklet = body[0]
+        scoped = dict.fromkeys([*entry.map.params, *(c for c in entry.in_connectors if not c.startswith("IN_"))])
+        for edge in state.all_edges(tasklet):
+            memlet = edge.data
+            if memlet.is_empty():
+                continue
+            if memlet.dynamic or memlet.volume != 1 or memlet.subset.num_elements() != 1:
+                return False
+            outer = state.memlet_path(edge)[-2 if edge.dst is tasklet else 1].data
+            if outer.subset is None or len(memlet.subset) != len(outer.subset):
+                return False
+            for (begin, memlet_end, memlet_step), (first, last, outer_step) in zip(
+                memlet.subset.ndrange(), outer.subset.ndrange()
+            ):
+                name = str(begin)
+                if name not in entry.map.params:
+                    if name != "0" and (not per_slice or scoped.keys() & {str(s) for s in begin.free_symbols}):
+                        return False
+                    if not str(first) == str(last) == name:
+                        return False
+        return True
+
+    @staticmethod
+    def output_covers_parent_maps(state: SDFGState, entry: nodes.MapEntry, spec: EinsumSpec) -> bool:
+        """Whether every enclosing parallel iteration owns a distinct output slice."""
+        written = {
+            str(symbol)
+            for begin, end, step in spec.output[2].ndrange()
+            for expression in (begin, end, step)
+            for symbol in expression.free_symbols
+        }
+        scope = state.entry_node(entry)
+        while scope is not None:
+            if not written.issuperset(scope.map.params):
+                return False
+            scope = state.entry_node(scope)
+        return True
+
+    def lift_scalar_maps(self, sdfg: dace.SDFG, per_slice: bool = False, fused: bool = False) -> int:
+        """Lift map-rooted scalar nests to one ``Einsum`` each (the SCALAR_CONTRACTION row's map form)."""
+        candidates: list[tuple[SDFGState, nodes.MapEntry, dace.SDFG]] = []
+        for sd in sdfg.all_sdfgs_recursive():
+            for state in sd.states():
+                if not may_hold_map_contraction(state):
+                    continue  # cheap screen: no map, or no product to contract (one node walk)
+                children = state.scope_children()
+                if fused and per_slice:
+                    candidates.extend(
+                        (state, node, sd)
+                        for node in state.nodes()
+                        if isinstance(node, nodes.MapEntry)
+                        and not any(isinstance(child, nodes.MapEntry) for child in children[node])
+                    )
+                else:
+                    candidates.extend((state, node, sd) for node in children[None] if isinstance(node, nodes.MapEntry))
+        count = 0
+        for state, entry, root in candidates:
+            if entry not in state.nodes():
+                continue  # swallowed by an earlier lift in the same state (defensive)
+            if not fused and (
+                any(e.data.is_empty() for e in state.in_edges(entry))
+                or any(e.data.is_empty() for e in state.out_edges(state.exit_node(entry)))
+            ):
+                continue  # the ordinary scalar row refuses boundary ordering; the fused row rewires it below
+            if fused and not self.fused_map_memlets(state, entry, per_slice):
+                continue
+            enclosing = set(enclosing_loops(state, across_nested=True))
+            repeats = any(outer.sdfg is root for outer in enclosing)
+            allow_outer = fused and not enclosing
+            specs = match_loop_nest(nest_of_map(state, entry, fused and per_slice), root, repeats, allow_outer)
+            if not isinstance(specs, list) or len(specs) != 1 or specs[0].prepared:
+                continue  # map-form transposes stay maps: no loop scaffold to remove; prepared operands and sums:
+                # loop form only
+            if fused:
+                inputs, output = specs[0].einsum_str.split("->")
+                if set(inputs.replace(",", "")) - set(output) and not self.output_covers_parent_maps(
+                    state, entry, specs[0]
+                ):
+                    continue
+            nest_nodes = dict.fromkeys(state.scope_subgraph(entry, include_entry=True, include_exit=True).nodes())
+            if nest_transient_escapes(root, [state], nest_nodes, specs[0].output[1]):
+                continue  # a staging transient the scope writes is read after it; removing the scope strands that read
+            self.replace_map_with_einsum(state, entry, specs[0])
+            count += 1
+        return count
+
+    @staticmethod
+    def replace_map_with_einsum(state: SDFGState, entry: nodes.MapEntry, spec: EinsumSpec) -> None:
+        """Swap a map scope for an ``Einsum`` node, preserving its boundary memlets and ordering."""
+        scope = state.scope_subgraph(entry, include_entry=True, include_exit=True)
+        entry_edges = list(state.in_edges(entry))
+        exit_node = state.exit_node(entry)
+        exit_edges = list(state.out_edges(exit_node))
+        out_edge = next(e for e in exit_edges if not e.data.is_empty() and e.data.data == spec.output[1])
+        out_path = state.memlet_path(out_edge)
+        out_terminal = out_path[-1]
+        out_node = out_terminal.dst
+
+        beta, dead, zeros = spec.beta, None, None
+        if symbolic.equal_valued(1, beta) and isinstance(out_node, nodes.AccessNode):
+            outermost = entry
+            while state.entry_node(outermost) is not None:
+                outermost = state.entry_node(outermost)
+            zeros = zero_before_scope(state, out_node, outermost)
+            beta, dead = fold_zero_store(zeros, spec.output[2], beta, state.sdfg.facts())
+
+        # The operand order the spec fixes is authoritative; a shared boundary edge gets one copy per operand.
+        boundary = [e for e in entry_edges if not e.data.is_empty()]
+        unused = dict.fromkeys(boundary)
+        inputs = []
+        for conn, array, subset, dtype in spec.inputs:
+            edge = next((e for e in boundary if e.data.data == array), None)
+            if edge is None:
+                source, source_conn = state.add_read(array), None
+            else:
+                source, source_conn = edge.src, edge.src_conn
+                unused.pop(edge, None)
+            inputs.append((conn, dtype, source, source_conn, Memlet(data=array, subset=copy.deepcopy(subset))))
+        memlet = copy.deepcopy(out_edge.data)
+        out_conn = out_path[0].src_conn
+        out_dtype = spec.output[3]
+        output = (out_conn, out_dtype, out_edge.dst, out_edge.dst_conn, memlet)
+
+        # The accumulation is internal to the einsum. This includes WCRs propagated onto interior hops.
+        if any(edge.data.wcr is not None for edge in out_path):
+            for edge in dict.fromkeys([*out_path, *state.in_edges(entry), *state.out_edges(entry)]):
+                if edge.data.data == spec.output[1]:
+                    edge.data.wcr = None
+            memlet.wcr = None
+        node = wire_einsum(state, entry.map.label + "_einsum", spec.einsum_str, spec.alpha, beta, inputs, output)
+
+        # Empty boundary edges, and an input not read by the einsum, preserve execution ordering.
+        for edge in entry_edges:
+            if edge.data.is_empty() or edge in unused:
+                state.add_edge(edge.src, edge.src_conn, node, None, Memlet())
+        for edge in exit_edges:
+            if edge.data.is_empty():
+                state.add_edge(node, None, edge.dst, edge.dst_conn, Memlet())
+        state.remove_nodes_from(scope.nodes())
+
+        # If a peek read the zeros, retain it but make it finish before this overwriting einsum. If the peek was
+        # inside the removed scope, beta must stay one rather than silently losing that prior value.
+        if zeros is not None and zeros.observed:
+            live = dict.fromkeys(state.nodes())
+            readers = {e.dst for e in state.out_edges(zeros.node) if not e.data.is_empty() and e.dst is not zeros.node}
+            if any(reader not in live for reader in readers):
+                dead = None
+                node.beta = 1
+            else:
+                after = dict.fromkeys(state.bfs_nodes(node))
+                for reader in readers:
+                    if reader is node or not isinstance(reader, nodes.Node):
+                        continue
+                    done = state.exit_node(reader) if isinstance(reader, nodes.EntryNode) else reader
+                    if (
+                        done is None
+                        or done is node
+                        or done in after
+                        or any(e.dst is node for e in state.out_edges(done))
+                    ):
+                        continue
+                    state.add_nedge(done, node, Memlet())
+        if dead is not None:
+            dead.remove()
 
     def try_permutation(self, cfg: ControlFlowRegion, outer: LoopRegion, sdfg: dace.SDFG) -> bool:
         # PERMUTATION row: the loop-form spelling of ``is_permutation`` -- one copied operand under a permuted
@@ -971,6 +1768,51 @@ class LiftContractions(ppl.Pass):
         for e in out_edges:
             cfg.add_edge(state, e.dst, e.data)
         cfg.remove_node(outer)
+
+    def replace_scalar_with_einsum(self, parent: ControlFlowRegion, loop: LoopRegion, specs: list[EinsumSpec]) -> None:
+        """One state per summand's ``Einsum``, in order, where the loop was."""
+        label = loop.label + "_einsum"
+        state = replace_loop_with_state(parent, loop, label)
+        for index, spec in enumerate(specs):
+            if index:
+                state = parent.add_state_after(state, f"{label}_{index}")
+            self.emit_scalar_einsum(state, label, spec, fold_zeros=not index)
+
+    def emit_scalar_einsum(self, state: SDFGState, label: str, spec: EinsumSpec, fold_zeros: bool) -> None:
+        """Wire ``spec``'s one ``Einsum`` into ``state``, staging its prepared operands and folding zero betas."""
+        inputs = []
+        for conn, array, subset, dtype in spec.inputs:
+            source, read = state.add_read(array), copy.deepcopy(subset)
+            for prepared_conn, op, mask in spec.prepared:
+                if prepared_conn == conn:
+                    source, read = prepared_copy(state, source, subset, op, mask)
+            inputs.append((conn, dtype, source, None, Memlet(data=source.data, subset=read)))
+        out_conn, out_array, out_subset, out_dtype = spec.output
+        output = (
+            out_conn,
+            out_dtype,
+            state.add_write(out_array),
+            None,
+            Memlet(data=out_array, subset=copy.deepcopy(out_subset)),
+        )
+        node = wire_einsum(state, label, spec.einsum_str, spec.alpha, spec.beta, inputs, output)
+        # Folding onto zeros stored just before the nest (``C[:] = 0``) is overwriting; covered, they are dead.
+        if fold_zeros:
+            node.beta, dead = fold_zero_beta(state, out_array, out_subset, node.beta)
+            if dead is not None:
+                dead.remove()
+
+    def replace_with_transpose_spec(self, parent: ControlFlowRegion, loop: LoopRegion, spec: TransposeSpec) -> None:
+        """Replace ``loop`` with one state holding ``spec``'s ``Transpose``, read from and written whole."""
+        state = replace_loop_with_state(parent, loop, loop.label + "_transpose")
+        node = Transpose(loop.label + "_transpose", dtype=spec.dtype)
+        state.add_node(node)
+        state.add_edge(
+            state.add_read(spec.src), None, node, "_inp", Memlet(data=spec.src, subset=copy.deepcopy(spec.src_subset))
+        )
+        state.add_edge(
+            node, "_out", state.add_write(spec.dst), None, Memlet(data=spec.dst, subset=copy.deepcopy(spec.dst_subset))
+        )
 
 
 __all__ = ["LiftContractions", "add_einsum"]

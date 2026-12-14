@@ -1,15 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
-"""Read every scalar compile-time constant as its literal.
-
-A Fortran ``parameter`` (CloudSC's ``ztw1 = 1329.31``) reaches the SDFG as an SDFG constant, which a tasklet, a memlet
-or an interstate edge reads by name, and the render declares as a ``constexpr``. Read as the literal it holds, the
-value is visible to every later pass (folding, dependence tests on an index, the small-extent rules), and the render
-needs no declaration for it.
-
-Only a value whose literal reads as the same type everywhere is inlined: an integer (not a ``bool``), and a finite ``float64``. A
-``float32`` literal would read as a double in a Python tasklet and widen the arithmetic around it; a complex value
-has no literal in C. A name that the SDFG or a nested SDFG also uses for data or a symbol keeps its constant.
-"""
+"""Inline scalar compile-time constants as literals where the type is stable."""
 
 import math
 from typing import Any

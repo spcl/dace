@@ -8,17 +8,17 @@ from typing import Any
 import dace
 from dace import symbolic
 from dace.memlet import Memlet
-from dace.sdfg import nodes
+from dace.sdfg import nodes, tasklet_utils
 from dace.sdfg import utils as sdutil
 from dace.sdfg.graph import MultiConnectorEdge
 from dace.sdfg.narrowing import as_expr
 from dace.sdfg.state import LoopRegion, SDFGState, is_written
+from dace.sdfg.utils import value_edges
 from dace.subsets import Subset
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation.interstate.state_fusion import StateFusion
 from dace.transformation.passes.analysis import loop_analysis
 from dace.transformation.passes.canonicalize.guarded_fusion import ValueIds, value_keys
-from dace.transformation.passes.canonicalize.loop_distribution import value_edges
 from dace.transformation.passes.canonicalize.normalization.substitute_iterator import replace_iterator
 from dace.transformation.transformation import explicit_cf_compatible
 
@@ -102,8 +102,7 @@ def scaled_factor(loop: LoopRegion, var: str) -> int | None:
 
 
 def unscale_iterator(loop: LoopRegion) -> IteratorScaling | None:
-    """Rewrite a unit-step loop whose iterator appears only as ``m*i + c`` in subsets into a step-``m`` loop over ``i +
-    c``."""
+    """Rewrite a unit-step loop whose iterator appears only as ``m*i + c`` in subsets into a step-``m`` loop over ``i + c``."""
     var = loop.loop_variable
     start = loop_analysis.get_init_assignment(loop)
     end = loop_analysis.get_loop_end(loop)
@@ -276,8 +275,7 @@ def forward_reach(state: SDFGState, lane_edges: dict[int, list]) -> dict[nodes.N
 
 
 def steps_alike(loop: LoopRegion, states: list[SDFGState], lane_syms: dict[str, int]) -> bool:
-    """Whether no body edge decides, and each assignment but a lane symbol's holds the same value however often it runs:
-    the re-rolled body runs ``m`` times as often, and only the lanes account for that."""
+    """Whether no body edge decides, and each assignment but a lane symbol's holds the same value however often it runs: the re-rolled body runs ``m`` times as often, and only the lanes account for that."""
     varying = {sym for edge in loop.edges() for sym in edge.data.assignments}
     varying |= {n.data for st in states for n in st.data_nodes() if is_written(st, n)}
     for edge in loop.edges():
@@ -394,31 +392,13 @@ class RerollUnrolledLoops(ppl.Pass):
     ASSOC_SYMPY_KIND: dict[str, str] = {"Add": "+", "Mul": "*", "Min": "min", "Max": "max"}
 
     def _associative_op_kind(self, node: nodes.Node) -> str | None:
-        """If ``node`` is a binary associative-op tasklet over its two inputs, return its op kind (``'+'``, ``'*'``,
-        ``'min'``, ``'max'``); else ``None``."""
+        """If ``node`` is a binary associative-op tasklet over its two inputs, return its op kind (``'+'``, ``'*'``, ``'min'``, ``'max'``); else ``None``."""
         if not isinstance(node, nodes.Tasklet):
             return None
-        code = node.code.as_string.strip()
-        if "=" not in code:
-            return None
-        lhs, rhs = code.split("=", 1)
-        if lhs.strip() != "__out":
-            return None
-        try:
-            expr = symbolic.pystr_to_symbolic(rhs.strip())
-        except Exception:
-            return None
-        conns = dict.fromkeys(node.in_connectors)
-        if len(conns) != 2 or dict.fromkeys(str(s) for s in expr.free_symbols) != conns:
-            return None
-        # ``__in1 - __in2`` is an ``Add`` of ``__in1`` and ``-__in2``, ``__in1 / __in2`` a ``Mul`` with a power
-        if len(expr.args) != 2 or not all(arg.is_Symbol for arg in expr.args):
-            return None
-        return self.ASSOC_SYMPY_KIND.get(type(expr).__name__)
+        return self.ASSOC_SYMPY_KIND.get(tasklet_utils.binary_operation_kind(node))
 
     def _is_transparent_spine(self, state: SDFGState, node: nodes.Node) -> bool:
-        """Whether ``node`` carries a value through the reduction without itself being a lane-unique computation or an
-        associative merge op."""
+        """Whether ``node`` carries a value through the reduction without itself being a lane-unique computation or an associative merge op."""
         if isinstance(node, nodes.AccessNode):
             desc = state.sdfg.arrays.get(node.data)
             return desc is not None and desc.transient
@@ -632,8 +612,7 @@ class RerollUnrolledLoops(ppl.Pass):
     def lane_partition(
         self, states: list[SDFGState], lane_edges: dict[int, dict[SDFGState, list]], shared: dict
     ) -> dict[SDFGState, dict[int, dict]] | None:
-        """Per state, the nodes each lane's boundary edges reach, or ``None`` if two lanes meet at a node or a
-        non-access node belongs to no lane (the re-rolled body runs ``m`` times as often)."""
+        """Per state, the nodes each lane's boundary edges reach, or ``None`` if two lanes meet at a node or a non-access node belongs to no lane (the re-rolled body runs ``m`` times as often)."""
         lane_nodes: dict[SDFGState, dict[int, dict]] = {}
         for st in states:
             visited_by: dict = {}
@@ -658,8 +637,7 @@ class RerollUnrolledLoops(ppl.Pass):
         shared: dict,
         edge_offsets: dict[SDFGState, dict[MultiConnectorEdge[Memlet], int]],
     ) -> dict[int, tuple[str, SDFGState]] | None:
-        """Per lane, its carried accumulator of the ``s0 OP= f(i); s1 OP= f(i+g); s = s0 OP s1`` shape; ``{}`` if
-        no lane carries one, ``None`` if only some do or the accumulators are not folded by one ``OP`` tree."""
+        """Per lane, its carried accumulator of the ``s0 OP= f(i); s1 OP= f(i+g); s = s0 OP s1`` shape; ``{}`` if no lane carries one, ``None`` if only some do or the accumulators are not folded by one ``OP`` tree."""
         carried: dict[int, dict[str, SDFGState]] = {d: {} for d in lane_nodes[states[0]]}
         for st in states:
             for d, lane in lane_nodes[st].items():
@@ -802,8 +780,7 @@ class RerollUnrolledLoops(ppl.Pass):
     def component_boundaries(
         self, states: list[SDFGState], cut: list[dict[nodes.Node, None]], comps: list[list[tuple[int, nodes.Node]]]
     ) -> list[list] | None:
-        """Per value component, its ``(state index, edge, container node, is_read)`` edges to the visible
-        containers, or ``None`` for a bare container-to-container copy, which belongs to no lane."""
+        """Per value component, its ``(state index, edge, container node, is_read)`` edges to the visible containers, or ``None`` for a bare container-to-container copy, which belongs to no lane."""
         owner: dict[tuple[int, int], int] = {}
         for ci, comp in enumerate(comps):
             for si, node in comp:
@@ -825,8 +802,7 @@ class RerollUnrolledLoops(ppl.Pass):
     def chain_lanes(
         self, states: list[SDFGState], bounds: list[list], loop_var: str
     ) -> tuple[dict[int, int], dict[int, tuple[int, int]]] | None:
-        """The component of each lane by its store offset, and the position of each lane's first store; ``None``
-        if a component stores at no single offset or two components store at one."""
+        """The component of each lane by its store offset, and the position of each lane's first store; ``None`` if a component stores at no single offset or two components store at one."""
         topo = [self._topological_index(st) for st in states]
         lanes: dict[int, int] = {}
         order: dict[int, tuple[int, int]] = {}
@@ -914,8 +890,7 @@ class RerollUnrolledLoops(ppl.Pass):
     def edge_lane_offsets(
         self, state: SDFGState, loop_var: str, sym_offset: dict[str, int], reads_only: bool
     ) -> dict[MultiConnectorEdge[Memlet], int] | None:
-        """The lane offset of every loop-dependent edge (of every read from an access node, ``reads_only``), or
-        ``None`` if an edge's subset has no single offset."""
+        """The lane offset of every loop-dependent edge (of every read from an access node, ``reads_only``), or ``None`` if an edge's subset has no single offset."""
         offsets: dict[MultiConnectorEdge[Memlet], int] = {}
         for edge in state.edges():
             if edge.data is None or (reads_only and not isinstance(edge.src, nodes.AccessNode)):
@@ -986,8 +961,7 @@ class RerollUnrolledLoops(ppl.Pass):
         return bool(sigs[0]) and all(sig == sigs[0] for sig in sigs[1:])
 
     def _scratch(self, private: dict[int, dict]) -> set[str]:
-        """The containers of the lanes' private nodes: a read of one after the loop would see another position's
-        value, or none at all if its lane is dropped."""
+        """The containers of the lanes' private nodes: a read of one after the loop would see another position's value, or none at all if its lane is dropped."""
         return {
             n.data
             for per_state in private.values()
@@ -1001,9 +975,7 @@ class RerollUnrolledLoops(ppl.Pass):
         # Process merges in topological order (closer to the leaves first) so a
         # later merge sees its already-collapsed predecessors as direct edges.
         try:
-            from dace.sdfg.utils import dfs_topological_sort
-
-            order = [n for n in dfs_topological_sort(state) if n in merges]
+            order = [n for n in sdutil.dfs_topological_sort(state) if n in merges]
         except Exception:
             # ``merges`` is a set of NODE objects
             order = sorted(merges, key=state.node_id)
@@ -1052,14 +1024,7 @@ class RerollUnrolledLoops(ppl.Pass):
 
     @staticmethod
     def simplify_int_floor(num: symbolic.SymbolicType, step: symbolic.SymbolicType) -> symbolic.SymbolicType:
-        """Pull exact integer multiples of positive integer ``step`` out of ``int_floor(num, step)``.
-
-        For every integer ``a``, integer ``q``, and integer ``k >= 1``:
-        ``int_floor(k * q + a, k) == q + int_floor(a, k)``.
-        Thus ``int_floor(7 * NBLK - 1, 7)`` simplifies to ``NBLK - 1`` and
-        ``int_floor(N - 17, 17)`` simplifies to ``int_floor(N, 17) - 1``, while an unaligned
-        tail such as ``int_floor(N - 1, 5)`` stays intact.
-        """
+        """Pull exact integer multiples of positive integer ``step`` out of ``int_floor(num, step)``."""
         import sympy
 
         if not (step.is_Integer and int(step) > 0):

@@ -83,9 +83,7 @@ def _outer_axis_independent(outer: LoopRegion, inner: LoopRegion, pre: list[SDFG
 def _accumulates_across_outer(
     outer: LoopRegion, inner: LoopRegion, pre: list[SDFGState], post: list[SDFGState]
 ) -> bool:
-    """Whether a ``pre`` / ``post`` statement updates a container at elements free of ``outer``'s iterator, reading the
-    value an earlier outer iteration left: every outer iteration then updates the same elements, a carry no interchange
-    can parallelize."""
+    """Whether a ``pre`` / ``post`` statement updates a container at elements free of ``outer``'s iterator, reading the value an earlier outer iteration left: every outer iteration then updates the same elements, a carry no interchange can parallelize."""
     iv = str(outer.loop_variable)
     written: set[str] = set()
     exposed: set[str] = set()
@@ -139,8 +137,7 @@ def _body_written_names(inner: LoopRegion) -> dict[str, None]:
 
 
 def _match(sdfg: SDFG) -> tuple[LoopRegion, LoopRegion, list[SDFGState], list[SDFGState]] | None:
-    """Find an outer ``LoopRegion`` whose linear body is ``[pre..., one inner loop, post...]`` and that satisfies every
-    soundness gate."""
+    """Find an outer ``LoopRegion`` whose linear body is ``[pre..., one inner loop, post...]`` and that satisfies every soundness gate."""
     for outer in sdfg.all_control_flow_regions(recursive=True):
         if not isinstance(outer, LoopRegion) or not outer.loop_variable:
             continue
@@ -273,11 +270,7 @@ def _sift(outer: LoopRegion, inner: LoopRegion, pre: list[SDFGState], post: list
 
 
 def sift_imperfect_nests(sdfg: SDFG) -> int:
-    """Sift every qualifying imperfect nest in ``sdfg``; return how many were sifted.
-
-    :param sdfg: The SDFG to transform in place.
-    :returns: The number of nests sifted (0 if none matched).
-    """
+    """Sift every qualifying imperfect nest in ``sdfg``; return how many were sifted."""
     count = 0
     # Each sift rewrites the CFG (moves/removes blocks), so re-scan from scratch after
     # every application until nothing more matches.

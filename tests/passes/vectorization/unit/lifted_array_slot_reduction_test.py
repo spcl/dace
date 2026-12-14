@@ -30,11 +30,8 @@ import dace
 from dace.memlet import Memlet
 from dace.transformation.passes.vectorization.config import VectorizeConfig
 from dace.transformation.passes.vectorization.enums import ISA
-from dace.transformation.passes.vectorization.utils.pass_invariants import (
-    no_wcr_in_map_body,
-    no_wcr_inside_nested_sdfgs,
-)
 from dace.transformation.passes.vectorization.vectorize_multi_dim import VectorizeCPUMultiDim
+from tests.passes.vectorization.helpers.pass_invariants import no_wcr_in_map_body, no_wcr_inside_nested_sdfgs
 
 M = dace.symbol("M")
 N = dace.symbol("N")

@@ -36,8 +36,7 @@ def covers(memlet: Memlet, desc: data.Data) -> bool:
 
 
 def fold_one(sdfg: SDFG, state: SDFGState, transpose: nodes.LibraryNode, access_counts: dict[str, int]) -> bool:
-    """Feed ``transpose``'s input straight into the BLAS operands that are the only readers of the transient it writes,
-    each with its transpose flag flipped."""
+    """Feed ``transpose``'s input straight into the BLAS operands that are the only readers of the transient it writes, each with its transpose flag flipped."""
     ins, outs = state.in_edges(transpose), state.out_edges(transpose)
     if len(ins) != 1 or len(outs) != 1:
         return False
@@ -74,8 +73,7 @@ def fold_one(sdfg: SDFG, state: SDFGState, transpose: nodes.LibraryNode, access_
 
 
 def transposes_as_blas_flags(sdfg: SDFG) -> int:
-    """Fold every matrix transpose feeding only a BLAS operand into that operand's transpose flag, in ``sdfg`` and its
-    nests."""
+    """Fold every matrix transpose feeding only a BLAS operand into that operand's transpose flag, in ``sdfg`` and its nests."""
     folded = 0
     for sd in sdfg.all_sdfgs_recursive():
         access_counts: dict[str, int] = {}

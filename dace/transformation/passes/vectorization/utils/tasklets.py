@@ -1,10 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
-"""Tasklet creation / classification / vectorized-code-emission helpers.
-
-``materialise_lane_id_index_tile`` mints per-lane index tiles for the tile-op
-path; the ``EmitCtx`` / ``generate_code`` helpers pick per-template C++ from an
-operator classification, falling back to a scalar lane loop.
-"""
+"""Tasklet creation/classification/vectorized-code-emission helpers."""
 
 from dataclasses import dataclass
 
@@ -14,49 +9,29 @@ from dace.codegen.common import sym2cpp
 from dace.libraries import tileops
 from dace.memlet import Memlet
 
-#: Label prefix of every CPP tasklet or ``TileIota`` :func:`materialise_lane_id_index_tile` mints. The tile pipeline
-#: emits these itself, already at tile shape, so the tile-candidate gates recognise them by this prefix and stay
-#: transparent to them the way they do to the vectorizer's own tile lib nodes.
+#: Label prefix minted by materialise_lane_id_index_tile; tile-candidate gates stay transparent to it.
 LANE_ID_MATERIALISER_PREFIX = "lane_id_mat_"
 
 
 def is_python_tasklet(node: "dace.nodes.Tasklet") -> bool:
-    """Whether ``node``'s body is a Python expression, i.e. whether parsing it is even defined.
-
-    Every pass that reads ``code.as_string`` as an expression raises on a non-Python body rather
-    than declining. The tile remainder guard (a C++ ``abort()`` tasklet) is the one that
-    reaches the vectorizer.
-    """
+    """True if the tasklet body is a Python expression."""
     return node.language == dace.dtypes.Language.Python
 
 
 def stripped_tasklet_body(node: "dace.nodes.Tasklet") -> str:
-    """``node``'s code with surrounding whitespace and trailing ``;`` removed."""
+    """Tasklet code stripped of whitespace and trailing semicolons."""
     return node.code.as_string.strip().rstrip(";").strip()
 
 
 def is_vectorizable_tasklet(state: "dace.SDFGState", node: "dace.nodes.Tasklet") -> bool:
-    """Whether the vectorizer may rewrite ``node`` INTO LANES.
-
-    Adds the scope condition to :func:`is_python_tasklet`: a TOP-LEVEL tasklet -- one with no
-    enclosing map scope -- has no lane dimension to be widened along, so widening it is a rewrite
-    of scalar program-level code. A pass that only READS a tasklet's symbols, and rewrites the
-    SDFG rather than the lane structure, wants :func:`is_python_tasklet` instead.
-    """
+    """True if the vectorizer may rewrite the tasklet into lanes (Python + in a map scope)."""
     if state.entry_node(node) is None:
         return False
     return is_python_tasklet(node)
 
 
 def lane_loop_code(widths: tuple[int, ...], rhs: str) -> str:
-    """C++ body writing ``rhs`` to every lane of the row-major ``_out`` tile of shape ``widths``.
-
-    Each dim is a ``constexpr``-bounded loop over ``__l<d>``: the outer ones ``DACE_UNROLL``, the
-    innermost ``DACE_LANE_SIMD``, which the compiler lowers to SIMD.
-
-    :param widths: Tile shape, innermost-last.
-    :param rhs: C++ expression stored per lane; may reference ``__l<d>``.
-    """
+    """C++ body writing ``rhs`` to every lane of the row-major ``_out`` tile."""
     K = len(widths)
     parts = []
     for i in range(K):
@@ -84,25 +59,7 @@ def materialise_lane_id_index_tile(
     as_tile_iota: bool = False,
     dtype: "dace.typeclass" = dace.int64,
 ) -> "dace.nodes.AccessNode":
-    """Mint a per-lane tile of ``dtype`` (an index tile: int64) = ``expr`` evaluated at ``(iter_var_k -> iter_var_k + __l_k)``
-    for each tile dim ``k`` -- i.e. the function is EXPANDED INSIDE per lane, not widened as if
-    contiguous.
-
-    K=1, expr ``"ii"``         -> ``_tile[l] = (ii) + l``.
-    K=1, expr ``"py_mod(ii,K)"`` -> ``_tile[l] = py_mod((ii + l), K)``  (cyclic per-lane index).
-    K=2, expr ``"2 * ii + jj"`` -> ``_tile[l0, l1] = 2*(ii+l0) + (jj+l1)``.
-
-    By default a ``constexpr``-bounded CPP lane loop fills the tile. Tile programs request a ``TileIota`` instead,
-    which their Python backend can emit directly. Shared by :meth:`ConvertTaskletsToTileOps.materialise_lane_id_tile`
-    (lane-id symbol operands) and :meth:`InsertTileLoadStore._stage_index_via_tileops` (non-affine gather indices).
-
-    :param as_tile_iota: Emit a ``TileIota`` producer instead of a CPP lane-loop tasklet.
-    :param dtype: The tile's element type; a consumer that is no gather names its own result type here.
-    :returns: the ``AccessNode`` (wired as the producer's output) holding the
-        ``(W_0, .., W_{K-1})`` index tile. Consumers MUST read THIS node so the scheduler orders
-        the fill before the gather -- a fresh ``add_access`` of the same array is an unproduced
-        orphan the gather may read before it is populated (uninitialised index -> OOB).
-    """
+    """Mint a per-lane index tile evaluating ``expr`` at ``(iter_var + lane)`` per dim."""
     sdfg = inner_state.sdfg
     widths = tuple(int(w) for w in widths)
     # Substitute each tile iter-var ``v -> (v + __l<k>)`` INSIDE the (possibly non-affine)
@@ -141,59 +98,34 @@ def materialise_lane_id_index_tile(
     return out_an
 
 
-# Operator tables for the CPP emit helpers (``generate_code``); module-level so
-# callers / tests can inspect them.
+# Operator tables for the CPP emit helpers.
 BINARY_OPERATORS = {"+", "-", "/", "*", "%", "&&", "||", "==", "!=", "<", "<=", ">", ">="}
-# ``+`` excluded: unary ``+`` rejected by body (``raise Exception("Unary + …")``);
-# keeping it out keeps the ``op in UNARY_OPERATORS`` check honest.
+# ``+`` excluded: unary ``+`` is rejected, keeping the ``in UNARY_OPERATORS`` check honest.
 UNARY_OPERATORS = {"!", "-"}
 
-# Dtype-cast op names (``float64`` / ``int32`` / ...). A kept ``dace.float64(x)``
-# cast reaches emit as a 1-input "function" op named by its dtype; must lower to
-# ``dace::<dtype>(x)`` (cppunparse typecast) -- bare ``float64(x)`` not valid C++.
-# Built from the dtype registry so names never hardcoded.
+# Dtype-cast op names from the dtype registry (lowered to ``dace::<dtype>``).
 CAST_OP_NAMES = frozenset(s.split("::")[-1] for s in dace.dtypes.TYPECLASS_TO_STRING.values())
 
 
 def emit_op(op_: str) -> str:
-    """C++ spelling of a fallback op: a dtype cast becomes ``dace::<dtype>``.
-
-    :param op_: Op label (operator symbol, function name, or dtype cast name).
-    :returns: ``dace::<dtype>`` for a cast op, else ``op_`` unchanged.
-    """
+    """C++ spelling of a fallback op (dtype casts become ``dace::<dtype>``)."""
     return f"dace::{op_}" if op_ in CAST_OP_NAMES else op_
 
 
 def binop_cpp(l_op: str, op_: str, r_op: str) -> str:
-    """C++ rendering of a binary operator in the CPP fallback lane loop; ``%`` floors, as ``py_mod``."""
+    """C++ rendering of a binary operator (``%`` floors, as ``py_mod``)."""
     if op_ == "%":
         return f"py_mod({l_op}, {r_op})"
     return f"({l_op} {op_} {r_op})"
 
 
 def roundtrip_constant(s: int | float | str | None) -> int | float | str | None:
-    """Return the constant verbatim for emission — no ``float()`` round-trip.
-
-    Constant is only ever string-formatted into a C++ template, so the exact
-    written form must survive: ``float(s)`` would turn ``"Infinity"`` -> ``"inf"``
-    (invalid C++), drop sympy ``"oo"``, re-precision ``"0.1"`` ->
-    ``"0.10000000149..."``, rewrite ``"2"`` -> ``"2.0"``.
-
-    :param s: Constant (numeric or string literal), or ``None``.
-    :returns: ``s`` unchanged.
-    """
+    """Return the constant verbatim for emission (no float round-trip)."""
     return s
 
 
 def is_number(s: int | float | str | None) -> bool:
-    """Whether ``s`` is a numeric literal (a constant, not a symbol).
-
-    Recognises ints/floats, numeric strings, IEEE infinity (``inf`` /
-    ``Infinity`` via ``float``), sympy ``oo`` / ``-oo``.
-
-    :param s: Candidate token.
-    :returns: ``True`` iff ``s`` denotes a numeric constant.
-    """
+    """Whether ``s`` is a numeric literal."""
     if s is None:
         return False
     if isinstance(s, (int, float)):
@@ -208,12 +140,7 @@ def is_number(s: int | float | str | None) -> bool:
 
 @dataclass(slots=True)
 class EmitCtx:
-    """Per-tasklet emission state shared by every per-``TaskletType`` emitter.
-
-    ``mask_connector`` = name of an ``_iter_mask: bool[W]`` input connector; when
-    set, the emitter routes to the ``op + "_masked"`` template + passes
-    ``mask=<name>``, else uses the unsuffixed template.
-    """
+    """Per-tasklet emission state shared by the tasklet-type emitters."""
 
     state: dace.SDFGState
     node: dace.nodes.Tasklet
@@ -226,13 +153,7 @@ class EmitCtx:
 
 
 def template_key(ctx: EmitCtx, base_op: str) -> str:
-    """Return the templates-dict key for ``base_op``, adjusted for masking.
-
-    :param ctx: Emission context.
-    :param base_op: Unmasked operator key.
-    :returns: ``base_op + "_masked"`` if a mask connector is set and that key
-        exists, else ``base_op`` unchanged.
-    """
+    """Templates-dict key for ``base_op``, adjusted for masking."""
     if ctx.mask_connector is not None:
         masked = base_op + "_masked"
         if masked in ctx.templates:
@@ -249,23 +170,7 @@ def generate_code(
     lhs_: str,
     op_: str,
 ) -> str:
-    """Generate the vectorized C++ code string for one tasklet.
-
-    Uses the matching template (array-array, array-scalar, constant variants,
-    commutative / non-commutative) or a scalar lane-loop fallback. When
-    ``ctx.mask_connector`` set, masked template variants are used + the fallback
-    loop is iter-mask-gated.
-
-    :param ctx: Emission context.
-    :param rhs1_: First array operand, or ``None``.
-    :param rhs2_: Second array operand, or ``None``.
-    :param const1_: First constant operand, or ``None``.
-    :param const2_: Second constant operand, or ``None``.
-    :param lhs_: Output connector name.
-    :param op_: Operator string.
-    :returns: Generated C++ code string.
-    :raises Exception: invalid operand configuration for the fallback.
-    """
+    """Generate the vectorized C++ code string for one tasklet."""
 
     # Get out edge and its dtype
     out_edges = ctx.state.out_edges(ctx.node)
@@ -331,8 +236,7 @@ def generate_code(
 
     # Tasklet bodies must be free of Python ``if ... else ...``: canonicalize
     # passes needing a ternary emit ``ITE(c, t, e)`` (``dace.symbolic`` alias of
-    # ``merge``), which ``classify_tasklet`` picks up as ``TERNARY_ARRAY`` +
-    # dispatcher lowers via ``vector_select``. A surviving Python ``IfExp`` = a
+    # ``merge``), which the dispatcher lowers via ``vector_select``. A surviving Python ``IfExp`` = a
     # producer-side bug: the comparison-suffix fallback below would silently drop
     # the arms + miscompile, so refuse loudly.
     code_str = (ctx.node.code.as_string or "").strip()
@@ -340,7 +244,7 @@ def generate_code(
         raise NotImplementedError(
             f"vectorization: tasklet {ctx.node.label!r} carries a Python ternary "
             f"({code_str!r}); producers must emit ``ITE(c, t, e)`` instead so the "
-            f"vectorizer can lower it as a ``TERNARY_ARRAY``."
+            f"vectorizer can lower it."
         )
 
     # Fallback: unsupported operator (or op with no ``_masked`` template). When

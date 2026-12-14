@@ -204,6 +204,11 @@ def do_test_mkl(params):
 
 def test_gemm_symbolic():
     sdfg = dace.SDFG("gemm")
+    sdfg.add_symbol("M", dace.int64)
+    sdfg.add_symbol("K", dace.int64)
+    sdfg.add_symbol("L", dace.int64)
+    sdfg.add_symbol("N", dace.int64)
+    sdfg.add_symbol("O", dace.int64)
     state = sdfg.add_state()
     A, A_arr = sdfg.add_array("A", [M, K], dace.float64)
     B, B_arr = sdfg.add_array("B", [L, N], dace.float64)
@@ -226,6 +231,9 @@ def test_gemm_symbolic():
 
 def test_gemm_symbolic_1():
     sdfg = dace.SDFG("gemm")
+    sdfg.add_symbol("M", dace.int64)
+    sdfg.add_symbol("K", dace.int64)
+    sdfg.add_symbol("N", dace.int64)
     state = sdfg.add_state()
     A, A_arr = sdfg.add_array("A", [M, K], dace.float64)
     B, B_arr = sdfg.add_array("B", [K + 2, N], dace.float64)

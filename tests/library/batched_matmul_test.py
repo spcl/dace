@@ -280,6 +280,9 @@ def test_batchmm_complex_mkl(dtype, rtol: float):
 def create_bmm_sdfg(dtype, A_shape, B_shape, C_shape, alpha, beta, implementation, sdfg_name):
     sdfg = dace.SDFG(sdfg_name)
     state = sdfg.add_state()
+    for sym in dace.symbolic.symlist([*A_shape, *B_shape, *C_shape, alpha, beta]).values():
+        if sym.name not in sdfg.symbols and sym.name not in sdfg.arrays:
+            sdfg.add_symbol(sym)
     A, A_arr = sdfg.add_array("A", A_shape, dtype)
     B, B_arr = sdfg.add_array("B", B_shape, dtype)
     C, C_arr = sdfg.add_array("C", C_shape, dtype)
@@ -422,7 +425,7 @@ def test_batchmm_beta(implementation: str, dtype, beta: float):
 
 
 def test_batchmm_symbolic_alpha_pure():
-    """A symbolic alpha (a runtime coefficient, as LiftEinsum's __einsum_alpha) must reach the pure
+    """A symbolic alpha (a runtime coefficient, as LiftContractions's __einsum_alpha) must reach the pure
     expansion as an expression instead of failing in float()."""
     b, m, n, k = 2, 4, 5, 3
     alpha = dace.symbol("alpha", dace.float64)
@@ -611,6 +614,57 @@ def test_small_products_of_a_large_batch_expand_inline():
     np.testing.assert_allclose(out, gam @ xd)
 
 
+def test_bmm_nested_symbols_exclude_scope_and_skip_defined_query():
+    """The nested SDFG reuses the parent's symbols through the shared wrapper helper: a scope-bound
+    ``ii`` is excluded and the common path performs no ``symbols_defined_at`` query."""
+    from unittest.mock import patch
+
+    from dace.libraries.blas.nodes.batched_matmul import ExpandBatchedMatMulPure
+    from dace.libraries.standard.nodes.copy.common import _declare_wrapper_symbols
+    from dace.sdfg.state import SDFGState
+
+    b, m, n, k = (dace.symbol(s, dace.int64, positive=True) for s in "bmnk")
+    sdfg = create_bmm_sdfg(dace.float64, [b, m, k], [b, k, n], [b, m, n], 1, 0, "pure", "bmm_common_lazy")
+    state = next(iter(sdfg.states()))
+    (node,) = [nd for nd in state.nodes() if isinstance(nd, BatchedMatMul)]
+    calls: list = []
+    orig = SDFGState.symbols_defined_at
+
+    def counting(self, node_arg, *args, **kwargs):
+        if self is state and node_arg is node:
+            calls.append(1)
+        return orig(self, node_arg, *args, **kwargs)
+
+    with patch.object(SDFGState, "symbols_defined_at", counting):
+        nested = ExpandBatchedMatMulPure.make_sdfg(node, state, sdfg)
+    assert calls == [], f"common path queried defined symbols {len(calls)} times"
+    for name in ("b", "m", "n", "k"):
+        assert name in nested.symbols, f"{name} missing from {sorted(nested.symbols)}"
+
+    parent = dace.SDFG("bmm_scope_parent")
+    parent.add_symbol("N", dace.int64)
+    scope_state = parent.add_state()
+    entry, exit_node = scope_state.add_map("outer", {"ii": "0:2"})
+    inner = scope_state.add_tasklet("dummy", set(), {"o"}, "o = 1")
+    scope_state.add_nedge(entry, inner, dace.Memlet())
+    scope_state.add_nedge(inner, exit_node, dace.Memlet())
+    wrapper = dace.SDFG("bmm_scope_wrapper")
+    scope_calls: list = []
+
+    def scope_counting(self, node_arg, *args, **kwargs):
+        if self is scope_state and node_arg is inner:
+            scope_calls.append(1)
+        return orig(self, node_arg, *args, **kwargs)
+
+    with patch.object(SDFGState, "symbols_defined_at", scope_counting):
+        _declare_wrapper_symbols(
+            wrapper, scope_state, inner, [dace.symbol("N"), dace.symbol("ii"), dace.symbol("N") + 1]
+        )
+    assert scope_calls == [], f"scope exclusion still queried defined {len(scope_calls)} times"
+    assert "N" in wrapper.symbols, f"N missing from {sorted(wrapper.symbols)}"
+    assert "ii" not in wrapper.symbols, f"scope param leaked into {sorted(wrapper.symbols)}"
+
+
 if __name__ == "__main__":
     test_products_beside_others_on_the_team_inline_up_to_sixteen_cubed()
     test_symbolic_products_dispatch_small_and_large_shapes()
@@ -662,3 +716,47 @@ if __name__ == "__main__":
     test_batchmm_4d_broadcast_lhs("MKL", dace.float64)
     test_batchmm_4d_broadcast_lhs("cuBLAS", dace.float32)
     test_batchmm_4d_broadcast_lhs("cuBLAS", dace.float64)
+    test_batchmm("OpenBLAS", dace.float32)
+    test_batchmm("OpenBLAS", dace.float64)
+    test_batchmm_broadcast_rhs("OpenBLAS", dace.float32)
+    test_batchmm_broadcast_rhs("OpenBLAS", dace.float64)
+    test_batchmm_broadcast_lhs("OpenBLAS", dace.float32)
+    test_batchmm_broadcast_lhs("OpenBLAS", dace.float64)
+    test_batchmm_4d("OpenBLAS", dace.float32)
+    test_batchmm_4d("OpenBLAS", dace.float64)
+    test_batchmm_4d_broadcast_rhs("OpenBLAS", dace.float32)
+    test_batchmm_4d_broadcast_rhs("OpenBLAS", dace.float64)
+    test_batchmm_4d_broadcast_lhs("OpenBLAS", dace.float32)
+    test_batchmm_4d_broadcast_lhs("OpenBLAS", dace.float64)
+    test_batchmm_complex_mkl(dace.complex64, 1e-5)
+    test_batchmm_complex_mkl(dace.complex128, 1e-12)
+    test_batchmm_alpha("pure", dace.float32)
+    test_batchmm_alpha("pure", dace.float64)
+    test_batchmm_alpha("rowwise", dace.float64)
+    test_batchmm_alpha("MKL", dace.float32)
+    test_batchmm_alpha("MKL", dace.float64)
+    test_batchmm_alpha("OpenBLAS", dace.float32)
+    test_batchmm_alpha("OpenBLAS", dace.float64)
+    test_batchmm_alpha_complex("pure", dace.complex64, 1e-5)
+    test_batchmm_alpha_complex("pure", dace.complex128, 1e-12)
+    test_batchmm_alpha_complex("MKL", dace.complex64, 1e-5)
+    test_batchmm_alpha_complex("MKL", dace.complex128, 1e-12)
+    test_batchmm_alpha_complex("OpenBLAS", dace.complex64, 1e-5)
+    test_batchmm_alpha_complex("OpenBLAS", dace.complex128, 1e-12)
+    test_batchmm_beta("pure", dace.float64, 0.0)
+    test_batchmm_beta("pure", dace.float64, 1.0)
+    test_batchmm_beta("pure", dace.float64, 0.5)
+    test_batchmm_beta("rowwise", dace.float64, 0.0)
+    test_batchmm_beta("rowwise", dace.float64, 1.0)
+    test_batchmm_beta("rowwise", dace.float64, 0.5)
+    test_batchmm_beta("MKL", dace.float64, 0.0)
+    test_batchmm_beta("MKL", dace.float64, 1.0)
+    test_batchmm_beta("MKL", dace.float64, 0.5)
+    test_batchmm_beta("OpenBLAS", dace.float64, 0.0)
+    test_batchmm_beta("OpenBLAS", dace.float64, 1.0)
+    test_batchmm_beta("OpenBLAS", dace.float64, 0.5)
+    test_batchmm_beta("hipBLAS", dace.float64, 0.0)
+    test_batchmm_beta("hipBLAS", dace.float64, 1.0)
+    test_batchmm_beta("hipBLAS", dace.float64, 0.5)
+    test_batchmm_symbolic_alpha_pure()
+    test_bmm_nested_symbols_exclude_scope_and_skip_defined_query()

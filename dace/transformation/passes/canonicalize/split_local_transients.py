@@ -1,22 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
-"""Give each scope that owns a transient shared by name its own copy of it: each loop that rewrites the transient
-at the start of every iteration (below), and each top-level map scope that writes what it reads before reading it
-(:func:`split_map_scopes`).
-
-**Loops.** Give each loop that rewrites a transient at the start of every iteration its own copy of it.
-
-ICON's velocity tendencies sums each level into a scratch row in two level loops::
-
-    for jk: acc = 0; for n: acc += w(n, jk); z[:, jk] = acc
-    for jk: acc = 0; for n: acc += v(n, jk); z2[:, jk] = acc
-
-The frontend binds both ``acc`` to one container, so neither loop owns it: ``LoopToMap`` refuses each (every
-iteration writes the same elements of ``acc``), though no value crosses an iteration or a loop. When the first
-thing every iteration of a loop does to a transient is overwrite all of it (``ArrayFission`` needs every write to,
-the ``+=`` here does not), no value of it enters an iteration from before; when every access of the transient lies in
-such loops, none leaves one either. Each such loop then gets its own copy, which ``LoopToMap`` privatizes per
-iteration.
-"""
+"""Give each loop/map scope that owns a shared transient its own copy."""
 
 import copy
 from typing import Any
@@ -57,8 +40,7 @@ def owning_loop(loop: LoopRegion, sdfg: SDFG, name: str) -> bool:
 
 @explicit_cf_compatible
 class SplitLocalTransients(ppl.Pass):
-    """Rename a transient per loop that overwrites it at the start of each iteration, and per map scope that writes it
-    before reading it (module docstring)."""
+    """Rename a transient per loop that overwrites it at the start of each iteration, and per map scope that writes it before reading it (module docstring)."""
 
     CATEGORY: str = "Canonicalization"
 
@@ -165,8 +147,7 @@ def written_before_read(state: SDFGState, group: list[nodes.AccessNode]) -> bool
 
 
 def split_map_scopes(sdfg: SDFG) -> int:
-    """Map scopes: give each top-level map scope its own instance of a transient several scopes share by name, when
-    every scope writes what it reads before reading it."""
+    """Map scopes: give each top-level map scope its own instance of a transient several scopes share by name, when every scope writes what it reads before reading it."""
     groups: dict[str, dict[tuple[SDFGState, nodes.MapEntry], list[nodes.AccessNode]]] = {}
     unscoped: set[str] = set()
     for state in sdfg.states():

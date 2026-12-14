@@ -9,10 +9,12 @@ only a tile node reads or writes it; a tile node is one statement of the :class:
 
 import ast
 import contextlib
+import io
 import itertools
 import re
 import textwrap
-from collections.abc import Iterator
+import tokenize
+from collections.abc import Callable, Iterator
 from collections.abc import Set as AbstractSet
 from typing import NamedTuple
 
@@ -76,6 +78,7 @@ __all__ = [
     "SCANS",
     "TileStatement",
     "accumulates",
+    "code_only_sub",
     "combined",
     "element_at",
     "element_subsets",
@@ -132,6 +135,64 @@ IDENTITIES = {"+": "0", "*": "1", "min": "float('inf')", "max": "float('-inf')"}
 #: The dialect function of each reduction and inclusive scan over a tile.
 REDUCTIONS = {"+": "sum", "*": "prod", "min": "min", "max": "max"}
 SCANS = {"+": "cumsum", "*": "cumprod"}
+
+
+def code_only_sub(pattern: re.Pattern, replacement: str | Callable[[re.Match], str], text: str) -> str:
+    """Replace ``pattern`` by ``replacement`` only outside string literals and comments."""
+    if not text or pattern.search(text) is None:
+        return text
+    indents = [found.group(0) for line in text.splitlines() if (found := re.match(r"[ \t]*", line)) and line.strip()]
+    prefix = indents[0] if indents else ""
+    for indent in indents[1:]:
+        size = min(len(prefix), len(indent))
+        common = 0
+        while common < size and prefix[common] == indent[common]:
+            common += 1
+        prefix = prefix[:common]
+        if not prefix:
+            break
+    dedented = textwrap.dedent(text)
+    try:
+        tokens = list(tokenize.generate_tokens(io.StringIO(dedented).readline))
+    except (tokenize.TokenError, SyntaxError, IndentationError):
+        return text
+    offsets = [0]
+    for line in dedented.splitlines(keepends=True):
+        offsets.append(offsets[-1] + len(line))
+    shielded = (
+        tokenize.STRING,
+        tokenize.COMMENT,
+        getattr(tokenize, "FSTRING_START", -1),
+        getattr(tokenize, "FSTRING_MIDDLE", -1),
+        getattr(tokenize, "FSTRING_END", -1),
+        getattr(tokenize, "TSTRING_START", -1),
+        getattr(tokenize, "TSTRING_MIDDLE", -1),
+        getattr(tokenize, "TSTRING_END", -1),
+    )
+    protected: list[tuple[int, int]] = []
+    for token in tokens:
+        if token.type in shielded:
+            (first_row, first_col), (last_row, last_col) = token.start, token.end
+            if first_row - 1 < len(offsets) - 1 and last_row - 1 < len(offsets) - 1:
+                protected.append((offsets[first_row - 1] + first_col, offsets[last_row - 1] + last_col))
+    protected.sort()
+    merged: list[tuple[int, int]] = []
+    for start, end in protected:
+        if merged and start <= merged[-1][1]:
+            merged[-1] = (merged[-1][0], max(merged[-1][1], end))
+        else:
+            merged.append((start, end))
+    parts: list[str] = []
+    position = 0
+    for start, end in merged:
+        parts.append(pattern.sub(replacement, dedented[position:start]))
+        parts.append(dedented[start:end])
+        position = end
+    parts.append(pattern.sub(replacement, dedented[position:]))
+    replaced = "".join(parts)
+    if not prefix:
+        return replaced
+    return "\n".join(f"{prefix}{line}" if line.strip() else line for line in replaced.split("\n"))
 
 
 class Element(NamedTuple):
@@ -365,8 +426,8 @@ class KernelEmitter(Emitter):
 
     def line(self, text: str) -> None:
         for part in text.split("\n"):
-            part = FLOAT_CONSTANT.sub(lambda m: f'float("{m[1]}")', part)
-            super().line(HELPER_CALL.sub(lambda m: f"{self.dialect[HELPER_ALIASES.get(m[1], m[1])]}(", part))
+            part = code_only_sub(FLOAT_CONSTANT, lambda m: f'float("{m[1]}")', part)
+            super().line(code_only_sub(HELPER_CALL, lambda m: f"{self.dialect[HELPER_ALIASES.get(m[1], m[1])]}(", part))
             # The threads of a program run its scalar code alike, but one stores an element and another may load it:
             # a store into an array the kernel reads back is followed by a barrier (spgemm_hash's hash table)
             if self.dialect.stored_array(part) in self.rewritten:
@@ -945,10 +1006,15 @@ class KernelAccesses(ast.NodeTransformer):
         return True
 
     def visit_BinOp(self, node: ast.BinOp) -> ast.AST:
-        # A power of two in integer arithmetic (a doubling loop's ``2 ** b`` bound) is a shift: the dialect's power is
-        # floating-point and takes no literal base
-        shift = isinstance(node.op, ast.Pow) and isinstance(node.left, ast.Constant) and node.left.value == 2
-        shift = shift and self.integral(node)
+        # A power of two in integer arithmetic (a doubling loop's ``2 ** b`` bound, which SymPy may spell ``2.0 ** b``)
+        # is a shift: the dialect's power is floating-point and takes no literal base
+        shift = (
+            isinstance(node.op, ast.Pow)
+            and isinstance(node.left, ast.Constant)
+            and not isinstance(node.left.value, bool)
+            and node.left.value == 2
+            and self.integral(node.right)
+        )
         # A float literal is a double, which a DSL makes its default float against an integer (raman_fitting's
         # ``200.0 * i + 1200.0`` an fp32): it takes the double's type
         arithmetic = isinstance(node.op, (ast.Add, ast.Sub, ast.Mult, ast.Div))

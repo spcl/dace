@@ -14,8 +14,8 @@ import dace
 from dace.sdfg import nodes
 from dace.transformation.dataflow.map_interchange import MapInterchange
 from dace.transformation.passes.canonicalize import pipeline as canon
-from dace.transformation.passes.canonicalize.tracked_assumptions import tracked_assumptions
 from dace.transformation.passes.minimize_access_strides import UndecidableStride, stride_difference_sign
+from dace.transformation.tracked_assumptions import tracked_assumptions
 
 N = dace.symbol("N", dtype=dace.int64)
 V = dace.symbol("V", dtype=dace.int64)

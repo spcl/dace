@@ -47,10 +47,7 @@ def _binop_tasklet(tasklet: nodes.Tasklet, op: str) -> tuple[str, list[str]] | N
 
 @properties.make_properties
 class FuseMultiplyAdd(ppl.Pass):
-    """Fuse ``t = a*b ; d = t + c`` (single-use ``t``) into ``d = fma(a, b, c)``.
-
-    Off by default (1-ULP result change); gated on ``VectorizeConfig.fuse_multiply_add``,
-    runs before tasklets lower to tile ops."""
+    """Fuse ``t = a*b ; d = t + c`` into ``d = fma(a, b, c)`` (off by default: 1-ULP)."""
 
     CATEGORY: str = "Vectorization"
 

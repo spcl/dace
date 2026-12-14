@@ -1,10 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
-"""One iterator substitution shared by the iteration-domain normalizers.
-
-Every member of ticket 18 rewrites a domain (a ``Map`` range or a ``LoopRegion`` header) and then substitutes the old
-iterator by an expression of the new one everywhere the body reads it. Each member used to carry its own copy of that
-substitution; this module holds the single one the ``18-S`` tickets switch them to.
-"""
+"""One iterator substitution shared by the iteration-domain normalizers."""
 
 import sympy
 
@@ -24,21 +19,7 @@ def replace_node_properties(
     new_value: sympy.Basic,
     descend_into_nested_sdfgs: bool = True,
 ) -> None:
-    """``replace_properties_dict`` on ``node``, except a nested symbol mapping that binds ``old`` itself.
-
-    The per-file copies this helper replaces never touched ``symbol_mapping``: with a self-referential
-    rewrite (``i`` -> ``i + b``) the body reads the shifted ``old`` through the unchanged identity binding.
-    Rewriting the binding too counts the shift twice, once in the mapping and once in the body. A rename
-    (``old`` gone from the replacement) still rewrites every binding, as before.
-
-    :param node: The node whose properties read ``old``.
-    :param repl: ``old`` to replacement, as source strings.
-    :param symrepl: ``old`` to replacement, as symbolic expressions.
-    :param sdfg: The SDFG declaring the replacement's symbols, for typed re-minting.
-    :param old: The iterator to replace.
-    :param new_value: What ``old`` reads as now.
-    :param descend_into_nested_sdfgs: Whether a self-bound mapping is kept (deep mode); shallow callers rewrite it.
-    """
+    """``replace_properties_dict`` on ``node``, except a nested symbol mapping that binds ``old`` itself."""
     saved: sympy.Basic | None = None
     binds_old = (
         descend_into_nested_sdfgs
@@ -60,21 +41,7 @@ def replace_iterator(
     new_value: sympy.Basic,
     descend_into_nested_sdfgs: bool = True,
 ) -> None:
-    """Replace iterator ``old`` by ``new_value`` everywhere the body of ``scope`` reads it.
-
-    Rewritten: memlets (both subsets), tasklet code, interstate edges (right-hand sides and conditions, never the
-    assigned keys), nested symbol maps, and the map ranges, loop headers and branch conditions nested below ``scope``.
-    Kept: ``scope``'s own range or loop header (the caller owns the domain rewrite) and every data descriptor
-    (scope-local members move those themselves once they proved the descriptors are scope-local).
-    With ``descend_into_nested_sdfgs=False`` a nested SDFG is rewritten only through its node properties
-    (symbol mapping included, self-bound guard bypassed) and its interior is left alone, as untile requires.
-
-    :param scope: The loop whose body, or the map entry whose scope, reads ``old``.
-    :param state: The state holding ``scope`` for a map, ``None`` for a loop.
-    :param old: The iterator to replace.
-    :param new_value: What ``old`` reads as now, e.g. ``i + b`` once a rebase moved the begin into the body.
-    :param descend_into_nested_sdfgs: Whether to substitute inside nested SDFGs below ``scope``.
-    """
+    """Replace iterator ``old`` by ``new_value`` everywhere the body of ``scope`` reads it."""
     repl = {old: symstr(new_value)}
     symrepl = {pystr_to_symbolic(old): new_value}
     if isinstance(scope, LoopRegion):
@@ -104,15 +71,7 @@ def replace_in_region_body(
     new_value: sympy.Basic,
     descend_into_nested_sdfgs: bool = True,
 ) -> None:
-    """Substitute ``old`` by ``new_value`` in the body of ``cfg``, never in ``cfg``'s own header or descriptors.
-
-    :param cfg: The region whose body reads ``old``.
-    :param repl: ``old`` to replacement, as source strings (for code and interstate edges).
-    :param symrepl: ``old`` to replacement, as symbolic expressions (for subsets and properties).
-    :param old: The iterator to replace.
-    :param new_value: What ``old`` reads as now.
-    :param descend_into_nested_sdfgs: Whether to substitute inside nested SDFGs below ``cfg``.
-    """
+    """Substitute ``old`` by ``new_value`` in the body of ``cfg``, never in ``cfg``'s own header or descriptors."""
     for edge in cfg.all_interstate_edges(recursive=True):
         edge.data.replace_dict(repl, replace_keys=False)
     for region in cfg.all_control_flow_regions(recursive=True):
@@ -139,14 +98,7 @@ def replace_in_sdfg_states(
     old: str,
     new_value: sympy.Basic,
 ) -> None:
-    """Substitute ``old`` by ``new_value`` in every state of ``sdfg``, its descriptors untouched.
-
-    :param sdfg: The SDFG whose states read ``old``.
-    :param repl: ``old`` to replacement, as source strings (for code and interstate edges).
-    :param symrepl: ``old`` to replacement, as symbolic expressions (for subsets and properties).
-    :param old: The iterator to replace.
-    :param new_value: What ``old`` reads as now.
-    """
+    """Substitute ``old`` by ``new_value`` in every state of ``sdfg``, its descriptors untouched."""
     for block in sdfg.states():
         replace_in_state_nodes(block, repl, symrepl, old, new_value)
 
@@ -159,15 +111,7 @@ def replace_in_state_nodes(
     new_value: sympy.Basic,
     descend_into_nested_sdfgs: bool = True,
 ) -> None:
-    """Substitute ``old`` by ``new_value`` in the nodes and memlets of one state.
-
-    :param block: The state whose nodes and memlets read ``old``.
-    :param repl: ``old`` to replacement, as source strings (for code and interstate edges).
-    :param symrepl: ``old`` to replacement, as symbolic expressions (for subsets and properties).
-    :param old: The iterator to replace.
-    :param new_value: What ``old`` reads as now.
-    :param descend_into_nested_sdfgs: Whether a self-bound mapping is kept (deep mode); shallow callers rewrite it.
-    """
+    """Substitute ``old`` by ``new_value`` in the nodes and memlets of one state."""
     for node in block.nodes():
         replace_node_properties(node, repl, symrepl, block.sdfg, old, new_value, descend_into_nested_sdfgs)
     for edge in block.edges():
@@ -180,21 +124,7 @@ def replace_subset_expressions(
     repl: dict[sympy.Basic, sympy.Basic],
     saved: list[tuple[subsets.Range, list, list]] | None = None,
 ) -> None:
-    """Replace whole expressions in the ``Range`` memlet subsets of ``state`` by ``repl``.
-
-    The expression-keyed counterpart of :func:`replace_iterator`, for a rewrite whose key is not an iterator
-    name but a whole subexpression (a wrapping ``Mod(arg, m)`` folding to its affine band ``arg - t*m``): every
-    ``Range`` subset and other-subset of every memlet in ``state``, in edge order, has ``repl`` substituted in
-    its ranges and tile sizes (``Range.replace``). Nothing else is touched -- no volumes, tasklet code,
-    interstate edges or descriptors -- and a non-``Range`` subset is skipped. An empty ``repl`` changes
-    nothing.
-
-    :param state: The state whose memlet subsets read the expressions.
-    :param repl: Whole expression to its replacement, as symbolic expressions.
-    :param saved: When given, receives ``(subset, ranges, tile_sizes)`` -- copies of what a subset held --
-        immediately before each occurrence is rewritten, so a probing caller can put the subsets back. A
-        subset shared by two memlets is captured (and rewritten) once per occurrence, in edge order.
-    """
+    """Replace whole expressions in the ``Range`` memlet subsets of ``state`` by ``repl``."""
     if not repl:
         return
     for edge in state.edges():

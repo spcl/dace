@@ -29,7 +29,7 @@ loop passes see one form, and LoopToMap lifts them back later. Find out why at `
 1. List which later passes need loops and would miss maps: candidates are the recognizers (they match `LoopRegion`
    via `candidate_loops`) and loop distribution.
 2. For each, check whether it can take a map as a loop whose iterations are known independent (a map IS a parallel
-   loop). The recognizers' `perfect_nest` already accepts maps in places (`nest_to_contraction.py` handles map nests).
+   loop). The recognizers' `perfect_nest` already accepts maps in places (`library_contraction` in `contraction.py` handles map nests).
 3. Lower only the maps those passes would rewrite (a map whose body has a carried accumulator via WCR, or a nest a
    recognizer matches), not every map.
 
@@ -91,10 +91,25 @@ The 10 maps-again: the 2 in-pipeline round trips above, plus 8 test-driven round
 and 6 × `move_if_into_loop_and_map_symmetric` guard-map tests (each `single_state_body_N_map`).
 
 Read for the owner: where the round trip is exercised, every lowered loop comes back as a map (10/10,
-2/2 through the pipeline stage). Whether most production lowers come back unchanged needs the second
-half of this ticket — the bench sweep (`tools/fire_profile.py` over the kernel subset on ault, per-kernel
-`MapToForLoop` fires vs `LoopToMap` lifts) — which still needs an ault run per section 4 and was not
-run from here.
+2/2 through the pipeline stage). Whether most production lowers come back unchanged was answered by the Ault bench
+sweep below.
+
+### Bench-sweep census (18-A, 12-13, Ault job `936693`)
+
+Method: ran `ticket-18a-loop-census/ault_census.sh` on Ault (`ault18`, job `936693`) covering all 24
+`MapToForLoop`-referencing test files (345 tests) and a 64-shard sweep over `poly,tsvc,tsvc25,automata` and
+`loop_level_reasoning,scientific_computing` (`--limit 1200` per kernel). 63/64 sweep shards completed before the 4 h
+job wall-time limit (shard 0 timed out on a single long kernel); the companion 64/64-shard `fire_profile.py` sweep in
+the same job recorded 7,516 `MapToForLoop` fires across 131 kernels (458.8 s).
+
+| Scope | `lowers` | `maps` | `stayed` | `other` | `unrolled` | `fused` | `lifts` |
+|---|---|---|---|---|---|---|---|
+| 24 test files (345 tests) | 156 (8 pipeline / 148 direct) | 16 (8 at canon end) | 133 (0 at canon end) | 1 | 0 | 6 | 142 |
+| Bench sweep (63/64 shards) | 7,520 | 2,687 (35.7%) | 4,710 (62.6%) | 123 (1.6%) | 0 | 0 | 4,101 |
+
+**Decision (18-A closed)**: Only 35.7% of lowered maps on the production benchmark sweep return as maps; **62.6%
+(4,710 / 7,520)** stay as loops or are consumed by loop-level passes. `MapToForLoop` is therefore **explicitly
+retained** in `CanonicalizationPipeline` rather than removed or speculatively narrowed.
 
 ## Design for the rest
 
@@ -133,5 +148,11 @@ SplitFlatIterators, RerollUnrolledLoops, UntileLoops/UntileMaps (keep both class
 
 ## Done when
 
-MapToForLoop fires only on maps a later recognizer uses, one domain-normalization stage, sweep: same maps after
-canonicalize per kernel, equal outputs, canonicalize time lower.
+One `NormalizeIterationDomains` implementation owns the shared domain rewrites. Timed single-member stages remain
+where their consumers require them: early negative-stride normalization before simplification, reroll immediately
+before/after distribution, modulo-band segmentation before the first lift, and map untiling after fusion.
+`NormalizeLoopsAndMaps`/`NormalizeStridedMaps` remain the separate unit-stride normal form used by fusion alignment
+and vectorization. Combining these distinct modes into one stage would not remove duplicate implementations and is
+therefore not an acceptance criterion. `MapToForLoop` is explicitly retained per the 18-A Ault census above (62.6%
+of lowered maps stay loops on the production sweep). Final sweep: same maps after canonicalize per kernel, equal
+outputs, canonicalize time no worse.

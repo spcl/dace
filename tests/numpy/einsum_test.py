@@ -138,7 +138,7 @@ def test_einsum_libnode():
 
 
 def test_lift_einsum():
-    from dace.transformation.dataflow import LiftEinsum
+    from dace.transformation.passes.canonicalize.idiom_recognition.lift_contractions import LiftContractions
 
     N = dace.symbol("N")
     M = dace.symbol("M")
@@ -156,7 +156,7 @@ def test_lift_einsum():
         return C
 
     sdfg = tester.to_sdfg(simplify=True)
-    assert sdfg.apply_transformations(LiftEinsum) == 1
+    assert (LiftContractions(after_fusion="cpu").apply_pass(sdfg, {}) or 0) == 1
 
     A = np.random.rand(20, 21)
     B = np.random.rand(21, 22)
@@ -165,7 +165,7 @@ def test_lift_einsum():
 
 def test_lift_einsum_mttkrp():
     from dace.libraries.blas.nodes.einsum import Einsum
-    from dace.transformation.dataflow import LiftEinsum
+    from dace.transformation.passes.canonicalize.idiom_recognition.lift_contractions import LiftContractions
 
     @dace.program
     def tester(A, B, C, D):
@@ -183,7 +183,7 @@ def test_lift_einsum_mttkrp():
     D = np.zeros((10, 8))
 
     sdfg = tester.to_sdfg(A, B, C, D, simplify=True)
-    assert sdfg.apply_transformations(LiftEinsum) == 1
+    assert (LiftContractions(after_fusion="cpu").apply_pass(sdfg, {}) or 0) == 1
     for node, _ in sdfg.all_nodes_recursive():
         if isinstance(node, Einsum):
             assert node.einsum_str == "ijk,jl,kl->il"
@@ -194,7 +194,7 @@ def test_lift_einsum_mttkrp():
 
 def test_lift_einsum_reduce():
     from dace.libraries.standard.nodes.reduce import Reduce
-    from dace.transformation.dataflow import LiftEinsum
+    from dace.transformation.passes.canonicalize.idiom_recognition.lift_contractions import LiftContractions
 
     @dace.program
     def tester(A, B):
@@ -204,12 +204,12 @@ def test_lift_einsum_reduce():
     B = np.random.rand(1)
 
     sdfg = tester.to_sdfg(A, B, simplify=True)
-    # A reduction has one operand, so LiftEinsum leaves its expansion alone: it stays a Reduce.
+    # A reduction has one operand, so LiftContractions leaves its expansion alone: it stays a Reduce.
     rnode = next(node for node, _ in sdfg.all_nodes_recursive() if isinstance(node, Reduce))
     assert rnode.axes is None
 
     sdfg.expand_library_nodes()
-    assert sdfg.apply_transformations(LiftEinsum) == 0
+    assert (LiftContractions(after_fusion="cpu").apply_pass(sdfg, {}) or 0) == 0
 
     sdfg(A, B)
     assert np.allclose(B, np.einsum("ijk->", A))
@@ -217,7 +217,7 @@ def test_lift_einsum_reduce():
 
 def test_lift_einsum_reduce_partial():
     from dace.libraries.standard.nodes.reduce import Reduce
-    from dace.transformation.dataflow import LiftEinsum
+    from dace.transformation.passes.canonicalize.idiom_recognition.lift_contractions import LiftContractions
 
     @dace.program
     def tester(A, B):
@@ -227,12 +227,12 @@ def test_lift_einsum_reduce_partial():
     B = np.random.rand(10, 9)
 
     sdfg = tester.to_sdfg(A, B, simplify=True)
-    # A reduction has one operand, so LiftEinsum leaves its expansion alone: it stays a Reduce.
+    # A reduction has one operand, so LiftContractions leaves its expansion alone: it stays a Reduce.
     rnode = next(node for node, _ in sdfg.all_nodes_recursive() if isinstance(node, Reduce))
     assert tuple(rnode.axes) == (1,)
 
     sdfg.expand_library_nodes()
-    assert sdfg.apply_transformations(LiftEinsum) == 0
+    assert (LiftContractions(after_fusion="cpu").apply_pass(sdfg, {}) or 0) == 0
 
     sdfg(A, B)
     assert np.allclose(B, np.einsum("ijk->ik", A))
@@ -240,7 +240,7 @@ def test_lift_einsum_reduce_partial():
 
 def test_lift_einsum_outerproduct():
     from dace.libraries.blas.nodes.einsum import Einsum
-    from dace.transformation.dataflow import LiftEinsum
+    from dace.transformation.passes.canonicalize.idiom_recognition.lift_contractions import LiftContractions
 
     @dace.program
     def tester(A, B):
@@ -258,7 +258,7 @@ def test_lift_einsum_outerproduct():
 
     sdfg = tester.to_sdfg(A, B, simplify=True)
     sdfg.expand_library_nodes()
-    assert sdfg.apply_transformations(LiftEinsum) == 1
+    assert (LiftContractions(after_fusion="cpu").apply_pass(sdfg, {}) or 0) == 1
     for node, _ in sdfg.all_nodes_recursive():
         if isinstance(node, Einsum):
             assert node.einsum_str == "i,j->ji"
@@ -268,7 +268,7 @@ def test_lift_einsum_outerproduct():
 
 def test_lift_einsum_beta():
     from dace.libraries.blas.nodes.einsum import Einsum
-    from dace.transformation.dataflow import LiftEinsum
+    from dace.transformation.passes.canonicalize.idiom_recognition.lift_contractions import LiftContractions
 
     @dace.program
     def tester(A, B):
@@ -287,7 +287,7 @@ def test_lift_einsum_beta():
 
     sdfg = tester.to_sdfg(A, B, simplify=True)
     sdfg.expand_library_nodes()
-    assert sdfg.apply_transformations(LiftEinsum) == 1
+    assert (LiftContractions(after_fusion="cpu").apply_pass(sdfg, {}) or 0) == 1
     for node, _ in sdfg.all_nodes_recursive():
         if isinstance(node, Einsum):
             assert node.einsum_str == "ij,jk->ik"
@@ -300,7 +300,7 @@ def test_lift_einsum_beta():
 @pytest.mark.parametrize("symbolic_alpha", (False, True))
 def test_lift_einsum_alpha_beta(symbolic_alpha):
     from dace.libraries.blas.nodes.einsum import Einsum
-    from dace.transformation.dataflow import LiftEinsum
+    from dace.transformation.passes.canonicalize.idiom_recognition.lift_contractions import LiftContractions
 
     alph = dace.symbol("alph") if symbolic_alpha else 2
 
@@ -320,16 +320,15 @@ def test_lift_einsum_alpha_beta(symbolic_alpha):
 
     sdfg = tester.to_sdfg(A, B, simplify=True)
     sdfg.expand_library_nodes()
-    assert sdfg.apply_transformations(LiftEinsum) == 1
+    assert (LiftContractions(after_fusion="cpu").apply_pass(sdfg, {}) or 0) == 1
     for node, _ in sdfg.all_nodes_recursive():
         if isinstance(node, Einsum):
             assert node.einsum_str == "ij,jk->ik"
             assert node.alpha == alph
             assert symbolic.equal_valued(1, node.beta)
 
-    if not symbolic_alpha:
-        C = 1 + 2 * A @ B
-        assert np.allclose(sdfg(A, B), C)
+    C = 1 + 2 * A @ B
+    assert np.allclose(sdfg(A, B, **({"alph": 2} if symbolic_alpha else {})), C)
 
 
 def test_rowwise_dot():
@@ -402,7 +401,7 @@ def test_einsum_dot_node(beta):
     """A directly-constructed scalar-output ``i,i->`` Einsum node expands to a stride-aware DDOT
     (a ``Dot`` node), NOT the degenerate 1x1 GEMM the contraction path emits (illegal ``lda=1``
     for a strided operand -> silently dropped contraction). Covers the ``SpecializeEinsum`` dot
-    path that ``LiftEinsum`` deliberately no longer produces: ``out = alpha*dot(x,y) +
+    path that ``LiftContractions`` deliberately no longer produces: ``out = alpha*dot(x,y) +
     beta*out_prior``."""
     from dace.libraries.blas.nodes.einsum import Einsum
 
@@ -478,7 +477,7 @@ def test_a_packed_several_subscript_dot_expands_to_one_flat_dot(beta):
 )
 def test_one_operand_einsum_node(spec, in_shape, out_shape, in_subset, out_subset):
     """A directly-constructed one-operand Einsum (copy, transpose, reduction) computes what numpy does, on a full
-    and on an offset range. LiftEinsum never produces one, so this is the only coverage of that expansion path."""
+    and on an offset range. LiftContractions never produces one, so this is the only coverage of that expansion path."""
     from dace.libraries.blas.nodes.einsum import Einsum
 
     sdfg = dace.SDFG("one_operand_einsum")
@@ -505,9 +504,9 @@ def test_one_operand_einsum_node(spec, in_shape, out_shape, in_subset, out_subse
 
 
 def test_lift_einsum_leaves_a_copy_map_alone():
-    """``y[i] = z[i]`` is a copy, not a contraction: LiftEinsum leaves the map for the copy passes."""
+    """``y[i] = z[i]`` is a copy, not a contraction: LiftContractions leaves the map for the copy passes."""
     from dace.libraries.blas.nodes.einsum import Einsum
-    from dace.transformation.dataflow import LiftEinsum
+    from dace.transformation.passes.canonicalize.idiom_recognition.lift_contractions import LiftContractions
 
     sdfg = dace.SDFG("lift_einsum_copy")
     sdfg.add_array("y", [10], dace.float64)
@@ -520,7 +519,7 @@ def test_lift_einsum_leaves_a_copy_map_alone():
         {"__out": dace.Memlet("y[i]")},
         external_edges=True,
     )
-    assert sdfg.apply_transformations(LiftEinsum) == 0
+    assert (LiftContractions(after_fusion="cpu").apply_pass(sdfg, {}) or 0) == 0
     assert not any(isinstance(n, Einsum) for n, parent in sdfg.all_nodes_recursive())
 
 
@@ -544,7 +543,7 @@ def test_matrix_vector_einsum_scratch_lives_where_its_output_lives():
     state.add_edge(state.add_read("x"), None, enode, "b", dace.Memlet("x"))
     state.add_edge(enode, "out", state.add_write("y"), None, dace.Memlet("y"))
 
-    enode.expand(sdfg, state)
+    enode.expand(state)
 
     scratch = [desc for _, name, desc in sdfg.arrays_recursive() if name.endswith("_gemv")]
     assert len(scratch) == 1, "the matrix-vector einsum did not lower to GEMV plus a beta fold"
@@ -564,6 +563,8 @@ def test_einsum_shape_check_equalizes_symbols():
     assert not symbolic.inequal_symbols(wide, narrow)
 
     sdfg = dace.SDFG("einsum_symbol_instances")
+    # Hand-built omission: shapes use ESN but the fixture never declares it; declare with actual provenance.
+    sdfg.add_symbol(wide)
     sdfg.add_array("A", [rows, wide], dace.float64)
     sdfg.add_array("v", [narrow], dace.float64)
     sdfg.add_array("out", [rows], dace.float64)
@@ -712,7 +713,7 @@ def test_an_accumulating_contraction_whose_output_interleaves_the_operands_folds
     state.add_edge(state.add_read("A"), None, enode, "a", dace.Memlet("A"))
     state.add_edge(state.add_read("B"), None, enode, "b", dace.Memlet("B"))
     state.add_edge(enode, "out", state.add_write("C"), None, dace.Memlet("C"))
-    enode.expand(sdfg, state)
+    enode.expand(state)
 
     assert "TensorTranspose" in contraction_nodes(sdfg)
     assert not any(e.data.wcr for e, _ in sdfg.all_edges_recursive() if isinstance(e.data, dace.Memlet))
@@ -771,7 +772,7 @@ def test_an_interleaving_contraction_of_device_tensors_keeps_its_product_on_the_
     state.add_edge(state.add_read("A"), None, enode, "a", dace.Memlet("A"))
     state.add_edge(state.add_read("B"), None, enode, "b", dace.Memlet("B"))
     state.add_edge(enode, "out", state.add_write("C"), None, dace.Memlet("C"))
-    enode.expand(sdfg, state)
+    enode.expand(state)
 
     tensors = {name: desc.storage for _, name, desc in sdfg.arrays_recursive() if len(desc.shape) == 4}
     assert "TensorTranspose" in contraction_nodes(sdfg)
@@ -820,11 +821,46 @@ def test_a_nest_reads_a_repeated_operand_once_per_term() -> None:
     assert np.allclose(triple, np.einsum("dkl,blq,dqp->bkp", B, I, B))
 
 
+def test_einsum_specialize_declares_only_used_symbols_with_assumptions():
+    """Both einsum expansions reuse the parent's symbols through the gemv helper: an unused
+    ``EXTRA_UNUSED`` parent symbol stays out of the nested SDFG and a used positive ``N``
+    keeps the parent's predicates."""
+    from dace.libraries.blas.nodes.einsum import Einsum, ExpandEinsumCUDABlock, SpecializeEinsum
+
+    N = dace.symbol("N", dace.int64, positive=True)
+    P = dace.symbol("EXTRA_UNUSED", dace.int64)
+    sdfg = dace.SDFG("einsum_unused_symbol")
+    sdfg.add_symbol(N)
+    sdfg.add_symbol(P)
+    sdfg.add_array("A", [N, N], dace.float64)
+    sdfg.add_array("B", [N, N], dace.float64)
+    sdfg.add_array("C", [N, N], dace.float64)
+    state = sdfg.add_state()
+    enode = Einsum("einsum")
+    enode.einsum_str = "ij,jk->ik"
+    enode.in_connectors = {"a": None, "b": None}
+    enode.out_connectors = {"out": None}
+    state.add_node(enode)
+    state.add_edge(state.add_read("A"), None, enode, "a", dace.Memlet("A"))
+    state.add_edge(state.add_read("B"), None, enode, "b", dace.Memlet("B"))
+    state.add_edge(enode, "out", state.add_write("C"), None, dace.Memlet("C"))
+    nested = SpecializeEinsum.expansion(enode, state, sdfg)
+    assert "EXTRA_UNUSED" not in nested.symbols, f"unused leaked into {sorted(nested.symbols)}"
+    assert "N" in nested.symbols, f"N missing from {sorted(nested.symbols)}"
+    assert nested.symbol_repo.params.predicates.get("N") == sdfg.symbol_repo.params.predicates.get("N")
+    nested_block = ExpandEinsumCUDABlock.expansion(enode, state, sdfg)
+    assert "EXTRA_UNUSED" not in nested_block.symbols, f"unused leaked into {sorted(nested_block.symbols)}"
+    assert "N" in nested_block.symbols, f"N missing from {sorted(nested_block.symbols)}"
+    assert nested_block.symbol_repo.params.predicates.get("N") == sdfg.symbol_repo.params.predicates.get("N")
+
+
 if __name__ == "__main__":
     test_a_packed_several_subscript_dot_expands_to_one_flat_dot(0.0)
     test_a_packed_several_subscript_dot_expands_to_one_flat_dot(1.0)
     test_an_interleaving_contraction_of_device_tensors_keeps_its_product_on_the_device()
     test_general_einsum()
+    test_an_einsum_of_real_and_complex_operands_is_complex("abi,ab->ai")
+    test_an_einsum_of_real_and_complex_operands_is_complex("ijou,aj,au,ao->ai")
     test_matmul()
     test_batch_matmul()
     test_opteinsum_sym()
@@ -843,8 +879,16 @@ if __name__ == "__main__":
     test_batched_dot_4d()
     test_batched_dot_in_loop()
     test_c_transposed()
+    test_einsum_dot_node(0.0)
+    test_einsum_dot_node(1.0)
+    test_one_operand_einsum_node("i->i", [8], [8], "0:8", "0:8")
+    test_one_operand_einsum_node("i->i", [8], [8], "2:7", "1:6")
+    test_one_operand_einsum_node("ij->ji", [4, 6], [6, 4], "0:4, 0:6", "0:6, 0:4")
+    test_one_operand_einsum_node("ij->i", [4, 6], [4], "0:4, 0:6", "0:4")
+    test_one_operand_einsum_node("ijk->", [3, 4, 5], [1], "0:3, 0:4, 0:5", "0")
     test_einsum_shape_check_equalizes_symbols()
     test_lift_einsum_leaves_a_copy_map_alone()
+    test_matrix_vector_einsum_scratch_lives_where_its_output_lives()
     test_contraction_with_summed_indices_in_different_orders_matches_numpy()
     test_a_contraction_in_no_gemm_order_transposes_the_small_operand()
     test_a_three_operand_contraction_step_matches_numpy()
@@ -853,3 +897,4 @@ if __name__ == "__main__":
     test_a_broadcast_product_under_a_shared_index_needs_no_transpose()
     test_a_three_operand_contraction_whose_path_step_is_not_a_pair()
     test_a_nest_reads_a_repeated_operand_once_per_term()
+    test_einsum_specialize_declares_only_used_symbols_with_assumptions()

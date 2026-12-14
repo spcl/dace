@@ -1,59 +1,9 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
-"""Pass that rewrites non-canonical WCR shapes inside map-body NestedSDFGs.
+"""Rewrite non-canonical WCR shapes inside map-body NestedSDFGs to codegen-supported form.
 
-Two shapes are handled:
-
-* **Write-only scalar reduction.** The DaCe frontend emits a masked/nested scalar
-  reduction as a WCR edge that lands *inside* a :class:`~dace.sdfg.nodes.NestedSDFG`
-  body, writing a **write-only** output connector, while the
-  ``NestedSDFG -> MapExit`` edge for that connector is a *plain* copy (no WCR).
-  Codegen lowers the in-body WCR into an ``reduce_atomic`` through the write-only
-  output pointer -- correct on its own, but downstream canonicalization passes
-  (``WCRToAugAssign`` severs the atomic; ``MapFusionVertical`` double-counts it)
-  mangle this shape.
-
-* **Read-write redundant interior WCR (TSVC s212).** An in-place aug-assign such as
-  ``b[i] += data[i]`` can be encoded with ``oc`` as both an input and output
-  connector, a scalar WCR edge into ``AccessNode(oc)`` inside the body, *and* a
-  redundant WCR on the ``NestedSDFG -> MapExit`` edge. Dropping the interior WCR
-  to plain loses the incoming ``b`` value; instead the pass rewrites the body to an
-  explicit plain read-modify-write ``oc_out = oc_in OP addend`` and removes the WCR
-  from the boundary.
-
-For each map-body :class:`~dace.sdfg.nodes.NestedSDFG` with a write-only output
-connector ``oc`` whose body contains a *scalar* WCR edge into a sink
-:class:`~dace.sdfg.nodes.AccessNode` named ``oc``, and whose ``NestedSDFG ->
-MapExit`` edge for ``oc`` is plain, the pass:
-
-1. Introduces a body-local transient ``_nnr_priv`` matching ``oc``'s descriptor,
-   seeded to the reduction op's identity in a state that dominates the WCR write,
-   redirects the WCR edge to accumulate into ``_nnr_priv``, then copies
-   ``_nnr_priv -> oc`` in a state that post-dominates the write. The connector now
-   carries a masked *addend* (the op identity where the guard is false).
-2. Places the reduction op as a WCR on the accumulator edge chain, sourced from a
-   per-iteration private :class:`~dace.sdfg.nodes.AccessNode` inserted between the
-   NestedSDFG output and the MapExit (a WCR left directly on the pointer-typed
-   ``NestedSDFG -> MapExit`` connector is dropped by the CPU codegen; see
-   :meth:`NormalizeWCR.source_from_access_nodes`). The outer accumulator is
-   already identity-seeded for the ``+`` kernels; for ``min`` / ``max`` a seed is
-   inserted only when one is missing.
-
-The read-write rewrite creates a fresh output connector ``_nnr_rwout_<oc>``,
-re-routes the addend through a body-local scratch, and inserts a plain tasklet that
-computes ``oc_out = oc_in OP addend``. The new output is write-only and the boundary
-edge becomes a plain copy, so the pass is idempotent.
-
-Then every WCR edge a NestedSDFG sources, or a Tasklet sources into a map exit, is
-sourced from an AccessNode instead
-(:meth:`NormalizeWCR.source_from_access_nodes`): a per-iteration private ``_wcr_priv``
-transient takes the producer's plain write and carries the WCR on. The CPU codegen
-drops a WCR on a NestedSDFG's pointer-typed output connector, and the reduction
-lowerings (OpenMP clause, tree reductions) read the ``AccessNode -[wcr]-> MapExit``
-partial. A Tasklet WCR into an access node is left alone: codegen resolves it on its
-scalar connector, and a private access node would only turn it into an accumulating copy.
-The same rewrite identity-seeds a fresh accumulator that is only ever WCR-written
-(:meth:`NormalizeWCR.seed_accumulator`).
-"""
+Handles write-only scalar reductions (seeded body-local accumulator plus AccessNode-sourced boundary WCR) and
+redundant read-write interior WCR (explicit plain read-modify-write). Refuses data-dependent multi-element scatter
+sinks and shapes with inner-only free symbols."""
 
 import copy
 from typing import Any
@@ -80,14 +30,12 @@ WCR_OP = {"+": "+", "-": "+", "*": "*", "min": "min", "max": "max", "or": "or", 
 
 
 def _op_from_wcr(wcr: str) -> str | None:
-    """The accumulation the WCR lambda performs (``+``/``*``/``min``/``max``/``or``/``and``; ``-`` accumulates like
-    ``+``), or ``None`` for any other reducer."""
+    """The accumulation the WCR lambda performs (``+``/``*``/``min``/``max``/``or``/``and``; ``-`` accumulates like ``+``), or ``None`` for any other reducer."""
     return WCR_OP.get(wcr_operator(wcr))
 
 
 def _binop_expr_from_wcr(wcr: str) -> str | None:
-    """The WCR lambda's operator, keeping ``-`` as subtraction (the aug-assign operator); ``None`` for any other
-    reducer than ``+ - * min max or and``."""
+    """The WCR lambda's operator, keeping ``-`` as subtraction (the aug-assign operator); ``None`` for any other reducer than ``+ - * min max or and``."""
     op = wcr_operator(wcr)
     return op if op in WCR_OP else None
 
@@ -104,10 +52,7 @@ def _rmw_tasklet_code(op: str) -> str:
 
 
 def accumulates_into(sd: SDFG, targets: set[str]) -> bool:
-    """True if ``sd`` -- or a NestedSDFG below it, reached by following the connector binding -- folds into one of
-    ``targets`` instead of plain-writing it: either a WCR edge accumulating onto the name, or any read of it (an
-    in-place read-modify-write). Membership-only: the answer is an order-independent OR over the subtree.
-    """
+    """True if ``sd`` -- or a NestedSDFG below it, reached by following the connector binding -- folds into one of ``targets`` instead of plain-writing it: either a WCR edge accumulating onto the name, or any read of it (an in-place read-modify-write)."""
     for ist in sd.states():
         for e in ist.edges():
             if e.data is None or e.data.is_empty():
@@ -151,30 +96,7 @@ def seed_of(op: str, dtype: dtypes.typeclass) -> Any:
 
 
 class NormalizeWCR(ppl.Pass):
-    """Normalize WCR into the codegen-supported shapes.
-
-    First the map-body NestedSDFG reductions (:meth:`normalize_nested_reductions`):
-    - Scalar reduction (``num_elements()==1``): masked in-nsdfg write-only WCR ->
-      seeded-body-local transient + WCR on the ``NestedSDFG -> MapExit ->
-      accumulator`` edge chain (see module docstring).
-    - Slice reduction (``num_elements()>1``, e.g. symm ``C[0:i,j] +=``): the nsdfg
-      traps a per-element scatter map whose ``X[k]`` single-element WCR only surfaces
-      as a slice at the boundary (the nsdfg is multi-state -> not inlinable).
-      ``_extract_slice_wcr`` clones that scatter map to the OUTER scope writing the
-      destination ``dest[k,...]`` single-element WCR directly (inputs recomposed
-      through the nsdfg boundary in the container's coordinates); the trapped nsdfg output
-      is redirected to a dead transient (DCE prunes). Yields the vectorizable
-      single-element form; a slice WCR is neither omp- nor tblock-reducible.
-
-    ``extract_slice_wcr`` gates the slice rewrite. It assumes the post-``LoopToMap``
-    structure (parallel outer map, per-element inner scatter). Run before ``LoopToMap``
-    -- as the current canonicalize ``normalize_reduction`` stage does -- it fires on a
-    partially-canonicalized body and is unsound, so canonicalize keeps it off until the
-    pipeline is reordered to run this pass after ``LoopToMap`` (per the WCR design). The
-    scalar rewrite is always on.
-
-    Then every WCR edge gets an AccessNode source (:meth:`source_from_access_nodes`).
-    """
+    """Normalize WCR into the codegen-supported shapes."""
 
     #: Validate the SDFG after a rewrite. Canonicalization turns it off and validates its own result once, when asked.
     validate: bool = True
@@ -366,21 +288,7 @@ class NormalizeWCR(ppl.Pass):
         return True
 
     def _write_runs_unconditionally_once(self, inner: SDFG, wcr_state: SDFGState, oc: str, wcr_edge) -> bool:
-        """True if the body WCR write of ``oc`` executes exactly once, unconditionally,
-        per NestedSDFG invocation -- so its accumulation can be surfaced to the boundary
-        WITHOUT a seeded body-local ``_nnr_priv`` (see :meth:`_rewrite_nsdfg_output`).
-
-        Requires (both, else the seeded path is the sound choice):
-
-        * No enclosing map, :class:`ConditionalBlock` or :class:`LoopRegion` between the write
-          and the NestedSDFG. A surviving ConditionalBlock means the reduction is
-          STILL masked (``PredicateMaskedReduction`` did not fold the guard into the
-          addend); an enclosing map or loop means the write fires several times per invocation.
-          In either case ``oc = addend`` (drop-WCR) would be wrong -- a masked lane would
-          execute unconditionally, or only the last loop write would survive.
-        * ``oc`` has no OTHER writer in the body: the single WCR write is its sole
-          definition, so dropping the WCR leaves exactly one plain write of ``oc``.
-        """
+        """True if the body WCR write of ``oc`` executes exactly once, unconditionally, per NestedSDFG invocation -- so its accumulation can be surfaced to the boundary WITHOUT a seeded body-local ``_nnr_priv`` (see :meth:`_rewrite_nsdfg_output`)."""
         # A write leaving a map fires once per iteration of that map.
         if isinstance(wcr_edge.src, nodes.ExitNode):
             return False
@@ -403,12 +311,7 @@ class NormalizeWCR(ppl.Pass):
         return True
 
     def _ensure_outer_seed(self, sdfg: SDFG, acc: str, op: str) -> None:
-        """Insert an identity seed of ``acc`` before its reduction, only if none exists.
-
-        A seed is any plain (non-WCR) write of ``acc`` reaching the accumulator; if the
-        accumulator is only ever WCR-written, a ``min`` / ``max`` reduction would start
-        from an uninitialized slot, so an identity-writing state is prepended.
-        """
+        """Insert an identity seed of ``acc`` before its reduction, only if none exists."""
         desc = sdfg.arrays.get(acc)
         if desc is None or not self.is_fresh_storage(sdfg, acc, desc):
             return
@@ -447,10 +350,7 @@ class NormalizeWCR(ppl.Pass):
         return name
 
     def _find_inner_scatter(self, inner: SDFG, oc: str) -> tuple | None:
-        """The inner ``(state, MapEntry, tasklet, out_conn, param)`` whose single-element
-        ``oc[param]`` WCR write aggregates to the slice output ``oc``. ``None`` unless the
-        producer is exactly one single-param per-element scatter map.
-        """
+        """The inner ``(state, MapEntry, tasklet, out_conn, param)`` whose single-element ``oc[param]`` WCR write aggregates to the slice output ``oc``."""
         for ist in inner.states():
             for tasklet in [n for n in ist.nodes() if isinstance(n, nodes.Tasklet)]:
                 for oe in ist.out_edges(tasklet):
@@ -469,12 +369,7 @@ class NormalizeWCR(ppl.Pass):
         return None
 
     def _extract_slice_wcr(self, state: SDFGState, nsdfg: nodes.NestedSDFG, oc: str) -> bool:
-        """Extract a trapped per-element scatter (slice-WCR output ``oc``) to the outer
-        scope as a single-element ``dest[...]`` WCR. Returns True on rewrite.
-
-        Detection is complete before any mutation: an unhandled shape returns False with
-        the graph untouched.
-        """
+        """Extract a trapped per-element scatter (slice-WCR output ``oc``) to the outer scope as a single-element ``dest[...]`` WCR."""
         out_edge = next((oe for oe in state.out_edges(nsdfg) if oe.src_conn == oc), None)
         if (
             out_edge is None
@@ -576,27 +471,7 @@ class NormalizeWCR(ppl.Pass):
         return True
 
     def _rewrite_readwrite_output(self, state: SDFGState, nsdfg: nodes.NestedSDFG, oc: str) -> bool:
-        """Rewrite a read-write output connector whose in-body scalar WCR is redundant
-        with a WCR on the ``NestedSDFG -> MapExit`` edge.
-
-        The shape is the one the frontend emits for an in-place aug-assign such as
-        ``b[i] += data[i]`` inside a map-body NestedSDFG: ``oc`` is both an input and an
-        output connector, the body WCRs into ``AccessNode(oc)``, and the boundary edge
-        also carries the same WCR. That double accumulation is wrong, so we:
-
-        1. Re-route the addend produced by the original source tasklet into a fresh
-           body-local transient ``_nnr_addend_<oc>``.
-        2. Read the incoming ``oc`` value and the addend into a new tasklet that emits
-           ``oc_out = oc OP addend`` as a *plain* write.
-        3. Write the result into a fresh output connector ``_nnr_rwout_<oc>`` and remove
-           the WCR from the boundary edge, so each iteration writes its fully-updated
-           element back.
-
-        The rewrite is only applied when the interior WCR is scalar, sourced from a
-        Tasklet, and uses a supported associative aug-assign op (``+``, ``-``, ``*``,
-        ``min``, ``max``). It is a no-op on a second run because the new output is
-        write-only and has no interior WCR.
-        """
+        """Rewrite a read-write output connector whose in-body scalar WCR is redundant with a WCR on the ``NestedSDFG -> MapExit`` edge."""
         if oc not in nsdfg.in_connectors or oc not in nsdfg.out_connectors:
             return False
 
@@ -697,10 +572,7 @@ class NormalizeWCR(ppl.Pass):
         return True
 
     def normalize_nested_reductions(self, sdfg: SDFG) -> int:
-        """Rewrite every map-body NestedSDFG reduction output (the write-only and read-write shapes).
-
-        :returns: The number of rewritten outputs.
-        """
+        """Rewrite every map-body NestedSDFG reduction output (the write-only and read-write shapes)."""
         total = 0
         for sd in sdfg.all_sdfgs_recursive():
             for state in sd.states():
@@ -709,11 +581,7 @@ class NormalizeWCR(ppl.Pass):
         return total
 
     def normalize_nested_node(self, state: SDFGState, nsdfg: nodes.NestedSDFG) -> int:
-        """Rewrite the reduction outputs of the map-body NestedSDFG ``nsdfg``; a pass nesting a map body after this
-        one ran calls it on the nest it makes.
-
-        :returns: The number of rewritten outputs.
-        """
+        """Rewrite the reduction outputs of the map-body NestedSDFG ``nsdfg``; a pass nesting a map body after this one ran calls it on the nest it makes."""
         if not isinstance(state.entry_node(nsdfg), nodes.MapEntry):
             return 0
         total = 0
@@ -734,8 +602,7 @@ class NormalizeWCR(ppl.Pass):
     def partial_source_descriptor(
         src: nodes.CodeNode, src_conn: str, target_desc: data.Data | None
     ) -> data.Data | None:
-        """The descriptor the private partial mirrors: a NestedSDFG's inner connector array, or a Scalar of the WCR
-        target's element type for a Tasklet (its out connectors stay uninferred)."""
+        """The descriptor the private partial mirrors: a NestedSDFG's inner connector array, or a Scalar of the WCR target's element type for a Tasklet (its out connectors stay uninferred)."""
         if isinstance(src, nodes.NestedSDFG):
             return src.sdfg.arrays.get(src_conn)
         if isinstance(src, nodes.Tasklet) and target_desc is not None:
@@ -760,8 +627,7 @@ class NormalizeWCR(ppl.Pass):
 
     @staticmethod
     def enclosing_map_params(state: SDFGState, e, scope: dict) -> set[str]:
-        """Parameters of every map enclosing ``e``'s source, plus the destination map's when ``e`` enters its exit.
-        ``scope`` is the state's pre-rewrite ``scope_dict()``."""
+        """Parameters of every map enclosing ``e``'s source, plus the destination map's when ``e`` enters its exit."""
         params: set[str] = set()
         node = scope.get(e.src)
         while node is not None:
@@ -773,9 +639,7 @@ class NormalizeWCR(ppl.Pass):
         return params
 
     def is_write_once_wcr(self, state: SDFGState, e, scope: dict) -> bool:
-        """True if the WCR writes a slot that varies with an enclosing (or destination) map parameter, not a fold into
-        one constant slot. Only such a fresh accumulator is identity-seeded: a constant-slot fold either has its own
-        init or continues a live value threaded in under another name (nussinov's ``_priv_table``)."""
+        """True if the WCR writes a slot that varies with an enclosing (or destination) map parameter, not a fold into one constant slot."""
         if e.data.subset is None:
             return False
         subsyms = {str(x) for x in e.data.subset.free_symbols}
@@ -785,23 +649,13 @@ class NormalizeWCR(ppl.Pass):
 
     @staticmethod
     def folds_into_multi_element_connector(src: nodes.NestedSDFG, src_conn: str, priv_desc: data.Data) -> bool:
-        """True if ``src``'s body folds into (WCR-writes or reads) a multi-element output connector ``src_conn``.
-
-        Such a connector is itself an accumulator the body only partly updates; a whole-buffer partial copies back
-        slots the iteration never wrote (unseeded). A single-element connector the body folds into is covered whole.
-        """
+        """True if ``src``'s body folds into (WCR-writes or reads) a multi-element output connector ``src_conn``."""
         if isinstance(priv_desc, data.Scalar):
             return False
         return accumulates_into(src.sdfg, {src_conn})
 
     def rewrite_wcr_sources(self, sdfg: SDFG, state: SDFGState, requests: dict[str, list]) -> int:
-        """Source every WCR edge of ``state`` a NestedSDFG writes, or a Tasklet writes into a map exit, from a fresh
-        private AccessNode; record each WCR destination in ``requests`` (``name -> [wcr, all write-once, writing
-        states]``) for seeding. A Tasklet WCR into an access node stays: codegen resolves it on its scalar
-        connector, and a private access node would only turn it into an accumulating copy.
-
-        :returns: The number of rewritten edges.
-        """
+        """Source every WCR edge of ``state`` a NestedSDFG writes, or a Tasklet writes into a map exit, from a fresh private AccessNode; record each WCR destination in ``requests`` (``name -> [wcr, all write-once, writing states]``) for seeding."""
         targets = [
             e
             for e in state.edges()
@@ -874,8 +728,7 @@ class NormalizeWCR(ppl.Pass):
 
     @staticmethod
     def plain_written(sd: SDFG) -> set[str]:
-        """Every name in ``sd`` an access node receives a plain (non-WCR) write into, a copy whose memlet names its
-        source included."""
+        """Every name in ``sd`` an access node receives a plain (non-WCR) write into, a copy whose memlet names its source included."""
         out: set[str] = set()
         for st in sd.states():
             for e in st.edges():
@@ -890,9 +743,7 @@ class NormalizeWCR(ppl.Pass):
 
     @staticmethod
     def is_fresh_storage(sd: SDFG, name: str, desc: data.Data) -> bool:
-        """``name`` is DaCe-owned scratch safe to seed: a transient, or an out-only nested connector every caller binds
-        to a transient the caller writes no value into, and no enclosing map iteration folds into the same caller slots
-        (an out-only connector may alias a live caller array: gramschmidt's ``__tmp_78 -> &A[j]``)."""
+        """``name`` is DaCe-owned scratch safe to seed: a transient, or an out-only nested connector every caller binds to a transient the caller writes no value into, and no enclosing map iteration folds into the same caller slots (an out-only connector may alias a live caller array: gramschmidt's ``__tmp_78 -> &A[j]``)."""
         if desc.transient:
             return True
         parent = sd.parent_nsdfg_node
@@ -930,8 +781,7 @@ class NormalizeWCR(ppl.Pass):
         return self.is_fresh_storage(sd, name, desc)
 
     def seed_placement(self, name: str, states: set[SDFGState]):
-        """The block the seed goes before: the innermost enclosing loop summed over (its variable does not index
-        ``name``), else the reducing state; ``None`` when ambiguous (several states, several summed loops)."""
+        """The block the seed goes before: the innermost enclosing loop summed over (its variable does not index ``name``), else the reducing state; ``None`` when ambiguous (several states, several summed loops)."""
         if len(states) != 1:
             return None
         state = next(iter(states))
@@ -969,8 +819,7 @@ class NormalizeWCR(ppl.Pass):
     def written_window(
         sd: SDFG, name: str, state: SDFGState, desc: data.Data, defined: set[str]
     ) -> subsets.Range | None:
-        """The bounding box of the reduction's WCR writes into ``name`` in ``state``; ``None`` when a write has no
-        subset or a bound names a symbol neither ``sd`` nor ``defined`` defines."""
+        """The bounding box of the reduction's WCR writes into ``name`` in ``state``; ``None`` when a write has no subset or a bound names a symbol neither ``sd`` nor ``defined`` defines."""
         window = None
         for e in state.edges():
             if not (isinstance(e.dst, nodes.AccessNode) and e.dst.data == name and e.data.wcr is not None):
@@ -984,11 +833,7 @@ class NormalizeWCR(ppl.Pass):
         return window
 
     def seed_accumulator(self, sd: SDFG, name: str, wcr: str, states: set[SDFGState]) -> bool:
-        """Prepend a state writing the reduction identity into the fresh accumulator ``name`` (a tasklet, not
-        ``setzero``: ``*``, ``min`` and ``max`` have other identities).
-
-        :returns: Whether a seed was emitted.
-        """
+        """Prepend a state writing the reduction identity into the fresh accumulator ``name`` (a tasklet, not ``setzero``: ``*``, ``min`` and ``max`` have other identit."""
         desc = sd.arrays.get(name)
         if desc is None:
             return False
@@ -1030,11 +875,7 @@ class NormalizeWCR(ppl.Pass):
         return True
 
     def source_from_access_nodes(self, sdfg: SDFG) -> int:
-        """Source every WCR edge a NestedSDFG writes, or a Tasklet writes into a map exit, from a private AccessNode (:meth:`rewrite_wcr_sources`), then identity-seed each fresh accumulator they reduce into when every
-        write into it is write-once (:meth:`seed_accumulator`).
-
-        :returns: The number of rewritten edges.
-        """
+        """Source every WCR edge a NestedSDFG writes, or a Tasklet writes into a map exit, from a private AccessNode (:meth:`rewrite_wcr_sources`), then identity-seed each fresh accumulator they reduce into when every write into it is write-once (:meth:`seed_accumulator`)."""
         total = 0
         for sd in list(sdfg.all_sdfgs_recursive()):
             requests: dict[str, list] = {}

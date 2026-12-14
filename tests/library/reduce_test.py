@@ -1,5 +1,6 @@
 # Copyright 2019-2025 ETH Zurich and the DaCe authors. All rights reserved.
 import itertools
+import warnings
 
 import numpy as np
 import pytest
@@ -7,6 +8,7 @@ import pytest
 import dace
 import dace.libraries.standard as std
 from dace import SDFG, Memlet, dtypes, nodes
+from dace.libraries.standard.nodes.reduce import ExpandReducePure, ExpandReducePureSequentialDim
 
 C_in, C_out, H, K, N, W = (dace.symbol(s, dace.int64) for s in ("C_in", "C_out", "H", "K", "N", "W"))
 
@@ -178,8 +180,52 @@ def test_device_reduce_through_connectors_computes_the_sum():
     assert np.allclose(out.get(), A.get().sum())
 
 
+def test_pure_declares_parent_and_scope_symbols():
+    sdfg = SDFG("reduce_symbol_provenance_parent")
+    sdfg.add_symbol("N", dace.int64, predicates=frozenset({dace.symbolic.Predicate.NONNEGATIVE}))
+    sdfg.add_array("A", ["N", "N"], dace.float64)
+    sdfg.add_array("B", ["N"], dace.float64)
+    state = sdfg.add_state("s", is_start_block=True)
+    me, mx = state.add_map("m", {"k": "0:N"})
+    node = std.Reduce("r", "lambda a, b: a + b", [1], 0)
+    node.implementation = "pure"
+    state.add_node(node)
+    state.add_memlet_path(state.add_read("A"), me, node, dst_conn="_in", memlet=Memlet("A[0:N, 0:k]"))
+    state.add_memlet_path(node, mx, state.add_write("B"), src_conn="_out", memlet=Memlet("B[0:N]"))
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        nested = ExpandReducePure.expansion(node, state, sdfg)
+    assert nested.symbols["N"] == dace.int64
+    assert dace.symbolic.Predicate.NONNEGATIVE in nested.symbol_repo.params.predicates.get("N", frozenset())
+    assert nested.symbols["k"] == dace.int64
+    assert not nested.symbol_repo.params.predicates.get("k", frozenset())
+    assert "k" not in sdfg.symbols
+    nested.validate()
+
+
+def test_pure_sequential_dim_declares_parent_symbols():
+    sdfg = SDFG("reduce_seqdim_provenance_parent")
+    sdfg.add_symbol("N", dace.int64, predicates=frozenset({dace.symbolic.Predicate.POSITIVE}))
+    sdfg.add_array("A", ["N", "N"], dace.float64)
+    sdfg.add_array("B", ["N"], dace.float64)
+    state = sdfg.add_state("s", is_start_block=True)
+    node = std.Reduce("r", "lambda a, b: a + b", [1], 0)
+    node.implementation = "pure-seq"
+    state.add_node(node)
+    state.add_edge(state.add_read("A"), None, node, "_in", Memlet("A[0:N, 0:N]"))
+    state.add_edge(node, "_out", state.add_write("B"), None, Memlet("B[0:N]"))
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        nested = ExpandReducePureSequentialDim.expansion(node, state, sdfg)
+    assert nested.symbols["N"] == dace.int64
+    assert dace.symbolic.Predicate.POSITIVE in nested.symbol_repo.params.predicates.get("N", frozenset())
+    nested.validate()
+
+
 if __name__ == "__main__":
     for params in itertools.product(_impls, _case_params):
         test_multidim_gpu(params[0], params[1])
     test_library_node_expand_reduce_pure()
     test_pure_seq_row_sums_in_a_map()
+    test_pure_declares_parent_and_scope_symbols()
+    test_pure_sequential_dim_declares_parent_symbols()

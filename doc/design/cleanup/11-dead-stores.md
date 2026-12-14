@@ -65,7 +65,7 @@ DeadDataflowElimination and DeadFillElimination). Test programs: `tests/passes/d
 
 **11-B**: `class EliminateDeadStores(ppl.Pass)`: three rewrites (delete, shrink subset, guard), then
 `DeadDataflowElimination` once. Cache `element_liveness` per apply; recompute only after a rewrite. Parameter
-`peel: bool = True` (DeadCarriedStoreElimination's `peel=False` mode, needed at `recognize.py:71` before LoopToScan).
+`peel: bool = True` (DeadCarriedStoreElimination's `peel=False` mode, needed at `recognize.py:71` before `LiftScans`).
 
 **11-S1 .. 11-S4** (template S):
 

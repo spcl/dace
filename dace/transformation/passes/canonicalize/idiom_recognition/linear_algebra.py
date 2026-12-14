@@ -6,7 +6,6 @@ elimination nest without pivoting becomes one ``GetrfNoPivot`` node. Both are th
 They run BEFORE the einsum lift, which would otherwise take the inner product out of the nest.
 """
 
-import enum
 import itertools
 from typing import Any, NamedTuple
 
@@ -43,13 +42,6 @@ from dace.transformation.passes.canonicalize.loop_iteration_value import (
     transients_dead_outside,
 )
 from dace.transformation.transformation import explicit_cf_compatible
-
-
-class Row(enum.Enum):
-    """The linear-algebra row a nest lifts to."""
-
-    TRIANGULAR_SOLVE = 1
-    GETRF_NOPIVOT = 2
 
 
 class Substitution(NamedTuple):
@@ -225,16 +217,6 @@ def replace_getrf_nopivot(parent: ControlFlowRegion, loop: LoopRegion, array: st
         InlineMultistateSDFG.apply_to(sdfg, nested_sdfg=nested, verify=False, save=False)
 
 
-def classify_getrf(sdfg: SDFG, loop: LoopRegion) -> str | None:
-    """The factored array when ``loop`` is the GETRF_NOPIVOT row, else ``None``."""
-    return match_getrf_nopivot(sdfg, loop)
-
-
-def classify_trsv(sdfg: SDFG, loop: LoopRegion) -> Substitution | None:
-    """The substitution when ``loop`` is the TRIANGULAR_SOLVE row, else ``None``."""
-    return match_triangular_solve(sdfg, loop)
-
-
 @properties.make_properties
 @explicit_cf_compatible
 class LiftLinearAlgebra(ppl.Pass):
@@ -260,7 +242,7 @@ class LiftLinearAlgebra(ppl.Pass):
         for parent, loop in outer_loop_candidates(sdfg, pipeline_results):
             if loop not in parent.nodes():
                 continue  # inside a nest an earlier lift spliced out
-            array = classify_getrf(parent.sdfg, loop)
+            array = match_getrf_nopivot(parent.sdfg, loop)
             if array is not None:
                 replace_getrf_nopivot(parent, loop, array, expand=self.target == "cpu")
                 count += 1
@@ -270,7 +252,7 @@ class LiftLinearAlgebra(ppl.Pass):
             parent, loop = entry.parent, entry.loop
             if loop not in parent.nodes():
                 continue  # inside a loop an earlier lift spliced out
-            found = classify_trsv(parent.sdfg, loop)
+            found = match_triangular_solve(parent.sdfg, loop)
             if found is not None:
                 replace_triangular_solve(parent, loop, found)
                 count += 1
@@ -279,10 +261,7 @@ class LiftLinearAlgebra(ppl.Pass):
 
 __all__ = [
     "LiftLinearAlgebra",
-    "Row",
     "Substitution",
-    "classify_getrf",
-    "classify_trsv",
     "match_getrf_nopivot",
     "match_triangular_solve",
 ]

@@ -1,12 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
-"""One spelling of integer division: ``int_floor(a, b)`` in subsets and descriptors, C truncation on interstate edges.
-
-Symbolic code spells ``a // b`` as ``int_floor(a, b)`` (see ``relax_int_floor``), but transformation code that applies
-python's ``//`` to a compound sympy expression leaves ``sympy.floor(a / b)``, which codegen would emit as a float
-division. An interstate assignment ``nb = (n + 255) / 256`` between integers compiles to C's truncating division, yet
-every symbolic reader parses ``/`` as true division and distributes it (newdxx's block loop ran to the fraction
-``ngm/256 + 511/256``): it is rewritten into the truncating spelling both readings agree on.
-"""
+"""One integer-division spelling: ``int_floor`` in symbolic code, truncation on interstate edges."""
 
 import ast
 from typing import Any
@@ -101,8 +94,7 @@ def truncate_edge_divisions(sdfg: SDFG) -> int:
 
 @transformation.explicit_cf_compatible
 class NormalizeIntegerDivision(ppl.Pass):
-    """Replace ``sympy.floor(a / b)`` with ``int_floor(a, b)`` wherever it can reach codegen, and an interstate
-    assignment's ``/`` between integers with the truncation C computes."""
+    """Replace ``sympy.floor(a / b)`` with ``int_floor(a, b)`` wherever it can reach codegen, and an interstate assignment's ``/`` between integers with the truncation C computes."""
 
     CATEGORY: str = "Canonicalization"
 

@@ -1,5 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
-"""``LiftEinsum`` must refuse a map whose tasklet compares its operands instead of multiplying them.
+"""The fused-map contraction lift must refuse a map whose tasklet compares its operands instead of multiplying them.
 
 CP2K's ``cp2k_grid_integrate`` gates a table with the broadcast mask ``zi <= si``: a map over two
 index axes whose tasklet is ``__out = (__in1 <= __in2)``. That is an outer-product SHAPE, so every
@@ -11,7 +11,7 @@ swallowed into a warning on every canonicalize run of the kernel.
 import numpy as np
 
 import dace
-from dace.transformation.dataflow.lift_einsum import LiftEinsum
+from dace.transformation.passes.canonicalize.idiom_recognition.lift_contractions import LiftContractions
 
 N = dace.symbol("N")
 
@@ -26,7 +26,7 @@ def test_comparison_map_is_not_lifted():
     sdfg = broadcast_compare.to_sdfg(simplify=True)
     # Surface a matcher exception instead of letting the pattern matcher log and skip it.
     with dace.config.set_temporary("optimizer", "match_exception", value=True):
-        lifted = sdfg.apply_transformations_repeated(LiftEinsum)
+        lifted = LiftContractions(after_fusion="cpu").apply_pass(sdfg, {}) or 0
     assert lifted == 0, "a comparison is no contraction"
     sdfg.validate()
 
@@ -37,3 +37,7 @@ def test_comparison_map_is_not_lifted():
     out = np.zeros((n, n), dtype=np.bool_)
     sdfg(a=a, b=b, out=out, N=n)
     assert np.array_equal(out, a[None, :] <= b[:, None])
+
+
+if __name__ == "__main__":
+    test_comparison_map_is_not_lifted()

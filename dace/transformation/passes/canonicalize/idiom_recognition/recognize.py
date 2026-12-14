@@ -17,40 +17,33 @@ from dace.transformation.passes.assignment_and_copy_kernel_to_memset_and_memcpy 
     AssignmentAndCopyKernelToMemsetAndMemcpy,
 )
 from dace.transformation.passes.canonicalize.dead_stores import EliminateDeadStores
-from dace.transformation.passes.canonicalize.idiom_recognition.arg_max_lift import ArgMaxLift
+from dace.transformation.passes.canonicalize.guards import NormalizeGuards
 from dace.transformation.passes.canonicalize.idiom_recognition.candidates import index_loops
-from dace.transformation.passes.canonicalize.idiom_recognition.carried import LiftReductions
+from dace.transformation.passes.canonicalize.idiom_recognition.carried import LiftReductions, ReductionPhase
 from dace.transformation.passes.canonicalize.idiom_recognition.lift_contractions import LiftContractions
 from dace.transformation.passes.canonicalize.idiom_recognition.lift_preprocess import LiftPreprocess
 from dace.transformation.passes.canonicalize.idiom_recognition.lift_scans import LiftScans
 from dace.transformation.passes.canonicalize.idiom_recognition.linear_algebra import LiftLinearAlgebra
-from dace.transformation.passes.canonicalize.idiom_recognition.loop_to_einsum import LoopToEinsum
-from dace.transformation.passes.canonicalize.idiom_recognition.loop_to_scan import LoopToScan
-from dace.transformation.passes.canonicalize.idiom_recognition.mask_guarded_accumulation import (
-    MaskGuardedAccumulation,
-)
 from dace.transformation.passes.canonicalize.symmetrize import LiftSymmetrize
-from dace.transformation.passes.loop_to_reduce import LoopToReduce
 
 
 def recurrence_recognizers(interchange_carry_with_map: bool, target: str, only: list | None) -> list[ppl.Pass]:
-    """The recognizers of a loop-carried recurrence; ``only`` restricts them to those loops."""
+    """The recognizers of a loop-carried recurrence; ``only`` restricts them to those loops.
+
+    One LiftScans call owns the scan family in its general/residual/general order. The second LiftReductions round
+    handles array reductions exposed by the first (chained s319), and also follows counter/compaction in the full run.
+    """
     return [
-        LoopToReduce(only=only),
-        # 13-S4a: LiftScans takes LoopToScan's main/affine slot; the residual LoopToScan right after
-        # it still owns scalar-carry/composite/interchange until 13-S4b/c.
+        LiftReductions(phase=ReductionPhase.SCALARS, only=only),
         LiftScans(
             interchange_carry_with_map=interchange_carry_with_map,
             target=target,
             lift_counter=False,
             lift_compaction=False,
+            lift_residual=True,
             only=only,
         ),
-        LoopToScan(interchange_carry_with_map=interchange_carry_with_map, target=target, only=only),
-        LiftScans(
-            interchange_carry_with_map=interchange_carry_with_map, target=target, only=only, lift_counter=False, lift_compaction=False
-        ),
-        ArgMaxLift(only=only),
+        LiftReductions(phase=ReductionPhase.ARG_REDUCTIONS, only=only),
         LiftReductions(),
         LiftReductions(),
     ]
@@ -59,27 +52,36 @@ def recurrence_recognizers(interchange_carry_with_map: bool, target: str, only: 
 def recognizers(lift: bool, lift_copy: bool, interchange_carry_with_map: bool, target: str) -> list[ppl.Pass]:
     """Every recognizer of the full run, in dependence order."""
     units: list[ppl.Pass] = []
-    # Before LoopToEinsum, which would take the inner product out of the nest
+    # Before LiftContractions, which would take the inner product out of the nest
     if lift:
         units += [LiftLinearAlgebra(target=target)]
     units += [LiftSymmetrize()]
     if lift_copy:
         units += [AssignmentAndCopyKernelToMemsetAndMemcpy()]
     if lift:
-        units += [MaskGuardedAccumulation(), LiftContractions(), LoopToEinsum()]
+        units += [LiftReductions(phase=ReductionPhase.MASK_GUARDS), LiftContractions()]
     # A last-only store the recurrence matchers would read as a carried value is dead before they run
-    recurrences = recurrence_recognizers(interchange_carry_with_map, target, None)
-    # LiftPreprocess prepares the scans below; the reductions LoopToReduce lifts do not need it
-    units += [EliminateDeadStores(peel=False), recurrences[0], LiftPreprocess(), *recurrences[1:6]]
+    scalar_reductions, scan_family, arg_reductions, reduce_before_compaction, reduce_after_compaction = (
+        recurrence_recognizers(interchange_carry_with_map, target, None)
+    )
+    # LiftPreprocess prepares the scans below; the first scalar-reduction round does not need it
+    units += [
+        EliminateDeadStores(peel=False),
+        scalar_reductions,
+        LiftPreprocess(),
+        scan_family,
+        arg_reductions,
+        reduce_before_compaction,
+    ]
     if target == "gpu":
-        # Its gathered products become one batched call the compaction below feeds
-        units += [LoopToEinsum(gathered=True)]
+        # One guard per nest, then its gathered products become one batched call the compaction below feeds
+        units += [NormalizeGuards(), LiftContractions(gathered=True)]
     # S1/S2/S4 take the seed, combine, and chained-accumulation sites; the family normalizes only its own lifts.
     units += [
         LiftScans(
             interchange_carry_with_map=interchange_carry_with_map, target=target, lift_counter=False, lift_scan=False
         ),
-        recurrences[6],
+        reduce_after_compaction,
     ]
     return units
 

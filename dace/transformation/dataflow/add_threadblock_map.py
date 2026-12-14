@@ -315,9 +315,6 @@ class AddThreadBlockMap(transformation.SingleStateTransformation):
         # Note order is [blockDim.x, blockDim.y, blockDim.z]
         return block_size
 
-    def update_names():
-        pass
-
     @staticmethod
     def annotates_memlets():
         return False

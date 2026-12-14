@@ -24,7 +24,7 @@ import dace
 from dace.sdfg import nodes
 from dace.sdfg.state import LoopRegion
 from dace.transformation.passes.break_anti_dependence import BreakAntiDependence
-from dace.transformation.passes.canonicalize.loop_distribution import DistributeLoops, split_map_bodies
+from dace.transformation.passes.canonicalize.loop_distribution import DistributeLoops
 from dace.transformation.passes.canonicalize.pipeline import canonicalize
 
 N = dace.symbol("N")
@@ -97,6 +97,20 @@ def test_two_independent_statements():
     ins = {k: (_rand(n, seed=ord(k)) if k not in "AD" else np.zeros(n)) for k in "ABCDEF"}
     cand = _canon_vs_raw(_two_independent, ins, N=n)
     assert _nloops(cand) == 0 and _nmaps(cand) >= 1
+
+
+@dace.program
+def two_output_map(x: dace.float64[N], A: dace.float64[N], B: dace.float64[N]):
+    for i in dace.map[0:N]:
+        t = x[i] * 2.0
+        A[i] = t + 1.0
+        B[i] = t * t
+
+
+def test_distribute_loops_leaves_a_multi_output_map_untouched():
+    sdfg = two_output_map.to_sdfg(simplify=True)
+    assert DistributeLoops().apply_pass(sdfg, {}) is None
+    assert _nmaps(sdfg) == 1
 
 
 @dace.program
@@ -452,48 +466,6 @@ def test_forward_reads_transient_write_not_snapshotted():
     body.add_edge(tr, "d", body.add_write("D"), None, dace.Memlet("D[i]"))
     assert BreakAntiDependence(forward_reads=True).apply_pass(sdfg, {}) is None
     assert not _split_snaps(sdfg)
-
-
-# Black-box (opaque) map bodies: statement splitting clones a body once per
-# output, so a node whose effect is not just its out-memlets must block the split.
-def _two_output_map(name, second_tasklet):
-    """``for i: A[i] = B[i] + 1; C[i] = <second_tasklet>`` as one straight-line map."""
-    sdfg = dace.SDFG(name)
-    for nm in ("A", "B", "C"):
-        sdfg.add_array(nm, [N], dace.float64)
-    state = sdfg.add_state("main", is_start_block=True)
-    entry, xit = state.add_map("m", {"i": "0:N"})
-    rB = state.add_read("B")
-    t1 = state.add_tasklet("t1", {"b"}, {"a"}, "a = b + 1.0")
-    state.add_memlet_path(rB, entry, t1, dst_conn="b", memlet=dace.Memlet("B[i]"))
-    state.add_memlet_path(t1, xit, state.add_write("A"), src_conn="a", memlet=dace.Memlet("A[i]"))
-    t2 = second_tasklet(state)
-    state.add_memlet_path(rB, entry, t2, dst_conn="b", memlet=dace.Memlet("B[i]"))
-    state.add_memlet_path(t2, xit, state.add_write("C"), src_conn="c", memlet=dace.Memlet("C[i]"))
-    return sdfg
-
-
-def test_split_maps_splits_a_transparent_two_output_map():
-    """Baseline for the two guards below: an all-Python, effect-free body does split."""
-    sdfg = _two_output_map("split_map_plain", lambda st: st.add_tasklet("t2", {"b"}, {"c"}, "c = b * 2.0"))
-    assert split_map_bodies(sdfg) == 1
-
-
-def test_split_maps_refuses_a_cpp_tasklet_body():
-    """A non-Python tasklet is a black box -- the Python-AST side-effect scan has nothing to
-    read, so ``has_side_effects`` answering False proves nothing and the body must not be cloned."""
-    sdfg = _two_output_map(
-        "split_map_cpp", lambda st: st.add_tasklet("t2", {"b"}, {"c"}, "c = b * 2.0;", dace.Language.CPP)
-    )
-    assert split_map_bodies(sdfg) is None
-
-
-def test_split_maps_refuses_a_side_effecting_body():
-    """A declared side effect would run once per clone."""
-    sdfg = _two_output_map(
-        "split_map_sideeffect", lambda st: st.add_tasklet("t2", {"b"}, {"c"}, "c = b * 2.0", side_effects=True)
-    )
-    assert split_map_bodies(sdfg) is None
 
 
 if __name__ == "__main__":

@@ -224,6 +224,42 @@ def test_divisibility_relations_require_integer_symbols():
     assert not sdfg.symbol_repo.params.relations
 
 
+def test_checked_scoped_data_fact_on_transient_validates_while_declared_refuses():
+    """A runtime-CHECKED fact on a transient in a guarded scope validates; a DECLARED one still fails."""
+    import sympy
+
+    from dace.sdfg.state import ControlFlowRegion
+    from dace.sdfg.validation import InvalidSDFGError
+    from dace.symbolic import Premise, PremiseKind, PremiseSource
+
+    sdfg = dace.SDFG("scoped_transient_premise")
+    sdfg.add_transient("idx", [8], dace.int64)
+    region = ControlFlowRegion("fast", sdfg=sdfg)
+    sdfg.add_node(region, is_start_block=True)
+    region.add_state("body", is_start_block=True)
+    checked = Premise(
+        PremiseKind.DISJOINT_SEGMENTS,
+        lo=sympy.Integer(0),
+        hi=sympy.Integer(7),
+        width=sympy.Integer(3),
+        source=PremiseSource.CHECKED,
+        origin="guarded",
+    )
+    sdfg.symbol_repo.scope(region).data.setdefault("idx", dace.ordered.OrderedSet()).add(checked)
+    sdfg.validate()
+
+    declared = Premise(
+        PremiseKind.DISJOINT_SEGMENTS,
+        lo=sympy.Integer(0),
+        hi=sympy.Integer(7),
+        width=sympy.Integer(3),
+        source=PremiseSource.DECLARED,
+    )
+    sdfg.symbol_repo.scope(region).data["idx"] = dace.ordered.OrderedSet([declared])
+    with pytest.raises(InvalidSDFGError, match='Data facts name "idx"'):
+        sdfg.validate()
+
+
 if __name__ == "__main__":
     test_params_and_facts_round_trip()
     test_symbols_is_a_read_only_view_of_the_params()
@@ -237,3 +273,4 @@ if __name__ == "__main__":
     test_call_checks_declared_assumptions()
     test_init_refuses_values_that_break_declared_assumptions()
     test_divisibility_relations_require_integer_symbols()
+    test_checked_scoped_data_fact_on_transient_validates_while_declared_refuses()

@@ -1,11 +1,18 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
 """``FloatToDiscreteFlow`` names each reassociated float result (a summing Reduce or Scan, a WCR sum out of a map)
-that reaches an integer or boolean container, a symbol, or a branch or loop condition."""
+that reaches an integer or boolean container, a symbol, or a branch or loop condition; ``optimizer.canonicalization.
+fp_stable`` rules what happens then -- a warning by default (the lift stays permitted), a refusal when false."""
+
+import warnings
+
+import pytest
 
 import dace
 from dace.codegen import cpf_summary
+from dace.config import set_temporary
 from dace.libraries.standard.nodes.reduce import Reduce
 from dace.transformation.passes.analysis.float_to_discrete import FloatToDiscreteFlow
+from dace.transformation.passes.canonicalize.pipeline import canonicalize
 
 N = dace.symbol("N")
 
@@ -94,9 +101,97 @@ def test_the_cpf_header_names_each_flow():
     assert "summation order" not in cpf_summary.with_summary(code, ("// Rendered by DaCe",))
 
 
+def flipped_outcome() -> dace.SDFG:
+    """The B10e reproducer: a summed float reaching an int64 container through a cast tasklet."""
+    sdfg = dace.SDFG("fp_flip")
+    sdfg.add_array("n", [1], dace.int64)
+    reduced = reduce_into(sdfg, "lambda x, y: x + y")
+    copy_through_tasklet(sdfg, reduced, "y = int(x)", "n")
+    return sdfg
+
+
+def struct_flipped_outcome() -> dace.SDFG:
+    """The B10e struct reproducer: a summed float reaching a struct container through a copy edge."""
+    record = dace.struct("myrec", f=dace.float64, i=dace.int32)
+    sdfg = dace.SDFG("struct_sink")
+    sdfg.add_array("rec", [1], record)
+    reduced = reduce_into(sdfg, "lambda x, y: x + y")
+    state = sdfg.add_state_after(reduced)
+    state.add_edge(state.add_read("s"), None, state.add_write("rec"), None, dace.Memlet("rec[0]"))
+    return sdfg
+
+
+def test_pinned_true_warns_continues_and_the_lift_happens():
+    """fp_stable pinned true: canonicalization warns, continues, and the graph really changed (B10e)."""
+    sdfg = flipped_outcome()
+    before = len(list(sdfg.states()))
+    with set_temporary("optimizer", "canonicalization", "fp_stable", value=True):
+        with pytest.warns(UserWarning, match="summation order"):
+            canonicalize(sdfg, validate=True)
+    assert len(list(sdfg.states())) < before
+    assert sum(isinstance(node, Reduce) for state in sdfg.states() for node in state.nodes()) == 1
+
+
+def test_the_ambient_default_warns():
+    """Unpinned, the schema default is true, so the very first canonicalize of a flow warns (B10e)."""
+    sdfg = flipped_outcome()
+    with pytest.warns(UserWarning, match="summation order"):
+        canonicalize(sdfg)
+
+
+def test_pinned_false_refuses_to_continue():
+    """fp_stable false: canonicalization raises a clear error at the boundary, refusing to continue (B10e)."""
+    sdfg = flipped_outcome()
+    with set_temporary("optimizer", "canonicalization", "fp_stable", value=False):
+        with pytest.raises(RuntimeError, match="refusing to continue"):
+            canonicalize(sdfg)
+
+
+def test_the_analysis_pass_warns_when_pinned_true():
+    """The analysis channel CPF renders through warns on its own, pinned true, no canonicalization needed."""
+    sdfg = flipped_outcome()
+    with set_temporary("optimizer", "canonicalization", "fp_stable", value=True):
+        with pytest.warns(UserWarning, match="summation order"):
+            FloatToDiscreteFlow().apply_pass(sdfg, {})
+
+
+def test_safe_flows_stay_silent_under_true_and_false():
+    """A float-only or exact-reduction program neither warns nor raises, under both fp_stable settings."""
+    for name, wcr, code, out, out_type in (
+        ("float_only", "lambda x, y: x + y", "y = x / N", "mean", dace.float64),
+        ("float_exact", "lambda x, y: max(x, y)", "y = int(x)", "n", dace.int64),
+    ):
+        sdfg = dace.SDFG(name)
+        sdfg.add_array(out, [1], out_type)
+        reduced = reduce_into(sdfg, wcr)
+        copy_through_tasklet(sdfg, reduced, code, out)
+        for pinned in (True, False):
+            with set_temporary("optimizer", "canonicalization", "fp_stable", value=pinned):
+                with warnings.catch_warnings(record=True) as caught:
+                    warnings.simplefilter("always")
+                    canonicalize(sdfg)
+                assert not [w for w in caught if "summation order" in str(w.message)]
+
+
+def test_a_struct_sink_does_not_crash_the_boundary():
+    """A struct dtype is numpy-incompatible: the default warns instead of crashing, false raises (B10e)."""
+    sdfg = struct_flipped_outcome()
+    with pytest.warns(UserWarning, match="summation order"):
+        canonicalize(sdfg, validate=True)
+    with set_temporary("optimizer", "canonicalization", "fp_stable", value=False):
+        with pytest.raises(RuntimeError, match="refusing to continue"):
+            canonicalize(sdfg)
+
+
 if __name__ == "__main__":
     test_a_sum_compared_into_a_boolean_is_reported()
     test_a_sum_deciding_a_branch_is_reported()
     test_a_sum_cast_through_a_map_wcr_into_an_integer_is_reported()
     test_an_exact_or_float_only_reduction_is_not_reported()
     test_the_cpf_header_names_each_flow()
+    test_pinned_true_warns_continues_and_the_lift_happens()
+    test_the_ambient_default_warns()
+    test_pinned_false_refuses_to_continue()
+    test_the_analysis_pass_warns_when_pinned_true()
+    test_safe_flows_stay_silent_under_true_and_false()
+    test_a_struct_sink_does_not_crash_the_boundary()

@@ -1,56 +1,7 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
-"""Recognize symmetric accesses in loop nests: lift a triangular matrix-symmetrization nest to a ``Symmetrize`` node,
-and (``pairs=True``) fold a sum over index pairs ``(i, j)`` that reads a container through a table symmetric in its
-last two axes onto ``j >= i``.
+"""Lift triangular symmetrization nests to ``Symmetrize``; fold index-pair sums over a table symmetric in its last two axes onto ``j >= i``.
 
-The pair fold reads the declared or checked ``SYMMETRIC_LAST_TWO_AXES`` fact of the table. It needs each pair sum as
-its source nest, so the pipeline runs it at ingest and the lift after normalization.
-
-Quantum ESPRESSO packs the augmentation charges ``Q_ij`` of a species by unordered pair: ``ijtoh(ih, jh, nt)`` and
-``ijtoh(jh, ih, nt)`` name the same row of ``qgm`` (``upflib/init_us_1.f90``). With ``T`` symmetric,
-``X[T[c, j, i], g]`` takes the same value at ``(i, j)`` and at ``(j, i)``, so the factor of the summand that does
-not read ``X`` folds onto the triangle.
-
-Bilinear form (``addusxx_g``), the pair nest inside a loop over ``g``::
-
-    for g:                                  # host
-        for i in range(n):
-            a = 0
-            for j in range(n):
-                s = T[c, j, i]
-                a = a + E                   # E = X(s, g) * y
-            acc = acc + a * z
-
-becomes, with ``W[i, j] = y z + y z|(i <-> j)`` for ``j > i`` and ``W[i, i] = y z|(j = i)``, built before the host::
-
-    for i in range(n): for j in range(i, n): W[i, j] = ...
-    for g:
-        for i in range(n):
-            for j in range(i, n):
-                s = T[c, j, i]
-                acc = acc + X(s, g) * W[i, j]
-
-Contraction (``newdxx_g``), a loop over ``g`` between the pair loops::
-
-    for i in range(n):                      # host
-        for g:
-            a = 0
-            for j in range(n):
-                s = T[c, j, i]
-                a = a + E                   # E = X(s, g) * y, y free of g
-            acc = acc + a * F               # F free of i and j
-
-becomes, with ``M[i, j] = sum_g X(T[c, j, i], g) F`` built for ``j >= i`` before the host::
-
-    for i in range(n):
-        for j in range(n):
-            acc = acc + y * M[min(i, j), max(i, j)]
-
-Legality: ``T`` is not written and ``T[..., p, q] == T[..., q, p]`` holds, by a declared fact or by a run-time check
-before the program (O(size of ``T``)) that versions the host; the two loop bounds are one value; every factor moved
-out of a loop reads only containers that loop does not write, at indices free of the names it binds. The rewrite
-reassociates the sums, so results agree with the original to rounding, not bitwise.
-"""
+The fold needs declared or runtime-checked symmetry; reassociation agrees to rounding, not bitwise."""
 
 import ast
 import copy
@@ -97,9 +48,7 @@ def const_nonneg_int(value: object) -> int | None:
 
 
 def _point_indices(subset: Subset | None, outer: str, inner: str) -> list[str] | None:
-    """If ``subset`` is a 2-D single point over exactly ``{outer, inner}``,
-    return the ordered list of which variable each axis is (``[outer, inner]``
-    or ``[inner, outer]``); else ``None``."""
+    """If ``subset`` is a 2-D single point over exactly ``{outer, inner}``, return the ordered list of which variable each axis is (``[outer, inner]`` or ``[inner, outer]``); else ``None``."""
     if subset is None or len(subset) != 2:
         return None
     order = []
@@ -254,8 +203,7 @@ CASTS = frozenset({"complex128", "complex64", "float64", "float32"})
 
 
 class StateValue(NamedTuple):
-    """What a state writes: ``(container, subset text) -> value``, each value a sympy expression over leaf symbols, and
-    the memlet each leaf reads."""
+    """What a state writes: ``(container, subset text) -> value``, each value a sympy expression over leaf symbols, and the memlet each leaf reads."""
 
     writes: dict[str, tuple[str, sympy.Expr]]
     leaves: dict[sympy.Symbol, Memlet]
@@ -270,8 +218,7 @@ class Summand(NamedTuple):
 
 
 def expression(node: ast.expr, inputs: dict[str, sympy.Expr]) -> sympy.Expr | None:
-    """``node`` (a tasklet right-hand side) as a sympy expression of ``inputs``; ``None`` for anything else than
-    ``+``, ``-``, ``*``, unary ``-``, ``conj`` and value-preserving casts of constants and inputs."""
+    """``node`` (a tasklet right-hand side) as a sympy expression of ``inputs``; ``None`` for anything else than ``+``, ``-``, ``*``, unary ``-``, ``conj`` and value-preserving casts of constants and inputs."""
     if isinstance(node, ast.Name):
         return inputs.get(node.id)
     if (
@@ -367,8 +314,7 @@ def state_value(state: SDFGState, counter: list[int]) -> StateValue | None:
 
 
 def chain(region: ControlFlowRegion) -> list[tuple[ControlFlowBlock, dict[str, str]]] | None:
-    """The blocks of ``region`` as one unconditional path from its start, each with the assignments of its out-edge;
-    ``None`` if the region branches."""
+    """The blocks of ``region`` as one unconditional path from its start, each with the assignments of its out-edge; ``None`` if the region branches."""
     blocks = []
     block = region.start_block
     while block is not None:
@@ -422,8 +368,7 @@ def bound_inside(region: ControlFlowRegion) -> set[str]:
 
 
 def assignment_of(host: ControlFlowRegion, name: str) -> str | None:
-    """The right-hand side of the one interstate assignment of ``name`` in the outermost loop around ``host`` (a
-    versioned arm's copy is another loop)."""
+    """The right-hand side of the one interstate assignment of ``name`` in the outermost loop around ``host`` (a versioned arm's copy is another loop)."""
     scope = outermost_loop(host)
     regions = [scope, *scope.all_control_flow_regions()] if isinstance(scope, ControlFlowRegion) else []
     found = [e.data.assignments[name] for r in regions for e in r.edges() if name in e.data.assignments]
@@ -448,8 +393,7 @@ def read_only(sdfg: SDFG, text: str) -> bool:
 
 
 def same_value(sdfg: SDFG, first: Any, second: Any, host: ControlFlowRegion) -> bool:
-    """Whether the loop ends ``first`` and ``second`` are one value: equal, or two names each assigned once from one
-    expression that reads only unwritten containers and names ``host`` does not bind."""
+    """Whether the loop ends ``first`` and ``second`` are one value: equal, or two names each assigned once from one expression that reads only unwritten containers and names ``host`` does not bind."""
     if symbolic.simplify(first - second) == 0:
         return True
     texts = []
@@ -469,8 +413,7 @@ def names_of_text(text: str) -> set[str]:
 
 
 def end_outside(sdfg: SDFG, end: Any, host: ControlFlowRegion) -> tuple[Any, dict[str, str]] | None:
-    """The loop end ``end`` as a value before ``host``: itself when ``host`` binds none of its names, else the one
-    expression it is assigned from inside ``host``, to assign again before it."""
+    """The loop end ``end`` as a value before ``host``: itself when ``host`` binds none of its names, else the one expression it is assigned from inside ``host``, to assign again before it."""
     if not names_of(end) & bound_inside(host):
         return end, {}
     if not isinstance(end, sympy.Symbol):
@@ -483,8 +426,7 @@ def end_outside(sdfg: SDFG, end: Any, host: ControlFlowRegion) -> tuple[Any, dic
 
 
 def summand(state: SDFGState, value: StateValue | None, accumulator: str, invariant: set[str]) -> sympy.Expr | None:
-    """``E`` of ``state`` (whose ``value`` is given) computing ``accumulator = accumulator + E``, at an element free
-    of ``invariant``, and otherwise writing only transients no other state accesses."""
+    """``E`` of ``state`` (whose ``value`` is given) computing ``accumulator = accumulator + E``, at an element free of ``invariant``, and otherwise writing only transients no other state accesses."""
     if value is None or accumulator not in value.writes:
         return None
     reads = [s for s, m in value.leaves.items() if m.data == accumulator]
@@ -512,8 +454,7 @@ def only_local(state: SDFGState, value: StateValue, keep: str) -> bool:
 
 
 def split(term: sympy.Expr, leaves: dict[sympy.Symbol, Memlet], index: str) -> Summand | None:
-    """``term`` as ``x * rest``: ``x`` the one leaf reading at an index that names ``index`` (or its conjugate),
-    ``rest`` the factors reading elsewhere."""
+    """``term`` as ``x * rest``: ``x`` the one leaf reading at an index that names ``index`` (or its conjugate), ``rest`` the factors reading elsewhere."""
     if not isinstance(term, (sympy.Mul, sympy.Symbol, sympy.conjugate)):
         return None
     x, rest = [], []
@@ -531,8 +472,7 @@ def split(term: sympy.Expr, leaves: dict[sympy.Symbol, Memlet], index: str) -> S
 def reads_outside(
     term: sympy.Expr, leaves: dict[sympy.Symbol, Memlet], host: ControlFlowRegion, keep: set[str]
 ) -> bool:
-    """Whether every leaf of ``term`` reads a container ``host`` does not write, at an index naming only ``keep`` of
-    the names ``host`` binds."""
+    """Whether every leaf of ``term`` reads a container ``host`` does not write, at an index naming only ``keep`` of the names ``host`` binds."""
     bound = bound_inside(host) - keep
     return not any(
         subset_names(leaves[s]) & bound or array_facts.writes(host, leaves[s].data) for s in term.free_symbols
@@ -582,8 +522,7 @@ def loop(label: str, var: str, start: Any, end: Any, sdfg: SDFG) -> LoopRegion:
 
 
 def pair_loops(outer: LoopRegion, inner: LoopRegion) -> tuple[str, str, str] | None:
-    """``(table, s, rhs)`` when ``inner`` (inside ``outer``) is an empty state assigning ``s = T[c, j, i]`` (or
-    ``T[c, i, j]``) followed by one state, ``T`` a container the SDFG takes and never writes."""
+    """``(table, s, rhs)`` when ``inner`` (inside ``outer``) is an empty state assigning ``s = T[c, j, i]`` (or ``T[c, i, j]``) followed by one state, ``T`` a container the SDFG takes and never writes."""
     blocks = chain(inner)
     if blocks is None or len(blocks) != 2 or not all(isinstance(entry[0], SDFGState) for entry in blocks):
         return None
@@ -607,8 +546,7 @@ def pair_loops(outer: LoopRegion, inner: LoopRegion) -> tuple[str, str, str] | N
 
 
 class Fold(NamedTuple):
-    """A pair nest to fold: ``host`` is the loop the rewritten code hoists out of (and the run-time check versions),
-    ``outer`` the loop over ``i``, ``middle`` the loop over ``g`` of a contraction (else ``None``)."""
+    """A pair nest to fold: ``host`` is the loop the rewritten code hoists out of (and the run-time check versions), ``outer`` the loop over ``i``, ``middle`` the loop over ``g`` of a contraction (else ``None``)."""
 
     host: LoopRegion
     outer: LoopRegion
@@ -714,8 +652,7 @@ def match_contraction(outer: LoopRegion, middle: LoopRegion) -> Fold | None:
 def scalar_sum(
     init: SDFGState, update: SDFGState, post: SDFGState, invariant: set[str]
 ) -> tuple[sympy.Expr, str, dict[sympy.Symbol, Memlet], str] | None:
-    """For ``a = 0`` (``init``), ``a = a + E`` (``update``), ``acc = acc + a * F`` (``post``, ``acc`` at an element free
-    of ``invariant``): ``E * F`` over the leaves of both, the scalar ``a``, and ``acc``."""
+    """For ``a = 0`` (``init``), ``a = a + E`` (``update``), ``acc = acc + a * F`` (``post``, ``acc`` at an element free of ``invariant``): ``E * F`` over the leaves of both, the scalar ``a``, and ``acc``."""
     counter = [0]
     first = state_value(init, counter)
     if first is None or len(first.writes) != 1:
@@ -804,8 +741,7 @@ def emptied(region: ControlFlowRegion, block: ControlFlowBlock) -> SDFGState:
 
 
 def strip(region: ControlFlowRegion, keep: ControlFlowBlock, removed: set[str]) -> None:
-    """Keep of ``region`` only the control flow down to ``keep`` and ``keep`` itself: every other state loses its
-    dataflow, every other block becomes an empty state; ``removed`` collects the names assigned in what is dropped."""
+    """Keep of ``region`` only the control flow down to ``keep`` and ``keep`` itself: every other state loses its dataflow, every other block becomes an empty state; ``removed`` collects the names assigned in what is dropped."""
     for block in list(region.nodes()):
         if block is keep:
             continue
@@ -845,9 +781,7 @@ def header_texts(block: ControlFlowBlock) -> list[str]:
 
 
 def fission_prologue(rows: LoopRegion) -> list[str]:
-    """Move ``rows`` (computing a matrix) out of every enclosing loop its values do not depend on through data:
-    the loops are cloned with only their control flow and ``rows``, and the matrix gains one leading
-    axis per cloned loop. Returns those loop variables (outermost first), empty when nothing moved."""
+    """Move ``rows`` (computing a matrix) out of every enclosing loop its values do not depend on through data: the loops are cloned with only their control flow and ``rows``, and the matrix gains one leading axis per cloned loop."""
     sdfg = rows.sdfg
     matrix = next(
         e.data.data
@@ -944,8 +878,7 @@ def rewrite_bilinear(fold: Fold, provenance: str) -> None:
 
 
 def rewrite_contraction(fold: Fold, provenance: str) -> None:
-    """``M = M^T`` summed over ``g`` on the triangle before the host; the loop over ``g`` becomes one over ``j``
-    adding ``y * M[i, j]``."""
+    """``M = M^T`` summed over ``g`` on the triangle before the host; the loop over ``g`` becomes one over ``j`` adding ``y * M[i, j]``."""
     sdfg, leaves, middle = fold.outer.sdfg, fold.term.leaves, fold.middle
     i, j, g = fold.outer.loop_variable, fold.inner.loop_variable, middle.loop_variable
     matrix = add_matrix(sdfg, fold, f"__fold_m_{fold.table}")
@@ -1017,9 +950,7 @@ def rewrite(fold: Fold, provenance: str) -> None:
 
 
 def add_symmetry_check(sdfg: SDFG, table: str) -> str:
-    """Count once, at ``sdfg``'s entry, the entries of ``table`` that differ from their mirror across its last two
-    axes (one parallel pass, O(size of ``table``)). Returns the condition under which the table is symmetric; a second
-    call for ``table`` returns the same condition."""
+    """Count once, at ``sdfg``'s entry, the entries of ``table`` that differ from their mirror across its last two axes (one parallel pass, O(size of ``table``))."""
     count = f"__symmetric_bad_{table}"
     condition = f"{count} == 0"
     if count in sdfg.symbols:
@@ -1089,10 +1020,7 @@ def outermost_loop(block: ControlFlowBlock) -> LoopRegion:
 
 
 def fold_pair_sums(sdfg: SDFG, pipeline_results: dict[str, Any]) -> int | None:
-    """Fold pair sums read through symmetric tables onto ``j >= i`` (module docstring).
-
-    :returns: How many pair nests were folded, or ``None``.
-    """
+    """Fold pair sums read through symmetric tables onto ``j >= i`` (module docstring)."""
     guards = Config.get_bool("optimizer", "canonicalization", "guards")
     found = [
         fold

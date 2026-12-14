@@ -1,11 +1,8 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
-"""``GenerateTileIterationMask`` -- allocate the K-dim ``_tile_iter_mask``
-transient and the producing :class:`TileMaskGen` lib node inside every
-K-dim eligible inner-map outer scope.
+"""Attach a K-dim iteration mask to every K-dim eligible inner map.
 
-The mask lives directly in the parent state (between ``MapEntry`` and
-the body) as a register transient, so downstream :class:`ConvertTaskletsToTileOps`
-can wire it into every lib node without crossing a NestedSDFG boundary.
+Adds a ``_tile_iter_mask`` register transient plus its ``TileMaskGen`` producer
+inside the body NSDFG, dominating every masked consumer.
 """
 
 from typing import Any
@@ -42,16 +39,7 @@ from dace.transformation.passes.vectorization.utils.tile_dims import TileDimSpec
 
 @properties.make_properties
 class GenerateTileIterationMask(ppl.Pass):
-    """Attach a K-dim iteration mask to every K-dim eligible inner map.
-
-    For each inner map: adds ``_tile_iter_mask : bool[widths]`` (a
-    Register transient) and prepends a :class:`TileMaskGen` lib node
-    inside the map scope that writes the mask. The mask is consumed by
-    every downstream :class:`TileGather` / :class:`TileBinop` /
-    :class:`TileScatter` placed inside the same scope.
-
-    Idempotent -- re-running on an already-masked map is a no-op.
-    """
+    """Attach a K-dim iteration mask to every eligible inner map (idempotent)."""
 
     CATEGORY: str = "Vectorization Preparation"
 
@@ -72,11 +60,9 @@ class GenerateTileIterationMask(ppl.Pass):
         self.widths = list(widths)
 
     def modifies(self) -> ppl.Modifies:
-        """Adds arrays + lib nodes -> Everything."""
         return ppl.Modifies.Everything
 
     def should_reapply(self, modified: ppl.Modifies) -> bool:
-        """Idempotent -> False."""
         return False
 
     def _spec_for(self, state: dace.SDFGState, map_entry: MapEntry) -> TileDimSpec | None:
@@ -138,8 +124,7 @@ class GenerateTileIterationMask(ppl.Pass):
         # several (``compute_then``/``compute_else``/``apply_ITE``); a producer in
         # a non-dominating branch would let other branches read ``_tile_iter_mask``
         # uninitialized (flaky). Prepend a dedicated start state so the mask
-        # dominates the whole body (shared with GenerateIterationMask's
-        # ``_iter_mask_init``).
+        # dominates the whole body via the shared mask scaffolding.
         def _build_mask(init_state: dace.SDFGState) -> None:
             mask_node = TileMaskGen(
                 name="_tile_iter_mask_gen",
@@ -171,12 +156,7 @@ class GenerateTileIterationMask(ppl.Pass):
         return True
 
     def apply_pass(self, sdfg: dace.SDFG, pipeline_results: dict[str, Any] | None) -> int | None:
-        """Walk every innermost map and attach the mask to its scope.
-
-        :param sdfg: SDFG to transform in place.
-        :param pipeline_results: Reads ``"MarkTileDims"`` when present.
-        :returns: Number of maps with a fresh mask, or ``None`` if none.
-        """
+        """Walk every innermost map and attach the mask to its scope."""
         specs: dict[MapEntry, TileDimSpec] | None = None
         if pipeline_results and "MarkTileDims" in pipeline_results:
             specs = pipeline_results["MarkTileDims"]

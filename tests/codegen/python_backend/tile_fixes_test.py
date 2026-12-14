@@ -124,7 +124,17 @@ def edge_padded_conv(
 def test_a_map_body_of_one_pass_through_array_is_not_nested():
     """The border rows of the padded array are copied by a map whose body is the access node of ``padded`` alone;
     nesting it left an isolated access node, which staging refuses."""
-    tile_program_sdfg(edge_padded_conv, positive=("N", "R"), nonnegative_symbols=["N", "R"])
+    from dace.transformation.passes.analysis.map_scope import map_body_nodes
+
+    sdfg = tile_program_sdfg(edge_padded_conv, positive=("N", "R"), nonnegative_symbols=["N", "R"])
+    bare = []
+    for node, state in sdfg.all_nodes_recursive():
+        if not isinstance(node, dace.nodes.MapEntry):
+            continue
+        body = [b for b in map_body_nodes(state, node) if not isinstance(b, (dace.nodes.MapEntry, dace.nodes.MapExit))]
+        if len(body) == 1 and isinstance(body[0], dace.nodes.AccessNode) and body[0].data == "padded":
+            bare.append(node.map.label)
+    assert bare, "border-row copy map left as bare `padded` access node"
 
 
 def test_a_map_copying_a_column_per_iteration_stays_scalar():
@@ -1193,6 +1203,112 @@ def test_an_argument_a_kernel_body_writes_and_reads_back_is_passed_as_an_array()
     assert np.allclose(out.get(), a) and not scratch.get().any()
 
 
+def rewritten_with_unrelated_and_atomic_sdfg() -> dace.SDFG:
+    gpu = dace.StorageType.GPU_Global
+    sdfg = dace.SDFG("mixed_rewritten")
+    for name, shape in (("A", [16]), ("B", [16]), ("x", [16]), ("S", [1])):
+        sdfg.add_array(name, shape, dace.float64, storage=gpu)
+    state = sdfg.add_state(is_start_block=True)
+    tasklet = state.add_tasklet(
+        "body",
+        {"a": None, "v": None},
+        {"o1": None, "o2": None, "o3": None},
+        "o1 = a + 1.0\no2 = a * 2.0\no3 = v",
+    )
+    entry, exit_node = state.add_map("body_map", {"i": "0:16"}, schedule=dace.ScheduleType.GPU_Device)
+    a_read, x_read = state.add_read("A"), state.add_read("x")
+    a_write, b_write, s_write = state.add_write("A"), state.add_write("B"), state.add_write("S")
+    state.add_memlet_path(a_read, entry, tasklet, dst_conn="a", memlet=dace.Memlet("A[i]"))
+    state.add_memlet_path(x_read, entry, tasklet, dst_conn="v", memlet=dace.Memlet("x[i]"))
+    state.add_memlet_path(tasklet, exit_node, a_write, src_conn="o1", memlet=dace.Memlet("A[i]"))
+    state.add_memlet_path(tasklet, exit_node, b_write, src_conn="o2", memlet=dace.Memlet("B[i]"))
+    state.add_memlet_path(
+        tasklet, exit_node, s_write, src_conn="o3", memlet=dace.Memlet("S[0]", wcr="lambda a, b: a + b")
+    )
+    return sdfg
+
+
+def binder_collision_sdfg(name: str, kind: str) -> dace.SDFG:
+    gpu = dace.StorageType.GPU_Global
+    sdfg = dace.SDFG(f"binder_{name}_{kind}")
+    if kind == "array":
+        sdfg.add_array(name, [8], dace.float64, storage=gpu)
+        sdfg.add_array("out", [8], dace.float64, storage=gpu)
+        state = sdfg.add_state(is_start_block=True)
+        state.add_mapped_tasklet(
+            "m",
+            {"i": "0:8"},
+            {"x": dace.Memlet(f"{name}[i]")},
+            "o = x",
+            {"o": dace.Memlet("out[i]")},
+            schedule=dace.ScheduleType.GPU_Device,
+            external_edges=True,
+        )
+    else:
+        sdfg.add_array("a", [8], dace.float64, storage=gpu)
+        sdfg.add_array("out", [8], dace.float64, storage=gpu)
+        sdfg.add_symbol(name, dace.int64)
+        state = sdfg.add_state(is_start_block=True)
+        state.add_mapped_tasklet(
+            "m",
+            {"i": "0:8"},
+            {"x": dace.Memlet("a[i]")},
+            f"o = x + {name}",
+            {"o": dace.Memlet("out[i]")},
+            schedule=dace.ScheduleType.GPU_Device,
+            external_edges=True,
+        )
+    return sdfg
+
+
+def test_a_rewritten_kernel_runs_on_one_warp_with_a_barrier_after_its_plain_store():
+    with triton_backend():
+        source = rewritten_with_unrelated_and_atomic_sdfg().generate_code()[0].clean_code
+    assert "num_warps=1" in source
+    lines = [line.strip() for line in source.splitlines()]
+    rewritten = next(i for i, line in enumerate(lines) if line.startswith("tl.store(A +"))
+    unrelated = next(i for i, line in enumerate(lines) if line.startswith("tl.store(B +"))
+    atomic = next(i for i, line in enumerate(lines) if line.startswith("tl.atomic_add(S +"))
+    barriers = [i for i, line in enumerate(lines) if line == "tl.debug_barrier()"]
+    assert len(barriers) == 1 and barriers[0] == rewritten + 1
+    assert lines[unrelated + 1] != "tl.debug_barrier()"
+    assert lines[atomic + 1] != "tl.debug_barrier()"
+    with triton_backend():
+        plain = binder_collision_sdfg("plain_input", "array").generate_code()[0].clean_code
+    assert "num_warps" not in plain and "tl.debug_barrier()" not in plain
+
+
+@pytest.mark.parametrize("name", ["params", "specialization", "options", "backend", "specialize_impl"])
+@pytest.mark.parametrize("kind", ["array", "symbol"])
+def test_a_binder_local_collision_is_aliased_and_rebound(name: str, kind: str):
+    from dace.codegen.python.dialects.triton import BINDER_LOCALS
+
+    assert name in BINDER_LOCALS
+    with triton_backend():
+        source = binder_collision_sdfg(name, kind).generate_code()[0].clean_code
+    alias = f"{name}_arg_1"
+    definition = next(line for line in source.splitlines() if line.startswith("def kernel_"))
+    parameters = [p.strip() for p in definition[definition.index("(") + 1 : definition.index(")")].split(",")]
+    assert alias in parameters and name not in parameters
+    assert f"    {name} = {alias}" in source
+    rebind = source.index(f"    {name} = {alias}")
+    assert source.index("def kernel_") < rebind < source.index("tl.program_id(0)")
+    launch = next(line for line in source.splitlines() if "kernel_m_map" in line and "def " not in line)
+    if kind == "array":
+        assert f"TritonPointer({name})" in launch and alias not in launch
+    else:
+        assert f"triton_scalar({name})" in launch and alias not in launch
+
+
+@pytest.mark.parametrize("adjacent", ["params_extra", "myparams", "backend2"])
+def test_a_name_adjacent_to_a_binder_local_is_not_renamed(adjacent: str):
+    with triton_backend():
+        source = binder_collision_sdfg(adjacent, "array").generate_code()[0].clean_code
+    definition = next(line for line in source.splitlines() if line.startswith("def kernel_"))
+    assert adjacent in definition and "_arg_1" not in source
+    assert f"    {adjacent} =" not in source
+
+
 if __name__ == "__main__":
     test_a_lane_index_stored_into_a_narrower_result_is_cast_by_its_tile()
     test_a_map_whose_nested_body_stops_being_tileable_keeps_no_tile_main_mark()
@@ -1238,3 +1354,9 @@ if __name__ == "__main__":
     test_a_map_over_more_than_65535_rows_shares_the_first_launch_axis(True)
     test_a_map_indexing_a_register_by_one_parameter_loops_over_its_run_time_extent()
     test_an_argument_a_kernel_body_writes_and_reads_back_is_passed_as_an_array()
+    test_a_rewritten_kernel_runs_on_one_warp_with_a_barrier_after_its_plain_store()
+    for binder_name in ("params", "specialization", "options", "backend", "specialize_impl"):
+        for binder_kind in ("array", "symbol"):
+            test_a_binder_local_collision_is_aliased_and_rebound(binder_name, binder_kind)
+    for adjacent_name in ("params_extra", "myparams", "backend2"):
+        test_a_name_adjacent_to_a_binder_local_is_not_renamed(adjacent_name)

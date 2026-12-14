@@ -238,43 +238,6 @@ class MapFusionVertical(transformation.SingleStateTransformation):
         return [dace.sdfg.utils.node_path_graph(cls.first_map_exit, cls.array, cls.second_map_entry)]
 
     @staticmethod
-    def _second_map_is_seeded_reduction(graph: dace.SDFGState, map_exit: nodes.MapExit) -> bool:
-        """Whether ``map_exit`` has a connector whose IN edge carries a WCR but whose
-        OUT (copy-out) edge does not.
-
-        This is the shape produced by ``LoopToReduce``'s seeded privatized
-        accumulator (``_priv_*``): the per-iteration accumulate is the WCR IN edge,
-        while the OUT edge is a plain ``wcr=None`` copy-out of the completed,
-        seed-initialized result. Vertically fusing a producer INTO such a consumer
-        runs ``propagate_memlets_map_scope`` (in ``apply``), which re-derives the OUT
-        edge's WCR from its IN edge -- silently turning the copy-out into a live
-        accumulate and thereby promoting the per-iteration accumulator into a running
-        one across any enclosing scope (e.g. a reduction nested in a parallel outer
-        map becomes a cross-iteration sum).
-
-        NOT WIRED. The call in ``can_be_applied_impl`` was dropped in 53ae31594 (a WIP
-        commit whose own message says it was not reviewed) and this is now dead code. It
-        cannot simply be restored: the test above matches the shape of ANY reduction whose
-        copy-out is plain, e.g. the ``out[0] += lsum`` of an inner product, not only
-        ``LoopToReduce``'s seeded accumulator. Restoring it verbatim refuses the
-        producer-into-reduction fusion that ``test_fusion_with_empty_memlet`` both expects
-        and verifies numerically, and refused nothing at all on the polybench and tsvc_2_5
-        corpora. Narrowing it to the seeded accumulator, or deleting it, needs a
-        reproduction of the miscompile described above; neither has one yet.
-        """
-        for oedge in graph.out_edges(map_exit):
-            if oedge.data is None or oedge.data.wcr is not None:
-                continue
-            src_conn = oedge.src_conn
-            if not src_conn or not src_conn.startswith("OUT_"):
-                continue
-            in_conn = "IN_" + src_conn[4:]
-            for iedge in graph.in_edges_by_connector(map_exit, in_conn):
-                if iedge.data is not None and iedge.data.wcr is not None:
-                    return True
-        return False
-
-    @staticmethod
     def tiled_producer_subset(
         producer_edges: list[graph.MultiConnectorEdge[dace.Memlet]],
         facts: symbolic.Facts,
@@ -1736,7 +1699,7 @@ class MapFusionVertical(transformation.SingleStateTransformation):
                     first_map_exit.remove_in_connector(pre_exit_edge.dst_conn)
                 for oedge in out_edges:
                     first_map_exit.remove_out_connector(oedge.src_conn)
-                del sdfg.arrays[inter_name]
+                sdfg.remove_data(inter_name, validate=False)
 
             else:
                 # TODO(phimuell): Lift this restriction
@@ -3007,10 +2970,10 @@ class MapFusionVertical(transformation.SingleStateTransformation):
         interstate assignment, whose condition reads symbols only and no Map parameter: nothing in the state can
         change it between the two.
         """
-        from dace.transformation.interstate.move_if_into_map import single_meaningful_state
         from dace.transformation.passes.canonicalize.guards import (
             resolve_through_mapping,
             single_meaningful_conditional,
+            single_meaningful_state,
         )
 
         def guard(nsdfg: nodes.Node, params: list[str]) -> tuple[str, SDFGState] | None:

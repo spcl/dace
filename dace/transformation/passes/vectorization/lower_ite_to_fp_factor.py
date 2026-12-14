@@ -1,13 +1,9 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
-"""Rewrites an INTEGER-dtype ``ITE(c, t, e)`` call in a tasklet body to the
-factor form ``c * t + (1 - c) * e``; only the code string changes (connectors
-and edges are untouched).
+"""Rewrite an integer-dtype ``ITE(c, t, e)`` call to ``c*t + (1-c)*e`` in place.
 
-The blend evaluates BOTH arms, so a non-finite *unselected* arm leaks into the
-result (``0 * inf`` is NaN, and IEEE-754 propagates NaN through every operation,
-so no arithmetic form can sanitize it afterwards). Integers have no inf/nan, so
-the blend is exact there; a float/complex output keeps its ``ITE`` call and is
-lowered by a real select instead. See :meth:`_ITEToFpFactor.visit_Call`."""
+Exact: integers have no inf/nan, so the blend cannot leak a non-finite unselected
+arm. Float/complex ``ITE`` keeps its real select instead.
+"""
 
 import ast
 from typing import Any
@@ -30,23 +26,13 @@ class _ITEToFpFactor(ast.NodeTransformer):
         self._cast_dtype = cast_dtype
 
     def visit_Call(self, node: ast.Call) -> ast.AST:
-        """Lower an ``ITE(c, t, e)`` call to FP-factor arithmetic, recursing first.
-
-        :param node: the call node being visited.
-        :returns: the rewritten node, or the original if it is not a 3-arg ITE.
-        """
+        """Lower one ``ITE(c, t, e)`` call, recursing first."""
         # Recurse first so nested ``ITE(ITE(...), ...)`` lowers inside-out; the arms
         # are then rendered back to source with the shared ``astutils`` unparser.
         self.generic_visit(node)
         if not (isinstance(node.func, ast.Name) and node.func.id == "ITE" and len(node.args) == 3):
             return node
-        # Only an integer output is blended. Both arms are evaluated, so a non-finite
-        # unselected arm would leak a NaN (``0 * inf``) into the result; integers have no
-        # inf/nan, so the blend is exact for them. Anything else -- float/complex, or a dtype
-        # ``_ite_output_dtype`` could not resolve -- keeps its ``ITE`` call and lowers to a real
-        # select (``TileITE`` on the vectorized path, ``dace/ITE.h``'s ``c ? a : b`` at codegen),
-        # which copies the taken arm bit-exactly. ``ExpandTileITECudaPython`` gates its identical
-        # blend the same way.
+        # Integer-only blend (see module docstring); anything else keeps its ``ITE``.
         if self._cast_dtype is None or not self._cast_dtype.startswith(("int", "uint")):
             return node
         c, t, e = (unparse(arg) for arg in node.args)
@@ -58,10 +44,7 @@ class _ITEToFpFactor(ast.NodeTransformer):
 
 @properties.make_properties
 class LowerITEToFpFactor(ppl.Pass):
-    """Lower an integer-dtype ``ITE(c, t, e)`` call in tasklet bodies to ``c*t + (1-c)*e``.
-
-    A float/complex ``ITE`` is deliberately left intact (it lowers via a real select, which is
-    bit-exact and cannot leak a NaN from the unselected arm) -- see the module docstring."""
+    """Lower integer-dtype ``ITE`` calls to ``c*t + (1-c)*e`` (see module docstring)."""
 
     CATEGORY: str = "Vectorization Preparation"
 
@@ -83,12 +66,7 @@ class LowerITEToFpFactor(ppl.Pass):
         return name
 
     def apply_pass(self, sdfg: dace.SDFG, _: dict[str, Any]) -> int | None:
-        """Rewrite all ITE calls in Python tasklet bodies of ``sdfg``.
-
-        :param sdfg: the SDFG whose tasklets are rewritten in place.
-        :param _: unused pipeline results.
-        :returns: number of tasklets rewritten, or None if none changed.
-        """
+        """Rewrite all ITE calls in Python tasklet bodies of ``sdfg``."""
         rewritten = 0
         for state in sdfg.states():
             for node in state.nodes():

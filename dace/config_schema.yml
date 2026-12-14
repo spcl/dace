@@ -147,7 +147,7 @@ required:
                         title: Emit guarded parallel loops
                         description: >
                             Let canonicalization version a loop behind a runtime entry guard
-                            (ParallelizeUnderConstraint, ScatterToGuardedMaps, SegmentConfinedLoops).
+                            (VersionUnderPremises, ScatterToGuardedMaps).
                             False keeps such loops sequential, for an ablation.
 
                     private_large_fills:
@@ -169,6 +169,17 @@ required:
                             solver-checked steps of loop fission, anti-dependence renaming, array facts and
                             scan lifting). False runs every pass as if z3 were not installed, for an ablation.
                             Read on every query.
+
+                    fp_stable:
+                        type: bool
+                        default: true
+                        title: Reassociated float results are stable
+                        description: >
+                            Let canonicalization lift a floating-point reduction whose reassociated result
+                            reaches a discrete value (an integer or boolean container, a symbol, or a branch
+                            or loop condition), reporting the flow with a warning and continuing -- the caller
+                            asserts the outcome does not depend on the summation order. False raises instead,
+                            refusing to continue. Read on every canonicalization.
 
                     gpu_coarsen_factor:
                         type: int
@@ -529,7 +540,8 @@ required:
                         description: >
                             If set to true, multiple connected components will
                             generate "#pragma omp parallel sections" code around
-                            them.
+                            them. Ignored by the experimental readable CPU generator,
+                            which never emits sections (legacy CPU and Snitch only).
 
                     parallel_transfer_min_elements:
                         type: int
@@ -561,7 +573,7 @@ required:
 
                     parallel_min_work_per_region:
                         type: int
-                        default: 256
+                        default: 0
                         title: Parallel region break-even iterations
                         description: >
                             Iterations a top-level map must have to pay for the fork/join of
@@ -571,8 +583,9 @@ required:
                             graph, but its generated OpenMP region takes the serial branch
                             below this runtime count. An
                             enclosing loop is NOT a reason to sequentialize: it multiplies
-                            the parallel and the sequential cost alike. 0 disables the size
-                            rule, leaving only the nested-parallelism rule.
+                            the parallel and the sequential cost alike. 0 assumes a fork costs
+                            nothing: every top-level map stays parallel unless nested
+                            parallelism or another safety rule sequentializes it.
 
                     parallel_min_work_per_thread:
                         type: int

@@ -1,11 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
-"""Common-subexpression elimination of loop-invariant scalars: two tasklets of one state that compute the same code
-from the same unwritten inputs into two single-assignment transient scalars compute the same value, so the second
-scalar's readers read the first one and the second computation goes.
-
-A kernel that repeats a statement for a remainder block (``-kappa`` once per block and once for the tail) leaves one
-such scalar per copy; merged, the copies of the block body that read them become equal, and a join can fuse them.
-"""
+"""Merge duplicate scalar containers."""
 
 from typing import Any
 
@@ -46,8 +40,7 @@ def scalar_result(state: SDFGState, tasklet: nodes.Tasklet) -> nodes.AccessNode 
 
 
 def computation_key(state: SDFGState, tasklet: nodes.Tasklet, written: set[str]) -> tuple | None:
-    """What identifies the value ``tasklet`` computes: its code and its inputs, none of them written in the state;
-    ``None`` if an input is written in the state or does not come straight from an access node."""
+    """What identifies the value ``tasklet`` computes: its code and its inputs, none of them written in the state; ``None`` if an input is written in the state or does not come straight from an access node."""
     inputs = []
     for edge in state.in_edges(tasklet):
         if edge.data.is_empty():

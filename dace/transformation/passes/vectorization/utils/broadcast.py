@@ -1,13 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
-"""Splat a single-element source across a full tile.
-
-A Scalar (or length-1 Array) source carries ONE value where a tile needs ``W`` lanes. Copying it
-into a ``(W, ...)`` buffer defines lane 0 and leaves lanes 1..W-1 uninitialized, so such a source
-must be BROADCAST. Shared by :class:`InsertTileLoadStore` and :class:`ConvertTaskletsToTileOps`,
-which run in that order over the same bodies. The splat is a ``TileGather`` and NOT a CPP tasklet on
-purpose: ``map_body_has_foreign_language_tasklet`` would disqualify the whole map from every later
-tile pass, while the vectorizer's own tile ops stay transparent to that gate.
-"""
+"""Splat a single-element source across a full tile via ``TileGather``."""
 
 from dace import data as dd
 from dace import symbolic
@@ -19,12 +11,7 @@ from dace.sdfg.state import SDFGState
 
 
 def is_scalar_or_len1_source(state: SDFGState, edge: Edge[Memlet]) -> bool:
-    """True when ``edge.src`` reads a Scalar or an all-extent-1 Array.
-
-    :param state: State holding ``edge``.
-    :param edge: Edge whose source descriptor is inspected.
-    :returns: Whether the source can supply at most one element.
-    """
+    """True when ``edge.src`` reads a Scalar or an all-extent-1 Array."""
     if not isinstance(edge.src, AccessNode):
         return False
     desc = state.sdfg.arrays.get(edge.src.data)
@@ -51,7 +38,7 @@ def splat_scalar_to_tile(
     dst_data: str,
     widths: tuple[int, ...],
 ) -> TileGather:
-    """Wire a ``TileGather(src_kind='Scalar')`` splatting one source element into every lane.
+    """Wire a ``TileGather(src_kind='Scalar')`` splatting one element into every lane.
 
     :param state: State to build in.
     :param name: Label for the new node.

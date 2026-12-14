@@ -27,7 +27,6 @@ from dace.sdfg.state import ConditionalBlock, LoopRegion
 GUARDED = frozenset(
     {
         "ScatterToGuardedMaps",
-        "ParallelizeUnderConstraint",
         "VersionUnderPremises",
     }
 )
@@ -109,7 +108,7 @@ def lifted(loop: Any, used_solver: bool) -> None:
 
 
 def settle(loop: Any, outcome: str) -> None:
-    """A pass settles ``loop`` whose object it keeps (``LoopToScan`` reuses the loop as its fill loop)."""
+    """A pass settles ``loop`` whose object it keeps (``LiftScans`` reuses the loop as its fill loop)."""
     stats = of(loop)
     if stats is not None:
         stats.record(loop, outcome)

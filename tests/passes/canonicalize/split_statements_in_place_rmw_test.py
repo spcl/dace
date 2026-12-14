@@ -29,8 +29,7 @@ Making it merely validate is the WRONG fix. Cloning re-evaluates every branch gu
 every clone while a sibling clone writes the array that guard reads, so the arms stop being
 mutually exclusive: measured on :func:`guard_flip`, the if-arm's update to ``a`` flips
 ``a[i] > b[i]`` on 23 of 64 lanes and the else-arm's store to ``b`` then fires on if-arm
-lanes. The pass must REFUSE -- the same in-place read-modify-write refusal
-``_split_one_map`` already carries for the map path.
+lanes. The pass must REFUSE this in-place read-modify-write shape.
 """
 
 import os

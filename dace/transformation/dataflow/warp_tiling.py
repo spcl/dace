@@ -13,11 +13,11 @@ from dace.transformation import transformation as xf
 
 
 def lane_identity_literal(dtype: dtypes.typeclass, identity) -> str:
-    """``identity`` as a C++ literal of ``dtype``; integers stay integers (a 64-bit extreme through
+    """``identity`` as a DaCe Python literal of ``dtype``; integers stay integers (a 64-bit extreme through
     ``float`` rounds out of range)."""
     if np.issubdtype(dtype.type, np.integer):
-        return f"{dtype.ctype}({int(identity)})"
-    return f"{dtype.ctype}({float(identity)!r})"
+        return f"dace.{dtype.to_string()}({int(identity)})"
+    return f"dace.{dtype.to_string()}({float(identity)!r})"
 
 
 def bind_lane_symbol(inner: SDFG, lane_sdfg: SDFG, name: str = "__tid") -> None:
@@ -32,7 +32,7 @@ def bind_lane_symbol(inner: SDFG, lane_sdfg: SDFG, name: str = "__tid") -> None:
 
 def seed_lane_partial(state: SDFGState, inner_map: nodes.MapEntry, name: str, literal: str) -> None:
     """Set ``name`` to ``literal`` in the scope of ``inner_map``, ordered before it."""
-    seed = state.add_tasklet("lane_partial_seed", {}, {"__out"}, f"__out = {literal};", dtypes.Language.CPP)
+    seed = state.add_tasklet("lane_partial_seed", {}, {"__out"}, f"__out = {literal}")
     parent = state.entry_node(inner_map)
     if parent is not None:
         state.add_nedge(parent, seed, Memlet())

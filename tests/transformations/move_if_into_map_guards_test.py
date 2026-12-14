@@ -1,5 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
-"""Preconditions ``MoveIfIntoMap`` must enforce before rewriting.
+"""Preconditions the row-3 guard sink must enforce before rewriting.
 
 Each case here was once accepted by ``can_be_applied`` and then crashed mid-rewrite or produced a silently wrong or
 invalid SDFG, or was refused although moving the guard is sound.
@@ -16,15 +16,14 @@ from dace.sdfg.sdfg import InterstateEdge
 from dace.sdfg.state import ConditionalBlock, ControlFlowRegion
 from dace.transformation.dataflow import MapCollapse
 from dace.transformation.interstate import InlineSDFG
-from dace.transformation.interstate.move_if_into_map import MoveIfIntoMap
-from dace.transformation.passes.pattern_matching import PatternMatchAndApplyRepeated
+from dace.transformation.passes.canonicalize.guards import NormalizeGuards
 
 N = 8
 M = 8
 
 
 def _apply(sdfg):
-    return PatternMatchAndApplyRepeated([MoveIfIntoMap()]).apply_pass(sdfg, {})
+    return NormalizeGuards().sink_guards_to_maps(sdfg) or None
 
 
 def test_a_guard_over_a_map_nest_moves_under_the_innermost_map():
@@ -202,7 +201,7 @@ def test_a_guard_computed_by_a_state_moves_in_and_the_levels_collapse_into_one_m
     sdfg = levmask_guarded_rows()
     sdfg.validate()
     reference = copy.deepcopy(sdfg)
-    assert sdfg.apply_transformations_repeated(MoveIfIntoMap) == 1
+    assert NormalizeGuards().sink_guards_to_maps(sdfg) == 1
     sdfg.validate()
     body = next(n.sdfg for n, _ in sdfg.all_nodes_recursive() if isinstance(n, NestedSDFG))
     assert "if_cond" not in body.arrays, "the guard transient stays in the outer body"

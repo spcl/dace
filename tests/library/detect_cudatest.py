@@ -14,7 +14,7 @@ import numpy as np
 import pytest
 
 import dace
-from dace.codegen import common
+from dace.codegen import common, cuda_arch
 from dace.libraries.sort.nodes.scatter_conflict_check import ScatterConflictCheck
 from dace.libraries.standard.nodes import FindFirst
 from dace.libraries.standard.nodes.find_first import INDEX_NAME, OUTPUT_CONNECTOR_NAME
@@ -268,8 +268,12 @@ def test_detect_all_positive_device(tmp_path):
     src.write_text(DETECT_ALL_POSITIVE_MAIN)
     include = pathlib.Path(dace.__file__).parent / "runtime" / "include"
     binary = tmp_path / "detect_all_positive"
+    arches = cuda_arch.cuda_architectures()
+    arch_flag = f"-arch=sm_{arches.split(';')[0]}" if arches else "-arch=native"
     build = subprocess.run(
-        [nvcc, "-std=c++20", "-O2", f"-I{include}", str(src), "-o", str(binary)], capture_output=True, text=True
+        [nvcc, "-std=c++20", "-O2", arch_flag, f"-I{include}", str(src), "-o", str(binary)],
+        capture_output=True,
+        text=True,
     )
     assert build.returncode == 0, build.stderr
     run = subprocess.run([str(binary)], capture_output=True, text=True)

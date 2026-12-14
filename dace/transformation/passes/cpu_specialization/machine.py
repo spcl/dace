@@ -143,5 +143,3 @@ def topology() -> CpuTopology:
         llc_bytes=llc or 16 * 1024**2,
         numa_nodes=nodes,
     )
-
-

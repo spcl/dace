@@ -69,12 +69,12 @@ def test_recognizes_infix_rmw(code, op, identity):
     assert info == ReductionInfo(op=op, accumulator="acc", identity=identity)
 
 
-@pytest.mark.parametrize("code,op", [("o = max(a, b)", "max"), ("o = min(b, a)", "min")])
-def test_recognizes_funcall_rmw_either_arg_position(code, op):
+@pytest.mark.parametrize("code,op,identity", [("o = max(a, b)", "max", "-inf"), ("o = min(b, a)", "min", "+inf")])
+def test_recognizes_funcall_rmw_either_arg_position(code, op, identity):
     # Accumulator may be the first (max(a,b)) or second (min(b,a)) arg.
     sdfg, st, t = _rmw_sdfg(code, extra_in=True)
     info = recognize_reduction(st, t)
-    assert info is not None and info.op == op and info.accumulator == "acc"
+    assert info == ReductionInfo(op=op, accumulator="acc", identity=identity)
 
 
 def test_recognizes_compound_rhs_when_accumulator_is_direct_operand():

@@ -90,7 +90,7 @@ def test_reduction_exposed_by_split_is_lifted_like_an_unsplit_one():
     sdfg = split_reduction.to_sdfg(simplify=True)
     sdfg.name = "relift_split_reduction"
     canonicalize(sdfg, validate=True, validate_all=False, **cpu_params(), stats=stats)
-    assert stats["outcomes"].get("lift:LoopToReduce") == 1, stats
+    assert stats["outcomes"].get("lift:LiftReductions") == 1, stats
     compiled = finalize_for_target(copy.deepcopy(sdfg), "cpu").compile()
     rng = np.random.default_rng(1234)
     n = 97

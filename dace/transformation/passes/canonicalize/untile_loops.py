@@ -22,7 +22,7 @@ from dace.transformation.dataflow.trivial_map_elimination import TrivialMapElimi
 from dace.transformation.passes.analysis import loop_analysis
 from dace.transformation.passes.canonicalize.fresh_names import lowest_free_suffix
 from dace.transformation.passes.canonicalize.normalization.substitute_iterator import replace_iterator
-from dace.transformation.passes.canonicalize.tracked_assumptions import record_assumption
+from dace.transformation.tracked_assumptions import record_assumption
 
 #: Prefix for the synthesised unit-stride iterator that replaces the (i, ii) pair.
 UNTILE_PREFIX = "_untile_k_"
@@ -45,8 +45,7 @@ def _try_extract_perfect_one_child(cfg: ControlFlowRegion) -> ControlFlowRegion 
 
 
 def _iter_candidate_inners(outer: LoopRegion) -> Iterator[LoopRegion]:
-    """Walk down through perfect 1-child intermediate chains, yielding every descendant :class:`LoopRegion` as a
-    potential tile-pair partner for ``outer``."""
+    """Walk down through perfect 1-child intermediate chains, yielding every descendant :class:`LoopRegion` as a potential tile-pair partner for ``outer``."""
     seen: dict[int, None] = {}
     current: ControlFlowRegion = outer
     while True:
@@ -60,9 +59,7 @@ def _iter_candidate_inners(outer: LoopRegion) -> Iterator[LoopRegion]:
 
 
 def _intermediate_chain_clean(outer: LoopRegion, inner: LoopRegion, outer_var: str) -> bool:
-    """``True`` iff every LoopRegion strictly between ``outer`` and ``inner`` is free of references to
-    ``outer.loop_variable`` in its iteration descriptors, and no edge from ``outer`` down to ``inner`` decides or
-    assigns: such an edge runs per tile, and would run per point."""
+    """``True`` iff every LoopRegion strictly between ``outer`` and ``inner`` is free of references to ``outer.loop_variable`` in its iteration descriptors, and no edge from ``outer`` down to ``inner`` decides or assigns: such an edge runs per tile, and would run per point."""
     current = inner.parent_graph
     while True:
         if any(e.data.assignments or not e.data.is_unconditional() for e in current.edges()):
@@ -83,8 +80,7 @@ def _intermediate_chain_clean(outer: LoopRegion, inner: LoopRegion, outer_var: s
 
 
 def point_accesses(inner: LoopRegion, tiles: set[str]) -> tuple[dict[str, list[list]], dict[str, list[list]]] | None:
-    """The element indices ``inner`` reads and writes per container, with the tile iterators set to 0; ``None`` if
-    the body holds more than tasklets or accesses more than one element per memlet."""
+    """The element indices ``inner`` reads and writes per container, with the tile iterators set to 0; ``None`` if the body holds more than tasklets or accesses more than one element per memlet."""
     reads: dict[str, list[list]] = {}
     writes: dict[str, list[list]] = {}
     for st in inner.states():
@@ -106,8 +102,7 @@ def point_accesses(inner: LoopRegion, tiles: set[str]) -> tuple[dict[str, list[l
 
 
 def write_keeps_point_order(element: list, others: list[list], points: set[str]) -> bool:
-    """Whether a write at ``element`` walks the point iterators with unit steps, one per axis, and every other access
-    of its container lies on one side of it."""
+    """Whether a write at ``element`` walks the point iterators with unit steps, one per axis, and every other access of its container lies on one side of it."""
     axes = [[s for s in x.free_symbols if str(s) in points] for x in element]
     if any(len(axis) > 1 for axis in axes) or len(points) - sum(map(len, axes)) > 1:
         return False
@@ -238,8 +233,7 @@ def count_loops(sdfg: SDFG) -> int:
 
 
 def plus_one(end: symbolic.SymbolicType) -> symbolic.SymbolicType:
-    """``end + 1``, pushed into a ``Min`` (``Min(N - 1, i + K - 1) + 1`` is ``Min(N, i + K)``): sympy keeps the sum
-    of a ``Min`` and a constant unevaluated, which no ``Min`` test then recognizes."""
+    """``end + 1``, pushed into a ``Min`` (``Min(N - 1, i + K - 1) + 1`` is ``Min(N, i + K)``): sympy keeps the sum of a ``Min`` and a constant unevaluated, which no ``Min`` test then recognizes."""
     if isinstance(end, sympy.Min):
         return sympy.Min(*(symbolic.simplify(arg + 1) for arg in end.args))
     return symbolic.simplify(end + 1)
@@ -293,8 +287,7 @@ def classify_inner_range(
     K_const: int | None,
     outer_limit: symbolic.SymbolicType | None = None,
 ) -> tuple[str, symbolic.SymbolicType, bool, bool] | None:
-    """Classify the inner range ``[start, end]`` (inclusive end) step ``stride``: ``(case, inner_stride,
-    needs_div_assumption, clamped)`` or ``None``."""
+    """Classify the inner range ``[start, end]`` (inclusive end) step ``stride``: ``(case, inner_stride, needs_div_assumption, clamped)`` or ``None``."""
     S_concrete = _is_constant_positive_int(stride)
     needs_div_assumption = False
     if S_concrete is not None:
@@ -425,9 +418,7 @@ def reads_only_through_sum(text: str, outer_var: str, inner_var: str) -> bool:
 
 @dataclasses.dataclass(frozen=True)
 class MapTilePair:
-    """Dimension ``dim`` of ``outer`` strides by the tile ``K_expr``; dimension ``inner_dim`` of ``inner`` covers one
-    tile (``case``, ``stride``, ``needs_div`` and ``clamped`` as :func:`classify_inner_range` returns them). Case
-    ``S``: ``outer`` counts tiles with unit step and the body reads the point ``K_expr * outer + inner``."""
+    """Dimension ``dim`` of ``outer`` strides by the tile ``K_expr``; dimension ``inner_dim`` of ``inner`` covers one tile (``case``, ``stride``, ``needs_div`` and ``clamped`` as :func:`classify_inner_range` returns them)."""
 
     outer: nodes.MapEntry
     dim: int
@@ -446,10 +437,12 @@ def code_node_allows(node: nodes.CodeNode, outer_var: str, inner_var: str, case:
     return outer_var not in named and (case != "A" or inner_var not in named)
 
 
-def map_body_reads_only(state: SDFGState, inner: nodes.MapEntry, outer_var: str, inner_var: str, case: str) -> bool:
-    """Whether the scope of ``inner`` reads ``outer_var`` only as case ``case`` allows: never (B), or only through
-    ``outer_var + inner_var`` (A)."""
+def map_body_reads_only(
+    state: SDFGState, inner: nodes.MapEntry, outer_var: str, inner_var: str, case: str, scale: int = 1
+) -> bool:
+    """Whether the scope of ``inner`` reads ``outer_var`` only as ``case`` allows: never (``B``), through ``outer_var + inner_var`` (``A``), or through ``scale * ou."""
     scope = state.scope_subgraph(inner)
+    code_case = "B" if case == "B" else "A"
     texts = [text for e in scope.edges() if not e.data.is_empty() for text in memlet_bound_texts(e.data)]
     for node in scope.nodes():
         if node is inner:
@@ -458,22 +451,22 @@ def map_body_reads_only(state: SDFGState, inner: nodes.MapEntry, outer_var: str,
             texts.extend(str(bound) for rng in node.map.range.ranges for bound in rng)
         elif isinstance(node, nodes.NestedSDFG):
             texts.extend(str(value) for value in node.symbol_mapping.values())
-        elif isinstance(node, nodes.CodeNode) and not code_node_allows(node, outer_var, inner_var, case):
+        elif isinstance(node, nodes.CodeNode) and not code_node_allows(node, outer_var, inner_var, code_case):
             return False
     if case == "B":
         return all(outer_var not in free_symbol_names(text) for text in texts)
+    if case == "S":
+        return all(reads_only_through_scaled_sum(text, outer_var, inner_var, scale) for text in texts)
     return all(reads_only_through_sum(text, outer_var, inner_var) for text in texts)
 
 
 def exact_bounds(rng: tuple) -> tuple:
-    """A range's ``(begin, end, step)`` as exact expressions: a :class:`~dace.symbolic.SymExpr` bound (``MapTiling``
-    writes one for a partial last tile, ``min(N, i + K) - 1`` approximated by ``i + K - 1``) by its main expression."""
+    """A range's ``(begin, end, step)`` as exact expressions: a :class:`~dace.symbolic.SymExpr` bound (``MapTiling`` writes one for a partial last tile, ``min(N, i + K) - 1`` approximated by ``i + K - 1``) by its main expression."""
     return tuple(bound.expr if isinstance(bound, symbolic.SymExpr) else bound for bound in rng)
 
 
 def reads_only_through_scaled_sum(text: str, outer_var: str, inner_var: str, scale: int) -> bool:
-    """Whether the bound ``text`` reads ``outer_var`` and ``inner_var`` only through ``scale * outer_var + inner_var``:
-    with ``inner_var`` written as that sum less ``scale * outer_var``, ``outer_var`` cancels."""
+    """Whether the bound ``text`` reads ``outer_var`` and ``inner_var`` only through ``scale * outer_var + inner_var``: with ``inner_var`` written as that sum less ``scale * outer_var``, ``outer_var`` cancels."""
     expr = symbolic.pystr_to_symbolic(text)
     names = {str(s): s for s in expr.free_symbols}
     if outer_var not in names:
@@ -484,66 +477,56 @@ def reads_only_through_scaled_sum(text: str, outer_var: str, inner_var: str, sca
     return outer_var not in {str(s) for s in rebased.free_symbols}
 
 
-def scope_reads_only_through_scaled_sum(
-    state: SDFGState, inner: nodes.MapEntry, outer_var: str, inner_var: str, scale: int
-) -> bool:
-    """Whether the scope of ``inner`` reads ``outer_var`` and ``inner_var`` only through ``scale * outer_var +
-    inner_var``; no code node may name either."""
-    scope = state.scope_subgraph(inner)
-    texts = [text for e in scope.edges() if not e.data.is_empty() for text in memlet_bound_texts(e.data)]
-    for node in scope.nodes():
-        if node is inner:
-            continue
-        if isinstance(node, nodes.EntryNode):
-            texts.extend(str(bound) for rng in node.map.range.ranges for bound in rng)
-        elif isinstance(node, nodes.NestedSDFG):
-            texts.extend(str(value) for value in node.symbol_mapping.values())
-        elif isinstance(node, nodes.CodeNode) and not code_node_allows(node, outer_var, inner_var, "A"):
-            return False
-    return all(reads_only_through_scaled_sum(text, outer_var, inner_var, scale) for text in texts)
-
-
 def counts_whole_tiles(stop: symbolic.SymbolicType, scale: int) -> bool:
-    """Whether the exclusive end ``stop`` of a tile counter is ``X // scale``: the count of whole tiles of an extent,
-    which tells a block loop apart from a loop over records of ``scale`` fields (``x[3 * atom + c]``)."""
+    """Whether the exclusive end ``stop`` of a tile counter is ``X // scale``: the count of whole tiles of an extent, which tells a block loop apart from a loop over records of ``scale`` fields (``x[3 * atom + c]``)."""
     stop = as_basic(symbolic.simplify(stop))
     return isinstance(stop, symbolic.int_floor) and _is_constant_positive_int(stop.args[1]) == scale
+
+
+def scaled_tile_width(
+    state: SDFGState,
+    scope: nodes.MapEntry,
+    counter_var: str,
+    counter_end: symbolic.SymbolicType,
+    point_var: str,
+    point_rng: tuple[symbolic.SymbolicType, symbolic.SymbolicType, symbolic.SymbolicType],
+    other_bounds: list[str],
+) -> int | None:
+    """Tile width ``K >= 2`` when ``point_rng`` walks ``[0, K)``, ``counter_end + 1`` counts whole ``K``-tiles, and ``scope`` reads them only as ``K * counter + poi."""
+    low, high, stride = point_rng
+    scale = (
+        _is_constant_positive_int(symbolic.simplify(high + 1))
+        if (_is_zero(low) and _is_constant_positive_int(stride) == 1)
+        else None
+    )
+    if scale is None or scale < 2 or not counts_whole_tiles(counter_end + 1, scale):
+        return None
+    if any(free_symbol_names(text) & {counter_var, point_var} for text in other_bounds):
+        return None
+    return scale if map_body_reads_only(state, scope, counter_var, point_var, "S", scale) else None
 
 
 def match_scaled_pair(
     state: SDFGState, outer: nodes.MapEntry, dim: int, inner: nodes.MapEntry, between: list[nodes.MapEntry]
 ) -> MapTilePair | None:
-    """The tile pair of the unit-step dimension ``dim`` of ``outer``, a tile counter ``i``, with a dimension ``ii``
-    of ``inner`` over ``[0, K)`` that the body reads only as the point ``K * i + ii`` (a strided tile loop after
-    its origin was normalized), or ``None``."""
+    """The tile pair of the unit-step dimension ``dim`` of ``outer``, a tile counter ``i``, with a dimension ``ii`` of ``inner`` over ``[0, K)`` that the body reads only as the point ``K * i + ii`` (a strided tile loop after its origin was normalized), or ``None``."""
     outer_var = outer.map.params[dim]
+    outer_end = exact_bounds(outer.map.range.ranges[dim])[1]
+    between_bounds = [str(bound) for m in between for rng in m.map.range for bound in exact_bounds(rng)]
     for inner_dim, (inner_var, inner_rng) in enumerate(zip(inner.map.params, inner.map.range.ranges)):
-        low, high, stride = exact_bounds(inner_rng)
-        if not (_is_zero(low) and _is_constant_positive_int(stride) == 1):
-            continue
-        scale = _is_constant_positive_int(symbolic.simplify(high + 1))
-        if (
-            scale is None
-            or scale < 2
-            or not counts_whole_tiles(exact_bounds(outer.map.range.ranges[dim])[1] + 1, scale)
-        ):
-            continue
-        others = [str(bound) for m in between for rng in m.map.range for bound in exact_bounds(rng)] + [
+        others = between_bounds + [
             str(bound) for j, rng in enumerate(inner.map.range.ranges) if j != inner_dim for bound in exact_bounds(rng)
         ]
-        if any(free_symbol_names(text) & {outer_var, inner_var} for text in others):
-            continue
-        if not scope_reads_only_through_scaled_sum(state, inner, outer_var, inner_var, scale):
-            continue
-        return MapTilePair(outer, dim, inner, inner_dim, "S", 1, False, False, sympy.Integer(scale))
+        scale = scaled_tile_width(state, inner, outer_var, outer_end, inner_var, exact_bounds(inner_rng), others)
+        if scale is not None:
+            return MapTilePair(outer, dim, inner, inner_dim, "S", 1, False, False, sympy.Integer(scale))
     return None
 
 
 def match_map_pair(
     state: SDFGState, outer: nodes.MapEntry, inner: nodes.MapEntry, between: list[nodes.MapEntry]
 ) -> MapTilePair | None:
-    """The first tile pair between a dimension of ``outer`` and one of ``inner``, ``between`` the Maps that nest
-    between them, or ``None``."""
+    """The first tile pair between a dimension of ``outer`` and one of ``inner``, ``between`` the Maps that nest between them, or ``None``."""
     for dim, (outer_var, rng) in enumerate(zip(outer.map.params, outer.map.range.ranges)):
         begin, end, step = exact_bounds(rng)
         tile = _tile_size(step)
@@ -619,53 +602,57 @@ def map_tile_pairs(state: SDFGState) -> list[MapTilePair]:
     return pairs
 
 
+def widen_scaled_point(
+    state: SDFGState,
+    entry: nodes.MapEntry,
+    counter_var: str,
+    point_var: str,
+    begin: symbolic.SymbolicType,
+    end: symbolic.SymbolicType,
+    scale: symbolic.SymbolicType,
+) -> tuple[symbolic.SymbolicType, symbolic.SymbolicType, int]:
+    """Rewrite ``point_var`` in ``entry`` for the widened scaled range ``[scale * begin, scale * (end + 1))``."""
+    replace_iterator(
+        entry,
+        state,
+        point_var,
+        symbolic.pystr_to_symbolic(f"(({point_var}) - {scale} * ({counter_var}))"),
+        descend_into_nested_sdfgs=False,
+    )
+    return (symbolic.simplify(scale * begin), symbolic.simplify(scale * (end + 1) - 1), 1)
+
+
 def untile_map_pair(sdfg: SDFG, state: SDFGState, pair: MapTilePair) -> None:
     """Widen the inner dimension of ``pair`` over the union of the tiles and pin the outer one to its first origin."""
     outer, inner = pair.outer, pair.inner
     outer_var = outer.map.params[pair.dim]
     inner_var = inner.map.params[pair.inner_dim]
     begin, end, _ = outer.map.range.ranges[pair.dim]
+    ranges = list(inner.map.range.ranges)
     if pair.case == "S":
         # ``K * i + ii`` over ``i`` in ``[b, e]`` and ``ii`` in ``[0, K)`` is every point of ``[K * b, K * (e + 1))``
-        ranges = list(inner.map.range.ranges)
-        ranges[pair.inner_dim] = (
-            symbolic.simplify(pair.K_expr * begin),
-            symbolic.simplify(pair.K_expr * (end + 1) - 1),
-            1,
-        )
-        inner.map.range = subsets.Range(ranges)
-        replace_iterator(
-            inner,
-            state,
-            inner_var,
-            symbolic.pystr_to_symbolic(f"(({inner_var}) - {pair.K_expr} * ({outer_var}))"),
-            descend_into_nested_sdfgs=False,
-        )
-        outer_ranges = list(outer.map.range.ranges)
-        outer_ranges[pair.dim] = (begin, begin, 1)
-        outer.map.range = subsets.Range(outer_ranges)
-        return
-    if pair.needs_div:
-        record_assumption(sdfg, sympy.Eq(sympy.Mod(pair.K_expr, pair.stride), 0))
-    scope = state.scope_dict()[outer]
-    names = []
-    while scope is not None:
-        names.extend(scope.map.params)
-        scope = state.scope_dict()[scope]
-    enclosing = enclosing_loop_variables(state) | frozenset(names)
-    stop = union_stop(sdfg, symbolic.simplify(begin), end, pair.K_expr, pair.clamped, enclosing)
-    ranges = list(inner.map.range.ranges)
-    ranges[pair.inner_dim] = (begin, symbolic.simplify(stop - 1), pair.stride)
+        ranges[pair.inner_dim] = widen_scaled_point(state, inner, outer_var, inner_var, begin, end, pair.K_expr)
+    else:
+        if pair.needs_div:
+            record_assumption(sdfg, sympy.Eq(sympy.Mod(pair.K_expr, pair.stride), 0))
+        scope = state.scope_dict()[outer]
+        names = []
+        while scope is not None:
+            names.extend(scope.map.params)
+            scope = state.scope_dict()[scope]
+        enclosing = enclosing_loop_variables(state) | frozenset(names)
+        stop = union_stop(sdfg, symbolic.simplify(begin), end, pair.K_expr, pair.clamped, enclosing)
+        ranges[pair.inner_dim] = (begin, symbolic.simplify(stop - 1), pair.stride)
+        if pair.case == "A":
+            # ``outer + inner`` becomes the widened ``inner``; the audit makes ``outer`` cancel.
+            replace_iterator(
+                inner,
+                state,
+                inner_var,
+                symbolic.pystr_to_symbolic(f"(({inner_var}) - ({outer_var}))"),
+                descend_into_nested_sdfgs=False,
+            )
     inner.map.range = subsets.Range(ranges)
-    if pair.case == "A":
-        # ``outer + inner`` becomes the widened ``inner``; the audit makes ``outer`` cancel.
-        replace_iterator(
-            inner,
-            state,
-            inner_var,
-            symbolic.pystr_to_symbolic(f"(({inner_var}) - ({outer_var}))"),
-            descend_into_nested_sdfgs=False,
-        )
     outer_ranges = list(outer.map.range.ranges)
     outer_ranges[pair.dim] = (begin, begin, 1)
     outer.map.range = subsets.Range(outer_ranges)
@@ -682,42 +669,27 @@ def eliminate_pinned_maps(sdfg: SDFG, state: SDFGState, entries: set[nodes.MapEn
 
 
 def scaled_dimensions(state: SDFGState, entry: nodes.MapEntry) -> tuple[int, int, int] | None:
-    """``(counter, point, K)`` for two dimensions of the one Map ``entry`` (a tile nest collapsed into one Map): the
-    tile counter with unit step over ``[b, X // K)`` and the point over ``[0, K)``, which the scope reads only as
-    ``K * counter + point``; else ``None``."""
+    """``(counter, point, K)`` for two dimensions of the one Map ``entry`` (a tile nest collapsed into one Map): the tile counter with unit step over ``[b, X // K)`` and the point over ``[0, K)``, which the scope reads only as ``K * counter + point``; else ``None``."""
     ranges = [exact_bounds(rng) for rng in entry.map.range.ranges]
-    for point, (low, high, stride) in enumerate(ranges):
-        if not (_is_zero(low) and _is_constant_positive_int(stride) == 1):
-            continue
-        scale = _is_constant_positive_int(symbolic.simplify(high + 1))
-        if scale is None or scale < 2:
-            continue
+    for point, point_rng in enumerate(ranges):
         for counter, (_, end, step) in enumerate(ranges):
-            if counter == point or _is_constant_positive_int(step) != 1 or not counts_whole_tiles(end + 1, scale):
+            if counter == point or _is_constant_positive_int(step) != 1:
                 continue
-            names = {entry.map.params[counter], entry.map.params[point]}
             others = [str(bound) for d, rng in enumerate(ranges) if d not in (counter, point) for bound in rng]
-            if any(free_symbol_names(text) & names for text in others):
-                continue
-            if scope_reads_only_through_scaled_sum(
-                state, entry, entry.map.params[counter], entry.map.params[point], scale
-            ):
+            scale = scaled_tile_width(
+                state, entry, entry.map.params[counter], end, entry.map.params[point], point_rng, others
+            )
+            if scale is not None:
                 return counter, point, scale
     return None
 
 
 def untile_scaled_dimensions(state: SDFGState, entry: nodes.MapEntry, counter: int, point: int, scale: int) -> None:
     """Fold the tile counter of ``entry`` into its point dimension, which then walks every point of the tiles."""
-    counter_var, point_var = entry.map.params[counter], entry.map.params[point]
     begin, end, _ = entry.map.range.ranges[counter]
     ranges = list(entry.map.range.ranges)
-    ranges[point] = (symbolic.simplify(scale * begin), symbolic.simplify(scale * (end + 1) - 1), 1)
-    replace_iterator(
-        entry,
-        state,
-        point_var,
-        symbolic.pystr_to_symbolic(f"(({point_var}) - {scale} * ({counter_var}))"),
-        descend_into_nested_sdfgs=False,
+    ranges[point] = widen_scaled_point(
+        state, entry, entry.map.params[counter], entry.map.params[point], begin, end, scale
     )
     del ranges[counter]
     params = list(entry.map.params)
@@ -751,8 +723,7 @@ def untile_state_maps(sdfg: SDFG, state: SDFGState) -> int:
 @properties.make_properties
 @xf.explicit_cf_compatible
 class UntileLoops(ppl.Pass):
-    """Collapse a manually-tiled multi-level / multi-dim perfect nest of loops to a single loop, and one of Maps to a
-    single Map."""
+    """Collapse a manually-tiled multi-level / multi-dim perfect nest of loops to a single loop, and one of Maps to a single Map."""
 
     CATEGORY: str = "Canonicalization"
 
@@ -800,8 +771,7 @@ class UntileLoops(ppl.Pass):
         return total
 
     def untile_loop(self, outer: LoopRegion, sdfg: SDFG) -> bool:
-        """Collapse ``outer``, a loop over tiles, with the loop over one tile's points inside it; ``False``, with
-        ``sdfg`` untouched, when ``outer`` is no such pair."""
+        """Collapse ``outer``, a loop over tiles, with the loop over one tile's points inside it; ``False``, with ``sdfg`` untouched, when ``outer`` is no such pair."""
         # The outer must be ``for i in range(0, N, K)`` with a positive tile ``K``
         outer_stride = loop_analysis.get_loop_stride(outer)
         if outer_stride is None:
@@ -927,8 +897,7 @@ class UntileLoops(ppl.Pass):
 @properties.make_properties
 @xf.explicit_cf_compatible
 class UntileMaps(ppl.Pass):
-    """The Map half of :class:`UntileLoops`: collapse each manually-tiled perfect Map nest to one Map, for the nests
-    that only fusion makes perfect (a tile loop whose body was several Maps over one tile)."""
+    """The Map half of :class:`UntileLoops`: collapse each manually-tiled perfect Map nest to one Map, for the nests that only fusion makes perfect (a tile loop whose body was several Maps over one tile)."""
 
     CATEGORY: str = "Canonicalization"
 

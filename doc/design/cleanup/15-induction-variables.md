@@ -16,7 +16,7 @@ Fire census on unchanged extended (`LABEL=census-15`, 708 cases, 3 timeouts of >
 
 | Pass | File (lines) | Call sites | Calls | Fires (kernels) | Role |
 |---|---|---|---|---|---|
-| InductionVariableSubstitution | `canonicalize/induction_variable_substitution.py` (1,782, with the next) | `pipeline.py:373`, `:617` | 746 | 16 (16) | `acc = acc OP const` in a single-tasklet body to closed form |
+| ClosedFormSubstitution | `canonicalize/induction_variable_substitution.py` (1,782, with the next) | `pipeline.py:373`, `:617` | 746 | 16 (16) | `acc = acc OP const` in a single-tasklet body to closed form |
 | LoopCarriedRotationSubstitution | same file | `:793` | 707 | 8 (8) | delay-line scalars (`prev = cur; cur = ...`) to the value one iteration back |
 | HoistInductionVariableUpdates | `canonicalize/hoist_iv_updates.py` (184) | `:372`, `:617` | 746 | 0 (0) | fission IV updates out of compound bodies (0 fires: task 01 item 5) |
 | WhileToFor | `canonicalize/while_to_for.py` (257) | `:653` | 708 | 8 (8) | counter-driven while to for (owner: keep, it is normalization) |
@@ -68,7 +68,19 @@ stage (template S twice). Tests: `grep -rln "InductionVariableSubstitution\|Loop
 `tests/canonicalize/while_to_for_test.py`, `canonicalize_symbol_ssa_test.py`, `tests/passes/symbol_ssa_test.py`,
 `tests/passes/cascade_iedge_assignments_up_test.py`.
 
+15-C owner decision: `carried_values` drops an unconditional, pure-input write to a transient when `is_scratch` is
+true (`carried.py:1197`). That is exactly the rotation candidate: direct probes of the one- and two-deep rotation
+fixtures return no `Carried` rows. Additive and geometric rewrites consume the semantic records, but delay-line
+rotation has different match/peel proof obligations and remains a distinct `LoopCarriedRotationSubstitution`
+rewriting stage. Removing the scratch filter would reclassify unrelated scratch and delay lines, while delegating
+back to the old rotation planner would only create a wrapper. This is a deliberate semantic-analysis boundary, not
+unfinished absorption. The remaining correctness issue is separate: `s318_d_single` needs a closed-form invocation
+after argument-reduction preparation exposes `inc`; that stage placement must be repaired and regression-tested.
+
 ## Done when
 
-One stage, called at most twice per canonicalization, IVS + rotation + exit value in one rewrite, sweep: same loops
-lifted to maps per kernel (count maps), equal outputs.
+One `normalize_symbols` stage, called at most twice per canonicalization, owns additive/geometric closed forms and
+exit values. `LoopCarriedRotationSubstitution` remains a separate semantic row because pure-input transient delay
+lines are excluded from `carried_values` and require their own match/peel proofs. A later dataflow-required
+closed-form invocation is allowed only where a recognizer exposes a new recurrence (currently `s318_d_single`).
+Sweep: same loops lifted to maps per kernel (count maps), equal outputs.

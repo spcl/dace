@@ -85,5 +85,10 @@ the vectorizer: untouched.
 
 ## Done when
 
-One `NormalizeGuards` pass with at most two call sites, members deleted or no longer called, member tests pass through
-`canonicalize`, sweep: same guard count inside maps per kernel or fewer, equal outputs.
+One `NormalizeGuards` implementation owns the six canonicalization rows; members are deleted or retained only for
+non-canonicalization/general-purpose consumers. Every construction must have a dataflow reason: the statement sites
+run before/after the rewrites that recreate their preconditions; the fusion sites distinguish pre-fusion,
+`any_chain` distribution, post-distribution cleanup and final hoisting; the GPU recognizer establishes its local
+one-guard-per-nest precondition. An arbitrary call-site count is not an acceptance criterion because forcing these
+modes and stages together would obscure ownership without removing duplicate implementations. Member tests pass
+through `canonicalize`; sweep: same guard count inside maps per kernel or fewer, equal outputs.

@@ -7,11 +7,17 @@ every recognizer reads it through :func:`candidate_loops` instead of walking the
 a recognizer changed the graph. A recognizer run on its own (a test, another recipe) indexes the program itself.
 """
 
-from typing import Any, NamedTuple
+from __future__ import annotations
+
+from collections.abc import Callable, Iterable, Iterator
+from typing import TYPE_CHECKING, Any, NamedTuple, TypeVar
 
 from dace import SDFG
 from dace.sdfg.state import ControlFlowRegion, LoopRegion
 from dace.transformation.passes.canonicalize.loop_iteration_value import inner_level
+
+if TYPE_CHECKING:
+    from dace.transformation.passes.canonicalize.idiom_recognition.carried import Carried
 
 
 class LoopEntry(NamedTuple):
@@ -33,11 +39,41 @@ def index_loops(sdfg: SDFG) -> list[LoopEntry]:
 
 
 def candidate_loops(sdfg: SDFG, pipeline_results: dict[str, Any]) -> list[LoopEntry]:
-    """The loops indexed under ``index_loops.__name__`` when the caller ran it, else a fresh index of ``sdfg``. A
-    recognizer that rewrites and then looks again indexes afresh with :func:`index_loops`: the cached list describes
-    the graph before."""
+    """The loops indexed under ``index_loops.__name__``, else a fresh index; a rewrite re-indexes afresh."""
     cached = pipeline_results.get(index_loops.__name__)
     return cached if cached is not None else index_loops(sdfg)
+
+
+def selected_loop_candidates(entries: Iterable[LoopEntry], only: list[LoopRegion] | None) -> Iterator[LoopEntry]:
+    """The candidate entries with loop variables, restricted to ``only`` by object identity when it is given."""
+    selected = None if only is None else {id(loop) for loop in only}
+    return (entry for entry in entries if entry.loop.loop_variable and (selected is None or id(entry.loop) in selected))
+
+
+RowT = TypeVar("RowT")
+
+
+def plan_rows(
+    sdfg: SDFG,
+    pipeline_results: dict[str, Any],
+    classify: Callable[[Carried, set[str]], RowT | None],
+) -> list[tuple[LoopRegion, Carried, RowT]]:
+    """Classify each loop's carried values, passing the other carried container names to ``classify``."""
+    # Avoid import cycle: carried imports this module's loop index.
+    from dace.transformation.passes.canonicalize.idiom_recognition.carried import carried_values
+
+    planned: list[tuple[LoopRegion, Carried, RowT]] = []
+    for entry in candidate_loops(sdfg, pipeline_results):
+        loop = entry.loop
+        if not loop.loop_variable:
+            continue
+        values = carried_values(loop)
+        siblings = {value.container for value in values}
+        for value in values:
+            row = classify(value, siblings - {value.container})
+            if row is not None:
+                planned.append((loop, value, row))
+    return planned
 
 
 def outer_loop_candidates(sdfg: SDFG, pipeline_results: dict[str, Any]) -> list[tuple[ControlFlowRegion, LoopRegion]]:

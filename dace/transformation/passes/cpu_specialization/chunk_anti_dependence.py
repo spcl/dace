@@ -62,9 +62,11 @@ from dace.sdfg.graph import SubgraphView
 from dace.sdfg.narrowing import as_basic, as_expr, as_map_entry
 from dace.sdfg.scope import is_devicelevel_gpu
 from dace.sdfg.state import ConditionalBlock, SDFGState
-from dace.transformation import helpers, pass_pipeline as ppl
+from dace.transformation import helpers
+from dace.transformation import pass_pipeline as ppl
 from dace.transformation.dataflow.map_for_loop import MapToForLoop
 from dace.transformation.dataflow.tiling import MapTiling
+from dace.transformation.passes.canonicalize.supply_num_threads import DTYPE as NUM_THREADS_DTYPE
 from dace.transformation.passes.loop_specialization import label_arms, version_block
 from dace.transformation.passes.scope_write_through import copy_map_input
 
@@ -116,6 +118,17 @@ def _exact(bound):
     so take ``.expr``.
     """
     return bound.expr if isinstance(bound, symbolic.SymExpr) else bound
+
+
+def declare_num_threads(sdfg: SDFG) -> None:
+    """Declare ``__dace_num_threads`` on the SDFG that allocates a seam sized on it."""
+    name = symbolic.NUM_THREADS_SYMBOL
+    if sdfg.symbols.get(name) == NUM_THREADS_DTYPE:
+        return
+    if name in sdfg.symbols:
+        sdfg.symbol_repo.set_type(name, NUM_THREADS_DTYPE)
+    else:
+        sdfg.add_symbol(name, NUM_THREADS_DTYPE)
 
 
 def copy_map_source(state: SDFGState, edge) -> tuple[nodes.Node, Any] | None:
@@ -407,6 +420,22 @@ class ChunkAntiDependence(ppl.Pass):
         # Always clamp by the read-ahead so empty/one-iteration loops never yield stride 0.
         return symbolic.pystr_to_symbolic(f"Max({symbolic.symstr(per_thread)}, {symbolic.symstr(offset)})")
 
+    def seam_row_width(self, sdfg: SDFG, state: SDFGState, arr: str, offset: int | sympy.Expr) -> int | sympy.Expr:
+        """Use an allocation-time row bound when an enclosing loop defines the read-ahead."""
+        if as_basic(offset).is_Integer:
+            return offset
+        defined = OrderedSet()
+        for loop in sdutil.enclosing_loops(state):
+            if loop.loop_variable:
+                defined.add(loop.loop_variable)
+            defined.update(a for e in loop.all_interstate_edges(recursive=True) for a in e.data.assignments)
+        if not any(str(s) in defined for s in as_basic(offset).free_symbols):
+            return offset
+        # Hoisting allocates before the loop, where offset is unavailable; copies still move offset cells.
+        bound = sdfg.arrays[arr].shape[0]
+        # shortcut: this may overallocate; revisit if a kernel needs the tight size and the hoist together.
+        return offset if any(str(s) in defined for s in as_basic(bound).free_symbols) else bound
+
     @staticmethod
     def _nested_to_array(state: SDFGState, snap: str, arr: str) -> None:
         for nested in state.nodes():
@@ -415,7 +444,33 @@ class ChunkAntiDependence(ppl.Pass):
                 desc.transient = False
                 nested.sdfg.arrays[snap] = desc
 
-    def _nested_to_seam(self, state: SDFGState, snap: str, seam: str, slot, base, union, outer_entry, chunk_info) -> None:
+    def nested_to_seam(
+        self,
+        state: SDFGState,
+        snap: str,
+        seam: str,
+        slot: int | sympy.Expr,
+        base: int | sympy.Expr,
+        union: subsets.Range,
+        outer_entry: nodes.MapEntry | None,
+        chunk_info: tuple[int | sympy.Expr | str, ...] | None,
+    ) -> None:
+        """Redirect ``snap`` reads inside ``state``'s nested SDFGs at the seam row.
+
+        Each nested SDFG that takes ``snap`` as an input connector gets the seam descriptor instead,
+        with the seam's free symbols mapped in; ``chunk_info`` names the row from the outer iteration
+        when ``outer_entry`` is given, otherwise ``slot`` is the row.
+
+        :param state: State holding the nested SDFGs.
+        :param snap: Local connector name the nested SDFGs read.
+        :param seam: Seam buffer that replaces it.
+        :param slot: Seam row the reads land on.
+        :param base: Column offset subtracted from each read index.
+        :param union: Seam subset carried by the edges entering the map scope.
+        :param outer_entry: Chunk map entry, or ``None`` inside the nested scope.
+        :param chunk_info: ``(lo, hi, read_ahead, shift, step, chunk, iteration)`` of the chunked sweep,
+            or ``None`` when the row is already fixed.
+        """
         for nested in state.nodes():
             if not isinstance(nested, nodes.NestedSDFG) or snap not in nested.in_connectors:
                 continue
@@ -453,7 +508,7 @@ class ChunkAntiDependence(ppl.Pass):
         index are built from, and carry ``union`` instead; the edges inside name one cell. Nested connectors keep
         their local array name but take the seam descriptor and the same redirected indices.
         """
-        self._nested_to_seam(state, snap, seam, slot, base, union, outer_entry, chunk_info)
+        self.nested_to_seam(state, snap, seam, slot, base, union, outer_entry, chunk_info)
         for n in state.data_nodes():
             if n.data == snap:
                 n.data = seam
@@ -487,6 +542,11 @@ class ChunkAntiDependence(ppl.Pass):
         )
         outer = state.entry_node(me)
         as_map_entry(outer).map.schedule = dtypes.ScheduleType.CPU_Multicore
+        # Chunks are equal work by construction (the last may be short), so the schedule is static:
+        # left Default, ChooseOmpSchedule reads the inner sweep's param-naming bounds as uneven work
+        # and picks guided, whose per-trip atomic grabs among a persistent team's threads cost more
+        # than the sweep they share out.
+        as_map_entry(outer).map.omp_schedule = dtypes.OMPScheduleType.Static
         # Sequential inner, parallel outer. The differing schedules also stop MapCollapse
         # from fusing the two back into one parallel map, which would race the seam.
         me.map.schedule = dtypes.ScheduleType.Sequential
@@ -595,20 +655,17 @@ class ChunkAntiDependence(ppl.Pass):
         extent = _diff(hi, lo - step)
         chunk = self._chunk_stride(extent, offset)
         gather = subsets.Range([(lo + shift + read_ahead, hi + shift + read_ahead, chunk)])
-        nchunks = (
-            gather.num_elements()
-            if offset == 1
-            else sympy.Max(0, symbolic.int_ceil(as_expr(extent), chunk))
-        )
+        nchunks = gather.num_elements() if offset == 1 else sympy.Max(0, symbolic.int_ceil(as_expr(extent), chunk))
         self._drop_copy(copy_state, copy_edge, snap_node)
         seam = parent.add_state_before(state, label=f"{arr}_antidep_seams")
         head = parent.add_state_after(state, label=f"{arr}_antidep_seam_iters")
         head_entry = clone_contents(state, head, sdfg)[me]
 
+        declare_num_threads(sdfg)
         threads = symbolic.pystr_to_symbolic(symbolic.NUM_THREADS_SYMBOL)
         buf, _ = sdfg.add_transient(
             f"{arr}_antidep_seam",
-            [as_expr(threads) + 1] + ([offset] if offset != 1 else []),
+            [as_expr(threads) + 1] + ([self.seam_row_width(sdfg, state, arr, offset)] if offset != 1 else []),
             sdfg.arrays[snap].dtype,
             storage=sdfg.arrays[snap].storage,
             lifetime=dtypes.AllocationLifetime.State,
@@ -655,9 +712,7 @@ class ChunkAntiDependence(ppl.Pass):
         last = _min(as_expr(chunk_start) + offset - step, chunk_end)
         head_entry.map.range = subsets.Range([(chunk_start, last, step)])
         chunk_id = symbolic.int_floor(symbolic.pystr_to_symbolic(head_outer.map.params[0]) - lo, chunk)
-        every_row = subsets.Range(
-            [(0, nchunks - 1, 1)] + ([] if offset == 1 else [(0, offset - 1, 1)])
-        )
+        every_row = subsets.Range([(0, nchunks - 1, 1)] + ([] if offset == 1 else [(0, offset - 1, 1)]))
         self._redirect_to_seam(
             head,
             snap,
@@ -696,6 +751,7 @@ class ChunkAntiDependence(ppl.Pass):
         # for any extent worth chunking. Sizing on ``T`` keeps the allocation one slot per thread
         # plus the trailing read -- the least a chunked anti-dependence break can copy -- and keeps
         # the shape a plain sum instead of a nested rounding.
+        declare_num_threads(sdfg)
         threads = symbolic.pystr_to_symbolic(symbolic.NUM_THREADS_SYMBOL)
 
         # Drop the whole-window snapshot copy; the seam state replaces it.
@@ -717,7 +773,7 @@ class ChunkAntiDependence(ppl.Pass):
         # seam is a couple of dozen elements, so allocating it per call costs nothing.
         buf, desc = sdfg.add_transient(
             f"{arr}_antidep_seam",
-            [as_expr(threads) + 1] + ([offset] if offset != 1 else []),
+            [as_expr(threads) + 1] + ([self.seam_row_width(sdfg, state, arr, offset)] if offset != 1 else []),
             sdfg.arrays[snap].dtype,
             storage=sdfg.arrays[snap].storage,
             lifetime=dtypes.AllocationLifetime.State,

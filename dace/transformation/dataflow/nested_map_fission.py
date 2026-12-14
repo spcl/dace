@@ -342,20 +342,6 @@ def _cross_child_conflicts(state: SDFGState, children: list[nodes.Node]) -> list
     return conflicts
 
 
-def _children_data_independent(state: SDFGState, children: list[nodes.Node]) -> bool:
-    """Whether no cross-child data dependency exists at all.
-
-    Independent children may be fissioned and left unordered. Dependent ones
-    need an ordering edge per conflicting pair, and are admissible only if
-    :func:`_conflicts_are_materializable` also holds.
-
-    :param state: The inner state holding the children.
-    :param children: Top-level children in execution order.
-    :returns: ``True`` if no RAW / WAR / WAW crosses any pair of children.
-    """
-    return not _cross_child_conflicts(state, children)
-
-
 def _conflicts_are_materializable(
     state: SDFGState, children: list[nodes.Node], nsdfg: nodes.NestedSDFG, conflicts: list[tuple[int, int]]
 ) -> bool:

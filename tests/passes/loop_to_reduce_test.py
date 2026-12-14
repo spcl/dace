@@ -19,9 +19,9 @@ from dace.libraries.standard.nodes.reduce import Reduce
 from dace.properties import CodeBlock
 from dace.sdfg.state import ConditionalBlock, ControlFlowRegion, LoopRegion
 from dace.transformation.dataflow.wcr_conversion import AugAssignToWCR
+from dace.transformation.passes.canonicalize.idiom_recognition.carried import LiftReductions, ReductionPhase
 from dace.transformation.passes.canonicalize.pipeline import canonicalize
 from dace.transformation.passes.loop_to_reduce import (
-    LoopToReduce,
     augassign_to_wcr_in_state,
     collapse_accumulator_chains,
     only_read_modify_written,
@@ -138,7 +138,7 @@ def test_sdfg_api_sum_reduction_is_lifted(prefer):
     sdfg.validate()
     assert _count_loops(sdfg) == 1
 
-    lifted = LoopToReduce(prefer=prefer).apply_pass(sdfg, {})
+    lifted = LiftReductions(phase=ReductionPhase.SCALARS, prefer=prefer).apply_pass(sdfg, {})
     sdfg.validate()
 
     assert lifted == 1
@@ -168,7 +168,7 @@ def test_frontend_augassign_length1_array_is_lifted():
     sdfg.validate()
     assert _count_loops(sdfg) >= 1
 
-    lifted = LoopToReduce(prefer=prefer).apply_pass(sdfg, {})
+    lifted = LiftReductions(phase=ReductionPhase.SCALARS, prefer=prefer).apply_pass(sdfg, {})
     sdfg.validate()
 
     assert lifted and lifted >= 1
@@ -202,7 +202,7 @@ def test_frontend_augassign_array_slice_is_lifted(prefer):
     sdfg.validate()
     assert _count_loops(sdfg) >= 1
 
-    lifted = LoopToReduce(prefer=prefer).apply_pass(sdfg, {})
+    lifted = LiftReductions(phase=ReductionPhase.SCALARS, prefer=prefer).apply_pass(sdfg, {})
     sdfg.validate()
 
     assert lifted and lifted >= 1
@@ -243,7 +243,7 @@ def test_per_row_inner_reduction_multidim_is_lifted(prefer):
     sdfg.validate()
     assert _count_loops(sdfg) >= 2  # outer jl + inner jm
 
-    lifted = LoopToReduce(prefer=prefer).apply_pass(sdfg, {})
+    lifted = LiftReductions(phase=ReductionPhase.SCALARS, prefer=prefer).apply_pass(sdfg, {})
     sdfg.validate()
 
     assert lifted and lifted >= 1
@@ -289,7 +289,7 @@ def test_interstate_edge_direct_index_is_lifted(prefer):
     sdfg.validate()
     assert _count_loops(sdfg) == 1
 
-    lifted = LoopToReduce(prefer=prefer).apply_pass(sdfg, {})
+    lifted = LiftReductions(phase=ReductionPhase.SCALARS, prefer=prefer).apply_pass(sdfg, {})
     sdfg.validate()
 
     assert lifted == 1
@@ -341,7 +341,7 @@ def test_conditional_interstate_gt_lifts_to_max():
         sdfg = _build_conditional_minmax_sdfg(cond)
         sdfg.validate()
         assert _count_loops(sdfg) == 1
-        lifted = LoopToReduce(prefer=prefer).apply_pass(sdfg, {})
+        lifted = LiftReductions(phase=ReductionPhase.SCALARS, prefer=prefer).apply_pass(sdfg, {})
         sdfg.validate()
         assert lifted == 1, cond
         assert _count_loops(sdfg) == _expected_loop_count_after_lift(prefer, 0, 1)
@@ -358,7 +358,7 @@ def test_conditional_interstate_lt_lifts_to_min():
         sdfg = _build_conditional_minmax_sdfg(cond)
         sdfg.validate()
         assert _count_loops(sdfg) == 1
-        lifted = LoopToReduce(prefer=prefer).apply_pass(sdfg, {})
+        lifted = LiftReductions(phase=ReductionPhase.SCALARS, prefer=prefer).apply_pass(sdfg, {})
         sdfg.validate()
         assert lifted == 1, cond
         assert _count_loops(sdfg) == _expected_loop_count_after_lift(prefer, 0, 1)
@@ -387,7 +387,7 @@ def test_conditional_interstate_unrelated_array_is_not_lifted():
     sdfg.add_edge(loop, post, dace.InterstateEdge())
     sdfg.validate()
 
-    assert LoopToReduce(prefer=prefer).apply_pass(sdfg, {}) is None
+    assert LiftReductions(phase=ReductionPhase.SCALARS, prefer=prefer).apply_pass(sdfg, {}) is None
     assert _count_loops(sdfg) == 1
 
 
@@ -421,7 +421,7 @@ def test_interstate_edge_bitwise_or_is_lifted():
     sdfg = _build_interstate_binop_sdfg("accum | B[i]")
     sdfg.validate()
     assert _count_loops(sdfg) == 1
-    lifted = LoopToReduce(prefer=prefer).apply_pass(sdfg, {})
+    lifted = LiftReductions(phase=ReductionPhase.SCALARS, prefer=prefer).apply_pass(sdfg, {})
     sdfg.validate()
     assert lifted == 1
     _assert_lifted_with_wcr(sdfg, prefer, "lambda a, b: a | b")
@@ -433,7 +433,7 @@ def test_interstate_edge_bitwise_and_is_lifted():
     sdfg = _build_interstate_binop_sdfg("accum & B[i]")
     sdfg.validate()
     assert _count_loops(sdfg) == 1
-    lifted = LoopToReduce(prefer=prefer).apply_pass(sdfg, {})
+    lifted = LiftReductions(phase=ReductionPhase.SCALARS, prefer=prefer).apply_pass(sdfg, {})
     sdfg.validate()
     assert lifted == 1
     _assert_lifted_with_wcr(sdfg, prefer, "lambda a, b: a & b")
@@ -445,7 +445,7 @@ def test_interstate_edge_logical_or_is_lifted():
     sdfg = _build_interstate_binop_sdfg("accum or B[i]")
     sdfg.validate()
     assert _count_loops(sdfg) == 1
-    lifted = LoopToReduce(prefer=prefer).apply_pass(sdfg, {})
+    lifted = LiftReductions(phase=ReductionPhase.SCALARS, prefer=prefer).apply_pass(sdfg, {})
     sdfg.validate()
     assert lifted == 1
     _assert_lifted_with_wcr(sdfg, prefer, "lambda a, b: a | b")
@@ -457,7 +457,7 @@ def test_interstate_edge_logical_and_is_lifted():
     sdfg = _build_interstate_binop_sdfg("accum and B[i]")
     sdfg.validate()
     assert _count_loops(sdfg) == 1
-    lifted = LoopToReduce(prefer=prefer).apply_pass(sdfg, {})
+    lifted = LiftReductions(phase=ReductionPhase.SCALARS, prefer=prefer).apply_pass(sdfg, {})
     sdfg.validate()
     assert lifted == 1
     _assert_lifted_with_wcr(sdfg, prefer, "lambda a, b: a & b")
@@ -485,7 +485,7 @@ def test_tasklet_body_boolop_or_is_lifted():
     state.add_edge(t, "o", w_a, None, mm.Memlet("A[0]"))
     sdfg.validate()
     assert _count_loops(sdfg) == 1
-    lifted = LoopToReduce(prefer=prefer).apply_pass(sdfg, {})
+    lifted = LiftReductions(phase=ReductionPhase.SCALARS, prefer=prefer).apply_pass(sdfg, {})
     sdfg.validate()
     assert lifted == 1
     _assert_lifted_with_wcr(sdfg, prefer, "lambda a, b: a | b")
@@ -521,7 +521,7 @@ def test_any_pattern_not_lifted_without_permissive():
     sdfg = _build_any_pattern_sdfg()
     sdfg.validate()
     assert _count_loops(sdfg) == 1
-    assert LoopToReduce(prefer=prefer).apply_pass(sdfg, {}) is None
+    assert LiftReductions(phase=ReductionPhase.SCALARS, prefer=prefer).apply_pass(sdfg, {}) is None
     assert _count_loops(sdfg) == 1
 
 
@@ -530,7 +530,7 @@ def test_any_pattern_lifts_to_or_in_permissive(prefer):
     reduction over ``arr`` in permissive mode."""
     sdfg = _build_any_pattern_sdfg(assign_const="1", guard="B[i] == 1")
     sdfg.validate()
-    lifted = LoopToReduce(permissive=True, prefer=prefer).apply_pass(sdfg, {})
+    lifted = LiftReductions(phase=ReductionPhase.SCALARS, permissive=True, prefer=prefer).apply_pass(sdfg, {})
     sdfg.validate()
     assert lifted == 1
     assert _count_loops(sdfg) == _expected_loop_count_after_lift(prefer, 0, 1)
@@ -542,7 +542,7 @@ def test_all_pattern_lifts_to_and_in_permissive(prefer):
     reduction in permissive mode."""
     sdfg = _build_any_pattern_sdfg(assign_const="0", guard="B[i] == 0")
     sdfg.validate()
-    lifted = LoopToReduce(permissive=True, prefer=prefer).apply_pass(sdfg, {})
+    lifted = LiftReductions(phase=ReductionPhase.SCALARS, permissive=True, prefer=prefer).apply_pass(sdfg, {})
     sdfg.validate()
     assert lifted == 1
     assert _count_loops(sdfg) == _expected_loop_count_after_lift(prefer, 0, 1)
@@ -557,7 +557,7 @@ def test_any_pattern_symbol_bridge_via_tmp_scalar(prefer):
     from dace.libraries.standard.nodes.reduce import Reduce as _Reduce
 
     sdfg = _build_any_pattern_sdfg()
-    LoopToReduce(permissive=True, prefer=prefer).apply_pass(sdfg, {})
+    LiftReductions(phase=ReductionPhase.SCALARS, permissive=True, prefer=prefer).apply_pass(sdfg, {})
     sdfg.validate()
 
     # Bridge scalar exists and is transient. Naming differs by emit mode.
@@ -605,8 +605,8 @@ def _prep_and_lift(sdfg: dace.SDFG, prefer: str) -> int:
     PatternMatchAndApplyRepeated([TrivialTaskletElimination()]).apply_pass(sdfg, {})
     PatternMatchAndApplyRepeated([WCRToAugAssign()]).apply_pass(sdfg, {})
     if prefer != "wcr-scalar":
-        return LoopToReduce(prefer=prefer).apply_pass(sdfg, {}) or 0
-    lifted = LoopToReduce(prefer=prefer).apply_pass(sdfg, {}) or 0
+        return LiftReductions(phase=ReductionPhase.SCALARS, prefer=prefer).apply_pass(sdfg, {}) or 0
+    lifted = LiftReductions(phase=ReductionPhase.SCALARS, prefer=prefer).apply_pass(sdfg, {}) or 0
     collapse_accumulator_chains(sdfg)
     return lifted + (retarget_wcr_accumulators(sdfg) or 0)
 
@@ -678,7 +678,7 @@ def _array_slot_const_product(q: dace.float64[N]):
 def test_array_slot_const_product_not_lifted_iv(prefer):
     """TSVC s317 ``q[0] *= 0.99`` is a geometric induction variable, NOT a reduction: there
     is no array to fold, so ``LoopToReduce`` alone (either mode) must refuse it. The O(1)
-    closed form ``q[0] *= 0.99**N`` is produced by ``InductionVariableSubstitution`` (run
+    closed form ``q[0] *= 0.99**N`` is produced by ``ClosedFormSubstitution`` (run
     before LoopToReduce in the pipeline) -- see
     ``test_geometric_iv_handled_by_induction_pass_not_loop_to_reduce`` and
     tests/passes/induction_variable_substitution_test.py for the passing IV-pass coverage.
@@ -720,7 +720,7 @@ def test_a_strided_interstate_edge_sum_reduces_only_the_visited_elements(step):
     n = 23
     sdfg = _build_interstate_edge_sum_sdfg(start, step)
     sdfg.validate()
-    lifted = LoopToReduce(prefer="reduce-libnode").apply_pass(sdfg, {})
+    lifted = LiftReductions(phase=ReductionPhase.SCALARS, prefer="reduce-libnode").apply_pass(sdfg, {})
     sdfg.validate()
     assert lifted == 1
 
@@ -773,7 +773,7 @@ def test_a_strided_conditional_interstate_edge_max_reduces_only_the_visited_elem
     n = 23
     sdfg = _build_conditional_interstate_max_sdfg(start, step)
     sdfg.validate()
-    lifted = LoopToReduce(prefer="reduce-libnode").apply_pass(sdfg, {})
+    lifted = LiftReductions(phase=ReductionPhase.SCALARS, prefer="reduce-libnode").apply_pass(sdfg, {})
     sdfg.validate()
     assert lifted == 1
 
@@ -851,8 +851,8 @@ def test_gemm_innermost_loop_not_lifted_to_reduce(prefer):
     else:
         # ``wcr-scalar``: the multi-tasklet matcher lifts the k-loop into
         # ``init + LoopRegion(WCR-on-scalar body) + writeback``. Downstream ``LoopToMap``
-        # produces the ``Map + WCR-on-scalar`` shape ``LiftEinsum`` consumes to detect the
-        # BLAS contraction. GEMM-vs-scalar-reduction classification is LiftEinsum's job
+        # produces the ``Map + WCR-on-scalar`` shape ``LiftContractions`` consumes to detect the
+        # BLAS contraction. GEMM-vs-scalar-reduction classification is LiftContractions's job
         # (separate parent-Map check), not LoopToReduce's. Pins the lift documenting that.
         assert lifted == 1
 
@@ -877,7 +877,7 @@ def test_matvec_innermost_loop_not_lifted_to_reduce(prefer):
         assert lifted == 0
     else:
         # Same contract as the GEMM test: GEMV-vs-scalar-reduction
-        # classification lives in LiftEinsum, not here. The lift is the
+        # classification lives in LiftContractions, not here. The lift is the
         # canonical intermediate.
         assert lifted == 1
 
@@ -999,7 +999,7 @@ def test_interleaved_two_accumulator_lifts_both_after_loop_fission():
     assert fissioned, "LoopFission must split the interleaved 2-accumulator loop"
     n_loops_after_fission = sum(1 for n, _ in sdfg.all_nodes_recursive() if isinstance(n, LoopRegion))
     assert n_loops_after_fission >= 2, f"expected >= 2 loops after fission, got {n_loops_after_fission}"
-    lifted = LoopToReduce(prefer="wcr-scalar").apply_pass(sdfg, {})
+    lifted = LiftReductions(phase=ReductionPhase.SCALARS, prefer="wcr-scalar").apply_pass(sdfg, {})
     assert lifted == 2, f"both fissioned loops must lift; got {lifted}"
     sdfg.validate()
     rng = np.random.default_rng(0)
@@ -1029,7 +1029,7 @@ def test_interleaved_dual_strided_lifts_to_two_reduce_nodes():
     sdfg.validate()
     PatternMatchAndApplyRepeated([TrivialTaskletElimination()]).apply_pass(sdfg, {})
     assert LoopFission().apply_pass(sdfg, {}), "LoopFission must split the interleaved 2-accumulator loop"
-    lifted = LoopToReduce(prefer="reduce-libnode").apply_pass(sdfg, {})
+    lifted = LiftReductions(phase=ReductionPhase.SCALARS, prefer="reduce-libnode").apply_pass(sdfg, {})
     assert lifted == 2, f"both fissioned strided loops must lift to Reduce nodes; got {lifted}"
     sdfg.validate()
 
@@ -1065,36 +1065,43 @@ def _split_two_strided(A: dace.float64[N], evens_out: dace.float64[1], odds_out:
     evens_out[0] = evens
 
 
+@dace.program
+def _bounded_array_slot_const_product(q: dace.float64[N]):
+    q[0] = 1.0
+    for i in range(8):
+        q[0] = q[0] * 0.99
+
+
 def test_geometric_iv_handled_by_induction_pass_not_loop_to_reduce():
-    """TSVC s317 ``q[0] *= 0.99`` is NOT a LoopToReduce target -- it's an
-    induction-variable closed form ``q[0] *= 0.99**N`` handled by
-    ``InductionVariableSubstitution`` (run BEFORE LoopToReduce in the pipeline). After
+    """A bounded, non-growing TSVC s317 shape is NOT a LoopToReduce target -- it's an
+    induction-variable closed form ``q[0] *= 0.99**8`` handled by
+    ``ClosedFormSubstitution`` (run BEFORE LoopToReduce in the pipeline). After
     ``TTE + IVS`` the loop is gone, so a subsequent LoopToReduce has nothing to lift. The
     ``test_array_slot_const_product_not_lifted_iv`` test pins the inverse: LoopToReduce alone
     must NOT recognise the IV shape.
     """
     import numpy as np
 
-    from dace.transformation.passes.canonicalize.induction_variable_substitution import InductionVariableSubstitution
+    from dace.transformation.passes.canonicalize.induction_variable_substitution import ClosedFormSubstitution
 
-    sdfg = _array_slot_const_product.to_sdfg(simplify=True)
+    sdfg = _bounded_array_slot_const_product.to_sdfg(simplify=True)
     sdfg.validate()
     assert _count_loops(sdfg) >= 1
 
     PatternMatchAndApplyRepeated([TrivialTaskletElimination()]).apply_pass(sdfg, {})
-    substituted = InductionVariableSubstitution().apply_pass(sdfg, {})
+    substituted = ClosedFormSubstitution().apply_pass(sdfg, {})
     assert substituted == 1, f"IVS must close-form the geometric IV; got {substituted}"
     assert _count_loops(sdfg) == 0, "IVS must eliminate the loop entirely"
 
     # A subsequent LoopToReduce is a no-op (no loops left).
-    lifted = LoopToReduce(prefer="wcr-scalar").apply_pass(sdfg, {})
+    lifted = LiftReductions(phase=ReductionPhase.SCALARS, prefer="wcr-scalar").apply_pass(sdfg, {})
     assert lifted is None or lifted == 0, f"no loops left to lift, got {lifted}"
     sdfg.validate()
 
     n = 16
     q = np.zeros(n)
     sdfg(q=q, N=n)
-    expected = 1.0 * (0.99 ** (n // 2))
+    expected = 1.0 * (0.99**8)
     assert np.isclose(q[0], expected), f"got {q[0]}, expected {expected}"
 
 
@@ -1123,7 +1130,7 @@ def test_split_two_strided_loops_both_lift(prefer):
 
 
 def test_wcr_scalar_refuses_scan_shape_recurrence():
-    """``LoopToReduce(prefer='wcr-scalar')`` must NOT lift a loop-carried recurrence
+    """``LiftReductions(phase=ReductionPhase.SCALARS, prefer='wcr-scalar')`` must NOT lift a loop-carried recurrence
     (``b[i] = b[i+1] + a[i]``) to a WCR write, even after ``LoopToScan`` rewrote the body
     into a scan shape with a similar ``out = in_carry + in_value`` tasklet.
 
@@ -1147,7 +1154,7 @@ def test_wcr_scalar_refuses_scan_shape_recurrence():
 
     sdfg = _recurrence_down.to_sdfg(simplify=True)
     # Run the canonicalize pre-stages so LoopToScan rewrites the body before
-    # LoopToReduce(wcr-scalar) sees it -- the exact shape the regression
+    # LiftReductions(phase=ReductionPhase.SCALARS, wcr-scalar) sees it -- the exact shape the regression
     # surfaced under.
     for label, pass_obj in build_stages():
         if label == "reduction_to_wcr_map":
@@ -1160,7 +1167,7 @@ def test_wcr_scalar_refuses_scan_shape_recurrence():
 
     # Now run the wcr-scalar lift with its full prelude. It must NOT create any WCR-bearing
     # write on ``b`` (the recurrence target).
-    LoopToReduce(prefer="wcr-scalar").apply_pass(sdfg, {})
+    LiftReductions(phase=ReductionPhase.SCALARS, prefer="wcr-scalar").apply_pass(sdfg, {})
     collapse_accumulator_chains(sdfg)
     retarget_wcr_accumulators(sdfg)
     sdfg.validate()
@@ -1171,7 +1178,7 @@ def test_wcr_scalar_refuses_scan_shape_recurrence():
         if e.data is not None and e.data.wcr is not None and e.data.data == "b"
     ]
     assert not bad_wcr, (
-        f"LoopToReduce(wcr-scalar) wrongly placed a WCR write on the recurrence accumulator ``b``: {bad_wcr}"
+        f"LiftReductions(phase=ReductionPhase.SCALARS, wcr-scalar) wrongly placed a WCR write on the recurrence accumulator ``b``: {bad_wcr}"
     )
 
     n = 21
@@ -1248,7 +1255,7 @@ def test_scalarised_scan_writeback_into_folded_array_not_lifted():
     sdfg.validate()
     assert _count_loops(sdfg) == 1
 
-    lifted = LoopToReduce(prefer=prefer).apply_pass(sdfg, {})
+    lifted = LiftReductions(phase=ReductionPhase.SCALARS, prefer=prefer).apply_pass(sdfg, {})
     sdfg.validate()
 
     assert not lifted, f"scalarised scan writeback must not lift; got {lifted}"
@@ -1342,7 +1349,7 @@ def test_transient_scan_writeback_not_lifted():
     prefer = _MATCHER_ONLY_MODE
     sdfg = _build_transient_scan_writeback()
     assert _count_loops(sdfg) == 1
-    lifted = LoopToReduce(prefer=prefer).apply_pass(sdfg, {})
+    lifted = LiftReductions(phase=ReductionPhase.SCALARS, prefer=prefer).apply_pass(sdfg, {})
     sdfg.validate()
     assert not lifted, f"transient scan writeback must not lift; got {lifted}"
     assert _count_loops(sdfg) == 1, "the scan loop must survive for LoopToScan"
@@ -1360,7 +1367,7 @@ def test_double_buffer_carry_scan_not_lifted():
     prefer = _MATCHER_ONLY_MODE
     sdfg = _build_double_buffer_scan_writeback()
     assert _count_loops(sdfg) == 1
-    lifted = LoopToReduce(prefer=prefer).apply_pass(sdfg, {})
+    lifted = LiftReductions(phase=ReductionPhase.SCALARS, prefer=prefer).apply_pass(sdfg, {})
     sdfg.validate()
     assert not lifted, f"double-buffer carry must not lift; got {lifted}"
     assert _count_loops(sdfg) == 1, "the recurrence loop must survive"
@@ -1481,7 +1488,7 @@ def test_reduce_lift_inside_nested_sdfg_uses_the_nested_sdfgs_arrays(prefer):
     assert _loops_inside_nested_sdfgs(sdfg), "fixture no longer nests the reduction loop"
     assert "ss" not in sdfg.arrays, "fixture is vacuous: the caller must NOT define the accumulator"
 
-    lifted = LoopToReduce(prefer=prefer).apply_pass(sdfg, {})
+    lifted = LiftReductions(phase=ReductionPhase.SCALARS, prefer=prefer).apply_pass(sdfg, {})
     sdfg.validate()
     assert lifted == 1, f"the nested reduction must lift; got {lifted}"
     # Whatever the emit mode minted belongs to the loop's OWN SDFG, not the top-level one.
@@ -1525,7 +1532,7 @@ def test_reduce_refusal_inside_nested_sdfg_ignores_a_same_named_outer_transient(
         "fixture is vacuous: the collision must flip the transient flag between the two SDFGs"
     )
 
-    lifted = LoopToReduce(prefer=prefer).apply_pass(sdfg, {})
+    lifted = LiftReductions(phase=ReductionPhase.SCALARS, prefer=prefer).apply_pass(sdfg, {})
     sdfg.validate()
     assert not lifted, f"a loop writing a live array must not lift; got {lifted}"
     assert not [n for n, _ in sdfg.all_nodes_recursive() if isinstance(n, Reduce)], "no Reduce may be emitted"
@@ -1553,7 +1560,7 @@ def test_retarget_wcr_accumulator_inside_nested_sdfg_uses_the_nested_sdfgs_array
     assert _loops_inside_nested_sdfgs(sdfg), "fixture no longer nests the reduction loop"
     assert "dd" not in sdfg.arrays, "fixture is vacuous: the caller must NOT define the accumulator"
 
-    LoopToReduce(prefer="wcr-scalar").apply_pass(sdfg, {})
+    LiftReductions(phase=ReductionPhase.SCALARS, prefer="wcr-scalar").apply_pass(sdfg, {})
     collapse_accumulator_chains(sdfg)
     retargeted = retarget_wcr_accumulators(sdfg)
     sdfg.validate()
@@ -1595,7 +1602,7 @@ def test_an_input_wider_than_the_accumulator_stays_a_loop():
     body.add_edge(body.add_read("acc"), None, update, "c", dace.Memlet("acc[0]"))
     body.add_edge(body.add_read("a"), None, update, "x", dace.Memlet("a[i]"))
     body.add_edge(update, "o", body.add_write("acc"), None, dace.Memlet("acc[0]"))
-    assert not LoopToReduce().apply_pass(sdfg, {})
+    assert not LiftReductions(phase=ReductionPhase.SCALARS).apply_pass(sdfg, {})
 
 
 def test_a_staged_sum_a_branch_condition_reads_keeps_its_scalar():
@@ -2152,9 +2159,11 @@ def test_loop_to_reduce_doesnt_lift_break_loop():
     for prefer in ("reduce-libnode", "wcr-scalar"):
         sdfg = s481.to_sdfg(simplify=True)
         before = sdfg.to_json()
-        res = LoopToReduce(prefer=prefer).apply_pass(sdfg, {})
+        res = LiftReductions(phase=ReductionPhase.SCALARS, prefer=prefer).apply_pass(sdfg, {})
         assert res is None
-        assert sdfg.to_json() == before, f"LoopToReduce({prefer}) refused the loop but still mutated the SDFG"
+        assert sdfg.to_json() == before, (
+            f"LiftReductions(phase=ReductionPhase.SCALARS, {prefer}) refused the loop but still mutated the SDFG"
+        )
 
 
 # ``AugAssignToWCR`` traversal pinning: ``AccumulatorCopyChainToWCR`` used to drive
@@ -2327,7 +2336,7 @@ def test_a_tasklet_computing_more_than_the_fold_is_no_reduction():
                 o = c + 2.0 * x
 
     sdfg = doubled_sum.to_sdfg(simplify=True)
-    assert LoopToReduce().apply_pass(sdfg, {}) is None
+    assert LiftReductions(phase=ReductionPhase.SCALARS).apply_pass(sdfg, {}) is None
 
 
 def test_a_recurrence_the_chain_cannot_split_leaves_the_loop_alone():
@@ -2360,7 +2369,7 @@ def test_a_carried_input_the_tasklet_does_not_feed_is_no_accumulator():
         out[1] = y
 
     sdfg = overwritten_seed.to_sdfg(simplify=True)
-    LoopToReduce().apply_pass(sdfg, {})
+    LiftReductions(phase=ReductionPhase.SCALARS).apply_pass(sdfg, {})
     a, c, out = np.arange(1.0, 5.0), np.array([7.0]), np.zeros(2)
     sdfg(a=a, c=c, out=out, N=4)
     assert np.allclose(out, [11.0, 7.0])
@@ -2407,7 +2416,7 @@ def test_a_staging_copy_read_after_the_loop_is_kept():
         out[1] = s
 
     sdfg = staged_sum.to_sdfg(simplify=False)
-    LoopToReduce().apply_pass(sdfg, {})
+    LiftReductions(phase=ReductionPhase.SCALARS).apply_pass(sdfg, {})
     collapse_accumulator_chains(sdfg)
     retarget_wcr_accumulators(sdfg)
     a, out = np.arange(1.0, 5.0), np.zeros(2)

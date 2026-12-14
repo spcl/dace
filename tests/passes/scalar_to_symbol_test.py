@@ -527,15 +527,9 @@ def test_indirection_with_reindex(language):
     sdfg.add_edge(state_init2, state_init3, dace.InterstateEdge())
     sdfg.add_edge(state_init3, state_compute, dace.InterstateEdge())
 
-    tasklet1 = state_init1.add_tasklet(
-        name="init1", inputs=[], outputs=["out"], code="out = 1;", language=dace.Language.CPP
-    )
-    tasklet2 = state_init2.add_tasklet(
-        name="init2", inputs=[], outputs=["out"], code="out = 2;", language=dace.Language.CPP
-    )
-    tasklet3 = state_init3.add_tasklet(
-        name="init3", inputs=[], outputs=["out"], code="out = 3;", language=dace.Language.CPP
-    )
+    tasklet1 = state_init1.add_tasklet(name="init1", inputs=[], outputs=["out"], code="out = 1")
+    tasklet2 = state_init2.add_tasklet(name="init2", inputs=[], outputs=["out"], code="out = 2")
+    tasklet3 = state_init3.add_tasklet(name="init3", inputs=[], outputs=["out"], code="out = 3")
 
     dst = state_init1.add_write("index_0")
     memlet = dace.Memlet(expr="index_0", subset="0")
@@ -617,14 +611,14 @@ def test_multidim_cpp():
 
     state = sdfg.add_state()
     state.add_edge(
-        state.add_tasklet("s1", {}, {"o"}, "o = 20;", language=dace.Language.CPP),
+        state.add_tasklet("s1", {}, {"o"}, "o = 20"),
         "o",
         state.add_write("sz1"),
         None,
         dace.Memlet("sz1"),
     )
     state.add_edge(
-        state.add_tasklet("s2", {}, {"o"}, "o = 10;", language=dace.Language.CPP),
+        state.add_tasklet("s2", {}, {"o"}, "o = 10"),
         "o",
         state.add_write("sz2"),
         None,
@@ -632,15 +626,15 @@ def test_multidim_cpp():
     )
 
     state = sdfg.add_state_after(state)
-    t1 = state.add_tasklet("w1", {"i"}, {"o"}, "o = i - 5;", language=dace.Language.CPP)
-    t2 = state.add_tasklet("w2", {"i"}, {"o"}, "o = i - 3;", language=dace.Language.CPP)
+    t1 = state.add_tasklet("w1", {"i"}, {"o"}, "o = i - 5")
+    t2 = state.add_tasklet("w2", {"i"}, {"o"}, "o = i - 3")
     state.add_edge(state.add_read("sz1"), None, t1, "i", dace.Memlet("sz1"))
     state.add_edge(state.add_read("sz2"), None, t2, "i", dace.Memlet("sz2"))
     state.add_edge(t1, "o", state.add_write("ind1"), None, dace.Memlet("ind1"))
     state.add_edge(t2, "o", state.add_write("ind2"), None, dace.Memlet("ind2"))
 
     state = sdfg.add_state_after(state)
-    t3 = state.add_tasklet("warr", {"i1", "i2"}, {"arr"}, "arr[i1][i2] = 1.0;", language=dace.Language.CPP)
+    t3 = state.add_tasklet("warr", {"i1", "i2"}, {"arr"}, "arr[i1][i2] = 1.0")
     state.add_edge(state.add_read("ind1"), None, t3, "i1", dace.Memlet("ind1"))
     state.add_edge(state.add_read("ind2"), None, t3, "i2", dace.Memlet("ind2"))
     state.add_edge(t3, "arr", state.add_write("A"), None, dace.Memlet("A"))

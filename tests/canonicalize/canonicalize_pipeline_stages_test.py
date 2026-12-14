@@ -3,7 +3,7 @@
 targeting stage paths not covered by ``canonicalize_pipeline_test.py``:
 accumulator reduction, perfect-loop-nesting fission, a partially-shared
 transient (partial fission), a conditional with an ``else`` branch,
-indirect scatter, and a guarded multi-statement stencil (MoveIfIntoMap
+indirect scatter, and a guarded multi-statement stencil (row-3 guard sink
 -> fission -> fuse -> conditional recombination).
 
 Every test asserts the canonicalized SDFG validates, reaches the

@@ -14,6 +14,7 @@ import pytest
 import dace
 from dace.libraries.blas.nodes.batched_matmul import BATCH_INDEX, BatchedMatMul
 from dace.libraries.blas.nodes.matmul import MatMul
+from dace.transformation.passes.canonicalize.finalize import finalize_for_target, offload_to_gpu
 from dace.transformation.passes.canonicalize.pipeline import canonicalize
 
 NA, NB, BS, R = (dace.symbol(s) for s in ("NA", "NB", "BS", "R"))
@@ -79,6 +80,9 @@ def test_the_guarded_block_products_become_one_gathered_batched_product():
     libs = [n for n, _ in sdfg.all_nodes_recursive() if isinstance(n, (MatMul, BatchedMatMul))]
     assert len(libs) == 1 and isinstance(libs[0], BatchedMatMul), libs
     assert set(BATCH_INDEX.values()) <= set(libs[0].in_connectors)
+    offload_to_gpu(sdfg)
+    finalize_for_target(sdfg, "gpu")
+    sdfg.validate()
 
 
 @dace.program
@@ -106,17 +110,198 @@ def test_a_guard_the_nest_writes_is_not_batched():
     """The nest clears ``flag[ia + 1]``, so the count and fill copies, which read ``flag`` before any of those
     writes, would select iterations the nest skips."""
     sdfg = guard_cleared_by_the_nest.to_sdfg(simplify=True)
+    with pytest.warns(UserWarning, match="MoveIfIntoLoop.*refusing"):
+        canonicalize(sdfg, target="gpu")
+    libs = [n for n, parent in sdfg.all_nodes_recursive() if isinstance(n, BatchedMatMul)]
+    assert not libs, libs
+    sdfg.validate()
     canonicalize(sdfg, target="gpu")
     libs = [n for n, parent in sdfg.all_nodes_recursive() if isinstance(n, BatchedMatMul)]
     assert not libs, libs
+    sdfg.validate()
+
+
+@dace.program
+def tail_bound_guard_products(
+    a_index: dace.int64[NA, 2],
+    a_blocks: dace.float64[NA, BS, BS],
+    W: dace.float64[BS, BS],
+    C: dace.float64[NA * BS, BS],
+):
+    k = 0
+    for ia in range(NA):
+        if k != 0:
+            continue
+        a_bid = a_index[ia, 0]
+        product = a_blocks[a_bid] @ W
+        for bi in range(BS):
+            for bj in range(BS):
+                C[ia * BS + bi, bj] = product[bi, bj]
+        k = a_index[ia, 1]
+
+
+@dace.program
+def rebound_rhs_guard_products(
+    a_index: dace.int64[NA, 2],
+    a_blocks: dace.float64[NA, BS, BS],
+    W: dace.float64[BS, BS],
+    C: dace.float64[NA * BS, BS],
+):
+    t = 0
+    for ia in range(NA):
+        x = t + 1
+        if x <= 0:
+            continue
+        a_bid = a_index[ia, 1]
+        product = a_blocks[a_bid] @ W
+        for bi in range(BS):
+            for bj in range(BS):
+                C[ia * BS + bi, bj] = product[bi, bj]
+        t = a_index[ia, 0]
+
+
+@dace.program
+def chained_tail_bound_guard_products(
+    a_index: dace.int64[NA, 2],
+    a_blocks: dace.float64[NA, BS, BS],
+    W: dace.float64[BS, BS],
+    C: dace.float64[NA * BS, BS],
+):
+    z = 0
+    for ia in range(NA):
+        y = z + 1
+        x = y + 1
+        if x <= 0:
+            continue
+        a_bid = a_index[ia, 1]
+        product = a_blocks[a_bid] @ W
+        for bi in range(BS):
+            for bj in range(BS):
+                C[ia * BS + bi, bj] = product[bi, bj]
+        z = a_index[ia, 0]
+
+
+@dace.program
+def chained_dominating_guard_products(
+    a_index: dace.int64[NA, 2],
+    a_blocks: dace.float64[NA, BS, BS],
+    W: dace.float64[BS, BS],
+    C: dace.float64[NA * BS, BS],
+):
+    for ia in range(NA):
+        y = a_index[ia, 0]
+        x = y + 1
+        if x <= 0:
+            continue
+        a_bid = a_index[ia, 1]
+        product = a_blocks[a_bid] @ W
+        for bi in range(BS):
+            for bj in range(BS):
+                C[ia * BS + bi, bj] = product[bi, bj]
+
+
+@dace.program
+def carry_in_guard_products(
+    a_index: dace.int64[NA, 2],
+    a_blocks: dace.float64[NA, BS, BS],
+    W: dace.float64[BS, BS],
+    C: dace.float64[NA * BS, BS],
+):
+    u = 0
+    for ia in range(NA):
+        a_bid = a_index[ia, 1]
+        if a_bid < 0:
+            continue
+        product = a_blocks[a_bid] @ W
+        for bi in range(BS):
+            for bj in range(BS):
+                C[ia * BS + bi, bj] = product[bi, bj] + u
+        u = a_index[ia, 0]
+
+
+def declined_sdfg(name: str, prog) -> object:
+    """The GPU-canonicalized SDFG of ``prog``, asserted not batched and valid."""
+    sdfg = prog.to_sdfg(simplify=True)
+    sdfg.name = name
+    sdfg.validate()
+    with pytest.warns(UserWarning, match="MoveIfIntoLoop.*refusing"):
+        canonicalize(sdfg, target="gpu")
+    libs = [n for n, parent_state in sdfg.all_nodes_recursive() if isinstance(n, BatchedMatMul)]
+    assert not libs, libs
+    sdfg.validate()
+    canonicalize(sdfg, target="gpu")
+    libs = [n for n, parent_state in sdfg.all_nodes_recursive() if isinstance(n, BatchedMatMul)]
+    assert not libs, libs
+    sdfg.validate()
+    return sdfg
+
+
+def check_declined_numerics(name: str, prog, a_index: np.ndarray, rows: list) -> None:
+    """Run the declined SDFG on CPU and compare whole rows against the program's own loop."""
+    sdfg = declined_sdfg(name, prog)
+    rng = np.random.default_rng(7)
+    na, bs = a_index.shape[0], 3
+    a_blocks, W = rng.random((na, bs, bs)), rng.random((bs, bs))
+    C = np.zeros((na * bs, bs))
+    sdfg(a_index=a_index, a_blocks=a_blocks, W=W, C=C, NA=na, BS=bs)
+    ref = np.zeros((na * bs, bs))
+    for ia, row in enumerate(rows):
+        if row is not None:
+            ref[ia * bs : (ia + 1) * bs] = row(a_blocks, W)
+    assert np.allclose(C, ref, rtol=1e-12), (C, ref)
+
+
+def test_a_tail_bound_guard_is_not_batched_and_keeps_its_numerics():
+    """The guard reads ``k`` from the previous iteration; its only in-nest binding sits in the tail."""
+    a_index = np.array([[0, 0], [1, 5], [2, 0], [3, 7]], dtype=np.int64)
+    rows = [lambda a, w: a[0] @ w, lambda a, w: a[1] @ w, None, None]
+    check_declined_numerics("tail_bound_guard", tail_bound_guard_products, a_index, rows)
+
+
+def test_a_rebound_rhs_guard_is_not_batched_and_keeps_its_numerics():
+    """The guard's ``x = t + 1`` reads ``t`` as rebound by the tail assignment, not by a dominating one."""
+    a_index = np.array([[2, 0], [0, 1], [1, 2], [3, 3]], dtype=np.int64)
+    rows = [lambda a, w, i=i: a[a_index[i, 1]] @ w for i in range(4)]
+    check_declined_numerics("rebound_rhs_guard", rebound_rhs_guard_products, a_index, rows)
+
+
+def test_a_chained_tail_bound_guard_is_not_batched_and_keeps_its_numerics():
+    """The guard resolves through ``x = y + 1``, ``y = z + 1`` to a ``z`` only the tail binds."""
+    a_index = np.array([[1, 0], [2, 1], [0, 2], [3, 3]], dtype=np.int64)
+    rows = [lambda a, w, i=i: a[a_index[i, 1]] @ w for i in range(4)]
+    check_declined_numerics("chained_tail_bound_guard", chained_tail_bound_guard_products, a_index, rows)
+
+
+def test_a_carry_in_read_in_the_work_is_not_batched_and_keeps_its_numerics():
+    """``u`` is read in the work and assigned only in the tail; cloning would rename it uninitialized."""
+    a_index = np.array([[1, 0], [2, 1], [0, 2], [3, 3]], dtype=np.int64)
+    rows = [
+        lambda a, w: a[0] @ w + 0,
+        lambda a, w: a[1] @ w + 1,
+        lambda a, w: a[2] @ w + 2,
+        lambda a, w: a[3] @ w + 0,
+    ]
+    check_declined_numerics("carry_in_guard", carry_in_guard_products, a_index, rows)
+
+
+def test_chained_dominating_guard_bindings_are_batched():
+    """``x = y + 1`` with ``y`` bound dominatingly inlines to the guard and the product is batched."""
+    sdfg = chained_dominating_guard_products.to_sdfg(simplify=True)
+    sdfg.name = "chained_dominating_guard"
+    canonicalize(sdfg, target="gpu")
+    libs = [n for n, parent_state in sdfg.all_nodes_recursive() if isinstance(n, (MatMul, BatchedMatMul))]
+    assert len(libs) == 1 and isinstance(libs[0], BatchedMatMul), libs
+    # Only ``_a`` is gathered here; ``W`` is shared.
+    assert BATCH_INDEX["_a"] in libs[0].in_connectors
+    offload_to_gpu(sdfg)
+    finalize_for_target(sdfg, "gpu")
+    sdfg.validate()
 
 
 @pytest.mark.gpu
 def test_the_gathered_batched_product_matches_numpy():
     """The device run sums each guarded pair's product into its block, as the nest does."""
     import cupy as cp
-
-    from dace.transformation.passes.canonicalize.finalize import finalize_for_target, offload_to_gpu
 
     sdfg = batched_sdfg("gathered_block_products_gpu")
     offload_to_gpu(sdfg)
@@ -142,3 +327,8 @@ if __name__ == "__main__":
     test_the_guarded_block_products_become_one_gathered_batched_product()
     test_the_gathered_batched_product_matches_numpy()
     test_a_guard_the_nest_writes_is_not_batched()
+    test_a_tail_bound_guard_is_not_batched_and_keeps_its_numerics()
+    test_a_rebound_rhs_guard_is_not_batched_and_keeps_its_numerics()
+    test_a_chained_tail_bound_guard_is_not_batched_and_keeps_its_numerics()
+    test_a_carry_in_read_in_the_work_is_not_batched_and_keeps_its_numerics()
+    test_chained_dominating_guard_bindings_are_batched()

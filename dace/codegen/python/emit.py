@@ -725,11 +725,6 @@ def generate(sdfg: SDFG) -> str:
     emitter = Emitter(sdfg)
     function = emitter.function()
     prelude = PRELUDE
-    if Config.get("compiler", "python", "tile_dialect") == "triton":
-        # Avoid import loop
-        from dace.libraries.triton_expansions import sources_used
-
-        emitter.kernels.extend(sources_used(function))
     if "cupy." in function or emitter.kernels:
         prelude = prelude.replace("import numpy as np\n", "import cupy\nimport numpy as np\n")
     # A library expansion may call SciPy's (or CuPy's) linear algebra: imported only then

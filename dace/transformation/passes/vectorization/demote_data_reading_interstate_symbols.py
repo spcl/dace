@@ -1,20 +1,11 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
-"""Turn a symbol an interstate edge assigns FROM ARRAY DATA back into ordinary data flow.
+"""Turn a symbol an interstate edge assigns FROM ARRAY DATA back into data flow.
 
-The frontend routes an array element into a body through an interstate assignment
-(``b_index = b[i]``), so the state that consumes it reads a bare symbol that names no map
-parameter yet holds a different value in every lane. Two passes then disagree about that symbol:
-``ConvertTaskletsToTileOps`` treats a symbol operand as tile-invariant and would splat lane 0
-across the tile, and ``lane_dependent_through_interstate_assignment`` catches exactly that and
-refuses the whole kernel. On CloudSC one such assignment --
-``za_slice_plus_zsolac_slice = zsolac[jl - 1] + za[jk - 1, jl - 1]`` -- refused the entire SDFG,
-which left 974 already-classified maps un-tiled.
-
-The read is data flow spelled as a symbol, so give it back its data flow: demote the symbol to a
-Register scalar and re-emit the assignment as a tasklet reading the arrays through memlets, which
-is a shape the tile pipeline already widens. Nothing here is vectorization-specific -- it removes a
-read that ``AccessNode`` analysis cannot see -- but it runs in the vectorizer because that is where
-the invisible read turns into a refusal.
+The frontend spells an array-element read as an interstate assignment
+(``b = A[i]``), so the consumer reads a bare symbol with a different value
+per lane. The tile converter would splat lane 0 across the tile and refuse
+the kernel. Demote the symbol to a Register scalar and re-emit the
+assignment as a tasklet reading the arrays through memlets.
 """
 
 from typing import Any
@@ -27,10 +18,7 @@ from dace.transformation.passes.canonicalize.normalization.demote_non_structural
 
 
 def data_reading_assigned_symbols(sd: SDFG) -> OrderedSet[str]:
-    """Symbols ``sd``'s own interstate edges assign an expression that READS one of its arrays.
-
-    Insertion-ordered, because the demotion it drives adds arrays to the SDFG.
-    """
+    """Symbols ``sd``'s own interstate edges assign from one of its arrays, in insertion order."""
     found: OrderedSet[str] = OrderedSet()
     for edge in sd.all_interstate_edges():
         for name, rhs in edge.data.assignments.items():

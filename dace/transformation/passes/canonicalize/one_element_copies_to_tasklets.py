@@ -1,11 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
-"""A copy of one element inside a map is a tasklet in the canonical form: ``__out = __in``.
-
-:class:`~dace.transformation.passes.canonicalize.eliminate_trivial_tasklets.EliminateTrivialTasklets` turns copy
-tasklets into access-node copies so the scalar folds can remove the copied scalar. A copy no fold removed (a scalar
-with several readers, such as a guard's ``y_index = y[i]``) goes back to a tasklet here: an access-node copy hides
-the element from passes that move dataflow between scopes (MapFission widens the scalar but not a copy's other
-subset)."""
+"""Fold one-element copies into tasklets."""
 
 import copy
 from typing import Any
@@ -19,8 +13,7 @@ from dace.transformation import transformation
 
 
 def one_element_copy(sdfg: SDFG, state: SDFGState, edge: MultiConnectorEdge[Memlet]) -> bool:
-    """Whether ``edge`` copies one element from an access node or a map entry into an access node, between two
-    containers that are not views."""
+    """Whether ``edge`` copies one element from an access node or a map entry into an access node, between two containers that are not views."""
     memlet = edge.data
     if not isinstance(edge.dst, nodes.AccessNode) or not isinstance(edge.src, (nodes.AccessNode, nodes.MapEntry)):
         return False
@@ -47,9 +40,7 @@ def to_tasklet(state: SDFGState, edge: MultiConnectorEdge[Memlet]) -> None:
 
 @transformation.explicit_cf_compatible
 class OneElementCopiesToTasklets(ppl.Pass):
-    """Turn every one-element access-node copy inside a map into a copy tasklet; see the module docstring. A copy
-    outside every map moves no dataflow between scopes and stays a copy (on the GPU a device copy, not a one-thread
-    kernel)."""
+    """Turn every one-element access-node copy inside a map into a copy tasklet; see the module docstring."""
 
     CATEGORY: str = "Canonicalization"
 

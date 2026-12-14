@@ -152,8 +152,7 @@ from dace.transformation.passes.vectorization.utils.pass_invariants import (
     no_widened_scalar_tasklets,
 )
 
-# Unified WidenAccesses pass (replaces InferBodyTransientShapes + WidenScalarsToTiles
-# per user direction 2026-06-10). See the pass docstring for the 5-step algorithm.
+# Unified WidenAccesses pass.
 from dace.transformation.passes.vectorization.widen_accesses import PruneUnreadLaneSymbols, WidenAccesses
 
 #: Tile lib-node types -- all of them, used by the implementation selector.
@@ -198,7 +197,7 @@ def restore_sdfg_in_place(target: dace.SDFG, source: dace.SDFG) -> None:
     target._cfg_list = []
     target._sdfg = target
     # Re-point every block at every nesting level at ``target``; a stale owner inside a LoopRegion
-    # becomes ``sdfg=None`` after a later deepcopy (polybench lu / gramschmidt).
+    # becomes ``sdfg=None`` after a later deepcopy.
     for region in target.all_control_flow_regions():
         for block in region.nodes():
             block._sdfg = target
@@ -224,15 +223,10 @@ _VALID_SCALAR_REMAINDER = ("scalar", "tile_k1")
 
 
 def expand_nested_sdfg_inputs_to_fixpoint(sdfg: dace.SDFG) -> int:
-    """Apply :class:`ExpandNestedSDFGInputs` until no NestedSDFG matches, exactly as
-    ``sdfg.apply_transformations_repeated(ExpandNestedSDFGInputs)`` does.
+    """Apply :class:`ExpandNestedSDFGInputs` until no NestedSDFG matches.
 
-    The matcher restarts its enumeration after every application, so it re-probes every settled
-    NestedSDFG once per apply. The probe reads only the node's ``no_inline`` flag, its boundary
-    edges and the owning SDFG's descriptors; an apply writes only its own state (boundary edges,
-    connectors, threaded index reads) and its nested subtree. A refusal anywhere else still holds,
-    so only those two places are probed again, in the matcher's order (regions parent-first, states
-    and nodes in graph order).
+    Restarts enumeration after every apply; refusals are cached and only the
+    apply's own state plus its nested subtree are re-probed.
 
     :param sdfg: The SDFG to transform in place.
     :returns: The number of applications.
@@ -288,8 +282,7 @@ def expand_nested_sdfg_inputs_to_fixpoint(sdfg: dace.SDFG) -> int:
 
 
 def control_flow_regions(sdfg: dace.SDFG) -> list[ControlFlowRegion]:
-    """Every control-flow region under ``sdfg`` in preorder. A root SDFG's ``cfg_list`` already holds
-    exactly that list (adding and removing blocks keeps it current), so no walk is needed."""
+    """Every control-flow region under ``sdfg`` in preorder (``cfg_list`` is already that list)."""
     if sdfg.parent_nsdfg_node is None:
         return list(sdfg.cfg_list)
     return list(sdfg.all_control_flow_regions(recursive=True))
@@ -316,14 +309,8 @@ def in_map_body(sdfg: dace.SDFG, top: dace.SDFG, cache: dict[dace.SDFG, bool]) -
 def state_fusion_extended_to_fixpoint(sdfg: dace.SDFG) -> int:
     """Apply :class:`StateFusionExtended` inside map bodies until no state pair matches.
 
-    Only map bodies: the caller's recipe already fused every other state, and branch lowering only
-    splits the bodies the tiler widens.
-
-    The matcher restarts after every fusion and so re-probes every settled pair. A probe reads the
-    pair's own states (nested SDFGs included), the interstate edges around the first state and the
-    owning SDFG's descriptors; a fusion rewrites the pair, the surviving state's neighborhood and,
-    through the moved nodes, the states enclosing this SDFG. Refusals outside those are kept, and
-    pairs are probed in the matcher's order (regions parent-first, edges of the collapsed region).
+    Only map bodies: the caller already fused every other state. Restarts after
+    every fusion; refusals outside the fused pair and its neighborhood still hold.
 
     :param sdfg: The SDFG to transform in place.
     :returns: The number of fusions.
@@ -423,12 +410,8 @@ class RunExpandNestedSDFGInputs(ppl.Pass):
     def apply_pass(self, sdfg: dace.SDFG, pipeline_results: dict[str, Any]) -> dict[str, Any] | None:
         """Widen body-NSDFG boundary memlets, then repair the widened connectors.
 
-        :returns: The number of widenings applied; ``0`` when nothing widened but the two
-                  repairs below still edited the graph; ``None`` only when the SDFG was left
-                  untouched. ``apply_pass`` returning ``None`` means "did not modify the
-                  SDFG" -- the pipeline then skips its per-stage ``validate()`` and leaves
-                  ``self._modified`` alone (stale analyses, early ``FixedPointPipeline``
-                  exit) -- and both repairs run unconditionally.
+        :returns: The number of widenings applied; ``0`` when only repairs edited the
+                  graph; ``None`` when the SDFG was left untouched.
         """
         applied = expand_nested_sdfg_inputs_to_fixpoint(sdfg)
         # ``ExpandNestedSDFGInputs`` re-derives each widened connector descriptor by deep-copying
@@ -471,15 +454,25 @@ class RunExpandNestedSDFGInputs(ppl.Pass):
         return bound
 
 
+def raise_on_wcr_violations(violations: list[tuple[str, tuple[str, ...]]], message_prefix: str) -> None:
+    """Raise :class:`VectorizeUnsupported` for any violation not confined to already-marked maps."""
+    active = [
+        (message, labels)
+        for message, labels in violations
+        if not labels or not all(label.endswith(NO_VECTORIZE_MARKER) for label in labels)
+    ]
+    if active:
+        maps = tuple(OrderedSet(label for _, labels in active for label in labels))
+        if any(not labels for _, labels in active):
+            maps = ()
+        raise VectorizeUnsupported(f"{message_prefix}: {active[0][0]}", maps=maps)
+
+
 class AssertNoNestedSDFGWCR(ppl.Pass):
     """Vectorizer-entry guard: no write-conflict resolution survives inside a body NSDFG.
 
-    The tile path assumes no inner WCR (design 3.5: WCR lives only at the outer ``AN -> MapExit``
-    boundary, lifted to ``TileReduce``); the tile emitters would silently drop one. The allowed
-    scalar-reduction-out form sits on the NSDFG -> MapExit edge in the PARENT state, so it is not
-    flagged. A surviving WCR (an in-place RMW whose write is not provably lane-injective) is an
-    un-tileable shape: raise :class:`VectorizeUnsupported` so the orchestrator restores the kernel
-    un-tiled rather than crash. Read-only.
+    The tile emitters would silently drop an inner WCR; refuse so the
+    orchestrator restores the kernel un-tiled instead of crashing. Read-only.
     """
 
     CATEGORY: str = "Vectorization Preparation"
@@ -494,20 +487,12 @@ class AssertNoNestedSDFGWCR(ppl.Pass):
         return []
 
     def apply_pass(self, sdfg: dace.SDFG, pipeline_results: dict[str, Any]) -> dict[str, Any] | None:
-        # Refuse only the maps around the violating edges, as ``AssertNoBodyWCR`` does: a map an earlier refusal
-        # marked stays scalar, and only a violation outside every map refuses the kernel.
-        violations = [
-            (message, labels)
-            for message, labels in nested_sdfg_wcr_violations(sdfg, allow_boundary_duplicates=True)
-            if not labels or not all(label.endswith(NO_VECTORIZE_MARKER) for label in labels)
-        ]
-        if violations:
-            maps = tuple(OrderedSet(label for message, labels in violations for label in labels))
-            if any(not labels for message, labels in violations):
-                maps = ()
-            raise VectorizeUnsupported(
-                f"unresolved WCR inside the body NSDFG before tiling: {violations[0][0]}", maps=maps
-            )
+        # Refuse only the maps around the violating edges: a marked map stays scalar, and only a
+        # violation outside every map refuses the kernel.
+        raise_on_wcr_violations(
+            list(nested_sdfg_wcr_violations(sdfg, allow_boundary_duplicates=True)),
+            "unresolved WCR inside the body NSDFG before tiling",
+        )
         return None
 
 
@@ -530,17 +515,7 @@ class AssertNoBodyWCR(ppl.Pass):
         # refuses the kernel.
         violations = [(message, (label,)) for message, label in map_body_wcr_violations(sdfg)]
         violations += list(nested_sdfg_wcr_violations(sdfg))
-        # A map an earlier refusal marked stays scalar, so what its body holds is not in the region to be tiled
-        violations = [
-            (message, labels)
-            for message, labels in violations
-            if not labels or not all(label.endswith(NO_VECTORIZE_MARKER) for label in labels)
-        ]
-        if violations:
-            maps = tuple(OrderedSet(label for _, labels in violations for label in labels))
-            if any(not labels for _, labels in violations):
-                maps = ()
-            raise VectorizeUnsupported(f"loose WCR in the region to be tiled: {violations[0][0]}", maps=maps)
+        raise_on_wcr_violations(violations, "loose WCR in the region to be tiled")
         return None
 
 
@@ -635,16 +610,7 @@ class _RunInlineBranchLoweredNSDFGs(ppl.Pass):
         return []
 
     def apply_pass(self, sdfg: dace.SDFG, pipeline_results: dict[str, Any]) -> dict[str, Any] | None:
-        """Fuse, promote, then inline the branch-lowered body NestedSDFGs.
-
-        :returns: The number of inlines applied; ``0`` when nothing inlined but the state
-                  fusion or the inout promotion below still edited the graph; ``None`` only
-                  when the SDFG was left untouched. ``apply_pass`` returning ``None`` means
-                  "did not modify the SDFG" -- the pipeline then skips its per-stage
-                  ``validate()`` and leaves ``self._modified`` alone (stale analyses, early
-                  ``FixedPointPipeline`` exit) -- and both preprocess steps run
-                  unconditionally.
-        """
+        """Fuse, then promote masked-write out-connectors to inout before inlining."""
         fused = state_fusion_extended_to_fixpoint(sdfg)
         promoted = _promote_read_output_connectors_to_inout(sdfg)
         applied = sdfg.apply_transformations_repeated(
@@ -696,9 +662,7 @@ def validate_knobs(
 
 
 def mark_host_maps_no_vectorize(sdfg: dace.SDFG) -> None:
-    """Mark every map that runs on the host, outside every GPU kernel, as no tile candidate: a device tile op cannot
-    run there (sgs_pcg's row sum in its sequential sweep). Every tile pass reads the mark through the shared gate, so
-    none splits or nests a map another pass refuses to tile."""
+    """Mark every host map as no tile candidate: a device tile op cannot run there."""
     for node, state in sdfg.all_nodes_recursive():
         if (
             isinstance(node, dace.nodes.MapEntry)
@@ -711,21 +675,9 @@ def mark_host_maps_no_vectorize(sdfg: dace.SDFG) -> None:
 def normalize_loop_nests(sdfg: dace.SDFG) -> None:
     """Normalise loop-nest map bodies so a K-dim tile spans K genuine map dims.
 
-    ``LoopToMap`` wraps each parallelised body in an NSDFG, so nested ``for j: for i:``
-    becomes ``j-map -> NSDFG -> i-map`` -- non-adjacent maps ``MapCollapse`` cannot fuse. So:
-
-    1. Inline the wrapper NSDFGs (and any single-state leaf body) via ``InlineSDFG`` /
-       ``InlineMultistateSDFG`` so the maps become adjacent. A multi-state body, or one
-       that reads and writes an inout connector through one access node (cloudsc ``zqlhs``
-       RMW / ``vbor`` reused-scalar chains), is left intact for the walker -- the candidates
-       are enumerated here rather than handed to the matcher, because ``InlineSDFG`` accepts
-       such a body.
-    2. ``MapCollapse`` the now-adjacent perfectly-nested single-param maps into one
-       multi-param map.
-
-    Memlet propagation is intentionally NOT run: ``ExpandNestedSDFGInputs`` later widens
-    every body-NSDFG boundary memlet to the full source-array subset (design 2.4), so a
-    tighten-here step would be undone. The inner classifier reads inner memlets directly.
+    Inlines wrapper NSDFGs so nested maps become adjacent, then ``MapCollapse``s
+    them. Memlet propagation is NOT run: the later boundary widening covers the
+    full source-array subset, so tightening here would be undone.
 
     :param sdfg: SDFG to normalise in place.
     """
@@ -735,15 +687,7 @@ def normalize_loop_nests(sdfg: dace.SDFG) -> None:
 
 
 def rewrites_inout_through_one_access_node(nsdfg: dace.nodes.NestedSDFG) -> bool:
-    """Whether an inout connector of ``nsdfg`` is read and written through one inner access node.
-
-    That is the RMW chain body the tile descent walks (cloudsc ``zqlhs``). A loop-nest wrapper
-    reads an inout container at a source node and writes it at a separate sink node, so it is
-    not one.
-
-    :param nsdfg: The nested SDFG node.
-    :returns: True if some inner access node of an inout connector has both in- and out-edges.
-    """
+    """Whether an inout connector of ``nsdfg`` is read and written through one inner access node."""
     inout = OrderedSet(nsdfg.in_connectors) & OrderedSet(nsdfg.out_connectors)
     return any(
         node.data in inout and state.in_degree(node) > 0 and state.out_degree(node) > 0
@@ -755,11 +699,8 @@ def rewrites_inout_through_one_access_node(nsdfg: dace.nodes.NestedSDFG) -> bool
 def inline_loop_nest_wrappers(sdfg: dace.SDFG) -> int:
     """Inline every body NestedSDFG except the RMW chain bodies the tile descent walks.
 
-    ``InlineSDFG`` inlines a nested SDFG that reads and writes one container through a single
-    access node (PR #2586), so handing the whole graph to the matcher now flattens the cloudsc
-    ``zqlhs`` RMW body that :func:`normalize_loop_nests` has to keep. Enumerate the candidates
-    instead and probe only the nodes the descent does not need
-    (see :func:`rewrites_inout_through_one_access_node`).
+    Enumerates candidates instead of handing the graph to the matcher, so the
+    RMW bodies ``InlineSDFG`` would accept are kept.
 
     :param sdfg: SDFG to inline in place.
     :returns: The number of inlines applied.
@@ -797,15 +738,13 @@ def resolve_body_nsdfg_symbol_aliases(sdfg: dace.SDFG) -> None:
         renames = {}
         for inner_sym, mapped in list(node.symbol_mapping.items()):
             mapped_expr = symbolic.pystr_to_symbolic(str(mapped))
-            # A bare-symbol mapping to a DIFFERENT name is a pure rename; a literal /
-            # offset / identity is not.
+            # A bare-symbol mapping to a DIFFERENT name is a pure rename.
             if not isinstance(mapped_expr, sympy.Symbol) or str(mapped_expr) == inner_sym:
                 continue
             renames[inner_sym] = str(mapped_expr)
         if not renames:
             continue
-        # A target an inner map binds would capture the renamed accesses: give that map parameter a fresh name first.
-        # A target an inner loop binds keeps its alias.
+        # A target an inner map binds would capture the renamed accesses: rename it first.
         captured = set(renames.values()) & scope_bound_names(inner)
         if captured:
             taken = (
@@ -820,42 +759,33 @@ def resolve_body_nsdfg_symbol_aliases(sdfg: dace.SDFG) -> None:
             renames = {inner_sym: outer_sym for inner_sym, outer_sym in renames.items() if outer_sym not in bound}
             if not renames:
                 continue
-        # Replace in nodes / edges only (``replace_keys=False``): the target already exists
-        # in the table (its own identity mapping), so renaming the KEY would collide; the
-        # stale source symbol is dropped explicitly below.
+        # Replace in nodes / edges only (``replace_keys=False``): renaming the KEY would collide.
         inner.replace_dict(renames, replace_in_graph=True, replace_keys=False)
         for inner_sym, outer_sym in renames.items():
             if inner_sym in inner.symbols:
                 inner.remove_symbol(inner_sym)
             node.symbol_mapping.pop(inner_sym, None)
-            # Resolve the dtype against the owning SDFG and the NSDFG node's scope: one name at two dtypes is
-            # two symbols, and a guessed int64 against an int32 map param leaves an unfoldable ``Min(i, i)``.
+            # Resolve the dtype against the owning SDFG and the node scope: one name at two
+            # dtypes is two symbols.
             if outer_sym not in inner.symbols:
                 inner.add_symbol(outer_sym, resolver.resolve_dtype(outer_sym, parent.sdfg, state=parent, node=node))
             node.symbol_mapping[outer_sym] = symbolic.pystr_to_symbolic(outer_sym)
-        resolver.invalidate_sdfg(inner)  # ``inner``'s symbol table just changed; a deeper node reads it as a parent
+        resolver.invalidate_sdfg(inner)
 
 
 @properties.make_properties
 class VectorizeMultiDim(ppl.Pipeline):
     """Drive the device-parameterized K-dim masked tile-op pipeline.
 
-    The constructor validates the locked knob row (raises
-    ``NotImplementedError`` on every unsupported combo) and assembles
-    the prep + emit passes into a :class:`ppl.Pipeline`. Library-node
-    expansion runs after the pipeline finishes; the audit fires last.
-
-    The ``device`` knob selects CPU vs. GPU reduction/finalize behavior;
-    :class:`VectorizeCPUMultiDim` / :class:`VectorizeGPUMultiDim` are the thin
-    device-fixed entry points. ``target_isa=ISA.CUDA`` implies ``device=GPU``.
+    The constructor validates the locked knob row and assembles the prep + emit
+    passes. Library-node expansion runs after the pipeline finishes; the audit
+    fires last. ``target_isa=ISA.CUDA`` implies ``device=GPU``.
 
     **Input contract: the SDFG must already be canonical.** Run
     :func:`~dace.transformation.passes.canonicalize.pipeline.canonicalize` (or, where it suffices,
-    :func:`~dace.transformation.passes.parallelize.parallelize`) first. This pass used to
-    canonicalize at its own entry, which cost 98% of its runtime on CloudSC and re-ran a recipe the
-    caller had already run. Both recipes close induction variables and parallelize every loop they
-    can, so nothing here re-runs them: a loop left in a map body keeps that body un-tiled. Feeding it a raw front-end SDFG is out of contract: the tiler can widen an operand
-    whose consumer never became a tile and fail validation on the tile-kind rule.
+    :class:`~dace.transformation.passes.parallelization.parallelize_loops.ParallelizeLoops`) first.
+    Both recipes close induction variables and parallelize every loop they
+    can, so nothing here re-runs them: a loop left in a map body keeps that body un-tiled.
     """
 
     CATEGORY: str = "Vectorization"
@@ -889,9 +819,7 @@ class VectorizeMultiDim(ppl.Pipeline):
         fuse_multiply_add = config.fuse_multiply_add
         device = config.device
         validate_knobs(widths, target_isa, remainder_strategy, scalar_remainder_emit)
-        # K-dependent knob support: K=1 and K>=2 both support every (branch, remainder)
-        # combo -- the iter_mask only gates stores, and fp_factor lowering reduces to
-        # single-op tile binops (after ``SplitTasklets``) classified the same for any K.
+        # K=1 and K>=2 both support every (branch, remainder) combo.
 
         widths_t = tuple(widths)
         # ``target_isa=ISA.CUDA`` implies the GPU device (mirrors ``self._device`` below);
@@ -899,23 +827,19 @@ class VectorizeMultiDim(ppl.Pipeline):
         # __device__ intrinsics need a GPU kernel).
         is_gpu_device = device == DeviceType.GPU or target_isa is ISA.CUDA
         # Front passes (target-agnostic normalization):
-        #   * ConvertLengthOneArraysToScalars -- length-1 arrays -> true Scalars so the per-tile
-        #     classifier sees CONSTANT-only sources as the Scalar operand kind (6.2).
-        #   * BypassTrivialAssignTasklets -- design 3.6: every staged copy is a direct AN -> AN edge,
-        #     no ``_out = _in`` tasklet. Early so the classifier / staging see clean edges.
+        #   * ConvertLengthOneArraysToScalars -- length-1 arrays -> true Scalars for the Scalar operand kind.
+        #   * BypassTrivialAssignTasklets -- every staged copy is a direct AN -> AN edge.
         passes = [
-            # A symbol assigned from array data (``b_index = b[i]``) hides a per-lane read; demote it before
-            # operand classification, or the converter refuses the whole SDFG (CloudSC).
+            # A symbol assigned from array data hides a per-lane read; demote it before operand classification.
             DemoteDataReadingInterstateSymbols(),
             ConvertLengthOneArraysToScalars(recursive=True),
             BypassTrivialAssignTasklets(),
-            # The tile path must see NO inner-NSDFG WCR (design 3.5).
+            # The tile path must see no inner-NSDFG WCR.
             AssertNoNestedSDFGWCR(),
         ]
         if branch_mode is BranchMode.FP_FACTOR:
-            # FP-factor lowering: same-write-set conditionals -> ITE -> ``c*t + (1-c)*e``, split later into
-            # single-op binops. ``EliminateBranches`` runs last as a safety net and non-permissive, so a direct
-            # map-param guard (``i < N``) is left for the full-mask pass instead of fabricating OOB reads.
+            # FP-factor lowering: same-write-set conditionals -> ITE -> ``c*t + (1-c)*e``.
+            # ``EliminateBranches`` runs last, non-permissive, so a map-param guard stays for the full-mask pass.
             passes += [
                 SameWriteSetIfElseToITECFG(),
                 BranchNormalization(),
@@ -924,9 +848,8 @@ class VectorizeMultiDim(ppl.Pipeline):
                 LowerInterstateConditionalAssignmentsToTasklets(),
             ]
         else:
-            # Merge lowering: same-write-set if/else -> per-target ITE tasklets (TileITE select); BranchNormalization
-            # flattens the residual single-arm / disjoint-write blocks. Demotion runs first so an arm's own
-            # interstate binding is dataflow before the ITE passes look at it (npbench azimint_naive).
+            # Merge lowering: same-write-set if/else -> per-target ITE tasklets. Demotion runs first
+            # so an arm's own interstate binding is dataflow before the ITE passes run.
             passes += [
                 LowerInterstateConditionalAssignmentsToTasklets(),
                 SameWriteSetIfElseToITECFG(),
@@ -935,34 +858,24 @@ class VectorizeMultiDim(ppl.Pipeline):
         # Branch lowering left an else-operand read of an output-connector array inside the per-``if`` NSDFG;
         # promote it to inout and inline the NSDFG so its compute tiles with its siblings.
         passes.append(_RunInlineBranchLoweredNSDFGs())
-        # Full prep before tiling: tidy the CFG, expand literal integer powers, split to one op per tasklet,
-        # drop the ``math.`` prefix. InlineSDFGs is not run: it would flatten the body NSDFGs the walker needs.
+        # Full prep before tiling. InlineSDFGs is not run: it would flatten the body NSDFGs the walker needs.
         passes += [
             # Dtype casts stay as 1-input cast tasklets lowered to ``TileUnop(op='cast')``.
-            # Expand a literal-integer power to repeated multiplies: ``**`` has no ISA form and falls back to the
-            # per-lane pure loop, while the product lowers to SIMD multiplies. Other exponents stay ``**``.
+            # Expand a literal-integer power to repeated multiplies: ``**`` has no ISA form.
             PowerOperatorExpansion(),
             SplitTasklets(),
-            # After splitting each body into a single primitive op, unify any mixed-dtype
-            # binop by inserting cast tasklets (NumPy promotion). The tile pipeline locks
-            # one dtype per lib node (design 6.2), so no ``TileBinop`` may see operands of
-            # differing dtype -- resolve it here rather than refusing at conversion.
+            # Unify mixed-dtype binops with cast tasklets: one dtype per lib node.
             ResolveMixedDtypeBinops(),
             RemoveMathCall(),
-            # Clean empty states from branch lowering + body rewrites so the tiling passes
-            # see a tidy CFG. (``ppl.Pipeline`` forbids duplicate pass types, so this single
-            # end-of-prep cleanup covers both the branch-front and AST-rewrite output.)
+            # Clean empty states from branch lowering + body rewrites so the tiling passes see a tidy CFG.
             EmptyStateElimination(),
         ]
-        # ``assume_even`` (GPU half2): the caller guarantees every tiled map extent is an
-        # exact multiple of its width, so NO remainder. Mark every eligible map ``__tile_main``
-        # (no peel) -- the single ``0:N:W`` map covers the range, and the ``__tile_main`` marker
-        # makes GenerateTileIterationMask skip its mask (no mismatched GPU thread-block sizes).
+        # ``assume_even``: the caller guarantees every tiled map extent is an exact multiple of its
+        # width, so no remainder; the ``__tile_main`` marker makes GenerateTileIterationMask skip its mask.
         if assume_even:
             passes.append(SplitMapForTileRemainder(widths=widths_t, assume_even=True, even_widths=even_widths))
         elif remainder_strategy in _BRANCHED_REMAINDER:
-            # GPU-only branched remainder: split into a ``__tile_main`` interior plus a masked or scalar tail, then
-            # a post pass fuses both into one kernel with an if/else body. Refused on CPU.
+            # GPU-only branched remainder: split into interior plus tail, fused into one kernel below.
             name = remainder_strategy.name
             if not is_gpu_device:
                 raise NotImplementedError(
@@ -984,40 +897,22 @@ class VectorizeMultiDim(ppl.Pipeline):
             else:
                 tail_mode = "masked"
             passes.append(SplitMapForTileRemainder(widths=widths_t, tail_mode=tail_mode))
-        # Rewrite bare-if masked writes to ``__out = IT(cond, value)`` in the tiled bodies only; scalar tails
-        # keep the bare-if, so this must run after the remainder split.
+        # Rewrite bare-if masked writes to ``__out = IT(cond, value)`` in tiled bodies only; runs after
+        # the remainder split so scalar tails keep the bare-if.
         passes.append(NormalizeMaskedWriteTasklets())
         if fuse_multiply_add:
-            # ``a*b + c`` -> ``fma(a, b, c)`` on the split single-op tasklets, BEFORE the body is
-            # nested + tiled, so the converter later lowers it to a single ``TileFMA`` (a native
-            # FMA per ISA). Opt-in: a fused single-rounding differs from the separate ``*`` then
-            # ``+`` (and a NumPy reference) by up to one ULP.
+            # ``a*b + c`` -> ``fma(a, b, c)`` before nesting; fused single-rounding may differ by 1 ULP.
             passes.append(FuseMultiplyAdd())
-        # Nest every innermost map body in an NSDFG: the walker is the only emit path, and a flat body would
-        # leave it idle under a W-strided map (wrong numerics).
+        # Nest every innermost map body in an NSDFG: the walker is the only emit path.
         passes.append(NestInnermostMapBodyIntoNSDFG(nest_provably_divisible=True, tiled_dims=len(widths_t)))
-        # Vectorizer-entry precondition: the just-nested region carries no loose WCR (in-place
-        # RMW must already be an explicit aug-assign; genuine reductions are lifted). Asserts
-        # BOTH checkers (flat-body + inside-NSDFG) so no stray WCR reaches the tile emitters.
+        # Vectorizer-entry precondition: the just-nested region carries no loose WCR.
         passes.append(AssertNoBodyWCR())
-        # Embedded wrapper -- expands body NSDFG boundary memlets to the full source-array
-        # subset (design 2.4). MUST run between Nest and the walker (see the class docstring).
+        # Embedded wrapper: expands body-NSDFG boundary memlets. MUST run between Nest and the walker.
         passes.append(RunExpandNestedSDFGInputs())
-        # Stage every ``Tasklet -> non-transient -> Tasklet`` bridge through per-subset
-        # transient scalars. Width-independent: one scalar per distinct
-        # subset, RMW subsets fold onto one, sibling write/read pairs join via WxR dep edges.
-        # After this, no global access node mediates intermediate computation -- every
-        # non-transient is a boundary source or sink.
+        # Stage every ``Tasklet -> non-transient -> Tasklet`` bridge through per-subset transient scalars.
         passes.append(StageGlobalArrayThroughScalars())
-        # The frontend promotes a computed index to a symbol used in the subset (``A[__sym]``),
-        # hiding the iter-var from the classifier; propagate the symbol's definition back in
-        # (PropagateIndexSubsets: test_index_subset_propagation::test_iplusoffset_kernel_emits_no_gather).
+        # The frontend may hide the iter-var behind a computed-index symbol; propagate it back in.
         passes += [SymbolPropagation(), PropagateIndexSubsets()]
-        # Conceptual order:
-        #   MarkTileDims              (tag the outer map with TileDimSpec)
-        #   StrideMapByTileWidths     (map step 1 -> W; iter_var now means "tile start")
-        #   WidenAccesses             (widen memlets + transient descriptors, AFTER stride)
-        #   GenerateTileIterationMask (mask reflects the final tile shape, after stride+widen)
         passes += [
             # GPU: tile only innermost maps inside a kernel so half2 intrinsics never reach host code.
             # ``assume_even`` must match the remainder split, or a strided map wraps a scalar body.
@@ -1029,39 +924,23 @@ class VectorizeMultiDim(ppl.Pipeline):
             ),
             StrideMapByTileWidths(widths=widths_t),
         ]
-        # Walker-primary tiling: stage every non-transient AccessNode in tile bodies through TileGather /
-        # TileScatter per the per-dim lattice (CONSTANT -> Scalar, affine kinds -> tile, GATHER -> index tile).
+        # Walker-primary tiling per the per-dim lattice (CONSTANT -> Scalar, affine kinds -> tile).
         passes += [
-            # WidenAccesses widens boundary subsets and lane-dependent transients and materializes per-lane
-            # index tiles for gathers and scatters; InsertTileLoadStore wires them into ``_idx_<k>``.
             WidenAccesses(widths=widths_t, seed_lane_symbols=not config.tile_programs),
             GenerateTileIterationMask(widths=widths_t),
             InsertTileLoadStore(widths=widths_t, as_tile_iota=config.tile_programs),
-            # Converter sees the walker's lib nodes + the mask in scope; sets has_mask=True +
-            # wires _mask onto Tile{Binop, Unop, ITE, Reduce}.
             ConvertTaskletsToTileOps(widths=widths_t, as_tile_iota=config.tile_programs),
-            # A map the emitters skipped still carries the stride ``StrideMapByTileWidths`` gave
-            # it, and a scalar body under ``step = W`` runs one iteration in W. The two select
-            # through different predicates -- the shared gate reads ``all_nodes_between``, which
-            # answers EMPTY for a body holding a dead-end node, while the emitters demand a single
-            # body NSDFG -- so give the step back wherever no tile op was emitted.
+            # A map the emitters skipped keeps the tiled stride; give the step back where no tile op was emitted.
             RestoreUntiledMapStride(widths=widths_t),
-            # Exit gate: a body tasklet the converter could not classify now carries tile-shaped
-            # connectors, so the kernel cannot be emitted -- refuse it instead of shipping a body
-            # that would compile against a pointer (or not compile at all).
+            # Exit gate: an unclassified body tasklet now carries tile-shaped connectors, so refuse it.
             _AssertTileOpsLowered(widths=widths_t),
-            # A gather lowered to an index tile leaves the per-lane index symbols ``WidenAccesses`` seeded unread
             PruneUnreadLaneSymbols(),
             PruneUnreadConstantBridges(),
-            # Type a literal/Symbol ITE arm left in a scalar tasklet (e.g. a branched remainder) so
-            # codegen never emits a bare literal (fp16_ite_literal_arm_cudatest, branched_tail_remainder_cudatest).
+            # Type literal/Symbol ITE arms left in scalar tasklets so codegen never emits a bare literal.
             CastScalarIteLiteralArms(),
         ]
-        # Branched (GPU-only) post-transform: after the tile emitters lowered the ``__tile_main``
-        # interior mask-free and prepared the tail (masked tile ops, or left scalar), fuse each pair
-        # into ONE GPU kernel with an if(full-tile)/else(remainder) ``ConditionalBlock`` body --
-        # reusing both bodies UNCHANGED (no arithmetic-select flatten). Runs LAST so it sees the
-        # fully-lowered tile ops. The GPU-only + K=1 preconditions were enforced at the split site.
+        # Branched (GPU-only) post-transform: fuse the lowered interior + prepared tail into one
+        # kernel. Runs LAST so it sees the fully-lowered tile ops.
         if remainder_strategy in _BRANCHED_REMAINDER:
             passes.append(FuseBranchedTailRemainder(widths=widths_t))
         super().__init__(passes)
@@ -1074,20 +953,15 @@ class VectorizeMultiDim(ppl.Pipeline):
         self._tile_group = TileGroup.THREAD
         self._lanes_per_thread = 1
         self._num_warps = 4
-        self._remainder_strategy = remainder_strategy
-        self._branch_mode = branch_mode
         self._expand_tile_nodes = expand_tile_nodes
         self._validate = validate
         self._validate_all = validate_all
         self._tile_programs = config.tile_programs
-        self._assume_even = assume_even
 
     def apply_pass(self, sdfg: dace.SDFG, pipeline_results: dict[str, Any]) -> dict[str, Any] | None:
         """Run the prep + emit pipeline, then expand lib nodes + audit.
 
-        The K-dim tile is taken over the last ``K`` params of one innermost map of the canonical
-        input (see the class docstring for the input contract). Every pass of the pipeline parses names from text, so
-        the whole run is under the dtypes the input declares, with the input rebuilt at them first.
+        The K-dim tile is taken over the last ``K`` params of one innermost map.
 
         :param sdfg: SDFG to transform in place.
         :param pipeline_results: Carry-in from any enclosing pipeline.
@@ -1098,14 +972,9 @@ class VectorizeMultiDim(ppl.Pipeline):
 
     def vectorize(self, sdfg: dace.SDFG, pipeline_results: dict[str, Any]) -> int | None:
         """The body of :meth:`apply_pass`, once the input is equalized."""
-        # Snapshot the caller's SDFG BEFORE any mutation so a later ``VectorizeUnsupported``
-        # refusal (an un-tileable body-WCR reduction, or a prep pass that could not lower the
-        # kernel to a valid tileable form) can roll the caller-owned object back to this pristine,
-        # correct input and leave it un-tiled -- a clean refusal instead of a crash or a
-        # half-transformed SDFG. Cheap relative to the compile that follows; taken once per call.
+        # Snapshot BEFORE any mutation so a ``VectorizeUnsupported`` refusal restores the pristine input.
         snapshot = copy.deepcopy(sdfg)
-        # A ``VectorizeUnsupported`` naming maps marks those maps scalar and restarts from the snapshot; one
-        # naming none refuses the kernel and restores the pristine input. Warned, never silent.
+        # A refusal naming maps marks those maps scalar and restarts; one naming none refuses the kernel.
         while True:
             try:
                 result = self._vectorize_once(sdfg, pipeline_results)
@@ -1124,102 +993,64 @@ class VectorizeMultiDim(ppl.Pipeline):
                     f"and tiling the rest: {unsupported}"
                 )
                 restore_sdfg_in_place(sdfg, copy.deepcopy(snapshot))
-        # An empty emit is not a success: tile passes skip maps they refuse (e.g. an opaque library node),
-        # so count it here, before tile nodes are expanded away. Not worded as a refusal.
+        # An empty emit is not a success: count it here, before tile nodes are expanded away.
         if not any(isinstance(node, EMITTABLE_TILE_NODE_TYPES) for node, _ in sdfg.all_nodes_recursive()):
             warnings.warn(
                 f"VectorizeMultiDim: tiled nothing in {sdfg.name!r} -- no map passed the tile-candidate "
                 f"gate, so the SDFG is correct but un-vectorized",
                 stacklevel=2,
             )
-        # Stamp ``target_isa`` + the concrete implementation on every tile lib node
-        # UNCONDITIONALLY, even when expansion is deferred: a deferred SDFG
-        # (``expand_tile_nodes=False``) is expanded later by the caller / ``compile()``, so its
-        # nodes must already carry the chosen ISA (e.g. ``cuda``) to avoid the ``pure`` default.
-        # Cheap + idempotent.
+        # Stamp ``target_isa`` + implementation on every tile lib node, even when expansion is
+        # deferred: deferred nodes must already carry the chosen ISA to avoid the ``pure`` default.
         self._select_tile_implementations(sdfg)
         self._align_tile_arrays(sdfg)
-        # Finalize the lifted NON-tile lib nodes (Einsum, Reduce) UNCONDITIONALLY, even when
-        # tile-node expansion is deferred: a deferred GPU SDFG must return with its ``Reduce``
-        # GPU-placed + ``GPUAuto``/cub-stamped so the caller's later ``expand_library_nodes()``
-        # lowers a real GPU reduction, not the host pure fallback. No-op with no non-tile node.
+        # Finalize lifted NON-tile lib nodes even when tile-node expansion is deferred, so a deferred
+        # GPU SDFG returns with GPU-placed ``Reduce`` nodes.
         self._finalize_lifted_library_nodes(sdfg)
-        # ``expand_tile_nodes=False`` defers ``sdfg.expand_library_nodes()`` to the caller
-        # (SDFG returns with tile lib nodes present).
         if self._expand_tile_nodes:
             sdfg.expand_library_nodes(predicate=_expandable_during_vectorization)
-        # Runtime check of the declared nonnegativity of the symbols. parallelize() input has
-        # no guard yet; on canonical input the existing guard makes this a no-op.
+        # Runtime check of the declared nonnegativity of the symbols.
         insert_assumption_guards(sdfg)
-        # Exit sweep + postcondition: passes above mint nested SDFGs (Nest, LoopToMap, lib-node
-        # expansion) that take the property default, which follows the global config.
+        # Exit sweep: minted nested SDFGs take the property default, which follows the global config.
         disable_openmp_sections(sdfg)
         assert not any(nested.openmp_sections for nested in sdfg.all_sdfgs_recursive())
-        # Final validate (gated on the ``validate`` knob, default on): the core passes
-        # (WidenAccesses + tile-lib insertion) leave the SDFG transiently invalid, so the
-        # per-subpass gate skips them; by here they've all completed (and, on the expand path,
-        # lowered to tasklets), so the SDFG must be valid again. This is the whole-pipeline
-        # validity check; ``validate_all`` additionally checks between subpasses.
+        # Final validate (``validate`` knob): the SDFG must be valid again here.
         if self._validate:
             sdfg.validate()
         return result
 
     def _vectorize_once(self, sdfg: dace.SDFG, pipeline_results: dict[str, Any]) -> int | None:
         # One attempt: structural prep, then the tile pipeline.
-        # Taken AFTER the snapshot so a ``VectorizeUnsupported`` refusal hands the caller back
-        # their input untouched.
         disable_openmp_sections(sdfg)
-        # Give every map a concrete schedule before tiling so sequential and parallel reductions are told
-        # apart. Idempotent; rerun after reduction lifts add library nodes.
+        # Concrete schedules distinguish sequential from parallel reductions.
         self._assign_default_schedules(sdfg)
         if self._device == DeviceType.GPU:
             mark_host_maps_no_vectorize(sdfg)
-        # Rewrite an in-NSDFG reduction to the boundary shape the walker folds via ``TileReduce``; with
-        # the ``WCRToAugAssign`` below this is what a non-canonical ``dace.map`` reduction still needs
-        # (reduction_via_map_test::test_masked_reduce_via_map).
-        # MarkTileDims requires unit-step maps; fold a non-unit step into the index (canonical TSVC
-        # s111 / s122 / s172 still arrive strided: tsvc_canonicalize_vectorize_corpus_test).
+        # Fold a non-unit step into the index; the tiler needs unit-step maps.
         NormalizeStridedMaps().apply_pass(sdfg, {})
-        # Scalar-localize an array-slot WCR (``s[3] += a[i]*b[i]``) so the widener can fold it
-        # (reduction_scalar_local_prep_test::test_array_slot_dot_widens_with_or_without_the_prep).
+        # Scalar-localize an array-slot WCR so the widener can fold it.
         PrepareReductionForWidening().apply_pass(sdfg, {})
         NormalizeWCR().apply_pass(sdfg, {})
-        # The pure-WCR boundary reduction (``acc = sum(A)`` -- scalar ``CR:op`` at MapExit, no
-        # carry-in read) is kept as a map-exit WCR (not lifted to a buffer + ``Reduce``) so
-        # codegen lowers it directly (CPU ``reduction(op:var)``; GPU block-reduce + one atomic
-        # per block); ``LiftMapReductionToReduce(pure_wcr_only=True)`` is the opt-in buffer form.
-        # ``vectorized`` selects the CPU horizontal-SIMD fold; the GPU path lifts UN-vectorized so
-        # a lifted ``Reduce`` stays device-selectable.
+        # A pure-WCR boundary reduction stays a map-exit WCR; ``pure_wcr_only`` is the opt-in buffer form.
+        # CPU folds vectorized, GPU lifts un-vectorized so the ``Reduce`` stays device-selectable.
         reduce_vectorized = self._device != DeviceType.GPU
-        # Materialise nested pure-WCR reductions while the WCR is intact. A body-NSDFG map may fold
-        # SEVERAL independent scalar accumulators (azimint ``s += a[j]; cnt += 1``); each is lifted
-        # in place to a product buffer + WCR-free ``Reduce``, so no in-NSDFG WCR survives.
+        # Materialise nested pure-WCR reductions while the WCR is intact, so no in-NSDFG WCR survives.
 
-        # A tile program folds a reduction nested in its kernel in registers (``TileReduce`` into the carried
-        # accumulator); it cannot hold a buffer the size of the reduced range with a ``Reduce`` over it.
+        # A tile program folds a nested reduction in registers; it cannot hold a range-sized buffer.
         if not self._tile_programs:
             LiftMapReductionToReduce(
                 vectorized=reduce_vectorized, pure_wcr_only=True, nested_only=True, wcr_free_output=True
             ).apply_pass(sdfg, {})
-        # Canonicalization already parallelized every loop that can be (never re-parallelize here);
-        # a loop left in a body keeps that body un-tiled.
-        # Canonical form keeps an in-body reduction as a WCR edge; the tile emitters need it as an
-        # explicit read-modify-write (polybench gramschmidt).
+        # Never re-parallelize here; a loop left in a body keeps that body un-tiled.
+        # Canonical form keeps an in-body reduction as a WCR edge; the emitters need an explicit read-modify-write.
         sdfg.apply_transformations_repeated(WCRToAugAssign, permissive=False, validate=False)
-        # Inline wrapper NSDFGs + collapse adjacent single-param maps so a K-dim tile spans K map dims
-        # (test_nest_innermost_map_body::test_k2_broadcast_tile_k1_tail_stays_valid_through_nest).
+        # Inline wrapper NSDFGs + collapse adjacent single-param maps so a K-dim tile spans K map dims.
         normalize_loop_nests(sdfg)
-        # ExpandNestedSDFGInputs runs as an embedded Pass (see ``RunExpandNestedSDFGInputs``);
-        # it fires after Nest and before MarkTileDims / the walker.
         return super().apply_pass(sdfg, pipeline_results)
 
-    #: Passes after which the SDFG is intentionally TRANSIENTLY invalid (a later pass in the
-    #: same structural sequence repairs it), so the per-subpass validate gate must NOT
-    #: validate right after them: ``WidenAccesses`` onward widen memlets / insert tile lib
-    #: nodes before the lib nodes consume them -- not valid again until
-    #: ``ConvertTaskletsToTileOps`` completes. ``NestInnermostMapBodyIntoNSDFG`` is NOT
-    #: listed: it clears the stale scalar-staging ``other_subset`` on its boundary edges, so
-    #: it leaves a VALID SDFG. The final ``sdfg.validate()`` re-checks the end state.
+    #: Passes after which the SDFG is intentionally TRANSIENTLY invalid, so the per-subpass
+    #: validate gate must NOT validate right after them. ``NestInnermostMapBodyIntoNSDFG``
+    #: is NOT listed: it leaves a VALID SDFG.
     _SKIP_VALIDATE_AFTER: tuple[type[ppl.Pass], ...] = (
         WidenAccesses,
         GenerateTileIterationMask,
@@ -1229,25 +1060,18 @@ class VectorizeMultiDim(ppl.Pipeline):
 
     # ``Any``: a subpass result is whatever that pass returns; the base declares ``Optional[Any]``.
     def apply_subpass(self, sdfg: dace.SDFG, p: ppl.Pass, state: dict[str, Any]) -> Any:
-        """Run a pipeline subpass, then ``sdfg.validate()`` for the cleaning / structural
-        passes that leave a valid SDFG.
+        """Run a pipeline subpass, then ``sdfg.validate()`` where the SDFG is valid again.
 
-        Validate after each such pass so a malformation is reported RIGHT
-        AFTER the pass that produced it -- with the pass name -- instead of surfacing as a
-        cryptic failure in a later consumer. Skips the passes that deliberately leave the SDFG
-        transiently invalid (:data:`_SKIP_VALIDATE_AFTER`); the final validate in
-        :meth:`apply_pass` re-checks the end state.
+        Reports the failure right after the pass that produced it. Skips the
+        transiently-invalid passes (:data:`_SKIP_VALIDATE_AFTER`).
         """
         r = super().apply_subpass(sdfg, p, state)
         if self._validate_all and not isinstance(p, self._SKIP_VALIDATE_AFTER):
             try:
                 sdfg.validate()
             except Exception as ex:  # noqa: BLE001 - a prep pass left the SDFG un-tileable
-                # A prep pass that cannot lower this kernel to a VALID form (e.g. the branch front
-                # leaving a nested-if body NSDFG with an unbound staged-read symbol) is a capability
-                # limit for this kernel, not a run-ending fault. Signal ``VectorizeUnsupported`` so
-                # ``apply_pass`` refuses this one kernel -- restoring the pristine input un-tiled and
-                # warning -- instead of aborting the sweep. The pass name rides along for the log.
+                # An un-tileable prep-pass result is a capability limit for this kernel: refuse it
+                # instead of aborting the sweep.
                 raise VectorizeUnsupported(
                     f"preprocessing pass {type(p).__name__!r} left the SDFG in a form that cannot be tiled: {ex}"
                 ) from ex
@@ -1255,13 +1079,10 @@ class VectorizeMultiDim(ppl.Pipeline):
 
     @staticmethod
     def _assign_default_schedules(sdfg: dace.SDFG) -> None:
-        # Give every map a concrete schedule (Sequential / CPU_Multicore / GPU_Device), replacing
-        # ``ScheduleType.Default``.
+        # Give every map a concrete schedule, replacing ``ScheduleType.Default``.
 
-        # A map minted inside a kernel (ParallelizeLoops over a loop in a GPU_Device body) is a loop of
-        # one thread: inferred, its Default would become GPU_ThreadBlock, and the kernel would carry
-        # thread-block maps beside the gpu_block_size the offload chose, which the GPU code generator
-        # refuses (CloudSC fp64 x 2, kernel ``for_1327_fis0_lanes``).
+        # A map minted inside a kernel is a loop of one thread: force Sequential, or the kernel
+        # would carry thread-block maps beside the offload-chosen block size, which codegen refuses.
         for node, state in sdfg.all_nodes_recursive():
             if (
                 isinstance(node, dace.nodes.MapEntry)
@@ -1272,8 +1093,7 @@ class VectorizeMultiDim(ppl.Pipeline):
         infer_types.set_default_schedule_and_storage_types(sdfg, None)
 
     def _finalize_lifted_library_nodes(self, sdfg: dace.SDFG) -> None:
-        # Select native BLAS implementations for any NON-tile library node lifted during prep (``Einsum`` -> GEMM/GEMV,
-        # ``Reduce``, ...) so it expands to a fast library call.
+        # Select native implementations for any NON-tile library node lifted during prep.
 
         has_nontile_libnode = any(
             isinstance(node, dace.nodes.LibraryNode) and not isinstance(node, TILE_NODE_TYPES)
@@ -1281,9 +1101,8 @@ class VectorizeMultiDim(ppl.Pipeline):
         )
         if not has_nontile_libnode:
             return
-        # Finalize for the TARGET device, not always CPU: a GPU-path reduction must pick the
-        # GPU ``Reduce`` expansion (cub / GPUAuto), else its expansion emits host code touching
-        # GPU_Global buffers. CPU multi-dim stays CPU.
+        # Finalize for the TARGET device: a GPU-path reduction must pick the GPU expansion,
+        # else it emits host code touching GPU_Global buffers.
         device = self._device
         if device == DeviceType.GPU:
             self._gpu_place_reductions(sdfg)
@@ -1317,15 +1136,14 @@ class VectorizeMultiDim(ppl.Pipeline):
         for node, parent in sdfg.all_nodes_recursive():
             if isinstance(node, TILE_NODE_TYPES):
                 node.target_isa = self._target_isa
-                # A host ISA's header backend is host functions, which device code cannot call; the
-                # pure expansion is the loop the kernel runs per thread (CloudSC fp64 x 2 on the GPU).
+                # Host headers are host functions, which device code cannot call: use ``pure`` on GPU.
                 on_gpu = is_devicelevel_gpu(parent.sdfg, parent, node)
                 if on_gpu and self._tile_group is not TileGroup.THREAD:
                     node.group, node.num_warps = self._tile_group, self._num_warps
                     node.lanes_per_thread = self._lanes_per_thread
                     for entry, entry_state in helpers.get_parent_maps(parent, node):
                         if entry.map.schedule == dace.ScheduleType.GPU_Device:
-                            # The thread-block maps of its tiles size the block, not the size the offload chose
+                            # The tile maps size the block, not the size the offload chose.
                             entry.map.gpu_block_size = None
                             node.lane_bounds = _block_tile_lane_bounds(
                                 node, parent, entry, entry_state, resolver, masked_kernels
@@ -1356,13 +1174,10 @@ class VectorizeMultiDim(ppl.Pipeline):
 
 
 def tile_alignment_bytes(desc: dace.data.Data) -> int:
-    """Alignment to declare for a register tile: its own byte size, rounded DOWN to a power of two
-    and capped at 16 (the widest host/device vector access).
+    """Alignment for a register tile: byte size rounded DOWN to a power of two, capped at 16.
 
-    The tile-op codegen reads this number back to decide how wide a reinterpret it may emit, so it
-    must be something the DECLARATION really provides -- under-promising costs a narrower load,
-    over-promising is a misaligned access that faults. A symbolic extent yields no provable size, so
-    the element's own alignment is all that is claimed.
+    Under-promising costs a narrower load; over-promising faults. A symbolic extent
+    yields no provable size, so only the element alignment is claimed.
     """
     nbytes = desc.dtype.bytes
     for dim in desc.shape:
@@ -1382,11 +1197,10 @@ def _block_tile_lane_bounds(
     resolver: scopes.ScopedSymbolResolver,
     masked_kernels: dict[int, bool],
 ) -> list[str]:
-    """The ``lane_bounds`` of a block tile ``node`` in the ``kernel`` map its widths stride: the iterations each tiled
-    dim has left from the tile start. A block tile is wider than the lanes the even extent is a multiple of, so the
-    last tile of a dim may end past the map. The symbols of the bounds are threaded into the nested SDFGs around
-    ``node``; no bounds for a map its widths do not stride, one they divide (the interior of a remainder split), or
-    one whose iteration mask covers its last tile (``masked_kernels`` caches that per kernel)."""
+    """The ``lane_bounds`` of a block tile ``node``: the iterations each tiled dim has left.
+
+    Skipped for maps the widths do not stride, ones they divide, or ones an iteration
+    mask covers (``masked_kernels`` caches that per kernel)."""
     K = len(node.widths)
     params, ranges = kernel.map.params[-K:], kernel.map.range.ranges[-K:]
     if len(ranges) != K or any(step != width for (_, _, step), width in zip(ranges, node.widths, strict=True)):
@@ -1413,8 +1227,7 @@ def _block_tile_lane_bounds(
 
 
 def _masks_its_iterations(kernel: dace.nodes.MapEntry, kernel_state: dace.SDFGState) -> bool:
-    """Whether ``kernel`` holds the iteration mask of a masked remainder: its masked tiles skip the lanes past the
-    map, and the full-tile branch a fused remainder guards them with covers no such lane."""
+    """Whether ``kernel`` holds the iteration mask of a masked remainder."""
     params = set(kernel.map.params)
     for node in kernel_state.scope_subgraph(kernel).nodes():
         inner = node.sdfg.all_nodes_recursive() if isinstance(node, dace.nodes.NestedSDFG) else [(node, None)]
@@ -1426,10 +1239,7 @@ def _masks_its_iterations(kernel: dace.nodes.MapEntry, kernel_state: dace.SDFGSt
 class VectorizeCPUMultiDim(VectorizeMultiDim):
     """CPU entry point for the K-dim masked tile-op pipeline.
 
-    A thin wrapper that pins ``device=DeviceType.CPU`` on :class:`VectorizeMultiDim`;
-    every other knob (``widths``, ``target_isa`` in the CPU ISA set, ``branch_mode``,
-    ...) is forwarded unchanged. Kept as the stable public name / import path the
-    corpus harness and tests use.
+    Pins ``device=DeviceType.CPU``; every other knob is forwarded unchanged.
     """
 
     def __init__(self, config: VectorizeConfig) -> None:
@@ -1439,71 +1249,36 @@ class VectorizeCPUMultiDim(VectorizeMultiDim):
 class VectorizeGPUMultiDim(VectorizeMultiDim):
     """GPU (CUDA half2 / FP16x2) entry point for the K-dim masked tile-op pipeline.
 
-    A thin wrapper that fixes the GPU knob row on :class:`VectorizeMultiDim`:
+    Fixes the GPU knob row: ``device=GPU``, ``target_isa=CUDA`` (``__hadd2`` /
+    ``__hmul2`` half2 intrinsics, 2 fp16 lanes per instruction; wider even widths
+    loop ``i += 2``), K=1 default ``remainder_strategy=BRANCHED_MASKED_TAIL`` (one
+    kernel branching on full-tile vs masked tail; ``assume_even=True`` opts out to
+    the single strided map).
 
-    * ``device = DeviceType.GPU`` -- CPU horizontal folds are replaced by GPU-placed
-      ``Reduce`` nodes; lifted library nodes finalize for the GPU.
-    * ``target_isa = ISA.CUDA`` -- the innermost tile op lowers to ``dace/tile_ops/cuda.h``
-      (native ``__hadd2`` / ``__hmul2`` / ... half2 intrinsics, 2 fp16 lanes per instruction).
-    * ``widths = (2,)`` default -- half2 processes two fp16 lanes per instruction; a wider
-      even width (4, 8) uses the SAME half2 fast path, looping ``i += 2`` (``#pragma unroll``)
-      to emit ``width / 2`` consecutive half2 instructions per tile.
-    * ``remainder_strategy = BRANCHED_MASKED_TAIL`` at K=1 -- a GPU kernel emits NO scalar
-      remainder loop and no second kernel: ONE ``lb:ub:W`` strided map whose body branches on
-      ``i + W - 1 <= ub`` into the mask-free (widened) tile body or the masked tile body. A
-      second masked map would otherwise become a second GPU_Device kernel of a different
-      thread-block size. ``assume_even=True`` opts out to the single unbranched strided map,
-      with the caller guaranteeing the even extent.
-
-    The tile ops must run inside a GPU kernel for the ``__device__`` half2 intrinsics to
-    apply, so the target map must ALREADY be ``GPU_Device``-scheduled (or a ``Sequential`` map
-    nested through scopes / NestedSDFG boundaries inside a ``GPU_Device`` scope). This pass does
-    NOT offload / schedule: it assumes the caller -- the canonicalize-GPU pipeline
-    (``finalize_for_target(sdfg, 'gpu')`` -> :func:`~dace.transformation.passes.canonicalize.finalize.offload_to_gpu`)
-    -- moved the SDFG onto the device FIRST, and only vectorizes the already-resident maps
-    (:class:`MarkTileDims` with ``require_gpu_resident=True`` skips host maps). It never calls
-    ``apply_gpu_transformations`` -- device offload is the caller's job, never the vectorizer's,
-    so running the vectorizer is idempotent w.r.t. offloading. On an un-offloaded (host) SDFG it
-    finds no GPU-resident innermost map and no-ops.
+    The target map must ALREADY be ``GPU_Device``-scheduled (or nested inside one):
+    this pass never offloads or schedules. On a host SDFG it finds no GPU-resident
+    map and no-ops.
     """
 
     def __init__(self, config: VectorizeConfig) -> None:
         """Build the GPU orchestrator from a :class:`VectorizeConfig`.
 
-        The GPU row pins ``device=GPU`` and ``target_isa=CUDA``. The K=1 default remainder
-        handling is ``branched_masked_tail`` (one kernel: if full-tile -> mask-free widened tile /
-        else -> masked tile, no scalar loop), so a non-divisible extent works out of the box
-        (``assume_even=False``); pass ``assume_even=True`` to opt into the even fast path (single
-        strided map, no remainder). ``widths`` (innermost must be even) and the remaining flags come from
-        ``config`` -- GPU callers typically pass ``VectorizeConfig(widths=(2,), expand_tile_nodes=False)``.
+        Pins ``device=GPU`` / ``target_isa=CUDA``; K=1 defaults to
+        ``branched_masked_tail`` (``assume_even=False``), otherwise to the even fast
+        path. The input SDFG must ALREADY be GPU-offloaded.
 
-        The input SDFG must ALREADY be GPU-offloaded (its maps ``GPU_Device``-scheduled). This
-        pass never offloads / schedules the SDFG itself (no ``apply_gpu_transformations``): the
-        canonicalize-GPU pipeline offloads BEFORE the vectorizer runs.
-
-        :param config: The vectorizer configuration; its ``device`` / ``target_isa`` are overridden with the GPU
-            values, and ``assume_even`` is derived from the request and remainder strategy.
+        :param config: The vectorizer configuration; ``device`` / ``target_isa`` are
+            overridden and ``assume_even`` is derived from the remainder strategy.
         """
-        # GPU multidim DEFAULT (K=1): the ``branched_masked_tail`` remainder strategy -- one kernel
-        # with ``if(full-tile) -> mask-free (widened) tile body / else -> MASKED tile body`` -- so
-        # vectorization works out of the box on ANY extent (assume_even=False, no RAISE on a
-        # provably-non-divisible extent, no second remainder kernel) and the remainder stays a tile:
-        # no scalar lane loop is emitted at all. This is the ONLY place the device picks a strategy
-        # for the caller: the base :class:`VectorizeMultiDim` default (``masked_tail``) stays
-        # untouched, so the CPU path is unaffected. Applied only when the caller left that base
-        # default and the tile is single-dim; the branched strategies are K=1-only, so a K>1 thread-block
-        # request keeps the even-extent fast path. K>1 tile programs honor masked remainders instead.
-        # Any explicitly requested strategy is honored as given -- ``branched_tail`` (scalar else-arm)
-        # remains reachable by naming it.
+        # K=1 default ``branched_masked_tail`` keeps the remainder a tile (no scalar loop);
+        # an explicit strategy is honored as given. Branched strategies are K=1-only.
         resolved = config
         if len(config.widths) == 1 and not config.assume_even and config.remainder_strategy is None:
             resolved = dataclasses.replace(config, remainder_strategy=RemainderStrategy.BRANCHED_MASKED_TAIL)
         elif resolved.remainder_strategy is None:
             resolved = dataclasses.replace(resolved, remainder_strategy=RemainderStrategy.MASKED_TAIL)
-        # A branched strategy handles the non-divisible extent itself, so it must NOT run under
-        # ``assume_even`` (which would instead RAISE on the provably-non-divisible case). Tile
-        # programs also support full and boundary masks at K > 1. Their scalar postamble remains
-        # even-only: the Python tile backend cannot emit a GPU map without tile ops.
+        # A branched strategy handles the non-divisible extent itself, so it must NOT run
+        # under ``assume_even``. Scalar postamble stays even-only: no GPU map without tile ops.
         branched = resolved.remainder_strategy in _BRANCHED_REMAINDER
         tile_remainder = branched or resolved.remainder_strategy in (
             RemainderStrategy.FULL_MASK,
@@ -1526,11 +1301,10 @@ class VectorizeGPUMultiDim(VectorizeMultiDim):
 
     def apply_pass(self, sdfg: dace.SDFG, pipeline_results: dict[str, Any]) -> dict[str, Any] | None:
         if self._requested.tile_programs:
-            # A tile DSL has no complex type: complex data becomes float pairs before the tasklets are split
+            # No complex type in the tile DSL: lower to float pairs before splitting.
             ComplexToRealPairs().apply_pass(sdfg, pipeline_results)
-        # Under the thread-block lowering the iteration of a block tile's map is a whole thread block, every thread
-        # of which would reduce into the map's output, and a map inside a kernel runs on threads the kernel's own map
-        # already took: an SDFG with either keeps one thread's register tiles. One program per tile does neither
+        # A block tile iterates a whole block and a map inside a kernel reuses its threads:
+        # either shape keeps one thread's register tiles.
         thread_lowered = self._tile_group is TileGroup.BLOCK and not self._requested.tile_programs
         if thread_lowered and (_has_kernel_reduction(sdfg) or _has_map_inside_kernel(sdfg)):
             thread_tiles = type(self)(dataclasses.replace(self._requested, tile_group=TileGroup.THREAD))
@@ -1589,7 +1363,7 @@ class VectorizeMap(ppl.Pass):
 
     CATEGORY: str = "Vectorization"
 
-    def __init__(self, config: VectorizeConfig, state: SDFGState, entry: nodes.MapEntry) -> None:
+    def __init__(self, config: VectorizeConfig, state: dace.SDFGState, entry: dace.nodes.MapEntry) -> None:
         super().__init__()
         self.config = config
         self.state = state
@@ -1607,7 +1381,7 @@ class VectorizeMap(ppl.Pass):
             return VectorizeGPUMultiDim(self.config)
         return VectorizeCPUMultiDim(self.config)
 
-    def apply_pass(self, sdfg: dace.SDFG, pipeline_results: dict[str, Any]) -> nodes.NestedSDFG:
+    def apply_pass(self, sdfg: dace.SDFG, pipeline_results: dict[str, Any]) -> dace.nodes.NestedSDFG:
         """Nest the map and vectorize the nest.
 
         :returns: The nested SDFG node that now holds the vectorized map.

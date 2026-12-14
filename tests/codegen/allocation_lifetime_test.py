@@ -498,12 +498,8 @@ def test_branched_allocation(mode):
     sdfg.add_edge(state_br1_1, state_merge, dace.InterstateEdge())
     sdfg.add_edge(state_br2_1, state_merge, dace.InterstateEdge())
 
-    tasklet1 = state_br1.add_tasklet(
-        name="br1", inputs=[], outputs=["out"], code="out = 1;", language=dace.Language.CPP
-    )
-    tasklet2 = state_br2.add_tasklet(
-        name="br2", inputs=[], outputs=["out"], code="out = 1;", language=dace.Language.CPP
-    )
+    tasklet1 = state_br1.add_tasklet(name="br1", inputs=[], outputs=["out"], code="out = 1")
+    tasklet2 = state_br2.add_tasklet(name="br2", inputs=[], outputs=["out"], code="out = 1")
 
     arr_A = state_br1.add_write("A")
     memlet = dace.Memlet(expr="A[1]")

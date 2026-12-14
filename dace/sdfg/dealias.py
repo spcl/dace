@@ -1444,7 +1444,8 @@ def integrate_nested_sdfg(sdfg: SDFG, symbols: SymbolResolver | None = None):
 
     # Process each data container that needs to be integrated. The names already spoken for in the
     # subtree are collected once and extended as names are minted, rather than re-walking the tree
-    # for every container.
+    # for every container. Scope-bound names are collected once here too and reused below.
+    scope_names = scope_bound_names(sdfg)
     taken_names = names_in_subtree(sdfg)
     visited: set[str] = set()
     for inner_name, (parent_name, parent_desc, parent_memlet) in to_add_and_view.items():
@@ -1467,6 +1468,34 @@ def integrate_nested_sdfg(sdfg: SDFG, symbols: SymbolResolver | None = None):
         # this SDFG's own containers, symbols and constants, so a fallback name could still land
         # on a map parameter or on a name a descendant already uses.
         new_parent_name = utils.find_new_name(parent_name, taken_names)
+        # Adopted descriptors are written in the parent's symbols, which the nested SDFG may
+        # not declare yet; add_datadesc then re-declares them at the default type (an error
+        # under -W error). The symbol-mapping loop at the end only runs after. Scope-bound
+        # names are never SDFG symbols. One descriptor walk per adopted container; parent
+        # tables are dict lookups, never per-symbol graph walks.
+        for sym in sorted(parent_desc.free_symbols, key=str):
+            if not isinstance(sym, symbolic.symbol):
+                continue
+            sym_name = sym.name
+            if sym_name in sdfg.symbols or sym_name in sdfg.arrays or sym_name in sdfg.constants_prop:
+                continue
+            if sym_name in scope_names:
+                continue
+            if sym_name in parent_sdfg.symbols:
+                sdfg.add_symbol(
+                    sym_name,
+                    parent_sdfg.symbols[sym_name],
+                    predicates=parent_sdfg.symbol_repo.params.predicates.get(sym_name, frozenset()),
+                    scale=symbolic.Scale.SMALL if sym_name in parent_sdfg.symbol_repo.small else symbolic.Scale.DEFAULT,
+                )
+                if sym_name in parent_sdfg.symbol_repo.shape_declared:
+                    sdfg.symbol_repo.shape_declared.add(sym_name)
+                if sym_name in parent_sdfg.constants_prop and sym_name not in sdfg.constants_prop:
+                    ctype, cval = parent_sdfg.constants_prop[sym_name]
+                    sdfg.add_constant(sym_name, cval, ctype)
+                continue
+            if sym_name in symbol_types:
+                sdfg.add_symbol(sym_name, symbol_types[sym_name])
         new_parent_name = sdfg.add_datadesc(new_parent_name, parent_desc, find_new_name=True)
         taken_names.add(new_parent_name)
         parent_mapping[inner_name] = new_parent_name
@@ -1580,7 +1609,7 @@ def integrate_nested_sdfg(sdfg: SDFG, symbols: SymbolResolver | None = None):
     # Only the ones the nested SDFG reads: a mapping entry is a read, so mapping a symbol the parent assigns further
     # down would make it free in the parent.
     needed = {str(s) for s in sdfg.free_symbols}
-    shadowed = scope_bound_names(sdfg)
+    shadowed = scope_names
     for sym_name, sym_type in symbol_types.items():
         # Skips parent symbols shadowed by inner containers, constants, or loop and map scopes
         if sym_name not in needed or sym_name in sdfg.arrays or sym_name in sdfg.constants_prop or sym_name in shadowed:

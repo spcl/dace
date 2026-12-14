@@ -13,11 +13,14 @@ import re
 from dace import data, dtypes, symbolic
 from dace.codegen.exceptions import CodegenError
 from dace.codegen.python.kernel import (
+    HELPER_ALIASES,
+    HELPER_CALL,
     Dialect,
     Element,
     KernelEmitter,
     TileStatement,
     accumulates,
+    code_only_sub,
     is_register,
     tile_extent,
 )
@@ -75,7 +78,8 @@ class TileLangEmitter(KernelEmitter):
         }
 
     def line(self, text: str) -> None:
-        super().line(SERIAL.sub("in T.serial(", text))
+        # A sequential loop header spells ``T.serial``; string and comment tokens keep their text at emission.
+        super().line(code_only_sub(SERIAL, "in T.serial(", text))
 
     def allocate(self, name: str, desc: data.Data) -> None:
         super().allocate(name, desc)
@@ -90,9 +94,15 @@ class TileLangEmitter(KernelEmitter):
     def copy(self, sdfg, state, edge) -> None:
         path = state.memlet_path(edge)
         src, dst = path[0].src.data, path[-1].dst.data
+        before = len(self.lines)
         super().copy(sdfg, state, edge)  # a register copy writes ``dst = src``
+        if len(self.lines) == before:
+            return
         if sdfg.arrays[dst].total_size != 1:
-            self.lines[-1] = self.lines[-1].replace(f"{dst} = {src}", f"T.copy({src}, {dst})")
+            for index in range(before, len(self.lines)):
+                prefix = self.lines[index][: len(self.lines[index]) - len(self.lines[index].lstrip())]
+                if self.lines[index].strip() == f"{dst} = {src}":
+                    self.lines[index] = f"{prefix}T.copy({src}, {dst})"
 
 
 class TileLangStatement(TileStatement):
@@ -281,7 +291,10 @@ class TileLang(Dialect):
         sdfg = kernel.sdfg
         params = [f'{a}: T.Tensor((T.dynamic("{a}_size"),), "{dtype_name(sdfg.arrays[a].dtype)}")' for a in arrays]
         params += [f"{s}: T.{dtype_name(sdfg.symbols.get(s, dtypes.int64))}" for s in symbols]
-        launch = f"T.Kernel({', '.join(grid)}, threads={kernel.mma_threads or kernel.threads})"
+        launch_grid = [
+            code_only_sub(HELPER_CALL, lambda m: f"{self[HELPER_ALIASES.get(m[1], m[1])]}(", size) for size in grid
+        ]
+        launch = f"T.Kernel({', '.join(launch_grid)}, threads={kernel.mma_threads or kernel.threads})"
         lines = [
             self.decorator,
             f"def {name}({', '.join(params)}):",
@@ -293,7 +306,7 @@ class TileLang(Dialect):
             "",
             f"{name} = tilelang.compile({name})",
         ]
-        return "\n".join(line.replace("int_ceil(", "T.ceildiv(") for line in lines)
+        return "\n".join(lines)
 
     def launch(self, kernel: str, grid: list[str], arrays: list[str], symbols: list[str], serial: bool = False) -> str:
         args = [f"torch.from_dlpack({a}).view(-1)" for a in arrays] + symbols

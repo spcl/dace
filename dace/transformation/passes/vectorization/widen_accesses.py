@@ -1,22 +1,8 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
-"""Unified ``WidenAccesses`` pass: widen lane-dep symbols, non-transient boundary subsets, and
-transient descriptors in one pass.
+"""Widen lane-dependent symbols, boundary subsets, and transient descriptors in one pass.
 
-Symmetry: gather (``A[idx[i]]`` read) and scatter (``A[idx[i]] = ...`` write) obey identical
-rules; tests enforce both directions.
-
-Algorithm, per tile-tagged body NSDFG:
-
-1. Classify non-transient ANs via ``classify_tile_access``. Any non-CONSTANT dim -> lane-dep.
-2. Widen non-transient boundary memlets of lane-dep ANs: ``A[ii]`` -> ``A[ii:ii+W]`` on
-   iter-var-dominated dims.
-3. Propagate lane-dep through Tasklets to a fixed point.
-4. Widen lane-dep transient descriptors Scalar / ``(1,)`` Array -> ``Array(widths)``; rewrite
-   touching memlets to ``[0:W_0,...,0:W_{K-1}]``.
-5. Seed per-lane symbols for Bypass-form gathers.
-
-Downstream chain: ``GenerateTileIterationMask`` -> ``InsertTileLoadStore`` -> ``GatherLift`` ->
-``ConvertTaskletsToTileOps``.
+Gather and scatter obey symmetric rules. Lane-dependent transients widen to tile
+shape; per-lane symbols seed Bypass-form gathers. Runs before tile conversion.
 """
 
 import copy
@@ -155,7 +141,8 @@ def emit_per_lane_symbol_fanout(
                     # evaluate=False: sympy's Min.__new__ proves orderings of the symbolic bound per lane (ms each, x W lanes)
                     shifted = sympy.Min(shifted, iter_var_ubs[iv], evaluate=False)
                 repl[symbolic.symbol(iv)] = shifted
-            iedge.data.assignments[plane] = str(rhs_sym.xreplace(repl))
+            # Preserve the expression without re-sorting every Add's operands once per lane.
+            iedge.data.assignments[plane] = sympy.sstr(rhs_sym.xreplace(repl), order="none")
     return per_lane_syms
 
 

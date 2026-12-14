@@ -14,7 +14,7 @@ from dace.sdfg.narrowing import as_basic, as_expr
 from dace.sdfg.state import ControlFlowBlock
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation import transformation as xf
-from dace.transformation.passes.canonicalize.tracked_assumptions import tracked_assumptions
+from dace.transformation.tracked_assumptions import tracked_assumptions
 
 #: A declared sign at least as strong as the contract's ``>= 0``; a contradicting one is left alone.
 SIGN_PREDICATES = frozenset(
@@ -184,11 +184,3 @@ def insert_assumption_guards(sdfg: SDFG) -> int | None:
         # guards, and it is only a separate block that keeps it there.
     lead_with_assumption_guard(sdfg)
     return 1
-
-
-__all__ = [
-    "AssumeSymbolConstraints",
-    "insert_assumption_guards",
-    "is_assumption_guard_block",
-    "lead_with_assumption_guard",
-]

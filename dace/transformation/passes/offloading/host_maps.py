@@ -21,32 +21,6 @@ from dace.transformation.passes.offloading.taskloop import is_computation, sdfg_
 HostMapSpec = Sequence[str | nodes.MapEntry] | None
 
 
-def body_extents_depend_on_entry(entry: nodes.MapEntry, scope_children: dict) -> bool:
-    """An inner map whose extent mentions one of ``entry``'s own parameters.
-
-    Such a map kept on the host launches a different, mostly smaller kernel per iteration (polybench
-    cholesky). A map the caller named is kept anyway:
-    the launch reads the outer parameter as a kernel argument, and ICON's block maps over
-    ``nblks`` narrow their first and last block's ``nproma`` range by the block index.
-    """
-    params = OrderedSet(entry.map.params)
-    for node in scope_children.get(entry, ()):
-        if isinstance(node, nodes.MapEntry):
-            # By NAME, through symbolic's own reader: the question is whether the inner extent
-            # mentions this map's parameter, which is a naming question. Comparing symbol objects
-            # would answer it differently for two symbols that share a name but not their
-            # assumptions, and either answer would be about the wrong thing.
-            extent_names: OrderedSet = OrderedSet()
-            for rng in node.map.range:
-                for bound in rng:
-                    extent_names |= OrderedSet(symbolic.free_symbols_and_functions(bound))
-            if params & extent_names:
-                return True
-            if body_extents_depend_on_entry(node, scope_children):
-                return True
-    return False
-
-
 def holds_kernels(state: SDFGState, entry: nodes.MapEntry) -> bool:
     """A map in the scope of ``entry``, nested SDFGs included, over an extent too big for one thread
     (:func:`~dace.symbolic_facts.is_small_extent`): kept on the host, ``entry`` launches it."""

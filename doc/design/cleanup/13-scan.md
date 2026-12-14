@@ -13,13 +13,14 @@ increments.
 
 | Pass | File (lines) | Where | Case |
 |---|---|---|---|
-| LoopToScan | `idiom_recognition/loop_to_scan.py` (5,348) | `recognize.py:49` | prefix-scan loops, many spellings |
-| LiftCounterScan | `idiom_recognition/lift_counter_scan.py` (836) | `pipeline.py:658` | a carried counter as an exclusive scan of its increments |
-| LoopToStateScan | `idiom_recognition/loop_to_state_scan.py` (204) | `recognize.py:50` | proven-finite or GF(2)-affine state (automata) |
-| LoopToStreamCompaction | `idiom_recognition/loop_to_stream_compaction.py` (802) | `recognize.py:75` | conditional append: mask + exclusive scan + guarded scatter |
+| LiftScans (all scan rows) | `idiom_recognition/lift_scans.py` (5,175) | `recognize.py` scan family, `pipeline.py` INGEST | affine/linear prefix scans, counter scans, stream compaction, finite/GF(2)-affine `StateScan`, residual shapes |
+| Residual scan helpers | `idiom_recognition/loop_to_scan.py` (1,635) | called by `LiftScans` | composite-body, scalar-carry, map-interchange, affine-scan matchers/lowerers |
 | LiftPreprocess | `idiom_recognition/lift_preprocess.py` | `recognize.py` before the scans | preparation the scans need |
 
-About 7,200 lines; LoopToScan alone is the largest single file in canonicalization. Tests: 26 files name LoopToScan.
+At the census base, about 7,200 lines across four separate passes (`LiftCounterScan`, `LoopToStateScan`,
+`LoopToStreamCompaction`, `LoopToScan`). Those four passes are now consolidated into the single `LiftScans` pass
+(`lift_scans.py` + helper module `loop_to_scan.py`, combined 6,810 lines after 13-B deduplication). Everything from the
+first branch census down records the pre-merge history, followed by the post-consolidation Ault census.
 
 ## Design
 
@@ -36,11 +37,11 @@ not read inside the loop; this task takes the ones that are.
 | compaction | counter incremented under a guard and used as a write index | mask, exclusive scan, guarded scatter (StreamCompaction is the counter row plus a scatter) |
 | finite state | `x' = T(x, in)` with `x` in a proven finite set, or GF(2)-affine | `StateScan` |
 
-**Why LoopToScan is 5,348 lines**: it recognizes each SPELLING of a recurrence separately (temporaries, copies,
-reversed loops, carried through a nested SDFG, multiple carried values) and lowers several variants itself. After the
-normalization families (10 forwarding, 15 induction variables, 18 loop shape) run first, most spellings are gone:
-the recognizer sees `x' = f(x, in)` in one tasklet. Make that a precondition and delete the spelling handlers whose
-test programs pass through `canonicalize` without them.
+**Why the former `LoopToScan` pass was 5,348 lines**: it recognized each SPELLING of a recurrence separately
+(temporaries, copies, reversed loops, carried through a nested SDFG, multiple carried values) and lowered several
+variants itself. After the normalization families (10 forwarding, 15 induction variables, 18 loop shape) run first,
+most spellings are gone: the recognizer sees `x' = f(x, in)` in one tasklet. Make that a precondition and delete the
+spelling handlers whose test programs pass through `canonicalize` without them.
 
 ## Branch census (13-A, 12-09)
 
@@ -58,7 +59,7 @@ Scope: 26 files. 18 fire at least one branch (2,456 hits total, 47/75 return sit
 `test_true_induction_variable_closes[s126_d_single]`, pre-existing on clean `82510e4e5b`,
 `enclosing_map_params` unpack), `scan_device_batched` (4 passed, 9 failed: no CUDA/HIP device on
 the laptop), `node_removal` (11 passed), `fold_identity` (15 passed), `cpu_specialization_fuse_scan_chains`
-(9 passed), `loop_fission` (38 passed) — each names LoopToScan only in a comment/docstring and never
+(9 passed), `loop_fission` (38 passed) — each named LoopToScan only in a comment/docstring and never
 calls it — plus `codegen/cpf/conftest.py` and `corpus/tsvc_2_5/tsvc_2_5.py` (no tests collected,
 exit 5). All other files pass.
 
@@ -171,12 +172,45 @@ evidence. Run the 26 files after each.
 `target` of `recognize.recurrence_recognizers()`.
 
 **13-S1 .. 13-S4** (template S): LiftCounterScan (`pipeline.py:658`), LoopToStreamCompaction (`recognize.py:75`),
-LoopToStateScan (`recognize.py:50`), LoopToScan (`recognize.py:49`). Same positional-index warning as task 12.
+LoopToStateScan and LoopToScan, now the FINITE_STATE and general/residual rows of `LiftScans`. Same
+positional-index warning as task 12.
 GPU chunking stays in the `StateScan`/`Scan` expansions.
 
 **13-D** (template D).
 
+## Post-consolidation full-sweep & AST branch census (13-B, 12-13, Ault job `936693`) — UNRATIFIED
+
+Status: the figures below are **documentary evidence only, UNRATIFIED**. They describe a sweep reported to have run
+(job `936693`); the sweep itself is not disputed, but none of its artifacts are retained in this repo, so 13-B/13-D
+stay open pending owner ratification or a rerun. Ratification needs: (1) commit hashes of the exact instrumented tree
+and the deduplicated tree (line counts must reference commits, never the working tree); (2) the instrumentation
+harness plus its site manifest pinned to file:line at the base hash; (3) retained per-site hit table, sweep/test
+logs and JSON with checksums; (4) `fire_compare.py` exit 0 per `00-agent-guide.md` §4. Until then the historical
+`<2,500`-line target is not retired and no refusal guard is deleted for line count.
+
+Method: instrumented every function entry and `return` site across `lift_scans.py` and `loop_to_scan.py` (705 sites
+total) in a clean scratch copy on Ault (`ault18`, job `936693`) and ran all 29 scan-related test files plus a full
+64/64-shard `fire_profile.py` sweep over `poly,tsvc,tsvc25,automata` and `loop_level_reasoning,scientific_computing`
+(708 benchmark cases).
+
+Result:
+- `LiftScans` fired **75 times across 75 kernels** (2,706 calls, 125.8 s) on the 64/64-shard sweep.
+- **526 / 705** instrumented entry/return sites fired; **179** never fired.
+- **190 / 193** functions were entered live. The only 3 unentered functions are `LiftScans.modifies`,
+  `LiftScans.should_reapply` (pass-pipeline interface hooks), and `declared_dtypes.declared` (nested helper); all 179
+  unhit return sites are soundness refusal guards rather than dead spelling matchers.
+- Dead-wrapper removal and helper deduplication (`nested_carrier_subset`, `_mutate_body_to_delta_buffer`,
+  `prune_dead_producers`, `_scan_op_expression`, `_emit_seed_add_nested`, `counter_loop_recurrences`,
+  `access_subsets_in_segment`, unified `match_carrier_slots`, `trace_copy_chain`, `copy_input_connector`) reduced
+  `lift_scans.py` + `loop_to_scan.py` by **267 lines** to **6,810 lines** combined (5,175 + 1,635).
+- Verdict for 13-B/13-D (pending ratification above): the historical `<2,500`-line target cannot be met by deleting dead branches without removing
+  live soundness guards or supported `Scan`/`StateScan`/compaction lowerings. Consolidation into the single `LiftScans`
+  pass is complete; further deletion stays declined unless ratified evidence shows a removable site, and 13-B/13-D
+  remain open until the owner ratifies or reruns the sweep.
+
 ## Done when
 
-One `LiftScans` pass, target under 2,500 lines for the four members together, member tests pass through
-`canonicalize`, sweep: same Scan/StateScan/compaction count per kernel, equal outputs.
+One `LiftScans` pass (achieved; `lift_scans.py` + `loop_to_scan.py` = 6,810 lines after 13-B deduplication, with the
+UNRATIFIED 64/64-shard Ault branch evidence above showing 190/193 functions live), member tests pass through
+`canonicalize`, and the post-deduplication sweep preserves every `Scan`/`StateScan`/compaction lift. 13-B/13-D close
+only on ratification (or a rerun) of that evidence, not on this section as written.

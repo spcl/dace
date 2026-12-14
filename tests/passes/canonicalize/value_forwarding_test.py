@@ -33,6 +33,15 @@ def same_iteration_round_trip(
         b[i] = a[i] + c[i] * e[i]
 
 
+@dace.program
+def scalar_store_round_trip(a: dace.float64[N], b: dace.float64[N], out: dace.float64[N]):
+    for i in range(1, N):
+        scalar = a[i - 1] * 2.0
+        b[i] = scalar
+        read = b[i]
+        out[i] = read + 1.0
+
+
 def prepared(program: dace.program) -> dace.SDFG:
     """``program`` as an SDFG with the loop bodies fused into one state each (copied from the member test)."""
     from dace.transformation.interstate.state_fusion_with_happens_before import StateFusionExtended
@@ -73,6 +82,25 @@ def test_store_to_load_finds_tasklet_output():
     matches = [value for value in vf.reaching_writes(sdfg).values() if isinstance(value, Store)]
     assert matches
     assert all(isinstance(item.tasklet, nodes.Tasklet) and item.connector for item in matches)
+
+
+def test_access_node_store_uses_the_scalar_source_subset():
+    sdfg = prepared(scalar_store_round_trip)
+    matches = [
+        value for value in vf.reaching_writes(sdfg).values() if isinstance(value, Copy) and value.src == "scalar"
+    ]
+    assert matches
+    assert all(
+        isinstance(item.subset, subsets.Range) and item.subset == subsets.Range.from_string("0") for item in matches
+    )
+    assert ForwardValues().apply_pass(sdfg, {}) is not None
+    sdfg.validate()
+    a = np.arange(8.0)
+    b = np.zeros(8)
+    out = np.zeros(8)
+    sdfg(a=a, b=b, out=out, N=8)
+    assert np.array_equal(b[1:], 2.0 * a[:-1])
+    assert np.array_equal(out[1:], 2.0 * a[:-1] + 1.0)
 
 
 def test_copy_back_finds_in_place_target():
@@ -218,6 +246,34 @@ def test_forward_values_scalar_write():
     assert "r" not in {node.data for node in sdfg.start_state.data_nodes()}
 
 
+def test_forward_scalar_write_preserves_a_second_array_consumer():
+    sdfg = dace.SDFG("forward_scalar_with_two_array_consumers")
+    sdfg.add_array("A", [1], dace.float64)
+    sdfg.add_array("B", [1], dace.float64)
+    sdfg.add_scalar("r", dace.float64, transient=True)
+    state = sdfg.add_state()
+    produce = state.add_tasklet("produce", {}, {"o"}, "o = 3.0")
+    scalar = state.add_access("r")
+    state.add_edge(produce, "o", scalar, None, dace.Memlet("r[0]"))
+    state.add_edge(scalar, None, state.add_write("A"), None, dace.Memlet("r[0] -> [0]"))
+    state.add_edge(scalar, None, state.add_write("B"), None, dace.Memlet("r[0] -> [0]"))
+
+    copy_edge = next(edge for edge in state.out_edges(scalar) if edge.dst.data == "A")
+    assert vf.forward_scalar_write(state, copy_edge, Store(tasklet=produce, connector="o"))
+
+    sdfg.validate()
+    assert set(produce.out_connectors) == {"o"}
+    consumers = state.out_edges(produce)
+    assert len(consumers) == 1 and consumers[0].dst.data == "A"
+    forwarded_read = state.out_edges(consumers[0].dst)
+    assert len(forwarded_read) == 1 and forwarded_read[0].dst.data == "B"
+    assert not forwarded_read[0].data.is_empty()
+    assert scalar not in state.nodes()
+    a, b = np.zeros(1), np.zeros(1)
+    sdfg(A=a, B=b)
+    assert np.array_equal(a, [3.0]) and np.array_equal(b, [3.0])
+
+
 def test_forward_values_copy_back():
     """ForwardValues writes a slice update through a transient in place; the transient goes."""
     sdfg = row_update("0, 0:4", "1, i", [4], "copy_back_other_row")
@@ -265,6 +321,7 @@ if __name__ == "__main__":
     test_copy_map_finds_column_source()
     test_copy_map_finds_halo_source()
     test_store_to_load_finds_tasklet_output()
+    test_access_node_store_uses_the_scalar_source_subset()
     test_copy_back_finds_in_place_target()
     test_fill_finds_constant()
     test_scalar_read_finds_source_element()
@@ -278,6 +335,7 @@ if __name__ == "__main__":
     test_forward_values_copy_map()
     test_forward_values_fill()
     test_forward_values_scalar_write()
+    test_forward_scalar_write_preserves_a_second_array_consumer()
     test_forward_values_copy_back()
     test_forward_values_scopes_threading()
     test_fill_only_forwards_fills_never_copies()

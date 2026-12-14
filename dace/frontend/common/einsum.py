@@ -162,6 +162,19 @@ def create_batch_gemm_sdfg(dtype, strides, alpha, beta):
         for s in ["BATCH", "sAM", "sAK", "sAB", "sBK", "sBN", "sBB", "sCM", "sCN", "sCB"]
     )
 
+    # The shapes below name exactly these dimension/stride symbols (by name, bound by the
+    # caller) plus any coefficient symbols in alpha/beta: declare them with the provenance
+    # each object already carries before any descriptor, or the descriptor silently
+    # re-declares them with the default type. Only these precise names: no scope names
+    # exist here and no parent symbols are copied.
+    for _sym in (M, K, N, BATCH, sAM, sAK, sAB, sBK, sBN, sBB, sCM, sCN, sCB):
+        if isinstance(_sym, symbolic.symbol) and _sym.name not in sdfg.symbols and _sym.name not in sdfg.arrays:
+            sdfg.add_symbol(_sym)
+    for _coeff in (alpha, beta):
+        for _sym in symbolic.symlist(_coeff).values():
+            if _sym.name not in sdfg.symbols and _sym.name not in sdfg.arrays:
+                sdfg.add_symbol(_sym)
+
     batched = not symbolic.equal_valued(1, strides["BATCH"])
 
     _, xarr = sdfg.add_array(
@@ -800,7 +813,7 @@ def _create_einsum_internal(
             # GEMV's non-transposed form contracts the matrix's LAST index (``A[i, k]``
             # * ``x[k]``); ``transA`` when the contracted index is the FIRST instead.
             trans_a = bool(mat_sum) and mat_sum[0] != len(mat_desc.shape) - 1
-            # ``y = alpha*A*x + beta*y``. ``LiftEinsum`` sets ``beta`` from the
+            # ``y = alpha*A*x + beta*y``. ``LiftContractions`` sets ``beta`` from the
             # accumulator's init: ``0`` for an identity-seeded (``setzero``) reduction
             # (gesummv) -> GEMV overwrites ``y``; a non-zero ``beta`` folds onto the prior
             # ``y`` (mvt's ``x1 += A*y1``). We do NOT use GEMV's inout ``_y`` for the
@@ -901,7 +914,7 @@ def _create_einsum_internal(
         # ``strides`` is an explicit symbol mapping that already binds the inner
         # GEMM's dimension/stride symbols (``M``/``K``/``N``/``sAM``/...) BY NAME.
         # Only plumb EXTRA free symbols it does not already cover -- e.g. a runtime
-        # scalar alpha/beta promoted to a symbol by LiftEinsum. Comparing by NAME is
+        # scalar alpha/beta promoted to a symbol by LiftContractions. Comparing by NAME is
         # essential: ``strides`` has string keys while ``free_symbols`` yields symbol
         # OBJECTS, so a blanket ``setdefault(s, s)`` re-adds (and thus leaks) the
         # already-bound dimension symbols as parent free symbols -- which breaks
@@ -910,7 +923,7 @@ def _create_einsum_internal(
         for s in nsdfg.free_symbols:
             if str(s) not in sym_mapping:
                 sym_mapping[str(s)] = s
-        # A runtime scalar alpha/beta (LiftEinsum's ``_alpha``/``_beta`` connector,
+        # A runtime scalar alpha/beta (LiftContractions's ``_alpha``/``_beta`` connector,
         # promoted to the ``__einsum_alpha``/``__einsum_beta`` symbol above) lives in
         # the still-unexpanded GEMM libnode's ``alpha``/``beta`` PROPERTY, so it is not
         # yet in ``nsdfg.free_symbols`` -- it only surfaces once that libnode expands to

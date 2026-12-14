@@ -1,5 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
-"""A return slot that only copies a non-transient argument whole returns that argument, with no container of its own."""
+"""A return slot copying one argument whole returns that argument."""
 
 from typing import Any
 
@@ -75,12 +75,7 @@ def rename_nested_returns(sdfg: SDFG) -> int:
 
 
 class NormalizeReturnedArguments(ppl.Pass):
-    """``return b`` of a non-transient argument ``b`` hands back ``b`` itself.
-
-    The frontend spells it as a whole copy ``b -> __return``; the native entry point returns nothing, so that copy is
-    pure waste. The slot loses its container and the copy, and ``SDFG.returned_arguments`` records the argument the
-    Python call path hands back. A returned expression keeps its container. A nested SDFG's slot is renamed.
-    """
+    """``return b`` of a non-transient argument ``b`` hands back ``b`` itself."""
 
     CATEGORY: str = "Canonicalization"
 

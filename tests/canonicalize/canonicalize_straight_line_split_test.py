@@ -180,8 +180,7 @@ def test_shared_scalar_temp_is_recomputed_per_clone():
     """``s1 = x[i]`` feeding BOTH statements does not block the split.
 
     ``_split`` clones the whole body and lets ``SimplifyPass`` prune what each clone no longer
-    needs, so a shared PURE local is simply recomputed in both -- the same treatment
-    ``_split_one_map`` gives a shared temp on the map path, and sound here because
+    needs, so a shared PURE local is simply recomputed in both. This is sound because
     :func:`has_opaque_code` has already barred any producer whose effect is not its out-memlets.
     """
     sdfg, body, node = carry_plus_independent("split_shared_temp", private_temp=False)

@@ -1,35 +1,10 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
-"""Stage every ``Tasklet -> Global -> Tasklet`` hop through fresh transient scalars.
+"""Stage ``Tasklet -> Global -> Tasklet`` hops through per-subset transient scalars.
 
-A non-transient (global / argument) array access node bridging producer and
-consumer tasklets inside a Map body forces a global-memory round-trip and a
-false serialization that blocks vectorization / tiling. A consumer is not
-strictly required: a **pure-writer** bridge is staged the same way when it
-is itself a serialization point rather than an ordinary kernel output --
-either several tasklets writing **distinct subsets** of an in-body global
-that then drains to the ``MapExit`` (the cloudsc ``zsolqa`` case), or an
-NSDFG-body write whose value is read back in a **later body state** (a
-cross-state ``write -> read`` bridge). This pass rewrites each such bridge
-into a per-distinct-subset scalar fan-out:
-
-- One transient scalar per **distinct** array subset touched by the bridge.
-  A subset that appears on both sides of the bridge (RMW) shares a single
-  scalar; subsets that are only written or only read get their own.
-- Write subsets drain out through every enclosing ``MapExit`` to the outer
-  array access node via :meth:`SDFGState.add_memlet_path`.
-- Read-only subsets source in through every enclosing ``MapEntry`` from the
-  outer source access node, same routing.
-- A **W x R cross-product of empty dependency edges** between every write
-  scalar and every read-only scalar enforces all-writes-before-all-reads
-  ordering (the safe approximation when sibling subsets cannot be proven
-  disjoint -- the cloudsc ``zsolqa`` swap-subscript family is the
-  motivating case).
-- The bridge is dropped once isolated.
-
-**Body restriction**: only Map bodies whose every node is a ``Tasklet`` or
-``AccessNode`` are eligible. A NestedSDFG (or any other compound) in the
-body disqualifies the whole Map -- the read / write classifier would have
-to descend into opaque dataflow that the per-subset rewrite does not model.
+Each distinct array subset gets its own scalar; write subsets drain out through
+enclosing map exits and read-only subsets source in through map entries, with
+empty-dependency edges enforcing all-writes-before-all-reads. Only all-tasklet
+map bodies are eligible.
 """
 
 import copy
@@ -55,14 +30,7 @@ _STAGED_SCALAR_STORAGE = dtypes.StorageType.Register
 
 @transformation.explicit_cf_compatible
 class StageGlobalArrayThroughScalars(ppl.Pass):
-    """Stage ``Tasklet -> global -> Tasklet`` hops through per-subset transient scalars.
-
-    Tightened multi-subset variant of the historical Case-A / Case-B
-    rewrite: every distinct subset touched by the bridge gets its own
-    scalar, sibling writes / reads are joined by ``add_memlet_path``
-    through the full enclosing-Map chain, and shared (RMW) subsets fold
-    onto a single scalar.
-    """
+    """Stage ``Tasklet -> global -> Tasklet`` hops through per-subset scalars."""
 
     #: This pass is tested as part of the vectorization pipeline.
     CATEGORY: str = "Vectorization"

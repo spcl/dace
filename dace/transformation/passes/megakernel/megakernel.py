@@ -17,13 +17,14 @@ from dace import SDFG, SDFGState, dtypes, properties, symbolic
 from dace.libraries.standard.nodes import ComputePersistentKernelRange
 from dace.libraries.standard.nodes.compute_persistent_kernel_range import NBLK_CONNECTOR
 from dace.memlet import Memlet
+from dace.properties import CodeBlock
 from dace.sdfg import nodes
 from dace.sdfg.graph import SubgraphView
 from dace.sdfg.state import ConditionalBlock, ControlFlowBlock, ControlFlowRegion, LoopRegion
-from dace.properties import CodeBlock
 from dace.transformation import helpers as xfh
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation import transformation
+from dace.transformation.passes.analysis import loop_analysis
 from dace.transformation.passes.megakernel.discovery import (
     TARGETS,
     MegakernelChain,
@@ -39,7 +40,6 @@ from dace.transformation.passes.megakernel.gather_kernels import GatherKernelSta
 from dace.transformation.passes.megakernel.grid_stride import grid_stride
 from dace.transformation.passes.megakernel.grid_sync import InsertGridSyncs
 from dace.transformation.passes.megakernel.ownership import own_stride
-from dace.transformation.passes.analysis import loop_analysis
 
 #: The thread index of the megakernel map, and the number of its threads, inside the body
 THREAD_INDEX = "__mk_tid"

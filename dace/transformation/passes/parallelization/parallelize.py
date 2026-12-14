@@ -6,14 +6,14 @@
 it rescues itself:
 
 * :class:`~.wavefront.skew.WavefrontSkew` -- a dependence between iterations, or a sibling chain held back for it;
-* :class:`~.contracts.under_constraint.ParallelizeUnderConstraint` -- a store injective under a constraint;
+* :class:`~.contracts.versioning.VersionUnderPremises` -- a store injective under a constraint;
 * :class:`~.contracts.guarded_scatter.ScatterToGuardedMaps` -- a scatter conflict-free under a runtime check.
 """
 
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation.passes.analysis import canon_stats
 from dace.transformation.passes.parallelization.contracts.guarded_scatter import ScatterToGuardedMaps
-from dace.transformation.passes.parallelization.contracts.under_constraint import ParallelizeUnderConstraint
+from dace.transformation.passes.parallelization.contracts.versioning import VersionUnderPremises
 from dace.transformation.passes.parallelization.parallelize_loops import ParallelizeLoops
 from dace.transformation.passes.parallelization.wavefront.skew import WavefrontSkew
 
@@ -23,7 +23,7 @@ class Parallelize(ppl.Pipeline):
 
     :param target: ``"cpu"`` or ``"gpu"``, for the wavefront tiling.
     :param hold_sibling_chains: Leave a sibling-loop chain with a refused sibling whole, for the wavefront skew.
-    :param constraints: Version loops parallel under a constraint (:class:`ParallelizeUnderConstraint`).
+    :param constraints: Version loops parallel under a constraint (:class:`VersionUnderPremises`).
     :param scatters: Guard scatters by a conflict check (:class:`ScatterToGuardedMaps`).
     :param assume_guards: Assume every constraint and scatter check holds: emit the parallel map only.
     :param wavefront: Rescue loops refused on a carried dependence by the wavefront skew. Off, they stay sequential
@@ -46,7 +46,18 @@ class Parallelize(ppl.Pipeline):
         lift.expand_buffers = True
         passes: list[ppl.Pass] = [lift, WavefrontSkew(target=target)] if wavefront else [lift]
         if constraints:
-            passes.append(ParallelizeUnderConstraint(assume_constraint=assume_guards))
+            passes.append(
+                VersionUnderPremises(
+                    constraints=True,
+                    assume_constraints=assume_guards,
+                    columns=False,
+                    disjoint=False,
+                    segments=False,
+                    tails=False,
+                    levels=False,
+                    symmetric=False,
+                )
+            )
         if scatters:
             passes.append(ScatterToGuardedMaps(emit_unparallelized_else_branch=True, assume_no_conflicts=assume_guards))
         super().__init__(passes)

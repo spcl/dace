@@ -36,7 +36,7 @@ import pytest
 import dace
 from dace.libraries.tileops.alignment import STRIDE_GUARD_PREFIX
 from dace.libraries.tileops.dispatch import TileGroup
-from dace.transformation.dataflow import MapFusion
+from dace.transformation.dataflow import MapFusionVertical
 from dace.transformation.interstate import LoopToMap
 from dace.transformation.passes.canonicalize.finalize import offload_to_gpu
 from dace.transformation.passes.vectorization.config import VectorizeConfig
@@ -129,7 +129,7 @@ def _heat3d_oracle(A, B, steps):
 def _vectorized(prog, name=None, assume_even=False, fuse=False, tile_group=TileGroup.BLOCK):
     """@dace.program -> simplify -> GPU offload -> the half2 GPU vectorizer.
 
-    ``fuse`` adds the LoopToMap + MapFusion pair a real optimization recipe runs first. It is not
+    ``fuse`` adds the LoopToMap + MapFusionVertical pair a real optimization recipe runs first. It is not
     cosmetic: fusing the stencil's two statements materializes the shared subexpressions as
     transients over the INTERIOR, whose row stride is ``N - 2`` rather than ``N``, and those are
     the accesses the alignment proof used to refuse.
@@ -138,7 +138,7 @@ def _vectorized(prog, name=None, assume_even=False, fuse=False, tile_group=TileG
     sdfg.simplify()
     if fuse:
         sdfg.apply_transformations_repeated([LoopToMap])
-        sdfg.apply_transformations_repeated([MapFusion])
+        sdfg.apply_transformations_repeated([MapFusionVertical])
         sdfg.simplify()
     offload_to_gpu(sdfg)
     VectorizeGPUMultiDim(VectorizeConfig(widths=(2,), assume_even=assume_even, tile_group=tile_group)).apply_pass(
@@ -379,6 +379,7 @@ if __name__ == "__main__":
         test_odd_neighbour_load_is_shifted_even_is_plain()
         test_heat3d_widens_every_load()
         test_symbolic_stride_widens_only_under_its_guard()
+        test_the_stride_guard_compiles_wherever_its_map_ended_up()
         test_interior_transient_stride_widens()
         test_symbolic_stride_widens_under_assume_even()
         test_heat3d_sass_has_no_16bit_load()

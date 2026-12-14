@@ -5,6 +5,7 @@ last), the record made once at the found index."""
 
 import ast
 import copy
+from dataclasses import dataclass
 from typing import Any
 
 import sympy
@@ -24,8 +25,6 @@ from dace.sdfg.state import (
     SDFGState,
     is_written,
 )
-from dace.transformation import pass_pipeline as ppl
-from dace.transformation import transformation
 from dace.transformation.passes.analysis.loop_analysis import (
     get_init_assignment,
     get_loop_end,
@@ -56,6 +55,34 @@ FIND_LAST_HINT = (
 class Match:
     """One liftable loop: its blocks split around the test, and the predicate in Python."""
 
+    __slots__ = (
+        "loop",
+        "chain",
+        "test",
+        "pre",
+        "post",
+        "effect",
+        "predicate",
+        "last",
+        "sentinel",
+        "inputs",
+        "reads",
+        "symbols",
+    )
+
+    loop: LoopRegion
+    chain: list[ControlFlowBlock]
+    test: ConditionalBlock
+    pre: list[ControlFlowBlock]
+    post: list[ControlFlowBlock]
+    effect: ControlFlowRegion
+    predicate: str
+    last: bool
+    sentinel: str
+    inputs: dict[str, str]
+    reads: dict[str, list[list[str]]]
+    symbols: set[str]
+
     def __init__(self, loop: LoopRegion, chain: list[ControlFlowBlock], test: ConditionalBlock) -> None:
         self.loop = loop
         self.chain = chain
@@ -67,13 +94,12 @@ class Match:
         self.predicate = ""
         #: A break-free record: the LAST firing index is the one kept (searched from the end).
         self.last = False
-        #: A break-free first-match: the test's terms that read what the record assigns, ``"p < 0"``; they hold at
-        #: entry or the loop records nothing, and once the record runs they never hold again.
+        #: A break-free first-match: the test terms reading what the record assigns; they close after one record.
         self.sentinel = ""
-        self.inputs: dict[str, str] = {}
+        self.inputs = {}
         #: Per array the test subscripts: each read's per-dimension index, written over ``INDEX_NAME``.
-        self.reads: dict[str, list[list[str]]] = {}
-        self.symbols: set[str] = set()
+        self.reads = {}
+        self.symbols = set()
 
 
 def linear_chain(region: ControlFlowRegion) -> list[ControlFlowBlock] | None:
@@ -185,9 +211,7 @@ def substituted(code: str, values: dict[str, str]) -> str | None:
 def never_holds(
     expr: Any, counter: Any, begin: symbolic.SymbolicType, end: symbolic.SymbolicType, facts: symbolic.Facts
 ) -> bool:
-    """Whether ``expr`` is false at every ``counter`` in ``[begin, end]``: a literal false, a conjunction with a term
-    that never holds, or a comparison of two sides that differ by an affine function of ``counter`` staying on the
-    false side over the whole range."""
+    """Whether ``expr`` is false for every ``counter`` in ``[begin, end]``."""
     if expr is sympy.false or expr is False:
         return True
     if isinstance(expr, sympy.And):
@@ -302,31 +326,14 @@ class PredicateBuilder(ast.NodeTransformer):
         return ast.parse(f"{self.connector(node.value.id)}[{', '.join(dims)}]", mode="eval").body
 
 
-@properties.make_properties
-@transformation.explicit_cf_compatible
-class LiftBreakToFindFirst(ppl.Pass):
-    """Lift every early-exit loop it can prove to :class:`FindFirst`, a loop below the hit and the effect."""
+@dataclass(slots=True)
+class FindFirstLift:
+    """The find-first row rewrite; ``chunk=0`` searches the whole range in one go."""
 
-    CATEGORY: str = "Canonicalization"
+    chunk: int = 1 << 20
 
-    chunk = properties.Property(
-        dtype=int,
-        default=1 << 20,
-        desc="Indices per chunk when a body runs below the hit; 0 searches the whole range in one go.",
-    )
-
-    def __init__(self, chunk: int = 1 << 20) -> None:
-        super().__init__()
-        self.chunk = chunk
-
-    def modifies(self) -> ppl.Modifies:
-        return ppl.Modifies.CFG | ppl.Modifies.States | ppl.Modifies.Nodes | ppl.Modifies.Descriptors
-
-    def should_reapply(self, modified: ppl.Modifies) -> bool:
-        return bool(modified & ppl.Modifies.CFG)
-
-    def apply_pass(self, sdfg: SDFG, _pipeline_results: dict[str, Any]) -> int | None:
-        """:returns: how many loops were lifted, or ``None`` if none were."""
+    def apply(self, sdfg: SDFG) -> int:
+        """:returns: how many loops were lifted."""
         lifted = 0
         for sd in list(sdfg.all_sdfgs_recursive()):
             loops = [r for r in sd.all_control_flow_regions() if isinstance(r, LoopRegion)]
@@ -337,7 +344,7 @@ class LiftBreakToFindFirst(ppl.Pass):
                     lifted += 1
         if lifted:
             sdfg.reset_cfg_list()
-        return lifted or None
+        return lifted
 
     def match(self, sdfg: SDFG, loop: LoopRegion) -> Match | None:
         """The match for ``loop``, or ``None`` when it is not the pattern or the lift is not sound."""
@@ -635,7 +642,6 @@ class LiftBreakToFindFirst(ppl.Pass):
 
         bind = InterstateEdge(assignments={first_sym: first_data})
         if has_body:
-            # The iterations below the hit: the original loop without its test.
             loop.init_statement = properties.CodeBlock(f"{counter} = {symbolic.symstr(lo)}")
             loop.loop_condition = properties.CodeBlock(f"{counter} < {first_sym}")
             stand_in = loop.add_state(f"{match.test.label}_lifted", is_start_block=loop.start_block is match.test)

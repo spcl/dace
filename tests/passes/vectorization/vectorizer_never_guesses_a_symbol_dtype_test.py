@@ -30,7 +30,6 @@ from dace.transformation.passes.analysis import scopes
 from dace.transformation.passes.vectorization.fuse_branched_tail_remainder import FuseBranchedTailRemainder
 from dace.transformation.passes.vectorization.split_map_for_tile_remainder import MASKED_TAIL_MARKER
 from dace.transformation.passes.vectorization.utils.mask_scaffold import thread_symbols_into_nsdfg
-from dace.transformation.passes.vectorization.utils.subsets import repl_subset_to_use_laneid_offset
 from dace.transformation.passes.vectorization.utils.tasklets import materialise_lane_id_index_tile
 from dace.transformation.passes.vectorization.vectorize_multi_dim import (
     RunExpandNestedSDFGInputs,
@@ -203,26 +202,6 @@ def test_the_per_lane_clamp_does_not_prove_an_ordering_of_the_symbolic_bound_per
     assert elapsed < 2.0
 
 
-# utils/subsets: the dtype lives one level below Range.free_symbols
-
-
-def test_a_lane_offset_symbol_inherits_the_dtype_carried_by_the_subsets_own_symbol():
-    """``Range.free_symbols`` answers ``str``; the instance that knows the dtype is a level down."""
-    sdfg = SDFG("lane_offset")
-    sdfg.add_symbol("ii", dace.int32)
-    k = symbolic.symbol("k", dace.int32)
-    subset = subsets.Range([(k, k, 1)])
-    assert "k" not in sdfg.symbols, "k stands for a map parameter: declared in no table, only in the subset"
-    assert all(isinstance(name, str) for name in subset.free_symbols)
-
-    repl_subset_to_use_laneid_offset(sdfg, subset, "3", "ii")
-
-    lane_names = [name for name in sdfg.symbols if name != "ii"]
-    assert len(lane_names) == 1
-    assert sdfg.symbols[lane_names[0]] == dace.int32
-    assert cancels_against(lane_names[0], sdfg.symbols[lane_names[0]], k.dtype)
-
-
 # utils/tasklets: the emitted cast is the descriptor's, not a repeated spelling
 
 
@@ -323,7 +302,6 @@ if __name__ == "__main__":
     test_a_free_symbol_bound_back_onto_a_body_keeps_the_map_parameters_own_dtype()
     test_per_lane_gather_planes_inherit_the_dtype_of_the_edge_that_defined_the_index()
     test_the_per_lane_clamp_does_not_prove_an_ordering_of_the_symbolic_bound_per_lane()
-    test_a_lane_offset_symbol_inherits_the_dtype_carried_by_the_subsets_own_symbol()
     test_the_index_tile_cast_is_read_off_the_tile_descriptor()
     test_a_mask_bound_symbol_threaded_into_a_body_keeps_the_map_parameters_own_dtype()
     test_the_fused_remainder_body_redeclares_the_fused_maps_parameter_at_its_own_dtype()

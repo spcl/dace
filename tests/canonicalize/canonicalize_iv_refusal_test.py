@@ -194,7 +194,7 @@ def test_a_step_reassigned_in_a_body_branch_is_not_invariant():
         loop.add_edge(guard, loop.add_state("last"), dace.InterstateEdge(assignments={"k": "k + step"}))
 
     sdfg, _ = counter_loop("iv_step_in_branch", body)
-    assert ivs.InductionVariableSubstitution().apply_pass(sdfg, {}) is None
+    assert ivs.ClosedFormSubstitution().apply_pass(sdfg, {}) is None
 
 
 def test_a_counter_the_loop_bound_reads_has_no_closed_form():
@@ -206,7 +206,7 @@ def test_a_counter_the_loop_bound_reads_has_no_closed_form():
         )
 
     sdfg, _ = counter_loop("iv_bound_reads_counter", body, cond="i < k")
-    assert ivs.InductionVariableSubstitution().apply_pass(sdfg, {}) is None
+    assert ivs.ClosedFormSubstitution().apply_pass(sdfg, {}) is None
 
 
 def test_an_empty_range_leaves_a_data_accumulator_alone():

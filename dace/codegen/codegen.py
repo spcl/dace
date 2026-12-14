@@ -28,6 +28,7 @@ from dace.transformation.pass_pipeline import FixedPointPipeline, Pipeline
 from dace.transformation.passes import pattern_matching
 from dace.transformation.passes.analysis.scopes import ScopedSymbolResolver
 from dace.transformation.passes.canonicalize_nested_index_names import CanonicalizeNestedIndexNames
+from dace.transformation.passes.cpu_specialization.select_cpu_transfers import SelectCpuTransfers
 from dace.transformation.passes.equalize_symbol_dtypes import equalize
 from dace.transformation.passes.gpu_shared_memory import PrivatizeKernelSharedMemory
 from dace.transformation.passes.gpu_specialization.codegen_preprocess_passes import InferDefaultSchedulesAndStorages
@@ -341,6 +342,8 @@ def lower_implicit_copies(sdfg: SDFG) -> None:
     InsertExplicitCopies().apply_pass(sdfg, {})
     # Expansion inherits the library node's schedule, so resolve the inserted nodes before expanding them.
     infer_types.set_default_schedule_and_storage_types(sdfg, None)
+    # Pin the lifted copies' implementations here, so the expansion below needs no config query.
+    SelectCpuTransfers().apply_pass(sdfg, {})
     # A masked tile copy is a copy too, but a CUDA Tile C++ kernel writes its own (``compiler.cuda.tile_backend``)
 
     expand_outside_tile_kernels(sdfg, predicate=lambda n: isinstance(n, CopyLibraryNode))
@@ -501,6 +504,9 @@ def lower_and_generate_code(sdfg: SDFG, validate: bool) -> list[CodeObject]:
 
     NestedGPUDeviceMapLowering().apply_pass(sdfg, {})
 
+    # Pin copy/fill implementations before any expansion reads them: the threshold
+    # and re-entry decision lives here, not in the emitter.
+    SelectCpuTransfers().apply_pass(sdfg, {})
     kernels = tile_kernels(sdfg)
     check_tile_toolchain(bool(kernels))
     for tile_kernel, _ in kernels:
@@ -512,7 +518,8 @@ def lower_and_generate_code(sdfg: SDFG, validate: bool) -> list[CodeObject]:
     equalize(sdfg)
 
     # Decide which maps may carry an OpenMP simd clause; the CPU target only renders it.
-    if config.Config.get_bool("compiler", "cpu", "simd_maps"):
+    # The readable path marks once after its inlining (below), so it skips this pre-inline mark.
+    if config.Config.get_bool("compiler", "cpu", "simd_maps") and not common.readable_cpu():
         MarkSIMDMaps().apply_pass(sdfg, {})
 
     # After expansion, run another pass of connector/type inference
@@ -521,6 +528,9 @@ def lower_and_generate_code(sdfg: SDFG, validate: bool) -> list[CodeObject]:
 
     # Readable generator: inlines nested SDFGs, promotes constants and inlines tasklet connectors
     if common.readable_cpu():
+        # The readable generator never emits sections: maps carry the parallelism.
+        for nsdfg in sdfg.all_sdfgs_recursive():
+            nsdfg.openmp_sections = False
         # No inlining when an access node carries data instrumentation; validated once at the end of this branch
         if not any(
             isinstance(node, dace.nodes.AccessNode)

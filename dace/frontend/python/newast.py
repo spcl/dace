@@ -5912,7 +5912,9 @@ class ProgramVisitor(ExtNodeVisitor):
         elif isinstance(node.value, ast.Call):
             # Handles reduction and calling other SDFGs / DaCe programs
             # self._add_state('call_%d' % node.lineno)
-            self.visit_Call(node.value)
+            # Route through visit() so current_ast_stack holds the Call while
+            # the replacement asks get_target_name() for a hint.
+            self.visit(node.value)
             return
 
         elif isinstance(node.value, ast.NamedExpr):

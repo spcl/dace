@@ -23,6 +23,7 @@ from dace.libraries.standard.nodes.reduce import Reduce
 from dace.libraries.standard.nodes.scan import ScanOp
 from dace.optionals import required
 from dace.sdfg import nodes
+from dace.sdfg.analysis.cfg import conjoin
 from dace.sdfg.graph import MultiConnectorEdge
 from dace.sdfg.narrowing import as_range
 from dace.sdfg.sdfg import InterstateEdge
@@ -36,7 +37,7 @@ from dace.sdfg.state import (
     SDFGState,
 )
 from dace.sdfg.tasklet_utils import copy_input_connector, tasklet_assignment
-from dace.sdfg.utils import enclosing_loops, scalar_like
+from dace.sdfg.utils import enclosing_loops, scalar_like, value_edges
 from dace.subsets import Subset
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation.dataflow.wcr_conversion import AugAssignToWCR
@@ -51,17 +52,20 @@ from dace.transformation.passes.analysis.recurrence import (
     tasklet_symbolic_output,
 )
 from dace.transformation.passes.canonicalize.forward_to_element import assigned_value
-from dace.transformation.passes.canonicalize.idiom_recognition.arg_max_lift import ArgMaxLift
-from dace.transformation.passes.canonicalize.idiom_recognition.candidates import candidate_loops
-from dace.transformation.passes.canonicalize.idiom_recognition.lift_break_to_find_first import LiftBreakToFindFirst
-from dace.transformation.passes.canonicalize.idiom_recognition.mask_guarded_accumulation import (
-    MaskGuardedAccumulation,
+from dace.transformation.passes.canonicalize.idiom_recognition.arg_max_lift import ArgReductionLift
+from dace.transformation.passes.canonicalize.idiom_recognition.candidates import (
+    candidate_loops,
+    index_loops,
+    plan_rows,
 )
-from dace.transformation.passes.canonicalize.loop_distribution import value_edges
+from dace.transformation.passes.canonicalize.idiom_recognition.find_first import FindFirstLift
+from dace.transformation.passes.canonicalize.idiom_recognition.lift_preprocess import LiftPreprocess
+from dace.transformation.passes.canonicalize.idiom_recognition.masked import mask_guards
 from dace.transformation.passes.canonicalize.value_forwarding import ForwardValues
 from dace.transformation.passes.loop_to_reduce import (
-    LoopToReduce,
+    accumulator_copies_to_wcr,
     chase_forward_to_accum,
+    lift_scalar_reductions,
     map_tasklet_augassign_candidates,
     only_read_modify_written,
 )
@@ -73,6 +77,7 @@ __all__ = [
     "Carried",
     "ChainStep",
     "LiftReductions",
+    "ReductionPhase",
     "Row",
     "ScanRow",
     "accumulation_step",
@@ -143,8 +148,8 @@ ACC_PREV = "acc_prev"
 class Row(enum.Enum):
     """One case of the reduction family: the rewrite a carried value's shape selects.
 
-    The argmax tie rule (a strict guard keeps the first extreme, a non-strict one the last) rides the guard
-    for the 12-C rewrite to read off; it needs no row of its own.
+    The argmax tie rule (a strict guard keeps the first extreme, a non-strict one the last) rides the guard;
+    it needs no row of its own.
     """
 
     REDUCE = "reduce"
@@ -155,12 +160,22 @@ class Row(enum.Enum):
     FIND_FIRST = "find_first"
 
 
+class ReductionPhase(enum.Enum):
+    """One pipeline position of the reduction family."""
+
+    ALL = "all"
+    MASK_GUARDS = "mask_guards"
+    SCALARS = "scalars"
+    ARG_REDUCTIONS = "arg_reductions"
+    ACCUMULATOR_CHAINS = "accumulator_chains"
+    FIND_FIRST = "find_first"
+
+
 def classify(c: Carried, siblings: set[str] | None = None) -> Row | None:
     """The reduction row of ``c``'s update shape, or ``None`` when it is no reduction.
 
     ``siblings`` are the other containers ``c``'s loop carries; passing them batches the sibling lookup once per
-    loop instead of re-running the carried analysis per value. A value the body reads beyond its update is a scan
-    (task 13). An update the loop variable indexes is elementwise parallel, and an unguarded store of a fresh
+    loop. A value the body reads beyond its update is a scan. An update the loop variable indexes is elementwise parallel, and an unguarded store of a fresh
     value last-wins: neither folds an accumulator. An opaque guard (``symbol("guard")``) still guards, so a fold
     under it is masked, never plain. A guarded fold into a slice stays an array reduction: the mask row is for
     scalar accumulations, the slice keeps its guard as a conditional WCR write.
@@ -275,18 +290,14 @@ def convert_logical(loop: LoopRegion) -> int:
 
 def lift_logical(sdfg: SDFG) -> int:
     """Turn every loop's truth-constant stores into logical reductions; how many converted."""
-    converted = 0
-    for region in sdfg.all_control_flow_regions(recursive=True):
-        if isinstance(region, LoopRegion) and region.loop_variable:
-            converted += convert_logical(region)
-    return converted
+    return sum(convert_logical(entry.loop) for entry in index_loops(sdfg) if entry.loop.loop_variable)
 
 
 def lift_masked(sdfg: SDFG, pipeline_results: dict[str, Any]) -> int:
     """Lower every guarded reduction ``if cond: acc = acc OP expr`` to an unconditional masked one; how many.
 
     The mask ``expr if cond else IDENTITY(OP)`` is spliced before the update, which stays its own tasklet:
-    ``LoopToReduce`` keys off a fused tasklet's top-level ``OP`` and would drop the mask. The reduction
+    the scalar-reduction row keys off a fused tasklet's top-level ``OP`` and would drop the mask. The reduction
     stages then lift the unconditional masked update to a tree reduction instead of one atomic per passing
     iteration.
     """
@@ -786,6 +797,7 @@ def resolve_guard_cond(match: MaskedMatch, sdfg: SDFG, guard_inputs: dict[str, t
 
     # A read that is neither the addend nor a wireable ``__guardN`` input lands in ``unwireable``: a refusal.
     unwireable: list[ast.AST] = []
+    resolving: dict[str, None] = {}
 
     class GuardSubst(ast.NodeTransformer):
         """Inline interstate bindings, remap the addend's element, and wire other guard reads as mask inputs."""
@@ -793,9 +805,16 @@ def resolve_guard_cond(match: MaskedMatch, sdfg: SDFG, guard_inputs: dict[str, t
         def visit_Name(self, node: ast.Name) -> ast.AST:
             # An interstate-bound gather symbol inlines (``a_index`` -> ``a[i]``), its subscripts visited too.
             if node.id in binding_asts:
-                # A fresh copy per use: shared nodes break ``fix_missing_locations``.
-                sub = ast.copy_location(copy.deepcopy(binding_asts[node.id]), node)
-                return self.visit(sub)
+                if node.id in resolving:
+                    unwireable.append(node)
+                    return node
+                resolving[node.id] = None
+                try:
+                    # A fresh copy per use: shared nodes break ``fix_missing_locations``.
+                    sub = ast.copy_location(copy.deepcopy(binding_asts[node.id]), node)
+                    return self.visit(sub)
+                finally:
+                    del resolving[node.id]
             # A container read by name (a scalar guard, the running sum itself) would reach the mask unwired.
             if node.id in sdfg.arrays:
                 unwireable.append(node)
@@ -914,7 +933,7 @@ def folds_acc(update: sympy.Basic) -> bool:
     """Whether ``update`` folds the previous value with an associative, commutative operator."""
     if reduction_fold(update, ACC_PREV) is not None:
         return True
-    # ``^`` reduces (LoopToReduce lifts it) but is no fold head of ``REDUCE_WCR``.
+    # ``^`` reduces but is no fold head of ``REDUCE_WCR``.
     return split_fold(update, ACC_PREV, {symbolic.bitwise_xor: "xor"}) is not None
 
 
@@ -931,8 +950,7 @@ def compares_carried(carried: Carried, names: set[str] | None = None) -> bool:
     """Whether ``carried``'s guard orders a value against a container the loop carries (the argmax shape).
 
     Either half of the ``(best, index)`` pair qualifies: the value half compares against its own container,
-    the index half against its sibling. An opaque guard never orders, so it is never an argmax. ``names`` are
-    the containers the loop carries; passing them batches the sibling lookup once per loop.
+    the index half against its sibling. An opaque guard never orders, so it is never an argmax.
     """
     guard = guard_condition(carried)
     if guard is None or not isinstance(guard, sympy.Basic):
@@ -969,7 +987,7 @@ def guard_is_opaque(guard: sympy.Basic | None) -> bool:
     """Whether ``guard`` is the opaque fallback for a condition the parser rejected.
 
     :func:`guard_from_block` spells an unparseable branch condition ``symbol("guard")``, which still guards
-    (a fold under it is masked, never plain) but which no member parsing condition text may see. A conjunction
+    (a fold under it is masked, never plain) but which no condition-text parser sees. A conjunction
     holding it is opaque too.
     """
     if guard is None:
@@ -981,7 +999,7 @@ def guard_is_opaque(guard: sympy.Basic | None) -> bool:
 
 def sibling_containers(carried: Carried) -> set[str]:
     """The containers ``carried``'s loop carries besides ``carried`` itself (the argmax index rides one)."""
-    # Reads only; the 12-C rewrite batches this per loop instead of once per value.
+    # Reads only.
     return {found.container for found in carried_values(carried.loop)} - {carried.container}
 
 
@@ -1030,7 +1048,7 @@ def exits_under(region: ControlFlowRegion, active: sympy.Basic | None, guard: sy
 class ScanRow(enum.Enum):
     """One case of the scan family: the rewrite a carried value's shape selects.
 
-    A value the body never reads is a reduction (task 12 classifies it); every row here needs the
+    A value the body never reads is a reduction; every row here needs the
     previous value observed inside the loop. The counter and compaction cursors live as symbols,
     so those rows key on the dataflow shape that observes them: the guarded bump with an in-body
     read (counter) and the guarded fresh scatter at a carried subset (compaction).
@@ -1125,8 +1143,7 @@ def state_step_of(carried: Carried) -> str | None:
 def defined_from_container(carried: Carried, name: str) -> bool:
     """Whether ``name`` is assigned in ``carried``'s loop from the carried container.
 
-    Assignments on the loop's interstate edges only; a step the body tasklets define is the
-    13-S tickets' extension. The closure is transitive (``trans_index`` reads ``state_index``,
+    Assignments on the loop's interstate edges only. The closure is transitive (``trans_index`` reads ``state_index``,
     which reads ``state``).
     """
     table: dict[str, set[str]] = {}
@@ -1232,7 +1249,7 @@ def walk_region(
                 inner = guard_from_block(cond) if cond is not None else None
                 walk_region(branch, join_guard(guard, inner), found)
         elif isinstance(block, LoopRegion):
-            continue  # An inner loop carries its own values; task 15 reads those.
+            continue  # An inner loop carries its own values.
         elif isinstance(block, ControlFlowRegion):
             walk_region(block, guard, found)
 
@@ -1269,7 +1286,7 @@ def join_guard(first: sympy.Basic | None, second: sympy.Basic | None) -> sympy.B
         return second
     if second is None:
         return first
-    return sympy.And(first, second)
+    return conjoin([first, second])
 
 
 def update_of(
@@ -1575,7 +1592,7 @@ def is_scratch(loop: LoopRegion, container: str, subset: subsets.Range) -> bool:
     """Whether an unguarded pure-input update is per-iteration scratch, not a carry.
 
     Either each iteration owns its element (a loop-indexed store) or the value never leaves its
-    staging transient. Rotation-style delay lines match this shape too; task 15 refines that row.
+    staging transient.
     """
     if subset_uses_loopvar(loop, subset):
         return True
@@ -1647,40 +1664,33 @@ def reaches_only_updates(state: SDFGState, edge: MultiConnectorEdge, updater_tas
     return True
 
 
-def find_seed(loop: LoopRegion, container: str) -> MultiConnectorEdge | None:
+def find_adjacent_access(loop: LoopRegion, container: str, before: bool) -> MultiConnectorEdge[Memlet] | None:
+    """The write before (or read after) ``container`` in an adjacent parent state of ``loop``."""
+    parent = loop.parent_graph
+    if parent is None:
+        return None
+    for edge in parent.in_edges(loop) if before else parent.out_edges(loop):
+        adj = edge.src if before else edge.dst
+        if isinstance(adj, SDFGState):
+            for data_edge in adj.edges():
+                endpoint = data_edge.dst if before else data_edge.src
+                if (
+                    isinstance(endpoint, nodes.AccessNode)
+                    and endpoint.data == container
+                    and not data_edge.data.is_empty()
+                ):
+                    return data_edge
+    return None
+
+
+def find_seed(loop: LoopRegion, container: str) -> MultiConnectorEdge[Memlet] | None:
     """The write of ``container`` in the state before ``loop``, if its parent has one."""
-    parent = loop.parent_graph
-    if parent is None:
-        return None
-    for edge in parent.in_edges(loop):
-        pred = edge.src
-        if isinstance(pred, SDFGState):
-            for data_edge in pred.edges():
-                if (
-                    isinstance(data_edge.dst, nodes.AccessNode)
-                    and data_edge.dst.data == container
-                    and not data_edge.data.is_empty()
-                ):
-                    return data_edge
-    return None
+    return find_adjacent_access(loop, container, before=True)
 
 
-def find_combine(loop: LoopRegion, container: str) -> MultiConnectorEdge | None:
+def find_combine(loop: LoopRegion, container: str) -> MultiConnectorEdge[Memlet] | None:
     """The read of ``container`` in the state after ``loop``, if its parent has one."""
-    parent = loop.parent_graph
-    if parent is None:
-        return None
-    for edge in parent.out_edges(loop):
-        succ = edge.dst
-        if isinstance(succ, SDFGState):
-            for data_edge in succ.edges():
-                if (
-                    isinstance(data_edge.src, nodes.AccessNode)
-                    and data_edge.src.data == container
-                    and not data_edge.data.is_empty()
-                ):
-                    return data_edge
-    return None
+    return find_adjacent_access(loop, container, before=False)
 
 
 #: AST binop type -> operator source string. Only associative+commutative ops.
@@ -1778,13 +1788,12 @@ def chain_head(step: ChainStep, steps_by_write: dict[nodes.AccessNode, ChainStep
 def fuse_chained_increments(sdfg: SDFG) -> int:
     """Re-associate every chain of same-accumulator ``+``/``*`` updates into one; how many chains folded."""
     folded = 0
-    for sd in sdfg.all_sdfgs_recursive():
-        # Not recursive: ``all_sdfgs_recursive`` already recurses; nesting here misplaces the new scalars.
-        for loop in [n for n in sd.all_control_flow_regions() if isinstance(n, LoopRegion)]:
-            if loop.pinned_sequential or not loop.loop_variable:
-                continue
-            for st in loop.states():
-                folded += fuse_chained_state(sd, st)
+    for entry in index_loops(sdfg):
+        loop = entry.loop
+        if loop.pinned_sequential or not loop.loop_variable:
+            continue
+        for st in loop.states():
+            folded += fuse_chained_state(entry.owner, st)
     return folded
 
 
@@ -2261,88 +2270,144 @@ def carried_accumulation_to_wcr(sdfg: SDFG) -> int:
     """Turn refused loops' in-place ``X[s] = X[s] + r`` updates into WCR so they map; how many."""
     ForwardValues().apply_pass(sdfg, {})
     converted = 0
-    for owner in sdfg.all_sdfgs_recursive():
-        for loop in [r for r in owner.all_control_flow_regions() if isinstance(r, LoopRegion)]:
-            updated = updated_containers(loop)
-            wcr_counts = wcr_writes(loop)
-            if not updated and not wcr_counts:
-                continue
-            names = rescuing_wcr(
-                loop,
-                lambda r: (
-                    r.kind is Refusal.NON_UNIQUE_WRITE
-                    and (r.container in updated or r.container in wcr_counts)
-                    and writes_move_with_the_iteration(loop, r.container)
-                    and only_read_modify_written(loop, r.container)
-                ),
-            )
-            if names:
-                if all_convertible(loop, names):
-                    converted += sum(wcr_counts.get(name, 0) for name in names)
-                    for name in sorted(names):
-                        converted += convert_updates(loop, name)
-            elif loop_parallelizes(loop):
-                # Already parallelizes on converted updates: report them so the watched mapping site fires.
-                ready = {
-                    n
-                    for n in wcr_counts
-                    if writes_move_with_the_iteration(loop, n) and only_read_modify_written(loop, n)
-                }
-                if ready and all_convertible(loop, ready):
-                    converted += sum(wcr_counts[name] for name in ready)
+    for entry in index_loops(sdfg):
+        loop = entry.loop
+        updated = updated_containers(loop)
+        wcr_counts = wcr_writes(loop)
+        if not updated and not wcr_counts:
+            continue
+        names = rescuing_wcr(
+            loop,
+            lambda r: (
+                r.kind is Refusal.NON_UNIQUE_WRITE
+                and (r.container in updated or r.container in wcr_counts)
+                and writes_move_with_the_iteration(loop, r.container)
+                and only_read_modify_written(loop, r.container)
+            ),
+        )
+        if names:
+            if all_convertible(loop, names):
+                converted += sum(wcr_counts.get(name, 0) for name in names)
+                for name in sorted(names):
+                    converted += convert_updates(loop, name)
+        elif loop_parallelizes(loop):
+            # Already parallelizes on converted updates: report them so the watched mapping site fires.
+            ready = {
+                n for n in wcr_counts if writes_move_with_the_iteration(loop, n) and only_read_modify_written(loop, n)
+            }
+            if ready and all_convertible(loop, ready):
+                converted += sum(wcr_counts[name] for name in ready)
     return converted
 
 
-class LiftReductions(ppl.Pass):
+@properties.make_properties
+class LiftReductions(ArgReductionLift, ppl.Pass):
     """Lift every loop-carried reduction the analysis finds, one row at a time.
 
-    For every loop, :func:`carried_values` plus :func:`classify` decide the row; the pre-steps (chained
-    re-association, and the standalone normalization the row rewrites need) run once; then each planned row's
-    member rewrite runs whole-SDFG. Whole-SDFG dispatch re-matches on the current graph, so planning on the
+    For every loop, :func:`carried_values` plus :func:`classify` decide the row; then each planned row's
+    rewrite runs whole-SDFG. Whole-SDFG dispatch re-matches on the current graph, so planning on the
     pre-normalization IR stays safe and no loop handle goes stale across rewrites. The logical rewrite always runs
     whole-SDFG: a nested loop's truth stores belong to its outer counter loop and never enter the carried plan.
     When the raw plan is empty the pass folds scalar copies once and plans again, then handles existing seeds,
-    combines, and logical stores. Runs last in recognize: it fuses the chains the members refuse, lifts what they leave,
+    combines, and logical stores. Runs last in recognize: it fuses refused chains, lifts what they leave,
     and folds the seeds and combines its lifts create.
     """
 
     CATEGORY: str = "Canonicalization"
 
-    def __init__(self, carried_probe: bool = False):
-        """``carried_probe`` (the watched pipeline site only): also convert refused loops' in-place updates to WCR."""
+    phase = properties.EnumProperty(
+        dtype=ReductionPhase, default=ReductionPhase.ALL, desc="Reduction pipeline position."
+    )
+    carried_probe = properties.Property(dtype=bool, default=False, desc="Also convert refused in-place updates to WCR.")
+    permissive = properties.Property(dtype=bool, default=False, desc="Use permissive scalar-reduction matching.")
+    prefer = properties.Property(
+        dtype=str, default="reduce-libnode", choices=["reduce-libnode", "wcr-scalar"], desc="Scalar reduction lowering."
+    )
+    chunk = properties.Property(
+        dtype=int, default=1 << 20, desc="Iterations per find-first block; zero means one block."
+    )
+    tie_break = properties.Property(
+        dtype=str,
+        default="infer",
+        choices=["infer", "first", "last"],
+        desc="Which equal extreme's index an arg-reduction keeps: infer it from guard strictness, or pin first/last.",
+    )
+
+    def __init__(
+        self,
+        phase: ReductionPhase = ReductionPhase.ALL,
+        carried_probe: bool = False,
+        only: list[LoopRegion] | None = None,
+        permissive: bool = False,
+        prefer: str = "reduce-libnode",
+        chunk: int = 1 << 20,
+        tie_break: str = "infer",
+    ) -> None:
+        """Configure the reduction family or one of its phases.
+
+        :param phase: Pipeline position to run; ``ALL`` runs the whole family.
+        :param carried_probe: Also convert refused loops' in-place updates to WCR.
+        :param only: Restrict scalar or arg reductions to these loops.
+        :param permissive: Permit the scalar row's less restrictive matching.
+        :param prefer: Scalar lowering, ``reduce-libnode`` or ``wcr-scalar``.
+        :param chunk: Iterations per find-first search block; zero searches in one block.
+        :param tie_break: Equal-extreme index rule: ``infer``, ``first``, or ``last``.
+        """
         super().__init__()
+        self.phase = phase
         self.carried_probe = carried_probe
+        self._only = only
+        self.permissive = permissive
+        self.prefer = prefer
+        self.chunk = chunk
+        self.tie_break = tie_break
 
     def modifies(self) -> ppl.Modifies:
+        """:returns: the graph elements this phase may rewrite."""
+        if self.phase is ReductionPhase.ARG_REDUCTIONS:
+            return ppl.Modifies.CFG | ppl.Modifies.Descriptors | ppl.Modifies.Nodes | ppl.Modifies.Memlets
         return ppl.Modifies.Everything | ppl.Modifies.States
 
     def should_reapply(self, modified: ppl.Modifies) -> bool:
+        """:returns: whether another pipeline modification makes this phase relevant again."""
+        if self.phase is ReductionPhase.ARG_REDUCTIONS:
+            return False
         return bool(modified & ppl.Modifies.CFG)
 
     def apply_pass(self, sdfg: SDFG, pipeline_results: dict[str, Any]) -> int | None:
         """:returns: how many rewrites and normalizations ran, or ``None`` when nothing was planned."""
+        if self.phase is ReductionPhase.MASK_GUARDS:
+            return mask_guards(sdfg) or None
+        if self.phase is ReductionPhase.FIND_FIRST:
+            return FindFirstLift(self.chunk).apply(sdfg) or None
+        if self.phase is ReductionPhase.ARG_REDUCTIONS:
+            return self.apply_arg_reductions(sdfg, pipeline_results) or None
+        if self.phase is ReductionPhase.ACCUMULATOR_CHAINS:
+            return accumulator_copies_to_wcr(sdfg)
+        if self.phase is ReductionPhase.SCALARS:
+            return lift_scalar_reductions(sdfg, permissive=self.permissive, prefer=self.prefer, only=self._only)
         planned = self.reduction_plan(sdfg, pipeline_results)
         folded = 0
         if not planned:
-            # The array row reads through scalar copies (the prefix the array member's tests apply), which
+            # The array row reads through scalar copies, which
             # hide the carried update from the plan: fold once and look again before giving up.
             folded = ForwardValues(scopes=False).apply_pass(sdfg, pipeline_results) or 0
             if folded:
                 planned = self.reduction_plan(sdfg, pipeline_results)
         rows = {row for _, _, row in planned}
-        # The probe member runs only at its watched site, on the read-only plan before any mutating step.
+        # The probe runs only at its watched site, on the read-only plan before any mutating step.
         probed = carried_accumulation_to_wcr(sdfg) if self.carried_probe else 0
         if not planned:
             # Existing reductions may still hold their seed or combine even with no loop left to lift.
             folded += fold_identity_seeds(sdfg)
             folded += fold_combines(sdfg)
         lifted = folded + probed
-        # A guard on a coefficient becomes a masked read before the reductions lift, as in recognize. An opaque
-        # guard never parses, so the masked member (which parses condition text itself) is skipped when any
-        # planned masked row guards opaquely; the row's other members refuse such shapes on their own.
+        # A guard on a coefficient becomes a masked read before the reductions lift. An opaque
+        # guard never parses, so the masked rewrite (which parses condition text itself) is skipped when any
+        # planned masked row guards opaquely; the other rewrites refuse such shapes on their own.
         masked = [value for _, value, row in planned if row is Row.MASKED_REDUCE]
         if masked and not any(guard_is_opaque(value.guard) for value in masked):
-            lifted += MaskGuardedAccumulation().apply_pass(sdfg, pipeline_results) or 0
+            lifted += mask_guards(sdfg)
         created = 0
         if Row.REDUCE in rows:
             lifted += fuse_chained_increments(sdfg)
@@ -2351,19 +2416,19 @@ class LiftReductions(ppl.Pass):
             created = lifted - before
         if Row.ARG_REDUCE in rows:
             before = lifted
-            lifted += ArgMaxLift().apply_pass(sdfg, pipeline_results) or 0
+            lifted += self.apply_arg_reductions(sdfg, pipeline_results)
             created += lifted - before
         if Row.MASKED_REDUCE in rows:
             lifted += lift_masked(sdfg, pipeline_results)
         # The array rewrite runs ungated: the carried analysis misses the multi-accumulator map shape it lifts, and
         # its own predicates (``bounds_are_concrete`` above all) refuse the rest -- the logical row runs ungated too.
         lifted += self.lift_array(sdfg, pipeline_results)
-        # The logical rewrite runs ungated: the member attributed a nested loop's truth stores to the outer
-        # loop (whose counter they do not index), a shape the carried plan scopes to task 15 and never holds.
+        # The logical rewrite runs ungated: truth stores of a nested loop belong to the outer
+        # loop (whose counter they do not index).
         lifted += lift_logical(sdfg)
         if Row.FIND_FIRST in rows:
-            lifted += LiftBreakToFindFirst().apply_pass(sdfg, pipeline_results) or 0
-        # Normalize only reductions this family created: folding a member's scatter combine early pins its
+            lifted += FindFirstLift(self.chunk).apply(sdfg)
+        # Normalize only reductions this family created: folding a scatter combine early pins its
         # fallback loop before the versioning and accumulator lifts can recognize it.
         if created:
             lifted += fold_identity_seeds(sdfg)
@@ -2372,50 +2437,34 @@ class LiftReductions(ppl.Pass):
 
     def reduction_plan(self, sdfg: SDFG, pipeline_results: dict[str, Any]) -> list[tuple[LoopRegion, Carried, Row]]:
         """Every ``(loop, carried value, row)`` with a reduction row, outer loops first. Reads only."""
-        planned: list[tuple[LoopRegion, Carried, Row]] = []
-        for entry in candidate_loops(sdfg, pipeline_results):
-            loop = entry.loop
-            if not loop.loop_variable:
-                continue
-            values = carried_values(loop)
-            siblings = {value.container for value in values}
-            for value in values:
-                row = classify(value, siblings=siblings - {value.container})
-                if row is not None:
-                    planned.append((loop, value, row))
-        return planned
+        return plan_rows(sdfg, pipeline_results, lambda value, siblings: classify(value, siblings=siblings))
 
     def lift_plain(self, sdfg: SDFG, pipeline_results: dict[str, Any]) -> int:
         """Lift scalar accumulations, normalizing first when the matcher refuses the raw shape.
 
-        Standalone SDFGs lack the pipeline stages ahead of recognize that shape the augassign bodies
-        ``LoopToReduce`` matches, so a refused first attempt retries after ``LiftPreprocess``.
+        A refused first attempt retries after ``LiftPreprocess``.
         """
-        lifted = LoopToReduce().apply_pass(sdfg, pipeline_results) or 0
+        lifted = lift_scalar_reductions(sdfg, permissive=self.permissive, prefer=self.prefer, only=self._only) or 0
         if lifted:
             return lifted
-        # Lazy import: lift_preprocess imports the residual loop_to_scan, which imports lift_scans,
-        # which imports this module -- a top-level import here would cycle.
-        from dace.transformation.passes.canonicalize.idiom_recognition.lift_preprocess import LiftPreprocess
-
         preprocessed = LiftPreprocess().apply_pass(sdfg, pipeline_results) or 0
         lifted += preprocessed
         if preprocessed:
-            lifted += LoopToReduce().apply_pass(sdfg, pipeline_results) or 0
+            lifted += lift_scalar_reductions(sdfg, permissive=self.permissive, prefer=self.prefer, only=self._only) or 0
         return lifted
 
     def lift_array(self, sdfg: SDFG, pipeline_results: dict[str, Any]) -> int:
         """Lift in-place array reductions to WCR, folding the scalar copies the matcher reads through.
 
-        A loop whose trip count is symbolic is refused on cost (``bounds_are_concrete``), exactly as the member
-        this row replaces refused it; so is a symbolic map range, in :func:`carried_update`.
+        A loop whose trip count is symbolic is refused on cost (``bounds_are_concrete``);
+        so is a symbolic map range, in :func:`carried_update`.
         """
         lifted = ForwardValues(scopes=False).apply_pass(sdfg, pipeline_results) or 0
         for entry in candidate_loops(sdfg, pipeline_results):
             loop = entry.loop
             if loop.pinned_sequential or not loop.loop_variable or not bounds_are_concrete(loop):
                 continue
-            # A rewrite may fission its state, so the updates are found afresh after each
+            # A rewrite may fission its state, so the updates are found afresh after each one.
             while (update := carried_update(loop)) is not None:
                 state, xform = update
                 xform.apply(state, state.sdfg)

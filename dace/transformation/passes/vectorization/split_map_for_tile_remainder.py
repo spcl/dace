@@ -1,37 +1,9 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
-"""``SplitMapForTileRemainder`` -- peel a K-dim tile map into a divisible interior
-plus masked boundary slabs (``masked_tail`` strategy).
+"""Peel a K-dim tile map into a divisible interior plus masked boundary slabs.
 
-K-slab loop-peeling decomposition (K+1 regions, NOT the 2**K Cartesian corner
-split). Interior = every tiled dim tightened to the largest multiple-of-W bound.
-Slab for dim ``d``: dims ``< d`` at interior extent, dim ``d`` = trailing tail,
-dims ``> d`` at full extent. Slabs pairwise disjoint + interior tile the whole
-space -> a tile is in a slab iff any tiled dim is partial. Corner absorption:
-each slab claims exactly one dim's tail over the full extent of later dims,
-which is why K slabs suffice instead of 2**K - 1 Cartesian cells.
-
-Interior marked ``__tile_main`` -> GenerateTileIterationMask skips its mask,
-descent/emit lower it has_mask=False (perf fast path). Each slab keeps its mask.
-
-K=2 layout (aligned bounds ``A_d = floor(N_d / W) * W``)::
-
-            dim1 ->
-           [0 : A1)        [A1 : N1)
-          +---------------+--------+
-    [0:A0)|   INTERIOR    | slab 1 |   slab_1 = [0:A0, A1:N1]
-     dim0 | (mask-free)   |        |   (dim1 tail, dim0 INTERIOR height)
-          +---------------+--------+
-   [A0:N0)|     slab 0  (full dim1 width)  |   slab_0 = [A0:N0, 0:N1]
-          +-------------------------------+   (dim0 tail, dim1 FULL width)
-
-``slab_0`` takes dim0's tail across the *full* dim1 extent (absorbs the
-both-dims-partial corner); ``slab_1`` takes dim1's tail only over dim0's
-*interior* height (corner already slab_0's).
-
-Runs BEFORE :class:`MarkTileDims` (new boundary maps get tagged/tiled like the
-original) and on step-1 maps (before :class:`StrideMapByTileWidths`). A dim
-provably divisible by ``W`` is not split -> a fully-divisible map yields just
-the mask-free interior, no remainder.
+K-slab loop peeling (K+1 regions, not the 2**K corner split). Interior is
+marked ``__tile_main`` (mask-free); each slab keeps its mask. Runs before
+``MarkTileDims`` on step-1 maps; fully-divisible maps yield just the interior.
 """
 
 from typing import Any

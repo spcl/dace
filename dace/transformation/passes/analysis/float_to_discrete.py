@@ -5,13 +5,20 @@ branch or loop condition.
 A lifted sum or product (a ``Reduce``, a ``Scan``, a WCR write in a map) adds its terms in another order than the
 program, so its result may differ in the last bits. Where that result only flows into other floats, the difference
 stays a rounding difference. Where it reaches a comparison, a cast to an integer, or a branch, one bit can flip a
-discrete outcome (paper condition (d)). The caller asserts such a flow is stable; this pass names each one, so the CPF
-header can state the assertion instead of the lift refusing (refusing would serialize every ``while norm > tol``).
+discrete outcome (paper condition (d)). ``optimizer.canonicalization.fp_stable`` rules such a flow: ``true`` (the
+default) warns and continues -- the caller asserts the outcome is stable, which is why the CPF header states the
+assertion instead of the lift refusing (refusing would serialize every ``while norm > tol``); ``false`` raises,
+refusing to continue.
 
 The analysis is static and flow-insensitive: one influence graph over the containers and symbols of every SDFG in the
-nest, where a code node's outputs depend on all of its inputs, and one reachability walk from the sources.
+nest, where a code node's outputs depend on all of its inputs, and one reachability walk from the sources, skipped
+outright when there is none. Each invocation is one full traversal of the nest; that overhead is the accepted cost,
+and no cache or second framework is kept for it. A canonicalize-then-render CPF flow may report the same flow twice
+under an ``always`` warnings filter; the default filter coalesces identical warnings at one location, so that residual
+is accepted too.
 """
 
+import warnings
 from collections import deque
 from dataclasses import dataclass, field
 
@@ -19,6 +26,7 @@ import numpy as np
 
 import dace
 from dace import dtypes, properties
+from dace.config import Config
 from dace.frontend.operations import detect_reduction_type
 from dace.libraries.standard.nodes.reduce import Reduce
 from dace.libraries.standard.nodes.scan import Scan, ScanOp
@@ -51,7 +59,13 @@ class FloatToDiscrete:
 def inexact(sdfg: dace.SDFG, name: str) -> bool:
     """Whether ``name`` is a floating-point or complex container of ``sdfg``."""
     desc = sdfg.arrays.get(name)
-    return desc is not None and np.issubdtype(desc.dtype.type, np.inexact)
+    if desc is None:
+        return False
+    try:
+        return np.issubdtype(desc.dtype.type, np.inexact)
+    except (TypeError, AttributeError):
+        # numpy cannot read the dtype (a struct's ``ctypes.Structure``, say): the container holds no float result.
+        return False
 
 
 def reassociated(wcr: str | None) -> bool:
@@ -157,7 +171,7 @@ class InfluenceGraph:
         if desc is None:
             # Not a container: an SDFG symbol, an interstate assignment or a map's dynamic range input, all integers
             found.append(f"symbol {key[1]}")
-        elif not np.issubdtype(desc.dtype.type, np.inexact):
+        elif not inexact(sdfg, key[1]):
             found.append(f"{key[1]} ({desc.dtype.to_string()})")
         return found
 
@@ -197,4 +211,16 @@ class FloatToDiscreteFlow(ppl.Pass):
             sinks = graph.reached_from(source)
             if sinks:
                 found.append(FloatToDiscrete(source[1], sinks))
+        # fp_stable rules a flow that reaches a discrete value: true (the default) warns and continues; false raises,
+        # refusing to continue -- never rolling back nor permitting a lift already performed.
+        if found:
+            report = (
+                f"{sdfg.name}: the reassociated floating-point result(s) {', '.join(map(str, found))} reach a "
+                "discrete value (an integer or boolean container, a symbol, or a branch or loop condition), so the "
+                "outcome may depend on the summation order"
+            )
+            if Config.get_bool("optimizer", "canonicalization", "fp_stable"):
+                warnings.warn(report + "; continuing (optimizer.canonicalization.fp_stable is true)")
+            else:
+                raise RuntimeError(report + "; refusing to continue (optimizer.canonicalization.fp_stable is false)")
         return found

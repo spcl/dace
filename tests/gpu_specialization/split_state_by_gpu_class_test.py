@@ -33,9 +33,7 @@ def _cpu_init_then_gpu_kernel():
     sdfg.add_scalar("s", dace.float32, storage=dace.dtypes.StorageType.GPU_Global, transient=True)
     state = sdfg.add_state("mixed")
 
-    init = state.add_tasklet(
-        "init_s", {}, {"__out": dace.pointer(dace.float32)}, "__out = 2.5f;", language=dace.Language.CPP
-    )
+    init = state.add_tasklet("init_s", {}, {"__out": dace.pointer(dace.float32)}, "__out = 2.5")
     s_w = state.add_access("s")
     state.add_edge(init, "__out", s_w, None, dace.Memlet("s[0]"))
 
@@ -75,8 +73,7 @@ def _gpu_kernel_then_cpu_finalize():
         "finalize",
         {"_s": dace.pointer(dace.float32)},
         {"__out": dace.pointer(dace.float32)},
-        "__out = _s * 2.0f;",
-        language=dace.Language.CPP,
+        "__out = _s * 2.0",
     )
     r_w = state.add_write("result")
     state.add_edge(s_r, None, fin, "_s", dace.Memlet("s[0]"))
@@ -94,9 +91,7 @@ def _cpu_init_gpu_kernel_cpu_finalize():
     sdfg.add_scalar("result", dace.float32, storage=dace.dtypes.StorageType.GPU_Global)
     state = sdfg.add_state("mixed")
 
-    init = state.add_tasklet(
-        "init", {}, {"__out": dace.pointer(dace.float32)}, "__out = 3.0f;", language=dace.Language.CPP
-    )
+    init = state.add_tasklet("init", {}, {"__out": dace.pointer(dace.float32)}, "__out = 3.0")
     s_in_w = state.add_access("s_in")
     state.add_edge(init, "__out", s_in_w, None, dace.Memlet("s_in[0]"))
 
@@ -124,8 +119,7 @@ def _cpu_init_gpu_kernel_cpu_finalize():
         "fin",
         {"_s": dace.pointer(dace.float32)},
         {"__out": dace.pointer(dace.float32)},
-        "__out = _s + 1.0f;",
-        language=dace.Language.CPP,
+        "__out = _s + 1.0",
     )
     r_w = state.add_write("result")
     state.add_edge(s_out_r, None, fin, "_s", dace.Memlet("s_out[0]"))

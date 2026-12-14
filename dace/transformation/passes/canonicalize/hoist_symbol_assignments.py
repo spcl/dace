@@ -1,22 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
-"""Fold assignment-only conditionals into one assignment and hoist straight-line assignments to the SDFG's start.
-
-A symbol is the IR's statement that a value is fixed for what follows; the earlier it is fixed, the fewer states and
-conditionals stand between the maps that use it. Two rewrites move every symbol assignment that can move as far up as
-it goes:
-
-* A conditional block whose every branch only assigns symbols (a chain of empty states) is one assignment of
-  conditional expressions: ``if c: l = True else: l = False`` becomes ``l = (True if c else False)``, and ICON's
-  ``get_indices`` (``if jb == startblk: s = max(1, s_in); e = nproma; if jb == endblk: e = e_in``) folds inner block
-  first into ``e = (e_in if jb == endblk else nproma)``. A symbol a branch leaves alone keeps the value the edge into
-  the conditional assigned it; without such an edge the block stays.
-* An assignment on the straight-line prefix of an SDFG's top-level region (every edge there runs on every execution)
-  moves to one head edge at the start when its symbol has no other assignment, nothing before it reads the symbol, and
-  what it reads is a free symbol, an earlier hoisted one, or data nothing before it writes.
-
-Edges whose assignments read another symbol the same edge assigns are left alone: their meaning would depend on the
-order the assignments run in.
-"""
+"""Fold assignment-only conditionals and hoist straight-line assignments to the start."""
 
 import ast
 from typing import Any
@@ -46,8 +29,7 @@ def order_free(assignments: dict[str, str]) -> bool:
 
 
 def branch_assignments(region: ControlFlowRegion) -> dict[str, str] | None:
-    """The assignments a branch makes, composed in order, when it is a chain of empty states joined by unconditional
-    edges; ``None`` for any other branch."""
+    """The assignments a branch makes, composed in order, when it is a chain of empty states joined by unconditional edges; ``None`` for any other branch."""
     if any(not isinstance(b, SDFGState) or b.number_of_nodes() > 0 for b in region.nodes()):
         return None
     env: dict[str, str] = {}

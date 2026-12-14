@@ -65,6 +65,19 @@ def test_symbolic_array_strides_infer_an_integer_shape():
     assert mapping == {"N": N}
 
 
+def test_symbolic_int_floor_array_strides_infer_symbols() -> None:
+    """Array descriptors whose strides carry ``int_floor`` must not be wrapped in ``sympy.floor`` by ``// 1``."""
+    sdfg = dace.SDFG("symbolic_int_floor_strides")
+    sdfg.add_symbol("N", dace.int32)
+    width = dace.symbolic.pystr_to_symbolic("int_floor(N, 4)")
+    sdfg.add_array("A", [N, width], dace.float64)
+    array = sdfg.arrays["A"]
+
+    mapping = parser.infer_symbols_from_datadescriptor(sdfg, {"A": array})
+
+    assert mapping == {"N": N}
+
+
 def test_dynamic_range_bound_types_the_map_parameter():
     """A dynamic-range connector is the declared type of the bound that names it.
 
@@ -100,4 +113,5 @@ if __name__ == "__main__":
     test_symbol_inference()
     test_symbol_inference_joint()
     test_symbolic_array_strides_infer_an_integer_shape()
+    test_symbolic_int_floor_array_strides_infer_symbols()
     test_dynamic_range_bound_types_the_map_parameter()

@@ -79,8 +79,12 @@ def test_a_branch_the_guard_protects_stays_a_branch():
 def test_the_two_branch_maps_become_one_selecting_map():
     sdfg = limiter.to_sdfg(simplify=True)
     assert any(isinstance(b, ConditionalBlock) for b in sdfg.all_control_flow_blocks())
-    # Row 5 of the family merges the maps; the trivial guard folds in a later row.
-    assert NormalizeGuards().if_convert(sdfg) == 1
+    # Row 4 of the family merges the maps; the trivial guard folds in row 1.
+    normalize = NormalizeGuards()
+    assert normalize.merge_guards(sdfg) == 1
+    assert normalize.fold_constant_guards(sdfg) == 1
+    assert normalize.merge_guards(sdfg) == 0
+    assert not any(isinstance(b, ConditionalBlock) for b in sdfg.all_control_flow_blocks())
     sdfg.validate()
     rng = np.random.default_rng(0)
     a, b = rng.random(16) - 0.5, rng.random(16) - 0.5
@@ -174,6 +178,7 @@ def test_a_one_element_array_condition_keeps_a_valid_select():
 def test_a_gather_the_guard_protects_stays_a_branch():
     """``out[i] = A[idx[i]]`` in a tasklet handed all of ``A``: ``idx`` may be valid only where the guard holds."""
     sdfg = dace.SDFG("select_guarded_gather")
+    sdfg.add_symbol("N", dace.int64)
     for name in ("A", "out", "B"):
         sdfg.add_array(name, [N], dace.float64)
     sdfg.add_array("idx", [N], dace.int64)

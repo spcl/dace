@@ -1,5 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
-"""Corpus test for ``InductionVariableSubstitution`` over every loop-carried scalar the LLR
+"""Corpus test for ``ClosedFormSubstitution`` over every loop-carried scalar the LLR
 track sweep classified, split into the three outcomes a counter can have:
 
 * TRUE_IV -- a closed form exists; the counter must vanish and the read/write subscript
@@ -48,7 +48,7 @@ from dace import symbolic
 from dace.sdfg import nodes
 from dace.sdfg.state import LoopRegion
 from dace.transformation.passes.canonicalize import induction_variable_substitution as ivs
-from dace.transformation.passes.canonicalize.induction_variable_substitution import InductionVariableSubstitution
+from dace.transformation.passes.canonicalize.induction_variable_substitution import ClosedFormSubstitution
 from dace.transformation.passes.canonicalize.pipeline import canonicalize
 from tests.corpus.tsvc import tsvc
 from tests.corpus.tsvc.tsvc_numpy import REFERENCES
@@ -151,7 +151,7 @@ def isolated_apply(sdfg: dace.SDFG):
     nothing"."""
     before = sdfg.to_json()
     with contextlib.redirect_stdout(io.StringIO()):
-        result = InductionVariableSubstitution().apply_pass(sdfg, {})
+        result = ClosedFormSubstitution().apply_pass(sdfg, {})
     return result, sdfg.to_json() == before
 
 
@@ -384,7 +384,7 @@ def test_true_induction_variable_closes(name, bare_fires, check_closed):
     elif name == "s124_d_single":
         # verified once right after the single isolated call (still has the invariant j==-1
         # symbol), and once more after full canonicalize (j gone outright).
-        InductionVariableSubstitution().apply_pass(sdfg, {})
+        ClosedFormSubstitution().apply_pass(sdfg, {})
         check_closed(sdfg)
         fired = canonicalize_recording(sdfg)
         check_s124_closed_final(sdfg)

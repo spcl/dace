@@ -156,6 +156,8 @@ class ConditionFusion(xf.MultiStateTransformation):
 
         # Case 2: Nested conditional blocks
         if expr_index == 1:
+            if self.matching_only:
+                return False  # a nested fusion is a branch cartesian product, which matching_only refuses
             if len(graph.predecessors(self.cblck1)) != 0:
                 return False
             if len(graph.successors(self.cblck1)) != 0:

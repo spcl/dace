@@ -16,13 +16,19 @@ from dace.libraries.standard.nodes.scan import Scan
 from dace.sdfg import nodes
 from dace.sdfg.state import ConditionalBlock, LoopRegion
 from dace.transformation.passes.canonicalize.pipeline import canonicalize
-from dace.transformation.passes.parallelization.contracts.under_constraint import ParallelizeUnderConstraint
+from dace.transformation.passes.parallelization.contracts.versioning import VersionUnderPremises
 
 N = dace.symbol("N", dtype=dace.int64)
 M = dace.symbol("M", dtype=dace.int64)
 T = dace.symbol("T", dtype=dace.int64)
 K = dace.symbol("K", dtype=dace.int64)
 LDA = dace.symbol("LDA", dtype=dace.int64)
+
+
+def constraint_pass():
+    return VersionUnderPremises(
+        columns=False, disjoint=False, segments=False, tails=False, levels=False, symmetric=False
+    )
 
 
 @dace.program
@@ -97,7 +103,7 @@ def has_map(region) -> bool:
 # Reproducer: CPF: render and canonicalization fixes for v1.0.1 (6db8721f3d)
 def test_symbolic_distance_versions_loop():
     sdfg = shift_add.to_sdfg(simplify=True)
-    assert ParallelizeUnderConstraint().apply_pass(sdfg, {}) == 1
+    assert constraint_pass().apply_pass(sdfg, {}) == 1
     (conditional,) = conditionals(sdfg)
     (par_condition, par_region), (else_condition, seq_region) = conditional.branches
     assert else_condition is None
@@ -113,7 +119,7 @@ def test_symbolic_distance_both_arms_compute(k: int):
     """``K`` = 0 and ``K >= N`` take the parallel arm, ``K = 3`` the fallback."""
     n = 8
     sdfg = shift_add.to_sdfg(simplify=True)
-    ParallelizeUnderConstraint().apply_pass(sdfg, {})
+    constraint_pass().apply_pass(sdfg, {})
     rng = np.random.default_rng(k)
     s = rng.random(3 * n)
     expected = s.copy()
@@ -125,7 +131,7 @@ def test_symbolic_distance_both_arms_compute(k: int):
 # Reproducer: CPF: render and canonicalization fixes for v1.0.1 (6db8721f3d)
 def test_distance_check_runs_once_before_time_loop():
     sdfg = shift_add_steps.to_sdfg(simplify=True)
-    assert ParallelizeUnderConstraint().apply_pass(sdfg, {}) == 1
+    assert constraint_pass().apply_pass(sdfg, {}) == 1
     (conditional,) = conditionals(sdfg)
     flag = conditional.branches[0][0].as_string.strip()
     assert flag in sdfg.symbols, "the conditional branches on the saved check"
@@ -233,9 +239,9 @@ def test_two_writes_a_symbolic_distance_apart_version_on_it(lda: int):
     """``LDA >= N`` (8) takes the parallel arm, ``LDA < N`` (5) the fallback: the halves then overlap."""
     n, m = 8, 3
     sdfg = two_spin_halves.to_sdfg(simplify=True)
-    assert ParallelizeUnderConstraint().apply_pass(sdfg, {}) == 1
+    assert constraint_pass().apply_pass(sdfg, {}) == 1
     # Canonicalization runs the pass more than once: the fallback is not versioned again on the test it failed
-    assert ParallelizeUnderConstraint().apply_pass(sdfg, {}) is None
+    assert constraint_pass().apply_pass(sdfg, {}) is None
     (conditional,) = conditionals(sdfg)
     assert len(conditional.branches) == 2
     assert has_map(conditional.branches[0][1]), "the checked arm runs the loop as a map"
