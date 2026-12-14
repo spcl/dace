@@ -4,7 +4,7 @@
 A loop that is parallel (or simpler) only if a property of the input holds becomes
 ``if check: fast_version else: original``, where ``check`` is a run-time test hoisted
 out of every loop and evaluated once. Every such property is a fact kind of
-``doc/design/premises.md``; every rewrite reads facts, never re-derives them.
+:class:`dace.symbolic_facts.PremiseKind`; every rewrite reads facts, never re-derives them.
 
 One pass walks candidate loops once, tries the contracts in a fixed order, hoists each
 check out of every enclosing loop that leaves its containers unchanged (O(1) checks
@@ -36,7 +36,7 @@ from dace.transformation.transformation import explicit_cf_compatible
 
 #: A fact about a container the dependence check may assume, with its container.
 Fact = array_facts.Fact
-#: The premise kinds of ``doc/design/premises.md``.
+#: The premise kinds (:class:`dace.symbolic_facts.PremiseKind`).
 FactKind = array_facts.FactKind
 
 
@@ -55,7 +55,7 @@ class Contract:
 
     #: What the row versions (the member pass it replaces).
     name: str
-    #: The premises.md kind the row versions under.
+    #: The premise kind the row versions under.
     fact: FactKind
     #: Extra facts the dependence check may assume.
     hypothesis: Callable[[LoopRegion, SDFG], list[Fact] | None]
