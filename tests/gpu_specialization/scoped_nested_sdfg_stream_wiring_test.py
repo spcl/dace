@@ -3,11 +3,11 @@
 global access node past the entry would leave the graph without a scope path and ``scope_dict`` would refuse it."""
 
 import dace
+from dace.transformation.passes.gpu_specialization.gpu_stream_pipeline import GPUStreamPipeline
 from dace.transformation.passes.gpu_specialization.helpers.gpu_helpers import (
     GPU_STREAM_ARRAY,
     STREAM_CONNECTOR,
 )
-from tests.utils import GPUStreamPipeline
 
 
 def _kernel_in_a_host_map_scope() -> dace.SDFG:

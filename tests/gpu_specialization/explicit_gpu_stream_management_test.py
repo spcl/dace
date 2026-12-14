@@ -12,13 +12,13 @@ from dace.libraries.standard.nodes.copy import CopyLibraryNode
 from dace.libraries.standard.nodes.fill import FillLibraryNode
 from dace.transformation.interstate import StateFusionExtended
 from dace.transformation.pass_pipeline import Pipeline
+from dace.transformation.passes.gpu_specialization.gpu_stream_pipeline import GPUStreamPipeline
 from dace.transformation.passes.gpu_specialization.gpu_stream_scheduling import (
     AutoGPUStreamScheduler,
     PerComponentGPUStreamScheduler,
-    allocate_stream_array,
     insert_state_end_syncs,
 )
-from dace.transformation.passes.gpu_specialization.gpu_stream_wiring import GPUStreamWiring
+from dace.transformation.passes.gpu_specialization.gpu_stream_wiring import GPUStreamWiring, allocate_stream_array
 from dace.transformation.passes.gpu_specialization.helpers.gpu_helpers import (
     GPU_STREAM_ARRAY,
     STREAM_CONNECTOR,
@@ -26,10 +26,10 @@ from dace.transformation.passes.gpu_specialization.helpers.gpu_helpers import (
 )
 from dace.transformation.passes.insert_explicit_copies import InsertExplicitCopies
 from dace.transformation.passes.move_array_out_of_kernel import MoveArrayOutOfKernel
-from tests.utils import GPUStreamPipeline, stream_syncs, synced_streams
+from tests.utils import stream_syncs, synced_streams
 
 # :class:`PerComponentGPUStreamScheduler`: one stream per weakly connected component, stream syncs at the state end
-gpu_stream_pipeline = GPUStreamPipeline(scheduling_strategy=PerComponentGPUStreamScheduler())
+gpu_stream_pipeline = GPUStreamPipeline(PerComponentGPUStreamScheduler())
 
 backend = common.get_gpu_backend()
 
@@ -154,12 +154,12 @@ def test_rerun_after_sync_expansion_keeps_streams_and_syncs(strategy):
 
     sdfg = two_copies.to_sdfg()
     sdfg.apply_gpu_transformations()
-    GPUStreamPipeline(scheduling_strategy=strategy()).apply_pass(sdfg, {})
+    GPUStreamPipeline(strategy()).apply_pass(sdfg, {})
     sdfg.expand_library_nodes(recursive=True)
     expanded = stream_layout(sdfg)
     assert not any(stream_syncs(state) for state in sdfg.states())
 
-    GPUStreamPipeline(scheduling_strategy=strategy()).apply_pass(sdfg, {})
+    GPUStreamPipeline(strategy()).apply_pass(sdfg, {})
 
     assert stream_layout(sdfg) == expanded
 

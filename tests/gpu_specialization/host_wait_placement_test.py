@@ -11,9 +11,8 @@ from dace.transformation.pass_pipeline import Pipeline
 from dace.transformation.passes.gpu_specialization.gpu_stream_scheduling import (
     AutoGPUStreamScheduler,
     PerComponentGPUStreamScheduler,
-    allocate_stream_array,
 )
-from dace.transformation.passes.gpu_specialization.gpu_stream_wiring import GPUStreamWiring
+from dace.transformation.passes.gpu_specialization.gpu_stream_wiring import GPUStreamWiring, allocate_stream_array
 from dace.transformation.passes.gpu_specialization.helpers.gpu_helpers import STREAM_CONNECTOR
 from dace.transformation.passes.gpu_specialization.split_state_by_gpu_class import SplitStateByGPUClass
 from tests.utils import stream_syncs

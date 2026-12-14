@@ -18,12 +18,12 @@ import numpy as np
 import pytest
 
 import dace
+from dace.transformation.passes.gpu_specialization.gpu_stream_pipeline import GPUStreamPipeline
 from dace.transformation.passes.gpu_specialization.gpu_stream_scheduling import (
     AutoGPUStreamScheduler,
     PerComponentGPUStreamScheduler,
-    configured_stream_scheduler,
 )
-from tests.utils import GPUStreamPipeline, gpu_stream_sdfg, stream_syncs
+from tests.utils import gpu_stream_sdfg, stream_syncs
 
 N = dace.symbol("N")
 
@@ -84,7 +84,7 @@ def test_mixed_block_waits_inside_itself_on_stream_zero():
     outer = mixed_host_gpu_sdfg()
     with warnings.catch_warnings(record=True) as caught:
         warnings.simplefilter("always")
-        GPUStreamPipeline(scheduling_strategy=AutoGPUStreamScheduler()).apply_pass(outer, {})
+        GPUStreamPipeline(AutoGPUStreamScheduler()).apply_pass(outer, {})
 
     assert not [w for w in caught if "falling back" in str(w.message)]
     streams = {
@@ -109,7 +109,7 @@ def test_gpu_states_around_a_mixed_block_keep_the_auto_rule():
     outer.add_edge(g3, g4, dace.InterstateEdge())
     outer.start_block = outer.node_id(g1)
 
-    GPUStreamPipeline(scheduling_strategy=AutoGPUStreamScheduler()).apply_pass(outer, {})
+    GPUStreamPipeline(AutoGPUStreamScheduler()).apply_pass(outer, {})
 
     for src, dst in ((g1, g2), (g3, g4)):
         assert outer.out_edges(src)[0].dst is dst, f"no sync state between the GPU states {src} and {dst}"
@@ -123,16 +123,13 @@ def test_gpu_states_around_a_mixed_block_keep_the_auto_rule():
     } == {0}
 
 
-def test_configured_stream_scheduler_builds_the_named_strategy():
-    with dace.config.set_temporary("compiler", "cuda", "gpu_stream_scheduler", value="per_component"):
-        assert isinstance(configured_stream_scheduler(), PerComponentGPUStreamScheduler)
+def test_pipeline_builds_the_named_or_configured_strategy():
+    assert isinstance(GPUStreamPipeline("per_component").passes[0], PerComponentGPUStreamScheduler)
+    assert isinstance(GPUStreamPipeline("per_state").passes[0], PerComponentGPUStreamScheduler)
     with dace.config.set_temporary("compiler", "cuda", "gpu_stream_scheduler", value="auto"):
-        assert isinstance(configured_stream_scheduler(), AutoGPUStreamScheduler)
-    with dace.config.set_temporary("compiler", "cuda", "gpu_stream_scheduler", value="per_state"):
-        assert isinstance(configured_stream_scheduler(), PerComponentGPUStreamScheduler)
-    with dace.config.set_temporary("compiler", "cuda", "gpu_stream_scheduler", value="per_kernel"):
-        with pytest.raises(ValueError, match="choose one of auto, per_component, per_state"):
-            configured_stream_scheduler()
+        assert isinstance(GPUStreamPipeline().passes[0], AutoGPUStreamScheduler)
+    with pytest.raises(ValueError, match="choose one of auto, per_component, per_state"):
+        GPUStreamPipeline("per_kernel")
 
 
 def test_per_state_puts_every_component_on_stream_zero():
@@ -146,8 +143,7 @@ def test_per_state_puts_every_component_on_stream_zero():
     state.add_memlet_path(state.add_read("B"), me, body, dst_conn="_x", memlet=dace.Memlet("B[i]"))
     state.add_memlet_path(body, mx, state.add_write("B"), src_conn="_y", memlet=dace.Memlet("B[i]"))
 
-    with dace.config.set_temporary("compiler", "cuda", "gpu_stream_scheduler", value="per_state"):
-        GPUStreamPipeline(scheduling_strategy=configured_stream_scheduler()).apply_pass(outer, {})
+    GPUStreamPipeline("per_state").apply_pass(outer, {})
 
     streams = {n.gpu_stream_id for n in state.nodes() if n.gpu_stream_id is not None}
     assert streams == {0}
@@ -239,7 +235,7 @@ def _build_gpu_resident_pipeline(strategy=None):
     t1 = s1.add_tasklet("b1", {"a": None}, {"o": None}, "o = a + 1.0")
     s1.add_memlet_path(s1.add_read("B"), me1, t1, dst_conn="a", memlet=dace.Memlet("B[i]"))
     s1.add_memlet_path(t1, mx1, s1.add_write("C"), src_conn="o", memlet=dace.Memlet("C[i]"))
-    GPUStreamPipeline(scheduling_strategy=strategy or AutoGPUStreamScheduler()).apply_pass(sdfg, {})
+    GPUStreamPipeline(strategy or AutoGPUStreamScheduler()).apply_pass(sdfg, {})
     return sdfg
 
 
@@ -268,7 +264,7 @@ def test_gpu_resident_sink_exit_sync_dropped_when_opted_out():
 if __name__ == "__main__":
     test_mixed_block_waits_inside_itself_on_stream_zero()
     test_gpu_states_around_a_mixed_block_keep_the_auto_rule()
-    test_configured_stream_scheduler_builds_the_named_strategy()
+    test_pipeline_builds_the_named_or_configured_strategy()
     test_per_state_puts_every_component_on_stream_zero()
     test_sync_count_independent_of_kernel_count()
     test_gpu_resident_sink_synced_by_default()
