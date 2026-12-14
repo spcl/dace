@@ -1,4 +1,4 @@
-# Copyright 2019-2025 ETH Zurich and the DaCe authors. All rights reserved.
+# Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
 
 import ast
 import warnings
@@ -27,20 +27,8 @@ from dace.transformation.interstate.loop_lifting import LoopLifting
 
 
 def region_has_cycle(region: AbstractControlFlowRegion) -> bool:
-    """Whether the blocks of ``region`` form a cycle, self-edges included (Kahn's algorithm over the whole graph)."""
-    in_degree: dict[ControlFlowBlock, int] = dict.fromkeys(region.nodes(), 0)
-    for edge in region.edges():
-        in_degree[edge.dst] += 1
-    ready: list[ControlFlowBlock] = [block for block, degree in in_degree.items() if degree == 0]
-    removed = 0
-    while ready:
-        block = ready.pop()
-        removed += 1
-        for edge in region.out_edges(block):
-            in_degree[edge.dst] -= 1
-            if in_degree[edge.dst] == 0:
-                ready.append(edge.dst)
-    return removed != len(in_degree)
+    """Whether the blocks of ``region`` form a cycle, self-edges included."""
+    return not nx.is_directed_acyclic_graph(region.nx)
 
 
 def remove_unreachable_blocks(sdfg: SDFG) -> int:

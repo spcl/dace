@@ -9,6 +9,7 @@ from types import ModuleType
 from typing import Any, NamedTuple
 
 import islpy as isl
+import networkx as nx
 import sympy
 
 from dace import SDFG, Memlet, dtypes, properties, subsets, symbolic
@@ -632,21 +633,13 @@ def split_order(
 def topological_group_order(after: list[dict[int, None]]) -> list[int] | None:
     """``after[i]`` naming the groups that must follow group ``i``, the groups in a legal order, or ``None`` when the
     constraints contradict each other."""
-    pending = [0] * len(after)
-    for succs in after:
-        for j in succs:
-            pending[j] += 1
-    order: list[int] = []
-    ready = [i for i, n in enumerate(pending) if n == 0]
-    while ready:
-        i = min(ready)
-        ready.remove(i)
-        order.append(i)
-        for j in after[i]:
-            pending[j] -= 1
-            if pending[j] == 0:
-                ready.append(j)
-    return order if len(order) == len(after) else None
+    graph = nx.DiGraph()
+    graph.add_nodes_from(range(len(after)))
+    graph.add_edges_from((i, j) for i, succs in enumerate(after) for j in succs)
+    try:
+        return list(nx.lexicographical_topological_sort(graph))
+    except nx.NetworkXUnfeasible:
+        return None
 
 
 def merge_carried_groups(
