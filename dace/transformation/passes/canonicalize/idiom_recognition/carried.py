@@ -22,6 +22,7 @@ from dace.optionals import required
 from dace.ordered import OrderedSet
 from dace.sdfg import nodes
 from dace.sdfg.graph import MultiConnectorEdge
+from dace.sdfg.sdfg import memoize_facts
 from dace.sdfg.state import BreakBlock, ConditionalBlock, ControlFlowRegion, LoopRegion, ReturnBlock, SDFGState
 from dace.sdfg.tasklet_utils import copy_input_connector, tasklet_assignment
 from dace.sdfg.utils import enclosing_loops
@@ -1570,16 +1571,17 @@ class LiftReductions(ppl.Pass):
     def reduction_plan(self, sdfg: SDFG, pipeline_results: dict[str, Any]) -> list[tuple[LoopRegion, Carried, Row]]:
         """Every ``(loop, carried value, row)`` with a reduction row, outer loops first. Reads only."""
         planned: list[tuple[LoopRegion, Carried, Row]] = []
-        for entry in candidate_loops(sdfg, pipeline_results):
-            loop = entry.loop
-            if not loop.loop_variable:
-                continue
-            values = carried_values(loop)
-            siblings = {value.container for value in values}
-            for value in values:
-                row = classify(value, siblings=siblings - {value.container})
-                if row is not None:
-                    planned.append((loop, value, row))
+        with memoize_facts(sdfg):
+            for entry in candidate_loops(sdfg, pipeline_results):
+                loop = entry.loop
+                if not loop.loop_variable:
+                    continue
+                values = carried_values(loop)
+                siblings = {value.container for value in values}
+                for value in values:
+                    row = classify(value, siblings=siblings - {value.container})
+                    if row is not None:
+                        planned.append((loop, value, row))
         return planned
 
     def lift_plain(self, sdfg: SDFG, pipeline_results: dict[str, Any]) -> int:

@@ -207,7 +207,10 @@ class DeadDataflowElimination(ppl.ControlFlowRegionPass):
                 cfg: reachability[cfg_id] for cfg_id, cfg in enumerate(sdfg.cfg_list) if cfg_id in reachability
             }
         self.shared_by_sdfg = {}
-        return super().apply_pass(sdfg, pipeline_results)
+        # Only dataflow is removed: no symbol, descriptor or interstate edge changes, so the facts derived once per
+        # SDFG of the tree serve every coverage proof of every region (a per-region memo re-derived them per region)
+        with memoize_facts(sdfg):
+            return super().apply_pass(sdfg, pipeline_results)
 
     def region_reachability(
         self, region, pipeline_results: dict[str, Any]
@@ -219,9 +222,7 @@ class DeadDataflowElimination(ppl.ControlFlowRegionPass):
         return pipeline_results[ap.ControlFlowBlockReachability.__name__][region.cfg_id]
 
     def apply(self, region, pipeline_results):
-        # Only dataflow is removed, so one facts derivation per SDFG serves every coverage proof
-        with memoize_facts(region.sdfg):
-            return self.eliminate(region, pipeline_results)
+        return self.eliminate(region, pipeline_results)
 
     def eliminate(self, region, pipeline_results):
         """
