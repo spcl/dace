@@ -60,8 +60,8 @@ def ger_call(node, state, sdfg, environment=None) -> SDFG:
     order = "CblasRowMajor" if layout.row_major else "CblasColMajor"
     (m, n), (lda,) = res.shape, layout.leading
     call = (
-        f"cblas_{routine.lower()}({order}, {sym2cpp(m)}, {sym2cpp(n)}, {arg['alpha']}, __x, {sym2cpp(x.strides[0])}, "
-        f"__y, {sym2cpp(y.strides[0])}, __res, {sym2cpp(lda)});"
+        f"cblas_{routine.lower()}({order}, {sym2cpp(m)}, {sym2cpp(n)}, {arg['alpha']}, __x, {sym2cpp(x.strides[0])}, __y, {sym2cpp(y.strides[0])}, "
+        f"__res, {sym2cpp(lda)});"
     )
     return blas_helpers.in_place_call(node, state, sdfg, "_A", "_res", scalars + call)
 
@@ -202,7 +202,7 @@ class Ger(LibraryNode):
         if size_a[0] != size_x[0] or size_a[1] != size_y[0]:
             raise ValueError("Input vectors x and y (outer product) must match with the matrix A dimensions.")
 
-        out_edges = blas_helpers.data_out_edges(self, state)
+        out_edges = state.out_edges(self)
         if len(out_edges) != 1:
             raise ValueError("Expected exactly one output from ger rank 1 operation.")
         blas_helpers.reject_overlapping_output(self, state, "_res", accumulator="_A")

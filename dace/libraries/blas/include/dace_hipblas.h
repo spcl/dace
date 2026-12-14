@@ -35,6 +35,13 @@ static void CheckHipblasError(hipblasStatus_t const& status) {
   }
 }
 
+// Whether the GPU runtime still answers. At process exit it may already be unloading; a handle is then the
+// driver's to reclaim, and destroying it would fail or reach into a runtime that is gone.
+static bool GpuRuntimeAlive() {
+  int device = 0;
+  return hipGetDevice(&device) == hipSuccess;
+}
+
 static hipblasHandle_t CreateHipblasHandle() {
   hipblasHandle_t handle;
   CheckHipblasError(hipblasCreate(&handle));
@@ -169,9 +176,11 @@ class HipblasHandle {
   }
 
   // A destructor that throws terminates the process. Teardown failures have nowhere left to go, so
-  // they are dropped rather than turned into a crash that hides whatever the program computed.
+  // they are dropped rather than turned into a crash that hides whatever the program computed. A handle
+  // that lives across calls is destroyed at unload or at exit, where the runtime may be gone: then it is
+  // left to the driver.
   ~HipblasHandle() {
-    if (handle_) CheckHipblasError(hipblasDestroy(*handle_));
+    if (handle_ && GpuRuntimeAlive()) (void)hipblasDestroy(*handle_);
   }
 
   HipblasHandle& operator=(HipblasHandle const&) = delete;

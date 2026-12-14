@@ -148,7 +148,7 @@ class CublasHandle {
 
   cublasHandle_t& Get() {
     if (!handle_) {
-      cublasHandle_t handle = CreateCublasHandle();
+      auto handle = CreateCublasHandle();
       cublasSetPointerMode(handle, CUBLAS_POINTER_MODE_DEVICE);
       handle_ = handle;
     }
