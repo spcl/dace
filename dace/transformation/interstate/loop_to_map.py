@@ -3357,11 +3357,13 @@ class LoopLift:
         # Every accept above is behind us, so a refusal re-derived from the current graph is the verdict.
         # A sweep re-probes the loops enclosing each lift; they stay refused on the same write or read,
         # and this re-checks that one site instead of re-running the whole analysis (CloudSC: 8 loops,
-        # 3051 probes each).
+        # 3051 probes each). A witness on a container this probe waives or assumes is not re-derived: probes with
+        # different waivers share the per-loop facts (one ``ProbeSession``), so the full analysis decides there.
         if (
             facts is not None
             and facts.refusal_witness is not None
-            and facts.refusal_witness[1] not in self.assume_private | self.assume_wcr
+            and facts.refusal_witness[1]
+            not in self.assume_private | self.assume_wcr | self.contract_arrays | self.contract_reads
         ):
             witnessed = self.witnessed_refusal(sdfg, facts, loop_states, ctx, itervar, start, end, step, permissive)
             if witnessed is not None:

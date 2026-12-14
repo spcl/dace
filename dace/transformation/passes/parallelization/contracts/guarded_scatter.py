@@ -29,8 +29,7 @@ collision the abort fires before any consumer reads the corrupted output.
 import ast
 import copy
 from collections.abc import Iterable
-from dataclasses import dataclass, field
-from typing import Any, NamedTuple
+from typing import NamedTuple
 
 import dace
 from dace import SDFG, SDFGState, data, dtypes, properties, subsets, symbolic
@@ -49,7 +48,6 @@ from dace.sdfg.state import (
     ControlFlowBlock,
     ControlFlowRegion,
     LoopRegion,
-    SymbolResolver,
     is_read,
     is_written,
 )
@@ -57,10 +55,10 @@ from dace.transformation import pass_pipeline as ppl
 from dace.transformation import transformation as xf
 from dace.transformation.dataflow.wcr_conversion import read_only_outward
 from dace.transformation.helpers import get_parent_map_and_loop_scopes
-from dace.transformation.interstate.loop_to_map import LoopToMap, Refusal, build_lift_context, stores_may_meet
+from dace.transformation.interstate.loop_to_map import Refusal, stores_may_meet
 from dace.transformation.passes.analysis import array_facts, loop_analysis
 from dace.transformation.passes.loop_specialization import label_arms, version_block
-from dace.transformation.passes.parallelization.parallelize_loops import REFUSALS, loop_parallelizes, parallelize_loop
+from dace.transformation.passes.parallelization.parallelize_loops import REFUSALS, ProbeSession, parallelize_loop
 from dace.transformation.passes.scatter_conflict_guard import (
     ScatterIndexSlice,
     build_guard_states,
@@ -163,14 +161,14 @@ class ScatterToGuardedMaps(ppl.Pass):
         refusals = pipeline_results.get(REFUSALS)
 
         scatter_loops, idx_arrays, sliced_guards, joint_writes = detect_scatter_loops_and_idx_arrays(sdfg)
-        # The probes only read the graph, so they share its facts and one lift context per SDFG and contract kind
+        # The probes only read the graph, so they share its facts and one probe session
         with memoize_facts(sdfg):
-            probes = ContractProbes()
+            session = ProbeSession(refusals)
             scatter_loops = [
                 loop
                 for loop in scatter_loops
                 if not writes_own_index(loop, _owning_sdfg(sdfg, loop))
-                and needs_contract(sdfg, loop, joint_writes, probes, refusals, self.version_updates)
+                and needs_contract(sdfg, loop, joint_writes, session, self.version_updates)
             ]
         if not self.check_key_rows:
             rowed = {id(loop) for loop, write in joint_writes if key_has_rows(sdfg, loop, write)}
@@ -352,59 +350,25 @@ class ScatterToGuardedMaps(ppl.Pass):
         return (len(idx_arrays) + len(sliced_guards) + len(joint_writes)) or None
 
 
-@dataclass
-class ContractProbes:
-    """What the ``LoopToMap`` probes of an unchanged graph share: its facts and, per SDFG, a lift context."""
-
-    resolver: SymbolResolver = field(default_factory=SymbolResolver)
-    #: ``(owner, waives a contract)`` -> lift context. Its per-loop facts record the container a probe refused on,
-    #: which a probe waiving the contract must not inherit from one that does not.
-    contexts: dict[tuple[SDFG, bool], Any] = field(default_factory=dict)
-
-
-def lifts(
-    loop: LoopRegion,
-    owner: SDFG,
-    contract: frozenset[str] = frozenset(),
-    probes: ContractProbes | None = None,
-    reads: frozenset[str] = frozenset(),
-) -> bool:
-    """Whether ``LoopToMap`` lifts ``loop`` with conflicts waived on the ``contract`` arrays only.
-
-    :param probes: Analysis shared by the probes of an unchanged graph, filled on first use.
-    :param reads: contract arrays whose reads are waived too: each iteration reads only the element it stores.
-    """
-    probe = LoopToMap()
-    probe.contract_arrays = contract
-    probe.contract_reads = reads
-    if probes is not None:
-        key = (owner, bool(contract))
-        if key not in probes.contexts:
-            probes.contexts[key] = build_lift_context(owner)
-        probe.lift_context = probes.contexts[key]
-        probe.symbol_resolver = probes.resolver
-    return loop_parallelizes(loop, probe)
-
-
 def needs_contract(
     root: SDFG,
     loop: LoopRegion,
     joint_writes: list,
-    probes: ContractProbes | None = None,
-    refusals: dict | None = None,
+    session: ProbeSession,
     version_updates: bool = True,
 ) -> bool:
     """Whether ``loop`` is parallel exactly under the scatter contract: refused as it stands (a loop already
     parallel needs no runtime check), and lifted once only its scatter targets' conflicts are waived (any other
-    carried dependence, such as a compaction counter, keeps it sequential). ``refusals``, the record a
-    :class:`ParallelizeLoops` before it in a pipeline left, answers the first question. Without
+    carried dependence, such as a compaction counter, keeps it sequential). The ``session``'s record of the
+    :class:`ParallelizeLoops` before it in a pipeline, when it holds the loop, answers the first question. Without
     ``version_updates`` an update loop is left to the reduction passes."""
     owner = _owning_sdfg(root, loop)
-    if refusals is not None:
-        refusal = refusals.get(loop)
-        if refusal is None or refusal.kind not in SCATTER_REFUSALS:
-            return False
-    elif lifts(loop, owner, probes=probes):
+    verdict = session.verdict(loop)
+    if verdict.accepted or (
+        session.refusals is not None
+        and loop in session.refusals
+        and (verdict.refusal is None or verdict.refusal.kind not in SCATTER_REFUSALS)
+    ):
         return False
     targets = scatter_targets(root, loop, joint_writes)
     # The check proves one store's index one-to-one; the waiver below is of every conflict on its target
@@ -418,7 +382,7 @@ def needs_contract(
     if updates_only(loop, targets) and (not version_updates or get_parent_map_and_loop_scopes(root, loop, None)):
         return False
     reads = own_slot_reads(loop, owner, targets, bindings)
-    return not stores_may_meet(loop, targets, apart) and lifts(loop, owner, frozenset(targets), probes, reads)
+    return not stores_may_meet(loop, targets, apart) and session.verdict(loop, frozenset(targets), reads).accepted
 
 
 def updates_only(loop: LoopRegion, targets: Iterable[str]) -> bool:

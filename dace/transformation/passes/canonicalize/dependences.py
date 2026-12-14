@@ -29,7 +29,7 @@ from dace.sdfg.state import (
 )
 from dace.transformation.interstate.loop_to_map import smt_proves_disjoint_boxes
 from dace.transformation.passes.analysis import loop_analysis
-from dace.transformation.passes.buffer_expansion import BufferExpansion, iteration_private_buffers
+from dace.transformation.passes.buffer_expansion import iteration_private_buffers
 from dace.transformation.passes.canonicalize.value_forwarding import wcr_writer
 from dace.transformation.passes.loop_fission import linear_blocks
 
@@ -891,7 +891,10 @@ def expansion_candidates(loop: LoopRegion, statements: list[Statement]) -> tuple
         accumulated |= writes & reads
     shared = {name for name, count in seen.items() if count > 1}
     transients = {name for name in shared & accumulated if sdfg.arrays[name].transient}
-    if not transients or BufferExpansion._loop_mappable(sdfg, loop):
+    # avoid an import cycle (parallelize_loops reaches the canonicalization package)
+    from dace.transformation.passes.parallelization.parallelize_loops import loop_parallelizes
+
+    if not transients or loop_parallelizes(loop):
         return None
     return iteration_private_buffers(sdfg, loop, shared)
 

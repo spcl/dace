@@ -83,10 +83,8 @@ The pass assumes the loop body is flat dataflow: tasklets + AccessNodes connecte
 plain memlets. NestedSDFG-mediated accesses to the same array are not considered.
 """
 
-import contextlib
 import copy
 import enum
-import io
 import itertools
 import re
 from typing import Any
@@ -106,9 +104,9 @@ from dace.sdfg.state import (
     SDFGState,
 )
 from dace.transformation import pass_pipeline as ppl
-from dace.transformation.interstate.loop_to_map import LoopToMap, loop_varying_symbols
+from dace.transformation.interstate.loop_to_map import loop_varying_symbols
 from dace.transformation.passes.analysis import loop_analysis
-from dace.transformation.passes.parallelization.parallelize_loops import loop_parallelizes
+from dace.transformation.passes.parallelization.parallelize_loops import ProbeSession
 from dace.transformation.passes.scalar_fission import (
     WHOLE,
     AccessIndex,
@@ -286,13 +284,12 @@ class PromoteConstantIndexAccess(ppl.Pass):
         # promotion a no-op (no ``zvqx`` accesses left in its body). Deciding each loop
         # against the graph the previous loops' promotions left behind keeps that order.
         kept: dict[str, list[str]] = {}
+        # The probes share one session until a promotion changes the graph
+        session = ProbeSession()
         for loop, pairs in candidates.items():
             # Only a refusal on one of the candidate arrays can be lifted by privatizing their slots: a refusal on
             # another container, or for structure, bounds or symbols, survives the promotion unchanged.
-            accepted, refused_on = self._l2m_verdict(loop, sdfg)
-            if accepted or refused_on not in {pair[0] for pair in pairs}:
-                continue
-            if not self._l2m_verdict(loop, sdfg, self.privatized_arrays(loop, pairs))[0]:
+            if not session.lifts_once_private(loop, self.privatized_arrays(loop, pairs)):
                 continue
             copied = []
             for arr_name, c_subset, copy_out in pairs:
@@ -302,6 +299,7 @@ class PromoteConstantIndexAccess(ppl.Pass):
             if copied:
                 line = LAST_WRITE_WINS.format(slots="; ".join(copied))
                 loop.specialization_hint = "\n".join(h for h in (line, loop.specialization_hint) if h)
+            session.forget(sdfg)
             kept[loop.label] = [f"{pair[0]}@{pair[1]}" for pair in pairs]
         return kept
 
@@ -324,33 +322,6 @@ class PromoteConstantIndexAccess(ppl.Pass):
                         written_elsewhere.add(node.data)
                         break
         return frozenset(name for name in slots if name not in written_elsewhere)
-
-    @staticmethod
-    def _l2m_verdict(
-        loop: LoopRegion, sdfg: SDFG, assume_private: frozenset[str] = frozenset()
-    ) -> tuple[bool, str | None]:
-        """Whether ``LoopToMap`` would accept ``loop`` with ``assume_private`` made iteration-private, and the
-        container it refused on.
-
-        Asks ``LoopToMap.can_be_applied`` directly on the single loop. Avoids the
-        whole-SDFG ``match_patterns(sdfg, LoopToMap)`` walk -- which, on
-        deeply-nested CFGs like cloudsc, fails to surface inner-region loops that
-        a direct check accepts (a pattern-matcher coverage gap, not a real L2M
-        refusal). Per-loop checks are also faster: ``O(candidates)`` instead of
-        ``O(all loops)`` of the SDFG.
-
-        :param loop: The loop region to test.
-        :param sdfg: The owning SDFG.
-        :returns: ``(accepted, container)``: L2M's strict-mode verdict and, on a refusal, the
-                  container its :attr:`~LoopToMap.last_refusal` names (``None`` for any other refusal).
-        """
-        xform = LoopToMap()
-        with contextlib.redirect_stdout(io.StringIO()):
-            try:
-                accepted = loop_parallelizes(loop, xform, assume_private)
-            except Exception:
-                return False, None
-        return accepted, None if accepted or xform.last_refusal is None else xform.last_refusal.container
 
     # slot detection
 

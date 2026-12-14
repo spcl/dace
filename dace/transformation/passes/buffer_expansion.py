@@ -28,9 +28,7 @@ array. A 1-D array's packing is ambiguous (its single stride is ``1`` in both or
 follows the majority packing of the SDFG's multi-dimensional arrays.
 """
 
-import contextlib
 import functools
-import io
 import operator
 from typing import Any
 
@@ -39,9 +37,8 @@ from dace.sdfg import nodes
 from dace.sdfg.sdfg import memoize_facts
 from dace.sdfg.state import LoopRegion, SDFGState, is_written
 from dace.transformation import pass_pipeline as ppl
-from dace.transformation.interstate.loop_to_map import LoopToMap
 from dace.transformation.passes.analysis import loop_analysis
-from dace.transformation.passes.parallelization.parallelize_loops import ProbeSession, loop_parallelizes
+from dace.transformation.passes.parallelization.parallelize_loops import ProbeSession
 from dace.transformation.passes.scalar_fission import (
     AccessIndex,
     MustDefinition,
@@ -236,14 +233,10 @@ class BufferExpansion(ppl.Pass):
             loop_states = set(loop.states())
             if not self._has_candidate_buffer(loop_states, write_index, accesses):
                 continue  # no privatizable-buffer candidate -> never expanded, so skip the probe
-            accepted, refused_on = self._loop_verdict(sdfg, loop, session)
-            if accepted:
+            if session.verdict(loop).accepted:
                 continue  # already parallelizable -> expanding would only grow the SDFG
             buffers = self._privatizable_buffers(sdfg, loop, accesses, loop_states)
-            # Only a refusal on a buffer can be lifted by expanding it; any other survives the expansion unchanged.
-            if refused_on not in buffers:
-                continue
-            if not self._loop_verdict(sdfg, loop, session, frozenset(buffers))[0]:
+            if not session.lifts_once_private(loop, frozenset(buffers)):
                 continue
             if order is None:
                 order = self._ambient_order(sdfg)
@@ -301,28 +294,6 @@ class BufferExpansion(ppl.Pass):
             if not write_states.isdisjoint(loop_states) and index.confined_to(name, loop_states):
                 return True
         return False
-
-    @staticmethod
-    def _loop_mappable(sdfg: SDFG, loop: LoopRegion, session: Any = None) -> bool:
-        """Whether ``LoopToMap`` would parallelize ``loop`` right now (refusals silenced)."""
-        return BufferExpansion._loop_verdict(sdfg, loop, session)[0]
-
-    @staticmethod
-    def _loop_verdict(
-        sdfg: SDFG,
-        loop: LoopRegion,
-        session: Any = None,
-        assume_private: frozenset[str] = frozenset(),
-    ) -> tuple[bool, str | None]:
-        """Whether ``LoopToMap`` would parallelize ``loop`` with ``assume_private`` made iteration-private, and on a
-        refusal the container it refused on (``None`` for any other refusal).
-
-        :param session: the :class:`ProbeSession` the caller's probes share, ``None`` to probe without one.
-        """
-        with contextlib.redirect_stdout(io.StringIO()):
-            xform = LoopToMap()
-            accepted = loop_parallelizes(loop, xform, assume_private, session=session)
-        return accepted, None if accepted or xform.last_refusal is None else xform.last_refusal.container
 
     @staticmethod
     def _loop_index(loop: LoopRegion):

@@ -52,7 +52,7 @@ from dace.transformation.passes.canonicalize.induction_variable_substitution imp
 from dace.transformation.passes.canonicalize.sift_statements_into_perfect_nest import sift_imperfect_nests
 from dace.transformation.passes.loop_fission import LoopFission, linear_blocks, per_iter_axes
 from dace.transformation.passes.move_if_into_loop import MoveIfIntoLoop
-from dace.transformation.passes.promote_constant_index_access import PromoteConstantIndexAccess
+from dace.transformation.passes.parallelization.parallelize_loops import ProbeSession
 from dace.transformation.passes.simplify import SimplifyPass
 from dace.transformation.passes.unique_loop_iterators import UniqueLoopIterators
 
@@ -311,18 +311,16 @@ def split_statements(sdfg: SDFG) -> int:
 def split_last_values(sdfg: SDFG) -> int:
     """Split every loop whose only refusal is a conditional last-value scalar."""
     split = 0
+    # The probes share one session until a split changes the graph
+    session = ProbeSession()
     for owner in list(sdfg.all_sdfgs_recursive()):
         loops = [r for r in owner.all_control_flow_regions() if isinstance(r, LoopRegion) and r.loop_variable]
         for loop in loops:
             found = conditional_store(owner, loop)
-            if found is None:
-                continue
-            accepted, refused_on = PromoteConstantIndexAccess._l2m_verdict(loop, owner)
-            if accepted or refused_on != found.name:
-                continue
-            if not PromoteConstantIndexAccess._l2m_verdict(loop, owner, frozenset({found.name}))[0]:
+            if found is None or not session.lifts_once_private(loop, frozenset({found.name})):
                 continue
             split_loop(owner, loop, found)
+            session.forget(owner)
             split += 1
     return split
 

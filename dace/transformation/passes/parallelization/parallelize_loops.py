@@ -5,7 +5,7 @@ import contextlib
 from collections import Counter
 from collections.abc import Callable
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, NamedTuple
 
 from dace import properties, subsets, symbolic
 from dace.ordered import OrderedSet
@@ -37,16 +37,27 @@ from dace.transformation.passes.analysis import array_facts, loop_analysis
 from dace.transformation.passes.canonicalize.guarded_fusion import plan_guarded_fusion
 
 
-class ProbeSession:
-    """What the loop probes of one analysis share while the graph stands: one symbol resolver and, per SDFG, the
-    lift invariants and context (:class:`LiftContext`). Valid until the graph changes: a pass that changes an SDFG
-    calls :meth:`forget` on it before probing it again."""
+class Verdict(NamedTuple):
+    """What one probe of a loop answered: whether it lifts, and why not (``None`` when it lifts or the probe
+    names no reason)."""
 
-    def __init__(self) -> None:
+    accepted: bool
+    refusal: LoopRefusal | None
+
+
+class ProbeSession:
+    """What the loop probes of one analysis share while the graph stands: one symbol resolver, per SDFG the lift
+    invariants and context (:class:`LiftContext`), and the verdicts already asked. The plain verdict of a loop the
+    :class:`ParallelizeLoops` record (:data:`REFUSALS`) holds is the record's. Valid until the graph changes: a pass
+    that changes an SDFG calls :meth:`forget` on it before probing it again."""
+
+    def __init__(self, refusals: dict[LoopRegion, LoopRefusal | None] | None = None) -> None:
         self.resolver = SymbolResolver()
         self.invariants: dict[SDFG, LiftInvariants] = {}
         self.contexts: dict[SDFG, LiftContext] = {}
         self.loop_facts: dict[LoopRegion, LoopFacts] = {}
+        self.refusals = refusals
+        self.verdicts: dict[tuple[LoopRegion, frozenset[str], frozenset[str], frozenset[str], bool], Verdict] = {}
 
     def bind(self, xform: LoopLift, sdfg: SDFG) -> LoopLift:
         """``xform`` set up to probe the loops of ``sdfg`` with what this session holds."""
@@ -60,6 +71,42 @@ class ProbeSession:
         xform.symbol_resolver = self.resolver
         return xform
 
+    def verdict(
+        self,
+        loop: LoopRegion,
+        arrays: frozenset[str] = frozenset(),
+        reads: frozenset[str] = frozenset(),
+        private: frozenset[str] = frozenset(),
+    ) -> Verdict:
+        """Whether ``loop`` lifts with the conflicts of ``arrays`` waived (:attr:`LoopLift.contract_arrays`), the
+        reads of ``reads`` waived (:attr:`LoopLift.contract_reads`) and ``private`` made iteration-private
+        (:attr:`LoopLift.assume_private`), probed once per loop and waiver while the graph stands. The plain verdict
+        (nothing waived) of a loop in the record is the record's: a ``None`` entry is a loop accepted and held
+        back."""
+        key = (loop, arrays, reads, private, loop.pinned_sequential)
+        found = self.verdicts.get(key)
+        if found is not None:
+            return found
+        if not (arrays or reads or private) and self.refusals is not None and loop in self.refusals:
+            refusal = self.refusals[loop]
+            found = Verdict(refusal is None, refusal)
+        else:
+            xform = LoopLift()
+            xform.contract_arrays, xform.contract_reads = arrays, reads
+            accepted = loop_parallelizes(loop, xform, private, session=self)
+            found = Verdict(accepted, None if accepted else xform.last_refusal)
+        self.verdicts[key] = found
+        return found
+
+    def lifts_once_private(self, loop: LoopRegion, private: frozenset[str]) -> bool:
+        """Whether ``loop``, refused as it stands on one of the ``private`` containers, lifts once they are
+        iteration-private. A refusal on another container, or for structure, bounds or symbols, survives the
+        privatization unchanged, so it is not probed again."""
+        verdict = self.verdict(loop)
+        if verdict.accepted or verdict.refusal is None or verdict.refusal.container not in private:
+            return False
+        return self.verdict(loop, private=private).accepted
+
     def forget(self, sdfg: SDFG) -> None:
         """Drop what this session derived for ``sdfg`` and the SDFGs nested in it, after a change to ``sdfg``."""
         within = set(sdfg.all_sdfgs_recursive())
@@ -68,6 +115,8 @@ class ProbeSession:
             self.contexts.pop(nested, None)
         for loop in [loop for loop in self.loop_facts if loop.sdfg in within]:
             del self.loop_facts[loop]
+        for key in [key for key in self.verdicts if key[0].sdfg in within]:
+            del self.verdicts[key]
         self.resolver.forget_within(sdfg)
 
 

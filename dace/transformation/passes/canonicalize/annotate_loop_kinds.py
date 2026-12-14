@@ -34,7 +34,7 @@ from dace.sdfg.utils import data_in_edges, data_out_edges
 from dace.subsets import Range, Subset
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation import transformation as xf
-from dace.transformation.interstate.loop_to_map import LoopRefusal, LoopToMap, Refusal, loop_varying_symbols
+from dace.transformation.interstate.loop_to_map import LoopLift, LoopRefusal, Refusal, loop_varying_symbols
 from dace.transformation.passes.analysis import array_facts, canon_stats, loop_analysis, smt_dependence
 from dace.transformation.passes.parallelization.facts import SolverFacts
 from dace.transformation.passes.parallelization.parallelize_loops import ProbeSession, loop_parallelizes
@@ -169,9 +169,9 @@ def refusal_reason(loop: LoopRegion, session: Any = None) -> LoopRefusal | str |
     if not loop.loop_variable:
         return NO_COUNTER
 
-    probe = LoopToMap()
-    # A short loop is analyzed too: its trip count decides whether to fork, never its class.
-    probe.keep_small_loops_sequential = False
+    # A short loop is analyzed too (``LoopLift`` keeps no small loop sequential): its trip count decides whether to
+    # fork, never its class.
+    probe = LoopLift()
     pinned = loop.pinned_sequential
     loop.pinned_sequential = False
     try:
@@ -977,9 +977,7 @@ def witness_search(loop: LoopRegion, traps: list[tuple[str, set[str]]] | None = 
     declared_arrays = {
         name: tuple(resolver.data_facts_at(loop, name)) for name in read if name not in tables and name not in computed
     }
-    facts = (
-        SolverFacts(loop, SymbolResolver().facts_at(loop), loop_varying_symbols(loop)) if computed or fixed else None
-    )
+    facts = SolverFacts(loop, resolver.facts_at(loop), loop_varying_symbols(loop)) if computed or fixed else None
     blocker, expired = None, False
     # One budget for every query of this loop: a loop of hard pairs stops at the first that exhausts it
     end = smt_dependence.spent_units() + smt_dependence.WITNESS_RLIMIT
