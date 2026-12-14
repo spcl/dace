@@ -681,7 +681,7 @@ class CSRMM(dace.sdfg.nodes.LibraryNode):
                 subset.squeeze()
                 size4 = subset.size()
 
-        out_edges = state.out_edges(self)
+        out_edges = [e for e in state.out_edges(self) if not e.data.is_empty()]  # ordering edges carry no operand
         if len(out_edges) != 1:
             raise ValueError("Expected exactly one output from matrix-matrix product")
         out_memlet = out_edges[0].data

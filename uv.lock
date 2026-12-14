@@ -1014,6 +1014,7 @@ viewer = [
 
 [package.dev-dependencies]
 dev = [
+    { name = "click" },
     { name = "coverage" },
     { name = "dace-fortran" },
     { name = "ipykernel" },
@@ -1057,6 +1058,7 @@ ml-testing = [
     { name = "transformers" },
 ]
 testing = [
+    { name = "click" },
     { name = "coverage" },
     { name = "dace-fortran" },
     { name = "ipykernel" },
@@ -1122,6 +1124,7 @@ provides-extras = ["ml", "mpi", "gpu", "agent-anthropic", "agent-openai", "agent
 
 [package.metadata.requires-dev]
 dev = [
+    { name = "click" },
     { name = "coverage" },
     { name = "dace-fortran", specifier = ">=1.5.0" },
     { name = "ipykernel" },
@@ -1160,6 +1163,7 @@ ml-testing = [
     { name = "transformers", specifier = "==5.20.2" },
 ]
 testing = [
+    { name = "click" },
     { name = "coverage" },
     { name = "dace-fortran", specifier = ">=1.5.0" },
     { name = "ipykernel" },

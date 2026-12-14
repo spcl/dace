@@ -3,7 +3,7 @@
 
 #include <hip/hip_runtime.h>
 #include <hip/hip_fp16.h>  // for __float2half
-#define HIPBLAS_V2  // hipComplex / hipDoubleComplex
+// hipComplex / hipDoubleComplex are the default (HIPBLAS_V2) from ROCm 7, the oldest ROCm DaCe accepts.
 #if __has_include(<hipblas/hipblas.h>)
 #include <hipblas/hipblas.h>
 #else
@@ -19,14 +19,12 @@ namespace dace {
 
 namespace blas {
 
-#define DACE_HIP_CHECK(call)                                                   \
-  do {                                                                         \
-    hipError_t dace_hip_err = (call);                                          \
-    if (dace_hip_err != hipSuccess) {                                          \
-      throw std::runtime_error(std::string(#call " failed: ") +               \
-                               hipGetErrorString(dace_hip_err));               \
-    }                                                                          \
-  } while (0)
+// A function, not a macro: CPF's standalone output may contain no preprocessor definitions.
+static void CheckHipError(hipError_t const status, char const* call) {
+  if (status != hipSuccess) {
+    throw std::runtime_error(std::string(call) + " failed: " + hipGetErrorString(status));
+  }
+}
 
 static void CheckHipblasError(hipblasStatus_t const& status) {
   if (status != HIPBLAS_STATUS_SUCCESS) {
@@ -85,49 +83,49 @@ class _HipblasConstants {
 
   _HipblasConstants() {
     // Allocate constant zero with the largest used size
-    DACE_HIP_CHECK(hipMalloc(&zero_, sizeof(hipDoubleComplex) * 1));
-    DACE_HIP_CHECK(hipMemset(zero_, 0, sizeof(hipDoubleComplex) * 1));
+    CheckHipError(hipMalloc(&zero_, sizeof(hipDoubleComplex) * 1), "hipMalloc");
+    CheckHipError(hipMemset(zero_, 0, sizeof(hipDoubleComplex) * 1), "hipMemset");
 
     // Allocate constant one
-    DACE_HIP_CHECK(hipMalloc(&half_pone_, sizeof(__half) * 1));
+    CheckHipError(hipMalloc(&half_pone_, sizeof(__half) * 1), "hipMalloc");
     __half half_pone = __float2half(1.0f);
-    DACE_HIP_CHECK(hipMemcpy(half_pone_, &half_pone, sizeof(__half) * 1,
-               hipMemcpyHostToDevice));
-    DACE_HIP_CHECK(hipMalloc(&float_pone_, sizeof(float) * 1));
+    CheckHipError(hipMemcpy(half_pone_, &half_pone, sizeof(__half) * 1,
+               hipMemcpyHostToDevice), "hipMemcpy");
+    CheckHipError(hipMalloc(&float_pone_, sizeof(float) * 1), "hipMalloc");
     float float_pone = 1.0f;
-    DACE_HIP_CHECK(hipMemcpy(float_pone_, &float_pone, sizeof(float) * 1,
-               hipMemcpyHostToDevice));
-    DACE_HIP_CHECK(hipMalloc(&double_pone_, sizeof(double) * 1));
+    CheckHipError(hipMemcpy(float_pone_, &float_pone, sizeof(float) * 1,
+               hipMemcpyHostToDevice), "hipMemcpy");
+    CheckHipError(hipMalloc(&double_pone_, sizeof(double) * 1), "hipMalloc");
     double double_pone = 1.0;
-    DACE_HIP_CHECK(hipMemcpy(double_pone_, &double_pone, sizeof(double) * 1,
-               hipMemcpyHostToDevice));
-    DACE_HIP_CHECK(hipMalloc(&complex64_pone_, sizeof(hipComplex) * 1));
+    CheckHipError(hipMemcpy(double_pone_, &double_pone, sizeof(double) * 1,
+               hipMemcpyHostToDevice), "hipMemcpy");
+    CheckHipError(hipMalloc(&complex64_pone_, sizeof(hipComplex) * 1), "hipMalloc");
     hipComplex complex64_pone = make_hipFloatComplex(1.0f, 0.0f);
-    DACE_HIP_CHECK(hipMemcpy(complex64_pone_, &complex64_pone, sizeof(hipComplex) * 1,
-               hipMemcpyHostToDevice));
-    DACE_HIP_CHECK(hipMalloc(&complex128_pone_, sizeof(hipDoubleComplex) * 1));
+    CheckHipError(hipMemcpy(complex64_pone_, &complex64_pone, sizeof(hipComplex) * 1,
+               hipMemcpyHostToDevice), "hipMemcpy");
+    CheckHipError(hipMalloc(&complex128_pone_, sizeof(hipDoubleComplex) * 1), "hipMalloc");
     hipDoubleComplex complex128_pone = make_hipDoubleComplex(1.0, 0.0);
-    DACE_HIP_CHECK(hipMemcpy(complex128_pone_, &complex128_pone, sizeof(hipDoubleComplex) * 1,
-               hipMemcpyHostToDevice));
+    CheckHipError(hipMemcpy(complex128_pone_, &complex128_pone, sizeof(hipDoubleComplex) * 1,
+               hipMemcpyHostToDevice), "hipMemcpy");
 
     // Allocate custom factors and default to zero
-    DACE_HIP_CHECK(hipMalloc(&custom_alpha_, sizeof(hipDoubleComplex) * 1));
-    DACE_HIP_CHECK(hipMemset(custom_alpha_, 0, sizeof(hipDoubleComplex) * 1));
-    DACE_HIP_CHECK(hipMalloc(&custom_beta_, sizeof(hipDoubleComplex) * 1));
-    DACE_HIP_CHECK(hipMemset(custom_beta_, 0, sizeof(hipDoubleComplex) * 1));
+    CheckHipError(hipMalloc(&custom_alpha_, sizeof(hipDoubleComplex) * 1), "hipMalloc");
+    CheckHipError(hipMemset(custom_alpha_, 0, sizeof(hipDoubleComplex) * 1), "hipMemset");
+    CheckHipError(hipMalloc(&custom_beta_, sizeof(hipDoubleComplex) * 1), "hipMalloc");
+    CheckHipError(hipMemset(custom_beta_, 0, sizeof(hipDoubleComplex) * 1), "hipMemset");
   }
 
   _HipblasConstants(_HipblasConstants const&) = delete;
 
   ~_HipblasConstants() {
-    DACE_HIP_CHECK(hipFree(zero_));
-    DACE_HIP_CHECK(hipFree(half_pone_));
-    DACE_HIP_CHECK(hipFree(float_pone_));
-    DACE_HIP_CHECK(hipFree(double_pone_));
-    DACE_HIP_CHECK(hipFree(complex64_pone_));
-    DACE_HIP_CHECK(hipFree(complex128_pone_));
-    DACE_HIP_CHECK(hipFree(custom_alpha_));
-    DACE_HIP_CHECK(hipFree(custom_beta_));
+    CheckHipError(hipFree(zero_), "hipFree");
+    CheckHipError(hipFree(half_pone_), "hipFree");
+    CheckHipError(hipFree(float_pone_), "hipFree");
+    CheckHipError(hipFree(double_pone_), "hipFree");
+    CheckHipError(hipFree(complex64_pone_), "hipFree");
+    CheckHipError(hipFree(complex128_pone_), "hipFree");
+    CheckHipError(hipFree(custom_alpha_), "hipFree");
+    CheckHipError(hipFree(custom_beta_), "hipFree");
   }
 
   _HipblasConstants& operator=(_HipblasConstants const&) = delete;

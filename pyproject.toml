@@ -23,6 +23,7 @@ ml-testing = [
     "efficientnet_pytorch",
 ]
 testing = [
+    "click",  # samples/optimization/matmul.py, run by the General Tests samples step
     "coverage",
     "pytest>=8.0",
     "pytest-cov>=4.0",

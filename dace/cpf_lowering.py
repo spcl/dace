@@ -5418,8 +5418,10 @@ VENDOR_LIBRARIES: dict[str, VendorLibrary] = {
         wrapper=FFT_PLANS_WRAPPER,
         families=("cufft",),
     ),
-    # hipBLAS and hipSOLVER take the cuBLAS and cuSOLVER wrappers, which spell their HIP counterparts under WITH_HIP.
-    "hipBLAS": VendorLibrary((), ("-lhipblas",), wrapper="libraries/blas/include/dace_cublas.h", families=("hipblas",)),
+    # hipSOLVER takes the cuSOLVER wrapper, which spells its HIP counterparts under WITH_HIP. hipBLAS has its own.
+    "hipBLAS": VendorLibrary(
+        (), ("-lhipblas",), wrapper="libraries/blas/include/dace_hipblas.h", families=("hipblas",)
+    ),
     "hipSolverDn": VendorLibrary(
         (), ("-lhipsolver",), wrapper="libraries/lapack/include/dace_cusolverdn.h", families=("hipsolver",)
     ),

@@ -88,7 +88,7 @@ def syr2k_call(node, state, sdfg, environment=None) -> SDFG:
             f"{c.shape[0]}, {k}, {arg['alpha']}, {gpu.pointer('__A')}, {lda}, {gpu.pointer('__B')}, {ldb}, "
             f"{arg['beta']}, {gpu.pointer('__Cout')}, {ldc})"
         )
-        code = blas_helpers.cublas_call_code(gpu, environment, node, scalars, call)
+        code = blas_helpers.cublas_call_code(environment, node, scalars, call)
         return blas_helpers.in_place_call(node, state, sdfg, "_Cin", "_Cout", code)
     scalars, arg = blas_helpers.scalar_arguments(a.desc.dtype, alpha=node.alpha, beta=node.beta)
     order = "CblasRowMajor" if layout.row_major else "CblasColMajor"
