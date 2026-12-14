@@ -35,7 +35,7 @@ jobs:
         # Each include entry adds its keys to the cell whose ``shard`` it names.
         include:
           - shard: codegen
-            paths: tests/codegen tests/sdfg tests/fortran tests/gpu_specialization
+            paths: tests/codegen tests/sdfg tests/gpu_specialization
             ignore: ''
           - shard: passes
             paths: tests/passes tests/offloading tests/schedule_tree tests/utils tests/transformation
@@ -49,7 +49,7 @@ jobs:
           - shard: rest
             paths: tests
             ignore: >-
-              --ignore=tests/codegen --ignore=tests/sdfg --ignore=tests/fortran --ignore=tests/gpu_specialization
+              --ignore=tests/codegen --ignore=tests/sdfg --ignore=tests/gpu_specialization
               --ignore=tests/passes --ignore=tests/offloading --ignore=tests/schedule_tree --ignore=tests/utils
               --ignore=tests/transformation --ignore=tests/transformations --ignore=tests/python_frontend
 

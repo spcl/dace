@@ -16,8 +16,8 @@ from typing import Any
 # or compiled before.
 import dace.codegen.instrumentation  # noqa: F401
 import dace.codegen.targets.cuda_tile  # noqa: F401
+import dace.libraries.comm  # noqa: F401
 import dace.libraries.fft  # noqa: F401
-import dace.libraries.mpi  # noqa: F401
 import dace.libraries.pblas  # noqa: F401
 import dace.libraries.sparse  # noqa: F401
 import dace.library
