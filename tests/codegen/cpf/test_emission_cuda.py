@@ -603,13 +603,15 @@ def cpf_cublas_matmul(A: dace.float64[N, N], B: dace.float64[N, N], C: dace.floa
     C[:] = A @ B
 
 
-@pytest.mark.parametrize("language,field", [("cuda", "cublas_handle"), ("hip", "hipblas_handle")])
-def test_a_blas_unit_holds_one_shared_handle_instead_of_one_per_call(language: str, field: str):
+@pytest.mark.parametrize(
+    "language,handle,field", [("cuda", "CublasHandle", "cublas_handle"), ("hip", "HipblasHandle", "hipblas_handle")]
+)
+def test_a_blas_unit_holds_one_shared_handle_instead_of_one_per_call(language: str, handle: str, field: str):
     # The entry builds its state struct on its own stack: a handle held by value there was created (cublasCreate) by
     # every call and destroyed on return. As an inline static member it is one handle the calls share.
     name = f"cpf_cublas_matmul_{language}"
     rendering = render_gpu(cpf_cublas_matmul, name, language=language)
-    shared = f"inline static cpf_vendor::blas::CublasHandle {field};"
+    shared = f"inline static cpf_vendor::blas::{handle} {field};"
     assert re.findall(rf"^\s*(.*\b{field};)", rendering.code, re.MULTILINE) == [shared]
     # the device unit repeats the struct to name it, so it declares the field alike: one definition, one handle
     assert re.findall(rf"^\s*(.*\b{field};)", rendering.device_code or "", re.MULTILINE) == [shared]

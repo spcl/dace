@@ -161,7 +161,7 @@ class HipblasHandle {
 
   hipblasHandle_t& Get() {
     if (!handle_) {
-      auto handle = CreateHipblasHandle();
+      hipblasHandle_t handle = CreateHipblasHandle();
       hipblasSetPointerMode(handle, HIPBLAS_POINTER_MODE_DEVICE);
       handle_ = handle;
     }
