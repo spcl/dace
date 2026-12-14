@@ -199,9 +199,13 @@ class ExpandDotOpenBLAS(ExpandTransformation):
         dtype = desc_x.dtype.base_type
         veclen = desc_x.dtype.veclen
 
-        # There is no ?dot for complex data, which returns through ?dotu and ?dotc, nor for half precision
-        if desc_x.dtype.is_complex() or dtype == dace.dtypes.float16:
+        # This expansion emits ?dotu only
+        if node.conjugate and desc_x.dtype.is_complex():
             return ExpandDotPure.expansion(node, parent_state, parent_sdfg, n, **kwargs)
+        if desc_x.dtype.is_complex() or dtype == dace.dtypes.float16:
+            raise NotImplementedError(
+                f"Dot {node.label}: cblas has no ?dot for {dtype}, select the 'pure' implementation for this node"
+            )
 
         try:
             func, _, _ = blas_helpers.cublas_type_metadata(dtype)
@@ -211,10 +215,11 @@ class ExpandDotOpenBLAS(ExpandTransformation):
 
         func = func.lower() + "dot"
 
-        # ``cblas_?dot`` accumulates in the operand type; a wider accumulator needs the pure expansion.
         if node.accumulator_type is not None:
-            warnings.warn("CBLAS has no mixed-precision dot. Falling back to pure expansion")
-            return ExpandDotPure.expansion(node, parent_state, parent_sdfg, n, **kwargs)
+            raise NotImplementedError(
+                f"Dot {node.label}: cblas has no mixed-precision dot (accumulator_type={node.accumulator_type}), "
+                "select the 'pure' implementation for this node"
+            )
 
         n = n or node.n or sz
         if veclen != 1:
@@ -248,9 +253,13 @@ class ExpandDotCuBLAS(ExpandTransformation):
         dtype = desc_x.dtype.base_type
         veclen = desc_x.dtype.veclen
 
-        # There is no ?dot for complex data, which returns through ?dotu and ?dotc, nor for half precision
-        if desc_x.dtype.is_complex() or dtype == dace.dtypes.float16:
+        # This expansion emits ?dotu only
+        if node.conjugate and desc_x.dtype.is_complex():
             return ExpandDotPure.expansion(node, parent_state, parent_sdfg, n, **kwargs)
+        if desc_x.dtype.is_complex() or (dtype == dace.dtypes.float16 and node.accumulator_type is None):
+            raise NotImplementedError(
+                f"Dot {node.label}: cuBLAS has no ?dot for {dtype}, select the 'pure' implementation for this node"
+            )
 
         try:
             func, _, _ = blas_helpers.cublas_type_metadata(dtype)

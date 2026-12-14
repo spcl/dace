@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# Copyright 2019-2021 ETH Zurich and the DaCe authors. All rights reserved.
+# Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
 
 import numpy as np
 import pytest
@@ -111,6 +111,24 @@ def test_a_zero_scale_stays_zero():
     assert blas.Axpy("axpy", a=0).a == 0
 
 
+@pytest.mark.parametrize("implementation", ["OpenBLAS", "cuBLAS"])
+def test_an_integer_axpy_through_a_vendor_library_raises(implementation):
+    sdfg = dace.SDFG("axpy_int_" + implementation.lower())
+    for name in ("x", "y", "res"):
+        sdfg.add_array(name, [8], dace.int32)
+    state = sdfg.add_state()
+    node = blas.axpy.Axpy("axpy", a=2)
+    node.implementation = implementation
+    state.add_node(node)
+    state.add_edge(state.add_read("x"), None, node, "_x", Memlet("x"))
+    state.add_edge(state.add_read("y"), None, node, "_y", Memlet("y"))
+    state.add_edge(node, "_res", state.add_write("res"), None, Memlet("res"))
+    with pytest.raises(NotImplementedError, match="Type int not supported"):
+        sdfg.expand_library_nodes()
+
+
 if __name__ == "__main__":
     test_pure()
     test_a_zero_scale_stays_zero()
+    test_an_integer_axpy_through_a_vendor_library_raises("OpenBLAS")
+    test_an_integer_axpy_through_a_vendor_library_raises("cuBLAS")
