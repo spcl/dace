@@ -982,13 +982,9 @@ class RerollUnrolledLoops(ppl.Pass):
         """Splice each surviving merge tasklet to passthrough its one live input."""
         # Process merges in topological order (closer to the leaves first) so a
         # later merge sees its already-collapsed predecessors as direct edges.
-        try:
-            from dace.sdfg.utils import dfs_topological_sort
+        from dace.sdfg.utils import dfs_topological_sort
 
-            order = [n for n in dfs_topological_sort(state) if n in merges]
-        except Exception:
-            # ``merges`` is a set of NODE objects
-            order = sorted(merges, key=state.node_id)
+        order = [n for n in dfs_topological_sort(state) if n in merges]
         for m in order:
             if m not in state.nodes():
                 continue

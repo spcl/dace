@@ -34,13 +34,13 @@ testing = [
     "nbformat",
     "nbconvert",
     # Fortran-input SDFGs for tests/corpus (cloudsc, qe, velocity); its Fortran sources come from DACE_FORTRAN_ROOT.
-    "dace-fortran>=1.5.0",
+    "dace-fortran>=2.0.0a7",
     # Plotting the corpus perf results; analysis only, never imported by dace itself.
     "matplotlib",
 ]
 
 [project]
-name = "dace"
+name = "dace-extended"
 dynamic = ["version"]
 description = "Data-Centric Parallel Programming Framework"
 readme = "README.md"
@@ -101,7 +101,7 @@ nvml = ["nvidia-ml-py"]
 mlir = ["pymlir"]
 tensorflow = ["tensorflow"]
 # Alloy as the build (config compiler.build_plugin = alloy-speculative or alloy-profile); Alloy depends on a bare dace.
-alloy = ["alloy @ git+https://github.com/ThrudPrimrose/alloy.git@6b50b65cecbdc30a0879de3b89ca23bdf1973081 ; python_version >= '3.12'"]
+alloy = ["dace-alloy>=0.2.0 ; python_version >= '3.12'"]
 
 [project.scripts]
 dacelab = "dace.cli.dacelab:main"

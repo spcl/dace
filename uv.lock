@@ -28,19 +28,6 @@ wheels = [
 ]
 
 [[package]]
-name = "alloy"
-version = "0.0.1"
-source = { git = "https://github.com/ThrudPrimrose/alloy.git?rev=6b50b65cecbdc30a0879de3b89ca23bdf1973081#6b50b65cecbdc30a0879de3b89ca23bdf1973081" }
-dependencies = [
-    { name = "dace" },
-    { name = "numpy", version = "2.5.2", source = { registry = "https://pypi.org/simple" } },
-    { name = "pydantic" },
-    { name = "pydantic-core" },
-    { name = "sympy" },
-    { name = "tree-sitter-language-pack" },
-]
-
-[[package]]
 name = "annotated-doc"
 version = "0.0.5"
 source = { registry = "https://pypi.org/simple" }
@@ -925,7 +912,25 @@ wheels = [
 ]
 
 [[package]]
-name = "dace"
+name = "dace-alloy"
+version = "0.2.0"
+source = { registry = "https://pypi.org/simple" }
+dependencies = [
+    { name = "dace-extended" },
+    { name = "dace-relayout" },
+    { name = "numpy", version = "2.5.2", source = { registry = "https://pypi.org/simple" } },
+    { name = "pydantic" },
+    { name = "pydantic-core" },
+    { name = "sympy" },
+    { name = "tree-sitter-language-pack" },
+]
+sdist = { url = "https://files.pythonhosted.org/packages/e9/5e/702918b424d3c6d21231c216e761ff2f6ca63bc48366afef0e96665f93e5/dace_alloy-0.2.0.tar.gz", hash = "sha256:6705c1557304fe60036d5d4254d82b0414c0505d4822b74e7961547b2680c25e", size = 2978154, upload-time = "2026-12-11T14:51:21.779Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/28/86/9117f03d5c30b405c02daaa60002ad066908ae395febf70af787a55580ee/dace_alloy-0.2.0-py3-none-any.whl", hash = "sha256:dee448eab17f94617b064c8c896a02b4928a9690f52e450d13fa2509d16746ce", size = 2888506, upload-time = "2026-12-11T14:51:19.359Z" },
+]
+
+[[package]]
+name = "dace-extended"
 source = { editable = "." }
 dependencies = [
     { name = "astunparse" },
@@ -969,7 +974,7 @@ agent-openai = [
     { name = "pydantic" },
 ]
 alloy = [
-    { name = "alloy", marker = "python_full_version >= '3.12'" },
+    { name = "dace-alloy", marker = "python_full_version >= '3.12'" },
 ]
 cpuinfo = [
     { name = "py-cpuinfo" },
@@ -1075,13 +1080,13 @@ testing = [
 
 [package.metadata]
 requires-dist = [
-    { name = "alloy", marker = "python_full_version >= '3.12' and extra == 'alloy'", git = "https://github.com/ThrudPrimrose/alloy.git?rev=6b50b65cecbdc30a0879de3b89ca23bdf1973081" },
     { name = "anthropic", marker = "extra == 'agent'", specifier = ">=1.0" },
     { name = "anthropic", marker = "extra == 'agent-anthropic'", specifier = ">=1.0" },
     { name = "astunparse" },
     { name = "cmake" },
     { name = "cupy-cuda13x", marker = "extra == 'gpu'" },
     { name = "cutensor-cu13", marker = "extra == 'gpu'" },
+    { name = "dace-alloy", marker = "python_full_version >= '3.12' and extra == 'alloy'", specifier = ">=0.2.0" },
     { name = "dill" },
     { name = "ipython", marker = "extra == 'jupyter'" },
     { name = "islpy" },
@@ -1126,7 +1131,7 @@ provides-extras = ["ml", "mpi", "gpu", "agent-anthropic", "agent-openai", "agent
 dev = [
     { name = "click" },
     { name = "coverage" },
-    { name = "dace-fortran", specifier = ">=1.5.0" },
+    { name = "dace-fortran", specifier = ">=2.0.0a7" },
     { name = "ipykernel" },
     { name = "jinja2", specifier = "<3.2.0" },
     { name = "matplotlib" },
@@ -1165,7 +1170,7 @@ ml-testing = [
 testing = [
     { name = "click" },
     { name = "coverage" },
-    { name = "dace-fortran", specifier = ">=1.5.0" },
+    { name = "dace-fortran", specifier = ">=2.0.0a7" },
     { name = "ipykernel" },
     { name = "matplotlib" },
     { name = "nbconvert" },
@@ -1179,10 +1184,9 @@ testing = [
 
 [[package]]
 name = "dace-fortran"
-version = "1.5.0"
+version = "2.0.0a7"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
-    { name = "dace" },
     { name = "fparser" },
     { name = "nanobind" },
     { name = "networkx", version = "3.4.2", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.11'" },
@@ -1192,9 +1196,25 @@ dependencies = [
     { name = "numpy", version = "2.4.6", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version == '3.11.*'" },
     { name = "numpy", version = "2.5.2", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version >= '3.12'" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/df/b8/c79702eb71b529d34591a39db5202fdc50c816fae700449b2a78f1e14ad2/dace_fortran-1.5.0.tar.gz", hash = "sha256:6d79ae2152d34636c7c3f5ae46e91b3178485470f14de55c6c7ce4d2b48e1de5", size = 1028585, upload-time = "2026-12-13T09:04:11.59Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/24/19/d17fbf3fcb330cee1baf9ee3578a55ec7932b4c264abfe901b86a54caf51/dace_fortran-2.0.0a7.tar.gz", hash = "sha256:6893bf9a2162e94c618a03c3d8a5e776bf55162744f069652311b565e29ea5e9", size = 1055771, upload-time = "2026-12-13T14:46:33.499Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/76/e5/5c80c82902184c52644b82666fce94bb75df6d63efab5f4f4a4f65fa0bbb/dace_fortran-1.5.0-py3-none-any.whl", hash = "sha256:649c429c6e5c52f79ce8bb1a7b708281ccfe00fa992216e41db517c2242c3e85", size = 1092165, upload-time = "2026-12-13T09:04:09.869Z" },
+    { url = "https://files.pythonhosted.org/packages/f4/12/d5928cd2325c8cfd9555250c02ffc057d4a5a2fd028130cc1983f7279fd4/dace_fortran-2.0.0a7-py3-none-any.whl", hash = "sha256:cbe4f09973bb4260eecb26d925a3bc34d76e0468c211efb9c5c7e02065f3d88a", size = 1119541, upload-time = "2026-12-13T14:46:31.188Z" },
+]
+
+[[package]]
+name = "dace-relayout"
+version = "0.3.0"
+source = { registry = "https://pypi.org/simple" }
+dependencies = [
+    { name = "dace-extended" },
+    { name = "islpy" },
+    { name = "numpy", version = "2.5.2", source = { registry = "https://pypi.org/simple" } },
+    { name = "pydantic" },
+    { name = "z3-solver" },
+]
+sdist = { url = "https://files.pythonhosted.org/packages/08/a1/74aeeee08211a0cd02fee1ef31380d3ead1cb3d00e96bf39964cfff176e0/dace_relayout-0.3.0.tar.gz", hash = "sha256:37752acab231000ac03f5dbb7fe0cc02dde11ebce9186e22c5f8dde1909dc275", size = 4896871, upload-time = "2026-12-12T21:14:10.581Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/33/5b/e1b4f6ef6588afe83529557c819c4143eb42f410dd96f220f1c7e671c949/dace_relayout-0.3.0-py3-none-any.whl", hash = "sha256:fa287918d5e273ad2584db5dde75cd80d51c72d636f6d9bcae49f2c5be3f2800", size = 244791, upload-time = "2026-12-12T21:14:08.641Z" },
 ]
 
 [[package]]
