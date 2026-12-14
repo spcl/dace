@@ -273,7 +273,7 @@ def _through_symbol_mapping(subset: subsets.Subset, nsdfg_node: nodes.NestedSDFG
     return outer
 
 
-def nested_writes_iter_indexed(nsdfg_node, conn, itersym, a, b, step, span, start, varying: set[str]) -> bool:
+def _nested_writes_iter_indexed(nsdfg_node, conn, itersym, a, b, step, span, start, varying: set[str]) -> bool:
     """Whether every write to ``conn``'s array INSIDE ``nsdfg_node`` is indexed by the (mapped)
     iteration variable.
 
@@ -312,7 +312,7 @@ def nested_writes_iter_indexed(nsdfg_node, conn, itersym, a, b, step, span, star
                 if e.data is None or e.data.wcr is not None:
                     return False
                 if isinstance(e.src, nodes.NestedSDFG):
-                    if not nested_writes_iter_indexed(e.src, e.src_conn, itersym, a, b, step, span, start, varying):
+                    if not _nested_writes_iter_indexed(e.src, e.src_conn, itersym, a, b, step, span, start, varying):
                         return False
                     found = True
                     continue
@@ -683,7 +683,7 @@ def _nested_reads_match_writes(nsdfg_node, conn, itersym, a, b, step, writes, st
     """Whether every read of ``conn``'s array INSIDE ``nsdfg_node`` matches the SAME ``a*i+b``
     pattern as the writes, or is loop-invariant.
 
-    Companion of :func:`nested_writes_iter_indexed`, which only proves write UNIQUENESS. A
+    Companion of :func:`_nested_writes_iter_indexed`, which only proves write UNIQUENESS. A
     loop-carried READ at a DIFFERENT iter-indexed position (``a[i] = ... + a[i+1] * ...``) still
     races: iteration ``i`` reads ``a[i+1]`` while ``i+1`` writes it. Conservative: each inner read
     must match ``a*i+b`` OR be loop-invariant (no outer ``itersym``). Nested NestedSDFGs recurse.
@@ -698,7 +698,7 @@ def _nested_reads_match_writes(nsdfg_node, conn, itersym, a, b, step, writes, st
             if dn.data != conn or state.out_degree(dn) == 0:
                 continue
             for e in state.out_edges(dn):
-                # Empty memlets are ordering edges, not reads; see nested_writes_iter_indexed.
+                # Empty memlets are ordering edges, not reads; see _nested_writes_iter_indexed.
                 if e.data is None or e.data.is_empty():
                     continue
                 if isinstance(e.dst, nodes.NestedSDFG):
@@ -1142,7 +1142,7 @@ def write_refusal(
         # NestedSDFG body propagates a whole-array external write hiding an
         # inner per-iteration write; look past the connector.
         if not ok and isinstance(e.src, nodes.NestedSDFG):
-            ok = nested_writes_iter_indexed(e.src, e.src_conn, itersym, a, b, step, end - start, start, varying)
+            ok = _nested_writes_iter_indexed(e.src, e.src_conn, itersym, a, b, step, end - start, start, varying)
             # NSDFG descent only proves WRITE uniqueness. A carried READ at a
             # DIFFERENT iter position (``a[i+1]`` while writing ``a[i]``) is a
             # forward/backward dependence that races. Require every inner read

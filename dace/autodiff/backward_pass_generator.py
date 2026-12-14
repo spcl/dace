@@ -305,7 +305,7 @@ class BackwardPassGenerator:
         """Map each state in the SDFG to views that indicate what to differentiate."""
         self._find_subgraph_to_differentiate()
         # Expand until there is nothing left to expand
-        while self.expand_nodes():
+        while self._expand_nodes():
             # Nodes have been expanded again on the expanded graph; recalculate the forward graph
             self._find_subgraph_to_differentiate()
 
@@ -642,7 +642,7 @@ class BackwardPassGenerator:
 
         return False
 
-    def zero_out_gradient(self, forward_state: SDFGState, forward_node: nodes.AccessNode, memlet: Memlet) -> None:
+    def _zero_out_gradient(self, forward_state: SDFGState, forward_node: nodes.AccessNode, memlet: Memlet) -> None:
         """
         Zero out gradients for overwritten arrays in the forward pass.
 
@@ -1287,7 +1287,7 @@ class BackwardPassGenerator:
                 f" but the source (inputs or outputs) was not specified correctly"
             )
 
-    def expand_nodes(self) -> bool:
+    def _expand_nodes(self) -> bool:
         """Expand all library nodes in the sdfg to pure implementations.
 
         Returns whether something was expanded.
@@ -1675,7 +1675,9 @@ class BackwardPassGenerator:
 
                             # We need to zero out the same memlet accesses in the backward pass
                             if zero_out:
-                                self.zero_out_gradient(forward_state=forward_state, forward_node=node, memlet=edge.data)
+                                self._zero_out_gradient(
+                                    forward_state=forward_state, forward_node=node, memlet=edge.data
+                                )
 
                 # Cleanup of isolated nodes
                 # We will have an isolated node if it is not connected to any other node in the state view

@@ -400,7 +400,7 @@ class DefaultSoftmaxBackward(BackwardImplementation):
         return result_node, result
 
 
-def find_map_by_param(sdfg: dace.SDFG, pname: str) -> dace.nodes.MapEntry:
+def _find_map_by_param(sdfg: dace.SDFG, pname: str) -> dace.nodes.MapEntry:
     """Find the first map entry node by the given parameter name.
 
     :param sdfg: The SDFG to search.
