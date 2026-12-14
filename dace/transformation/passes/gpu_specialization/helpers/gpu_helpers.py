@@ -3,9 +3,8 @@
 
 from enum import Enum
 
-import networkx as nx
-
 from dace import dtypes
+from dace import graphlib as nx
 from dace.libraries.standard.helper import CURRENT_STREAM_NAME
 from dace.libraries.standard.nodes.copy import CopyLibraryNode
 from dace.libraries.standard.nodes.fill import FillLibraryNode
@@ -152,6 +151,8 @@ class NodeKind(Enum):
     NEUTRAL = 0
     GPU = 1
     CPU = 2
+    #: Holds both GPU and host work. :class:`SplitStateByGPUClass` splits such states into single-kind ones; a root
+    #: block still ``MIXED`` after it waits inside itself, by the per-component rule on stream 0
     MIXED = 3
 
 

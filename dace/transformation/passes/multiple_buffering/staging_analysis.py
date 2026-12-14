@@ -9,9 +9,8 @@ iteration computes. Its copies can therefore run ahead of the rest of the body, 
 
 import dataclasses
 
-import networkx as nx
-
 from dace import SDFG, SDFGState, data
+from dace import graphlib as nx
 from dace.libraries.standard.nodes.copy.node import CopyLibraryNode
 from dace.memlet import Memlet
 from dace.sdfg import nodes

@@ -9,9 +9,8 @@ import warnings
 from collections import defaultdict
 from typing import TYPE_CHECKING, Any
 
-import networkx as nx
-
 from dace import dtypes, subsets, symbolic
+from dace import graphlib as nx
 from dace import subsets as sbs
 from dace.dtypes import DebugInfo
 

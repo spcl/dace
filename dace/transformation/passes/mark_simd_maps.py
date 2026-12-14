@@ -4,9 +4,8 @@
 from dataclasses import dataclass
 from typing import Any
 
-import networkx as nx
-
 from dace import SDFG, dtypes, properties, symbolic
+from dace import graphlib as nx
 from dace.frontend import operations
 from dace.sdfg import nodes
 from dace.sdfg.infer_types import map_scope_carries_dependency

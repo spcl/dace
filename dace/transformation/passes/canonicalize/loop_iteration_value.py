@@ -11,6 +11,7 @@ from sympy.core.function import AppliedUndef
 
 from dace import SDFG, dtypes, subsets, symbolic
 from dace import data as dt
+from dace import graphlib as nx
 from dace import memlet as mm
 from dace.sdfg import nodes
 from dace.sdfg.graph import MultiConnectorEdge
@@ -535,22 +536,12 @@ class StateValues:
     def nearest_upstream_stores(self, node: nodes.AccessNode) -> list[nodes.AccessNode]:
         """The access nodes of ``node``'s container upstream of it in the state's dataflow that are stored into, less those upstream of another such node."""
 
-        def ancestors(start: nodes.Node) -> set[nodes.Node]:
-            seen: set[nodes.Node] = set()
-            stack = [e.src for e in self.state.in_edges(start)]
-            while stack:
-                current = stack.pop()
-                if current not in seen:
-                    seen.add(current)
-                    stack.extend(e.src for e in self.state.in_edges(current))
-            return seen
-
         stores = [
             n
-            for n in ancestors(node)
+            for n in nx.ancestors(self.state.nx, node)
             if isinstance(n, nodes.AccessNode) and n.data == node.data and value_edges(self.state.in_edges(n))
         ]
-        shadowed = set().union(*(ancestors(n) for n in stores)) if stores else set()
+        shadowed = set().union(*(nx.ancestors(self.state.nx, n) for n in stores)) if stores else set()
         return [n for n in stores if n not in shadowed]
 
     def tasklet_value(
