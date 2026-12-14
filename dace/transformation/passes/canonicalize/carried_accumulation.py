@@ -12,7 +12,7 @@ from dace.transformation.interstate.loop_to_map import Refusal
 from dace.transformation.passes.analysis import loop_analysis
 from dace.transformation.passes.canonicalize.value_forwarding import ForwardValues
 from dace.transformation.passes.loop_to_reduce import only_read_modify_written
-from dace.transformation.passes.parallelization.parallelize_loops import rescuing_wcr
+from dace.transformation.passes.parallelization.parallelize_loops import LoopProbes, rescuing_wcr
 
 
 def updated_in_state(state: SDFGState) -> set[str]:
@@ -123,6 +123,8 @@ class CarriedAccumulationToWCR(ppl.Pass):
         """:returns: how many updates became WCR, or ``None`` if none."""
         ForwardValues().apply_pass(sdfg, {})
         converted = 0
+        # Probes of one unchanged graph share their analysis; a conversion forgets its SDFG
+        probes = LoopProbes()
         for owner in sdfg.all_sdfgs_recursive():
             per_state: dict[SDFGState, set[str]] = {}
             for loop in [r for r in owner.all_control_flow_regions() if isinstance(r, LoopRegion)]:
@@ -139,10 +141,12 @@ class CarriedAccumulationToWCR(ppl.Pass):
                         and writes_move_with_the_iteration(loop, r.container)
                         and only_read_modify_written(loop, r.container)
                     ),
+                    probes,
                 )
                 if not names or not all_convertible(loop, names):
                     continue
                 for name in sorted(names):
                     converted += convert_updates(loop, name)
+                probes.forget(owner)
                 per_state.clear()
         return converted or None
