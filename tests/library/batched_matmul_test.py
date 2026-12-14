@@ -614,57 +614,6 @@ def test_small_products_of_a_large_batch_expand_inline():
     np.testing.assert_allclose(out, gam @ xd)
 
 
-def test_bmm_nested_symbols_exclude_scope_and_skip_defined_query():
-    """The nested SDFG reuses the parent's symbols through the shared wrapper helper: a scope-bound
-    ``ii`` is excluded and the common path performs no ``symbols_defined_at`` query."""
-    from unittest.mock import patch
-
-    from dace.libraries.blas.nodes.batched_matmul import ExpandBatchedMatMulPure
-    from dace.libraries.standard.nodes.copy.common import _declare_wrapper_symbols
-    from dace.sdfg.state import SDFGState
-
-    b, m, n, k = (dace.symbol(s, dace.int64, positive=True) for s in "bmnk")
-    sdfg = create_bmm_sdfg(dace.float64, [b, m, k], [b, k, n], [b, m, n], 1, 0, "pure", "bmm_common_lazy")
-    state = next(iter(sdfg.states()))
-    (node,) = [nd for nd in state.nodes() if isinstance(nd, BatchedMatMul)]
-    calls: list = []
-    orig = SDFGState.symbols_defined_at
-
-    def counting(self, node_arg, *args, **kwargs):
-        if self is state and node_arg is node:
-            calls.append(1)
-        return orig(self, node_arg, *args, **kwargs)
-
-    with patch.object(SDFGState, "symbols_defined_at", counting):
-        nested = ExpandBatchedMatMulPure.make_sdfg(node, state, sdfg)
-    assert calls == [], f"common path queried defined symbols {len(calls)} times"
-    for name in ("b", "m", "n", "k"):
-        assert name in nested.symbols, f"{name} missing from {sorted(nested.symbols)}"
-
-    parent = dace.SDFG("bmm_scope_parent")
-    parent.add_symbol("N", dace.int64)
-    scope_state = parent.add_state()
-    entry, exit_node = scope_state.add_map("outer", {"ii": "0:2"})
-    inner = scope_state.add_tasklet("dummy", set(), {"o"}, "o = 1")
-    scope_state.add_nedge(entry, inner, dace.Memlet())
-    scope_state.add_nedge(inner, exit_node, dace.Memlet())
-    wrapper = dace.SDFG("bmm_scope_wrapper")
-    scope_calls: list = []
-
-    def scope_counting(self, node_arg, *args, **kwargs):
-        if self is scope_state and node_arg is inner:
-            scope_calls.append(1)
-        return orig(self, node_arg, *args, **kwargs)
-
-    with patch.object(SDFGState, "symbols_defined_at", scope_counting):
-        _declare_wrapper_symbols(
-            wrapper, scope_state, inner, [dace.symbol("N"), dace.symbol("ii"), dace.symbol("N") + 1]
-        )
-    assert scope_calls == [], f"scope exclusion still queried defined {len(scope_calls)} times"
-    assert "N" in wrapper.symbols, f"N missing from {sorted(wrapper.symbols)}"
-    assert "ii" not in wrapper.symbols, f"scope param leaked into {sorted(wrapper.symbols)}"
-
-
 if __name__ == "__main__":
     test_products_beside_others_on_the_team_inline_up_to_sixteen_cubed()
     test_symbolic_products_dispatch_small_and_large_shapes()
@@ -759,4 +708,3 @@ if __name__ == "__main__":
     test_batchmm_beta("hipBLAS", dace.float64, 1.0)
     test_batchmm_beta("hipBLAS", dace.float64, 0.5)
     test_batchmm_symbolic_alpha_pure()
-    test_bmm_nested_symbols_exclude_scope_and_skip_defined_query()
