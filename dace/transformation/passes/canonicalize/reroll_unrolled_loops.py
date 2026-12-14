@@ -709,16 +709,7 @@ class RerollUnrolledLoops(ppl.Pass):
 
     def _topological_index(self, state: SDFGState) -> dict[int, int]:
         """Position of every node of ``state`` in a topological order, by node id."""
-        try:
-            order = list(sdutil.dfs_topological_sort(state))
-        except Exception:
-            order = []
-        idx: dict[int, int] = {}
-        for n in order:
-            idx.setdefault(state.node_id(n), len(idx))
-        for n in state.nodes():
-            idx.setdefault(state.node_id(n), len(idx))
-        return idx
+        return {state.node_id(n): i for i, n in enumerate(sdutil.dfs_topological_sort(state))}
 
     def _value_components(
         self, states: list[SDFGState], cut: list[dict[nodes.Node, None]]
