@@ -36,6 +36,7 @@ from dace.transformation.passes.parallelization.parallelize_loops import (
     LoopProbes,
     loop_parallelizes,
     parallelize_loop,
+    probes_of,
     rescuing_wcr,
 )
 from dace.transformation.transformation import explicit_cf_compatible
@@ -678,10 +679,9 @@ class VersionUnderPremises(ppl.Pass):
 
     def apply_pass(self, sdfg: SDFG, pipeline_results: dict[str, Any]) -> int | None:
         """:returns: how many loops were versioned, or ``None`` if none were."""
-        del pipeline_results
         versioned = 0
         # Probes of one unchanged graph share their analysis and verdicts; every change forgets its SDFG
-        probes = LoopProbes()
+        probes = probes_of(pipeline_results)
         # Declared corner nests interchange without a check, even when guards are off.
         if self.columns:
             for sd in sdfg.all_sdfgs_recursive():

@@ -482,12 +482,12 @@ class LevelScheduledLoops(ppl.Pass):
         """:returns: how many loops were versioned, or ``None`` if none were."""
         from dace.transformation.interstate.loop_to_map import LoopLift
         from dace.transformation.passes.loop_specialization import specialize_loop_under_condition
-        from dace.transformation.passes.parallelization.parallelize_loops import LoopProbes, parallelize_loop
+        from dace.transformation.passes.parallelization.parallelize_loops import parallelize_loop, probes_of
 
         guards = Config.get_bool("optimizer", "canonicalization", "guards")
         lifted = 0
         # Probes of one unchanged graph share their analysis and verdicts; every versioning forgets its SDFG
-        probes = LoopProbes()
+        probes = probes_of(pipeline_results)
         for region in list(sdfg.all_control_flow_regions()):
             if not isinstance(region, LoopRegion) or region.sdfg is not sdfg or LevelLoop(region).segment() is None:
                 continue

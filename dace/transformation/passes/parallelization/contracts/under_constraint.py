@@ -56,7 +56,12 @@ from dace.transformation.passes.loop_specialization import (
     invariant_host,
     specialize_loop_under_condition,
 )
-from dace.transformation.passes.parallelization.parallelize_loops import REFUSALS, LoopProbes, parallelize_loop
+from dace.transformation.passes.parallelization.parallelize_loops import (
+    REFUSALS,
+    LoopProbes,
+    parallelize_loop,
+    probes_of,
+)
 from dace.transformation.passes.symbol_propagation import consistent_bindings, resolve_bindings
 from dace.transformation.transformation import explicit_cf_compatible
 
@@ -170,7 +175,7 @@ class ParallelizeUnderConstraint(ppl.Pass):
         """
         refusals = pipeline_results.get(REFUSALS)
         # Probes of one unchanged graph share their analysis and verdicts; every specialization forgets its SDFG
-        probes = LoopProbes()
+        probes = probes_of(pipeline_results)
 
         specialized = 0
         # (host block, pointer, range) -> the symbol holding that pointer check's result, shared by every loop
