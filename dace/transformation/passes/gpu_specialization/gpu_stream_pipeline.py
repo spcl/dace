@@ -30,6 +30,7 @@ reuses, by file:
 - ``gpu_stream_wiring.py``: the stream array and connector chains, which every strategy shares unchanged.
 """
 
+from collections.abc import Callable
 from enum import Enum
 
 from dace.config import Config
@@ -52,7 +53,7 @@ class GPUStreamScheduler(Enum):
 
     def build(self) -> GPUStreamSchedulingStrategy:
         """A new instance of the strategy."""
-        factories = {
+        factories: dict[GPUStreamScheduler, Callable[[], GPUStreamSchedulingStrategy]] = {
             GPUStreamScheduler.AUTO: AutoGPUStreamScheduler,
             GPUStreamScheduler.PER_STATE: per_state_stream_scheduler,
             GPUStreamScheduler.PER_COMPONENT: PerComponentGPUStreamScheduler,
