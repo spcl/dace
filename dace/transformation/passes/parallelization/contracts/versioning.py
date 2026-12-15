@@ -3411,9 +3411,12 @@ class PremisePass(ppl.Pass):
 
     def apply_pass(self, sdfg: SDFG, pipeline_results: dict[str, Any]) -> int | None:
         """:returns: how many loops were versioned or lifted, or ``None`` if none were."""
-        # Declared nests need no check: the row's declared lift runs first.
+        context = self.context(pipeline_results)
+        # Declared nests need no check: the row's declared lift runs first, and the session forgets what it changed.
         versioned = lift_declared(sdfg, self.contract.declared) if self.contract.declared is not None else 0
-        versioned += version_loops(sdfg, self.contract, self.context(pipeline_results))
+        if versioned:
+            context.session.forget(sdfg)
+        versioned += version_loops(sdfg, self.contract, context)
         return versioned or None
 
 

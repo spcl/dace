@@ -13,6 +13,8 @@ from dace.symbolic import Premise, PremiseKind
 from dace.transformation.interstate.move_loop_into_map import MoveLoopIntoMap
 from dace.transformation.passes.canonicalize.finalize import finalize_for_target, offload_to_gpu
 from dace.transformation.passes.canonicalize.pipeline import canonicalize
+from dace.transformation.passes.parallelization.contracts.versioning import VersionUnderColumnPremises
+from dace.transformation.passes.parallelization.parallelize_loops import ParallelizeLoops, ProbeSession, probes_of
 
 E = dace.symbol("E")
 N = dace.symbol("N")
@@ -179,6 +181,26 @@ def test_a_corner_loop_does_not_move_into_a_map_storing_through_its_column():
     assert not MoveLoopIntoMap.can_be_applied_to(corner.sdfg, loop=corner)
 
 
+def test_the_shared_probes_after_a_declared_lift_answer_as_fresh_ones():
+    # Reproducer: the declared lift mapped and pinned corner nests in place without telling the shared probe session,
+    # so it kept answering from the sweep's record: a pinned corner loop still refused on its scatter, and the time
+    # loop on a store the lift had turned into a map.
+    sdfg = dace.program(facts={"nodelist": COLUMN})(two_scatters).to_sdfg(simplify=True)
+    with dace.config.temporary_config():
+        dace.Config.set("optimizer", "canonicalization", "guards", value=False)
+        canonicalize(sdfg, target="cpu", validate=True, validate_all=False, stages=STAGES[:-1])
+    results: dict = {}
+    ParallelizeLoops().apply_pass(sdfg, results)
+    session = probes_of(results)
+    assert VersionUnderColumnPremises().apply_pass(sdfg, results) == 2
+    for loop in loops(sdfg):
+        shared, fresh = session.verdict(loop), ProbeSession().verdict(loop)
+        assert (shared.accepted, shared.refusal and shared.refusal.kind) == (
+            fresh.accepted,
+            fresh.refusal and fresh.refusal.kind,
+        ), loop.label
+
+
 if __name__ == "__main__":
     test_a_column_injective_fact_holds_of_a_two_dimensional_table_and_serializes()
     test_the_declared_fact_runs_the_corner_loop_outside_and_maps_each_corner()
@@ -187,3 +209,4 @@ if __name__ == "__main__":
     test_the_guarded_scatter_runs_on_the_gpu_with_more_rows_than_a_grid_spans_in_y()
     test_canonicalize_keeps_each_corner_a_plain_store_map_inside_the_pinned_corner_loop()
     test_a_corner_loop_does_not_move_into_a_map_storing_through_its_column()
+    test_the_shared_probes_after_a_declared_lift_answer_as_fresh_ones()
