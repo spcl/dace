@@ -1663,12 +1663,14 @@ def writes_whole_array(state: SDFGState, edge: Edge[Memlet], desc: dt.Data) -> b
         if not into_view or not all(writes_whole_array(state, e, view) for e in into_view):
             return False
     # A map exit's subset is the hull of every write joining it (a ring of boundary writes spans the whole grid):
-    # one write, propagated alone through its maps, must cover the extent.
+    # one write, propagated alone through its maps, must cover the extent, and its volume must fill that subset
+    # (``aa[i, i]`` over a map is ``aa[0:N, 0:N]`` with volume N).
     if isinstance(edge.src, nd.ExitNode):
+        alone = [propagated_alone(state, leaf) for leaf in state.memlet_tree(edge).leaves() if not leaf.data.is_empty()]
         return any(
-            covers_full_extent(propagated_alone(state, leaf).subset, desc)
-            for leaf in state.memlet_tree(edge).leaves()
-            if not leaf.data.is_empty()
+            symbolic.provably_equal(memlet.volume, memlet.subset.num_elements())
+            and covers_full_extent(memlet.subset, desc)
+            for memlet in alone
         )
     return covers_full_extent(edge.data.get_dst_subset(edge, state), desc)
 
