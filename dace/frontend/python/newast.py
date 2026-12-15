@@ -57,7 +57,7 @@ from dace.sdfg.state import (
     NamedRegion,
     SymbolResolver,
 )
-from dace.sdfg.symbol_repo import interstate_bound_names, scope_bound_names
+from dace.sdfg.symbol_repo import interstate_bound_names, relation_names, scope_bound_names
 from dace.sdfg.type_inference import infer_iteration_symbol_type
 from dace.symbolic import inequal_symbols, pystr_to_symbolic
 from dace.utils import until
@@ -196,6 +196,25 @@ def asserted_relations(test: ast.expr) -> list[symbolic.Relation] | None:
             return None
         found.append(relation)
     return found
+
+
+def lift_divisibility(pv: "ProgramVisitor", sdfg: SDFG, mapping: dict[str, Any]) -> None:
+    """The callee ``sdfg``'s divisibility relations, over the caller's symbols through ``mapping``, become the caller's:
+    the call is valid only where they hold (a reshape of ``C`` into ``(2, C // 2)`` needs 2 | C), and inlining the
+    callee would otherwise drop them. Only for a call the caller always makes, over symbols it never reassigns."""
+    # shortcut: a call under a branch or in a loop body may never run, so its relations stay the callee's own
+    region = pv.cfg_target
+    while region is not pv.sdfg:
+        if isinstance(region, (LoopRegion, ConditionalBlock)):
+            return
+        region = region.parent_graph
+    stable = pv.sdfg.symbols.keys() - interstate_bound_names(pv.sdfg)
+    for relation in sdfg.symbol_repo.params.relations:
+        if relation.kind is not symbolic.RelationKind.DIVIDES:
+            continue
+        lifted = relation.replaced(mapping)
+        if relation_names(lifted) <= stable:
+            pv.sdfg.add_symbol_relation(lifted)
 
 
 def check_extent_equalities(pv: "ProgramVisitor", node: ast.Call, sdfg: SDFG, mapping: dict[str, Any]) -> None:
@@ -5012,6 +5031,7 @@ class ProgramVisitor(ExtNodeVisitor):
         except ValueError as ex:
             raise DaceSyntaxError(self, node, str(ex))
         check_extent_equalities(self, node, sdfg, mapping)
+        lift_divisibility(self, sdfg, mapping)
         # The check may have spelled an extent symbol out of the callee.
         symbols = sdfg.used_symbols(all_symbols=False)
         if len(mapping) == 0:  # Default to same-symbol mapping
