@@ -193,6 +193,18 @@ def test_a_floored_midpoint_index_calls_the_dialect_floor():
     assert np.array_equal(out.get(), np.clip(np.searchsorted(grid, x, side="right") - 1, 0, 62))
 
 
+# Reproducer: ``hi = (lo + hi) // 2`` reached the Triton kernel as ``PyFloor(lo + hi, 2)`` ("PyFloor is not defined")
+def test_a_floor_division_in_a_tasklet_is_spelled_by_the_dialect():
+    sdfg = bisect_rows.to_sdfg(simplify=True)
+    canonicalize(sdfg, target="gpu")
+    offload_to_gpu(sdfg, tile_programs=True)
+
+    with triton_backend():
+        source = sdfg.generate_code()[0].clean_code
+
+    assert "PyFloor" not in source and "tile_py_floor(lo + hi, 2)" in source
+
+
 @dace.program
 def fill_infinite(a: dace.float64[N], out: dace.float64[N]):
     for i in range(N):
@@ -1337,6 +1349,7 @@ if __name__ == "__main__":
     test_a_map_body_of_one_pass_through_array_is_not_nested()
     test_a_map_copying_a_column_per_iteration_stays_scalar()
     test_a_floored_midpoint_index_calls_the_dialect_floor()
+    test_a_floor_division_in_a_tasklet_is_spelled_by_the_dialect()
     test_an_infinite_store_spells_infinity_as_a_literal(False)
     test_an_infinite_store_spells_infinity_as_a_literal(True)
     test_a_floor_of_a_value_calls_the_dialect_floor(False)

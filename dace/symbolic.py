@@ -4517,11 +4517,12 @@ TILE_HELPERS = (
 #: The integer helpers: floored and ceiled division, floored and truncating modulo. A tile DSL has no truncating
 #: division: a truncating ``int_floor`` prints as ``py_floor`` where the facts prove the two agree, else it is refused.
 TILE_INTEGER_HELPERS = ("py_floor", "int_ceil", "py_mod", "c_mod")
-#: The other spellings of a helper: SymPy's and the frontends' names of the floored modulo, and Fortran's truncating
-#: MOD.
+#: The other spellings of a helper: SymPy's and the frontends' names of the floored modulo and division, and Fortran's
+#: truncating MOD.
 TILE_HELPER_ALIASES = {
     "Mod": "py_mod",
     "PyMod": "py_mod",
+    "PyFloor": "py_floor",
     "FtnModulo": "py_mod",
     "CMod": "c_mod",
     "FtnMod": "c_mod",
