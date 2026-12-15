@@ -208,6 +208,20 @@ def test_a_complex_buffer_of_one_element_splits_into_a_value_per_part():
     np.testing.assert_allclose(b.get(), a * 2 + 1j, rtol=1e-12)
 
 
+# Reproducer: the sum of 70 products came out as one tile's partial (3.08 for 77.49): the map the gate left scalar added into
+# ``total`` by a racing load-add-store of each part, which the nest pass had lowered from the conflict resolution
+def test_a_pair_accumulator_in_a_scalar_map_adds_each_part_atomically():
+    sdfg = triton_program(complex_sum)
+
+    with (
+        dace.config.set_temporary("compiler", "backend", value="python"),
+        dace.config.set_temporary("compiler", "python", "tile_dialect", value="triton"),
+    ):
+        source = "\n".join(code.clean_code for code in sdfg.generate_code())
+
+    assert "tl.atomic_add(total" in source and "tl.store(total" not in source
+
+
 @pytest.mark.gpu
 @pytest.mark.tile
 @pytest.mark.triton
@@ -600,6 +614,7 @@ if __name__ == "__main__":
     test_a_complex_element_a_kernel_adds_outside_its_tiles_is_added_part_by_part()
     test_a_tile_dsl_without_split_and_join_refuses_a_pair_tile("cutile")
     test_a_tile_dsl_without_split_and_join_refuses_a_pair_tile("tilelang")
+    test_a_pair_accumulator_in_a_scalar_map_adds_each_part_atomically()
     test_a_complex_sum_reduction_accumulates_both_components()
     test_a_complex_matmul_runs_as_four_real_products()
     test_library_calls_on_complex_data_run_as_array_calls_over_the_pairs(False)
