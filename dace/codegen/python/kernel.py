@@ -1342,7 +1342,7 @@ class TileStatement:
         than 1 are the lanes of the tile, in order. A one-wide tile dim has no such dim; its lane, always 0, is added
         to the last index for the shape."""
         desc = self.sdfg.arrays[name]
-        widths, lane, indices = self.lanes(), 0, []
+        widths, lane, indices, added = self.lanes(), 0, [], []
         for (begin, end, step), offset in zip(subset.ndrange(), desc.offset):
             index = tile_expr(self.dialect, begin + offset)
             if (end - begin + 1) != 1:
@@ -1351,12 +1351,15 @@ class TileStatement:
                 index = f"{index} + {self.dialect.lane(widths, lane)}" + (
                     "" if step == 1 else f" * {tile_expr(self.dialect, step)}"
                 )
+                added.append(lane)
                 lane += 1
             indices.append(index)
         # A pointer is a tile whenever its value is (Triton refuses a tile value through a scalar pointer), so the
-        # lanes of a tile of one lane are added to the last index even in a one-dim tile
+        # lanes of a one-wide tile dim no window dim took are added to the last index even in a one-dim tile
         if indices:
-            indices[-1] += "".join(f" + {self.dialect.lane(widths, d)}" for d in range(len(widths)) if widths[d] == 1)
+            indices[-1] += "".join(
+                f" + {self.dialect.lane(widths, d)}" for d in range(len(widths)) if widths[d] == 1 and d not in added
+            )
         return Element(indices, [tile_expr(self.dialect, stride) for stride in desc.strides], tile=True)
 
     def masked_copy(self) -> None:
