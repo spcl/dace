@@ -5,12 +5,15 @@ Each shape below used to be found only after tiling began (an access with no til
 restoring a snapshot of the SDFG. They are now found on the graph as it enters, and the run keeps the kernel correct.
 """
 
+from unittest import mock
+
 import numpy as np
 import pytest
 
 import dace
 from dace.transformation.passes.vectorization.config import VectorizeConfig
 from dace.transformation.passes.vectorization.enums import ISA
+from dace.transformation.passes.vectorization.utils import pass_invariants, tile_access
 from dace.transformation.passes.vectorization.utils.map_predicates import NO_VECTORIZE_MARKER
 from dace.transformation.passes.vectorization.vectorize_multi_dim import (
     AssertNoUnsplattableAccesses,
@@ -85,8 +88,48 @@ def test_an_indexed_arm_runs_correct_through_the_vectorizer():
     np.testing.assert_array_equal(b, np.where(c > 0, a, v[k]))
 
 
+def sum_of_two() -> dace.SDFG:
+    """``for i in map(0:N): C[i] = A[i] + B[i]``: three data edges in one map body."""
+    sdfg = dace.SDFG("sum_of_two")
+    for name in "ABC":
+        sdfg.add_array(name, [N], dace.float64)
+    state = sdfg.add_state()
+    entry, exit_ = state.add_map("m", {"i": "0:N"})
+    tasklet = state.add_tasklet("add", {"a", "b"}, {"c"}, "c = a + b")
+    for name, conn in (("A", "a"), ("B", "b")):
+        state.add_memlet_path(state.add_read(name), entry, tasklet, dst_conn=conn, memlet=dace.Memlet(f"{name}[i]"))
+    state.add_memlet_path(tasklet, exit_, state.add_write("C"), src_conn="c", memlet=dace.Memlet("C[i]"))
+    return sdfg
+
+
+# Reproducer: the gate rebuilt the symbol definitions of a state for every access it classified (cloudsc vectorize, ault 938830)
+@pytest.mark.parametrize(
+    "check",
+    [
+        pass_invariants.jointly_indexed_violations,
+        pass_invariants.nested_gather_violations,
+        pass_invariants.pair_gather_violations,
+    ],
+)
+def test_the_gate_builds_the_symbol_definitions_of_a_state_once(check):
+    sdfg = sum_of_two()
+    original = tile_access.build_symbol_definition_map
+    with (
+        mock.patch.object(tile_access, "build_symbol_definition_map", autospec=True, side_effect=original) as built,
+        mock.patch.object(pass_invariants, "build_symbol_definition_map", new=built),
+    ):
+        assert list(check(sdfg, (4,))) == []
+    assert built.call_count == 1
+
+
 if __name__ == "__main__":
     test_the_gate_marks_the_map_scalar_before_tiling(lane_id_store)
     test_the_gate_marks_the_map_scalar_before_tiling(indexed_arm)
     test_a_lane_id_store_runs_correct_through_the_vectorizer()
     test_an_indexed_arm_runs_correct_through_the_vectorizer()
+    for check in (
+        pass_invariants.jointly_indexed_violations,
+        pass_invariants.nested_gather_violations,
+        pass_invariants.pair_gather_violations,
+    ):
+        test_the_gate_builds_the_symbol_definitions_of_a_state_once(check)
