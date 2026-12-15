@@ -279,9 +279,19 @@ class FuseBranchedTailRemainder(ppl.Pass):
             outer_desc = sd.arrays[required(outer_data[name])]
             outer_syms.update(dict.fromkeys(sorted(str(s) for s in outer_desc.free_symbols)))
         outer_syms.update(dict.fromkeys(sorted(str(s) for s in symbolic.pystr_to_symbolic(str(tail_ub)).free_symbols)))
+        # The reused bodies assume facts about their mapped symbols (``R > 0``): the fused body declares the same, or
+        # the bodies' assumptions are not provable inside it.
+        assumed: dict[str, frozenset[symbolic.Predicate]] = {}
+        for nsdfg in (main_nsdfg, rem_nsdfg):
+            for name, predicates in nsdfg.sdfg.symbol_repo.params.predicates.items():
+                outer = str(nsdfg.symbol_mapping.get(name))
+                if outer in outer_syms:
+                    assumed[outer] = assumed.get(outer, frozenset()) | predicates
         for s in outer_syms:
             if s not in body.symbols:
-                body.add_symbol(s, self._symbol_dtype(resolver, sd, s, state, main_nsdfg))
+                body.add_symbol(
+                    s, self._symbol_dtype(resolver, sd, s, state, main_nsdfg), predicates=assumed.get(s, frozenset())
+                )
 
         for name in conn_arrays:
             desc = copy.deepcopy(sd.arrays[required(outer_data[name])])

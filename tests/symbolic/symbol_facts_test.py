@@ -493,6 +493,23 @@ def test_contrary_relation_is_false():
     assert ask(Relation(RelationKind.LE, N, K), facts) is Truth.FALSE
 
 
+# Reproducer: a nested SDFG assuming ``0 < R`` was refused in a map ``0:N + 2*R:512`` ("assumes 0 < R, which is not provable")
+def test_a_given_fact_stays_provable_beside_a_bound_that_mixes_its_symbols():
+    r = symbolic.symbol("R", dtypes.int64)
+    given = Relation(RelationKind.LT, ZERO, r)
+    facts = Facts(
+        (
+            given,
+            Relation(RelationKind.LT, ZERO, N),
+            Relation(RelationKind.LE, ZERO, ITERATOR),
+            Relation(RelationKind.LE, ITERATOR, N + 2 * r - 1),
+        ),
+        frozenset({"N", "R", "i"}),
+    )
+
+    assert ask(given, facts) is Truth.TRUE
+
+
 if __name__ == "__main__":
     test_a_real_floor_of_an_integer_over_a_constant_is_bounded_like_its_integer_division()
     for case in ORDER_CASES:
@@ -541,6 +558,7 @@ if __name__ == "__main__":
     test_the_tail_of_a_strip_mined_loop_is_consistent_over_nonnegative_bounds()
     test_an_iterator_range_proves_the_remaining_extent_nonnegative()
     test_an_unbounded_iterator_proves_nothing()
+    test_a_given_fact_stays_provable_beside_a_bound_that_mixes_its_symbols()
     test_contradicting_nonzero_facts((Relation(RelationKind.NE, N, N),))
     test_contradicting_nonzero_facts((Relation(RelationKind.EQ, N, ZERO), Relation(RelationKind.NE, N, ZERO)))
     test_contradicting_nonzero_facts((Relation(RelationKind.EQ, N, K), Relation(RelationKind.NE, N, K)))

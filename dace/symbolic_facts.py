@@ -970,6 +970,10 @@ def prove(query: Relation, facts: Facts) -> Truth:
     """Whether the query follows from the relations alone."""
     if query.kind is RelationKind.DIVIDES:
         return divides(query, facts)
+    # A fact is provable as given: the elimination may have solved its symbols away into other relations (``0 < R``
+    # beside ``i <= N + 2 * R - 1``) and no longer bound them
+    if query in facts.relations:
+        return Truth.TRUE
     expr = cast(sympy.Expr, sympy.sympify(query.rhs - query.lhs))
     if expr.is_number and query.kind is not RelationKind.MUCH_LT:
         answer = {

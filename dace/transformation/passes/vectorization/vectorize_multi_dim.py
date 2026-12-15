@@ -90,6 +90,7 @@ from dace.transformation.passes.vectorization.convert_tasklets_to_tile_ops impor
     ConvertTaskletsToTileOps,
     invariant_reduction_addend_violations,
     lane_id_const_assign_violations,
+    unfoldable_reduction_violations,
     unlowerable_indexed_read_violations,
 )
 from dace.transformation.passes.vectorization.demote_data_reading_interstate_symbols import (
@@ -155,10 +156,15 @@ from dace.transformation.passes.vectorization.utils.pass_invariants import (
     nested_sdfg_wcr_violations,
     no_lane_collapsing_nested_sdfgs,
     no_widened_scalar_tasklets,
+    pair_gather_violations,
 )
 
 # Unified WidenAccesses pass.
-from dace.transformation.passes.vectorization.widen_accesses import PruneUnreadLaneSymbols, WidenAccesses
+from dace.transformation.passes.vectorization.widen_accesses import (
+    PruneUnreadLaneSymbols,
+    WidenAccesses,
+    lane_varying_guard_violations,
+)
 
 #: Tile lib-node types -- all of them, used by the implementation selector.
 TILE_NODE_TYPES: tuple[type[LibraryNode], ...] = (
@@ -485,7 +491,7 @@ class AssertNoNestedSDFGWCR(ppl.Pass):
 class AssertNoUnsplattableAccesses(ppl.Pass):
     """Vectorizer-entry guard: no tile map holds an access the tile window or a splat cannot express.
 
-    Five shapes, each decided on the graph as it enters, before the remainder split and the tile passes mutate it:
+    Eight shapes, each decided on the graph as it enters, before the remainder split and the tile passes mutate it:
 
     * an array dim indexed JOINTLY by several tile iter-vars (``flat[N*i + j]`` under an ``(i, j)`` tile): its lane
       set is a strided box over one dim, which a per-dim tile window cannot express.
@@ -493,7 +499,10 @@ class AssertNoUnsplattableAccesses(ppl.Pass):
       value everywhere.
     * a gather or scatter whose index is read through an index that is itself a gather (``B[nl[igk[i]]]``).
     * a reduction whose addend is the same on every lane (``q *= 0.99``): no tile-op fold expresses it.
+    * a gather or scatter of whole complex float pairs (``vc[i, i, 0:2]``): a pair tile moves as a window only.
+    * a reduction by ``and``, ``or`` or ``^``: only ``+``, ``*``, ``min`` and ``max`` fold.
     * a tasklet that subscripts an array connector other than as the plain gather ``_o = _arr[_idx]``.
+    * a conditional that branch lowering left, whose guard reads data that varies per lane.
 
     The maps holding one stay scalar. Read-only except for that marking.
     """
@@ -519,9 +528,12 @@ class AssertNoUnsplattableAccesses(ppl.Pass):
             for message, label in (
                 *jointly_indexed_violations(sdfg, self.widths),
                 *nested_gather_violations(sdfg, self.widths),
+                *pair_gather_violations(sdfg, self.widths),
                 *lane_id_const_assign_violations(sdfg, self.widths),
                 *invariant_reduction_addend_violations(sdfg, self.widths),
+                *unfoldable_reduction_violations(sdfg, self.widths),
                 *unlowerable_indexed_read_violations(sdfg, self.widths),
+                *lane_varying_guard_violations(sdfg, self.widths),
             )
         ]
         return refuse_or_leave_scalar(sdfg, violations, "an access the tile cannot express")
@@ -1135,7 +1147,8 @@ class VectorizeMultiDim(ppl.Pipeline):
         host = (dace.dtypes.StorageType.CPU_Heap, dace.dtypes.StorageType.Default, dace.dtypes.StorageType.Register)
         for state in sdfg.states():
             for node in state.nodes():
-                if not isinstance(node, Reduce):
+                # One inside a kernel's map is device code already: a device schedule would nest a kernel in it
+                if not isinstance(node, Reduce) or state.entry_node(node) is not None:
                     continue
                 node.schedule = dace.dtypes.ScheduleType.GPU_Device
                 for e in state.in_edges(node):

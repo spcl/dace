@@ -65,6 +65,14 @@ def test_the_result_lands_on_its_row():
     assert rows and all(subset.free_symbols for subset in rows), [str(subset) for subset in writes]
 
 
+# Reproducer: the Reduce in the kernel got the GPU_Device schedule of a host-level one, so its expansion nested a kernel
+# in the kernel ("GPU code generation does not implement ScheduleType.GPU_Device maps nested in a kernel")
+def test_the_reduce_in_a_kernel_expands_to_device_code_of_that_kernel():
+    sdfg = vectorized_row_sums()
+
+    assert sdfg.generate_code()
+
+
 @pytest.mark.gpu
 def test_row_sums_on_the_device():
     import cupy
@@ -77,4 +85,7 @@ def test_row_sums_on_the_device():
 
 
 if __name__ == "__main__":
-    pytest.main([__file__, "-v"])
+    test_the_reduce_keeps_reducing_the_row_after_widening()
+    test_the_result_lands_on_its_row()
+    test_the_reduce_in_a_kernel_expands_to_device_code_of_that_kernel()
+    test_row_sums_on_the_device()

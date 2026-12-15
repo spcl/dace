@@ -148,13 +148,22 @@ def same_binding(state: SDFGState, node: nodes.NestedSDFG, name: str) -> bool:
     return bool(edges) and all(edge.data.data == name for edge in edges)
 
 
-def rename_strings(graph: SDFG | StateSubgraphView, repl: dict[str, str]) -> None:
+def rename_strings(graph: SDFG | StateSubgraphView, repl: dict[str, str], nested: bool = True) -> None:
     """Rename inside the string properties of the tile nodes of ``graph``: ``replace`` renames a string only when it
-    is the name itself, and a tile node spells expressions (``lane_bounds``, ``expr_a``) as strings."""
+    is the name itself, and a tile node spells expressions (``lane_bounds``, ``expr_a``) as strings.
+
+    :param nested: Whether the nested SDFGs of ``graph`` are renamed too: they spell a name their parent renames by the
+                   name they bind it to themselves, so only a name they share with the parent is renamed there.
+    """
     if not repl:
         return
     names = re.compile(rf"\b({'|'.join(map(re.escape, repl))})\b")
-    found = graph.all_nodes_recursive() if isinstance(graph, SDFG) else ((n, None) for n in graph.nodes())
+    if isinstance(graph, SDFG):
+        found = (
+            graph.all_nodes_recursive() if nested else ((n, None) for state in graph.states() for n in state.nodes())
+        )
+    else:
+        found = ((n, None) for n in graph.nodes())
     for node, _ in found:
         if not isinstance(node, TileOp):
             continue
@@ -175,7 +184,7 @@ def rename_nested(state: SDFGState, node: nodes.NestedSDFG, taken: set[str]) -> 
     repl = {name: fresh_name(name, taken | inner_names) for name in clashes}
     if repl:
         inner.replace_dict(repl)
-        rename_strings(inner, repl)
+        rename_strings(inner, repl, nested=False)
         for old, new in repl.items():
             rename_connector(state, node, old, new)
             if old in node.symbol_mapping:

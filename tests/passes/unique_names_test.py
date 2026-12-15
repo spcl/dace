@@ -6,8 +6,9 @@ import ast
 import numpy as np
 
 import dace
+from dace.libraries.tileops import TileIota
 from dace.sdfg import nodes
-from dace.transformation.passes.unique_names import UniqueNames
+from dace.transformation.passes.unique_names import UniqueNames, rename_strings
 
 N = dace.symbol("N")
 
@@ -154,9 +155,6 @@ def test_a_second_application_renames_nothing():
 
 # Reproducer: Fix the code review findings in the Python, tile and Tile C++ backends (226a77aeb6)
 def test_renaming_nothing_leaves_tile_expressions_alone():
-    from dace.libraries.tileops import TileIota
-    from dace.transformation.passes.unique_names import rename_strings
-
     sdfg = dace.SDFG("tile_strings")
     sdfg.add_array("t", [8], dace.int64, transient=True, storage=dace.StorageType.Register)
     state = sdfg.add_state()
@@ -167,3 +165,42 @@ def test_renaming_nothing_leaves_tile_expressions_alone():
     rename_strings(sdfg, {})
 
     assert node.expr == "i + __l0"
+
+
+def nested_tile_strings_sdfg() -> tuple[dace.SDFG, TileIota]:
+    """A tile expression naming ``size``, in a nested SDFG that binds its own ``size`` to the parent's."""
+    inner = dace.SDFG("inner")
+    inner.add_array("t", [8], dace.int64, transient=True, storage=dace.StorageType.Register)
+    inner.add_symbol("size", dace.int64)
+    inner_state = inner.add_state()
+    iota = TileIota("iota", widths=(8,), expr="size + __l0")
+    inner_state.add_node(iota)
+    inner_state.add_edge(iota, "_dst", inner_state.add_write("t"), None, dace.Memlet("t[0:8]"))
+    outer = dace.SDFG("outer")
+    outer.add_symbol("size", dace.int64)
+    outer.add_state().add_nested_sdfg(inner, set(), set(), symbol_mapping={"size": "size"})
+    return outer, iota
+
+
+# Reproducer: renaming a parent's symbol also rewrote the tile expressions of a nested SDFG that binds its own name
+# ("Missing symbols on nested SDFG: ['size_0_1']" compiling a fused tile remainder for the Python backend)
+def test_a_nested_sdfg_keeps_the_name_it_binds_in_its_tile_expressions():
+    outer, iota = nested_tile_strings_sdfg()
+
+    rename_strings(outer, {"size": "size_1"}, nested=False)
+
+    assert iota.expr == "size + __l0"
+    rename_strings(outer, {"size": "size_1"})
+    assert iota.expr == "size_1 + __l0"
+
+
+if __name__ == "__main__":
+    test_an_inner_map_parameter_that_shadows_an_outer_one_is_renamed()
+    test_sibling_maps_keep_their_shared_parameter_name()
+    test_a_tasklet_local_that_shadows_a_symbol_is_renamed()
+    test_a_tasklet_connector_that_spells_a_container_is_renamed_with_its_edge()
+    test_a_nested_container_bound_to_its_parents_namesake_keeps_its_name()
+    test_a_nested_container_named_like_another_parent_container_is_renamed()
+    test_a_second_application_renames_nothing()
+    test_renaming_nothing_leaves_tile_expressions_alone()
+    test_a_nested_sdfg_keeps_the_name_it_binds_in_its_tile_expressions()
