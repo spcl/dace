@@ -70,6 +70,18 @@ STRICT_WCR: dict[dtypes.ReductionType, str] = {
 }
 
 
+# What ``pystr_to_symbolic`` raises on arbitrary tasklet or condition text it cannot read.
+TEXT_ERRORS = (sympy.SympifyError, SyntaxError, TypeError, NotImplementedError)
+
+
+def parse_text(text: str) -> sympy.Basic | None:
+    """``text`` as SymPy, or ``None`` when it is not an expression SymPy reads."""
+    try:
+        return symbolic.pystr_to_symbolic(text)
+    except TEXT_ERRORS:
+        return None
+
+
 class PartialReduction(NamedTuple):
     """A reduction nest of any depth folding into one element ``carrier[K]``
     (:meth:`LiftReductions.match_partial_reduction`)."""
@@ -194,9 +206,8 @@ class GuardReadWiring(ast.NodeTransformer):
 
     def position(self, idx_str: str) -> Any | None:
         """The single array position a guard read touches -- affine in the loop variable, or wholly loop-invariant."""
-        try:
-            idx = symbolic.pystr_to_symbolic(idx_str)
-        except Exception:  # pragma: no cover -- defensive
+        idx = parse_text(idx_str)
+        if idx is None:
             return None
         loop_var = symbolic.pystr_to_symbolic(self.loop.loop_variable)
         if loop_var in idx.free_symbols:
@@ -886,10 +897,7 @@ class ArgReductionLift:
         idx = left.slice
         if isinstance(idx, (ast.Tuple, ast.Slice, ast.List)):
             return None
-        try:
-            idx_str = ast.unparse(idx)
-        except Exception:  # pragma: no cover -- defensive
-            return None
+        idx_str = ast.unparse(idx)
         aff = self._affine_index_in_loop_var(idx_str, loop_var, loop)
         if aff is None:
             return None
@@ -949,10 +957,7 @@ class ArgReductionLift:
             # Only a single 1-D affine index is handled
             if isinstance(idx, (ast.Tuple, ast.Slice, ast.List)):
                 continue
-            try:
-                idx_str = ast.unparse(idx)
-            except Exception:  # pragma: no cover -- unparse failure is defensive
-                continue
+            idx_str = ast.unparse(idx)
             aff = self._affine_index_in_loop_var(idx_str, loop_var, loop)
             if aff is None:
                 continue
@@ -1130,10 +1135,7 @@ class ArgReductionLift:
         idx = tree.slice
         if isinstance(idx, (ast.Tuple, ast.Slice, ast.List)):
             return False
-        try:
-            idx_str = ast.unparse(idx)
-        except Exception:  # pragma: no cover -- defensive
-            return False
+        idx_str = ast.unparse(idx)
         aff = self._affine_index_in_loop_var(idx_str, loop_var, loop)
         if aff is None:
             return False
@@ -1269,19 +1271,16 @@ class ArgReductionLift:
         for lhs, rhs in preloop.items():
             if lhs == value_carrier or lhs == idx_carrier:
                 continue
-            try:
-                expr = symbolic.pystr_to_symbolic(rhs)
-            except Exception:  # pragma: no cover -- defensive
+            expr = parse_text(rhs)
+            if expr is None:
                 continue
             if any(str(s) in sdfg.arrays for s in expr.free_symbols):
                 continue  # an array-read binding, not a scalar symbol value
             subs[symbolic.pystr_to_symbolic(lhs)] = expr
 
         def _resolve(expr: object) -> symbolic.SymbolicType | None:
-            try:
-                return symbolic.simplify(symbolic.pystr_to_symbolic(str(expr)).subs(subs))
-            except Exception:  # pragma: no cover -- defensive
-                return None
+            parsed = parse_text(str(expr))
+            return None if parsed is None else symbolic.simplify(parsed.subs(subs))
 
         seed_pos = _resolve(base + coeff * (start - 1))
         seed_idx = _resolve(start - 1 + idx_offset)
@@ -1341,10 +1340,7 @@ class ArgReductionLift:
         if not (isinstance(tree, ast.Subscript) and isinstance(tree.value, ast.Name) and tree.value.id == array):
             return None
         idx = tree.slice
-        try:
-            return ast.unparse(idx)
-        except Exception:  # pragma: no cover -- defensive
-            return None
+        return ast.unparse(idx)
 
     # rewrite
 
@@ -1630,10 +1626,7 @@ class ArgReductionLift:
                 continue
             if node.id == idx_carrier or node.id in bindings or node.id not in sdfg.symbols:
                 return None
-        try:
-            code = ast.unparse(ast.fix_missing_locations(tree))
-        except Exception:  # pragma: no cover -- defensive
-            return None
+        code = ast.unparse(ast.fix_missing_locations(tree))
         return code, list(wiring.reads.values())
 
     def predicate_seed(self, loop: LoopRegion, idx_carrier: str, bindings: dict[str, str], start: Any) -> Any | None:
@@ -1653,9 +1646,8 @@ class ArgReductionLift:
                     return None  # a cycle has no single pre-loop value to read
                 walked.add(edge.src)
                 cur = edge.src
-        try:
-            seed = symbolic.pystr_to_symbolic(str(rhs))
-        except Exception:  # pragma: no cover -- defensive
+        seed = parse_text(str(rhs))
+        if seed is None:
             return None
         blocked = OrderedSet([loop.loop_variable, idx_carrier, *bindings])
         if any(str(s) in blocked for s in seed.free_symbols):

@@ -51,7 +51,11 @@ from dace.transformation.passes.analysis.recurrence import (
     tasklet_symbolic_output,
 )
 from dace.transformation.passes.canonicalize.forward_to_element import assigned_value
-from dace.transformation.passes.canonicalize.idiom_recognition.arg_max_lift import ArgReductionLift
+from dace.transformation.passes.canonicalize.idiom_recognition.arg_max_lift import (
+    TEXT_ERRORS,
+    ArgReductionLift,
+    parse_text,
+)
 from dace.transformation.passes.canonicalize.idiom_recognition.candidates import (
     candidate_loops,
     index_loops,
@@ -157,6 +161,22 @@ class Row(enum.Enum):
     ARG_REDUCE = "arg_reduce"
     LOGICAL = "logical"
     FIND_FIRST = "find_first"
+
+
+@dataclass(frozen=True)
+class Carried:
+    """One value a loop carries across its iterations: the container and subset, the update in terms of the previous
+    value (``acc_prev``), the guard it runs under, whether the body reads it beyond the update, and the stores
+    before (seed) and after (combine) the loop."""
+
+    loop: LoopRegion
+    container: str
+    subset: subsets.Range
+    update: sympy.Basic
+    guard: sympy.Basic | None
+    read_in_body: bool
+    seed: MultiConnectorEdge | None
+    combine: MultiConnectorEdge | None
 
 
 def classify(c: Carried, siblings: set[str] | None = None) -> Row | None:
@@ -780,7 +800,7 @@ def resolve_guard_cond(match: MaskedMatch, sdfg: SDFG, guard_inputs: dict[str, t
             try:
                 key = tuple(str(lo) for lo, hi, step in as_range(sub).ranges)
                 connector_for_access[(arr_name, key)] = "__addend"
-            except Exception:
+            except TypeError:  # a subset union names no single element
                 pass
 
     # A read that is neither the addend nor a wireable ``__guardN`` input lands in ``unwireable``: a refusal.
@@ -815,11 +835,7 @@ def resolve_guard_cond(match: MaskedMatch, sdfg: SDFG, guard_inputs: dict[str, t
                 return node
             arr_name = node.value.id
             idx = node.slice
-            try:
-                idx_str = ast.unparse(idx)
-            except Exception:
-                unwireable.append(node)
-                return node
+            idx_str = ast.unparse(idx)
             key = (arr_name, (idx_str,))
             conn = connector_for_access.get(key)
             if conn is None:
@@ -840,10 +856,7 @@ def resolve_guard_cond(match: MaskedMatch, sdfg: SDFG, guard_inputs: dict[str, t
     if unwireable:
         return None
     ast.fix_missing_locations(new_ast)
-    try:
-        return ast.unparse(new_ast)
-    except Exception:
-        return cond_text
+    return ast.unparse(new_ast)
 
 
 def guard_read_is_wireable(match: MaskedMatch, sdfg: SDFG, arr_name: str, idx: ast.AST) -> bool:
@@ -927,10 +940,7 @@ def folds_acc(update: sympy.Basic) -> bool:
 
 def is_singleton(subset: subsets.Range) -> bool:
     """Whether ``subset`` names one element: a scalar accumulator, not an array slice."""
-    try:
-        sizes = subset.size()
-    except Exception:
-        return False
+    sizes = subset.size()
     return bool(sizes) and all(size == 1 for size in sizes)
 
 
@@ -947,10 +957,7 @@ def compares_carried(carried: Carried, names: set[str] | None = None) -> bool:
     conjuncts = guard.args if isinstance(guard, sympy.And) else (guard,)
     for part in conjuncts:
         if isinstance(part, (sympy.StrictGreaterThan, sympy.StrictLessThan, sympy.GreaterThan, sympy.LessThan)):
-            try:
-                mentioned = {str(symbol) for symbol in part.free_symbols}
-            except Exception:
-                continue
+            mentioned = {str(symbol) for symbol in part.free_symbols}
             if mentioned & known:
                 return True
     return False
@@ -964,10 +971,8 @@ def guard_condition(carried: Carried) -> sympy.Basic | None:
     for edge in carried.loop.all_interstate_edges():
         for name, value in (edge.data.assignments or {}).items():
             if name == str(guard):
-                try:
-                    return symbolic.pystr_to_symbolic(str(value))
-                except Exception:
-                    return guard
+                parsed = parse_text(str(value))
+                return guard if parsed is None else parsed
     return guard
 
 
@@ -1158,22 +1163,6 @@ def assignment_names(value: str) -> set[str]:
     return {node.id for node in ast.walk(tree) if isinstance(node, ast.Name)}
 
 
-@dataclass(frozen=True)
-class Carried:
-    """One value a loop carries across its iterations: the container and subset, the update in terms of the previous
-    value (``acc_prev``), the guard it runs under, whether the body reads it beyond the update, and the stores
-    before (seed) and after (combine) the loop."""
-
-    loop: LoopRegion
-    container: str
-    subset: subsets.Range
-    update: sympy.Basic
-    guard: sympy.Basic | None
-    read_in_body: bool
-    seed: MultiConnectorEdge | None
-    combine: MultiConnectorEdge | None
-
-
 def carried_values(loop: LoopRegion) -> list[Carried]:
     """Return every value ``loop`` carries across iterations, in container order. Reads only."""
     entries = body_entries(loop)
@@ -1250,7 +1239,7 @@ def edge_guard(state: SDFGState) -> sympy.Basic | None:
         return None
     try:
         return incoming[0].data.condition_sympy()
-    except Exception:
+    except TEXT_ERRORS:
         return guard_from_block(incoming[0].data.condition)
 
 
@@ -1262,10 +1251,8 @@ def guard_from_block(cond: Any) -> sympy.Basic | None:
         text = str(cond)
     if text is None or str(text).strip() in ("", "1", "True", "true"):
         return None
-    try:
-        return symbolic.pystr_to_symbolic(str(text))
-    except Exception:
-        return symbolic.pystr_to_symbolic("guard")
+    parsed = parse_text(str(text))
+    return symbolic.pystr_to_symbolic("guard") if parsed is None else parsed
 
 
 def join_guard(first: sympy.Basic | None, second: sympy.Basic | None) -> sympy.Basic | None:
@@ -1288,11 +1275,7 @@ def update_of(
 ) -> tuple[str, subsets.Range, nodes.Tasklet, str, sympy.Basic] | None:
     """The carried update behind a write edge: ``(container, subset, tasklet, connector, update)``."""
     subset = edge.data.subset
-    try:
-        chased = chase_forward_to_accum(state, state.sdfg, node, subset, facts)
-        final, final_subset = chased[0], chased[1]
-    except Exception:
-        final, final_subset = node.data, subset
+    final, final_subset, _ = chase_forward_to_accum(state, state.sdfg, node, subset, facts)
     final, final_subset = resolve_wire(final, final_subset, copies)
     walked = walk_back_to_tasklet(state, edge, entries)
     if walked is None:
@@ -1308,8 +1291,6 @@ def update_of(
         return None  # Staging copy: the compute edge in another state reports this value.
     acc_names = {node.data, final}
     update = substitute_inputs(expr, state, tasklet, acc_names)
-    if update is None:
-        return None
     return final, single_range(final_subset), tasklet, out_conn, update
 
 
@@ -1352,10 +1333,7 @@ def step_through_assign_copy(
     fed = single_input_edge(state, tasklet)
     if fed is None or fed.dst_conn is None:
         return None
-    try:
-        if expr != symbolic.pystr_to_symbolic(fed.dst_conn):
-            return None
-    except Exception:
+    if expr != symbolic.pystr_to_symbolic(fed.dst_conn):
         return None
     src = fed.src
     if not isinstance(src, nodes.AccessNode):
@@ -1425,10 +1403,7 @@ def is_forwarded_copy(expr: sympy.Basic, state: SDFGState, tasklet: nodes.Taskle
     fed = single_input_edge(state, tasklet)
     if fed is None or fed.dst_conn is None:
         return False
-    try:
-        return expr == symbolic.pystr_to_symbolic(fed.dst_conn)
-    except Exception:
-        return False
+    return expr == symbolic.pystr_to_symbolic(fed.dst_conn)
 
 
 def copy_wires(entries: list[tuple[SDFGState, sympy.Basic | None]]) -> dict[str, tuple[str, Any]]:
@@ -1463,11 +1438,7 @@ def copy_wires(entries: list[tuple[SDFGState, sympy.Basic | None]]) -> dict[str,
                 expr = rough_update(tasklet, outs[0].src_conn)
             if expr is None:
                 continue
-            try:
-                forwards = expr == symbolic.pystr_to_symbolic(fed.dst_conn)
-            except Exception:
-                continue
-            if forwards:
+            if expr == symbolic.pystr_to_symbolic(fed.dst_conn):
                 wires.setdefault(fed.src.data, (outs[0].dst.data, outs[0].data.subset))
     return wires
 
@@ -1490,45 +1461,25 @@ def rough_update(tasklet: nodes.Tasklet, out_conn: str) -> sympy.Basic | None:
     for stmt in tree.body:
         if isinstance(stmt, ast.Assign) and len(stmt.targets) == 1 and isinstance(stmt.targets[0], ast.Name):
             if stmt.targets[0].id == out_conn:
-                try:
-                    return symbolic.pystr_to_symbolic(astutils.unparse(stmt.value))
-                except Exception:
-                    return None
+                return parse_text(astutils.unparse(stmt.value))
     return None
 
 
-def substitute_inputs(
-    expr: sympy.Basic, state: SDFGState, tasklet: nodes.Tasklet, acc_names: set[str]
-) -> sympy.Basic | None:
+def substitute_inputs(expr: sympy.Basic, state: SDFGState, tasklet: nodes.Tasklet, acc_names: set[str]) -> sympy.Basic:
     """``expr`` with each input connector replaced by ``acc_prev`` (accumulator) or its array name."""
     prev = symbolic.pystr_to_symbolic(ACC_PREV)
     repl: dict[sympy.Basic, sympy.Basic] = {}
     for edge in state.in_edges(tasklet):
         if edge.data.is_empty() or edge.dst_conn is None:
             continue
-        try:
-            key = symbolic.pystr_to_symbolic(edge.dst_conn)
-        except Exception:
-            continue
+        key = symbolic.pystr_to_symbolic(edge.dst_conn)
         if source_in_acc(state, edge, acc_names):
             repl[key] = prev
         else:
             outer = outer_source(state, edge)
             name = outer.data if isinstance(outer, nodes.AccessNode) else edge.dst_conn
-            try:
-                repl[key] = symbolic.pystr_to_symbolic(str(name))
-            except Exception:
-                continue
-    try:
-        result = expr.xreplace(repl)
-    except Exception:
-        return None
-    if isinstance(result, sympy.Basic):
-        return result
-    try:
-        return symbolic.pystr_to_symbolic(str(result))
-    except Exception:
-        return None
+            repl[key] = symbolic.pystr_to_symbolic(str(name))
+    return expr.xreplace(repl)
 
 
 def source_in_acc(state: SDFGState, edge: MultiConnectorEdge, acc_names: set[str]) -> bool:
@@ -1548,10 +1499,7 @@ def source_in_acc(state: SDFGState, edge: MultiConnectorEdge, acc_names: set[str
 
 def outer_source(state: SDFGState, edge: MultiConnectorEdge) -> nodes.Node:
     """The outermost node feeding an edge, through map scopes to the array outside."""
-    try:
-        path = state.memlet_path(edge)
-    except Exception:
-        return edge.src
+    path = state.memlet_path(edge)
     if not path:
         return edge.src
     return path[0].src
