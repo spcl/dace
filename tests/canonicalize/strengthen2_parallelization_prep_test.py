@@ -28,7 +28,8 @@ import pytest
 import dace
 from dace import subsets, symbolic
 from dace.sdfg.state import LoopRegion
-from dace.transformation.interstate.loop_to_map import LoopToMap
+from dace.transformation.passes import parallelization_prep
+from dace.transformation.passes.parallelization.parallelize_loops import loop_parallelizes
 from dace.transformation.passes.parallelization_prep import BestEffortLoopPeeling
 
 N = dace.symbol("N", nonnegative=True)
@@ -172,7 +173,7 @@ def test_the_accepted_split_counts_both_range_segments():
     sdfg = reverse_read_same_write.to_sdfg(simplify=True)
     peel = BestEffortLoopPeeling(peel_limit=4)
     loop = _loops(sdfg)[0]
-    assert not LoopToMap.can_be_applied_to(sdfg, loop=loop), "the unsplit loop parallelizes nothing"
+    assert not loop_parallelizes(loop), "the unsplit loop parallelizes nothing"
     x = symbolic.py_floor(symbolic.pystr_to_symbolic("LEN_1D"), 2)
     assert peel._mappable_segments(sdfg, loop, x, True, frozenset()) == 2
 
@@ -326,17 +327,23 @@ def test_a_search_that_rejects_every_candidate_leaves_the_graph_byte_identical(m
     sdfg.validate()
 
 
-@pytest.mark.parametrize("failing", ["loop_to_map", "fold"])
+@pytest.mark.parametrize("failing", ["loop_parallelizes", "fold"])
 def test_a_probe_that_raises_part_way_leaves_the_graph_byte_identical(monkeypatch, failing):
-    """A probe that raises after its edits -- in ``LoopToMap`` itself, after the header swap, the guard resolution and
-    the fold, or in the fold, right after it rewrote a subset -- still restores the loop, and the candidate is scored
-    as not mapping rather than aborting the search."""
+    """A probe that raises after its edits -- in ``loop_parallelizes`` itself, after the header swap, the guard
+    resolution and the fold, or in the fold, right after it rewrote a subset -- restores the loop before the error
+    propagates: no failure is read as a refusal."""
     sdfg = rejected_everywhere.to_sdfg(simplify=True)
     loop = _loops(sdfg)[0]
     edits = _spy_on_probe_edits(monkeypatch)
     rewritten = []
 
+    calls = []
+
     def explode(*args, **kwargs):
+        # The whole loop's probe answers; the first segment probe, after its edits, fails
+        calls.append(1)
+        if len(calls) == 1:
+            return False
         raise RuntimeError("probe failure")
 
     def rewrite_then_explode(self, repl):
@@ -344,13 +351,14 @@ def test_a_probe_that_raises_part_way_leaves_the_graph_byte_identical(monkeypatc
         rewritten.append(self)
         raise RuntimeError("fold failure")
 
-    if failing == "loop_to_map":
-        monkeypatch.setattr(LoopToMap, "can_be_applied_to", classmethod(explode))
+    if failing == "loop_parallelizes":
+        monkeypatch.setattr(parallelization_prep, "loop_parallelizes", explode)
     before = _json_digest(sdfg)
     replace = subsets.Range.replace
     if failing == "fold":
         monkeypatch.setattr(subsets.Range, "replace", rewrite_then_explode)
-    assert BestEffortLoopPeeling(peel_limit=4)._best_split_for(loop, sdfg) is None
+    with pytest.raises(RuntimeError):
+        BestEffortLoopPeeling(peel_limit=4)._best_split_for(loop, sdfg)
     monkeypatch.undo()
     if failing == "fold":
         assert rewritten and any(resolved for resolved, _ in edits), (

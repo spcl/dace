@@ -78,6 +78,7 @@ from dace.transformation import transformation
 from dace.transformation.dataflow.map_expansion import MapExpansion
 from dace.transformation.dataflow.map_interchange import MapInterchange
 from dace.transformation.passes.analysis import loop_analysis
+from dace.transformation.passes.parallelization.parallelize_loops import loop_parallelizes
 
 #: Sentinel score for a parameter that never indexes any axis with a unit
 #: coefficient (it has no contiguous "home" and is sorted outermost).
@@ -390,17 +391,6 @@ def swap_loop_control(a: LoopRegion, b: LoopRegion) -> None:
     set_loop_meta(b, meta_a)
 
 
-def loop_is_doall(loop: LoopRegion) -> bool:
-    """Whether ``loop`` is one ``LoopToMap`` would parallelize: the same oracle as the parallelize stage."""
-    # Avoid import loop
-    from dace.transformation.passes.parallelization.parallelize_loops import loop_parallelizes
-
-    try:
-        return loop_parallelizes(loop)
-    except Exception:  # noqa: BLE001 -- the oracle refuses exotic shapes: not provably DOALL
-        return False
-
-
 def unit_stride_loop_vars(sdfg: SDFG, innermost: LoopRegion, loop_vars: set[str]) -> set[str]:
     """The ``loop_vars`` that index a stride-1 array axis with a unit coefficient in the innermost loop's body."""
     edges = [edge for state in innermost.states() for edge in state.edges()]
@@ -422,9 +412,9 @@ def bubble_loop_to_inner(chain: list[LoopRegion], pos: int) -> bool:
     """Bubble ``chain[pos]``'s loop variable to the innermost slot by adjacent control swaps, and revert the whole
     bubble on failure. Each swap keeps a rectangular iteration space or rebuilds a trapezoid. Legality comes from the
     moved loop being DOALL at its ORIGINAL level; the DOALL re-check after the move is the benefit guard."""
-    if not loop_is_doall(chain[pos]):
+    if not loop_parallelizes(chain[pos]):
         return False
-    doall_before = sum(1 for loop in chain if loop_is_doall(loop))
+    doall_before = sum(1 for loop in chain if loop_parallelizes(loop))
     snapshot = [loop_meta(loop) for loop in chain]
 
     def revert() -> None:
@@ -439,12 +429,12 @@ def bubble_loop_to_inner(chain: list[LoopRegion], pos: int) -> bool:
             revert()
             return False
     # The unit-stride loop carries a dependence once innermost (or the body is multi-statement before fission)
-    if not loop_is_doall(chain[-1]):
+    if not loop_parallelizes(chain[-1]):
         revert()
         return False
     # A LEGAL interchange can still cost a parallel level: the trapezoid rewrite leaves the new outer loop a
     # ``min``/``py_floor`` bound that ``LoopToMap`` will not take, trading two maps for one map and a loop.
-    if sum(1 for loop in chain if loop_is_doall(loop)) < doall_before:
+    if sum(1 for loop in chain if loop_parallelizes(loop)) < doall_before:
         revert()
         return False
     return True

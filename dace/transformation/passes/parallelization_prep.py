@@ -47,7 +47,7 @@ from dace.sdfg.state import (
 from dace.symbolic import as_basic, as_expr
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation.interstate.loop_peeling import LoopPeeling
-from dace.transformation.interstate.loop_to_map import LoopToMap, loop_varying_symbols
+from dace.transformation.interstate.loop_to_map import loop_varying_symbols
 from dace.transformation.interstate.loop_unroll import LoopUnroll
 from dace.transformation.interstate.state_fusion_with_happens_before import StateFusionExtended
 from dace.transformation.passes.analysis import loop_analysis
@@ -352,14 +352,6 @@ def loop_body_census(loop: LoopRegion) -> tuple[int, bool]:
     return tasklets, holds_map
 
 
-def lifts_to_map(loop: LoopRegion) -> bool:
-    """Whether LoopToMap would turn ``loop`` into a map (its iterations independent)."""
-    try:
-        return LoopToMap.can_be_applied_to(sdfg=loop.sdfg, loop=loop)
-    except Exception:
-        return False
-
-
 @properties.make_properties
 class ShortLoopUnroll(ppl.Pass):
     """Fully unroll every constant-trip loop with at most ``unroll_limit`` iterations.
@@ -417,7 +409,7 @@ class ShortLoopUnroll(ppl.Pass):
         tasklets, holds_map = loop_body_census(loop)
         if tasklets > self.unroll_tasklet_budget:
             return False  # a large body clones too much; leave for LoopToMap
-        if holds_map and lifts_to_map(loop):
+        if holds_map and loop_parallelizes(loop):
             return False  # a parallel loop over maps is one map nest; unrolled, each copy is a launch
         return not _unfusable_branchy_body(loop)  # a branchy body local fusion cannot re-merge
 
@@ -1234,11 +1226,8 @@ class BestEffortLoopPeeling(ppl.Pass):
         candidates = [x for x in candidates if varying.isdisjoint(str(s) for s in x.free_symbols)]
         if not candidates or sum(1 for _ in loop.all_control_flow_blocks(recursive=True)) > SPLIT_SEARCH_MAX_BLOCKS:
             return None
-        try:
-            if loop_parallelizes(loop):
-                return None
-        except Exception:
-            pass
+        if loop_parallelizes(loop):
+            return None
         # The loop itself maps nothing (just probed), so a candidate wins with one mappable segment and a later one
         # only by mapping strictly more: the first candidate reaching a count keeps it.
         best_count, best = 0, None
@@ -1293,14 +1282,11 @@ class BestEffortLoopPeeling(ppl.Pass):
 
         A verdict only CHOOSES a split. The split itself and ``LoopToMap`` after it re-check everything on the
         transformed graph, so a wrong verdict costs a missed or a pointless split, never a miscompile."""
-        try:
-            with self._as_segment(loop, init, condition) as clean:
-                if loop_analysis.loop_provably_at_most_one_iteration(loop):
-                    return False
-                clean()
-                return loop_parallelizes(loop)
-        except Exception:
-            return False
+        with self._as_segment(loop, init, condition) as clean:
+            if loop_analysis.loop_provably_at_most_one_iteration(loop):
+                return False
+            clean()
+            return loop_parallelizes(loop)
 
     @contextlib.contextmanager
     def _as_segment(

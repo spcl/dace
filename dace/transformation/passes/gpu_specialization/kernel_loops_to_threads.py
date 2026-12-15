@@ -19,7 +19,7 @@ are its own, this pass makes them so and gives the loop to the threads::
 1. A transient that only this kernel accesses, and that the loop accesses at one element per thread, becomes a
    one-element ``Register`` transient of the loop's body: no thread reads another's element, and nothing outside the
    kernel reads it.
-2. :class:`~dace.transformation.interstate.loop_to_map.LoopToMap` turns the loop into a map; it refuses a loop whose
+2. :func:`~dace.transformation.passes.parallelization.parallelize_loops.parallelize_loop` turns the loop into a map; it refuses a loop whose
    iterations still depend on each other, and the kernel is left as it was.
 3. The body is inlined and the map collapsed into the kernel, its parameters ordered by stride (the most contiguous
    innermost, the thread axis), and the ``SMALL`` axes moved into a loop inside each thread
@@ -38,9 +38,9 @@ from dace.transformation import helpers as xfh
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation.dataflow.map_collapse import MapCollapse
 from dace.transformation.helpers import isolate_small_map_axes, permute_map
-from dace.transformation.interstate.loop_to_map import LoopToMap
 from dace.transformation.interstate.sdfg_nesting import InlineSDFG
 from dace.transformation.passes.minimize_access_strides import min_stride_order
+from dace.transformation.passes.parallelization.parallelize_loops import loop_parallelizes, parallelize_loop
 
 
 def kernel_loop(state: SDFGState, entry: nodes.MapEntry) -> tuple[nodes.NestedSDFG, LoopRegion] | None:
@@ -145,11 +145,12 @@ def thread_loop(sdfg: SDFG, state: SDFGState, entry: nodes.MapEntry, resolver: S
         for connector in connectors_of(state, nest, name):
             to_one_element(trial, connector, True)
     trial_loop = next(block for block in trial.nodes() if isinstance(block, LoopRegion))
-    if not LoopToMap.can_be_applied_to(trial, loop=trial_loop):
+    if not loop_parallelizes(trial_loop):
         return False
     for name in private:
         privatize(state, nest, name)
-    LoopToMap.apply_to(nest.sdfg, loop=loop, verify=False, annotate=False)
+    if not parallelize_loop(nest.sdfg, loop, proven=True, propagate=False):
+        raise RuntimeError(f"Kernel loop '{loop.label}' passed its probe on the trial copy but did not lift")
     if not InlineSDFG.can_be_applied_to(sdfg, nested_sdfg=nest):
         return True
     InlineSDFG.apply_to(sdfg, nested_sdfg=nest, verify=False, save=False)

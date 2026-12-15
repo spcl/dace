@@ -17,7 +17,7 @@ separated is a pair that fusion may legally rejoin.
 
 Designed to run POST-``LoopToMap`` (every DOALL loop is already a Map, hence not a candidate), so it only
 ever sees sequential residual loops and cannot serialize parallel work. A defensive
-``LoopToMap.can_be_applied_to`` guard refuses to fuse a loop that is independently DOALL, keeping it
+``loop_parallelizes`` guard refuses to fuse a loop that is independently DOALL, keeping it
 correct even out of position.
 
 Legality (per array touched by both bodies, under the shared iterator):
@@ -53,7 +53,6 @@ from dace.sdfg.state import (
     is_written,
 )
 from dace.transformation import helpers, transformation
-from dace.transformation.interstate.loop_to_map import LoopToMap
 from dace.transformation.passes.analysis import loop_analysis
 from dace.transformation.passes.break_anti_dependence import BreakAntiDependence
 from dace.transformation.passes.canonicalize.guarded_fusion import (
@@ -64,6 +63,7 @@ from dace.transformation.passes.canonicalize.guarded_fusion import (
 )
 from dace.transformation.passes.iteration_domain import loop_trip_count
 from dace.transformation.passes.loop_fission import linear_blocks, single_compute_state
+from dace.transformation.passes.parallelization.parallelize_loops import loop_parallelizes
 
 
 @properties.make_properties
@@ -149,11 +149,11 @@ class LoopFusion(transformation.MultiStateTransformation):
             return False
         # Never serialize a loop that could parallelize on its own -- leave it to LoopToMap. Post-LoopToMap
         # this is already true of every candidate; the guard keeps it correct if it runs earlier.
-        if self.defer_doall and (self._is_doall(sdfg, first) or self._is_doall(sdfg, second)):
+        if self.defer_doall and (loop_parallelizes(first) or loop_parallelizes(second)):
             return False
         known1, known2 = loop_analysis.is_known_parallel(first), loop_analysis.is_known_parallel(second)
         if self.dont_mix_known_parallel and known1 != known2:
-            if not self._is_doall(sdfg, second if known1 else first):
+            if not loop_parallelizes(second if known1 else first):
                 return False
         return self._fusion_legal(first, second, acc1, acc2) and not self._iterator_read_after(graph, first, second)
 
@@ -206,21 +206,6 @@ class LoopFusion(transformation.MultiStateTransformation):
             first.conflict_free_header = loop_analysis.loop_header_signature(first)
 
     # legality kernel (shared source of truth; the FuseScopes pass calls this transformation)
-
-    @staticmethod
-    def _is_doall(sdfg: SDFG, loop: LoopRegion) -> bool:
-        """``True`` iff ``LoopToMap`` would parallelize ``loop`` (the same oracle the ``parallelize`` stage
-        uses).
-
-        The oracle is asked about the loop's OWN SDFG, not the caller's ``sdfg``: the two differ for a loop
-        inside a NestedSDFG, and asking about the wrong graph makes ``LoopToMap`` raise, which the guard
-        below would read as "not DOALL" -- silently disabling itself exactly where it still applies. They
-        are the same object for a top-level loop, so this costs nothing there.
-        """
-        try:
-            return LoopToMap.can_be_applied_to(loop.sdfg, loop=loop)
-        except Exception:  # noqa: BLE001 -- oracle refuses exotic shapes -> not provably DOALL
-            return False
 
     @staticmethod
     def _same_iteration_space(first: LoopRegion, second: LoopRegion) -> bool:
