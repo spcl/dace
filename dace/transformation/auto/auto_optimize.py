@@ -756,7 +756,10 @@ def set_fast_implementations(
                         node.implementation = "pure"
                     continue
                 for impl in implementation_prio:
-                    if impl in node.implementations:
+                    if (
+                        impl in node.implementations
+                        and node.implementations[impl].unsupported(node, state, state.sdfg) is None
+                    ):
                         if (
                             isinstance(node, dace.libraries.standard.nodes.reduce.Reduce)
                             and node.implementation == "CUDA (block)"
