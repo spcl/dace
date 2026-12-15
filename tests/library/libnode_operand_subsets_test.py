@@ -15,12 +15,15 @@ import pytest
 import dace
 from dace import data
 from dace import nodes as nd
-from dace.libraries import blas, fft, lapack, standard
+from dace.libraries import blas, fft, lapack, sparse, standard
 from dace.libraries.linalg.nodes import lu, triangular_solve
 from dace.libraries.standard.nodes import scan as scan_module
 from dace.transformation.passes.remove_views import RemoveViews
 
-N, M = 6, 5
+N, M, NNZ = 6, 5, 7
+
+#: A CSR matrix of ``M`` rows and ``N`` columns with ``NNZ`` entries: its row pointers and column indices
+CSR_ROWS, CSR_COLS = [0, 1, 3, 3, 5, 7], [0, 2, 3, 1, 5, 0, 4]
 
 
 def einsum(subscripts: str) -> blas.Einsum:
@@ -63,6 +66,74 @@ CASES = {
     "einsum_dot": (
         lambda: einsum("i,i->"),
         {"_a": ((N,), "vec"), "_b": ((N,), "vec"), "_c": ((1,), "vec")},
+        {"_c"},
+    ),
+    "csrmv": (
+        lambda: sparse.CSRMV("op"),
+        {
+            "_a_rows": ((M + 1,), "run"),
+            "_a_cols": ((NNZ,), "run"),
+            "_a_vals": ((NNZ,), "run"),
+            "_b": ((N,), "run"),
+            "_c": ((M,), "run"),
+        },
+        {"_c"},
+    ),
+    "csrmv_strided": (
+        lambda: sparse.CSRMV("op"),
+        {
+            "_a_rows": ((M + 1,), "run"),
+            "_a_cols": ((NNZ,), "run"),
+            "_a_vals": ((NNZ,), "run"),
+            "_b": ((N,), "vec"),
+            "_c": ((M,), "vec"),
+        },
+        {"_c"},
+    ),
+    "csrmv_beta": (
+        lambda: sparse.CSRMV("op", alpha=2, beta=3),
+        {
+            "_a_rows": ((M + 1,), "run"),
+            "_a_cols": ((NNZ,), "run"),
+            "_a_vals": ((NNZ,), "run"),
+            "_b": ((N,), "run"),
+            "_cin": ((M,), "run"),
+            "_c": ((M,), "run"),
+        },
+        {"_c"},
+    ),
+    "csrmm": (
+        lambda: sparse.CSRMM("op"),
+        {
+            "_a_rows": ((M + 1,), "run"),
+            "_a_cols": ((NNZ,), "run"),
+            "_a_vals": ((NNZ,), "run"),
+            "_b": ((N, M), "mat"),
+            "_c": ((M, M), "mat"),
+        },
+        {"_c"},
+    ),
+    "csrmm_beta": (
+        lambda: sparse.CSRMM("op", alpha=2, beta=3),
+        {
+            "_a_rows": ((M + 1,), "run"),
+            "_a_cols": ((NNZ,), "run"),
+            "_a_vals": ((NNZ,), "run"),
+            "_b": ((N, M), "mat"),
+            "_cin": ((M, M), "mat"),
+            "_c": ((M, M), "mat"),
+        },
+        {"_c"},
+    ),
+    "csrmm_transposed": (
+        lambda: sparse.CSRMM("op", transB=True),
+        {
+            "_a_rows": ((M + 1,), "run"),
+            "_a_cols": ((NNZ,), "run"),
+            "_a_vals": ((NNZ,), "run"),
+            "_b": ((M, N), "mat"),
+            "_c": ((M, M), "mat"),
+        },
         {"_c"},
     ),
     "scan": (
@@ -220,6 +291,9 @@ CASES = {
 #: The output connectors that write the array of an input connector in place
 IN_PLACE = {"_xout": "_xin", "_rhs_out": "_rhs_in"}
 
+#: The backing array of an output that starts from its ``_cin``
+BETA_OUTPUT = {"_c": "_cin"}
+
 #: The connectors that are no ``float64``
 DTYPES = {
     "_out_idx": dace.int64,
@@ -228,6 +302,8 @@ DTYPES = {
     "_mrg_mask": dace.bool_,
     "_ipiv": dace.int32,
     "_piv": dace.int32,
+    "_a_rows": dace.int32,
+    "_a_cols": dace.int32,
 }
 
 #: The LAPACK cases, whose ``_res`` is the integer status of the routine
@@ -263,7 +339,8 @@ def build(case: str, implementation: str) -> dace.SDFG:
             if conn == "_res" and case in LAPACK_CASES
             else DTYPES.get(conn, dace.float64)
         )
-        array = f"X{IN_PLACE.get(conn, conn)}"
+        in_place = {**IN_PLACE, **(BETA_OUTPUT if "_cin" in connectors else {})}
+        array = f"X{in_place.get(conn, conn)}"
         if array not in sdfg.arrays:
             sdfg.add_array(array, backing, dtype)
         sdfg.add_view(f"V{conn}", list(shape), dtype, strides=strides)
@@ -287,8 +364,9 @@ def view_names(sdfg: dace.SDFG) -> list[str]:
     ]
 
 
-#: The short circuit of ``AllNode`` reduces a whole rank-1 mask only, which no slice of a matrix is
-UNSUPPORTED = {("all", "sequential")}
+#: The short circuit of ``AllNode`` reduces a whole rank-1 mask only, which no slice of a matrix is. MKL reads a
+#: vector as one run and does not transpose ``B``.
+UNSUPPORTED = {("all", "sequential"), ("csrmv_strided", "MKL"), ("csrmm_transposed", "MKL")}
 
 
 def cases() -> list:
@@ -305,6 +383,7 @@ def cases() -> list:
             "MemcpyCPU",
             "FFTW3",
             "specialize",
+            "MKL",
         )
         if implementation in spec[0]().implementations and (case, implementation) not in UNSUPPORTED
     ]
@@ -325,6 +404,10 @@ def test_a_node_reads_a_slice_in_place_of_its_view(case, implementation):
     for pivots, first in (("X_ipiv", 1), ("X_piv", 0)):
         if pivots in args:
             args[pivots] = np.minimum(np.arange(first, len(args[pivots]) + first), N - 1 + first).astype(np.int32)
+    # The index arrays of a CSR matrix sit one element into their backing run
+    for index, values in (("X_a_rows", CSR_ROWS), ("X_a_cols", CSR_COLS)):
+        if index in args:
+            args[index][1 : 1 + len(values)] = values
     expected = {k: v.copy() for k, v in args.items()}
     got = {k: v.copy() for k, v in args.items()}
     kept(**expected)
