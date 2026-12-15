@@ -13,14 +13,20 @@ from dace.properties import CodeBlock
 from dace.sdfg import nodes
 from dace.sdfg.state import ConditionalBlock, ControlFlowRegion, LoopRegion
 from dace.transformation import pass_pipeline as ppl
+from dace.transformation.passes.loop_specialization import SPECIALIZATION_FALLBACK_PIN
 from dace.transformation.passes.offloading.host_maps import (
     host_maps,
+    is_fallback_loop,
     map_containers_and_traffic,
     maps_pinned_by_host_loops,
     moved_elements,
 )
-from dace.transformation.passes.offloading.offload_to_accelerator import OffloadToAccelerator
+from dace.transformation.passes.offloading.offload_to_accelerator import (
+    OffloadToAccelerator,
+    in_sequential_specialization_arm,
+)
 from dace.transformation.passes.offloading.offloading_helpers import is_callback_tasklet
+from dace.transformation.passes.parallelization.wavefront.skew import WAVEFRONT_PIN
 
 NB = dace.symbol("NB")
 NLEV = dace.symbol("NLEV")
@@ -261,10 +267,10 @@ def test_a_sequential_scan_in_a_loop_region_is_not_offloaded():
     assert not maps, f"a sequential scan must not gain a map, got {maps}"
 
 
-def pinned_loop_over_a_map(parent: ControlFlowRegion) -> nodes.MapEntry:
-    """``for i: B[:] = A[:] + i`` with the loop pinned sequential, added to ``parent``; returns the map."""
+def pinned_loop_over_a_map(parent: ControlFlowRegion, pin: str = "a test pin") -> nodes.MapEntry:
+    """``for i: B[:] = A[:] + i`` with the loop pinned sequential by ``pin``, added to ``parent``; returns the map."""
     loop = LoopRegion("carried", "i < N", "i", "i = 0", "i = i + 1")
-    loop.pinned_by = "a test pin"
+    loop.pinned_by = pin
     parent.add_node(loop, is_start_block=True)
     body = loop.add_state("body", is_start_block=True)
     _, entry, _ = body.add_mapped_tasklet(
@@ -279,6 +285,21 @@ def sdfg_with_two_arrays(name: str) -> dace.SDFG:
     sdfg.add_array("A", ["N"], dace.float64)
     sdfg.add_array("B", ["N"], dace.float64)
     return sdfg
+
+
+# Reproducer: a wavefront pin at the top of a branch was taken for a specialization's fallback arm
+@pytest.mark.parametrize("pin, fallback", [(WAVEFRONT_PIN, False), (SPECIALIZATION_FALLBACK_PIN, True)])
+def test_only_a_specializations_pin_makes_a_branch_a_fallback_arm(pin: str, fallback: bool):
+    sdfg = sdfg_with_two_arrays("fallback_arm")
+    conditional = ConditionalBlock("branch")
+    sdfg.add_node(conditional, is_start_block=True)
+    arm = ControlFlowRegion("arm", sdfg=sdfg)
+    conditional.add_branch(CodeBlock("N > 4"), arm)
+    loop = LoopRegion("seq", "i < N", "i", "i = 0", "i = i + 1")
+    loop.pinned_by = pin
+    arm.add_node(loop, is_start_block=True)
+    assert is_fallback_loop(loop) is fallback
+    assert in_sequential_specialization_arm(loop) is fallback
 
 
 def test_a_loop_pinned_for_a_carried_dependence_keeps_its_map_a_kernel():
@@ -298,7 +319,7 @@ def test_the_sequential_fallback_arm_of_a_guard_keeps_its_map_on_the_host():
     sdfg.add_node(guard, is_start_block=True)
     arm = ControlFlowRegion("seq_arm", sdfg=sdfg)
     guard.add_branch(CodeBlock("N > 1"), arm)
-    entry = pinned_loop_over_a_map(arm)
+    entry = pinned_loop_over_a_map(arm, SPECIALIZATION_FALLBACK_PIN)
 
     pinned = maps_pinned_by_host_loops(sdfg)
 
@@ -512,7 +533,7 @@ def test_a_map_kept_on_the_host_over_a_program_size_is_shared_out():
     sdfg.add_node(guard, is_start_block=True)
     arm = ControlFlowRegion("seq_arm", sdfg=sdfg)
     guard.add_branch(CodeBlock("N > 1"), arm)
-    pinned_loop_over_a_map(arm)
+    pinned_loop_over_a_map(arm, SPECIALIZATION_FALLBACK_PIN)
 
     OffloadToAccelerator().apply_pass(sdfg, {})
 

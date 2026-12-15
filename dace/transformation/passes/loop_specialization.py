@@ -67,6 +67,14 @@ GUARD_FALLBACK_REDUCTION = (
 RELATION_OPERATORS = {"==", "!=", "<", "<=", ">", ">="}
 
 
+#: ``pinned_by`` of the in-order arm of a run-time specialization: what tells a fallback from any other pinned loop.
+SPECIALIZATION_FALLBACK_PIN = "a run-time loop specialization: it is the in-order arm for inputs its check rejects"
+#: ``pinned_by`` of the in-order clone a scatter guard dispatches to when its check finds colliding slots.
+SCATTER_FALLBACK_PIN = "a scatter guard: it is the in-order arm for inputs whose indices collide"
+#: Every ``pinned_by`` a sequential fallback arm carries.
+FALLBACK_PINS = (SPECIALIZATION_FALLBACK_PIN, SCATTER_FALLBACK_PIN)
+
+
 def readable(expr: sympy.Basic) -> str:
     """``expr`` as a reader writes a test: ``inc != 0``, ``N > 0 and M > 0``, without a parenthesis around an operand."""
     if isinstance(expr, sympy.core.relational.Relational) and expr.rel_op in RELATION_OPERATORS:
@@ -323,9 +331,7 @@ def specialize_loop_under_condition(
     # Pin the fallback sequential so no later parallelizer (LoopToMap / LoopToReduce)
     # lifts it back to a Map -- it exists for values violating ``condition`` and must
     # stay sequential.
-    seq_loop.pinned_by = (
-        "a run-time loop specialization: it is the in-order arm for inputs its check rejects" if pin else ""
-    )
+    seq_loop.pinned_by = SPECIALIZATION_FALLBACK_PIN if pin else ""
     conditional, par_region, seq_region = version_block(
         loop,
         f"{loop.label}_specialize",

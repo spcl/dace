@@ -15,6 +15,7 @@ from dace.ordered import OrderedSet
 from dace.sdfg import SDFG, nodes
 from dace.sdfg.state import ConditionalBlock, ControlFlowRegion, LoopRegion, SDFGState, SymbolResolver, is_written
 from dace.symbolic_facts import is_small_extent
+from dace.transformation.passes.loop_specialization import FALLBACK_PINS
 from dace.transformation.passes.offloading.taskloop import is_computation, sdfg_only_launches
 
 #: Maps that keep a host schedule: ``None`` names none, a list names each as a map label or as the ``MapEntry``.
@@ -236,11 +237,14 @@ def stays_with_the_loop(
 
 
 def is_fallback_loop(loop: LoopRegion) -> bool:
-    """Whether ``loop`` is a guarded specialization's sequential fallback: pinned sequential at the top
-    level of a conditional's branch. A carried-dependence or wavefront pin elsewhere is no fallback."""
+    """Whether ``loop`` is a guarded specialization's sequential fallback: pinned by the specialization
+    (:data:`FALLBACK_PINS`) at the top level of a conditional's branch. A carried-dependence or wavefront pin is no
+    fallback, wherever it sits."""
     branch = loop.parent_graph
     return (
-        loop.pinned_by and isinstance(branch, ControlFlowRegion) and isinstance(branch.parent_graph, ConditionalBlock)
+        loop.pinned_by in FALLBACK_PINS
+        and isinstance(branch, ControlFlowRegion)
+        and isinstance(branch.parent_graph, ConditionalBlock)
     )
 
 

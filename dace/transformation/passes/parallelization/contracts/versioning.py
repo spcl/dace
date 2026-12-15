@@ -57,6 +57,7 @@ from dace.transformation.interstate.condition_fusion import ConditionFusion
 from dace.transformation.interstate.loop_to_map import LoopRefusal, Refusal
 from dace.transformation.passes.analysis import array_facts, loop_analysis
 from dace.transformation.passes.loop_specialization import (
+    SPECIALIZATION_FALLBACK_PIN,
     accumulation,
     body_assignments,
     evaluate_before,
@@ -1336,7 +1337,7 @@ def segment_rewrite(par_loop: LoopRegion, context: ContractContext) -> bool:
     if isinstance(conditional, ConditionalBlock) and len(conditional.branches) == 2:
         fallback = conditional.branches[1][1].nodes()[0]
         if isinstance(fallback, LoopRegion):
-            fallback.pinned_by = "a run-time loop specialization: it is the in-order arm for inputs its check rejects"
+            fallback.pinned_by = SPECIALIZATION_FALLBACK_PIN
     return parallelize_loop(par_loop.sdfg, par_loop, proven=True, propagate=False)
 
 
@@ -2457,7 +2458,7 @@ def level_rewrite(par_anchor: LoopRegion, context: ContractContext) -> bool:
     if isinstance(conditional, ConditionalBlock) and len(conditional.branches) == 2:
         fallback = conditional.branches[1][1].nodes()[0]
         if isinstance(fallback, LoopRegion):
-            fallback.pinned_by = "a run-time loop specialization: it is the in-order arm for inputs its check rejects"
+            fallback.pinned_by = SPECIALIZATION_FALLBACK_PIN
     owner = par_anchor.sdfg
     found = level_candidate(par_anchor, context)
     if found is None:

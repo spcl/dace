@@ -58,7 +58,12 @@ from dace.transformation.passes.length_one_array_scalar_conversion import (
     ConvertLengthOneArraysToScalars,
     ConvertScalarsToLengthOneArrays,
 )
-from dace.transformation.passes.offloading.host_maps import HostMapSpec, host_maps, maps_pinned_by_host_loops
+from dace.transformation.passes.offloading.host_maps import (
+    HostMapSpec,
+    host_maps,
+    is_fallback_loop,
+    maps_pinned_by_host_loops,
+)
 from dace.transformation.passes.offloading.offloading_helpers import (
     add_fallthrough_branches,
     enclosing_kernel,
@@ -114,7 +119,7 @@ def in_sequential_specialization_arm(block) -> bool:
         if (
             isinstance(current, ControlFlowRegion)
             and isinstance(current.parent_graph, ConditionalBlock)
-            and any(isinstance(b, LoopRegion) and b.pinned_by for b in current.nodes())
+            and any(isinstance(b, LoopRegion) and is_fallback_loop(b) for b in current.nodes())
         ):
             return True
         current = current.parent_graph
@@ -131,7 +136,7 @@ def is_own_fallback_arm(conditional: ControlFlowBlock | None, block: ControlFlow
     if not isinstance(conditional, ConditionalBlock) or block is None:
         return False
     return any(
-        block.parent_graph is branch and any(isinstance(b, LoopRegion) and b.pinned_by for b in branch.nodes())
+        block.parent_graph is branch and any(isinstance(b, LoopRegion) and is_fallback_loop(b) for b in branch.nodes())
         for condition, branch in conditional.branches
     )
 
@@ -2075,7 +2080,7 @@ class OffloadToAccelerator(ppl.Pass):
         # add array accesses in branches
         sides = [(branch, *self.get_data_locations_of_cfregion(sdfg, branch)) for _, branch in block.branches]
         for branch, g, c in sides:
-            if any(isinstance(b, LoopRegion) and b.pinned_by for b in branch.nodes()):
+            if any(isinstance(b, LoopRegion) and is_fallback_loop(b) for b in branch.nodes()):
                 # A fallback arm copies in and out inside itself (:func:`in_sequential_specialization_arm`),
                 # so what the other arms keep on the device is device data at this block's boundary too;
                 # reported as host, every execution would round-trip it for the rarely-taken arm.

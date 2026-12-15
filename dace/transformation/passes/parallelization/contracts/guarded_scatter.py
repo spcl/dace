@@ -57,7 +57,7 @@ from dace.transformation.dataflow.wcr_conversion import read_only_outward
 from dace.transformation.helpers import get_parent_map_and_loop_scopes
 from dace.transformation.interstate.loop_to_map import Refusal, stores_may_meet
 from dace.transformation.passes.analysis import array_facts, loop_analysis
-from dace.transformation.passes.loop_specialization import label_arms, version_block
+from dace.transformation.passes.loop_specialization import SCATTER_FALLBACK_PIN, label_arms, version_block
 from dace.transformation.passes.parallelization.parallelize_loops import ProbeSession, parallelize_loop, probes_of
 from dace.transformation.passes.scatter_conflict_guard import (
     ScatterIndexSlice,
@@ -422,8 +422,6 @@ def own_slot_reads(loop: LoopRegion, owner: SDFG, targets: set[str], bindings: d
     return frozenset(name for name, seen in slots.items() if len(seen) == 1 and None not in seen)
 
 
-#: ``pinned_by`` of the in-order clone a scatter guard dispatches to when its check finds colliding slots.
-SCATTER_FALLBACK_PIN = "a scatter guard: it is the in-order arm for inputs whose indices collide"
 #: The refusals of a loop whose only conflicts may be its scatter's: colliding stores and the reads among them.
 SCATTER_REFUSALS = frozenset({Refusal.NON_UNIQUE_WRITE, Refusal.OVERLAPPING_WRITES, Refusal.CARRIED_DEPENDENCE})
 
