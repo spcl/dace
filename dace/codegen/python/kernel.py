@@ -1353,7 +1353,9 @@ class TileStatement:
                 )
                 lane += 1
             indices.append(index)
-        if len(widths) > 1 and indices:
+        # A pointer is a tile whenever its value is (Triton refuses a tile value through a scalar pointer), so the
+        # lanes of a tile of one lane are added to the last index even in a one-dim tile
+        if indices:
             indices[-1] += "".join(f" + {self.dialect.lane(widths, d)}" for d in range(len(widths)) if widths[d] == 1)
         return Element(indices, [tile_expr(self.dialect, stride) for stride in desc.strides], tile=True)
 
