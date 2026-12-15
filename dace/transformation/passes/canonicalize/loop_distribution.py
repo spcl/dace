@@ -1434,14 +1434,14 @@ def guarded_groups(loop: LoopRegion, sdfg: SDFG, index: LoopSplitIndex) -> list[
             if not iteration_distinct([a.subset for a in stores], loop.loop_variable):
                 return None
             offsets = OrderedSet(access_offset(r.subset, w.subset) for r in reads for w in stores)
-            if offsets != OrderedSet([0]):
+            if set(offsets) != {0}:
                 # A read at a constant offset from the stores sees another iteration's store: the iteration that runs
                 # it orders the clones whole, the store's clone first when it ran earlier (TSVC s161: ``c[i + 1]``
                 # stored, ``c[i]`` read in the other arm), the reader's first when it runs later.
                 directions = store_directions(reads, stores, offsets, loop)
-                if directions == OrderedSet([-1]):
+                if directions is not None and set(directions) == {-1}:
                     after[writer][reader] = None
-                elif directions == OrderedSet([1]):
+                elif directions is not None and set(directions) == {1}:
                     after[reader][writer] = None
                 elif directions is None or len(directions) > 0:
                     return None

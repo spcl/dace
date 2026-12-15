@@ -416,7 +416,7 @@ class RerollUnrolledLoops(ppl.Pass):
                 expr = symbolic.pystr_to_symbolic(rhs.strip())
             except Exception:
                 return False
-            return OrderedSet(str(s) for s in expr.free_symbols) == OrderedSet(["__inp"])
+            return {str(s) for s in expr.free_symbols} == {"__inp"}
         return False
 
     def _carried_accumulator_op(self, state: SDFGState, acc: str) -> str | None:

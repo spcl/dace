@@ -276,7 +276,7 @@ def _dedup_boundary_aliases(state: SDFGState, keep: nodes.NestedSDFG) -> None:
     for value_str, keys in groups.items():
         if len(keys) < 2:
             continue
-        canon = next((k for k in keys if k == value_str), sorted(keys)[0])
+        canon = next((k for k in keys if k == value_str), min(keys))
         for k in keys:
             if k != canon:
                 sym_repl[k] = canon

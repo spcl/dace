@@ -302,7 +302,7 @@ def fold_split_accumulator(
     if single_carried_scalar_op(s2, tail) != op:
         return False
     # ``tail`` must appear ONLY in init_state, s2, and post (never on interstate edges).
-    if scratch_index.get(tail) != OrderedSet([init_state, s2, post]):
+    if set(scratch_index.get(tail, ())) != {init_state, s2, post}:
         return False
     sdfg = first.sdfg
     if any(tail in e.data.free_symbols for e in sdfg.all_interstate_edges(recursive=True)):

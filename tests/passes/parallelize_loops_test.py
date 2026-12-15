@@ -20,7 +20,6 @@ import numpy as np
 import pytest
 
 import dace
-from dace.ordered import OrderedSet
 from dace.properties import CodeBlock
 from dace.sdfg import nodes
 from dace.sdfg.propagation import propagate_memlets_sdfg
@@ -514,10 +513,10 @@ def test_a_lifted_state_whose_holder_is_not_pending_is_propagated_itself():
     assert propagated_directly([inner]) == [inner]
 
 
-def context_facts(sd: dace.SDFG) -> tuple[dict[str, list[dace.SDFGState]], list[Any], OrderedSet[str]]:
+def context_facts(sd: dace.SDFG) -> tuple[dict[str, list[dace.SDFGState]], list[Any], set[str]]:
     ctx = build_lift_context(sd, build_lift_invariants(sd))
     access = {name: list(states) for name, states in ctx.access_states.items()}
-    return access, list(ctx.block_order), OrderedSet(sd.free_symbols)
+    return access, list(ctx.block_order), set(sd.free_symbols)
 
 
 def test_a_lift_leaves_every_other_sdfgs_context_exact() -> None:

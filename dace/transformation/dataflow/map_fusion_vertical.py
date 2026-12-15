@@ -1293,7 +1293,7 @@ class MapFusionVertical(transformation.SingleStateTransformation):
 
         # Counted per NODE, not per edge: a node reached by several exit edges is one entry here
         #  and one group in `handle_intermediate_set()`.
-        assert processed_inter_nodes == OrderedSet(e.dst for e in (pure_outputs | exclusive_outputs | shared_outputs))
+        assert set(processed_inter_nodes) == {e.dst for e in (pure_outputs | exclusive_outputs | shared_outputs)}
         return (pure_outputs, exclusive_outputs, shared_outputs)
 
     @staticmethod
