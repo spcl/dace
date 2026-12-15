@@ -38,6 +38,7 @@ from dace.transformation.passes.vectorization.utils.tile_access import (
     index_reads,
     jointly_indexed_dims,
     pair_buffer,
+    pair_window,
 )
 
 #: Associative reduction ops allowed on a lifted boundary WCR.
@@ -317,6 +318,22 @@ def jointly_indexed_violations(sdfg: SDFG, widths: tuple[int, ...]) -> Iterator[
                     f"{sd.name}.{state.label}: {memlet.data}[{memlet.subset}] dim {joint[0]} is indexed jointly by "
                     f"several of the tile iter-vars {iter_vars} (a linearized multi-dimensional access)"
                 ),
+                entry.map.label,
+            )
+
+
+def pair_gather_violations(sdfg: SDFG, widths: tuple[int, ...]) -> Iterator[tuple[str, str]]:
+    """Every gather or scatter of an innermost tile map that takes a whole complex float pair
+    (``vc[i, i, 0:2]``), as ``(message, map label)``: a pair tile moves as a copy of its window only, so
+    :class:`InsertTileLoadStore` would take the pair dim as a lane dim."""
+    for sd, state, edge, entry, iter_vars in tile_body_accesses(sdfg, widths):
+        memlet = edge.data
+        if PerDimKind.GATHER in classify_tile_access(memlet.subset, iter_vars, sd, state).per_dim_kind and pair_window(
+            sd.arrays[memlet.data], memlet.subset
+        ):
+            kind_of_access = "scatter" if isinstance(edge.dst, (AccessNode, MapExit)) else "gather"
+            yield (
+                f"{sd.name}.{state.label}: a {kind_of_access} of the float pairs of {memlet.data}[{memlet.subset}]",
                 entry.map.label,
             )
 

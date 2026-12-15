@@ -10,6 +10,7 @@ import pytest
 import dace
 from dace.libraries.blas.nodes.gemm import Gemm
 from dace.libraries.fft.nodes.fft import FFT
+from dace.libraries.tileops.nodes.tile_op import TileOp
 from dace.transformation.passes.canonicalize.finalize import offload_to_gpu
 from dace.transformation.passes.canonicalize.pipeline import canonicalize
 from dace.transformation.passes.complex_to_real_pairs import ComplexToRealPairs
@@ -568,6 +569,15 @@ def complex_diagonal(a: dace.complex128[N], vc: dace.complex128[N, N]):
 
 # Reproducer (qe_cegterg): the scatter of the diagonal ``vc[i, i, 0:2]`` took the pair dim as a lane dim
 # ("TileScatter: dim_strides [0] has a 0 on a non-scatter tile dim")
+# Reproducer: the scatter of the diagonal pair was refused after tiling began ("a scatter of the float pairs of 'vc'");
+# the gate leaves its map scalar
+def test_a_complex_diagonal_scatter_leaves_its_map_untiled():
+    with pytest.warns(UserWarning, match="scatter of the float pairs"):
+        sdfg = triton_program(complex_diagonal)
+
+    assert not any(isinstance(node, TileOp) for node, _ in sdfg.all_nodes_recursive())
+
+
 @pytest.mark.gpu
 @pytest.mark.tile
 @pytest.mark.triton
@@ -606,4 +616,5 @@ if __name__ == "__main__":
     test_interstate_code_reads_a_complex_element_by_its_components(0.5)
     test_interstate_code_reads_a_complex_element_by_its_components(2.0)
     test_a_one_element_complex_array_splits_into_two_scalars()
+    test_a_complex_diagonal_scatter_leaves_its_map_untiled()
     test_a_complex_diagonal_write_keeps_its_map_scalar()

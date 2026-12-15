@@ -155,6 +155,7 @@ from dace.transformation.passes.vectorization.utils.pass_invariants import (
     nested_sdfg_wcr_violations,
     no_lane_collapsing_nested_sdfgs,
     no_widened_scalar_tasklets,
+    pair_gather_violations,
 )
 
 # Unified WidenAccesses pass.
@@ -485,7 +486,7 @@ class AssertNoNestedSDFGWCR(ppl.Pass):
 class AssertNoUnsplattableAccesses(ppl.Pass):
     """Vectorizer-entry guard: no tile map holds an access the tile window or a splat cannot express.
 
-    Five shapes, each decided on the graph as it enters, before the remainder split and the tile passes mutate it:
+    Six shapes, each decided on the graph as it enters, before the remainder split and the tile passes mutate it:
 
     * an array dim indexed JOINTLY by several tile iter-vars (``flat[N*i + j]`` under an ``(i, j)`` tile): its lane
       set is a strided box over one dim, which a per-dim tile window cannot express.
@@ -493,6 +494,7 @@ class AssertNoUnsplattableAccesses(ppl.Pass):
       value everywhere.
     * a gather or scatter whose index is read through an index that is itself a gather (``B[nl[igk[i]]]``).
     * a reduction whose addend is the same on every lane (``q *= 0.99``): no tile-op fold expresses it.
+    * a gather or scatter of whole complex float pairs (``vc[i, i, 0:2]``): a pair tile moves as a window only.
     * a tasklet that subscripts an array connector other than as the plain gather ``_o = _arr[_idx]``.
 
     The maps holding one stay scalar. Read-only except for that marking.
@@ -519,6 +521,7 @@ class AssertNoUnsplattableAccesses(ppl.Pass):
             for message, label in (
                 *jointly_indexed_violations(sdfg, self.widths),
                 *nested_gather_violations(sdfg, self.widths),
+                *pair_gather_violations(sdfg, self.widths),
                 *lane_id_const_assign_violations(sdfg, self.widths),
                 *invariant_reduction_addend_violations(sdfg, self.widths),
                 *unlowerable_indexed_read_violations(sdfg, self.widths),
