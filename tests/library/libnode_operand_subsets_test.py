@@ -15,7 +15,8 @@ import pytest
 import dace
 from dace import data
 from dace import nodes as nd
-from dace.libraries import blas, lapack, standard
+from dace.libraries import blas, fft, lapack, standard
+from dace.libraries.linalg.nodes import lu, triangular_solve
 from dace.libraries.standard.nodes import scan as scan_module
 from dace.transformation.passes.remove_views import RemoveViews
 
@@ -131,6 +132,22 @@ CASES = {
         },
         {"_rhs_out", "_res"},
     ),
+    "fft": (lambda: fft.FFT("op"), {"_inp": ((M, N), "block"), "_out": ((M, N), "block")}, {"_out"}),
+    "lu": (
+        lambda: lu.LU("op"),
+        {"_a": ((N, N), "block"), "_lu": ((N, N), "block"), "_piv": ((N,), "run")},
+        {"_lu", "_piv"},
+    ),
+    "lu_solve": (
+        lambda: lu.LUSolve("op"),
+        {"_lu": ((N, N), "block"), "_piv": ((N,), "run"), "_b": ((N, M), "block"), "_x": ((N, M), "block")},
+        {"_x"},
+    ),
+    "triangular_solve": (
+        lambda: triangular_solve.TriangularSolve("op"),
+        {"_a": ((N, N), "block"), "_b": ((N, M), "block"), "_x": ((N, M), "block")},
+        {"_x"},
+    ),
     "scal": (lambda: blas.Scal("op", a=2), {"_x": ((N,), "vec"), "_res": ((N,), "vec")}, {"_res"}),
     "axpy": (
         lambda: blas.Axpy("op", a=2, n=N),
@@ -185,9 +202,12 @@ DTYPES = {
     "_mask": dace.bool_,
     "_mrg_mask": dace.bool_,
     "_ipiv": dace.int32,
+    "_piv": dace.int32,
 }
 
 #: The LAPACK cases, whose ``_res`` is the integer status of the routine
+#: The cases on complex data
+COMPLEX_CASES = {"fft"}
 LAPACK_CASES = {"getrf", "potrf", "syevd", "getri", "getrs"}
 
 
@@ -211,7 +231,13 @@ def build(case: str, implementation: str) -> dace.SDFG:
             backing, subset, strides = (shape[0] + 2, shape[1]), f"1:{1 + shape[0]}, 0:{shape[1]}", [shape[1], 1]
         else:
             backing, subset, strides = (shape[0], 2), f"0:{shape[0]}, 1", [2]
-        dtype = dace.int32 if conn == "_res" and case in LAPACK_CASES else DTYPES.get(conn, dace.float64)
+        dtype = (
+            dace.complex128
+            if case in COMPLEX_CASES
+            else dace.int32
+            if conn == "_res" and case in LAPACK_CASES
+            else DTYPES.get(conn, dace.float64)
+        )
         array = f"X{IN_PLACE.get(conn, conn)}"
         if array not in sdfg.arrays:
             sdfg.add_array(array, backing, dtype)
@@ -236,15 +262,26 @@ def view_names(sdfg: dace.SDFG) -> list[str]:
     ]
 
 
-#: The short circuit of ``AllNode`` reduces a whole rank-1 mask only, which no slice of a matrix is
-UNSUPPORTED = {("all", "sequential")}
+#: The short circuit of ``AllNode`` reduces a whole rank-1 mask only, which no slice of a matrix is. The OpenBLAS
+#: expansions of ``LU`` and ``LUSolve`` name their pivot scratch ``_ipiv`` like the connector of the LAPACK node they nest, with or without a
+#: View.
+UNSUPPORTED = {("all", "sequential"), ("lu", "OpenBLAS"), ("lu_solve", "OpenBLAS")}
 
 
 def cases() -> list:
     return [
         pytest.param(case, implementation, id=f"{case}-{implementation}")
         for case, spec in CASES.items()
-        for implementation in ("pure", "OpenBLAS", "CPU", "sequential", "reduction", "MappedTasklet", "MemcpyCPU")
+        for implementation in (
+            "pure",
+            "OpenBLAS",
+            "CPU",
+            "sequential",
+            "reduction",
+            "MappedTasklet",
+            "MemcpyCPU",
+            "FFTW3",
+        )
         if implementation in spec[0]().implementations and (case, implementation) not in UNSUPPORTED
     ]
 
@@ -259,8 +296,9 @@ def test_a_node_reads_a_slice_in_place_of_its_view(case, implementation):
     assert view_names(kept)
     rng = np.random.default_rng(0)
     args = {name: (2 * rng.random(desc.shape)).astype(desc.dtype.type) for name, desc in kept.arglist().items()}
-    if "X_ipiv" in args:  # a pivot is a row of the matrix, counted from 1
-        args["X_ipiv"] = np.minimum(np.arange(1, len(args["X_ipiv"]) + 1), N).astype(np.int32)
+    for pivots in ("X_ipiv", "X_piv"):  # a pivot is a row of the matrix, counted from 1
+        if pivots in args:
+            args[pivots] = np.minimum(np.arange(1, len(args[pivots]) + 1), N).astype(np.int32)
     expected = {k: v.copy() for k, v in args.items()}
     got = {k: v.copy() for k, v in args.items()}
     kept(**expected)

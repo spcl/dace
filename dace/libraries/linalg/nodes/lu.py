@@ -316,6 +316,9 @@ VENDORS = ("OpenBLAS", "MKL", "cuSolverDn", "hipSolverDn")
 class LU(dace.sdfg.nodes.LibraryNode):
     """``lu, piv = scipy.linalg.lu_factor(a)`` (the module docstring)."""
 
+    #: Its expansions read the operands from the memlet subsets (``blas_helpers.operand``)
+    operand_subsets = "squeeze"
+
     implementations = {"pure": ExpandLUPure, **{v: library_expansion(LibraryLU, v, []) for v in VENDORS}}
     default_implementation = "pure"
 
@@ -335,6 +338,9 @@ class LU(dace.sdfg.nodes.LibraryNode):
 @dace.library.node
 class LUSolve(dace.sdfg.nodes.LibraryNode):
     """``x = scipy.linalg.lu_solve((lu, piv), b, trans)`` (the module docstring)."""
+
+    #: Its expansions read the operands from the memlet subsets (``blas_helpers.operand``)
+    operand_subsets = "squeeze"
 
     implementations = {"pure": ExpandLUSolvePure, **{v: library_expansion(LibraryLUSolve, v, []) for v in VENDORS}}
     default_implementation = "pure"
