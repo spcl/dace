@@ -21,7 +21,6 @@ streamed all four and stored ``a`` (40.9 ms against 29.2 ms branchy at preset L)
 """
 
 import ast
-import copy
 from typing import Any
 
 from dace import SDFG, dtypes, symbolic
@@ -137,30 +136,28 @@ def convertible(body: SDFG, lanes: set[str], inputs: set[str]) -> bool:
     return True
 
 
-def if_convert(node: nodes.NestedSDFG, state: SDFGState) -> bool:
-    """Lower every conditional of ``node``'s SDFG to ITE selects, or leave it as it was if one remains.
+def if_convert(node: nodes.NestedSDFG) -> None:
+    """Lower every conditional of ``node``'s SDFG to ITE selects.
 
-    The lowering proves each arm in range from the maps around it, so it runs on the attached body, not on a copy."""
-    body, kept = node.sdfg, copy.deepcopy(node.sdfg)
-    try:
-        for step in (
-            DemoteDataReadingInterstateSymbols(),
-            LowerInterstateConditionalAssignmentsToTasklets(),
-            SameWriteSetIfElseToITECFG(),
-            BranchNormalization(),
-        ):
-            step.apply_pass(body, {})
-        if not any(isinstance(b, ConditionalBlock) for b in body.all_control_flow_blocks()):
-            return True
-    except NotImplementedError:
-        pass
-    kept.parent = state
-    kept.parent_sdfg = state.sdfg
-    kept.parent_nsdfg_node = node
-    node.sdfg = kept
-    # The copy and the SDFGs nested in it are new to the root's cfg_list, which cfg_id reads
-    state.sdfg.root_sdfg.reset_cfg_list()
-    return False
+    The lowering proves each arm in range from the maps around it, so it runs on the attached body, not on a copy.
+    :func:`convertible` has accepted the body, so a conditional that survives is a lowering gap, not a refusal.
+
+    :raises NotImplementedError: when a conditional remains after the lowering.
+    """
+    body = node.sdfg
+    for step in (
+        DemoteDataReadingInterstateSymbols(),
+        LowerInterstateConditionalAssignmentsToTasklets(),
+        SameWriteSetIfElseToITECFG(),
+        BranchNormalization(),
+    ):
+        step.apply_pass(body, {})
+    left = [b.label for b in body.all_control_flow_blocks() if isinstance(b, ConditionalBlock)]
+    if left:
+        raise NotImplementedError(
+            f"IfConvertParallelMapBodies: conditional(s) {left} of {body.name!r} survive SameWriteSetIfElseToITECFG "
+            f"and BranchNormalization although convertible() accepted the body"
+        )
 
 
 class IfConvertParallelMapBodies(ppl.Pass):
@@ -194,5 +191,6 @@ class IfConvertParallelMapBodies(ppl.Pass):
                 inputs = {name for name in node.in_connectors if not isinstance(node.sdfg.arrays[name], dt.Stream)}
                 if not convertible(node.sdfg, lanes, inputs):
                     continue
-                converted += if_convert(node, state)
+                if_convert(node)
+                converted += 1
         return converted or None

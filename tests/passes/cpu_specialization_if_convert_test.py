@@ -2,6 +2,7 @@
 """IfConvertParallelMapBodies: per-element if/else in a parallel map body becomes ITE selects (``?:``)."""
 
 import numpy as np
+import pytest
 
 import dace
 from dace.codegen.cpf import cpf
@@ -125,18 +126,17 @@ def test_an_integer_division_is_recognized():
     assert not integer_division(state, tasklet)
 
 
-def test_a_body_left_unconverted_is_listed_in_its_root():
-    """A branch around a loop stays: the body goes back to its copy, which the root's cfg_list must list, or the
-    transient-storage step after it fails on ``cfg_id`` (ICON velocity_tendencies on the CPU)."""
+def test_a_conditional_surviving_the_lowering_raises():
+    """A branch around a loop survives the branch lowering: ``if_convert`` raises and leaves no copy to swap back in
+    (``IfConvertParallelMapBodies`` only calls it on a body ``convertible`` accepted, which has no loop)."""
     sdfg = guarded_loop.to_sdfg(simplify=True)
-    node, state = next(
-        (node, state)
+    node = next(
+        node
         for node, state in sdfg.all_nodes_recursive()
         if isinstance(node, dace.nodes.NestedSDFG) and isinstance(state.entry_node(node), dace.nodes.MapEntry)
     )
-    assert not if_convert(node, state)
-    listed = set(map(id, sdfg.cfg_list))
-    assert all(id(nested) in listed for nested in sdfg.all_sdfgs_recursive())
+    with pytest.raises(NotImplementedError, match=r"conditional\(s\) \['if_\d+'\] .* survive"):
+        if_convert(node)
 
 
 def test_a_guarded_gather_keeps_its_branch():
@@ -165,6 +165,6 @@ def test_a_switch_whose_arms_read_their_own_arrays_keeps_its_branches():
 if __name__ == "__main__":
     test_nested_unequal_arms_become_selects_and_compute_the_reference()
     test_an_integer_division_is_recognized()
-    test_a_body_left_unconverted_is_listed_in_its_root()
+    test_a_conditional_surviving_the_lowering_raises()
     test_a_guarded_gather_keeps_its_branch()
     test_a_switch_whose_arms_read_their_own_arrays_keeps_its_branches()
