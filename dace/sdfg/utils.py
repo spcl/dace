@@ -7,7 +7,7 @@ import copy
 import re
 import time
 import warnings
-from collections.abc import Callable, Container, Generator, Iterable, Mapping, Sequence
+from collections.abc import Callable, Collection, Container, Generator, Iterable, Mapping, Sequence
 from typing import Any, Optional
 
 import numpy
