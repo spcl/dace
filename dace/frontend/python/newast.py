@@ -3647,15 +3647,19 @@ class ProgramVisitor(ExtNodeVisitor):
                 raise DaceSyntaxError(self, node, f"Incompatible subsets {target_subset} and {op_subset}")
             if op_name:
                 op1 = state.add_read(op_name, debuginfo=self.current_lineinfo)
-                inp_conn = {"__inp"}
+                inp_conn = {"__inp": None}
                 tasklet_code += f"__out{output_suffix} = __inp"
             else:
-                inp_conn = set()
+                inp_conn = {}
                 tasklet_code += f"__out{output_suffix} = {operand}"
-            inp_conn |= set(input_memlets.keys())
+            inp_conn.update(dict.fromkeys(input_memlets))
             op2 = state.add_write(target_name, debuginfo=self.current_lineinfo)
             tasklet = state.add_tasklet(
-                name=state.label, inputs=inp_conn, outputs={"__out"}, code=tasklet_code, debuginfo=self.current_lineinfo
+                name=state.label,
+                inputs=inp_conn,
+                outputs={"__out": None},
+                code=tasklet_code,
+                debuginfo=self.current_lineinfo,
             )
             if op_name:
                 inp_memlet = Memlet.simple(op_name, f"{op_subset}")
@@ -3923,7 +3927,7 @@ class ProgramVisitor(ExtNodeVisitor):
             op1 = state.add_read(rtarget_name, debuginfo=self.current_lineinfo)
             if op_name:
                 op2 = state.add_read(op_name, debuginfo=self.current_lineinfo)
-                inp_conns = {"__in1", "__in2"}
+                inp_conns = {"__in1": None, "__in2": None}
                 tasklet_code += f"__out = {binop_expr('__in1', op, '__in2')}"
             else:
                 inp_conns = {"__in1": None}
@@ -3933,7 +3937,7 @@ class ProgramVisitor(ExtNodeVisitor):
             tasklet = state.add_tasklet(
                 name=state.label,
                 inputs=inp_conns,
-                outputs={"__out"},
+                outputs={"__out": None},
                 code=tasklet_code,
                 debuginfo=self.current_lineinfo,
             )

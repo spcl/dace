@@ -497,6 +497,23 @@ def test_a_reshape_with_two_unknown_extents_is_refused():
         two_unknowns.to_sdfg()
 
 
+# Reproducer: x.reshape((B, -1)) over a symbolic (B, C, H) source gave the extent py_floor(B*C*H, B), which
+# never folds (its divisor may be zero), so later passes saw an opaque shape instead of C*H.
+def test_an_unknown_extent_that_divides_exactly_is_the_plain_quotient():
+    B, C, H = (dace.symbol(name) for name in ("B", "C", "H"))
+
+    @dace.program
+    def flatten_tail(x: dace.float64[B, C, H]):
+        return x.reshape((B, -1)) + 1.0
+
+    sdfg = flatten_tail.to_sdfg()
+    extents = [s for desc in sdfg.arrays.values() for s in desc.shape]
+    assert C * H in extents, extents
+    assert not any(dace.symbolic.issymbolic(s) and s.atoms(dace.symbolic.py_floor) for s in extents), extents
+    x = np.random.rand(2, 3, 4)
+    assert np.allclose(sdfg(x=x, B=2, C=3, H=4), x.reshape((2, -1)) + 1.0)
+
+
 def test_a_write_through_a_fortran_reshape_lands_in_its_copy():
     """numpy copies a C-contiguous array for an F-order reshape, and a store through the result lands
     in that copy. Simplification deleted the copy, because the store reaches it through a view."""
@@ -610,5 +627,6 @@ if __name__ == "__main__":
         "fft_block_4d", (3, 4, 5, 2), (60, 2), dace.complex128
     )
     test_a_reshape_with_two_unknown_extents_is_refused()
+    test_an_unknown_extent_that_divides_exactly_is_the_plain_quotient()
     test_a_write_through_a_fortran_reshape_lands_in_its_copy()
     test_a_store_through_a_fortran_reshape_leaves_both_arrays_as_numpy_does(store_through_a_strided_slice)

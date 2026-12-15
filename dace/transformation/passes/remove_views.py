@@ -862,6 +862,69 @@ class RemoveViews(ppl.Pass):
                     return True
         return False
 
+    @staticmethod
+    def nested_rebind_feasible(
+        nsdfg: nd.NestedSDFG, conn: str, memlet: Memlet, groups: DimGroups, vdesc: dt.Data, adesc: dt.Data
+    ) -> bool:
+        """Whether the connector ``conn`` of ``nsdfg``, bound to the whole view, can take the viewed array's layout:
+        the view's and the array's extents mean the same inside (identity symbol mapping), the inner descriptor has
+        the view's shape, and the connector is accessed only through memlets of its top-level states, each a box of
+        the array (``groups``), whose tasklets read or write single elements."""
+        inner = nsdfg.sdfg
+        if memlet.data is None or not same_extent(memlet.subset, subsets.Range.from_array(vdesc)):
+            return False
+        names = OrderedSet(
+            str(f)
+            for e in (*vdesc.shape, *adesc.shape, *adesc.strides)
+            if symbolic.issymbolic(e)
+            for f in as_expr(e).free_symbols
+        )
+        if any(str(nsdfg.symbol_mapping.get(n, "")) != n for n in names):
+            return False
+        idesc = inner.arrays.get(conn)
+        if not isinstance(idesc, dt.Array) or isinstance(idesc, dt.View) or idesc.dtype != adesc.dtype:
+            return False
+        if len(idesc.shape) != len(vdesc.shape) or any(
+            symbolic.equal(a, b) is not True for a, b in zip(idesc.shape, vdesc.shape)
+        ):
+            return False
+        # A condition or interstate assignment reading the connector names it as a symbol
+        if conn in inner.used_symbols(all_symbols=True):
+            return False
+        for block in inner.states():
+            for e in block.edges():
+                touches = e.data.data == conn or any(
+                    isinstance(n, nd.AccessNode) and n.data == conn for n in (e.src, e.dst)
+                )
+                if not touches or e.data.is_empty():
+                    continue
+                part = e.data.subset if e.data.data == conn else e.data.other_subset
+                if part is None or groups.subset(part) is None:
+                    return False
+                for n in (e.src, e.dst):
+                    if isinstance(n, nd.NestedSDFG):
+                        return False
+                    if isinstance(n, nd.Tasklet) and part.num_elements() != 1:
+                        return False
+        return True
+
+    @staticmethod
+    def rebind_nested(nsdfg: nd.NestedSDFG, conn: str, groups: DimGroups, adesc: dt.Data) -> None:
+        """Gives ``conn`` of ``nsdfg`` the viewed array's descriptor and rewrites its accesses with ``groups``
+        (checked by :meth:`nested_rebind_feasible`)."""
+        inner = nsdfg.sdfg
+        desc = copy.deepcopy(adesc)
+        desc.transient = False
+        inner.arrays[conn] = desc
+        for block in inner.states():
+            for e in block.edges():
+                if e.data.is_empty():
+                    continue
+                if e.data.data == conn:
+                    e.data.subset = groups.subset(e.data.subset)
+                elif any(isinstance(n, nd.AccessNode) and n.data == conn for n in (e.src, e.dst)):
+                    e.data.other_subset = groups.subset(e.data.other_subset)
+
     def _process_state(self, sdfg, state, removed):
         changed = False
 
@@ -899,9 +962,14 @@ class RemoveViews(ppl.Pass):
                     continue
                 operands = []
 
-            # A nested SDFG's connector descriptor IS the container it is bound to (No-View). Binding it to the
-            # viewed array instead would need the nested SDFG's descriptor and accesses rewritten.
+            # A nested SDFG's connector descriptor IS the container it is bound to (No-View). Only the dense reshape
+            # rebinds it to the viewed array, rewriting the nested SDFG's descriptor and accesses with the reshape.
             if self._binds_nested_sdfg(state, vnode, is_viewed_src=info[3]):
+                if not operands and self._try_linearize_removal(
+                    state, vnode, viewed_node, view_edge, viewed_subset, is_viewed_src, require_dense=True
+                ):
+                    removed.add(vnode.data)
+                    changed = True
                 continue
 
             if _DEBUGPRINT:
@@ -1254,6 +1322,14 @@ class RemoveViews(ppl.Pass):
         for edge in non_view_edges:
             for te in state.memlet_tree(edge):
                 leaf = te.dst if is_viewed_src else te.src
+                if isinstance(leaf, nd.NestedSDFG):
+                    conn = te.dst_conn if is_viewed_src else te.src_conn
+                    if (
+                        fixed
+                        or groups is None
+                        or not self.nested_rebind_feasible(leaf, conn, te.data, groups, vdesc, adesc)
+                    ):
+                        return False
                 if isinstance(leaf, nd.Tasklet):
                     if leaf.language != dtypes.Language.Python:
                         if _DEBUGPRINT:
@@ -1317,6 +1393,13 @@ class RemoveViews(ppl.Pass):
             if _DEBUGPRINT:
                 print(f"[{_PASS}]     {strat_name}: interstate edge rewrite infeasible -- aborting")
             return False
+
+        # apply: rebind nested SDFG connectors to the array's layout
+        for edge in non_view_edges:
+            for te in state.memlet_tree(edge):
+                leaf = te.dst if is_viewed_src else te.src
+                if isinstance(leaf, nd.NestedSDFG):
+                    self.rebind_nested(leaf, te.dst_conn if is_viewed_src else te.src_conn, groups, adesc)
 
         # apply: rewrite memlets
         for edge in non_view_edges:

@@ -637,7 +637,7 @@ def add_nested_mapped_tasklet(
     depends on the outer parameter. ``schedule`` is the outer map's."""
     outer_entry, outer_exit = state.add_map(label, outer, schedule=schedule)
     inner_entry, inner_exit = state.add_map(f"{label}_inner", inner, schedule=dtypes.ScheduleType.Sequential)
-    tasklet = state.add_tasklet(label, set(inputs), set(outputs), code)
+    tasklet = state.add_tasklet(label, dict.fromkeys(inputs), dict.fromkeys(outputs), code)
     if not inputs:
         state.add_nedge(outer_entry, inner_entry, dace.Memlet())
         state.add_nedge(inner_entry, tasklet, dace.Memlet())

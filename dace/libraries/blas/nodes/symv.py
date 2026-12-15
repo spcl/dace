@@ -93,7 +93,7 @@ def symv_call(node, state, sdfg, environment=None) -> SDFG:
     layout = blas_helpers.matrix_layout(a)
     # CBLAS has no complex symv
     if layout is None or prefix is None or a.desc.dtype.is_complex():
-        return ExpandSymvPure.expansion(node, state, sdfg)
+        return ExpandSymvPure.delegate(node, state, sdfg)
     values = blas_helpers.scales(node, alpha=node.alpha, beta=node.beta)
     scalars, arg = blas_helpers.scalar_arguments(a.desc.dtype, **values)
     order = "CblasRowMajor" if layout.row_major else "CblasColMajor"
@@ -118,7 +118,7 @@ class ExpandSymvCUDABlock(ExpandTransformation):
         node.validate(parent_sdfg, parent_state)
         sdfg = blas_helpers.connector_sdfg(node, parent_state, parent_sdfg)
         if block.lanes_unsupported(node, sdfg):
-            return ExpandSymvPure.expansion(node, parent_state, parent_sdfg)
+            return ExpandSymvPure.delegate(node, parent_state, parent_sdfg)
         dtype = sdfg.arrays["_yout"].dtype
         n = sdfg.arrays["_x"].shape[0]
         a = block.symmetric_at(sdfg, "_A", node.uplo, "__i", "__j")

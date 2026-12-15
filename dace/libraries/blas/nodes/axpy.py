@@ -128,12 +128,12 @@ class ExpandAxpyOpenBLAS(ExpandTransformation):
     def expansion(node, parent_state, parent_sdfg, **kwargs):
         node.validate(parent_sdfg, parent_state)
         if is_single_element(node, parent_sdfg, parent_state):
-            return ExpandAxpyVectorized.expansion(node, parent_state, parent_sdfg, **kwargs)
+            return ExpandAxpyVectorized.delegate(node, parent_state, parent_sdfg, **kwargs)
         x_outer = parent_sdfg.arrays[next(parent_state.in_edges_by_connector(node, "_x")).data.data]
         dtype = x_outer.dtype.base_type
         if not blas_helpers.blas_supports_type(dtype):
             warnings.warn(f"Axpy {node.label}: OpenBLAS has no ?axpy for {dtype}, using the pure expansion")
-            return ExpandAxpyVectorized.expansion(node, parent_state, parent_sdfg, **kwargs)
+            return ExpandAxpyVectorized.delegate(node, parent_state, parent_sdfg, **kwargs)
         func = blas_helpers.cublas_type_metadata(dtype)[0]
         sx, sy = _axpy_strides(node, parent_sdfg, parent_state)
         prefix = func.lower()
@@ -174,15 +174,15 @@ class ExpandAxpyCuBLAS(ExpandTransformation):
     def expansion(node, parent_state, parent_sdfg, **kwargs):
         node.validate(parent_sdfg, parent_state)
         if is_single_element(node, parent_sdfg, parent_state):
-            return ExpandAxpyVectorized.expansion(node, parent_state, parent_sdfg, **kwargs)
+            return ExpandAxpyVectorized.delegate(node, parent_state, parent_sdfg, **kwargs)
         x_outer = parent_sdfg.arrays[next(parent_state.in_edges_by_connector(node, "_x")).data.data]
         dtype = x_outer.dtype.base_type
         # A wired scale may live on either side of the bus; the pure expansion reads it where it is
         if "_alpha" in node.in_connectors:
-            return ExpandAxpyVectorized.expansion(node, parent_state, parent_sdfg, **kwargs)
+            return ExpandAxpyVectorized.delegate(node, parent_state, parent_sdfg, **kwargs)
         if not blas_helpers.blas_supports_type(dtype):
             warnings.warn(f"Axpy {node.label}: cuBLAS has no ?axpy for {dtype}, using the pure expansion")
-            return ExpandAxpyVectorized.expansion(node, parent_state, parent_sdfg, **kwargs)
+            return ExpandAxpyVectorized.delegate(node, parent_state, parent_sdfg, **kwargs)
         func = blas_helpers.cublas_type_metadata(dtype)[0]
         sx, sy = _axpy_strides(node, parent_sdfg, parent_state)
         n, a = node.n, node.a
@@ -216,7 +216,7 @@ class ExpandAxpyCUDABlock(ExpandTransformation):
         node.validate(parent_sdfg, parent_state)
         sdfg = blas_helpers.connector_sdfg(node, parent_state, parent_sdfg)
         if block.lanes_unsupported(node, sdfg):
-            return ExpandAxpyVectorized.expansion(node, parent_state, parent_sdfg, **kwargs)
+            return ExpandAxpyVectorized.delegate(node, parent_state, parent_sdfg, **kwargs)
         dtype = sdfg.arrays["_res"].dtype
         store = (
             f"{block.at(sdfg, '_res', '__i')} = __a * {block.at(sdfg, '_x', '__i')} + {block.at(sdfg, '_y', '__i')};"

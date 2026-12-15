@@ -54,7 +54,7 @@ def ger_call(node, state, sdfg, environment=None) -> SDFG:
         return ger_gpu_call(node, state, sdfg, environment, layout, res, x, y)
     layout = blas_helpers.matrix_layout(res)
     if layout is None or prefix is None:
-        return ExpandGerPure.expansion(node, state, sdfg)
+        return ExpandGerPure.delegate(node, state, sdfg)
     routine = f"{prefix}geru" if res.desc.dtype.is_complex() else f"{prefix}ger"
     scalars, arg = blas_helpers.scalar_arguments(res.desc.dtype, **blas_helpers.scales(node, alpha=node.alpha))
     order = "CblasRowMajor" if layout.row_major else "CblasColMajor"
@@ -97,7 +97,7 @@ class ExpandGerCUDABlock(ExpandTransformation):
         node.validate(parent_sdfg, parent_state)
         sdfg = blas_helpers.connector_sdfg(node, parent_state, parent_sdfg)
         if block.lanes_unsupported(node, sdfg):
-            return ExpandGerPure.expansion(node, parent_state, parent_sdfg)
+            return ExpandGerPure.delegate(node, parent_state, parent_sdfg)
         dtype = sdfg.arrays["_res"].dtype
         m, n = sdfg.arrays["_res"].shape
         product = f"__alpha * {block.at(sdfg, '_x', '__i')} * {block.at(sdfg, '_y', '__j')}"

@@ -137,7 +137,12 @@ class Node:
         def label(self) -> str: ...
 
     def __init__(self, in_connectors=None, out_connectors=None):
-        # Convert connectors to typed connectors with autodetect type
+        # Convert connectors to typed connectors with autodetect type. A plain set is sorted: its iteration order
+        # follows PYTHONHASHSEED, and the connector order reaches the generated code.
+        if isinstance(in_connectors, (set, frozenset)):
+            in_connectors = sorted(in_connectors)
+        if isinstance(out_connectors, (set, frozenset)):
+            out_connectors = sorted(out_connectors)
         if isinstance(in_connectors, (collections.abc.Set, list, KeysView)):
             in_connectors = dict.fromkeys(in_connectors)
         if isinstance(out_connectors, (collections.abc.Set, list, KeysView)):

@@ -93,6 +93,12 @@ def test_tblis_takes_what_blas_does_not_serve_and_computes_what_numpy_does(spec:
     sdfg, terms, out = einsum_sdfg(spec, beta, "TBLIS")
     sdfg.expand_library_nodes()
     assert ("tblis_" in tasklet_code(sdfg)) is CASES[spec]
+    # Reproducer: the fallback to ``specialize`` kept the TBLIS environment, so the einsums BLAS serves included
+    # tblis.h and failed to build wherever TBLIS is missing
+    needed = {
+        env for n, parent in sdfg.all_nodes_recursive() if isinstance(n, dace.nodes.CodeNode) for env in n.environments
+    }
+    assert (TBLIS.full_class_path() in needed) is CASES[spec], needed
     if TBLIS.is_installed() or not CASES[spec]:
         run_against_numpy(sdfg, spec, terms, out, beta)
 

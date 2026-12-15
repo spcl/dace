@@ -376,14 +376,14 @@ class ExpandBatchedMatMulCUDABlock(ExpandTransformation):
     def expansion(node, parent_state, parent_sdfg):
         node.validate(parent_sdfg, parent_state)
         if gathered_operands(node):
-            return ExpandBatchedMatMulPure.expansion(node, parent_state, parent_sdfg)
+            return ExpandBatchedMatMulPure.delegate(node, parent_state, parent_sdfg)
         operands = _get_matmul_operands(node, parent_state, parent_sdfg)
         sdfg = dace.SDFG(node.label + "_block")
         for name, operand in zip(("_a", "_b", "_c"), operands):
             desc, shape, strides = operand[1:4]
             sdfg.add_array(name, shape, desc.dtype, strides=strides, storage=desc.storage)
         if block.lanes_unsupported(node, sdfg):
-            return ExpandBatchedMatMulPure.expansion(node, parent_state, parent_sdfg)
+            return ExpandBatchedMatMulPure.delegate(node, parent_state, parent_sdfg)
         shape_a, shape_b, shape_c = (sdfg.arrays[name].shape for name in ("_a", "_b", "_c"))
         batch = [(f"__b{i}", extent) for i, extent in enumerate(shape_c[:-2])]
 
@@ -416,7 +416,7 @@ class ExpandBatchedMatMulMKL(ExpandTransformation):
     def expansion(node, state, sdfg):
         node.validate(sdfg, state)
         if gathered_operands(node) or node.vector_rank(state) < 2:
-            return ExpandBatchedMatMulPure.expansion(node, state, sdfg)
+            return ExpandBatchedMatMulPure.delegate(node, state, sdfg)
         refuse_broadcast_batches(node, state, sdfg)
         (_, adesc, ashape, astrides, _, _), (_, bdesc, bshape, bstrides, _, _), _ = _get_matmul_operands(
             node, state, sdfg
@@ -508,7 +508,7 @@ class ExpandBatchedMatMulOpenBLAS(ExpandTransformation):
     def expansion(node, state, sdfg):
         node.validate(sdfg, state)
         if gathered_operands(node) or node.vector_rank(state) < 2:
-            return ExpandBatchedMatMulPure.expansion(node, state, sdfg)
+            return ExpandBatchedMatMulPure.delegate(node, state, sdfg)
         refuse_broadcast_batches(node, state, sdfg)
         (_, adesc, ashape, astrides, _, _), (_, bdesc, bshape, bstrides, _, _), cdata = _get_matmul_operands(
             node, state, sdfg
@@ -610,13 +610,13 @@ class ExpandBatchedMatMulLIBXSMM(ExpandTransformation):
     def expansion(node, state, sdfg):
         node.validate(sdfg, state)
         if gathered_operands(node) or node.vector_rank(state) < 2:
-            return ExpandBatchedMatMulPure.expansion(node, state, sdfg)
+            return ExpandBatchedMatMulPure.delegate(node, state, sdfg)
         refuse_broadcast_batches(node, state, sdfg)
         (_, adesc, _, _, _, _), (_, bdesc, _, _, _, _), _ = _get_matmul_operands(node, state, sdfg)
         cdesc = sdfg.arrays[data_out_edges(node, state)[0].data.data]
         dtype = cdesc.dtype.base_type
         if dtype not in (dace.float32, dace.float64):
-            return ExpandBatchedMatMulOpenBLAS.expansion(node, state, sdfg)
+            return ExpandBatchedMatMulOpenBLAS.delegate(node, state, sdfg)
         check_access(dtypes.ScheduleType.CPU_Multicore, adesc, bdesc, cdesc)
         func = to_blastype(dtype.type).lower() + "gemm"
         alpha, beta = f"{dtype.ctype}({node.alpha})", f"{dtype.ctype}({node.beta})"

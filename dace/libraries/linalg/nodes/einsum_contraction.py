@@ -86,7 +86,7 @@ class ExpandEinsumTBLIS(xf.ExpandTransformation):
     def expansion(node: Einsum, parent_state: SDFGState, parent_sdfg: SDFG):
         operands = tblis_operands(node, parent_state, parent_sdfg)
         if operands is None:
-            return SpecializeEinsum.expansion(node, parent_state, parent_sdfg)
+            return SpecializeEinsum.delegate(node, parent_state, parent_sdfg)
         *inputs, output = operands
         (edge,) = [e for e in parent_state.out_edges(node) if e.src_conn == output.connector]
         dtype = parent_sdfg.arrays[edge.data.data].dtype
@@ -139,7 +139,7 @@ class ExpandEinsumGPUTensor(xf.ExpandTransformation):
     def expansion(cls, node: Einsum, parent_state: SDFGState, parent_sdfg: SDFG):
         found = contraction_operands(node, parent_state, parent_sdfg)
         if found is None or len(found[0]) != 3:
-            return SpecializeEinsum.expansion(node, parent_state, parent_sdfg)
+            return SpecializeEinsum.delegate(node, parent_state, parent_sdfg)
         operands, descs = found
         contract = cls.contract()
         labels = "".join(operand.labels for operand in operands)
@@ -150,7 +150,7 @@ class ExpandEinsumGPUTensor(xf.ExpandTransformation):
             or any(labels.count(label) < 2 for label in labels)
             or (contract.reads_c_at_zero_beta and not out_edge.data.subset.is_contiguous_subset(descs[2]))
         ):
-            return SpecializeEinsum.expansion(node, parent_state, parent_sdfg)
+            return SpecializeEinsum.delegate(node, parent_state, parent_sdfg)
         modes = {label: index for index, label in enumerate(dict.fromkeys(labels))}
         contraction = [
             ContractionOperand(op.connector, [modes[label] for label in op.labels], op.lens, op.strides)

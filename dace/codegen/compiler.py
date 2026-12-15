@@ -817,14 +817,14 @@ def cmake_configure_and_build(
     # What the configure DISCOVERS: the command minus the flags naming this program. ``DACE_FILES``
     # reduces to its target subdirectories, which select the languages and packages CMake enables.
     shape = [c for c in cmake_command if not c.startswith(("-DDACE_SRC_DIR=", "-DDACE_FILES=", "-DDACE_PROGRAM_NAME="))]
-    configure_key = cache_key(*shape, *sorted({os.path.dirname(f) for f in files}))
-    # A replay also pins the exact translation units and the CMake sources behind their flags:
-    # editing the CMakeLists or an environment's .cmake changes the compile line but nothing above.
+    # Both keys pin the CMake sources behind the command: editing the CMakeLists or an environment's
+    # .cmake changes what the configure detects and the compile line, but not the command itself.
     cmake_sources = sorted({p for c in shape for p in re.findall(r'[^"=;\s]+\.cmake', c)})
     cmake_sources.append(os.path.join(dace_path, "codegen", "CMakeLists.txt"))
-    command_key = cache_key(
-        *shape, *[f.replace(program_name, "$NAME") for f in files], *(newest_mtime(p) for p in cmake_sources)
-    )
+    cmake_mtimes = [newest_mtime(p) for p in cmake_sources]
+    configure_key = cache_key(*shape, *sorted({os.path.dirname(f) for f in files}), *cmake_mtimes)
+    # A replay also pins the exact translation units
+    command_key = cache_key(*shape, *[f.replace(program_name, "$NAME") for f in files], *cmake_mtimes)
     cmake_command = " ".join(spill_long_definitions(cmake_command, program_folder))
 
     ##############################################

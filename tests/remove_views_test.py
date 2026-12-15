@@ -28,8 +28,8 @@ def dangling_connectors(sdfg: dace.SDFG):
 
 def _count_views(sdfg: dace.SDFG) -> int:
     num = 0
-    for n, _ in sdfg.all_nodes_recursive():
-        if isinstance(n, nodes.AccessNode) and isinstance(sdfg.arrays[n.data], data.View):
+    for n, parent in sdfg.all_nodes_recursive():
+        if isinstance(n, nodes.AccessNode) and isinstance(parent.sdfg.arrays[n.data], data.View):
             num += 1
     return num
 
@@ -1368,6 +1368,27 @@ def test_reshape_view_into_symbolic_groups_is_removed():
     assert np.allclose(out, x.reshape(3, 3, 4, 5).sum(axis=2))
 
 
+# Reproducer: a reshape view feeding np.sum stayed: the Reduce expansion binds it to a two-state nested SDFG, which
+# RemoveViews would not rebind and InlineMultistateSDFG would not inline over a View.
+def test_reshape_view_bound_to_an_expanded_reduce_is_removed():
+    B, C, H = (dace.symbol(s, positive=True) for s in "BCH")
+
+    @dace.program
+    def group_sum(x: dace.float64[B, C, H], out: dace.float64[B, 2, H]):
+        y = x.reshape((B, 2, C // 2, H))
+        out[:] = np.sum(y, axis=2)
+
+    sdfg = group_sum.to_sdfg(simplify=True)
+    sdfg.expand_library_nodes()
+    sdfg.simplify()
+    RemoveViews().apply_pass(sdfg, {})
+    assert _count_views(sdfg) == 0
+    x = np.random.rand(3, 6, 5)
+    out = np.zeros((3, 2, 5))
+    sdfg(x=x, out=out, B=3, C=6, H=5)
+    assert np.allclose(out, x.reshape(3, 2, 3, 5).sum(axis=2))
+
+
 if __name__ == "__main__":
     test_symbolic_reshape_of_a_slab_reads_the_slab()
     test_symbolic_split_view_copied_whole()
@@ -1406,3 +1427,4 @@ if __name__ == "__main__":
     test_reshape_view_with_floor_extent_is_removed_under_reshape_divisibility()
     test_reshape_view_in_a_callee_is_removed_after_inlining()
     test_reshape_view_into_symbolic_groups_is_removed()
+    test_reshape_view_bound_to_an_expanded_reduce_is_removed()

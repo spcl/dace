@@ -197,7 +197,7 @@ class ExpandReduceVectorized(pm.ExpandTransformation):
         if schedule == dtypes.ScheduleType.CPU_Multicore:
             # OpenMP owns thread split + cross-thread combine via its reduction
             # clause; per-thread chunk is the inner kernel.
-            return ExpandReduceOpenMP.expansion(node, state, sdfg)
+            return ExpandReduceOpenMP.delegate(node, state, sdfg)
 
         raise NotImplementedError(
             f"ExpandReduceVectorized: schedule {schedule} is not supported in the CPU "

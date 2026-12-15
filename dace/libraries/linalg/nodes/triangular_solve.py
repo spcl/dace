@@ -118,13 +118,13 @@ class ExpandTriangularSolveOpenBLAS(ExpandTransformation):
         ops = Operands(node, state, sdfg)
         dtype = ops.a.desc.dtype
         if dtype.base_type not in (dace.float32, dace.float64, dace.complex64, dace.complex128):
-            return ExpandTriangularSolvePure.expansion(node, state, sdfg)
+            return ExpandTriangularSolvePure.delegate(node, state, sdfg)
         n, columns = ops.a.shape[0], ops.columns
         layout = blas_helpers.matrix_layout(
             ops.a, blas_helpers.Operand(ops.x.desc, [n, columns], matrix_strides(ops.x))
         )
         if layout is None:
-            return ExpandTriangularSolvePure.expansion(node, state, sdfg)
+            return ExpandTriangularSolvePure.delegate(node, state, sdfg)
         letter, ctype, one = trsm_scalars(dtype)
         order = "CblasRowMajor" if layout.row_major else "CblasColMajor"
         uplo = "CblasLower" if node.lower else "CblasUpper"
@@ -177,13 +177,13 @@ class ExpandTriangularSolveCuBLAS(ExpandTransformation):
         ops = Operands(node, state, sdfg)
         dtype = ops.a.desc.dtype
         if dtype.base_type not in (dace.float32, dace.float64, dace.complex64, dace.complex128):
-            return ExpandTriangularSolvePure.expansion(node, state, sdfg)
+            return ExpandTriangularSolvePure.delegate(node, state, sdfg)
         n, columns = ops.a.shape[0], ops.columns
         layout = blas_helpers.matrix_layout(
             ops.a, blas_helpers.Operand(ops.x.desc, [n, columns], matrix_strides(ops.x))
         )
         if layout is None:
-            return ExpandTriangularSolvePure.expansion(node, state, sdfg)
+            return ExpandTriangularSolvePure.delegate(node, state, sdfg)
         func, cuda_type, _ = blas_helpers.cublas_type_metadata(dtype)
         one = "{1, 0}" if func in "CZ" else "1"
         lower = node.lower != layout.row_major

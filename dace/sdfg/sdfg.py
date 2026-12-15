@@ -2988,11 +2988,15 @@ class SDFG(ControlFlowRegion):
                         f'declare "{sym.name}" as a dace.symbol instead of passing it as a scalar '
                         f"argument."
                     )
-                warnings.warn(
-                    f'Symbol "{sym.name}" of data descriptor "{name}" is not declared, so it gets the default type '
-                    f"{symbolic.DEFAULT_SYMBOL_TYPE}; declare it with add_symbol first."
-                )
-                sdfg.add_symbol(sym.name, symbolic.DEFAULT_SYMBOL_TYPE)
+                # A library expansion builds its SDFG where the node's symbols are declared (the active authority)
+                dtype = symbolic.declared_symbol_dtype(sym.name)
+                if dtype is None:
+                    warnings.warn(
+                        f'Symbol "{sym.name}" of data descriptor "{name}" is not declared, so it gets the default '
+                        f"type {symbolic.DEFAULT_SYMBOL_TYPE}; declare it with add_symbol first."
+                    )
+                    dtype = symbolic.DEFAULT_SYMBOL_TYPE
+                sdfg.add_symbol(sym.name, dtype)
                 sdfg.symbol_repo.shape_declared.add(sym.name)
 
         # Add the data descriptor to the SDFG and all symbols that are not yet known.

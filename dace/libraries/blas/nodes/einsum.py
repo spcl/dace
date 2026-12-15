@@ -387,7 +387,7 @@ class ExpandEinsumCUDABlock(xf.ExpandTransformation):
         inputs = sorted(c for c in node.in_connectors if c not in ("_alpha", "_beta"))
         outputs = list(node.out_connectors)
         if len(inputs) != len(node.in_connectors) or len(inputs) != len(parsed.inputs) or len(outputs) != 1:
-            return SpecializeEinsum.expansion(node, parent_state, parent_sdfg)
+            return SpecializeEinsum.delegate(node, parent_state, parent_sdfg)
         extents = {}
         for conn, term in zip(inputs + outputs, parsed.inputs + [parsed.output]):
             edge = next(e for e in parent_state.all_edges(node) if conn in (e.dst_conn, e.src_conn))
@@ -396,7 +396,7 @@ class ExpandEinsumCUDABlock(xf.ExpandTransformation):
             dims = subset.squeeze()
             shape, strides = subset.size(), [desc.strides[d] * edge.data.subset[d][2] for d in dims]
             if len(shape) != len(term) or desc.dtype.veclen > 1:
-                return SpecializeEinsum.expansion(node, parent_state, parent_sdfg)
+                return SpecializeEinsum.delegate(node, parent_state, parent_sdfg)
             sdfg.add_array(conn, shape, desc.dtype, strides=strides, storage=desc.storage)
             for letter, extent in zip(term, shape):
                 extents.setdefault(letter, extent)

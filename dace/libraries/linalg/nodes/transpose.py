@@ -212,7 +212,7 @@ class ExpandTransposeMKL(ExpandTransformation):
             cast = "(MKL_Complex16*)"
         else:
             warnings.warn("Unsupported type for MKL omatcopy extension: " + str(dtype) + ", falling back to pure")
-            return ExpandTransposePure.expansion(node, state, sdfg)
+            return ExpandTransposePure.delegate(node, state, sdfg)
 
         _, _, (m, n), _ = _get_transpose_input(node, state, sdfg)
         code = f"mkl_{func}('R', 'T', {sym2cpp(m)}, {sym2cpp(n)}, {alpha}, {cast}_inp, {lda}, {cast}_out, {ldb});"
@@ -381,7 +381,7 @@ class ExpandTransposeGPUBLAS(ExpandTransformation):
 
         if not blas_helpers.blas_supports_type(dtype):
             warnings.warn(f"Transpose {node.label}: geam has no type {dtype}, using the pure expansion")
-            return ExpandTransposePure.expansion(node, state, sdfg, **kwargs)
+            return ExpandTransposePure.delegate(node, state, sdfg, **kwargs)
         func, cdtype, factort = blas_helpers.cublas_type_metadata(dtype)
 
         func = func + "geam"
@@ -511,7 +511,7 @@ class ExpandTransposeCUDA(ExpandTransformation):
                 f"{in_elem} and {out_elem}, using the pure expansion"
             )
             ExpandTransposeCUDA.environments = []
-            return ExpandTransposePure.expansion(node, state, sdfg, **kwargs)
+            return ExpandTransposePure.delegate(node, state, sdfg, **kwargs)
         if sdfg.arrays[in_edge.data.data].dtype != sdfg.arrays[out_edge.data.data].dtype:
             warnings.warn(
                 f"Transpose {node.label}: the tiled CUDA kernel needs equal operand types, using the pure expansion"

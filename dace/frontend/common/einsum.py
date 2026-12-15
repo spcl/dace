@@ -14,6 +14,7 @@ from dace.memlet import Memlet
 from dace.sdfg import SDFG, SDFGState, dealias
 from dace.sdfg.nodes import AccessNode
 from dace.sdfg.scope import is_devicelevel_gpu
+from dace.sdfg.type_inference import infer_expr_type
 from dace.utils import prod
 
 
@@ -152,8 +153,8 @@ class EinsumParser:
         return str(self)
 
 
-def create_batch_gemm_sdfg(dtype, strides, alpha, beta):
-    #########################
+def create_batch_gemm_sdfg(dtype, strides, alpha, beta, outer_symbols: dict[str, dtypes.typeclass]):
+    """``outer_symbols`` types the expressions ``strides`` maps the GEMM's size and stride symbols to."""
     sdfg = SDFG("einsum")
     state = sdfg.add_state()
     M, K, N = (symbolic.symbol(s) for s in ["M", "K", "N"])
@@ -163,6 +164,14 @@ def create_batch_gemm_sdfg(dtype, strides, alpha, beta):
     )
 
     batched = not symbolic.equal_valued(1, strides["BATCH"])
+    used = ["M", "K", "N", "sAM", "sAK", "sBK", "sBN", "sCM", "sCN"] + (
+        ["BATCH", "sAB", "sBB", "sCB"] if batched else []
+    )
+    for name in used:
+        if name in ("M", "K", "N") or symbolic.issymbolic(strides[name]):
+            dtype_of = infer_expr_type(strides[name], outer_symbols)
+            if dtype_of is not None:
+                sdfg.add_symbol(name, dtype_of)
 
     _, xarr = sdfg.add_array(
         "X", dtype=dtype, shape=[BATCH, M, K] if batched else [M, K], strides=[sAB, sAM, sAK] if batched else [sAM, sAK]
@@ -896,7 +905,7 @@ def _create_einsum_internal(
             a, b = b, a
 
         # Create nested SDFG for GEMM
-        nsdfg = create_batch_gemm_sdfg(dtype, strides, alpha, beta)
+        nsdfg = create_batch_gemm_sdfg(dtype, strides, alpha, beta, state.symbols_defined_at(a))
 
         # ``strides`` is an explicit symbol mapping that already binds the inner
         # GEMM's dimension/stride symbols (``M``/``K``/``N``/``sAM``/...) BY NAME.

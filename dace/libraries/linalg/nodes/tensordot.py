@@ -363,7 +363,7 @@ class ExpandGPUTensorDot(ExpandTransformation):
         if dtype not in supported or (cls.reads_c_at_zero_beta and not out_subset.is_contiguous_subset(out_tensor)):
             # The vendor library cannot contract this dtype (hipTensor takes no complex one). The pure
             # expansion over GPU-resident operands is still a device map, as the environment documents.
-            return ExpandPure.expansion(node, parent_state, parent_sdfg)
+            return ExpandPure.delegate(node, parent_state, parent_sdfg)
 
         left_modes = list(range(len(left_ext)))
         right_modes = [
