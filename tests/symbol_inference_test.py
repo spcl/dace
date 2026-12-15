@@ -65,6 +65,7 @@ def test_symbolic_array_strides_infer_an_integer_shape():
     assert mapping == {"N": N}
 
 
+# Reproducer: a kept int_floor (C truncation of unknown sign) made sympy.solve raise on the whole system.
 def test_symbolic_int_floor_array_strides_infer_symbols() -> None:
     """Array descriptors whose strides carry ``int_floor`` must not be wrapped in ``sympy.floor`` by ``// 1``."""
     sdfg = dace.SDFG("symbolic_int_floor_strides")

@@ -5,6 +5,7 @@ import dace
 from dace import dtypes, nodes
 from dace.libraries.linalg.environments import hiptensor
 from dace.libraries.linalg.nodes.tensordot import TensorDot
+from dace.libraries.linalg.nodes.transpose import Transpose
 from dace.libraries.linalg.nodes.ttranspose import TensorTranspose
 from dace.sdfg.graph import SubgraphView
 from dace.transformation import helpers as xfh
@@ -84,8 +85,11 @@ def test_ttgt_on_device_operands_transposes_with_a_device_library():
     with dace.config.set_temporary("compiler", "cuda", "backend", value="hip"):
         node.expand(state)
         tensor = "hipTENSOR" if hiptensor.hipTensor.is_installed() else "CUDA"
-    transposes = [n for n, _ in sdfg.all_nodes_recursive() if isinstance(n, TensorTranspose)]
-    assert len(transposes) == 3 and all(t.implementation == tensor for t in transposes)
+    tensors = [n for n, _ in sdfg.all_nodes_recursive() if isinstance(n, TensorTranspose)]
+    # The rank-2 output permutation is a plain matrix transpose
+    matrices = [n for n, _ in sdfg.all_nodes_recursive() if isinstance(n, Transpose)]
+    assert len(tensors) == 2 and all(t.implementation == tensor for t in tensors)
+    assert len(matrices) == 1 and matrices[0].implementation not in (None, "pure")
 
 
 def test_a_container_named_in_tasklet_code_inside_the_subgraph_is_no_argument():

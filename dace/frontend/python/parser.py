@@ -192,7 +192,14 @@ def infer_symbols_from_datadescriptor(
     integer_equations = [symbolic.with_integers(equation, integer_names) for equation in equations]
     integer_symbols = [symbolic.with_integers(sym, integer_names) for sym in symbols]
     integer_exclude = {symbolic.with_integers(sym, integer_names) for sym in exclude}
-    results = sympy.solve(integer_equations, *integer_symbols, dict=True, exclude=integer_exclude)
+    # SymPy cannot invert a C truncation of unknown sign: solve the other equations, then check those by substitution
+    solvable = [equation for equation in integer_equations if not equation.has(symbolic.int_floor)]
+    deferred = [equation for equation in integer_equations if equation.has(symbolic.int_floor)]
+    results = sympy.solve(solvable, *integer_symbols, dict=True, exclude=integer_exclude) if solvable else []
+    for equation in deferred:
+        for candidate in results:
+            if symbolic.equal(equation.subs(candidate), 0, is_length=False) is False:
+                raise ValueError(f"Inferred symbols {candidate} contradict the descriptor equation {equation} == 0")
     if len(results) > 1:
         raise ValueError(f"Ambiguous values for symbols in inference. Options: {str(results)}")
     if len(results) == 0:

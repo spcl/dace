@@ -209,8 +209,9 @@ def test_vectorized_out_wcr_accumulates_old_value():
     assert got["arr"][0] == 116.0
 
 
-def test_vectorized_noncontiguous_delegates_with_wcr():
-    """A strided vectorized reduction falls back and still combines the old value."""
+def test_vectorized_noncontiguous_refuses():
+    """A strided input has no contiguous SIMD load: the vectorized expansion refuses and names the pure one, rather
+    than silently expanding something else."""
     import dace.transformation.passes.vectorization.reduce_expansion  # noqa: F401 (registers "vectorized")
 
     sdfg = dace.SDFG("reduce_out_wcr_vecstrided")
@@ -223,8 +224,8 @@ def test_vectorized_noncontiguous_delegates_with_wcr():
     state.add_edge(state.add_access("A"), None, red, "_in", Memlet("A[0:16:2]"))
     state.add_edge(red, "_out", state.add_access("arr"), None, Memlet("arr[0]", wcr="lambda a, b: a + b"))
     sdfg.validate()
-    got = run_case(sdfg, {"A": np.ones(16), "arr": np.full(1, 100.0)})
-    assert got["arr"][0] == 108.0
+    with pytest.raises(NotImplementedError, match="Select the 'pure' implementation"):
+        sdfg.expand_library_nodes()
 
 
 def test_vectorized_no_identity_folds_onto_output():
@@ -296,7 +297,7 @@ if __name__ == "__main__":
     test_map_nested_output_wcr_accumulates_old_value(dace.ScheduleType.Sequential)
     test_map_nested_output_wcr_accumulates_old_value(dace.ScheduleType.CPU_Multicore)
     test_vectorized_out_wcr_accumulates_old_value()
-    test_vectorized_noncontiguous_delegates_with_wcr()
+    test_vectorized_noncontiguous_refuses()
     test_vectorized_no_identity_folds_onto_output()
     test_vectorized_no_wcr_output_still_overwrites()
     test_staging_helper_is_idempotent()
