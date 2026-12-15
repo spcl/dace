@@ -21,7 +21,14 @@ from dace.transformation import pass_pipeline as ppl
 from dace.transformation import transformation
 from dace.transformation.dataflow.map_for_loop import MapToForLoop
 from dace.transformation.interstate import InlineMultistateSDFG, StateFusionExtended
-from dace.transformation.passes.megakernel.discovery import TARGETS, Target, is_kernel, linear_chain, outside_kernels
+from dace.transformation.passes.megakernel.discovery import (
+    TARGETS,
+    Target,
+    is_kernel,
+    is_team_copy,
+    linear_chain,
+    outside_kernels,
+)
 from dace.transformation.passes.scalar_to_symbol import ScalarToSymbolPromotion
 from dace.transformation.passes.sift_assignments_up import SiftAssignmentsUp, effects, rhs_names
 from dace.transformation.passes.symbol_ssa import SymbolSSA
@@ -123,6 +130,7 @@ def gatherable(state: SDFGState, target: Target) -> bool:
         state.entry_node(n) is not None
         or isinstance(n, (nodes.AccessNode, nodes.ExitNode))
         or is_kernel(n, state, target)
+        or is_team_copy(n, state, target)
         or n in tasklets
         for n in state.nodes()
     )
@@ -196,7 +204,7 @@ def hoist_host_scalar_states(sdfg: SDFG, target: Target) -> int:
 
 
 def has_kernel(state: SDFGState, target: Target) -> bool:
-    return any(is_kernel(n, state, target) for n in state.nodes())
+    return any(is_kernel(n, state, target) or is_team_copy(n, state, target) for n in state.nodes())
 
 
 def runs_of_kernel_states(region: ControlFlowRegion, target: Target) -> list[list[SDFGState]]:

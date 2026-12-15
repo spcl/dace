@@ -12,6 +12,7 @@ from dataclasses import dataclass, field
 
 from dace import SDFG, dtypes
 from dace import data as dt
+from dace.libraries.standard.nodes.copy import CopyLibraryNode
 from dace.sdfg import nodes
 from dace.sdfg.scope import is_in_scope
 from dace.sdfg.state import (
@@ -37,6 +38,8 @@ class Target:
     top_level_storage: frozenset[dtypes.StorageType]
     private_storage: frozenset[dtypes.StorageType]
     scoped_private_storage: frozenset[dtypes.StorageType]
+    #: Whether a copy library node of the body becomes a kernel map (a team has no single thread to run it on)
+    copies_become_maps: bool = False
 
     def shares(self, desc: dt.Data, scoped: bool) -> bool:
         """Whether every thread of the megakernel sees the container ``desc``, which only map scopes access if
@@ -63,6 +66,7 @@ CPU = Target(
     frozenset({dtypes.StorageType.CPU_ThreadLocal}),
     # Declared per iteration of the ``omp for`` it is in; outside every map, once for the team
     frozenset({dtypes.StorageType.Register}),
+    copies_become_maps=True,
 )
 TARGETS = {dtypes.DeviceType.GPU: GPU, dtypes.DeviceType.CPU: CPU}
 
@@ -107,6 +111,11 @@ def is_kernel(node: nodes.Node, state: SDFGState, target: Target) -> bool:
     )
 
 
+def is_team_copy(node: nodes.Node, state: SDFGState, target: Target) -> bool:
+    """Whether ``node`` is a top-level copy that ``target`` lowers to a kernel map when it fuses the state."""
+    return target.copies_become_maps and isinstance(node, CopyLibraryNode) and state.entry_node(node) is None
+
+
 def device_state(state: SDFGState, target: Target) -> bool:
     """Whether everything ``state`` does at the top level can run in one kernel: its kernels, containers the device
     holds, and scalars nothing in ``state`` writes (kernels take them by value). Other code, data elsewhere, or a view
@@ -116,6 +125,8 @@ def device_state(state: SDFGState, target: Target) -> bool:
         return False  # The grid barriers track containers by name; a view would alias one under another name
     for node in state.nodes():
         if state.entry_node(node) is not None or isinstance(node, nodes.ExitNode) or is_kernel(node, state, target):
+            continue
+        if is_team_copy(node, state, target):
             continue
         if not isinstance(node, nodes.AccessNode):
             return False

@@ -14,6 +14,7 @@ import dace
 from dace.codegen.cpf import render
 from dace.libraries.standard.block_reduce import in_kernel_block_implementation, runs_per_thread
 from dace.libraries.standard.nodes import ComputePersistentKernelRange
+from dace.libraries.standard.nodes.copy import CopyLibraryNode
 from dace.libraries.standard.nodes.sync import Sync
 from dace.properties import CodeBlock
 from dace.sdfg.state import BreakBlock, ConditionalBlock, ControlFlowRegion, LoopRegion
@@ -802,6 +803,7 @@ if __name__ == "__main__":
     test_a_column_keys_whichever_dimension_it_indexes()
     test_a_column_only_one_stage_scope_touches_stays_per_thread()
     test_a_per_thread_column_matches_the_kernels()
+    test_a_copy_between_cpu_stages_is_work_shared_by_the_team()
 
 
 N_ROWS, M_COLS = dace.symbol("N_ROWS"), dace.symbol("M_COLS")
@@ -853,3 +855,71 @@ def test_a_library_node_in_a_megakernel_takes_no_block_collective():
     assert libs, "the transpose is still a library node before expansion"
     for node, state in libs:
         assert in_kernel_block_implementation(node, state) is None
+
+
+def cpu_stages_with_a_copy() -> dace.SDFG:
+    """``B = A + 1``, the copy ``C = B`` as a library node, then ``D = 2 * C``, in one state."""
+    sdfg = dace.SDFG("cpu_megakernel_copy")
+    sdfg.add_symbol("N", dace.int64)
+    for name in "ABCD":
+        sdfg.add_array(name, [N], dace.float64)
+    state = sdfg.add_state()
+    _, _, first_exit = state.add_mapped_tasklet(
+        "first",
+        {"i": "0:N"},
+        {"a": dace.Memlet("A[i]")},
+        "b = a + 1",
+        {"b": dace.Memlet("B[i]")},
+        schedule=dace.ScheduleType.CPU_Multicore,
+        external_edges=True,
+    )
+    b_node = state.out_edges(first_exit)[0].dst
+    copy_node = CopyLibraryNode("copy_b_to_c")
+    state.add_node(copy_node)
+    c_node = state.add_access("C")
+    state.add_edge(b_node, None, copy_node, CopyLibraryNode.INPUT_CONNECTOR_NAME, dace.Memlet("B[0:N]"))
+    state.add_edge(copy_node, CopyLibraryNode.OUTPUT_CONNECTOR_NAME, c_node, None, dace.Memlet("C[0:N]"))
+    state.add_mapped_tasklet(
+        "second",
+        {"i": "0:N"},
+        {"c": dace.Memlet("C[i]")},
+        "d = 2 * c",
+        {"d": dace.Memlet("D[i]")},
+        schedule=dace.ScheduleType.CPU_Multicore,
+        input_nodes={"C": c_node},
+        external_edges=True,
+    )
+    return sdfg
+
+
+def test_a_copy_between_cpu_stages_is_work_shared_by_the_team():
+    """A ``CopyLibraryNode`` between two CPU kernels became one ``std::memcpy`` every team thread ran in full: redundant
+    work and a data race. It is a work-shared map like the kernels around it."""
+    sdfg = cpu_stages_with_a_copy()
+    assert len(MegaKernelOptimization(device=dace.dtypes.DeviceType.CPU).apply_pass(sdfg, {})) == 1
+    sdfg.validate()
+    team = next(n for n, _ in sdfg.all_nodes_recursive() if isinstance(n, dace.nodes.MapEntry))
+    team.map.omp_num_threads = 4
+
+    body = next(n.sdfg for n, _ in sdfg.all_nodes_recursive() if isinstance(n, dace.nodes.NestedSDFG))
+    for state in body.states():
+        assert not any(isinstance(n, CopyLibraryNode) for n in state.nodes())
+        unshared = [
+            n
+            for n in state.nodes()
+            if isinstance(n, dace.nodes.Tasklet) and state.entry_node(n) is None and n.label != "team_size"
+        ]
+        assert not unshared, f"tasklets outside every work-shared map: {unshared}"
+        assert not any(isinstance(n, dace.nodes.NestedSDFG) for n in state.nodes())
+
+    code = sdfg.generate_code()[0].clean_code
+    assert "memcpy" not in code
+    assert code.count("#pragma omp parallel") == 1
+    assert code.count("#pragma omp for simd nowait schedule(static)") == 3 and code.count("#pragma omp barrier") == 2
+
+    rng = np.random.default_rng(0)
+    arrays = {name: rng.random(1000) for name in "ABCD"}
+    want = 2 * (arrays["A"] + 1)
+    sdfg(N=1000, **arrays)
+    np.testing.assert_array_equal(arrays["D"], want)
+    np.testing.assert_array_equal(arrays["C"], arrays["A"] + 1)
