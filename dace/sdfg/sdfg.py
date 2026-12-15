@@ -308,8 +308,11 @@ def _sdfg_build_folder_getter(sdfg: "SDFG") -> str:
         # program and the folder name -- thus the cache -- would never hit. `hash_sdfg()` strips
         # `guid` along with the other derived/non-identity keys (name, transformation history,
         # instrumentation) before hashing, so it is stable across identical builds while still
-        # covering everything that can change the generated code (dataflow, symbols, constants).
-        return os.path.join(base_folder, f"{sdfg.name}_{sdfg.hash_sdfg()}")
+        # covering everything that can change the generated code (dataflow, symbols, constants). The compiler
+        # configuration picks the backend and its dialect, so the same SDFG built under another one is another program.
+        compiler_config = json.dumps(Config.get("compiler"), sort_keys=True, default=str)
+        key = sha256((sdfg.hash_sdfg() + compiler_config).encode("utf-8")).hexdigest()
+        return os.path.join(base_folder, f"{sdfg.name}_{key}")
     elif cache_config == "unique":
         # Base name on location in memory, so no caching is possible between
         # processes or subsequent invocations

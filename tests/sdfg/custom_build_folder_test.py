@@ -230,6 +230,19 @@ def test_hash_cache_is_stable_across_identical_builds(unlaunched, tmp_path):
         assert sdfg1.build_folder == sdfg2.build_folder
 
 
+# Reproducer: a tile-DSL refusal test loaded the module another test built for the same SDFG under another dialect
+def test_hash_cache_differs_for_another_backend_dialect(unlaunched, tmp_path):
+    unlaunched.setenv("DACE_default_build_folder", str(tmp_path))
+    sdfg = customprog.to_sdfg(simplify=False)
+    with dace.config.set_temporary("cache", value="hash"):
+        with dace.config.set_temporary("compiler", "python", "tile_dialect", value="triton"):
+            triton_folder = sdfg.build_folder
+        with dace.config.set_temporary("compiler", "python", "tile_dialect", value="tilelang"):
+            tilelang_folder = sdfg.build_folder
+            assert sdfg.build_folder == tilelang_folder
+    assert triton_folder != tilelang_folder
+
+
 def test_hash_cache_differs_for_a_different_program(unlaunched, tmp_path):
     """The flip side of the stability check: a cache key that collided across genuinely different
     SDFGs would serve a stale binary, which is worse than a miss. Names are pinned equal so the
