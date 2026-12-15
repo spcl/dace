@@ -26,7 +26,7 @@ import inspect
 import pydoc
 import warnings
 from collections.abc import Callable
-from typing import TYPE_CHECKING, Any, Generic, TypeVar
+from typing import Any, Generic, TypeVar
 
 from dace import serialize, symbolic
 from dace.dtypes import ScheduleType
@@ -42,11 +42,8 @@ from dace.transformation.helpers import share_out_past_leading_small_axes
 
 PassT = TypeVar("PassT", bound=ppl.Pass)
 
-#: The graph a pattern is matched in: a state for single-state patterns, a control-flow region for multi-state ones.
-GraphT = TypeVar("GraphT", bound=ControlFlowRegion | SDFGState)
 
-
-def explicit_cf_compatible(cls: type[PassT]) -> type[PassT]:
+def explicit_cf_compatible(cls: PassT) -> PassT:
     cls.__explicit_cf_compatible__ = True
     return cls
 
@@ -111,7 +108,7 @@ class TransformationBase(ppl.Pass):
 
 
 @make_properties
-class PatternTransformation(TransformationBase, Generic[GraphT]):
+class PatternTransformation(TransformationBase):
     """
     Abstract class for pattern-matching transformations.
     Please extend either ``SingleStateTransformation`` or ``MultiStateTransformation``.
@@ -167,7 +164,9 @@ class PatternTransformation(TransformationBase, Generic[GraphT]):
         """
         raise NotImplementedError
 
-    def can_be_applied(self, graph: GraphT, expr_index: int, sdfg: SDFG, permissive: bool = False) -> bool:
+    def can_be_applied(
+        self, graph: ControlFlowRegion | SDFGState, expr_index: int, sdfg: SDFG, permissive: bool = False
+    ) -> bool:
         """Returns True if this transformation can be applied on the candidate
         matched subgraph.
 
@@ -182,7 +181,7 @@ class PatternTransformation(TransformationBase, Generic[GraphT]):
         """
         raise NotImplementedError
 
-    def apply(self, graph: GraphT, sdfg: SDFG) -> Any | None:
+    def apply(self, graph: ControlFlowRegion | SDFGState, sdfg: SDFG) -> Any | None:
         """
         Applies this transformation instance on the matched pattern graph.
 
@@ -350,7 +349,7 @@ class PatternTransformation(TransformationBase, Generic[GraphT]):
         annotate: bool = True,
         permissive: bool = False,
         save: bool = True,
-        **where: nd.Node | ControlFlowBlock,
+        **where: nd.Node | SDFGState,
     ):
         """
         Applies `can_be_applied()` and/or `apply()` to a given subgraph, defined by
@@ -442,7 +441,7 @@ class PatternTransformation(TransformationBase, Generic[GraphT]):
         annotate: bool = True,
         permissive: bool = False,
         save: bool = True,
-        **where: nd.Node | ControlFlowBlock,
+        **where: nd.Node | SDFGState,
     ):
         """
         Applies this transformation to a given subgraph, defined by a set of
@@ -488,7 +487,7 @@ class PatternTransformation(TransformationBase, Generic[GraphT]):
         options: dict[str, Any] | None = None,
         expr_index: int = 0,
         permissive: bool = False,
-        **where: nd.Node | ControlFlowBlock,
+        **where: nd.Node | SDFGState,
     ) -> bool:
         """
         Checks if the given transformation can be applied to a subgraph, defined by
@@ -560,7 +559,7 @@ class PatternTransformation(TransformationBase, Generic[GraphT]):
 
 @make_properties
 @explicit_cf_compatible
-class SingleStateTransformation(PatternTransformation[SDFGState], abc.ABC):
+class SingleStateTransformation(PatternTransformation, abc.ABC):
     """
     Base class for pattern-matching transformations that find matches within a single SDFG state.
     New transformations that extend this class must contain static ``PatternNode`` fields that represent the
@@ -616,7 +615,7 @@ class SingleStateTransformation(PatternTransformation[SDFGState], abc.ABC):
 
 
 @make_properties
-class MultiStateTransformation(PatternTransformation[ControlFlowRegion], abc.ABC):
+class MultiStateTransformation(PatternTransformation, abc.ABC):
     """
     Base class for pattern-matching transformations that find matches within an SDFG state machine.
     New transformations that extend this class must contain static ``PatternNode``-annotated fields that represent the
@@ -724,12 +723,6 @@ class PatternNode(Generic[T]):
         state: SDFGState = t_graph.node(state_id)
         return state.node(node_id)
 
-    if TYPE_CHECKING:
-        # Assigning a node on an instance shadows the descriptor (it defines no ``__set__`` at run time, so it stays
-        # a non-data descriptor); the checkers are told what such an assignment may carry.
-
-        def __set__(self, instance: PatternTransformation, value: T) -> None: ...
-
 
 def carry_over_connectors(state: SDFGState, node: nd.LibraryNode, expansion: nd.CodeNode) -> None:
     """Add to ``expansion`` the wired connectors a pass added to ``node`` (e.g., a GPU stream).
@@ -835,8 +828,7 @@ class ExpandTransformation(PatternTransformation):
         return str(self._match_node)
 
     @staticmethod
-    def expansion(*args: Any, **kwargs: Any) -> Any:
-        # Open signature on purpose: every expansion takes its own node type (and its own extra keywords).
+    def expansion(node: nd.LibraryNode, parent_state: SDFGState, parent_sdfg: SDFG, *args, **kwargs):
         raise NotImplementedError("Must be implemented by subclass")
 
     @staticmethod
@@ -1259,7 +1251,7 @@ def _subgraph_transformation_extract_sdfg_arg(*args) -> SDFG:
     raise TypeError(f'Unrecognized graph type "{type(subgraph).__name__}"')
 
 
-def single_level_sdfg_only(cls: type[PassT]) -> type[PassT]:
+def single_level_sdfg_only(cls: PassT) -> PassT:
 
     for function_name in ["apply_pass", "apply_to"]:
         _make_function_blocksafe(cls, function_name, lambda *args: args[1])
