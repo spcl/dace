@@ -69,7 +69,7 @@ def _is_single_element(size: symbolic.SymbolicType | int) -> bool:
         return False
 
 
-def _an_side_reads_lane_dependent(
+def an_side_reads_lane_dependent(
     edge: MultiConnectorEdge[Memlet],
     an: AccessNode,
     inner_sdfg: SDFG,
@@ -236,7 +236,7 @@ class WidenAccesses(ppl.Pass):
                     continue
                 sym_defs = _state_defs(inner_sdfg, state, state_defs, scan_cache)
                 if any(
-                    _an_side_reads_lane_dependent(edge, an, inner_sdfg, state, iter_vars, sym_defs)
+                    an_side_reads_lane_dependent(edge, an, inner_sdfg, state, iter_vars, sym_defs)
                     for edge in list(state.out_edges(an)) + list(state.in_edges(an))
                 ):
                     lane_dep.add(an.data)
@@ -426,7 +426,7 @@ class WidenAccesses(ppl.Pass):
                 desc = inner_sdfg.arrays.get(edge.dst.data)
                 if desc is None or not desc.transient:
                     continue
-                if _an_side_reads_lane_dependent(
+                if an_side_reads_lane_dependent(
                     edge, edge.src, inner_sdfg, state, iter_vars, _state_defs(inner_sdfg, state, state_defs, scan_cache)
                 ):
                     return edge.dst.data
@@ -471,7 +471,7 @@ class WidenAccesses(ppl.Pass):
                     if not src_is_scalar_like:
                         lane_dep_read = edge_lane_dep.get(id(edge))
                         if lane_dep_read is None:
-                            lane_dep_read = _an_side_reads_lane_dependent(
+                            lane_dep_read = an_side_reads_lane_dependent(
                                 edge,
                                 edge.src,
                                 inner_sdfg,
