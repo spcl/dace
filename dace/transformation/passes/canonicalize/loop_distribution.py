@@ -921,17 +921,14 @@ def drop_dataless_access_nodes(body: SDFG) -> None:
                     for dst in succs:
                         state.add_nedge(src, dst, Memlet())
                 removed = True
-            # A CodeNode whose out-edges are all EMPTY computes a value nobody reads: the node is dead but its ORDERING
-            # is not, so it is spliced like an access node rather than dropped.
+            # A CodeNode whose out-edges carry no data (empty ordering edges, ordering tokens) computes a value nobody
+            # reads: the node is dead but its ORDERING is not, so removing it keeps the order it carried. A token edge
+            # is a non-empty memlet, so ``value_edges`` would count it as a value and leave the node with a dangling
+            # out-connector once the access node it wrote is gone.
             for producer in [
-                n for n in state.nodes() if isinstance(n, nodes.CodeNode) and not value_edges(state.out_edges(n))
+                n for n in state.nodes() if isinstance(n, nodes.CodeNode) and not data_out_edges(state, n)
             ]:
-                preds = [e.src for e in state.in_edges(producer) if e.data is not None and e.data.is_empty()]
-                succs = [e.dst for e in state.out_edges(producer)]
                 state.remove_node(producer)
-                for src in preds:
-                    for dst in succs:
-                        state.add_nedge(src, dst, Memlet())
                 removed = True
         if not removed:
             return
