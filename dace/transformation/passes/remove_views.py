@@ -216,11 +216,12 @@ class DimGroups:
         self.groups, self.vshape, self.ashape, self.fixed = groups, vshape, ashape, list(fixed)
 
     @staticmethod
-    def of(vdesc: dt.Data, adesc: dt.Data, fixed: list = ()) -> "DimGroups | None":
+    def of(vdesc: dt.Data, adesc: dt.Data, facts: symbolic.Facts, fixed: list = ()) -> "DimGroups | None":
         """The groups of ``vdesc`` over ``adesc`` past the leading array indices ``fixed`` (a reshape of the slab
-        ``adesc[fixed..., :, ...]``), or None if a descriptor is not C-contiguous or no grouping exists."""
+        ``adesc[fixed..., :, ...]``), or None if a descriptor is not C-contiguous or no grouping exists. Extents
+        are compared under ``facts``: ``2 * (C // 2)`` is ``C`` only where 2 divides ``C``."""
         for desc in (vdesc, adesc):
-            if any(symbolic.equal(st, _product(desc.shape[d + 1 :])) is not True for d, st in enumerate(desc.strides)):
+            if not all(provably_equal(st, _product(desc.shape[d + 1 :]), facts) for d, st in enumerate(desc.strides)):
                 return None
         vshape, ashape = list(vdesc.shape), list(adesc.shape)[len(fixed) :]
         groups, i, j = [], 0, 0
@@ -228,7 +229,7 @@ class DimGroups:
             # One to one, one view dimension split over several array dimensions, or several merged into one
             sizes = [(1, 1)] + [(1, k) for k in range(2, len(ashape) - j + 1)]
             sizes += [(k, 1) for k in range(2, len(vshape) - i + 1)]
-            same = (symbolic.equal(_product(vshape[i : i + v]), _product(ashape[j : j + a])) is True for v, a in sizes)
+            same = (provably_equal(_product(vshape[i : i + v]), _product(ashape[j : j + a]), facts) for v, a in sizes)
             found = next((size for size, equal in zip(sizes, same) if equal), None)
             if found is None:
                 return None
@@ -311,13 +312,13 @@ class DimGroups:
         return self.indices(index, *ops, wrap=_InterstateSubscriptRewriter._sym_to_ast)
 
 
-def dim_groups(view_desc: dt.Data, array_desc: dt.Data) -> DimGroups | None:
+def dim_groups(view_desc: dt.Data, array_desc: dt.Data, facts: symbolic.Facts) -> DimGroups | None:
     """The dense reshape of ``array_desc`` that ``view_desc`` is, as groups of dimensions, or None if it is none.
 
     Rewrites an access of the view onto the array with :meth:`DimGroups.indices` (sympy),
     :meth:`DimGroups.subset` (a memlet subset) or :meth:`DimGroups.ast_indices` (Python tasklet code).
     """
-    return DimGroups.of(view_desc, array_desc)
+    return DimGroups.of(view_desc, array_desc, facts)
 
 
 def slab_prefix(subset: subsets.Range, desc: dt.Data) -> list | None:
@@ -365,23 +366,26 @@ def _int_strides(desc: dt.Data) -> list[int] | None:
         return None
 
 
-def _is_dense_reshape(vdesc: dt.Data, adesc: dt.Data) -> bool:
+def provably_equal(a: Any, b: Any, facts: symbolic.Facts) -> bool:
+    """Whether ``a == b`` provably: symbolically, or under ``facts`` (``2 * (C // 2) == C`` where 2 divides ``C``)."""
+    return symbolic.equal(a, b) is True or not symbolic.inequal_symbols(a, b, facts)
+
+
+def _is_dense_reshape(vdesc: dt.Data, adesc: dt.Data, facts: symbolic.Facts) -> bool:
     """
     True if ``vdesc`` is a dense reshape of ``adesc``: same dtype, same
     element count, and neither descriptor has gaps (``total_size ==
-    prod(shape)``).  All comparisons are symbolic.
+    prod(shape)``).  All comparisons are symbolic, under ``facts``.
     """
     if vdesc.dtype != adesc.dtype:
         return False
     vprod = functools.reduce(operator.mul, vdesc.shape, 1)
     aprod = functools.reduce(operator.mul, adesc.shape, 1)
-    if symbolic.equal(vprod, aprod) is not True:
-        return False
-    if symbolic.equal(vdesc.total_size, vprod) is not True:
-        return False
-    if symbolic.equal(adesc.total_size, aprod) is not True:
-        return False
-    return True
+    return (
+        provably_equal(vprod, aprod, facts)
+        and provably_equal(vdesc.total_size, vprod, facts)
+        and provably_equal(adesc.total_size, aprod, facts)
+    )
 
 
 def _delinearize_flat(flat, astrides: list[int], array_shape: list[int]):
@@ -1189,7 +1193,8 @@ class RemoveViews(ppl.Pass):
         adesc = sdfg.arrays[viewed_node.data]
         strat_name = "strategy 2 (dense reshape)" if require_dense else "strategy 3 (pure linearization)"
 
-        if require_dense and not _is_dense_reshape(vdesc, adesc):
+        facts = sdfg.facts()
+        if require_dense and not _is_dense_reshape(vdesc, adesc, facts):
             if _DEBUGPRINT:
                 print(f"[{_PASS}]     {strat_name}: not a dense reshape -- skipping")
             return False
@@ -1215,7 +1220,7 @@ class RemoveViews(ppl.Pass):
         astrides = _int_strides(adesc)
         # Symbolic sizes or a slab: a dense reshape of grouped dimensions, each group rewritten on its own
         integral = None not in (view_shape, array_shape, vstrides, astrides)
-        groups = None if integral and not fixed else DimGroups.of(vdesc, adesc, fixed)
+        groups = None if integral and not fixed else DimGroups.of(vdesc, adesc, facts, fixed)
         if None in (view_shape, array_shape, vstrides, astrides) and groups is None:
             if _DEBUGPRINT:
                 print(f"[{_PASS}]     {strat_name}: symbolic shapes/strides -- skipping")
