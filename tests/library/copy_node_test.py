@@ -2160,7 +2160,7 @@ def _cpu_copy_sdfg(extent, name):
     return sdfg, libnode
 
 
-# Reproducer: tactics conv2d replay: every copy expansion warned 'Symbol "N" of data descriptor "_cpy_in" is not
+# Reproducer: tactics conv2d replay: every copy expansion warned 'Symbol "N" of the copy input descriptor is not
 # declared, so it gets the default type int' (236 warnings) and typed the extent int32 inside the expansion.
 def test_copy_expansion_declares_extent_symbols_with_their_type():
     import warnings
