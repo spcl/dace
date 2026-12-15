@@ -1,0 +1,149 @@
+# Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+"""Give every thread of a GPU kernel one 16-byte word of each unit-stride array it touches.
+
+After the offload a kernel runs one thread per iteration of its ``GPU_Device`` map, its last parameter
+``threadIdx.x``. When every array the kernel reads or writes along that parameter is indexed by it alone, with
+coefficient one, on the array's stride-1 dimension, the pass gives each thread ``w = 16 / e`` consecutive elements
+of it (``e`` the widest element so indexed), loaded and stored as one aligned 16-byte word per access
+(:class:`~dace.transformation.passes.vectorization.vectorize_multi_dim.VectorizeGPUMultiDim`, one register tile
+per thread)::
+
+    GPU_Device map (jc, jk):                    GPU_Device map (jc, jk = 0:N:w):
+        out[jc, jk] = f(kin[idx[jc], jk])  ->       out[jc, jk:jk+w] = f(kin[idx[jc], jk:jk+w])
+
+An extent that ``w`` does not divide keeps its last partial word as a masked tile in the same kernel; the extent
+is never rounded up. A kernel stays unchanged, with the reason in the pass result, when it:
+
+* reads more than one element of an array's stride-1 dimension per thread (a gather through an index table, or a
+  stencil),
+* indexes an array along ``threadIdx.x`` on a dimension other than the stride-1 one, or with a coefficient other
+  than one,
+* touches no array at unit stride along ``threadIdx.x``,
+* has a write-conflict-resolved output, is a tree reduction, or is already tiled into thread blocks,
+* holds a body the vectorizer refuses (an inner map, a library node, per-lane control flow).
+
+A kernel that passes the test and is then not vectorized raises: there is no silent fallback. Coarsening of the
+outer axis stays with :class:`~dace.transformation.passes.gpu_specialization.tile_kernels_coalesced.
+TileKernelsCoalesced`, which runs next and skips the kernels this pass strided.
+"""
+
+from typing import Any
+
+from ordered_set import OrderedSet
+
+from dace import SDFG, SDFGState, dtypes, properties, symbolic
+from dace.sdfg import nodes
+from dace.subsets import as_range
+from dace.transformation import helpers as xfh
+from dace.transformation import pass_pipeline as ppl
+from dace.transformation.passes.gpu_block_size_selection import map_is_tree_reduction, scope_contains_threadblock_map
+from dace.transformation.passes.gpu_specialization.block_tile_kernels import is_kernel
+from dace.transformation.passes.vectorization.utils.map_predicates import NO_VECTORIZE_MARKER, is_vectorizable_map
+
+#: Bytes of the widest aligned load or store a thread issues.
+WORD_BYTES = 16
+
+
+def vector_width(state: SDFGState, kernel: nodes.MapEntry) -> int | str:
+    """Elements of ``threadIdx.x`` (the last parameter) each thread of ``kernel`` takes, or the reason it takes one."""
+    if xfh.gpu_map_has_explicit_threadblocks(state, kernel) or scope_contains_threadblock_map(state, kernel):
+        return "already tiled into thread blocks"
+    if map_is_tree_reduction(state, kernel):
+        return "tree reduction"
+    lane = kernel.map.params[-1]
+    writes = state.in_edges(state.exit_node(kernel))
+    widest = 0
+    for edge in [*state.out_edges(kernel), *writes]:
+        memlet = edge.data
+        if memlet.is_empty():
+            continue
+        desc = state.sdfg.arrays[memlet.data]
+        if desc.storage != dtypes.StorageType.GPU_Global:
+            continue
+        if memlet.wcr is not None and edge in writes:
+            return f"write-conflict-resolved output {memlet.data}"
+        subset = as_range(memlet.subset)
+        for (begin, end, step), size, stride in zip(subset.ranges, subset.size(), desc.strides):
+            # A coarsened bound is a SymExpr (``Min(NLEV - 1, c_jk + 8)``): as_expr takes its exact expression.
+            begin, end = symbolic.as_expr(begin), symbolic.as_expr(end)
+            free = {str(s): s for s in (begin + end).free_symbols}
+            unit = symbolic.simplify(stride) == 1
+            if unit and symbolic.simplify(size) != 1:
+                return f"reads more than one element of {memlet.data}'s unit-stride axis per thread (gather or stencil)"
+            if lane not in free:
+                continue
+            coefficient = symbolic.simplify(begin.diff(free[lane]))
+            if not unit or coefficient != 1:
+                return f"{memlet.data} is not unit stride along {lane}"
+            widest = max(widest, desc.dtype.bytes)
+    if widest == 0:
+        return f"no array is unit stride along {lane}"
+    if not is_vectorizable_map(state, kernel, 1):
+        return "the vectorizer refuses its body (an inner map, a library node or per-lane control flow)"
+    if widest > WORD_BYTES // 2:
+        return f"elements of {widest} bytes fill a word alone"
+    return WORD_BYTES // widest
+
+
+@properties.make_properties
+class AutoSpecializeKernels(ppl.Pass):
+    """See the module docstring."""
+
+    CATEGORY: str = "Device Specialization"
+
+    def modifies(self) -> ppl.Modifies:
+        return ppl.Modifies.Everything
+
+    def should_reapply(self, modified: ppl.Modifies) -> bool:
+        return False
+
+    def apply_pass(self, sdfg: SDFG, pipeline_results: dict[str, Any]) -> dict[str, str] | None:
+        """:returns: per kernel ``state/label``, what the pass did or why it left the kernel alone; None without
+        kernels."""
+        report: dict[str, str] = {}
+        by_width: dict[int, list[tuple[str, nodes.MapEntry]]] = {}
+        kernels = [
+            (state, node)
+            for node, state in sdfg.all_nodes_recursive()
+            if isinstance(node, nodes.MapEntry) and is_kernel(state, node)
+        ]
+        for state, kernel in kernels:
+            key = f"{state.label}/{kernel.map.label}"
+            width = vector_width(state, kernel)
+            if isinstance(width, str):
+                report[key] = width
+            else:
+                by_width.setdefault(width, []).append((key, kernel))
+        for width, chosen in by_width.items():
+            self.vectorize(sdfg, width, chosen)
+            report.update({key: f"vectorized, {width} elements per thread" for key, kernel in chosen})
+        return report or None
+
+    def vectorize(self, sdfg: SDFG, width: int, chosen: list[tuple[str, nodes.MapEntry]]) -> None:
+        """Give each thread of the ``chosen`` kernels ``width`` lanes; every other map is hidden from the vectorizer
+        for the run."""
+        # The vectorizer imports canonicalization, which the codegen (and so this module) is imported under
+        from dace.transformation.passes.vectorization.config import TileGroup, VectorizeConfig
+        from dace.transformation.passes.vectorization.vectorize_multi_dim import VectorizeGPUMultiDim
+
+        targets = OrderedSet(kernel for key, kernel in chosen)
+        hidden = [
+            node
+            for node, parent in sdfg.all_nodes_recursive()
+            if isinstance(node, nodes.MapEntry)
+            and node not in targets
+            and not node.map.label.endswith(NO_VECTORIZE_MARKER)
+        ]
+        for node in hidden:
+            node.map.label += NO_VECTORIZE_MARKER
+        try:
+            VectorizeGPUMultiDim(VectorizeConfig(widths=(width,), tile_group=TileGroup.THREAD)).apply_pass(sdfg, {})
+        finally:
+            for node in hidden:
+                node.map.label = node.map.label.removesuffix(NO_VECTORIZE_MARKER)
+        missed = [key for key, kernel in chosen if symbolic.simplify(kernel.map.range[-1][2]) != width]
+        if missed:
+            raise RuntimeError(
+                f"AutoSpecializeKernels did not vectorize {', '.join(missed)} at {width} elements per thread, though "
+                f"each passed the scope test."
+            )

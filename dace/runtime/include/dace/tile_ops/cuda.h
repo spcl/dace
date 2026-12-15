@@ -278,45 +278,49 @@ DACE_DFI constexpr bool _is_half2_reduce() {
 DACE_DFI __half2 _load_half2(const __half* __restrict__ p) { return *reinterpret_cast<const __half2*>(p); }
 DACE_DFI void _store_half2(__half* __restrict__ p, __half2 v) { *reinterpret_cast<__half2*>(p) = v; }
 
-// One chunk of a contiguous __half copy: 16 B, 8 B or 4 B (half2). Both pointers must
-// already be BYTES-aligned -- the ladder below is what guarantees that.
+// One chunk of a contiguous copy: 16 B, 8 B or 4 B. Both pointers must already be BYTES-aligned --
+// the ladder below is what guarantees that.
 template <int BYTES>
-DACE_DFI void _half_copy_chunk(__half* __restrict__ dst, const __half* __restrict__ src) {
+DACE_DFI void _copy_chunk(void* __restrict__ dst, const void* __restrict__ src) {
   if constexpr (BYTES == 16)
     *reinterpret_cast<uint4*>(dst) = *reinterpret_cast<const uint4*>(src);
   else if constexpr (BYTES == 8)
     *reinterpret_cast<uint2*>(dst) = *reinterpret_cast<const uint2*>(src);
   else /* 4 */
-    _store_half2(dst, _load_half2(src));
+    *reinterpret_cast<unsigned int*>(dst) = *reinterpret_cast<const unsigned int*>(src);
 }
 
-// Contiguous __half block copy between a tile and an array, widened to the largest chunk both
-// ends support (16 B, 8 B, 4 B half2, else per element). ALIGN is the byte alignment of the
-// array-side pointer, proven by the caller from the memlet; the tile side is always at least
-// as aligned as the chunk. The ladder descends one rung at a time (all if constexpr, no
-// runtime test) rather than picking one width for the whole copy, so a width the chunk does
-// not evenly divide demotes only the tail, not the whole copy. Caller must have already
-// excluded a mask and a non-unit stride: this copies VLEN contiguous elements unconditionally.
-template <int VLEN, int ALIGN>
-DACE_DFI void half_copy_aligned(__half* __restrict__ dst, const __half* __restrict__ src) {
-  // Widest chunk BOTH the alignment promise and the remaining length allow; 0 = per element.
-  constexpr int C = (ALIGN >= 16 && VLEN >= 8) ? 16 : (ALIGN >= 8 && VLEN >= 4) ? 8 : (ALIGN >= 4 && VLEN >= 2) ? 4 : 0;
-  if constexpr (C == 0) {
+// Contiguous block copy between a tile and an array, widened to the largest chunk both ends
+// support (16 B, 8 B, 4 B, else per element). ALIGN is the byte alignment of the array-side
+// pointer, proven by the caller from the memlet; the tile side is always at least as aligned as
+// the chunk. The ladder descends one rung at a time (all if constexpr, no runtime test) rather
+// than picking one width for the whole copy, so a width the chunk does not evenly divide demotes
+// only the tail, not the whole copy. Caller must have already excluded a mask and a non-unit
+// stride: this copies VLEN contiguous elements unconditionally.
+template <typename T, int VLEN, int ALIGN>
+DACE_DFI void copy_aligned(T* __restrict__ dst, const T* __restrict__ src) {
+  constexpr int S = int(sizeof(T));
+  // Widest chunk the alignment promise and the remaining length allow, never below one element; 0 = per element.
+  constexpr int C = (ALIGN >= 16 && VLEN * S >= 16 && S <= 16) ? 16
+                    : (ALIGN >= 8 && VLEN * S >= 8 && S <= 8)  ? 8
+                    : (ALIGN >= 4 && VLEN * S >= 4 && S <= 4)  ? 4
+                                                               : 0;
+  if constexpr (C == 0 || C == S) {
 #pragma unroll
     for (int i = 0; i < VLEN; ++i) dst[i] = src[i];
   } else {
-    constexpr int E = C / 2;  // elements per chunk
+    constexpr int E = C / S;  // elements per chunk
 #pragma unroll
-    for (int i = 0; i + E <= VLEN; i += E) _half_copy_chunk<C>(dst + i, src + i);
+    for (int i = 0; i + E <= VLEN; i += E) _copy_chunk<C>(dst + i, src + i);
     constexpr int done = (VLEN / E) * E;
-    if constexpr (done < VLEN) half_copy_aligned<VLEN - done, C>(dst + done, src + done);
+    if constexpr (done < VLEN) copy_aligned<T, VLEN - done, C>(dst + done, src + done);
   }
 }
 
 // Contiguous __half block read whose first element sits SHIFT elements above an aligned 32-bit
 // word (a +-1 stencil neighbour). A 32-bit load must start on a 4-byte boundary, so the aligned
 // window below the access is read instead and cut out with PRMT. Kept per-word (not widened via
-// half_copy_aligned) on purpose: neighbouring stencil accesses round down to the same words and
+// copy_aligned) on purpose: neighbouring stencil accesses round down to the same words and
 // CSE away, which a widened per-access window would break. Read-only: the window covers elements
 // the caller does not own, which a store would clobber; the caller has proven it stays in bounds.
 template <int VLEN, int SHIFT>
@@ -450,12 +454,14 @@ DACE_DFI void tile_load(T* __restrict__ dst, const T* __restrict__ src, const bo
                         std::int64_t stride = 1) {
 #if defined(__CUDACC__) || defined(__HIPCC__)
   // A mask makes the lanes divergent and a non-unit stride is not contiguous; both keep the loop.
-  if constexpr (__is_same(T, __half) && !Masked && Align >= 4 && VLEN % 2 == 0) {
+  if constexpr (!Masked && Shift != 0 && __is_same(T, __half) && Align >= 4 && VLEN % 2 == 0) {
     if (stride == 1) {
-      if constexpr (Shift == 0)
-        half_copy_aligned<VLEN, Align>(dst, src);
-      else
-        half_read_shifted<VLEN, Shift>(dst, src);
+      half_read_shifted<VLEN, Shift>(dst, src);
+      return;
+    }
+  } else if constexpr (!Masked && Shift == 0 && Align > int(alignof(T))) {
+    if (stride == 1) {
+      copy_aligned<T, VLEN, Align>(dst, src);
       return;
     }
   }
@@ -476,9 +482,9 @@ DACE_DFI void tile_store(T* __restrict__ dst, const T* __restrict__ src, const b
                          std::int64_t stride = 1) {
 #if defined(__CUDACC__) || defined(__HIPCC__)
   // A masked store must skip its off lanes one at a time, and a non-unit stride is not contiguous.
-  if constexpr (__is_same(T, __half) && !Masked && Align >= 4 && VLEN % 2 == 0) {
+  if constexpr (!Masked && Align > int(alignof(T))) {
     if (stride == 1) {
-      half_copy_aligned<VLEN, Align>(dst, src);
+      copy_aligned<T, VLEN, Align>(dst, src);
       return;
     }
   }

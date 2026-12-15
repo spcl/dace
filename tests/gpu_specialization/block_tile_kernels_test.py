@@ -258,9 +258,13 @@ def library_nodes(sdfg: dace.SDFG) -> dict:
 
 
 def test_a_zero_filled_matvec_and_gemm_lift_to_blas():
-    """Distribution splits the zero fill from the accumulation; the fill folds into the call's ``beta``."""
-    assert list(library_nodes(canonical_gpu(matvec))) == ["Gemv"]
-    assert list(library_nodes(canonical_gpu(gemm_loops))) == ["Gemm"]
+    """Distribution splits the zero fill from the accumulation; the fill folds into the call's ``beta``. The other
+    kernels' tile operations (AutoSpecializeKernels' vector words) are not BLAS calls."""
+    for program, call in ((matvec, "Gemv"), (gemm_loops, "Gemm")):
+        nodes = library_nodes(canonical_gpu(program))
+        assert [name for name, node in nodes.items() if type(node).__module__.startswith("dace.libraries.blas")] == [
+            call
+        ]
 
 
 def test_an_inner_reduction_runs_across_the_lanes_of_one_block():

@@ -1014,7 +1014,8 @@ class SplitTasklets(ppl.Pass):
         for n, g in sdfg.all_nodes_recursive():
             if isinstance(n, dace.nodes.Tasklet):
                 c: CodeBlock = n.code
-                if len(n.out_connectors) > 1:
+                # Only a Python body is split; a C++ one (a block fold's ``double __total;``) does not parse as Python.
+                if len(n.out_connectors) > 1 or n.code.language != dace.dtypes.Language.Python:
                     continue
 
                 # Leave a conditional-write tasklet (``if cond: out = e`` -- the frontend's

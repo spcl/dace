@@ -10,6 +10,7 @@ from dace.transformation.interstate.move_map_invariant_if_up import hoist_invari
 from dace.transformation.pass_pipeline import Pipeline
 from dace.transformation.passes.canonicalize.move_loop_into_map_gated import MoveLoopIntoMapGated
 from dace.transformation.passes.demote_kernel_internal_arrays_to_scalars import DemoteKernelInternalArraysToScalars
+from dace.transformation.passes.gpu_specialization.auto_specialize_kernels import AutoSpecializeKernels
 from dace.transformation.passes.gpu_specialization.block_tile_kernels import BlockTileKernels
 from dace.transformation.passes.gpu_specialization.codegen_preprocess_passes import (
     AddThreadBlockMaps,
@@ -74,6 +75,9 @@ def gpu_specialize_offloaded(sdfg: SDFG) -> SDFG:
     # running the body once per lane is sound; the rest is pinned sequential below.
     BlockTileKernels().apply_pass(sdfg, {})
     SequentializeNestedDeviceScopes().apply_pass(sdfg, {})
+    # Each thread one 16-byte word of every unit-stride array, before the thread blocks below are cut.
+    if Config.get("optimizer", "canonicalization", "gpu_auto_specialize"):
+        AutoSpecializeKernels().apply_pass(sdfg, {})
     # An explicit thread block along the coalesced axis, each thread several points of an outer axis.
     factor = Config.get("optimizer", "canonicalization", "gpu_coarsen_factor")
     if factor > 1:

@@ -170,6 +170,17 @@ required:
                             scan lifting). False runs every pass as if z3 were not installed, for an ablation.
                             Read on every query.
 
+                    gpu_auto_specialize:
+                        type: bool
+                        default: true
+                        title: Vectorize GPU kernels along their unit-stride axis
+                        description: >
+                            Give each thread of a GPU kernel 16 / e consecutive elements of its threadIdx.x axis,
+                            loaded and stored as one aligned 16-byte word per access (``AutoSpecializeKernels``), when
+                            every array the kernel touches along that axis is unit stride on it. Gathers, stencils,
+                            write-conflict-resolved outputs and kernels already tiled into thread blocks stay as they
+                            are. Runs before ``gpu_coarsen_factor``'s tiling, which skips the kernels it strided.
+
                     gpu_coarsen_factor:
                         type: int
                         default: 4
