@@ -39,11 +39,7 @@ def num_wcr(sdfg) -> int:
 
 
 def num_loops(sdfg) -> int:
-    return sum(
-        1
-        for n, parent in sdfg.all_nodes_recursive()
-        if isinstance(n, LoopRegion) and not getattr(n, "pinned_sequential", False)
-    )
+    return sum(1 for n, parent in sdfg.all_nodes_recursive() if isinstance(n, LoopRegion) and not n.pinned_by)
 
 
 @dace.program
@@ -150,11 +146,7 @@ def canon_full(prog, **subs):
 
 
 def residual_loops(sdfg) -> int:
-    return sum(
-        1
-        for n, parent in sdfg.all_nodes_recursive()
-        if isinstance(n, LoopRegion) and not getattr(n, "pinned_sequential", False)
-    )
+    return sum(1 for n, parent in sdfg.all_nodes_recursive() if isinstance(n, LoopRegion) and not n.pinned_by)
 
 
 @dace.program

@@ -211,9 +211,7 @@ def test_the_doall_runs_only_when_the_levels_average_the_cutoff_rows():
     assert level_maps(sdfg)[0] in [n for n, parent in version.branches[0][1].all_nodes_recursive()]
     fallback = [n for n, parent in version.branches[1][1].all_nodes_recursive()]
     assert version.branches[1][0] is None and not set(level_maps(sdfg)) & set(fallback)
-    assert any(
-        isinstance(n, LoopRegion) and n.pinned_sequential for n in version.branches[1][1].all_control_flow_regions()
-    )
+    assert any(isinstance(n, LoopRegion) and n.pinned_by for n in version.branches[1][1].all_control_flow_regions())
 
 
 # Reproducer: the O(nnz) check ran before the O(levels) cut-off rejected the doall (nofacts S 0.54x CPU, GH200 5558348)

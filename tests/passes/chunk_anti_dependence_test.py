@@ -164,7 +164,7 @@ def test_the_rendered_sweep_says_it_is_sequential_on_purpose():
     assert ChunkAntiDependence().apply_pass(sdfg, {}) == 1
     AnnotateLoopKinds().apply_pass(sdfg, {})
     (sweep,) = [r for r in sdfg.all_control_flow_regions(recursive=True) if isinstance(r, LoopRegion)]
-    assert sweep.pinned_sequential
+    assert sweep.pinned_by
     named = re.match(
         r"sequential -- in order within a chunk: iteration (\w+) reads a\[\1 \+ 1\] before iteration \1 \+ 1 overwrites"
         r" it \(write after read\);.* from (\w+), copied before any chunk starts$",
@@ -613,7 +613,7 @@ def test_read_behind_runs_a_reverse_sweep_and_is_bit_exact():
     assert not _snapshot_copies(sdfg)
     assert not any(st.label.endswith("_prologue") for st in sdfg.states())
     (sweep,) = [r for r in sdfg.all_control_flow_regions(recursive=True) if isinstance(r, LoopRegion)]
-    assert sweep.pinned_sequential
+    assert sweep.pinned_by
     assert " >= " in f" {sweep.loop_condition.as_string} "
     assert " - 1" in sweep.update_statement.as_string
 

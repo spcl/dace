@@ -287,7 +287,7 @@ def test_reduction_in_sequential_loop_is_not_parallelized():
     a map's OWN iteration count against it and assume a SYMBOLIC count
     is big enough) -- correctly so: the same nest measured 2526 ms parallel against 2744 ms
     sequential at N=1400. Both enclosing loops carry the dependence and stay loops; neither is
-    ``pinned_sequential``, that pin having been retired with ``PinNestedSequentialLoops`` -- the
+    ``pinned_by``, that pin having been retired with ``PinNestedSequentialLoops`` -- the
     schedule below is the assertion, not the flag.
     """
     from dace.sdfg import nodes as nd

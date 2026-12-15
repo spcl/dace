@@ -2008,7 +2008,7 @@ def test_an_accumulator_of_a_pinned_loop_is_not_retargeted():
     """A pinned loop stays a loop: its accumulator gains nothing as a ``wcr-scalar`` (cp2k_density_matrix_trs4's scan
     sums; RevertNonReductionWCR undid them)."""
     sdfg = _carried_accumulator_loop(terms=1)
-    next(r for r in sdfg.all_control_flow_regions() if isinstance(r, LoopRegion)).pinned_sequential = True
+    next(r for r in sdfg.all_control_flow_regions() if isinstance(r, LoopRegion)).pinned_by = "a test pin"
     assert retarget_wcr_accumulators(sdfg) is None
 
 

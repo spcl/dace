@@ -3118,6 +3118,8 @@ class LoopLift:
     #: Symbols the caller rewrites into a closed form of the iteration, ``{name: expression}``: every check reads them
     #: through it and ignores their assignments in the body.
     closed_forms: dict[str, Any] | None = None
+    #: Probe the loop as if it were not pinned: a caller asking whether the loop would parallelize, not lifting it.
+    ignore_pin: bool = False
     #: What z3 may assume in this probe's dependence queries, set by ``can_be_applied``.
     solver_facts: SolverFacts | None = None
     #: Why the last probe refused, or ``None`` after an accept.
@@ -3190,8 +3192,8 @@ class LoopLift:
 
         # A loop pinned sequential is a deliberate fallback (the else branch of an
         # ``if cond: parallel else: sequential`` specialization); never parallelize it.
-        if self.loop.pinned_sequential:
-            return refuse(Refusal.PINNED, "loop is pinned sequential")
+        if self.loop.pinned_by and not self.ignore_pin:
+            return refuse(Refusal.PINNED, f"loop is pinned sequential by {self.loop.pinned_by}")
         effects = loop_analysis.ordered_side_effects(self.loop)
         if effects:
             return refuse(

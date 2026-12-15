@@ -107,7 +107,7 @@ def test_symbolic_distance_versions_loop():
     assert else_condition is None
     assert has_map(par_region), "the checked arm runs the loop as a map"
     fallback = [r for r in seq_region.all_control_flow_regions() if isinstance(r, LoopRegion) and r.loop_variable]
-    assert len(fallback) == 1 and fallback[0].pinned_sequential
+    assert len(fallback) == 1 and fallback[0].pinned_by
     assert fallback[0].specialization_hint.startswith("sequential -- the runtime check found")
 
 

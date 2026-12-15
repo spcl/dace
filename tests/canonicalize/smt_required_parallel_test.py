@@ -231,7 +231,7 @@ def test_overwriting_scatter_keeps_the_whole_guard():
         for cfr in sd.all_control_flow_regions()
         if isinstance(cfr, LoopRegion) and cfr.loop_variable
     ]
-    assert loops and all(loop.pinned_sequential for loop in loops), (
+    assert loops and all(loop.pinned_by for loop in loops), (
         "every loop left must be the pinned fallback; any other would make the guard vacuous"
     )
     checks = guard_check_nodes(sdfg)

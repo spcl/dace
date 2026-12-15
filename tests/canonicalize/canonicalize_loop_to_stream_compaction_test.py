@@ -827,7 +827,7 @@ def test_refuse_a_count_the_cursor_indexes_nothing_with():
 
 
 def test_refuse_pinned_sequential_loop():
-    """``pinned_sequential`` is a directive from an earlier pass, not an obstacle to work around."""
+    """A pin (``pinned_by``) is a directive from an earlier pass, not an obstacle to work around."""
     sdfg = s341_kernel.to_sdfg(simplify=True)
     canonicalize(sdfg, validate=True)
     assert lifted(sdfg)
@@ -835,7 +835,7 @@ def test_refuse_pinned_sequential_loop():
     pinned = s341_kernel.to_sdfg(simplify=True)
     for region in pinned.all_control_flow_regions():
         if isinstance(region, LoopRegion) and region.loop_variable:
-            region.pinned_sequential = True
+            region.pinned_by = "a test pin"
     assert LiftScans().apply_pass(pinned, {}) is None
 
 

@@ -1732,7 +1732,7 @@ class BestEffortLoopPeeling(ppl.Pass):
         Decided by range analysis alone (:meth:`_folds_every_wrap`): each peel's remaining
         loop, and each peeled iteration whose body holds a loop, is probed on ``loop``
         itself under its own header, and nothing is peeled until the winner is known."""
-        if loop.pinned_sequential or not self._has_wrapping_modulo(loop):
+        if loop.pinned_by or not self._has_wrapping_modulo(loop):
             return None
         start = loop_analysis.get_init_assignment(loop)
         # Smallest peel first (count ascending, single-side before both) so the
@@ -1824,7 +1824,7 @@ class BestEffortLoopPeeling(ppl.Pass):
         Decided by range analysis alone (:meth:`_folds_every_wrap`): both halves are probed
         on ``loop`` itself under their own headers, and nothing is split until the winner
         is known."""
-        if loop.pinned_sequential or not self._has_wrapping_modulo(loop):
+        if loop.pinned_by or not self._has_wrapping_modulo(loop):
             return None
         for x in self._modulo_split_points(loop):
             plan = self._split_plan(loop.sdfg, loop, x, middle_singleton=False)

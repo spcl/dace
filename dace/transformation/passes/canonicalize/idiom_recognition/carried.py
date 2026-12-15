@@ -1724,7 +1724,7 @@ def fuse_chained_increments(sdfg: SDFG) -> int:
     folded = 0
     for entry in index_loops(sdfg):
         loop = entry.loop
-        if loop.pinned_sequential or not loop.loop_variable:
+        if loop.pinned_by or not loop.loop_variable:
             continue
         for st in loop.states():
             folded += fuse_chained_state(entry.owner, st)
@@ -2425,7 +2425,7 @@ class LiftReductions(ArgReductionLift, ppl.Pass):
         lifted = ForwardValues(scopes=False).apply_pass(sdfg, pipeline_results) or 0
         for entry in candidate_loops(sdfg, pipeline_results):
             loop = entry.loop
-            if loop.pinned_sequential or not loop.loop_variable or not bounds_are_concrete(loop):
+            if loop.pinned_by or not loop.loop_variable or not bounds_are_concrete(loop):
                 continue
             # A rewrite may fission its state, so the updates are found afresh after each one.
             while (update := carried_update(loop)) is not None:

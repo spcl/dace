@@ -145,7 +145,7 @@ def test_a_known_parallel_loop_does_not_fuse_with_a_sequential_one():
     sdfg, loops = lowered(same_point)
     first, second = sorted(loops, key=lambda loop: loop.parent_graph.node_id(loop))
     second.known_parallel = False
-    second.pinned_sequential = True
+    second.pinned_by = "a test pin"
     instance = LoopFusion()
     graph = first.parent_graph
     instance.setup_match(
@@ -170,7 +170,7 @@ def test_mixing_is_allowed_when_the_option_is_off():
     sdfg, loops = lowered(same_point)
     first, second = sorted(loops, key=lambda loop: loop.parent_graph.node_id(loop))
     second.known_parallel = False
-    second.pinned_sequential = True
+    second.pinned_by = "a test pin"
     instance = LoopFusion()
     instance.dont_mix_known_parallel = False
     graph = first.parent_graph

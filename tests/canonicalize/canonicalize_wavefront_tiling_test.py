@@ -96,7 +96,7 @@ def structure(sdfg):
             r.init_statement.as_string,
             r.loop_condition.as_string,
             r.update_statement.as_string,
-            r.pinned_sequential,
+            r.pinned_by,
         )
         for r in loops(sdfg)
     ]
@@ -114,7 +114,7 @@ def test_tiled_wavefront_emits_pinned_diagonal_over_map_over_unit_stride_nest(pr
     emitted = loops(sdfg)
     assert len(emitted) == 3, f"{prog.name}: expected T + intra-tile i + j; got {[l.loop_variable for l in emitted]}"
     diag = [l for l in emitted if l.loop_variable.startswith(SKEW_T_PREFIX)]
-    assert len(diag) == 1 and diag[0].pinned_sequential, "the tile diagonal must be the one sequential-pinned axis"
+    assert len(diag) == 1 and diag[0].pinned_by, "the tile diagonal must be the one sequential-pinned axis"
 
     maps = [n.map for n, _ in sdfg.all_nodes_recursive() if isinstance(n, nodes.MapEntry)]
     assert len(maps) == 1 and maps[0].params[0].startswith(SKEW_P_PREFIX), (
@@ -122,7 +122,7 @@ def test_tiled_wavefront_emits_pinned_diagonal_over_map_over_unit_stride_nest(pr
     )
 
     intra = [l for l in emitted if l is not diag[0]]
-    assert all(l.pinned_sequential for l in intra), "intra-tile loops carry the dependences and must stay sequential"
+    assert all(l.pinned_by for l in intra), "intra-tile loops carry the dependences and must stay sequential"
     innermost = [
         l for l in intra if not any(isinstance(c, LoopRegion) for c in l.all_control_flow_regions() if c is not l)
     ]

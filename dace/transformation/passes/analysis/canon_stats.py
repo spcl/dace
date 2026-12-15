@@ -68,7 +68,7 @@ def is_guarded_arm(loop: Any) -> bool:
     if not isinstance(conditional, ConditionalBlock):
         return False
     return any(
-        isinstance(node, LoopRegion) and node.pinned_sequential
+        isinstance(node, LoopRegion) and node.pinned_by
         for _, other in conditional.branches
         if other is not branch
         for node in other.nodes()
@@ -144,13 +144,13 @@ def remaining_outcome(loop: Any) -> str:
     if hint.startswith(kinds.PROVEN_PREFIX):
         return "sequential_witness" if kinds.witnessed_carrying_access(loop) is not None else "sequential_pattern"
     # The fallback arm of a specialization: pinned, and an arm of the conditional the guard is.
-    if loop.pinned_sequential and isinstance(loop.parent_graph.parent_graph, ConditionalBlock):
+    if loop.pinned_by and isinstance(loop.parent_graph.parent_graph, ConditionalBlock):
         return "guarded_fallback"
     refusal = kinds.refusal_reason(loop)
     if isinstance(refusal, str):
         return "never_examined"
     # Decided, not open: a pass keeps the order on purpose, a canon rule keeps a small loop, an exit needs the order
-    if loop.pinned_sequential:
+    if loop.pinned_by:
         return "pinned"
     kind = None if refusal is None else refusal.kind
     if kind is loop_to_map.Refusal.SMALL:

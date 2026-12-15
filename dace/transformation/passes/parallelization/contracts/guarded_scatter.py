@@ -57,7 +57,7 @@ from dace.transformation.dataflow.wcr_conversion import read_only_outward
 from dace.transformation.helpers import get_parent_map_and_loop_scopes
 from dace.transformation.interstate.loop_to_map import Refusal, stores_may_meet
 from dace.transformation.passes.analysis import array_facts, loop_analysis
-from dace.transformation.passes.loop_specialization import label_arms, version_block
+from dace.transformation.passes.loop_specialization import SCATTER_FALLBACK_PIN, label_arms, version_block
 from dace.transformation.passes.parallelization.parallelize_loops import ProbeSession, parallelize_loop, probes_of
 from dace.transformation.passes.scatter_conflict_guard import (
     ScatterIndexSlice,
@@ -1941,12 +1941,13 @@ def _wrap_loop_in_dispatcher(
     # Pin the fallback so no later parallelizer re-lifts it, and so a parallelism
     # counter can treat this guarded region as fully parallel (the pinned clone is
     # the collision fallback, not a genuinely-sequential loop) -- same marker the
-    # specialize-family fallbacks carry (loop_specialization.py). Set on ``loop`` for the copy
-    # only, so it also lands on the clone when ``loop`` sits inside ``block``.
-    was_pinned = loop.pinned_sequential
-    loop.pinned_sequential = not reduces
-    sequential_clone = copy.deepcopy(block)
-    loop.pinned_sequential = was_pinned
+    # specialize-family fallbacks carry (loop_specialization.py). The pin goes on
+    # ``loop``'s image in the copy, when ``loop`` sits inside ``block``.
+    memo: dict[int, object] = {}
+    sequential_clone = copy.deepcopy(block, memo)
+    loop_clone = memo.get(id(loop))
+    if isinstance(loop_clone, LoopRegion):
+        loop_clone.pinned_by = "" if reduces else SCATTER_FALLBACK_PIN
     sequential_clone.label = block.label + "_seq_fallback"
     if isinstance(sequential_clone, SDFGState):
         # A copied state's nested sdfgs cannot find the sdfg above them on their own.

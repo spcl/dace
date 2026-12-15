@@ -78,23 +78,25 @@ class ProbeSession:
         arrays: frozenset[str] = frozenset(),
         reads: frozenset[str] = frozenset(),
         private: frozenset[str] = frozenset(),
+        ignore_pin: bool = False,
     ) -> Verdict:
         """Whether ``loop`` lifts with the conflicts of ``arrays`` waived (:attr:`LoopLift.contract_arrays`), the
         reads of ``reads`` waived (:attr:`LoopLift.contract_reads`) and ``private`` made iteration-private
         (:attr:`LoopLift.assume_private`), probed once per loop and waiver while the graph stands. The plain verdict
         (nothing waived) of a loop in the record is the record's: a ``None`` entry is a loop accepted and held
-        back."""
-        key = (loop, arrays, reads, private, loop.pinned_sequential)
+        back. ``ignore_pin``
+        asks for the verdict as if ``loop`` were not pinned."""
+        key = (loop, arrays, reads, private, ignore_pin)
         found = self.verdicts.get(key)
         if found is not None:
             return found
-        if not (arrays or reads or private) and self.refusals is not None and loop in self.refusals:
+        if not (arrays or reads or private or ignore_pin) and self.refusals is not None and loop in self.refusals:
             refusal = self.refusals[loop]
             found = Verdict(refusal is None, refusal)
         else:
             xform = LoopLift()
             xform.contract_arrays, xform.contract_reads = arrays, reads
-            accepted = loop_parallelizes(loop, xform, private, session=self)
+            accepted = loop_parallelizes(loop, xform, private, session=self, ignore_pin=ignore_pin)
             found = Verdict(accepted, None if accepted else xform.last_refusal)
         self.verdicts[key] = found
         return found
@@ -720,6 +722,7 @@ def loop_parallelizes(
     assume_private: frozenset[str] = frozenset(),
     closed_forms: dict[str, symbolic.SymbolicType] | None = None,
     session: ProbeSession | None = None,
+    ignore_pin: bool = False,
 ) -> bool:
     """Whether :class:`ParallelizeLoops` would lift ``loop`` as the graph stands: :func:`probe` with its array-facts
     retry. Changes nothing; the one entry for a pass asking whether a loop parallelizes.
@@ -731,6 +734,7 @@ def loop_parallelizes(
     :param closed_forms: symbols the caller would rewrite into closed forms of the iteration
                          (:attr:`LoopLift.closed_forms`); the verdict is the one for the rewritten loop.
     :param session: the analysis the caller's probes share (:class:`ProbeSession`), bound to ``xform``.
+    :param ignore_pin: probe as if ``loop`` were not pinned sequential (:attr:`LoopLift.ignore_pin`).
     """
     xform = LoopLift() if xform is None else xform
     if session is not None:
@@ -738,10 +742,12 @@ def loop_parallelizes(
     xform.loop = loop
     assumed, closed = xform.assume_private, xform.closed_forms
     xform.assume_private, xform.closed_forms = assume_private, closed_forms
+    pin_ignored, xform.ignore_pin = xform.ignore_pin, ignore_pin
     try:
         return probe(xform, loop, [])
     finally:
         xform.assume_private, xform.closed_forms = assumed, closed
+        xform.ignore_pin = pin_ignored
 
 
 def finish(sdfg: SDFG, propagate: bool) -> None:

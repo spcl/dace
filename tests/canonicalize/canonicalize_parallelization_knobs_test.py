@@ -297,9 +297,7 @@ def test_loop_peeling_modulo_wraparound_knob_parallelizes(prog, offset):
     on = prog.to_sdfg(simplify=True)
     canonicalize(on, validate=True, peel_limit=8)
     # Only the pinned original is left, for an ``N`` shorter than the peel.
-    unpinned = [
-        r for r in on.all_control_flow_regions(recursive=True) if isinstance(r, LoopRegion) and not r.pinned_sequential
-    ]
+    unpinned = [r for r in on.all_control_flow_regions(recursive=True) if isinstance(r, LoopRegion) and not r.pinned_by]
     assert _nmaps(on) >= 1 and not unpinned, "peeling + modulo fold must parallelize the wrap-around write"
     assert _modular_map_accesses(on) == 0, "with the knob every mapped access is affine"
 
@@ -396,7 +394,7 @@ def test_loop_peeling_modulo_symbolic_offset_specializes_if_par_else_seq():
     seq_loops = [
         r for r in seq_region.all_control_flow_regions(recursive=True) if isinstance(r, LoopRegion) and r.loop_variable
     ]
-    assert seq_loops and all(l.pinned_sequential for l in seq_loops), (
+    assert seq_loops and all(l.pinned_by for l in seq_loops), (
         "the else branch must keep the original (pinned) sequential modular loop"
     )
 

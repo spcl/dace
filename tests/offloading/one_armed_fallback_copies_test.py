@@ -20,6 +20,7 @@ from dace import InterstateEdge, Memlet
 from dace.properties import CodeBlock
 from dace.sdfg.state import ConditionalBlock, ControlFlowBlock, ControlFlowRegion, LoopRegion
 from dace.transformation import pass_pipeline as ppl
+from dace.transformation.passes.loop_specialization import SPECIALIZATION_FALLBACK_PIN
 from dace.transformation.passes.offloading.offload_to_accelerator import OffloadToAccelerator
 
 N = dace.symbol("N")
@@ -46,7 +47,7 @@ def one_armed_fallback(nested_conditional: bool = False) -> dace.SDFG:
     arm = ControlFlowRegion("arm", sdfg=sdfg)
     guard.add_branch(CodeBlock("flag != 0"), arm)
     loop = LoopRegion("scatter", "j < N", "j", "j = 0", "j = j + 1")
-    loop.pinned_sequential = True
+    loop.pinned_by = SPECIALIZATION_FALLBACK_PIN
     arm.add_node(loop, is_start_block=True)
     if nested_conditional:
         inner = ConditionalBlock("inner")

@@ -2105,7 +2105,7 @@ def test_symbolic_stride_scan_specializes_if_scan_else_seq():
     ]
     # Not pinned: the failed guard, a fact in the else branch, is what keeps LoopToScan from specializing it again,
     # and the K <= 0 read-ahead stays open to BreakAntiDependence
-    assert seq_loops and not any(l.pinned_sequential for l in seq_loops)
+    assert seq_loops and not any(l.pinned_by for l in seq_loops)
     LiftScans().apply_pass(sdfg, {})
     assert len([n for n, _ in sdfg.all_nodes_recursive() if isinstance(n, ConditionalBlock)]) == 1, (
         "the fallback must not be specialized again"
@@ -2206,7 +2206,7 @@ def test_forward_shift_half_scan_drops_provable_stride_guard():
     assert _num_scan_nodes(sdfg) == 0, "a bare Map must be emitted, never an unconditional Scan (aborts at stride<=0)"
     maps = [n for n, _ in sdfg.all_nodes_recursive() if isinstance(n, dace.sdfg.nodes.MapEntry)]
     assert len(maps) == 1, f"expected exactly one unconditional Map, got {len(maps)}"
-    pinned = [r for r in sdfg.all_control_flow_regions() if isinstance(r, LoopRegion) and r.pinned_sequential]
+    pinned = [r for r in sdfg.all_control_flow_regions() if isinstance(r, LoopRegion) and r.pinned_by]
     assert not pinned, "no pinned sequential fallback may survive once the guard is discharged"
 
 

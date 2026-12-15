@@ -55,6 +55,17 @@ def test_a_tiled_loop_is_a_tile_loop_holding_a_point_loop_that_computes_the_same
         assert np.array_equal(run_prefix_sum(sdfg, n), expected_prefix_sum(n))
 
 
+# Reproducer: the tile loop around a pinned loop carried no pin, so LoopToMap could lift it
+def test_the_tile_loop_around_a_pinned_loop_is_pinned_too():
+    sdfg = prefix_sum.to_sdfg(simplify=True)
+    (loop,) = loops(sdfg)
+    loop.pinned_by = "a test pin"
+
+    tiles = LoopTiling.apply_to(sdfg, options={"tile_size": 8}, loop=loop)
+
+    assert tiles.pinned_by == "a test pin" and loop.pinned_by == "a test pin"
+
+
 # Reproducer: LoopTiling: strip-mine a unit-stride loop into a tile loop holding a clamped point loop (s... (3dc9b980ed)
 def test_untiling_a_tiled_loop_gives_one_loop_back():
     sdfg = prefix_sum.to_sdfg(simplify=True)
@@ -84,5 +95,6 @@ def loop_stride(loop: LoopRegion) -> int:
 
 if __name__ == "__main__":
     test_a_tiled_loop_is_a_tile_loop_holding_a_point_loop_that_computes_the_same()
+    test_the_tile_loop_around_a_pinned_loop_is_pinned_too()
     test_untiling_a_tiled_loop_gives_one_loop_back()
     test_a_loop_with_a_stride_is_not_tiled()

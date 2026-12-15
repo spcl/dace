@@ -225,7 +225,7 @@ def distribute_accumulator_loops(sdfg: SDFG) -> int:
                 continue
             nest = perfect_nest(loop)
             # A pinned nest keeps its summation order (a sunk scan, a sequential fallback)
-            if any(level.pinned_sequential for level in nest):
+            if any(level.pinned_by for level in nest):
                 continue
             # Split inside an outer loop, the sums leave two loops in its body, which then stays sequential; a loop
             # that breaks out runs in order anyway (cp2k trs4's purification loop around its three traces)
@@ -288,7 +288,7 @@ def retarget_wcr_accumulators(sdfg: SDFG) -> int | None:
     count = 0
     # A pinned loop stays a loop: its accumulation needs no reduction
     for node, parent in list(sdfg.all_nodes_recursive()):
-        if not isinstance(node, LoopRegion) or node.pinned_sequential:
+        if not isinstance(node, LoopRegion) or node.pinned_by:
             continue
         wcr_info = _extract_wcr_body(node, _owner_sdfg(parent))
         if wcr_info is None:
@@ -301,7 +301,7 @@ def retarget_wcr_accumulators(sdfg: SDFG) -> int | None:
     # Every chain of the loop, one at a time: an unrolled sum keeps one accumulator per lane
     # (``s0 += a[i]; s1 += a[i + 1]; ...``), and one left behind keeps the loop sequential.
     for node, parent in list(sdfg.all_nodes_recursive()):
-        if not isinstance(node, LoopRegion) or node.pinned_sequential:
+        if not isinstance(node, LoopRegion) or node.pinned_by:
             continue
         owner = _owner_sdfg(parent)
         while (chain_info := _extract_multi_state_chain(node, owner)) is not None:
@@ -1674,8 +1674,7 @@ def _lift_wcr_scalar(parent: ControlFlowRegion, loop: LoopRegion, info: _Reducti
         update_expr=loop.update_statement.as_string,
     )
     # Carry the sequential pin forward: a nested reduction stays sequential downstream
-    # (``LoopToMap`` honors the flag) so it opens no OpenMP region per outer iteration.
-    new_loop.pinned_sequential = loop.pinned_sequential
+    # (``LoopToMap`` honors the pin) so it opens no OpenMP region per outer iteration.
     new_loop.pinned_by = loop.pinned_by
     parent.add_node(new_loop, ensure_unique_name=True)  # derived label; wired below by object ref
 

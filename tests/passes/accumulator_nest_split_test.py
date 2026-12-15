@@ -90,7 +90,7 @@ def test_sums_over_a_pinned_nest_keep_their_order():
     sdfg = traces(breaks=True)
     for region in sdfg.all_control_flow_regions():
         if isinstance(region, LoopRegion) and region.loop_variable in "ij":
-            region.pinned_sequential = True
+            region.pinned_by = "a test pin"
     lift_scalar_reductions(sdfg)
     assert reduces(sdfg) == 0
     assert any(isinstance(r, LoopRegion) and r.loop_variable == "j" for r in sdfg.all_control_flow_regions())

@@ -220,7 +220,7 @@ def test_symbolic_stride_store_specializes_if_par_else_seq():
     assert "S" in cond and "!= 0" in cond, f"true branch must be guarded by S != 0: {cond!r}"
     assert has_map(par_region), "the S != 0 branch must lift the store to a Map"
     assert sequential_loops(seq_region), "the else branch must keep the original sequential loop"
-    assert all(l.pinned_sequential for l in sequential_loops(seq_region))
+    assert all(l.pinned_by for l in sequential_loops(seq_region))
     assert all(e.data.wcr is None for s in par_region.states() for e in s.edges()), (
         "the parallel-branch Map must carry no WCR"
     )
@@ -253,7 +253,7 @@ def test_assume_constraint_emits_only_map():
     cbs = [n for n, _ in sdfg.all_nodes_recursive() if isinstance(n, ConditionalBlock)]
     assert not cbs, f"assume mode must emit no specialization ConditionalBlock; got {len(cbs)}"
     assert has_map(sdfg), "the loop must be lifted to a Map"
-    assert not [l for l in sequential_loops(sdfg) if l.pinned_sequential], (
+    assert not [l for l in sequential_loops(sdfg) if l.pinned_by], (
         "assume mode must leave no pinned sequential fallback"
     )
 
@@ -272,8 +272,8 @@ def test_guarded_region_counts_as_parallel():
     store_sdfg = symbolic_stride_store.to_sdfg(simplify=True)
     canonicalize(store_sdfg, validate=True)
     store_loops = sequential_loops(store_sdfg)
-    assert any(loop.pinned_sequential for loop in store_loops), "the plain-store fallback loop must be pinned"
-    assert not [loop for loop in store_loops if not loop.pinned_sequential]
+    assert any(loop.pinned_by for loop in store_loops), "the plain-store fallback loop must be pinned"
+    assert not [loop for loop in store_loops if not loop.pinned_by]
     assert has_map(store_sdfg), "the parallel-branch Map must be present"
 
     rmw_sdfg = affine_stride_rmw.to_sdfg(simplify=True)

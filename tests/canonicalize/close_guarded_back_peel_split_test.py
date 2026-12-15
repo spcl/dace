@@ -99,7 +99,7 @@ def test_back_peel_split_drops_the_pinned_sequential_fallback():
     sdfg.validate()
     assert _guarded_fallback_loops(sdfg) == 0, "the pinned sequential fallback must be dropped"
     # No pinned-sequential loop should survive (the split has no fallback branch at all).
-    assert not any(r.pinned_sequential for r in _loops(sdfg))
+    assert not any(r.pinned_by for r in _loops(sdfg))
 
 
 # Reproducer: Fix five canonicalization miscompiles and close guarded-parallel fallbacks (ce6403bce4)

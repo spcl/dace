@@ -3269,7 +3269,7 @@ class LiftScans(ppl.Pass):
             # ``owner`` -- NOT ``sdfg`` -- is what every matcher and rewrite below gets: a loop
             # inside a NestedSDFG names ITS OWN SDFG's arrays. See :func:`candidate_loops`.
             for loop, parent, owner in selected_loop_candidates(index_loops(sdfg), self._only):
-                if loop.pinned_sequential:
+                if loop.pinned_by:
                     # A deliberate sequential fallback spliced in by a prior stride
                     # specialization (below); re-matching it would recurse into
                     # another if/else. Leave it as the original sequential loop.
@@ -4102,7 +4102,7 @@ class LiftScans(ppl.Pass):
         outer_vars: list[str] = []
         cur = loop
         while True:
-            if cur.pinned_sequential:
+            if cur.pinned_by:
                 return None  # an earlier pass pinned this loop; honour it
             start, trip = self.loop_extent(cur)
             if start is None:

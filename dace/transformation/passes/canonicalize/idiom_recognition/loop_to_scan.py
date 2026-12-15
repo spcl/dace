@@ -140,7 +140,7 @@ def lift_composite_and_scalar_carries(
             count += 1
 
     for loop, parent, owner in selected_loop_candidates(index_loops(sdfg), only):
-        if id(loop) in interchanged_loop_ids or loop.pinned_sequential:
+        if id(loop) in interchanged_loop_ids or loop.pinned_by:
             continue
         composite = _match_composite_body(loop, owner)
         if composite is not None:

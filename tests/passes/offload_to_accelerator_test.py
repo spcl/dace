@@ -39,6 +39,7 @@ from dace.transformation import pass_pipeline as ppl
 from dace.transformation.auto.auto_optimize import set_fast_implementations
 from dace.transformation.passes.canonicalize.finalize import finalize_for_target, offload_to_gpu
 from dace.transformation.passes.canonicalize.pipeline import canonicalize
+from dace.transformation.passes.loop_specialization import SPECIALIZATION_FALLBACK_PIN
 from dace.transformation.passes.offloading.offload_to_accelerator import OffloadToAccelerator
 from dace.transformation.passes.offloading.offloading_helpers import traverse_IR
 from dace.transformation.passes.offloading.offloading_ir_node import OffloadingIRNode
@@ -314,7 +315,7 @@ def test_a_scatter_dispatcher_copies_only_inside_its_sequential_arm():
     sequential = next(
         region
         for _c, region in guard.branches
-        if any(isinstance(b, LoopRegion) and b.pinned_sequential for b in region.nodes())
+        if any(isinstance(b, LoopRegion) and b.pinned_by for b in region.nodes())
     )
     in_arm = set(sequential.all_control_flow_blocks(recursive=True))
     stray = [
@@ -781,7 +782,7 @@ def fallback_arm_first_then_an_interstate_read() -> dace.SDFG:
     dispatch = ConditionalBlock("dispatch")
     fallback = ControlFlowRegion("fallback", sdfg=sdfg)
     loop = LoopRegion("seq", "i < 16", "i", "i = 0", "i = i + 1")
-    loop.pinned_sequential = True
+    loop.pinned_by = SPECIALIZATION_FALLBACK_PIN
     fallback.add_node(loop, is_start_block=True)
     body = loop.add_state("body", is_start_block=True)
     bump = body.add_tasklet("bump", {"inp": None}, {"out": None}, "out = inp + 1.0")
@@ -1145,9 +1146,7 @@ def test_a_scatter_through_an_operator_chain_is_one_reduction():
     """``acc[agg[i]] = acc[agg[i]] + a + b`` is one update of the accumulator, so the row loop needs no guarded
     sequential fallback: the scatter is a reduction into ``acc``."""
     sdfg = offloaded_scatter_rows()
-    assert not [
-        b for b in sdfg.all_control_flow_blocks(recursive=True) if isinstance(b, LoopRegion) and b.pinned_sequential
-    ]
+    assert not [b for b in sdfg.all_control_flow_blocks(recursive=True) if isinstance(b, LoopRegion) and b.pinned_by]
     assert [
         e for e, _ in sdfg.all_edges_recursive() if getattr(e.data, "data", None) == "acc" and e.data.wcr is not None
     ]

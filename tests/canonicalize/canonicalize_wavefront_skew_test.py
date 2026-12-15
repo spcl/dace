@@ -406,7 +406,7 @@ def test_wavefront_skew_five_point_absorbs_split_snapshot_through_full_pipeline(
     sdfg = gauss_seidel_5pt.to_sdfg(simplify=True)
     canonicalize(sdfg, validate=True, target="cpu")
 
-    nonpinned = [l for l in _loops(sdfg) if not getattr(l, "pinned_sequential", False)]
+    nonpinned = [l for l in _loops(sdfg) if not l.pinned_by]
     assert not nonpinned, f"expected no non-pinned residual loop; got {[l.loop_variable for l in nonpinned]}"
     maps = [n for n, _ in sdfg.all_nodes_recursive() if isinstance(n, nodes.MapEntry)]
     assert any(m.map.params[0].startswith(SKEW_P_PREFIX) for m in maps), (
@@ -877,7 +877,7 @@ def assert_tiled_seidel_wavefront(sdfg, target: str) -> None:
     diagonals = skew_diagonals(sdfg)
     if target == "cpu":
         assert len(diagonals) == 1 and len(loops) == 4, f"expected t, a tile diagonal and two tile loops; got {names}"
-        rows = [c for c in loops if not c.loop_variable.startswith(SKEW_T_PREFIX) and c.pinned_sequential]
+        rows = [c for c in loops if not c.loop_variable.startswith(SKEW_T_PREFIX) and c.pinned_by]
         inner = [c for c in rows if not any(isinstance(b, LoopRegion) for b in c.all_control_flow_blocks())]
         assert any(row.loop_variable in c.init_statement.as_string for row in rows for c in inner if c is not row), (
             f"the innermost loop's tile window follows the tile row (w = j + i); got {names}"

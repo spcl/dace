@@ -143,7 +143,7 @@ def test_broadcast_split_drops_the_pinned_sequential_fallback():
     BestEffortLoopPeeling(peel_limit=4).apply_pass(sdfg, {})
     sdfg.validate()
     assert _guarded_fallback_loops(sdfg) == 0, "the pinned sequential fallback must be dropped"
-    assert not any(r.pinned_sequential for r in _loops(sdfg)), "no pinned-sequential loop may survive"
+    assert not any(r.pinned_by for r in _loops(sdfg)), "no pinned-sequential loop may survive"
 
 
 @pytest.mark.parametrize("n", [0, 1, 2, 3, 5, 128])

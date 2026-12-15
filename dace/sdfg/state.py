@@ -5287,18 +5287,12 @@ class LoopRegion(ControlFlowRegion):
         category="Scheduling",
         desc="If unrolling is enabled, the factor by which to unroll the loop.",
     )
-    pinned_sequential = Property(
-        dtype=bool,
-        default=False,
-        desc="If True, this loop is a deliberate sequential fallback (e.g. the else branch of an "
-        "``if cond: parallel else: sequential`` specialization) and parallelizing passes "
-        "(``LoopToMap`` / ``LoopToReduce``) must leave it as a loop.",
-    )
     pinned_by = Property(
         dtype=str,
         default="",
-        desc="Who set ``pinned_sequential``: the pass that pinned the loop and why, which the CPF comment names; "
-        "empty for a pin the input SDFG carries (a user schedule).",
+        desc="Non-empty if this loop is pinned sequential (a deliberate sequential fallback, e.g. the else branch of "
+        "an ``if cond: parallel else: sequential`` specialization): who pinned it and why, which the CPF comment "
+        "names. Parallelizing passes (``LoopToMap`` / ``LoopToReduce``) must leave a pinned loop as a loop.",
     )
     known_parallel = Property(
         dtype=bool,

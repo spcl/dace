@@ -57,6 +57,7 @@ from dace.transformation.interstate.condition_fusion import ConditionFusion
 from dace.transformation.interstate.loop_to_map import LoopRefusal, Refusal
 from dace.transformation.passes.analysis import array_facts, loop_analysis
 from dace.transformation.passes.loop_specialization import (
+    SPECIALIZATION_FALLBACK_PIN,
     accumulation,
     body_assignments,
     evaluate_before,
@@ -513,7 +514,6 @@ def fold_into_previous(conditional: ConditionalBlock) -> None:
 
 def pin_corner_loop(outer: LoopRegion, idx: str) -> None:
     """Pin the corner loop outside, with the premise that lets its element map store without atomics."""
-    outer.pinned_sequential = True
     outer.pinned_by = PINNED_BY.format(idx=idx)
 
 
@@ -1337,8 +1337,7 @@ def segment_rewrite(par_loop: LoopRegion, context: ContractContext) -> bool:
     if isinstance(conditional, ConditionalBlock) and len(conditional.branches) == 2:
         fallback = conditional.branches[1][1].nodes()[0]
         if isinstance(fallback, LoopRegion):
-            fallback.pinned_sequential = True
-            fallback.pinned_by = "a run-time loop specialization: it is the in-order arm for inputs its check rejects"
+            fallback.pinned_by = SPECIALIZATION_FALLBACK_PIN
     return parallelize_loop(par_loop.sdfg, par_loop, proven=True, propagate=False)
 
 
@@ -2459,8 +2458,7 @@ def level_rewrite(par_anchor: LoopRegion, context: ContractContext) -> bool:
     if isinstance(conditional, ConditionalBlock) and len(conditional.branches) == 2:
         fallback = conditional.branches[1][1].nodes()[0]
         if isinstance(fallback, LoopRegion):
-            fallback.pinned_sequential = True
-            fallback.pinned_by = "a run-time loop specialization: it is the in-order arm for inputs its check rejects"
+            fallback.pinned_by = SPECIALIZATION_FALLBACK_PIN
     owner = par_anchor.sdfg
     found = level_candidate(par_anchor, context)
     if found is None:
@@ -2966,7 +2964,7 @@ def constraint_owner(sdfg: SDFG) -> SDFG:
 def carried_case(loop: LoopRegion, context: ContractContext) -> CarriedDistance | None:
     """The loop's carried distance when versioning on it makes it parallel."""
     verdict = context.session.verdict(loop)
-    if verdict.accepted and not loop.pinned_sequential:
+    if verdict.accepted and not loop.pinned_by:
         return None
     if verdict.refusal is not None and verdict.refusal.kind not in (
         Refusal.CARRIED_DEPENDENCE,
@@ -2977,15 +2975,12 @@ def carried_case(loop: LoopRegion, context: ContractContext) -> CarriedDistance 
     ):
         return None
     distance = carried_distance(loop)
-    if distance is None or (loop.pinned_sequential and guarded_by(loop, distance.condition)):
+    if distance is None or (loop.pinned_by and guarded_by(loop, distance.condition)):
         return None
     # The write is one-to-one and the check rules out the read meeting another iteration's write
-    pinned = loop.pinned_sequential
-    loop.pinned_sequential = False
-    try:
-        accepted = context.session.verdict(loop, frozenset({distance.array}), frozenset({distance.array})).accepted
-    finally:
-        loop.pinned_sequential = pinned
+    accepted = context.session.verdict(
+        loop, frozenset({distance.array}), frozenset({distance.array}), ignore_pin=True
+    ).accepted
     return distance if accepted else None
 
 
@@ -3328,7 +3323,7 @@ def lift_declared(sdfg: SDFG, declared: Callable[[LoopRegion], bool]) -> int:
     lifted = 0
     for sd in sdfg.all_sdfgs_recursive():
         for region in list(sd.all_control_flow_regions()):
-            if not (isinstance(region, LoopRegion) and region.loop_variable and not region.pinned_sequential):
+            if not (isinstance(region, LoopRegion) and region.loop_variable and not region.pinned_by):
                 continue
             if attached(region, sd) and declared(region):
                 lifted += 1
@@ -3366,7 +3361,7 @@ def version_loops(sdfg: SDFG, contract: Contract, context: ContractContext) -> i
             if not attached(loop, sd):
                 continue
             # A pinned fallback reaches only the constraint row (its carried distance re-versions it).
-            if loop.pinned_sequential and contract is not CONSTRAINT_ROW:
+            if loop.pinned_by and contract is not CONSTRAINT_ROW:
                 continue
             assumed = contract.hypothesis(loop, context)
             if assumed is None or contract.check is None:

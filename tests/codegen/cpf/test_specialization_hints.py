@@ -795,7 +795,7 @@ def test_a_pinned_independent_loop_does_not_read_as_parallel():
     loops = loops_of(sdfg)
     assert loops, "the frontend mapped the loop, so there is no pinned loop to label"
     for loop in loops:
-        loop.pinned_sequential = True
+        loop.pinned_by = PINNED_BY_USER
     code = named(sdfg)
     assert "// " + SEQUENTIAL_PINNED.format(who=PINNED_BY_USER) in [line.strip() for line in code.splitlines()], code
     assert "#pragma omp" not in code
@@ -804,21 +804,23 @@ def test_a_pinned_independent_loop_does_not_read_as_parallel():
 
 def test_a_pinned_loop_names_who_pinned_it():
     """The pinned comment said ``kept in order by an earlier pass`` whoever pinned the loop: it names the pinning pass,
-    or the user's schedule when no pass did."""
+    or the user's schedule when the input SDFG pinned it."""
 
     @dace.program
     def scaled(a: dace.float64[N], b: dace.float64[N]):
         for i in range(N):
             b[i] = a[i] * 2.0
 
-    for pinned_by, who in (("", PINNED_BY_USER), ("the ExamplePin pass", "the ExamplePin pass")):
+    for pinned_by in (PINNED_BY_USER, "the ExamplePin pass"):
         sdfg = scaled.to_sdfg(simplify=True)
         sdfg.name = f"pinned_by_{len(pinned_by)}"
         for loop in loops_of(sdfg):
-            loop.pinned_sequential = True
             loop.pinned_by = pinned_by
         lines = [line.strip() for line in named(sdfg).splitlines()]
-        assert f"// sequential -- kept in order by {who}; the dependence test finds its iterations independent" in lines
+        assert (
+            f"// sequential -- kept in order by {pinned_by}; the dependence test finds its iterations independent"
+            in lines
+        )
 
 
 def overlapping_writes_sdfg(name: str) -> dace.SDFG:
