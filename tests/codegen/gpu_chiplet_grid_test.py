@@ -100,7 +100,7 @@ def generate_gpu_code(program, implementation, chiplets=None, allow_distribution
     :param implementation: Value of the ``compiler.cuda.implementation`` configuration entry, which
                            selects the code generator the kernel is emitted by.
     :param chiplets: If not None, the value the ``compiler.cuda.chiplet_number`` configuration entry
-                     is set to. Left at its default of 0, the number of chiplets is detected instead.
+                     is set to; 0 detects the number. None keeps the suite's one chiplet (conftest).
     :param allow_distribution: If not None, the value the ``allow_chiplet_threadblock_distribution``
                                property of every device map of the program is set to.
     """
@@ -162,7 +162,7 @@ def test_chiplet_number_detected(implementation, monkeypatch):
     amdsmi = fake_amdsmi(CHIPLETS)
     monkeypatch.setitem(sys.modules, "amdsmi", amdsmi)
 
-    code = generate_gpu_code(two_dimensional, implementation)
+    code = generate_gpu_code(two_dimensional, implementation, 0)
 
     assert "dim3(36, 512, 1)" in code
     assert "((blockIdx.x % 6) * 6 + blockIdx.x / 6)" in code
@@ -180,6 +180,7 @@ def test_detected_chiplet_number_is_written_back(implementation, monkeypatch):
 
     with dace.config.temporary_config():
         pin_codegen_configuration(implementation)
+        dace.config.Config.set("compiler", "cuda", "chiplet_number", value=0)
         common.get_gpu_chiplet_count.cache_clear()
         try:
             first = two_dimensional.to_sdfg()
@@ -196,30 +197,23 @@ def test_detected_chiplet_number_is_written_back(implementation, monkeypatch):
 
 
 @implementations
-def test_chiplet_number_detection_failure_warns(implementation, monkeypatch):
-    # `amdsmi` ships with ROCm, so importing it fails on a machine that generates code without it
+def test_chiplet_number_detection_failure_raises(implementation, monkeypatch):
+    # `amdsmi` ships with ROCm, so importing it fails on a machine that generates code without it. Owner ruling
+    # (12-15): that raises instead of silently generating an undistributed grid; such a build sets chiplet_number.
     monkeypatch.setitem(sys.modules, "amdsmi", None)
 
-    with pytest.warns(UserWarning, match="amdsmi"):
-        code = generate_gpu_code(two_dimensional, implementation)
-
-    assert "dim3(32, 512, 1)" in code
-    assert "blockIdx.x % " not in code
-    assert not re.search(TRAILING_BLOCK_MASK, code)
+    with pytest.raises(RuntimeError, match="amdsmi.*chiplet_number"):
+        generate_gpu_code(two_dimensional, implementation, 0)
 
 
 @implementations
-def test_chiplet_number_detection_without_gpu_warns(implementation, monkeypatch):
+def test_chiplet_number_detection_without_gpu_raises(implementation, monkeypatch):
     # A machine with ROCm but without a GPU, a login node for instance, reports no processor handle
     amdsmi = fake_amdsmi(CHIPLETS, handles=())
     monkeypatch.setitem(sys.modules, "amdsmi", amdsmi)
 
-    with pytest.warns(UserWarning, match="did not report any GPU"):
-        code = generate_gpu_code(two_dimensional, implementation)
-
-    assert "dim3(32, 512, 1)" in code
-    assert "blockIdx.x % " not in code
-    assert not re.search(TRAILING_BLOCK_MASK, code)
+    with pytest.raises(RuntimeError, match="did not report any GPU"):
+        generate_gpu_code(two_dimensional, implementation, 0)
 
     # `amdsmi` is shut down again even though the query failed
     assert amdsmi.calls == ["init", "shut_down"]

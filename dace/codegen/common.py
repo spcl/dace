@@ -426,13 +426,15 @@ def local_gpus() -> tuple[GPUDevice, ...]:
 
 
 @lru_cache
-def get_gpu_chiplet_count() -> int | None:
+def get_gpu_chiplet_count() -> int:
     """
-    Returns the number of chiplets (XCDs) of the GPU of this machine, or None if it cannot be determined.
+    Returns the number of chiplets (XCDs) of the GPU of this machine.
 
     The result is cached: the device does not change within a process, and ``amdsmi`` has to be
-    initialized and shut down around the query, which must happen exactly once. The warning on
-    failure is emitted from here, so that it is emitted only once per process as well.
+    initialized and shut down around the query, which must happen exactly once.
+
+    :raises RuntimeError: if ``amdsmi`` cannot report it (not installed, or no GPU). Code generated for a
+                          machine without ROCm sets ``compiler.cuda.chiplet_number`` instead.
 
     :note: ``amdsmi`` is not a DaCe dependency, it ships with ROCm. Importing it loads
            ``libamd_smi.so`` through ``ctypes``, which fails on machines without ROCm and not
@@ -456,13 +458,11 @@ def get_gpu_chiplet_count() -> int | None:
         finally:
             amdsmi.amdsmi_shut_down()
     except Exception as e:
-        warnings.warn(
-            f"Could not determine the number of GPU chiplets through `amdsmi`: {e}. The "
-            "distribution of thread-blocks over chiplets is disabled. Set the "
-            "`compiler.cuda.chiplet_number` configuration entry to the number of chiplets of "
-            "the GPU (6 on MI300A) to enable it."
-        )
-        return None
+        raise RuntimeError(
+            f"Could not determine the number of GPU chiplets through `amdsmi`: {e}. Set the "
+            "`compiler.cuda.chiplet_number` configuration entry to the number of chiplets of the target GPU "
+            "(6 on MI300A, 8 on MI300X), or to 1 to turn the distribution of thread-blocks over chiplets off."
+        ) from e
 
 
 def gpu_thread_id_type() -> dtypes.typeclass:
