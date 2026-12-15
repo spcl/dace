@@ -1145,7 +1145,7 @@ def scan_candidates(
         if cand is None:
             continue
         tasklet, carry_edge, delta_edge, op, carry_anchor, scan_stride, literal_delta = cand
-        out_edges_t = [e for e in state.out_edges(tasklet) if e.data is not None and not e.data.is_empty()]
+        out_edges_t = [e for e in state.out_edges(tasklet) if e.src_conn is not None and not e.data.is_empty()]
         if len(out_edges_t) != 1:
             continue
         # The value STORED to the carrier must be the scan update's OWN result, reaching the write

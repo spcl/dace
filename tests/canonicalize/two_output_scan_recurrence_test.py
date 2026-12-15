@@ -181,6 +181,7 @@ def _assert_unchanged(before, sdfg):
     sdfg.validate()
 
 
+# Reproducer: pytest tests/canonicalize/two_output_scan_recurrence_test.py::test_two_independent_prefix_recurrences_lift (token out-edge counted as a second output)
 def test_two_independent_prefix_recurrences_lift():
     """Two independent prefix recurrences sharing one tasklet lift to two Scans with exact values."""
     sdfg = two_independent_prefixes.to_sdfg(simplify=True)
