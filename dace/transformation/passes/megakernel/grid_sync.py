@@ -11,11 +11,11 @@ conditions inside the body assign symbols and read only data the megakernel neve
 the body holds no views (``discovery.device_state``), so stage accesses by container name are all there is to order.
 """
 
-import networkx as nx
 from ordered_set import OrderedSet
 
 from dace import SDFG, SDFGState, dtypes, properties
 from dace import data as dt
+from dace import graphlib as nx
 from dace.libraries.standard.nodes.sync import Sync, SyncScope
 from dace.sdfg import nodes
 from dace.sdfg import utils as sdutil
@@ -57,7 +57,7 @@ def split_into_stages(state: SDFGState, target: Target) -> list[SDFGState]:
     if not kernels:
         return [state]
     # Kernels writing one access node share a stage: fissioning one would pull the other along through that node
-    groups = nx.utils.UnionFind(kernels)
+    groups = nx.UnionFind(kernels)
     for node in state.data_nodes():
         writers = [state.entry_node(e.src) for e in state.in_edges(node) if isinstance(e.src, nodes.MapExit)]
         groups.union(*[w for w in writers if w in groups.parents])

@@ -17,9 +17,8 @@ import math
 from collections.abc import Sequence
 from typing import Any
 
-import networkx as nx
-
 from dace import SDFG, SDFGState, data, dtypes, subsets, symbolic
+from dace import graphlib as nx
 from dace.ordered import OrderedSet
 from dace.sdfg import dealias, nodes
 from dace.sdfg.graph import MultiConnectorEdge
