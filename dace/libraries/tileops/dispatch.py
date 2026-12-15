@@ -12,8 +12,8 @@ import platform
 
 import dace
 from dace import tile_functions
+from dace.libraries.standard.block_reduce import in_kernel_block_implementation
 from dace.sdfg import nodes
-from dace.sdfg.scope import is_devicelevel_gpu
 
 __all__ = [
     "CPU_SIMD_ISAS",
@@ -22,6 +22,7 @@ __all__ = [
     "ISA",
     "ISA_PREFERENCE",
     "ISA_TO_IMPL",
+    "BLOCK_IMPLEMENTATION",
     "TileGroup",
     "cpu_flags",
     "detect_host_isa",
@@ -31,6 +32,7 @@ __all__ = [
     "lane_implementation",
     "operand_dtypes",
     "select_tile_implementation",
+    "thread_group_refusal",
     "widest_function_isa",
     "widest_supported",
 ]
@@ -58,6 +60,18 @@ class TileGroup(enum.Enum):
     THREAD = enum.auto()  #: one thread (one SIMD vector on a CPU); what the vectorizer emits
     WARP = enum.auto()  #: reserved for a future warp lowering; currently unsupported on a GPU
     BLOCK = enum.auto()  #: the threads of a thread block (one core on a CPU); what ``dace.tile`` calls create
+
+
+#: The key of the lowering that spreads a ``BLOCK`` tile node over the threads of its block: the standard key of an
+#: in-kernel block collective, so the one dispatcher (:func:`~dace.libraries.standard.block_reduce.in_kernel_block_implementation`)
+#: picks it.
+BLOCK_IMPLEMENTATION = "CUDA (block)"
+
+
+def thread_group_refusal(node: nodes.LibraryNode, state: dace.SDFGState, sdfg: dace.SDFG) -> str | None:
+    """Why the block lowering refuses ``node``: a ``THREAD`` tile is one thread's register tile. ``WARP`` is not refused,
+    its lowering raises."""
+    return "a THREAD tile is one thread's register tile" if node.group is TileGroup.THREAD else None
 
 
 #: Implementation each target ISA lowers a K=1 tile to; K>=2 is always ``pure``.
@@ -141,7 +155,7 @@ def select_tile_implementation(node: nodes.LibraryNode, parent_state: dace.SDFGS
     everywhere; CUDA carries complex natively and keeps its path) and a node over an element type no CPU tile function
     takes (``float16``). The rest take the implementation of their ISA.
 
-    A ``BLOCK`` node in a GPU kernel lowers ``block``, spread over the threads of its group. ``WARP`` is rejected by
+    A ``BLOCK`` node in a GPU kernel lowers :data:`BLOCK_IMPLEMENTATION`, spread over the threads of its group. ``WARP`` is rejected by
     that expansion.
 
     :param node: The tile library node (carries ``widths``, ``target_isa`` and ``group``).
@@ -149,9 +163,7 @@ def select_tile_implementation(node: nodes.LibraryNode, parent_state: dace.SDFGS
     :returns: A name in ``node.implementations``.
     :raises ValueError: If the target ISA is a host ISA the host cannot execute.
     """
-    if node.group is not TileGroup.THREAD and is_devicelevel_gpu(parent_state.sdfg, parent_state, node):
-        return "block"
-    return lane_implementation(node, parent_state)
+    return in_kernel_block_implementation(node, parent_state) or lane_implementation(node, parent_state)
 
 
 def lane_implementation(node: nodes.LibraryNode, parent_state: dace.SDFGState) -> str:

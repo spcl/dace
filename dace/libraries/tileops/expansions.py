@@ -2,7 +2,7 @@
 """The kinds of expansion of a tile node.
 
 DaCe ties an expansion class to the one node it expands, so a node declares its own subclass of each backend; the
-lowering itself is the node's ``pure_tasklet`` and ``isa_tasklet``. The ``block`` expansion is registered for every
+lowering itself is the node's ``pure_tasklet`` and ``isa_tasklet``. The ``CUDA (block)`` expansion is registered for every
 node at once (:mod:`dace.libraries.tileops.nodes`).
 """
 

@@ -19,6 +19,7 @@ square array; the expansion reads the source triangle and writes the mirror.
 import dace
 from dace import library, nodes, properties, symbolic
 from dace.codegen.common import global_code_id, sym2cpp
+from dace.libraries.standard import block_reduce
 from dace.libraries.standard.environments.tiled_transpose import TiledTranspose
 from dace.optionals import required
 from dace.sdfg.symbol_repo import declare_parent_symbols
@@ -151,6 +152,22 @@ class ExpandSymmetrizeBoundingBox(ExpandTransformation):
 
 
 @library.expansion
+class ExpandSymmetrizeBlock(ExpandTransformation):
+    """Inside a GPU kernel: the bounding-box copy of :class:`ExpandSymmetrizeBoundingBox`, its one 2-D map linearized
+    and strided across the block's lanes, with a barrier after it. The source triangle is never written, and the
+    duplicates the clamp makes write the value they would have."""
+
+    environments: list[type] = []
+    runs_inside_kernel = True
+
+    @staticmethod
+    def expansion(node: "Symmetrize", parent_state: dace.SDFGState, parent_sdfg: dace.SDFG) -> dace.SDFG:
+        return block_reduce.spread_over_lanes(
+            ExpandSymmetrizeBoundingBox.expansion(node, parent_state, parent_sdfg), node.label
+        )
+
+
+@library.expansion
 class ExpandSymmetrizeCUDA(ExpandTransformation):
     """Our own tiled kernel: ``dace::cuda_transpose::symmetrize``.
 
@@ -221,6 +238,7 @@ class Symmetrize(nodes.LibraryNode):
         "pure": ExpandSymmetrizePure,
         "CUDA": ExpandSymmetrizeCUDA,
         "bounding_box": ExpandSymmetrizeBoundingBox,
+        "CUDA (block)": ExpandSymmetrizeBlock,
     }
     default_implementation = "pure"
 
@@ -274,3 +292,6 @@ class Symmetrize(nodes.LibraryNode):
         if len(desc.shape) != 2:
             raise ValueError(f"{type(self).__name__} target '{in_name}' must be 2-D; got shape {tuple(desc.shape)}.")
         return in_name, desc
+
+
+block_reduce.LANE_MAP_NODES.append(Symmetrize)

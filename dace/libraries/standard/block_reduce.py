@@ -176,6 +176,9 @@ BLOCK_REFUSALS: dict[type, BlockRefusal] = {}
 REFUSING_BLOCK_EXPANSIONS: list[type] = []
 #: The library nodes whose block lowering adds its own ``BLOCK_COLLECTIVE_THREADS``-lane map; each registers itself.
 LANE_MAP_NODES: list[type] = []
+#: The library nodes that carry the group of threads they run on (the tile nodes): one in a kernel is never one thread's
+#: work whatever its operands, and its group, not the heuristics of the kernel around it, says how it is lowered.
+GROUP_NODES: list[type] = []
 #: The reductions whose block lowering folds the whole array: one along ``dim`` stays per-thread.
 WHOLE_ARRAY_NODES: list[type] = []
 
@@ -375,13 +378,13 @@ def in_kernel_block_implementation(
         return None
     if any(m.map.schedule in THREAD_LEVEL_SCHEDULES or runs_per_thread(m) for m in maps):
         return None
+    grouped = isinstance(node, tuple(GROUP_NODES))
     # One thread's work: a block of lanes would idle over a handful of elements
-    if small_operands(node, state):
-        return None
-    if accumulates_beside(node, state):
+    if not grouped and (small_operands(node, state) or accumulates_beside(node, state)):
         return None
     block = gpu_block_implementation(node, state, state.sdfg)
-    private = thread_private_outputs(node, state) if isinstance(node, lane_map_nodes()) else []
+    # A grouped node moves the register tiles it writes to shared memory itself
+    private = thread_private_outputs(node, state) if isinstance(node, lane_map_nodes()) and not grouped else []
     if block is None or not private:
         return block
     if not share_private_outputs:

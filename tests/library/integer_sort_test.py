@@ -11,7 +11,17 @@ import numpy as np
 import pytest
 
 import dace
-from dace.libraries.sort.nodes.integer_sort import INPUT_CONNECTOR_NAME, OUTPUT_CONNECTOR_NAME, IntegerSort
+from dace.libraries.sort.nodes.integer_sort import (
+    INPUT_CONNECTOR_NAME,
+    MAX_BLOCK_SORT_KEYS,
+    OUTPUT_CONNECTOR_NAME,
+    IntegerSort,
+)
+from dace.libraries.standard.block_reduce import (
+    gpu_block_implementation,
+    in_kernel_block_implementation,
+    release_kernel_block_size,
+)
 
 _DTYPES = [
     (dace.int8, np.int8),
@@ -104,6 +114,73 @@ def test_integer_sort_refuses_float_dtype():
     state.add_edge(node, OUTPUT_CONNECTOR_NAME, a_out, None, dace.Memlet("arr_out[0:8]"))
     with pytest.raises(Exception):  # noqa: B017 -- exact exception type leaks codegen internals
         sdfg.compile()
+
+
+BATCH = 5
+BLOCK = "CUDA (block)"
+
+
+def batched_sort_in_kernel(
+    dace_dtype: dace.dtypes.typeclass, n: int | dace.symbolic.symbol, name: str
+) -> tuple[dace.SDFG, dace.SDFGState, IntegerSort]:
+    """One ``IntegerSort`` of ``n`` keys per iteration of a ``GPU_Device`` map over ``BATCH`` rows."""
+    sdfg = dace.SDFG(f"integer_sort_block_{name}_{dace_dtype.to_string()}_{n}".replace(":", "_").replace(" ", "_"))
+    sdfg.add_array("keys", [BATCH, n], dace_dtype, storage=dace.StorageType.GPU_Global)
+    sdfg.add_array("sorted_keys", [BATCH, n], dace_dtype, storage=dace.StorageType.GPU_Global)
+    state = sdfg.add_state()
+    entry, exit_node = state.add_map("rows", {"b": f"0:{BATCH}"}, schedule=dace.ScheduleType.GPU_Device)
+    node = IntegerSort("IntegerSort")
+    state.add_node(node)
+    state.add_memlet_path(
+        state.add_read("keys"), entry, node, dst_conn=INPUT_CONNECTOR_NAME, memlet=dace.Memlet(f"keys[b, 0:{n}]")
+    )
+    state.add_memlet_path(
+        node,
+        exit_node,
+        state.add_write("sorted_keys"),
+        src_conn=OUTPUT_CONNECTOR_NAME,
+        memlet=dace.Memlet(f"sorted_keys[b, 0:{n}]"),
+    )
+    return sdfg, state, node
+
+
+@pytest.mark.parametrize("dace_dtype,np_dtype", _DTYPES)
+def test_an_in_kernel_integer_sort_lowers_to_one_thread_block(dace_dtype, np_dtype):
+    sdfg, state, node = batched_sort_in_kernel(dace_dtype, 100, "structure")
+    assert in_kernel_block_implementation(node, state) == BLOCK
+    node.implementation = BLOCK
+    release_kernel_block_size(node, state)
+    sdfg.expand_library_nodes()
+    sdfg.validate()
+    (tasklet,) = [n for n, _ in sdfg.all_nodes_recursive() if isinstance(n, dace.nodes.Tasklet)]
+    assert "BlockRadixSort" in tasklet.code.as_string
+
+
+def test_integer_sort_refuses_a_symbolic_or_too_long_block_sort():
+    sdfg, state, node = batched_sort_in_kernel(dace.int32, dace.symbol("n"), "symbolic")
+    assert gpu_block_implementation(node, state, sdfg) is None
+    sdfg, state, node = batched_sort_in_kernel(dace.int32, MAX_BLOCK_SORT_KEYS + 1, "long")
+    assert gpu_block_implementation(node, state, sdfg) is None
+    sdfg, state, node = batched_sort_in_kernel(dace.int32, MAX_BLOCK_SORT_KEYS, "longest")
+    assert gpu_block_implementation(node, state, sdfg) == BLOCK
+
+
+@pytest.mark.gpu
+@pytest.mark.parametrize("dace_dtype,np_dtype", _DTYPES)
+@pytest.mark.parametrize("n", [1, 100, 257, MAX_BLOCK_SORT_KEYS])
+def test_integer_sort_in_a_kernel_matches_numpy(dace_dtype, np_dtype, n: int):
+    import cupy
+
+    sdfg, state, node = batched_sort_in_kernel(dace_dtype, n, "numeric")
+    node.implementation = BLOCK
+    release_kernel_block_size(node, state)
+    info = np.iinfo(np_dtype)
+    keys = np.random.default_rng(n).integers(info.min, info.max, size=(BATCH, n), dtype=np_dtype, endpoint=True)
+    # The extremes, which the padding of the last run must not displace
+    keys[:, 0], keys[:, -1] = info.max, info.min
+    out = cupy.zeros_like(cupy.asarray(keys))
+    sdfg(keys=cupy.asarray(keys), sorted_keys=out)
+    np.testing.assert_array_equal(cupy.asnumpy(out), np.sort(keys, axis=1))
 
 
 if __name__ == "__main__":

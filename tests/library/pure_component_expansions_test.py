@@ -317,7 +317,7 @@ def test_speed_driven_choices_keep_the_cpp_lowerings(node_type):
     [
         (ArgReduce, {"Auto", "CPU", "pure", "sequential", "CUDA", "CUDA (block)"}),
         (FindFirst, {"Auto", "CPU", "CUDA", "CUDA (block)", "pure"}),
-        (IntegerSort, {"CPU", "isocpp", "CUDA"}),
+        (IntegerSort, {"CPU", "isocpp", "CUDA", "CUDA (block)"}),
     ],
 )
 def test_cpu_names_the_parallel_cpp_lowering_and_pure_only_sdfg_components(node_type, lowerings):
