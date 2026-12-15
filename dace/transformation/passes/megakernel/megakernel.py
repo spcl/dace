@@ -11,6 +11,8 @@ a stage runs each iteration in the thread that owns the elements it writes inste
 
 import copy
 
+from ordered_set import OrderedSet
+
 from dace import SDFG, SDFGState, dtypes, properties, symbolic
 from dace.libraries.standard.nodes import ComputePersistentKernelRange
 from dace.libraries.standard.nodes.compute_persistent_kernel_range import NBLK_CONNECTOR
@@ -217,7 +219,7 @@ def copies_to_maps(body: SDFG, target: Target) -> None:
                     f"Copy '{node.label}' in state '{state.label}' moves one element, which no map work-shares: "
                     "lower it to a tasklet before MegaKernelOptimization"
                 )
-            before = set(state.nodes())
+            before = OrderedSet(state.nodes())
             node.expand(state, "MappedTasklet")
             (inner,) = [n for n in state.nodes() if n not in before and isinstance(n, nodes.NestedSDFG)]
             for inner_state in inner.sdfg.states():
