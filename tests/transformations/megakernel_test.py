@@ -540,10 +540,10 @@ def test_independent_host_scalar_states_hoist_past_a_kernel_and_stop():
 
 
 @pytest.mark.parametrize("program, dtype, rank, size", STENCILS, ids=STENCIL_IDS)
-def test_a_cpu_stencil_time_loop_is_one_omp_team_with_two_barriers(program, dtype, rank, size):
-    """On the CPU, the time loop runs in one ``omp parallel`` team and the two grid barriers become ``omp barrier``s.
-    The first stencil is an ``omp for nowait``; the second keeps its loop's barrier, because the copy back into the
-    stencil's input reads what every thread wrote. Static scheduling gives a thread the same iterations in every stage."""
+def test_a_cpu_stencil_time_loop_is_one_omp_team_with_three_barriers(program, dtype, rank, size):
+    """On the CPU, the time loop runs in one ``omp parallel`` team and its three grid barriers become ``omp barrier``s.
+    Both stencils and the copy back into the stencil's input are ``omp for nowait`` loops, each one followed by a
+    barrier. Static scheduling gives a thread the same iterations in every stage."""
     sdfg = program.to_sdfg(simplify=True)
     auto_optimize(sdfg, dace.dtypes.DeviceType.CPU)
     fused = copy.deepcopy(sdfg)
@@ -555,7 +555,8 @@ def test_a_cpu_stencil_time_loop_is_one_omp_team_with_two_barriers(program, dtyp
 
     code = fused.generate_code()[0].clean_code
     assert code.count("#pragma omp parallel") == 1
-    assert code.count("#pragma omp for nowait schedule(static)") == 1 and code.count("#pragma omp barrier") == 2
+    assert code.count("#pragma omp for nowait schedule(static)") == 3 and code.count("#pragma omp barrier") == 3
+    assert "memcpy" not in code
 
     rng = np.random.default_rng(0)
     inputs = {name: rng.random((size,) * rank).astype(dtype) for name in "AB"}
@@ -793,7 +794,7 @@ if __name__ == "__main__":
     test_kernels_split_by_a_reassigned_bound_match_as_one_megakernel()
     test_a_bound_the_host_reads_after_the_kernels_stays_on_the_host()
     for stencil in STENCILS:
-        test_a_cpu_stencil_time_loop_is_one_omp_team_with_two_barriers(*stencil)
+        test_a_cpu_stencil_time_loop_is_one_omp_team_with_three_barriers(*stencil)
     for column_read in COLUMN_READS:
         test_a_stage_reading_only_its_own_column_needs_no_grid_barrier(*column_read)
     for column_read in COLUMN_READS:
