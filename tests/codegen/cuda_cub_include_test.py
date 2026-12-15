@@ -1,6 +1,7 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
 """The CUDA unit includes cub (the heaviest header nvcc reads) only when its code names it."""
 
+import os
 import pathlib
 import re
 import subprocess
@@ -27,6 +28,11 @@ TOOLKIT_STUBS = (
     "thrust/complex.h",
     "cuda/std/type_traits",
     "cuda/atomic",
+    "cuda_runtime.h",
+    "cuda_fp16.h",
+    "cuda_bf16.h",
+    "cuda_fp8.h",
+    "cooperative_groups.h",
 )
 
 
@@ -43,6 +49,8 @@ def test_dace_h_does_not_pull_in_cub():
             capture_output=True,
             text=True,
             check=True,
+            # Only the stubs stand in for the toolkit: an installed CUDA on the search path would hide a missing stub
+            env={key: value for key, value in os.environ.items() if key not in ("CPATH", "CPLUS_INCLUDE_PATH")},
         )
     assert "gpucub.cuh" not in run.stderr
 
