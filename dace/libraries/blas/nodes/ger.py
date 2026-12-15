@@ -119,6 +119,9 @@ class Ger(LibraryNode):
     """
 
     # Global properties
+    #: Its expansions read the operands from the memlet subsets (``blas_helpers.operand``)
+    operand_subsets = "squeeze"
+
     implementations = {
         "pure": ExpandGerPure,
         **vendor.vendor_expansions("Ger", ger_call),

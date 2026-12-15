@@ -618,7 +618,6 @@ class CSRMM(dace.sdfg.nodes.LibraryNode):
     # dependency-free CPU lowering (row map over an nnz map).
     default_implementation = "pure"
     # Operands the BLAS helpers read squeezed, none in a matrix view
-    matrix_connectors: tuple[str, ...] = ()
 
     # Object fields
     transB = properties.Property(dtype=bool, category="Semantics", desc="Whether to transpose B before multiplying")

@@ -133,6 +133,9 @@ class Syrk(nodes.LibraryNode):
     """BLAS ``?syrk``: ``_Cout = alpha * _A @ _A^T + beta * _Cin``, or ``alpha * _A^T @ _A + beta * _Cin`` with
     ``transA``, updating only the upper (``uplo``) or the lower triangle; the other one keeps ``_Cin``."""
 
+    #: Its expansions read the operands from the memlet subsets (``blas_helpers.operand``)
+    operand_subsets = "squeeze"
+
     implementations = {
         "pure": ExpandSyrkPure,
         **vendor.vendor_expansions("Syrk", syrk_call),

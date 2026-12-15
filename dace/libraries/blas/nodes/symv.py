@@ -138,6 +138,9 @@ class Symv(nodes.LibraryNode):
     """BLAS ``?symv``: ``_yout = alpha * _A @ _x + beta * _yin`` for a symmetric ``_A`` of which only the upper
     (``uplo``) or the lower triangle is read."""
 
+    #: Its expansions read the operands from the memlet subsets (``blas_helpers.operand``)
+    operand_subsets = "squeeze"
+
     implementations = {
         "pure": ExpandSymvPure,
         **vendor.vendor_expansions("Symv", symv_call),

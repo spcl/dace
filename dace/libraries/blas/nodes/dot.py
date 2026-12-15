@@ -313,6 +313,9 @@ class Dot(dace.sdfg.nodes.LibraryNode):
     """BLAS dot product of ``_x`` and ``_y``, conjugating ``_x`` if ``conjugate``."""
 
     # Global properties
+    #: Its expansions read the operands from the memlet subsets (``blas_helpers.operand``)
+    operand_subsets = "squeeze"
+
     implementations = {
         "pure": ExpandDotPure,
         "pure_accumulate": ExpandDotPureAccumulate,

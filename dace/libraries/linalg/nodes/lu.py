@@ -318,7 +318,6 @@ class LU(dace.sdfg.nodes.LibraryNode):
 
     implementations = {"pure": ExpandLUPure, **{v: library_expansion(LibraryLU, v, []) for v in VENDORS}}
     default_implementation = "pure"
-    matrix_connectors: tuple[str, ...] = ()
 
     def __init__(self, name: str, *args, **kwargs):
         super().__init__(name, *args, inputs={"_a"}, outputs={"_lu", "_piv"}, **kwargs)
@@ -339,7 +338,6 @@ class LUSolve(dace.sdfg.nodes.LibraryNode):
 
     implementations = {"pure": ExpandLUSolvePure, **{v: library_expansion(LibraryLUSolve, v, []) for v in VENDORS}}
     default_implementation = "pure"
-    matrix_connectors: tuple[str, ...] = ()
 
     trans = dace.properties.Property(dtype=int, default=0, desc="0: A x = b, 1: A^T x = b, 2: A^H x = b")
 
