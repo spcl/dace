@@ -159,7 +159,7 @@ class ExpandDotCUDABlock(ExpandTransformation):
     def expansion(node, parent_state, parent_sdfg, n=None, **kwargs):
         (desc_x, stride_x), (desc_y, stride_y), desc_res, sz = node.validate(parent_sdfg, parent_state)
         if desc_x.dtype.veclen > 1 or desc_y.dtype.veclen > 1:
-            return ExpandDotPure.expansion(node, parent_state, parent_sdfg, n=n, **kwargs)
+            return ExpandDotPure.delegate(node, parent_state, parent_sdfg, n=n, **kwargs)
         n = n or node.n or sz
         ctype = desc_res.dtype.base_type.ctype
         x_element = f"__x[__bri * ({symbolic.symstr(stride_x)})]"
@@ -216,10 +216,10 @@ class ExpandDotOpenBLAS(ExpandTransformation):
 
         # This expansion emits ?dotu only
         if node.conjugate and desc_x.dtype.is_complex():
-            return ExpandDotPure.expansion(node, parent_state, parent_sdfg, n, **kwargs)
+            return ExpandDotPure.delegate(node, parent_state, parent_sdfg, n, **kwargs)
         if not cblas_has_dot(dtype):
             warnings.warn(f"Dot {node.label}: cblas has no ?dot for {dtype}, using the pure expansion")
-            return ExpandDotPure.expansion(node, parent_state, parent_sdfg, n, **kwargs)
+            return ExpandDotPure.delegate(node, parent_state, parent_sdfg, n, **kwargs)
         func = blas_helpers.cublas_type_metadata(dtype)[0].lower() + "dot"
 
         if node.accumulator_type is not None:
@@ -227,7 +227,7 @@ class ExpandDotOpenBLAS(ExpandTransformation):
                 f"Dot {node.label}: cblas has no mixed-precision dot (accumulator_type={node.accumulator_type}), "
                 "using the pure expansion"
             )
-            return ExpandDotPure.expansion(node, parent_state, parent_sdfg, n, **kwargs)
+            return ExpandDotPure.delegate(node, parent_state, parent_sdfg, n, **kwargs)
 
         n = n or node.n or sz
         if veclen != 1:
@@ -263,10 +263,10 @@ class ExpandDotCuBLAS(ExpandTransformation):
 
         # This expansion emits ?dotu only
         if node.conjugate and desc_x.dtype.is_complex():
-            return ExpandDotPure.expansion(node, parent_state, parent_sdfg, n, **kwargs)
+            return ExpandDotPure.delegate(node, parent_state, parent_sdfg, n, **kwargs)
         if not cublas_has_dot(dtype, node.accumulator_type):
             warnings.warn(f"Dot {node.label}: cuBLAS has no ?dot for {dtype}, using the pure expansion")
-            return ExpandDotPure.expansion(node, parent_state, parent_sdfg, n, **kwargs)
+            return ExpandDotPure.delegate(node, parent_state, parent_sdfg, n, **kwargs)
         func = blas_helpers.cublas_type_metadata(dtype)[0]
         func = func + "dot"
 

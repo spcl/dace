@@ -52,6 +52,8 @@ def _build_sort_sdfg(dace_dtype: dace.dtypes.typeclass, n: int, implementation: 
     return sdfg
 
 
+# Reproducer: "isocpp" linked tbb wherever the TBB runtime alone was installed (libtbb.so.2, no headers, no
+# libtbb.so), so the link failed with "cannot find -ltbb"; parallel_stl.cmake now links it only when the header is seen.
 @pytest.mark.parametrize("dace_dtype,np_dtype", _DTYPES)
 @pytest.mark.parametrize("implementation", ["CPU", "isocpp"])
 def test_integer_sort_matches_numpy(dace_dtype: dace.dtypes.typeclass, np_dtype, implementation: str):

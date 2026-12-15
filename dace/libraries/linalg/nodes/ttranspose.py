@@ -272,7 +272,7 @@ class ExpandHPTT(ExpandTransformation):
                 f"TensorTranspose {node.label}: HPTT takes no stride array, so it cannot transpose this subset of a "
                 "larger container, using the pure implementation"
             )
-            return ExpandPure.expansion(node, parent_state, parent_sdfg)
+            return ExpandPure.delegate(node, parent_state, parent_sdfg)
         axes = ",".join([sym2cpp(a) for a in node.axes])
         shape = ",".join([sym2cpp(s) for s in inp_shape])
         dchar = blas_helpers.to_blastype(inp_tensor.dtype.type).lower()
@@ -404,7 +404,7 @@ class ExpandGPUTensor(ExpandTransformation):
                 f"{cls.vendor} does not support {dtype} tensors, falling back to the pure "
                 "implementation (still a GPU map on GPU-resident data)"
             )
-            return ExpandPure.expansion(node, parent_state, parent_sdfg)
+            return ExpandPure.delegate(node, parent_state, parent_sdfg)
 
         tensor_dtype, compute_desc, alpha_type = cls.environments[0].TYPE_MAP[dtype]
         alpha_val = f"({alpha_type}){node.alpha}"
@@ -430,7 +430,7 @@ class ExpandGPUTensor(ExpandTransformation):
                     "would pack a non-packed output, using the pure implementation (still a GPU map on "
                     "GPU-resident data)"
                 )
-                return ExpandPure.expansion(node, parent_state, parent_sdfg)
+                return ExpandPure.delegate(node, parent_state, parent_sdfg)
             modes_a, modes_c = modes_a[::-1], modes_c[::-1]
             extent_a, extent_c = extent_a[::-1], extent_c[::-1]
             stride_a, stride_c = stride_a[::-1], stride_c[::-1]
@@ -580,7 +580,7 @@ class ExpandTensorTransposeCUDA(ExpandTransformation):
             # is emitted without its library and the unit fails to link.
             delegate = ExpandTensorTransposeCUDA.tensor_delegate()
             ExpandTensorTransposeCUDA.environments = list(delegate.environments)
-            return delegate.expansion(node, state, sdfg, **kwargs)
+            return delegate.delegate(node, state, sdfg, **kwargs)
         ExpandTensorTransposeCUDA.environments = [TiledTranspose]
 
         # The kernel takes leading dimensions separately, so the extents are the region's and the

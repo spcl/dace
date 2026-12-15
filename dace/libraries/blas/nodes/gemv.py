@@ -207,7 +207,7 @@ class ExpandGemvCUDABlock(ExpandTransformation):
             desc, shape, strides = operand[1], operand[4], operand[5]
             sdfg.add_array(name, shape, desc.dtype, strides=strides, storage=desc.storage)
         if block.lanes_unsupported(node, sdfg):
-            return ExpandGemvPure.expansion(node, parent_state, parent_sdfg, **kwargs)
+            return ExpandGemvPure.delegate(node, parent_state, parent_sdfg, **kwargs)
         dtype = sdfg.arrays["_y"].dtype.base_type
         a = block.at(sdfg, "_A", *(("__j", "__i") if node.transA else ("__i", "__j")))
         result, values = block.scaled_sum(sdfg, "_y", node.alpha, node.beta, "__i")
@@ -238,7 +238,7 @@ class ExpandGemvCuBLAS(ExpandTransformation):
             (edge_y, outer_array_y, full_shape_y, full_strides_y, shape_y, strides_y),
         ) = gemv_operands(node, state, sdfg)
         if binds_a_value(shape_x, shape_y):
-            return ExpandGemvPure.expansion(node, state, sdfg, m=m, n=n, **kwargs)
+            return ExpandGemvPure.delegate(node, state, sdfg, m=m, n=n, **kwargs)
         dtype_a = outer_array_a.dtype.type
         dtype = outer_array_x.dtype.base_type
         veclen = outer_array_x.dtype.veclen
@@ -257,7 +257,7 @@ class ExpandGemvCuBLAS(ExpandTransformation):
             lda = strides_a[0]
         else:
             warnings.warn("Matrix must be contiguous in at least one dimension. Falling back to pure expansion.")
-            return ExpandGemvPure.expansion(node, state, sdfg, m=m, n=n, **kwargs)
+            return ExpandGemvPure.delegate(node, state, sdfg, m=m, n=n, **kwargs)
 
         trans = "CUBLAS_OP_N" if transA else "CUBLAS_OP_T"
         if not transA:
@@ -265,13 +265,13 @@ class ExpandGemvCuBLAS(ExpandTransformation):
 
         if veclen != 1:
             warnings.warn("Vector GEMV not supported, falling back to pure")
-            return ExpandGemvPure.expansion(node, state, sdfg, m=m, n=n, **kwargs)
+            return ExpandGemvPure.delegate(node, state, sdfg, m=m, n=n, **kwargs)
 
         try:
             func, ctype, runtimetype = blas_helpers.cublas_type_metadata(dtype)
         except TypeError as ex:
             warnings.warn(f"{ex}. Falling back to pure expansion")
-            return ExpandGemvPure.expansion(node, state, sdfg, m=m, n=n, **kwargs)
+            return ExpandGemvPure.delegate(node, state, sdfg, m=m, n=n, **kwargs)
         # Use the vendor's type name for both the coefficients and the operands. The connectors are
         # dace::complex128 pointers, which do not convert to cuDoubleComplex*.
         scal_func = func + "scal"
@@ -338,7 +338,7 @@ class ExpandGemvOpenBLAS(ExpandTransformation):
         from dace.sdfg.scope import is_devicelevel_gpu
 
         if is_devicelevel_gpu(sdfg, state, node):
-            return ExpandGemvPure.expansion(node, state, sdfg)
+            return ExpandGemvPure.delegate(node, state, sdfg)
 
         node.validate(sdfg, state)
 
@@ -348,7 +348,7 @@ class ExpandGemvOpenBLAS(ExpandTransformation):
             (edge_y, outer_array_y, full_shape_y, full_strides_y, shape_y, strides_y),
         ) = gemv_operands(node, state, sdfg)
         if binds_a_value(shape_x, shape_y):
-            return ExpandGemvPure.expansion(node, state, sdfg, m=m, n=n, **kwargs)
+            return ExpandGemvPure.delegate(node, state, sdfg, m=m, n=n, **kwargs)
         dtype_a = outer_array_a.dtype.type
         dtype = outer_array_x.dtype.base_type
         veclen = outer_array_x.dtype.veclen
@@ -368,7 +368,7 @@ class ExpandGemvOpenBLAS(ExpandTransformation):
             lda = strides_a[0]
         else:
             warnings.warn("Matrix must be contiguous in at least one dimension. Falling back to pure expansion.")
-            return ExpandGemvPure.expansion(node, state, sdfg, m=m, n=n, **kwargs)
+            return ExpandGemvPure.delegate(node, state, sdfg, m=m, n=n, **kwargs)
 
         layout = "CblasColMajor"
         trans = "CblasNoTrans" if transA else "CblasTrans"
@@ -377,13 +377,13 @@ class ExpandGemvOpenBLAS(ExpandTransformation):
 
         if veclen != 1:
             warnings.warn("Vector GEMV not supported, falling back to pure.")
-            return ExpandGemvPure.expansion(node, state, sdfg, m=m, n=n, **kwargs)
+            return ExpandGemvPure.delegate(node, state, sdfg, m=m, n=n, **kwargs)
 
         try:
             func, ctype, runtimetype = blas_helpers.cublas_type_metadata(dtype)
         except TypeError as ex:
             warnings.warn(f"{ex}. Falling back to pure expansion")
-            return ExpandGemvPure.expansion(node, state, sdfg, m=m, n=n, **kwargs)
+            return ExpandGemvPure.delegate(node, state, sdfg, m=m, n=n, **kwargs)
 
         func = func.lower() + "gemv"
 

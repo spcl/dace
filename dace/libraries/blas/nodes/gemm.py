@@ -607,7 +607,7 @@ class ExpandGemmCUDABlock(ExpandTransformation):
             or equal(op_a[0], shape_c[0]) is not True
             or equal(op_b[1], shape_c[1]) is not True
         ):
-            return ExpandGemmPure.expansion(node, parent_state, parent_sdfg)
+            return ExpandGemmPure.delegate(node, parent_state, parent_sdfg)
         M, K, N = op_a[0], op_a[1], op_b[1]
         ctype = desc_c.dtype.base_type.ctype
 
@@ -1000,7 +1000,7 @@ class ExpandGemmLIBXSMM(ExpandTransformation):
         (_, adesc, _, _, _, _), (_, bdesc, _, _, _, _), _ = _get_matmul_operands(node, state, sdfg)
         dtype = adesc.dtype.base_type
         if dtype not in (dace.float32, dace.float64):
-            return ExpandGemmOpenBLAS.expansion(node, state, sdfg)
+            return ExpandGemmOpenBLAS.delegate(node, state, sdfg)
         func = to_blastype(dtype.type).lower() + "gemm"
         cdesc = sdfg.arrays[blas_helpers.data_out_edges(node, state)[0].data.data]
         check_access(dtypes.ScheduleType.CPU_Multicore, adesc, bdesc, cdesc)

@@ -69,7 +69,7 @@ def syrk_call(node, state, sdfg, environment=None) -> SDFG:
     else:
         layout = blas_helpers.matrix_layout(a, c)
     if layout is None or prefix is None:
-        return ExpandSyrkPure.expansion(node, state, sdfg)
+        return ExpandSyrkPure.delegate(node, state, sdfg)
     lda, ldc = layout.leading
     k = a.shape[0 if node.transA else 1]
     if environment is not None:
@@ -109,7 +109,7 @@ class ExpandSyrkCUDABlock(ExpandTransformation):
         node.validate(parent_sdfg, parent_state)
         sdfg = blas_helpers.connector_sdfg(node, parent_state, parent_sdfg)
         if block.lanes_unsupported(node, sdfg):
-            return ExpandSyrkPure.expansion(node, parent_state, parent_sdfg)
+            return ExpandSyrkPure.delegate(node, parent_state, parent_sdfg)
         dtype = sdfg.arrays["_Cout"].dtype
         n = sdfg.arrays["_Cin"].shape[0]
         k = sdfg.arrays["_A"].shape[0 if node.transA else 1]

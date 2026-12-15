@@ -65,7 +65,7 @@ def symm_call(node, state, sdfg, environment=None) -> SDFG:
     else:
         layout = blas_helpers.matrix_layout(a, b, c)
     if layout is None or prefix is None:
-        return ExpandSymmPure.expansion(node, state, sdfg)
+        return ExpandSymmPure.delegate(node, state, sdfg)
     (m, n), (lda, ldb, ldc) = c.shape, layout.leading
     if environment is not None:
         # Row-major C = A B is column-major C^T = B^T A^T = B^T A: the side and the stored triangle flip, the
@@ -108,7 +108,7 @@ class ExpandSymmCUDABlock(ExpandTransformation):
         node.validate(parent_sdfg, parent_state)
         sdfg = blas_helpers.connector_sdfg(node, parent_state, parent_sdfg)
         if block.lanes_unsupported(node, sdfg):
-            return ExpandSymmPure.expansion(node, parent_state, parent_sdfg)
+            return ExpandSymmPure.delegate(node, parent_state, parent_sdfg)
         dtype = sdfg.arrays["_Cout"].dtype
         m, n = sdfg.arrays["_Cout"].shape
         # Left: C += A[i, k] * B[k, j]; right: C += B[i, k] * A[k, j]

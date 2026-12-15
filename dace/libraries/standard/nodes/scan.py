@@ -1421,7 +1421,7 @@ class ExpandCPU(ExpandTransformation):
 
         if libnode_is_sequential(node, state, sdfg):
             # Already inside an OpenMP region or a loop: take the sequential naked-loop shape.
-            return ExpandSequential.expansion(node, state, sdfg)
+            return ExpandSequential.delegate(node, state, sdfg)
         if node.op is ScanOp.LINEAR2:
             refuse_widening(node, in_desc, out_desc, "op=LINEAR2")
             return linear2_tasklet(node, state, sdfg, out_desc, parallel=True)

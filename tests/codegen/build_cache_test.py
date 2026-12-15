@@ -409,6 +409,53 @@ def test_cache_key_ignores_variables_no_configure_reads(name, tmp_path, monkeypa
     assert compiler.cache_key("same", "parts") == under_a, f"{name} reaches the cache key"
 
 
+@dace.library.environment
+class ProbeEnvironment:
+    """Includes one test-written .cmake file, set per test."""
+
+    cmake_minimum_version = None
+    cmake_packages: list[str] = []
+    cmake_variables: dict[str, str] = {}
+    cmake_includes: list[str] = []
+    cmake_libraries: list[str] = []
+    cmake_compile_flags: list[str] = []
+    cmake_link_flags: list[str] = []
+    cmake_files: list[str] = []
+    headers: list[str] = []
+    state_fields: list[str] = []
+    init_code = ""
+    finalize_code = ""
+    dependencies: list[str] = []
+
+
+def build_with_probe(tmp_path, name):
+    """Build ``scaled_add`` with ``ProbeEnvironment`` attached; return the configure's cached probe result."""
+    with own_build_folder(tmp_path, name):
+        sdfg = make(name)
+        for node, parent in sdfg.all_nodes_recursive():
+            if isinstance(node, dace.nodes.Tasklet):
+                node.environments = [ProbeEnvironment.full_class_path()]
+        check(sdfg.compile())
+        cache = pathlib.Path(sdfg.build_folder, "build", "CMakeCache.txt").read_text()
+    return next(line.split("=", 1)[1] for line in cache.splitlines() if line.startswith("DACE_TEST_PROBE:"))
+
+
+def test_a_configure_made_under_an_older_environment_cmake_is_not_reused(tmp_path, private_cache, monkeypatch):
+    # Reproducer (never remove): the configure key left out the .cmake sources, so a check an environment's .cmake
+    # cached (parallel_stl's TBB header probe) was seeded into builds after that file changed -- a dace upgrade in
+    # place keeps every path, and so every key. Command cache off, or the second build would replay.
+    probe = tmp_path / "probe.cmake"
+    monkeypatch.setattr(ProbeEnvironment, "cmake_files", [str(probe)])
+    source = 'include(CheckCXXSourceCompiles)\ncheck_cxx_source_compiles("{}" DACE_TEST_PROBE)\n'
+    with dace.config.set_temporary("compiler", "command_cache", value=False):
+        probe.write_text(source.format("#error the first probe fails\\nint main() { return 0; }"))
+        stamp = probe.stat().st_mtime - 100
+        os.utime(probe, (stamp, stamp))  # a coarse filesystem clock must still tell the edit apart
+        assert build_with_probe(tmp_path, "probefirst") == ""
+        probe.write_text(source.format("int main() { return 0; }"))
+        assert build_with_probe(tmp_path, "probesecond") == "1", "the configure was seeded from the older .cmake"
+
+
 def test_an_unreadable_cmake_keys_the_whole_environment():
     """Without a CMake installation to derive the inputs from, only keying everything is safe."""
     assert compiler.environment_pattern(None).fullmatch("PYTEST_CURRENT_TEST")

@@ -56,8 +56,22 @@ def test_the_outer_axis_becomes_a_serial_loop_of_each_thread():
 def test_a_named_parameter_is_coarsened_and_factor_one_changes_nothing():
     sdfg = canonical_gpu("coarsen_named")
     assert CoarsenKernelThreads(factor=1).apply_pass(sdfg, {}) is None
-    assert CoarsenKernelThreads(factor=4, parameter="x").apply_pass(sdfg, {}) is None
+    with pytest.raises(ValueError, match=r"coarsened no kernel along \['x'\]"):
+        CoarsenKernelThreads(factor=4, parameter="x").apply_pass(sdfg, {})
     assert list(CoarsenKernelThreads(factor=4, parameter="j").apply_pass(sdfg, {}).values()) == [{"j": 4}]
+
+
+def test_named_factors_on_a_kernel_finalize_tiled_into_thread_blocks_raise():
+    # Reproducer: after finalize_for_target the kernel map is g_i, g_j with a t_* thread-block map, so factors naming
+    # i matched nothing and the pass returned None; a Beverin coarsening sweep ran the default kernel throughout.
+    sdfg = scaled_columns.to_sdfg(simplify=True)
+    sdfg.name = "coarsen_block_tiled"
+    canonicalize(sdfg, target="gpu")
+    offload_to_gpu(sdfg)
+    finalize_for_target(sdfg, "gpu")
+    with pytest.raises(ValueError, match="already tiled into thread blocks"):
+        CoarsenKernelThreads(factors={"i": 4}).apply_pass(sdfg, {})
+    assert CoarsenKernelThreads(factor=4).apply_pass(sdfg, {}) is None  # unnamed: a tiled kernel is left alone
 
 
 def test_two_parameters_are_coarsened_into_a_tile_per_thread():
@@ -145,5 +159,6 @@ if __name__ == "__main__":
     test_a_scatter_target_of_its_own_size_is_coarsened()
     test_the_outer_axis_becomes_a_serial_loop_of_each_thread()
     test_a_named_parameter_is_coarsened_and_factor_one_changes_nothing()
+    test_named_factors_on_a_kernel_finalize_tiled_into_thread_blocks_raise()
     test_two_parameters_are_coarsened_into_a_tile_per_thread()
     test_a_factor_past_a_constant_extent_stays_in_bounds()

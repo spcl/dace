@@ -3654,7 +3654,11 @@ class ProgramVisitor(ExtNodeVisitor):
                 tasklet_code += f"__out{output_suffix} = {operand}"
             op2 = state.add_write(target_name, debuginfo=self.current_lineinfo)
             tasklet = state.add_tasklet(
-                name=state.label, inputs=inp_conn, outputs={"__out"}, code=tasklet_code, debuginfo=self.current_lineinfo
+                name=state.label,
+                inputs=inp_conn,
+                outputs={"__out": None},
+                code=tasklet_code,
+                debuginfo=self.current_lineinfo,
             )
             if op_name:
                 inp_memlet = Memlet.simple(op_name, f"{op_subset}")
@@ -3932,7 +3936,7 @@ class ProgramVisitor(ExtNodeVisitor):
             tasklet = state.add_tasklet(
                 name=state.label,
                 inputs=inp_conns,
-                outputs={"__out"},
+                outputs={"__out": None},
                 code=tasklet_code,
                 debuginfo=self.current_lineinfo,
             )

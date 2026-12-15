@@ -19,6 +19,7 @@ All transformations extend the ``TransformationBase`` class. There are three bui
 """
 
 import abc
+import contextvars
 import copy
 import importlib
 import inspect
@@ -796,6 +797,11 @@ def share_out_no_small_axis(expansion: SDFG) -> None:
         share_out_past_leading_small_axes(state, entry, resolver)
 
 
+#: The expansion class that built the graph of the expansion running now, when ``expansion`` delegated to another
+#: (:meth:`ExpandTransformation.delegate`); ``None`` while it builds its own.
+delegated_expansion: contextvars.ContextVar = contextvars.ContextVar("delegated_expansion", default=None)
+
+
 @make_properties
 class ExpandTransformation(PatternTransformation):
     """
@@ -837,13 +843,29 @@ class ExpandTransformation(PatternTransformation):
     def postprocessing(sdfg, state, expansion):
         pass
 
+    @classmethod
+    def delegate(cls, node: nd.LibraryNode, state: SDFGState, sdfg: SDFG, *args: Any, **kwargs: Any) -> Any:
+        """Expand ``node`` with this expansion from inside another expansion's ``expansion``. The result carries this
+        class's environments, not the caller's: a vendor expansion falling back to its pure one links no vendor
+        library, so it still builds where that library is missing."""
+        result = cls.expansion(node, state, sdfg, *args, **kwargs)
+        if delegated_expansion.get() is None:  # an inner delegation already named the class that built the result
+            delegated_expansion.set(cls)
+        return result
+
     def apply(self, state, sdfg, *args, **kwargs):
         node = state.node(self.subgraph[type(self)._match_node])
         # Read while the node is still in place: the expansion is inferred as the nested SDFG it becomes.
         enclosing = infer_types.enclosing_schedules(state, node)
-        # Expansions build their graphs from strings; parse the parent's symbols at their declared dtypes.
-        with symbolic.serialization_symbol_dtypes(sdfg.symbols, inherit=True):
-            expansion = type(self).expansion(node, state, sdfg, *args, **kwargs)
+        # Expansions build their graphs from strings and descriptors over the node's symbols: parse and declare those
+        # at the dtypes they have at the node, scope symbols included.
+        token = delegated_expansion.set(None)
+        try:
+            with symbolic.serialization_symbol_dtypes(state.symbols_defined_at(node), inherit=True):
+                expansion = type(self).expansion(node, state, sdfg, *args, **kwargs)
+            builder = delegated_expansion.get() or type(self)
+        finally:
+            delegated_expansion.reset(token)
         if isinstance(expansion, SDFG):
             # Connector names only: a type inferred for the library node (a scalar for a one-element
             # memlet) no longer holds once the connector stands for the whole container it is connected to
@@ -880,7 +902,7 @@ class ExpandTransformation(PatternTransformation):
         # The node the expansion replaces is the one the user asked to measure.
         expansion.instrument = node.instrument
 
-        expansion.environments = copy.copy({a.full_class_path() for a in type(self).environments})
+        expansion.environments = copy.copy({a.full_class_path() for a in builder.environments})
         # A node without edges (e.g., a standalone barrier) would otherwise only be added by the edges moved below
         if expansion not in state.nodes():
             state.add_node(expansion)

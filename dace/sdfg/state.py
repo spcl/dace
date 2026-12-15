@@ -2545,12 +2545,14 @@ class SDFGState(OrderedMultiDiConnectorGraph[nd.Node, mm.Memlet], ControlFlowBlo
         """Adds a tasklet to the SDFG state."""
         debuginfo = _get_debug_info(debuginfo or self._default_lineinfo)
 
-        # Make dictionary of autodetect connector types from set
-        if any((isinstance(x, set) and len(x) > 1) for x in [inputs, outputs]):
-            warnings.warn("Using sets for connectors is discouraged as it leads to indeterministic behavior.")
-        if isinstance(inputs, (set, collections.abc.KeysView, collections.abc.Set)):
+        # Make dictionary of autodetect connector types from set, sorted: set order follows PYTHONHASHSEED
+        if isinstance(inputs, (set, frozenset)):
+            inputs = sorted(inputs)
+        if isinstance(outputs, (set, frozenset)):
+            outputs = sorted(outputs)
+        if isinstance(inputs, (list, collections.abc.KeysView, collections.abc.Set)):
             inputs = dict.fromkeys(inputs)
-        if isinstance(outputs, (set, collections.abc.KeysView, collections.abc.Set)):
+        if isinstance(outputs, (list, collections.abc.KeysView, collections.abc.Set)):
             outputs = dict.fromkeys(outputs)
 
         tasklet = nd.Tasklet(
@@ -2622,12 +2624,14 @@ class SDFGState(OrderedMultiDiConnectorGraph[nd.Node, mm.Memlet], ControlFlowBlo
             sdfg.parent = self
             sdfg.parent_sdfg = self.sdfg
 
-        # Make dictionary of autodetect connector types from set
-        if any((isinstance(x, set) and len(x) > 1) for x in [inputs, outputs]):
-            warnings.warn("Using sets for connectors is discouraged as it leads to indeterministic behavior.")
-        if isinstance(inputs, (set, collections.abc.KeysView, collections.abc.Set)):
+        # Make dictionary of autodetect connector types from set, sorted: set order follows PYTHONHASHSEED
+        if isinstance(inputs, (set, frozenset)):
+            inputs = sorted(inputs)
+        if isinstance(outputs, (set, frozenset)):
+            outputs = sorted(outputs)
+        if isinstance(inputs, (list, collections.abc.KeysView, collections.abc.Set)):
             inputs = dict.fromkeys(inputs)
-        if isinstance(outputs, (set, collections.abc.KeysView, collections.abc.Set)):
+        if isinstance(outputs, (list, collections.abc.KeysView, collections.abc.Set)):
             outputs = dict.fromkeys(outputs)
 
         s = nd.NestedSDFG(

@@ -137,7 +137,12 @@ class Node:
         def label(self) -> str: ...
 
     def __init__(self, in_connectors=None, out_connectors=None):
-        # Convert connectors to typed connectors with autodetect type
+        # Convert connectors to typed connectors with autodetect type. A plain set is sorted: its iteration order
+        # follows PYTHONHASHSEED, and the connector order reaches the generated code.
+        if isinstance(in_connectors, (set, frozenset)):
+            in_connectors = sorted(in_connectors)
+        if isinstance(out_connectors, (set, frozenset)):
+            out_connectors = sorted(out_connectors)
         if isinstance(in_connectors, (collections.abc.Set, list, KeysView)):
             in_connectors = dict.fromkeys(in_connectors)
         if isinstance(out_connectors, (collections.abc.Set, list, KeysView)):
@@ -1047,8 +1052,9 @@ class NestedSDFG(CodeNode):
                 raise ValueError(f"Symbols {undeclared_symbols} are mapped into the nested SDFG but not declared in it")
             self.validate_assumed_facts(state)
 
-            # The shapes of connector descriptors are not "used" by the nested SDFG, but they are given by the mapping
-            symbols |= connector_symbols
+            # The shapes of connector descriptors are not "used" by the nested SDFG, but they are given by the mapping;
+            # a declared symbol a constant pins (``specialize``) is still the parent's symbol (``add_nested_sdfg``)
+            symbols |= connector_symbols | (self.sdfg.symbols.keys() & self.sdfg.constants_prop.keys())
             extra_symbols = self.symbol_mapping.keys() - symbols
             if len(extra_symbols) > 0:
                 # TODO: Elevate to an error?
