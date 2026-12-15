@@ -617,7 +617,7 @@ class ExpandTensorTransposeCUDA(ExpandTransformation):
 class TensorTranspose(nodes.LibraryNode):
     """Implements out-of-place tensor transpositions."""
 
-    operand_subsets = "exact"
+    operand_subsets = "squeeze"
 
     implementations = {
         "pure": ExpandPure,
@@ -636,6 +636,17 @@ class TensorTranspose(nodes.LibraryNode):
         element_type=int, default=[], category="Semantics", desc="Permutation of input tensor's modes"
     )
     alpha = properties.Property(dtype=Number, default=1, category="Semantics", desc="Input tensor scaling factor")
+
+    #: The dimensions of each operand's memlet subset that are its modes, which ``axes`` numbers (``None``: every
+    #: dimension). A View dropping a unit dimension of its array leaves the subset one wider.
+    inp_dims = properties.ListProperty(element_type=int, allow_none=True, default=None, category="Semantics")
+    out_dims = properties.ListProperty(element_type=int, allow_none=True, default=None, category="Semantics")
+
+    def rebind_operand(self, connector: str, dims: list[int]) -> None:
+        if connector == "_inp_tensor":
+            self.inp_dims = dims
+        else:
+            self.out_dims = dims
 
     def folds_onto_output(self) -> bool:
         return self.folds_by_beta(self.beta)
@@ -660,16 +671,18 @@ class TensorTranspose(nodes.LibraryNode):
         inp_shape, out_shape = None, None
         for e in state.out_edges(self):
             if e.src_conn == "_out_tensor":
-                out_tensor = blas_helpers.stepped_descriptor(sdfg.arrays[e.data.data], e.data.subset)
                 # The extents come from the SUBSET, not the descriptor: a transpose may write into a
                 # slice of a larger container -- densenet appends 32 channels into channels 64:96 of
                 # a 256-channel concatenation buffer -- and comparing the permuted input against the
                 # container rejects a write that is correct.
-                out_shape = e.data.subset.size()
+                out_tensor, out_shape = blas_helpers.tensor_modes(
+                    sdfg.arrays[e.data.data], e.data.subset, self.out_dims
+                )
         for e in state.in_edges(self):
             if e.dst_conn == "_inp_tensor":
-                inp_tensor = blas_helpers.stepped_descriptor(sdfg.arrays[e.data.data], e.data.subset)
-                inp_shape = e.data.subset.size()
+                inp_tensor, inp_shape = blas_helpers.tensor_modes(
+                    sdfg.arrays[e.data.data], e.data.subset, self.inp_dims
+                )
 
         if not inp_tensor:
             raise ValueError("Missing the input tensor.")

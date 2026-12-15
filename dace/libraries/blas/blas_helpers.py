@@ -453,6 +453,23 @@ def stepped_descriptor(desc: "dace.data.Array", subset: "dace.subsets.Range") ->
     return stepped
 
 
+def tensor_modes(
+    desc: "dace.data.Array", subset: "dace.subsets.Range", dims: list[int] | None
+) -> tuple["dace.data.Array", list]:
+    """The tensor ``subset`` of ``desc`` selects, as its descriptor in the strides the subset walks and its extents.
+    ``dims`` are the dimensions of the subset that are the tensor's modes (``None``: all of them); the others have
+    extent 1."""
+    stepped = stepped_descriptor(desc, subset)
+    extents = list(subset.size())
+    if dims is None:
+        return stepped, extents
+    modes = dc(stepped)
+    modes.shape = tuple(extents[i] for i in dims)
+    modes.strides = tuple(stepped.strides[i] for i in dims)
+    modes.offset = tuple(stepped.offset[i] for i in dims)
+    return modes, [extents[i] for i in dims]
+
+
 def lapack_order(desc: "dace.data.Array") -> str:
     """The LAPACKE layout constant of the matrix ``desc``."""
     return "LAPACK_ROW_MAJOR" if desc.strides[-1] == 1 else "LAPACK_COL_MAJOR"
