@@ -6,6 +6,8 @@ Each pass calls checkers directly from ``apply_pass``; see ``assert_invariant``.
 
 from collections.abc import Iterator
 
+import sympy
+
 import dace
 import dace.data as data
 import dace.dtypes as dtypes
@@ -33,6 +35,8 @@ from dace.transformation.passes.vectorization.utils.map_predicates import (
 )
 from dace.transformation.passes.vectorization.utils.tile_access import (
     PerDimKind,
+    ScanCache,
+    build_symbol_definition_map,
     classify_tile_access,
     data_is_lane_indexed,
     index_reads,
@@ -291,9 +295,12 @@ def innermost_tile_maps(
 
 def tile_body_accesses(
     sdfg: SDFG, widths: tuple[int, ...]
-) -> Iterator[tuple[SDFG, SDFGState, MultiConnectorEdge[Memlet], MapEntry, tuple[str, ...]]]:
+) -> Iterator[tuple[SDFG, SDFGState, MultiConnectorEdge[Memlet], MapEntry, tuple[str, ...], dict[str, sympy.Expr]]]:
     """Every data edge in the body of an innermost tile map, nested SDFGs included, as ``(sdfg, state, edge, map
-    entry, tile iter-vars)``."""
+    entry, tile iter-vars, symbol definitions of the state)``. The definitions are built once per state: the SDFG is
+    not mutated while the checks read it."""
+    definitions: dict[int, dict[str, sympy.Expr]] = {}
+    scan_cache: dict[int, ScanCache] = {}
     for sd, state, entry, iter_vars in innermost_tile_maps(sdfg, widths):
         body = map_body_nodes(state, entry)
         edges = [(sd, state, edge) for edge in state.all_edges(*body)]
@@ -302,16 +309,18 @@ def tile_body_accesses(
                 edges += [(inner, st, e) for inner, st in _iter_states(nested.sdfg) for e in st.edges()]
         for owner, owner_state, edge in edges:
             if not edge.data.is_empty() and edge.data.subset is not None:
-                yield owner, owner_state, edge, entry, iter_vars
+                if id(owner_state) not in definitions:
+                    definitions[id(owner_state)] = build_symbol_definition_map(owner, owner_state, scan_cache)
+                yield owner, owner_state, edge, entry, iter_vars, definitions[id(owner_state)]
 
 
 def jointly_indexed_violations(sdfg: SDFG, widths: tuple[int, ...]) -> Iterator[tuple[str, str]]:
     """Every access of an innermost tile map that indexes one array dim jointly by several of the tile iter-vars,
     as ``(message, map label)``: the lane set is a strided box over one dim, which a per-dim tile window cannot
     express (:func:`refuse_linearized_multi_var_dim` raises on the same shape once tiling has begun)."""
-    for sd, state, edge, entry, iter_vars in tile_body_accesses(sdfg, widths):
+    for sd, state, edge, entry, iter_vars, defs in tile_body_accesses(sdfg, widths):
         memlet = edge.data
-        joint = jointly_indexed_dims(classify_tile_access(memlet.subset, iter_vars, sd, state))
+        joint = jointly_indexed_dims(classify_tile_access(memlet.subset, iter_vars, sd, state, defs))
         if joint:
             yield (
                 (
@@ -326,11 +335,11 @@ def pair_gather_violations(sdfg: SDFG, widths: tuple[int, ...]) -> Iterator[tupl
     """Every gather or scatter of an innermost tile map that takes a whole complex float pair
     (``vc[i, i, 0:2]``), as ``(message, map label)``: a pair tile moves as a copy of its window only, so
     :class:`InsertTileLoadStore` would take the pair dim as a lane dim."""
-    for sd, state, edge, entry, iter_vars in tile_body_accesses(sdfg, widths):
+    for sd, state, edge, entry, iter_vars, defs in tile_body_accesses(sdfg, widths):
         memlet = edge.data
-        if PerDimKind.GATHER in classify_tile_access(memlet.subset, iter_vars, sd, state).per_dim_kind and pair_window(
-            sd.arrays[memlet.data], memlet.subset
-        ):
+        if PerDimKind.GATHER in classify_tile_access(
+            memlet.subset, iter_vars, sd, state, defs
+        ).per_dim_kind and pair_window(sd.arrays[memlet.data], memlet.subset):
             kind_of_access = "scatter" if isinstance(edge.dst, (AccessNode, MapExit)) else "gather"
             yield (
                 f"{sd.name}.{state.label}: a {kind_of_access} of the float pairs of {memlet.data}[{memlet.subset}]",
@@ -341,17 +350,17 @@ def pair_gather_violations(sdfg: SDFG, widths: tuple[int, ...]) -> Iterator[tupl
 def nested_gather_violations(sdfg: SDFG, widths: tuple[int, ...]) -> Iterator[tuple[str, str]]:
     """Every gather or scatter of an innermost tile map whose index is read through an index that is itself a gather
     (``psic[nl[igk[i]]]``), as ``(message, map label)``: the index tile of the inner read has no tile-op lowering."""
-    for sd, state, edge, entry, iter_vars in tile_body_accesses(sdfg, widths):
+    for sd, state, edge, entry, iter_vars, defs in tile_body_accesses(sdfg, widths):
         memlet = edge.data
         kind_of_index = "scatter" if isinstance(edge.dst, (AccessNode, MapExit)) else "gather"
-        record = classify_tile_access(memlet.subset, iter_vars, sd, state)
+        record = classify_tile_access(memlet.subset, iter_vars, sd, state, defs)
         for d, kind in enumerate(record.per_dim_kind):
             if kind != PerDimKind.GATHER:
                 continue
             parsed, reads = index_reads(sd, state, str(memlet.subset.ranges[d][0]))
             for read in (parsed,) if isinstance(parsed, symbolic.Subscript) else reads.values():
                 inner = subsets.Range([(e, e, 1) for e in read.args[1:]])
-                if PerDimKind.GATHER in classify_tile_access(inner, iter_vars, sd, state).per_dim_kind:
+                if PerDimKind.GATHER in classify_tile_access(inner, iter_vars, sd, state, defs).per_dim_kind:
                     yield (
                         (
                             f"{sd.name}.{state.label}: the {kind_of_index} index {read} of {memlet.data}[{memlet.subset}] "

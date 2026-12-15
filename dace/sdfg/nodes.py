@@ -1878,6 +1878,11 @@ class LibraryNode(CodeNode):
                 return dims
         return None
 
+    def numbers_operand_dimensions(self) -> bool:
+        """Whether the node numbers the dimensions of an operand subset in properties, which a dimension prepended to
+        the subset (``MoveArrayOutOfKernel``) shifts: such a node is expanded before it."""
+        return self.operand_subsets == "exact"
+
     def rebind_operand(self, connector: str, dims: list[int]) -> None:
         """Called once ``connector`` reads a subset whose dimensions ``dims`` (:meth:`operand_dims`) were the operand's
         own: a property numbering the operand's dimensions moves with them."""

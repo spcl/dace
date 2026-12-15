@@ -769,10 +769,10 @@ def bind_extent_symbols(desc: dt.Array, bounds: list[ExtentBound]) -> None:
 
 
 def expand_exact_operand_nodes(owner: SDFG, name: str) -> None:
-    """Expand each library node with ``name`` an operand it reads as every dimension of the subset: the lift prefixes
+    """Expand each library node with ``name`` an operand it numbers the dimensions of: the lift prefixes
     that subset with the kernel's dimensions, which a nest of the expansion takes as one slice instead."""
     for state in owner.states():
-        for node in [n for n in state.nodes() if isinstance(n, nodes.LibraryNode) and n.operand_subsets == "exact"]:
+        for node in [n for n in state.nodes() if isinstance(n, nodes.LibraryNode) and n.numbers_operand_dimensions()]:
             if any(edge.data.data == name for edge in state.all_edges(node)):
                 node.expand(owner, state)
 

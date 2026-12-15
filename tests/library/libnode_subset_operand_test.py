@@ -66,6 +66,11 @@ def tensordot_strided(A: dace.float64[L, 2 * M, K], B: dace.float64[K, N], C: da
 
 
 @dace.program
+def tensordot_dropped_unit(W: dace.float64[M, M, 3], B: dace.float64[M, N], C: dace.float64[M, N]):
+    C[:] = np.tensordot(W[:, :, 1], B, axes=([0], [0]))
+
+
+@dace.program
 def inv_strided(A: dace.float64[2 * M, 2 * M], C: dace.float64[M, M]):
     C[:] = np.linalg.inv(A[::2, 1::2])
 
@@ -174,3 +179,20 @@ def test_the_gpu_canonical_form_reads_the_slice(prog):
     offload_to_gpu(sdfg)
     finalize_for_target(sdfg, "gpu", validate=True)
     check(prog, sdfg, device=True)
+
+
+# Reproducer: the frontend read the slice W[:, :, 1] in the View's place without telling TensorDot its modes (ault 938830)
+def test_a_dropped_unit_dimension_is_not_a_mode_of_the_tensordot_operand():
+    sdfg = tensordot_dropped_unit.to_sdfg(simplify=True)
+    sdfg.validate()
+    assert not views(sdfg)
+    check(tensordot_dropped_unit, sdfg)
+
+
+if __name__ == "__main__":
+    for prog in SUBSET_PROGRAMS:
+        test_a_library_node_reads_the_slice_without_a_view(prog)
+        test_the_canonical_form_reads_the_slice_without_a_view(prog)
+    test_a_unit_row_is_read_without_a_view()
+    test_a_dropped_unit_dimension_is_not_a_mode_of_the_tensordot_operand()
+    # GPU: test_the_gpu_canonical_form_reads_the_slice needs a device
