@@ -83,8 +83,8 @@ def single_element_copy(node, state, sdfg):
 def _leading_dimensions(node, state, sdfg):
     """The row strides of the row-major input and output, which BLAS takes as their leading dimensions, or ``None``
     if a row is not contiguous (a vendor transpose cannot read it; the pure expansion can)."""
-    in_desc, in_shape, in_strides = _get_transpose_input(node, state, sdfg)[1:]
-    out_desc, out_shape, out_strides = _get_transpose_output(node, state, sdfg)[1:]
+    _, in_desc, in_shape, in_strides = _get_transpose_input(node, state, sdfg)
+    _, out_desc, out_shape, out_strides = _get_transpose_output(node, state, sdfg)
     if in_strides[1] != 1 or out_strides[1] != 1:
         return None
     source = blas_helpers.Operand(in_desc, in_shape, in_strides)

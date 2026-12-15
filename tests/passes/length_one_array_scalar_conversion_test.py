@@ -14,6 +14,8 @@ import pytest
 
 import dace
 import dace.data as dd
+from dace.properties import CodeBlock
+from dace.sdfg.state import ConditionalBlock, ControlFlowRegion
 from dace.transformation.passes import (
     ConvertLengthOneArraysToScalars,
     ConvertScalarsToLengthOneArrays,
@@ -558,6 +560,60 @@ def test_other_subset_of_untouched_side_survives(inverse):
     assert a[0] == b[1] and a[1] == b[0]
 
 
+def conditional_write(sdfg: dace.SDFG, subset: str) -> None:
+    """``if c > 0: x = 1``: the write does not dominate the copy-out."""
+    guard = ConditionalBlock("guard")
+    sdfg.add_node(guard, is_start_block=True)
+    branch = ControlFlowRegion("write", sdfg=sdfg)
+    guard.add_branch(CodeBlock("c > 0.0"), branch)
+    state = branch.add_state("write", is_start_block=True)
+    tasklet = state.add_tasklet("t", {}, {"o"}, "o = 1.0")
+    state.add_edge(tasklet, "o", state.add_write("x"), None, dace.Memlet(subset))
+
+
+def assert_copied_in(sdfg: dace.SDFG, source: str) -> None:
+    copyin = next(s for s in sdfg.states() if s.label.startswith("stage_copyin"))
+    assert source in [n.data for n in copyin.source_nodes()]
+
+
+def test_conditional_write_keeps_the_value_on_the_path_that_does_not_write():
+    sdfg = dace.SDFG("staged_conditional_write")
+    sdfg.add_scalar("c", dace.float64)
+    sdfg.add_array("x", [1], dace.float64)
+    conditional_write(sdfg, "x[0]")
+
+    ConvertLengthOneArraysToScalars(preserve_abi=True).apply_pass(sdfg, {})
+    assert_copied_in(sdfg, "x")
+
+    x = np.array([5.0])
+    sdfg(c=-1.0, x=x)
+    assert x[0] == 5.0
+    sdfg(c=1.0, x=x)
+    assert x[0] == 1.0
+
+
+def test_arrayized_conditional_write_keeps_the_value_on_the_path_that_does_not_write():
+    inner = dace.SDFG("arrayized_conditional_write_inner")
+    inner.add_scalar("c", dace.float64)
+    inner.add_scalar("x", dace.float64)
+    conditional_write(inner, "x")
+
+    ConvertScalarsToLengthOneArrays(preserve_abi=True).apply_pass(inner, {})
+    assert_copied_in(inner, "x")
+
+    sdfg = dace.SDFG("arrayized_conditional_write")
+    sdfg.add_scalar("c", dace.float64)
+    sdfg.add_array("x", [1], dace.float64)
+    state = sdfg.add_state("call")
+    call = state.add_nested_sdfg(inner, {"c": None}, {"x": None})
+    state.add_edge(state.add_read("c"), None, call, "c", dace.Memlet("c"))
+    state.add_edge(call, "x", state.add_write("x"), None, dace.Memlet("x[0]"))
+
+    x = np.array([5.0])
+    sdfg(c=-1.0, x=x)
+    assert x[0] == 5.0
+
+
 def test_folded_zero_index_on_interstate_edge_is_stripped():
     """``p[1 - 1]`` (an offset-specialized Fortran index) on an interstate edge collapses to the staged
     scalar; a leftover ``scal_p[1 - 1]`` subscripts a scalar and fails to compile."""
@@ -901,3 +957,5 @@ if __name__ == "__main__":
     test_a_heap_length_one_array_becomes_a_stack_scalar()
     test_a_conditionally_written_output_keeps_its_value_when_the_branch_is_skipped()
     test_a_kernel_local_buffer_tied_to_its_map_by_empty_memlets_becomes_a_scalar()
+    test_conditional_write_keeps_the_value_on_the_path_that_does_not_write()
+    test_arrayized_conditional_write_keeps_the_value_on_the_path_that_does_not_write()

@@ -22,8 +22,8 @@ Staging one non-transient means:
 * the signature descriptor ``alpha`` (a length-1 ``Array``) is KEPT,
 * a fresh transient ``Scalar`` ``scal_alpha`` is introduced and every body reference to ``alpha`` is
   repointed to it,
-* a copy-IN ``scal_alpha = alpha[0]`` is prepended in a new start state (if ``alpha`` is read or written:
-  a write the body may skip must leave the caller's value for the copy-out),
+* a copy-IN ``scal_alpha = alpha[0]`` is prepended in a new start state (only if ``alpha`` is read or
+  written: the copy-out reads the old value on a path that does not write),
 * a copy-OUT ``alpha[0] = scal_alpha`` is appended in a new sink state (only if ``alpha`` is written).
 
 The whole SDFG body then computes on the plain scalar while the signature is unchanged. The inverse
@@ -135,6 +135,7 @@ class ScalarRefRewriter(ast.NodeTransformer):
 
     def visit_Subscript(self, node: ast.Subscript):
         index = node.slice.value if isinstance(node.slice, ast.Index) else node.slice
+        indices = index.elts if isinstance(index, ast.Tuple) else [index]
         if (
             isinstance(node.value, ast.Name)
             and node.value.id in self.rename

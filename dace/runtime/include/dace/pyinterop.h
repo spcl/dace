@@ -49,19 +49,30 @@ class range {
 
 typedef void *pyobject;
 
-// Sympy functions. The return type follows ``std::common_type`` (matching the lowercase ``min``/``max``
-// templates) so the result is never narrowed to the first argument's type; operand kinds must not mix
-// (``_dace_minmax_same_kind`` in math.h).
-// constexpr: the ``<array>_idx`` index helpers are constexpr, and a stride may take a Min or Max.
+// Floating-point for Min/Max: the built-in types and dace::float16.
+template <typename T>
+inline constexpr bool dace_is_float_v = std::is_floating_point_v<T> || std::is_same_v<T, dace::float16>;
+
+// Sympy functions
+// Min/Max compare in the common type: the first argument's type would wrap Max(1, N) on an int64 N
+// and round Min(h, 1e-20) to half.
+// Signed and unsigned may not mix either (_dace_minmax_same_kind in math.h). constexpr: the
+// ``<array>_idx`` index helpers are constexpr, and a stride may take a Min or Max.
 template <typename U, typename... T>
-static DACE_CONSTEXPR DACE_HDFI typename std::common_type<U, T...>::type Min(U val, T... vals) {
-  static_assert(_dace_minmax_same_kind<U, T...>::value, _DACE_MINMAX_MIXED_MSG);
-  return min(val, vals...);
+static DACE_CONSTEXPR DACE_HDFI auto Min(U val, T... vals) {
+    static_assert(((dace_is_float_v<U> == dace_is_float_v<T>) && ...),
+                  "Min: integer and floating-point arguments mixed; cast them to one type, e.g. Min(x, 1.0)");
+    static_assert(_dace_minmax_same_kind<U, T...>::value, _DACE_MINMAX_MIXED_MSG);
+    using R = typename std::common_type<U, T...>::type;
+    return min(R(val), R(vals)...);
 }
 template <typename U, typename... T>
-static DACE_CONSTEXPR DACE_HDFI typename std::common_type<U, T...>::type Max(U val, T... vals) {
-  static_assert(_dace_minmax_same_kind<U, T...>::value, _DACE_MINMAX_MIXED_MSG);
-  return max(val, vals...);
+static DACE_CONSTEXPR DACE_HDFI auto Max(U val, T... vals) {
+    static_assert(((dace_is_float_v<U> == dace_is_float_v<T>) && ...),
+                  "Max: integer and floating-point arguments mixed; cast them to one type, e.g. Max(x, 1.0)");
+    static_assert(_dace_minmax_same_kind<U, T...>::value, _DACE_MINMAX_MIXED_MSG);
+    using R = typename std::common_type<U, T...>::type;
+    return max(R(val), R(vals)...);
 }
 // Deduced, not ``T``: ``abs`` of a complex value is real, so pinning the return to the argument
 // type turns ``Abs(z)`` back into a complex and every comparison on it loses its candidate.

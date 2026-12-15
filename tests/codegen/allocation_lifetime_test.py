@@ -1010,6 +1010,109 @@ def test_view_first_read_by_an_interstate_edge():
     sdfg.generate_code()
 
 
+def test_python_loop_varying_transient():
+    """Loop-local dynamic transient sized by the loop variable allocates and frees inside the loop."""
+    N = dace.symbol("N", positive=True)
+
+    @dace.program
+    def loop_varying(x: dace.float64[N], out: dace.float64[N]):
+        for k in range(1, 4):
+            tmp = np.empty((N + k,), dtype=np.float64)
+            for i in range(N):
+                tmp[i] = x[i] + float(k)
+            for i in range(N):
+                out[i] += tmp[N - 1 - i]
+
+    x = np.arange(4, dtype=np.float64)
+    out = np.zeros(4, dtype=np.float64)
+    loop_varying(x, out)
+    expected = sum(x[::-1] + k for k in range(1, 4))
+    assert np.allclose(out, expected)
+
+
+def test_python_branch_in_loop_transient():
+    """Branch-local dynamic transient inside a loop allocates and frees inside the taken branch."""
+    N = dace.symbol("N", positive=True)
+
+    @dace.program
+    def branch_in_loop(x: dace.float64[N], flags: dace.int32[4], out: dace.float64[N]):
+        for k in range(4):
+            if flags[k] > 0:
+                n_k = flags[k]
+                tmp = np.empty((n_k,), dtype=np.float64)
+                for i in range(n_k):
+                    tmp[i] = x[i] + float(k)
+                for i in range(n_k):
+                    out[i] += tmp[n_k - 1 - i]
+
+    sdfg = branch_in_loop.to_sdfg(simplify=True)
+    code = sdfg.generate_code()[0].clean_code
+    if_pos = code.index("if ((flags_index > 0))")
+    alloc_pos = code.index("tmp = dace::aligned_new_array")
+    free_pos = code.index("aligned_delete_array(tmp")
+    assert if_pos < alloc_pos < free_pos, code
+
+    x = np.array([1.0, 2.0, 3.0, 4.0], dtype=np.float64)
+    flags = np.array([0, 2, 0, 3], dtype=np.int32)
+    out = np.zeros(4, dtype=np.float64)
+    sdfg(x=x, flags=flags, out=out, N=4)
+    expected = np.zeros(4, dtype=np.float64)
+    for k, n_k in enumerate(flags):
+        if n_k > 0:
+            expected[:n_k] += (x[:n_k] + k)[::-1]
+    assert np.allclose(out, expected)
+
+
+def test_python_branch_sized_transient_after_if_else():
+    """Dynamic transient sized by a variable set in both arms of an if/else allocates after the if/else."""
+    N = dace.symbol("N", positive=True)
+
+    @dace.program
+    def branch_sized(flag: dace.int32, out: dace.float64[1]):
+        if flag > 0:
+            m = N
+        else:
+            m = N + 2
+        buf = np.empty((m,), dtype=np.float64)
+        for i in range(m):
+            buf[i] = float(i)
+        out[0] = buf[m - 1]
+
+    sdfg = branch_sized.to_sdfg(simplify=True)
+    for flag, expected in ((1, 3.0), (0, 5.0)):
+        out = np.zeros(1, dtype=np.float64)
+        sdfg(flag=np.int32(flag), out=out, N=4)
+        assert out[0] == expected
+
+
+def test_python_loop_counted_branch_transient():
+    """Dynamic transient sized by a loop counter and used only in a branch allocates inside the branch."""
+    N = dace.symbol("N", positive=True)
+
+    @dace.program
+    def counted_branch(x: dace.float64[N], out: dace.float64[1]):
+        cnt = 0
+        for i in range(N):
+            if x[i] > 0.0:
+                cnt = cnt + 1
+        if cnt > 0:
+            buf = np.empty((cnt,), dtype=np.float64)
+            for i in range(cnt):
+                buf[i] = float(i + 1)
+            out[0] = buf[cnt - 1]
+        else:
+            out[0] = 0.0
+
+    sdfg = counted_branch.to_sdfg(simplify=True)
+    code = sdfg.generate_code()[0].clean_code
+    assert code.index("if ((cnt > 0))") < code.index("buf = dace::aligned_new_array"), code
+
+    for x, expected in ((np.array([-1.0, 2.0, -3.0, 4.0]), 2.0), (np.array([-1.0, -2.0, -3.0, -4.0]), 0.0)):
+        out = np.zeros(1, dtype=np.float64)
+        sdfg(x=x, out=out, N=4)
+        assert out[0] == expected
+
+
 if __name__ == "__main__":
     test_determine_alloc_scope()
     test_determine_alloc_state()
@@ -1048,3 +1151,7 @@ if __name__ == "__main__":
     test_a_transient_resized_after_its_first_use_is_refused()
     test_container_read_only_from_tasklet_code()
     test_view_first_read_by_an_interstate_edge()
+    test_python_loop_varying_transient()
+    test_python_branch_in_loop_transient()
+    test_python_branch_sized_transient_after_if_else()
+    test_python_loop_counted_branch_transient()
