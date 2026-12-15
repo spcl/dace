@@ -306,8 +306,8 @@ dimensions:
 
 .. _division-modulo:
 
-Division and Modulo Semantics
-^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+Modulo Semantics
+^^^^^^^^^^^^^^^^
 
 Languages disagree on the sign of a remainder. C and Fortran's ``MOD`` truncate the quotient toward zero, so the
 remainder takes the sign of the dividend. Python, NumPy and Fortran's ``MODULO`` floor the quotient, so the remainder

@@ -2722,8 +2722,6 @@ class DaceSympyPrinter(sympy.printing.str.StrPrinter):
         self._settings["full_prec"] = False
 
     def _print_Float(self, expr):
-        # Shortest round-tripping form, always keeping one fractional digit so an
-        # integer-valued float stays floating-point (``5.0``, not ``5``).
         nf = sympy_numeric_fix(expr)
         if not math.isfinite(float(nf)):
             # Beyond a double (Fortran ``HUGE``): sympy's own decimal, not ``inf``
