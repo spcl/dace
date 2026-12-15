@@ -27,10 +27,7 @@ from dace import SDFG, dtypes, properties, symbolic
 from dace.frontend.operations import detect_reduction_type
 from dace.libraries.standard.block_reduce import (
     BLOCK_COLLECTIVE_THREADS,
-    FOLDS,
     add_block_lane_map,
-    block_allreduce_code,
-    block_redop,
     stride_over_lanes,
 )
 from dace.memlet import Memlet
@@ -202,38 +199,36 @@ def reduce_across_block(state: SDFGState, kernel: nodes.MapEntry) -> bool:
     # The comments say what the code does: the block's lanes split one owner iteration, each into its own partial
     lanes.specialization_hint = BLOCK_TILE_HINT
     inner[0].specialization_hint = lane_strided_hint(state, inner[0])
+    lane = lanes.map.params[0]
+    width = lanes.map.range.num_elements()
     for edge in results:
         acc = edge.src
-        dtype = sdfg.arrays[acc.data].dtype
-        ctype = dtype.ctype
-        fold = block_allreduce_code(
-            acc.data,
-            ctype,
-            BLOCK_COLLECTIVE_THREADS,
-            "__in",
-            block_redop(detect_reduction_type(edge.data.wcr), ctype),
-            "__total",
+        # Each lane leaves its partial in its own slot; the Reduce folds the slots onto the owned element
+        partials, _ = sdfg.add_array(
+            f"{acc.data}_partials",
+            [width],
+            sdfg.arrays[acc.data].dtype,
+            storage=dtypes.StorageType.GPU_Shared,
+            transient=True,
+            find_new_name=True,
         )
-        add = FOLDS[detect_reduction_type(edge.data.wcr)].format(a="*__bout", b="__total")
-        tasklet = state.add_tasklet(
-            f"{acc.data}_block_fold",
-            {"__in": dtype},
-            {"__bout": dtypes.pointer(dtype)},
-            f"{ctype} __total;\n{fold}\nif (threadIdx.x == 0) {{ *__bout = {add}; }}",
-            language=dtypes.Language.CPP,
-        )
-        written = copy.deepcopy(edge.data)
-        written.wcr, written.wcr_nonatomic, written.dynamic = None, False, True
+        slots = state.add_access(partials)
         state.remove_edge(edge)
-        # One element of as many dimensions as the accumulated subset (``single_elements``)
-        state.add_edge(acc, None, tasklet, "__in", Memlet.from_array(acc.data, sdfg.arrays[acc.data]))
-        conn = edge.dst_conn.removeprefix("IN_")
+        conn = f"{partials}"
         lanes_exit.add_in_connector(f"IN_{conn}")
         lanes_exit.add_out_connector(f"OUT_{conn}")
-        state.add_edge(tasklet, "__bout", lanes_exit, f"IN_{conn}", written)
-        state.add_edge(lanes_exit, f"OUT_{conn}", exit_node, edge.dst_conn, copy.deepcopy(written))
-        # The block's lane 0 is the element's one writer: a plain update, past the kernel too
-        for out in state.out_edges_by_connector(exit_node, f"OUT_{conn}"):
+        whole = Memlet.from_array(acc.data, sdfg.arrays[acc.data]).subset
+        state.add_edge(acc, None, lanes_exit, f"IN_{conn}", Memlet(data=partials, subset=str(lane), other_subset=whole))
+        state.add_edge(lanes_exit, f"OUT_{conn}", slots, None, Memlet.from_array(partials, sdfg.arrays[partials]))
+        # No identity: the fold starts from the element (``Reduce.folds_onto_output``)
+        fold = state.add_reduce(edge.data.wcr, None, None)
+        state.add_edge(slots, None, fold, None, Memlet.from_array(partials, sdfg.arrays[partials]))
+        # One element of as many dimensions as the accumulated subset (``single_elements``)
+        state.add_edge(
+            fold, None, exit_node, edge.dst_conn, Memlet(data=edge.data.data, subset=copy.deepcopy(edge.data.subset))
+        )
+        # One block per owner iteration is the element's one writer: a plain update, past the kernel too
+        for out in state.out_edges_by_connector(exit_node, edge.dst_conn.replace("IN_", "OUT_", 1)):
             for path_edge in state.memlet_tree(out):
                 path_edge.data.wcr, path_edge.data.wcr_nonatomic = None, False
     return True

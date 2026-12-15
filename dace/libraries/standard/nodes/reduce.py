@@ -1415,12 +1415,12 @@ class ExpandReduceCUDABlockStrided(pm.ExpandTransformation):
     @staticmethod
     def expansion(node: "Reduce", state: SDFGState, sdfg: SDFG):
         from dace.libraries.standard.block_reduce import (
-            BLOCK_COLLECTIVE_THREADS,
             FOLDS,
             NAN_PROPAGATING_FOLDS,
             add_block_lane_map,
             block_redop,
             block_reduce_code,
+            kernel_lanes,
         )
 
         node.validate(sdfg, state)
@@ -1440,7 +1440,9 @@ class ExpandReduceCUDABlockStrided(pm.ExpandTransformation):
         dtype = out_desc.dtype.base_type
         ctype = dtype.ctype
         identity = dtypes.reduction_identity(dtype, redtype)
-        initial = node.identity if node.identity is not None else identity
+        # Without an identity the fold starts from the output (``folds_onto_output``), which lane 0 alone reads
+        initial = "__brout[0]" if node.folds_onto_output() else f"static_cast<{ctype}>({sym2cpp(node.identity)})"
+        lanes = kernel_lanes(node, state)
         nan_propagating = nan_propagating_type(node.wcr) is not None
         redop = block_redop(redtype, ctype, NAN_PROPAGATING_FOLDS if nan_propagating else FOLDS)
 
@@ -1448,13 +1450,13 @@ class ExpandReduceCUDABlockStrided(pm.ExpandTransformation):
         code = block_reduce_code(
             idstr=idstr,
             ctype=ctype,
-            lanes=BLOCK_COLLECTIVE_THREADS,
+            lanes=lanes,
             count_expr=symstr(count),
             element_expr=f"__brin[__bri * ({symstr(stride)})]",
             redop=redop,
             identity=f"static_cast<{ctype}>({sym2cpp(identity)})",
             out_expr="__brout[0]",
-            initial=f"static_cast<{ctype}>({sym2cpp(initial)})",
+            initial=initial,
         )
 
         nsdfg = dace.SDFG(node.label + "_block")
@@ -1468,7 +1470,7 @@ class ExpandReduceCUDABlockStrided(pm.ExpandTransformation):
             code=code,
             language=dace.Language.CPP,
         )
-        entry, exit_node = add_block_lane_map(nstate, node.label + "_block_lanes")
+        entry, exit_node = add_block_lane_map(nstate, node.label + "_block_lanes", lanes)
         # EVERY lane sees the WHOLE run: the map supplies threads, it does not partition the data.
         nstate.add_memlet_path(
             nstate.add_read("_in"),

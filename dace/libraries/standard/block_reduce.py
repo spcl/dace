@@ -317,6 +317,28 @@ def is_lane_map(scope: nodes.Map) -> bool:
     )
 
 
+def kernel_lanes(node: nodes.Node, state: SDFGState) -> int:
+    """The threads of the block the kernel around ``node`` runs, read off its thread-block maps: a collective's lane
+    map must take the same width. A kernel without one takes :data:`BLOCK_COLLECTIVE_THREADS`, which the
+    collective's own lane map then establishes.
+
+    :raises ValueError: When the kernel's thread-block maps disagree on the width.
+    """
+    kernel = state.entry_node(node)
+    while kernel is not None and kernel.map.schedule != dtypes.ScheduleType.GPU_Device:
+        kernel = state.entry_node(kernel)
+    if kernel is None:
+        return BLOCK_COLLECTIVE_THREADS
+    widths = {
+        int(scope.range.num_elements())
+        for _, scope in get_internal_scopes(state, kernel)
+        if scope.schedule == dtypes.ScheduleType.GPU_ThreadBlock
+    }
+    if len(widths) > 1:
+        raise ValueError(f"Kernel {kernel.map.label} holds thread-block maps of widths {sorted(widths)}.")
+    return widths.pop() if widths else BLOCK_COLLECTIVE_THREADS
+
+
 def holds_thread_block_maps(node: nodes.Node, state: SDFGState) -> bool:
     """Whether the kernel around ``node`` already has thread-block maps of its own, other than collectives' lane
     maps: a lane map beside them would give the kernel a second block shape. Another lane map has the same one (a
@@ -422,8 +444,18 @@ def accumulates_beside(node: nodes.LibraryNode, state: SDFGState) -> bool:
         path = [e for e in graph.memlet_path(edge) if e.src in inside and e.dst in inside]
         return (path[0] if reading else path[-1]).data.subset
 
+    def per_lane(graph: SDFGState, node: nodes.Node, scopes) -> bool:
+        """Whether ``node`` sits in a thread-block map: its lanes split the iterations, none repeats another's."""
+        entry = scopes[node]
+        while entry is not None and entry.map.schedule != dtypes.ScheduleType.GPU_Device:
+            if entry.map.schedule in THREAD_LEVEL_SCHEDULES:
+                return True
+            entry = scopes[entry]
+        return False
+
     def accumulates(graph: SDFGState, scope: list[nodes.Node]) -> bool:
         inside, facts = set(scope), graph.sdfg.facts()
+        scopes = graph.scope_dict()
         read: dict[str, list] = {}
         for inner in scope:
             if inner is not node and isinstance(inner, nodes.CodeNode):
@@ -435,7 +467,7 @@ def accumulates_beside(node: nodes.LibraryNode, state: SDFGState) -> bool:
                 accumulates(nested, nested.nodes()) for nested in inner.sdfg.states()
             ):
                 return True
-            if inner is node or isinstance(inner, nodes.MapExit):
+            if inner is node or isinstance(inner, nodes.MapExit) or per_lane(graph, inner, scopes):
                 continue
             if any(edge.data.wcr is not None for edge in graph.out_edges(inner)):
                 return True

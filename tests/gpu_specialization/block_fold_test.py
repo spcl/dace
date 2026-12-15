@@ -9,6 +9,7 @@ import pytest
 import dace
 from dace.codegen import cpf
 from dace.codegen.python.prepare import require_python_tasklets
+from dace.libraries.standard import Reduce
 from dace.transformation.dataflow.map_fusion_vertical import MapFusionVertical
 from dace.transformation.passes.canonicalize.finalize import finalize_for_target, offload_to_gpu
 from dace.transformation.passes.canonicalize.pipeline import canonicalize
@@ -22,6 +23,16 @@ def box_sums(Q: dace.float64[A, H, H, B], W: dace.float64[A, H, H], out: dace.fl
     for k0 in range(A):
         for k3 in range(B):
             out[k0, k3] = 0
+            for j1 in range(H):
+                for j2 in range(H):
+                    out[k0, k3] = out[k0, k3] + src[k0, j1, j2, k3]
+
+
+@dace.program
+def box_sums_onto(Q: dace.float64[A, H, H, B], W: dace.float64[A, H, H], out: dace.float64[A, B]):
+    src = Q * W[:, :, :, None]
+    for k0 in range(A):
+        for k3 in range(B):
             for j1 in range(H):
                 for j2 in range(H):
                     out[k0, k3] = out[k0, k3] + src[k0, j1, j2, k3]
@@ -55,10 +66,12 @@ def offloaded(program) -> dace.SDFG:
 
 
 def folds(sdfg: dace.SDFG) -> list[str]:
+    """The block folds: a ``Reduce`` over the lanes' partials in shared memory."""
     return [
         n.label
         for n, parent in sdfg.all_nodes_recursive()
-        if isinstance(n, dace.nodes.Tasklet) and "_block_fold" in n.label
+        if isinstance(n, Reduce)
+        and parent.sdfg.arrays[parent.in_edges(n)[0].data.data].storage == dace.StorageType.GPU_Shared
     ]
 
 
@@ -72,6 +85,18 @@ def test_a_kernel_storing_its_reduced_operand_keeps_the_per_thread_loop():
     sdfg = offloaded(stored_column_sums)
     assert not folds(sdfg)
     assert cpf.render(sdfg, language="cuda").device_code
+
+
+# Reproducer: OwnerAxesToThreads wrote the block fold as a C++ tasklet of its own (``double __total; ...``), and
+# SplitTasklets parsed it as Python when AutoSpecializeKernels vectorized another kernel of the program.
+def test_the_block_fold_is_a_reduce_and_leaves_no_cpp_tasklet():
+    sdfg = offloaded(box_sums)
+    assert folds(sdfg)
+    assert not [
+        n.label
+        for n, parent in sdfg.all_nodes_recursive()
+        if isinstance(n, dace.nodes.Tasklet) and n.code.language != dace.Language.Python
+    ]
 
 
 @pytest.mark.parametrize("lanes", [True, False])
@@ -99,6 +124,16 @@ def test_a_block_fold_into_a_two_dimensional_output_matches_numpy_on_the_gpu():
 
 
 @pytest.mark.gpu
+def test_a_block_fold_onto_set_values_keeps_them_on_the_gpu():
+    cupy = pytest.importorskip("cupy")
+    rng = np.random.default_rng(2)
+    Q, W = rng.random((3, 20, 20, 50)), rng.random((3, 20, 20))
+    out = cupy.ones((3, 50))
+    offloaded(box_sums_onto)(Q=cupy.asarray(Q), W=cupy.asarray(W), out=out, A=3, H=20, B=50)
+    assert np.allclose(cupy.asnumpy(out), 1 + np.einsum("aijb,aij->ab", Q, W))
+
+
+@pytest.mark.gpu
 def test_a_kernel_storing_its_reduced_operand_matches_numpy_on_the_gpu():
     cupy = pytest.importorskip("cupy")
     rng = np.random.default_rng(1)
@@ -121,8 +156,10 @@ def test_a_tile_program_keeps_the_per_owner_loop_instead_of_a_cpp_block_fold():
 if __name__ == "__main__":
     test_a_block_fold_into_a_two_dimensional_output_reads_its_whole_accumulator()
     test_a_kernel_storing_its_reduced_operand_keeps_the_per_thread_loop()
+    test_the_block_fold_is_a_reduce_and_leaves_no_cpp_tasklet()
     test_a_kernel_fuses_into_another_only_if_both_or_neither_split_into_lanes(True)
     test_a_kernel_fuses_into_another_only_if_both_or_neither_split_into_lanes(False)
     test_a_block_fold_into_a_two_dimensional_output_matches_numpy_on_the_gpu()
+    test_a_block_fold_onto_set_values_keeps_them_on_the_gpu()
     test_a_kernel_storing_its_reduced_operand_matches_numpy_on_the_gpu()
     test_a_tile_program_keeps_the_per_owner_loop_instead_of_a_cpp_block_fold()

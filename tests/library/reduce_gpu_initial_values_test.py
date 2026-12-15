@@ -108,6 +108,18 @@ def test_gpuauto_empty_reduction_returns_seed(name, wcr, initial):
     np.testing.assert_array_equal(out.get(), [initial])
 
 
+# Reproducer: without an identity a Reduce folds onto its output (``folds_onto_output``), but the block-strided
+# lowering seeded the fold with the op's identity and overwrote the output: 6 instead of 4 + 1 + 2 + 3.
+@pytest.mark.gpu
+def test_block_strided_without_identity_folds_onto_the_output():
+    import cupy
+
+    sut = symbolic_reduce_sdfg("block_onto_output", "lambda a, b: a + b", dace.float64, None, "CUDA (block strided)")
+    out = cupy.full(1, 4.0)
+    sut(A=cupy.asarray([1.0, 2.0, 3.0]), B=out, N=3)
+    np.testing.assert_array_equal(out.get(), [10.0])
+
+
 if __name__ == "__main__":
     for case in BLOCK_CASES:
         test_block_strided_seed_is_included_once(*case)
@@ -116,3 +128,4 @@ if __name__ == "__main__":
         test_gpuauto_empty_reduction_returns_seed(*gpu_case)
         for shape, axes, wants in PARTIAL_CASES:
             test_gpuauto_partial_reductions_seed_each_output_once(*gpu_case, shape, axes, wants)
+    test_block_strided_without_identity_folds_onto_the_output()
