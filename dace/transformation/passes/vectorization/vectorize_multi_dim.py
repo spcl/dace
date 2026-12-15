@@ -1147,7 +1147,8 @@ class VectorizeMultiDim(ppl.Pipeline):
         host = (dace.dtypes.StorageType.CPU_Heap, dace.dtypes.StorageType.Default, dace.dtypes.StorageType.Register)
         for state in sdfg.states():
             for node in state.nodes():
-                if not isinstance(node, Reduce):
+                # One inside a kernel's map is device code already: a device schedule would nest a kernel in it
+                if not isinstance(node, Reduce) or state.entry_node(node) is not None:
                     continue
                 node.schedule = dace.dtypes.ScheduleType.GPU_Device
                 for e in state.in_edges(node):
