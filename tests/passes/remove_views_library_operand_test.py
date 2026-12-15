@@ -116,8 +116,9 @@ def test_tensordot_keeps_a_view_that_drops_a_dimension():
     assert views(sdfg) == ["bv"]
 
 
-def test_matmul_keeps_a_view_with_a_unit_row():
-    """A 1 x K View of ``A[2]`` is a matrix; MatMul would squeeze the subset into a vector, so the View stays."""
+def test_matmul_reads_a_unit_row_in_place_of_its_view():
+    """A 1 x K View of ``A[2]`` is a matrix: MatMul keeps the unit dimension of the subset ``A[2, 0:K]`` it needs, so the
+    View goes."""
     sdfg = dace.SDFG("rv_libop_matmul_unit_row")
     sdfg.add_array("A", [M, K], dace.float64)
     sdfg.add_array("B", [K, N], dace.float64)
@@ -132,7 +133,11 @@ def test_matmul_keeps_a_view_with_a_unit_row():
     state.add_edge(state.add_read("B"), None, mm, "_b", dace.Memlet(f"B[0:{K}, 0:{N}]"))
     state.add_edge(mm, "_c", state.add_write("C"), None, dace.Memlet(f"C[0:1, 0:{N}]"))
     RemoveViews().apply_pass(sdfg, {})
-    assert views(sdfg) == ["av"]
+    assert not views(sdfg)
+    rng = np.random.default_rng(6)
+    A, B, C = rng.random((M, K)), rng.random((K, N)), np.zeros((1, N))
+    sdfg(A=A, B=B, C=C)
+    assert np.allclose(C[0], A[2] @ B)
 
 
 # Reproducer: Extents compared by value at every view and transient removal site; counterexamples fixed;... (cc45541710)

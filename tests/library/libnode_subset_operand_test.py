@@ -147,10 +147,10 @@ def test_the_canonical_form_reads_the_slice_without_a_view(prog):
     check(prog, sdfg)
 
 
-def test_a_unit_row_keeps_its_view():
-    """``A[2:3, :]`` is a 1 x K matrix; read as a subset, MatMul would squeeze it into a vector. The View stays."""
+def test_a_unit_row_is_read_without_a_view():
+    """``A[2:3, :]`` is a 1 x K matrix: the node keeps the unit dimension its operand needs, so no View stands."""
     sdfg = gemm_unit_row.to_sdfg(simplify=True)
-    assert views(sdfg)
+    assert not views(sdfg)
     check(gemm_unit_row, sdfg)
 
 
