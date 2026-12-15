@@ -16,6 +16,8 @@ Implementations:
 - ``CUDA`` -- ``gpucub::DeviceRadixSort::SortKeys``. Uses scratch allocated via
   ``gpuMalloc`` once per call; for the scatter-guard use case the sort runs at
   most once per scatter so the allocation cost is acceptable.
+- ``CUDA (block)`` -- one thread block sorts a literal number of keys inside a kernel with
+  ``gpucub::BlockRadixSort`` (at most :data:`MAX_BLOCK_SORT_KEYS`).
 - ``pure`` -- a ``std::sort`` C++ tasklet. Used as a portable fallback when neither
   CPU nor CUDA expansion is selectable (e.g. FPGA backends), and as the default
   ``Auto`` choice if no GPU storage is detected.
@@ -24,10 +26,14 @@ The output buffer must have the same shape and dtype as the input buffer; both m
 be 1-D contiguous integer arrays.
 """
 
+import numpy as np
+
 import dace
 from dace import library, nodes, symbolic
 from dace.codegen.common import global_code_id, sym2cpp
 from dace.libraries.sort import environments
+from dace.libraries.standard import block_reduce
+from dace.libraries.standard.block_reduce import BLOCK_COLLECTIVE_THREADS, block_tasklet_sdfg
 from dace.optionals import required
 from dace.symbolic import as_expr
 from dace.transformation.transformation import ExpandTransformation
@@ -218,6 +224,65 @@ class ExpandCUDA(ExpandTransformation):
         )
 
 
+#: Keys each thread of the block holds in ``gpucub::BlockRadixSort``.
+BLOCK_SORT_ITEMS_PER_THREAD = 8
+#: The most keys one block sorts: its shared scratch grows with it.
+MAX_BLOCK_SORT_KEYS = BLOCK_COLLECTIVE_THREADS * BLOCK_SORT_ITEMS_PER_THREAD
+
+
+def block_refusal(node: "IntegerSort", state: dace.SDFGState, sdfg: dace.SDFG) -> str | None:
+    """Why the block lowering cannot take ``node``, or ``None``: the keys are a literal count one block holds."""
+    in_edges = [e for e in state.in_edges(node) if e.dst_conn == INPUT_CONNECTOR_NAME]
+    count = symbolic.pystr_to_symbolic(required(in_edges[0].data.subset).num_elements())
+    if not count.is_number:
+        return "its key count is not a literal"
+    if not 1 <= int(count) <= MAX_BLOCK_SORT_KEYS:
+        return f"{count} keys are not between 1 and the {MAX_BLOCK_SORT_KEYS} one block sorts"
+    return None
+
+
+@library.expansion
+class ExpandCUDABlock(ExpandTransformation):
+    """One thread block sorts the keys inside a kernel: every thread loads its run of keys (the lanes past the end
+    take the largest key, which sorts last), ``gpucub::BlockRadixSort`` sorts them across the block, and every thread
+    stores its run. The input may be the output buffer: all loads precede the sort's barriers."""
+
+    environments = [environments.BlockCollectives]
+    runs_inside_kernel = True
+
+    @staticmethod
+    def expansion(node: "IntegerSort", state: dace.SDFGState, sdfg: dace.SDFG) -> dace.SDFG:
+        in_desc, _out_desc, _in_name, _out_name = _validate_inputs_and_outputs(node, state, sdfg)
+        reason = block_refusal(node, state, sdfg)
+        if reason is not None:
+            raise NotImplementedError(f"{node.label}: no thread-block lowering, {reason}")
+        count = int(symbolic.pystr_to_symbolic(_resolve_length(node, state, sdfg)))
+        ctype, items = in_desc.dtype.ctype, BLOCK_SORT_ITEMS_PER_THREAD
+        largest = f"{np.iinfo(in_desc.dtype.type).max}{'U' if np.dtype(in_desc.dtype.type).kind == 'u' else ''}LL"
+
+        def code(arrays: dict[str, dace.data.Data]) -> str:
+            read = f"__b{INPUT_CONNECTOR_NAME}[__g * ({sym2cpp(arrays[INPUT_CONNECTOR_NAME].strides[-1])})]"
+            write = f"__b{OUTPUT_CONNECTOR_NAME}[__g * ({sym2cpp(arrays[OUTPUT_CONNECTOR_NAME].strides[-1])})]"
+            return f"""{{
+    typedef gpucub::BlockRadixSort<{ctype}, {BLOCK_COLLECTIVE_THREADS}, {items}> __is_sort_t;
+    __shared__ typename __is_sort_t::TempStorage __is_storage;
+    {ctype} __is_keys[{items}];
+    for (int __k = 0; __k < {items}; ++__k) {{
+        const long __g = (long)threadIdx.x * {items} + __k;
+        __is_keys[__k] = __g < {count} ? {read} : ({ctype}){largest};
+    }}
+    __is_sort_t(__is_storage).Sort(__is_keys);
+    for (int __k = 0; __k < {items}; ++__k) {{
+        const long __g = (long)threadIdx.x * {items} + __k;
+        if (__g < {count}) {write} = __is_keys[__k];
+    }}
+    __syncthreads();
+}}
+"""
+
+        return block_tasklet_sdfg(node, state, sdfg, code)
+
+
 @library.node
 class IntegerSort(nodes.LibraryNode):
     """Sort a 1-D integer array ascending.
@@ -231,6 +296,8 @@ class IntegerSort(nodes.LibraryNode):
 
     - ``'CPU'`` -- ska_sort (vendored, fast MSD radix). Default on host.
     - ``'CUDA'`` -- ``gpucub::DeviceRadixSort::SortKeys`` (memory-bandwidth bound on GPU).
+    - ``'CUDA (block)'`` -- ``gpucub::BlockRadixSort`` by one thread block inside a kernel, for a literal key count
+      of at most :data:`MAX_BLOCK_SORT_KEYS`.
     - ``'isocpp'`` -- ``std::sort`` under ``std::execution::par_unseq``, portable.
 
     The libnode is contractually pure: it neither aliases the input/output buffers
@@ -241,7 +308,7 @@ class IntegerSort(nodes.LibraryNode):
     INPUT_CONNECTOR_NAME = INPUT_CONNECTOR_NAME
     OUTPUT_CONNECTOR_NAME = OUTPUT_CONNECTOR_NAME
 
-    implementations = {"CPU": ExpandCPU, "CUDA": ExpandCUDA, "isocpp": ExpandISOCpp}
+    implementations = {"CPU": ExpandCPU, "CUDA": ExpandCUDA, "CUDA (block)": ExpandCUDABlock, "isocpp": ExpandISOCpp}
     default_implementation = "CPU"
 
     def __init__(self, name: str = "IntegerSort", *args, **kwargs):
@@ -250,3 +317,6 @@ class IntegerSort(nodes.LibraryNode):
     def validate(self, sdfg: dace.SDFG, state: dace.SDFGState):
         """Verify wiring + dtypes; called from each expansion's helper."""
         _validate_inputs_and_outputs(self, state, sdfg)
+
+
+block_reduce.BLOCK_REFUSALS[IntegerSort] = block_refusal
