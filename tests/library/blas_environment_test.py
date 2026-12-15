@@ -194,6 +194,32 @@ def test_a_finalized_program_gives_openblas_its_thread_count_back():
     assert library.openblas_get_num_threads() == before, "the program's exit left OpenBLAS at its pinned count"
 
 
+def pinned_gemm_program():
+    prev = Gemm.default_implementation
+    Gemm.default_implementation = "OpenBLAS"
+    try:
+
+        @dace.program
+        def lingering_gemm(A: dace.float64[32, 24], B: dace.float64[24, 16]):
+            return A @ B
+
+        return lingering_gemm.to_sdfg().compile()
+    finally:
+        Gemm.default_implementation = prev
+
+
+# Reproducer: a program exiting late (garbage-collected) overwrote the count another program or the host had set since
+def test_a_program_exiting_late_leaves_the_thread_count_set_since_its_pin():
+    assert _openmp_runtime_loadable(), "OpenMP runtime (libomp/libgomp) not loadable"
+    lingering = pinned_gemm_program()
+    lingering(A=np.random.rand(32, 24), B=np.random.rand(24, 16))
+    library = mapped_openblas()
+    since = 2 if library.openblas_get_num_procs() != 2 else 3
+    library.openblas_set_num_threads(since)
+    lingering.finalize()
+    assert library.openblas_get_num_threads() == since, "the late exit gave back the count from before its own pin"
+
+
 if __name__ == "__main__":
     test_some_blas_environment_detected_when_a_blas_is_present()
     test_openblas_single_library_is_detected()
@@ -201,3 +227,4 @@ if __name__ == "__main__":
     test_gemm_compiles_and_runs_through_openblas()
     test_a_program_using_openblas_defers_its_threads_to_openmp()
     test_a_finalized_program_gives_openblas_its_thread_count_back()
+    test_a_program_exiting_late_leaves_the_thread_count_set_since_its_pin()

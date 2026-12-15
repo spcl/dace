@@ -37,8 +37,10 @@ inline int DeferOpenBlasThreadsToOpenMP() {
   return 0;
 }
 
+// Only a count still at the pin is ours to give back: another program, or the host, that set its own count since
+// keeps it, however late this program exits.
 inline void RestoreOpenBlasThreads(int before) {
-  if (before > 0) {
+  if (before > 0 && openblas_get_num_threads() == 1) {
     openblas_set_num_threads(before);
   }
 }
