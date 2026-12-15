@@ -51,7 +51,6 @@ import sympy
 from dace import SDFG, Memlet, SDFGState, config, dtypes, properties, subsets, symbolic
 from dace import data as dt
 from dace.frontend.python import astutils
-from dace.libraries.standard.nodes.reduce import Reduce
 from dace.ordered import OrderedSet
 from dace.sdfg import graph as gr
 from dace.sdfg import nodes as nd
@@ -842,17 +841,6 @@ class RemoveViews(ppl.Pass):
         return operands
 
     @staticmethod
-    def _is_reduce_output_slice(sdfg: SDFG, state: SDFGState, vnode: nd.AccessNode, viewed_node: nd.AccessNode) -> bool:
-        """True if ``vnode`` is only the output of Reduce nodes and views a slice of the same rank: a Reduce reads its
-        output extent off the memlet, so writing the slice directly reshapes nothing. Kept, the View blocks
-        ``MapReduceFusion``, which cannot initialize a View, and the reduced operand stays a full-size transient."""
-        if any(isinstance(e.dst, nd.LibraryNode) for e in state.out_edges(vnode)):
-            return False
-        if not all(isinstance(e.src, Reduce) for e in state.in_edges(vnode) if isinstance(e.src, nd.LibraryNode)):
-            return False
-        return len(sdfg.arrays[vnode.data].shape) == len(sdfg.arrays[viewed_node.data].shape)
-
-    @staticmethod
     def _binds_nested_sdfg(state: SDFGState, vnode: nd.AccessNode, is_viewed_src: bool) -> bool:
         """True if a memlet tree from ``vnode`` away from the viewed array ends at a nested SDFG connector."""
         edges = state.out_edges(vnode) if is_viewed_src else state.in_edges(vnode)
@@ -893,11 +881,9 @@ class RemoveViews(ppl.Pass):
             # operand's shape until expansion (scattering_self_energies: ``G[k, E-w, neigh] @ dH[a, b, i]``).
             operands = self.library_node_operands(state, vnode, vdesc, adesc, viewed_subset)
             if operands is None:
-                if not self._is_reduce_output_slice(sdfg, state, vnode, viewed_node):
-                    if _DEBUGPRINT:
-                        print(f'[{_PASS}]   "{vnode.data}": library-node operand -- skipping')
-                    continue
-                operands = []
+                if _DEBUGPRINT:
+                    print(f'[{_PASS}]   "{vnode.data}": library-node operand -- skipping')
+                continue
 
             # A nested SDFG's connector descriptor IS the container it is bound to (No-View). Binding it to the
             # viewed array instead would need the nested SDFG's descriptor and accesses rewritten.
