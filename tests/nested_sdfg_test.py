@@ -1,12 +1,30 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
 import os
 import tempfile
+from unittest import mock
 
 import numpy as np
 
 import dace as dp
 from dace.memlet import Memlet
 from dace.sdfg import SDFG, dealias
+
+
+def test_integrate_without_connector_views_skips_view_scan() -> None:
+    outer = SDFG("outer_without_views")
+    outer_state = outer.add_state()
+
+    inner = SDFG("inner_without_views")
+    inner.add_scalar("tmp", dp.float32, transient=True)
+    inner_state = inner.add_state()
+    tasklet = inner_state.add_tasklet("initialize", {}, {"out"}, "out = 1")
+    inner_state.add_edge(tasklet, "out", inner_state.add_write("tmp"), None, Memlet("tmp[0]"))
+    outer_state.add_nested_sdfg(inner, {}, {})
+
+    with mock.patch.object(inner_state, "data_nodes", wraps=inner_state.data_nodes) as data_nodes:
+        dealias.integrate_nested_sdfg(inner)
+        data_nodes.assert_not_called()
+    outer.validate()
 
 
 def test():
@@ -241,6 +259,7 @@ def test_symbol_mapping_folded_in_memory_and_external():
 
 
 if __name__ == "__main__":
+    test_integrate_without_connector_views_skips_view_scan()
     test()
     test_external_nsdfg()
     test_symbol_mapping_folded_in_memory_and_external()
