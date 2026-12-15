@@ -309,10 +309,9 @@ dimensions:
 Integer Division and Modulo Semantics
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
-Programming languages disagree on how integer division rounds when operands have opposite signs, and therefore on the
-sign of the remainder (since ``q * b + r == a``). C/C++ and Fortran's ``/`` and ``MOD`` truncate the quotient toward
-zero, so the remainder takes the sign of the dividend. Python, NumPy, and Fortran's ``MODULO`` floor the quotient
-toward negative infinity, so the remainder takes the sign of the divisor:
+Programming languages disagree on how integer division rounds when operands have opposite signs.
+C/C++ and Fortran's ``/`` and ``MOD`` truncate the quotient toward zero. Python, NumPy, and Fortran's 
+``MODULO`` floor the quotient toward negative infinity:
 
 +--------------+------------------+----------------------+-------+--------+--------+---------+
 | Language     | Operation        | Rounding             | 7, 3  | -7, 3  | 7, -3  | -7, -3  |
@@ -332,10 +331,9 @@ toward negative infinity, so the remainder takes the sign of the divisor:
 |              | ``a % b``        | toward -inf (floor)  | ``1`` | ``2``  | ``-2`` | ``-1``  |
 +--------------+------------------+----------------------+-------+--------+--------+---------+
 
-Both conventions agree whenever the dividend is nonnegative and the divisor is positive (and, for division, also when
-the dividend is nonpositive and the divisor is negative). Because SDFGs can be constructed by different frontends,
-manipulated symbolically with SymPy, or built directly through the Python API, bare ``//`` and ``%`` have different
-meanings depending on where they are written:
+Both conventions agree whenever the dividend is nonnegative and the divisor is positive. Because SDFGs 
+can be constructed by different frontends, manipulated symbolically with SymPy, or built directly 
+through the Python API, bare ``//`` and ``%`` have different meanings depending on where they are written:
 
 +-------------------------------------------+----------------------------+-------------------------+
 | Context                                   | Bare ``a // b``            | Bare ``a % b``          |
