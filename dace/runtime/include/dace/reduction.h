@@ -1,4 +1,4 @@
-// Copyright 2019-2021 ETH Zurich and the DaCe authors. All rights reserved.
+// Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
 #ifndef __DACE_REDUCTION_H
 #define __DACE_REDUCTION_H
 
@@ -14,10 +14,6 @@
 #include "vector.h"
 
 #if defined(__CUDACC__) || defined(__HIPCC__)
-// Which CUB this is, and whether it is reachable at all, is answered once in gpucub.cuh. Asking for
-// <cub/cub.cuh> here instead selected the vendored NVIDIA copy on every HIP build, where the header
-// is not visible -- and that copy needs cuda.h.
-#include "cuda/gpucub.cuh"
 // CUDA only: cub's iterators are deprecated in favor of thrust's (CCCL 2.8+ warns). On HIP,
 // hipCUB's DeviceReduce requires an iterator with the std::random_access_iterator_tag category,
 // which thrust::transform_iterator does not report, so it fails to compile there instead.
@@ -27,6 +23,13 @@
 #include <thrust/iterator/transform_iterator.h>
 #define DACE_THRUST_ITERATORS
 #endif
+#endif
+// cub is the heaviest header of a CUDA unit, so only the code that names it includes it: the iterators below when
+// thrust is absent, and any generated code that uses ``gpucub::`` (the code generator adds cuda/gpucub.cuh then).
+// Which CUB this is, and whether it is reachable at all, is answered once in gpucub.cuh: asking for <cub/cub.cuh>
+// here instead selected the vendored NVIDIA copy on every HIP build, where it needs cuda.h.
+#ifndef DACE_THRUST_ITERATORS
+#include "cuda/gpucub.cuh"
 #endif
 #endif
 

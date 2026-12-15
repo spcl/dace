@@ -1,6 +1,7 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
 import ctypes
 import functools
+import re
 import warnings
 from collections.abc import Callable
 from io import StringIO
@@ -3135,6 +3136,10 @@ DEFAULT_STREAM_CREATE = (
 DEFAULT_STREAM_DESTROY = "DACE_GPU_CHECK({backend}StreamDestroy(__state->gpu_context->internal_streams[i]))"
 
 
+#: A use of cub under the name the code generator writes (``gpucub::``) or its own.
+GPUCUB_USE = re.compile(r"(?<![\w:])(?:gpucub|cub)::")
+
+
 def gpu_runtime_code(
     frame,
     sdfg: SDFG,
@@ -3194,10 +3199,12 @@ def gpu_runtime_code(
     DACE_GPU_CHECK({backend}MemPoolSetAttribute(__dace_mempool, {backend}MemPoolAttrReleaseThreshold, &__dace_mempool_release_threshold));
 """.format(backend=backend, poolcfg_threshold=("UINT64_MAX" if poolcfg == -1 else poolcfg))
 
+    # dace.h leaves cub out (nvcc spends about half of a unit's time in it): a unit that names it includes it here.
+    uses_cub = GPUCUB_USE.search(f"{fileheader.getvalue()}\n{globalcode}\n{localcode}")
     return """
 #include <{backend_header}>
 #include <dace/dace.h>
-
+{gpucub_include}
 {file_header}
 
 DACE_EXPORTED int __dace_init_{target}({sdfg_state_name} *__state{params});
@@ -3325,6 +3332,7 @@ void __dace_gpu_set_all_streams({sdfg_state_name} *__state, gpuStream_t stream)
         other_globalcode=globalcode,
         localcode=localcode,
         file_header=fileheader.getvalue(),
+        gpucub_include="#include <dace/cuda/gpucub.cuh>\n" if uses_cub else "",
         nstreams=nstreams,
         nevents=nevents,
         backend=backend,

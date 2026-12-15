@@ -1692,12 +1692,14 @@ NAMED_HEADERS: dict[str, re.Pattern[str]] = {
     "<hip/hip_bf16.h>": re.compile(r"\b(?:__hip_bfloat16|hip_bfloat16)\b"),
     "<cuda_bf16.h>": re.compile(r"\b(?:__nv_bfloat16|nv_bfloat16)\b"),
     "<hipcub/hipcub.hpp>": re.compile(r"\b(?:gpucub|hipcub)\b"),
-    "<cub/cub.cuh>": re.compile(r"\b(?:gpucub|cub)::"),
+    "<cub/cub.cuh>": re.compile(r"\b(?:gpucub|cub)\b"),
     "<hip/hip_cooperative_groups.h>": re.compile(r"\bcooperative_groups\b"),
     "<cooperative_groups.h>": re.compile(r"\bcooperative_groups\b"),
     "<complex>": re.compile(r"\bstd::complex\b"),
     "<cassert>": re.compile(r"\bassert\s*\("),
 }
+
+CUB_HEADER = "<cub/cub.cuh>"
 
 #: A call into the OpenMP runtime API in emitted code.
 OPENMP_CALL = re.compile(r"\bomp_[a-z_]+\s*\(")
@@ -1735,12 +1737,15 @@ def preamble(
         if dialect in cpf_lowering.DEVICE_DIALECTS
         else ""
     )
+    named = "\n".join([code, device_block, *definitions])
     if cpf_lowering.no_boilerplate_in_force and device_block:
         # One unit without boilerplate, which the agent reads whole: a toolkit header only when the unit names it.
-        named = "\n".join([code, device_block, *definitions])
         headers = tuple(
             header for header in headers if header not in NAMED_HEADERS or NAMED_HEADERS[header].search(named)
         )
+    elif dialect is cpf_lowering.Dialect.STANDALONE_CUDA:
+        # cub is the heaviest CUDA header (nvcc spends about half of a unit's time in it): only a unit that names it.
+        headers = tuple(header for header in headers if header != CUB_HEADER or NAMED_HEADERS[CUB_HEADER].search(named))
     vendors = cpf_lowering.vendor_libraries(environments, code, dialect)
     # The legend follows once every loop carries its comment (:func:`with_legend`).
     lines = [RENDERED_BY]
