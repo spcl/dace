@@ -533,20 +533,19 @@ def column_declared(loop: LoopRegion) -> bool:
     return True
 
 
-def column_guarded(loop: LoopRegion, inner: LoopRegion, name: str, context: ContractContext) -> str | None:
+def column_guarded(loop: LoopRegion, inner: LoopRegion, name: str) -> str | None:
     """Return the first table whose injective columns prove ``inner`` conflict-free; ``loop`` and ``inner`` stand
-    interchanged, which the session forgets before and after its probe."""
-    context.session.forget(loop.sdfg)
-    try:
-        for idx in column_tables(loop.sdfg, loop):
-            if array_facts.conflict_free_under_facts(loop.sdfg, inner, name, assumed=[(idx, COLUMN_CHECKED)]) is None:
-                continue
-            if not context.session.verdict(inner, frozenset({name})).accepted:
-                continue
+    interchanged, so a throwaway session probes them and the walk's session never sees the interchanged nest."""
+    # avoid an import cycle
+    from dace.transformation.passes.parallelization.parallelize_loops import ProbeSession
+
+    probes = ProbeSession()
+    for idx in column_tables(loop.sdfg, loop):
+        if array_facts.conflict_free_under_facts(loop.sdfg, inner, name, assumed=[(idx, COLUMN_CHECKED)]) is None:
+            continue
+        if probes.verdict(inner, frozenset({name})).accepted:
             return idx
-        return None
-    finally:
-        context.session.forget(loop.sdfg)
+    return None
 
 
 #: The premise a column check establishes at run time.
@@ -566,7 +565,7 @@ def column_table(loop: LoopRegion, context: ContractContext) -> str | None:
         interchange(loop, inner)
         try:
             name = scattered(loop)
-            return None if name is None else column_guarded(loop, inner, name, context)
+            return None if name is None else column_guarded(loop, inner, name)
         finally:
             interchange(loop, inner)
 
@@ -1291,9 +1290,13 @@ def segment_confined_case(loop: LoopRegion) -> tuple[Proof, frozenset[str]] | No
     return (proof, declared_monotone(loop, proof)) if proof is not None else None
 
 
+def confined_case(loop: LoopRegion, context: ContractContext) -> tuple[Proof, frozenset[str]] | None:
+    return context.case(loop, lambda: segment_confined_case(loop))
+
+
 def segment_hypothesis(loop: LoopRegion, context: ContractContext) -> list[Fact] | None:
     """``[]`` when segment-confined behind run-time checks, ``None`` otherwise (all-declared lift in ``apply_pass``)."""
-    cased = context.case(loop, lambda: segment_confined_case(loop))
+    cased = confined_case(loop, context)
     if cased is None:
         return None
     proof, declared = cased
@@ -1303,7 +1306,7 @@ def segment_hypothesis(loop: LoopRegion, context: ContractContext) -> list[Fact]
 
 def segment_check(loop: LoopRegion, context: ContractContext) -> str | None:
     """Build the entry guard before ``loop`` for its confinement proof; return the violation condition."""
-    cased = context.case(loop, lambda: segment_confined_case(loop))
+    cased = confined_case(loop, context)
     if cased is None:
         return None
     proof, declared = cased
@@ -1313,7 +1316,7 @@ def segment_check(loop: LoopRegion, context: ContractContext) -> str | None:
 
 def segment_labels(loop: LoopRegion, context: ContractContext) -> tuple[str, str] | None:
     """The segment hint and fallback lines for ``loop``'s arms; ``None`` when it is not segment-confined."""
-    cased = context.case(loop, lambda: segment_confined_case(loop))
+    cased = confined_case(loop, context)
     var = loop.loop_variable
     if cased is None or var is None:
         return None
@@ -1918,18 +1921,22 @@ def tail_case(loop: LoopRegion) -> Weight | None:
     return weight
 
 
+def weight_case(loop: LoopRegion, context: ContractContext) -> Weight | None:
+    return context.case(loop, lambda: tail_case(loop))
+
+
 @explicit_cf_compatible
 def tail_hypothesis(loop: LoopRegion, context: ContractContext) -> list[Fact] | None:
     """``[]`` when a declared zero tail cuts ``loop`` (the hoisted count check justifies the cut alone), ``None``
     otherwise."""
-    return [] if context.case(loop, lambda: tail_case(loop)) is not None else None
+    return [] if weight_case(loop, context) is not None else None
 
 
 @explicit_cf_compatible
 def tail_check(loop: LoopRegion, context: ContractContext) -> str | None:
     """The hoisted count of zero-then-nonzero positions of the weight's tail row, as the condition under which the
     cut holds; ``None`` when no declared tail cuts ``loop``."""
-    weight = context.case(loop, lambda: tail_case(loop))
+    weight = weight_case(loop, context)
     if weight is None:
         return None
     sdfg = loop.sdfg
@@ -1971,7 +1978,6 @@ ZERO_TAIL_ROW = Contract(
 )
 
 
-#: What a lifted row loop is, for a CPF reader: the premise and where it comes from.
 #: What a lifted row loop is, for a CPF reader: the premise and where it comes from.
 LEVEL_HINT = (
     "parallel -- level-scheduled: the rows {order}[{var}] of one level of {levels} depend only on rows of earlier "
@@ -2892,14 +2898,18 @@ def symmetric_case(loop: LoopRegion, sdfg: SDFG) -> AdjacencyScatter | None:
     return None
 
 
+def adjacency_case(loop: LoopRegion, context: ContractContext) -> AdjacencyScatter | None:
+    return context.case(loop, lambda: symmetric_case(loop, loop.sdfg))
+
+
 def symmetric_hypothesis(loop: LoopRegion, context: ContractContext) -> list[Fact] | None:
     """``[]`` when ``loop`` hosts an undeclared symmetric scatter (the hoisted check justifies the gather alone)."""
-    return [] if context.case(loop, lambda: symmetric_case(loop, loop.sdfg)) is not None else None
+    return [] if adjacency_case(loop, context) is not None else None
 
 
 def symmetric_check(loop: LoopRegion, context: ContractContext) -> str | None:
     """The symmetry condition checked before ``loop``; ``None`` when ``loop`` hosts no guarded scatter."""
-    match = context.case(loop, lambda: symmetric_case(loop, loop.sdfg))
+    match = adjacency_case(loop, context)
     return symmetry_guard(match)[0] if match is not None else None
 
 
