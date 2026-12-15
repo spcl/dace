@@ -104,9 +104,9 @@ from dace.sdfg.state import (
     SDFGState,
 )
 from dace.transformation import pass_pipeline as ppl
-from dace.transformation.interstate.loop_to_map import loop_varying_symbols
+from dace.transformation.interstate.loop_to_map import LoopLift, loop_varying_symbols
 from dace.transformation.passes.analysis import loop_analysis
-from dace.transformation.passes.parallelization.parallelize_loops import ProbeSession
+from dace.transformation.passes.parallelization.parallelize_loops import loop_parallelizes
 from dace.transformation.passes.scalar_fission import (
     WHOLE,
     AccessIndex,
@@ -203,6 +203,19 @@ class TakenBranches(MustDefinition):
         return super().gen(block) if branch is None else self.analyze(branch, {})[0]
 
 
+def needs_promotion(loop: LoopRegion, candidates: frozenset[str], private: frozenset[str]) -> bool:
+    """Whether ``loop`` stays a loop on one of the ``candidates`` arrays and lifts once the ``private`` ones are
+    iteration-private. The probes carry no lift context on purpose: a context sees a transient dead after the loop
+    as loop-local and privatizes the whole array, where promotion keeps one scalar per slot. A refusal on another
+    container, or for structure, bounds or symbols, survives the promotion unchanged, so it is not probed again."""
+    plain = LoopLift()
+    if loop_parallelizes(loop, plain):
+        return False
+    if plain.last_refusal is None or plain.last_refusal.container not in candidates:
+        return False
+    return loop_parallelizes(loop, LoopLift(), private)
+
+
 @properties.make_properties
 class PromoteConstantIndexAccess(ppl.Pass):
     """Privatize a constant-index slot of a shared array inside a loop to unblock LoopToMap.
@@ -284,12 +297,8 @@ class PromoteConstantIndexAccess(ppl.Pass):
         # promotion a no-op (no ``zvqx`` accesses left in its body). Deciding each loop
         # against the graph the previous loops' promotions left behind keeps that order.
         kept: dict[str, list[str]] = {}
-        # The probes share one session until a promotion changes the graph
-        session = ProbeSession()
         for loop, pairs in candidates.items():
-            # Only a refusal on one of the candidate arrays can be lifted by privatizing their slots: a refusal on
-            # another container, or for structure, bounds or symbols, survives the promotion unchanged.
-            if not session.lifts_once_private(loop, self.privatized_arrays(loop, pairs)):
+            if not needs_promotion(loop, frozenset(pair[0] for pair in pairs), self.privatized_arrays(loop, pairs)):
                 continue
             copied = []
             for arr_name, c_subset, copy_out in pairs:
@@ -299,7 +308,6 @@ class PromoteConstantIndexAccess(ppl.Pass):
             if copied:
                 line = LAST_WRITE_WINS.format(slots="; ".join(copied))
                 loop.specialization_hint = "\n".join(h for h in (line, loop.specialization_hint) if h)
-            session.forget(sdfg)
             kept[loop.label] = [f"{pair[0]}@{pair[1]}" for pair in pairs]
         return kept
 
