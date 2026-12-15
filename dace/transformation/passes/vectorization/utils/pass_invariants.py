@@ -29,8 +29,16 @@ from dace.transformation.passes.vectorization.utils.map_predicates import (
     is_scatter_add,
     map_body_has_tiled_param_dependent_branch,
     map_tile_widths,
+    tiled_param_count,
 )
-from dace.transformation.passes.vectorization.utils.tile_access import data_is_lane_indexed, pair_buffer
+from dace.transformation.passes.vectorization.utils.tile_access import (
+    PerDimKind,
+    classify_tile_access,
+    data_is_lane_indexed,
+    index_reads,
+    jointly_indexed_dims,
+    pair_buffer,
+)
 
 #: Associative reduction ops allowed on a lifted boundary WCR.
 _ASSOCIATIVE_REDUCTIONS: tuple[ReductionType, ...] = (
@@ -264,6 +272,76 @@ def map_body_wcr_violations(scope: SDFG | SDFGState) -> Iterator[tuple[str, str]
                         f"read-modify-write via WCRToAugAssign before vectorizing)"
                     )
                 yield message, node.map.label
+
+
+def innermost_tile_maps(
+    sdfg: SDFG, widths: tuple[int, ...]
+) -> Iterator[tuple[SDFG, SDFGState, MapEntry, tuple[str, ...]]]:
+    """Every innermost map the ``len(widths)``-dim tiling strides, as ``(sdfg, state, entry, tile iter-vars)``."""
+    for sd, state in _iter_states(sdfg):
+        for node in state.nodes():
+            if not isinstance(node, MapEntry) or not is_innermost_map(state, node):
+                continue
+            count = tiled_param_count(state, node, len(widths))
+            if count == 0 or len(node.map.params) < len(widths):
+                continue
+            yield sd, state, node, tuple(node.map.params[len(node.map.params) - count :])
+
+
+def tile_body_accesses(
+    sdfg: SDFG, widths: tuple[int, ...]
+) -> Iterator[tuple[SDFG, SDFGState, MultiConnectorEdge[Memlet], MapEntry, tuple[str, ...]]]:
+    """Every data edge in the body of an innermost tile map, nested SDFGs included, as ``(sdfg, state, edge, map
+    entry, tile iter-vars)``."""
+    for sd, state, entry, iter_vars in innermost_tile_maps(sdfg, widths):
+        body = map_body_nodes(state, entry)
+        edges = [(sd, state, edge) for edge in state.all_edges(*body)]
+        for nested in body:
+            if isinstance(nested, NestedSDFG):
+                edges += [(inner, st, e) for inner, st in _iter_states(nested.sdfg) for e in st.edges()]
+        for owner, owner_state, edge in edges:
+            if not edge.data.is_empty() and edge.data.subset is not None:
+                yield owner, owner_state, edge, entry, iter_vars
+
+
+def jointly_indexed_violations(sdfg: SDFG, widths: tuple[int, ...]) -> Iterator[tuple[str, str]]:
+    """Every access of an innermost tile map that indexes one array dim jointly by several of the tile iter-vars,
+    as ``(message, map label)``: the lane set is a strided box over one dim, which a per-dim tile window cannot
+    express (:func:`refuse_linearized_multi_var_dim` raises on the same shape once tiling has begun)."""
+    for sd, state, edge, entry, iter_vars in tile_body_accesses(sdfg, widths):
+        memlet = edge.data
+        joint = jointly_indexed_dims(classify_tile_access(memlet.subset, iter_vars, sd, state))
+        if joint:
+            yield (
+                (
+                    f"{sd.name}.{state.label}: {memlet.data}[{memlet.subset}] dim {joint[0]} is indexed jointly by "
+                    f"several of the tile iter-vars {iter_vars} (a linearized multi-dimensional access)"
+                ),
+                entry.map.label,
+            )
+
+
+def nested_gather_violations(sdfg: SDFG, widths: tuple[int, ...]) -> Iterator[tuple[str, str]]:
+    """Every gather or scatter of an innermost tile map whose index is read through an index that is itself a gather
+    (``psic[nl[igk[i]]]``), as ``(message, map label)``: the index tile of the inner read has no tile-op lowering."""
+    for sd, state, edge, entry, iter_vars in tile_body_accesses(sdfg, widths):
+        memlet = edge.data
+        kind_of_index = "scatter" if isinstance(edge.dst, (AccessNode, MapExit)) else "gather"
+        record = classify_tile_access(memlet.subset, iter_vars, sd, state)
+        for d, kind in enumerate(record.per_dim_kind):
+            if kind != PerDimKind.GATHER:
+                continue
+            parsed, reads = index_reads(sd, state, str(memlet.subset.ranges[d][0]))
+            for read in (parsed,) if isinstance(parsed, symbolic.Subscript) else reads.values():
+                inner = subsets.Range([(e, e, 1) for e in read.args[1:]])
+                if PerDimKind.GATHER in classify_tile_access(inner, iter_vars, sd, state).per_dim_kind:
+                    yield (
+                        (
+                            f"{sd.name}.{state.label}: the {kind_of_index} index {read} of {memlet.data}[{memlet.subset}] "
+                            f"dim {d} is itself a gather, which no tile op lowers"
+                        ),
+                        entry.map.label,
+                    )
 
 
 def _reduction_chain_origin(state: SDFGState, edge: MultiConnectorEdge[Memlet]) -> MultiConnectorEdge[Memlet] | None:

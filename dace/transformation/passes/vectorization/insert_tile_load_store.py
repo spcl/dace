@@ -52,6 +52,8 @@ from dace.transformation.passes.vectorization.utils.tile_access import (
     TileAccess,
     build_symbol_definition_map,
     classify_tile_access,
+    index_reads,
+    jointly_indexed_dims,
     pair_window,
 )
 
@@ -196,15 +198,13 @@ def refuse_linearized_multi_var_dim(
     ``(N, 1)`` over ONE array dim, which a per-array-dim tile window cannot spell, so refuse and
     leave the kernel un-tiled rather than emit a broadcast in place of a stride.
     """
-    for d, kind in enumerate(record.per_dim_kind):
-        # Stop 4 of ``classify_tile_access`` is the only site pairing AFFINE with a ``None``
-        # stride: jointly affine in more than one tile iter-var.
-        if kind == PerDimKind.AFFINE and record.dim_strides[d] is None:
-            raise VectorizeUnsupported(
-                f"{array_name}{subset} dim {d} is indexed jointly by several of the tile iter-vars "
-                f"{iter_vars} (a linearized multi-dimensional access); the lane set is a strided box "
-                f"over ONE array dim, which a per-dim tile window cannot express"
-            )
+    joint = jointly_indexed_dims(record)
+    if joint:
+        raise VectorizeUnsupported(
+            f"{array_name}{subset} dim {joint[0]} is indexed jointly by several of the tile iter-vars "
+            f"{iter_vars} (a linearized multi-dimensional access); the lane set is a strided box "
+            f"over ONE array dim, which a per-dim tile window cannot express"
+        )
 
 
 def stages_as_masked_copy(
@@ -990,33 +990,6 @@ class InsertTileLoadStore(ppl.Pass):
         src_dims_out = tuple(padded_src_dims) if src_arr_strides is not None else None
         return tuple(padded_strides), tuple(padded_replicate), src_dims_out
 
-    def _index_symbol_subscripts(self, inner_sdfg: SDFG, inner_state: SDFGState, begin_str: str) -> dict[str, Any]:
-        # Map each data-dependent index symbol in ``begin_str`` to the pure array-read :class:`~dace.symbolic.Subscript`
-        # defining it.
-        import dace.symbolic as symbolic
-
-        defs = build_symbol_definition_map(inner_sdfg, state=inner_state)
-
-        def _chase(name: str, seen: set[str]) -> symbolic.Subscript | None:
-            if name in seen:
-                return None
-            seen.add(name)
-            d = defs.get(name)
-            if d is None:
-                return None
-            if isinstance(d, symbolic.Subscript):
-                return d
-            if d.is_Symbol:  # bare-symbol alias -> follow the chain
-                return _chase(str(d), seen)
-            return None  # arithmetic definition -> not a pure array read
-
-        out: dict[str, Any] = {}
-        for s in symbolic.pystr_to_symbolic(begin_str).free_symbols:
-            sub = _chase(str(s), set())
-            if sub is not None:
-                out[str(s)] = sub
-        return out
-
     def _stage_array_read_tile(
         self,
         inner_state: SDFGState,
@@ -1098,43 +1071,14 @@ class InsertTileLoadStore(ppl.Pass):
 
         import dace.symbolic as symbolic
 
-        parsed = symbolic.pystr_to_symbolic(begin_str)
-        # A symbol defined as arithmetic over an array read stands for that arithmetic: SymbolSSA's
-        # ``j_0 = rank[i] - 1`` makes TSVC s342's ``j_0 + 1`` gather read ``rank[i]``. Substituting it
-        # lets the read be staged below like any inline subscript; the symbol chase follows only a
-        # bare read or a bare-symbol alias.
-        defs = build_symbol_definition_map(inner_sdfg, state=inner_state)
-        arithmetic = {}
-        for s in parsed.free_symbols:
-            d = defs.get(str(s))
-            if (
-                d is not None
-                and not isinstance(d, symbolic.Subscript)
-                and not d.is_Symbol
-                and d.atoms(symbolic.Subscript)
-            ):
-                arithmetic[s] = d
-        if arithmetic:
-            parsed = parsed.xreplace(arithmetic)
-            begin_str = str(parsed)
+        parsed, sym_subs = index_reads(inner_sdfg, inner_state, begin_str)
+        begin_str = str(parsed)
         # A bare array read IS the index (``A[idx[ii]]`` -> Range begin ``idx[ii]``), not a hoisted
         # symbol: stage it directly (also covers the unit fixtures that skip frontend hoisting).
         if isinstance(parsed, symbolic.Subscript):
             return self._stage_array_read_tile(
                 inner_state, inner_sdfg, iter_vars, parsed, name_hint=name_hint, mask_an=mask_an
             )
-        sym_subs = self._index_symbol_subscripts(inner_sdfg, inner_state, begin_str)
-        # Fold INLINE array subscripts of a COMPOUND index (``LEN_1D - ip[i] - 1``, s4114) into the
-        # same ``{name: Subscript}`` machinery as frontend-promoted gather-index symbols:
-        # substitute each distinct inline subscript with a fresh symbol so the arithmetic-combine
-        # tasklet below treats an inline read identically to a hoisted one.
-        inline_subs = sorted(set(parsed.atoms(symbolic.Subscript)), key=str)
-        if inline_subs:
-            for i, sub in enumerate(inline_subs):
-                fresh = f"__gidx_inl{i}"
-                parsed = parsed.xreplace({sub: symbolic.symbol(fresh)})
-                sym_subs[fresh] = sub
-            begin_str = str(parsed)
         if not sym_subs:
             # Expression gather (``py_mod(i, K)``, ``i**2``, no array read): compute the per-lane index with a CPP
             # lane loop or, for a tile program, a ``TileIota``.

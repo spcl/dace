@@ -76,7 +76,6 @@ from dace.transformation.passes.canonicalize.premises.assume_symbol_constraints 
 from dace.transformation.passes.complex_to_real_pairs import ComplexToRealPairs
 from dace.transformation.passes.eliminate_branches import EliminateBranches
 from dace.transformation.passes.equalize_symbol_dtypes import equalized
-from dace.transformation.passes.fusion_inline import FixNestedSDFGReferences
 from dace.transformation.passes.length_one_array_scalar_conversion import (
     ConvertLengthOneArraysToScalars,
 )
@@ -87,7 +86,12 @@ from dace.transformation.passes.unique_names import rename_scope_params, sdfg_na
 from dace.transformation.passes.vectorization.branch_normalization import BranchNormalization
 from dace.transformation.passes.vectorization.bypass_trivial_assign_tasklets import BypassTrivialAssignTasklets
 from dace.transformation.passes.vectorization.config import VectorizeConfig
-from dace.transformation.passes.vectorization.convert_tasklets_to_tile_ops import ConvertTaskletsToTileOps
+from dace.transformation.passes.vectorization.convert_tasklets_to_tile_ops import (
+    ConvertTaskletsToTileOps,
+    invariant_reduction_addend_violations,
+    lane_id_const_assign_violations,
+    unlowerable_indexed_read_violations,
+)
 from dace.transformation.passes.vectorization.demote_data_reading_interstate_symbols import (
     DemoteDataReadingInterstateSymbols,
 )
@@ -123,7 +127,6 @@ from dace.transformation.passes.vectorization.same_write_set_if_else_to_ite_cfg 
 )
 from dace.transformation.passes.vectorization.split_map_for_tile_remainder import (
     SplitMapForTileRemainder,
-    source_map_label,
 )
 from dace.transformation.passes.vectorization.stage_global_array_through_scalars import (
     StageGlobalArrayThroughScalars,
@@ -145,8 +148,10 @@ from dace.transformation.passes.vectorization.utils.map_predicates import (
 )
 from dace.transformation.passes.vectorization.utils.mask_scaffold import thread_symbols_into_nsdfg
 from dace.transformation.passes.vectorization.utils.pass_invariants import (
+    jointly_indexed_violations,
     lane_varying_interstate_guard,
     map_body_wcr_violations,
+    nested_gather_violations,
     nested_sdfg_wcr_violations,
     no_lane_collapsing_nested_sdfgs,
     no_widened_scalar_tasklets,
@@ -172,38 +177,6 @@ TILE_NODE_TYPES: tuple[type[LibraryNode], ...] = (
 #: Every node the emit stage can produce, including the one the selector above does not stamp.
 #: Used ONLY by the empty-emit audit, which must not report a kernel that did tile.
 EMITTABLE_TILE_NODE_TYPES = TILE_NODE_TYPES + (TileMMA,)
-
-
-def restore_sdfg_in_place(target: dace.SDFG, source: dace.SDFG) -> None:
-    """Overwrite ``target``'s graph contents with ``source``'s while preserving ``target``'s Python
-    identity (the caller still holds a reference to ``target``).
-
-    Used to roll a caller-owned SDFG back to a pre-vectorization snapshot after a
-    :class:`VectorizeUnsupported` refusal, so the caller's reference keeps pointing at a valid,
-    correct SDFG. ``source`` is consumed (its blocks are re-parented onto ``target``); pass a
-    throwaway deep copy. Mirrors the parent-pointer fix-up :meth:`dace.SDFG.__deepcopy__` performs
-    (``reset_cfg_list`` + ``FixNestedSDFGReferences``) so nested-SDFG parent references stay coherent.
-
-    :param target: The caller-owned SDFG to overwrite in place.
-    :param source: A standalone (throwaway) SDFG whose contents ``target`` adopts.
-    """
-    # Keep ``target._sdfg`` pointing at itself: copying ``source``'s makes walkers that climb out of
-    # nested SDFGs via ``parent_graph.sdfg`` run past the top.
-    preserved = ("_parent", "_parent_sdfg", "_parent_nsdfg_node", "_cfg_list", "_sdfg", "guid")
-    target.__dict__.update({k: v for k, v in source.__dict__.items() if k not in preserved})
-    target._parent = None
-    target._parent_sdfg = None
-    target._parent_nsdfg_node = None
-    target._cfg_list = []
-    target._sdfg = target
-    # Re-point every block at every nesting level at ``target``; a stale owner inside a LoopRegion
-    # becomes ``sdfg=None`` after a later deepcopy.
-    for region in target.all_control_flow_regions():
-        for block in region.nodes():
-            block._sdfg = target
-            block._parent_graph = region
-    target.reset_cfg_list()
-    FixNestedSDFGReferences().apply_pass(target, {})
 
 
 def _expandable_during_vectorization(node: dace.nodes.Node) -> bool:
@@ -454,25 +427,39 @@ class RunExpandNestedSDFGInputs(ppl.Pass):
         return bound
 
 
-def raise_on_wcr_violations(violations: list[tuple[str, tuple[str, ...]]], message_prefix: str) -> None:
-    """Raise :class:`VectorizeUnsupported` for any violation not confined to already-marked maps."""
+def refuse_or_leave_scalar(sdfg: dace.SDFG, violations: list[tuple[str, tuple[str, ...]]], what: str) -> None:
+    """Decide a read-only gate's verdict before any tile pass mutates.
+
+    Violations confined to named maps leave exactly those maps scalar (marked in place, warned). A violation no map
+    holds cannot be confined, so the kernel is refused.
+
+    :param sdfg: the SDFG the gate inspected.
+    :param violations: ``(message, map labels)`` per violation, those in already-marked maps included.
+    :param what: the gate's description of a violation.
+    :raises VectorizeUnsupported: when a violation names no map.
+    """
     active = [
         (message, labels)
         for message, labels in violations
         if not labels or not all(label.endswith(NO_VECTORIZE_MARKER) for label in labels)
     ]
-    if active:
-        maps = tuple(OrderedSet(label for _, labels in active for label in labels))
-        if any(not labels for _, labels in active):
-            maps = ()
-        raise VectorizeUnsupported(f"{message_prefix}: {active[0][0]}", maps=maps)
+    if not active:
+        return None
+    if any(not labels for _, labels in active):
+        raise VectorizeUnsupported(f"{what}: {active[0][0]}")
+    marked = mark_maps_no_vectorize(sdfg, tuple(OrderedSet(label for _, labels in active for label in labels)))
+    warnings.warn(
+        f"VectorizeMultiDim: leaving map(s) {sorted(marked)} of {sdfg.name!r} un-tiled and tiling the rest: "
+        f"{what}: {active[0][0]}"
+    )
+    return None
 
 
 class AssertNoNestedSDFGWCR(ppl.Pass):
     """Vectorizer-entry guard: no write-conflict resolution survives inside a body NSDFG.
 
-    The tile emitters would silently drop an inner WCR; refuse so the
-    orchestrator restores the kernel un-tiled instead of crashing. Read-only.
+    The tile emitters would silently drop an inner WCR: its maps are left scalar before any tile pass runs.
+    Read-only except for that marking.
     """
 
     CATEGORY: str = "Vectorization Preparation"
@@ -487,13 +474,57 @@ class AssertNoNestedSDFGWCR(ppl.Pass):
         return []
 
     def apply_pass(self, sdfg: dace.SDFG, pipeline_results: dict[str, Any]) -> dict[str, Any] | None:
-        # Refuse only the maps around the violating edges: a marked map stays scalar, and only a
-        # violation outside every map refuses the kernel.
-        raise_on_wcr_violations(
+        # The maps around the violating edges stay scalar; only a violation outside every map refuses the kernel.
+        return refuse_or_leave_scalar(
+            sdfg,
             list(nested_sdfg_wcr_violations(sdfg, allow_boundary_duplicates=True)),
             "unresolved WCR inside the body NSDFG before tiling",
         )
-        return None
+
+
+class AssertNoUnsplattableAccesses(ppl.Pass):
+    """Vectorizer-entry guard: no tile map holds an access the tile window or a splat cannot express.
+
+    Five shapes, each decided on the graph as it enters, before the remainder split and the tile passes mutate it:
+
+    * an array dim indexed JOINTLY by several tile iter-vars (``flat[N*i + j]`` under an ``(i, j)`` tile): its lane
+      set is a strided box over one dim, which a per-dim tile window cannot express.
+    * a zero-input assign ``_o = <expr>`` whose ``expr`` differs per lane (``_o = i``): a splat would write lane 0's
+      value everywhere.
+    * a gather or scatter whose index is read through an index that is itself a gather (``B[nl[igk[i]]]``).
+    * a reduction whose addend is the same on every lane (``q *= 0.99``): no tile-op fold expresses it.
+    * a tasklet that subscripts an array connector other than as the plain gather ``_o = _arr[_idx]``.
+
+    The maps holding one stay scalar. Read-only except for that marking.
+    """
+
+    CATEGORY: str = "Vectorization Preparation"
+
+    def __init__(self, widths: Sequence[int]) -> None:
+        super().__init__()
+        self.widths = tuple(widths)
+
+    def modifies(self) -> ppl.Modifies:
+        return ppl.Modifies.Nothing
+
+    def should_reapply(self, modified: ppl.Modifies) -> bool:
+        return False
+
+    def depends_on(self) -> list[type[ppl.Pass] | ppl.Pass]:
+        return []
+
+    def apply_pass(self, sdfg: dace.SDFG, pipeline_results: dict[str, Any]) -> dict[str, Any] | None:
+        violations = [
+            (message, (label,))
+            for message, label in (
+                *jointly_indexed_violations(sdfg, self.widths),
+                *nested_gather_violations(sdfg, self.widths),
+                *lane_id_const_assign_violations(sdfg, self.widths),
+                *invariant_reduction_addend_violations(sdfg, self.widths),
+                *unlowerable_indexed_read_violations(sdfg, self.widths),
+            )
+        ]
+        return refuse_or_leave_scalar(sdfg, violations, "an access the tile cannot express")
 
 
 class AssertNoBodyWCR(ppl.Pass):
@@ -515,8 +546,7 @@ class AssertNoBodyWCR(ppl.Pass):
         # refuses the kernel.
         violations = [(message, (label,)) for message, label in map_body_wcr_violations(sdfg)]
         violations += list(nested_sdfg_wcr_violations(sdfg))
-        raise_on_wcr_violations(violations, "loose WCR in the region to be tiled")
-        return None
+        return refuse_or_leave_scalar(sdfg, violations, "loose WCR in the region to be tiled")
 
 
 class _AssertTileOpsLowered(ppl.Pass):
@@ -870,6 +900,8 @@ class VectorizeMultiDim(ppl.Pipeline):
             # Clean empty states from branch lowering + body rewrites so the tiling passes see a tidy CFG.
             EmptyStateElimination(),
         ]
+        # A map holding an access the tile cannot express stays scalar, decided before it is split.
+        passes.append(AssertNoUnsplattableAccesses(widths=widths_t))
         # ``assume_even``: the caller guarantees every tiled map extent is an exact multiple of its
         # width, so no remainder; the ``__tile_main`` marker makes GenerateTileIterationMask skip its mask.
         if assume_even:
@@ -972,27 +1004,7 @@ class VectorizeMultiDim(ppl.Pipeline):
 
     def vectorize(self, sdfg: dace.SDFG, pipeline_results: dict[str, Any]) -> int | None:
         """The body of :meth:`apply_pass`, once the input is equalized."""
-        # Snapshot BEFORE any mutation so a ``VectorizeUnsupported`` refusal restores the pristine input.
-        snapshot = copy.deepcopy(sdfg)
-        # A refusal naming maps marks those maps scalar and restarts; one naming none refuses the kernel.
-        while True:
-            try:
-                result = self._vectorize_once(sdfg, pipeline_results)
-                break
-            except VectorizeUnsupported as unsupported:
-                marked = mark_maps_no_vectorize(snapshot, tuple(source_map_label(label) for label in unsupported.maps))
-                if not marked:
-                    warnings.warn(
-                        f"VectorizeMultiDim: refusing to vectorize {sdfg.name!r}; leaving it "
-                        f"un-tiled (correct, un-optimized): {unsupported}"
-                    )
-                    restore_sdfg_in_place(sdfg, snapshot)
-                    return None
-                warnings.warn(
-                    f"VectorizeMultiDim: leaving map(s) {sorted(marked)} of {sdfg.name!r} un-tiled "
-                    f"and tiling the rest: {unsupported}"
-                )
-                restore_sdfg_in_place(sdfg, copy.deepcopy(snapshot))
+        result = self._vectorize_once(sdfg, pipeline_results)
         # An empty emit is not a success: count it here, before tile nodes are expanded away.
         if not any(isinstance(node, EMITTABLE_TILE_NODE_TYPES) for node, _ in sdfg.all_nodes_recursive()):
             warnings.warn(
@@ -1020,7 +1032,8 @@ class VectorizeMultiDim(ppl.Pipeline):
         return result
 
     def _vectorize_once(self, sdfg: dace.SDFG, pipeline_results: dict[str, Any]) -> int | None:
-        # One attempt: structural prep, then the tile pipeline.
+        # Structural prep, then the tile pipeline. A ``VectorizeUnsupported`` raised by a gate that cannot run before
+        # the tile passes mutate propagates: the SDFG is not rolled back.
         disable_openmp_sections(sdfg)
         # Concrete schedules distinguish sequential from parallel reductions.
         self._assign_default_schedules(sdfg)

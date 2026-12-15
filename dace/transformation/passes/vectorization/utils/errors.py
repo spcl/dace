@@ -9,8 +9,10 @@ orchestrator that catches it (which imports every pass in turn).
 class VectorizeUnsupported(Exception):
     """Refusal to vectorize: the kernel shape is unsound to tile.
 
-    Caught by the orchestrator, which restores the pre-vectorization SDFG.
-    ``maps`` confines the refusal to named maps; empty refuses the whole SDFG.
+    The read-only entry gates (``AssertNoNestedSDFGWCR``, ``AssertNoBodyWCR``) decide before the tile passes mutate:
+    violations confined to named maps leave those maps scalar, and only an unconfined violation raises. A refusal
+    raised after the tile passes began mutating propagates out of ``VectorizeMultiDim.apply_pass``: the SDFG is NOT
+    rolled back. ``maps`` names the maps a refusal is confined to, when the raiser knows them.
     """
 
     def __init__(self, message: str, maps: tuple[str, ...] = ()) -> None:

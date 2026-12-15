@@ -1,14 +1,13 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
-"""A refusal that names its map leaves only that map scalar; the rest of the SDFG still tiles.
+"""A refusal raised after the tile passes began mutating propagates, naming the map; nothing is restored.
 
-The vectorizer used to restore the whole SDFG on any refusal, so one un-tileable map in CloudSC
-(a fused riming + melting map) took its other ~500 maps down with it: 13,691 tile ops became 0.
-The gate is patched here so the refused map is known; which gate fires is not the property.
+The vectorizer used to snapshot the SDFG and restore it on any refusal. The gate is patched here so the refused
+map is known; which gate fires is not the property.
 """
 
-import warnings
+from unittest import mock
 
-import numpy as np
+import pytest
 
 import dace
 from dace.libraries.tileops.alignment import TILE_MAIN_MARKER
@@ -17,10 +16,8 @@ from dace.sdfg import nodes
 from dace.transformation.passes.canonicalize.pipeline import canonicalize
 from dace.transformation.passes.vectorization import vectorize_multi_dim
 from dace.transformation.passes.vectorization.config import VectorizeConfig
-from dace.transformation.passes.vectorization.utils.map_predicates import (
-    NO_VECTORIZE_MARKER,
-    innermost_enclosing_map_label,
-)
+from dace.transformation.passes.vectorization.utils.errors import VectorizeUnsupported
+from dace.transformation.passes.vectorization.utils.map_predicates import innermost_enclosing_map_label
 from dace.transformation.passes.vectorization.vectorize_multi_dim import VectorizeCPUMultiDim
 
 N = dace.symbol("N")
@@ -56,7 +53,7 @@ def refuse_once(label: str):
 
 
 def labels_starting_with(sdfg: dace.SDFG, label: str) -> tuple[str, ...]:
-    """Current labels of the maps descended from ``label`` -- marked, or renamed by tiling."""
+    """Current labels of the maps descended from ``label``."""
     return tuple(
         sorted(
             {
@@ -73,72 +70,58 @@ def refuse_always(sdfg: dace.SDFG, widths):
     return sdfg.start_block, "test refusal on every attempt"
 
 
-def vectorized(monkeypatch, always: bool):
+def vectorize(sdfg: dace.SDFG) -> None:
+    VectorizeCPUMultiDim(VectorizeConfig(widths=(8,), target_isa=detect_host_isa())).apply_pass(sdfg, {})
+
+
+def canonical_two_maps() -> tuple[dace.SDFG, str]:
     sdfg = two_maps.to_sdfg(simplify=True)
     canonicalize(sdfg, validate=True)
-    label = label_of_map_writing(sdfg, "b")
-    if always:
-        monkeypatch.setattr(vectorize_multi_dim, "lane_varying_interstate_guard", refuse_always)
-        monkeypatch.setattr(
+    return sdfg, label_of_map_writing(sdfg, "b")
+
+
+def test_a_refusal_after_tiling_began_raises_naming_its_map():
+    """The exit gate cannot run before the tile passes mutate, so its refusal propagates with the map it names."""
+    sdfg, label = canonical_two_maps()
+    message = f"lane-varying guard over an interstate assignment: test refusal of {label}"
+    with mock.patch.object(vectorize_multi_dim, "lane_varying_interstate_guard", refuse_once(label)):
+        with pytest.raises(VectorizeUnsupported, match=message) as refused:
+            vectorize(sdfg)
+    assert refused.value.maps == (label,)
+
+
+def test_a_refusal_on_every_map_raises_instead_of_handing_back_the_input():
+    """A refusal that used to restore the input after every retry now raises."""
+    sdfg, label = canonical_two_maps()
+    with (
+        mock.patch.object(vectorize_multi_dim, "lane_varying_interstate_guard", refuse_always),
+        mock.patch.object(
             vectorize_multi_dim, "innermost_enclosing_map_label", lambda graph: labels_starting_with(graph, label)
-        )
-    else:
-        monkeypatch.setattr(vectorize_multi_dim, "lane_varying_interstate_guard", refuse_once(label))
-    with warnings.catch_warnings(record=True) as caught:
-        warnings.simplefilter("always")
-        VectorizeCPUMultiDim(VectorizeConfig(widths=(8,), target_isa=detect_host_isa())).apply_pass(sdfg, {})
-    messages = [str(w.message) for w in caught if "VectorizeMultiDim" in str(w.message)]
-    return sdfg, label, messages
+        ),
+    ):
+        with pytest.raises(VectorizeUnsupported, match="test refusal on every attempt"):
+            vectorize(sdfg)
 
 
-def tile_nodes(sdfg: dace.SDFG) -> list:
-    return [n for n, _ in sdfg.all_nodes_recursive() if type(n).__name__.startswith("Tile")]
-
-
-def check_numbers(sdfg: dace.SDFG) -> None:
-    rng = np.random.default_rng(0)
-    a, c = rng.random(37), rng.random(29)
-    b, d = np.zeros(37), np.zeros(29)
-    sdfg(a=a, b=b, c=c, d=d, N=37, M=29)
-    np.testing.assert_array_equal(b, a * 2.0)
-    np.testing.assert_array_equal(d, c + 1.0)
-
-
-def test_a_refused_map_stays_scalar_while_the_other_map_tiles(monkeypatch):
-    sdfg, label, messages = vectorized(monkeypatch, always=False)
-    assert not any("refusing to vectorize" in m for m in messages), messages
-    assert any("leaving map(s)" in m and label in m for m in messages), messages
-    assert label_of_map_writing(sdfg, "b") == label + NO_VECTORIZE_MARKER
-    assert tile_nodes(sdfg), "the map nobody refused was not tiled"
-    check_numbers(sdfg)
-
-
-def test_a_map_refused_again_after_marking_refuses_the_whole_sdfg(monkeypatch):
-    """Each retry must mark a new map, or the orchestrator would retry forever."""
-    sdfg, _, messages = vectorized(monkeypatch, always=True)
-    assert any("refusing to vectorize" in m for m in messages), messages
-    assert tile_nodes(sdfg) == [], "a whole-SDFG refusal must hand back the untiled input"
-    check_numbers(sdfg)
-
-
-def test_a_refusal_naming_a_tiled_region_marks_the_map_it_was_split_from(monkeypatch):
-    """The gate runs after the remainder split, so on CloudSC's GPU leg it named ``..._map__tile_main``,
-    a label the pristine snapshot does not have: nothing was marked and all ~500 maps were refused."""
-    sdfg = two_maps.to_sdfg(simplify=True)
-    canonicalize(sdfg, validate=True)
-    label = label_of_map_writing(sdfg, "b")
-    monkeypatch.setattr(vectorize_multi_dim, "lane_varying_interstate_guard", refuse_once(label))
+def test_a_refusal_naming_a_tiled_region_raises_with_that_region():
+    """The gate runs after the remainder split, so the refusal names the region (``..._map__tile_main``), not the
+    map it was split from, and nothing is marked or restored."""
+    sdfg, label = canonical_two_maps()
     real = vectorize_multi_dim.innermost_enclosing_map_label
-    monkeypatch.setattr(
-        vectorize_multi_dim,
-        "innermost_enclosing_map_label",
-        lambda graph: tuple(f"{one}{TILE_MAIN_MARKER}" for one in real(graph)),
-    )
-    with warnings.catch_warnings(record=True) as caught:
-        warnings.simplefilter("always")
-        VectorizeCPUMultiDim(VectorizeConfig(widths=(8,), target_isa=detect_host_isa())).apply_pass(sdfg, {})
-    messages = [str(w.message) for w in caught if "VectorizeMultiDim" in str(w.message)]
-    assert not any("refusing to vectorize" in m for m in messages), messages
-    assert label_of_map_writing(sdfg, "b") == label + NO_VECTORIZE_MARKER
-    assert tile_nodes(sdfg), "the map nobody refused was not tiled"
-    check_numbers(sdfg)
+    with (
+        mock.patch.object(vectorize_multi_dim, "lane_varying_interstate_guard", refuse_once(label)),
+        mock.patch.object(
+            vectorize_multi_dim,
+            "innermost_enclosing_map_label",
+            lambda graph: tuple(f"{one}{TILE_MAIN_MARKER}" for one in real(graph)),
+        ),
+    ):
+        with pytest.raises(VectorizeUnsupported, match="test refusal of") as refused:
+            vectorize(sdfg)
+    assert refused.value.maps == (f"{label}{TILE_MAIN_MARKER}",)
+
+
+if __name__ == "__main__":
+    test_a_refusal_after_tiling_began_raises_naming_its_map()
+    test_a_refusal_on_every_map_raises_instead_of_handing_back_the_input()
+    test_a_refusal_naming_a_tiled_region_raises_with_that_region()

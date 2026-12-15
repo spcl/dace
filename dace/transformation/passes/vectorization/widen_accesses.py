@@ -899,9 +899,8 @@ class WidenAccesses(ppl.Pass):
             # Step 1: classify non-transients (which need lane-dep treatment).
             nt_lane_dep = self._classify_non_transients(inner_sdfg, iter_vars)
             # A per-lane gather index that only reaches its subset through a staged scalar has
-            # no Bypass form to fan out, so every lane would share lane 0's index. Refuse the
-            # kernel here -- before any widening -- so the caller restores the pristine input and
-            # leaves it correct but un-tiled.
+            # no Bypass form to fan out, so every lane would share lane 0's index. Refuse here, before
+            # this body widens; earlier bodies have already widened, so the SDFG is not rolled back.
             staged_index = self.staged_lane_dependent_index(inner_sdfg, iter_vars, nt_lane_dep)
             if staged_index is not None:
                 raise VectorizeUnsupported(

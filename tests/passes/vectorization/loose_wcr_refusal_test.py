@@ -1,11 +1,10 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
-"""A loose WCR in one map's body refuses that map, not the kernel: the rest of the kernel still tiles."""
+"""A loose WCR in one map's body leaves that map scalar, marked before any tile pass runs: the rest still tiles."""
 
 import pytest
 
 import dace
-from dace.transformation.passes.vectorization.utils.errors import VectorizeUnsupported
-from dace.transformation.passes.vectorization.utils.map_predicates import mark_maps_no_vectorize
+from dace.transformation.passes.vectorization.utils.map_predicates import NO_VECTORIZE_MARKER, mark_maps_no_vectorize
 from dace.transformation.passes.vectorization.vectorize_multi_dim import AssertNoBodyWCR
 
 N = 64
@@ -41,11 +40,13 @@ def two_maps_one_loose_wcr() -> dace.SDFG:
     return sdfg
 
 
-def test_a_loose_wcr_refuses_only_the_map_whose_body_holds_it():
+def test_a_loose_wcr_marks_only_the_map_whose_body_holds_it_scalar():
     sdfg = two_maps_one_loose_wcr()
-    with pytest.raises(VectorizeUnsupported) as refused:
-        AssertNoBodyWCR().apply_pass(sdfg, {})
-    assert refused.value.maps == ("loose",)
+    with pytest.warns(UserWarning, match=r"leaving map\(s\) \['loose'\] .* un-tiled"):
+        assert AssertNoBodyWCR().apply_pass(sdfg, {}) is None
+    labels = {n.map.label for n, state in sdfg.all_nodes_recursive() if isinstance(n, dace.nodes.MapEntry)}
+    assert labels == {"loose" + NO_VECTORIZE_MARKER, "clean_map"}
+    assert AssertNoBodyWCR().apply_pass(sdfg, {}) is None
 
 
 def test_a_map_marked_scalar_no_longer_refuses():
@@ -56,5 +57,5 @@ def test_a_map_marked_scalar_no_longer_refuses():
 
 
 if __name__ == "__main__":
-    test_a_loose_wcr_refuses_only_the_map_whose_body_holds_it()
+    test_a_loose_wcr_marks_only_the_map_whose_body_holds_it_scalar()
     test_a_map_marked_scalar_no_longer_refuses()

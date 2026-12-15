@@ -35,22 +35,6 @@ MASKED_TAIL_MARKER = "__masked_tail"
 # Label suffix: boundary region runs through the tile pipeline pinned at K=1, widths=(1,).
 TILE_K1_TAIL_MARKER = "__tile_k1_tail"
 
-#: Every suffix this pass appends to a region's map label.
-REGION_MARKERS: tuple[str, ...] = (TILE_MAIN_MARKER, SCALAR_TAIL_MARKER, MASKED_TAIL_MARKER, TILE_K1_TAIL_MARKER)
-
-
-def source_map_label(label: str) -> str:
-    """The label ``label`` had before this pass split its map into regions.
-
-    A refusal raised after the split names the region (``m__tile_main``); the orchestrator marks the
-    pristine snapshot, which only has ``m``.
-    """
-    for marker in REGION_MARKERS:
-        if label.endswith(marker):
-            return label[: -len(marker)]
-    return label
-
-
 # Storage classes whose base address the tile codegen is willing to assume anything about
 # (``tileops.alignment.BASE_ALIGN_BYTES``). A stride fact about anything else is never consumed, and
 # an unconsumed fact is a runtime abort bought for nothing.

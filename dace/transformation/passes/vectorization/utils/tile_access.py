@@ -653,6 +653,70 @@ def _resolve_gather_index_an(inner_sdfg: SDFG | None, expr: sympy.Expr) -> nodes
     return None
 
 
+def index_symbol_subscripts(sdfg: SDFG, state: SDFGState, begin_str: str) -> dict[str, symbolic.Subscript]:
+    """Map each data-dependent index symbol in ``begin_str`` to the pure array-read :class:`~dace.symbolic.Subscript`
+    defining it, following bare-symbol aliases."""
+    defs = build_symbol_definition_map(sdfg, state=state)
+
+    def chase(name: str, seen: set[str]) -> symbolic.Subscript | None:
+        if name in seen:
+            return None
+        seen.add(name)
+        d = defs.get(name)
+        if d is None:
+            return None
+        if isinstance(d, symbolic.Subscript):
+            return d
+        if d.is_Symbol:  # bare-symbol alias -> follow the chain
+            return chase(str(d), seen)
+        return None  # arithmetic definition -> not a pure array read
+
+    out: dict[str, symbolic.Subscript] = {}
+    for s in symbolic.pystr_to_symbolic(begin_str).free_symbols:
+        sub = chase(str(s), set())
+        if sub is not None:
+            out[str(s)] = sub
+    return out
+
+
+def index_reads(sdfg: SDFG, state: SDFGState, begin_str: str) -> tuple[sympy.Expr, dict[str, symbolic.Subscript]]:
+    """The gather/scatter index ``begin_str`` as ``(expression, array reads it is built from)``.
+
+    A symbol defined as arithmetic over an array read stands for that arithmetic: SymbolSSA's ``j_0 = rank[i] - 1``
+    makes TSVC s342's ``j_0 + 1`` gather read ``rank[i]``. A bare array read is the index itself (no reads left to
+    name). Otherwise the reads are the symbols defined by one, and each inline subscript of a compound index
+    (``LEN_1D - ip[i] - 1``, s4114) under a fresh symbol ``__gidx_inl<n>`` substituted into the expression.
+    """
+    parsed = symbolic.pystr_to_symbolic(begin_str)
+    defs = build_symbol_definition_map(sdfg, state=state)
+    arithmetic = {}
+    for s in parsed.free_symbols:
+        d = defs.get(str(s))
+        if d is not None and not isinstance(d, symbolic.Subscript) and not d.is_Symbol and d.atoms(symbolic.Subscript):
+            arithmetic[s] = d
+    if arithmetic:
+        parsed = parsed.xreplace(arithmetic)
+    if isinstance(parsed, symbolic.Subscript):
+        return parsed, {}
+    reads = index_symbol_subscripts(sdfg, state, str(parsed))
+    for i, sub in enumerate(sorted(set(parsed.atoms(symbolic.Subscript)), key=str)):
+        fresh = f"__gidx_inl{i}"
+        parsed = parsed.xreplace({sub: symbolic.symbol(fresh)})
+        reads[fresh] = sub
+    return parsed, reads
+
+
+def jointly_indexed_dims(record: TileAccess) -> tuple[int, ...]:
+    """The dims of ``record`` indexed JOINTLY by several tile iter-vars.
+
+    Stop 4 of :func:`classify_tile_access` is the only site pairing AFFINE with a ``None`` stride: jointly affine in
+    more than one tile iter-var (``flat[N*i + j]`` under an ``(i, j)`` tile).
+    """
+    return tuple(
+        d for d, kind in enumerate(record.per_dim_kind) if kind == PerDimKind.AFFINE and record.dim_strides[d] is None
+    )
+
+
 # public API
 
 

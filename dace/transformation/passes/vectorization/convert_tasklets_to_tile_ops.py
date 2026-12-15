@@ -11,7 +11,7 @@ over Tile/Scalar/Symbol operands.
 import ast
 import copy
 import re
-from collections.abc import Iterable
+from collections.abc import Iterable, Iterator
 from enum import Enum
 from typing import Any, NamedTuple
 
@@ -42,6 +42,7 @@ from dace.symbolic import as_basic, as_expr
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation import transformation
 from dace.transformation.passes import split_tasklets as split_tasklets_mod
+from dace.transformation.passes.analysis.map_scope import map_body_nodes
 from dace.transformation.passes.relax_integer_powers import exponent_relaxes_to_ipow
 from dace.transformation.passes.vectorization.utils.broadcast import is_scalar_or_len1_source, splat_scalar_to_tile
 from dace.transformation.passes.vectorization.utils.errors import VectorizeUnsupported
@@ -52,6 +53,7 @@ from dace.transformation.passes.vectorization.utils.map_predicates import (
 )
 from dace.transformation.passes.vectorization.utils.pass_invariants import (
     assert_invariant,
+    innermost_tile_maps,
     logical_binops_are_bool,
     mask_connectors_are_bool,
     no_duplicate_connector_edges,
@@ -415,6 +417,159 @@ class ConditionalWriteMatch(NamedTuple):
     val_arg: str
 
 
+def lane_id_dependent(expr: str, iter_vars: tuple[str, ...]) -> bool:
+    """Whether ``expr`` references any tile iter_var (a lane-id-dependent Symbol)."""
+    try:
+        tokens = set(as_basic(dace.symbolic.SymExpr(expr)).free_symbols)
+    except Exception:  # noqa: BLE001
+        tokens = set()
+    return any(str(s) in iter_vars for s in tokens)
+
+
+def detect_const_assign(tasklet: Tasklet) -> tuple[str, str] | None:
+    """``(out_conn, expr)`` for a 0-in-connector ``_o = <literal or Symbol>``; else ``None``."""
+    if len(tasklet.in_connectors) != 0 or len(tasklet.out_connectors) != 1:
+        return None
+    body = stripped_tasklet_body(tasklet)
+    out_conn = next(iter(tasklet.out_connectors))
+    if not body.startswith(f"{out_conn} = "):
+        return None
+    rhs = body[len(f"{out_conn} = ") :].strip()
+    rhs = unwrapped(rhs)
+    if not rhs:
+        return None
+    # Reject op shapes (handled by other detectors): no top-level binary operator,
+    # no function-call with comma-separated args.
+    for op_token in (
+        " + ",
+        " - ",
+        " * ",
+        " / ",
+        " % ",
+        " ** ",
+        " < ",
+        " > ",
+        " == ",
+        " != ",
+        " <= ",
+        " >= ",
+        " and ",
+        " or ",
+    ):
+        if op_token in rhs:
+            return None
+    # Reject function-form binops / ITE.
+    for fn in ("min(", "max(", "pow(", "ipow(", "ITE("):
+        if rhs.startswith(fn):
+            return None
+    return out_conn, rhs
+
+
+def tile_body_tasklets(
+    sdfg: dace.SDFG, widths: tuple[int, ...]
+) -> Iterator[tuple[SDFGState, Tasklet, dace.nodes.MapEntry, tuple[str, ...]]]:
+    """Every tasklet in the body of an innermost tile map, nested SDFGs included, as ``(state, tasklet, map entry,
+    tile iter-vars)``."""
+    for _, state, entry, iter_vars in innermost_tile_maps(sdfg, widths):
+        body = map_body_nodes(state, entry)
+        pairs = [(state, node) for node in body if isinstance(node, Tasklet)]
+        for nested in body:
+            if isinstance(nested, dace.nodes.NestedSDFG):
+                pairs += [
+                    (parent, node) for node, parent in nested.sdfg.all_nodes_recursive() if isinstance(node, Tasklet)
+                ]
+        for owner, tasklet in pairs:
+            yield owner, tasklet, entry, iter_vars
+
+
+def lane_id_const_assign_violations(sdfg: dace.SDFG, widths: tuple[int, ...]) -> Iterator[tuple[str, str]]:
+    """Every ``_o = <expr>`` zero-input assign in an innermost tile map whose ``expr`` differs per lane, as
+    ``(message, map label)``: :meth:`ConvertTaskletsToTileOps.convert_const_assign` would splat lane 0's value."""
+    converter = ConvertTaskletsToTileOps(widths)
+    for owner, tasklet, entry, iter_vars in tile_body_tasklets(sdfg, widths):
+        detected = converter.reaches_const_assign(owner, tasklet)
+        if detected is None or not data_out_edges(owner, tasklet):
+            continue
+        expr = str(detected[1])
+        hidden = lane_dependent_through_interstate_assignment(owner, expr, iter_vars)
+        if lane_id_dependent(expr, iter_vars) or hidden is not None:
+            yield (
+                (
+                    f"{owner.sdfg.name}.{owner.label}: broadcast source {expr!r} of tasklet {tasklet.label!r} varies "
+                    f"per lane of the tile {iter_vars}; splatting it across the tile would write lane 0's value"
+                ),
+                entry.map.label,
+            )
+
+
+def unlowerable_indexed_read_violations(sdfg: dace.SDFG, widths: tuple[int, ...]) -> Iterator[tuple[str, str]]:
+    """Every tasklet of an innermost tile map that subscripts an array connector in a form other than the plain
+    per-lane gather ``_o = _arr[_idx]``, as ``(message, map label)``: no tile op lowers it, so its operands would
+    be widened around a scalar body."""
+    converter = ConvertTaskletsToTileOps(widths)
+    for owner, tasklet, entry, _ in tile_body_tasklets(sdfg, widths):
+        if tasklet.language != dace.dtypes.Language.Python or converter._detect_indirection(tasklet) is not None:
+            continue
+        subscripted = {
+            node.value.id
+            for statement in tasklet.code.code
+            for node in ast.walk(statement)
+            if isinstance(node, ast.Subscript) and isinstance(node.value, ast.Name)
+        } & set(tasklet.in_connectors)
+        if subscripted:
+            yield (
+                (
+                    f"{owner.sdfg.name}.{owner.label}: tasklet {tasklet.label!r} indexes {sorted(subscripted)} inside "
+                    f"``{stripped_tasklet_body(tasklet)}``, which no tile op lowers"
+                ),
+                entry.map.label,
+            )
+
+
+def lane_invariant_source(state: SDFGState, edge: MultiConnectorEdge[Memlet], iter_vars: tuple[str, ...]) -> bool:
+    """Whether everything ``edge`` is computed from is provably the same for every lane of the tile: no memlet reads
+    at a tile iter-var and no tasklet names one. A nested SDFG upstream is not looked into, so it counts as varying."""
+    seen = set()
+    pending = [edge]
+    while pending:
+        current = pending.pop()
+        if current.data.subset is not None and {str(s) for s in current.data.subset.free_symbols} & set(iter_vars):
+            return False
+        source = current.src
+        if source in seen:
+            continue
+        seen.add(source)
+        if isinstance(source, dace.nodes.NestedSDFG):
+            return False
+        if isinstance(source, Tasklet):
+            if source.language != dace.dtypes.Language.Python or lane_id_dependent(
+                stripped_tasklet_body(source).split("=", 1)[-1], iter_vars
+            ):
+                return False
+        if not isinstance(source, dace.nodes.MapEntry):
+            pending.extend(state.in_edges(source))
+    return True
+
+
+def invariant_reduction_addend_violations(sdfg: dace.SDFG, widths: tuple[int, ...]) -> Iterator[tuple[str, str]]:
+    """Every reduction of an innermost tile map, a WCR into a destination that no tile iter-var indexes, whose
+    addend is the same for every lane, as ``(message, map label)``: the addend never widens to a tile, so no tile-op
+    fold expresses it (``WidenAccesses`` lowers the copyback to a ``reduce_accum`` tasklet that
+    :meth:`ConvertTaskletsToTileOps._convert_one` refuses once tiling has begun; TSVC s317 ``q *= 0.99``)."""
+    for _, state, entry, iter_vars in innermost_tile_maps(sdfg, widths):
+        for edge in state.in_edges(state.exit_node(entry)):
+            reduces = edge.data.wcr is not None and edge.data.subset is not None
+            if reduces and not {str(s) for s in edge.data.subset.free_symbols} & set(iter_vars):
+                if lane_invariant_source(state, edge, iter_vars):
+                    yield (
+                        (
+                            f"{state.sdfg.name}.{state.label}: the reduction ``{edge.data.wcr}`` into {edge.data.data} "
+                            f"adds the same value on every lane of the tile {iter_vars}, so no tile-op fold expresses it"
+                        ),
+                        entry.map.label,
+                    )
+
+
 def python_ternary(rhs: str) -> tuple[str, str, str] | None:
     """``(cond, then, else)`` of a right-hand side that is one Python ``then if cond else else``, else ``None``."""
     try:
@@ -558,22 +713,11 @@ class ConvertTaskletsToTileOps(ppl.Pass):
     def depends_on(self) -> list[type[ppl.Pass] | ppl.Pass]:
         return []
 
-    def _is_lane_id_dependent(self, expr: str, iter_vars: tuple[str, ...]) -> bool:
-        # True if ``expr`` references any tile iter_var (lane-id-dependent Symbol).
-        try:
-            tokens = set(as_basic(dace.symbolic.SymExpr(expr)).free_symbols)
-        except Exception:  # noqa: BLE001
-            tokens = set()
-        for s in tokens:
-            if str(s) in iter_vars:
-                return True
-        return False
-
     def _resolve_symbol_operand(
         self, inner_state: SDFGState, expr: str, iter_vars: tuple[str, ...]
     ) -> tuple[str, str | None, str | None]:
         # Resolve a Symbol-shaped operand into either:
-        if not iter_vars or not self._is_lane_id_dependent(expr, iter_vars):
+        if not iter_vars or not lane_id_dependent(expr, iter_vars):
             if iter_vars:
                 hidden = lane_dependent_through_interstate_assignment(inner_state, expr, iter_vars)
                 if hidden is not None:
@@ -775,44 +919,6 @@ class ConvertTaskletsToTileOps(ppl.Pass):
             return SymbolBinopMatch(out_conn, a_conn, "-", SymbolSide.LEFT, str(offset))
         return None  # |coeff| != 1 needs a multiply too -- deferred
 
-    def _detect_const_assign(self, tasklet: Tasklet) -> tuple[str, str] | None:
-        # ``(out_conn, expr)`` for a 0-in-connector ``_o = <literal or Symbol>``; else ``None``.
-        if len(tasklet.in_connectors) != 0 or len(tasklet.out_connectors) != 1:
-            return None
-        body = stripped_tasklet_body(tasklet)
-        out_conn = next(iter(tasklet.out_connectors))
-        if not body.startswith(f"{out_conn} = "):
-            return None
-        rhs = body[len(f"{out_conn} = ") :].strip()
-        rhs = unwrapped(rhs)
-        if not rhs:
-            return None
-        # Reject op shapes (handled by other detectors): no top-level binary operator,
-        # no function-call with comma-separated args.
-        for op_token in (
-            " + ",
-            " - ",
-            " * ",
-            " / ",
-            " % ",
-            " ** ",
-            " < ",
-            " > ",
-            " == ",
-            " != ",
-            " <= ",
-            " >= ",
-            " and ",
-            " or ",
-        ):
-            if op_token in rhs:
-                return None
-        # Reject function-form binops / ITE.
-        for fn in ("min(", "max(", "pow(", "ipow(", "ITE("):
-            if rhs.startswith(fn):
-                return None
-        return out_conn, rhs
-
     def _reads_scalar_operand_inline(self, node: Node) -> bool:
         # True if ``node`` is a compute tasklet that reads a Scalar operand as an INLINE broadcast when converted -- a
         # plain binop (``_o = _a <op> _b``), a binop with an inline symbol operand, a unary op / dtype cast, or a
@@ -839,7 +945,7 @@ class ConvertTaskletsToTileOps(ppl.Pass):
         if not out_edges:
             return False
         if iter_vars:
-            if self._is_lane_id_dependent(str(expr), iter_vars):
+            if lane_id_dependent(str(expr), iter_vars):
                 raise VectorizeUnsupported(
                     f"broadcast source {expr!r} names a tile iter_var, so it differs per "
                     f"lane; splatting it across the tile would write lane 0's value"
@@ -1325,7 +1431,7 @@ class ConvertTaskletsToTileOps(ppl.Pass):
         binop_two_sym = self._detect_binop_with_two_symbols(tasklet)
         if binop_two_sym is not None:
             return self._convert_binop_with_two_symbols(inner_state, tasklet, binop_two_sym, iter_vars)
-        const_assign = self._detect_const_assign(tasklet)
+        const_assign = detect_const_assign(tasklet)
         if const_assign is not None:
             return self._convert_const_assign(inner_state, tasklet, const_assign, iter_vars)
         # 1 in-conn tasklets.
@@ -1366,7 +1472,8 @@ class ConvertTaskletsToTileOps(ppl.Pass):
         if aug_reduction is not None:
             return self._convert_reduction(inner_state, tasklet, aug_reduction)
         # A ``reduce_accum`` no detector recognised would collapse every lane to its seed (TSVC s4115 /
-        # s4116 returned 0.0); refuse so the orchestrator restores the kernel untiled.
+        # s4116 returned 0.0); refuse. :func:`invariant_reduction_addend_violations` leaves the maps with an
+        # invariant addend scalar before tiling, so this is reached only by a shape that gate misses.
         if tasklet.label.startswith("reduce_accum"):
             raise VectorizeUnsupported(
                 f"reduction tasklet {tasklet.label!r} ({tasklet.code.as_string.strip()!r}) matches no tile-op "
@@ -1445,7 +1552,7 @@ class ConvertTaskletsToTileOps(ppl.Pass):
         if cond_is_sym:
             # Inlining a per-lane predicate would splat lane 0's answer across the tile. The
             # spelled-out iter_var case and the one an interstate assignment hides both count.
-            if self._is_lane_id_dependent(cond_arg, iter_vars):
+            if lane_id_dependent(cond_arg, iter_vars):
                 return False
             hidden = lane_dependent_through_interstate_assignment(inner_state, cond_arg, iter_vars)
             if hidden is not None:
@@ -1464,7 +1571,7 @@ class ConvertTaskletsToTileOps(ppl.Pass):
 
         def _plan_arm(arg: str, is_sym: bool) -> tuple[str, str | None, tuple[AccessNode, str | None, Memlet] | None]:
             # Decide an arm's lowering.
-            if is_sym and not self._is_lane_id_dependent(arg, iter_vars):
+            if is_sym and not lane_id_dependent(arg, iter_vars):
                 return "Symbol", arg, None  # inline -- no connector, no CPP fill
             if is_sym:
                 an = self._materialise_symbol_to_tile(inner_state, arg, iter_vars, out_edge)
@@ -1666,7 +1773,7 @@ class ConvertTaskletsToTileOps(ppl.Pass):
         # Materialise a Symbol / literal expr as a FULL-TILE transient (design 7.5), in the OUTPUT-edge dtype: the
         # explicit narrowing of an int64 lane index into an int32 result is the tile's own cast. Lane-id-dependent
         # (references an iter_var) -> :meth:`materialise_lane_id_tile`; loop-invariant -> constant-fill broadcast.
-        if self._is_lane_id_dependent(expr, iter_vars):
+        if lane_id_dependent(expr, iter_vars):
             out_desc = inner_state.sdfg.arrays[out_edge.data.data]
             an_name = self.materialise_lane_id_tile(inner_state, expr, iter_vars, out_desc.dtype)
         else:
@@ -2048,6 +2155,20 @@ class ConvertTaskletsToTileOps(ppl.Pass):
         inner_state.add_edge(a_edge.src, a_edge.src_conn, unop, "_a", dace.Memlet.from_memlet(a_edge.data))
         return self.finish_tasklet_conversion(inner_state, tasklet, unop, "_c", in_edges, out_edges, mask_an)
 
+    def reaches_const_assign(self, inner_state: SDFGState, tasklet: Tasklet) -> tuple[str, str] | None:
+        # ``(out_conn, expr)`` when ``_convert_one`` dispatches ``tasklet`` to ``_convert_const_assign``: no detector
+        # it tries first matches, and the body is a zero-input ``_o = <expr>``; else ``None``. Mirrors its dispatch.
+        if (
+            self._detect_conditional_write(tasklet) is not None
+            or self.detect_pair_part(inner_state, tasklet) is not None
+            or self.detect_pair_join(tasklet) is not None
+            or self._detect_indirection(tasklet) is not None
+            or self._detect_unop_with_symbol(tasklet) is not None
+            or self._detect_binop_with_two_symbols(tasklet) is not None
+        ):
+            return None
+        return detect_const_assign(tasklet)
+
     def _unclassified_by_any_detector(self, inner_state: SDFGState, tasklet: Tasklet) -> bool:
         # True if no tile-op detector matches ``tasklet``; mirrors ``_convert_one`` dispatch.
         if self._detect_conditional_write(tasklet) is not None:
@@ -2062,7 +2183,7 @@ class ConvertTaskletsToTileOps(ppl.Pass):
             return False
         if self._detect_binop_with_two_symbols(tasklet) is not None:
             return False
-        if self._detect_const_assign(tasklet) is not None:
+        if detect_const_assign(tasklet) is not None:
             return False
         if self._detect_assign(tasklet) is not None:
             return False
@@ -2263,7 +2384,7 @@ class ConvertTaskletsToTileOps(ppl.Pass):
             or self._detect_indirection(tasklet) is not None
             or self._detect_unop_with_symbol(tasklet) is not None
             or self._detect_binop_with_two_symbols(tasklet) is not None
-            or self._detect_const_assign(tasklet) is not None
+            or detect_const_assign(tasklet) is not None
             or self._detect_assign(tasklet) is not None
             or self._detect_unop(tasklet) is not None
             or self._detect_binop_with_symbol(tasklet) is not None

@@ -35,10 +35,9 @@ TILE_NODE_TYPES = (
 )
 
 REFUSAL_HINT = (
-    "VectorizeMultiDim.apply_pass catches VectorizeUnsupported, calls warnings.warn and "
-    "restore_sdfg_in_place, then returns None -- a total refusal hands back the pristine "
-    "un-tiled input, so every value-only comparison below would pass by comparing the "
-    "reference to itself. Re-run with -W error::UserWarning to read the refusal reason."
+    "A read-only entry gate of VectorizeMultiDim leaves the maps it refuses scalar and warns, so a kernel whose "
+    "every map is refused hands back the un-tiled input and every value-only comparison below would pass by "
+    "comparing the reference to itself. Re-run with -W error::UserWarning to read the refusal reason."
 )
 
 
