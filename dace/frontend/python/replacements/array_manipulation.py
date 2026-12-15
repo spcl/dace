@@ -18,6 +18,8 @@ from typing import Any
 from collections.abc import Sequence
 
 import numpy as np
+import sympy
+from dace.ordered import OrderedSet
 from dace.frontend.python.replacements.array_creation_dace import promote_size_scalars_in_shape
 from dace.libraries.standard.nodes import Broadcast
 
@@ -814,6 +816,26 @@ def repeat(pv: ProgramVisitor, sdfg: SDFG, state: SDFGState, arr: str, repeats: 
     return reshape(pv, sdfg, state, out, merged)
 
 
+def record_reshape_divisibility(sdfg: SDFG, shape: Sequence, newshape: Sequence) -> None:
+    """A reshape keeps the element count, so where the counts match only with every ``x // k`` of the new shape
+    exact (``(B, C)`` to ``(B, 2, C // 2)``), ``k`` divides ``x``: the SDFG assumes it, and the call checks it. The
+    proofs need it to group ``2 * (C // 2)`` with ``C``, which no sign of ``C`` implies."""
+    floors = OrderedSet(
+        f for s in newshape if isinstance(s, sympy.Basic) for f in s.atoms(symbolic.py_floor, symbolic.int_floor)
+    )
+    if not floors or not all({str(s) for s in f.free_symbols} <= sdfg.symbols.keys() for f in floors):
+        return
+    count, new_count = data._prod(shape), data._prod(newshape)
+    if symbolic.equal(count, new_count) is True:
+        return
+    # shortcut: an empty array (a zero extent) reshapes whatever k and x are, yet the call then requires k | x
+    exact = new_count.xreplace({f: f.args[0] / f.args[1] for f in floors})
+    if sympy.simplify(exact - count) != 0:
+        return
+    for f in floors:
+        sdfg.add_symbol_relation(symbolic.Relation(symbolic.RelationKind.DIVIDES, f.args[1], f.args[0]))
+
+
 @oprepo.replaces("numpy.reshape")
 def reshape(
     pv: ProgramVisitor,
@@ -846,6 +868,7 @@ def reshape(
     if unknown:
         known = data._prod([s for i, s in enumerate(newshape) if i != unknown[0]])
         newshape[unknown[0]] = symbolic.py_floor(data._prod(desc.shape), known)
+    record_reshape_divisibility(sdfg, desc.shape, newshape)
     undecided = False
     if strides is None:
         # numpy's own rule: a view exactly when the new shape factors into the source's

@@ -1304,6 +1304,28 @@ def test_symbolic_reshape_of_a_slab_reads_the_slab():
     np.testing.assert_allclose(out, A[k].reshape(N, M))
 
 
+# Reproducer: tactics conv2d_gn_scale_maxpool_clamp: RemoveViews kept the reshape ``(B, C, H) -> (B, 2, C // 2, H)``
+# because no sign of ``C`` proves ``2 * (C // 2) == C``; the reshape now records that 2 divides ``C``.
+def test_reshape_view_with_floor_extent_is_removed_under_reshape_divisibility():
+    B, C, H = (dace.symbol(s, positive=True) for s in "BCH")
+
+    @dace.program
+    def group_sum(x: dace.float64[B, C, H], out: dace.float64[B, 2, H]):
+        y = x.reshape((B, 2, C // 2, H))
+        for b, t, c, h in dace.map[0:B, 0:2, 0 : C // 2, 0:H]:
+            out[b, t, h] += y[b, t, c, h]
+
+    sdfg = group_sum.to_sdfg(simplify=True)
+    divides = dace.symbolic.Relation(dace.symbolic.RelationKind.DIVIDES, 2, dace.symbolic.pystr_to_symbolic("C"))
+    assert divides in sdfg.facts().relations
+    RemoveViews().apply_pass(sdfg, {})
+    assert _count_views(sdfg) == 0
+    x = np.random.rand(3, 6, 5)
+    out = np.zeros((3, 2, 5))
+    sdfg(x=x, out=out, B=3, C=6, H=5)
+    assert np.allclose(out, x.reshape(3, 2, 3, 5).sum(axis=2))
+
+
 if __name__ == "__main__":
     test_symbolic_reshape_of_a_slab_reads_the_slab()
     test_symbolic_split_view_copied_whole()
@@ -1339,3 +1361,4 @@ if __name__ == "__main__":
     test_view_named_in_a_condition_keeps_the_view()
     test_reduce_output_slice_view_is_removed()
     test_reduce_output_squeeze_view_is_kept()
+    test_reshape_view_with_floor_extent_is_removed_under_reshape_divisibility()
