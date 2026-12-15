@@ -21,8 +21,23 @@ from dace.transformation.passes.remove_views import RemoveViews
 N, M = 6, 5
 
 #: ``(label, factory, connectors, outputs)``; a connector is ``(shape, backing)``: ``"mat"`` reads the plane ``X[1]`` of
-#: a 3-D array, ``"vec"`` the column ``X[:, 1]`` of a matrix
+#: a 3-D array, ``"window"`` the rows ``X[:, 1:1 + n]`` of a 3-D array, ``"block"`` the rows ``X[1:1 + n]`` of a matrix, ``"vec"`` the column ``X[:, 1]`` of a matrix
 CASES = {
+    "gemm": (
+        lambda: blas.Gemm("op"),
+        {"_a": ((M, N), "mat"), "_b": ((N, M), "mat"), "_c": ((M, M), "mat")},
+        {"_c"},
+    ),
+    "gemm_unit_row": (
+        lambda: blas.Gemm("op"),
+        {"_a": ((1, N), "block"), "_b": ((N, M), "mat"), "_c": ((1, M), "block")},
+        {"_c"},
+    ),
+    "batched_matmul": (
+        lambda: blas.BatchedMatMul("op"),
+        {"_a": ((2, M, N), "window"), "_b": ((2, N, M), "window"), "_c": ((2, M, M), "window")},
+        {"_c"},
+    ),
     "scal": (lambda: blas.Scal("op", a=2), {"_x": ((N,), "vec"), "_res": ((N,), "vec")}, {"_res"}),
     "axpy": (
         lambda: blas.Axpy("op", a=2, n=N),
@@ -76,7 +91,13 @@ def build(case: str, implementation: str) -> dace.SDFG:
     state.add_node(node)
     for conn, (shape, kind) in connectors.items():
         if kind == "mat":
-            backing, subset, strides = (3, *shape), f"1, 0:{shape[0]}, 0:{shape[1]}", [shape[1], 1]
+            backing, subset = (3, *shape), "1, " + ", ".join(f"0:{n}" for n in shape)
+            strides = [int(np.prod(shape[i + 1 :])) for i in range(len(shape))]
+        elif kind == "window":
+            backing, subset = (shape[0], shape[1] + 2, shape[2]), f"0:{shape[0]}, 1:{1 + shape[1]}, 0:{shape[2]}"
+            strides = [(shape[1] + 2) * shape[2], shape[2], 1]
+        elif kind == "block":
+            backing, subset, strides = (shape[0] + 2, shape[1]), f"1:{1 + shape[0]}, 0:{shape[1]}", [shape[1], 1]
         else:
             backing, subset, strides = (shape[0], 2), f"0:{shape[0]}, 1", [2]
         sdfg.add_array(f"X{conn}", backing, dace.float64)

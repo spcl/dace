@@ -1426,6 +1426,10 @@ class Gemm(dace.sdfg.nodes.LibraryNode):
     broadcastable (ONNX terminology) to A @ B.
     """
 
+    #: Every expansion reads the matrices from the memlet subsets (``_get_matmul_operands``)
+    operand_subsets = "squeeze"
+    matrix_connectors = ("_a", "_b", "_c")
+
     # Global properties
     implementations = {
         "pure": ExpandGemmPure,
@@ -1467,6 +1471,12 @@ class Gemm(dace.sdfg.nodes.LibraryNode):
     def split_of(self, connector: str) -> int:
         """Where the rows of the N-D operand on ``connector`` end (0: it is a matrix)."""
         return {"_a": self.a_split, "_b": self.b_split, "_c": self.c_split}[connector]
+
+    def operand_dims(self, connector, subset, array, operand):
+        # A split operand is a box of several dimensions the expansions collapse into rows and columns
+        if connector in self.matrix_connectors and self.split_of(connector):
+            return None
+        return super().operand_dims(connector, subset, array, operand)
 
     def folds_onto_output(self) -> bool:
         return self.folds_by_beta(self.beta)
