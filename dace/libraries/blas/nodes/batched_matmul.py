@@ -981,6 +981,10 @@ ExpandBatchedMatMulHipBLAS = hip_dialect.hip_expansion(
 
 @dace.library.node
 class BatchedMatMul(dace.sdfg.nodes.LibraryNode):
+    #: Every expansion reads the operands from the memlet subsets (``_get_matmul_operands``) as they are: every
+    #: dimension of a subset is a batch or a matrix dimension of the product
+    operand_subsets = "exact"
+
     # Global properties
     implementations = {
         "pure": ExpandBatchedMatMulPure,

@@ -1881,26 +1881,43 @@ class LibraryNode(CodeNode):
     #: ``DecideCpuParallelAxes``). A node whose work per entry is the chunk the loop hands it opts out.
     serial_on_loop_reentry: bool = True
     #: How the node reads an operand memlet over a slice of a larger array: ``None`` -- not at all, a View gives the
-    #: operand its own descriptor; ``"exact"`` -- as every dimension of the subset; ``"squeeze"`` -- as the subset's
-    #: dimensions of extent other than 1. Its expansions find offset, leading dimension and step in the memlet.
+    #: operand its own descriptor; ``"exact"`` -- as every dimension of the subset, which it numbers in its properties;
+    #: ``"squeeze"`` -- as the subset's dimensions of extent other than 1 and as many of its unit dimensions as the
+    #: operand has dimensions more (a matrix connector keeps its 2-D subset whole and fills none). Its expansions find offset, leading dimension and step in the memlet.
     operand_subsets: str | None = None
+    #: The connectors an expansion reads as matrices: a 2-D subset keeps both its dimensions, whatever their extent.
+    matrix_connectors: tuple[str, ...] = ()
 
     def operand_dims(self, connector: str, subset: sbs.Subset, array, operand) -> list[int] | None:
         """The dimensions of ``subset`` of ``array`` that are the operand on ``connector`` of descriptor ``operand`` (a
-        View of that slice), read under :attr:`operand_subsets`; ``None`` where the node cannot read the subset in its
-        place. The frontend and ``RemoveViews`` both decide by it."""
+        View of that slice), read under :attr:`operand_subsets`: every dimension of extent other than 1 and, of the
+        unit dimensions, the first ones that leave the operand's rank. ``None`` where the node cannot read the subset
+        in its place. The frontend and ``RemoveViews`` both decide by it."""
         if self.operand_subsets is None or not isinstance(subset, sbs.Range):
             return None
         size = subset.size()
-        dims = [i for i, n in enumerate(size) if self.operand_subsets == "exact" or n != 1]
-        if not dims or len(dims) != len(operand.shape):
-            return None
-        if any(dace.symbolic.equal(size[i], n) is not True for i, n in zip(dims, operand.shape)):
-            return None
-        stepped = [array.strides[i] * subset.ranges[i][2] for i in dims]
-        if any(dace.symbolic.equal(s, t) is not True for s, t in zip(stepped, operand.strides)):
-            return None
-        return dims
+        rank = len(operand.shape)
+        if self.operand_subsets == "exact" or (connector in self.matrix_connectors and len(size) == 2):
+            candidates = [list(range(len(size)))]
+        else:
+            units = [i for i, n in enumerate(size) if dace.symbolic.equal(n, 1) is True]
+            moving = [i for i in range(len(size)) if i not in units]
+            if len(moving) > rank or (connector in self.matrix_connectors and len(moving) != rank):
+                return None
+            candidates = [sorted(moving + list(kept)) for kept in itertools.combinations(units, rank - len(moving))]
+        for dims in candidates:
+            if len(dims) != rank:
+                continue
+            if any(dace.symbolic.equal(size[i], n) is not True for i, n in zip(dims, operand.shape)):
+                continue
+            # The stride of a unit dimension reaches no element: the expansion takes the array's
+            if all(
+                dace.symbolic.equal(size[i], 1) is True
+                or dace.symbolic.equal(array.strides[i] * subset.ranges[i][2], t) is True
+                for i, t in zip(dims, operand.strides)
+            ):
+                return dims
+        return None
 
     def rebind_operand(self, connector: str, dims: list[int]) -> None:
         """Called once ``connector`` reads a subset whose dimensions ``dims`` (:meth:`operand_dims`) were the operand's

@@ -132,6 +132,9 @@ class Symm(nodes.LibraryNode):
     """BLAS ``?symm``: ``_Cout = alpha * _A @ _B + beta * _Cin``, or ``alpha * _B @ _A + beta * _Cin`` with ``side``,
     for a symmetric ``_A`` of which only the upper (``uplo``) or the lower triangle is read."""
 
+    #: Its expansions read the operands from the memlet subsets (``blas_helpers.operand``)
+    operand_subsets = "squeeze"
+
     implementations = {
         "pure": ExpandSymmPure,
         **vendor.vendor_expansions("Symm", symm_call),

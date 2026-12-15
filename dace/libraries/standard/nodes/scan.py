@@ -2183,6 +2183,9 @@ class Scan(nodes.LibraryNode):
     (and not assumed), and no other state is read or written.
     """
 
+    #: Its expansions read the operand from the memlet subset with its unit dimensions dropped
+    operand_subsets = "squeeze"
+
     INPUT_CONNECTOR_NAME = INPUT_CONNECTOR_NAME
     OUTPUT_CONNECTOR_NAME = OUTPUT_CONNECTOR_NAME
     #: Optional scalar input connector; wire to a length-1 / scalar read to make

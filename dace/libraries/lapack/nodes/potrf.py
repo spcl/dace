@@ -180,6 +180,9 @@ class Potrf(dace.sdfg.nodes.LibraryNode):
     default_implementation = None
     matrix_connectors = ("_xin",)
 
+    #: Its expansions read the operands from the memlet subsets
+    operand_subsets = "squeeze"
+
     # Object fields
     n = dace.properties.SymbolicProperty(allow_none=True, default=None, category="Semantics")
     lower = dace.properties.Property(dtype=bool, default=True, category="Semantics")

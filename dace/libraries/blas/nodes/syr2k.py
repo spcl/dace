@@ -139,6 +139,9 @@ class Syr2k(nodes.LibraryNode):
     """BLAS ``?syr2k``: ``_Cout = alpha * (_A @ _B^T + _B @ _A^T) + beta * _Cin``, or the ``_A^T @ _B + _B^T @ _A``
     form with ``transA``, updating only the upper (``uplo``) or the lower triangle; the other one keeps ``_Cin``."""
 
+    #: Its expansions read the operands from the memlet subsets (``blas_helpers.operand``)
+    operand_subsets = "squeeze"
+
     implementations = {
         "pure": ExpandSyr2kPure,
         **vendor.vendor_expansions("Syr2k", syr2k_call),

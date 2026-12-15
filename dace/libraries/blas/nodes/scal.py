@@ -76,13 +76,15 @@ class ExpandScalCUDABlock(ExpandTransformation):
 class Scal(nodes.LibraryNode):
     """BLAS ``?scal``: ``_res = a * _x`` for vectors."""
 
+    #: Its expansions read the operands from the memlet subsets (``blas_helpers.operand``)
+    operand_subsets = "squeeze"
+
     implementations = {
         "pure": ExpandScalPure,
         **vendor.vendor_expansions("Scal", scal_call),
         "CUDA (block strided)": ExpandScalCUDABlock,
     }
     default_implementation = None
-    matrix_connectors = ()
 
     a = properties.SymbolicProperty(allow_none=False, default=1, desc="The scaling factor.")
 

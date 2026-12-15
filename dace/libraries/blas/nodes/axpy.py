@@ -6,7 +6,6 @@ import dace.library
 import dace.properties
 import dace.sdfg.nodes
 from dace import SDFG, SDFGState, symbolic
-from dace import data as dt
 from dace import memlet as mm
 from dace.codegen.common import sym2cpp
 from dace.frontend.common import op_repository as oprepo
@@ -35,27 +34,11 @@ class ExpandAxpyVectorized(ExpandTransformation):
         """
         node.validate(parent_sdfg, parent_state)
 
-        x_outer = parent_sdfg.arrays[next(parent_state.in_edges_by_connector(node, "_x")).data.data]
-        y_outer = parent_sdfg.arrays[next(parent_state.in_edges_by_connector(node, "_y")).data.data]
-        res_outer = parent_sdfg.arrays[next(parent_state.out_edges_by_connector(node, "_res")).data.data]
-
         a, scale_inputs = blas_helpers.scale_term(node, "alpha", node.a)
-        n = node.n / x_outer.dtype.veclen
 
-        axpy_sdfg = dace.SDFG("axpy")
+        axpy_sdfg = blas_helpers.connector_sdfg(node, parent_state, parent_sdfg)
+        n = node.n / axpy_sdfg.arrays["_x"].dtype.veclen
         axpy_state = axpy_sdfg.add_state("axpy")
-
-        x_inner = x_outer.clone()
-        x_inner.transient = False
-        y_inner = y_outer.clone()
-        y_inner.transient = False
-        res_inner = res_outer.clone()
-        res_inner.transient = False
-
-        axpy_sdfg.add_datadesc("_x", x_inner)
-        axpy_sdfg.add_datadesc("_y", y_inner)
-        axpy_sdfg.add_datadesc("_res", res_inner)
-        blas_helpers.add_scale_scalars(axpy_sdfg, node, parent_state, parent_sdfg)
 
         x_in = axpy_state.add_read("_x")
         y_in = axpy_state.add_read("_y")
@@ -67,26 +50,15 @@ class ExpandAxpyVectorized(ExpandTransformation):
             "axpy", ["x_conn", "y_conn", *scale_inputs], ["z_conn"], f"z_conn = {a} * x_conn + y_conn"
         )
 
-        # Access container either as an array or as a stream
-        index = "0" if isinstance(x_inner, dt.Stream) else "i"
-        axpy_state.add_memlet_path(
-            x_in, vec_map_entry, axpy_tasklet, dst_conn="x_conn", memlet=dace.Memlet(f"_x[{index}]")
-        )
-
-        index = "0" if isinstance(y_inner, dt.Stream) else "i"
-        axpy_state.add_memlet_path(
-            y_in, vec_map_entry, axpy_tasklet, dst_conn="y_conn", memlet=dace.Memlet(f"_y[{index}]")
-        )
+        axpy_state.add_memlet_path(x_in, vec_map_entry, axpy_tasklet, dst_conn="x_conn", memlet=dace.Memlet("_x[i]"))
+        axpy_state.add_memlet_path(y_in, vec_map_entry, axpy_tasklet, dst_conn="y_conn", memlet=dace.Memlet("_y[i]"))
 
         for connector, memlet in scale_inputs.items():
             axpy_state.add_memlet_path(
                 axpy_state.add_read(memlet.data), vec_map_entry, axpy_tasklet, dst_conn=connector, memlet=memlet
             )
 
-        index = "0" if isinstance(res_inner, dt.Stream) else "i"
-        axpy_state.add_memlet_path(
-            axpy_tasklet, vec_map_exit, z_out, src_conn="z_conn", memlet=dace.Memlet(f"_res[{index}]")
-        )
+        axpy_state.add_memlet_path(axpy_tasklet, vec_map_exit, z_out, src_conn="z_conn", memlet=dace.Memlet("_res[i]"))
 
         return axpy_sdfg
 
@@ -236,6 +208,9 @@ class Axpy(dace.sdfg.nodes.LibraryNode):
     """
 
     # Global properties
+    #: Its expansions read the operands from the memlet subsets (``blas_helpers.operand``)
+    operand_subsets = "squeeze"
+
     implementations = {
         "pure": ExpandAxpyVectorized,
         "OpenBLAS": ExpandAxpyOpenBLAS,
@@ -245,7 +220,6 @@ class Axpy(dace.sdfg.nodes.LibraryNode):
         "CUDA (block strided)": ExpandAxpyCUDABlock,
     }
     default_implementation = None
-    matrix_connectors: tuple[str, ...] = ()
 
     # Object fields
     a = dace.properties.SymbolicProperty(allow_none=False, default=dace.symbolic.symbol("a"), category="Semantics")

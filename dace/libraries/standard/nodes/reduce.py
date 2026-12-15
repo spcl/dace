@@ -2407,12 +2407,17 @@ class Reduce(dace.sdfg.nodes.LibraryNode):
     operand_subsets = "squeeze"
 
     def operand_dims(self, connector, subset, array, operand):
-        # Only the input: ``axes`` numbers its dimensions, so they move with them (``rebind_operand``)
-        if connector != INPUT_CONNECTOR_NAME:
+        dims = super().operand_dims(connector, subset, array, operand)
+        # Every expansion takes the output extent off every dimension of the output memlet: a unit dimension the
+        # View drops would be one more output dimension to them
+        if connector == OUTPUT_CONNECTOR_NAME and dims is not None and len(dims) != len(subset):
             return None
-        return super().operand_dims(connector, subset, array, operand)
+        return dims
 
     def rebind_operand(self, connector: str, dims: list[int]) -> None:
+        # ``axes`` numbers the input's dimensions only
+        if connector != INPUT_CONNECTOR_NAME:
+            return
         # Every axis of the operand stays a full reduction (``None``), which the vendor expansions match on
         if self.axes is not None:
             self.axes = None if len(self.axes) == len(dims) else [dims[a] for a in self.axes]

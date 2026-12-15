@@ -47,6 +47,9 @@ class MergeLibraryNode(nodes.LibraryNode):
     """Per-element select: ``_mrg_out = _mrg_t if _mrg_mask else _mrg_f``, each input broadcast against
     the result."""
 
+    #: Its expansions read every dimension of an operand subset: ``dim`` and the shapes number them
+    operand_subsets = "exact"
+
     implementations = {"Auto": in_kernel_block_or(ExpandPure), "pure": ExpandPure, "CUDA (block)": ExpandCUDABlock}
     default_implementation = "Auto"
 

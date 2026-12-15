@@ -48,6 +48,9 @@ class FourierTransform(nodes.LibraryNode):
     dimensions. ``half_spectrum`` keeps only the non-negative frequencies of the last axis (``rfftn`` / ``irfftn``).
     """
 
+    #: Its expansions read every dimension of an operand subset: ``axes`` numbers them
+    operand_subsets = "exact"
+
     factor = properties.SymbolicProperty(
         category="Semantics", desc="Coefficient to multiply outputs. Used for normalization", default=1.0
     )

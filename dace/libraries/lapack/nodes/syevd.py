@@ -179,6 +179,8 @@ class Syevd(dace.sdfg.nodes.LibraryNode):
     (eigenvalues, ascending, of the real type of the matrix), ``_res`` (info).
     """
 
+    #: Its expansions read the operands from the memlet subsets
+    operand_subsets = "squeeze"
     implementations = {
         "OpenBLAS": ExpandSyevdOpenBLAS,
         "MKL": ExpandSyevdMKL,

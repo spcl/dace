@@ -201,6 +201,9 @@ class ExtremeIndex(nodes.LibraryNode):
     """The index of the extreme element of ``_x``, whole-array or along ``dim``, among the elements an optional
     ``_mask`` selects."""
 
+    #: Its expansions read every dimension of an operand subset: ``dim`` and the shapes number them
+    operand_subsets = "exact"
+
     FUNC: str
 
     one_based = properties.Property(dtype=bool, default=True, desc="Return a 1-based index, as Fortran does.")

@@ -228,6 +228,9 @@ ExpandTriangularSolveHipBLAS = hip_dialect.hip_expansion(
 class TriangularSolve(dace.sdfg.nodes.LibraryNode):
     """``x = op(A)^-1 b`` for a triangular ``A`` (the module docstring)."""
 
+    #: Its expansions read the operands from the memlet subsets (``blas_helpers.operand``)
+    operand_subsets = "squeeze"
+
     implementations = {
         "pure": ExpandTriangularSolvePure,
         "OpenBLAS": ExpandTriangularSolveOpenBLAS,
@@ -235,7 +238,6 @@ class TriangularSolve(dace.sdfg.nodes.LibraryNode):
         "hipBLAS": ExpandTriangularSolveHipBLAS,
     }
     default_implementation = "pure"
-    matrix_connectors: tuple[str, ...] = ()
 
     lower = dace.properties.Property(dtype=bool, default=False, desc="read the lower triangle of A")
     trans = dace.properties.Property(dtype=int, default=0, desc="0: A x = b, 1: A^T x = b, 2: A^H x = b")

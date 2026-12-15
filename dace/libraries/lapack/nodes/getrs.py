@@ -168,6 +168,8 @@ class ExpandGetrsBlock(ExpandLapackBlock):
 @dace.library.node
 class Getrs(dace.sdfg.nodes.LibraryNode):
     # Global properties
+    #: Its expansions read the operands from the memlet subsets
+    operand_subsets = "squeeze"
     implementations = {
         "OpenBLAS": ExpandGetrsOpenBLAS,
         "MKL": ExpandGetrsMKL,

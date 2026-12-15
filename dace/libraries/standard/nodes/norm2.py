@@ -99,6 +99,9 @@ class ExpandNorm2CUDABlock(ExpandTransformation):
 class Norm2(nodes.LibraryNode):
     """Fortran ``NORM2(X [, DIM])``: the Euclidean norm."""
 
+    #: Its expansions read every dimension of an operand subset: ``dim`` and the shapes number them
+    operand_subsets = "exact"
+
     implementations = {
         "Auto": in_kernel_block_or(ExpandNorm2Pure),
         "pure": ExpandNorm2Pure,

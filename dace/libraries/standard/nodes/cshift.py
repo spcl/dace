@@ -86,6 +86,9 @@ class CShift(nodes.LibraryNode):
     direction is named on the node instead of negated by each caller.
     """
 
+    #: Its expansions read every dimension of an operand subset: ``dim`` and the shapes number them
+    operand_subsets = "exact"
+
     implementations = {
         "Auto": in_kernel_block_or(ExpandCShiftPure),
         "pure": ExpandCShiftPure,
