@@ -442,7 +442,7 @@ class ExpandArgReduceAuto(ExpandTransformation):
 
     @staticmethod
     def expansion(node: "ArgReduce", parent_state: dace.SDFGState, parent_sdfg: dace.SDFG):
-        return schedule_dispatch(ExpandArgReduceAuto, node, parent_state)
+        return schedule_dispatch(node, parent_state)
 
 
 @library.node

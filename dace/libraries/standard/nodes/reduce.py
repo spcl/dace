@@ -665,21 +665,16 @@ class ExpandReduceAuto(pm.ExpandTransformation):
 
     @staticmethod
     def expansion(node: "Reduce", state: SDFGState, sdfg: SDFG):
-        ExpandReduceAuto.environments = []
         block = in_kernel_block_implementation(node, state)
         if block is not None:
             node.implementation = block
             release_kernel_block_size(node, state)
-            ExpandReduceAuto.environments = list(Reduce.implementations[block].environments)
-            return Reduce.implementations[block].expansion(node, state, sdfg)
+            return Reduce.implementations[block].delegate(node, state, sdfg)
         if node.schedule == dtypes.ScheduleType.Sequential and node.identity is not None:
             return ExpandReducePureSequentialDim.delegate(node, state, sdfg)
         if node.schedule in dtypes.GPU_SCHEDULES:
             stage_gpu_reduction_output(node, state, sdfg)
-            expanded = ExpandReduceGPUAuto.expansion(node, state, sdfg)
-            # The GPU expansion picks its own environments when it delegates to CUB
-            ExpandReduceAuto.environments = list(ExpandReduceGPUAuto.environments)
-            return expanded
+            return ExpandReduceGPUAuto.delegate(node, state, sdfg)
         if node.schedule == dtypes.ScheduleType.Default:
             # Un-inferred: stay in dataflow form so later passes can still match the reduction.
             return ExpandReducePure.delegate(node, state, sdfg)
@@ -1738,13 +1733,6 @@ class ExpandReduceGPUAuto(pm.ExpandTransformation):
         """
         from dace.codegen import common
 
-        # This expansion emits inline device code needing no external environment. Reset here so a
-        # previous Custom-WCR delegation (which sets the CUB scratch environments below) does not leak
-        # its 128 MB scratch-pool environment onto this non-Custom expansion. ``ExpandTransformation``
-        # attaches ``type(self).environments`` to the expanded node, so the value at the end of this
-        # method call is the one that takes effect.
-        ExpandReduceGPUAuto.environments = []
-
         node.validate(sdfg, state)
         inedge: graph.MultiConnectorEdge = node.input_edge(state)
         outedge: graph.MultiConnectorEdge = node.output_edge(state)
@@ -1787,11 +1775,7 @@ class ExpandReduceGPUAuto(pm.ExpandTransformation):
         # guaranteed set here (checked above), which CUB device requires.
         redtype = detect_reduction_type(node.wcr)
         if redtype == dtypes.ReductionType.Custom:
-            # The CUB DeviceReduce functor path emits ``::dace::cub::get_scratch<ReduceTag>`` and needs
-            # the per-stream scratch-pool environment (ReduceScratch). ``ExpandTransformation.apply``
-            # attaches THIS transformation's ``environments`` to the delegated expansion, so carry the
-            # CUB scratch environments here (reset to ``[]`` for the non-Custom path above).
-            ExpandReduceGPUAuto.environments = list(ExpandReduceCUDADevice._resolve_environments())
+            # The delegation carries CUB's environments, the per-stream scratch pool (ReduceScratch) included.
             return ExpandReduceCUDADevice.delegate(node, state, sdfg)
 
         partial_identity = dtypes.reduction_identity(raw_output_data.dtype.base_type, redtype)

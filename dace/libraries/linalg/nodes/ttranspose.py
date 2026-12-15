@@ -575,12 +575,7 @@ class ExpandTensorTransposeCUDA(ExpandTransformation):
             return single_element_copy(node, state, sdfg)
         plain_swap = list(node.axes) == [1, 0] and len(inp_shape) == 2 and node.alpha == 1 and node.beta == 0
         if not plain_swap:
-            # ``ExpandTransformation.apply`` attaches THIS class's ``environments`` to whatever is
-            # returned, so a delegation has to carry the delegate's -- otherwise cuTENSOR's expansion
-            # is emitted without its library and the unit fails to link.
-            delegate = ExpandTensorTransposeCUDA.tensor_delegate()
-            ExpandTensorTransposeCUDA.environments = list(delegate.environments)
-            return delegate.delegate(node, state, sdfg, **kwargs)
+            return ExpandTensorTransposeCUDA.tensor_delegate().delegate(node, state, sdfg, **kwargs)
         ExpandTensorTransposeCUDA.environments = [TiledTranspose]
 
         # The kernel takes leading dimensions separately, so the extents are the region's and the

@@ -359,7 +359,7 @@ class ExpandAuto(ExpandTransformation):
 
     @staticmethod
     def expansion(node: "ScatterConflictCheck", state: dace.SDFGState, sdfg: dace.SDFG):
-        return schedule_dispatch(ExpandAuto, node, state)
+        return schedule_dispatch(node, state)
 
 
 @library.node

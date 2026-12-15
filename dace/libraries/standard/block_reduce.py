@@ -606,11 +606,10 @@ def select_implementation_by_schedule(node: nodes.LibraryNode, parent_state: SDF
     return in_kernel_block_implementation(node, parent_state) or implementation_by_schedule(node)
 
 
-def schedule_dispatch(auto_cls: type, node: nodes.LibraryNode, parent_state: SDFGState):
-    """Expand ``node`` through the lowering :func:`select_implementation_by_schedule` picks, carrying its
-    environments onto ``auto_cls`` (the ``'Auto'`` expansion) so a CUDA pick still links its library.
+def schedule_dispatch(node: nodes.LibraryNode, parent_state: SDFGState):
+    """Expand ``node`` through the lowering :func:`select_implementation_by_schedule` picks. The pick is a
+    delegation, so the expanded node carries the picked lowering's environments.
 
-    :param auto_cls: the calling ``'Auto'`` expansion class.
     :param node: the library node being expanded.
     :param parent_state: state containing ``node``.
     :returns: whatever the picked expansion returns.
@@ -620,10 +619,7 @@ def schedule_dispatch(auto_cls: type, node: nodes.LibraryNode, parent_state: SDF
         # The block collective's lane map now sets the block size of the kernels around it
         release_kernel_block_size(node, parent_state)
     name = block or implementation_by_schedule(node)
-    expansion = auto_dispatch(node, parent_state, lambda *args: name, type(node))
-    # after the dispatch: an expansion may fill its environments inside ``expansion()``
-    auto_cls.environments = list(type(node).implementations[name].environments)
-    return expansion
+    return auto_dispatch(node, parent_state, lambda *args: name, type(node))
 
 
 def in_kernel_block_or(fallback: type) -> type:
@@ -638,15 +634,10 @@ def in_kernel_block_or(fallback: type) -> type:
         def expansion(node, parent_state, parent_sdfg, *args, **kwargs):
             block = in_kernel_block_implementation(node, parent_state)
             if block is None:
-                ExpandBlockOr.environments = list(fallback.environments)
-                return fallback.expansion(node, parent_state, parent_sdfg, *args, **kwargs)
+                return fallback.delegate(node, parent_state, parent_sdfg, *args, **kwargs)
             release_kernel_block_size(node, parent_state)
             node.implementation = block
-            chosen = type(node).implementations[block]
-            expanded = chosen.expansion(node, parent_state, parent_sdfg)
-            # after the expansion: it may fill its environments inside ``expansion()``
-            ExpandBlockOr.environments = list(chosen.environments)
-            return expanded
+            return type(node).implementations[block].delegate(node, parent_state, parent_sdfg)
 
     ExpandBlockOr.__name__ = ExpandBlockOr.__qualname__ = f"{fallback.__name__}BlockOr"
     return library.expansion(ExpandBlockOr)

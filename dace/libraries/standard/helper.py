@@ -265,7 +265,7 @@ def auto_dispatch(
     impl_name = select_fn(node, parent_state)
     assert impl_name != "Auto", f"{select_fn.__name__} must not return 'Auto'."
     node.implementation = impl_name
-    return library_cls.implementations[impl_name].expansion(node, parent_state, parent_state.sdfg)
+    return library_cls.implementations[impl_name].delegate(node, parent_state, parent_state.sdfg)
 
 
 def implementation_by_schedule(node: nodes.LibraryNode) -> str:

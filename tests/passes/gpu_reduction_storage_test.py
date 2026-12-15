@@ -125,22 +125,31 @@ def test_ite_custom_wcr_lowers_to_device_functor_ternary(impl):
     )
 
 
+def expanded_environments(sdfg: dace.SDFG) -> set[str]:
+    """The environments every node the expansion left carries."""
+    return {
+        str(env)
+        for node, _ in sdfg.all_nodes_recursive()
+        if isinstance(node, (dace.nodes.Tasklet, dace.nodes.NestedSDFG))
+        for env in node.environments
+    }
+
+
 def test_gpuauto_delegates_custom_and_resets_environment():
     """GPUAuto carries the CUB scratch environment ONLY when delegating a Custom WCR; a subsequent
     non-Custom GPUAuto expansion must not leak that (128 MB) environment."""
-    from dace.libraries.standard.nodes.reduce import ExpandReduceGPUAuto
-
-    # Custom -> delegates, GPUAuto env includes CUB ReduceScratch.
     custom = build_reduce(
         dtypes.StorageType.GPU_Global, "GPUAuto", wcr="lambda a, b: a if a > b else b", identity=-1e300
     )
     custom.expand_library_nodes()
-    env_paths = {e if isinstance(e, str) else e.full_class_path() for e in ExpandReduceGPUAuto.environments}
-    assert any("ReduceScratch" in p for p in env_paths), "Custom delegation must carry the CUB ReduceScratch env"
-    # Non-Custom -> inline device maps, env reset to empty (no leaked 128 MB scratch pool).
+    assert any("ReduceScratch" in env for env in expanded_environments(custom)), (
+        "Custom delegation must carry the CUB ReduceScratch env"
+    )
     plain = build_reduce(dtypes.StorageType.GPU_Global, "GPUAuto")
     plain.expand_library_nodes()
-    assert list(ExpandReduceGPUAuto.environments) == [], "non-Custom GPUAuto must reset environments to empty"
+    assert not any("ReduceScratch" in env for env in expanded_environments(plain)), (
+        "non-Custom GPUAuto must not carry the CUB scratch pool"
+    )
 
 
 if __name__ == "__main__":

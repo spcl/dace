@@ -278,7 +278,7 @@ class ExpandFindFirstAuto(ExpandTransformation):
 
     @staticmethod
     def expansion(node: "FindFirst", state: dace.SDFGState, sdfg: dace.SDFG):
-        return schedule_dispatch(ExpandFindFirstAuto, node, state)
+        return schedule_dispatch(node, state)
 
 
 def find_first_signature(node: "FindFirst", state: dace.SDFGState, sdfg: dace.SDFG) -> list[tuple[str, str]]:

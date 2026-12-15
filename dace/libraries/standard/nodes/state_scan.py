@@ -778,7 +778,7 @@ class ExpandAuto(ExpandTransformation):
 
     @staticmethod
     def expansion(node: "StateScan", state: dace.SDFGState, sdfg: SDFG):
-        return schedule_dispatch(ExpandAuto, node, state)
+        return schedule_dispatch(node, state)
 
 
 @library.node
