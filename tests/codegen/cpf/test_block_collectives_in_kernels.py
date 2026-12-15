@@ -173,9 +173,18 @@ def test_a_block_level_fill_renders_as_its_lane_loop(language: str):
 # The arms of a row's if/else (a fill and a copy) are one selecting [M, N] map: a 2-D grid, no lane loop per arm.
 @pytest.mark.parametrize("language", ["cuda", "hip"])
 def test_a_masked_row_fill_or_copy_is_one_two_dimensional_selecting_kernel(language: str):
-    device = render_gpu(masked_rows, f"cpf_masked_rows_{language}", language=language).device_code
+    with dace.config.set_temporary("optimizer", "canonicalization", "gpu_auto_specialize", value=False):
+        device = render_gpu(masked_rows, f"cpf_masked_rows_{language}", language=language).device_code
     assert device.count("__global__") == 1, device
     assert "? 0.0 :" in device and "+= 256" not in device, device
+
+
+# The auto-specialized form of the same kernel: two lanes per thread select between the arms as one tile select.
+@pytest.mark.parametrize("language", ["cuda", "hip"])
+def test_an_auto_specialized_masked_row_kernel_selects_two_lanes_per_thread(language: str):
+    device = render_gpu(masked_rows, f"cpf_masked_rows_vec_{language}", language=language).device_code
+    assert device.count("__global__") == 1, device
+    assert "select_b_t[2]" in device and "(2 * threadIdx.x)" in device and "+= 256" not in device, device
 
 
 # Reproducer: the block scan called ``dace::cuda_scan::detail::block_scan``, a runtime symbol no standalone unit has.
@@ -288,6 +297,7 @@ if __name__ == "__main__":
             test_a_block_level_node_renders_as_its_block_collective(family, language)
         test_a_block_level_fill_renders_as_its_lane_loop(language)
         test_a_masked_row_fill_or_copy_is_one_two_dimensional_selecting_kernel(language)
+        test_an_auto_specialized_masked_row_kernel_selects_two_lanes_per_thread(language)
         for shape in sorted(SCANS):
             test_a_block_scan_renders_without_the_runtime(shape, language)
         for shape in sorted(GEMM_SHAPES):

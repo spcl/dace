@@ -26,6 +26,11 @@ only the cells inside the array); a region whose bound is not a constant -- a da
 tile does not cut -- is not staged, nor is one whose buffer would overflow ``shared_memory_bytes``. A region is
 staged for reading only if the kernel does not also write the array, and for writing only if every thread writes
 its cell (no dynamic or write-conflict-resolved memlet), so the copy back never overwrites a cell with stale data.
+
+Staging pays a barrier and the copy instructions, and saves only the global traffic the cache would not have
+absorbed. A block whose read regions together fit in ``cache_resident_bytes`` is therefore left as it is (reported
+as ``cached:<name>``): on an A100, staging ICON's ``z_ekinh`` weight and index tables (about 1 KiB per block) left
+the DRAM bytes unchanged and made the kernel 1.6-1.9x slower, the barrier its top stall.
 """
 
 import copy
@@ -141,6 +146,13 @@ class StageThreadBlockData(ppl.Pass):
     shared_memory_bytes = properties.Property(
         dtype=int, default=48 * 1024, desc="Shared memory one block may use for the staged buffers."
     )
+    # shortcut: one fixed size (half the 32 KiB L1 of an MI300A CU) stands for cache residency; upgrade to a per-target
+    # L1/L2 reuse model when a kernel with a larger cache-resident footprint measures a loss.
+    cache_resident_bytes = properties.Property(
+        dtype=int,
+        default=16 * 1024,
+        desc="A block whose read regions fit together in this many bytes reads them through the cache, unstaged.",
+    )
 
     def __init__(
         self,
@@ -148,8 +160,10 @@ class StageThreadBlockData(ppl.Pass):
         stage_stores: bool = False,
         aligned_words: bool = True,
         shared_memory_bytes: int = 48 * 1024,
+        cache_resident_bytes: int = 16 * 1024,
     ) -> None:
         super().__init__()
+        self.cache_resident_bytes = cache_resident_bytes
         self.stage_loads = stage_loads
         self.stage_stores = stage_stores
         self.aligned_words = aligned_words
@@ -164,7 +178,8 @@ class StageThreadBlockData(ppl.Pass):
     def apply_pass(self, sdfg: SDFG, pipeline_results: dict[str, Any]) -> dict[str, list[str]] | None:
         """Stage the data of every kernel of ``sdfg`` and its nested SDFGs.
 
-        :returns: per kernel label, the arrays staged (``load:<name>`` / ``store:<name>``); None if none were.
+        :returns: per kernel label, the arrays staged (``load:<name>`` / ``store:<name>``) and the read regions left to the
+            cache (``cached:<name>``); None if no kernel has either.
         """
         kernels = [
             (state, node)
@@ -179,7 +194,11 @@ class StageThreadBlockData(ppl.Pass):
             budget = [self.shared_memory_bytes]
             done = []
             if self.stage_loads:
-                done += [f"load:{name}" for name in self.stage_reads(state, kernel, block, budget)]
+                regions = self.read_regions(state, kernel, block)
+                if sum(size for _, _, size in regions) <= self.cache_resident_bytes:
+                    done += [f"cached:{name}" for name, _, _ in regions]
+                else:
+                    done += [f"load:{name}" for name in self.stage_reads(state, kernel, block, budget)]
             if self.stage_stores:
                 done += [f"store:{name}" for name in self.stage_writes(state, kernel, block, budget)]
             if done:
@@ -242,17 +261,11 @@ class StageThreadBlockData(ppl.Pass):
     ) -> list:
         """Stage the regions ``block`` reads, of the arrays ``names`` only if given; returns the arrays staged."""
         sdfg = state.sdfg
-        written = written_arrays(state, kernel)
         candidates = []
-        for edge in state.in_edges(block):
-            if edge.src is not kernel or edge.data.is_empty() or edge.data.data in written:
-                continue
-            if names is not None and edge.data.data not in names:
-                continue
-            found = self.region(sdfg, edge.data)
-            if found is not None and found[1] <= budget[0]:
-                budget[0] -= found[1]
-                candidates.append((edge.data.data, found[0]))
+        for name, shape, size in self.read_regions(state, kernel, block, names):
+            if size <= budget[0]:
+                budget[0] -= size
+                candidates.append((name, shape))
         buffers = []
         copies = []
         for name, _ in candidates:
@@ -274,6 +287,23 @@ class StageThreadBlockData(ppl.Pass):
             state.add_edge(buffer, None, barrier, None, Memlet())
         state.add_edge(barrier, None, block, None, Memlet())
         return [name for name, _ in candidates]
+
+    def read_regions(
+        self, state: SDFGState, kernel: nodes.MapEntry, block: nodes.MapEntry, names: Collection[str] | None = None
+    ) -> list[tuple[str, list[int], int]]:
+        """``(array, buffer shape, bytes)`` of every stageable region ``block`` reads, of the arrays ``names`` only if
+        given; an array the kernel also writes is not stageable."""
+        written = written_arrays(state, kernel)
+        regions = []
+        for edge in state.in_edges(block):
+            if edge.src is not kernel or edge.data.is_empty() or edge.data.data in written:
+                continue
+            if names is not None and edge.data.data not in names:
+                continue
+            found = self.region(state.sdfg, edge.data)
+            if found is not None:
+                regions.append((edge.data.data, found[0], found[1]))
+        return regions
 
     def collective_copy(
         self,

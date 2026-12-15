@@ -1146,9 +1146,10 @@ class VectorizeMultiDim(ppl.Pipeline):
         gpu = dace.dtypes.StorageType.GPU_Global
         host = (dace.dtypes.StorageType.CPU_Heap, dace.dtypes.StorageType.Default, dace.dtypes.StorageType.Register)
         for state in sdfg.states():
+            scopes_of = state.scope_dict()
             for node in state.nodes():
-                # One inside a kernel's map is device code already: a device schedule would nest a kernel in it
-                if not isinstance(node, Reduce) or state.entry_node(node) is not None:
+                # One inside a kernel already runs on the device, as the kernel lowered it (a block fold)
+                if not isinstance(node, Reduce) or scopes_of[node] is not None:
                     continue
                 node.schedule = dace.dtypes.ScheduleType.GPU_Device
                 for e in state.in_edges(node):

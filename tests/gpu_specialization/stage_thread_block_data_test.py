@@ -52,7 +52,7 @@ def test_loads_are_staged_with_one_barrier():
     """The weights and indices a tile reads are copied to shared memory collectively, one barrier after all of
     them; ``A`` (gathered across the whole row) is not bounded by the tile and stays in global memory."""
     sdfg = canonical_gpu("stage_loads")
-    staged = StageThreadBlockData().apply_pass(sdfg, {})
+    staged = StageThreadBlockData(cache_resident_bytes=0).apply_pass(sdfg, {})
     assert staged and sorted(next(iter(staged.values()))) == ["load:idx", "load:w"]
     shared = {name for name, desc in sdfg.arrays.items() if desc.storage == dtypes.StorageType.GPU_Shared}
     assert shared == {"shm_idx", "shm_w"}
@@ -65,7 +65,7 @@ def test_loads_are_staged_with_one_barrier():
 def test_stores_are_staged_behind_a_barrier():
     """With ``stage_stores`` the output tile is written to shared memory and copied out after a barrier."""
     sdfg = canonical_gpu("stage_stores")
-    staged = StageThreadBlockData(stage_stores=True).apply_pass(sdfg, {})
+    staged = StageThreadBlockData(stage_stores=True, cache_resident_bytes=0).apply_pass(sdfg, {})
     assert "store:B" in next(iter(staged.values()))
     assert len([t for t in nodes_of(sdfg, dace.nodes.Tasklet) if is_barrier(t)]) == 2
     sdfg.validate()
@@ -78,7 +78,7 @@ def test_stores_are_staged_behind_a_barrier():
 def test_the_default_sync_adds_no_second_barrier():
     """The code generator's shared-memory sync sees the stage's barrier and adds none of its own."""
     sdfg = canonical_gpu("stage_sync")
-    StageThreadBlockData(stage_stores=True).apply_pass(sdfg, {})
+    StageThreadBlockData(stage_stores=True, cache_resident_bytes=0).apply_pass(sdfg, {})
     DefaultSharedMemorySync().apply_pass(sdfg, None)
     assert len([t for t in nodes_of(sdfg, dace.nodes.Tasklet) if is_barrier(t)]) == 2
 
@@ -87,7 +87,7 @@ def test_a_coarsened_kernel_is_staged_through_its_thread_block_map():
     """A kernel tiled along its coalesced axis already has its thread-block map; its memlets carry the tile's
     over-approximated bounds (``SymExpr``), and the copies move the exact, clipped region."""
     sdfg = canonical_gpu("stage_coarsened", factor=4)
-    staged = StageThreadBlockData(stage_stores=True).apply_pass(sdfg, {})
+    staged = StageThreadBlockData(stage_stores=True, cache_resident_bytes=0).apply_pass(sdfg, {})
     assert sorted(next(iter(staged.values()))) == ["load:idx", "load:w", "store:B"]
     for copy_node in nodes_of(sdfg, CopyLibraryNode):
         state = next(s for n, s in sdfg.all_nodes_recursive() if n is copy_node)
@@ -100,7 +100,50 @@ def test_a_coarsened_kernel_is_staged_through_its_thread_block_map():
 
 def test_a_tile_larger_than_the_budget_is_not_staged():
     sdfg = canonical_gpu("stage_budget")
-    assert StageThreadBlockData(shared_memory_bytes=16).apply_pass(sdfg, {}) is None
+    assert StageThreadBlockData(shared_memory_bytes=16, cache_resident_bytes=0).apply_pass(sdfg, {}) is None
+
+
+def test_tables_the_cache_holds_are_not_staged():
+    # Reproducer: StageThreadBlockData staged z_ekinh's 1 KiB weight and index tables per block; on an A100 the DRAM
+    # bytes stayed the same and the kernel ran 1.6-1.9x slower, the stage barrier its top stall.
+    sdfg = canonical_gpu("stage_cached")
+    staged = StageThreadBlockData().apply_pass(sdfg, {})
+    assert staged and sorted(next(iter(staged.values()))) == ["cached:idx", "cached:w"]
+    assert not any(desc.storage == dtypes.StorageType.GPU_Shared for desc in sdfg.arrays.values())
+    assert not nodes_of(sdfg, CopyLibraryNode)
+    assert not any(is_barrier(node) for node in nodes_of(sdfg, dace.nodes.Tasklet))
+
+
+def test_a_coarsened_thread_takes_one_chunk_of_a_symbolic_axis():
+    # Reproducer: after CoarsenKernelThreads (9 levels per thread) TileKernelsCoalesced coarsened the axis again by 4,
+    # so a block of 16 thread rows spanned 576 levels; at NLEV 144 rows 4-15 had no work (warps active 56.6% -> 30.9%).
+    nlev, nproma = dace.symbol("NLEV", dace.int64), dace.symbol("NPROMA", dace.int64)
+
+    @dace.program
+    def zekin_klon(
+        e_bln: dace.float64[3, nproma],
+        edge_idx: dace.int32[3, nproma],
+        kin: dace.float64[nlev, nproma],
+        out: dace.float64[nlev, nproma],
+    ):
+        for jk, jc in dace.map[0:nlev, 0:nproma]:
+            out[jk, jc] = (
+                e_bln[0, jc] * kin[jk, edge_idx[0, jc]]
+                + e_bln[1, jc] * kin[jk, edge_idx[1, jc]]
+                + e_bln[2, jc] * kin[jk, edge_idx[2, jc]]
+            )
+
+    sdfg = zekin_klon.to_sdfg(simplify=True)
+    sdfg.name = "coarse_chunk"
+    canonicalize(sdfg, target="gpu")
+    offload_to_gpu(sdfg)
+    CoarsenKernelThreads(factors={"jk": 9}).apply_pass(sdfg, {})
+    finalize_for_target(sdfg, "gpu")
+    StageThreadBlockData().apply_pass(sdfg, {})  # the z_ekinh experiment's order; it gives the kernel its block map
+    blocks = [n for n in nodes_of(sdfg, dace.nodes.MapEntry) if n.map.schedule == dtypes.ScheduleType.GPU_ThreadBlock]
+    assert len(blocks) == 1
+    steps = {p: int(r[2]) for p, r in zip(blocks[0].map.params, blocks[0].map.range) if "jk" in p}
+    assert list(steps.values()) == [9], blocks[0].map.range
 
 
 #: Rows and columns of the 2-D coarsened case: a 6 x 2 tile per thread that divides neither the block nor the array.
@@ -122,7 +165,7 @@ def coarsened_2d(name: str, dtype: dace.typeclass) -> dace.SDFG:
     offload_to_gpu(sdfg)
     CoarsenKernelThreads(factors={"i": 6, "j": 2}).apply_pass(sdfg, {})
     finalize_for_target(sdfg, "gpu")
-    StageThreadBlockData(stage_stores=True).apply_pass(sdfg, {})
+    StageThreadBlockData(stage_stores=True, cache_resident_bytes=0).apply_pass(sdfg, {})
     return sdfg
 
 
@@ -170,7 +213,7 @@ def test_staged_kernels_compute_what_numpy_does(stores, dtype, factor):
 
     m, n = 37, 1013
     sdfg = canonical_gpu(f"stage_numeric_{int(stores)}_{dtype.to_string()}_f{factor}", dtype, factor)
-    StageThreadBlockData(stage_stores=stores).apply_pass(sdfg, {})
+    StageThreadBlockData(stage_stores=stores, cache_resident_bytes=0).apply_pass(sdfg, {})
     rng = np.random.default_rng(0)
     npt = dtype.as_numpy_dtype()
     w, a = rng.random((3, n)).astype(npt), rng.random((m, n)).astype(npt)
@@ -186,6 +229,8 @@ if __name__ == "__main__":
     test_the_default_sync_adds_no_second_barrier()
     test_a_coarsened_kernel_is_staged_through_its_thread_block_map()
     test_a_tile_larger_than_the_budget_is_not_staged()
+    test_tables_the_cache_holds_are_not_staged()
+    test_a_coarsened_thread_takes_one_chunk_of_a_symbolic_axis()
     test_a_staged_store_of_a_2d_coarsened_kernel_copies_back_only_its_blocks_cells()
     test_a_staged_2d_coarsened_kernel_computes_what_numpy_does(dace.float16)
     test_a_staged_2d_coarsened_kernel_computes_what_numpy_does(dace.float32)

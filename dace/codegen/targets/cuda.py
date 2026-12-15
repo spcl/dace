@@ -2127,24 +2127,8 @@ gpuError_t __err = {backend}{launch}((void*){kname}, dim3({gdims}), dim3({bdims}
             callsite_stream.write(outer_stream.getvalue())
 
     def detected_chiplet_count(self) -> int:
-        """
-        Returns the number of chiplets of the GPU of this machine, or 1 if it cannot be determined.
-
-        Called when the ``compiler.cuda.chiplet_number`` configuration entry is left at its default of 0,
-        which means that the number of chiplets has not been configured by the user. A detected number is
-        written back to that entry, so that the rest of the process sees the number the code is generated
-        for. Only the HIP backend is queried, chiplets being a feature of AMD GPUs, and a failure to
-        determine the number leaves the entry alone and disables the distribution.
-        """
-        if self.backend != "hip":
-            return 1
-
-        chiplets = common.get_gpu_chiplet_count()
-        if chiplets is None:
-            return 1
-
-        Config.set("compiler", "cuda", "chiplet_number", value=chiplets)
-        return chiplets
+        """The number of chiplets of this machine's GPU for this backend (:func:`detected_chiplet_count`)."""
+        return detected_chiplet_count(self.backend)
 
     def chiplet_count(
         self,
@@ -3614,19 +3598,18 @@ def thread_block_extent(tbmap: nodes.Map, sym_map: dict) -> list:
 
 def detected_chiplet_count(backend: str) -> int:
     """
-    Returns the number of chiplets of the GPU of this machine, or 1 if it cannot be determined.
+    Returns the number of chiplets of the GPU of this machine.
 
     Called when the ``compiler.cuda.chiplet_number`` configuration entry is left at its default of 0,
     which means that the number of chiplets has not been configured by the user. A detected number is
     written back to that entry, so that the rest of the process sees the number the code is generated
-    for. Only the HIP backend is queried, chiplets being a feature of AMD GPUs, and a failure to
-    determine the number leaves the entry alone and disables the distribution.
+    for. Only the HIP backend is queried, chiplets being a feature of AMD GPUs; a HIP build that cannot
+    determine the number raises (:func:`common.get_gpu_chiplet_count`) instead of silently disabling the
+    distribution.
     """
     if backend != "hip":
         return 1
     chiplets = common.get_gpu_chiplet_count()
-    if chiplets is None:
-        return 1
     Config.set("compiler", "cuda", "chiplet_number", value=chiplets)
     return chiplets
 

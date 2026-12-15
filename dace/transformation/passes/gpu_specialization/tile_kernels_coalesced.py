@@ -20,7 +20,9 @@ order, the reversed map parameters, so ``o`` of a 3-D map is its ``z``); the blo
 ``o``, ``z`` on the next parameter. Without one it is ``lanes x block_threads / lanes``, ``lanes`` the
 :func:`~dace.transformation.passes.gpu_block_size_selection.coalesced_lane_floor`.
 
-Left alone: a one-parameter kernel (folding a streaming map measured no gain on MI300A, see
+Left alone: a kernel whose threads already hold several elements of a strided axis
+(:class:`~dace.transformation.passes.gpu_specialization.coarsen_kernel_threads.CoarsenKernelThreads`,
+:class:`~dace.transformation.passes.gpu_specialization.auto_specialize_kernels.AutoSpecializeKernels`), a one-parameter kernel (folding a streaming map measured no gain on MI300A, see
 :mod:`~dace.transformation.passes.gpu_specialization.grid_stride_kernels`; its block is the domain-matched line),
 a kernel that owns or will own a thread-block level (an inner thread-block map, or a map tagged ``is_warp_tile``
 that ``PromoteWarpTiles`` turns into one), and a tree reduction, whose block is the width of its block-reduce.
@@ -89,6 +91,9 @@ class TileKernelsCoalesced(ppl.Pass):
                 or xfh.gpu_map_has_explicit_threadblocks(state, kernel)
                 or scope_contains_threadblock_map(state, kernel)
                 or map_is_tree_reduction(state, kernel)
+                # Strided by AutoSpecializeKernels or CoarsenKernelThreads: each thread already holds several points;
+                # coarsening again multiplied the levels per block (576 of a 144-level column, 12 of 16 rows idle)
+                or any(symbolic.simplify(step) != 1 for _, _, step in kernel.map.range)
             ):
                 continue
             coalesced = coalesced_param(state, kernel, state.sdfg)

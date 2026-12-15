@@ -28,8 +28,11 @@ def canonical_gpu(name: str) -> dace.SDFG:
     sdfg.name = name
     canonicalize(sdfg, target="gpu")
     offload_to_gpu(sdfg)
-    # The pass under test takes the kernel as the offload leaves it, without the coalesced tiling.
-    with dace.config.set_temporary("optimizer", "canonicalization", "gpu_coarsen_factor", value=1):
+    # The pass under test takes the kernel as the offload leaves it, without the coalesced tiling or vector words.
+    with (
+        dace.config.set_temporary("optimizer", "canonicalization", "gpu_coarsen_factor", value=1),
+        dace.config.set_temporary("optimizer", "canonicalization", "gpu_auto_specialize", value=False),
+    ):
         finalize_for_target(sdfg, "gpu")
     return sdfg
 
@@ -68,10 +71,24 @@ def test_named_factors_on_a_kernel_finalize_tiled_into_thread_blocks_raise():
     sdfg.name = "coarsen_block_tiled"
     canonicalize(sdfg, target="gpu")
     offload_to_gpu(sdfg)
-    finalize_for_target(sdfg, "gpu")
+    with dace.config.set_temporary("optimizer", "canonicalization", "gpu_auto_specialize", value=False):
+        finalize_for_target(sdfg, "gpu")
     with pytest.raises(ValueError, match="already tiled into thread blocks"):
         CoarsenKernelThreads(factors={"i": 4}).apply_pass(sdfg, {})
     assert CoarsenKernelThreads(factor=4).apply_pass(sdfg, {}) is None  # unnamed: a tiled kernel is left alone
+
+
+def test_named_factors_on_a_vectorized_kernel_raise():
+    # Reproducer: finalize_for_target gave each thread a 2-element word of j (AutoSpecializeKernels); coarsening i by 6
+    # afterwards tiled the stepped map, and the run failed with cudaErrorIllegalAddress on an RTX 3090.
+    sdfg = scaled_columns.to_sdfg(simplify=True)
+    sdfg.name = "coarsen_vectorized"
+    canonicalize(sdfg, target="gpu")
+    offload_to_gpu(sdfg)
+    finalize_for_target(sdfg, "gpu")
+    with pytest.raises(ValueError, match="already strided per thread"):
+        CoarsenKernelThreads(factors={"i": 6}).apply_pass(sdfg, {})
+    assert CoarsenKernelThreads(factor=4).apply_pass(sdfg, {}) is None
 
 
 def test_two_parameters_are_coarsened_into_a_tile_per_thread():
@@ -95,7 +112,10 @@ def test_a_factor_past_a_constant_extent_stays_in_bounds():
     sdfg = species_rows.to_sdfg(simplify=True)
     canonicalize(sdfg, target="gpu")
     offload_to_gpu(sdfg)
-    with dace.config.set_temporary("optimizer", "canonicalization", "gpu_coarsen_factor", value=1):
+    with (
+        dace.config.set_temporary("optimizer", "canonicalization", "gpu_coarsen_factor", value=1),
+        dace.config.set_temporary("optimizer", "canonicalization", "gpu_auto_specialize", value=False),
+    ):
         finalize_for_target(sdfg, "gpu")
     applied = CoarsenKernelThreads(factor=64).apply_pass(sdfg, {})
     propagate_memlets_sdfg(sdfg)
@@ -160,5 +180,6 @@ if __name__ == "__main__":
     test_the_outer_axis_becomes_a_serial_loop_of_each_thread()
     test_a_named_parameter_is_coarsened_and_factor_one_changes_nothing()
     test_named_factors_on_a_kernel_finalize_tiled_into_thread_blocks_raise()
+    test_named_factors_on_a_vectorized_kernel_raise()
     test_two_parameters_are_coarsened_into_a_tile_per_thread()
     test_a_factor_past_a_constant_extent_stays_in_bounds()

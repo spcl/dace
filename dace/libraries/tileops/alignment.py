@@ -84,7 +84,7 @@ def enclosing_param_ranges(
                 # Only a TILED dim (step == its width > 1) carries a guarantee; a step-1 dim's
                 # extent divides 1 and says nothing.
                 if as_map_entry(entry).map.label.endswith(TILE_MAIN_MARKER) and as_basic(step).is_Integer and step > 1:
-                    even.append((rng[1] - rng[0] + 1, int(as_expr(step))))
+                    even.append((as_expr(rng[1]) - as_expr(rng[0]) + 1, int(as_expr(step))))
             entry = state.entry_node(entry)
         nsdfg_node = sdfg.parent_nsdfg_node
         if nsdfg_node is None:
@@ -264,17 +264,20 @@ def linear_base_offset(
     add_stride_substitutions(subs, stride_divisor_facts(parent_sdfg), (offset, size))
     # Canonicalization's nonnegativity contract is among the facts at the access
     facts = SymbolResolver().facts_at(parent_state, node)
+    # Innermost scope first: substituting a param can bring in the param of an enclosing map (a strided map inside a
+    # thread-block map starts at ``t_jk``), which a later iteration then substitutes in turn.
     for idx, (param, (start, end, step)) in enumerate(ranges.items()):
         sym = by_name.get(param)
         if sym is None:
             continue
-        coeff = dace.symbolic.simplify(dace.symbolic.equalize_symbol(as_expr(offset).diff(sym).subs(subs)))
+        coeff = dace.symbolic.simplify(dace.symbolic.equalize_symbol(as_expr(at_base).diff(sym).subs(subs)))
         if not dace.symbolic.provably_nonnegative(coeff, with_proof_locals(facts, coeff)):
             return None
         k = sympy.Symbol(f"__dace_align_k{idx}", nonnegative=True, integer=True)
-        start, end, step = (dace.symbolic.pystr_to_symbolic(x) for x in (start, end, step))
+        start, end, step = (as_expr(x) for x in (start, end, step))
         at_base = at_base.subs(sym, start + step * k)
         at_end = at_end.subs(sym, end)
+        by_name.update({str(s): s for s in (start + end).free_symbols if str(s) not in by_name})
     # The residues and bounds below are SymPy's to decide; it decides them over what the facts prove of each symbol
     return tuple(facts_symbols(e.subs(subs), facts) for e in (at_base, at_end, size))
 
@@ -434,9 +437,9 @@ def align_template_arg(
 ) -> str:
     """``", <bytes>"`` or ``", <bytes>, <shift>"`` for a tile_load/tile_store template list.
 
-    Only the CUDA header takes the trailing ``Align`` / ``Shift`` parameters, and only fp16 has a
-    widened path behind them, so every other backend and dtype keeps the exact 3-argument call it
-    emitted before.
+    Only the CUDA header takes the trailing ``Align`` / ``Shift`` parameters, so every other backend
+    keeps the exact 3-argument call. Every dtype copies in the widest aligned word (up to 16 bytes)
+    the proven ``Align`` allows; only a sub-32-bit dtype can carry a ``Shift``.
 
     ``allow_shift`` is the load/store asymmetry: a load may read the aligned window around its
     elements and discard the extras, a store may not write them -- that would clobber the
@@ -445,8 +448,6 @@ def align_template_arg(
     if backend != "cuda":
         return ""
     arr = parent_sdfg.arrays[required(edge.data.data)]
-    if arr.dtype != dace.float16:
-        return ""
     align, shift = array_align_shift(node, parent_state, parent_sdfg, edge, vlen, allow_shift)
     if shift:
         return f", {align}, {shift}"

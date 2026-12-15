@@ -399,9 +399,12 @@ def described_gpu_target(request):
         return
     from dace.config import set_temporary  # Imported late: collection must not depend on importing dace.
 
-    # Pin the CUDA backend too: on an AMD host the auto backend is HIP, and generation-only tests expect CUDA code
+    # Pin the CUDA backend too: on an AMD host the auto backend is HIP, and generation-only tests expect CUDA code.
+    # A test rendering HIP states its chiplet count, since detecting it needs ROCm (amdsmi) and raises without:
+    # one chiplet (no distribution) unless the test asks for more or for detection (chiplet_number 0).
     with (
         set_temporary("compiler", "cuda", "device_multiprocessors", value=304),
         set_temporary("compiler", "cuda", "backend", value="cuda"),
+        set_temporary("compiler", "cuda", "chiplet_number", value=1),
     ):
         yield

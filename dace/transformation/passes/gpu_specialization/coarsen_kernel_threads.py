@@ -18,7 +18,8 @@ axis is read once for ``factor`` times more work (and a stage of it through shar
 over it). The coarsened parameter defaults to the outermost one that is not ``threadIdx.x`` (the last): its
 consecutive elements are a thread's, so the lanes of a wavefront still walk the unit-stride axis. ``factors``
 coarsens several parameters at once (``{"jk": 6, "jc": 2}``: a thread computes a 6 x 2 tile). A map of one parameter
-(by default), a kernel that already has thread-block maps, and a parameter the map does not have are left alone;
+(by default), a kernel that already has thread-block maps or a strided axis (AutoSpecializeKernels' vector words),
+and a parameter the map does not have are left alone;
 a parameter the caller names (``parameter`` or ``factors``) that no kernel coarsens raises instead.
 """
 
@@ -86,10 +87,15 @@ class CoarsenKernelThreads(ppl.Pass):
             if isinstance(node, nodes.MapEntry) and is_kernel(state, node)
         ]
         coarsened = {}
-        tiled = []
+        skipped: dict[nodes.MapEntry, str] = {}
         for state, kernel in kernels:
             if xfh.gpu_map_has_explicit_threadblocks(state, kernel):
-                tiled.append(kernel)
+                skipped[kernel] = "already tiled into thread blocks"
+                continue
+            # A thread that already holds several points of a strided axis (AutoSpecializeKernels' vector word)
+            # would get a tile over a stepped range: the coarsened kernel read out of bounds on an A100.
+            if any(symbolic.simplify(step) != 1 for _, _, step in kernel.map.range):
+                skipped[kernel] = "already strided per thread"
                 continue
             chosen = self.choose(kernel)
             if not chosen:
@@ -103,13 +109,13 @@ class CoarsenKernelThreads(ppl.Pass):
         if missing and (self.factors or self.factor > 1):
             listed = "; ".join(
                 f"{state.label}/{kernel.map.label}{kernel.map.params}"
-                + (" (already tiled into thread blocks)" if kernel in tiled else "")
+                + (f" ({skipped[kernel]})" if kernel in skipped else "")
                 for state, kernel in kernels
             )
             raise ValueError(
                 f"CoarsenKernelThreads coarsened no kernel along {missing}: no kernel has that parameter with an extent "
                 f"above one. Kernels: {listed or 'none'}. Coarsen before finalize_for_target tiles kernels into "
-                f"thread blocks."
+                f"thread blocks and vectorizes them."
             )
         return coarsened or None
 
