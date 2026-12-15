@@ -16,8 +16,8 @@ dtype = dace.float64
 # Set number of repetitions
 REPS = 10
 
-# Define symbols
-M, K, N = tuple(dace.symbol(name) for name in ("M", "K", "N"))
+# Define positive dimension symbols so symbolic analysis can simplify bounds and lower // and % to fast C / and %
+M, K, N = tuple(dace.symbol(name, positive=True) for name in ("M", "K", "N"))
 
 
 # Our program is a simple matrix multiplication with unknown dimensions
