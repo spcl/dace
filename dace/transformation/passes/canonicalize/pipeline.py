@@ -476,6 +476,8 @@ def statement_round(target: str = "cpu", peel_limit: int = 4) -> list[ppl.Pass]:
     # Fold copies before IV matchers (tsvc s318).
     units: list[ppl.Pass] = [promote, PropagateAndPrune()]
     units += [ForwardValues()]
+    # Folding re-joins the counter chains SSA split; close each joined counter in the same round.
+    units += [ClosedFormSubstitution()]
     units += [PropagateIndexSubsets(), RemoveUnusedSymbols(), PropagateAndPrune()]
     units += [ForwardValues(scopes=False), DistributeLoops(target=target, peel_limit=peel_limit)]
     units += clean_anti_dependency_units()
@@ -485,9 +487,8 @@ def statement_round(target: str = "cpu", peel_limit: int = 4) -> list[ppl.Pass]:
 
 
 def normalize_symbols(peel_limit: int = 4) -> list[ppl.Pass]:
-    """One spelling for loop-carried symbols: to-for, unique iterators, SSA, closed forms, LICM, demotion."""
+    """One spelling for loop-carried symbols: unique iterators, SSA, closed forms, LICM, demotion."""
     return [
-        WhileToFor(),
         UniqueLoopIterators(),
         SymbolSSA(),
         ClosedFormSubstitution(),
@@ -520,6 +521,8 @@ def ingest(target: str) -> Stages:
         (INGEST, ConstantTables(expand=False)),
         # Scalar constants read as literals for folding and index tests.
         (INGEST, InlineScalarConstants()),
+        # Counted while loops as for loops before any loop pass: lifts, reroll and untile match for loops only.
+        (INGEST, WhileToFor()),
         # Raised break guard reads through a prep region the matcher does not see through.
         (INGEST, LiftReductions(phase=ReductionPhase.FIND_FIRST, chunk=FIND_FIRST_CHUNK[target])),
         # Counter still a symbol bumped on an edge; later it becomes dataflow scalar.
@@ -583,8 +586,6 @@ def normalize_statements(
             ),
         )
     ]
-    # Promotion can expose a staged affine increment (s318) after symbol normalization; close it before lifting.
-    s += [(label, ClosedFormSubstitution())]
     # Split stores one chain per element: each is a select now.
     s += [(label, NormalizeGuards(rows=(1, 4, 5)))]
     # Assignments out of loops and to the start so no state stands between maps.
@@ -1217,7 +1218,9 @@ class CanonicalizationPipeline(ppl.Pass):
                 sdfg.validate()
             # Dump every stage: no-change stages can still have rewritten the graph.
             if self.dump_dir:
-                sdfg.save(os.path.join(self.dump_dir, f"{index:03d}_{label}.sdfgz"), compress=True)
+                sdfg.save(
+                    os.path.join(self.dump_dir, f"{index:03d}_{label}_{type(unit).__name__}.sdfgz"), compress=True
+                )
         disable_openmp_sections(sdfg)
         equalize(sdfg)
         FloatToDiscreteFlow().apply_pass(sdfg, {})
