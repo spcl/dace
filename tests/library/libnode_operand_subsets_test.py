@@ -373,9 +373,13 @@ def view_names(sdfg: dace.SDFG) -> list[str]:
 UNSUPPORTED = {("all", "sequential"), ("csrmv_strided", "MKL"), ("csrmm_transposed", "MKL")}
 
 
+#: The vendor libraries a case needs installed, as the markers the suites select on.
+LIBRARY_MARKS = {"MKL": pytest.mark.mkl, "OpenBLAS": pytest.mark.openblas, "FFTW3": pytest.mark.fftw}
+
+
 def cases() -> list:
     return [
-        pytest.param(case, implementation, id=f"{case}-{implementation}")
+        pytest.param(case, implementation, id=f"{case}-{implementation}", marks=LIBRARY_MARKS.get(implementation, ()))
         for case, spec in CASES.items()
         for implementation in (
             "pure",
