@@ -98,7 +98,7 @@ def tile_nodes(sdfg: dace.SDFG) -> list[tuple[TileOp, dace.SDFGState]]:
 
 def run_on_gpu(sdfg: dace.SDFG, kind: type[TileOp], group: TileGroup, **arguments) -> str:
     """Run ``sdfg`` and give the kernel code, after checking the lowering every ``kind`` node selects."""
-    expected = "pure" if group is TileGroup.THREAD else "block"
+    expected = "pure" if group is TileGroup.THREAD else "CUDA (block)"
     selected = {select_tile_implementation(node, state) for node, state in tile_nodes(sdfg) if isinstance(node, kind)}
     assert selected == {expected}
     with experimental_gpu_code():
@@ -132,9 +132,11 @@ def test_iota_in_a_gpu_kernel(group: TileGroup):
     np.testing.assert_array_equal(f, np.broadcast_to(3.0 * np.arange(W) + 1, (4, W)))
 
 
-@pytest.mark.parametrize("requested", [None, "block"], ids=["automatic", "explicit"])
+@pytest.mark.parametrize("requested", [None, "CUDA (block)"], ids=["automatic", "explicit"])
 def test_a_warp_tile_has_no_native_gpu_lowering(requested: str | None):
-    sdfg = gpu_sdfg(filled.to_sdfg(), TileGroup.WARP, f"tile_iota_warp_{requested or 'automatic'}")
+    sdfg = gpu_sdfg(
+        filled.to_sdfg(), TileGroup.WARP, f"tile_iota_warp_{'automatic' if requested is None else 'explicit'}"
+    )
     node, state = next((n, s) for n, s in tile_nodes(sdfg) if isinstance(n, TileIota))
 
     with pytest.raises(NotImplementedError, match="WARP.*use BLOCK or THREAD"):
@@ -227,7 +229,7 @@ def all_groups(test: Callable[[TileGroup], None]) -> None:
 if __name__ == "__main__":
     all_groups(test_iota_in_a_gpu_kernel)
     test_a_warp_tile_has_no_native_gpu_lowering(None)
-    test_a_warp_tile_has_no_native_gpu_lowering("block")
+    test_a_warp_tile_has_no_native_gpu_lowering("CUDA (block)")
     all_groups(test_scan_in_a_gpu_kernel)
     all_groups(test_mma_in_a_gpu_kernel)
     all_groups(test_scatter_with_conflicts_in_a_gpu_kernel)

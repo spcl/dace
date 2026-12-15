@@ -7,10 +7,10 @@ from typing import ClassVar
 
 import dace
 from dace import properties, symbolic
+from dace.libraries.standard.block_reduce import in_kernel_block_implementation
 from dace.libraries.tileops.dispatch import ISA, TileGroup
 from dace.libraries.tileops.lanes import SEQUENTIAL, TileLowering
 from dace.sdfg import nodes
-from dace.sdfg.scope import is_devicelevel_gpu
 
 
 @functools.cache
@@ -26,7 +26,7 @@ class TileOp(nodes.LibraryNode):
     The implementation is chosen from the vectorizer's ``target_isa`` (see :mod:`dace.libraries.tileops.dispatch`),
     not from the schedule, so device auto-selection must leave it alone. A node lowers either ``pure``, as a loop over
     the lanes, or, for K=1 and where :meth:`can_lower_to_isa` allows it, as a call into an ISA backend. A ``BLOCK``
-    node in a GPU kernel lowers ``block``: its lanes spread over the block's threads. ``WARP`` has no GPU lowering.
+    node in a GPU kernel lowers ``CUDA (block)``: its lanes spread over the block's threads. ``WARP`` has no GPU lowering.
     """
 
     auto_select_implementation = False
@@ -122,7 +122,8 @@ class TileOp(nodes.LibraryNode):
             state, requested = state_or_sdfg, state_or_impl
         else:
             state, requested = state_or_impl, kwargs.get("implementation")
-        if requested is None and self.group is not TileGroup.THREAD and is_devicelevel_gpu(state.sdfg, state, self):
+        block = in_kernel_block_implementation(self, state) if requested is None else None
+        if block is not None:
             # Avoid import loop
             from dace.transformation.passes.tile_synchronization import InsertTileSync
 
@@ -132,5 +133,5 @@ class TileOp(nodes.LibraryNode):
             sync.apply_pass(state.sdfg.root_sdfg, {})
             for barrier_state, barrier in sync.inserted:
                 barrier.expand(barrier_state)
-            self.implementation = "block"
+            self.implementation = block
         return super().expand(state_or_sdfg, state_or_impl, **kwargs)

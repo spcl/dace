@@ -162,7 +162,9 @@ def test_a_block_tile_bounds_its_lanes_only_where_nothing_else_keeps_it_inside_i
     assert tiles and all(bool(n.lane_bounds) is bounded for n in tiles)
 
 
-@pytest.mark.parametrize("group,implementation,lanes", [(TileGroup.BLOCK, "block", 2), (TileGroup.THREAD, "cuda", 1)])
+@pytest.mark.parametrize(
+    "group,implementation,lanes", [(TileGroup.BLOCK, "CUDA (block)", 2), (TileGroup.THREAD, "cuda", 1)]
+)
 def test_deferred_tile_nodes_are_cuda_stamped(group: TileGroup, implementation: str, lanes: int):
     """By default the GPU pipeline does NOT expand the tile lib nodes: the SDFG
     returns with ``TileBinop`` / ``TileGather`` present, each stamped with the
@@ -431,7 +433,7 @@ if __name__ == "__main__":
     test_assume_even_single_strided_gpu_map_no_mask()
     test_a_block_tile_bounds_its_lanes_only_where_nothing_else_keeps_it_inside_its_map(True, True)
     test_a_block_tile_bounds_its_lanes_only_where_nothing_else_keeps_it_inside_its_map(False, False)
-    test_deferred_tile_nodes_are_cuda_stamped(TileGroup.BLOCK, "block", 2)
+    test_deferred_tile_nodes_are_cuda_stamped(TileGroup.BLOCK, "CUDA (block)", 2)
     test_deferred_tile_nodes_are_cuda_stamped(TileGroup.THREAD, "cuda", 1)
     test_scalar_cast_constant_broadcasts()
     test_a_narrow_float_outside_numpy_s_hierarchy_still_vectorizes()

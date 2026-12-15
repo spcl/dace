@@ -7,6 +7,8 @@ from dace import library
 from dace.sdfg import dealias
 from dace.sdfg.graph import MultiConnectorEdge
 from dace.sdfg.state import SDFGState
+from dace.libraries.standard import block_reduce
+from dace.libraries.tileops.dispatch import BLOCK_IMPLEMENTATION, thread_group_refusal
 from dace.libraries.tileops.expansions import ExpandTileBlock
 
 from dace.libraries.tileops.nodes.tile_mask_gen import TileMaskGen
@@ -40,7 +42,11 @@ TILE_NODES = (
 )
 
 for _node in TILE_NODES:
-    library.register_expansion(_node, "block")(type(f"Expand{_node.__name__}Block", (ExpandTileBlock,), {}))
+    library.register_expansion(_node, BLOCK_IMPLEMENTATION)(
+        type(f"Expand{_node.__name__}Block", (ExpandTileBlock,), {})
+    )
+    block_reduce.GROUP_NODES.append(_node)
+    block_reduce.BLOCK_REFUSALS[_node] = thread_group_refusal
 
 
 def restate_tile_dims(
