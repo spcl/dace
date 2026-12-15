@@ -52,9 +52,7 @@ from dace.transformation.passes.analysis.recurrence import (
 )
 from dace.transformation.passes.canonicalize.forward_to_element import assigned_value
 from dace.transformation.passes.canonicalize.idiom_recognition.arg_max_lift import (
-    TEXT_ERRORS,
     ArgReductionLift,
-    parse_text,
 )
 from dace.transformation.passes.canonicalize.idiom_recognition.candidates import (
     candidate_loops,
@@ -971,7 +969,7 @@ def guard_condition(carried: Carried) -> sympy.Basic | None:
     for edge in carried.loop.all_interstate_edges():
         for name, value in (edge.data.assignments or {}).items():
             if name == str(guard):
-                parsed = parse_text(str(value))
+                parsed = symbolic.parse_or_none(str(value))
                 return guard if parsed is None else parsed
     return guard
 
@@ -1239,7 +1237,7 @@ def edge_guard(state: SDFGState) -> sympy.Basic | None:
         return None
     try:
         return incoming[0].data.condition_sympy()
-    except TEXT_ERRORS:
+    except symbolic.PARSE_ERRORS:
         return guard_from_block(incoming[0].data.condition)
 
 
@@ -1251,7 +1249,7 @@ def guard_from_block(cond: Any) -> sympy.Basic | None:
         text = str(cond)
     if text is None or str(text).strip() in ("", "1", "True", "true"):
         return None
-    parsed = parse_text(str(text))
+    parsed = symbolic.parse_or_none(str(text))
     return symbolic.pystr_to_symbolic("guard") if parsed is None else parsed
 
 
@@ -1461,7 +1459,7 @@ def rough_update(tasklet: nodes.Tasklet, out_conn: str) -> sympy.Basic | None:
     for stmt in tree.body:
         if isinstance(stmt, ast.Assign) and len(stmt.targets) == 1 and isinstance(stmt.targets[0], ast.Name):
             if stmt.targets[0].id == out_conn:
-                return parse_text(astutils.unparse(stmt.value))
+                return symbolic.parse_or_none(astutils.unparse(stmt.value))
     return None
 
 

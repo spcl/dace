@@ -61,11 +61,8 @@ class PowToIpow(ast.NodeTransformer):
         self.generic_visit(node)
         if not isinstance(node.op, ast.Pow):
             return node
-        try:
-            exp = symbolic.pystr_to_symbolic(astutils.unparse(node.right))
-        except (sympy.SympifyError, SyntaxError, TypeError):  # a non-symbolic exponent stays a power
-            return node
-        if not isinstance(exp, sympy.Basic):
+        exp = symbolic.parse_or_none(astutils.unparse(node.right))
+        if not isinstance(exp, sympy.Basic):  # a non-symbolic exponent stays a power
             return node
         result = relaxed_exponent(exp, self.facts_of())
         if result is None:

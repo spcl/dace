@@ -2196,6 +2196,18 @@ def relax_ipow(expr: SymbolicType) -> SymbolicType:
     return expr.rewrite(sympy.Pow)
 
 
+#: What :func:`pystr_to_symbolic` raises on text that is no expression SymPy reads (tasklet code, a chained comparison)
+PARSE_ERRORS = (sympy.SympifyError, SyntaxError, TypeError, NotImplementedError)
+
+
+def parse_or_none(text: str) -> sympy.Basic | None:
+    """``text`` as SymPy, or ``None`` when it is not an expression SymPy reads (:data:`PARSE_ERRORS`)."""
+    try:
+        return pystr_to_symbolic(text)
+    except PARSE_ERRORS:
+        return None
+
+
 def relax_int_floor(expr: SymbolicType) -> SymbolicType:
     """Rewrite ``py_floor``/``int_ceil`` to sympy's ``floor``/``ceiling`` so solvers can invert them, and an
     ``int_floor`` (C truncation) where its dividend is nonnegative and its divisor positive, the only place it floors.

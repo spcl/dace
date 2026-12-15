@@ -71,17 +71,6 @@ STRICT_WCR: dict[dtypes.ReductionType, str] = {
 
 
 # What ``pystr_to_symbolic`` raises on arbitrary tasklet or condition text it cannot read.
-TEXT_ERRORS = (sympy.SympifyError, SyntaxError, TypeError, NotImplementedError)
-
-
-def parse_text(text: str) -> sympy.Basic | None:
-    """``text`` as SymPy, or ``None`` when it is not an expression SymPy reads."""
-    try:
-        return symbolic.pystr_to_symbolic(text)
-    except TEXT_ERRORS:
-        return None
-
-
 class PartialReduction(NamedTuple):
     """A reduction nest of any depth folding into one element ``carrier[K]``
     (:meth:`LiftReductions.match_partial_reduction`)."""
@@ -206,7 +195,7 @@ class GuardReadWiring(ast.NodeTransformer):
 
     def position(self, idx_str: str) -> Any | None:
         """The single array position a guard read touches -- affine in the loop variable, or wholly loop-invariant."""
-        idx = parse_text(idx_str)
+        idx = symbolic.parse_or_none(idx_str)
         if idx is None:
             return None
         loop_var = symbolic.pystr_to_symbolic(self.loop.loop_variable)
@@ -1271,7 +1260,7 @@ class ArgReductionLift:
         for lhs, rhs in preloop.items():
             if lhs == value_carrier or lhs == idx_carrier:
                 continue
-            expr = parse_text(rhs)
+            expr = symbolic.parse_or_none(rhs)
             if expr is None:
                 continue
             if any(str(s) in sdfg.arrays for s in expr.free_symbols):
@@ -1279,7 +1268,7 @@ class ArgReductionLift:
             subs[symbolic.pystr_to_symbolic(lhs)] = expr
 
         def _resolve(expr: object) -> symbolic.SymbolicType | None:
-            parsed = parse_text(str(expr))
+            parsed = symbolic.parse_or_none(str(expr))
             return None if parsed is None else symbolic.simplify(parsed.subs(subs))
 
         seed_pos = _resolve(base + coeff * (start - 1))
@@ -1646,7 +1635,7 @@ class ArgReductionLift:
                     return None  # a cycle has no single pre-loop value to read
                 walked.add(edge.src)
                 cur = edge.src
-        seed = parse_text(str(rhs))
+        seed = symbolic.parse_or_none(str(rhs))
         if seed is None:
             return None
         blocked = OrderedSet([loop.loop_variable, idx_carrier, *bindings])
