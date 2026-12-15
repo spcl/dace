@@ -133,7 +133,8 @@ a crashing program and how the process works:
 
     import dace
     import numpy as np
-    N = dace.symbol('N')
+    # Declare N as positive so symbolic analysis can simplify bounds better
+    N = dace.symbol('N', positive=True)
 
     @dace.program
     def example(a: dace.float32[N], b: dace.float32[N]):

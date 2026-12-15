@@ -202,7 +202,8 @@ Defining a :class:`~dace.symbolic.symbol` in the Python frontend is straightforw
 
 .. code-block:: python
 
-    N = dace.symbol('N')
+    # Declare N as positive so symbolic analysis can simplify bounds better
+    N = dace.symbol('N', positive=True)
 
 
 Symbols can then be used anywhere in DaCe programs:
@@ -222,7 +223,8 @@ have hints have to be given explicitly, as keyword arguments. For example:
 
 .. code-block:: python
 
-    T = dace.symbol('T')
+    # Declare T as positive so symbolic analysis can simplify bounds better
+    T = dace.symbol('T', positive=True)
 
     @dace.program
     def func2(x: dace.float64[20]):
