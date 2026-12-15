@@ -1433,15 +1433,6 @@ def stride_guard_is_statically_dischargeable(infos: list["_Scan"], facts: symbol
     return guarded
 
 
-def _lift_proven_doall_to_map(loop: LoopRegion, sdfg: SDFG) -> bool:
-    """Lift a proven-DOALL loop to a bare Map, bypassing the dependency test."""
-    try:
-        parallelize_loop(sdfg, loop, proven=True)
-    except Exception:  # noqa: BLE001 -- an exotic body LoopToMap cannot restructure; keep the guard
-        return False
-    return True
-
-
 def _find_scan_update_tasklet(
     state: SDFGState, sdfg: SDFG, out_name: str, loop_var: str, scan_axis: int, write_others, k_w, write_coef=1
 ):
@@ -2660,40 +2651,52 @@ def reads_only_finished(state: SDFGState, part: OrderedSet, name: str, k_w: Any,
     return True
 
 
-def lift_split_carriers(parent: ControlFlowRegion, loop: LoopRegion, sdfg: SDFG) -> int:
-    """Split a loop of several carriers into one loop per carrier (:func:`carrier_slices`) and lift each to its
-    scan; leave the loop as it was unless every piece lifts. Returns how many scans it made."""
-    slices = carrier_slices(loop, sdfg)
-    if slices is None:
-        return 0
+def attach_carrier_pieces(
+    parent: ControlFlowRegion, loop: LoopRegion, sdfg: SDFG, slices: list[tuple[str, OrderedSet]]
+) -> list[LoopRegion]:
+    """Add to ``parent`` one copy of ``loop`` per slice, each keeping only that slice's nodes and computing its
+    transients under names of its own, so that each is private to its loop."""
     position = {node: i for i, node in enumerate(loop.start_block.nodes())}
-    pieces, renamed = [], []
+    pieces = []
     # Each slice, in dependence order: a copy of the loop keeping only that slice's nodes
     for name, part in slices:
         piece = copy.deepcopy(loop)
         kept = {position[n] for n in part}
         body = piece.start_block
         body.remove_nodes_from([n for i, n in enumerate(body.nodes()) if i not in kept])
-        # Each piece computes its transients itself, under names of its own, so each is private to its loop
         private = {}
         # Each transient the piece keeps: a fresh name for it
         for container in sorted({n.data for n in body.data_nodes() if sdfg.arrays[n.data].transient}):
-            fresh = sdfg.add_datadesc(container, copy.deepcopy(sdfg.arrays[container]), find_new_name=True)
-            private[container] = fresh
-            renamed.append(fresh)
+            private[container] = sdfg.add_datadesc(container, copy.deepcopy(sdfg.arrays[container]), find_new_name=True)
         parent.add_node(piece, ensure_unique_name=True)
         body.replace_dict(private)
         pieces.append(piece)
-    matches = [match_affine_scan(piece, sdfg) for piece in pieces]
-    facts = SymbolResolver().facts_at(loop)
-    if any(m is None or carry_distance_kind(m.stride, facts) != "scan" for m in matches):
-        # Undo: every piece and every renamed transient goes, the original loop stays
-        for piece in pieces:
-            parent.remove_node(piece)
-        # Drop every renamed transient copy
-        for container in renamed:
-            sdfg.remove_data(container, validate=False)
+    return pieces
+
+
+def carrier_pieces_lift(parent: ControlFlowRegion, loop: LoopRegion, sdfg: SDFG) -> bool:
+    """Whether every piece :func:`attach_carrier_pieces` would make of ``loop`` matches a scan, decided on a copy of
+    the whole SDFG: the matcher reads facts and private names that exist only once the pieces are in the graph."""
+    memo: dict[int, Any] = {}
+    copy.deepcopy(sdfg.root_sdfg, memo)
+    probe_sdfg, probe_parent, probe_loop = memo[id(sdfg)], memo[id(parent)], memo[id(loop)]
+    slices = required(carrier_slices(probe_loop, probe_sdfg))
+    facts = SymbolResolver().facts_at(probe_loop)
+    for piece in attach_carrier_pieces(probe_parent, probe_loop, probe_sdfg, slices):
+        match = match_affine_scan(piece, probe_sdfg)
+        if match is None or carry_distance_kind(match.stride, facts) != "scan":
+            return False
+    return True
+
+
+def lift_split_carriers(parent: ControlFlowRegion, loop: LoopRegion, sdfg: SDFG) -> int:
+    """Split a loop of several carriers into one loop per carrier (:func:`carrier_slices`) and lift each to its
+    scan; leave the loop as it was unless every piece lifts. Returns how many scans it made."""
+    slices = carrier_slices(loop, sdfg)
+    if slices is None or not carrier_pieces_lift(parent, loop, sdfg):
         return 0
+    pieces = attach_carrier_pieces(parent, loop, sdfg, slices)
+    matches = [required(match_affine_scan(piece, sdfg)) for piece in pieces]
     # The pieces take the loop's place: its in-edges to the first, its out-edges from the last, a chain between
     for edge in list(parent.in_edges(loop)):
         parent.add_edge(edge.src, pieces[0], edge.data)
@@ -3115,7 +3118,12 @@ class LiftScans(ppl.Pass):
             for info in par_infos:
                 rewrite_scan_loop(par_region, par_loop, info, owner, self.target == "cpu")
 
-        if stride_guard_is_statically_dischargeable(infos, sdfg.facts()) and _lift_proven_doall_to_map(loop, sdfg):
+        if stride_guard_is_statically_dischargeable(infos, sdfg.facts()):
+            # The proof replaces ``LoopToMap``'s dependence test, which cannot see that the apparent recurrence needs
+            # two in-range iterations ``scan_stride`` apart. A loop over ``SMALL`` symbols stays a loop and runs in
+            # order, so it needs neither the guard nor the specialization. Same contract as
+            # ``WavefrontSkew._convert_inner_to_map``.
+            parallelize_loop(sdfg, loop, proven=True)
             return
         # The fallback knows the guard failed (``stride <= 0``), which ends matching it again (``_stride_disproven``);
         # unpinned, it stays open to the passes for that case (BreakAntiDependence's read-ahead rename)
