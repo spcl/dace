@@ -2,6 +2,7 @@
 """Resident blocks: the residency arithmetic, and where the device limits come from."""
 
 import os
+import sys
 
 import pytest
 
@@ -9,6 +10,7 @@ import dace
 import dace.codegen.common
 from dace.transformation.passes.gpu_specialization import resident_blocks as rb
 from dace.transformation.passes.gpu_specialization.resident_blocks import DeviceLimits, device_limits
+from tests.helpers.isolation import exit_code_of
 
 
 @pytest.mark.parametrize("block, expected", [(256, 228 * 8), (128, 228 * 16), (1024, 228 * 2)])
@@ -71,16 +73,23 @@ def test_the_query_reads_the_visible_device():
     print("device limits", found)
 
 
-@pytest.mark.gpu
-def test_a_process_that_asked_the_device_forks_children_that_use_the_gpu():
-    """Reproducer (velocity GPU e2e): the query made a GPU context in the compiling process, so the harness child that
-    ran the compiled program after ``fork`` died with SIGSEGV at its first GPU call."""
-    assert rb.query_device() is not None
+def fork_after_the_device_query() -> None:
+    """Child body: asks for the device, forks, and exits 0 when the grandchild's first GPU call succeeds."""
+    if rb.query_device() is None:
+        sys.exit(2)
     runtime = dace.codegen.common.get_gpu_runtime()
     pid = os.fork()
     if pid == 0:
         os._exit(runtime.library[f"{runtime.backend}Free"](None))
-    assert os.waitpid(pid, 0)[1] == 0
+    sys.exit(int(os.waitstatus_to_exitcode(os.waitpid(pid, 0)[1]) != 0))
+
+
+# Reproducer: after another GPU test of the same pytest process the forked child's first GPU call returned 3
+# (initialization error), as every forked child does once its parent holds a GPU context
+@pytest.mark.gpu
+def test_a_process_that_asked_the_device_forks_children_that_use_the_gpu():
+    """A fresh interpreter asks for the device and forks a child that makes a GPU call, which succeeds."""
+    assert exit_code_of(fork_after_the_device_query) == 0
 
 
 if __name__ == "__main__":
