@@ -365,16 +365,12 @@ def needs_contract(
 ) -> bool:
     """Whether ``loop`` is parallel exactly under the scatter contract: refused as it stands (a loop already
     parallel needs no runtime check), and lifted once only its scatter targets' conflicts are waived (any other
-    carried dependence, such as a compaction counter, keeps it sequential). The ``session``'s record of the
-    :class:`ParallelizeLoops` before it in a pipeline, when it holds the loop, answers the first question. Without
+    carried dependence, such as a compaction counter, keeps it sequential). A refusal for another reason than a
+    scatter conflict ends the question, wherever the ``session`` got the verdict. Without
     ``version_updates`` an update loop is left to the reduction passes."""
     owner = _owning_sdfg(root, loop)
     verdict = session.verdict(loop)
-    if verdict.accepted or (
-        session.refusals is not None
-        and loop in session.refusals
-        and (verdict.refusal is None or verdict.refusal.kind not in SCATTER_REFUSALS)
-    ):
+    if verdict.accepted or (verdict.refusal is not None and verdict.refusal.kind not in SCATTER_REFUSALS):
         return False
     targets = scatter_targets(root, loop, joint_writes)
     # The check proves one store's index one-to-one; the waiver below is of every conflict on its target

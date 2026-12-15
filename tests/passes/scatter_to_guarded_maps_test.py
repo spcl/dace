@@ -7,6 +7,8 @@ by a single pass invocation. Per-array detection is checked (multiple distinct
 an already-processed SDFG is a no-op for the guard step).
 """
 
+from unittest import mock
+
 import numpy as np
 import pytest
 
@@ -14,13 +16,16 @@ import dace
 from dace.libraries.sort.nodes.scatter_conflict_check import ScatterConflictCheck
 from dace.sdfg import nodes
 from dace.sdfg.state import ConditionalBlock, LoopRegion
+from dace.transformation.interstate.loop_to_map import LoopRefusal, Refusal
 from dace.transformation.passes.canonicalize.guards import hoist_invariant_guards
 from dace.transformation.passes.canonicalize.pipeline import canonicalize
 from dace.transformation.passes.parallelization.contracts.guarded_scatter import (
     ScatterToGuardedMaps,
     detect_scatter_idx_arrays,
     detect_scatter_loops_and_idx_arrays,
+    needs_contract,
 )
+from dace.transformation.passes.parallelization.parallelize_loops import ProbeSession, Verdict
 from dace.transformation.passes.unique_loop_iterators import UniqueLoopIterators
 from tests.corpus.parallelism import guarded_fallback_loop_set
 
@@ -966,7 +971,26 @@ def test_a_span_between_loaded_bounds_is_not_a_scatter():
     )
 
 
+def test_a_refusal_off_the_scatter_contract_filters_without_a_record():
+    # Reproducer: the kind filter applied only to loops in ``session.refusals``, so a session without the record (or
+    # one that forgot the loop) let a loop refused for another reason through to the contract probe.
+    sdfg = tsvc_vas.to_sdfg(simplify=True)
+    loop = detect_scatter_loops_and_idx_arrays(sdfg)[0][0]
+    other = Verdict(False, LoopRefusal(Refusal.UNSUPPORTED_BODY, "a break"))
+    waived = Verdict(True, None)
+
+    def verdict(self, loop, arrays=frozenset(), reads=frozenset(), private=frozenset()):
+        return waived if arrays else other
+
+    with mock.patch.object(ProbeSession, "verdict", autospec=True, side_effect=verdict):
+        assert not needs_contract(sdfg, loop, [], ProbeSession())
+        waived_kind = Verdict(False, LoopRefusal(Refusal.NON_UNIQUE_WRITE, "scatter"))
+        other = waived_kind
+        assert needs_contract(sdfg, loop, [], ProbeSession())
+
+
 if __name__ == "__main__":
+    test_a_refusal_off_the_scatter_contract_filters_without_a_record()
     test_by_default_a_colliding_index_runs_the_original_loop()
     test_detect_finds_single_scatter()
     test_detect_finds_each_distinct_idx_array()
