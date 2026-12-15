@@ -19,6 +19,9 @@ class FillLibraryNode(nodes.LibraryNode):
     dtype must match the output array's dtype.
     """
 
+    #: Its expansions write the output subset element by element in row-major order
+    operand_subsets = "squeeze"
+
     implementations = {}
     default_implementation = "Auto"
     bridges_storage = True

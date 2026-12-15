@@ -38,6 +38,9 @@ class CopyLibraryNode(nodes.LibraryNode):
     memlet subsets.
     """
 
+    #: Its expansions read the operands from the memlet subsets, element by element in row-major order
+    operand_subsets = "squeeze"
+
     implementations = {}
     default_implementation = "Auto"
     bridges_storage = True

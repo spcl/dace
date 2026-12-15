@@ -46,6 +46,9 @@ class Broadcast(nodes.LibraryNode):
     * ``dim`` ``None``: NumPy ``broadcast_to``, right-align the axes and stretch those of extent 1.
     """
 
+    #: Its expansions read every dimension of an operand subset: ``dim`` and the shapes number them
+    operand_subsets = "exact"
+
     implementations = {
         "Auto": in_kernel_block_or(ExpandBroadcastPure),
         "pure": ExpandBroadcastPure,

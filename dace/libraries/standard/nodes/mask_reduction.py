@@ -173,6 +173,9 @@ class ExpandCountCUDABlock(ExpandMaskCUDABlock):
 class MaskReduction(nodes.LibraryNode):
     """A reduction of a mask, whole-array or along ``dim``, by ``WCR`` from ``IDENTITY`` over ``ELEMENT`` values."""
 
+    #: Its expansions read every dimension of an operand subset: ``dim`` and the shapes number them
+    operand_subsets = "exact"
+
     INPUT_CONNECTOR_NAME = "_mask"
     OUTPUT_CONNECTOR_NAME = "_out"
     ELEMENT: type[dtypes.typeclass] = dtypes.bool_

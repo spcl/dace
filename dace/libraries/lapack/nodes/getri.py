@@ -166,6 +166,8 @@ class ExpandGetriBlock(ExpandLapackBlock):
 @dace.library.node
 class Getri(dace.sdfg.nodes.LibraryNode):
     # Global properties
+    #: Its expansions read the operands from the memlet subsets
+    operand_subsets = "squeeze"
     implementations = {
         "OpenBLAS": ExpandGetriOpenBLAS,
         "MKL": ExpandGetriMKL,

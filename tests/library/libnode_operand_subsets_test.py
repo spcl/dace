@@ -15,13 +15,14 @@ import pytest
 import dace
 from dace import data
 from dace import nodes as nd
-from dace.libraries import blas
+from dace.libraries import blas, lapack, standard
+from dace.libraries.standard.nodes import scan as scan_module
 from dace.transformation.passes.remove_views import RemoveViews
 
 N, M = 6, 5
 
 #: ``(label, factory, connectors, outputs)``; a connector is ``(shape, backing)``: ``"mat"`` reads the plane ``X[1]`` of
-#: a 3-D array, ``"window"`` the rows ``X[:, 1:1 + n]`` of a 3-D array, ``"block"`` the rows ``X[1:1 + n]`` of a matrix, ``"vec"`` the column ``X[:, 1]`` of a matrix
+#: a 3-D array, ``"run"`` the elements ``X[1:1 + n]`` of a vector, ``"window"`` the rows ``X[:, 1:1 + n]`` of a 3-D array, ``"block"`` the rows ``X[1:1 + n]`` of a matrix, ``"vec"`` the column ``X[:, 1]`` of a matrix
 CASES = {
     "gemm": (
         lambda: blas.Gemm("op"),
@@ -37,6 +38,98 @@ CASES = {
         lambda: blas.BatchedMatMul("op"),
         {"_a": ((2, M, N), "window"), "_b": ((2, N, M), "window"), "_c": ((2, M, M), "window")},
         {"_c"},
+    ),
+    "scan": (
+        lambda: standard.Scan("op"),
+        {scan_module.INPUT_CONNECTOR_NAME: ((N,), "vec"), scan_module.OUTPUT_CONNECTOR_NAME: ((N,), "vec")},
+        {scan_module.OUTPUT_CONNECTOR_NAME},
+    ),
+    "arg_reduce": (
+        lambda: standard.ArgReduce("op"),
+        {"_in": ((N,), "vec"), "_out_val": ((1,), "vec"), "_out_idx": ((1,), "vec")},
+        {"_out_val", "_out_idx"},
+    ),
+    "cshift": (
+        lambda: standard.CShift("op", dim=1, shift=1),
+        {"_x": ((M, N), "block"), "_out": ((M, N), "block")},
+        {"_out"},
+    ),
+    "broadcast": (
+        lambda: standard.Broadcast("op", dim=1),
+        {"_src": ((N,), "run"), "_dst": ((M, N), "block")},
+        {"_dst"},
+    ),
+    "norm2": (
+        lambda: standard.Norm2("op", dim=1),
+        {"_x": ((M, N), "block"), "_out": ((N,), "run")},
+        {"_out"},
+    ),
+    "all": (
+        lambda: standard.AllNode("op", dim=1),
+        {"_mask": ((M, N), "block"), "_out": ((N,), "run")},
+        {"_out"},
+    ),
+    "argmin": (
+        lambda: standard.ArgMin("op", dim=1),
+        {"_x": ((M, N), "block"), "_idx": ((N,), "run")},
+        {"_idx"},
+    ),
+    "merge": (
+        lambda: standard.MergeLibraryNode("op"),
+        {
+            "_mrg_t": ((M, N), "block"),
+            "_mrg_f": ((M, N), "block"),
+            "_mrg_mask": ((M, N), "block"),
+            "_mrg_out": ((M, N), "block"),
+        },
+        {"_mrg_out"},
+    ),
+    "copy": (
+        lambda: standard.CopyLibraryNode("op"),
+        {"_cpy_in": ((M, N), "block"), "_cpy_out": ((M, N), "block")},
+        {"_cpy_out"},
+    ),
+    "copy_plane": (
+        lambda: standard.CopyLibraryNode("op"),
+        {"_cpy_in": ((M, N), "mat"), "_cpy_out": ((M, N), "block")},
+        {"_cpy_out"},
+    ),
+    "fill": (lambda: standard.FillLibraryNode("op", value=3), {"_fill_out": ((M, N), "mat")}, {"_fill_out"}),
+    "getrf": (
+        lambda: lapack.Getrf("op"),
+        {
+            "_xin": ((N, N), "block"),
+            "_xout": ((N, N), "block"),
+            "_ipiv": ((N,), "run"),
+            "_res": ((1,), "run"),
+        },
+        {"_xout", "_ipiv", "_res"},
+    ),
+    "potrf": (
+        lambda: lapack.Potrf("op"),
+        {"_xin": ((N, N), "block"), "_xout": ((N, N), "block"), "_res": ((1,), "run")},
+        {"_xout", "_res"},
+    ),
+    "syevd": (
+        lambda: lapack.Syevd("op"),
+        {"_xin": ((N, N), "block"), "_xout": ((N, N), "block"), "_evals": ((N,), "run"), "_res": ((1,), "run")},
+        {"_xout", "_evals", "_res"},
+    ),
+    "getri": (
+        lambda: lapack.Getri("op"),
+        {"_xin": ((N, N), "block"), "_ipiv": ((N,), "run"), "_xout": ((N, N), "block"), "_res": ((1,), "run")},
+        {"_xout", "_res"},
+    ),
+    "getrs": (
+        lambda: lapack.Getrs("op"),
+        {
+            "_a": ((N, N), "block"),
+            "_rhs_in": ((N, M), "block"),
+            "_ipiv": ((N,), "run"),
+            "_rhs_out": ((N, M), "block"),
+            "_res": ((1,), "run"),
+        },
+        {"_rhs_out", "_res"},
     ),
     "scal": (lambda: blas.Scal("op", a=2), {"_x": ((N,), "vec"), "_res": ((N,), "vec")}, {"_res"}),
     "axpy": (
@@ -82,6 +175,22 @@ CASES = {
 }
 
 
+#: The output connectors that write the array of an input connector in place
+IN_PLACE = {"_xout": "_xin", "_rhs_out": "_rhs_in"}
+
+#: The connectors that are no ``float64``
+DTYPES = {
+    "_out_idx": dace.int64,
+    "_idx": dace.int32,
+    "_mask": dace.bool_,
+    "_mrg_mask": dace.bool_,
+    "_ipiv": dace.int32,
+}
+
+#: The LAPACK cases, whose ``_res`` is the integer status of the routine
+LAPACK_CASES = {"getrf", "potrf", "syevd", "getri", "getrs"}
+
+
 def build(case: str, implementation: str) -> dace.SDFG:
     factory, connectors, outputs = CASES[case]
     sdfg = dace.SDFG(f"operand_subsets_{case}_{implementation.replace(' ', '_').replace('(', '').replace(')', '')}")
@@ -96,19 +205,24 @@ def build(case: str, implementation: str) -> dace.SDFG:
         elif kind == "window":
             backing, subset = (shape[0], shape[1] + 2, shape[2]), f"0:{shape[0]}, 1:{1 + shape[1]}, 0:{shape[2]}"
             strides = [(shape[1] + 2) * shape[2], shape[2], 1]
+        elif kind == "run":
+            backing, subset, strides = (shape[0] + 2,), f"1:{1 + shape[0]}", [1]
         elif kind == "block":
             backing, subset, strides = (shape[0] + 2, shape[1]), f"1:{1 + shape[0]}, 0:{shape[1]}", [shape[1], 1]
         else:
             backing, subset, strides = (shape[0], 2), f"0:{shape[0]}, 1", [2]
-        sdfg.add_array(f"X{conn}", backing, dace.float64)
-        sdfg.add_view(f"V{conn}", list(shape), dace.float64, strides=strides)
+        dtype = dace.int32 if conn == "_res" and case in LAPACK_CASES else DTYPES.get(conn, dace.float64)
+        array = f"X{IN_PLACE.get(conn, conn)}"
+        if array not in sdfg.arrays:
+            sdfg.add_array(array, backing, dtype)
+        sdfg.add_view(f"V{conn}", list(shape), dtype, strides=strides)
         view = state.add_access(f"V{conn}")
         whole = dace.Memlet.from_array(f"V{conn}", sdfg.arrays[f"V{conn}"])
         if conn in outputs:
             state.add_edge(node, conn, view, None, whole)
-            state.add_edge(view, "views", state.add_write(f"X{conn}"), None, dace.Memlet(f"X{conn}[{subset}]"))
+            state.add_edge(view, "views", state.add_write(array), None, dace.Memlet(f"{array}[{subset}]"))
         else:
-            state.add_edge(state.add_read(f"X{conn}"), None, view, "views", dace.Memlet(f"X{conn}[{subset}]"))
+            state.add_edge(state.add_read(array), None, view, "views", dace.Memlet(f"{array}[{subset}]"))
             state.add_edge(view, None, node, conn, whole)
     sdfg.validate()
     return sdfg
@@ -122,12 +236,16 @@ def view_names(sdfg: dace.SDFG) -> list[str]:
     ]
 
 
+#: The short circuit of ``AllNode`` reduces a whole rank-1 mask only, which no slice of a matrix is
+UNSUPPORTED = {("all", "sequential")}
+
+
 def cases() -> list:
     return [
         pytest.param(case, implementation, id=f"{case}-{implementation}")
         for case, spec in CASES.items()
-        for implementation in ("pure", "OpenBLAS")
-        if implementation in spec[0]().implementations
+        for implementation in ("pure", "OpenBLAS", "CPU", "sequential", "reduction", "MappedTasklet", "MemcpyCPU")
+        if implementation in spec[0]().implementations and (case, implementation) not in UNSUPPORTED
     ]
 
 
@@ -140,10 +258,12 @@ def test_a_node_reads_a_slice_in_place_of_its_view(case, implementation):
     assert not view_names(removed)
     assert view_names(kept)
     rng = np.random.default_rng(0)
-    args = {name: rng.random(desc.shape) for name, desc in kept.arglist().items()}
+    args = {name: (2 * rng.random(desc.shape)).astype(desc.dtype.type) for name, desc in kept.arglist().items()}
+    if "X_ipiv" in args:  # a pivot is a row of the matrix, counted from 1
+        args["X_ipiv"] = np.minimum(np.arange(1, len(args["X_ipiv"]) + 1), N).astype(np.int32)
     expected = {k: v.copy() for k, v in args.items()}
     got = {k: v.copy() for k, v in args.items()}
     kept(**expected)
     removed(**got)
     for name in args:
-        assert np.allclose(got[name], expected[name]), name
+        assert np.allclose(got[name], expected[name], equal_nan=True), name

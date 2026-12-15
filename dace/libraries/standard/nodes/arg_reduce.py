@@ -454,6 +454,9 @@ class ArgReduce(nodes.LibraryNode):
         ``default_implementation = "Auto"``.
     """
 
+    #: Its expansions read the operand from the memlet subset with its unit dimensions dropped
+    operand_subsets = "squeeze"
+
     implementations = {
         "Auto": ExpandArgReduceAuto,
         "pure": ExpandArgReducePure,
