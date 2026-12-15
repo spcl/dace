@@ -58,6 +58,7 @@ def test_hiptensor_strided_output_takes_the_pure_expansion():
 
 
 @pytest.mark.gpu
+@pytest.mark.cutensor
 def test_contraction_ignores_a_nan_left_in_the_output():
     """The vendor contraction into a NaN-filled output equals ``np.tensordot``."""
     import cupy

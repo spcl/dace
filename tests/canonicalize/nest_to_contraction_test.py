@@ -300,6 +300,7 @@ def test_map_lift_stays_ordered_after_the_store_of_the_prior_value():
 
 
 @pytest.mark.gpu
+@pytest.mark.cutensor
 def test_gpu_map_of_gemms_becomes_a_vendor_tensor_contraction():
     vendor = "hipTENSOR" if common.get_gpu_backend() == "hip" else "cuTENSOR"
 

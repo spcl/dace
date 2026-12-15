@@ -65,6 +65,18 @@ def test_a_map_of_one_full_write_writes_the_whole_array():
     assert ap.writes_whole_array(state, write, sdfg.arrays["out"])
 
 
+def test_a_diagonal_map_does_not_write_the_whole_array():
+    # Reproducer: tsvc s2102_d_single on the GPU. ``aa[i, i]`` over a map propagates to ``aa[0:N, 0:N]`` with volume N,
+    # so the zeroing before it looked overwritten and the simplify of apply_gpu_transformations removed it.
+    sdfg = dace.SDFG("dde_diagonal_map")
+    sdfg.add_array("aa", [N, N], dace.float64)
+    state = sdfg.add_state("s", is_start_block=True)
+    state.add_mapped_tasklet("diag", {"i": "0:N"}, {}, "o = 1.0", {"o": dace.Memlet("aa[i, i]")}, external_edges=True)
+    write = next(e for e in state.edges() if isinstance(e.src, nodes.MapExit))
+    assert str(write.data.subset) == "0:N, 0:N"
+    assert not ap.writes_whole_array(state, write, sdfg.arrays["aa"])
+
+
 def test_a_corner_the_ring_map_leaves_is_kept():
     sdfg, state = corner_then_ring_sdfg()
     ppl.Pipeline([DeadDataflowElimination()]).apply_pass(sdfg, {})
@@ -79,4 +91,5 @@ def test_a_corner_the_ring_map_leaves_is_kept():
 if __name__ == "__main__":
     test_a_ring_map_does_not_write_the_whole_array()
     test_a_map_of_one_full_write_writes_the_whole_array()
+    test_a_diagonal_map_does_not_write_the_whole_array()
     test_a_corner_the_ring_map_leaves_is_kept()

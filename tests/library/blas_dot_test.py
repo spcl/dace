@@ -76,8 +76,8 @@ def make_sdfg(implementation, dtype, storage=dace.StorageType.Default):
         pytest.param("MKL", dace.float64, marks=pytest.mark.mkl),
         pytest.param("cuBLAS", dace.float32, marks=pytest.mark.gpu),
         pytest.param("cuBLAS", dace.float64, marks=pytest.mark.gpu),
-        pytest.param("hipBLAS", dace.float32, marks=pytest.mark.gpu),
-        pytest.param("hipBLAS", dace.float64, marks=pytest.mark.gpu),
+        pytest.param("hipBLAS", dace.float32, marks=[pytest.mark.gpu, pytest.mark.hip]),
+        pytest.param("hipBLAS", dace.float64, marks=[pytest.mark.gpu, pytest.mark.hip]),
     ],
 )
 def test_dot(implementation, dtype):

@@ -62,6 +62,7 @@ __global__ void k(dace::float16* o, const dace::float16* a) {
 
 
 @pytest.mark.gpu
+@pytest.mark.host_gcc11
 def test_a_naked_sqrt_of_float16_is_ambiguous_on_the_device(tmp_path):
     """Documents *why* codegen must never emit a bare ``sqrt(dace::float16)`` on CUDA: unlike the
     ``dace::math::exp`` case above (a header-only fix), a naked call is inherently ambiguous

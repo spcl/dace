@@ -126,6 +126,7 @@ def test_cusolverdn(dtype, offset):
 
 
 @pytest.mark.gpu
+@pytest.mark.hip
 @pytest.mark.parametrize("dtype", [dace.float32, dace.float64, dace.complex128])
 @pytest.mark.parametrize("offset", [0, 2])
 def test_hipsolver(dtype, offset):
