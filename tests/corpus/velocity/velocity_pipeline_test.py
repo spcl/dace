@@ -19,7 +19,7 @@ from dace.sdfg.state import ConditionalBlock
 from dace.transformation.passes.config_propagation import ConfigPropagation
 from tests.corpus.velocity.velocity_hook import block_maps, kernels, pipeline
 
-pytestmark = [pytest.mark.long, pytest.mark.dace_fortran]
+pytestmark = [pytest.mark.long, pytest.mark.dace_fortran, pytest.mark.llvm22]
 
 ENTRY = "mo_velocity_advection::velocity_tendencies"
 DOMAINS = {"lvn_only": [0, 1], "istep": [1, 2], "ldeepatmo": [0], "lextra_diffu": [1]}

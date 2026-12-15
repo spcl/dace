@@ -38,7 +38,7 @@ from dace.transformation.passes.canonicalize.finalize import finalize_for_target
 from dace.transformation.passes.canonicalize.pipeline import canonicalize
 from dace.transformation.passes.gpu_specialization.column_lane_kernels import BLOCK_LANES, COLUMN_LANES_HINT
 
-pytestmark = pytest.mark.long
+pytestmark = [pytest.mark.long, pytest.mark.llvm22]
 
 #: The loops canonicalization leaves (measured 2026-12-03), as (Fortran loop variable, trip count) with what each
 #: carries; ``outer`` is the variable of the enclosing loop.

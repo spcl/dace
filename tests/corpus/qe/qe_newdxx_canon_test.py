@@ -28,7 +28,7 @@ from dace.sdfg import nodes
 from dace.sdfg.state import LoopRegion
 from dace.transformation.passes.canonicalize.pipeline import canonicalize
 
-pytestmark = pytest.mark.long
+pytestmark = [pytest.mark.long, pytest.mark.llvm22]
 
 #: Maps after canonicalization (measured 2026-12-03).
 MAP_COUNT = 10

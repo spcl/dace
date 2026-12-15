@@ -32,7 +32,7 @@ from dace.transformation.passes.cpu_specialization.demote_level_maps import SMAL
 from dace.transformation.passes.offloading.host_maps import only_launches
 from tests.corpus.velocity.velocity_pipeline_test import config, velocity_sdfg
 
-pytestmark = pytest.mark.long
+pytestmark = [pytest.mark.long, pytest.mark.llvm22]
 
 #: Every map of the canonical form, by the containers it writes and its dimension count, measured 2026-12-03. The
 #: five one-dimensional maps over the arrays of a whole phase are the block maps; the rest are the column kernels
