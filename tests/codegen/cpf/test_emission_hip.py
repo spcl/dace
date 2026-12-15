@@ -37,6 +37,7 @@ from tests.codegen.cpf.conftest import (
     assert_standalone_units,
     canonical_gpu_sdfg,
     device_scan_sdfg,
+    render,
     render_gpu,
     require_gpu_backend,
 )
@@ -525,13 +526,51 @@ def gramschmidt(A: dace.float64[N, N], Q: dace.float64[N, N], R: dace.float64[N,
         A[:, k + 1 :] = A[:, k + 1 :] - Q[:, k][:, None] * R[k, k + 1 :][None, :]
 
 
+def launching_nest(name: str) -> dace.SDFG:
+    """A sequential host map around a nested SDFG whose two states each launch a kernel over device memory.
+    The nest sits inside a host loop, so it renders as a function of its own that launches."""
+    storage = dace.StorageType.GPU_Global
+    inner = dace.SDFG(f"{name}_inner")
+    for array in ("x", "y"):
+        inner.add_array(array, [N], dace.float64, storage=storage)
+    scale = inner.add_state("scale")
+    scale.add_mapped_tasklet(
+        "scale",
+        {"i": "0:N"},
+        {"a": dace.Memlet("x[i]")},
+        "b = 2 * a",
+        {"b": dace.Memlet("y[i]")},
+        external_edges=True,
+        schedule=dace.ScheduleType.GPU_Device,
+    )
+    shift = inner.add_state_after(scale, "shift")
+    shift.add_mapped_tasklet(
+        "shift",
+        {"i": "0:N"},
+        {"a": dace.Memlet("y[i]")},
+        "b = a + 1",
+        {"b": dace.Memlet("y[i]")},
+        external_edges=True,
+        schedule=dace.ScheduleType.GPU_Device,
+    )
+    sdfg = dace.SDFG(name)
+    for array in ("x", "y"):
+        sdfg.add_array(array, [N], dace.float64, storage=storage)
+    sdfg.add_symbol("R", dace.int64)
+    state = sdfg.add_state()
+    node = state.add_nested_sdfg(inner, {"x"}, {"y"}, {"N": "N"})
+    entry, exit_ = state.add_map("repeat", {"r": "0:R"}, schedule=dace.ScheduleType.Sequential)
+    state.add_memlet_path(state.add_read("x"), entry, node, dst_conn="x", memlet=dace.Memlet("x[0:N]"))
+    state.add_memlet_path(node, exit_, state.add_write("y"), src_conn="y", memlet=dace.Memlet("y[0:N]"))
+    return sdfg
+
+
 # Reproducer: CPF fixes from the llr40 and scicomp prerender (f91e1cfe51)
-def test_a_nested_function_passes_the_state_to_its_launchers(monkeypatch):
-    """A library node's expansion renders as a function of its own whose launches take ``__state``, so the
-    function takes it too (gramschmidt's Dot: ``use of undeclared identifier '__state'``). The Dot is a hipBLAS
-    call by default; the loop lowering it falls back to without a vendor implementation is what is under test."""
-    monkeypatch.setitem(cpf.VENDOR_IMPLEMENTATIONS_DEVICE, cpf_lowering.Dialect.STANDALONE_HIP, ())
-    rendering = render_gpu(gramschmidt, "cpf_hip_nested_state")
+def test_a_nested_function_passes_the_state_to_its_launchers():
+    """A nested SDFG that launches kernels renders as a function of its own, and its launches take
+    ``__state``, so the function takes it too (gramschmidt's Dot once rendered this way:
+    ``use of undeclared identifier '__state'``)."""
+    rendering = render(launching_nest("cpf_hip_nested_state"), language="hip")
     assert_standalone_units(rendering, "cpf_hip_nested_state")
     assert re.search(
         r"^static inline void \w+\(cpf_hip_nested_state_state_t \*__state", rendering.code, re.MULTILINE
