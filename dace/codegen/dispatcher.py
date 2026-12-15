@@ -315,9 +315,7 @@ class TargetDispatcher:
             raise ValueError("Schedule already mapped to " + str(self._map_dispatchers[schedule_type]))
         self._map_dispatchers[schedule_type] = func
 
-    def register_array_dispatcher(
-        self, storage_type: dtypes.StorageType | list[dtypes.StorageType], func: target.TargetCodeGenerator
-    ) -> None:
+    def register_array_dispatcher(self, storage_type: dtypes.StorageType, func: target.TargetCodeGenerator) -> None:
         """Registers a function that processes data allocation,
         initialization, and deinitialization. Used when calling
         ``dispatch_allocate/deallocate/initialize``.
@@ -342,7 +340,7 @@ class TargetDispatcher:
         self,
         src_storage: dtypes.StorageType,
         dst_storage: dtypes.StorageType,
-        dst_schedule: dtypes.ScheduleType | None,
+        dst_schedule: dtypes.ScheduleType,
         func: target.TargetCodeGenerator,
         predicate: Callable | None = None,
     ) -> None:
