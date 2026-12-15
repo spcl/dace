@@ -22,6 +22,7 @@ from dace.transformation import helpers as xfh
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation import transformation
 from dace.transformation.interstate import InlineSDFG
+from dace.transformation.passes.insert_explicit_copies import InsertExplicitCopies
 from dace.transformation.passes.megakernel.discovery import (
     TARGETS,
     MegakernelChain,
@@ -196,8 +197,12 @@ def wrap(host: SDFGState, node: nodes.NestedSDFG, entry: nodes.MapEntry, exit_: 
 
 
 def copies_to_maps(body: SDFG, target: Target) -> None:
-    """Expands every top-level copy of the team ``body`` to an inlined kernel map, which ``lower_body`` work-shares like
-    any other. Any other top-level library node would run in full in every thread: it is refused."""
+    """Lifts every top-level copy edge of the team ``body`` to a copy node and expands each to an inlined kernel map,
+    which ``lower_body`` work-shares like any other. Any other top-level library node would run in full in every
+    thread: it is refused."""
+    InsertExplicitCopies(only=lambda state, edge: state.sdfg is body and state.entry_node(edge.src) is None).apply_pass(
+        body, {}
+    )
     for state in body.states():
         for node in [n for n in state.nodes() if isinstance(n, nodes.LibraryNode) and state.entry_node(n) is None]:
             if not is_team_copy(node, state, target):

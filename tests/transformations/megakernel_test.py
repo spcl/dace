@@ -803,7 +803,8 @@ if __name__ == "__main__":
     test_a_column_keys_whichever_dimension_it_indexes()
     test_a_column_only_one_stage_scope_touches_stays_per_thread()
     test_a_per_thread_column_matches_the_kernels()
-    test_a_copy_between_cpu_stages_is_work_shared_by_the_team()
+    test_a_copy_between_cpu_stages_is_work_shared_by_the_team(False)
+    test_a_copy_between_cpu_stages_is_work_shared_by_the_team(True)
 
 
 N_ROWS, M_COLS = dace.symbol("N_ROWS"), dace.symbol("M_COLS")
@@ -857,8 +858,9 @@ def test_a_library_node_in_a_megakernel_takes_no_block_collective():
         assert in_kernel_block_implementation(node, state) is None
 
 
-def cpu_stages_with_a_copy() -> dace.SDFG:
-    """``B = A + 1``, the copy ``C = B`` as a library node, then ``D = 2 * C``, in one state."""
+def cpu_stages_with_a_copy(as_edge: bool) -> dace.SDFG:
+    """``B = A + 1``, the copy ``C = B`` (a library node, or an edge between the access nodes), then ``D = 2 * C``, in
+    one state."""
     sdfg = dace.SDFG("cpu_megakernel_copy")
     sdfg.add_symbol("N", dace.int64)
     for name in "ABCD":
@@ -874,11 +876,14 @@ def cpu_stages_with_a_copy() -> dace.SDFG:
         external_edges=True,
     )
     b_node = state.out_edges(first_exit)[0].dst
-    copy_node = CopyLibraryNode("copy_b_to_c")
-    state.add_node(copy_node)
     c_node = state.add_access("C")
-    state.add_edge(b_node, None, copy_node, CopyLibraryNode.INPUT_CONNECTOR_NAME, dace.Memlet("B[0:N]"))
-    state.add_edge(copy_node, CopyLibraryNode.OUTPUT_CONNECTOR_NAME, c_node, None, dace.Memlet("C[0:N]"))
+    if as_edge:
+        state.add_nedge(b_node, c_node, dace.Memlet("B[0:N] -> C[0:N]"))
+    else:
+        copy_node = CopyLibraryNode("copy_b_to_c")
+        state.add_node(copy_node)
+        state.add_edge(b_node, None, copy_node, CopyLibraryNode.INPUT_CONNECTOR_NAME, dace.Memlet("B[0:N]"))
+        state.add_edge(copy_node, CopyLibraryNode.OUTPUT_CONNECTOR_NAME, c_node, None, dace.Memlet("C[0:N]"))
     state.add_mapped_tasklet(
         "second",
         {"i": "0:N"},
@@ -892,10 +897,11 @@ def cpu_stages_with_a_copy() -> dace.SDFG:
     return sdfg
 
 
-def test_a_copy_between_cpu_stages_is_work_shared_by_the_team():
-    """A ``CopyLibraryNode`` between two CPU kernels became one ``std::memcpy`` every team thread ran in full: redundant
-    work and a data race. It is a work-shared map like the kernels around it."""
-    sdfg = cpu_stages_with_a_copy()
+@pytest.mark.parametrize("as_edge", [False, True], ids=["library_node", "copy_edge"])
+def test_a_copy_between_cpu_stages_is_work_shared_by_the_team(as_edge):
+    """A copy between two CPU kernels became one ``std::memcpy`` every team thread ran in full: redundant work and a
+    data race. It is a work-shared map like the kernels around it."""
+    sdfg = cpu_stages_with_a_copy(as_edge)
     assert len(MegaKernelOptimization(device=dace.dtypes.DeviceType.CPU).apply_pass(sdfg, {})) == 1
     sdfg.validate()
     team = next(n for n, _ in sdfg.all_nodes_recursive() if isinstance(n, dace.nodes.MapEntry))
