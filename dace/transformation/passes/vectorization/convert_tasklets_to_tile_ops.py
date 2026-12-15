@@ -502,6 +502,18 @@ def lane_id_const_assign_violations(sdfg: dace.SDFG, widths: tuple[int, ...]) ->
             )
 
 
+def pair_part_read(state: SDFGState, tasklet: Tasklet) -> bool:
+    """Whether ``tasklet`` is ``r = x[0]`` or ``r = x[1]`` on a read of a whole complex pair (``ComplexToRealPairs``):
+    tiling widens the read into the pair tile whose part :meth:`ConvertTaskletsToTileOps.detect_pair_part` lowers."""
+    if len(tasklet.in_connectors) != 1 or len(tasklet.out_connectors) != 1:
+        return False
+    out_conn, a_conn = next(iter(tasklet.out_connectors)), next(iter(tasklet.in_connectors))
+    if stripped_tasklet_body(tasklet) not in (f"{out_conn} = {a_conn}[0]", f"{out_conn} = {a_conn}[1]"):
+        return False
+    edge = data_in_edges(state, tasklet).get(a_conn)
+    return edge is not None and edge.data.data is not None and tuple(edge.data.subset.size())[-1:] == (2,)
+
+
 def unlowerable_indexed_read_violations(sdfg: dace.SDFG, widths: tuple[int, ...]) -> Iterator[tuple[str, str]]:
     """Every tasklet of an innermost tile map that subscripts an array connector in a form other than the plain
     per-lane gather ``_o = _arr[_idx]``, as ``(message, map label)``: no tile op lowers it, so its operands would
@@ -509,6 +521,8 @@ def unlowerable_indexed_read_violations(sdfg: dace.SDFG, widths: tuple[int, ...]
     converter = ConvertTaskletsToTileOps(widths)
     for owner, tasklet, entry, _ in tile_body_tasklets(sdfg, widths):
         if tasklet.language != dace.dtypes.Language.Python or converter._detect_indirection(tasklet) is not None:
+            continue
+        if pair_part_read(owner, tasklet):
             continue
         subscripted = {
             node.value.id

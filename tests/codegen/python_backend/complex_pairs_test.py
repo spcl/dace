@@ -141,6 +141,7 @@ def test_a_complex_tile_is_loaded_and_stored_whole_as_a_pair_tile():
     np.testing.assert_allclose(b.get(), a * a + 1j, rtol=1e-5)
 
 
+# Reproducer: the unlowerable-subscript entry gate refused the pair part ``part = pair[0]``, so nothing was tiled
 @pytest.mark.parametrize("dialect", ["cutile", "tilelang"])
 def test_a_tile_dsl_without_split_and_join_refuses_a_pair_tile(dialect: str):
     sdfg = triton_program(square_plus_i)
