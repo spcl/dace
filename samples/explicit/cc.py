@@ -11,7 +11,7 @@ import numpy as np
 
 import dace
 
-# Declare size symbols as positive so symbolic analysis can simplify bounds and lower // and % to fast C / and %.
+# Declare size symbols as positive so symbolic analysis can simplify bounds better
 E = dace.symbol("E", positive=True)
 V = dace.symbol("V", positive=True)
 

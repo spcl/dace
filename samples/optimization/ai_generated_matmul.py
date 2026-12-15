@@ -24,8 +24,7 @@ import numpy as np
 import dace
 from dace.libraries import ai
 
-#: Matrix size. A positive symbol, so the kernel compiles once for every size and symbolic analysis can simplify
-#: bounds and lower // and % to fast C / and %.
+#: Matrix size. Declared positive so the kernel compiles once and symbolic analysis can simplify bounds better.
 N = dace.symbol("N", positive=True)
 
 #: Edge of the output tile of one kernel invocation; eight floats fill one AVX2 register.

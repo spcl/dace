@@ -8,7 +8,7 @@ import numpy as np
 
 import dace
 
-# Define positive symbols for output size so symbolic analysis can simplify bounds and lower // and % to C / and %
+# Define positive symbols for output size so symbolic analysis can simplify bounds better
 W = dace.symbol("W", positive=True)
 H = dace.symbol("H", positive=True)
 

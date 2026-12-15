@@ -7,7 +7,7 @@ import numpy as np
 
 import dace
 
-# Declare image dimensions as positive so symbolic analysis can simplify bounds and lower // and % to fast C / and %.
+# Declare image dimensions as positive so symbolic analysis can simplify bounds better
 W = dace.symbol("W", positive=True)
 H = dace.symbol("H", positive=True)
 BINS = 256

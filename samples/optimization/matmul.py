@@ -23,8 +23,7 @@ from dace.transformation.dataflow import (
     Vectorization,
 )
 
-# Define positive symbolic sizes for arbitrary inputs (positive=True lets symbolic analysis simplify bounds and
-# lower integer division/modulo to fast C / and % instead of runtime helpers)
+# Define positive symbolic sizes for arbitrary inputs so symbolic analysis can simplify bounds better
 M = dace.symbol("M", positive=True)
 K = dace.symbol("K", positive=True)
 N = dace.symbol("N", positive=True)

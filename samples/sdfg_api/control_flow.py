@@ -5,7 +5,7 @@ import numpy as np
 
 import dace
 
-# Define a positive iteration-count symbol so symbolic analysis can simplify bounds and lower // and % to C / and %
+# Define a positive iteration-count symbol so symbolic analysis can simplify bounds better
 T = dace.symbol("T", positive=True)
 
 # Create an empty SDFG

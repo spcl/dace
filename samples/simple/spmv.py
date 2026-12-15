@@ -13,7 +13,7 @@ except (ImportError, ModuleNotFoundError):
     print("This sample requires scipy to validate. Validation will be disabled")
     sp = None
 
-# Define positive sparse array sizes so symbolic analysis can simplify bounds and lower // and % to fast C / and %
+# Define positive sparse array sizes so symbolic analysis can simplify bounds better
 W = dace.symbol("W", positive=True)
 H = dace.symbol("H", positive=True)
 nnz = dace.symbol("nnz", positive=True)

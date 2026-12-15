@@ -3,7 +3,7 @@ import numpy as np
 
 import dace
 
-# Declare matrix dimensions as positive so symbolic analysis can simplify bounds and lower // and % to fast C / and %.
+# Declare matrix dimensions as positive so symbolic analysis can simplify bounds better
 M = dace.symbol("M", positive=True)
 K = dace.symbol("K", positive=True)
 N = dace.symbol("N", positive=True)

@@ -6,7 +6,7 @@ import numpy as np
 import dace
 from dace import subsets
 
-# Declare grid dimensions as positive so symbolic analysis can simplify bounds and lower // and % to fast C / and %.
+# Declare grid dimensions as positive so symbolic analysis can simplify bounds better
 H = dace.symbol("H", positive=True)
 W = dace.symbol("W", positive=True)
 

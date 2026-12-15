@@ -11,8 +11,7 @@ from mpi4py import MPI
 import dace as dc
 from dace.sdfg.utils import load_precompiled_sdfg
 
-# Declare size symbols as positive (and rank as nonnegative) so symbolic analysis can simplify bounds
-# and lower integer division and modulo to fast C / and % instead of runtime helpers.
+# Declare size symbols as positive (and rank as nonnegative) so symbolic analysis can simplify bounds better
 N = dc.symbol("N", dtype=dc.int64, positive=True)
 lN = dc.symbol("lN", dtype=dc.int64, positive=True)
 rank = dc.symbol("rank", dtype=dc.int32, nonnegative=True)

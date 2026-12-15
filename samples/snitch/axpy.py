@@ -2,7 +2,7 @@
 
 import dace
 
-# Declare N as positive so symbolic analysis can simplify bounds and lower // and % to fast C / and %.
+# Declare N as positive so symbolic analysis can simplify bounds better
 N = dace.symbol("N", positive=True)
 
 
