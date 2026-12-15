@@ -16,8 +16,8 @@ def _copy_sdfg_1d():
     state = sdfg.add_state("s", is_start_block=True)
     node = CopyLibraryNode("cp")
     state.add_node(node)
-    state.add_edge(state.add_read("x"), None, node, "_cpy_in", dace.Memlet("x[0:N]"))
-    state.add_edge(node, "_cpy_out", state.add_write("y"), None, dace.Memlet("y[0:N]"))
+    state.add_edge(state.add_read("x"), None, node, CopyLibraryNode.INPUT_CONNECTOR_NAME, dace.Memlet("x[0:N]"))
+    state.add_edge(node, CopyLibraryNode.OUTPUT_CONNECTOR_NAME, state.add_write("y"), None, dace.Memlet("y[0:N]"))
     return sdfg, state, node
 
 
@@ -42,8 +42,8 @@ def _copy_sdfg_2d():
     state = sdfg.add_state("s", is_start_block=True)
     node = CopyLibraryNode("cp2")
     state.add_node(node)
-    state.add_edge(state.add_read("a"), None, node, "_cpy_in", dace.Memlet("a[0:N, 0:M]"))
-    state.add_edge(node, "_cpy_out", state.add_write("b"), None, dace.Memlet("b[0:N, 0:M]"))
+    state.add_edge(state.add_read("a"), None, node, CopyLibraryNode.INPUT_CONNECTOR_NAME, dace.Memlet("a[0:N, 0:M]"))
+    state.add_edge(node, CopyLibraryNode.OUTPUT_CONNECTOR_NAME, state.add_write("b"), None, dace.Memlet("b[0:N, 0:M]"))
     return sdfg, state, node
 
 
@@ -80,8 +80,8 @@ def test_wrapper_never_declares_enclosing_map_param():
     state.add_node(node)
     r = state.add_read("x")
     w = state.add_write("y")
-    state.add_memlet_path(r, me, node, dst_conn="_cpy_in", memlet=dace.Memlet("x[0:N]"))
-    state.add_memlet_path(node, mx, w, src_conn="_cpy_out", memlet=dace.Memlet("y[0:N]"))
+    state.add_memlet_path(r, me, node, dst_conn=CopyLibraryNode.INPUT_CONNECTOR_NAME, memlet=dace.Memlet("x[0:N]"))
+    state.add_memlet_path(node, mx, w, src_conn=CopyLibraryNode.OUTPUT_CONNECTOR_NAME, memlet=dace.Memlet("y[0:N]"))
     with warnings.catch_warnings():
         warnings.simplefilter("error")
         ctx = _make_expansion_sdfg(node, state, allow_cross_storage=True)

@@ -27,6 +27,7 @@ from dace.libraries.blas.nodes.gemm import Gemm
 from dace.libraries.blas.nodes.gemv import Gemv
 from dace.libraries.blas.nodes.ger import Ger
 from dace.libraries.python_expansions import REDUCTIONS
+from dace.libraries.standard.nodes.copy.node import CopyLibraryNode
 from dace.libraries.standard.nodes.reduce import Reduce
 from dace.libraries.tileops.dispatch import TileGroup
 from dace.libraries.tileops.kinds import SYMBOL
@@ -399,7 +400,7 @@ def build_gemm(node: Gemm, state: SDFGState, sdfg: SDFG) -> SDFG:
         range_a = tile_window(starts_a, {0: ("tile_i", tile_m), 1: ("tile_k", tile_k)})
         bounds_a = [f"{expr(dim_m)} - tile_i", f"{expr(dim_k_a)} - tile_k"]
         load_a = masked_copy(expander, "load_a", (tile_m, tile_k), "_a", range_a, bounds_a)
-        conn_a_in, conn_a_out = "_cpy_in", "_cpy_out"
+        conn_a_in, conn_a_out = CopyLibraryNode.INPUT_CONNECTOR_NAME, CopyLibraryNode.OUTPUT_CONNECTOR_NAME
     if node.transB:
         range_b = tile_window(starts_b, {0: ("tile_j", tile_n), 1: ("tile_k", tile_k)})
         bounds_b = [f"{expr(dim_k_b)} - tile_k", f"{expr(dim_n)} - tile_j"]
@@ -420,7 +421,7 @@ def build_gemm(node: Gemm, state: SDFGState, sdfg: SDFG) -> SDFG:
         range_b = tile_window(starts_b, {0: ("tile_k", tile_k), 1: ("tile_j", tile_n)})
         bounds_b = [f"{expr(dim_k_b)} - tile_k", f"{expr(dim_n)} - tile_j"]
         load_b = masked_copy(expander, "load_b", (tile_k, tile_n), "_b", range_b, bounds_b)
-        conn_b_in, conn_b_out = "_cpy_in", "_cpy_out"
+        conn_b_in, conn_b_out = CopyLibraryNode.INPUT_CONNECTOR_NAME, CopyLibraryNode.OUTPUT_CONNECTOR_NAME
     range_c = tile_window(starts_c, {0: ("tile_i", tile_m), 1: ("tile_j", tile_n)})
     bounds_c = [f"{expr(sizes_c[0])} - tile_i", f"{expr(sizes_c[1])} - tile_j"]
 
@@ -457,9 +458,11 @@ def build_gemm(node: Gemm, state: SDFGState, sdfg: SDFG) -> SDFG:
         subset_old = full_tile(expander, reg_old)
         subset_out = full_tile(expander, reg_out)
         load_c = masked_copy(expander, "load_c", (tile_m, tile_n), "_c", range_c, bounds_c)
-        expander.path(expander.read("_c"), entry, load_c, name="_c", subset=range_c, dst_conn="_cpy_in")
+        expander.path(
+            expander.read("_c"), entry, load_c, name="_c", subset=range_c, dst_conn=CopyLibraryNode.INPUT_CONNECTOR_NAME
+        )
         old = expander.read(reg_old)
-        expander.path(load_c, old, name=reg_old, subset=subset_old, src_conn="_cpy_out")
+        expander.path(load_c, old, name=reg_old, subset=subset_old, src_conn=CopyLibraryNode.OUTPUT_CONNECTOR_NAME)
         if is_one(node.beta):
             reg_weighted, weighted_subset, weighted = reg_old, subset_old, old
         else:
@@ -484,8 +487,17 @@ def build_gemm(node: Gemm, state: SDFGState, sdfg: SDFG) -> SDFG:
         expander.path(add, out, name=reg_out, subset=subset_out, src_conn="_c")
         current, current_subset = out, subset_out
     store = masked_copy(expander, "store", (tile_m, tile_n), "_c", range_c, bounds_c)
-    expander.path(current, store, name=current.data, subset=current_subset, dst_conn="_cpy_in")
-    expander.path(store, exit_node, expander.write("_c"), name="_c", subset=range_c, src_conn="_cpy_out")
+    expander.path(
+        current, store, name=current.data, subset=current_subset, dst_conn=CopyLibraryNode.INPUT_CONNECTOR_NAME
+    )
+    expander.path(
+        store,
+        exit_node,
+        expander.write("_c"),
+        name="_c",
+        subset=range_c,
+        src_conn=CopyLibraryNode.OUTPUT_CONNECTOR_NAME,
+    )
     return expander.inner
 
 
@@ -584,7 +596,7 @@ def build_batched(node: BatchedMatMul, state: SDFGState, sdfg: SDFG) -> SDFG:
         bounds_a = [f"{expr(dim_m)} - tile_i", f"{expr(dim_k_a)} - tile_k"]
         range_a = tile_window(starts_a, mapping_a)
         load_a = masked_copy(expander, "load_a", (tile_m, tile_k), "_a", range_a, bounds_a)
-        conn_a_in, conn_a_out = "_cpy_in", "_cpy_out"
+        conn_a_in, conn_a_out = CopyLibraryNode.INPUT_CONNECTOR_NAME, CopyLibraryNode.OUTPUT_CONNECTOR_NAME
     if dims_b == 2:
         if node.transB:
             mapping_b = {0: ("tile_j", tile_n), 1: ("tile_k", tile_k)}
@@ -618,7 +630,7 @@ def build_batched(node: BatchedMatMul, state: SDFGState, sdfg: SDFG) -> SDFG:
         conn_b_in, conn_b_out = "_src", "_dst"
     else:
         load_b = None
-        conn_b_in, conn_b_out = "_cpy_in", "_cpy_out"
+        conn_b_in, conn_b_out = CopyLibraryNode.INPUT_CONNECTOR_NAME, CopyLibraryNode.OUTPUT_CONNECTOR_NAME
     mapping_c = {dim: (f"tile_b{dim}", 1) for dim in range(batch)}
     mapping_c.update({batch: ("tile_i", tile_m), batch + 1: ("tile_j", tile_n)})
     bounds_c = [f"{expr(sizes_c[-2])} - tile_i", f"{expr(sizes_c[-1])} - tile_j"]
@@ -660,9 +672,11 @@ def build_batched(node: BatchedMatMul, state: SDFGState, sdfg: SDFG) -> SDFG:
         subset_old = full_tile(expander, reg_old)
         subset_out = full_tile(expander, reg_out)
         load_c = masked_copy(expander, "load_c", (tile_m, tile_n), "_c", range_c, bounds_c)
-        expander.path(expander.read("_c"), entry, load_c, name="_c", subset=range_c, dst_conn="_cpy_in")
+        expander.path(
+            expander.read("_c"), entry, load_c, name="_c", subset=range_c, dst_conn=CopyLibraryNode.INPUT_CONNECTOR_NAME
+        )
         old = expander.read(reg_old)
-        expander.path(load_c, old, name=reg_old, subset=subset_old, src_conn="_cpy_out")
+        expander.path(load_c, old, name=reg_old, subset=subset_old, src_conn=CopyLibraryNode.OUTPUT_CONNECTOR_NAME)
         if is_one(node.beta):
             reg_weighted, weighted_subset, weighted = reg_old, subset_old, old
         else:
@@ -687,8 +701,17 @@ def build_batched(node: BatchedMatMul, state: SDFGState, sdfg: SDFG) -> SDFG:
         expander.path(add, out, name=reg_out, subset=subset_out, src_conn="_c")
         current, current_subset = out, subset_out
     store = masked_copy(expander, "store", (tile_m, tile_n), "_c", range_c, bounds_c)
-    expander.path(current, store, name=current.data, subset=current_subset, dst_conn="_cpy_in")
-    expander.path(store, exit_node, expander.write("_c"), name="_c", subset=range_c, src_conn="_cpy_out")
+    expander.path(
+        current, store, name=current.data, subset=current_subset, dst_conn=CopyLibraryNode.INPUT_CONNECTOR_NAME
+    )
+    expander.path(
+        store,
+        exit_node,
+        expander.write("_c"),
+        name="_c",
+        subset=range_c,
+        src_conn=CopyLibraryNode.OUTPUT_CONNECTOR_NAME,
+    )
     return expander.inner
 
 
@@ -762,7 +785,7 @@ def build_gemv(node: Gemv, state: SDFGState, sdfg: SDFG) -> SDFG:
         range_a = tile_window(starts_a, {0: ("tile_i", tile_m), 1: ("tile_k", tile_k)})
         bounds_a = [f"{expr(dim_m)} - tile_i", f"{expr(dim_k)} - tile_k"]
         load_a = masked_copy(expander, "load_a", (tile_m, tile_k), "_A", range_a, bounds_a)
-        conn_a_in, conn_a_out = "_cpy_in", "_cpy_out"
+        conn_a_in, conn_a_out = CopyLibraryNode.INPUT_CONNECTOR_NAME, CopyLibraryNode.OUTPUT_CONNECTOR_NAME
     gather = as_block(TileGather("gather_x", widths=(tile_m, tile_k), src_dims=[0, 0], dim_strides=[0, starts_x[0][1]]))
     gather.lane_bounds = [str(tile_m), f"{expr(dim_k)} - tile_k"]
     expander.declare(gather.lane_bounds[0], gather.lane_bounds[1])
@@ -812,9 +835,11 @@ def build_gemv(node: Gemv, state: SDFGState, sdfg: SDFG) -> SDFG:
         subset_old = full_tile(expander, reg_old)
         subset_out = full_tile(expander, reg_out)
         load_y = masked_copy(expander, "load_y", (tile_m,), "_y", range_y, bounds_y)
-        expander.path(expander.read("_y"), entry, load_y, name="_y", subset=range_y, dst_conn="_cpy_in")
+        expander.path(
+            expander.read("_y"), entry, load_y, name="_y", subset=range_y, dst_conn=CopyLibraryNode.INPUT_CONNECTOR_NAME
+        )
         old = expander.read(reg_old)
-        expander.path(load_y, old, name=reg_old, subset=subset_old, src_conn="_cpy_out")
+        expander.path(load_y, old, name=reg_old, subset=subset_old, src_conn=CopyLibraryNode.OUTPUT_CONNECTOR_NAME)
         if is_one(node.beta):
             weighted_subset, weighted = subset_old, old
         else:
@@ -839,8 +864,17 @@ def build_gemv(node: Gemv, state: SDFGState, sdfg: SDFG) -> SDFG:
         expander.path(add, out, name=reg_out, subset=subset_out, src_conn="_c")
         current, current_subset = out, subset_out
     store = masked_copy(expander, "store", (tile_m,), "_y", range_y, bounds_y)
-    expander.path(current, store, name=current.data, subset=current_subset, dst_conn="_cpy_in")
-    expander.path(store, exit_node, expander.write("_y"), name="_y", subset=range_y, src_conn="_cpy_out")
+    expander.path(
+        current, store, name=current.data, subset=current_subset, dst_conn=CopyLibraryNode.INPUT_CONNECTOR_NAME
+    )
+    expander.path(
+        store,
+        exit_node,
+        expander.write("_y"),
+        name="_y",
+        subset=range_y,
+        src_conn=CopyLibraryNode.OUTPUT_CONNECTOR_NAME,
+    )
     return expander.inner
 
 
@@ -887,8 +921,24 @@ def build_dot(node: Dot, state: SDFGState, sdfg: SDFG) -> SDFG:
     bounds = [f"{expr(dim_n)} - tile_c"]
     load_x = masked_copy(expander, "load_x", (DOT_CHUNK,), "_x", range_x, bounds)
     load_y = masked_copy(expander, "load_y", (DOT_CHUNK,), "_y", range_y, bounds)
-    expander.path(expander.read("_x"), entry, c_entry, load_x, name="_x", subset=range_x, dst_conn="_cpy_in")
-    expander.path(expander.read("_y"), entry, c_entry, load_y, name="_y", subset=range_y, dst_conn="_cpy_in")
+    expander.path(
+        expander.read("_x"),
+        entry,
+        c_entry,
+        load_x,
+        name="_x",
+        subset=range_x,
+        dst_conn=CopyLibraryNode.INPUT_CONNECTOR_NAME,
+    )
+    expander.path(
+        expander.read("_y"),
+        entry,
+        c_entry,
+        load_y,
+        name="_y",
+        subset=range_y,
+        dst_conn=CopyLibraryNode.INPUT_CONNECTOR_NAME,
+    )
     subset_x = full_tile(expander, reg_x)
     subset_y = full_tile(expander, reg_y)
     subset_mul = full_tile(expander, reg_mul)
@@ -897,8 +947,8 @@ def build_dot(node: Dot, state: SDFGState, sdfg: SDFG) -> SDFG:
     tile_y = expander.read(reg_y)
     tile_mul = expander.read(reg_mul)
     tile_part = expander.read(reg_part)
-    expander.path(load_x, tile_x, name=reg_x, subset=subset_x, src_conn="_cpy_out")
-    expander.path(load_y, tile_y, name=reg_y, subset=subset_y, src_conn="_cpy_out")
+    expander.path(load_x, tile_x, name=reg_x, subset=subset_x, src_conn=CopyLibraryNode.OUTPUT_CONNECTOR_NAME)
+    expander.path(load_y, tile_y, name=reg_y, subset=subset_y, src_conn=CopyLibraryNode.OUTPUT_CONNECTOR_NAME)
     mul = as_block(TileBinop("mul", widths=(DOT_CHUNK,), op="*"))
     expander.body.add_node(mul)
     expander.path(tile_x, mul, name=reg_x, subset=subset_x, dst_conn="_a")
@@ -915,8 +965,15 @@ def build_dot(node: Dot, state: SDFGState, sdfg: SDFG) -> SDFG:
     expander.path(combine, c_exit, acc_out, name=reg_acc, subset=subset_acc, src_conn="_c")
     range_r = tile_window(starts_r, {})
     store = masked_copy(expander, "store", (1,), "_result", range_r, ["1"])
-    expander.path(acc_out, store, name=reg_acc, subset=subset_acc, dst_conn="_cpy_in")
-    expander.path(store, exit_node, expander.write("_result"), name="_result", subset=range_r, src_conn="_cpy_out")
+    expander.path(acc_out, store, name=reg_acc, subset=subset_acc, dst_conn=CopyLibraryNode.INPUT_CONNECTOR_NAME)
+    expander.path(
+        store,
+        exit_node,
+        expander.write("_result"),
+        name="_result",
+        subset=range_r,
+        src_conn=CopyLibraryNode.OUTPUT_CONNECTOR_NAME,
+    )
     return expander.inner
 
 
@@ -977,12 +1034,14 @@ def build_ger(node: Ger, state: SDFGState, sdfg: SDFG) -> SDFG:
     expander.path(expander.read("_y"), entry, gather_y, name="_y", subset=range_y, dst_conn="_src")
     expander.path(gather_y, tile_gy, name=reg_gy, subset=subset_gy, src_conn="_dst")
     load_a = masked_copy(expander, "load_a", (tile, tile), "_A", range_a, bounds)
-    expander.path(expander.read("_A"), entry, load_a, name="_A", subset=range_a, dst_conn="_cpy_in")
+    expander.path(
+        expander.read("_A"), entry, load_a, name="_A", subset=range_a, dst_conn=CopyLibraryNode.INPUT_CONNECTOR_NAME
+    )
     subset_a = full_tile(expander, reg_a)
     subset_mul = full_tile(expander, reg_mul)
     tile_a = expander.read(reg_a)
     tile_mul = expander.read(reg_mul)
-    expander.path(load_a, tile_a, name=reg_a, subset=subset_a, src_conn="_cpy_out")
+    expander.path(load_a, tile_a, name=reg_a, subset=subset_a, src_conn=CopyLibraryNode.OUTPUT_CONNECTOR_NAME)
     mul = as_block(TileBinop("mul", widths=(tile, tile), op="*"))
     expander.body.add_node(mul)
     expander.path(tile_gx, mul, name=reg_gx, subset=subset_gx, dst_conn="_a")
@@ -1008,8 +1067,15 @@ def build_ger(node: Ger, state: SDFGState, sdfg: SDFG) -> SDFG:
     expander.path(tile_a, add, name=reg_a, subset=subset_a, dst_conn="_b")
     expander.path(add, out, name=reg_out, subset=subset_out, src_conn="_c")
     store = masked_copy(expander, "store", (tile, tile), "_res", range_store, bounds)
-    expander.path(out, store, name=reg_out, subset=subset_out, dst_conn="_cpy_in")
-    expander.path(store, exit_node, expander.write("_res"), name="_res", subset=range_store, src_conn="_cpy_out")
+    expander.path(out, store, name=reg_out, subset=subset_out, dst_conn=CopyLibraryNode.INPUT_CONNECTOR_NAME)
+    expander.path(
+        store,
+        exit_node,
+        expander.write("_res"),
+        name="_res",
+        subset=range_store,
+        src_conn=CopyLibraryNode.OUTPUT_CONNECTOR_NAME,
+    )
     return expander.inner
 
 
@@ -1045,14 +1111,18 @@ def build_axpy(node: Axpy, state: SDFGState, sdfg: SDFG) -> SDFG:
     bounds = [f"{expr(dim_n)} - tile_i"]
     load_x = masked_copy(expander, "load_x", (tile,), "_x", range_x, bounds)
     load_y = masked_copy(expander, "load_y", (tile,), "_y", range_y, bounds)
-    expander.path(expander.read("_x"), entry, load_x, name="_x", subset=range_x, dst_conn="_cpy_in")
-    expander.path(expander.read("_y"), entry, load_y, name="_y", subset=range_y, dst_conn="_cpy_in")
+    expander.path(
+        expander.read("_x"), entry, load_x, name="_x", subset=range_x, dst_conn=CopyLibraryNode.INPUT_CONNECTOR_NAME
+    )
+    expander.path(
+        expander.read("_y"), entry, load_y, name="_y", subset=range_y, dst_conn=CopyLibraryNode.INPUT_CONNECTOR_NAME
+    )
     subset_x = full_tile(expander, reg_x)
     subset_y = full_tile(expander, reg_y)
     tile_x = expander.read(reg_x)
     tile_y = expander.read(reg_y)
-    expander.path(load_x, tile_x, name=reg_x, subset=subset_x, src_conn="_cpy_out")
-    expander.path(load_y, tile_y, name=reg_y, subset=subset_y, src_conn="_cpy_out")
+    expander.path(load_x, tile_x, name=reg_x, subset=subset_x, src_conn=CopyLibraryNode.OUTPUT_CONNECTOR_NAME)
+    expander.path(load_y, tile_y, name=reg_y, subset=subset_y, src_conn=CopyLibraryNode.OUTPUT_CONNECTOR_NAME)
     current, current_subset = tile_x, subset_x
     if not is_one(node.a):
         expander.declare(alpha_text)
@@ -1073,8 +1143,15 @@ def build_axpy(node: Axpy, state: SDFGState, sdfg: SDFG) -> SDFG:
     expander.path(tile_y, add, name=reg_y, subset=subset_y, dst_conn="_b")
     expander.path(add, out, name=reg_out, subset=subset_out, src_conn="_c")
     store = masked_copy(expander, "store", (tile,), "_res", range_store, bounds)
-    expander.path(out, store, name=reg_out, subset=subset_out, dst_conn="_cpy_in")
-    expander.path(store, exit_node, expander.write("_res"), name="_res", subset=range_store, src_conn="_cpy_out")
+    expander.path(out, store, name=reg_out, subset=subset_out, dst_conn=CopyLibraryNode.INPUT_CONNECTOR_NAME)
+    expander.path(
+        store,
+        exit_node,
+        expander.write("_res"),
+        name="_res",
+        subset=range_store,
+        src_conn=CopyLibraryNode.OUTPUT_CONNECTOR_NAME,
+    )
     return expander.inner
 
 
@@ -1173,9 +1250,9 @@ def build_reduce(node: Reduce, state: SDFGState, sdfg: SDFG) -> SDFG:
         load,
         name=node.INPUT_CONNECTOR_NAME,
         subset=range_load,
-        dst_conn="_cpy_in",
+        dst_conn=CopyLibraryNode.INPUT_CONNECTOR_NAME,
     )
-    expander.path(load, tile_load, name=reg_load, subset=subset_load, src_conn="_cpy_out")
+    expander.path(load, tile_load, name=reg_load, subset=subset_load, src_conn=CopyLibraryNode.OUTPUT_CONNECTOR_NAME)
 
     remaining = sorted(reduced, reverse=True)
     if op == "+":
@@ -1281,14 +1358,16 @@ def build_reduce(node: Reduce, state: SDFGState, sdfg: SDFG) -> SDFG:
     range_store = tile_window(starts_out, store_mapping)
     bounds_store = [f"{expr(sizes_in[dim])} - tile_t{dim}" for dim in kept] or ["1"]
     store = masked_copy(expander, "store", acc_shape, node.OUTPUT_CONNECTOR_NAME, range_store, bounds_store)
-    expander.path(final_node, store, name=final_name, subset=final_subset, dst_conn="_cpy_in")
+    expander.path(
+        final_node, store, name=final_name, subset=final_subset, dst_conn=CopyLibraryNode.INPUT_CONNECTOR_NAME
+    )
     expander.path(
         store,
         exit_node,
         expander.write(node.OUTPUT_CONNECTOR_NAME),
         name=node.OUTPUT_CONNECTOR_NAME,
         subset=range_store,
-        src_conn="_cpy_out",
+        src_conn=CopyLibraryNode.OUTPUT_CONNECTOR_NAME,
     )
     return expander.inner
 

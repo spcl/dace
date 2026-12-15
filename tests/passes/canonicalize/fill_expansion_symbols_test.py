@@ -93,7 +93,9 @@ def map_scope_parent(name):
     node = FillLibraryNode("fill_tail", value=2.0)
     state.add_node(node)
     state.add_nedge(entry, node, dace.Memlet())
-    state.add_memlet_path(node, leave, state.add_write("b"), src_conn="_fill_out", memlet=dace.Memlet("b[k:N]"))
+    state.add_memlet_path(
+        node, leave, state.add_write("b"), src_conn=FillLibraryNode.OUTPUT_CONNECTOR_NAME, memlet=dace.Memlet("b[k:N]")
+    )
     sdfg.validate()
     return sdfg, state, node
 
@@ -196,7 +198,7 @@ def test_skeleton_declaration_is_idempotent():
     sdfg, state, node = loop_fill_parent("fill_idempotent_parent")
     skel, _, _, _, _ = skeleton_strict(node, state)
     before = (dict(skel.symbols), sdfg.to_json())
-    out_desc = skel.arrays["_fill_out"]
+    out_desc = skel.arrays[FillLibraryNode.OUTPUT_CONNECTOR_NAME]
     _declare_wrapper_symbols(skel, state, node, list(out_desc.shape) + list(out_desc.strides))
     assert dict(skel.symbols) == before[0]
     assert sdfg.to_json() == before[1]

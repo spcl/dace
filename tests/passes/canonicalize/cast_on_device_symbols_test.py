@@ -18,8 +18,8 @@ def make_cast_sdfg_1d_to_device():
     state = sdfg.add_state("s", is_start_block=True)
     node = CopyLibraryNode("cp")
     state.add_node(node)
-    state.add_edge(state.add_read("h"), None, node, "_cpy_in", dace.Memlet("h[0:N]"))
-    state.add_edge(node, "_cpy_out", state.add_write("d"), None, dace.Memlet("d[0:N]"))
+    state.add_edge(state.add_read("h"), None, node, CopyLibraryNode.INPUT_CONNECTOR_NAME, dace.Memlet("h[0:N]"))
+    state.add_edge(node, CopyLibraryNode.OUTPUT_CONNECTOR_NAME, state.add_write("d"), None, dace.Memlet("d[0:N]"))
     return sdfg, state, node
 
 
@@ -31,8 +31,8 @@ def make_cast_sdfg_1d_to_host():
     state = sdfg.add_state("s", is_start_block=True)
     node = CopyLibraryNode("cp")
     state.add_node(node)
-    state.add_edge(state.add_read("d"), None, node, "_cpy_in", dace.Memlet("d[0:N]"))
-    state.add_edge(node, "_cpy_out", state.add_write("h"), None, dace.Memlet("h[0:N]"))
+    state.add_edge(state.add_read("d"), None, node, CopyLibraryNode.INPUT_CONNECTOR_NAME, dace.Memlet("d[0:N]"))
+    state.add_edge(node, CopyLibraryNode.OUTPUT_CONNECTOR_NAME, state.add_write("h"), None, dace.Memlet("h[0:N]"))
     return sdfg, state, node
 
 
@@ -45,8 +45,8 @@ def make_cast_sdfg_2d():
     state = sdfg.add_state("s", is_start_block=True)
     node = CopyLibraryNode("cp2")
     state.add_node(node)
-    state.add_edge(state.add_read("h"), None, node, "_cpy_in", dace.Memlet("h[0:N, 0:M]"))
-    state.add_edge(node, "_cpy_out", state.add_write("d"), None, dace.Memlet("d[0:N, 0:M]"))
+    state.add_edge(state.add_read("h"), None, node, CopyLibraryNode.INPUT_CONNECTOR_NAME, dace.Memlet("h[0:N, 0:M]"))
+    state.add_edge(node, CopyLibraryNode.OUTPUT_CONNECTOR_NAME, state.add_write("d"), None, dace.Memlet("d[0:N, 0:M]"))
     return sdfg, state, node
 
 
@@ -59,8 +59,12 @@ def make_cast_sdfg_in_map():
     me, mx = state.add_map("m", {"i": "0:N"})
     node = CopyLibraryNode("cp_map")
     state.add_node(node)
-    state.add_memlet_path(state.add_read("h"), me, node, dst_conn="_cpy_in", memlet=dace.Memlet("h[0:N]"))
-    state.add_memlet_path(node, mx, state.add_write("d"), src_conn="_cpy_out", memlet=dace.Memlet("d[0:N]"))
+    state.add_memlet_path(
+        state.add_read("h"), me, node, dst_conn=CopyLibraryNode.INPUT_CONNECTOR_NAME, memlet=dace.Memlet("h[0:N]")
+    )
+    state.add_memlet_path(
+        node, mx, state.add_write("d"), src_conn=CopyLibraryNode.OUTPUT_CONNECTOR_NAME, memlet=dace.Memlet("d[0:N]")
+    )
     return sdfg, state, node
 
 

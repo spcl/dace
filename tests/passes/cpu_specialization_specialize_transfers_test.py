@@ -30,7 +30,7 @@ def fill_sdfg(name, n):
     sdfg.add_array("B", [n], dace.float64)
     state = sdfg.add_state("main")
     node = FillLibraryNode("f", value=0.0)
-    state.add_edge(node, "_fill_out", state.add_write("B"), None, dace.Memlet(f"B[0:{n}]"))
+    state.add_edge(node, FillLibraryNode.OUTPUT_CONNECTOR_NAME, state.add_write("B"), None, dace.Memlet(f"B[0:{n}]"))
     sdfg.validate()
     return sdfg, state, node
 

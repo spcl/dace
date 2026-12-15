@@ -26,8 +26,10 @@ def triangular_loop_parent(name):
     state = loop.add_state("body", is_start_block=True)
     node = CopyLibraryNode("cp_tri")
     state.add_node(node)
-    state.add_edge(state.add_read("cov"), None, node, "_cpy_in", dace.Memlet("cov[i, i:M]"))
-    state.add_edge(node, "_cpy_out", state.add_write("cov"), None, dace.Memlet("cov[i:M, i]"))
+    state.add_edge(state.add_read("cov"), None, node, CopyLibraryNode.INPUT_CONNECTOR_NAME, dace.Memlet("cov[i, i:M]"))
+    state.add_edge(
+        node, CopyLibraryNode.OUTPUT_CONNECTOR_NAME, state.add_write("cov"), None, dace.Memlet("cov[i:M, i]")
+    )
     sdfg.add_node(loop, is_start_block=True)
     sdfg.validate()
     return sdfg, state, node
@@ -43,8 +45,20 @@ def triangular_map_parent(name):
     entry, leave = state.add_map("m", {"k": "0:M"})
     node = CopyLibraryNode("cp_map_tri")
     state.add_node(node)
-    state.add_memlet_path(state.add_read("cov"), entry, node, dst_conn="_cpy_in", memlet=dace.Memlet("cov[k, k:M]"))
-    state.add_memlet_path(node, leave, state.add_write("cov"), src_conn="_cpy_out", memlet=dace.Memlet("cov[k:M, k]"))
+    state.add_memlet_path(
+        state.add_read("cov"),
+        entry,
+        node,
+        dst_conn=CopyLibraryNode.INPUT_CONNECTOR_NAME,
+        memlet=dace.Memlet("cov[k, k:M]"),
+    )
+    state.add_memlet_path(
+        node,
+        leave,
+        state.add_write("cov"),
+        src_conn=CopyLibraryNode.OUTPUT_CONNECTOR_NAME,
+        memlet=dace.Memlet("cov[k:M, k]"),
+    )
     sdfg.validate()
     return sdfg, state, node
 
@@ -63,15 +77,23 @@ def sibling_scope_parent(name):
     lstate = loop.add_state("body", is_start_block=True)
     node = CopyLibraryNode("cp_tri")
     lstate.add_node(node)
-    lstate.add_edge(lstate.add_read("cov"), None, node, "_cpy_in", dace.Memlet("cov[i, i:M]"))
-    lstate.add_edge(node, "_cpy_out", lstate.add_write("cov"), None, dace.Memlet("cov[i:M, i]"))
+    lstate.add_edge(
+        lstate.add_read("cov"), None, node, CopyLibraryNode.INPUT_CONNECTOR_NAME, dace.Memlet("cov[i, i:M]")
+    )
+    lstate.add_edge(
+        node, CopyLibraryNode.OUTPUT_CONNECTOR_NAME, lstate.add_write("cov"), None, dace.Memlet("cov[i:M, i]")
+    )
     sdfg.add_node(loop, is_start_block=True)
     mstate = sdfg.add_state("mstate")
     entry, leave = mstate.add_map("m", {"j": "0:N"})
     other = CopyLibraryNode("cp_other")
     mstate.add_node(other)
-    mstate.add_memlet_path(mstate.add_read("a"), entry, other, dst_conn="_cpy_in", memlet=dace.Memlet("a[j]"))
-    mstate.add_memlet_path(other, leave, mstate.add_write("b"), src_conn="_cpy_out", memlet=dace.Memlet("b[j]"))
+    mstate.add_memlet_path(
+        mstate.add_read("a"), entry, other, dst_conn=CopyLibraryNode.INPUT_CONNECTOR_NAME, memlet=dace.Memlet("a[j]")
+    )
+    mstate.add_memlet_path(
+        other, leave, mstate.add_write("b"), src_conn=CopyLibraryNode.OUTPUT_CONNECTOR_NAME, memlet=dace.Memlet("b[j]")
+    )
     sdfg.validate()
     return sdfg, lstate, node
 
@@ -88,8 +110,8 @@ def interstate_offset_parent(name):
     sdfg.add_edge(pre, state, dace.InterstateEdge(assignments={"off": "3"}))
     node = CopyLibraryNode("cp_off")
     state.add_node(node)
-    state.add_edge(state.add_read("a"), None, node, "_cpy_in", dace.Memlet("a[0:off]"))
-    state.add_edge(node, "_cpy_out", state.add_write("b"), None, dace.Memlet("b[0:off]"))
+    state.add_edge(state.add_read("a"), None, node, CopyLibraryNode.INPUT_CONNECTOR_NAME, dace.Memlet("a[0:off]"))
+    state.add_edge(node, CopyLibraryNode.OUTPUT_CONNECTOR_NAME, state.add_write("b"), None, dace.Memlet("b[0:off]"))
     sdfg.validate()
     return sdfg, state, node
 
@@ -133,8 +155,10 @@ def test_parent_globals_keep_full_metadata():
     state = loop.add_state("body", is_start_block=True)
     node = CopyLibraryNode("cp_tri")
     state.add_node(node)
-    state.add_edge(state.add_read("cov"), None, node, "_cpy_in", dace.Memlet("cov[i, i:M]"))
-    state.add_edge(node, "_cpy_out", state.add_write("cov"), None, dace.Memlet("cov[i:M, i]"))
+    state.add_edge(state.add_read("cov"), None, node, CopyLibraryNode.INPUT_CONNECTOR_NAME, dace.Memlet("cov[i, i:M]"))
+    state.add_edge(
+        node, CopyLibraryNode.OUTPUT_CONNECTOR_NAME, state.add_write("cov"), None, dace.Memlet("cov[i:M, i]")
+    )
     sdfg.add_node(loop, is_start_block=True)
     sdfg.validate()
     ctx = expand_strict(node, state)
