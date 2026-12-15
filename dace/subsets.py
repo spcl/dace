@@ -11,40 +11,6 @@ import dace.serialize
 from dace import symbolic
 
 
-def _names(expr) -> set[str]:
-    if isinstance(expr, sp.Symbol):
-        return {expr.name}
-    if isinstance(expr, symbolic.SymExpr):
-        return _names(expr.expr) | _names(expr.approx)
-    return {str(sym) for sym in expr.free_symbols} if isinstance(expr, sp.Basic) else {str(expr)}
-
-
-def _keys_by_name(repl_dict) -> dict[str, list]:
-    """The keys of ``repl_dict`` under each name they mention."""
-    keys_by_name: dict[str, list] = {}
-    for key in repl_dict:
-        for name in _names(key):
-            keys_by_name.setdefault(name, []).append(key)
-    return keys_by_name
-
-
-def _subs(expr, repl_dict, keys_by_name: dict[str, list]):
-    """``expr.subs(repl_dict)`` restricted to the entries that can reach ``expr``: its own names and, as SymPy may apply
-    one entry to the result of another, the names those entries substitute in."""
-    if not symbolic.issymbolic(expr):
-        return expr
-    # Handing SymPy the whole dictionary costs a walk of ``expr`` per entry, thousands for an SDFG specialized wholesale
-    reachable, pending = set(), list(_names(expr))
-    while pending:
-        for key in keys_by_name.get(pending.pop(), ()):
-            if key not in reachable:
-                reachable.add(key)
-                pending.extend(_names(repl_dict[key]))
-    if not reachable:
-        return expr
-    return expr.subs({key: value for key, value in repl_dict.items() if key in reachable})
-
-
 def bounding_box_covers(subset_a: "Subset", subset_b: "Subset", facts: symbolic.Facts, approximation: bool) -> bool:
     """Whether the bounding box of ``subset_a`` provably contains that of ``subset_b`` under ``facts``.
 
@@ -223,23 +189,18 @@ def tuple_to_symexpr(val):
 
 
 def symbolic_range_tuple(value):
-    """Coerce an assigned range entry so its bounds stay symbolic.
+    """Coerce a whole ``(start, end, step[, tile])`` range tuple to symbolic bounds.
 
     ``Range`` promises symbolic bounds -- ``ndrange()`` is annotated ``SymbolicType`` and callers
     act on it, calling ``.match()``, ``.subs()`` or ``.free_symbols`` without checking. A raw
     Python ``int`` reaching a bound therefore does not fail where it was stored but much later,
     in an unrelated pass, as ``'int' object has no attribute 'match'``.
-
-    A ``(start, end, step[, tile])`` tuple is coerced element-wise. A single expression is also
-    accepted and coerced as-is: the indirection rewrite in the Python frontend assigns one index
-    expression per dimension (``newsubset[dim] = r.subs(...)``), so rejecting that shape would
-    break a legitimate caller rather than catch a mistake.
     """
-    if isinstance(value, (tuple, list)):
-        if len(value) not in (3, 4):
-            raise ValueError("Expected 3-tuple or 4-tuple")
-        return tuple(tuple_to_symexpr(v) for v in value)
-    return tuple_to_symexpr(value)
+    if not isinstance(value, (tuple, list)):
+        raise TypeError(f"Expected a 3- or 4-tuple range, got {type(value).__name__}")
+    if len(value) not in (3, 4):
+        raise ValueError("Expected 3-tuple or 4-tuple")
+    return tuple(tuple_to_symexpr(v) for v in value)
 
 
 def equalize_range_entry(
@@ -298,7 +259,10 @@ class Range(Subset):
             if len(r) != 3 and len(r) != 4:
                 raise ValueError("Expected 3-tuple or 4-tuple")
             parsed_ranges.append((tuple_to_symexpr(r[0]), tuple_to_symexpr(r[1]), tuple_to_symexpr(r[2])))
-            parsed_tiles.append(symbolic.pystr_to_symbolic(1) if len(r) == 3 else tuple_to_symexpr(r[3]))
+            if len(r) == 3:
+                parsed_tiles.append(symbolic.pystr_to_symbolic(1))
+            else:
+                parsed_tiles.append(symbolic.pystr_to_symbolic(r[3]))
         self.ranges = parsed_ranges
         self.tile_sizes = parsed_tiles
 
@@ -330,7 +294,6 @@ class Range(Subset):
             )
 
         ranges = obj["ranges"]
-
         tuples = [
             (
                 _symbolic_deserializer(r["start"], context),
@@ -686,7 +649,7 @@ class Range(Subset):
                 if token[i] == "," and count == 0:
                     # Split the token to token[:i] and token[i+1:]
                     # Append token[:i] to the current range dimension
-                    uni_dim_tokens.append(token[0:i].strip())
+                    uni_dim_tokens.append(token[0:i])
                     # Append current range dimension to the list of lists
                     multi_dim_tokens.append(uni_dim_tokens)
                     # Start a new range dimension
@@ -704,10 +667,8 @@ class Range(Subset):
                 # Move to the next character
                 i += 1
 
-            # Strip here, once, rather than at each parse site below: splitting on ':' and ',' leaves
-            # the separator whitespace on the tokens, so "i, j-1" yields " j-1". A leading space is
-            # an indent to a real Python parser; sympy only tolerates it because it parses via eval().
-            uni_dim_tokens.append(token.strip())
+            # Append token to the current range dimension
+            uni_dim_tokens.append(token)
 
         # Append current range dimension to the list of lists
         multi_dim_tokens.append(uni_dim_tokens)
@@ -717,7 +678,7 @@ class Range(Subset):
             # If dimension has only 1 token, then it is an index (not a range),
             # treat as range of size 1
             if len(uni_dim_tokens) < 2:
-                value = symbolic.pystr_to_symbolic(uni_dim_tokens[0])
+                value = symbolic.pystr_to_symbolic(uni_dim_tokens[0].strip())
                 ranges.append((value, value, 1))
                 continue
                 # return Range(ranges)
@@ -731,7 +692,7 @@ class Range(Subset):
                 if len(expr) == 1:
                     tokens.append(expr[0])
                 elif len(expr) == 2:
-                    tokens.append((expr[0].strip(), expr[1].strip()))
+                    tokens.append((expr[0], expr[1]))
                 else:
                     raise SyntaxError(f"Invalid range: {multi_dim_tokens}")
             # Parse tokens
@@ -798,7 +759,6 @@ class Range(Subset):
     def __setitem__(self, key, value):
         # ``__init__`` coerces every bound; this path did not, so ``r[i] = (0, n - 1, 1)``
         # quietly put Python ints into a container whose contract says symbolic.
-        # A 4-tuple carries the tile size, which lives in its own list rather than in ``ranges``.
         def coerce(idx, v):
             if isinstance(v, (tuple, list)):
                 v = symbolic_range_tuple(v)
@@ -1026,16 +986,6 @@ class Range(Subset):
         :return: True if the subset is (provably) contiguous in the array.
         """
         return self.contiguous_length(array.strides) is not None
-
-    def union(self, other: "Range") -> "Range":
-        new_subset_list = list()
-        for (b, e, s), (ob, oe, os) in zip(self, other):
-            new_b = sp.Min(b, ob).simplify()
-            new_e = sp.Max(e, oe).simplify()
-            new_subset_list.append((new_b, new_e, s))
-            if s != os:
-                raise Exception("For Range union strides of the two ranges need to be equal")
-        return Range(new_subset_list)
 
 
 class SubsetUnion(Subset):

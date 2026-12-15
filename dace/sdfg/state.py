@@ -18,7 +18,6 @@ from typing import (
     TYPE_CHECKING,
     Any,
     AnyStr,
-    Literal,
     NamedTuple,
     Optional,
     Union,
@@ -93,13 +92,6 @@ def _get_debug_info(explicit_lineinfo: dtypes.DebugInfo | None) -> dtypes.DebugI
     return None
 
 
-#: One map dimension: a range string, a subset, or a ``(begin, end, step)`` triple of symbolic bounds.
-MapBound = sympy.Basic | symbolic.SymExpr | int
-MapDimension = str | sbs.Subset | tuple[MapBound, MapBound, MapBound]
-#: The dimensions of a map by parameter name, as a mapping or as a list of pairs.
-MapRanges = Mapping[str, MapDimension] | Sequence[tuple[str, MapDimension]]
-
-
 @functools.lru_cache(maxsize=None, typed=True)
 def last_condition_negates_the_others(conditions: tuple[str, ...]) -> bool:
     """Whether the last of ``conditions`` is the negation of all earlier ones, the test ControlFlowRaising uses to emit
@@ -113,20 +105,18 @@ def last_condition_negates_the_others(conditions: tuple[str, ...]) -> bool:
         return False
 
 
-def _make_iterators(ndrange: MapRanges):
+def _make_iterators(ndrange):
     # Input can either be a dictionary or a list of pairs
-    dimensions: Mapping[str, MapDimension]
-    if isinstance(ndrange, collections.abc.Sequence):
+    if isinstance(ndrange, list):
         params = [k for k, _ in ndrange]
-        dimensions = dict(ndrange)
+        ndrange = dict(ndrange)
     else:
         params = list(ndrange.keys())
-        dimensions = ndrange
 
     # Parse each dimension separately
     ranges = []
     for p in params:
-        prange: MapDimension = dimensions[p]
+        prange: str | sbs.Subset | tuple[symbolic.SymbolicType] = ndrange[p]
         if isinstance(prange, sbs.Subset):
             rng = prange.ndrange()[0]
         elif isinstance(prange, tuple):
@@ -674,15 +664,9 @@ class DataflowGraphView(BlockGraphView, abc.ABC):
         self._scope_leaves_cached = [scope for scope in st.values() if len(scope.children) == 0]
         return copy.copy(self._scope_leaves_cached)
 
-    @overload
     def scope_dict(
-        self, return_ids: Literal[False] = False, validate: bool = True
-    ) -> dict[nd.Node, nd.EntryNode | None]: ...
-
-    @overload
-    def scope_dict(self, return_ids: Literal[True], validate: bool = True) -> dict[int, int | None]: ...
-
-    def scope_dict(self, return_ids: bool = False, validate: bool = True):
+        self, return_ids: bool = False, validate: bool = True
+    ) -> dict[nd.Node, Union["SDFGState", nd.Node, None]]:
         """
         Return the scope dict, i.e. map every node inside the state to its enclosing scope or `None` if at global scope.
 
@@ -719,15 +703,9 @@ class DataflowGraphView(BlockGraphView, abc.ABC):
             return _scope_dict_to_ids(self, result)
         return result
 
-    @overload
     def scope_children(
-        self, return_ids: Literal[False] = False, validate: bool = True
-    ) -> dict[nd.EntryNode | None, list[nd.Node]]: ...
-
-    @overload
-    def scope_children(self, return_ids: Literal[True], validate: bool = True) -> dict[int | None, list[int]]: ...
-
-    def scope_children(self, return_ids: bool = False, validate: bool = True):
+        self, return_ids: bool = False, validate: bool = True
+    ) -> dict[Union[nd.Node, "SDFGState", None], list[nd.Node]]:
         """For every scope node returns the list of nodes that are inside that scope.
 
         The global scope is denoted by `None`. It is essentially the inversion of `scope_dict`.
@@ -1035,7 +1013,6 @@ class DataflowGraphView(BlockGraphView, abc.ABC):
 
         # Add data arguments from memlets, if do not appear in any of the nodes (i.e., originate externally)
         #  TODO: Investigate is scanning the adjacent edges of the input and output connectors is better.
-        graph = self.graph if isinstance(self, SubgraphView) else self
         for edge in self.edges():
             if edge.data.is_empty():
                 continue
@@ -1050,7 +1027,7 @@ class DataflowGraphView(BlockGraphView, abc.ABC):
                 #  to where it originates from.
                 # NOTE: We have to use a memlet path, because we have to go "against the flow"
                 #   Furthermore, in a valid SDFG the data will only come from one source anyway.
-                top_source_edge = graph.memlet_path(edge)[0]
+                top_source_edge = self.graph.memlet_path(edge)[0]
                 if not isinstance(top_source_edge.src, nd.AccessNode):
                     continue
                 additional_descs = (
@@ -1461,6 +1438,29 @@ class ControlFlowBlock(BlockGraphView, abc.ABC):
     def sub_regions(self) -> list["AbstractControlFlowRegion"]:
         return []
 
+    def set_default_lineinfo(self, lineinfo: dace.dtypes.DebugInfo | None) -> None:
+        """
+        Sets the default source line information to be lineinfo, or None to
+        revert to default mode.
+        """
+        self._default_lineinfo = lineinfo
+
+    def view(self):
+        from dace.sdfg.analysis.cutout import SDFGCutout
+
+        cutout = SDFGCutout.multistate_cutout(self, make_side_effects_global=False, override_start_block=self)
+        cutout.view()
+
+    def to_json(self, parent=None):
+        tmp = {
+            "type": self.__class__.__name__,
+            "collapsed": self.is_collapsed,
+            "label": self._label,
+            "id": parent.node_id(self) if parent is not None else None,
+            "attributes": serialize.all_properties_to_json(self),
+        }
+        return tmp
+
     def get_meta_codeblocks(self) -> list[CodeBlock]:
         """
         Get a list of codeblocks used by the block.
@@ -1484,29 +1484,6 @@ class ControlFlowBlock(BlockGraphView, abc.ABC):
                              which accesses to them should be replaced.
         """
         pass
-
-    def set_default_lineinfo(self, lineinfo: dace.dtypes.DebugInfo | None) -> None:
-        """
-        Sets the default source line information to be lineinfo, or None to
-        revert to default mode.
-        """
-        self._default_lineinfo = lineinfo
-
-    def view(self):
-        from dace.sdfg.analysis.cutout import SDFGCutout
-
-        cutout = SDFGCutout.multistate_cutout(self, make_side_effects_global=False, override_start_block=self)
-        cutout.view()
-
-    def to_json(self, parent=None):
-        tmp = {
-            "type": self.__class__.__name__,
-            "collapsed": self.is_collapsed,
-            "label": self._label,
-            "id": parent.node_id(self) if parent is not None else None,
-            "attributes": serialize.all_properties_to_json(self),
-        }
-        return tmp
 
     @classmethod
     def from_json(cls, json_obj, context=None):
@@ -2720,7 +2697,7 @@ class SDFGState(OrderedMultiDiConnectorGraph[nd.Node, mm.Memlet], ControlFlowBlo
     def add_map(
         self,
         name,
-        ndrange: MapRanges,
+        ndrange: dict[str, str | sbs.Subset] | list[tuple[str, str | sbs.Subset]],
         schedule=dtypes.ScheduleType.Default,
         unroll=False,
         debuginfo: dtypes.DebugInfo | None = None,
@@ -2785,7 +2762,7 @@ class SDFGState(OrderedMultiDiConnectorGraph[nd.Node, mm.Memlet], ControlFlowBlo
     def add_mapped_tasklet(
         self,
         name: str,
-        map_ranges: MapRanges,
+        map_ranges: dict[str, str | sbs.Subset] | list[tuple[str, str | sbs.Subset]],
         inputs: dict[str, mm.Memlet],
         code: str,
         outputs: dict[str, mm.Memlet],
@@ -4676,7 +4653,6 @@ class AbstractControlFlowRegion(
         """
         # TODO: Refactor
         sub_cfg_list = self._cfg_list
-        # Below the root every level hands its parent the whole shared list: an identity set keeps that linear.
         if cfg_list is not sub_cfg_list:
             present = {id(g) for g in sub_cfg_list}
             for g in cfg_list:
@@ -4713,7 +4689,7 @@ class AbstractControlFlowRegion(
         parent = self.parent_graph
         if parent:
             # Add all region states and make sure to keep track of all the ones that need to be connected in the end.
-            to_connect: OrderedSet[ControlFlowBlock] = OrderedSet()
+            to_connect: set[ControlFlowBlock] = set()
             ends_context: set[ControlFlowBlock] = set()
             block_to_state_map: dict[ControlFlowBlock, SDFGState] = dict()
             for node in self.nodes():

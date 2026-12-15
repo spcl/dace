@@ -538,9 +538,7 @@ class Memlet:
             if str(symbol) != str(repl_dict[symbol]):
                 intermediate = symbolic.symbol("__dacesym_" + str(symbol))
                 repl_to_intermediate[symbolic.symbol(symbol)] = intermediate
-                # ``subs`` would parse a string into plain SymPy symbols, which no DaCe analysis sees
-                value = repl_dict[symbol]
-                repl_to_final[intermediate] = symbolic.pystr_to_symbolic(value) if isinstance(value, str) else value
+                repl_to_final[intermediate] = repl_dict[symbol]
 
         if len(repl_to_intermediate) > 0:
             if self.volume is not None and symbolic.issymbolic(self.volume):
@@ -706,9 +704,7 @@ class Memlet:
         if self.data is None:
             return symbolic.pystr_to_symbolic("0")
 
-        # Must be the very instance the subset carries: symbol identity includes the dtype, and one minted
-        # from the bare name would not cancel out in the difference below.
-        param = symbolic.resolve_symbol(map.params[dim], symbolic.symbols_in([self.subset]))
+        param = symbolic.symbol(map.params[dim])
         array = sdfg.arrays[self.data]
 
         # Flatten the subset to a 1D-offset (using the array strides) at some iteration

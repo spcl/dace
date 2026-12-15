@@ -448,7 +448,7 @@ class InterstateEdge:
     def __init__(
         self,
         condition: CodeBlock | str | ast.AST | list | None = None,
-        assignments: Mapping[str, str | ast.AST] | None = None,
+        assignments: dict[str, str | ast.AST] | None = None,
     ):
         if condition is None:
             condition = CodeBlock("1")
@@ -570,7 +570,7 @@ class InterstateEdge:
         assert all(isinstance(s, str) for s in real_symbol_names)
         return real_symbol_names
 
-    def used_arrays(self, arrays: Mapping[str, dt.Data], union_lhs_symbols: bool = False) -> set[str]:
+    def used_arrays(self, arrays: dict[str, dt.Data], union_lhs_symbols: bool = False) -> set[str]:
         """
         Returns a set of arrays used in this edge's properties (i.e., condition and assignments).
         :param arrays: A dictionary mapping names to their corresponding data descriptors (`sdfg.arrays`)
@@ -674,7 +674,7 @@ class InterstateEdge:
                 lhs_symbols[lhs] = None
         return lhs_symbols
 
-    def get_read_memlets(self, arrays: Mapping[str, dt.Data], include_scalars: bool = False) -> list[mm.Memlet]:
+    def get_read_memlets(self, arrays: dict[str, dt.Data], include_scalars: bool = False) -> list[mm.Memlet]:
         """
         Returns a list of memlets (with data descriptors and subsets) used in this edge. This includes
         both reads in the condition and in every assignment.
@@ -1186,13 +1186,9 @@ class SDFG(ControlFlowRegion):
                 keys_to_delete = []
                 kv_to_recurse = []
                 for key, value in json_obj.items():
-                    # 'scope_dict' is a derived cache of scope_children() that to_json emits for
-                    # the viewer and from_json never reads back. It restates node ids the 'nodes'
-                    # list already carries, and being ordered first it masks the real divergence.
                     if isinstance(key, str) and (
                         key.startswith("_meta_")
-                        or key
-                        in ["name", "hash", "orig_sdfg", "transformation_hist", "instrument", "guid", "scope_dict"]
+                        or key in ["name", "hash", "orig_sdfg", "transformation_hist", "instrument", "guid"]
                     ):
                         keys_to_delete.append(key)
                     else:
