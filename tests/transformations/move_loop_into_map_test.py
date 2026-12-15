@@ -118,6 +118,23 @@ def test_multiple_edges():
     _semantic_eq(multiple_edges)
 
 
+# Reproducer: the loop rebuilt inside the nested SDFG dropped the pin and the conflict-free record
+def test_the_loop_moved_into_the_map_keeps_its_pin_and_its_conflict_free_record():
+    sdfg = forward_loop.to_sdfg(simplify=True)
+    (loop,) = [r for r in sdfg.nodes() if isinstance(r, LoopRegion)]
+    loop.pinned_by = "a test pin"
+    loop.conflict_free_writes = ["data"]
+    loop.conflict_free_header = "header"
+    assert sdfg.apply_transformations(MoveLoopIntoMap) == 1
+    (inner,) = [
+        r
+        for r in sdfg.all_control_flow_regions(recursive=True)
+        if isinstance(r, LoopRegion) and r.parent_graph is not sdfg
+    ]
+    assert inner.pinned_by == "a test pin"
+    assert list(inner.conflict_free_writes) == ["data"] and inner.conflict_free_header == "header"
+
+
 K = dace.symbol("K")
 
 
@@ -864,6 +881,7 @@ if __name__ == "__main__":
     test_forward_loops_semantic_eq()
     test_backward_loops_semantic_eq()
     test_multiple_edges()
+    test_the_loop_moved_into_the_map_keeps_its_pin_and_its_conflict_free_record()
     test_itervar_in_map_range()
     test_itervar_in_data()
     test_non_injective_index()

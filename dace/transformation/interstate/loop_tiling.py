@@ -65,6 +65,8 @@ class LoopTiling(xf.MultiStateTransformation):
             f"{tile} = {symbolic.symstr(start)}",
             f"{tile} = {tile} + {symbolic.symstr(size)}",
         )
+        # A tile loop around a pinned loop stays in order with it
+        tiles.pinned_by = loop.pinned_by
         parent.add_node(tiles, is_start_block=parent.start_block is loop)
         for edge in list(parent.in_edges(loop)):
             parent.add_edge(edge.src, tiles, edge.data)
