@@ -39,6 +39,7 @@ from dace.transformation.passes.analysis import smt_dependence
 from dace.transformation.passes.parallelization import parallelize_loops
 from dace.transformation.passes.parallelization.parallelize_loops import (
     ParallelizeLoops,
+    ProbeSession,
     candidate_loops,
     loop_order_key,
     loop_parallelizes,
@@ -1584,6 +1585,49 @@ def test_a_bitonic_stage_lifts_under_its_while_condition():
     assert np.array_equal(key, expected)
 
 
+def nest_in_loop() -> tuple[dace.SDFG, LoopRegion, dace.SDFG, dace.SDFGState, nodes.NestedSDFG]:
+    """``for i: A[i] = B[i]``, the copy done in a nested SDFG."""
+    n = dace.symbol("n")
+    inner = dace.SDFG("copy_nest")
+    inner.add_array("a", [n], dace.float64)
+    inner.add_array("b", [n], dace.float64)
+    inner.add_symbol("i", dace.int64)
+    state = inner.add_state("copy")
+    tasklet = state.add_tasklet("copy", {"x"}, {"y"}, "y = x")
+    state.add_edge(state.add_read("b"), None, tasklet, "x", dace.Memlet("b[i]"))
+    state.add_edge(tasklet, "y", state.add_write("a"), None, dace.Memlet("a[i]"))
+    outer = dace.SDFG("loop_around_nest")
+    outer.add_symbol("n", dace.int64)
+    outer.add_array("A", [n], dace.float64)
+    outer.add_array("B", [n], dace.float64)
+    outer.add_array("S", [1], dace.float64)
+    loop = LoopRegion("around", "i < n", "i", "i = 0", "i = i + 1")
+    outer.add_node(loop, is_start_block=True)
+    body = loop.add_state("body", is_start_block=True)
+    nest = body.add_nested_sdfg(inner, {"b"}, {"a"}, {"i": "i", "n": "n"})
+    body.add_edge(body.add_read("B"), None, nest, "b", dace.Memlet("B[0:n]"))
+    body.add_edge(nest, "a", body.add_write("A"), None, dace.Memlet("A[0:n]"))
+    return outer, loop, inner, body, nest
+
+
+def test_forgetting_a_nest_drops_the_body_facts_of_the_loop_around_it():
+    # Reproducer: ``forget`` dropped the verdicts of the loops around a changed nest but kept their body facts, so the
+    # re-probe rebuilt the loop's read/write sets from the old body and accepted a loop now storing to one scalar.
+    outer, loop, inner, body, nest = nest_in_loop()
+    session = ProbeSession()
+    assert session.verdict(loop).accepted
+    inner.add_array("s", [1], dace.float64)
+    state = inner.start_state
+    tasklet = state.add_tasklet("keep", {"x"}, {"y"}, "y = x")
+    state.add_edge(state.add_read("b"), None, tasklet, "x", dace.Memlet("b[i]"))
+    state.add_edge(tasklet, "y", state.add_write("s"), None, dace.Memlet("s[0]"))
+    nest.add_out_connector("s")
+    body.add_edge(nest, "s", body.add_write("S"), None, dace.Memlet("S[0]"))
+    session.forget(inner)
+    assert not ProbeSession().verdict(loop).accepted
+    assert not session.verdict(loop).accepted
+
+
 if __name__ == "__main__":
     test_a_lifted_state_inside_another_lifted_state_is_propagated_once_through_it()
     test_a_lifted_state_whose_holder_is_not_pending_is_propagated_itself()
@@ -1659,3 +1703,4 @@ if __name__ == "__main__":
     test_two_writes_kept_apart_only_by_an_inner_iterator_stay_a_loop()
     test_a_read_sharing_an_index_that_moves_inside_the_iteration_stays_a_loop()
     test_a_bitonic_stage_lifts_under_its_while_condition()
+    test_forgetting_a_nest_drops_the_body_facts_of_the_loop_around_it()

@@ -109,23 +109,25 @@ class ProbeSession:
         return self.verdict(loop, private=private).accepted
 
     def forget(self, sdfg: SDFG) -> None:
-        """Drop what this session derived for ``sdfg`` and the SDFGs nested in it, after a change to ``sdfg``, and the
-        contexts and verdicts of the SDFGs around it, whose loops hold the changed one."""
+        """Drop what this session derived for ``sdfg``, the SDFGs nested in it and the SDFGs around it, after a change
+        to ``sdfg``: the loops around hold the changed one, so their body facts, contexts and verdicts describe the old
+        body."""
         within = OrderedSet(sdfg.all_sdfgs_recursive())
         around = OrderedSet()
         owner = sdfg.parent_sdfg
         while owner is not None:
             around.add(owner)
             owner = owner.parent_sdfg
-        for changed in within | around:
+        touched = within | around
+        for changed in touched:
             self.invariants.pop(changed, None)
             self.contexts.pop(changed, None)
-        for loop in [loop for loop in self.loop_facts if loop.sdfg in within]:
+        for loop in [loop for loop in self.loop_facts if loop.sdfg in touched]:
             del self.loop_facts[loop]
-        for key in [key for key in self.verdicts if key[0].sdfg in within or key[0].sdfg in around]:
+        for key in [key for key in self.verdicts if key[0].sdfg in touched]:
             del self.verdicts[key]
         if self.refusals is not None:
-            for loop in [loop for loop in self.refusals if loop.sdfg in within or loop.sdfg in around]:
+            for loop in [loop for loop in self.refusals if loop.sdfg in touched]:
                 del self.refusals[loop]
         self.resolver.forget_within(sdfg)
 
