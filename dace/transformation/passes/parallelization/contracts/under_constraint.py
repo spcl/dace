@@ -65,8 +65,8 @@ def zero_stride_symbol(condition: str) -> str | None:
 
 def lift_zero_stride_reduction(conditional: ConditionalBlock, condition: str, owner: SDFG) -> bool:
     """When ``condition`` is ``sym != 0``, substitute ``sym = 0`` in the else arm and lift it to a parallel
-    ``Reduce`` if the scalar-reduction row matches; otherwise restore the pinned sequential fallback untouched."""
-    from dace.transformation.passes.loop_to_reduce import lift_scalar_reductions  # avoid an import cycle
+    ``Reduce`` if the scalar-reduction row matches; otherwise leave the pinned sequential fallback untouched."""
+    from dace.transformation.passes.loop_to_reduce import lift_scalar_reductions, matches_reduction  # import cycle
 
     sym_name = zero_stride_symbol(condition)
     if sym_name is None or len(conditional.branches) != 2:
@@ -78,18 +78,20 @@ def lift_zero_stride_reduction(conditional: ConditionalBlock, condition: str, ow
     if not isinstance(seq_loop, LoopRegion):
         return False
 
-    backup = dcpy(seq_loop)
+    # Decide on a substituted copy: the region is touched only once the lift is known to match
+    probe = dcpy(seq_loop, {id(seq_loop.sdfg): seq_loop.sdfg})
+    probe.replace_dict({sym_name: "0"})
+    if not matches_reduction(probe, seq_region):
+        return False
     seq_loop.replace_dict({sym_name: "0"})
     seq_loop.pinned_sequential = False
     seq_loop.pinned_by = ""
     seq_loop.specialization_hint = ""
-    lifted = lift_scalar_reductions(owner, only=[seq_loop])
-    if lifted:
-        return True
-
-    seq_region.remove_node(seq_loop)
-    seq_region.add_node(backup, is_start_block=True)
-    return False
+    if not lift_scalar_reductions(owner, only=[seq_loop]):
+        raise RuntimeError(
+            f"lift_scalar_reductions did not lift loop {seq_loop.label!r} although its substituted copy matched a reduction"
+        )
+    return True
 
 
 def attached(block: ControlFlowBlock, sdfg: SDFG) -> bool:

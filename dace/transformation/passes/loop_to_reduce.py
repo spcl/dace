@@ -161,6 +161,13 @@ def lift_scalar_reductions(
     return count if count or distributed else None
 
 
+def matches_reduction(loop: LoopRegion, parent: ControlFlowRegion, permissive: bool = False) -> bool:
+    """Whether :func:`lift_scalar_reductions` lifts ``loop``, a node of ``parent`` or a copy of one, to a ``Reduce``.
+
+    Read-only: lets a caller decide before it rewrites the region around ``loop``."""
+    return _extract(loop, _owner_sdfg(parent), permissive=permissive) is not None
+
+
 def writes_only_accumulators(loop: LoopRegion) -> bool:
     """Whether ``loop``'s body is one compute state whose every write is one element invariant in its perfect nest:
     several running sums (cp2k trs4's three traces), each a reduction of its own once the nest is split."""
