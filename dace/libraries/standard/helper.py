@@ -6,7 +6,8 @@ import operator
 from collections.abc import Callable, Sequence
 
 import dace
-from dace import dtypes, library
+from dace import dtypes, library, symbolic
+from dace.ordered import OrderedSet
 from dace.sdfg import nodes
 from dace.sdfg.scope import is_devicelevel_gpu, is_in_scope
 from dace.sdfg.state import LoopRegion, SymbolResolver
@@ -170,6 +171,15 @@ def collapse_shape_and_strides(
             collapsed_shape.append(tile)
             collapsed_strides.append(stride)
     return collapsed_shape, collapsed_strides
+
+
+def declare_extent_symbols(sdfg: dace.SDFG, parent_state: dace.SDFGState, node: nodes.Node, extents: Sequence) -> None:
+    """Declares in an expansion's ``sdfg`` every symbol of ``extents`` with the type it has at ``node``, before the
+    expansion adds arrays over them: undeclared, each would get the default type with a warning per array."""
+    defined = parent_state.symbols_defined_at(node)
+    for sym in OrderedSet(s for e in extents if symbolic.issymbolic(e) for s in symbolic.as_expr(e).free_symbols):
+        if sym.name not in sdfg.symbols:
+            sdfg.add_symbol(sym.name, defined[sym.name])
 
 
 def collapse_to_elements(
