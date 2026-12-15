@@ -12,6 +12,7 @@ a stage runs each iteration in the thread that owns the elements it writes inste
 import copy
 
 import sympy
+from ordered_set import OrderedSet
 
 from dace import SDFG, SDFGState, dtypes, properties, symbolic
 from dace.libraries.standard.nodes import ComputePersistentKernelRange
@@ -24,7 +25,9 @@ from dace.sdfg.state import ConditionalBlock, ControlFlowBlock, ControlFlowRegio
 from dace.transformation import helpers as xfh
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation import transformation
+from dace.transformation.interstate import InlineSDFG
 from dace.transformation.passes.analysis import loop_analysis
+from dace.transformation.passes.insert_explicit_copies import InsertExplicitCopies
 from dace.transformation.passes.megakernel.discovery import (
     TARGETS,
     MegakernelChain,
@@ -32,6 +35,7 @@ from dace.transformation.passes.megakernel.discovery import (
     bound_symbols,
     find_chains,
     is_kernel,
+    is_team_copy,
     kernels_in,
     linear_chain,
     states_in,
@@ -40,6 +44,7 @@ from dace.transformation.passes.megakernel.gather_kernels import GatherKernelSta
 from dace.transformation.passes.megakernel.grid_stride import grid_stride
 from dace.transformation.passes.megakernel.grid_sync import InsertGridSyncs
 from dace.transformation.passes.megakernel.ownership import own_stride
+from dace.transformation.passes.remove_views import RemoveViews
 
 #: The thread index of the megakernel map, and the number of its threads, inside the body
 THREAD_INDEX = "__mk_tid"
@@ -199,6 +204,44 @@ def wrap(host: SDFGState, node: nodes.NestedSDFG, entry: nodes.MapEntry, exit_: 
         host.add_nedge(node, exit_, Memlet())
 
 
+def copies_to_maps(body: SDFG, target: Target) -> None:
+    """Lifts every top-level copy edge of the team ``body`` to a copy node and expands each to an inlined kernel map,
+    which ``lower_body`` work-shares like any other. Any other top-level library node would run in full in every
+    thread: it is refused."""
+    InsertExplicitCopies(only=lambda state, edge: state.sdfg is body and state.entry_node(edge.src) is None).apply_pass(
+        body, {}
+    )
+    expanded = False
+    for state in body.states():
+        for node in [n for n in state.nodes() if isinstance(n, nodes.LibraryNode) and state.entry_node(n) is None]:
+            if not is_team_copy(node, state, target):
+                raise NotImplementedError(
+                    f"Library node '{node.label}' ({type(node).__name__}) in state '{state.label}' would run in every "
+                    "thread of the team: expand it to a map before MegaKernelOptimization"
+                )
+            if any(e.data.subset.num_elements_exact() == 1 for e in state.in_edges(node)):
+                raise NotImplementedError(
+                    f"Copy '{node.label}' in state '{state.label}' moves one element, which no map work-shares: "
+                    "lower it to a tasklet before MegaKernelOptimization"
+                )
+            before = OrderedSet(state.nodes())
+            node.expand(state, "MappedTasklet")
+            (inner,) = [n for n in state.nodes() if n not in before and isinstance(n, nodes.NestedSDFG)]
+            for inner_state in inner.sdfg.states():
+                for entry in [n for n in inner_state.nodes() if isinstance(n, nodes.MapEntry)]:
+                    # The team encloses the copy, which the expansion reads as a re-entered (sequential) transfer
+                    if entry.map.schedule not in (dtypes.ScheduleType.Default, dtypes.ScheduleType.Sequential):
+                        raise NotImplementedError(
+                            f"Copy '{node.label}' expands to a {entry.map.schedule.name} map, which the team does not "
+                            "work-share"
+                        )
+                    entry.map.schedule = target.kernel_schedule
+            InlineSDFG.apply_to(body, verify=False, save=False, nested_sdfg=inner)
+            expanded = True
+    if expanded:
+        RemoveViews().apply_pass(body, {})  # The expansions leave views of the copied subsets
+
+
 def outputs_read_in_state(state: SDFGState, entry: nodes.MapEntry) -> bool:
     """Whether a node of ``state`` reads what the map writes."""
     return any(state.out_degree(e.dst) > 0 for e in state.out_edges(state.exit_node(entry)))
@@ -276,6 +319,8 @@ class MegaKernelOptimization(ppl.Pass):
         return host, nblk
 
     def lower_body(self, body: SDFG, target: Target) -> None:
+        if target.copies_become_maps:
+            copies_to_maps(body, target)
         syncs = InsertGridSyncs(self.device, self.sync_all, small_symbols=self.small_symbols)
         syncs.apply_pass(body, {})
         plan = syncs.plan

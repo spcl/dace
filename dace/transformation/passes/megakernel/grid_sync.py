@@ -11,6 +11,9 @@ conditions inside the body assign symbols and read only data the megakernel neve
 the body holds no views (``discovery.device_state``), so stage accesses by container name are all there is to order.
 """
 
+import networkx as nx
+from ordered_set import OrderedSet
+
 from dace import SDFG, SDFGState, dtypes, properties
 from dace import data as dt
 from dace.libraries.standard.nodes.sync import Sync, SyncScope
@@ -53,7 +56,12 @@ def split_into_stages(state: SDFGState, target: Target) -> list[SDFGState]:
     kernels = [n for n in order if is_kernel(n, state, target)]
     if not kernels:
         return [state]
-    owner = {n: k for k in kernels for n in state.scope_subgraph(k).nodes()}
+    # Kernels writing one access node share a stage: fissioning one would pull the other along through that node
+    groups = nx.utils.UnionFind(kernels)
+    for node in state.data_nodes():
+        writers = [state.entry_node(e.src) for e in state.in_edges(node) if isinstance(e.src, nodes.MapExit)]
+        groups.union(*[w for w in writers if w in groups.parents])
+    owner = {n: groups[k] for k in kernels for n in state.scope_subgraph(k).nodes()}
     copy_dsts = {
         id(e.dst): e.dst
         for e in state.edges()
@@ -77,7 +85,8 @@ def split_into_stages(state: SDFGState, target: Target) -> list[SDFGState]:
             kernel = owner[node]
             if id(kernel) not in seen_kernels:
                 seen_kernels.add(id(kernel))
-                segments.append((f"stage_{kernel.label}", list(state.scope_subgraph(kernel).nodes())))
+                members = OrderedSet(n for k in kernels if groups[k] is kernel for n in state.scope_subgraph(k).nodes())
+                segments.append((f"stage_{kernel.label}", list(members)))
         elif id(node) in copy_dsts and id(node) not in seen_copies:
             seen_copies.add(id(node))
             segments.append((f"stage_{node.data}_copy", [node]))

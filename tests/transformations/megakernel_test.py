@@ -14,6 +14,7 @@ import dace
 from dace.codegen.cpf import render
 from dace.libraries.standard.block_reduce import in_kernel_block_implementation, runs_per_thread
 from dace.libraries.standard.nodes import ComputePersistentKernelRange
+from dace.libraries.standard.nodes.copy import CopyLibraryNode
 from dace.libraries.standard.nodes.sync import Sync
 from dace.properties import CodeBlock
 from dace.sdfg.state import BreakBlock, ConditionalBlock, ControlFlowRegion, LoopRegion
@@ -98,7 +99,7 @@ def test_a_kernel_state_with_a_view_forms_no_chain():
     state = sdfg.add_state("kernels", is_start_block=True)
     add_kernel(state, "k0", "A", "B")
     view = state.add_access("V")
-    state.add_edge(state.add_read("C"), None, view, "views", dace.Memlet("C[0:N]"))
+    state.add_edge(state.add_read("C"), None, view, "views", dace.Memlet("C[1:N - 1]"))
     tasklet, entry, exit_ = state.add_mapped_tasklet(
         "k1",
         {"i": "0:N"},
@@ -705,11 +706,10 @@ def test_independent_host_scalar_states_hoist_past_a_kernel_and_stop():
 
 
 @pytest.mark.parametrize("program, dtype, rank, size", STENCILS, ids=STENCIL_IDS)
-def test_a_cpu_stencil_time_loop_is_one_omp_team_with_barriers_between_stages(program, dtype, rank, size):
-    """On the CPU, the time loop runs in one ``omp parallel`` team and the grid barriers become ``omp barrier``s.
-    Both stencils are ``omp for nowait``; the slice copy back into the stencil's input is a stage of its own behind
-    a barrier, because it reads what every thread wrote. Static scheduling gives a thread the same iterations in
-    every stage."""
+def test_a_cpu_stencil_time_loop_is_one_omp_team_with_three_barriers(program, dtype, rank, size):
+    """On the CPU, the time loop runs in one ``omp parallel`` team and its three grid barriers become ``omp barrier``s.
+    Both stencils and the copy back into the stencil's input are ``omp for nowait`` loops, each one followed by a
+    barrier. Static scheduling gives a thread the same iterations in every stage."""
     sdfg = program.to_sdfg(simplify=True)
     auto_optimize(sdfg, dace.dtypes.DeviceType.CPU)
     fused = copy.deepcopy(sdfg)
@@ -721,7 +721,8 @@ def test_a_cpu_stencil_time_loop_is_one_omp_team_with_barriers_between_stages(pr
 
     code = fused.generate_code()[0].clean_code
     assert code.count("#pragma omp parallel") == 1
-    assert code.count("#pragma omp for nowait schedule(static)") == 2 and code.count("#pragma omp barrier") == 3
+    assert code.count("#pragma omp for nowait schedule(static)") == 3 and code.count("#pragma omp barrier") == 3
+    assert "memcpy" not in code
 
     rng = np.random.default_rng(0)
     inputs = {name: rng.random((size,) * rank).astype(dtype) for name in "AB"}
@@ -968,7 +969,7 @@ if __name__ == "__main__":
     test_a_bound_the_host_reads_after_the_kernels_stays_on_the_host()
     test_independent_host_scalar_states_hoist_past_a_kernel_and_stop()
     for stencil in STENCILS:
-        test_a_cpu_stencil_time_loop_is_one_omp_team_with_barriers_between_stages(*stencil)
+        test_a_cpu_stencil_time_loop_is_one_omp_team_with_three_barriers(*stencil)
     for column_read in COLUMN_READS:
         test_a_stage_reading_only_its_own_column_needs_no_grid_barrier(*column_read)
     for column_read in COLUMN_READS:
@@ -978,6 +979,8 @@ if __name__ == "__main__":
     test_a_column_keys_whichever_dimension_it_indexes()
     test_a_column_only_one_stage_scope_touches_stays_per_thread()
     test_a_per_thread_column_matches_the_kernels()
+    test_a_copy_between_cpu_stages_is_work_shared_by_the_team(False)
+    test_a_copy_between_cpu_stages_is_work_shared_by_the_team(True)
 
 
 N_ROWS, M_COLS = dace.symbol("N_ROWS"), dace.symbol("M_COLS")
@@ -1029,3 +1032,79 @@ def test_a_library_node_in_a_megakernel_takes_no_block_collective():
     assert libs, "the transpose is still a library node before expansion"
     for node, state in libs:
         assert in_kernel_block_implementation(node, state) is None
+
+
+def cpu_stages_with_a_copy(as_edge: bool) -> dace.SDFG:
+    """``B = A + 1``, the copy ``C[1:N-1] = B[1:N-1]`` (a library node, or an edge between the access nodes), then ``D = 2 * C``, in
+    one state."""
+    sdfg = dace.SDFG("cpu_megakernel_copy")
+    sdfg.add_symbol("N", dace.int64)
+    for name in "ABCD":
+        sdfg.add_array(name, [N], dace.float64)
+    state = sdfg.add_state()
+    _, _, first_exit = state.add_mapped_tasklet(
+        "first",
+        {"i": "0:N"},
+        {"a": dace.Memlet("A[i]")},
+        "b = a + 1",
+        {"b": dace.Memlet("B[i]")},
+        schedule=dace.ScheduleType.CPU_Multicore,
+        external_edges=True,
+    )
+    b_node = state.out_edges(first_exit)[0].dst
+    c_node = state.add_access("C")
+    if as_edge:
+        state.add_nedge(b_node, c_node, dace.Memlet("B[1:N - 1] -> C[1:N - 1]"))
+    else:
+        copy_node = CopyLibraryNode("copy_b_to_c")
+        state.add_node(copy_node)
+        state.add_edge(b_node, None, copy_node, CopyLibraryNode.INPUT_CONNECTOR_NAME, dace.Memlet("B[1:N - 1]"))
+        state.add_edge(copy_node, CopyLibraryNode.OUTPUT_CONNECTOR_NAME, c_node, None, dace.Memlet("C[1:N - 1]"))
+    state.add_mapped_tasklet(
+        "second",
+        {"i": "1:N - 1"},
+        {"c": dace.Memlet("C[i]")},
+        "d = 2 * c",
+        {"d": dace.Memlet("D[i]")},
+        schedule=dace.ScheduleType.CPU_Multicore,
+        input_nodes={"C": c_node},
+        external_edges=True,
+    )
+    return sdfg
+
+
+@pytest.mark.parametrize("as_edge", [False, True], ids=["library_node", "copy_edge"])
+def test_a_copy_between_cpu_stages_is_work_shared_by_the_team(as_edge):
+    """A copy between two CPU kernels became one ``std::memcpy`` every team thread ran in full: redundant work and a
+    data race. It is a work-shared map like the kernels around it."""
+    sdfg = cpu_stages_with_a_copy(as_edge)
+    assert len(MegaKernelOptimization(device=dace.dtypes.DeviceType.CPU).apply_pass(sdfg, {})) == 1
+    sdfg.validate()
+    team = next(n for n, _ in sdfg.all_nodes_recursive() if isinstance(n, dace.nodes.MapEntry))
+    team.map.omp_num_threads = 4
+
+    body = next(n.sdfg for n, _ in sdfg.all_nodes_recursive() if isinstance(n, dace.nodes.NestedSDFG))
+    for state in body.states():
+        assert not any(isinstance(n, CopyLibraryNode) for n in state.nodes())
+        unshared = [
+            n
+            for n in state.nodes()
+            if isinstance(n, dace.nodes.Tasklet) and state.entry_node(n) is None and n.label != "team_size"
+        ]
+        assert not unshared, f"tasklets outside every work-shared map: {unshared}"
+        assert not any(isinstance(n, dace.nodes.NestedSDFG) for n in state.nodes())
+    assert not any(isinstance(desc, dace.data.View) for desc in body.arrays.values())
+
+    code = sdfg.generate_code()[0].clean_code
+    assert "memcpy" not in code
+    assert code.count("#pragma omp parallel") == 1
+    assert code.count("#pragma omp for simd nowait schedule(static)") == 3 and code.count("#pragma omp barrier") == 2
+
+    rng = np.random.default_rng(0)
+    arrays = {name: rng.random(1000) for name in "ABCD"}
+    arrays["C"][:], arrays["D"][:] = 0, 0
+    inner = slice(1, -1)
+    want = 2 * (arrays["A"][inner] + 1)
+    sdfg(N=1000, **arrays)
+    np.testing.assert_array_equal(arrays["D"][inner], want)
+    np.testing.assert_array_equal(arrays["C"][inner], arrays["A"][inner] + 1)
