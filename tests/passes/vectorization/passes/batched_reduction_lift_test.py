@@ -120,9 +120,16 @@ def test_batched_triangular_lowers_and_matches_numpy():
 
 
 def test_batched_zero_trip_preserves_output():
+    # Reproducer: the product buffer was written across the map scope, so the Reduce was emitted
+    # inside the k loop, never ran for N = 0 and left the partial uninitialized.
     sdfg = make_batched_fixture(rectangular=True, name="batched_zero")
     assert LiftMapReductionToReduce().apply_pass(sdfg, {}) == 1
     sdfg.validate()
+    state = list(sdfg.states())[0]
+    scopes = state.scope_dict()
+    for edge in state.edges():
+        if isinstance(edge.src, nodes.Tasklet) and not isinstance(edge.dst, nodes.MapExit):
+            assert scopes[edge.dst] == scopes[edge.src], edge
     rng = np.random.default_rng(3)
     data = np.zeros((0, 6))
     corr = rng.random((6, 6))

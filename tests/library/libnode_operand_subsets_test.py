@@ -20,6 +20,10 @@ from dace.libraries.linalg.nodes import lu, triangular_solve
 from dace.libraries.standard.nodes import scan as scan_module
 from dace.transformation.passes.remove_views import RemoveViews
 
+CPY_IN = standard.CopyLibraryNode.INPUT_CONNECTOR_NAME
+CPY_OUT = standard.CopyLibraryNode.OUTPUT_CONNECTOR_NAME
+FILL_OUT = standard.FillLibraryNode.OUTPUT_CONNECTOR_NAME
+
 N, M, NNZ = 6, 5, 7
 
 #: A CSR matrix of ``M`` rows and ``N`` columns with ``NNZ`` entries: its row pointers and column indices
@@ -183,15 +187,15 @@ CASES = {
     ),
     "copy": (
         lambda: standard.CopyLibraryNode("op"),
-        {"_cpy_in": ((M, N), "block"), "_cpy_out": ((M, N), "block")},
-        {"_cpy_out"},
+        {CPY_IN: ((M, N), "block"), CPY_OUT: ((M, N), "block")},
+        {CPY_OUT},
     ),
     "copy_plane": (
         lambda: standard.CopyLibraryNode("op"),
-        {"_cpy_in": ((M, N), "mat"), "_cpy_out": ((M, N), "block")},
-        {"_cpy_out"},
+        {CPY_IN: ((M, N), "mat"), CPY_OUT: ((M, N), "block")},
+        {CPY_OUT},
     ),
-    "fill": (lambda: standard.FillLibraryNode("op", value=3), {"_fill_out": ((M, N), "mat")}, {"_fill_out"}),
+    "fill": (lambda: standard.FillLibraryNode("op", value=3), {FILL_OUT: ((M, N), "mat")}, {FILL_OUT}),
     "getrf": (
         lambda: lapack.Getrf("op"),
         {

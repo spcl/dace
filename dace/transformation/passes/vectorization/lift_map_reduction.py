@@ -482,31 +482,26 @@ def lift_batched_pure_wcr(state: dace.SDFGState, info: BatchedPureWCRInfo) -> No
         [f"{r} - ({lb})" for r, lb in zip(info.reduction, trip_lbs)]
         + [f"({s}) - ({o})" for s, o in zip(info.slot_index, info.slot_base)]
     )
-    if isinstance(inner_edge.src, nodes.AccessNode):
-        priv_an = inner_edge.src
-        producers = [e for e in state.in_edges(priv_an) if e.data is not None and not e.data.is_empty()]
-        prod_tasklet, prod_conn = producers[0].src, producers[0].src_conn
-        state.remove_edge(producers[0])
-        state.remove_edge(inner_edge)
-        state.add_edge(prod_tasklet, prod_conn, buf_an, None, Memlet(f"{buf}[{idx_str}]"))
-        state.add_edge(prod_tasklet, None, inner_edge.dst, None, Memlet())
-        state.remove_node(priv_an)
-        sdfg.arrays.pop(priv_an.data, None)
-    else:
-        state.remove_edge(inner_edge)
-        state.add_edge(inner_edge.src, inner_edge.src_conn, buf_an, None, Memlet(f"{buf}[{idx_str}]"))
-        state.add_edge(inner_edge.src, None, inner_edge.dst, None, Memlet())
-    # Chain connector names, captured before the links are emptied below: the outer link's
+    # Chain connector names, captured before the links are removed below: the outer link's
     # endpoints, then per level the link into that exit and the link out of it.
     chain_conns: list[tuple] = [(outer_mx, info.links[0].dst_conn, True), (outer_mx, info.out_link.src_conn, False)]
     for idx, (_, mx) in enumerate(info.levels):
         chain_conns.append((mx, info.links[idx + 1].dst_conn, True))
         chain_conns.append((mx, info.links[idx].src_conn, False))
+    if isinstance(inner_edge.src, nodes.AccessNode):
+        priv_an = inner_edge.src
+        producer = next(e for e in state.in_edges(priv_an) if e.data is not None and not e.data.is_empty())
+        prod_node, prod_conn = producer.src, producer.src_conn
+        state.remove_node(priv_an)
+        sdfg.arrays.pop(priv_an.data, None)
+    else:
+        prod_node, prod_conn = inner_edge.src, inner_edge.src_conn
+        state.remove_edge(inner_edge)
     for edge in info.links[:-1]:
-        edge.data = Memlet()
-        edge.src_conn = None
-        edge.dst_conn = None
-    state.add_edge(outer_mx, None, buf_an, None, Memlet())
+        state.remove_edge(edge)
+    # The product leaves through every map exit, so the buffer and the Reduce stay outside the scope.
+    exits = [mx for _, mx in reversed(info.levels)] + [outer_mx]
+    state.add_memlet_path(prod_node, *exits, buf_an, memlet=Memlet(f"{buf}[{idx_str}]"), src_conn=prod_conn)
     red = state.add_reduce(wcr, axes=list(range(len(info.reduction))), identity=identity_val)
     state.add_edge(buf_an, None, red, "_in", Memlet(f"{buf}[{','.join(f'0:{s}' for s in bufshape)}]"))
     acc_node = info.out_link.dst
