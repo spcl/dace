@@ -1449,6 +1449,7 @@ def integrate_nested_sdfg(sdfg: SDFG, symbols: SymbolResolver | None = None):
     scope_names = scope_bound_names(sdfg)
     taken_names = names_in_subtree(sdfg)
     visited: set[str] = set()
+    adopted_symbols: set[str] = set()
     for inner_name, (parent_name, parent_desc, parent_memlet) in to_add_and_view.items():
         if inner_name in visited:
             continue
@@ -1470,6 +1471,7 @@ def integrate_nested_sdfg(sdfg: SDFG, symbols: SymbolResolver | None = None):
         # on a map parameter or on a name a descendant already uses.
         new_parent_name = utils.find_new_name(parent_name, taken_names)
         declare_parent_symbols(sdfg, parent_sdfg, [parent_desc.shape, parent_desc.strides], parent_state, parent_node)
+        adopted_symbols.update(str(sym) for sym in parent_desc.used_symbols(all_symbols=True))
         new_parent_name = sdfg.add_datadesc(new_parent_name, parent_desc, find_new_name=True)
         taken_names.add(new_parent_name)
         parent_mapping[inner_name] = new_parent_name
@@ -1582,11 +1584,14 @@ def integrate_nested_sdfg(sdfg: SDFG, symbols: SymbolResolver | None = None):
     # Add remaining symbols to symbol mapping using the symbols defined at the node, which integration did not change.
     # Only the ones the nested SDFG reads: a mapping entry is a read, so mapping a symbol the parent assigns further
     # down would make it free in the parent.
-    needed = {str(s) for s in sdfg.free_symbols}
+    needed = {str(s) for s in sdfg.free_symbols} | adopted_symbols
     shadowed = scope_names
     for sym_name, sym_type in symbol_types.items():
         # Skips parent symbols shadowed by inner containers, constants, or loop and map scopes
-        if sym_name not in needed or sym_name in sdfg.arrays or sym_name in sdfg.constants_prop or sym_name in shadowed:
+        if sym_name not in needed or sym_name in sdfg.arrays or sym_name in shadowed:
+            continue
+        # A constant the nested SDFG copied from the parent still names the symbol the adopted descriptor is written in
+        if sym_name in sdfg.constants_prop and sym_name not in adopted_symbols:
             continue
         if sym_name not in sdfg.symbols:
             # Add the symbol to the SDFG and the parent node's symbol mapping

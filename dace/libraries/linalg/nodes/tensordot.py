@@ -8,7 +8,7 @@ import dace
 from dace import library, nodes, properties, symbolic
 from dace.codegen.common import sym2cpp
 from dace.libraries.blas import Gemm
-from dace.libraries.blas.blas_helpers import matrix_ready, stepped_descriptor
+from dace.libraries.blas.blas_helpers import matrix_ready, tensor_modes
 from dace.libraries.linalg import environments
 from dace.libraries.linalg.nodes.transpose import Transpose
 from dace.libraries.standard import block_reduce
@@ -289,6 +289,8 @@ class ExpandGPUTensorDot(ExpandTransformation):
         dtype = out_tensor.dtype.base_type
         supported = cls.environments[0].CONTRACTION_TYPE_MAP
         out_subset = next(e.data.subset for e in parent_state.out_edges(node) if e.src_conn == "_out_tensor")
+        if node.out_dims is not None:
+            out_subset = dace.subsets.Range([out_subset.ranges[i] for i in node.out_dims])
         # Zeroing is one memset, so it needs the output to be one run of memory.
         if dtype not in supported or (cls.reads_c_at_zero_beta and not out_subset.is_contiguous_subset(out_tensor)):
             # The vendor library cannot contract this dtype (hipTensor takes no complex one). The pure
@@ -569,7 +571,7 @@ class ExpandHipTensorDot(ExpandGPUTensorDot):
 class TensorDot(nodes.LibraryNode):
     """Implements tensor dot-product."""
 
-    operand_subsets = "exact"
+    operand_subsets = "squeeze"
 
     implementations = {
         "pure": ExpandPure,
@@ -591,6 +593,20 @@ class TensorDot(nodes.LibraryNode):
         element_type=int, allow_none=True, default=None, category="Semantics", desc="Permutation of the output tensor"
     )
 
+    #: The dimensions of each operand's memlet subset that are its modes, which the axes and the permutation number
+    #: (``None``: every dimension). A View dropping a unit dimension of its array leaves the subset one wider.
+    left_dims = properties.ListProperty(element_type=int, allow_none=True, default=None, category="Semantics")
+    right_dims = properties.ListProperty(element_type=int, allow_none=True, default=None, category="Semantics")
+    out_dims = properties.ListProperty(element_type=int, allow_none=True, default=None, category="Semantics")
+
+    def rebind_operand(self, connector: str, dims: list[int]) -> None:
+        if connector == "_left_tensor":
+            self.left_dims = dims
+        elif connector == "_right_tensor":
+            self.right_dims = dims
+        else:
+            self.out_dims = dims
+
     def __init__(self, name, left_axes=[], right_axes=[], permutation=None, *args, **kwargs):
         super().__init__(
             name, *args, inputs=OrderedSet(("_left_tensor", "_right_tensor")), outputs={"_out_tensor"}, **kwargs
@@ -611,18 +627,15 @@ class TensorDot(nodes.LibraryNode):
         left_shape, right_shape, out_shape = None, None, None
         for e in state.out_edges(self):
             if e.src_conn == "_out_tensor":
-                out_tensor = stepped_descriptor(sdfg.arrays[e.data.data], e.data.subset)
                 # The extents come from the SUBSET, not the descriptor: a contraction may write into
                 # a slice of a larger container, and comparing the dot-product shape against the
                 # container rejects a write that is correct.
-                out_shape = e.data.subset.size()
+                out_tensor, out_shape = tensor_modes(sdfg.arrays[e.data.data], e.data.subset, self.out_dims)
         for e in state.in_edges(self):
             if e.dst_conn == "_left_tensor":
-                left_tensor = stepped_descriptor(sdfg.arrays[e.data.data], e.data.subset)
-                left_shape = e.data.subset.size()
+                left_tensor, left_shape = tensor_modes(sdfg.arrays[e.data.data], e.data.subset, self.left_dims)
             elif e.dst_conn == "_right_tensor":
-                right_tensor = stepped_descriptor(sdfg.arrays[e.data.data], e.data.subset)
-                right_shape = e.data.subset.size()
+                right_tensor, right_shape = tensor_modes(sdfg.arrays[e.data.data], e.data.subset, self.right_dims)
 
         if not left_tensor or not right_tensor:
             raise ValueError("Missing the input tensors.")

@@ -8,8 +8,9 @@ import pytest
 import dace
 from dace import data as dt
 from dace.libraries.blas import MatMul
-from dace.libraries.linalg import TensorDot
+from dace.libraries.linalg import TensorDot, TensorTranspose
 from dace.libraries.standard import Reduce
+from dace.libraries.standard.nodes.symmetrize import Symmetrize
 from dace.sdfg import nodes
 from dace.transformation.passes.canonicalize.finalize import finalize_for_target
 from dace.transformation.passes.canonicalize.pipeline import canonicalize
@@ -97,15 +98,18 @@ def test_partial_reduce_of_a_plane_renumbers_its_axis():
     assert np.allclose(out, P[1].sum(axis=1))
 
 
-def test_tensordot_keeps_a_view_that_drops_a_dimension():
-    """TensorDot numbers every dimension of its operand: the View of ``B[0]`` drops one, so it stays."""
-    sdfg = dace.SDFG("rv_libop_tensordot_refusal")
+@pytest.mark.parametrize("implementation", ["pure", "TTGT"])
+def test_tensordot_reads_a_slice_in_place_of_the_view_that_drops_a_dimension(implementation):
+    """The View of ``B[0]`` drops a unit dimension: TensorDot reads the 3-D subset, its axes number the modes the
+    node keeps (``right_dims``)."""
+    sdfg = dace.SDFG(f"rv_libop_tensordot_slice_{implementation}")
     sdfg.add_array("A", [M, K], dace.float64)
     sdfg.add_array("B", [L, K, N], dace.float64)
     sdfg.add_array("C", [M, N], dace.float64)
     sdfg.add_view("bv", [K, N], dace.float64, strides=[N, 1])
     state = sdfg.add_state()
     td = TensorDot("td", left_axes=[1], right_axes=[0])
+    td.implementation = implementation
     state.add_node(td)
     bv = state.add_access("bv")
     state.add_edge(state.add_read("B"), None, bv, "views", dace.Memlet(f"B[0, 0:{K}, 0:{N}]"))
@@ -113,7 +117,62 @@ def test_tensordot_keeps_a_view_that_drops_a_dimension():
     state.add_edge(bv, None, td, "_right_tensor", dace.Memlet(f"bv[0:{K}, 0:{N}]"))
     state.add_edge(td, "_out_tensor", state.add_write("C"), None, dace.Memlet(f"C[0:{M}, 0:{N}]"))
     RemoveViews().apply_pass(sdfg, {})
-    assert views(sdfg) == ["bv"]
+    assert not views(sdfg)
+    assert td.right_dims == [1, 2]
+    rng = np.random.default_rng(7)
+    A, B, C = rng.random((M, K)), rng.random((L, K, N)), np.zeros((M, N))
+    sdfg(A=A, B=B, C=C)
+    assert np.allclose(C, A @ B[0])
+
+
+@pytest.mark.parametrize("implementation", ["pure", "CPU"])
+def test_tensor_transpose_writes_a_plane_without_a_view(implementation):
+    """The output View of ``X[1]`` drops a unit dimension: TensorTranspose writes the 3-D subset."""
+    sdfg = dace.SDFG(f"rv_libop_ttranspose_plane_{implementation}")
+    sdfg.add_array("A", [M, K], dace.float64)
+    sdfg.add_array("X", [L, K, M], dace.float64)
+    sdfg.add_view("xv", [K, M], dace.float64, strides=[M, 1])
+    state = sdfg.add_state()
+    tt = TensorTranspose("tt", axes=[1, 0])
+    tt.implementation = implementation
+    state.add_node(tt)
+    xv = state.add_access("xv")
+    state.add_edge(state.add_read("A"), None, tt, "_inp_tensor", dace.Memlet(f"A[0:{M}, 0:{K}]"))
+    state.add_edge(tt, "_out_tensor", xv, None, dace.Memlet(f"xv[0:{K}, 0:{M}]"))
+    state.add_edge(xv, "views", state.add_write("X"), None, dace.Memlet(f"X[1, 0:{K}, 0:{M}]"))
+    RemoveViews().apply_pass(sdfg, {})
+    assert not views(sdfg)
+    assert tt.out_dims == [1, 2]
+    rng = np.random.default_rng(8)
+    A, X = rng.random((M, K)), rng.random((L, K, M))
+    expected = X.copy()
+    expected[1] = A.T
+    sdfg(A=A, X=X)
+    assert np.allclose(X, expected)
+
+
+def test_symmetrize_mirrors_a_plane_without_a_view():
+    """The two Views of ``X[1]`` (one per connector) are gone and the node mirrors the plane in place."""
+    sdfg = dace.SDFG("rv_libop_symmetrize_plane")
+    sdfg.add_array("X", [L, M, M], dace.float64)
+    for name in ("vin", "vout"):
+        sdfg.add_view(name, [M, M], dace.float64, strides=[M, 1])
+    state = sdfg.add_state()
+    sym = Symmetrize("sym", row_lo="0", row_hi=str(M - 1), col_offset=1, col_hi=str(M))
+    state.add_node(sym)
+    vin, vout = state.add_access("vin"), state.add_access("vout")
+    plane = dace.Memlet(f"X[1, 0:{M}, 0:{M}]")
+    state.add_edge(state.add_read("X"), None, vin, "views", plane)
+    state.add_edge(vin, None, sym, "_in", dace.Memlet(f"vin[0:{M}, 0:{M}]"))
+    state.add_edge(sym, "_out", vout, None, dace.Memlet(f"vout[0:{M}, 0:{M}]"))
+    state.add_edge(vout, "views", state.add_write("X"), None, dace.Memlet(f"X[1, 0:{M}, 0:{M}]"))
+    RemoveViews().apply_pass(sdfg, {})
+    assert not views(sdfg)
+    X = np.random.default_rng(9).random((L, M, M))
+    expected = X.copy()
+    expected[1] = np.triu(X[1]) + np.triu(X[1], 1).T
+    sdfg(X=X)
+    assert np.allclose(X, expected)
 
 
 def test_matmul_reads_a_unit_row_in_place_of_its_view():
@@ -215,8 +274,12 @@ if __name__ == "__main__":
     test_matmul_writes_a_plane_without_a_view()
     test_reduce_of_a_strided_column_maps_its_axes_through_the_subset()
     test_partial_reduce_of_a_plane_renumbers_its_axis()
-    test_tensordot_keeps_a_view_that_drops_a_dimension()
-    test_matmul_keeps_a_view_with_a_unit_row()
+    for tensordot_implementation in ("pure", "TTGT"):
+        test_tensordot_reads_a_slice_in_place_of_the_view_that_drops_a_dimension(tensordot_implementation)
+    for transpose_implementation in ("pure", "CPU"):
+        test_tensor_transpose_writes_a_plane_without_a_view(transpose_implementation)
+    test_symmetrize_mirrors_a_plane_without_a_view()
+    test_matmul_reads_a_unit_row_in_place_of_its_view()
     test_a_whole_operand_spelled_with_int_floor_is_read_in_place_of_the_view()
     test_the_canonical_form_has_no_view_next_to_the_node(matmul_into_plane)
     test_the_canonical_form_has_no_view_next_to_the_node(sum_of_strided_column)

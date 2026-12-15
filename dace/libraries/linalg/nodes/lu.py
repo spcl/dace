@@ -113,7 +113,7 @@ def lu_sdfg(node: "LU", state: SDFGState, sdfg: SDFG, implementation: str) -> SD
     lu_arr = nsdfg.add_array("_lu", lu.shape, dtype, strides=lu.strides, storage=lu.desc.storage)
     nsdfg.add_array("_piv", piv.shape, dace.int32, strides=piv.strides, storage=piv.desc.storage)
     ipiv_arr = nsdfg.add_array(
-        "_ipiv", [count], dace.int32, transient=True, storage=scratch_storage(storage, lifetime), lifetime=lifetime
+        "_pivots", [count], dace.int32, transient=True, storage=scratch_storage(storage, lifetime), lifetime=lifetime
     )
     info_arr = add_info_status(nsdfg, host_accessible_info_storage(storage), lifetime, implementation)
     body = nsdfg.add_state(f"{node.label}_getrf")
@@ -140,11 +140,11 @@ def lu_sdfg(node: "LU", state: SDFGState, sdfg: SDFG, implementation: str) -> SD
         factored = lu_arr
     body.add_edge(work_in, None, getrf, "_xin", Memlet.from_array(*factored))
     body.add_edge(getrf, "_xout", work_out, None, Memlet.from_array(*factored))
-    ipiv = body.add_access("_ipiv")
+    ipiv = body.add_access("_pivots")
     body.add_edge(getrf, "_ipiv", ipiv, None, Memlet.from_array(*ipiv_arr))
     body.add_edge(getrf, "_res", body.add_write("_info"), None, Memlet.from_array(*info_arr))
     shift = nsdfg.add_state_after(body, f"{node.label}_pivots")
-    shift_pivots(shift, "_ipiv", "_piv", count, -1, storage)
+    shift_pivots(shift, "_pivots", "_piv", count, -1, storage)
     return nsdfg
 
 
@@ -261,10 +261,10 @@ def lu_solve_sdfg(node: "LUSolve", state: SDFGState, sdfg: SDFG, implementation:
     b_arr = nsdfg.add_array("_b", b.shape, dtype, strides=b.strides, storage=b.desc.storage)
     x_arr = nsdfg.add_array("_x", x.shape, dtype, strides=x.strides, storage=x.desc.storage)
     scratch = scratch_storage(storage, lifetime)
-    ipiv_arr = nsdfg.add_array("_ipiv", [n], dace.int32, transient=True, storage=scratch, lifetime=lifetime)
+    ipiv_arr = nsdfg.add_array("_pivots", [n], dace.int32, transient=True, storage=scratch, lifetime=lifetime)
     info_arr = add_info_status(nsdfg, host_accessible_info_storage(storage), lifetime, implementation)
     shift = nsdfg.add_state(f"{node.label}_pivots")
-    shift_pivots(shift, "_piv", "_ipiv", n, 1, storage)
+    shift_pivots(shift, "_piv", "_pivots", n, 1, storage)
     body = nsdfg.add_state_after(shift, f"{node.label}_getrs")
     getrs = Getrs("getrs", trans=OPERATION[node.trans])
     getrs.implementation = implementation
@@ -294,7 +294,7 @@ def lu_solve_sdfg(node: "LUSolve", state: SDFGState, sdfg: SDFG, implementation:
         body.add_nedge(body.add_read("_b"), rhs_in, Memlet.from_array(*b_arr))
     body.add_edge(factors, None, getrs, "_a", Memlet.from_array(*factors_arr))
     body.add_edge(rhs_in, None, getrs, "_rhs_in", Memlet.from_array(*rhs_arr))
-    body.add_edge(body.add_read("_ipiv"), None, getrs, "_ipiv", Memlet.from_array(*ipiv_arr))
+    body.add_edge(body.add_read("_pivots"), None, getrs, "_ipiv", Memlet.from_array(*ipiv_arr))
     body.add_edge(getrs, "_rhs_out", rhs_out, None, Memlet.from_array(*rhs_arr))
     body.add_edge(getrs, "_res", body.add_write("_info"), None, Memlet.from_array(*info_arr))
     return nsdfg

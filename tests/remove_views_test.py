@@ -2,9 +2,11 @@
 import warnings
 
 import numpy as np
+import pytest
 
 import dace
 from dace import Memlet, data, nodes
+from dace.libraries.standard.nodes.reduce import Reduce
 from dace.transformation.passes.remove_views import RemoveViews
 
 
@@ -1147,11 +1149,23 @@ def test_reduce_output_slice_view_is_removed():
     np.testing.assert_allclose(out, ref)
 
 
-def test_reduce_output_squeeze_view_is_kept():
-    """A View that drops a dimension of the viewed array still supplies the Reduce its output rank."""
+@pytest.mark.parametrize("implementation", ["pure", "sequential", "pure-seq", "CPU"])
+def test_reduce_output_squeeze_view_is_removed(implementation):
+    """A View that drops a dimension of the viewed array is no output the Reduce needs: it writes the slice."""
     sdfg = _reduce_into_view([4], "1, 0:4", [2, 4])
-    assert RemoveViews().apply_pass(sdfg, {}) is None
-    assert _count_views(sdfg) == 1
+    for node, _ in sdfg.all_nodes_recursive():
+        if isinstance(node, Reduce):
+            node.implementation = implementation
+    A = np.random.default_rng(0).random((4, 5))
+    ref = np.zeros((2, 4))
+    ref[1] = A.sum(axis=1)
+
+    assert RemoveViews().apply_pass(sdfg, {}) == {"V"}
+    assert _count_views(sdfg) == 0
+    sdfg.validate()
+    out = np.zeros((2, 4))
+    sdfg(A=A.copy(), out=out)
+    np.testing.assert_allclose(out, ref)
 
 
 def _symbolic_reshape(view_shape: str, array_shape: str, read: bool, tasklet_subscript: bool = False) -> dace.SDFG:
@@ -1402,7 +1416,8 @@ if __name__ == "__main__":
     test_interstate_edge_table_is_rebuilt_per_run()
     test_view_named_in_a_condition_keeps_the_view()
     test_reduce_output_slice_view_is_removed()
-    test_reduce_output_squeeze_view_is_kept()
+    for reduce_implementation in ("pure", "sequential", "pure-seq", "CPU"):
+        test_reduce_output_squeeze_view_is_removed(reduce_implementation)
     test_reshape_view_with_floor_extent_is_removed_under_reshape_divisibility()
     test_reshape_view_in_a_callee_is_removed_after_inlining()
     test_reshape_view_into_symbolic_groups_is_removed()

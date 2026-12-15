@@ -975,16 +975,20 @@ class ExpandReduceOpenMP(pm.ExpandTransformation):
         in_offset = []
         octr = 0
         # A slice's kept unit dimension (``P[1, 0:M, 0:K]``) has no output dimension: its begin is in the base.
+        # Likewise an output unit dimension (a View's dropped one) is no loop an input dimension walks.
         kept = [i for i in range(input_dims) if i not in axes]
-        if len(kept) != len(outedge.data.subset.size()):
+        out_sizes = outedge.data.subset.size()
+        out_loops = list(range(len(out_sizes)))
+        if len(kept) != len(out_sizes):
             kept = [i for i in kept if inedge.data.subset.size()[i] != 1]
+            out_loops = [i for i in out_loops if out_sizes[i] != 1]
         for i in range(input_dims):
             stride = sym2cpp(input_data.strides[i] * inedge.data.subset[i][2])
             if i in axes:
                 if i in outer_red:
                     in_offset.append("_i%d * %s" % (outer_red.index(i), stride))
             elif i in kept:
-                in_offset.append("_o%d * %s" % (octr, stride))
+                in_offset.append("_o%d * %s" % (out_loops[octr], stride))
                 octr += 1
 
         count = functools.reduce(lambda a, b: a * b, [sizes[a] for a in group], 1)
@@ -2405,14 +2409,6 @@ class Reduce(dace.sdfg.nodes.LibraryNode):
     axes = ListProperty(element_type=int, allow_none=True, category="Semantics")
 
     operand_subsets = "squeeze"
-
-    def operand_dims(self, connector, subset, array, operand):
-        dims = super().operand_dims(connector, subset, array, operand)
-        # Every expansion takes the output extent off every dimension of the output memlet: a unit dimension the
-        # View drops would be one more output dimension to them
-        if connector == OUTPUT_CONNECTOR_NAME and dims is not None and len(dims) != len(subset):
-            return None
-        return dims
 
     def rebind_operand(self, connector: str, dims: list[int]) -> None:
         # ``axes`` numbers the input's dimensions only

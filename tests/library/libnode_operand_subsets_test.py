@@ -262,10 +262,8 @@ def view_names(sdfg: dace.SDFG) -> list[str]:
     ]
 
 
-#: The short circuit of ``AllNode`` reduces a whole rank-1 mask only, which no slice of a matrix is. The OpenBLAS
-#: expansions of ``LU`` and ``LUSolve`` name their pivot scratch ``_ipiv`` like the connector of the LAPACK node they nest, with or without a
-#: View.
-UNSUPPORTED = {("all", "sequential"), ("lu", "OpenBLAS"), ("lu_solve", "OpenBLAS")}
+#: The short circuit of ``AllNode`` reduces a whole rank-1 mask only, which no slice of a matrix is
+UNSUPPORTED = {("all", "sequential")}
 
 
 def cases() -> list:
@@ -286,6 +284,7 @@ def cases() -> list:
     ]
 
 
+# Reproducer: the OpenBLAS LU and LUSolve expansions named their pivot scratch like the connector `_ipiv` of Getrf/Getrs
 @pytest.mark.parametrize("case,implementation", cases())
 def test_a_node_reads_a_slice_in_place_of_its_view(case, implementation):
     kept = build(case, implementation)
@@ -296,9 +295,10 @@ def test_a_node_reads_a_slice_in_place_of_its_view(case, implementation):
     assert view_names(kept)
     rng = np.random.default_rng(0)
     args = {name: (2 * rng.random(desc.shape)).astype(desc.dtype.type) for name, desc in kept.arglist().items()}
-    for pivots in ("X_ipiv", "X_piv"):  # a pivot is a row of the matrix, counted from 1
+    # A pivot is a row of the matrix: LAPACK counts from 1 (``_ipiv``), scipy from 0 (``_piv``)
+    for pivots, first in (("X_ipiv", 1), ("X_piv", 0)):
         if pivots in args:
-            args[pivots] = np.minimum(np.arange(1, len(args[pivots]) + 1), N).astype(np.int32)
+            args[pivots] = np.minimum(np.arange(first, len(args[pivots]) + first), N - 1 + first).astype(np.int32)
     expected = {k: v.copy() for k, v in args.items()}
     got = {k: v.copy() for k, v in args.items()}
     kept(**expected)
