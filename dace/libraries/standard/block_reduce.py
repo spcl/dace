@@ -19,6 +19,7 @@ from collections.abc import Callable
 from dace import SDFG, data, dtypes, library, nodes, subsets, symbolic
 from dace.codegen.common import sym2cpp
 from dace.libraries.standard.helper import auto_dispatch, connector_array, implementation_by_schedule
+from dace.libraries.standard.nodes.sync import in_grid_synchronized_kernel
 from dace.memlet import Memlet
 from dace.sdfg.propagation import propagate_memlets_state
 from dace.sdfg.replace import replace_dict
@@ -376,14 +377,6 @@ def enclosing_maps(node: nodes.Node, state: SDFGState) -> list[nodes.MapEntry]:
     return [s for s in get_parent_map_and_loop_scopes(state.sdfg, node, state) if isinstance(s, nodes.MapEntry)]
 
 
-def runs_per_thread(entry: nodes.MapEntry) -> bool:
-    """Whether the body of ``entry`` is thread-level code although the map is a ``GPU_Device`` map: a kernel whose
-    grid is final (``explicit_sync``, a megakernel) spans threads, each running its own grid-stride iterations. A
-    block collective there adds a thread-block map, after which the launch takes the thread range for the grid
-    (qe_vexx_k's ``copy_psi_to_tg``: 256 times more blocks than a cooperative launch holds)."""
-    return entry.map.schedule == dtypes.ScheduleType.GPU_Device and entry.map.explicit_sync
-
-
 def in_kernel_block_implementation(
     node: nodes.LibraryNode, state: SDFGState, share_private_outputs: bool = False
 ) -> str | None:
@@ -398,7 +391,12 @@ def in_kernel_block_implementation(
     maps = enclosing_maps(node, state)
     if not any(m.map.schedule == dtypes.ScheduleType.GPU_Device for m in maps):
         return None
-    if any(m.map.schedule in THREAD_LEVEL_SCHEDULES or runs_per_thread(m) for m in maps):
+    # A kernel with a grid barrier (a megakernel) spans threads, each running its own grid-stride iterations. A block
+    # collective there adds a thread-block map, after which the launch takes the thread range for the grid
+    # (qe_vexx_k's ``copy_psi_to_tg``: 256 times more blocks than a cooperative launch holds).
+    if any(m.map.schedule in THREAD_LEVEL_SCHEDULES for m in maps) or in_grid_synchronized_kernel(
+        state.sdfg, state, node
+    ):
         return None
     grouped = isinstance(node, tuple(GROUP_NODES))
     # One thread's work: a block of lanes would idle over a handful of elements

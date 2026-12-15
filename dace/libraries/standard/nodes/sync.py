@@ -144,6 +144,51 @@ class ExpandAuto(ExpandTransformation):
         return expand_sync(node, parent_state, get_gpu_backend())
 
 
+def is_grid_barrier(node: nodes.Node) -> bool:
+    """Whether ``node`` is a grid :class:`Sync` or its GPU expansion, which code generation sees."""
+    if isinstance(node, Sync):
+        return node.scope == SyncScope.GRID
+    return (
+        isinstance(node, nodes.Tasklet)
+        and node.language == dtypes.Language.CPP
+        and node.code.as_string.strip() == sync_code(SyncScope.GRID, "cuda")
+    )
+
+
+def has_grid_sync(state: dace.SDFGState, kernel: nodes.MapEntry) -> bool:
+    """Whether the GPU kernel ``kernel`` of ``state`` holds a grid barrier (:func:`is_grid_barrier`), across nested
+    SDFGs. Such a kernel launches cooperatively, its producer placed every barrier, and its grid is final."""
+    for node in state.scope_subgraph(kernel, include_entry=False, include_exit=False).nodes():
+        if is_grid_barrier(node):
+            return True
+        if isinstance(node, nodes.NestedSDFG) and any(
+            is_grid_barrier(n) for n, parent in node.sdfg.all_nodes_recursive()
+        ):
+            return True
+    return False
+
+
+def enclosing_kernel(
+    sdfg: dace.SDFG, state: dace.SDFGState, node: nodes.Node
+) -> tuple[dace.SDFGState, nodes.MapEntry] | None:
+    """The innermost ``GPU_Device`` map around ``node`` across nested SDFGs, with its state; ``None`` on the host."""
+    while True:
+        scope = state.entry_node(node)
+        while scope is not None:
+            if scope.map.schedule == dtypes.ScheduleType.GPU_Device:
+                return state, scope
+            scope = state.entry_node(scope)
+        if sdfg.parent_nsdfg_node is None:
+            return None
+        sdfg, state, node = sdfg.parent_sdfg, sdfg.parent, sdfg.parent_nsdfg_node
+
+
+def in_grid_synchronized_kernel(sdfg: dace.SDFG, state: dace.SDFGState, node: nodes.Node) -> bool:
+    """Whether the kernel around ``node`` (:func:`enclosing_kernel`) holds a grid :class:`Sync`."""
+    kernel = enclosing_kernel(sdfg, state, node)
+    return kernel is not None and has_grid_sync(*kernel)
+
+
 def enclosing_cpu_parallel_schedule(
     sdfg: dace.SDFG, state: dace.SDFGState, node: nodes.Node
 ) -> dtypes.ScheduleType | None:

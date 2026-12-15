@@ -7,7 +7,7 @@ from typing import Any
 from dace import SDFG, Memlet, dtypes, nodes, properties, symbolic
 from dace.codegen.tile_kernels import expand_outside_tile_kernels
 from dace.config import Config
-from dace.libraries.standard.nodes.sync import Sync, SyncScope
+from dace.libraries.standard.nodes.sync import Sync, SyncScope, has_grid_sync
 from dace.sdfg import SDFGState, infer_types
 from dace.sdfg.validation import InvalidSDFGError
 from dace.transformation import pass_pipeline as ppl
@@ -152,7 +152,7 @@ def maps_below(kernel: nodes.MapEntry, state: SDFGState) -> list[nodes.MapEntry]
 @properties.make_properties
 @transformation.explicit_cf_compatible
 class SequentialMegakernelBodies(ppl.Pass):
-    """Keep the body of a kernel whose grid is final (``explicit_sync``, a megakernel) per thread.
+    """Keep the body of a kernel whose grid is final (one with a grid barrier, a megakernel) per thread.
 
     Such a kernel spans threads, each running its own grid-stride iterations, so it has no thread-block level: a
     thread-block map below it (the default schedule of a map in a ``GPU_Device`` scope, or a library node expanded
@@ -173,7 +173,7 @@ class SequentialMegakernelBodies(ppl.Pass):
             if (
                 isinstance(node, nodes.MapEntry)
                 and node.map.schedule == dtypes.ScheduleType.GPU_Device
-                and node.map.explicit_sync
+                and has_grid_sync(state, node)
             ):
                 for inner in maps_below(node, state):
                     if inner.map.schedule in THREAD_LEVEL_MAP_SCHEDULES:

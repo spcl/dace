@@ -56,7 +56,7 @@ from dace.codegen.tile_kernels import expand_outside_tile_kernels
 from dace.config import Config, config_int
 from dace.frontend import operations
 from dace.libraries.standard.helper import CURRENT_STREAM_NAME, GPU_RESIDENT_STORAGES
-from dace.libraries.standard.nodes.sync import SyncScope, sync_code
+from dace.libraries.standard.nodes.sync import SyncScope, has_grid_sync, sync_code
 from dace.ordered import OrderedSet
 from dace.sdfg import SDFG, ScopeSubgraphView, SDFGState, nodes
 from dace.sdfg import utils as sdutil
@@ -161,6 +161,9 @@ class ExperimentalCUDACodeGen(TargetCodeGenerator):
         self._num_gpu_streams: int = 0
         self._kernel_dimensions_map: dict[nodes.MapEntry, tuple[list, list]] = {}
         self._kernel_arglists: dict[nodes.MapEntry, dict[str, dt.Data]] = {}
+        #: The kernels holding a grid barrier (``has_grid_sync``), found once the SDFG is final: each launches
+        #: cooperatively, so its grid must fit the device as launched
+        self.cooperative_kernels: OrderedSet[nodes.MapEntry] = OrderedSet()
 
         # Device-to-host copies already synchronized, keyed by (cfg id, state id, destination node).
         self._synchronized_d2h: OrderedSet[tuple[int, int, nodes.AccessNode]] = OrderedSet()
@@ -213,6 +216,13 @@ class ExperimentalCUDACodeGen(TargetCodeGenerator):
         self._num_gpu_streams = num_gpu_streams(sdfg)
 
         DefaultSharedMemorySync().apply_pass(sdfg, None)
+        self.cooperative_kernels = OrderedSet(
+            n
+            for n, state in sdfg.all_nodes_recursive()
+            if isinstance(n, nodes.MapEntry)
+            and n.map.schedule == dtypes.ScheduleType.GPU_Device
+            and has_grid_sync(state, n)
+        )
         # Expands the library nodes outside tile kernels after the barriers are placed; tile kernels emit their own
 
         expand_outside_tile_kernels(sdfg)
@@ -393,7 +403,7 @@ class ExperimentalCUDACodeGen(TargetCodeGenerator):
             state_id,
             scope_entry,
         )
-        if scope_entry.map.cooperative and scope_entry.map.kernel_handle is not None:
+        if scope_entry in self.cooperative_kernels and scope_entry.map.kernel_handle is not None:
             function_stream.write(
                 f"DACE_EXPORTED int {persistent_blocks_name(scope_entry.map.kernel_handle)}({self.state_param()});\n",
                 cfg,
@@ -530,7 +540,7 @@ class ExperimentalCUDACodeGen(TargetCodeGenerator):
         self._localcode.write(dynamic_shared_memory_request(kernel_name, scope_entry), cfg, state_id, scope_entry)
         kargs = ", ".join(["(void *)&" + arg for arg in kernel_args_as_input])
         # A grid barrier needs every block resident at once, which only a cooperative launch guarantees
-        launch = "LaunchCooperativeKernel" if scope_entry.map.cooperative else "LaunchKernel"
+        launch = "LaunchCooperativeKernel" if scope_entry in self.cooperative_kernels else "LaunchKernel"
         self._localcode.write(
             f"""
             void  *{kernel_name}_args[] = {{ {kargs} }};
@@ -545,7 +555,7 @@ class ExperimentalCUDACodeGen(TargetCodeGenerator):
         self._localcode.write(generate_sync_debug_call())
 
         self._localcode.write("}", cfg, state_id, scope_entry)
-        if scope_entry.map.cooperative and scope_entry.map.kernel_handle is not None:
+        if scope_entry in self.cooperative_kernels and scope_entry.map.kernel_handle is not None:
             self._localcode.write(
                 persistent_blocks_function(
                     kernel_name, scope_entry, block_dims, dynsmem_size, self.backend, self.state_param()
@@ -571,7 +581,7 @@ class ExperimentalCUDACodeGen(TargetCodeGenerator):
         """
         kernel_spec = self.current_kernel_spec
         kernel_name = kernel_spec.kernel_name
-        if scope_entry.map.cooperative:
+        if scope_entry in self.cooperative_kernels:
             raise NotImplementedError(
                 f"{kernel_name}: a cooperative kernel launches through its launcher; render it with boilerplate"
             )
@@ -1465,7 +1475,7 @@ class KernelSpec:
         # A cooperative grid must fit the device as launched, so it is never padded over chiplets nor folded
         self.chiplets: int = (
             1
-            if kernel_map_entry.map.cooperative
+            if kernel_map_entry in cudaCodeGen.cooperative_kernels
             else chiplet_count(kernel_map_entry, cudaCodeGen.backend, False, False, [])
         )
         self.grid_dims, self.chiplet_chunk = distribute_over_chiplets(
@@ -1475,7 +1485,7 @@ class KernelSpec:
             cudaCodeGen.backend,
             list(self.grid_dims),
             list(self.block_dims),
-            self.chiplets == 1 and not kernel_map_entry.map.cooperative,
+            self.chiplets == 1 and kernel_map_entry not in cudaCodeGen.cooperative_kernels,
         )
         self.index_types: dict[str, dtypes.typeclass] = common.gpu_map_index_types(
             sdfg,

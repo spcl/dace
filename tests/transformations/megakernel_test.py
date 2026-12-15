@@ -12,10 +12,10 @@ import pytest
 
 import dace
 from dace.codegen.cpf import render
-from dace.libraries.standard.block_reduce import in_kernel_block_implementation, runs_per_thread
+from dace.libraries.standard.block_reduce import in_kernel_block_implementation
 from dace.libraries.standard.nodes import ComputePersistentKernelRange
 from dace.libraries.standard.nodes.copy import CopyLibraryNode
-from dace.libraries.standard.nodes.sync import Sync
+from dace.libraries.standard.nodes.sync import Sync, SyncScope, has_grid_sync
 from dace.properties import CodeBlock
 from dace.sdfg.state import BreakBlock, ConditionalBlock, ControlFlowRegion, LoopRegion
 from dace.transformation.auto.auto_optimize import auto_optimize
@@ -164,7 +164,8 @@ def new_gpu_codegen():
 
 
 def cooperative_counter() -> dace.SDFG:
-    """``ComputePersistentKernelRange`` sizes a cooperative kernel of 256-thread blocks; every thread adds one."""
+    """``ComputePersistentKernelRange`` sizes a cooperative kernel of 256-thread blocks (cooperative by its grid barrier);
+    every thread adds one."""
     sdfg = dace.SDFG("megakernel_cooperative_counter")
     sdfg.add_array("C", [1], dace.int64, storage=dace.StorageType.GPU_Global)
     sdfg.add_scalar("nblk", dace.int32, transient=True)
@@ -176,24 +177,24 @@ def cooperative_counter() -> dace.SDFG:
     run = sdfg.add_state_after(size, "run")
     entry, exit_ = run.add_map("counter", {"w": "0:nblk*256"}, schedule=dace.ScheduleType.GPU_Device)
     entry.map.gpu_block_size = [256, 1, 1]
-    entry.map.cooperative = True
-    entry.map.explicit_sync = True
     entry.map.kernel_handle = "counter"
     entry.add_in_connector("nblk")
     run.add_edge(run.add_read("nblk"), None, entry, "nblk", dace.Memlet("nblk[0]"))
     task = run.add_tasklet("one", {}, {"c"}, "c = 1")
-    run.add_edge(entry, None, task, None, dace.Memlet())
+    barrier = Sync("barrier", scope=SyncScope.GRID)
+    run.add_edge(entry, None, barrier, None, dace.Memlet())
+    run.add_edge(barrier, None, task, None, dace.Memlet())
     run.add_memlet_path(
         task, exit_, run.add_write("C"), src_conn="c", memlet=dace.Memlet("C[0]", wcr="lambda a, b: a + b")
     )
     return sdfg
 
 
-def test_the_cooperative_properties_survive_serialization():
+def test_the_cooperative_launch_survives_serialization():
     sdfg = cooperative_counter()
     loaded = dace.SDFG.from_json(sdfg.to_json())
-    kernel = next(n for n, state in loaded.all_nodes_recursive() if isinstance(n, dace.nodes.MapEntry))
-    assert kernel.map.cooperative and kernel.map.explicit_sync and kernel.map.kernel_handle == "counter"
+    kernel, state = next((n, st) for n, st in loaded.all_nodes_recursive() if isinstance(n, dace.nodes.MapEntry))
+    assert has_grid_sync(state, kernel) and kernel.map.kernel_handle == "counter"
     plain = dace.nodes.Map("plain", ["i"], dace.subsets.Range.from_string("0:4"))
     serialized = dace.serialize.all_properties_to_json(plain)
     assert not {"cooperative", "explicit_sync", "kernel_handle"} & serialized.keys()
@@ -603,7 +604,11 @@ def test_kernels_split_by_a_reassigned_bound_become_one_state_and_one_megakernel
     kernel_states = {id(s) for s in chains[0].blocks for k in chains[0].kernels if k in s.nodes()}
     assert len(kernel_states) == 1
     cooperative = [
-        n for n, _ in fused.all_nodes_recursive() if isinstance(n, dace.nodes.MapEntry) and n.map.cooperative
+        n
+        for n, state in fused.all_nodes_recursive()
+        if isinstance(n, dace.nodes.MapEntry)
+        and n.map.schedule == dace.ScheduleType.GPU_Device
+        and has_grid_sync(state, n)
     ]
     assert len(cooperative) == 1
     kernel_bounds = {
@@ -941,7 +946,7 @@ if __name__ == "__main__":
     test_host_work_between_loops_splits_them_into_two_chains()
     test_a_loop_that_breaks_still_finds_its_kernel()
     test_a_loop_whose_condition_reads_data_keeps_only_its_body()
-    test_the_cooperative_properties_survive_serialization()
+    test_the_cooperative_launch_survives_serialization()
     test_a_cooperative_kernel_launches_cooperatively_and_sizes_its_grid()
     test_the_sized_grid_runs_every_block_at_once()
     test_grid_syncs_separate_exactly_the_dependent_stages(straight, [("A", "A"), ("B", "B")], ["stage", "stage"])
@@ -1024,10 +1029,12 @@ def test_a_library_node_in_a_megakernel_takes_no_block_collective():
     """Inside a kernel whose grid is final, every thread runs its own iterations: no block of lanes is there to share
     one node, so the in-kernel lowering is not the block collective."""
     sdfg = megakernel_with_a_library_node()
-    kernel = next(
-        n for n, parent in sdfg.all_nodes_recursive() if isinstance(n, dace.nodes.MapEntry) and n.map.explicit_sync
-    )
-    assert runs_per_thread(kernel)
+    assert any(
+        isinstance(n, dace.nodes.MapEntry)
+        and n.map.schedule == dace.ScheduleType.GPU_Device
+        and has_grid_sync(parent, n)
+        for n, parent in sdfg.all_nodes_recursive()
+    ), "the megakernel holds a grid barrier, so its body runs per thread"
     libs = [(n, st) for n, st in sdfg.all_nodes_recursive() if isinstance(n, dace.nodes.LibraryNode)]
     assert libs, "the transpose is still a library node before expansion"
     for node, state in libs:

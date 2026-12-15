@@ -1503,24 +1503,6 @@ class Map:
         serialize_if=lambda m: m.omp_nowait,
     )
 
-    cooperative = Property(
-        dtype=bool,
-        default=False,
-        category="Scheduling",
-        desc="Launch the kernel cooperatively, so that every block is resident at once and the kernel may "
-        "synchronize the whole grid (a GRID Sync). The grid must fit the device, see ComputePersistentKernelRange",
-        serialize_if=lambda m: m.cooperative,
-    )
-
-    explicit_sync = Property(
-        dtype=bool,
-        default=False,
-        category="Scheduling",
-        desc="Every barrier of the kernel is a Sync node its producer placed, and its grid is final: code generation "
-        "inserts no synchronization of its own and does not restructure the grid",
-        serialize_if=lambda m: m.explicit_sync,
-    )
-
     kernel_handle = Property(
         dtype=str,
         default=None,

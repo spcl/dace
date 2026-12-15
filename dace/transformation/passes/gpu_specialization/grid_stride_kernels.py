@@ -36,6 +36,7 @@ from typing import Any
 from dace import SDFG, cpf_lowering, dtypes, properties, symbolic
 from dace.codegen.tile_kernels import is_tile_kernel
 from dace.cpf_lowering import LoopClass
+from dace.libraries.standard.nodes.sync import has_grid_sync
 from dace.sdfg import nodes
 from dace.sdfg.state import LoopRegion, SDFGState
 from dace.transformation import pass_pipeline as ppl
@@ -221,14 +222,14 @@ class GridStrideKernels(ppl.Pass):
         # Collected first: the tiling rewires scopes, and iterating a graph being rewritten skips
         # nodes.
 
-        # A CUDA Tile C++ kernel launches one tile block per iteration, with no threads to stride. A cooperative
-        # kernel is persistent already: it strides over the range its launch sized (MegaKernelOptimization).
+        # A CUDA Tile C++ kernel launches one tile block per iteration, with no threads to stride. A kernel with a grid
+        # barrier is persistent already: it strides over the range its launch sized (MegaKernelOptimization).
         kernels = [
             (n, s)
             for n, s in sdfg.all_nodes_recursive()
             if isinstance(n, nodes.MapEntry)
             and n.map.schedule == dtypes.ScheduleType.GPU_Device
-            and not n.map.cooperative
+            and not has_grid_sync(s, n)
             and not is_tile_kernel(s, n)
         ]
         strided = hinted = 0

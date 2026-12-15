@@ -134,7 +134,7 @@ def nest_chain(chain: MegakernelChain, target: Target) -> tuple[SDFGState, nodes
 
 
 def launch_cooperatively(host: SDFGState, node: nodes.NestedSDFG, handle: str, block_size: int) -> str:
-    """Wraps ``node`` into a cooperative ``GPU_Device`` map of ``block_size``-thread blocks, sized by a
+    """Wraps ``node`` into a ``GPU_Device`` map of ``block_size``-thread blocks, sized by a
     ``ComputePersistentKernelRange`` in a state before ``host``.
 
     :return: The symbol holding the block count.
@@ -153,7 +153,6 @@ def launch_cooperatively(host: SDFGState, node: nodes.NestedSDFG, handle: str, b
         handle, {THREAD_INDEX: f"0:{nblk}*{block_size}"}, schedule=dtypes.ScheduleType.GPU_Device
     )
     entry.map.gpu_block_size = [block_size, 1, 1]
-    entry.map.cooperative = entry.map.explicit_sync = True
     entry.map.kernel_handle = handle
     for sym in (THREAD_INDEX, THREAD_COUNT):
         node.sdfg.add_symbol(sym, dtypes.int64)
