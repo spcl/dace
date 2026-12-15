@@ -256,7 +256,7 @@ def cpu_library_choice(
 
 
 def gpu_scope_implementation(node: nodes.LibraryNode, state: SDFGState, sdfg: SDFG, impls: dict) -> str | None:
-    """A GPU ``Scan`` or ``Symmetrize``: ``pure`` inside a kernel (``ExpandCUDA`` emits a host-side call; the triangular walk is cheaper there), the ``CUDA`` expansion at host level, where ``pure`` would index ``GPU_Global`` operands from the host."""
+    """A GPU ``Scan`` or ``Symmetrize`` that took no block collective: ``pure`` inside a kernel (``ExpandCUDA`` emits a host-side call; the triangular walk is cheaper there), the ``CUDA`` expansion at host level, where ``pure`` would index ``GPU_Global`` operands from the host."""
     if libnode_is_device_code(node, state, sdfg):
         return "pure"
     return "CUDA" if "CUDA" in impls else node.implementation
