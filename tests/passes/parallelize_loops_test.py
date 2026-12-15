@@ -36,8 +36,11 @@ from dace.transformation.interstate.loop_to_map import (
     read_before_written,
 )
 from dace.transformation.passes.analysis import smt_dependence
+from dace.transformation.passes.canonicalize.pipeline import CanonicalizationPipeline
 from dace.transformation.passes.parallelization import parallelize_loops
+from dace.transformation.passes.parallelization.contracts.guarded_scatter import ScatterToGuardedMaps
 from dace.transformation.passes.parallelization.parallelize_loops import (
+    REFUSALS,
     ParallelizeLoops,
     ProbeSession,
     candidate_loops,
@@ -1628,7 +1631,25 @@ def test_forgetting_a_nest_drops_the_body_facts_of_the_loop_around_it():
     assert not session.verdict(loop).accepted
 
 
+def test_the_record_of_a_sweep_that_lifted_reaches_the_next_refusal_unit():
+    # Reproducer: the pipeline cleared every result after a sweep that lifted, so the record only reached the
+    # contract passes when nothing lifted.
+    seen: list[list[str]] = []
+
+    class Spy(ScatterToGuardedMaps):
+        def apply_pass(self, sdfg, pipeline_results):
+            seen.append(list(pipeline_results))
+
+    sdfg = three_independent_sweeps.to_sdfg(simplify=True)
+    stages = [("lift", ParallelizeLoops(propagate=False)), ("spy", Spy())]
+    with mock.patch.object(CanonicalizationPipeline, "build_stages", autospec=True, return_value=stages):
+        CanonicalizationPipeline(target="cpu").apply_pass(sdfg, {})
+    assert map_count(sdfg) > 0
+    assert seen == [[REFUSALS]]
+
+
 if __name__ == "__main__":
+    test_the_record_of_a_sweep_that_lifted_reaches_the_next_refusal_unit()
     test_a_lifted_state_inside_another_lifted_state_is_propagated_once_through_it()
     test_a_lifted_state_whose_holder_is_not_pending_is_propagated_itself()
     test_lift_never_changes_a_surviving_blocks_free_symbols()

@@ -120,7 +120,7 @@ from dace.transformation.passes.parallelization.contracts.versioning import (
     VersionUnderTailPremises,
 )
 from dace.transformation.passes.parallelization.parallelize import Parallelize
-from dace.transformation.passes.parallelization.parallelize_loops import ParallelizeLoops
+from dace.transformation.passes.parallelization.parallelize_loops import PROBES, ParallelizeLoops
 from dace.transformation.passes.parallelization_prep import (
     DEFAULT_PEEL_LIMIT,
     BestEffortLoopPeeling,
@@ -1201,7 +1201,8 @@ class CanonicalizationPipeline(ppl.Pass):
         settled = Settled()
         recorder = canon_stats.of(sdfg)
         # What the units of REFUSAL_UNITS pass each other (their loop probes and the verdicts of a ParallelizeLoops
-        # sweep): they describe the graph as it is, so a unit outside them, or a lift, drops them
+        # sweep): they describe the graph as it is, so a unit outside them drops them. The sweep keeps its verdicts
+        # consistent over its own lifts, so after a lift only the probes (cached before it) are dropped.
         analysis: dict[str, Any] = {}
         for index, (label, unit) in enumerate(stages, start=1):
             is_cleanup = isinstance(unit, StructuralCleanup)
@@ -1218,10 +1219,12 @@ class CanonicalizationPipeline(ppl.Pass):
             if recorder is not None:
                 recorder.stage_done(sdfg)
             changed = changed_the_graph(unit, result)
-            # The contract units forget what they change; a lift and every other unit (some change the graph without
-            # reporting it) do not
-            if not isinstance(unit, REFUSAL_UNITS) or (changed and isinstance(unit, ParallelizeLoops)):
+            # The contract units forget what they change; every other unit (some change the graph without reporting
+            # it) does not
+            if not isinstance(unit, REFUSAL_UNITS):
                 analysis.clear()
+            elif changed and isinstance(unit, ParallelizeLoops):
+                analysis.pop(PROBES, None)
             settled.record(unit, changed, dirties=not is_cleanup)
             # apply_pass returns non-None iff it modified the SDFG, so an unchanged SDFG needs no re-validation
             if self.validate_all and result is not None and not is_pipeline:
