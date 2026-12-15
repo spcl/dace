@@ -7,6 +7,7 @@ shape; per-lane symbols seed Bypass-form gathers. Runs before tile conversion.
 
 import copy
 import re
+from collections.abc import Iterator
 from typing import Any
 
 import dace
@@ -18,13 +19,14 @@ from dace.sdfg import SDFG
 from dace.sdfg.graph import Edge, MultiConnectorEdge
 from dace.sdfg.nodes import AccessNode, NestedSDFG, Tasklet
 from dace.sdfg.sdfg import InterstateEdge
-from dace.sdfg.state import SDFGState
+from dace.sdfg.state import ConditionalBlock, SDFGState
 from dace.subsets import as_range
 from dace.symbolic import as_basic, as_expr
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation import transformation
 from dace.transformation.dataflow.wcr_conversion import wcr_augassign_body
 from dace.transformation.passes.analysis import scopes
+from dace.transformation.passes.analysis.map_scope import map_body_nodes
 from dace.transformation.passes.prune_symbols import RemoveUnusedSymbols
 from dace.transformation.passes.vectorization.convert_tasklets_to_tile_ops import is_same_domain_constant
 from dace.transformation.passes.vectorization.split_constant_indexed_buffers import split_constant_indexed_buffer
@@ -38,6 +40,7 @@ from dace.transformation.passes.vectorization.utils.map_predicates import (
 from dace.transformation.passes.vectorization.utils.name_schemes import LaneIdScheme
 from dace.transformation.passes.vectorization.utils.pass_invariants import (
     assert_invariant,
+    innermost_tile_maps,
     lane_dep_transients_widened,
     no_memlet_dim_mismatch,
 )
@@ -49,6 +52,44 @@ from dace.transformation.passes.vectorization.utils.tile_access import (
     data_is_lane_indexed,
     pair_buffer,
 )
+
+
+def lane_varying_guard_violations(sdfg: SDFG, widths: tuple[int, ...]) -> Iterator[tuple[str, str]]:
+    """Every ``ConditionalBlock`` of an innermost tile map's body whose guard reads data that varies per lane, as
+    ``(message, map label)``: branch lowering left it, so widening would turn the guard into a lane buffer that a scalar
+    ``if`` decides once for all lanes. A guard on the map parameters alone is not data and stays for the mask."""
+    analysis = WidenAccesses(widths)
+    for _, state, entry, iter_vars in innermost_tile_maps(sdfg, widths):
+        for nested in (n for n in map_body_nodes(state, entry) if isinstance(n, NestedSDFG)):
+            body = nested.sdfg
+            blocks = [
+                b
+                for b in body.all_control_flow_blocks(recursive=True)
+                if isinstance(b, ConditionalBlock) and b.sdfg is body
+            ]
+            if not blocks:
+                continue
+            lane_dep = analysis._classify_non_transients(body, iter_vars)
+            lane_dep |= analysis._propagate_lane_dep(body, iter_vars, lane_dep)
+            for block in blocks:
+                bound = {
+                    name: symbolic.free_symbols_and_functions(rhs)
+                    for edge in block.sdfg.all_interstate_edges()
+                    for name, rhs in edge.data.assignments.items()
+                }
+                for condition, _ in block.branches:
+                    if condition is None:
+                        continue
+                    names = sorted(condition.get_free_symbols())
+                    for name in names:  # the guard may read the data through a symbol: ``cond = x > y``, ``if cond``
+                        names += sorted(bound.get(name, set()).difference(names))
+                    varying = [name for name in names if name in lane_dep and name in block.sdfg.arrays]
+                    if varying:
+                        yield (
+                            f"{block.sdfg.name}.{block.label}: a lane-varying guard over ``{varying[0]}`` survived "
+                            f"branch lowering -- widened, one scalar ``if`` would decide it for every lane",
+                            entry.map.label,
+                        )
 
 
 def _state_defs(

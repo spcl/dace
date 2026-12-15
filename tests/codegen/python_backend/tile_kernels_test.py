@@ -1271,6 +1271,8 @@ def test_a_compaction_stores_only_the_lanes_its_guard_keeps(dialect: str):
     assert not packed.get()[kept.sum() :].any()
 
 
+# Reproducer: the guard survived branch lowering and was refused after tiling began ("lane-varying guard over an interstate
+# assignment"); the gate leaves its map scalar
 def test_a_guard_a_read_needs_leaves_the_map_untiled():
     """``a[idx[i]]`` is in range only where ``idx[i] >= 0``: a mask on the store would not keep the read in range."""
     with pytest.warns(UserWarning, match=r"leaving map.*lane-varying guard|tiled nothing") as record:
