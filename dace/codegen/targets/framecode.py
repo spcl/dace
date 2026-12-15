@@ -691,6 +691,7 @@ DACE_EXPORTED void __dace_set_external_memory_{storage.name}({mangle_dace_state_
         fsyms = {}
         access_instances: dict[int, dict[str, list[tuple[SDFGState, nodes.AccessNode]]]] = {}
         code_instances: dict[int, dict[str, list[tuple[SDFGState, nodes.Node]]]] = {}
+        dom_cache: dict[ControlFlowRegion, tuple[dict, dict, object]] = {}
         for sdfg in top_sdfg.all_sdfgs_recursive():
             shared_transients[sdfg.cfg_id] = sdfg.shared_transients(check_toplevel=False, include_nested_data=True)
             fsyms[sdfg.cfg_id] = self.symbols_and_constants(sdfg)
@@ -957,7 +958,9 @@ DACE_EXPORTED void __dace_set_external_memory_{storage.name}({mangle_dace_state_
                         continue
 
                     access_states = {state for state, _ in instances}
-                    first_block, last_block = paired_allocation_blocks([state for state, _ in instances])
+                    first_block, last_block = paired_allocation_blocks(
+                        [state for state, _ in instances], dom_cache=dom_cache
+                    )
                     if first_block is first_state_instance:
                         self.to_allocate[curscope].append(
                             (sdfg, first_state_instance, first_node_instance, True, False, False)
@@ -979,10 +982,12 @@ DACE_EXPORTED void __dace_set_external_memory_{storage.name}({mangle_dace_state_
                     )
                     # Over the blocks that allocate it: one, or one per arm of a conditional that sizes it
                     for curscope in sized_blocks:
-                        self.to_allocate[curscope].append((sdfg, alloc_state, first_node_instance, False, True, False))
+                        block_state = curscope if isinstance(curscope, SDFGState) else alloc_state
+                        self.to_allocate[curscope].append((sdfg, block_state, first_node_instance, False, True, False))
                     # Over the blocks that resize it: each frees the buffer it holds before allocating anew
                     for curscope in resized_blocks:
-                        self.to_reallocate[curscope].append((sdfg, alloc_state, first_node_instance))
+                        block_state = curscope if isinstance(curscope, SDFGState) else alloc_state
+                        self.to_reallocate[curscope].append((sdfg, block_state, first_node_instance))
                     curscope = last_block
                     # A control flow region has no state to dispatch the deallocation through
                     dealloc_state = curscope if isinstance(curscope, SDFGState) else instances[-1][0]
@@ -1412,9 +1417,13 @@ def late_allocation_block(
         later = [state for state in access_states if uses_in_state_or_after(state, name)]
         if not any(after(block, state) for state in later for block in last):
             return [alloc_block], []
-        # Each assignment frees and allocates anew: no value may cross it, nor may a register be resized
+        # Each assignment frees and allocates anew: no value may cross it, nor may unresizable storage be resized
         refuse_loops(blocks, region, desc)
-        if getattr(desc.storage, "force", False) or not all(
+        unresizable = getattr(desc.storage, "force", False) or desc.storage in (
+            dtypes.StorageType.GPU_Shared,
+            dtypes.StorageType.CPU_ThreadLocal,
+        )
+        if unresizable or not all(
             written_before_read(block, name, [state for state in later if after(block, state)]) for block in blocks
         ):
             raise NotImplementedError(f"{desc} is sized at {len(blocks)} places: it would need a reallocation")
@@ -1422,14 +1431,24 @@ def late_allocation_block(
     return last, []
 
 
+def _in_cycle(block: ControlFlowBlock, region: ControlFlowRegion) -> bool:
+    """Whether ``block`` lies on a directed cycle in ``region``."""
+    return any(block in reachable(succ, region.successors) for succ in region.successors(block))
+
+
 def refuse_loops(blocks: list[ControlFlowBlock], region: ControlFlowRegion, desc: data.Data) -> None:
-    """Refuse a block of ``blocks`` that sits in a loop inside ``region``, where the free does not run."""
+    """Refuse a block of ``blocks`` that sits in a loop (``LoopRegion`` or cyclic CFG) inside ``region``, where the
+    free does not run."""
     for block in blocks:
-        outer = block.parent_graph
+        cur = block
+        outer = cur.parent_graph
         while outer is not region:
-            if isinstance(outer, LoopRegion):
+            if isinstance(outer, LoopRegion) or _in_cycle(cur, outer):
                 raise NotImplementedError(f"{desc} is sized in {outer}, which reallocates it per iteration")
-            outer = outer.parent_graph
+            cur = outer
+            outer = cur.parent_graph
+        if _in_cycle(cur, region):
+            raise NotImplementedError(f"{desc} is sized in a cycle of {region}, which reallocates it per iteration")
 
 
 def after(block: ControlFlowBlock, state: SDFGState) -> bool:
@@ -1437,19 +1456,108 @@ def after(block: ControlFlowBlock, state: SDFGState) -> bool:
     return block is state or precedes(block, state) or contains(block, state)
 
 
+def _has_non_wcr_write(state: SDFGState, name: str) -> bool:
+    return any(
+        n.data == name and any(e.data.wcr is None for e in state.in_edges(n))
+        for n in state.data_nodes()
+    )
+
+
+def _has_wcr_write(state: SDFGState, name: str) -> bool:
+    return any(
+        n.data == name and any(e.data.wcr is not None for e in state.in_edges(n))
+        for n in state.data_nodes()
+    )
+
+
+def _state_writes_before_reading(state: SDFGState, name: str) -> bool:
+    """Whether every read of ``name`` in ``state`` follows a non-WCR write of ``name`` in the same state."""
+    if _has_wcr_write(state, name):
+        return False
+    write_nodes = [
+        n for n in state.data_nodes() if n.data == name and any(e.data.wcr is None for e in state.in_edges(n))
+    ]
+    if not write_nodes:
+        return False
+    if any(name in n.free_symbols for n in state.nodes() if not isinstance(n, nodes.AccessNode)):
+        return False
+    read_nodes = [n for n in state.data_nodes() if n.data == name and state.out_degree(n) > 0]
+    if not read_nodes:
+        return True
+    # Every read access node must be reachable from a non-WCR write access node within the state
+    reached = set(write_nodes)
+    stack = list(write_nodes)
+    while stack:
+        for nxt in state.successors(stack.pop()):
+            if nxt not in reached:
+                reached.add(nxt)
+                stack.append(nxt)
+    return all(r in reached for r in read_nodes)
+
+
+def _bypassable_without_write(block: ControlFlowBlock, target: SDFGState, writes: set[SDFGState]) -> bool:
+    """Whether some path from ``block`` to ``target`` avoids every state in ``writes``."""
+    if block in writes:
+        return False
+    if block is target:
+        return True
+    # Find the innermost common control-flow region holding block and target
+    chain = [block]
+    while not isinstance(chain[-1], SDFG):
+        chain.append(chain[-1].parent_graph)
+    inner = target
+    while not any(inner.parent_graph is other for other in chain):
+        inner = inner.parent_graph
+    common = inner.parent_graph
+    if isinstance(common, ConditionalBlock):
+        return False
+    start = chain[next(i for i, r in enumerate(chain) if r is common) - 1]
+
+    def must_write(node: ControlFlowBlock) -> bool:
+        if node in writes:
+            return True
+        if isinstance(node, ConditionalBlock):
+            arms = [reg for _, reg in node.branches]
+            conds = tuple(c.as_string for c, _ in node.branches if c is not None)
+            if len(conds) == len(arms) and not last_condition_negates_the_others(conds):
+                return False
+            return all(any(w in arm.states() for w in writes) for arm in arms)
+        return False
+
+    seen, stack = {start}, [start]
+    while stack:
+        cur = stack.pop()
+        if must_write(cur):
+            continue
+        if cur is inner:
+            return True
+        for nxt in common.successors(cur):
+            if nxt not in seen:
+                seen.add(nxt)
+                stack.append(nxt)
+    return False
+
+
 def written_before_read(block: ControlFlowBlock, name: str, states: list[SDFGState]) -> bool:
-    """Whether each of ``states`` that reads ``name`` follows another of them that writes it: the buffer ``block``
-    allocates anew carries no value from before. A read on a path that skips every write reads undefined values, as
-    Fortran's does after ``ALLOCATE`` (QE matcalc's ``rmexx`` when ``calbec`` is skipped)."""
-    writes = [s for s in states if any(n.data == name and s.in_degree(n) > 0 for n in s.data_nodes())]
+    """Whether every read of ``name`` in ``states`` (including WCR updates) is preceded on all paths from ``block`` by
+    a non-WCR write in ``states``, or writes before reading within the same state."""
+    writes = {s for s in states if _has_non_wcr_write(s, name)}
     reads = [
         s
         for s in states
         if any(n.data == name and s.out_degree(n) > 0 for n in s.data_nodes())
+        or _has_wcr_write(s, name)
         or any(name in n.free_symbols for n in s.nodes() if not isinstance(n, nodes.AccessNode))
         or any(name in e.data.used_arrays(s.sdfg.arrays) for e in s.parent_graph.out_edges(s))
     ]
-    return all(any(w is not r and precedes(w, r) for w in writes) for r in reads)
+    for r in reads:
+        if r in writes and _state_writes_before_reading(r, name):
+            continue
+        if not any(w is not r and precedes(w, r) for w in writes):
+            return False
+        if _bypassable_without_write(block, r, writes - {r}):
+            return False
+    return True
 
 
 def uses_in_state_or_after(state: SDFGState, name: str) -> bool:
@@ -1532,24 +1640,35 @@ def common_dominator(idom: dict, blocks) -> Any:
     return next(block for block in paths[0] if all(any(block is other for other in path) for path in paths[1:]))
 
 
-def region_dominators(region: ControlFlowRegion) -> tuple[dict, dict, object]:
+def region_dominators(
+    region: ControlFlowRegion, dom_cache: dict[ControlFlowRegion, tuple[dict, dict, object]] | None = None
+) -> tuple[dict, dict, object]:
     """The immediate dominators and post-dominators of ``region``'s own blocks, and the exit node its sinks lead to."""
+    if dom_cache is not None and region in dom_cache:
+        return dom_cache[region]
     exit_node = object()
     graph = nx.DiGraph()
     graph.add_nodes_from(region.nodes())
     graph.add_edges_from((edge.src, edge.dst) for edge in region.edges())
     graph.add_edges_from((sink, exit_node) for sink in region.sink_nodes())
-    return (
+    result = (
         utils.immediate_dominators(graph, region.start_block),
         utils.immediate_dominators(graph.reverse(), exit_node),
         exit_node,
     )
+    if dom_cache is not None:
+        dom_cache[region] = result
+    return result
 
 
-def paired_blocks_in(region: ControlFlowRegion, blocks: list[ControlFlowBlock]) -> tuple | None:
+def paired_blocks_in(
+    region: ControlFlowRegion,
+    blocks: list[ControlFlowBlock],
+    dom_cache: dict[ControlFlowRegion, tuple[dict, dict, object]] | None = None,
+) -> tuple | None:
     """Blocks ``(first, last)`` of ``region`` where ``first`` dominates and ``last`` post-dominates ``blocks`` and
     each other in ``region``'s own graph, or ``None`` when no block of ``region`` post-dominates them."""
-    idom, ipostdom, exit_node = region_dominators(region)
+    idom, ipostdom, exit_node = region_dominators(region, dom_cache)
     if any(block not in idom or block not in ipostdom for block in blocks):
         return None
     first, last = common_dominator(idom, blocks), common_dominator(ipostdom, blocks)
@@ -1561,7 +1680,10 @@ def paired_blocks_in(region: ControlFlowRegion, blocks: list[ControlFlowBlock]) 
         first, last = new_first, new_last
 
 
-def paired_allocation_blocks(states: list[SDFGState]) -> tuple[ControlFlowBlock, ControlFlowBlock]:
+def paired_allocation_blocks(
+    states: list[SDFGState],
+    dom_cache: dict[ControlFlowRegion, tuple[dict, dict, object]] | None = None,
+) -> tuple[ControlFlowBlock, ControlFlowBlock]:
     """The block whose entry allocates and the block whose exit frees a container accessed in ``states``.
 
     Both are blocks of one control flow region, the first dominating and the second post-dominating every access and
@@ -1585,9 +1707,9 @@ def paired_allocation_blocks(states: list[SDFGState]) -> tuple[ControlFlowBlock,
         if not any(block is other for other in blocks):
             blocks.append(block)
     while True:
-        pair = paired_blocks_in(region, blocks)
+        pair = paired_blocks_in(region, blocks, dom_cache)
         if pair is not None:
-            return entered_block(pair[0], chains), pair[1]
+            return entered_block(pair[0], chains, dom_cache), pair[1]
         if isinstance(region, SDFG):
             raise NotImplementedError(f"No block pair allocates and frees a container accessed in {states}")
         blocks = [region]
@@ -1596,7 +1718,11 @@ def paired_allocation_blocks(states: list[SDFGState]) -> tuple[ControlFlowBlock,
             blocks, region = [region], region.parent_graph
 
 
-def entered_block(block: ControlFlowBlock, chains: list[list[ControlFlowBlock]]) -> ControlFlowBlock:
+def entered_block(
+    block: ControlFlowBlock,
+    chains: list[list[ControlFlowBlock]],
+    dom_cache: dict[ControlFlowRegion, tuple[dict, dict, object]] | None = None,
+) -> ControlFlowBlock:
     """Descends from a region that runs its body once per entry (not a loop or a conditional) to the block in it that
     every entry passes and that dominates the accesses on ``chains`` there: an allocation at that block follows the
     assignments the region makes first (a call region binding the size symbols of its result)."""
@@ -1606,7 +1732,7 @@ def entered_block(block: ControlFlowBlock, chains: list[list[ControlFlowBlock]])
             at = next((i for i, r in enumerate(chain) if r is block), None)
             if at is not None and not any(chain[at - 1] is other for other in inner):
                 inner.append(chain[at - 1])
-        idom, ipostdom, _ = region_dominators(block)
+        idom, ipostdom, _ = region_dominators(block, dom_cache)
         if not inner or any(b not in idom for b in inner):
             return block
         dom = common_dominator(idom, inner)

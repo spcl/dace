@@ -261,6 +261,120 @@ def test_a_transient_sized_in_a_loop_body_is_allocated_and_freed_there():
         assert np.allclose(out, (np.arange(5) + 1) * flag), flag
 
 
+def test_reallocation_refuses_wcr_accumulation_after_resize():
+    """A WCR update reads the prior buffer contents and cannot be treated as a full overwrite after a resize."""
+    sdfg = dace.SDFG("resize_before_wcr")
+    sdfg.add_array("out", [N], dace.float64)
+    sdfg.add_symbol("d0", dace.int64)
+    sdfg.add_transient("buf", ["d0"], dace.float64)
+    init = sdfg.add_state("init", is_start_block=True)
+    fill = sdfg.add_state("fill")
+    sdfg.add_edge(init, fill, InterstateEdge(assignments={"d0": "N + 2"}))
+    fill.add_mapped_tasklet("fill", {"i": "0:d0"}, {}, "o = i", {"o": dace.Memlet("buf[i]")}, external_edges=True)
+    acc = sdfg.add_state("acc")
+    sdfg.add_edge(fill, acc, InterstateEdge(assignments={"d0": "N + 3"}))
+    acc.add_mapped_tasklet(
+        "acc",
+        {"i": "0:N"},
+        {},
+        "o = 1.0",
+        {"o": dace.Memlet("buf[i]", wcr="lambda a, b: a + b")},
+        external_edges=True,
+    )
+    cp = sdfg.add_state_after(acc, "cp")
+    cp.add_mapped_tasklet("cp", {"i": "0:N"}, {"x": dace.Memlet("buf[i]")}, "o = x", {"o": dace.Memlet("out[i]")}, external_edges=True)
+    with pytest.raises(NotImplementedError, match="would need a reallocation"):
+        sdfg.generate_code()
+
+
+def test_reallocation_refuses_conditional_write_bypassed_before_read():
+    """If a path after a resize can skip the write and reach a read, reallocating would clobber live data."""
+    sdfg = dace.SDFG("resize_bypassable_write")
+    sdfg.add_array("out", [N], dace.float64)
+    sdfg.add_scalar("flag", dace.int32)
+    sdfg.add_symbol("d0", dace.int64)
+    sdfg.add_transient("buf", ["d0"], dace.float64)
+    init = sdfg.add_state("init", is_start_block=True)
+    fill = sdfg.add_state("fill")
+    sdfg.add_edge(init, fill, InterstateEdge(assignments={"d0": "N + 2"}))
+    fill.add_mapped_tasklet("fill", {"i": "0:d0"}, {}, "o = i", {"o": dace.Memlet("buf[i]")}, external_edges=True)
+    resized = sdfg.add_state("resized")
+    sdfg.add_edge(fill, resized, InterstateEdge(assignments={"d0": "N + 3"}))
+    cond = ConditionalBlock("maybe_write")
+    sdfg.add_node(cond)
+    sdfg.add_edge(resized, cond, InterstateEdge())
+    arm = ControlFlowRegion("arm", sdfg)
+    w = arm.add_state("w", is_start_block=True)
+    w.add_mapped_tasklet("w", {"i": "0:d0"}, {}, "o = 9.0", {"o": dace.Memlet("buf[i]")}, external_edges=True)
+    cond.add_branch(CodeBlock("flag != 0"), arm)
+    cp = sdfg.add_state_after(cond, "cp")
+    cp.add_mapped_tasklet("cp", {"i": "0:N"}, {"x": dace.Memlet("buf[i]")}, "o = x", {"o": dace.Memlet("out[i]")}, external_edges=True)
+    with pytest.raises(NotImplementedError, match="would need a reallocation"):
+        sdfg.generate_code()
+
+
+def test_reallocation_allows_same_state_write_then_read():
+    """A single state after a resize that fully writes ``buf`` before reading it is safe to reallocate."""
+    sdfg = dace.SDFG("resize_same_state_wr")
+    sdfg.add_array("out", [N], dace.float64)
+    sdfg.add_symbol("d0", dace.int64)
+    sdfg.add_transient("buf", ["d0"], dace.float64)
+    init = sdfg.add_state("init", is_start_block=True)
+    fill0 = sdfg.add_state("fill0")
+    sdfg.add_edge(init, fill0, InterstateEdge(assignments={"d0": "N + 2"}))
+    fill0.add_mapped_tasklet("fill0", {"i": "0:d0"}, {}, "o = i", {"o": dace.Memlet("buf[i]")}, external_edges=True)
+    both = sdfg.add_state("fill_and_cp")
+    sdfg.add_edge(fill0, both, InterstateEdge(assignments={"d0": "N + 3"}))
+    buf_node = both.add_access("buf")
+    both.add_mapped_tasklet(
+        "fill1", {"i": "0:d0"}, {}, "o = i + 5", {"o": dace.Memlet("buf[i]")}, output_nodes={"buf": buf_node}, external_edges=True
+    )
+    both.add_mapped_tasklet(
+        "cp1", {"i": "0:N"}, {"x": dace.Memlet("buf[i]")}, "o = x", {"o": dace.Memlet("out[i]")}, input_nodes={"buf": buf_node}, external_edges=True
+    )
+    out = np.zeros(5)
+    sdfg(out=out, N=5)
+    assert np.allclose(out, np.arange(5) + 5)
+
+
+def test_reallocation_refuses_cyclic_interstate_edge_loop():
+    """A raw cyclic CFG loop that reassigns the size symbol cannot allocate inside the cycle when freed outside."""
+    sdfg = dace.SDFG("cyclic_resize")
+    sdfg.add_array("out", [N], dace.float64)
+    sdfg.add_symbol("d0", dace.int64)
+    sdfg.add_symbol("k", dace.int64)
+    sdfg.add_transient("buf", ["d0"], dace.float64)
+    init = sdfg.add_state("init", is_start_block=True)
+    hdr = sdfg.add_state("hdr")
+    body = sdfg.add_state("body")
+    done = sdfg.add_state("done")
+    sdfg.add_edge(init, hdr, InterstateEdge(assignments={"k": "0", "d0": "N"}))
+    sdfg.add_edge(hdr, body, InterstateEdge(condition="k < 2", assignments={"d0": "N + k"}))
+    sdfg.add_edge(body, hdr, InterstateEdge(assignments={"k": "k + 1"}))
+    sdfg.add_edge(hdr, done, InterstateEdge(condition="k >= 2"))
+    body.add_mapped_tasklet("fill", {"i": "0:d0"}, {}, "o = i", {"o": dace.Memlet("buf[i]")}, external_edges=True)
+    done.add_mapped_tasklet("cp", {"i": "0:N"}, {"x": dace.Memlet("buf[i]")}, "o = x", {"o": dace.Memlet("out[i]")}, external_edges=True)
+    with pytest.raises(NotImplementedError, match="reallocates it per iteration"):
+        sdfg.generate_code()
+
+
+def test_reallocation_refuses_cpu_threadlocal_storage():
+    """Unresizable storages such as ``CPU_ThreadLocal`` refuse reallocation."""
+    sdfg = dace.SDFG("resize_threadlocal")
+    sdfg.add_array("out", [N], dace.float64)
+    sdfg.add_symbol("d0", dace.int64)
+    sdfg.add_transient("buf", ["d0"], dace.float64, storage=dace.StorageType.CPU_ThreadLocal)
+    previous = sdfg.add_state("init", is_start_block=True)
+    for k, size in enumerate(("N + 2", "N + 3")):
+        fill = sdfg.add_state(f"fill{k}")
+        sdfg.add_edge(previous, fill, InterstateEdge(assignments={"d0": size}))
+        fill.add_mapped_tasklet(f"fill{k}", {"i": "0:d0"}, {}, f"o = i + {k}", {"o": dace.Memlet("buf[i]")}, external_edges=True)
+        previous = sdfg.add_state_after(fill, f"cp{k}")
+        previous.add_mapped_tasklet(f"cp{k}", {"i": "0:N"}, {"x": dace.Memlet("buf[i]")}, "o = x", {"o": dace.Memlet("out[i]")}, external_edges=True)
+    with pytest.raises(NotImplementedError, match="would need a reallocation"):
+        sdfg.generate_code()
+
+
 if __name__ == "__main__":
     test_a_transient_sized_in_each_branch_is_allocated_per_branch()
     test_a_transient_each_arm_sizes_and_later_code_reads_is_allocated_in_each_arm()
@@ -268,3 +382,8 @@ if __name__ == "__main__":
     test_a_buffer_resized_after_a_read_is_reallocated()
     test_a_buffer_resized_in_an_if_without_else_is_reallocated()
     test_a_transient_sized_in_a_loop_body_is_allocated_and_freed_there()
+    test_reallocation_refuses_wcr_accumulation_after_resize()
+    test_reallocation_refuses_conditional_write_bypassed_before_read()
+    test_reallocation_allows_same_state_write_then_read()
+    test_reallocation_refuses_cyclic_interstate_edge_loop()
+    test_reallocation_refuses_cpu_threadlocal_storage()

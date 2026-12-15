@@ -65,5 +65,24 @@ def test_a_free_past_a_skipped_allocation_frees_nothing():
         assert np.allclose(out, expected), flags
 
 
+def test_gpu_declared_transient_pointer_is_initialized_to_nullptr():
+    """A ``GPU_Global`` or ``CPU_Pinned`` transient declared separately from its allocation initializes to ``nullptr``
+    so a free past a skipped branch allocation never frees an uninitialized pointer."""
+    for storage, schedule in (
+        (dace.StorageType.GPU_Global, dace.ScheduleType.GPU_Device),
+        (dace.StorageType.CPU_Pinned, dace.ScheduleType.Sequential),
+    ):
+        sdfg = build()
+        sdfg.arrays["buf"].storage = storage
+        if storage == dace.StorageType.GPU_Global:
+            sdfg.arrays["out"].storage = storage
+        for node, _ in sdfg.all_nodes_recursive():
+            if isinstance(node, dace.nodes.MapEntry):
+                node.map.schedule = schedule
+        code = sdfg.generate_code()[0].clean_code
+        assert re.search(r"double \*\s*buf = nullptr;", code), (storage, code)
+
+
 if __name__ == "__main__":
     test_a_free_past_a_skipped_allocation_frees_nothing()
+    test_gpu_declared_transient_pointer_is_initialized_to_nullptr()
