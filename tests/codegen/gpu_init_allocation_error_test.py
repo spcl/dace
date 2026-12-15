@@ -13,6 +13,7 @@ def persistent_device_buffer() -> dace.SDFG:
     """A kernel writing one element of a persistent device buffer of ``N`` doubles, which the initializer
     allocates."""
     sdfg = dace.SDFG("gpu_init_allocation_error")
+    sdfg.add_symbol(N.name, N.dtype)
     sdfg.add_array(
         "big",
         [N],

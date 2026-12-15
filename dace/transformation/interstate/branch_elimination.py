@@ -11,7 +11,7 @@ import dace
 import dace.sdfg.construction_utils as cutil
 import dace.sdfg.tasklet_utils as tutil
 import dace.sdfg.utils as sdutil
-from dace import InterstateEdge, properties, transformation
+from dace import InterstateEdge, properties, subsets, symbolic, transformation
 from dace.dtypes import as_typeclass, typeclass
 from dace.ordered import OrderedSet
 from dace.properties import CodeBlock
@@ -100,6 +100,16 @@ class DivEps(ast.NodeTransformer):
                     node.func = ast.Name(id=node.func.attr, ctx=ast.Load())
 
         return node
+
+
+def differs_in_symbolic_dimension(first: subsets.Subset, second: subsets.Subset) -> bool:
+    """Whether two subsets of one container differ in a dimension whose bounds hold a symbol."""
+    if not isinstance(first, subsets.Range) or not isinstance(second, subsets.Range) or first.dims() != second.dims():
+        return first != second
+    return any(
+        mine != other and any(symbolic.issymbolic(bound) for bound in (*mine, *other))
+        for mine, other in zip(first.ranges, second.ranges)
+    )
 
 
 @properties.make_properties
@@ -1067,6 +1077,11 @@ class BranchElimination(transformation.MultiStateTransformation):
                     # It is ok to have reused data for this case
                     # return False
 
+        racing = self.writes_racing_across_iterations()
+        if racing:
+            print(f"[can_be_applied] {sorted(racing)} written by only some branches and elsewhere in the body.")
+            return False
+
         if permissive is False:
             if self.condition_has_map_param():
                 print(
@@ -1913,6 +1928,62 @@ class BranchElimination(transformation.MultiStateTransformation):
 
         # Filter to symbols known to the SDFG
         return {str(s).strip() for s in outside_syms if str(s) in sdfg_symbols}
+
+    def writes_racing_across_iterations(self) -> OrderedSet[str]:
+        """The containers that merging would write in iterations where the original program does not: written by only
+        some branches, and written elsewhere in the enclosing body at another subset. The merged write stores the old
+        value back when the condition is false, and another iteration of the loop around may write that element (s123:
+        an iteration writes ``a[j + 1]`` and, when ``c[i] > 0``, ``a[j + 2]``, which the next iteration writes as its
+        ``a[j + 1]``), so run in parallel the stale value can land after the other iteration's store. Subsets are
+        compared after substituting the body's interstate assignments. The same subset written elsewhere is this
+        iteration's own element, and so is a subset that differs only in constant dimensions (``a[i, 0]`` next to
+        ``a[i, 1]``). A scalar is private to an iteration."""
+        body_graph = self.conditional.parent_graph
+        values: dict[str, list[str]] = {}
+        for edge in body_graph.edges():
+            for name, value in edge.data.assignments.items():
+                values.setdefault(name, []).append(value)
+        # A symbol assigned twice with different values stays symbolic, so its subsets compare unequal (refuse).
+        assigned = {name: pystr_to_symbolic(found[0]) for name, found in values.items() if len(set(found)) == 1}
+
+        def written(state: SDFGState) -> list[tuple[str, subsets.Subset]]:
+            result = []
+            for name, found in state._read_and_write_sets()[1].items():
+                for subset in found:
+                    subset = copy.deepcopy(subset)
+                    subset.replace(assigned)
+                    result.append((name, subset))
+            return result
+
+        branch_writes: list[dict[str, list[subsets.Subset]]] = []
+        for _, body in self.conditional.branches:
+            writes: dict[str, list[subsets.Subset]] = {}
+            for state in body.states():
+                for name, subset in written(state):
+                    writes.setdefault(name, []).append(subset)
+            branch_writes.append(writes)
+        everywhere = (
+            OrderedSet(name for name in branch_writes[0] if all(name in writes for writes in branch_writes[1:]))
+            if len(branch_writes) > 1
+            else OrderedSet()
+        )
+        arrays = self.conditional.sdfg.arrays
+        partial = {
+            name: found
+            for writes in branch_writes
+            for name, found in writes.items()
+            if name not in everywhere and not isinstance(arrays[name], dace.data.Scalar)
+        }
+        if not partial:
+            return OrderedSet()
+        inside = OrderedSet(state for _, body in self.conditional.branches for state in body.states())
+        return OrderedSet(
+            name
+            for state in body_graph.states()
+            if state not in inside
+            for name, subset in written(state)
+            if name in partial and any(differs_in_symbolic_dimension(subset, mine) for mine in partial[name])
+        )
 
     def condition_has_map_param(self):
         # Can be applied should ensure this
