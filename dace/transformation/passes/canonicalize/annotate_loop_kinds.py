@@ -164,7 +164,7 @@ def tile_label(bi: int, bj: int) -> str:
     return f"[{bi}x{bj}]"
 
 
-def refusal_reason(loop: LoopRegion, session: Any = None) -> LoopRefusal | str | None:
+def refusal_reason(loop: LoopRegion, session: ProbeSession | None = None) -> LoopRefusal | str | None:
     """Why ``LoopToMap`` would refuse ``loop`` (its :class:`LoopRefusal`), ``None`` if it would accept, or the text of why it was never examined; ``session`` the :class:`ProbeSession` the caller's probes share."""
     if not loop.loop_variable:
         return NO_COUNTER
@@ -1288,7 +1288,9 @@ def conflict_label(first: Site, second: Site, witness: dict[str, int], carrier: 
     return f"{kind} on {site_text(named)} (example the solver found: {where})"
 
 
-def loop_hint(loop: LoopRegion, session: Any = None, traps: list[tuple[str, set[str]]] | None = None) -> str:
+def loop_hint(
+    loop: LoopRegion, session: ProbeSession | None = None, traps: list[tuple[str, set[str]]] | None = None
+) -> str:
     """The hint text naming what kind of loop ``loop`` is; ``session`` as :func:`refusal_reason`; ``traps`` the entry ``abort()`` guards its function rests on, which a witness must satisfy."""
     reason = refusal_reason(loop, session)
     if reason is None:

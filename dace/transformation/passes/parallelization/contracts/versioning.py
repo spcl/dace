@@ -18,7 +18,7 @@ from collections import Counter
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from functools import cached_property
-from typing import TYPE_CHECKING, Any, NamedTuple
+from typing import TYPE_CHECKING, Any, NamedTuple, TypeVar
 
 import sympy
 
@@ -54,7 +54,7 @@ from dace.transformation import pass_pipeline as ppl
 from dace.transformation.dataflow.wcr_conversion import read_only_outward
 from dace.transformation.interstate import loop_to_map
 from dace.transformation.interstate.condition_fusion import ConditionFusion
-from dace.transformation.interstate.loop_to_map import Refusal
+from dace.transformation.interstate.loop_to_map import LoopRefusal, Refusal
 from dace.transformation.passes.analysis import array_facts, loop_analysis
 from dace.transformation.passes.loop_specialization import (
     accumulation,
@@ -91,6 +91,9 @@ Fact = array_facts.Fact
 FactKind = array_facts.FactKind
 
 
+CaseT = TypeVar("CaseT")
+
+
 @dataclass(frozen=True)
 class ContractContext:
     """What one versioning walk hands its row: the probes the walk shares (a :class:`ProbeSession` holding this
@@ -102,7 +105,7 @@ class ContractContext:
     lift_reductions: bool = True
     cases: dict[LoopRegion, Any] = field(default_factory=dict)
 
-    def case(self, loop: LoopRegion, compute: Callable[[], Any]) -> Any:
+    def case(self, loop: LoopRegion, compute: Callable[[], CaseT]) -> CaseT:
         """``compute()`` for ``loop``, once per walk."""
         if loop not in self.cases:
             self.cases[loop] = compute()
@@ -227,11 +230,22 @@ def assume_in_arm(region: ControlFlowRegion, table: str, fact: symbolic.Premise)
             inner.add_data_assumption(edges[0].dst_conn, declared)
 
 
-def segment_case(loop: LoopRegion, context: ContractContext) -> tuple[str, str, symbolic.Premise] | None:
+class FootprintCase(NamedTuple):
+    container: str
+    condition: str
+
+
+class SegmentCase(NamedTuple):
+    container: str
+    table: str
+    fact: symbolic.Premise
+
+
+def segment_case(loop: LoopRegion, context: ContractContext) -> SegmentCase | None:
     """``(refused container, index table, proven fact)`` when the loop stores one segment per iteration and the solver
     proves the segments disjoint under a ``DISJOINT_SEGMENTS`` hypothesis on the index table; ``None`` otherwise."""
     sdfg = loop.sdfg
-    refusal = refused_on(loop, context, WRITE_REFUSALS)
+    refusal = refusal_of(loop, context, WRITE_REFUSALS)
     if refusal is None:
         return None
     name = refusal.container
@@ -249,10 +263,10 @@ def segment_case(loop: LoopRegion, context: ContractContext) -> tuple[str, str, 
     )
     if tabled is None:
         return None
-    return name, tabled[0], tabled[1]
+    return SegmentCase(name, tabled[0], tabled[1])
 
 
-def refused_on(loop: LoopRegion, context: ContractContext, kinds: tuple[Refusal, ...]) -> Any:
+def refusal_of(loop: LoopRegion, context: ContractContext, kinds: tuple[Refusal, ...]) -> LoopRefusal | None:
     """The refusal of ``loop`` as it stands when it is of one of ``kinds`` and names its container, else ``None``."""
     verdict = context.session.verdict(loop)
     refusal = verdict.refusal
@@ -261,11 +275,11 @@ def refused_on(loop: LoopRegion, context: ContractContext, kinds: tuple[Refusal,
     return refusal
 
 
-def footprint_case(loop: LoopRegion, context: ContractContext) -> tuple[str, str] | None:
+def footprint_case(loop: LoopRegion, context: ContractContext) -> FootprintCase | None:
     """``(refused container, O(1) separation condition)`` when a nest reads one part of a container and writes another
     (mg's prolongation of a packed multigrid hierarchy) and the swept read and write hulls are apart; ``None``
     otherwise."""
-    refusal = refused_on(loop, context, (Refusal.CARRIED_DEPENDENCE,))
+    refusal = refusal_of(loop, context, (Refusal.CARRIED_DEPENDENCE,))
     if refusal is None:
         return None
     name = refusal.container
@@ -274,10 +288,10 @@ def footprint_case(loop: LoopRegion, context: ContractContext) -> tuple[str, str
     condition = separation(loop, name, context.session.resolver)
     if condition is None:
         return None
-    return name, condition
+    return FootprintCase(name, condition)
 
 
-def disjoint_case(loop: LoopRegion, context: ContractContext) -> tuple[str, str] | tuple[str, str, Any] | None:
+def disjoint_case(loop: LoopRegion, context: ContractContext) -> FootprintCase | SegmentCase | None:
     """The footprints case ``(container, condition)`` first, else the segment case ``(container, table, fact)``."""
     return context.case(loop, lambda: footprint_case(loop, context) or segment_case(loop, context))
 
@@ -302,7 +316,7 @@ def disjoint_hypothesis(loop: LoopRegion, context: ContractContext) -> list[Fact
     cased = disjoint_case(loop, context)
     if cased is None:
         return None
-    return [] if len(cased) == 2 else [(cased[1], cased[2])]
+    return [] if isinstance(cased, FootprintCase) else [(cased.table, cased.fact)]
 
 
 @explicit_cf_compatible
@@ -313,11 +327,10 @@ def disjoint_check(loop: LoopRegion, context: ContractContext) -> str | None:
     cased = disjoint_case(loop, context)
     if cased is None:
         return None
-    if len(cased) == 2:
-        return cased[1]
-    unused, table, fact = cased
-    host = assumption_host(loop, {table}, fact_names(fact))
-    return add_segment_check(loop.sdfg, host, table, fact)
+    if isinstance(cased, FootprintCase):
+        return cased.condition
+    host = assumption_host(loop, {cased.table}, fact_names(cased.fact))
+    return add_segment_check(loop.sdfg, host, cased.table, cased.fact)
 
 
 @explicit_cf_compatible
@@ -344,7 +357,7 @@ def disjoint_rewrite(par_loop: LoopRegion, context: ContractContext) -> bool:
     cased = footprint_case(par_loop, context)
     if cased is None:
         return False
-    name = cased[0]
+    name = cased.container
     labels = [region.label for region in par_loop.all_control_flow_regions() if isinstance(region, LoopRegion)]
     # Outermost first: an inner loop lifts inside the map the outer one became
     if not parallelize_loop(sdfg, par_loop, contract_reads=frozenset({name}), propagate=False):
@@ -3007,7 +3020,7 @@ def invariant_case(loop: LoopRegion, context: ContractContext) -> tuple[int, str
         isinstance(block, ConditionalBlock) and len(block.branches) == 1 for block in loop.all_control_flow_blocks()
     ):
         return None
-    refusal = refused_on(loop, context, (Refusal.NON_UNIQUE_WRITE,))
+    refusal = refusal_of(loop, context, (Refusal.NON_UNIQUE_WRITE,))
     if refusal is None:
         return None
     found = invariant_branch_storing(loop, refusal.container)
