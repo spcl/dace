@@ -20,6 +20,7 @@ import numpy as np
 import dace
 import dace.data as dd
 from dace import data, dtypes, properties, subsets, symbolic
+from dace.frontend.operations import detect_reduction_type
 from dace.libraries.tileops import (
     MaskedCopyLibraryNode,
     TileBinop,
@@ -122,6 +123,14 @@ _COMPARISON_BINOPS = {"<", "<=", ">", ">=", "==", "!="}
 #: Reduction ops -> :class:`TileReduce`: associative subset of :data:`_SUPPORTED_BINOPS`
 #: (excludes non-associative ``-`` / ``/``).
 _SUPPORTED_REDUCE_OPS = {"+", "*", "min", "max"}
+
+#: The reduction types ``TileReduce`` folds, one per entry of ``_SUPPORTED_REDUCE_OPS``.
+FOLDABLE_REDUCTIONS = {
+    dtypes.ReductionType.Sum,
+    dtypes.ReductionType.Product,
+    dtypes.ReductionType.Min,
+    dtypes.ReductionType.Max,
+}
 
 #: The conflict resolution each supported reduction op accumulates with.
 _REDUCE_OP_WCR = {
@@ -582,6 +591,25 @@ def invariant_reduction_addend_violations(sdfg: dace.SDFG, widths: tuple[int, ..
                         ),
                         entry.map.label,
                     )
+
+
+def unfoldable_reduction_violations(sdfg: dace.SDFG, widths: tuple[int, ...]) -> Iterator[tuple[str, str]]:
+    """Every reduction of an innermost tile map, a WCR into a destination that no tile iter-var indexes, whose
+    combiner is none of ``+``, ``*``, ``min``, ``max``, as ``(message, map label)``: ``TileReduce`` folds no other
+    (``and``, ``or``, ``^``), so its ``reduce_accum`` tasklet matches no tile-op shape once tiling has begun."""
+    for _, state, entry, iter_vars in innermost_tile_maps(sdfg, widths):
+        for edge in state.in_edges(state.exit_node(entry)):
+            reduces = edge.data.wcr is not None and edge.data.subset is not None
+            if not reduces or {str(s) for s in edge.data.subset.free_symbols} & set(iter_vars):
+                continue
+            if detect_reduction_type(edge.data.wcr) not in FOLDABLE_REDUCTIONS:
+                yield (
+                    (
+                        f"{state.sdfg.name}.{state.label}: the reduction ``{edge.data.wcr}`` into {edge.data.data} has "
+                        f"no tile-op fold (only +, *, min, max fold)"
+                    ),
+                    entry.map.label,
+                )
 
 
 def python_ternary(rhs: str) -> tuple[str, str, str] | None:

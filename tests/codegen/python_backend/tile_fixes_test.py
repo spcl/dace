@@ -11,6 +11,7 @@ import pytest
 
 import dace
 from dace import graphlib as nx
+from dace.libraries.tileops.nodes.tile_op import TileOp
 from dace.transformation.passes.canonicalize.finalize import offload_to_gpu
 from dace.transformation.passes.canonicalize.pipeline import canonicalize
 from dace.transformation.passes.vectorization.config import VectorizeConfig
@@ -550,6 +551,15 @@ def test_a_reversed_read_of_a_moved_buffer_steps_along_its_own_dim():
 @dace.program
 def all_equal(a: dace.float64[N], b: dace.float64[N], same: dace.bool[1]):
     same[0] = np.all(a == b)
+
+
+# Reproducer: ``np.all`` was tiled and refused after tiling began ("reduction tasklet 'reduce_accum' matches no tile-op
+# reduction shape"); the gate leaves its map scalar
+def test_a_logical_and_reduction_leaves_its_map_untiled():
+    with pytest.warns(UserWarning, match="no tile-op fold"):
+        sdfg = tile_program_sdfg(all_equal)
+
+    assert not any(isinstance(node, TileOp) for node, _ in sdfg.all_nodes_recursive())
 
 
 # Reproducer: bellman_ford's early exit, "a tile kernel combines into global memory by sums only, not
@@ -1330,6 +1340,7 @@ if __name__ == "__main__":
     test_a_buffer_only_a_kernel_uses_is_allocated_by_the_host()
     test_a_runtime_sized_buffer_of_a_tile_kernel_is_moved_out_of_it()
     test_a_reversed_read_of_a_moved_buffer_steps_along_its_own_dim()
+    test_a_logical_and_reduction_leaves_its_map_untiled()
     test_a_logical_and_into_a_boolean_is_decided_by_any_false_lane()
     test_a_row_reduction_into_a_global_row_sum_stores_its_one_value()
     test_a_buffer_indexed_by_a_run_time_slot_is_moved_out_of_its_tile_kernel()
