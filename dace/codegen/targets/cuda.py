@@ -104,6 +104,7 @@ class CUDACodeGen(TargetCodeGenerator):
 
         self.create_grid_barrier = False
         self.extra_nsdfg_args = []
+        self._extra_nsdfg_arg_owner = {}
         self._in_device_code = False
         self._cpu_codegen: CPUCodeGen | None = None
         self._block_dims = None
@@ -2036,6 +2037,7 @@ void __dace_alloc_{location}(uint32_t {size}, dace::GPUStream<{type}, {is_pow2}>
         extra_kernel_args = []
         extra_kernel_args_typed = []
         self.extra_nsdfg_args = []
+        self._extra_nsdfg_arg_owner = {}
         visited = set()
         for node, parent in dfg_scope.all_nodes_recursive():
             if isinstance(node, nodes.AccessNode):
@@ -2054,6 +2056,7 @@ void __dace_alloc_{location}(uint32_t {size}, dace::GPUStream<{type}, {is_pow2}>
                     self._in_device_code = oldval
 
                     self.extra_nsdfg_args.append((desc.as_arg(name=""), inner_name, outer_name))
+                    self._extra_nsdfg_arg_owner[inner_name] = nsdfg
                     # A DefinedType.Pointer registers the POINTER ctype, as every other allocation
                     # site does; the element type here makes consumers that adopt the defined ctype
                     # (``emit_memlet_reference``) declare the parameter one indirection short.
@@ -3437,9 +3440,13 @@ gpuError_t __err = {backend}{launch}((void*){kname}, dim3({gdims}), dim3({bdims}
     def generate_nsdfg_arguments(self, sdfg, cfg, dfg, state, node):
         result = self._cpu_codegen.generate_nsdfg_arguments(sdfg, cfg, dfg, state, node)
 
-        # Add data from nested SDFGs to kernel arguments
-        result.extend([(atype, aname, aname) for atype, aname, _ in self.extra_nsdfg_args])
-        for arg in self.extra_nsdfg_args:
+        # Pass down only the kernel's extra arguments that belong to this nested SDFG or its descendants.
+        # Passing all of them would make the signature depend on the enclosing kernel, so nested SDFGs
+        # deduplicated by ``unique_functions`` would be called with arguments their definition lacks.
+        owners = set(node.sdfg.all_sdfgs_recursive())
+        extra_args = [arg for arg in self.extra_nsdfg_args if self._extra_nsdfg_arg_owner.get(arg[1]) in owners]
+        result.extend([(atype, aname, aname) for atype, aname, _ in extra_args])
+        for arg in extra_args:
             defined_type, ctype = self._dispatcher.defined_vars.get(arg[1], 1)
             self._dispatcher.defined_vars.add(arg[1], defined_type, ctype)
 
