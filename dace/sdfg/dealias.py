@@ -1761,9 +1761,12 @@ def remove_symbol_aliases(sdfg: SDFG, symbol_mapping: dict[str, str]) -> dict[st
     node_mapping = sdfg.parent_nsdfg_node.symbol_mapping if sdfg.parent_nsdfg_node is not None else {}
     replaced = {str(k) for k, v in symbol_mapping.items() if str(k) != str(v)}
 
+    # A declared symbol the node maps to itself and a constant pins (``specialize``) is the parent's symbol too
+    pinned = {sym for sym in sdfg.symbols.keys() & sdfg.constants_prop.keys() if str(node_mapping.get(sym)) == sym}
+
     clashing: set[str] = set()
     for sym in target_symbols:
-        if sym in defined_symbols or sym in sdfg.arrays or sym in sdfg.constants_prop:
+        if sym in defined_symbols or sym in sdfg.arrays or (sym in sdfg.constants_prop and sym not in pinned):
             clashing.add(sym)
         elif sym in used_symbols and sym not in symbol_mapping and sym not in free_symbols:
             clashing.add(sym)
