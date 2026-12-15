@@ -46,11 +46,8 @@ _WCR_LAMBDA: dict[str, str] = {
 
 
 def _free_syms(expr: object) -> set[str]:
-    # The free-symbol NAMES of ``expr``, or an empty set if it does not parse.
-    try:
-        return {str(s) for s in symbolic.pystr_to_symbolic(str(expr)).free_symbols}
-    except Exception:  # noqa: BLE001 -- an unparseable bound is not a symbol dependence we model
-        return set()
+    # The free-symbol NAMES of ``expr``.
+    return {str(s) for s in symbolic.pystr_to_symbolic(str(expr)).free_symbols}
 
 
 def trip_depends_on_enclosing_map(
@@ -318,16 +315,10 @@ def recognize_batched_pure_wcr(state: dace.SDFGState, outer_me: nodes.MapEntry) 
     if len(levels) < 1:
         return None
     inner_edge = links[-1]
-    try:
-        slot_dims = list(inner_edge.data.subset)
-    except Exception:
-        return None
     if inner_edge.data.subset is None or inner_edge.data.subset.num_elements() != 1:
         return None
-    try:
-        syms_slot = {str(s) for s in required(inner_edge.data.subset).free_symbols}
-    except Exception:
-        return None
+    slot_dims = list(inner_edge.data.subset)
+    syms_slot = {str(s) for s in inner_edge.data.subset.free_symbols}
     sdfg = state.sdfg
     inner_params = [me.map.params[0] for me, _ in levels]
     reduction = [p for p in oparams if p not in syms_slot]
@@ -338,10 +329,7 @@ def recognize_batched_pure_wcr(state: dace.SDFGState, outer_me: nodes.MapEntry) 
         return None
     slot_index = []
     for dim in slot_dims:
-        try:
-            lb, ub, _ = dim
-        except Exception:
-            return None
+        lb, ub, _ = dim
         if symbolic.equal(lb, ub) is not True:
             return None
         slot_index.append(lb)
@@ -373,17 +361,11 @@ def recognize_batched_pure_wcr(state: dace.SDFGState, outer_me: nodes.MapEntry) 
     expanded: dict[str, tuple] = {}
     for idx in range(len(levels) - 1, -1, -1):
         me, _ = levels[idx]
-        try:
-            edims = list(links[idx + 1].data.subset)
-        except Exception:
-            return None
+        edims = list(links[idx + 1].data.subset)
         if len(edims) != len(slot_dims):
             return None
         for pos, edim in enumerate(edims):
-            try:
-                elb, eub, estep = edim
-            except Exception:
-                return None
+            elb, eub, estep = edim
             if str(estep).strip() != "1":
                 return None
             pname = slot_param[pos]
@@ -396,17 +378,11 @@ def recognize_batched_pure_wcr(state: dace.SDFGState, outer_me: nodes.MapEntry) 
         param = me.map.params[0]
         lb, ub, _ = me.map.range[-1]
         expanded[param] = (lb, ub)
-    try:
-        odims = list(links[0].data.subset)
-    except Exception:
-        return None
+    odims = list(links[0].data.subset)
     if len(odims) != len(slot_dims):
         return None
     for pos, odim in enumerate(odims):
-        try:
-            olb, oub, ostep = odim
-        except Exception:
-            return None
+        olb, oub, ostep = odim
         if str(ostep).strip() != "1":
             return None
         pname = slot_param[pos]
@@ -432,18 +408,12 @@ def recognize_batched_pure_wcr(state: dace.SDFGState, outer_me: nodes.MapEntry) 
         lb, ub, _ = outer_me.map.range[oparams_index[param]]
         if trip_depends_on_enclosing_map(state, outer_me, symbolic.simplify(ub - lb + 1)):
             return None
-    try:
-        if not (set().union(*[_free_syms(s) for s in outer_box.size()]) <= set(sdfg.symbols)):
-            return None
-    except Exception:
+    if not (set().union(*[_free_syms(s) for s in outer_box.size()]) <= set(sdfg.symbols)):
         return None
     if any(e.data is not None and e.data.data == acc for e in state.out_edges(outer_me)):
         return None
     chain = set(links) | {out_link}
-    try:
-        inner = map_body_nodes(state, outer_me)
-    except Exception:
-        return None
+    inner = map_body_nodes(state, outer_me)
     if any(isinstance(n, nodes.AccessNode) and n.data == acc for n in inner):
         return None
     for node in inner:
@@ -488,10 +458,7 @@ def lift_batched_pure_wcr(state: dace.SDFGState, info: BatchedPureWCRInfo) -> bo
         lb, ub, _ = outer_me.map.range[oparams_index[param]]
         trips.append(symbolic.simplify(ub - lb + 1))
         trip_lbs.append(lb)
-    try:
-        box_sizes = list(info.outer_box.size())
-    except Exception:
-        return False
+    box_sizes = list(info.outer_box.size())
     bufshape = trips + box_sizes
     dtype = sdfg.arrays[acc].dtype
     wcr = _WCR_LAMBDA[op]
@@ -585,10 +552,7 @@ def lift_batched_pure_wcr(state: dace.SDFGState, info: BatchedPureWCRInfo) -> bo
             else any(e.src_conn == conn for e in state.out_edges(mx))
         )
         if not used:
-            try:
-                mx.remove_in_connector(conn) if is_in else mx.remove_out_connector(conn)
-            except Exception:
-                pass
+            mx.remove_in_connector(conn) if is_in else mx.remove_out_connector(conn)
     return True
 
 

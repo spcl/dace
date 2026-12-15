@@ -69,6 +69,25 @@ def _is_single_element(size: symbolic.SymbolicType | int) -> bool:
         return False
 
 
+def _an_side_reads_lane_dependent(
+    edge: MultiConnectorEdge[Memlet],
+    an: AccessNode,
+    inner_sdfg: SDFG,
+    state: SDFGState,
+    iter_vars: tuple[str, ...],
+    sym_defs: dict[str, Any] | None,
+) -> bool:
+    # True if ``an``'s side of ``edge`` has no dim or >=1 non-CONSTANT (lane-dependent) dim.
+    record = classify_tile_access(
+        an_side_subset(edge, an, inner_sdfg, state),
+        iter_vars=iter_vars,
+        inner_sdfg=inner_sdfg,
+        state=state,
+        sym_defs=sym_defs,
+    )
+    return not record.per_dim_kind or not all(k == PerDimKind.CONSTANT for k in record.per_dim_kind)
+
+
 def _find_iedge_defining_symbol(inner_sdfg: SDFG, sym_name: str) -> tuple[Edge[InterstateEdge] | None, str | None]:
     # Iedge defining ``sym_name`` and its RHS, else ``(None, None)``.
     for iedge in inner_sdfg.all_interstate_edges():
@@ -108,20 +127,14 @@ def emit_per_lane_symbol_fanout(
     iedge, rhs_template = _find_iedge_defining_symbol(sdfg, sym_name)
     if iedge is None or rhs_template is None:
         return None
-    try:
-        rhs_free = set(map(str, symbolic.pystr_to_symbolic(rhs_template).free_symbols))
-    except Exception:  # noqa: BLE001
-        return None
+    rhs_sym = symbolic.pystr_to_symbolic(rhs_template)
+    rhs_free = set(map(str, rhs_sym.free_symbols))
     dep_iter_var_indices = [d for d, iv in enumerate(iter_vars) if iv in rhs_free]
     if not dep_iter_var_indices:
         return None
     dep_widths_iter = tuple(widths[d] for d in dep_iter_var_indices)
     dep_iter_var_names = tuple(iter_vars[d] for d in dep_iter_var_indices)
     per_lane_syms: dict[tuple[int, ...], str] = {}
-    try:
-        rhs_sym = symbolic.pystr_to_symbolic(rhs_template)
-    except Exception:  # noqa: BLE001
-        return None
     import sympy
 
     # Must resolve via the binding edge, not fall back to int64: every per-lane plane inherits
@@ -221,29 +234,12 @@ class WidenAccesses(ppl.Pass):
                         continue
                 if an.data in lane_dep:
                     continue
-                for edge in list(state.out_edges(an)) + list(state.in_edges(an)):
-                    try:
-                        sub = an_side_subset(edge, an, inner_sdfg, state)
-                    except Exception:  # noqa: BLE001 -- helper may refuse exotic edges
-                        lane_dep.add(an.data)  # conservative
-                        break
-                    try:
-                        record = classify_tile_access(
-                            sub,
-                            iter_vars=iter_vars,
-                            inner_sdfg=inner_sdfg,
-                            state=state,
-                            sym_defs=_state_defs(inner_sdfg, state, state_defs, scan_cache),
-                        )
-                    except Exception:  # noqa: BLE001
-                        lane_dep.add(an.data)
-                        break
-                    if not record.per_dim_kind:
-                        lane_dep.add(an.data)
-                        break
-                    if not all(k == PerDimKind.CONSTANT for k in record.per_dim_kind):
-                        lane_dep.add(an.data)
-                        break
+                sym_defs = _state_defs(inner_sdfg, state, state_defs, scan_cache)
+                if any(
+                    _an_side_reads_lane_dependent(edge, an, inner_sdfg, state, iter_vars, sym_defs)
+                    for edge in list(state.out_edges(an)) + list(state.in_edges(an))
+                ):
+                    lane_dep.add(an.data)
         return lane_dep
 
     # Step 2: widen non-transient boundary memlets
@@ -262,32 +258,21 @@ class WidenAccesses(ppl.Pass):
             return None
         try:
             ranges = list(as_range(sub).ranges)
-        except Exception:  # noqa: BLE001
+        except TypeError:  # SubsetUnion
             return None
         # Per-dim classification; skip GATHER dims (begin is an array subscript).
         per_dim_kinds = None
         if inner_sdfg is not None:
-            try:
-                record = classify_tile_access(
-                    sub, iter_vars=iter_vars, inner_sdfg=inner_sdfg, state=state, sym_defs=sym_defs
-                )
-                per_dim_kinds = record.per_dim_kind
-            except Exception:  # noqa: BLE001
-                per_dim_kinds = None
+            per_dim_kinds = classify_tile_access(
+                sub, iter_vars=iter_vars, inner_sdfg=inner_sdfg, state=state, sym_defs=sym_defs
+            ).per_dim_kind
         modified = False
         facts = None
         for d in range(len(ranges)):
             beg, end, step = ranges[d]
-            try:
-                is_single = bool(dace.symbolic.simplify(end - beg) == 0)
-            except Exception:  # noqa: BLE001
-                is_single = False
-            if not is_single:
+            if not bool(dace.symbolic.simplify(end - beg) == 0):
                 continue
-            try:
-                beg_syms = as_basic(dace.symbolic.SymExpr(str(beg))).free_symbols
-            except Exception:  # noqa: BLE001
-                beg_syms = set()
+            beg_syms = as_basic(dace.symbolic.SymExpr(str(beg))).free_symbols
             dominating_k = None
             for k in range(K):
                 if dace.symbolic.pystr_to_symbolic(iter_vars[k]) in beg_syms:
@@ -408,11 +393,8 @@ class WidenAccesses(ppl.Pass):
         for edge in inner_sdfg.all_interstate_edges():
             assigns = edge.data.assignments if edge.data is not None else {}
             for rhs in assigns.values():
-                try:
-                    expr = dace.symbolic.pystr_to_symbolic(str(rhs))
-                    promoted |= {str(s) for s in expr.free_symbols} & names
-                except Exception:  # noqa: BLE001 -- unparseable RHS -> token fallback
-                    promoted |= {tok for tok in re.findall(r"\b[A-Za-z_]\w*\b", str(rhs)) if tok in names}
+                expr = dace.symbolic.pystr_to_symbolic(str(rhs))
+                promoted |= {str(s) for s in expr.free_symbols} & names
         return promoted
 
     def staged_lane_dependent_index(
@@ -444,8 +426,8 @@ class WidenAccesses(ppl.Pass):
                 desc = inner_sdfg.arrays.get(edge.dst.data)
                 if desc is None or not desc.transient:
                     continue
-                if self._edge_reads_lane_dependent(
-                    edge, state, inner_sdfg, iter_vars, _state_defs(inner_sdfg, state, state_defs, scan_cache)
+                if _an_side_reads_lane_dependent(
+                    edge, edge.src, inner_sdfg, state, iter_vars, _state_defs(inner_sdfg, state, state_defs, scan_cache)
                 ):
                     return edge.dst.data
         return None
@@ -489,10 +471,11 @@ class WidenAccesses(ppl.Pass):
                     if not src_is_scalar_like:
                         lane_dep_read = edge_lane_dep.get(id(edge))
                         if lane_dep_read is None:
-                            lane_dep_read = self._edge_reads_lane_dependent(
+                            lane_dep_read = _an_side_reads_lane_dependent(
                                 edge,
-                                state,
+                                edge.src,
                                 inner_sdfg,
+                                state,
                                 iter_vars,
                                 _state_defs(inner_sdfg, state, state_defs, scan_cache),
                             )
@@ -603,29 +586,6 @@ class WidenAccesses(ppl.Pass):
                     found_producer = True
         return found_producer
 
-    def _edge_reads_lane_dependent(
-        self,
-        edge: MultiConnectorEdge[Memlet],
-        state: SDFGState,
-        inner_sdfg: SDFG,
-        iter_vars: tuple[str, ...],
-        sym_defs: dict[str, Any] | None = None,
-    ) -> bool:
-        # True if the copy edge's SOURCE-side subset has >=1 non-CONSTANT (lane-dependent) dim.
-        try:
-            sub = an_side_subset(edge, edge.src, inner_sdfg, state)
-        except Exception:  # noqa: BLE001 -- helper may refuse exotic edges
-            return True
-        try:
-            record = classify_tile_access(
-                sub, iter_vars=iter_vars, inner_sdfg=inner_sdfg, state=state, sym_defs=sym_defs
-            )
-        except Exception:  # noqa: BLE001
-            return True
-        if not record.per_dim_kind:
-            return True
-        return not all(k == PerDimKind.CONSTANT for k in record.per_dim_kind)
-
     # Step 4: widen lane-dep transient descriptors
     def _accesses_bind_a_tile_var(
         self, inner_sdfg: SDFG, name: str, iter_vars: tuple[str, ...], memo: dict[str, bool]
@@ -645,10 +605,7 @@ class WidenAccesses(ppl.Pass):
             shape = tuple(desc.shape)
             if not shape:
                 return False
-            try:
-                return all(bool(dace.symbolic.simplify(s - 1) == 0) for s in shape)
-            except Exception:  # noqa: BLE001 -- symbolic simplification may refuse
-                return False
+            return all(bool(dace.symbolic.simplify(s - 1) == 0) for s in shape)
         return False
 
     def widenable(self, inner_sdfg: SDFG, name: str) -> bool:
@@ -685,22 +642,14 @@ class WidenAccesses(ppl.Pass):
                 if desc is None or desc.transient:
                     continue
                 for edge in list(inner_state.out_edges(an)) + list(inner_state.in_edges(an)):
-                    try:
-                        sub = an_side_subset(edge, an, inner_sdfg, inner_state)
-                    except Exception:  # noqa: BLE001
-                        continue
-                    if sub is None:
-                        continue
-                    try:
-                        record = classify_tile_access(
-                            sub,
-                            iter_vars=iter_vars,
-                            inner_sdfg=inner_sdfg,
-                            state=inner_state,
-                            sym_defs=_state_defs(inner_sdfg, inner_state, state_defs, scan_cache),
-                        )
-                    except Exception:  # noqa: BLE001
-                        continue
+                    sub = an_side_subset(edge, an, inner_sdfg, inner_state)
+                    record = classify_tile_access(
+                        sub,
+                        iter_vars=iter_vars,
+                        inner_sdfg=inner_sdfg,
+                        state=inner_state,
+                        sym_defs=_state_defs(inner_sdfg, inner_state, state_defs, scan_cache),
+                    )
                     if not record.per_dim_kind or PerDimKind.GATHER not in record.per_dim_kind:
                         continue
                     for k, kind in enumerate(record.per_dim_kind):
@@ -828,7 +777,7 @@ class WidenAccesses(ppl.Pass):
                 continue
             try:
                 body_expr = wcr_augassign_body(wcr)
-            except Exception:  # noqa: BLE001 -- non-augmentable WCR: leave the copyback untouched
+            except NotImplementedError:  # non-augmentable WCR: leave the copyback untouched
                 continue
             oc_desc = inner_sdfg.arrays.get(oc)
             # A per-row reduction (``mean[j] (+)= data[i, j]``) keeps the FULL accumulator array on
@@ -887,12 +836,9 @@ class WidenAccesses(ppl.Pass):
             # Per-iter-var inclusive ub for the lane-fanout clamp (remainder
             # safety: ``idx[i + lane]`` -> ``idx[Min(i + lane, ub)]``).
             iter_var_ubs: dict[str, Any] = {}
-            try:
-                for d in range(K):
-                    full_d = len(map_entry.map.params) - K + d
-                    iter_var_ubs[iter_vars[d]] = map_entry.map.range[full_d][1]
-            except Exception:  # noqa: BLE001
-                iter_var_ubs = {}
+            for d in range(K):
+                full_d = len(map_entry.map.params) - K + d
+                iter_var_ubs[iter_vars[d]] = map_entry.map.range[full_d][1]
             # Step 0: lower a seeded reduction copyback (``priv[0] -> oc[0]`` into a WCR output connector) to a
             # ``reduce_accum`` tasklet before widening, so it folds into a TileReduce instead of over-widening.
             total += self._lower_reduction_copybacks(state, nsdfg_node, inner_sdfg)
