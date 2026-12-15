@@ -338,7 +338,9 @@ def _body_symbolic_heat3d():
     import cupy
     import numpy as np
 
-    sdfg = _vectorized(_heat3d_symbolic, name="shifted_heat3d_sym", assume_even=True)
+    # Reproducer: block tiles became the GPU default, which gives each thread one 16-bit lane (128 LDG.E.U16 here); like
+    # the SASS check, this one pins thread tiles, whose 2-lane tile loads a lane pair in 32 bits.
+    sdfg = _vectorized(_heat3d_symbolic, name="shifted_heat3d_sym", assume_even=True, tile_group=TileGroup.THREAD)
     loads = re.findall(r"tile_load<dace::float16, 2, false([^>]*)>", _device_code(sdfg))
     assert loads and not [a for a in loads if a == ""], "a symbolic-N heat3d load stayed per-element"
     csr = sdfg.compile()
