@@ -11,8 +11,8 @@ bare ``sympy.srepr`` to rebuild: a ``TypedConstant`` is recorded as a call of an
 function named after its dtype (``TypedConstant_int32(Integer(-1))``), and a ``SymExpr`` with
 an approximation is recorded as its main expression, which is what ``symstr`` prints.
 
-How the corpus was made: ``DACE_RECORD_SYMSTR=<file>`` in the environment arms an opt-in
-recorder in ``symstr`` (no behaviour change when unset). With it set, every
+How the corpus was made: the pytest plugin ``tests/codegen/symstr_recorder.py``, armed by
+``DACE_RECORD_SYMSTR=<file>``, records every ``symstr`` spelling. With it loaded, every
 ``tests/codegen/cpf`` test file was run one at a time plus
 ``tests/corpus/cloudsc_regression_test.py``; the raw log was deduplicated and every line was
 replayed in a fresh process, keeping only lines that reproduce byte-identically there (lines
