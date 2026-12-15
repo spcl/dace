@@ -373,6 +373,18 @@ def stencil_3d(in_grid: dace.float64[N, N, N], out_grid: dace.float64[N, N, N], 
     out_grid[:] = comp * in_grid
 
 
+# Reproducer: the fused remainder body did not declare the ``R > 0`` its reused bodies assume ("tile_main_body assumes
+# 0 < R, which is not provable"), found when the vectorizer validated its result
+def test_a_fused_remainder_keeps_the_positive_extents_its_bodies_assume():
+    sdfg = tile_program_sdfg(stencil_3d, positive=("N", "R"), nonnegative_symbols=["N", "R"])
+
+    sdfg.validate()
+    assert any(
+        isinstance(node, dace.nodes.NestedSDFG) and "fused_remainder" in node.label
+        for node, _ in sdfg.all_nodes_recursive()
+    )
+
+
 def test_a_buffer_only_a_kernel_uses_is_allocated_by_the_host():
     """``comp`` and ``padded`` are global transients that kernels fill and read; no kernel can allocate them."""
     import cupy
@@ -1337,6 +1349,7 @@ if __name__ == "__main__":
     test_two_double_scalars_reach_a_kernel_as_two_arrays()
     test_a_double_the_host_selects_reaches_a_kernel_register_in_double_precision()
     test_a_constant_stored_from_a_staged_register_is_not_broadcast_twice()
+    test_a_fused_remainder_keeps_the_positive_extents_its_bodies_assume()
     test_a_buffer_only_a_kernel_uses_is_allocated_by_the_host()
     test_a_runtime_sized_buffer_of_a_tile_kernel_is_moved_out_of_it()
     test_a_reversed_read_of_a_moved_buffer_steps_along_its_own_dim()
