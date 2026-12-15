@@ -173,7 +173,7 @@ def classify_side(
         axis_of_var[v] = axis
         coeff_of_var[v] = coeff
         off_of_var[v] = off
-    if OrderedSet(axis_of_var) != OrderedSet(loop_var_syms):
+    if set(axis_of_var) != set(loop_var_syms):
         return None
     return axis_of_var, coeff_of_var, off_of_var
 

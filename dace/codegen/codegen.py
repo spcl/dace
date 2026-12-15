@@ -656,7 +656,7 @@ def lower_and_generate_code(sdfg: SDFG, validate: bool) -> list[CodeObject]:
         target_objects.extend(tgt.get_generated_codeobjects())
 
     # Ensure that no new targets were dynamically added
-    assert frame._dispatcher.used_targets == (frame.targets - {frame})
+    assert set(frame._dispatcher.used_targets) == set(frame.targets - {frame})
 
     dummy = CodeObject(
         sdfg.name,

@@ -1197,7 +1197,7 @@ def state_fission(
     assert all(all(iedge.src in first_nodes for iedge in state.in_edges(first_node)) for first_node in first_nodes)
     assert all(all(iedge.src in first_nodes for iedge in state.in_edges(bnode)) for bnode in boundary_nodes)
     assert boundary_nodes.isdisjoint(pure_first_nodes)
-    assert (boundary_nodes | pure_first_nodes) == first_nodes
+    assert set(boundary_nodes | pure_first_nodes) == set(first_nodes)
 
     # Drops tokens that cross the split; the state order orders their endpoints.
     crossing_tokens = {n for n in boundary_nodes if isinstance(n.desc(state), data.NonMaterial)}
