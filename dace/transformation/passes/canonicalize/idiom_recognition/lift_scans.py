@@ -4028,10 +4028,6 @@ class LiftScans(ppl.Pass):
         cond_str = cond_block.branches[0][0].as_string.strip()
         branch = cond_block.branches[0][1]
 
-        if not self.guard_is_a_single_condition(cond_str):
-            return None  # a conjunctive guard is the fold of a guard chain: the bump sits under a second
-            # ``if``, so the mask cannot tell the direct guard from the others
-
         if not self.body_is_pure(loop, sdfg, levels):
             return None  # break/continue/return, nested SDFG, side effect, WCR or stream
 
@@ -4449,15 +4445,6 @@ class LiftScans(ppl.Pass):
 
     def expression_reads_containers(self, code: str, sdfg: SDFG) -> bool:
         return any(name in sdfg.arrays for name in self.expression_names(code))
-
-    def guard_is_a_single_condition(self, code: str) -> bool:
-        """Whether ``code`` is one guard and not the fold of a guard chain: the mask models exactly one direct guard, so
-        a conjunction (the pipeline's fold of ``if G1: if G2:``) is refused rather than guessed at."""
-        try:
-            tree = ast.parse(code, mode="eval")
-        except SyntaxError:
-            return True  # opaque text: the other gates judge it
-        return not any(isinstance(node.op, ast.And) for node in ast.walk(tree) if isinstance(node, ast.BoolOp))
 
     def writes_nontransient(self, state: SDFGState, sdfg: SDFG) -> bool:
         for node in state.data_nodes():

@@ -1050,6 +1050,7 @@ def nested_guard_append(a: dace.float64[N_GUARD], out: dace.int64[N_GUARD], cnt:
     cnt[0] = pos
 
 
+# Reproducer: pytest tests/canonicalize/canonicalize_loop_to_stream_compaction_test.py::test_a_cursor_bump_under_a_nested_guard_lifts_with_both_guards_in_its_mask (conjunctive guard refused)
 def test_a_cursor_bump_under_a_nested_guard_lifts_with_both_guards_in_its_mask():
     """amg_setup's strength graph bumped its cursor under a second ``if``: a mask holding the inner guard alone
     counted every off-diagonal entry and ``level_n`` came out wrong. Canonicalization joins the two guards into one,
