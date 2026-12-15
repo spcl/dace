@@ -143,12 +143,12 @@ def parse_accesses(code, outputs: list[str]):
     offset = None
     for output in outputs:
         if len(field_accesses[output]) > 1:
-            raise ValueError(f"Stencil {node.label} can only write {output} once.")
+            raise ValueError(f"A stencil can only write {output} once.")
         _offset = next(iter(field_accesses[output].keys()))
         if offset is None:
             offset = _offset
         elif _offset != offset:
-            raise ValueError(f"Inconsistent output offset for {node.label}: {offset} and {_offset}")
+            raise ValueError(f"Inconsistent stencil output offset for {output}: {offset} and {_offset}")
 
     # If the offset is non-zero, rerun the converter to adjust
     if offset is not None and any(o != 0 for o in offset):
@@ -235,6 +235,9 @@ def generate_boundary_conditions(node, shape, field_accesses, field_to_desc, ite
                     bc = {"btype": "shrink"}
                 btype = bc["btype"]
                 if btype == "copy":
+                    center = tuple(0 for _ in indices)
+                    if center not in accesses:
+                        raise ValueError(f"A copy boundary on {field_name} needs the stencil to read its center.")
                     center_memlet = accesses[center]
                     boundary_val = f"_{center_memlet}"
                 elif btype == "constant":
