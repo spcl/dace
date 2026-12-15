@@ -60,7 +60,7 @@ def isl_divisor(b: sympy.Expr) -> str:
     raise ValueError(f"non-constant / non-positive divisor {b}")
 
 
-def to_isl(e: sympy.Expr) -> str:
+def to_isl(e: sympy.Expr, names: Mapping[str, str] | None = None) -> str:
     """Render a quasi-affine expression -- affine plus integer ``floor`` / ``ceil``
     / ``mod`` -- over already-ISL-safe symbol names into an ISL constraint string.
 
@@ -72,19 +72,26 @@ def to_isl(e: sympy.Expr) -> str:
     Raises ``ValueError`` on anything ISL cannot represent exactly -- a nonlinear
     term (variable*variable, a power), a non-integer coefficient, or a symbolic
     div/mod divisor -- so the caller refuses the query rather than emitting an
-    unsound (or unparseable) one."""
+    unsound (or unparseable) one.
+
+    :param names: The ISL-safe name of each symbol (see :func:`build_name_map`), renamed while rendering; a symbol
+                  it lacks raises ``ValueError``. ``None`` when ``e`` already uses ISL-safe names."""
     if e.is_Integer:
         return str(int(e))
     if isinstance(e, sympy.Symbol):
-        return e.name
+        if names is None:
+            return e.name
+        if e.name not in names:
+            raise ValueError(f"unmapped symbol {e.name}")
+        return names[e.name]
     if isinstance(e, py_floor):
-        return f"floor(({to_isl(as_expr(e.args[0]))})/{isl_divisor(as_expr(e.args[1]))})"
+        return f"floor(({to_isl(as_expr(e.args[0]), names)})/{isl_divisor(as_expr(e.args[1]))})"
     if isinstance(e, int_ceil):
-        return f"ceil(({to_isl(as_expr(e.args[0]))})/{isl_divisor(as_expr(e.args[1]))})"
+        return f"ceil(({to_isl(as_expr(e.args[0]), names)})/{isl_divisor(as_expr(e.args[1]))})"
     if isinstance(e, sympy.Mod):
-        return f"(({to_isl(as_expr(e.args[0]))}) mod {isl_divisor(as_expr(e.args[1]))})"
+        return f"(({to_isl(as_expr(e.args[0]), names)}) mod {isl_divisor(as_expr(e.args[1]))})"
     if e.is_Add:
-        return "(" + " + ".join(to_isl(as_expr(t)) for t in e.args) + ")"
+        return "(" + " + ".join(to_isl(as_expr(t), names) for t in e.args) + ")"
     if e.is_Mul:
         coeff, rest = e.as_coeff_Mul()
         if not coeff.is_Integer:
@@ -96,7 +103,7 @@ def to_isl(e: sympy.Expr) -> str:
         # distribute over; a residual product (var*var) or a power is nonlinear.
         if not (rest.is_Symbol or rest.is_Add or isinstance(rest, (py_floor, int_ceil, sympy.Mod))):
             raise ValueError(f"nonlinear term {rest} in {e}")
-        inner = to_isl(rest)
+        inner = to_isl(rest, names)
         c = int(coeff)
         if c == 1:
             return inner
@@ -111,11 +118,8 @@ def render_affine(expr: SymbolicLike, name_map: dict[str, str]) -> str:
     ``name_map`` (see :func:`to_isl`). Raises ``ValueError`` on a form ISL cannot
     represent exactly, which the caller treats as "cannot reason, refuse" rather
     than risking an unsound query."""
-    e = subs_by_name(expr, {orig: as_expr(safe) for orig, safe in name_map.items()})
-    safe_syms = {as_expr(s) for s in name_map.values()}
-    if not free_symbols(e) <= safe_syms:
-        raise ValueError(f"unmapped symbol in {expr} (free={free_symbols(e) - safe_syms})")
-    return to_isl(e)
+    # Renamed while rendering: a sympy substitution and a second simplify per constraint cost 80% of a query
+    return to_isl(simplified(expr), name_map)
 
 
 def constraints_str(constraints: Iterable[SymbolicLike], name_map: dict[str, str]) -> str:
