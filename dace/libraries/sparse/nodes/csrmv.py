@@ -1,80 +1,22 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
-from copy import deepcopy as dc
-
-import numpy as np
-
 import dace.library
 import dace.sdfg.nodes
-import dace.sdfg.utils
 from dace import SDFG, SDFGState, dtypes, propagate_memlets_sdfg, properties
-from dace import data as dt
 from dace import memlet as mm
-from dace.libraries.blas.blas_helpers import check_access, to_blastype, to_cublas_computetype
+from dace.libraries.blas.blas_helpers import (
+    check_access,
+    connector_sdfg,
+    operand,
+    to_blastype,
+    to_cublas_computetype,
+)
 from dace.libraries.sparse import environments, sparse_dialect
 from dace.libraries.sparse.block import csr_block_sdfg
+from dace.libraries.sparse.staging import CONNECTORS, needs_copy, require_contiguous, stage_on_device
 from dace.libraries.standard.environments.cuda import CUDA
 from dace.ordered import OrderedSet
 from dace.symbolic import symstr
 from dace.transformation.transformation import ExpandTransformation
-
-
-def _is_complex(dtype):
-    if isinstance(dtype, dtypes.typeclass):
-        return dtype.is_complex()
-    else:
-        return dtype in [np.complex64, np.complex128]
-
-
-def _cast_to_dtype_str(value, dtype: dace.dtypes.typeclass) -> str:
-    if _is_complex(dtype) and _is_complex(type(value)):
-        raise ValueError("Cannot use complex beta with non-complex array")
-
-    if _is_complex(dtype):
-        cast_value = complex(value)
-
-        return f"dace.{dace.dtype_to_typeclass(dtype).to_string()}({cast_value.real}, {cast_value.imag})"
-    else:
-        return f"dace.{dace.dtype_to_typeclass(dtype).to_string()}({value})"
-
-
-def _get_csrmv_operands(
-    node: dace.sdfg.nodes.LibraryNode,
-    state: SDFGState,
-    sdfg: SDFG,
-    name_lhs_rows="_a_rows",
-    name_lhs_cols="_a_cols",
-    name_lhs_vals="_a_vals",
-    name_rhs="_b",
-    name_out="_c",
-):
-    """Returns the CSRMV input edges, arrays, and shape."""
-
-    result = {}
-    result[name_lhs_rows] = None
-    result[name_lhs_cols] = None
-    result[name_lhs_vals] = None
-    result[name_rhs] = None
-    result[name_out] = None
-
-    for edge in state.all_edges(node):
-        if edge.dst_conn in result.keys():
-            subset = dc(edge.data.subset)
-            squeezed = subset.squeeze()
-            size = subset.size()
-            outer_array = sdfg.data(dace.sdfg.utils.find_input_arraynode(state, edge).data)
-            strides = [s for i, s in enumerate(outer_array.strides) if i in squeezed]
-            result[edge.dst_conn] = (edge, outer_array, size, strides)
-        elif edge.src_conn == name_out:
-            subset = dc(edge.data.subset)
-            squeezed = subset.squeeze()
-            size = subset.size()
-            outer_array = sdfg.data(dace.sdfg.utils.find_output_arraynode(state, edge).data)
-            strides = [s for i, s in enumerate(outer_array.strides) if i in squeezed]
-            result[edge.src_conn] = (edge, outer_array, size, strides)
-    for name, res in result.items():
-        if res is None:
-            raise ValueError(f'Matrix multiplication connector "{name}" not found.')
-    return result
 
 
 @dace.library.expansion
@@ -83,20 +25,18 @@ class ExpandCSRMVPure(ExpandTransformation):
 
     @staticmethod
     def expansion(node, state: SDFGState, sdfg: SDFG):
-        nsdfg = SDFG(node.label + "_nsdfg")
+        if node.beta == 1.0:
+            # Simplify computation
+            for edge in state.in_edges_by_connector(node, "_cin"):
+                state.remove_edge(edge)
 
-        operands = _get_csrmv_operands(node, state, sdfg)
+                if state.in_degree(edge.src) == 0 and state.out_degree(edge.src) == 0:
+                    state.remove_node(edge.src)
+
+            node.remove_in_connector("_cin")
+
+        nsdfg = connector_sdfg(node, state, sdfg)
         nstate = nsdfg.add_state("state", is_start_block=True)
-        for name, desc in operands.items():
-            desc = desc[1]
-
-            if isinstance(desc, dt.View):
-                ndesc = desc.as_array()
-            else:
-                ndesc = dc(desc)
-            ndesc.lifetime = dtypes.AllocationLifetime.Scope
-            ndesc.transient = False
-            nsdfg.add_datadesc(name, ndesc)
 
         array_a_vals = nsdfg.arrays["_a_vals"]
         array_a_rows = nsdfg.arrays["_a_rows"]
@@ -110,9 +50,8 @@ class ExpandCSRMVPure(ExpandTransformation):
         b_node = nstate.add_access("_b")
         c_node = nstate.add_access("_c")
 
+        shape_c = array_c.shape
         if node.beta == 0.0:
-            shape_c = operands["_c"][1].shape
-
             init_state = nsdfg.add_state_before(nstate, node.label + "_initstate")
             init_state.add_mapped_tasklet(
                 "csrmv_init",
@@ -122,29 +61,14 @@ class ExpandCSRMVPure(ExpandTransformation):
                 {"out": dace.Memlet.simple("_c", ",".join(["_o%d" % i for i in range(len(shape_c))]))},
                 external_edges=True,
             )
-        elif node.beta == 1.0:
-            # Simplify computation
-            edges = state.in_edges_by_connector(node, "_cin")
-            for edge in edges:
-                state.remove_edge(edge)
-
-                if state.in_degree(edge.src) == 0 and state.out_degree(edge.src) == 0:
-                    state.remove_node(edge.src)
-
-            node.remove_in_connector("_cin")
-        else:
+        elif node.beta != 1.0:
             init_state = nsdfg.add_state_before(nstate, node.label + "_initstate")
-
-            cdesc = operands["_c"][1]
-            cin_desc = dc(cdesc)
-            nsdfg.add_datadesc("_cin", cin_desc)
-
             init_state.add_mapped_tasklet(
                 "csrmv_init",
-                {"_o%d" % i: f"0:{symstr(d)}" for i, d in enumerate(cdesc.shape)},
-                {"_in": dace.Memlet.simple("_cin", ",".join(["_o%d" % i for i in range(len(cdesc.shape))]))},
+                {"_o%d" % i: f"0:{symstr(d)}" for i, d in enumerate(shape_c)},
+                {"_in": dace.Memlet.simple("_cin", ",".join(["_o%d" % i for i in range(len(shape_c))]))},
                 f"_out = {node.beta} * _in",
-                {"_out": dace.Memlet.simple("_c", ",".join(["_o%d" % i for i in range(len(cdesc.shape))]))},
+                {"_out": dace.Memlet.simple("_c", ",".join(["_o%d" % i for i in range(len(shape_c))]))},
                 external_edges=True,
             )
 
@@ -264,13 +188,10 @@ class ExpandCSRMVMKL(ExpandTransformation):
     def expansion(node, state: SDFGState, sdfg: SDFG):
         node.validate(sdfg, state)
 
-        operands = _get_csrmv_operands(node, state, sdfg)
-        arows = operands["_a_rows"][1]
-        acols = operands["_a_cols"][1]
-        avals = operands["_a_vals"][1]
-        bdesc = operands["_b"][1]
+        arows, acols, avals, b, c = (operand(node, state, sdfg, conn) for conn in CONNECTORS)
+        require_contiguous(node, arows, acols, avals, b, c)
 
-        dtype = avals.dtype.base_type
+        dtype = avals.desc.dtype.base_type
         func = f"mkl_sparse_{to_blastype(dtype.type).lower()}"
         alpha = f"{dtype.ctype}({node.alpha})"
         beta = f"{dtype.ctype}({node.beta})"
@@ -281,9 +202,7 @@ class ExpandCSRMVMKL(ExpandTransformation):
         if isinstance(node.beta, complex):
             beta = f"{dtype.ctype}({node.beta.real}, {node.beta.imag})"
 
-        cdesc = sdfg.arrays[state.out_edges(node)[0].data.data]
-
-        check_access(dtypes.ScheduleType.CPU_Multicore, arows, acols, avals, bdesc, cdesc)
+        check_access(dtypes.ScheduleType.CPU_Multicore, arows.desc, acols.desc, avals.desc, b.desc, c.desc)
 
         opt = {}
 
@@ -305,8 +224,8 @@ class ExpandCSRMVMKL(ExpandTransformation):
             opt["alpha"] = alpha
             opt["beta"] = beta
 
-        opt["arows"] = opt["cdim"] = cdesc.shape[0]
-        opt["acols"] = opt["bdim"] = bdesc.shape[0]
+        opt["arows"] = opt["cdim"] = c.shape[0]
+        opt["acols"] = opt["bdim"] = b.shape[0]
 
         code += """
             sparse_matrix_t __csrA;
@@ -338,20 +257,11 @@ class ExpandCSRMVGPUSparse(ExpandTransformation):
         d = cls.dialect
         node.validate(sdfg, state)
 
-        operands = _get_csrmv_operands(node, state, sdfg)
-        arows = operands["_a_rows"][1]
-        acols = operands["_a_cols"][1]
-        avals = operands["_a_vals"][1]
-        bdesc = operands["_b"][1]
-        cdesc = sdfg.arrays[state.out_edges(node)[0].data.data]
+        arows, acols, avals, b, c = (operand(node, state, sdfg, conn) for conn in CONNECTORS)
+        require_contiguous(node, arows, acols, avals, b, c)
+        copies = needs_copy(arows, acols, avals, b, c)
 
-        # If buffers are not on the GPU, copy them
-        needs_copy = any(
-            desc.storage not in (dace.StorageType.GPU_Global, dace.StorageType.CPU_Pinned)
-            for desc in (arows, acols, avals, bdesc, cdesc)
-        )
-
-        dtype = avals.dtype.base_type
+        dtype = avals.desc.dtype.base_type
         func = f"{d.prefix}SpMV"
         if dtype == dace.float16:
             cdtype = "__half"
@@ -394,12 +304,10 @@ class ExpandCSRMVGPUSparse(ExpandTransformation):
         beta = f"({cdtype} *)&beta"
 
         # Set up options for code formatting
-        # opt = _get_codegen_gemm_opts(node, state, sdfg, adesc, bdesc, cdesc, alpha, beta, cdtype, func)
-
         opt = {"d": d}
 
         opt["arr_prefix"] = arr_prefix = ""
-        if needs_copy:
+        if copies:
             opt["arr_prefix"] = arr_prefix = "_conn"
 
         opt["func"] = func
@@ -412,8 +320,8 @@ class ExpandCSRMVGPUSparse(ExpandTransformation):
         opt["alpha"] = alpha
         opt["beta"] = beta
 
-        opt["arows"] = opt["csize"] = cdesc.shape[0]
-        opt["acols"] = opt["bsize"] = bdesc.shape[0]
+        opt["arows"] = opt["csize"] = c.shape[0]
+        opt["acols"] = opt["bsize"] = b.shape[0]
 
         opt["annz"] = avals.shape[0]
 
@@ -464,60 +372,8 @@ class ExpandCSRMVGPUSparse(ExpandTransformation):
             language=dace.dtypes.Language.CPP,
         )
 
-        # If buffers are not on the GPU, copy them
-        if needs_copy:
-            nsdfg = dace.SDFG("nested_spmv")
-            copies = [("_a_rows", arows), ("_a_cols", acols), ("_a_vals", avals), ("_b", bdesc), ("_c", cdesc)]
-            for name, desc in copies:
-                if isinstance(desc, dt.View):
-                    dcopy = desc.as_array()
-                else:
-                    dcopy = dc(desc)
-                dcopy.lifetime = dtypes.AllocationLifetime.Scope
-                dcopy_gpu = dc(dcopy)
-                dcopy.transient = False
-                nsdfg.add_datadesc(name, dcopy)
-                dcopy_gpu.transient = True
-                dcopy_gpu.storage = dace.StorageType.GPU_Global
-                nsdfg.add_datadesc(name + "_gpu", dcopy_gpu)
-            nstate = nsdfg.add_state()
-            ar = nstate.add_read("_a_rows")
-            gar = nstate.add_access("_a_rows_gpu")
-            ac = nstate.add_read("_a_cols")
-            gac = nstate.add_access("_a_cols_gpu")
-            av = nstate.add_read("_a_vals")
-            gav = nstate.add_access("_a_vals_gpu")
-            b = nstate.add_read("_b")
-            gb = nstate.add_access("_b_gpu")
-            c = nstate.add_write("_c")
-            gc = nstate.add_access("_c_gpu")
-
-            # Reset code and connectors
-            tasklet.in_connectors = {"_conn" + k: None for k in tasklet.in_connectors}
-            tasklet.out_connectors = {"_conn" + k: None for k in tasklet.out_connectors}
-
-            nstate.add_node(tasklet)
-            nstate.add_nedge(ar, gar, dace.Memlet.from_array("_a_rows", arows))
-            nstate.add_nedge(ac, gac, dace.Memlet.from_array("_a_cols", acols))
-            nstate.add_nedge(av, gav, dace.Memlet.from_array("_a_vals", avals))
-            nstate.add_nedge(b, gb, dace.Memlet.from_array("_b", bdesc))
-
-            nstate.add_edge(gar, None, tasklet, "_conn_a_rows", dace.Memlet.from_array("_a_rows_gpu", arows))
-            nstate.add_edge(gac, None, tasklet, "_conn_a_cols", dace.Memlet.from_array("_a_cols_gpu", acols))
-            nstate.add_edge(gav, None, tasklet, "_conn_a_vals", dace.Memlet.from_array("_a_vals_gpu", avals))
-            nstate.add_edge(gb, None, tasklet, "_conn_b", dace.Memlet.from_array("_b_gpu", bdesc))
-            nstate.add_edge(tasklet, "_conn_c", gc, None, dace.Memlet.from_array("_c_gpu", cdesc))
-            nstate.add_nedge(gc, c, dace.Memlet.from_array("_c", cdesc))
-            if node.beta != 0.0:
-                # cuSPARSE accumulates beta * C in place, so C starts from the input values
-                cin_desc = dc(nsdfg.arrays["_c"])
-                nsdfg.add_datadesc("_cin", cin_desc)
-                gcin = nstate.add_access("_c_gpu")
-                nstate.add_nedge(nstate.add_read("_cin"), gcin, dace.Memlet.from_array("_cin", cin_desc))
-                nstate.add_edge(gcin, None, tasklet, "_conn_cin", dace.Memlet.from_array("_c_gpu", cdesc))
-
-            return nsdfg
-        # End of copy to GPU
+        if copies:
+            return stage_on_device(node, state, sdfg, tasklet)
 
         return tasklet
 
@@ -567,6 +423,7 @@ class CSRMV(dace.sdfg.nodes.LibraryNode):
     # dependency-free CPU lowering (row map over an nnz map).
     default_implementation = "pure"
     # Operands the BLAS helpers read squeezed, none in a matrix view
+    operand_subsets = "squeeze"
 
     # Object fields
     alpha = properties.Property(
@@ -601,34 +458,14 @@ class CSRMV(dace.sdfg.nodes.LibraryNode):
         self.beta = beta
 
     def validate(self, sdfg: SDFG, state: SDFGState):
-        in_edges = state.in_edges(self)
-        if len(in_edges) not in [4, 5]:
+        if len(state.in_edges(self)) not in [4, 5]:
             raise ValueError("Expected 4 or 5 inputs to CSRMV")
-        size_in_c = None
-        for _, _, _, dst_conn, memlet in state.in_edges(self):
-            if dst_conn == "_a_rows":
-                subset = dc(memlet.subset)
-                subset.squeeze()
-                size_a_rowptr = subset.size()
-            if dst_conn == "_a_cols":
-                subset = dc(memlet.subset)
-                subset.squeeze()
-                size_a_cols = subset.size()
-            if dst_conn == "_a_vals":
-                subset = dc(memlet.subset)
-                subset.squeeze()
-                size_a_vals = subset.size()
-            if dst_conn == "_b":
-                subset = dc(memlet.subset)
-                subset.squeeze()
-                size_b = subset.size()
-            if dst_conn == "_cin":
-                subset = dc(memlet.subset)
-                subset.squeeze()
-                size_in_c = subset.size()
+        size_a_rowptr, size_a_cols, size_a_vals, size_b, size_out_c = (
+            operand(self, state, sdfg, conn).shape for conn in CONNECTORS
+        )
+        size_in_c = operand(self, state, sdfg, "_cin").shape if "_cin" in self.in_connectors else None
 
-        out_edges = [e for e in state.out_edges(self) if not e.data.is_empty()]  # ordering edges carry no operand
-        if len(out_edges) != 1:
+        if len([e for e in state.out_edges(self) if not e.data.is_empty()]) != 1:  # ordering edges carry no operand
             raise ValueError("Expected exactly one output from matrix-vector product")
         if len(size_a_rowptr) != 1 or len(size_a_cols) != 1 or len(size_a_vals) != 1:
             raise ValueError(
@@ -636,12 +473,6 @@ class CSRMV(dace.sdfg.nodes.LibraryNode):
             )
         if len(size_b) != 1:
             raise ValueError("Matrix-vector product only supported on vector B")
-
-        A_rows = size_a_rowptr[0] - 1
-        out_memlet = out_edges[0].data
-        out_subset = dc(out_memlet.subset)
-        out_subset.squeeze()
-        size_out_c = out_subset.size()
         if len(size_out_c) != 1:
             raise ValueError("Matrix-vector product only supported on vector C")
         if size_in_c is not None and size_in_c != size_out_c:
