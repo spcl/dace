@@ -84,6 +84,46 @@ def test_pure():
     run_gemv("pure", 256, 512, transposed=True)
 
 
+def test_pure_with_a_register_vector():
+    """A heap matrix and a register vector both live on the host, so the pure expansion multiplies them."""
+    sdfg = dace.SDFG("gemv_register_operand")
+    sdfg.add_array("A", [3, 3], dace.float64)
+    sdfg.add_array("x", [3], dace.float64)
+    sdfg.add_array("y", [3], dace.float64)
+    sdfg.add_array("xr", [3], dace.float64, transient=True, storage=dace.StorageType.Register)
+    state = sdfg.add_state()
+    xr = state.add_access("xr")
+    state.add_nedge(state.add_read("x"), xr, Memlet("x[0:3]"))
+    node = blas.Gemv("gemv")
+    node.implementation = "pure"
+    state.add_node(node)
+    state.add_edge(state.add_read("A"), None, node, "_A", Memlet("A[0:3, 0:3]"))
+    state.add_edge(xr, None, node, "_x", Memlet("xr[0:3]"))
+    state.add_edge(node, "_y", state.add_write("y"), None, Memlet("y[0:3]"))
+    A, x, y = np.random.rand(3, 3), np.random.rand(3), np.zeros(3)
+    sdfg(A=A, x=x, y=y)
+    assert np.allclose(y, A @ x)
+
+
+def test_column_major_non_square_keeps_the_blas_extents():
+    sdfg = dace.SDFG("gemv_column_major_extents")
+    sdfg.add_array("A", [3, 5], dace.float64, strides=[1, 3])
+    sdfg.add_array("x", [5], dace.float64)
+    sdfg.add_array("y", [3], dace.float64)
+    state = sdfg.add_state()
+    node = blas.Gemv("gemv", transA=False, alpha=1, beta=0)
+    node.implementation = "OpenBLAS"
+    state.add_node(node)
+    state.add_edge(state.add_read("A"), None, node, "_A", Memlet("A[0:3, 0:5]"))
+    state.add_edge(state.add_read("x"), None, node, "_x", Memlet("x[0:5]"))
+    state.add_edge(node, "_y", state.add_write("y"), None, Memlet("y[0:3]"))
+
+    sdfg.expand_library_nodes()
+
+    calls = [n.code.as_string for n, _ in sdfg.all_nodes_recursive() if isinstance(n, dace.nodes.Tasklet)]
+    assert any("CblasColMajor, CblasNoTrans, 3, 5" in code for code in calls), calls
+
+
 def blas_gemv_graph(rows, cols, beta=0):
     """A single transposed OpenBLAS gemv whose contraction extent is ``rows``."""
     sdfg = dace.SDFG(f"gemv_blas_{rows}_{cols}")
@@ -154,46 +194,6 @@ def test_blas_gemv_nonempty_contraction_still_computes_the_product():
     assert np.allclose(y, A.T @ x), f"{y} != {A.T @ x}"
 
 
-def test_pure_with_a_register_vector():
-    """A heap matrix and a register vector both live on the host, so the pure expansion multiplies them."""
-    sdfg = dace.SDFG("gemv_register_operand")
-    sdfg.add_array("A", [3, 3], dace.float64)
-    sdfg.add_array("x", [3], dace.float64)
-    sdfg.add_array("y", [3], dace.float64)
-    sdfg.add_array("xr", [3], dace.float64, transient=True, storage=dace.StorageType.Register)
-    state = sdfg.add_state()
-    xr = state.add_access("xr")
-    state.add_nedge(state.add_read("x"), xr, Memlet("x[0:3]"))
-    node = blas.Gemv("gemv")
-    node.implementation = "pure"
-    state.add_node(node)
-    state.add_edge(state.add_read("A"), None, node, "_A", Memlet("A[0:3, 0:3]"))
-    state.add_edge(xr, None, node, "_x", Memlet("xr[0:3]"))
-    state.add_edge(node, "_y", state.add_write("y"), None, Memlet("y[0:3]"))
-    A, x, y = np.random.rand(3, 3), np.random.rand(3), np.zeros(3)
-    sdfg(A=A, x=x, y=y)
-    assert np.allclose(y, A @ x)
-
-
-def test_column_major_non_square_keeps_the_blas_extents():
-    sdfg = dace.SDFG("gemv_column_major_extents")
-    sdfg.add_array("A", [3, 5], dace.float64, strides=[1, 3])
-    sdfg.add_array("x", [5], dace.float64)
-    sdfg.add_array("y", [3], dace.float64)
-    state = sdfg.add_state()
-    node = blas.Gemv("gemv", transA=False, alpha=1, beta=0)
-    node.implementation = "OpenBLAS"
-    state.add_node(node)
-    state.add_edge(state.add_read("A"), None, node, "_A", Memlet("A[0:3, 0:5]"))
-    state.add_edge(state.add_read("x"), None, node, "_x", Memlet("x[0:5]"))
-    state.add_edge(node, "_y", state.add_write("y"), None, Memlet("y[0:3]"))
-
-    sdfg.expand_library_nodes()
-
-    calls = [n.code.as_string for n, parent in sdfg.all_nodes_recursive() if isinstance(n, dace.nodes.Tasklet)]
-    assert any("CblasColMajor, CblasNoTrans, 3, 5" in code for code in calls), calls
-
-
 def test_pure_float_zero_beta_never_reads_y():
     """``beta=0.0`` is stored as a SymPy float, which compares unequal to ``0``: the pure expansion took it for a
     real ``beta`` and computed ``0.0 * y + A x``, so a ``y`` holding NaN (uninitialized storage) gave NaN."""
@@ -248,6 +248,11 @@ if __name__ == "__main__":
         args.target, args.N, args.M, args.alpha, args.transposed, args.vectorize, args.tile_size_x, args.tile_size_y
     )
     test_column_major_non_square_keeps_the_blas_extents()
+    test_pure_with_a_register_vector()
+    test_blas_gemv_guards_an_extent_that_can_be_empty()
+    test_blas_gemv_leaves_a_provably_nonempty_extent_a_bare_call()
+    test_blas_gemv_empty_contraction_writes_the_output()
     test_blas_gemv_empty_contraction_never_reads_y()
+    test_blas_gemv_nonempty_contraction_still_computes_the_product()
     test_pure_float_zero_beta_never_reads_y()
     test_pure_gemv_scales_by_a_symbolic_expression()

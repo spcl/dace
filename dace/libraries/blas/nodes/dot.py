@@ -18,21 +18,8 @@ from dace.libraries.standard.block_reduce import (
     block_reduce_code,
 )
 from dace.libraries.standard.environments.cuda import CUDA
-from dace.ordered import OrderedSet
 from dace.sdfg.symbol_repo import declare_parent_symbols
 from dace.transformation.transformation import ExpandTransformation
-
-
-def cblas_has_dot(dtype) -> bool:
-    """Whether ``cblas_?dot`` exists for ``dtype``: complex data returns through ``?dotu`` / ``?dotc`` and there is no
-    half precision."""
-    return dtype in (dtypes.float32, dtypes.float64)
-
-
-def cublas_has_dot(dtype, accumulator_type) -> bool:
-    """Whether the cuBLAS dot call this expansion emits exists: ``?dot`` for the real types, ``DotEx`` for half
-    precision, which needs an accumulator type."""
-    return cblas_has_dot(dtype) or (dtype == dtypes.float16 and accumulator_type is not None)
 
 
 def pure_dot_sdfg(node, parent_state, parent_sdfg, n=None):
@@ -84,20 +71,10 @@ class ExpandDotPure(ExpandTransformation):
         init_state = sdfg.add_state(node.label + "_initstate")
         state = sdfg.add_state_after(init_state, node.label + "_state")
 
-        if dace.dtypes.can_access(dace.dtypes.ScheduleType.CPU_Multicore, sdfg.arrays["_result"].storage):
-            # A bare tasklet: a one-iteration map would fork a thread team to write a single scalar
-            init_tasklet = init_state.add_tasklet("_dot_init", {}, {"_out"}, "_out = 0")
-            init_state.add_edge(init_tasklet, "_out", init_state.add_write("_result"), None, dace.Memlet("_result[0]"))
-        else:
-            # A result in device memory is initialized by a one-iteration map, which is scheduled on the device
-            init_state.add_mapped_tasklet(
-                "_dot_init",
-                {"__i_unused": "0:1"},
-                {},
-                "_out = 0",
-                {"_out": dace.Memlet("_result[0]")},
-                external_edges=True,
-            )
+        # Initialization map
+        init_state.add_mapped_tasklet(
+            "_i_dotnit", {"__i_unused": "0:1"}, {}, "_out = 0", {"_out": dace.Memlet("_result[0]")}, external_edges=True
+        )
 
         # Multiplication map
         state.add_mapped_tasklet(
@@ -214,20 +191,18 @@ class ExpandDotOpenBLAS(ExpandTransformation):
         dtype = desc_x.dtype.base_type
         veclen = desc_x.dtype.veclen
 
-        # This expansion emits ?dotu only
-        if node.conjugate and desc_x.dtype.is_complex():
-            return ExpandDotPure.delegate(node, parent_state, parent_sdfg, n, **kwargs)
-        if not cblas_has_dot(dtype):
+        # There is no ?dot for complex data, which returns through ?dotu and ?dotc, nor for half precision
+        if desc_x.dtype.is_complex() or dtype == dace.dtypes.float16:
             warnings.warn(f"Dot {node.label}: cblas has no ?dot for {dtype}, using the pure expansion")
-            return ExpandDotPure.delegate(node, parent_state, parent_sdfg, n, **kwargs)
-        func = blas_helpers.cublas_type_metadata(dtype)[0].lower() + "dot"
+            return ExpandDotPure.expansion(node, parent_state, parent_sdfg, n, **kwargs)
 
-        if node.accumulator_type is not None:
-            warnings.warn(
-                f"Dot {node.label}: cblas has no mixed-precision dot (accumulator_type={node.accumulator_type}), "
-                "using the pure expansion"
-            )
-            return ExpandDotPure.delegate(node, parent_state, parent_sdfg, n, **kwargs)
+        try:
+            func, _, _ = blas_helpers.cublas_type_metadata(dtype)
+        except TypeError as ex:
+            warnings.warn(f"{ex}. Falling back to pure expansion")
+            return ExpandDotPure.expansion(node, parent_state, parent_sdfg, n, **kwargs)
+
+        func = func.lower() + "dot"
 
         n = n or node.n or sz
         if veclen != 1:
@@ -261,13 +236,16 @@ class ExpandDotCuBLAS(ExpandTransformation):
         dtype = desc_x.dtype.base_type
         veclen = desc_x.dtype.veclen
 
-        # This expansion emits ?dotu only
-        if node.conjugate and desc_x.dtype.is_complex():
-            return ExpandDotPure.delegate(node, parent_state, parent_sdfg, n, **kwargs)
-        if not cublas_has_dot(dtype, node.accumulator_type):
+        # There is no ?dot for complex data, which returns through ?dotu and ?dotc, nor for half precision
+        if desc_x.dtype.is_complex() or dtype == dace.dtypes.float16:
             warnings.warn(f"Dot {node.label}: cuBLAS has no ?dot for {dtype}, using the pure expansion")
-            return ExpandDotPure.delegate(node, parent_state, parent_sdfg, n, **kwargs)
-        func = blas_helpers.cublas_type_metadata(dtype)[0]
+            return ExpandDotPure.expansion(node, parent_state, parent_sdfg, n, **kwargs)
+
+        try:
+            func, _, _ = blas_helpers.cublas_type_metadata(dtype)
+        except TypeError as ex:
+            warnings.warn(f"{ex}. Falling back to pure expansion")
+            return ExpandDotPure.expansion(node, parent_state, parent_sdfg, n, **kwargs)
         func = func + "dot"
 
         n = n or node.n or sz
@@ -340,7 +318,7 @@ class Dot(dace.sdfg.nodes.LibraryNode):
     )
 
     def __init__(self, name, n=None, accumulator_type=None, conjugate=False, **kwargs):
-        super().__init__(name, inputs=OrderedSet(("_x", "_y")), outputs={"_result"}, **kwargs)
+        super().__init__(name, inputs={"_x", "_y"}, outputs={"_result"}, **kwargs)
         self.n = n
         self.accumulator_type = accumulator_type
         self.conjugate = conjugate
@@ -391,7 +369,7 @@ class Dot(dace.sdfg.nodes.LibraryNode):
         stride_x = blas_helpers.stepped_strides(desc_x, in_memlets[0].subset)[sqdims1[0]]
         stride_y = blas_helpers.stepped_strides(desc_y, in_memlets[1].subset)[sqdims2[0]]
         n = squeezed1.num_elements()
-        if symbolic.inequal_symbols(squeezed1.num_elements(), squeezed2.num_elements()):
+        if squeezed1.num_elements() != squeezed2.num_elements():
             raise ValueError("Size mismatch in inputs")
 
         return (desc_x, stride_x), (desc_y, stride_y), desc_res, n

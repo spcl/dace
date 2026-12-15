@@ -12,7 +12,6 @@ from dace.frontend.common import op_repository as oprepo
 from dace.libraries import hip_dialect
 from dace.libraries.blas import blas_helpers, block, environments
 from dace.libraries.standard.environments.cuda import CUDA
-from dace.ordered import OrderedSet
 from dace.transformation.transformation import ExpandTransformation
 
 
@@ -226,7 +225,7 @@ class Axpy(dace.sdfg.nodes.LibraryNode):
     n = dace.properties.SymbolicProperty(allow_none=False, default=dace.symbolic.symbol("n"), category="Semantics")
 
     def __init__(self, name, a=None, n=None, *args, **kwargs):
-        super().__init__(name, *args, inputs=OrderedSet(("_x", "_y")), outputs={"_res"}, **kwargs)
+        super().__init__(name, *args, inputs={"_x", "_y"}, outputs={"_res"}, **kwargs)
         self.a = dace.symbolic.symbol("a") if a is None else blas_helpers.real_scale(a)
         self.n = n or dace.symbolic.symbol("n")
 

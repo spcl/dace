@@ -69,7 +69,7 @@ def syrk_call(node, state, sdfg, environment=None) -> SDFG:
     else:
         layout = blas_helpers.matrix_layout(a, c)
     if layout is None or prefix is None:
-        return ExpandSyrkPure.delegate(node, state, sdfg)
+        return ExpandSyrkPure.expansion(node, state, sdfg)
     lda, ldc = layout.leading
     k = a.shape[0 if node.transA else 1]
     if environment is not None:

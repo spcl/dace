@@ -9,10 +9,7 @@ from .batched_matmul import BatchedMatMul
 from .axpy import Axpy
 from .einsum import Einsum
 
-# BLAS Level-1 additions.
 from .scal import Scal
-
-# BLAS Level-2 additions.
 from .symv import Symv
 from .symm import Symm
 from .syrk import Syrk

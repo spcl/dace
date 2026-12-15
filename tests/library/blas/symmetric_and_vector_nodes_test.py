@@ -239,27 +239,6 @@ def test_syrk(implementation, order, transposed, upper):
 
 @pytest.mark.parametrize("implementation", IMPLEMENTATIONS)
 @pytest.mark.parametrize("order", ["C", "F"])
-@pytest.mark.parametrize("transposed,upper", [(False, False), (True, True)])
-def test_syr2k(implementation, order, transposed, upper):
-    n, k = 5, 3
-    shape = (k, n) if transposed else (n, k)
-    a, b, c = matrix(shape, order), matrix(shape, order), matrix((n, n), order)
-    out = np.zeros((n, n), order=order)
-    node = Syr2k("syr2k", uplo=upper, transA=transposed, alpha=2.0, beta=0.5)
-    run(
-        f"syr2k_{order}_{transposed}_{upper}",
-        node,
-        implementation,
-        {"_A": ("A", a), "_B": ("B", b), "_Cin": ("C", c)},
-        {"_Cout": ("out", out)},
-    )
-    full = 2.0 * (a.T @ b + b.T @ a if transposed else a @ b.T + b @ a.T) + 0.5 * c
-    referenced = np.triu(np.ones((n, n), bool)) if upper else np.tril(np.ones((n, n), bool))
-    np.testing.assert_allclose(out, np.where(referenced, full, c))
-
-
-@pytest.mark.parametrize("implementation", IMPLEMENTATIONS)
-@pytest.mark.parametrize("order", ["C", "F"])
 def test_complex_ger_does_not_conjugate(implementation, order):
     """``Ger`` is ``A + alpha x y^T``: the complex routine is ``?geru``, not the conjugating ``?gerc``."""
     a = np.asarray(matrix((5, 4), order) + 1j * matrix((5, 4), order), order=order)
@@ -341,10 +320,7 @@ def test_vendor_call_prints_a_symbolic_extent_as_cpp(implementation):
 
 def copy_states(sdfg: dace.SDFG) -> list[str]:
     return [
-        state.label
-        for nested in sdfg.all_sdfgs_recursive()
-        for state in nested.states()
-        if state.label.endswith("_copy")
+        n.label for n, _ in sdfg.all_nodes_recursive() if isinstance(n, dace.SDFGState) and n.label.endswith("_copy")
     ]
 
 
@@ -518,6 +494,27 @@ def test_pure_ger_updates_only_its_subset(order):
     np.testing.assert_allclose(res, expected)
 
 
+@pytest.mark.parametrize("implementation", IMPLEMENTATIONS)
+@pytest.mark.parametrize("order", ["C", "F"])
+@pytest.mark.parametrize("transposed,upper", [(False, False), (True, True)])
+def test_syr2k(implementation, order, transposed, upper):
+    n, k = 5, 3
+    shape = (k, n) if transposed else (n, k)
+    a, b, c = matrix(shape, order), matrix(shape, order), matrix((n, n), order)
+    out = np.zeros((n, n), order=order)
+    node = Syr2k("syr2k", uplo=upper, transA=transposed, alpha=2.0, beta=0.5)
+    run(
+        f"syr2k_{order}_{transposed}_{upper}",
+        node,
+        implementation,
+        {"_A": ("A", a), "_B": ("B", b), "_Cin": ("C", c)},
+        {"_Cout": ("out", out)},
+    )
+    full = 2.0 * (a.T @ b + b.T @ a if transposed else a @ b.T + b @ a.T) + 0.5 * c
+    referenced = np.triu(np.ones((n, n), bool)) if upper else np.tril(np.ones((n, n), bool))
+    np.testing.assert_allclose(out, np.where(referenced, full, c))
+
+
 if __name__ == "__main__":
     for implementation in ("pure", "OpenBLAS"):
         test_scal(implementation)
@@ -531,6 +528,7 @@ if __name__ == "__main__":
             for flag, upper in ((False, False), (True, True)):
                 test_symm(implementation, order, flag, upper)
                 test_syrk(implementation, order, flag, upper)
+                test_syr2k(implementation, order, flag, upper)
             test_ger_of_a_single_row_or_column(implementation, order, (4, 1))
             test_ger_of_a_single_row_or_column(implementation, order, (1, 4))
             test_symm_of_a_single_column_next_to_a_full_matrix(implementation, order)

@@ -54,7 +54,7 @@ def ger_call(node, state, sdfg, environment=None) -> SDFG:
         return ger_gpu_call(node, state, sdfg, environment, layout, res, x, y)
     layout = blas_helpers.matrix_layout(res)
     if layout is None or prefix is None:
-        return ExpandGerPure.delegate(node, state, sdfg)
+        return ExpandGerPure.expansion(node, state, sdfg)
     routine = f"{prefix}geru" if res.desc.dtype.is_complex() else f"{prefix}ger"
     scalars, arg = blas_helpers.scalar_arguments(res.desc.dtype, **blas_helpers.scales(node, alpha=node.alpha))
     order = "CblasRowMajor" if layout.row_major else "CblasColMajor"
@@ -172,7 +172,7 @@ class Ger(LibraryNode):
         size_y = None
         for _, _, _, dst_conn, memlet in state.in_edges(self):
             if dst_conn == "_A":
-                size_a = blas_helpers.matrix_view(memlet.subset)[0]
+                size_a, _ = blas_helpers.matrix_view(memlet.subset)
                 desc_a = sdfg.arrays[memlet.data]
             if dst_conn == "_x":
                 subset = copy.deepcopy(memlet.subset)
@@ -211,7 +211,7 @@ class Ger(LibraryNode):
         blas_helpers.reject_overlapping_output(self, state, "_res", accumulator="_A")
         out_memlet = out_edges[0].data
 
-        size_out = blas_helpers.matrix_view(out_memlet.subset)[0]
+        size_out, _ = blas_helpers.matrix_view(out_memlet.subset)
 
         if len(size_out) != 2 or not blas_helpers.extents_agree(size_out, size_a):
             raise ValueError("Output matrix must match input matrix a and outer product x*yT.")

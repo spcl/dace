@@ -21,9 +21,9 @@ def vendor_expansions(node_name: str, call: Callable) -> dict[str, type[ExpandTr
     expansions = {}
     for implementation, (environment, gpu) in backends.items():
 
-        def expansion(node, parent_state, parent_sdfg, *, bound_environment=environment if gpu else None, **kwargs):
+        def expansion(node, parent_state, parent_sdfg, *, _environment=environment if gpu else None, **kwargs):
             node.validate(parent_sdfg, parent_state)
-            return call(node, parent_state, parent_sdfg, bound_environment)
+            return call(node, parent_state, parent_sdfg, _environment)
 
         name = f"Expand{node_name}{implementation[0].upper()}{implementation[1:]}"
         attributes = {

@@ -3,7 +3,7 @@
 
 #include <hip/hip_runtime.h>
 #include <hip/hip_fp16.h>  // for __float2half
-// hipComplex / hipDoubleComplex are the default (HIPBLAS_V2) from ROCm 7, the oldest ROCm DaCe accepts.
+#define HIPBLAS_V2  // hipComplex / hipDoubleComplex
 #if __has_include(<hipblas/hipblas.h>)
 #include <hipblas/hipblas.h>
 #else
@@ -161,7 +161,7 @@ class HipblasHandle {
 
   hipblasHandle_t& Get() {
     if (!handle_) {
-      hipblasHandle_t handle = CreateHipblasHandle();
+      auto handle = CreateHipblasHandle();
       hipblasSetPointerMode(handle, HIPBLAS_POINTER_MODE_DEVICE);
       handle_ = handle;
     }

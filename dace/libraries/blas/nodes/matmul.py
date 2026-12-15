@@ -6,15 +6,7 @@ from typing import Any
 
 import dace
 from dace import properties, symbolic
-from dace.libraries.blas.blas_helpers import (
-    collapsed_matrix,
-    get_gemm_opts,
-    matrix_view,
-    packed_unit_extent,
-    stepped_strides,
-)
-from dace.libraries.blas.nodes.dot import Dot
-from dace.ordered import OrderedSet
+from dace.libraries.blas.blas_helpers import collapsed_matrix, matrix_view, stepped_strides
 
 
 def _matrix_subset_size(subset):
@@ -230,6 +222,7 @@ def _get_codegen_gemm_opts(node, state, sdfg, adesc, bdesc, cdesc, alpha, beta, 
     """Get option map for GEMM code generation (with column-major order)."""
     # Avoid import loops
     from dace.codegen.common import sym2cpp
+    from dace.libraries.blas.blas_helpers import get_gemm_opts, packed_unit_extent
     from dace.libraries.blas.nodes.batched_matmul import BatchedMatMul
 
     if not isinstance(node, BatchedMatMul):
@@ -319,6 +312,7 @@ def specialization(a, b, c) -> str | None:
 def specialized_type(node, state, sdfg) -> type | None:
     """The library node class :class:`SpecializeMatMul` lowers ``node`` to."""
     from dace.libraries.blas.nodes.batched_matmul import BatchedMatMul
+    from dace.libraries.blas.nodes.dot import Dot
     from dace.libraries.blas.nodes.gemm import Gemm
     from dace.libraries.blas.nodes.gemv import Gemv
 
@@ -451,6 +445,6 @@ class MatMul(dace.sdfg.nodes.LibraryNode):
     def __init__(self, name, location=None, alpha=1, beta=0, transA=False, transB=False):
         self.alpha = alpha
         self.beta = beta
-        self.transA = bool(transA)
-        self.transB = bool(transB)
-        super().__init__(name, location=location, inputs=OrderedSet(("_a", "_b")), outputs={"_c"})
+        self.transA = transA
+        self.transB = transB
+        super().__init__(name, location=location, inputs={"_a", "_b"}, outputs={"_c"})

@@ -27,9 +27,9 @@ def scaled_sdfg(name: str, node, inputs: dict, outputs: dict, implementation: st
             sdfg.add_array(array_name, list(value.shape), Z)
     node.implementation = implementation
     state.add_node(node)
-    for connector, (array_name, array) in inputs.items():
+    for connector, (array_name, _) in inputs.items():
         state.add_edge(state.add_read(array_name), None, node, connector, dace.Memlet(array_name))
-    for connector, (array_name, array) in outputs.items():
+    for connector, (array_name, _) in outputs.items():
         state.add_edge(node, connector, state.add_write(array_name), None, dace.Memlet(array_name))
     for name, value in values.items():
         attribute = "a" if isinstance(node, (Scal, Axpy)) else name
@@ -151,7 +151,7 @@ def test_simplify_keeps_a_wired_symbol():
 def test_replace_reaches_a_wired_symbol():
     sdfg = symbolic_scale_sdfg("replaced_scale")
     sdfg.replace("s", "t")
-    tasklet = next(node for node, parent in sdfg.all_nodes_recursive() if isinstance(node, dace.nodes.Tasklet))
+    tasklet = next(node for node, _ in sdfg.all_nodes_recursive() if isinstance(node, dace.nodes.Tasklet))
     assert tasklet.code.as_string.strip() == "__out = t"
     x, res = np.arange(1.0, 5.0), np.zeros(4)
     sdfg(x=x, res=res)

@@ -1,9 +1,8 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
 """HIP as a dialect of the CUDA libraries.
 
-The GPU library expansions are written against cuBLAS, cuSOLVER, cuTENSOR and cuFFT. hipBLAS, hipSOLVER, hipTensor
-and hipFFT mirror those name for name, so a HIP expansion is the CUDA expansion with its code renamed through the
-tables below, applied in order.
+The GPU library expansions are written against the CUDA libraries, which their HIP counterparts mirror name for name,
+so a HIP expansion is the CUDA expansion with its code renamed through a table such as ``BLAS`` or ``FFT``, applied in order.
 """
 
 import ctypes.util
@@ -49,13 +48,6 @@ SOLVER = {
 }
 
 
-#: cuTENSOR 2 to hipTensor 2.
-TENSOR = {
-    "cutensor": "hiptensor",
-    "CUTENSOR_": "HIPTENSOR_",
-    **RUNTIME,
-}
-
 #: cuFFT to hipFFT: a prefix swap, except the inverse direction.
 FFT = {
     "CUFFT_INVERSE": "HIPFFT_BACKWARD",
@@ -64,12 +56,16 @@ FFT = {
     "cuFFT": "hipFFT",
 }
 
+
 #: The GPU BLAS each GPU solver implementation pairs with, for the transposes around a solver call.
 GPU_SOLVER_BLAS = {"cuSolverDn": "cuBLAS", "hipSolverDn": "hipBLAS"}
 
 
 def rocm_roots() -> list[pathlib.Path]:
-    """The ROCm installation roots: ``ROCM_PATH``, ``HIP_PATH``, then the root of the ``hipcc`` on ``PATH``."""
+    """The ROCm roots: ``ROCM_PATH``, ``HIP_PATH``, then the root of the ``hipcc`` on ``PATH``.
+
+    :return: The roots, in that order.
+    """
     roots = [pathlib.Path(os.environ[v]) for v in ("ROCM_PATH", "HIP_PATH") if os.environ.get(v)]
     hipcc = shutil.which("hipcc")
     if hipcc is not None:
@@ -114,8 +110,11 @@ def require_rocm(library: str) -> None:
 
 
 def find_rocm_library(name: str) -> str | None:
-    """The path of ROCm library ``name`` (``hipblas``): the loader's search first, then each ROCm root, whose
-    ``lib`` directory the loader rarely lists."""
+    """The path of a ROCm library: the loader's search first, then each ROCm root's ``lib``.
+
+    :param name: The library name, e.g. ``hipblas``.
+    :return: The path, or ``None``.
+    """
     found = ctypes.util.find_library(name)
     if found is not None:
         return found

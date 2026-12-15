@@ -19,13 +19,13 @@ CUDA_NAMES = re.compile(
 
 def code_of(sdfg: dace.SDFG) -> str:
     sdfg.expand_library_nodes()
-    return "\n".join(t.code.as_string for t, parent in sdfg.all_nodes_recursive() if isinstance(t, dace.nodes.Tasklet))
+    return "\n".join(t.code.as_string for t, _ in sdfg.all_nodes_recursive() if isinstance(t, dace.nodes.Tasklet))
 
 
 def environments_of(sdfg: dace.SDFG) -> set[str]:
     return {
         env
-        for t, parent in sdfg.all_nodes_recursive()
+        for t, _ in sdfg.all_nodes_recursive()
         if isinstance(t, (dace.nodes.CodeNode, dace.nodes.LibraryNode))
         for env in t.environments or ()
     }
@@ -39,9 +39,9 @@ def connect(node, inputs: dict, outputs: dict, implementation: str) -> dace.SDFG
             sdfg.add_array(name, shape, dtype, dace.StorageType.GPU_Global)
     node.implementation = implementation
     state.add_node(node)
-    for conn, (name, shape, value) in inputs.items():
+    for conn, (name, shape, _) in inputs.items():
         state.add_edge(state.add_read(name), None, node, conn, dace.Memlet.from_array(name, sdfg.arrays[name]))
-    for conn, (name, shape, value) in outputs.items():
+    for conn, (name, shape, _) in outputs.items():
         state.add_edge(node, conn, state.add_write(name), None, dace.Memlet.from_array(name, sdfg.arrays[name]))
     return sdfg
 

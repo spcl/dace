@@ -93,7 +93,7 @@ def symv_call(node, state, sdfg, environment=None) -> SDFG:
     layout = blas_helpers.matrix_layout(a)
     # CBLAS has no complex symv
     if layout is None or prefix is None or a.desc.dtype.is_complex():
-        return ExpandSymvPure.delegate(node, state, sdfg)
+        return ExpandSymvPure.expansion(node, state, sdfg)
     values = blas_helpers.scales(node, alpha=node.alpha, beta=node.beta)
     scalars, arg = blas_helpers.scalar_arguments(a.desc.dtype, **values)
     order = "CblasRowMajor" if layout.row_major else "CblasColMajor"

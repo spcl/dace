@@ -111,7 +111,7 @@ def test_a_gpu_copy_moves_each_operand_s_window(a_shape, a_subset, b_shape, out_
 
     sdfg.expand_library_nodes(recursive=False)
 
-    nested = next(node for node, parent in sdfg.all_nodes_recursive() if isinstance(node, dace.nodes.NestedSDFG)).sdfg
+    nested = next(node for node, _ in sdfg.all_nodes_recursive() if isinstance(node, dace.nodes.NestedSDFG)).sdfg
     expected = int(np.prod(out_shape))
     assert nested.arrays["_a"].total_size == expected
     copies = [e for s in nested.states() for e in s.edges() if e.src.label == "_a" and e.dst.label == "_a_gpu"]
@@ -145,3 +145,5 @@ if __name__ == "__main__":
     test_a_one_element_operand_reaches_blas_as_a_pointer()
     test_a_gpu_copy_moves_each_operand_s_window([4, 3], "2:4, 0:3", [3, 3], [2, 3])
     test_a_gpu_copy_moves_each_operand_s_window([4, 3, 2, 2], "0:4, 0:3, 1, 1", [3, 3], [4, 3])
+    for implementation in ("pure", "OpenBLAS"):
+        test_an_n_d_box_is_read_as_the_matrix_of_its_split(implementation)

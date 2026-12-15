@@ -26,7 +26,6 @@ from dace.libraries.blas.blas_helpers import (
 )
 from dace.libraries.blas.nodes.matmul import _get_batchmm_opts, _get_codegen_gemm_opts, _get_matmul_operands
 from dace.libraries.standard.environments.cuda import CUDA
-from dace.ordered import OrderedSet
 from dace.sdfg.symbol_repo import declare_parent_symbols
 from dace.symbolic import equal, equal_valued, is_small_extent, symstr
 from dace.transformation import helpers as xfh
@@ -1039,7 +1038,7 @@ class BatchedMatMul(dace.sdfg.nodes.LibraryNode):
     default_implementation = None
 
     def __init__(self, name, location=None):
-        super().__init__(name, location=location, inputs=OrderedSet(("_a", "_b")), outputs={"_c"})
+        super().__init__(name, location=location, inputs={"_a", "_b"}, outputs={"_c"})
 
     def vector_rank(self, state) -> int:
         """The rank of each product: 2 for matrices; 1 for a ``[B, M]`` output, a stack of matrix-vector products

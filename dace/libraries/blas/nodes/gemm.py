@@ -755,10 +755,9 @@ class ExpandGemmOpenBLAS(ExpandTransformation):
     @staticmethod
     def expansion(node, state, sdfg):
         node.validate(sdfg, state)
-        adata, bdata, cdata = _get_matmul_operands(node, state, sdfg)
-        adesc, bdesc = adata[1], bdata[1]
+        (_, adesc, _, _, _, _), (_, bdesc, _, _, _, _), cdata = _get_matmul_operands(node, state, sdfg)
         # BLAS has no such type, or writes along one unit stride and a dense copy would have to read back C for beta
-        cshape, cstrides = _matrix_operand(cdata)[2:]
+        _, _, cshape, cstrides = _matrix_operand(cdata)
         if blas_prefix(adesc.dtype.base_type) is None or 1 not in packed_unit_extent(cshape, cstrides)[-2:]:
             return ExpandGemmPure.make_sdfg(node, state, sdfg)
         dtype = adesc.dtype.base_type

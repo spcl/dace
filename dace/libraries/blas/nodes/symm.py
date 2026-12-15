@@ -65,7 +65,7 @@ def symm_call(node, state, sdfg, environment=None) -> SDFG:
     else:
         layout = blas_helpers.matrix_layout(a, b, c)
     if layout is None or prefix is None:
-        return ExpandSymmPure.delegate(node, state, sdfg)
+        return ExpandSymmPure.expansion(node, state, sdfg)
     (m, n), (lda, ldb, ldc) = c.shape, layout.leading
     if environment is not None:
         # Row-major C = A B is column-major C^T = B^T A^T = B^T A: the side and the stored triangle flip, the

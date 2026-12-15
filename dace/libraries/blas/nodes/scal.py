@@ -38,14 +38,14 @@ def scal_call(node, state, sdfg, environment=None) -> SDFG:
     if environment is not None:
         gpu = blas_helpers.cublas_dtype(dtype)
         if gpu is None:
-            return ExpandScalPure.delegate(node, state, sdfg)
+            return ExpandScalPure.expansion(node, state, sdfg)
         scalars, arg = blas_helpers.cublas_scalar_pointers(gpu, dtype, **blas_helpers.scales(node, alpha=node.a))
         call = f"{gpu.routine('scal')}({blas_helpers.CUBLAS_HANDLE}, {sym2cpp(x.shape[0])}, {arg['alpha']}, {gpu.pointer('__res')}, {sym2cpp(res.strides[0])})"
         code = blas_helpers.cublas_call_code(environment, node, scalars, call)
         return blas_helpers.in_place_call(node, state, sdfg, "_x", "_res", code)
     prefix = blas_helpers.blas_prefix(dtype)
     if prefix is None:
-        return ExpandScalPure.delegate(node, state, sdfg)
+        return ExpandScalPure.expansion(node, state, sdfg)
     scalars, arg = blas_helpers.scalar_arguments(dtype, **blas_helpers.scales(node, alpha=node.a))
     call = f"cblas_{prefix.lower()}scal({sym2cpp(x.shape[0])}, {arg['alpha']}, __res, {sym2cpp(res.strides[0])});"
     return blas_helpers.in_place_call(node, state, sdfg, "_x", "_res", scalars + call)
@@ -85,6 +85,7 @@ class Scal(nodes.LibraryNode):
         "CUDA (block strided)": ExpandScalCUDABlock,
     }
     default_implementation = None
+    matrix_connectors = ()
 
     a = properties.SymbolicProperty(allow_none=False, default=1, desc="The scaling factor.")
 
