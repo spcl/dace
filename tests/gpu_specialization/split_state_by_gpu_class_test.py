@@ -242,9 +242,15 @@ def test_diamond_cpu_to_gpu_splits_independent_of_edge_order():
         state.add_edge(a, None, t, "x", dace.Memlet("A[0]"))
         state.add_edge(t, "y", b, None, dace.Memlet(f"{mid}[0]"))
         state.add_mapped_tasklet(
-            f"gpu{idx}", {"i": "0:4"}, {"x": dace.Memlet(f"{mid}[i]")}, "y = x * 2",
-            {"y": dace.Memlet("C[i]")}, schedule=dace.ScheduleType.GPU_Device,
-            input_nodes={mid: b}, output_nodes={"C": c}, external_edges=True,
+            f"gpu{idx}",
+            {"i": "0:4"},
+            {"x": dace.Memlet(f"{mid}[i]")},
+            "y = x * 2",
+            {"y": dace.Memlet("C[i]")},
+            schedule=dace.ScheduleType.GPU_Device,
+            input_nodes={mid: b},
+            output_nodes={"C": c},
+            external_edges=True,
         )
 
     assert SplitStateByGPUClass().apply_pass(sdfg, {}) == {"states_split": 1}
@@ -263,13 +269,24 @@ def test_parallel_cpu_branch_placement_is_independent_of_edge_order():
         c1 = s.add_tasklet("cpu1", {"i": dace.float64}, {"ob": dace.float64, "ox": dace.float64}, "ob = i; ox = i")
         s.add_edge(s.add_read("A"), None, c1, "i", dace.Memlet("A[0]"))
         b_node, x_node = s.add_access("B"), s.add_access("X")
-        pairs = [("ox", x_node, "X[0]"), ("ob", b_node, "B[0]")] if reverse_edges else [("ob", b_node, "B[0]"), ("ox", x_node, "X[0]")]
+        pairs = (
+            [("ox", x_node, "X[0]"), ("ob", b_node, "B[0]")]
+            if reverse_edges
+            else [("ob", b_node, "B[0]"), ("ox", x_node, "X[0]")]
+        )
         for conn, dst, mem in pairs:
             s.add_edge(c1, conn, dst, None, dace.Memlet(mem))
         c_node = s.add_access("C")
         s.add_mapped_tasklet(
-            "gm", {"i": "0:4"}, {"ib": dace.Memlet("B[i]")}, "oc = ib", {"oc": dace.Memlet("C[i]")},
-            schedule=dace.ScheduleType.GPU_Device, input_nodes={"B": b_node}, output_nodes={"C": c_node}, external_edges=True,
+            "gm",
+            {"i": "0:4"},
+            {"ib": dace.Memlet("B[i]")},
+            "oc = ib",
+            {"oc": dace.Memlet("C[i]")},
+            schedule=dace.ScheduleType.GPU_Device,
+            input_nodes={"B": b_node},
+            output_nodes={"C": c_node},
+            external_edges=True,
         )
         cmid = s.add_tasklet("cpu_mid", {"ix": dace.float64}, {"oy": dace.float64}, "oy = ix")
         y_node = s.add_access("Y")

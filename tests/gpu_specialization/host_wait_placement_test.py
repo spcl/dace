@@ -228,8 +228,13 @@ def test_early_return_block_after_gpu_work_syncs_before_returning():
     sdfg.add_scalar("early", dace.int32)
     gpu_state = sdfg.add_state("gpu_write", is_start_block=True)
     gpu_state.add_mapped_tasklet(
-        "k", {"i": "0:4"}, {}, "o = i", {"o": dace.Memlet("out[i]")},
-        schedule=dace.ScheduleType.GPU_Device, external_edges=True,
+        "k",
+        {"i": "0:4"},
+        {},
+        "o = i",
+        {"o": dace.Memlet("out[i]")},
+        schedule=dace.ScheduleType.GPU_Device,
+        external_edges=True,
     )
     cond = dace.sdfg.state.ConditionalBlock("if_ret")
     sdfg.add_node(cond)
@@ -255,8 +260,13 @@ def test_conditional_continue_in_gpu_loop_syncs_before_retesting_condition():
     sdfg.add_node(loop, is_start_block=True)
     body = loop.add_state("gpu_body", is_start_block=True)
     body.add_mapped_tasklet(
-        "k", {"j": "0:1"}, {}, "o = 0", {"o": dace.Memlet("flag[j]")},
-        schedule=dace.ScheduleType.GPU_Device, external_edges=True,
+        "k",
+        {"j": "0:1"},
+        {},
+        "o = 0",
+        {"o": dace.Memlet("flag[j]")},
+        schedule=dace.ScheduleType.GPU_Device,
+        external_edges=True,
     )
     cond = dace.sdfg.state.ConditionalBlock("if_cont")
     loop.add_node(cond)
@@ -280,13 +290,22 @@ def test_consecutive_host_reads_of_gpu_output_sync_only_once():
     sdfg.add_array("o2", [4], dace.float64)
     s0 = sdfg.add_state("gpu_write", is_start_block=True)
     s0.add_mapped_tasklet(
-        "k", {"i": "0:4"}, {}, "o = i", {"o": dace.Memlet("h[i]")},
-        schedule=dace.ScheduleType.GPU_Device, external_edges=True,
+        "k",
+        {"i": "0:4"},
+        {},
+        "o = i",
+        {"o": dace.Memlet("h[i]")},
+        schedule=dace.ScheduleType.GPU_Device,
+        external_edges=True,
     )
     s1 = sdfg.add_state_after(s0, "cpu_read1")
-    s1.add_mapped_tasklet("r1", {"i": "0:4"}, {"x": dace.Memlet("h[i]")}, "o = x + 1", {"o": dace.Memlet("o1[i]")}, external_edges=True)
+    s1.add_mapped_tasklet(
+        "r1", {"i": "0:4"}, {"x": dace.Memlet("h[i]")}, "o = x + 1", {"o": dace.Memlet("o1[i]")}, external_edges=True
+    )
     s2 = sdfg.add_state_after(s1, "cpu_read2")
-    s2.add_mapped_tasklet("r2", {"i": "0:4"}, {"x": dace.Memlet("h[i]")}, "o = x + 2", {"o": dace.Memlet("o2[i]")}, external_edges=True)
+    s2.add_mapped_tasklet(
+        "r2", {"i": "0:4"}, {"x": dace.Memlet("h[i]")}, "o = x + 2", {"o": dace.Memlet("o2[i]")}, external_edges=True
+    )
 
     GPUStreamPipeline(AutoGPUStreamScheduler()).apply_pass(sdfg, {})
     sync_blocks = [b for b in sdfg.nodes() if isinstance(b, dace.SDFGState) and stream_syncs(b)]
@@ -299,7 +318,9 @@ def test_pure_cpu_sdfg_does_not_allocate_zero_length_gpu_streams():
     sdfg = dace.SDFG("pure_cpu_no_streams")
     sdfg.add_array("A", [4], dace.float64)
     s = sdfg.add_state("s", is_start_block=True)
-    s.add_mapped_tasklet("t", {"i": "0:4"}, {"x": dace.Memlet("A[i]")}, "o = x + 1", {"o": dace.Memlet("A[i]")}, external_edges=True)
+    s.add_mapped_tasklet(
+        "t", {"i": "0:4"}, {"x": dace.Memlet("A[i]")}, "o = x + 1", {"o": dace.Memlet("A[i]")}, external_edges=True
+    )
 
     GPUStreamPipeline(AutoGPUStreamScheduler()).apply_pass(sdfg, {})
     assert "gpu_streams" not in sdfg.arrays

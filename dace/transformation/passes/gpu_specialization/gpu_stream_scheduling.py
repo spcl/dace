@@ -510,7 +510,11 @@ class AutoGPUStreamScheduler(GPUStreamSchedulingStrategy):
         for region in level.all_control_flow_regions(recursive=True):
             if region.sdfg is not level:
                 continue  # a deeper SDFG is a level of its own, or device code
-            starts = [region.start_block] if region.start_block is not None and region.start_block in region.nodes() else None
+            starts = (
+                [region.start_block]
+                if region.start_block is not None and region.start_block in region.nodes()
+                else None
+            )
             ordered_nodes = list(dfs_topological_sort(region, sources=starts))
             ordered_edges = [e for n in ordered_nodes for e in region.out_edges(n)]
             seen_edges = set(ordered_edges)
