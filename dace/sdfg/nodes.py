@@ -1503,16 +1503,6 @@ class Map:
         serialize_if=lambda m: m.omp_nowait,
     )
 
-    kernel_handle = Property(
-        dtype=str,
-        default=None,
-        allow_none=True,
-        category="Code Generation",
-        desc="Names the kernel for host code that must query it before the launch: a cooperative kernel with a "
-        "handle gets a host function __dace_persistent_blocks_<handle> returning how many blocks fit the device",
-        serialize_if=lambda m: m.kernel_handle is not None,
-    )
-
     def __init__(
         self,
         label,

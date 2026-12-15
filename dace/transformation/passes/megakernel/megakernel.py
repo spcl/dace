@@ -149,11 +149,11 @@ def launch_cooperatively(host: SDFGState, node: nodes.NestedSDFG, handle: str, b
     size.add_edge(sizing, NBLK_CONNECTOR, size.add_write(nblk_data), None, Memlet(f"{nblk_data}[0]"))
     region.out_edges(size)[0].data.assignments[nblk] = nblk_data
 
+    # The kernel map's label is the handle the sizing names
     entry, exit_ = host.add_map(
         handle, {THREAD_INDEX: f"0:{nblk}*{block_size}"}, schedule=dtypes.ScheduleType.GPU_Device
     )
     entry.map.gpu_block_size = [block_size, 1, 1]
-    entry.map.kernel_handle = handle
     for sym in (THREAD_INDEX, THREAD_COUNT):
         node.sdfg.add_symbol(sym, dtypes.int64)
     node.symbol_mapping[THREAD_INDEX] = THREAD_INDEX

@@ -177,7 +177,6 @@ def cooperative_counter() -> dace.SDFG:
     run = sdfg.add_state_after(size, "run")
     entry, exit_ = run.add_map("counter", {"w": "0:nblk*256"}, schedule=dace.ScheduleType.GPU_Device)
     entry.map.gpu_block_size = [256, 1, 1]
-    entry.map.kernel_handle = "counter"
     entry.add_in_connector("nblk")
     run.add_edge(run.add_read("nblk"), None, entry, "nblk", dace.Memlet("nblk[0]"))
     task = run.add_tasklet("one", {}, {"c"}, "c = 1")
@@ -194,10 +193,18 @@ def test_the_cooperative_launch_survives_serialization():
     sdfg = cooperative_counter()
     loaded = dace.SDFG.from_json(sdfg.to_json())
     kernel, state = next((n, st) for n, st in loaded.all_nodes_recursive() if isinstance(n, dace.nodes.MapEntry))
-    assert has_grid_sync(state, kernel) and kernel.map.kernel_handle == "counter"
+    assert has_grid_sync(state, kernel) and kernel.map.label == "counter"
     plain = dace.nodes.Map("plain", ["i"], dace.subsets.Range.from_string("0:4"))
     serialized = dace.serialize.all_properties_to_json(plain)
     assert not {"cooperative", "explicit_sync", "kernel_handle"} & serialized.keys()
+
+
+def test_a_sizing_that_names_no_kernel_map_is_refused():
+    sdfg = cooperative_counter()
+    sizing = next(n for n, state in sdfg.all_nodes_recursive() if isinstance(n, ComputePersistentKernelRange))
+    sizing.kernel_handle = "elsewhere"
+    with pytest.raises(dace.sdfg.InvalidSDFGError, match="no kernel map is labeled elsewhere"):
+        sdfg.validate()
 
 
 def test_a_cooperative_kernel_launches_cooperatively_and_sizes_its_grid():
@@ -947,6 +954,7 @@ if __name__ == "__main__":
     test_a_loop_that_breaks_still_finds_its_kernel()
     test_a_loop_whose_condition_reads_data_keeps_only_its_body()
     test_the_cooperative_launch_survives_serialization()
+    test_a_sizing_that_names_no_kernel_map_is_refused()
     test_a_cooperative_kernel_launches_cooperatively_and_sizes_its_grid()
     test_the_sized_grid_runs_every_block_at_once()
     test_grid_syncs_separate_exactly_the_dependent_stages(straight, [("A", "A"), ("B", "B")], ["stage", "stage"])

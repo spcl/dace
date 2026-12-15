@@ -230,9 +230,6 @@ class AddThreadBlockMap(transformation.SingleStateTransformation):
         # Instrumentation times the kernel: it moves to the kernel map, the thread-block map is not timed on its own.
         new_kernel_entry.map.instrument = kernel_map_entry.map.instrument
         kernel_map_entry.map.instrument = dtypes.InstrumentationType.No_Instrumentation
-        # The launch is the kernel's: its handle moves to the kernel map
-        new_kernel_entry.map.kernel_handle = kernel_map_entry.map.kernel_handle
-        kernel_map_entry.map.kernel_handle = None
 
     def preprocess_default_dims(self):
         """

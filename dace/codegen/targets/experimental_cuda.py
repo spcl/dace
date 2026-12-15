@@ -403,9 +403,9 @@ class ExperimentalCUDACodeGen(TargetCodeGenerator):
             state_id,
             scope_entry,
         )
-        if scope_entry in self.cooperative_kernels and scope_entry.map.kernel_handle is not None:
+        if scope_entry in self.cooperative_kernels:
             function_stream.write(
-                f"DACE_EXPORTED int {persistent_blocks_name(scope_entry.map.kernel_handle)}({self.state_param()});\n",
+                f"DACE_EXPORTED int {persistent_blocks_name(scope_entry.map.label)}({self.state_param()});\n",
                 cfg,
                 state_id,
                 scope_entry,
@@ -555,7 +555,7 @@ class ExperimentalCUDACodeGen(TargetCodeGenerator):
         self._localcode.write(generate_sync_debug_call())
 
         self._localcode.write("}", cfg, state_id, scope_entry)
-        if scope_entry in self.cooperative_kernels and scope_entry.map.kernel_handle is not None:
+        if scope_entry in self.cooperative_kernels:
             self._localcode.write(
                 persistent_blocks_function(
                     kernel_name, scope_entry, block_dims, dynsmem_size, self.backend, self.state_param()
@@ -1502,7 +1502,8 @@ class KernelSpec:
 
 
 def persistent_blocks_name(handle: str) -> str:
-    """The host function returning how many blocks of the cooperative kernel named ``handle`` fit the device."""
+    """The host function returning how many blocks of the cooperative kernel whose map is labeled ``handle`` fit the
+    device (:class:`~dace.libraries.standard.nodes.ComputePersistentKernelRange` names it)."""
     return f"__dace_persistent_blocks_{handle}"
 
 
@@ -1519,7 +1520,7 @@ def persistent_blocks_function(
     sm_attribute = "hipDeviceAttributeMultiprocessorCount" if backend == "hip" else "cudaDevAttrMultiProcessorCount"
     fraction = Config.get("compiler", "cuda", "persistent_map_SM_fraction")
     occupancy = Config.get("compiler", "cuda", "persistent_map_occupancy")
-    name = persistent_blocks_name(kernel_entry.map.kernel_handle)
+    name = persistent_blocks_name(kernel_entry.map.label)
     return f"""
 DACE_EXPORTED int {name}({state_param});
 int {name}({state_param})
