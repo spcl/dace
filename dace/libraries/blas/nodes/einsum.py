@@ -5,7 +5,6 @@ General purpose Einstein sum (einsum) library node.
 Specialization expansions of this node convert it to fast BLAS operations (e.g., matrix multiplications) if possible.
 """
 
-from copy import deepcopy
 from math import prod
 
 from dace import SDFG, Memlet, SDFGState, dtypes, library, nodes, properties, symbolic
@@ -138,6 +137,38 @@ class Einsum(nodes.LibraryNode):
         category="Semantics", desc="The coefficient to multiply the inputs with", default=1.0
     )
 
+    operand_subsets = "squeeze"
+
+    #: The dimensions of each operand's memlet subset that are the dimensions of its subscript term, where a View
+    #: that dropped a unit dimension was removed. A connector missing from it keeps the dimensions of extent other
+    #: than 1.
+    kept_dimensions = properties.DictProperty(
+        str, list, default={}, category="Semantics", desc="Dimensions of each operand's subset that its term names"
+    )
+
+    def rebind_operand(self, connector: str, dims: list[int]) -> None:
+        self.kept_dimensions = {**self.kept_dimensions, connector: dims}
+
+    def term_of(self, connector: str) -> str:
+        """The subscript term of the operand on ``connector``: the inputs by sorted connector name, then the output."""
+        parsed = einsum.EinsumParser(self.einsum_str)
+        inputs = sorted(c for c in self.in_connectors if c not in ("_alpha", "_beta"))
+        if connector in inputs:
+            return parsed.inputs[inputs.index(connector)]
+        return parsed.output
+
+    def operand_window(self, connector: str, subset) -> tuple[list, list[int]]:
+        """The extents of the dimensions of ``subset`` the operand on ``connector`` reads, and those dimensions: the
+        ones of extent other than 1 and as many unit ones as its term has letters more."""
+        size = subset.size()
+        dims = self.kept_dimensions.get(connector)
+        if dims is None:
+            units = [i for i, n in enumerate(size) if symbolic.equal(n, 1) is True]
+            moving = [i for i in range(len(size)) if i not in units]
+            fill = units[: max(len(self.term_of(connector)) - len(moving), 0)]
+            dims = sorted(moving + fill) or [0]
+        return [size[d] for d in dims], dims
+
     def folds_onto_output(self) -> bool:
         return self.folds_by_beta(self.beta)
 
@@ -201,20 +232,16 @@ class SpecializeEinsum(xf.ExpandTransformation):
                 coeff_assignments[sym] = f"{e.dst_conn}[0]"
                 continue
             inputs.append(e.dst_conn)
-            insubset = deepcopy(e.data.src_subset)
-            isqdim = insubset.squeeze()
-            size = insubset.size()
-            strides = [s for i, s in enumerate(desc.strides) if i in isqdim]
+            size, isqdim = node.operand_window(e.dst_conn, e.data.src_subset)
+            strides = [desc.strides[i] for i in isqdim]
             in_infos.append((e.dst_conn, size, desc.dtype, strides, desc.storage))
         for e in parent_state.out_edges(node):
             if e.data.is_empty():
                 continue
             output = e.src_conn
             desc = parent_sdfg.arrays[e.data.data]
-            outsubset = deepcopy(e.data.dst_subset)
-            osqdim = outsubset.squeeze()
-            size = outsubset.size()
-            strides = [s for i, s in enumerate(desc.strides) if i in osqdim]
+            size, osqdim = node.operand_window(output, e.data.dst_subset)
+            strides = [desc.strides[i] for i in osqdim]
             out_infos.append((output, size, desc.dtype, strides, desc.storage))
 
         declare_parent_symbols(
@@ -348,9 +375,8 @@ class ExpandEinsumCUDABlock(xf.ExpandTransformation):
         for conn, term in zip(inputs + outputs, parsed.inputs + [parsed.output]):
             edge = next(e for e in parent_state.all_edges(node) if conn in (e.dst_conn, e.src_conn))
             desc = parent_sdfg.arrays[edge.data.data]
-            subset = deepcopy(edge.data.subset)
-            dims = subset.squeeze()
-            shape, strides = subset.size(), [desc.strides[d] * edge.data.subset[d][2] for d in dims]
+            shape, dims = node.operand_window(conn, edge.data.subset)
+            strides = [desc.strides[d] * edge.data.subset[d][2] for d in dims]
             if len(shape) != len(term) or desc.dtype.veclen > 1:
                 return SpecializeEinsum.expansion(node, parent_state, parent_sdfg)
             infos.append((conn, term, shape, strides, desc.dtype, desc.storage))

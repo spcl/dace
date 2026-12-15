@@ -3,7 +3,6 @@
 the device. They live with the linalg tensor libraries, not with ``Einsum`` in BLAS: BLAS importing the linalg
 environments would import linalg's LAPACK-backed nodes while LAPACK, which imports BLAS, is still initializing."""
 
-from copy import deepcopy
 from math import prod
 
 from dace import SDFG, Memlet, SDFGState, dtypes, library, nodes, symbolic
@@ -46,13 +45,12 @@ def contraction_operands(node: Einsum, state: SDFGState, sdfg: SDFG) -> tuple[li
     for conn, term in zip(inputs + [output], terms):
         edge = next(e for e in state.all_edges(node) if conn in (e.dst_conn, e.src_conn))
         desc = sdfg.arrays[edge.data.data]
-        subset = deepcopy(edge.data.subset)
-        dims = subset.squeeze()
+        lens, dims = node.operand_window(conn, edge.data.subset)
         if len(dims) != len(term) or not term:
             return None
         strides = [desc.strides[d] * edge.data.subset[d][2] for d in dims]
         scale = node.alpha if conn == inputs[0] and not symbolic.equal_valued(1, node.alpha) else None
-        operands.append(TBLISOperand(conn, subset.size(), strides, term, node.beta if conn == output else scale))
+        operands.append(TBLISOperand(conn, lens, strides, term, node.beta if conn == output else scale))
         descs.append(desc)
     if len({desc.dtype for desc in descs}) != 1:
         return None

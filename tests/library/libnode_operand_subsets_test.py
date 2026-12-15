@@ -22,6 +22,16 @@ from dace.transformation.passes.remove_views import RemoveViews
 
 N, M = 6, 5
 
+
+def einsum(subscripts: str) -> blas.Einsum:
+    node = blas.Einsum("op")
+    node.einsum_str = subscripts
+    node.add_in_connector("_a")
+    node.add_in_connector("_b")
+    node.add_out_connector("_c")
+    return node
+
+
 #: ``(label, factory, connectors, outputs)``; a connector is ``(shape, backing)``: ``"mat"`` reads the plane ``X[1]`` of
 #: a 3-D array, ``"run"`` the elements ``X[1:1 + n]`` of a vector, ``"window"`` the rows ``X[:, 1:1 + n]`` of a 3-D array, ``"block"`` the rows ``X[1:1 + n]`` of a matrix, ``"vec"`` the column ``X[:, 1]`` of a matrix
 CASES = {
@@ -38,6 +48,21 @@ CASES = {
     "batched_matmul": (
         lambda: blas.BatchedMatMul("op"),
         {"_a": ((2, M, N), "window"), "_b": ((2, N, M), "window"), "_c": ((2, M, M), "window")},
+        {"_c"},
+    ),
+    "einsum": (
+        lambda: einsum("ij,jk->ik"),
+        {"_a": ((M, N), "mat"), "_b": ((N, M), "mat"), "_c": ((M, M), "mat")},
+        {"_c"},
+    ),
+    "einsum_unit_row": (
+        lambda: einsum("ij,jk->ik"),
+        {"_a": ((1, N), "block"), "_b": ((N, M), "mat"), "_c": ((1, M), "block")},
+        {"_c"},
+    ),
+    "einsum_dot": (
+        lambda: einsum("i,i->"),
+        {"_a": ((N,), "vec"), "_b": ((N,), "vec"), "_c": ((1,), "vec")},
         {"_c"},
     ),
     "scan": (
@@ -279,6 +304,7 @@ def cases() -> list:
             "MappedTasklet",
             "MemcpyCPU",
             "FFTW3",
+            "specialize",
         )
         if implementation in spec[0]().implementations and (case, implementation) not in UNSUPPORTED
     ]
