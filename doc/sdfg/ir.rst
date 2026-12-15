@@ -310,7 +310,7 @@ Integer Division and Modulo Semantics
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
 Programming languages disagree on how integer division rounds when operands have opposite signs.
-C/C++ and Fortran's ``/`` and ``MOD`` truncate the quotient toward zero. Python, NumPy, and Fortran's 
+C/C++ and Fortran's ``/`` and ``MOD`` truncate the quotient toward zero. Python, NumPy, and Fortran's
 ``MODULO`` floor the quotient toward negative infinity:
 
 +--------------+------------------+----------------------+-------+--------+--------+---------+
@@ -331,8 +331,8 @@ C/C++ and Fortran's ``/`` and ``MOD`` truncate the quotient toward zero. Python,
 |              | ``a % b``        | toward -inf (floor)  | ``1`` | ``2``  | ``-2`` | ``-1``  |
 +--------------+------------------+----------------------+-------+--------+--------+---------+
 
-Both conventions agree whenever the dividend is nonnegative and the divisor is positive. Because SDFGs 
-can be constructed by different frontends, manipulated symbolically with SymPy, or built directly 
+Both conventions agree whenever the dividend is nonnegative and the divisor is positive. Because SDFGs
+can be constructed by different frontends, manipulated symbolically with SymPy, or built directly
 through the Python API, bare ``//`` and ``%`` have different meanings depending on where they are written:
 
 +-------------------------------------------+----------------------------+-------------------------+
