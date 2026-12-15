@@ -392,10 +392,6 @@ class ExternalCall(nodes.LibraryNode):
         kernel computes what its nest computes, so by default it has none."""
         return self.side_effects or self.nest_has(lambda node, nest: node.has_side_effects(nest))
 
-    def has_ordered_side_effects(self, sdfg: dace.SDFG) -> bool:
-        """As :meth:`has_side_effects`, for side effects that must keep their order."""
-        return self.side_effects or self.nest_has(lambda node, nest: node.has_ordered_side_effects(nest))
-
     def nest_has(self, effect: Callable[[nodes.CodeNode, dace.SDFG], bool]) -> bool:
         """Whether a code node of the reference nest has ``effect``; False without a nest."""
         if self.standalone_sdfg is None:

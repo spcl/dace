@@ -234,7 +234,7 @@ def test_every_communication_has_side_effects_and_only_communicator_queries_do_n
     collective too. Only the queries of a communicator (rank, size, handle) are free to move."""
     for node_type in [*_SIDE_EFFECT_NODES, *_BUFFER_NODES]:
         node = node_type(node_type.__name__.lower())
-        assert node.has_side_effects(None) and node.has_ordered_side_effects(None), node_type
+        assert node.has_side_effects(None), node_type
         if isinstance(node, NonblockingCommNode):
             node.nonblocking = True
             assert node.has_side_effects(None), node_type

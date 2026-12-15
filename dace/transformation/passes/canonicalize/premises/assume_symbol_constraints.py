@@ -181,7 +181,7 @@ def insert_assumption_guards(sdfg: SDFG) -> int | None:
     for i, condition in enumerate(checks):
         # Side-effecting, so DeadDataflowElimination keeps the output-less guard.
         tutil.add_abort_guard(guard_state, f"check_assumption_{i}", condition)
-        # ``ordered_side_effects`` is left at its default (ordered): the trap has to run BEFORE the computation it
+        # A side effect keeps its order: the trap has to run BEFORE the computation it
         # guards, and it is only a separate block that keeps it there.
     lead_with_assumption_guard(sdfg)
     return 1

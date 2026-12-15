@@ -60,7 +60,7 @@ def viewed_data(state: SDFGState) -> dict[str, str | None]:
 
 def accesses(state: SDFGState, node: nodes.Node, roots: dict[str, str | None]) -> tuple[set[str], set[str]] | None:
     """``(touched, written)`` data of ``node``, views resolved to what they alias; ``None`` where a view does not resolve or the node has an ordered side effect, which no data shows."""
-    if isinstance(node, nodes.CodeNode) and node.has_ordered_side_effects(state.sdfg):
+    if isinstance(node, nodes.CodeNode) and node.has_side_effects(state.sdfg):
         return None
     if isinstance(node, nodes.AccessNode):
         binding = sdutil.get_view_edge(state, node) if node.data in roots else None

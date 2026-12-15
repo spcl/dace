@@ -344,7 +344,7 @@ def test_an_external_call_has_side_effects_only_when_declared():
     linked.side_effects = True
     assert linked.label in loop_analysis.ordered_side_effects(linked_loop)
     reloaded.side_effects = True
-    assert reloaded.has_side_effects(sdfg) and reloaded.has_ordered_side_effects(sdfg)
+    assert reloaded.has_side_effects(sdfg)
 
 
 def test_a_kernel_follows_the_rename_of_its_symbol_argument():

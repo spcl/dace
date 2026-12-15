@@ -271,7 +271,7 @@ def ordered_side_effects(block: ControlFlowBlock) -> list[str]:
         node.label
         for state in states
         for node in state.nodes()
-        if isinstance(node, nodes.CodeNode) and node.has_ordered_side_effects(state.sdfg)
+        if isinstance(node, nodes.CodeNode) and node.has_side_effects(state.sdfg)
     ]
 
 

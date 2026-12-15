@@ -384,9 +384,7 @@ def _split_guard_loop(sdfg: SDFG, require_full_hoist: bool) -> bool:
         # independence criterion only sees data containers, so refuse around anything
         # whose order relative to other side effects is observable.
         if any(
-            isinstance(n, nodes.CodeNode) and n.has_ordered_side_effects(st.sdfg)
-            for st in loop.states()
-            for n in st.nodes()
+            isinstance(n, nodes.CodeNode) and n.has_side_effects(st.sdfg) for st in loop.states() for n in st.nodes()
         ):
             continue
         # Each per-group clone is re-homed, nested SDFGs included, as ``add_node`` claims it.
