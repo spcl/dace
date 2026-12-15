@@ -52,6 +52,7 @@ def test_tile_calls_make_block_nodes():
     assert {node.group for node in tile_nodes(sdfg)} == {TileGroup.BLOCK}
 
 
+# Reproducer: pytest tests/library/tileops/test_tile_groups.py -k on_a_cpu (a MaskedCopyLibraryNode got a CopyLibraryNode implementation)
 def test_a_block_node_lowers_as_a_thread_node_on_a_cpu():
     block = blocked_gemm.to_sdfg()
     block.name = "blocked_gemm_block_group"
@@ -63,6 +64,7 @@ def test_a_block_node_lowers_as_a_thread_node_on_a_cpu():
         assert code_of(block) == code_of(thread).replace(thread.name, block.name)
 
 
+# Reproducer: pytest tests/library/tileops/test_tile_groups.py -k on_a_cpu (a MaskedCopyLibraryNode got a CopyLibraryNode implementation)
 def test_blocked_gemm_with_mma_on_a_cpu():
     sdfg = blocked_gemm.to_sdfg()
     sdfg.name = "blocked_gemm_cpu"
@@ -158,6 +160,7 @@ def check_reductions(operands: dict[str, np.ndarray], a: np.ndarray) -> None:
     np.testing.assert_array_equal(operands["X"], np.maximum.accumulate(a, axis=1))
 
 
+# Reproducer: pytest tests/library/tileops/test_tile_groups.py -k on_a_cpu (a MaskedCopyLibraryNode got a CopyLibraryNode implementation)
 def test_reductions_and_scans_on_a_cpu():
     sdfg = row_reductions.to_sdfg()
     sdfg.name = "row_reductions_cpu"
@@ -180,6 +183,7 @@ def check_opposite_infinities(sdfg: dace.SDFG, name: str):
                 np.testing.assert_array_equal(operands["X"], np.full((4, W), -np.inf))
 
 
+# Reproducer: pytest tests/library/tileops/test_tile_groups.py -k on_a_cpu (a MaskedCopyLibraryNode got a CopyLibraryNode implementation)
 def test_opposite_infinities_survive_reductions_and_scans_on_a_cpu():
     check_opposite_infinities(row_reductions.to_sdfg(), "row_opposite_infinities_cpu")
 

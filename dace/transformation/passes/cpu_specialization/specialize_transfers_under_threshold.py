@@ -9,6 +9,7 @@ the pinned value, so codegen needs no config query of its own.
 from typing import Any
 
 from dace import SDFG
+from dace.sdfg import nodes
 from dace.sdfg.state import SDFGState
 from dace.transformation import pass_pipeline as ppl
 
@@ -32,7 +33,11 @@ class SpecializeTransfersUnderThreshold(ppl.Pass):
 
         pinned = 0
         for node, state in sdfg.all_nodes_recursive():
-            if not isinstance(state, SDFGState):
+            # A node that opts out of selection chose its own lowering (a masked tile copy is a copy node whose
+            # lowering follows the vectorizer's target ISA)
+            if not isinstance(state, SDFGState) or not isinstance(node, nodes.LibraryNode):
+                continue
+            if not node.auto_select_implementation:
                 continue
             if isinstance(node, CopyLibraryNode) and node.implementation in (None, "Auto"):
                 node.implementation = select_copy_implementation(node, state)
