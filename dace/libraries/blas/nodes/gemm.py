@@ -40,6 +40,7 @@ from dace.libraries.standard.block_reduce import (
     block_reduce_code,
 )
 from dace.libraries.standard.environments.cuda import CUDA
+from dace.sdfg.utils import declare_extent_symbols
 from dace.symbolic import equal, equal_valued, pystr_to_symbolic, symstr
 from dace.transformation.transformation import ExpandTransformation
 
@@ -260,6 +261,8 @@ class ExpandGemmPure(ExpandTransformation):
         window_b, strides_b, index_b = _operand_window(edge_b, outer_array_b, shape_b, strides_b)
         window_c, strides_c, index_c = _operand_window(edge_c, outer_array_c, shape_c, strides_c)
         # The operands' own typeclasses: ``add_array`` maps only numpy's scalar types, not ``ml_dtypes``' bfloat16.
+        extents = (*window_a, *strides_a, *window_b, *strides_b, *window_c, *strides_c)
+        declare_extent_symbols(sdfg, parent_state.symbols_defined_at(node), extents)
         _, array_a = sdfg.add_array(
             "_a", window_a, outer_array_a.dtype, strides=strides_a, storage=outer_array_a.storage
         )

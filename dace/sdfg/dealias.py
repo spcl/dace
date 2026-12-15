@@ -1468,6 +1468,9 @@ def integrate_nested_sdfg(sdfg: SDFG, symbols: SymbolResolver | None = None):
         # this SDFG's own containers, symbols and constants, so a fallback name could still land
         # on a map parameter or on a name a descendant already uses.
         new_parent_name = utils.find_new_name(parent_name, taken_names)
+        sdutil.declare_extent_symbols(
+            sdfg, symbols.defined_at(parent_state, parent_node), [*parent_desc.shape, *parent_desc.strides]
+        )
         new_parent_name = sdfg.add_datadesc(new_parent_name, parent_desc, find_new_name=True)
         taken_names.add(new_parent_name)
         parent_mapping[inner_name] = new_parent_name

@@ -10,7 +10,8 @@ import numpy as np
 
 import dace
 from dace import cpf_lowering
-from dace.libraries.standard.helper import collapse_to_elements, declare_extent_symbols
+from dace.libraries.standard.helper import collapse_to_elements
+from dace.sdfg.utils import declare_extent_symbols
 
 if TYPE_CHECKING:
     from dace.libraries.standard.nodes.fill.node import FillLibraryNode
@@ -117,7 +118,7 @@ def make_fill_skeleton(
     out_shape_collapsed, out_strides_collapsed = collapse_to_elements(out_subset, out.strides)
 
     sdfg = dace.SDFG(f"{node.label}_sdfg")
-    declare_extent_symbols(sdfg, parent_state, node, (*out_shape_collapsed, *out_strides_collapsed))
+    declare_extent_symbols(sdfg, parent_state.symbols_defined_at(node), (*out_shape_collapsed, *out_strides_collapsed))
     sdfg.add_array(out_name, out_shape_collapsed, out.dtype, out.storage, strides=out_strides_collapsed)
     sdfg.schedule = dace.dtypes.ScheduleType.Sequential
 

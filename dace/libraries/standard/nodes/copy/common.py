@@ -21,13 +21,13 @@ from dace.libraries.standard.helper import (
     GPU_RESIDENT_STORAGES,
     collapse_shape_and_strides,
     collapse_to_elements,
-    declare_extent_symbols,
     element_map,
     exact_element_count,
     transfer_runs_on_one_core,
 )
 from dace.sdfg.propagation import propagate_memlets_state
 from dace.sdfg.scope import devicelevel_block_size, is_devicelevel_gpu, is_in_scope
+from dace.sdfg.utils import declare_extent_symbols
 
 if TYPE_CHECKING:
     from dace.libraries.standard.nodes.copy.node import CopyLibraryNode
@@ -306,7 +306,7 @@ def _make_expansion_sdfg(
     label = node.label.replace(".", "_")
     sdfg = dace.SDFG(f"{label}_sdfg")
     extents = (*in_shape_collapsed, *in_strides_collapsed, *out_shape_collapsed, *out_strides_collapsed)
-    declare_extent_symbols(sdfg, parent_state, node, extents)
+    declare_extent_symbols(sdfg, parent_state.symbols_defined_at(node), extents)
     sdfg.add_array(inp_name, in_shape_collapsed, inp.dtype, inp.storage, strides=in_strides_collapsed)
     sdfg.add_array(out_name, out_shape_collapsed, out.dtype, out.storage, strides=out_strides_collapsed)
     # Match the ambient stream connector if the experimental GPU codegen wired one in.

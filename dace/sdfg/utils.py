@@ -14,7 +14,7 @@ import numpy
 import sympy
 
 import dace.sdfg.nodes
-from dace import config, dtypes
+from dace import config, dtypes, symbolic
 from dace import data as dt
 from dace import graphlib as nx
 from dace import memlet as mm
@@ -3765,3 +3765,12 @@ def preceded_by(st: SDFGState, node: nd.Node, candidates: list[nd.AccessNode]) -
                 seen.add(edge.src)
                 frontier.append(edge.src)
     return False
+
+
+def declare_extent_symbols(sdfg: SDFG, defined: Mapping[str, dtypes.typeclass], extents: Sequence) -> None:
+    """Declares in ``sdfg`` every symbol of ``extents`` with its type in ``defined`` (the symbols defined where
+    ``sdfg`` is used), before descriptors over them are added: undeclared, each gets the default type with a warning.
+    """
+    for sym in OrderedSet(s for e in extents if symbolic.issymbolic(e) for s in symbolic.as_expr(e).free_symbols):
+        if sym.name not in sdfg.symbols:
+            sdfg.add_symbol(sym.name, defined[sym.name])
