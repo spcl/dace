@@ -62,6 +62,42 @@ def test_contracting_an_inner_right_axis_matches_numpy():
     assert np.allclose(cupy.asnumpy(c), np.tensordot(a, b, axes=([1], [2])))
 
 
+@pytest.mark.parametrize(
+    "left_shape, right_shape, left_axes, right_axes, permutation",
+    [
+        ([4, 5, 6], [6, 5, 3], [1, 2], [1, 0], None),  # transposes both operands
+        ([5, 6, 4], [3, 5, 6], [0, 1], [1, 2], [1, 0]),  # leading left axes, trailing right axes, permuted output
+        ([3, 4, 5], [5, 6], [2], [0], None),  # no operand needs a transpose
+    ],
+)
+def test_ttgt_expansion_creates_no_view(left_shape, right_shape, left_axes, right_axes, permutation):
+    """The expanded TTGT contraction holds no View: the GEMM reads N-D boxes as matrices."""
+    dot_shape = [s for i, s in enumerate(left_shape) if i not in left_axes]
+    dot_shape += [s for i, s in enumerate(right_shape) if i not in right_axes]
+    out_shape = [dot_shape[p] for p in permutation] if permutation else dot_shape
+    sdfg = dace.SDFG("ttgt_no_view")
+    for name, shape in (("A", left_shape), ("B", right_shape), ("C", out_shape)):
+        sdfg.add_array(name, shape, dace.float64)
+    state = sdfg.add_state()
+    node = TensorDot("contract", left_axes=left_axes, right_axes=right_axes, permutation=permutation)
+    node.implementation = "TTGT"
+    state.add_node(node)
+    for conn, name in (("_left_tensor", "A"), ("_right_tensor", "B")):
+        state.add_edge(state.add_read(name), None, node, conn, dace.Memlet.from_array(name, sdfg.arrays[name]))
+    state.add_edge(node, "_out_tensor", state.add_write("C"), None, dace.Memlet.from_array("C", sdfg.arrays["C"]))
+    sdfg.expand_library_nodes()
+    sdfg.simplify()
+    for nested in sdfg.all_sdfgs_recursive():
+        assert not [n for n, d in nested.arrays.items() if isinstance(d, dace.data.View)]
+    rng = np.random.default_rng(1)
+    a, b, c = rng.random(left_shape), rng.random(right_shape), np.zeros(out_shape)
+    sdfg(A=a, B=b, C=c)
+    expected = np.tensordot(a, b, axes=(left_axes, right_axes))
+    if permutation:
+        expected = expected.transpose(permutation)
+    assert np.allclose(c, expected)
+
+
 if __name__ == "__main__":
     test_every_descriptor_mode_has_an_extent("hipTENSOR")
     test_contracting_an_inner_right_axis_matches_numpy()

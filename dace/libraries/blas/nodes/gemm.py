@@ -19,6 +19,7 @@ from dace.libraries.blas import blas_helpers, environments
 from dace.libraries.blas.blas_helpers import (
     blas_prefix,
     check_access,
+    collapsed_matrix,
     dtype_to_cudadatatype,
     matrix_view,
     packed_unit_extent,
@@ -191,7 +192,7 @@ def _cblas_coeff(var: str, conn: str, prop: Any, desc: dt.Data | None, dtype: dt
     return f"{dtype.ctype} {var} = {lit} * {val};\n"
 
 
-def _operand_window(edge, desc, shape, strides):
+def _operand_window(edge, desc, shape, strides, split=0):
     """
     The inner descriptor of a GEMM operand, and how its matrix view is indexed. An operand squeezed into its
     matrix view (an ``(NQ, 1, NP)`` reshape) keeps the memlet's whole window, so the connector stays the container
@@ -202,6 +203,21 @@ def _operand_window(edge, desc, shape, strides):
     window = edge.data.subset.size()
     if len(window) == 2:
         return shape, strides, lambda row, col: f"{row}, {col}"
+    if split:
+        # An N-D box read as a matrix: a row (column) is the row-major flattening of the dimensions before
+        # (from) ``split``
+        def unflatten(position: str, dims: range) -> list[str]:
+            below = 1
+            parts = []
+            for dim in reversed(dims):
+                parts.append(f"({position} // ({symstr(below)})) % ({symstr(window[dim])})")
+                below = below * window[dim]
+            return parts[::-1]
+
+        def box_index(row: str, col: str) -> str:
+            return ", ".join(unflatten(row, range(split)) + unflatten(col, range(split, len(window))))
+
+        return window, stepped_strides(desc, edge.data.subset), box_index
     _, dims = matrix_view(edge.data.subset)
 
     def index(row: str, col: str) -> str:
@@ -289,9 +305,9 @@ class ExpandGemmPure(ExpandTransformation):
 
         storage = outer_array_a.storage
 
-        window_a, strides_a, index_a = _operand_window(edge_a, outer_array_a, shape_a, strides_a)
-        window_b, strides_b, index_b = _operand_window(edge_b, outer_array_b, shape_b, strides_b)
-        window_c, strides_c, index_c = _operand_window(edge_c, outer_array_c, shape_c, strides_c)
+        window_a, strides_a, index_a = _operand_window(edge_a, outer_array_a, shape_a, strides_a, node.a_split)
+        window_b, strides_b, index_b = _operand_window(edge_b, outer_array_b, shape_b, strides_b, node.b_split)
+        window_c, strides_c, index_c = _operand_window(edge_c, outer_array_c, shape_c, strides_c, node.c_split)
         _declare_parent_symbols(
             sdfg,
             parent_sdfg,
@@ -1469,6 +1485,20 @@ class Gemm(dace.sdfg.nodes.LibraryNode):
         desc="A scalar which will be multiplied with A @ B before adding C",
     )
 
+    a_split = properties.Property(
+        dtype=int,
+        default=0,
+        category="Semantics",
+        desc="Where the rows of an N-D ``_a`` end: its dimensions before this index are the rows of the matrix, "
+        "the others its columns. 0 reads the operand as the matrix it is.",
+    )
+    b_split = properties.Property(dtype=int, default=0, category="Semantics", desc="The ``a_split`` of ``_b``")
+    c_split = properties.Property(dtype=int, default=0, category="Semantics", desc="The ``a_split`` of ``_c``")
+
+    def split_of(self, connector: str) -> int:
+        """Where the rows of the N-D operand on ``connector`` end (0: it is a matrix)."""
+        return {"_a": self.a_split, "_b": self.b_split, "_c": self.c_split}[connector]
+
     def folds_onto_output(self) -> bool:
         return self.folds_by_beta(self.beta)
 
@@ -1531,6 +1561,9 @@ class Gemm(dace.sdfg.nodes.LibraryNode):
         cin=True,
         alpha_input=False,
         beta_input=False,
+        a_split=0,
+        b_split=0,
+        c_split=0,
     ):
         # C is read when a nonzero compile-time beta is added in place, or whenever beta is a
         # runtime input (its value is unknown at build time, so C must be available).
@@ -1550,6 +1583,9 @@ class Gemm(dace.sdfg.nodes.LibraryNode):
         self.cin = cin
         self.alpha_input = alpha_input
         self.beta_input = beta_input
+        self.a_split = a_split
+        self.b_split = b_split
+        self.c_split = c_split
 
     def expand(self, state_or_sdfg, state_or_impl=None, **kwargs) -> str:
         # A BLAS call computes in one element type; see ``promote_operands``. The loop expansions
@@ -1562,6 +1598,15 @@ class Gemm(dace.sdfg.nodes.LibraryNode):
             blas_helpers.promote_operands(self, state, ("_a", "_b", "_c"), state.sdfg.arrays[out_edge.data.data].dtype)
         return super().expand(state_or_sdfg, state_or_impl, **kwargs)
 
+    def matrix_size(self, sdfg, connector: str, memlet) -> list:
+        """The size of the matrix ``memlet`` moves on ``connector``: an N-D box splits into rows and columns where
+        the node's split says, else the matrix view of the subset."""
+        size = memlet.subset.size()
+        split = self.split_of(connector)
+        if not split or len(size) == 2:
+            return _matrix_subset_size(memlet.subset)
+        return collapsed_matrix(size, blas_helpers.stepped_strides(sdfg.arrays[memlet.data], memlet.subset), split)[0]
+
     def validate(self, sdfg, state):
         in_edges = state.in_edges(self)
         # ``_alpha`` / ``_beta`` runtime coefficient connectors are not matrix operands.
@@ -1571,11 +1616,11 @@ class Gemm(dace.sdfg.nodes.LibraryNode):
         size2 = None
         for _, _, _, dst_conn, memlet in state.in_edges(self):
             if dst_conn == "_a":
-                size0 = _matrix_subset_size(memlet.subset)
+                size0 = self.matrix_size(sdfg, "_a", memlet)
             if dst_conn == "_b":
-                size1 = _matrix_subset_size(memlet.subset)
+                size1 = self.matrix_size(sdfg, "_b", memlet)
             if dst_conn == "_c":
-                size2 = _matrix_subset_size(memlet.subset)
+                size2 = self.matrix_size(sdfg, "_c", memlet)
 
         if self.transA:
             size0 = list(reversed(size0))
@@ -1597,7 +1642,7 @@ class Gemm(dace.sdfg.nodes.LibraryNode):
             )
         elif not res:
             raise ValueError("Inputs to matrix-matrix product must agree in the k-dimension")
-        size3 = _matrix_subset_size(out_memlet.subset)
+        size3 = self.matrix_size(sdfg, "_c", out_memlet)
         if size2 is not None:
             res = list(itertools.starmap(equal, zip(size2, size3)))
             fail = any(r is False for r in res)

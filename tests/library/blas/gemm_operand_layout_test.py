@@ -118,6 +118,26 @@ def test_a_gpu_copy_moves_each_operand_s_window(a_shape, a_subset, b_shape, out_
     assert [copy.data.num_elements() for copy in copies] == [expected]
 
 
+@pytest.mark.parametrize("implementation", ["pure", "OpenBLAS"])
+def test_an_n_d_box_is_read_as_the_matrix_of_its_split(implementation):
+    """``a[2, 3, 4]`` split after one dimension is ``2 x 12`` and the product ``c[2, 3, 2]`` split after one is
+    ``2 x 6``; both boxes are read and written through their own memory."""
+    sdfg = dace.SDFG(f"gemm_split_{implementation}")
+    sdfg.add_array("a", [2, 3, 4], dace.float64)
+    sdfg.add_array("b", [12, 6], dace.float64)
+    sdfg.add_array("c", [2, 3, 2], dace.float64)
+    state = sdfg.add_state()
+    gemm = Gemm("gemm", a_split=1, c_split=1)
+    gemm.implementation = implementation
+    state.add_edge(state.add_read("a"), None, gemm, "_a", dace.Memlet.from_array("a", sdfg.arrays["a"]))
+    state.add_edge(state.add_read("b"), None, gemm, "_b", dace.Memlet.from_array("b", sdfg.arrays["b"]))
+    state.add_edge(gemm, "_c", state.add_write("c"), None, dace.Memlet.from_array("c", sdfg.arrays["c"]))
+    rng = np.random.default_rng(2)
+    a, b, c = rng.random((2, 3, 4)), rng.random((12, 6)), np.zeros((2, 3, 2))
+    sdfg(a=a, b=b, c=c)
+    assert np.allclose(c.reshape(2, 6), a.reshape(2, 12) @ b)
+
+
 if __name__ == "__main__":
     test_an_operand_without_a_unit_stride_is_copied_dense()
     test_a_single_row_reaches_blas_with_a_valid_leading_dimension()

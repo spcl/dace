@@ -90,7 +90,7 @@ def ttgt_contraction_sdfg() -> dace.SDFG:
 
 def transposed_operand_storages(sdfg: dace.SDFG) -> list[dace.StorageType]:
     expansion = next(nsdfg for nsdfg in sdfg.all_sdfgs_recursive() if nsdfg.parent_sdfg is sdfg)
-    return [expansion.arrays[name].storage for name in ("ttgt_left_transposed", "ttgt_right_transposed")]
+    return [expansion.arrays[name].storage for name in ("_left_tensor_matrix", "_right_tensor_matrix")]
 
 
 def test_expansion_before_inference_leaves_accessed_transients_undecided():

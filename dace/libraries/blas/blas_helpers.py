@@ -14,6 +14,7 @@ from dace.libraries.standard.nodes.fill import node as fill
 from dace.sdfg import nodes
 from dace.sdfg import utils as sdutil
 from dace.symbolic import symstr
+from dace.utils import prod
 
 
 def matrix_view(subset) -> tuple[list[Any], list[int]]:
@@ -410,6 +411,35 @@ def matrix_layout(*matrices: Operand) -> MatrixLayout | None:
 def stepped_strides(desc: "dace.data.Array", subset: "dace.subsets.Range") -> list:
     """The strides ``subset`` walks ``desc`` by: a memlet step scales them."""
     return [stride * rng[2] for stride, rng in zip(desc.strides, subset.ranges)]
+
+
+def collapsible(shape, strides, start: int, stop: int) -> bool:
+    """Whether dimensions ``start:stop`` of a box of extents ``shape`` walked by ``strides`` lie in memory as one: each
+    stride is the next dimension's extent times its stride, provably. A slice of a larger array
+    (``a[:, 1:H + 1, 1:W + 1, :]``) does not."""
+    return all(symbolic.equal(strides[i], shape[i + 1] * strides[i + 1]) is True for i in range(start, stop - 1))
+
+
+def matrix_ready(shape, strides, split: int) -> bool:
+    """Whether a box of extents ``shape`` walked by ``strides`` is the matrix of its dimensions before and from ``split``:
+    each of the two groups lies in memory as one dimension."""
+    return collapsible(shape, strides, 0, split) and collapsible(shape, strides, split, len(shape))
+
+
+def collapsed_matrix(shape, strides, split: int) -> tuple[list, list]:
+    """The extents and strides of the matrix whose rows are the dimensions of a box before ``split`` and whose columns
+    are the dimensions from ``split`` (see :func:`matrix_ready`). A group with no dimension is one extent, which has
+    no stride to walk.
+
+    :raises ValueError: If the box is no such matrix in memory.
+    """
+    if not matrix_ready(shape, strides, split):
+        raise ValueError(
+            f"A box of extents {list(shape)} and strides {list(strides)} is no matrix of rows {list(shape[:split])} "
+            f"and columns {list(shape[split:])}: each group of dimensions must lie in memory as one."
+        )
+    cols = prod(shape[split:])
+    return [prod(shape[:split]), cols], [strides[split - 1] if split else cols * strides[-1], strides[-1]]
 
 
 def stepped_descriptor(desc: "dace.data.Array", subset: "dace.subsets.Range") -> "dace.data.Array":

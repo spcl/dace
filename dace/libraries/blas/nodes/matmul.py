@@ -6,7 +6,13 @@ from typing import Any
 
 import dace
 from dace import properties, symbolic
-from dace.libraries.blas.blas_helpers import get_gemm_opts, matrix_view, packed_unit_extent, stepped_strides
+from dace.libraries.blas.blas_helpers import (
+    collapsed_matrix,
+    get_gemm_opts,
+    matrix_view,
+    packed_unit_extent,
+    stepped_strides,
+)
 from dace.libraries.blas.nodes.dot import Dot
 from dace.ordered import OrderedSet
 
@@ -19,6 +25,16 @@ def _matrix_subset_size(subset):
     :return: The size in the matrix view.
     """
     return matrix_view(subset)[0]
+
+
+def _collapsed_matrix(node, connector, size, strides):
+    """The matrix a ``Gemm`` reads an N-D operand as, from the split its node declares for ``connector``, else ``None``."""
+    from dace.libraries.blas.nodes.gemm import Gemm  # Avoid import loop
+
+    if not isinstance(node, Gemm) or len(size) == 2:
+        return None
+    split = node.split_of(connector)
+    return collapsed_matrix(size, strides, split) if split else None
 
 
 def _matrix_operand(operand):
@@ -69,6 +85,9 @@ def _get_matmul_operands(node, state, sdfg, name_lhs="_a", name_rhs="_b", name_o
             outer_array = sdfg.data(dace.sdfg.find_input_arraynode(state, edge).data)
             strides = stepped_strides(outer_array, edge.data.subset)
             squeezed_strides = [s for i, s in enumerate(strides) if i in squeezed_dims] or [1]
+            collapsed = _collapsed_matrix(node, edge.dst_conn, size, strides)
+            if collapsed:
+                squeezed_size, squeezed_strides = collapsed
             res = edge, outer_array, size, strides, squeezed_size, squeezed_strides
             if edge.dst_conn == name_lhs:
                 res_lhs = res
@@ -82,6 +101,9 @@ def _get_matmul_operands(node, state, sdfg, name_lhs="_a", name_rhs="_b", name_o
             outer_array = sdfg.data(dace.sdfg.find_output_arraynode(state, edge).data)
             strides = stepped_strides(outer_array, edge.data.subset)
             squeezed_strides = [s for i, s in enumerate(strides) if i in squeezed_dims] or [1]
+            collapsed = _collapsed_matrix(node, name_out, size, strides)
+            if collapsed:
+                squeezed_size, squeezed_strides = collapsed
             res_out = edge, outer_array, size, strides, squeezed_size, squeezed_strides
     for res, name in ((res_lhs, name_lhs), (res_rhs, name_rhs), (res_out, name_out)):
         if res is None:

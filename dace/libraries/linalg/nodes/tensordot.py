@@ -8,8 +8,9 @@ import dace
 from dace import library, nodes, properties, symbolic
 from dace.codegen.common import sym2cpp
 from dace.libraries.blas import Gemm
-from dace.libraries.blas.blas_helpers import stepped_descriptor
+from dace.libraries.blas.blas_helpers import matrix_ready, stepped_descriptor
 from dace.libraries.linalg import environments
+from dace.libraries.linalg.nodes.transpose import Transpose
 from dace.libraries.standard import block_reduce
 from dace.libraries.standard.block_reduce import spread_over_lanes
 from dace.libraries.standard.helper import GPU_RESIDENT_STORAGES
@@ -131,34 +132,39 @@ class ExpandCUDABlock(ExpandTransformation):
         return spread_over_lanes(ExpandPure.expansion(node, parent_state, parent_sdfg), node.label)
 
 
-def collapsible(arr: dace.data.Array, start: int, stop: int) -> bool:
-    """Whether dimensions ``start:stop`` of ``arr`` lie in memory as one: each stride is the next dimension's extent
-    times its stride, provably. A slice of a larger array (``a[:, 1:H + 1, 1:W + 1, :]``) does not."""
-    return all(
-        symbolic.equal(arr.strides[i], arr.shape[i + 1] * arr.strides[i + 1]) is True for i in range(start, stop - 1)
-    )
+def permuted_copy(
+    state: dace.SDFGState,
+    src: nodes.AccessNode,
+    dst: nodes.AccessNode,
+    axes: list[int],
+    device: bool,
+) -> None:
+    """Write the tensor of ``src`` permuted by ``axes`` into ``dst``: a copy for the identity, the matrix transpose
+    for a rank-2 swap, else the tensor transpose, each in its device implementation when ``device``."""
+    from dace.libraries.linalg import TensorTranspose  # Avoid import loop
 
-
-def matrix_ready(arr: dace.data.Array, split: int) -> bool:
-    """Whether ``arr`` can be viewed as the matrix of its dimensions before and from ``split``."""
-    return collapsible(arr, 0, split) and collapsible(arr, split, len(arr.shape))
-
-
-def contiguous_copy(sdfg: dace.SDFG, state: dace.SDFGState, name: str) -> str:
-    """A C-ordered transient copy of ``name``, written in ``state``, which the GEMM can view as a matrix."""
-    arr = sdfg.arrays[name]
-    copy_name, copy_desc = sdfg.add_array(
-        f"{name}_contiguous", arr.shape, arr.dtype, arr.storage, transient=True, find_new_name=True
-    )
-    state.add_nedge(state.add_read(name), state.add_write(copy_name), dace.Memlet.from_array(name, arr))
-    return copy_name
+    desc = state.sdfg.arrays[src.data]
+    if axes == list(range(len(axes))):
+        state.add_nedge(src, dst, dace.Memlet.from_array(src.data, desc))
+        return
+    if axes == [1, 0] and len(desc.shape) == 2:
+        node, in_conn, out_conn = Transpose("_Transpose_", desc.dtype), "_inp", "_out"
+    else:
+        node, in_conn, out_conn = TensorTranspose("_TensorTranspose", axes), "_inp_tensor", "_out_tensor"
+    if device:
+        node.implementation = device_implementation(node)
+    state.add_edge(src, None, node, in_conn, dace.Memlet.from_array(src.data, desc))
+    state.add_edge(node, out_conn, dst, None, dace.Memlet.from_array(dst.data, state.sdfg.arrays[dst.data]))
 
 
 @library.expansion
 class ExpandTTGT(ExpandTransformation):
     """
-    Expands the TensorDot library node to TensorTranspose + GEMM operations.
-    TTGT stands for Transpose-Transpose-GEMM-Transpose.
+    Expands the TensorDot library node to transposes + GEMM operations.
+    TTGT stands for Transpose-Transpose-GEMM-Transpose. The GEMM reads and writes N-D boxes as the matrices of
+    their leading and trailing dimensions, so an operand that already lies in memory as one goes in as it is. Any
+    other is permuted (or copied) into a transient laid out in that order, and so is the product when the output
+    is no such matrix. No view reshapes anything.
     """
 
     environments = []
@@ -169,20 +175,35 @@ class ExpandTTGT(ExpandTransformation):
         left_tensor, right_tensor, out_tensor, left_ext, right_ext, out_ext = node.validate(parent_sdfg, parent_state)
 
         sdfg = dace.SDFG(f"{node.label}_sdfg")
-        # Shape from the memlet, strides from the container: the connector sees the SUBSET the edge
-        # carries, laid out the way the array it is cut from is laid out. Everything below reads
-        # these connector descriptors, so the whole expansion follows the subset from here.
-        _, left_arr = sdfg.add_array(
-            "_left_tensor", left_ext, left_tensor.dtype, left_tensor.storage, strides=left_tensor.strides
-        )
-        _, right_arr = sdfg.add_array(
-            "_right_tensor", right_ext, right_tensor.dtype, right_tensor.storage, strides=right_tensor.strides
-        )
-        _, out_arr = sdfg.add_array(
-            "_out_tensor", out_ext, out_tensor.dtype, out_tensor.storage, strides=out_tensor.strides
-        )
+        left_n, right_n = len(left_ext), len(right_ext)
+        # The GEMM operands: A is K x M (transA) or M x K, B is N x K (transB) or K x N. Each is the tensor permuted
+        # by ``axes`` read as the matrix whose rows are the dimensions before ``split``.
+        left_free = [i for i in range(left_n) if i not in node.left_axes]
+        right_free = [i for i in range(right_n) if i not in node.right_axes]
+        transA = list(node.left_axes) == list(range(len(node.left_axes)))
+        transB = list(node.right_axes) == list(range(right_n - len(node.right_axes), right_n))
+        left_axes = list(range(left_n)) if transA else left_free + list(node.left_axes)
+        left_split = len(node.left_axes) if transA else len(left_free)
+        right_axes = list(range(right_n)) if transB else list(node.right_axes) + right_free
+        right_split = len(right_free) if transB else len(node.right_axes)
+        # The product is M x N, rows the free dimensions of the left tensor
+        out_split = len(left_free)
+        dot_shape = [left_ext[i] for i in left_free] + [right_ext[i] for i in right_free]
+        permuted = bool(node.permutation) and node.permutation != list(range(len(node.permutation)))
+        # The output axis ``i`` is the product's axis ``out_axes[i]``
+        out_axes = list(node.permutation) if permuted else list(range(len(out_ext)))
 
-        from dace.frontend.python.replacements.array_manipulation import _transpose
+        # The memlet gives the shape, the container the strides: the connector sees the SUBSET the edge carries, laid
+        # out the way the array it is cut from is laid out.
+        left_arr = sdfg.add_array(
+            "_left_tensor", left_ext, left_tensor.dtype, left_tensor.storage, strides=left_tensor.strides
+        )[1]
+        right_arr = sdfg.add_array(
+            "_right_tensor", right_ext, right_tensor.dtype, right_tensor.storage, strides=right_tensor.strides
+        )[1]
+        out_arr = sdfg.add_array(
+            "_out_tensor", out_ext, out_tensor.dtype, out_tensor.storage, strides=out_tensor.strides
+        )[1]
 
         # The nodes created here are past implementation selection: on device operands from host code each takes the
         # first device implementation of the GPU priority, never the pure expansion
@@ -190,146 +211,55 @@ class ExpandTTGT(ExpandTransformation):
             arr.storage is dace.dtypes.StorageType.GPU_Global for arr in (left_arr, right_arr, out_arr)
         )
 
-        # NOTE: We use the numpy.transpose replacement because:
-        # (1) It will return the tensor itself if transposition is uncessary.
-        # (2) It will use matrix transpose operation for 2-mode tensors.
         state = sdfg.add_state(f"{node.label}_inp_transpose_state", is_start_block=True)
 
-        if node.left_axes == list(range(len(node.left_axes))):
-            transA = True
-        else:
-            transA = False
-        if node.right_axes == list(range(len(right_arr.shape) - len(node.right_axes), len(right_arr.shape))):
-            transB = True
-        else:
-            transB = False
+        def gemm_operand(name: str, axes: list[int], split: int) -> str:
+            """The container the GEMM reads as the matrix of ``name`` permuted by ``axes``: ``name`` itself if it
+            already lies in memory as that matrix, else a transient in the permuted order."""
+            desc = sdfg.arrays[name]
+            if axes == list(range(len(axes))) and matrix_ready(desc.shape, desc.strides, split):
+                return name
+            permuted_name, _ = sdfg.add_array(
+                f"{name}_matrix",
+                [desc.shape[i] for i in axes],
+                desc.dtype,
+                desc.storage,
+                transient=True,
+                find_new_name=True,
+            )
+            permuted_copy(state, state.add_read(name), state.add_write(permuted_name), axes, on_device)
+            return permuted_name
 
-        if transA:
-            left_tt = "_left_tensor"
-            left_tt_arr = left_arr
-        else:
-            left_axes = [i for i in range(len(left_arr.shape)) if i not in node.left_axes]
-            left_axes.extend(node.left_axes)
-            left_tt = _transpose(None, sdfg, state, "_left_tensor", left_axes, outname="ttgt_left_transposed")
-            left_tt_arr = sdfg.arrays[left_tt]
-        # An operand left in place keeps the strides of the array it was cut from; the GEMM views it as a matrix
-        left_split = len(node.left_axes) if transA else len(left_arr.shape) - len(node.left_axes)
-        if left_tt == "_left_tensor" and not matrix_ready(left_arr, left_split):
-            left_tt = contiguous_copy(sdfg, state, "_left_tensor")
-            left_tt_arr = sdfg.arrays[left_tt]
+        left_mat = gemm_operand("_left_tensor", left_axes, left_split)
+        right_mat = gemm_operand("_right_tensor", right_axes, right_split)
 
-        if transB:
-            right_tt = "_right_tensor"
-            right_tt_arr = right_arr
-        else:
-            right_axes = list(node.right_axes)
-            right_axes.extend([i for i in range(len(right_arr.shape)) if i not in node.right_axes])
-            right_tt = _transpose(None, sdfg, state, "_right_tensor", right_axes, outname="ttgt_right_transposed")
-            right_tt_arr = sdfg.arrays[right_tt]
-        right_split = len(right_arr.shape) - len(node.right_axes) if transB else len(node.right_axes)
-        if right_tt == "_right_tensor" and not matrix_ready(right_arr, right_split):
-            right_tt = contiguous_copy(sdfg, state, "_right_tensor")
-            right_tt_arr = sdfg.arrays[right_tt]
-
-        if on_device:
-            for transpose in state.nodes():
-                if isinstance(transpose, nodes.LibraryNode):
-                    transpose.implementation = device_implementation(transpose)
         prv_state = state
         state = sdfg.add_state(f"{node.label}_gemm_state")
         sdfg.add_edge(prv_state, state, dace.InterstateEdge())
 
-        if transA:
-            left_shape = [
-                prod(left_tt_arr.shape[: len(node.left_axes)]),
-                prod(left_tt_arr.shape[len(node.left_axes) :]),
-            ]
-            left_strides = [left_tt_arr.strides[len(node.left_axes) - 1], left_tt_arr.strides[-1]]
-        else:
-            left_shape = [
-                prod(left_tt_arr.shape[: -len(node.left_axes)]),
-                prod(left_tt_arr.shape[len(left_tt_arr.shape) - len(node.left_axes) :]),
-            ]
-            left_strides = [left_tt_arr.strides[-len(node.left_axes) - 1], left_tt_arr.strides[-1]]
-        left_vname, left_view = sdfg.add_view(
-            left_tt, left_shape, left_tt_arr.dtype, left_tt_arr.storage, strides=left_strides, find_new_name=True
+        gemm = Gemm(
+            "_GEMM_",
+            cin=False,
+            transA=transA,
+            transB=transB,
+            a_split=left_split,
+            b_split=right_split,
+            c_split=out_split,
         )
-        left_anode = state.add_read(left_tt)
-        left_vnode = state.add_access(left_vname)
-        state.add_edge(left_anode, None, left_vnode, "views", dace.Memlet.from_array(left_tt, left_tt_arr))
-
-        if transB:
-            right_shape = [
-                prod(right_tt_arr.shape[: -len(node.right_axes)]),
-                prod(right_tt_arr.shape[len(right_tt_arr.shape) - len(node.right_axes) :]),
-            ]
-            right_strides = [right_tt_arr.strides[-len(node.right_axes) - 1], right_tt_arr.strides[-1]]
-        else:
-            right_shape = [
-                prod(right_tt_arr.shape[0 : len(node.right_axes)]),
-                prod(right_tt_arr.shape[len(node.right_axes) :]),
-            ]
-            right_strides = [right_tt_arr.strides[len(node.right_axes) - 1], right_tt_arr.strides[-1]]
-        right_vname, right_view = sdfg.add_view(
-            right_tt, right_shape, right_tt_arr.dtype, right_tt_arr.storage, strides=right_strides, find_new_name=True
-        )
-        right_anode = state.add_read(right_tt)
-        right_vnode = state.add_access(right_vname)
-        state.add_edge(right_anode, None, right_vnode, "views", dace.Memlet.from_array(right_tt, right_tt_arr))
-
-        tasklet = Gemm("_GEMM_", cin=False, transA=transA, transB=transB)
         if on_device:
-            tasklet.implementation = device_implementation(tasklet)
-        state.add_edge(left_vnode, None, tasklet, "_a", dace.Memlet.from_array(left_vname, left_view))
-        state.add_edge(right_vnode, None, tasklet, "_b", dace.Memlet.from_array(right_vname, right_view))
-
-        # Output handling
-        out_shape = []
-        if transA:
-            out_shape.append(left_shape[1])
+            gemm.implementation = device_implementation(gemm)
+        for conn, name in (("_a", left_mat), ("_b", right_mat)):
+            state.add_edge(state.add_read(name), None, gemm, conn, dace.Memlet.from_array(name, sdfg.arrays[name]))
+        if not permuted and matrix_ready(out_arr.shape, out_arr.strides, out_split):
+            out_mat = "_out_tensor"
         else:
-            out_shape.append(left_shape[0])
-        if transB:
-            out_shape.append(right_shape[0])
-        else:
-            out_shape.append(right_shape[1])
-        if node.permutation and node.permutation != list(range(len(node.permutation))):
-            dot_shape = [s for i, s in enumerate(left_arr.shape) if i not in node.left_axes]
-            dot_shape.extend([s for i, s in enumerate(right_arr.shape) if i not in node.right_axes])
-            dot_name, dot_arr = sdfg.add_temp_transient(dot_shape, out_arr.dtype, out_arr.storage)
-            out_strides = [dot_arr.strides[len(left_tt_arr.shape) - len(node.left_axes) - 1], dot_arr.strides[-1]]
-            dot_vname, dot_view = sdfg.add_view(
-                "__gemm_out", out_shape, dot_arr.dtype, dot_arr.storage, strides=out_strides, find_new_name=True
+            out_mat, _ = sdfg.add_array(
+                "__gemm_out", dot_shape, out_arr.dtype, out_arr.storage, transient=True, find_new_name=True
             )
-            dot_anode = state.add_access(dot_name)
-            dot_vnode = state.add_access(dot_vname)
-            state.add_edge(tasklet, "_c", dot_vnode, None, dace.Memlet.from_array(dot_vname, dot_view))
-            state.add_edge(dot_vnode, "views", dot_anode, None, dace.Memlet.from_array(dot_name, dot_arr))
-            out_node = state.add_write("_out_tensor")
-            # Avoid import loop: TensorTranspose is a sibling node in dace.libraries.linalg
-            from dace.libraries.linalg import TensorTranspose
-
-            tasklet = TensorTranspose("_TensorTranspose", node.permutation)
-            if on_device:
-                tasklet.implementation = device_implementation(tasklet)
-            state.add_edge(dot_anode, None, tasklet, "_inp_tensor", dace.Memlet.from_array(dot_name, dot_arr))
-            state.add_edge(tasklet, "_out_tensor", out_node, None, dace.Memlet.from_array("_out_tensor", out_arr))
-        else:
-            out_split = len(left_tt_arr.shape) - len(node.left_axes)
-            # An output cut from a larger array is written through a C-ordered temporary, then copied into place
-            gemm_out, gemm_arr = "_out_tensor", out_arr
-            if not matrix_ready(out_arr, out_split):
-                gemm_out, gemm_arr = sdfg.add_temp_transient(list(out_arr.shape), out_arr.dtype, out_arr.storage)
-            out_strides = [gemm_arr.strides[out_split - 1], gemm_arr.strides[-1]]
-            out_vname, out_view = sdfg.add_view(
-                "__gemm_out", out_shape, gemm_arr.dtype, gemm_arr.storage, strides=out_strides, find_new_name=True
-            )
-            out_anode = state.add_access(gemm_out)
-            out_vnode = state.add_access(out_vname)
-            state.add_edge(tasklet, "_c", out_vnode, None, dace.Memlet.from_array(out_vname, out_view))
-            state.add_edge(out_vnode, "views", out_anode, None, dace.Memlet.from_array(gemm_out, gemm_arr))
-            if gemm_out != "_out_tensor":
-                state.add_nedge(out_anode, state.add_write("_out_tensor"), dace.Memlet.from_array(gemm_out, gemm_arr))
+        out_node = state.add_write(out_mat)
+        state.add_edge(gemm, "_c", out_node, None, dace.Memlet.from_array(out_mat, sdfg.arrays[out_mat]))
+        if out_mat != "_out_tensor":
+            permuted_copy(state, out_node, state.add_write("_out_tensor"), out_axes, on_device)
 
         return sdfg
 
