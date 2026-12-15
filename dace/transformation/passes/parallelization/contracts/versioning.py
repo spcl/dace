@@ -600,7 +600,7 @@ def column_rewrite(par_loop: LoopRegion, context: ContractContext) -> bool:
     if name is None:
         return False
     interchange(par_loop, inner)
-    idx = column_guarded(par_loop, inner, name, context)
+    idx = column_guarded(par_loop, inner, name)
     if idx is None:
         interchange(par_loop, inner)
         return False
