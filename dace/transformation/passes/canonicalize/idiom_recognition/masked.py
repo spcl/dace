@@ -22,6 +22,7 @@ from sympy.core.function import AppliedUndef
 from dace import SDFG, InterstateEdge, Memlet, dtypes, subsets, symbolic
 from dace.frontend.operations import detect_reduction_type
 from dace.frontend.python import astutils
+from dace.ordered import OrderedSet
 from dace.sdfg import nodes
 from dace.sdfg import utils as sdutil
 from dace.sdfg.graph import MultiConnectorEdge
@@ -166,14 +167,14 @@ def staged_values(states: list[SDFGState], coeff: tuple[str, tuple[sympy.Basic, 
 
 def live_out_scalar_write(sdfg: SDFG, states: list[SDFGState]) -> bool:
     """Whether the guarded states overwrite a scalar with a dataflow or control-flow use."""
-    written: dict[str, None] = {}
+    written: OrderedSet[str] = OrderedSet()
     for state in states:
         for node in state.data_nodes():
             desc = state.sdfg.arrays[node.data]
             stores = any(not edge.data.is_empty() for edge in state.in_edges(node))
             if desc.transient and desc.total_size == 1 and stores:
-                written[node.data] = None
-    guarded = dict.fromkeys(states)
+                written.add(node.data)
+    guarded = OrderedSet(states)
     outside_states = [
         block
         for block in sdfg.all_control_flow_blocks(recursive=True)

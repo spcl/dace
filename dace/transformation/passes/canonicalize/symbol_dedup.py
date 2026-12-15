@@ -5,6 +5,7 @@ from dataclasses import dataclass
 from typing import Any
 
 from dace import SDFG, properties
+from dace.ordered import OrderedSet
 from dace.sdfg import nodes
 from dace.sdfg.state import LoopRegion
 from dace.symbolic import pystr_to_symbolic
@@ -49,12 +50,13 @@ class SymbolDedup(ppl.Pass):
         except Exception:
             return text.strip()
 
-    def _protected_symbols(self, sdfg: SDFG) -> dict[str, None]:
-        """Symbols that must never be dropped: externally-required free symbols and parameters bound by the parent nested-SDFG mapping."""
-        protected: dict[str, None] = dict.fromkeys(map(str, sdfg.free_symbols))
+    def _protected_symbols(self, sdfg: SDFG) -> OrderedSet[str]:
+        """Symbols that must never be dropped: externally-required free symbols and
+        parameters bound by the parent nested-SDFG mapping."""
+        protected: OrderedSet[str] = OrderedSet(map(str, sdfg.free_symbols))
         nsdfg = sdfg.parent_nsdfg_node
         if nsdfg is not None:
-            protected.update(dict.fromkeys(nsdfg.symbol_mapping.keys()))
+            protected.update(nsdfg.symbol_mapping.keys())
         return protected
 
     def _dedup_sdfg(self, sdfg: SDFG) -> int:
@@ -109,7 +111,7 @@ class SymbolDedup(ppl.Pass):
 
         # 5. Drop each redundant assignment (the keeper is assigned identically on
         #    the same edge) and remove the now-dead symbols from the SDFG.
-        dropped = dict.fromkeys(repl.keys())
+        dropped = OrderedSet(repl.keys())
         for edge in sdfg.all_interstate_edges():
             for sym in [s for s in edge.data.assignments if s in dropped]:
                 del edge.data.assignments[sym]

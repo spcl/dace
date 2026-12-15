@@ -34,10 +34,10 @@ from dace.properties import Property, make_properties
 from dace.sdfg import SDFGState, nodes
 from dace.sdfg import utils as sdutil
 from dace.sdfg.graph import MultiConnectorEdge
-from dace.sdfg.narrowing import as_expr, as_range
 from dace.sdfg.sdfg import interstate_bound_names, scope_bound_names
 from dace.sdfg.state import ConditionalBlock, LoopRegion
-from dace.subsets import Range
+from dace.subsets import Range, as_range
+from dace.symbolic import as_expr
 from dace.transformation import transformation
 from dace.transformation.passes.analysis import scopes
 

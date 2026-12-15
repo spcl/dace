@@ -80,17 +80,35 @@ def test_transpose_openblas_handles_a_unit_extent(shape):
     run(shape, "OpenBLAS")
 
 
-@pytest.mark.parametrize("implementation", ["MKL", "OpenBLAS", "cuBLAS"])
-def test_a_one_element_operand_never_reaches_a_blas_call(implementation):
-    """The degenerate case must be intercepted BEFORE the library call is emitted, on every BLAS
-    expansion -- including the ones this machine cannot build. Expanding to an SDFG rather than a
-    CPP tasklet is what says the interception happened."""
-    from dace.sdfg.nodes import NestedSDFG
+@pytest.mark.parametrize("implementation", ["MKL", "OpenBLAS", "cuBLAS", "HPTT", "CPU", "CUDA"])
+def test_a_one_element_operand_is_a_plain_tasklet_copy_on_every_vendor_expansion(implementation):
+    """A one-element operand is a scalar to the codegen but a buffer to the vendor call, so every expansion emits the
+    copy itself, including the ones this machine cannot build. A nested SDFG holding only a Python tasklet says the
+    vendor call was never emitted."""
+    from dace.sdfg.nodes import NestedSDFG, Tasklet
 
     sdfg = build((1, 1), implementation)
     sdfg.expand_library_nodes()
     assert any(isinstance(n, NestedSDFG) for n, _ in sdfg.all_nodes_recursive()), (
         f"{implementation} emitted a library call for a one-element operand"
+    )
+    tasklets = [n for n, _ in sdfg.all_nodes_recursive() if isinstance(n, Tasklet)]
+    assert tasklets and all(t.language == dace.dtypes.Language.Python for t in tasklets)
+
+
+def test_a_one_element_operand_copies_its_value_through_the_cpu_tensor_expansion():
+    run((1, 1), "CPU")
+
+
+@pytest.mark.parametrize("implementation", ["HPTT", "CPU", "CUDA"])
+def test_differing_operand_types_warn_and_expand_pure_on_the_tensor_and_tiled_expansions(implementation):
+    sdfg = build((4, 3), implementation)
+    sdfg.arrays["out"].dtype = dace.float32
+    with pytest.warns(UserWarning, match="equal operand types"):
+        sdfg.expand_library_nodes()
+    assert not any(
+        isinstance(n, dace.nodes.Tasklet) and n.language == dace.dtypes.Language.CPP
+        for n, _ in sdfg.all_nodes_recursive()
     )
 
 
@@ -176,8 +194,14 @@ def test_a_device_resident_operand_expands_to_a_device_map():
 if __name__ == "__main__":
     for s in SHAPES:
         test_transpose_pure_handles_a_unit_extent(s)
+    for s in SHAPES:
+        test_transpose_openblas_handles_a_unit_extent(s)
+    for impl in ("HPTT", "CPU", "CUDA"):
+        test_differing_operand_types_warn_and_expand_pure_on_the_tensor_and_tiled_expansions(impl)
+    test_a_one_element_operand_copies_its_value_through_the_cpu_tensor_expansion()
+    for impl in ("MKL", "OpenBLAS", "cuBLAS", "HPTT", "CPU", "CUDA"):
+        test_a_one_element_operand_is_a_plain_tasklet_copy_on_every_vendor_expansion(impl)
     for impl in ("MKL", "OpenBLAS", "cuBLAS"):
-        test_a_one_element_operand_never_reaches_a_blas_call(impl)
         test_a_genuine_matrix_still_reaches_the_blas_call(impl)
         test_a_strided_operand_reaches_the_blas_call_with_its_row_stride(impl)
     for impl in ("pure", "OpenBLAS"):

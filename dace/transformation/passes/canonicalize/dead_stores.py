@@ -22,7 +22,6 @@ from dace.properties import CodeBlock
 from dace.sdfg import nodes
 from dace.sdfg import utils as sdutil
 from dace.sdfg.graph import MultiConnectorEdge
-from dace.sdfg.narrowing import as_basic, as_expr
 from dace.sdfg.propagation import propagate_memlets_nested_sdfg, propagate_memlets_scope
 from dace.sdfg.sdfg import InterstateEdge, interstate_bound_names
 from dace.sdfg.state import (
@@ -40,6 +39,7 @@ from dace.sdfg.state import (
 from dace.sdfg.tasklet_utils import copy_input_connector
 from dace.sdfg.utils import data_in_edges, data_out_edges
 from dace.subsets import Range, Subset
+from dace.symbolic import as_basic, as_expr
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation.interstate.loop_peeling import LoopPeeling
 from dace.transformation.interstate.loop_to_map import carried_local_transients, control_flow_reads_outside
@@ -1325,8 +1325,10 @@ def nest_last_subset(subset: Range | None, ends: dict[str, Any], assigned: Order
     return Range(points)
 
 
-def nested_parent(sdfg: SDFG, child_name: str) -> dict[str, Any] | None:
-    """The parent scope writing the nested ``child_name`` whole through one output connector, or ``None``."""
+def nested_parent(sdfg: SDFG, child_name: str, flow: dict[int, tuple[Any, ...]]) -> dict[str, Any] | None:
+    """The parent scope writing the nested ``child_name`` whole through one output connector, or ``None``. ``flow``
+    holds the facts of each parent SDFG already analysed (its accesses by name, control-flow reads, assigned symbols),
+    so a sweep over many outputs analyses each parent once."""
     parent_state = sdfg.parent
     nested = sdfg.parent_nsdfg_node
     if parent_state is None or nested is None or child_name not in nested.out_connectors:
@@ -1356,20 +1358,53 @@ def nested_parent(sdfg: SDFG, child_name: str) -> dict[str, Any] | None:
         symbolic.equal(a, b) is not True for a, b in zip(child_shape, parent_desc.shape)
     ):
         return None
-    parent_accesses = [
-        (state, node) for state in parent_sdfg.states() for node in state.data_nodes() if node.data == parent_name
-    ]
-    named, edge_reads = control_flow_reads(parent_sdfg)
+    if id(parent_sdfg) not in flow:
+        parent_accesses: dict[str, list[tuple[SDFGState, nodes.AccessNode]]] = {}
+        for state in parent_sdfg.states():
+            for node in state.data_nodes():
+                parent_accesses.setdefault(node.data, []).append((state, node))
+        flow[id(parent_sdfg)] = (
+            parent_accesses,
+            *control_flow_reads(parent_sdfg),
+            loop_analysis.assigned_symbols(parent_sdfg),
+        )
+    parent_accesses, named, edge_reads, assigned = flow[id(parent_sdfg)]
     return {
         "sdfg": parent_sdfg,
         "state": parent_state,
         "node": nested,
         "name": parent_name,
-        "accesses": parent_accesses,
+        "accesses": parent_accesses.get(parent_name, []),
         "named": named,
         "edge_reads": edge_reads,
-        "assigned": loop_analysis.assigned_symbols(parent_sdfg),
+        "assigned": assigned,
     }
+
+
+def stored_accesses(
+    sdfg: SDFG,
+) -> tuple[dict[str, list[tuple[SDFGState, nodes.AccessNode]]], dict[str, dict[str, Any]]]:
+    """Accesses of every transient array and of every output of ``sdfg`` that a parent transient receives, with the
+    parent facts of each such output. The parent analysis runs once per array and once per parent SDFG."""
+    accesses: dict[str, list[tuple[SDFGState, nodes.AccessNode]]] = {}
+    nested_parents: dict[str, dict[str, Any]] = {}
+    rejected: OrderedSet[str] = OrderedSet()
+    flow: dict[int, tuple[Any, ...]] = {}
+    for state in sdfg.states():
+        for node in state.data_nodes():
+            desc = sdfg.arrays[node.data]
+            if type(desc) is not data.Array:
+                continue
+            if not desc.transient and node.data not in nested_parents:
+                if node.data in rejected:
+                    continue
+                parent = nested_parent(sdfg, node.data, flow)
+                if parent is None:
+                    rejected.add(node.data)
+                    continue
+                nested_parents[node.data] = parent
+            accesses.setdefault(node.data, []).append((state, node))
+    return accesses, nested_parents
 
 
 def independent_last_subset(sdfg: SDFG, last: Range, scan_axis: int) -> Range | None:
@@ -1414,20 +1449,7 @@ def independent_last_subset(sdfg: SDFG, last: Range, scan_axis: int) -> Range | 
 
 def sink_apply_sdfg(sdfg: SDFG, loops: list[LoopRegion]) -> int:
     """Move every last-only scan store of ``loops`` after its loop; how many stores moved."""
-    accesses: dict[str, list[tuple[SDFGState, nodes.AccessNode]]] = {}
-    nested_parents: dict[str, dict[str, Any]] = {}
-    for state in sdfg.states():
-        for node in state.data_nodes():
-            desc = sdfg.arrays[node.data]
-            if type(desc) is not data.Array:
-                continue
-            if desc.transient:
-                accesses.setdefault(node.data, []).append((state, node))
-                continue
-            parent = nested_parent(sdfg, node.data)
-            if parent is not None:
-                accesses.setdefault(node.data, []).append((state, node))
-                nested_parents[node.data] = parent
+    accesses, nested_parents = stored_accesses(sdfg)
     if not accesses:
         return 0
     named, edge_reads = control_flow_reads(sdfg)
@@ -1704,32 +1726,35 @@ def self_feeds(state: SDFGState, edge: Any, name: str) -> list[subsets.Range] | 
     return fed or None
 
 
-def read_subsets(sdfg: SDFG, name: str) -> list[tuple[subsets.Range, list[subsets.Range] | None]] | None:
-    """Every subset of ``name`` read in ``sdfg``'s dataflow, each with the subsets of ``name`` alone it feeds
-    (:func:`self_feeds`), or ``None`` where a read is not a range, control flow reads ``name`` or a view binds it."""
-    if name in loop_analysis.control_reads(sdfg):
-        return None
-    found = []
+ReadRows = list[tuple[subsets.Range, list[subsets.Range] | None]]
+
+
+def read_subsets(sdfg: SDFG) -> dict[str, ReadRows | None]:
+    """Every subset of each array read in ``sdfg``'s dataflow, each with the subsets of that array alone it feeds
+    (:func:`self_feeds`), gathered in one walk; ``None`` for an array whose read is not a range, that control flow
+    reads or that a view binds. Arrays nothing reads are absent."""
+    blocked: OrderedSet[str] = OrderedSet(loop_analysis.control_reads(sdfg))
+    found: dict[str, ReadRows | None] = {}
     for state in sdfg.states():
         for node in state.data_nodes():
-            desc = node.desc(sdfg)
-            if isinstance(desc, data.View) and any(e.data.data == name for e in state.all_edges(node)):
-                return None
-            if node.data != name:
+            if isinstance(node.desc(sdfg), data.View):
+                blocked.update(e.data.data for e in state.all_edges(node))
+            if found.get(node.data, []) is None:
                 continue
             for edge in state.out_edges(node):
                 if edge.data.is_empty():
                     continue
                 subset = edge.data.get_src_subset(edge, state)
                 if not isinstance(subset, subsets.Range):
-                    return None
-                found.append((subset, self_feeds(state, edge, name)))
+                    found[node.data] = None
+                    break
+                found.setdefault(node.data, []).append((subset, self_feeds(state, edge, node.data)))
+    for name in blocked:
+        found[name] = None
     return found
 
 
-def axis_rows(
-    reads: list[tuple[subsets.Range, list[subsets.Range] | None]], axis: int, bound: set[str], facts: symbolic.Facts
-) -> Rows | None:
+def axis_rows(reads: ReadRows, axis: int, bound: set[str], facts: symbolic.Facts) -> Rows | None:
     """The live rows of one axis: the hull of the reads that feed anything but the array itself, grown by each read
     that feeds the array at rows that may be live, to a fixed point; ``None`` when a needed read's rows are not
     decidable (a symbol some scope rebinds) or nothing outside the array reads it."""
@@ -1771,16 +1796,16 @@ def axis_rows(
     return rows
 
 
-def live_rows(sdfg: SDFG, name: str, bound: set[str]) -> tuple[int, Rows] | None:
+def live_rows(
+    sdfg: SDFG, name: str, bound: set[str], reads: dict[str, ReadRows | None], facts: symbolic.Facts
+) -> tuple[int, Rows] | None:
     """The first axis of ``name`` whose live rows (:func:`axis_rows`) lie strictly inside its extent, with them; else
-    ``None``."""
-    desc = sdfg.arrays[name]
-    facts = sdfg.facts()
-    reads = read_subsets(sdfg, name)
-    if not reads:
+    ``None``. ``reads`` is :func:`read_subsets` of ``sdfg``, ``facts`` its facts."""
+    read = reads.get(name)
+    if not read:
         return None
-    for axis, extent in enumerate(desc.shape):
-        rows = axis_rows(reads, axis, bound, facts)
+    for axis, extent in enumerate(sdfg.arrays[name].shape):
+        rows = axis_rows(read, axis, bound, facts)
         if rows is not None and inside(rows, extent, facts):
             return axis, rows
     return None
@@ -2109,20 +2134,7 @@ def nested_store_liveness(
 
 def scan_sink_stores(sdfg: SDFG) -> dict[int, subsets.Range]:
     """The loop stores only the last iteration's value of which a later read observes, by write edge id."""
-    accesses: dict[str, list[tuple[SDFGState, nodes.AccessNode]]] = {}
-    nested_parents: dict[str, dict[str, Any]] = {}
-    for state in sdfg.states():
-        for node in state.data_nodes():
-            desc = sdfg.arrays[node.data]
-            if type(desc) is not data.Array:
-                continue
-            if desc.transient:
-                accesses.setdefault(node.data, []).append((state, node))
-                continue
-            parent = nested_parent(sdfg, node.data)
-            if parent is not None:
-                accesses.setdefault(node.data, []).append((state, node))
-                nested_parents[node.data] = parent
+    accesses, nested_parents = stored_accesses(sdfg)
     if not accesses:
         return {}
     named, edge_reads = control_flow_reads(sdfg)
@@ -2237,9 +2249,10 @@ def element_liveness(sdfg: SDFG, peel: bool = True) -> list[Liveness]:
         loops = [region for region in sd.all_control_flow_regions() if isinstance(region, LoopRegion)]
 
         row_of: dict[str, tuple[int, Rows]] = {}
+        rows_read = read_subsets(sd)
         for name, desc in sd.arrays.items():
             if type(desc) is data.Array and desc.transient and desc.shape:
-                rows = live_rows(sd, name, reads.bound)
+                rows = live_rows(sd, name, reads.bound, rows_read, facts)
                 if rows is not None:
                     row_of[name] = rows
 
@@ -2497,7 +2510,7 @@ def shrink_write(sd: SDFG, state: SDFGState, edge: Any, live: subsets.Range) -> 
         return narrow_to_kept(state, edge, kept)
     reads = Reads(sd)
     reads.boxes = reads.gather()
-    found = live_rows(sd, edge.dst.data, reads.bound)
+    found = live_rows(sd, edge.dst.data, reads.bound, read_subsets(sd), sd.facts())
     if found is None:
         current = edge.data.get_dst_subset(edge, state)
         if isinstance(current, subsets.Range) and same_subset(current, live):

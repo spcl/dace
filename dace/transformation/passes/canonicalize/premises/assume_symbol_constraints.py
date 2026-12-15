@@ -8,10 +8,11 @@ from typing import Any
 import sympy
 
 from dace import SDFG, dtypes, symbolic
+from dace.ordered import OrderedSet
 from dace.sdfg import SDFGState, nodes
 from dace.sdfg import tasklet_utils as tutil
-from dace.sdfg.narrowing import as_basic, as_expr
 from dace.sdfg.state import ControlFlowBlock
+from dace.symbolic import as_basic, as_expr
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation import transformation as xf
 from dace.transformation.tracked_assumptions import tracked_assumptions
@@ -78,7 +79,7 @@ def sized_symbols(sdfg: SDFG) -> list[sympy.Symbol]:
 GUARD_STATE_LABEL = "_assume_nonneg_syms"
 
 #: Symbols with these dtypes can be negative and so are worth guarding.
-SIGNED_INTEGER_DTYPES: dict[dtypes.typeclass, None] = dict.fromkeys(
+SIGNED_INTEGER_DTYPES: OrderedSet[dtypes.typeclass] = OrderedSet(
     [dtypes.int8, dtypes.int16, dtypes.int32, dtypes.int64]
 )
 
@@ -134,7 +135,7 @@ def sized_names(sdfg: SDFG) -> set[str]:
 def collect_assumptions(sdfg: SDFG) -> list[symbolic.SymbolicType]:
     """The full list of relations that must hold at runtime for the SDFG to be correct, deduped and ordered for a stable
     guard."""
-    free = dict.fromkeys(sdfg.used_symbols(all_symbols=False))
+    free = OrderedSet(sdfg.used_symbols(all_symbols=False))
     # A symbol declared positive is reasoned about as ``> 0`` (an empty-range guard is dropped for it), so zero
     # violates its contract as much as a negative value does
     predicates = root_of(sdfg).symbol_repo.params.predicates

@@ -12,6 +12,8 @@ hold, a partly live one shrinks to the live rows, a conditionally live one is gu
 only at its last element moves after its loop, and a second run finds nothing left to do.
 """
 
+from unittest import mock
+
 import numpy as np
 
 import dace
@@ -20,11 +22,13 @@ from dace.libraries.standard.nodes.fill import FillLibraryNode
 from dace.libraries.standard.nodes.reduce import Reduce
 from dace.sdfg import nodes
 from dace.sdfg.state import ConditionalBlock
+from dace.transformation.passes.canonicalize import dead_stores
 from dace.transformation.passes.canonicalize.dead_stores import (
     EliminateDeadStores,
     element_liveness,
     is_transient_array,
     peeled_edges,
+    scan_sink_stores,
 )
 from dace.transformation.passes.simplify import SimplifyPass
 
@@ -611,6 +615,30 @@ def test_dead_dataflow_result_is_counted_not_added_as_a_dict():
     assert EliminateDeadStores().apply_pass(sdfg, {}) is None
 
 
+# Reproducer: dead_stores: analyse each nested parent once per sweep in scan_sink_stores (617c21235a)
+def test_scan_sink_stores_analyses_the_parent_once_for_many_outputs():
+    outer, inner = dace.SDFG("outer"), dace.SDFG("inner")
+    outputs = [f"c{k}" for k in range(5)]
+    state = outer.add_state("o")
+    inner_state = inner.add_state("i")
+    for name in outputs:
+        inner.add_array(name, [8], dace.float64)
+        outer.add_transient(f"p_{name}", [8], dace.float64)
+        task = inner_state.add_tasklet(f"t_{name}", {}, {"o"}, "o = 1")
+        inner_state.add_edge(task, "o", inner_state.add_write(name), None, dace.Memlet(f"{name}[0]"))
+    nested = state.add_nested_sdfg(inner, set(), set(outputs))
+    for name in outputs:
+        state.add_edge(nested, name, state.add_write(f"p_{name}"), None, dace.Memlet(f"p_{name}[0:8]"))
+
+    with mock.patch.object(
+        dead_stores, "control_flow_reads", autospec=True, side_effect=dead_stores.control_flow_reads
+    ) as reads:
+        scan_sink_stores(inner)
+
+    # Once for ``inner`` itself and once for the parent all five outputs share
+    assert reads.call_count == 2
+
+
 if __name__ == "__main__":
     test_covered_write_is_dead_and_covering_writes_stay()
     test_partly_covered_write_stays()
@@ -638,3 +666,4 @@ if __name__ == "__main__":
     test_affine_row_map_shrinks_and_values_hold()
     test_scan_store_moves_after_the_loop_and_values_hold()
     test_loop_carried_argument_store_peels_and_transient_stays()
+    test_scan_sink_stores_analyses_the_parent_once_for_many_outputs()

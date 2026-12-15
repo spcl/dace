@@ -749,6 +749,11 @@ class ExpandReduceAuto(pm.ExpandTransformation):
         return ExpandReduceOpenMP.expansion(node, state, sdfg)
 
 
+def openmp_reducible_types(input_type: dtypes.typeclass, output_type: dtypes.typeclass) -> bool:
+    """Whether an OpenMP reduction takes these element types: scalars only, no struct / vector / pointer."""
+    return type(input_type) is dtypes.typeclass and type(output_type) is dtypes.typeclass
+
+
 @dace.library.expansion
 class ExpandReduceOpenMP(pm.ExpandTransformation):
     """CPU lowering of the ``Reduce`` node onto the ``dace::reduce`` runtime facility.
@@ -917,10 +922,10 @@ class ExpandReduceOpenMP(pm.ExpandTransformation):
             return ExpandReducePure.expansion(node, state, sdfg)
 
         # Scalar element types only; a struct / vector / pointer dtype has no OpenMP reduction.
-        if type(input_data.dtype) is not dtypes.typeclass or type(output_data.dtype) is not dtypes.typeclass:
+        if not openmp_reducible_types(input_data.dtype, output_data.dtype):
             warnings.warn(
-                "Reduction element type %s -> %s is not a scalar type, using the pure expansion"
-                % (input_data.dtype, output_data.dtype)
+                f"Reduce {node.label}: OpenMP takes scalar element types, got {input_data.dtype} -> "
+                f"{output_data.dtype}, using the pure expansion"
             )
             return ExpandReducePure.expansion(node, state, sdfg)
 
@@ -1850,13 +1855,18 @@ class ExpandReduceGPUAuto(pm.ExpandTransformation):
 
         partial_identity = dtypes.reduction_identity(raw_output_data.dtype.base_type, redtype)
         if partial_identity is None:
-            warnings.warn(f"Cannot use GPUAuto expansion: {redtype} has no neutral partial value. Falling back to Pure")
+            warnings.warn(
+                f"Reduce {node.label}: the GPUAuto expansion needs a neutral partial value, {redtype} on "
+                f"{raw_output_data.dtype.base_type} has none, using the pure expansion"
+            )
             return ExpandReducePure.expansion(node, state, sdfg)
 
         # Standardize and squeeze axes
         axes = node.axes if node.axes is not None else list(range(len(inedge.data.subset)))
         # this removes reduction of size 1 axes from the list
         axes = [axis for axis in axes if axis in isqdim]
+        if not axes:  # Degenerate reduction: a copy, with no device schedule to plan
+            return ExpandReducePure.expansion(node, state, sdfg)
 
         # Describe the actual input region to the planner, whether it is an array or a view. The
         # connector supplies the subset's starting offset; its shape and descriptor-stride × memlet-step

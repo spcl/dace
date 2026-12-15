@@ -3,19 +3,21 @@
 
 import copy
 import re
+from collections.abc import Iterable, Mapping
 from typing import Any
 
 import dace
 from dace import graphlib as nx
 from dace import symbolic
 from dace.memlet import Memlet
+from dace.ordered import OrderedSet
 from dace.sdfg import nodes, tasklet_utils
 from dace.sdfg import utils as sdutil
 from dace.sdfg.graph import MultiConnectorEdge
-from dace.sdfg.narrowing import as_expr
 from dace.sdfg.state import LoopRegion, SDFGState, is_written
 from dace.sdfg.utils import value_edges
 from dace.subsets import Subset
+from dace.symbolic import as_expr
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation.interstate.state_fusion import StateFusion
 from dace.transformation.passes.analysis import loop_analysis
@@ -177,7 +179,7 @@ def lane_signature(
     loop: LoopRegion,
     states: list[SDFGState],
     lane: int,
-    private: dict[SDFGState, dict[nodes.Node, None]],
+    private: dict[SDFGState, OrderedSet[nodes.Node]],
     edges: dict[SDFGState, list[MultiConnectorEdge[Memlet]]],
     aliases: dict[str, str],
     sym_offset: dict[str, int],
@@ -214,7 +216,7 @@ def lane_signature(
 
     roots: list = sorted(gathers[sym] for sym, offset in sym_offset.items() if offset == lane)
     for st in states:
-        mine = private.get(st, {})
+        mine = private.get(st, OrderedSet())
 
         def node_key(node: nodes.Node) -> Any:
             if isinstance(node, nodes.AccessNode):
@@ -252,25 +254,25 @@ def scalar_accumulator_sink(state: SDFGState) -> nodes.AccessNode | None:
     """The state's only sink, if it is a scalar the state also reads: a reduction with no other output."""
     access = [n for n in state.nodes() if isinstance(n, nodes.AccessNode)]
     sinks = [n for n in access if state.out_degree(n) == 0]
-    sources = dict.fromkeys(n.data for n in access if state.in_degree(n) == 0)
+    sources = OrderedSet(n.data for n in access if state.in_degree(n) == 0)
     if len(sinks) != 1 or sinks[0].data not in sources:
         return None
     desc = state.sdfg.arrays.get(sinks[0].data)
     return sinks[0] if desc is not None and desc.total_size == 1 else None
 
 
-def forward_reach(state: SDFGState, lane_edges: dict[int, list]) -> dict[nodes.Node, dict[int, None]]:
+def forward_reach(state: SDFGState, lane_edges: dict[int, list]) -> dict[nodes.Node, OrderedSet[int]]:
     """The lanes whose edges reach each node along out-edges."""
-    reached_by: dict[nodes.Node, dict[int, None]] = {}
+    reached_by: dict[nodes.Node, OrderedSet[int]] = {}
     for d, edges in lane_edges.items():
         frontier = [e.dst for e in edges]
-        seen: dict = {}
+        seen: OrderedSet[nodes.Node] = OrderedSet()
         while frontier:
             n = frontier.pop()
             if n in seen:
                 continue
-            seen[n] = None
-            reached_by.setdefault(n, {})[d] = None
+            seen.add(n)
+            reached_by.setdefault(n, OrderedSet()).add(d)
             frontier.extend(e.dst for e in state.out_edges(n))
     return reached_by
 
@@ -378,11 +380,11 @@ class RerollUnrolledLoops(ppl.Pass):
         """Lane offset of a memlet subset, and whether it is a lane edge at all."""
         if subset is None:
             return None, True
-        names = dict.fromkeys(str(s) for s in subset.free_symbols)
+        names = OrderedSet(str(s) for s in subset.free_symbols)
         if loop_var in names:
             off = _index_offset(subset, loop_var)
             return (off, off is not None)
-        lane_syms = dict.fromkeys(n for n in names if n in sym_offset)
+        lane_syms = OrderedSet(n for n in names if n in sym_offset)
         if lane_syms:
             if len(lane_syms) != 1:
                 return None, False
@@ -414,7 +416,7 @@ class RerollUnrolledLoops(ppl.Pass):
                 expr = symbolic.pystr_to_symbolic(rhs.strip())
             except Exception:
                 return False
-            return dict.fromkeys(str(s) for s in expr.free_symbols) == dict.fromkeys(["__inp"])
+            return OrderedSet(str(s) for s in expr.free_symbols) == OrderedSet(["__inp"])
         return False
 
     def _carried_accumulator_op(self, state: SDFGState, acc: str) -> str | None:
@@ -437,17 +439,17 @@ class RerollUnrolledLoops(ppl.Pass):
                 return None
         return op
 
-    def _accumulators_folded_once(self, loop: LoopRegion, accs: dict[str, None], op: str) -> bool:
+    def _accumulators_folded_once(self, loop: LoopRegion, accs: OrderedSet[str], op: str) -> bool:
         """Whether the loop's per-lane accumulators are consumed by ONE binary ``op`` tree."""
         sdfg = loop.sdfg
-        body = dict.fromkeys(loop.all_control_flow_blocks(recursive=True))
+        body = OrderedSet(loop.all_control_flow_blocks(recursive=True))
         for e in sdfg.all_interstate_edges(recursive=True):
             syms = e.data.free_symbols  # once per edge, not once per (edge, accumulator)
             if any(a in syms for a in accs):
                 return False
-        leaves: dict = {}
-        seen_names: dict[str, None] = {}
-        host: dict[SDFGState, None] = {}
+        leaves: OrderedSet[nodes.Node] = OrderedSet()
+        seen_names: OrderedSet[str] = OrderedSet()
+        host: OrderedSet[SDFGState] = OrderedSet()
         for st in sdfg.states():
             if st in body:
                 continue
@@ -460,9 +462,9 @@ class RerollUnrolledLoops(ppl.Pass):
                     continue
                 if st.out_degree(n) != 1 or n.data in seen_names:
                     return False
-                leaves[n] = None
-                seen_names[n.data] = None
-                host[st] = None
+                leaves.add(n)
+                seen_names.add(n.data)
+                host.add(st)
         if len(leaves) != len(accs) or len(host) != 1:
             return False
         state = next(iter(host))
@@ -476,7 +478,7 @@ class RerollUnrolledLoops(ppl.Pass):
         used_outside = {
             n.data for st in sdfg.states() if st is not state for n in st.nodes() if isinstance(n, nodes.AccessNode)
         }
-        root_ops: dict = {}
+        root_ops: OrderedSet[nodes.Node] = OrderedSet()
         for leaf in leaves:
             cur: nodes.Node = leaf
             last_op: nodes.Node | None = None
@@ -497,12 +499,12 @@ class RerollUnrolledLoops(ppl.Pass):
                     break
             if last_op is None:
                 return False
-            root_ops[last_op] = None
+            root_ops.add(last_op)
         return len(root_ops) == 1
 
-    def _shared_nodes(self, state: SDFGState) -> dict[nodes.Node, None]:
+    def _shared_nodes(self, state: SDFGState) -> OrderedSet[nodes.Node]:
         """Boundary access nodes of a state (external arrays + read-only sources)."""
-        shared: dict[nodes.Node, None] = {}
+        shared: OrderedSet[nodes.Node] = OrderedSet()
         for n in state.nodes():
             if not isinstance(n, nodes.AccessNode):
                 continue
@@ -513,14 +515,14 @@ class RerollUnrolledLoops(ppl.Pass):
                 or not value_edges(state.in_edges(n))
                 or not value_edges(state.out_edges(n))
             ):
-                shared[n] = None
+                shared.add(n)
         return shared
 
     def _lane_nodes(
-        self, state: SDFGState, lane_edges: list[MultiConnectorEdge[Memlet]], shared: dict[nodes.Node, None]
-    ) -> dict[nodes.Node, None]:
+        self, state: SDFGState, lane_edges: list[MultiConnectorEdge[Memlet]], shared: OrderedSet[nodes.Node]
+    ) -> OrderedSet[nodes.Node]:
         """Internal (non-shared) nodes reachable from a lane's boundary edges."""
-        seen: dict[nodes.Node, None] = {}
+        seen: OrderedSet[nodes.Node] = OrderedSet()
         frontier: list[nodes.Node] = []
         for e in lane_edges:
             frontier.extend(n for n in (e.src, e.dst) if n not in shared)
@@ -528,7 +530,7 @@ class RerollUnrolledLoops(ppl.Pass):
             n = frontier.pop()
             if n in seen:
                 continue
-            seen[n] = None
+            seen.add(n)
             frontier.extend(e.src for e in value_edges(state.in_edges(n)) if e.src not in shared)
             frontier.extend(e.dst for e in value_edges(state.out_edges(n)) if e.dst not in shared)
         return seen
@@ -550,9 +552,9 @@ class RerollUnrolledLoops(ppl.Pass):
                 return False
             edge_offsets[st] = offsets
 
-        all_offsets = dict.fromkeys(sym_offset.values())
+        all_offsets = OrderedSet(sym_offset.values())
         for st in states:
-            all_offsets.update(dict.fromkeys(edge_offsets[st].values()))
+            all_offsets.update(edge_offsets[st].values())
         if not all_offsets:
             return False
 
@@ -592,7 +594,7 @@ class RerollUnrolledLoops(ppl.Pass):
             return False
 
         # Re-roll: drop every lane but offset 0
-        drop_offsets = dict.fromkeys(distinct[1:])
+        drop_offsets = OrderedSet(distinct[1:])
         for st in states:
             for d in drop_offsets:
                 for edge in lane_edges[d][st]:
@@ -611,20 +613,24 @@ class RerollUnrolledLoops(ppl.Pass):
         return True
 
     def lane_partition(
-        self, states: list[SDFGState], lane_edges: dict[int, dict[SDFGState, list]], shared: dict
-    ) -> dict[SDFGState, dict[int, dict]] | None:
-        """Per state, the nodes each lane's boundary edges reach, or ``None`` if two lanes meet at a node or a non-access node belongs to no lane (the re-rolled body runs ``m`` times as often)."""
-        lane_nodes: dict[SDFGState, dict[int, dict]] = {}
+        self,
+        states: list[SDFGState],
+        lane_edges: dict[int, dict[SDFGState, list]],
+        shared: dict[SDFGState, OrderedSet[nodes.Node]],
+    ) -> dict[SDFGState, dict[int, OrderedSet[nodes.Node]]] | None:
+        """Per state, the nodes each lane's boundary edges reach, or ``None`` if two lanes meet at a node or a
+        non-access node belongs to no lane (the re-rolled body runs ``m`` times as often)."""
+        lane_nodes: dict[SDFGState, dict[int, OrderedSet[nodes.Node]]] = {}
         for st in states:
-            visited_by: dict = {}
+            visited_by: dict[nodes.Node, OrderedSet[int]] = {}
             for d, per_state in lane_edges.items():
                 for n in self._lane_nodes(st, per_state[st], shared[st]):
-                    visited_by.setdefault(n, {})[d] = None
-            per_lane: dict[int, dict] = {d: {} for d in lane_edges}
+                    visited_by.setdefault(n, OrderedSet()).add(d)
+            per_lane: dict[int, OrderedSet[nodes.Node]] = {d: OrderedSet() for d in lane_edges}
             for n, lanes_visiting in visited_by.items():
                 if len(lanes_visiting) != 1:
                     return None
-                per_lane[next(iter(lanes_visiting))][n] = None
+                per_lane[next(iter(lanes_visiting))].add(n)
             if any(n not in visited_by for n in st.nodes() if not isinstance(n, nodes.AccessNode)):
                 return None
             lane_nodes[st] = per_lane
@@ -634,8 +640,8 @@ class RerollUnrolledLoops(ppl.Pass):
         self,
         loop: LoopRegion,
         states: list[SDFGState],
-        lane_nodes: dict[SDFGState, dict[int, dict]],
-        shared: dict,
+        lane_nodes: dict[SDFGState, dict[int, OrderedSet[nodes.Node]]],
+        shared: dict[SDFGState, OrderedSet[nodes.Node]],
         edge_offsets: dict[SDFGState, dict[MultiConnectorEdge[Memlet], int]],
     ) -> dict[int, tuple[str, SDFGState]] | None:
         """Per lane, its carried accumulator of the ``s0 OP= f(i); s1 OP= f(i+g); s = s0 OP s1`` shape; ``{}`` if no lane carries one, ``None`` if only some do or the accumulators are not folded by one ``OP`` tree."""
@@ -655,18 +661,18 @@ class RerollUnrolledLoops(ppl.Pass):
         if not acc:
             return acc
         m = len(carried)
-        names = dict.fromkeys(name for name, unused_state in acc.values())
+        names = OrderedSet(name for name, unused_state in acc.values())
         if len(acc) != m or len(names) != m:
             return None
-        ops = dict.fromkeys(self._carried_accumulator_op(st, name) for name, st in acc.values())
+        ops = OrderedSet(self._carried_accumulator_op(st, name) for name, st in acc.values())
         if len(ops) != 1 or next(iter(ops)) is None:
             return None
         return acc if self._accumulators_folded_once(loop, names, next(iter(ops))) else None
 
-    def _cut_nodes(self, state: SDFGState) -> dict[nodes.Node, None]:
+    def _cut_nodes(self, state: SDFGState) -> OrderedSet[nodes.Node]:
         """AccessNodes of the loop's VISIBLE containers -- where the value walk stops."""
         arrays = state.sdfg.arrays
-        return dict.fromkeys(
+        return OrderedSet(
             n
             for n in state.nodes()
             if isinstance(n, nodes.AccessNode) and not (n.data in arrays and arrays[n.data].transient)
@@ -684,7 +690,7 @@ class RerollUnrolledLoops(ppl.Pass):
         return {state.node_id(n): i for i, n in enumerate(sdutil.dfs_topological_sort(state))}
 
     def _value_components(
-        self, states: list[SDFGState], cut: list[dict[nodes.Node, None]]
+        self, states: list[SDFGState], cut: list[OrderedSet[nodes.Node]]
     ) -> list[list[tuple[int, nodes.Node]]]:
         """Partition the body's non-boundary nodes into connected VALUE components."""
         keys = [(si, st.node_id(n)) for si, st in enumerate(states) for n in st.nodes() if n not in cut[si]]
@@ -732,10 +738,12 @@ class RerollUnrolledLoops(ppl.Pass):
         # overlap would store a position twice, and both break the read-ahead argument above.
         if step != m * g:
             return False
-        private = {d: {st: {} for st in states} for d in distinct}
+        private: dict[int, dict[SDFGState, OrderedSet[nodes.Node]]] = {
+            d: {st: OrderedSet() for st in states} for d in distinct
+        }
         for d in distinct:
             for si, node in comps[lanes[d]]:
-                private[d][states[si]][node] = None
+                private[d][states[si]].add(node)
         if not self._lanes_match(loop, states, private, {d: {} for d in distinct}, {}, {}):
             return False
         if sorted(distinct, key=lambda d: order[d]) != distinct:
@@ -754,7 +762,7 @@ class RerollUnrolledLoops(ppl.Pass):
         return True
 
     def component_boundaries(
-        self, states: list[SDFGState], cut: list[dict[nodes.Node, None]], comps: list[list[tuple[int, nodes.Node]]]
+        self, states: list[SDFGState], cut: list[OrderedSet[nodes.Node]], comps: list[list[tuple[int, nodes.Node]]]
     ) -> list[list] | None:
         """Per value component, its ``(state index, edge, container node, is_read)`` edges to the visible containers, or ``None`` for a bare container-to-container copy, which belongs to no lane."""
         owner: dict[tuple[int, int], int] = {}
@@ -790,7 +798,7 @@ class RerollUnrolledLoops(ppl.Pass):
                 if not ok or (off is None and not is_read):
                     return None
                 offsets.append((is_read, off, si, e))
-            stored_at = dict.fromkeys(off for is_read, off, unused_si, unused_edge in offsets if not is_read)
+            stored_at = OrderedSet(off for is_read, off, unused_si, unused_edge in offsets if not is_read)
             if len(stored_at) != 1:
                 return None
             d = next(iter(stored_at))
@@ -838,17 +846,19 @@ class RerollUnrolledLoops(ppl.Pass):
             return False
 
         # Private: reached from one offset, off the accumulator's spine.
-        private = {d: {st: {} for st in states} for d in distinct}
+        private: dict[int, dict[SDFGState, OrderedSet[nodes.Node]]] = {
+            d: {st: OrderedSet() for st in states} for d in distinct
+        }
         for n, offs in reached_by.items():
             if len(offs) == 1 and n not in spine:
-                private[next(iter(offs))][st][n] = None
+                private[next(iter(offs))][st].add(n)
         if not self._lanes_match(loop, states, private, {d: {st: per_lane_edges[d]} for d in distinct}, {}, {}):
             return False
         if loop_analysis.read_outside(loop.sdfg, loop, set(), self._scratch({0: {st: reached_by}}) - {sink.data}):
             return False
 
         # Rewrite.
-        drop_offsets = dict.fromkeys(distinct[1:])  # already sorted -- dict.fromkeys keeps that order
+        drop_offsets = OrderedSet(distinct[1:])  # already sorted, and OrderedSet keeps that order
         for d in distinct[1:]:
             for edge in per_lane_edges[d]:
                 if edge in st.edges():
@@ -857,7 +867,7 @@ class RerollUnrolledLoops(ppl.Pass):
             offs = reached_by.get(n)
             if offs and all(o in drop_offsets for o in offs):
                 st.remove_node(n)
-        self._collapse_merge_tree(st, dict.fromkeys(n for n in st.nodes() if self._associative_op_kind(n) == fold_op))
+        self._collapse_merge_tree(st, OrderedSet(n for n in st.nodes() if self._associative_op_kind(n) == fold_op))
         drop_isolated_access_nodes(st)
 
         self._rewrite_step(loop, loop_var, g, m)
@@ -894,21 +904,21 @@ class RerollUnrolledLoops(ppl.Pass):
             fold_op = op
         return fold_op
 
-    def _fold_spine(self, state: SDFGState, sink: nodes.AccessNode, op: str) -> dict[nodes.Node, None] | None:
+    def _fold_spine(self, state: SDFGState, sink: nodes.AccessNode, op: str) -> OrderedSet[nodes.Node] | None:
         """The nodes from the accumulator's read to ``sink``, or ``None`` if it passes anything but ``op`` folds."""
         reads = [
             n for n in state.data_nodes() if n.data == sink.data and state.in_degree(n) == 0 and state.out_degree(n) > 0
         ]
         if len(reads) != 1 or state.out_degree(reads[0]) != 1:
             return None
-        spine: dict[nodes.Node, None] = {}
+        spine: OrderedSet[nodes.Node] = OrderedSet()
         node = state.out_edges(reads[0])[0].dst
         while node is not sink:
             if (self._associative_op_kind(node) != op and not self._is_transparent_spine(state, node)) or (
                 state.out_degree(node) != 1
             ):
                 return None
-            spine[node] = None
+            spine.add(node)
             node = state.out_edges(node)[0].dst
         return spine
 
@@ -916,7 +926,7 @@ class RerollUnrolledLoops(ppl.Pass):
         self,
         loop: LoopRegion,
         states: list[SDFGState],
-        private: dict[int, dict],
+        private: dict[int, dict[SDFGState, OrderedSet[nodes.Node]]],
         edges: dict[int, dict],
         aliases: dict[str, str],
         sym_offset: dict[str, int],
@@ -936,8 +946,9 @@ class RerollUnrolledLoops(ppl.Pass):
         ]
         return bool(sigs[0]) and all(sig == sigs[0] for sig in sigs[1:])
 
-    def _scratch(self, private: dict[int, dict]) -> set[str]:
-        """The containers of the lanes' private nodes: a read of one after the loop would see another position's value, or none at all if its lane is dropped."""
+    def _scratch(self, private: Mapping[int, Mapping[SDFGState, Iterable[nodes.Node]]]) -> set[str]:
+        """The containers of the lanes' private nodes: a read of one after the loop would see another position's
+        value, or none at all if its lane is dropped."""
         return {
             n.data
             for per_state in private.values()
@@ -946,7 +957,7 @@ class RerollUnrolledLoops(ppl.Pass):
             if isinstance(n, nodes.AccessNode)
         }
 
-    def _collapse_merge_tree(self, state: SDFGState, merges: dict[nodes.Node, None]) -> None:
+    def _collapse_merge_tree(self, state: SDFGState, merges: OrderedSet[nodes.Node]) -> None:
         """Splice each surviving merge tasklet to passthrough its one live input."""
         # Process merges in topological order (closer to the leaves first) so a
         # later merge sees its already-collapsed predecessors as direct edges.
@@ -984,14 +995,14 @@ class RerollUnrolledLoops(ppl.Pass):
         self, states: list[SDFGState], edge_offsets: dict[SDFGState, dict[MultiConnectorEdge[Memlet], int]]
     ) -> bool:
         """Whether any array is both read and written by the lanes."""
-        reads: dict = {}
-        writes: dict = {}
+        reads: OrderedSet[str] = OrderedSet()
+        writes: OrderedSet[str] = OrderedSet()
         for st in states:
             for edge in edge_offsets[st]:
                 if isinstance(edge.src, nodes.AccessNode):
-                    reads[edge.src.data] = None
+                    reads.add(edge.src.data)
                 if isinstance(edge.dst, nodes.AccessNode):
-                    writes[edge.dst.data] = None
+                    writes.add(edge.dst.data)
         return any(a in writes for a in reads)
 
     @staticmethod

@@ -18,9 +18,9 @@ from dace import SDFG, dtypes, subsets, symbolic
 from dace.frontend.python import astutils
 from dace.libraries.standard.nodes.scan import ScanOp
 from dace.sdfg import nodes
-from dace.sdfg.narrowing import as_basic, as_expr, free_symbols
 from dace.sdfg.state import SDFGState, SymbolResolver
 from dace.sdfg.utils import data_in_edges, data_out_edges
+from dace.symbolic import as_basic, as_expr, free_symbols
 
 
 def classify_subset(subset: subsets.Subset | None, loop_var: str):

@@ -20,8 +20,7 @@ from typing import Any
 
 from dace import SDFG
 from dace.sdfg import nodes
-from dace.sdfg.narrowing import as_state
-from dace.sdfg.state import LoopRegion, SDFGState, is_written
+from dace.sdfg.state import LoopRegion, SDFGState, as_state, is_written
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation import transformation as xf
 from dace.transformation.interstate.state_fusion_with_happens_before import StateFusionExtended

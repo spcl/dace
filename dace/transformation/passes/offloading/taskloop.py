@@ -11,9 +11,9 @@ from dace.libraries.standard.nodes.copy import CopyLibraryNode
 from dace.libraries.standard.nodes.fill import FillLibraryNode
 from dace.ordered import OrderedSet
 from dace.sdfg import SDFG, nodes
-from dace.sdfg.narrowing import as_basic
 from dace.sdfg.state import SDFGState, SymbolResolver
 from dace.subsets import Range
+from dace.symbolic import as_basic
 from dace.transformation.helpers import get_parent_map_and_loop_scopes
 
 

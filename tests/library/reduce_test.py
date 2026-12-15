@@ -1,4 +1,4 @@
-# Copyright 2019-2025 ETH Zurich and the DaCe authors. All rights reserved.
+# Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
 import itertools
 import warnings
 
@@ -222,6 +222,22 @@ def test_pure_sequential_dim_declares_parent_symbols():
     nested.validate()
 
 
+def test_the_openmp_expansion_warns_and_expands_pure_for_a_struct_element():
+    sdfg = SDFG("openmp_struct_reduce")
+    element = dace.struct("Pair", a=dace.float64)
+    sdfg.add_array("A", [8], element)
+    sdfg.add_array("out", [1], element)
+    state = sdfg.add_state()
+    node = std.Reduce("reduce_sum", wcr="lambda a, b: a + b", axes=[0], identity=0)
+    node.implementation = "CPU"
+    state.add_node(node)
+    state.add_edge(state.add_read("A"), None, node, "_in", Memlet("A[0:8]"))
+    state.add_edge(node, "_out", state.add_write("out"), None, Memlet("out[0]"))
+    with pytest.warns(UserWarning, match="OpenMP takes scalar element types"):
+        sdfg.expand_library_nodes()
+    assert not any(isinstance(n, std.Reduce) for n, _ in sdfg.all_nodes_recursive())
+
+
 if __name__ == "__main__":
     for params in itertools.product(_impls, _case_params):
         test_multidim_gpu(params[0], params[1])
@@ -229,3 +245,4 @@ if __name__ == "__main__":
     test_pure_seq_row_sums_in_a_map()
     test_pure_declares_parent_and_scope_symbols()
     test_pure_sequential_dim_declares_parent_symbols()
+    test_the_openmp_expansion_warns_and_expands_pure_for_a_struct_element()

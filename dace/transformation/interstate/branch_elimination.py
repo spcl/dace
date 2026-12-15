@@ -11,10 +11,10 @@ import dace.sdfg.construction_utils as cutil
 import dace.sdfg.tasklet_utils as tutil
 import dace.sdfg.utils as sdutil
 from dace import InterstateEdge, properties, transformation
-from dace.dtypes import typeclass
+from dace.dtypes import as_typeclass, typeclass
 from dace.ordered import OrderedSet
 from dace.properties import CodeBlock
-from dace.sdfg.narrowing import as_access, as_range, as_state, as_typeclass, free_symbol_names
+from dace.sdfg.nodes import as_access
 from dace.sdfg.sdfg import SDFG
 from dace.sdfg.state import (
     ConditionalBlock,
@@ -22,9 +22,11 @@ from dace.sdfg.state import (
     ControlFlowRegion,
     LoopRegion,
     SDFGState,
+    as_state,
     enclosing_region_symbols,
 )
-from dace.symbolic import pystr_to_symbolic
+from dace.subsets import as_range
+from dace.symbolic import free_symbol_names, pystr_to_symbolic
 from dace.transformation.helpers import get_parent_map_and_loop_scopes
 from dace.transformation.passes import FuseStates
 from dace.transformation.passes.analysis import loop_analysis

@@ -3405,9 +3405,9 @@ class PremisePass(ppl.Pass):
     def context(self, pipeline_results: dict[str, Any]) -> ContractContext:
         """The walk's context: one probe session over this run's ``ParallelizeLoops`` record."""
         # avoid an import cycle (parallelize_loops reaches versioning through the pipeline)
-        from dace.transformation.passes.parallelization.parallelize_loops import REFUSALS, ProbeSession
+        from dace.transformation.passes.parallelization.parallelize_loops import probes_of
 
-        return ContractContext(ProbeSession(pipeline_results.get(REFUSALS)))
+        return ContractContext(probes_of(pipeline_results))
 
     def apply_pass(self, sdfg: SDFG, pipeline_results: dict[str, Any]) -> int | None:
         """:returns: how many loops were versioned or lifted, or ``None`` if none were."""

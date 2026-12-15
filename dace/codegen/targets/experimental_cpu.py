@@ -43,9 +43,9 @@ from dace.ordered import OrderedSet
 from dace.properties import CodeBlock
 from dace.sdfg import SDFG, nodes, type_inference
 from dace.sdfg import scope as sdfg_scope
-from dace.sdfg.narrowing import as_basic, as_expr
 from dace.sdfg.state import SDFGState
 from dace.sdfg.utils import dynamic_map_inputs
+from dace.symbolic import as_basic, as_expr
 from dace.transformation.passes.canonicalize.annotate_loop_kinds import MAP_DIMENSIONS, PARALLEL
 from dace.transformation.passes.cpu_specialization.decide_cpu_parallel_axes import NESTED_REASON
 from dace.utils import find_new_name

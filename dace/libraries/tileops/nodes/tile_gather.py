@@ -39,8 +39,8 @@ from dace.libraries.tileops.operands import connected_edges, edge_ctype, output_
 from dace.libraries.tileops.validation import validate_mask_descriptor_lock, validate_packed_layout
 from dace.optionals import required
 from dace.sdfg import graph, nodes
-from dace.sdfg.narrowing import as_basic, as_expr, as_range
-from dace.symbolic import symstr
+from dace.subsets import as_range
+from dace.symbolic import as_basic, as_expr, symstr
 from dace.tile_functions import TileFunction
 
 

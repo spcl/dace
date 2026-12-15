@@ -124,7 +124,6 @@ from dace.ordered import OrderedSet
 from dace.sdfg import memlet_utils, nodes
 from dace.sdfg import utils as sdutil
 from dace.sdfg.graph import MultiConnectorEdge, SubgraphView
-from dace.sdfg.narrowing import as_basic
 from dace.sdfg.propagation import propagate_memlets_sdfg, propagate_subset
 from dace.sdfg.state import (
     AbstractControlFlowRegion,
@@ -137,6 +136,7 @@ from dace.sdfg.state import (
     SymbolResolver,
 )
 from dace.sdfg.utils import data_in_edges, enclosing_loops
+from dace.symbolic import as_basic
 from dace.transformation import helpers as xfh
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation.interstate import InlineSDFG

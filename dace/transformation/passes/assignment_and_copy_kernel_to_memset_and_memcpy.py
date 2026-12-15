@@ -12,9 +12,10 @@ from dace.optionals import required
 from dace.ordered import OrderedSet
 from dace.sdfg import graph
 from dace.sdfg import utils as sdutils
-from dace.sdfg.narrowing import as_expr, as_map_entry
+from dace.sdfg.nodes import as_map_entry
 from dace.sdfg.scope import is_devicelevel_gpu
 from dace.sdfg.state import LoopRegion, is_written
+from dace.symbolic import as_expr
 from dace.transformation import helpers, transformation
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation.passes.analysis import loop_analysis
@@ -148,7 +149,7 @@ class AssignmentAndCopyKernelToMemsetAndMemcpy(ppl.Pass):
         exit_node = state.exit_node(node)
         path_candidates = [
             self._get_edges_from_path(state, [node, successor, required(exit_node)])
-            for successor in dict.fromkeys(e.dst for e in state.out_edges(node))
+            for successor in OrderedSet(e.dst for e in state.out_edges(node))
             if successor is not exit_node and any(e.dst is exit_node for e in state.out_edges(successor))
         ]
 
@@ -643,7 +644,7 @@ class AssignmentAndCopyKernelToMemsetAndMemcpy(ppl.Pass):
         while True:
             outer = entries[-1]
             outer_exit = exits[-1]
-            successors = list(dict.fromkeys(edge.dst for edge in state.out_edges(outer)))
+            successors = list(OrderedSet(edge.dst for edge in state.out_edges(outer)))
             if len(successors) != 1 or not isinstance(successors[0], dace.nodes.MapEntry):
                 break
             inner = successors[0]
@@ -677,12 +678,12 @@ class AssignmentAndCopyKernelToMemsetAndMemcpy(ppl.Pass):
 
         if len(entries) == 1:
             return None
-        scopes = dict.fromkeys([*entries, *exits])
+        scopes = OrderedSet([*entries, *exits])
         body = list(state.all_nodes_between(node, exits[0]))
         tasklets = [item for item in body if item not in scopes]
         if not tasklets or any(not isinstance(item, dace.nodes.Tasklet) for item in tasklets):
             return None
-        direct = dict.fromkeys(edge.dst for edge in state.out_edges(entries[-1]))
+        direct = OrderedSet(edge.dst for edge in state.out_edges(entries[-1]))
         if any(tasklet not in direct for tasklet in tasklets):
             return None
         return entries, exits, tasklets
@@ -694,7 +695,7 @@ class AssignmentAndCopyKernelToMemsetAndMemcpy(ppl.Pass):
             return 0
         entries, exits, tasklets = chain
         map_params = [param for entry in entries for param in entry.map.params]
-        if len(map_params) != len(dict.fromkeys(map_params)):
+        if len(map_params) != len(OrderedSet(map_params)):
             return 0
         libnode_cls = fill.FillLibraryNode if is_memset else copy.CopyLibraryNode
         connector_names = {libnode_cls.OUTPUT_CONNECTOR_NAME}
@@ -704,7 +705,7 @@ class AssignmentAndCopyKernelToMemsetAndMemcpy(ppl.Pass):
             return 0
 
         prepared = []
-        destinations = {}
+        destinations: OrderedSet[str] = OrderedSet()
         for tasklet in tasklets:
             expected_inputs = 0 if is_memset else 1
             if len(tasklet.in_connectors) != expected_inputs or len(tasklet.out_connectors) != 1:
@@ -780,7 +781,7 @@ class AssignmentAndCopyKernelToMemsetAndMemcpy(ppl.Pass):
                 for other in state.data_nodes()
             ):
                 return 0
-            destinations[destination.data] = None
+            destinations.add(destination.data)
             prepared.append((source, destination, begin, end, in_path, out_path))
 
         if not is_memset and any(record[0].data in destinations for record in prepared):
@@ -1356,7 +1357,7 @@ class AssignmentAndCopyKernelToMemsetAndMemcpy(ppl.Pass):
 
         rmed_memcpies = dict()
         rmed_memsets = dict()
-        visited_states: dict[dace.SDFGState, None] = {}
+        visited_states: OrderedSet[dace.SDFGState] = OrderedSet()
 
         for node, state in map_entries:
             # A node may have been nested away by an earlier iteration's fallback.
@@ -1390,7 +1391,7 @@ class AssignmentAndCopyKernelToMemsetAndMemcpy(ppl.Pass):
                 rmed_memsets[node] = 0
                 continue
 
-            visited_states[state] = None
+            visited_states.add(state)
             rmed_memcpy = self.remove_memcpy_from_kernel(state, node)
 
             # If the map is only used for 1 memcpy, then it might have been already removed

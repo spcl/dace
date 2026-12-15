@@ -39,9 +39,9 @@ from dace import SDFG, Memlet, dtypes, subsets, symbolic
 from dace.optionals import required
 from dace.ordered import OrderedSet
 from dace.sdfg import nodes
-from dace.sdfg.narrowing import as_expr
 from dace.sdfg.propagation import propagate_memlet
 from dace.sdfg.state import ConditionalBlock, ControlFlowBlock, LoopRegion, SDFGState
+from dace.symbolic import as_expr
 from dace.transformation.interstate.loop_to_map import loop_varying_symbols
 from dace.transformation.passes.analysis import loop_analysis
 from dace.transformation.passes.symbol_propagation import consistent_bindings, resolve_bindings

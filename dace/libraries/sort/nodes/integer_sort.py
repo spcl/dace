@@ -29,7 +29,7 @@ from dace import library, nodes, symbolic
 from dace.codegen.common import global_code_id, sym2cpp
 from dace.libraries.sort import environments
 from dace.optionals import required
-from dace.sdfg.narrowing import as_expr
+from dace.symbolic import as_expr
 from dace.transformation.transformation import ExpandTransformation
 
 from . import helpers  # local helper functions kept out of this file for readability

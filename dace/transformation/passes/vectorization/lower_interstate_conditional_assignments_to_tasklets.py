@@ -1,4 +1,4 @@
-# Copyright 2019-2025 ETH Zurich and the DaCe authors. All rights reserved.
+# Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
 """Demote free symbols used in conditional-assignment tasklets to scalars."""
 
 from typing import Any
@@ -6,9 +6,10 @@ from typing import Any
 import dace
 import dace.sdfg.utils as sdutil
 from dace import SDFG, SDFGState, dtypes, properties, symbolic
+from dace.ordered import OrderedSet
 from dace.sdfg import ControlFlowRegion, nodes
-from dace.sdfg.narrowing import as_basic
 from dace.sdfg.state import BreakBlock, ConditionalBlock, ContinueBlock, LoopRegion, ReturnBlock
+from dace.symbolic import as_basic
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation import transformation
 from dace.transformation.passes.vectorization.utils.tasklets import is_python_tasklet
@@ -135,7 +136,7 @@ class LowerInterstateConditionalAssignmentsToTasklets(ppl.Pass):
         # Recursively demote conditional-assignment free symbols within a control-flow region.
         if all(isinstance(n, SDFGState) for n in cfg.nodes()):
             # Ordered: this drives demote_symbol_to_scalar, which adds arrays to the SDFG.
-            free_conditional_symbols: dict[str, None] = {}
+            free_conditional_symbols: OrderedSet[str] = OrderedSet()
             for state in cfg.nodes():
                 for node in state.nodes():
                     # Python-bodied only -- the expression parse below is undefined otherwise.
@@ -182,7 +183,7 @@ class LowerInterstateConditionalAssignmentsToTasklets(ppl.Pass):
                         no_access_free_syms = all_free_syms - func_calls.union(boolean_func_calls).union(
                             arr_names
                         ).union(parent_symbol_name)
-                        free_conditional_symbols.update(dict.fromkeys(sorted(no_access_free_syms)))
+                        free_conditional_symbols.update(sorted(no_access_free_syms))
 
             # We should demote all the free conditional symbols
             for conditional_sym in free_conditional_symbols:

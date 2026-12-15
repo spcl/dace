@@ -1227,3 +1227,23 @@ def intersects(subset_a: Subset, subset_b: Subset, facts: symbolic.Facts) -> sym
     if type(subset_a) is type(subset_b):
         return subset_a.intersects(subset_b, facts)
     return symbolic.Truth.UNKNOWN
+
+
+def as_range(subset: Subset | None) -> Range:
+    """``subset`` as a :class:`~dace.Range`.
+
+    :param subset: A memlet subset.
+    :returns: The same object.
+    :raises TypeError: If ``subset`` is ``None`` or a ``SubsetUnion``.
+    """
+    if not isinstance(subset, Range):
+        raise TypeError(f"expected a Range subset, got {type(subset).__name__}")
+    return subset
+
+
+def ndrange_exprs(subset: Subset) -> list[tuple[sp.Expr, sp.Expr, sp.Expr]]:
+    """``subset.ndrange()`` with every ``(begin, end, step)`` entry narrowed to a sympy ``Expr``."""
+    return [
+        (symbolic.as_expr(begin), symbolic.as_expr(end), symbolic.as_expr(step))
+        for begin, end, step in subset.ndrange()
+    ]

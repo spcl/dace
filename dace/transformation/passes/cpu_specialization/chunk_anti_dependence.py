@@ -59,9 +59,10 @@ from dace.ordered import OrderedSet
 from dace.sdfg import SDFG, nodes
 from dace.sdfg import utils as sdutil
 from dace.sdfg.graph import SubgraphView
-from dace.sdfg.narrowing import as_basic, as_expr, as_map_entry
+from dace.sdfg.nodes import as_map_entry
 from dace.sdfg.scope import is_devicelevel_gpu
 from dace.sdfg.state import ConditionalBlock, SDFGState
+from dace.symbolic import as_basic, as_expr
 from dace.transformation import helpers
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation.dataflow.map_for_loop import MapToForLoop

@@ -18,9 +18,9 @@ from dace.libraries.standard.nodes.reduce import Reduce
 from dace.memlet import Memlet
 from dace.sdfg import SDFG
 from dace.sdfg.graph import MultiConnectorEdge
-from dace.sdfg.narrowing import as_range
 from dace.sdfg.state import SDFGState
 from dace.sdfg.utils import data_out_edges
+from dace.subsets import as_range
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation import transformation
 from dace.transformation.passes.vectorization.utils.pass_invariants import (

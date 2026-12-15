@@ -44,28 +44,29 @@ __global__ void transpose_kernel(const T* __restrict__ in, T* __restrict__ out, 
   }
 }
 
-/// Mirror one triangle of an ``n x n`` matrix into the other, in place.
+/// Mirror a window of a ``rows x cols`` matrix across the diagonal, in place.
 ///
-/// ``source_upper``: read ``x[i, j]`` with ``j >= i + col_offset`` and write ``x[j, i]``; otherwise
-/// read the lower triangle and write the upper. Blocks on the destination side of the diagonal exit
-/// immediately -- they hold no source element.
+/// The window is the nest ``for a in [row_lo, row_hi): for b in [a + col_offset, col_hi)``. ``source_upper``: read
+/// ``x[a, b]`` and write ``x[b, a]``; otherwise read ``x[b, a]`` and write ``x[a, b]``. So the source element is
+/// ``x[i, j]`` and the destination ``x[j, i]`` in both cases, with ``(a, b) = (i, j)`` or ``(j, i)``. Tiles that
+/// hold no source element exit immediately.
 ///
-/// Every destination address is written by exactly one thread of one block, so the in-place update
-/// needs no ordering between blocks: the source triangle is never a destination.
+/// Every destination address is written by exactly one thread of one block, and ``col_offset >= 1`` keeps the
+/// source elements and the destinations apart, so the in-place update needs no ordering between blocks.
 template <typename T>
-__global__ void symmetrize_kernel(T* __restrict__ x, int n, int ld, int col_offset, int source_upper) {
+__global__ void symmetrize_kernel(T* __restrict__ x, int rows, int cols, int ld, int row_lo, int row_hi, int col_hi,
+                                  int col_offset, int source_upper) {
   __shared__ T tile[TILE][TILE + 1];
 
-  const int tile_row = blockIdx.y;
-  const int tile_col = blockIdx.x;
-  if (source_upper ? (tile_col < tile_row) : (tile_col > tile_row)) return;
+  const int r0 = blockIdx.y * TILE;
+  const int c0 = blockIdx.x * TILE;
+  // The tile holds a source element only if some (i, j) in it has b >= a + col_offset.
+  if (source_upper ? (c0 + TILE - 1 < r0 + col_offset) : (r0 + TILE - 1 < c0 + col_offset)) return;
 
-  const int r0 = tile_row * TILE;
-  const int c0 = tile_col * TILE;
   for (int k = 0; k < TILE; k += BLOCK_ROWS) {
     const int r = r0 + threadIdx.y + k;
     const int c = c0 + threadIdx.x;
-    if (r < n && c < n) {
+    if (r < rows && c < cols) {
       tile[threadIdx.y + k][threadIdx.x] = x[(long long)r * ld + c];
     }
   }
@@ -76,9 +77,10 @@ __global__ void symmetrize_kernel(T* __restrict__ x, int n, int ld, int col_offs
     // column index runs with threadIdx.x and is therefore coalesced.
     const int i = r0 + threadIdx.x;
     const int j = c0 + threadIdx.y + k;
-    if (i >= n || j >= n) continue;
-    const bool is_source = source_upper ? (j >= i + col_offset) : (i >= j + col_offset);
-    if (!is_source) continue;
+    if (i >= rows || j >= cols || j >= rows || i >= cols) continue;
+    const int a = source_upper ? i : j;
+    const int b = source_upper ? j : i;
+    if (a < row_lo || a >= row_hi || b < a + col_offset || b >= col_hi) continue;
     x[(long long)j * ld + i] = tile[threadIdx.x][threadIdx.y + k];
   }
 }
@@ -93,12 +95,13 @@ gpuError_t transpose(const T* in, T* out, int rows, int cols, int ld_in, int ld_
 }
 
 template <typename T>
-gpuError_t symmetrize(T* x, int n, int ld, int col_offset, bool source_upper, gpuStream_t stream) {
-  if (n <= 0) return gpuSuccess;
-  const int nt = tiles_along(n);
-  const dim3 grid(nt, nt, 1);
+gpuError_t symmetrize(T* x, int rows, int cols, int ld, int row_lo, int row_hi, int col_hi, int col_offset,
+                      bool source_upper, gpuStream_t stream) {
+  if (rows <= 0 || cols <= 0) return gpuSuccess;
+  const dim3 grid(tiles_along(cols), tiles_along(rows), 1);
   const dim3 block(TILE, BLOCK_ROWS, 1);
-  symmetrize_kernel<T><<<grid, block, 0, stream>>>(x, n, ld, col_offset, source_upper ? 1 : 0);
+  symmetrize_kernel<T><<<grid, block, 0, stream>>>(x, rows, cols, ld, row_lo, row_hi, col_hi, col_offset,
+                                                   source_upper ? 1 : 0);
   return gpuPeekAtLastError();
 }
 

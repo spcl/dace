@@ -28,7 +28,7 @@ from dace.libraries.lapack import environments
 from dace.libraries.lapack.block import BLOCK_LAPACK, ExpandLapackBlock
 from dace.optionals import required
 from dace.ordered import OrderedSet
-from dace.sdfg.narrowing import as_range
+from dace.subsets import as_range
 from dace.transformation.transformation import ExpandTransformation
 
 #: The eigenvalue type of each vendor matrix type: the real type underneath a complex one.

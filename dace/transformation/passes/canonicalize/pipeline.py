@@ -110,6 +110,7 @@ from dace.transformation.passes.parallelization.contracts.versioning import (
     LiftDeclaredColumns,
     LiftDeclaredSymmetric,
     LiftDeclaredTails,
+    PremisePass,
     VersionUnderColumnPremises,
     VersionUnderConstraintPremises,
     VersionUnderDisjointPremises,
@@ -953,6 +954,14 @@ def changed_the_graph(unit: ppl.Pass, result: Any) -> bool:
     return True
 
 
+#: Units that share their loop probes and the verdicts of :class:`ParallelizeLoops` (:data:`REFUSALS`),
+#: held while only they run.
+REFUSAL_UNITS: tuple[type[ppl.Pass], ...] = (
+    ParallelizeLoops,
+    PremisePass,
+    ScatterToGuardedMaps,
+)
+
 #: Units a rerun leaves unchanged on a graph no unit changed since their last run; a run then skips them.
 SETTLED_UNITS: tuple[type[ppl.Pass], ...] = (
     StructuralCleanup,
@@ -1191,6 +1200,9 @@ class CanonicalizationPipeline(ppl.Pass):
         # Settled units skip until a unit touches the graph again.
         settled = Settled()
         recorder = canon_stats.of(sdfg)
+        # What the units of REFUSAL_UNITS pass each other (their loop probes and the verdicts of a ParallelizeLoops
+        # sweep): they describe the graph as it is, so a unit outside them, or a lift, drops them
+        analysis: dict[str, Any] = {}
         for index, (label, unit) in enumerate(stages, start=1):
             is_cleanup = isinstance(unit, StructuralCleanup)
             if settled.skip(unit):
@@ -1202,10 +1214,16 @@ class CanonicalizationPipeline(ppl.Pass):
                 unit.validate_subpasses = True
             if recorder is not None:
                 recorder.stage_start(label, unit)
-            result = unit.apply_pass(sdfg, {})
+            result = unit.apply_pass(sdfg, analysis if isinstance(unit, REFUSAL_UNITS) else {})
             if recorder is not None:
                 recorder.stage_done(sdfg)
-            settled.record(unit, changed_the_graph(unit, result), dirties=not is_cleanup)
+            changed = changed_the_graph(unit, result)
+            # The contract units forget what they change; a lift and every other unit (some change the graph without
+            # reporting it) do not
+            if not isinstance(unit, REFUSAL_UNITS) or (changed and isinstance(unit, ParallelizeLoops)):
+                analysis.clear()
+            settled.record(unit, changed, dirties=not is_cleanup)
+            # apply_pass returns non-None iff it modified the SDFG, so an unchanged SDFG needs no re-validation
             if self.validate_all and result is not None and not is_pipeline:
                 sdfg.validate()
             # Dump every stage: no-change stages can still have rewritten the graph.

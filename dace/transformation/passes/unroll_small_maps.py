@@ -13,8 +13,8 @@ import sympy
 
 from dace import SDFG, symbolic
 from dace.sdfg import nodes
-from dace.sdfg.narrowing import as_expr
 from dace.sdfg.state import SDFGState, SymbolResolver
+from dace.symbolic import as_expr
 from dace.transformation import helpers as xfh
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation.dataflow.map_expansion import MapExpansion

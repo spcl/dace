@@ -13,14 +13,15 @@ from dace import SDFG, data, dtypes, graphlib, nodes, properties, subsets, symbo
 from dace import memlet as mm
 from dace.frontend.python import astutils
 from dace.optionals import required
+from dace.ordered import OrderedSet
 from dace.sdfg import SDFGState
 from dace.sdfg import utils as sdutil
 from dace.sdfg.graph import Edge, MultiConnectorEdge
-from dace.sdfg.narrowing import as_basic, as_expr, as_state
 from dace.sdfg.sdfg import InterstateEdge
-from dace.sdfg.state import ConditionalBlock, ControlFlowBlock, ControlFlowRegion, LoopRegion
+from dace.sdfg.state import ConditionalBlock, ControlFlowBlock, ControlFlowRegion, LoopRegion, as_state
 from dace.sdfg.tasklet_utils import tasklet_assignment
 from dace.sdfg.utils import value_edges
+from dace.symbolic import as_basic, as_expr
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation import transformation as xf
 from dace.transformation.interstate.loop_peeling import LoopPeeling
@@ -36,7 +37,7 @@ from dace.transformation.passes.loop_to_reduce import (
 from dace.transformation.passes.parallelization_prep import constant_trip_count, unique_block_label
 
 #: Builtin names the closed-form expression may mention; it is spliced verbatim into a tasklet body.
-SPLICEABLE_BUILTINS = dict.fromkeys(["True", "False", "None", "abs", "min", "max", "int", "float"])
+SPLICEABLE_BUILTINS = OrderedSet(["True", "False", "None", "abs", "min", "max", "int", "float"])
 
 #: AST binop type -> closed-form template ``(init, c, n) -> str``.
 CLOSED_FORM: dict[type[ast.operator], Callable[[str, str, str], str]] = {
@@ -48,7 +49,7 @@ CLOSED_FORM: dict[type[ast.operator], Callable[[str, str, str], str]] = {
 class _UnwrapTypecasts(ast.NodeTransformer):
     """Strip frontend ``dace.<type>(x)`` casts to their argument."""
 
-    TYPECAST_NAMES: dict[str, None] = dict.fromkeys(dtypes.TYPECLASS_STRINGS)
+    TYPECAST_NAMES: OrderedSet[str] = OrderedSet(dtypes.TYPECLASS_STRINGS)
 
     def visit_Call(self, node: ast.Call) -> ast.AST:
         self.generic_visit(node)
@@ -382,7 +383,7 @@ def tasklet_increment(
         return None
 
     # The carrier is a bare input connector, the increment anything loop-invariant (``2.5``, a symbol ``step``).
-    in_connector_names = dict.fromkeys(tasklet.in_connectors.keys())
+    in_connector_names = OrderedSet(tasklet.in_connectors)
 
     def _is_carrier(node: ast.AST) -> bool:
         return isinstance(node, ast.Name) and node.id in in_connector_names
@@ -623,7 +624,7 @@ def plan_use_site_substitution(state: SDFGState, sdfg: SDFG, iv: TaskletIV) -> U
         return None
     # Every unwritten version holds the ENTRY value
     entry_versions = [n for n in versions if n is not post_node]
-    reachable_from_update = dict.fromkeys(sdutil.dfs_conditional(state, sources=[post_node]))
+    reachable_from_update = OrderedSet(sdutil.dfs_conditional(state, sources=[post_node]))
     if any(n in reachable_from_update for n in entry_versions):
         return None
 
@@ -757,17 +758,17 @@ def uniform_increment(
         return None
     if any(len(p[sym]) != 1 for p in per):
         return None  # a branch increments sym more than once
-    steps = dict.fromkeys(p[sym][0][1] for p in per)
+    steps = OrderedSet(p[sym][0][1] for p in per)
     if len(steps) != 1:
         return None  # branches disagree on the step
-    branch_edges = dict.fromkeys(id(p[sym][0][0]) for p in per)
+    branch_edges = OrderedSet(id(p[sym][0][0]) for p in per)
     if any(sym in (e2.data.assignments or {}) and id(e2) not in branch_edges for e2 in loop.all_interstate_edges()):
         return None  # sym also written outside the per-branch increments (incl. nested) -> not clean
     if sym in {str(s) for code in cb.get_meta_codeblocks() for s in code.get_free_symbols()}:
         return None  # a guard reading the counter: hoisted before it, the increment would change the branch taken
     # Branches not reading ``sym`` do not vote (none reading -> 'after')
-    sides = dict.fromkeys(_consistent_use_side(br, p[sym][0][0], sym) for br, p in zip(branches, per))
-    sides.pop("unused", None)
+    sides = OrderedSet(_consistent_use_side(br, p[sym][0][0], sym) for br, p in zip(branches, per))
+    sides.discard("unused")
     if not sides:
         return next(iter(steps)), "after"
     if len(sides) == 1 and next(iter(sides)) in ("after", "before"):
@@ -826,10 +827,10 @@ def partition_uses(
     loop: LoopRegion, iv_edge: Edge[InterstateEdge], sym_name: str, reject_cycle: bool = False
 ) -> tuple[list[ControlFlowBlock | Edge[InterstateEdge]], list[ControlFlowBlock | Edge[InterstateEdge]]] | None:
     """Split body uses strictly before and after an increment edge."""
-    before = dict.fromkeys(sdutil.dfs_conditional(loop, sources=[iv_edge.src], reverse=True))
-    before[iv_edge.src] = None
-    after = dict.fromkeys(sdutil.dfs_conditional(loop, sources=[iv_edge.dst]))
-    after[iv_edge.dst] = None
+    before = OrderedSet(sdutil.dfs_conditional(loop, sources=[iv_edge.src], reverse=True))
+    before.add(iv_edge.src)
+    after = OrderedSet(sdutil.dfs_conditional(loop, sources=[iv_edge.dst]))
+    after.add(iv_edge.dst)
     early: list[ControlFlowBlock | Edge[InterstateEdge]] = []
     late: list[ControlFlowBlock | Edge[InterstateEdge]] = []
     for b in loop.nodes():
@@ -883,13 +884,13 @@ def _preloop_symbol_value(parent: ControlFlowRegion, loop: LoopRegion, sym_name:
     in_edges = list(parent.in_edges(loop))
     if not in_edges:
         return None
-    vals: dict[symbolic.SymbolicType, None] = {}
+    vals: OrderedSet[symbolic.SymbolicType] = OrderedSet()
     for e in in_edges:
         rhs = (e.data.assignments or {}).get(sym_name)
         if rhs is None:
             return None
         try:
-            vals[symbolic.pystr_to_symbolic(rhs)] = None
+            vals.add(symbolic.pystr_to_symbolic(rhs))
         except Exception:
             return None
     if len(vals) != 1:
@@ -917,7 +918,7 @@ def derived_definition(
     # Array-dependent values are data gathers and would put array reads in subsets.
     if symbolic.arrays(rhs):
         return None
-    free = dict.fromkeys(str(s) for s in rhs_expr.free_symbols)
+    free = OrderedSet(str(s) for s in rhs_expr.free_symbols)
     if sym in free:
         return None  # self-reference -> a recurrence, not a derived symbol
     if not all(s == loop_var or _is_loop_invariant_symbol(s, loop, sdfg, sdfg_free_symbols) for s in free):
@@ -1287,12 +1288,12 @@ def rotation_body_chain(loop: LoopRegion) -> list[SDFGState] | None:
     if any(loop.in_degree(b) > 1 or loop.out_degree(b) > 1 for b in blocks):
         return None
     chain: list[SDFGState] = []
-    seen: dict[ControlFlowBlock, None] = {}
+    seen: OrderedSet[ControlFlowBlock] = OrderedSet()
     cur: ControlFlowBlock | None = loop.start_block
     while cur is not None:
         if cur in seen:
             return None
-        seen[cur] = None
+        seen.add(cur)
         chain.append(as_state(cur))
         out = loop.out_edges(cur)
         cur = out[0].dst if out else None
@@ -1478,7 +1479,7 @@ def shifted_source(
     wsi: int,
     write_edge: Any,
     chase: list[tuple[SDFGState, nodes.AccessNode]],
-    touched: dict[str, None],
+    touched: OrderedSet[str],
 ) -> tuple[str, Any] | None:
     """Chase a stored value to an iteration-indexed array element through staging transients."""
     cur_si, cur_node, cur_sub = wsi, write_edge.src, _subset_at(write_edge, write_edge.src)
@@ -1504,13 +1505,13 @@ def shifted_source(
             return None
         # The whole staging container dies with the update; (6) proves nothing else reads it.
         chase.extend((st, n) for _, st, n in _body_nodes(chain, cur_node.data))
-        touched[cur_node.data] = None
+        touched.add(cur_node.data)
         cur_si, cur_node, cur_sub = ssi, sedge.src, _subset_at(sedge, sedge.src)
     if src_data is None:
         return None
     if sdfg.arrays[src_data].dtype != desc.dtype:
         return None  # the copy into the scalar converts; reading the source direct would skip that
-    touched[src_data] = None
+    touched.add(src_data)
     # (3) An in-loop write to the source would make ``i - stride`` read the post-write version.
     if _body_writes(chain, src_data):
         return None
@@ -1526,7 +1527,7 @@ def entry_value_reads(
 ) -> list[tuple[SDFGState, nodes.AccessNode]] | None:
     """Reads seeing the entry value; none observes the update."""
     reads: list[tuple[SDFGState, nodes.AccessNode]] = []
-    reachable_from_write = dict.fromkeys(sdutil.dfs_conditional(write_state, sources=[post_node]))
+    reachable_from_write = OrderedSet(sdutil.dfs_conditional(write_state, sources=[post_node]))
     written_slot = str(_subset_at(write_edge, post_node))
     for si, st, n in _body_nodes(chain, accum):
         if n is post_node:
@@ -1569,7 +1570,7 @@ def plan_rotation(
 
     loop_var = symbolic.pystr_to_symbolic(loop.loop_variable)
     chase: list[tuple[SDFGState, nodes.AccessNode]] = [(write_state, post_node)]
-    touched: dict[str, None] = {accum: None}
+    touched: OrderedSet[str] = OrderedSet([accum])
     src_data = shifted = None
 
     # (2r) the stored value may be a COMPUTED transient instead of an array element, in which case its closed form is
@@ -1608,7 +1609,7 @@ def plan_rotation(
 def delete_rotation_update(chain: list[SDFGState], plan: RotationPlan) -> None:
     """Drop a delay-line update and its staging nodes."""
     for st, n in plan.chase:
-        if n in dict.fromkeys(st.nodes()):
+        if n in st.nodes():
             st.remove_node(n)
     # What fed the update is now an access node holding only ordering edges to a write that no longer exists
     for st in chain:
@@ -1705,7 +1706,7 @@ def try_substitute_rotation(parent: ControlFlowRegion, loop: LoopRegion, sdfg: S
         return False
 
     # Deterministic candidate order: body-block order, then node order inside each state.
-    candidates = dict.fromkeys(n.data for st in chain for n in st.nodes() if isinstance(n, nodes.AccessNode))
+    candidates = OrderedSet(n.data for st in chain for n in st.nodes() if isinstance(n, nodes.AccessNode))
     for accum in candidates:
         plan = plan_rotation(parent, loop, sdfg, chain, accum, stride)
         if plan is None:

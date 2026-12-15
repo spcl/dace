@@ -24,7 +24,6 @@ from dace.libraries.standard.nodes.scan import (
 from dace.optionals import required
 from dace.properties import CodeBlock
 from dace.sdfg import nodes
-from dace.sdfg.narrowing import as_basic, as_expr
 from dace.sdfg.propagation import propagate_memlets_sdfg
 from dace.sdfg.state import (
     ConditionalBlock,
@@ -39,6 +38,7 @@ from dace.sdfg.state import (
 # the same four ops the libnode expansions cover.
 from dace.sdfg.tasklet_utils import copy_input_connector, tasklet_assignment
 from dace.sdfg.utils import data_in_edges, data_out_edges, scalar_like
+from dace.symbolic import as_basic, as_expr
 from dace.transformation.passes.analysis import loop_analysis
 from dace.transformation.passes.analysis.recurrence import (
     classify_subset,

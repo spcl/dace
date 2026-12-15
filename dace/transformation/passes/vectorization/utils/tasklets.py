@@ -148,7 +148,6 @@ class EmitCtx:
     vector_dtype: typeclass
     vector_width: int
     is_commutative: bool
-    fallbackcode_due_to_types: bool
     mask_connector: str | None = None
 
 
@@ -170,7 +169,9 @@ def generate_code(
     lhs_: str,
     op_: str,
 ) -> str:
-    """Generate the vectorized C++ code string for one tasklet."""
+    """Generate the vectorized C++ code string for one tasklet from the matching template (array-array, array-scalar,
+    constant variants, commutative / non-commutative; masked variants when ``ctx.mask_connector`` is set). Raises
+    ``NotImplementedError`` when no template matches."""
 
     # Get out edge and its dtype
     out_edges = ctx.state.out_edges(ctx.node)
@@ -190,49 +191,47 @@ def generate_code(
     templates = ctx.templates
     mask_arg = ctx.mask_connector or ""
 
-    # Multiple dtypes involved - fallback code should be used
-    if not ctx.fallbackcode_due_to_types:
-        # Use template if available
-        if op_ in templates:
-            # One array + optional constant
-            if rhs1_ is None or rhs2_ is None:
-                rhs = rhs1_ if rhs1_ is not None else rhs2_
-                constant = const1_ if const1_ is not None else const2_
-                if constant is None:
-                    # Single array or repeated array case
-                    key = template_key(ctx, op_)
-                    return templates[key].format(
-                        rhs1=rhs, rhs2=rhs, lhs=lhs_, op=op_, vector_width=vw, dtype=dtype_, mask=mask_arg
-                    )
-                else:
-                    # Single array + constant
-                    cop_ = None
-                    if ctx.is_commutative or op_ == "=":
-                        cop_ = op_ + "c"
-                    elif constant == const1_:
-                        cop_ = "c" + op_
-                    else:
-                        assert constant == const2_
-                        cop_ = op_ + "c"
-                    # constant version may not be in templates
-                    if cop_ in templates:
-                        key = template_key(ctx, cop_)
-                        return templates[key].format(
-                            rhs1=rhs,
-                            constant=roundtrip_constant(constant),
-                            lhs=lhs_,
-                            op=op_,
-                            vector_width=vw,
-                            dtype=dtype_,
-                            mask=mask_arg,
-                        )
-
-            else:
-                # Two arrays
+    # Use template if available
+    if op_ in templates:
+        # One array + optional constant
+        if rhs1_ is None or rhs2_ is None:
+            rhs = rhs1_ if rhs1_ is not None else rhs2_
+            constant = const1_ if const1_ is not None else const2_
+            if constant is None:
+                # Single array or repeated array case
                 key = template_key(ctx, op_)
                 return templates[key].format(
-                    rhs1=rhs1_, rhs2=rhs2_, lhs=lhs_, op=op_, vector_width=vw, dtype=dtype_, mask=mask_arg
+                    rhs1=rhs, rhs2=rhs, lhs=lhs_, op=op_, vector_width=vw, dtype=dtype_, mask=mask_arg
                 )
+            else:
+                # Single array + constant
+                cop_ = None
+                if ctx.is_commutative or op_ == "=":
+                    cop_ = op_ + "c"
+                elif constant == const1_:
+                    cop_ = "c" + op_
+                else:
+                    assert constant == const2_
+                    cop_ = op_ + "c"
+                # constant version may not be in templates
+                if cop_ in templates:
+                    key = template_key(ctx, cop_)
+                    return templates[key].format(
+                        rhs1=rhs,
+                        constant=roundtrip_constant(constant),
+                        lhs=lhs_,
+                        op=op_,
+                        vector_width=vw,
+                        dtype=dtype_,
+                        mask=mask_arg,
+                    )
+
+        else:
+            # Two arrays
+            key = template_key(ctx, op_)
+            return templates[key].format(
+                rhs1=rhs1_, rhs2=rhs2_, lhs=lhs_, op=op_, vector_width=vw, dtype=dtype_, mask=mask_arg
+            )
 
     # Tasklet bodies must be free of Python ``if ... else ...``: canonicalize
     # passes needing a ternary emit ``ITE(c, t, e)`` (``dace.symbolic`` alias of
@@ -247,63 +246,9 @@ def generate_code(
             f"vectorizer can lower it."
         )
 
-    # Fallback: unsupported operator (or op with no ``_masked`` template). When
-    # ``ctx.mask_connector`` set, the per-lane write MUST be iter-mask-gated: the
-    # masked remainder runs this body once over the trailing R<W elements +
-    # inactive lanes must NOT write back (an unconditional store clobbers live
-    # array data — e.g. the pre-loop ``a[LEN_1D-1]`` scalar write in TSVC s2244).
-    comparison_suffix = "? 1.0 : 0.0" if op_ in {">", ">=", "<", "<=", "==", "!="} else ""
-    code_lines = [f"_dace_vectorize({ctx.vector_width})"]
-    code_lines.append(f"for (int _vi = 0; _vi < {vw}; _vi += 1) {{")
-    if ctx.mask_connector:
-        code_lines.append(f"if ({ctx.mask_connector}[_vi]) {{")
-
-    # Determine operand order
-    lhs_expr = lhs_ + "[_vi]"
-    rhs_left = rhs1_ if rhs1_ is not None else const1_
-    rhs_right = rhs2_ if rhs2_ is not None else const2_
-
-    if rhs_left is None or rhs_right is None:
-        if op_ not in UNARY_OPERATORS and op_ in BINARY_OPERATORS:
-            raise Exception(
-                f"Invalid operand configuration for fallback vectorization. {rhs_left}, {rhs_right}, {lhs_expr}, {op_}"
-            )
-
-    if rhs_left is None or rhs_right is None:
-        rhs = rhs_left if rhs_left is not None else rhs_right
-        const = const1_ if const1_ is not None else const2_
-        if op_ in UNARY_OPERATORS:
-            if rhs_left == const:
-                code_lines.append(f"{lhs_expr} = {op_}{rhs}{comparison_suffix};")
-            else:
-                code_lines.append(f"{lhs_expr} = {op_}({rhs}[_vi]){comparison_suffix};")
-        elif op_ == "=":
-            if rhs_left == const1_:
-                code_lines.append(f"{lhs_expr} = {rhs};")
-            else:
-                code_lines.append(f"{lhs_expr} = {rhs}[_vi];")
-        else:
-            # Function-form op (incl. a dtype cast, lowered to ``dace::<dtype>``).
-            if rhs_left == const:
-                code_lines.append(f"{lhs_expr} = {emit_op(op_)}({rhs}){comparison_suffix};")
-            else:
-                code_lines.append(f"{lhs_expr} = {emit_op(op_)}({rhs}[_vi]){comparison_suffix};")
-    else:
-        if op_ in BINARY_OPERATORS:
-            # Constant operand emitted bare; array operand indexed ``[_vi]``.
-            # ``binop_cpp`` renders ``%`` as ``py_mod``, every other operator infix.
-            l_operand = rhs_left if rhs_left == const1_ else f"{rhs_left}[_vi]"
-            r_operand = rhs_right if rhs_right == const2_ else f"{rhs_right}[_vi]"
-            code_lines.append(f"{lhs_expr} = {binop_cpp(l_operand, op_, r_operand)}{comparison_suffix};")
-        else:
-            if rhs_left == const1_:
-                code_lines.append(f"{lhs_expr} = ({op_}({rhs_left}, {rhs_right}[_vi])){comparison_suffix};")
-            elif rhs_right == const2_:
-                code_lines.append(f"{lhs_expr} = ({op_}({rhs_left}[_vi], {rhs_right})){comparison_suffix};")
-            else:
-                code_lines.append(f"{lhs_expr} = ({op_}({rhs_left}[_vi], {rhs_right}[_vi])){comparison_suffix};")
-
-    if ctx.mask_connector:
-        code_lines.append("}")  # close ``if (mask[_vi]) {``
-    code_lines.append("}")
-    return "\n".join(code_lines)
+    raise NotImplementedError(
+        f"vectorization: tasklet {ctx.node.label!r} has no vector template for operator {op_!r} "
+        f"(array operands {rhs1_!r}, {rhs2_!r}, constants {const1_!r}, {const2_!r}, "
+        f"masked={ctx.mask_connector is not None}): add the template to the vector library instead of lowering "
+        "it to a scalar lane loop"
+    )

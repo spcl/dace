@@ -9,8 +9,8 @@ from typing import Any
 
 import dace
 from dace import properties, symbolic
-from dace.sdfg.narrowing import as_expr
 from dace.sdfg.nodes import MapEntry
+from dace.symbolic import as_expr
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation.passes.vectorization.split_map_for_tile_remainder import (
     SCALAR_TAIL_MARKER,

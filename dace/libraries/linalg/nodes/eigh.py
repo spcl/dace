@@ -16,6 +16,7 @@ import dace.library
 import dace.properties
 import dace.sdfg.nodes
 from dace import SDFG, Memlet, SDFGState, dtypes, symbolic
+from dace.dtypes import as_typeclass
 from dace.libraries.blas import environments as blas_environments
 from dace.libraries.lapack import block as lapack_block
 from dace.libraries.lapack import environments
@@ -31,7 +32,7 @@ from dace.libraries.standard.helper import (
     scratch_storage,
 )
 from dace.optionals import required
-from dace.sdfg.narrowing import as_range, as_typeclass
+from dace.subsets import as_range
 from dace.transformation.transformation import ExpandTransformation
 
 #: Jacobi sweeps before the pure expansion gives up; cyclic Jacobi converges quadratically, so a

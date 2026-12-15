@@ -17,7 +17,6 @@ from dace.ordered import OrderedSet
 from dace.properties import CodeBlock
 from dace.sdfg import SDFG, InterstateEdge, SDFGState, graph, nodes, utils
 from dace.sdfg.graph import Edge, MultiConnectorEdge, SubgraphView
-from dace.sdfg.narrowing import as_expr
 from dace.sdfg.scope import ScopeSubgraphView, ScopeTree
 from dace.sdfg.state import (
     AbstractControlFlowRegion,
@@ -30,6 +29,7 @@ from dace.sdfg.state import (
     SymbolResolver,
 )
 from dace.subsets import Range, union
+from dace.symbolic import as_expr
 from dace.symbolic_facts import SMALL_CONSTANT_EXTENT
 
 

@@ -20,7 +20,6 @@ from dace.ordered import OrderedSet
 from dace.sdfg import nodes, tasklet_utils
 from dace.sdfg import utils as sdutil
 from dace.sdfg.graph import MultiConnectorEdge
-from dace.sdfg.narrowing import as_basic, as_range, free_symbols
 from dace.sdfg.state import (
     AbstractControlFlowRegion,
     ConditionalBlock,
@@ -31,7 +30,8 @@ from dace.sdfg.state import (
     SymbolResolver,
 )
 from dace.sdfg.utils import data_in_edges, data_out_edges
-from dace.subsets import Range, Subset
+from dace.subsets import Range, Subset, as_range
+from dace.symbolic import as_basic, free_symbols
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation import transformation as xf
 from dace.transformation.interstate.loop_to_map import LoopLift, LoopRefusal, Refusal, loop_varying_symbols

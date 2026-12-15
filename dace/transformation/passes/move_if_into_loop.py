@@ -45,10 +45,10 @@ from dace.optionals import required
 from dace.ordered import OrderedSet
 from dace.properties import CodeBlock
 from dace.sdfg import nodes, propagation
-from dace.sdfg.narrowing import as_expr
 from dace.sdfg.sdfg import InterstateEdge, memlets_in_ast
 from dace.sdfg.state import ConditionalBlock, ControlFlowBlock, ControlFlowRegion, LoopRegion, SDFGState, SymbolResolver
 from dace.sdfg.utils import upward_exposed_reads
+from dace.symbolic import as_expr
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation import transformation
 from dace.transformation.dataflow.wcr_conversion import injective_entries

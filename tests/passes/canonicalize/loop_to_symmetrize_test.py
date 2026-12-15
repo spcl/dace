@@ -284,6 +284,86 @@ def test_the_tiled_cuda_kernel_mirrors_every_size(source_upper, m):
     assert np.allclose(got, got.T)
 
 
+#: ``(row_lo, row_hi, col_offset, col_hi)`` as functions of the extent: a band, a row gap, a column cut, a sub-block.
+WINDOWS = {
+    "strict_triangle": lambda m: (0, m - 1, 1, m),
+    "band_offset_3": lambda m: (0, m, 3, m),
+    "row_gap": lambda m: (m // 4, 3 * m // 4, 1, m),
+    "column_cut": lambda m: (0, m, 2, m - 5),
+    "sub_block": lambda m: (m // 3, 2 * m // 3, 2, 3 * m // 4),
+    "empty": lambda m: (m // 2, m // 2, 1, m),
+}
+
+
+def window_reference(X, window, source_upper):
+    """The window's nest evaluated directly: ``for a in [lo, hi): for b in [a + off, col_hi)``."""
+    row_lo, row_hi, offset, col_hi = window
+    exp = X.copy()
+    for a in range(row_lo, row_hi):
+        for b in range(a + offset, col_hi):
+            if source_upper:
+                exp[b, a] = exp[a, b]
+            else:
+                exp[a, b] = exp[b, a]
+    return exp
+
+
+def windowed_sdfg(implementation, window, source_upper, m):
+    row_lo, row_hi, offset, col_hi = window
+    sdfg = dace.SDFG(f"sym_window_{implementation}_{row_lo}_{row_hi}_{offset}_{col_hi}_{int(source_upper)}_{m}")
+    sdfg.add_array("X", [m, m], dace.float64)
+    st = sdfg.add_state()
+    node = Symmetrize(
+        "sym", row_lo=str(row_lo), row_hi=str(row_hi), col_offset=offset, col_hi=str(col_hi), source_upper=source_upper
+    )
+    node.implementation = implementation
+    st.add_node(node)
+    st.add_edge(st.add_read("X"), None, node, "_in", dace.Memlet(f"X[0:{m}, 0:{m}]"))
+    st.add_edge(node, "_out", st.add_write("X"), None, dace.Memlet(f"X[0:{m}, 0:{m}]"))
+    return sdfg
+
+
+@pytest.mark.parametrize("source_upper", [True, False])
+@pytest.mark.parametrize("name", sorted(WINDOWS))
+def test_pure_and_bounding_box_agree_on_every_window(name, source_upper):
+    m = 40
+    window = WINDOWS[name](m)
+    X = np.random.default_rng(7).standard_normal((m, m))
+    want = window_reference(X, window, source_upper)
+    for implementation in ("pure", "bounding_box"):
+        got = X.copy()
+        windowed_sdfg(implementation, window, source_upper, m)(X=got)
+        assert np.array_equal(got, want), implementation
+
+
+@pytest.mark.gpu
+@pytest.mark.parametrize("source_upper", [True, False])
+@pytest.mark.parametrize("m", [9, 33, 100])
+@pytest.mark.parametrize("name", sorted(WINDOWS))
+def test_the_tiled_cuda_kernel_matches_pure_and_bounding_box_on_every_window(name, m, source_upper):
+    window = WINDOWS[name](m)
+    X = np.random.default_rng(m).standard_normal((m, m))
+    want = window_reference(X, window, source_upper)
+    results = {}
+    for implementation in ("pure", "bounding_box", "CUDA"):
+        sdfg = windowed_sdfg(implementation, window, source_upper, m)
+        if implementation != "pure":
+            sdfg.apply_gpu_transformations(validate=False, simplify=False)
+        got = X.copy()
+        sdfg(X=got)
+        results[implementation] = got
+    assert np.array_equal(results["pure"], want)
+    assert np.array_equal(results["bounding_box"], results["pure"])
+    assert np.array_equal(results["CUDA"], results["pure"])
+
+
+def test_the_cuda_expansion_takes_a_banded_window_and_passes_its_bounds():
+    sdfg = windowed_sdfg("CUDA", (2, 20, 3, 30), True, 40)
+    sdfg.expand_library_nodes()
+    code = "\n".join(n.code.as_string for n, _ in sdfg.all_nodes_recursive() if isinstance(n, dace.nodes.Tasklet))
+    assert "(int)(2), (int)(20), (int)(30), 3, 1" in code
+
+
 # Reproducer: CPF: render and canonicalization fixes for v1.0.1 (6db8721f3d)
 def test_the_bounding_box_skips_rows_with_no_column():
     """Rows ``M - 2`` and ``M - 1`` of ``for j in range(i + 2, M)`` are empty; clamped into the box, row ``M - 2``
@@ -323,4 +403,10 @@ if __name__ == "__main__":
     for upper in (True, False):
         for size in (9, 32, 33, 64, 100):
             test_the_tiled_cuda_kernel_mirrors_every_size(upper, size)
+    for name in sorted(WINDOWS):
+        for upper in (True, False):
+            test_pure_and_bounding_box_agree_on_every_window(name, upper)
+            for size in (9, 33, 100):
+                test_the_tiled_cuda_kernel_matches_pure_and_bounding_box_on_every_window(name, size, upper)
+    test_the_cuda_expansion_takes_a_banded_window_and_passes_its_bounds()
     test_the_bounding_box_skips_rows_with_no_column()

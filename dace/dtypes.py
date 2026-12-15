@@ -1893,3 +1893,18 @@ def array_interface_ptr(array: Any, storage: StorageType) -> int:
             raise
 
     return array.__array_interface__["data"][0]
+
+
+def as_typeclass(dtype: object) -> typeclass:
+    """``dtype`` as a :class:`~dace.typeclass`.
+
+    ``dace.int64`` and friends are typeclass instances at run time but are declared as array classes for
+    annotation syntax (``dace.float64[N]``), so a type checker rejects them where a typeclass is expected.
+
+    :param dtype: ``dace.int64``, ``dace.float32``, ... or any typeclass.
+    :returns: The same object.
+    :raises TypeError: If ``dtype`` is not a typeclass.
+    """
+    if not isinstance(dtype, typeclass):
+        raise TypeError(f"expected a dace typeclass, got {dtype!r}")
+    return dtype

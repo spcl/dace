@@ -18,7 +18,6 @@ from typing import NamedTuple
 
 import numpy as np
 import sympy
-from ordered_set import OrderedSet
 
 from dace import SDFG, SDFGState, dtypes, properties, subsets, symbolic, utils
 from dace import data as dt
@@ -28,6 +27,7 @@ from dace.config import Config
 from dace.libraries.standard.helper import GPU_RESIDENT_STORAGES, host_storages
 from dace.libraries.standard.nodes.reduce import Reduce
 from dace.memlet import Memlet
+from dace.ordered import OrderedSet
 from dace.sdfg import dealias, is_devicelevel_gpu, nodes, propagation
 from dace.sdfg.graph import MultiConnectorEdge
 from dace.sdfg.replace import replace_properties_dict
@@ -915,7 +915,7 @@ def restride_connected_nests(
             if not isinstance(node, nodes.NestedSDFG):
                 continue
             edges = [(e.dst_conn, e) for e in state.in_edges(node)] + [(e.src_conn, e) for e in state.out_edges(node)]
-            for conn in dict.fromkeys(c for c, e in edges if c is not None and e.data.data == name):
+            for conn in OrderedSet(c for c, e in edges if c is not None and e.data.data == name):
                 inner = node.sdfg.arrays[conn]
                 if list(inner.strides) == old:
                     if spans_whole(node, inner, outer):
@@ -945,11 +945,11 @@ def move_array(plan: LiftPlan) -> None:
     own_strides = list(plan.desc.strides)
     bound = {symbolic.symbol(b.symbol): symbolic.symbol(b.bound) for b in plan.bounds}
     restride_nests(plan.owner, plan.name, own_strides, list(plan.layout.strides[-len(own_strides) :]), bound)
-    scopes: dict[SDFGState, dict[nodes.EntryNode, None]] = {}
+    scopes: dict[SDFGState, OrderedSet[nodes.EntryNode]] = {}
     for state, edge, prefix, scope in plan.edits:
         prefix_memlet(state, edge, plan.name, prefix)
         if scope is not None:
-            scopes.setdefault(state, {})[scope] = None
+            scopes.setdefault(state, OrderedSet()).add(scope)
     for tasklet, point in plan.tasklets:
         code = prepend_subscript_indices(tasklet.code.as_string, plan.name, point)
         tasklet.code = properties.CodeBlock(code, tasklet.language)

@@ -32,6 +32,7 @@ from dace.libraries.tileops.dispatch import TileGroup
 from dace.libraries.tileops.expansions import TILE_THREADS_MAP, BlockLayout, block_layout
 from dace.libraries.tileops.nodes.tile_op import TileOp
 from dace.memlet import Memlet
+from dace.ordered import OrderedSet
 from dace.sdfg import nodes
 from dace.sdfg import utils as sdutil
 from dace.sdfg.state import (
@@ -118,7 +119,7 @@ class Tokens:
 
 
 def unique(tokens: list[Token]) -> list[Token]:
-    return list(dict.fromkeys(tokens))
+    return list(OrderedSet(tokens))
 
 
 def differ(first: Layout, second: Layout) -> bool:
@@ -256,7 +257,7 @@ class Walk:
     nodes that access tiles in the order the walk met them."""
 
     barriers: dict[BarrierSite, SyncScope] = dataclasses.field(default_factory=dict)
-    order: dict[SDFGState, dict[nodes.Node, None]] = dataclasses.field(default_factory=dict)
+    order: dict[SDFGState, OrderedSet[nodes.Node]] = dataclasses.field(default_factory=dict)
     #: The threads the barriers of the kernel being walked wait for
     scope_of_kernel: SyncScope = SyncScope.BLOCK
 
@@ -286,7 +287,7 @@ class Walk:
     def node(self, state: SDFGState, node: nodes.Node, tokens: Tokens) -> Tokens:
         if isinstance(node, Sync):
             # A barrier already placed settles every token, so walking again places none twice
-            self.order.setdefault(state, {})[kernel_level(state, node)] = None
+            self.order.setdefault(state, OrderedSet()).add(kernel_level(state, node))
             return Tokens()
         if isinstance(node, nodes.CodeNode):
             reads, writes = accesses(state, node)
@@ -297,7 +298,7 @@ class Walk:
         if not (reads or writes or isinstance(node, nodes.NestedSDFG)):
             return tokens
         level = kernel_level(state, node)
-        self.order.setdefault(state, {})[level] = None
+        self.order.setdefault(state, OrderedSet()).add(level)
         if tokens.conflicts(reads, writes, SymbolResolver().facts_at(state, node)):
             self.barriers[(state, level)] = self.scope_of_kernel
             tokens = Tokens()
@@ -371,7 +372,7 @@ def insert_barrier(state: SDFGState, before: list[nodes.Node], after: list[nodes
     ``state`` in program order): a node merely independent of the one that waits must not slip past the barrier."""
     barrier = Sync("tile_sync", scope=scope)
     state.add_node(barrier)
-    for node in dict.fromkeys(kernel_exit(state, node) for node in before):
+    for node in OrderedSet(kernel_exit(state, node) for node in before):
         state.add_edge(node, None, barrier, None, Memlet())
     scope = state.entry_node(after[0])
     if scope is not None and state.in_degree(barrier) == 0:

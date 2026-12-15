@@ -23,25 +23,25 @@ class StructuralSymbols:
     """:func:`~dace.sdfg.utils.structural_symbols` of one SDFG, kept current across add-only rewrites."""
 
     names: set[str] = dataclasses.field(default_factory=set)
-    arrays: dict[str, None] = dataclasses.field(default_factory=dict)
-    regions: dict[AbstractControlFlowRegion, None] = dataclasses.field(default_factory=dict)
-    map_entries: dict[nodes.MapEntry, None] = dataclasses.field(default_factory=dict)
-    nested: dict[nodes.NestedSDFG, None] = dataclasses.field(default_factory=dict)
-    tasklets: dict[nodes.Tasklet, None] = dataclasses.field(default_factory=dict)
-    library_nodes: dict[nodes.LibraryNode, None] = dataclasses.field(default_factory=dict)
-    edges: dict[MultiConnectorEdge[Memlet], None] = dataclasses.field(default_factory=dict)
-    interstate: dict[InterstateEdge, None] = dataclasses.field(default_factory=dict)
+    arrays: OrderedSet[str] = dataclasses.field(default_factory=OrderedSet)
+    regions: OrderedSet[AbstractControlFlowRegion] = dataclasses.field(default_factory=OrderedSet)
+    map_entries: OrderedSet[nodes.MapEntry] = dataclasses.field(default_factory=OrderedSet)
+    nested: OrderedSet[nodes.NestedSDFG] = dataclasses.field(default_factory=OrderedSet)
+    tasklets: OrderedSet[nodes.Tasklet] = dataclasses.field(default_factory=OrderedSet)
+    library_nodes: OrderedSet[nodes.LibraryNode] = dataclasses.field(default_factory=OrderedSet)
+    edges: OrderedSet[MultiConnectorEdge[Memlet]] = dataclasses.field(default_factory=OrderedSet)
+    interstate: OrderedSet[InterstateEdge] = dataclasses.field(default_factory=OrderedSet)
 
 
 def extend_structural_symbols(sd: SDFG, found: StructuralSymbols) -> None:
     """Add to ``found`` the structural uses of every descriptor, region, map and edge of ``sd`` it has not seen."""
     for name, desc in sd.arrays.items():
         if name not in found.arrays:
-            found.arrays[name] = None
+            found.arrays.add(name)
             found.names.update(str(s) for s in desc.free_symbols)
     for region in sd.all_control_flow_regions():
         if region not in found.regions:
-            found.regions[region] = None
+            found.regions.add(region)
             if isinstance(region, LoopRegion):
                 found.names.update(sdutil.loop_domain_symbols(region))
             if isinstance(region, (LoopRegion, ConditionalBlock)):
@@ -49,29 +49,29 @@ def extend_structural_symbols(sd: SDFG, found: StructuralSymbols) -> None:
                     found.names.update(sdutil.subscript_index_symbols(code.code, sd.arrays))
     for iedge in sd.all_interstate_edges():
         if iedge.data not in found.interstate:
-            found.interstate[iedge.data] = None
+            found.interstate.add(iedge.data)
             found.names.update(sdutil.subscript_index_symbols(iedge.data.condition.code, sd.arrays))
             for value in iedge.data.assignments.values():
                 found.names.update(sdutil.subscript_index_symbols(ast.parse(value), sd.arrays))
     for state in sd.states():
         for node in state.nodes():
             if isinstance(node, nodes.MapEntry) and node not in found.map_entries:
-                found.map_entries[node] = None
+                found.map_entries.add(node)
                 found.names.update(str(s) for s in node.map.range.free_symbols)
             elif isinstance(node, nodes.NestedSDFG) and node not in found.nested:
-                found.nested[node] = None
+                found.nested.add(node)
                 found.names.update(sdutil.nested_mapping_symbols(node))
             elif isinstance(node, nodes.LibraryNode) and node not in found.library_nodes:
-                found.library_nodes[node] = None
+                found.library_nodes.add(node)
                 found.names.update(str(s) for s in node.free_symbols)
             elif isinstance(node, nodes.Tasklet) and node not in found.tasklets:
-                found.tasklets[node] = None
+                found.tasklets.add(node)
                 if node.code.language is dtypes.Language.Python:
                     connectors = node.in_connectors.keys() | node.out_connectors.keys()
                     found.names.update(sdutil.subscript_index_symbols(node.code.code, connectors))
         for edge in state.edges():
             if edge not in found.edges:
-                found.edges[edge] = None
+                found.edges.add(edge)
                 found.names.update(str(s) for s in edge.data.free_symbols)
 
 

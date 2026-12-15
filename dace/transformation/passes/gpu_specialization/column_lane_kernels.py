@@ -51,9 +51,9 @@ from dace import SDFG, SDFGState, data, dtypes, properties, symbolic
 from dace.libraries.standard.nodes.fill.node import FillLibraryNode
 from dace.sdfg import dealias, nodes
 from dace.sdfg import utils as sdutil
-from dace.sdfg.narrowing import as_expr
 from dace.sdfg.state import ConditionalBlock, LoopRegion, SymbolResolver
 from dace.subsets import Range
+from dace.symbolic import as_expr
 from dace.transformation import helpers as xfh
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation.dataflow.warp_tiling import bind_lane_symbol

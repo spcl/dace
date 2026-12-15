@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# Copyright 2019-2021 ETH Zurich and the DaCe authors. All rights reserved.
+# Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
 
 import numpy as np
 import pytest
@@ -111,6 +111,52 @@ def test_a_zero_scale_stays_zero():
     assert blas.Axpy("axpy", a=0).a == 0
 
 
+def axpy_sdfg(implementation: str, dtype: dace.typeclass, n: int) -> dace.SDFG:
+    sdfg = dace.SDFG(f"axpy_{dtype.to_string()}_{n}_" + implementation.lower())
+    for name in ("x", "y", "res"):
+        sdfg.add_array(name, [n], dtype)
+    state = sdfg.add_state()
+    node = blas.axpy.Axpy("axpy", a=2, n=n)
+    node.implementation = implementation
+    state.add_node(node)
+    state.add_edge(state.add_read("x"), None, node, "_x", Memlet("x"))
+    state.add_edge(state.add_read("y"), None, node, "_y", Memlet("y"))
+    state.add_edge(node, "_res", state.add_write("res"), None, Memlet("res"))
+    return sdfg
+
+
+def test_an_integer_axpy_through_openblas_warns_and_stays_correct():
+    sdfg = axpy_sdfg("OpenBLAS", dace.int32, 8)
+    with pytest.warns(UserWarning, match="OpenBLAS has no \\?axpy for int,"):
+        sdfg.expand_library_nodes()
+    x = np.arange(8, dtype=np.int32)
+    y = np.ones(8, dtype=np.int32)
+    res = np.zeros(8, dtype=np.int32)
+    sdfg(x=x, y=y, res=res)
+    assert np.array_equal(res, 2 * x + y)
+
+
+def test_an_integer_axpy_through_cublas_warns_and_expands_pure():
+    sdfg = axpy_sdfg("cuBLAS", dace.int32, 8)
+    with pytest.warns(UserWarning, match="cuBLAS has no \\?axpy for int,"):
+        sdfg.expand_library_nodes()
+    assert not any(
+        isinstance(n, dace.nodes.Tasklet) and n.language == dace.Language.CPP for n, state in sdfg.all_nodes_recursive()
+    )
+
+
+@pytest.mark.parametrize("implementation", ["OpenBLAS", "pure"])
+def test_a_length_one_axpy_computes_its_value(implementation):
+    sdfg = axpy_sdfg(implementation, dace.float64, 1)
+    x, y, res = np.array([3.0]), np.array([4.0]), np.zeros(1)
+    sdfg(x=x, y=y, res=res)
+    assert res[0] == 10.0
+
+
 if __name__ == "__main__":
     test_pure()
     test_a_zero_scale_stays_zero()
+    test_an_integer_axpy_through_openblas_warns_and_stays_correct()
+    test_an_integer_axpy_through_cublas_warns_and_expands_pure()
+    test_a_length_one_axpy_computes_its_value("OpenBLAS")
+    test_a_length_one_axpy_computes_its_value("pure")

@@ -53,6 +53,14 @@ def to_blastype(dtype):
         raise TypeError(f"Type {dtype.__name__} not supported in BLAS operations")
 
 
+BLAS_TYPES = (dtypes.float16, dtypes.float32, dtypes.float64, dtypes.complex64, dtypes.complex128)
+
+
+def blas_supports_type(dtype: dtypes.typeclass) -> bool:
+    """Whether the BLAS wrappers (:func:`cublas_type_metadata`) know ``dtype``: the floating and complex types."""
+    return dtype in BLAS_TYPES
+
+
 def cublas_type_metadata(dtype: dtypes.typeclass) -> tuple[str, str, str]:
     """
     Returns type metadata on a given dace dtype.

@@ -3566,6 +3566,8 @@ class SymbolResolver:
         self._assignment_facts: dict[ControlFlowBlock, tuple[AssignmentFact, ...]] = {}
         #: Per block, the names it assigns and the containers it writes (``changes``).
         self._changes: dict[ControlFlowBlock, frozenset[str]] = {}
+        #: Per block, the containers a state in it writes (``written_in``).
+        self._written: dict[ControlFlowBlock, frozenset[str]] = {}
 
     def defined_at(self, state: "SDFGState", node: nd.Node) -> dict[str, dtypes.typeclass]:
         last = self._per_state.get(state.sdfg)
@@ -4061,7 +4063,7 @@ class SymbolResolver:
             for fact in sdfg.data_assumptions(name)
             if fact.source is symbolic.PremiseSource.INFERRED and fact.kind in SIGN_KINDS
         )
-        if not reaches_entry_unwritten(block, name):
+        if not self.reaches_entry_unwritten(block, name):
             found = list(inferred)
         else:
             found = list(sdfg.data_assumptions(name))
@@ -4112,6 +4114,36 @@ class SymbolResolver:
             self.keep_stronger(found, translated)
         return tuple(found)
 
+    def written_in(self, block: ControlFlowBlock) -> frozenset[str]:
+        found = self._written.get(block)
+        if found is None:
+            found = self._written[block] = written_containers(block)
+        return found
+
+    def reaches_entry_unwritten(self, block: ControlFlowBlock, name: str) -> bool:
+        """Whether every path from the SDFG's entry to ``block`` runs the same blocks, none of which writes ``name``:
+        the walk back from ``block`` reaches the entry through single predecessors, out of branches and plain regions,
+        and never through the body of a loop. A container no block of the SDFG writes is unwritten on every path."""
+        if name not in self.written_in(block.sdfg):
+            return True
+        current = block
+        while True:
+            region = current.parent_graph
+            preds = region.predecessors(current)
+            if len(preds) > 1:
+                return False
+            if preds:
+                current = preds[0]
+                if name in self.written_in(current):
+                    return False
+                continue
+            if region is block.sdfg:
+                return True
+            if isinstance(region, LoopRegion):
+                return False
+            owner = region.parent_graph
+            current = owner if isinstance(owner, ConditionalBlock) else region
+
     def forget(self, sdfg: "SDFG") -> None:
         """Drops what was resolved for the states of an SDFG, after its symbols or data descriptors changed.
 
@@ -4121,6 +4153,7 @@ class SymbolResolver:
         self._facts.clear()
         self._data_facts.clear()
         self._sdfg_facts.clear()
+        self._written.clear()
         self._loop_scopes.clear()
         if self._per_sdfg.pop(sdfg, None) is None:
             return
@@ -4136,6 +4169,7 @@ class SymbolResolver:
                 table.clear()
             self._loop_scopes.clear()
             self._per_scope.clear()
+            self._written.clear()
             return
         # Up the nesting chain of each resolved SDFG, not down the whole tree below ``sdfg``
         inside: dict[SDFG, bool] = {}
@@ -4151,6 +4185,7 @@ class SymbolResolver:
         self._facts = {key: facts for key, facts in self._facts.items() if not within(key[0].sdfg)}
         self._data_facts = {key: facts for key, facts in self._data_facts.items() if not within(key[0].sdfg)}
         self._loop_scopes = {key: scope for key, scope in self._loop_scopes.items() if not within(key.sdfg)}
+        self._written = {key: names for key, names in self._written.items() if not within(key.sdfg)}
         self._region_updates = {
             key: updates for key, updates in self._region_updates.items() if not within(key[0].sdfg)
         }
@@ -4183,39 +4218,19 @@ def is_read(state: SDFGState, node: nd.Node) -> bool:
     return any(not e.data.is_empty() for e in state.out_edges(node))
 
 
-def block_writes(block: ControlFlowBlock, name: str) -> bool:
-    """Whether a state in ``block`` writes container ``name``."""
+def written_containers(block: ControlFlowBlock) -> frozenset[str]:
+    """The containers a state in ``block`` writes."""
     states = (
         [block]
         if isinstance(block, SDFGState)
         else [b for b in block.all_control_flow_blocks() if isinstance(b, SDFGState)]
     )
-    return any(dn.data == name and is_written(st, dn) for st in states for dn in st.data_nodes())
+    return frozenset(dn.data for st in states for dn in st.data_nodes() if is_written(st, dn))
 
 
-def reaches_entry_unwritten(block: ControlFlowBlock, name: str) -> bool:
-    """Whether every path from the SDFG's entry to ``block`` runs the same blocks, none of which writes ``name``:
-    the walk back from ``block`` reaches the entry through single predecessors, out of branches and plain regions,
-    and never through the body of a loop. A container no block of the SDFG writes is unwritten on every path."""
-    if not block_writes(block.sdfg, name):
-        return True
-    current = block
-    while True:
-        region = current.parent_graph
-        preds = region.predecessors(current)
-        if len(preds) > 1:
-            return False
-        if preds:
-            current = preds[0]
-            if block_writes(current, name):
-                return False
-            continue
-        if region is block.sdfg:
-            return True
-        if isinstance(region, LoopRegion):
-            return False
-        owner = region.parent_graph
-        current = owner if isinstance(owner, ConditionalBlock) else region
+def block_writes(block: ControlFlowBlock, name: str) -> bool:
+    """Whether a state in ``block`` writes container ``name``."""
+    return name in written_containers(block)
 
 
 def whole_binding(state: SDFGState, node: nd.NestedSDFG, conn: str) -> str | None:
@@ -6346,3 +6361,17 @@ class FunctionCallRegion(NamedRegion):
     ):
         super().__init__(label, sdfg, debuginfo)
         self.arguments = arguments
+
+
+def as_state(block: ControlFlowBlock) -> SDFGState:
+    """``block`` as an :class:`~dace.sdfg.state.SDFGState`; the control-flow region it came from must hold a state."""
+    if not isinstance(block, SDFGState):
+        raise TypeError(f"expected an SDFGState, got {type(block).__name__}")
+    return block
+
+
+def as_loop(region: ControlFlowRegion | ControlFlowBlock | None) -> LoopRegion:
+    """``region`` as a :class:`~dace.sdfg.state.LoopRegion`; parent-graph walks answer with the abstract region."""
+    if not isinstance(region, LoopRegion):
+        raise TypeError(f"expected a LoopRegion, got {type(region).__name__}")
+    return region

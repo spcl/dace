@@ -1,4 +1,4 @@
-# Copyright 2019-2021 ETH Zurich and the DaCe authors. All rights reserved.
+# Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
 import warnings
 
 import numpy as np
@@ -130,8 +130,8 @@ def test_dot_into_one_element_of_an_array():
 ###############################################################################
 
 
-def test_openblas_dot_with_a_wider_accumulator_expands_pure():
-    """``cblas_?dot`` accumulates in the operand type, so a wider accumulator falls back to the pure expansion."""
+def test_openblas_dot_with_a_wider_accumulator_warns_and_expands_pure():
+    """``cblas_?dot`` accumulates in the operand type, so a wider accumulator takes the pure expansion, with a warning."""
     sdfg = make_sdfg("OpenBLAS", dace.float32)
     dot_node = next(n for n, _ in sdfg.all_nodes_recursive() if isinstance(n, blas.nodes.dot.Dot))
     dot_node.accumulator_type = dace.float64
@@ -139,6 +139,22 @@ def test_openblas_dot_with_a_wider_accumulator_expands_pure():
         sdfg.expand_library_nodes()
     code = "\n".join(obj.clean_code for obj in sdfg.generate_code())
     assert "cblas_sdot" not in code
+    x = np.arange(8, dtype=np.float32)
+    y = np.ones(8, dtype=np.float32)
+    result = np.zeros(1, dtype=np.float32)
+    sdfg(x=x, y=y, result=result, n=8)
+    assert result[0] == 28
+
+
+@pytest.mark.parametrize("implementation", ["OpenBLAS", "pure"])
+def test_a_length_one_dot_computes_its_value(implementation):
+    """A one-element operand is a scalar to the codegen but a buffer to ``cblas_?dot``."""
+    sdfg = make_sdfg(implementation, dace.float64)
+    x = np.array([3.0])
+    y = np.array([4.0])
+    result = np.zeros(1)
+    sdfg(x=x, y=y, result=result, n=1)
+    assert result[0] == 12.0
 
 
 def _provenance_dot_sdfg():
@@ -201,6 +217,8 @@ if __name__ == "__main__":
     test_dot("cuBLAS", dace.float32)
     test_dot("cuBLAS", dace.float64)
     test_dot_into_one_element_of_an_array()
-    test_openblas_dot_with_a_wider_accumulator_expands_pure()
+    test_openblas_dot_with_a_wider_accumulator_warns_and_expands_pure()
+    test_a_length_one_dot_computes_its_value("OpenBLAS")
+    test_a_length_one_dot_computes_its_value("pure")
     test_dot_pure_keeps_symbol_provenance()
     test_dot_pure_scoped_length_uses_scope_dtype()

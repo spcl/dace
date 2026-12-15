@@ -16,13 +16,12 @@ from dace.codegen.common import sym2cpp
 from dace.frontend.operations import detect_reduction_type
 from dace.libraries.standard.nodes.reduce import (
     ExpandReduceOpenMP,
-    ExpandReducePure,
     Reduce,
     stage_reduce_output_wcr,
 )
 from dace.optionals import required
 from dace.sdfg import SDFG, SDFGState
-from dace.sdfg.narrowing import as_range
+from dace.subsets import as_range
 from dace.symbolic import symstr
 from dace.transformation import transformation as pm
 
@@ -72,8 +71,8 @@ _OP_IDENTITY_CXX: dict[str, str] = {
 _VEC_W = 8
 
 
-def _build_vectorized_full_reduction(node: Reduce, state: SDFGState, sdfg: SDFG, opname: str) -> SDFG | None:
-    # Vectorized 1-D full-reduction nested SDFG, or ``None`` if out of scope.
+def _build_vectorized_full_reduction(node: Reduce, state: SDFGState, sdfg: SDFG, opname: str) -> SDFG:
+    # Vectorized 1-D full-reduction nested SDFG, ``NotImplementedError`` if out of scope.
     node.validate(sdfg, state)
     inedge = state.in_edges(node)[0]
     outedge = state.out_edges(node)[0]
@@ -91,15 +90,18 @@ def _build_vectorized_full_reduction(node: Reduce, state: SDFGState, sdfg: SDFG,
         out_elems *= s
 
     # Only contiguous 1-D full-reduction-to-scalar. Non-unit step (strided input
-    # ``a[0:2N:2]``) can't use the contiguous SIMD load ``__inp[_i + _l]`` below ->
-    # fall back to pure/OpenMP (strided SIMD gather not worth it).
+    # ``a[0:2N:2]``) can't use the contiguous SIMD load ``__inp[_i + _l]`` below.
     if (
         len(axes) != len(inedge.data.subset)
         or len(in_sizes) != 1
         or out_elems != 1
         or any(str(step) != "1" for (_, _, step) in as_range(insubset).ranges)
     ):
-        return None
+        raise NotImplementedError(
+            f"ExpandReduceVectorized: node {node.label} reduces axes {axes} of input subset {insubset} into "
+            f"{out_elems} output elements, but only a contiguous 1-D full reduction to a scalar is vectorized. "
+            "Select the 'pure' implementation for this node."
+        )
 
     ctype = output_data.dtype.ctype
     m_expr = symstr(in_sizes[0])
@@ -180,17 +182,9 @@ class ExpandReduceVectorized(pm.ExpandTransformation):
 
         schedule = node.schedule
         if schedule in _VECTORIZED_SEQUENTIAL_SCHEDULES:
-            # Vectorized kernel for the contiguous 1-D full-reduction-to-scalar
-            # shape; other shapes fall back to pure expansion (still correct).
-            # Loud-no-fallback policy applies to schedule/redtype, not to shape
-            # coverage within the sequential path. Stage an out-edge WCR first so
-            # the builder below sees a plain edge.
-            opname = REDTYPE_TO_OP[redtype]
+            # Vectorized kernel for the full reduction; stage an out-edge WCR first so the builder sees a plain edge.
             stage_reduce_output_wcr(node, state)
-            vec = _build_vectorized_full_reduction(node, state, sdfg, opname)
-            if vec is not None:
-                return vec
-            return ExpandReducePure.expansion(node, state, sdfg)
+            return _build_vectorized_full_reduction(node, state, sdfg, REDTYPE_TO_OP[redtype])
         if schedule == dtypes.ScheduleType.CPU_Multicore:
             # OpenMP owns thread split + cross-thread combine via its reduction
             # clause; per-thread chunk is the inner kernel.

@@ -14,10 +14,11 @@ import sympy
 
 from dace import SDFG, InterstateEdge, Memlet, data, dtypes, properties, subsets, symbolic
 from dace import graphlib as nx
+from dace.config import Config
 from dace.libraries.standard.nodes import scan
 from dace.optionals import required
 from dace.ordered import OrderedSet
-from dace.sdfg import narrowing, nodes
+from dace.sdfg import nodes
 from dace.sdfg import utils as sdutil
 from dace.sdfg.analysis import polyhedral_isl
 from dace.sdfg.graph import SubgraphView
@@ -65,17 +66,17 @@ def interstate_reads(block: ControlFlowBlock) -> list[str]:
     if isinstance(block, SDFGState):
         return []
     arrays = block.sdfg.arrays
-    found: dict[str, None] = {}
+    found: OrderedSet[str] = OrderedSet()
     for edge in block.all_interstate_edges(recursive=True):
         # Sorted: free symbols are a set, and their hash order would order the reads the grouping visits.
-        found.update(dict.fromkeys(sorted(name for name in edge.data.free_symbols if name in arrays)))
+        found.update(sorted(name for name in edge.data.free_symbols if name in arrays))
     for region in block.all_control_flow_regions(recursive=True):
         if not isinstance(region, ConditionalBlock):
             continue
         for condition, branch in region.branches:
             if condition is None:
                 continue
-            found.update(dict.fromkeys(sorted(name for name in condition.get_free_symbols() if name in arrays)))
+            found.update(sorted(name for name in condition.get_free_symbols() if name in arrays))
     return list(found)
 
 
@@ -770,8 +771,8 @@ def conflict_directions(
     if not isinstance(stride, sympy.Integer) or stride == 0:
         return None
     var = loop.loop_variable
-    exprs = [narrowing.as_expr(e) for e in [*one, *two, start, end]]
-    names = OrderedSet(s.name for e in exprs for s in narrowing.free_symbols(e))
+    exprs = [symbolic.as_expr(e) for e in [*one, *two, start, end]]
+    names = OrderedSet(s.name for e in exprs for s in symbolic.free_symbols(e))
     k1, k2 = f"{var}_k1", f"{var}_k2"
     assigned = loop_assigned(loop)
     if any(name in (k1, k2) or name in assigned for name in names):

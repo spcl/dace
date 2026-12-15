@@ -8,6 +8,7 @@ from typing import Any
 
 from dace import SDFG, nodes, properties, subsets, symbolic
 from dace.optionals import required
+from dace.ordered import OrderedSet
 from dace.sdfg import InterstateEdge, SDFGState
 from dace.sdfg import utils as sdutil
 from dace.sdfg.replace import replace_datadesc_names
@@ -44,7 +45,7 @@ def _uniquify_data_against(inner: SDFG, taken_data: Iterable[str]) -> dict[str, 
     drepl = {}
     for name in list(inner.arrays.keys()):
         if name in taken_data:
-            drepl[name] = find_new_name(name, dict.fromkeys([*taken_data, *inner.arrays.keys(), *drepl.values()]))
+            drepl[name] = find_new_name(name, OrderedSet([*taken_data, *inner.arrays.keys(), *drepl.values()]))
     if drepl:
         replace_datadesc_names(inner, drepl)
     return drepl
@@ -102,7 +103,7 @@ def bound_apart(keep: nodes.NestedSDFG, drop: nodes.NestedSDFG) -> dict[str, str
     """New names for the symbols of ``drop`` that ``keep`` binds to another value or binds in a scope of its body."""
     keep_bound = scope_bound_names(keep.sdfg)
     drop_bound = scope_bound_names(drop.sdfg)
-    taken = dict.fromkeys(
+    taken = OrderedSet(
         [*keep.sdfg.symbols, *drop.sdfg.symbols, *keep.symbol_mapping, *drop.symbol_mapping, *keep_bound, *drop_bound]
     )
     repl: dict[str, str] = {}
@@ -121,20 +122,20 @@ def bound_apart(keep: nodes.NestedSDFG, drop: nodes.NestedSDFG) -> dict[str, str
             repl[name] = next(same_value, None) or find_new_name(name, taken)
         else:
             continue
-        taken[repl[name]] = None
+        taken.add(repl[name])
     return repl
 
 
 def bound_apart_in_tail(base: SDFG, tail: SDFG) -> dict[str, str]:
     """Fresh names for the parameters a scope of ``tail`` binds that ``base`` declares as symbols: sequenced into ``base``, such a scope would bind a symbol of the merged body."""
     clash = base.symbols.keys() & scope_bound_names(tail)
-    taken = dict.fromkeys(
+    taken = OrderedSet(
         [*base.symbols, *base.arrays, *tail.symbols, *tail.arrays, *scope_bound_names(base), *scope_bound_names(tail)]
     )
     repl: dict[str, str] = {}
     for name in sorted(clash):
         repl[name] = find_new_name(name, taken)
-        taken[repl[name]] = None
+        taken.add(repl[name])
     return repl
 
 
@@ -172,12 +173,12 @@ def _append_cfg(base: SDFG, tail: SDFG) -> None:
     base.add_edge(sink, tail_start, InterstateEdge())
 
 
-def reserved_identifiers(base: SDFG) -> dict[str, None]:
+def reserved_identifiers(base: SDFG) -> OrderedSet[str]:
     """Every data, symbol, constant and connector name ``base`` uses."""
-    reserved = dict.fromkeys([*base.arrays.keys(), *base.symbols.keys(), *base.constants_prop.keys()])
+    reserved = OrderedSet([*base.arrays.keys(), *base.symbols.keys(), *base.constants_prop.keys()])
     for bstate in base.states():
         for bnode in bstate.nodes():
-            reserved.update(dict.fromkeys([*bnode.in_connectors.keys(), *bnode.out_connectors.keys()]))
+            reserved.update([*bnode.in_connectors.keys(), *bnode.out_connectors.keys()])
     return reserved
 
 

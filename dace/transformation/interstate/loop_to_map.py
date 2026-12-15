@@ -28,7 +28,6 @@ from dace.sdfg import SDFG, InterstateEdge, SDFGState, dealias
 from dace.sdfg import graph as gr
 from dace.sdfg import utils as sdutil
 from dace.sdfg.analysis import cfg as cfg_analysis
-from dace.sdfg.narrowing import as_basic
 from dace.sdfg.propagation import align_memlet, propagate_memlet, propagate_subset
 from dace.sdfg.scope import is_devicelevel_gpu
 from dace.sdfg.sdfg import interstate_bound_names, scope_bound_names
@@ -47,6 +46,7 @@ from dace.sdfg.state import (
 from dace.sdfg.symbol_repo import bound_names
 from dace.sdfg.type_inference import infer_expr_type
 from dace.sdfg.utils import data_in_edges, innermost_loop
+from dace.symbolic import as_basic
 from dace.transformation import helpers
 from dace.transformation import transformation as xf
 from dace.transformation.dataflow.wcr_conversion import wcr_operator

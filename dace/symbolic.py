@@ -4292,6 +4292,64 @@ def _is_product_simplify_fixed_point(node: object) -> bool:
     return True
 
 
+#: Anything a subset bound, loop bound or parsed expression can be (``sympy.Basic`` also covers sympy's own stubs,
+#: which declare ``Basic`` where an ``Expr`` is returned).
+SymbolicLike = sympy.Basic | SymExpr | int | float | str
+
+
+def as_expr(value: SymbolicLike) -> sympy.Expr:
+    """``value`` as a sympy ``Expr``; a :class:`~dace.SymExpr` contributes its main expression.
+
+    :param value: A symbolic expression, Python number or expression string.
+    :returns: The sympy expression.
+    :raises TypeError: If ``value`` parses to a non-``Expr`` sympy object (a relational, for example).
+    """
+    expr = value.expr if isinstance(value, SymExpr) else value
+    if isinstance(expr, (int, float, str)):
+        expr = pystr_to_symbolic(expr)
+    if not isinstance(expr, sympy.Expr):
+        raise TypeError(f"{expr!r} is not a sympy expression")
+    return expr
+
+
+def as_basic(value: SymbolicLike) -> sympy.Basic:
+    """``value`` as a sympy ``Basic``; a :class:`~dace.SymExpr` contributes its main expression.
+
+    Unlike :func:`as_expr` this keeps relationals and booleans (``a < b``, ``Eq(a, b)``, ``True``), which carry
+    ``free_symbols``, ``args`` and ``atoms`` but are no ``Expr``.
+
+    :param value: A symbolic expression, boolean expression, Python number or expression string.
+    :returns: The sympy object.
+    :raises TypeError: If ``value`` is none of those.
+    """
+    expr = value.expr if isinstance(value, SymExpr) else value
+    if isinstance(expr, (int, float, str)):
+        expr = pystr_to_symbolic(expr)
+    if not isinstance(expr, sympy.Basic):
+        raise TypeError(f"{expr!r} is not a sympy object")
+    return expr
+
+
+def simplified(value: SymbolicLike) -> sympy.Expr:
+    """``simplify`` of ``value``, narrowed to ``sympy.Expr``."""
+    return as_expr(simplify(as_expr(value)))
+
+
+def free_symbols(expr: sympy.Basic) -> set[sympy.Symbol]:
+    """Free symbols of ``expr`` narrowed from sympy's ``set[Basic]`` to ``set[Symbol]``.
+
+    :param expr: A sympy expression, relational or boolean.
+    :returns: Its free symbols.
+    :raises TypeError: If a free symbol is not a ``sympy.Symbol`` (an ``Indexed`` object, for example).
+    """
+    result: set[sympy.Symbol] = set()
+    for s in expr.free_symbols:
+        if not isinstance(s, sympy.Symbol):
+            raise TypeError(f"free symbol {s!r} of {expr} is not a sympy.Symbol")
+        result.add(s)
+    return result
+
+
 def simplify(expr: SymbolicType, facts: Facts | None = None) -> SymbolicType:
     """Simplifies ``expr`` under ``facts`` (:func:`simplify_under`). ``None`` is :meth:`Facts.none`, for a caller not
     yet handed the facts of its scope: symbols are names only, so it proves nothing about their signs or integrality.
@@ -6466,3 +6524,11 @@ def symbols_in_code(code: str, potential_symbols: set[str] = None, symbols_to_ig
     if symbols_to_ignore is None:
         return tokens
     return tokens - symbols_to_ignore
+
+
+def coeff_of(expr: sympy.Expr, symbol: sympy.Expr, power: int = 1) -> sympy.Expr:
+    """``expr.coeff(symbol, power)`` narrowed from sympy's ``Expr | None`` (it returns ``0`` for no match)."""
+    coeff = expr.coeff(symbol, power)
+    if coeff is None:
+        raise TypeError(f"{expr} has no coefficient for {symbol}**{power}")
+    return coeff

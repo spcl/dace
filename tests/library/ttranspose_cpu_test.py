@@ -42,6 +42,7 @@ CASES = {
     "3d_fixed_inner": ((9, 33, 17), (1, 0, 2)),
     "4d": ((6, 11, 5, 19), (3, 1, 0, 2)),
     "inner_kept_4d": ((4, 5, 6, 7), (2, 0, 1, 3)),
+    "one_element": ((1, 1, 1), (2, 0, 1)),
 }
 
 
@@ -60,7 +61,16 @@ def test_a_cpu_transpose_matches_numpy(case: str, dtype: dace.typeclass):
 @pytest.mark.parametrize("dtype", [dace.float64, dace.complex128])
 def test_alpha_and_beta_scale_the_input_and_keep_the_output(dtype: dace.typeclass):
     shape, axes = (12, 30, 7), (2, 0, 1)
-    sdfg, _, _ = transpose_sdfg(f"ttranspose_scaled_{dtype.to_string()}", shape, axes, dtype, 2.0, 0.5)
+    check_scaled(shape, axes, dtype)
+
+
+@pytest.mark.parametrize("dtype", [dace.float64, dace.complex128])
+def test_alpha_and_beta_scale_a_one_element_tensor(dtype: dace.typeclass):
+    check_scaled((1, 1, 1), (2, 0, 1), dtype)
+
+
+def check_scaled(shape: tuple[int, ...], axes: tuple[int, ...], dtype: dace.typeclass) -> None:
+    sdfg, _, _ = transpose_sdfg(f"ttranspose_scaled_{shape[0]}_{dtype.to_string()}", shape, axes, dtype, 2.0, 0.5)
     rng = np.random.default_rng(2)
     x = random_array(rng, shape, dtype)
     y = random_array(rng, tuple(shape[a] for a in axes), dtype)
@@ -155,6 +165,7 @@ if __name__ == "__main__":
             test_a_cpu_transpose_matches_numpy(name, kind)
     for kind in (dace.float64, dace.complex128):
         test_alpha_and_beta_scale_the_input_and_keep_the_output(kind)
+        test_alpha_and_beta_scale_a_one_element_tensor(kind)
     test_a_transpose_past_the_threading_threshold_matches_numpy()
     test_a_transpose_of_a_strided_window_writes_only_the_window()
     test_the_cpu_expansion_calls_dace_ttranspose()

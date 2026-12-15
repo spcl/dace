@@ -60,7 +60,8 @@ from dace.memlet import Memlet
 from dace.optionals import required
 from dace.ordered import OrderedSet
 from dace.sdfg import nodes
-from dace.sdfg.narrowing import as_expr, as_range
+from dace.subsets import as_range
+from dace.symbolic import as_expr
 from dace.transformation.transformation import ExpandTransformation
 
 _OP_CPP = {"max": ">", "min": "<"}

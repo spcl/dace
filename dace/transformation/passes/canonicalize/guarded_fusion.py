@@ -13,8 +13,8 @@ from dace import symbolic
 from dace.ordered import OrderedSet
 from dace.sdfg import nodes, tasklet_utils
 from dace.sdfg import utils as sdutil
-from dace.sdfg.narrowing import as_expr
 from dace.sdfg.state import ControlFlowRegion, LoopRegion, SDFGState, SymbolResolver
+from dace.symbolic import as_expr
 from dace.transformation.passes.analysis import loop_analysis
 
 #: Interned value keys: two nodes with one id compute one value, in any body they appear in.
@@ -156,13 +156,13 @@ def normalize_iterator(text: str, loop_var: str) -> str:
     return re.sub(r"\b%s\b" % re.escape(loop_var), ITER_PLACEHOLDER, text)
 
 
-def canonical_data(name: str, local_scratch: dict[str, None]) -> str:
+def canonical_data(name: str, local_scratch: OrderedSet[str]) -> str:
     """Map a body-local scratch transient to the canonical placeholder; leave
     carried / external names (accumulator, arrays) untouched."""
     return SCRATCH_PLACEHOLDER if name in local_scratch else name
 
 
-def body_node_key(node: nodes.Node, loop_var: str, local_scratch: dict[str, None]) -> NodeKey:
+def body_node_key(node: nodes.Node, loop_var: str, local_scratch: OrderedSet[str]) -> NodeKey:
     """A structural key for a body node, iterator- and scratch-name-independent."""
     if isinstance(node, nodes.AccessNode):
         return ("access", canonical_data(node.data, local_scratch))
@@ -312,7 +312,7 @@ def fold_split_accumulator(
     tail_desc = sdfg.arrays.get(tail)
     acc_candidates = [
         name
-        for name in dict.fromkeys(n.data for n in s1.nodes() if isinstance(n, nodes.AccessNode) and n.data != tail)
+        for name in OrderedSet(n.data for n in s1.nodes() if isinstance(n, nodes.AccessNode) and n.data != tail)
         if sdfg.arrays.get(name) is not None
         and sdfg.arrays[name].transient
         and sdfg.arrays[name].shape == (1,)
@@ -366,7 +366,7 @@ def fold_split_accumulator(
     used_outside_post = {
         n.data for st in sdfg.states() if st is not post for n in st.nodes() if isinstance(n, nodes.AccessNode)
     }
-    root_ops: dict = {}
+    root_ops: OrderedSet[nodes.Node] = OrderedSet()
     for leaf in (acc_leaf, tail_leaf):
         cur: nodes.Node = leaf
         last_op: nodes.Node | None = None
@@ -387,7 +387,7 @@ def fold_split_accumulator(
                 break
         if last_op is None:
             return False
-        root_ops[last_op] = None
+        root_ops.add(last_op)
     if len(root_ops) != 1:
         return False
 
@@ -446,24 +446,24 @@ def bodies_match(first: LoopRegion, second: LoopRegion, scratch_index: ScratchIn
     return sig1 is not None and sig1 == sig2
 
 
-def body_scratch(loop: LoopRegion, body_state: SDFGState, scratch_index: ScratchIndex) -> dict[str, None]:
+def body_scratch(loop: LoopRegion, body_state: SDFGState, scratch_index: ScratchIndex) -> OrderedSet[str]:
     """Transient data names used only inside ``body_state``."""
     root = loop
     while root.parent_graph is not None:
         root = root.parent_graph
-    local: dict[str, None] = {}
+    local: OrderedSet[str] = OrderedSet()
     for n in body_state.nodes():
         if isinstance(n, nodes.AccessNode) and len(scratch_index.get(n.data, ())) == 1:
             desc = root.arrays.get(n.data)
             if desc is not None and desc.transient:
-                local[n.data] = None
+                local.add(n.data)
     return local
 
 
 def state_signature(
     state: SDFGState,
     loop_var: str,
-    local_scratch: dict[str, None],
+    local_scratch: OrderedSet[str],
     ids: ValueIds,
     rename: dict[str, str] | None = None,
 ) -> list[int] | None:

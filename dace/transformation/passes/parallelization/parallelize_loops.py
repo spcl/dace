@@ -56,7 +56,8 @@ class ProbeSession:
         self.invariants: dict[SDFG, LiftInvariants] = {}
         self.contexts: dict[SDFG, LiftContext] = {}
         self.loop_facts: dict[LoopRegion, LoopFacts] = {}
-        self.refusals = refusals
+        # A copy: forgetting drops the entries of changed loops without touching the sweep's own record
+        self.refusals = None if refusals is None else dict(refusals)
         self.verdicts: dict[tuple[LoopRegion, frozenset[str], frozenset[str], frozenset[str], bool], Verdict] = {}
 
     def bind(self, xform: LoopLift, sdfg: SDFG) -> LoopLift:
@@ -108,16 +109,39 @@ class ProbeSession:
         return self.verdict(loop, private=private).accepted
 
     def forget(self, sdfg: SDFG) -> None:
-        """Drop what this session derived for ``sdfg`` and the SDFGs nested in it, after a change to ``sdfg``."""
-        within = set(sdfg.all_sdfgs_recursive())
-        for nested in within:
-            self.invariants.pop(nested, None)
-            self.contexts.pop(nested, None)
+        """Drop what this session derived for ``sdfg`` and the SDFGs nested in it, after a change to ``sdfg``, and the
+        contexts and verdicts of the SDFGs around it, whose loops hold the changed one."""
+        within = OrderedSet(sdfg.all_sdfgs_recursive())
+        around = OrderedSet()
+        owner = sdfg.parent_sdfg
+        while owner is not None:
+            around.add(owner)
+            owner = owner.parent_sdfg
+        for changed in within | around:
+            self.invariants.pop(changed, None)
+            self.contexts.pop(changed, None)
         for loop in [loop for loop in self.loop_facts if loop.sdfg in within]:
             del self.loop_facts[loop]
-        for key in [key for key in self.verdicts if key[0].sdfg in within]:
+        for key in [key for key in self.verdicts if key[0].sdfg in within or key[0].sdfg in around]:
             del self.verdicts[key]
+        if self.refusals is not None:
+            for loop in [loop for loop in self.refusals if loop.sdfg in within or loop.sdfg in around]:
+                del self.refusals[loop]
         self.resolver.forget_within(sdfg)
+
+
+#: The ``pipeline_results`` key under which the passes after :class:`ParallelizeLoops` leave their
+#: :class:`ProbeSession` for the next one: a pass that changes an SDFG forgets it there, so it stands for the graph as
+#: it is.
+PROBES = "ParallelizeLoops.probes"
+
+
+def probes_of(pipeline_results: dict[str, Any]) -> ProbeSession:
+    """The :class:`ProbeSession` of ``pipeline_results``, started from the :data:`REFUSALS` a :class:`ParallelizeLoops`
+    sweep left on this graph, if any."""
+    if PROBES not in pipeline_results:
+        pipeline_results[PROBES] = ProbeSession(pipeline_results.get(REFUSALS))
+    return pipeline_results[PROBES]
 
 
 #: The ``pipeline_results`` key under which :class:`ParallelizeLoops` leaves ``{loop: LoopRefusal}`` for every loop it
@@ -610,12 +634,20 @@ def rescuing_buffers(
         xform.assume_private = assumed
 
 
-def rescuing_wcr(loop: LoopRegion, admits: Callable[[LoopRefusal], bool]) -> frozenset[str] | None:
+def rescuing_wcr(
+    loop: LoopRegion, admits: Callable[[LoopRefusal], bool], session: ProbeSession | None = None
+) -> frozenset[str] | None:
     """The containers whose read-modify-writes, as WCR writes (:attr:`LoopLift.assume_wcr`), make :func:`loop_parallelizes`
     take ``loop``: each one a refusal on a dependence a WCR removes, that ``admits``. ``None`` when ``loop`` lifts as
-    it stands or no such set lifts it. Changes nothing."""
+    it stands or no such set lifts it. Changes nothing.
+
+    :param session: the probes of the caller's unchanged graph, which the verdicts are asked of when given."""
     xform = LoopLift()
-    if loop_parallelizes(loop, xform):
+
+    def parallelizes(loop: LoopRegion, xform: LoopLift) -> bool:
+        return loop_parallelizes(loop, xform, session=session)
+
+    if parallelizes(loop, xform):
         return None
     while True:
         refusal = xform.last_refusal
@@ -628,7 +660,7 @@ def rescuing_wcr(loop: LoopRegion, admits: Callable[[LoopRefusal], bool]) -> fro
         ):
             return None
         xform.assume_wcr = xform.assume_wcr | {refusal.container}
-        if loop_parallelizes(loop, xform):
+        if parallelizes(loop, xform):
             return xform.assume_wcr
 
 

@@ -54,7 +54,7 @@ from dace.transformation.passes.analysis.recurrence import extreme_wcr, guarded_
 from dace.transformation.passes.canonicalize.eliminate_trivial_tasklets import EliminateTrivialTasklets
 from dace.transformation.passes.canonicalize.value_forwarding import ForwardValues
 from dace.transformation.passes.loop_fission import LoopFission, single_compute_state
-from dace.transformation.passes.parallelization.parallelize_loops import rescuing_wcr
+from dace.transformation.passes.parallelization.parallelize_loops import ProbeSession, rescuing_wcr
 
 #: The WCR of each update operator a ``Reduce`` folds: ``AugAssignToWCR.increment``'s, except subtraction, which is no
 #: fold of the read array over the accumulator.
@@ -578,15 +578,28 @@ def map_tasklet_augassign_candidates(
                 )
 
 
-def refused_on(loop: LoopRegion, names: set[str], refusals: dict[LoopRegion, Any]) -> bool:
+class WcrRescues:
+    """What the walk of :func:`augassign_to_wcr_candidates` shares: per loop, the containers whose WCR writes would let
+    it map (``None`` when none, :func:`refused_on`), and the probes behind them, which see the graph as of the last
+    rewrite (:meth:`rewritten` drops what the rewrite changed)."""
+
+    def __init__(self) -> None:
+        self.rescued: dict[LoopRegion, frozenset[str] | None] = {}
+        self.probes = ProbeSession()
+
+    def rewritten(self, sdfg: SDFG) -> None:
+        self.probes.forget(sdfg)
+
+
+def refused_on(loop: LoopRegion, names: set[str], cache: WcrRescues) -> bool:
     """Whether ``LoopToMap`` refuses ``loop`` as the graph stands and accepts it once the read-modify-writes of the
     containers it refuses on, each only read-modify-written in it (:func:`only_read_modify_written`), are WCR writes
-    (:attr:`~dace.transformation.interstate.loop_to_map.LoopLift.assume_wcr`), one of them in ``names``. ``refusals``
-    caches each loop's containers (``None`` when none such) for the caller, which drops a loop's entry once it rewrites
+    (:attr:`~dace.transformation.interstate.loop_to_map.LoopLift.assume_wcr`), one of them in ``names``. ``cache``
+    holds each loop's containers (``None`` when none such) for the caller, which drops a loop's entry once it rewrites
     inside it, unless the rewrite made one of those containers WCR."""
     if not names:
         return False
-    if loop not in refusals:
+    if loop not in cache.rescued:
         admitted: dict[str, bool] = {}
 
         def admits(refusal) -> bool:
@@ -594,8 +607,8 @@ def refused_on(loop: LoopRegion, names: set[str], refusals: dict[LoopRegion, Any
                 admitted[refusal.container] = only_read_modify_written(loop, refusal.container)
             return admitted[refusal.container]
 
-        refusals[loop] = rescuing_wcr(loop, admits)
-    rescued = refusals[loop]
+        cache.rescued[loop] = rescuing_wcr(loop, admits, cache.probes)
+    rescued = cache.rescued[loop]
     return rescued is not None and not rescued.isdisjoint(names)
 
 
@@ -749,7 +762,7 @@ def enclosing_loops_across_nesting(state: SDFGState) -> list[LoopRegion]:
     return loops
 
 
-def accumulates(state: SDFGState, tasklet: nodes.Tasklet, refusals: dict[LoopRegion, Any]) -> bool:
+def accumulates(state: SDFGState, tasklet: nodes.Tasklet, cache: WcrRescues) -> bool:
     """Whether the writes of ``tasklet`` repeat on one element across an enclosing map iteration, or across the
     iterations of an enclosing loop the accumulation alone keeps from mapping (:func:`refused_on`).
 
@@ -791,7 +804,7 @@ def accumulates(state: SDFGState, tasklet: nodes.Tasklet, refusals: dict[LoopReg
         parent = block.parent_graph
         if isinstance(parent, LoopRegion) and parent.loop_variable:
             var = parent.loop_variable
-            if not separates(var if rename is None else rename.get(var), var) and refused_on(parent, targets, refusals):
+            if not separates(var if rename is None else rename.get(var), var) and refused_on(parent, targets, cache):
                 return True
         if isinstance(parent, SDFG):
             nsdfg = parent.parent_nsdfg_node
@@ -848,7 +861,7 @@ def private_to_scope(state: SDFGState, entry: nodes.MapEntry, names: set[str]) -
 
 
 def augassign_to_wcr_candidates(
-    state: SDFGState, refusals: dict[LoopRegion, Any] | None = None
+    state: SDFGState, cache: WcrRescues | None = None
 ) -> Iterator[tuple[int, AugAssignBinding]]:
     """Enumerate ``(expr_index, binding)`` for every ``AugAssignToWCR`` candidate anchored on
     a combining Tasklet in ``state``.
@@ -860,23 +873,23 @@ def augassign_to_wcr_candidates(
     transformation.
 
     :param state: The state to scan.
-    :param refusals: The loop refusals :func:`accumulates` reads, cached across the walk (a fresh cache if ``None``).
+    :param cache: The loop rescues :func:`accumulates` reads, kept across the walk (a fresh one if ``None``).
     :returns: Yields a pattern index and the node binding to match it with.
     """
-    refusals = {} if refusals is None else refusals
+    cache = WcrRescues() if cache is None else cache
     for node in state.nodes():
         if not isinstance(node, nodes.Tasklet):
             continue
         entry = state.entry_node(node)
         if entry is None:
-            if accumulates(state, node, refusals):
+            if accumulates(state, node, cache):
                 yield from free_tasklet_augassign_candidates(state, node)
         elif isinstance(entry, nodes.MapEntry):
             yield from map_tasklet_augassign_candidates(state, entry, node)
 
 
 def augassign_to_wcr_in_state(
-    xform: AugAssignToWCR, sdfg: SDFG, state: SDFGState, refusals: dict[LoopRegion, Any] | None = None
+    xform: AugAssignToWCR, sdfg: SDFG, state: SDFGState, cache: WcrRescues | None = None
 ) -> int:
     """Apply ``AugAssignToWCR`` at every candidate ``state`` accepts, restarting the scan
     after each rewrite. ``xform`` is reused across candidates and states: ``setup_match``
@@ -888,26 +901,27 @@ def augassign_to_wcr_in_state(
                  descriptors the top-level SDFG does not carry; passing the wrong one makes
                  ``can_be_applied`` miss every descriptor lookup and refuse a real candidate.
     :param state: The state to rewrite in place.
-    :param refusals: The loop refusals :func:`accumulates` reads; a rewrite drops those of the loops around it.
+    :param cache: The loop rescues :func:`accumulates` reads; a rewrite drops those of the loops around it.
     :returns: Number of rewrites performed in ``state``.
     """
-    refusals = {} if refusals is None else refusals
+    cache = WcrRescues() if cache is None else cache
     cfg_id = state.parent_graph.cfg_id
     state_id = state.block_id
     applied = 0
     changed = True
     while changed:
         changed = False
-        for expr_index, binding in augassign_to_wcr_candidates(state, refusals):
+        for expr_index, binding in augassign_to_wcr_candidates(state, cache):
             xform.setup_match(sdfg, cfg_id, state_id, binding, expr_index, override=True)
             if not xform.can_be_applied(state, expr_index, sdfg, permissive=False):
                 continue
             names = names_across_nesting(state, binding[AugAssignToWCR.output].data)
             xform.apply(state, sdfg)
+            cache.rewritten(sdfg)
             for loop in enclosing_loops_across_nesting(state):
                 # A loop lifting with the container assumed WCR still does now that it is
-                if not names.get(loop.sdfg, set()) & set(refusals.get(loop) or ()):
-                    refusals.pop(loop, None)
+                if not names.get(loop.sdfg, set()) & set(cache.rescued.get(loop) or ()):
+                    cache.rescued.pop(loop, None)
             applied += 1
             changed = True
             break
@@ -937,7 +951,7 @@ def _augassign_to_wcr_per_state(sdfg: SDFG) -> int:
     the descending-recurrence value-preservation test.
     """
     xform = AugAssignToWCR()
-    refusals: dict[LoopRegion, Any] = {}
+    cache = WcrRescues()
     count = 0
     for cfr in sdfg.all_control_flow_regions(recursive=True):
         # Re-read ``nodes()`` per step rather than walking a snapshot: ``apply`` may append a
@@ -950,7 +964,7 @@ def _augassign_to_wcr_per_state(sdfg: SDFG) -> int:
             visited.add(block)
             # ``block.sdfg``, not ``sdfg``: a state inside a NestedSDFG carries descriptors the
             # top-level SDFG does not, and ``can_be_applied`` resolves them off the SDFG passed in.
-            count += augassign_to_wcr_in_state(xform, block.sdfg, block, refusals)
+            count += augassign_to_wcr_in_state(xform, block.sdfg, block, cache)
 
     changed = True
     while changed:
@@ -959,7 +973,7 @@ def _augassign_to_wcr_per_state(sdfg: SDFG) -> int:
             for block in list(cfr.nodes()):
                 if not isinstance(block, SDFGState):
                     continue
-                found = augassign_to_wcr_in_state(xform, block.sdfg, block, refusals)
+                found = augassign_to_wcr_in_state(xform, block.sdfg, block, cache)
                 count += found
                 changed = changed or found > 0
     return count

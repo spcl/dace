@@ -22,10 +22,10 @@ from dace.frontend.python import astutils
 from dace.libraries.standard.nodes.reduce import Reduce
 from dace.libraries.standard.nodes.scan import ScanOp
 from dace.optionals import required
+from dace.ordered import OrderedSet
 from dace.sdfg import nodes
 from dace.sdfg.graph import MultiConnectorEdge
-from dace.sdfg.narrowing import as_range
-from dace.sdfg.sdfg import InterstateEdge
+from dace.sdfg.sdfg import InterstateEdge, memoize_facts
 from dace.sdfg.state import (
     BreakBlock,
     ConditionalBlock,
@@ -37,7 +37,7 @@ from dace.sdfg.state import (
 )
 from dace.sdfg.tasklet_utils import copy_input_connector, tasklet_assignment
 from dace.sdfg.utils import enclosing_loops, scalar_like, value_edges
-from dace.subsets import Subset
+from dace.subsets import Subset, as_range
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation.dataflow.wcr_conversion import AugAssignToWCR
 from dace.transformation.interstate.loop_to_map import Refusal
@@ -1102,10 +1102,10 @@ def cursor_of(carried: Carried) -> str | None:
         names.discard(loopvar)
     if not names:
         return None
-    owned: dict[str, None] = {}
+    owned: OrderedSet[str] = OrderedSet()
     for edge in carried.loop.all_interstate_edges():
         for target in edge.data.assignments or {}:
-            owned[target] = None
+            owned.add(target)
     for name in sorted(names):
         if name in owned:
             return name
@@ -1318,12 +1318,12 @@ def walk_back_to_tasklet(
 ) -> tuple[nodes.Tasklet, str] | None:
     """The computing tasklet behind a write edge, through transient copies, assign-copies and maps."""
     current = edge
-    seen: dict[int, None] = {}
+    seen: OrderedSet[int] = OrderedSet()
     while True:
         while isinstance(current.src, (nodes.AccessNode, nodes.MapExit)):
             if id(current.src) in seen:
                 return None
-            seen[id(current.src)] = None
+            seen.add(id(current.src))
             preds = [pred for pred in state.in_edges(current.src) if not pred.data.is_empty()]
             if len(preds) != 1:
                 return None
@@ -1333,7 +1333,7 @@ def walk_back_to_tasklet(
         tasklet = current.src
         if id(tasklet) in seen:
             return None
-        seen[id(tasklet)] = None
+        seen.add(id(tasklet))
         stepped = step_through_assign_copy(state, tasklet, current.src_conn, entries)
         if stepped is None:
             return tasklet, current.src_conn
@@ -1382,7 +1382,7 @@ def computed_behind(
 ) -> bool:
     """Whether the value behind ``edge`` is computed by a tasklet, across the loop's body states."""
     current_state, current = state, edge
-    seen: dict[tuple[int, str], None] = {}
+    seen: OrderedSet[tuple[int, str]] = OrderedSet()
     for hop in range(8):
         src = current.src
         if isinstance(src, nodes.Tasklet):
@@ -1392,7 +1392,7 @@ def computed_behind(
         key = (id(current_state), src.data)
         if key in seen:
             return False
-        seen[key] = None
+        seen.add(key)
         preds = [pred for pred in current_state.in_edges(src) if not pred.data.is_empty()]
         if len(preds) == 1:
             current = preds[0]
@@ -1437,11 +1437,11 @@ def copy_wires(entries: list[tuple[SDFGState, sympy.Basic | None]]) -> dict[str,
     Only copies into a container the body reads back are staging: a pure copy into a write-only
     container is a genuine store (the scan's ``a[i] = s``), not the accumulator's copy chain.
     """
-    reads: dict[str, None] = {}
+    reads: OrderedSet[str] = OrderedSet()
     for state, guard in entries:
         for node in state.data_nodes():
             if any(not edge.data.is_empty() for edge in state.out_edges(node)):
-                reads[node.data] = None
+                reads.add(node.data)
     wires: dict[str, tuple[str, Any]] = {}
     for state, guard in entries:
         for tasklet in [node for node in state.nodes() if isinstance(node, nodes.Tasklet)]:
@@ -1474,9 +1474,9 @@ def copy_wires(entries: list[tuple[SDFGState, sympy.Basic | None]]) -> dict[str,
 
 def resolve_wire(name: str, subset: Any, copies: dict[str, tuple[str, Any]]) -> tuple[str, Any]:
     """Follow staging copies to the container the value lands in."""
-    seen: dict[str, None] = {}
+    seen: OrderedSet[str] = OrderedSet()
     while name in copies and name not in seen:
-        seen[name] = None
+        seen.add(name)
         name, subset = copies[name]
     return name, subset
 
@@ -1627,12 +1627,12 @@ def extra_read_in_body(
 def reaches_only_updates(state: SDFGState, edge: MultiConnectorEdge, updater_tasklets: set[nodes.Tasklet]) -> bool:
     """Whether everything a read reaches, through staging copies and maps, updates the container."""
     stack: list[Any] = [edge.dst]
-    seen: dict[int, None] = {}
+    seen: OrderedSet[int] = OrderedSet()
     while stack:
         node = stack.pop()
         if id(node) in seen:
             continue
-        seen[id(node)] = None
+        seen.add(id(node))
         if isinstance(node, nodes.Tasklet):
             if node not in updater_tasklets:
                 return False
@@ -1808,7 +1808,7 @@ def collect_chains(sdfg: SDFG, st: SDFGState) -> list[tuple[type[ast.operator], 
 
     # Group steps that share the same accumulator/slot/op and form a linear chain.
     chains: list[tuple[type[ast.operator], list[ChainStep]]] = []
-    used: dict[ChainStep, None] = {}
+    used: OrderedSet[ChainStep] = OrderedSet()
     bound = len(all_steps) + 1
     for step in all_steps:
         if step in used:
@@ -1867,7 +1867,7 @@ def accumulation_step(sdfg: SDFG, st: SDFGState, tasklet: nodes.Tasklet) -> Chai
 
 
 def chain_through(
-    head: ChainStep, steps_by_read: dict[nodes.AccessNode, ChainStep], used: dict[ChainStep, None], bound: int
+    head: ChainStep, steps_by_read: dict[nodes.AccessNode, ChainStep], used: OrderedSet[ChainStep], bound: int
 ) -> list[ChainStep]:
     """The steps from ``head`` on, each reading what the previous wrote, on one accumulator slot and op."""
     chain: list[ChainStep] = []
@@ -1876,7 +1876,7 @@ def chain_through(
         if not same_reduction(cur, head) or cur in used:
             break
         chain.append(cur)
-        used[cur] = None
+        used.add(cur)
         cur = steps_by_read.get(cur.write_final)
     return chain
 
@@ -1972,16 +1972,16 @@ def apply_fusion(sdfg: SDFG, st: SDFGState, op_type: type[ast.operator], chain: 
 
     # 4. Delete every downstream chain node (steps 1..k-1): their binop, staging copy tasklets + transients, and the
     # intermediate accumulator nodes each step wrote (which the next step read).
-    to_remove: dict[nodes.Node, None] = {}
+    to_remove: OrderedSet[nodes.Node] = OrderedSet()
     for s in chain[1:]:
-        to_remove[s.binop] = None
-        to_remove.update(dict.fromkeys(s.write_copies))
-        to_remove.update(dict.fromkeys(s.write_intermediates))
+        to_remove.add(s.binop)
+        to_remove.update(s.write_copies)
+        to_remove.update(s.write_intermediates)
     # Intermediate accumulator nodes: every step's write target except the terminal.
     for s in chain[:-1]:
-        to_remove[s.write_final] = None
-    to_remove.pop(term, None)
-    to_remove.pop(chain[0].acc_read_node, None)
+        to_remove.add(s.write_final)
+    to_remove.discard(term)
+    to_remove.discard(chain[0].acc_read_node)
     for n in list(to_remove):
         if n in st.nodes():
             st.remove_node(n)
@@ -2452,7 +2452,9 @@ class LiftReductions(ArgReductionLift, ppl.Pass):
 
     def reduction_plan(self, sdfg: SDFG, pipeline_results: dict[str, Any]) -> list[tuple[LoopRegion, Carried, Row]]:
         """Every ``(loop, carried value, row)`` with a reduction row, outer loops first. Reads only."""
-        return plan_rows(sdfg, pipeline_results, lambda value, siblings: classify(value, siblings=siblings))
+        # The planning probes only read the graph, so they share its facts
+        with memoize_facts(sdfg):
+            return plan_rows(sdfg, pipeline_results, lambda value, siblings: classify(value, siblings=siblings))
 
     def lift_plain(self, sdfg: SDFG, pipeline_results: dict[str, Any]) -> int:
         """Lift scalar accumulations, normalizing first when the matcher refuses the raw shape.

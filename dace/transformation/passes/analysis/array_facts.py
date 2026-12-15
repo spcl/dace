@@ -35,7 +35,6 @@ from dace.libraries.standard.nodes.scan import Scan, ScanOp, segmented
 from dace.optionals import required
 from dace.sdfg import nodes
 from dace.sdfg.analysis.cfg import collect_enclosing_conditions
-from dace.sdfg.narrowing import as_expr
 from dace.sdfg.sdfg import SDFG, interstate_bound_names
 from dace.sdfg.state import (
     ConditionalBlock,
@@ -48,6 +47,7 @@ from dace.sdfg.state import (
 )
 from dace.sdfg.tasklet_utils import tasklet_assignment
 from dace.sdfg.utils import enclosing_loops
+from dace.symbolic import as_expr
 from dace.transformation.passes.analysis import canon_stats, loop_analysis, smt_dependence
 from dace.transformation.passes.analysis.analysis import covers_full_extent
 from dace.transformation.passes.analysis.smt_dependence import z3

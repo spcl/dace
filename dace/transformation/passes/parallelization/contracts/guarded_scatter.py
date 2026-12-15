@@ -29,7 +29,7 @@ collision the abort fires before any consumer reads the corrupted output.
 import ast
 import copy
 from collections.abc import Iterable
-from typing import NamedTuple
+from typing import Any, NamedTuple
 
 import dace
 from dace import SDFG, SDFGState, data, dtypes, properties, subsets, symbolic
@@ -40,7 +40,6 @@ from dace.optionals import required
 from dace.sdfg import nodes
 from dace.sdfg import utils as sdutil
 from dace.sdfg.graph import MultiConnectorEdge
-from dace.sdfg.narrowing import as_expr
 from dace.sdfg.propagation import propagate_memlets_sdfg
 from dace.sdfg.sdfg import memoize_facts
 from dace.sdfg.state import (
@@ -51,6 +50,7 @@ from dace.sdfg.state import (
     is_read,
     is_written,
 )
+from dace.symbolic import as_expr
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation import transformation as xf
 from dace.transformation.dataflow.wcr_conversion import read_only_outward
@@ -58,7 +58,7 @@ from dace.transformation.helpers import get_parent_map_and_loop_scopes
 from dace.transformation.interstate.loop_to_map import Refusal, stores_may_meet
 from dace.transformation.passes.analysis import array_facts, loop_analysis
 from dace.transformation.passes.loop_specialization import label_arms, version_block
-from dace.transformation.passes.parallelization.parallelize_loops import REFUSALS, ProbeSession, parallelize_loop
+from dace.transformation.passes.parallelization.parallelize_loops import ProbeSession, parallelize_loop, probes_of
 from dace.transformation.passes.scatter_conflict_guard import (
     ScatterIndexSlice,
     build_guard_states,
@@ -154,16 +154,22 @@ class ScatterToGuardedMaps(ppl.Pass):
     def depends_on(self):
         return set()
 
-    def apply_pass(self, sdfg: SDFG, pipeline_results) -> int | None:
+    def apply_pass(self, sdfg: SDFG, pipeline_results: dict[str, Any]) -> int | None:
         """Run the full pipeline. Returns the number of distinct ``idx`` arrays guarded,
-        or ``None`` if no scatter loop was found.
+        or ``None`` if no scatter loop was found. The probes are the ones the pipeline's units share
+        (:func:`probes_of`); what a guard changes is forgotten there.
         """
-        refusals = pipeline_results.get(REFUSALS)
+        session = probes_of(pipeline_results)
+        guarded = self.guard(sdfg, session)
+        if guarded:
+            session.forget(sdfg)
+        return guarded
 
+    def guard(self, sdfg: SDFG, session: ProbeSession) -> int | None:
+        """Guard and lift the scatter loops of ``sdfg`` the probes of ``session`` find refused on their writes."""
         scatter_loops, idx_arrays, sliced_guards, joint_writes = detect_scatter_loops_and_idx_arrays(sdfg)
         # The probes only read the graph, so they share its facts and one probe session
         with memoize_facts(sdfg):
-            session = ProbeSession(refusals)
             scatter_loops = [
                 loop
                 for loop in scatter_loops

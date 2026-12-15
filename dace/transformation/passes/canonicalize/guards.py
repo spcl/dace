@@ -26,7 +26,7 @@ from dace.properties import CodeBlock, ListProperty, Property, make_properties
 from dace.sdfg import nodes
 from dace.sdfg import utils as sdutil
 from dace.sdfg.graph import SubgraphView
-from dace.sdfg.narrowing import as_map_entry
+from dace.sdfg.nodes import as_map_entry
 from dace.sdfg.propagation import propagate_memlets_sdfg, propagate_memlets_state
 from dace.sdfg.scope import is_devicelevel_gpu
 from dace.sdfg.state import (

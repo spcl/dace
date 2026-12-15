@@ -18,8 +18,9 @@ from dace.sdfg import nodes
 from dace.sdfg import utils as sdutil
 from dace.sdfg.analysis import cfg
 from dace.sdfg.graph import MultiConnectorEdge
-from dace.sdfg.narrowing import as_expr, free_symbols, ndrange_exprs, simplified
 from dace.sdfg.state import ControlFlowBlock, ControlFlowRegion, LoopRegion, SDFGState
+from dace.subsets import ndrange_exprs
+from dace.symbolic import as_expr, free_symbols, simplified
 from dace.transformation.interstate.loop_to_map import carried_local_transients
 from dace.transformation.passes.analysis import loop_analysis
 from dace.transformation.passes.parallelization.wavefront import polyhedron as poly

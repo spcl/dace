@@ -675,8 +675,8 @@ import re
 
 import dace
 from dace.optionals import required
-from dace.sdfg.narrowing import as_basic
 from dace.sdfg.state import ConditionalBlock
+from dace.symbolic import as_basic
 
 _TOKEN_SPLIT_RE = re.compile(r"[()\[\]\s,+\-*/%<>!=&|^~?:]+")
 

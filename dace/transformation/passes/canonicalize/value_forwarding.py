@@ -319,12 +319,12 @@ def offset_forwardable(
         return None
     region: ControlFlowRegion = state.parent_graph
     readers = [st for st, node in uses if node is not edge.dst]
-    blocks: dict[ControlFlowBlock, None] = {}
+    blocks: OrderedSet[ControlFlowBlock] = OrderedSet()
     for reader in readers:
         found = block_in(region, reader)
         if found is None:
             return None
-        blocks[found] = None
+        blocks.add(found)
     first, second = sdfg.arrays[edge.src.data], sdfg.arrays[edge.dst.data]
     if not readers_take_the_source(
         sdfg, uses, all(symbolic.equal(x, y) is True for x, y in zip(first.strides, second.strides))
@@ -1234,16 +1234,12 @@ def reaching_writes(
                         continue
                     found[read] = Copy(src=write.src.data, subset=copy_module.deepcopy(source_subset))
         # Copy-backs: the copy into the original array reads the transient the map filled.
+        back_uses = Counter() if fill_only else uses_of(owner)
         for state in [] if fill_only else owner.states():
-            uses = Counter(node.data for inner in owner.states() for node in inner.data_nodes())
-            for region in owner.all_control_flow_regions():
-                uses.update(region.used_symbols(all_symbols=True, with_contents=False))
-            for edge in owner.all_interstate_edges():
-                uses.update(edge.data.free_symbols)
             for transient in list(state.data_nodes()):
                 if transient not in state.nodes():
                     continue
-                back = copy_back_match(state, owner, transient, uses)
+                back = copy_back_match(state, owner, transient, back_uses)
                 if back is None:
                     continue
                 if wcr_writer(back.copy_edge) or nested_symbol_mapping_differs(state, back.copy_edge):

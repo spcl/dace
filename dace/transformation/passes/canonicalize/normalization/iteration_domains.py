@@ -9,6 +9,7 @@ import sympy
 
 import dace
 from dace import SDFG, SDFGState, data, properties, subsets, symbolic
+from dace.ordered import OrderedSet
 from dace.properties import CodeBlock
 from dace.sdfg import nodes
 from dace.sdfg import utils as sdutil
@@ -54,7 +55,7 @@ def rebinds_params(node_list: Iterable[nodes.Node], repldict: dict[str, str]) ->
 
 
 def descriptors_are_scope_local(node_list: Iterable[nodes.Node], sdfg: SDFG, repldict: dict[str, str]) -> bool:
-    scope_nodes = dict.fromkeys(node_list)
+    scope_nodes = OrderedSet(node_list)
     if any(
         isinstance(node, nodes.NestedSDFG)
         and any(
@@ -65,7 +66,7 @@ def descriptors_are_scope_local(node_list: Iterable[nodes.Node], sdfg: SDFG, rep
         for node in scope_nodes
     ):
         return False
-    dependent = dict.fromkeys(
+    dependent = OrderedSet(
         node.data
         for node in scope_nodes
         if isinstance(node, nodes.AccessNode)
@@ -83,7 +84,7 @@ def descriptors_are_scope_local(node_list: Iterable[nodes.Node], sdfg: SDFG, rep
 
 def shift_data_descriptors(node_list: Iterable[nodes.Node], sdfg: SDFG, repldict: dict[str, str]) -> None:
     nodes_in_scope = list(node_list)
-    accessed = dict.fromkeys(n.data for n in nodes_in_scope if isinstance(n, nodes.AccessNode))
+    accessed = OrderedSet(n.data for n in nodes_in_scope if isinstance(n, nodes.AccessNode))
     for name in accessed:
         desc = sdfg.arrays[name]
         if desc.transient and not repldict.keys().isdisjoint(str(s) for s in desc.free_symbols):

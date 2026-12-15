@@ -13,6 +13,7 @@ from dace import SDFG, dtypes, subsets, symbolic
 from dace import data as dt
 from dace import graphlib as nx
 from dace import memlet as mm
+from dace.ordered import OrderedSet
 from dace.sdfg import nodes
 from dace.sdfg.graph import MultiConnectorEdge
 from dace.sdfg.sdfg import InterstateEdge
@@ -240,7 +241,7 @@ class Summary:
     extent: sympy.Expr  #: the outer trip count; the loop visits ``0 .. extent - 1``
     ascending: bool  #: the outer loop runs upward
     domains: list[Domain]
-    written: dict[str, None]  #: every container the nest writes
+    written: OrderedSet[str]  #: every container the nest writes
 
 
 @dataclass(slots=True)
@@ -607,10 +608,10 @@ class StateValues:
         return sympy.Sum(product, (t, sympy.S.Zero, self.evaluator.facts[t][1]))
 
 
-def written_arrays(block: ControlFlowBlock) -> dict[str, None]:
+def written_arrays(block: ControlFlowBlock) -> OrderedSet[str]:
     """Every container any state inside ``block`` writes."""
     states = [block] if isinstance(block, SDFGState) else block.states()
-    return dict.fromkeys(n.data for st in states for n in st.data_nodes() if is_written(st, n))
+    return OrderedSet(n.data for st in states for n in st.data_nodes() if is_written(st, n))
 
 
 def summarize(sdfg: SDFG, loop: LoopRegion) -> Summary:
@@ -702,8 +703,8 @@ def shape_is(sdfg: SDFG, name: str, *extents: sympy.Expr) -> bool:
 
 def transients_dead_outside(sdfg: SDFG, loop: LoopRegion, summary: Summary) -> bool:
     """Whether every transient the nest writes is read nowhere outside it: splicing the nest away loses them."""
-    inside = dict.fromkeys(id(st) for st in loop.states())
-    scratch = dict.fromkeys(n for n in summary.written if n != summary.output)
+    inside = OrderedSet(id(st) for st in loop.states())
+    scratch = OrderedSet(n for n in summary.written if n != summary.output)
     for state in sdfg.states():
         if id(state) in inside:
             continue

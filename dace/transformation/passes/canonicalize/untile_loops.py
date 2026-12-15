@@ -11,11 +11,13 @@ import sympy
 
 import dace
 from dace import SDFG, dtypes, properties, subsets, symbolic
+from dace.ordered import OrderedSet
 from dace.sdfg import nodes
 from dace.sdfg.graph import NodeNotFoundError
-from dace.sdfg.narrowing import as_basic, as_expr, as_range
 from dace.sdfg.propagation import propagate_memlets_sdfg, propagate_memlets_state
 from dace.sdfg.state import BreakBlock, ControlFlowRegion, LoopRegion, SDFGState
+from dace.subsets import as_range
+from dace.symbolic import as_basic, as_expr
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation import transformation as xf
 from dace.transformation.dataflow.trivial_map_elimination import TrivialMapElimination
@@ -45,14 +47,15 @@ def _try_extract_perfect_one_child(cfg: ControlFlowRegion) -> ControlFlowRegion 
 
 
 def _iter_candidate_inners(outer: LoopRegion) -> Iterator[LoopRegion]:
-    """Walk down through perfect 1-child intermediate chains, yielding every descendant :class:`LoopRegion` as a potential tile-pair partner for ``outer``."""
-    seen: dict[int, None] = {}
+    """Walk down through perfect 1-child intermediate chains, yielding every descendant :class:`LoopRegion` as a
+    potential tile-pair partner for ``outer``."""
+    seen: OrderedSet[int] = OrderedSet()
     current: ControlFlowRegion = outer
     while True:
         nxt = _try_extract_perfect_one_child(current)
         if nxt is None or id(nxt) in seen:
             return
-        seen[id(nxt)] = None
+        seen.add(id(nxt))
         if isinstance(nxt, LoopRegion):
             yield nxt
         current = nxt

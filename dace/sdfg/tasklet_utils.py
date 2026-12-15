@@ -168,14 +168,7 @@ def tasklet_assigns_name(tasklet: dace.nodes.Tasklet, name: str) -> bool:
     if tasklet.code.language != dace.dtypes.Language.Python:
         return re.search(_NON_PYTHON_ASSIGNMENT.format(name=re.escape(name)), code) is not None
 
-    try:
-        tree = ast.parse(code)
-    except SyntaxError:
-        # Not parseable as Python despite the language tag: fall back to the textual rule rather
-        # than claiming the body assigns nothing.
-        return re.search(_NON_PYTHON_ASSIGNMENT.format(name=re.escape(name)), code) is not None
-
-    for node in ast.walk(tree):
+    for node in ast.walk(ast.parse(code)):
         targets = ()
         if isinstance(node, ast.Assign):
             targets = node.targets
@@ -206,55 +199,19 @@ def tasklet_has_symbol(tasklet: dace.nodes.Tasklet, symbol_str: str) -> bool:
     """
     code = tasklet.code.as_string
 
-    # Python tasklet case
     if tasklet.code.language == dace.dtypes.Language.Python:
-        lhs, found = python_assignment_names(code)
-        # Direct match: symbol is LHS variable
-        if lhs is not None and symbol_str == lhs:
-            return True
-        if found is None:
-            # Fallback to token-based match if symbolic parsing fails
-            return token_match(code, symbol_str)
-        return symbol_str in found
-
-    # Non-Python tasklet (e.g., C++)
-    else:
-        return token_match(code, symbol_str)
+        return symbol_str in python_names(code)
+    return token_match(code, symbol_str)
 
 
 @functools.lru_cache(maxsize=4096, typed=True)
-def python_assignment_names(code: str) -> tuple[str | None, frozenset[str] | None]:
-    """The names :func:`tasklet_has_symbol` finds in the single assignment ``code``: its stripped LHS, and every free
-    symbol, function name and function-argument symbol of its parsed RHS. ``None`` for a part that cannot be read
-    (no ``=``, or an RHS SymPy cannot parse). A function of the text alone, so it is cached on it: a pass that asks
-    about several symbols re-reads the same tasklets once per symbol."""
-    try:
-        # Split into LHS and RHS (single assignment inside Python tasklet)
-        lhs, rhs = code.split("=", 1)
-    except ValueError:
-        return None, None
-    lhs = lhs.strip()
-    rhs = rhs.strip()
-    try:
-        # Parse symbolic expression
-        sym_expr = as_basic(dace.symbolic.SymExpr(rhs))
+def python_names(code: str) -> frozenset[str]:
+    """Every name the Python source ``code`` mentions (variables, called functions, targets). Cached on the text: a pass
+    that asks about several symbols re-reads the same tasklets once per symbol.
 
-        # Collect ALL symbols we find
-        # 1. Free symbols (simple variables like a, b, i, N, etc.)
-        found = {str(s) for s in sym_expr.free_symbols}
-
-        # 2. Function names + symbols inside arguments
-        for func in sym_expr.atoms(sympy.Function):
-            # Add function name
-            found.add(str(func.func))
-
-            # Add all symbols appearing in function arguments
-            for arg in func.args:
-                # All symbols within this argument expression
-                found |= {str(s) for s in arg.free_symbols}
-    except Exception:
-        return lhs, None
-    return lhs, frozenset(found)
+    :raises SyntaxError: if ``code`` is not Python.
+    """
+    return frozenset(node.id for node in ast.walk(ast.parse(code)) if isinstance(node, ast.Name))
 
 
 def single_assignment(code: str) -> ast.Assign | None:
@@ -305,6 +262,20 @@ def copy_input_connector(tasklet: "dace.nodes.Tasklet") -> str | None:
     return None
 
 
+class RenameNames(ast.NodeTransformer):
+    """Replace each name in ``repldict`` with its (parsed) replacement expression, reads and writes alike."""
+
+    def __init__(self, repldict: dict[str, str]) -> None:
+        self.repldict = repldict
+
+    def visit_Name(self, node: ast.Name) -> ast.AST:
+        if node.id not in self.repldict:
+            return node
+        if isinstance(node.ctx, ast.Store):
+            return ast.copy_location(ast.Name(id=str(self.repldict[node.id]), ctx=node.ctx), node)
+        return ast.copy_location(ast.parse(str(self.repldict[node.id]), mode="eval").body, node)
+
+
 def replace_code(
     code_str: str,
     code_lang: dace.dtypes.Language,
@@ -314,7 +285,7 @@ def replace_code(
 ) -> str:
     """
     Replaces variables in a code string according to a replacement dictionary.
-    Supports Python symbolic substitution and fallback string-based replacement.
+    Python code with ``use_sym_expr`` substitutes symbolically, any other code by tokens.
 
     Parameters
     ----------
@@ -332,46 +303,20 @@ def replace_code(
         The modified code string with replacements applied.
     """
 
-    def _str_replace(lhs: str, rhs: str) -> str:
-        code_str = token_replace_dict(rhs, repldict)
-        return f"{lhs.strip()} = {code_str.strip()}"
-
-    def _str_replace_nsplit(code_str: str) -> str:
-        new_code_str = token_replace_dict(code_str, repldict)
-        return new_code_str
-
-    if code_lang == dace.dtypes.Language.Python and use_sym_expr:
-        try:
-            lhs, rhs = code_str.split(" = ")
-            lhs = lhs.strip()
-            rhs = rhs.strip()
-        except Exception as e:
-            try:
-                new_rhs_sym_expr = dace.symbolic.SymExpr(code_str).subs(repldict)
-                cleaned_expr = dace.symbolic.symstr(new_rhs_sym_expr, cpp_mode=False).strip()
-                return f"{cleaned_expr}"
-            except Exception as e:
-                return code_str
-        try:
-            new_rhs_sym_expr = dace.symbolic.SymExpr(rhs).subs(repldict)
-            cleaned_expr = dace.symbolic.symstr(new_rhs_sym_expr, cpp_mode=False).strip()
-            return f"{lhs.strip()} = {cleaned_expr}"
-        except Exception as e:
-            return _str_replace(lhs, rhs)
-    else:
-        if not py_only:
-            try:
-                lhs, rhs = code_str.split(" = ")
-                lhs = lhs.strip()
-                rhs = rhs.strip()
-                return _str_replace(lhs, rhs)
-            except Exception as e:
-                try:
-                    return _str_replace_nsplit(code_str)
-                except Exception as e:
-                    return code_str
-        else:
-            assert False
+    is_python = code_lang == dace.dtypes.Language.Python
+    if py_only and not is_python:
+        raise ValueError(f"replace_code(py_only=True) on {code_lang} code: {code_str!r}")
+    # One ``lhs = rhs`` assignment substitutes symbolically in its right-hand side; other Python code renames every name.
+    if is_python and use_sym_expr:
+        body = ast.parse(code_str).body
+        if len(body) == 1 and isinstance(body[0], ast.Assign) and len(body[0].targets) == 1:
+            rhs = dace.symbolic.SymExpr(ast.unparse(body[0].value)).subs(repldict)
+            return f"{ast.unparse(body[0].targets[0])} = {dace.symbolic.symstr(rhs, cpp_mode=False).strip()}"
+        return ast.unparse(RenameNames(repldict).visit(ast.Module(body=body, type_ignores=[])))
+    parts = code_str.split(" = ")
+    if len(parts) == 2:
+        return f"{parts[0].strip()} = {token_replace_dict(parts[1], repldict).strip()}"
+    return token_replace_dict(code_str, repldict)
 
 
 def tasklet_replace_code(
@@ -396,6 +341,3 @@ def tasklet_replace_code(
         tasklet.code.as_string, tasklet.code.language, repldict, py_only=py_only, use_sym_expr=use_sym_expr
     )
     tasklet.code = CodeBlock(code=new_code, language=tasklet.code.language)
-
-
-from dace.sdfg.narrowing import as_basic

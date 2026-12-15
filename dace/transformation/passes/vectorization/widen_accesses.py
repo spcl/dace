@@ -16,10 +16,11 @@ from dace.memlet import Memlet
 from dace.ordered import OrderedSet
 from dace.sdfg import SDFG
 from dace.sdfg.graph import Edge, MultiConnectorEdge
-from dace.sdfg.narrowing import as_basic, as_expr, as_range
 from dace.sdfg.nodes import AccessNode, NestedSDFG, Tasklet
 from dace.sdfg.sdfg import InterstateEdge
 from dace.sdfg.state import SDFGState
+from dace.subsets import as_range
+from dace.symbolic import as_basic, as_expr
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation import transformation
 from dace.transformation.dataflow.wcr_conversion import wcr_augassign_body

@@ -43,9 +43,9 @@ from dace.libraries.blas.nodes.syrk import Syrk
 from dace.libraries.linalg.nodes.transpose import Transpose
 from dace.libraries.linalg.nodes.ttranspose import TensorTranspose
 from dace.memlet import Memlet
+from dace.ordered import OrderedSet
 from dace.sdfg import nodes
 from dace.sdfg.graph import Edge, MultiConnectorEdge
-from dace.sdfg.narrowing import as_basic, as_expr
 from dace.sdfg.state import (
     ConditionalBlock,
     ControlFlowBlock,
@@ -55,6 +55,7 @@ from dace.sdfg.state import (
     SymbolResolver,
 )
 from dace.sdfg.utils import enclosing_loops, value_edges
+from dace.symbolic import as_basic, as_expr
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation.passes.analysis import loop_analysis
 from dace.transformation.passes.canonicalize.annotate_loop_kinds import CONTRACTION_TYPES
@@ -172,7 +173,7 @@ def classify_side(
         axis_of_var[v] = axis
         coeff_of_var[v] = coeff
         off_of_var[v] = off
-    if dict.fromkeys(axis_of_var) != dict.fromkeys(loop_var_syms):
+    if OrderedSet(axis_of_var) != OrderedSet(loop_var_syms):
         return None
     return axis_of_var, coeff_of_var, off_of_var
 
@@ -558,7 +559,7 @@ def split_pair(
     # Each summary mints its own query symbols (``__q0``): the second loop's get names of their own
     rename = {x: sympy.Symbol(f"{x.name}_next") for x in domain.index if isinstance(x, sympy.Symbol)}
     merged = [first.domains[0], renamed(domain, {**rename, second.var: first.var})]
-    written = {**first.written, **second.written}
+    written = first.written | second.written
     return Summary(first.output, first.var, first.extent, first.ascending, merged, written), other, first, second
 
 
@@ -1660,7 +1661,7 @@ class LiftContractions(ppl.Pass):
 
     def lift_libnode_loops(self, sdfg: dace.SDFG, candidates: list[LoopRegion]) -> int:
         """Lift loop nests around one contraction library node to one ``Einsum`` each."""
-        gone: dict[LoopRegion, None] = {}
+        gone: OrderedSet[LoopRegion] = OrderedSet()
         count = 0
         for loop in candidates:
             if loop in gone:
@@ -1669,7 +1670,7 @@ class LiftContractions(ppl.Pass):
             if contraction is None:
                 continue
             for region in loop.all_control_flow_regions():
-                gone[region] = None
+                gone.add(region)
             new_state = replace_loop_with_state(loop.parent_graph, loop, loop.label + "_contraction")
             add_einsum(sdfg, new_state, loop.label + "_contraction", contraction, reuse=False)
             if contraction.dead_zeros is not None:
@@ -1688,16 +1689,12 @@ class LiftContractions(ppl.Pass):
                 if contraction is None:
                     continue
                 roots = [op.root for op in contraction.operands] + [contraction.output.root]
-                sources = dict.fromkeys(e.src for e in state.in_edges(entry))
+                sources = OrderedSet(e.src for e in state.in_edges(entry))
                 outside = [*sources, *(e.dst for e in state.out_edges(state.exit_node(entry)))]
                 state.remove_nodes_from(state.scope_subgraph(entry, include_entry=True, include_exit=True).nodes())
                 einsum = add_einsum(sdfg, state, entry.map.label + "_contraction", contraction, reuse=True)
                 state.remove_nodes_from(
-                    [
-                        n
-                        for n in dict.fromkeys(outside)
-                        if n not in roots and n in state.nodes() and state.degree(n) == 0
-                    ]
+                    [n for n in OrderedSet(outside) if n not in roots and n in state.nodes() and state.degree(n) == 0]
                 )
                 # A source the einsum does not read (the prior value of an accumulated ``X``) still orders the
                 # nest after its producer: beta=1 reads ``X`` in place through the output edge.

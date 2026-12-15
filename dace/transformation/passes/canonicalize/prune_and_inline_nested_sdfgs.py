@@ -6,6 +6,7 @@ from typing import Any
 
 from dace import SDFG
 from dace.config import Config
+from dace.ordered import OrderedSet
 from dace.properties import Property, make_properties
 from dace.sdfg import nodes
 from dace.sdfg.propagation import propagate_memlets_state
@@ -41,7 +42,7 @@ class Walk:
     #: States whose every candidate was refused, with their nested SDFG nodes in node order.
     clean_states: dict[SDFGState, list[nodes.NestedSDFG]] = field(default_factory=dict)
     #: Regions with no accepted candidate in their states or child regions.
-    clean_regions: dict[ControlFlowRegion, None] = field(default_factory=dict)
+    clean_regions: OrderedSet[ControlFlowRegion] = field(default_factory=OrderedSet)
 
     def first_accepted(self, region: ControlFlowRegion) -> Candidate | None:
         if region in self.clean_regions:
@@ -65,7 +66,7 @@ class Walk:
                 candidate = self.first_accepted(block)
                 if candidate is not None:
                     return candidate
-        self.clean_regions[region] = None
+        self.clean_regions.add(region)
         return None
 
     def first_accepted_in_state(self, state: SDFGState) -> Candidate | None:
@@ -79,7 +80,7 @@ class Walk:
 
     def forget(self, blocks: list[Any]) -> None:
         for block in blocks:
-            self.clean_regions.pop(block, None)
+            self.clean_regions.discard(block)
             self.clean_states.pop(block, None)
 
 
@@ -141,7 +142,7 @@ class PruneAndInlineNestedSDFGs(ppl.Pass):
         walk = Walk(probes)
         applied = 0
         #: The states a nested SDFG was inlined into a scope of.
-        scoped: dict[SDFGState, None] = {}
+        scoped: OrderedSet[SDFGState] = OrderedSet()
         candidate = walk.first_accepted(sdfg)
         while candidate is not None:
             xform, state, node = candidate
@@ -149,7 +150,7 @@ class PruneAndInlineNestedSDFGs(ppl.Pass):
             dirty.append(state)
             entry = state.entry_node(node)
             if isinstance(xform, InlineSDFG) and entry is not None:
-                scoped[state] = None
+                scoped.add(state)
             if isinstance(xform, InlineMultistateSDFG):
                 # The nest's blocks move into the parent, whose descriptors they then read: only they are re-judged
                 dirty.extend(node.sdfg.all_control_flow_blocks(recursive=True))

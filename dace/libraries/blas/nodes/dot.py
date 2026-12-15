@@ -79,6 +79,18 @@ def declare_dot_symbols(nested, parent_state, parent_sdfg, node, exprs) -> None:
             nested.add_symbol(name, parent_sdfg.arrays[name].dtype)
 
 
+def cblas_has_dot(dtype) -> bool:
+    """Whether ``cblas_?dot`` exists for ``dtype``: complex data returns through ``?dotu`` / ``?dotc`` and there is no
+    half precision."""
+    return dtype in (dtypes.float32, dtypes.float64)
+
+
+def cublas_has_dot(dtype, accumulator_type) -> bool:
+    """Whether the cuBLAS dot call this expansion emits exists: ``?dot`` for the real types, ``DotEx`` for half
+    precision, which needs an accumulator type."""
+    return cblas_has_dot(dtype) or (dtype == dtypes.float16 and accumulator_type is not None)
+
+
 def pure_dot_sdfg(node, parent_state, parent_sdfg, n=None):
     """The operands of a pure DOT expansion: its SDFG with ``_x``, ``_y`` and ``_result``, the length, the
     multiply tasklet code, the result type and the multiply's connectors. The expansion may be inlined into the parent,
@@ -258,21 +270,19 @@ class ExpandDotOpenBLAS(ExpandTransformation):
         dtype = desc_x.dtype.base_type
         veclen = desc_x.dtype.veclen
 
-        # There is no ?dot for complex data, which returns through ?dotu and ?dotc, nor for half precision
-        if desc_x.dtype.is_complex() or dtype == dace.dtypes.float16:
+        # This expansion emits ?dotu only
+        if node.conjugate and desc_x.dtype.is_complex():
             return ExpandDotPure.expansion(node, parent_state, parent_sdfg, n, **kwargs)
-
-        try:
-            func, _, _ = blas_helpers.cublas_type_metadata(dtype)
-        except TypeError as ex:
-            warnings.warn(f"{ex}. Falling back to pure expansion")
+        if not cblas_has_dot(dtype):
+            warnings.warn(f"Dot {node.label}: cblas has no ?dot for {dtype}, using the pure expansion")
             return ExpandDotPure.expansion(node, parent_state, parent_sdfg, n, **kwargs)
+        func = blas_helpers.cublas_type_metadata(dtype)[0].lower() + "dot"
 
-        func = func.lower() + "dot"
-
-        # ``cblas_?dot`` accumulates in the operand type; a wider accumulator needs the pure expansion.
         if node.accumulator_type is not None:
-            warnings.warn("CBLAS has no mixed-precision dot. Falling back to pure expansion")
+            warnings.warn(
+                f"Dot {node.label}: cblas has no mixed-precision dot (accumulator_type={node.accumulator_type}), "
+                "using the pure expansion"
+            )
             return ExpandDotPure.expansion(node, parent_state, parent_sdfg, n, **kwargs)
 
         n = n or node.n or sz
@@ -307,15 +317,13 @@ class ExpandDotCuBLAS(ExpandTransformation):
         dtype = desc_x.dtype.base_type
         veclen = desc_x.dtype.veclen
 
-        # There is no ?dot for complex data, which returns through ?dotu and ?dotc, nor for half precision
-        if desc_x.dtype.is_complex() or dtype == dace.dtypes.float16:
+        # This expansion emits ?dotu only
+        if node.conjugate and desc_x.dtype.is_complex():
             return ExpandDotPure.expansion(node, parent_state, parent_sdfg, n, **kwargs)
-
-        try:
-            func, _, _ = blas_helpers.cublas_type_metadata(dtype)
-        except TypeError as ex:
-            warnings.warn(f"{ex}. Falling back to pure expansion")
+        if not cublas_has_dot(dtype, node.accumulator_type):
+            warnings.warn(f"Dot {node.label}: cuBLAS has no ?dot for {dtype}, using the pure expansion")
             return ExpandDotPure.expansion(node, parent_state, parent_sdfg, n, **kwargs)
+        func = blas_helpers.cublas_type_metadata(dtype)[0]
         func = func + "dot"
 
         n = n or node.n or sz

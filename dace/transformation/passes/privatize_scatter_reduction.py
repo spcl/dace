@@ -86,8 +86,8 @@ the refuse path keeps the non-reducible cases correct.
 
 from dace import SDFG, data, dtypes, properties
 from dace.sdfg import SDFGState, nodes
-from dace.sdfg.narrowing import as_expr
 from dace.sdfg.utils import get_last_view_node
+from dace.symbolic import as_expr
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation import transformation as xf
 from dace.transformation.dataflow.wcr_conversion import wcr_operator

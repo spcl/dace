@@ -6,6 +6,7 @@ from typing import Any
 
 from dace import SDFG, InterstateEdge, properties
 from dace.frontend.python import astutils
+from dace.ordered import OrderedSet
 from dace.sdfg import nodes
 from dace.sdfg.state import ConditionalBlock, ControlFlowBlock, ControlFlowRegion, LoopRegion, SDFGState, is_written
 from dace.transformation import pass_pipeline as ppl
@@ -25,7 +26,7 @@ def substitute(expr: str, env: dict[str, str]) -> str:
 
 def order_free(assignments: dict[str, str]) -> bool:
     """Whether no value reads a symbol another assignment of the same edge writes, so their order does not matter."""
-    return all(not (names_read_by(value).keys() & (assignments.keys() - {key})) for key, value in assignments.items())
+    return all(not (names_read_by(value) & (assignments.keys() - {key})) for key, value in assignments.items())
 
 
 def branch_assignments(region: ControlFlowRegion) -> dict[str, str] | None:
@@ -54,7 +55,7 @@ def fold_conditional(parent: ControlFlowRegion, block: ConditionalBlock) -> bool
         if env is None:
             return False
         arms.append((condition, env))
-    keys = list(dict.fromkeys(key for condition, env in arms for key in env))
+    keys = list(OrderedSet(key for condition, env in arms for key in env))
     if not keys:
         return False
     has_else = arms[-1][0] is None
@@ -84,10 +85,12 @@ def fold_conditional(parent: ControlFlowRegion, block: ConditionalBlock) -> bool
     return True
 
 
-def data_written(block: ControlFlowBlock) -> dict[str, None]:
+def data_written(block: ControlFlowBlock) -> OrderedSet[str]:
     """Every container an access node inside ``block`` writes."""
     states = [block] if isinstance(block, SDFGState) else list(block.states())
-    return {n.data: None for st in states for n in st.nodes() if isinstance(n, nodes.AccessNode) and is_written(st, n)}
+    return OrderedSet(
+        n.data for st in states for n in st.nodes() if isinstance(n, nodes.AccessNode) and is_written(st, n)
+    )
 
 
 def fold_all(sdfg: SDFG) -> int:
@@ -114,11 +117,11 @@ def hoist_to_head(sdfg: SDFG) -> int:
         if isinstance(region, LoopRegion) and region.loop_variable:
             defined[str(region.loop_variable)] = 2
     head: dict[str, str] = {}
-    written: dict[str, None] = {}
-    read: dict[str, None] = {}
+    written: OrderedSet[str] = OrderedSet()
+    read: OrderedSet[str] = OrderedSet()
     block, seen = sdfg.start_block, {sdfg.start_block}
     while sdfg.out_degree(block) == 1 and sdfg.out_edges(block)[0].data.is_unconditional():
-        read.update(dict.fromkeys(str(symbol) for symbol in block.free_symbols))
+        read.update(str(symbol) for symbol in block.free_symbols)
         written.update(data_written(block))
         edge = sdfg.out_edges(block)[0]
         assignments = {key: str(value) for key, value in edge.data.assignments.items()}
@@ -134,7 +137,7 @@ def hoist_to_head(sdfg: SDFG) -> int:
                 if movable:
                     head[key] = value
                     del edge.data.assignments[key]
-        read.update(dict.fromkeys(edge.data.read_symbols()))
+        read.update(edge.data.read_symbols())
         block = edge.dst
         if block in seen:
             break

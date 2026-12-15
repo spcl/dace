@@ -9,8 +9,8 @@ import sympy
 
 from dace import subsets, symbolic
 from dace.sdfg import nodes
-from dace.sdfg.narrowing import as_expr
 from dace.sdfg.state import LoopRegion, SDFGState
+from dace.symbolic import as_expr
 from dace.transformation.passes.analysis import loop_analysis
 from dace.transformation.passes.canonicalize.normalization.normalize_loops_and_maps import NormalizeLoopsAndMaps
 

@@ -517,7 +517,7 @@ class StraightLineBody:
 
     targets: list[str]
     values: list[ast.expr]
-    reads: list[dict[str, None]]
+    reads: list[OrderedSet[str]]
     defining: dict[str, int]
 
 
@@ -542,8 +542,8 @@ def assignment_targets(statements: list[ast.stmt]) -> list[str] | None:
     return targets
 
 
-def names_read(value: ast.expr) -> dict[str, None]:
-    return dict.fromkeys(node.id for node in ast.walk(value) if isinstance(node, ast.Name))
+def names_read(value: ast.expr) -> OrderedSet[str]:
+    return OrderedSet(node.id for node in ast.walk(value) if isinstance(node, ast.Name))
 
 
 def straight_line_body(tasklet: dace.nodes.Tasklet) -> StraightLineBody | None:
@@ -571,13 +571,13 @@ def producer_of(targets: list[str], name: str, before: int) -> int | None:
 
 def backward_slice(body: StraightLineBody, output: str) -> list[int] | None:
     """Body-ordered statements computing ``output``; ``None`` if it reads another output's non-final value."""
-    needed: dict[int, None] = {}
+    needed: OrderedSet[int] = OrderedSet()
     frontier = [body.defining[output]]
     while frontier:
         index = frontier.pop()
         if index in needed:
             continue
-        needed[index] = None
+        needed.add(index)
         for name in body.reads[index]:
             producer = producer_of(body.targets, name, index)
             if producer is None:
@@ -862,21 +862,6 @@ class SplitTasklets(ppl.Pass):
                     highest = max(highest, int(match.group(1)))
         return highest + 1
 
-    def token_split_variable_names(self, string_to_check: str) -> OrderedSet:
-        """
-        Split a code string into identifier tokens, dropping whitespace and brackets.
-
-        Used as a fallback when SymPy cannot parse the tasklet (e.g. nested comparisons).
-
-        :param string_to_check: The tasklet code to tokenize.
-        :returns: The set of identifier-like tokens in the string.
-        """
-        # Keep the delimiters so adjacent identifiers stay separated.
-        tokens = re.split(r"(\s+|[()\[\]])", string_to_check)
-        return OrderedSet(
-            token.strip() for token in tokens if token not in ["[", "]", "(", ")"] and token.isidentifier()
-        )
-
     def _add_missing_symbols(self, sdfg: SDFG) -> OrderedSet:
         """
         Register interstate-edge assignment targets that are not yet declared symbols.
@@ -1061,23 +1046,12 @@ class SplitTasklets(ppl.Pass):
                         continue
                     input_types.add(g.sdfg.arrays[ie.data.data].dtype)
 
-                # Collect symbolic types
-                try:
-                    tokens = c.as_string.split(" = ")
-                    assert len(tokens) == 2
-                    lhs = tokens[0].strip()
-                    rhs = tokens[1].strip()
-                    code_expr_rhs = dace.symbolic.SymExpr(rhs)
-                    code_expr_lhs = dace.symbolic.SymExpr(lhs)
-                    for free_sym in code_expr_rhs.free_symbols.union(code_expr_lhs.free_symbols):
-                        if str(free_sym) in g.sdfg.symbols:
-                            input_types.add(g.sdfg.symbols[str(free_sym)])
-                except Exception:
-                    # Nested comparisons might make symexpr / sympify crash
-                    code_tokens = self.token_split_variable_names(c.as_string)
-                    for free_sym in code_tokens:
-                        if str(free_sym) in g.sdfg.symbols:
-                            input_types.add(g.sdfg.symbols[str(free_sym)])
+                # Collect symbolic types: every name the assignment reads or writes that is an SDFG symbol.
+                for name in OrderedSet(
+                    node.id for node in ast.walk(ast.parse(c.as_string)) if isinstance(node, ast.Name)
+                ):
+                    if name in g.sdfg.symbols:
+                        input_types.add(g.sdfg.symbols[name])
 
                 # Loop-region iterators (e.g. ``_loop_it_0``) are int64 index
                 # variables -- the tile path materialises an int64 lane-id tile for
@@ -1186,17 +1160,17 @@ class SplitTasklets(ppl.Pass):
                 assert "False" not in rhs_vars
 
                 # Symbols read in the body become inlined values, not input connectors.
-                # ``dict.fromkeys`` and not a set: these names become the tasklet's input
+                # An ``OrderedSet`` and not a set: these names become the tasklet's input
                 # connectors and its in-edges, so their order is observable in the emitted SDFG.
-                rhs_vars = dict.fromkeys(v for v in rhs_vars if v not in available_symbols)
+                input_vars = OrderedSet(v for v in rhs_vars if v not in available_symbols)
                 assert len(lhs_vars) == 1
                 t = state.add_tasklet(
                     name=f"{tasklet.name}_split_{i}",
-                    inputs=dict.fromkeys(rhs_vars),
+                    inputs=dict.fromkeys(input_vars),
                     outputs=dict.fromkeys(lhs_vars),
                     code=ssa_statement,
                 )
-                for rhs_var in rhs_vars:
+                for rhs_var in input_vars:
                     t.add_in_connector(rhs_var)
                 for lhs_var in lhs_vars:
                     t.add_out_connector(lhs_var)

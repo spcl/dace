@@ -16,8 +16,8 @@ from dace.libraries.blas.nodes.matmul import MatMul, _get_matmul_operands, compi
 from dace.libraries.linalg.nodes.ttranspose import TensorTranspose
 from dace.sdfg import nodes
 from dace.sdfg import utils as sdutil
-from dace.sdfg.narrowing import as_range
 from dace.sdfg.state import LoopRegion, SDFGState, SymbolResolver
+from dace.subsets import as_range
 from dace.transformation import helpers as xfh
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation import transformation as xf

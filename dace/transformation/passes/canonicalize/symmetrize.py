@@ -16,7 +16,6 @@ from dace.libraries.standard.nodes import Symmetrize
 from dace.properties import CodeBlock
 from dace.sdfg import nodes
 from dace.sdfg import utils as sdutil
-from dace.sdfg.narrowing import as_basic, as_expr
 from dace.sdfg.state import (
     ConditionalBlock,
     ControlFlowBlock,
@@ -28,6 +27,7 @@ from dace.sdfg.state import (
 from dace.sdfg.tasklet_utils import tasklet_assignment
 from dace.sdfg.utils import data_in_edges
 from dace.subsets import Subset
+from dace.symbolic import as_basic, as_expr
 from dace.symbolic_facts import PremiseKind
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation.passes.analysis import array_facts, loop_analysis

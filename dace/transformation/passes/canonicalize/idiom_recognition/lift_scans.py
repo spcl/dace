@@ -37,7 +37,6 @@ from dace.optionals import required
 from dace.ordered import OrderedSet
 from dace.sdfg import nodes
 from dace.sdfg import utils as sdutil
-from dace.sdfg.narrowing import as_basic, as_expr, as_loop
 from dace.sdfg.propagation import propagate_memlets_sdfg
 from dace.sdfg.replace import replace_in_codeblock
 from dace.sdfg.sdfg import InterstateEdge
@@ -52,10 +51,12 @@ from dace.sdfg.state import (
     ReturnBlock,
     SDFGState,
     SymbolResolver,
+    as_loop,
     block_writes,
     is_written,
 )
 from dace.sdfg.utils import data_out_edges
+from dace.symbolic import as_basic, as_expr
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation import transformation
 from dace.transformation.interstate.loop_to_map import LoopLift, Refusal
