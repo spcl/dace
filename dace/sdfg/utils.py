@@ -7,7 +7,7 @@ import copy
 import re
 import time
 import warnings
-from collections.abc import Callable, Collection, Container, Generator, Iterable, Mapping, Sequence
+from collections.abc import Callable, Container, Generator, Iterable, Mapping, Sequence
 from typing import Any, Optional
 
 import numpy
@@ -1359,7 +1359,7 @@ def misplaced_empty_edges(state: DataflowGraphView) -> list[gr.MultiConnectorEdg
     return [e for e in empty if not scopes_its_end(state, e, scope)]
 
 
-def get_view_edge(state: DataflowGraphView, view: nd.AccessNode) -> gr.MultiConnectorEdge[mm.Memlet]:
+def get_view_edge(state: SDFGState, view: nd.AccessNode) -> gr.MultiConnectorEdge[mm.Memlet]:
     """
     Given a view access node, returns the
     incoming/outgoing edge which points to the viewed access node.
@@ -1397,12 +1397,6 @@ def get_view_edge(state: DataflowGraphView, view: nd.AccessNode) -> gr.MultiConn
         return out_edges[0]
     if len(out_edges) == len(in_edges) and len(out_edges) != 1:
         return None
-
-    # No in-edges, several out-edges: the viewed data must be on the side that has edges, so the
-    # view is well formed only when exactly one of them reaches an access node.
-    if not in_edges:
-        viewed = [e for e in out_edges if isinstance(state.memlet_path(e)[-1].dst, nd.AccessNode)]
-        return viewed[0] if len(viewed) == 1 else None
 
     in_edge = in_edges[0]
     out_edge = out_edges[0] if len(out_edges) > 0 else None
@@ -2814,8 +2808,6 @@ def get_control_flow_block_dominators(
 def set_nested_sdfg_parent_references(sdfg: SDFG):
     """
     Sets the parent_sdfg attribute for all NestedSDFGs recursively, and rebuilds the CFG list once.
-
-    The graph operations keep both in place; this is the repair for a tree assembled around them.
     """
     sdfg.reset_cfg_list()
     point_nested_sdfgs_at_their_parents(sdfg)
@@ -2920,13 +2912,9 @@ def get_constant_data(
             if ie.data is not None and ie.data.data is not None:
                 used_data.add(ie.data.data)
         for oe in state.out_edges(state.exit_node(scope)):
-            # A dependency edge carries no memlet (``oe.data`` or ``oe.data.data``
-            # is None) -- skip it, otherwise ``oe.data.data`` raises AttributeError.
-            # An output datum is both written and used, so ``used - written`` nets
-            # it out of the const set regardless.
             if oe.data is not None and oe.data.data is not None:
                 written_data.add(oe.data.data)
-                used_data.add(oe.data.data)
+            used_data.add(oe.data.data)
 
         return used_data - written_data
     else:
@@ -2974,13 +2962,6 @@ def get_constant_symbols(
         parent_state=parent_state,
         include_symbols_for_offset_calculations=include_symbols_for_offset_calculations,
     )
-
-
-def map_scope_used_symbols(map_entry: nd.MapEntry, parent_state: SDFGState, include_range_symbols: bool) -> set[str]:
-    """Symbols used inside a map scope; the map's own range symbols only with ``include_range_symbols``,
-    as they are iteration/offset-calculation symbols."""
-    used_symbols = map_entry.used_symbols_within_scope(parent_state=parent_state)
-    return used_symbols if include_range_symbols else used_symbols - map_entry.free_symbols
 
 
 def _get_used_symbols_impl(
@@ -3036,7 +3017,8 @@ def _get_used_symbols_impl(
         else:
             return offset_symbols | used_symbols
     elif isinstance(scope, nd.MapEntry):
-        return offset_symbols | map_scope_used_symbols(scope, parent_state, include_symbols_for_offset_calculations)
+        used_symbols = scope.used_symbols_within_scope(parent_state=parent_state)
+        return offset_symbols | used_symbols
     else:
         raise Exception(f"Unsupported scope type for get_constant_data: {type(scope)}")
 

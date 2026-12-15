@@ -482,7 +482,7 @@ def test_horizontal_fusion_drops_an_equal_dynamic_map_range(binding: str):
     fused_entry = count_nodes(state, nodes.MapEntry, return_nodes=True)
     assert len(fused_entry) == 1
     # The surviving Map still binds `lim` exactly once, through exactly one edge.
-    assert fused_entry[0].dynamic_input_connectors == {"lim"}
+    assert {c for c in fused_entry[0].in_connectors if not c.startswith("IN_")} == {"lim"}
     assert len(list(state.in_edges_by_connector(fused_entry[0], "lim"))) == 1
     assert count_nodes(state, nodes.AccessNode) == 3  # bound, A, B -- the duplicate source is gone
     sdfg.validate()

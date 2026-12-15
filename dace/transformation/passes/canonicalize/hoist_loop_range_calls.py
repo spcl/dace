@@ -89,7 +89,7 @@ class HoistLoopRangeCalls(ppl.Pass):
         # An interstate assignment is evaluated at STATE scope, so a component may only be hoisted when every symbol it
         # names is live there.
         # (a dynamic range connector of the map itself lives only inside the map, so a step naming one stays).
-        enclosing = set(entry.dynamic_input_connectors)
+        enclosing = {c for c in entry.in_connectors if not c.startswith("IN_")}
         scope = state.scope_dict()
         parent_entry = scope.get(entry)
         while parent_entry is not None:

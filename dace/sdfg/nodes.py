@@ -1057,11 +1057,6 @@ class NestedSDFG(CodeNode):
 class EntryNode(Node):
     """A type of node that opens a scope (e.g., Map or Consume)."""
 
-    @property
-    def dynamic_input_connectors(self) -> set[str]:
-        """Input connectors carrying dynamic scope inputs rather than a memlet path."""
-        return {c for c in self.in_connectors if not c.startswith("IN_")}
-
     def validate(self, sdfg, state):
         self.map.validate(sdfg, state, self)
 
@@ -1145,7 +1140,7 @@ class MapEntry(EntryNode):
 
     @property
     def free_symbols(self) -> set[str]:
-        dyn_inputs = self.dynamic_input_connectors
+        dyn_inputs = {c for c in self.in_connectors if not c.startswith("IN_")}
         return {k for k in self._map.range.free_symbols if k not in dyn_inputs}
 
     def new_symbols(self, sdfg, state, symbols) -> dict[str, dtypes.typeclass]:
@@ -1156,7 +1151,7 @@ class MapEntry(EntryNode):
         # by name, so an expression rebuilt from a string (any ``replace_dict`` substitution) mints
         # its names untyped, while deserialization rebuilds them from the declared table. The same
         # map would then report two different parameter types across a save/load round trip.
-        dyn_inputs = self.dynamic_input_connectors
+        dyn_inputs = {c for c in self.in_connectors if not c.startswith("IN_")}
         for e in state.in_edges(self):
             if e.dst_conn in dyn_inputs:
                 result[e.dst_conn] = dynamic_input_type(self, sdfg, e)
@@ -1169,11 +1164,8 @@ class MapEntry(EntryNode):
         return result
 
     def new_symbol_names(self, sdfg, state) -> set[str]:
-        dyn_inputs = self.dynamic_input_connectors
-        # Zipped as in new_symbols: a param without a matching range defines nothing.
-        return {p for p, _ in zip(self._map.params, self._map.range)} | {
-            e.dst_conn for e in state.in_edges(self) if e.dst_conn in dyn_inputs
-        }
+        dyn_inputs = {c for c in self.in_connectors if not c.startswith("IN_")}
+        return set(self._map.params) | {e.dst_conn for e in state.in_edges(self) if e.dst_conn in dyn_inputs}
 
     def used_symbols_within_scope(self, parent_state: "dace.SDFGState", all_symbols: bool = False) -> set[str]:
         """
@@ -1675,7 +1667,7 @@ class ConsumeEntry(EntryNode):
 
     @property
     def free_symbols(self) -> set[str]:
-        dyn_inputs = self.dynamic_input_connectors
+        dyn_inputs = {c for c in self.in_connectors if not c.startswith("IN_")}
         result = set(map(str, self._consume.num_pes.free_symbols))
         if self._consume.condition is not None:
             result |= set(self._consume.condition.get_free_symbols())
@@ -1689,7 +1681,7 @@ class ConsumeEntry(EntryNode):
         )
 
         # Add dynamic inputs
-        dyn_inputs = self.dynamic_input_connectors
+        dyn_inputs = {c for c in self.in_connectors if not c.startswith("IN_")}
 
         # Try to get connector type from connector
         for e in state.in_edges(self):
@@ -1699,7 +1691,7 @@ class ConsumeEntry(EntryNode):
         return result
 
     def new_symbol_names(self, sdfg, state) -> set[str]:
-        dyn_inputs = self.dynamic_input_connectors
+        dyn_inputs = {c for c in self.in_connectors if not c.startswith("IN_")}
         return {self._consume.pe_index} | {e.dst_conn for e in state.in_edges(self) if e.dst_conn in dyn_inputs}
 
 
@@ -2104,15 +2096,13 @@ class LibraryNode(CodeNode):
             from dace.libraries.ai.expansion import ExpandAI  # Avoid a cyclic import
 
             transformation_type = ExpandAI.for_node_class(type(self))
-        else:
-            if target_implementation not in self.implementations.keys():
-                raise KeyError(
-                    "Unknown implementation for node {}: {}. Available implementations: {}".format(
-                        type(self).__name__,
-                        target_implementation,
-                        ", ".join(sorted(self.available_implementations())),
-                    )
+        elif target_implementation not in self.implementations.keys():
+            raise KeyError(
+                "Unknown implementation for node {}: {}. Available implementations: {}".format(
+                    type(self).__name__, target_implementation, ", ".join(sorted(self.available_implementations()))
                 )
+            )
+        else:
             transformation_type = type(self).implementations[target_implementation]
         cfg_id = actual_state.parent_graph.cfg_id
         state_id = actual_state.block_id
