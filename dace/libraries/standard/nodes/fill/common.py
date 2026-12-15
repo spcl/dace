@@ -11,6 +11,7 @@ import numpy as np
 import dace
 from dace import cpf_lowering
 from dace.libraries.standard.helper import collapse_to_elements
+from dace.sdfg.symbol_repo import declare_parent_symbols
 
 if TYPE_CHECKING:
     from dace.libraries.standard.nodes.fill.node import FillLibraryNode
@@ -117,11 +118,7 @@ def make_fill_skeleton(
     out_shape_collapsed, out_strides_collapsed = collapse_to_elements(out_subset, out.strides)
 
     sdfg = dace.SDFG(f"{node.label}_sdfg")
-    # The collapsed shapes/strides name parent symbols, which add_array would re-declare at the
-    # default type; declare them first with exact metadata, the way copy wrappers do.
-    from dace.libraries.standard.nodes.copy.common import _declare_wrapper_symbols  # Avoid import loop
-
-    _declare_wrapper_symbols(sdfg, parent_state, node, out_shape_collapsed + out_strides_collapsed)
+    declare_parent_symbols(sdfg, parent_state.sdfg, [out_shape_collapsed, out_strides_collapsed], parent_state, node)
     sdfg.add_array(out_name, out_shape_collapsed, out.dtype, out.storage, strides=out_strides_collapsed)
     sdfg.schedule = dace.dtypes.ScheduleType.Sequential
 

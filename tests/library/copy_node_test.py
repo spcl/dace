@@ -2160,6 +2160,30 @@ def _cpu_copy_sdfg(extent, name):
     return sdfg, libnode
 
 
+# Reproducer: tactics conv2d replay: every copy expansion warned 'Symbol "N" of the copy input descriptor is not
+# declared, so it gets the default type int' (236 warnings) and typed the extent int32 inside the expansion.
+def test_copy_expansion_declares_extent_symbols_with_their_type():
+    import warnings
+
+    sdfg = dace.SDFG("copy_expansion_symbol_types")
+    sdfg.add_symbol("N_copy_typed", dace.int64)
+    sdfg.add_array("src", ["N_copy_typed"], dace.float64)
+    sdfg.add_array("dst", ["N_copy_typed"], dace.float64)
+    state = sdfg.add_state("s")
+    libnode = CopyLibraryNode(name="cp")
+    state.add_edge(
+        state.add_access("src"), None, libnode, libnode.INPUT_CONNECTOR_NAME, dace.Memlet("src[0:N_copy_typed]")
+    )
+    state.add_edge(
+        libnode, libnode.OUTPUT_CONNECTOR_NAME, state.add_access("dst"), None, dace.Memlet("dst[0:N_copy_typed]")
+    )
+    with warnings.catch_warnings():
+        warnings.filterwarnings("error", message=".*is not declared.*")
+        sdfg.expand_library_nodes(recursive=True)
+    nested = [sd for sd in sdfg.all_sdfgs_recursive() if sd.parent_nsdfg_node is not None]
+    assert nested and all(sd.symbols["N_copy_typed"] == dace.int64 for sd in nested)
+
+
 def _generated_code(sdfg):
     return "\n".join(obj.code for obj in sdfg.generate_code())
 

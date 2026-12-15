@@ -294,8 +294,9 @@ class ExpandGemmPure(ExpandTransformation):
                 N,
                 node.alpha,
                 node.beta,
-            ]
-            + sorted(node.free_symbols),
+            ],
+            parent_state,
+            node,
         )
         # The operands' own typeclasses: ``add_array`` maps only numpy's scalar types, not ``ml_dtypes``' bfloat16.
         _, array_a = sdfg.add_array(

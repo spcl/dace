@@ -43,6 +43,7 @@ import copy
 import functools
 import operator
 from collections.abc import Callable
+from collections.abc import Set as AbstractSet
 from typing import Any
 
 import sympy
@@ -288,7 +289,7 @@ class DimGroups:
             else:
                 return None
         # Floor division or modulo by a size only known at run time costs a division per access: keep the View
-        if not _affine([x for rng in out for x in rng[:2]]):
+        if not _affine([x for rng in out for x in rng[:2]], self.size_names()):
             return None
         return subsets.Range(out)
 
@@ -296,7 +297,13 @@ class DimGroups:
         """Whether the array indices of one view element need no division by a symbolic size (a tasklet
         subscripting the whole view addresses single elements)."""
         index = [symbolic.symbol(f"__dim_groups_{d}") for d in range(len(self.vshape))]
-        return _affine(self.indices(index, symbolic.py_floor, sympy.Mod, operator.mul, operator.add))
+        return _affine(self.indices(index, symbolic.py_floor, sympy.Mod, operator.mul, operator.add), self.size_names())
+
+    def size_names(self) -> OrderedSet[str]:
+        """The names the view's and the array's extents use."""
+        return OrderedSet(
+            str(f) for e in (*self.vshape, *self.ashape) if isinstance(e, sympy.Basic) for f in e.free_symbols
+        )
 
     def ast_indices(self, index: list[ast.expr]) -> list[ast.expr]:
         """``index``, Python AST of the view subscript, on the array."""
@@ -334,13 +341,14 @@ def slab_prefix(subset: subsets.Range, desc: dt.Data) -> list | None:
     return [b for b, end, step in ranges[:k]] if k < len(ranges) else None
 
 
-def _affine(exprs: list) -> bool:
-    """Whether no expression of ``exprs`` divides (floor or modulo) by a symbolic divisor."""
+def _affine(exprs: list, sizes: AbstractSet[str] = frozenset()) -> bool:
+    """Whether no expression of ``exprs`` divides (floor or modulo) an index by a symbolic divisor. A division of
+    ``sizes`` names alone (``C // G``) is the same for every access, so the compiler hoists it."""
     for expr in exprs:
         if not isinstance(expr, sympy.Basic):
             continue
         for atom in expr.atoms(sympy.Mod, symbolic.py_floor, symbolic.int_floor):
-            if atom.args[1].free_symbols:
+            if atom.args[1].free_symbols and not {str(f) for f in atom.free_symbols} <= sizes:
                 return False
     return True
 

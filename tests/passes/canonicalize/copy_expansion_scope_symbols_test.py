@@ -7,13 +7,12 @@ import numpy as np
 
 import dace
 from dace.libraries.standard.nodes.copy.common import (
-    _declare_wrapper_symbols,
-    _enclosing_scope_names,
     _make_expansion_sdfg,
 )
 from dace.libraries.standard.nodes.copy.node import CopyLibraryNode
 from dace.sdfg import nodes as dn
 from dace.sdfg.state import LoopRegion
+from dace.sdfg.symbol_repo import declare_parent_symbols
 
 
 def triangular_loop_parent(name):
@@ -231,9 +230,8 @@ def test_scope_declaration_is_idempotent():
     inp_desc = ctx.sdfg.arrays[ctx.inp_name]
     out_desc = ctx.sdfg.arrays[ctx.out_name]
     exprs = ctx.in_shape_collapsed + list(inp_desc.strides) + ctx.out_shape_collapsed + list(out_desc.strides)
-    _declare_wrapper_symbols(ctx.sdfg, state, node, exprs)
+    declare_parent_symbols(ctx.sdfg, sdfg, exprs, state, node)
     assert dict(ctx.sdfg.symbols) == before[0]
-    assert _enclosing_scope_names(state, node) == _enclosing_scope_names(state, node)
     assert sdfg.to_json() == before[1]
 
 

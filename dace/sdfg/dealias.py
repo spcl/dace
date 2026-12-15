@@ -17,7 +17,7 @@ from dace.sdfg.memlet_utils import MemletReplacer
 from dace.sdfg.replace import replace_datadesc_names
 from dace.sdfg.sdfg import SDFG
 from dace.sdfg.state import SDFGState, SymbolResolver
-from dace.sdfg.symbol_repo import scope_bound_names
+from dace.sdfg.symbol_repo import declare_parent_symbols, scope_bound_names
 from dace.transformation.helpers import unsqueeze_memlet
 
 #: Restates what a node at an edge of a container addresses by the container's dims, when the container is restated:
@@ -1469,33 +1469,7 @@ def integrate_nested_sdfg(sdfg: SDFG, symbols: SymbolResolver | None = None):
         # this SDFG's own containers, symbols and constants, so a fallback name could still land
         # on a map parameter or on a name a descendant already uses.
         new_parent_name = utils.find_new_name(parent_name, taken_names)
-        # Adopted descriptors are written in the parent's symbols: declare them here, since
-        # add_datadesc re-declares missing ones at the default type and the symbol-mapping loop
-        # runs only after. Scope-bound names are never SDFG symbols; parent tables are dict
-        # lookups, so this is one descriptor walk per adopted container, never per-symbol walks.
-        for sym in sorted(parent_desc.free_symbols, key=str):
-            if not isinstance(sym, symbolic.symbol):
-                continue
-            sym_name = sym.name
-            if sym_name in sdfg.symbols or sym_name in sdfg.arrays or sym_name in sdfg.constants_prop:
-                continue
-            if sym_name in scope_names:
-                continue
-            if sym_name in parent_sdfg.symbols:
-                sdfg.add_symbol(
-                    sym_name,
-                    parent_sdfg.symbols[sym_name],
-                    predicates=parent_sdfg.symbol_repo.params.predicates.get(sym_name, frozenset()),
-                    scale=symbolic.Scale.SMALL if sym_name in parent_sdfg.symbol_repo.small else symbolic.Scale.DEFAULT,
-                )
-                if sym_name in parent_sdfg.symbol_repo.shape_declared:
-                    sdfg.symbol_repo.shape_declared.add(sym_name)
-                if sym_name in parent_sdfg.constants_prop and sym_name not in sdfg.constants_prop:
-                    ctype, cval = parent_sdfg.constants_prop[sym_name]
-                    sdfg.add_constant(sym_name, cval, ctype)
-                continue
-            if sym_name in symbol_types:
-                sdfg.add_symbol(sym_name, symbol_types[sym_name])
+        declare_parent_symbols(sdfg, parent_sdfg, [parent_desc.shape, parent_desc.strides], parent_state, parent_node)
         new_parent_name = sdfg.add_datadesc(new_parent_name, parent_desc, find_new_name=True)
         taken_names.add(new_parent_name)
         parent_mapping[inner_name] = new_parent_name

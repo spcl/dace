@@ -302,6 +302,27 @@ def test_gemm_rowwise_loop_structure():
     assert len(seq) == 2
 
 
+# Reproducer: relayout omen_quickstart: the GEMM expansion warned 'Symbol "NE" of data descriptor "_a" is not
+# declared, so it gets the default type int' for every symbolic operand extent.
+def test_gemm_expansion_declares_operand_symbols():
+    import warnings
+
+    NE = dace.symbol("NE_gemm_decl", positive=True)
+    M = dace.symbol("M_gemm_decl", positive=True)
+
+    @dace.program
+    def matmul(a: dace.float64[NE, M], b: dace.float64[M, NE], c: dace.float64[NE, NE]):
+        c[:] = a @ b
+
+    sdfg = matmul.to_sdfg(simplify=True)
+    with warnings.catch_warnings():
+        warnings.filterwarnings("error", message=".*is not declared.*")
+        sdfg.expand_library_nodes()
+    a, b, c = np.random.rand(4, 3), np.random.rand(3, 4), np.zeros((4, 4))
+    sdfg(a=a, b=b, c=c, NE_gemm_decl=4, M_gemm_decl=3)
+    assert np.allclose(c, a @ b)
+
+
 if __name__ == "__main__":
     if len(sys.argv) > 1 and sys.argv[1] == "gpu":
         for params in _test_params:
@@ -313,3 +334,4 @@ if __name__ == "__main__":
     for params in _rowwise_params:
         test_gemm_rowwise_preserves_value(params)
     test_gemm_rowwise_loop_structure()
+    test_gemm_expansion_declares_operand_symbols()

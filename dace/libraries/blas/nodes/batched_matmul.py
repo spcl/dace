@@ -26,8 +26,8 @@ from dace.libraries.blas.blas_helpers import (
 )
 from dace.libraries.blas.nodes.matmul import _get_batchmm_opts, _get_codegen_gemm_opts, _get_matmul_operands
 from dace.libraries.standard.environments.cuda import CUDA
-from dace.libraries.standard.nodes.copy.common import _declare_wrapper_symbols
 from dace.ordered import OrderedSet
+from dace.sdfg.symbol_repo import declare_parent_symbols
 from dace.symbolic import equal, equal_valued, is_small_extent, symstr
 from dace.transformation import helpers as xfh
 from dace.transformation.transformation import ExpandTransformation
@@ -148,7 +148,7 @@ def gathered_sdfg(node, state, sdfg, label: str) -> tuple[dace.SDFG, dict[str, l
     for sizes in index_sizes:
         exprs.extend(list(sizes))
     exprs.extend([node.alpha, node.beta] + sorted(node.free_symbols))
-    _declare_wrapper_symbols(nsdfg, state, node, exprs)
+    declare_parent_symbols(nsdfg, state.sdfg, exprs, state, node)
     subscripts = {}
     for name, operand in operands:
         desc, shape, strides = operand[1:4]
@@ -202,10 +202,9 @@ class ExpandBatchedMatMulPure(ExpandTransformation):
 
         # Create replacement SDFG
         sdfg = dace.SDFG(node.label + "_sdfg")
-        _declare_wrapper_symbols(
+        declare_parent_symbols(
             sdfg,
-            parent_state,
-            node,
+            parent_state.sdfg,
             list(shape_a)
             + list(strides_a)
             + list(shape_b)
@@ -214,6 +213,8 @@ class ExpandBatchedMatMulPure(ExpandTransformation):
             + list(cdata[-3])
             + [node.alpha, node.beta]
             + sorted(node.free_symbols),
+            parent_state,
+            node,
         )
 
         _, array_a = sdfg.add_array("_a", shape_a, dtype_a, strides=strides_a, storage=outer_array_a.storage)
@@ -407,7 +408,7 @@ class ExpandBatchedMatMulCUDABlock(ExpandTransformation):
         for _, _, shape, strides, _, _ in operands:
             exprs.extend(list(shape) + list(strides))
         exprs.extend([node.alpha, node.beta] + sorted(node.free_symbols))
-        _declare_wrapper_symbols(sdfg, parent_state, node, exprs)
+        declare_parent_symbols(sdfg, parent_state.sdfg, exprs, parent_state, node)
         for name, operand in zip(("_a", "_b", "_c"), operands):
             desc, shape, strides = operand[1:4]
             sdfg.add_array(name, shape, desc.dtype, strides=strides, storage=desc.storage)
@@ -905,10 +906,9 @@ dace::blas::CheckCublasError({routine}(__dace_cublas_handle, CUBLAS_OP_{ta}, CUB
         # If buffers are not on the GPU, copy them
         if needs_copy:
             nsdfg = dace.SDFG("nested_batched_matmul")
-            _declare_wrapper_symbols(
+            declare_parent_symbols(
                 nsdfg,
-                state,
-                node,
+                state.sdfg,
                 list(adesc.shape)
                 + list(adesc.strides)
                 + list(bdesc.shape)
@@ -917,6 +917,8 @@ dace::blas::CheckCublasError({routine}(__dace_cublas_handle, CUBLAS_OP_{ta}, CUB
                 + list(cdesc.strides)
                 + [node.alpha, node.beta]
                 + sorted(node.free_symbols),
+                state,
+                node,
             )
             tasklet = dace.sdfg.nodes.Tasklet(
                 node.name,

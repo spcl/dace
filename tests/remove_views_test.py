@@ -1326,6 +1326,48 @@ def test_reshape_view_with_floor_extent_is_removed_under_reshape_divisibility():
     assert np.allclose(out, x.reshape(3, 2, 3, 5).sum(axis=2))
 
 
+# Reproducer: a reshape in a called function recorded 2 | C in the callee only; inlining dropped it and the view stayed.
+def test_reshape_view_in_a_callee_is_removed_after_inlining():
+    B, C, H = (dace.symbol(s, positive=True) for s in "BCH")
+
+    @dace.program
+    def group_sum(x: dace.float64[B, C, H], out: dace.float64[B, 2, H]):
+        y = x.reshape((B, 2, C // 2, H))
+        for b, t, c, h in dace.map[0:B, 0:2, 0 : C // 2, 0:H]:
+            out[b, t, h] += y[b, t, c, h]
+
+    @dace.program
+    def caller(x: dace.float64[B, C, H], out: dace.float64[B, 2, H]):
+        group_sum(x, out)
+
+    sdfg = caller.to_sdfg(simplify=True)
+    RemoveViews().apply_pass(sdfg, {})
+    assert _count_views(sdfg) == 0
+    x = np.random.rand(3, 6, 5)
+    out = np.zeros((3, 2, 5))
+    sdfg(x=x, out=out, B=3, C=6, H=5)
+    assert np.allclose(out, x.reshape(3, 2, 3, 5).sum(axis=2))
+
+
+# Reproducer: a reshape into G groups of C // G kept its view: RemoveViews refused C // G as a per-access division.
+def test_reshape_view_into_symbolic_groups_is_removed():
+    B, C, H, G = (dace.symbol(s, positive=True) for s in "BCHG")
+
+    @dace.program
+    def group_sum(x: dace.float64[B, C, H], out: dace.float64[B, G, H]):
+        y = x.reshape((B, G, C // G, H))
+        for b, t, c, h in dace.map[0:B, 0:G, 0 : C // G, 0:H]:
+            out[b, t, h] += y[b, t, c, h]
+
+    sdfg = group_sum.to_sdfg(simplify=True)
+    RemoveViews().apply_pass(sdfg, {})
+    assert _count_views(sdfg) == 0
+    x = np.random.rand(3, 12, 5)
+    out = np.zeros((3, 3, 5))
+    sdfg(x=x, out=out, B=3, C=12, H=5, G=3)
+    assert np.allclose(out, x.reshape(3, 3, 4, 5).sum(axis=2))
+
+
 if __name__ == "__main__":
     test_symbolic_reshape_of_a_slab_reads_the_slab()
     test_symbolic_split_view_copied_whole()
@@ -1362,3 +1404,5 @@ if __name__ == "__main__":
     test_reduce_output_slice_view_is_removed()
     test_reduce_output_squeeze_view_is_kept()
     test_reshape_view_with_floor_extent_is_removed_under_reshape_divisibility()
+    test_reshape_view_in_a_callee_is_removed_after_inlining()
+    test_reshape_view_into_symbolic_groups_is_removed()

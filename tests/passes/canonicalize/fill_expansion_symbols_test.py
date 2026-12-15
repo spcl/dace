@@ -6,10 +6,10 @@ import warnings
 import numpy as np
 
 import dace
-from dace.libraries.standard.nodes.copy.common import _declare_wrapper_symbols
 from dace.libraries.standard.nodes.fill import FillLibraryNode
 from dace.libraries.standard.nodes.fill.common import make_fill_skeleton
 from dace.sdfg.state import LoopRegion
+from dace.sdfg.symbol_repo import declare_parent_symbols
 
 N = dace.symbol("N")
 K = dace.symbol("K")
@@ -199,7 +199,7 @@ def test_skeleton_declaration_is_idempotent():
     skel, _, _, _, _ = skeleton_strict(node, state)
     before = (dict(skel.symbols), sdfg.to_json())
     out_desc = skel.arrays[FillLibraryNode.OUTPUT_CONNECTOR_NAME]
-    _declare_wrapper_symbols(skel, state, node, list(out_desc.shape) + list(out_desc.strides))
+    declare_parent_symbols(skel, state.sdfg, list(out_desc.shape) + list(out_desc.strides), state, node)
     assert dict(skel.symbols) == before[0]
     assert sdfg.to_json() == before[1]
 
