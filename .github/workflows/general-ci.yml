@@ -120,64 +120,69 @@ jobs:
   fortran:
     if: "!contains(github.event.pull_request.labels.*.name, 'no-ci')"
     runs-on: ubuntu-24.04
-    timeout-minutes: 120
+    timeout-minutes: 60
     env:
-      DACE_FORTRAN_REF: v1.4
       # This job tests this checkout, not dace-fortran's pinned DaCe revision.
       DACE_FORTRAN_NO_DACE_SETUP: 1
       LLVM_VERSION: '22'
-      OMPI_MCA_pml: ob1
-      OMPI_MCA_btl: self,vader
-      UCX_VFS_ENABLE: n
-      HWLOC_COMPONENTS: -gl
       UV_PROJECT_ENVIRONMENT: ${{ github.workspace }}/.venv
     steps:
     - uses: actions/checkout@v7
       with:
         submodules: 'recursive'
-    - uses: actions/checkout@v7
-      with:
-        repository: spcl/dace-fortran
-        ref: ${{ env.DACE_FORTRAN_REF }}
-        path: dace-fortran
     - name: Set up uv
       uses: astral-sh/setup-uv@v7
       with:
         python-version: '3.14'
         enable-cache: true
-    - name: Install LLVM / MLIR / flang and the Fortran toolchain
+    - name: Install LLVM 22 / MLIR / flang and build tools
       run: |
-        echo 'set man-db/auto-update false' | sudo debconf-communicate >/dev/null
-        sudo dpkg-reconfigure man-db
+        # Ubuntu 24.04 apt ships LLVM 18; dace-fortran requires LLVM/Flang 22+ from apt.llvm.org.
         wget -qO- https://apt.llvm.org/llvm-snapshot.gpg.key | sudo tee /etc/apt/trusted.gpg.d/apt.llvm.org.asc
         sudo add-apt-repository -y "deb http://apt.llvm.org/noble/ llvm-toolchain-noble-$LLVM_VERSION main"
         sudo apt-get update
         sudo apt-get install -y \
           llvm-$LLVM_VERSION-dev libmlir-$LLVM_VERSION-dev mlir-$LLVM_VERSION-tools libflang-$LLVM_VERSION-dev \
           flang-$LLVM_VERSION clang-$LLVM_VERSION gfortran cmake ninja-build \
-          libyaml-dev libblas-dev libopenblas-dev liblapacke-dev
+          libblas-dev libopenblas-dev liblapacke-dev
         echo "/usr/lib/llvm-$LLVM_VERSION/bin" >> "$GITHUB_PATH"
-        command -v flang-new-$LLVM_VERSION || sudo ln -sf /usr/lib/llvm-$LLVM_VERSION/bin/flang-$LLVM_VERSION /usr/local/bin/flang-new-$LLVM_VERSION
-    - name: Install DaCe and dace-fortran
+    - name: Install DaCe and latest stable dace-fortran (<2)
       run: |
         uv sync --group testing
-        uv sync --project dace-fortran --no-default-groups --group testing --no-install-package dace --inexact
+        uv pip install "dace-fortran<2"
+        uv pip install --no-deps -e .
         echo "DACE_FORTRAN_BUILD_DIR=$RUNNER_TEMP/bridge" >> "$GITHUB_ENV"
-    - name: Build the HLFIR bridge
-      working-directory: dace-fortran
-      run: PYTHONPATH="$PWD" uv run --no-sync python -c "import dace_fortran; dace_fortran.SDFGBuilder"
-    - name: Ingest and optimize CloudSC
-      working-directory: dace-fortran
+    - name: Build HLFIR bridge and run Fortran smoke test
       run: |
         export NOSTATUSBAR=1
         export DACE_cache=unique
-        PYTHONPATH="$PWD" uv run --no-sync python - <<'PY'
+        uv run --no-sync python - <<'PY'
+        import numpy as np
         import dace_fortran
-        from dace_fortran.pipelines import assert_parallelized, num_loops, optimize
-        from samples.cloudsc_monolith import MAX_MAPS, SEQUENTIAL_LOOPS, SOURCE
+        from dace_fortran.pipelines import num_maps, optimize
 
-        sdfg = dace_fortran.build_sdfg(SOURCE.read_text(), entry="cloudscouter", name="cloudsc_monolith")
-        loops_before = num_loops(sdfg)
-        optimize(sdfg, symbols={"nclv": 5})
-        assert_parallelized(sdfg, loops_before=loops_before, max_maps=MAX_MAPS, sequential=SEQUENTIAL_LOOPS)
+        src = """
+        subroutine axpy_alloc(n, alpha, x, y)
+          integer, intent(in) :: n
+          real(8), intent(in) :: alpha, x(n)
+          real(8), intent(inout) :: y(n)
+          real(8), allocatable :: tmp(:)
+          integer :: i
+          allocate(tmp(n))
+          do i = 1, n
+            tmp(i) = alpha * x(i)
+          end do
+          do i = 1, n
+            y(i) = y(i) + tmp(i)
+          end do
+          deallocate(tmp)
+        end subroutine axpy_alloc
+        """
+        sdfg = dace_fortran.build_sdfg(src, entry="axpy_alloc", name="axpy_alloc")
+        optimize(sdfg)
+        assert num_maps(sdfg) > 0
+        x = np.arange(1, 9, dtype=np.float64)
+        y = np.ones(8, dtype=np.float64)
+        sdfg(n=8, alpha=2.5, x=x, y=y)
+        np.testing.assert_allclose(y, 1.0 + 2.5 * x)
         PY

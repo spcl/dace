@@ -60,7 +60,7 @@ The Python frontend preprocessing pipeline in `preprocessing.py` includes:
 2. **Maintainability**: Bug fixes and optimizations must be replicated across frontends
 3. **Verification Difficulty**: Direct AST-to-SDFG makes intermediate verification challenging
 4. **Limited Optimization**: No shared high-level optimization infrastructure
-5. **Inconsistent Pipeline**: Python uses ad-hoc preprocessing; Fortran has no structured pipeline
+5. **Inconsistent Pipeline**: Python uses ad-hoc preprocessing without a shared structured IR pipeline
 
 ## 2. Proposed Architecture
 

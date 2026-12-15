@@ -688,7 +688,7 @@ DACE_EXPORTED void __dace_set_external_memory_{storage.name}({mangle_dace_state_
         fsyms = {}
         access_instances: dict[int, dict[str, list[tuple[SDFGState, nodes.AccessNode]]]] = {}
         code_instances: dict[int, dict[str, list[tuple[SDFGState, nodes.Node]]]] = {}
-        dom_cache: dict[ControlFlowRegion, tuple[dict, dict, object]] = {}
+        dom_cache: dict[ControlFlowRegion, tuple[DominatorTree, DominatorTree, object]] = {}
         for sdfg in top_sdfg.all_sdfgs_recursive():
             shared_transients[sdfg.cfg_id] = sdfg.shared_transients(check_toplevel=False, include_nested_data=True)
             fsyms[sdfg.cfg_id] = self.symbols_and_constants(sdfg)
@@ -1306,21 +1306,57 @@ def allocation_block(state: SDFGState, desc: data.Data, access_states: set[SDFGS
     return block
 
 
-def common_dominator(idom: dict, blocks) -> Any:
-    """The nearest block that dominates every one of ``blocks`` in the tree of ``idom`` (a root maps to itself)."""
-    paths = []
-    for block in blocks:
-        path = [block]
-        while idom[path[-1]] is not path[-1]:
-            path.append(idom[path[-1]])
-        paths.append(path)
-    return next(block for block in paths[0] if all(any(block is other for other in path) for path in paths[1:]))
+class DominatorTree:
+    """The tree of ``immediate`` (a root maps to itself) with DFS entry/exit times: ``a`` dominates ``b`` iff ``b``'s
+    interval lies within ``a``'s, so no transitive closure is built."""
+
+    def __init__(self, immediate: dict[ControlFlowBlock, ControlFlowBlock]) -> None:
+        self.immediate = immediate
+        children: dict[ControlFlowBlock, list[ControlFlowBlock]] = collections.defaultdict(list)
+        roots = {parent for parent in immediate.values() if immediate.get(parent, parent) is parent}
+        for block, parent in immediate.items():
+            if parent is not block:
+                children[parent].append(block)
+        self.entry: dict[ControlFlowBlock, int] = {}
+        self.exit: dict[ControlFlowBlock, int] = {}
+        clock = 0
+        for root in roots:
+            stack = [(root, iter(children[root]))]
+            self.entry[root] = clock
+            clock += 1
+            while stack:
+                block, pending = stack[-1]
+                child = next(pending, None)
+                if child is None:
+                    self.exit[block] = clock
+                    clock += 1
+                    stack.pop()
+                elif child not in self.entry:
+                    self.entry[child] = clock
+                    clock += 1
+                    stack.append((child, iter(children[child])))
+
+    def dominates(self, a: ControlFlowBlock, b: ControlFlowBlock) -> bool:
+        if a is b:
+            return True
+        if a not in self.entry or b not in self.entry:
+            return False
+        return self.entry[a] <= self.entry[b] and self.exit[b] <= self.exit[a]
+
+
+def common_dominator(tree: DominatorTree, blocks) -> Any:
+    """The nearest block that dominates every one of ``blocks`` in ``tree``."""
+    cur = blocks[0]
+    while any(not tree.dominates(cur, block) for block in blocks):
+        cur = tree.immediate[cur]
+    return cur
 
 
 def region_dominators(
-    region: ControlFlowRegion, dom_cache: dict[ControlFlowRegion, tuple[dict, dict, object]] | None = None
-) -> tuple[dict, dict, object]:
-    """The immediate dominators and post-dominators of ``region``'s own blocks, and the exit node its sinks lead to."""
+    region: ControlFlowRegion,
+    dom_cache: dict[ControlFlowRegion, tuple[DominatorTree, DominatorTree, object]] | None = None,
+) -> tuple[DominatorTree, DominatorTree, object]:
+    """The dominator and post-dominator trees of ``region``'s own blocks, and the exit node its sinks lead to."""
     if dom_cache is not None and region in dom_cache:
         return dom_cache[region]
     exit_node = object()
@@ -1329,8 +1365,8 @@ def region_dominators(
     graph.add_edges_from((edge.src, edge.dst) for edge in region.edges())
     graph.add_edges_from((sink, exit_node) for sink in region.sink_nodes())
     result = (
-        utils.immediate_dominators(graph, region.start_block),
-        utils.immediate_dominators(graph.reverse(), exit_node),
+        DominatorTree(utils.immediate_dominators(graph, region.start_block)),
+        DominatorTree(utils.immediate_dominators(graph.reverse(), exit_node)),
         exit_node,
     )
     if dom_cache is not None:
@@ -1341,17 +1377,17 @@ def region_dominators(
 def paired_blocks_in(
     region: ControlFlowRegion,
     blocks: list[ControlFlowBlock],
-    dom_cache: dict[ControlFlowRegion, tuple[dict, dict, object]] | None = None,
+    dom_cache: dict[ControlFlowRegion, tuple[DominatorTree, DominatorTree, object]] | None = None,
 ) -> tuple | None:
     """Blocks ``(first, last)`` of ``region`` where ``first`` dominates and ``last`` post-dominates ``blocks`` and
     each other in ``region``'s own graph, or ``None`` when no block of ``region`` post-dominates them."""
-    idom, ipostdom, exit_node = region_dominators(region, dom_cache)
-    if any(block not in idom or block not in ipostdom for block in blocks):
+    dom, postdom, exit_node = region_dominators(region, dom_cache)
+    if any(block not in dom.immediate or block not in postdom.immediate for block in blocks):
         return None
-    first, last = common_dominator(idom, blocks), common_dominator(ipostdom, blocks)
+    first, last = common_dominator(dom, blocks), common_dominator(postdom, blocks)
     while True:
-        new_first = common_dominator(idom, [*blocks, last]) if last is not exit_node else first
-        new_last = common_dominator(ipostdom, [*blocks, new_first])
+        new_first = common_dominator(dom, [*blocks, last]) if last is not exit_node else first
+        new_last = common_dominator(postdom, [*blocks, new_first])
         if new_first is first and new_last is last:
             return None if last is exit_node else (first, last)
         first, last = new_first, new_last
@@ -1359,7 +1395,7 @@ def paired_blocks_in(
 
 def paired_allocation_blocks(
     states: list[SDFGState],
-    dom_cache: dict[ControlFlowRegion, tuple[dict, dict, object]] | None = None,
+    dom_cache: dict[ControlFlowRegion, tuple[DominatorTree, DominatorTree, object]] | None = None,
 ) -> tuple[ControlFlowBlock, ControlFlowBlock]:
     """The block whose entry allocates and the block whose exit frees a container accessed in ``states``.
 
@@ -1398,7 +1434,7 @@ def paired_allocation_blocks(
 def entered_block(
     block: ControlFlowBlock,
     chains: list[list[ControlFlowBlock]],
-    dom_cache: dict[ControlFlowRegion, tuple[dict, dict, object]] | None = None,
+    dom_cache: dict[ControlFlowRegion, tuple[DominatorTree, DominatorTree, object]] | None = None,
 ) -> ControlFlowBlock:
     """Descends from a region that runs its body once per entry (not a loop or a conditional) to the block in it that
     every entry passes and that dominates the accesses on ``chains`` there: an allocation at that block follows the
@@ -1409,14 +1445,11 @@ def entered_block(
             at = next((i for i, r in enumerate(chain) if r is block), None)
             if at is not None and not any(chain[at - 1] is other for other in inner):
                 inner.append(chain[at - 1])
-        idom, ipostdom, _ = region_dominators(block, dom_cache)
-        if not inner or any(b not in idom for b in inner):
+        dom, postdom, _ = region_dominators(block, dom_cache)
+        if not inner or any(b not in dom.immediate for b in inner):
             return block
-        dom = common_dominator(idom, inner)
-        passed = block.start_block
-        while passed is not dom and ipostdom[passed] is not passed:
-            passed = ipostdom[passed]
-        if passed is not dom:
+        dom_block = common_dominator(dom, inner)
+        if not postdom.dominates(dom_block, block.start_block):
             return block
-        block = dom
+        block = dom_block
     return block
