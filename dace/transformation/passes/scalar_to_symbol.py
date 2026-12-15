@@ -567,6 +567,8 @@ class TaskletIndirectionPromoter(ast.NodeTransformer):
         return memlet_subset.compose(tasklet_subset)
 
     def visit_Subscript(self, node: ast.Subscript) -> Any:
+        # ``arr[i][j]`` is ``arr[i, j]``: compose the whole chain with the memlet, never its prefix ``arr[i]``
+        node = flatten_index_chain(node)
         # Convert subscript to symbol name
         node = self.generic_visit(node)
         node_name = astutils.rname(node)
@@ -593,6 +595,23 @@ class TaskletIndirectionPromoter(ast.NodeTransformer):
             else:
                 self.do_not_remove.add(node_name)
         return node
+
+
+def flatten_index_chain(node: ast.Subscript) -> ast.Subscript:
+    """``arr[i][j]`` as ``arr[i, j]`` when every level of the chain picks single elements (no slice); any other node
+    unchanged. Numpy indexes both alike."""
+    levels: list[ast.expr] = []
+    base: ast.expr = node
+    while isinstance(base, ast.Subscript):
+        levels.insert(0, base.slice)
+        base = base.value
+    if len(levels) < 2:
+        return node
+    indices = [index for level in levels for index in (level.elts if isinstance(level, ast.Tuple) else [level])]
+    if any(isinstance(index, ast.Slice) for index in indices):
+        return node
+    flat = ast.Subscript(value=base, slice=ast.Tuple(elts=indices, ctx=ast.Load()), ctx=node.ctx)
+    return ast.copy_location(flat, node)
 
 
 def _range_is_promotable(subset: subsets.Range, defined: set[str]) -> bool:

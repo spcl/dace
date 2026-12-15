@@ -601,6 +601,7 @@ def test_multiple_boolop():
     assert tester() == 0
 
 
+# Reproducer: a Python nested subscript arr[i1][i2] on a 2-D memlet raised IndexError in _get_requested_range
 def test_multidim_cpp():
     sdfg = dace.SDFG("tester")
     sdfg.add_array("A", [20, 10], dace.float64)
