@@ -235,6 +235,9 @@ class CUDACodeGen(TargetCodeGenerator):
         for e, state in list(sdfg.all_edges_recursive()):
             if isinstance(e.src, nodes.AccessNode) and isinstance(e.dst, nodes.AccessNode) and (not e.data.is_empty()):
                 nsdfg = state.parent
+                # Setting a reference (``set`` connector) only assigns a pointer, it is not a copy.
+                if e.dst_conn == "set" and isinstance(e.dst.desc(nsdfg), dt.Reference):
+                    continue
                 if (
                     e.src.desc(nsdfg).storage == dtypes.StorageType.GPU_Global
                     and e.dst.desc(nsdfg).storage == dtypes.StorageType.GPU_Global
