@@ -28,6 +28,18 @@ def is_stream_wiring_applied(sdfg: SDFG) -> bool:
     return GPU_STREAM_ARRAY in sdfg.arrays
 
 
+def enclosing_host_scopes(state: SDFGState, node: nodes.Node) -> list[nodes.EntryNode]:
+    """Outermost-first chain of the non-GPU-kernel scopes enclosing ``node`` in ``state``."""
+    scope = state.scope_dict()
+    chain = []
+    entry = scope[node]
+    while entry is not None:
+        if not (isinstance(entry, nodes.MapEntry) and entry.map.schedule in dtypes.GPU_KERNEL_SCHEDULES):
+            chain.append(entry)
+        entry = scope[entry]
+    return chain[::-1]
+
+
 def enclosing_map_chain(state: SDFGState, node: nodes.Node, schedule: dtypes.ScheduleType) -> list[nodes.MapEntry]:
     """Outermost-first chain of the ``schedule`` maps enclosing ``node`` in ``state``."""
     scope = state.scope_dict()
@@ -101,7 +113,15 @@ def is_gpu_array_libnode(node, sdfg: SDFG, state: SDFGState) -> bool:
     if is_devicelevel_gpu(sdfg, state, node):
         return False  # runs on its kernel's stream
     arrays = OrderedSet(e.data.data for e in state.all_edges(node) if not e.data.is_empty())
-    descs = {name: sdfg.arrays[name] for name in arrays if not isinstance(sdfg.arrays[name], data.Scalar)}
+    # Scalars and length-1 arrays (e.g. Fortran/BLAS scale or result descriptors) are scalar-like host parameters.
+    descs = {
+        name: sdfg.arrays[name]
+        for name in arrays
+        if not (
+            isinstance(sdfg.arrays[name], data.Scalar)
+            or (isinstance(sdfg.arrays[name], data.Array) and sdfg.arrays[name].total_size == 1)
+        )
+    }
     on_gpu = [n for n, d in descs.items() if d.storage == dtypes.StorageType.GPU_Global]
     on_host = [n for n, d in descs.items() if d.storage not in dtypes.GPU_KERNEL_ACCESSIBLE_STORAGES]
     if on_gpu and on_host:

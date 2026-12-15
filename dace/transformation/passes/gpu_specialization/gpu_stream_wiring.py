@@ -25,6 +25,7 @@ from dace.transformation.passes.gpu_specialization.gpu_stream_scheduling import 
 from dace.transformation.passes.gpu_specialization.helpers.gpu_helpers import (
     GPU_STREAM_ARRAY,
     STREAM_CONNECTOR,
+    enclosing_host_scopes,
     enclosing_map_chain,
     has_stream_connector,
     is_gpu_relevant_node,
@@ -62,9 +63,11 @@ class GPUStreamWiring(ppl.Pass):
             return None
         assignments = persisted_stream_assignments(sdfg)
         num_streams = max(assignments.values(), default=-1) + 1
+        if num_streams == 0:
+            return 0
 
         allocate_stream_array(sdfg, num_streams)
-        wire_stream_connectors(sdfg, assignments)
+        wire_stream_connectors(sdfg, assignments, num_streams)
         self.strategy.insert_syncs(sdfg, assignments)
         return num_streams
 
@@ -165,18 +168,22 @@ def wire_stream_into_parent(level: SDFG, num_streams: int):
     )
 
 
-def wire_stream_connectors(sdfg: SDFG, assignments: dict[Node, int]):
-    """Connects each consumer to ``gpu_streams[i]``: a chain per stream, through ``Sequential`` scopes."""
+def wire_stream_connectors(sdfg: SDFG, assignments: dict[Node, int], num_streams: int | None = None):
+    """Connects each consumer to ``gpu_streams[i]``: a chain per stream, through host scopes."""
+    if num_streams is None:
+        num_streams = max(assignments.values(), default=-1) + 1
     for sub_sdfg in sdfg.all_sdfgs_recursive():
         if is_inside_gpu_device_kernel(sub_sdfg):
             continue
         for state in sub_sdfg.states():
-            connect_streams_in_state(state, assignments)
+            connect_streams_in_state(state, assignments, num_streams)
 
 
-def connect_streams_in_state(state: SDFGState, assignments: dict[Node, int]):
+def connect_streams_in_state(state: SDFGState, assignments: dict[Node, int], num_streams: int | None = None):
     """Chains the host-level stream consumers and assigned library nodes of ``state``, one chain per stream, in
     topological order."""
+    if num_streams is None:
+        num_streams = max(assignments.values(), default=-1) + 1
     topo_index: dict[Node, int] = {
         n: i for i, n in enumerate(dfs_topological_sort(state, sources=state.source_nodes()))
     }
@@ -194,10 +201,10 @@ def connect_streams_in_state(state: SDFGState, assignments: dict[Node, int]):
 
     for stream_id, stream_users in per_stream.items():
         stream_users.sort(key=lambda n: topo_index[n])
-        build_chain(state, stream_id, stream_users)
+        build_chain(state, stream_id, stream_users, num_streams)
 
 
-def build_chain(state: SDFGState, stream_id: int, stream_users: list[Node]):
+def build_chain(state: SDFGState, stream_id: int, stream_users: list[Node], num_streams: int = 1):
     """Connect the consumers of stream ``stream_id``, in topological order, through ``gpu_streams`` access nodes.
 
     Each consumer reads ``gpu_streams[stream_id]``, and its exit writes a new ``gpu_streams`` access node that the next
@@ -216,9 +223,9 @@ def build_chain(state: SDFGState, stream_id: int, stream_users: list[Node]):
 
         entry.add_in_connector(in_conn, dtypes.gpuStream_t)
 
-        scope_chain = enclosing_map_chain(state, entry, dtypes.ScheduleType.Sequential)
+        scope_chain = enclosing_host_scopes(state, entry)
         if scope_chain:
-            thread_stream_through_seq_scope(state, scope_chain, entry, in_conn, accessed_slot)
+            thread_stream_through_seq_scope(state, scope_chain, entry, in_conn, accessed_slot, num_streams)
             continue
 
         prev_access = link_top_level_consumer(state, entry, exit_, in_conn, accessed_slot, prev_access)
@@ -243,25 +250,27 @@ def link_top_level_consumer(
 
 def thread_stream_through_seq_scope(
     state: SDFGState,
-    scope_chain: list[nodes.MapEntry],
+    scope_chain: list[nodes.EntryNode],
     target: Node,
     target_conn: str,
     accessed_slot: str,
+    num_streams: int = 1,
 ):
-    """Threads ``gpu_streams[i]`` through the maps of ``scope_chain``, outermost first, into ``target``; a map
+    """Threads ``gpu_streams`` through the host scopes of ``scope_chain``, outermost first, into ``target``; a scope
     already threaded is reused."""
     in_conn = f"IN_{STREAM_CONNECTOR}"
     out_conn = f"OUT_{STREAM_CONNECTOR}"
+    outer_memlet = f"{GPU_STREAM_ARRAY}[0:{num_streams}]" if num_streams > 1 else accessed_slot
     outermost = scope_chain[0]
     outermost.add_in_connector(in_conn)
     outermost.add_out_connector(out_conn)
     if not any(e.dst_conn == in_conn for e in state.in_edges(outermost)):
-        state.add_edge(state.add_access(GPU_STREAM_ARRAY), None, outermost, in_conn, Memlet(accessed_slot))
+        state.add_edge(state.add_access(GPU_STREAM_ARRAY), None, outermost, in_conn, Memlet(outer_memlet))
     for outer, inner in zip(scope_chain, scope_chain[1:]):
         inner.add_in_connector(in_conn)
         inner.add_out_connector(out_conn)
         if not any(e.dst_conn == in_conn for e in state.in_edges(inner)):
-            state.add_edge(outer, out_conn, inner, in_conn, Memlet(accessed_slot))
+            state.add_edge(outer, out_conn, inner, in_conn, Memlet(outer_memlet))
     state.add_edge(scope_chain[-1], out_conn, target, target_conn, Memlet(accessed_slot))
 
 

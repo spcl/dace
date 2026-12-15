@@ -228,6 +228,84 @@ def test_persistent_kernel_is_gpu():
     assert classify_state_top_level(state) == NodeKind.GPU
 
 
+def test_diamond_cpu_to_gpu_splits_independent_of_edge_order():
+    """A ``[CPU, GPU]`` diamond with two parallel CPU->GPU branches splits into pure CPU and GPU states."""
+    sdfg = dace.SDFG("diamond_split")
+    for name in ("A", "B1", "B2", "C"):
+        sdfg.add_array(name, [4], dace.float64, storage=dace.dtypes.StorageType.CPU_Pinned)
+    state = sdfg.add_state("s", is_start_block=True)
+    a = state.add_read("A")
+    c = state.add_write("C")
+    for idx, mid in enumerate(("B1", "B2")):
+        t = state.add_tasklet(f"cpu{idx}", {"x": dace.float64}, {"y": dace.float64}, "y = x + 1")
+        b = state.add_access(mid)
+        state.add_edge(a, None, t, "x", dace.Memlet("A[0]"))
+        state.add_edge(t, "y", b, None, dace.Memlet(f"{mid}[0]"))
+        state.add_mapped_tasklet(
+            f"gpu{idx}", {"i": "0:4"}, {"x": dace.Memlet(f"{mid}[i]")}, "y = x * 2",
+            {"y": dace.Memlet("C[i]")}, schedule=dace.ScheduleType.GPU_Device,
+            input_nodes={mid: b}, output_nodes={"C": c}, external_edges=True,
+        )
+
+    assert SplitStateByGPUClass().apply_pass(sdfg, {}) == {"states_split": 1}
+    sdfg.validate()
+    assert _state_kinds_in_topological_order(sdfg) == [NodeKind.CPU, NodeKind.GPU]
+
+
+def test_parallel_cpu_branch_placement_is_independent_of_edge_order():
+    """Swapping edge order on a parallel CPU branch produces identical split classes."""
+    results = []
+    for reverse_edges in (False, True):
+        sdfg = dace.SDFG(f"parallel_cpu_{reverse_edges}")
+        for name in ("A", "B", "C", "X", "Y", "Z"):
+            sdfg.add_array(name, [4], dace.float64, storage=dace.dtypes.StorageType.CPU_Pinned)
+        s = sdfg.add_state("mixed", is_start_block=True)
+        c1 = s.add_tasklet("cpu1", {"i": dace.float64}, {"ob": dace.float64, "ox": dace.float64}, "ob = i; ox = i")
+        s.add_edge(s.add_read("A"), None, c1, "i", dace.Memlet("A[0]"))
+        b_node, x_node = s.add_access("B"), s.add_access("X")
+        pairs = [("ox", x_node, "X[0]"), ("ob", b_node, "B[0]")] if reverse_edges else [("ob", b_node, "B[0]"), ("ox", x_node, "X[0]")]
+        for conn, dst, mem in pairs:
+            s.add_edge(c1, conn, dst, None, dace.Memlet(mem))
+        c_node = s.add_access("C")
+        s.add_mapped_tasklet(
+            "gm", {"i": "0:4"}, {"ib": dace.Memlet("B[i]")}, "oc = ib", {"oc": dace.Memlet("C[i]")},
+            schedule=dace.ScheduleType.GPU_Device, input_nodes={"B": b_node}, output_nodes={"C": c_node}, external_edges=True,
+        )
+        cmid = s.add_tasklet("cpu_mid", {"ix": dace.float64}, {"oy": dace.float64}, "oy = ix")
+        y_node = s.add_access("Y")
+        s.add_edge(x_node, None, cmid, "ix", dace.Memlet("X[0]"))
+        s.add_edge(cmid, "oy", y_node, None, dace.Memlet("Y[0]"))
+        c2 = s.add_tasklet("cpu2", {"ic": dace.float64, "iy": dace.float64}, {"oz": dace.float64}, "oz = ic + iy")
+        s.add_edge(c_node, None, c2, "ic", dace.Memlet("C[0]"))
+        s.add_edge(y_node, None, c2, "iy", dace.Memlet("Y[0]"))
+        s.add_edge(c2, "oz", s.add_write("Z"), None, dace.Memlet("Z[0]"))
+        assert SplitStateByGPUClass().apply_pass(sdfg, {}) == {"states_split": 1}
+        sdfg.validate()
+        results.append(
+            [
+                (classify_state_top_level(st), sorted(n.label for n in st.nodes() if isinstance(n, dace.nodes.Tasklet)))
+                for st in dace.sdfg.utils.dfs_topological_sort(sdfg)
+            ]
+        )
+    assert results[0] == results[1]
+
+
+def test_library_node_on_gpu_arrays_with_host_length_one_array_is_gpu():
+    """A host length-1 array (e.g. Fortran/BLAS result or scale) does not trigger mixed-storage rejection."""
+    sdfg = dace.SDFG("dot_len1_host")
+    gpu = dace.dtypes.StorageType.GPU_Global
+    sdfg.add_array("x", [16], dace.float64, storage=gpu)
+    sdfg.add_array("y", [16], dace.float64, storage=gpu)
+    sdfg.add_array("r", [1], dace.float64, storage=dace.dtypes.StorageType.CPU_Heap)
+    state = sdfg.add_state("s")
+    dot = Dot("dot")
+    state.add_node(dot)
+    state.add_edge(state.add_read("x"), None, dot, "_x", dace.Memlet("x[0:16]"))
+    state.add_edge(state.add_read("y"), None, dot, "_y", dace.Memlet("y[0:16]"))
+    state.add_edge(dot, "_result", state.add_write("r"), None, dace.Memlet("r[0]"))
+    assert classify_state_top_level(state) == NodeKind.GPU
+
+
 if __name__ == "__main__":
     test_cpu_suffix_chain_splits_into_two_states()
     test_cpu_prefix_and_suffix_chain_splits_into_three_states()
@@ -238,3 +316,6 @@ if __name__ == "__main__":
     test_library_node_on_host_arrays_is_cpu()
     test_library_node_mixing_host_and_gpu_arrays_raises()
     test_persistent_kernel_is_gpu()
+    test_diamond_cpu_to_gpu_splits_independent_of_edge_order()
+    test_parallel_cpu_branch_placement_is_independent_of_edge_order()
+    test_library_node_on_gpu_arrays_with_host_length_one_array_is_gpu()

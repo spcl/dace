@@ -10,6 +10,7 @@ from dace.libraries.blas.nodes.matmul import MatMul
 from dace.libraries.linalg.nodes.cholesky import Cholesky
 from dace.libraries.standard.nodes.copy import CopyLibraryNode
 from dace.libraries.standard.nodes.fill import FillLibraryNode
+from dace.libraries.standard.nodes.sync import Sync
 from dace.transformation.interstate import StateFusionExtended
 from dace.transformation.pass_pipeline import Pipeline
 from dace.transformation.passes.gpu_specialization.gpu_stream_pipeline import GPUStreamPipeline
@@ -340,11 +341,14 @@ def test_libnode_expansion_propagates_stream_to_child_libnode():
     assert isinstance(matmul_stream_in[0].src, dace.nodes.AccessNode)
     assert matmul_stream_in[0].src.data == GPU_STREAM_ARRAY
 
+    # Per-component scheduling also inserts a state-end Sync after the unexpanded GPU library node.
+    assert len(stream_syncs(state)) == 1
+
     # Expand exactly one level so MatMul -> Gemm (via SpecializeMatMul).
     matmul.expand(state)
 
-    # Find the child library node that replaced MatMul.
-    children = [n for n in state.nodes() if isinstance(n, dace.nodes.LibraryNode)]
+    # Find the child library node that replaced MatMul (excluding the state-end Sync).
+    children = [n for n in state.nodes() if isinstance(n, dace.nodes.LibraryNode) and not isinstance(n, Sync)]
     assert len(children) == 1, f"Expected exactly one child library node after MatMul.specialize, got {len(children)}"
     child = children[0]
     assert type(child).__name__.endswith("Gemm"), f"Expected Gemm-family child, got {type(child).__name__}"

@@ -23,6 +23,7 @@ from dace.sdfg import nodes
 from dace.sdfg.graph import NodeT
 from dace.sdfg.nodes import Node
 from dace.sdfg.state import AbstractControlFlowRegion, BreakBlock, ContinueBlock, LoopRegion, ReturnBlock
+from dace.sdfg.utils import dfs_topological_sort
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation import transformation
 from dace.transformation.passes.gpu_specialization.helpers.gpu_helpers import (
@@ -34,6 +35,7 @@ from dace.transformation.passes.gpu_specialization.helpers.gpu_helpers import (
     fold_kinds,
     in_scope_of,
     is_already_lowered_gpu_runtime_call,
+    is_gpu_array_libnode,
     is_gpu_copy_or_fill_libnode,
     is_gpu_relevant_node,
     is_stream_wiring_applied,
@@ -234,6 +236,7 @@ def edge_needs_state_end_sync(edge, state: SDFGState) -> bool:
         # The kernel may write ``GPU_Global`` or host memory it can address (``CPU_Pinned``)
         or (is_gpu_device_exit(src) and isinstance(dst, nodes.AccessNode) and not edge.data.is_empty())
         or (is_gpu_copy_or_fill_libnode(src, state.sdfg, state) and STREAM_CONNECTOR in src.in_connectors)
+        or (is_gpu_array_libnode(src, state.sdfg, state) and STREAM_CONNECTOR in src.in_connectors)
         or is_already_lowered_gpu_runtime_call(src)
     )
 
@@ -285,19 +288,63 @@ def arrays_accessed(blocks) -> OrderedSet:
     return out
 
 
-def unsynced_gpu_predecessors(region, block, sync_states) -> list[Any]:
-    """GPU blocks that reach ``block`` in ``region`` without passing a sync state."""
+def unsynced_gpu_predecessors(region, block, sync_states, synced_edges=None) -> list[Any]:
+    """GPU blocks that reach ``block`` in ``region`` without passing a sync state, a ``synced_edges`` edge, or a
+    ``MIXED`` block (which synchronizes its own GPU work internally)."""
     seen, pending, found = {block}, [block], []
     while pending:
         for edge in region.in_edges(pending.pop()):
+            if synced_edges and edge in synced_edges:
+                continue
             src = edge.src
             if src in seen or src in sync_states:
                 continue
             seen.add(src)
+            kind = classify_root_block(src)
+            if kind == NodeKind.MIXED:
+                continue
             pending.append(src)
-            if classify_root_block(src) == NodeKind.GPU:
+            if kind == NodeKind.GPU:
                 found.append(src)
     return found
+
+
+def _prepend_sync_state(parent_region, block) -> SDFGState:
+    """Inserts a sync state as the predecessor (and start block, if ``block`` had no in-edges) of ``block``."""
+    sync_state = make_state_end_sync_state(parent_region, label_hint=block.label)
+    is_start = parent_region.start_block is block
+    parent_region.add_edge(sync_state, block, dace.InterstateEdge())
+    if is_start:
+        parent_region.start_block = parent_region.node_id(sync_state)
+    return sync_state
+
+
+def _loop_continue_blocks(loop: LoopRegion) -> list[tuple[AbstractControlFlowRegion, ContinueBlock]]:
+    """Every ``(parent_region, ContinueBlock)`` targeting ``loop`` (walking into conditionals, stopping at inner loops)."""
+    found: list[tuple[AbstractControlFlowRegion, ContinueBlock]] = []
+
+    def walk(region: AbstractControlFlowRegion) -> None:
+        for block in list(region.nodes()):
+            if isinstance(block, ContinueBlock):
+                found.append((region, block))
+            elif isinstance(block, AbstractControlFlowRegion) and not isinstance(block, LoopRegion):
+                walk(block)
+
+    walk(loop)
+    return found
+
+
+def _pending_gpu_before_nested(region: AbstractControlFlowRegion, block, root: SDFG, sync_states) -> list[Any]:
+    """Unsynchronized GPU blocks reaching ``block`` inside ``region``, climbing through enclosing regions up to ``root``."""
+    pending: list[Any] = []
+    cur_reg, cur_blk = region, block
+    while True:
+        pending.extend(unsynced_gpu_predecessors(cur_reg, cur_blk, sync_states))
+        if cur_reg is root:
+            break
+        cur_blk = cur_reg
+        cur_reg = cur_reg.parent_graph
+    return pending
 
 
 def collect_gpu_written_arrays(sdfg: SDFG) -> OrderedSet:
@@ -458,18 +505,24 @@ class AutoGPUStreamScheduler(GPUStreamSchedulingStrategy):
         """
         gpu_written = self._gpu_written if level is root else collect_gpu_written_arrays(level)
         edges_to_splice: list[tuple[AbstractControlFlowRegion, Any]] = []
+        synced_edges: set[Any] = set()
         sync_states: OrderedSet[SDFGState] = OrderedSet()
         for region in level.all_control_flow_regions(recursive=True):
             if region.sdfg is not level:
                 continue  # a deeper SDFG is a level of its own, or device code
-            for edge in list(region.edges()):
+            starts = [region.start_block] if region.start_block is not None and region.start_block in region.nodes() else None
+            ordered_nodes = list(dfs_topological_sort(region, sources=starts))
+            ordered_edges = [e for n in ordered_nodes for e in region.out_edges(n)]
+            seen_edges = set(ordered_edges)
+            ordered_edges.extend(e for e in region.edges() if e not in seen_edges)
+            for edge in ordered_edges:
                 src, dst = edge.src, edge.dst
                 host_read = iedge_reads_gpu_array(edge.data, level, gpu_written) or meta_reads_gpu_written(
                     dst, level, gpu_written
                 )
                 if self.block_kind(src) != NodeKind.GPU:
                     # GPU work queued before a host block is still in flight: wait before the first host access
-                    pending = unsynced_gpu_predecessors(region, src, set())
+                    pending = unsynced_gpu_predecessors(region, src, set(), synced_edges)
                     if pending and (
                         host_read
                         or (
@@ -481,6 +534,7 @@ class AutoGPUStreamScheduler(GPUStreamSchedulingStrategy):
                         )
                     ):
                         edges_to_splice.append((region, edge))
+                        synced_edges.add(edge)
                     continue
                 # GPU -> host: only if the host reads GPU output or overwrites data queued GPU work touches
                 dst_kind = self.block_kind(dst)
@@ -491,11 +545,12 @@ class AutoGPUStreamScheduler(GPUStreamSchedulingStrategy):
                     host_read
                     or block_reads_gpu_written(dst, gpu_written)
                     or block_writes_gpu_accessed(
-                        dst, arrays_accessed([src, *unsynced_gpu_predecessors(region, src, set())])
+                        dst, arrays_accessed([src, *unsynced_gpu_predecessors(region, src, set(), synced_edges)])
                     )
                 ):
                     continue
                 edges_to_splice.append((region, edge))
+                synced_edges.add(edge)
 
         # The host evaluates a GPU loop's condition and update after each iteration's GPU work
         for loop in level.all_control_flow_regions(recursive=True):
@@ -504,12 +559,18 @@ class AutoGPUStreamScheduler(GPUStreamSchedulingStrategy):
             if not meta_reads_gpu_written(loop, level, gpu_written):
                 continue
             for block in list(loop.nodes()):
-                if loop.out_degree(block) > 0 or isinstance(block, (BreakBlock, ReturnBlock)):
+                if loop.out_degree(block) > 0 or isinstance(block, (BreakBlock, ContinueBlock, ReturnBlock)):
                     continue
-                if isinstance(block, ContinueBlock):
-                    edges_to_splice.extend((loop, edge) for edge in loop.in_edges(block))
+                sync_states.add(append_program_end_sync_state(loop, block))
+            for parent_reg, cont in _loop_continue_blocks(loop):
+                in_edges = list(parent_reg.in_edges(cont))
+                if in_edges:
+                    for edge in in_edges:
+                        if edge not in synced_edges:
+                            edges_to_splice.append((parent_reg, edge))
+                            synced_edges.add(edge)
                 else:
-                    sync_states.add(append_program_end_sync_state(loop, block))
+                    sync_states.add(_prepend_sync_state(parent_reg, cont))
 
         return sync_states | OrderedSet(splice_sync_state_on_edge(region, edge) for region, edge in edges_to_splice)
 
@@ -525,6 +586,7 @@ class AutoGPUStreamScheduler(GPUStreamSchedulingStrategy):
         non-transient host array (the caller reads it), or if ``compiler.cuda.synchronize_on_exit`` asks for
         synchronous SDFG calls.
         """
+        sync_on_exit = Config.get_bool("compiler", "cuda", "synchronize_on_exit")
         for block in list(sdfg.nodes()):
             if sdfg.out_degree(block) > 0:
                 continue
@@ -533,8 +595,35 @@ class AutoGPUStreamScheduler(GPUStreamSchedulingStrategy):
             if not pending:
                 continue
             host_visible = any(sink_writes_host_visible_output(state) for b in pending for state in block_states(b))
-            if host_visible or Config.get_bool("compiler", "cuda", "synchronize_on_exit"):
-                append_program_end_sync_state(sdfg, block)
+            if host_visible or sync_on_exit:
+                if isinstance(block, ReturnBlock):
+                    in_edges = list(sdfg.in_edges(block))
+                    if in_edges:
+                        for edge in in_edges:
+                            splice_sync_state_on_edge(sdfg, edge)
+                    else:
+                        _prepend_sync_state(sdfg, block)
+                else:
+                    append_program_end_sync_state(sdfg, block)
+
+        # Early ReturnBlocks inside nested control-flow regions bypass root sinks and return directly to the caller
+        for region in sdfg.all_control_flow_regions(recursive=True):
+            if region is sdfg or region.sdfg is not sdfg:
+                continue
+            for block in list(region.nodes()):
+                if not isinstance(block, ReturnBlock):
+                    continue
+                pending = _pending_gpu_before_nested(region, block, sdfg, sync_states)
+                if not pending:
+                    continue
+                host_visible = any(sink_writes_host_visible_output(state) for b in pending for state in block_states(b))
+                if host_visible or sync_on_exit:
+                    in_edges = list(region.in_edges(block))
+                    if in_edges:
+                        for edge in in_edges:
+                            splice_sync_state_on_edge(region, edge)
+                    else:
+                        _prepend_sync_state(region, block)
 
 
 def per_state_stream_scheduler() -> PerComponentGPUStreamScheduler:
