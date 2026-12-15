@@ -6,6 +6,8 @@ A ``GPU_Device`` map over a batch of small matrices holds the node; the in-kerne
 every matrix of the batch with NumPy / SciPy.
 """
 
+import functools
+
 import numpy as np
 import pytest
 
@@ -14,7 +16,7 @@ from dace import dtypes
 from dace.codegen import common
 from dace.libraries.lapack import Getrf, GetrfNoPivot, Getri, Getrs, Potrf, Syevd
 from dace.libraries.lapack.block import BLOCK_LAPACK
-from dace.libraries.linalg import Cholesky, Eigh, Inv, Solve
+from dace.libraries.linalg import LU, Cholesky, Eigh, Inv, LUSolve, Solve, TriangularSolve
 from dace.libraries.standard.block_reduce import (
     gpu_block_implementation,
     in_kernel_block_implementation,
@@ -164,6 +166,44 @@ def kernel_eigh(dtype: dace.typeclass):
     )
 
 
+def kernel_lu(dtype: dace.typeclass):
+    node = LU("lu")
+    return node, batched_kernel(
+        node,
+        {"A": ([N, N], dtype), "LU": ([N, N], dtype), "piv": ([N], dace.int32)},
+        {"_a": mat("A")},
+        {"_lu": mat("LU"), "_piv": vec("piv")},
+    )
+
+
+def kernel_lu_solve(dtype: dace.typeclass, trans: int = 0):
+    node = LUSolve("lu_solve", trans=trans)
+    return node, batched_kernel(
+        node,
+        {"LU": ([N, N], dtype), "piv": ([N], dace.int32), "B": ([N, RHS], dtype), "X": ([N, RHS], dtype)},
+        {"_lu": mat("LU"), "_piv": vec("piv"), "_b": f"B[b, 0:{N}, 0:{RHS}]"},
+        {"_x": f"X[b, 0:{N}, 0:{RHS}]"},
+    )
+
+
+def kernel_triangular_solve(dtype: dace.typeclass, lower: bool = False, trans: int = 0, unit_diagonal: bool = False):
+    node = TriangularSolve("trsm", lower=lower, trans=trans, unit_diagonal=unit_diagonal)
+    return node, batched_kernel(
+        node,
+        {"A": ([N, N], dtype), "B": ([N, RHS], dtype), "X": ([N, RHS], dtype)},
+        {"_a": mat("A"), "_b": f"B[b, 0:{N}, 0:{RHS}]"},
+        {"_x": f"X[b, 0:{N}, 0:{RHS}]"},
+    )
+
+
+#: ``kernel_triangular_solve`` flags by the kernel name that carries them: ``(lower, trans, unit_diagonal)``.
+TRIANGULAR_SOLVES = {
+    "trsm_upper": (False, 0, False),
+    "trsm_lower_trans": (True, 1, False),
+    "trsm_upper_unit": (False, 0, True),
+    "trsm_lower_unit_trans": (True, 1, True),
+}
+
 KERNELS = {
     "getrf": (kernel_getrf, "dace::block_lapack::getrf("),
     "getrf_nopivot": (kernel_getrf_nopivot, "dace::block_lapack::getrf_nopivot("),
@@ -175,6 +215,12 @@ KERNELS = {
     "inv": (kernel_inv, "dace::block_lapack::getri("),
     "solve": (kernel_solve, "dace::block_lapack::getrs("),
     "eigh": (kernel_eigh, "dace::block_lapack::syevj("),
+    "lu": (kernel_lu, "dace::block_lapack::getrf("),
+    "lu_solve": (kernel_lu_solve, "dace::block_lapack::getrs("),
+    **{
+        name: (functools.partial(kernel_triangular_solve, lower=lo, trans=tr, unit_diagonal=un), "block_lapack::trsm(")
+        for name, (lo, tr, un) in TRIANGULAR_SOLVES.items()
+    },
 }
 
 
@@ -213,6 +259,25 @@ def test_a_symbolic_order_refuses_the_shared_scratch_lowerings():
         {"_xout": "A[b, 0:n, 0:n]", "_ipiv": "piv[b, 0:n]", "_res": "info[b]"},
     )
     assert gpu_block_implementation(getrf, state, sdfg) == BLOCK_LAPACK
+
+
+def test_lu_solve_refuses_the_transposed_solves_and_a_symbolic_order():
+    node, (sdfg, state) = kernel_lu_solve(dace.float64, trans=1)
+    assert gpu_block_implementation(node, state, sdfg) is None
+    n = dace.symbol("n")
+    node = LUSolve("lu_solve")
+    sdfg, state = batched_kernel(
+        node,
+        {
+            "LU": ([n, n], dace.float64),
+            "piv": ([n], dace.int32),
+            "B": ([n, RHS], dace.float64),
+            "X": ([n, RHS], dace.float64),
+        },
+        {"_lu": "LU[b, 0:n, 0:n]", "_piv": "piv[b, 0:n]", "_b": f"B[b, 0:n, 0:{RHS}]"},
+        {"_x": f"X[b, 0:n, 0:{RHS}]"},
+    )
+    assert gpu_block_implementation(node, state, sdfg) is None
 
 
 def test_a_complex_matrix_refuses_the_block_lowering():
@@ -409,6 +474,46 @@ def test_solve_in_a_kernel_matches_numpy(dtype):
 
 @pytest.mark.gpu
 @pytest.mark.parametrize("dtype", DTYPES)
+def test_lu_in_a_kernel_matches_scipy(dtype):
+    a = random_batch(np.random.default_rng(12), (N, N), dtype)
+    out = run("lu", dtype, A=a, LU=np.zeros_like(a), piv=np.zeros((BATCH, N), np.int32))
+    lu, piv = lu_factors(a.astype(np.float64))
+    np.testing.assert_array_equal(out["piv"], piv - 1)
+    np.testing.assert_allclose(out["LU"], lu, **tolerance(dtype))
+
+
+@pytest.mark.gpu
+@pytest.mark.parametrize("dtype", DTYPES)
+def test_lu_solve_in_a_kernel_matches_numpy_solve(dtype):
+    rng = np.random.default_rng(13)
+    a, b = random_batch(rng, (N, N), np.float64), random_batch(rng, (N, RHS), dtype)
+    lu, piv = lu_factors(a)
+    out = run("lu_solve", dtype, LU=lu.astype(dtype), piv=piv - 1, B=b, X=np.zeros_like(b))
+    np.testing.assert_allclose(out["X"], np.linalg.solve(a, b.astype(np.float64)), **tolerance(dtype))
+
+
+@pytest.mark.gpu
+@pytest.mark.parametrize("name", list(TRIANGULAR_SOLVES))
+@pytest.mark.parametrize("dtype", DTYPES)
+def test_triangular_solve_in_a_kernel_matches_scipy(name: str, dtype):
+    import scipy.linalg
+
+    lower, trans, unit = TRIANGULAR_SOLVES[name]
+    rng = np.random.default_rng(14)
+    a = (random_batch(rng, (N, N), np.float64) + 4 * N * np.eye(N)).astype(dtype)
+    b = random_batch(rng, (N, RHS), dtype)
+    out = run(name, dtype, A=a, B=b, X=np.zeros_like(b))
+    expected = [
+        scipy.linalg.solve_triangular(
+            m.astype(np.float64), r.astype(np.float64), trans=trans, lower=lower, unit_diagonal=unit
+        )
+        for m, r in zip(a, b)
+    ]
+    np.testing.assert_allclose(out["X"], np.stack(expected), **tolerance(dtype))
+
+
+@pytest.mark.gpu
+@pytest.mark.parametrize("dtype", DTYPES)
 def test_eigh_in_a_kernel_matches_numpy(dtype):
     a = symmetric_batch(np.random.default_rng(10), dtype)
     out = run("eigh", dtype, A=a, w=np.zeros((BATCH, N), dtype), V=np.zeros_like(a))
@@ -421,6 +526,7 @@ if __name__ == "__main__":
     for kernel in KERNELS:
         test_an_in_kernel_lapack_node_lowers_to_one_thread_block(kernel)
     test_a_symbolic_order_refuses_the_shared_scratch_lowerings()
+    test_lu_solve_refuses_the_transposed_solves_and_a_symbolic_order()
     test_a_complex_matrix_refuses_the_block_lowering()
     test_getri_on_the_device_solves_against_an_identity()
     test_getri_on_the_device_matches_numpy_inv()

@@ -25,6 +25,8 @@ from dace.codegen.common import sym2cpp
 from dace.libraries import hip_dialect
 from dace.libraries.blas import blas_helpers
 from dace.libraries.blas import environments as blas_environments
+from dace.libraries.lapack import block as lapack_block
+from dace.libraries.lapack.block import BLOCK_LAPACK, ExpandLapackBlock
 from dace.libraries.linalg.nodes.solve import restride
 from dace.transformation.transformation import ExpandTransformation
 
@@ -224,6 +226,24 @@ ExpandTriangularSolveHipBLAS = hip_dialect.hip_expansion(
 )
 
 
+@dace.library.expansion
+class ExpandTriangularSolveBlock(ExpandLapackBlock):
+    """In-kernel ``op(A) x = b`` by one thread block (``block_lapack::trsm``): ``x = b``, then one substitution step per
+    row of ``A``, whose update the lanes share across rows and right-hand sides. Real types only; it needs no scratch,
+    so any order is taken."""
+
+    matrix = "_a"
+
+    @classmethod
+    def body(cls, node, ops, uid):
+        return (
+            lapack_block.copy_code(ops, "_b", "_x")
+            + f"dace::block_lapack::trsm({lapack_block.mat(ops, '_a', True)}, {lapack_block.order(ops, '_a')}, "
+            + f"{str(node.lower).lower()}, {str(node.trans != 0).lower()}, {str(node.unit_diagonal).lower()}, {lapack_block.mat(ops, '_x')}, "
+            + f"{lapack_block.columns(ops, '_b')});\n"
+        )
+
+
 @dace.library.node
 class TriangularSolve(dace.sdfg.nodes.LibraryNode):
     """``x = op(A)^-1 b`` for a triangular ``A`` (the module docstring)."""
@@ -233,6 +253,7 @@ class TriangularSolve(dace.sdfg.nodes.LibraryNode):
         "OpenBLAS": ExpandTriangularSolveOpenBLAS,
         "cuBLAS": ExpandTriangularSolveCuBLAS,
         "hipBLAS": ExpandTriangularSolveHipBLAS,
+        BLOCK_LAPACK: ExpandTriangularSolveBlock,
     }
     default_implementation = "pure"
     matrix_connectors: tuple[str, ...] = ()

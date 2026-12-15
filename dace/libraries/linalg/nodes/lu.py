@@ -25,6 +25,8 @@ import dace.sdfg.nodes
 from dace import SDFG, Memlet, SDFGState, dtypes
 from dace.libraries.blas import blas_helpers
 from dace.libraries.lapack import Getrf, Getrs
+from dace.libraries.lapack import block as lapack_block
+from dace.libraries.lapack.block import BLOCK_LAPACK, ExpandLapackBlock
 from dace.libraries.linalg.nodes.solve import GPU_SOLVERS, SOLVER_BLAS, restride
 from dace.libraries.linalg.nodes.transpose import Transpose
 from dace.libraries.standard.helper import (
@@ -308,6 +310,58 @@ class LibraryLUSolve(ExpandTransformation):
         return lu_solve_sdfg(node, state, sdfg, cls.implementation)
 
 
+@dace.library.expansion
+class ExpandLUBlock(ExpandLapackBlock):
+    """In-kernel ``lu_factor`` by one thread block: ``block_lapack::getrf`` on a copy of ``a`` writes LAPACK's 1-based
+    pivots into ``piv``, which the lanes then shift to scipy's 0-based ones. It needs no scratch, so any size is taken."""
+
+    matrix = "_a"
+
+    @classmethod
+    def body(cls, node, ops, uid):
+        piv, stride = lapack_block.pointer("_piv", False), lapack_block.cpp(ops["_piv"].strides[0])
+        count = lapack_block.cpp(ops["_piv"].shape[0])
+        return (
+            lapack_block.copy_code(ops, "_a", "_lu")
+            + f"(void)dace::block_lapack::getrf({lapack_block.mat(ops, '_lu')}, {lapack_block.order(ops, '_a')}, "
+            + f"{lapack_block.columns(ops, '_a')}, {piv}, {stride});\n"
+            + f"for (long __i = threadIdx.x; __i < {count}; __i += blockDim.x) {piv}[__i * {stride}] -= 1;\n"
+            + "__syncthreads();\n"
+        )
+
+
+@dace.library.expansion
+class ExpandLUSolveBlock(ExpandLapackBlock):
+    """In-kernel ``lu_solve`` for ``trans=0`` by one thread block: ``x = b``, then ``block_lapack::getrs`` on a shared
+    copy of the pivots shifted to LAPACK's 1-based ones, so it needs a literal order."""
+
+    matrix = "_lu"
+
+    @classmethod
+    def scratch_bytes(cls, node, ops, n):
+        return 4 * n
+
+    @classmethod
+    def refusal(cls, node, state, sdfg):
+        if node.trans != 0:
+            return "the block getrs solves only op(A) = A"
+        return super().refusal(node, state, sdfg)
+
+    @classmethod
+    def body(cls, node, ops, uid):
+        n, size = lapack_block.order(ops, "_lu"), int(ops["_lu"].shape[0])
+        pivots = f"__lu_pivots_{uid}"
+        stride = lapack_block.cpp(ops["_piv"].strides[0])
+        return (
+            lapack_block.scratch_code("int", pivots, size)
+            + lapack_block.copy_code(ops, "_b", "_x")
+            + f"for (long __i = threadIdx.x; __i < {n}; __i += blockDim.x) {pivots}[__i] = {lapack_block.pointer('_piv', True)}[__i * {stride}] + 1;\n"
+            + "__syncthreads();\n"
+            + f"dace::block_lapack::getrs({lapack_block.mat(ops, '_lu', True)}, {n}, {pivots}, 1L, "
+            + f"{lapack_block.mat(ops, '_x')}, {lapack_block.columns(ops, '_b')});\n"
+        )
+
+
 #: The vendor implementations, as their ``Getrf`` / ``Getrs`` name them; the nested nodes link the libraries.
 VENDORS = ("OpenBLAS", "MKL", "cuSolverDn", "hipSolverDn")
 
@@ -316,7 +370,11 @@ VENDORS = ("OpenBLAS", "MKL", "cuSolverDn", "hipSolverDn")
 class LU(dace.sdfg.nodes.LibraryNode):
     """``lu, piv = scipy.linalg.lu_factor(a)`` (the module docstring)."""
 
-    implementations = {"pure": ExpandLUPure, **{v: library_expansion(LibraryLU, v, []) for v in VENDORS}}
+    implementations = {
+        "pure": ExpandLUPure,
+        **{v: library_expansion(LibraryLU, v, []) for v in VENDORS},
+        BLOCK_LAPACK: ExpandLUBlock,
+    }
     default_implementation = "pure"
     matrix_connectors: tuple[str, ...] = ()
 
@@ -337,7 +395,11 @@ class LU(dace.sdfg.nodes.LibraryNode):
 class LUSolve(dace.sdfg.nodes.LibraryNode):
     """``x = scipy.linalg.lu_solve((lu, piv), b, trans)`` (the module docstring)."""
 
-    implementations = {"pure": ExpandLUSolvePure, **{v: library_expansion(LibraryLUSolve, v, []) for v in VENDORS}}
+    implementations = {
+        "pure": ExpandLUSolvePure,
+        **{v: library_expansion(LibraryLUSolve, v, []) for v in VENDORS},
+        BLOCK_LAPACK: ExpandLUSolveBlock,
+    }
     default_implementation = "pure"
     matrix_connectors: tuple[str, ...] = ()
 

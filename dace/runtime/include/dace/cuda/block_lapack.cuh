@@ -125,6 +125,28 @@ __device__ void getrs(Mat<const T> a, long n, const int* ipiv, long sp, Mat<T> b
   }
 }
 
+//: ``B = op(A)^-1 B`` for a triangular ``n`` x ``n`` ``A`` (``?trsm``, left side, real types): ``lower`` names the stored
+//: triangle, ``transposed`` takes ``op(A) = A^T``, ``unit`` takes the diagonal as ones. ``B`` is ``n`` x ``nrhs``. Each
+//: substitution step divides one row of ``B``, then the lanes update the rows still to solve across every column.
+template <typename T>
+__device__ void trsm(Mat<const T> a, long n, bool lower, bool transposed, bool unit, Mat<T> b, long nrhs) {
+  const bool forward = lower != transposed;  // the triangle of op(A)
+  for (long step = 0; step < n; ++step) {
+    const long k = forward ? step : n - 1 - step;
+    if (!unit) {
+      const T d = a(k, k);
+      for (long c = threadIdx.x; c < nrhs; c += blockDim.x) b(k, c) = b(k, c) / d;
+      __syncthreads();
+    }
+    const long rows = forward ? n - k - 1 : k;
+    for (long e = threadIdx.x; e < rows * nrhs; e += blockDim.x) {
+      const long i = (forward ? k + 1 : 0) + e / nrhs, c = e % nrhs;
+      b(i, c) = b(i, c) - (transposed ? a(k, i) : a(i, k)) * b(k, c);
+    }
+    __syncthreads();
+  }
+}
+
 //: ``A^-1`` in place from ``getrf``'s factors and pivots (``?getri``): invert U, solve ``X L = U^-1``, then undo the
 //: interchanges as column swaps. Returns ``k + 1`` for a zero diagonal of U, and ``-1`` beyond the register bound.
 template <typename T>
