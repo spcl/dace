@@ -18,7 +18,8 @@ axis is read once for ``factor`` times more work (and a stage of it through shar
 over it). The coarsened parameter defaults to the outermost one that is not ``threadIdx.x`` (the last): its
 consecutive elements are a thread's, so the lanes of a wavefront still walk the unit-stride axis. ``factors``
 coarsens several parameters at once (``{"jk": 6, "jc": 2}``: a thread computes a 6 x 2 tile). A map of one parameter
-(by default), a kernel that already has thread-block maps, and a parameter the map does not have are left alone.
+(by default), a kernel that already has thread-block maps, and a parameter the map does not have are left alone;
+a parameter the caller names (``parameter`` or ``factors``) that no kernel coarsens raises instead.
 """
 
 from typing import Any
@@ -85,8 +86,10 @@ class CoarsenKernelThreads(ppl.Pass):
             if isinstance(node, nodes.MapEntry) and is_kernel(state, node)
         ]
         coarsened = {}
+        tiled = []
         for state, kernel in kernels:
             if xfh.gpu_map_has_explicit_threadblocks(state, kernel):
+                tiled.append(kernel)
                 continue
             chosen = self.choose(kernel)
             if not chosen:
@@ -94,6 +97,20 @@ class CoarsenKernelThreads(ppl.Pass):
             applied = self.coarsen(state, kernel, chosen)
             if applied:
                 coarsened[kernel.map.label] = applied
+        # A caller naming parameters asked for them: one no kernel coarsens is an error, never a silent no-op
+        requested = {p for p, f in self.factors.items() if f > 1} if self.factors else {self.parameter} - {""}
+        missing = sorted(requested - {p for applied in coarsened.values() for p in applied})
+        if missing and (self.factors or self.factor > 1):
+            listed = "; ".join(
+                f"{state.label}/{kernel.map.label}{kernel.map.params}"
+                + (" (already tiled into thread blocks)" if kernel in tiled else "")
+                for state, kernel in kernels
+            )
+            raise ValueError(
+                f"CoarsenKernelThreads coarsened no kernel along {missing}: no kernel has that parameter with an extent "
+                f"above one. Kernels: {listed or 'none'}. Coarsen before finalize_for_target tiles kernels into "
+                f"thread blocks."
+            )
         return coarsened or None
 
     def coarsen(self, state: SDFGState, kernel: nodes.MapEntry, factors: dict[str, int]) -> dict[str, int]:
