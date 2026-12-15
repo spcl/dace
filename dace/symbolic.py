@@ -1129,7 +1129,9 @@ def provably_equal(a: Any, b: Any) -> bool:
     same-named symbols are one instance. ``False`` means "not proven", not "different". Unlike :func:`same_value`,
     which compares structure only, this simplifies the difference, so ``2 * (N + 1)`` equals ``2 * N + 2``.
     """
-    a, b = equalize_symbols(pystr_to_symbolic(a), pystr_to_symbolic(b))
+    # A range extent may be a SymExpr: its main expression is the value
+    a, b = (x.expr if isinstance(x, SymExpr) else pystr_to_symbolic(x) for x in (a, b))
+    a, b = equalize_symbols(a, b)
     # Identical spellings need no simplification, the common case at every caller
     return a == b or bool(simplify(a - b) == 0)
 

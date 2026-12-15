@@ -23,3 +23,12 @@ def test_equal_lengths_still_compare():
 if __name__ == "__main__":
     test_a_literal_zero_or_negative_side_does_not_raise()
     test_equal_lengths_still_compare()
+
+
+# Reproducer: provably_equal raised AttributeError on a SymExpr range extent (column_lane_kernels.lane_axis,
+# block_private_scatter_test symbolic extent)
+def test_provably_equal_reads_a_symexpr_by_its_main_expression():
+    n = dace.symbol("N")
+    extent = symbolic.SymExpr(n + 1, n + 2)
+    assert symbolic.provably_equal(extent, n + 1)
+    assert not symbolic.provably_equal(extent, n + 2)
