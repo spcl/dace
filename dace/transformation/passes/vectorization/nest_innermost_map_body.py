@@ -28,7 +28,11 @@ from dace.transformation.passes.vectorization.utils.map_predicates import (
     get_single_nsdfg_inside_map,
     is_vectorizable_map,
 )
-from dace.transformation.passes.vectorization.utils.pass_invariants import assert_invariant, no_memlet_dim_mismatch
+from dace.transformation.passes.vectorization.utils.pass_invariants import (
+    assert_invariant,
+    map_body_wcr_violations,
+    no_memlet_dim_mismatch,
+)
 
 
 @properties.make_properties
@@ -207,16 +211,21 @@ class NestInnermostMapBodyIntoNSDFG(ppl.Pass):
             # a step-1 loop the tile emitter skips, so its reduction stays a per-iteration
             # boundary WCR (no in-body TileReduce fold).
             is_tail = n.map.label.endswith(SCALAR_TAIL_MARKER) or n.map.label.endswith(TILE_K1_TAIL_MARKER)
-            nested_bodies.append((nsdfg_node, is_tail))
+            nested_bodies.append((nsdfg_node, is_tail, n.map.label))
         nested = len(nested_bodies)
         if nested:
             # The WCR sink now flows from the NSDFG; interpose a private scalar (NormalizeWCR) so CPU
             # codegen emits the boundary WCR as an OpenMP reduction.
             NormalizeWCR().source_from_access_nodes(sdfg)
+        # A WCR no private scalar lifted (a pair accumulator) leaves its map scalar at the AssertNoBodyWCR gate, where the
+        # WCR on the inner body edge is the atomic accumulation: ``acc = acc <op> src`` there would be a racing store
+        unlifted = {label for _, label in map_body_wcr_violations(sdfg)}
+        if nested:
             # Rewrite the WCR ``nest_state_subgraph`` duplicated onto the inner body edge to ``acc = acc <op> src``
             # (foldable via TileReduce); the boundary WCR stays. Postamble tails keep it.
-            for nsdfg_node, is_tail in nested_bodies:
-                lower_reduction_wcr_in_body(nsdfg_node.sdfg, tiled=not is_tail)
+            for nsdfg_node, is_tail, label in nested_bodies:
+                if label not in unlifted:
+                    lower_reduction_wcr_in_body(nsdfg_node.sdfg, tiled=not is_tail)
 
         # Phase 3, flatten the body interior: the walker never descends into an NSDFG inside a body, so it
         # would tile around compute that runs once per tile (TSVC s4115/s4116). ExpandNestedSDFGInputs first,
@@ -237,7 +246,8 @@ class NestInnermostMapBodyIntoNSDFG(ppl.Pass):
                     # A body phase 2 did not nest (the map already held one NSDFG) or one that just inlined an inner
                     # body carries the No-View duplicate of its boundary reduction, which phase 2 never lowered.
                     is_tail = n.map.label.endswith(SCALAR_TAIL_MARKER) or n.map.label.endswith(TILE_K1_TAIL_MARKER)
-                    lower_reduction_wcr_in_body(node.sdfg, tiled=not is_tail)
+                    if n.map.label not in unlifted:
+                        lower_reduction_wcr_in_body(node.sdfg, tiled=not is_tail)
                     flattened += inlined
 
         assert_invariant(

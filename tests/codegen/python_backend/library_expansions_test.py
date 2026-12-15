@@ -335,11 +335,7 @@ def test_a_gpu_return_value_comes_back_as_a_cupy_array():
     assert isinstance(result, cupy.ndarray) and np.array_equal(result.get(), np.full(4, 3.0))
 
 
-@pytest.mark.gpu
-# Reproducer: Fix three Python and tile backend bugs and add two CuPy expansions (1aee258e3f)
-def test_a_dot_product_of_gpu_vectors_lands_in_a_one_element_gpu_array():
-    import cupy
-
+def gpu_dot_sdfg() -> dace.SDFG:
     sdfg = dace.SDFG("gpu_dot")
     for name, size in (("x", 8), ("y", 8), ("r", 1)):
         sdfg.add_array(name, [size], dace.float64, storage=dace.StorageType.GPU_Global)
@@ -349,12 +345,30 @@ def test_a_dot_product_of_gpu_vectors_lands_in_a_one_element_gpu_array():
     for name, conn in (("x", "_x"), ("y", "_y")):
         state.add_edge(state.add_read(name), None, node, conn, dace.Memlet.from_array(name, sdfg.arrays[name]))
     state.add_edge(node, "_result", state.add_write("r"), None, dace.Memlet("r[0]"))
+    return sdfg
+
+
+@pytest.mark.gpu
+# Reproducer: Fix three Python and tile backend bugs and add two CuPy expansions (1aee258e3f)
+def test_a_dot_product_of_gpu_vectors_lands_in_a_one_element_gpu_array():
+    import cupy
+
+    sdfg = gpu_dot_sdfg()
     x, y, r = rng_matrix(8), rng_matrix(8)[::-1].copy(), cupy.zeros(1)
 
     with python_backend():
         sdfg(x=cupy.asarray(x), y=cupy.asarray(y), r=r)
 
     assert np.isclose(r.get()[0], np.dot(x, y))
+
+
+# Reproducer: the one-lane tile of a dot stored through the scalar pointer ``r + 0``, which Triton 3.9 refuses for a tile
+# value ("Value argument cannot be block type if pointer argument is not a block")
+def test_a_tile_of_one_lane_is_stored_through_a_tile_of_pointers():
+    with tile_backend("triton"):
+        source = "\n".join(code.clean_code for code in gpu_dot_sdfg().generate_code())
+
+    assert "tl.store(r + (0 + tl.arange(0, 1)) * 1" in source
 
 
 # Reproducer: Fix three Python and tile backend bugs and add two CuPy expansions (1aee258e3f)
@@ -1000,6 +1014,7 @@ if __name__ == "__main__":
     test_a_fill_node_writes_its_constant_everywhere()
     test_a_gpu_return_value_comes_back_as_a_cupy_array()
     test_a_dot_product_of_gpu_vectors_lands_in_a_one_element_gpu_array()
+    test_a_tile_of_one_lane_is_stored_through_a_tile_of_pointers()
     test_a_tensor_transpose_permutes_and_scales_like_numpy()
     for indices, expected in [([3, 1, 4, 0, 5, 2], 0), ([3, 1, 4, 1, 5, 2], 1)]:
         test_a_conflict_check_flags_exactly_the_index_arrays_that_repeat_a_value(indices, expected)
