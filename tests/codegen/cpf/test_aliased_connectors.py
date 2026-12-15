@@ -167,6 +167,7 @@ def test_two_copies_of_one_column_that_canonicalization_folds_are_passed_once():
 
 
 # Reproducer: integration-1207, the scifix2-icon guarded SymmetricScatterToGather versions this scatter
+# Reproducer: v1.2.0 RC NormalizeGuards hoist/sink cycle; canonicalization never finished on this program
 def test_two_column_scatters_over_a_neighbour_table_compute_what_numpy_computes_on_both_versions() -> None:
     sdfg = scatter_twice_over_neighbours.to_sdfg(simplify=True)
     sdfg.name = "cpf_scatter_twice_over_neighbours"

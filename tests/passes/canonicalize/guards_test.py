@@ -12,6 +12,8 @@ coexisting index guards (tests/canonicalize/canonicalize_coexisting_guards_test.
 
 from typing import Any
 
+import numpy as np
+
 import dace
 from dace import SDFG, ControlFlowRegion, InterstateEdge
 from dace.properties import CodeBlock
@@ -24,6 +26,7 @@ from dace.transformation.passes.canonicalize.guards import (
     NormalizeGuards,
     guard_facts,
     guarded_chains,
+    move_guard_match,
     split_off_first_map,
 )
 from dace.transformation.passes.move_if_into_loop import MoveIfIntoLoop
@@ -578,6 +581,48 @@ def test_split_off_first_map_keeps_shared_write_valid() -> None:
     sdfg.validate()
 
 
+GN, GM = dace.symbol("GN"), dace.symbol("GM")
+
+
+@dace.program
+def flag_guarded_inner_map(A: dace.float64[GN, GM], flag: dace.int64):
+    for i in dace.map[0:GN]:
+        if flag == 0:
+            for j in dace.map[0:GM]:
+                A[i, j] = A[i, j] + 1.0
+
+
+def guards_of(sdfg: SDFG) -> list[ConditionalBlock]:
+    return [
+        b for sd in sdfg.all_sdfgs_recursive() for b in sd.all_control_flow_blocks() if isinstance(b, ConditionalBlock)
+    ]
+
+
+# Reproducer: v1.2.0 RC NormalizeGuards hoist/sink cycle (test_aliased_connectors two-column scatter never finished):
+# row 2 hoisted an invariant guard out of the sole map it wrapped and row 3 sank it straight back in, every round.
+def test_sink_leaves_a_guard_around_the_sole_map_of_its_state_to_the_hoist() -> None:
+    sdfg = flag_guarded_inner_map.to_sdfg(simplify=True)
+    (block,) = guards_of(sdfg)
+    assert move_guard_match(block, keep_unswitched=True) is None
+    assert move_guard_match(block, keep_unswitched=False) is not None
+
+
+def test_normalize_guards_ends_with_the_invariant_guard_outermost_and_values_kept() -> None:
+    sdfg = flag_guarded_inner_map.to_sdfg(simplify=True)
+    assert NormalizeGuards().apply_pass(sdfg, {})
+    assert [b.sdfg is sdfg for b in guards_of(sdfg)] == [True]
+    for flag in (0, 1):
+        got = np.arange(12, dtype=np.float64).reshape(3, 4).copy()
+        expected = got + (1.0 if flag == 0 else 0.0)
+        sdfg(A=got, flag=flag, GN=3, GM=4)
+        assert np.array_equal(got, expected)
+
+
+def test_final_distribute_still_sinks_a_guard_around_a_sole_map() -> None:
+    sdfg = flag_guarded_inner_map.to_sdfg(simplify=True)
+    assert NormalizeGuards(final_distribute=True).apply_pass(sdfg, {}) == 1
+
+
 if __name__ == "__main__":
     test_guard_over_loop_found()
     test_loop_variant_guard_stays_inside()
@@ -609,3 +654,6 @@ if __name__ == "__main__":
     test_any_chain_reads_only_the_conditions_its_branch_evaluates()
     test_final_distribute_splices_an_elif_chain_into_its_maps()
     test_split_off_first_map_keeps_shared_write_valid()
+    test_sink_leaves_a_guard_around_the_sole_map_of_its_state_to_the_hoist()
+    test_normalize_guards_ends_with_the_invariant_guard_outermost_and_values_kept()
+    test_final_distribute_still_sinks_a_guard_around_a_sole_map()

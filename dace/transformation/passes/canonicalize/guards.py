@@ -2204,8 +2204,12 @@ def guard_inner_body(match: GuardMatch, cond_block: ConditionalBlock, nsdfg: nod
         inner.add_edge(copies[e.src], dst, InterstateEdge(assignments=dict(e.data.assignments)))
 
 
-def move_guard_match(cond_block: ConditionalBlock) -> GuardMatch | None:
-    """Guard movable into inner maps, or None when a refusal keeps it."""
+def move_guard_match(cond_block: ConditionalBlock, keep_unswitched: bool = False) -> GuardMatch | None:
+    """Guard movable into inner maps, or None when a refusal keeps it.
+
+    With ``keep_unswitched`` a guard around the one map of its state stays: that is row 2's canonical form, which
+    hoists the guard straight back out of a map whose whole body it is, so sinking it would cycle.
+    """
     if len(cond_block.branches) != 1 or cond_block.branches[0][0] is None:
         return None
     enclosing = cond_block.parent_graph
@@ -2214,7 +2218,12 @@ def move_guard_match(cond_block: ConditionalBlock) -> GuardMatch | None:
     if enclosing.parent.entry_node(enclosing.parent_nsdfg_node) is None:
         return None
     branch_state = single_meaningful_state(cond_block.branches[0][1])
-    if branch_state is None or sibling_maps(branch_state) is None:
+    if branch_state is None:
+        return None
+    maps = sibling_maps(branch_state)
+    if maps is None:
+        return None
+    if keep_unswitched and len(maps) == 1 and sole_top_level_map(branch_state, maps[0]):
         return None
     chain = guard_chain(enclosing, cond_block)
     if chain is None:
@@ -2225,7 +2234,7 @@ def move_guard_match(cond_block: ConditionalBlock) -> GuardMatch | None:
     match = guard_footprint(enclosing, cond_block, branch_state, chain)
     if not private_to_guard(match):
         return None
-    return match if all(guard_fits_map(match, me) for me in sibling_maps(branch_state)) else None
+    return match if all(guard_fits_map(match, me) for me in maps) else None
 
 
 def apply_guard_move(match: GuardMatch, cond_block: ConditionalBlock) -> None:
@@ -2258,12 +2267,12 @@ def apply_guard_move(match: GuardMatch, cond_block: ConditionalBlock) -> None:
         enclosing.remove_symbol(name)
 
 
-def move_guards_into_maps(sdfg: SDFG) -> int:
-    """Sink every matching guard one map level in."""
+def move_guards_into_maps(sdfg: SDFG, keep_unswitched: bool = False) -> int:
+    """Sink every matching guard one map level in; ``keep_unswitched`` as in :func:`move_guard_match`."""
     moved = 0
     for nested in sdfg.all_sdfgs_recursive():
         for block in [item for item in nested.all_control_flow_blocks() if isinstance(item, ConditionalBlock)]:
-            match = move_guard_match(block)
+            match = move_guard_match(block, keep_unswitched)
             if match is None:
                 continue
             apply_guard_move(match, block)
@@ -2508,10 +2517,14 @@ class NormalizeGuards(ppl.Pass):
         return count_rewrites(hoist_map_invariant_guards(sdfg))
 
     def sink_guards_to_maps(self, sdfg: SDFG) -> int:
-        """Row 3: sink a guard whose arms hold only maps into those maps, nested-guard case included."""
+        """Row 3: sink a guard whose arms hold only maps into those maps, nested-guard case included.
+
+        When row 2 runs in the same fixpoint, a guard around the sole map of its state stays where row 2 put it.
+        """
+        keep_unswitched = not self.final_distribute and 2 in self.rows
         total = 0
         while True:
-            moved = move_guards_into_maps(sdfg)
+            moved = move_guards_into_maps(sdfg, keep_unswitched)
             if any(all(kind is ArmKind.MAPS_ONLY for kind in fact.arms) for fact in guard_facts(sdfg)):
                 moved += distribute_guards_into_maps(sdfg)
             total += moved
