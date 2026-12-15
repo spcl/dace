@@ -26,7 +26,6 @@ from dace.sdfg.state import (
     ControlFlowRegion,
     LoopRegion,
     SymbolResolver,
-    last_condition_negates_the_others,
 )
 from dace.sdfg.type_inference import infer_expr_type
 from dace.transformation.passes.analysis import loop_analysis
@@ -78,8 +77,6 @@ class DaCeCodeGenerator:
             list[tuple[SDFG, SDFGState | None, nodes.AccessNode | None, bool, bool, bool]],
         ] = collections.defaultdict(list)
         self.where_allocated: dict[tuple[SDFG, str], SDFG] = {}
-        #: Arrays a block frees on entry, ahead of allocating them anew at their new size, by that block.
-        self.to_reallocate: collections.defaultdict[ControlFlowBlock, list] = collections.defaultdict(list)
         self.fsyms: dict[tuple[int, bool], set[str]] = {}
         self._symbols_and_constants: dict[int, set[str]] = {}
         # The symbols visible in each state, shared by all nodes of the state (filled during code generation)
@@ -972,22 +969,9 @@ DACE_EXPORTED void __dace_set_external_memory_{storage.name}({mangle_dace_state_
                         # AccessNode.
                         self.to_allocate[curscope].append((sdfg, None, nodes.AccessNode(name), True, False, False))
 
-                    alloc_state = first_block if isinstance(first_block, SDFGState) else first_state_instance
-                    sized_blocks, resized_blocks = late_allocation_block(
-                        allocation_block(first_block, desc, access_states),
-                        last_block,
-                        name,
-                        desc,
-                        access_states,
-                    )
-                    # Over the blocks that allocate it: one, or one per arm of a conditional that sizes it
-                    for curscope in sized_blocks:
-                        block_state = curscope if isinstance(curscope, SDFGState) else alloc_state
-                        self.to_allocate[curscope].append((sdfg, block_state, first_node_instance, False, True, False))
-                    # Over the blocks that resize it: each frees the buffer it holds before allocating anew
-                    for curscope in resized_blocks:
-                        block_state = curscope if isinstance(curscope, SDFGState) else alloc_state
-                        self.to_reallocate[curscope].append((sdfg, block_state, first_node_instance))
+                    curscope = allocation_block(first_block, desc, access_states)
+                    alloc_state = curscope if isinstance(curscope, SDFGState) else first_state_instance
+                    self.to_allocate[curscope].append((sdfg, alloc_state, first_node_instance, False, True, False))
                     curscope = last_block
                     # A control flow region has no state to dispatch the deallocation through
                     dealloc_state = curscope if isinstance(curscope, SDFGState) else instances[-1][0]
@@ -1018,20 +1002,6 @@ DACE_EXPORTED void __dace_set_external_memory_{storage.name}({mangle_dace_state_
             if instr is not None:
                 instr.on_allocation_begin(sdfg, scope, callsite_stream)
         """ Dispatches allocation of all arrays in the given scope. """
-        # A resize frees the buffer of the old size first; the pointer stays declared for the new one
-        for tsdfg, state, node in self.to_reallocate.get(scope, []):
-            declared = self._dispatcher.declared_arrays.snapshot()
-            self._dispatcher.dispatch_deallocate(
-                tsdfg,
-                state.parent_graph,
-                state,
-                state.block_id,
-                node,
-                node.desc(tsdfg),
-                function_stream,
-                callsite_stream,
-            )
-            self._dispatcher.declared_arrays.restore(declared)
         for tsdfg, state, node, declare, allocate, _ in self.to_allocate[scope]:
             if state is not None:
                 state_id = state.block_id
@@ -1334,288 +1304,6 @@ def allocation_block(state: SDFGState, desc: data.Data, access_states: set[SDFGS
             break
         block = successor
     return block
-
-
-def late_allocation_block(
-    alloc_block: ControlFlowBlock,
-    last_block: ControlFlowBlock,
-    name: str,
-    desc: data.Data,
-    access_states: set[SDFGState],
-) -> tuple[list[ControlFlowBlock], list[ControlFlowBlock]]:
-    """
-    The blocks whose entry allocates ``desc`` when a symbol it is sized by is assigned between ``alloc_block`` and
-    ``last_block``, inside a branch or a loop (QE's ``qgm``: one conditional sizes and fills it, a later one reads
-    it). Its declaration stays at ``alloc_block``, where the size is not yet assigned; the allocation follows the
-    assignment. Without such an assignment, the block is ``alloc_block``. When every arm of one conditional sizes it
-    (Fortran's ``allocate`` with an arm's own extents in each arm), each arm allocates: one of them runs per path.
-
-    :param alloc_block: The block :func:`allocation_block` picked.
-    :param last_block: The block whose exit frees ``desc``.
-    :param name: The name of ``desc``.
-    :param desc: The descriptor to allocate.
-    :param access_states: The states that access ``desc`` or read it on an adjacent edge.
-    A size assigned after an access keeps ``alloc_block``, as before this placement existed. A size changed between
-    two uses reallocates at each assignment, when every read after it follows a write after it (Fortran's
-    ``DEALLOCATE`` and ``ALLOCATE`` at a new size, QE ``vexxace_gamma``'s ``rmexx_d``).
-    :returns: The blocks that allocate ``desc``, and those of them that free the buffer of the old size first.
-
-    :raises NotImplementedError: When the size is assigned at more than one place or in a loop the free does not run
-                                 in, or changes while a value of ``desc`` lives across it.
-    """
-    sizes = {str(sym) for sym in desc.free_symbols}
-    region = alloc_block.parent_graph
-    while not any(last_block is block for block in region.nodes()):
-        if isinstance(last_block, SDFG):
-            return [alloc_block], []
-        last_block = last_block.parent_graph
-
-    def accesses(graph: ControlFlowBlock) -> bool:
-        return (
-            graph in access_states if isinstance(graph, SDFGState) else any(s in access_states for s in graph.states())
-        )
-
-    span = reachable(alloc_block, region.successors) & reachable(last_block, region.predecessors)
-    edges = [e for e in region.edges() if e.src in span and e.dst in span]
-    edges += [e for b in span if isinstance(b, AbstractControlFlowRegion) for e in b.all_interstate_edges()]
-
-    def sized_after(edge) -> ControlFlowBlock:
-        """The first block after ``edge`` that runs once its assignment is final, lifted out of regions that do not
-        access ``desc`` (a loop summing the size)."""
-        graph, block = edge.src.parent_graph, edge.dst
-        while graph is not region and not accesses(graph):
-            outer = graph.parent_graph
-            if isinstance(outer, ConditionalBlock):
-                graph, outer = outer, outer.parent_graph
-            out_edges = outer.out_edges(graph)
-            # The last block of a region that does not access desc (a loop body): the size is final after that region
-            if not out_edges and outer is not region and not accesses(outer):
-                graph = outer
-                continue
-            if len(out_edges) != 1:
-                raise NotImplementedError(f"No single block follows {graph} to allocate {desc} after its size")
-            graph, block = outer, out_edges[0].dst
-        return allocation_block(block, desc, access_states)
-
-    sizing_edges = [e for e in edges if e.data.assignments.keys() & sizes]
-    blocks = list({id(block): block for block in map(sized_after, sizing_edges)}.values())
-    if not blocks:
-        return [alloc_block], []
-    # The size is final at the block every other assignment runs before (QE's nij: set to 0, then summed in a loop)
-    last = [b for b in blocks if all(o is b or precedes(o, b) for o in blocks)]
-    if len(last) != 1:
-        # Or at the last assignment in each arm of one conditional that sizes it on every path (QE h_psi's tg_v)
-        last = [b for b in blocks if not any(o is not b and precedes(b, o) for o in blocks)]
-        if not one_per_arm(last):
-            raise NotImplementedError(f"{desc} is sized at {len(blocks)} places: it would need a reallocation")
-    refuse_loops(last, region, desc)
-    # Accessed before the assignment: the earlier accesses use the size in force at the dominating block, as before;
-    # accessed on both sides of a size that changes in between needs a reallocation, however many places assign it (a
-    # buffer sized N + 2, read, then filled to N + 3 overflowed when the first size lay before the span)
-    if any(precedes(state, block) for state in access_states for block in last):
-        # An in-edge read runs before that edge's assignments and is recorded on its source state too (tmp1 in N = tmp1[0])
-        later = [state for state in access_states if uses_in_state_or_after(state, name)]
-        if not any(after(block, state) for state in later for block in last):
-            return [alloc_block], []
-        # Each assignment frees and allocates anew: no value may cross it, nor may unresizable storage be resized
-        refuse_loops(blocks, region, desc)
-        unresizable = getattr(desc.storage, "force", False) or desc.storage in (
-            dtypes.StorageType.GPU_Shared,
-            dtypes.StorageType.CPU_ThreadLocal,
-        )
-        if unresizable or not all(
-            written_before_read(block, name, [state for state in later if after(block, state)]) for block in blocks
-        ):
-            raise NotImplementedError(f"{desc} is sized at {len(blocks)} places: it would need a reallocation")
-        return [alloc_block, *blocks], blocks
-    return last, []
-
-
-def _in_cycle(block: ControlFlowBlock, region: ControlFlowRegion) -> bool:
-    """Whether ``block`` lies on a directed cycle in ``region``."""
-    return any(block in reachable(succ, region.successors) for succ in region.successors(block))
-
-
-def refuse_loops(blocks: list[ControlFlowBlock], region: ControlFlowRegion, desc: data.Data) -> None:
-    """Refuse a block of ``blocks`` that sits in a loop (``LoopRegion`` or cyclic CFG) inside ``region``, where the
-    free does not run."""
-    for block in blocks:
-        cur = block
-        outer = cur.parent_graph
-        while outer is not region:
-            if isinstance(outer, LoopRegion) or _in_cycle(cur, outer):
-                raise NotImplementedError(f"{desc} is sized in {outer}, which reallocates it per iteration")
-            cur = outer
-            outer = cur.parent_graph
-        if _in_cycle(cur, region):
-            raise NotImplementedError(f"{desc} is sized in a cycle of {region}, which reallocates it per iteration")
-
-
-def after(block: ControlFlowBlock, state: SDFGState) -> bool:
-    """Whether ``state`` is ``block``, lies in it, or runs after it on some path."""
-    return block is state or precedes(block, state) or contains(block, state)
-
-
-def _has_non_wcr_write(state: SDFGState, name: str) -> bool:
-    return any(n.data == name and any(e.data.wcr is None for e in state.in_edges(n)) for n in state.data_nodes())
-
-
-def _has_wcr_write(state: SDFGState, name: str) -> bool:
-    return any(n.data == name and any(e.data.wcr is not None for e in state.in_edges(n)) for n in state.data_nodes())
-
-
-def _is_exhaustive_conditional(cond: ConditionalBlock) -> bool:
-    """Whether one arm of ``cond`` runs on every path (has an ``else`` or an exhaustive final condition)."""
-    arms = [reg for _, reg in cond.branches]
-    conds = tuple(c.as_string for c, _ in cond.branches if c is not None)
-    return len(conds) < len(arms) or last_condition_negates_the_others(conds)
-
-
-def _common_region_pair(
-    first: ControlFlowBlock, second: ControlFlowBlock
-) -> tuple[ControlFlowRegion, ControlFlowBlock, ControlFlowBlock] | None:
-    """The innermost common non-conditional region holding ``first`` and ``second``, and their child blocks there."""
-    chain = [first]
-    while not isinstance(chain[-1], SDFG):
-        chain.append(chain[-1].parent_graph)
-    if any(second is other for other in chain):
-        return None
-    inner = second
-    while not any(inner.parent_graph is other for other in chain):
-        inner = inner.parent_graph
-    common = inner.parent_graph
-    if isinstance(common, ConditionalBlock):
-        return None
-    start = chain[next(i for i, r in enumerate(chain) if r is common) - 1]
-    return common, start, inner
-
-
-def _state_writes_before_reading(state: SDFGState, name: str) -> bool:
-    """Whether every read of ``name`` in ``state`` follows a non-WCR write of ``name`` in the same state."""
-    if _has_wcr_write(state, name):
-        return False
-    write_nodes = [
-        n for n in state.data_nodes() if n.data == name and any(e.data.wcr is None for e in state.in_edges(n))
-    ]
-    if not write_nodes or any(name in n.free_symbols for n in state.nodes() if not isinstance(n, nodes.AccessNode)):
-        return False
-    read_nodes = [n for n in state.data_nodes() if n.data == name and state.out_degree(n) > 0]
-    if not read_nodes:
-        return True
-    reached = set().union(*(reachable(w, state.successors) for w in write_nodes))
-    return all(r in reached for r in read_nodes)
-
-
-def _bypassable_without_write(block: ControlFlowBlock, target: SDFGState, writes: set[SDFGState]) -> bool:
-    """Whether some path from ``block`` to ``target`` avoids every state in ``writes``."""
-    if block in writes:
-        return False
-    if block is target:
-        return True
-    pair = _common_region_pair(block, target)
-    if pair is None:
-        return False
-    common, start, inner = pair
-
-    def must_write(node: ControlFlowBlock) -> bool:
-        if node in writes:
-            return True
-        if isinstance(node, ConditionalBlock) and _is_exhaustive_conditional(node):
-            return all(any(w in arm.states() for w in writes) for _, arm in node.branches)
-        return False
-
-    seen, stack = {start}, [start]
-    while stack:
-        cur = stack.pop()
-        if must_write(cur):
-            continue
-        if cur is inner:
-            return True
-        for nxt in common.successors(cur):
-            if nxt not in seen:
-                seen.add(nxt)
-                stack.append(nxt)
-    return False
-
-
-def written_before_read(block: ControlFlowBlock, name: str, states: list[SDFGState]) -> bool:
-    """Whether every read of ``name`` in ``states`` (including WCR updates) is preceded on all paths from ``block`` by
-    a non-WCR write in ``states``, or writes before reading within the same state."""
-    writes = {s for s in states if _has_non_wcr_write(s, name)}
-    reads = [
-        s
-        for s in states
-        if any(n.data == name and s.out_degree(n) > 0 for n in s.data_nodes())
-        or _has_wcr_write(s, name)
-        or any(name in n.free_symbols for n in s.nodes() if not isinstance(n, nodes.AccessNode))
-        or any(name in e.data.used_arrays(s.sdfg.arrays) for e in s.parent_graph.out_edges(s))
-    ]
-    for r in reads:
-        if r in writes and _state_writes_before_reading(r, name):
-            continue
-        if not any(w is not r and precedes(w, r) for w in writes):
-            return False
-        if _bypassable_without_write(block, r, writes - {r}):
-            return False
-    return True
-
-
-def uses_in_state_or_after(state: SDFGState, name: str) -> bool:
-    """Whether ``state`` uses container ``name`` in its own graph or on an out-edge, not only on an in-edge."""
-    if any(node.data == name for node in state.data_nodes()):
-        return True
-    if any(name in node.free_symbols for node in state.nodes() if not isinstance(node, nodes.AccessNode)):
-        return True
-    arrays = state.sdfg.arrays
-    return any(name in edge.data.used_arrays(arrays) for edge in state.parent_graph.out_edges(state))
-
-
-def one_per_arm(blocks: list[ControlFlowBlock]) -> bool:
-    """Whether ``blocks`` lie one in each arm of one conditional that has an else, so exactly one of them runs on every
-    path through it."""
-    if len(blocks) < 2:
-        return False
-    # The conditional holding the first block, climbing out until one holds every block
-    owner = blocks[0].parent_graph
-    while owner is not None and not (
-        isinstance(owner, ConditionalBlock) and all(contains(owner, b) for b in blocks[1:])
-    ):
-        owner = owner.parent_graph if not isinstance(owner, SDFG) else None
-    if owner is None or not _is_exhaustive_conditional(owner):
-        return False
-    arms = [region for _, region in owner.branches]
-    # Over the arms: each holds exactly one of the blocks
-    return len(blocks) == len(arms) and all(sum(contains(arm, b) for b in blocks) == 1 for arm in arms)
-
-
-def contains(block: ControlFlowBlock, state: SDFGState) -> bool:
-    """Whether ``state`` lies inside the region ``block``."""
-    graph = state.parent_graph
-    while graph is not None and not isinstance(graph, SDFG):
-        if graph is block:
-            return True
-        graph = graph.parent_graph
-    return False
-
-
-def precedes(first: ControlFlowBlock, block: ControlFlowBlock) -> bool:
-    """Whether ``first`` runs before ``block`` is entered on some path, in one iteration of the loops around both."""
-    pair = _common_region_pair(first, block)
-    if pair is None:
-        return False
-    common, start, inner = pair
-    return inner in reachable(start, common.successors)
-
-
-def reachable(start: ControlFlowBlock, step) -> set[ControlFlowBlock]:
-    """``start`` and every block ``step`` (a region's ``successors`` or ``predecessors``) reaches from it."""
-    seen, stack = {start}, [start]
-    while stack:
-        for nxt in step(stack.pop()):
-            if nxt not in seen:
-                seen.add(nxt)
-                stack.append(nxt)
-    return seen
 
 
 def common_dominator(idom: dict, blocks) -> Any:

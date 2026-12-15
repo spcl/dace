@@ -14,8 +14,7 @@ N = dace.symbol("N")
 
 
 def build() -> dace.SDFG:
-    """``DO k``: ``IF (flags(k))`` sizes, allocates and fills ``buf``; a second ``IF (flags(k))`` copies it out; the
-    free ends the loop body."""
+    """``DO k``: ``IF (flags(k))`` sizes, allocates, fills, and copies out ``buf``; the free resets ``buf = nullptr``."""
     sdfg = dace.SDFG("allocated_in_a_loop_variant_if")
     sdfg.add_array("out", [N], dace.float64)
     sdfg.add_array("flags", [2], dace.int32)
@@ -26,30 +25,24 @@ def build() -> dace.SDFG:
     sdfg.add_node(loop)
     sdfg.add_edge(init, loop, InterstateEdge(assignments={"d0": "0"}))
     start = loop.add_state("start", is_start_block=True)
-    previous = start
-    for label in ("fill", "cp"):
-        cond = ConditionalBlock(f"if_{label}")
-        loop.add_node(cond)
-        loop.add_edge(previous, cond, InterstateEdge())
-        arm = ControlFlowRegion(f"arm_{label}", sdfg)
-        cond.add_branch(CodeBlock("flags[k] != 0"), arm)
-        first = arm.add_state(f"start_{label}", is_start_block=True)
-        state = arm.add_state(label)
-        arm.add_edge(first, state, InterstateEdge(assignments={"d0": "N"} if label == "fill" else {}))
-        if label == "fill":
-            state.add_mapped_tasklet(
-                "fill", {"i": "0:d0"}, {}, "o = i + k", {"o": dace.Memlet("buf[i]")}, external_edges=True
-            )
-        else:
-            state.add_mapped_tasklet(
-                "cp",
-                {"i": "0:N"},
-                {"x": dace.Memlet("buf[i]")},
-                "o = x",
-                {"o": dace.Memlet("out[i]")},
-                external_edges=True,
-            )
-        previous = cond
+    cond = ConditionalBlock("if_body")
+    loop.add_node(cond)
+    loop.add_edge(start, cond, InterstateEdge())
+    arm = ControlFlowRegion("arm", sdfg)
+    cond.add_branch(CodeBlock("flags[k] != 0"), arm)
+    first = arm.add_state("start_arm", is_start_block=True)
+    fill = arm.add_state("fill")
+    arm.add_edge(first, fill, InterstateEdge(assignments={"d0": "N"}))
+    fill.add_mapped_tasklet("fill", {"i": "0:d0"}, {}, "o = i + k", {"o": dace.Memlet("buf[i]")}, external_edges=True)
+    cp = arm.add_state_after(fill, "cp")
+    cp.add_mapped_tasklet(
+        "cp",
+        {"i": "0:N"},
+        {"x": dace.Memlet("buf[i]")},
+        "o = x",
+        {"o": dace.Memlet("out[i]")},
+        external_edges=True,
+    )
     return sdfg
 
 
