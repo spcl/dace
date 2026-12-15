@@ -78,6 +78,27 @@ def clipped(subset: subsets.Range, shape: list[Any]) -> subsets.Range:
     )
 
 
+def block_owned(region: subsets.Range, kernel: nodes.MapEntry) -> subsets.Range | None:
+    """``region``, the cells a thread block writes, cut to the ones its grid tile owns; None if that is unknown.
+
+    Propagation through a coarsened tile over-approximates the region (a strided loop's end bound stands in for its
+    last iterate: ``c = t:t+23:6`` then ``i = c:c+5`` reaches ``t+28``), and copying it back would carry shared cells
+    no thread wrote over the next block's output. Along a dimension indexed ``g + c`` by a grid parameter ``g`` of
+    step ``s`` the block owns exactly ``s`` cells; an index scaling a grid parameter, or mixing two, is unknown.
+    """
+    steps = {name: step for name, (_, _, step) in zip(kernel.map.params, kernel.map.range.ranges)}
+    owned = []
+    for begin, end, step in region.ranges:
+        begin = sympy.sympify(begin)
+        grid = [sym for sym in begin.free_symbols if str(sym) in steps]
+        if len(grid) > 1 or (grid and begin.diff(grid[0]) != 1):
+            return None
+        if grid:
+            end = sympy.Min(end, begin + steps[str(grid[0])] - 1)
+        owned.append((begin, end, step))
+    return subsets.Range(owned)
+
+
 def add_barrier(state: SDFGState, label: str) -> nodes.Tasklet:
     """A ``__syncthreads()`` tasklet in ``state``."""
     return state.add_tasklet(label, {}, {}, BARRIER, language=dtypes.Language.CPP, side_effects=True)
@@ -286,6 +307,8 @@ class StageThreadBlockData(ppl.Pass):
             # Every thread must write its cell: the copy back covers the whole region.
             if any(e.data.dynamic or e.data.wcr is not None for e in state.memlet_tree(edge)):
                 continue
+            if block_owned(clipped(edge.data.subset, list(sdfg.arrays[edge.data.data].shape)), kernel) is None:
+                continue
             found = self.region(sdfg, edge.data)
             if found is not None and found[1] <= budget[0]:
                 budget[0] -= found[1]
@@ -305,17 +328,19 @@ class StageThreadBlockData(ppl.Pass):
             )
             buffer = next(e.src for e in state.in_edges(kernel_exit) if e.src not in before)
             self.shared_buffer(sdfg, buffer.data)
-            node = self.copy_out(state, kernel_exit, buffer)
+            node = self.copy_out(state, kernel, buffer)
             state.add_order(barrier, node)
         return [name for name, _ in candidates]
 
-    def copy_out(self, state: SDFGState, kernel_exit: nodes.MapExit, buffer: nodes.AccessNode) -> CopyLibraryNode:
-        """Replace the edge ``buffer -> kernel_exit`` by a block-collective copy of the region, clipped to the
-        array."""
+    def copy_out(self, state: SDFGState, kernel: nodes.MapEntry, buffer: nodes.AccessNode) -> CopyLibraryNode:
+        """Replace the edge ``buffer -> kernel_exit`` by a block-collective copy of the cells the block owns
+        (:func:`block_owned`), clipped to the array."""
         sdfg = state.sdfg
+        kernel_exit = state.exit_node(kernel)
         (edge,) = [e for e in state.out_edges(buffer) if e.dst is kernel_exit]
         target = sdfg.arrays[edge.data.data]
-        region = clipped(edge.data.subset, list(target.shape))
+        region = block_owned(clipped(edge.data.subset, list(target.shape)), kernel)
+        assert region is not None, "stage_writes stages only regions whose owned cells are known"
         local = copy.deepcopy(region)
         local.offset(subsets.Range.from_indices([begin for begin, _, _ in region.ranges]), True)
         node = CopyLibraryNode(f"unstage_{edge.data.data}", sync=False, aligned_words=self.aligned_words)

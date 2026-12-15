@@ -6,12 +6,14 @@ The structural checks need no GPU; the numeric ones run on the device, at sizes 
 
 import numpy as np
 import pytest
+import sympy
 
 import dace
 from dace import dtypes
 from dace.libraries.standard.nodes.copy import CopyLibraryNode
 from dace.transformation.passes.canonicalize.finalize import finalize_for_target, offload_to_gpu
 from dace.transformation.passes.canonicalize.pipeline import canonicalize
+from dace.transformation.passes.gpu_specialization.coarsen_kernel_threads import CoarsenKernelThreads
 from dace.transformation.passes.gpu_specialization.stage_thread_block_data import StageThreadBlockData
 from dace.transformation.passes.shared_memory_synchronization import DefaultSharedMemorySync, is_barrier
 
@@ -101,6 +103,64 @@ def test_a_tile_larger_than_the_budget_is_not_staged():
     assert StageThreadBlockData(shared_memory_bytes=16).apply_pass(sdfg, {}) is None
 
 
+#: Rows and columns of the 2-D coarsened case: a 6 x 2 tile per thread that divides neither the block nor the array.
+ROWS, COLS = 96, 300
+
+
+def coarsened_2d(name: str, dtype: dace.typeclass) -> dace.SDFG:
+    """``B = 2 A`` with every thread a 6 x 2 tile (CoarsenKernelThreads), finalized and staged both ways as far as
+    the shared-memory budget allows (the store only at fp16)."""
+
+    @dace.program
+    def doubled(A: dtype[ROWS, COLS], B: dtype[ROWS, COLS]):
+        for i, j in dace.map[0:ROWS, 0:COLS]:
+            B[i, j] = A[i, j] * dtype(2)
+
+    sdfg = doubled.to_sdfg(simplify=True)
+    sdfg.name = name
+    canonicalize(sdfg, target="gpu")
+    offload_to_gpu(sdfg)
+    CoarsenKernelThreads(factors={"i": 6, "j": 2}).apply_pass(sdfg, {})
+    finalize_for_target(sdfg, "gpu")
+    StageThreadBlockData(stage_stores=True).apply_pass(sdfg, {})
+    return sdfg
+
+
+def test_a_staged_store_of_a_2d_coarsened_kernel_copies_back_only_its_blocks_cells():
+    # Reproducer: propagation through the strided tile loop over-approximated the block's rows (24 owned, 29 in the
+    # region), so the unstage copy wrote 5 rows of uninitialized shared memory over the next block's output: NaN
+    # at fp16 with 6 x 2 coarsening (zekin staging, ault job 938236)
+    sdfg = coarsened_2d("stage_2d_region", dace.float16)
+    (kernel,) = [
+        n
+        for n, _ in sdfg.all_nodes_recursive()
+        if isinstance(n, dace.nodes.MapEntry) and n.map.schedule == dtypes.ScheduleType.GPU_Device
+    ]
+    grid_step = kernel.map.range.ranges[0][2]
+    # At fp16 the store fits the shared-memory budget beside the load, so it is staged
+    unstage = next(n for n in nodes_of(sdfg, CopyLibraryNode) if n.label == "unstage_B")
+    state = next(s for n, s in sdfg.all_nodes_recursive() if n is unstage)
+    (out,) = state.out_edges(unstage)
+    for block in range(0, ROWS, grid_step):
+        begin, end, _ = out.data.subset.ranges[0]
+        values = dict.fromkeys(sympy.sympify(begin).free_symbols, block)
+        rows = int(sympy.sympify(end).subs(values)) - int(sympy.sympify(begin).subs(values)) + 1
+        assert rows <= grid_step, (block, rows, out.data)
+    sdfg.validate()
+
+
+@pytest.mark.gpu
+@pytest.mark.parametrize("dtype", [dace.float16, dace.float32, dace.float64])
+def test_a_staged_2d_coarsened_kernel_computes_what_numpy_does(dtype):
+    import cupy as cp
+
+    sdfg = coarsened_2d(f"stage_2d_numeric_{dtype.to_string()}", dtype)
+    a = np.random.default_rng(0).random((ROWS, COLS)).astype(dtype.as_numpy_dtype())
+    b = cp.full((ROWS, COLS), np.nan, dtype=a.dtype)
+    sdfg(A=cp.asarray(a), B=b)
+    np.testing.assert_allclose(cp.asnumpy(b), a * 2, rtol=1e-3)
+
+
 @pytest.mark.gpu
 @pytest.mark.parametrize("factor", [1, 4])
 @pytest.mark.parametrize("stores", [False, True])
@@ -126,3 +186,7 @@ if __name__ == "__main__":
     test_the_default_sync_adds_no_second_barrier()
     test_a_coarsened_kernel_is_staged_through_its_thread_block_map()
     test_a_tile_larger_than_the_budget_is_not_staged()
+    test_a_staged_store_of_a_2d_coarsened_kernel_copies_back_only_its_blocks_cells()
+    test_a_staged_2d_coarsened_kernel_computes_what_numpy_does(dace.float16)
+    test_a_staged_2d_coarsened_kernel_computes_what_numpy_does(dace.float32)
+    test_a_staged_2d_coarsened_kernel_computes_what_numpy_does(dace.float64)
