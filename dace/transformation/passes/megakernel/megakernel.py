@@ -37,6 +37,7 @@ from dace.transformation.passes.megakernel.gather_kernels import GatherKernelSta
 from dace.transformation.passes.megakernel.grid_stride import grid_stride
 from dace.transformation.passes.megakernel.grid_sync import InsertGridSyncs
 from dace.transformation.passes.megakernel.ownership import own_stride
+from dace.transformation.passes.remove_views import RemoveViews
 
 #: The thread index of the megakernel map, and the number of its threads, inside the body
 THREAD_INDEX = "__mk_tid"
@@ -203,6 +204,7 @@ def copies_to_maps(body: SDFG, target: Target) -> None:
     InsertExplicitCopies(only=lambda state, edge: state.sdfg is body and state.entry_node(edge.src) is None).apply_pass(
         body, {}
     )
+    expanded = False
     for state in body.states():
         for node in [n for n in state.nodes() if isinstance(n, nodes.LibraryNode) and state.entry_node(n) is None]:
             if not is_team_copy(node, state, target):
@@ -228,6 +230,9 @@ def copies_to_maps(body: SDFG, target: Target) -> None:
                         )
                     entry.map.schedule = target.kernel_schedule
             InlineSDFG.apply_to(body, verify=False, save=False, nested_sdfg=inner)
+            expanded = True
+    if expanded:
+        RemoveViews().apply_pass(body, {})  # The expansions leave views of the copied subsets
 
 
 def outputs_read_in_state(state: SDFGState, entry: nodes.MapEntry) -> bool:

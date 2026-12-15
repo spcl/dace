@@ -99,7 +99,7 @@ def test_a_kernel_state_with_a_view_forms_no_chain():
     state = sdfg.add_state("kernels", is_start_block=True)
     add_kernel(state, "k0", "A", "B")
     view = state.add_access("V")
-    state.add_edge(state.add_read("C"), None, view, "views", dace.Memlet("C[0:N]"))
+    state.add_edge(state.add_read("C"), None, view, "views", dace.Memlet("C[1:N - 1]"))
     tasklet, entry, exit_ = state.add_mapped_tasklet(
         "k1",
         {"i": "0:N"},
@@ -859,7 +859,7 @@ def test_a_library_node_in_a_megakernel_takes_no_block_collective():
 
 
 def cpu_stages_with_a_copy(as_edge: bool) -> dace.SDFG:
-    """``B = A + 1``, the copy ``C = B`` (a library node, or an edge between the access nodes), then ``D = 2 * C``, in
+    """``B = A + 1``, the copy ``C[1:N-1] = B[1:N-1]`` (a library node, or an edge between the access nodes), then ``D = 2 * C``, in
     one state."""
     sdfg = dace.SDFG("cpu_megakernel_copy")
     sdfg.add_symbol("N", dace.int64)
@@ -878,15 +878,15 @@ def cpu_stages_with_a_copy(as_edge: bool) -> dace.SDFG:
     b_node = state.out_edges(first_exit)[0].dst
     c_node = state.add_access("C")
     if as_edge:
-        state.add_nedge(b_node, c_node, dace.Memlet("B[0:N] -> C[0:N]"))
+        state.add_nedge(b_node, c_node, dace.Memlet("B[1:N - 1] -> C[1:N - 1]"))
     else:
         copy_node = CopyLibraryNode("copy_b_to_c")
         state.add_node(copy_node)
-        state.add_edge(b_node, None, copy_node, CopyLibraryNode.INPUT_CONNECTOR_NAME, dace.Memlet("B[0:N]"))
-        state.add_edge(copy_node, CopyLibraryNode.OUTPUT_CONNECTOR_NAME, c_node, None, dace.Memlet("C[0:N]"))
+        state.add_edge(b_node, None, copy_node, CopyLibraryNode.INPUT_CONNECTOR_NAME, dace.Memlet("B[1:N - 1]"))
+        state.add_edge(copy_node, CopyLibraryNode.OUTPUT_CONNECTOR_NAME, c_node, None, dace.Memlet("C[1:N - 1]"))
     state.add_mapped_tasklet(
         "second",
-        {"i": "0:N"},
+        {"i": "1:N - 1"},
         {"c": dace.Memlet("C[i]")},
         "d = 2 * c",
         {"d": dace.Memlet("D[i]")},
@@ -917,6 +917,7 @@ def test_a_copy_between_cpu_stages_is_work_shared_by_the_team(as_edge):
         ]
         assert not unshared, f"tasklets outside every work-shared map: {unshared}"
         assert not any(isinstance(n, dace.nodes.NestedSDFG) for n in state.nodes())
+    assert not any(isinstance(desc, dace.data.View) for desc in body.arrays.values())
 
     code = sdfg.generate_code()[0].clean_code
     assert "memcpy" not in code
@@ -925,7 +926,9 @@ def test_a_copy_between_cpu_stages_is_work_shared_by_the_team(as_edge):
 
     rng = np.random.default_rng(0)
     arrays = {name: rng.random(1000) for name in "ABCD"}
-    want = 2 * (arrays["A"] + 1)
+    arrays["C"][:], arrays["D"][:] = 0, 0
+    inner = slice(1, -1)
+    want = 2 * (arrays["A"][inner] + 1)
     sdfg(N=1000, **arrays)
-    np.testing.assert_array_equal(arrays["D"], want)
-    np.testing.assert_array_equal(arrays["C"], arrays["A"] + 1)
+    np.testing.assert_array_equal(arrays["D"][inner], want)
+    np.testing.assert_array_equal(arrays["C"][inner], arrays["A"][inner] + 1)
