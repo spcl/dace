@@ -16,7 +16,6 @@ from dace.sdfg.state import ConditionalBlock, LoopRegion
 from dace.transformation.passes.canonicalize.idiom_recognition.carried import (
     ACC_PREV,
     LiftReductions,
-    ReductionPhase,
     Row,
     carried_values,
     classify,
@@ -24,6 +23,8 @@ from dace.transformation.passes.canonicalize.idiom_recognition.carried import (
     join_guard,
     resolve_guard_cond,
 )
+from dace.transformation.passes.canonicalize.idiom_recognition.find_first import LiftFindFirst
+from dace.transformation.passes.canonicalize.idiom_recognition.masked import MaskGuards
 from dace.transformation.passes.canonicalize.value_forwarding import ForwardValues
 
 N = dace.symbol("N")
@@ -35,12 +36,6 @@ Q = dace.symbol("Q")
 NT = dace.symbol("NT")
 KL = dace.symbol("KL")
 NC = dace.symbol("NC")
-
-
-def test_lift_reductions_constructs_every_phase() -> None:
-    """Every reduction phase is accepted directly and preserved by the family pass."""
-    for phase in ReductionPhase:
-        assert LiftReductions(phase=phase).phase is phase
 
 
 def loops_of(sdfg: dace.SDFG) -> list[LoopRegion]:
@@ -466,9 +461,9 @@ def test_cyclic_guard_bindings_refuse_instead_of_recursing():
     loop.add_edge(mid, target, InterstateEdge(assignments={"b_index": "a_index"}))
     match = dataclasses.replace(match, cond_codeblock=CodeBlock("a_index > 0"))
     assert resolve_guard_cond(match, sdfg, {}) is None
-    assert LiftReductions(phase=ReductionPhase.MASK_GUARDS).apply_pass(sdfg, {}) is None
+    assert MaskGuards().apply_pass(sdfg, {}) is None
     sdfg.validate()
-    assert LiftReductions(phase=ReductionPhase.MASK_GUARDS).apply_pass(sdfg, {}) is None
+    assert MaskGuards().apply_pass(sdfg, {}) is None
     sdfg.validate()
 
 
@@ -583,7 +578,7 @@ def test_lift_logical():
 def test_lift_find_first():
     """FIND_FIRST: the early-exit record becomes one ``FindFirst``, values match with and without a hit."""
     sdfg = capture.to_sdfg(simplify=True)
-    assert LiftReductions().apply_pass(sdfg, {}) is not None
+    assert LiftFindFirst().apply_pass(sdfg, {}) is not None
     sdfg.validate()
     assert num_find_firsts(sdfg) == 1
 
@@ -628,7 +623,6 @@ def test_lift_ignores_scans_and_copies():
 
 
 if __name__ == "__main__":
-    test_lift_reductions_constructs_every_phase()
     test_scalar_sum_is_carried_without_guard()
     test_copy_chain_resolves_to_the_accumulator()
     test_guarded_sum_carries_its_guard()

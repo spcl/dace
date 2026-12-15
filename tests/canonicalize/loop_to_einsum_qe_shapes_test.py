@@ -20,8 +20,8 @@ from dace.memlet import Memlet
 from dace.properties import CodeBlock
 from dace.sdfg.state import ConditionalBlock, ControlFlowRegion, LoopRegion
 from dace.transformation.passes.canonicalize.forward_to_element import ForwardToElement
-from dace.transformation.passes.canonicalize.idiom_recognition.carried import LiftReductions, ReductionPhase
 from dace.transformation.passes.canonicalize.idiom_recognition.lift_contractions import LiftContractions
+from dace.transformation.passes.canonicalize.idiom_recognition.masked import MaskGuards
 from dace.transformation.passes.canonicalize.pipeline import canonicalize
 
 N = dace.symbol("N")
@@ -249,10 +249,10 @@ def test_a_guard_on_the_coefficient_becomes_a_masked_gemv():
 def test_a_guard_on_a_value_that_is_no_factor_stays():
     sdfg = guarded_sum.to_sdfg(simplify=True)
     canonicalize(sdfg, target="cpu", stages=["ingest", "normalize_statements"])  # the form the lift stage sees
-    assert LiftReductions(phase=ReductionPhase.MASK_GUARDS).apply_pass(sdfg, {}) is None
+    assert MaskGuards().apply_pass(sdfg, {}) is None
     sdfg = guarded_gemv.to_sdfg(simplify=True)
     canonicalize(sdfg, target="cpu", stages=["ingest", "normalize_statements"])
-    assert LiftReductions(phase=ReductionPhase.MASK_GUARDS).apply_pass(sdfg, {}) == 1
+    assert MaskGuards().apply_pass(sdfg, {}) == 1
 
 
 # Reproducer: The masked-reduction row kept a copy's destination subset on the masked read (CloudSC zqx, ault 926864)
@@ -281,7 +281,7 @@ def test_a_coefficient_copied_into_a_scalar_is_masked_on_its_copy():
     state.add_edge(copy_node, None, read.dst, read.dst_conn, Memlet("c_copy[0]"))
     state.remove_edge(read)
     sdfg.validate()
-    assert LiftReductions(phase=ReductionPhase.MASK_GUARDS).apply_pass(sdfg, {}) == 1
+    assert MaskGuards().apply_pass(sdfg, {}) == 1
     sdfg.validate()
     n, k = 6, 5
     x, c = guarded_operands(n, k)
@@ -304,7 +304,7 @@ def test_an_ordering_edge_into_the_stored_element_is_no_store():
     )
     read = next(n for n in state.data_nodes() if n.data == "X")
     state.add_edge(read, None, store, None, Memlet())  # CloudSC: an ordering edge into a stored array
-    assert LiftReductions(phase=ReductionPhase.MASK_GUARDS).apply_pass(sdfg, {}) == 1
+    assert MaskGuards().apply_pass(sdfg, {}) == 1
 
 
 def test_the_nonlocal_exchange_potential_lifts_under_its_invariant_branch():
@@ -336,7 +336,7 @@ def test_the_nonlocal_exchange_potential_lifts_under_its_invariant_branch():
 
 def test_the_fortran_nonlocal_exchange_potential_lifts_to_a_masked_gemv():
     sdfg = fortran_nlxx_pot()
-    assert LiftReductions(phase=ReductionPhase.MASK_GUARDS).apply_pass(sdfg, {}) == 1
+    assert MaskGuards().apply_pass(sdfg, {}) == 1
     assert LiftContractions().apply_pass(sdfg, {}) == 1
     assert len(einsums(sdfg)) == 1
     n, k, nh = 6, 7, 4

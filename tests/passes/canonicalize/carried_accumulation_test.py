@@ -7,7 +7,7 @@ import numpy as np
 import dace
 from dace import memlet as mm
 from dace.sdfg.state import LoopRegion
-from dace.transformation.passes.canonicalize.idiom_recognition.carried import LiftReductions
+from dace.transformation.passes.canonicalize.idiom_recognition.carried import CarriedAccumulationToWcr
 from dace.transformation.passes.canonicalize.pipeline import canonicalize
 
 NB, P, Q, NT = dace.symbol("NB"), dace.symbol("P"), dace.symbol("Q"), dace.symbol("NT")
@@ -86,9 +86,9 @@ def test_an_update_of_a_loop_a_recurrence_keeps_sequential_stays_plain():
     """With ``c[b + 1] = 0.5 * c[b]`` beside it the loop stays a loop whatever the update is, so it stays plain
     (vexx_k's ``result`` update; RevertNonReductionWCR undid it); alone it becomes WCR."""
     sdfg = update_loop(recurrence=True)
-    assert LiftReductions(carried_probe=True).apply_pass(sdfg, {}) is None
+    assert CarriedAccumulationToWcr().apply_pass(sdfg, {}) is None
     assert not [e for st in sdfg.states() for e in st.edges() if e.data.wcr]
-    assert LiftReductions(carried_probe=True).apply_pass(update_loop(recurrence=False), {}) == 1
+    assert CarriedAccumulationToWcr().apply_pass(update_loop(recurrence=False), {}) == 1
 
 
 def test_a_loop_rescued_only_by_an_update_that_stays_plain_converts_nothing():
@@ -104,7 +104,7 @@ def test_a_loop_rescued_only_by_an_update_that_stays_plain_converts_nothing():
     square.add_edge(tasklet, "__out", square.add_write("c"), None, mm.Memlet("c[b // 2]"))
     sdfg.reset_cfg_list()
 
-    assert LiftReductions(carried_probe=True).apply_pass(sdfg, {}) is None
+    assert CarriedAccumulationToWcr().apply_pass(sdfg, {}) is None
     assert not [e for st in sdfg.states() for e in st.edges() if e.data.wcr]
 
 

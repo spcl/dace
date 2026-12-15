@@ -25,7 +25,7 @@ from dace.codegen.codegen import inline_host_nested_sdfgs
 from dace.libraries.standard.nodes.reduce import Reduce
 from dace.sdfg import dealias
 from dace.sdfg.state import LoopRegion
-from dace.transformation.passes.canonicalize.idiom_recognition.carried import LiftReductions, ReductionPhase
+from dace.transformation.passes.loop_to_reduce import lift_scalar_reductions
 
 N = dace.symbol("N")
 
@@ -437,7 +437,7 @@ def test_sequential_expansion_connectors_survive_inlining_beside_same_named_arra
 def test_openmp_expansion_calls_dace_reduce():
     """A lifted sum loop lowers to a ``dace::reduce`` call, with no atomic anywhere."""
     sdfg = _sum_loop_sdfg()
-    assert LiftReductions(phase=ReductionPhase.SCALARS, prefer="reduce-libnode").apply_pass(sdfg, {}) == 1
+    assert lift_scalar_reductions(sdfg, prefer="reduce-libnode") == 1
     reduces = [n for n, _ in sdfg.all_nodes_recursive() if isinstance(n, Reduce)]
     assert len(reduces) == 1
     reduces[0].implementation = "CPU"

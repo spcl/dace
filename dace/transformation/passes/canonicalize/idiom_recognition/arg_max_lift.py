@@ -1,5 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
-"""Match and rewrite argmax/argmin loops for ``LiftReductions``' arg-reduction phase."""
+"""Match and rewrite argmax/argmin loops for ``LiftReductions``' arg-reduction row."""
 
 import ast
 import copy
@@ -325,12 +325,12 @@ class ArgReductionLift:
             return any(self._contains_break(n) for n in block.nodes())
         return False
 
-    def apply_arg_reductions(self, sdfg: SDFG, pipeline_results: dict[str, Any]) -> int:
-        """Lift every selected arg-reduction; return how many loops changed."""
+    def apply_arg_reductions(self, sdfg: SDFG, pipeline_results: dict[str, Any]) -> int | None:
+        """Lift every selected arg-reduction; return how many loops changed, or ``None``."""
         rewritten = 0
         only = None if self._only is None else {id(loop) for loop in self._only}
         if only is not None and not only:
-            return 0
+            return None
         replaced: set[int] = set()  # every region under a loop a rewrite removed
         for entry in candidate_loops(sdfg, pipeline_results):
             sd, region = entry.owner, entry.loop
@@ -375,7 +375,7 @@ class ArgReductionLift:
                 replaced.update(id(r) for r in region.all_control_flow_regions())
                 self.rewrite_masked_arg(ma, sd)
                 rewritten += 1
-        return rewritten
+        return rewritten or None
 
     def guarded_loop_skeleton(self, loop: LoopRegion) -> LoopSkeleton | None:
         """The gate every payload analysis in this pass shares."""

@@ -57,7 +57,6 @@ from dace.transformation.passes.canonicalize.idiom_recognition.candidates import
     index_loops,
     plan_rows,
 )
-from dace.transformation.passes.canonicalize.idiom_recognition.find_first import FindFirstLift
 from dace.transformation.passes.canonicalize.idiom_recognition.lift_preprocess import LiftPreprocess
 from dace.transformation.passes.canonicalize.idiom_recognition.masked import mask_guards
 from dace.transformation.passes.canonicalize.value_forwarding import ForwardValues
@@ -75,8 +74,9 @@ __all__ = [
     "FOLDABLE_OPS",
     "Carried",
     "ChainStep",
+    "AccumulatorCopiesToWcr",
+    "CarriedAccumulationToWcr",
     "LiftReductions",
-    "ReductionPhase",
     "Row",
     "ScanRow",
     "accumulation_step",
@@ -156,17 +156,6 @@ class Row(enum.Enum):
     ARRAY_REDUCE = "array_reduce"
     ARG_REDUCE = "arg_reduce"
     LOGICAL = "logical"
-    FIND_FIRST = "find_first"
-
-
-class ReductionPhase(enum.Enum):
-    """One pipeline position of the reduction family."""
-
-    ALL = "all"
-    MASK_GUARDS = "mask_guards"
-    SCALARS = "scalars"
-    ARG_REDUCTIONS = "arg_reductions"
-    ACCUMULATOR_CHAINS = "accumulator_chains"
     FIND_FIRST = "find_first"
 
 
@@ -2317,6 +2306,44 @@ class FoldCombines(ppl.Pass):
         return (fold_identity_seeds(sdfg) + fold_combines(sdfg)) or None
 
 
+class AccumulatorCopiesToWcr(ppl.Pass):
+    """Collapse frontend accumulator copy chains into WCR writes, after the versioning that needs them intact."""
+
+    CATEGORY: str = "Canonicalization"
+
+    def modifies(self) -> ppl.Modifies:
+        return ppl.Modifies.Everything
+
+    def should_reapply(self, modified: ppl.Modifies) -> bool:
+        return False
+
+    def depends_on(self) -> set[type[ppl.Pass] | ppl.Pass]:
+        return set()
+
+    def apply_pass(self, sdfg: SDFG, pipeline_results: dict[str, Any]) -> int | None:
+        """:returns: how many rewrites ran, or ``None``."""
+        return accumulator_copies_to_wcr(sdfg)
+
+
+class CarriedAccumulationToWcr(ppl.Pass):
+    """Turn refused loops' in-place ``X[s] = X[s] + r`` updates into WCR so they map."""
+
+    CATEGORY: str = "Canonicalization"
+
+    def modifies(self) -> ppl.Modifies:
+        return ppl.Modifies.Everything
+
+    def should_reapply(self, modified: ppl.Modifies) -> bool:
+        return False
+
+    def depends_on(self) -> set[type[ppl.Pass] | ppl.Pass]:
+        return set()
+
+    def apply_pass(self, sdfg: SDFG, pipeline_results: dict[str, Any]) -> int | None:
+        """:returns: how many updates were converted, or ``None``."""
+        return carried_accumulation_to_wcr(sdfg) or None
+
+
 @properties.make_properties
 class LiftReductions(ArgReductionLift, ppl.Pass):
     """Lift every loop-carried reduction the analysis finds, one row at a time.
@@ -2326,22 +2353,16 @@ class LiftReductions(ArgReductionLift, ppl.Pass):
     pre-normalization IR stays safe and no loop handle goes stale across rewrites. The logical rewrite always runs
     whole-SDFG: a nested loop's truth stores belong to its outer counter loop and never enter the carried plan.
     When the raw plan is empty the pass folds scalar copies once and plans again, then handles existing seeds,
-    combines, and logical stores. Runs last in recognize: it fuses refused chains, lifts what they leave,
-    and folds the seeds and combines its lifts create.
+    combines, and logical stores. Runs once per Lift stage, after the scans: it fuses refused chains, lifts what
+    they leave, and folds the seeds and combines its lifts create. The find-first row is a composite lift:
+    ``LiftFindFirst`` owns it.
     """
 
     CATEGORY: str = "Canonicalization"
 
-    phase = properties.EnumProperty(
-        dtype=ReductionPhase, default=ReductionPhase.ALL, desc="Reduction pipeline position."
-    )
-    carried_probe = properties.Property(dtype=bool, default=False, desc="Also convert refused in-place updates to WCR.")
     permissive = properties.Property(dtype=bool, default=False, desc="Use permissive scalar-reduction matching.")
     prefer = properties.Property(
         dtype=str, default="reduce-libnode", choices=["reduce-libnode", "wcr-scalar"], desc="Scalar reduction lowering."
-    )
-    chunk = properties.Property(
-        dtype=int, default=1 << 20, desc="Iterations per find-first block; zero means one block."
     )
     tie_break = properties.Property(
         dtype=str,
@@ -2352,57 +2373,34 @@ class LiftReductions(ArgReductionLift, ppl.Pass):
 
     def __init__(
         self,
-        phase: ReductionPhase = ReductionPhase.ALL,
-        carried_probe: bool = False,
         only: list[LoopRegion] | None = None,
         permissive: bool = False,
         prefer: str = "reduce-libnode",
-        chunk: int = 1 << 20,
         tie_break: str = "infer",
     ) -> None:
-        """Configure the reduction family or one of its phases.
+        """Configure the reduction family.
 
-        :param phase: Pipeline position to run; ``ALL`` runs the whole family.
-        :param carried_probe: Also convert refused loops' in-place updates to WCR.
         :param only: Restrict scalar or arg reductions to these loops.
         :param permissive: Permit the scalar row's less restrictive matching.
         :param prefer: Scalar lowering, ``reduce-libnode`` or ``wcr-scalar``.
-        :param chunk: Iterations per find-first search block; zero searches in one block.
         :param tie_break: Equal-extreme index rule: ``infer``, ``first``, or ``last``.
         """
         super().__init__()
-        self.phase = phase
-        self.carried_probe = carried_probe
         self._only = only
         self.permissive = permissive
         self.prefer = prefer
-        self.chunk = chunk
         self.tie_break = tie_break
 
     def modifies(self) -> ppl.Modifies:
-        """:returns: the graph elements this phase may rewrite."""
-        if self.phase is ReductionPhase.ARG_REDUCTIONS:
-            return ppl.Modifies.CFG | ppl.Modifies.Descriptors | ppl.Modifies.Nodes | ppl.Modifies.Memlets
+        """:returns: the graph elements this pass may rewrite."""
         return ppl.Modifies.Everything | ppl.Modifies.States
 
     def should_reapply(self, modified: ppl.Modifies) -> bool:
-        """:returns: whether another pipeline modification makes this phase relevant again."""
-        if self.phase is ReductionPhase.ARG_REDUCTIONS:
-            return False
+        """:returns: whether another pipeline modification makes this pass relevant again."""
         return bool(modified & ppl.Modifies.CFG)
 
     def apply_pass(self, sdfg: SDFG, pipeline_results: dict[str, Any]) -> int | None:
         """:returns: how many rewrites and normalizations ran, or ``None`` when nothing was planned."""
-        if self.phase is ReductionPhase.MASK_GUARDS:
-            return mask_guards(sdfg) or None
-        if self.phase is ReductionPhase.FIND_FIRST:
-            return FindFirstLift(self.chunk).apply(sdfg) or None
-        if self.phase is ReductionPhase.ARG_REDUCTIONS:
-            return self.apply_arg_reductions(sdfg, pipeline_results) or None
-        if self.phase is ReductionPhase.ACCUMULATOR_CHAINS:
-            return accumulator_copies_to_wcr(sdfg)
-        if self.phase is ReductionPhase.SCALARS:
-            return lift_scalar_reductions(sdfg, permissive=self.permissive, prefer=self.prefer, only=self._only)
         planned = self.reduction_plan(sdfg, pipeline_results)
         folded = 0
         if not planned:
@@ -2412,29 +2410,26 @@ class LiftReductions(ArgReductionLift, ppl.Pass):
             if folded:
                 planned = self.reduction_plan(sdfg, pipeline_results)
         rows = {row for _, _, row in planned}
-        # The probe runs only at its watched site, on the read-only plan before any mutating step.
-        probed = carried_accumulation_to_wcr(sdfg) if self.carried_probe else 0
         if not planned:
             # Existing reductions may still hold their seed or combine even with no loop left to lift.
             folded += fold_identity_seeds(sdfg)
             folded += fold_combines(sdfg)
-        lifted = folded + probed
+        lifted = folded
         # A guard on a coefficient becomes a masked read before the reductions lift. An opaque
         # guard never parses, so the masked rewrite (which parses condition text itself) is skipped when any
         # planned masked row guards opaquely; the other rewrites refuse such shapes on their own.
         masked = [value for _, value, row in planned if row is Row.MASKED_REDUCE]
         if masked and not any(guard_is_opaque(value.guard) for value in masked):
             lifted += mask_guards(sdfg)
-        created = 0
+        # The scalar row runs ungated: the carried analysis misses shapes its own matcher lifts.
+        before = lifted
         if Row.REDUCE in rows:
             lifted += fuse_chained_increments(sdfg)
             before = lifted
             lifted += self.lift_plain(sdfg, pipeline_results)
-            created = lifted - before
-        if Row.ARG_REDUCE in rows:
-            before = lifted
-            lifted += self.apply_arg_reductions(sdfg, pipeline_results)
-            created += lifted - before
+        else:
+            lifted += lift_scalar_reductions(sdfg, permissive=self.permissive, prefer=self.prefer, only=self._only) or 0
+        created = lifted - before
         if Row.MASKED_REDUCE in rows:
             lifted += lift_masked(sdfg, pipeline_results)
         # The array rewrite runs ungated: the carried analysis misses the multi-accumulator map shape it lifts, and
@@ -2443,8 +2438,11 @@ class LiftReductions(ArgReductionLift, ppl.Pass):
         # The logical rewrite runs ungated: truth stores of a nested loop belong to the outer
         # loop (whose counter they do not index).
         lifted += lift_logical(sdfg)
-        if Row.FIND_FIRST in rows:
-            lifted += FindFirstLift(self.chunk).apply(sdfg)
+        # The arg row sweeps what the planned rows left, ungated for the same reason: its matchers read shapes the
+        # carried analysis misses (the 2-D nests), and a planned row owns the loops it classified.
+        before = lifted
+        lifted += self.apply_arg_reductions(sdfg, pipeline_results) or 0
+        created += lifted - before
         # Normalize only reductions this family created: folding a scatter combine early pins its
         # fallback loop before the versioning and accumulator lifts can recognize it.
         if created:

@@ -7,7 +7,7 @@ import pytest
 import dace
 from dace.libraries.standard.nodes.find_first import FindFirst
 from dace.sdfg.state import BreakBlock, LoopRegion
-from dace.transformation.passes.canonicalize.idiom_recognition.carried import LiftReductions, ReductionPhase
+from dace.transformation.passes.canonicalize.idiom_recognition.find_first import LiftFindFirst
 
 N = dace.symbol("N", dace.int64)
 
@@ -83,7 +83,7 @@ def divides_by_data(a: dace.int64[N], out_index: dace.int64[1]):
 def lifted(program, name: str, chunk: int = 64) -> tuple[dace.SDFG, int | None]:
     sdfg = program.to_sdfg(simplify=True)
     sdfg.name = name
-    result = LiftReductions(phase=ReductionPhase.FIND_FIRST, chunk=chunk).apply_pass(sdfg, {})
+    result = LiftFindFirst(chunk).apply_pass(sdfg, {})
     sdfg.validate()
     return sdfg, result
 

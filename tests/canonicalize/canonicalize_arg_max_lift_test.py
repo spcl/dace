@@ -17,9 +17,10 @@ from dace.libraries.standard.nodes import Reduce
 from dace.libraries.standard.nodes.scan import Scan
 from dace.properties import CodeBlock
 from dace.sdfg.state import ConditionalBlock, ControlFlowRegion, LoopRegion
-from dace.transformation.passes.canonicalize.idiom_recognition.carried import LiftReductions, ReductionPhase
+from dace.transformation.passes.canonicalize.idiom_recognition.carried import LiftReductions
 from dace.transformation.passes.canonicalize.idiom_recognition.lift_preprocess import LiftPreprocess
 from dace.transformation.passes.canonicalize.pipeline import canonicalize
+from dace.transformation.passes.loop_to_reduce import lift_scalar_reductions
 from tests.sdfg.cfg_list_in_place_test import assert_tree_consistent
 
 
@@ -67,7 +68,7 @@ def test_tsvc_s314_max_value_only() -> None:
 
     sdfg = s314_tsvc_s314_max_value_only.to_sdfg(simplify=True)
     assert _num_loops(sdfg) == 1
-    res = LiftReductions(phase=ReductionPhase.ARG_REDUCTIONS).apply_pass(sdfg, {})
+    res = LiftReductions().apply_arg_reductions(sdfg, {})
     sdfg.validate()
     assert res == 1
     assert_cfg_list_matches_reset(sdfg)
@@ -95,9 +96,9 @@ def test_the_lift_on_a_split_takes_the_loops_it_is_given() -> None:
     sdfg = max_fold.to_sdfg(simplify=True)
     LiftPreprocess().apply_pass(sdfg, {})
     loops = [r for r in sdfg.all_control_flow_regions() if isinstance(r, LoopRegion)]
-    assert LiftReductions(phase=ReductionPhase.ARG_REDUCTIONS, only=[]).apply_pass(sdfg, {}) is None
-    assert LiftReductions(phase=ReductionPhase.ARG_REDUCTIONS, only=[sdfg]).apply_pass(sdfg, {}) is None
-    assert LiftReductions(phase=ReductionPhase.ARG_REDUCTIONS, only=loops).apply_pass(sdfg, {}) == 1
+    assert LiftReductions(only=[]).apply_arg_reductions(sdfg, {}) is None
+    assert LiftReductions(only=[sdfg]).apply_arg_reductions(sdfg, {}) is None
+    assert LiftReductions(only=loops).apply_arg_reductions(sdfg, {}) == 1
 
 
 def test_tsvc_s316_min_value_only() -> None:
@@ -112,7 +113,7 @@ def test_tsvc_s316_min_value_only() -> None:
         result[0] = x
 
     sdfg = s316.to_sdfg(simplify=True)
-    res = LiftReductions(phase=ReductionPhase.ARG_REDUCTIONS).apply_pass(sdfg, {})
+    res = LiftReductions().apply_arg_reductions(sdfg, {})
     sdfg.validate()
     assert res == 1
 
@@ -137,7 +138,7 @@ def test_max_corner_first_element_is_max() -> None:
         result[0] = x
 
     sdfg = kernel_max_corner_first_element_is_max.to_sdfg(simplify=True)
-    LiftReductions(phase=ReductionPhase.ARG_REDUCTIONS).apply_pass(sdfg, {})
+    LiftReductions().apply_arg_reductions(sdfg, {})
     sdfg.validate()
     a = np.array([100.0, 1.0, 2.0, 3.0, 4.0, 5.0])
     out = np.zeros(1)
@@ -164,7 +165,7 @@ def test_lifts_abs_transform_s3113() -> None:
         b[0] = maxv
 
     sdfg = s3113.to_sdfg(simplify=True)
-    res = LiftReductions(phase=ReductionPhase.ARG_REDUCTIONS).apply_pass(sdfg, {})
+    res = LiftReductions().apply_arg_reductions(sdfg, {})
     assert res == 1, "abs-transform max reduction should lift"
     sdfg.validate()
     assert _num_loops(sdfg) == 0 and _num_reduces(sdfg) == 1
@@ -221,7 +222,7 @@ def test_refuses_index_tracking_s315() -> None:
         result[0] = x + float(index)
 
     sdfg = s315.to_sdfg(simplify=True)
-    res = LiftReductions(phase=ReductionPhase.ARG_REDUCTIONS).apply_pass(sdfg, {})
+    res = LiftReductions().apply_arg_reductions(sdfg, {})
     assert res is None, "index-tracking variant should be refused in v1"
 
 
@@ -238,7 +239,7 @@ def test_refuses_non_comparison_condition() -> None:
         result[0] = x
 
     sdfg = kernel_refuses_non_comparison_condition.to_sdfg(simplify=True)
-    res = LiftReductions(phase=ReductionPhase.ARG_REDUCTIONS).apply_pass(sdfg, {})
+    res = LiftReductions().apply_arg_reductions(sdfg, {})
     # The compound condition is wrapped in a chain of iedges that the matcher
     # can't trace back to a single ``Compare`` AST node. Refuse.
     assert res is None
@@ -256,7 +257,7 @@ def test_refuses_subtraction_op() -> None:
         result[0] = x
 
     sdfg = kernel_refuses_subtraction_op.to_sdfg(simplify=True)
-    res = LiftReductions(phase=ReductionPhase.ARG_REDUCTIONS).apply_pass(sdfg, {})
+    res = LiftReductions().apply_arg_reductions(sdfg, {})
     assert res is None
 
 
@@ -279,7 +280,7 @@ def test_strided_value_fold_reads_only_the_visited_elements() -> None:
         out[0] = x
 
     sdfg = strided_min.to_sdfg(simplify=True)
-    assert LiftReductions(phase=ReductionPhase.ARG_REDUCTIONS).apply_pass(sdfg, {}) == 1
+    assert LiftReductions().apply_arg_reductions(sdfg, {}) == 1
     sdfg.validate()
     assert _num_loops(sdfg) == 0
     steps = [
@@ -309,9 +310,7 @@ def test_lookalike_refuses_symbolic_stride() -> None:
                 x = a[i]
         result[0] = x
 
-    res = LiftReductions(phase=ReductionPhase.ARG_REDUCTIONS).apply_pass(
-        kernel_lookalike_refuses_symbolic_stride.to_sdfg(simplify=True), {}
-    )
+    res = LiftReductions().apply_arg_reductions(kernel_lookalike_refuses_symbolic_stride.to_sdfg(simplify=True), {})
     assert res is None, "symbolic stride must be refused"
 
 
@@ -329,7 +328,7 @@ def test_lookalike_refuses_carrier_written_to_constant() -> None:
                 x = 0.0
         result[0] = x
 
-    res = LiftReductions(phase=ReductionPhase.ARG_REDUCTIONS).apply_pass(
+    res = LiftReductions().apply_arg_reductions(
         kernel_lookalike_refuses_carrier_written_to_constant.to_sdfg(simplify=True), {}
     )
     assert res is None, "constant write under cond is not argmax"
@@ -351,7 +350,7 @@ def test_lookalike_refuses_cond_doesnt_reference_carrier() -> None:
                 x = a[i]
         result[0] = x
 
-    res = LiftReductions(phase=ReductionPhase.ARG_REDUCTIONS).apply_pass(
+    res = LiftReductions().apply_arg_reductions(
         kernel_lookalike_refuses_cond_doesnt_reference_carrier.to_sdfg(simplify=True), {}
     )
     assert res is None, "cond reading a different array is not argmax"
@@ -374,7 +373,7 @@ def test_lookalike_refuses_body_after_conditional() -> None:
             b[i] = x  # extra unconditional body work
         result[0] = x
 
-    res = LiftReductions(phase=ReductionPhase.ARG_REDUCTIONS).apply_pass(
+    res = LiftReductions().apply_arg_reductions(
         kernel_lookalike_refuses_body_after_conditional.to_sdfg(simplify=True), {}
     )
     assert res is None, "unconditional body work alongside the cond is not pure argmax"
@@ -393,9 +392,7 @@ def constant_init_carrier(a: dace.float64[N], result: dace.float64[1]):
 def test_constant_init_carrier_lifts_and_keeps_the_seed() -> None:
     """A constant carrier init is lifted, with the seed kept as the WCR identity."""
     sdfg = constant_init_carrier.to_sdfg(simplify=True)
-    assert LiftReductions(phase=ReductionPhase.ARG_REDUCTIONS).apply_pass(sdfg, {}) == 1, (
-        "a constant carrier init is in scope for the lift"
-    )
+    assert LiftReductions().apply_arg_reductions(sdfg, {}) == 1, "a constant carrier init is in scope for the lift"
     sdfg.validate()
     a = np.array([1.0, 5.0, -3.0, 2.0])
     out = np.zeros(1)
@@ -412,7 +409,7 @@ def test_constant_init_carrier_matches_the_sequential_loop_on_all_negative_data(
     ref_sdfg(a=a.copy(), result=ref, N=4)
 
     sdfg = constant_init_carrier.to_sdfg(simplify=True)
-    assert LiftReductions(phase=ReductionPhase.ARG_REDUCTIONS).apply_pass(sdfg, {}) == 1
+    assert LiftReductions().apply_arg_reductions(sdfg, {}) == 1
     sdfg.validate()
     out = np.zeros(1)
     sdfg(a=a.copy(), result=out, N=4)
@@ -438,7 +435,7 @@ def test_argmax_doesnt_lift_a_plain_reduction_loop() -> None:
             s = s + a[i]
         result[0] = s
 
-    res = LiftReductions(phase=ReductionPhase.ARG_REDUCTIONS).apply_pass(
+    res = LiftReductions().apply_arg_reductions(
         kernel_argmax_doesnt_lift_a_plain_reduction_loop.to_sdfg(simplify=True), {}
     )
     assert res is None, "plain reduction is not argmax"
@@ -453,9 +450,7 @@ def test_argmax_doesnt_lift_a_scan_loop() -> None:
         for i in range(N):
             out[i + 1] = out[i] + a[i]
 
-    res = LiftReductions(phase=ReductionPhase.ARG_REDUCTIONS).apply_pass(
-        kernel_argmax_doesnt_lift_a_scan_loop.to_sdfg(simplify=True), {}
-    )
+    res = LiftReductions().apply_arg_reductions(kernel_argmax_doesnt_lift_a_scan_loop.to_sdfg(simplify=True), {})
     assert res is None, "scan recurrence is not argmax"
 
 
@@ -476,7 +471,6 @@ def test_loop_to_reduce_doesnt_lift_an_argmax_loop() -> None:
     accumulators inside the guard -- so the kernel updated to actually
     exercise that.
     """
-    from dace.transformation.passes.canonicalize.idiom_recognition.carried import LiftReductions, ReductionPhase
 
     @dace.program
     def argmax_kernel(a: dace.float64[N], val_out: dace.float64[1], idx_out: dace.int64[1]):
@@ -490,13 +484,13 @@ def test_loop_to_reduce_doesnt_lift_an_argmax_loop() -> None:
         idx_out[0] = idx
 
     sdfg = argmax_kernel.to_sdfg(simplify=True)
-    res = LiftReductions(phase=ReductionPhase.SCALARS).apply_pass(sdfg, {})
+    res = lift_scalar_reductions(sdfg)
     assert res is None, "LoopToReduce must not lift conditional argmax loops (two accumulators in the branch)"
 
     reduces_before = _num_reduces(sdfg)
-    assert LiftReductions(phase=ReductionPhase.SCALARS, prefer="wcr-scalar").apply_pass(sdfg, {}) is None
+    assert lift_scalar_reductions(sdfg, prefer="wcr-scalar") is None
     assert _num_reduces(sdfg) == reduces_before, (
-        "LiftReductions(phase=ReductionPhase.SCALARS, wcr-scalar) must also refuse argmax: branch body has two accumulator writes"
+        "lift_scalar_reductions(wcr-scalar) must also refuse argmax: branch body has two accumulator writes"
     )
 
 
@@ -521,14 +515,13 @@ def test_loop_to_scan_doesnt_lift_an_argmax_loop():
 def test_loop_to_reduce_doesnt_lift_a_scan_loop() -> None:
     """Cross-check the other direction: a scan loop must not be picked up by
     LoopToReduce."""
-    from dace.transformation.passes.canonicalize.idiom_recognition.carried import LiftReductions, ReductionPhase
 
     @dace.program
     def scan(a: dace.float64[N], out: dace.float64[N + 1]):
         for i in range(N):
             out[i + 1] = out[i] + a[i]
 
-    res = LiftReductions(phase=ReductionPhase.SCALARS).apply_pass(scan.to_sdfg(simplify=True), {})
+    res = lift_scalar_reductions(scan.to_sdfg(simplify=True))
     assert res is None, "LoopToReduce must not lift scan recurrences"
 
 
@@ -661,7 +654,7 @@ def test_symbol_carrier_positive() -> None:
     """
     sdfg = _build_symbol_argmax_sdfg("s_arg_pos", in_loop_write_rhs="a[i]")
     sdfg.validate()
-    res = LiftReductions(phase=ReductionPhase.ARG_REDUCTIONS).apply_pass(sdfg, {})
+    res = LiftReductions().apply_arg_reductions(sdfg, {})
     assert res == 1, "symbol-carrier argmax must lift"
     sdfg.validate()
     assert _num_loops(sdfg) == 0
@@ -682,9 +675,7 @@ def test_symbol_carrier_over_integers(op: str, reduce_fn: Callable[[np.ndarray],
     crashed the pass."""
     sdfg = _build_symbol_argmax_sdfg("s_arg_int", in_loop_write_rhs="a[i]", op=op, dtype=dace.int32)
     sdfg.validate()
-    assert LiftReductions(phase=ReductionPhase.ARG_REDUCTIONS).apply_pass(sdfg, {}) == 1, (
-        "integer symbol-carrier argmax must lift"
-    )
+    assert LiftReductions().apply_arg_reductions(sdfg, {}) == 1, "integer symbol-carrier argmax must lift"
     sdfg.validate()
     assert _num_loops(sdfg) == 0
 
@@ -704,7 +695,7 @@ def test_symbol_carrier_negative_wrong_rhs() -> None:
     """
     sdfg = _build_symbol_argmax_sdfg("s_arg_neg", in_loop_write_rhs="i")
     sdfg.validate()
-    res = LiftReductions(phase=ReductionPhase.ARG_REDUCTIONS).apply_pass(sdfg, {})
+    res = LiftReductions().apply_arg_reductions(sdfg, {})
     assert res is None, "wrong-RHS symbol-carrier write must be refused"
 
 
@@ -775,7 +766,7 @@ def test_symbol_carrier_argmax_with_index(op: str, reducer: Callable[[np.ndarray
 
     sdfg = build_symbol_argmax_index_sdfg("s_argidx_" + ("max" if op == ">" else "min"), op=op)
     sdfg.validate()
-    res = LiftReductions(phase=ReductionPhase.ARG_REDUCTIONS).apply_pass(sdfg, {})
+    res = LiftReductions().apply_arg_reductions(sdfg, {})
     assert res == 1, "argmax-with-index must lift"
     sdfg.validate()
     assert _num_loops(sdfg) == 0
@@ -800,7 +791,7 @@ def test_symbol_carrier_inline_condition_max() -> None:
     parse the comparison straight off the condition codeblock."""
     sdfg = _build_symbol_argmax_sdfg("s_arg_inline_max", in_loop_write_rhs="a[i]", op=">", inline_cond=True)
     sdfg.validate()
-    res = LiftReductions(phase=ReductionPhase.ARG_REDUCTIONS).apply_pass(sdfg, {})
+    res = LiftReductions().apply_arg_reductions(sdfg, {})
     assert res == 1, "inline-condition symbol-carrier argmax must lift"
     sdfg.validate()
     assert _num_loops(sdfg) == 0 and _num_reduces(sdfg) == 1
@@ -822,7 +813,7 @@ def test_symbol_carrier_min_inline_all_positive() -> None:
     returned (it is the TSVC s316 shape)."""
     sdfg = _build_symbol_argmax_sdfg("s_arg_inline_min", in_loop_write_rhs="a[i]", op="<", inline_cond=True)
     sdfg.validate()
-    res = LiftReductions(phase=ReductionPhase.ARG_REDUCTIONS).apply_pass(sdfg, {})
+    res = LiftReductions().apply_arg_reductions(sdfg, {})
     assert res == 1, "inline-condition symbol-carrier argmin must lift"
     sdfg.validate()
 
@@ -915,7 +906,7 @@ def test_strided_abs_argmax_with_index_s318(op: str, reducer: Callable[[np.ndarr
         f"s318_{gather_form}_{'max' if op == '>' else 'min'}", op=op, gather_form=gather_form
     )
     sdfg.validate()
-    res = LiftReductions(phase=ReductionPhase.ARG_REDUCTIONS).apply_pass(sdfg, {})
+    res = LiftReductions().apply_arg_reductions(sdfg, {})
     assert res == 1, f"strided abs-argmax-with-index ({gather_form}) must lift"
     sdfg.validate()
     assert _num_loops(sdfg) == 0
@@ -955,7 +946,7 @@ def test_s318_lift_streams_the_gather_rather_than_staging_it(gather_form: str) -
     from dace.libraries.standard.nodes import ArgReduce
 
     sdfg = _build_strided_abs_argmax_index_sdfg(f"s318_stream_{gather_form}", gather_form=gather_form)
-    assert LiftReductions(phase=ReductionPhase.ARG_REDUCTIONS).apply_pass(sdfg, {}) == 1
+    assert LiftReductions().apply_arg_reductions(sdfg, {}) == 1
     sdfg.validate()
 
     assert _scaling_transients(sdfg) == [], "the lift allocated a problem-sized buffer"
@@ -981,7 +972,7 @@ def test_s318_streamed_lift_keeps_the_first_extreme_on_ties(op: str, reducer: Ca
     sdfg = _build_strided_abs_argmax_index_sdfg(
         f"s318_ties_{'max' if op == '>' else 'min'}", op=op, gather_form="closed"
     )
-    assert LiftReductions(phase=ReductionPhase.ARG_REDUCTIONS).apply_pass(sdfg, {}) == 1
+    assert LiftReductions().apply_arg_reductions(sdfg, {}) == 1
     sdfg.validate()
 
     a = np.zeros(al)
@@ -1010,9 +1001,7 @@ def test_strided_refuses_nonaffine_gather() -> None:
         if e.data.assignments and "a_index" in e.data.assignments:
             e.data.assignments["a_index"] = "a[i * i]"
     sdfg.validate()
-    assert LiftReductions(phase=ReductionPhase.ARG_REDUCTIONS).apply_pass(sdfg, {}) is None, (
-        "non-affine gather must be refused"
-    )
+    assert LiftReductions().apply_arg_reductions(sdfg, {}) is None, "non-affine gather must be refused"
 
 
 def test_strided_refuses_loop_variant_base() -> None:
@@ -1033,9 +1022,7 @@ def test_strided_refuses_loop_variant_base() -> None:
         elif not e.data.assignments and getattr(e.src, "label", "") == "cond_prep":
             e.data.assignments["m"] = "m + 1"  # m reassigned in the body -> loop-variant
     sdfg.validate()
-    assert LiftReductions(phase=ReductionPhase.ARG_REDUCTIONS).apply_pass(sdfg, {}) is None, (
-        "loop-variant gather base must be refused"
-    )
+    assert LiftReductions().apply_arg_reductions(sdfg, {}) is None, "loop-variant gather base must be refused"
 
 
 def test_strided_refuses_seed_position_mismatch() -> None:
@@ -1047,9 +1034,7 @@ def test_strided_refuses_seed_position_mismatch() -> None:
         if "x" in (e.data.assignments or {}):
             e.data.assignments["x"] = "abs(a[5])"  # seed at the wrong position
     sdfg.validate()
-    assert LiftReductions(phase=ReductionPhase.ARG_REDUCTIONS).apply_pass(sdfg, {}) is None, (
-        "seed-position mismatch must be refused"
-    )
+    assert LiftReductions().apply_arg_reductions(sdfg, {}) is None, "seed-position mismatch must be refused"
 
 
 def test_strided_refuses_index_init_mismatch() -> None:
@@ -1061,9 +1046,7 @@ def test_strided_refuses_index_init_mismatch() -> None:
         if "index" in (e.data.assignments or {}):
             e.data.assignments["index"] = "3"
     sdfg.validate()
-    assert LiftReductions(phase=ReductionPhase.ARG_REDUCTIONS).apply_pass(sdfg, {}) is None, (
-        "index-init != start-1 must be refused"
-    )
+    assert LiftReductions().apply_arg_reductions(sdfg, {}) is None, "index-init != start-1 must be refused"
 
 
 def test_strided_refuses_value_only_no_transform_no_index() -> None:
@@ -1100,9 +1083,7 @@ def test_strided_refuses_value_only_no_transform_no_index() -> None:
     tv = post.add_tasklet("wv", {}, {"__o"}, "__o = x", language=dace.dtypes.Language.Python)
     post.add_edge(tv, "__o", post.add_write("result"), None, dace.Memlet("result[0]"))
     sdfg.validate()
-    assert LiftReductions(phase=ReductionPhase.ARG_REDUCTIONS).apply_pass(sdfg, {}) is None, (
-        "value-only strided gather must be refused"
-    )
+    assert LiftReductions().apply_arg_reductions(sdfg, {}) is None, "value-only strided gather must be refused"
 
 
 # 2-D contiguous nested argmax (TSVC s3110 / s13110).
@@ -1213,7 +1194,7 @@ def test_shifted_gather_max_value_only_lifts() -> None:
 
     sdfg = shifted_max.to_sdfg(simplify=True)
     assert _num_loops(sdfg) == 1
-    assert LiftReductions(phase=ReductionPhase.ARG_REDUCTIONS).apply_pass(sdfg, {}) == 1, "shifted gather must lift"
+    assert LiftReductions().apply_arg_reductions(sdfg, {}) == 1, "shifted gather must lift"
     sdfg.validate()
     assert _num_loops(sdfg) == 0
     assert _num_reduces(sdfg) == 1
@@ -1239,7 +1220,7 @@ def test_shifted_gather_min_value_only_lifts() -> None:
         result[0] = x
 
     sdfg = shifted_min.to_sdfg(simplify=True)
-    assert LiftReductions(phase=ReductionPhase.ARG_REDUCTIONS).apply_pass(sdfg, {}) == 1
+    assert LiftReductions().apply_arg_reductions(sdfg, {}) == 1
     sdfg.validate()
     assert _num_loops(sdfg) == 0
     assert _num_reduces(sdfg) == 1
@@ -1266,7 +1247,7 @@ def test_shifted_gather_seed_element_is_the_extreme() -> None:
         result[0] = x
 
     sdfg = shifted_seed.to_sdfg(simplify=True)
-    assert LiftReductions(phase=ReductionPhase.ARG_REDUCTIONS).apply_pass(sdfg, {}) == 1
+    assert LiftReductions().apply_arg_reductions(sdfg, {}) == 1
     sdfg.validate()
     a = np.array([100.0, 1.0, 2.0, 3.0, 4.0, 5.0])
     out = np.zeros(1)
@@ -1287,7 +1268,7 @@ def test_shifted_gather_refuses_mismatched_value_write() -> None:
                 x = a[i + 1]
         result[0] = x
 
-    assert LiftReductions(phase=ReductionPhase.ARG_REDUCTIONS).apply_pass(mismatched.to_sdfg(simplify=True), {}) is None
+    assert LiftReductions().apply_arg_reductions(mismatched.to_sdfg(simplify=True), {}) is None
 
 
 def test_shifted_gather_with_index_refused() -> None:
@@ -1310,9 +1291,7 @@ def test_shifted_gather_with_index_refused() -> None:
         idx_result[0] = idx
 
     sdfg = shifted_idx.to_sdfg(simplify=True)
-    assert LiftReductions(phase=ReductionPhase.ARG_REDUCTIONS).apply_pass(sdfg, {}) is None, (
-        "shifted gather with index must be refused"
-    )
+    assert LiftReductions().apply_arg_reductions(sdfg, {}) is None, "shifted gather with index must be refused"
     assert sum(1 for n, _ in sdfg.all_nodes_recursive() if isinstance(n, ArgReduce)) == 0
 
     n = 12
@@ -1367,7 +1346,7 @@ def test_tsvc_s331_predicate_index_lifts_to_wcr_max_map() -> None:
 
     sdfg = s331.to_sdfg(simplify=True)
     assert _num_loops(sdfg) == 1
-    assert LiftReductions(phase=ReductionPhase.ARG_REDUCTIONS).apply_pass(sdfg, {}) == 1
+    assert LiftReductions().apply_arg_reductions(sdfg, {}) == 1
     sdfg.validate()
     assert _num_loops(sdfg) == 0
     assert _num_wcr_max_maps(sdfg) == 1
@@ -1396,7 +1375,7 @@ def test_predicate_index_empty_predicate_set_yields_the_seed() -> None:
         b[0] = j
 
     sdfg = s331_seed.to_sdfg(simplify=True)
-    assert LiftReductions(phase=ReductionPhase.ARG_REDUCTIONS).apply_pass(sdfg, {}) == 1
+    assert LiftReductions().apply_arg_reductions(sdfg, {}) == 1
     sdfg.validate()
     assert _num_loops(sdfg) == 0
 
@@ -1422,7 +1401,7 @@ def test_predicate_index_offset_loop_and_threshold_scalar() -> None:
         b[0] = j
 
     sdfg = s331_thr.to_sdfg(simplify=True)
-    assert LiftReductions(phase=ReductionPhase.ARG_REDUCTIONS).apply_pass(sdfg, {}) == 1
+    assert LiftReductions().apply_arg_reductions(sdfg, {}) == 1
     sdfg.validate()
     assert _num_loops(sdfg) == 0
 
@@ -1453,7 +1432,7 @@ def test_predicate_index_refuses_seed_above_the_loop_start() -> None:
         b[0] = j
 
     sdfg = high_seed_predicate_index_refuses_seed_above_the_loop_start.to_sdfg(simplify=True)
-    assert LiftReductions(phase=ReductionPhase.ARG_REDUCTIONS).apply_pass(sdfg, {}) is None
+    assert LiftReductions().apply_arg_reductions(sdfg, {}) is None
     assert _num_loops(sdfg) == 1
 
     n = 16
@@ -1475,7 +1454,7 @@ def test_predicate_index_refuses_guard_reading_the_carrier() -> None:
         b[0] = j
 
     sdfg = first_match.to_sdfg(simplify=True)
-    assert LiftReductions(phase=ReductionPhase.ARG_REDUCTIONS).apply_pass(sdfg, {}) is None
+    assert LiftReductions().apply_arg_reductions(sdfg, {}) is None
     assert _num_loops(sdfg) == 1
 
     n = 16
@@ -1499,7 +1478,7 @@ def test_predicate_index_refuses_extra_true_branch_write() -> None:
         b[0] = j + k
 
     sdfg = two_writes.to_sdfg(simplify=True)
-    assert LiftReductions(phase=ReductionPhase.ARG_REDUCTIONS).apply_pass(sdfg, {}) is None
+    assert LiftReductions().apply_arg_reductions(sdfg, {}) is None
     assert _num_loops(sdfg) == 1
 
 
@@ -1516,7 +1495,7 @@ def test_predicate_index_refuses_break() -> None:
         b[0] = j
 
     sdfg = with_break.to_sdfg(simplify=True)
-    assert LiftReductions(phase=ReductionPhase.ARG_REDUCTIONS).apply_pass(sdfg, {}) is None
+    assert LiftReductions().apply_arg_reductions(sdfg, {}) is None
     assert _num_loops(sdfg) == 1
 
 
@@ -1532,7 +1511,7 @@ def test_predicate_index_refuses_indirect_guard_read() -> None:
         b[0] = j
 
     sdfg = indirect.to_sdfg(simplify=True)
-    assert LiftReductions(phase=ReductionPhase.ARG_REDUCTIONS).apply_pass(sdfg, {}) is None
+    assert LiftReductions().apply_arg_reductions(sdfg, {}) is None
     assert _num_loops(sdfg) == 1
 
 
@@ -1555,7 +1534,7 @@ def test_predicate_index_refuses_stale_seed_behind_a_prior_loop() -> None:
 
     sdfg = stale_seed.to_sdfg(simplify=True)
     assert _num_loops(sdfg) == 2
-    assert LiftReductions(phase=ReductionPhase.ARG_REDUCTIONS).apply_pass(sdfg, {}) is None
+    assert LiftReductions().apply_arg_reductions(sdfg, {}) is None
     assert _num_loops(sdfg) == 2
 
     n = 12
@@ -1578,7 +1557,7 @@ def test_predicate_index_does_not_mutate_on_refusal() -> None:
 
     sdfg = high_seed_predicate_index_does_not_mutate_on_refusal.to_sdfg(simplify=True)
     before = sdfg.to_json()
-    assert LiftReductions(phase=ReductionPhase.ARG_REDUCTIONS).apply_pass(sdfg, {}) is None
+    assert LiftReductions().apply_arg_reductions(sdfg, {}) is None
     assert sdfg.to_json() == before
 
 
@@ -1626,9 +1605,7 @@ def test_tsvc_s318_closed_form_gather_lifts_with_value_and_index() -> None:
 
     sdfg = s318_closed_tsvc_s318_closed_form_gather_lifts_with_value_and_index.to_sdfg(simplify=True)
     assert _num_loops(sdfg) == 1
-    assert LiftReductions(phase=ReductionPhase.ARG_REDUCTIONS).apply_pass(sdfg, {}) == 1, (
-        "closed-form strided abs-argmax with index must lift"
-    )
+    assert LiftReductions().apply_arg_reductions(sdfg, {}) == 1, "closed-form strided abs-argmax with index must lift"
     sdfg.validate()
     assert _num_loops(sdfg) == 0
 
@@ -1673,9 +1650,9 @@ def test_tsvc_s318_frontend_shape_is_refused_pending_iv_closure() -> None:
     assert len(loops) == 1
     # The cause, asserted rather than described: the skeleton matches, the IV ``k`` is still carried.
     assert not any(isinstance(b, dace.SDFGState) and len(b.nodes()) > 0 for b in loops[0].nodes())
-    assert LiftReductions(phase=ReductionPhase.ARG_REDUCTIONS).guarded_loop_skeleton(loops[0]) is not None
+    assert LiftReductions().guarded_loop_skeleton(loops[0]) is not None
     assert any("k" in e.data.assignments for e in loops[0].edges())
-    assert LiftReductions(phase=ReductionPhase.ARG_REDUCTIONS).apply_pass(sdfg, {}) is None
+    assert LiftReductions().apply_arg_reductions(sdfg, {}) is None
     assert _num_loops(sdfg) == 1
 
     inc, n_iter = 2, 11
@@ -1708,7 +1685,7 @@ def test_argmax_no_match_keeps_the_seed_value_and_index() -> None:
         idx_result[0] = index
 
     sdfg = s318_closed_argmax_no_match_keeps_the_seed_value_and_index.to_sdfg(simplify=True)
-    assert LiftReductions(phase=ReductionPhase.ARG_REDUCTIONS).apply_pass(sdfg, {}) == 1
+    assert LiftReductions().apply_arg_reductions(sdfg, {}) == 1
     sdfg.validate()
 
     inc, n_iter = 2, 8
@@ -1792,7 +1769,7 @@ def test_arg_max_lift_doesnt_lift_break_loop() -> None:
                 break
             a[i] = a[i] + b[i] * c[i]
 
-    res = LiftReductions(phase=ReductionPhase.ARG_REDUCTIONS).apply_pass(s481.to_sdfg(simplify=True), {})
+    res = LiftReductions().apply_arg_reductions(s481.to_sdfg(simplify=True), {})
     assert res is None
 
 
@@ -1873,7 +1850,7 @@ def test_partial_nan_propagating_max_3d_lifts() -> None:
     becomes ONE reduction whose combine is that update verbatim, so the result is bit-identical, NaNs, ties and
     signed zeros included."""
     sdfg = nan_propagating_max_3d.to_sdfg(simplify=True)
-    assert LiftReductions(phase=ReductionPhase.ARG_REDUCTIONS).apply_pass(sdfg, {}) == 1
+    assert LiftReductions().apply_arg_reductions(sdfg, {}) == 1
     sdfg.validate()
     assert_cfg_list_matches_reset(sdfg)
     assert not _reduced_loops(sdfg, {"j1", "j2"})
@@ -1906,7 +1883,7 @@ def test_partial_nan_propagating_min_4d_lifts() -> None:
                             out[i, l] = a[i, j, k, l]
 
     sdfg = nan_propagating_min_4d.to_sdfg(simplify=True)
-    assert LiftReductions(phase=ReductionPhase.ARG_REDUCTIONS).apply_pass(sdfg, {}) == 1
+    assert LiftReductions().apply_arg_reductions(sdfg, {}) == 1
     sdfg.validate()
     assert not _reduced_loops(sdfg, {"j", "k"})
     rng = np.random.default_rng(2)
@@ -1933,7 +1910,7 @@ def test_partial_strict_max_over_three_reduced_axes_lifts() -> None:
                             out[k0] = a[k0, j1, j2, j3]
 
     sdfg = strict_max_4d.to_sdfg(simplify=True)
-    assert LiftReductions(phase=ReductionPhase.ARG_REDUCTIONS).apply_pass(sdfg, {}) == 1
+    assert LiftReductions().apply_arg_reductions(sdfg, {}) == 1
     sdfg.validate()
     assert not _reduced_loops(sdfg, {"j1", "j2", "j3"})
     rng = np.random.default_rng(3)
@@ -1959,7 +1936,7 @@ def test_partial_any_3d_lifts() -> None:
                         out[l] = True
 
     sdfg = any_3d.to_sdfg(simplify=True)
-    assert LiftReductions(phase=ReductionPhase.ARG_REDUCTIONS).apply_pass(sdfg, {}) == 1
+    assert LiftReductions().apply_arg_reductions(sdfg, {}) == 1
     sdfg.validate()
     assert not _reduced_loops(sdfg, {"b", "k"})
     a = np.random.default_rng(4).random((5, 6, 7)) > 0.98
@@ -1982,7 +1959,7 @@ def test_partial_reduction_over_an_empty_range_keeps_the_seed() -> None:
                         out[k0] = a[k0, j1, j2]
 
     sdfg = fold_into.to_sdfg(simplify=True)
-    assert LiftReductions(phase=ReductionPhase.ARG_REDUCTIONS).apply_pass(sdfg, {}) == 1
+    assert LiftReductions().apply_arg_reductions(sdfg, {}) == 1
     sdfg.validate()
     a = np.random.default_rng(5).standard_normal((3, 4, 4))
     for lo, hi in ((0, 0), (3, 1), (1, 3)):
@@ -2006,7 +1983,7 @@ def test_partial_refuses_a_nan_resetting_guard() -> None:
                         out[k0] = a[k0, j1, j2]
 
     sdfg = nan_resetting.to_sdfg(simplify=True)
-    assert LiftReductions(phase=ReductionPhase.ARG_REDUCTIONS).apply_pass(sdfg, {}) is None
+    assert LiftReductions().apply_arg_reductions(sdfg, {}) is None
     assert len(_reduced_loops(sdfg, {"j1", "j2"})) == 2
 
 
@@ -2024,7 +2001,7 @@ def test_partial_refuses_a_non_strict_guard_on_floats() -> None:
                         out[k0] = a[k0, j1, j2]
 
     sdfg = non_strict.to_sdfg(simplify=True)
-    assert LiftReductions(phase=ReductionPhase.ARG_REDUCTIONS).apply_pass(sdfg, {}) is None
+    assert LiftReductions().apply_arg_reductions(sdfg, {}) is None
 
 
 def test_partial_refuses_a_carrier_of_another_type() -> None:
@@ -2040,7 +2017,7 @@ def test_partial_refuses_a_carrier_of_another_type() -> None:
                         out[k0] = a[k0, j1, j2]
 
     sdfg = mixed.to_sdfg(simplify=True)
-    assert LiftReductions(phase=ReductionPhase.ARG_REDUCTIONS).apply_pass(sdfg, {}) is None
+    assert LiftReductions().apply_arg_reductions(sdfg, {}) is None
 
 
 def test_partial_refuses_a_diagonal_gather() -> None:
@@ -2056,7 +2033,7 @@ def test_partial_refuses_a_diagonal_gather() -> None:
                         out[k0] = a[k0, j1, j1]
 
     sdfg = diagonal.to_sdfg(simplify=True)
-    assert LiftReductions(phase=ReductionPhase.ARG_REDUCTIONS).apply_pass(sdfg, {}) is None
+    assert LiftReductions().apply_arg_reductions(sdfg, {}) is None
 
 
 def test_partial_lifts_only_the_loops_the_carrier_does_not_move_with() -> None:
@@ -2072,7 +2049,7 @@ def test_partial_lifts_only_the_loops_the_carrier_does_not_move_with() -> None:
                         out[j1] = a[k0, j1, j2]
 
     sdfg = moving_carrier.to_sdfg(simplify=True)
-    assert LiftReductions(phase=ReductionPhase.ARG_REDUCTIONS).apply_pass(sdfg, {}) == 1
+    assert LiftReductions().apply_arg_reductions(sdfg, {}) == 1
     sdfg.validate()
     assert len(_reduced_loops(sdfg, {"k0", "j1"})) == 2 and not _reduced_loops(sdfg, {"j2"})
     rng = np.random.default_rng(7)
@@ -2117,7 +2094,7 @@ def test_value_fold_keeps_a_seed_that_is_no_element_of_the_array() -> None:
         out[0] = x
 
     sdfg = seeded_max.to_sdfg(simplify=True)
-    assert LiftReductions(phase=ReductionPhase.ARG_REDUCTIONS).apply_pass(sdfg, {}) == 1
+    assert LiftReductions().apply_arg_reductions(sdfg, {}) == 1
     assert _num_loops(sdfg) == 0
     for a, expected in (([9.0, 0.5, 0.75], 0.75), ([9.0, -1.0, -2.0], 0.25)):
         out = np.zeros(1)
@@ -2144,7 +2121,7 @@ def test_scaled_update_is_no_fold_of_the_array() -> None:
 
     for program in (scaled_symbol, scaled_data):
         sdfg = program.to_sdfg(simplify=True)
-        assert not LiftReductions(phase=ReductionPhase.ARG_REDUCTIONS).apply_pass(sdfg, {})
+        assert not LiftReductions().apply_arg_reductions(sdfg, {})
         out = np.array([0.25])
         sdfg(a=np.array([5.0, 7.0, 3.0]), out=out, N=3)
         assert out[0] == 10.0
@@ -2185,14 +2162,14 @@ def guarded_scan_sdfg(name: str) -> tuple[dace.SDFG, LoopRegion, ConditionalBloc
 
 # Reproducer: LiftReductions: a loop edge binding what the guard does not read keeps the loop (7c50a08732)
 def test_a_guarded_scan_lifts() -> None:
-    assert LiftReductions(phase=ReductionPhase.ARG_REDUCTIONS).apply_pass(guarded_scan_sdfg("guarded_scan")[0], {})
+    assert LiftReductions().apply_arg_reductions(guarded_scan_sdfg("guarded_scan")[0], {})
 
 
 # Reproducer: LiftReductions: a loop edge binding what the guard does not read keeps the loop (7c50a08732)
 def test_a_loop_edge_binding_what_the_guard_ignores_keeps_the_loop() -> None:
     sdfg, loop, block, _ = guarded_scan_sdfg("guarded_scan_counter")
     loop.edges_between(loop.start_block, block)[0].data.assignments["c"] = "c + 2"
-    assert not LiftReductions(phase=ReductionPhase.ARG_REDUCTIONS).apply_pass(sdfg, {})
+    assert not LiftReductions().apply_arg_reductions(sdfg, {})
 
 
 def test_an_else_assignment_keeps_the_loop() -> None:
@@ -2202,7 +2179,7 @@ def test_an_else_assignment_keeps_the_loop() -> None:
     first = other.add_state("first", is_start_block=True)
     other.add_edge(first, other.add_state("second"), dace.InterstateEdge(assignments={"c": "c + 1"}))
     sdfg.reset_cfg_list()
-    assert not LiftReductions(phase=ReductionPhase.ARG_REDUCTIONS).apply_pass(sdfg, {})
+    assert not LiftReductions().apply_arg_reductions(sdfg, {})
 
 
 def test_a_block_beside_the_carrier_write_keeps_the_loop() -> None:
@@ -2216,7 +2193,7 @@ def test_a_block_beside_the_carrier_write_keeps_the_loop() -> None:
     seven = store.add_tasklet("seven", {}, {"o"}, "o = 7.0")
     store.add_edge(seven, "o", store.add_write("O"), None, dace.Memlet("O[1]"))
     sdfg.reset_cfg_list()
-    assert not LiftReductions(phase=ReductionPhase.ARG_REDUCTIONS).apply_pass(sdfg, {})
+    assert not LiftReductions().apply_arg_reductions(sdfg, {})
 
 
 @dace.program

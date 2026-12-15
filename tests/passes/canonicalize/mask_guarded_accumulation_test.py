@@ -9,7 +9,7 @@ from dace import subsets, symbolic
 from dace.libraries.standard.nodes.arg_reduce import ArgReduce
 from dace.properties import CodeBlock
 from dace.sdfg.state import ConditionalBlock, ControlFlowRegion, LoopRegion
-from dace.transformation.passes.canonicalize.idiom_recognition.carried import LiftReductions, ReductionPhase
+from dace.transformation.passes.canonicalize.idiom_recognition.masked import MaskGuards
 from dace.transformation.passes.canonicalize.pipeline import canonicalize
 
 N = dace.symbol("N")
@@ -100,7 +100,7 @@ def loaded_index_program(columns) -> dace.SDFG:
 def test_a_read_at_the_guards_loaded_index_in_an_equal_extent_needs_no_guard():
     """Access-checked: the guard reads ``d[kk]`` on every path, so ``kk`` indexes ``X``'s ``K`` columns in range."""
     sdfg = loaded_index_program(K)
-    assert LiftReductions(phase=ReductionPhase.MASK_GUARDS).apply_pass(sdfg, {}) == 1
+    assert MaskGuards().apply_pass(sdfg, {}) == 1
     sdfg.validate()
     y, x, d = np.array([1.0]), np.arange(1.0, 5.0).reshape(1, 4).copy(), np.array([0.0, 2.0, -1.0, 3.0])
     idx = np.array([0, 1, 2, 3, 1], dtype=np.int64)
@@ -110,7 +110,7 @@ def test_a_read_at_the_guards_loaded_index_in_an_equal_extent_needs_no_guard():
 
 def test_a_read_at_the_guards_loaded_index_in_another_extent_stays_guarded():
     """``X`` holds ``N`` columns: ``d[kk]`` in range says nothing about ``X[0, kk]``."""
-    assert LiftReductions(phase=ReductionPhase.MASK_GUARDS).apply_pass(loaded_index_program(N), {}) is None
+    assert MaskGuards().apply_pass(loaded_index_program(N), {}) is None
 
 
 def live_out_scalar_program() -> dace.SDFG:
@@ -216,7 +216,7 @@ def test_an_indirect_read_whose_address_depends_on_the_guard_stays_guarded():
     sdfg = indirect_read_program()
     sdfg.validate()
 
-    assert LiftReductions(phase=ReductionPhase.MASK_GUARDS).apply_pass(sdfg, {}) is None
+    assert MaskGuards().apply_pass(sdfg, {}) is None
 
     assert any(isinstance(block, ConditionalBlock) for block in sdfg.all_control_flow_blocks(recursive=True))
     y = np.ones(1)
@@ -228,7 +228,7 @@ def test_an_address_symbol_assigned_inside_the_guard_stays_guarded():
     sdfg = indirect_read_program(index_on_edge=True)
     sdfg.validate()
 
-    assert LiftReductions(phase=ReductionPhase.MASK_GUARDS).apply_pass(sdfg, {}) is None
+    assert MaskGuards().apply_pass(sdfg, {}) is None
 
     assert any(isinstance(block, ConditionalBlock) for block in sdfg.all_control_flow_blocks(recursive=True))
     y = np.ones(1)
@@ -240,7 +240,7 @@ def test_a_guarded_store_to_a_live_out_scalar_stays_guarded():
     sdfg = live_out_scalar_program()
     sdfg.validate()
 
-    assert LiftReductions(phase=ReductionPhase.MASK_GUARDS).apply_pass(sdfg, {}) is None
+    assert MaskGuards().apply_pass(sdfg, {}) is None
 
     y = np.ones(1)
     out = np.full(1, -1.0)
@@ -253,7 +253,7 @@ def test_a_loop_carried_scalar_read_before_its_write_stays_guarded():
     sdfg = carried_scalar_program()
     sdfg.validate()
 
-    assert LiftReductions(phase=ReductionPhase.MASK_GUARDS).apply_pass(sdfg, {}) is None
+    assert MaskGuards().apply_pass(sdfg, {}) is None
 
     y = np.zeros(1)
     sdfg(y=y, c=np.array([1.0, 0.0]), K=2)
@@ -290,7 +290,7 @@ def test_a_shifted_guard_masks_the_accumulation_with_the_shift_operator():
     sdfg = shifted_guard_program()
     sdfg.validate()
 
-    assert LiftReductions(phase=ReductionPhase.MASK_GUARDS).apply_pass(sdfg, {}) is not None
+    assert MaskGuards().apply_pass(sdfg, {}) is not None
 
     assert not any(isinstance(block, ConditionalBlock) for block in sdfg.all_control_flow_blocks(recursive=True))
     assert any(

@@ -14,6 +14,7 @@ reads one element ``c[k]`` and nothing else, and that every store of the guarded
 
 import ast
 import copy
+from typing import Any
 
 import sympy
 from sympy.core.function import AppliedUndef
@@ -25,6 +26,7 @@ from dace.sdfg import nodes
 from dace.sdfg import utils as sdutil
 from dace.sdfg.graph import MultiConnectorEdge
 from dace.sdfg.state import ConditionalBlock, ControlFlowBlock, ControlFlowRegion, LoopRegion, SDFGState
+from dace.transformation import pass_pipeline as ppl
 from dace.transformation.interstate.move_loop_invariant_if_up import MoveLoopInvariantIfUp
 
 #: The symbols standing for the coefficient element and for the element a store rewrites.
@@ -370,6 +372,25 @@ def mask_guards(sdfg: SDFG) -> int:
     for block in [b for b in sdfg.all_control_flow_blocks(recursive=True) if isinstance(b, ConditionalBlock)]:
         count += unguard(block.sdfg, block)
     return count
+
+
+class MaskGuards(ppl.Pass):
+    """The bulk-operator preprocessing as a pass: guards on accumulation coefficients become masked reads."""
+
+    CATEGORY: str = "Canonicalization"
+
+    def modifies(self) -> ppl.Modifies:
+        return ppl.Modifies.Everything
+
+    def should_reapply(self, modified: ppl.Modifies) -> bool:
+        return False
+
+    def depends_on(self) -> set[type[ppl.Pass] | ppl.Pass]:
+        return set()
+
+    def apply_pass(self, sdfg: SDFG, pipeline_results: dict[str, Any]) -> int | None:
+        """:returns: how many guards were removed, or ``None``."""
+        return mask_guards(sdfg) or None
 
 
 def unguard(sdfg: SDFG, cond: ConditionalBlock) -> int:

@@ -23,7 +23,7 @@ from dace.frontend.python.parser import DaceProgram
 from dace.libraries.standard.nodes import Reduce
 from dace.properties import CodeBlock
 from dace.sdfg.state import BreakBlock, ConditionalBlock, ControlFlowRegion, LoopRegion
-from dace.transformation.passes.canonicalize.idiom_recognition.carried import LiftReductions, ReductionPhase
+from dace.transformation.passes.canonicalize.idiom_recognition.carried import LiftReductions
 
 N = dace.symbol("N")
 
@@ -111,7 +111,7 @@ def test_index_tie_breaking_matches_sequential(op: str, expected_idx: int) -> No
 
     sdfg = _build_symbol_argmax_index_ge(f"tie_{LiftReductions.__name__}_{expected_idx}", op=op)
     sdfg.validate()
-    res = LiftReductions(phase=ReductionPhase.ARG_REDUCTIONS).apply_pass(sdfg, {})
+    res = LiftReductions().apply_arg_reductions(sdfg, {})
     assert res == 1, f"argmax-with-index under {op!r} must lift (a refusal costs the parallelism)"
     sdfg.validate()
     assert _num_loops(sdfg) == 0, "the sequential loop must be gone"
@@ -136,7 +136,7 @@ def test_index_lift_bit_exact_on_random_and_all_equal(op: str) -> None:
         exp_val, exp_idx = _sequential_argextreme(a, op)
         # A distinct SDFG name per case -- same-named builds share a .dacecache dir.
         sdfg = _build_symbol_argmax_index_ge(f"bitexact_{tag}_{k}", op=op)
-        assert LiftReductions(phase=ReductionPhase.ARG_REDUCTIONS).apply_pass(sdfg, {}) == 1
+        assert LiftReductions().apply_arg_reductions(sdfg, {}) == 1
         sdfg.validate()
         val = np.zeros(1)
         idx = np.zeros(1, dtype=np.int64)
@@ -212,9 +212,7 @@ def test_strided_abs_index_tie_breaking_s318(op: str, expected_idx: int) -> None
 
     sdfg = _build_strided_abs_argmax_index_sdfg(f"s318_tie_{expected_idx}", op=op)
     sdfg.validate()
-    assert LiftReductions(phase=ReductionPhase.ARG_REDUCTIONS).apply_pass(sdfg, {}) == 1, (
-        f"strided abs-argmax-with-index under {op!r} must lift"
-    )
+    assert LiftReductions().apply_arg_reductions(sdfg, {}) == 1, f"strided abs-argmax-with-index under {op!r} must lift"
     sdfg.validate()
     assert _num_loops(sdfg) == 0
     assert sum(1 for nd, _ in sdfg.all_nodes_recursive() if isinstance(nd, ArgReduce)) == 1
@@ -307,13 +305,11 @@ def test_default_tie_break_is_infer_and_reproduces_the_guard(op: str, expected_i
     """The knob's DEFAULT must leave today's behaviour untouched: ``tie_break``
     defaults to ``'infer'``, and an explicit ``'infer'`` resolves ``last_wins``
     to exactly the guard-strictness inference (non-strict -> last-wins)."""
-    assert LiftReductions(phase=ReductionPhase.ARG_REDUCTIONS).tie_break == "infer", (
-        "the default must not move the corpus"
-    )
+    assert LiftReductions().tie_break == "infer", "the default must not move the corpus"
     inferred = op in (">=", "<=")
     for pass_instance in (
-        LiftReductions(phase=ReductionPhase.ARG_REDUCTIONS),
-        LiftReductions(phase=ReductionPhase.ARG_REDUCTIONS, tie_break="infer"),
+        LiftReductions(),
+        LiftReductions(tie_break="infer"),
     ):
         sdfg = _build_symbol_argmax_index_ge(f"infer_{expected_idx}", op=op)
         loop = next(r for r in sdfg.all_control_flow_regions() if isinstance(r, LoopRegion) and r.loop_variable)
@@ -348,7 +344,7 @@ def test_tie_break_knob_overrides_the_inferred_rule(op: str, knob: str, ref_op: 
 
     sdfg = _build_symbol_argmax_index_ge(f"knob_{knob}_{exp_idx}", op=op)
     sdfg.validate()
-    assert LiftReductions(phase=ReductionPhase.ARG_REDUCTIONS, tie_break=knob).apply_pass(sdfg, {}) == 1, (
+    assert LiftReductions(tie_break=knob).apply_arg_reductions(sdfg, {}) == 1, (
         f"{op!r} under tie_break={knob!r} must still lift"
     )
     sdfg.validate()
@@ -378,7 +374,7 @@ def test_tie_break_knob_is_a_noop_for_the_value_only_shape(knob: str) -> None:
 
     sdfg = s314.to_sdfg(simplify=True)
     loop = next(r for r in sdfg.all_control_flow_regions() if isinstance(r, LoopRegion) and r.loop_variable)
-    m = LiftReductions(phase=ReductionPhase.ARG_REDUCTIONS, tie_break=knob)._match(loop, sdfg)
+    m = LiftReductions(tie_break=knob)._match(loop, sdfg)
     assert m is not None and m.idx_carrier_name is None
     assert m.last_wins is False, "no index tracked -> the tie rule is unobservable"
 
@@ -434,9 +430,7 @@ def test_break_loop_is_not_lifted_to_a_whole_range_reduce() -> None:
     assert any(isinstance(nd, BreakBlock) for nd, _ in sdfg.all_nodes_recursive()), "the break must survive to the pass"
     assert _num_loops(sdfg) == 1
 
-    assert LiftReductions(phase=ReductionPhase.ARG_REDUCTIONS).apply_pass(sdfg, {}) is None, (
-        "a break loop is a find-first, not a reduction"
-    )
+    assert LiftReductions().apply_arg_reductions(sdfg, {}) is None, "a break loop is a find-first, not a reduction"
     assert _num_loops(sdfg) == 1, "the sequential break loop must be left alone"
     assert sum(1 for nd, _ in sdfg.all_nodes_recursive() if isinstance(nd, Reduce)) == 0
     sdfg.validate()
@@ -457,7 +451,7 @@ def test_break_loop_is_refused_under_every_tie_break(knob: str) -> None:
     onto a search that is first-wins by definition."""
     sdfg = _break_argmax_value_only.to_sdfg(simplify=True)
     sdfg.name = f"break_argmax_value_only_refused_{knob}"
-    assert LiftReductions(phase=ReductionPhase.ARG_REDUCTIONS, tie_break=knob).apply_pass(sdfg, {}) is None
+    assert LiftReductions(tie_break=knob).apply_arg_reductions(sdfg, {}) is None
     assert _num_loops(sdfg) == 1
     out = np.zeros(1)
     sdfg(a=_BREAK_ARRAY.copy(), result=out, NB=_BREAK_ARRAY.shape[0])
@@ -492,9 +486,7 @@ def test_break_with_index_loop_is_refused_under_every_tie_break(op: str, knob: s
     tag = {">": "gt", ">=": "ge"}[op]
     sdfg = _build_symbol_argmax_index_with_break(f"brkidx_{tag}_{knob}", op=op)
     loop = next(r for r in sdfg.all_control_flow_regions() if isinstance(r, LoopRegion) and r.loop_variable)
-    assert LiftReductions(phase=ReductionPhase.ARG_REDUCTIONS, tie_break=knob)._match(loop, sdfg) is None, (
-        "a break-derived loop must never reach a tie rule"
-    )
+    assert LiftReductions(tie_break=knob)._match(loop, sdfg) is None, "a break-derived loop must never reach a tie rule"
 
 
 # The same s318 tie question, but on FRONTEND-built programs.
@@ -553,9 +545,7 @@ def check_s318_frontend_tie(prog: DaceProgram, op: str, expected_idx: int) -> No
 
     sdfg = prog.to_sdfg(simplify=True)
     assert _num_loops(sdfg) == 1
-    assert LiftReductions(phase=ReductionPhase.ARG_REDUCTIONS).apply_pass(sdfg, {}) == 1, (
-        f"frontend s318 under {op!r} must lift"
-    )
+    assert LiftReductions().apply_arg_reductions(sdfg, {}) == 1, f"frontend s318 under {op!r} must lift"
     sdfg.validate()
     assert _num_loops(sdfg) == 0
     assert sum(1 for nd, _ in sdfg.all_nodes_recursive() if isinstance(nd, ArgReduce)) == 1
@@ -626,7 +616,7 @@ def _assert_lifted_without_a_reversed_copy(sdfg, tie):
 def test_index_lift_follows_the_loop_on_nan_data(op: str) -> None:
     tag = {">": "gt", ">=": "ge", "<": "lt", "<=": "le"}[op]
     sdfg = _build_symbol_argmax_index_ge(f"nan_index_{tag}", op=op)
-    assert LiftReductions(phase=ReductionPhase.ARG_REDUCTIONS).apply_pass(sdfg, {}) == 1
+    assert LiftReductions().apply_arg_reductions(sdfg, {}) == 1
     sdfg.validate()
     _assert_lifted_without_a_reversed_copy(sdfg, "last" if op in (">=", "<=") else "first")
     csdfg = sdfg.compile()
@@ -644,7 +634,7 @@ def test_index_lift_follows_the_loop_on_nan_data(op: str) -> None:
 def test_strided_abs_index_lift_follows_the_loop_on_nan_data(op: str) -> None:
     inc, n = 2, 9
     sdfg = _build_strided_abs_argmax_index_sdfg(f"nan_s318_{'ge' if op == '>=' else 'gt'}", op=op)
-    assert LiftReductions(phase=ReductionPhase.ARG_REDUCTIONS).apply_pass(sdfg, {}) == 1
+    assert LiftReductions().apply_arg_reductions(sdfg, {}) == 1
     sdfg.validate()
     _assert_lifted_without_a_reversed_copy(sdfg, "last" if op == ">=" else "first")
     csdfg = sdfg.compile()
@@ -867,7 +857,7 @@ def test_masked_argmin_into_array_elements_matches_the_loop(
     program: DaceProgram, non_strict: bool, gated: bool, lifts: bool
 ) -> None:
     sdfg = program.to_sdfg(simplify=True)
-    assert LiftReductions(phase=ReductionPhase.ARG_REDUCTIONS).apply_pass(sdfg, {}) == (1 if lifts else None)
+    assert LiftReductions().apply_arg_reductions(sdfg, {}) == (1 if lifts else None)
     sdfg.validate()
     assert _num_loops(sdfg) == (1 if lifts else 2), "a lift leaves the column loop only"
     a, mask, best, idx = masked_argmin_case()

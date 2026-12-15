@@ -45,9 +45,9 @@ from dace.transformation.passes.canonicalize.guards import NormalizeGuards
 from dace.transformation.passes.canonicalize.hoist_element_seed import HoistElementSeed
 from dace.transformation.passes.canonicalize.hoist_symbol_assignments import HoistSymbolAssignments
 from dace.transformation.passes.canonicalize.idiom_recognition.carried import (
+    AccumulatorCopiesToWcr,
+    CarriedAccumulationToWcr,
     FoldCombines,
-    LiftReductions,
-    ReductionPhase,
 )
 from dace.transformation.passes.canonicalize.idiom_recognition.lift_contractions import LiftContractions
 from dace.transformation.passes.canonicalize.idiom_recognition.lift_scans import LiftScans
@@ -355,10 +355,6 @@ def _resolve_target_default(target: str, knob: str, explicit: Any | None, fallba
     return TARGET_DEFAULTS.get(target, {}).get(knob, fallback)
 
 
-#: Indices one find-first chunk searches (CPU: last-level-cache sized, GPU: ~4x a full grid).
-FIND_FIRST_CHUNK: dict[str, int] = {"cpu": 1 << 20, "gpu": 1 << 21}
-
-
 # Phased canonicalization recipe: the paper's phases in order, with structural cleanup between them.
 
 Stages = list[tuple[str, ppl.Pass]]
@@ -523,8 +519,6 @@ def ingest(target: str) -> Stages:
         (INGEST, InlineScalarConstants()),
         # Counted while loops as for loops before any loop pass: lifts, reroll and untile match for loops only.
         (INGEST, WhileToFor()),
-        # Raised break guard reads through a prep region the matcher does not see through.
-        (INGEST, LiftReductions(phase=ReductionPhase.FIND_FIRST, chunk=FIND_FIRST_CHUNK[target])),
         # Counter still a symbol bumped on an edge; later it becomes dataflow scalar.
         (INGEST, LiftScans(lift_compaction=False, lift_finite=False, lift_scan=False)),
         # Weight trailing zeros make later iterations no-ops: stop the loop there.
@@ -642,8 +636,6 @@ def derive_parallelism(
     s += [(label, PromoteConstantIndexAccess(last_write=True))]
     # Conditionally stored scalar read later splits at the store around a max-scan.
     s += [(label, DistributeLoops(target=target, peel_limit=peel_limit))]
-    # Guarded single-bit store is a logical reduction, not a conflict.
-    s += [(label, LiftReductions())]
     # Wrapping modulo maps as affine bands after splitting.
     segments: list = []
     split: list[tuple[ppl.Pass, bool]] = []
@@ -713,7 +705,7 @@ def derive_parallelism(
         s += guarded_scatters
     # Accumulators become reduction loops, then derive again.
     s += [
-        (label, LiftReductions(phase=ReductionPhase.ACCUMULATOR_CHAINS)),
+        (label, AccumulatorCopiesToWcr()),
         (label, ParallelizeLoops(propagate=False, hold_sibling_chains=True)),
         (label, PrivatizeScalarsAndArrays()),
     ]
@@ -727,7 +719,7 @@ def derive_parallelism(
                     (StructuralCleanup(), False),
                     # Reductions surface onto the map boundary for lifts and fusion; WCR from access nodes.
                     (NormalizeWCR(), False),
-                    (LiftReductions(carried_probe=True), True),
+                    (CarriedAccumulationToWcr(), True),
                 ],
                 [
                     ParallelizeLoops(propagate=False, hold_sibling_chains=True),

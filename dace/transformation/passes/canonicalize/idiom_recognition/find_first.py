@@ -25,6 +25,7 @@ from dace.sdfg.state import (
     SDFGState,
     is_written,
 )
+from dace.transformation import pass_pipeline as ppl
 from dace.transformation.passes.analysis.loop_analysis import (
     get_init_assignment,
     get_loop_end,
@@ -706,3 +707,27 @@ class FindFirstLift:
                 if isinstance(node, nodes.NestedSDFG):
                     node.sdfg.parent = state
                     node.sdfg.parent_sdfg = sdfg
+
+
+class LiftFindFirst(ppl.Pass):
+    """The composite find-first lift as a pass: an early-exit or record-first loop becomes a parallel search."""
+
+    CATEGORY: str = "Canonicalization"
+
+    def modifies(self) -> ppl.Modifies:
+        return ppl.Modifies.Everything
+
+    def should_reapply(self, modified: ppl.Modifies) -> bool:
+        return False
+
+    def depends_on(self) -> set[type[ppl.Pass] | ppl.Pass]:
+        return set()
+
+    def __init__(self, chunk: int = 1 << 20) -> None:
+        """:param chunk: Iterations per search block; zero searches in one block."""
+        super().__init__()
+        self.chunk = chunk
+
+    def apply_pass(self, sdfg: SDFG, pipeline_results: dict[str, Any]) -> int | None:
+        """:returns: how many loops were lifted, or ``None``."""
+        return FindFirstLift(self.chunk).apply(sdfg) or None

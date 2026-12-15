@@ -19,8 +19,8 @@ from dace.sdfg.state import LoopRegion
 from dace.transformation.dataflow.trivial_tasklet_elimination import TrivialTaskletElimination
 from dace.transformation.dataflow.wcr_conversion import AugAssignToWCR
 from dace.transformation.interstate.loop_to_map import LoopToMap
-from dace.transformation.passes.canonicalize.idiom_recognition.carried import LiftReductions, ReductionPhase
 from dace.transformation.passes.loop_fission import LoopFission
+from dace.transformation.passes.loop_to_reduce import lift_scalar_reductions
 from dace.transformation.passes.pattern_matching import PatternMatchAndApplyRepeated
 
 N = dace.symbol("N")
@@ -77,7 +77,7 @@ def test_compound_body_parallelizes_end_to_end():
     PatternMatchAndApplyRepeated([TrivialTaskletElimination()]).apply_pass(sdfg, {})
     LoopFission().apply_pass(sdfg, {})
     sdfg.apply_transformations_repeated(AugAssignToWCR, validate=False, validate_all=False, permissive=True)
-    LiftReductions(phase=ReductionPhase.SCALARS).apply_pass(sdfg, {})
+    lift_scalar_reductions(sdfg)
     sdfg.apply_transformations_repeated(LoopToMap, validate=False, validate_all=False, permissive=True)
     loops, maps, reduces, wcr = _stats(sdfg)
 
