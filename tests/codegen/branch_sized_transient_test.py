@@ -282,7 +282,9 @@ def test_reallocation_refuses_wcr_accumulation_after_resize():
         external_edges=True,
     )
     cp = sdfg.add_state_after(acc, "cp")
-    cp.add_mapped_tasklet("cp", {"i": "0:N"}, {"x": dace.Memlet("buf[i]")}, "o = x", {"o": dace.Memlet("out[i]")}, external_edges=True)
+    cp.add_mapped_tasklet(
+        "cp", {"i": "0:N"}, {"x": dace.Memlet("buf[i]")}, "o = x", {"o": dace.Memlet("out[i]")}, external_edges=True
+    )
     with pytest.raises(NotImplementedError, match="would need a reallocation"):
         sdfg.generate_code()
 
@@ -308,7 +310,9 @@ def test_reallocation_refuses_conditional_write_bypassed_before_read():
     w.add_mapped_tasklet("w", {"i": "0:d0"}, {}, "o = 9.0", {"o": dace.Memlet("buf[i]")}, external_edges=True)
     cond.add_branch(CodeBlock("flag != 0"), arm)
     cp = sdfg.add_state_after(cond, "cp")
-    cp.add_mapped_tasklet("cp", {"i": "0:N"}, {"x": dace.Memlet("buf[i]")}, "o = x", {"o": dace.Memlet("out[i]")}, external_edges=True)
+    cp.add_mapped_tasklet(
+        "cp", {"i": "0:N"}, {"x": dace.Memlet("buf[i]")}, "o = x", {"o": dace.Memlet("out[i]")}, external_edges=True
+    )
     with pytest.raises(NotImplementedError, match="would need a reallocation"):
         sdfg.generate_code()
 
@@ -327,10 +331,22 @@ def test_reallocation_allows_same_state_write_then_read():
     sdfg.add_edge(fill0, both, InterstateEdge(assignments={"d0": "N + 3"}))
     buf_node = both.add_access("buf")
     both.add_mapped_tasklet(
-        "fill1", {"i": "0:d0"}, {}, "o = i + 5", {"o": dace.Memlet("buf[i]")}, output_nodes={"buf": buf_node}, external_edges=True
+        "fill1",
+        {"i": "0:d0"},
+        {},
+        "o = i + 5",
+        {"o": dace.Memlet("buf[i]")},
+        output_nodes={"buf": buf_node},
+        external_edges=True,
     )
     both.add_mapped_tasklet(
-        "cp1", {"i": "0:N"}, {"x": dace.Memlet("buf[i]")}, "o = x", {"o": dace.Memlet("out[i]")}, input_nodes={"buf": buf_node}, external_edges=True
+        "cp1",
+        {"i": "0:N"},
+        {"x": dace.Memlet("buf[i]")},
+        "o = x",
+        {"o": dace.Memlet("out[i]")},
+        input_nodes={"buf": buf_node},
+        external_edges=True,
     )
     out = np.zeros(5)
     sdfg(out=out, N=5)
@@ -353,7 +369,9 @@ def test_reallocation_refuses_cyclic_interstate_edge_loop():
     sdfg.add_edge(body, hdr, InterstateEdge(assignments={"k": "k + 1"}))
     sdfg.add_edge(hdr, done, InterstateEdge(condition="k >= 2"))
     body.add_mapped_tasklet("fill", {"i": "0:d0"}, {}, "o = i", {"o": dace.Memlet("buf[i]")}, external_edges=True)
-    done.add_mapped_tasklet("cp", {"i": "0:N"}, {"x": dace.Memlet("buf[i]")}, "o = x", {"o": dace.Memlet("out[i]")}, external_edges=True)
+    done.add_mapped_tasklet(
+        "cp", {"i": "0:N"}, {"x": dace.Memlet("buf[i]")}, "o = x", {"o": dace.Memlet("out[i]")}, external_edges=True
+    )
     with pytest.raises(NotImplementedError, match="reallocates it per iteration"):
         sdfg.generate_code()
 
@@ -368,9 +386,18 @@ def test_reallocation_refuses_cpu_threadlocal_storage():
     for k, size in enumerate(("N + 2", "N + 3")):
         fill = sdfg.add_state(f"fill{k}")
         sdfg.add_edge(previous, fill, InterstateEdge(assignments={"d0": size}))
-        fill.add_mapped_tasklet(f"fill{k}", {"i": "0:d0"}, {}, f"o = i + {k}", {"o": dace.Memlet("buf[i]")}, external_edges=True)
+        fill.add_mapped_tasklet(
+            f"fill{k}", {"i": "0:d0"}, {}, f"o = i + {k}", {"o": dace.Memlet("buf[i]")}, external_edges=True
+        )
         previous = sdfg.add_state_after(fill, f"cp{k}")
-        previous.add_mapped_tasklet(f"cp{k}", {"i": "0:N"}, {"x": dace.Memlet("buf[i]")}, "o = x", {"o": dace.Memlet("out[i]")}, external_edges=True)
+        previous.add_mapped_tasklet(
+            f"cp{k}",
+            {"i": "0:N"},
+            {"x": dace.Memlet("buf[i]")},
+            "o = x",
+            {"o": dace.Memlet("out[i]")},
+            external_edges=True,
+        )
     with pytest.raises(NotImplementedError, match="would need a reallocation"):
         sdfg.generate_code()
 

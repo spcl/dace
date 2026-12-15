@@ -109,8 +109,8 @@ def rewrite_code_slots(sdfg: SDFG, rewrite: CodeSlotRewriter) -> None:
 
 
 class ScalarRefRewriter(ast.NodeTransformer):
-    """Collapse ``old[0]`` (any index that folds to zero, e.g. ``old[1 - 1]`` after offset specialization) to ``new``
-    and rename a bare ``old`` to ``new``.
+    """Collapse ``old[0]`` (any index that folds to zero, e.g. ``old[1 - 1]``) to ``new`` and rename a bare
+    ``old`` to ``new``.
 
     :param rename: Mapping from each rewritten descriptor's old name to its new name.
     """

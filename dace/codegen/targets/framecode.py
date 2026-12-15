@@ -1457,17 +1457,37 @@ def after(block: ControlFlowBlock, state: SDFGState) -> bool:
 
 
 def _has_non_wcr_write(state: SDFGState, name: str) -> bool:
-    return any(
-        n.data == name and any(e.data.wcr is None for e in state.in_edges(n))
-        for n in state.data_nodes()
-    )
+    return any(n.data == name and any(e.data.wcr is None for e in state.in_edges(n)) for n in state.data_nodes())
 
 
 def _has_wcr_write(state: SDFGState, name: str) -> bool:
-    return any(
-        n.data == name and any(e.data.wcr is not None for e in state.in_edges(n))
-        for n in state.data_nodes()
-    )
+    return any(n.data == name and any(e.data.wcr is not None for e in state.in_edges(n)) for n in state.data_nodes())
+
+
+def _is_exhaustive_conditional(cond: ConditionalBlock) -> bool:
+    """Whether one arm of ``cond`` runs on every path (has an ``else`` or an exhaustive final condition)."""
+    arms = [reg for _, reg in cond.branches]
+    conds = tuple(c.as_string for c, _ in cond.branches if c is not None)
+    return len(conds) < len(arms) or last_condition_negates_the_others(conds)
+
+
+def _common_region_pair(
+    first: ControlFlowBlock, second: ControlFlowBlock
+) -> tuple[ControlFlowRegion, ControlFlowBlock, ControlFlowBlock] | None:
+    """The innermost common non-conditional region holding ``first`` and ``second``, and their child blocks there."""
+    chain = [first]
+    while not isinstance(chain[-1], SDFG):
+        chain.append(chain[-1].parent_graph)
+    if any(second is other for other in chain):
+        return None
+    inner = second
+    while not any(inner.parent_graph is other for other in chain):
+        inner = inner.parent_graph
+    common = inner.parent_graph
+    if isinstance(common, ConditionalBlock):
+        return None
+    start = chain[next(i for i, r in enumerate(chain) if r is common) - 1]
+    return common, start, inner
 
 
 def _state_writes_before_reading(state: SDFGState, name: str) -> bool:
@@ -1477,21 +1497,12 @@ def _state_writes_before_reading(state: SDFGState, name: str) -> bool:
     write_nodes = [
         n for n in state.data_nodes() if n.data == name and any(e.data.wcr is None for e in state.in_edges(n))
     ]
-    if not write_nodes:
-        return False
-    if any(name in n.free_symbols for n in state.nodes() if not isinstance(n, nodes.AccessNode)):
+    if not write_nodes or any(name in n.free_symbols for n in state.nodes() if not isinstance(n, nodes.AccessNode)):
         return False
     read_nodes = [n for n in state.data_nodes() if n.data == name and state.out_degree(n) > 0]
     if not read_nodes:
         return True
-    # Every read access node must be reachable from a non-WCR write access node within the state
-    reached = set(write_nodes)
-    stack = list(write_nodes)
-    while stack:
-        for nxt in state.successors(stack.pop()):
-            if nxt not in reached:
-                reached.add(nxt)
-                stack.append(nxt)
+    reached = set().union(*(reachable(w, state.successors) for w in write_nodes))
     return all(r in reached for r in read_nodes)
 
 
@@ -1501,27 +1512,16 @@ def _bypassable_without_write(block: ControlFlowBlock, target: SDFGState, writes
         return False
     if block is target:
         return True
-    # Find the innermost common control-flow region holding block and target
-    chain = [block]
-    while not isinstance(chain[-1], SDFG):
-        chain.append(chain[-1].parent_graph)
-    inner = target
-    while not any(inner.parent_graph is other for other in chain):
-        inner = inner.parent_graph
-    common = inner.parent_graph
-    if isinstance(common, ConditionalBlock):
+    pair = _common_region_pair(block, target)
+    if pair is None:
         return False
-    start = chain[next(i for i, r in enumerate(chain) if r is common) - 1]
+    common, start, inner = pair
 
     def must_write(node: ControlFlowBlock) -> bool:
         if node in writes:
             return True
-        if isinstance(node, ConditionalBlock):
-            arms = [reg for _, reg in node.branches]
-            conds = tuple(c.as_string for c, _ in node.branches if c is not None)
-            if len(conds) == len(arms) and not last_condition_negates_the_others(conds):
-                return False
-            return all(any(w in arm.states() for w in writes) for arm in arms)
+        if isinstance(node, ConditionalBlock) and _is_exhaustive_conditional(node):
+            return all(any(w in arm.states() for w in writes) for _, arm in node.branches)
         return False
 
     seen, stack = {start}, [start]
@@ -1581,12 +1581,9 @@ def one_per_arm(blocks: list[ControlFlowBlock]) -> bool:
         isinstance(owner, ConditionalBlock) and all(contains(owner, b) for b in blocks[1:])
     ):
         owner = owner.parent_graph if not isinstance(owner, SDFG) else None
-    if owner is None:
+    if owner is None or not _is_exhaustive_conditional(owner):
         return False
-    arms = [region for condition, region in owner.branches]
-    conditions = tuple(c.as_string for c, region in owner.branches if c is not None)
-    if len(conditions) == len(arms) and not last_condition_negates_the_others(conditions):
-        return False
+    arms = [region for _, region in owner.branches]
     # Over the arms: each holds exactly one of the blocks
     return len(blocks) == len(arms) and all(sum(contains(arm, b) for b in blocks) == 1 for arm in arms)
 
@@ -1603,18 +1600,10 @@ def contains(block: ControlFlowBlock, state: SDFGState) -> bool:
 
 def precedes(first: ControlFlowBlock, block: ControlFlowBlock) -> bool:
     """Whether ``first`` runs before ``block`` is entered on some path, in one iteration of the loops around both."""
-    chain = [first]
-    while not isinstance(chain[-1], SDFG):
-        chain.append(chain[-1].parent_graph)
-    if any(block is other for other in chain):
+    pair = _common_region_pair(first, block)
+    if pair is None:
         return False
-    inner = block
-    while not any(inner.parent_graph is other for other in chain):
-        inner = inner.parent_graph
-    common = inner.parent_graph
-    if isinstance(common, ConditionalBlock):
-        return False
-    start = chain[next(i for i, r in enumerate(chain) if r is common) - 1]
+    common, start, inner = pair
     return inner in reachable(start, common.successors)
 
 
