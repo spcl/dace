@@ -19,8 +19,8 @@ square array; the expansion reads the source triangle and writes the mirror.
 import dace
 from dace import library, nodes, properties, symbolic
 from dace.codegen.common import global_code_id, sym2cpp
+from dace.libraries.blas import blas_helpers
 from dace.libraries.standard.environments.tiled_transpose import TiledTranspose
-from dace.optionals import required
 from dace.sdfg.symbol_repo import declare_parent_symbols
 from dace.transformation.transformation import ExpandTransformation
 
@@ -217,6 +217,10 @@ class Symmetrize(nodes.LibraryNode):
     col_hi)`` (``col_offset >= 1`` excludes the diagonal).
     """
 
+    #: Its expansions read the window of the array the memlets select: a 2-D subset keeps both dimensions
+    operand_subsets = "squeeze"
+    matrix_connectors = ("_in", "_out")
+
     implementations = {
         "pure": ExpandSymmetrizePure,
         "CUDA": ExpandSymmetrizeCUDA,
@@ -270,7 +274,15 @@ class Symmetrize(nodes.LibraryNode):
             raise ValueError(
                 f"{type(self).__name__} is in-place: '_in' ({in_name}) and '_out' ({out_name}) must be the same array."
             )
-        desc = sdfg.arrays[required(in_name)]
-        if len(desc.shape) != 2:
-            raise ValueError(f"{type(self).__name__} target '{in_name}' must be 2-D; got shape {tuple(desc.shape)}.")
+        if in_edges[0].data.subset != out_edges[0].data.subset:
+            raise ValueError(
+                f"{type(self).__name__} is in-place: '_in' and '_out' must be the same window of '{in_name}'."
+            )
+        window = blas_helpers.operand(self, state, sdfg, "_in")
+        if len(window.shape) != 2:
+            raise ValueError(f"{type(self).__name__} target '{in_name}' must be 2-D; got shape {tuple(window.shape)}.")
+        desc = window.desc.clone()
+        desc.shape = tuple(window.shape)
+        desc.strides = tuple(window.strides)
+        desc.offset = (0, 0)
         return in_name, desc
