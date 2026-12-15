@@ -64,6 +64,7 @@ def specialize_matmuls(sdfg):
 SIZES = [(3, 4, 5), (1, 1, 1), (8, 10, 12), (5, 1, 7)]
 
 
+# Reproducer: integrating a copy expansion adopted the parent array whose extent NR was a constant, not in the node's symbol mapping
 @pytest.mark.parametrize("optimize", [False, True])
 @pytest.mark.parametrize("sizes", SIZES)
 def test_reshape_unit_dim_matmul(optimize, sizes):
