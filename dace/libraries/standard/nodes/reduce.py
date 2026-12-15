@@ -15,7 +15,6 @@ import sympy
 import dace
 import dace.library
 import dace.serialize
-from dace import data as dt
 from dace import dtypes, subsets
 from dace.codegen.common import global_code_id, sym2cpp
 from dace.codegen.prettycode import CodeIOStream
@@ -35,6 +34,7 @@ from dace.properties import LambdaProperty, ListProperty, Property
 from dace.sdfg import SDFG, SDFGState, dealias, devicelevel_block_size, graph, propagation, scope
 from dace.sdfg import nodes as nd
 from dace.sdfg.state import SymbolResolver
+from dace.sdfg.symbol_repo import declare_parent_symbols
 from dace.sdfg.utils import data_in_edges, data_out_edges, get_last_view_node
 from dace.symbolic import SymbolicType, issymbolic, simplify, symstr
 from dace.transformation import transformation as pm
@@ -90,64 +90,6 @@ _ACC = "_reduce_acc"
 #: or a caller can name them without importing the node class.
 INPUT_CONNECTOR_NAME = "_in"
 OUTPUT_CONNECTOR_NAME = "_out"
-
-
-def declare_reduce_symbols(nested, parent_state, parent_sdfg, node, exprs, defined) -> None:
-    # Declare the parent symbols the fresh `_in`/`_out` descriptors use, before any `add_array`, so
-    # shape symbols keep their provenance instead of falling back to the default type. Only the
-    # names actually free in the shapes, strides and node properties are declared. A name the
-    # parent SDFG declares keeps its dtype with its predicates/scale; a scope-bound name (an
-    # enclosing loop iterator such as `_loop_it_0`, owned by its LoopRegion, never an SDFG symbol)
-    # keeps only the scope dtype from `defined` and gains no assumptions. `defined` is computed
-    # once by the caller and shared, never per symbol.
-    from dace.sdfg.symbol_repo import interstate_bound_names, scope_bound_names  # Avoid import loop
-
-    bound = scope_bound_names(parent_sdfg) | interstate_bound_names(parent_sdfg)
-    names: dict[str, None] = {}
-    groups: list = []
-    for item in list(exprs) + sorted(node.free_symbols):
-        if isinstance(item, (list, tuple)):
-            groups.extend(item)
-        else:
-            groups.append(item)
-    for item in groups:
-        if item is None:
-            continue
-        if isinstance(item, str):
-            if dtypes.validate_name(item):
-                names.setdefault(item, None)
-                continue
-            try:
-                item = dace.symbolic.pystr_to_symbolic(item)
-            except Exception:
-                continue
-        free = getattr(item, "free_symbols", None)
-        if free is None:
-            continue
-        try:
-            symbols = free() if callable(free) else free
-        except Exception:
-            continue
-        for sym in symbols:
-            names.setdefault(sym.name if isinstance(sym, dace.symbolic.symbol) else str(sym), None)
-    for name in sorted(names):
-        if name in nested.symbols or name in nested.arrays:
-            continue
-        if name in parent_sdfg.symbols and name not in bound:
-            nested.add_symbol(
-                name,
-                parent_sdfg.symbols[name],
-                predicates=parent_sdfg.symbol_repo.params.predicates.get(name, frozenset()),
-                scale=dace.symbolic.Scale.SMALL
-                if name in parent_sdfg.symbol_repo.small
-                else dace.symbolic.Scale.DEFAULT,
-            )
-            if name in parent_sdfg.symbol_repo.shape_declared:
-                nested.symbol_repo.shape_declared.add(name)
-        elif name in defined:
-            nested.add_symbol(name, defined[name])
-        elif isinstance(parent_sdfg.arrays.get(name), dt.Scalar):
-            nested.add_symbol(name, parent_sdfg.arrays[name].dtype)
 
 
 @dace.library.expansion
@@ -356,7 +298,7 @@ class ExpandReducePure(pm.ExpandTransformation):
             in_shape, in_strides = [functools.reduce(operator.mul, in_shape)], [in_strides[-1]]
         out_shape = outsubset.size()
         out_strides = [s for i, s in enumerate(output_data.strides) if i in osqdim]
-        declare_reduce_symbols(nsdfg, state, sdfg, node, [in_shape, in_strides, out_shape, out_strides], defined)
+        declare_parent_symbols(nsdfg, sdfg, [in_shape, in_strides, out_shape, out_strides], state, node)
         nsdfg.add_array("_in", in_shape, input_data.dtype, strides=in_strides, storage=input_data.storage)
 
         nsdfg.add_array(
@@ -525,13 +467,8 @@ class ExpandReducePureSequentialDim(pm.ExpandTransformation):
         # absolute, as the nested SDFG contract requires: a dimension that is not iterated keeps its begin.
         nsdfg = SDFG("reduce")
         defined = state.symbols_defined_at(node)
-        declare_reduce_symbols(
-            nsdfg,
-            state,
-            sdfg,
-            node,
-            [input_data.shape, input_data.strides, output_data.shape, output_data.strides],
-            defined,
+        declare_parent_symbols(
+            nsdfg, sdfg, [input_data.shape, input_data.strides, output_data.shape, output_data.strides], state, node
         )
         nsdfg.add_datadesc("_in", dcpy(input_data))
         nsdfg.add_datadesc("_out", dcpy(output_data))

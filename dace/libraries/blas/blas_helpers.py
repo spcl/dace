@@ -13,6 +13,7 @@ from dace.libraries.standard.helper import call_scratch_lifetime, scratch_storag
 from dace.libraries.standard.nodes.fill import node as fill
 from dace.sdfg import nodes
 from dace.sdfg import utils as sdutil
+from dace.sdfg.symbol_repo import declare_parent_symbols
 from dace.symbolic import symstr
 from dace.utils import prod
 
@@ -576,86 +577,6 @@ def reject_overlapping_output(
             raise ValueError(f"{node.label}: {output} overlaps {edge.dst_conn} on {read.data}")
 
 
-def declare_connector_symbols(nested, parent_state, parent_sdfg, node, shapes_and_strides) -> None:
-    # Declare the parent symbols the connector descriptors use, before any `add_array`, so shape
-    # symbols keep the parent dtype instead of falling back to the default type. Only names actually
-    # free in the operand shapes/strides and node properties are declared: a name the parent SDFG
-    # declares keeps its dtype with predicates/scale/shape_declared/constants; a scope-bound name
-    # (enclosing map/loop parameter) or interstate-assigned name keeps only the scope dtype from
-    # `defined` and gains no assumptions. The common path walks nothing: `symbols_defined_at` and
-    # `scope_bound_names` run once at most, only when a used name is missing from the parent.
-    free: dict[str, None] = {}
-    for shape, strides in shapes_and_strides:
-        for expr in (shape, strides):
-            if expr is None:
-                continue
-            try:
-                symbolic.free_symbol_names(expr, free)
-            except Exception:
-                continue
-    for name in sorted(node.free_symbols):
-        free.setdefault(name, None)
-    missing: list[str] = []
-    for name in sorted(free):
-        if name in nested.symbols or name in nested.arrays:
-            continue
-        if name in parent_sdfg.symbols:
-            try:
-                predicates = parent_sdfg.symbol_repo.params.predicates.get(name, frozenset())
-            except Exception:
-                predicates = frozenset()
-            try:
-                scale = symbolic.Scale.SMALL if name in parent_sdfg.symbol_repo.small else symbolic.Scale.DEFAULT
-            except Exception:
-                scale = symbolic.Scale.DEFAULT
-            nested.add_symbol(name, parent_sdfg.symbols[name], predicates=predicates, scale=scale)
-            if name in parent_sdfg.symbol_repo.shape_declared:
-                nested.symbol_repo.shape_declared.add(name)
-            if name in parent_sdfg.constants_prop and name not in nested.constants_prop:
-                ctype, cval = parent_sdfg.constants_prop[name]
-                nested.add_constant(name, cval, ctype)
-        else:
-            missing.append(name)
-    if not missing:
-        return
-    try:
-        from dace.sdfg.symbol_repo import scope_bound_names
-
-        scope_names = scope_bound_names(parent_sdfg)
-    except Exception:
-        scope_names = set()
-    # Scalar/constant fallback only for names no scope owns; scope-owned names are handled below
-    # with exactly the scope dtype and never gain parent assumptions.
-    remaining = [n for n in missing if n not in scope_names and n not in nested.symbols and n not in nested.arrays]
-    if not remaining:
-        still: list[str] = []
-    else:
-        still = []
-        for name in remaining:
-            arr = parent_sdfg.arrays.get(name)
-            if isinstance(arr, data.Scalar):
-                nested.add_symbol(name, arr.dtype)
-                continue
-            if name in parent_sdfg.constants_prop and name not in nested.constants_prop:
-                ctype, cval = parent_sdfg.constants_prop[name]
-                nested.add_constant(name, cval, ctype)
-                continue
-            still.append(name)
-    scoped = [n for n in missing if n in scope_names and n not in nested.symbols and n not in nested.arrays]
-    need_defined = sorted(set(still) | set(scoped))
-    if not need_defined or parent_state is None or node is None:
-        return
-    try:
-        defined = parent_state.symbols_defined_at(node)
-    except Exception:
-        defined = {}
-    for name in need_defined:
-        if name in nested.symbols or name in nested.arrays:
-            continue
-        if name in defined:
-            nested.add_symbol(name, defined[name])
-
-
 def connector_sdfg(node: nodes.LibraryNode, state: "dace.SDFGState", sdfg: "dace.SDFG") -> "dace.SDFG":
     """A nested SDFG with one array per connector of ``node``, in the shape and strides of its :func:`operand`."""
     nsdfg = dace.SDFG(f"{node.label}_sdfg")
@@ -665,7 +586,7 @@ def connector_sdfg(node: nodes.LibraryNode, state: "dace.SDFGState", sdfg: "dace
             continue
         desc, shape, strides = operand(node, state, sdfg, connector)
         operands.append((connector, desc, shape, strides))
-    declare_connector_symbols(nsdfg, state, sdfg, node, [(shape, strides) for _, _, shape, strides in operands])
+    declare_parent_symbols(nsdfg, sdfg, [(shape, strides) for _, _, shape, strides in operands], state, node)
     for connector, desc, shape, strides in operands:
         nsdfg.add_array(connector, shape, desc.dtype, desc.storage, strides=strides)
     add_scale_scalars(nsdfg, node, state, sdfg)

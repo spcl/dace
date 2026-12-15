@@ -9,7 +9,7 @@ import numpy as np
 
 import dace.library
 import dace.sdfg.nodes
-from dace import SDFG, SDFGState, cpf_lowering, dtypes, properties, symbolic
+from dace import SDFG, SDFGState, cpf_lowering, dtypes, properties
 from dace import data as dt
 from dace import memlet as mm
 from dace.codegen.common import global_code_id
@@ -41,6 +41,7 @@ from dace.libraries.standard.block_reduce import (
     block_reduce_code,
 )
 from dace.libraries.standard.environments.cuda import CUDA
+from dace.sdfg.symbol_repo import declare_parent_symbols
 from dace.symbolic import equal, equal_valued, pystr_to_symbolic, symstr
 from dace.transformation.transformation import ExpandTransformation
 
@@ -228,39 +229,6 @@ def _operand_window(edge, desc, shape, strides, split=0):
     return window, stepped_strides(desc, edge.data.subset), index
 
 
-def _declare_parent_symbols(nested: SDFG, parent_sdfg: SDFG, exprs) -> None:
-    # Only names actually free in the nested shapes/strides/coefficients, typed as the parent types them.
-    free: dict[str, None] = {}
-    for expr in exprs:
-        if expr is None:
-            continue
-        if isinstance(expr, str):
-            if dtypes.validate_name(expr):
-                free.setdefault(expr, None)
-                continue
-            try:
-                expr = pystr_to_symbolic(expr)
-            except Exception:
-                continue
-        try:
-            symbolic.free_symbol_names(expr, free)
-        except Exception:
-            continue
-    for name in sorted(free):
-        if name in nested.symbols or name in nested.arrays:
-            continue
-        if name in parent_sdfg.symbols:
-            try:
-                predicates = parent_sdfg.symbol_repo.params.predicates.get(name, frozenset())
-            except Exception:
-                predicates = frozenset()
-            try:
-                scale = symbolic.Scale.SMALL if name in parent_sdfg.symbol_repo.small else symbolic.Scale.DEFAULT
-            except Exception:
-                scale = symbolic.Scale.DEFAULT
-            nested.add_symbol(name, parent_sdfg.symbols[name], predicates=predicates, scale=scale)
-
-
 @dace.library.expansion
 class ExpandGemmPure(ExpandTransformation):
     environments = []
@@ -308,7 +276,7 @@ class ExpandGemmPure(ExpandTransformation):
         window_a, strides_a, index_a = _operand_window(edge_a, outer_array_a, shape_a, strides_a, node.a_split)
         window_b, strides_b, index_b = _operand_window(edge_b, outer_array_b, shape_b, strides_b, node.b_split)
         window_c, strides_c, index_c = _operand_window(edge_c, outer_array_c, shape_c, strides_c, node.c_split)
-        _declare_parent_symbols(
+        declare_parent_symbols(
             sdfg,
             parent_sdfg,
             [
@@ -706,7 +674,7 @@ class ExpandGemmCUDABlock(ExpandTransformation):
             )
 
         sdfg = dace.SDFG(node.label + "_block")
-        _declare_parent_symbols(
+        declare_parent_symbols(
             sdfg,
             parent_sdfg,
             [
@@ -1286,7 +1254,7 @@ class ExpandGemmGPUBLAS(ExpandTransformation):
         boxes = {e.dst_conn: e.data for e in state.in_edges(node) if e.dst_conn in ("_a", "_b")}
         boxes["_c"] = next(e for e in state.out_edges(node) if e.src_conn == "_c").data
         nsdfg = dace.SDFG("nested_gemm")
-        _declare_parent_symbols(
+        declare_parent_symbols(
             nsdfg,
             sdfg,
             [

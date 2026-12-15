@@ -24,6 +24,7 @@ from dace.libraries.standard.environments.cuda import CUDA
 from dace.libraries.standard.helper import call_scratch_lifetime, cpu_transfer_parallelizes, scratch_storage
 from dace.sdfg import state as cfg_state
 from dace.sdfg import utils as sdutil
+from dace.sdfg.symbol_repo import declare_parent_symbols
 
 
 def normalize_fft_axes(ndim: int, axes: Sequence[int] | None) -> list[int]:
@@ -128,23 +129,8 @@ def pure_sdfg(node: FourierTransform, parent_state: SDFGState, parent_sdfg: SDFG
 
     indesc, outdesc = input_and_output(parent_state, parent_sdfg, node)
     sdfg = dft.dft_nd_sdfg(indesc, outdesc, node.factor, isinstance(node, IFFT), node.axes, node.half_spectrum)
-    declare_factor_symbols(sdfg, node, parent_state, parent_sdfg)
+    declare_parent_symbols(sdfg, parent_sdfg, [node.factor], parent_state, node)
     return sdfg
-
-
-def declare_factor_symbols(sdfg: SDFG, node: FourierTransform, parent_state: SDFGState, parent_sdfg: SDFG) -> None:
-    # Declare what the factor names, typed as where the node sits -- a symbol in scope there, or the scalar container
-    # the factor reads -- rather than as inference's default integer
-    names = sorted(str(s) for s in symbolic.pystr_to_symbolic(node.factor).free_symbols)
-    if any(name not in sdfg.symbols for name in names):
-        defined = parent_state.symbols_defined_at(node)
-        for name in names:
-            if name in sdfg.symbols:
-                continue
-            if name in defined:
-                sdfg.add_symbol(name, defined[name])
-            elif isinstance(parent_sdfg.arrays.get(name), data.Scalar):
-                sdfg.add_symbol(name, parent_sdfg.arrays[name].dtype)
 
 
 @library.register_expansion(FFT, "pure")
@@ -316,7 +302,7 @@ def vendor_fft_sdfg(
     state.add_edge(tasklet, "__out", state.add_write("_out"), None, Memlet.from_array("_out", sdfg.arrays["_out"]))
     if scale and not stage:
         elementwise(state, "normalize", "_out", "_out", outdesc.shape, f"o = i{scale}")
-    declare_factor_symbols(sdfg, node, parent_state, parent_sdfg)
+    declare_parent_symbols(sdfg, parent_sdfg, [node.factor], parent_state, node)
     return sdfg
 
 
@@ -429,7 +415,7 @@ def symmetric_fft_sdfg(
         stored = f"({symbolic.symstr(shape[last])}) // 2"
         code = f"if __i{last} <= {stored}:\n    o = h[{index}]\nelse:\n    o = conj(h[{mirrored}])"
         mapped(state, "mirror", shape, {"h": Memlet.from_array("__half", half_desc)}, code, "_out")
-    declare_factor_symbols(sdfg, node, parent_state, parent_sdfg)
+    declare_parent_symbols(sdfg, parent_sdfg, [node.factor], parent_state, node)
     return sdfg
 
 
@@ -954,7 +940,7 @@ def block_fft_sdfg(node: FourierTransform, parent_state: SDFGState, parent_sdfg:
     sdfg = SDFG(f"{node.label}_block")
     sdfg.add_datadesc("_inp", src)
     sdfg.add_datadesc("_out", out)
-    declare_factor_symbols(sdfg, node, parent_state, parent_sdfg)
+    declare_parent_symbols(sdfg, parent_sdfg, [node.factor], parent_state, node)
     state = sdfg.add_state(f"{node.label}_block_state")
     tasklet = state.add_tasklet(
         f"{node.label}_block_fft",

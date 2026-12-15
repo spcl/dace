@@ -7,7 +7,8 @@ import numpy as np
 
 import dace
 from dace.libraries import blas
-from dace.libraries.blas.nodes.gemv import ExpandGemvCUDABlock, ExpandGemvPure, _declare_parent_symbols
+from dace.libraries.blas.nodes.gemv import ExpandGemvCUDABlock, ExpandGemvPure
+from dace.sdfg.symbol_repo import declare_parent_symbols
 
 
 def _parent_symbols():
@@ -54,7 +55,7 @@ def gemv_counts(sdfg, state, node, exprs):
     nested = dace.SDFG("gemv_counted_nested")
     with patch.object(SDFGState, "symbols_defined_at", counting_defined):
         with patch.object(symbol_repo, "scope_bound_names", counting_scope):
-            _declare_parent_symbols(nested, sdfg, exprs, state, node)
+            declare_parent_symbols(nested, sdfg, exprs, state, node)
     return nested, len(defined_calls), len(scope_calls)
 
 
@@ -84,7 +85,7 @@ def test_pure_declares_only_used_parent_symbols_with_assumptions():
     expanded.validate()
     with warnings.catch_warnings():
         warnings.simplefilter("error")
-        _declare_parent_symbols(nested, sdfg, [shape_a, strides_a, shape_x, strides_x, shape_y, strides_y], state, node)
+        declare_parent_symbols(nested, sdfg, [shape_a, strides_a, shape_x, strides_x, shape_y, strides_y], state, node)
     assert sorted(nested.symbols) == sorted(expanded.symbols)
 
 

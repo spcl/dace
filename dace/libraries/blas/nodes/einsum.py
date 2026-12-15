@@ -15,6 +15,7 @@ from dace.libraries.blas import block
 from dace.libraries.blas.nodes.dot import Dot
 from dace.libraries.standard.environments.cuda import CUDA
 from dace.sdfg.scope import is_devicelevel_gpu
+from dace.sdfg.symbol_repo import declare_parent_symbols
 
 
 def _is_dot_einsum(einsum_str: str, num_tensor_inputs: int) -> bool:
@@ -215,9 +216,8 @@ class SpecializeEinsum(xf.ExpandTransformation):
             size = outsubset.size()
             strides = [s for i, s in enumerate(desc.strides) if i in osqdim]
             out_infos.append((output, size, desc.dtype, strides, desc.storage))
-        from dace.libraries.blas.nodes.gemv import _declare_parent_symbols as _declare_gemv_parents
 
-        _declare_gemv_parents(
+        declare_parent_symbols(
             sdfg,
             parent_sdfg,
             [size for _, size, _, _, _ in in_infos + out_infos]
@@ -354,9 +354,8 @@ class ExpandEinsumCUDABlock(xf.ExpandTransformation):
             if len(shape) != len(term) or desc.dtype.veclen > 1:
                 return SpecializeEinsum.expansion(node, parent_state, parent_sdfg)
             infos.append((conn, term, shape, strides, desc.dtype, desc.storage))
-        from dace.libraries.blas.nodes.gemv import _declare_parent_symbols as _declare_gemv_parents
 
-        _declare_gemv_parents(
+        declare_parent_symbols(
             sdfg,
             parent_sdfg,
             [shape for _, _, shape, _, _, _ in infos]

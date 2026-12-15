@@ -17,103 +17,12 @@ square array; the expansion reads the source triangle and writes the mirror.
 """
 
 import dace
-from dace import dtypes, library, nodes, properties, symbolic
+from dace import library, nodes, properties, symbolic
 from dace.codegen.common import global_code_id, sym2cpp
 from dace.libraries.standard.environments.tiled_transpose import TiledTranspose
 from dace.optionals import required
+from dace.sdfg.symbol_repo import declare_parent_symbols
 from dace.transformation.transformation import ExpandTransformation
-
-
-def declare_parent_symbols(nested, parent_sdfg, exprs, parent_state=None, node=None):
-    """Declare the parent symbols actually free in ``exprs`` before any nested descriptor.
-
-    Only names the parent SDFG declares are declared, with its dtype/predicates/scale and
-    constant provenance (never hardcoded); a scope- or interstate-bound name still needed
-    by a nested descriptor (an enclosing map iterator typing a window bound) is declared
-    with exactly the scope dtype and gains no assumptions, mapped onto the parent scope
-    by the nested SDFG mapping. Anything else is left alone so ``add_datadesc`` still
-    warns instead of silently defaulting it.
-    """
-    free: dict[str, None] = {}
-    items: list = []
-    for expr in exprs:
-        if expr is None:
-            continue
-        if isinstance(expr, (list, tuple)):
-            items.extend(expr)
-        else:
-            items.append(expr)
-    for expr in items:
-        if expr is None:
-            continue
-        if isinstance(expr, str):
-            if dtypes.validate_name(expr):
-                free.setdefault(expr, None)
-                continue
-            try:
-                expr = symbolic.pystr_to_symbolic(expr)
-            except Exception:
-                continue
-        try:
-            symbolic.free_symbol_names(expr, free)
-        except Exception:
-            continue
-    missing: list[str] = []
-    for name in sorted(free):
-        if name in nested.symbols or name in nested.arrays:
-            continue
-        if name in parent_sdfg.symbols:
-            try:
-                predicates = parent_sdfg.symbol_repo.params.predicates.get(name, frozenset())
-            except Exception:
-                predicates = frozenset()
-            try:
-                scale = symbolic.Scale.SMALL if name in parent_sdfg.symbol_repo.small else symbolic.Scale.DEFAULT
-            except Exception:
-                scale = symbolic.Scale.DEFAULT
-            nested.add_symbol(name, parent_sdfg.symbols[name], predicates=predicates, scale=scale)
-            if name in parent_sdfg.symbol_repo.shape_declared:
-                nested.symbol_repo.shape_declared.add(name)
-            if name in parent_sdfg.constants_prop and name not in nested.constants_prop:
-                ctype, cval = parent_sdfg.constants_prop[name]
-                nested.add_constant(name, cval, ctype)
-            continue
-        missing.append(name)
-    if not missing:
-        return
-    # Authoritative scope bindings only: map/consume/loop names and interstate assignments.
-    # Anything else (e.g. a free name `symbols_defined_at` merely infers with a default
-    # dtype) stays undeclared so the descriptor warns instead of silently defaulting.
-    try:
-        from dace.sdfg.symbol_repo import interstate_bound_names, scope_bound_names
-
-        bound = scope_bound_names(parent_sdfg) | interstate_bound_names(parent_sdfg)
-    except Exception:
-        bound = set()
-    remaining = [n for n in missing if n not in bound and n not in nested.symbols and n not in nested.arrays]
-    if remaining:
-        from dace import data as data_module  # Avoid import loop
-
-        for name in remaining:
-            arr = parent_sdfg.arrays.get(name)
-            if isinstance(arr, data_module.Scalar):
-                nested.add_symbol(name, arr.dtype)
-                continue
-            if name in parent_sdfg.constants_prop and name not in nested.constants_prop:
-                ctype, cval = parent_sdfg.constants_prop[name]
-                nested.add_constant(name, cval, ctype)
-    scoped = [n for n in missing if n in bound and n not in nested.symbols and n not in nested.arrays]
-    if not scoped or parent_state is None or node is None:
-        return
-    try:
-        defined = parent_state.symbols_defined_at(node)
-    except Exception:
-        defined = {}
-    for name in sorted(set(scoped)):
-        if name in nested.symbols or name in nested.arrays:
-            continue
-        if name in defined:
-            nested.add_symbol(name, defined[name])
 
 
 @library.expansion

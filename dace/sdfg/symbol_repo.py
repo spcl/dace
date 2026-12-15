@@ -3,6 +3,7 @@
 facts assumed of the contents of the containers it takes."""
 
 import enum
+import numbers
 from collections.abc import Collection, Iterable, Iterator, Mapping
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, NamedTuple, Union
@@ -10,6 +11,7 @@ from typing import TYPE_CHECKING, Any, NamedTuple, Union
 import sympy
 from ordered_set import OrderedSet
 
+from dace import data as dt
 from dace import dtypes, symbolic
 from dace.dtypes import validate_name
 from dace.sdfg import nodes
@@ -128,6 +130,65 @@ def scope_bound_names(sdfg: "SDFG") -> set[str]:
                 yield from binders(block)
 
     return {name for owner in binders(sdfg) for name in bound_names(owner)}
+
+
+def expression_names(exprs: Iterable[Any]) -> OrderedSet[str]:
+    """The names free in ``exprs``: expressions, expression strings, bare names and nested lists or tuples of them
+    (``None`` and numbers name nothing)."""
+    names: OrderedSet[str] = OrderedSet([])
+    for expr in exprs:
+        if expr is None or isinstance(expr, numbers.Number):
+            continue
+        if isinstance(expr, (list, tuple)):
+            names.update(expression_names(expr))
+        elif isinstance(expr, str) and validate_name(expr):
+            names.add(expr)
+        else:
+            value = symbolic.pystr_to_symbolic(expr) if isinstance(expr, str) else expr
+            value = value.expr if isinstance(value, symbolic.SymExpr) else value
+            names.update(str(atom) for atom in value.free_symbols if isinstance(atom, sympy.Symbol))
+    return names
+
+
+def declare_parent_symbols(
+    nested: "SDFG",
+    parent_sdfg: "SDFG",
+    exprs: Iterable[Any],
+    parent_state: SDFGState | None = None,
+    node: nodes.Node | None = None,
+) -> None:
+    """Declare in ``nested`` (an expansion's SDFG) the names free in ``exprs`` and in ``node``'s properties, before any
+    descriptor reads them, so none falls back to the default type. A parent symbol keeps its dtype, predicates, scale,
+    shape declaration and constant; a parent scalar gives its dtype; a parent constant is copied; any other name a scope or interstate
+    edge binds takes the dtype it has at ``node`` (an enclosing map or loop variable) with no assumptions. A name none of these knows
+    stays undeclared, so adding a descriptor that reads it warns. The scope walk runs once, only when needed.
+    """
+    names = expression_names(exprs)
+    if node is not None:
+        names.update(sorted(str(name) for name in node.free_symbols))
+    defined: dict[str, dtypes.typeclass] | None = None
+    repo = parent_sdfg.symbol_repo
+    for name in sorted(names):
+        if name in nested.symbols or name in nested.arrays:
+            continue
+        if name in parent_sdfg.symbols:
+            scale = symbolic.Scale.SMALL if name in repo.small else symbolic.Scale.DEFAULT
+            nested.add_symbol(
+                name, parent_sdfg.symbols[name], predicates=repo.params.predicates.get(name, frozenset()), scale=scale
+            )
+            if name in repo.shape_declared:
+                nested.symbol_repo.shape_declared.add(name)
+        elif isinstance(parent_sdfg.arrays.get(name), dt.Scalar):
+            nested.add_symbol(name, parent_sdfg.arrays[name].dtype)
+        elif name not in parent_sdfg.constants_prop and parent_state is not None and node is not None:
+            if defined is None:
+                bound = scope_bound_names(parent_sdfg) | interstate_bound_names(parent_sdfg)
+                defined = {k: v for k, v in parent_state.symbols_defined_at(node).items() if k in bound}
+            if name in defined:
+                nested.add_symbol(name, defined[name])
+        if name in parent_sdfg.constants_prop and name not in nested.constants_prop:
+            ctype, value = parent_sdfg.constants_prop[name]
+            nested.add_constant(name, value, ctype)
 
 
 def interstate_bound_names(region: AbstractControlFlowRegion, own_loop: LoopRegion | None = None) -> set[str]:

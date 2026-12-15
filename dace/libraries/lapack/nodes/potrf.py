@@ -4,7 +4,7 @@ import copy
 import dace.library
 import dace.properties
 import dace.sdfg.nodes
-from dace import SDFG, dtypes, symbolic
+from dace import SDFG, dtypes
 from dace.codegen.common import global_code_id
 from dace.libraries import hip_dialect
 from dace.libraries.blas import blas_helpers
@@ -14,42 +14,8 @@ from dace.libraries.lapack import environments
 from dace.libraries.lapack.block import BLOCK_LAPACK, ExpandLapackBlock
 from dace.libraries.standard.block_reduce import add_lane_tasklet
 from dace.ordered import OrderedSet
+from dace.sdfg.symbol_repo import declare_parent_symbols
 from dace.transformation.transformation import ExpandTransformation
-
-
-def _declare_parent_symbols(nested: SDFG, parent_sdfg: SDFG, exprs) -> None:
-    # Only names actually free in the nested shapes/strides, typed as the parent types them.
-    free: dict[str, None] = {}
-    for expr in exprs:
-        if expr is None:
-            continue
-        if isinstance(expr, str):
-            if dtypes.validate_name(expr):
-                free.setdefault(expr, None)
-                continue
-            try:
-                from dace.symbolic import pystr_to_symbolic
-
-                expr = pystr_to_symbolic(expr)
-            except Exception:
-                continue
-        try:
-            symbolic.free_symbol_names(expr, free)
-        except Exception:
-            continue
-    for name in sorted(free):
-        if name in nested.symbols or name in nested.arrays:
-            continue
-        if name in parent_sdfg.symbols:
-            try:
-                predicates = parent_sdfg.symbol_repo.params.predicates.get(name, frozenset())
-            except Exception:
-                predicates = frozenset()
-            try:
-                scale = symbolic.Scale.SMALL if name in parent_sdfg.symbol_repo.small else symbolic.Scale.DEFAULT
-            except Exception:
-                scale = symbolic.Scale.DEFAULT
-            nested.add_symbol(name, parent_sdfg.symbols[name], predicates=predicates, scale=scale)
 
 
 @dace.library.expansion
@@ -183,7 +149,7 @@ class ExpandPotrfBlock(ExpandLapackBlock):
         for conn in [c for c in node.out_connectors if c not in ops]:
             node.remove_out_connector(conn)
         sdfg = SDFG(node.label + "_block")
-        _declare_parent_symbols(
+        declare_parent_symbols(
             sdfg,
             parent_sdfg,
             [item for op in ops.values() for item in (op.shape, op.strides, op.desc.shape)]

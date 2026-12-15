@@ -18,6 +18,7 @@ from dace.libraries.blas.nodes.matmul import _get_matmul_operands
 from dace.libraries.standard.environments.cuda import CUDA
 from dace.ordered import OrderedSet
 from dace.sdfg import SDFG, SDFGState
+from dace.sdfg.symbol_repo import declare_parent_symbols
 from dace.transformation.transformation import ExpandTransformation
 
 
@@ -70,97 +71,6 @@ def binds_a_value(*shapes: list) -> bool:
     return any(symbolic.equal_valued(1, shape[0]) for shape in shapes)
 
 
-def _declare_parent_symbols(
-    sdfg: SDFG, parent_sdfg: SDFG, exprs, parent_state: SDFGState | None = None, node=None
-) -> None:
-    """Declare the parent symbols actually free in ``exprs`` before any descriptor.
-
-    Only names the parent SDFG declares are declared with its dtype/predicates/scale/shape and
-    constant provenance (never hardcoded); scope-bound names are not in ``parent_sdfg.symbols``.
-    A scope-owned name still needed by a descriptor shape (an enclosing loop iterator such as
-    covariance's ``i``) is declared with exactly the scope dtype from ``defined`` and gains no
-    assumptions, mapped onto the parent scope by the nested SDFG mapping. The common path walks
-    nothing: ``symbols_defined_at`` and ``scope_bound_names`` run once at most, only when a used
-    name is missing from the parent, with one cached result each.
-    """
-    free: dict[str, None] = {}
-    for expr in exprs:
-        if expr is None:
-            continue
-        try:
-            symbolic.free_symbol_names(expr, free)
-        except Exception:
-            continue
-    missing: list[str] = []
-    for name in sorted(free):
-        if name in sdfg.symbols or name in sdfg.arrays:
-            continue
-        if name in parent_sdfg.symbols:
-            try:
-                predicates = parent_sdfg.symbol_repo.params.predicates.get(name, frozenset())
-            except Exception:
-                predicates = frozenset()
-            try:
-                scale = symbolic.Scale.SMALL if name in parent_sdfg.symbol_repo.small else symbolic.Scale.DEFAULT
-            except Exception:
-                scale = symbolic.Scale.DEFAULT
-            sdfg.add_symbol(name, parent_sdfg.symbols[name], predicates=predicates, scale=scale)
-            if name in parent_sdfg.symbol_repo.shape_declared:
-                sdfg.symbol_repo.shape_declared.add(name)
-            if name in parent_sdfg.constants_prop and name not in sdfg.constants_prop:
-                ctype, cval = parent_sdfg.constants_prop[name]
-                sdfg.add_constant(name, cval, ctype)
-        else:
-            missing.append(name)
-    if not missing:
-        return
-    try:
-        from dace.sdfg.symbol_repo import scope_bound_names
-
-        scope_names = scope_bound_names(parent_sdfg)
-    except Exception:
-        scope_names = set()
-    # Scalar/constant fallback only for names no scope owns; scope-owned names are handled below
-    # with exactly the scope dtype and never gain parent assumptions.
-    remaining = [n for n in missing if n not in scope_names and n not in sdfg.symbols and n not in sdfg.arrays]
-    if not remaining:
-        still: list[str] = []
-    else:
-        still = []
-        for name in remaining:
-            arr = parent_sdfg.arrays.get(name)
-            try:
-                from dace import data as _data
-
-                is_scalar = isinstance(arr, _data.Scalar)
-            except Exception:
-                is_scalar = False
-            if is_scalar:
-                sdfg.add_symbol(name, arr.dtype)
-                continue
-            if name in parent_sdfg.constants_prop and name not in sdfg.constants_prop:
-                ctype, cval = parent_sdfg.constants_prop[name]
-                sdfg.add_constant(name, cval, ctype)
-                continue
-            still.append(name)
-    # Scope-owned names (an enclosing LoopRegion iterator or map parameter) are never declared as
-    # ordinary parent symbols, but a descriptor shape naming one still needs it: declare it with
-    # exactly the scope dtype, gaining no assumptions, mapped onto the parent scope.
-    scoped = [n for n in missing if n in scope_names and n not in sdfg.symbols and n not in sdfg.arrays]
-    need_defined = sorted(set(still) | set(scoped))
-    if not need_defined or parent_state is None or node is None:
-        return
-    try:
-        defined = parent_state.symbols_defined_at(node)
-    except Exception:
-        defined = {}
-    for name in need_defined:
-        if name in sdfg.symbols or name in sdfg.arrays:
-            continue
-        if name in defined:
-            sdfg.add_symbol(name, defined[name])
-
-
 @dace.library.expansion
 class ExpandGemvPure(ExpandTransformation):
     environments = []
@@ -174,7 +84,7 @@ class ExpandGemvPure(ExpandTransformation):
             (edge_x, outer_array_x, full_shape_x, full_strides_x, shape_x, strides_x),
             (edge_y, outer_array_y, full_shape_y, full_strides_y, shape_y, strides_y),
         ) = gemv_operands(node, parent_state, parent_sdfg)
-        _declare_parent_symbols(
+        declare_parent_symbols(
             sdfg,
             parent_sdfg,
             [shape_a, strides_a, shape_x, strides_x, shape_y, strides_y, node.alpha, node.beta, node.m, node.n],
@@ -285,7 +195,7 @@ class ExpandGemvCUDABlock(ExpandTransformation):
         node.validate(parent_sdfg, parent_state)
         operands = _get_matmul_operands(node, parent_state, parent_sdfg, name_lhs="_A", name_rhs="_x", name_out="_y")
         sdfg = dace.SDFG(node.label + "_block")
-        _declare_parent_symbols(
+        declare_parent_symbols(
             sdfg,
             parent_sdfg,
             [list(operand[2]) + list(operand[3]) + list(operand[4]) + list(operand[5]) for operand in operands]

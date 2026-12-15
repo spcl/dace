@@ -6,7 +6,6 @@ import dace.library
 import dace.properties
 import dace.sdfg.nodes
 from dace import SDFG, SDFGState, dtypes, symbolic
-from dace import data as dt
 from dace import memlet as mm
 from dace.codegen.common import global_code_id, sym2cpp
 from dace.frontend.common import op_repository as oprepo
@@ -20,63 +19,8 @@ from dace.libraries.standard.block_reduce import (
 )
 from dace.libraries.standard.environments.cuda import CUDA
 from dace.ordered import OrderedSet
+from dace.sdfg.symbol_repo import declare_parent_symbols
 from dace.transformation.transformation import ExpandTransformation
-
-
-def declare_dot_symbols(nested, parent_state, parent_sdfg, node, exprs) -> None:
-    # Declare the parent symbols the fresh `_x`/`_y` descriptors use, before any `add_array`, so
-    # shape symbols keep the parent dtype instead of falling back to the default type. Only the
-    # names actually free in the length, strides and node properties are declared, with the dtype
-    # visible at the node; a name the parent SDFG declares keeps its predicates/scale, while a
-    # scope-bound name (an enclosing map param such as `i`) keeps only the scope dtype and gains
-    # no assumptions.
-    from dace.sdfg.symbol_repo import interstate_bound_names, scope_bound_names  # Avoid import loop
-
-    defined = parent_state.symbols_defined_at(node)
-    bound = scope_bound_names(parent_sdfg) | interstate_bound_names(parent_sdfg)
-    names: dict[str, None] = {}
-    groups: list = []
-    for item in list(exprs) + sorted(node.free_symbols):
-        if isinstance(item, (list, tuple)):
-            groups.extend(item)
-        else:
-            groups.append(item)
-    for item in groups:
-        if item is None:
-            continue
-        if isinstance(item, str):
-            if dtypes.validate_name(item):
-                names.setdefault(item, None)
-                continue
-            try:
-                item = symbolic.pystr_to_symbolic(item)
-            except Exception:
-                continue
-        free = getattr(item, "free_symbols", None)
-        if free is None:
-            continue
-        try:
-            symbols = free() if callable(free) else free
-        except Exception:
-            continue
-        for sym in symbols:
-            names.setdefault(sym.name if isinstance(sym, symbolic.symbol) else str(sym), None)
-    for name in sorted(names):
-        if name in nested.symbols or name in nested.arrays:
-            continue
-        if name in parent_sdfg.symbols and name not in bound:
-            nested.add_symbol(
-                name,
-                parent_sdfg.symbols[name],
-                predicates=parent_sdfg.symbol_repo.params.predicates.get(name, frozenset()),
-                scale=symbolic.Scale.SMALL if name in parent_sdfg.symbol_repo.small else symbolic.Scale.DEFAULT,
-            )
-            if name in parent_sdfg.symbol_repo.shape_declared:
-                nested.symbol_repo.shape_declared.add(name)
-        elif name in defined:
-            nested.add_symbol(name, defined[name])
-        elif isinstance(parent_sdfg.arrays.get(name), dt.Scalar):
-            nested.add_symbol(name, parent_sdfg.arrays[name].dtype)
 
 
 def cblas_has_dot(dtype) -> bool:
@@ -107,7 +51,7 @@ def pure_dot_sdfg(node, parent_state, parent_sdfg, n=None):
     if desc_x.dtype.veclen > 1 or desc_y.dtype.veclen > 1:
         raise NotImplementedError("Pure expansion not implemented for vector types.")
 
-    declare_dot_symbols(sdfg, parent_state, parent_sdfg, node, [n, stride_x, stride_y])
+    declare_parent_symbols(sdfg, parent_sdfg, [n, stride_x, stride_y], parent_state, node)
     sdfg.add_array("_x", [n], dtype_x, strides=[stride_x], storage=desc_x.storage)
     sdfg.add_array("_y", [n], dtype_y, strides=[stride_y], storage=desc_y.storage)
     sdfg.add_array("_result", [1], dtype_result, storage=desc_res.storage)
@@ -233,7 +177,7 @@ class ExpandDotCUDABlock(ExpandTransformation):
         )
 
         sdfg = dace.SDFG(node.label + "_block")
-        declare_dot_symbols(sdfg, parent_state, parent_sdfg, node, [n, stride_x, stride_y])
+        declare_parent_symbols(sdfg, parent_sdfg, [n, stride_x, stride_y], parent_state, node)
         sdfg.add_array("_x", [n], desc_x.dtype, strides=[stride_x], storage=desc_x.storage)
         sdfg.add_array("_y", [n], desc_y.dtype, strides=[stride_y], storage=desc_y.storage)
         sdfg.add_array("_result", [1], desc_res.dtype, storage=desc_res.storage)

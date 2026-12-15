@@ -20,6 +20,7 @@ from dace.libraries.standard.environments.tiled_transpose import TiledTranspose
 from dace.libraries.standard.helper import GPU_RESIDENT_STORAGES, single_core_expansion
 from dace.sdfg.propagation import propagate_memlets_state
 from dace.sdfg.scope import is_devicelevel_gpu
+from dace.sdfg.symbol_repo import declare_parent_symbols
 from dace.transformation.transformation import ExpandTransformation
 
 
@@ -36,28 +37,6 @@ def outer_size(shape: Sequence[Any], strides: Sequence[Any]) -> list | None:
             return None
         outer.append(ratio)
     return outer
-
-
-def declare_parent_symbols(sdfg, parent_sdfg, exprs) -> None:
-    """Declare the parent symbols actually free in ``exprs`` before any descriptor."""
-    free: dict[str, None] = {}
-    for expr in exprs:
-        if expr is None:
-            continue
-        symbolic.free_symbol_names(expr, free)
-    for name in sorted(free):
-        if name in sdfg.symbols or name in sdfg.arrays:
-            continue
-        if name in parent_sdfg.symbols:
-            try:
-                predicates = parent_sdfg.symbol_repo.params.predicates.get(name, frozenset())
-            except Exception:
-                predicates = frozenset()
-            try:
-                scale = symbolic.Scale.SMALL if name in parent_sdfg.symbol_repo.small else symbolic.Scale.DEFAULT
-            except Exception:
-                scale = symbolic.Scale.DEFAULT
-            sdfg.add_symbol(name, parent_sdfg.symbols[name], predicates=predicates, scale=scale)
 
 
 def is_single_element(shape: Sequence[Any]) -> bool:
