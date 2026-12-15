@@ -380,15 +380,15 @@ class SymbolRepo:
         return tuple(self.data.get(name, ()))
 
     def remove_data(self, name: str) -> None:
-        """Drops the facts of container ``name`` and those naming it as segments, on entry and in every scope."""
+        """Drops the facts of container ``name`` and those naming it as segments or partners, on entry and in every scope."""
         self.data.pop(name, None)
         for facts in self.data.values():
-            for fact in [f for f in facts if f.segments == name]:
+            for fact in [f for f in facts if name in f.containers()]:
                 facts.discard(fact)
         for scope in self.scopes.values():
             scope.data.pop(name, None)
             for facts in scope.data.values():
-                for fact in [f for f in facts if f.segments == name]:
+                for fact in [f for f in facts if name in f.containers()]:
                     facts.discard(fact)
 
     def scope(self, at: ScopeOwner | None) -> Scope:
@@ -586,6 +586,9 @@ class SymbolRepo:
                 raise InvalidSDFGError(f'{fact.kind.name} of "{name}" needs rank two or more', sdfg, None)
         elif fact.kind not in elementwise and len(desc.shape) != 1:
             raise InvalidSDFGError(f'{fact.kind.name} of "{name}" needs a one-dimensional container', sdfg, None)
+        missing = fact.missing_fields()
+        if missing:
+            raise InvalidSDFGError(f'{fact.kind.name} of "{name}" needs {", ".join(missing)}', sdfg, None)
         if not fact.names() <= self.params.types.keys():
             raise InvalidSDFGError(
                 f'Data facts of "{name}" name undeclared symbols {sorted(fact.names() - self.params.types.keys())}',

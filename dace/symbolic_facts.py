@@ -113,6 +113,17 @@ class PremiseKind(enum.Enum):
     ZERO_TAIL = enum.auto()
 
 
+#: The fields a premise of each kind cannot do without; the others default to the whole container or are unused.
+REQUIRED_FIELDS: dict[PremiseKind, tuple[str, ...]] = {
+    PremiseKind.SEGMENT_INJECTIVE: ("segments",),
+    PremiseKind.COLOR_INJECTIVE: ("segments",),
+    PremiseKind.LEVEL_SCHEDULE: ("segments",),
+    PremiseKind.UNIQUE_PAIRS: ("segments",),
+    PremiseKind.DISJOINT_SEGMENTS: ("lo", "hi", "width"),
+    PremiseKind.HERMITIAN: ("partners", "grid"),
+}
+
+
 class PremiseSource(enum.Enum):
     """Who establishes a premise; ordered from strongest to weakest."""
 
@@ -157,6 +168,18 @@ class Premise:
         """The symbols the bounds, the width and the grid name."""
         exprs = [b for b in (self.lo, self.hi, self.width) if b is not None] + list(self.grid or ())
         return {str(s) for b in exprs for s in b.free_symbols}
+
+    def missing_fields(self) -> list[str]:
+        """The fields :data:`REQUIRED_FIELDS` asks of this premise's kind that it leaves unset."""
+        values = {
+            "lo": self.lo,
+            "hi": self.hi,
+            "segments": self.segments,
+            "width": self.width,
+            "partners": self.partners,
+            "grid": self.grid,
+        }
+        return [name for name in REQUIRED_FIELDS.get(self.kind, ()) if values[name] is None]
 
     def containers(self) -> list[str]:
         """The other containers this fact names."""

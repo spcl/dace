@@ -260,6 +260,50 @@ def test_checked_scoped_data_fact_on_transient_validates_while_declared_refuses(
         sdfg.validate()
 
 
+def hermitian_sdfg() -> tuple[dace.SDFG, "symbolic.Premise"]:
+    """``psi`` declared conjugate-symmetric through the index pair ``plus``/``minus`` on a 4x4 grid."""
+    import sympy
+
+    from dace.symbolic import Premise, PremiseKind
+
+    sdfg = dace.SDFG("hermitian_partners")
+    sdfg.add_array("psi", [2, 8], dace.complex128)
+    sdfg.add_array("plus", [8], dace.int64)
+    sdfg.add_array("minus", [8], dace.int64)
+    sdfg.add_state("s", is_start_block=True)
+    fact = Premise(PremiseKind.HERMITIAN, partners=("plus", "minus"), grid=(sympy.Integer(4), sympy.Integer(4)))
+    sdfg.symbol_repo.add_data_fact("psi", fact)
+    return sdfg, fact
+
+
+def test_removing_a_partner_container_drops_the_facts_naming_it():
+    # Reproducer: remove_data dropped only facts naming the container as ``segments``; a HERMITIAN fact naming a
+    # removed ``partners`` array survived and the next validation refused the SDFG ('names no container').
+    sdfg, _ = hermitian_sdfg()
+    sdfg.validate()
+    sdfg.remove_data("minus")
+    assert sdfg.symbol_repo.data_facts("psi") == ()
+    sdfg.validate()
+
+
+def test_a_fact_missing_a_field_its_kind_needs_is_refused():
+    # Reproducer: validate_data_fact checked rank, symbols and containers only, so DISJOINT_SEGMENTS without a width
+    # validated and the prover later met ``None`` in its arithmetic.
+    import sympy
+
+    from dace.sdfg.validation import InvalidSDFGError
+    from dace.symbolic import Premise, PremiseKind
+
+    sdfg = dace.SDFG("missing_width")
+    sdfg.add_array("starts", [8], dace.int64)
+    sdfg.add_state("s", is_start_block=True)
+    sdfg.symbol_repo.add_data_fact("starts", Premise(PremiseKind.DISJOINT_SEGMENTS, sympy.Integer(0), sympy.Integer(7)))
+    with pytest.raises(InvalidSDFGError, match='DISJOINT_SEGMENTS of "starts" needs width'):
+        sdfg.validate()
+    sdfg.symbol_repo.set_data_facts("starts", [symbolic.disjoint_segments(0, 7, 3)])
+    sdfg.validate()
+
+
 if __name__ == "__main__":
     test_params_and_facts_round_trip()
     test_symbols_is_a_read_only_view_of_the_params()
@@ -274,3 +318,5 @@ if __name__ == "__main__":
     test_init_refuses_values_that_break_declared_assumptions()
     test_divisibility_relations_require_integer_symbols()
     test_checked_scoped_data_fact_on_transient_validates_while_declared_refuses()
+    test_removing_a_partner_container_drops_the_facts_naming_it()
+    test_a_fact_missing_a_field_its_kind_needs_is_refused()
