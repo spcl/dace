@@ -264,7 +264,7 @@ def test_a_sequential_scan_in_a_loop_region_is_not_offloaded():
 def pinned_loop_over_a_map(parent: ControlFlowRegion) -> nodes.MapEntry:
     """``for i: B[:] = A[:] + i`` with the loop pinned sequential, added to ``parent``; returns the map."""
     loop = LoopRegion("carried", "i < N", "i", "i = 0", "i = i + 1")
-    loop.pinned_sequential = True
+    loop.pinned_by = "a test pin"
     parent.add_node(loop, is_start_block=True)
     body = loop.add_state("body", is_start_block=True)
     _, entry, _ = body.add_mapped_tasklet(
@@ -282,7 +282,7 @@ def sdfg_with_two_arrays(name: str) -> dace.SDFG:
 
 
 def test_a_loop_pinned_for_a_carried_dependence_keeps_its_map_a_kernel():
-    """``pinned_sequential`` on a top-level loop is a dependence fact, not a specialization's
+    """A pin (``pinned_by``) on a top-level loop is a dependence fact, not a specialization's
     fallback arm; its map is the loop's only device work (tsvc s118, polybench lu)."""
     sdfg = sdfg_with_two_arrays("carried_pin")
     pinned_loop_over_a_map(sdfg)
@@ -444,7 +444,7 @@ def row_loop_under_pin() -> tuple[dace.SDFG, nodes.MapEntry]:
     sdfg.add_symbol("K", dace.int64)
     sdfg.add_array("lengths", ["N"], dace.int64)
     levels = LoopRegion("levels", "t < 4", "t", "t = 0", "t = t + 1")
-    levels.pinned_sequential = True
+    levels.pinned_by = "a test pin"
     sdfg.add_node(levels, is_start_block=True)
     rows = LoopRegion("rows", "i < N", "i", "i = 0", "i = i + 1")
     levels.add_node(rows, is_start_block=True)
@@ -588,7 +588,7 @@ def test_a_map_sharing_only_what_both_sides_read_stays_a_kernel():
     sdfg.add_symbol("K", dace.int64)
     sdfg.add_scalar("s", dace.float64, transient=True)
     levels = LoopRegion("diagonals", "t < N", "t", "t = 0", "t = t + 1")
-    levels.pinned_sequential = True
+    levels.pinned_by = "a test pin"
     sdfg.add_node(levels, is_start_block=True)
     body = levels.add_state("body", is_start_block=True)
     host = body.add_tasklet("host", {"a"}, {"o"}, "o = a")

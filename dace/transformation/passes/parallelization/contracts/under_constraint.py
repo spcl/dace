@@ -84,7 +84,6 @@ def lift_zero_stride_reduction(conditional: ConditionalBlock, condition: str, ow
     if not matches_reduction(probe, seq_region):
         return False
     seq_loop.replace_dict({sym_name: "0"})
-    seq_loop.pinned_sequential = False
     seq_loop.pinned_by = ""
     seq_loop.specialization_hint = ""
     if not lift_scalar_reductions(owner, only=[seq_loop]):

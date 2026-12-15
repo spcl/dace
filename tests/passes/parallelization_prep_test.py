@@ -130,7 +130,7 @@ def test_the_modulo_peel_is_decided_on_the_loop_itself(program):
     assert not any(
         peel._has_wrapping_modulo(l)
         for l in sdfg.all_control_flow_regions()
-        if isinstance(l, LoopRegion) and not l.pinned_sequential
+        if isinstance(l, LoopRegion) and not l.pinned_by
     )
 
 
@@ -161,7 +161,7 @@ def test_the_modulo_split_runs_before_the_lift_and_keeps_the_values():
     assert split._best_modulo_split_for(_outer_loop(sdfg), sdfg) is not None
     canon.canonicalize(sdfg, validate=True)
     loops = [r for r in sdfg.all_control_flow_regions(recursive=True) if isinstance(r, LoopRegion)]
-    assert all(l.pinned_sequential for l in loops), [l.label for l in loops]
+    assert all(l.pinned_by for l in loops), [l.label for l in loops]
     for n, k in ((8, 0), (8, 3), (8, 7), (8, 11)):
         b = np.arange(n, dtype=np.float64) + 0.5
         expected = np.zeros(n)

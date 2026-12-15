@@ -240,9 +240,7 @@ def is_fallback_loop(loop: LoopRegion) -> bool:
     level of a conditional's branch. A carried-dependence or wavefront pin elsewhere is no fallback."""
     branch = loop.parent_graph
     return (
-        loop.pinned_sequential
-        and isinstance(branch, ControlFlowRegion)
-        and isinstance(branch.parent_graph, ConditionalBlock)
+        loop.pinned_by and isinstance(branch, ControlFlowRegion) and isinstance(branch.parent_graph, ConditionalBlock)
     )
 
 

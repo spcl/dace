@@ -590,7 +590,6 @@ class ChunkAntiDependence(ppl.Pass):
             sweep.loop_condition = properties.CodeBlock(f"{counter} >= {symbolic.symstr(lower)}")
             sweep.init_statement = properties.CodeBlock(f"{counter} = {symbolic.symstr(upper)}")
             sweep.update_statement = properties.CodeBlock(f"{counter} = {counter} - {symbolic.symstr(step)}")
-        sweep.pinned_sequential = True
         sweep.pinned_by = "the ChunkAntiDependence pass, which runs each chunk's iterations in order"
         hint = CHUNK_REVERSE_SWEEP_HINT if reverse else CHUNK_SWEEP_HINT
         sweep.specialization_hint = hint.format(i=counter, arr=arr, offset=offset, seam=seam)

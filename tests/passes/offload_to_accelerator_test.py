@@ -314,7 +314,7 @@ def test_a_scatter_dispatcher_copies_only_inside_its_sequential_arm():
     sequential = next(
         region
         for _c, region in guard.branches
-        if any(isinstance(b, LoopRegion) and b.pinned_sequential for b in region.nodes())
+        if any(isinstance(b, LoopRegion) and b.pinned_by for b in region.nodes())
     )
     in_arm = set(sequential.all_control_flow_blocks(recursive=True))
     stray = [
@@ -781,7 +781,7 @@ def fallback_arm_first_then_an_interstate_read() -> dace.SDFG:
     dispatch = ConditionalBlock("dispatch")
     fallback = ControlFlowRegion("fallback", sdfg=sdfg)
     loop = LoopRegion("seq", "i < 16", "i", "i = 0", "i = i + 1")
-    loop.pinned_sequential = True
+    loop.pinned_by = "a test pin"
     fallback.add_node(loop, is_start_block=True)
     body = loop.add_state("body", is_start_block=True)
     bump = body.add_tasklet("bump", {"inp": None}, {"out": None}, "out = inp + 1.0")
@@ -1145,9 +1145,7 @@ def test_a_scatter_through_an_operator_chain_is_one_reduction():
     """``acc[agg[i]] = acc[agg[i]] + a + b`` is one update of the accumulator, so the row loop needs no guarded
     sequential fallback: the scatter is a reduction into ``acc``."""
     sdfg = offloaded_scatter_rows()
-    assert not [
-        b for b in sdfg.all_control_flow_blocks(recursive=True) if isinstance(b, LoopRegion) and b.pinned_sequential
-    ]
+    assert not [b for b in sdfg.all_control_flow_blocks(recursive=True) if isinstance(b, LoopRegion) and b.pinned_by]
     assert [
         e for e, _ in sdfg.all_edges_recursive() if getattr(e.data, "data", None) == "acc" and e.data.wcr is not None
     ]

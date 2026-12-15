@@ -43,7 +43,7 @@ def device_write_specialization_host_read() -> dace.SDFG:
     fallback = ControlFlowRegion("fallback", sdfg=sdfg)
     dispatch.add_branch(CodeBlock(f"N < {SMALL}"), fallback)
     loop = LoopRegion("sequential", "j < N", "j", "j = 0", "j = j + 1")
-    loop.pinned_sequential = True
+    loop.pinned_by = "a test pin"
     fallback.add_node(loop, is_start_block=True)
     body = loop.add_state("body", is_start_block=True)
     accumulate = body.add_tasklet("accumulate", {"a": None, "c_in": None}, {"c": None}, "c = c_in + a")

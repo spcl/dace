@@ -108,7 +108,7 @@ def label_arms(
     :data:`GUARDED` and :data:`GUARD_FALLBACK`; ``meaning`` (``, where ...``) says what the guard's symbols are."""
     if labels is None:
         negated = condition_text(f"not ({guard})")
-        loops = [r for r in seq_region.all_control_flow_regions() if isinstance(r, LoopRegion) and r.pinned_sequential]
+        loops = [r for r in seq_region.all_control_flow_regions() if isinstance(r, LoopRegion) and r.pinned_by]
         labels = (
             GUARDED.format(guard=condition_text(guard), frequency=test_frequency(par_region), meaning=meaning),
             fallback_line(guard, negated, loops[0] if loops else None, meaning),
@@ -119,7 +119,7 @@ def label_arms(
                 if isinstance(node, nodes.MapEntry) and block.entry_node(node) is None:
                     label_arm(node, labels[0])
     for region in seq_region.all_control_flow_regions():
-        if isinstance(region, LoopRegion) and region.pinned_sequential:
+        if isinstance(region, LoopRegion) and region.pinned_by:
             label_arm(region, labels[1])
 
 
@@ -318,14 +318,14 @@ def specialize_loop_under_condition(
     # The clone runs only under ``condition``, which is what ``parallelize`` proves the parallel form under: a pin
     # ``loop`` carries as an earlier specialization's fallback does not hold there (LiftScans's ``K < 0`` fallback,
     # versioned again on ``0 <= K`` by BreakAntiDependence)
-    par_loop.pinned_sequential = False
+    par_loop.pinned_by = ""
     seq_loop = copy.deepcopy(loop)
     # Pin the fallback sequential so no later parallelizer (LoopToMap / LoopToReduce)
     # lifts it back to a Map -- it exists for values violating ``condition`` and must
     # stay sequential.
-    seq_loop.pinned_sequential = pin
-    if pin:
-        seq_loop.pinned_by = "a run-time loop specialization: it is the in-order arm for inputs its check rejects"
+    seq_loop.pinned_by = (
+        "a run-time loop specialization: it is the in-order arm for inputs its check rejects" if pin else ""
+    )
     conditional, par_region, seq_region = version_block(
         loop,
         f"{loop.label}_specialize",

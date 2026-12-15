@@ -266,7 +266,7 @@ class Reason(enum.Enum):
     WAVEFRONT_INTERIOR = "inside one wavefront tile "
     CHUNK_ORDER = "in order within a chunk"
     WHILE_LOOP = "while loop: "
-    #: Followed by who pinned the loop: a pass (``LoopRegion.pinned_by``) or the user's schedule.
+    #: Followed by who pinned the loop: a pass or the user's schedule (``LoopRegion.pinned_by``).
     PINNED = "kept in order by "
     # ``unknown``: one per refusal of the dependence test, then what kept the solver from an answer
     NON_UNIQUE_WRITE = "the solver could not show that each iteration writes a different element"

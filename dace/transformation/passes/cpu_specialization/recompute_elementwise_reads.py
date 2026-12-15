@@ -212,7 +212,7 @@ def direct_reader(p: Producer, state: SDFGState, edge: Any) -> tuple[SDFGState, 
         return None
     position = dict(zip(p.params, subset.min_element()))
     loop = top_block(state, p.state.parent_graph)
-    if not isinstance(loop, LoopRegion) or not loop.pinned_sequential:
+    if not isinstance(loop, LoopRegion) or not loop.pinned_by:
         return None
     if loop.pinned_by != SINK_PINNED_BY:
         return None

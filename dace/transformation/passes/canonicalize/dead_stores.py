@@ -1568,7 +1568,6 @@ def sink_apply_loop(
                 return 0
             exit_edge = exits[0]
     for level in nest:
-        level.pinned_sequential = True
         level.pinned_by = PINNED_BY
     runs = " and ".join(f"(({e}) >= 0)" for e in empty)
     condition = CodeBlock(runs) if empty else None

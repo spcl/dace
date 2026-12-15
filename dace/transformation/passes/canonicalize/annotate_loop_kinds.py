@@ -112,12 +112,12 @@ WHILE_LOOP = (
     LoopClass.UNKNOWN.prefix + "while loop: each test of the condition reads what the previous iteration computed"
 )
 #: A loop the dependence test finds independent that something pinned sequential anyway; ``{who}`` is the loop's
-#: ``pinned_by``, else :data:`PINNED_BY_USER`. Rendered without a pragma, so it must not read as parallel.
+#: ``pinned_by``. Rendered without a pragma, so it must not read as parallel.
 SEQUENTIAL_PINNED = (
     LoopClass.SEQUENTIAL.prefix + Reason.PINNED.value + "{who}; the dependence test finds its iterations independent"
 )
-#: Who pinned a loop whose ``pinned_by`` is empty: no pass did, so the pin came with the input SDFG.
-PINNED_BY_USER = "the user's schedule (the input SDFG sets pinned_sequential on it)"
+#: The ``pinned_by`` of a loop pinned by the input SDFG's author, when the pin names no more of its reason.
+PINNED_BY_USER = "the user's schedule (the input SDFG sets pinned_by on it)"
 
 #: The untiled skew: a sequential diagonal over a parallel front; ``alt`` names the other correct shape. ``{skew}`` is
 #: :func:`skew_label` on the diagonal and :func:`front_label` on the front, both in the loops' own names: the skew
@@ -172,15 +172,11 @@ def refusal_reason(loop: LoopRegion, session: ProbeSession | None = None) -> Loo
     # A short loop is analyzed too (``LoopLift`` keeps no small loop sequential): its trip count decides whether to
     # fork, never its class.
     probe = LoopLift()
-    pinned = loop.pinned_sequential
-    loop.pinned_sequential = False
     try:
-        applicable = loop_parallelizes(loop, probe, session=session)
+        applicable = loop_parallelizes(loop, probe, session=session, ignore_pin=True)
     except Exception as error:  # pylint: disable=broad-exception-caught
         # A comment must not be able to fail the compilation that asked for it.
         return f"{NEVER_EXAMINED}: the dependence test failed ({type(error).__name__}), a compiler bug to report"
-    finally:
-        loop.pinned_sequential = pinned
     if applicable:
         return None
     if probe.last_refusal is None:
@@ -1294,8 +1290,8 @@ def loop_hint(
     """The hint text naming what kind of loop ``loop`` is; ``session`` as :func:`refusal_reason`; ``traps`` the entry ``abort()`` guards its function rests on, which a witness must satisfy."""
     reason = refusal_reason(loop, session)
     if reason is None:
-        if loop.pinned_sequential:
-            return SEQUENTIAL_PINNED.format(who=loop.pinned_by or PINNED_BY_USER)
+        if loop.pinned_by:
+            return SEQUENTIAL_PINNED.format(who=loop.pinned_by)
         return parallel_loop_hint(loop)
     if reason == NO_COUNTER:
         return WHILE_LOOP

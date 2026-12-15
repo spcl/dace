@@ -90,10 +90,10 @@ def test_a_column_injective_fact_holds_of_a_two_dimensional_table_and_serializes
 def test_the_declared_fact_runs_the_corner_loop_outside_and_maps_each_corner():
     """Without the fact or a guard nothing is pinned (one element-and-corner map with atomics); with the fact the
     corner loop runs outside, pinned, around a map over the elements."""
-    assert not [r for r in loops(derived({}, guards=False)) if r.pinned_sequential]
+    assert not [r for r in loops(derived({}, guards=False)) if r.pinned_by]
     sdfg = derived({"nodelist": COLUMN}, guards=False)
     (corner,) = loops(sdfg)
-    assert corner.pinned_sequential and "InjectiveColumnScatters" in corner.pinned_by
+    assert corner.pinned_by and "InjectiveColumnScatters" in corner.pinned_by
     (entry,) = [n for n, parent in sdfg.all_nodes_recursive() if isinstance(n, dace.nodes.MapEntry)]
     assert (
         len(entry.map.params) == 1 and "nodelist injective within each column (declared)" in entry.specialization_hint
@@ -109,7 +109,7 @@ def test_the_guard_checks_the_columns_once_and_falls_back_on_a_repeat():
     (check,) = [s for s in sdfg.states() if s.label == "nodelist_column_repeats_check"]
     (scan,) = [n for n in check.nodes() if isinstance(n, dace.nodes.MapEntry)]
     assert len(scan.map.params) == 1, "one flat dimension: a GPU grid caps y at 65535"
-    (parallel,) = [r for r in loops(sdfg) if r.pinned_sequential]
+    (parallel,) = [r for r in loops(sdfg) if r.pinned_by]
     assert parallel.parent_graph is dispatch.branches[0][1]
     nodelist, n = hex_mesh(3)
     run(sdfg, nodelist, n)
@@ -125,7 +125,7 @@ def test_one_check_versions_consecutive_scatters_together():
     sdfg = derived({}, guards=True, program=two_scatters)
     (dispatch,) = [b for b in sdfg.all_control_flow_regions(recursive=True) if isinstance(b, ConditionalBlock)]
     parallel, fallback = (body for cond, body in dispatch.branches)
-    (corner,) = [r for r in parallel.nodes() if isinstance(r, LoopRegion) and r.pinned_sequential]
+    (corner,) = [r for r in parallel.nodes() if isinstance(r, LoopRegion) and r.pinned_by]
     assert {"fx", "fy"} <= corner.read_and_write_sets()[1], "one corner pass scatters into both"
     assert not [r for r in fallback.nodes() if isinstance(r, LoopRegion)]
     nodelist, n = hex_mesh(3)
@@ -177,7 +177,7 @@ def test_a_corner_loop_does_not_move_into_a_map_storing_through_its_column():
     """The element map stores through ``nodelist[e, c]`` conflict-free for one ``c`` only."""
     sdfg = derived({"nodelist": COLUMN}, guards=False)
     (corner,) = loops(sdfg)
-    corner.pinned_sequential = False
+    corner.pinned_by = ""
     assert not MoveLoopIntoMap.can_be_applied_to(corner.sdfg, loop=corner)
 
 

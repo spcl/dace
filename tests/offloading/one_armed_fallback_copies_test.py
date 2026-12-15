@@ -46,7 +46,7 @@ def one_armed_fallback(nested_conditional: bool = False) -> dace.SDFG:
     arm = ControlFlowRegion("arm", sdfg=sdfg)
     guard.add_branch(CodeBlock("flag != 0"), arm)
     loop = LoopRegion("scatter", "j < N", "j", "j = 0", "j = j + 1")
-    loop.pinned_sequential = True
+    loop.pinned_by = "a test pin"
     arm.add_node(loop, is_start_block=True)
     if nested_conditional:
         inner = ConditionalBlock("inner")

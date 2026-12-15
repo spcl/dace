@@ -177,9 +177,9 @@ def test_full_products_read_by_a_pinned_sequential_fold_are_recomputed():
     sdfg = ordered_products.to_sdfg(simplify=True)
     canonicalize(sdfg, target="cpu")
     # The reshaped fold is a loop nest now; the sunk scans pin the whole nest
-    pinned = [r for r in sdfg.nodes() if isinstance(r, dace.sdfg.state.LoopRegion) and r.pinned_sequential]
+    pinned = [r for r in sdfg.nodes() if isinstance(r, dace.sdfg.state.LoopRegion) and r.pinned_by]
     assert len(pinned) == 1
-    assert all(r.pinned_sequential for r in pinned[0].all_control_flow_regions() if isinstance(r, LoopRegion))
+    assert all(r.pinned_by for r in pinned[0].all_control_flow_regions() if isinstance(r, LoopRegion))
     assert not any(name.startswith(("prod_", "residual", "__tmp")) for name in sdfg.arrays)
     assert not any(d.transient and len(d.shape) == 4 for d in sdfg.arrays.values())
     recomputed = {name for name in sdfg.arrays if name.startswith("recomputed_")}
@@ -201,7 +201,7 @@ def test_full_products_read_by_a_pinned_sequential_fold_are_recomputed():
         for edge in input_reads
     ), [(edge.data.data, str(edge.data.subset)) for edge in input_reads]
     finalize_for_target(sdfg, "cpu")
-    assert pinned[0].pinned_sequential
+    assert pinned[0].pinned_by
     run_ordered(sdfg)
 
 

@@ -351,7 +351,7 @@ def test_a_nest_scan_read_at_last_keeps_one_store_and_pins_the_nest():
     sdfg = nest_scan_read_at_last.to_sdfg(simplify=True)
     assert _apply(sdfg) == 1
     loops = [n for n, parent in sdfg.all_nodes_recursive() if isinstance(n, LoopRegion)]
-    assert len(loops) == 2 and all(loop.pinned_sequential for loop in loops)
+    assert len(loops) == 2 and all(loop.pinned_by for loop in loops)
     a = np.random.default_rng(5).random((7, 9))
     out = np.zeros(1)
     sdfg(a=a, out=out, N=7, M=9)
@@ -500,7 +500,7 @@ def test_an_unread_store_is_no_scan_and_leaves_the_loop_parallel():
     # The one change is dead-write elimination dropping the store; no scan sinks it after the loop
     assert _apply(sdfg) == 1
     assert not any(isinstance(n, dace.nodes.AccessNode) and n.data == "dead" for n, _ in sdfg.all_nodes_recursive())
-    assert not loop.pinned_sequential
+    assert not loop.pinned_by
     a = np.arange(6, dtype=np.float64)
     out = np.zeros(6)
     sdfg(a=a, out=out, N=6)

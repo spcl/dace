@@ -422,6 +422,8 @@ def own_slot_reads(loop: LoopRegion, owner: SDFG, targets: set[str], bindings: d
     return frozenset(name for name, seen in slots.items() if len(seen) == 1 and None not in seen)
 
 
+#: ``pinned_by`` of the in-order clone a scatter guard dispatches to when its check finds colliding slots.
+SCATTER_FALLBACK_PIN = "a scatter guard: it is the in-order arm for inputs whose indices collide"
 #: The refusals of a loop whose only conflicts may be its scatter's: colliding stores and the reads among them.
 SCATTER_REFUSALS = frozenset({Refusal.NON_UNIQUE_WRITE, Refusal.OVERLAPPING_WRITES, Refusal.CARRIED_DEPENDENCE})
 
@@ -1941,12 +1943,13 @@ def _wrap_loop_in_dispatcher(
     # Pin the fallback so no later parallelizer re-lifts it, and so a parallelism
     # counter can treat this guarded region as fully parallel (the pinned clone is
     # the collision fallback, not a genuinely-sequential loop) -- same marker the
-    # specialize-family fallbacks carry (loop_specialization.py). Set on ``loop`` for the copy
-    # only, so it also lands on the clone when ``loop`` sits inside ``block``.
-    was_pinned = loop.pinned_sequential
-    loop.pinned_sequential = not reduces
-    sequential_clone = copy.deepcopy(block)
-    loop.pinned_sequential = was_pinned
+    # specialize-family fallbacks carry (loop_specialization.py). The pin goes on
+    # ``loop``'s image in the copy, when ``loop`` sits inside ``block``.
+    memo: dict[int, object] = {}
+    sequential_clone = copy.deepcopy(block, memo)
+    loop_clone = memo.get(id(loop))
+    if isinstance(loop_clone, LoopRegion):
+        loop_clone.pinned_by = "" if reduces else SCATTER_FALLBACK_PIN
     sequential_clone.label = block.label + "_seq_fallback"
     if isinstance(sequential_clone, SDFGState):
         # A copied state's nested sdfgs cannot find the sdfg above them on their own.

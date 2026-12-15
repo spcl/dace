@@ -488,7 +488,6 @@ class WavefrontSkew(ppl.Pass):
             [bound_str(plan.fronts[st.order].t_hi_terms, {PROBE_T: sym(t_var)}, "min") for st in body.statements], "max"
         )
         set_header(outer, t_var, t_lo, t_hi)
-        outer.pinned_sequential = True
         outer.pinned_by = WAVEFRONT_PIN
         outer.specialization_hint = WAVEFRONT_DIAGONAL.format(skew=skew_label(a, b, t_var))
         t = sym(t_var)
@@ -539,7 +538,6 @@ class WavefrontSkew(ppl.Pass):
             f"{u} = ({symbolic.symstr(i_lo)})",
             f"{u} = {u} + 1",
         )
-        i_loop.pinned_sequential = True
         i_loop.pinned_by = WAVEFRONT_PIN
         i_loop.specialization_hint = WAVEFRONT_TILE_INTERIOR.format(tile=tile)
         move_body(outer, i_loop)
@@ -549,7 +547,6 @@ class WavefrontSkew(ppl.Pass):
         set_header(
             outer, t_var, bound_str(tp.bounds.t_lo_terms, subs, "max"), bound_str(tp.bounds.t_hi_terms, subs, "min")
         )
-        outer.pinned_sequential = True
         outer.pinned_by = WAVEFRONT_PIN
         outer.specialization_hint = WAVEFRONT_TILE_DIAGONAL.format(skew=skew_label(1, 1, t_var, "tile "), tile=tile)
 
@@ -562,7 +559,6 @@ class WavefrontSkew(ppl.Pass):
                 loop = st.block
                 assert isinstance(loop, LoopRegion)
                 set_header(loop, st.var, lo, hi)
-                loop.pinned_sequential = True
                 loop.pinned_by = WAVEFRONT_PIN
                 loop.specialization_hint = WAVEFRONT_TILE_INTERIOR.format(tile=tile)
             else:
@@ -607,7 +603,6 @@ class WavefrontSkew(ppl.Pass):
         k_vars = [f"{SKEW_P_PREFIX}{nid}" if i == 0 else f"{SKEW_P_PREFIX}{nid}_{i}" for i in range(len(fronts))]
         declare_iterators(d_var, *k_vars)
         set_header(i_loop, d_var, symbolic.symstr(d_lo), symbolic.symstr(d_hi))
-        i_loop.pinned_sequential = True
         i_loop.pinned_by = WAVEFRONT_PIN
         i_loop.specialization_hint = WAVEFRONT_DIAGONAL.format(skew=skew_label(1, 1, d_var) + " within the tile")
         d = sym(d_var)
