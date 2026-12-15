@@ -2738,6 +2738,26 @@ def test_bool_array_read_by_a_condition_keeps_its_type():
     assert sdfg.arrays["m"].dtype == dace.bool
 
 
+@dace.program
+def shifted_conditional_store(a: dace.float64[2 * N + 2], b: dace.float64[N], c: dace.float64[N], idx: dace.int64[N]):
+    for i in dace.map[0:N]:
+        j = idx[i]
+        a[j + 1] = b[i]
+        if c[i] > 0.0:
+            a[j + 2] = c[i]
+
+
+# Reproducer: BranchElimination raced on s123: a merged conditional store writes another iteration's element
+@temporarily_disable_autoopt_and_serialization
+def test_conditional_store_at_shifted_index_keeps_branch():
+    a = np.zeros(2 * N + 2)
+    b = np.random.rand(N)
+    c = np.random.choice([-1.0, 1.0], size=N)
+    idx = 2 * np.arange(N, dtype=np.int64)
+    # The merged store would write a[j + 2] in every iteration, and a[j + 2] can be another iteration's a[j + 1].
+    run_and_compare(shifted_conditional_store, 1, True, "shifted_conditional_store", a=a, b=b, c=c, idx=idx)
+
+
 if __name__ == "__main__":
     for program in (one_sided_write, two_writes_in_one_arm, guard_on_the_index):
         test_what_an_unconditional_arm_would_break_keeps_its_branch(program)
@@ -2794,3 +2814,4 @@ if __name__ == "__main__":
     test_symbol_read_check_handles_while_loop_without_init_or_update()
     for use_pass_flag in [True, False]:
         test_multi_state_branch_body(use_pass_flag)
+    test_conditional_store_at_shifted_index_keeps_branch()
