@@ -635,6 +635,19 @@ def test_else_branch_dispatcher_emits_both_branches():
     )
 
 
+# Reproducer: the clone was pinned by flipping the original loop around the copy, with no reason
+def test_the_sequential_fallback_clone_is_pinned_by_the_guard():
+    sdfg = tsvc_vas.to_sdfg(simplify=True)
+    ScatterToGuardedMaps(emit_unparallelized_else_branch=True).apply_pass(sdfg, {})
+    (dispatcher,) = [n for n, _ in sdfg.all_nodes_recursive() if isinstance(n, ConditionalBlock)]
+    (clone,) = [n for n in dispatcher.branches[0][1].nodes() if isinstance(n, LoopRegion)]
+    assert "scatter guard" in clone.pinned_by
+    unpinned = [
+        n for n in sdfg.all_control_flow_regions(recursive=True) if isinstance(n, LoopRegion) and n is not clone
+    ]
+    assert all(not loop.pinned_by for loop in unpinned)
+
+
 def test_parallel_branch_keeps_loop_scratch_transients_private_to_each_iteration():
     """The sequential clone must not share the loop's scratch scalars (``a_slice = b[i] + c[i]*d[i]``)
     with the parallel branch: a shared one stays outside the lifted map, so every iteration writes the
@@ -992,6 +1005,7 @@ def test_a_refusal_off_the_scatter_contract_filters_without_a_record():
 if __name__ == "__main__":
     test_a_refusal_off_the_scatter_contract_filters_without_a_record()
     test_by_default_a_colliding_index_runs_the_original_loop()
+    test_the_sequential_fallback_clone_is_pinned_by_the_guard()
     test_detect_finds_single_scatter()
     test_detect_finds_each_distinct_idx_array()
     test_detect_returns_empty_for_elementwise()
