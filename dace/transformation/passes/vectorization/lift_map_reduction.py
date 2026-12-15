@@ -25,6 +25,7 @@ from dace.transformation.dataflow.wcr_conversion import wcr_augassign_body
 from dace.transformation.passes.analysis.map_scope import map_body_nodes
 from dace.transformation.passes.vectorization import reduce_expansion  # noqa: F401
 from dace.transformation.passes.vectorization.utils.reductions import (
+    FLOAT_IDENTITY,
     IDENTITY,
     MapReductionInfo,
     recognize_map_reduction,
@@ -267,7 +268,7 @@ class BatchedPureWCRInfo:
 def batched_link_op(wcr: str) -> str | None:
     # The ``+`` / ``*`` token for a chain-link WCR, or ``None`` when unsupported.
     op = _REDTYPE_OP.get(detect_reduction_type(wcr))
-    if op is None or op not in IDENTITY or op not in _WCR_LAMBDA:
+    if op is None or op not in FLOAT_IDENTITY or op not in _WCR_LAMBDA:
         return None
     return op
 
@@ -441,7 +442,8 @@ def recognize_batched_pure_wcr(state: dace.SDFGState, outer_me: nodes.MapEntry) 
     )
 
 
-def lift_batched_pure_wcr(state: dace.SDFGState, info: BatchedPureWCRInfo) -> bool:
+def lift_batched_pure_wcr(state: dace.SDFGState, info: BatchedPureWCRInfo) -> None:
+    # ``recognize_batched_pure_wcr`` made every refusal: this only rewrites.
     # Stage per-iteration products in an identity-initialized buffer, fold them with one batched
     # ``Reduce`` over the reduction axes, then add the partials onto the accumulator with an
     # explicit fold map. A WCR on a single-writer Reduce edge is dropped by codegen, so the
@@ -462,10 +464,8 @@ def lift_batched_pure_wcr(state: dace.SDFGState, info: BatchedPureWCRInfo) -> bo
     bufshape = trips + box_sizes
     dtype = sdfg.arrays[acc].dtype
     wcr = _WCR_LAMBDA[op]
-    try:
-        identity_val = float(IDENTITY[op])
-    except (TypeError, ValueError, KeyError):
-        return False
+    identity_val = FLOAT_IDENTITY[op]
+    inner_edge = info.links[-1]
     buf, _ = sdfg.add_transient(f"_batched_red_buf_{acc}", bufshape, dtype, find_new_name=True)
     buf_an = state.add_access(buf)
     init_idx = ",".join(f"__b{i}" for i in range(len(bufshape)))
@@ -482,28 +482,20 @@ def lift_batched_pure_wcr(state: dace.SDFGState, info: BatchedPureWCRInfo) -> bo
         [f"{r} - ({lb})" for r, lb in zip(info.reduction, trip_lbs)]
         + [f"({s}) - ({o})" for s, o in zip(info.slot_index, info.slot_base)]
     )
-    inner_edge = info.links[-1]
     if isinstance(inner_edge.src, nodes.AccessNode):
         priv_an = inner_edge.src
         producers = [e for e in state.in_edges(priv_an) if e.data is not None and not e.data.is_empty()]
-        if len(producers) != 1 or not isinstance(producers[0].src, nodes.Tasklet):
-            return False
         prod_tasklet, prod_conn = producers[0].src, producers[0].src_conn
         state.remove_edge(producers[0])
         state.remove_edge(inner_edge)
         state.add_edge(prod_tasklet, prod_conn, buf_an, None, Memlet(f"{buf}[{idx_str}]"))
         state.add_edge(prod_tasklet, None, inner_edge.dst, None, Memlet())
         state.remove_node(priv_an)
-        try:
-            del sdfg.arrays[priv_an.data]
-        except KeyError:
-            pass
-    elif isinstance(inner_edge.src, nodes.Tasklet):
+        sdfg.arrays.pop(priv_an.data, None)
+    else:
         state.remove_edge(inner_edge)
         state.add_edge(inner_edge.src, inner_edge.src_conn, buf_an, None, Memlet(f"{buf}[{idx_str}]"))
         state.add_edge(inner_edge.src, None, inner_edge.dst, None, Memlet())
-    else:
-        return False
     # Chain connector names, captured before the links are emptied below: the outer link's
     # endpoints, then per level the link into that exit and the link out of it.
     chain_conns: list[tuple] = [(outer_mx, info.links[0].dst_conn, True), (outer_mx, info.out_link.src_conn, False)]
@@ -553,7 +545,6 @@ def lift_batched_pure_wcr(state: dace.SDFGState, info: BatchedPureWCRInfo) -> bo
         )
         if not used:
             mx.remove_in_connector(conn) if is_in else mx.remove_out_connector(conn)
-    return True
 
 
 class LiftMapReductionToReduce(ppl.Pass):
@@ -623,7 +614,8 @@ class LiftMapReductionToReduce(ppl.Pass):
             if self._nested_only and state.sdfg.parent_nsdfg_node is None:
                 if self._lift_batched and not self._rmw_only:
                     batched = recognize_batched_pure_wcr(state, me)
-                    if batched is not None and lift_batched_pure_wcr(state, batched):
+                    if batched is not None:
+                        lift_batched_pure_wcr(state, batched)
                         count += 1
                 continue
             # Pure-WCR boundary reductions (``acc(CR:op)`` at MapExit, no carry-in); several independent
@@ -638,7 +630,8 @@ class LiftMapReductionToReduce(ppl.Pass):
                     count += 1
                     continue
             batched = None if self._rmw_only else recognize_batched_pure_wcr(state, me)
-            if batched is not None and lift_batched_pure_wcr(state, batched):
+            if batched is not None:
+                lift_batched_pure_wcr(state, batched)
                 count += 1
                 continue
             if self._pure_wcr_only:
@@ -663,9 +656,8 @@ class LiftMapReductionToReduce(ppl.Pass):
         wcr = _WCR_LAMBDA.get(op)
         if wcr is None:
             return False
-        try:
-            identity_val = float(IDENTITY[op])
-        except (TypeError, ValueError, KeyError):
+        identity_val = FLOAT_IDENTITY.get(op)
+        if identity_val is None:
             return False
 
         # Locate the map_exit -> acc sink edge that the WCR write drains into.

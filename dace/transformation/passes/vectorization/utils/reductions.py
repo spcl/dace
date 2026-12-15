@@ -22,6 +22,9 @@ IDENTITY = {
     "min": "+inf",
 }
 
+#: The identities a floating-point buffer can hold (``&``'s all-ones has none).
+FLOAT_IDENTITY: dict[str, float] = {op: float(value) for op, value in IDENTITY.items() if value != "~0"}
+
 
 # AST node -> reduction-op token (an ``IDENTITY`` key); max/min are calls, not infix.
 _AST_BINOP_TO_OP: dict[type[ast.operator], str] = {
