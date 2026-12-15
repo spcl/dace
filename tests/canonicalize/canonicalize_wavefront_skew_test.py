@@ -16,6 +16,7 @@ from dace.sdfg.state import LoopRegion
 from dace.transformation.interstate.loop_to_map import LoopToMap
 from dace.transformation.passes.canonicalize.finalize import finalize_for_target
 from dace.transformation.passes.canonicalize.pipeline import canonicalize
+from dace.transformation.passes.parallelization.parallelize_loops import ParallelizeLoops, ProbeSession, probes_of
 from dace.transformation.passes.parallelization.wavefront.skew import SKEW_P_PREFIX, SKEW_T_PREFIX, WavefrontSkew
 
 # The corpus program itself, imported as a package: its ``@dace.tasklet`` bodies lower to the
@@ -1252,6 +1253,24 @@ def test_wavefront_skew_refuses_a_dynamic_map_input_in_a_statement():
     assert WavefrontSkew().apply_pass(sdfg, {}) is None
 
 
+def test_the_shared_probes_after_a_skew_answer_as_fresh_ones():
+    # Reproducer: the skew rewrote a nest the sweep had refused without telling the shared probe session, which then
+    # copied the sweep's record: the skewed loops stayed refused on the carried dependence the scatter guard rescues.
+    sdfg = wavefront_2d.to_sdfg(simplify=True)
+    results: dict = {}
+    ParallelizeLoops(propagate=False).apply_pass(sdfg, results)
+    assert WavefrontSkew().apply_pass(sdfg, results) == 1
+    session = probes_of(results)
+    loops = [r for r in sdfg.all_control_flow_regions(recursive=True) if isinstance(r, LoopRegion) and r.loop_variable]
+    assert loops
+    for loop in loops:
+        shared, fresh = session.verdict(loop), ProbeSession().verdict(loop)
+        assert (shared.accepted, shared.refusal and shared.refusal.kind) == (
+            fresh.accepted,
+            fresh.refusal and fresh.refusal.kind,
+        ), loop.label
+
+
 if __name__ == "__main__":
     test_wavefront_skew_rewrites_to_skewed_iterators_modified_inner_lifted_to_map()
     test_wavefront_skew_accepts_symbolic_offsets()
@@ -1292,3 +1311,4 @@ if __name__ == "__main__":
     test_wavefront_skew_refuses_a_symbol_one_instance_hands_to_the_next()
     test_wavefront_skew_refuses_a_statement_loop_with_a_break()
     test_wavefront_skew_refuses_a_dynamic_map_input_in_a_statement()
+    test_the_shared_probes_after_a_skew_answer_as_fresh_ones()

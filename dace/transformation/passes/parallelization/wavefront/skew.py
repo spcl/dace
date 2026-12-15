@@ -57,7 +57,12 @@ from dace.transformation.passes.canonicalize.annotate_loop_kinds import (
 )
 from dace.transformation.passes.canonicalize.fresh_names import lowest_free_suffix
 from dace.transformation.passes.canonicalize.privatize_reduction_accumulator import privatize_reduction_accumulator
-from dace.transformation.passes.parallelization.parallelize_loops import REFUSALS, parallelize_loop
+from dace.transformation.passes.parallelization.parallelize_loops import (
+    REFUSALS,
+    ProbeSession,
+    parallelize_loop,
+    probes_of,
+)
 from dace.transformation.passes.parallelization.wavefront import polyhedron as poly
 from dace.transformation.passes.parallelization.wavefront.dependences import Dependences, provably, subset_params
 from dace.transformation.passes.parallelization.wavefront.statements import (
@@ -274,11 +279,12 @@ class WavefrontSkew(ppl.Pass):
         """Skew every eligible nest; the count, or ``None``. After :class:`ParallelizeLoops` in a pipeline, only the
         loops it refused on a carried dependence, or held back for a sibling chain, are candidates."""
         with symbolic.serialization_symbol_dtypes({}, inherit=True):
-            return self.skew_all(sdfg, pipeline_results.get(REFUSALS))
+            return self.skew_all(sdfg, pipeline_results.get(REFUSALS), probes_of(pipeline_results))
 
-    def skew_all(self, sdfg: SDFG, refusals: dict | None = None) -> int | None:
+    def skew_all(self, sdfg: SDFG, refusals: dict | None = None, session: ProbeSession | None = None) -> int | None:
         """:param refusals: ``{loop: LoopRefusal}`` of the loops :class:`ParallelizeLoops` kept, or ``None`` to try
-        every loop."""
+        every loop.
+        :param session: the probes the passes after this one share, told of every SDFG a skew rewrites."""
         skewed = 0
         for sd in sdfg.all_sdfgs_recursive():
             occurrences = None
@@ -296,6 +302,8 @@ class WavefrontSkew(ppl.Pass):
                 if self.try_skew(region, sd, occurrences):
                     skewed += 1
                     occurrences = None
+                    if session is not None:
+                        session.forget(sd)
         return skewed or None
 
     def try_skew(self, outer: LoopRegion, sdfg: SDFG, occurrences: dict | None = None) -> bool:
