@@ -263,6 +263,26 @@ def test_interstate_condition_reads_a_host_copy_of_a_gpu_map_output():
     sdfg.validate()
 
 
+def test_gpu_transform_sdfg_offloads_like_apply_gpu_transformations():
+    """The old ``GPUTransformSDFG`` entry point runs the same offloading as ``apply_gpu_transformations``."""
+
+    @dace.program
+    def scale(a: dace.float64[20], b: dace.float64[20]):
+        for i in dace.map[0:20]:
+            b[i] = 2 * a[i]
+
+    from dace.transformation.interstate import GPUTransformSDFG
+
+    old, new = scale.to_sdfg(), scale.to_sdfg()
+    assert old.apply_transformations(GPUTransformSDFG) == 1
+    new.apply_gpu_transformations()
+    schedules = [
+        sorted(str(n.map.schedule) for n, _ in sdfg.all_nodes_recursive() if isinstance(n, dace.nodes.MapEntry))
+        for sdfg in (old, new)
+    ]
+    assert schedules[0] == schedules[1] and str(dace.ScheduleType.GPU_Device) in schedules[0]
+
+
 if __name__ == "__main__":
     test_scalar_to_symbol_in_nested_sdfg()
     test_write_subset()
@@ -276,3 +296,4 @@ if __name__ == "__main__":
             test_free_tasklet(transient, scalar)
     test_gpu_local_storage_of_a_nested_sdfg_row()
     test_interstate_condition_reads_a_host_copy_of_a_gpu_map_output()
+    test_gpu_transform_sdfg_offloads_like_apply_gpu_transformations()

@@ -14,6 +14,7 @@ from .state_elimination import (
     HoistState,
 )
 from .sdfg_nesting import NestSDFG, InlineSDFG, InlineTransients, RefineNestedAccess
+from .gpu_transform_sdfg import GPUTransformSDFG
 from .loop_unroll import LoopUnroll
 from .loop_overwrite_elimination import LoopOverwriteElimination
 from .loop_peeling import LoopPeeling
