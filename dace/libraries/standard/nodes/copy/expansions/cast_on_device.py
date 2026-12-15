@@ -12,6 +12,7 @@ from dace.libraries.standard.nodes.copy.common import (
     _make_expansion_sdfg,
 )
 from dace.libraries.standard.nodes.copy.node import CopyLibraryNode
+from dace.sdfg.symbol_repo import declare_parent_symbols
 from dace.transformation.transformation import ExpandTransformation
 
 
