@@ -102,12 +102,12 @@ def view_names(sdfg: dace.SDFG) -> list[str]:
 
 
 def cases() -> list:
-    params = []
-    for case, (factory, _, _) in CASES.items():
-        for implementation in ("pure", "OpenBLAS"):
-            if implementation in factory().implementations:
-                params.append(pytest.param(case, implementation, id=f"{case}-{implementation}"))
-    return params
+    return [
+        pytest.param(case, implementation, id=f"{case}-{implementation}")
+        for case, spec in CASES.items()
+        for implementation in ("pure", "OpenBLAS")
+        if implementation in spec[0]().implementations
+    ]
 
 
 @pytest.mark.parametrize("case,implementation", cases())
