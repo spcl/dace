@@ -50,6 +50,7 @@ def test_every_descriptor_mode_has_an_extent(implementation):
 
 
 @pytest.mark.gpu
+@pytest.mark.cutensor
 def test_contracting_an_inner_right_axis_matches_numpy():
     """The vendor call over that shape agrees with ``np.tensordot``."""
     import cupy

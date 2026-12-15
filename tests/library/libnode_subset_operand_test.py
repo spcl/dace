@@ -155,7 +155,16 @@ def test_a_unit_row_is_read_without_a_view():
 
 
 @pytest.mark.gpu
-@pytest.mark.parametrize("prog", [gemm_offset, gemm_strided_rows, gemv_slices, transpose_strided, tensordot_strided])
+@pytest.mark.parametrize(
+    "prog",
+    [
+        gemm_offset,
+        gemm_strided_rows,
+        gemv_slices,
+        transpose_strided,
+        pytest.param(tensordot_strided, marks=pytest.mark.cutensor),
+    ],
+)
 def test_the_gpu_canonical_form_reads_the_slice(prog):
     """cuBLAS / hipBLAS and the vendor tensor library read the subset right."""
     from dace.transformation.passes.canonicalize.finalize import offload_to_gpu

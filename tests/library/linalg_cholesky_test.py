@@ -101,8 +101,12 @@ def test_cholesky_pure_conjugates_a_complex_hermitian_factor(lower):
         pytest.param("OpenBLAS", dace.float64, dace.StorageType.Default, marks=pytest.mark.lapack),
         pytest.param("cuSolverDn", dace.float32, dace.StorageType.GPU_Global, marks=pytest.mark.gpu),
         pytest.param("cuSolverDn", dace.float64, dace.StorageType.GPU_Global, marks=pytest.mark.gpu),
-        pytest.param("hipSolverDn", dace.float32, dace.StorageType.GPU_Global, marks=pytest.mark.gpu),
-        pytest.param("hipSolverDn", dace.float64, dace.StorageType.GPU_Global, marks=pytest.mark.gpu),
+        pytest.param(
+            "hipSolverDn", dace.float32, dace.StorageType.GPU_Global, marks=[pytest.mark.gpu, pytest.mark.hip]
+        ),
+        pytest.param(
+            "hipSolverDn", dace.float64, dace.StorageType.GPU_Global, marks=[pytest.mark.gpu, pytest.mark.hip]
+        ),
     ],
 )
 def test_cholesky(implementation, dtype, storage):
