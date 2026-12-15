@@ -57,6 +57,7 @@ def ccbin_arguments(commands: str) -> list:
 
 
 @pytest.mark.gpu
+@pytest.mark.cuda_host_env
 def test_cuda_host_compiler_defaults_to_the_host_toolchain(tmp_path):
     """With no explicit setting, nvcc still gets the compiler the host sources are built with."""
     expected = make_absolute(compiler_family.host_compiler())
@@ -68,6 +69,7 @@ def test_cuda_host_compiler_defaults_to_the_host_toolchain(tmp_path):
 
 
 @pytest.mark.gpu
+@pytest.mark.cuda_host_env
 def test_cuda_host_compiler_follows_the_configured_executable(tmp_path):
     """``compiler.cpu.executable`` steers nvcc, which is what it could not do before."""
     expected = make_absolute(compiler_family.host_compiler())
