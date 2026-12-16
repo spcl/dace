@@ -1,38 +1,11 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
 """CPF: rendering an SDFG as self-contained source.
 
-``cpf(sdfg)`` returns C++ that a bare host compiler accepts -- ``g++ -std=c++20 -fopenmp`` with no
-``-I``, no ``libdace``, no BLAS -- and that computes what the SDFG computes. ``cpf(sdfg,
-language='c')`` returns C23 under the same terms; the two are one semantics in two spellings, held
-together by ``tests/codegen/cpf/test_lowering_table.py``. The point is not portability for its own
-sake: it is that the result can be read, diffed and edited on its own, so the parallel
-rendering of a program can be compared against the original the way Pluto's output is.
-
-Nothing here re-implements code generation. The readable CPU generator
-(``compiler.cpu.implementation = experimental_readable``) already emits the shape CPF wants --
-flat offsets at each access (``<array>_idx`` helpers on request), connector-free tasklets, ``#pragma omp parallel
-for`` on parallel maps. CPF is that generator run under :attr:`~dace.cpf_lowering.Dialect.STANDALONE`, which changes
-three things and no more:
-
-* the printers spell runtime functions with the standard library or CPF's own inline definitions
-  (:mod:`dace.cpf_lowering`),
-* the frame emits ``extern "C" void <name>(<arglist>)`` instead of the state-carrying
-  ``__program_<name>_internal`` plus its ``__dace_init`` / ``__dace_exit`` pair
-  (``framecode.generate_standalone_footer``),
-* this module prepends the preamble -- system headers, then exactly the inline definitions the
-  finished text calls.
-
-The preamble is assembled LAST, from the emitted text, because that is the only point that knows
-which helpers were used. Deriving it from the SDFG instead would mean predicting the printers'
-output, and a helper reached through a tasklet body (not a memlet subset) would be missed.
-
-A device dialect (``'hip'``, ``'cuda'``) renders the SDFG the way DaCe builds it: TWO units, the host
-unit (``.cpp``, the ``extern "C"`` entry, which only launches) and the device unit (``.hip`` / ``.cu``,
-the ``__global__`` kernels and the launchers the host unit calls), both compiled by the device compiler.
-
-What CPF refuses, it refuses loudly -- see :func:`prepare`, and the standalone paths in
-``framecode``. A rendering that quietly dropped an initializer, a caller-supplied buffer or a GPU
-kernel would still compile and still produce numbers, just not the SDFG's.
+``cpf(sdfg)`` returns C++ (or C with ``language='c'``) that a bare host compiler accepts, with no
+``-I``, no ``libdace`` and no BLAS. It is the readable CPU generator run under
+:attr:`~dace.cpf_lowering.Dialect.STANDALONE`; the preamble is assembled last from the emitted
+text (:mod:`dace.cpf_lowering`). Device dialects render a host unit and a device unit. Anything
+CPF cannot express is refused in :func:`prepare` and the standalone frame.
 """
 
 import ast
@@ -100,12 +73,7 @@ from dace.transformation.passes.scatter_conflict_guard import names_are_free_sym
 from dace.transformation.passes.specialize_small_gemms import SMALL_MATMUL_DIM, matmul_extents_small
 from dace.transformation.passes.workspace_carving import CarveTransientsFromWorkspace
 
-#: The storage types CPF can render, as an ALLOWLIST. Ordinary host memory, plain locals and Arm SVE
-#: registers (``arm_sve.h`` is a system header of every aarch64 compiler), and nothing else:
-#: ``CPU_Pinned`` is host memory but is allocated through the CUDA API, and the accelerator storages
-#: (GPU, Snitch) each need a compiler CPF does not invoke. An allowlist
-#: rather than a list of the refused ones because ``StorageType`` is extensible -- a storage
-#: registered by a backend CPF has never heard of must refuse, not slip through.
+#: Storage types CPF can render (allowlist; unknown backend storages must refuse).
 HOST_STORAGE = frozenset(
     {
         dtypes.StorageType.Default,
@@ -116,10 +84,7 @@ HOST_STORAGE = frozenset(
     }
 )
 
-#: The schedules CPF can render, likewise an allowlist. ``CPU_Multicore`` is the OpenMP loop that
-#: makes the rendering parallel in the first place; ``SVE_Map`` is the predicated Arm SVE loop
-#: (:class:`~dace.transformation.dataflow.sve.vectorization.SVEVectorization`); the rest are the
-#: sequential and unspecified forms. Anything else (GPU device/thread-block, FPGA) needs another compiler.
+#: Schedules CPF can render (allowlist; GPU and FPGA schedules need another compiler).
 HOST_SCHEDULES = frozenset(
     {
         dtypes.ScheduleType.Default,
@@ -130,14 +95,7 @@ HOST_SCHEDULES = frozenset(
     }
 )
 
-#: What each library node computes, as one line CPF writes above the code its expansion produced.
-#:
-#: A pure expansion is loops and tasklets; nothing in it says the loops were a Cholesky
-#: factorization. The comment is what keeps the rendering readable as the program it came from --
-#: which is the point of CPF, since the output exists to be read and edited rather than linked.
-#:
-#: Keyed by class name. Every library node registered in the process must appear here (the suite
-#: asserts it), so a new node arrives with a description instead of rendering as anonymous loops.
+#: One-line description CPF writes above each library node's expansion, keyed by class name.
 LIBRARY_NODE_DESCRIPTIONS: dict[str, str] = {
     "AINode": "AI-implemented node: the operation its natural-language description states",
     "Abort": "MPI_Abort: terminate the communicator",
@@ -272,56 +230,16 @@ LIBRARY_NODE_DESCRIPTIONS: dict[str, str] = {
     "Write": "Fortran write statement",
 }
 
-#: Descriptions for the one class name two libraries share. Looked up as ``<module>.<class>``,
-#: before :data:`LIBRARY_NODE_DESCRIPTIONS` -- which deliberately has NO ``Reduce`` entry, so
-#: neither meaning can be served to the other by a bare-name lookup.
+#: Module-qualified descriptions for class names shared by two libraries, checked before bare-name lookup.
 QUALIFIED_DESCRIPTIONS: dict[str, str] = {
     "dace.libraries.comm.nodes.reduce.Reduce": "MPI_Reduce: reduce across ranks onto the root",
     "dace.libraries.standard.nodes.reduce.Reduce": "reduction over the given axes with the given operator",
 }
 
-#: Library-node implementations CPF selects, best first. The criterion is NOT the name ``pure`` and
-#: NOT an empty ``environments`` list -- it is "expands to something a standalone unit can compile",
-#: which means SDFG content (maps and tasklets) or a call into the C++ standard library.
-#:
-#: ``pure`` is an SDFG made of maps and tasklets -- which is the whole point: it renders as loops,
-#: and it is the PARALLEL form. ``pure-seq`` is the sequential fallback for a node with no parallel
-#: pure expansion, ``MappedTasklet`` the spelling used by a copy node that has no ``Auto``, ``rowwise`` the loop
-#: nest finalize pins on a batch of small products.
-#:
-#: DELIBERATELY ABSENT, and the reason this list is a checked allowlist rather than a filter on
-#: ``environments``: DaCe's faster-sounding implementations declare no environment and still name a
-#: symbol nothing here defines. ``Reduce``'s ``vectorized`` lowers onto ``horizontal_reduce_*`` from
-#: ``dace/horizontal_reduce.h`` (its ``CPU`` is re-spelled, see :data:`RENDERABLE_BY_NODE`). ``Auto`` is a
-#: per-node dispatcher that can land on those, so it is listed only for the nodes whose ``Auto``
-#: always renders (:data:`RENDERABLE_BY_NODE`).
+#: Library-node implementations CPF selects, best first: pure SDFG expansions or C++ standard-library calls.
 RENDERABLE_IMPLEMENTATIONS = ("pure", "pure-seq", "MappedTasklet", "rowwise")
 
-#: Per-node-type implementations that ARE renderable, tried ahead of the global list. The criterion
-#: is unchanged -- "expands to something a standalone unit can compile" -- but it is a property of
-#: the expansion, not of the name, so a name absent from the global list can still qualify for one
-#: node and not for another.
-#:
-#: CPF is a parallel form, so a node renders through its OpenMP ``CPU`` lowering whenever CPF can
-#: spell what that lowering reaches. ``ArgReduce``'s emits a self-contained ``omp declare
-#: reduction`` over a (value, index) pair; ``Reduce``'s ``dace::reduce`` entry points, ``FindFirst``'s
-#: ``dace::find_first_index``, ``Scan``'s
-#: ``dace::scan`` entry points and ``ScatterConflictCheck``'s ``dace::detect_collision`` are
-#: re-spelled by :mod:`dace.cpf_lowering` as the OpenMP ``reduction`` loop, the cancelling search, the
-#: ``inscan`` scan and the tagged-write check. ``StateScan``'s ``CPU`` lowering reaches no runtime at
-#: all -- it is its ``pure`` SDFG with the two block maps on ``CPU_Multicore`` instead of ``Sequential`` --
-#: and ``pure`` would run the scan's extra work (``(count + 1) * N`` steps for a finite scan) on one
-#: thread, slower than the loop the scan replaced. ``Reduce``'s ``pure`` would be a parallel loop with a
-#: ``critical`` section per element (argmax_value under canonicalize: ~0.5 s for 6M doubles). Without them a node falls to ``pure``, a SEQUENTIAL loop, and the rendered
-#: unit hands its reader a serial loop for work the canonicalize pipeline itself parallelizes --
-#: ``argmax_with_index``, ``tsvc_2_s318`` and ``tsvc_2_s3110`` all measured 9-11x over numpy in the
-#: parallel form and rendered with no ``omp`` at all.
-#:
-#: ``Auto`` is the copy and fill nodes' own selector, preferred over any fixed spelling because it
-#: picks BY SIZE AND LAYOUT: one ``std::memcpy``/``memset`` for a contiguous copy that runs once, a
-#: parallel mapped tasklet past the threshold where the map is worth its overhead. Its
-#: ``dace::CopyND`` branch needs a ``GPU_Shared`` endpoint, which :func:`prepare` has already
-#: refused by the time this runs.
+#: Per-node-type implementations tried ahead of the global list when they expand to standalone code.
 RENDERABLE_BY_NODE: dict[str, tuple[str, ...]] = {
     "ArgReduce": ("CPU",),
     "CopyLibraryNode": ("Auto",),
@@ -332,76 +250,31 @@ RENDERABLE_BY_NODE: dict[str, tuple[str, ...]] = {
     "Scan": ("CPU",),
     "ScatterConflictCheck": ("CPU",),
     "StateScan": ("CPU",),
-    # Where a C unit cannot include the tensor library (:func:`c_unit_includes`): transposes and one BLAS GEMM
     "TensorDot": ("TTGT",),
-    # DaCe's own tiled transpose (``dace::ttranspose``), threaded only past a size where a team pays off
     "TensorTranspose": ("CPU",),
     "Transpose": ("CPU",),
 }
 
-#: Per-node-type block collectives (one thread block runs the node) a kernel renders standalone: their expansions are
-#: thread-block maps, CUB block primitives and shape-specialized loops, no DaCe runtime. Kept when finalize chose them
-#: for a node inside a kernel (:func:`~dace.libraries.standard.block_reduce.in_kernel_block_implementation`). A family
-#: joins once its block expansion renders standalone in both device dialects
-#: (``tests/codegen/cpf/test_block_collectives_in_kernels.py``).
+#: Per-node-type block collectives a kernel renders standalone, kept when finalize selected one.
 RENDERABLE_BLOCK_BY_NODE: dict[str, tuple[str, ...]] = dict.fromkeys(
     ("Reduce", "Scan", "FillLibraryNode", "CopyLibraryNode", "Gemm"), block_reduce.GPU_BLOCK_IMPLEMENTATIONS
 )
 
-#: Per-node-type implementations tried ahead of everything else when a DEVICE dialect renders a
-#: node that READS OR WRITES DEVICE MEMORY from host level. The criterion is the same one the two
-#: tables above use -- "expands to something this unit can compile" -- with the machine added: a
-#: host expansion over device pointers compiles and then reads the wrong memory.
-#:
-#: Only the node types whose host expansion is a FREE TASKLET are here. That is the shape that
-#: cannot survive: a tasklet holding ``scan_incl_sum(...)`` or the cancelling OpenMP search stays
-#: host code and dereferences a device pointer, and ``FindFirst`` refuses outright rather than let
-#: it. A ``pure`` expansion made of MAPS (``Reduce``, ``ArgReduce``, the copy and fill nodes) is not
-#: in that shape: the maps inherit the library node's GPU schedule and become a kernel, which is
-#: both correct and the rendering CPF wants -- so ``Reduce`` takes ``pure`` here, ahead of its host
-#: ``CPU`` lowering, its ``GPUAuto`` being a ``dace::`` cub call where its ``pure`` is loops.
-#:
-#: So are the node types whose ``pure`` expansion is maps that do NOT take the node's schedule.
-#: ``StateScan``'s ``pure`` pins every map ``Sequential`` (it is the form for readers of the SDFG), so
-#: at host level over device memory its step runs as host code and its loop headers read the device
-#: tables (crc16's ``data``, dfa's ``__symbols``). Its ``CUDA`` expansion is the same SDFG with the
-#: maps on ``GPU_Device`` -- kernels the device unit holds, no library call -- and it is the
-#: implementation canonicalize already chose for the node.
-#:
-#: The device expansions named here reach the runtime the same way the host ones do, and CPF spells
-#: what they reach: ``get_scratch``, ``find_first_index_device``, ``arg_reduce`` and ``inclusive_affine`` are
-#: inline definitions in :mod:`dace.cpf_lowering`, exactly as ``find_first_index`` and the scans are
-#: for the host.
+#: Per-node-type implementations tried first when a device dialect renders a host-level node over device memory.
 RENDERABLE_BY_NODE_DEVICE: dict[str, tuple[str, ...]] = {
-    # Its host ``CPU`` lowering is the OpenMP loop over the operand: over device memory, a host read of a device pointer.
     "ArgReduce": ("CUDA",),
     "FindFirst": ("CUDA",),
     "Reduce": ("pure",),
     "Scan": ("CUDA",),
-    # Its host lowering sorts the device keys on the host; the CUDA one is CUB's radix sort.
     "IntegerSort": ("CUDA",),
-    # Its host lowering runs the OpenMP check over the index array, a device pointer here.
     "ScatterConflictCheck": ("CUDA",),
     "StateScan": ("CUDA",),
-    # A host that has the tensor library makes it canonicalize's pick (``find_fast_library`` lists cuTENSOR /
-    # hipTENSOR ahead of TTGT), and CPF renders no tensor library: TTGT's transposes and GEMM are what reach the
-    # vendor BLAS, where the forced ``pure`` would be one kernel of loops (doitgen on the MI300A judge image).
     "TensorDot": ("TTGT",),
 }
 
-#: The one vendor library family each architecture renders through, best first. A BLAS, LAPACK, linear-algebra or
-#: FFT node with one of these implementations becomes that library call rather than CPF loops: the libraries ship
-#: with the toolkit (CUDA, ROCm) or are the one CPU BLAS the environment provides (OpenBLAS with its CBLAS and
-#: LAPACKE interfaces, FFTW3 for transforms), so the unit only adds them to its link line (:attr:`Rendering.link`).
-#: Tensor contractions (``Einsum`` past what BLAS serves, ``TensorDot``) go to TBLIS on the host, natively strided,
-#: in place of a loop nest; transposes to DaCe's own kernel (``dace::ttranspose``, :data:`RENDERABLE_BY_NODE`), HPTT
-#: only when a node names it; the small products finalize gives LIBXSMM (or inlines as ``rowwise``)
-#: to LIBXSMM. MKL is not offered. A host-level node over device memory takes its device
-#: dialect's family; every other node, the host one.
+#: Vendor library families each architecture renders through, best first.
 VENDOR_IMPLEMENTATIONS_HOST: tuple[str, ...] = ("OpenBLAS", "FFTW3", "TBLIS", "HPTT", "LIBXSMM")
-#: Node -> vendors it does not take although it has their expansion. A host transpose goes to ``dace::ttranspose``,
-#: not to HPTT (each call a threaded library region: 1.1-1.6x the loops at L on chebyshev_filter_subspace,
-#: max_filter and quatrex_rgf), ``cblas_domatcopy`` (an OpenBLAS extension) or the BLAS ``geam``.
+#: Vendors a node skips even when it has their expansion.
 VENDOR_EXCLUDED_NODES: dict[str, frozenset[str]] = {
     "Transpose": frozenset({"OpenBLAS", "cuBLAS", "hipBLAS", "HPTT"}),
     "TensorTranspose": frozenset({"HPTT"}),
@@ -416,24 +289,16 @@ VENDOR_LIBRARY_NAMES: frozenset[str] = frozenset(VENDOR_IMPLEMENTATIONS_HOST).un
 )
 
 
-#: Consecutive rounds of :func:`force_renderable_expansions` that may leave the library-node census
-#: unchanged before it refuses. NOT a bound on total rounds: a state needs one round per node.
+#: Consecutive stalled expansion rounds before :func:`force_renderable_expansions` refuses.
 MAX_EXPANSION_STALLED_ROUNDS = 16
 
-#: Lifetimes whose buffer the ordinary generators park in the state struct, and what CPF turns each
-#: into. ``Persistent`` and ``Global`` outlive one call only so a repeated invocation can reuse the
-#: allocation; a single self-contained entry point has no second invocation to reuse it, so SDFG
-#: lifetime -- allocate on entry, free on return -- computes the same values. ``External`` is NOT
-#: here: its buffer comes from the caller through an init handshake, so demoting it would allocate
-#: a private buffer and silently discard what the caller passed. framecode refuses it instead.
+#: Lifetimes CPF demotes to SDFG lifetime (allocate on entry, free on return).
 LIFETIME_DEMOTIONS = {
     dtypes.AllocationLifetime.Persistent: dtypes.AllocationLifetime.SDFG,
     dtypes.AllocationLifetime.Global: dtypes.AllocationLifetime.SDFG,
 }
 
-#: What a DEVICE dialect admits ON TOP of the host allowlists. One unit still, but one the device
-#: compiler builds, so a kernel and its global memory belong in it. ``GPU_Shared`` is here because
-#: a thread-block map's scratch is part of the kernel it lives in, not a separate allocation.
+#: Storage types a device dialect admits on top of :data:`HOST_STORAGE`.
 DEVICE_STORAGE = frozenset({dtypes.StorageType.GPU_Global, dtypes.StorageType.GPU_Shared})
 
 #: Likewise for schedules: the device map, its thread-block map, and the persistent form.
@@ -448,12 +313,7 @@ DEVICE_SCHEDULES = frozenset(
 
 
 def uses_device_code(sdfg: SDFG) -> list[str]:
-    """Names of the constructs in ``sdfg`` that the ambient dialect cannot render.
-
-    Under a host dialect that is every device construct, because CPF would have to invoke a
-    compiler it does not have. Under a device dialect the kernels are the POINT, so the allowlists
-    widen by :data:`DEVICE_STORAGE` and :data:`DEVICE_SCHEDULES` -- and what is left refused is
-    what no single unit can hold whichever compiler builds it (FPGA, SVE, Snitch).
+    """Names of device constructs in ``sdfg`` the ambient dialect cannot render.
 
     :param sdfg: the SDFG to inspect (recursively).
     :returns: a description per offending construct, empty when the SDFG fits the dialect.
@@ -462,8 +322,8 @@ def uses_device_code(sdfg: SDFG) -> list[str]:
     on_device = cpf_lowering.device()
     storages = HOST_STORAGE | DEVICE_STORAGE if on_device else HOST_STORAGE
     schedules = HOST_SCHEDULES | DEVICE_SCHEDULES if on_device else HOST_SCHEDULES
-    # Device tasklets are written in CPP -- there is no separate device language in the enum -- so
-    # the language allowlist does not widen; what widens is where the CPP runs.
+    # Device tasklets are written in CPP -- there is no separate device language in the enum -- so the language
+    # allowlist does not widen; what widens is where the CPP runs.
     languages = (dtypes.Language.Python, dtypes.Language.CPP)
 
     found: list[str] = []
@@ -480,12 +340,10 @@ def uses_device_code(sdfg: SDFG) -> list[str]:
 
 
 def description_of(node: nodes.LibraryNode | type[nodes.LibraryNode]) -> str | None:
-    """The one-line description of what library node ``node`` computes.
+    """One-line description of library node ``node`` (a node or class), or ``None`` when none is recorded.
 
-    :param node: the library node, or its class. Both are accepted because the emitter has a node
-                 and the coverage test has a class, and they must agree on the lookup -- a second
-                 spelling of it is a second thing to keep in step.
-    :returns: the description, or ``None`` if the node's class has none recorded.
+    :param node: the library node, or its class.
+    :returns: the recorded description, or ``None``.
     """
     cls = node if isinstance(node, type) else type(node)
     qualified = f"{cls.__module__}.{cls.__name__}"
@@ -493,8 +351,7 @@ def description_of(node: nodes.LibraryNode | type[nodes.LibraryNode]) -> str | N
 
 
 def instance_description(node: nodes.LibraryNode, state: SDFGState) -> str | None:
-    """What this one library node computes, naming its containers, where the class's line would leave them out: a
-    copy's source and destination, a reduction's operator, input, axes and output. ``None`` for any other node."""
+    """Description naming this node's containers, operator, axes and output, or ``None`` for other nodes."""
     inputs = [e.data for e in state.in_edges(node) if not e.data.is_empty()]
     outputs = [e.data for e in state.out_edges(node) if not e.data.is_empty()]
     if len(inputs) != 1 or len(outputs) != 1:
@@ -511,11 +368,7 @@ def instance_description(node: nodes.LibraryNode, state: SDFGState) -> str | Non
 
 
 def subtree_guids(node: nodes.Node) -> set[str]:
-    """GUIDs of ``node`` and, if it is a nested SDFG, of every node inside it.
-
-    An expansion usually lands as a single nested SDFG, and the code the reader sees comes from the
-    tasklets and maps INSIDE it -- so those are the GUIDs the comment has to be able to attach to.
-    """
+    """GUIDs of ``node`` and, for a nested SDFG, of every node inside it."""
     guids = {node.guid}
     if isinstance(node, nodes.NestedSDFG):
         guids.update(inner.guid for inner, _ in node.sdfg.all_nodes_recursive())
@@ -523,14 +376,7 @@ def subtree_guids(node: nodes.Node) -> set[str]:
 
 
 def on_device_at_host_level(node: nodes.LibraryNode, state: SDFGState) -> bool:
-    """Whether ``node`` issues a DEVICE library call: device operands, host level.
-
-    Both halves matter. Device operands are what makes a host expansion wrong -- it would
-    dereference a device pointer -- and host level is what makes a device call POSSIBLE: a node
-    already inside a kernel has no launch to issue and must lower to device code instead, which is
-    the split :func:`~dace.transformation.passes.canonicalize.finalize.libnode_is_device_code`
-    makes for the GPU pipeline and this reuses so the two cannot drift apart.
-    """
+    """Whether ``node`` issues a device library call: device operands at host level."""
     owner = state.sdfg
     touches = any(
         owner.arrays[edge.data.data].storage in DEVICE_STORAGE
@@ -540,14 +386,12 @@ def on_device_at_host_level(node: nodes.LibraryNode, state: SDFGState) -> bool:
     return touches and not libnode_is_device_code(node, state, owner)
 
 
-#: Floating types no vendor library CPF calls takes: BLAS, LAPACK and the FFTs come in single and double
-#: precision, real and complex, and their bfloat16 / half entry points (``cublasGemmEx``) are not what the
-#: expansions call. A node over one of these takes the loops (HB's bf16 ML kernels).
+#: Floating types no vendor library CPF calls accepts.
 VENDOR_UNTYPED_FLOATS: frozenset = frozenset(dtypes.FLOAT_TYPES) - {dtypes.float32, dtypes.float64}
 
 
 def narrow_float_operands(node: nodes.LibraryNode, state: SDFGState) -> bool:
-    """Whether ``node`` reads or writes a floating type no vendor library takes (:data:`VENDOR_UNTYPED_FLOATS`)."""
+    """Whether ``node`` reads or writes a float type no vendor library takes."""
     if state.sdfg is None:  # A detached state carries no operands
         return False
     arrays = state.sdfg.arrays
@@ -558,7 +402,7 @@ def narrow_float_operands(node: nodes.LibraryNode, state: SDFGState) -> bool:
     )
 
 
-#: The DaCe environment of each :data:`VENDOR_IMPLEMENTATIONS_HOST` entry: whether it is installed, where its headers are.
+#: DaCe environment classes for :data:`VENDOR_IMPLEMENTATIONS_HOST`.
 HOST_VENDOR_ENVIRONMENTS: dict[str, type] = {
     "OpenBLAS": openblas.OpenBLAS,
     "FFTW3": fftw3.FFTW3,
@@ -570,16 +414,12 @@ HOST_VENDOR_ENVIRONMENTS: dict[str, type] = {
 
 @functools.cache
 def host_vendor_implementations() -> tuple[str, ...]:
-    """:data:`VENDOR_IMPLEMENTATIONS_HOST` whose library this machine has: :func:`compile_check` compiles the unit
-    against this machine's headers, so a call into a library it lacks (``fftw3.h`` on a host without FFTW3) fails the
-    check every time, where the node's own loop expansion would have rendered."""
+    """Installed :data:`VENDOR_IMPLEMENTATIONS_HOST` libraries on this machine."""
     return tuple(impl for impl in VENDOR_IMPLEMENTATIONS_HOST if HOST_VENDOR_ENVIRONMENTS[impl].is_installed())
 
 
 def library_equivalent(node: nodes.LibraryNode, state: SDFGState) -> str | None:
-    """The vendor call ``node`` stands for when it renders as loops (:func:`~dace.cpf_lowering.library_calls` off):
-    the call statements its first vendor expansion emits, taken from that expansion on a copy of ``node``'s SDFG.
-    ``None`` when no vendor library covers the node."""
+    """Vendor call statements ``node`` stands for when rendered as loops, or ``None`` when no vendor covers it."""
     with cpf_lowering.library_calls_scope(True):
         vendors = [impl for impl in renderable_implementations(node, state) if impl in VENDOR_LIBRARY_NAMES]
     implementation = next((impl for impl in vendors if impl in type(node).implementations), None)
@@ -587,7 +427,7 @@ def library_equivalent(node: nodes.LibraryNode, state: SDFGState) -> str | None:
         return None
     scratch = copy.deepcopy(state.sdfg)
     earlier = {n.guid for n, owner in scratch.all_nodes_recursive() if isinstance(n, nodes.LibraryNode)} - {node.guid}
-    # The expansion may yield further library nodes (Cholesky -> Potrf): each is expanded through its vendor call too
+    # Expand further library nodes through their vendor calls too.
     for round_index in range(MAX_EXPANSION_STALLED_ROUNDS):
         pending = [
             (n, s)
@@ -619,9 +459,7 @@ def library_equivalent(node: nodes.LibraryNode, state: SDFGState) -> str | None:
 
 @functools.lru_cache(maxsize=None, typed=True)
 def c_unit_includes(vendor: str) -> bool:
-    """Whether a C unit on this machine compiles with ``vendor``'s headers: HPTT's are C++ only, and a TBLIS whose
-    threading runtime locks with a ``pthread_spinlock_t`` needs a POSIX level ``-std=c23`` does not give (a unit may
-    not define the macro, :data:`BANNED`). Where it does not, C units keep the node's own lowering."""
+    """Whether a C unit on this machine compiles with ``vendor``'s headers."""
     environment = HOST_VENDOR_ENVIRONMENTS[vendor]
     includes = environment.cmake_includes() if callable(environment.cmake_includes) else environment.cmake_includes
     code = "".join(f"#include {header}\n" for header in cpf_lowering.VENDOR_LIBRARIES[vendor].headers)
@@ -633,8 +471,7 @@ def c_unit_includes(vendor: str) -> bool:
 
 
 def dialect_vendor_implementations(node: nodes.LibraryNode, state: SDFGState) -> tuple[str, ...]:
-    """:func:`host_vendor_implementations` the active dialect's unit can include, TBLIS only over the types it
-    contracts (a complex ``TensorDot`` keeps its own lowering)."""
+    """Host vendor implementations the active dialect can include for ``node`` in ``state``."""
     in_c = cpf_lowering.active_dialect() is cpf_lowering.Dialect.STANDALONE_C
     excluded = {impl for impl in host_vendor_implementations() if in_c and not c_unit_includes(impl)}
     excluded |= VENDOR_EXCLUDED_NODES.get(type(node).__name__, frozenset())
@@ -664,29 +501,19 @@ def real_operands(node: nodes.LibraryNode, state: SDFGState) -> bool:
 
 
 def renderable_implementations(node: nodes.LibraryNode, state: SDFGState) -> tuple[str, ...]:
-    """The implementations to try for ``node``, best first.
-
-    :seealso: :data:`RENDERABLE_BY_NODE_DEVICE`, :data:`RENDERABLE_BY_NODE`, :data:`RENDERABLE_BLOCK_BY_NODE`,
-              :data:`RENDERABLE_IMPLEMENTATIONS`.
-    """
+    """Implementations to try for ``node``, best first."""
     if isinstance(node, TileOp) and node.implementation in tile_functions.ISAS:
         # Its tile functions are inline definitions of the unit, as :func:`target_tile_functions` chose them.
         return (node.implementation,)
     if is_devicelevel_gpu(state.sdfg, state, node):
-        # Inside a kernel: the tabled lowerings are host runtime (OpenMP reductions and scans, the
-        # cancelling search, ``std::sort``) and a vendor call is host code, so a ``__global__`` function
-        # cannot call any of them (cp2k_grid_integrate's per-thread ``Scan`` reached ``scan_incl_product``).
-        # Every tabled node has a loop expansion among the global ones, and loops are device code.
-        # Finalize gave a node at block level its block collective and the kernel one iteration per block
-        # (``release_kernel_block_size``): a per-thread loop there would run the whole node on every lane.
+        # Inside a kernel, tabled lowerings and vendor calls are host code.
         block = node.implementation in RENDERABLE_BLOCK_BY_NODE.get(type(node).__name__, ())
         return ((node.implementation,) if block else ()) + RENDERABLE_IMPLEMENTATIONS
     preferred = RENDERABLE_BY_NODE.get(type(node).__name__, ())
-    # TTGT's GEMM is BLAS, which has no integer or boolean product (comet_int4_gemm, dist_moe_router)
+    # TTGT's GEMM needs BLAS types, which exclude integer and boolean operands.
     if not operands_of_types(node, state, BLAS_TYPES):
         preferred = tuple(impl for impl in preferred if impl != "TTGT")
-    # A GEMM whose operands no leading dimension names (a view strided on both matrix axes) is one finalize already
-    # gave the loop expansion; a vendor call in front of it would raise ``sAM or sAK should be 1`` on expansion.
+    # Skip vendor GEMM when no leading dimension names its operands; finalize already lowers those.
     vendored = (
         cpf_lowering.library_calls()
         and not (isinstance(node, Gemm) and not blas_addresses(node, state))
@@ -703,11 +530,7 @@ def renderable_implementations(node: nodes.LibraryNode, state: SDFGState) -> tup
 
 
 def target_tile_functions(sdfg: SDFG, isa: ISA) -> None:
-    """Lower every host tile node through the tile functions of ONE ISA, in place.
-
-    ``AUTO`` is the widest ISA with tile functions the host executes (AVX-512, AVX2, NEON), else the
-    scalar ``omp simd`` lane loop. A node those functions cannot express lowers ``pure``; a node in a
-    GPU kernel keeps its device lowering.
+    """Lower every host tile node through the tile functions of one ISA, in place.
 
     :raises ValueError: if ``isa`` has no tile functions (SVE, CUDA).
     """
@@ -725,13 +548,7 @@ def target_tile_functions(sdfg: SDFG, isa: ISA) -> None:
 
 
 def schedule_host_level_device_node(node: nodes.LibraryNode, state: SDFGState) -> None:
-    """Make a host-level node over device memory (:func:`on_device_at_host_level`) expand into a kernel.
-
-    Finalize leaves it ``Sequential`` for the device library call it was pointed at. CPF re-points it at a map
-    expansion (:func:`renderable_implementations`), whose maps inherit that schedule and would index ``GPU_Global``
-    operands from the host. Only under a device dialect; a node already ``GPU_Device`` is left alone, and any other
-    device schedule at host level is corrected too (doitgen's matmul).
-    """
+    """Point a host-level node over device memory at a map expansion the device unit can render."""
     if not cpf_lowering.device() or node.schedule == dtypes.ScheduleType.GPU_Device:
         return
     if on_device_at_host_level(node, state):
@@ -741,27 +558,9 @@ def schedule_host_level_device_node(node: nodes.LibraryNode, state: SDFGState) -
 def force_renderable_expansions(sdfg: SDFG, provenance: dict[str, tuple[str, str]] | None = None) -> None:
     """Expand every library node in ``sdfg`` through a renderable implementation, in place.
 
-    Done here rather than left to code generation because the choice has to be made GENERATION BY
-    GENERATION: a node's expansion can introduce further library nodes, and those arrive carrying
-    their own default implementation (a BLAS call, the reduction runtime) which nothing would
-    re-point afterwards.
+    Expands one node per state per round. ``provenance`` is filled with
+    ``node GUID -> (origin GUID, description)``. Call on a COPY.
 
-    At most ONE node per state is expanded per round. Expansion leaves no trace of which node
-    produced what, so the nodes an expansion added are found by diffing the state -- and a diff can
-    only be attributed when a single expansion happened in that state. Expanding two at once would
-    hand every new node to whichever origin was recorded first, and a program with two matrix
-    products would render with one of them commented and the other anonymous. States expand in
-    parallel with each other, so the number of rounds is the deepest single state's library-node
-    count, not the SDFG's.
-
-    A node with no renderable implementation at all is left alone: it may still expand to something
-    renderable, and if it does not, the ``dace::`` symbol it emits is reported against its name by
-    :func:`verify`, which says more than a refusal from here could.
-
-    :param sdfg: the SDFG to expand. Call on a COPY.
-    :param provenance: filled in with ``node GUID -> (origin GUID, description)`` for the code each
-                       expansion produced, so the rendering can say what the loops used to be.
-                       Descriptions come from :data:`LIBRARY_NODE_DESCRIPTIONS`.
     :raises NotImplementedError: if expansion has stalled (see :data:`MAX_EXPANSION_STALLED_ROUNDS`).
     """
     census: Counter | None = None
@@ -773,13 +572,12 @@ def force_renderable_expansions(sdfg: SDFG, provenance: dict[str, tuple[str, str
                 pending.setdefault(id(state), []).append((node, state))
         if not pending:
             return
-        # A budget taken from the CURRENT population shrinks as the round number grows, so the
-        # two cross part way through any long drain. Progress is what can actually be observed.
+        # Track the pending census; a repeated census counts toward the stall limit.
         current = Counter(type(node).__name__ for group in pending.values() for node, _ in group)
         stalled = stalled + 1 if current == census else 0
         census = current
         if stalled > MAX_EXPANSION_STALLED_ROUNDS:
-            # Observations only: naming a cause sent readers after a cycle that did not exist.
+            # Report the stalled census without guessing a cause.
             counted = ", ".join(f"{name} x{count}" for name, count in sorted(census.items()))
             raise NotImplementedError(
                 f"CPF stopped expanding library nodes: {stalled} consecutive rounds left "
@@ -787,8 +585,7 @@ def force_renderable_expansions(sdfg: SDFG, provenance: dict[str, tuple[str, str
                 f"check whether one of these expands into a node of its own type."
             )
 
-        # One per state, by graph insertion order -- GUIDs are fresh uuid4() per node
-        # (dace/sdfg/graph.py) so sorting by them reorders randomly run to run.
+        # Choose one node per state in graph insertion order.
         chosen = []
         for group in pending.values():
             state = group[0][1]
@@ -800,11 +597,9 @@ def force_renderable_expansions(sdfg: SDFG, provenance: dict[str, tuple[str, str
             renderable = renderable_implementations(node, state)
             # A node whose implementation was chosen deliberately keeps it, when the unit can render it
             pinned = not node.auto_select_implementation and node.implementation in renderable
-            # Only finalize picks ``rowwise`` and ``Planned`` (split-K), deliberately; the pin flag is not serialized,
-            # so a reloaded SDFG loses it
+            # Keep finalize's deliberate ``rowwise`` and split-K ``Planned`` choices.
             pinned = pinned or node.implementation in ("rowwise", "Planned")
-            # Finalize gives a small product inside a parallel region LIBXSMM: a BLAS call per iteration is slower
-            # there (its in-thread transpose is ``dace::ttranspose``, which stays on its thread there)
+            # Keep LIBXSMM for a small product inside a parallel region when renderable.
             pinned = pinned or node.implementation == "LIBXSMM" and "LIBXSMM" in renderable
             # A small batch finalize gave LIBXSMM in a unit that cannot call it: inline, not a BLAS call per element
             if (
@@ -831,8 +626,7 @@ def force_renderable_expansions(sdfg: SDFG, provenance: dict[str, tuple[str, str
             )
             if selected is not None:
                 node.implementation = selected
-                # A device expansion (``CUDA``) is a host call that launches its own kernel. Every
-                # other one, ``Reduce``'s device ``pure`` included, is maps that take the node's schedule.
+                # A CUDA expansion is a host call launching its own kernel.
                 if selected != "CUDA":
                     schedule_host_level_device_node(node, state)
             if provenance is not None:
@@ -841,8 +635,7 @@ def force_renderable_expansions(sdfg: SDFG, provenance: dict[str, tuple[str, str
                 if description is not None and equivalent is not None:
                     description = f"{description}; library equivalent: {equivalent}"
                 if description is not None:
-                    # Recorded BEFORE the expansion: afterwards the node is gone from the graph, and
-                    # with it any way to ask what it was.
+                    # Capture pre-expansion GUIDs before the node leaves the graph.
                     described[id(state)] = (node, description, {existing.guid for existing in state.nodes()})
 
         expanded = {id(node) for node, _ in chosen}
@@ -854,9 +647,7 @@ def force_renderable_expansions(sdfg: SDFG, provenance: dict[str, tuple[str, str
                 continue
             node, description, before = record
             origin = node.guid
-            # The specialization hint is read AFTER the expansion, which may have corrected it (a
-            # sequential Scan expansion says so). Folded into the description so the emitter's
-            # once-per-origin dedupe covers both: a Scan expands into several maps, one trade.
+            # Read the hint after expansion, which may have corrected it.
             if node.specialization_hint:
                 description = f"{description}\n{node.specialization_hint}"
             for produced in state.nodes():
@@ -867,20 +658,10 @@ def force_renderable_expansions(sdfg: SDFG, provenance: dict[str, tuple[str, str
 
 
 def return_containers(sdfg: SDFG) -> list[tuple[SDFG, str]]:
-    """Every return container in ``sdfg``'s whole tree, as ``(owning SDFG, name)``.
-
-    Both the DECLARATIONS and the ACCESS NODES are walked, because they answer different questions
-    and CPF needs both. ``arrays_recursive`` finds a container that exists, including one a nested
-    SDFG declared and never wired out; the access nodes are where a name is actually read or
-    written, which is what lets a refusal name the state a reader can go and look at.
-
-    Nested SDFGs are included on purpose. A nested ``__return`` is ordinary -- it is the nested
-    SDFG's out-connector, and the value leaves through a memlet rather than through the entry
-    signature -- but a nested one that is TRANSIENT leaves nowhere, and checking only the top level
-    would not see it.
+    """Every return container in ``sdfg``'s tree as ``(owning SDFG, name)``, declarations and accesses included.
 
     :param sdfg: the outermost SDFG.
-    :returns: ``(owner, name)`` pairs, deduplicated, in a deterministic order.
+    :returns: deduplicated ``(owner, name)`` pairs in deterministic order.
     """
     found: dict[tuple[int, str], tuple[SDFG, str]] = {}
     for owner, name, _ in sdfg.arrays_recursive():
@@ -896,22 +677,8 @@ def return_containers(sdfg: SDFG) -> list[tuple[SDFG, str]]:
 def refuse_by_value_returns(sdfg: SDFG) -> None:
     """Refuse a return container whose value could not reach the caller.
 
-    At the TOP LEVEL the container is an entry-point parameter, and the descriptor decides whether
-    the caller can read it. An ``Array`` is spelled ``T * __restrict__`` -- an out-parameter, which
-    works. A ``Scalar`` is spelled ``T``, a BY-VALUE parameter, so the rendering would compute the
-    result into the callee's own copy and the caller would read back whatever it passed in. That is
-    a wrong answer rather than a compile error, which is why it is refused here and not left to the
-    host compiler. The Python frontend widens a scalar return to ``Array(dtype, [1])`` before it
-    gets this far, so the case is reachable only from a hand-built or non-Python-frontend SDFG --
-    exactly where nothing else would catch it.
-
-    Inside a NESTED SDFG the same name means something else: it is the nested SDFG's out-connector,
-    and the value leaves through a memlet, so a scalar one is fine. What is not fine is a transient
-    one, which is written into a buffer local to that nested SDFG and read by nobody.
-
-    The fix in every case is a promotion pass -- rewrite the descriptor to a one-element array and
-    re-subscript its accesses -- which is not written yet. Until it is, refuse: a rendering that
-    silently discards the program's result is worse than no rendering.
+    A top-level scalar return is passed by value and discarded; a transient return is unreadable
+    outside its SDFG; other non-array descriptors have no pointer spelling.
 
     :param sdfg: the outermost SDFG.
     :raises NotImplementedError: naming the container and the SDFG that declares it.
@@ -942,7 +709,7 @@ def refuse_by_value_returns(sdfg: SDFG) -> None:
 
 
 def refuse_return_containers(sdfg: SDFG) -> None:
-    """Refuse a return container left in the generated SDFG: the entry passes every result as an output buffer.
+    """Refuse return containers left in the generated SDFG.
 
     :raises NotImplementedError: naming the container and the SDFG that declares it.
     """
@@ -955,19 +722,10 @@ def refuse_return_containers(sdfg: SDFG) -> None:
 
 
 def refuse_runtime_scopes(sdfg: SDFG) -> None:
-    """Refuse the constructs whose only implementation is a DaCe runtime class.
-
-    A ``Stream`` descriptor is emitted as ``dace::Stream<T>`` and a consume scope drives it through
-    ``dace::Consume``: both are runtime templates carrying a lock-free queue, and neither has a
-    standalone spelling that CPF could inline. Without this check a stream still fails, but as the
-    self-containment assertion on the finished text, which names ``dace::Stream`` rather than the
-    container it came from.
-
-    The consume scope is checked FIRST because one always reads a stream, so the other order would
-    report the stream it happens to drain and never the scope itself.
+    """Refuse Stream descriptors and consume scopes, whose only implementation is a DaCe runtime class.
 
     :param sdfg: the outermost SDFG.
-    :raises NotImplementedError: naming the consume scope or the stream, and the SDFG holding it.
+    :raises NotImplementedError: naming the consume scope or stream, and the SDFG holding it.
     """
     for state in sdfg.states():
         for node in state.nodes():
@@ -991,16 +749,10 @@ NARROW_SCALAR_TYPES = frozenset({dtypes.bfloat16, dtypes.float16})
 
 
 def widen_narrow_scalar_arguments(sdfg: SDFG) -> list[str]:
-    """Take every read-only 16-bit float scalar argument (bfloat16, float16) as ``float``, converted on entry.
+    """Take every read-only 16-bit float scalar argument as ``float``, converted on entry.
 
-    Pointers to a 16-bit float cross the C ABI as the caller's ``uint16_t`` storage does, but a VALUE does not:
-    x86-64 passes ``__bf16`` / ``_Float16`` in a vector register and a ``uint16_t`` in an integer one, so a
-    ctypes caller's ``c_uint16`` would arrive as garbage. ``float`` is passed alike everywhere and holds every
-    16-bit float exactly. The argument keeps its name; the narrow value becomes a transient the program reads,
-    filled by a new first state. A written scalar is an output, which no caller passes by value, and is left alone.
-
-    :param sdfg: the SDFG to rewrite in place. Call on a COPY -- :func:`prepare` does.
-    :returns: the arguments taken as ``float``.
+    :param sdfg: the SDFG to rewrite in place. Call on a COPY.
+    :returns: the argument names taken as ``float``.
     """
     written = {node.data for state in sdfg.states() for node in state.data_nodes() if state.in_degree(node) > 0}
     widened = []
@@ -1022,15 +774,7 @@ def widen_narrow_scalar_arguments(sdfg: SDFG) -> list[str]:
 
 
 def explicit_accumulating_copies(sdfg: SDFG) -> None:
-    """Turn every accumulating copy out of an access node into a tasklet or a map, in place.
-
-    ``InsertExplicitCopies`` leaves an accumulating copy implicit, since it is a reduction rather than a copy,
-    and the generator then emits ``dace::CopyND::Accumulate``, which a standalone unit cannot name (icon_scatter,
-    seissol_tensor_contraction, spmm). One element becomes one accumulating tasklet; more become a map over the
-    copied elements, each iteration accumulating into its own element, which the generator lowers like any WCR.
-    The copy may also leave its access node into a scope exit, as a register accumulator resolved into its output
-    once per outer iteration does (examinimd); the memlet path then ends at the access node accumulated into.
-    An omitted side of the memlet is the whole array on that side, as in copy-edge codegen.
+    """Turn accumulating copies out of access nodes into tasklets or maps, in place.
 
     :param sdfg: the SDFG to rewrite, nested SDFGs included.
     """
@@ -1073,9 +817,7 @@ def explicit_accumulating_copies(sdfg: SDFG) -> None:
 def accumulate_into_scope_exit(
     state: SDFGState, edge, source: subsets.Range, target: subsets.Range, destination: str
 ) -> None:
-    """Replace the accumulating copy ``edge`` from an access node into a scope exit by a sequential map whose
-    tasklets each accumulate one element of ``source`` into its element of ``destination``'s ``target``; left as it
-    is when the two subsets do not agree on their non-unit extents."""
+    """Replace an accumulating copy into a scope exit by a sequential accumulating map."""
     sizes = [size for size in source.size() if size != 1]
     if not memlet_utils.same_size(sizes, [size for size in target.size() if size != 1]):
         return
@@ -1097,17 +839,12 @@ def accumulate_into_scope_exit(
 
 
 class RealTaskletFusion(TaskletFusion):
-    """:class:`TaskletFusion` over a ``float64`` intermediate only. A narrower one rounds or truncates its value
-    (``float``: an fp32 kernel's ``x * 2.0`` is computed in double, then rounded; ``int`` truncates), so folding it
-    into its reader would change the result; a complex one leaves a call such as ``exp`` whose argument the C printer
-    can no longer type, so it cannot choose ``cexp`` (fft_1d). A narrower producer stored into the ``float64`` is
-    folded under a ``double`` cast, the conversion the store did."""
+    """:class:`TaskletFusion` over a ``float64`` intermediate only, preserving the store's conversion."""
 
     def can_be_applied(self, graph: SDFGState, expr_index: int, sdfg: SDFG, permissive: bool = False) -> bool:
         if self.data.desc(sdfg).dtype != dtypes.float64:
             return False
-        # The C printer cannot type a subscript of a pointer connector, so a folded indirect read inside a call
-        # such as ``exp(__arr[i])`` leaves no type to pick the C function by (lavamd, ls3df_scf); the guard reads the memlets, since connector types are not inferred yet.
+        # Reject indirect connector inputs whose type the C printer cannot infer.
         for tasklet in (self.t1, self.t2):
             for edge in graph.in_edges(tasklet):
                 if not edge.data.is_empty() and edge.data.subset.num_elements() != 1:
@@ -1115,8 +852,7 @@ class RealTaskletFusion(TaskletFusion):
         return super().can_be_applied(graph, expr_index, sdfg, permissive)
 
     def apply(self, graph: SDFGState, sdfg: SDFG) -> None:
-        # The store into the float64 scalar converted the producer's value: an int64 ``n`` folded into ``t1 / t2``
-        # divides as integers. Keep that conversion as a cast unless the expression is already double.
+        # Preserve the store's conversion to double in the folded expression.
         t1 = self.t1
         doubles = OrderedSet(
             e.dst_conn
@@ -1160,8 +896,7 @@ def is_double_expression(node: ast.AST, doubles: OrderedSet[str]) -> bool:
 
 
 class TeamSafeTrivialMapElimination(TrivialMapElimination):
-    """:class:`TrivialMapElimination` that keeps a thread team intact: a team map itself is never removed, and inside
-    a team a one-trip map is removed only in part, since its ``omp for`` is what runs the body on one thread."""
+    """:class:`TrivialMapElimination` that keeps thread-team maps intact."""
 
     def can_be_applied(self, graph: SDFGState, expr_index: int, sdfg: SDFG, permissive: bool = False) -> bool:
         entry = self.map_entry
@@ -1174,12 +909,10 @@ class TeamSafeTrivialMapElimination(TrivialMapElimination):
 
 
 class EliminateTrivialMaps(ppl.Pass):
-    """:class:`TeamSafeTrivialMapElimination` on every map of the SDFG and its nested SDFGs, in one sweep per state.
+    """:class:`TeamSafeTrivialMapElimination` over every map of the SDFG and nested SDFGs.
 
-    ``apply_transformations_repeated`` matches the whole SDFG again after each application, so its cost grows with the
-    square of the maps (CloudSC: over 1,100 applications). A sweep visits each map once, in program order. The sweeps
-    repeat until one applies nothing: removing a top-level map inlines the nested SDFGs it frees, whose maps the next
-    sweep sees."""
+    Sweeps each state's maps in program order until a sweep applies nothing.
+    """
 
     CATEGORY: str = "Simplification"
 
@@ -1194,7 +927,8 @@ class EliminateTrivialMaps(ppl.Pass):
 
         :param sdfg: the outermost SDFG, modified in place.
         :param pipeline_results: unused.
-        :returns: how many maps were changed or removed, or ``None`` if none were."""
+        :returns: how many maps were changed or removed, or ``None`` if none were.
+        """
         total = 0
         while True:
             applied = sum(sweep_trivial_maps(owner) for owner in list(sdfg.all_sdfgs_recursive()) if live(sdfg, owner))
@@ -1204,7 +938,7 @@ class EliminateTrivialMaps(ppl.Pass):
 
 
 def live(top: SDFG, owner: SDFG) -> bool:
-    """Whether ``owner`` is still ``top`` or nested in it: an earlier elimination may have inlined it."""
+    """Whether ``owner`` is still ``top`` or nested in it after earlier eliminations."""
     while owner is not top:
         nest, parent = owner.parent_nsdfg_node, owner.parent
         if nest is None or parent is None or nest not in parent.nodes():
@@ -1214,7 +948,7 @@ def live(top: SDFG, owner: SDFG) -> bool:
 
 
 def sweep_trivial_maps(owner: SDFG) -> int:
-    """One sweep of :class:`TeamSafeTrivialMapElimination` over the maps of ``owner``'s own states, each map once."""
+    """One sweep of :class:`TeamSafeTrivialMapElimination` over ``owner``'s own maps."""
     applied = 0
     for state in list(owner.states()):
         if state.parent_graph is None or state not in state.parent_graph.nodes():
@@ -1243,28 +977,15 @@ def sweep_trivial_maps(owner: SDFG) -> int:
 def prepare(sdfg: SDFG, provenance: dict[str, tuple[str, str]] | None = None) -> tuple[str, ...]:
     """Make ``sdfg`` renderable as one host translation unit, in place.
 
-    Six things happen: every library node is pointed at the best implementation a standalone unit
-    can compile and expanded (:func:`force_renderable_expansions`), every accumulating copy becomes a
-    tasklet or a map (:func:`explicit_accumulating_copies`), every written signature scalar,
-    the expansions' included, is promoted to a length-1 array so it is addressable
-    (:class:`~dace.transformation.passes.scalar_promotion.PromoteScalarOutputsToArrays`), what that
-    could not make renderable is refused (:func:`refuse_by_value_returns`), every loop still
-    unlabelled is given its kind (``AnnotateLoopKinds``), and lifetimes that would need a state struct are
-    demoted (see :data:`LIFETIME_DEMOTIONS`). Anything CPF cannot express raises here rather than
-    at compile time, where the message would be a C++ diagnostic about a name this module chose.
+    Widens narrow scalar arguments, refuses runtime scopes and device constructs, expands library
+    nodes, lowers accumulating copies, promotes written signature scalars, annotates loop kinds,
+    lifts then demotes persistent lifetimes, and normalizes names.
 
-    The promotion runs in BOTH dialects, not only C. A by-value scalar out-parameter discards the
-    result just as silently in C++; the C rendering merely also fails to compile, because a written
-    scalar connector on a nested SDFG binds as ``T &`` there.
-
-    :param sdfg: the SDFG to prepare. Call on a COPY -- :func:`cpf` does.
-    :param provenance: filled in with the library-node descriptions the rendering will comment
-                       with (see :func:`force_renderable_expansions`).
-    :returns: the entry's transients that were ``Persistent`` or ``Global``, its own and the ones lifted to it
-              (:func:`lift_persistent_transients`), which outlive a call (:func:`plan_persistent`).
-    :raises NotImplementedError: if the SDFG needs a device compiler, holds a stream or a consume
-                                 scope (:func:`refuse_runtime_scopes`), or carries a return container
-                                 the entry signature cannot pass back (:func:`refuse_by_value_returns`).
+    :param sdfg: the SDFG to prepare. Call on a COPY.
+    :param provenance: filled with library-node descriptions (see :func:`force_renderable_expansions`).
+    :returns: entry transients that were ``Persistent`` or ``Global`` (:func:`lift_persistent_transients`).
+    :raises NotImplementedError: if the SDFG needs a device compiler, holds a stream or consume scope,
+                                 or carries a return container the entry signature cannot pass back.
     """
     cpf_lowering.refuse_unspellable_containers(sdfg)
     widen_narrow_scalar_arguments(sdfg)
@@ -1279,26 +1000,22 @@ def prepare(sdfg: SDFG, provenance: dict[str, tuple[str, str]] | None = None) ->
     force_renderable_expansions(sdfg, provenance)
     # After the expansions, which make accumulating copies of their own.
     explicit_accumulating_copies(sdfg)
-    # After the expansions: a Dot's or a pure Reduce's nested function writes its result through a
-    # scalar connector the promotion has to see (gramschmidt, durbin, trmm, addusxx_g).
+    # Promote written signature scalars after expansions have exposed their connectors.
     PromoteScalarOutputsToArrays().apply_pass(sdfg, {})
     refuse_by_value_returns(sdfg)
-    # A scalar one tasklet writes and one other reads is an expression an agent reads twice (a declaration and an
-    # assignment): fold it into its reader. Same operations in the same order.
+    # Fold single-use scalar tasklet locals into their reader.
     sdfg.apply_transformations_repeated(RealTaskletFusion, validate=False)
     # A one-trip loop outside a thread team is straight-line code.
     EliminateTrivialMaps().apply_pass(sdfg, {})
     # Before the demotion: a buffer every call shares must reach the entry first.
     lift_persistent_transients(sdfg)
-    # A private accumulator no OpenMP clause takes is two staging copies an agent reads: before the kinds name it.
+    # Fold private accumulators before loop kinds name them.
     FoldSequentialPrivateAccumulators().apply_pass(sdfg, {})
-    # Only here, once canonicalization and specialization are over: the kinds and their proofs are CPF facts, and
-    # no pass before rendering reads them. After the lift, which can make a loop's iterations share a buffer.
+    # Loop kinds and their proofs are CPF-only facts; no earlier pass reads them.
     AnnotateLoopKinds().apply_pass(sdfg, {})
-    # After the proofs, which must see each subset as precise as it is: a helper takes each array once (two
-    # pointers to one array alias). Merging renames connectors only, so no loop kind changes.
+    # Merge connectors after the proofs, while each array still has one pointer.
     sdfg.apply_transformations_repeated([PruneConnectors, FuseIdenticalConnectors], validate=False)
-    # Last change to the graph, after every pass that matches a name and before the persistent set is named.
+    # Rename last, before the persistent set is captured.
     ReadableNames().apply_pass(sdfg, {})
     # Every pass that adds or rewrites a scope has run: each loop and map must carry the class its comment opens with.
     require_classes(sdfg)
@@ -1313,26 +1030,13 @@ def prepare(sdfg: SDFG, provenance: dict[str, tuple[str, str]] | None = None) ->
 
 
 def lift_persistent_transients(sdfg: SDFG) -> int:
-    """Move every ``Persistent`` and ``Global`` transient of a nested SDFG into the SDFG that calls it, wired
-    through the nested node's connectors, innermost first so a buffer climbs to the entry.
-
-    The ordinary generators allocate such a buffer ONCE, in the state struct, shared by every call of the
-    nested function. :data:`LIFETIME_DEMOTIONS` turns it into an allocation on entry of the function that
-    declares it, which is right for the entry and wrong for a nested function a map or a team calls: every
-    call allocated, and freed, a private copy. Under a team each thread then filled only its own ``omp for``
-    share and read the rest uninitialized (bfs's ``frontier``); under a parallel map over tiles each tile
-    allocated full-size buffers it used one tile of (cloudsc: 29 per tile). At the entry the buffer is one
-    allocation again (:class:`~dace.transformation.passes.workspace_carving.CarveTransientsFromWorkspace`,
-    :func:`dace.cpf_lowering.persistent_static`). A buffer whose
-    extent names a symbol the caller sets (a map parameter, a loop iterator, an interstate assignment) stays where
-    it is: at the caller's entry that symbol has no value yet.
+    """Move ``Persistent`` and ``Global`` transients of nested SDFGs into the caller, innermost first.
 
     :param sdfg: the SDFG to rewrite in place.
     :returns: how many buffers were lifted, counting each level of a climb.
     """
     lifted = 0
-    # Walked, not read off ``parent_nsdfg_node``: an outlining re-homes nested SDFGs without refreshing every
-    # back pointer. Pre-order lists a caller before its callees; reversed, a callee is lifted first.
+    # Walk calls instead of trusting parent_nsdfg_node back pointers.
     calls = [(node, state) for node, state in sdfg.all_nodes_recursive() if isinstance(node, nodes.NestedSDFG)]
     for node, state in reversed(calls):
         inner = node.sdfg
@@ -1362,8 +1066,8 @@ def lift_persistent_transients(sdfg: SDFG) -> int:
             outer_desc = copy.deepcopy(desc)
             if symrepl:
                 replace_properties_dict(outer_desc, {}, symrepl)
-            # At the caller's entry the extent's symbols must hold their value: none a map, a loop or an
-            # interstate edge of the caller sets.
+            # At the caller's entry the extent's symbols must hold their value: none a map, a loop or an interstate
+            # edge of the caller sets.
             if not names_are_free_symbols(outer, {str(s) for s in outer_desc.free_symbols}):
                 continue
             accesses = [(st, n) for st in inner.states() for n in st.data_nodes() if n.data == name]
@@ -1388,8 +1092,7 @@ def lift_persistent_transients(sdfg: SDFG) -> int:
 
 
 class DefiniteWrites(SubsetAccesses):
-    """Subset accesses where a write counts only if it surely happens in full: no conflict resolution (which reads
-    its destination), no dynamic memlet, and no nested SDFG or library node behind it, whose memlet only bounds it."""
+    """Subset accesses whose writes only count when they surely happen in full."""
 
     def writes(self, state: SDFGState, node: nodes.AccessNode) -> list:
         return [
@@ -1412,35 +1115,21 @@ class DefiniteWrites(SubsetAccesses):
         ]
 
 
-#: Source languages a GPU target emits its own translation unit in. CUDA emits ``cu``; HIP emits
-#: plain ``cpp``, because hipcc compiles ``.cpp`` -- the SAME language the frame carries. So the
-#: language alone cannot tell the two apart there, and :data:`DEVICE_TARGET_TYPES` is what does.
+#: Source languages a GPU target emits its own translation unit in. CUDA emits ``cu``; HIP emits plain ``cpp``,
+#: because hipcc compiles ``.cpp`` -- the SAME language the frame carries.
 DEVICE_LANGUAGES = ("cu", "hip", "hip.cpp")
 
-#: Build subdirectories a GPU target emits into. MEASURED on gfx942: generate_code returns the
-#: frame at ``target_type=''`` and the device object at ``target_type='hip'``, both carrying
-#: ``language='cpp'``.
+#: Build subdirectories a GPU target emits into.
 DEVICE_TARGET_TYPES = ("cuda", "hip")
 
 
 def is_device_object(obj: CodeObject) -> bool:
-    """Whether ``obj`` is the unit a GPU target emitted, rather than the frame that calls it.
-
-    Either label is enough, and neither is enough alone: a HIP device object shares the frame's
-    ``language``, while a target that leaves ``target_type`` at its default is separated only by
-    the language. Answering to EITHER covers both backends; the frame answers to neither.
-    """
+    """Whether ``obj`` is the device unit a GPU target emitted rather than the frame."""
     return obj.target_type in DEVICE_TARGET_TYPES or obj.language in DEVICE_LANGUAGES
 
 
 def split_units(objects: list[CodeObject], name: str) -> tuple[CodeObject, CodeObject | None]:
-    """The units CPF renders, out of what code generation produced: the frame, and under a device dialect
-    the one device object.
-
-    The frame holds the entry and, on a device dialect, calls ``__cpf_runkernel_*``; the device object
-    defines those launchers and the kernels. Any other split -- a device object under a host dialect,
-    a second device object -- means a unit CPF does not render would hold part of the computation. Non-linkable objects (the call header, the sample ``main``) are
-    generated for every SDFG and are not part of the build, so they do not count.
+    """The frame object and, under a device dialect, the single device object.
 
     :param objects: what :func:`dace.codegen.codegen.generate_code` returned.
     :param name: the SDFG's name, for the message.
@@ -1448,8 +1137,7 @@ def split_units(objects: list[CodeObject], name: str) -> tuple[CodeObject, CodeO
     :raises NotImplementedError: if the code was split any other way.
     """
     linkable = [obj for obj in objects if obj.linkable]
-    # Neither label separates the two on every backend, so is_device_object takes either: hipcc
-    # compiles .cpp, so both HIP objects come back ``language='cpp'``.
+    # is_device_object accepts either label: HIP objects share the frame's cpp language.
     frame = [obj for obj in linkable if not is_device_object(obj)]
     device = [obj for obj in linkable if is_device_object(obj)]
     if len(frame) == 1 and len(device) <= (1 if cpf_lowering.device() else 0):
@@ -1463,27 +1151,13 @@ def split_units(objects: list[CodeObject], name: str) -> tuple[CodeObject, CodeO
 
 
 def state_struct(frame: str, name: str) -> str:
-    """The frame's ``<name>_state_t`` definition, which the device unit's launchers take a pointer to.
-
-    The frame defines it (it carries the stream context); the device object only names it. Repeating
-    the identical definition in the device unit is what separate compilation needs, and the one
-    definition rule allows. Empty when the frame defines no state.
-    """
+    """The frame's ``<name>_state_t`` definition, or ``""`` when the frame defines none."""
     match = re.search(rf"^struct {re.escape(name)}_state_t \{{.*?^\}};\n", frame, re.MULTILINE | re.DOTALL)
     return match.group(0) + "\n" if match else ""
 
 
 def written_containers(sdfg: SDFG) -> OrderedSet[str]:
-    """The container names some state WRITES, at any nesting depth.
-
-    An ``AccessNode`` with a data-carrying incoming edge is a write; an empty-memlet edge only orders
-    the node after its source (an inlined callee leaves one into every later read). Nested SDFGs are walked too: a nested
-    transient that happens to share an outer name is then reported as written, which is the SAFE
-    direction -- it only ever withholds a ``const``, never grants one wrongly.
-
-    :param sdfg: the SDFG to scan.
-    :returns: the written names.
-    """
+    """Container names some state writes, at any nesting depth, nested SDFGs included."""
     written: OrderedSet[str] = OrderedSet()
     for state in sdfg.states():
         for node in state.nodes():
@@ -1495,16 +1169,11 @@ def written_containers(sdfg: SDFG) -> OrderedSet[str]:
 
 
 def readonly_entry_arrays(sdfg: SDFG, arglist: dict[str, dt.Data] | None = None) -> OrderedSet[str]:
-    """The entry point's ARRAY parameters that nothing writes -- the ones whose pointee is const.
+    """The entry point's array parameters that nothing writes.
 
-    Read off the same SDFG the signature is generated from, so the qualifier and the argument list
-    cannot disagree. Callers that publish a binding for the rendering (the ABI ``const`` flag)
-    should derive it from HERE rather than recomputing it, which is what let a binding say
-    ``const: true`` while the rendered signature said otherwise.
-
-    :param sdfg: the PREPARED SDFG -- the one whose ``arglist()`` is the signature.
-    :param arglist: ``sdfg.arglist()`` when the caller already holds it.
-    :returns: the names to qualify.
+    :param sdfg: the PREPARED SDFG.
+    :param arglist: ``sdfg.arglist()`` when already held.
+    :returns: the names to qualify ``const``.
     """
     written = written_containers(sdfg)
     entry_arguments = sdfg.arglist() if arglist is None else arglist
@@ -1527,22 +1196,12 @@ def qualify_readonly_pointers(
 ) -> str:
     """Add ``const`` to the entry point's read-only pointer parameters.
 
-    The signature is built by ``Data.as_arg``, which is shared with every other DaCe backend and
-    has no notion of a read-only parameter, so the qualifier is applied here instead -- the same
-    place the ctype names are re-spelled, and for the same reason. Without it a rendering hands a
-    non-const pointer to a buffer it only reads: every C and C++ linter reports it
-    (cppcheck ``constParameterPointer``), and a published binding that derived ``const`` from the
-    written-set disagreed with the signature it was supposed to describe.
-
-    Adding ``const`` cannot break a caller: a ``T *`` converts to ``const T *`` implicitly in both
-    languages, and the parameter is still passed as one pointer, so the ABI is unchanged.
-
     :param code: the rendered unit.
     :param sdfg: the PREPARED SDFG.
     :param entry: the entry point's name.
-    :param arglist: ``sdfg.arglist()`` when the caller already holds it.
-    :param writable: parameters the caller's own declaration spells writable, kept so even when nothing writes them.
-    :returns: the unit with the read-only parameters qualified.
+    :param arglist: ``sdfg.arglist()`` when already held.
+    :param writable: parameters the caller's declaration spells writable.
+    :returns: the unit with read-only parameters qualified.
     """
     readonly = readonly_entry_arrays(sdfg, arglist) - OrderedSet(writable)
     if not readonly:
@@ -1555,16 +1214,9 @@ def qualify_readonly_pointers(
 def rewrite_entry_parameters(code: str, entry: str, rewrite: Callable[[list[str]], list[str]]) -> str:
     """Apply ``rewrite`` to the entry point's parameter list wherever the unit declares it.
 
-    One splitter for every signature rewrite, so the qualifier pass and the ordering pass can never
-    disagree about where a parameter begins or which declarations they reach.
-
-    The list is split on commas and terminated at the first ``)``, which is exact for pointers and
-    by-value scalars and wrong for anything nested (a function-pointer parameter). CPF emits
-    neither today; a nested list is refused rather than mangled.
-
     :param code: the rendered unit.
     :param entry: the entry point's name.
-    :param rewrite: takes the stripped parameter declarations in order, returns the new ones.
+    :param rewrite: takes the stripped parameter declarations, returns the new ones.
     :returns: the unit with every declaration of ``entry`` rewritten.
     :raises NotImplementedError: if a parameter carries a nested parameter list.
     """
@@ -1586,27 +1238,13 @@ def rewrite_entry_parameters(code: str, entry: str, rewrite: Callable[[list[str]
 
 
 def reorder_entry_parameters(code: str, entry: str, order: Sequence[str]) -> str:
-    """Rewrite the entry point's parameter list into ``order``, matching declarations by name.
-
-    CPF's own order is ``SDFG.arglist()``: every array sorted by name, then every scalar sorted by
-    name. A caller whose calling convention is fixed elsewhere needs the same body under a
-    different parameter order -- an ABI that reserves a trailing scratch pair puts a pointer behind
-    the scalars, which no name sort reaches. Nothing in the body depends on the order, and the unit
-    is self-contained (no prototype, no header), so the entry is declared here and nowhere else.
-
-    Only the ORDER moves. Each declaration keeps the type and the qualifiers CPF gave it, including
-    the ``const`` :func:`qualify_readonly_pointers` added: C linkage ignores qualifiers, so
-    re-spelling them to match a caller's own declaration would change nothing a compiler can see.
-
-    ``order`` must name each parameter the entry takes exactly once. A disagreement is refused
-    rather than resolved by dropping, duplicating or inventing one: the result would link and be called with its
-    arguments shifted, which no compiler catches across a rename.
+    """Rewrite the entry point's parameter list into ``order``, keeping each parameter's type and qualifiers.
 
     :param code: the rendered unit.
     :param entry: the entry point's name.
-    :param order: the parameter names, in the order the caller will pass them.
+    :param order: the parameter names, in caller order.
     :returns: the unit with every declaration of ``entry`` reordered.
-    :raises ValueError: if ``order`` does not name each of the entry's parameters exactly once.
+    :raises ValueError: if ``order`` does not name each parameter exactly once.
     """
     wanted = list(order)
 
@@ -1624,16 +1262,10 @@ def reorder_entry_parameters(code: str, entry: str, order: Sequence[str]) -> str
 
 @dataclasses.dataclass(frozen=True)
 class EntrySignature:
-    """The parameter list a caller requires of the entry point, when CPF's own will not do.
+    """The parameter list and optional workspace a caller requires of the entry point.
 
-    ``order`` names every parameter exactly once, in the order the caller passes them; it is
-    applied by :func:`reorder_entry_parameters`, so each parameter keeps CPF's type and qualifiers.
-    ``workspace`` / ``workspace_size`` add a caller-owned scratch buffer: a non-transient ``uint8_t``
-    array of ``workspace_size`` (``int64_t``) bytes, which ``order`` must name too, a writable
-    ``uint8_t *`` as the caller declares it. The entry places the transients it allocates once per call in it
-    (:class:`~dace.transformation.passes.workspace_carving.CarveTransientsFromWorkspace`): a host unit its heap
-    arrays, a device unit without boilerplate its device arrays. It needs :attr:`Rendering.workspace_bytes` bytes,
-    64-byte aligned.
+    ``order`` names every parameter once; ``workspace`` / ``workspace_size`` add a caller-owned
+    ``uint8_t`` scratch array of ``int64_t`` bytes, which ``order`` must also name.
     """
 
     order: Sequence[str]
@@ -1666,8 +1298,7 @@ def add_workspace(sdfg: SDFG, workspace: str, size: str) -> None:
     )
 
 
-#: ``language`` argument -> the dialect that renders it. ``'c++'`` is the default and stays the
-#: historical behaviour exactly.
+#: ``language`` argument -> the dialect that renders it.
 LANGUAGES: dict[str, cpf_lowering.Dialect] = {
     "c++": cpf_lowering.Dialect.STANDALONE,
     "c": cpf_lowering.Dialect.STANDALONE_C,
@@ -1713,26 +1344,18 @@ def preamble(
 ) -> str:
     """The include block and inline definitions ``code`` needs, in the order they must appear.
 
-    Derived from the finished text (:func:`~dace.cpf_lowering.helpers_used`) rather than from the
-    SDFG: helpers arrive from two printers -- symbolic expressions and tasklet bodies -- and only
-    the emitted unit has seen both.
-
     :param code: the emitted translation unit, without its preamble.
     :param dialect: which standalone dialect emitted it.
-    :param environments: the DaCe environments the unit's code generator used; a vendor library among them
-                         (:data:`~dace.cpf_lowering.VENDOR_LIBRARIES`) adds its headers and definitions.
+    :param environments: DaCe environments the unit's code generator used.
     :returns: the preamble, ending in a blank line.
     """
     used = cpf_lowering.helpers_used(code, dialect)
     definitions = cpf_lowering.definitions_for(used, dialect)
     headers = cpf_lowering.headers_for(used, dialect)
-    # Code that calls the OpenMP runtime itself (a fused scan asks for its team) needs the declarations; a pragma
-    # alone does not, and the inline helpers that call it include the header in their own text.
+    # Include <omp.h> when emitted code calls the OpenMP runtime directly.
     if OPENMP_CALL.search(code) and "<omp.h>" not in headers:
         headers = headers + ("<omp.h>",)
-    # code PLUS the definitions: a scan expansion's inline helper is emitted BELOW the device block
-    # and calls ``gpucub::DeviceScan`` itself, so gating on ``code`` alone dropped the namespace
-    # alias out from under it and the unit failed to compile on an undeclared ``gpucub``.
+    # Gate device headers on code plus definitions: inline helpers may call gpucub::DeviceScan.
     device_block = (
         cpf_lowering.device_preamble(code + "\n".join(definitions), dialect)
         if dialect in cpf_lowering.DEVICE_DIALECTS
@@ -1740,12 +1363,12 @@ def preamble(
     )
     named = "\n".join([code, device_block, *definitions])
     if cpf_lowering.no_boilerplate_in_force and device_block:
-        # One unit without boilerplate, which the agent reads whole: a toolkit header only when the unit names it.
+        # Include a toolkit header only when the unit names it.
         headers = tuple(
             header for header in headers if header not in NAMED_HEADERS or NAMED_HEADERS[header].search(named)
         )
     elif dialect is cpf_lowering.Dialect.STANDALONE_CUDA:
-        # cub is the heaviest CUDA header (nvcc spends about half of a unit's time in it): only a unit that names it.
+        # Include cub only when a CUDA unit names it.
         headers = tuple(header for header in headers if header != CUB_HEADER or NAMED_HEADERS[CUB_HEADER].search(named))
     vendors = cpf_lowering.vendor_libraries(environments, code, dialect)
     # The legend follows once every loop carries its comment (:func:`with_legend`).
@@ -1798,9 +1421,7 @@ DYNAMIC_MAP_NAMESPACE = "cpf_dynmap"
 
 
 def dynamic_map_runtime(code: str) -> tuple[str, str]:
-    """``code`` with the ``dace::DynamicMap`` work queue of a lowered dynamic thread-block map renamed into
-    :data:`DYNAMIC_MAP_NAMESPACE`, and the queue's definition (the runtime header's text, its namespace renamed the
-    same way) for the unit to carry; ``(code, "")`` when it has no such queue."""
+    """``code`` with its dynamic-map queue renamed into :data:`DYNAMIC_MAP_NAMESPACE`, plus the queue's definition."""
     if not re.search(r"\bdace::DynamicMap\b", code):
         return code, ""
     header = DYNAMIC_MAP_HEADER.read_text(encoding="utf-8")
@@ -1846,9 +1467,7 @@ REASON_LINE = re.compile(rf"// ({'|'.join(cls.value for cls in LoopClass)}) -- (
 
 
 def reason_table(code: str) -> list[str]:
-    """One aligned row of :data:`cpf_lowering.REASON_LEGEND` per (class, reason) ``code``'s loop comments use, and one
-    of :data:`cpf_lowering.SPREAD_LEGEND` per way they spread a loop over the GPU threads, under a head row; none when
-    no comment names a reason with a legend."""
+    """Aligned legend rows for the reasons and spreads ``code``'s loop comments use, or none."""
     used = OrderedSet()
     for found in REASON_LINE.finditer(code):
         cls, text = found.groups()
@@ -1872,9 +1491,7 @@ def with_legend(unit: str, legend: list[str]) -> str:
 
 
 def contract_lines(code: str, summary: bool = True) -> list[str]:
-    """:data:`CONTRACT_LINES` for the classes ``code``'s loop comments use: a legend line for a class no loop has
-    would explain nothing in the unit; none without a classed comment. Then :func:`reason_table` for the reasons they
-    use, and :data:`CPF_LINES_LEGEND` for a unit with a ``summary``, which prints a ``cpf:`` line even without a loop."""
+    """Legend lines for the loop classes and reasons ``code`` uses, plus the summary legend when requested."""
     used = OrderedSet(
         LoopClass(found.group(1) or found.group(2)) for found in re.finditer(cpf_summary.CLASS_LINE_ANYWHERE, code)
     )
@@ -1889,16 +1506,7 @@ def contract_lines(code: str, summary: bool = True) -> list[str]:
     ]
 
 
-#: What a finished rendering must not contain, and what each one means. CPF's own gate, checked on
-#: the emitted text before it is handed back: every one of these is a construct that BUILDS inside
-#: the DaCe tree (where the runtime headers are on the include path) and fails only once the output
-#: is used the way CPF promises it can be. Failing here names the SDFG construct that caused it,
-#: which a link error against ``libdace`` never would.
-#:
-#: The test harness (``tests/codegen/cpf/conftest.py``) states the same contract independently and
-#: on purpose -- it is the acceptance spec, written from outside, and it also compiles the result
-#: with no include path at all, which is the only check that cannot be fooled by a table that
-#: forgot an entry.
+#: Constructs a finished rendering must not contain, with their meanings for :func:`verify`.
 BANNED: tuple[tuple[re.Pattern, str], ...] = (
     (re.compile(r'#\s*include\s*[<"][^>"]*dace/'), "a DaCe runtime header"),
     (re.compile(r'#\s*include\s*"'), "a quoted (build-tree-relative) include"),
@@ -1910,26 +1518,19 @@ BANNED: tuple[tuple[re.Pattern, str], ...] = (
     (re.compile(r"__state\b"), "a state-struct dereference"),
 )
 
-#: The scalar type spellings a code generator writes a declarator with. Used to anchor the
-#: reference-parameter pattern below: a bare ``\w+\s*&\s*\w+`` would also match the bitwise
-#: ``exponent & 1)`` in CPF's own ``ipow``, and a gate with a false positive gets disabled.
+#: Scalar type spellings anchoring the C++ reference-parameter check.
 _C_DECLARED_TYPES = (
     r"(?:const\s+)?(?:unsigned\s+|signed\s+)?"
     r"(?:long\s+double|long\s+long|u?int(?:8|16|32|64)_t|double|float|bool|char|short|int|long)"
     r"(?:\s+_Complex)?"
 )
 
-#: What a finished DEVICE rendering must not contain. The state-struct entry is dropped from
-#: :data:`BANNED` because the unit DECLARES that struct, which carries the stream, rather than
-#: borrowing it (:func:`~dace.cpf_lowering.device_entry_prologue`). Every ``DACE_*`` spelling is
-#: written out by :func:`~dace.cpf_lowering.device_spell_out`, so one surviving is a leak here too.
+#: Constructs a finished device rendering must not contain: :data:`BANNED` without the state-struct dereference.
 BANNED_DEVICE: tuple[tuple[re.Pattern, str], ...] = tuple(
     entry for entry in BANNED if entry[1] != "a state-struct dereference"
 )
 
-#: What a finished C rendering must not contain, on top of :data:`BANNED`. Every one of these is
-#: valid C++ that the C++ dialect emits on purpose, so a leak is a dialect branch that was missed
-#: rather than a construct that should never exist.
+#: Constructs a finished C rendering must not contain, on top of :data:`BANNED`.
 BANNED_C: tuple[tuple[re.Pattern, str], ...] = BANNED + (
     (re.compile(r"\bstd\s*::"), "a C++ standard-library symbol"),
     (re.compile(r"\btemplate\s*<"), "a C++ template"),
@@ -1937,17 +1538,14 @@ BANNED_C: tuple[tuple[re.Pattern, str], ...] = BANNED + (
     (re.compile(r"\bstatic_cast\s*<"), "a C++ static_cast"),
     (re.compile(r"\bnew\s"), "a C++ new-expression"),
     (re.compile(r"\bdelete\b"), "a C++ delete-expression"),
-    # ``constexpr`` on an OBJECT is C23 and is how CPF emits an SDFG constant, so only the FUNCTION
-    # form is banned: a qualifier run ending in a declarator with a parameter list.
+    # ``constexpr`` on an OBJECT is C23 and is how CPF emits an SDFG constant, so only the FUNCTION form is banned: a
+    # qualifier run ending in a declarator with a parameter list.
     (re.compile(r"\b(?:constexpr|consteval)\b[^;=\n]*\b\w+\s*\([^;]*\)\s*\{"), "a constexpr/consteval function"),
     (re.compile(_C_DECLARED_TYPES + r"\s*&\s*\w+\s*[,)]"), "a C++ reference parameter"),
 )
 
 
-#: A statement line at a block's own level that declares nothing: a comment, a preprocessor line, a brace, a
-#: control or jump statement, or an expression statement (an assignment, a call, an increment, a kernel launch).
-#: Anything else is taken to declare -- ``double x;``, ``const int64_t n = ...``, a label, a wrapped line -- and keeps
-#: its block.
+#: A statement line at a block's own level that declares nothing and therefore keeps no scope.
 NON_DECLARING_LINE = re.compile(
     r"^(?:$|//|/\*|#|[{}]|(?:if|for|while|do|switch|return|break|continue|goto|else)\b"
     r"|[*(]|\+\+|--|[A-Za-z_]\w*\s*(?:\[|\(|\.|->|\+\+|--|<<<|(?:[-+*/%&|^]|<<|>>)?=(?!=)))"
@@ -1981,9 +1579,7 @@ def line_braces(line: str, in_comment: bool) -> tuple[list[str], bool]:
 
 
 def brace_structure(lines: list[str]) -> tuple[list[int], dict[int, int]]:
-    """``(depth, pairs)`` of a C or C++ unit: the brace depth at the start of each line, and each line holding
-    only ``{`` -> the line holding only the ``}`` that closes it. Braces in comments, string and character literals
-    and preprocessor lines are not counted."""
+    """Brace depth at each line's start and each line holding only ``{`` paired with its closing ``}`` line."""
     depth: list[int] = []
     pairs: dict[int, int] = {}
     stack: list[int] = []
@@ -2004,7 +1600,7 @@ def brace_structure(lines: list[str]) -> tuple[list[int], dict[int, int]]:
 
 
 def closing_quote(line: str, start: int) -> int:
-    """The position of the quote that closes the literal opening at ``start`` (the line's end if none does)."""
+    """The position of the quote closing the literal opening at ``start``, or the line's end."""
     position = start + 1
     while position < len(line) and line[position] != line[start]:
         position += 2 if line[position] == "\\" else 1
@@ -2012,7 +1608,7 @@ def closing_quote(line: str, start: int) -> int:
 
 
 def code_line(lines: list[str], number: int, step: int) -> str:
-    """The first line from ``number`` on in direction ``step`` that is neither blank nor a ``//`` comment."""
+    """The first non-blank, non-``//`` line from ``number`` in direction ``step``."""
     while 0 <= number < len(lines):
         text = lines[number].strip()
         if text and not text.startswith("//"):
@@ -2022,9 +1618,7 @@ def code_line(lines: list[str], number: int, step: int) -> str:
 
 
 def is_bare_block(lines: list[str], depth: list[int], opened: int, closed: int) -> bool:
-    """Whether the ``{`` on line ``opened`` and its ``}`` on line ``closed`` enclose a block that only groups: it
-    follows a complete statement (not a ``for``/``if``/``else`` header, a function head or a ``#pragma``, whose
-    body it is), and nothing directly inside it declares, so removing the braces cannot change a name's scope."""
+    """Whether the block from ``opened`` to ``closed`` only groups and can lose its braces safely."""
     before = code_line(lines, opened - 1, -1)
     if before.startswith("#") or not before.endswith((";", "{", "}")):
         return False
@@ -2042,9 +1636,7 @@ def enclosing_opener(depth: list[int], opened: int) -> int:
 
 
 def ends_its_block(lines: list[str], depth: list[int], opened: int, closed: int) -> bool:
-    """Whether the block from ``opened`` to ``closed`` is the last statement of its enclosing block and every name
-    it declares at its own level is new there (the enclosing head and its lines before the block), so its braces
-    end nothing the enclosing ``}`` does not end one line later."""
+    """Whether the block from ``opened`` to ``closed`` ends its enclosing block without hiding declarations."""
     before = code_line(lines, opened - 1, -1)
     if before.startswith("#") or not before.endswith((";", "{", "}")) or code_line(lines, closed + 1, 1) != "}":
         return False
@@ -2061,8 +1653,7 @@ def ends_its_block(lines: list[str], depth: list[int], opened: int, closed: int)
 
 
 def declares_nothing(own: list[str]) -> bool:
-    """Whether the lines at a block's own level declare nothing and end in no directive, which would bind to
-    whatever follows the block once its braces are gone."""
+    """Whether the lines at a block's own level declare nothing and end in no directive."""
     if not all(NON_DECLARING_LINE.match(text) for text in own):
         return False
     statements = [text for text in own if text and not text.startswith("//")]
@@ -2074,8 +1665,7 @@ IF_HEAD = re.compile(r"^(\s*)if \((.*)\) \{$")
 
 
 def block_end(lines: list[str], depth: list[int], opened: int) -> int:
-    """The line holding only the ``}`` that closes the block the line ``opened`` ends by opening; -1 when the line
-    that closes it holds more (``} else {``)."""
+    """The line holding only the ``}`` closing the block opened at ``opened``, or -1."""
     for number in range(opened + 1, len(lines)):
         if depth[number] == depth[opened] + 1 and lines[number].lstrip().startswith("}"):
             return number if lines[number].strip() == "}" else -1
@@ -2083,8 +1673,7 @@ def block_end(lines: list[str], depth: list[int], opened: int) -> int:
 
 
 def merge_nested_ifs(lines: list[str], indent: str) -> list[str]:
-    """``lines`` with each ``if (a) { if (b) { ... } }`` whose outer body is the inner ``if`` alone, neither with an
-    ``else``, written ``if (a && b) { ... }``: one block less, the same short-circuit order."""
+    """Merge nested ``if (a) { if (b) { ... } }`` blocks without ``else`` into one condition."""
     outer = 0
     while outer < len(lines) - 1:
         head, inner = IF_HEAD.match(lines[outer]), IF_HEAD.match(lines[outer + 1])
@@ -2109,9 +1698,7 @@ def merge_nested_ifs(lines: list[str], indent: str) -> list[str]:
 
 
 def compact_blocks(code: str, indent: str = "    ") -> str:
-    """``code`` without the brace pairs that only group (:func:`is_bare_block`), their contents dedented one level,
-    with nested ``if`` heads merged (:func:`merge_nested_ifs`) and without blank lines inside braces; runs of blank
-    lines between top-level definitions become one."""
+    """Remove grouping brace pairs, dedent their contents, merge nested ``if`` heads and collapse blank lines."""
     lines = merge_nested_ifs(code.split("\n"), indent)
     depth, pairs = brace_structure(lines)
     dropped, levels = unwrap_plan(lines, depth, pairs)
@@ -2157,7 +1744,7 @@ def verify(code: str, name: str, dialect: cpf_lowering.Dialect = cpf_lowering.Di
 
     :param code: the rendered translation unit.
     :param name: the SDFG's name, for the message.
-    :param dialect: which standalone dialect rendered it, choosing the table to check against.
+    :param dialect: which standalone dialect rendered it.
     :raises RuntimeError: on the first banned construct found.
     """
     if dialect is cpf_lowering.Dialect.STANDALONE_C:
@@ -2178,13 +1765,8 @@ def verify(code: str, name: str, dialect: cpf_lowering.Dialect = cpf_lowering.Di
         )
 
 
-#: Per HOST dialect: the language standard its output is defined against, the source suffix, the
-#: environment variable naming its compiler, and the compilers to try when that is unset.
-#:
-#: The DEVICE dialects are deliberately absent. Their compiler is not the host compiler and is not
-#: installed on every box a host render runs on, so gating them here would turn "hipcc is not
-#: installed" into "this SDFG cannot be rendered" -- and a gate that quietly skips instead would be
-#: the very shape this one exists to close.
+#: Per HOST dialect: the language standard its output is defined against, the source suffix, the environment variable
+#: naming its compiler, and the compilers to try when that is unset. The DEVICE dialects are deliberately absent.
 COMPILE_CHECK_TOOLCHAINS: dict[cpf_lowering.Dialect, tuple[str, str, str, tuple[str, ...]]] = {
     cpf_lowering.Dialect.STANDALONE: ("c++20", ".cpp", "CXX", ("g++", "c++")),
     cpf_lowering.Dialect.STANDALONE_C: ("c23", ".c", "CC", ("gcc", "cc")),
@@ -2193,16 +1775,10 @@ COMPILE_CHECK_TOOLCHAINS: dict[cpf_lowering.Dialect, tuple[str, str, str, tuple[
 #: The draft name a compiler older than a standard's final name accepts for it.
 STANDARD_DRAFT_NAMES: dict[str, str] = {"c23": "c2x", "c++20": "c++2a"}
 
-#: What a ``'cuda'`` unit is built with besides the output flags. No ``--expt-relaxed-constexpr``, which
-#: DaCe's own CUDA build adds (``dace/codegen/CMakeLists.txt``): a judge builds the units without it, so
-#: the device unit declares the index and runtime helpers its kernels call ``__host__ __device__``.
+#: Flags a CUDA unit is built with besides the output flags.
 CUDA_BUILD_FLAGS: tuple[str, ...] = ("-std=c++20",)
 
-#: What the gate compiles with. ``-fsyntax-only`` because the question is whether the TEXT is a
-#: valid translation unit, not how fast its object code is: it parses, resolves every name and
-#: type-checks, and skips optimization and object emission, which is where the time goes. NO
-#: ``-I``: a header the unit names must be a system header, which is half of what self-contained
-#: means. ``-fopenmp`` because the parallel form is OpenMP and its pragmas must parse.
+#: Gate compiler flags: syntax and OpenMP checking without optimization or include paths.
 COMPILE_CHECK_FLAGS: tuple[str, ...] = ("-fsyntax-only", "-fopenmp")
 
 
@@ -2232,11 +1808,7 @@ def sve_check_compiler(dialect: cpf_lowering.Dialect) -> str | None:
 
 
 def compile_check_compiler(dialect: cpf_lowering.Dialect) -> str | None:
-    """The compiler the gate builds ``dialect``'s output with, or ``None`` if none is installed.
-
-    :param dialect: which standalone dialect rendered the unit.
-    :returns: an executable path, or ``None``.
-    """
+    """The compiler the gate builds ``dialect``'s output with, or ``None`` if none is installed."""
     _standard, _suffix, variable, fallbacks = COMPILE_CHECK_TOOLCHAINS[dialect]
     candidate = os.environ.get(variable)
     if not candidate and dialect is cpf_lowering.Dialect.STANDALONE:
@@ -2250,10 +1822,7 @@ def compile_check_compiler(dialect: cpf_lowering.Dialect) -> str | None:
 
 
 def vendor_include_flags(environments: Iterable[str]) -> tuple[str, ...]:
-    """``-I`` flags for the headers of the vendor libraries among ``environments``, where the environment finds
-    them off the default search path (a spack or conda OpenBLAS, FFTW3): what :func:`compile_check` checks the units
-    with, and :attr:`Rendering.includes`. The rendered unit names system headers; these flags tell the compiler of
-    this machine where they are."""
+    """``-I`` flags for off-path vendor headers of ``environments`` used by :func:`compile_check` and :attr:`Rendering.includes`."""
     flags: list[str] = []
     for env in cpf_lowering.vendor_environments(environments):
         includes = getattr(env, "cmake_includes", None)
@@ -2266,21 +1835,12 @@ def compile_check(
 ) -> None:
     """Assert the rendered unit is one a bare host compiler accepts, or raise with its first error.
 
-    :func:`verify` answers "does this text name anything CPF may not name", which is a different
-    question from "is this text a translation unit". A form that passes the first and fails the
-    second is the worst outcome CPF has: it is written to disk, served as the canonical parallel
-    form, and read as good by whoever gets it -- and nothing between here and the compiler that
-    never runs says otherwise. So the render does not return text it has not compiled.
-
-    A no-op for the device dialect, which has no entry in :data:`COMPILE_CHECK_TOOLCHAINS`.
-
     :param code: the rendered translation unit.
     :param name: the SDFG's name, for the message.
-    :param dialect: which standalone dialect rendered it, choosing the compiler and the standard.
-    :param extra_flags: further compiler flags, the include paths of the vendor libraries it calls.
-    :param sve: the unit has Arm SVE loops; it is checked by an SVE compiler (:func:`sve_check_compiler`).
-    :raises RuntimeError: if the unit does not compile, or if its compiler is not installed --
-                          "could not be checked" must not read the same as "was checked".
+    :param dialect: which standalone dialect rendered it.
+    :param extra_flags: further compiler flags, such as vendor include paths.
+    :param sve: the unit has Arm SVE loops and needs an SVE compiler.
+    :raises RuntimeError: if the unit does not compile or its compiler is not installed.
     """
     toolchain = COMPILE_CHECK_TOOLCHAINS.get(dialect)
     if toolchain is None:
@@ -2319,7 +1879,7 @@ def compile_check(
 
 
 def device_backend(dialect: cpf_lowering.Dialect) -> contextlib.AbstractContextManager[None]:
-    """Generate for ``dialect``'s own GPU backend (:data:`~dace.cpf_lowering.DEVICE_BACKENDS`), not the machine's.
+    """Generate for ``dialect``'s own GPU backend, not the machine's.
 
     :param dialect: the dialect being rendered.
     :returns: a context pinning ``compiler.cuda.backend`` for a device dialect; a no-op for a host one.
@@ -2331,50 +1891,31 @@ def device_backend(dialect: cpf_lowering.Dialect) -> contextlib.AbstractContextM
 
 
 class Rendering(NamedTuple):
-    """A rendered SDFG: its source, and the SDFG that source was generated from.
+    """A rendered SDFG: its source and the prepared SDFG it describes.
 
-    The second field is not a convenience. CPF renders a PREPARED COPY -- library nodes expanded
-    through renderable implementations, lifetimes demoted -- and preparation can change the
-    ARGUMENT LIST: expanding a ``Reduce`` into a map introduces the extent symbol the library node
-    had kept to itself, so the entry point takes an argument the original SDFG's ``arglist()``
-    never mentions. Calling the rendered code means calling it with THIS SDFG's arglist; the
-    original's would silently drop that symbol and run the kernel on an uninitialized extent.
-
-    ``arguments`` is the second half of that: it says what ORDER the rendered signature takes those
-    parameters in, which is the arglist's order unless the caller supplied an :class:`EntrySignature`.
+    Call the rendered code with :attr:`sdfg`'s arglist; preparation can add arguments.
+    :attr:`arguments` is the order in which the rendered signature takes them.
     """
 
-    #: The self-contained translation unit; under a device dialect the HOST unit (``<name>.cpp``):
-    #: the ``extern "C"`` entry, which only launches.
+    #: The self-contained translation unit; under a device dialect the HOST unit (``<name>.cpp``): the ``extern "C"``
+    #: entry, which only launches.
     code: str
-    #: The prepared copy that was rendered. Its ``arglist()`` names the entry point's parameters
-    #: and gives their types; ``arguments`` is the ORDER the rendered text declares them in.
+    #: The prepared copy rendered; its ``arglist()`` names the entry point's parameters and types.
     sdfg: SDFG
-    #: The entry point's parameter names, in the order the rendered signature takes them. Equal to
-    #: ``tuple(sdfg.arglist())`` unless the caller asked for an order of its own, which is exactly
-    #: when a consumer that read the arglist instead would call with its arguments shifted.
+    #: Entry parameter names in the order the rendered signature takes them.
     arguments: tuple[str, ...]
-    #: Under a device dialect, the DEVICE unit (``<name>.hip`` / ``<name>.cu``): the ``__global__``
-    #: kernels and the launchers ``code`` calls. Empty under a host dialect.
+    #: Under a device dialect, the DEVICE unit (``<name>.hip`` / ``<name>.cu``): the ``__global__`` kernels and the
+    #: launchers ``code`` calls. Empty under a host dialect.
     device_code: str = ""
-    #: What the caller links the units against, in order: the libraries of every environment that only links
-    #: (an ``ExternCall``'s archive and its link flags) and of every vendor library the units call
-    #: (:data:`~dace.cpf_lowering.VENDOR_LIBRARIES`). Empty when the units need nothing beyond the system's.
+    #: Libraries the caller links the units against, in order.
     link: tuple[str, ...] = ()
-    #: The vendor libraries the units call, by family name (``blas``, ``lapack``, ``fftw``, ``cublas``,
-    #: ``cusolver``, ``cufft``, ``hipblas``, ``hipsolver``, ``hipfft``): what a caller that loads libraries by
-    #: name has to load for :attr:`link` to resolve (:func:`~dace.cpf_lowering.vendor_families`).
+    #: Vendor library families the units call, by name (``blas``, ``lapack``, ``fftw``, CUDA/HIP families).
     libraries: tuple[str, ...] = ()
-    #: The bytes the unit needs in its workspace, as an arithmetic expression over the entry's scalar
-    #: arguments (:class:`~dace.transformation.passes.workspace_carving.CarveTransientsFromWorkspace`); ``'0'``
-    #: without a workspace or with nothing placed in it.
+    #: Workspace bytes needed, as an expression over entry scalar arguments; ``'0'`` when unused.
     workspace_bytes: str = "0"
-    #: Under ``llm_friendly``, short name -> the generated name it stands for (:mod:`dace.codegen.cpf_compact`);
-    #: empty otherwise.
+    #: Under ``llm_friendly``, short name -> generated name; empty otherwise.
     names: tuple[tuple[str, str], ...] = ()
-    #: The ``-I`` flags of the vendor libraries the units call whose headers sit off the default search path (a
-    #: spack, module or conda OpenBLAS, FFTW3; :func:`vendor_include_flags`): what the caller compiles the units
-    #: with. Empty when every header the units name is a system header.
+    #: ``-I`` flags for off-path vendor headers the units call; empty for system headers only.
     includes: tuple[str, ...] = ()
 
 
@@ -2394,54 +1935,22 @@ def render(
 ) -> Rendering:
     """Render ``sdfg`` and return the text together with the SDFG it describes.
 
-    :param sdfg: the SDFG to render. Not modified -- a copy is prepared and rendered.
+    :param sdfg: the SDFG to render (not modified; a copy is prepared).
     :param validate: validate the SDFG during code generation.
-    :param language: ``'c++'`` (the default, C++20) or ``'c'`` (C23), which build with a bare host
-                     compiler, no ``-I``, no libdace, no BLAS; or a device dialect, ``'cuda'`` (nvcc) or
-                     ``'hip'`` (hipcc), which renders a host unit and a device unit and adds only the
-                     toolkit's own headers. A device entry has the ``'c++'`` prototype, takes device
-                     pointers for ``GPU_Global`` arrays (the caller copies to and from the device) and
-                     synchronizes the device before it returns.
-    :param signature: the entry point's parameter order, and optionally a workspace pair, for a
-                      caller whose calling convention is fixed elsewhere (:class:`EntrySignature`).
-                      ``None`` keeps CPF's own order (``arglist()``: arrays by name, then scalars by
-                      name). The order must name each parameter of the prepared SDFG exactly once.
-    :param check_compiles: compile the finished unit before returning it (:func:`compile_check`).
-                           Default on: a form that renders clean text and does not compile is
-                           served as good and read as good, which is the one failure CPF has no
-                           other gate for. Pass ``False`` only where the caller compiles the
-                           result itself.
-    :param isa: the ISA whose tile functions the tile nodes call (:func:`target_tile_functions`);
-                ``AUTO`` is the widest one the host executes.
-    :param hints: ``'proofs'`` (the default) comments every loop and map with its whole hint -- class, reason,
-                  proof or witness, advice -- and every expansion with the library node it came from;
-                  ``'kinds'`` writes one ``// parallel``, ``// sequential`` or ``// unknown`` per loop and map
-                  (``// parallel reduction`` and ``// parallel scan`` for those) and nothing else;
-                  ``'none'`` writes no loop comment at all (same code).
-    :param llm_friendly: respell the host unit under short generated names (:mod:`dace.codegen.cpf_compact`)
-                         before it is verified and compiled; the entry point, its parameters and every export keep
-                         their names, and :attr:`Rendering.names` maps each short name back. Host dialects only.
-    :param tasklet_labels: end each tasklet statement with ``// <tasklet label>``, for a tool that maps the unit's
-                           lines (a compiler's line table) back to the SDFG's tasklets. Comments only: same code.
-    :param no_boilerplate: render ONE unit the agent edits, without the DaCe runtime scaffolding
-                           (:func:`dace.cpf_lowering.no_boilerplate_scope`): no "do not modify" banner and no
-                           persistent buffer that outlives a call (what the workspace does not hold, the entry
-                           allocates per call). Under a device dialect also no GPU context or stream variables (the
-                           default stream, ``nullptr``), no state struct, no ``__cpf_runkernel_*`` launchers,
-                           ``device_code`` empty, and every device array the entry allocates placed in the workspace.
-    :param index_helpers: reach each array through an ``<array>_idx(...)`` helper and size each allocation through
-                          an ``<array>_size(...)`` one, instead of the flat offset written at the access
-                          (``x[i * M + j]``) and the size written at the allocation.
-    :param library_calls: lower each library node to the vendor library call it has (BLAS, LAPACK, FFT; the
-                          default). ``False`` renders every node as loops and comments each with the call it stands
-                          for (``library equivalent: cblas_dgemm(...)``); reductions and scans keep their OpenMP
-                          lowerings either way.
+    :param language: ``'c++'`` (C++20), ``'c'`` (C23), ``'cuda'`` or ``'hip'``.
+    :param signature: optional parameter order and workspace (:class:`EntrySignature`).
+    :param check_compiles: compile each finished unit before returning it (:func:`compile_check`).
+    :param isa: tile-function ISA; ``AUTO`` is the widest the host executes.
+    :param hints: ``'proofs'``, ``'kinds'`` or ``'none'`` loop-comment detail.
+    :param llm_friendly: respell host units under short generated names (:mod:`dace.codegen.cpf_compact`).
+    :param tasklet_labels: end each tasklet statement with its label comment.
+    :param no_boilerplate: render one agent-editable unit without runtime scaffolding.
+    :param index_helpers: use ``<array>_idx`` / ``<array>_size`` helpers for offsets and sizes.
+    :param library_calls: lower library nodes to vendor calls where available.
     :returns: the :class:`Rendering`.
-    :raises NotImplementedError: if the SDFG needs anything the dialect's units cannot hold; the
-                                 message names the construct.
-    :raises RuntimeError: if a finished unit is not self-contained, or does not compile.
-    :raises ValueError: if ``language`` is neither, if ``hints`` is not ``'proofs'``, ``'kinds'`` or ``'none'``, or if
-                        ``signature`` does not fit the entry (see :class:`EntrySignature`).
+    :raises NotImplementedError: if the SDFG needs anything the dialect's units cannot hold.
+    :raises RuntimeError: if a finished unit is not self-contained or does not compile.
+    :raises ValueError: for an unknown language or hints, or a signature that does not fit the entry.
     """
     with (
         cpf_lowering.hint_detail_scope(cpf_lowering.HintDetail(hints)),
@@ -2470,27 +1979,24 @@ def renders_for_x86(isa: ISA) -> bool:
 
 
 def keep_target_path(code: str, x86: bool) -> str:
-    """``code`` with each block CPF guards by :data:`X86_GUARD` reduced to the branch of its target: a served
-    form runs on one machine, and the other branch is text an agent reads for nothing."""
+    """Reduce each :data:`X86_GUARD` block in ``code`` to the branch for its target."""
     return X86_BLOCK.sub(lambda m: m.group(1) if x86 else m.group(2), code)
 
 
-#: A generator connector local of a tasklet block (``__in1``, ``__inp``, ``__out``, the pointer view ``__arr``):
-#: ``T __in1 = v;`` or ``T __out;``, and the assignment ``__out = v;``. The name starts a word: ``priv_out_0 = v;``
-#: stores into ``priv_out_0`` and declares no ``_out_0``.
+#: Tasklet connector local declaration pattern (``__in*``, ``__out*``, ``__arr*``, ``_in_*``).
 CONNECTOR_DECL = re.compile(
     r"(?P<type>(?:const )?[A-Za-z_][\w:<>, ]*?(?:\*+ ?(?:restrict |__restrict__ )?)?) ?"
     r"(?<!\w)(?P<name>__(?:in|out|arr)\w*|_(?:in|out)_\w+)(?: = (?P<value>.+))?;"
 )
 CONNECTOR_SET = re.compile(r"(?P<name>__(?:in|out|arr)\w*|_(?:in|out)_\w+) = (?P<value>.+);")
-#: A literal or one access to a container (``x``, ``x[e]``, ``*x``, ``*(x)``, ``*(&x)``, ``*(x + e)``).
+#: Scalar literal and single container-access patterns.
 FLOAT_LITERAL = re.compile(r"\d+\.\d*(?:[eE][-+]?\d+)?")
 INT_LITERAL = re.compile(r"\d+")
 ACCESS = re.compile(r"\*(?:\(&?(?P<pointer>\w+)(?: \+ .+)?\)|(?P<deref>\w+))|(?P<name>\w+)(?P<index>\[.+\])?")
 
 
 def grouped(expression: str) -> str:
-    """``expression`` as one operand: parenthesized unless it already is one group or one word."""
+    """``expression`` parenthesized unless it is already one group or one word."""
     one_group = expression.startswith("(") and cpf_lowering.c_encloses(expression, 0)
     return expression if one_group or re.fullmatch(r"\w+", expression) else f"({expression})"
 
@@ -2514,8 +2020,7 @@ def known_type(expression: str, types: dict[str, str]) -> str | None:
 
 
 def index_view(line: str, name: str, base: str, offset: str) -> str | None:
-    """``line`` with each ``name[e]`` of the view ``name = &base[offset]`` written ``base[offset + (e)]``, or
-    ``None`` when ``line`` uses ``name`` other than indexed."""
+    """Rewrite indexed uses of the view ``name = &base[offset]`` as ``base[offset + (e)]``, or ``None`` if misused."""
     pieces: list[str] = []
     position = 0
     for found in re.finditer(rf"\b{name}\b", line):
@@ -2530,9 +2035,7 @@ def index_view(line: str, name: str, base: str, offset: str) -> str | None:
 
 
 def substituted(line: str, name: str, ctype: str, value: str, types: dict[str, str]) -> str | None:
-    """``line`` with the connector local ``ctype name = value`` replaced by ``value``, or ``None`` when that could
-    change a result: the local converts ``value`` to its type, so the two must have one type, or the line must
-    store the local into a destination of that type (a ``double`` one may also accumulate it)."""
+    """Substitute the connector local ``ctype name = value`` into ``line`` when that preserves types and results."""
     base = " ".join(re.sub(r"\bconst\b|\brestrict\b|\b__restrict__\b|\*", " ", ctype).split())
     if "*" in ctype:
         view = re.fullmatch(r"&(\w+)\[(.+)\]|(\w+)(?: \+ (.+))?", value)
@@ -2612,10 +2115,7 @@ def fold_local(lines: list[str], live: list[int], declared: int, types: dict[str
 
 
 def collapse_connector_blocks(code: str, types: dict[str, str]) -> str:
-    """``code`` with each connector local of a tasklet block (:data:`CONNECTOR_DECL`) replaced by its value in the
-    one line that uses it, where :func:`substituted` finds that computes the same, and a block left declaring
-    nothing written without its braces: the same expressions in the same order, without lines an agent reads for
-    nothing.
+    """Fold one-use connector locals into their use lines and drop blocks left declaring nothing.
 
     :param types: the C type of each container and accumulator the block names, as the generator spells it.
     """
@@ -2642,16 +2142,12 @@ def collapse_connector_blocks(code: str, types: dict[str, str]) -> str:
     )
 
 
-#: Headers a repeat of which does nothing, under any ``#if``: the include guard of ``<omp.h>`` is part of every
-#: implementation. A header like ``<assert.h>`` means something new on each inclusion, so only these qualify.
+#: Headers whose repeat is safe under any ``#if``.
 IDEMPOTENT_INCLUDES = frozenset({"#include <omp.h>"})
 
 
 def drop_repeated_includes(code: str) -> str:
-    """``code`` without an ``#include`` line that repeats one made earlier outside any ``#if`` block: the frame
-    includes ``<omp.h>`` again below the preamble's, and a repeat is text an agent reads for nothing. Inside an
-    ``#if`` block only a repeat of :data:`IDEMPOTENT_INCLUDES` goes (with the block, when that leaves it empty); a
-    header first included inside an ``#if`` block is conditional, so a later one is kept."""
+    """Drop repeated ``#include`` lines, including repeats of idempotent headers inside ``#if`` blocks."""
     seen: set[str] = set()
     depth = 0
     kept: list[str] = []
@@ -2705,23 +2201,15 @@ def render_unit(
         add_workspace(prepared, signature.workspace, signature.workspace_size)
     target_tile_functions(prepared, isa)
     provenance: dict[str, tuple[str, str]] = {}
-    # Under the dialect, because ``prepare`` EXPANDS library nodes and an expansion bakes its
-    # tasklet text once and for good. A node that spells its own element transform -- ArgReduce
-    # writes ``std::abs`` -- had no way to know which dialect was being rendered and always chose
-    # the C++ one, so every argmax over a transformed element failed the C rendering at the
-    # self-containment check rather than at anything a caller could act on.
+    # Prepare under the active dialect: expansions bake their tasklet text.
     with cpf_lowering.dialect_scope(dialect), device_backend(dialect):
-        # ``prepare`` expands library nodes into loops and tasklets on this throwaway copy; nothing
-        # CPF emits reads node.debuginfo, so the inspect.stack() walk behind it is pure overhead. No
-        # history either: the first recorded expansion deep-copies the whole copy into ``orig_sdfg``.
+        # Suppress debuginfo and history on this disposable copy.
         with (
             set_temporary("compiler", "lineinfo", value="none"),
             set_temporary("store_history", value=False),
         ):
             persistent = prepare(prepared, provenance)
-    # DACE_* environment variables outrank set_temporary, so a shell that pins the CPU generator to
-    # ``legacy`` would silently render through the wrong one -- and the legacy generator emits
-    # ``dace::CopyND`` and state-struct accesses that no dialect switch can take back. Refuse.
+    # Refuse if DACE_* env vars pin the CPU generator away from the readable one.
     with set_temporary("compiler", "cpu", "implementation", value="experimental_readable"), device_backend(dialect):
         selected = Config.get("compiler", "cpu", "implementation")
         if selected != "experimental_readable":
@@ -2732,22 +2220,19 @@ def render_unit(
             )
         with cpf_lowering.dialect_scope(dialect):
             with cpf_lowering.provenance_scope(provenance):
-                # The caller's workspace: a host one is laid out now, a device one by the GPU generator after its
-                # pipeline, which still adds device buffers (``place_device_transients``).
+                # Carve host workspace now; the device generator does it after its pipeline.
                 request = None
                 if signature is not None and signature.workspace is not None and signature.workspace_size is not None:
                     request = cpf_lowering.WorkspaceRequest(signature.workspace, signature.workspace_size)
                     if prepared.arrays[signature.workspace].storage is not dtypes.StorageType.GPU_Global:
                         carving = CarveTransientsFromWorkspace(signature.workspace, signature.workspace_size)
                         request.layout = carving.apply_pass(prepared, {})
-                # What the workspace does not hold of the persistent buffers stays allocated across calls; without
-                # boilerplate nothing does: a host buffer is the entry's per-call allocation, a device one is carved.
+                # Persistent buffers not placed in the workspace stay allocated across calls.
                 held: dict[str, dt.Data] = {}
                 if not cpf_lowering.no_boilerplate():
                     placed = request.layout.descriptors if request is not None and request.layout is not None else {}
                     held = {name: prepared.arrays[name] for name in persistent if name not in placed}
-                # No lineinfo, as for prepare() above: nothing here reads the debuginfo of the nodes codegen adds.
-                # ``ReadableNames`` gave every nested SDFG its function name; ``hash`` would add id suffixes.
+                # Suppress generated-node lineinfo; unique function names avoid hash suffixes.
                 with (
                     set_temporary("compiler", "lineinfo", value="none"),
                     set_temporary("compiler", "unique_functions", value="unique_name"),
@@ -2761,11 +2246,10 @@ def render_unit(
                     workspace_bytes = str(request.layout.size_bytes)
                 frame, device = split_units(objects, sdfg.name)
                 body = frame.clean_code
-                # Type names reach the text from the entry signature and from declarations, neither
-                # of which goes through an expression printer, so the rename runs over the whole unit.
+                # Rewrite C types over the whole unit, including signatures and declarations.
                 body = cpf_lowering.rewrite_ctypes(body, dialect)
                 if dialect in cpf_lowering.DEVICE_DIALECTS:
-                    # before the device unit copies the state struct, so both units declare it alike
+                    # Share library handles before the device unit copies the state struct.
                     body = cpf_lowering.share_library_handles(body)
                 device_body = ""
                 if device is not None:
@@ -2776,13 +2260,11 @@ def render_unit(
                 entry_arglist = prepared.arglist()
                 caller_writable = (signature.workspace,) if signature is not None and signature.workspace else ()
                 body = qualify_readonly_pointers(body, prepared, sdfg.name, entry_arglist, caller_writable)
-                # After the qualifier pass, so each declaration carries the ``const`` CPF decided
-                # on before it moves; only the order changes here.
+                # Reorder after qualifying so declarations keep CPF's ``const``.
                 if signature is not None:
                     body = reorder_entry_parameters(body, sdfg.name, signature.order)
                 if dialect is cpf_lowering.Dialect.STANDALONE_C:
-                    # ``__restrict__`` is the GNU spelling ``Data.as_arg`` emits because C++ has no
-                    # ``restrict`` keyword. C does, and it is the one a C23 unit should carry.
+                    # Replace GNU ``__restrict__`` with C23 ``restrict``.
                     body = re.sub(r"\b__restrict__\b", "restrict", body)
                 # Last, because the passes above match the DaCe spellings the generator wrote.
                 body = cpf_lowering.loop_pragmas_spell_out(body, dialect)
@@ -2797,7 +2279,7 @@ def render_unit(
                     if dialect is cpf_lowering.Dialect.STANDALONE_CUDA:
                         # nvcc refuses std::complex in a kernel; the entry keeps the caller's std::complex.
                         device_body = cpf_lowering.cuda_std_spell_out(device_body, "")
-                    # Both units' file headers define the constants and size helpers; the device part comes first
+                    # Merge shared file-header definitions with the device part first.
                     defined = {line for line in device_body.splitlines() if line.startswith(FILEHEADER_DEFINITIONS)}
                     body = "\n".join(line for line in body.splitlines() if line not in defined)
                     body = f"{device_body}\n{body}" if device_body else body
@@ -2834,7 +2316,7 @@ def render_unit(
             float_flows,
             effectful_calls,
         )
-    # The device unit repeats the frame's state struct, whose vendor handles and plans need their declarations.
+    # The device unit repeats the frame's state struct and vendor declarations.
     device_environments = (set(device.environments) | set(frame.environments)) if device is not None else set()
     device_body, device_queue_runtime = dynamic_map_runtime(device_body)
     device_code = (
@@ -2873,14 +2355,13 @@ def render_unit(
         families,
         workspace_bytes,
         names,
-        # only for a library the units call: a node that fell back to loops still names its environment
+        # Include paths only for libraries the units actually call.
         vendor_include_flags(set(frame.environments) | device_environments) if families else (),
     )
 
 
 def link_libraries(frame: CodeObject, dialect: cpf_lowering.Dialect, code: str) -> tuple[str, ...]:
-    """The libraries of the frame's environments, by environment name, without those CPF supplies itself. Only
-    link-only environments carry any here: the standalone footer refuses every other kind."""
+    """The frame environments' link libraries, without those CPF supplies itself."""
     libraries: list[str] = []
     for vendor in cpf_lowering.vendor_libraries(frame.environments, code, dialect):
         libraries += vendor.link_tokens(code)
@@ -2906,26 +2387,17 @@ def cpf(
 ) -> str:
     """Render ``sdfg`` as one self-contained host translation unit.
 
-    The SDFG is copied first, so neither the lifetime demotions nor the code generator's own
-    in-place lowering (library expansion, inlining, explicit copies) is visible to the caller.
-
-    Use :func:`render` instead where the code will actually be CALLED: preparation can add an
-    argument, and :class:`Rendering` carries the SDFG that says which.
+    Use :func:`render` instead where the code will be called: preparation can add an argument.
 
     :param sdfg: the SDFG to render.
     :param validate: validate the SDFG during code generation.
-    :param language: ``'c++'`` (the default) or ``'c'``. A device dialect renders two units, which
-                     :func:`render` returns.
-    :param signature: the entry point's parameter order and workspace pair; ``None`` keeps CPF's
-                      (see :func:`render`).
+    :param language: ``'c++'`` (the default) or ``'c'``.
+    :param signature: the entry point's parameter order and workspace pair (see :func:`render`).
     :param check_compiles: compile the finished unit before returning it (see :func:`render`).
     :param isa: the ISA of the tile functions (see :func:`render`).
-    :returns: the translation unit, defining ``extern "C" void <sdfg.name>(<arglist>)`` in C++ and
-              ``void <sdfg.name>(<arglist>)`` in C, whose ABI is the same.
-    :raises NotImplementedError: if the SDFG needs anything a single host unit cannot hold; the
-                                 message names the construct.
-    :raises ValueError: if ``language`` is neither, or if ``signature`` does not fit the entry (see
-                        :class:`EntrySignature`).
+    :returns: the translation unit defining the entry point.
+    :raises NotImplementedError: if the SDFG needs anything a single host unit cannot hold.
+    :raises ValueError: if ``language`` is neither, or ``signature`` does not fit the entry.
     """
     if dialect_for(language) in cpf_lowering.DEVICE_DIALECTS:
         raise ValueError(f"CPF renders {language!r} as a host and a device unit: call render(), not cpf()")

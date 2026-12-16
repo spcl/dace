@@ -246,9 +246,7 @@ def test_an_invariant_assignment_leaves_its_loop():
 
 
 def test_assignments_after_a_loop_or_conditional_stay_after_it():
-    # Reproducer: a CRC's bit step ``cur = cur >> 1`` moved ahead of the branch on the old bit, and a loop's final
-    # value ``i_end = N`` ahead of its loop, so loop distribution split the bit loop (no GF(2) state scan) and the
-    # parallel segment loop lost the running-sum facts
+    # Reproducer: a CRC bit step and a loop's final value must stay on the edge after their block
     sdfg = dace.SDFG("hoist_stays_after_blocks")
     sdfg.add_symbol("N", dace.int64)
     sdfg.add_symbol("cur", dace.int64)

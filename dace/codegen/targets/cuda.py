@@ -1771,7 +1771,11 @@ void __dace_alloc_{location}(uint32_t {size}, dace::GPUStream<{type}, {is_pow2}>
                 # then we can skip synchronization.
                 next_states = sdutil.get_next_nonempty_states(sdfg, state)
                 if next_states and len(streams_to_sync) == 1:
-                    if all(self._begin_streams(sdfg, ns) == streams_to_sync.keys() for ns in next_states):
+                    # A non-state successor (e.g. a return) starts no stream: keep synchronization.
+                    if all(
+                        isinstance(ns, SDFGState) and self._begin_streams(sdfg, ns) == streams_to_sync.keys()
+                        for ns in next_states
+                    ):
                         # Relax synchronization
                         streams_to_sync = {}
 
@@ -1918,11 +1922,11 @@ void __dace_alloc_{location}(uint32_t {size}, dace::GPUStream<{type}, {is_pow2}>
         callsite_stream: CodeIOStream,
     ) -> None:
         scope_entry = dfg_scope.source_nodes()[0]
-        scope_exit = dfg_scope.sink_nodes()[0]
         if scope_entry.map.schedule in dtypes.GPU_SCHEDULES_WITHOUT_CODEGEN:
             raise NotImplementedError(f"GPU code generation does not implement {scope_entry.map.schedule} maps yet")
 
         state = cfg.state(state_id)
+        scope_exit = state.exit_node(scope_entry)
 
         # If in device-level code, call appropriate function
         if self._kernel_map is not None and self._kernel_map.map.schedule in dtypes.GPU_SCHEDULES:
@@ -2839,7 +2843,7 @@ gpuError_t __err = {backend}{launch}((void*){kname}, dim3({gdims}), dim3({bdims}
 
         dfg = cfg.state(state_id)
         scope_entry = dfg_scope.source_nodes()[0]
-        scope_exit = dfg_scope.sink_nodes()[0]
+        scope_exit = dfg.exit_node(scope_entry)
         scope_map = scope_entry.map
         index_types = common.gpu_map_index_types(sdfg, dfg, scope_entry)
 
@@ -3601,8 +3605,8 @@ def index_starts_at(index: sympy.Expr, begin: sympy.Expr) -> bool:
 def _topy(arr):
     """Converts an array of symbolic variables (or one) to C++ strings."""
     if not isinstance(arr, list):
-        return cppunparse.pyexpr2cpp(symbolic.symstr(arr, cpp_mode=True))
-    return [cppunparse.pyexpr2cpp(symbolic.symstr(d, cpp_mode=True)) for d in arr]
+        return cppunparse.pyexpr2cpp(symbolic.symstr(arr, cpp_mode=True), c_operators=True)
+    return [cppunparse.pyexpr2cpp(symbolic.symstr(d, cpp_mode=True), c_operators=True) for d in arr]
 
 
 # The dynamic shared memory of a kernel, which the flat buffers of ``gpu_shared_memory`` refer to
@@ -3642,7 +3646,7 @@ def _get_const_params(dfg_scope):
     state = dfg_scope.graph
     sdfg = dfg_scope.parent
     scope_entry = dfg_scope.source_nodes()[0]
-    scope_exit = dfg_scope.sink_nodes()[0]
+    scope_exit = state.exit_node(scope_entry)
     input_params = {e.data.data for e in state.in_edges(scope_entry)}
     output_params = {e.data.data for e in state.out_edges(scope_exit)}
     toplevel_params = {

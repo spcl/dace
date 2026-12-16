@@ -1,15 +1,10 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
-"""Version loops that are parallel only under a premise, one contract table.
+"""
+Version loops that are parallel only under a premise.
 
-A loop that is parallel (or simpler) only if a property of the input holds becomes
-``if check: fast_version else: original``, where ``check`` is a run-time test hoisted
-out of every loop and evaluated once. Every such property is a fact kind of
-:class:`dace.symbolic_facts.PremiseKind`; every rewrite reads facts, never re-derives them.
-
-One pass per premise kind walks candidate loops once with its contract, hoists each
-check out of every enclosing loop that leaves its containers unchanged (O(1) checks
-first) and shares one check per container among all loops that need it, then versions
-through :func:`~dace.transformation.passes.loop_specialization.specialize_loop_under_condition`.
+A qualifying loop becomes ``if check: fast_version else: original``, with one run-time
+check hoisted out of unchanged enclosing loops and shared per container. Each premise kind
+has one contract row and pass; rewrites read facts rather than re-deriving them.
 """
 
 import ast
@@ -97,9 +92,7 @@ CaseT = TypeVar("CaseT")
 
 @dataclass(frozen=True)
 class ContractContext:
-    """What one versioning walk hands its row: the probes the walk shares (a :class:`ProbeSession` holding this
-    run's ``ParallelizeLoops`` record), whether the caller assumes every guard holds, and whether reductions lift.
-    ``cases`` memoizes the row's case per loop for the walk: hypothesis, check, labels and assume ask once."""
+    """State shared by one versioning walk: probe session, assume/lift flags and per-loop cases."""
 
     session: "ProbeSession"
     assume: bool = False
@@ -115,15 +108,12 @@ class ContractContext:
 
 @dataclass(frozen=True)
 class Contract:
-    """One premise under which a loop versions.
+    """
+    One premise under which a loop versions.
 
-    ``hypothesis`` returns the ``(container, fact)`` pairs the dependence check may
-    assume for the loop: ``None`` when the contract has no case on it, ``[]`` when its
-    case needs no solver assumptions (an O(1) check justifies the rewrite alone).
-    ``check`` builds the run-time test for the assumed facts and returns its condition,
-    or ``None`` when the test cannot be built; a ``None`` check means the contract
-    applies declared only, which needs no versioning. ``rewrite`` lifts the true-branch
-    clone into its fast arm.
+    ``hypothesis`` returns assumed ``(container, fact)`` pairs (``None``: no case; ``[]``:
+    O(1)-check case alone). ``check`` returns the run-time condition, or ``None`` for
+    declared-only lifting. ``rewrite`` lifts the true-branch clone into the fast arm.
     """
 
     #: What the row versions.
@@ -153,8 +143,7 @@ WRITE_REFUSALS = (Refusal.NON_UNIQUE_WRITE, Refusal.DYNAMIC_WRITE, Refusal.OVERL
 
 
 def assumption_host(loop: LoopRegion, tables: set[str], names: set[str]) -> ControlFlowBlock:
-    """The outermost block around ``loop`` (``loop`` itself at the least) before which facts about ``tables`` can be
-    checked once: no enclosing loop on the way writes a table or binds a name the facts read."""
+    """Outermost block around ``loop`` before which facts about ``tables`` can be checked once."""
     host: ControlFlowBlock = loop
     region = loop.parent_graph
     while isinstance(region, LoopRegion):
@@ -182,8 +171,7 @@ def overlap_step(width: Any) -> str:
 
 
 def add_segment_check(sdfg: SDFG, host: ControlFlowBlock, table: str, fact: symbolic.Premise) -> str:
-    """Count, in one parallel pass right before ``host``, the adjacent pairs of ``table`` whose segments overlap (as
-    ``nondecreasing_check`` counts descents). Returns the condition under which ``fact`` holds."""
+    """Insert a parallel overlap-count check for ``table`` before ``host``; return its condition."""
     count = sdfg.find_new_symbol(f"{table}_overlaps")
     sdfg.add_symbol(count, dtypes.int64)
     total = sdfg.add_array(f"{count}_total", [1], dtypes.int64, transient=True, find_new_name=True)[0]
@@ -211,9 +199,7 @@ def add_segment_check(sdfg: SDFG, host: ControlFlowBlock, table: str, fact: symb
 
 
 def assume_in_arm(region: ControlFlowRegion, table: str, fact: symbolic.Premise) -> None:
-    """Declare ``fact`` about ``table`` on every nested SDFG of ``region`` (the guarded arm) that takes the whole table
-    under the same symbol names: those SDFGs run only where the check passed, so the dependence tests and the WCR
-    revert in them read the fact as declared."""
+    """Declare ``fact`` on nested SDFGs in the guarded arm that take the whole ``table``."""
     declared = symbolic.Premise(fact.kind, fact.lo, fact.hi, width=fact.width)
     for state in array_facts.states_of(region):
         for node in state.nodes():
@@ -243,8 +229,7 @@ class SegmentCase(NamedTuple):
 
 
 def segment_case(loop: LoopRegion, context: ContractContext) -> SegmentCase | None:
-    """``(refused container, index table, proven fact)`` when the loop stores one segment per iteration and the solver
-    proves the segments disjoint under a disjoint-segments ``ORDER`` hypothesis on the index table; ``None`` otherwise."""
+    """``(container, index table, proven fact)`` for a disjoint segment write, else ``None``."""
     sdfg = loop.sdfg
     refusal = refusal_of(loop, context, WRITE_REFUSALS)
     if refusal is None:
@@ -277,9 +262,7 @@ def refusal_of(loop: LoopRegion, context: ContractContext, kinds: tuple[Refusal,
 
 
 def footprint_case(loop: LoopRegion, context: ContractContext) -> FootprintCase | None:
-    """``(refused container, O(1) separation condition)`` when a nest reads one part of a container and writes another
-    (mg's prolongation of a packed multigrid hierarchy) and the swept read and write hulls are apart; ``None``
-    otherwise."""
+    """``(container, O(1) separation condition)`` for disjoint read/write hulls, else ``None``."""
     refusal = refusal_of(loop, context, (Refusal.CARRIED_DEPENDENCE,))
     if refusal is None:
         return None
@@ -298,8 +281,7 @@ def disjoint_case(loop: LoopRegion, context: ContractContext) -> FootprintCase |
 
 
 def checked_segment(loop: LoopRegion, table: str, fact: symbolic.Premise) -> bool:
-    """Whether a segment check dominating ``loop`` established ``fact`` about ``table`` at run time: the true arm runs
-    only where the check passed, so the rewrite pins its lift to the checked fact instead of re-deriving it."""
+    """Whether a dominating segment check established ``fact`` about ``table``."""
 
     checked = array_facts.checked_fact(loop, table)
     if checked is None or checked.kind is not fact.kind:
@@ -312,8 +294,7 @@ def checked_segment(loop: LoopRegion, table: str, fact: symbolic.Premise) -> boo
 
 @explicit_cf_compatible
 def disjoint_hypothesis(loop: LoopRegion, context: ContractContext) -> list[Fact] | None:
-    """The disjoint-segments ``ORDER`` facts the dependence check may assume for ``loop``: the proven segment hypothesis,
-    ``[]`` when the O(1) footprints check justifies the rewrite alone, ``None`` when neither mode applies."""
+    """Assumed disjoint-segment facts, ``[]`` for the O(1) footprint check, or ``None``."""
     cased = disjoint_case(loop, context)
     if cased is None:
         return None
@@ -322,9 +303,7 @@ def disjoint_hypothesis(loop: LoopRegion, context: ContractContext) -> list[Fact
 
 @explicit_cf_compatible
 def disjoint_check(loop: LoopRegion, context: ContractContext) -> str | None:
-    """The run-time condition under which ``loop`` is conflict-free: the O(1) separation of its read and written parts
-    first, else one shared parallel pass counting the overlapping segments of its index table; ``None`` when neither
-    can be built."""
+    """Run-time conflict-free condition for ``loop``, or ``None`` if neither case applies."""
     cased = disjoint_case(loop, context)
     if cased is None:
         return None
@@ -336,14 +315,12 @@ def disjoint_check(loop: LoopRegion, context: ContractContext) -> str | None:
 
 @explicit_cf_compatible
 def disjoint_rewrite(par_loop: LoopRegion, context: ContractContext) -> bool:
-    """Lift the true-branch clone with its segment-owned container's conflicts waived (owner-computes, no WCR), or the
-    whole footprints nest with its reads waived; :returns: whether the clone lifted."""
+    """Lift the true-branch clone with segment or footprint conflicts waived."""
     # avoid an import cycle
     from dace.transformation.passes.parallelization.parallelize_loops import parallelize_loop
 
     sdfg = par_loop.sdfg
-    # The emitted segment check dominates the clone: pin the lift to the fact it established, which the fallback
-    # lacks, instead of the refusal the checked fact now settles (the plain probe accepts inside the true arm).
+    # Pin the lift to the checked fact the true arm established.
     for name in sorted(par_loop.read_and_write_sets()[1]):
         for table, fact in array_facts.segment_hypotheses(sdfg, par_loop, name):
             if not checked_segment(par_loop, table, fact):
@@ -377,9 +354,7 @@ def disjoint_rewrite(par_loop: LoopRegion, context: ContractContext) -> bool:
     return True
 
 
-#: The ``GuardDisjointSegments`` row: a loop whose iterations each update their own segment of a container versions on
-#: a run-time check that the segments are disjoint (lavaMD's box loop, a block scatter); a nest that reads one part of
-#: a container and writes another versions on an O(1) check that the parts are apart (mg's prolongation).
+#: Disjoint-segment writes version on a segment check; disjoint read/write hulls on an O(1) check.
 DISJOINT_SEGMENTS_ROW = Contract(
     name="disjoint_segments",
     fact=FactKind.ORDER,
@@ -534,8 +509,7 @@ def column_declared(loop: LoopRegion) -> bool:
 
 
 def column_guarded(loop: LoopRegion, inner: LoopRegion, name: str) -> str | None:
-    """Return the first table whose injective columns prove ``inner`` conflict-free; ``loop`` and ``inner`` stand
-    interchanged, so a throwaway session probes them and the walk's session never sees the interchanged nest."""
+    """First table whose injective columns prove the interchanged ``inner`` conflict-free, else ``None``."""
     # avoid an import cycle
     from dace.transformation.passes.parallelization.parallelize_loops import ProbeSession
 
@@ -756,9 +730,7 @@ class SegmentLoop:
         }
 
     def closed_form_counter(self, name: str, counters: set[str]) -> str | None:
-        """The counter ``C`` when ``name`` is assigned only ``0`` or a closed trip count over ``C`` (``C`` or
-        ``Max(0, C)``, optionally added to its reset value): IV substitution replaces the per-trip increments of a
-        count with that form, so a loop over the count still bounds by the counter it counts."""
+        """Counter ``C`` when ``name`` is assigned only ``0`` or a closed trip count over ``C``."""
         found: str | None = None
         for value in self.assignments.get(name, []):
             try:
@@ -992,8 +964,7 @@ class SegmentLoop:
         ]
 
     def deduplicated(self, counter: str, members: set[str]) -> bool:
-        """Every increment of ``counter`` sits in an arm guarded by ``flag[x] == 0`` that also sets ``flag[x]``,
-        and no flag is cleared between the counter's reset and the increment."""
+        """Every increment of ``counter`` sits behind ``flag[x] == 0`` and sets ``flag[x]`` with no clear between reset and increment."""
         flags = set()
         for edge in self.increments(counter):
             arm = edge.src.parent_graph
@@ -1174,8 +1145,7 @@ def declared_monotone(loop: LoopRegion, proof: Proof) -> frozenset[str]:
 
 
 def add_entry_guard(sdfg: SDFG, loop: LoopRegion, proof: Proof, declared: frozenset[str] = frozenset()) -> str | None:
-    """Prepend check loops for ``proof``'s facts (except ``declared`` pointers) before ``loop``; return the
-    violation symbol bound on the edge into it, or ``None`` when nothing is left to check."""
+    """Prepend check loops for non-declared proof facts; return the violation symbol or ``None``."""
     parent = loop.parent_graph
     count = str(symbolic.simplify(loop_analysis.get_loop_end(loop) + 1))
     flag, _ = sdfg.add_scalar("__seg_violation", dtypes.int64, transient=True, find_new_name=True)
@@ -1409,8 +1379,7 @@ LINEAR = (FFT, IFFT, TensorTranspose, Transpose)
 
 
 class Value(NamedTuple):
-    """What is known of a value when the weight is zero: ``zero``; ``same`` as element ``point`` of ``array``;
-    ``held``, a temporary that holds ``array[point]`` at its element ``at``; or ``other``."""
+    """Zero-weight value knowledge: ``zero``, ``same`` element, ``held`` temporary element, or ``other``."""
 
     kind: str
     array: str = ""
@@ -1480,8 +1449,7 @@ def expression_value(node: ast.expr, env: dict[str, Value]) -> Value:
 
 
 def tasklet_values(code: str, env: dict[str, Value]) -> dict[str, Value]:
-    """The :class:`Value` of every name ``code`` assigns, run statement by statement over ``env``; nothing is known of a
-    statement that is not a plain assignment."""
+    """Values of names assigned by ``code``, evaluated statement by statement."""
     env = dict(env)
     for statement in ast.parse(code).body:
         if isinstance(statement, ast.Assign) and len(statement.targets) == 1:
@@ -1647,8 +1615,7 @@ class ZeroTailProof:
         return False
 
     def copied_element(self, state: SDFGState, path: list[MultiConnectorEdge], at: tuple[Any, ...]):
-        """Where the copy ``path`` puts the element ``at`` of the temporary it reads, else ``None``: the dimensions
-        of both ends that are not one element pair up in order."""
+        """Destination element of copy ``path`` from temporary element ``at``, else ``None``."""
         first = path[0]
         source = first.data.get_src_subset(first, state)
         if source is None:
@@ -1687,9 +1654,7 @@ class ZeroTailProof:
             self.values.setdefault(root, OTHER)
 
     def accessed(self, root: str, facts: symbolic.Facts):
-        """``(state, node, subset, is_store)`` of every read and every full-value store of the container ``root``, in
-        the coordinates of ``root``. An access through a view reads all of ``root`` and stores all of it only when
-        the view spans ``root`` and the store fills the view."""
+        """``(state, node, subset, is_store)`` accesses to ``root``; view accesses cover all of ``root``."""
         whole = subsets.Range.from_array(self.sdfg.arrays[root])
         for state in self.states:
             for dn in state.data_nodes():
@@ -1745,8 +1710,7 @@ class ZeroTailProof:
         return SymbolResolver().facts_at(self.loop)
 
     def covered(self, root: str) -> bool:
-        """Whether every element of the container ``root`` that the loop reads was stored earlier in the same
-        iteration, by stores that run on every path to the read."""
+        """Whether every element ``root`` reads was stored earlier on every path in the same iteration."""
         facts = self.facts
         events = list(self.accessed(root, facts))
         stores = [e for e in events if e[3]]
@@ -1816,9 +1780,7 @@ def heavy(loop: LoopRegion) -> bool:
 
 
 def zero_weighted(loop: LoopRegion, unread_after: bool = True) -> Weight | None:
-    """The :class:`Weight` whose zero turns every iteration of ``loop`` into a no-op, else ``None``. With
-    ``unread_after`` off the symbols the body binds may be read elsewhere: the fallback copy of a versioned loop reads
-    them too, but only one of the two runs."""
+    """Weight whose zero makes every iteration a no-op, else ``None``."""
     sdfg = loop.sdfg
     var = loop.loop_variable
     if not var or loop_analysis.get_loop_stride(loop) != 1 or not heavy(loop):
@@ -1879,8 +1841,7 @@ def cut_loop(loop: LoopRegion, weight: Weight, provenance: str) -> None:
 
 
 def zero_tail_check(sdfg: SDFG, before: LoopRegion, array: str, rows: str, extent: str) -> str:
-    """Count, in one parallel pass right before ``before``, the positions ``c`` of the last axis of ``array`` (row
-    ``rows``) where a zero is followed by a nonzero; returns the new symbol holding the count."""
+    """Insert a parallel count of zero-then-nonzero tail positions before ``before``; return its symbol."""
     count = sdfg.find_new_symbol(f"{array}_tail_breaks")
     sdfg.add_symbol(count, dtypes.int64)
     total = sdfg.add_array(f"{count}_total", [1], dtypes.int64, transient=True, find_new_name=True)[0]
@@ -1910,8 +1871,7 @@ def zero_tail_check(sdfg: SDFG, before: LoopRegion, array: str, rows: str, exten
 
 
 def tail_case(loop: LoopRegion) -> Weight | None:
-    """The weight whose declared zero tail cuts ``loop``, else ``None``: a ``ZERO_TAIL`` fact must be declared on
-    the loop's SDFG or an enclosing one first, so the per-loop proof runs only where a tail could hold."""
+    """Weight whose declared zero tail cuts ``loop``, else ``None``."""
     owner: SDFG | None = loop.sdfg
     while owner is not None:
         if any(fact.kind is FactKind.ZERO_TAIL for name in owner.arrays for fact in owner.symbol_repo.data_facts(name)):
@@ -1931,15 +1891,13 @@ def weight_case(loop: LoopRegion, context: ContractContext) -> Weight | None:
 
 @explicit_cf_compatible
 def tail_hypothesis(loop: LoopRegion, context: ContractContext) -> list[Fact] | None:
-    """``[]`` when a declared zero tail cuts ``loop`` (the hoisted count check justifies the cut alone), ``None``
-    otherwise."""
+    """``[]`` for a declared zero-tail cut, else ``None``."""
     return [] if weight_case(loop, context) is not None else None
 
 
 @explicit_cf_compatible
 def tail_check(loop: LoopRegion, context: ContractContext) -> str | None:
-    """The hoisted count of zero-then-nonzero positions of the weight's tail row, as the condition under which the
-    cut holds; ``None`` when no declared tail cuts ``loop``."""
+    """Hoisted zero-tail count condition, or ``None`` when no declared tail cuts ``loop``."""
     weight = weight_case(loop, context)
     if weight is None:
         return None
@@ -2201,10 +2159,7 @@ def anchor_of(loop: LoopRegion, schedule: Schedule) -> ControlFlowBlock:
     return anchor
 
 
-#: The fewest rows a nonempty level must hold, on average, for the row doall to pay its barrier (CPU) or launch (GPU).
-#: Measured on GH200: a CPU barrier of 72 threads costs ~12.6 us and a row ~25 ns sequentially, breaking even near 500
-#: rows a level; a GPU launch ~3.6 us against ~30 ns a row, near 120. At 85 rows a level (thermal1) the doall lost on
-#: both (0.13x CPU, 0.59x GPU), at 991 (thermal2) it won (1.05x CPU, 5.1x GPU).
+#: Minimum average rows per nonempty level to amortize a doall barrier or GPU launch.
 ROWS_PER_LEVEL = 512
 
 
@@ -2323,8 +2278,7 @@ def add_level_check(
         mark = assign.add_state("mark")
         assign.add_edge(bind, mark, InterstateEdge(assignments={row: f"{order}[{t}]"}))
         compute(mark, "lvl_mark", "__out = __lv", {"__lv": f"{owner}[{t}]"}, {"__out": f"{level}[{row}]"})
-        # A row in two levels keeps one of them, so the other position disagrees. A row twice in one level is
-        # computed twice from the same earlier levels, the same value as the sequential sweep.
+        # A row in two levels disagrees on one position; a duplicate in one level is idempotent.
         t, r, k, col = fresh("__lvl_t"), fresh("__lvl_r"), fresh("__lvl_k"), fresh("__lvl_col")
         depend = counted(validate, "lvl_check_depend", t, first, last)
         bind = depend.add_state("bind", is_start_block=True)
@@ -2399,8 +2353,7 @@ def skip_when_empty(loop: LoopRegion) -> None:
 
 
 def level_case(loop: LoopRegion, context: ContractContext) -> tuple[Schedule, bool] | None:
-    """``(schedule, validity)`` when ``loop`` is a level-scheduled row loop with its target's conflicts waived;
-    ``validity``: the schedule needs its run-time check (a declared fact stands for it; guards off refuses it)."""
+    """``(schedule, validity)`` for a level-scheduled row loop, else ``None``."""
     if loop.sdfg.parent_sdfg is not None:  # the top-level SDFG only
         return None
     analysis = LevelLoop(loop)
@@ -2422,8 +2375,7 @@ def level_case(loop: LoopRegion, context: ContractContext) -> tuple[Schedule, bo
 
 
 def level_candidate(block: LoopRegion, context: ContractContext) -> tuple[LoopRegion, Schedule, bool] | None:
-    """``(row, schedule, validity)`` when ``block`` anchors a level-scheduled row loop inside it, else ``None``
-    (a row clone under the conditional cannot resolve its bindings)."""
+    """``(row, schedule, validity)`` anchored by ``block``, else ``None``."""
     for region in block.all_control_flow_regions():
         if not isinstance(region, LoopRegion):
             continue
@@ -2539,8 +2491,7 @@ def points(memlet: Memlet) -> list[str] | None:
 
 
 def row_table(slot: LoopRegion, name: str, extents: list[symbolic.SymbolicType]) -> str | None:
-    """The table ``T`` of which ``name`` is the row of the current slot, copied by one state of ``slot``'s own body
-    (``name = T[k, ...]``) and written nowhere else, else None."""
+    """Table ``T`` whose row ``name`` is copied in the slot body and written nowhere else, else ``None``."""
     sdfg = slot.sdfg
     writers = [
         (state, node)
@@ -2567,8 +2518,7 @@ def row_table(slot: LoopRegion, name: str, extents: list[symbolic.SymbolicType])
 
 
 def entity_loops(state: SDFGState, count: int) -> tuple[list[LoopRegion], LoopRegion] | None:
-    """The ``count`` perfectly nested loops around ``state``, outermost first, and the slot loop around them; the
-    innermost runs one empty state, then ``state``."""
+    """Nested entity loops around ``state``, outermost first, and the enclosing slot loop."""
     loops = []
     block = state
     for depth in range(count):
@@ -2655,8 +2605,7 @@ def adjacency_scatter(state: SDFGState, count: int) -> AdjacencyScatter | None:
 
 
 def consistent(match: AdjacencyScatter, degree: symbolic.SymbolicType, extents: list) -> bool:
-    """Whether ``match``'s tables, target and addend all span the entity set its loops run, nothing else of the slot
-    loop touches the target, and the addend does not change with the slot."""
+    """Whether scatter tables, target and addend share the entity set, with slot-invariant addend and target."""
     sdfg = match.state.sdfg
     loop_names = {match.slot.loop_variable, *(loop.loop_variable for loop in match.entity), *match.symbols}
     written = loop_analysis.written_names(sdfg)
@@ -2684,9 +2633,7 @@ def consistent(match: AdjacencyScatter, degree: symbolic.SymbolicType, extents: 
 
 
 def movable(match: AdjacencyScatter) -> bool:
-    """Whether the slot loop can move innermost: its body is the entity loops, after at most one state of copies
-    that, but for the row copies, do not change with the slot, into transients only the slot loop reads; the
-    addend is written by none of the loops."""
+    """Whether the slot loop can move innermost with only copy states between it and the entity loops."""
     slot, sdfg = match.slot, match.state.sdfg
     loops = [slot, *match.entity]
     if (
@@ -2729,8 +2676,7 @@ def declared(sdfg: SDFG, tables: list[str]) -> bool:
 
 
 def swap(match: AdjacencyScatter) -> None:
-    """Store into the entity's own element, read the addend at the neighbour, and run the slots innermost: each
-    entity sums its neighbours in slot order, one store per entity and no conflict between entities."""
+    """Swap to per-entity stores reading neighbour addends with the slot loop innermost."""
     slot, sdfg = match.slot, match.state.sdfg
     variables = [loop.loop_variable for loop in match.entity]
     for edge, dims, values in (
@@ -2795,9 +2741,7 @@ def swap(match: AdjacencyScatter) -> None:
 
 
 def blocked_check_sdfg(degree, blocks, nproma, btype: dtypes.typeclass, itype: dtypes.typeclass) -> SDFG:
-    """Adds to ``bad[0]`` the slots of ``(blk, idx)`` that name an entity out of range, or a neighbour listed a
-    different number of times in the two directions. The caller zeroes ``bad[0]``: a zero inside the nest next to
-    the sum would make memlet propagation give the nest's border memlet the sum's WCR, and the zero an update."""
+    """Add invalid neighbour slots to ``bad[0]``; caller zeroes it outside the nest so the zero is not a WCR update."""
 
     def check(bad: dace.int64[1], blk: btype[degree, blocks, nproma], idx: itype[degree, blocks, nproma]):
         for b, p in dace.map[0:blocks, 0:nproma]:
@@ -2848,8 +2792,7 @@ def flat_check_sdfg(degree, count, itype: dtypes.typeclass) -> SDFG:
 
 
 def guard_host(match: AdjacencyScatter) -> LoopRegion:
-    """The outermost loop around ``match``'s slot loop that keeps its tables and their extents, before which its
-    symmetry check is computed once."""
+    """Outermost loop around the slot loop that preserves tables and extents for the symmetry check."""
     sdfg = match.state.sdfg
     bounds = symbolic.free_symbol_names(list(sdfg.arrays[match.tables[-1]].shape))
     hosts = [pointer_check_host(match.slot, table, bounds) for table in match.tables]
@@ -2860,8 +2803,7 @@ def guard_host(match: AdjacencyScatter) -> LoopRegion:
 
 
 def symmetry_guard(match: AdjacencyScatter) -> tuple[str, LoopRegion]:
-    """The condition that the tables are a symmetric adjacency, and the outermost loop around the scatter that keeps
-    the tables and their extents, before which it is computed once."""
+    """Symmetric-adjacency condition and outermost loop before which it is computed once."""
     sdfg = match.state.sdfg
     shape = sdfg.arrays[match.tables[-1]].shape
     host = guard_host(match)
@@ -3043,9 +2985,7 @@ def invariant_case(loop: LoopRegion, context: ContractContext) -> tuple[int, str
 
 
 def stride_case(loop: LoopRegion, context: ContractContext) -> tuple[str, frozenset[str]] | None:
-    """``(condition, targets)`` of the symbolic-stride injective write, when it is the only blocker: the plain probe
-    refuses it as a non-unique write but accepts with conflicts waived on the strided targets alone; any other
-    write or read must prove itself."""
+    """``(condition, targets)`` for a symbolic-stride injective write blocker, else ``None``."""
     verdict = context.session.verdict(loop)
     if verdict.accepted or verdict.refusal is None or verdict.refusal.kind is not Refusal.NON_UNIQUE_WRITE:
         return None
@@ -3060,8 +3000,7 @@ def stride_case(loop: LoopRegion, context: ContractContext) -> tuple[str, frozen
 
 @dataclass(frozen=True)
 class ConstraintCase:
-    """Which constraint versions a loop, and its data: a carried distance, a pointer segment, the invariant
-    branch's position and condition, or a symbolic-stride condition and its targets."""
+    """Constraint versioning sub-case and its data."""
 
     kind: str
     distance: CarriedDistance | None = None
@@ -3106,8 +3045,7 @@ def constraint_hypothesis(loop: LoopRegion, context: ContractContext) -> list[Fa
 
 
 def constraint_check(loop: LoopRegion, context: ContractContext) -> str | None:
-    """The condition of the chosen sub-case: a saved distance flag, the shared pointer descent count, the
-    negated branch condition, or the stride inequality."""
+    """Condition of the chosen constraint sub-case."""
     sdfg = loop.sdfg
     case = constraint_case(loop, context)
     if case is None:
@@ -3170,8 +3108,7 @@ def constraint_labels(loop: LoopRegion, context: ContractContext) -> tuple[str, 
 
 
 def constraint_assume(loop: LoopRegion, context: ContractContext) -> bool:
-    """Whether assuming the guard holds may specialize in place: every sub-case but the invariant branch,
-    whose condition is program logic the caller never asserted."""
+    """Whether assuming the guard holds may specialize in place (all but invariant branches)."""
     case = constraint_case(loop, context)
     return case is not None and case.kind != "invariant"
 
@@ -3189,8 +3126,7 @@ def constraint_rewrite(par_loop: LoopRegion, context: ContractContext) -> bool:
 
 
 def constraint_finalize(conditional: ConditionalBlock, condition: str, context: ContractContext) -> None:
-    """Lift the zero-stride fallback to a parallel reduction, when reductions lift (stride sub-case only:
-    every other condition fails ``zero_stride_symbol`` and restores the fallback untouched)."""
+    """Lift the resulting zero-stride fallback to a parallel reduction when reductions lift."""
     if context.lift_reductions and zero_stride_symbol(condition) is not None:
         lift_zero_stride_reduction(conditional, condition, constraint_owner(conditional.sdfg))
 
@@ -3211,8 +3147,7 @@ CONSTRAINT_ROW = Contract(
 
 
 def nest_bounds(loop: LoopRegion) -> list[tuple[str, Any, Any]] | None:
-    """``(name, lo, hi)`` of ``loop``'s iterator and of every loop and map inside it (not through nested SDFGs),
-    innermost first; ``None`` when a range is unknown or steps down."""
+    """``(name, lo, hi)`` iterator bounds of ``loop`` and inner loops/maps, innermost first, else ``None``."""
     bounds = []
     for region in [loop, *(r for r in loop.all_control_flow_regions() if isinstance(r, LoopRegion))]:
         if not region.loop_variable:
@@ -3235,8 +3170,7 @@ def nest_bounds(loop: LoopRegion) -> list[tuple[str, Any, Any]] | None:
 def footprints(
     loop: LoopRegion, name: str, resolver: SymbolResolver
 ) -> tuple[list[subsets.Subset], list[subsets.Subset]] | None:
-    """The subsets ``loop`` writes and reads of ``name``, the accesses inside a nested SDFG one by one
-    (:func:`loop_to_map.exact_accesses`); ``None`` when one is not known."""
+    """Subsets ``loop`` writes/reads of ``name``, including accesses inside nested SDFGs, or ``None``."""
     stores, loads = [], []
     for state in array_facts.states_of(loop):
         for node in state.data_nodes():
@@ -3255,8 +3189,7 @@ def footprints(
 
 
 def overlap_forced(read: tuple[Any, Any], written: tuple[Any, Any], facts: symbolic.Facts) -> bool:
-    """Whether the read hull meets the written one whenever the nest writes two elements: a separation only an empty
-    or one-element write satisfies versions nothing (``a[i] = a[0] + b[i]``, TSVC s118, a triangular sweep)."""
+    """Whether the read hull meets the write hull whenever the nest writes two elements."""
     span = written[1] - written[0]
     return all(
         symbolic.provably_nonnegative(gap, facts) or symbolic.provably_nonnegative(gap - span + 1, facts)
@@ -3265,11 +3198,10 @@ def overlap_forced(read: tuple[Any, Any], written: tuple[Any, Any], facts: symbo
 
 
 def separation(loop: LoopRegion, name: str, resolver: SymbolResolver) -> str | None:
-    """The condition under which no element ``loop`` reads of the one-dimensional ``name`` is one it writes, other
-    than the very element an iteration updates: the hull of every read lies before or after the hull of every write,
-    each swept over the whole nest (``offs[up] + (2 * nc)**3 <= offs[up + 1]`` in mg's prolongation). The hulls read
-    only names fixed before ``loop``; ``None`` when one cannot be bounded so, or when the hulls meet whenever
-    the nest writes two elements (:func:`overlap_forced`)."""
+    """
+    Condition separating every read hull from every write hull of a 1-D container while
+    keeping the iteration's own update; ``None`` when not bounded or when hulls can meet.
+    """
     if len(loop.sdfg.arrays[name].shape) != 1:
         return None
     bounds, found = nest_bounds(loop), footprints(loop, name, resolver)
@@ -3347,15 +3279,12 @@ def check_key(contract: Contract, assumed: list[Fact]) -> tuple[str, str]:
 
 
 def version_loops(sdfg: SDFG, contract: Contract, context: ContractContext) -> int:
-    """Version every loop of ``sdfg`` the solver proves parallel under ``contract``'s hypothesis, behind its check.
-
-    Segment checks are hoisted per container (``assumption_host``) and shared by every loop they dominate; O(1)
-    checks need no hoisting and are built per loop. Every probe goes through ``context.session``, which the walk
-    tells of each change it makes. Return how many loops were versioned.
+    """
+    Version loops proven parallel under ``contract``; share hoisted checks per container and
+    return how many loops were versioned.
     """
     versioned = 0
-    # (contract, facts) -> the emitted checks, with the host each dominates: one check per container,
-    # shared by every loop it covers. O(1) checks emit nothing and skip this sharing.
+    # (contract, facts) -> emitted checks with dominating hosts, shared per container.
     checks: dict[tuple[str, str], list[tuple[ControlFlowBlock, str]]] = {}
     for sd in sdfg.all_sdfgs_recursive():
         for region in list(sd.all_control_flow_regions()):

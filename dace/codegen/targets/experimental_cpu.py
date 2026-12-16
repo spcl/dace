@@ -1,12 +1,7 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
-"""
-Experimental "readable" CPU code generator (``compiler.cpu.implementation = experimental_readable``).
+"""Experimental readable CPU code generator (``compiler.cpu.implementation = experimental_readable``).
 
-Changes only how tasklets and array accesses are emitted: accesses go through a generated
-``<array>_idx(...)`` index function (a CPF unit writes the flat offset itself unless asked for the helpers),
-tasklets whose connectors ``InlineTaskletConnectors`` inlined access arrays directly, and transients that only store literals are ``constexpr`` SDFG constants
-(``PromoteConstantTransients``). The GPU
-generator emits device tasklets through the shared CPU instance, so this also applies inside kernels.
+Changes only tasklet and array-access emission; shared with GPU device tasklets.
 """
 
 import ast
@@ -71,8 +66,7 @@ from dace.utils import find_new_name
 
 
 def pointee(ptr: str) -> str:
-    """The lvalue ``*(ptr)`` names; a standalone unit spells it as its reads do: ``x`` for ``&x``, ``p[0]`` for ``p``
-    and ``p[e]`` for ``p + e``."""
+    """The lvalue ``*(ptr)`` names, spelled as a standalone unit's reads do."""
     if cpf_lowering.standalone():
         scalar = re.fullmatch(r"(&?)(\w+)", ptr)
         if scalar is not None:
@@ -87,8 +81,7 @@ def pointee(ptr: str) -> str:
 
 
 def file_scope_constants(nested: SDFG) -> list[str]:
-    """The constants of ``nested`` equal to the root SDFG's constant of the same name, which the unit declares once at
-    file scope."""
+    """Constants of ``nested`` equal to the root SDFG's constant of the same name."""
     root = nested.root_sdfg.constants_prop
     return [
         name
@@ -98,8 +91,7 @@ def file_scope_constants(nested: SDFG) -> list[str]:
 
 
 def same_constant(first: tuple[dt.Data, object], second: tuple[dt.Data, object]) -> bool:
-    """Whether two constants print the same ``constexpr``: kind, element type, shape and value. Other descriptor
-    properties, such as ``transient`` or the storage, do not reach it."""
+    """Whether two constants print the same ``constexpr``: kind, element type, shape and value."""
     (one, one_value), (other, other_value) = first, second
     if type(one) is not type(other) or one.dtype != other.dtype or tuple(one.shape) != tuple(other.shape):
         return False
@@ -107,13 +99,7 @@ def same_constant(first: tuple[dt.Data, object], second: tuple[dt.Data, object])
 
 
 def restrict_qualifier(desc: dt.Data, ctype: str) -> str:
-    """``__restrict__ `` for a pointer no other name in the same scope reaches, otherwise ``''``.
-
-    ``may_alias`` marks a descriptor deliberately reachable through a second pointer, so qualifying it promises the
-    compiler something the SDFG denies. An opaque handle is not a pointer type to qualify: ``MPI_Comm`` is a struct
-    pointer under OpenMPI but an int under MPICH, where the qualifier does not compile. A ctype that already carries
-    the qualifier must not get a second one.
-    """
+    """``__restrict__ `` for a non-aliased pointer; opaque handles and already-qualified types get none."""
     if "__restrict__" in ctype or isinstance(desc.dtype, dtypes.opaque):
         return ""
     if isinstance(desc, dt.Array) and desc.may_alias:
@@ -122,24 +108,19 @@ def restrict_qualifier(desc: dt.Data, ctype: str) -> str:
 
 
 def aligned_new_value(desc: dt.Data) -> int:
-    """Alignment an aligned ``operator new[]`` must request for ``desc``. 0 means "unspecified",
-    which still gets the 64-byte default the old ``DACE_ALIGN(64)`` attribute asked for."""
+    """Alignment an aligned ``operator new[]`` requests; 0 gets the 64-byte default."""
     return 64 if desc.alignment == 0 else desc.alignment
 
 
 def standalone_integer_dtype(dtype: dtypes.typeclass) -> dtypes.typeclass:
-    """``dtype`` as CPF declares a symbol or induction variable of it: a signed integer widens to ``int64``,
-    the width of every index and ``_size`` helper beside it, so no call or comparison narrows."""
+    """``dtype`` as CPF declares it: signed integers widen to ``int64`` to match indices and helpers."""
     if cpf_lowering.standalone() and dtype in (dtypes.int8, dtypes.int16, dtypes.int32, dtypes.int64):
         return dtypes.int64
     return dtype
 
 
 def counter_init_assigns_only(loop: LoopRegion) -> bool:
-    """Whether ``loop``'s init statement is exactly ``<loop_variable> = <expr>``, the one shape a
-    declared-in-place counter can be spelled as (``T i = <expr>``). Any other init (a tuple target, a
-    compound statement, an augmented assignment, or one that initialises a DIFFERENT name) has no such
-    spelling, so the counter keeps its hoisted declaration."""
+    """Whether ``loop``'s init is exactly ``<loop_variable> = <expr>``, so it can be declared in place."""
     code = loop.init_statement.code
     if not isinstance(code, list) or len(code) != 1:
         return False
@@ -154,9 +135,7 @@ def counter_init_assigns_only(loop: LoopRegion) -> bool:
 
 @dataclass(slots=True)
 class LoopCounterIndex:
-    """What the loop-local counter gates read off one SDFG, for a run of queries the SDFG is not mutated
-    during. ``owners`` maps a counter name to its LoopRegions (with an init statement) in region order;
-    the symbol use-site index is built on the first query that gets past the cheap gates."""
+    """Loop-local counter ownership and lazily built use-site index for one SDFG."""
 
     sdfg: SDFG
     owners: dict[str, list[LoopRegion]]
@@ -174,8 +153,7 @@ def loop_counter_index(sdfg: SDFG) -> LoopCounterIndex:
 
 
 def loop_local_counter_loop(name: str, index: LoopCounterIndex) -> LoopRegion | None:
-    """The loop whose ``for``-init clause may declare counter ``name``, or ``None`` when no single loop owns it, the
-    loop is inverted, its init is not a plain assignment, or the counter is used outside the loop."""
+    """The sole loop whose ``for``-init may declare counter ``name``, or ``None`` when unsafe."""
     owners = index.owners.get(name, ())
     if len(owners) != 1:
         return None
@@ -254,10 +232,7 @@ def range_private_free(cache: str) -> str:
 
 
 def replace_float_literals(expr: str) -> str:
-    """
-    Replace floating-point literals like 1.0, 2.000, 3., .5 with integer literals.
-    Keeps integers untouched.
-    """
+    """Replace floating-point literals with integer literals."""
     float_literal = re.compile(
         r"""
         (?<![\w.])           # no letter before (avoid matching struct.field)
@@ -283,25 +258,12 @@ COMPLEX_TYPES = (dtypes.complex64, dtypes.complex128)
 
 
 def array_reductions_enabled(sdfg: SDFG) -> bool:
-    """Whether ``sdfg`` may emit OpenMP array-section and complex ``declare reduction`` clauses: its own
-    ``openmp_array_reductions`` or its root's. ``canonicalize`` sets the flag on every SDFG it returns, but a
-    nested SDFG made afterwards -- a loop ``finalize_for_target`` outlines, a library node it or codegen
-    expands -- starts with the default, and reading only its own flag would send its accumulators to
-    atomics."""
+    """Whether ``sdfg`` or its root enables OpenMP array-section reductions."""
     return sdfg.openmp_array_reductions or sdfg.root_sdfg.openmp_array_reductions
 
 
 def contiguous_element_count(desc):
-    """Element count if ``desc`` is a plain, 0-offset, C-contiguous ``Array`` buffer or ``ArrayView``.
-
-    Only such a buffer can be reduced as one flat ``A[0:count]`` OpenMP array section:
-    the section covers the whole allocation contiguously, so the runtime's per-thread
-    private copy + final element-wise combine is a faithful whole-buffer reduction. A
-    view is a pointer to its first element, so a contiguous one is reduced the same way
-    (a ``pure`` Reduce accumulates through a view of its output element, tsvc s311).
-    Returns ``None`` (caller falls back to atomics) for strided/padded layouts, other
-    subclasses, or anything whose contiguity can't be proven. ``count`` may be symbolic.
-    """
+    """Element count for a plain, 0-offset, C-contiguous ``Array``/``ArrayView``; else ``None``."""
     # Exact types only -- other subclasses (Reference, Stream) are not plain buffers.
     if type(desc) not in (dt.Array, dt.ArrayView):
         return None
@@ -325,13 +287,7 @@ def contiguous_element_count(desc):
 
 
 def written_span(desc: dt.Array, subset: subsets.Subset | None, count):
-    """Length of the flat section ``[0:length]`` covering ``subset`` in a C-contiguous ``desc``.
-
-    Elements the body never writes keep their value (identity + combine), so the section only has
-    to cover the subset. It starts at 0: GCC 16 drops a ``simd`` reduction over a section with a
-    nonzero lower bound (``reduction(+:A[17:1])`` returns ``A`` unchanged, ``A[0:18]`` is right).
-    No subset: the whole buffer.
-    """
+    """Flat section length starting at 0 covering ``subset``; GCC 16 miscompiles nonzero lower bounds."""
     if subset is None or subset.dims() != len(desc.strides):
         return count
     last = sum(high * stride for high, stride in zip(subset.max_element(), desc.strides))
@@ -339,10 +295,7 @@ def written_span(desc: dt.Array, subset: subsets.Subset | None, count):
 
 
 def omp_reduction_writes(sdfg: SDFG, state: SDFGState, map_entry: nodes.MapEntry, map_exit: nodes.MapExit):
-    """The WCR writes through ``map_exit`` an OpenMP ``reduction(...)`` clause may take, as ``(edge into the exit,
-    edge into the accumulator, accumulator descriptor, OpenMP operator)``: conditions (a)-(d) of
-    :meth:`ExperimentalCPUCodeGen.collect_omp_reductions`, none of which depends on the name the accumulator is emitted as.
-    """
+    """Eligible WCR writes through ``map_exit`` for an OpenMP ``reduction(...)`` clause."""
     for iedge in state.in_edges(map_exit):
         if iedge.data is None or iedge.data.wcr is None:
             continue
@@ -354,12 +307,10 @@ def omp_reduction_writes(sdfg: SDFG, state: SDFGState, map_entry: nodes.MapEntry
         if len(out_edges) != 1:
             continue
         oedge = out_edges[0]
-        # A write marked non-atomic lands on elements no other iteration of this map writes (an injective
-        # scatter, ``DecideCpuParallelAxes``): it needs no private copy
+        # Non-atomic writes are injective and need no private copy.
         if oedge.data.wcr_nonatomic:
             continue
-        # Through the exits of enclosing sequential maps: a loop over a SMALL axis around this map
-        # (``DecideCpuParallelAxes``) re-enters it per trip, and each trip is one reduction
+        # Re-enter through enclosing sequential maps: each trip is one reduction.
         while (
             isinstance(oedge.dst, nodes.MapExit)
             and oedge.dst.map.schedule == dtypes.ScheduleType.Sequential
@@ -375,16 +326,12 @@ def omp_reduction_writes(sdfg: SDFG, state: SDFGState, map_entry: nodes.MapEntry
         desc = sdfg.arrays.get(oedge.dst.data)
         if desc is None:
             continue
-        # A persistent accumulator is a state-struct member (``__state->x``), which is no ``reduction(...)``
-        # lvalue: an array is named by a local pointer bound around the map (:meth:`bind_reduction_aliases`) in
-        # the clause and the body. A persistent scalar, and an External accumulator (the caller's), stay atomic.
+        # Persistent scalars and External accumulators stay atomic; persistent arrays use an alias.
         if desc.lifetime == dtypes.AllocationLifetime.External or (
             desc.lifetime == dtypes.AllocationLifetime.Persistent and not isinstance(desc, dt.Array)
         ):
             continue
-        # Loop-invariant subset (independent of THIS map's iter variables): the WCR
-        # accumulates into the same region every iteration -- a genuine reduction over
-        # this map. A param-dependent subset is a scatter, not a reduction: atomic path.
+        # The target subset must be loop-invariant, not a scatter.
         if iedge.data.subset is not None:
             map_param_set = set(map_entry.map.params)
             if any(s in map_param_set for s in (str(x) for x in iedge.data.subset.free_symbols)):
@@ -393,20 +340,7 @@ def omp_reduction_writes(sdfg: SDFG, state: SDFGState, map_entry: nodes.MapEntry
         op_str = REDUCTION_TO_OMP_OP.get(redtype)
         if op_str is None:
             continue
-        # A reduction clause privatizes the target per thread, identity-initialized, for
-        # the whole region. If the map body also READS the accumulator, those reads see
-        # the private identity instead of the shared value -- silently wrong, and for a
-        # Scalar exactly as for an array section. polybench ``trisolv``: the
-        # forward-substitution map reduces into ``x[i]`` but also reads ``x[j]`` (j < i);
-        # a whole-``x`` reduction makes every ``x[j]`` read ``0``, dropping the sum
-        # (``x[i]=b[i]/L[i,i]``). A sound reduction is a WRITE-ONLY accumulate; if the
-        # container is also read, fall through to the (correct, contended) atomic path.
-        # EMPTY memlets are excluded: an empty edge orders the map after a producer and
-        # reads nothing, so it cannot observe the privatized copy. Counting one as a read
-        # costs the clause and drops the map onto the atomic path -- measured at 2662 ms
-        # against 40 ms on tsvc s319, whose seed ``sum_val = 0`` is held in front of the
-        # accumulating map by exactly such an edge.
-        # A View accumulator privatizes the memory it views: a read of the viewed array counts too.
+        # A privatized accumulator must be write-only: reads would see its identity instead of shared data.
         viewed = sdutils.get_last_view_node(state, oedge.dst) if isinstance(desc, dt.View) else None
         accumulator_names = {oedge.dst.data} | ({viewed.data} if viewed is not None else set())
         if any(
@@ -427,19 +361,15 @@ def array_section(
     oedge: MultiConnectorEdge[mmlt.Memlet],
     desc: dt.Data,
 ) -> tuple[symbolic.SymbolicType, symbolic.SymbolicType] | None:
-    """``(element count, written span)`` of the OpenMP array section ``A[0:span]`` (``A[0:count]`` when the array
-    is reduced through two spans) that reduces the write ``iedge`` of :func:`omp_reduction_writes` into ``desc``;
-    ``None`` when the accumulator takes atomics instead."""
+    """``(element count, written span)`` of the OpenMP array section reducing ``iedge`` into ``desc``; else ``None``."""
     count = contiguous_element_count(desc)
     if count is None:
         return None
     length = written_span(desc, oedge.data.get_dst_subset(oedge, state), count)
-    # A section sized by the iteration space costs every thread a copy of it (scatter_accum_dup's
-    # ``bins[ip[i]] += src[i]``: 96 copies of ``LEN_1D`` doubles past any memory cap); atomics instead.
+    # A section sized by the iteration space would copy it per thread; use atomics instead.
     if symbolic.symlist(length).keys() & map_entry.map.range.free_symbols:
         return None
-    # A CPF unit's scatter (rows known only at run time) takes per-element atomics, not a whole-array
-    # copy per thread; a complex element, which no one host atomic updates, keeps the clause
+    # Standalone dynamic scatters and non-complex types take per-element atomics.
     if cpf_lowering.standalone() and iedge.data.dynamic and desc.dtype not in COMPLEX_TYPES:
         return None
     return count, length
@@ -473,12 +403,7 @@ def reduction_alias(sdfg: SDFG, name: str) -> str | None:
 
 
 def complex_declare_reduction(op_str: str, ctype: str) -> tuple[str, str] | None:
-    """``(identifier, declare line)`` of the OpenMP reduction for a complex element type, or ``None``.
-
-    OpenMP has no built-in complex reduction, and C refuses a ``declare reduction`` of ``+`` / ``*``
-    over its predeclared ``double _Complex``, so the combiner takes its own identifier and the clause
-    names it. Only ``+`` / ``*`` have an identity (0 / 1); anything else falls back to the atomic path.
-    """
+    """``(identifier, declare line)`` for a complex OpenMP reduction, or ``None`` if unsupported."""
     named = {"+": ("cpf_cadd", "+=", 0), "*": ("cpf_cmul", "*=", 1)}.get(op_str)
     if named is None:
         return None
@@ -542,8 +467,7 @@ COLLAPSED_DIMENSIONS = "the {count} parallel loops over {params} run as one loop
 
 
 def with_private_copies(text: str, header: CodeIOStream) -> str:
-    """``text`` with, on its class line, what the thread pragma's array-section reduction costs: OpenMP gives every
-    thread a private copy of the section and combines them after the loop, which an agent weighs against atomics."""
+    """``text`` annotated with the per-thread private-copy cost of array-section reductions."""
     sections = REDUCED_SECTION.findall(header.getvalue())
     if not sections or not text.startswith(LoopClass.PARALLEL.prefix):
         return text
@@ -2653,27 +2577,18 @@ class ExperimentalCPUCodeGen(CPUCodeGen):
     def write_and_resolve_expr(
         self, sdfg: SDFG, memlet: mmlt.Memlet, nc: bool, outname: str, inname: str, indices=None, dtype=None
     ):
-        """
-        Emits a conflict resolution call from a memlet.
-        """
+        """Emit a conflict resolution call from a memlet."""
 
         redtype = operations.detect_reduction_type(memlet.wcr)
-        # Enclosing GPU thread-block map folds this target via a tree reduction: accumulate the
-        # value into this thread's private register partial (no atomic) and let ``gpucub::BlockReduce``
-        # at the map exit drain it (one atomic per block). Emitting the per-thread atomic here would
-        # both contend and, with the block fold, double-count. The partial is a register array whose
-        # index is the accumulator offset relative to the reduced range base, so a single scalar
-        # accumulator (``base``-offset 0, one slot) and a length-``m`` subset reduction share a path.
+        # Enclosing GPU block fold accumulates into a register partial drained once per block.
         cover = self._gpu_block_reduction_covered.get(memlet.data)
         if cover is not None and cover["sdfg"] is sdfg:
             slot = gpu_block_reduction_write_slot(
                 memlet.subset, cover["base"], cover["m"], sdfg.arrays[memlet.data].strides
             )
-            # A vector into the shared copy has no atomic fold here: it commits to memory directly instead
+            # Vector shared copies and subscripted writes bypass the scalar register partial.
             if cover["shared"] and isinstance(dtype, dtypes.vector):
                 slot = None
-            # A subscripted write (``o[ix] = v``) lands ``indices`` past the subset's start, as the direct path's
-            # pointer does; one subscripted otherwise goes to memory, the partial left at the identity
             if slot is not None and indices is not None and not isinstance(indices, str):
                 slot = None
             if slot is not None:
@@ -2691,9 +2606,7 @@ class ExperimentalCPUCodeGen(CPUCodeGen):
                         f"vreduce<{dtype.veclen}>(&{lhs}, {inname})"
                     )
                 if cpf_lowering.standalone():
-                    # The partial is this thread's own REGISTER slot, so the write cannot conflict:
-                    # the plain read-modify-write is the whole of it, and the one atomic the fold
-                    # needs is emitted by drain_gpu_block_reduction at the map exit.
+                    # Private register slot: plain read-modify-write, drained once at map exit.
                     value = self.standalone_wcr_value(
                         sdfg, memlet, redtype, lhs, inname, f"{memlet.data}[{memlet.subset}]"
                     )
@@ -2718,17 +2631,9 @@ class ExperimentalCPUCodeGen(CPUCodeGen):
 
                     return block_private_select(cover["copies"], into, direct)
                 return f"{lhs} = dace::_wcr_fixed<{cover['credtype']}, {cover['ctype']}>()({lhs}, {inname})"
-        # Skip the atomic call entirely when an enclosing OMP map has put this
-        # target in a ``reduction(...)`` clause -- the OMP runtime privatizes
-        # the variable per thread and tree-reduces at the end, so adding an
-        # atomic on top is strictly wasted work.
-        # A sequential map hoisted this accumulator into a local scalar: accumulate there. The
-        # subset has to match the one the hoist was taken for -- a different element of the same
-        # array is a different location and still goes to memory.
+        # Sequential accumulators hoisted into a local scalar; require the same SDFG and subset.
         for frame in reversed(self._seq_accumulator_stack):
             acc = frame.get(memlet.data)
-            # Only in the SDFG that holds it: a function a loop body was outlined to names its own container, a
-            # pointer to the held variable, and folding into the caller's register name there assigns the pointer
             if acc is not None and acc["sdfg"] is sdfg and str(memlet.subset) == str(acc["subset"]):
                 if acc["op"] in ("min", "max"):
                     than = "<" if acc["op"] == "min" else ">"
@@ -2758,14 +2663,7 @@ class ExperimentalCPUCodeGen(CPUCodeGen):
             ptr = cpp.cpp_ptr_expr(sdfg, memlet, defined_type, indices=indices, codegen=self)
         lvalue = self.memlet_lvalue(sdfg, memlet, ptr)
 
-        # An OMP ``reduction(op:var)`` clause target: the clause privatizes the scalar
-        # per thread and tree-reduces at the end, so the body accumulates into the private
-        # copy directly. For an op with a plain C++ infix operator (``+``/``*``/bitwise/
-        # logical) emit that -- no ``wcr_fixed`` helper, which is redundant machinery on an
-        # already-privatized scalar. ``min`` / ``max`` have no infix operator, so they fall
-        # through to the ``wcr_fixed<...>::reduce`` emission below, which is already the
-        # NON-atomic form here (``atomic`` was cleared to "" for an omp-covered target) and
-        # matches the reduction runtime's ``::min`` / ``::max`` bit-for-bit.
+        # OMP-privatized scalar: use plain infix operators where available, else fall through.
         if omp_covered:
             omp_op = REDUCTION_TO_OMP_OP.get(redtype)
             if rp_flag is not None and cpf_lowering.standalone():
@@ -2789,9 +2687,7 @@ class ExperimentalCPUCodeGen(CPUCodeGen):
         if cpf_lowering.standalone():
             return self.standalone_wcr(sdfg, memlet, redtype, ptr, inname, dtype, bool(atomic))
 
-        # If there is a type mismatch and more than one element is used, cast
-        # pointer (vector->vector WCR). Otherwise, generate vector->scalar
-        # (horizontal) reduction.
+        # Vector-to-vector WCR casts; otherwise vector-to-scalar uses horizontal reduction.
         vec_prefix = ""
         vec_suffix = ""
         dst_dtype = sdfg.arrays[memlet.data].dtype
@@ -2820,23 +2716,7 @@ class ExperimentalCPUCodeGen(CPUCodeGen):
     CPF_ATOMIC_OPS = ("+", "*", "&", "|", "^")
 
     def standalone_atomic_wcr(self, sdfg: SDFG, memlet, redtype, ptr: str, inname: str, dtype, target: str) -> str:
-        """A conflicting accumulation, in the target's own vocabulary and with the hint that says so.
-
-        See :meth:`standalone_wcr` for why this is rendered rather than refused. The comment is not
-        decoration: an atomic accumulation is the shape a program has when its parallelization was
-        NOT resolved into a tree reduction, and a reader comparing CPF output across kernels needs
-        to see which ones are in that shape.
-
-        On the HOST that vocabulary is OpenMP's. On a DEVICE it cannot be: an ``omp atomic update``
-        inside a ``__global__`` function is ignored by the device compiler, so the pragma would
-        render a plain racing read-modify-write that still compiles and still produces numbers --
-        the exact failure mode CPF's gate exists to prevent. The device spelling is
-        :data:`~dace.cpf_lowering.HIP_DEVICE_BLOCKS`'s ``cpf_gpu_atomic``, which applies the same
-        combination through one ``atomicCAS`` loop.
-
-        :raises NotImplementedError: for a vector-typed WCR, which has no scalar location to lock, and for a
-                                     complex accumulation other than a sum, which no atomic covers.
-        """
+        """Render a conflicting accumulation with host OpenMP or device atomics and a proof hint."""
         if isinstance(dtype, dtypes.vector):
             raise NotImplementedError(
                 f"CPF cannot render the conflicting vector WCR on {target}: an atomic needs "
@@ -2908,22 +2788,7 @@ class ExperimentalCPUCodeGen(CPUCodeGen):
         target: str,
         value_dtype: dtypes.typeclass | None = None,
     ) -> str:
-        """The CPF expression folding ``rhs`` into ``lhs``, whatever the two operands are.
-
-        Split out of :meth:`standalone_wcr` because the same combination is needed in three places
-        that share no pointer: the read-modify-write below, the register partial a GPU block fold
-        accumulates into, and the binary operator that fold and its atomic take as an argument.
-
-        :param sdfg: the SDFG owning the memlet, for unparsing a custom resolution.
-        :param memlet: the memlet carrying the WCR.
-        :param redtype: the detected reduction type.
-        :param lhs: the accumulator operand, already spelled as the caller wants to read it.
-        :param rhs: the incoming value.
-        :param target: the accumulated location, for the message.
-        :param value_dtype: the type of ``rhs``. With the accumulator's own type it names the typed C
-                            ``min``/``max`` helper; ``None`` where no C rendering reaches.
-        :raises NotImplementedError: for a resolution no standalone spelling covers.
-        """
+        """CPF expression folding ``rhs`` into ``lhs`` for any WCR resolution."""
         types = None
         if value_dtype is not None:
             accumulator = sdfg.arrays[memlet.data].dtype
@@ -2932,10 +2797,7 @@ class ExperimentalCPUCodeGen(CPUCodeGen):
         if expression is not None:
             return expression
         if redtype is dtypes.ReductionType.Custom:
-            # Not conflicting by here, so the runtime would take ``wcr_custom<T>::reduce``, which is
-            # ``*ptr = wcr(*ptr, value)`` with no critical section. Inlining the body reproduces that
-            # without a lambda, which the C dialect could not spell. ``Sub`` and ``Div`` arrive here
-            # too: no OpenMP clause names them, so they detect as Custom.
+            # Inline the custom body without a lambda, which the C dialect cannot spell.
             return cpp.unparse_cr_inline(sdfg, memlet.wcr, (lhs, f"({rhs})"))
         raise NotImplementedError(
             f"CPF has no standalone spelling for the {redtype} write-conflict resolution "
@@ -2943,45 +2805,12 @@ class ExperimentalCPUCodeGen(CPUCodeGen):
         )
 
     def standalone_wcr_operator(self, sdfg: SDFG, memlet, redtype, dtype, target: str) -> str:
-        """The resolution as a C++ BINARY FUNCTOR, for a device fold that takes one as an argument.
-
-        ``gpucub::BlockReduce::Reduce`` and ``cpf_gpu_atomic`` both want an operator object where
-        the runtime passes ``dace::_wcr_fixed<...>()``; a lambda over
-        :meth:`standalone_wcr_value` is that object with no runtime template behind it.
-
-        :param dtype: the element type, which names the lambda's parameters.
-        :returns: the lambda expression.
-        """
+        """The resolution as a C++ binary functor lambda for device folds."""
         value = self.standalone_wcr_value(sdfg, memlet, redtype, "__cpf_acc", "__cpf_val", target)
         return f"[] (const {dtype.ctype} &__cpf_acc, const {dtype.ctype} &__cpf_val) {{ return {value}; }}"
 
     def standalone_wcr(self, sdfg: SDFG, memlet, redtype, ptr: str, inname: str, dtype, atomic: bool) -> str:
-        """The CPF spelling of a conflict resolution, or a refusal.
-
-        Two of the three forms are TREE-reducible: one an enclosing OpenMP map folds through a
-        ``reduction(op:...)`` clause, and one that has no conflict at all (``nc``) and so is a plain
-        read-modify-write. The third is a per-element atomic, which the runtime provides as
-        ``dace::wcr_fixed<...>::reduce_atomic`` -- a symbol CPF does not have.
-
-        That third form is rendered, not refused, from OpenMP's own vocabulary and never as a critical
-        section: ``omp atomic update`` where the operator is one atomic admits, ``atomic compare`` for
-        min/max, ``atomic write`` for a logical fold, a compare-and-swap loop otherwise. Refusing it
-        loses the kernel entirely, and a rendering that drops a kernel says less about the program
-        than one that shows an unresolved accumulation and SAYS SO. The hint above the statement is
-        the honest part: this accumulation serializes, and reducing it is an optimization the
-        canonicalization did not find. llr scatter_accum_dup is the whole of that case here -- a
-        scatter whose index array may repeat.
-
-        :param sdfg: the SDFG owning the memlet, for unparsing a custom resolution.
-        :param memlet: the memlet carrying the WCR, for the message.
-        :param redtype: the detected reduction type.
-        :param ptr: the C++ pointer expression for the target element.
-        :param inname: the value being accumulated.
-        :param dtype: the element type.
-        :param atomic: whether the write conflicts (no enclosing fold, more than one writer).
-        :returns: the C++ statement performing the accumulation.
-        :raises NotImplementedError: for a conflicting, custom or vector-typed WCR.
-        """
+        """CPF conflict-resolution statement: non-atomic update, or per-element atomic with a hint."""
         target = f"{memlet.data}[{memlet.subset}]"
         if atomic:
             return self.standalone_atomic_wcr(sdfg, memlet, redtype, ptr, inname, dtype, target)
@@ -3938,33 +3767,10 @@ class ExperimentalCPUCodeGen(CPUCodeGen):
         self._dispatcher.defined_vars.exit_scope(sdfg)
 
     def collect_sequential_accumulators(self, sdfg: SDFG, state: SDFGState, map_entry: nodes.MapEntry):
-        """WCR accumulators of a SEQUENTIAL map that can live in a local scalar for the loop's
-        duration, as ``(data_name, subset, op_str, ctype, target_expr)`` tuples.
+        """Sequential-map WCR accumulators hoistable into local scalars, as tuples per eligible write.
 
-        A sequential map has no concurrency, so its WCR write needs no atomic -- but the plain
-        ``wcr_fixed`` form still reads and writes memory every iteration for a location that never
-        changes. Accumulating in a register and storing once at the exit is the same arithmetic in
-        the same order (bit-identical), with one load and one store instead of ``trip`` of each.
-
-        Eligibility mirrors :meth:`collect_omp_reductions`, minus what only privatization needs and
-        plus the two a live target imposes:
-
-        * the target is a single element (``num_elements() == 1``) whose subset does not mention
-          THIS map's parameters -- a param-dependent subset is a scatter, not one accumulator;
-        * the operator has a plain C++ infix form (``min`` / ``max`` do not, and keep the
-          ``wcr_fixed`` path, which is already the non-atomic one here);
-        * the array is not also READ through the map entry. The accumulator holds the running value
-          in a register until the exit, so such a read would see the stale memory copy;
-        * no other edge into the map exit writes the array: its store at the exit would overwrite that write;
-        * the value reaches the exit from a TASKLET. That is the only write resolved through
-          :meth:`write_and_resolve_expr`, which is where the accumulation is redirected into the
-          register. Every other source writes the destination directly and never sees the
-          register, so hoisting one declares an accumulator the loop never adds to and then
-          stores the pre-loop value back over the real result at the exit. Two such sources
-          exist: an AccessNode is a memlet COPY, emitted as a ``CopyND::Accumulate``; and a
-          NestedSDFG resolves the conflict INSIDE its own body -- codegen outlines that body
-          into its own function, which calls ``wcr_fixed::reduce`` through the connector
-          pointer it was handed.
+        Requires one loop-invariant element written only from a tasklet, unread in the map body,
+        with a plain infix operator and no competing write through the map exit.
         """
         out = []
         seen = set()
@@ -3972,17 +3778,14 @@ class ExperimentalCPUCodeGen(CPUCodeGen):
             map_exit = state.exit_node(map_entry)
         except (KeyError, StopIteration):
             return out
-        # EMPTY memlets excluded: an empty edge is a happens-before ordering (the shape
-        # StateFusionExtended and MapFusionVertical leave on a scope entry), and it reads
-        # nothing, so it cannot see the privatized copy this rule protects.
+        # Empty memlets are ordering edges, not reads.
         read_names = {
             e.src.data
             for e in state.in_edges(map_entry)
             if isinstance(e.src, nodes.AccessNode) and e.data is not None and not e.data.is_empty()
         }
         map_param_set = set(map_entry.map.params)
-        # The exit's writes per array: a register holds an element over the whole loop and stores it at the exit, over
-        # anything another write of the loop put in memory meanwhile (``A[k] += x[j]; A[j] += y[j]`` at ``j == k``)
+        # A register-held element must be the exit's sole write to its array.
         writers = collections.Counter(
             e.data.data for e in state.in_edges(map_exit) if e.data is not None and not e.data.is_empty()
         )
@@ -4014,17 +3817,14 @@ class ExperimentalCPUCodeGen(CPUCodeGen):
             if any(sname in map_param_set for sname in (str(x) for x in iedge.data.subset.free_symbols)):
                 continue
             op_str = REDUCTION_TO_OMP_OP.get(operations.detect_reduction_type(iedge.data.wcr))
-            # An integer minimum or maximum is exact in any order; a floating-point one orders NaN by its operands
+            # Integer min/max is exact in any order; floating-point min/max must respect NaN.
             if op_str not in ("+", "*", "&", "|", "^", "&&", "||") and not (
                 op_str in ("min", "max") and desc is not None and desc.dtype in dtypes.INT_TYPES
             ):
                 continue
-            # THIS map being sequential is not enough: an enclosing parallel scope makes the
-            # target shared, and a register accumulator would drop every other thread's
-            # contribution where the atomic the conflict check asks for would not.
+            # Shared or range-privatized targets may be written by other threads.
             if cpp.is_write_conflicted(state, iedge, sdfg_schedule=self._toplevel_schedule):
                 continue
-            # A range-privatized accumulator a thread may update atomically in place is shared too.
             if self.range_private_flag(iedge.data.data) is not None:
                 continue
             path = state.memlet_path(iedge)
@@ -4034,10 +3834,7 @@ class ExperimentalCPUCodeGen(CPUCodeGen):
             if key in seen:
                 continue
             seen.add(key)
-            # Render the destination the way the WCR write itself does: a true ``Scalar`` is a
-            # plain C variable, so ``cpp_array_expr``'s ``tmp[0]`` does not compile. The pointer
-            # form covers both that and an array element, and it is the same lookup
-            # ``write_and_resolve_expr`` performs, so hoisted and un-hoisted name one location.
+            # Match write_and_resolve_expr's pointer lvalue for scalars and array elements alike.
             ptrname = self.ptr(iedge.data.data, desc, sdfg)
             try:
                 defined_type, unused_ctype = self._dispatcher.defined_vars.get(ptrname)
@@ -4136,7 +3933,7 @@ class ExperimentalCPUCodeGen(CPUCodeGen):
                 out.append((op_str, target, name, declare))
                 continue
             defined_type = self._dispatcher.defined_vars.get(self.ptr(name, desc, sdfg))[0]
-            # one per map: sibling maps (a vector body and its remainder) reduce into the same section in one C scope
+            # Unique per map: sibling maps may share the enclosing C scope.
             var = f"__red_{sdfg.cfg_id}_{state.block_id}_{state.node_id(map_entry)}_{name}"
             value = self.memlet_lvalue(
                 sdfg, edges[0].data, cpp.cpp_ptr_expr(sdfg, edges[0].data, defined_type, codegen=self)
@@ -4146,30 +3943,10 @@ class ExperimentalCPUCodeGen(CPUCodeGen):
         return out, held
 
     def collect_omp_reductions(self, sdfg: SDFG, state: SDFGState, map_entry: nodes.MapEntry):
-        """Walk the map's WCR-write edges that target an accumulator outside the scope and
-        return ``(op_str, clause_target, data_name, declare_line)`` tuples for OpenMP
-        ``reduction(...)`` clauses on the ``parallel for`` pragma.
+        """Eligible WCR accumulators for OpenMP ``reduction(...)`` clauses, as clause tuples.
 
-        The WCR target must be (a) an ``AccessNode`` outside the map scope, (b) either a
-        true ``Scalar`` (clause ``reduction(op:var)``, always eligible) or -- only when
-        ``openmp_array_reductions`` is on (:func:`array_reductions_enabled`) -- a plain 0-offset C-contiguous ``Array``
-        buffer (clause ``reduction(op:A[0:n])`` over the whole buffer), (c) non-persistent
-        with a subset independent of THIS map's iter variables, (c2) NOT also read by the
-        map (a privatized copy starts at the operator identity, so a read inside the region
-        would see that instead of the shared value), and (d) a WCR operator
-        OpenMP supports (see ``REDUCTION_TO_OMP_OP``); complex element types additionally
-        need a ``#pragma omp declare reduction`` (returned as ``declare_line``, ``+``/``*``
-        only). Anything else falls through to the atomic path -- correct but contended.
-
-        (e) Every write of the array through the map exit takes the clause too: a clause privatizes the whole
-        name, so any other write would land in the private copy.
-
-        Each returned tuple yields one clause; the caller emits any unique ``declare_line``
-        ahead of the pragma and pushes ``data_name`` onto one scope frame so the nested
-        ``write_and_resolve_expr`` skips the now-redundant atomic and accumulates into the
-        OMP runtime's per-thread private copy (combined at the region barrier). Whole-buffer
-        array reduction is safe even when the body touches only a sub-region: untouched
-        elements keep their value (reduction identity + combine is a no-op).
+        Targets are loop-invariant, unread in the map body, and either scalars or enabled contiguous
+        arrays; every write through the exit must be covered, and complex types need a declaration.
         """
         out = []
         seen = set()
@@ -4178,9 +3955,7 @@ class ExperimentalCPUCodeGen(CPUCodeGen):
             map_exit = state.exit_node(map_entry)
         except (KeyError, StopIteration):
             return out
-        # The exit's writes per array, and those a clause covers: a clause privatizes the whole array name in the
-        # region, so a write it does not cover (a scatter ``s[i] += a[i]`` beside ``s[0] += b[i]``) would land in the
-        # private section, past its end and lost
+        # A clause privatizes the whole array name, so cover every write through the exit.
         writers = collections.Counter(
             e.data.data for e in state.in_edges(map_exit) if e.data is not None and not e.data.is_empty()
         )
@@ -4189,28 +3964,18 @@ class ExperimentalCPUCodeGen(CPUCodeGen):
         # The reduction targets reachable from the map scope.
         for iedge, oedge, desc, op_str in omp_reduction_writes(sdfg, state, map_entry, map_exit):
             var_name = reduction_alias(sdfg, oedge.dst.data) or self.ptr(oedge.dst.data, desc, sdfg)
-            # A true Scalar is always eligible for a plain ``reduction(op:var)`` clause
-            # (the pre-existing, flag-independent behavior). A whole contiguous Array
-            # buffer is eligible for an array-section clause ``reduction(op:A[0:n])`` ONLY
-            # under ``openmp_array_reductions`` (canonicalize turns it on for its output):
-            # the runtime privatizes the whole buffer per thread and combines element-wise,
-            # so the body's plain ``+=`` into the private copy is race-free and elements the
-            # body never touches stay unchanged (identity + combine is a no-op). Anything
-            # not provably a plain contiguous buffer falls through to the atomic path.
+            # Scalars are always eligible; arrays need openmp_array_reductions and contiguity.
             is_scalar = isinstance(desc, dt.Scalar)
             declare = None
             if is_scalar:
-                # A scalar the scope holds by pointer (an outlined body's argument) is reduced as its one element
+                # Pointer-held scalars reduce through their single element.
                 try:
                     by_pointer = self._dispatcher.defined_vars.get(var_name)[0] == DefinedType.Pointer
                 except KeyError:
                     by_pointer = False
                 clause_target = f"{var_name}[0:1]" if by_pointer else var_name
             elif array_reductions_enabled(sdfg):
-                # An array-section reduction privatizes its section per thread for the region; only
-                # a provably contiguous buffer is eligible, anything else falls through to the atomic
-                # path. The section is the written span, not the buffer: ``sum[0]`` of a length-N
-                # array reduced as ``sum[0:N]`` gives every thread N private elements (tsvc s311).
+                # Size the clause to the written span, not the whole buffer.
                 section = array_section(state, map_entry, iedge, oedge, desc)
                 if section is None:
                     continue
@@ -4220,9 +3985,7 @@ class ExperimentalCPUCodeGen(CPUCodeGen):
             else:
                 continue
 
-            # Complex element types have no built-in OpenMP reduction: a plain clause does not
-            # compile, so emit a ``#pragma omp declare reduction`` (only ``+`` / ``*`` have a
-            # defined identity + combiner) whatever the flag says.
+            # Complex types need a declare reduction; only + and * have an identity.
             if desc.dtype in COMPLEX_TYPES:
                 named = complex_declare_reduction(op_str, desc.dtype.ctype)
                 if named is None:
@@ -4240,8 +4003,7 @@ class ExperimentalCPUCodeGen(CPUCodeGen):
         return one_section_per_array(out, whole_targets)
 
     def range_private_targets(self, sdfg: SDFG, state: SDFGState, map_entry: nodes.MapEntry) -> dict[str, tuple]:
-        """The scatter reductions of a ``Map.omp_range_privatize`` map that lower range-privatized,
-        as ``{data name: (reduction type, ScatterIndexSources)}``."""
+        """Range-privatized scatter reductions of ``map_entry``."""
         if not map_entry.map.omp_range_privatize:
             return {}
         # A standalone unit spells the private rows' identity itself; an element type it cannot keeps the clause
@@ -4367,10 +4129,7 @@ class ExperimentalCPUCodeGen(CPUCodeGen):
         cfg: ControlFlowRegion,
         state_id: int,
     ) -> dict:
-        """Open the parallel region of a range-privatized map: the index pre-pass over each thread's chunk of
-        the linearized range, the ``dace::range_private::Order`` that chooses the iteration order from it, then
-        each accumulator's private rows shadowing its pointer. Returns the plan :meth:`close_range_private`
-        combines and the body loop iterates."""
+        """Open a range-privatized map's parallel region, returning its plan."""
         if cpf_lowering.standalone():
             return self.open_standalone_range_private(
                 sdfg, state, node, targets, function_stream, result, cfg, state_id
@@ -4415,8 +4174,7 @@ class ExperimentalCPUCodeGen(CPUCodeGen):
         atomic_groups = [str(all(plan["flags"][n] is not None for n in names)).lower() for names in groups.values()]
         row_counts = [cpp.sym2cpp(sdfg.arrays[names[0]].shape[0]) for names in groups.values()]
         g = len(groups)
-        # An order an enclosing loop leaves invariant lives in the state struct; its pre-pass reruns once a state
-        # ahead of that loop sets the stale flag, or for a different team
+        # Loop-invariant orders cache in the state struct until invalidated or team changes.
         stale = node.map.omp_range_privatize_stale
         cached = (
             stale in sdfg.arrays
@@ -4454,7 +4212,7 @@ class ExperimentalCPUCodeGen(CPUCodeGen):
                 f"{order}.restart();",
                 "}",
             ]
-        # The rows one iteration writes: its parameters at ``{prefix}_k``, then ``lo``, ``hi`` and the update count
+        # Per-iteration row bounds and update count.
         visit = [
             *self.range_private_params(sdfg, state, node, f"{prefix}_k"),
             f"int64_t {prefix}_lo[{g}], {prefix}_hi[{g}], {prefix}_n[{g}];",
@@ -4471,14 +4229,12 @@ class ExperimentalCPUCodeGen(CPUCodeGen):
             for site in sites:
                 types = self.range_private_locals(site, {})
                 visit += ["{", *self.range_private_site(sdfg, site, types, row), "}"]
-        # The chunk bounds are locals: a call in the loop condition is reloaded and divided again every iteration,
-        # since the accumulator's stores may alias the order's members
+        # Cache chunk bounds because accumulator stores may alias the order's members.
         first, last = f"{prefix}_first", f"{prefix}_last"
         lines += [
             f"const int64_t {first} = {order}.first({prefix}_t, {prefix}_T);",
             f"const int64_t {last} = {order}.first({prefix}_t + 1, {prefix}_T);",
-            # A sample of the chunk first: where it already spans too many rows for private copies to pay, every
-            # thread updates the shared rows atomically, and neither the pre-pass nor an order is needed
+            # Sample spans first: wide chunks fall back to atomics without a pre-pass or order.
             f"int64_t {prefix}_slo[{g}], {prefix}_shi[{g}], {prefix}_sn[{g}];",
             f"for (int {prefix}_g = 0; {prefix}_g < {g}; ++{prefix}_g) {{ {prefix}_slo[{prefix}_g] = "
             f"std::numeric_limits<int64_t>::max(); {prefix}_shi[{prefix}_g] = std::numeric_limits<int64_t>::min(); "
@@ -4518,8 +4274,7 @@ class ExperimentalCPUCodeGen(CPUCodeGen):
         return plan
 
     def range_private_loop(self, sdfg: SDFG, state: SDFGState, node: nodes.MapEntry, plan: dict) -> str:
-        """The body loop of a range-privatized map: the thread's chunk in the chosen order, one brace per
-        parameter as the map exit closes."""
+        """The body loop of a range-privatized map in the chosen order."""
         if plan["standalone"]:
             return self.standalone_range_private_loop(sdfg, state, node, plan)
         p = plan["prefix"]
@@ -4535,8 +4290,7 @@ class ExperimentalCPUCodeGen(CPUCodeGen):
                 f"const int64_t {p}_i = {p}_order[{p}_k];",
             ]
             return "\n".join(lines + self.range_private_params(sdfg, state, node, f"{p}_i"))
-        # A run of consecutive iterations along the last parameter (the rest of its row in index order, one
-        # iteration in a sorted order) is an inner loop: one division per run, not two per pixel of a histogram
+        # Group consecutive last-parameter iterations into an inner loop to avoid per-iteration division.
         sizes = [cpp.sym2cpp(size) for size in node.map.range.size(for_codegen=True)]
         final, outer, stride = len(sizes) - 1, [], f" / ({sizes[-1]})"
         for d in reversed(range(final)):
@@ -4559,8 +4313,7 @@ class ExperimentalCPUCodeGen(CPUCodeGen):
     def close_range_private(
         self, plan: dict, result: CodeIOStream, cfg: ControlFlowRegion, state_id: int, node: nodes.MapExit
     ) -> None:
-        """Fold every thread's private rows into the shared accumulators once all bodies are done, and close the
-        region."""
+        """Combine private rows into shared accumulators and close the region."""
         if plan["standalone"]:
             self.close_standalone_range_private(plan, result, cfg, state_id, node)
             return
@@ -4571,9 +4324,7 @@ class ExperimentalCPUCodeGen(CPUCodeGen):
         result.write("\n".join(lines), cfg, state_id, node)
 
     def range_private_stale_maps(self, sdfg: SDFG) -> dict[str, tuple]:
-        """``{stale flag: (state, map entry)}`` of the range-privatized maps of ``sdfg`` whose pre-pass an
-        enclosing loop leaves invariant, as :func:`rpsr.mark_stale_ahead` marked them; a CPF unit keeps their
-        pre-pass and private rows in a cache the flag's declaration declares and its deallocation frees."""
+        """``{stale flag: (state, map entry)}`` of cached loop-invariant range-privatized maps."""
         found = self.range_private_stale.get(sdfg.cfg_id)
         if found is None:
             found = {}
@@ -4601,8 +4352,7 @@ class ExperimentalCPUCodeGen(CPUCodeGen):
     def range_private_prepass(
         self, sdfg: SDFG, state: SDFGState, node: nodes.MapEntry, groups: dict[tuple, list[str]], p: str
     ) -> list[str]:
-        """The body of the index pre-pass over iteration ``{p}_j``: the map's parameters at that iteration, then
-        every write site's index computation folding its row into ``{p}_lo``, ``{p}_hi`` and ``{p}_cnt``."""
+        """Index pre-pass body folding each write site's row into its bounds and count."""
         lines = [
             self.range_private_odometer(node, f"{p}_d")[1],
             *self.range_private_params(sdfg, state, node, f"{p}_j", f"{p}_d"),
@@ -4629,10 +4379,7 @@ class ExperimentalCPUCodeGen(CPUCodeGen):
         cfg: ControlFlowRegion,
         state_id: int,
     ) -> dict:
-        """:meth:`open_range_private` in a CPF unit, which has no ``range_private.h``: plain C that is also C++.
-        Each thread takes one static contiguous chunk in index order (no sampling, no sort). The pre-pass and the
-        private rows live in a cache block, built once per entry of the loop that leaves the index computation
-        invariant (or per execution where none does) and shared with a later map of the same index computation."""
+        """CPF variant of :meth:`open_range_private` using plain C with cached row spans."""
         function_stream.write("#include <omp.h>", cfg, state_id, node)
         p = f"__rp{self._range_private_count}"
         self._range_private_count += 1
@@ -4655,9 +4402,7 @@ class ExperimentalCPUCodeGen(CPUCodeGen):
             any(plan[0] in ops and sdfg.arrays[name].dtype in types for ops, types in self.HOST_ATOMIC_UPDATES)
             for name, plan in targets.items()
         )
-        # A map of the same index computation, iteration space and team ahead in the same hoisting loop: once its
-        # pre-pass ran for this entry of the loop (its stale flag is clear), this map copies its spans. Every
-        # accumulator of this map must have an atomic update, which it takes while those spans are not current.
+        # Reuse spans from an earlier matching map in the same hoisting loop when still current.
         donor = None
         if cached:
             prepass = "\n".join(self.range_private_prepass(sdfg, state, node, groups, "P"))
@@ -4669,9 +4414,7 @@ class ExperimentalCPUCodeGen(CPUCodeGen):
             key = (sdfg.cfg_id, id(self.range_private_hoist(sdfg, stale)), prepass, trips, nthreads)
             donor = self.range_private_donors.setdefault(key, (flag, cache))
             donor = None if donor == (flag, cache) or not atomics else donor
-        # Block layout (int64_t words): [0] the team that built it, [1] the number of private-row pointers, [2] the
-        # word they start at; then per thread and group lo, hi, update count; per accumulator and thread its private
-        # span lo, hi; per accumulator and thread the private rows' base pointer (0: none).
+        # Cache layout: team, ptr count, ptr start, then per-thread spans and pointers.
         spans, ranges, pointers = "3", f"{p}_r", f"{p}_q"
         lines = [
             f"// range-private scatter reduction into {', '.join(targets)}: the iterations write rows found only at",
@@ -4936,14 +4679,7 @@ class ExperimentalCPUCodeGen(CPUCodeGen):
         return any(e.data.wcr is not None and e.data.data in privatized for e in edges)
 
     def renders_simd(self, sdfg: SDFG, state: SDFGState, map_entry: nodes.MapEntry) -> bool:
-        """Whether ``map_entry``'s loop carries ``simd``: ``MarkSIMDMaps`` marked it and, in a standalone
-        unit, no accumulation in its body falls back to an ``omp atomic`` form.
-
-        A ``simd`` region and the fallback's atomics do not mix well; vexx_k's complex scatter reaches one
-        through the nested SDFG its loop calls. A write this map tree-reduces is not a fallback.
-        Nor does a loop take ``simd`` that accumulates into an enclosing map's range-privatized span: those
-        scatter writes are plain read-modify-writes, so its lanes would race on a repeated index.
-        """
+        """Whether ``map_entry``'s loop carries ``simd`` without racing fallback atomics or scatter updates."""
         if not map_entry.map.omp_simd or self.accumulates_into_privatized_array(sdfg, state, map_entry):
             return False
         if not cpf_lowering.standalone():
@@ -4978,7 +4714,7 @@ class ExperimentalCPUCodeGen(CPUCodeGen):
         function_stream: CodeIOStream,
         callsite_stream: CodeIOStream,
     ):
-        """Opens the map scope: the CPU generator's map header and loops, with OpenMP reductions and privatization."""
+        """Open the map scope with OpenMP reductions, SIMD and range privatization."""
         state_dfg = cfg.state(state_id)
         map_params = node.map.params
 
@@ -5013,8 +4749,7 @@ class ExperimentalCPUCodeGen(CPUCodeGen):
         if instr is not None:
             instr.on_scope_entry(sdfg, cfg, state_dfg, node, callsite_stream, inner_stream, function_stream)
 
-        # TODO: Refactor to generate_scope_preamble once a general code
-        #  generator (that CPU inherits from) is implemented
+        # TODO: Fold into generate_scope_preamble once CPU inherits a general generator.
         if node.map.schedule in (dtypes.ScheduleType.CPU_Multicore, dtypes.ScheduleType.CPU_Persistent):
             # OpenMP header
             if node.map.schedule == dtypes.ScheduleType.CPU_Multicore:
@@ -5034,8 +4769,7 @@ class ExperimentalCPUCodeGen(CPUCodeGen):
 
             elif node.map.schedule == dtypes.ScheduleType.CPU_Persistent:
                 map_header += "#pragma omp parallel"
-                # Capped at pass time (HoistParallelRegion divides the shared work by
-                # hoist_parallel_region.PARALLEL_MIN_WORK_PER_THREAD): the emitter only renders it.
+                # Work is capped by HoistParallelRegion; emit it as given.
                 work = node.map.omp_team_work
                 if node.map.omp_num_threads <= 0 and (symbolic.issymbolic(work) or int(work) > 0):
                     team = f"({sym2cpp(work)})"
@@ -5057,11 +4791,7 @@ class ExperimentalCPUCodeGen(CPUCodeGen):
                         schedule += "guided"
                     else:
                         raise ValueError("Unknown OpenMP schedule type")
-                    # A symbolic chunk has no truth value, so the "is there a chunk" test is
-                    # whether it is the literal 0 that means "no chunk clause" -- never ``> 0``,
-                    # which raises on an expression. Everything else goes through sym2cpp, which is
-                    # what lets a chunk derived from the trip count and the team size reach the
-                    # pragma; OpenMP evaluates chunk_size as an integer expression at run time.
+                    # Symbolic chunks cannot be compared; only literal 0 omits the chunk clause.
                     chunk = node.map.omp_chunk_size
                     if symbolic.issymbolic(chunk) or int(chunk) > 0:
                         schedule += f", {sym2cpp(chunk)}"
@@ -5078,18 +4808,10 @@ class ExperimentalCPUCodeGen(CPUCodeGen):
             if node.map.schedule == dtypes.ScheduleType.CPU_Multicore and node.map.collapse > 1:
                 map_header += " collapse(%d)" % node.map.collapse
 
-            # OpenMP reduction clauses for WCR writes to accumulators outside the map. Atomic-add
-            # via wcr_fixed::reduce_atomic is correct but contended -- replacing the (implicit)
-            # per-iteration atomic with the OMP runtime's per-thread privatization + final tree
-            # reduce is what makes reductions in parallel maps fast. The covered targets are pushed
-            # onto ``_omp_reduction_scope_stack`` so the downstream ``write_and_resolve_expr`` skips
-            # the now-redundant ``reduce_atomic``.
-            # Under a team (``omp for``) a held local would be thread-private, which ``reduction`` rejects
+            # Nested reductions cover covered targets so write_and_resolve_expr skips redundant atomics.
             if omp_reductions and not range_private and not in_persistent:
                 omp_reductions, held_reductions = self.one_element_reductions(sdfg, state_dfg, node, omp_reductions)
-            # Under a team the clause takes only a variable the compiler sees shared: a scalar an outlined body binds
-            # by reference (``double& x``) clang refuses ("reduction variable must be shared"), so the clause reduces
-            # it through a local pointer as its one element (``p[0:1]``), whose base may be private
+            # Team clauses require shared variables; reduce pointer-held scalars via one element.
             references = ""
             if in_persistent and sdfg.parent_nsdfg_node is not None:
                 omp_reductions, references = self.bind_reference_reductions(sdfg, omp_reductions)
@@ -5108,19 +4830,13 @@ class ExperimentalCPUCodeGen(CPUCodeGen):
                     map_header += f" reduction({op_str}:{clause_target})"
                     if declare is not None and declare not in declares:
                         declares.append(declare)
-                # ``declare reduction`` directives must be in scope before the pragma; emit
-                # each unique one on its own line ahead of the ``parallel for``.
+                # declare reduction directives must precede the pragma.
                 for declare in declares:
                     map_header = declare + "\n" + map_header
                 if aliases:
                     map_header = aliases + map_header
 
-            # ``MarkSIMDMaps`` decided this map vectorizes -- it owns the analysis (leaf body, no
-            # directive-carrying tasklet, no min/max WCR) and expands a multidimensional map so the
-            # marked one is the innermost. Stamp its verdict onto the pragma the map already has;
-            # a covered reduction composes with it, the clause already sanctions reassociation
-            # inside the combining op, so vector partials are legal.
-            # A range-privatized scatter accumulates without a per-lane copy, so its loop takes no ``simd``.
+            # Render MarkSIMDMaps's verdict on the existing pragma; range-private scatters take no simd.
             if (
                 node.map.schedule == dtypes.ScheduleType.CPU_Multicore
                 and not range_private
@@ -5129,18 +4845,12 @@ class ExperimentalCPUCodeGen(CPUCodeGen):
                 head, sep, rest = map_header.partition(" for")
                 map_header = f"{head}{sep} simd{rest}"
 
-            # Push scope frame even if empty -- ``_generate_MapExit`` always pops. Keyed by
-            # target data name so the nested WCR write's covered-check (``memlet.data in
-            # frame``) skips the now-redundant atomic and accumulates into the private copy.
-            # A range-privatized region has no worksharing loop to carry a clause: its other accumulators stay atomic.
+            # Always push so MapExit can pop; keyed by target for covered-WCR checks.
             frame = {} if range_private else {dname: op for op, target, dname, declare in omp_reductions}
             frame.update({name: plan[0] for name, plan in range_private.items()})
             self._omp_reduction_scope_stack.append(frame)
 
-        # A sequential map's WCR accumulator lives in a local scalar for the loop's duration --
-        # same arithmetic, same order, one load and one store instead of one pair per iteration.
-        # The frame is pushed unconditionally so ``_generate_MapExit`` always has one to drain.
-        # A one-element ``reduction`` section is held the same way, in the variable its clause names.
+        # Sequential-map accumulators live in locals for the loop; push unconditionally for MapExit.
         seq_accumulators = held_reductions
         if node.map.schedule == dtypes.ScheduleType.Sequential:
             seq_accumulators = self.collect_sequential_accumulators(sdfg, state_dfg, node)
@@ -5158,10 +4868,7 @@ class ExperimentalCPUCodeGen(CPUCodeGen):
             if node.map.schedule in (dtypes.ScheduleType.CPU_Multicore, dtypes.ScheduleType.CPU_Persistent):
                 raise ValueError("An OpenMP map cannot be unrolled (" + node.map.label + ")")
 
-        # A symbolic step whose sign is not statically known is guarded by
-        # an assert() (a statically-negative step is already rejected by
-        # SDFG validation). Placed before the OpenMP pragma, which must be
-        # immediately followed by its loop.
+        # Guard unknown step signs before the pragma; it must immediately precede its loop.
         for _, _, step in node.map.range:
             if (step > 0) != True:
                 result.write(
@@ -5178,9 +4885,7 @@ class ExperimentalCPUCodeGen(CPUCodeGen):
             result.write(self.range_private_loop(sdfg, state_dfg, node, plan), cfg, state_id, node)
         else:
             if self.one_trip_in_team(node, in_persistent, omp_reductions):
-                # A CPF team's one-trip worksharing loop is thread 0's block: a static ``omp for`` gives its one
-                # iteration to thread 0 (``single`` would give it to any thread, and the body may read the thread
-                # id); the exit keeps the loop's barrier unless it had ``nowait``.
+                # One-trip team loop runs on thread 0; the body may read the thread id.
                 map_header = "if (omp_get_thread_num() == 0)"
                 self.thread_zero_blocks[node.map] = omp_nowait(sdfg, state_dfg, node)
             result.write(map_header, cfg, state_id, node)
@@ -5219,12 +4924,7 @@ class ExperimentalCPUCodeGen(CPUCodeGen):
                         unroll_pragma += f" {node.map.unroll_factor}"
                     result.write(unroll_pragma, cfg, state_id, node)
 
-                # Determine whether this loop will be immediately preceded by an OpenMP directive.
-                # CPU_Multicore / CPU_Persistent emit the pragma in map_header above. A Sequential
-                # map emits ``#pragma omp simd`` here, before its innermost loop, exactly when
-                # ``MarkSIMDMaps`` marked it -- the pass owns the safety analysis, this renders its
-                # verdict. One write site, because the pragma must sit immediately before the
-                # ``for``, and only once: a second one has no loop after it ("loop nest expected").
+                # Emit simd only on the innermost sequential loop, immediately before its for.
                 will_have_openmp = node.map.schedule in (
                     dtypes.ScheduleType.CPU_Multicore,
                     dtypes.ScheduleType.CPU_Persistent,
@@ -5245,11 +4945,9 @@ class ExperimentalCPUCodeGen(CPUCodeGen):
 
                 init = "%s %s = %s" % (loop_ctypes[i], var, cpp.sym2cpp(begin))
                 if pragma is not None:
-                    # ``#pragma omp simd`` must immediately precede the ``for``; ``None`` means
-                    # ``MarkSIMDMaps`` did not mark this map.
                     result.write(pragma, cfg, state_id, node)
                 bound = cpp.sym2cpp(end + 1)
-                # A range is integral: a ``pow`` bound would compare as floating point, which OpenMP rejects
+                # OpenMP rejects floating-point loop bounds from pow.
                 if symbolic.has_symbolic_power(end):
                     cast = f"({loop_ctypes[i]})" if cpf_lowering.standalone_c() else loop_ctypes[i]
                     bound = f"{cast}({bound})"
@@ -5270,8 +4968,7 @@ class ExperimentalCPUCodeGen(CPUCodeGen):
 
     @staticmethod
     def one_trip_in_team(node: nodes.MapEntry, in_persistent: bool, omp_reductions: list) -> bool:
-        """Whether a CPF unit renders this worksharing map as ``#pragma omp single``: one dimension of one trip, inside
-        a team, with no reduction clause to carry."""
+        """Whether a CPF worksharing map renders as thread 0's block inside a team."""
         if not (cpf_lowering.standalone() and in_persistent and not omp_reductions):
             return False
         if node.map.schedule != dtypes.ScheduleType.CPU_Multicore or len(node.map.range) != 1:
@@ -5325,8 +5022,7 @@ class ExperimentalCPUCodeGen(CPUCodeGen):
 
         result.write(outer_stream.getvalue())
 
-        # Drain the sequential accumulators the matching MapEntry hoisted: the loop nest is closed,
-        # so the register holds the final value and the single store lands here.
+        # Drain hoisted sequential accumulators with one store at loop close.
         if self._seq_accumulator_stack:
             for acc in self._seq_accumulator_stack.pop().values():
                 if acc["var"] != acc["target"]:
@@ -5336,8 +5032,7 @@ class ExperimentalCPUCodeGen(CPUCodeGen):
         if self.map_scope_braced.pop(self.map_scope_key(cfg, state_id, state_dfg, map_node), True):
             callsite_stream.write("}", cfg, state_id, node)
 
-        # Pop the OMP-reduction scope frame the matching MapEntry pushed -- only a parallel one does: a sequential
-        # map inside a range-private nested SDFG would otherwise pop the nest's frame.
+        # Pop only parallel/team frames; nested sequential maps must not pop the outer frame.
         if map_node.map.schedule in (dtypes.ScheduleType.CPU_Multicore, dtypes.ScheduleType.CPU_Persistent):
             for name in self._omp_reduction_scope_stack.pop():
                 alias = self._frame.reduction_aliases.pop((sdfg.cfg_id, name), None)
@@ -5346,7 +5041,7 @@ class ExperimentalCPUCodeGen(CPUCodeGen):
 
     @staticmethod
     def map_scope_key(cfg: ControlFlowRegion, state_id: int, state_dfg: SDFGState, entry: nodes.MapEntry) -> tuple:
-        """Key pairing a MapExit with its MapEntry. Supports an entry and exit that hold distinct Map copies."""
+        """Key pairing a MapExit with its MapEntry, even across distinct Map copies."""
         return (cfg.cfg_id, state_id, state_dfg.node_id(entry))
 
 

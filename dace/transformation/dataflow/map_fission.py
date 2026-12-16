@@ -557,7 +557,7 @@ class MapFission(transformation.SingleStateTransformation):
                         for e in graph.edges_by_connector(self.nested_sdfg, s):
                             if any(p in e.data.free_symbols for p in map_node.map.params):
                                 return False
-                    if any(p in cond.get_free_symbols() for p in map_node.map.params):
+                    if any(p in cond.get_free_symbols() for p in inner_params):
                         return False
             # Reject if any interstate edge inside the nested SDFG has an
             # assignment that depends on the map iterator, either directly or

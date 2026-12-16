@@ -359,8 +359,7 @@ class Hoister:
         # Only the SDFG's first block gains a state before it, and only once
         if not befores and (region is not self.sdfg or (isinstance(block, SDFGState) and block.is_empty())):
             return 0
-        # Only a state passes: a loop or conditional keeps the assignments after it (a loop's final values, a
-        # recurrence step), which loop distribution, scan recognition and the array facts read in place
+        # Only a state passes: a loop or conditional keeps the assignments after it (final values, recurrence steps)
         if not isinstance(block, SDFGState) or exits_early(block):
             return 0
         after = region.out_edges(block)[0].data
