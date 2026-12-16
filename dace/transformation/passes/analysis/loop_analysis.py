@@ -121,18 +121,27 @@ def loop_signature(loop: LoopRegion) -> str:
 def mark_known_parallel(loop: LoopRegion, conflict_free: Iterable[str] = ()) -> None:
     """Records that ``loop``'s iterations are independent as it stands now, and that its writes to the
     ``conflict_free`` containers never collide under its current header."""
-    loop.known_parallel = True
     loop.known_parallel_signature = loop_signature(loop)
     names = sorted(set(conflict_free))
     if names:
-        loop.conflict_free_writes = names
-        loop.conflict_free_header = loop_header_signature(loop)
+        record_conflict_free_writes(loop, names)
+
+
+def record_conflict_free_writes(loop: LoopRegion, names: Iterable[str]) -> None:
+    """Records that ``loop``'s writes to ``names`` never collide under its current header (none: forgets it)."""
+    loop.conflict_free_writes = sorted(set(names))
+    loop.conflict_free_header = loop_header_signature(loop) if loop.conflict_free_writes else ""
+
+
+def forget_known_parallel(loop: LoopRegion) -> None:
+    """Drops the known-parallel mark of ``loop`` (its conflict-free writes stay)."""
+    loop.known_parallel_signature = None
 
 
 def is_known_parallel(loop: LoopRegion) -> bool:
     """Whether ``loop`` is known-parallel and unchanged since it was marked: a pass that rewrites its body or header
     (an interchange swapping headers, a WCR turned into an explicit update) leaves it to the dependence test."""
-    return loop.known_parallel and loop.known_parallel_signature == loop_signature(loop)
+    return loop.known_parallel_signature is not None and loop.known_parallel_signature == loop_signature(loop)
 
 
 def conflict_free_writes(loop: LoopRegion) -> frozenset[str]:

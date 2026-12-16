@@ -8,7 +8,7 @@ from collections.abc import Iterator
 
 import dace
 from dace import SDFG, data, dtypes, properties, subsets, symbolic
-from dace.libraries.standard.nodes.sync import Sync, SyncScope
+from dace.libraries.standard.nodes.sync import Sync, SyncScope, has_grid_sync
 from dace.optionals import required
 from dace.ordered import OrderedSet
 from dace.sdfg import nodes, propagation
@@ -362,7 +362,8 @@ class NestedGPUDeviceMapLowering(ppl.Pass):
     def lower_persistent(self, state: SDFGState, kernel: nodes.MapEntry) -> int:
         """Lower the ``GPU_Device`` maps and the grid barriers of the persistent kernel ``kernel``; returns how many
         maps."""
-        if kernel.map.gpu_grid_syncs_lowered:
+        # Lowered already: its grid barriers are Sync nodes
+        if has_grid_sync(state, kernel):
             return 0
         kernel_exit = state.exit_node(kernel)
         inside = list(state.all_nodes_between(kernel, kernel_exit))
@@ -380,7 +381,6 @@ class NestedGPUDeviceMapLowering(ppl.Pass):
             raise NotImplementedError(f"The persistent kernel {kernel.map.label} has device maps nested in others")
 
         self.synchronize(body, id_state, ids)
-        kernel.map.gpu_grid_syncs_lowered = True
         return lowered
 
     def add_grid_position(self, body: SDFG) -> tuple[SDFGState, dict[str, str]]:

@@ -507,7 +507,7 @@ def merge_adjacent(cfg: ControlFlowRegion, first: LoopRegion, second: LoopRegion
         new_end_excl = sympy.Max(adjacent, new_end_excl)
     first.loop_condition = dace.properties.CodeBlock(f"{var} < ({symbolic.symstr(new_end_excl)})")
     # Independent within each range says nothing across them (``A[i + K] = A[i]`` over ``[0, K)`` and ``[K, 2K)``).
-    first.known_parallel = False
+    loop_analysis.forget_known_parallel(first)
 
     out_edges = list(cfg.out_edges(second))
     cfg.remove_node(second)  # also drops the ``first -> second`` link edge

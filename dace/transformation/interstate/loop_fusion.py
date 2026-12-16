@@ -197,13 +197,11 @@ class LoopFusion(transformation.MultiStateTransformation):
         conflict_free = (free1 - set(acc2[1])) | (free2 - set(acc1[1]))
         self._merge(sdfg, graph, first, second)
         self._contract_localized_intermediates(sdfg, first)
-        first.known_parallel = False
-        first.conflict_free_writes = []
+        loop_analysis.forget_known_parallel(first)
         if keeps_parallel:
             loop_analysis.mark_known_parallel(first, conflict_free)
-        elif conflict_free:
-            first.conflict_free_writes = sorted(conflict_free)
-            first.conflict_free_header = loop_analysis.loop_header_signature(first)
+        else:
+            loop_analysis.record_conflict_free_writes(first, conflict_free)
 
     # legality kernel (shared source of truth; the FuseScopes pass calls this transformation)
 

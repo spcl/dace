@@ -2685,7 +2685,7 @@ def movable(match: AdjacencyScatter) -> bool:
     slot, sdfg = match.slot, match.state.sdfg
     loops = [slot, *match.entity]
     if (
-        any(loop.inverted or loop.known_parallel for loop in loops)
+        any(loop.inverted or loop_analysis.is_known_parallel(loop) for loop in loops)
         or len({l.update_before_condition for l in loops}) > 1
     ):
         return False

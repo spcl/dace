@@ -8,7 +8,7 @@ import numpy as np
 import pytest
 
 import dace
-from dace.libraries.standard.nodes.sync import Sync, SyncScope
+from dace.libraries.standard.nodes.sync import Sync, SyncScope, has_grid_sync
 from dace.sdfg.state import ConditionalBlock, StateSubgraphView
 from dace.transformation import helpers
 from dace.transformation.passes.lower_nested_gpu_device_maps import NestedGPUDeviceMapLowering
@@ -577,11 +577,19 @@ def strided_map(sdfg: dace.SDFG) -> dace.nodes.MapEntry:
     )
 
 
+def test_a_lowered_persistent_kernel_is_not_lowered_again():
+    """Its grid barriers are Sync nodes, which is how the pass knows it lowered the kernel."""
+    sdfg = persistent_kernel(False)
+    assert lower(sdfg) == 1
+    assert lower(sdfg) is None
+
+
 @pytest.mark.parametrize("tiled", [False, True])
 def test_a_device_map_of_a_persistent_kernel_becomes_a_grid_stride_loop(tiled: bool):
     sdfg = persistent_kernel(tiled)
     assert lower(sdfg) == 1
-    assert kernel_of(sdfg).map.gpu_grid_syncs_lowered
+    kernel = kernel_of(sdfg)
+    assert has_grid_sync(next(s for s in sdfg.states() if kernel in s.nodes()), kernel)
     loop = strided_map(sdfg)
     assert loop.map.schedule == dace.dtypes.ScheduleType.Sequential
     first, _, step = loop.map.range[0]
@@ -706,5 +714,6 @@ if __name__ == "__main__":
     test_the_flattened_kernel_computes_both_indices()
     for tiled in [False, True]:
         test_a_device_map_of_a_persistent_kernel_becomes_a_grid_stride_loop(tiled)
+    test_a_lowered_persistent_kernel_is_not_lowered_again()
     test_a_persistent_kernel_writes_global_memory_outside_its_maps_from_one_thread()
     test_a_thread_block_map_with_a_dynamic_range_runs_in_each_thread_of_a_thread_strided_loop()

@@ -67,11 +67,25 @@ def lowered(program) -> tuple[dace.SDFG, list[LoopRegion]]:
 def test_a_lowered_map_is_known_parallel_and_lifts_without_a_dependence_test():
     """``B[idx[i]]`` is a scatter no dependence test clears; the map it came from says it is independent."""
     sdfg, loops = lowered(permute)
-    assert len(loops) == 1 and loops[0].known_parallel and "B" in loop_analysis.conflict_free_writes(loops[0])
+    assert (
+        len(loops) == 1
+        and loop_analysis.is_known_parallel(loops[0])
+        and "B" in loop_analysis.conflict_free_writes(loops[0])
+    )
     assert LoopToMap.can_be_applied_to(loops[0].sdfg, loop=loops[0])
-    loops[0].known_parallel = False
-    loops[0].conflict_free_writes = []
+    loop_analysis.forget_known_parallel(loops[0])
+    loop_analysis.record_conflict_free_writes(loops[0], ())
     assert not LoopToMap.can_be_applied_to(loops[0].sdfg, loop=loops[0])
+
+
+def test_the_known_parallel_mark_is_an_analysis_cache_not_ir():
+    sdfg, loops = lowered(permute)
+    assert loop_analysis.is_known_parallel(loops[0])
+    serialized = loops[0].to_json()
+    assert (
+        not {"known_parallel", "known_parallel_signature", "conflict_free_writes", "conflict_free_header"}
+        & serialized["attributes"].keys()
+    )
 
 
 # Reproducer: Known-parallel loops: the signature is the header plus the elements one iteration touches... (b38615fa87)
@@ -83,7 +97,7 @@ def test_a_known_parallel_loop_over_a_small_symbol_is_still_mapped():
     options = {"keep_small_loops_sequential": True}
     assert len(loops) == 1 and loop_analysis.is_known_parallel(loops[0])
     assert LoopToMap.can_be_applied_to(loops[0].sdfg, options=options, loop=loops[0])
-    loops[0].known_parallel = False
+    loop_analysis.forget_known_parallel(loops[0])
     assert not LoopToMap.can_be_applied_to(loops[0].sdfg, options=options, loop=loops[0])
 
 
@@ -119,7 +133,7 @@ def test_fusing_two_known_parallel_loops_at_the_same_point_stays_known_parallel(
     sdfg, loops = lowered(same_point)
     fuse(sdfg, *sorted(loops, key=lambda loop: loop.parent_graph.node_id(loop)))
     fused = [r for r in sdfg.all_control_flow_regions() if isinstance(r, LoopRegion)]
-    assert len(fused) == 1 and fused[0].known_parallel
+    assert len(fused) == 1 and loop_analysis.is_known_parallel(fused[0])
     n = 16
     A, B, C = np.random.rand(n), np.zeros(n), np.zeros(n)
     sdfg(A=A, B=B, C=C, N=n)
@@ -129,10 +143,10 @@ def test_fusing_two_known_parallel_loops_at_the_same_point_stays_known_parallel(
 def test_fusing_a_read_behind_carries_a_dependence_and_drops_the_mark():
     """``C[i] = B[i - 1]`` after ``B[i] = ...``: legal to fuse, but iteration ``i`` now reads ``i - 1``'s write."""
     sdfg, loops = lowered(read_behind)
-    assert all(loop.known_parallel for loop in loops)
+    assert all(loop_analysis.is_known_parallel(loop) for loop in loops)
     fuse(sdfg, *sorted(loops, key=lambda loop: loop.parent_graph.node_id(loop)))
     fused = [r for r in sdfg.all_control_flow_regions() if isinstance(r, LoopRegion)]
-    assert len(fused) == 1 and not fused[0].known_parallel
+    assert len(fused) == 1 and fused[0].known_parallel_signature is None
     n = 16
     A, B, C = np.random.rand(n), np.zeros(n), np.zeros(n)
     sdfg(A=A, B=B, C=C, N=n)
@@ -144,7 +158,7 @@ def test_fusing_a_read_behind_carries_a_dependence_and_drops_the_mark():
 def test_a_known_parallel_loop_does_not_fuse_with_a_sequential_one():
     sdfg, loops = lowered(same_point)
     first, second = sorted(loops, key=lambda loop: loop.parent_graph.node_id(loop))
-    second.known_parallel = False
+    loop_analysis.forget_known_parallel(second)
     second.pinned_by = "a test pin"
     instance = LoopFusion()
     graph = first.parent_graph
@@ -160,16 +174,16 @@ def test_a_known_parallel_loop_fuses_with_a_provably_parallel_one_which_becomes_
     known-parallel loops."""
     sdfg, loops = lowered(same_point)
     first, second = sorted(loops, key=lambda loop: loop.parent_graph.node_id(loop))
-    second.known_parallel = False
+    loop_analysis.forget_known_parallel(second)
     fuse(sdfg, first, second)
     fused = [r for r in sdfg.all_control_flow_regions() if isinstance(r, LoopRegion)]
-    assert len(fused) == 1 and fused[0].known_parallel
+    assert len(fused) == 1 and loop_analysis.is_known_parallel(fused[0])
 
 
 def test_mixing_is_allowed_when_the_option_is_off():
     sdfg, loops = lowered(same_point)
     first, second = sorted(loops, key=lambda loop: loop.parent_graph.node_id(loop))
-    second.known_parallel = False
+    loop_analysis.forget_known_parallel(second)
     second.pinned_by = "a test pin"
     instance = LoopFusion()
     instance.dont_mix_known_parallel = False
@@ -181,7 +195,7 @@ def test_mixing_is_allowed_when_the_option_is_off():
     assert instance.can_be_applied(graph, 0, sdfg)
     instance.apply(graph, sdfg)
     fused = [r for r in sdfg.all_control_flow_regions() if isinstance(r, LoopRegion)]
-    assert len(fused) == 1 and not fused[0].known_parallel
+    assert len(fused) == 1 and fused[0].known_parallel_signature is None
 
 
 def test_adjacent_halves_fuse_side_by_side_once_normalized_and_stay_known_parallel():
@@ -192,7 +206,7 @@ def test_adjacent_halves_fuse_side_by_side_once_normalized_and_stay_known_parall
     loops = sorted(loops, key=lambda loop: loop.parent_graph.node_id(loop))
     fuse(sdfg, *loops)
     fused = [r for r in sdfg.all_control_flow_regions() if isinstance(r, LoopRegion)]
-    assert len(fused) == 1 and fused[0].known_parallel
+    assert len(fused) == 1 and loop_analysis.is_known_parallel(fused[0])
     n = 8
     A = np.random.rand(3 * n)
     ref = A.copy()
@@ -353,6 +367,7 @@ if __name__ == "__main__":
     test_a_lowered_map_is_known_parallel_and_lifts_without_a_dependence_test()
     test_a_known_parallel_loop_over_a_small_symbol_is_still_mapped()
     test_a_rewritten_body_keeps_the_conflict_free_writes_and_a_new_header_drops_both_marks()
+    test_the_known_parallel_mark_is_an_analysis_cache_not_ir()
     test_fusing_two_known_parallel_loops_at_the_same_point_stays_known_parallel()
     test_fusing_a_read_behind_carries_a_dependence_and_drops_the_mark()
     test_a_known_parallel_loop_does_not_fuse_with_a_sequential_one()
