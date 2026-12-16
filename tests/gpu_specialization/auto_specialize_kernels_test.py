@@ -64,6 +64,15 @@ def column_sum(a: dace.float64[NPROMA, NLEV], s: dace.float64[NLEV]):
         s[jk] += a[jc, jk]
 
 
+@dace.program
+def masked_update(a: dace.float64[NPROMA], b: dace.float64[NPROMA], c: dace.float64[NPROMA]):
+    for jc in range(NPROMA):
+        if c[jc] < 0.0:
+            b[jc] = c[jc] * c[jc]
+        else:
+            a[jc] = c[jc]
+
+
 def offloaded(program, name: str) -> dace.SDFG:
     sdfg = program.to_sdfg(simplify=True)
     sdfg.name = name
@@ -136,6 +145,28 @@ def test_finalize_vectorizes_by_default_and_the_switch_turns_it_off():
         assert strided and set(strided) == {step}, (enabled, strided)
 
 
+def test_a_masked_store_stays_ordered_after_the_copy_of_its_destination():
+    # Reproducer: the vectorizer made a masked store of ``b = c < 0 ? c * c : b`` and dropped the read of ``b``, which
+    # left the nested kernel an input with no reader and InlineSDFG refused it (tsvc s1161, f3f92e47ca).
+    sdfg = masked_update.to_sdfg(simplify=True)
+    sdfg.name = "auto_masked_update"
+    canonicalize(sdfg, target="gpu")
+    # GPUTransformSDFG copies ``b`` to the device in the kernel's state
+    sdfg.apply_gpu_transformations()
+    finalize_for_target(sdfg, "gpu")
+    assert kernel_steps(sdfg) == [2]
+    state, kernel = next(
+        (state, node)
+        for node, state in sdfg.all_nodes_recursive()
+        if isinstance(node, dace.nodes.MapEntry) and node.map.schedule == dace.ScheduleType.GPU_Device
+    )
+    copies_in = [
+        n for n in state.data_nodes() if n.data == "b_gpu" and any(e.data.data == "b" for e in state.in_edges(n))
+    ]
+    assert copies_in and all(kernel in state.bfs_nodes(n) for n in copies_in)
+    sdfg.validate()
+
+
 @pytest.mark.gpu
 @pytest.mark.parametrize("dtype", [dace.float64, dace.float32, dace.float16], ids=lambda t: t.to_string())
 def test_a_vectorized_zekin_computes_what_numpy_does(dtype):
@@ -164,5 +195,6 @@ if __name__ == "__main__":
     test_a_kernel_out_of_scope_is_unchanged_and_reported(column_sum, "write-conflict-resolved output s")
     test_a_coarsened_kernel_is_reported()
     test_finalize_vectorizes_by_default_and_the_switch_turns_it_off()
+    test_a_masked_store_stays_ordered_after_the_copy_of_its_destination()
     for t in (dace.float64, dace.float32, dace.float16):
         test_a_vectorized_zekin_computes_what_numpy_does(t)

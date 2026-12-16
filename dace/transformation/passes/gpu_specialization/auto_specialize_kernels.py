@@ -35,7 +35,7 @@ from typing import Any
 
 from ordered_set import OrderedSet
 
-from dace import SDFG, SDFGState, dtypes, properties, symbolic
+from dace import SDFG, Memlet, SDFGState, dtypes, properties, symbolic
 from dace.sdfg import nodes
 from dace.sdfg.state import ConditionalBlock
 from dace.subsets import as_range
@@ -182,4 +182,22 @@ def vectorize(state: SDFGState, kernel: nodes.MapEntry, width: int, key: str) ->
             f"AutoSpecializeKernels did not vectorize {key} at {width} elements per thread, though it passed the "
             f"scope test."
         )
+    order_unread_inputs(state, nested)
     sdfg_nesting.InlineSDFG.apply_to(state.sdfg, nested_sdfg=nested, save=False)
+
+
+def order_unread_inputs(state: SDFGState, nested: nodes.NestedSDFG) -> None:
+    """Turn each input of ``nested`` its body no longer reads into an ordering edge. A masked store the vectorizer
+    made of a self-blend (``b = c ? v : b``) drops the read of ``b`` but still keeps the lanes it leaves at the value
+    the outer writers stored, so the body stays ordered after them."""
+    read = nested.sdfg.read_and_write_sets()[0]
+    for conn in [conn for conn in nested.in_connectors if conn not in read]:
+        edge = next(state.in_edges_by_connector(nested, conn))
+        if not isinstance(edge.src, nodes.AccessNode):
+            raise NotImplementedError(
+                f"AutoSpecializeKernels: the vectorized kernel {nested.label} no longer reads {conn}, which reaches it "
+                f"through {edge.src} and not an access node: ordering it after the writers of {conn} is unsupported."
+            )
+        state.remove_edge(edge)
+        nested.remove_in_connector(conn)
+        state.add_nedge(edge.src, nested, Memlet())
