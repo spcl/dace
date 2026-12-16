@@ -1,38 +1,14 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
 """How CPF spells the functions the DaCe runtime headers normally provide.
 
-CPF (canonical parallel form) emits C++ -- or C23, which is the same semantics in a language
-with no templates and no overloading -- that builds against a bare host compiler: no
-``-I dace/runtime/include``, no ``libdace``. Every function the ordinary code generators reach for
-therefore has to be re-expressed, and there are four ways to do it:
+CPF emits standalone C++ or C23 without DaCe headers. Lowerings have four lanes:
+``STD_RENAMES`` rename to the standard library, ``REWRITES`` replace a call by an
+expression, ``INLINE_DEFINITIONS`` emit definitions only when called, and
+``C_REWRITTEN_IN_NATIVE_CODE`` rewrites C call sites that need argument types or a
+predicate. Names absent from all lanes are refused by :func:`lowering_for`.
 
-``STD_RENAMES``
-    The C++ standard library has the same function under a different name. A pure rename.
-
-``REWRITES``
-    No standard function exists, but the operation is a short expression over its arguments. The
-    call site is replaced by that expression, so nothing has to be declared.
-
-``INLINE_DEFINITIONS``
-    Neither of the above: the operation needs a real function (it is recursive, generic over
-    signedness, or simply too long to inline at every use). CPF emits the definition once, at the
-    top of the translation unit, and only for the helpers that translation unit actually calls.
-
-``C_REWRITTEN_IN_NATIVE_CODE``
-    C only: the C answer needs a type or a predicate only the CALL SITE has, so the call site is
-    rewritten. The scans, the scan identities and the duplicate check need the element types the
-    call site names, and each becomes a call to a function typed for them; the find-first takes a
-    predicate, which is a C++ lambda and in C becomes a function of its own. Every entry here is a
-    C++ helper whose C answer is a rewrite rather than a definition, which is what lets the anti-rot
-    tests still demand an answer for each one.
-
-This module is deliberately a LEAF: it imports nothing from ``dace`` but the leaves :mod:`dace.optionals`
-and :mod:`dace.tile_functions`. ``dace.symbolic`` (which
-imports no code generator) and ``dace.codegen.cppunparse`` both consume it, and a shared table is
-what keeps the two printers from drifting -- the same expression reaching C++ through a memlet
-subset and through a tasklet body must produce the same text.
-
-Names absent from all three tables are NOT silently passed through: see :func:`lowering_for`.
+This module is a leaf shared by ``dace.symbolic`` and ``dace.codegen.cppunparse`` so
+both printers spell the same expressions alike.
 """
 
 import contextlib
@@ -55,36 +31,19 @@ from dace.optionals import required
 class Dialect(enum.Enum):
     """Which C++ vocabulary a printer may emit.
 
-    An enum rather than a boolean, for two reasons that both cost correctness otherwise.
-
-    The printers below are memoized (``symstr`` and ``_sym2cpp`` are both ``lru_cache``d), so the
-    dialect MUST reach the cache key: a mode read from configuration inside a printer would let a
-    ``RUNTIME`` call warm the cache and a later ``STANDALONE`` call read that entry back, emitting
-    ``dace::math::pow`` into a translation unit that never includes the header. Passing the dialect
-    as an argument is what puts it in the key.
-
-    And a boolean fourth argument sits next to ``cpp_mode``, which is also a boolean: transposing
-    the two at one call site is a silent behaviour change that no type checker would see. A
-    ``Dialect`` cannot be mistaken for ``cpp_mode``.
+    An enum rather than a boolean so it enters memoized cache keys and cannot be confused
+    with ``cpp_mode``.
     """
 
     #: The DaCe runtime headers are available; emit ``dace::`` names as usual.
     RUNTIME = "runtime"
     #: No DaCe headers; emit only the C++ standard library and CPF's own inline definitions.
     STANDALONE = "standalone"
-    #: No DaCe headers and no C++ either: one C23 translation unit. The C standard library is not
-    #: type-generic and has no templates, so a helper is a set of typed ``static inline`` functions
-    #: (see :data:`C_INLINE_DEFINITIONS`). The printer resolves the argument types and calls the one
-    #: for their type by name; the unit defines no macro.
+    #: No DaCe headers and no C++ either: one C23 translation unit with typed static inline helpers and no
+    #: macros (see :data:`C_INLINE_DEFINITIONS`).
     STANDALONE_C = "standalone_c"
-    #: No DaCe headers, one HIP translation unit holding both the host code and the kernels.
-    #: C++ like :attr:`STANDALONE`, so every host-side helper and lowering it has applies here
-    #: too; what it adds is the device vocabulary.
-    #:
-    #: The unit may include the ROCm toolkit's own headers -- ``hip_runtime.h`` and hipCUB --
-    #: on the same footing as ``<math.h>`` and OpenMP on the host: they ship WITH the compiler
-    #: that builds the unit, so requiring them adds no dependency a caller did not already have
-    #: by choosing to compile for a GPU. What stays banned is ``dace/``, which does not.
+    #: No DaCe headers, one HIP translation unit carrying host code and kernels. It may include the ROCm
+    #: toolkit headers (``hip_runtime.h``, hipCUB); DaCe headers remain banned.
     STANDALONE_HIP = "standalone_hip"
     #: :attr:`STANDALONE_HIP` for NVIDIA: the same unit through the same device path, built by nvcc.
     #: Only the spelling tables and the toolkit headers (``cuda_runtime.h``, CUB) differ.
@@ -93,15 +52,8 @@ class Dialect(enum.Enum):
 
 #: The dialect a printer uses when its caller names none. Set only through :func:`dialect_scope`.
 #:
-#: An AMBIENT default exists because the dialect has to reach hundreds of ``sym2cpp`` call sites --
-#: every memlet subset, every allocation extent, every loop bound -- spread over the code
-#: generators. Threading a parameter through all of them would be a large diff whose every line is
-#: identical, and one missed site emits a ``dace::`` name into a standalone unit.
-#:
-#: This does NOT reintroduce the memoization hazard the :class:`Dialect` docstring describes. The
-#: ambient value is resolved by the OUTERMOST wrapper (``sym2cpp``, ``symstr``) and passed to the
-#: memoized inner function as an ordinary argument, so it is still part of the cache key. Nothing
-#: inside a cached function reads it.
+#: Threading this through every ``sym2cpp`` call site would be a large diff; the ambient value is
+#: resolved by the outermost wrapper and passed as an argument, so nothing memoized reads it.
 _active_dialect: Dialect = Dialect.RUNTIME
 
 
@@ -112,11 +64,7 @@ def active_dialect() -> Dialect:
 
 @contextlib.contextmanager
 def dialect_scope(dialect: Dialect):
-    """Make ``dialect`` the ambient default for the duration of the block.
-
-    Restores the previous value on the way out, exception or not -- a code generation that raises
-    must not leave every later ``sym2cpp`` in the process emitting standalone text.
-    """
+    """Make ``dialect`` the ambient default for the block, restoring the previous value on exit."""
     global _active_dialect
     previous = _active_dialect
     _active_dialect = dialect
@@ -126,9 +74,7 @@ def dialect_scope(dialect: Dialect):
         _active_dialect = previous
 
 
-#: The dialects that emit a self-contained translation unit. Everything CPF refuses -- device
-#: code, a state struct, an external buffer handshake -- it refuses for both of them, so the many
-#: call sites that ask "is this an CPF rendering" ask through :func:`standalone`.
+#: The dialects that emit a self-contained translation unit, C++ or C.
 STANDALONE_DIALECTS = frozenset(
     {Dialect.STANDALONE, Dialect.STANDALONE_C, Dialect.STANDALONE_HIP, Dialect.STANDALONE_CUDA}
 )
@@ -137,9 +83,7 @@ STANDALONE_DIALECTS = frozenset(
 #: storages and schedules, and emits both the host code and the kernels into the one unit.
 DEVICE_DIALECTS = frozenset({Dialect.STANDALONE_HIP, Dialect.STANDALONE_CUDA})
 
-#: The ``compiler.cuda.backend`` each device dialect generates for. The generator prefixes runtime
-#: calls with the backend (``cudaStreamSynchronize``), and the default backend is the machine's, so
-#: a HIP unit rendered on an NVIDIA box called CUDA functions it never declares.
+#: The ``compiler.cuda.backend`` each device dialect generates for.
 DEVICE_BACKENDS: dict[Dialect, str] = {Dialect.STANDALONE_HIP: "hip", Dialect.STANDALONE_CUDA: "cuda"}
 
 
@@ -154,18 +98,14 @@ def device() -> bool:
 
 
 def standalone_c() -> bool:
-    """Whether the ambient dialect is :attr:`Dialect.STANDALONE_C`.
-
-    Separate from :func:`standalone` because the two answer different questions: "may I name a
-    DaCe runtime symbol" (no, for both) versus "may I write C++" (no, only for this one).
-    """
+    """Whether the ambient dialect is :attr:`Dialect.STANDALONE_C`: no DaCe headers and no C++."""
     return _active_dialect is Dialect.STANDALONE_C
 
 
 def dereferenced_out_parameter(sdfg: Any, desc: Any) -> bool:
-    """Whether a C unit reads and writes ``desc`` of ``sdfg`` as ``*p``, not ``p[0]``: the one value a nested SDFG
-    writes back through a pointer. C has no reference, so the written scalar stays the length-1 array
-    ``PromoteScalarOutputsToArrays`` made it, and ``p[0]`` reads as an array where there is one value."""
+    """Whether a C unit reads and writes ``desc`` of ``sdfg`` as ``*p``, not ``p[0]``: the one value a
+    nested SDFG writes back through a pointer.
+    """
     from dace import data
 
     return (
@@ -177,26 +117,16 @@ def dereferenced_out_parameter(sdfg: Any, desc: Any) -> bool:
     )
 
 
-#: Node GUID -> ``(origin GUID, description)`` of the library node it came from, for the rendering
-#: in progress. Set only through :func:`provenance_scope`.
-#:
-#: A pure expansion replaces ``Gemm`` with a loop nest, and the loop nest does not say it was a
-#: matrix product. CPF restores that: the description is recorded when the node is expanded and
-#: written as a comment where the expansion's code is emitted. Keyed by GUID rather than by node
-#: object because the code generator runs its own lowering (inlining, copy lifting) between the
-#: expansion and the emission.
-#:
-#: Ambient for the same reason the dialect is: the emission points are inside the code generators,
-#: several call layers below anything that knows an expansion happened. Nothing memoized reads it.
+#: Node GUID -> ``(origin GUID, description)`` of the library node it came from. Set only through
+#: :func:`provenance_scope`; keyed by GUID because codegen transforms nodes before emission.
 _provenance: dict[str, tuple[str, str]] = {}
 
 
 def describe(guid: str) -> tuple[str, str] | None:
-    """``(origin, description)`` for the library node that produced ``guid``, if CPF recorded one.
+    """``(origin, description)`` for the library node that produced ``guid``, if recorded.
 
-    ``origin`` is the GUID of the library node itself. The emitter dedupes on it rather than on the
-    description text: two separate ``Gemm`` nodes in one program are two things worth commenting,
-    while the forty tasklets of one expansion are one.
+    The emitter dedupes on ``origin`` so separate nodes are commented, while one expansion's
+    tasklets are not.
     """
     return _provenance.get(guid)
 
@@ -214,8 +144,7 @@ class HintDetail(enum.Enum):
 
 
 class LoopClass(enum.Enum):
-    """The class a loop comment opens with. Every pass that writes a comment and every reader of one (the kinds
-    rendering, the header, the contract legend) goes through this enum, so no pass matches another's text."""
+    """The class a loop comment opens with, shared by every pass that writes or reads one."""
 
     PARALLEL = "parallel"
     SEQUENTIAL = "sequential"
@@ -231,9 +160,7 @@ class LoopClass(enum.Enum):
 
 
 class Reason(enum.Enum):
-    """The opening words of a comment's reason, for the reasons the renderers tell apart from the proof texts: what
-    the kinds rendering names, what the header lists apart or leaves out. A reason of any other opening is a proof
-    text and has no member."""
+    """The opening words of a comment's reason, matched by the renderers."""
 
     INDEPENDENT = "independent"
     REDUCTION = "reduction"
@@ -298,9 +225,8 @@ NOT_PARALLELIZED = "; not parallelized: "
 #: What takes the place of :data:`NOT_PARALLELIZED` on a proven-parallel loop that has no thread pragma but an ``omp
 #: simd`` one: its iterations run as vector lanes of one thread, so it is vectorized, followed by why it forks no team.
 VECTORIZED_ONLY = "; vectorized (omp simd), not thread-parallel: "
-#: What a GPU pass appends to the class line of a proven-parallel loop that renders as a plain ``for`` but whose
-#: iterations the threads of a kernel share out by index (a grid-stride or lane-strided loop), followed by how: the
-#: loop is run in parallel, so it takes no :data:`NOT_PARALLELIZED` note.
+#: What a GPU pass appends to the class line of a proven-parallel loop rendered as a plain ``for``
+#: but shared out over the kernel threads by index, followed by how.
 SPREAD_OVER_THREADS = "; spread over the GPU threads: "
 #: How a :data:`SPREAD_OVER_THREADS` note shares the loop out (the words that open it) -> its header legend row, as
 #: :data:`REASON_LEGEND`'s.
@@ -401,8 +327,7 @@ KIND_WORDS: tuple[tuple[str, str], ...] = (
     *((cls.prefix, cls.value) for cls in LoopClass if cls is not LoopClass.LIBRARY),
 )
 
-#: Lines an older hint carried under its class line, before the rendering's header (``cpf.CONTRACT_LINES``) took
-#: over saying what a class means; :func:`hint_comment` leaves them out of a hint stored with one.
+#: Legacy hint lines that :func:`hint_comment` omits because the rendering header explains classes.
 SETTLED_PARALLEL = "settled: proven, no need to re-check; focus: schedule, tiling, vectorization, fusion, data layout"
 OPEN_UNKNOWN = (
     "open: not proven either way; kept sequential to be safe, and may well be parallel -- a fact about the "
@@ -460,8 +385,9 @@ index_helpers_in_force = False
 
 
 def index_helpers() -> bool:
-    """Whether accesses go through ``<array>_idx`` / ``<array>_size`` helpers: always in-tree, in a standalone unit
-    only on request (``render(index_helpers=True)``)."""
+    """Whether accesses go through ``<array>_idx`` / ``<array>_size`` helpers: always in-tree, in a
+    standalone unit only on request (``render(index_helpers=True)``).
+    """
     return index_helpers_in_force or not standalone()
 
 
@@ -480,8 +406,7 @@ def index_helpers_scope(on: bool):
 #: Whether a rendering leaves out the DaCe runtime scaffolding (see :func:`no_boilerplate_scope`).
 no_boilerplate_in_force = False
 
-#: The dialects a rendering without boilerplate covers: host units since 1.0.6, device units since 1.0.5. A caller
-#: (HPCAgent-Bench) imports it to learn which targets have a lean form.
+#: Dialects a no-boilerplate rendering covers; callers import this to learn which targets have a lean form.
 NO_BOILERPLATE_DIALECTS = STANDALONE_DIALECTS
 
 
@@ -492,13 +417,8 @@ def no_boilerplate() -> bool:
 
 @contextlib.contextmanager
 def no_boilerplate_scope(on: bool):
-    """Render a form without the DaCe runtime scaffolding for the duration of the block.
-
-    The unit then has no "do not modify" banner and no persistent buffers: what the caller's workspace does not hold
-    is the entry's per-call allocation, so no static state outlives a call. A device unit also has no GPU context, no
-    stream variables (every launch, copy and wait is on the default stream, ``nullptr``), no state struct and no
-    ``__cpf_runkernel_*`` launchers (each kernel launches where the entry calls it); every device array the entry
-    allocates lives in the workspace, and the host entry and the kernels are one translation unit.
+    """Render without DaCe runtime scaffolding for the block: no banner or persistent buffers; for device
+    units also no GPU context, stream variables, state struct or runkernel launchers.
     """
     global no_boilerplate_in_force
     previous = no_boilerplate_in_force
@@ -558,16 +478,9 @@ def kind_line(hint: str) -> str | None:
 def hint_comment(hint: str | None, indent: str = "") -> str:
     """Render a ``specialization_hint`` as a comment block, or ``''`` when there is none.
 
-    A no-op outside a standalone rendering: the hint is a note to whoever reads the maximally
-    parallel form -- a specializing pass, or a person -- and the ordinary build has a target
-    already, so emitting it there would be noise in code nobody reads.
-
-    Under :attr:`HintDetail.KINDS` only the class is written (:func:`kind_line`: a ``sequential`` or ``unknown`` loop
-    keeps its reason), and a hint naming no class writes nothing.
-    Under :attr:`HintDetail.NONE` nothing is written.
-
-    Multi-line hints stay multi-line. The alternatives a hint describes are per-device and do not
-    read as one sentence: ``CPU: ... / GPU: ...`` is the shape, one line each.
+    Outside standalone renderings this is a no-op. ``KINDS`` writes only the class (with its
+    reason for sequential/unknown loops), ``NONE`` writes nothing, and multi-line hints stay
+    multi-line.
     """
     if not hint or not standalone() or _hint_detail is HintDetail.NONE:
         return ""
@@ -595,11 +508,8 @@ def provenance_scope(provenance: dict[str, tuple[str, str]]):
 
 @dataclasses.dataclass
 class WorkspaceRequest:
-    """The caller's workspace pair of the rendering in force (:func:`workspace_scope`), and the layout chosen for it.
-
-    The layout (a :class:`~dace.transformation.passes.workspace_carving.WorkspaceLayout`) is chosen once the arrays it
-    places are known: by the rendering for a host workspace, by the GPU generator after its own pipeline for a device
-    one, since that pipeline still adds and promotes device buffers. ``None`` until then, and when nothing is placed.
+    """The caller's workspace pair of the rendering in force (:func:`workspace_scope`) and its chosen
+    layout (or ``None`` until chosen or when nothing is placed).
     """
 
     workspace: str
@@ -635,9 +545,9 @@ def workspace_layout() -> Any:
 
 
 def workspace_slot(alloc_name: str, name: str | None, desc: Any, ctype: str) -> str | None:
-    """The statement pointing ``alloc_name`` at its slot of the workspace, for an array the layout placed under
-    ``name``; ``None`` for any other array. Matched on the descriptor too, so a nested SDFG's array of the same name
-    keeps its own allocation."""
+    """The statement pointing ``alloc_name`` at its slot of the workspace for an array placed under
+    ``name``; ``None`` otherwise. Matching the descriptor preserves nested SDFG allocations.
+    """
     layout = workspace_layout()
     offset = layout.offset(name, desc) if layout is not None else None
     if offset is None:
@@ -657,8 +567,9 @@ def carved_from_workspace(desc: Any) -> bool:
 
 
 def workspace_check() -> str:
-    """The entry's refusal of a workspace smaller than its layout needs (``Rendering.workspace_bytes``), before any
-    array points into it; ``''`` when nothing is placed."""
+    """The entry's refusal of a workspace smaller than its layout needs, before any array points into
+    it; ``''`` when nothing is placed.
+    """
     layout = workspace_layout()
     if layout is None or not layout.offsets:
         return ""
@@ -701,9 +612,7 @@ def persistent_static_desc(desc: Any) -> bool:
 
 
 #: Runtime function -> the ``std`` function with identical semantics and arity.
-#:
-#: ``ROUND`` is here rather than in :data:`REWRITES` because the runtime's ``ROUND`` is literally
-#: ``return round(value);`` -- both round half away from zero, so the rename is exact.
+#: ``ROUND`` is an exact rename because both round half away from zero.
 STD_RENAMES: dict[str, str] = {
     "Abs": "std::abs",
     "abs": "std::abs",
@@ -754,15 +663,9 @@ STD_RENAMES: dict[str, str] = {
 
 #: Runtime function -> ``(arity, format string over the printed arguments)``.
 #:
-#: Every replacement parenthesizes each argument and the whole result: these strings are spliced
-#: into a larger expression, and an unparenthesized ``a - b`` would rebind against a neighbouring
-#: operator. Each argument appears EXACTLY ONCE -- a template repeating ``{0}`` would duplicate
-#: whatever expression the caller printed, and anything needing its argument twice, or needing to
-#: name its argument's type, is an inline definition instead (see :data:`INLINE_DEFINITIONS`).
-#:
-#: ``reciprocal`` keeps the runtime's integer-division behaviour for an integer argument: the
-#: runtime is ``T(1) / a``, which for ``T = int`` truncates exactly as ``1 / (a)`` does here.
-#: ``Mod`` is SymPy's floored modulo, so it is ``py_mod``.
+#: Every replacement parenthesizes its arguments and result, and uses each argument exactly once.
+#: Anything needing an argument twice or naming its type is an inline definition.
+#: ``reciprocal`` keeps integer-division behavior (``T(1) / a``); ``Mod`` is the floored ``py_mod``.
 REWRITES: dict[str, tuple[int, str]] = {
     "reciprocal": (1, "(1 / ({0}))"),
     # A complex's components, of a real operand too (``.real()`` on a ``double`` does not compile);
@@ -788,32 +691,12 @@ REWRITES: dict[str, tuple[int, str]] = {
 
 #: Runtime function -> the C++ definition CPF emits for it.
 #:
-#: Emitted only when the translation unit calls the helper (see :func:`definitions_for`), so a
-#: kernel that never rounds up never carries an ``int_ceil``. Each is ``static`` so several CPF
-#: translation units can be compiled together, and templated so it works for whatever width the
-#: index arithmetic settled on. A helper needs a definition rather than a rewrite when it names its
-#: argument's type, uses an argument more than once, dispatches on integral-vs-floating, or writes
-#: through out-parameters.
-#:
-#: ``py_mod``/``ftn_modulo`` floor (``py_mod(-1, 5) == 4``); ``c_mod``/``ftn_mod`` truncate (``-1``).
-#:
-#: ``sign`` and ``heaviside`` are here rather than in :data:`REWRITES` for a dtype reason. The
-#: runtime's ``sign`` is ``T((T(0) < x) - (x < T(0)))``: the comparisons yield ``bool``, their
-#: difference is ``int``, and the cast back to ``T`` is what keeps ``sign(2.5)`` a ``double``.
-#: Written as a textual rewrite the cast has no ``T`` to name, so the result would decay to ``int``
-#: and a following ``sign(x) / 2`` would silently become integer division.
-#:
-#: ``cpp_divmod``, ``py_divmod``, ``np_modf`` and ``np_frexp`` return ``void`` and write through
-#: reference out-parameters -- they are statements, not expressions, so they only ever needed a
-#: definition.
-#:
-#: Every definition that CAN be evaluated at compile time is ``constexpr`` (never ``consteval``,
-#: which would forbid the runtime calls that are the normal case). ``np_modf`` and ``np_frexp`` are
-#: not: each reaches a standard function that is not ``constexpr``
-#: before C++23 for every instantiation. Marking those ``constexpr`` anyway is ill-formed with no
-#: diagnostic required, and it LOOKS fine -- GCC folds ``std::floor`` as a builtin and accepts it,
-#: while clang rejects the same code. Measured, not assumed; see the constexpr probes in
-#: ``tests/codegen/cpf/test_lowering_table.py``.
+#: Definitions are emitted only when called, are ``static``/templated, and are used when a rewrite
+#: cannot name, reuse or type-test an argument. ``py_mod``/``ftn_modulo`` floor; ``c_mod``/``ftn_mod``
+#: truncate. ``sign`` and ``heaviside`` need a cast back to ``T`` to avoid integer decay, while
+#: ``cpp_divmod``, ``py_divmod``, ``np_modf`` and ``np_frexp`` write through out-parameters.
+#: Definitions are ``constexpr`` where possible; ``np_modf`` and ``np_frexp`` are not because the
+#: standard functions they call are not ``constexpr`` before C++23.
 INLINE_DEFINITIONS: dict[str, str] = {
     "cpf_max": "template <typename T>\n"
     "static constexpr inline T cpf_max(const T& value) {\n"
@@ -855,10 +738,8 @@ INLINE_DEFINITIONS: dict[str, str] = {
     "static constexpr inline T heaviside(const T& value) {\n"
     "    return (value > T(0)) ? T(1) : T(0);\n"
     "}",
-    # ``ifloor`` is the UNARY floor-to-integer the tasklet printer emits for a floor division
-    # (``dace::math::ifloor(a / b)``), not the binary ``int_floor``. Integral input is already
-    # floored, so the runtime returns it unchanged -- and that identity case is why this is a
-    # definition and not a rewrite: ``(int)std::floor(x)`` on an int64 would truncate it to 32 bits.
+    # ``ifloor`` is the unary floor-to-integer tasklet helper; integral input is returned unchanged
+    # rather than narrowed through ``(int)floor(...)``.
     "ifloor": "template <typename T>\n"
     "static constexpr inline std::conditional_t<std::is_integral_v<T>, T, int> ifloor(const T& value) {\n"
     "    if constexpr (std::is_integral_v<T>) {\n"
@@ -878,10 +759,8 @@ INLINE_DEFINITIONS: dict[str, str] = {
     "                                                : std::numeric_limits<T>::lowest();\n"
     "}",
     # find-first
-    # An early-exit loop lifts to a ``FindFirst`` library node whose expansion calls the runtime's
-    # short-circuiting parallel search. CPF emits that search rather than unrolling it back into a
-    # sequential scan, for the same reason it emits the inscan form of a prefix sum: the cancelling
-    # parallel shape IS the rendering, and serializing it would answer a different question.
+    # An early-exit loop lifts to ``FindFirst``; CPF emits its parallel cancelling search rather than
+    # serializing it into a scan.
     "find_first_chunk": "#ifdef _OPENMP\n"
     "#include <omp.h>\n"
     "#endif\n"
@@ -1195,9 +1074,8 @@ INLINE_DEFINITIONS: dict[str, str] = {
     "}",
 }
 
-#: Per scan operation: the OpenMP reduction identifier and how ``a`` folds in ``x`` in C++ and in C, with
-#: ``{T}`` the accumulator type. ``min`` / ``max`` cast the input to ``{T}`` so the comparison happens where
-#: the fold does; in C they keep ``a`` on a tie or a NaN, the rule of :data:`C_MINMAX_CONDITIONS`.
+#: Per scan operation: OpenMP reduction identifier and fold over ``{a}``/``{x}`` for C++ and C, with
+#: ``{T}`` the accumulator type and min/max keeping ``a`` on a tie or NaN.
 SCAN_OPERATIONS: dict[str, tuple[str, str, str]] = {
     "sum": ("+", "{a} + {x}", "{a} + {x}"),
     "product": ("*", "{a} * {x}", "{a} * {x}"),
@@ -1216,19 +1094,9 @@ def blocked_scan_body(
     element_bytes: str | None = None,
 ) -> list[str]:
     """The body of one prefix scan over ``o[lo:hi]``: the tiled two-pass OpenMP scan of
-    ``dace::scan::detail::blocked_scan``.
-
-    One parallel region walks the range in tiles of ``team`` blocks of at most 512 KB each, so a block's second
-    pass re-reads it from cache. Per tile, each thread folds its block (vectorized), one barrier publishes the
-    totals (two banks alternate by tile, so no second barrier is needed), and each thread rescans its block from
-    the combined offset. The rescan is a ``simd inscan`` loop on x86-64 and a scalar loop elsewhere, where the
-    ``inscan`` loop measured slower. Inside a parallel region, or with one thread, it is the rescan alone.
-    ``ctype`` is the accumulator (seed) type. ``element`` is the scanned value at position ``{i}`` and ``store``
-    the statement run with the prefix ``acc`` at position ``{i}``: the defaults read ``f`` and write ``o``; a fused
-    producer or consumer replaces them (:mod:`~dace.transformation.passes.cpu_specialization.fuse_scan_chains`).
-    ``element_bytes`` is what one position reads from memory (the input's element size by default): a block holds
-    512 KB of it, so a producer reading three arrays gets a third of the elements per block.
-
+    ``dace::scan::detail::blocked_scan``. ``ctype`` is the accumulator type; ``element`` and
+    ``store`` are the scanned value and store at ``{i}``; ``element_bytes`` sizes what one
+    position reads from memory.
     """
     clause, cpp_step, c_step = SCAN_OPERATIONS[operation]
     step = c_step if c_dialect else cpp_step
@@ -1333,9 +1201,8 @@ def cpp_scan_definition(kind: str, operation: str) -> str:
 
 
 # prefix scans
-# The DaCe runtime provides these in ``dace/scan.hpp``, one function per (op, inclusive) pair because an
-# OpenMP reduction identifier cannot be a template parameter -- the operator has to be spelled into the
-# clause. CPF reproduces them, blocking included: the ``inscan`` loop alone is one thread.
+# The runtime provides one function per operation and direction because an OpenMP reduction identifier
+# cannot be a template parameter; CPF reproduces them including the blocked form.
 INLINE_DEFINITIONS.update(
     {
         f"scan_{kind}_{operation}": cpp_scan_definition(kind, operation)
@@ -1356,9 +1223,7 @@ REDUCE_OPERATIONS: dict[str, tuple[str, str, str]] = {
 }
 
 
-#: A complex sum or product reduces through a combiner it declares itself: OpenMP has no complex reduction, and C
-#: refuses a ``declare reduction`` of ``+`` / ``*`` over its predeclared ``_Complex`` types. Identifier, combining
-#: operator and identity, as the CPU code generator spells them.
+#: Complex sum/product reduction combiner: identifier, operator and identity.
 COMPLEX_REDUCE_COMBINERS: dict[str, tuple[str, str, int]] = {
     "sum": ("cpf_cadd", "+=", 0),
     "product": ("cpf_cmul", "*=", 1),
@@ -1368,13 +1233,10 @@ COMPLEX_REDUCE_COMBINERS: dict[str, tuple[str, str, int]] = {
 def reduce_body(
     operation: str, ctype: str, parallel: bool, c_dialect: bool, complex_initial: str = "", simd: bool = False
 ) -> list[str]:
-    """The body of one ``dace::reduce`` entry: fold ``count`` inputs ``stride`` apart into ``seed``, under an OpenMP
-    reduction unless it is the ``seq`` entry the expansion calls from inside a parallel scope. ``complex_initial``
-    spells the identity of a complex accumulator, which then reduces through a block-scope declared combiner.
-
-    ``simd`` adds the ``simd`` modifier (the ``seq`` entry gets ``omp simd`` alone) and a unit-stride copy of the loop.
-    A reduction clause lets the compiler reassociate the fold; without it a strict-FP build keeps the source's order
-    and runs the sum scalar, slower than a spelling with split accumulators (E5: 2.6x on ``sum`` at one thread)."""
+    """The body of one ``dace::reduce`` entry folding ``count`` inputs ``stride`` apart into ``seed``.
+    ``parallel`` selects the OpenMP reduction, ``complex_initial`` declares a complex combiner,
+    and ``simd`` adds unit-stride SIMD loops.
+    """
     clause, cpp_step, c_step = REDUCE_OPERATIONS[operation]
     step = c_step if c_dialect else cpp_step
     declare: list[str] = []
@@ -1411,8 +1273,9 @@ def reduce_name(operation: str, parallel: bool) -> str:
 
 
 def cpp_reduce_definition(operation: str, parallel: bool) -> str:
-    """One ``dace::reduce`` entry as a C++ template over the input type ``T`` and the seed type ``S``; a parallel sum
-    or product adds the ``std::complex`` overload that declares its combiner."""
+    """One ``dace::reduce`` entry as a C++ template over input and seed types; a parallel complex
+    sum or product adds the ``std::complex`` combiner overload.
+    """
     name = reduce_name(operation, parallel)
     lines = [
         "template <typename T, typename S>",
@@ -1433,8 +1296,7 @@ def cpp_reduce_definition(operation: str, parallel: bool) -> str:
 
 
 # reductions
-# The DaCe runtime provides these in ``dace/reduction.h``; CPF spells each one out with its OpenMP clause, so a
-# ``Reduce`` renders through its parallel CPU lowering instead of ``pure``'s per-element critical section.
+# CPF spells each reduction with its OpenMP clause so ``Reduce`` uses the parallel CPU lowering.
 INLINE_DEFINITIONS.update(
     {
         reduce_name(operation, parallel): cpp_reduce_definition(operation, parallel)
@@ -1444,8 +1306,7 @@ INLINE_DEFINITIONS.update(
 )
 
 # argmax / argmin
-# ``dace/arg_reduction.h`` declares the (value, index) pair and its ``arg_max_pair`` / ``arg_min_pair`` OpenMP
-# reductions; the ``ArgReduce`` CPU lowering names them. CPF carries the same text without the namespace.
+# CPF carries the arg-reduction pair, step and combine helpers without the namespace.
 
 
 def arg_step_cpp(op: str, last: bool) -> str:
@@ -1510,8 +1371,9 @@ INLINE_DEFINITIONS.update(ARG_REDUCTION_CPP)
 
 
 def atomic_minmax_body(op: str, ctype: str) -> list[str]:
-    """``*x = max(*x, v)`` (or min) as one atomic: OpenMP 5.1 ``atomic compare``, which NVHPC does not parse, so
-    there the GNU compare-and-swap builtin loops instead. Same rule as ``cpf_max`` / ``cpf_min``: a NaN never wins."""
+    """``*x = max(*x, v)`` (or min) as one atomic: OpenMP 5.1 ``atomic compare``, or a GNU
+    compare-and-swap loop for NVHPC. A NaN never wins, as in ``cpf_max`` / ``cpf_min``.
+    """
     better = "*x < v" if op == "max" else "v < *x"
     seen_better = "seen < v" if op == "max" else "v < seen"
     return [
@@ -1544,10 +1406,8 @@ INLINE_DEFINITIONS.update(
 
 #: Definitions each definition calls. Emission is dependency-first (see :func:`definitions_for`).
 
-#: The float math the standard library spells, run on a 16-bit float through ``float``. ``std::exp(__bf16)`` is
-#: ambiguous between the ``float`` / ``double`` / ``long double`` overloads -- with Clang 22 in every standard,
-#: with GCC before C++23 -- so a host unit that holds a ``__bf16`` or ``_Float16`` calls these instead
-#: (:func:`rewrite_ctypes`). Any other argument type goes straight to the ``std::`` function.
+#: Standard math for a 16-bit float, computed through ``float`` to avoid ambiguous overloads; calls
+#: with any other argument type use the ``std::`` function directly.
 LOW_PRECISION_MATH: tuple[str, ...] = (
     "abs",
     "acos",
@@ -1683,21 +1543,11 @@ DEFINITION_HEADERS: dict[str, tuple[str, ...]] = {
     "np_modf": ("<type_traits>",),
 }
 
-#: ``Max``/``Min`` are variadic in the runtime, which ``std::max``/``std::min`` are not: those are
-#: binary or take an ``initializer_list``. The ORDER now matches (a later argument wins only by
-#: comparing strictly better), so the difference is arity and mixed-type promotion, but CPF still
-#: emits the runtime's own definition (see :data:`INLINE_DEFINITIONS`) so the two cannot drift.
+#: Runtime ``Max``/``Min`` are variadic; CPF emits its own variadic ``cpf_max``/``cpf_min`` definitions.
 VARIADIC_MINMAX: dict[str, str] = {"Max": "cpf_max", "Min": "cpf_min", "max": "cpf_max", "min": "cpf_min"}
 
-#: Headers CPF always includes: the exact-width integer types and the maths every kernel may reach,
-#: plus the two the readable generator's own allocations need -- ``<new>`` for the aligned
-#: ``operator new[](std::align_val_t)`` it allocates heap transients with, and ``<type_traits>``
-#: for the ``std::is_trivially_destructible`` static assertion it pairs with the matching delete.
-#: ``<cstdlib>`` is for ``std::abort``, which canonicalization writes into the assumption-guard
-#: tasklet (``if ((N < 0)) { std::abort(); }``) -- a body no printer sees, so nothing else would
-#: pull the declaration in. ``<cassert>`` is the same case one level down: code generation guards
-#: every map with a non-unit step by ``assert((step) > 0 && "...")``, which it writes directly into
-#: the stream rather than through a printer, so no call-site table can discover it.
+#: Headers CPF always includes: integer types, math, and headers the readable generator needs for
+#: aligned allocations, the trivially-destructible assertion, ``std::abort`` and map ``assert``.
 BASE_HEADERS: tuple[str, ...] = (
     "<cstdint>",
     "<cmath>",
@@ -1711,10 +1561,7 @@ BASE_HEADERS: tuple[str, ...] = (
     "<type_traits>",
 )
 
-#: What a HIP unit adds to :data:`BASE_HEADERS`. Both ship with the ROCm toolkit, so a unit that
-#: includes them needs nothing a caller compiling for an AMD GPU does not already have -- the same
-#: standing OpenMP has on the host side, and the reason they are not what CPF exists to avoid.
-#: hipCUB supplies the device scan, reduce and arg-reduce the library nodes expand into.
+#: Additional headers for a HIP unit, all supplied by the ROCm toolkit.
 HIP_BASE_HEADERS: tuple[str, ...] = (
     "<hip/hip_runtime.h>",
     "<hip/hip_bf16.h>",
@@ -1722,11 +1569,8 @@ HIP_BASE_HEADERS: tuple[str, ...] = (
     "<hip/hip_cooperative_groups.h>",
 )
 
-#: What a CUDA unit adds to :data:`BASE_HEADERS`, on the same footing: both ship with the CUDA toolkit.
-#: Cooperative groups carry a megakernel's grid barrier (``Sync`` of the grid scope). The ``<cuda/std/...>``
-#: headers (libcu++, part of CCCL) carry the ``__host__ __device__`` complex type and math the device unit
-#: spells its kernels with (:func:`cuda_std_spell_out`). Only headers libcu++ has shipped since CUDA 12.0:
-#: ``<cuda/std/cstdlib>`` came later, and ``<cuda/std/cmath>`` already holds the integer ``abs``.
+#: Additional headers for a CUDA unit, supplied by the CUDA toolkit: cooperative groups, libcu++
+#: complex/math/limits headers and the bfloat16 header.
 CUDA_BASE_HEADERS: tuple[str, ...] = (
     "<cuda_runtime.h>",
     "<cuda_bf16.h>",
@@ -1737,26 +1581,9 @@ CUDA_BASE_HEADERS: tuple[str, ...] = (
     "<cuda/std/limits>",
 )
 
-#: What ``dace/dace.h`` supplies that a DEVICE unit still needs, written out inline.
-#:
-#: These are not lowerings -- the generated device code is already correct C++ -- they are the
-#: handful of declarations the header provides and the unit therefore has to provide for itself:
-#: the backend-neutral ``gpu*`` types the code generator emits so one text serves CUDA and HIP, and
-#: an error check. The header's MACROS are not reproduced: :func:`hip_spell_out` writes each one out
-#: where the generated code uses it. Everything else the header would have brought (the reduction
-#: functors, the copy templates, the runtime context) is lowered or replaced.
-#:
-#: ``cpf_gpu_check`` takes the call site from ``__builtin_FILE()`` / ``__builtin_LINE()`` default
-#: arguments, which both hipcc and the host compilers evaluate at the caller.
-#:
-#: ``cpf_gpu_context`` is the replacement for ``dace::cuda::Context``: the generated frame reaches
-#: it as ``__state->gpu_context->streams``, so keeping that SHAPE is what lets the device code
-#: stand unaltered. One stream, because canon offloads onto the default stream
-#: (``max_concurrent_streams = -1``); the array is what the emitted indexing expects.
-#:
-#: This is the part EVERY device unit needs, after its backend's :data:`DEVICE_TYPES`. What only
-#: some need is in :data:`HIP_DEVICE_BLOCKS`, selected the same way the C helpers are -- from the
-#: finished text. Calls are written as ``gpu*`` and spelled per backend (:func:`device_spell_out`).
+#: What a device unit provides in place of ``dace/dace.h``: backend-neutral ``gpu*`` aliases,
+#: an error check, and a one-stream context in the shape generated frame code indexes.
+#: Macros are spelled at use sites; other runtime headers are lowered or replaced.
 DEVICE_TYPES: dict[Dialect, str] = {
     Dialect.STANDALONE_HIP: """\
 using gpuStream_t = hipStream_t;
@@ -1801,12 +1628,8 @@ BFLOAT16_INTEGER_OPERATORS: tuple[tuple[str, str], ...] = (
 
 
 def bfloat16_overloads(vendor: str) -> str:
-    """The device block of ``vendor``'s bfloat16 (``__hip_bfloat16``, ``__nv_bfloat16``): ``std::abs`` and its
-    arithmetic and comparisons with an integer, each through ``float``.
-
-    The type converts to every built-in arithmetic type, so ``std::abs(x)``, ``x / n`` and ``x < 0`` each match
-    several built-in candidates at once and do not compile (ml40's resnet, GELU and group-norm kernels). A template
-    over the integral types is an exact match and wins; ``float`` holds every bfloat16 value.
+    """The device block of ``vendor``'s bfloat16: ``std::abs`` and arithmetic/comparison overloads with
+    integers via ``float``, avoiding ambiguous built-in conversion matches.
     """
     lines = [
         f"//: ``{vendor}`` converts to every built-in arithmetic type: these exact overloads go through ``float``.",
@@ -1832,12 +1655,10 @@ def bfloat16_overloads(vendor: str) -> str:
 
 
 def cub_functor(name: str, body: str) -> str:
-    """A CUB binary operator ``name`` computing ``body`` (``{a}`` and ``{b}`` the operands) on one type, and on two.
+    """A CUB binary operator ``name`` computing ``body`` on one type and on two.
 
-    CUB deduces a scan's accumulator from ``op(init, input)``: an ``int8_t`` scan into ``int64_t`` with an ``int64_t``
-    initial value calls it on two types, which a one-type template cannot deduce (``AccumT=<error-type>``, dbcsr).
-    The mixed overload works in the common type; the one-type template is more specialized and still wins on equal
-    types, so a same-type scan is unchanged.
+    The mixed overload works in the common type, allowing CUB to deduce an accumulator of a
+    different type from the input.
     """
     same = body.format(a="a", b="b")
     mixed = body.format(a="C(a)", b="C(b)")
@@ -1851,14 +1672,8 @@ def cub_functor(name: str, body: str) -> str:
     )
 
 
-#: Device preamble blocks only SOME units need, keyed by the identifier that pulls each one in.
-#:
-#: Same principle as :func:`helpers_used`, and for the same reason: what a unit needs is a property
-#: of the finished text, not of the SDFG. Emitting the lot unconditionally cost every GPU form the
-#: 30-line atomic template and the cub aliases whether or not it reduced anything -- measured over
-#: the 40-kernel corpus, the atomic block was dead in 33 of 40 and the cub aliases in 32, about 40
-#: lines of a 200-line form. The form is read by an agent under a token budget, so text it has no
-#: use for is not free.
+#: Device preamble blocks only units that reference them, keyed by the identifier that pulls each in
+#: (the same finished-text principle as :func:`helpers_used`).
 HIP_DEVICE_BLOCKS: dict[str, str] = {
     "cpf_abort": """\
 //: Ends the program when a run-time check fails: abort() on the host; a kernel has no abort, so it traps, and the
@@ -2011,9 +1826,8 @@ DEVICE_BLOCKS: dict[Dialect, dict[str, str]] = {
     Dialect.STANDALONE_CUDA: CUDA_DEVICE_BLOCKS,
 }
 
-#: Emission order for :data:`DEVICE_BLOCKS`. A dict preserves insertion order, but the blocks
-#: are selected into a set, so the order a unit gets them in has to be stated rather than inherited
-#: from however the set happened to iterate -- two runs of the same SDFG must render byte-identical.
+#: Emission order for :data:`DEVICE_BLOCKS`, fixed rather than inherited from set iteration so output
+#: is byte-identical across runs.
 DEVICE_BLOCK_ORDER: tuple[str, ...] = (*HIP_DEVICE_BLOCKS, "__nv_bfloat16")
 
 #: What each block needs in turn.
@@ -2021,12 +1835,8 @@ DEVICE_BLOCK_DEPENDENCIES: dict[str, tuple[str, ...]] = {
     "cpf_gpu_atomic": ("gpucub",),
 }
 
-#: Backend-neutral ``gpu*`` calls the CUDA/HIP code generator emits, and the HIP function each one
-#: is. ``dace/dace.h`` aliases these through its own compatibility header; a self-contained unit
-#: calls the HIP function by its own name (:func:`hip_spell_out`).
-#:
-#: The generator can emit all of these, so a table missing one leaves an undeclared name in the
-#: unit -- ``tsvc_2_s323`` failed on ``gpuMemcpyDeviceToHost`` that way.
+#: Backend-neutral ``gpu*`` calls emitted by device code, mapped to HIP names; a missing entry would
+#: leave an undeclared name in the unit.
 GPU_ALIASES: dict[str, str] = {
     "gpuDeviceSynchronize": "hipDeviceSynchronize",
     "gpuErrorInvalidValue": "hipErrorInvalidValue",
@@ -2053,9 +1863,7 @@ GPU_ALIASES: dict[str, str] = {
     "gpuStreamSynchronize": "hipStreamSynchronize",
 }
 
-#: Every DaCe spelling the generated device code carries, written out where it is used: the
-#: attribute aliases as their attributes, the error checks as CPF's own functions, the cub operator
-#: names as the functor each one names, and each ``gpu*`` call as its HIP function.
+#: DaCe device spellings written out at use sites, here for HIP.
 HIP_SPELLINGS: dict[str, str] = {
     "DACE_ABORT": "cpf_abort",
     "DACE_HDFI": "__host__ __device__ __forceinline__",
@@ -2068,9 +1876,8 @@ HIP_SPELLINGS: dict[str, str] = {
     "DACE_CUB_MIN_OP": "::gpucub::Min()",
     "DACE_CUB_MAX_OP": "::gpucub::Max()",
     "DACE_CUB_MUL_OP": "cpf_cub_multiplies()",
-    # std::min / std::max are constexpr host functions: nvcc refuses them in a kernel without
-    # --expt-relaxed-constexpr, which a judge does not pass (NestForge #93, bellman_ford's min-accumulation).
-    # The cpf helpers are __host__ __device__ in a device unit and take the same arguments.
+    # nvcc rejects constexpr host std::min/max in kernels without --expt-relaxed-constexpr; the cpf
+    # helpers are __host__ __device__ and take the same arguments.
     "std::min": "cpf_min",
     "std::max": "cpf_max",
     **GPU_ALIASES,
@@ -2100,29 +1907,22 @@ DEVICE_SPELLING_PATTERNS: dict[Dialect, "re.Pattern"] = {
 #: ``DACE_EXPORTED`` names no attribute in a self-contained unit, so it goes with the blank after it.
 HIP_EXPORTED_PATTERN: "re.Pattern" = re.compile(r"\bDACE_EXPORTED\b[ \t]*")
 
-#: The ``__dace_`` prefix of the generator's own launchers and locals (``__dace_runkernel_*``,
-#: ``__dace_current_stream``). ``__dace_init``/``__dace_exit`` keep it: they are a refused
-#: handshake, and :data:`~dace.codegen.cpf.BANNED` has to still see one.
+#: The ``__dace_`` prefix of generated launchers and locals; ``__dace_init``/``__dace_exit`` keep it
+#: because they are a refused handshake the banned-text check must still see.
 DACE_PREFIX_PATTERN: "re.Pattern" = re.compile(r"\b__dace_(?!init|exit)")
 
 
 def device_spell_out(code: str, dialect: Dialect) -> str:
-    """Write out each of ``dialect``'s spellings, drop ``DACE_EXPORTED`` and respell ``__dace_`` as ``__cpf_``.
-
-    :param code: the emitted device unit, or its preamble.
-    :param dialect: the device dialect rendering it (see :data:`DEVICE_SPELLINGS`).
-    :returns: the text with every DaCe spelling replaced.
+    """Write out each of ``dialect``'s spellings, drop ``DACE_EXPORTED`` and respell ``__dace_`` as
+    ``__cpf_``.
     """
     spellings = DEVICE_SPELLINGS[dialect]
     code = DACE_PREFIX_PATTERN.sub("__cpf_", HIP_EXPORTED_PATTERN.sub("", code))
     return DEVICE_SPELLING_PATTERNS[dialect].sub(lambda match: spellings[match.group(1)], code)
 
 
-#: The loop hints the vectorizer writes as DaCe macros (``dace/runtime/include/dace/types.h``), each as the pragmas it
-#: stands for. A standalone unit may not define a macro (:data:`~dace.codegen.cpf.BANNED`), so a host unit carries the
-#: same compiler choice as a conditional block: GCC unrolls a constexpr-bounded lane loop before its loop vectorizer
-#: runs, so its innermost lane loop asks for ``omp simd``; Clang (and icx) unroll. A device unit is compiled by nvcc
-#: or hipcc, which both take ``#pragma unroll``.
+#: Loop-hint macros mapped to compiler pragmas. GCC needs ``omp simd`` for constexpr-bounded lane
+#: loops; Clang/icx unroll; device compilers take ``#pragma unroll``.
 HOST_LOOP_PRAGMAS: dict[str, tuple[str, ...]] = {
     "DACE_UNROLL": (
         "#if defined(__clang__) || defined(__INTEL_LLVM_COMPILER)",
@@ -2146,25 +1946,14 @@ LOOP_PRAGMA_LINE: "re.Pattern" = re.compile(r"^[ \t]*(DACE_UNROLL|DACE_LANE_SIMD
 
 
 def loop_pragmas_spell_out(code: str, dialect: Dialect) -> str:
-    """Write each loop-hint macro line of ``code`` as the pragmas it stands for in ``dialect`` (spcl/dace: vectorized
-    code could not be scored because CPF refused the macros).
-
-    :param code: a rendered unit.
-    :param dialect: the dialect rendering it.
-    :returns: the text with every own-line ``DACE_UNROLL`` / ``DACE_LANE_SIMD`` replaced.
-    """
+    """Write each loop-hint macro line of ``code`` as the pragmas it stands for in ``dialect``."""
     if dialect in DEVICE_DIALECTS:
         return LOOP_PRAGMA_LINE.sub("#pragma unroll", code)
     return LOOP_PRAGMA_LINE.sub(lambda match: "\n".join(HOST_LOOP_PRAGMAS[match.group(1)]), code)
 
 
-#: The standard-library names a CUDA kernel cannot call as ``std::``: ``std::complex`` and the functions that
-#: take one are ``constexpr`` host functions (libstdc++, C++20), which nvcc refuses in device code without
-#: ``--expt-relaxed-constexpr`` -- and a judge does not pass that flag (SC40: quatrex_rgf, qe_vexx_k,
-#: ls3df_scf). libcu++'s ``cuda::std::`` has each one as ``__host__ __device__``, with the real overloads too,
-#: so one call that a tasklet prints for a real or a complex argument resolves either way. Same layout as
-#: ``std::complex`` (two components, real first), which is what DaCe's own CUDA build relies on with
-#: ``thrust::complex``.
+#: Standard-library complex names a CUDA kernel cannot call under ``std::`` because nvcc rejects
+#: constexpr host functions; libcu++ supplies ``cuda::std::`` equivalents with the same layout.
 CUDA_STD_NAMES: tuple[str, ...] = (
     "complex",
     "conj",
@@ -2200,25 +1989,16 @@ CUDA_STD_PATTERN: "re.Pattern" = re.compile(r"(?<![\w:])std::(" + "|".join(CUDA_
 
 
 def cuda_std_spell_out(device_code: str, state_struct: str) -> str:
-    """``device_code`` with each :data:`CUDA_STD_NAMES` name spelled ``cuda::std::``, but for the lines both
-    units must declare alike: the launchers' signatures and the state struct.
-
-    The host unit keeps ``std::complex``: its entry takes the caller's ``std::complex`` pointers, and it calls
-    the launchers with them. A launcher passes its arguments to ``cudaLaunchKernel`` as ``void *``, so its
-    ``std::complex`` parameters reach the kernel's ``cuda::std::complex`` ones unconverted, and its signature
-    stays the one the host unit declares and links against.
-
-    :param device_code: the finished device unit, preamble included.
-    :param state_struct: the frame's state struct as the device unit repeats it (:func:`~dace.codegen.cpf.state_struct`).
-    :returns: the unit with its kernels and device helpers spelled with libcu++.
+    """``device_code`` with each :data:`CUDA_STD_NAMES` name spelled ``cuda::std::``, except the lines
+    both units must declare alike (launcher signatures and the state struct), so host/device
+    pointers and symbols still match.
     """
     head, struct, tail = device_code.partition(state_struct) if state_struct else (device_code, "", "")
     return cuda_std_spell_out_lines(head) + struct + cuda_std_spell_out_lines(tail)
 
 
 def cuda_std_spell_out_lines(text: str) -> str:
-    """:func:`cuda_std_spell_out` over ``text``, skipping each launcher's signature line (a declaration ends
-    ``);``, the definition ``)`` with its body on the lines below)."""
+    """:func:`cuda_std_spell_out` over ``text``, skipping each launcher's signature line."""
     return "".join(
         line
         if "__cpf_runkernel_" in line and line.rstrip().endswith((")", ");"))
@@ -2232,12 +2012,8 @@ DEVICE_ALIAS: "re.Pattern" = re.compile(r"(?:using|inline constexpr gpuError_t) 
 
 
 def device_preamble(code: str, dialect: Dialect) -> str:
-    """``dialect``'s :data:`DEVICE_TYPES` and :data:`DEVICE_CORE`, plus the blocks ``code`` reaches for.
-
-    :param code: the emitted translation unit after :func:`device_spell_out`, WITHOUT its preamble --
-                 so a block's own definition never counts as a use of it.
-    :param dialect: the device dialect rendering it.
-    :returns: the device preamble, core first and blocks in :data:`DEVICE_BLOCK_ORDER`, spelled for the backend.
+    """``dialect``'s :data:`DEVICE_TYPES` and :data:`DEVICE_CORE`, plus the device blocks ``code``
+    reaches for, spelled for the backend.
     """
     blocks = DEVICE_BLOCKS[dialect]
     needed: OrderedSet[str] = OrderedSet()
@@ -2268,28 +2044,9 @@ def device_entry_prologue(
 ) -> str:
     """The device setup CPF's single entry function opens with.
 
-    An ordinary build does this in ``__dace_init_<name>`` and undoes it in ``__dace_exit_<name>``,
-    both taking the state pointer the caller kept between invocations. CPF has one entry point and
-    no handshake, so the context is a LOCAL: created here, destroyed by the scope guard on the way
-    out, whichever way the function leaves.
-
-    The stream is the default one, which is what canon offloads onto
-    (``compiler.cuda.max_concurrent_streams = -1``), so there is nothing to create and nothing to
-    destroy -- only the device to select and the work to drain.
-
-    The state's own setup and teardown -- a vendor FFT plan the state caches, which a tasklet declares as
-    ``code_init`` / ``code_exit`` -- runs here too, since the state lives exactly as long as the call: the setup
-    after the state is built, the teardown on the way out AFTER the drain, so nothing the device still runs loses
-    its plan. (Guards are destroyed in reverse order, so the teardown's guard is declared first.)
-
-    :param state_struct: the mangled state struct name the generated body dereferences.
-    :param init_code: the state's setup, the code ``__dace_init`` would run.
-    :param exit_code: the state's teardown, the code ``__dace_exit`` would run.
-    :param has_state: whether the state struct has any field; without boilerplate (:func:`no_boilerplate`) an empty
-                      one is not emitted, so there is no state to declare.
-    :param has_context: whether the state struct has the ``gpu_context`` field the generated body reaches the
-                        stream through; a unit with no device code has none.
-    :returns: the prologue lines, indented one level.
+    Creates the GPU context locally, selects the default stream and drains the device on exit,
+    and runs the state's optional ``init_code`` / ``exit_code`` so a cached vendor plan outlives
+    the device work and is torn down after the drain.
     """
     teardown = ""
     if exit_code.strip():
@@ -2323,28 +2080,13 @@ def device_entry_prologue(
 """
 
 
-#: Runtime functions CPF deliberately does NOT lower, and why. Reaching one is a refusal, not a
-#: pass-through: the name is declared by a DaCe header CPF does not include, so passing it through
-#: would produce a translation unit that does not build.
+#: Runtime functions CPF deliberately does not lower; reaching one is a refusal, not a pass-through.
 UNSUPPORTED: dict[str, str] = {}
 
-#: Math functions a RUNTIME-dialect printer must qualify as ``dace::math::``, rather than leave
-#: bare for unqualified lookup to resolve.
-#:
-#: A bare ``sqrt(x)`` binds to ``std::sqrt``, whose ``float`` / ``double`` / ``long double``
-#: overloads are all equally good for a 16-bit float: ``dace::float16`` IS CUDA's ``half``, and its
-#: many non-explicit conversion operators each reach a different overload through a different
-#: conversion, so nvcc calls the call ambiguous and rejects the translation unit. Each name here
-#: carries a non-template ``dace::float16`` / ``dace::bfloat16`` overload in ``dace/math.h``, an
-#: exact type match that wins outright -- qualifying the call is what reaches it. A math name with
-#: no such overload (``sin``, ``cos``, ...) is deliberately absent: qualifying it would move the
-#: same ambiguity one frame down, into ``dace::math``'s own template body.
-#:
-#: Shared because the SAME expression reaches C++ through two printers -- a tasklet body through
-#: ``cppunparse``, a memlet subset or interstate assignment through ``dace.symbolic`` -- and a name
-#: qualified by only one of them builds in one place and is ambiguous in the other. This table has
-#: nothing to say about the standalone dialects, which resolve these names through
-#: :data:`STD_RENAMES` before any of this applies.
+#: Math functions a runtime printer qualifies as ``dace::math::`` so a 16-bit float selects an exact
+#: ``dace::float16``/``dace::bfloat16`` overload instead of an ambiguous ``std::`` overload.
+#: Shared by ``cppunparse`` and ``dace.symbolic`` so both printers agree; standalone dialects use
+#: :data:`STD_RENAMES` instead.
 RUNTIME_QUALIFIED_MATH: dict[str, str] = {
     "fma": "dace::math::fma",
     "sqrt": "dace::math::sqrt",
@@ -2374,15 +2116,11 @@ CTYPE_RENAMES: dict[str, str] = {
     "dace::complex128": "std::complex<double>",
 }
 
-#: The 16-bit floats a HOST unit spells natively: the compiler's own ``__bf16`` and ``_Float16`` -- arithmetic,
-#: conversions and OpenMP reductions in C and C++ with GCC 13 and later and Clang 18 and later (checked with GCC
-#: 13 / 14 / 16 and Clang 18 / 22 on x86-64). Each is two bytes in the bit layout of HB's ``__npb_bf16`` /
-#: ``uint16_t`` storage, so an entry taking ``__bf16 *`` takes what the caller hands over as ``uint16_t *``.
+#: Host 16-bit floats spelled natively (``__bf16``, ``_Float16``), matching the runtime bfloat16
+#: storage layout and ABI.
 HOST_LOW_PRECISION_CTYPES: dict[str, str] = {"dace::bfloat16": "__bf16", "dace::float16": "_Float16"}
 
-#: Types with no portable standalone spelling. ``float16``/``bfloat16``/fp8 exist in DaCe only as
-#: the CUDA and ROCm vendor types, or as an emulation the runtime headers carry -- neither is
-#: reachable from a translation unit that includes nothing but the standard library.
+#: Types with no portable standalone spelling.
 UNSUPPORTED_CTYPES: dict[str, str] = {
     "dace::float16": "the C dialect has no half type; render the C++ dialect (_Float16)",
     "dace::bfloat16": "the C dialect has no bfloat16; render the C++ dialect (__bf16), or a device dialect",
@@ -2392,12 +2130,8 @@ UNSUPPORTED_CTYPES: dict[str, str] = {
 
 
 def refuse_unspellable_containers(sdfg, dialect: Dialect | None = None) -> None:
-    """Refuse an SDFG holding a container whose type ``dialect`` has no spelling for, before anything is printed.
-
-    Left to the printers, the first one to reach such a container reports something else -- the C dialect picks its
-    typed math by type name and says it found none for ``exp`` -- where this names the type and the way out.
-
-    :raises NotImplementedError: naming the type and why (:data:`UNSUPPORTED_CTYPES`).
+    """Refuse an SDFG holding a container whose type ``dialect`` cannot spell, naming the type and the
+    way out before any printer reports a less useful error.
     """
     renames = tables_for(dialect).ctype_renames
     for _, name, desc in sdfg.arrays_recursive():
@@ -2409,9 +2143,6 @@ def refuse_unspellable_containers(sdfg, dialect: Dialect | None = None) -> None:
 def ctype_for(ctype: str, dialect: Dialect | None = None) -> str:
     """The standalone spelling of a type name.
 
-    :param ctype: the type as the ordinary generators spell it.
-    :param dialect: which standalone dialect to spell it for; ambient when omitted.
-    :returns: the standalone spelling, or ``ctype`` unchanged when it is already plain.
     :raises NotImplementedError: if the type has no standalone spelling at all.
     """
     renames = tables_for(dialect).ctype_renames
@@ -2428,16 +2159,8 @@ def variadic_minmax(
 ) -> str | None:
     """Spell a variadic ``Max``/``Min`` for ``dialect``.
 
-    The runtime's ``Max`` takes any number of arguments, and so does the C++ dialect's own
-    ``cpf_max`` template, so that one is called with the arguments as they stand. C has neither a
-    template nor overloading, so the C dialect NESTS the typed binary helper instead -- left to
-    right, which is the association the recursive template has too (see :func:`c_minmax_call`).
-
-    :param name: the runtime function name.
-    :param arguments: already-printed argument expressions.
-    :param dialect: which standalone dialect to spell it for; ambient when omitted.
-    :param types: the dace type name of each argument. Read only by the C dialect.
-    :returns: the expression, or ``None`` if ``name`` is not a min/max.
+    The C++ ``cpf_max``/``cpf_min`` templates are variadic; C has no templates or overloading,
+    so the C dialect nests its typed binary helper left to right (:func:`c_minmax_call`).
     """
     resolved = dialect if dialect is not None else _active_dialect
     target = tables_for(resolved).variadic_minmax.get(name)
@@ -2467,15 +2190,10 @@ def lowering_for(
 
     :param name: the runtime function name as the ordinary generators would emit it.
     :param arguments: already-printed argument expressions.
-    :param types: the dace type name of each argument where the printer resolved it. The C dialect
-                  names a typed helper after them; the C++ dialect never reads them.
-    :returns: the C++ expression, or ``None`` if ``name`` needs no rewriting -- either it is not a
-              runtime function at all, or it is one CPF emits a definition for and calls unchanged
-              (:func:`needs_definition` separates those two).
-    :raises ValueError: if ``name`` is a known rewrite but the argument count does not match, which
-                        means the caller and this table disagree about the function's shape.
-    :raises NotImplementedError: if ``name`` is a runtime function CPF cannot express (see
-                                 :data:`UNSUPPORTED`).
+    :param types: each argument's dace type where the printer resolved it; used by the C dialect.
+    :returns: the expression to emit, or ``None`` if no rewriting is needed.
+    :raises ValueError: if a known rewrite gets the wrong argument count.
+    :raises NotImplementedError: if ``name`` is a runtime function CPF cannot express.
     """
     # numpy's conjugate of a real is that real; ``std::conj`` of one is a ``std::complex``.
     if (
@@ -2511,28 +2229,13 @@ def lowering_for(
     return None
 
 
-#: A ``dace::``-qualified name in hand-written C++ (a native tasklet body, a library expansion's
-#: code), with the trailing identifier captured. Matches a type and a function alike -- the
-#: distinction is made by which table the identifier is found in.
+#: A ``dace::``-qualified name in hand-written C++, with the trailing identifier captured.
 _QUALIFIED_NAME = re.compile(r"(?:::)?\bdace::(?:[A-Za-z_]\w*::)*([A-Za-z_]\w*)\b")
 
 
 def rewrite_ctypes(code: str, dialect: Dialect | None = None) -> str:
-    """Spell every DaCe ctype in ``code`` the standalone way.
-
-    Type names reach the emitted text from places no expression printer sees -- the entry
-    signature, transient declarations, casts -- so this runs over the finished unit as well as over
-    hand-written tasklet bodies. Purely a rename, from the same table
-    (:data:`CTYPE_RENAMES` / :data:`C_CTYPE_RENAMES`) both callers share, so a container's type and
-    a tasklet's cast cannot be spelled differently.
-
-    The rename itself is one alternation over every ``ctype_renames`` key
-    (:attr:`~Tables.ctype_pattern`, built once per dialect at import time) rather than one
-    ``re.sub`` per entry: every entry is a distinct literal name that cannot appear in another
-    entry's REPLACEMENT text (none of ``bool``, ``uint32_t``, ``std::complex<float>``, ... contains
-    a ``dace::``-qualified name), so the entries never interacted and folding them into one pass
-    changes nothing they could produce. The refusal check stays its own small loop, in TABLE
-    order, so two unsupported types in one unit are still reported in the same order as before.
+    """Spell every DaCe ctype in ``code`` the standalone way, using one alternation over the dialect's
+    rename table.
 
     :param code: emitted text, of any size.
     :param dialect: which standalone dialect emitted it; ambient when omitted.
@@ -2554,18 +2257,15 @@ def rewrite_ctypes(code: str, dialect: Dialect | None = None) -> str:
     return code
 
 
-#: A functional cast to a 16-bit vendor float, ``__hip_bfloat16(n)``: spelled through :data:`HIP_DEVICE_INLINE_DEFINITIONS`'
-#: ``cpf_narrow``, because an integer operand is ambiguous between the type's converting constructors. Not a
-#: default construction (``T()``), and not a template argument or a qualified name.
+#: A functional cast to a 16-bit vendor float, spelled through the backend ``cpf_narrow`` helper.
 VENDOR_FLOAT_CAST: "re.Pattern" = re.compile(r"(?<![\w:.<])(__hip_bfloat16|__nv_bfloat16)\s*\((?!\s*\))")
 
 
 class NativeSite:
     """What the C rewrite of one hand-written body knows about the place it is emitted.
 
-    ``names`` maps each identifier in scope -- container, connector, symbol -- to ``(dace type,
-    pointer)``, which types the helpers the body calls. ``label`` is unique per site and names the
-    functions a find-first becomes; ``functions`` collects those for the caller to emit at file scope.
+    ``names`` maps in-scope identifiers to ``(dace type, pointer)``; ``label`` names generated
+    functions; ``functions`` collects their definitions for the caller to emit at file scope.
     """
 
     __slots__ = ("names", "label", "functions")
@@ -2624,9 +2324,8 @@ def residue_class_loop(n: str, s: str, head: str, step: str, parallel: bool) -> 
     )
 
 
-#: The rescan arms of a strided scan by carry distance ``K``: ``(least K, the runtime finding, what the arm runs)``.
-#: A loop of the recurrence through memory waits on store-to-load forwarding at every step, which made ``K == 2`` 2.5x
-#: slower than the same loop with the literal 2, whose chains the compiler keeps in registers.
+#: Rescan arms of a strided scan by carry distance ``K``: ``(least K, runtime finding, arm code)``.
+#: Keeping a few chains in registers avoids store-to-load forwarding stalls.
 STRIDED_RESCAN_ARMS: tuple[tuple[int, str, str], ...] = (
     (2, "K == 2", "two independent chains, each a prefix scan at the literal distance 2"),
     (3, "3 <= K <= 8", "K independent chains, each a prefix scan carried in a register"),
@@ -2704,16 +2403,11 @@ def strided_rescan(
 
 
 def blocked_strided_scan(n: str, s: str, source: str, target: str, operation: str, seeds: str | None) -> str:
-    """The inclusive scan ``target[j] = target[j - s] OP source[j]`` for a carry distance ``K = s``.
+    """The inclusive scan ``target[j] = target[j - s] OP source[j]`` for carry distance ``K = s``.
 
-    ``K == 1`` is the unit-stride prefix scan, tested once per call. Above it the scan is blocked over contiguous
-    chunks. A chunk is whole rows of ``s`` elements, so every residue class runs through it intact. Pass 1 folds each
-    chunk but the last into its own last row, a combine carries those totals from chunk to chunk, and pass 2 rescans
-    each chunk from the previous chunk's last row; the last rows are final after the combine, so pass 2 leaves them
-    alone. Rounds of chunks keep a chunk cached between its two passes. One thread runs the recurrence once, as one
-    chunk. Pass 2 takes the arm of :func:`strided_rescan` for ``K``: a constant ``K`` its one arm, a symbolic one a test
-    per chunk, which is once per call on one thread. Class ``k`` starts at ``seeds[k] OP source[k]``, or at
-    ``source[k]`` with no seeds.
+    ``K == 1`` uses the unit-stride scan. Larger distances block the scan into whole rows of
+    ``s`` elements: pass 1 folds each chunk into its last row, a combine carries totals across
+    chunks, and pass 2 rescans each chunk from the previous chunk's last row.
     """
 
     def fold(a: str, b: str) -> str:
@@ -2795,15 +2489,9 @@ def blocked_strided_scan(n: str, s: str, source: str, target: str, operation: st
 
 
 def respell_scan_entry_points(code: str) -> str:
-    """Spell the ``Scan`` CPU lowering's ``dace::scan`` calls in the vocabulary CPF already defines.
-
-    A unit-stride ``inclusive_*`` / ``exclusive_*`` becomes CPF's ``scan_incl_*`` / ``scan_excl_*``, the
-    runtime's blocked scan with its ``inscan`` block pass, the strided entry point becomes
-    :func:`blocked_strided_scan`, and the affine entry points become their residue-class loops, so both
-    dialects render them with no new definition.
-
-    :param code: the body as the expansion wrote it.
-    :returns: the body with every ``dace::scan`` entry point respelled.
+    """Spell the ``Scan`` CPU lowering's ``dace::scan`` calls in CPF's vocabulary: unit-stride calls
+    become ``scan_incl_*`` / ``scan_excl_*``, strided calls use :func:`blocked_strided_scan`,
+    and affine calls become residue-class loops.
     """
 
     def scan(match: "re.Match", arguments: tuple[str, ...]) -> str | None:
@@ -2837,22 +2525,13 @@ def respell_scan_entry_points(code: str) -> str:
 
 
 def respell_reduce_entry_points(code: str) -> str:
-    """Spell each ``dace::reduce::[seq::]<op>(in, count, stride, seed)`` as CPF's ``reduce_[seq_]<op>``.
-
-    :param code: the body as the expansion wrote it.
-    :returns: the body with every ``dace::reduce`` entry point respelled.
-    """
+    """Spell each ``dace::reduce::[seq::]<op>`` call as CPF's ``reduce_[seq_]<op>``."""
     return REDUCE_ENTRY_CALL.sub(lambda m: "%s(" % reduce_name(m.group(2), m.group(1) is None), code)
 
 
 def respell_copy_impl(code: str) -> str:
-    """Spell the copy node's ``dace::CopyImpl<T, 1>(src, dst, count)`` as the ``std::memcpy`` it performs.
-
-    The runtime template only differs from a byte copy for a type that is not trivially copyable, and every
-    element type a CPF unit declares is a scalar.
-
-    :param code: the body as the expansion wrote it.
-    :returns: the body with every contiguous ``CopyImpl`` as a ``std::memcpy``.
+    """Spell ``dace::CopyImpl<T, 1>(src, dst, count)`` as ``std::memcpy``; CPF unit element types
+    are scalars and trivially copyable.
     """
 
     def copy(match: "re.Match", arguments: tuple[str, ...]) -> str | None:
@@ -2869,8 +2548,8 @@ C_THROW: "re.Pattern" = re.compile(r'\bthrow\s+(?:::)?std::runtime_error\s*\(\s*
 
 
 def c_throws(code: str) -> str:
-    """A C body's ``throw std::runtime_error("msg");`` as ``abort()``, the message kept as a comment: C has no
-    exceptions, and an error a library reports this way ends the program in C++ too unless the caller catches it.
+    """A C body's ``throw std::runtime_error("msg");`` as ``abort()``, keeping the message in a
+    comment.
     """
     return C_THROW.sub(lambda match: "{ /* %s */ abort(); }" % match.group(1).replace("*/", "* /"), code)
 
@@ -2880,9 +2559,10 @@ C_STATIC_CALL: "re.Pattern" = re.compile(r"\bstatic\s+const\s+(int|long|bool)\s+
 
 
 def c_static_calls(code: str) -> str:
-    """A C body's static initialized by a call, as a zero static assigned on first pass: C requires a constant
-    initializer. A call that may return zero runs again on the next pass, which for FFTW's ``init_threads`` (and
-    any idempotent setup) is harmless; the expansion makes the call inside a ``critical`` section."""
+    """A C body's static initialized by a call as a zero static assigned on first pass; C requires
+    a constant initializer. An idempotent setup that returns zero simply retries on the next
+    pass.
+    """
     return C_STATIC_CALL.sub(
         lambda match: (
             "static %s %s = 0; if (!%s) %s = %s;"
@@ -2902,30 +2582,13 @@ def native_class_lines(code: str) -> str:
 
 
 def rewrite_native_code(code: str, dialect: Dialect | None = None, site: NativeSite | None = None) -> str:
-    """Rewrite the ``dace::`` names in a hand-written C++ body to their standalone spellings.
+    """Rewrite ``dace::`` names and C-rewritten call shapes in a hand-written C++ body.
 
-    Native tasklet bodies never reach the expression printers -- they are emitted verbatim -- so
-    this is the only point at which a library expansion's own C++ can be re-spelled. Which is
-    needed for the real cases: the ``Scan`` expansion calls ``::dace::scan::detail::scan_incl_sum``
-    and the ``FindFirst`` expansion calls ``dace::find_first_index``, and CPF emits both functions
-    itself rather than serializing a prefix sum or a cancelling search into a sequential loop.
+    Native tasklet bodies bypass the expression printers, so this is where a library expansion's
+    C++ is respelled. In C it also rewrites calls whose spelling depends on the site's typed
+    names or a predicate. Only known qualified names are rewritten; unknown ones are left for
+    ``dace.codegen.cpf.verify`` to report rather than partially rewritten.
 
-    In C the same pass also rewrites the call shapes whose C function depends on the call site --
-    the scans, the sort and the scatter guard's duplicate check are named for the element types
-    ``site`` gives their arrays, the scan identities become constants, and the find-first over a
-    lambda predicate becomes a function of its own (:func:`c_scan`, :func:`c_sort`,
-    :func:`c_detect_collision`, :func:`c_scan_identities`, :func:`c_find_first`) -- and re-spells
-    the ``std::`` names a body wrote directly (:func:`c_native_renames`).
-
-    Textual by necessity, and deliberately conservative: only the qualified name is rewritten, only
-    when the identifier is one CPF knows, and never with knowledge of the arguments. A
-    ``dace::`` name with no standalone spelling is LEFT ALONE, so it reaches
-    ``dace.codegen.cpf.verify`` and is reported against the construct that emitted it -- a silent
-    partial rewrite would be worse than none.
-
-    :param code: the C++ body as the expansion wrote it.
-    :param dialect: which standalone dialect to rewrite for; ambient when omitted.
-    :returns: the body with the names CPF can spell rewritten.
     :raises NotImplementedError: if the body names a type or function this dialect cannot express.
     """
     tables = tables_for(dialect)
@@ -2961,28 +2624,15 @@ def rewrite_native_code(code: str, dialect: Dialect | None = None, site: NativeS
 def helpers_used(code: str, dialect: Dialect | None = None) -> set[str]:
     """Which inline-definition helpers ``code`` calls.
 
-    Recovered from the finished text rather than accumulated while printing, for two reasons. The
-    symbolic printer is reached through memoized entry points, so per-printer state does not
-    survive a cache hit and would under-report. And a translation unit is written by several
-    emitters -- memlet subsets, tasklet bodies, loop bounds -- so scanning the result is the only
-    place that sees all of them at once.
-
-    :param code: the emitted translation unit, or any fragment of it.
-    :param dialect: which standalone dialect emitted it; ambient when omitted.
-    :returns: the helper names called, for :func:`definitions_for`.
+    Scanned from the finished text because symbolic printers are memoized and a translation
+    unit is assembled by several emitters.
     """
     return {match.group(1) for match in tables_for(dialect).helper_call.finditer(code)}
 
 
 def required_definitions(names: set[str], dialect: Dialect | None = None) -> set[str]:
-    """Close ``names`` over :data:`DEFINITION_DEPENDENCIES`.
-
-    ``py_mod`` calls ``py_floor``, which calls ``int_floor_ni``: a unit that mentions only the
-    first still has to carry all three.
-
-    :param names: every function name the emitted code calls.
-    :param dialect: which standalone dialect emitted them; ambient when omitted.
-    :returns: every definition the unit needs, callers and callees alike.
+    """Close ``names`` over :data:`DEFINITION_DEPENDENCIES`, returning every definition the unit
+    needs, callers and callees alike.
     """
     tables = tables_for(dialect)
     needed: set[str] = set()
@@ -2999,25 +2649,21 @@ def required_definitions(names: set[str], dialect: Dialect | None = None) -> set
 
 
 def definition_of(tables: "Tables", name: str) -> tuple[str, tuple[str, ...]] | None:
-    """``(definition, dependencies)`` of a helper ``tables`` defines by name or as a typed instantiation,
-    or ``None`` when it defines no such helper."""
+    """``(definition, dependencies)`` of a helper ``tables`` defines by name or typed instantiation,
+    or ``None`` when no such helper exists.
+    """
     if name in tables.inline_definitions:
         return tables.inline_definitions[name], tables.definition_dependencies.get(name, ())
     return tables.instances(name)
 
 
 def definitions_for(names: set[str], dialect: Dialect | None = None) -> tuple[str, ...]:
-    """The inline definitions a translation unit calling ``names`` has to carry, callees first.
+    """The inline definitions a translation unit calling ``names`` carries, callees first.
 
-    C++ needs a function declared before it is called, so the order is a topological one over
-    :data:`DEFINITION_DEPENDENCIES` rather than alphabetical -- emitting ``py_mod`` before
-    ``py_floor`` would not compile. Ties break on the name, so the same input always produces
-    byte-identical output.
+    Ordering is topological over :data:`DEFINITION_DEPENDENCIES` with name tie-breaking, so
+    output is deterministic.
 
-    :param names: every function name the emitted code calls.
-    :param dialect: which standalone dialect emitted them; ambient when omitted.
-    :returns: the definitions to place at the top of the translation unit.
-    :raises ValueError: if the dependencies contain a cycle, which no valid ordering satisfies.
+    :raises ValueError: if the dependencies contain a cycle.
     """
     tables = tables_for(dialect)
     needed = required_definitions(names, dialect)
@@ -3039,14 +2685,8 @@ def definitions_for(names: set[str], dialect: Dialect | None = None) -> tuple[st
 
 
 def headers_for(names: set[str], dialect: Dialect | None = None) -> tuple[str, ...]:
-    """The system headers a translation unit calling ``names`` has to include, in a stable order.
-
-    Closed over the dependencies too: a unit calling only ``py_mod`` still ends up with
-    ``py_floor``'s body, and that is what needs ``<type_traits>``.
-
-    :param names: every function name the emitted code calls.
-    :param dialect: which standalone dialect emitted them; ambient when omitted.
-    :returns: the include list, base headers first.
+    """The system headers a translation unit calling ``names`` includes, closed over dependencies
+    and in stable order with base headers first.
     """
     tables = tables_for(dialect)
     extra: set[str] = set()
@@ -3057,20 +2697,11 @@ def headers_for(names: set[str], dialect: Dialect | None = None) -> tuple[str, .
 
 # The C dialect
 #
-# C23 has no templates, no function overloading and no ``constexpr`` on functions, and its maths
-# library is not type-generic: ``sqrt(x)`` on a ``float`` promotes to ``double`` and rounds twice,
-# which ``std::sqrt(float)`` does not. ``<tgmath.h>`` would fix the second problem and create a
-# worse one -- its macros are named ``exp``, ``pow``, ``log``, ``round``, which is exactly the set
-# of names a scientific SDFG gives its containers.
-#
-# So the printer resolves the argument types and names the function for them -- ``sqrtf`` for a
-# ``float``, ``cpf_max_int64`` for two ``int64_t``. A helper that owns a loop is one typed
-# ``static inline`` function per type combination a call site instantiates (see :func:`c_instance`).
-# The unit defines no macro.
+# C23 lacks templates, overloading and function constexpr, and its math library is not type-generic.
+# ``<tgmath.h>`` macros would collide with scientific container names, so CPF resolves argument types
+# and calls the typed C function by name; loop-owning helpers are instantiated per type combination.
 
-#: dace type name -> the C type a helper the printers call BY NAME is instantiated at. The printer
-#: resolves its argument types and names the helper for the type C's own conversions give them, so
-#: the call is a plain function call and no dispatch macro is emitted.
+#: dace type name -> C type for named helper instantiations, resolved from C conversions.
 C_HELPER_TYPES: dict[str, str] = {
     "int32": "int32_t",
     "int64": "int64_t",
@@ -3116,11 +2747,8 @@ def c_arithmetic(name: str) -> bool:
 def c_symbol_type(name: str) -> str:
     """The type the C dialect picks a helper by for a SYMBOL of dace type ``name``.
 
-    Every signed integer is taken at ``int64``. A symbol's recorded width is not the width the unit
-    declares it with: one parsed from text carries ``DEFAULT_SYMBOL_TYPE``, and a nested function
-    takes as ``int64_t`` a symbol its caller declares ``int``. A helper instantiated at the recorded
-    width could narrow an ``int64_t`` value; widening a signed integer changes no value a narrower
-    helper returns without overflowing.
+    Signed integers widen to ``int64`` because a symbol's recorded width need not match its
+    declared width and widening preserves values a narrower helper returns.
     """
     return "int64" if name in C_INTEGER_PROMOTIONS or name in ("int32", "int64") else name
 
@@ -3136,13 +2764,9 @@ def c_integer_conversion(first: str, second: str) -> str:
 
 
 def c_common_type(types: tuple[str, ...]) -> str:
-    """The type of ``(a0) + (a1) + ...`` in C for operands of the dace types ``types``.
-
-    This is the type a ``_Generic`` selection on the sum of the arguments picks at compile time,
+    """The type of ``(a0) + (a1) + ...`` in C for operands of dace types ``types`` (at least one),
     computed at print time so the printer can name the typed helper directly.
 
-    :param types: dace type names (``'int64'``, ``'float32'``), at least one.
-    :returns: the dace type name of the result.
     :raises NotImplementedError: for a type with no C arithmetic spelling here.
     """
     promoted = [C_INTEGER_PROMOTIONS.get(name, name) for name in types]
@@ -3159,15 +2783,9 @@ def c_common_type(types: tuple[str, ...]) -> str:
 
 
 def c_minmax_call(stem: str, arguments: tuple[str, ...], types: tuple[str | None, ...] | None) -> str:
-    """A C ``Max``/``Min`` over two or more arguments, as nested calls to the typed binary helper.
+    """A C ``Max``/``Min`` over two or more arguments as nested calls to the typed binary helper,
+    instantiated at C's usual arithmetic conversions for each pair.
 
-    Nested left to right, and each call is instantiated at the type C's conversions give its two
-    operands, the type C's usual arithmetic conversions give ``(a) + (b)``.
-
-    :param stem: ``'cpf_max'`` or ``'cpf_min'``.
-    :param arguments: already-printed argument expressions.
-    :param types: the dace type name of each argument, as the printer resolved it.
-    :returns: the nested call.
     :raises NotImplementedError: if an argument type is unknown or has no ordering.
     """
     if types is None or len(types) != len(arguments) or any(dtype is None for dtype in types):
@@ -3184,24 +2802,10 @@ def c_minmax_call(stem: str, arguments: tuple[str, ...], types: tuple[str | None
     return nested
 
 
-#: ``(runtime name, C base name, family, arity)`` for every :data:`STD_RENAMES` entry that has a C
-#: counterpart. The family names the set of functions the argument type picks between:
-#:
-#: ``real``
-#:     ``<base>f`` for ``float``, ``<base>l`` for ``long double``, ``<base>`` otherwise -- which is
-#:     also what an integer argument gets, matching ``std::sqrt(int) -> double``.
-#: ``abs``
-#:     the integer, floating and complex absolute values, which C spells with five different names.
-#: ``complex``
-#:     ``conjf`` / ``conj`` / ``conjl``.
-#: ``elementary``
-#:     ``real``, plus the ``<complex.h>`` counterpart (``cexp``, ``cpow``) for a complex argument, which
-#:     the ``real`` association would silently convert to its real part.
-#:
-#: Arity 1 is picked by the PROMOTED argument type, so a ``short`` or an ``int8_t`` takes the ``int``
-#: function. Arity 2 and 3 are picked by the type C's conversions give the arguments together, which
-#: is the type the call converts them to anyway -- except ``frexp`` and ``ldexp``, whose second
-#: argument is an ``int`` exponent, so the first argument alone picks (``first2`` arity 2).
+#: ``(runtime name, C base name, family, arity)`` for each :data:`STD_RENAMES` entry with a C
+#: counterpart. Families: ``real`` (``f``/``l``/plain), ``abs``, ``complex`` (``conjf``/``conj``/``conjl``),
+#: and ``elementary`` (real plus complex ``c`` counterpart). Arity 1 picks by the promoted type; arity
+#: 2/3 pick by the common converted type, except ``frexp``/``ldexp`` (``first2``) use the first argument.
 C_MATH_SPEC: tuple[tuple[str, str, str, object], ...] = (
     ("Abs", "abs", "abs", 1),
     ("abs", "abs", "abs", 1),
@@ -3242,7 +2846,7 @@ C_MATH_SPEC: tuple[tuple[str, str, str, object], ...] = (
     ("lgamma", "lgamma", "real", 1),
     ("trunc", "trunc", "real", 1),
     ("hypot", "hypot", "real", 2),
-    # Called unqualified in C++, so no STD_RENAMES entry; C must type it inside a Max (cloudsc_monolith).
+    # Called unqualified in C++, so no STD_RENAMES entry; C must type it inside a Max.
     ("copysign", "copysign", "real", 2),
 )
 
@@ -3255,9 +2859,7 @@ C_TYPE_GENERIC_MATH: dict[str, str] = {
     "signbit": "signbit",
 }
 
-#: The ``<math.h>`` / ``<complex.h>`` function each family names for the type that picks it, with
-#: ``{base}`` the function's base name. The printer names the function itself, so a call reaches the
-#: function a type-generic call on its argument type would select.
+#: The math function each family names for the picking type, with ``{base}`` the base name.
 C_MATH_FUNCTIONS: dict[str, dict[str, str]] = {
     "real": {"float32": "{base}f"},
     "abs": {
@@ -3304,8 +2906,7 @@ def c_math_dispatch(name: str, types: tuple[str | None, ...] | None) -> tuple[st
     base, family, arity = C_TYPED_MATH[name]
     count = 2 if arity == "first2" else arity
     if types is not None and "complex128" in types:
-        # The widest type C has: whatever an untyped operand is, the call computes in it
-        # (contour_integral's ``np.power(z, slab_per_bc / 2 - n)``).
+        # The widest type C has: whatever an untyped operand is, the call computes in it.
         types = tuple("complex128" if dtype is None else dtype for dtype in types)
     if types is None or len(types) != count or any(dtype is None for dtype in types):
         raise NotImplementedError(
@@ -3349,23 +2950,14 @@ def pow_exponent_type(base_type: str | None, default: str) -> str:
 #: own typed pair (see :data:`C_TYPED_MINMAX_DEFINITIONS`).
 C_VARIADIC_MINMAX: dict[str, str] = {"Max": "cpf_max", "Min": "cpf_min", "max": "cpf_max", "min": "cpf_min"}
 
-#: :data:`REWRITES` in C. The component accessors and ``iround`` call a maths function whose C name
-#: depends on the argument type, so :func:`lowering_for` answers them; ``np_float_pow`` converts both
-#: operands to ``double``, which names ``pow`` outright.
+#: :data:`REWRITES` in C; typed math and ``iround`` are answered by :func:`lowering_for`.
 C_REWRITES: dict[str, tuple[int, str]] = {
     name: rewrite for name, rewrite in REWRITES.items() if name not in C_TYPED_MATH and name != "iround"
 }
 C_REWRITES["np_float_pow"] = (2, "(pow((double)({0}), (double)({1})))")
 
-#: The scalar types a cast can name once it has been through a SYMBOLIC expression. Sympy carries
-#: an unknown function by name, so ``static_cast<int64_t>(i)`` comes back out as ``int64_t(i)`` --
-#: a C++ functional cast, which C does not have. The expression printers are the only place that
-#: spelling can be answered: the text is built from the sympy tree, never from a hand-written body
-#: that :func:`c_cast_native_code` could reach.
-#:
-#: A closed list of the types with a C spelling. The ``dace::`` widths are deliberately absent, so
-#: a cast to one is left for ``dace.codegen.cpf.verify`` to report against the construct that wrote
-#: it rather than silently cast to something else.
+#: Closed list of C scalar types a symbolic cast may name. A ``dace::`` width is deliberately absent
+#: so verification reports the construct that wrote it rather than silently casting.
 C_SYMBOLIC_CAST_TYPES: tuple[str, ...] = (
     "bool",
     "char",
@@ -3403,9 +2995,7 @@ C_CTYPE_RENAMES.update(
     }
 )
 
-#: ``b`` wins only by comparing STRICTLY better, so a tie -- and a comparison false because an
-#: operand is NaN -- keeps ``a``. Same rule as the runtime's ``max``/``min``, which is what these
-#: stand in for.
+#: ``b`` wins only when comparing strictly better, preserving ``a`` on ties and NaNs like runtime max/min.
 C_MINMAX_CONDITIONS: tuple[tuple[str, str], ...] = (("cpf_max", "a < b"), ("cpf_min", "b < a"))
 
 #: ``cpf_max_<type>`` / ``cpf_min_<type>``: what a printed ``Max``/``Min`` calls by name (see
@@ -3421,11 +3011,8 @@ C_TYPED_MINMAX_DEFINITIONS: dict[str, str] = {
 #: no functional cast, and ``re + im * I`` evaluates, so a NaN or infinite component would propagate.
 C_COMPLEX_BUILDERS: dict[str, str] = {"dace::complex64": "cpf_complex64", "dace::complex128": "cpf_complex128"}
 
-#: The C form of every :data:`INLINE_DEFINITIONS` entry a printer calls by name, plus the two
-#: ``<numeric>`` functions C has no counterpart for at all (``gcd`` / ``lcm``, which are a rename in
-#: C++ and a definition here). The helpers a native body calls with a loop of their own are typed
-#: per instantiation instead (:func:`c_instance`). An out-parameter helper takes the address of the
-#: lvalue the call names (:func:`c_helper_call`).
+#: The C form of every printer-called inline definition plus ``gcd``/``lcm``; loop-owning helpers are
+#: instantiated per call site (:func:`c_instance`).
 C_INLINE_DEFINITIONS: dict[str, str] = dict(C_TYPED_MINMAX_DEFINITIONS)
 # C11 6.2.5p13: a complex has the representation of a two-element array of its real type.
 C_INLINE_DEFINITIONS.update(
@@ -3463,14 +3050,10 @@ C_DIVMOD_HALF_BODY = (
     "{T} quotient;\n{T} remainder;\ncpf_py_divmod_{t}(numerator, denominator, &quotient, &remainder);\nreturn %s;"
 )
 
-#: Runtime helper -> ``(parameters, (types, return type, body) groups)``.
-#:
-#: A call picks its helper by the type C's conversions give the arguments of the ``{T}`` parameters.
-#: ``ipow``'s exponent and a shift's amount are counts and an out-parameter receives a result, so
-#: none of those picks; a ``{T} *`` parameter is passed the address of the lvalue the call names. A
-#: helper exists only for the types its groups list, so an argument of any other type is refused at
-#: print time. In a body ``{T}`` is the C type, ``{t}`` the dace type a sibling helper is named for,
-#: ``{f}`` the ``<math.h>`` suffix and ``{U}`` the unsigned type of the same width.
+#: Runtime helper -> ``(parameters, (types, return type, body) groups)``. Each call is typed from
+#: C conversions on ``{T}`` parameters; other parameters (exponents, counts, out-pointers) do not
+#: pick. In bodies ``{T}`` is the C type, ``{t}`` the dace type, ``{f}`` the math suffix and ``{U}``
+#: the unsigned type of the same width.
 C_TYPED_HELPER_SPECS: dict[str, tuple[tuple[tuple[str, str], ...], tuple[tuple[tuple[str, ...], str, str], ...]]] = {
     "int_ceil": (
         (("{T}", "numerator"), ("{T}", "denominator")),
@@ -3583,8 +3166,7 @@ C_TYPED_HELPER_SPECS: dict[str, tuple[tuple[tuple[str, str], ...], tuple[tuple[t
             ),
         ),
     ),
-    # Integral input is already floored, so it comes back unchanged -- narrowing an int64 through
-    # ``(int)floor(...)`` would truncate it to 32 bits.
+    # Integral input is already floored; narrowing an int64 through ``(int)floor(...)`` would truncate it.
     "ifloor": (
         (("{T}", "value"),),
         ((C_SIGNED_DTYPES, "{T}", "return value;"), (C_FLOATING_DTYPES, "int", "return (int)floor{f}(value);")),
@@ -3686,10 +3268,8 @@ C_HELPER_ARITIES: dict[str, dict[int, str]] = {"heaviside": {1: "heaviside_1", 2
 
 
 def c_typed_helpers() -> tuple[dict[str, str], dict[str, tuple[str, ...]], dict[str, tuple[str, ...]], dict[str, str]]:
-    """``(definitions, dependencies, types per helper, result types)`` for :data:`C_TYPED_HELPER_SPECS`.
-
-    Each instantiation is one ``static inline`` function named ``cpf_<helper>_<dace type>``, which is
-    what a printer that resolved its argument types calls. A ``void`` helper has no result type.
+    """``(definitions, dependencies, types per helper, result types)`` for
+    :data:`C_TYPED_HELPER_SPECS`. Each instantiation is ``cpf_<helper>_<dace type>``.
     """
     definitions: dict[str, str] = {}
     dependencies: dict[str, tuple[str, ...]] = {}
@@ -3734,9 +3314,8 @@ C_TYPED_HELPER_RESULTS: dict[str, str] = {
 
 
 def c_helper_spec(name: str, count: int) -> str | None:
-    """The :data:`C_TYPED_HELPER_SPECS` entry a call to ``name`` with ``count`` arguments names, or ``None``.
-
-    :raises NotImplementedError: for an arity a split helper has no entry for.
+    """The :data:`C_TYPED_HELPER_SPECS` entry a call to ``name`` with ``count`` arguments names, or
+    ``None``; raises for an arity a split helper does not have.
     """
     if name in C_HELPER_ARITIES:
         if count not in C_HELPER_ARITIES[name]:
@@ -3758,7 +3337,7 @@ def c_helper_operand_types(name: str, types: tuple[str | None, ...] | None) -> t
 def c_helper_dispatch(name: str, types: tuple[str | None, ...] | None) -> str:
     """The dace type the typed helper ``name`` is instantiated at for arguments of ``types``.
 
-    :raises NotImplementedError: if a picking argument's type is unknown, or no helper takes the type.
+    :raises NotImplementedError: if an argument type is unknown or no helper takes that type.
     """
     operands = c_helper_operand_types(name, types)
     if operands is None or any(dtype is None for dtype in operands):
@@ -3772,10 +3351,7 @@ def c_helper_dispatch(name: str, types: tuple[str | None, ...] | None) -> str:
 
 
 def c_helper_result_type(name: str, types: tuple[str | None, ...] | None) -> str | None:
-    """The dace type a call to ``name`` evaluates to, or ``None`` if its operand types are unknown.
-
-    :raises NotImplementedError: if no helper takes the operands' type (see :func:`c_helper_dispatch`).
-    """
+    """The dace type a call to ``name`` evaluates to, or ``None`` if its operand types are unknown."""
     operands = c_helper_operand_types(name, types)
     if operands is None or any(dtype is None for dtype in operands):
         return None
@@ -3783,8 +3359,9 @@ def c_helper_result_type(name: str, types: tuple[str | None, ...] | None) -> str
 
 
 def c_helper_call(name: str, arguments: tuple[str, ...], types: tuple[str | None, ...] | None) -> str:
-    """The call to the typed helper :func:`c_helper_dispatch` picks for ``name``; an out-parameter is
-    passed the address of the lvalue the call site names."""
+    """The call to the typed helper :func:`c_helper_dispatch` picks; out-parameters receive the
+    address of the lvalue the call site names.
+    """
     dtype = c_helper_dispatch(name, types)
     passed = (
         "&(%s)" % argument if ptype.endswith("*") else argument
@@ -3812,23 +3389,11 @@ C_SCALAR_SPELLINGS: dict[str, str] = {
 
 
 def c_scan_definition(name: str, kind: str, operation: str, source: str, target: str, accumulator: str) -> str:
-    """One prefix scan as a C function over its three independent types.
+    """One prefix scan as a C function over independent input, output and accumulator types.
 
-    Input, output and accumulator types are independent, which is why the C++ form is a template over
-    ``<It, OutIt, T>``: the compaction a prefix sum exists for scans an ``int8_t`` 0/1 mask into
-    ``int64_t`` ranks. The accumulator takes the SEED's type, never the input's -- folded at ``int8_t``
-    the mask wraps at 128 -- and is a non-const local, so a ``const`` seed still gives OpenMP a
-    reduction variable it can write.
+    The accumulator takes the seed's type and is a non-const local so OpenMP can reduce it.
 
-    :param name: the instantiation's name.
-    :param kind: ``'incl'`` or ``'excl'``. The ``scan`` directive splits the body into an input phase
-                 and a scan phase, and ``exclusive`` names them the other way round.
-    :param operation: a :data:`SCAN_OPERATIONS` key.
-    :param source: the input element's dace type.
-    :param target: the output element's dace type.
-    :param accumulator: the seed's dace type.
-    :returns: the definition.
-    :raises NotImplementedError: for a min or max over a complex accumulator, which has no order.
+    :raises NotImplementedError: for min/max over a complex accumulator, which has no order.
     """
     if operation in ("min", "max") and accumulator in C_COMPLEX_DTYPES:
         raise NotImplementedError(f"CPF cannot render a {operation} scan over {accumulator}: the type has no order")
@@ -3846,10 +3411,8 @@ def c_scan_definition(name: str, kind: str, operation: str, source: str, target:
     )
 
 
-#: The duplicate check's first lines: a guard (``parallel`` true) whose team has one thread runs its scatter in
-#: order either way, which is correct for any indices, so it reports a collision, the never-unsafe answer, and takes
-#: the sequential path without the check's two passes over the indices (E5 ``scatter``: 3.5x at one thread). A
-#: nested caller (``parallel`` false) still gets the exact answer.
+#: A one-thread team runs a scatter in order whatever the indices, so the check reports a collision
+#: (never unsafe) and the sequential path skips both passes; nested callers still get exact results.
 COLLISION_SERIAL_EXIT = (
     "#ifdef _OPENMP",
     "    if (parallel && omp_get_max_threads() == 1) return 1;",
@@ -3860,11 +3423,8 @@ COLLISION_SERIAL_EXIT = (
 
 
 def collision_prefix_probe(tag: str) -> tuple[str, ...]:
-    """Tag + verify a birthday-sized prefix first, as ``dace::detect_collision`` does: a repeating index ends the
-    check there, and a prefix spanning the whole index array is the answer.
-
-    :param tag: the tag array's C spelling.
-    :returns: the probe's lines.
+    """Tag and verify a birthday-sized prefix first; a repeating index ends the check there, and a
+    prefix spanning the whole array is the answer.
     """
     return (
         "    long long head = 1024 + (long long)(4.0 * sqrt((double)capacity));",
@@ -3885,12 +3445,8 @@ OPENMP_HEADER = ("#ifdef _OPENMP", "#include <omp.h>", "#endif")
 
 
 def c_detect_collision_definition(name: str, index: str, tag: str) -> str:
-    """The scatter guard's duplicate check as a C function, typed for its index and tag arrays.
-
-    :param name: the instantiation's name.
-    :param index: the index array's dace element type.
-    :param tag: the tag array's dace element type.
-    :returns: the definition.
+    """The scatter guard's duplicate check in C over index and tag arrays: pass 1 tags slots, pass 2
+    verifies owners, skipping indices outside ``[0, capacity)``.
     """
     return "\n".join(
         (
@@ -3925,13 +3481,7 @@ def c_detect_collision_definition(name: str, index: str, tag: str) -> str:
 
 
 def c_detect_collision_rows_definition(name: str, index: str, tag: str) -> str:
-    """The duplicate check within each of ``rows`` consecutive rows, as a C function (see the C++ overload).
-
-    :param name: the instantiation's name.
-    :param index: the index array's dace element type.
-    :param tag: the tag array's dace element type.
-    :returns: the definition.
-    """
+    """The duplicate check within each of ``rows`` consecutive rows in C."""
     tag_c = C_SCALAR_SPELLINGS[tag]
     return "\n".join(
         (
@@ -3979,16 +3529,9 @@ def c_detect_collision_rows_definition(name: str, index: str, tag: str) -> str:
 
 
 def c_detect_collision_sized_definition(name: str, index: str, tagged: str) -> str:
-    """The duplicate check sizing its own ``int64_t`` tag buffer from ``max(idx)``, kept per thread and grown
-    only when ``max(idx)`` grows, so a check inside a loop allocates nothing after its first call.
-
-    A failed growth reports a collision, the answer that is never unsafe: the guard then takes its
-    sequential path (as does a scatter that cannot run in parallel, :data:`COLLISION_SERIAL_EXIT`).
-
-    :param name: the instantiation's name.
-    :param index: the index array's dace element type.
-    :param tagged: the tag-array instantiation it calls.
-    :returns: the definition.
+    """The duplicate check sizing its own tag buffer from ``max(idx)``, kept per thread and grown
+    only when needed. Failed growth reports a collision (the never-unsafe answer), selecting the
+    sequential path.
     """
     return "\n".join(
         (
@@ -4017,17 +3560,10 @@ def c_detect_collision_sized_definition(name: str, index: str, tagged: str) -> s
 
 
 def c_sort_definition(name: str, element: str) -> str:
-    """``std::sort`` over a contiguous range as a C function: an OpenMP task mergesort.
+    """``std::sort`` over a contiguous range as an OpenMP task mergesort: task-split ranges heap
+    sorted at leaves and merged through one buffer. Without OpenMP it runs on one thread.
 
-    The range halves into tasks down to a leaf of about a quarter of one thread's share, each leaf
-    heapsorts (the comparison stays inline and typed, where ``qsort`` pays an indirect call per
-    comparison), and each join merges through one buffer allocated once. Without OpenMP the pragmas
-    are ignored and the same recursion runs on one thread.
-
-    :param name: the instantiation's name.
-    :param element: the range's dace element type.
-    :returns: the definition.
-    :raises NotImplementedError: for a complex element, which ``<`` does not order.
+    :raises NotImplementedError: for a complex element, which has no order.
     """
     if element in C_COMPLEX_DTYPES:
         raise NotImplementedError(f"CPF cannot sort {element} values in C: the type has no order")
@@ -4139,8 +3675,9 @@ C_ARG_INSTANCE_NAME: "re.Pattern" = re.compile(
 
 
 def c_arg_pair_definition(value: str, index: str) -> str:
-    """The (value, index) pair of ``value`` x ``index`` in C: its struct, its order and its constructor, as
-    ``dace/arg_reduction.h`` declares them. A complex value orders lexicographically, real part first."""
+    """The C ``(value, index)`` arg pair: struct, order (lexicographic complex, real first) and
+    constructor.
+    """
     v, i = C_SCALAR_SPELLINGS[value], C_SCALAR_SPELLINGS[index]
     pair, tag = f"cpf_arg_pair_{value}_{index}", f"{value}_{index}"
     if value in C_COMPLEX_DTYPES:
@@ -4157,8 +3694,9 @@ def c_arg_pair_definition(value: str, index: str) -> str:
 
 
 def c_arg_combine_definition(kind: str, value: str, index: str) -> str:
-    """Two threads' argmax / argmin pairs merged into one: the better value wins, a tie goes to the lower index (the
-    higher one for a ``_last`` kind), and a NaN pair wins as the sequential scan keeps it."""
+    """Merge two threads' argmax/argmin pairs: better value wins, ties keep the first or last index,
+    and a NaN pair wins as the sequential scan keeps it.
+    """
     pair, tag = f"cpf_arg_pair_{value}_{index}", f"{value}_{index}"
     op = kind.removesuffix("_last")
     better = (
@@ -4179,8 +3717,9 @@ def c_arg_combine_definition(kind: str, value: str, index: str) -> str:
 
 
 def c_arg_step_definition(kind: str, value: str, index: str) -> str:
-    """One thread's argmax / argmin step over the pair of ``value`` x ``index``: a strictly better value wins, and
-    an equal one too for a ``_last`` kind."""
+    """One thread's argmax/argmin step over a value-index pair: strictly better wins, and equal too
+    for a ``_last`` kind.
+    """
     v, i, tag = C_SCALAR_SPELLINGS[value], C_SCALAR_SPELLINGS[index], f"{value}_{index}"
     pair = f"cpf_arg_pair_{tag}"
     op = kind.removesuffix("_last")
@@ -4200,12 +3739,10 @@ C_REDUCE_INSTANCE_NAME: "re.Pattern" = re.compile(
 
 
 def c_reduce_definition(name: str, operation: str, parallel: bool, source: str, accumulator: str) -> str:
-    """One ``dace::reduce`` entry as a C function over its input and seed types; the accumulator takes the seed's.
+    """One ``dace::reduce`` entry as a C function over its input and seed types; the accumulator
+    takes the seed's type. A complex sum or product uses a declared combiner.
 
-    A complex sum or product reduces through a combiner declared in the function; any other complex fold runs
-    sequentially, OpenMP having no reduction for it.
-
-    :raises NotImplementedError: for a min or max over a complex accumulator, which has no order.
+    :raises NotImplementedError: for min/max over a complex accumulator, which has no order.
     """
     if operation in ("min", "max") and accumulator in C_COMPLEX_DTYPES:
         raise NotImplementedError(
@@ -4234,11 +3771,8 @@ def c_reduce_definition(name: str, operation: str, parallel: bool, source: str, 
 
 @functools.lru_cache(maxsize=None, typed=True)
 def c_instance(name: str) -> tuple[str, tuple[str, ...]] | None:
-    """``(definition, dependencies)`` of the typed C instantiation ``name``, or ``None`` for any other name.
-
-    A helper that owns a loop is one function per type combination a call site uses, and its name
-    carries the combination, so the definition is recovered from the finished text exactly as
-    :func:`helpers_used` recovers every other helper.
+    """``(definition, dependencies)`` of the typed C instantiation ``name``, or ``None`` for any other
+    name.
 
     :raises NotImplementedError: for a combination the family cannot order.
     """
@@ -4482,14 +4016,8 @@ C_UNSUPPORTED: dict[str, str] = {
     ),
 }
 
-#: Helpers C answers with a REWRITE of the CALL SITE rather than a definition or a refusal -- a
-#: third lane, and the only one, so the anti-rot tests can still insist every C++ helper is
-#: accounted for. Each needs something only the call site knows: the scan's neutral elements and
-#: the scan itself need the element types the call site names (:func:`c_scan_identities`,
-#: :func:`c_scan`), the duplicate check needs its arrays' types (:func:`c_detect_collision`), and
-#: the find-first takes a predicate, which in C++ is a lambda and in C becomes a function of its own
-#: over the names the predicate reads (:func:`c_find_first`). The transpose's C call names its element type
-#: (``cpf_ttranspose_<type>``), which the expansion writes itself.
+#: C answers these helpers by rewriting the call site instead of defining or refusing them, since
+#: each needs types or a predicate only the call site knows.
 C_REWRITTEN_IN_NATIVE_CODE: frozenset[str] = frozenset(
     {"min_identity", "max_identity", "find_first_index", "detect_collision"}
     | {"scan_%s_%s" % (kind, operation) for kind in ("incl", "excl") for operation in SCAN_OPERATIONS}
@@ -4498,9 +4026,7 @@ C_REWRITTEN_IN_NATIVE_CODE: frozenset[str] = frozenset(
     | {"cpf_atomic_max", "cpf_atomic_min", "ttranspose"}
 )
 
-#: Headers CPF's C output always includes. ``<stdbool.h>`` spells ``bool`` / ``true`` / ``false`` before C23, where
-#: they became keywords and the header is a no-op: gcc 14 still defaults to ``gnu17``. ``<tgmath.h>`` is deliberately
-#: absent -- see the section header above.
+#: Headers CPF C output always includes; ``<tgmath.h>`` is deliberately absent (see above).
 C_BASE_HEADERS: tuple[str, ...] = (
     "<stdint.h>",
     "<stdbool.h>",
@@ -4538,10 +4064,7 @@ class Tables(NamedTuple):
     unsupported: dict[str, str]
     #: ``dace::``-namespaced type -> its plain spelling.
     ctype_renames: dict[str, str]
-    #: One alternation over every ``ctype_renames`` key, longest first so a prefix
-    #: (``dace::uint``) cannot pre-empt a longer name (``dace::uint64``) -- the trailing ``\b``
-    #: already prevents that, this only keeps the intent explicit. Lets :func:`rewrite_ctypes`
-    #: rename every ctype in one pass instead of one pass per table entry.
+    #: One alternation over every ``ctype_renames`` key, longest first.
     ctype_pattern: "re.Pattern"
     #: Headers every unit includes.
     base_headers: tuple[str, ...]
@@ -4557,9 +4080,7 @@ class Tables(NamedTuple):
     instances: Callable[[str], tuple[str, tuple[str, ...]] | None]
 
 
-#: An OPTIONAL explicit template-argument list between a helper's name and its call parentheses
-#: (``get_scratch<ScanTag>(...)``, ``arg_pair_of<std::complex<double>, int64_t>(...)``). Deliberately narrow --
-#: no parentheses, one level of nesting, one line -- so a comparison chain (``a < b && c > (d)``) cannot read as one.
+#: Optional explicit template-argument list between a helper name and its call parentheses.
 EXPLICIT_TEMPLATE_ARGUMENTS = r"(?:<(?:[^<>();{}\n]|<[^<>();{}\n]*>)*>\s*)?"
 
 
@@ -4600,15 +4121,9 @@ def _tables(
     )
 
 
-#: What a DEVICE unit adds to :data:`INLINE_DEFINITIONS`: the runtime functions a device library
-#: expansion calls, written out the same way the host ones are. Device-only, so they are NOT in the
-#: shared table -- every body here holds a kernel launch or ``__global__``, which a host compiler
-#: cannot parse.
-#:
-#: They are reached the same way too. A ``FindFirst`` or ``Scan`` on a device graph expands to a
-#: HOST tasklet plus a wrapper in the device unit, and the wrapper calls one of these; CPF's own
-#: definition stands in for the runtime header the wrapper would otherwise include, exactly as
-#: ``find_first_index`` and ``scan_incl_sum`` stand in for ``dace/scan.hpp`` on the host.
+#: Runtime functions device library expansions call, emitted only for device units: these bodies hold
+#: kernels or ``__global__`` and cannot be parsed by a host compiler. They replace runtime headers
+#: exactly as host definitions do.
 HIP_DEVICE_INLINE_DEFINITIONS: dict[str, str] = {
     "get_scratch": "//: The CUB scratch pool, as much of it as one entry point can hold: one buffer per tag,\n"
     "//: allocated on first use and grown, never shrunk, so a repeated call pays no allocation.\n"
@@ -5045,9 +4560,8 @@ HIP_DEVICE_INLINE_DEFINITIONS: dict[str, str] = {
     "static inline gpuError_t segmented_inclusive_max(const T *in, T *out, int64_t n, int64_t s, gpuStream_t stream) {\n"
     "    return segments_inclusive(in, out, cpf_segments{n, s, n / s, 1, n / s}, cpf_cub_maximum(), max_identity<T>(), stream);\n"
     "}",
-    # ``ArgReduce``'s CUDA expansion calls ``dace::cub::arg_reduce`` and, for a strided or transformed read,
-    # ``dace::cub::gather_iterator``. Without these the node took its host OpenMP lowering, which read the
-    # device operand on the host (SIGSEGV: argmax_with_index, tsvc_2_s318, tsvc_2_s3110 on CUDA).
+    # ArgReduce CUDA expansion calls dace::cub::arg_reduce and, for strided or transformed reads,
+    # dace::cub::gather_iterator.
     "gather_iterator": "//: A strided, transformed read ``xf(base[j * stride])``, indexed as an array is.\n"
     "struct IdentityXf {\n"
     "    template <typename T> __host__ __device__ T operator()(const T &v) const { return v; }\n"
@@ -5137,9 +4651,9 @@ HOST_FUNCTION_HEAD = re.compile(r"^static (?=(?:constexpr )?inline )", re.MULTIL
 
 
 def host_device(definition: str) -> str:
-    """``definition`` with every helper function ``__host__ __device__``: a kernel of the device unit calls
-    ``cpf_min`` and its other helpers too, and the judge's nvcc has no ``--expt-relaxed-constexpr`` to admit a
-    ``constexpr`` host function there."""
+    """``definition`` with every helper function made ``__host__ __device__`` so device code can call
+    the shared helpers.
+    """
     return HOST_FUNCTION_HEAD.sub("static __host__ __device__ ", definition)
 
 
@@ -5165,9 +4679,7 @@ HIP_DEFINITION_DEPENDENCIES: dict[str, tuple[str, ...]] = {
     "segmented_inclusive_max": ("segments_inclusive", "max_identity"),
 }
 
-#: The CUB scratch pool's tag types, which reach the text as template ARGUMENTS rather than as
-#: calls. Renamed here, with the type table, because that is what runs over the whole unit -- a
-#: name table entry would need a call to fire on.
+#: CUB scratch-pool tag types renamed as template arguments rather than calls.
 HIP_CTYPE_RENAMES: dict[str, str] = {
     **CTYPE_RENAMES,
     "dace::cub::ScanTag": "ScanTag",
@@ -5183,26 +4695,15 @@ HIP_CTYPE_RENAMES: dict[str, str] = {
 #: The CUDA unit's spelling of the same types: :data:`HIP_CTYPE_RENAMES` with NVIDIA's bfloat16.
 CUDA_CTYPE_RENAMES: dict[str, str] = {**HIP_CTYPE_RENAMES, "dace::bfloat16": "__nv_bfloat16"}
 
-#: Environments a DEVICE rendering supplies for itself, so that
-#: ``framecode.generate_standalone_footer`` does not refuse them. Everything else with code to run
-#: or a library to link is still refused: a single entry point has nowhere to run an initializer.
-#:
-#: ``CUDA`` declares the toolkit as a CMake package. A device dialect is BUILT by that toolkit's
-#: compiler, so the package is there by construction, and there is nothing to find and nothing to
-#: link. ``ScanScratch``, ``DetectScratch`` and ``SortScratch`` pre-allocate and release the CUB scratch pool;
-#: :data:`HIP_DEVICE_INLINE_DEFINITIONS`'s ``get_scratch`` allocates on first use and frees at
-#: static destruction, so both halves of that handshake are inside the unit.
+#: Environments a device rendering supplies itself so standalone footer checks do not refuse them.
+#: ``CUDA`` is built by the toolkit compiler; the scratch-pool environments allocate and release
+#: CUB scratch within the unit.
 DEVICE_PROVIDED_ENVIRONMENTS: frozenset[str] = frozenset({"CUDA", "ScanScratch", "DetectScratch", "SortScratch"})
 
 
 class VendorLibrary(NamedTuple):
-    """What a unit that calls one vendor library carries in place of the DaCe environment that wraps it.
-
-    The DaCe environment reaches the library through DaCe's own headers (``dace_blas.h``, the handle
-    wrappers), an initializer and its CMake discovery; a standalone unit has none of those. It includes the
-    library's own system headers, defines at file scope what the DaCe wrapper would have provided, and names
-    the library on the caller's link line (:attr:`dace.codegen.cpf.Rendering.link`). The library itself is
-    the environment's to provide -- the judge image installs it like any other system library.
+    """What a unit calling one vendor library carries in place of its DaCe environment: system
+    headers, link tokens, file-scope definitions and optional wrapper header text.
     """
 
     #: System headers, in include order, angle brackets included.
@@ -5226,9 +4727,8 @@ class VendorLibrary(NamedTuple):
         return self.link(code) if callable(self.link) else self.link
 
 
-#: OpenBLAS's own pthreads pool would compete with the unit's OpenMP team for the cores (DaCe's
-#: ``DeferOpenBlasThreadsToOpenMP``: contour_integral's LU solves ran 12x slower that way), so a pthreads build is
-#: kept on one thread when the unit is loaded. Weak, so a BLAS without the OpenBLAS extensions still links.
+#: One-thread a pthreads OpenBLAS when OpenMP is used so its pool does not compete for cores.
+#: Weak, so a BLAS without OpenBLAS extensions still links.
 OPENBLAS_THREADS_DEFINITION = """\
 #ifdef _OPENMP
 #include <omp.h>
@@ -5303,9 +4803,7 @@ def libxsmm_link(code: str) -> tuple[str, ...]:
     return root_link("LIBXSMM_ROOT", ("-lxsmm",)) + openblas_link(code)
 
 
-#: :class:`dace::blas::SmallGemm` (``dace_libxsmm.h``) in C, per real type: a plan dispatches the LIBXSMM kernel of
-#: one shape once, packing a transposed operand of at most ``CPF_SMALL_GEMM_PACK`` elements; a shape past the
-#: kernel bound or coefficients no kernel has take the CBLAS call. C units' LIBXSMM expansions call it.
+#: C spelling of DaCe ``SmallGemm`` per real type: plan a LIBXSMM kernel for bounded shapes, else CBLAS.
 LIBXSMM_C_DEFINITIONS = "\n".join(
     f"""\
 typedef struct {{
@@ -5470,13 +4968,12 @@ HIP_BRANCH = re.compile(r"\s*#\s*if\s+defined\(__HIPCC__\)\s*\|\|\s*defined\(WIT
 
 
 def vendor_wrapper(path: str, seen: set[str], hip: bool = False) -> tuple[list[str], str]:
-    """DaCe's wrapper header at ``path`` (relative to the ``dace`` package) as inline text: its system includes,
-    and its body with ``namespace dace`` respelled to :data:`VENDOR_NAMESPACE`. A wrapper it includes by quoted
-    path comes first, once per unit (``seen``); ``#pragma once`` and comments-only lines are dropped.
+    """DaCe's wrapper header at ``path`` as inline text: system includes and body with ``namespace
+    dace`` respelled to :data:`VENDOR_NAMESPACE`.
 
-    The header's HIP/CUDA branch is resolved for the unit (``hip``), and a ``#define`` of that branch becomes
-    what it stands for: an object-like rename is applied to the text, a configuration flag (``HIPBLAS_V2``, the
-    default from ROCm 7 on) is dropped. A nested ``#if`` of the branch stays inline, its includes with it.
+    Quoted includes are inlined once (``seen``); ``#pragma once`` and comment-only lines are
+    dropped. The HIP/CUDA branch is resolved for ``hip``, turning object-like defines into
+    renames and dropping configuration flags.
 
     :returns: ``(system headers, definitions)``.
     """
@@ -5552,16 +5049,11 @@ LIBRARY_HANDLE_FIELD: "re.Pattern" = re.compile(
 
 
 def share_library_handles(code: str) -> str:
-    """``code`` with each library handle field of its state struct (:data:`LIBRARY_HANDLE_FIELD`) an ``inline static``
-    member, so the unit holds one handle across calls instead of one per call.
+    """Make each library handle field of a state struct an ``inline static`` member, so one handle
+    is shared across calls instead of created and destroyed per call.
 
-    A standalone entry builds its state struct on its own stack, so a handle held by value in it was created by every
-    call (``cublasCreate`` on the first ``Get()``, a cuSOLVER workspace with it) and destroyed on return. As a static
-    member the field keeps its name and its calls (``__state->cublas_handle.Get()`` reads a static member through the
-    pointer), the aggregate initialization of the struct skips it, and the struct stays one definition in both units
-    of the kernel, which share the one handle. It is created by the first call that uses it and destroyed at exit.
-    Calls share it, so they run one at a time: the entry sets the handle's stream and pointer mode on every call and
-    drains the device before it returns. Unchanged when the unit holds no handle.
+    Static members keep their name and calls, are skipped by aggregate initialization, and are
+    created on first use and destroyed at exit. Calls share the handle one at a time.
     """
     return LIBRARY_HANDLE_FIELD.sub(
         lambda m: f"{m['indent']}inline static {VENDOR_NAMESPACE}::{m['type']} {m['name']};", code
@@ -5593,9 +5085,7 @@ VENDOR_FAMILIES: tuple[tuple[str, "re.Pattern"], ...] = (
 )
 
 
-#: A vendor library family's name, and the identifiers -- calls, types, enumerators -- that say a unit names it.
-#: Wider than :data:`VENDOR_FAMILIES`: a device unit repeats the host's state struct, whose ``hipfftHandle``
-#: field needs the header although that unit calls nothing of the library.
+#: Family identifiers (calls, types, enumerators) that mark a unit as using a library.
 VENDOR_NAMES: dict[str, "re.Pattern"] = {
     "blas": re.compile(r"\b(?:cblas_|Cblas)\w+"),
     "lapack": re.compile(r"\b(?:LAPACKE_\w+|LAPACK_(?:ROW|COL)_MAJOR|lapack_(?:int|complex_\w+))\b"),
@@ -5622,16 +5112,17 @@ LINE_COMMENT: "re.Pattern" = re.compile(r"//[^\n]*")
 
 
 def vendor_families(code: str) -> tuple[str, ...]:
-    """The vendor library families ``code`` calls into, in :data:`VENDOR_FAMILIES` order. Comments call nothing: a
-    loop commented with the call it stands for (:func:`library_calls` off) links no library."""
+    """The vendor library families ``code`` calls into, in :data:`VENDOR_FAMILIES` order; comments
+    call nothing.
+    """
     code = LINE_COMMENT.sub("", code)
     return tuple(family for family, call in VENDOR_FAMILIES if call.search(code))
 
 
 def vendor_environments(environments) -> list:
-    """The environment classes among ``environments`` that :data:`VENDOR_LIBRARIES` covers, in key order. A
-    code object names its environments by their registration path
-    (``dace.libraries.blas.environments.openblas.OpenBLAS``); the table, by class name."""
+    """The environment classes among ``environments`` that :data:`VENDOR_LIBRARIES` covers, in key
+    order.
+    """
     from dace.library import get_environment  # dace.library imports the code generators, which import this
 
     found = {env.__name__: env for env in map(get_environment, environments) if env.__name__ in VENDOR_LIBRARIES}
@@ -5639,11 +5130,12 @@ def vendor_environments(environments) -> list:
 
 
 def vendor_libraries(environments, code: str, dialect: Dialect | None = None) -> list[VendorLibrary]:
-    """The :data:`VENDOR_LIBRARIES` entries of ``environments`` (code-object names) that ``code`` uses, in key
-    order. An environment is listed for the library a node PREFERS, also when its expansion fell back to the pure
-    one (an int64 GEMV has no CBLAS call); such a unit carries none of the library's headers or link tokens. A
-    library is used when ``code`` names one of its :attr:`~VendorLibrary.families` (:data:`VENDOR_NAMES`), or its
-    inlined wrapper's namespace (a state struct's handle field, which the device unit repeats without the call)."""
+    """The :data:`VENDOR_LIBRARIES` entries of ``environments`` that ``code`` uses, in key order.
+
+    An environment is listed for the library a node prefers even when its expansion fell back
+    to a pure form, in which case the unit carries none of the library headers or links. A
+    library is used when ``code`` names one of its families or its inlined wrapper namespace.
+    """
     code = LINE_COMMENT.sub("", code)
     named = {family for family, names in VENDOR_NAMES.items() if names.search(code)}
     wrapped = VENDOR_QUALIFIED.search(code) is not None or f"{VENDOR_NAMESPACE}::" in code
@@ -5658,9 +5150,7 @@ def vendor_libraries(environments, code: str, dialect: Dialect | None = None) ->
     ]
 
 
-#: Environments EVERY standalone rendering supplies for itself. ``ParallelSTL`` links TBB for
-#: libstdc++'s ``std::execution`` backend; CPF drops the policy (:data:`POLICY_SORT_CALL`), so the
-#: unit needs no library.
+#: Environments every standalone rendering supplies itself; CPF drops the ParallelSTL policy.
 PROVIDED_ENVIRONMENTS: frozenset[str] = frozenset({"ParallelSTL"})
 
 #: ``std::sort`` under a ``std::execution`` policy, up to its first range argument. The policy is
@@ -5703,9 +5193,7 @@ TABLES: dict[Dialect, Tables] = {
         c_or_tile_instance,
         f"{C_INSTANCE_NAMES}|{tile_functions.CALL_NAMES}",
     ),
-    # The HIP unit is C++, so it takes the C++ vocabulary and adds to it: the ROCm toolkit's own
-    # headers, which ship with the compiler that builds the unit, and the device counterparts of
-    # the runtime functions a DEVICE library expansion calls (:data:`HIP_INLINE_DEFINITIONS`).
+    # The HIP unit uses the C++ vocabulary plus ROCm headers and device helper definitions.
     Dialect.STANDALONE_HIP: _tables(
         STD_RENAMES,
         REWRITES,
@@ -5734,11 +5222,9 @@ TABLES: dict[Dialect, Tables] = {
 
 
 def tables_for(dialect: Dialect | None = None) -> Tables:
-    """The lowering vocabulary of ``dialect``, or of the ambient dialect when none is given.
+    """The lowering vocabulary of ``dialect``, or the ambient dialect when none is given.
 
-    :raises ValueError: for :attr:`Dialect.RUNTIME`, which has no vocabulary at all -- a runtime
-                        rendering emits ``dace::`` names and never consults these tables, so
-                        reaching here under it means the caller forgot a :func:`dialect_scope`.
+    :raises ValueError: for :attr:`Dialect.RUNTIME`, which has no vocabulary.
     """
     resolved = dialect if dialect is not None else _active_dialect
     if resolved not in TABLES:
@@ -5749,10 +5235,8 @@ def tables_for(dialect: Dialect | None = None) -> Tables:
     return TABLES[resolved]
 
 
-#: Plain scalar type spellings a library expansion may write a FUNCTIONAL cast with
-#: (``double(0)``, the ``Scan`` expansion's seed). C has no functional cast, so these become
-#: ordinary cast expressions. Anchored on a closed list of type names rather than on "identifier
-#: followed by ``(``", which would rewrite every call in the body.
+#: Closed list of scalar type spellings a library expansion may cast with functionally. C has no
+#: functional cast, so these become ordinary cast expressions.
 C_CAST_TYPES: tuple[str, ...] = (
     # A BLAS expansion's complex ``alpha`` / ``beta`` (``dace::complex128(1)``), before or after the type rename.
     "dace::complex128",
@@ -5786,21 +5270,16 @@ C_CAST_TYPES: tuple[str, ...] = (
 _C_STATIC_CAST = re.compile(r"\bstatic_cast\s*<\s*([^<>;{}]+?)\s*>\s*\(")
 _C_FUNCTIONAL_CAST = re.compile(r"(?<![\w:.])(" + "|".join(C_CAST_TYPES) + r")\s*\(")
 
-#: A complex type a library expansion constructs from its two components (``dace::complex128(1.0, 0.0)``, a BLAS
-#: ``alpha``), before or after the type rename -> the :data:`C_COMPLEX_BUILDERS` function that builds it in C. The
-#: cast expression :data:`_C_FUNCTIONAL_CAST` writes would be ``(double _Complex)(1.0, 0.0)``: a cast of the comma
-#: operator, so the imaginary component alone.
+#: Complex type names a library expansion constructs from two components -> the C builder function.
+#: A cast of ``(re, im)`` would be a comma expression, not a complex value.
 C_COMPLEX_CONSTRUCTORS: dict[str, str] = {
     **C_COMPLEX_BUILDERS,
     **{C_CTYPE_RENAMES[name]: builder for name, builder in C_COMPLEX_BUILDERS.items()},
 }
 _C_COMPLEX_CONSTRUCTOR = re.compile(r"(?<![\w:.])(" + "|".join(map(re.escape, C_COMPLEX_CONSTRUCTORS)) + r")\s*\(")
 
-#: The scan's min / max neutral element per element type, as a C constant expression. Mirrors
-#: ``dace::scan::min_identity`` / ``max_identity``: infinity where the type has one, otherwise the
-#: extreme value. The C++ version is one function template; C needs the type spelled out, and the
-#: call site already spells it (``min_identity<double>()``), so a constant is enough and no
-#: definition has to be emitted.
+#: Scan min/max neutral constant expressions per element type, mirroring the runtime identity
+#: templates (infinity when available, else the extreme value).
 C_SCAN_IDENTITIES: dict[str, tuple[str, str]] = {
     "int": ("INT_MAX", "INT_MIN"),
     "long": ("LONG_MAX", "LONG_MIN"),
@@ -5817,11 +5296,9 @@ _C_IDENTITY_CALL = re.compile(r"(?:::)?(?:\w+::)*\b(min|max)_identity\s*<\s*([A-
 def c_scan_identities(code: str) -> str:
     """Replace every ``min_identity<T>()`` / ``max_identity<T>()`` with its C constant.
 
-    Must run BEFORE the qualified-name rewrite: the name carries an explicit template argument, so
-    it is not an ordinary call the name table could map.
+    Must run before the qualified-name rewrite since the template argument makes it not an
+    ordinary call.
 
-    :param code: the C++ body, with its ctypes already renamed.
-    :returns: the body with the identities spelled as C.
     :raises NotImplementedError: on an element type with no ordered extreme (complex).
     """
 
@@ -5839,10 +5316,7 @@ def c_scan_identities(code: str) -> str:
 
 
 #: ``target = dace::find_first_index((begin), (end), [&](long long __i) -> bool { return (pred); },
-#: parallel);`` -- the one statement ``ExpandFindFirstCPU`` writes.
-#: Anchored on the whole statement, target included. The bounds are captured as ONE group and spliced
-#: through unread: the expansion parenthesizes each of them, so they arrive as two call arguments
-#: however many commas the extents contain.
+#: parallel);`` -- the exact statement ``ExpandFindFirstCPU`` writes.
 _C_FIND_FIRST_CALL = re.compile(
     r"([^;{}\n]+?)\s*=\s*(?:::)?(?:[A-Za-z_]\w*::)*find_first_index\s*\(\s*"
     r"(.+?),\s*\[&\]\s*\(\s*long long\s+([A-Za-z_]\w*)\s*\)\s*->\s*bool\s*\{\s*return\s+(.+?)\s*;\s*\}"
@@ -5855,16 +5329,9 @@ C_READ_IDENTIFIER: "re.Pattern" = re.compile(r"(?<![\w.])(?<!->)([A-Za-z_]\w*)\b
 
 
 def c_find_first_definition(name: str, index: str, predicate: str, parameters: tuple[str, ...]) -> str:
-    """The cancelling parallel search as a C function over one predicate.
-
-    The answer is a min-reduction and is exact; the hint is shared and races by design -- every value
-    it takes is a real firing index, so a lost update costs pruning, never correctness.
-
-    :param name: the function's name.
-    :param index: the index name the predicate subscripts with.
-    :param predicate: the predicate in C, parenthesized.
-    :param parameters: the declarations of the names the predicate reads.
-    :returns: the definition.
+    """The cancelling parallel search as a C function over one predicate. The min answer is exact;
+    the shared hint races by design but every value is a real firing index, so a lost update
+    only costs pruning.
     """
     return "\n".join(
         (
@@ -5922,16 +5389,10 @@ def c_find_first_definition(name: str, index: str, predicate: str, parameters: t
 
 
 def c_find_first(code: str, site: NativeSite | None) -> str:
-    """Rewrite a ``find_first_index`` call over a C++ lambda into a call to a search function of its own.
+    """Rewrite a ``find_first_index`` call over a C++ lambda into a call to a search function of its
+    own, passing each name the predicate reads that the site types. Only the exact statement the
+    CPU expansions write is matched; anything else is left for ``dace.codegen.cpf.verify``.
 
-    C has no lambda and no way to hand a capturing predicate to a function, so the predicate is pasted
-    into a function the site defines, and each name it reads that the site types becomes a parameter.
-    Deliberately narrow: it matches the exact statement the two CPU expansions write, and anything else
-    is left alone for ``dace.codegen.cpf.verify`` to report as an unlowered ``dace::`` name.
-
-    :param code: the body, C already apart from the search.
-    :param site: the typed names at the call site; its ``functions`` receives the search function.
-    :returns: the body with the search spelled as C.
     :raises NotImplementedError: at a site that types no names, or for a read name C cannot spell.
     """
 
@@ -5964,21 +5425,11 @@ def c_find_first(code: str, site: NativeSite | None) -> str:
     return _C_FIND_FIRST_CALL.sub(replace, code)
 
 
-#: A ``std::`` name that reaches the emitted text WITHOUT passing an expression printer -- a
-#: library expansion's hand-written C++ body, or a pass that writes one. Neither lowering lane sees
-#: those, and in C a ``std::`` name is not a name at all, so this is the table that answers them.
-#:
-#: Only the type-generic maths (``std::isnan`` ...) is derived from the printer tables. Every other
-#: ``std::`` maths function is overloaded on its argument type, which a hand-written body does not
-#: name, so it is left for ``dace.codegen.cpf.verify`` to report: renamed onto the ``double``
-#: function it would compute a ``float`` argument at the wrong precision.
-#:
-#: The rest are the names with no printer entry at all. ``std::abort`` is the assumption guard:
-#: canonicalization traps a violated symbol assumption with ``if ((N < 0)) { std::abort(); }`` and
-#: DEDUPS its own guards by searching tasklet bodies for that literal text, so the spelling is
-#: fixed at the source. The ``mem*`` trio and ``std::size_t`` are spelled the same in C once the
-#: namespace goes. ``std::sort`` becomes the heapsort typed for its range (:func:`c_sort`), and
-#: ``std::copy`` the ``memmove`` it performs (:func:`c_copy`).
+#: ``std::`` names reaching hand-written emitted C++ without passing an expression printer.
+#: Type-generic math derives from the printer tables; overloaded math is left for verification so a
+#: float argument is not silently computed at double precision. The rest are names with no printer
+#: entry: ``std::abort`` is the fixed assumption-guard spelling, the ``mem*`` trio and ``size_t``
+#: drop their namespace, and sort/copy become typed C helpers.
 C_NATIVE_RENAMES: dict[str, str] = {
     cpp: C_STD_RENAMES[runtime]
     for runtime, cpp in STD_RENAMES.items()
@@ -5994,10 +5445,7 @@ C_NATIVE_RENAMES.update(
     }
 )
 
-#: One alternation over every :data:`C_NATIVE_RENAMES` key, longest first. Every key is a distinct
-#: literal ``std::`` name and no replacement value contains ``std::``, so the tens of sequential
-#: passes this used to be never interacted -- folding them into one pass over the original text
-#: changes nothing they could produce.
+#: One alternation over :data:`C_NATIVE_RENAMES`, longest first.
 _C_NATIVE_RENAME_PATTERN = re.compile(
     r"(?:::)?\b(" + "|".join(re.escape(name) for name in sorted(C_NATIVE_RENAMES, key=len, reverse=True)) + r")\b"
 )
@@ -6047,14 +5495,8 @@ C_COPY_CALL = re.compile(r"(?:::)?\bstd::copy\s*\(")
 
 
 def c_copy(code: str) -> str:
-    """Spell each ``std::copy(first, last, out)`` as the ``memmove`` it performs.
-
-    The expansions that write it copy a contiguous range of a trivially copyable element type, and
-    nothing CPF renders reads the output end the C++ call returns. A call whose arguments do not split
-    into three is left alone, so ``dace.codegen.cpf.verify`` reports it by name.
-
-    :param code: the body as the expansion wrote it.
-    :returns: the body with every such copy as a ``memmove``.
+    """Spell each ``std::copy(first, last, out)`` as the ``memmove`` it performs; a call whose
+    arguments do not split into three is left for ``dace.codegen.cpf.verify``.
     """
 
     def rewrite(match: "re.Match", arguments: tuple[str, ...]) -> str | None:
@@ -6069,12 +5511,8 @@ def c_copy(code: str) -> str:
 def c_rewrite_calls(
     code: str, opening: "re.Pattern", rewrite: Callable[["re.Match", tuple[str, ...]], str | None]
 ) -> str:
-    """Replace each call ``opening`` finds by ``rewrite(match, arguments)``; ``None`` leaves the call alone.
-
-    :param code: the body.
-    :param opening: matches a call up to and including its ``(``.
-    :param rewrite: the replacement for one call, given its arguments split on top-level commas.
-    :returns: the body with each rewritten call replaced.
+    """Replace each call ``opening`` finds by ``rewrite(match, arguments)``; ``None`` leaves the call
+    alone. Arguments are split on top-level commas.
     """
     pieces: list[str] = []
     position = 0
@@ -6121,9 +5559,9 @@ C_SUBSCRIPTED: "re.Pattern" = re.compile(r"([A-Za-z_]\w*)\s*\[")
 
 
 def c_offset_base(argument: str) -> str:
-    """``argument`` with its enclosing parentheses dropped and every parenthesized leftmost operand of a ``+``
-    opened: ``((A + i) + j * M)`` -> ``A + i``. The leftmost operand of a pointer sum is the pointer, so the
-    text left starts with the array an offset expression points into."""
+    """``argument`` with enclosing parentheses dropped and every parenthesized leftmost operand of a
+    ``+`` opened: ``((A + i) + j * M)`` -> ``A + i``.
+    """
     text = argument.strip()
     while text.startswith("("):
         if c_encloses(text, 0):
@@ -6164,7 +5602,7 @@ def c_native_array_dtype(argument: str, site: NativeSite | None, call: str) -> s
 
 
 def c_native_value_dtype(argument: str, site: NativeSite | None, call: str) -> str:
-    """The type of the scalar ``argument``: a typed name, an element of a typed array, or a value whose
+    """The type of scalar ``argument``: a typed name, an element of a typed array, or a value whose
     cast or scan identity spells its type.
 
     :raises NotImplementedError: for any other expression.
@@ -6214,10 +5652,8 @@ C_TYPED_HELPER_CALL: "re.Pattern" = re.compile(r"cpf_[a-z_]+?_(%s)\s*\(" % "|".j
 
 
 def c_native_scalar_dtype(argument: str, site: NativeSite | None, call: str) -> str:
-    """The type of a scalar ``argument`` of a hand-written body: an integer or floating literal, a typed helper's
-    call (:data:`C_TYPED_HELPER_CALL`), else what :func:`c_native_value_dtype` reads off the site.
-
-    :raises NotImplementedError: for any other expression.
+    """The type of scalar ``argument``: an integer or floating literal, a typed helper's call, else
+    what :func:`c_native_value_dtype` reads off the site.
     """
     text = argument.strip()
     if re.fullmatch(r"[+-]?\d+[lLuU]*", text):
@@ -6231,11 +5667,8 @@ def c_native_scalar_dtype(argument: str, site: NativeSite | None, call: str) -> 
 
 
 def c_native_ipow(code: str, site: NativeSite | None) -> str:
-    """Every ``ipow`` call of a hand-written body as the typed C helper for its base's type.
-
-    C has no overloading, so ``ipow`` is one helper per base type (``cpf_ipow_int64``), picked by the type of the
-    base; the C++ dialect's ``ipow`` template is not there. Rewritten innermost first, so an ``ipow`` base is typed
-    by the helper it already became.
+    """Every ``ipow`` call of a hand-written body as the typed C helper for its base's type,
+    innermost first.
 
     :raises NotImplementedError: if a base is not a value the site types.
     """
@@ -6251,8 +5684,9 @@ def c_native_ipow(code: str, site: NativeSite | None) -> str:
 
 
 def c_instance_call(name: str, arguments: tuple[str, ...]) -> str:
-    """A call to the typed instantiation ``name``. The instantiation is built here, so a type combination
-    it cannot take is refused at the call site that asked for it."""
+    """A call to typed instantiation ``name``, building it here so an unsupported type combination is
+    refused at the requesting call site.
+    """
     c_instance(name)
     return "%s(%s)" % (name, ", ".join(arguments))
 
@@ -6267,9 +5701,6 @@ C_SCAN_CALL: "re.Pattern" = re.compile(r"(?:::)?(?:[A-Za-z_]\w*::)*\bscan_(incl|
 def c_sort(code: str, site: NativeSite | None) -> str:
     """Spell each ``std::sort(first, last)`` as a call to the heapsort typed for the range's element.
 
-    :param code: the body as the expansion wrote it.
-    :param site: the typed names at the call site.
-    :returns: the body with every sort as a typed call.
     :raises NotImplementedError: if the element type is unknown or has no order.
     """
 
@@ -6305,7 +5736,7 @@ C_ARG_PIECE: "re.Pattern" = re.compile(
 
 
 def c_arg_pairs(code: str) -> str:
-    """Spell each argmax / argmin piece as the C instance typed for its value and index.
+    """Spell each argmax/argmin piece as the C instance typed for its value and index.
 
     :raises NotImplementedError: for a value or index type C has no spelling for.
     """
@@ -6322,11 +5753,8 @@ def c_arg_pairs(code: str) -> str:
 
 
 def c_reduce(code: str, site: NativeSite | None) -> str:
-    """Spell each reduction call as a call to the reduction typed for its input and its seed.
+    """Spell each reduction call as a call to the reduction typed for its input and seed.
 
-    :param code: the body as the expansion wrote it.
-    :param site: the typed names at the call site.
-    :returns: the body with every reduction as a typed call.
     :raises NotImplementedError: if a type is unknown, or the operation has no order over the seed's type.
     """
 
@@ -6341,11 +5769,8 @@ def c_reduce(code: str, site: NativeSite | None) -> str:
 
 
 def c_scan(code: str, site: NativeSite | None) -> str:
-    """Spell each prefix-scan call as a call to the scan typed for its input, its output and its seed.
+    """Spell each prefix-scan call as a call to the scan typed for its input, output and seed.
 
-    :param code: the body as the expansion wrote it.
-    :param site: the typed names at the call site.
-    :returns: the body with every scan as a typed call.
     :raises NotImplementedError: if a type is unknown, or the operation has no order over the seed's type.
     """
 
@@ -6364,13 +5789,8 @@ def c_scan(code: str, site: NativeSite | None) -> str:
 
 
 def c_native_renames(code: str) -> str:
-    """Spell the ``std::`` names a hand-written body carries the C way.
-
-    ``std::min<T>`` / ``std::max<T>`` become the typed helper for ``T``. An untyped ``std::min``
-    names no type to pick a helper by, so it is left for ``dace.codegen.cpf.verify`` to report.
-
-    :param code: the body as the expansion or pass wrote it.
-    :returns: the body with each :data:`C_NATIVE_RENAMES` name replaced.
+    """Spell the ``std::`` names a hand-written body carries the C way. ``std::min<T>`` / ``std::max<T>``
+    become typed helpers; untyped ones are left for ``dace.codegen.cpf.verify``.
     """
     if "std::" not in code:
         return code
@@ -6378,11 +5798,8 @@ def c_native_renames(code: str) -> str:
     return _C_NATIVE_RENAME_PATTERN.sub(lambda match: C_NATIVE_RENAMES[match.group(1)], code)
 
 
-#: ``std::numeric_limits<T>::max()`` / ``::lowest()`` per element type, as C constants. The two
-#: reduction seeds a tile reduction writes, and the only two members CPF sees. C has no class
-#: template to ask, so the constant is spelled here from ``<limits.h>`` and ``<float.h>``;
-#: ``lowest()`` is the most negative FINITE value, which for a float type is ``-<T>_MAX`` and NOT
-#: ``<T>_MIN`` (that one is the smallest positive normal).
+#: ``numeric_limits<T>::max()`` / ``::lowest()`` per element type as C constants. ``lowest()`` is the
+#: most negative finite value (``-<T>_MAX``), not ``<T>_MIN``.
 C_NUMERIC_LIMITS: dict[str, tuple[str, str]] = {
     "int": ("INT_MAX", "INT_MIN"),
     "unsigned int": ("UINT_MAX", "0"),
@@ -6405,12 +5822,9 @@ _C_NUMERIC_LIMIT_CALL = re.compile(
 def c_numeric_limits(code: str) -> str:
     """Replace every ``numeric_limits<T>::max()`` / ``::lowest()`` with its C constant.
 
-    Must run BEFORE the qualified-name rewrite: the name carries an explicit template argument and
-    a member call, so it is not an ordinary call the name table could map. Any other member is left
-    alone and reaches ``dace.codegen.cpf.verify``, which reports it against the node that wrote it.
+    Must run before the qualified-name rewrite because of the explicit template argument. Any
+    other member is left for ``dace.codegen.cpf.verify``.
 
-    :param code: the C++ body, with its ctypes already renamed.
-    :returns: the body with the two extremes spelled as C.
     :raises NotImplementedError: on an element type with no C constant for its extremes.
     """
 
@@ -6427,22 +5841,18 @@ def c_numeric_limits(code: str) -> str:
     return _C_NUMERIC_LIMIT_CALL.sub(replace, code)
 
 
-#: ``target = dace::detect_collision(idx, (n)[, [(rows),] owner, (capacity)], parallel);`` -- the one
-#: statement the two ``ScatterConflictCheck`` CPU expansions write. The arguments are split by
-#: :func:`c_call_arguments` rather than by the pattern, so an argument carrying a comma inside
-#: parentheses cannot split the call.
+#: ``target = dace::detect_collision(idx, (n)[, [(rows),] owner, (capacity)], parallel);`` -- the
+#: exact statement the ``ScatterConflictCheck`` CPU expansions write.
 _C_DETECT_COLLISION_CALL = re.compile(
     r"([^;{}\n]+?)\s*=\s*(?:::)?(?:[A-Za-z_]\w*::)*detect_collision\s*\((.*?)\)\s*;", re.DOTALL
 )
 
 
 def c_call_arguments(printed: str) -> tuple[str, ...] | None:
-    """Split one call's printed argument list on its TOP-LEVEL commas.
+    """Split one call's printed argument list on its top-level commas.
 
-    :param printed: the text between a call's outermost parentheses.
-    :returns: the arguments, or ``None`` if the brackets do not balance -- which means the pattern
-              that produced ``printed`` stopped inside a nested call, and the caller must leave the
-              text alone.
+    :returns: the arguments, or ``None`` if brackets do not balance (the pattern stopped inside
+              a nested call, so the caller must leave the text alone).
     """
     arguments: list[str] = []
     depth = 0
@@ -6468,18 +5878,9 @@ def c_call_arguments(printed: str) -> tuple[str, ...] | None:
 def c_detect_collision(code: str, site: NativeSite | None) -> str:
     """Rewrite a ``detect_collision`` call into a call to the C function typed for its arrays.
 
-    C cannot spell the C++ overload pair as a call: the index and tag element types are template
-    parameters and the three arities are three functions. The call site knows both -- five arguments
-    means a tag array the caller wired, six a per-row check over one, three means the function sizes
-    one of its own -- and ``site`` types the arrays.
+    Five arguments mean a caller-supplied tag array, six a per-row check and three a self-sizing
+    check; ``site`` types the arrays. Other arities are left for ``dace.codegen.cpf.verify``.
 
-    Must run BEFORE the qualified-name rewrite, which would otherwise leave the C++ call shape in
-    place with only its namespace stripped. A call of any other arity is LEFT ALONE, so it reaches
-    ``dace.codegen.cpf.verify`` and is reported against the node that emitted it.
-
-    :param code: the C++ body, with its ctypes already renamed.
-    :param site: the typed names at the call site.
-    :returns: the body with the check spelled as C.
     :raises NotImplementedError: if an array's element type is unknown at the site.
     """
 
@@ -6508,25 +5909,16 @@ def c_detect_collision(code: str, site: NativeSite | None) -> str:
 
 
 def c_cast_native_code(code: str) -> str:
-    """Rewrite the C++ casts in a hand-written body to C casts.
-
-    Native tasklet bodies are emitted verbatim, so this is the only point at which a library
-    expansion's own C++ can be re-spelled. The two forms that actually appear are the ``Scan``
-    expansion's ``static_cast<long>(n)`` length and its ``double(0)`` seed.
-
-    :param code: the body, after :func:`rewrite_native_code` has re-spelled its ``dace::`` names.
-    :returns: the body with both cast forms written as ``(type)(...)``.
+    """Rewrite the C++ casts in a hand-written body to C casts, covering the ``static_cast<T>(...)``
+    and functional ``T(...)`` forms library expansions emit.
     """
     code = _C_STATIC_CAST.sub(lambda match: "(%s)(" % match.group(1), code)
     return _C_FUNCTIONAL_CAST.sub(lambda match: "(%s)(" % match.group(1), c_complex_constructors(code))
 
 
 def c_complex_constructors(code: str) -> str:
-    """Rewrite every two-component complex construction in a hand-written body to its C builder.
-
-    :param code: the body, with or without its ``dace::`` complex types renamed.
-    :returns: the body with each ``T(re, im)`` written as ``cpf_complex<bits>(re, im)``; a one-argument
-              construction is a cast, left to :func:`c_cast_native_code`.
+    """Rewrite every two-component complex construction in a hand-written body to its C builder; a
+    one-argument construction is a cast left to :func:`c_cast_native_code`.
     """
     pieces, done = [], 0
     for match in _C_COMPLEX_CONSTRUCTOR.finditer(code):

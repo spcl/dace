@@ -33,14 +33,11 @@ from dace import cpf_lowering, dtypes
 from dace.symbolic_engine import Basic as SymbolicBasic
 
 # Re-exported so a consumer asks `symbolic` for a head instead of naming sympy.
-# Unreferenced HERE, and `ruff-check --fix` runs in pre-commit -- without the noqa it deletes them.
+# Re-exported head; noqa keeps ruff from deleting the unreferenced import.
 from dace.symbolic_engine import Boolean as SymbolicBoolean  # noqa: F401
 from dace.symbolic_engine import Expr as SymbolicExpr  # noqa: F401
 
-#: The OpenMP thread count, defined by frame code rather than passed in. Sizing a per-thread
-#: buffer needs the value at ALLOCATION time, but the count is an OpenMP runtime property and must
-#: not enter the ABI -- ``SDFG.arglist`` drops every ``__dace``-prefixed name, so this is usable in
-#: a shape without appearing in any signature. Always defined, so a pass may use it unconditionally.
+#: OpenMP thread count supplied by frame code; usable in shapes without entering the ABI.
 NUM_THREADS_SYMBOL = "__dace_num_threads"
 
 # Re-exported so callers reach the facts API as ``symbolic.ask``, ``symbolic.Facts``, ...
@@ -117,10 +114,7 @@ class _SymbolDTypeContext(threading.local):
 
         # The lowest level in the stack is reserved for "no stack active".
         self.ctx_stack: list[types.MappingProxyType[str, dtypes.typeclass]] = [types.MappingProxyType({})]
-        # Parallel stack of hashable fingerprints. ``pystr_to_symbolic`` is cached on the text
-        # alone, but the same text names a different symbol under a different authority, so the
-        # fingerprint goes in the key. Maintained on push/pop -- computing it per parse would put
-        # a sort on one of the hottest paths in the compiler.
+        # Fingerprint stack parallel to ``ctx_stack``: parse caching keys on the active authority.
         self.key_stack: list[AuthorityKey] = [AuthorityKey.of(())]
 
     def prepare(self, authority: dict[str, "dtypes.typeclass"]) -> tuple[types.MappingProxyType, "AuthorityKey"]:
@@ -152,11 +146,7 @@ class _SymbolDTypeContext(threading.local):
         return self.ctx_stack[-1]
 
     def push(self, authority: dict[str, "dtypes.typeclass"]) -> types.MappingProxyType[str, "dtypes.typeclass"]:
-        """
-        Adds a new level of authoritative dtype to the context.
-
-        :param authority: Mapping from symbol name to its authoritative dtype.
-        """
+        """Add a new authoritative dtype level to the context."""
         return self.push_prepared(self.prepare(authority))
 
     def pop(self) -> "_SymbolDTypeContext":
@@ -192,23 +182,11 @@ class _SymbolDTypeContext(threading.local):
 
     @staticmethod
     def _is_scalar_symbol_dtype(dtype: "dtypes.typeclass") -> bool:
-        """
-        Whether a dtype is a concrete scalar that can override a symbol's serialized
-        dtype: a plain :class:`~dace.dtypes.typeclass` with a real numpy scalar type.
-        Subclasses such as ``pointer``/``callback``/``vector`` are excluded even
-        though their ``.type`` may be a numpy scalar (a pointer's is its target's),
-        as is the typeless ``void`` of an untyped dynamic map-range connector.
-        """
+        """Whether ``dtype`` is a concrete scalar that can override a symbol's serialized dtype."""
         return type(dtype) is dtypes.typeclass and dtype.type is not None
 
 
-# Authoritative dtype of the symbols an enclosing scope declares while an SDFG
-# element is being serialized (name -> typeclass). ``DaceSympySerializer._print_Symbol``
-# consults this so a scoped symbol's emitted dtype is a deterministic function of the
-# SDFG scope rather than of the symbol instance's own dtype, which SymPy's expression
-# cache can leave stale (it conflates same-named symbols of different dtypes). The map
-# only ever *overrides*: a name it does not declare keeps the symbol's own dtype, so a
-# bare ``serialize_symbolic`` call (empty map) behaves exactly as before.
+# Active serialization symbol-dtype authority; overrides only names the scope declares.
 _SERIALIZATION_SYMBOL_DTYPES = _SymbolDTypeContext()
 
 
@@ -248,14 +226,11 @@ def symbol_dtype_authority_active() -> bool:
 @contextlib.contextmanager
 def serialization_symbol_dtypes(authority: dict[str, "dtypes.typeclass"], inherit: bool = False, prepared=None):
     """
-    Temporarily override, while serializing symbolic expressions, the dtype used for
-    each scope-declared symbol, restoring the previous mapping on exit. Only concrete
-    scalar dtypes are kept; any other (e.g. a ``void`` dynamic-connector type) is left
-    out so that symbol keeps its own dtype.
+    Temporarily override the dtype used for scope-declared symbols while serializing.
 
     :param authority: Mapping from symbol name to its authoritative dtype.
-    :param inherit: Keep the enclosing level's entries that ``authority`` does not override.
-    :param prepared: ``authority`` already passed through :func:`prepare_serialization_symbol_dtypes`.
+    :param inherit: Keep enclosing entries that ``authority`` does not override.
+    :param prepared: ``authority`` prepared by :func:`prepare_serialization_symbol_dtypes`.
     """
     if prepared is None and inherit:
         prepared = prepare_serialization_symbol_dtypes(authority)
@@ -285,23 +260,14 @@ _SERIALIZED_TYPED_COMPLEX_CONSTANT = re.compile(
     rf"\(\s*(?:(?P<re>{_SERIALIZED_COMPLEX_FLOAT})\s*(?P<op>[+-])\s*)?"
     rf"(?P<im>{_SERIALIZED_COMPLEX_FLOAT})j\s*\)(?P<csuffix>c64|c128)\b"
 )
-# Tokens in a Python expression string that require AST-based rewriting before
-# being handed to SymPy (boolean ops, comparisons, bitwise ops, attribute/subscript, etc.).
-# The ``.`` matches attribute access only (not a numeric decimal point): routing a float
-# literal through ``ast.parse`` would round a near-max value like HUGE up to ``inf``.
+# Tokens requiring AST rewriting before SymPy parsing; ``.`` matches attribute access only.
 _NEEDS_AST_REWRITE = re.compile(
     r"\bnot\b|\band\b|\bor\b|\bNone\b|==|!=|\bis\b|\bif\b|[&]|[|]|[\^]|[~]|[<<]|[>>]|[//]|%|\.(?![0-9])|[\[]|[\]]"
 )
 
 
 def has_serialized_symbol_escape(expr) -> bool:
-    """True if `expr` carries the `$name` wire escape (see `DaceSympySerializer._print_Symbol`).
-
-    A DaCe symbol name is a valid Python identifier, so no writer predating the escape could ever have
-    emitted a `$`: its presence in a file stamped below the escape's wire version means the stamp is
-    wrong, not that the content is old. Takes any value because a symbolic property deserializes ints
-    and floats through the same path, and only a string can carry the escape.
-    """
+    """True when ``expr`` carries the ``$name`` serialization escape."""
     return isinstance(expr, str) and bool(_SERIALIZED_SYMBOL.search(expr))
 
 
@@ -309,18 +275,10 @@ def _is_sympy_number(expr) -> bool:
     return bool(getattr(expr, "is_Number", False) or getattr(expr, "is_number", False))
 
 
-# NOTE: Up to (including) version 1.8, sympy.abc._clash is a dictionary of the
-# form {'N': sympy.abc.N, 'I': sympy.abc.I, 'pi': sympy.abc.pi}
-# Since version 1.9, the values of this dictionary are None. In the dictionary
-# below, we recreate it to be as in versions < 1.9.
+# Recreate SymPy < 1.9's clashing symbol names.
 _sympy_clash = {k: v or getattr(sympy.abc, k) for k, v in sympy.abc._clash.items()}
 
-# SymPy 1.13 changes the behavior of `==` such that floats with different precisions
-# are always different.
-# For DaCe, mostly the comparison of value (ignoring precision) is relevant which
-# can be done with `equal_valued`. However, `equal_valued` was only introduced in
-# SymPy 1.12, so we fall back to `==` in that case (which ignores precision in those versions).
-# For convenience, we provide this functionality in our own SymPy layer.
+# SymPy 1.13 compares float precision in ``==``; compare by value with ``equal_valued`` when available.
 if packaging_version.Version(sympy.__version__) < packaging_version.Version("1.12"):
 
     def equal_valued(x, y):
@@ -369,9 +327,7 @@ class symbol(sympy.Symbol):
 
     def __new__(cls, name=None, dtype=None, **assumptions):
         name, dtype = _symbol_spec(name, dtype)
-        # A symbol is its name: SymPy sees the same assumption on every symbol (a scalar, so real), so equal names are
-        # equal symbols everywhere. The declaration travels with this object only to ``SDFG.add_symbol``; integrality
-        # and signs come from the facts where an expression is simplified.
+        # A symbol is its name: declarations travel only to ``SDFG.add_symbol``; facts supply assumptions.
         self = sympy.Symbol.__xnew__(cls, name, real=True)
         self.declaration = SymbolDeclaration(
             dtype,
@@ -391,15 +347,6 @@ class symbol(sympy.Symbol):
         return self.declaration.dtype
 
     def _eval_subs(self, old, new):
-        """
-        From sympy: Override this stub if you want to do anything more than
-        attempt a replacement of old with new in the arguments of self.
-
-        See also
-        ========
-
-        _subs
-        """
         try:
             # Compare DaCe symbols by name rather than type/assumptions
             if self.name == old.name:
@@ -474,29 +421,11 @@ def sympy_symbol(name=None, dtype=None, **assumptions) -> symbol:
 
 
 def is_symbol_leaf(value) -> bool:
-    """Plain DaCe symbol leaf carrying an authoritative `.dtype`.
-
-    Exact-kind, not `isinstance`: `UndefinedSymbol` subclasses `symbol` and a dtype must not be read
-    off the `?` sentinel.
-    """
+    """Plain DaCe symbol leaf carrying an authoritative ``dtype`` (exact kind, so ``UndefinedSymbol`` is excluded)."""
     return type(value) is symbol
 
 
-#: Sentinel symbol for tile-shape broadcast dimensions in the K-dim
-#: vectorisation track (design section 3.8.1).
-#:
-#: A descriptor with shape ``(W_0, ONE, W_2)`` declares that dim 1 is a
-#: broadcast (size-1) dimension that downstream codegen must address as
-#: replicated -- not collapse-and-fold-out. Transformations that special-case
-#: literal-1 dims (length-1-array-to-scalar conversion, soft-squeeze in cpp
-#: codegen, ``to_unsqueeze`` in schedule trees) skip dims marked ``ONE`` via
-#: :func:`has_one_marker`.
-#:
-#: Final lowering substitutes ``ONE -> 1`` at the bottom of the per-arch
-#: codegen pipeline, so the C++ literal is unchanged for actual indexing.
-#: User direction 2026-06-10: name is literally ``"ONE"``; full-tile idx
-#: arrays always carry ``ONE`` for non-dependent dims so the gather lib
-#: nodes' broadcast lowering is uniform across CPU and GPU expansions.
+#: Sentinel symbol for tile-shape broadcast dimensions; lowered to 1 by final codegen.
 ONE = symbol("ONE", dtype=dtypes.int32, integer=True, positive=True)
 
 #: The marker's name -- the only part of :data:`ONE` that survives storage in an SDFG.
@@ -504,42 +433,19 @@ ONE_NAME = "ONE"
 
 
 def has_one_marker(s) -> bool:
-    """Whether expression ``s`` carries the :data:`ONE` broadcast marker.
-
-    Matches on the symbol NAME, not on sympy object identity. A same-named ``ONE`` reparsed from
-    a subset or shape string carries no assumptions, so it is a different sympy object than
-    :data:`ONE` (which carries ``positive=True``) and compares unequal. The name is what the
-    marker contract is written on (user direction 2026-06-10).
-
-    :param s: A shape entry: Python int, sympy ``Basic`` or :class:`SymExpr`.
-    :returns: ``True`` iff a free symbol named ``ONE`` occurs in ``s``.
-    """
+    """Whether ``s`` carries the ``ONE`` broadcast marker, matched by symbol name rather than object identity."""
     if not isinstance(s, sympy.Basic):
         return False
     return any(isinstance(fs, sympy.Symbol) and fs.name == ONE_NAME for fs in s.free_symbols)
 
 
 def collapse_one_dims(shape, treat_one_symbol_as_one: bool = False):
-    """Drop literal-1 dims (and optionally :data:`ONE`-marked dims) from a shape.
+    """
+    Drop literal-1 dims (and, opt-in, :data:`ONE`-marked dims) from a shape.
 
-    Two modes per user direction 2026-06-10:
-
-    * **Default** (``treat_one_symbol_as_one=False``): drops literal Python
-      ``1`` entries only. The sympy :data:`ONE` sentinel survives so
-      transformations that special-case its identity (per design 3.8.2 the
-      ``ONE``-marker firewall in :class:`ConvertLengthOneArraysToScalars`)
-      keep working. ``(8, 1)`` -> ``(8,)``; ``(8, ONE)`` -> ``(8, ONE)``.
-
-    * **Opt-in** (``treat_one_symbol_as_one=True``): also drops dims that
-      :func:`has_one_marker` accepts. Used by sites that need the
-      "structural-equivalent" view (e.g. ``resolve_gather_deps`` in
-      :mod:`dace.libraries.tileops.lanes`, the GatherLift tile-shape
-      lookup, and test assertions). ``(8, ONE)`` -> ``(8,)`` here.
-
-    :param shape: A shape tuple / list / sequence; entries may be Python
-        ints, sympy ``Basic`` instances, or :class:`SymExpr`.
-    :param treat_one_symbol_as_one: Whether to also drop ``ONE``-symbol dims.
-    :returns: A new tuple with the requested entries removed in source order.
+    :param shape: Shape sequence.
+    :param treat_one_symbol_as_one: Also drop dims accepted by :func:`has_one_marker`.
+    :returns: A new tuple with the requested entries removed.
     """
 
     def is_dropped(s):
@@ -551,27 +457,7 @@ def collapse_one_dims(shape, treat_one_symbol_as_one: bool = False):
 
 
 class UndefinedSymbol(symbol):
-    """Defines an undefined symbolic expression whose value is deferred to runtime.
-
-    Similar to NaN values, any operation on an undefined symbol results in an
-    undefined symbol. When used in code generation, an informative exception
-    will be raised.
-
-    This class is useful in situations where a symbol's value is not known
-    at compile time but symbolic analysis should continue. For example, when
-    a data container's size is undefined but other symbols with concrete
-    values should still be analyzed.
-
-    Examples
-    --------
-    >>> from dace.symbolic import UndefinedSymbol, symbol
-    >>> N = symbol('N')
-    >>> undefined = UndefinedSymbol()
-    >>> N + undefined  # Returns an UndefinedSymbol
-    >>>
-    >>> # This will eventually raise an exception during code generation:
-    >>> expr = N * undefined + 5
-    """
+    """Symbolic value deferred to runtime: operations propagate it and code generation raises on use."""
 
     def __new__(cls, dtype=None, **assumptions):
         if dtype is None:
@@ -649,18 +535,7 @@ UNDEFINED_NAME = UndefinedSymbol().name
 
 
 class TypedConstant(sympy.AtomicExpr):
-    """A typed constant value that participates in symbolic expressions.
-
-    The value is a real ``Integer``/``Float``, or ``re + im*I`` when the
-    ``dtype`` is complex. The ``dtype`` is a type tag; complex constants must
-    be numeric (symbolic real/imag parts are unsupported).
-
-    Examples
-    --------
-    >>> from dace import symbolic, int16
-    >>> symbolic.serialize_symbolic(symbolic.TypedConstant(2, int16))
-    '2i16'
-    """
+    """A typed constant value in symbolic expressions (numeric value plus DaCe dtype tag)."""
 
     is_number = True
     is_commutative = True
@@ -954,9 +829,10 @@ def _checkEqualIvo(lst):
 
 
 def symtype(expr, symbols: Mapping[str, dtypes.typeclass]) -> dtypes.typeclass:
-    """The type shared by the symbols of a symbolic expression, typed by name in ``symbols``.
+    """
+    The shared type of the symbols in a symbolic expression.
 
-    :raise KeyError: If ``symbols`` does not type a symbol of the expression.
+    :raise KeyError: If ``symbols`` does not type a symbol.
     :raise TypeError: If the symbols have different types.
     """
     stypes = {name: symbols[name] for name in symlist(expr)}
@@ -1003,9 +879,7 @@ def symlist(values):
                 skip.add(atom.args[1])
                 continue
             if isinstance(atom, Subscript):
-                # Only the indices are free symbols (consistent with
-                # ``Subscript.free_symbols``). Skip the whole head subtree so a compound
-                # head like ``a.b`` in ``a.b[i]`` does not leak ``a``/``b``.
+                # Only subscript indices are free symbols; skip the compound head subtree.
                 skip.update(sympy.preorder_traversal(atom.args[0]))
                 continue
             if isinstance(atom, symbol):
@@ -1014,17 +888,7 @@ def symlist(values):
 
 
 def free_symbol_names(values, result: dict[str, None] | None = None) -> dict[str, None]:
-    """
-    Name-only counterpart of :func:`symlist`, for callers that discard the symbol instances.
-
-    Skips exactly what :func:`symlist` skips, but never materializes the name-to-instance map.
-    Keys are inserted in the same order, so ``set(free_symbol_names(v)) == set(symlist(v))`` holds
-    with the same iteration order.
-
-    :param values: An expression or an iterable of expressions.
-    :param result: Optional dictionary to accumulate the names into, so a multi-bound caller keeps one dictionary.
-    :return: ``result``, or a fresh dictionary mapping every free symbol name to ``None``.
-    """
+    """Name-only counterpart of :func:`symlist`, preserving its skip rules and key order."""
     if result is None:
         result = {}
     try:
@@ -1062,14 +926,9 @@ def free_symbol_names(values, result: dict[str, None] | None = None) -> dict[str
 
 def symbols_in(values: Iterable[Any]) -> dict[str, "symbol"]:
     """
-    Maps symbol names to the symbol instances that occur in ``values``.
+    Map symbol names to the instances occurring in ``values``; earlier values win.
 
-    A symbol's identity includes its dtype, so an instance minted from a bare name need not match the equally-named
-    one an expression already carries. Resolving names through this map keeps both sides on a single instance,
-    whatever the dtype. Earlier values win, so pass the authoritative ones first.
-
-    :param values: Subsets or symbolic expressions.
-    :return: Mapping from symbol name to the instance found for it.
+    Symbol identity includes dtype, so using this map keeps both sides on one instance.
     """
     pool: dict[str, symbol] = {}
     for value in values:
@@ -1083,26 +942,16 @@ def symbols_in(values: Iterable[Any]) -> dict[str, "symbol"]:
 
 
 def resolve_symbol(name: str | sympy.Basic | None, pool: dict[str, "symbol"]) -> sympy.Basic:
-    """
-    Resolves a symbol name to the instance ``pool`` holds for it, parsing it as usual when the pool has none.
-
-    :param name: A symbol name, or anything :func:`pystr_to_symbolic` accepts.
-    :param pool: Name-to-instance mapping, as returned by :func:`symbols_in`.
-    """
+    """Resolve ``name`` to ``pool``'s instance, parsing it when absent."""
     resolved = pool.get(str(name))
     return pystr_to_symbolic(name) if resolved is None else resolved
 
 
 def same_value(a: Any, b: Any) -> bool:
     """
-    Compares symbolic expressions, or sequences of them, without looking at symbol dtypes or
-    assumptions.
+    Compare expressions or sequences by value, ignoring symbol dtype and assumptions.
 
-    Symbol identity includes the dtype and the SymPy assumptions, but the value a symbol stands
-    for changes with neither: a name denotes ONE value in an SDFG. Comparisons that are about
-    values -- shapes, strides, extents -- must use this, since the same name routinely carries
-    different dtypes across a nested SDFG boundary and different assumptions between an
-    annotated descriptor and a bound reparsed from a string.
+    A name denotes ONE value in an SDFG even when SymPy instances differ in assumptions or dtype.
     """
     if a is b or a == b:
         return True
@@ -1123,11 +972,7 @@ def same_value(a: Any, b: Any) -> bool:
 
 
 def provably_equal(a: Any, b: Any) -> bool:
-    """
-    Whether two expressions (or their strings) are provably one value: their difference simplifies to zero once
-    same-named symbols are one instance. ``False`` means "not proven", not "different". Unlike :func:`same_value`,
-    which compares structure only, this simplifies the difference, so ``2 * (N + 1)`` equals ``2 * N + 2``.
-    """
+    """Whether two expressions simplify to one value once same-named symbols are equalized; ``False`` means not proven."""
     # A range extent may be a SymExpr: its main expression is the value
     a, b = (x.expr if isinstance(x, SymExpr) else pystr_to_symbolic(x) for x in (a, b))
     a, b = equalize_symbols(a, b)
@@ -1137,12 +982,11 @@ def provably_equal(a: Any, b: Any) -> bool:
 
 def evaluate(expr: SymbolicType | int | float, symbols: dict[symbol | str, int | float]) -> int | float | numpy.number:
     """
-    Evaluates an expression to a constant based on a mapping from symbols
-    to values.
+    Evaluate an expression by substituting ``symbols`` values.
 
-    :param expr: The expression to evaluate.
-    :param symbols: A mapping of symbols to their values.
-    :return: A constant value based on ``expr`` and ``symbols``.
+    :param expr: Expression to evaluate.
+    :param symbols: Symbol-to-value mapping.
+    :return: The constant result.
     """
     if isinstance(expr, list):
         return [evaluate(e, symbols) for e in expr]
@@ -1205,15 +1049,9 @@ def issymbolic(value, constants=None):
 
 def align(value: SymbolicType | int, alignment: SymbolicType | int) -> SymbolicType | int:
     """
-    Rounds a value up to the nearest multiple of an alignment.
+    Round ``value`` up to a multiple of ``alignment``.
 
-    :param value: The (possibly symbolic) non-negative value to align.
-    :param alignment: The (possibly symbolic) positive alignment.
-    :return: The smallest multiple of ``alignment`` that is not less than ``value``, as an integer if neither is
-             symbolic.
-    :note: Symbolic values are rounded with ``int_ceil``, never ``//``: ``(N + a - 1) // a`` builds a sympy
-           ``floor(...)``, whose argument ``symstr`` prints without the floor, truncating each term (N=1, a=8
-           would give 0, not 8).
+    :note: Symbolic values use ``int_ceil``, never ``//``, whose printed form can truncate.
     """
     if issymbolic(value) or issymbolic(alignment):
         return int_ceil(value, alignment) * alignment
@@ -1221,14 +1059,7 @@ def align(value: SymbolicType | int, alignment: SymbolicType | int) -> SymbolicT
 
 
 def is_multiple(value: SymbolicType | int, alignment: SymbolicType | int) -> bool:
-    """
-    Returns whether a value is provably a multiple of an alignment.
-
-    :param value: The (possibly symbolic) value to check.
-    :param alignment: The (possibly symbolic) positive alignment.
-    :return: True if ``value`` is a multiple of ``alignment`` for every value of its symbols, False otherwise
-             (including if it cannot be proven). For a ``SymExpr``, its exact expression is checked.
-    """
+    """Whether ``value`` is provably a multiple of ``alignment`` (unproven counts as ``False``)."""
     if isinstance(value, SymExpr):
         value = value.expr
     if isinstance(alignment, SymExpr):
@@ -1283,13 +1114,9 @@ def _overapproximate(expr):
             if bound != numerator:
                 return sympy.ceiling(bound / denominator)
 
-    # Unification is MILLISECONDS against a microsecond structural test, so refuse on the head
-    # first (measured 4.6x on the miss path). NOT gated on ``is_Add``: the trailing ``+ c`` is a
-    # Wild that happily binds 0, so ``Min(4, N)`` matches the first pattern with no Add in sight.
+    # Refuse on the head first; the trailing Wild ``+ c`` can bind 0.
     if expr.has(sympy.Min):
-        # ``ceiling`` is monotonic, so ``ceiling(Min(x, y))`` IS ``Min(ceiling(x), ceiling(y))``: spelled that way, a
-        # tile clipped by a ceiling-valued bound (stockham_fft's ``-g + ceiling(Min(g + 15, ceiling(R**k) - 1)) + 1``)
-        # reaches the ``Min(a, b) + c`` rule below.
+        # ``ceiling`` is monotonic: ``ceiling(Min(x, y)) == Min(ceiling(x), ceiling(y))``.
         expr = expr.replace(
             lambda e: isinstance(e, sympy.ceiling) and isinstance(e.args[0], sympy.Min),
             lambda e: sympy.Min(*(arg if is_integer_valued(arg) else sympy.ceiling(arg) for arg in e.args[0].args)),
@@ -1324,14 +1151,7 @@ def _overapproximate(expr):
 
 
 def resolve_symbol_to_constant(symb, start_sdfg):
-    """
-    Tries to resolve a symbol to constant, by looking up into SDFG's constants,
-    following nested SDFGs hierarchy if necessary.
-
-    :param symb: symbol to resolve to constant
-    :param start_sdfg: starting SDFG
-    :return: the constant value if the symbol is resolved, None otherwise
-    """
+    """Resolve symbol ``symb`` through ``start_sdfg``'s constants and enclosing nested SDFGs."""
     if not issymbolic(symb):
         return symb
     else:
@@ -1353,9 +1173,7 @@ def symbols_in_ast(tree: ast.AST):
         if node in skip:
             continue
         if isinstance(node, ast.Call):
-            # Skip the entire callee, not just its root node: an attribute call like ``dace.int64(x)``
-            # has callee ``dace.int64`` whose base ``dace`` is a module, not a free symbol. Adding only
-            # ``node.func`` (the Attribute) still left its inner ``Name`` (here ``dace``) collected.
+            # Skip the whole callee: attribute calls also contain module names that are not free symbols.
             skip.update(ast.walk(node.func))
         if isinstance(node, ast.Name):
             symbols.append(node.id)
@@ -1391,18 +1209,8 @@ def sympy_to_dace(exprs, symbol_map=None):
                     try:
                         repl[atom] = symbol_map[atom.name]
                     except KeyError:
-                        # DTYPE FROM THE ENCLOSING SCOPE, not the default. A symbol's dtype is part
-                        # of its identity (``symbol._hashable_content``), and a bound recovered from
-                        # a STRING-backed property (a loop's init / condition / update) is re-parsed
-                        # here, so minting it at ``DEFAULT_SYMBOL_TYPE`` puts a second ``N`` in a
-                        # graph whose descriptors carry the declared one. ``N - N`` then never
-                        # cancels -- not even under ``simplify`` -- and every proof that compares a
-                        # bound against a subset fails on a well-formed program: the modular-wrap
-                        # split rejects its own split point (ext_modular_wrap, 250x slower) and the
-                        # 2-D arg-reduce match rejects a nest that does cover the whole array
-                        # (TSVC s3110 / s13110). The authority only ever OVERRIDES: a name no
-                        # enclosing scope declares keeps the default, so an unscoped parse is
-                        # unchanged.
+                        # Use the enclosing scope's dtype: symbol identity includes dtype, so reparsing at the default would create a second symbol with the same name.
+                        # Authority only overrides names the scope declares.
                         declared = _SERIALIZATION_SYMBOL_DTYPES.get().get(atom.name)
                         repl[atom] = sympy_symbol(atom.name, declared)
             exprs[i] = rename_symbols(expr, repl)
@@ -1507,17 +1315,7 @@ _builtin_userfunctions = {
 
 
 def builtin_userfunctions() -> frozenset:
-    """Names that name a built-in user-function, not a symbol.
-
-    Symbol-extraction utilities (:func:`symbols_in_code`,
-    :func:`free_symbols_and_functions`, the tasklet splitter) consult this
-    set to avoid treating a call target such as ``int_floor`` or ``ITE``
-    as a per-lane variable. Prefer this accessor over reaching into the
-    private module set so a single name (e.g. a newly registered SymPy
-    ``Function``) is added in exactly one place.
-
-    :returns: an immutable copy of the built-in user-function names.
-    """
+    """Immutable copy of the built-in user-function names that symbol extraction must not treat as symbols."""
     return frozenset(_builtin_userfunctions)
 
 
@@ -1540,14 +1338,9 @@ def contains_sympy_functions(expr):
 
 def free_symbols_and_functions(expr: SymbolicType | str) -> set[str]:
     """
-    Return the names of the free symbols and (non-builtin) functions in an expression.
+    Free-symbol and non-builtin function names in ``expr``.
 
-    Data containers accessed via ``Subscript`` (e.g. ``A`` in ``A[i]``) are NOT
-    reported here, as the container is a data access rather than a free symbol; use
-    :func:`arrays` to obtain those.
-
-    :param expr: The expression (or its string form) to inspect.
-    :return: The set of free-symbol and function names.
+    Containers subscripted as ``A[i]`` are data accesses; use :func:`arrays` for them.
     """
     if isinstance(expr, str):
         if dtypes.validate_name(expr):
@@ -1564,15 +1357,7 @@ def free_symbols_and_functions(expr: SymbolicType | str) -> set[str]:
 
 
 def arrays(expr: SymbolicType | str) -> set[str]:
-    """
-    Return the names of the containers accessed via ``Subscript`` (e.g. ``A`` in ``A[i]``).
-
-    Only subscripted accesses are reported; a rank-0 scalar referenced by name is
-    indistinguishable from a free symbol here, so it is reported by :func:`scalars`.
-
-    :param expr: The expression (or its string form) to inspect.
-    :return: The set of subscripted container names.
-    """
+    """Names of containers accessed via ``Subscript`` (``A`` in ``A[i]``)."""
     if isinstance(expr, str):
         expr = pystr_to_symbolic(expr)
     if not isinstance(expr, sympy.Basic):
@@ -1582,15 +1367,9 @@ def arrays(expr: SymbolicType | str) -> set[str]:
 
 def scalars(expr: SymbolicType | str, descriptors: dict[str, Any]) -> set[str]:
     """
-    Return the names of the rank-0 scalar containers referenced by name.
+    Names of rank-0 scalar containers referenced by name in ``expr``.
 
-    A bare name is indistinguishable from a free symbol without the data descriptors, so
-    ``descriptors`` (e.g. ``sdfg.arrays``) is required. ``arrays(e) | scalars(e, descriptors)``
-    yields all referenced data containers.
-
-    :param expr: The expression (or its string form) to inspect.
-    :param descriptors: Name-to-descriptor mapping used to identify scalar containers.
-    :return: The set of referenced scalar names.
+    ``descriptors`` is required to distinguish scalars from free symbols.
     """
     if isinstance(expr, str):
         expr = pystr_to_symbolic(expr)
@@ -1656,12 +1435,7 @@ def subs_folded(expr: sympy.Basic, repl_dict: dict) -> sympy.Basic:
 
 
 def is_undefined(expr: SymbolicType | str) -> bool:
-    """
-    Checks if a symbolic expression contains any UndefinedSymbol atoms.
-
-    :param expr: The expression to check.
-    :return: True if the expression contains undefined symbols, False otherwise.
-    """
+    """Whether ``expr`` contains any :class:`UndefinedSymbol` atoms."""
     if isinstance(expr, str):
         expr = pystr_to_symbolic(expr)
 
@@ -1717,16 +1491,10 @@ def structural_repr(expr) -> str:
 
 
 def numeric_bounds(expr: sympy.Basic) -> tuple[Any, Any]:
-    """``(lower, upper)`` numeric bounds of the sympy expression ``expr``, each ``None`` where unknown.
+    """
+    ``(lower, upper)`` numeric bounds of ``expr``, or ``None`` where unknown.
 
-    Interval arithmetic over sums, numeric multiples, ``Min`` and ``Max``, after every rounding term is
-    split into its exact part and a bounded remainder -- ``int_ceil(a, b)`` is ``a/b + t`` with ``t`` in
-    ``[0, 1]``, ``py_floor(a, b)`` and ``floor(x)`` subtract such a ``t``, ``int_floor(a, b)`` (truncation) subtracts
-    one in ``[-1, 1]``, ``ceiling(x)`` adds one, and
-    ``Mod(a, b)`` lies in ``[0, b]`` -- so the exact parts cancel against the rest of the expression:
-    ``N/64 + 1 - int_ceil(N, 64)`` is ``1 - t``. sympy's assumption engine bounds none of these heads, so
-    it cannot see that a peeled first trip ``14:Min(14, N - 1) + 1`` has at most one iteration. A symbol is
-    bounded below only by its own assumptions (``positive`` integer from 1, ``nonnegative`` from 0).
+    Uses interval arithmetic, splitting rounding heads into exact and bounded terms; symbol bounds come from assumptions.
     """
     if any(isinstance(atom, UndefinedSymbol) for atom in expr.atoms(sympy.Symbol)):
         # An undefined symbol is no number at all, and expanding around one never settles.
@@ -1859,19 +1627,10 @@ def ceiling_div(numerator: sympy.Expr, step: sympy.Expr) -> sympy.Expr:
 
 
 def split_divisible_terms(x, y) -> tuple[sympy.Basic, sympy.Basic] | None:
-    """Split ``x`` into ``(quotient, remainder)`` with ``x == quotient * y + remainder``, ``quotient``
-    a provable integer and ``remainder`` everything that did not divide, or None if no term divides.
+    """
+    Split ``x`` as ``quotient * y + remainder`` when every divisible term can be extracted, else ``None``.
 
-    Splitting per TERM is what reaches a symbolic divisor at all: sympy cancels a monomial against a
-    monomial but never a sum, so ``(S*(K - 1) + S) / S`` does not report itself as an integer while
-    each of its terms does.
-
-    The caller decides what the split is worth. A zero remainder is exact and needs no assumption
-    about either operand -- nothing is rounded, so truncation, floor and ceiling all agree. A
-    remainder is only safe to leave behind where truncation IS flooring; see the callers.
-
-    The whole quotient is tried first: a divisor that is itself a sum, as :func:`simplify_under` writes a positive
-    ``P`` (``s + 1``), divides ``N*(s + 1) + s + 1`` while none of its terms does.
+    Per-term splitting reaches symbolic divisors that SymPy does not cancel over an Add.
     """
     whole = sympy.cancel(x / y)
     if integral_quotient(whole):
@@ -1887,14 +1646,7 @@ def split_divisible_terms(x, y) -> tuple[sympy.Basic, sympy.Basic] | None:
 
 
 def rounds_like_flooring(x, y, remainder) -> bool:
-    """True where C's truncating ``/`` computes the floor for both divisions the split produces.
-
-    :class:`int_floor` emits C ``/``, which truncates toward zero, so ``(q*y + r)/y == q + r/y`` fails for it:
-    pulling ``-2*S`` out of ``int_floor(-2*S + 3, S)`` answers -2 where the program, at ``S = 5``, computes
-    ``-7/5 == -1``. A nonnegative numerator over a positive divisor is where truncation and floor agree, and it is
-    common -- extents, shapes and strides are declared ``positive`` or ``nonnegative`` -- so the split is worth
-    having as long as the assumptions are actually there to prove it, and refused when they are not.
-    """
+    """Whether C's truncating ``/`` computes the floor for both divisions of the split (nonnegative over positive)."""
     return bool(y.is_positive and x.is_nonnegative and remainder.is_nonnegative)
 
 
@@ -1921,18 +1673,10 @@ class py_floor(IntegerDivision):
 
     @classmethod
     def eval(cls, x, y):
-        """
-        Evaluates integer floor division (``floor(x / y)``).
-
-        :param x: Numerator.
-        :param y: Denominator.
-        :return: Return value (literal or symbolic).
-        """
+        """Evaluate integer floor division ``floor(x / y)``."""
         if x.is_Number and y.is_Number and y != 0:
             return x // y
-        # Exact division is not a rounding operation at all -- return the quotient itself, so the expression stays
-        # comparable and simplifiable. A unit divisor folds here only for an integer ``x``: ``py_floor(N / M, 1)``
-        # still floors.
+        # Exact division is not rounding; a unit divisor only folds for integer ``x``.
         if y.is_Number:
             quotient = x / y
             if integral_quotient(quotient):
@@ -1958,13 +1702,7 @@ class int_floor(IntegerDivision):
 
     @classmethod
     def eval(cls, x, y):
-        """
-        Evaluates truncating integer division (``x / y`` in C).
-
-        :param x: Numerator.
-        :param y: Denominator.
-        :return: Return value (literal or symbolic).
-        """
+        """Evaluate C-style truncating integer division ``x / y``."""
         if x.is_Number and y.is_Number and y != 0:
             return sympy.Integer(x / y)
         if y.is_Number:
@@ -2077,13 +1815,7 @@ class int_sqrt(DaceFunction):
 class int_ceil(DaceFunction):
     @classmethod
     def eval(cls, x, y):
-        """
-        Evaluates integer ceiling division (``ceil(x / y)``).
-
-        :param x: Numerator.
-        :param y: Denominator.
-        :return: Return value (literal or symbolic).
-        """
+        """Evaluate integer ceiling division ``ceil(x / y)``."""
         if x.is_Number and y.is_Number:
             return sympy.ceiling(x / y)
         if y.is_Number:
@@ -2108,10 +1840,7 @@ class int_ceil(DaceFunction):
                 return quotient - ((-remainder) // y)
             if rounds_like_flooring(x, y, remainder):
                 return quotient + cls(remainder, y)
-        # ``dace::math::int_ceil`` IS ``(x + y - 1) / y`` (runtime/include/dace/math.h), so a
-        # numerator that divides exactly once biased is already the value the program computes and
-        # the rounding this node exists for never happens. Folds a strided slice's extent
-        # ``int_ceil(s*(k - 1) + 1, s)``, whose biased numerator is ``s*k``, to the trip count ``k``.
+        # ``dace::math::int_ceil`` is ``(x + y - 1) / y``; a biased numerator divisible by ``y`` is already exact.
         if y.is_positive:
             biased = split_divisible_terms(x + y - 1, y)
             if biased is not None and biased[1].is_zero:
@@ -2157,28 +1886,18 @@ class ipow(DaceFunction):
             return True
 
     def _eval_is_nonnegative(self):
-        # A nonnegative base raised to a nonnegative integer exponent stays nonnegative
-        # (the exponent is nonnegative by ``ipow``'s contract). Lets an offset-sign proof
-        # reason about an ``ipow`` size/index the same way it does a plain ``Pow``.
+        # Nonnegative base and nonnegative exponent keep ``ipow`` nonnegative.
         base, _exp = self.args
         if base.is_nonnegative:
             return True
 
     def _eval_rewrite_as_Pow(self, base, exp, **kwargs):
-        # ``ipow(b, e)`` is exactly ``b ** e`` as a value; expose the SymPy ``Pow`` on
-        # request so a caller that needs divisibility / modulo analysis (which a bare
-        # ``Function`` blocks) can ``.rewrite(sympy.Pow)`` -- without changing how ``ipow``
-        # itself lowers (repeated-multiply integer ``dace::math::ipow``) at codegen.
+        # ``ipow(b, e)`` is ``b ** e``; expose ``Pow`` for rewrite-based analysis without changing codegen lowering.
         return sympy.Pow(base, exp)
 
 
 def relax_ipow(expr: SymbolicType) -> SymbolicType:
-    """Rewrite every ``ipow(b, e)`` back to ``b ** e`` -- the inverse of ``RelaxIntegerPowers``.
-
-    ``ipow`` is a bare ``Function`` to SymPy, so it never simplifies against an equal ``Pow``: a packed
-    stride respelled ``ipow(N, 2)`` by canonicalization compares unequal to ``N**2`` and the array is
-    misread as padded. Normalize both sides through this before comparing or solving.
-    """
+    """Rewrite ``ipow(b, e)`` to ``b ** e`` so it simplifies against an equal ``Pow``."""
     if not isinstance(expr, sympy.Basic):
         return expr
     return expr.rewrite(sympy.Pow)
@@ -2197,12 +1916,7 @@ def parse_or_none(text: str) -> sympy.Basic | None:
 
 
 def relax_int_floor(expr: SymbolicType) -> SymbolicType:
-    """Rewrite ``py_floor``/``int_ceil`` to sympy's ``floor``/``ceiling`` so solvers can invert them, and an
-    ``int_floor`` (C truncation) where its dividend is nonnegative and its divisor positive, the only place it floors.
-
-    All are bare ``Function`` heads to SymPy, which refuses to solve through one
-    (``NotImplementedError: equal function with more than 1 argument``). A truncation of unknown sign is kept.
-    """
+    """Rewrite floored/ceiled division heads to SymPy's so solvers can invert them, and nonnegative ``int_floor`` to ``floor``."""
     if not isinstance(expr, sympy.Basic):
         return expr
     expr = expr.replace(py_floor, lambda x, y: sympy.floor(x / y))
@@ -2234,14 +1948,7 @@ def floor_of_floor(expr: sympy.Basic) -> sympy.Expr | None:
 
 
 class fma(DaceFunction):
-    """Fused multiply-add ``a * b + c``.
-
-    Minted by the vectorizer's FMA-fusion pass from an ``a * b + c`` chain so the tile-op
-    lowering can emit a single fused multiply-add -- ``std::fma`` (scalar), ``__hfma2`` (CUDA
-    fp16), ``_mm*_fmadd`` (AVX), ``vfmaq`` (NEON), ``svmla`` (SVE) -- where the ISA supports
-    it, and multiply-then-add where it does not. A residual (non-tiled) ``fma`` tasklet lowers
-    to ``dace::math::fma``, which forwards to ``std::fma``. The argument order matches C
-    ``fma(a, b, c) == a*b + c``."""
+    """Fused multiply-add ``a * b + c``; lowers to a single hardware/runtime FMA where available."""
 
     @classmethod
     def eval(cls, a, b, c):
@@ -2254,25 +1961,14 @@ class fma(DaceFunction):
             return True
 
     def _eval_rewrite_as_Add(self, a, b, c, **kwargs):
-        # ``fma(a, b, c)`` is exactly ``a*b + c`` as a value; expose it on request so a caller
-        # that needs ordinary arithmetic reasoning can ``.rewrite(sympy.Add)`` without changing
-        # how ``fma`` lowers (a single fused multiply-add) at codegen.
+        # ``fma(a, b, c)`` is ``a*b + c``; expose ``Add`` for rewrite-based analysis without changing codegen lowering.
         return a * b + c
 
 
 class OR(DaceFunction):
     @classmethod
     def eval(cls, x, y):
-        """
-        Evaluates logical or. A LITERAL arm short-circuits even when the other arm is an
-        unresolved relational (whose ``is_Boolean`` sympy leaves False): ``OR(True, x)`` is True
-        and ``OR(False, x)`` is ``x``. Fires only on evaluating construction -- the parser builds
-        these nodes with ``evaluate=False``, so parse trees stay verbatim.
-
-        :param x: First operand.
-        :param y: Second operand.
-        :return: Return value (literal or symbolic).
-        """
+        """Evaluate logical OR; a literal arm short-circuits even beside an unresolved relational."""
         # Only a literal operand folds: Python's ``or`` on symbolic booleans returns ``x`` (``(not p) or (not q)`` was
         # ``not p``). A literal one short-circuits: ``True or p`` is True, ``False or p`` is ``p``.
         if x is sympy.true or y is sympy.true:
@@ -2289,16 +1985,7 @@ class OR(DaceFunction):
 class AND(DaceFunction):
     @classmethod
     def eval(cls, x, y):
-        """
-        Evaluates logical and. A LITERAL arm short-circuits even when the other arm is an
-        unresolved relational (whose ``is_Boolean`` sympy leaves False): ``AND(False, x)`` is
-        False and ``AND(True, x)`` is ``x``. Fires only on evaluating construction -- the parser
-        builds these nodes with ``evaluate=False``, so parse trees stay verbatim.
-
-        :param x: First operand.
-        :param y: Second operand.
-        :return: Return value (literal or symbolic).
-        """
+        """Evaluate logical AND; a literal arm short-circuits even beside an unresolved relational."""
         # Only a literal operand folds: Python's ``and`` on symbolic booleans returns ``y`` (``(not p) and (not q)``
         # was ``not q``). A literal one short-circuits: ``False and p`` is False, ``True and p`` is ``p``.
         if x is sympy.false or y is sympy.false:
@@ -2319,14 +2006,7 @@ class IfExpr(DaceFunction):
 
     @classmethod
     def eval(cls, x, y, z):
-        """
-        Evaluates a ternary operator.
-
-        :param x: Predicate.
-        :param y: If true return this.
-        :param z: If false return this.
-        :return: Return value (literal or symbolic).
-        """
+        """Evaluate a ternary expression when its predicate is a literal."""
         # Only a literal predicate picks an arm: a symbolic one is truthy, so ``(a if not p else b)`` was ``a``
         if isinstance(x, sympy.logic.boolalg.BooleanAtom):
             return y if x else z
@@ -2382,19 +2062,7 @@ def refold_booleans(expr):
 
 
 class ITE(DaceFunction):
-    """Ternary blend: ``ITE(c, a, b)`` returns ``a`` when ``c`` is truthy,
-    ``b`` otherwise. Lowered to a one-line C++ helper in
-    ``dace/runtime/include/dace/ITE.h`` and recognized by the vectorizer's
-    emission utility to produce a SIMD blend (``vector_select``,
-    ``_mm512_mask_blend_pd``, ``svsel_*``). Folds eagerly when ``c`` is a
-    SymPy boolean literal, matching :class:`IfExpr`.
-
-    ``ITE`` is the unified canonical name for the 3-input ternary form
-    across the canonicalize / vectorization / branch-flattening passes;
-    ASTSplitter emits ``ITE(...)`` calls and
-    :class:`~dace.transformation.passes.vectorization.lower_ite_to_fp_factor.LowerITEToFpFactor`
-    rewrites them to the FP-factor form when the vectorizer asks.
-    """
+    """Ternary blend ``ITE(c, a, b)``, the canonical three-input conditional across canonicalize and vectorization."""
 
     is_commutative = True  # a value, as :class:`IfExpr`
 
@@ -2408,39 +2076,19 @@ class ITE(DaceFunction):
             return b
 
     def _pythoncode(self, printer, **kwargs):
-        """Print verbatim, as every other DaCe head does under ``allow_unknown_functions``.
-
-        Needed only because sympy HAS an ``ITE`` of its own, so its Python code printer finds a
-        ``_print_ITE`` by class name and rewrites it to a ``Piecewise``. This class does not rewrite,
-        so that returns the same expression and the printer recurses until the stack ends. The
-        ``printmethod`` hook is consulted before the by-name lookup, which is what makes this the
-        place to say it. Reached from ``astutils.unparse`` on an interstate condition -- a
-        conditional expression used as an ``if`` test parses to this head.
-        """
+        """Print verbatim so SymPy's own ``ITE`` pretty-printer cannot rewrite it to a ``Piecewise``."""
         return "ITE(%s)" % ", ".join(printer._print(argument) for argument in self.args)
 
 
-# ``merge`` is the legacy spelling of :class:`ITE` (same Python object). New
-# code should prefer ``ITE``; ``merge`` is retained for the existing C++
-# runtime helper in ``dace/runtime/include/dace/merge.h`` and any callers
-# that still reference the old name.
+# ``merge`` is the legacy alias of :class:`ITE`.
 merge = ITE
 
 
 def _make_typecast_class(name: str) -> type:
-    """Build the first-grade symbolic typecast function ``<name>(x)`` -- the sympy spelling of a
-    ``dace.<name>(x)`` cast.
+    """
+    Build the symbolic typecast function ``<name>(x)`` for ``dace.<name>(x)`` casts.
 
-    The frontend emits ``dace.<type>(x)`` for a numeric coercion in a tasklet body (cppunparse lowers the
-    ``dace`` attribute to ``dace::<type>(x)``). When the SAME coercion lands in an INTERSTATE-EDGE / memlet /
-    condition expression -- a float index symbol ``i = dace.int32(qm) + 1``, ``dace.uint16(byte & 1)`` in a
-    CRC step -- it must be sympy-parseable: ``dace.<type>`` is an attribute call sympy cannot evaluate
-    (``'Attr' object is not callable``). These functions are the symbolic spelling; the frontend drops the
-    ``dace.`` prefix in symbolic contexts so the cast survives, unevaluated, to C++ as ``dace::<type>(x)`` (a
-    TRUNCATING cast -- semantically exact, not a floored/stripped approximation).
-
-    The sympy assumption (``is_integer`` for int/uint/bool, ``is_real`` for float) is load-bearing: it lets
-    downstream reasoning -- Min/Max same-kind checks, index-dtype inference -- see the cast's result kind.
+    The result keeps the cast's integer/real kind and prints back as a C++ cast.
     """
     if name.startswith(("int", "uint", "bool")):
         methods = {"nargs": 1, "_eval_is_integer": lambda self: True}
@@ -2451,11 +2099,7 @@ def _make_typecast_class(name: str) -> type:
     return type(name, (DaceFunction,), methods)
 
 
-# Symbolic-function-name -> C++ cast emitted by ``CppPrinter``. ALL DaCe scalar typecasts
-# (every int/uint/float/complex width), built from the canonical typeclass->string map -- the SAME source
-# ``cppunparse._typecast_func_to_cpp`` uses, so a ``dace.<type>(x)`` cast parses and prints identically in a
-# tasklet body and in any symbolic context. A hardcoded subset (previously int32/int64/float32/float64) let
-# ``dace.uint16(x)`` & friends fall through to ``Attr(dace, uint16)(x)`` -> ``'Attr' object is not callable``.
+# Symbolic typecast names to C++ cast spellings, built from the canonical typeclass map.
 TYPECAST_CPP = {s.split("::")[-1]: s for s in dtypes.TYPECLASS_TO_STRING.values()}
 
 # One symbolic typecast function per name, generated once. Exposed as module globals (``symbolic.int32`` ...
@@ -2483,16 +2127,8 @@ class bitwise_and(PythonOperatorHead):
 
     @classmethod
     def eval(cls, x, y):
-        """
-        Evaluates a bitwise AND.
-
-        :param x: Left operand.
-        :param y: Right operand.
-        :return: The folded literal if both operands are concrete integers, else ``None``.
-        """
-        # Fold concrete integers, exactly as ``left_shift``/``right_shift`` do. Without this the
-        # expression stays unevaluated and any consumer that unparses it to Python source and
-        # ``eval``s it (e.g. ``replacements.utils.sym_type``) raises ``NameError: bitwise_and``.
+        """Evaluate a bitwise AND on concrete integers."""
+        # Fold concrete integers so unparsing to Python does not leave unknown ``bitwise_and`` calls.
         if x.is_Integer and y.is_Integer:
             return sympy.Integer(int(x) & int(y))
 
@@ -2506,13 +2142,7 @@ class bitwise_or(PythonOperatorHead):
 
     @classmethod
     def eval(cls, x, y):
-        """
-        Evaluates a bitwise OR.
-
-        :param x: Left operand.
-        :param y: Right operand.
-        :return: The folded literal if both operands are concrete integers, else ``None``.
-        """
+        """Evaluate a bitwise OR on concrete integers."""
         if x.is_Integer and y.is_Integer:
             return sympy.Integer(int(x) | int(y))
 
@@ -2526,13 +2156,7 @@ class bitwise_xor(PythonOperatorHead):
 
     @classmethod
     def eval(cls, x, y):
-        """
-        Evaluates a bitwise XOR.
-
-        :param x: Left operand.
-        :param y: Right operand.
-        :return: The folded literal if both operands are concrete integers, else ``None``.
-        """
+        """Evaluate a bitwise XOR on concrete integers."""
         if x.is_Integer and y.is_Integer:
             return sympy.Integer(int(x) ^ int(y))
 
@@ -2546,12 +2170,7 @@ class bitwise_invert(PythonOperatorHead):
 
     @classmethod
     def eval(cls, x):
-        """
-        Evaluates a bitwise NOT.
-
-        :param x: Operand.
-        :return: The folded literal if the operand is a concrete integer, else ``None``.
-        """
+        """Evaluate a bitwise NOT on a concrete integer."""
         if x.is_Integer:
             return sympy.Integer(~int(x))
 
@@ -2565,13 +2184,7 @@ class left_shift(PythonOperatorHead):
 
     @classmethod
     def eval(cls, x, y):
-        """
-        Evaluates a left shift.
-
-        :param x: Value to shift.
-        :param y: Value to shift by.
-        :return: The shifted literal if both operands are concrete, else ``None``.
-        """
+        """Evaluate a left shift on concrete operands."""
         # Keep symbolic shifts unevaluated so they round-trip to ``x << y`` rather
         # than collapsing to the equivalent ``x * 2**y``.
         if x.is_Number and y.is_Number:
@@ -2587,13 +2200,7 @@ class right_shift(PythonOperatorHead):
 
     @classmethod
     def eval(cls, x, y):
-        """
-        Evaluates a right shift.
-
-        :param x: Value to shift.
-        :param y: Value to shift by.
-        :return: The shifted literal if both operands are concrete, else ``None``.
-        """
+        """Evaluate a right shift on concrete operands."""
         # Keep symbolic shifts unevaluated so they round-trip to ``x >> y`` rather
         # than collapsing to ``int_floor(x, 2**y)``.
         if x.is_Number and y.is_Number:
@@ -2601,13 +2208,7 @@ class right_shift(PythonOperatorHead):
 
 
 class logical_left_shift(DaceFunction):
-    """Logical (zero-fill) left shift -- the Fortran ``ISHFT`` lowering.
-
-    Distinct from :class:`left_shift`: it shifts the unsigned bit pattern (no
-    sign extension), lowering to the ``dace::logical_left_shift`` runtime
-    helper.  Symbolic operands stay unevaluated so they round-trip to the
-    helper rather than collapsing to ``x * 2**y``.
-    """
+    """Logical (zero-fill) left shift for Fortran ``ISHFT`` lowering; symbolic operands stay unevaluated."""
 
     @classmethod
     def eval(cls, x, y):
@@ -2618,14 +2219,7 @@ class logical_left_shift(DaceFunction):
 
 
 class logical_right_shift(DaceFunction):
-    """Logical (zero-fill) right shift -- the Fortran ``ISHFT`` (negative count)
-    lowering.
-
-    Distinct from :class:`right_shift`: it shifts the unsigned bit pattern (no
-    sign extension), lowering to the ``dace::logical_right_shift`` runtime
-    helper.  Only folds for a concrete non-negative value (where zero-fill and
-    arithmetic agree); otherwise stays unevaluated.
-    """
+    """Logical (zero-fill) right shift for Fortran ``ISHFT`` lowerings; only concrete non-negative values fold."""
 
     @classmethod
     def eval(cls, x, y):
@@ -2637,10 +2231,7 @@ class conj(DaceFunction):
     pass
 
 
-# Internal variants for the Python operators: ``a | b`` parses to ``__bitwise_or``, etc.
-# Both spellings print as the operator in every mode (the Python backend emits final text with no
-# rewrite pass, so a bare ``bitwise_or(a, b)`` cannot stay a call). They subclass the bare classes so
-# ``isinstance`` checks still match.
+# Internal operator spellings for parsed ``|``/``&``/shifts; they print as operators so text round-trips.
 class __bitwise_and(bitwise_and):
     pass
 
@@ -2665,10 +2256,7 @@ class __right_shift(right_shift):
     pass
 
 
-# Symbolic counterpart of every Python bitwise/shift operator, keyed by the ``ast`` operator class
-# name. Holds the ``__``-prefixed variants so a parsed expression prints back as the operator and
-# therefore round-trips. Lives at module level because a ``__``-prefixed name written inside a class
-# body -- e.g. the serialized-SDFG parser's ``_binops`` table below -- would be name-mangled.
+# Symbolic bitwise/shift operator variants keyed by AST class name.
 BITWISE_OPERATOR_FUNCTIONS: dict[str, type[DaceFunction]] = {
     "BitAnd": __bitwise_and,
     "BitOr": __bitwise_or,
@@ -2682,12 +2270,7 @@ BITWISE_OPERATOR_FUNCTIONS: dict[str, type[DaceFunction]] = {
 class ROUND(DaceFunction):
     @classmethod
     def eval(cls, x):
-        """
-        Evaluates rounding to integer.
-
-        :param x: Value to round.
-        :return: Return value (literal or symbolic).
-        """
+        """Evaluate rounding to an integer."""
         if x.is_Number:
             return round(x)
 
@@ -2719,9 +2302,7 @@ class Attr(DaceFunction):
 
     @property
     def free_symbols(self):
-        # Report the member as a single ``a.b`` symbol, not the free symbols of its
-        # parts. An array-access member (``a.b[i]``) is a ``Subscript`` wrapping the
-        # ``Attr``, so ``args[1]`` is always the plain attribute name.
+        # Report a member access as one ``a.b`` symbol, not its parts.
         return {sympy.Symbol(f"{self.args[0]}.{self.args[1]}")}
 
     def __str__(self):
@@ -2732,12 +2313,7 @@ class Attr(DaceFunction):
 
 
 class Subscript(DaceFunction):
-    """
-    Represents a subscript expression, equivalent to ``a[i, j, ...]`` in Python.
-
-    The first argument is the subscripted expression; the remaining arguments are
-    the (single-point) indices.
-    """
+    """Subscript expression ``a[i, j, ...]`` over a base expression and single-point indices."""
 
     @property
     def free_symbols(self):
@@ -2768,14 +2344,7 @@ Subscript._sympystr = subscript_str
 
 
 def recombined_fraction(arg):
-    """``arg`` as ``(numerator, integer denominator)`` when it is a sum of fractions sharing a
-    denominator, else ``None``.
-
-    sympy's ``//`` on symbolic integers builds ``floor(N/8 - 1/8)``, distributing the division over
-    the ``Add``. Matching that against ``floor(a/b)`` binds ``b = 1`` and leaves the ``Rational``s in
-    the numerator, where C++ truncates each term on its own (``1 / 8 -> 0``) and the bound silently
-    becomes ``N / 8`` instead of ``(N - 1) / 8``. Recombining first recovers the real denominator.
-    """
+    """``arg`` as ``(numerator, integer denominator)`` when sums of fractions share a denominator, else ``None``."""
     try:
         num, den = arg.together().as_numer_denom()
     except AttributeError:
@@ -2783,9 +2352,7 @@ def recombined_fraction(arg):
     try:
         den_int = int(den)
     except (TypeError, ValueError):
-        # A symbolic divisor (``(4*N - 3) / (2*M)``) recombines too, once both parts are integers and sympy split a
-        # Rational off: the matches below would otherwise bind the composite numerator ``2*N - 3/2`` and leave its
-        # Rational to truncate on its own. A plain ``N / (M + 1)`` has nothing split and stays for them.
+        # Recombine split rationals before matching so each term does not truncate separately in C++.
         has_split_rational = any(node.is_Rational and not node.is_Integer for node in sympy.preorder_traversal(arg))
         if has_split_rational and integral_quotient(num) and integral_quotient(den):
             return num, den
@@ -2807,14 +2374,8 @@ def sympy_intdiv_fix(expr):
     # The properties avoid matching the silly case "ceiling(N/32)" as
     # ceiling of 1/N and 1/32
     a = sympy.Wild("a", properties=[lambda k: k.is_Symbol or k.is_Integer])
-    # A denominator DaCe can divide by: a symbol, an integer, or a rounding call, which is itself
-    # an integer division and so is just as dividable. Admitting the rounding call here is what
-    # makes ``a / b`` and ``e / b`` cover a rounding over a rounding, of EITHER kind -- the four
-    # arms that used to name one head on both sides only ever matched the matching pair, so
-    # ``ceiling(N / int_floor(M, T))`` fell through all of them and survived.
-    # ``b != 1``: a rounding call with nothing to divide by is not an integer division. Without it
-    # ``floor(sin(x))`` matches ``floor(e / b)`` with ``b = 1`` and becomes ``int_floor(sin(x), 1)``,
-    # which prints as a division by one -- the rounding silently dropped (spcl/dace#2524).
+    # Divisible denominator: a symbol, integer, or rounding head (which is itself integer division).
+    # ``b != 1`` prevents dropping a rounding with no division.
     b = sympy.Wild(
         "b",
         properties=[
@@ -2827,12 +2388,7 @@ def sympy_intdiv_fix(expr):
     c = sympy.Wild("c")
     d = sympy.Wild("d")
     e = sympy.Wild("e", properties=[lambda k: isinstance(k, sympy.Basic) and not isinstance(k, sympy.Atom)])
-    # Every rounding head named below -- in ``b``'s property and in the arms -- is the REAL class,
-    # never ``sympy.Function('int_ceil')``. An undefined function of the same name prints
-    # identically and reports the same ``.func`` name, but is a different class, so a pattern built
-    # from it matches nothing an SDFG carries. A surviving ``ceiling`` prints as C++ ``ceil()``
-    # wrapped around a TRUNCATING integer division (wrong when inexact, and a non-integer loop
-    # predicate OpenMP rejects), so such a miss is a silent miscompile, not a cosmetic one.
+    # Use the real rounding classes, not ``Function('int_ceil')`` lookalikes, so patterns match SDFG atoms.
 
     processed = 1
     while processed > 0:
@@ -2845,12 +2401,7 @@ def sympy_intdiv_fix(expr):
                 nexpr = nexpr.subs(rounded, lowered(numerator, denominator))
                 processed += 1
         for ceil in nexpr.find(sympy.ceiling):
-            # A known-integer argument has nothing to round: the call is the identity. Resolving it
-            # HERE rather than only at print time means every consumer of the expression -- range
-            # propagation, validation, symbol comparison -- sees the integer form too, not just the
-            # emitted C++. ``is_integer`` is only trustworthy on a deserialized expression because
-            # the serializer preserves it (spcl/dace#2550); on a freshly built one it is None and
-            # the match arms below do the work instead.
+            # Known integer argument makes the rounding the identity; resolve here so all consumers see the integer form.
             if ceil.args[0].is_integer:
                 nexpr = nexpr.subs(ceil, ceil.args[0])
                 processed += 1
@@ -2976,13 +2527,7 @@ def sympy_divide_fix(expr):
 
 @cache
 def _cached_sympy_pattern():
-    """
-    Cache sympy pattern for `min(a, b) + c`  and `max(a, b) + c`.
-
-    Those patterns are (surprisingly) costly to create. Since they are pattern (similar to a regex),
-    they can be constructed once and then re-used in subsequent calls. Greatly reduces the overhead
-    of `simplify_ext()`  (see below).
-    """
+    """Cached SymPy patterns for ``min/max(a, b) + c``."""
     a = sympy.Wild("a")
     b = sympy.Wild("b")
     c = sympy.Wild("c")
@@ -2992,18 +2537,11 @@ def _cached_sympy_pattern():
 
 
 def simplify_ext(expr):
-    """
-    An extended version of simplification with expression fixes for sympy.
-
-    :param expr: A sympy expression.
-    :return: Simplified version of the expression.
-    """
+    """Extended simplification with SymPy expression fixes."""
     if not isinstance(expr, sympy.Basic):
         return expr
 
-    # Push expressions into both sides of min/max.
-    # Example: Min(N, 4) + 1 => Min(N + 1, 5)
-    # Guarded by a quick check if `expr` is an addition because matching is an expensive operation.
+    # Push additions into Min/Max after a cheap head check.
     if expr.is_Add:
         min_ab_plus_c, max_ab_plus_c, a, b, c = _cached_sympy_pattern()
         matches = expr.match(min_ab_plus_c)
@@ -3016,13 +2554,7 @@ def simplify_ext(expr):
 
 
 def evaluate_optional_arrays(expr, sdfg):
-    """
-    Evaluate Is(...) and IsNot(...) expressions for arrays.
-
-    :param expr: The symbolic expression to evaluate.
-    :param sdfg: SDFG that contains arrays.
-    :return: A simplified version of the expression.
-    """
+    """Evaluate ``Is(...)``/``IsNot(...)`` expressions for arrays."""
     if not isinstance(expr, sympy.Basic):
         return expr
 
@@ -3085,9 +2617,7 @@ def __comp_convert_truthy_falsy(node: _SimpleASTNodeT):
     return ast.copy_location(ast.Constant(bool(node.value)), node)
 
 
-# Convert simple AST node (constant) into a falsy / truthy. Anything other than 0, None, and an empty string '' is
-# considered a truthy, while the listed exceptions are considered falsy values - following the semantics of Python's
-# bool() builtin.
+# Convert an AST constant node to Python truthiness.
 _convert_truthy_falsy = __comp_convert_truthy_falsy
 
 
@@ -3185,14 +2715,7 @@ class PythonOpToSympyConverter(ast.NodeTransformer):
             raise NotImplementedError
         op = node.ops[0]
 
-        # `X == True/False` and `X != True/False` against a boolean literal. SymPy folds such a
-        # comparison to a constant whenever the other operand is not a Symbol -- e.g. an array access
-        # `A[i] != True` collapses to `True` (relational.py: "only Booleans can equal Booleans"),
-        # silently dropping the guard on serialization/re-parse. Rewrite to pure boolean logic
-        # instead: the operand is boolean here (a comparison to a truth literal implies it), so
-        # `X == True`/`X != False` -> `X` and `X != True`/`X == False` -> `Not(X)`. This never folds
-        # and survives round-tripping. Only fires for a literal True/False operand; ordinary
-        # comparisons (`A[i] < rlmin`, `x == 1`) are untouched.
+        # Rewrite ``X == True/False``/``X != True/False`` to boolean logic so SymPy does not fold away the guard.
         if isinstance(op, (ast.Eq, ast.NotEq)):
             for literal, other in ((node.left, node.comparators[0]), (node.comparators[0], node.left)):
                 if isinstance(literal, ast.Constant) and isinstance(literal.value, bool):
@@ -3247,9 +2770,7 @@ class PythonOpToSympyConverter(ast.NodeTransformer):
                     f'(got slice in subscript of "{ast.unparse(node)}")'
                 )
 
-        # Recursively visit the subscripted value (handles attributes and nested
-        # subscripts via visit_Attribute / visit_Subscript). A bare container name is spelled as a
-        # Symbol, so no parser-namespace entry (``input``, ``rf``) can stand in for it.
+        # Visit the subscripted value recursively; bare containers stay symbols.
         if isinstance(node.value, ast.Name):
             value = ast.Call(
                 func=ast.Name(id="Symbol", ctx=ast.Load()), args=[ast.Constant(node.value.id)], keywords=[]
@@ -3265,18 +2786,7 @@ class PythonOpToSympyConverter(ast.NodeTransformer):
         return ast.copy_location(new_node, node)
 
     def visit_Call(self, node):
-        # ``dace.int32(x)`` / ``dace.float64(x)`` -- an explicit numeric
-        # typecast.  The frontend emits the ``dace.<type>(x)`` spelling
-        # uniformly (cppunparse lowers it to ``dace::<type>(x)`` in a
-        # tasklet body); here in a sympy-parsed context the default
-        # ``visit_Attribute`` would turn ``dace.int32`` into ``Attr(dace,
-        # int32)`` and the surrounding call into ``Attr(...)(x)`` ->
-        # ``'Attr' object is not callable``.  Rewrite to the bare
-        # first-grade typecast function ``int32(x)`` (registered in
-        # ``_PYSTR2SYM_locals``) which parses cleanly and prints back to
-        # ``dace::int32(x)`` -- so the cast keeps its exact (truncating
-        # for int) semantics in EVERY symbolic context (interstate edge,
-        # memlet subset, condition).
+        # ``dace.<type>(x)`` casts become first-class symbolic typecast calls (exact truncating semantics).
         func = node.func
         if (
             isinstance(func, ast.Attribute)
@@ -3288,11 +2798,7 @@ class PythonOpToSympyConverter(ast.NodeTransformer):
                 func=ast.Name(id=func.attr, ctx=ast.Load), args=[self.visit(a) for a in node.args], keywords=[]
             )
             return ast.copy_location(new_node, node)
-        # ``math.sin(x)`` / ``numpy.sqrt(x)`` / ``np.exp(x)`` / ``dace.math.floor(x)`` -- a LIBRARY function,
-        # not a cast.  The module qualifier is noise in a symbolic context: strip it to the bare name
-        # (``sin``/``sqrt``/``floor`` are sympy's own functions) so the call parses, instead of falling to
-        # ``visit_Attribute`` -> ``Attr(math, sin)(x)`` -> ``'Attr' object is not callable``.  Same gap the
-        # dace-cast branch above closes, for the function modules.
+        # Strip library module qualifiers so ``math.sin``/``numpy.sqrt`` parse as SymPy functions.
         mod = self._call_module(func)
         if mod is not None:
             new_node = ast.Call(
@@ -3330,11 +2836,7 @@ class PythonOpToSympyConverter(ast.NodeTransformer):
 
 
 def _construct_function_uncached(func, *args, **kwargs):
-    # Construct without SymPy's ``@cacheit`` constructor caches (both
-    # ``Function.__new__`` and ``Application.__new__`` are cached, and ``eval``
-    # implementations re-enter them) and without evaluation, so that the
-    # deserialized tree is exactly the serialized one. Symbol-free arguments
-    # keep the regular (evaluating) constructors.
+    # Construct without SymPy caches/evaluation so the deserialized tree matches the serialized one.
     if (
         isinstance(func, type)
         and issubclass(func, sympy.core.function.Application)
@@ -3346,9 +2848,7 @@ def _construct_function_uncached(func, *args, **kwargs):
     return func(*args, **kwargs)
 
 
-# Operator-derived ``__``-prefixed variants for ``_SerializedSymbolicParser._functions``.
-# Defined at module level because Python name-mangles identifiers starting with ``__``
-# when they appear textually inside a class body.
+# Operator-derived ``__``-prefixed variants for the serialized parser, defined at module scope to avoid name mangling.
 _SERIALIZED_OPERATOR_FUNCTIONS = {
     "__int_floor": __int_floor,
     "__bitwise_and": __bitwise_and,
@@ -3361,13 +2861,7 @@ _SERIALIZED_OPERATOR_FUNCTIONS = {
 
 
 class _SerializedSymbolicParser(ast.NodeVisitor):
-    """
-    Parser for the deterministic expression strings produced by
-    :func:`serialize_symbolic`.
-
-    Mints via `sympy_symbol`, not the `symbol` factory: this reads the wire format the sympy
-    serializer wrote.
-    """
+    """Parser for the deterministic wire format produced by :func:`serialize_symbolic`."""
 
     @staticmethod
     def _python_bool(value):
@@ -3390,11 +2884,7 @@ class _SerializedSymbolicParser(ast.NodeVisitor):
 
     @classmethod
     def _canonical_args(cls, args, sort) -> tuple:
-        """Orders ``args`` as sympy's evaluating constructors do: the numeric coefficient first, the rest sorted.
-
-        The raw constructors below skip that evaluation, and sympy compares an Add or a Mul by its argument tuple: a
-        loaded ``klon*(klev + 1)`` must be equal to the same product built in memory.
-        """
+        """Order ``args`` as SymPy's evaluating constructors do, so loaded trees compare equal."""
         coeffs = [arg for arg in args if _is_sympy_number(arg) and not isinstance(arg, TypedConstant)]
         rest = [arg for arg in args if not (_is_sympy_number(arg) and not isinstance(arg, TypedConstant))]
         sort(rest)
@@ -3495,9 +2985,7 @@ class _SerializedSymbolicParser(ast.NodeVisitor):
         ast.Pow: _binop_pow,
         ast.Mod: _binop_mod,
         ast.FloorDiv: lambda a, b: _construct_function_uncached(int_floor, a, b),
-        # A hand-written or hand-edited SDFG may spell a subset/range with the bitwise and shift
-        # operators rather than the serializer's function form; without these the parser raised
-        # ``KeyError: <class 'ast.BitAnd'>``. Mirrors what ``pystr_to_symbolic`` mints.
+        # Accept bitwise/shift operator spellings in hand-written SDFG strings.
         ast.BitAnd: BITWISE_OPERATOR_FUNCTIONS["BitAnd"],
         ast.BitOr: BITWISE_OPERATOR_FUNCTIONS["BitOr"],
         ast.BitXor: BITWISE_OPERATOR_FUNCTIONS["BitXor"],
@@ -3750,9 +3238,7 @@ class DaceSympySerializer(sympy.printing.str.StrPrinter):
     def _print_Float(self, expr):
         nf = sympy_numeric_fix(expr)
         if not math.isfinite(float(nf)):
-            # The value exceeds a C double (e.g. Fortran ``HUGE``, just over the max):
-            # let sympy print its own shortest decimal instead of overflowing through
-            # ``float()`` to a spurious ``inf`` (which would then render as ``inf.0``).
+            # Values beyond double: use SymPy's decimal text instead of overflowing to ``inf``.
             return super()._print_Float(nf)
         return _format_float(float(nf))
 
@@ -3810,9 +3296,7 @@ class DaceSympySerializer(sympy.printing.str.StrPrinter):
         coeff = sympy.S.One
         nonnumeric_args = []
         for arg in flat_args:
-            # Fold only genuine numbers (Integer/Rational/Float). `_is_sympy_number` also matches
-            # `is_number` composites (pi, sqrt(2), I, (-1)**(1/3)); folding one into `coeff` rebuilds
-            # this same Mul, and `self._print(coeff)` below would then recurse forever.
+            # Fold only genuine numbers; ``is_number`` composites would recurse back into this Mul.
             if isinstance(arg, sympy.Number) and not isinstance(arg, TypedConstant):
                 coeff *= arg
             else:
@@ -3846,10 +3330,7 @@ def _serialize_symbolic_uncached(expr: SymbolicType | int | float | numpy.number
     if isinstance(expr, int) and not isinstance(expr, bool):
         return str(expr)
     if isinstance(expr, float):
-        # Route through the shared formatter so a Python float reaches the same
-        # repr-based shortest-round-trip path the sympy.Float branch uses below.
-        # Otherwise sympy's default sstr emits a 15-sig-digit form that fails
-        # the SDFG save->load->save equality check.
+        # Use the shared shortest-round-trip formatter for Python floats.
         return _format_float(expr)
     if isinstance(expr, sympy.Basic):
         # Fast paths for the most common expressions (integers and lone symbols), printed as the serializer would
@@ -3888,9 +3369,7 @@ def deserialize_symbolic(expr) -> SymbolicType:
     if expr in ("?", "$?"):
         return UndefinedSymbol()
 
-    # Symbols are rewritten first because typed-literal replacement introduces
-    # helper calls, and keeping the substitutions one-way avoids reparsing the
-    # generated helper identifiers.
+    # Rewrite symbols before typed-literal helpers so generated identifiers are not reparsed.
     expr = expr.replace("$?", _SERIALIZED_UNDEFINED_SYMBOL)
     expr = _SERIALIZED_SYMBOL.sub(lambda m: f"{_SERIALIZED_SYMBOL_PREFIX}{m.group('name')}", expr)
     expr = _SERIALIZED_TYPED_COMPLEX_CONSTANT.sub(_rewrite_typed_complex, expr)
@@ -4021,15 +3500,9 @@ def symbol_replacements(
     symbol_mapping: dict[str | sympy.Basic, Any] | None,
 ) -> dict[str, sympy.Basic] | None:
     """
-    Converts a symbol mapping (e.g., the ``symbol_mapping`` of a nested SDFG node) into a dictionary that
-    ``replace_symbols`` replaces all at once. For example, ``{'N': 'M', 'M': 'N'}`` swaps the two symbols rather than
-    replacing both with one of them. Identity entries (e.g., ``{'N': 'N'}``) are left out.
+    Convert a symbol mapping into a simultaneous replacement dictionary, omitting identity entries.
 
-    The dictionary is keyed by symbol name: a mapping names its symbols, which have a type of their own that is part
-    of their identity (e.g., ``symbol('N')`` is not ``symbol('N', dtype=dace.int64)``).
-
-    :param symbol_mapping: A mapping from symbol names or symbols to expressions, or None.
-    :return: The replacement dictionary, or None if the mapping replaces nothing.
+    Keys are symbol names, so symbols with the same name and different dtypes are handled together.
     """
     if not symbol_mapping:
         return None
@@ -4045,14 +3518,7 @@ def symbol_replacements(
 
 
 def replace_symbols(expr: Any, replacements: Mapping[str, Any] | None) -> Any:
-    """
-    Replaces the symbols of an expression named in ``replacements`` (see ``symbol_replacements``), all at once and
-    whatever their types.
-
-    :param expr: The expression, or a non-symbolic value, which is returned as is.
-    :param replacements: Expressions to replace the symbols with, by symbol name, or None.
-    :return: The expression with the symbols replaced.
-    """
+    """Replace the named symbols of ``expr`` simultaneously; non-symbolic values pass through."""
     if not replacements or not isinstance(expr, sympy.Basic):
         return expr
     found = {
@@ -4062,12 +3528,7 @@ def replace_symbols(expr: Any, replacements: Mapping[str, Any] | None) -> Any:
 
 
 def pystr_to_symbolic(expr, symbol_map=None, simplify=None) -> sympy.Basic:
-    """
-    The visitor reconstructs symbolic expressions with non-evaluating SymPy
-    constructors so that serialization round-trips preserve tree structure and
-    typed-symbol metadata instead of depending on SymPy's automatic
-    simplification and constructor caches.
-    """
+    """Parse expression strings with non-evaluating constructors so serialization preserves tree and symbol metadata."""
     # SymPy objects bypass the string-keyed parse cache below and are returned as-is (or simplified).
     # Keep SymExpr intact even when simplify=True, as it carries exact and approximate forms.
     if isinstance(expr, SymExpr):
@@ -4106,9 +3567,7 @@ def _pystr_to_symbolic_uncached(expr, symbol_map=None, simplify=None) -> sympy.B
         if "?" in expr:  # Note that this will convert expressions like "a ? b : c" or "some_func(?)" to UndefinedSymbol
             return UndefinedSymbol()
         if dtypes.validate_name(expr):
-            # A bare name short-circuits the whole parse, so it needs the scope authority here too
-            # -- otherwise the commonest spelling of all (a loop bound that IS just ``N``) is the
-            # one place the stamping does not reach. See ``sympy_to_dace``.
+            # Bare names bypass the visitor; stamp the scope authority here too.
             return symbol(expr, _SERIALIZATION_SYMBOL_DTYPES.get().get(expr))
 
     symbol_map = symbol_map or {}
@@ -4272,11 +3731,7 @@ def _is_primitive_linear_form(node: object) -> bool:
 
 
 def _is_product_simplify_fixed_point(node: object) -> bool:
-    """Whether ``sympy.simplify`` returns the product ``node`` unchanged: coefficient one, every factor a positive
-    integer power of a plain symbol or of a primitive linear form (:func:`_is_primitive_linear_form`), and no two
-    factors sharing a symbol. A coefficient is distributed into a factor and a negative leading term is pulled out
-    (both seen), and shared symbols can cancel, so each is refused. Checked against ``sympy.simplify`` on 8414 random
-    products under every symbol assumption the facts produce, with no difference."""
+    """Whether ``sympy.simplify`` leaves product ``node`` unchanged: coefficient one, no shared symbols, positive integer powers."""
     if type(node) is not sympy.Mul or not sympy.core.parameters.global_parameters.evaluate:
         return False
     seen: set = set()
@@ -4302,12 +3757,7 @@ SymbolicLike = sympy.Basic | SymExpr | int | float | str
 
 
 def as_expr(value: SymbolicLike) -> sympy.Expr:
-    """``value`` as a sympy ``Expr``; a :class:`~dace.SymExpr` contributes its main expression.
-
-    :param value: A symbolic expression, Python number or expression string.
-    :returns: The sympy expression.
-    :raises TypeError: If ``value`` parses to a non-``Expr`` sympy object (a relational, for example).
-    """
+    """``value`` as a SymPy ``Expr``; a :class:`SymExpr` contributes its main expression."""
     expr = value.expr if isinstance(value, SymExpr) else value
     if isinstance(expr, (int, float, str)):
         expr = pystr_to_symbolic(expr)
@@ -4317,15 +3767,7 @@ def as_expr(value: SymbolicLike) -> sympy.Expr:
 
 
 def as_basic(value: SymbolicLike) -> sympy.Basic:
-    """``value`` as a sympy ``Basic``; a :class:`~dace.SymExpr` contributes its main expression.
-
-    Unlike :func:`as_expr` this keeps relationals and booleans (``a < b``, ``Eq(a, b)``, ``True``), which carry
-    ``free_symbols``, ``args`` and ``atoms`` but are no ``Expr``.
-
-    :param value: A symbolic expression, boolean expression, Python number or expression string.
-    :returns: The sympy object.
-    :raises TypeError: If ``value`` is none of those.
-    """
+    """``value`` as a SymPy ``Basic``; unlike :func:`as_expr`, relationals and booleans are kept."""
     expr = value.expr if isinstance(value, SymExpr) else value
     if isinstance(expr, (int, float, str)):
         expr = pystr_to_symbolic(expr)
@@ -4340,12 +3782,7 @@ def simplified(value: SymbolicLike) -> sympy.Expr:
 
 
 def free_symbols(expr: sympy.Basic) -> set[sympy.Symbol]:
-    """Free symbols of ``expr`` narrowed from sympy's ``set[Basic]`` to ``set[Symbol]``.
-
-    :param expr: A sympy expression, relational or boolean.
-    :returns: Its free symbols.
-    :raises TypeError: If a free symbol is not a ``sympy.Symbol`` (an ``Indexed`` object, for example).
-    """
+    """Free symbols of ``expr`` as a ``set[Symbol]``."""
     result: set[sympy.Symbol] = set()
     for s in expr.free_symbols:
         if not isinstance(s, sympy.Symbol):
@@ -4358,17 +3795,12 @@ def simplify(expr: SymbolicType, facts: Facts | None = None) -> SymbolicType:
     """Simplifies ``expr`` under ``facts`` (:func:`simplify_under`). ``None`` is :meth:`Facts.none`, for a caller not
     yet handed the facts of its scope: symbols are names only, so it proves nothing about their signs or integrality.
     """
-    # Exact fast paths: sympy.simplify returns numbers, plain symbols, integer linear forms and integer monomials
-    # unchanged, and a Python int as its Integer. A zero or infinite symbol folds (1/oo -> 0) and unevaluated
-    # input can be rewritten, so both still reach sympy.
+    # Exact fast paths; zero/infinite symbols and unevaluated input still go to SymPy.
     if type(expr) is int:
         return sympy.Integer(expr)
     if isinstance(expr, sympy.Number):
         return expr
-    # The facts may solve a symbol for a value (``N == 512``); only facts that rewrite nothing leave these unchanged.
-    # The relations connected to the expression's symbols decide that, as they decide ``simplify_under``: solving all
-    # of a scope's facts (QE h_psi: thousands of map scopes over the SDFG's relations) only to return early cost a
-    # fifth of its build
+    # Only relations touching the expression's symbols can rewrite or bound it.
     if _is_plain_symbol(expr) or _is_simplify_fixed_point(expr):
         if facts is None or not facts.about({str(free) for free in expr.free_symbols}).substitution:
             return expr
@@ -4381,12 +3813,7 @@ ROUNDING_FUNCTIONS = (int_floor, py_floor, int_ceil, sympy.floor, sympy.ceiling)
 
 
 def has_rounding(expr) -> bool:
-    """Whether ``expr`` holds a rounding node (see :data:`ROUNDING_FUNCTIONS`).
-
-    The cheap pre-filter for :func:`provably_nonnegative`: an expression with no rounding node is
-    already decided by sympy's own assumption engine or not at all, so the relaxation cannot add an
-    answer there and a caller on a hot path should not pay to find that out.
-    """
+    """Whether ``expr`` contains a rounding node."""
     if not isinstance(expr, sympy.Basic) or not expr.args:
         return False
     return bool(expr.atoms(*ROUNDING_FUNCTIONS))
@@ -4395,12 +3822,7 @@ def has_rounding(expr) -> bool:
 def guard_crossing(
     expr: SymbolicType | str, var: str, bound: SymbolicType | str, strict: bool, facts: Facts
 ) -> SymbolicType | None:
-    """The first integer ``var`` at which ``expr < bound`` (``strict``) or ``expr <= bound`` stops holding, for an ``expr``
-    increasing in ``var``: ``a*var + b`` with a positive number ``a`` and a nonnegative rational root, or ``var**2 + d`` (increasing
-    only for ``var >= 0``, which the caller establishes). Over the integers ``expr < bound`` is then ``var < result``,
-    spelled with exact integer rounding (``int_ceil``, ``int_floor``, ``int_sqrt``); ``None`` for any other shape. The
-    rounding is exact only on a numerator ``facts`` (at the guard) prove nonnegative.
-    """
+    """First integer ``var`` where an increasing ``expr`` crosses ``bound``, or ``None`` for other shapes."""
     difference = sympy.expand(pystr_to_symbolic(expr) - pystr_to_symbolic(bound))
     symbol = next((s for s in difference.free_symbols if str(s) == var), None)
     if symbol is None or not difference.is_polynomial(symbol):
@@ -4520,16 +3942,7 @@ TILE_HELPER_ALIASES = {
 
 
 class DacePrinter(sympy.printing.str.StrPrinter):
-    """Shared SymPy-to-text rules for every DaCe target.
-
-    Holds each ``_print_*`` that spells both targets identically, plus the
-    helpers they share. Target-specific spellings live in :class:`CppPrinter`
-    and :class:`PythonPrinter`; this class never branches on a target flag.
-    ``cpp_mode`` stays as a class attribute so code reading
-    ``printer.cpp_mode`` keeps working. Do not instantiate directly; use
-    :class:`CppPrinter`, :class:`PythonPrinter`, or the
-    :class:`DaceSympyPrinter` dispatcher.
-    """
+    """Shared SymPy-to-text rules; target-specific spellings live in :class:`CppPrinter` and :class:`PythonPrinter`."""
 
     cpp_mode: bool = False
 
@@ -4550,24 +3963,11 @@ class DacePrinter(sympy.printing.str.StrPrinter):
         # Which C++ vocabulary this printer may emit; see cpf_lowering.Dialect for why the
         # dialect is threaded through as an argument rather than read from configuration.
         self.dialect = dialect
-        # C++ floating type this expression evaluates in ('float' / 'double'), or None when the
-        # caller does not know or the context is integral. A sympy Rational is a fraction of two
-        # INTEGERS, and C++ divides integers with truncation: ``x + 1/2`` reaches the compiler as
-        # ``x + 0``. Naming the floating type is what lets the fraction be emitted as a division
-        # of that type instead -- and it has to be the OUTPUT's type, because a double literal in
-        # an fp32 kernel silently widens the whole computation. Left None, integer division is
-        # preserved, which is what index arithmetic (``N // 8``) requires.
+        # C++ floating type of the expression, or ``None`` when unknown/integral; keeps ``Rational`` printing from truncating or widening fp32.
         self.fp_ctype = fp_ctype
 
     def _mpr_call(self, name, arguments, types=None):
-        """The standalone spelling of a call, or ``None`` if this dialect emits it unchanged.
-
-        A helper with an inline definition is emitted as a plain call; which definitions a
-        translation unit needs is recovered from the finished text by
-        :func:`~dace.cpf_lowering.helpers_used`, because ``symstr`` is memoized and per-printer
-        state would not survive a cache hit. ``types`` are the arguments' C types (:meth:`c_type`),
-        which the C dialect names a typed helper after.
-        """
+        """Standalone call spelling for this dialect, or ``None`` when emitted unchanged."""
         if self.dialect not in cpf_lowering.STANDALONE_DIALECTS:
             return None
         lowered = cpf_lowering.lowering_for(name, tuple(arguments), self.dialect, types)
@@ -4593,12 +3993,7 @@ class DacePrinter(sympy.printing.str.StrPrinter):
         return self._print_minmax("Min", expr)
 
     def _print_minmax(self, name, expr):
-        """``Max``/``Min`` printer.
-
-        sympy derives these from ``Application`` rather than ``Function``, so ``_print_Function``
-        never sees them and the generic ``_print_Basic`` fallback prints the sympy spelling. That
-        is a call to the DaCe runtime's variadic ``Max``, which standalone output cannot resolve.
-        """
+        """``Max``/``Min`` printer (they are ``Application`` classes, not ``Function`` classes)."""
         arguments = [self._print(argument) for argument in expr.args]
         types = (
             tuple(self.c_type(argument) for argument in expr.args)
@@ -4641,12 +4036,7 @@ class DacePrinter(sympy.printing.str.StrPrinter):
         return types
 
     def c_type(self, expr) -> str | None:
-        """The dace type name the C dialect picks a typed helper by for ``expr``, or ``None``.
-
-        :param expr: a sympy expression this printer prints.
-        :returns: the type of the printed C expression under C's usual arithmetic conversions, with
-                  a symbol taken as :func:`~dace.cpf_lowering.c_symbol_type` says, or ``None``.
-        """
+        """C helper type name for ``expr`` under C conversion rules, or ``None``."""
         if isinstance(expr, symbol):
             return cpf_lowering.c_symbol_type(symbol_dtype(expr).to_string())
         if isinstance(expr, TypedConstant):
@@ -4751,13 +4141,7 @@ class DacePrinter(sympy.printing.str.StrPrinter):
 
 
 class DaceSympyPrinter(DacePrinter):
-    """Backward-compatible dispatcher spelling both targets.
-
-    Keeps the old name working: ``DaceSympyPrinter(arrays, cpp_mode, ...)``
-    builds a :class:`CppPrinter` when ``cpp_mode`` is true and a
-    :class:`PythonPrinter` otherwise, or a tile printer for a tile DSL dialect.
-    New code should instantiate the target class directly or go through :func:`symstr`.
-    """
+    """Backward-compatible dispatcher to :class:`CppPrinter`, :class:`PythonPrinter` or a tile printer."""
 
     def __new__(
         cls,
@@ -4807,9 +4191,7 @@ class CppPrinter(DacePrinter):
         *args,
         **kwargs,
     ):
-        # ``cpp_mode`` is accepted so the dispatcher can forward the old
-        # positional signature; it is always true here. Direct construction
-        # should pass the target settings as keywords.
+        # ``cpp_mode`` keeps the old positional signature; this printer is always C++.
         DacePrinter.__init__(self, arrays, dialect, fp_ctype, reparsed, *args, **kwargs)
 
     def _print_TypedConstant(self, expr):
@@ -4823,11 +4205,7 @@ class CppPrinter(DacePrinter):
         if str(expr.func) in self.arrays:
             indices = ", ".join(self._print(arg) for arg in expr.args)
             return f"{expr.func}[{indices}]"
-        # Explicit numeric typecasts (``int32(x)`` / ``float64(x)`` ...)
-        # -> the matching ``dace::<type>(x)`` C++ cast (the same form the
-        # tasklet-body ``dace.<type>(x)`` lowers to via cppunparse), so a
-        # kind coercion that landed in an interstate-edge / memlet
-        # expression keeps its exact (truncating for int) semantics.
+        # Emit explicit ``dace::<type>(x)`` casts, preserving truncating cast semantics.
         if str(expr.func) in TYPECAST_CPP:
             target = TYPECAST_CPP[str(expr.func)]
             if self.reparsed:
@@ -4904,39 +4282,15 @@ class CppPrinter(DacePrinter):
         lowered = self._mpr_call(name, [self._print(a) for a in expr.args], self.c_argument_types(expr.args))
         if lowered is not None:
             return lowered
-        # ``exp``/``log``/``sqrt`` reaching C++ from a memlet subset or an interstate assignment
-        # must be qualified for the same reason a tasklet body's are (cpf_lowering states it): bare,
-        # they bind to ``std::``, whose overloads are ambiguous for a 16-bit float. The Pow path
-        # above already emits ``dace::math::sqrt`` for ``x**Rational(1, 2)``; this covers the same
-        # function arriving as a CALL -- ``math.sqrt(x)``, or a sympy ``exp`` from a substitution --
-        # which the base printer would otherwise write out under its bare sympy name.
+        # Qualify calls to math functions for C++ so they resolve to DaCe's overloads.
         qualified = cpf_lowering.RUNTIME_QUALIFIED_MATH.get(name)
         if qualified is not None:
             return "%s(%s)" % (qualified, ", ".join(self._print(a) for a in expr.args))
         return super()._print_Function(expr)
 
     def _print_ceiling(self, expr):
-        """sympy ``ceiling(...)`` printer, the counterpart of :meth:`_print_floor`.
-
-        Only a ceiling with nothing to divide by reaches here -- ``sympy_intdiv_fix`` turns every
-        real integer division into ``int_ceil(a, b)`` first. The runtime's one-argument
-        ``ceiling`` overload returns ``FLT_MAX``/``DBL_MAX`` for floating arguments (it exists for
-        the integer case, where it is the identity), so printing the sympy name unchanged would
-        emit a poison value rather than a rounding. Emit the math-library call instead.
-
-        ``ceil`` returns a DOUBLE, and an all-integer argument means this ceiling is index
-        arithmetic -- an extent, a range end, a shape. Left floating it is not merely slow: as a
-        map's range end it makes ``for (auto i = 0; i < ceil(...); ...)`` compare an integer
-        induction variable against a double, which is not OpenMP's canonical loop form, and the
-        compiler rejects the ``omp for`` with "invalid controlling predicate". Give the integer
-        case an integer type. Sympy has already folded away the cases it can prove integral
-        (``ceiling(N)`` -> ``N``), so what arrives here is the argument it could not, such as
-        ``R**(K - 1)`` with a symbolic exponent whose sign is unknown.
-        """
-        # A known-integer argument has nothing to round up, so it stands on its own and
-        # keeps its integer type. Neither C++ spelling works here: libm ``ceil`` widens
-        # to ``double``, and the runtime's ``ceiling`` (math.h) has only ``int``, ``float``
-        # and ``double`` overloads, so any wider integer type makes the call ambiguous.
+        """Print SymPy ``ceiling``: an integer argument stays integer, otherwise emit the math-library call."""
+        # Known integer argument needs no C++ rounding call and keeps its integer type.
         if exact_integer(expr.args[0]):
             return self._print(expr.args[0])
         lowered = self._mpr_call("ceiling", [self._print(expr.args[0])], self.c_argument_types(expr.args))
@@ -4948,15 +4302,7 @@ class CppPrinter(DacePrinter):
         return "((int64_t)%s)" % rounded
 
     def _print_Rational(self, expr):
-        """A sympy ``Rational``, which is a real number: an integer division is ``int_floor``.
-
-        Text divides by its operands' types, so a bare ``1/2`` reads back as integer division, 0 --
-        ``sqrt(x)`` round-tripped through an interstate edge as ``x ** (1/2)``, i.e. ``pow(x, 0)``.
-        Printed as a floating quotient instead: of ``fp_ctype`` when the caller named it, since a
-        double literal would widen an fp32 kernel, and of double otherwise. The cast is written on
-        BOTH operands rather than on the result: casting the result would divide first and truncate
-        before the conversion ever happened.
-        """
+        """Print a SymPy ``Rational`` as a floating quotient (casting both operands) so ``1/2`` is not integer division."""
         if self.fp_ctype is not None:
             if expr.q == 1:
                 return self._fp_literal(expr.p)
@@ -4984,30 +4330,12 @@ class CppPrinter(DacePrinter):
         return self._print_binary_call("c_mod", expr)
 
     def _print_floor(self, expr):
-        """sympy ``floor(...)`` printer.
-
-        sympy's ``//`` operator on symbolic integers (e.g. ``(LEN - 1) // 8``)
-        simplifies to ``floor(LEN/8 - 1/8)`` where ``1/8`` becomes a
-        ``Rational(1, 8)``. Without this override the printer emits a literal
-        ``floor(LEN/8 - 1/8)`` which in C++ collapses ``1 / 8`` to ``0`` via
-        integer division, so the floor argument becomes ``LEN/8`` instead of
-        ``(LEN - 1) / 8`` -- the loop bound silently overshoots by one.
-
-        Recombine: if the floor argument is an addition of fractions with a
-        common denominator, reassemble the numerator and emit a single
-        ``((numerator) / (denominator))`` integer division. Otherwise fall
-        through to the math-library ``floor(...)`` call.
-        """
-        # The counterpart of the ceiling short-circuit: libm ``floor`` returns a double just as
-        # ``ceil`` does, so a known-integer argument must stand on its own here too. #2550 gave this
-        # to ceilings only, which left ``floor(int_floor(N, 2) + 1)`` emitting a floating call.
+        """Print SymPy ``floor``; recombine shared-denominator fractions into one integer division before falling back to ``floor(...)``."""
+        # Known integer floor argument stays integer, like the ceiling short-circuit.
         if exact_integer(expr.args[0]):
             return self._print(expr.args[0])
         arg = expr.args[0]
-        # Try to combine to a single ``Rational(num, den)``: when arg is
-        # ``a/b + c/d + ...`` sympy's ``.together()`` rewrites to a
-        # single fraction over a common denominator.  ``as_numer_denom``
-        # then splits it cleanly.
+        # Combine shared-denominator fractions into one Rational before splitting.
         try:
             arg_together = arg.together()
             num, den = arg_together.as_numer_denom()
@@ -5056,10 +4384,7 @@ class CppPrinter(DacePrinter):
         base = self._print(expr.args[0])
         exponent = self._print(expr.args[1])
 
-        # Special case for square root. Decided on the sympy exponent, NOT on its printed form:
-        # ``Rational(1, 2)`` prints as ``1/2``, whose float() raises, so testing the text missed
-        # every symbolic sqrt and emitted ``pow(x, 1/2)`` -- and ``1/2`` is integer division in
-        # C++, i.e. ``pow(x, 0)``.
+        # Detect sqrt from the SymPy exponent, not printed text, so it does not emit integer division ``1/2``.
         if expr.args[1] == sympy.Rational(1, 2):
             lowered = self._mpr_call("sqrt", [base], self.c_argument_types(expr.args[:1]))
             return lowered if lowered is not None else f"dace::math::sqrt({base})"
@@ -5112,13 +4437,7 @@ class CppPrinter(DacePrinter):
 
 
 def prints_atomically(node: sympy.Basic) -> bool:
-    """Whether ``node`` prints as a single Python operand: a name, a number, a typed constant, or a call.
-
-    A call needs no parentheses around it (``1.0 / int_floor(N, 8)``), and neither does a name or a
-    number; anything else -- an addition, a product, a power -- does. The printer's spellings that
-    already carry their own parentheses (a comparison, an ``IfExpr``) are calls or names here too,
-    so embedding them bare stays correct.
-    """
+    """Whether ``node`` prints as a single Python operand without extra parentheses."""
     return isinstance(node, (sympy.Symbol, sympy.Number, TypedConstant, sympy.core.function.Application))
 
 
@@ -5137,9 +4456,7 @@ class PythonPrinter(DacePrinter):
         *args,
         **kwargs,
     ):
-        # ``cpp_mode`` is accepted so the dispatcher can forward the old
-        # positional signature; it is always false here. Direct construction
-        # should pass the target settings as keywords.
+        # ``cpp_mode`` keeps the old positional signature; this printer is always Python.
         DacePrinter.__init__(self, arrays, dialect, fp_ctype, reparsed, *args, **kwargs)
 
     def _print_TypedConstant(self, expr):
@@ -5181,10 +4498,7 @@ class PythonPrinter(DacePrinter):
         if str(expr.func) == "Subscript":
             indices = ", ".join(self._print(a) for a in expr.args[1:])
             return f"{self._print(expr.args[0])}[{indices}]"
-        # Operator-backed functions: the ``__``-prefixed variants (from the operators) print as the
-        # operator, and so do the bare shift and bitwise names. The backend emits final Python with no
-        # rewrite pass, so a ``right_shift(N, 2)`` call would name a function no scope defines; re-parsing
-        # the printed operator gives the ``__`` variant, which subclasses the bare class.
+        # Print operator-backed functions as operators so final Python text names no undefined helper.
         name = str(expr.func)
         base = name.removeprefix("__")
         as_operator = name.startswith("__") or base in (
@@ -5200,9 +4514,7 @@ class PythonPrinter(DacePrinter):
         binop = {"bitwise_and": "&", "bitwise_or": "|", "bitwise_xor": "^", "left_shift": "<<", "right_shift": ">>"}
         if base in binop and as_operator:
             return "((%s) %s (%s))" % (self._print(expr.args[0]), binop[base], self._print(expr.args[1]))
-        # ``int_floor`` divides with ``//`` in Python and with C's ``/`` in C++ (the bare name keeps its
-        # ``int_floor(a, b)`` spelling in Python so it round-trips). ``py_floor`` keeps its function spelling in
-        # both, since ``//`` in an SDFG string is ``int_floor``.
+        # ``int_floor`` is ``//`` in Python and C ``/`` in C++; ``py_floor`` keeps function spelling.
         if base == "int_floor" and as_operator:
             op = "//"
             return f"(({self._print(expr.args[0])}) {op} ({self._print(expr.args[1])}))"
@@ -5215,33 +4527,17 @@ class PythonPrinter(DacePrinter):
         return super()._print_Function(expr)
 
     def _print_ceiling(self, expr):
-        """sympy ``ceiling(...)`` printer, the counterpart of :meth:`_print_floor`.
-
-        Only a ceiling with nothing to divide by reaches here -- ``sympy_intdiv_fix`` turns every
-        real integer division into ``int_ceil(a, b)`` first. The Python spelling keeps the sympy
-        name so the text round-trips; the C++ spelling (see :class:`CppPrinter`) emits the
-        math-library call with an integer type for index arithmetic.
-        """
+        """Print SymPy ``ceiling`` in Python/CPP form."""
         return super()._print_Function(expr)
 
     def _print_Rational(self, expr):
-        """A sympy ``Rational``, which is a real number: an integer division is ``int_floor``.
-
-        Text divides by its operands' types, so a bare ``1/2`` reads back as integer division, 0 --
-        ``sqrt(x)`` round-tripped through an interstate edge as ``x ** (1/2)``, i.e. ``pow(x, 0)``.
-        Printed as a floating quotient instead: of ``fp_ctype`` when the caller named it, since a
-        double literal would widen an fp32 kernel, and of double otherwise. The cast is written on
-        BOTH operands rather than on the result: casting the result would divide first and truncate
-        before the conversion ever happened.
-        """
+        """Print a SymPy ``Rational`` as a floating quotient of both operands."""
         if expr.q == 1:
             return super()._print_Rational(expr)
         return "(%d.0 / %d)" % (expr.p, expr.q)
 
     def _print_Mod(self, expr):
-        # Floored. A dividend proven nonnegative over a positive divisor agrees with C's truncating
-        # modulo there, so print the truncating helper directly: the host prelude binds ``c_mod``,
-        # and Python's floored ``%`` would miscompile every other case.
+        # Floored modulo: use truncating ``c_mod`` when facts prove they agree, else keep ``%``/runtime helper.
         dividend, divisor = expr.args
         if dividend.is_integer and divisor.is_integer and dividend.is_nonnegative and divisor.is_positive:
             return "c_mod(%s, %s)" % (self._print(dividend), self._print(divisor))
@@ -5252,14 +4548,7 @@ class PythonPrinter(DacePrinter):
         return "c_mod(%s, %s)" % (self._print(expr.args[0]), self._print(expr.args[1]))
 
     def _print_floor(self, expr):
-        """sympy ``floor(...)`` printer.
-
-        sympy's ``//`` operator on symbolic integers (e.g. ``(LEN - 1) // 8``)
-        simplifies to ``floor(LEN/8 - 1/8)`` where ``1/8`` becomes a
-        ``Rational(1, 8)``. The Python spelling keeps the sympy name so the
-        text round-trips; the C++ spelling (see :class:`CppPrinter`)
-        recombines the fractions into one integer division.
-        """
+        """Print SymPy ``floor`` in Python/CPP form."""
         return super()._print_Function(expr)
 
     def c_operators(self) -> bool:
@@ -5291,11 +4580,7 @@ class PythonPrinter(DacePrinter):
         base = self._print(expr.args[0])
         exponent = self._print(expr.args[1])
 
-        # A power of two is a shift: a doubling loop's extent, which SymPy may print with the base
-        # ``2.0``. The host prelude has no power for bounds, and a tile DSL's power is floating-point
-        # and takes no literal base, so the integer power spells ``1 << e`` in every Python text.
-        # The shift is one operand: bare, ``2**B + 1`` prints as ``1 << B + 1``, i.e. ``1 << (B + 1)``.
-        # It is only a shift for a nonnegative exponent: ``2**-B`` is a float, and ``1 << -B`` traps.
+        # Integer powers print as shifts; only for nonnegative exponents, and as one operand.
         if (isinstance(expr.args[0], sympy.Integer) and expr.args[0] == 2) or (
             isinstance(expr.args[0], sympy.Float) and expr.args[0] == 2.0
         ):
@@ -5323,9 +4608,7 @@ class PythonPrinter(DacePrinter):
             if negative:
                 int_exp = -int_exp
             if negative:
-                # ``1.0 / x``: no Python scope defines ``reciprocal`` (the inverse FFT's ``1 / N``).
-                # One pair of parentheses keeps a product a single operand of the division
-                # (``1.0 / (N * N)``); a non-atomic base takes its own (``1.0 / (N + M)``).
+                # ``1.0 / x`` uses a parenthesized product operand.
                 factor = base if prints_atomically(expr.args[0]) else "(%s)" % base
                 if int_exp == 1:
                     return "1.0 / %s" % factor
@@ -5345,15 +4628,7 @@ class PythonPrinter(DacePrinter):
 
 
 class TilePrinter(PythonPrinter):
-    """Python spelling with every helper name read from a tile ``Dialect`` (``dialect[name]``).
-
-    What :class:`PythonPrinter` prints bare (``Max``, ``int_floor``, ``py_mod``, ...) a tile DSL
-    spells its own way (``tl.maximum``, ``tile_py_floor``, ...). The kernel used to repair the
-    bare names with a regular expression over the printed text; this printer emits the dialect
-    spelling directly, so that repair is a no-op for SymPy-derived text. Anything that is not a
-    helper -- operators, casts, ``inf``/``nan``, ``ceiling`` -- prints exactly as the host printer
-    spells it, and the kernel's repair still covers tasklet-body text.
-    """
+    """Python tile-DSL printer resolving helper names through a tile ``Dialect``."""
 
     cpp_mode: bool = False
 
@@ -5422,14 +4697,7 @@ class TilePrinter(PythonPrinter):
 
 
 class TileCppPrinter(CppPrinter):
-    """CUDA Tile C++ spelling: ``ct::`` names and ``dace_tile::`` helpers.
-
-    Reads every helper name from the tile dialect (``dialect[name]``), like :class:`TilePrinter`
-    does for the Python tile DSLs, and qualifies it: a dotted API spelling (``ct.max``) takes
-    ``::``, a bare helper (``py_mod``) takes the ``dace_tile::`` prelude. The CUDA Tile C++
-    emitter's expression transformer shares the tables below, so the text pipeline and this
-    printer agree on every name.
-    """
+    """CUDA Tile C++ printer qualifying dialect helper names."""
 
     cpp_mode: bool = True
 
@@ -5574,9 +4842,7 @@ def _printer_for(cpp_mode: bool, dialect) -> type[DacePrinter]:
     return CppPrinter if cpp_mode else PythonPrinter
 
 
-#: Node types an index expression is built from. A whitelist, not a list of floating functions to
-#: avoid: ``sin(n)`` over an integer symbol is a double, and so is any function added later, so
-#: anything unrecognized has to count as floating.
+#: Node types allowed in index expressions; unrecognized heads count as floating.
 INTEGRAL_INDEX_OPS = (
     sympy.Add,
     sympy.Mul,
@@ -5594,23 +4860,12 @@ INTEGRAL_INDEX_OPS = (
     right_shift,
 )
 
-#: Rounding nodes that make ANY real argument an integer, regardless of whether the argument
-#: itself is integral -- a strided-slice extent such as ``ceiling((j - i) / step)`` stays integral
-#: even though ``(j - i) / step`` carries a Rational coefficient.
+#: Rounding nodes whose result is integer for any real argument.
 ROUNDING_INDEX_OPS = (sympy.floor, sympy.ceiling, int_floor, py_floor, int_ceil)
 
 
 def integral_index_expression(expr, rational_is_integer_division: bool = False) -> bool:
-    """Whether ``expr`` is integer arithmetic -- an extent, a range end, a shape.
-
-    Not the same question as :func:`infer_fp_ctype`, which reads the ATOMS: every atom of
-    ``sin(n)`` is an integer symbol, and the value is a double. Answered from the operations
-    instead, so an unrecognized function is floating by default.
-
-    :param rational_is_integer_division: Count a ``Rational`` such as the ``1/4`` of ``n/4`` as integral.
-                                         Without a floating context the printer emits it as C integer
-                                         division, which is how an array extent has always read it.
-    """
+    """Whether ``expr`` is integer arithmetic (extent, range end, shape)."""
     if not isinstance(expr, sympy.Basic):
         return False
     if expr.is_integer:
@@ -5648,24 +4903,10 @@ def exact_integer(expr) -> bool:
 
 
 def infer_fp_ctype(expr) -> str | None:
-    """The C++ floating type ``expr`` evaluates in, or ``None`` if it is not a floating expression.
+    """
+    The C++ floating type ``expr`` evaluates in, or ``None`` for integral expressions.
 
-    Read off the expression's own atoms -- a :class:`symbol` and a :class:`TypedConstant` each
-    carry a ``dtype``, and a sympy ``Float`` is a double literal -- combined by DaCe's own
-    promotion rule. No symbol table is needed, and nothing is imported from the code generators,
-    which ``dace.symbolic`` must not depend on.
-
-    This is what makes a ``Rational`` printable: sympy stores ``x + 1/2`` as an exact fraction of
-    two integers, and C++ divides integers with truncation, so the term reaches the compiler as
-    ``x + 0``. Knowing the surrounding floating type lets the fraction be emitted in that type --
-    and it must be the type of the WHOLE expression, since a ``double`` literal inside an ``fp32``
-    kernel widens the computation around it.
-
-    An all-integer expression returns ``None``, which is what keeps index arithmetic (``N // 8``,
-    ``floor(N / 8)``) an integer division.
-
-    :param expr: the symbolic expression about to be printed.
-    :returns: ``'float'`` / ``'double'`` (or another floating ctype), or ``None``.
+    Uses atom dtypes and promotion so a ``Rational`` can print in the surrounding type without widening an fp32 kernel.
     """
     if not isinstance(expr, sympy.Basic):
         return None
@@ -5686,12 +4927,7 @@ def infer_fp_ctype(expr) -> str | None:
 
 
 def printing_context() -> tuple:
-    """A cache key for what printing reads from its surroundings: the scope's symbol types and the printing facts.
-
-    The facts enter as a weak reference to their provider: the code generator makes one provider per node, closing
-    over the frame, the state and the node, so a strong one in a memoized printer's key kept every SDFG ever
-    generated alive (a sweep that renders many candidates of one program grew by the whole SDFG per render). A live
-    provider still matches its own entries; a dead one matches nothing, and no new provider equals it."""
+    """Cache key for printing context: scope symbol types and a weak reference to the facts provider."""
     provider = _printing_facts.get()
     return (_SERIALIZATION_SYMBOL_DTYPES.cache_key(), None if provider is None else weakref.ref(provider))
 
@@ -5711,19 +4947,14 @@ def _symstr(
     the printing facts -- is keyed by ``context`` (:func:`printing_context`, unused here): a modulo printed as C's
     ``%`` where the facts proved it must not be served where they do not."""
 
-    # Inferred, not required from the caller: every consumer of a symbolic expression would
-    # otherwise have to thread a dtype down, and the one that forgot would silently emit a
-    # truncating integer division. An explicit fp_ctype still wins, for a caller that knows the
-    # surrounding type better than the expression does (a float32 accumulator over int operands).
+    # Infer the floating type instead of requiring callers to thread it; explicit ``fp_ctype`` wins.
     if cpp_mode and fp_ctype is None:
         fp_ctype = infer_fp_ctype(sym)
 
     if isinstance(sym, SymExpr):
         return symstr(sym.expr, arrayexprs, cpp_mode=cpp_mode, dialect=dialect, fp_ctype=fp_ctype, reparsed=reparsed)
 
-    # Infinity, NaN and booleans are atomic constants: ``sympy_numeric_fix`` rejects
-    # the first two and booleans are not ``Number``s, so the generic path below would
-    # wrap them in parentheses that no longer round-trip. Print them bare instead.
+    # Infinity, NaN and booleans print bare so they round-trip.
     if isinstance(
         sym,
         (
@@ -5768,32 +4999,15 @@ def symstr(
     reparsed: bool = False,
 ) -> str:
     """
-    Convert a symbolic expression to a compilable expression.
+    Convert a symbolic expression to compilable Python or C++ text.
 
-    :param sym: Symbolic expression to convert.
-    :param arrayexprs: Set of names of arrays, used to convert SymPy
-                       user-functions back to array expressions.
-    :param cpp_mode: If True, returns a C++-compilable expression. Otherwise,
-                     returns a Python expression.
-    :param dialect: Which C++ vocabulary may be emitted, or the tile DSL dialect printing this
-                    expression (a tile printer reads every helper name from ``dialect[name]``).
-                    ``None`` takes the ambient dialect
-                    (:func:`~dace.cpf_lowering.active_dialect`) in C++ mode and ``RUNTIME`` in
-                    Python mode, whose text DaCe parses again. Resolved HERE, in front of the
-                    memoized body, because the cache key is the ARGUMENTS: an omitted dialect
-                    resolved inside would give every ambient-dialect caller one shared entry, and
-                    a standalone render would then serve ``std::exp`` back to the runtime printer.
-                    This is the same shape ``dace.codegen.common.sym2cpp`` already has.
-    :param fp_ctype: C++ floating type the expression evaluates in, so a sympy ``Rational``
-                     becomes a division of THAT type rather than a truncating integer division
-                     (``x + 1/2`` otherwise reaches the compiler as ``x + 0``). ``None`` keeps
-                     integer division, which index arithmetic needs. In the cache key for the
-                     same reason ``dialect`` is.
-    :param reparsed: whether the caller hands this text to the PYTHON parser again before
-                     emitting it (``dace.codegen.common._sym2cpp`` does). Only a cast is spelled
-                     differently under it -- see :class:`CppPrinter`. In the cache key for
-                     the same reason ``dialect`` is.
-    :return: Expression in string format depending on the value of ``cpp_mode``.
+    :param sym: Expression to convert.
+    :param arrayexprs: Array names used to print SymPy functions as array accesses.
+    :param cpp_mode: Emit C++ rather than Python.
+    :param dialect: C++ or tile-DSL vocabulary; resolved before the memoized body.
+    :param fp_ctype: Floating type for ``Rational`` printing, or ``None`` to keep integer division.
+    :param reparsed: Whether Python will parse the emitted text again.
+    :return: The expression string.
     """
     if dialect is None:
         dialect = cpf_lowering.active_dialect() if cpp_mode else cpf_lowering.Dialect.RUNTIME
@@ -5819,38 +5033,9 @@ def replace_array_accesses_with_connectors(
     rhs: str, arr_to_connector: dict[str, str], arrays: set[str]
 ) -> tuple[str, dict[str, str]]:
     """
-    Parse a Python expression where array reads use ``A[i, j]`` syntax, replace each
-    ``A[...]`` whose name is in ``arr_to_connector`` with a bare connector name, and
-    return the rewritten expression along with the (per-array) subset strings.
+    Replace ``A[...]`` reads named in ``arr_to_connector`` with scalar connectors.
 
-    The expression is parsed via :class:`SymExpr`, which models array accesses as
-    ``sympy.Function('A')(i, j)``. Each such function whose name is in
-    ``arr_to_connector`` is structurally replaced with ``sympy.Symbol(<connector>)``.
-    Printing uses :class:`PythonPrinter` with ``arrays=arrays`` so that any
-    *remaining* function whose name is in ``arrays`` (e.g. an indirect read inside
-    a captured subset) is emitted as ``name[args]`` rather than ``name(args)``.
-
-    Replacement is performed structurally, not at the text level, so identifier
-    overlaps (``arr`` vs ``arr10``) are handled correctly without token splitting.
-
-    Parameters
-    ----------
-    rhs : str
-        Python expression with possible array reads, e.g. ``"A[i, j] + B[k] - 5"``.
-    arr_to_connector : Dict[str, str]
-        Map from array name to scalar connector name to substitute, e.g.
-        ``{"A": "_in_A_0", "B": "_in_B_1"}``.
-    arrays : Set[str]
-        Names of all arrays in scope; used to ensure nested array reads inside
-        subsets are printed with ``[]`` brackets rather than ``()``.
-
-    Returns
-    -------
-    Tuple[str, Dict[str, str]]
-        ``(rewritten_expression, {arr_name: "[i, j]"})``. The subset string is the
-        first ``args`` tuple seen for each array name (matches ``token_replace_dict``
-        semantics: one connector per array name regardless of how many distinct
-        subsets the original expression used).
+    Returns the rewritten expression and one subset string per array name.
     """
     expr = SymExpr(rhs)
     # SymExpr may wrap; unwrap to the underlying sympy expression for traversal.
@@ -5859,12 +5044,7 @@ def replace_array_accesses_with_connectors(
     rewrites: dict[sympy.Basic, sympy.Basic] = {}
     arr_subsets: dict[str, str] = {}
     for node in sympy.preorder_traversal(base):
-        # Subscripted read ``arr[i, j]`` -> ``Subscript(arr, i, j)``. The head
-        # (the array) is ``args[0]`` and the indices are ``args[1:]``; printing
-        # ``str(node.func)`` would yield ``"Subscript"`` rather than the array
-        # name, so this case must precede the generic ``Function`` branch (a
-        # ``Subscript`` is a ``Function`` subclass). Replace the whole node with
-        # the connector symbol and capture the index subset.
+        # Subscripted read ``arr[i, j]`` -> connector symbol plus captured index subset; must precede generic Function.
         if isinstance(node, Subscript):
             head = str(node.args[0])
             if head in arr_to_connector:
@@ -5885,9 +5065,7 @@ def replace_array_accesses_with_connectors(
             sname = str(node)
             if sname in arr_to_connector:
                 rewrites[node] = sympy.Symbol(arr_to_connector[sname])
-                # No subset captured — caller's downstream lookup of `extracted_subsets.get(name)`
-                # will fall back to a zero-tuple, which matches the original
-                # `_extract_bracket_content` behavior for un-bracketed references.
+                # No subset captured: downstream lookup falls back to a zero-tuple.
     new_base = base.xreplace(rewrites) if rewrites else base
     return printer.doprint(new_base), arr_subsets
 
@@ -5897,19 +5075,7 @@ def safe_replace(
     replace_callback: Callable[[dict[str, str]], None],
     value_as_string: bool = False,
 ) -> None:
-    """
-    Safely replaces symbolic expressions that may clash with each other via a
-    two-step replacement. For example, the mapping ``{M: N, N: M}`` would be
-    translated to replacing ``{N, M} -> __dacesym_{N, M}`` followed by
-    ``__dacesym{N, M} -> {M, N}``.
-
-    :param mapping: The replacement dictionary.
-    :param replace_callback: A callable function that receives a replacement
-                             dictionary and performs the replacement (can be
-                             unsafe).
-    :param value_as_string: Replacement values are replaced as strings rather
-                            than symbols.
-    """
+    """Replace symbols in two steps when mapping keys clash (for example ``{M: N, N: M}``)."""
     # First, filter out direct (to constants) and degenerate (N -> N) replacements
     repl = {}
     invrepl = {}
@@ -5929,10 +5095,7 @@ def safe_replace(
 
         # Constant
         try:
-            # NOTE: we could also write `float(v)` to test for constants, however, this is
-            #   relatively slow. It is faster to transform the symbol `v` into a string and
-            #   then check if that is a constant by converting it to a `float` (under the
-            #   assumption that we have nothing higher than a `float`).
+            # ``float(v)`` is slower; test the string form as a constant.
             float(str(v))
             repl[k] = v
             continue
@@ -6012,23 +5175,10 @@ class SympyAwareUnpickler(pickle.Unpickler):
 
 
 def free_symbol_like(expr: Any, sym: Any) -> sympy.Symbol | None:
-    """The instance of `sym` that `expr` actually holds -- same NAME, whatever assumptions and dtype
-    it carries -- or ``None`` when `expr` does not depend on that name.
+    """
+    Return the instance of ``sym``'s name that ``expr`` holds, or ``None``.
 
-    Sympy symbol identity folds in the assumptions AND (per :meth:`symbol._hashable_content`) the DaCe
-    dtype, so one SDFG legitimately holds both spellings of a name: ``a[i]`` keeps the plain ``i`` while
-    an ``a[N - i - 1]`` rebuilt by an assumption-setting pass carries a ``nonnegative``, ``int64`` one.
-    Queried with the wrong instance, ``sym in expr.free_symbols`` is silently ``False`` and
-    ``expr.coeff(sym, 1)`` silently ``0`` -- no error, just a predicate that quietly stops holding.
-    :meth:`symbol._eval_subs` already settles substitution by name; this is the same rule for the
-    membership / coefficient queries, which go through hash and ``__eq__`` and so bypass it.
-
-    Hands back the expression's OWN instance rather than rewriting `expr`, so nothing downstream loses
-    an assumption or has its index arithmetic silently retyped.
-
-    :param expr: The expression to look in; a non-symbolic value holds no symbol and gives ``None``.
-    :param sym: The symbol to look for. Only its name is used.
-    :returns: `expr`'s instance of that name, or ``None``.
+    SymPy identity includes assumptions and dtype, so queries by a same-named instance with different metadata need this expression's own atom.
     """
     if not isinstance(expr, SymbolicBasic):
         return None
@@ -6118,25 +5268,14 @@ def affine_coefficients(expr: Any, sym: Any) -> tuple[Any, Any] | None:
 
 
 def symbol_merge_key(sym: Any) -> tuple[int, str, str]:
-    """Total order over same-named symbol instances, smallest = the one to keep.
-
-    Most DECLARED first: an instance that lost assumptions did so by being reparsed from a string,
-    which cannot know what the SDFG declared about the name. The rest of the key only has to break
-    ties, and must do so without reading `free_symbols` iteration order, which varies per run.
-    """
+    """Total order over same-named symbol instances; declared instances sort first."""
     declared = sum(1 for k in _STRUCTURAL_ASSUMPTIONS if sym.assumptions0.get(k))
     ctype = sym.dtype.ctype if is_symbol_leaf(sym) else ""
     return (-declared, structural_repr(sym), ctype)
 
 
 def equalize_symbol(sym: sympy.Expr) -> sympy.Expr:
-    """`sym` with every group of same-named free symbols collapsed onto one instance.
-
-    A name denotes ONE value in an SDFG, but sympy symbol identity folds in the assumptions and (per
-    :meth:`symbol._hashable_content`) the DaCe dtype, so an expression can hold two instances of a
-    name -- a subset an assumption-setting pass rebuilt, against a bound reparsed from its
-    ``CodeBlock`` string -- which sympy then treats as independent variables that never cancel.
-    """
+    """Collapse same-named free-symbol groups in ``sym`` onto one instance."""
     if not isinstance(sym, sympy.Basic):
         return sym  # a plain int/float bound reaches here; nothing to merge, and it has no free_symbols
     free: set = sym.free_symbols
@@ -6154,15 +5293,7 @@ def equalize_symbol(sym: sympy.Expr) -> sympy.Expr:
 
 
 def has_duplicate_symbol_names(sym: Any) -> bool:
-    """
-    Whether ``sym`` holds two symbols that share a name but not their dtype or assumptions.
-
-    Symbol identity in DaCe is the name, so such a pair always denotes one value -- but SymPy
-    compares assumptions too, keeps both atoms, and then ``k - k`` does not fold to zero.
-
-    :param sym: expression to check; anything that is not symbolic answers False.
-    :return: True if some name occurs on more than one symbol.
-    """
+    """Whether ``sym`` holds multiple symbols sharing a name with different dtype or assumptions."""
     if not isinstance(sym, sympy.Basic):
         return False
     symbols = sym.free_symbols
@@ -6174,11 +5305,7 @@ def has_duplicate_symbol_names(sym: Any) -> bool:
 
 
 def equalize_symbols(a: sympy.Expr, b: sympy.Expr) -> tuple[sympy.Expr, sympy.Expr]:
-    """
-    If the 2 input expressions use different symbols but with the same name,
-    it substitutes the symbols of the second expressions with those of the
-    first expression.
-    """
+    """Rewrite expression 2's same-named symbols to expression 1's instances."""
     a = equalize_symbol(a)
     b = equalize_symbol(b)
     a_syms = {s.name: s for s in a.free_symbols}
@@ -6193,21 +5320,10 @@ def equalize_symbols(a: sympy.Expr, b: sympy.Expr) -> tuple[sympy.Expr, sympy.Ex
 
 
 def equalize_symbols_across(*exprs: SympyT) -> tuple[SympyT, ...]:
-    """The input expressions rewritten so every same-named free symbol is ONE instance across ALL of
-    them, chosen by :func:`symbol_merge_key`.
+    """
+    Equalize same-named free symbols across all input expressions as one group.
 
-    Use this before any operation that goes through symbol identity rather than name -- subtraction
-    that should cancel, ``.match`` against a ``Wild(exclude=[sym])``, ``sym in expr.free_symbols``,
-    ``expr.coeff(sym)`` -- whenever the expressions come from different sources (two memlets, a subset
-    against a reparsed loop bound). See :func:`equalize_symbol` for why one name yields several
-    instances; none of those operations raises when it happens, they just quietly answer wrong.
-
-    ⛔ Equalizing PAIRWISE is not the same as equalizing a GROUP, so this is not
-    :func:`equalize_symbols` applied repeatedly: three expressions equalized in pairs can still
-    disagree, and a linear system over them then puts one name in two monomials, making a solution
-    that exists unreachable. Unlike the 2-argument form, which keeps the FIRST expression's instance,
-    this picks the group's :func:`symbol_merge_key` minimum so the result does not depend on argument
-    order.
+    Picks one instance per name by :func:`symbol_merge_key`; pairwise equalization is insufficient for groups.
     """
     equalized = tuple(equalize_symbol(e) for e in exprs)
     by_name: dict[str, list[sympy.Symbol]] = {}
@@ -6227,28 +5343,14 @@ def equalize_symbols_across(*exprs: SympyT) -> tuple[SympyT, ...]:
 
 
 def shapes_equal(shape_a: Sequence[Any], shape_b: Sequence[Any]) -> bool:
-    """True iff two shape / extent sequences agree, each dimension compared by NAME.
-
-    Shapes reach a check from different sources -- a descriptor a layout pass rebuilt against a
-    bound reparsed from a string -- so one name arrives as several sympy instances that raw ``==``
-    calls different. Comparing with ``!=`` then rejects shapes that match, with a self-refuting
-    message naming the same symbol on both sides. Ranks are compared first, so this is also the
-    length check.
-    """
+    """Whether two shape/extent sequences match dimension by dimension, comparing symbol names."""
     if len(shape_a) != len(shape_b):
         return False
     return not any(inequal_symbols(a, b) for a, b in zip(shape_a, shape_b))
 
 
 def inequal_symbols(a: sympy.Expr | Any, b: sympy.Expr | Any, facts: Facts | None = None) -> bool:
-    """
-    Compares 2 symbolic expressions and returns True if they are not equal.
-
-    :param facts: The facts of the scope the expressions belong to. A registry symbol is a bare name, so the
-                  integrality and sign that let ``ceiling((S*hi - S*lo + 1)/S)`` cancel against ``hi - lo + 1``
-                  come from them, and so do the relations that equate what simplification cannot; without them the
-                  comparison knows nothing of either.
-    """
+    """Whether two symbolic expressions are provably unequal, using the scope's ``facts`` when given."""
     # Check for UndefinedSymbol in either expression
     if isinstance(a, sympy.Basic):
         for atom in a.atoms():
@@ -6273,10 +5375,7 @@ def inequal_symbols(a: sympy.Expr | Any, b: sympy.Expr | Any, facts: Facts | Non
                     if isinstance(free, sympy.Symbol) and not isinstance(free, sympy.Dummy)
                 }
             )
-        # NOTE: We simplify in an attempt to remove inconvenient methods, such
-        # as `ceiling` and `floor`, if the symbol assumptions allow it.
-        # We subtract and compare to zero according to the SymPy documentation
-        # (https://docs.sympy.org/latest/tutorial/gotchas.html).
+        # Simplify rounding if assumptions allow, then compare the difference to zero.
         if difference.simplify() == 0:
             return False
         # The scope's relations may still equate them: 2 * (h // 16) is h // 8 where 16 divides h
@@ -6284,14 +5383,7 @@ def inequal_symbols(a: sympy.Expr | Any, b: sympy.Expr | Any, facts: Facts | Non
 
 
 def equal(a: SymbolicType, b: SymbolicType, is_length: bool = True) -> bool | None:
-    """
-    Compares 2 symbolic expressions and returns True if they are equal, False if they are inequal,
-    and None if the comparison is inconclusive.
-
-    :param a: First symbolic expression.
-    :param b: Second symbolic expression.
-    :param is_length: If True, the assumptions that a, b are integers and positive are made.
-    """
+    """Compare symbolic expressions: ``True``/``False``, or ``None`` when inconclusive."""
 
     args = [arg.expr if isinstance(arg, SymExpr) else arg for arg in (a, b)]
 
@@ -6308,15 +5400,9 @@ def equal(a: SymbolicType, b: SymbolicType, is_length: bool = True) -> bool | No
     if any(args is None for args in args):
         return False
 
-    # A NAME denotes one value in an SDFG, but sympy folds dtype and assumptions into symbol
-    # identity, so the same name minted twice (a bound reparsed from a CodeBlock vs a declared
-    # shape extent) yields two symbols that never cancel -- and this returns None, which every
-    # caller reading ``is True`` treats as "not equal" and silently refuses on. Equalize first, so
-    # the answer is about the VALUES rather than about which instance the caller happened to hold.
+    # Equalize same-named symbols first: dtype/assumptions otherwise make SymPy treat equal values as distinct.
     if all(isinstance(arg, sympy.Basic) for arg in args):
-        # comparable (relax_int_floor) for the same reason: one extent reaches here as ``int_floor(x, y)`` from
-        # the parser and as ``floor(x/y)`` from Python's ``//``, and sympy relates neither head.
-        # ``ipow`` likewise: a size reaches one descriptor as ``Lb**2`` and its copy as ``ipow(Lb, 2)``.
+        # Relax rounding head spellings so ``int_floor``, ``floor`` and ``ipow`` compare.
         args = [comparable(arg).replace(ipow, lambda b, e: b**e) for arg in equalize_symbols_across(*args)]
 
     if sympy.assumptions.global_assumptions:
@@ -6345,12 +5431,7 @@ def guards_opposite(first: str, second: str) -> bool:
 
 @lru_cache(maxsize=16384, typed=True)
 def ask_equal(a: SymbolicType, b: SymbolicType, is_length: bool) -> bool | None:
-    """The assumption solver's verdict on ``a == b``, for :func:`equal`.
-
-    Cached: a pure function of its arguments while no global assumption is active, which :func:`equal`
-    checks, and one ``ask`` costs tens of milliseconds while codegen repeats the same few questions per
-    copy (CloudSC GPU: 958 zero-size tests of 3 distinct extents, 43 s).
-    """
+    """Cached assumption-solver verdict for ``a == b`` used by :func:`equal`."""
     facts = []
     if is_length:
         # A literal's sign is known: asserting a 0 or negative one positive is inconsistent, and ``ask`` raises
@@ -6364,17 +5445,7 @@ def ask_equal(a: SymbolicType, b: SymbolicType, is_length: bool) -> bool | None:
 
 @lru_cache(maxsize=16384, typed=True)
 def name_tokens_in_code(code: str) -> frozenset[str]:
-    """Every identifier-like token in ``code``, minus the ``e`` of a scientific-notation literal.
-
-    Cached because the tokenize depends on nothing but the string, while its callers ask about one
-    symbol at a time: a pass scanning an SDFG for who reads symbol ``s`` re-tokenizes every
-    interstate condition and every tasklet body once per symbol it considers, and the graph's code
-    strings do not change between those queries. Frozen so a cached entry cannot be mutated through
-    a caller's reference -- :func:`symbols_in_code` copies before filtering.
-
-    :param code: The code string to tokenize.
-    :returns: The token set.
-    """
+    """Identifier-like tokens in ``code``, excluding the ``e`` of scientific notation."""
     tokens_list = re.findall(_NAME_TOKENS, code)
     token_counts = Counter(tokens_list)
     tokens = set(tokens_list)
@@ -6408,22 +5479,14 @@ def name_tokens_in_code(code: str) -> frozenset[str]:
 
 
 def symbols_in_code(code: str, potential_symbols: set[str] = None, symbols_to_ignore: set[str] = None) -> set[str]:
-    """
-    Tokenizes a code string for symbols and returns a set thereof.
-
-    :param code: The code to tokenize.
-    :param potential_symbols: If not None, filters symbols to this given set.
-    :param symbols_to_ignore: If not None, filters out symbols from this set.
-    """
+    """Tokenize ``code`` and return its symbol set, optionally filtered."""
     if not code:
         return set()
     if potential_symbols is not None and len(potential_symbols) == 0:
         # Don't bother tokenizing for an empty set of potential symbols
         return set()
 
-    # A fresh set per call: the cached tokenization is shared, and callers mutate what they get
-    # back. Filtering after the scientific-notation pass rather than before is equivalent -- that
-    # pass discards purely by how often a token occurs in ``code``.
+    # Filter a copy of the cached token set; the tokenization itself is shared.
     tokens = set(name_tokens_in_code(code))
     if potential_symbols is not None:
         tokens &= potential_symbols
