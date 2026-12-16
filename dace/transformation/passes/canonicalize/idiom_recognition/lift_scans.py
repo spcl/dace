@@ -1288,10 +1288,7 @@ def _find_carried_arrays_via_nested(state: SDFGState, sdfg: SDFG, loop_var: str)
         # outer expression has ``loop_var`` as a free symbol.
         inner_syms_carrying: set = set()
         for inner_sym, outer_expr in n.symbol_mapping.items():
-            try:
-                outer_sym_strs = {str(s) for s in symbolic.pystr_to_symbolic(str(outer_expr)).free_symbols}
-            except Exception:
-                outer_sym_strs = {str(outer_expr)}
+            outer_sym_strs = {str(s) for s in symbolic.pystr_to_symbolic(str(outer_expr)).free_symbols}
             if loop_var in outer_sym_strs:
                 inner_syms_carrying.add(inner_sym)
         # Walk inner SDFG memlets; for each that uses one of those inner

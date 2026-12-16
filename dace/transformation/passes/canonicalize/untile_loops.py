@@ -73,11 +73,7 @@ def _intermediate_chain_clean(outer: LoopRegion, inner: LoopRegion, outer_var: s
             for code in (current.init_statement, current.loop_condition, current.update_statement):
                 if code is None:
                     continue
-                try:
-                    names = free_symbol_names(code.as_string)
-                except Exception:
-                    names = frozenset()
-                if outer_var in names:
+                if outer_var in {str(name) for name in code.get_free_symbols()}:
                     return False
         current = current.parent_graph
 

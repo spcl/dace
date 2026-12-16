@@ -110,7 +110,7 @@ def branch_conditions(block: ConditionalBlock) -> tuple[sympy.Basic | None, ...]
             continue
         try:
             parsed.append(symbolic_condition(cond.as_string))
-        except Exception:
+        except (SyntaxError, TypeError, sympy.SympifyError):
             # Unparseable text stays opaque: never constant, never equal to another guard.
             parsed.append(UNKNOWN_CONDITION)
     return tuple(parsed)
@@ -121,17 +121,15 @@ def condition_reads(owner: SDFG, cond: CodeBlock) -> tuple[str, ...]:
     found: OrderedSet[str] = OrderedSet()
     for name in cond.get_free_symbols():
         found.add(str(name))
+    text = cond.as_string
     try:
-        text = cond.as_string
-        for name in symbolic.arrays(text):
-            found.add(str(name))
-        for name in symbolic.scalars(text, owner.arrays):
-            found.add(str(name))
-        for name in symbolic.free_symbols_and_functions(text):
-            found.add(str(name))
-    except Exception:
-        # The parser rejects some Fortran-style nests; free symbols above still name the guard.
-        pass
+        names = [*symbolic.arrays(text), *symbolic.scalars(text, owner.arrays)]
+        names += symbolic.free_symbols_and_functions(text)
+    except (SyntaxError, TypeError, sympy.SympifyError):
+        # An operator sympy cannot hold (``a @ b``): the guard is opaque, and its code's free symbols name its reads
+        names = []
+    for name in names:
+        found.add(str(name))
     return tuple(sorted(found))
 
 
@@ -337,7 +335,7 @@ def guard_facts(sdfg: SDFG) -> list[GuardFact]:
                 continue
             try:
                 condition = symbolic_condition(cond.as_string)
-            except Exception:
+            except (SyntaxError, TypeError, sympy.SympifyError):
                 # A condition the parser rejects is opaque, never trivially true: folding needs reads == ().
                 condition = UNKNOWN_CONDITION
             reads_tuple = condition_reads(owner, cond)

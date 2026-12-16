@@ -227,10 +227,7 @@ def _detect_carry_loop_with_inner_map(loop: LoopRegion) -> _CarryMapShape | None
     # matcher can look for the outer name's inner alias.
     inner_carry_name = None
     for inner_sym, outer_expr in nsdfg.symbol_mapping.items():
-        try:
-            outer_syms = {str(s) for s in symbolic.pystr_to_symbolic(str(outer_expr)).free_symbols}
-        except Exception:
-            outer_syms = {str(outer_expr)}
+        outer_syms = {str(s) for s in symbolic.pystr_to_symbolic(str(outer_expr)).free_symbols}
         if loop.loop_variable in outer_syms:
             inner_carry_name = inner_sym
             break
@@ -636,11 +633,8 @@ def _find_composite_inner_loop_range(info: _CompositeBodyScan):
     """Inner-loop range covering the composite carrier writes."""
     other_syms = set()
     for _axis, expr in info.other_indices:
-        try:
-            for s in symbolic.pystr_to_symbolic(str(expr)).free_symbols:
-                other_syms.add(str(s))
-        except Exception:
-            pass
+        for s in symbolic.pystr_to_symbolic(str(expr)).free_symbols:
+            other_syms.add(str(s))
     cur = info.carry_copy_state.parent_graph
     while cur is not None:
         if isinstance(cur, LoopRegion) and cur.loop_variable in other_syms:
