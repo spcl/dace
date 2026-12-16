@@ -15,11 +15,13 @@ An extent that ``w`` does not divide keeps its last partial word as a masked til
 is never rounded up. A kernel stays unchanged, with the reason in the pass result, when it:
 
 * reads more than one element of an array's stride-1 dimension per thread (a gather through an index table, or a
-  stencil),
+  stencil), or one array at several offsets along ``threadIdx.x`` (a stencil of single-element reads),
 * indexes an array along ``threadIdx.x`` on a dimension other than the stride-1 one, or with a coefficient other
   than one,
 * touches no array at unit stride along ``threadIdx.x``,
 * has a write-conflict-resolved output, is a tree reduction, or is already tiled into thread blocks,
+* spans fewer elements of ``threadIdx.x`` than one word holds,
+* branches on data that differs per lane,
 * holds a body the vectorizer refuses (an inner map, a library node, per-lane control flow).
 
 A kernel that passes the test and is then not vectorized raises: there is no silent fallback. Coarsening of the
@@ -33,15 +35,45 @@ from ordered_set import OrderedSet
 
 from dace import SDFG, SDFGState, dtypes, properties, symbolic
 from dace.sdfg import nodes
+from dace.sdfg.state import ConditionalBlock
 from dace.subsets import as_range
 from dace.transformation import helpers as xfh
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation.passes.gpu_block_size_selection import map_is_tree_reduction, scope_contains_threadblock_map
 from dace.transformation.passes.gpu_specialization.block_tile_kernels import is_kernel
-from dace.transformation.passes.vectorization.utils.map_predicates import NO_VECTORIZE_MARKER, is_vectorizable_map
+from dace.transformation.passes.vectorization.utils.map_predicates import (
+    NO_VECTORIZE_MARKER,
+    is_vectorizable_map,
+    map_tile_widths,
+)
 
 #: Bytes of the widest aligned load or store a thread issues.
 WORD_BYTES = 16
+
+
+def branches_per_lane(sdfg: SDFG, lane_names: OrderedSet[str]) -> bool:
+    """Whether a branch in ``sdfg`` or below tests data, a symbol the body assigns, or one of ``lane_names``."""
+    varying = lane_names | OrderedSet(sdfg.arrays.keys())
+    varying |= OrderedSet(name for edge in sdfg.all_interstate_edges() for name in edge.data.assignments)
+    for block in sdfg.all_control_flow_blocks():
+        if isinstance(block, ConditionalBlock) and any(
+            cond is not None and varying & cond.get_free_symbols() for cond, branch in block.branches
+        ):
+            return True
+    return any(
+        branches_per_lane(node.sdfg, inner_lane_names(node, varying))
+        for node, parent in sdfg.all_nodes_recursive()
+        if isinstance(node, nodes.NestedSDFG) and node.sdfg.parent_sdfg is sdfg
+    )
+
+
+def inner_lane_names(node: nodes.NestedSDFG, outer: OrderedSet[str]) -> OrderedSet[str]:
+    """The symbols of ``node``'s SDFG that the mapping binds to an expression of ``outer``."""
+    return OrderedSet(
+        inner
+        for inner, value in node.symbol_mapping.items()
+        if outer & OrderedSet(symbolic.free_symbols_and_functions(value))
+    )
 
 
 def vector_width(state: SDFGState, kernel: nodes.MapEntry) -> int | str:
@@ -53,6 +85,7 @@ def vector_width(state: SDFGState, kernel: nodes.MapEntry) -> int | str:
     lane = kernel.map.params[-1]
     writes = state.in_edges(state.exit_node(kernel))
     widest = 0
+    offsets: dict[str, OrderedSet[Any]] = {}
     for edge in [*state.out_edges(kernel), *writes]:
         memlet = edge.data
         if memlet.is_empty():
@@ -75,14 +108,27 @@ def vector_width(state: SDFGState, kernel: nodes.MapEntry) -> int | str:
             coefficient = symbolic.simplify(begin.diff(free[lane]))
             if not unit or coefficient != 1:
                 return f"{memlet.data} is not unit stride along {lane}"
+            offsets.setdefault(memlet.data, OrderedSet()).add(symbolic.simplify(begin))
             widest = max(widest, desc.dtype.bytes)
+    stencils = [name for name, begins in offsets.items() if len(begins) > 1]
+    if stencils:
+        return f"touches {stencils[0]} at several offsets along {lane} per thread (stencil)"
     if widest == 0:
         return f"no array is unit stride along {lane}"
+    body = state.scope_subgraph(kernel, include_entry=False, include_exit=False).nodes()
+    if any(
+        isinstance(node, nodes.NestedSDFG) and branches_per_lane(node.sdfg, inner_lane_names(node, OrderedSet([lane])))
+        for node in body
+    ):
+        return "a branch in its body tests what differs per lane"
     if not is_vectorizable_map(state, kernel, 1):
         return "the vectorizer refuses its body (an inner map, a library node or per-lane control flow)"
     if widest > WORD_BYTES // 2:
         return f"elements of {widest} bytes fill a word alone"
-    return WORD_BYTES // widest
+    width = WORD_BYTES // widest
+    if map_tile_widths(state, kernel, (width,)) != (width,):
+        return f"{lane} spans fewer than {width} elements"
+    return width
 
 
 @properties.make_properties
