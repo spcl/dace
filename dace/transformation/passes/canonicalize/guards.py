@@ -1841,47 +1841,50 @@ def isolate_inner_map(st: SDFGState, me: nodes.MapEntry, ns: nodes.NestedSDFG, c
 
 def move_map_guard(st: SDFGState, me: nodes.MapEntry, ns: nodes.NestedSDFG, cb: ConditionalBlock):
     """Replace a single-map state with one map copy per guard branch."""
-    cfg = st.parent_graph
-    in_edges = list(cfg.in_edges(st))
-    out_edges = list(cfg.out_edges(st))
-    is_start = cfg.start_block is st
+    conditions = [None if cond is None else CodeBlock(outer_condition(st, ns, cond)) for cond, _ in cb.branches]
+    # The last branch takes the state itself, spliced while it still hangs in the tree, the others a copy each
+    states = [copy.deepcopy(st) for _ in cb.branches[:-1]] + [st]
+    replace_conditional_with_branch(ns.sdfg, cb.label, cb.branches[-1][1])
+    cfg, in_edges, out_edges, is_start = detach_state(st)
 
     outer_cb = ConditionalBlock(label=f"{st.label}_guard")
-    for cond, branch in cb.branches:
-        new_st = copy.deepcopy(st)
-        new_ns = next(n for n in new_st.nodes() if isinstance(n, nodes.NestedSDFG) and n.sdfg.label == ns.sdfg.label)
-        replace_conditional_with_branch(new_ns.sdfg, cb.label, branch)
+    for (_, branch), outer_cond, new_st in zip(cb.branches, conditions, states):
+        if new_st is not st:
+            new_ns = next(
+                n for n in new_st.nodes() if isinstance(n, nodes.NestedSDFG) and n.sdfg.label == ns.sdfg.label
+            )
+            replace_conditional_with_branch(new_ns.sdfg, cb.label, branch)
         wrap = ControlFlowRegion(label=f"{st.label}_branch_{len(outer_cb.branches)}")
         wrap.add_node(new_st, is_start_block=True, ensure_unique_name=True)
-        outer_cond = None if cond is None else CodeBlock(outer_condition(st, ns, cond))
         outer_cb.add_branch(outer_cond, wrap)
 
-    replace_state_with_guard(st, outer_cb, in_edges, out_edges, is_start)
+    attach_guard(cfg, outer_cb, in_edges, out_edges, is_start)
 
 
-def replace_state_with_guard(
-    st: SDFGState, outer_cb: ConditionalBlock, in_edges: list, out_edges: list, is_start: bool
-):
-    """Put ``outer_cb`` in place of ``st`` in its parent CFG."""
+def detach_state(st: SDFGState) -> tuple[ControlFlowRegion, list, list, bool]:
+    """Take ``st`` out of its parent CFG: the parent, ``st``'s in and out edges and whether it was the start block."""
     cfg = st.parent_graph
+    in_edges, out_edges = list(cfg.in_edges(st)), list(cfg.out_edges(st))
+    is_start = cfg.start_block is st
+    for e in in_edges + out_edges:
+        cfg.remove_edge(e)
+    cfg.remove_node(st)
+    return cfg, in_edges, out_edges, is_start
+
+
+def attach_guard(cfg: ControlFlowRegion, outer_cb: ConditionalBlock, in_edges: list, out_edges: list, is_start: bool):
+    """Put ``outer_cb`` where a state :func:`detach_state` took out stood."""
     cfg.add_node(outer_cb, ensure_unique_name=True)
     for e in in_edges:
         cfg.add_edge(e.src, outer_cb, copy.deepcopy(e.data))
     for e in out_edges:
         cfg.add_edge(outer_cb, e.dst, copy.deepcopy(e.data))
-    for e in in_edges + out_edges:
-        cfg.remove_edge(e)
-    cfg.remove_node(st)
     if is_start:
         cfg.start_block = cfg.node_id(outer_cb)
 
 
 def move_equal_map_guards(st: SDFGState, me: nodes.MapEntry, guards: list[nodes.NestedSDFG]):
     """Unswitch equal guards holding unguarded work beside them."""
-    cfg = st.parent_graph
-    in_edges = list(cfg.in_edges(st))
-    out_edges = list(cfg.out_edges(st))
-    is_start = cfg.start_block is st
     conditionals = {st.node_id(ns): single_meaningful_conditional(ns.sdfg) for ns in guards}
     cond = CodeBlock(outer_condition(st, guards[0], conditionals[st.node_id(guards[0])].branches[0][0]))
 
@@ -1933,7 +1936,8 @@ def move_equal_map_guards(st: SDFGState, me: nodes.MapEntry, guards: list[nodes.
         wrap = ControlFlowRegion(label=f"{st.label}_branch_1")
         wrap.add_node(skipped, is_start_block=True, ensure_unique_name=True)
         outer_cb.add_branch(None, wrap)
-    replace_state_with_guard(st, outer_cb, in_edges, out_edges, is_start)
+    cfg, in_edges, out_edges, is_start = detach_state(st)
+    attach_guard(cfg, outer_cb, in_edges, out_edges, is_start)
 
 
 def hoist_map_invariant_guards(
