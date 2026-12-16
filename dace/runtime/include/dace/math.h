@@ -68,7 +68,11 @@ static DACE_CONSTEXPR DACE_HDFI int iround(const T& a) {
 
 template <typename T, typename T2>
 static DACE_CONSTEXPR DACE_HDFI T int_ceil(const T& numerator, const T2& denominator) {
-    return (numerator + denominator - 1) / denominator;
+    if constexpr (std::is_floating_point<T>::value || std::is_floating_point<T2>::value) {
+        return T(std::ceil(numerator / denominator));
+    } else {
+        return (numerator + denominator - 1) / denominator;
+    }
 }
 
 static DACE_CONSTEXPR DACE_HDFI int ceiling(int arg) {
@@ -85,7 +89,12 @@ static DACE_HDFI double ceiling(double /*arg*/) {
 
 template <typename T, typename T2>
 static DACE_CONSTEXPR DACE_HDFI T int_floor(const T& numerator, const T2& denominator) {
-    return numerator / denominator;
+    // C's truncating division; a floating-point quotient is truncated explicitly
+    if constexpr (std::is_floating_point<T>::value || std::is_floating_point<T2>::value) {
+        return T(std::trunc(numerator / denominator));
+    } else {
+        return numerator / denominator;
+    }
 }
 
 template <typename T>

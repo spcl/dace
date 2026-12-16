@@ -918,6 +918,15 @@ class CPPUnparser:
             self.write(", ")
             self.dispatch(t.right)
             self.write(")")
+        elif isinstance(t.op, ast.Mod) and any(
+            self._expr_type(operand) in dace.dtypes.FLOAT_TYPES for operand in (t.left, t.right)
+        ):
+            # C++ ``%`` takes integers only; ``c_mod`` truncates a floating-point remainder like ``%`` does an integer one
+            self.write("c_mod(")
+            self.dispatch(t.left)
+            self.write(", ")
+            self.dispatch(t.right)
+            self.write(")")
         else:
             self.write("(")
 

@@ -37,10 +37,10 @@ def test_ternary_roundtrip():
 
 
 def test_floordiv_roundtrip():
-    # ``//`` round-trips to ``//`` in Python and lowers to ``/`` in C++; an explicit
-    # int_floor(a, b) keeps its function spelling in Python.
-    assert _roundtrip("a // b") == "(((a) // (b)))"
-    assert _roundtrip("a // b", cpp_mode=True) == "(((a) / (b)))"
+    # ``//`` floors (``py_floor``) and keeps that spelling in both languages; an explicit
+    # int_floor(a, b) truncates and keeps its function spelling in Python.
+    assert _roundtrip("a // b") == "(py_floor(a, b))"
+    assert _roundtrip("a // b", cpp_mode=True) == "(py_floor(a, b))"
     assert _idempotent("a // b")
     assert _roundtrip("int_floor(a, b)") == "(int_floor(a, b))"
     assert _roundtrip("int_floor(a, b)", cpp_mode=True) == "(((a) / (b)))"

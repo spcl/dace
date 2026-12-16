@@ -339,7 +339,7 @@ written:
 +-------------------------------------------+--------------------------------+-----------------------------------+
 | Context                                   | Integer division               | Modulo / remainder                |
 +===========================================+================================+===================================+
-| SDFG IR symbolic expression (string)      | ``//``: trunc. (``int_floor``) | ``%``: trunc. (``CMod``)          |
+| SDFG IR symbolic expression (string)      | ``//``: floor (``py_floor``)   | ``%``: trunc. (``CMod``)          |
 +-------------------------------------------+--------------------------------+-----------------------------------+
 | Hand-written Python tasklet               | ``//``: floor (``py_floor``)   | ``%``: trunc. (C++ ``%``)         |
 +-------------------------------------------+--------------------------------+-----------------------------------+
@@ -367,18 +367,18 @@ Within the SDFG IR, each function and operator spelling has a fixed meaning:
      - Semantics
      - Symbolic representation
      - Generated C++
-   * - ``a // b`` (in symbolic expressions), ``int_floor(a, b)``
+   * - ``int_floor(a, b)``
      - truncating division (C ``/``)
      - :class:`~dace.symbolic.int_floor`
-     - ``a / b``
-   * - ``py_floor(a, b)``
+     - ``a / b`` on integers, else ``int_floor(a, b)``
+   * - ``a // b``, ``py_floor(a, b)``
      - floored division (Python ``//``)
      - :class:`~dace.symbolic.py_floor`
      - ``py_floor(a, b)``
    * - ``int_ceil(a, b)``
      - ceiling division (nonnegative ``a``, positive ``b``)
      - :class:`~dace.symbolic.int_ceil`
-     - ``int_ceil(a, b)`` (``(a + b - 1) / b``)
+     - ``int_ceil(a, b)`` (``(a + b - 1) / b`` on integers)
    * - ``a % b``, ``CMod(a, b)``
      - truncating modulo (C ``%``)
      - :class:`~dace.symbolic.CMod`
@@ -404,7 +404,8 @@ Python frontend preserves Python and NumPy semantics across tasklets and symboli
 passes integer ``/`` through and emits ``FtnMod`` for ``MOD`` and ``FtnModulo`` for ``MODULO``).
 
 In the symbolic engine, ``%`` and ``FtnMod`` parse to :class:`~dace.symbolic.CMod`, ``PyMod`` and ``FtnModulo`` to
-SymPy's ``Mod``, and ``//`` in IR strings to :class:`~dace.symbolic.int_floor` (truncating). Using ``//`` or ``%`` on
+SymPy's ``Mod``, and ``//`` to :class:`~dace.symbolic.py_floor` (floored), in every IR string: memlets, inter-state
+edges and tasklets follow the same rules. Truncating division is spelled ``int_floor(a, b)``. Using ``//`` or ``%`` on
 SymPy or DaCe symbols (or :class:`~dace.symbolic.SymExpr`) in Python keeps Python's floored semantics: ``sympy.floor``
 and ``SymExpr // x`` lower to :class:`~dace.symbolic.py_floor`, and ``%`` builds ``Mod``. Each function folds constants
 by its own rounding (``CMod(-7, 3) == -1``, ``Mod(-7, 3) == 2``; ``int_floor(-7, 2) == -3``, ``py_floor(-7, 2) == -4``).

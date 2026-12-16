@@ -1224,9 +1224,9 @@ class int_floor(sympy.Function):
 
 
 class py_floor(sympy.Function):
-    """Python's floor division ``x // y``: ``//`` in the Python frontend, on a ``SymExpr`` and on sympy symbols
-    (``floor(a / b)``). ``//`` in an SDFG string is :class:`int_floor`. It becomes :class:`int_floor` (C's ``/``)
-    where the two agree, a nonnegative dividend and a positive divisor."""
+    """Python's floor division ``x // y``: ``//`` in every SDFG string (memlets, inter-state edges, tasklets), in the
+    Python frontend, on a ``SymExpr`` and on sympy symbols (``floor(a / b)``). It becomes :class:`int_floor` (C's
+    ``/``) where the two agree, a nonnegative dividend and a positive divisor."""
 
     @classmethod
     def eval(cls, x, y):
@@ -1256,9 +1256,7 @@ def ceiling_division(x, y):
 
 
 class __int_floor(int_floor):
-    """Operator-derived variant of ``int_floor``: ``//`` in an SDFG string parses to this so
-    it round-trips to ``//`` (Python) / ``/`` (C++), while an explicit
-    ``int_floor(a, b)`` keeps its function spelling."""
+    """``int_floor`` under the name older SDFG files store; it reads and prints as ``int_floor``."""
 
     pass
 
@@ -1293,7 +1291,7 @@ class int_ceil(sympy.Function):
         :param y: Denominator.
         :return: Return value (literal or symbolic).
         """
-        if x.is_Number and y.is_Number:
+        if x.is_Number and y.is_Number and y != 0:
             return sympy.ceiling(x / y)
         if y.is_Number:
             # Exact division has nothing to round up, so it is just the quotient. This folds int_ceil(N, 1),
@@ -1826,7 +1824,7 @@ class PythonOpToSympyConverter(ast.NodeTransformer):
         ast.Invert: "__bitwise_invert",
         ast.LShift: "__left_shift",
         ast.RShift: "__right_shift",
-        ast.FloorDiv: "__int_floor",
+        ast.FloorDiv: "py_floor",
         ast.Mod: "CMod",
     }
 
@@ -2142,7 +2140,7 @@ class _SerializedSymbolicParser(ast.NodeVisitor):
         ast.Div: _binop_div,
         ast.Pow: _binop_pow,
         ast.Mod: _binop_mod,
-        ast.FloorDiv: lambda a, b: _construct_function_uncached(int_floor, a, b),
+        ast.FloorDiv: lambda a, b: _construct_function_uncached(py_floor, a, b),
     }
     _unaryops = {
         ast.UAdd: lambda a: +a,
@@ -2776,12 +2774,13 @@ class DaceSympyPrinter(sympy.printing.str.StrPrinter):
         binop = {"bitwise_and": "&", "bitwise_or": "|", "bitwise_xor": "^", "left_shift": "<<", "right_shift": ">>"}
         if base in binop and as_operator:
             return f"(({self._print(expr.args[0])}) {binop[base]} ({self._print(expr.args[1])}))"
-        # ``int_floor`` divides with ``//`` in Python and ``/`` in C++ (the bare name
-        # keeps its ``int_floor(a, b)`` spelling in Python so it round-trips). ``py_floor``
-        # keeps its function spelling in both, since ``//`` in an SDFG string is ``int_floor``.
-        if base == "int_floor" and as_operator:
-            op = "/" if self.cpp_mode else "//"
-            return f"(({self._print(expr.args[0])}) {op} ({self._print(expr.args[1])}))"
+        # ``int_floor`` truncates: ``/`` in C++ on integers, the runtime ``int_floor`` on a floating-point quotient,
+        # and its function spelling in Python, since ``//`` in an SDFG string floors (``py_floor``).
+        if base == "int_floor":
+            dividend, divisor = (self._print(arg) for arg in expr.args)
+            if self.cpp_mode and expr.args[0].is_integer and expr.args[1].is_integer:
+                return f"(({dividend}) / ({divisor}))"
+            return f"int_floor({dividend}, {divisor})"
         if str(expr.func) == "ipow" and self.cpp_mode:
             return f"dace::math::ipow({self._print(expr.args[0])}, {self._print(expr.args[1])})"
         if str(expr.func) == "IfExpr":
@@ -2806,6 +2805,9 @@ class DaceSympyPrinter(sympy.printing.str.StrPrinter):
         # Floored; ``%`` is C's and agrees only on a nonnegative dividend and a positive divisor
         dividend, divisor = expr.args
         if dividend.is_nonnegative and divisor.is_positive:
+            # C++ ``%`` takes integers only; ``c_mod`` agrees here and takes a floating-point remainder too
+            if self.cpp_mode and not (dividend.is_integer and divisor.is_integer):
+                return f"c_mod({self._print(dividend)}, {self._print(divisor)})"
             return f"(({self._print(dividend)}) % ({self._print(divisor)}))"
         return f"{'py_mod' if self.cpp_mode else 'Mod'}({self._print(dividend)}, {self._print(divisor)})"
 
@@ -2824,6 +2826,13 @@ class DaceSympyPrinter(sympy.printing.str.StrPrinter):
 
     def _print_Not(self, expr):
         return f"(not ({self._print(expr.args[0])}))"
+
+    def _print_And(self, expr):
+        # Logical, not bitwise: ``&`` would parse back as ``bitwise_and``
+        return "(" + (" && " if self.cpp_mode else " and ").join(f"({self._print(arg)})" for arg in expr.args) + ")"
+
+    def _print_Or(self, expr):
+        return "(" + (" || " if self.cpp_mode else " or ").join(f"({self._print(arg)})" for arg in expr.args) + ")"
 
     def _print_Infinity(self, expr):
         # Print as ``inf`` so it round-trips back to ``oo`` via ``pystr_to_symbolic``.
