@@ -19,7 +19,7 @@ The interesting interactions:
 
 * ``beg = foo(i)`` and ``end = bar(i)`` are per-``i`` interstate-edge
   assignments whose RHS reads the outer loop variable ``i``.
-  ``HoistAssignments`` must refuse to move them past
+  ``HoistInterstateAssignments`` must refuse to move them past
   the ``i`` loop (L1 RHS-invariance). Equally, the inner ``k, m`` loops
   whose ranges read ``beg, end`` must not be moved out of the ``i``
   loop either (no pass should do that). This is an explicit no-op
@@ -220,7 +220,7 @@ def guarded_nest_with_per_i_bounds(arr: dace.float64[N, N], out: dace.float64[N,
     and two inner nests, one guarded. After canonicalize the guarded
     body should be co-located with the non-guarded one (MoveIfIntoLoop
     pushes the guard inward; the two inner ``k`` loops then fuse).
-    HoistAssignments must refuse on the bound (rhs reads i) -- the kernel
+    HoistInterstateAssignments must refuse on the bound (rhs reads i) -- the kernel
     stays correct.
     """
     for i in range(0, N):

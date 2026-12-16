@@ -1,5 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
-"""``HoistAssignments``: assignment-only conditionals fold, and interstate assignments move up through the blocks that
+"""``HoistInterstateAssignments``: assignment-only conditionals fold, and interstate assignments move up through the blocks that
 neither read their symbol nor change what they read, and out of the loops and branches they do not depend on."""
 
 from unittest import mock
@@ -9,7 +9,7 @@ import numpy as np
 import dace
 from dace.sdfg.sdfg import InterstateEdge
 from dace.sdfg.state import AbstractControlFlowRegion, ConditionalBlock, ControlFlowRegion, LoopRegion
-from dace.transformation.passes.hoist_assignments import HoistAssignments
+from dace.transformation.passes.hoist_interstate_assignments import HoistInterstateAssignments
 from dace.transformation.passes.scalar_to_symbol import ScalarToSymbolPromotion
 from dace.transformation.passes.simplification.control_flow_raising import ControlFlowRaising
 from tests.cfg_tree import assert_tree_matches_a_reset
@@ -20,7 +20,7 @@ M = dace.symbol("M")
 
 
 def apply(sdfg: dace.SDFG) -> int:
-    return HoistAssignments().apply_pass(sdfg, {}) or 0
+    return HoistInterstateAssignments().apply_pass(sdfg, {}) or 0
 
 
 def all_assignments(sdfg: dace.SDFG) -> list[tuple[str, str, str]]:

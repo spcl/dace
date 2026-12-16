@@ -1,5 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
-"""``HoistAssignments``: folds assignment-only conditionals into conditional-expression assignments, then moves
+"""``HoistInterstateAssignments``: folds assignment-only conditionals into conditional-expression assignments, then moves
 interstate assignments up, one block or one nesting level at a time, until none moves.
 
 - Through a block: ``x = rhs`` on the only edge out of a block moves onto the edges into it (onto a new first state
@@ -315,7 +315,7 @@ class Hoister:
 
 @properties.make_properties
 @transformation.explicit_cf_compatible
-class HoistAssignments(ppl.Pass):
+class HoistInterstateAssignments(ppl.Pass):
     """Folds assignment-only conditionals, then moves interstate assignments up through the blocks that neither read
     their symbol nor change what they read, and out of the loops and conditional branches they do not depend on
     (module docstring). Returns the number of folds and assignment moves."""

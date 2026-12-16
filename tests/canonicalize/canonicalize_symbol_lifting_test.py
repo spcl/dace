@@ -37,7 +37,7 @@ invariant:
 Several scenarios are *known not yet supported* under the current pipeline
 (notably reductions whose inner accumulator triggers a ``j`` leak through
 NSDFG boundaries); they are documented here with a precise xfail reason
-linking to the ``HoistAssignments`` design
+linking to the ``HoistInterstateAssignments`` design
 work that targets them.
 """
 

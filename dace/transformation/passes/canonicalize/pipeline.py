@@ -95,7 +95,7 @@ from dace.transformation.passes.detach_disjoint_reads import DetachDisjointReads
 from dace.transformation.passes.empty_loop_elimination import EmptyLoopElimination
 from dace.transformation.passes.equalize_symbol_dtypes import EqualizeSymbolDtypes, equalize
 from dace.transformation.passes.fusion_inline import FuseStates, InlineControlFlowRegions
-from dace.transformation.passes.hoist_assignments import HoistAssignments
+from dace.transformation.passes.hoist_interstate_assignments import HoistInterstateAssignments
 from dace.transformation.passes.length_one_array_scalar_conversion import ConvertLengthOneArraysToScalars
 from dace.transformation.passes.loop_invariant_code_motion import LoopInvariantCodeMotion
 from dace.transformation.passes.minimize_access_strides import MinimizeAccessStrides
@@ -484,7 +484,7 @@ def normalize_symbols(peel_limit: int = 4) -> list[ppl.Pass]:
         SymbolSSA(),
         ClosedFormSubstitution(),
         LoopCarriedRotationSubstitution(peel_limit),
-        HoistAssignments(),
+        HoistInterstateAssignments(),
         DemoteNonStructuralSymbols(),
     ]
 
@@ -576,7 +576,7 @@ def normalize_statements(
     # Split stores one chain per element: each is a select now.
     s += [(label, NormalizeGuards(rows=(1, 4, 5)))]
     # Assignments out of loops and to the start so no state stands between maps.
-    s += [(label, HoistAssignments())]
+    s += [(label, HoistInterstateAssignments())]
     # Unrolled bodies show ``a[4*i + c]`` copies only once IV substitution closed the counter.
     s += [(label, RerollUnrolledLoops())]
     s += [(label, DistributeLoops(target=target, peel_limit=peel_limit))]
@@ -617,7 +617,7 @@ def derive_parallelism(
     s += [(label, SymbolSSA())]
     # Single definitions forward before loops are judged.
     s += [(label, PropagateSymbols())]
-    s += [(label, HoistAssignments())]
+    s += [(label, HoistInterstateAssignments())]
     # Demoted guards read as opaque scalars to the anti-dependence proof; run both directions.
     s += [(label, BreakAntiDependence(forward_reads=True)), (label, BreakAntiDependence())]
     # Promotion can resurrect a demoted counter: demote again before lifting.
@@ -958,7 +958,7 @@ SETTLED_UNITS: tuple[type[ppl.Pass], ...] = (
     PruneAndInlineNestedSDFGs,
     PropagateAndPrune,
     SymbolDedup,
-    HoistAssignments,
+    HoistInterstateAssignments,
     PrivatizeScalars,
     PrivatizeScalarsAndArrays,
 )

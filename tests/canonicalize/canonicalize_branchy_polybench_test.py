@@ -24,7 +24,7 @@ deliver today (e.g. the inner-``j``-loop-invariant guard in the nussinov
 boundary shape must be hoisted above the inner map / be the guard around
 a single fused map, never replicated per j-iteration). When a structural
 expectation depends on an unimplemented pass (e.g. the deferred
-``HoistAssignments`` for outer-loop iedge assignments),
+``HoistInterstateAssignments`` for outer-loop iedge assignments),
 the test is marked ``strict=True`` xfail with a precise reason linking to
 the design doc.
 """

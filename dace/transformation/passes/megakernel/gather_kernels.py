@@ -6,7 +6,7 @@ A host map whose body calls kernels (a loop over blocks of columns) becomes a lo
 (``MapToForLoop``, then inlining), so one megakernel can run the loop in every thread. Between and inside such loops,
 host code often only computes grid-uniform values: tasklets that copy a host scalar or array element into a scalar,
 and interstate assignments that read loop bounds from host arrays. The scalars become symbols
-(``ScalarToSymbolPromotion``), ``SymbolSSA`` gives each assignment a symbol of its own, ``HoistAssignments`` moves the
+(``ScalarToSymbolPromotion``), ``SymbolSSA`` gives each assignment a symbol of its own, ``HoistInterstateAssignments`` moves the
 assignments ahead of the loops and states, and ``StateFusionExtended`` fuses the kernel states.
 """
 
@@ -24,7 +24,7 @@ from dace.transformation import transformation
 from dace.transformation.dataflow.map_for_loop import MapToForLoop
 from dace.transformation.interstate import InlineMultistateSDFG, StateFusionExtended
 from dace.transformation.passes.analysis import analysis
-from dace.transformation.passes.hoist_assignments import HoistAssignments, effects
+from dace.transformation.passes.hoist_interstate_assignments import HoistInterstateAssignments, effects
 from dace.transformation.passes.megakernel.discovery import (
     TARGETS,
     Target,
@@ -301,7 +301,7 @@ class GatherKernelStates(ppl.Pass):
         before = sum(1 for state in sdfg.states())
         lower_host_maps(sdfg, target)
         promote_host_scalars(sdfg, target)
-        ppl.Pipeline([SymbolSSA(), HoistAssignments()]).apply_pass(sdfg, {})
+        ppl.Pipeline([SymbolSSA(), HoistInterstateAssignments()]).apply_pass(sdfg, {})
         hoist_host_scalar_states(sdfg, target)
         for region, run in self.runs(sdfg, target):
             fuse(region, run)

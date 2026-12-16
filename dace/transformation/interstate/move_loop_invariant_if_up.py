@@ -197,7 +197,7 @@ def _hoistable(
         references that loop's variable or data it writes), do nothing at
         all. Used by the canonicalize pipeline, where a guard left stranded
         between not-perfectly-collapsed map levels is worse than not moving.
-    :returns: ``(cond, hoist_assignments)`` or ``None``. ``hoist_assignments``
+    :returns: ``(cond, hoist_interstate_assignments)`` or ``None``. ``hoist_interstate_assignments``
         is the list of invariant ``(lhs, rhs)`` pairs that must move to the
         outer-guard's incoming edge; per-iteration assignments stay where they
         are inside the new (now-guarded) loop body and are NOT in this list --
@@ -286,7 +286,7 @@ def match_loop(
     :param sdfg: The root SDFG (bounds the ancestor walk).
     :param loop: The loop to match.
     :param require_full_hoist: See :func:`_hoistable`.
-    :returns: ``(loop, cond_block, cond, hoist_assignments)`` or ``None``.
+    :returns: ``(loop, cond_block, cond, hoist_interstate_assignments)`` or ``None``.
     """
     order = linear_blocks(loop, allow_assignments=True)
     if order is None:
@@ -310,7 +310,7 @@ def match_loop(
 def match_equal_guards(
     sdfg: SDFG, loop: LoopRegion, require_full_hoist: bool = False
 ) -> tuple[LoopRegion, list[ConditionalBlock], list[tuple[str, str]]] | None:
-    """``(loop, guards, hoist_assignments)`` when the body chain of ``loop`` holds two or more single-branch guards
+    """``(loop, guards, hoist_interstate_assignments)`` when the body chain of ``loop`` holds two or more single-branch guards
     with provably equal conditions, each invariant by :func:`_hoistable`; else ``None``."""
     order = linear_blocks(loop, allow_assignments=True)
     if order is None:
@@ -597,7 +597,9 @@ class MoveLoopInvariantIfUp(ppl.Pass):
         return m is not None
 
     @staticmethod
-    def _move(loop: LoopRegion, cb: ConditionalBlock, cond: CodeBlock, hoist_assignments: list[tuple[str, str]]):
+    def _move(
+        loop: LoopRegion, cb: ConditionalBlock, cond: CodeBlock, hoist_interstate_assignments: list[tuple[str, str]]
+    ):
         """Splice ``loop`` into ``[assign chain]; if c1: { loop_1 } elif c2: { loop_2 } ... else: { loop_n }`` in place.
 
         ``loop_k`` is ``loop`` with its conditional block ``cb`` replaced by branch ``k``'s body -- loop
@@ -607,7 +609,7 @@ class MoveLoopInvariantIfUp(ppl.Pass):
         :param loop: The loop whose invariant guard is being hoisted.
         :param cb: The guarding conditional block inside ``loop``.
         :param cond: The first branch condition (kept for the call signature; every branch is used).
-        :param hoist_assignments: Invariant iedge ``(lhs, rhs)`` assignments to move onto the outer guard's incoming
+        :param hoist_interstate_assignments: Invariant iedge ``(lhs, rhs)`` assignments to move onto the outer guard's incoming
             edge.
         """
         del cond
@@ -622,7 +624,7 @@ class MoveLoopInvariantIfUp(ppl.Pass):
             if _empty_branch(branch):
                 inner.add_state(f"{loop.label}_skip_{index}", is_start_block=True)
             else:
-                unswitched = MoveLoopInvariantIfUp._loop_with_branch(loop, cb, index, hoist_assignments)
+                unswitched = MoveLoopInvariantIfUp._loop_with_branch(loop, cb, index, hoist_interstate_assignments)
                 inner.add_node(unswitched, is_start_block=True, ensure_unique_name=True)
             outer_cb.add_branch(None if branch_cond is None else CodeBlock(branch_cond.as_string), inner)
 
@@ -630,7 +632,7 @@ class MoveLoopInvariantIfUp(ppl.Pass):
             parent.remove_edge(e)
         parent.remove_node(loop)
         MoveLoopInvariantIfUp._install_guard(
-            parent, loop.label, outer_cb, hoist_assignments, in_edges, out_edges, is_start
+            parent, loop.label, outer_cb, hoist_interstate_assignments, in_edges, out_edges, is_start
         )
 
     @staticmethod
@@ -638,7 +640,7 @@ class MoveLoopInvariantIfUp(ppl.Pass):
         parent: ControlFlowRegion,
         label: str,
         outer_cb: ConditionalBlock,
-        hoist_assignments: list[tuple[str, str]],
+        hoist_interstate_assignments: list[tuple[str, str]],
         in_edges: list,
         out_edges: list,
         is_start: bool,
@@ -647,7 +649,7 @@ class MoveLoopInvariantIfUp(ppl.Pass):
         assignments on its entry edge."""
         parent.add_node(outer_cb, ensure_unique_name=True)
         # Hoisted invariant assignments go on the edge entering the guard.
-        hoisted = dict(hoist_assignments)
+        hoisted = dict(hoist_interstate_assignments)
         for e in in_edges:
             data = copy.deepcopy(e.data)
             data.assignments.update(hoisted)
@@ -664,13 +666,15 @@ class MoveLoopInvariantIfUp(ppl.Pass):
             parent.start_block = parent.node_id(outer_cb)
 
     @staticmethod
-    def _move_equal_guards(loop: LoopRegion, guards: list[ConditionalBlock], hoist_assignments: list[tuple[str, str]]):
+    def _move_equal_guards(
+        loop: LoopRegion, guards: list[ConditionalBlock], hoist_interstate_assignments: list[tuple[str, str]]
+    ):
         """Replace ``loop`` with ``if c: { loop, every guard inlined } [else: { loop, every guard removed }]``."""
         parent = loop.parent_graph
         in_edges = list(parent.in_edges(loop))
         out_edges = list(parent.out_edges(loop))
         is_start = parent.start_block is loop
-        strip = strippable_prep(loop, hoist_assignments)
+        strip = strippable_prep(loop, hoist_interstate_assignments)
         labels = [g.label for g in guards]
         cond = guards[0].branches[0][0]
         skipped = copy.deepcopy(loop)
@@ -700,13 +704,13 @@ class MoveLoopInvariantIfUp(ppl.Pass):
             inner.add_node(arm, is_start_block=True, ensure_unique_name=True)
             outer_cb.add_branch(arm_cond, inner)
         MoveLoopInvariantIfUp._install_guard(
-            parent, loop.label, outer_cb, hoist_assignments, in_edges, out_edges, is_start
+            parent, loop.label, outer_cb, hoist_interstate_assignments, in_edges, out_edges, is_start
         )
         rehome_claimed_block(outer_cb, parent.sdfg)
 
     @staticmethod
     def _loop_with_branch(
-        loop: LoopRegion, cb: ConditionalBlock, index: int, hoist_assignments: list[tuple[str, str]]
+        loop: LoopRegion, cb: ConditionalBlock, index: int, hoist_interstate_assignments: list[tuple[str, str]]
     ) -> LoopRegion:
         """A copy of ``loop`` with ``cb`` spliced out and replaced by the body of its branch ``index``.
 
@@ -742,7 +746,7 @@ class MoveLoopInvariantIfUp(ppl.Pass):
 
         # The prep that moved out with the guard must not stay behind: a body copy would make
         # the loop define a name the hoisted condition reads.
-        for lhs, rhs in strippable_prep(loop, hoist_assignments).items():
+        for lhs, rhs in strippable_prep(loop, hoist_interstate_assignments).items():
             for e in new_loop.edges():
                 if e.data.assignments.get(lhs) == rhs:
                     del e.data.assignments[lhs]
