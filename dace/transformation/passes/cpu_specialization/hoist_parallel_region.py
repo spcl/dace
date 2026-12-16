@@ -123,7 +123,7 @@ from dace.libraries.standard.nodes import FillLibraryNode, MergeLibraryNode, Red
 from dace.sdfg import memlet_utils, nodes
 from dace.sdfg import utils as sdutil
 from dace.sdfg.graph import MultiConnectorEdge, SubgraphView
-from dace.sdfg.propagation import propagate_memlets_sdfg, propagate_subset
+from dace.sdfg.propagation import propagate_subset
 from dace.sdfg.state import (
     AbstractControlFlowRegion,
     BreakBlock,
@@ -544,7 +544,8 @@ def unfold_maps_over_teams(loop: LoopRegion) -> bool:
     """
     if not unfold_small_maps(loop, None, loop.sdfg.facts()):
         return False
-    propagate_memlets_sdfg(loop.sdfg)
+    # The checks that follow read the loop's memlets, and only the loop changed
+    xfh.propagate_memlets_of_states(loop.states())
     return True
 
 

@@ -315,13 +315,15 @@ class NestedGPUDeviceMapLowering(ppl.Pass):
             matched["nested_sdfg"] = children[0]
             separate_device_maps(children[0].sdfg)
         try:
-            MapFission.apply_to(state.sdfg, expr_index=len(matched) - 1, verify=True, **matched)
+            MapFission.apply_to(state.sdfg, expr_index=len(matched) - 1, verify=True, annotate=False, **matched)
         except ValueError:
             warnings.warn(
                 f"The device maps nested in {kernel.map.label} depend on each other across iterations and the "
                 "kernel cannot be split; they stay nested"
             )
             return 0
+        # Only this state changed, and absorbing the new kernels reads the memlets of their nested SDFGs
+        propagation.propagate_memlets_state(state.sdfg, state)
         return SPLIT
 
     def absorb(self, state: SDFGState, kernel: nodes.MapEntry) -> int:

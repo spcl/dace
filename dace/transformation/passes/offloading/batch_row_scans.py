@@ -25,7 +25,7 @@ from dace.libraries.standard.nodes.scan import (
     segmented,
 )
 from dace.memlet import Memlet
-from dace.sdfg import nodes
+from dace.sdfg import nodes, propagation
 from dace.sdfg.state import SDFGState
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation.dataflow import MapCollapse, MapFission
@@ -110,7 +110,10 @@ def fission_then_replace_succeeds(sdfg: SDFG, state: SDFGState, entry: nodes.Map
     trial_state = list(trial.states())[state_index]
     trial_entry = trial_state.nodes()[entry_index]
     trial_scan = trial_state.nodes()[scan_index]
-    MapFission.apply_to(trial_state.sdfg, map_entry=trial_entry, save=False)
+    MapFission.apply_to(trial_state.sdfg, map_entry=trial_entry, save=False, annotate=False)
+    # Propagated like the real fission: skipping it here reorders the batched SDFG's edges later, through state
+    # the copy shares with it
+    propagation.propagate_memlets_state(trial_state.sdfg, trial_state)
     trial_scan_entry = trial_state.entry_node(trial_scan)
     if trial_scan_entry is None:
         return False
@@ -147,7 +150,9 @@ class BatchRowScans(ppl.Pass):
                 if not fission_then_replace_succeeds(sdfg, state, entry, scan):
                     continue
                 before = set(state.scope_children()[None])
-                MapFission.apply_to(state.sdfg, map_entry=entry, save=False)
+                MapFission.apply_to(state.sdfg, map_entry=entry, save=False, annotate=False)
+                # Only this state changed, and collapsing the parts keeps the memlets fission leaves around them
+                propagation.propagate_memlets_state(state.sdfg, state)
                 scan_entry = state.entry_node(scan)
                 if scan_entry is None or not replace_row_map(state, scan_entry, scan):
                     continue

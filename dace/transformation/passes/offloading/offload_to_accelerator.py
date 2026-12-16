@@ -18,7 +18,7 @@ from ordered_set import OrderedSet
 from dace import Memlet, data, dtypes, properties, subsets, symbolic
 from dace.libraries.standard.helper import GPU_RESIDENT_STORAGES
 from dace.optionals import required
-from dace.sdfg import SDFG, nodes
+from dace.sdfg import SDFG, nodes, propagation
 from dace.sdfg import utils as sdutil
 from dace.sdfg.graph import MultiConnectorEdge, SubgraphView
 from dace.sdfg.memlet_utils import can_memlet_be_turned_into_a_map, memlet_to_map
@@ -1490,9 +1490,11 @@ class OffloadToAccelerator(ppl.Pass):
                     continue
             parent, params = state.entry_node(entry), list(entry.map.params)
             if body is not None:
-                MapFission.apply_to(state.sdfg, map_entry=entry, nested_sdfg=body, expr_index=1)
+                MapFission.apply_to(state.sdfg, map_entry=entry, nested_sdfg=body, expr_index=1, annotate=False)
             else:
-                MapFission.apply_to(state.sdfg, map_entry=entry)
+                MapFission.apply_to(state.sdfg, map_entry=entry, annotate=False)
+            # Only this state changed, and inlining a part's body composes the memlets around it
+            propagation.propagate_memlets_state(state.sdfg, state)
             changed = True
             # Over the parts: each that holds one map and nothing else becomes one kernel over both. Fission of a
             # nested body puts the parts inside it, one per block
