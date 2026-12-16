@@ -156,9 +156,7 @@ class DaCeCodeGenerator:
         # resolve all symbols and constants
         # first handle root
         sdfg.reset_cfg_list()
-        # The symbols the generated function receives (``arglist``'s set): a symbol only an interstate edge assigns
-        # is not among them, so an array it sizes is allocated after the assignment, not at entry.
-        self._symbols_and_constants[sdfg.cfg_id] = set(self.free_symbols(sdfg)).union(sdfg.constants_prop.keys())
+        self._symbols_and_constants[sdfg.cfg_id] = sdfg.free_symbols.union(sdfg.constants_prop.keys())
         # then recurse
         for nested, state in sdfg.all_nodes_recursive():
             if isinstance(nested, nodes.NestedSDFG):
@@ -167,7 +165,7 @@ class DaCeCodeGenerator:
                 nsdfg = nested.sdfg
 
                 # found a new nested sdfg: resolve symbols and constants
-                result = set(self.free_symbols(nsdfg)).union(nsdfg.constants_prop.keys())
+                result = nsdfg.free_symbols.union(nsdfg.constants_prop.keys())
 
                 # A symbol of the parent reaches the nested SDFG only through the symbol mapping, as a same-named one
                 # of the nested SDFG is its own, which the nested SDFG may assign itself.
@@ -279,21 +277,12 @@ class DaCeCodeGenerator:
         self, sdfg: SDFG, global_stream: CodeIOStream, backend: str = "frame", include_hash: bool = True
     ):
         """Generate a header in every output file that includes custom types
-            and constants.
+        and constants.
 
-            :param sdfg: The input SDFG.
-            :param global_stream: Stream to write to (global).
-            :param backend: Whose backend this header belongs to.
-            :param include_hash: Whether to include ``include/hash.h``. Only meaningful for the
-                                 ``frame`` backend, and only the frame code actually uses the
-                                 ``__HASH_<name>`` macro it defines (to name an instrumentation
-                                 report). The include is written with a path relative to the frame's
-                                 own directory (``src/<target>/``), which is where every output file
-                                 of one translation unit lives.
-
-        Every TU that needs the state type re-emits an identical ``<sdfg>_state_t`` definition --
-        the frame and each ``.cu``. It is never forward-declared: Streams and
-        persistent storage are state fields, so any TU may dereference ``__state``.
+        :param sdfg: The input SDFG.
+        :param global_stream: Stream to write to (global).
+        :param backend: Whose backend this header belongs to.
+        :param include_hash: Whether the frame header includes ``include/hash.h``.
         """
         from dace.codegen.targets.cpp import mangle_dace_state_struct_name  # Avoid circular import
 
@@ -936,9 +925,8 @@ DACE_EXPORTED void __dace_set_external_memory_{storage.name}({mangle_dace_state_
     def _can_allocate(
         self, sdfg: SDFG, state: SDFGState, desc: data.Data, scope: nodes.EntryNode | SDFGState | SDFG
     ) -> bool:
-        # Views and references allocate no memory: a view is bound at its access node, whose subset may use scope
-        # parameters, and a reference is a pointer set where it is used
-        if isinstance(desc, (data.View, data.Reference)):
+        # Views allocate no memory: they are bound at their access node, whose subset may use scope parameters
+        if isinstance(desc, data.View):
             return True
 
         schedule = self._get_schedule(scope)
@@ -947,6 +935,8 @@ DACE_EXPORTED void __dace_set_external_memory_{storage.name}({mangle_dace_state_
         if dtypes.can_allocate(desc.storage, schedule):
             return True
 
+            # If any state is not reachable from first state, find common denominators in the form of
+            # dominator and postdominator.
         # Check for device-level memory recursively
         node = scope if isinstance(scope, nodes.EntryNode) else None
         cstate = scope if isinstance(scope, SDFGState) else state

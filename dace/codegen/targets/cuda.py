@@ -558,16 +558,12 @@ class CUDACodeGen(TargetCodeGenerator):
             if nodedesc.pool:
                 cudastream = common.gpu_stream_expr(getattr(node, "_cuda_stream", "nullptr"))
                 result_alloc.write(
-                    cpp.gpu_alloc_check(
-                        f"{self.backend}MallocAsync((void**)&{dataname}, {arrsize_malloc}, {cudastream})", nodedesc
-                    )
+                    f"DACE_GPU_CHECK({self.backend}MallocAsync((void**)&{dataname}, {arrsize_malloc}, {cudastream}));\n"
                 )
                 self._emit_sync(result_alloc)
             else:
                 # Strides are left to the user's discretion
-                result_alloc.write(
-                    cpp.gpu_alloc_check(f"{self.backend}Malloc((void**)&{dataname}, {arrsize_malloc})", nodedesc)
-                )
+                result_alloc.write(f"DACE_GPU_CHECK({self.backend}Malloc((void**)&{dataname}, {arrsize_malloc}));\n")
 
             if node.setzero:
                 result_alloc.write(f"DACE_GPU_CHECK({self.backend}Memset({dataname}, 0, {arrsize_malloc}));\n")
@@ -579,7 +575,7 @@ class CUDACodeGen(TargetCodeGenerator):
             self._dispatcher.defined_vars.add(dataname, DefinedType.Pointer, ctypedef)
 
             # Strides are left to the user's discretion
-            result_alloc.write(cpp.gpu_alloc_check(f"gpuMallocHost((void**)&{dataname}, {arrsize_malloc})", nodedesc))
+            result_alloc.write(f"DACE_GPU_CHECK({self.backend}MallocHost(&{dataname}, {arrsize_malloc}));\n")
             if node.setzero:
                 result_alloc.write(f"memset({dataname}, 0, {arrsize_malloc});\n")
             if nodedesc.start_offset != 0:
@@ -760,7 +756,7 @@ void __dace_alloc_{location}(uint32_t {size}, dace::GPUStream<{type}, {is_pow2}>
 
         if isinstance(nodedesc, dace.data.Stream):
             return self.deallocate_stream(sdfg, cfg, dfg, state_id, node, nodedesc, function_stream, callsite_stream)
-        elif isinstance(nodedesc, (dace.data.View, dace.data.Reference)):
+        elif isinstance(nodedesc, dace.data.View):
             return
 
         if nodedesc.storage == dtypes.StorageType.GPU_Global:
@@ -778,7 +774,7 @@ void __dace_alloc_{location}(uint32_t {size}, dace::GPUStream<{type}, {is_pow2}>
             # A free a loop repeats past an allocation it skipped must not free the same pointer twice
             callsite_stream.write(f"{self.ptr(node.data, nodedesc, sdfg)} = nullptr;\n", cfg, state_id, node)
         elif nodedesc.storage == dtypes.StorageType.CPU_Pinned:
-            callsite_stream.write("DACE_GPU_CHECK(gpuFreeHost(%s));\n" % (dataname,), cfg, state_id, node)
+            callsite_stream.write(f"DACE_GPU_CHECK({self.backend}FreeHost({dataname}));\n", cfg, state_id, node)
             callsite_stream.write(f"{self.ptr(node.data, nodedesc, sdfg)} = nullptr;\n", cfg, state_id, node)
         elif nodedesc.storage == dtypes.StorageType.GPU_Shared or nodedesc.storage == dtypes.StorageType.Register:
             pass  # Do nothing

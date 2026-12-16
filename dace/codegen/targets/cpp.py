@@ -1846,18 +1846,6 @@ def presynchronize_streams(
             )
 
 
-def gpu_alloc_check(call: str, nodedesc: data.Data) -> str:
-    """
-    Wraps a GPU allocation call in the error check that stops at the failure instead of running on.
-
-    :param call: The backend allocation call, without a trailing semicolon.
-    :param nodedesc: Descriptor of the data being allocated.
-    :return: A C++ statement, newline-terminated.
-    """
-    # A single DACE_GPU_CHECK records the error and carries on rather than returning early.
-    return f"DACE_GPU_CHECK({call});\n"
-
-
 # TODO: This should be in the CUDA code generator. Add appropriate conditions to node dispatch predicate
 def synchronize_streams(sdfg, cfg, dfg, state_id, node, scope_exit, callsite_stream, codegen, stream_expr=None):
     # Post-kernel stream synchronization (with host or other streams)
