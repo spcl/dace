@@ -42,6 +42,7 @@ from dace.subsets import as_range
 from dace.transformation import helpers as xfh
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation.interstate import sdfg_nesting
+from dace.transformation.passes.canonicalize.annotate_loop_kinds import label_loops_around
 from dace.transformation.passes.gpu_block_size_selection import map_is_tree_reduction, scope_contains_threadblock_map
 from dace.transformation.passes.gpu_specialization.block_tile_kernels import is_kernel
 from dace.transformation.passes.vectorization.utils.map_predicates import is_vectorizable_map, map_tile_widths
@@ -172,6 +173,8 @@ def vectorize(state: SDFGState, kernel: nodes.MapEntry, width: int, key: str) ->
     from dace.transformation.passes.vectorization.config import TileGroup, VectorizeConfig
     from dace.transformation.passes.vectorization.vectorize_multi_dim import VectorizeGPUMultiDim
 
+    # The loops around keep the dependences of the scalar kernel, which the analysis reads off its element accesses
+    label_loops_around(state)
     nested = xfh.nest_state_subgraph(state.sdfg, state, state.scope_subgraph(kernel), name=f"{kernel.map.label}_word")
     VectorizeGPUMultiDim(VectorizeConfig(widths=(width,), tile_group=TileGroup.THREAD)).apply_pass(nested.sdfg, {})
     if symbolic.simplify(kernel.map.range[-1][2]) != width:

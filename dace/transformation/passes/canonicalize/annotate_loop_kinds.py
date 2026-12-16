@@ -1745,6 +1745,26 @@ def require_classes(sdfg: SDFG) -> None:
         raise RuntimeError(f"CPF: no class (parallel, sequential or unknown) on {', '.join(missing)}")
 
 
+def label_loops_around(block: ControlFlowBlock) -> None:
+    """Give every loop around ``block`` that has no class yet, across the nested SDFGs that hold it, the kind
+    :class:`AnnotateLoopKinds` would: for a pass about to rewrite the body into a form the dependence test reads less
+    precisely (a vector word's masked tile stores), which changes no dependence of the loops around it."""
+    traps: dict[int, list] = {}
+    function_traps(block.sdfg.root_sdfg, [], traps)
+    session = ProbeSession()
+    region = block.parent_graph
+    while region is not None:
+        if isinstance(region, LoopRegion) and not (region.specialization_hint or "").strip().startswith(CLASS_PREFIXES):
+            hint = (region.specialization_hint or "").strip()
+            kind = loop_hint(region, session, traps.get(id(region.sdfg), []))
+            region.specialization_hint = f"{kind}\n{hint}" if hint else kind
+        if isinstance(region, SDFG):
+            holder = region.parent_nsdfg_node
+            region = None if holder is None else region.parent
+        else:
+            region = region.parent_graph
+
+
 @xf.explicit_cf_compatible
 class AnnotateLoopKinds(ppl.Pass):
     """Open every Map's and LoopRegion's ``specialization_hint`` with its class."""
