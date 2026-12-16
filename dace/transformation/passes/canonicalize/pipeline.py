@@ -143,7 +143,6 @@ from dace.transformation.passes.simplify import SimplifyPass
 from dace.transformation.passes.symbol_propagation import SymbolPropagation
 from dace.transformation.passes.symbol_ssa import SymbolSSA
 from dace.transformation.passes.unique_loop_iterators import UniqueLoopIterators
-from dace.transformation.passes.vectorization.propagate_index_subsets import PropagateIndexSubsets
 from dace.transformation.passes.vectorization.tasklet_preprocessing_passes import RewriteModuloToPyMod
 
 #: Canonicalization's simplify fuses states with StateFusionExtended's extra merges.
@@ -473,7 +472,7 @@ def statement_round(target: str = "cpu", peel_limit: int = 4) -> list[ppl.Pass]:
     units += [ForwardValues()]
     # Folding re-joins the counter chains SSA split; close each joined counter in the same round.
     units += [ClosedFormSubstitution()]
-    units += [PropagateIndexSubsets(), RemoveUnusedSymbols(), PropagateAndPrune()]
+    units += [RemoveUnusedSymbols(), PropagateAndPrune()]
     units += [ForwardValues(scopes=False), DistributeLoops(target=target, peel_limit=peel_limit)]
     units += clean_anti_dependency_units()
     units += [LoopInvariantCodeMotion()]
