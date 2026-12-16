@@ -596,7 +596,7 @@ def derive_parallelism(
     wavefront: bool = True,
     lift: bool = True,
 ) -> Stages:
-    """LoopToMap, rescue the loops it refused, LoopToMap again, guarded and reduction loops, wavefront skew."""
+    """ParallelizeLoops, rescue the loops it refused, ParallelizeLoops again, guarded and reduction loops, wavefront skew."""
     label = DERIVE_PARALLELISM
     s: Stages = []
     # CPU scatters become gathers before judging; GPU keeps scatters (atomics cheaper than indirect loads).

@@ -1524,11 +1524,6 @@ class Map:
     def validate(self, sdfg, state, node):
         if not dtypes.validate_name(self.label):
             raise NameError(f'Invalid map name "{self.label}"')
-        if isinstance(node, MapEntry) and self.schedule == dtypes.ScheduleType.CPU_Persistent:
-            # The barrier analysis lives with Sync, whose library imports this module
-            from dace.libraries.standard.nodes.sync import validate_explicit_barriers
-
-            validate_explicit_barriers(state, node)
         if self.get_param_num() == 0:
             raise ValueError("There must be at least one parameter in a map.")
         if self.get_param_num() != self.range.dims():
