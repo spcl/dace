@@ -5,6 +5,7 @@ Precondition for remainder-split and mask passes: one uniform body unit per map.
 Provably-divisible trips stay un-nested unless the masked-tail path needs a body.
 """
 
+import warnings
 from typing import Any
 
 from ordered_set import OrderedSet
@@ -28,12 +29,32 @@ from dace.transformation.passes.vectorization.utils.arrays import demote_connect
 from dace.transformation.passes.vectorization.utils.map_predicates import (
     get_single_nsdfg_inside_map,
     is_vectorizable_map,
+    mark_maps_no_vectorize,
 )
 from dace.transformation.passes.vectorization.utils.pass_invariants import (
     assert_invariant,
     map_body_wcr_violations,
     no_memlet_dim_mismatch,
 )
+
+
+def lane_collapsing_nest(body: dace.SDFG) -> dace.nodes.NestedSDFG | None:
+    """A nested SDFG left in ``body`` that reads or writes a body transient through a single-element connector."""
+    for state in body.states():
+        for node in state.nodes():
+            if not isinstance(node, dace.nodes.NestedSDFG):
+                continue
+            ports = [(e.dst_conn, e.src) for e in state.in_edges(node)]
+            ports += [(e.src_conn, e.dst) for e in state.out_edges(node)]
+            for conn, outer in ports:
+                if (
+                    conn is not None
+                    and isinstance(outer, dace.nodes.AccessNode)
+                    and body.arrays[outer.data].transient
+                    and node.sdfg.arrays[conn].total_size == 1
+                ):
+                    return node
+    return None
 
 
 @properties.make_properties
@@ -250,6 +271,15 @@ class NestInnermostMapBodyIntoNSDFG(ppl.Pass):
                     if n.map.label not in unlifted:
                         lower_reduction_wcr_in_body(node.sdfg, tiled=not is_tail)
                     flattened += inlined
+                    # The walker would widen a body value this nest reads or writes as one element: it stays scalar
+                    collapsing = lane_collapsing_nest(node.sdfg)
+                    label = n.map.label
+                    if collapsing is not None and mark_maps_no_vectorize(sdfg, (label,)):
+                        warnings.warn(
+                            f"NestInnermostMapBodyIntoNSDFG: leaving map {label!r} un-tiled: nested SDFG "
+                            f"{collapsing.label!r} in its body could not be inlined and exchanges a body value "
+                            "through a single-element connector, so it would run once per tile"
+                        )
 
         assert_invariant(
             no_memlet_dim_mismatch(sdfg),
