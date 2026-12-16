@@ -28,6 +28,7 @@ import sympy
 import dace
 from dace import subsets
 from dace.sdfg import nodes
+from dace.transformation import helpers as xfh
 from dace.transformation.passes.canonicalize.pipeline import canonicalize
 from dace.transformation.passes.canonicalize.premises.assume_symbol_constraints import (
     GUARD_STATE_LABEL,
@@ -123,6 +124,18 @@ def test_noop_without_signed_int_symbols():
     assert sdfg.free_symbols == set()
     assert insert_assumption_guards(sdfg) is None
     assert _trap_tasklets(sdfg) == []
+
+
+def test_a_nested_sdfg_runs_under_the_guard_of_its_root():
+    # Reproducer: the vectorizer, run on one GPU kernel nested alone, gave the nest a copy of the root's ``KLON > 0``
+    # guard state, and InlineSDFG refused the two-state nest (CloudSC species loop, f3f92e47ca).
+    sdfg = _axpy_sdfg()
+    insert_assumption_guards(sdfg)
+    state = next(s for s in sdfg.states() if s.label != GUARD_STATE_LABEL)
+    entry = next(n for n in state.nodes() if isinstance(n, nodes.MapEntry))
+    nested = xfh.nest_state_subgraph(sdfg, state, state.scope_subgraph(entry))
+    assert insert_assumption_guards(nested.sdfg) is None
+    assert len(nested.sdfg.nodes()) == 1
 
 
 def test_pass_wrapper_matches_helper():
@@ -390,6 +403,7 @@ if __name__ == "__main__":
     test_a_symbol_read_only_by_a_branch_is_not_trapped()
     test_idempotent()
     test_noop_without_signed_int_symbols()
+    test_a_nested_sdfg_runs_under_the_guard_of_its_root()
     test_pass_wrapper_matches_helper()
     test_survives_full_canonicalize_and_runs()
     test_second_canonicalize_keeps_the_guard_its_own_block()

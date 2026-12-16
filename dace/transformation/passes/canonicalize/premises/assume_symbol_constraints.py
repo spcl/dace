@@ -167,7 +167,15 @@ def insert_assumption_guards(sdfg: SDFG) -> int | None:
     # Dedup on the emitted TRAP CODE, not on the guard state's label: re-canonicalizing an already-canonicalized SDFG
     # (the vectorizer canonicalizes at its own entry) fuses the guard state into its successor, so the label is gone and
     # a label check re-emits every trap -- they accumulate one full copy per run.
-    guards = {node.code.as_string for state in sdfg.states() for node in state.nodes() if tutil.is_abort_guard(node)}
+    # A nested SDFG (the vectorizer runs on one kernel nested alone) runs after the guard its root starts with, which a
+    # second copy inside would keep from inlining
+    guards = {
+        node.code.as_string
+        for owner in OrderedSet([sdfg, root_of(sdfg)])
+        for state in owner.states()
+        for node in state.nodes()
+        if tutil.is_abort_guard(node)
+    }
     conditions = [symbolic.symstr(sympy.Not(a)) for a in collect_assumptions(sdfg)]
     checks = [c for c in conditions if tutil.abort_guard_code(c) not in guards]
     if not checks:
