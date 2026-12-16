@@ -92,6 +92,7 @@ from dace.transformation.passes.canonicalize.annotate_loop_kinds import (
 from dace.transformation.passes.canonicalize.finalize import blas_addresses, libnode_is_device_code
 from dace.transformation.passes.canonicalize.privatize_reduction_accumulator import FoldSequentialPrivateAccumulators
 from dace.transformation.passes.readable_names import ReadableNames
+from dace.transformation.passes.returns_to_output_buffers import is_return_name
 from dace.transformation.passes.scalar_fission import AccessIndex, MustDefinition, SubsetAccesses, edge_subset
 from dace.transformation.passes.scalar_promotion import PromoteScalarOutputsToArrays
 from dace.transformation.passes.scatter_conflict_guard import names_are_free_symbols
@@ -881,16 +882,6 @@ def force_renderable_expansions(sdfg: SDFG, provenance: dict[str, tuple[str, str
                     required(provenance).setdefault(guid, (origin, description))
 
 
-#: The prefix DaCe gives a data container that carries a program's return value. A single return is
-#: ``__return``; a returned tuple is ``__return_0``, ``__return_1``, ... (``parser.py`` builds both).
-RETURN_PREFIX = "__return"
-
-
-def is_return_name(name: str) -> bool:
-    """Whether ``name`` is a return container's name."""
-    return name == RETURN_PREFIX or name.startswith(RETURN_PREFIX + "_")
-
-
 def return_containers(sdfg: SDFG) -> list[tuple[SDFG, str]]:
     """Every return container in ``sdfg``'s whole tree, as ``(owning SDFG, name)``.
 
@@ -964,6 +955,19 @@ def refuse_by_value_returns(sdfg: SDFG) -> None:
                 f"CPF cannot render {where} is a {type(desc).__name__}, which has no "
                 "plain-pointer spelling in the entry signature."
             )
+
+
+def refuse_return_containers(sdfg: SDFG) -> None:
+    """Refuse a return container left in the generated SDFG: the entry passes every result as an output buffer.
+
+    :raises NotImplementedError: naming the container and the SDFG that declares it.
+    """
+    left = [f"{name!r} of {owner.name!r}" for owner, name in return_containers(sdfg)]
+    if left:
+        raise NotImplementedError(
+            f"CPF cannot render {sdfg.name}: the return containers {', '.join(left)} reached the renderer "
+            "unconverted. ReturnsToOutputBuffers must turn them into output buffers before code generation."
+        )
 
 
 def refuse_runtime_scopes(sdfg: SDFG) -> None:
@@ -2783,6 +2787,7 @@ def render_unit(
                     cpf_lowering.persistent_static_scope(held),
                 ):
                     objects = codegen.generate_code(prepared, validate=validate)
+                refuse_return_containers(prepared)
                 workspace_bytes = "0"
                 if request is not None and request.layout is not None and request.layout.offsets:
                     workspace_bytes = str(request.layout.size_bytes)
