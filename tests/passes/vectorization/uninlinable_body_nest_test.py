@@ -1,5 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
-"""A map whose body keeps a nested SDFG fed a body value through a single-element connector stays scalar.
+"""A map whose body keeps a nested SDFG fed a body value or indexing by the lane stays scalar.
 
 The walker never descends into a nested SDFG inside a tile body. When body flattening cannot inline one (CloudSC's
 third ``loop_body`` in ``single_state_body_42_map``, which ``isolate_nested_sdfg`` refuses), the body value it reads
@@ -76,5 +76,69 @@ def test_a_map_feeding_a_body_value_to_a_nest_that_stays_stays_scalar_and_correc
     np.testing.assert_allclose(c, expected)
 
 
+def lane_indexed_nest(reads: bool) -> dace.SDFG:
+    """``b[i] = 2 * a[i] + i``, or ``b[i] = 3`` without ``reads``, on whole global arrays."""
+    inner = dace.SDFG("lane_indexed_inner")
+    inner.add_symbol("N", dace.int64)
+    inner.add_symbol("i", dace.int64)
+    inner.add_array("b", [N], dace.float64)
+    state = inner.add_state()
+    if reads:
+        inner.add_array("a", [N], dace.float64)
+        tasklet = state.add_tasklet("lane", {"x"}, {"y"}, "y = 2 * x + i")
+        state.add_edge(state.add_read("a"), None, tasklet, "x", dace.Memlet("a[i]"))
+    else:
+        tasklet = state.add_tasklet("lane", {}, {"y"}, "y = 3.0")
+    state.add_edge(tasklet, "y", state.add_write("b"), None, dace.Memlet("b[i]"))
+    return inner
+
+
+def global_lane_access_in_nest(reads: bool) -> dace.SDFG:
+    """``for i in map(0:N): B[i] = nest(A, i); C[i] = A[i] + 1`` with a nest inlining cannot take."""
+    sdfg = dace.SDFG(f"global_lane_access_in_nest_{int(reads)}")
+    sdfg.add_symbol("N", dace.int64)
+    for name in "ABC":
+        sdfg.add_array(name, [N], dace.float64)
+    state = sdfg.add_state()
+    entry, exit_ = state.add_map("m", {"i": "0:N"})
+    nest = state.add_nested_sdfg(
+        lane_indexed_nest(reads), {"a"} if reads else set(), {"b"}, symbol_mapping={"N": "N", "i": "i"}
+    )
+    nest.no_inline = True
+    if reads:
+        state.add_memlet_path(state.add_read("A"), entry, nest, dst_conn="a", memlet=dace.Memlet("A[0:N]"))
+    else:
+        state.add_nedge(entry, nest, dace.Memlet())
+    state.add_memlet_path(nest, exit_, state.add_write("B"), src_conn="b", memlet=dace.Memlet("B[0:N]"))
+    # The sibling makes phase 2 nest the body, so the kept nest sits inside it where the walker does not descend
+    sibling = state.add_tasklet("inc", {"x"}, {"y"}, "y = x + 1.0")
+    state.add_memlet_path(state.add_read("A"), entry, sibling, dst_conn="x", memlet=dace.Memlet("A[i]"))
+    state.add_memlet_path(sibling, exit_, state.add_write("C"), src_conn="y", memlet=dace.Memlet("C[i]"))
+    sdfg.validate()
+    return sdfg
+
+
+# Reproducer (never remove): a kept nest indexing a global array by the lane ran once per tile, so B was written
+# only at lanes 0, 4, 8, 12 with no warning or error
+@pytest.mark.parametrize("reads", [True, False])
+def test_a_map_whose_kept_nest_indexes_a_global_by_the_lane_stays_scalar_and_correct(reads: bool):
+    sdfg = global_lane_access_in_nest(reads)
+
+    with pytest.warns(UserWarning, match=r"leaving map 'm__tile_main' un-tiled: nested SDFG 'lane_indexed_inner'"):
+        VectorizeCPUMultiDim(VectorizeConfig(widths=(4,), target_isa=ISA.SCALAR)).apply_pass(sdfg, {})
+
+    labels = [node.map.label for node, parent in sdfg.all_nodes_recursive() if isinstance(node, dace.nodes.MapEntry)]
+    assert labels and all(label.endswith(NO_VECTORIZE_MARKER) for label in labels), labels
+    n = 13
+    a, b, c = np.random.default_rng(0).random(n), np.zeros(n), np.zeros(n)
+    lane = np.arange(n, dtype=np.float64)
+    expected_b = 2 * a + lane if reads else np.full(n, 3.0)
+    sdfg(A=a, B=b, C=c, N=n)
+    np.testing.assert_allclose(b, expected_b)
+    np.testing.assert_allclose(c, a + 1)
+
+
 if __name__ == "__main__":
     test_a_map_feeding_a_body_value_to_a_nest_that_stays_stays_scalar_and_correct()
+    test_a_map_whose_kept_nest_indexes_a_global_by_the_lane_stays_scalar_and_correct(True)
+    test_a_map_whose_kept_nest_indexes_a_global_by_the_lane_stays_scalar_and_correct(False)

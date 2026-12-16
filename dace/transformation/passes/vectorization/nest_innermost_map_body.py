@@ -38,12 +38,17 @@ from dace.transformation.passes.vectorization.utils.pass_invariants import (
 )
 
 
-def lane_collapsing_nest(body: dace.SDFG) -> dace.nodes.NestedSDFG | None:
-    """A nested SDFG left in ``body`` that reads or writes a body transient through a single-element connector."""
+def lane_collapsing_nest(body: dace.SDFG, lanes: OrderedSet[str]) -> dace.nodes.NestedSDFG | None:
+    """A nested SDFG left in ``body`` that uses a lane symbol of ``lanes``, or reads or writes a body transient through
+    a single-element connector."""
     for state in body.states():
         for node in state.nodes():
             if not isinstance(node, dace.nodes.NestedSDFG):
                 continue
+            if any(sym in lanes for sym in symbolic.symlist(node.symbol_mapping.values())):
+                return node
+            if any(sym in lanes for e in state.all_edges(node) for sym in e.data.free_symbols):
+                return node
             ports = [(e.dst_conn, e.src) for e in state.in_edges(node)]
             ports += [(e.src_conn, e.dst) for e in state.out_edges(node)]
             for conn, outer in ports:
@@ -271,14 +276,20 @@ class NestInnermostMapBodyIntoNSDFG(ppl.Pass):
                     if n.map.label not in unlifted:
                         lower_reduction_wcr_in_body(node.sdfg, tiled=not is_tail)
                     flattened += inlined
-                    # The walker would widen a body value this nest reads or writes as one element: it stays scalar
-                    collapsing = lane_collapsing_nest(node.sdfg)
+                    # The walker tiles around this nest, so it would run once per tile: the map stays scalar
+                    tiled = OrderedSet(n.map.params[-self.tiled_dims :])
+                    lanes = OrderedSet(
+                        inner
+                        for inner, outer in node.symbol_mapping.items()
+                        if any(sym in tiled for sym in symbolic.symlist(outer))
+                    )
+                    collapsing = lane_collapsing_nest(node.sdfg, lanes)
                     label = n.map.label
                     if collapsing is not None and mark_maps_no_vectorize(sdfg, (label,)):
                         warnings.warn(
                             f"NestInnermostMapBodyIntoNSDFG: leaving map {label!r} un-tiled: nested SDFG "
-                            f"{collapsing.label!r} in its body could not be inlined and exchanges a body value "
-                            "through a single-element connector, so it would run once per tile"
+                            f"{collapsing.label!r} in its body could not be inlined and uses the lane index or exchanges "
+                            "a body value through a single-element connector, so it would run once per tile"
                         )
 
         assert_invariant(
