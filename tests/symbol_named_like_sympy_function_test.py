@@ -11,3 +11,16 @@ def test_a_symbol_named_poly_parses_and_serializes():
     assert {str(s) for s in expr.free_symbols} == {"c", "poly"}
     edge = dace.InterstateEdge(assignments={"c": "(c >> 1) ^ poly"})
     assert "poly" in edge.to_json()["attributes"]["assignments"]["c"]
+
+
+# Reproducer: canonicalize_branchy_polybench_test::test_safety_guarded_divide parsed its guard ``denom > 0.0`` with
+# ``denom`` as sympy's function and failed with "cannot sympify object of type NotImplementedType".
+def test_a_symbol_named_denom_parses_in_a_negated_comparison():
+    """A guard on a divisor named ``denom`` parses to a relation over the symbol ``denom``."""
+    expr = symbolic.pystr_to_symbolic("not (denom > 0.0)")
+    assert {str(s) for s in expr.free_symbols} == {"denom"}
+
+
+if __name__ == "__main__":
+    test_a_symbol_named_poly_parses_and_serializes()
+    test_a_symbol_named_denom_parses_in_a_negated_comparison()

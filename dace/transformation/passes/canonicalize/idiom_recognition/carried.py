@@ -1836,6 +1836,10 @@ def chain_is_clean(st: SDFGState, chain: list[ChainStep]) -> bool:
         for node in (step.binop, *step.write_copies, *step.write_intermediates):
             if any(e.data is not None and e.data.is_empty() for e in (*st.in_edges(node), *st.out_edges(node))):
                 return False
+    # The fold feeds every increment into the first step: one computed after that step would close a cycle.
+    after_first = OrderedSet(st.bfs_nodes(chain[0].binop))
+    if any(step.inc_edge.src in after_first for step in chain[1:]):
+        return False
     # Every intermediate accumulator node (written by step k, read by step k+1) must
     # have exactly one out edge (into step k+1's binop) and one in edge.
     for k in range(len(chain) - 1):

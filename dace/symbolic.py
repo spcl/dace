@@ -3930,6 +3930,8 @@ _PYSTR2SYM_locals = {
     "arg": sympy.Symbol("arg"),
     # sympy's ``poly`` function would swallow a variable of that name (a CRC polynomial)
     "poly": sympy.Symbol("poly"),
+    # sympy's ``denom(expr)`` would swallow a variable of that name (a guarded divisor ``denom > 0``)
+    "denom": sympy.Symbol("denom"),
     # sympy's exponential integral ``E1`` would swallow a variable of that name (an extent ``E1``)
     "E1": sympy.Symbol("E1"),
     # sympy's polynomial ``trunc(f, p)`` would swallow C's one-argument ``trunc`` (a truncating cast)

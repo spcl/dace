@@ -240,5 +240,42 @@ def test_narrow_increments_widen_before_they_combine():
     assert s[0] == 2 * int(x.astype(np.int64).sum())
 
 
+# Reproducer: cloudsc_canonicalize_test::test_the_loop_centric_stages_expose_parallelism_in_cloudsc failed with
+# "State should be acyclic" after IdiomRecognition fed an increment ordered after the first step into that step.
+def test_an_increment_computed_after_the_first_step_refuses_the_fold():
+    """``s = s + x[i]`` orders a read of ``y``; ``s = s + 2 * y[i]`` then adds what that read produced."""
+    sdfg = dace.SDFG("increment_after_first_step")
+    sdfg.add_array("s", [1], dace.float64)
+    sdfg.add_array("x", [4], dace.float64)
+    sdfg.add_array("y", [4], dace.float64)
+    sdfg.add_scalar("v", dace.float64, transient=True)
+    loop = LoopRegion("L", "i < 4", "i", "i = 0", "i = i + 1")
+    sdfg.add_node(loop, is_start_block=True)
+    state = loop.add_state(is_start_block=True)
+    first = state.add_tasklet("first", {"acc", "inc"}, {"o"}, "o = acc + inc")
+    state.add_edge(state.add_read("s"), None, first, "acc", dace.Memlet("s[0]"))
+    state.add_edge(state.add_read("x"), None, first, "inc", dace.Memlet("x[i]"))
+    mid = state.add_access("s")
+    state.add_edge(first, "o", mid, None, dace.Memlet("s[0]"))
+    y = state.add_read("y")
+    state.add_nedge(first, y, dace.Memlet())
+    double = state.add_tasklet("double", {"a"}, {"b"}, "b = 2.0 * a")
+    state.add_edge(y, None, double, "a", dace.Memlet("y[i]"))
+    v = state.add_access("v")
+    state.add_edge(double, "b", v, None, dace.Memlet("v[0]"))
+    second = state.add_tasklet("second", {"acc", "inc"}, {"o"}, "o = acc + inc")
+    state.add_edge(mid, None, second, "acc", dace.Memlet("s[0]"))
+    state.add_edge(v, None, second, "inc", dace.Memlet("v[0]"))
+    state.add_edge(second, "o", state.add_write("s"), None, dace.Memlet("s[0]"))
+    sdfg.validate()
+    x, yv, s = np.arange(4.0), np.arange(4.0) + 1.0, np.zeros(1)
+
+    LiftReductions().apply_pass(sdfg, {})
+    sdfg.validate()
+    sdfg(s=s, x=x, y=yv)
+
+    assert s[0] == x.sum() + 2.0 * yv.sum()
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))
