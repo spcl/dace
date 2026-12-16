@@ -966,57 +966,6 @@ def test_a_per_thread_column_matches_the_kernels():
         np.testing.assert_array_equal(cupy.asnumpy(got[name]), cupy.asnumpy(want[name]))
 
 
-if __name__ == "__main__":
-    test_a_barrier_free_megakernel_defines_the_block_count_its_host_reads()
-    test_a_time_loop_of_stencil_kernels_is_one_chain(jacobi_2d_test.kernel)
-    test_a_time_loop_of_stencil_kernels_is_one_chain(heat_3d_test.heat_3d_kernel)
-    test_a_kernel_state_with_a_view_forms_no_chain()
-    test_host_work_between_loops_splits_them_into_two_chains()
-    test_a_loop_that_breaks_still_finds_its_kernel()
-    test_a_loop_whose_condition_reads_data_keeps_only_its_body()
-    test_the_cooperative_launch_survives_serialization()
-    test_a_sizing_that_names_no_kernel_map_is_refused()
-    test_a_cooperative_kernel_launches_cooperatively_and_sizes_its_grid()
-    test_the_sized_grid_runs_every_block_at_once()
-    test_grid_syncs_separate_exactly_the_dependent_stages(straight, [("A", "A"), ("B", "B")], ["stage", "stage"])
-    test_grid_syncs_separate_exactly_the_dependent_stages(
-        straight, [("A", "B"), ("B", "C")], ["stage", "sync", "stage"]
-    )
-    test_grid_syncs_separate_exactly_the_dependent_stages(looped, [("A", "A")], ["stage", "sync"])
-    test_sync_all_separates_independent_stages_too()
-    test_a_small_dimension_stays_a_loop_in_every_thread()
-    for program in [stencil[0] for stencil in STENCILS]:
-        test_a_stencil_time_loop_is_one_cooperative_launch_with_grid_syncs_between_stages(program)
-    test_a_slice_copy_after_the_last_kernel_is_its_own_stage()
-    test_a_lone_kernel_without_a_copy_is_not_split()
-    test_a_middle_slice_copy_runs_before_the_kernel_that_reads_it()
-    test_a_middle_slice_copy_with_a_trailing_copy_of_the_same_scratch_matches()
-    test_a_single_kernel_slice_copy_matches_the_kernel_version()
-    test_an_early_slice_copy_of_a_reused_name_stays_early()
-    test_a_copy_sharing_its_destination_with_a_kernel_stays_in_place()
-    for stencil in STENCILS:
-        test_the_fused_stencil_matches_the_kernel_per_step_version(*stencil)
-    test_kernels_in_a_nested_sdfg_under_a_host_loop_form_a_chain()
-    test_a_megakernel_per_host_iteration_matches_the_kernels()
-    test_kernels_split_by_a_reassigned_bound_become_one_state_and_one_megakernel()
-    test_kernels_split_by_a_reassigned_bound_match_as_one_megakernel()
-    test_a_bound_the_host_reads_after_the_kernels_stays_on_the_host()
-    test_independent_host_scalar_states_hoist_past_a_kernel_and_stop()
-    for stencil in STENCILS:
-        test_a_cpu_stencil_time_loop_is_one_omp_team_with_three_barriers(*stencil)
-    for column_read in COLUMN_READS:
-        test_a_stage_reading_only_its_own_column_needs_no_grid_barrier(*column_read)
-    for column_read in COLUMN_READS:
-        test_column_owned_stages_match_the_kernels(*column_read)
-    test_a_nested_sdfg_stage_is_keyed_by_the_memlets_inside_it("X[kk - 1, ii]", 0)
-    test_a_nested_sdfg_stage_is_keyed_by_the_memlets_inside_it("X[kk, (ii + 1) % N]", 1)
-    test_a_column_keys_whichever_dimension_it_indexes()
-    test_a_column_only_one_stage_scope_touches_stays_per_thread()
-    test_a_per_thread_column_matches_the_kernels()
-    test_a_copy_between_cpu_stages_is_work_shared_by_the_team(False)
-    test_a_copy_between_cpu_stages_is_work_shared_by_the_team(True)
-
-
 N_ROWS, M_COLS = dace.symbol("N_ROWS"), dace.symbol("M_COLS")
 
 
@@ -1144,3 +1093,56 @@ def test_a_copy_between_cpu_stages_is_work_shared_by_the_team(as_edge):
     sdfg(N=1000, **arrays)
     np.testing.assert_array_equal(arrays["D"][inner], want)
     np.testing.assert_array_equal(arrays["C"][inner], arrays["A"][inner] + 1)
+
+
+if __name__ == "__main__":
+    test_a_barrier_free_megakernel_defines_the_block_count_its_host_reads()
+    test_a_time_loop_of_stencil_kernels_is_one_chain(jacobi_2d_test.kernel)
+    test_a_time_loop_of_stencil_kernels_is_one_chain(heat_3d_test.heat_3d_kernel)
+    test_a_kernel_state_with_a_view_forms_no_chain()
+    test_host_work_between_loops_splits_them_into_two_chains()
+    test_a_loop_that_breaks_still_finds_its_kernel()
+    test_a_loop_whose_condition_reads_data_keeps_only_its_body()
+    test_the_cooperative_launch_survives_serialization()
+    test_a_sizing_that_names_no_kernel_map_is_refused()
+    test_a_cooperative_kernel_launches_cooperatively_and_sizes_its_grid()
+    test_the_sized_grid_runs_every_block_at_once()
+    test_grid_syncs_separate_exactly_the_dependent_stages(straight, [("A", "A"), ("B", "B")], ["stage", "stage"])
+    test_grid_syncs_separate_exactly_the_dependent_stages(
+        straight, [("A", "B"), ("B", "C")], ["stage", "sync", "stage"]
+    )
+    test_grid_syncs_separate_exactly_the_dependent_stages(looped, [("A", "A")], ["stage", "sync"])
+    test_sync_all_separates_independent_stages_too()
+    test_a_small_dimension_stays_a_loop_in_every_thread()
+    for program in [stencil[0] for stencil in STENCILS]:
+        test_a_stencil_time_loop_is_one_cooperative_launch_with_grid_syncs_between_stages(program)
+    test_a_slice_copy_after_the_last_kernel_is_its_own_stage()
+    test_a_lone_kernel_without_a_copy_is_not_split()
+    test_a_middle_slice_copy_runs_before_the_kernel_that_reads_it()
+    test_a_middle_slice_copy_with_a_trailing_copy_of_the_same_scratch_matches()
+    test_a_single_kernel_slice_copy_matches_the_kernel_version()
+    test_an_early_slice_copy_of_a_reused_name_stays_early()
+    test_a_copy_sharing_its_destination_with_a_kernel_stays_in_place()
+    for stencil in STENCILS:
+        test_the_fused_stencil_matches_the_kernel_per_step_version(*stencil)
+    test_kernels_in_a_nested_sdfg_under_a_host_loop_form_a_chain()
+    test_a_megakernel_per_host_iteration_matches_the_kernels()
+    test_kernels_split_by_a_reassigned_bound_become_one_state_and_one_megakernel()
+    test_kernels_split_by_a_reassigned_bound_match_as_one_megakernel()
+    test_a_bound_the_host_reads_after_the_kernels_stays_on_the_host()
+    test_independent_host_scalar_states_hoist_past_a_kernel_and_stop()
+    for stencil in STENCILS:
+        test_a_cpu_stencil_time_loop_is_one_omp_team_with_three_barriers(*stencil)
+    for column_read in COLUMN_READS:
+        test_a_stage_reading_only_its_own_column_needs_no_grid_barrier(*column_read)
+    for column_read in COLUMN_READS:
+        test_column_owned_stages_match_the_kernels(*column_read)
+    test_a_nested_sdfg_stage_is_keyed_by_the_memlets_inside_it("X[kk - 1, ii]", 0)
+    test_a_nested_sdfg_stage_is_keyed_by_the_memlets_inside_it("X[kk, (ii + 1) % N]", 1)
+    test_a_column_keys_whichever_dimension_it_indexes()
+    test_a_column_only_one_stage_scope_touches_stays_per_thread()
+    test_a_per_thread_column_matches_the_kernels()
+    test_a_megakernel_body_keeps_no_thread_block_map_and_launches_its_resident_blocks()
+    test_a_library_node_in_a_megakernel_takes_no_block_collective()
+    test_a_copy_between_cpu_stages_is_work_shared_by_the_team(False)
+    test_a_copy_between_cpu_stages_is_work_shared_by_the_team(True)
