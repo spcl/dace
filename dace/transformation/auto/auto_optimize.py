@@ -17,7 +17,7 @@ from dace.libraries.blas.environments import intel_mkl as mkl
 from dace.libraries.blas.environments import openblas
 from dace.libraries.fft.environments import fftw3
 from dace.libraries.linalg.environments import cutensor, hiptensor
-from dace.sdfg import SDFG, infer_types, nodes
+from dace.sdfg import SDFG, infer_types, nodes, propagation
 from dace.sdfg import graph as gr
 from dace.sdfg.graph import SubgraphView
 from dace.sdfg.scope import is_devicelevel_gpu_kernel
@@ -136,12 +136,16 @@ def greedy_fuse(
             # expand reductions
             if expand_reductions:
                 for graph in sdfg.states():
+                    expanded = False
                     for node in graph.nodes():
                         if isinstance(node, dace.libraries.standard.nodes.Reduce):
                             try:
-                                ReduceExpansion.apply_to(sdfg, reduce=node)
+                                ReduceExpansion.apply_to(sdfg, reduce=node, annotate=False)
+                                expanded = True
                             except ValueError as e:
                                 pass
+                    if expanded:
+                        propagation.propagate_memlets_state(sdfg, graph)
             # permutation settings
             fusion_condition.expansion_split = not permutations_only
 
@@ -294,6 +298,7 @@ def tile_wcrs(graph_or_subgraph: GraphViewType, validate_all: bool, prefer_parti
     maps_to_consider: OrderedSet[nodes.MapEntry] = OrderedSet(me for _, me in edges_to_consider)
 
     transformed: OrderedSet[nodes.MapEntry] = OrderedSet()
+    accumulated = False
 
     # Heuristic: If the map is only partially conflicted, extract
     # parallel dimensions instead of tiling
@@ -393,7 +398,12 @@ def tile_wcrs(graph_or_subgraph: GraphViewType, validate_all: bool, prefer_parti
                 )
         if to_apply is not None:
             xform, opts, pattern = to_apply
-            xform.apply_to(sdfg, options=opts, **pattern)
+            xform.apply_to(sdfg, options=opts, annotate=False, **pattern)
+            accumulated = True
+
+    if accumulated:
+        # Once, after the last map: the transients and nests only change this state
+        propagation.propagate_memlets_state(sdfg, graph)
 
     if debugprint and len(transformed) > 0:
         print(f"Optimized {len(transformed)} write-conflicted maps")

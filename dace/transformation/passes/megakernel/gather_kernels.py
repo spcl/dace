@@ -12,7 +12,7 @@ assignments ahead of the loops and states, and ``StateFusionExtended`` fuses the
 
 from dace import SDFG, SDFGState, dtypes, properties
 from dace import data as dt
-from dace.sdfg import InterstateEdge, nodes
+from dace.sdfg import InterstateEdge, nodes, propagation
 from dace.sdfg import utils as sdutil
 from dace.sdfg.graph import SubgraphView
 from dace.sdfg.state import ConditionalBlock, ControlFlowBlock, ControlFlowRegion
@@ -223,13 +223,18 @@ def fuse(region: ControlFlowRegion, run: list[SDFGState]) -> list[SDFGState]:
     """Fuses each state of ``run`` into the one before it where ``StateFusionExtended`` allows; returns the states
     left."""
     left = [run[0]]
+    fused: list[SDFGState] = []
     for state in run[1:]:
         pair = {"first_state": left[-1], "second_state": state}
         if StateFusionExtended.can_be_applied_to(region.sdfg, **pair):
-            StateFusionExtended.apply_to(region.sdfg, verify=False, save=False, **pair)
+            StateFusionExtended.apply_to(region.sdfg, verify=False, save=False, annotate=False, **pair)
             left[-1] = left[-1] if left[-1] in region.nodes() else state
+            fused.append(left[-1])
         else:
             left.append(state)
+    # Once, on the fused states: the fusion moves nodes between states and changes no footprint
+    for state in [s for s in dict.fromkeys(fused) if s in region.nodes()]:
+        propagation.propagate_memlets_state(region.sdfg, state)
     return left
 
 

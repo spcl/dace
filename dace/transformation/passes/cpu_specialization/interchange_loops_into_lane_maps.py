@@ -238,7 +238,7 @@ class InterchangeLoopsIntoLaneMaps(ppl.Pass):
             return False
         if isinstance(region, LoopRegion):
             options = {"cfg_body": True, "lane_axis": True, "shared_axes": gpu}
-            mlim.MoveLoopIntoMap.apply_to(sdfg, options=options, loop=region, verify=False)
+            mlim.MoveLoopIntoMap.apply_to(sdfg, options=options, loop=region, verify=False, annotate=False)
         else:
             mlim.move_loop_into_lane_maps(region, sdfg, True, gpu)
         propagation.propagate_memlets_sdfg(sdfg)

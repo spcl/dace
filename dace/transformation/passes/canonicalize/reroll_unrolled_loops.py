@@ -12,7 +12,7 @@ import dace
 from dace import graphlib as nx
 from dace import symbolic
 from dace.memlet import Memlet
-from dace.sdfg import nodes, tasklet_utils
+from dace.sdfg import nodes, propagation, tasklet_utils
 from dace.sdfg import utils as sdutil
 from dace.sdfg.graph import MultiConnectorEdge
 from dace.sdfg.state import LoopRegion, SDFGState, is_written
@@ -47,6 +47,7 @@ class IteratorScaling:
 def fuse_body_states(loop: LoopRegion) -> None:
     """Fuse the chain of states an unrolled body still has once its counter edges are empty."""
     fused = True
+    survivors: list[SDFGState] = []
     while fused and len(loop.nodes()) > 1:
         fused = False
         for edge in list(loop.edges()):
@@ -58,9 +59,15 @@ def fuse_body_states(loop: LoopRegion) -> None:
             if edge.data.assignments:
                 continue
             if StateFusion.can_be_applied_to(loop.sdfg, first_state=edge.src, second_state=edge.dst):
-                StateFusion.apply_to(loop.sdfg, verify=False, first_state=edge.src, second_state=edge.dst)
+                StateFusion.apply_to(
+                    loop.sdfg, verify=False, annotate=False, first_state=edge.src, second_state=edge.dst
+                )
+                survivors.append(edge.src)
                 fused = True
                 break
+    # Once, on the fused states: the fusion moves nodes between states and changes no footprint
+    for state in [s for s in dict.fromkeys(survivors) if s in loop.nodes()]:
+        propagation.propagate_memlets_state(loop.sdfg, state)
 
 
 def names_of(expr) -> set[str]:
