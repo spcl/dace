@@ -17,6 +17,7 @@ which is exactly the case a compile error would never catch.
 """
 
 import re
+from unittest import mock
 
 import numpy as np
 import pytest
@@ -24,6 +25,7 @@ import pytest
 import dace
 from dace.codegen.cpf import render as render_sdfg
 from dace.codegen.cpf import return_containers
+from dace.transformation.passes.returns_to_output_buffers import ReturnsToOutputBuffers
 from tests.codegen.cpf.conftest import assert_standalone, build_standalone, call_standalone
 
 
@@ -294,6 +296,17 @@ def test_a_read_only_scalar_argument_of_an_inlined_program_stays_by_value():
     assert re.search(r"\bdouble s\b", signature), signature
 
 
+def test_an_unconverted_return_container_is_refused():
+    @dace.program
+    def returns_unconverted(a: dace.float64[20]):
+        return a + 1.0
+
+    sdfg = returns_unconverted.to_sdfg(simplify=True)
+    with mock.patch.object(ReturnsToOutputBuffers, "apply_pass", autospec=True, return_value=None):
+        with pytest.raises(NotImplementedError, match="'__return' of .*reached the renderer unconverted"):
+            render_sdfg(sdfg, check_compiles=False)
+
+
 if __name__ == "__main__":
     test_returned_array_is_an_out_parameter()
     test_returned_tuple_becomes_one_out_parameter_each()
@@ -307,3 +320,4 @@ if __name__ == "__main__":
     test_transient_return_inside_a_nested_sdfg_is_refused()
     test_transient_return_is_refused()
     test_a_read_only_scalar_argument_of_an_inlined_program_stays_by_value()
+    test_an_unconverted_return_container_is_refused()
