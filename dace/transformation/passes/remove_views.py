@@ -1168,7 +1168,7 @@ class RemoveViews(ppl.Pass):
                     if _DEBUGPRINT:
                         print(f"[{_PASS}]       ordering edge re-homed: {u} -> {v}")
             state.remove_edge(oe)
-        if view_edge in state.edges():
+        if state.contains_edge(view_edge):
             state.remove_edge(view_edge)
 
     def _interstate_feasible(self, sdfg, view_name, rewriter) -> bool:

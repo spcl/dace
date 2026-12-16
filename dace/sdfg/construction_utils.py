@@ -732,7 +732,7 @@ def _prune_memlet_path(state: dace.SDFGState, edge):
     cleaning up connectors on any intermediate map entries/exits and any
     access-node taps that become orphan as a result."""
     for e in list(state.memlet_path(edge)):
-        if e not in state.edges():
+        if not state.contains_edge(e):
             continue
         state.remove_edge(e)
         if e.src_conn is not None:

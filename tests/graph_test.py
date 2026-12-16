@@ -141,6 +141,20 @@ class TestOrderedGraphs(unittest.TestCase):
         assert len(visited_edges) == len(set(visited_edges))
         assert all(e in visited_edges for e in sdfg.edges())
 
+    def test_contains_edge_matches_the_edge_object(self):
+        g = OrderedDiGraph()
+        edge = g.add_edge(0, 1, "a")
+        assert g.contains_edge(edge)
+        assert not g.contains_edge(Edge(0, 1, "a"))
+        g.remove_edge(edge)
+        assert not g.contains_edge(edge)
+
+        m = OrderedMultiDiGraph()
+        first, second = m.add_edge(0, 1, "a"), m.add_edge(0, 1, "a")
+        m.remove_edge(first)
+        assert not m.contains_edge(first)
+        assert m.contains_edge(second)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -695,6 +695,10 @@ class OrderedDiGraph(Graph[NodeT, EdgeT], Generic[NodeT, EdgeT]):
     def edges(self) -> list[Edge[EdgeT]]:
         return list(self._edges.values())
 
+    def contains_edge(self, edge: Edge[EdgeT]) -> bool:
+        """Whether ``edge``, this exact object, is an edge of the graph; O(1), unlike ``edge in graph.edges()``."""
+        return self._edges.get((edge.src, edge.dst)) is edge
+
     def in_edges(self, node: NodeT) -> list[Edge[EdgeT]]:
         return list(self._nodes[node][0].values())
 
@@ -848,6 +852,10 @@ class OrderedMultiDiGraph(OrderedDiGraph[NodeT, EdgeT], Generic[NodeT, EdgeT]):
         del self._nodes[edge.src][1][edge]
         del self._nodes[edge.dst][0][edge]
         self._nx.remove_edge(edge.src, edge.dst, edge.key)
+
+    def contains_edge(self, edge: Edge[EdgeT]) -> bool:
+        """Whether ``edge``, this exact object, is an edge of the graph; O(1)."""
+        return edge in self._edges
 
     if TYPE_CHECKING:
         # Type-only: the runtime edges are MultiEdge objects; no override, so no extra call per query.

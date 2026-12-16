@@ -344,7 +344,7 @@ class StageGlobalArrayThroughScalars(ppl.Pass):
         for k in sorted(write_keys):
             sn = scalar_nodes[k]
             for e in writes_by_key[k]["edges"]:
-                if e not in state.edges():
+                if not state.contains_edge(e):
                     continue
                 state.remove_edge(e)
                 state.add_edge(e.src, e.src_conn, sn, None, Memlet(f"{sn.data}[0]"))
@@ -352,7 +352,7 @@ class StageGlobalArrayThroughScalars(ppl.Pass):
         for k in sorted(read_keys):
             sn = scalar_nodes[k]
             for e in reads_by_key[k]["edges"]:
-                if e not in state.edges():
+                if not state.contains_edge(e):
                     continue
                 state.remove_edge(e)
                 state.add_edge(

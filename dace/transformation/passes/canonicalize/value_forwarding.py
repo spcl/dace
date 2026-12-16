@@ -1401,7 +1401,7 @@ def uses_of(owner: SDFG) -> Counter[str]:
 
 def forward_fill(state: SDFGState, read: MultiConnectorEdge[Memlet]) -> bool:
     """Replace the copy ``read`` out of a filled array by a fill of its destination."""
-    if read not in list(state.edges()):
+    if not state.contains_edge(read):
         return False
     if not isinstance(read.src, nodes.AccessNode) or not isinstance(read.dst, nodes.AccessNode):
         return False
@@ -1442,7 +1442,7 @@ def forward_fill(state: SDFGState, read: MultiConnectorEdge[Memlet]) -> bool:
 
 def forward_scalar_write(state: SDFGState, read: MultiConnectorEdge[Memlet], source: Store) -> bool:
     """Let the producing tasklet write the array element itself; drop the result scalar."""
-    if read not in list(state.edges()):
+    if not state.contains_edge(read):
         return False
     if not isinstance(read.src, nodes.AccessNode) or not isinstance(read.dst, nodes.AccessNode):
         return False
@@ -1497,7 +1497,7 @@ def forward_scalar_write(state: SDFGState, read: MultiConnectorEdge[Memlet], sou
 
 def forward_call_result(owner: SDFG, state: SDFGState, read: MultiConnectorEdge[Memlet], source: Store) -> bool:
     """Let the library node write the array element itself; drop the result scalar and its copy."""
-    if read not in list(state.edges()):
+    if not state.contains_edge(read):
         return False
     if not isinstance(read.src, nodes.AccessNode) or not isinstance(read.dst, nodes.AccessNode):
         return False
@@ -1552,7 +1552,7 @@ def forward_tasklet_store(
     store_scalars: dict[tuple[int, int, str], str],
 ) -> bool:
     """Route the stored value through a transient scalar that the same-iteration reads share."""
-    if read not in list(state.edges()):
+    if not state.contains_edge(read):
         return False
     if not isinstance(read.src, nodes.AccessNode):
         return False
@@ -1614,7 +1614,7 @@ def forward_copy(
     all_found: dict[MultiConnectorEdge[Memlet], Source],
 ) -> bool:
     """Reconnect the read to the source at the composed subset; copy-back writes its target in place."""
-    if read not in list(state.edges()):
+    if not state.contains_edge(read):
         return False
     owner = state.sdfg
     if isinstance(read.dst, nodes.AccessNode) and source.src == read.dst.data:
@@ -1848,7 +1848,7 @@ class ForwardValues(ppl.Pass):
             if found_state is None:
                 continue
             owner, state = found_state
-            if read not in list(state.edges()):
+            if not state.contains_edge(read):
                 continue
             # A copy out of a transient this round already forwarded away names a source that is gone (cleanup drops
             # only transients, so a global array stays a valid source)

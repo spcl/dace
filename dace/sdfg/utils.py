@@ -3096,7 +3096,7 @@ def _specialize_scalar_impl(root: "dace.SDFG", sdfg: "dace.SDFG", scalars: dict[
     for state in sdfg.states():
         # Check dynamic inputs
         for e in state.edges():
-            if e not in state.edges():
+            if not state.contains_edge(e):
                 continue
             scalar_name = carried_scalar(e)
             if scalar_name is None:

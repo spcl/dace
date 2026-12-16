@@ -1044,7 +1044,7 @@ class AssignmentAndCopyKernelToMemsetAndMemcpy(ppl.Pass):
             return  # nothing torn down; the orphan sweep runs once per state in apply_pass
         nodes_to_check = OrderedSet()
         for i, e in enumerate(edges):
-            assert e in state.edges(), f"{e} not in {state.edges()}"
+            assert state.contains_edge(e), f"{e} not in {state.edges()}"
             state.remove_edge(e)
             if e.src_conn is not None:
                 e.src.remove_out_connector(e.src_conn)
