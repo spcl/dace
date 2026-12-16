@@ -205,19 +205,17 @@ def test_the_rendering_names_the_include_directory_of_an_openblas_off_the_defaul
 
 
 def test_a_unit_calling_no_vendor_library_needs_no_include_directory(monkeypatch, tmp_path):
-    """The int64 GEMV falls back to loops but its node still names OpenBLAS's environment: no ``-I`` for it."""
+    """The int64 GEMV takes loops, so no OpenBLAS environment is named: no ``-I`` for it."""
     monkeypatch.setattr(OpenBLAS, "cmake_includes", staticmethod(lambda: [str(tmp_path / "include")]))
-    with pytest.warns(UserWarning, match="Falling back to pure expansion"):
-        rendering = render(integer_gemv.to_sdfg(simplify=True), language="c++", check_compiles=False)
+    rendering = render(integer_gemv.to_sdfg(simplify=True), language="c++", check_compiles=False)
     assert rendering.includes == ()
 
 
 @pytest.mark.parametrize("language", ["c++", "c"])
-def test_a_product_that_falls_back_to_the_pure_expansion_names_no_vendor_library(language):
-    """CBLAS has no int64 GEMV, so the expansion falls back to loops; the node still names OpenBLAS as its
-    environment. The unit calls nothing of it, so it includes none of its headers and links nothing."""
-    with pytest.warns(UserWarning, match="Falling back to pure expansion"):
-        rendering = render(integer_gemv.to_sdfg(simplify=True), language=language)
+def test_a_product_the_chooser_gives_the_pure_expansion_names_no_vendor_library(language):
+    """CBLAS has no int64 GEMV, so the chooser takes the loops. The unit calls nothing of the vendor library, so it
+    includes none of its headers and links nothing."""
+    rendering = render(integer_gemv.to_sdfg(simplify=True), language=language)
     assert "cblas_" not in rendering.code
     for header in ("<cblas.h>", "<lapacke.h>"):
         assert f"#include {header}" not in rendering.code, rendering.code
@@ -418,7 +416,7 @@ if __name__ == "__main__":
     test_the_library_equivalent_of_a_gemm_is_the_whole_call()
     test_the_openblas_unit_keeps_a_pthreads_build_off_the_openmp_team()
     for lang in ("c++", "c"):
-        test_a_product_that_falls_back_to_the_pure_expansion_names_no_vendor_library(lang)
+        test_a_product_the_chooser_gives_the_pure_expansion_names_no_vendor_library(lang)
     for lang in ("c++", "c"):
         test_a_product_whose_operand_no_blas_call_addresses_keeps_its_loops(lang)
     for lang in ("c++", "c"):

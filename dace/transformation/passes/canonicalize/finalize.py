@@ -220,7 +220,11 @@ def cpu_library_choice(
 ) -> str | None:
     """The CPU implementation ``node`` takes over its fast default, or ``None`` to keep that."""
     # In a parallel region the transpose stays on its thread (cp2k_grid_integrate: 19 s with an HPTT plan per call)
-    if sequential and isinstance(node, TensorTranspose):
+    if (
+        sequential
+        and isinstance(node, TensorTranspose)
+        and impls["sequential"].unsupported(node, state, state.sdfg) is None
+    ):
         return "sequential"
     # In a parallel region a real GEMM is one small product per iteration: LIBXSMM, as OpenBLAS's per-call buffer
     # allocation contends across threads.
@@ -232,7 +236,12 @@ def cpu_library_choice(
     ):
         return "LIBXSMM"
     # A batch of real products not known to be large: a LIBXSMM kernel per product, small ones included.
-    if isinstance(node, BatchedMatMul) and libxsmm_batched_product(node, state) and has_libxsmm:
+    if (
+        isinstance(node, BatchedMatMul)
+        and libxsmm_batched_product(node, state)
+        and has_libxsmm
+        and impls["LIBXSMM"].unsupported(node, state, state.sdfg) is None
+    ):
         return "LIBXSMM"
     # Without LIBXSMM, a batch of small products: each one inline in the thread owning its batch index, not a BLAS
     # call per index (lulesh: 105M calls at L).
@@ -344,7 +353,10 @@ def select_implementation(
         and node.schedule == dtypes.ScheduleType.Sequential
         and not libnode_is_device_code(node, state, sdfg)
     ):
-        fast = next((impl for impl in gpu_priority if impl in impls), None)
+        fast = next(
+            (impl for impl in gpu_priority if impl in impls and impls[impl].unsupported(node, state, sdfg) is None),
+            None,
+        )
         if fast is not None:
             node.implementation = fast
             return
