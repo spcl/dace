@@ -382,6 +382,23 @@ def test_an_unbounded_iterator_proves_nothing():
     assert symbolic.provably_nonnegative(K - i - 1, facts) is False
 
 
+# Reproducer: a nested SDFG assuming ``0 < R`` in a map ``0:N + 2*R:512`` was refused as not provable
+def test_a_given_fact_stays_provable_beside_a_bound_that_mixes_its_symbols():
+    r = symbolic.symbol("R", dtypes.int64)
+    given = Relation(RelationKind.LT, ZERO, r)
+    facts = Facts(
+        (
+            given,
+            Relation(RelationKind.LT, ZERO, N),
+            Relation(RelationKind.LE, ZERO, ITERATOR),
+            Relation(RelationKind.LE, ITERATOR, N + 2 * r - 1),
+        ),
+        frozenset({"N", "R", "i"}),
+    )
+
+    assert ask(given, facts) is Truth.TRUE
+
+
 if __name__ == "__main__":
     for case in ORDER_CASES:
         test_order_facts_decide_order_queries(*case)
@@ -424,3 +441,4 @@ if __name__ == "__main__":
     test_the_tail_of_a_strip_mined_loop_is_consistent_over_nonnegative_bounds()
     test_an_iterator_range_proves_the_remaining_extent_nonnegative()
     test_an_unbounded_iterator_proves_nothing()
+    test_a_given_fact_stays_provable_beside_a_bound_that_mixes_its_symbols()

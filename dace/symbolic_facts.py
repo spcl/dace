@@ -579,6 +579,9 @@ def ask(query: Relation, facts: Facts) -> Truth:
     """Whether the query holds under the facts."""
     if query.kind is RelationKind.DIVIDES:
         return divides(query, facts)
+    # The elimination may have solved a fact's symbols away (``0 < R`` beside ``i <= N + 2 * R - 1``)
+    if query in facts.known():
+        return Truth.TRUE
     expr = cast(sympy.Expr, sympy.sympify(query.rhs - query.lhs))
     if expr.is_number:
         answer = {
