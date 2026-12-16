@@ -679,7 +679,8 @@ class MapFission(transformation.SingleStateTransformation):
                 not_subgraph -= MapFission.iteration_disjoint_arrays(graph, map_node, sg, border_arrays)
                 for _, component_out in components:
                     for e in sg.out_edges(component_out):
-                        if isinstance(e.dst, nodes.AccessNode):
+                        # A global output keeps its subset in every fissioned map, so other uses of it stay valid
+                        if isinstance(e.dst, nodes.AccessNode) and sdfg.arrays[e.dst.data].transient:
                             if e.dst.data in not_subgraph:
                                 return False
 

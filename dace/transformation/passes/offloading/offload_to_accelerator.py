@@ -47,7 +47,7 @@ from dace.transformation.interstate.sdfg_nesting import InlineSDFG
 from dace.transformation.passes import FuseMaps
 from dace.transformation.passes.analysis import loop_analysis
 from dace.transformation.passes.analysis.loop_analysis import enclosing_loops
-from dace.transformation.passes.canonicalize.guards import move_guards_into_maps
+from dace.transformation.passes.canonicalize.guards import hoist_map_invariant_guards, move_guards_into_maps
 from dace.transformation.passes.canonicalize.require_structured_control_flow import require_structured_control_flow
 from dace.transformation.passes.constant_tables import ConstantTables
 from dace.transformation.passes.cpu_specialization.decide_cpu_parallel_axes import (
@@ -249,6 +249,8 @@ class OffloadToAccelerator(ppl.Pass):
         if self.perform_host_map_accumulations(sdfg):
             self.cache_scopes(sdfg)
         if self.isolate_small_kernel_axes(sdfg):
+            self.cache_scopes(sdfg)
+        if self.hoist_kernel_guards(sdfg):
             self.cache_scopes(sdfg)
         if self.fission_kernels_over_maps(sdfg):
             self.cache_scopes(sdfg)
@@ -1370,6 +1372,42 @@ class OffloadToAccelerator(ppl.Pass):
         facts = SymbolResolver().facts_at(loop)
         return all(few_trips(region, facts) for region in levels)
 
+    def hoist_kernel_guards(self, sdfg: SDFG) -> bool:
+        """Decide on the host a guard that wraps a kernel's whole body and tests only symbols the kernel does not
+        vary. ICON VT's CFL kernel over ``nblks_c`` guards its level map on ``nlev`` and ``nrdmax_jg``: hoisted, the
+        body is the level map beside its reduction's init, which :meth:`fission_kernels_over_maps` then splits.
+
+        :returns: whether any guard was hoisted.
+        """
+        changed = False
+        tried: OrderedSet[nodes.MapEntry] = OrderedSet()
+        while True:
+            for state, entry in self.kernel_maps(sdfg):
+                if entry in tried:
+                    continue
+                tried.add(entry)
+                inside = [
+                    node for node in self._cached_scope_children[state][entry] if not isinstance(node, nodes.MapExit)
+                ]
+                if len(inside) != 1 or not isinstance(inside[0], nodes.NestedSDFG):
+                    continue
+                body = inside[0].sdfg
+                guards = [block for block in body.nodes() if isinstance(block, ConditionalBlock)]
+                # A guard reading data would have the host read device data
+                if not guards or any(
+                    condition.get_free_symbols() & body.arrays.keys()
+                    for block in guards
+                    for condition, _ in block.branches
+                    if condition is not None
+                ):
+                    continue
+                if hoist_map_invariant_guards(state.sdfg, target=entry):
+                    changed = True
+                    self.cache_scopes(sdfg)
+                    break
+            else:
+                return changed
+
     def fission_kernels_over_maps(self, sdfg: SDFG) -> bool:
         """Split a kernel whose body holds a map beside other work into one kernel per part, each collapsed with the
         map it holds.
@@ -1423,7 +1461,12 @@ class OffloadToAccelerator(ppl.Pass):
                 # A transient between parts that a part also names inside its inner map (a scan input filled
                 # element by element through an access node in the fill map): MapFission widens that inner memlet
                 # once per scope it crosses, so the parts stay one kernel
-                between = OrderedSet(node.data for node in children if isinstance(node, nodes.AccessNode))
+                between = OrderedSet(
+                    node.data
+                    for node in children
+                    if isinstance(node, nodes.AccessNode)
+                    and any(edge.dst is not state.exit_node(entry) for edge in state.out_edges(node))
+                )
                 if any(
                     isinstance(node, nodes.AccessNode) and node.data in between
                     for map_entry in inner
@@ -1480,6 +1523,16 @@ class OffloadToAccelerator(ppl.Pass):
             for block in body.sdfg.nodes()
             if any(isinstance(node, nodes.MapEntry) for node, parent in block.all_nodes_recursive())
         ]
+        # One state holding a map beside other work (a reduction's init beside the map it seeds) splits when no part
+        # reads what a map part writes: a reader would be scalar work on a row reduction, one block per row
+        if len(holding) == 1 and len(body.sdfg.nodes()) == 1 and isinstance(holding[0], SDFGState):
+            state = holding[0]
+            top = state.scope_children()[None]
+            parts = [node for node in top if not isinstance(node, (nodes.AccessNode, nodes.MapExit))]
+            outputs = [edge.dst for node in top if isinstance(node, nodes.MapExit) for edge in state.out_edges(node)]
+            if len(parts) < 2 or any(state.out_degree(node) > 0 for node in outputs):
+                return None
+            return body
         if len(holding) < 2:
             return None
         seen: set[str] = set()

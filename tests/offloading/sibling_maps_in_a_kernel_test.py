@@ -10,7 +10,9 @@ import pytest
 
 import dace
 from dace import dtypes
+from dace.properties import CodeBlock
 from dace.sdfg import nodes
+from dace.sdfg.state import ConditionalBlock, ControlFlowRegion
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation.dataflow import MapFusionVertical, ReduceExpansion
 from dace.transformation.passes.offloading.offload_to_accelerator import OffloadToAccelerator
@@ -200,6 +202,109 @@ def test_row_reductions_between_wide_maps_keep_one_kernel():
     assert [m.params for m in kernels] == [["__i0"]], [m.params for m in kernels]
 
 
+def level_outputs_sdfg() -> dace.SDFG:
+    """``Z[i, k, j] = 2 A[i, k, j]`` and ``Y[i, k, j] = A[i, k, j] + 1`` in two maps over ``(i, j)`` under one map over
+    the level ``k``, each writing its output through an access node inside its map and one beside it."""
+    sdfg = dace.SDFG("level_outputs")
+    for name in ("A", "Z", "Y"):
+        sdfg.add_array(name, [N, L, F], dace.float64)
+    state = sdfg.add_state("compute")
+    levels, levels_exit = state.add_map("levels", {"k": "0:L"})
+    a = state.add_read("A")
+    for name, code in (("Z", "y = 2.0 * x"), ("Y", "y = x + 1.0")):
+        entry, exit_ = state.add_map(f"cells_{name}", {"i": "0:N", "j": "0:F"})
+        tasklet = state.add_tasklet(f"t_{name}", {"x"}, {"y"}, code)
+        state.add_memlet_path(a, levels, entry, tasklet, dst_conn="x", memlet=dace.Memlet("A[i, k, j]"))
+        inside, beside = state.add_access(name), state.add_access(name)
+        state.add_edge(tasklet, "y", inside, None, dace.Memlet(f"{name}[i, k, j]"))
+        state.add_memlet_path(inside, exit_, beside, memlet=dace.Memlet(f"{name}[i, k, j]"))
+        state.add_memlet_path(beside, levels_exit, state.add_write(name), memlet=dace.Memlet(f"{name}[0:N, k, 0:F]"))
+    sdfg.validate()
+    return sdfg
+
+
+# Reproducer: ICON VT's doall196 and doall209 kept the level map as the only kernel, both cell maps Sequential per thread
+def test_level_kernel_with_two_output_maps_becomes_two_kernels_over_all_axes():
+    sdfg = level_outputs_sdfg()
+    ppl.Pipeline([OffloadToAccelerator()]).apply_pass(sdfg, {})
+    sdfg.validate()
+    maps = [node.map for node, _ in sdfg.all_nodes_recursive() if isinstance(node, nodes.MapEntry)]
+    assert sorted(len(m.params) for m in maps) == [3, 3], [(m.params, m.schedule) for m in maps]
+    assert all(m.schedule == dtypes.ScheduleType.GPU_Device for m in maps), [(m.params, m.schedule) for m in maps]
+
+
+@pytest.mark.gpu
+def test_level_kernel_split_into_kernels_computes_what_the_kernel_did():
+    A = np.random.default_rng(2).random((3, 4, 5))
+    sdfg = level_outputs_sdfg()
+    ppl.Pipeline([OffloadToAccelerator()]).apply_pass(sdfg, {})
+    Z, Y = np.zeros_like(A), np.zeros_like(A)
+    sdfg(A=A, Z=Z, Y=Y, N=3, L=4, F=5)
+    assert np.allclose(Z, 2.0 * A) and np.allclose(Y, A + 1.0)
+
+
+def guarded_block_max_sdfg() -> dace.SDFG:
+    """Per block ``b``: when ``L > 2``, ``V[b] = 2 W[b]`` and ``M[b] = max(V[b])`` seeded with ``-inf``, all in one
+    nested SDFG under the map over ``b``, the guard testing only symbols the map does not vary."""
+    body = dace.SDFG("block_body")
+    body.add_symbol("b", dace.int64)
+    body.add_array("W", [N, L, F], dace.float64)
+    body.add_array("V", [N, L, F], dace.float64)
+    body.add_array("M", [N], dace.float64)
+    guard = ConditionalBlock("guard")
+    body.add_node(guard, is_start_block=True)
+    branch = ControlFlowRegion("taken", sdfg=body)
+    guard.add_branch(CodeBlock("L > 2"), branch)
+    state = branch.add_state("compute", is_start_block=True)
+    init = state.add_tasklet("init", {}, {"m"}, "m = -1.7976931348623157e308")
+    seeded = state.add_access("M")
+    state.add_edge(init, "m", seeded, None, dace.Memlet("M[b]"))
+    entry, exit_ = state.add_map("cells", {"k": "0:L", "j": "0:F"})
+    state.add_nedge(seeded, entry, dace.Memlet())
+    tasklet = state.add_tasklet("t", {"w"}, {"v", "m"}, "v = 2.0 * w\nm = v")
+    state.add_memlet_path(state.add_read("W"), entry, tasklet, dst_conn="w", memlet=dace.Memlet("W[b, k, j]"))
+    state.add_memlet_path(tasklet, exit_, state.add_write("V"), src_conn="v", memlet=dace.Memlet("V[b, k, j]"))
+    state.add_memlet_path(
+        tasklet, exit_, state.add_write("M"), src_conn="m", memlet=dace.Memlet("M[b]", wcr="lambda x, y: max(x, y)")
+    )
+    sdfg = dace.SDFG("guarded_block_max")
+    sdfg.add_array("W", [N, L, F], dace.float64)
+    sdfg.add_array("V", [N, L, F], dace.float64)
+    sdfg.add_array("M", [N], dace.float64)
+    outer = sdfg.add_state("blocks")
+    blocks, blocks_exit = outer.add_map("blocks", {"b": "0:N"})
+    nested = outer.add_nested_sdfg(body, {"W": None}, {"V": None, "M": None}, {"N": N, "L": L, "F": F, "b": "b"})
+    outer.add_memlet_path(outer.add_read("W"), blocks, nested, dst_conn="W", memlet=dace.Memlet("W[b, 0:L, 0:F]"))
+    for name, subset in (("V", "V[b, 0:L, 0:F]"), ("M", "M[b]")):
+        outer.add_memlet_path(nested, blocks_exit, outer.add_write(name), src_conn=name, memlet=dace.Memlet(subset))
+    sdfg.validate()
+    return sdfg
+
+
+# Reproducer: ICON VT's doall73 (3.3 s on GH200) ran its level map Sequential on nblks_c threads under a guard on nlev
+def test_guarded_block_max_becomes_an_init_kernel_and_a_kernel_over_all_axes():
+    sdfg = guarded_block_max_sdfg()
+    ppl.Pipeline([OffloadToAccelerator()]).apply_pass(sdfg, {})
+    sdfg.validate()
+    maps = [node.map for node, _ in sdfg.all_nodes_recursive() if isinstance(node, nodes.MapEntry)]
+    assert sorted(len(m.params) for m in maps) == [1, 3], [(m.params, m.schedule) for m in maps]
+    assert all(m.schedule == dtypes.ScheduleType.GPU_Device for m in maps), [(m.params, m.schedule) for m in maps]
+
+
+@pytest.mark.gpu
+@pytest.mark.parametrize("levels", [4, 2])
+def test_guarded_block_max_split_into_kernels_computes_what_the_kernel_did(levels: int):
+    W = np.random.default_rng(3).random((3, levels, 5)) - 0.5
+    sdfg = guarded_block_max_sdfg()
+    ppl.Pipeline([OffloadToAccelerator()]).apply_pass(sdfg, {})
+    V, M = np.full_like(W, 7.0), np.full(3, 7.0)
+    sdfg(W=W, V=V, M=M, N=3, L=levels, F=5)
+    if levels > 2:
+        assert np.allclose(V, 2.0 * W) and np.allclose(M, (2.0 * W).max(axis=(1, 2)))
+    else:
+        assert np.all(V == 7.0) and np.all(M == 7.0)
+
+
 if __name__ == "__main__":
     test_sibling_maps_in_a_kernel_become_kernels_over_both_axes()
     test_sibling_maps_split_into_kernels_compute_what_the_fused_map_did()
@@ -207,3 +312,8 @@ if __name__ == "__main__":
     test_a_count_between_maps_split_into_kernels_computes_what_the_kernel_did()
     test_an_ordering_tasklet_bypassed_for_a_declined_fission_is_put_back()
     test_row_reductions_between_wide_maps_keep_one_kernel()
+    test_level_kernel_with_two_output_maps_becomes_two_kernels_over_all_axes()
+    test_level_kernel_split_into_kernels_computes_what_the_kernel_did()
+    test_guarded_block_max_becomes_an_init_kernel_and_a_kernel_over_all_axes()
+    test_guarded_block_max_split_into_kernels_computes_what_the_kernel_did(4)
+    test_guarded_block_max_split_into_kernels_computes_what_the_kernel_did(2)
