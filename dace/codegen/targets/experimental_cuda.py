@@ -61,6 +61,7 @@ from dace.libraries.standard.helper import (
     GPU_KERNEL_ACCESSIBLE_STORAGES,
     GPU_RESIDENT_STORAGES,
 )
+from dace.libraries.standard.nodes.compute_persistent_kernel_range import persistent_blocks_name, sizing_code
 from dace.libraries.standard.nodes.sync import SyncScope, has_grid_sync, sync_code
 from dace.ordered import OrderedSet
 from dace.sdfg import SDFG, ScopeSubgraphView, SDFGState, nodes
@@ -168,6 +169,9 @@ class ExperimentalCUDACodeGen(TargetCodeGenerator):
         #: The kernels holding a grid barrier (``has_grid_sync``), found once the SDFG is final: each launches
         #: cooperatively, so its grid must fit the device as launched
         self.cooperative_kernels: OrderedSet[nodes.MapEntry] = OrderedSet()
+        #: The kernels whose resident block count the host asks for: the cooperative ones and every kernel a
+        #: ``ComputePersistentKernelRange`` names, which sizes a persistent grid with or without a grid barrier
+        self.persistent_blocks_kernels: OrderedSet[nodes.MapEntry] = OrderedSet()
 
         # Device-to-host copies already synchronized, keyed by (cfg id, state id, destination node).
         self._synchronized_d2h: OrderedSet[tuple[int, int, nodes.AccessNode]] = OrderedSet()
@@ -226,6 +230,19 @@ class ExperimentalCUDACodeGen(TargetCodeGenerator):
             if isinstance(n, nodes.MapEntry)
             and n.map.schedule == dtypes.ScheduleType.GPU_Device
             and has_grid_sync(state, n)
+        )
+        # The sizing nodes are expanded by now: their tasklets name the kernels they size
+        host_code = OrderedSet(
+            n.code.as_string.strip()
+            for n, _ in sdfg.all_nodes_recursive()
+            if isinstance(n, nodes.Tasklet) and n.language == dtypes.Language.CPP
+        )
+        self.persistent_blocks_kernels = OrderedSet(
+            n
+            for n, _ in sdfg.all_nodes_recursive()
+            if isinstance(n, nodes.MapEntry)
+            and n.map.schedule == dtypes.ScheduleType.GPU_Device
+            and (n in self.cooperative_kernels or sizing_code(n.map.label) in host_code)
         )
         # Expands the library nodes outside tile kernels after the barriers are placed; tile kernels emit their own
 
@@ -407,7 +424,7 @@ class ExperimentalCUDACodeGen(TargetCodeGenerator):
             state_id,
             scope_entry,
         )
-        if scope_entry in self.cooperative_kernels:
+        if scope_entry in self.persistent_blocks_kernels:
             function_stream.write(
                 f"DACE_EXPORTED int {persistent_blocks_name(scope_entry.map.label)}({self.state_param()});\n",
                 cfg,
@@ -559,7 +576,7 @@ class ExperimentalCUDACodeGen(TargetCodeGenerator):
         self._localcode.write(generate_sync_debug_call())
 
         self._localcode.write("}", cfg, state_id, scope_entry)
-        if scope_entry in self.cooperative_kernels:
+        if scope_entry in self.persistent_blocks_kernels:
             self._localcode.write(
                 persistent_blocks_function(
                     kernel_name, scope_entry, block_dims, dynsmem_size, self.backend, self.state_param()
@@ -1505,22 +1522,16 @@ class KernelSpec:
             )
 
 
-def persistent_blocks_name(handle: str) -> str:
-    """The host function returning how many blocks of the cooperative kernel whose map is labeled ``handle`` fit the
-    device (:class:`~dace.libraries.standard.nodes.ComputePersistentKernelRange` names it)."""
-    return f"__dace_persistent_blocks_{handle}"
-
-
 def persistent_blocks_function(
     kernel_name: str, kernel_entry: nodes.MapEntry, block_dims: list, dynsmem_size, backend: str, state_param: str
 ) -> str:
-    """The definition of :func:`persistent_blocks_name` for a cooperative kernel: the configured share of the device
+    """The definition of :func:`persistent_blocks_name` for a persistent kernel: the configured share of the device
     (``persistent_map_SM_fraction`` x ``persistent_map_occupancy`` blocks), clamped to the blocks that are resident at
     once, which a grid barrier needs. A kernel that does not fit even once is an error, never a one-block launch; a
     failed occupancy query (e.g., an earlier kernel's fault) reports its own error instead."""
     threads = functools.reduce(lambda a, b: a * b, block_dims, 1)
     if symbolic.issymbolic(threads):
-        raise ValueError(f"Cooperative kernel {kernel_name}: the block size {block_dims} must be a constant")
+        raise ValueError(f"Persistent kernel {kernel_name}: the block size {block_dims} must be a constant")
     sm_attribute = "hipDeviceAttributeMultiprocessorCount" if backend == "hip" else "cudaDevAttrMultiProcessorCount"
     fraction = Config.get("compiler", "cuda", "persistent_map_SM_fraction")
     occupancy = Config.get("compiler", "cuda", "persistent_map_occupancy")
@@ -1536,10 +1547,10 @@ int {name}({state_param})
     int per_sm = 0;
     gpuError_t query = {backend}OccupancyMaxActiveBlocksPerMultiprocessor(&per_sm, {kernel_name}, {sym2cpp(threads)}, {sym2cpp(dynsmem_size)});
     if (query != (gpuError_t)0) {{
-        throw std::runtime_error(std::string("Cooperative kernel {kernel_name}: occupancy query failed: ") + gpuGetErrorString(query));
+        throw std::runtime_error(std::string("Persistent kernel {kernel_name}: occupancy query failed: ") + gpuGetErrorString(query));
     }}
     if (per_sm <= 0) {{
-        throw std::runtime_error("Cooperative kernel {kernel_name} does not fit a multiprocessor even once");
+        throw std::runtime_error("Persistent kernel {kernel_name} does not fit a multiprocessor even once");
     }}
     int requested = ((int) ceil({fraction} * sms)) * {occupancy};
     return std::min(std::max(1, requested), per_sm * sms);

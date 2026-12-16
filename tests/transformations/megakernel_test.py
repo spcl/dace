@@ -849,6 +849,26 @@ def test_a_column_keys_whichever_dimension_it_indexes():
     assert (InsertGridSyncs(sync_all=False).apply_pass(sdfg, {}) or 0) == 0
 
 
+# Reproducer: a megakernel without a grid barrier launched normally, and its host code called a block-count function
+# that only cooperative kernels emitted ("__dace_persistent_blocks_... was not declared in this scope").
+def test_a_barrier_free_megakernel_defines_the_block_count_its_host_reads():
+    read, code, _ = COLUMN_READS[COLUMN_READ_IDS.index("same_element")]
+    sdfg = two_column_stages(read, code)
+    mk = MegaKernelOptimization()
+    mk.sync_all = False
+    mk.apply_pass(sdfg, {})
+    with new_gpu_codegen():
+        objects = sdfg.generate_code()
+    units = {
+        name: "\n".join(o.clean_code for o in objects if o.target.target_name == name)
+        for name in ("cpu", "experimental_cuda")
+    }
+    function = "__dace_persistent_blocks_megakernel_two_column_stages_megakernel_0"
+    assert "LaunchCooperativeKernel" not in units["experimental_cuda"]
+    assert f"int {function}(" in units["experimental_cuda"] and f"{function}(__state)" in units["cpu"]
+    assert f"DACE_EXPORTED int {function}(" in units["cpu"]
+
+
 @pytest.mark.gpu
 @pytest.mark.parametrize("read, code, barriers", COLUMN_READS, ids=COLUMN_READ_IDS)
 def test_column_owned_stages_match_the_kernels(read, code, barriers):
@@ -947,6 +967,7 @@ def test_a_per_thread_column_matches_the_kernels():
 
 
 if __name__ == "__main__":
+    test_a_barrier_free_megakernel_defines_the_block_count_its_host_reads()
     test_a_time_loop_of_stencil_kernels_is_one_chain(jacobi_2d_test.kernel)
     test_a_time_loop_of_stencil_kernels_is_one_chain(heat_3d_test.heat_3d_kernel)
     test_a_kernel_state_with_a_view_forms_no_chain()
