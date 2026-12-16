@@ -107,7 +107,7 @@ class SubgraphFission(transformation.SingleStateTransformation):
         # MapFission moves the two maps inside the nested SDFG; inlining it leaves them in two states. Inlining is
         # cleanup: when the state cannot be split around the nested SDFG (an ordering edge to a later writer of its
         # input), the two maps stay nested, already correct
-        map_fission.MapFission.apply_to(sdfg, expr_index=1, map_entry=entry, nested_sdfg=nsdfg)
+        map_fission.MapFission.apply_to(sdfg, expr_index=1, map_entry=entry, nested_sdfg=nsdfg, annotate=False)
         if multistate_inline.InlineMultistateSDFG.can_be_applied_to(sdfg, nested_sdfg=nsdfg):
             multistate_inline.InlineMultistateSDFG.apply_to(sdfg, nested_sdfg=nsdfg)
         root = sdfg.root_sdfg

@@ -343,6 +343,7 @@ class OTFMapFusion(transformation.SingleStateTransformation):
                         array=intermediate_access_node.data,
                         options={"array": intermediate_access_node.data, "identity": self.identity},
                         save=False,
+                        annotate=False,
                     )
 
         # Phase 1: Add new access nodes to second map

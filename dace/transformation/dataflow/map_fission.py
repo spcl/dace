@@ -16,7 +16,7 @@ from dace.properties import CodeBlock
 from dace.sdfg import graph as gr
 from dace.sdfg import nodes
 from dace.sdfg import utils as sdutil
-from dace.sdfg.propagation import propagate_memlets_state, propagate_subset
+from dace.sdfg.propagation import propagate_memlets_sdfg, propagate_memlets_state, propagate_subset
 from dace.sdfg.state import ConditionalBlock, LoopRegion, SymbolResolver
 from dace.symbolic import py_floor, pystr_to_symbolic
 from dace.transformation import helpers, transformation
@@ -381,6 +381,7 @@ class MapFission(transformation.SingleStateTransformation):
         from dace.transformation.dataflow.redundant_array import RemoveSliceView  # Avoid import loop
 
         cfg_list_current = False
+        removed = False
         for state in nsdfg.states():
             for node in list(state.data_nodes()):
                 if not isinstance(node.desc(nsdfg), dt.View):
@@ -394,7 +395,10 @@ class MapFission(transformation.SingleStateTransformation):
                     cfg_list_current = True
                 if not RemoveSliceView.can_be_applied_to(nsdfg, view=node):
                     return False
-                RemoveSliceView.apply_to(nsdfg, view=node, verify=False)
+                RemoveSliceView.apply_to(nsdfg, view=node, verify=False, annotate=False)
+                removed = True
+        if removed:
+            propagate_memlets_sdfg(nsdfg)
         return True
 
     @staticmethod

@@ -176,7 +176,7 @@ class NestedMapFission(xf.SingleStateTransformation):
 
         # Inlined same-state form: delegate to MapFission (see can_be_applied).
         if not any(isinstance(n, nodes.NestedSDFG) for n in body):
-            MapFission.apply_to(sdfg, map_entry=pe, verify=False, save=False)
+            MapFission.apply_to(sdfg, map_entry=pe, verify=False, save=False, annotate=False)
             return
 
         orig_nsdfg = next(n for n in body if isinstance(n, nodes.NestedSDFG))

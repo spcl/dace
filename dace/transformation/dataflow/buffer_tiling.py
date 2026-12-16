@@ -102,6 +102,7 @@ class BufferTiling(transformation.SingleStateTransformation):
             array=some_buffer,
             second_map_entry=tile_map2_entry,
             verify=True,
+            annotate=False,
         )
 
         # Optimize the simple cases
@@ -116,6 +117,6 @@ class BufferTiling(transformation.SingleStateTransformation):
 
         if any(ts == 1 for ts in self.tile_sizes):
             if any(r[0] == r[1] for r in map1_entry.map.range):
-                TrivialMapElimination.apply_to(sdfg, map_entry=map1_entry)
+                TrivialMapElimination.apply_to(sdfg, map_entry=map1_entry, annotate=False)
             if any(r[0] == r[1] for r in map2_entry.map.range):
-                TrivialMapElimination.apply_to(sdfg, map_entry=map2_entry)
+                TrivialMapElimination.apply_to(sdfg, map_entry=map2_entry, annotate=False)
