@@ -39,7 +39,7 @@ pytestmark = pytest.mark.gpu
 
 #: Strict-FP host flags, the same regime ``IEEE_CPU_ARGS`` uses: the point of these tests is a
 #: host/device comparison, so neither side may be left on a fast-math build that reassociates.
-STRICT_FP_CPU_ARGS: str = "-std=c++14 -fPIC -O0 -fopenmp -fno-fast-math -ffp-contract=off"
+STRICT_FP_CPU_ARGS: str = "-fPIC -O0 -fopenmp -fno-fast-math -ffp-contract=off"
 
 #: How far the transcendental fixture's device result may sit from the host result, in ULPs of the
 #: host value. CUDA's ``exp``/``log`` are not glibc's, so a few last bits differ no matter how strictly

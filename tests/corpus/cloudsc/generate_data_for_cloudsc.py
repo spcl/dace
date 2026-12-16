@@ -232,7 +232,7 @@ CLOUDSC_INT_RANGES: dict[str, tuple[int, int]] = {
 #: reassociation. Under these flags the simplified and reference cloudsc SDFGs
 #: agree **bit-for-bit**, which is why the correctness check (see
 #: :func:`run_and_compare`) uses this build with a ``1e-15`` tolerance.
-IEEE_CPU_ARGS: str = "-std=c++14 -fPIC -O0 -fopenmp -fno-fast-math -ffp-contract=off"
+IEEE_CPU_ARGS: str = "-fPIC -O0 -fopenmp -fno-fast-math -ffp-contract=off"
 
 #: Compiler flags for an ``-O3`` build that still preserves IEEE semantics:
 #: same ``-fno-fast-math -ffp-contract=off`` flags as the IEEE build, so the
@@ -241,7 +241,7 @@ IEEE_CPU_ARGS: str = "-std=c++14 -fPIC -O0 -fopenmp -fno-fast-math -ffp-contract
 #: under: fast-math (``-ffast-math``) lets the compiler rewrite transcendentals
 #: and reorder reductions, which produces large drifts the test cannot bound
 #: cleanly -- so the suite never enables it.
-O3_CPU_ARGS: str = "-std=c++14 -fPIC -O3 -fopenmp -fno-fast-math -ffp-contract=off"
+O3_CPU_ARGS: str = "-fPIC -O3 -fopenmp -fno-fast-math -ffp-contract=off"
 
 #: Files whose contents change the parsed SDFG. The program itself, and this builder -- an edit to
 #: either must mint a fresh cache entry rather than resume a stale one.

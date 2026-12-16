@@ -555,8 +555,8 @@ def strided_total() -> dace.SDFG:
     state = sdfg.add_state()
     reduce = Reduce("total", "lambda x, y: x + y", identity=0.0)
     state.add_node(reduce)
-    state.add_edge(state.add_read("a"), None, reduce, None, dace.Memlet("a[0:N:S]"))
-    state.add_edge(reduce, None, state.add_write("out"), None, dace.Memlet("out[0]"))
+    state.add_edge(state.add_read("a"), None, reduce, "_in", dace.Memlet("a[0:N:S]"))
+    state.add_edge(reduce, "_out", state.add_write("out"), None, dace.Memlet("out[0]"))
     return sdfg
 
 

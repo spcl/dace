@@ -93,7 +93,7 @@ def axpy() -> Case:
 def reduce() -> Case:
     a = rand(M, N)
     node = standard.Reduce("reduce", "lambda a, b: a + b", axes=[0], identity=0)
-    return Case(node, {None: a}, {None: out(N)}, {None: a.sum(axis=0)})
+    return Case(node, {"_in": a}, {"_out": out(N)}, {"_out": a.sum(axis=0)})
 
 
 def tensordot() -> Case:

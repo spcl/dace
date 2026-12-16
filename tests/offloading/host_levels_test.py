@@ -22,8 +22,8 @@ def row_sums_with_a_device_reduce() -> dace.SDFG:
     entry, exit_node = state.add_map("rows", {"i": "0:8"})
     reduce = state.add_reduce("lambda a, b: a + b", None, 0)
     reduce.implementation = "CUDA (device)"
-    state.add_memlet_path(state.add_read("A"), entry, reduce, memlet=dace.Memlet("A[i, 0:64]"))
-    state.add_memlet_path(reduce, exit_node, state.add_write("out"), memlet=dace.Memlet("out[i]"))
+    state.add_memlet_path(state.add_read("A"), entry, reduce, memlet=dace.Memlet("A[i, 0:64]"), dst_conn="_in")
+    state.add_memlet_path(reduce, exit_node, state.add_write("out"), memlet=dace.Memlet("out[i]"), src_conn="_out")
     sdfg.validate()
     return sdfg
 

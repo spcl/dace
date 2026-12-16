@@ -16,8 +16,8 @@ def row_summed_through_a_window() -> SDFG:
     inner.add_array("out", [1], dace.float64)
     state = inner.add_state()
     reduction = state.add_reduce("lambda x, y: x + y", [0], 0)
-    state.add_edge(state.add_read("w"), None, reduction, None, dace.Memlet(f"w[0:{WIDTH}]"))
-    state.add_edge(reduction, None, state.add_write("out"), None, dace.Memlet("out[0]"))
+    state.add_edge(state.add_read("w"), None, reduction, "_in", dace.Memlet(f"w[0:{WIDTH}]"))
+    state.add_edge(reduction, "_out", state.add_write("out"), None, dace.Memlet("out[0]"))
 
     top = SDFG("reduce_window")
     top.add_array("A", [ROWS, WIDTH], dace.float64)

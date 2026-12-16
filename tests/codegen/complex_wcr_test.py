@@ -13,8 +13,8 @@ def test_reduce_node_complex_sum():
     sdfg.add_array("out", (1,), dace.complex128)
     state = sdfg.add_state("main", is_start_block=True)
     red = state.add_reduce("lambda x, y: x + y", axes=None, identity=0)
-    state.add_edge(state.add_read("a"), None, red, None, dace.Memlet("a[0:1024]"))
-    state.add_edge(red, None, state.add_write("out"), None, dace.Memlet("out[0]"))
+    state.add_edge(state.add_read("a"), None, red, "_in", dace.Memlet("a[0:1024]"))
+    state.add_edge(red, "_out", state.add_write("out"), None, dace.Memlet("out[0]"))
     sdfg.validate()
 
     a = np.random.rand(1024) + 1j * np.random.rand(1024)
