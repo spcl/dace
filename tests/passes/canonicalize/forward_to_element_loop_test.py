@@ -71,6 +71,15 @@ def staged_row_sum(A: dace.float64[M, K], C: dace.float64[M]):
 
 
 @dace.program
+def staged_maximum_of_products(A: dace.float64[M, K], B: dace.float64[M, K], C: dace.float64[1]):
+    acc = 0.0
+    for i in range(M):
+        for l in range(K):
+            acc = max(acc, abs(A[i, l] * B[i, l]))
+    C[0] = acc
+
+
+@dace.program
 def calls_staged_product(A: dace.float64[M, K], B: dace.float64[N, K], C: dace.float64[M, N]):
     staged_product(A, B, C)
 
@@ -156,6 +165,14 @@ def test_a_plain_row_sum_keeps_its_register_scalar():
     assert "acc" in sdfg.arrays
 
 
+def test_a_maximum_of_products_keeps_its_register_scalar():
+    """Reproducer: a ``max`` update over products passed as a contraction and moved into ``C[0]``, so the parallel
+    loop then carried a dependence on ``C[0]`` instead of a max reduction (ICON's CFL clipping)."""
+    sdfg = staged_maximum_of_products.to_sdfg(simplify=True)
+    assert ForwardToElement().apply_pass(sdfg, {}) is None
+    assert "acc" in sdfg.arrays
+
+
 def test_a_staged_product_inside_a_nested_sdfg_forwards():
     """Reproducer: the pass paired a nested SDFG's loop with its parent's descriptors and raised ``KeyError: 'acc'``
     (the GPU canonicalization of a map whose body sums in a staged scalar)."""
@@ -178,4 +195,5 @@ if __name__ == "__main__":
     test_an_output_the_loop_reads_keeps_its_staged_sum()
     test_a_staged_sum_read_after_the_copy_stays_staged()
     test_a_plain_row_sum_keeps_its_register_scalar()
+    test_a_maximum_of_products_keeps_its_register_scalar()
     test_a_staged_product_inside_a_nested_sdfg_forwards()
