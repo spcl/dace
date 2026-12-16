@@ -7,7 +7,8 @@ import pytest
 
 import dace
 from dace.libraries.blas.nodes.batched_matmul import BatchedMatMul
-from dace.sdfg.state import LoopRegion, SymbolResolver
+from dace.sdfg.facts_analysis import FactsAnalysis
+from dace.sdfg.state import LoopRegion
 from dace.transformation.passes.analysis.scopes import UndeterminedSymbolDType
 from dace.transformation.passes.canonicalize.finalize import finalize_for_target, offload_to_gpu
 from dace.transformation.passes.canonicalize.idiom_recognition.lift_contractions import batch_gathered_products
@@ -119,7 +120,7 @@ def test_a_backedge_does_not_bind_the_first_execution_of_a_region_start():
     loop.remove_node(old_start)
     loop.start_block = loop.node_id(read_state)
     x_edge.data.assignments.pop("x")
-    assert SymbolResolver.starts(loop, read_state)
+    assert FactsAnalysis.starts(loop, read_state)
     assert all("x" not in edge.data.assignments for edge in loop.parent_graph.in_edges(loop))
 
     before = sdfg.to_json()

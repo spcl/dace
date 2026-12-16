@@ -3,6 +3,9 @@ from dace.sdfg.sdfg import SDFG, InterstateEdge, LogicalGroup, NestedDict
 
 from dace.sdfg.state import SDFGState, ControlFlowRegion
 
+# Registers FactsAnalysis as the SymbolResolver every caller builds
+from dace.sdfg import facts_analysis
+
 from dace.sdfg.scope import scope_contains_scope, is_devicelevel_gpu, devicelevel_block_size, ScopeSubgraphView
 
 from dace.sdfg.replace import replace, replace_properties, replace_properties_dict

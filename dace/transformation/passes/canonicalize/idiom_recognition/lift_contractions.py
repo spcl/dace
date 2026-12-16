@@ -45,6 +45,7 @@ from dace.libraries.linalg.nodes.transpose import Transpose
 from dace.libraries.linalg.nodes.ttranspose import TensorTranspose
 from dace.memlet import Memlet
 from dace.sdfg import nodes
+from dace.sdfg.facts_analysis import FactsAnalysis
 from dace.sdfg.graph import Edge, MultiConnectorEdge
 from dace.sdfg.state import (
     ConditionalBlock,
@@ -854,7 +855,7 @@ def safe_guard_bindings(
             incoming = list(st.parent_graph.in_edges(st))
             locally_bound = (
                 set.intersection(*(lhs(e) for e in incoming))
-                if incoming and not SymbolResolver.starts(st.parent_graph, st)
+                if incoming and not FactsAnalysis.starts(st.parent_graph, st)
                 else set()
             )
             if seen & bound - pre_work - locally_bound:
