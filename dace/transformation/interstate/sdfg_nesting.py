@@ -14,7 +14,6 @@ from dace import graphlib as nx
 from dace.ordered import OrderedSet
 from dace.properties import Property, make_properties
 from dace.sdfg import SDFG, SDFGState, dealias, nodes, propagation, utils
-from dace.sdfg import sdfg as sdfg_module
 from dace.sdfg import utils as sdutil
 from dace.sdfg.graph import MultiConnectorEdge, SubgraphView
 from dace.sdfg.replace import replace_in_codeblock
@@ -829,7 +828,7 @@ class InlineSDFG(transformation.SingleStateTransformation):
         transients: dict[str, str] = {}
         # One connector walk for every name minted below: until the nested nodes move out, this adds
         # descriptors and constants only, which the view reads live.
-        used_names = sdfg_module._UsedNames(sdfg, include_connectors=True)
+        used_names = sdutil.UsedNamesAndConnectors(sdfg)
         for node in nstate.nodes():
             if isinstance(node, nodes.AccessNode):
                 datadesc = nsdfg.arrays[node.data]

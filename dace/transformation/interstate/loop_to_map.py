@@ -4583,9 +4583,12 @@ class LoopLift:
             else:
                 desc = sdfg.arrays[src]
                 # Generic name into a graph with connectors this pass did not choose -- see
-                # SDFG.find_new_name_avoiding_connectors.
+                # find_new_name_avoiding_connectors.
                 tname, _ = sdfg.add_transient(
-                    sdfg.find_new_name_avoiding_connectors("tmp"), e.data.src_subset.size(), desc.dtype, desc.storage
+                    sdutil.find_new_name_avoiding_connectors(sdfg, "tmp"),
+                    e.data.src_subset.size(),
+                    desc.dtype,
+                    desc.storage,
                 )
                 t = body.add_access(tname)
                 src_conn, dst_conn = None, None

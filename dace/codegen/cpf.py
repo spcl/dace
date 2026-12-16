@@ -74,6 +74,7 @@ from dace.optionals import required
 from dace.ordered import OrderedSet
 from dace.properties import CodeBlock
 from dace.sdfg import SDFG, SDFGState, memlet_utils, nodes
+from dace.sdfg import utils as sdutil
 from dace.sdfg.replace import replace_properties_dict
 from dace.sdfg.scope import is_devicelevel_gpu, is_in_scope
 from dace.transformation import pass_pipeline as ppl
@@ -1020,7 +1021,7 @@ def widen_narrow_scalar_arguments(sdfg: SDFG) -> list[str]:
             continue
         if name in written:
             continue
-        narrow = sdfg.find_new_name_avoiding_connectors(f"{name}_narrow")
+        narrow = sdutil.find_new_name_avoiding_connectors(sdfg, f"{name}_narrow")
         sdfg.replace(name, narrow)
         sdfg.arrays[narrow].transient = True
         sdfg.add_scalar(name, dtypes.float32)

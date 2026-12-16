@@ -17,6 +17,7 @@ import copy
 from dace import dtypes, nodes, subsets
 from dace.memlet import Memlet
 from dace.sdfg import SDFG, SDFGState
+from dace.sdfg import utils as sdutil
 from dace.transformation import helpers
 from dace.transformation.dataflow.mapreduce import MapReduceFusion
 
@@ -80,7 +81,7 @@ class MapPartialReduceFusion(MapReduceFusion):
         inner_entry.map.schedule = dtypes.ScheduleType.Sequential
 
         acc, acc_desc = sdfg.add_scalar(
-            sdfg.find_new_name_avoiding_connectors(f"{in_array.data}_acc"),
+            sdutil.find_new_name_avoiding_connectors(sdfg, f"{in_array.data}_acc"),
             in_desc.dtype,
             transient=True,
             storage=dtypes.StorageType.Register,

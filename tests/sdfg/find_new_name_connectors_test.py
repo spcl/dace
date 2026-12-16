@@ -7,13 +7,14 @@ minting a GENERIC name into a graph whose connectors it did not choose has to do
 ``symm`` hit exactly this, with a transformation minting an array named ``tmp`` next to a tasklet
 that already had a ``tmp`` connector.
 
-Dodging them costs a walk over every state and every node, which is why it is a separate method
+Dodging them costs a walk over every state and every node, which is why it is a separate function
 rather than part of the ordinary minter: the ordinary one runs thousands of times in a single
 parse, once per temporary, and paying the walk there made parsing quadratic.
 """
 
 import dace
 from dace.sdfg import nodes
+from dace.sdfg import utils as sdutil
 from dace.transformation.interstate import InlineSDFG
 
 
@@ -31,11 +32,11 @@ def sdfg_with_a_tmp_connector() -> dace.SDFG:
 
 def test_the_connector_avoiding_minter_dodges_a_connector_name():
     sdfg = sdfg_with_a_tmp_connector()
-    assert sdfg.find_new_name_avoiding_connectors("tmp") != "tmp"
+    assert sdutil.find_new_name_avoiding_connectors(sdfg, "tmp") != "tmp"
     # `out` is a connector too, and free in the data/symbol namespace, so it must also be dodged.
-    assert sdfg.find_new_name_avoiding_connectors("out") != "out"
+    assert sdutil.find_new_name_avoiding_connectors(sdfg, "out") != "out"
     # A name that collides with nothing comes back untouched.
-    assert sdfg.find_new_name_avoiding_connectors("unrelated") == "unrelated"
+    assert sdutil.find_new_name_avoiding_connectors(sdfg, "unrelated") == "unrelated"
 
 
 def test_minting_that_name_would_have_produced_an_invalid_sdfg():
@@ -55,7 +56,7 @@ def test_minting_that_name_would_have_produced_an_invalid_sdfg():
 
 def test_the_connector_avoiding_name_is_safe_to_add():
     sdfg = sdfg_with_a_tmp_connector()
-    sdfg.add_scalar(sdfg.find_new_name_avoiding_connectors("tmp"), dace.float64, transient=True)
+    sdfg.add_scalar(sdutil.find_new_name_avoiding_connectors(sdfg, "tmp"), dace.float64, transient=True)
     sdfg.validate()
 
 

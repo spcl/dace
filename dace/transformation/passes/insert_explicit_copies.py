@@ -224,7 +224,7 @@ class InsertExplicitCopies(ppl.Pass):
         ]
         if not taken:
             return
-        renames = {name: sdfg.find_new_name_avoiding_connectors(name.lstrip("_")) for name in taken}
+        renames = {name: sdutils.find_new_name_avoiding_connectors(sdfg, name.lstrip("_")) for name in taken}
         sdfg.replace_dict(renames)
         # A non-transient is also the name of the nested SDFG node's connector, which the parent spells.
         node, parent = sdfg.parent_nsdfg_node, sdfg.parent

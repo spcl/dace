@@ -36,7 +36,7 @@ def connect_through_scalar(
     scan that counts uses through access nodes sees the container as dead: LoopToMap took minife's one
     such scalar for loop-unique data and removed it from the SDFG while the memlet still named it.
     """
-    name, desc = sdfg.add_scalar(sdfg.find_new_name_avoiding_connectors("tmp"), dtype, transient=True)
+    name, desc = sdfg.add_scalar(sdutil.find_new_name_avoiding_connectors(sdfg, "tmp"), dtype, transient=True)
     node = state.add_access(name)
     state.add_edge(src, src_conn, node, None, Memlet.from_array(name, desc))
     state.add_edge(node, None, dst, dst_conn, Memlet.from_array(name, desc))
