@@ -41,6 +41,8 @@ from dace.sdfg.state import (
     is_written,
 )
 from dace.symbolic import Subscript
+from dace.transformation import pass_pipeline as ppl
+from dace.transformation import transformation as xf
 from dace.transformation.dataflow.wcr_conversion import AugAssignToWCR, sole_access
 from dace.transformation.interstate.loop_to_map import (
     exact_accesses,
@@ -2173,3 +2175,31 @@ def _lift_multi_state_chain(parent: ControlFlowRegion, loop: LoopRegion, info):
 
     # wrap the loop with init + writeback states
     wrap_private_accumulator(parent, loop, accum_name, accum_subset, priv_name)
+
+
+@properties.make_properties
+@xf.explicit_cf_compatible
+class LoopToReduce(ppl.Pass):
+    """Lift scalar-accumulator loops to Reduction library nodes (main's name for :func:`lift_scalar_reductions`)."""
+
+    permissive = properties.Property(
+        dtype=bool,
+        default=False,
+        category="Applicability",
+        desc="Enable extractors that make semantic assumptions about input "
+        "data (e.g. the ``any``/``all`` conditional-const-assign pattern "
+        "which assumes the guard array is 0/1-valued).",
+    )
+
+    def __init__(self, permissive: bool = False):
+        super().__init__()
+        self.permissive = permissive
+
+    def modifies(self) -> ppl.Modifies:
+        return ppl.Modifies.CFG | ppl.Modifies.Nodes | ppl.Modifies.Memlets
+
+    def should_reapply(self, modified: ppl.Modifies) -> bool:
+        return bool(modified & ppl.Modifies.CFG)
+
+    def apply_pass(self, sdfg: SDFG, _) -> int | None:
+        return lift_scalar_reductions(sdfg, permissive=self.permissive)
