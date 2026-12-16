@@ -1242,7 +1242,7 @@ def get_last_view_node(state: SDFGState, view: nd.AccessNode) -> nd.AccessNode:
     # A view chain is only a chain if it ends. Two views that answer ``get_view_edge`` with each
     # other -- which a staged view and its host copy in one state do -- make this walk run forever
     # instead of failing, so the cycle is treated as the unresolvable chain it is.
-    seen: set[int] = {id(node)}
+    seen: OrderedSet[int] = OrderedSet([id(node)])
     while isinstance(desc, dt.View):
         node = get_view_node(state, node)
         if node is None or not isinstance(node, nd.AccessNode) or id(node) in seen:
@@ -1262,7 +1262,7 @@ def get_all_view_nodes(state: SDFGState, view: nd.AccessNode) -> list[nd.AccessN
     desc = sdfg.arrays[node.data]
     result = [node]
     # See :func:`get_last_view_node`: a cyclic chain is unresolvable, not infinite.
-    seen: set[int] = {id(node)}
+    seen: OrderedSet[int] = OrderedSet([id(node)])
     while isinstance(desc, dt.View):
         node = get_view_node(state, node)
         if node is None or not isinstance(node, nd.AccessNode) or id(node) in seen:
@@ -1281,7 +1281,7 @@ def get_all_view_edges(state: SDFGState, view: nd.AccessNode) -> list[gr.MultiCo
     sdfg = state.parent
     previous_node = view
     result = []
-    seen: set[int] = {id(previous_node)}
+    seen: OrderedSet[int] = OrderedSet([id(previous_node)])
 
     desc = sdfg.arrays[previous_node.data]
     forward = None
