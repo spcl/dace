@@ -1,5 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
-"""The ``TBLIS`` Einsum expansion: one TBLIS call per contraction BLAS does not serve, ``specialize`` for the rest."""
+"""The ``TBLIS`` Einsum expansion: one TBLIS call per contraction BLAS does not serve, a refusal for the rest."""
 
 import subprocess
 import sys
@@ -87,20 +87,41 @@ def test_a_stacked_accumulation_sums_its_private_label_then_contracts_through_tb
         run_against_numpy(sdfg, "sj,j->j", terms, out, 1.0)
 
 
+TBLIS_TAKES = sorted(spec for spec in CASES if CASES[spec])
+BLAS_SERVES = sorted(spec for spec in CASES if not CASES[spec])
+
+
 @pytest.mark.parametrize("beta", [0.0, 1.0])
-@pytest.mark.parametrize("spec", sorted(CASES))
-def test_tblis_takes_what_blas_does_not_serve_and_computes_what_numpy_does(spec: str, beta: float):
+@pytest.mark.parametrize("spec", TBLIS_TAKES)
+def test_tblis_computes_what_numpy_does(spec: str, beta: float):
     sdfg, terms, out = einsum_sdfg(spec, beta, "TBLIS")
     sdfg.expand_library_nodes()
-    assert ("tblis_" in tasklet_code(sdfg)) is CASES[spec]
-    # Reproducer: the fallback to ``specialize`` kept the TBLIS environment, so the einsums BLAS serves included
+    assert "tblis_" in tasklet_code(sdfg)
+    if TBLIS.is_installed():
+        run_against_numpy(sdfg, spec, terms, out, beta)
+
+
+@pytest.mark.parametrize("beta", [0.0, 1.0])
+@pytest.mark.parametrize("spec", BLAS_SERVES)
+def test_tblis_refuses_what_blas_serves(spec: str, beta: float):
+    sdfg = einsum_sdfg(spec, beta, "TBLIS")[0]
+    with pytest.raises(NotImplementedError, match="TBLIS takes a single contraction"):
+        sdfg.expand_library_nodes()
+
+
+@pytest.mark.parametrize("beta", [0.0, 1.0])
+@pytest.mark.parametrize("spec", BLAS_SERVES)
+def test_specialize_serves_what_tblis_refuses_and_links_no_tblis(spec: str, beta: float):
+    sdfg, terms, out = einsum_sdfg(spec, beta, "specialize")
+    sdfg.expand_library_nodes()
+    assert "tblis_" not in tasklet_code(sdfg)
+    # Reproducer: a TBLIS-then-specialize expansion kept the TBLIS environment, so the einsums BLAS serves included
     # tblis.h and failed to build wherever TBLIS is missing
     needed = {
         env for n, parent in sdfg.all_nodes_recursive() if isinstance(n, dace.nodes.CodeNode) for env in n.environments
     }
-    assert (TBLIS.full_class_path() in needed) is CASES[spec], needed
-    if TBLIS.is_installed() or not CASES[spec]:
-        run_against_numpy(sdfg, spec, terms, out, beta)
+    assert TBLIS.full_class_path() not in needed, needed
+    run_against_numpy(sdfg, spec, terms, out, beta)
 
 
 #: Imports only LAPACK and BLAS, then expands an Einsum to TBLIS by name.
@@ -109,12 +130,12 @@ import dace.libraries.lapack
 from dace.libraries.blas.nodes.einsum import Einsum
 import dace
 sdfg = dace.SDFG("lapack_first")
-sdfg.add_array("a", [4, 4, 4], dace.float64)
-sdfg.add_array("b", [4, 4, 4], dace.float64)
-sdfg.add_array("c", [4, 4], dace.float64)
+sdfg.add_array("a", [4, 4], dace.float64)
+sdfg.add_array("b", [4, 4], dace.float64)
+sdfg.add_array("c", [4], dace.float64)
 state = sdfg.add_state()
 node = Einsum("e")
-node.einsum_str = "ijk,jkl->il"
+node.einsum_str = "ij,ij->i"
 node.add_in_connector("_a"); node.add_in_connector("_b"); node.add_out_connector("_c")
 state.add_node(node)
 state.add_edge(state.add_read("a"), None, node, "_a", dace.Memlet("a"))
@@ -136,6 +157,9 @@ if __name__ == "__main__":
     test_lapack_imports_first_and_einsum_still_finds_tblis()
     test_a_permuted_reduction_is_no_in_order_reduce()
     test_a_stacked_accumulation_sums_its_private_label_then_contracts_through_tblis()
-    for case in sorted(CASES):
-        for coefficient in (0.0, 1.0):
-            test_tblis_takes_what_blas_does_not_serve_and_computes_what_numpy_does(case, coefficient)
+    for coefficient in (0.0, 1.0):
+        for case in TBLIS_TAKES:
+            test_tblis_computes_what_numpy_does(case, coefficient)
+        for case in BLAS_SERVES:
+            test_tblis_refuses_what_blas_serves(case, coefficient)
+            test_specialize_serves_what_tblis_refuses_and_links_no_tblis(case, coefficient)

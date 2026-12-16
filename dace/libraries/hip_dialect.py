@@ -178,6 +178,7 @@ def hip_expansion(
     attributes = {
         "environments": [environment],
         "expansion": staticmethod(expansion),
+        "unsupported": staticmethod(cuda_expansion.unsupported),
         "__module__": cuda_expansion.__module__,
     }
     from dace import library  # Avoid import loop

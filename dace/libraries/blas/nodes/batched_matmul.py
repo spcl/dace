@@ -397,10 +397,7 @@ class ExpandBatchedMatMulCUDABlock(ExpandTransformation):
     environments = [CUDA]
 
     @staticmethod
-    def expansion(node, parent_state, parent_sdfg):
-        node.validate(parent_sdfg, parent_state)
-        if gathered_operands(node):
-            return ExpandBatchedMatMulPure.delegate(node, parent_state, parent_sdfg)
+    def lane_sdfg(node, parent_state, parent_sdfg):
         operands = _get_matmul_operands(node, parent_state, parent_sdfg)
         sdfg = dace.SDFG(node.label + "_block")
         exprs: list = []
@@ -411,8 +408,19 @@ class ExpandBatchedMatMulCUDABlock(ExpandTransformation):
         for name, operand in zip(("_a", "_b", "_c"), operands):
             desc, shape, strides = operand[1:4]
             sdfg.add_array(name, shape, desc.dtype, strides=strides, storage=desc.storage)
-        if block.lanes_unsupported(node, sdfg):
-            return ExpandBatchedMatMulPure.delegate(node, parent_state, parent_sdfg)
+        return sdfg
+
+    @classmethod
+    def unsupported(cls, node, state, sdfg):
+        if gathered_operands(node):
+            return "an operand is gathered, which the block lanes do not index"
+        return block.lanes_unsupported(node, cls.lane_sdfg(node, state, sdfg))
+
+    @staticmethod
+    def expansion(node, parent_state, parent_sdfg):
+        node.validate(parent_sdfg, parent_state)
+        ExpandBatchedMatMulCUDABlock.require_supported(node, parent_state, parent_sdfg)
+        sdfg = ExpandBatchedMatMulCUDABlock.lane_sdfg(node, parent_state, parent_sdfg)
         shape_a, shape_b, shape_c = (sdfg.arrays[name].shape for name in ("_a", "_b", "_c"))
         batch = [(f"__b{i}", extent) for i, extent in enumerate(shape_c[:-2])]
 
@@ -437,15 +445,32 @@ class ExpandBatchedMatMulCUDABlock(ExpandTransformation):
         return block.block_sdfg(node, parent_state, sdfg, code, tuple(values.values()))
 
 
+def vendor_unsupported(node, state, sdfg, library: str, supported_types: tuple) -> str | None:
+    """Why ``library``'s batched ``?gemm`` calls cannot compute ``node``, or None."""
+    if gathered_operands(node):
+        return f"{library} calls take no gathered operands"
+    if node.vector_rank(state) < 2:
+        return f"{library} calls take matrices, and an operand has none"
+    dtype = sdfg.arrays[data_out_edges(node, state)[0].data.data].dtype.base_type
+    if dtype not in supported_types:
+        return f"{library} has no batched gemm for {dtype}"
+    return None
+
+
 @dace.library.expansion
 class ExpandBatchedMatMulMKL(ExpandTransformation):
     environments = [environments.intel_mkl.IntelMKL]
 
+    @classmethod
+    def unsupported(cls, node, state, sdfg):
+        return vendor_unsupported(
+            node, state, sdfg, "MKL", (dace.float32, dace.float64, dace.complex64, dace.complex128)
+        )
+
     @staticmethod
     def expansion(node, state, sdfg):
         node.validate(sdfg, state)
-        if gathered_operands(node) or node.vector_rank(state) < 2:
-            return ExpandBatchedMatMulPure.delegate(node, state, sdfg)
+        ExpandBatchedMatMulMKL.require_supported(node, state, sdfg)
         refuse_broadcast_batches(node, state, sdfg)
         (_, adesc, ashape, astrides, _, _), (_, bdesc, bshape, bstrides, _, _), _ = _get_matmul_operands(
             node, state, sdfg
@@ -533,11 +558,16 @@ class ExpandBatchedMatMulMKL(ExpandTransformation):
 class ExpandBatchedMatMulOpenBLAS(ExpandTransformation):
     environments = [environments.openblas.OpenBLAS]
 
+    @classmethod
+    def unsupported(cls, node, state, sdfg):
+        return vendor_unsupported(
+            node, state, sdfg, "OpenBLAS", (dace.float32, dace.float64, dace.complex64, dace.complex128)
+        )
+
     @staticmethod
     def expansion(node, state, sdfg):
         node.validate(sdfg, state)
-        if gathered_operands(node) or node.vector_rank(state) < 2:
-            return ExpandBatchedMatMulPure.delegate(node, state, sdfg)
+        ExpandBatchedMatMulOpenBLAS.require_supported(node, state, sdfg)
         refuse_broadcast_batches(node, state, sdfg)
         (_, adesc, ashape, astrides, _, _), (_, bdesc, bshape, bstrides, _, _), cdata = _get_matmul_operands(
             node, state, sdfg
@@ -631,21 +661,22 @@ class ExpandBatchedMatMulOpenBLAS(ExpandTransformation):
 @dace.library.expansion
 class ExpandBatchedMatMulLIBXSMM(ExpandTransformation):
     """The OpenBLAS batch loop over ``libxsmm_?gemm``: a JIT kernel per small product, no per-call buffer allocation
-    (cp2k_trs4's 1.2M 5x5 block products). A complex batch takes the OpenBLAS calls."""
+    (cp2k_trs4's 1.2M 5x5 block products). It generates no complex batch."""
 
     environments = [environments.libxsmm.LIBXSMM, environments.openblas.OpenBLAS]
+
+    @classmethod
+    def unsupported(cls, node, state, sdfg):
+        return vendor_unsupported(node, state, sdfg, "LIBXSMM", (dace.float32, dace.float64))
 
     @staticmethod
     def expansion(node, state, sdfg):
         node.validate(sdfg, state)
-        if gathered_operands(node) or node.vector_rank(state) < 2:
-            return ExpandBatchedMatMulPure.delegate(node, state, sdfg)
+        ExpandBatchedMatMulLIBXSMM.require_supported(node, state, sdfg)
         refuse_broadcast_batches(node, state, sdfg)
         (_, adesc, _, _, _, _), (_, bdesc, _, _, _, _), _ = _get_matmul_operands(node, state, sdfg)
         cdesc = sdfg.arrays[data_out_edges(node, state)[0].data.data]
         dtype = cdesc.dtype.base_type
-        if dtype not in (dace.float32, dace.float64):
-            return ExpandBatchedMatMulOpenBLAS.delegate(node, state, sdfg)
         check_access(dtypes.ScheduleType.CPU_Multicore, adesc, bdesc, cdesc)
         func = to_blastype(dtype.type).lower() + "gemm"
         alpha, beta = f"{dtype.ctype}({node.alpha})", f"{dtype.ctype}({node.beta})"
@@ -692,13 +723,26 @@ class ExpandBatchedMatMulCuBLAS(ExpandTransformation):
     environments = [environments.cublas.cuBLAS]
 
     @classmethod
+    def unsupported(cls, node, state, sdfg):
+        if gathered_operands(node):
+            nsdfg, _ = gathered_sdfg(node, state, sdfg, node.label + "_gathered")
+            if not all(desc.storage == dtypes.StorageType.GPU_Global for desc in nsdfg.arrays.values()):
+                return "the gathered pointer arrays need every operand in GPU_Global"
+            if not (equal_valued(0, node.beta) or equal_valued(1, node.beta)):
+                return "the gathered batched call takes a beta of 0 or 1"
+            return None
+        dtype = sdfg.arrays[data_out_edges(node, state)[0].data.data].dtype.base_type
+        try:
+            cuda_ctype(dtype)
+        except ValueError as ex:
+            return str(ex)
+        return None
+
+    @classmethod
     def gathered_expansion(cls, node, state, sdfg):
         """One ``<T>gemmBatched`` over device pointer arrays that a GPU map fills from the batch indices."""
         nsdfg, subscripts = gathered_sdfg(node, state, sdfg, node.label + "_gathered")
         operands = ("_a", "_b", "_c")
-        on_device = all(nsdfg.arrays[name].storage == dtypes.StorageType.GPU_Global for name in nsdfg.arrays)
-        if not on_device or not (equal_valued(0, node.beta) or equal_valued(1, node.beta)):
-            return ExpandBatchedMatMulPure.make_gathered_sdfg(node, state, sdfg)
         dtype = nsdfg.arrays["_c"].dtype.base_type
         batch = symstr(nsdfg.arrays["_c"].shape[0])
 
@@ -791,6 +835,7 @@ dace::blas::CheckCublasError({routine}(__dace_cublas_handle, CUBLAS_OP_{ta}, CUB
     @classmethod
     def expansion(cls, node, state, sdfg):
         node.validate(sdfg, state)
+        cls.require_supported(node, state, sdfg)
         if gathered_operands(node):
             return cls.gathered_expansion(node, state, sdfg)
         refuse_broadcast_batches(node, state, sdfg)

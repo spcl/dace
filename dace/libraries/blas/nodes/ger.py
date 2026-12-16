@@ -44,17 +44,18 @@ class ExpandGerPure(ExpandTransformation):
         return sdfg
 
 
+def ger_unsupported(node, state, sdfg, gpu_environment) -> str | None:
+    return blas_helpers.vendor_unsupported(node, state, sdfg, gpu_environment, "_res", ("_res",))
+
+
 def ger_call(node, state, sdfg, environment=None) -> SDFG:
     """``_res = _A``, then ``?ger`` (``?geru`` for complex data: ``Ger`` does not conjugate) updates ``_res`` in
     place, through CBLAS or the GPU library of ``environment``."""
     res, x, y = (operand(node, state, sdfg, c) for c in ("_res", "_x", "_y"))
     prefix = blas_helpers.blas_prefix(res.desc.dtype)
-    if environment is not None and prefix is not None:
-        layout = blas_helpers.require_layout(node, res)
-        return ger_gpu_call(node, state, sdfg, environment, layout, res, x, y)
     layout = blas_helpers.matrix_layout(res)
-    if layout is None or prefix is None:
-        return ExpandGerPure.expansion(node, state, sdfg)
+    if environment is not None:
+        return ger_gpu_call(node, state, sdfg, environment, layout, res, x, y)
     routine = f"{prefix}geru" if res.desc.dtype.is_complex() else f"{prefix}ger"
     scalars, arg = blas_helpers.scalar_arguments(res.desc.dtype, **blas_helpers.scales(node, alpha=node.alpha))
     order = "CblasRowMajor" if layout.row_major else "CblasColMajor"
@@ -92,12 +93,15 @@ class ExpandGerCUDABlock(ExpandTransformation):
     runs_inside_kernel = True
     environments = [CUDA]
 
+    @classmethod
+    def unsupported(cls, node, state, sdfg):
+        return block.lanes_unsupported(node, blas_helpers.connector_sdfg(node, state, sdfg))
+
     @staticmethod
     def expansion(node, parent_state, parent_sdfg, **kwargs):
         node.validate(parent_sdfg, parent_state)
+        ExpandGerCUDABlock.require_supported(node, parent_state, parent_sdfg)
         sdfg = blas_helpers.connector_sdfg(node, parent_state, parent_sdfg)
-        if block.lanes_unsupported(node, sdfg):
-            return ExpandGerPure.delegate(node, parent_state, parent_sdfg)
         dtype = sdfg.arrays["_res"].dtype
         m, n = sdfg.arrays["_res"].shape
         product = f"__alpha * {block.at(sdfg, '_x', '__i')} * {block.at(sdfg, '_y', '__j')}"
@@ -124,7 +128,7 @@ class Ger(LibraryNode):
 
     implementations = {
         "pure": ExpandGerPure,
-        **vendor.vendor_expansions("Ger", ger_call),
+        **vendor.vendor_expansions("Ger", ger_call, ger_unsupported),
         "CUDA (block strided)": ExpandGerCUDABlock,
     }
     default_implementation = None

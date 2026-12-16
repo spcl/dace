@@ -65,17 +65,16 @@ class ExpandSyr2kPure(ExpandTransformation):
         return sdfg
 
 
+def syr2k_unsupported(node, state, sdfg, gpu_environment) -> str | None:
+    return blas_helpers.vendor_unsupported(node, state, sdfg, gpu_environment, "_A", ("_A", "_B", "_Cout"))
+
+
 def syr2k_call(node, state, sdfg, environment=None) -> SDFG:
     """``_Cout = _Cin``, then ``?syr2k`` updates ``_Cout`` in place, through CBLAS or the GPU library of
     ``environment``."""
     a, b, c = (operand(node, state, sdfg, conn) for conn in ("_A", "_B", "_Cout"))
     prefix = blas_helpers.blas_prefix(a.desc.dtype)
-    if environment is not None and prefix is not None:
-        layout = blas_helpers.require_layout(node, a, b, c)
-    else:
-        layout = blas_helpers.matrix_layout(a, b, c)
-    if layout is None or prefix is None:
-        return ExpandSyr2kPure.delegate(node, state, sdfg)
+    layout = blas_helpers.matrix_layout(a, b, c)
     lda, ldb, ldc = layout.leading
     k = a.shape[0 if node.transA else 1]
     if environment is not None:
@@ -109,12 +108,15 @@ class ExpandSyr2kCUDABlock(ExpandTransformation):
     runs_inside_kernel = True
     environments = [CUDA]
 
+    @classmethod
+    def unsupported(cls, node, state, sdfg):
+        return block.lanes_unsupported(node, blas_helpers.connector_sdfg(node, state, sdfg))
+
     @staticmethod
     def expansion(node, parent_state, parent_sdfg, **kwargs):
         node.validate(parent_sdfg, parent_state)
+        ExpandSyr2kCUDABlock.require_supported(node, parent_state, parent_sdfg)
         sdfg = blas_helpers.connector_sdfg(node, parent_state, parent_sdfg)
-        if block.lanes_unsupported(node, sdfg):
-            return ExpandSyr2kPure.delegate(node, parent_state, parent_sdfg)
         dtype = sdfg.arrays["_Cout"].dtype
         n = sdfg.arrays["_Cin"].shape[0]
         k = sdfg.arrays["_A"].shape[0 if node.transA else 1]
@@ -144,7 +146,7 @@ class Syr2k(nodes.LibraryNode):
 
     implementations = {
         "pure": ExpandSyr2kPure,
-        **vendor.vendor_expansions("Syr2k", syr2k_call),
+        **vendor.vendor_expansions("Syr2k", syr2k_call, syr2k_unsupported),
         "CUDA (block strided)": ExpandSyr2kCUDABlock,
     }
     default_implementation = None

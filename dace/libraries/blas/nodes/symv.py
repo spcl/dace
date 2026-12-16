@@ -71,13 +71,21 @@ class ExpandSymvPure(ExpandTransformation):
         return sdfg
 
 
+def symv_unsupported(node, state, sdfg, gpu_environment) -> str | None:
+    reason = blas_helpers.vendor_unsupported(node, state, sdfg, gpu_environment, "_A", ("_A",))
+    # CBLAS has no complex symv
+    if reason is None and gpu_environment is None and operand(node, state, sdfg, "_A").desc.dtype.is_complex():
+        return "cblas has no complex ?symv"
+    return reason
+
+
 def symv_call(node, state, sdfg, environment=None) -> SDFG:
     """``_yout = _yin``, then ``?symv`` updates ``_yout`` in place, through CBLAS or the GPU library of ``environment``."""
     a, x, yout = (operand(node, state, sdfg, c) for c in ("_A", "_x", "_yout"))
     prefix = blas_helpers.blas_prefix(a.desc.dtype)
-    if environment is not None and prefix is not None:
+    layout = blas_helpers.matrix_layout(a)
+    if environment is not None:
         # A row-major symmetric matrix is its own transpose in column-major order, with the other triangle stored
-        layout = blas_helpers.require_layout(node, a)
         gpu = blas_helpers.cublas_dtype(a.desc.dtype)
         values = blas_helpers.scales(node, alpha=node.alpha, beta=node.beta)
         scalars, arg = blas_helpers.cublas_scalar_pointers(gpu, a.desc.dtype, **values)
@@ -90,10 +98,6 @@ def symv_call(node, state, sdfg, environment=None) -> SDFG:
         code = blas_helpers.cublas_call_code(environment, node, scalars, call)
         overwrites = blas_helpers.is_literal_scale(node, "beta", node.beta, 0)
         return blas_helpers.in_place_call(node, state, sdfg, "_yin", "_yout", code, overwrites=overwrites)
-    layout = blas_helpers.matrix_layout(a)
-    # CBLAS has no complex symv
-    if layout is None or prefix is None or a.desc.dtype.is_complex():
-        return ExpandSymvPure.expansion(node, state, sdfg)
     values = blas_helpers.scales(node, alpha=node.alpha, beta=node.beta)
     scalars, arg = blas_helpers.scalar_arguments(a.desc.dtype, **values)
     order = "CblasRowMajor" if layout.row_major else "CblasColMajor"
@@ -113,12 +117,15 @@ class ExpandSymvCUDABlock(ExpandTransformation):
     runs_inside_kernel = True
     environments = [CUDA]
 
+    @classmethod
+    def unsupported(cls, node, state, sdfg):
+        return block.lanes_unsupported(node, blas_helpers.connector_sdfg(node, state, sdfg))
+
     @staticmethod
     def expansion(node, parent_state, parent_sdfg, **kwargs):
         node.validate(parent_sdfg, parent_state)
+        ExpandSymvCUDABlock.require_supported(node, parent_state, parent_sdfg)
         sdfg = blas_helpers.connector_sdfg(node, parent_state, parent_sdfg)
-        if block.lanes_unsupported(node, sdfg):
-            return ExpandSymvPure.delegate(node, parent_state, parent_sdfg)
         dtype = sdfg.arrays["_yout"].dtype
         n = sdfg.arrays["_x"].shape[0]
         a = block.symmetric_at(sdfg, "_A", node.uplo, "__i", "__j")
@@ -143,7 +150,7 @@ class Symv(nodes.LibraryNode):
 
     implementations = {
         "pure": ExpandSymvPure,
-        **vendor.vendor_expansions("Symv", symv_call),
+        **vendor.vendor_expansions("Symv", symv_call, symv_unsupported),
         "CUDA (block strided)": ExpandSymvCUDABlock,
     }
     default_implementation = None

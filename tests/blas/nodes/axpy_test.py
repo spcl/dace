@@ -9,6 +9,7 @@ import dace
 from dace.libraries import blas
 from dace.libraries.standard.memory import aligned_ndarray
 from dace.memlet import Memlet
+from dace.transformation.auto.auto_optimize import set_fast_implementations
 
 
 def run_test(configs, target):
@@ -112,7 +113,7 @@ def test_a_zero_scale_stays_zero():
 
 
 def axpy_sdfg(implementation: str, dtype: dace.typeclass, n: int) -> dace.SDFG:
-    sdfg = dace.SDFG(f"axpy_{dtype.to_string()}_{n}_" + implementation.lower())
+    sdfg = dace.SDFG(f"axpy_{dtype.to_string()}_{n}_" + str(implementation).lower())
     for name in ("x", "y", "res"):
         sdfg.add_array(name, [n], dtype)
     state = sdfg.add_state()
@@ -125,10 +126,14 @@ def axpy_sdfg(implementation: str, dtype: dace.typeclass, n: int) -> dace.SDFG:
     return sdfg
 
 
-def test_an_integer_axpy_through_openblas_warns_and_stays_correct():
+def test_an_integer_axpy_through_openblas_is_refused():
     sdfg = axpy_sdfg("OpenBLAS", dace.int32, 8)
-    with pytest.warns(UserWarning, match="OpenBLAS has no \\?axpy for int,"):
+    with pytest.raises(NotImplementedError, match="OpenBLAS has no \\?axpy for int"):
         sdfg.expand_library_nodes()
+
+
+def test_an_integer_axpy_through_pure_computes_its_value():
+    sdfg = axpy_sdfg("pure", dace.int32, 8)
     x = np.arange(8, dtype=np.int32)
     y = np.ones(8, dtype=np.int32)
     res = np.zeros(8, dtype=np.int32)
@@ -136,18 +141,28 @@ def test_an_integer_axpy_through_openblas_warns_and_stays_correct():
     assert np.array_equal(res, 2 * x + y)
 
 
-def test_an_integer_axpy_through_cublas_warns_and_expands_pure():
+def test_an_integer_axpy_through_cublas_is_refused():
     sdfg = axpy_sdfg("cuBLAS", dace.int32, 8)
-    with pytest.warns(UserWarning, match="cuBLAS has no \\?axpy for int,"):
+    with pytest.raises(NotImplementedError, match="cuBLAS has no \\?axpy for int"):
         sdfg.expand_library_nodes()
-    assert not any(
-        isinstance(n, dace.nodes.Tasklet) and n.language == dace.Language.CPP for n, state in sdfg.all_nodes_recursive()
-    )
 
 
-@pytest.mark.parametrize("implementation", ["OpenBLAS", "pure"])
-def test_a_length_one_axpy_computes_its_value(implementation):
-    sdfg = axpy_sdfg(implementation, dace.float64, 1)
+@pytest.mark.parametrize("device", [dace.DeviceType.CPU, dace.DeviceType.GPU])
+def test_the_chooser_picks_pure_for_an_integer_axpy(device):
+    sdfg = axpy_sdfg(None, dace.int32, 8)
+    node = next(n for n in sdfg.start_state.nodes() if isinstance(n, blas.axpy.Axpy))
+    set_fast_implementations(sdfg, device)
+    assert node.implementation == "pure"
+
+
+def test_openblas_refuses_a_length_one_axpy():
+    sdfg = axpy_sdfg("OpenBLAS", dace.float64, 1)
+    with pytest.raises(NotImplementedError, match="one-element operand is a scalar"):
+        sdfg.expand_library_nodes()
+
+
+def test_a_length_one_axpy_computes_its_value_with_the_pure_expansion():
+    sdfg = axpy_sdfg("pure", dace.float64, 1)
     x, y, res = np.array([3.0]), np.array([4.0]), np.zeros(1)
     sdfg(x=x, y=y, res=res)
     assert res[0] == 10.0
@@ -156,7 +171,10 @@ def test_a_length_one_axpy_computes_its_value(implementation):
 if __name__ == "__main__":
     test_pure()
     test_a_zero_scale_stays_zero()
-    test_an_integer_axpy_through_openblas_warns_and_stays_correct()
-    test_an_integer_axpy_through_cublas_warns_and_expands_pure()
-    test_a_length_one_axpy_computes_its_value("OpenBLAS")
-    test_a_length_one_axpy_computes_its_value("pure")
+    test_an_integer_axpy_through_openblas_is_refused()
+    test_an_integer_axpy_through_pure_computes_its_value()
+    test_an_integer_axpy_through_cublas_is_refused()
+    test_the_chooser_picks_pure_for_an_integer_axpy(dace.DeviceType.CPU)
+    test_the_chooser_picks_pure_for_an_integer_axpy(dace.DeviceType.GPU)
+    test_openblas_refuses_a_length_one_axpy()
+    test_a_length_one_axpy_computes_its_value_with_the_pure_expansion()

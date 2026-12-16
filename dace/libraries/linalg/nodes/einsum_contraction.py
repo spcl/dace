@@ -8,7 +8,7 @@ from math import prod
 from dace import SDFG, Memlet, SDFGState, dtypes, library, nodes, symbolic
 from dace import transformation as xf
 from dace.frontend.common import einsum
-from dace.libraries.blas.nodes.einsum import Einsum, SpecializeEinsum, served_by_specialize
+from dace.libraries.blas.nodes.einsum import Einsum, served_by_specialize
 from dace.libraries.linalg.environments.cutensor import cuTensor
 from dace.libraries.linalg.environments.hiptensor import hipTensor
 from dace.libraries.linalg.environments.tblis import TBLIS
@@ -75,16 +75,21 @@ def tblis_operands(node: Einsum, state: SDFGState, sdfg: SDFG) -> list | None:
 @library.register_expansion(Einsum, "TBLIS")
 class ExpandEinsumTBLIS(xf.ExpandTransformation):
     """The contraction as one TBLIS call (``tblis_tensor_mult``, or ``tblis_tensor_add`` summing the labels the
-    output lacks): native strided contraction, no loop nest with atomic accumulation. Einsums ``specialize`` serves
-    with BLAS or the reduction, and the shapes TBLIS does not take (:func:`tblis_operands`), take ``specialize``."""
+    output lacks): native strided contraction, no loop nest with atomic accumulation. The shapes TBLIS does not
+    take (:func:`tblis_operands`) are refused."""
 
     environments = [TBLIS]
 
+    @classmethod
+    def unsupported(cls, node, state, sdfg):
+        if tblis_operands(node, state, sdfg) is None:
+            return "TBLIS takes a single contraction of host operands of a type it contracts"
+        return None
+
     @staticmethod
     def expansion(node: Einsum, parent_state: SDFGState, parent_sdfg: SDFG):
+        ExpandEinsumTBLIS.require_supported(node, parent_state, parent_sdfg)
         operands = tblis_operands(node, parent_state, parent_sdfg)
-        if operands is None:
-            return SpecializeEinsum.delegate(node, parent_state, parent_sdfg)
         *inputs, output = operands
         (edge,) = [e for e in parent_state.out_edges(node) if e.src_conn == output.connector]
         dtype = parent_sdfg.arrays[edge.data.data].dtype
@@ -127,28 +132,37 @@ class ExpandEinsumTBLIS(xf.ExpandTransformation):
 
 
 class ExpandEinsumGPUTensor(xf.ExpandTransformation):
-    """The contraction of device memory as one vendor tensor-library call (the TensorDot expansion :meth:`contract`). Einsums
-    ``specialize`` serves with BLAS or the reduction, a label only one operand carries, a dtype the library does not
-    contract, host memory, and a hipTensor output it cannot zero in one memset take ``specialize``."""
+    """The contraction of device memory as one vendor tensor-library call (the TensorDot expansion :meth:`contract`). A
+    label only one operand carries, a dtype the library does not contract, host memory, and a hipTensor output it
+    cannot zero in one memset are refused."""
 
     environments = []
 
     @classmethod
-    def expansion(cls, node: Einsum, parent_state: SDFGState, parent_sdfg: SDFG):
-        found = contraction_operands(node, parent_state, parent_sdfg)
+    def unsupported(cls, node, state, sdfg):
+        found = contraction_operands(node, state, sdfg)
         if found is None or len(found[0]) != 3:
-            return SpecializeEinsum.delegate(node, parent_state, parent_sdfg)
+            return "the einsum is not a single contraction of two operands"
         operands, descs = found
         contract = cls.contract()
         labels = "".join(operand.labels for operand in operands)
-        out_edge = next(e for e in parent_state.out_edges(node) if e.src_conn == operands[2].connector)
-        if (
-            any(desc.storage != dtypes.StorageType.GPU_Global for desc in descs)
-            or descs[0].dtype not in contract.environments[0].CONTRACTION_TYPE_MAP
-            or any(labels.count(label) < 2 for label in labels)
-            or (contract.reads_c_at_zero_beta and not out_edge.data.subset.is_contiguous_subset(descs[2]))
-        ):
-            return SpecializeEinsum.delegate(node, parent_state, parent_sdfg)
+        out_edge = next(e for e in state.out_edges(node) if e.src_conn == operands[2].connector)
+        if any(desc.storage != dtypes.StorageType.GPU_Global for desc in descs):
+            return "an operand is not in GPU_Global"
+        if descs[0].dtype not in contract.environments[0].CONTRACTION_TYPE_MAP:
+            return f"the tensor library does not contract {descs[0].dtype}"
+        if any(labels.count(label) < 2 for label in labels):
+            return "a label is carried by one operand only"
+        if contract.reads_c_at_zero_beta and not out_edge.data.subset.is_contiguous_subset(descs[2]):
+            return "the output cannot be zeroed in one memset"
+        return None
+
+    @classmethod
+    def expansion(cls, node: Einsum, parent_state: SDFGState, parent_sdfg: SDFG):
+        cls.require_supported(node, parent_state, parent_sdfg)
+        operands, descs = contraction_operands(node, parent_state, parent_sdfg)
+        contract = cls.contract()
+        labels = "".join(operand.labels for operand in operands)
         modes = {label: index for index, label in enumerate(dict.fromkeys(labels))}
         contraction = [
             ContractionOperand(op.connector, [modes[label] for label in op.labels], op.lens, op.strides)

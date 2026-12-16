@@ -31,21 +31,21 @@ class ExpandScalPure(ExpandTransformation):
         return sdfg
 
 
+def scal_unsupported(node, state, sdfg, gpu_environment) -> str | None:
+    return blas_helpers.vendor_unsupported(node, state, sdfg, gpu_environment, "_x", ())
+
+
 def scal_call(node, state, sdfg, environment=None) -> SDFG:
     """``_res = _x``, then ``?scal`` scales ``_res`` in place, through CBLAS or the GPU library of ``environment``."""
     x, res = operand(node, state, sdfg, "_x"), operand(node, state, sdfg, "_res")
     dtype = x.desc.dtype
     if environment is not None:
         gpu = blas_helpers.cublas_dtype(dtype)
-        if gpu is None:
-            return ExpandScalPure.expansion(node, state, sdfg)
         scalars, arg = blas_helpers.cublas_scalar_pointers(gpu, dtype, **blas_helpers.scales(node, alpha=node.a))
         call = f"{gpu.routine('scal')}({blas_helpers.CUBLAS_HANDLE}, {sym2cpp(x.shape[0])}, {arg['alpha']}, {gpu.pointer('__res')}, {sym2cpp(res.strides[0])})"
         code = blas_helpers.cublas_call_code(environment, node, scalars, call)
         return blas_helpers.in_place_call(node, state, sdfg, "_x", "_res", code)
     prefix = blas_helpers.blas_prefix(dtype)
-    if prefix is None:
-        return ExpandScalPure.expansion(node, state, sdfg)
     scalars, arg = blas_helpers.scalar_arguments(dtype, **blas_helpers.scales(node, alpha=node.a))
     call = f"cblas_{prefix.lower()}scal({sym2cpp(x.shape[0])}, {arg['alpha']}, __res, {sym2cpp(res.strides[0])});"
     return blas_helpers.in_place_call(node, state, sdfg, "_x", "_res", scalars + call)
@@ -58,12 +58,15 @@ class ExpandScalCUDABlock(ExpandTransformation):
     runs_inside_kernel = True
     environments = [CUDA]
 
+    @classmethod
+    def unsupported(cls, node, state, sdfg):
+        return block.lanes_unsupported(node, blas_helpers.connector_sdfg(node, state, sdfg))
+
     @staticmethod
     def expansion(node, parent_state, parent_sdfg, **kwargs):
         node.validate(parent_sdfg, parent_state)
+        ExpandScalCUDABlock.require_supported(node, parent_state, parent_sdfg)
         sdfg = blas_helpers.connector_sdfg(node, parent_state, parent_sdfg)
-        if block.lanes_unsupported(node, sdfg):
-            return ExpandScalPure.delegate(node, parent_state, parent_sdfg)
         dtype = sdfg.arrays["_res"].dtype
         store = f"{block.at(sdfg, '_res', '__i')} = __a * {block.at(sdfg, '_x', '__i')};"
         code = block.coefficients(dtype, a=node.a) + block.block_contraction_code(
@@ -81,7 +84,7 @@ class Scal(nodes.LibraryNode):
 
     implementations = {
         "pure": ExpandScalPure,
-        **vendor.vendor_expansions("Scal", scal_call),
+        **vendor.vendor_expansions("Scal", scal_call, scal_unsupported),
         "CUDA (block strided)": ExpandScalCUDABlock,
     }
     default_implementation = None

@@ -733,6 +733,21 @@ def require_layout(node, *matrices: Operand) -> MatrixLayout:
     return layout
 
 
+def vendor_unsupported(
+    node, state, sdfg, gpu_environment: type | None, dtype_connector: str, matrix_connectors: tuple[str, ...]
+) -> str | None:
+    """Why a CBLAS (``gpu_environment`` None) or cuBLAS call cannot run ``node``, or None: the data type of
+    ``dtype_connector`` has no routine, or ``matrix_connectors`` are not in one row- or column-major layout."""
+    library = "cblas" if gpu_environment is None else "cuBLAS"
+    dtype = operand(node, state, sdfg, dtype_connector).desc.dtype
+    if blas_prefix(dtype) is None:
+        return f"{library} has no routine for {dtype}"
+    matrices = [operand(node, state, sdfg, c) for c in matrix_connectors]
+    if matrices and matrix_layout(*matrices) is None:
+        return f"{library} needs every matrix in one row- or column-major layout, got strides {[list(m.strides) for m in matrices]}"
+    return None
+
+
 def cublas_call_code(environment: type, node, scalars: str, routine_call: str) -> str:
     """The tasklet body running ``routine_call``: handle setup, then the call with its scalars read from the host.
 
