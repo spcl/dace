@@ -2441,7 +2441,12 @@ gpuError_t __err = {backend}{launch}((void*){kname}, dim3({gdims}), dim3({bdims}
         # because this default path closes the guard inline.
         for i, red in enumerate(self._gpu_block_reductions):
             kernel_stream.write(
-                drain_gpu_block_reduction(red, "%s_%d" % (kernel_name, i), covered), cfg, state_id, node
+                drain_gpu_block_reduction(
+                    red, "%s_%d" % (kernel_name, i), self._cpu_codegen._gpu_block_reduction_covered
+                ),
+                cfg,
+                state_id,
+                node,
             )
         self._gpu_block_reductions = []
 
