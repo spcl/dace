@@ -21,6 +21,7 @@ from dace.libraries.blas.nodes.matmul import MatMul, _get_matmul_operands, _matr
 from dace.libraries.fft.environments import fftw3
 from dace.libraries.linalg.nodes.ttranspose import TensorTranspose
 from dace.libraries.standard.block_reduce import in_kernel_block_implementation, release_kernel_block_size
+from dace.libraries.standard.helper import GPU_KERNEL_ACCESSIBLE_STORAGES
 from dace.libraries.standard.nodes.scan import Scan
 from dace.libraries.standard.nodes.symmetrize import Symmetrize
 from dace.ordered import OrderedSet
@@ -210,7 +211,7 @@ def libnode_on_host(node: nodes.LibraryNode, state: SDFGState, sdfg: SDFG) -> bo
     return (
         bool(operands)
         and node.schedule not in dtypes.GPU_SCHEDULES
-        and all(state.sdfg.arrays[name].storage not in dtypes.GPU_KERNEL_ACCESSIBLE_STORAGES for name in operands)
+        and all(state.sdfg.arrays[name].storage not in GPU_KERNEL_ACCESSIBLE_STORAGES for name in operands)
         and not libnode_is_device_code(node, state, sdfg)
     )
 

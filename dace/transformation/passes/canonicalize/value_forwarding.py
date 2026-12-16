@@ -15,6 +15,7 @@ from typing import Any
 from dace import SDFG, Memlet, data, dtypes, properties, subsets, symbolic
 from dace.libraries.blas.nodes.gemm import Gemm
 from dace.libraries.blas.nodes.matmul import MatMul
+from dace.libraries.standard.helper import GPU_KERNEL_ACCESSIBLE_STORAGES
 from dace.libraries.standard.nodes.fill.node import FillLibraryNode
 from dace.ordered import OrderedSet
 from dace.sdfg import nodes
@@ -829,7 +830,7 @@ def reads_in_place(sdfg: SDFG, state: SDFGState, consumer: nodes.Node, storage: 
     )
     if storage in (dtypes.StorageType.Register, dtypes.StorageType.CPU_Pinned):
         return True
-    return (storage in dtypes.GPU_KERNEL_ACCESSIBLE_STORAGES) == on_device
+    return (storage in GPU_KERNEL_ACCESSIBLE_STORAGES) == on_device
 
 
 def writes_apart(

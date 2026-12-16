@@ -35,6 +35,7 @@ from dace.libraries.linalg.nodes.transpose import Transpose
 from dace.libraries.linalg.nodes.triangular_solve import TriangularSolve
 from dace.libraries.linalg.nodes.ttranspose import TensorTranspose
 from dace.libraries.standard.nodes.reduce import Reduce
+from dace.libraries.tileops.ops import TYPECLASS_BY_NAME
 from dace.memlet import Memlet
 from dace.ordered import OrderedSet
 from dace.sdfg import nodes
@@ -304,7 +305,7 @@ class TaskletRewrite:
             value = self.value(node.func.value)
             return (value[0], negated(value[1])) if isinstance(value, tuple) else value
         if name in COMPLEX_CASTS and not node.keywords and len(node.args) in (1, 2):
-            target = COMPONENT_TYPES.get(dtypes.TYPECLASS_BY_NAME.get(name.split(".")[-1]))
+            target = COMPONENT_TYPES.get(TYPECLASS_BY_NAME.get(name.split(".")[-1]))
             parts = [self.value(a) for a in node.args]
             if len(parts) == 2 and any(isinstance(p, tuple) for p in parts):
                 raise Refused(f"a complex operand of {ast.unparse(node)!r}")

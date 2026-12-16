@@ -29,7 +29,7 @@ import dace
 from dace import SDFG, dtypes, library, symbolic
 from dace.libraries.standard import block_reduce
 from dace.libraries.standard.block_reduce import BLOCK_COLLECTIVE_THREADS, schedule_dispatch
-from dace.libraries.standard.helper import collapse_to_elements
+from dace.libraries.standard.helper import ALL_GPU_SCHEDULES, collapse_to_elements
 from dace.libraries.standard.pure_components import chain, counted_loop, tasklet_state
 from dace.memlet import Memlet
 from dace.properties import CodeBlock, EnumProperty, Property, SDFGReferenceProperty, SymbolicProperty
@@ -525,7 +525,7 @@ def speculate(
     sdfg.add_array("__scan_moved", [node.chunks + 1], dtypes.int64, storage=storage, transient=True)
     sdfg.add_array("__scan_flag", [2], dtypes.int64, storage=storage, transient=True)
     flag = "__scan_flag"
-    if schedule in dtypes.ALL_GPU_SCHEDULES:
+    if schedule in ALL_GPU_SCHEDULES:
         flag = "__scan_flag_host"
         sdfg.add_array(flag, [2], dtypes.int64, storage=dtypes.StorageType.CPU_Heap, transient=True)
     sdfg.add_symbol("__changed", dtypes.int64)
@@ -591,7 +591,7 @@ def scan_sdfg(node: "StateScan", state: dace.SDFGState, outer: SDFG, schedule: d
     """The expansion with every map at ``schedule``."""
     sdfg = SDFG(f"{node.label}_expansion")
     declare_operands(node, sdfg, outer, state)
-    on_gpu = schedule in dtypes.ALL_GPU_SCHEDULES
+    on_gpu = schedule in ALL_GPU_SCHEDULES
     storage = dtypes.StorageType.GPU_Global if on_gpu else dtypes.StorageType.CPU_Heap
     if schedule == dtypes.ScheduleType.GPU_ThreadBlock:
         # one block runs the whole scan: its scratch is the block's

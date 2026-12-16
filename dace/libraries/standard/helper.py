@@ -17,6 +17,25 @@ from dace.transformation.transformation import ExpandTransformation
 # Both legacy and experimental codegens consume this exact name for stream wiring.
 CURRENT_STREAM_NAME = "__dace_current_stream"
 
+# Schedules the experimental CUDA code generator emits.
+EXPERIMENTAL_GPU_SCHEDULES = [
+    dtypes.ScheduleType.GPU_Device,
+    dtypes.ScheduleType.GPU_ThreadBlock,
+    dtypes.ScheduleType.GPU_Warp,
+]
+
+# Every GPU schedule either CUDA code generator emits.
+ALL_GPU_SCHEDULES = list(dict.fromkeys(dtypes.GPU_SCHEDULES + EXPERIMENTAL_GPU_SCHEDULES))
+
+# Storages a GPU kernel can address. Register is deliberately absent: outside a kernel it is a CPU
+# stack array. A list, like dtypes.GPU_SCHEDULES, because the codegen dispatchers register per list.
+GPU_KERNEL_ACCESSIBLE_STORAGES = [
+    dtypes.StorageType.GPU_Global,
+    dtypes.StorageType.GPU_Shared,
+    dtypes.StorageType.CPU_Pinned,
+]
+
+
 # Register is intentionally in neither set: resolves by scope (GPU register vs. host stack slot).
 GPU_RESIDENT_STORAGES = frozenset(
     {
@@ -276,7 +295,7 @@ def implementation_by_schedule(node: nodes.LibraryNode) -> str:
     :param node: the library node being expanded.
     :returns: a key of the node's ``implementations``.
     """
-    if node.schedule in dtypes.ALL_GPU_SCHEDULES:
+    if node.schedule in ALL_GPU_SCHEDULES:
         name = "CUDA"
     elif node.schedule in (dtypes.ScheduleType.Sequential, dtypes.ScheduleType.Default):
         name = "pure"

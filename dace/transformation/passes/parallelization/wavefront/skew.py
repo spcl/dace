@@ -29,7 +29,6 @@ import sympy
 
 import dace
 from dace import SDFG, properties, symbolic
-from dace.dtypes import as_typeclass
 from dace.memlet import Memlet
 from dace.sdfg import nodes
 from dace.sdfg import tasklet_utils as tutil
@@ -105,7 +104,7 @@ def sym(name: str) -> sympy.Expr:
 def declare_iterators(*names: str) -> None:
     """Mint the pass's new iterators at int64; loops bind them, so the SDFG does not declare them."""
     for name in names:
-        symbolic.declare_symbol_dtype(name, as_typeclass(dace.int64))
+        symbolic.declare_symbol_dtype(name, dace.int64)
 
 
 def params_of(cons: list[sympy.Expr], dims: list[str]) -> list[str]:
@@ -738,7 +737,7 @@ def guard_map_body(st: Statement, sdfg: SDFG, condition: str) -> None:
     nsdfg = node.sdfg
     for name in sorted(free_names(condition)):
         if name not in nsdfg.symbols:
-            nsdfg.add_symbol(name, sdfg.symbols.get(name, as_typeclass(dace.int64)))
+            nsdfg.add_symbol(name, sdfg.symbols.get(name, dace.int64))
         node.symbol_mapping.setdefault(name, sym(name))
     branch = ControlFlowRegion(f"{entry.map.label}_active", sdfg=nsdfg)
     move_body(nsdfg, branch)

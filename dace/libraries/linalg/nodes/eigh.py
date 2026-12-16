@@ -16,7 +16,6 @@ import dace.library
 import dace.properties
 import dace.sdfg.nodes
 from dace import SDFG, Memlet, SDFGState, dtypes, symbolic
-from dace.dtypes import as_typeclass
 from dace.libraries.blas import environments as blas_environments
 from dace.libraries.lapack import block as lapack_block
 from dace.libraries.lapack import environments
@@ -41,8 +40,8 @@ MAX_JACOBI_SWEEPS = 100
 
 #: The eigenvalue type of each matrix type.
 REAL_TYPE: dict[dtypes.typeclass, dtypes.typeclass] = {
-    as_typeclass(dtypes.complex64): as_typeclass(dtypes.float32),
-    as_typeclass(dtypes.complex128): as_typeclass(dtypes.float64),
+    dtypes.complex64: dtypes.float32,
+    dtypes.complex128: dtypes.float64,
 }
 
 

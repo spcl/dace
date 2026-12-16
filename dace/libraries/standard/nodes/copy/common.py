@@ -1048,7 +1048,7 @@ def _shared_container_reason(node: nodes.Node, state: dace.SDFGState, geometry: 
     desc = sdfg.arrays[name]
     if desc.storage != dtypes.StorageType.GPU_Shared:
         return f"the transient container {name} being {'loaded from' if geometry.is_load else 'stored to'} is not in shared memory"
-    if dtypes.is_dynamic_shared(desc.storage):
+    if is_dynamic_shared(desc.storage):
         # TODO: remove this reason once dynamic shared memory is supported
         return f"the shared container {name} is placed in dynamic shared memory, which is not 128 byte aligned"
     if symbolic.issymbolic(desc.total_size_in_bytes, sdfg.constants):
@@ -1216,3 +1216,8 @@ def build_mbarrier_array_init_code(count: int, arrivals: str | int) -> str:
 def build_mbarrier_array_inval_code(count: int) -> str:
     """Build the device code invalidating ``count`` mbarriers at ``_tma_bar_out`` (after a block barrier)."""
     return f"dace::cuda::mbarrier_inval_array({MEMORY_ENGINE_BARRIER_OUTPUT_NAME}, {count});\n"
+
+
+def is_dynamic_shared(storage: dtypes.StorageType) -> bool:
+    """Check if the given storage is dynamic shared memory"""
+    return storage == dtypes.StorageType.GPU_Shared and storage.dynamic is True

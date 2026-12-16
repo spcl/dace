@@ -11,7 +11,7 @@ import dace.sdfg.construction_utils as cutil
 import dace.sdfg.tasklet_utils as tutil
 import dace.sdfg.utils as sdutil
 from dace import InterstateEdge, properties, subsets, symbolic, transformation
-from dace.dtypes import as_typeclass, typeclass
+from dace.dtypes import typeclass
 from dace.ordered import OrderedSet
 from dace.properties import CodeBlock
 from dace.sdfg.nodes import as_access
@@ -1582,7 +1582,7 @@ class BranchElimination(transformation.MultiStateTransformation):
                         # It might be that the symbol is not defined (defined through an interstate edge)
                         # if symbol_str not in sdfg.symbols:
                         #    sdfg.add_symbol(symbol_str, dace.float64)
-                        demote_symbol_to_scalar(sdfg, symbol_str, as_typeclass(dace.float64))
+                        demote_symbol_to_scalar(sdfg, symbol_str, dace.float64)
                         # Get edges of the first nodes
                         edges = list(body.all_edges(*(list(body.bfs_nodes()))[0:2]))
                         if len(edges) == 2:
@@ -1691,7 +1691,7 @@ class BranchElimination(transformation.MultiStateTransformation):
             for symbol_str in symbols_defined:
                 # if symbol_str not in sdfg.symbols:
                 #    sdfg.add_symbol(symbol_str, dace.float64)
-                demote_symbol_to_scalar(sdfg, symbol_str, as_typeclass(dace.float64))
+                demote_symbol_to_scalar(sdfg, symbol_str, dace.float64)
 
             # Get edges coming and out from the first two nodes
             edge0_0, edge0_1 = list(body0.all_edges(*(list(body0.bfs_nodes()))[0:2]))

@@ -27,6 +27,7 @@ from collections.abc import Iterator
 from typing import NamedTuple
 
 from dace import SDFG, SDFGState, data, dtypes, properties, subsets, symbolic
+from dace.libraries.standard.helper import EXPERIMENTAL_GPU_SCHEDULES
 from dace.libraries.standard.nodes.sync import Sync, SyncScope
 from dace.libraries.tileops.dispatch import TileGroup
 from dace.libraries.tileops.expansions import TILE_THREADS_MAP, BlockLayout, block_layout
@@ -194,7 +195,7 @@ def shared_wcr_scopes(
             leaving = state.out_edges(node)
         elif isinstance(node, nodes.MapEntry) and node.map.schedule not in (
             *dtypes.GPU_SCHEDULES,
-            *dtypes.EXPERIMENTAL_GPU_SCHEDULES,
+            *EXPERIMENTAL_GPU_SCHEDULES,
         ):
             leaving = state.out_edges(state.exit_node(node))
         else:

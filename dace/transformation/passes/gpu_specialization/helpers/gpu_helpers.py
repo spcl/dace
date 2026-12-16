@@ -5,7 +5,7 @@ from enum import Enum
 
 from dace import dtypes
 from dace import graphlib as nx
-from dace.libraries.standard.helper import CURRENT_STREAM_NAME
+from dace.libraries.standard.helper import CURRENT_STREAM_NAME, GPU_KERNEL_ACCESSIBLE_STORAGES
 from dace.libraries.standard.nodes.copy import CopyLibraryNode
 from dace.libraries.standard.nodes.fill import FillLibraryNode
 from dace.ordered import OrderedSet
@@ -83,12 +83,12 @@ def is_gpu_copy_or_fill_libnode(node, sdfg: SDFG, state: SDFGState) -> bool:
 
     if isinstance(node, CopyLibraryNode):
         return (
-            node.src_storage(state) in dtypes.GPU_KERNEL_ACCESSIBLE_STORAGES
-            or node.dst_storage(state) in dtypes.GPU_KERNEL_ACCESSIBLE_STORAGES
+            node.src_storage(state) in GPU_KERNEL_ACCESSIBLE_STORAGES
+            or node.dst_storage(state) in GPU_KERNEL_ACCESSIBLE_STORAGES
         )
     if isinstance(node, FillLibraryNode):
         for e in state.out_edges(node):
-            if e.data and e.data.data and sdfg.arrays[e.data.data].storage in dtypes.GPU_KERNEL_ACCESSIBLE_STORAGES:
+            if e.data and e.data.data and sdfg.arrays[e.data.data].storage in GPU_KERNEL_ACCESSIBLE_STORAGES:
                 return True
     return False
 

@@ -5,6 +5,7 @@ import re
 from typing import Any
 
 from dace import SDFG, SDFGState, data, dtypes, properties, subsets, symbolic
+from dace.libraries.standard.helper import ALL_GPU_SCHEDULES
 from dace.memlet import Memlet
 from dace.optionals import required
 from dace.ordered import OrderedSet
@@ -456,7 +457,7 @@ def slice_private_binding(sdfg: SDFG, uses: Uses, name: str, code: dict[int, str
     state, bound, nest, inner = found
     entry = state.entry_node(nest)
     desc = sdfg.arrays[name]
-    if entry.map.schedule in dtypes.ALL_GPU_SCHEDULES or desc.storage == dtypes.StorageType.GPU_Global:
+    if entry.map.schedule in ALL_GPU_SCHEDULES or desc.storage == dtypes.StorageType.GPU_Global:
         return None
     if any(o != 0 for o in desc.offset) or not desc.is_packed_c_strides():
         return None

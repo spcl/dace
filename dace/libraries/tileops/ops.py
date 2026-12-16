@@ -141,3 +141,9 @@ REDUCE_OPS = ("+", "*", "min", "max")
 
 #: The op codes of the ops that have one.
 UNARY_ISA_CODES = {op: spec.isa_code for op, spec in UNARY_OPS.items() if spec.isa_code is not None}
+
+
+#: Each typeclass by the name a program spells it with (``dace.int32``, ``dace.bool``).
+TYPECLASS_BY_NAME = {name.removeprefix("dace::"): t for t, name in dace.dtypes.TYPECLASS_TO_STRING.items()} | {
+    "bool": dace.dtypes.bool_
+}

@@ -55,7 +55,12 @@ from dace.codegen.targets.experimental_cuda_helpers.scope_strategies import (
 from dace.codegen.tile_kernels import expand_outside_tile_kernels
 from dace.config import Config, config_int
 from dace.frontend import operations
-from dace.libraries.standard.helper import CURRENT_STREAM_NAME, GPU_RESIDENT_STORAGES
+from dace.libraries.standard.helper import (
+    CURRENT_STREAM_NAME,
+    EXPERIMENTAL_GPU_SCHEDULES,
+    GPU_KERNEL_ACCESSIBLE_STORAGES,
+    GPU_RESIDENT_STORAGES,
+)
 from dace.libraries.standard.nodes.sync import SyncScope, has_grid_sync, sync_code
 from dace.ordered import OrderedSet
 from dace.sdfg import SDFG, ScopeSubgraphView, SDFGState, nodes
@@ -142,14 +147,14 @@ class ExperimentalCUDACodeGen(TargetCodeGenerator):
         cpu_codegen = self._dispatcher.get_generic_node_dispatcher()
         assert isinstance(cpu_codegen, CPUCodeGen)  # the generic node dispatcher is always the CPU target
         self._cpu_codegen: CPUCodeGen = cpu_codegen
-        self._dispatcher.register_map_dispatcher(dtypes.EXPERIMENTAL_GPU_SCHEDULES, self)
+        self._dispatcher.register_map_dispatcher(EXPERIMENTAL_GPU_SCHEDULES, self)
         # Claimed only so that preprocess refuses them by name
-        unemitted = [s for s in dtypes.GPU_SCHEDULES_WITHOUT_CODEGEN if s not in dtypes.EXPERIMENTAL_GPU_SCHEDULES]
+        unemitted = [s for s in dtypes.GPU_SCHEDULES_WITHOUT_CODEGEN if s not in EXPERIMENTAL_GPU_SCHEDULES]
         self._dispatcher.register_map_dispatcher(unemitted, self)
         self._dispatcher.register_node_dispatcher(self, self.node_dispatch_predicate)
         self._dispatcher.register_state_dispatcher(self, self.state_dispatch_predicate)
 
-        gpu_storage = dtypes.GPU_KERNEL_ACCESSIBLE_STORAGES
+        gpu_storage = GPU_KERNEL_ACCESSIBLE_STORAGES
         self._dispatcher.register_array_dispatcher(gpu_storage, self)
         self._dispatcher.register_array_dispatcher(dtypes.StorageType.CPU_Pinned, self)
         for storage in gpu_storage:
@@ -187,7 +192,7 @@ class ExperimentalCUDACodeGen(TargetCodeGenerator):
             if (
                 isinstance(node, nodes.MapEntry)
                 and node.map.schedule in dtypes.GPU_SCHEDULES_WITHOUT_CODEGEN
-                and node.map.schedule not in dtypes.EXPERIMENTAL_GPU_SCHEDULES
+                and node.map.schedule not in EXPERIMENTAL_GPU_SCHEDULES
             ):
                 raise NotImplementedError(f"GPU code generation does not implement {node.map.schedule} maps yet")
         # Without boilerplate every stream is the default one, ``nullptr``, so there is no context to reach it through.
@@ -265,7 +270,7 @@ class ExperimentalCUDACodeGen(TargetCodeGenerator):
     ):
         scope_entry = scope_map_entry(dfg_scope)
         schedule = scope_entry.map.schedule
-        if schedule not in dtypes.EXPERIMENTAL_GPU_SCHEDULES:
+        if schedule not in EXPERIMENTAL_GPU_SCHEDULES:
             raise NotImplementedError(f"GPU code generation does not implement {schedule} maps yet")
         if not self._in_device_code:
             if schedule != dtypes.ScheduleType.GPU_Device:
@@ -777,7 +782,7 @@ class ExperimentalCUDACodeGen(TargetCodeGenerator):
             schedule = node.consume.schedule
         elif isinstance(node, nodes.LibraryNode):
             schedule = node.schedule
-        if schedule in dtypes.EXPERIMENTAL_GPU_SCHEDULES:
+        if schedule in EXPERIMENTAL_GPU_SCHEDULES:
             return True
         if self._in_device_code:
             return True
@@ -844,7 +849,7 @@ class ExperimentalCUDACodeGen(TargetCodeGenerator):
             self._generate_NestedSDFG(sdfg, cfg, dfg, state_id, node, function_stream, callsite_stream)
         elif type(node) is nodes.Tasklet and self._in_device_code:
             self._generate_Tasklet(sdfg, cfg, dfg, state_id, node, function_stream, callsite_stream)
-        elif type(node) is nodes.MapExit and node.schedule in dtypes.EXPERIMENTAL_GPU_SCHEDULES:
+        elif type(node) is nodes.MapExit and node.schedule in EXPERIMENTAL_GPU_SCHEDULES:
             # A GPU MapExit is closed by the kernel's scope manager; suppress the CPU fallback.
             return
         else:
