@@ -9,13 +9,31 @@ import dace
 from dace import dtypes, library
 from dace.sdfg import nodes
 from dace.sdfg.scope import is_devicelevel_gpu, is_in_scope
-from dace.sdfg.state import LoopRegion, SymbolResolver
-from dace.transformation import helpers as xfh
+from dace.sdfg.state import LoopRegion, SDFGState, SymbolResolver
 from dace.transformation.helpers import get_parent_map_and_loop_scopes
 from dace.transformation.transformation import ExpandTransformation
 
 # Both legacy and experimental codegens consume this exact name for stream wiring.
 CURRENT_STREAM_NAME = "__dace_current_stream"
+
+# Schedules the experimental CUDA code generator emits.
+EXPERIMENTAL_GPU_SCHEDULES = [
+    dtypes.ScheduleType.GPU_Device,
+    dtypes.ScheduleType.GPU_ThreadBlock,
+    dtypes.ScheduleType.GPU_Warp,
+]
+
+# Every GPU schedule either CUDA code generator emits.
+ALL_GPU_SCHEDULES = list(dict.fromkeys(dtypes.GPU_SCHEDULES + EXPERIMENTAL_GPU_SCHEDULES))
+
+# Storages a GPU kernel can address. Register is deliberately absent: outside a kernel it is a CPU
+# stack array. A list, like dtypes.GPU_SCHEDULES, because the codegen dispatchers register per list.
+GPU_KERNEL_ACCESSIBLE_STORAGES = [
+    dtypes.StorageType.GPU_Global,
+    dtypes.StorageType.GPU_Shared,
+    dtypes.StorageType.CPU_Pinned,
+]
+
 
 # Register is intentionally in neither set: resolves by scope (GPU register vs. host stack slot).
 GPU_RESIDENT_STORAGES = frozenset(
@@ -95,8 +113,7 @@ def call_scratch_lifetime(
     from dace.transformation.passes.persistent_transients import persistent_size_symbols, size_symbols_at_root
 
     if any(
-        entry.schedule != dtypes.ScheduleType.Sequential
-        for entry, entry_state in xfh.get_parent_maps(parent_state, node)
+        entry.schedule != dtypes.ScheduleType.Sequential for entry, entry_state in get_parent_maps(parent_state, node)
     ):
         return dtypes.AllocationLifetime.State
     names = {str(free) for size in sizes for free in dace.symbolic.pystr_to_symbolic(size).free_symbols}
@@ -276,7 +293,7 @@ def implementation_by_schedule(node: nodes.LibraryNode) -> str:
     :param node: the library node being expanded.
     :returns: a key of the node's ``implementations``.
     """
-    if node.schedule in dtypes.ALL_GPU_SCHEDULES:
+    if node.schedule in ALL_GPU_SCHEDULES:
         name = "CUDA"
     elif node.schedule in (dtypes.ScheduleType.Sequential, dtypes.ScheduleType.Default):
         name = "pure"
@@ -347,7 +364,7 @@ def is_reentered_cpu_transfer(
     would be re-opened on every entry.
 
     Same scope walk (:func:`~dace.transformation.helpers.get_parent_map_and_loop_scopes`) as
-    :func:`~dace.transformation.auto.auto_optimize.libnode_is_sequential`, but TRIP-COUNT aware: a
+    :func:`~dace.transformation.passes.canonicalize.libnode_parallelism.libnode_is_sequential`, but TRIP-COUNT aware: a
     parallel enclosing map is always a hazard (nested parallelism), while an enclosing loop counts
     only when it is not provably short -- pinning every loop-nested transfer sequential throws
     away real parallelism around a handful of trips.
@@ -543,3 +560,22 @@ def connector_array(
     strides = [stride * step for stride, (_, _, step) in zip(desc.strides, memlet.subset)]
     sdfg.add_array(name, shape, dtype or desc.dtype, desc.storage, strides=strides)
     return shape
+
+
+def get_parent_maps(state: SDFGState, node: nodes.Node) -> list[tuple[nodes.EntryNode, SDFGState]]:
+    """
+    Returns every scope enclosing the node, innermost first, continuing through enclosing nested SDFGs.
+
+    :param state: The state of the node.
+    :param node: The node to test.
+    :return: A list of (entry node, state) tuples, as get_parent_map returns them one at a time.
+    """
+    scopes = []
+    while state is not None:
+        entry = state.entry_node(node)
+        while entry is not None:
+            scopes.append((entry, state))
+            entry = state.entry_node(entry)
+        node = state.sdfg.parent_nsdfg_node
+        state = state.sdfg.parent
+    return scopes

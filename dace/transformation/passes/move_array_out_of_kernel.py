@@ -24,6 +24,9 @@ from dace import data as dt
 from dace.codegen.python.kernel import KERNEL_STORAGES, holds_tile_ops, indexed_at_run_time
 from dace.codegen.tile_kernels import is_tile_kernel
 from dace.config import Config
+from dace.libraries.linalg.nodes.tensordot import TensorDot
+from dace.libraries.linalg.nodes.ttranspose import TensorTranspose
+from dace.libraries.standard.block_reduce import has_literal_capacity
 from dace.libraries.standard.helper import GPU_RESIDENT_STORAGES, host_storages
 from dace.libraries.standard.nodes.reduce import Reduce
 from dace.memlet import Memlet
@@ -32,7 +35,6 @@ from dace.sdfg import dealias, is_devicelevel_gpu, nodes, propagation
 from dace.sdfg.graph import MultiConnectorEdge
 from dace.sdfg.replace import replace_properties_dict
 from dace.sdfg.state import LoopRegion
-from dace.sdfg.utils import THREAD_CAPACITY, has_literal_capacity
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation import transformation
 from dace.transformation.passes.length_one_array_scalar_conversion import rewrite_code_slots
@@ -772,7 +774,7 @@ def expand_exact_operand_nodes(owner: SDFG, name: str) -> None:
     """Expand each library node with ``name`` an operand it numbers the dimensions of: the lift prefixes
     that subset with the kernel's dimensions, which a nest of the expansion takes as one slice instead."""
     for state in owner.states():
-        for node in [n for n in state.nodes() if isinstance(n, nodes.LibraryNode) and n.numbers_operand_dimensions()]:
+        for node in [n for n in state.nodes() if isinstance(n, nodes.LibraryNode) and numbers_operand_dimensions(n)]:
             if any(edge.data.data == name for edge in state.all_edges(node)):
                 node.expand(owner, state)
 
@@ -1149,3 +1151,13 @@ class MoveArrayOutOfKernel(ppl.Pass):
         if self.raise_on_unsupported:
             check_no_global_copy_in_kernel(sdfg)
         return handled or None
+
+
+#: Most elements one array may hold on a thread's stack.
+THREAD_CAPACITY = 4096
+
+
+def numbers_operand_dimensions(node: nodes.LibraryNode) -> bool:
+    """Whether ``node`` numbers the dimensions of an operand subset in properties, which a dimension prepended to the
+    subset shifts: such a node is expanded before the move."""
+    return node.operand_subsets == "exact" or isinstance(node, (TensorDot, TensorTranspose))

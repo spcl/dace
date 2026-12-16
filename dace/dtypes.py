@@ -135,23 +135,6 @@ GPU_SCHEDULES_WITHOUT_CODEGEN = [
 
 GPU_SCHEDULES = GPU_KERNEL_SCHEDULES + [ScheduleType.GPU_Chiplet] + GPU_THREAD_SCHEDULES
 
-# Schedules the experimental CUDA code generator emits.
-EXPERIMENTAL_GPU_SCHEDULES = [
-    ScheduleType.GPU_Device,
-    ScheduleType.GPU_ThreadBlock,
-    ScheduleType.GPU_Warp,
-]
-
-# Every GPU schedule either CUDA code generator emits.
-ALL_GPU_SCHEDULES = list(dict.fromkeys(GPU_SCHEDULES + EXPERIMENTAL_GPU_SCHEDULES))
-
-# Storages a GPU kernel can address. Register is deliberately absent: outside a kernel it is a CPU
-# stack array. A list, like GPU_SCHEDULES above, because the codegen dispatchers register per list.
-GPU_KERNEL_ACCESSIBLE_STORAGES = [
-    StorageType.GPU_Global,
-    StorageType.GPU_Shared,
-    StorageType.CPU_Pinned,
-]
 
 # A subset of CPU schedule types
 CPU_SCHEDULES = [
@@ -1480,8 +1463,6 @@ TYPECLASS_TO_CPP_LITERAL_SUFFIX = {
     uint64: "ULL",
 }
 
-#: Each typeclass by the name a program spells it with (``dace.int32``, ``dace.bool``).
-TYPECLASS_BY_NAME = {name.removeprefix("dace::"): t for t, name in TYPECLASS_TO_STRING.items()} | {"bool": bool_}
 
 TYPECLASS_STRINGS = [
     "int",
@@ -1724,7 +1705,7 @@ def can_access(schedule: ScheduleType, storage: StorageType):
         return True
 
     if schedule in GPU_SCHEDULES:
-        return storage in GPU_KERNEL_ACCESSIBLE_STORAGES
+        return storage in [StorageType.GPU_Global, StorageType.GPU_Shared, StorageType.CPU_Pinned]
     elif schedule in [ScheduleType.Default, ScheduleType.CPU_Multicore, ScheduleType.CPU_Persistent]:
         return storage in [
             StorageType.Default,
@@ -1845,11 +1826,6 @@ def is_gpu_array(obj: Any) -> bool:
     return False
 
 
-def is_dynamic_shared(storage: StorageType) -> bool:
-    """Check if the given storage is dynamic shared memory"""
-    return storage == StorageType.GPU_Shared and storage.dynamic is True
-
-
 def array_interface_ptr(array: Any, storage: StorageType) -> int:
     """
     If the given array implements ``__array_interface__`` (see
@@ -1876,18 +1852,3 @@ def array_interface_ptr(array: Any, storage: StorageType) -> int:
             raise
 
     return array.__array_interface__["data"][0]
-
-
-def as_typeclass(dtype: object) -> typeclass:
-    """``dtype`` as a :class:`~dace.typeclass`.
-
-    ``dace.int64`` and friends are typeclass instances at run time but are declared as array classes for
-    annotation syntax (``dace.float64[N]``), so a type checker rejects them where a typeclass is expected.
-
-    :param dtype: ``dace.int64``, ``dace.float32``, ... or any typeclass.
-    :returns: The same object.
-    :raises TypeError: If ``dtype`` is not a typeclass.
-    """
-    if not isinstance(dtype, typeclass):
-        raise TypeError(f"expected a dace typeclass, got {dtype!r}")
-    return dtype

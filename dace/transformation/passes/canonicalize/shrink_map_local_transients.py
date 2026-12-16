@@ -5,6 +5,7 @@ import re
 from typing import Any
 
 from dace import SDFG, SDFGState, data, dtypes, properties, subsets, symbolic
+from dace.libraries.standard.helper import ALL_GPU_SCHEDULES
 from dace.memlet import Memlet
 from dace.optionals import required
 from dace.ordered import OrderedSet
@@ -13,10 +14,10 @@ from dace.sdfg import nodes
 from dace.sdfg import utils as sdutil
 from dace.sdfg.scope import is_devicelevel_gpu
 from dace.sdfg.state import LoopRegion
-from dace.sdfg.utils import enclosing_loops
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation import transformation
 from dace.transformation.dataflow.redundant_array import same_extent
+from dace.transformation.passes.analysis.loop_analysis import enclosing_loops
 
 #: Storages whose buffer is a plain allocation this pass may resize.
 RESIZABLE_STORAGE: tuple[dtypes.StorageType, ...] = (
@@ -456,7 +457,7 @@ def slice_private_binding(sdfg: SDFG, uses: Uses, name: str, code: dict[int, str
     state, bound, nest, inner = found
     entry = state.entry_node(nest)
     desc = sdfg.arrays[name]
-    if entry.map.schedule in dtypes.ALL_GPU_SCHEDULES or desc.storage == dtypes.StorageType.GPU_Global:
+    if entry.map.schedule in ALL_GPU_SCHEDULES or desc.storage == dtypes.StorageType.GPU_Global:
         return None
     if any(o != 0 for o in desc.offset) or not desc.is_packed_c_strides():
         return None

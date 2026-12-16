@@ -16,7 +16,7 @@ from dace import symbolic
 from dace.codegen.common import get_gpu_backend
 from dace.libraries.standard.helper import collapse_shape_and_strides
 from dace.libraries.standard.nodes.copy import CopyLibraryNode, select_copy_implementation
-from dace.libraries.standard.nodes.copy.common import _make_expansion_sdfg, cuda2d_pitch_params
+from dace.libraries.standard.nodes.copy.common import _make_expansion_sdfg, cuda2d_pitch_params, is_dynamic_shared
 from dace.libraries.standard.nodes.fill import FillLibraryNode
 from dace.sdfg.graph import SubgraphView
 from dace.transformation.passes.gpu_specialization.helpers.gpu_helpers import is_gpu_copy_or_fill_libnode
@@ -3576,7 +3576,7 @@ def test_memory_engine_copy_shared_stays_static(implementation):
     memory planner would otherwise move it to dynamic shared memory."""
     sdfg = _make_memory_engine_copy_transpose_double(dace.float64)
     sdfg.expand_library_nodes()
-    assert dace.dtypes.is_dynamic_shared(sdfg.arrays["shmem"].storage) is False
+    assert is_dynamic_shared(sdfg.arrays["shmem"].storage) is False
     # 8 KiB of shared memory exceed this limit, so an unpinned container would become dynamic
     with (
         dace.config.set_temporary("compiler", "cuda", "implementation", value=implementation),

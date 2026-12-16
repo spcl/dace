@@ -40,7 +40,7 @@ from dace.libraries.standard.pure_components import chain, counted_loop, element
 from dace.memlet import Memlet
 from dace.optionals import required
 from dace.sdfg.scope import is_devicelevel_gpu
-from dace.transformation.auto.auto_optimize import libnode_is_sequential
+from dace.transformation.passes.canonicalize.libnode_parallelism import libnode_is_sequential
 from dace.transformation.transformation import ExpandTransformation
 
 from . import helpers

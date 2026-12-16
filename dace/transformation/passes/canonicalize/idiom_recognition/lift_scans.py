@@ -36,7 +36,6 @@ from dace.memlet import Memlet
 from dace.optionals import required
 from dace.ordered import OrderedSet
 from dace.sdfg import nodes
-from dace.sdfg import utils as sdutil
 from dace.sdfg.propagation import propagate_memlets_sdfg
 from dace.sdfg.replace import replace_in_codeblock
 from dace.sdfg.sdfg import InterstateEdge
@@ -87,6 +86,7 @@ from dace.transformation.passes.canonicalize.idiom_recognition.carried import (
     convert_updates,
 )
 from dace.transformation.passes.canonicalize.idiom_recognition.find_first import linear_chain, names_in, written_data
+from dace.transformation.passes.canonicalize.normalization.demote_non_structural_symbols import demote_symbol_to_scalar
 from dace.transformation.passes.loop_specialization import specialize_loop_under_condition
 from dace.transformation.passes.loop_to_reduce import only_read_modify_written
 from dace.transformation.passes.parallelization.parallelize_loops import (
@@ -310,7 +310,7 @@ def lift_state_scan(loop: LoopRegion, node: StateScan, found: StepSlice, target:
     sdfg = loop.sdfg
     for name in sorted(name for name in found.tables if name in sdfg.symbols):
         dtype = sdfg.symbols[name]
-        sdutil.demote_symbol_to_scalar(sdfg, name, dtype, in_scalar_name=name)
+        demote_symbol_to_scalar(sdfg, name, dtype, in_scalar_name=name)
         sdfg.add_scalar(name, dtype, transient=False)
     parent: ControlFlowRegion = loop.parent_graph
     begin = loop_analysis.get_init_assignment(loop)

@@ -37,9 +37,10 @@ from dace.sdfg.state import (
 # Re-export the supported associative ops via :class:`ScanOp`; the matcher recognises
 # the same four ops the libnode expansions cover.
 from dace.sdfg.tasklet_utils import copy_input_connector, tasklet_assignment
-from dace.sdfg.utils import data_in_edges, data_out_edges, scalar_like
+from dace.sdfg.utils import data_in_edges, data_out_edges
 from dace.symbolic import as_basic, as_expr
 from dace.transformation.passes.analysis import loop_analysis
+from dace.transformation.passes.analysis.array_facts import scalar_like
 from dace.transformation.passes.analysis.recurrence import (
     classify_subset,
     scan_update,

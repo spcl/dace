@@ -45,6 +45,7 @@ from dace.libraries.tileops.nodes import (
     TileUnop,
 )
 from dace.libraries.tileops.nodes.tile_op import TileOp
+from dace.libraries.tileops.ops import TYPECLASS_BY_NAME
 from dace.properties import CodeBlock
 from dace.sdfg import nodes
 from dace.sdfg.sdfg import interstate_bound_names
@@ -119,7 +120,7 @@ MAX_GRID_AXES = 3
 #: The dtype each sized or floating C type name spells, as ``int64_t`` does ``int64``.
 C_TYPECLASSES = {
     dtype.ctype: dtype
-    for dtype in dtypes.TYPECLASS_BY_NAME.values()
+    for dtype in TYPECLASS_BY_NAME.values()
     if dtype.ctype.endswith("_t") or dtype.ctype in ("double", "float", "bool")
 } | {
     # The C base types on the LP64 targets the backend runs on
@@ -983,9 +984,9 @@ class KernelAccesses(ast.NodeTransformer):
         # ``dace.float32(x)``, ``float32(x)`` and ``double(x)`` are the explicit conversion; a kernel has neither the
         # module nor C
         if isinstance(func, ast.Attribute) and isinstance(func.value, ast.Name) and func.value.id == "dace":
-            dtype = dtypes.TYPECLASS_BY_NAME.get(func.attr)
+            dtype = TYPECLASS_BY_NAME.get(func.attr)
         elif isinstance(func, ast.Name):
-            dtype = C_TYPECLASSES.get(func.id) or dtypes.TYPECLASS_BY_NAME.get(func.id)
+            dtype = C_TYPECLASSES.get(func.id) or TYPECLASS_BY_NAME.get(func.id)
         else:
             dtype = None
         if dtype is None or len(node.args) != 1 or node.keywords:
@@ -1163,7 +1164,7 @@ def scalar(text: str, dialect: Dialect) -> str:
             if len(node.args) != 1 or node.keywords:
                 raise CodegenError(f"Python backend: invalid dtype cast {ast.unparse(node)!r}")
             value = ast.unparse(node.args[0])
-            dtype = dtypes.TYPECLASS_BY_NAME.get(node.func.id) or C_TYPECLASSES[node.func.id]
+            dtype = TYPECLASS_BY_NAME.get(node.func.id) or C_TYPECLASSES[node.func.id]
             return ast.parse(dialect.cast(value, dtype), mode="eval").body
 
     # A C++ cast of a known int or float type (``int64_t(0)``, ``int(x)``, ``dace::float64(x)``) becomes the dialect
@@ -1173,7 +1174,7 @@ def scalar(text: str, dialect: Dialect) -> str:
         if name in C_TYPECLASSES:
             return match.group(0)
         name = name.removeprefix("dace::")
-        return f"{name}(" if name in dtypes.TYPECLASS_BY_NAME else "("
+        return f"{name}(" if name in TYPECLASS_BY_NAME else "("
 
     # Symbols are integers, so the printer spells a power of two as a shift; the cast pass then
     # gives the dialect's spelling to what is left.

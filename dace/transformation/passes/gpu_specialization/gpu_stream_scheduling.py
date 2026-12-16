@@ -11,7 +11,7 @@ from typing import Any
 import dace
 from dace import SDFG, SDFGState, data, dtypes, properties
 from dace.config import Config, config_int
-from dace.libraries.standard.helper import GPU_RESIDENT_STORAGES
+from dace.libraries.standard.helper import GPU_KERNEL_ACCESSIBLE_STORAGES, GPU_RESIDENT_STORAGES
 from dace.libraries.standard.nodes.sync import GPU_STREAM, Sync, SyncScope
 from dace.libraries.standard.nodes.sync import STREAM_CONNECTOR as SYNC_STREAM_CONNECTOR
 from dace.memlet import Memlet
@@ -84,10 +84,7 @@ def is_gpu_global_access(node, state: SDFGState) -> bool:
 
 
 def is_non_gpu_accessible(node, state: SDFGState) -> bool:
-    return (
-        isinstance(node, nodes.AccessNode)
-        and node.desc(state.parent).storage not in dtypes.GPU_KERNEL_ACCESSIBLE_STORAGES
-    )
+    return isinstance(node, nodes.AccessNode) and node.desc(state.parent).storage not in GPU_KERNEL_ACCESSIBLE_STORAGES
 
 
 def is_gpu_device_exit(node) -> bool:

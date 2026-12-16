@@ -31,6 +31,7 @@ import sympy
 
 from dace import cpf_lowering, dtypes
 from dace import symbolic as symbolic_module
+from dace.libraries.tileops.ops import TYPECLASS_BY_NAME
 from dace.symbolic import TypedConstant, serialization_symbol_dtypes, symbol, symstr
 
 #: The recorded corpus, next to this file.
@@ -44,7 +45,7 @@ def dtype_authority(typenames: dict[str, str]) -> dict[str, dtypes.typeclass]:
     """The recorded dtype names back to typeclasses, dropping names with no typeclass."""
     authority: dict[str, dtypes.typeclass] = {}
     for name, typename in typenames.items():
-        typeclass = dtypes.TYPECLASS_BY_NAME.get(typename)
+        typeclass = TYPECLASS_BY_NAME.get(typename)
         if typeclass is not None:
             authority[name] = typeclass
     return authority
@@ -71,7 +72,7 @@ def rebuild_expression(srepr: str, typenames: dict[str, str]) -> Any:
     namespace.update(vars(sympy))
     namespace.update(vars(symbolic_module))
     namespace["symbol"] = make_symbol
-    for typename, typeclass in dtypes.TYPECLASS_BY_NAME.items():
+    for typename, typeclass in TYPECLASS_BY_NAME.items():
         namespace[f"TypedConstant_{typename}"] = lambda value, found=typeclass: make_typed_constant(value, found)
     return eval(srepr, {"__builtins__": {}}, namespace)
 

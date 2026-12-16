@@ -23,10 +23,11 @@ from dace.ordered import OrderedSet
 from dace.sdfg import nodes
 from dace.sdfg.graph import MultiConnectorEdge
 from dace.sdfg.state import LoopRegion, SDFGState
-from dace.sdfg.utils import data_out_edges, enclosing_loops, value_edges
+from dace.sdfg.utils import data_out_edges, value_edges
 from dace.symbolic import as_basic, as_expr, pystr_to_symbolic
 from dace.transformation.dataflow.wcr_conversion import sole_access
 from dace.transformation.passes.analysis import loop_analysis
+from dace.transformation.passes.analysis.loop_analysis import enclosing_loops
 from dace.transformation.passes.canonicalize.annotate_loop_kinds import CONTRACTION_TYPES
 from dace.transformation.passes.canonicalize.loop_iteration_value import is_single_element, perfect_nest
 from dace.transformation.passes.canonicalize.zero_prior import ZeroStore, fold_zero_beta

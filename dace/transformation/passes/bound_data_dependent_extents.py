@@ -30,10 +30,10 @@ from dace import data as dt
 from dace.sdfg import nodes
 from dace.sdfg.sdfg import interstate_bound_names
 from dace.sdfg.state import ConditionalBlock, ControlFlowRegion, LoopRegion, SDFGState
-from dace.sdfg.utils import THREAD_CAPACITY
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation import transformation
 from dace.transformation.passes.analysis import array_facts, loop_analysis
+from dace.transformation.passes.move_array_out_of_kernel import THREAD_CAPACITY
 from dace.transformation.passes.scope_write_through import copy_map_input
 from dace.utils import prod
 

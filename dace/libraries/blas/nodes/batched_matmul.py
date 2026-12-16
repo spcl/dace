@@ -19,6 +19,7 @@ from dace.libraries.blas.blas_helpers import (
     data_in_edges,
     data_out_edges,
     dtype_to_cudadatatype,
+    folds_by_beta,
     get_gemm_opts,
     packed_unit_extent,
     to_blastype,
@@ -88,7 +89,10 @@ def shares_out_batch(node, state, sdfg) -> bool:
     :param state: The state the node lives in.
     :param sdfg: The SDFG the state belongs to.
     """
-    from dace.transformation.auto.auto_optimize import libnode_is_sequential, libnode_runs_multicore  # import cycle
+    from dace.transformation.passes.canonicalize.libnode_parallelism import (  # import cycle
+        libnode_is_sequential,
+        libnode_runs_multicore,
+    )
 
     if libnode_is_sequential(node, state, sdfg) or not libnode_runs_multicore(node):
         return False
@@ -1051,7 +1055,7 @@ class BatchedMatMul(dace.sdfg.nodes.LibraryNode):
     )
 
     def folds_onto_output(self) -> bool:
-        return self.folds_by_beta(self.beta)
+        return folds_by_beta(self.beta)
 
     beta = properties.Property(
         allow_none=False,

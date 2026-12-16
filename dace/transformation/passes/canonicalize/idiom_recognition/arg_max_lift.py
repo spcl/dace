@@ -29,11 +29,11 @@ from dace.sdfg.state import (
     SDFGState,
     is_written,
 )
-from dace.sdfg.utils import scalar_like
 from dace.subsets import as_range
 from dace.symbolic import as_expr, simplified
 from dace.transformation.dataflow.wcr_conversion import AugAssignToWCR
 from dace.transformation.passes.analysis import loop_analysis
+from dace.transformation.passes.analysis.array_facts import scalar_like
 from dace.transformation.passes.analysis.recurrence import (
     GUARDED_FOLDS,
     MIRRORED_CMP,

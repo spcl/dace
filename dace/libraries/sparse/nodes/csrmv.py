@@ -6,6 +6,7 @@ from dace import memlet as mm
 from dace.libraries.blas.blas_helpers import (
     check_access,
     connector_sdfg,
+    folds_by_beta,
     operand,
     to_blastype,
     to_cublas_computetype,
@@ -434,7 +435,7 @@ class CSRMV(dace.sdfg.nodes.LibraryNode):
     )
 
     def folds_onto_output(self) -> bool:
-        return self.folds_by_beta(self.beta)
+        return folds_by_beta(self.beta)
 
     beta = properties.Property(
         allow_none=False,

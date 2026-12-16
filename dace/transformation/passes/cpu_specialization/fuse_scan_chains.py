@@ -35,7 +35,7 @@ from dace.libraries.standard.nodes.scan import (
 from dace.sdfg import nodes
 from dace.sdfg.tasklet_utils import tasklet_assignment
 from dace.transformation import pass_pipeline as ppl
-from dace.transformation.auto.auto_optimize import libnode_is_sequential
+from dace.transformation.passes.canonicalize.libnode_parallelism import libnode_is_sequential
 
 #: The scan operations the fused tasklet supports, by the name ``blocked_scan_body`` takes.
 OPERATIONS = {ScanOp.SUM: "sum", ScanOp.PRODUCT: "product", ScanOp.MIN: "min", ScanOp.MAX: "max"}

@@ -32,12 +32,12 @@ from typing import Any
 from dace import SDFG, nodes, properties, symbolic
 from dace.sdfg import propagation
 from dace.sdfg.state import AbstractControlFlowRegion, ControlFlowBlock, ControlFlowRegion, LoopRegion, SDFGState
-from dace.transformation import helpers as xfh
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation import transformation
 from dace.transformation.dataflow.map_expansion import MapExpansion
 from dace.transformation.dataflow.map_for_loop import MapToForLoop
 from dace.transformation.interstate import move_loop_into_map as mlim
+from dace.transformation.passes.cpu_specialization.chunk_stream_compaction import inside_map
 from dace.transformation.passes.cpu_specialization.demote_level_maps import inline_into
 from dace.transformation.passes.minimize_access_strides import score_indexed_strides, score_to_float
 
@@ -200,7 +200,7 @@ class InterchangeLoopsIntoLaneMaps(ppl.Pass):
         return []
 
     def try_loop(self, loop: LoopRegion) -> bool:
-        if loop.loop_variable is None or xfh.inside_map(loop.sdfg):
+        if loop.loop_variable is None or inside_map(loop.sdfg):
             return False
         if not iterator_indexes(loop):
             return False

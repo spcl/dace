@@ -16,6 +16,8 @@ placement, which is the part that goes silently wrong rather than loudly broken.
 import copy
 from collections.abc import Callable
 
+import sympy
+
 from dace import SDFG, data, dtypes, library, nodes, subsets, symbolic
 from dace.codegen.common import sym2cpp
 from dace.libraries.standard.helper import auto_dispatch, connector_array, implementation_by_schedule
@@ -25,7 +27,7 @@ from dace.sdfg.propagation import propagate_memlets_state
 from dace.sdfg.replace import replace_dict
 from dace.sdfg.sdfg import interstate_bound_names
 from dace.sdfg.state import SDFGState, SymbolResolver
-from dace.sdfg.utils import get_last_view_node, has_literal_capacity
+from dace.sdfg.utils import get_last_view_node
 from dace.symbolic import as_basic
 from dace.transformation.helpers import get_internal_scopes, get_parent_map_and_loop_scopes, scope_tree_recursive
 from dace.transformation.transformation import ExpandTransformation
@@ -671,3 +673,8 @@ def in_kernel_block_or(fallback: type) -> type:
 
     ExpandBlockOr.__name__ = ExpandBlockOr.__qualname__ = f"{fallback.__name__}BlockOr"
     return library.expansion(ExpandBlockOr)
+
+
+def has_literal_capacity(desc: data.Data) -> bool:
+    """A symbolic shape in a literal ``total_size``: every iteration fits what is allocated once."""
+    return bool(desc.free_symbols) and not sympy.sympify(desc.total_size).free_symbols

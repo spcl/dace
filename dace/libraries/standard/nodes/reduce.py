@@ -924,7 +924,7 @@ class ExpandReduceOpenMP(pm.ExpandTransformation):
 
         # SCOPE decides the shape, not ``node.schedule``: that is storage-derived, so a Reduce nested
         # in a parallel map arrives carrying ``CPU_Multicore``. A re-entered node opens no region.
-        from dace.transformation.auto.auto_optimize import libnode_is_sequential
+        from dace.transformation.passes.canonicalize.libnode_parallelism import libnode_is_sequential
 
         reentered = libnode_is_sequential(node, state, sdfg)
         parallel_outputs = outer_loops and not reentered

@@ -5,9 +5,9 @@ import numpy as np
 import sympy
 
 import dace
+from dace.libraries.standard.block_reduce import has_literal_capacity
 from dace.properties import CodeBlock
 from dace.sdfg.state import ConditionalBlock, ControlFlowRegion, LoopRegion
-from dace.sdfg.utils import has_literal_capacity
 from dace.transformation.passes.bound_data_dependent_extents import (
     BoundDataDependentExtents,
     element_range,

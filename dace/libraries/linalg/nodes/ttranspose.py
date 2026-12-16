@@ -12,6 +12,7 @@ from dace import cpf_lowering, dtypes, library, nodes, properties, symbolic
 from dace.codegen.common import global_code_id, sym2cpp
 from dace.data import core as datacore
 from dace.libraries.blas import blas_helpers
+from dace.libraries.blas.blas_helpers import folds_by_beta
 from dace.libraries.linalg import environments
 from dace.libraries.standard import block_reduce
 from dace.libraries.standard.block_reduce import BLOCK_COLLECTIVE_THREADS
@@ -633,9 +634,6 @@ class TensorTranspose(nodes.LibraryNode):
     inp_dims = properties.ListProperty(element_type=int, allow_none=True, default=None, category="Semantics")
     out_dims = properties.ListProperty(element_type=int, allow_none=True, default=None, category="Semantics")
 
-    def numbers_operand_dimensions(self) -> bool:
-        return True
-
     def rebind_operand(self, connector: str, dims: list[int]) -> None:
         if connector == "_inp_tensor":
             self.inp_dims = dims
@@ -643,7 +641,7 @@ class TensorTranspose(nodes.LibraryNode):
             self.out_dims = dims
 
     def folds_onto_output(self) -> bool:
-        return self.folds_by_beta(self.beta)
+        return folds_by_beta(self.beta)
 
     beta = properties.Property(dtype=Number, default=0, category="Semantics", desc="Output tensor scaling factor")
 

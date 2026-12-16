@@ -45,12 +45,13 @@ from dace.sdfg.state import (
 )
 from dace.sdfg.symbol_repo import bound_names
 from dace.sdfg.type_inference import infer_expr_type
-from dace.sdfg.utils import data_in_edges, innermost_loop
+from dace.sdfg.utils import data_in_edges
 from dace.symbolic import as_basic
 from dace.transformation import helpers
 from dace.transformation import transformation as xf
 from dace.transformation.dataflow.wcr_conversion import wcr_operator
 from dace.transformation.passes.analysis import array_facts, canon_stats, loop_analysis, smt_dependence
+from dace.transformation.passes.analysis.loop_analysis import innermost_loop
 from dace.transformation.passes.parallelization.facts import SolverFacts
 from dace.transformation.passes.scalar_fission import subsets_cover
 

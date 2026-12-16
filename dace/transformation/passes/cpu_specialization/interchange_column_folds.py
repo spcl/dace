@@ -41,6 +41,7 @@ from dace.transformation import pass_pipeline as ppl
 from dace.transformation.dataflow.map_fission import MapFission
 from dace.transformation.interstate import map_loop_interchange as mli
 from dace.transformation.passes.analysis import loop_analysis
+from dace.transformation.passes.analysis.loop_analysis import upward_exposed_reads
 
 
 def loop_states(loop: LoopRegion) -> list[SDFGState]:
@@ -92,7 +93,7 @@ def carriers(body: SDFG, init: SDFGState, loop: LoopRegion) -> list[str] | None:
         users = [s for s in states if any(n.data == name for n in s.data_nodes())]
         in_loop = bool(users) or name in read_by_code
         from_init = in_loop and any(n.data == name for n in init.data_nodes())
-        along = len(users) > 1 or (len(users) == 1 and name in sdutil.upward_exposed_reads(users[0]))
+        along = len(users) > 1 or (len(users) == 1 and name in upward_exposed_reads(users[0]))
         if from_init or along:
             if desc.total_size != 1:
                 return None

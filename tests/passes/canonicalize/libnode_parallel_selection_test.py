@@ -1,12 +1,12 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
 """The CPU library-node parallel-lowering rule in
-:func:`~dace.transformation.auto.auto_optimize.apply_cpu_library_parallelism`, both halves of it.
+:func:`~dace.transformation.passes.canonicalize.libnode_parallelism.apply_cpu_library_parallelism`, both halves of it.
 
 A library node opens its own OpenMP region only when nothing re-enters it
-(:func:`~dace.transformation.auto.auto_optimize.libnode_is_sequential`) AND its own schedule would
-run as an OpenMP team (:func:`~dace.transformation.auto.auto_optimize.libnode_runs_multicore`) AND
+(:func:`~dace.transformation.passes.canonicalize.libnode_parallelism.libnode_is_sequential`) AND its own schedule would
+run as an OpenMP team (:func:`~dace.transformation.passes.canonicalize.libnode_parallelism.libnode_runs_multicore`) AND
 it carries enough work to pay for the region
-(:func:`~dace.transformation.auto.auto_optimize.libnode_work_is_below_break_even`). The scope half
+(:func:`~dace.transformation.passes.canonicalize.libnode_parallelism.libnode_work_is_below_break_even`). The scope half
 is covered by ``canonicalize_finalize_nested_sdfg_schedule_test``; the two halves below are the ones
 that decide a TOP-LEVEL node, where the scope half alone says "parallel".
 
@@ -21,7 +21,7 @@ import dace
 from dace import dtypes
 from dace.libraries.standard.nodes.reduce import Reduce
 from dace.libraries.standard.nodes.scan import INPUT_CONNECTOR_NAME, OUTPUT_CONNECTOR_NAME, Scan, ScanOp
-from dace.transformation.auto.auto_optimize import apply_cpu_library_parallelism
+from dace.transformation.passes.canonicalize.libnode_parallelism import apply_cpu_library_parallelism
 
 THRESHOLD = 256
 

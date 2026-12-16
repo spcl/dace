@@ -21,20 +21,18 @@ from dace.libraries.blas.nodes.matmul import MatMul, _get_matmul_operands, _matr
 from dace.libraries.fft.environments import fftw3
 from dace.libraries.linalg.nodes.ttranspose import TensorTranspose
 from dace.libraries.standard.block_reduce import in_kernel_block_implementation, release_kernel_block_size
+from dace.libraries.standard.helper import GPU_KERNEL_ACCESSIBLE_STORAGES
 from dace.libraries.standard.nodes.scan import Scan
 from dace.libraries.standard.nodes.symmetrize import Symmetrize
 from dace.ordered import OrderedSet
 from dace.sdfg import infer_types, nodes
 from dace.sdfg.scope import is_devicelevel_gpu
 from dace.sdfg.state import ConditionalBlock, SDFGState
-from dace.sdfg.utils import enclosing_loops
 from dace.subsets import as_range
 from dace.transformation import helpers as xfh
 from dace.transformation.auto.auto_optimize import (
-    apply_cpu_library_parallelism,
     apply_gpu_storage,
     find_fast_library,
-    libnode_is_sequential,
     make_transients_persistent,
     move_small_arrays_to_stack,
     set_fast_implementations,
@@ -42,9 +40,14 @@ from dace.transformation.auto.auto_optimize import (
 from dace.transformation.dataflow import OTFMapFusion, RedundantArray, RedundantSecondArray
 from dace.transformation.helpers import get_parent_map_and_loop_scopes
 from dace.transformation.interstate import InlineSDFG
+from dace.transformation.passes.analysis.loop_analysis import enclosing_loops
 from dace.transformation.passes.bound_data_dependent_extents import BoundDataDependentExtents
 from dace.transformation.passes.canonicalize.beta_fold import BetaFold
 from dace.transformation.passes.canonicalize.hoist_loop_range_calls import HoistLoopRangeCalls
+from dace.transformation.passes.canonicalize.libnode_parallelism import (
+    apply_cpu_library_parallelism,
+    libnode_is_sequential,
+)
 from dace.transformation.passes.canonicalize.merge_duplicate_reads import MergeDuplicateReads
 from dace.transformation.passes.canonicalize.move_loop_into_map_gated import MoveLoopIntoMapGated
 from dace.transformation.passes.canonicalize.pipeline import DeadStateEliminationEverywhere, run_structural_cleanup
@@ -210,7 +213,7 @@ def libnode_on_host(node: nodes.LibraryNode, state: SDFGState, sdfg: SDFG) -> bo
     return (
         bool(operands)
         and node.schedule not in dtypes.GPU_SCHEDULES
-        and all(state.sdfg.arrays[name].storage not in dtypes.GPU_KERNEL_ACCESSIBLE_STORAGES for name in operands)
+        and all(state.sdfg.arrays[name].storage not in GPU_KERNEL_ACCESSIBLE_STORAGES for name in operands)
         and not libnode_is_device_code(node, state, sdfg)
     )
 

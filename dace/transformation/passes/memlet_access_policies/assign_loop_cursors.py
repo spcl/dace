@@ -42,11 +42,11 @@ from dace.sdfg.graph import MultiConnectorEdge
 from dace.sdfg.memlet_access_policies import LoopCursor
 from dace.sdfg.scope import is_devicelevel_gpu
 from dace.sdfg.state import LoopRegion
-from dace.sdfg.utils import enclosing_loops
 from dace.subsets import Range
 from dace.transformation import gpu_helpers, transformation
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation.passes.analysis import loop_analysis
+from dace.transformation.passes.analysis.loop_analysis import enclosing_loops
 from dace.transformation.passes.memlet_access_policies.helpers import (
     GlobalPath,
     base_offset,

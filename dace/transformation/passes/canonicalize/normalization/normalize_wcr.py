@@ -15,13 +15,14 @@ from dace.frontend.operations import detect_reduction_type
 from dace.memlet import Memlet
 from dace.sdfg import nodes
 from dace.sdfg.state import ConditionalBlock, ControlFlowRegion, LoopRegion
-from dace.sdfg.utils import enclosing_loops, scalar_like
 from dace.symbolic import symbol
 from dace.transformation import helpers as xfh
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation import transformation
 from dace.transformation.dataflow.wcr_conversion import wcr_operator
 from dace.transformation.passes.analysis import scopes
+from dace.transformation.passes.analysis.array_facts import scalar_like
+from dace.transformation.passes.analysis.loop_analysis import enclosing_loops
 from dace.transformation.passes.analysis.recurrence import fold_identity
 from dace.transformation.passes.privatize_scatter_reduction import is_data_dependent_scatter_sink
 

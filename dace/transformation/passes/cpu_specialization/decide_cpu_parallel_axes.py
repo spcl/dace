@@ -54,10 +54,8 @@ from dace.libraries.standard.nodes.copy import CopyLibraryNode
 from dace.libraries.standard.nodes.fill import FillLibraryNode
 from dace.sdfg import nodes
 from dace.sdfg.state import ConditionalBlock, ControlFlowRegion, LoopRegion, SDFGState, SymbolResolver
-from dace.sdfg.utils import innermost_loop
 from dace.symbolic_facts import SMALL_CONSTANT_EXTENT, prove
 from dace.transformation import pass_pipeline as ppl
-from dace.transformation.auto.auto_optimize import libnode_reads_data_segment
 from dace.transformation.dataflow import MapCollapse, MapDimShuffle, MapExpansion, StripMining
 from dace.transformation.dataflow.wcr_conversion import enclosing_map_ranges, outer_maps_vary_index
 from dace.transformation.helpers import (
@@ -67,6 +65,7 @@ from dace.transformation.helpers import (
     small_map_axes,
 )
 from dace.transformation.passes.analysis import loop_analysis
+from dace.transformation.passes.analysis.loop_analysis import innermost_loop
 from dace.transformation.passes.analysis.owner_axes import (
     injective_scatter_params,
     injective_scatters,
@@ -74,6 +73,10 @@ from dace.transformation.passes.analysis.owner_axes import (
     reduction_output_params,
 )
 from dace.transformation.passes.canonicalize.annotate_loop_kinds import parallel_hint
+from dace.transformation.passes.canonicalize.libnode_parallelism import (
+    libnode_reads_data_segment,
+    serial_on_loop_reentry,
+)
 from dace.transformation.passes.canonicalize.supply_num_threads import SupplyNumThreads
 from dace.transformation.passes.cpu_specialization.machine import ITERATIONS_PER_THREAD, topology
 from dace.transformation.passes.loop_specialization import version_block
@@ -917,7 +920,7 @@ class DecideCpuParallelAxes(ppl.Pass):
             elif isinstance(node, nodes.LibraryNode):
                 # A node whose work per entry is the chunk an enclosing loop hands it (FindFirst) opts out of
                 # the loop half of the re-entry rule; an enclosing parallel map still serializes it.
-                loop_reentry = node.serial_on_loop_reentry
+                loop_reentry = serial_on_loop_reentry(node)
                 if node.schedule in CPU_PARALLEL_SCHEDULES and (
                     in_parallel or (loop_reentry and self.loop_serializes(state, node))
                 ):

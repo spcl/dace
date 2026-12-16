@@ -13,6 +13,7 @@ import sympy
 import dace
 from dace import SDFG, properties, subsets, symbolic
 from dace import graphlib as nx
+from dace.libraries.tileops.ops import TYPECLASS_BY_NAME
 from dace.ordered import OrderedSet
 from dace.sdfg import utils as sdutil
 from dace.sdfg.nodes import CodeBlock
@@ -888,9 +889,7 @@ class SplitTasklets(ppl.Pass):
                 if k not in sdfg.symbols:
                     symexpr = dace.symbolic.SymExpr(v)
                     cast_dtype = (
-                        dace.dtypes.TYPECLASS_BY_NAME.get(symexpr.func.__name__)
-                        if isinstance(symexpr, sympy.Basic)
-                        else None
+                        TYPECLASS_BY_NAME.get(symexpr.func.__name__) if isinstance(symexpr, sympy.Basic) else None
                     )
                     if cast_dtype is not None:
                         if cast_dtype in dace.dtypes.INTEGER_TYPES:

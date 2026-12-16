@@ -7,6 +7,7 @@ import dace
 from dace.properties import CodeBlock
 from dace.sdfg import utils as sdutil
 from dace.sdfg.state import ConditionalBlock, ControlFlowRegion
+from dace.transformation.passes.canonicalize.require_structured_control_flow import require_structured_control_flow
 
 
 def branch_on_interstate_edges_sdfg() -> dace.SDFG:
@@ -55,7 +56,7 @@ def test_requiring_structured_control_flow_names_the_consumer_and_the_offending_
     sut = branch_on_interstate_edges_sdfg()
 
     with pytest.raises(NotImplementedError, match=r"MyPass requires structured control flow.*\['guard'\]"):
-        sdutil.require_structured_control_flow(sut, "MyPass")
+        require_structured_control_flow(sut, "MyPass")
 
 
 if __name__ == "__main__":

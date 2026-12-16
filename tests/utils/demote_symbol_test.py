@@ -1,9 +1,10 @@
+# Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
 import numpy as np
 import pytest
 import sympy
 
 import dace
-import dace.sdfg.utils as sdutil
+from dace.transformation.passes.canonicalize.normalization.demote_non_structural_symbols import demote_symbol_to_scalar
 
 N = dace.symbol("N")
 
@@ -103,7 +104,7 @@ def test_single_edge(input: tuple[int, str, str, int]):
     sdfgA = make_sdfg(input[1], input[2])
     sdfgB = make_sdfg(input[1], input[2])
     sdfgA.name = f"pattern_{input[0]}_original"
-    sdutil.demote_symbol_to_scalar(sdfgB, "_if_cond_44", dace.float64)
+    demote_symbol_to_scalar(sdfgB, "_if_cond_44", dace.float64)
     sdfgB.name = f"pattern_{input[0]}_demoted"
 
     tasklets = set()
@@ -136,7 +137,7 @@ def test_complex_expr_and_connector_names():
     sdfgA = make_type2_sdfg()
     sdfgB = make_type2_sdfg()
     sdfgA.name = "pattern_type2_original"
-    sdutil.demote_symbol_to_scalar(sdfgB, "_if_cond_1", dace.float64)
+    demote_symbol_to_scalar(sdfgB, "_if_cond_1", dace.float64)
     sdfgB.name = "pattern_type2_demoted"
 
     tasklets = set()
@@ -154,12 +155,6 @@ def test_complex_expr_and_connector_names():
     )
     for arr_name in ["rlmin", "rlmax", "za", "zqx"]:
         assert arr_name not in func_and_sym_names
-
-
-if __name__ == "__main__":
-    for iset in input_sets:
-        test_single_edge(iset)
-    test_complex_expr_and_connector_names()
 
 
 def test_a_cpp_guard_tasklet_reading_the_symbol_is_rewritten():
@@ -184,7 +179,7 @@ def test_a_cpp_guard_tasklet_reading_the_symbol_is_rewritten():
         "check_assumption", {}, {}, "if (guard_count > 0) { std::abort(); }", language=dace.dtypes.Language.CPP
     )
 
-    sdutil.demote_symbol_to_scalar(sdfg, "guard_count", dace.int64, None)
+    demote_symbol_to_scalar(sdfg, "guard_count", dace.int64, None)
 
     assert "guard_count" not in sdfg.symbols, "the symbol is gone from the SDFG"
     assert "guard_count" in sdfg.arrays, "and is now a scalar"
@@ -267,7 +262,7 @@ def run_branch(sdfg: dace.SDFG, flag: int) -> float:
 def test_two_branches_assigning_a_symbol_into_one_state_each_keep_their_own_value():
     sdfg, start, use = branches_joining_at_use("two_assigning_branches", {}, {"s": "Y[0]"})
 
-    sdutil.demote_symbol_to_scalar(sdfg, "s", dace.float64)
+    demote_symbol_to_scalar(sdfg, "s", dace.float64)
 
     assert writes_per_path(sdfg, start, use, "s") == [1, 1], "each branch must run exactly its own write"
     assert stacked_writes(sdfg, "s") == [], "no write may run right after another write of the same scalar"
@@ -277,7 +272,7 @@ def test_two_branches_assigning_a_symbol_into_one_state_each_keep_their_own_valu
 def test_a_non_assigning_branch_into_the_same_state_does_not_run_the_other_branch_write():
     sdfg, start, use = branches_joining_at_use("one_assigning_branch", {"s": "Y[0]"}, {})
 
-    sdutil.demote_symbol_to_scalar(sdfg, "s", dace.float64)
+    demote_symbol_to_scalar(sdfg, "s", dace.float64)
 
     assert writes_per_path(sdfg, start, use, "s") == [1, 1], "each branch must run exactly its own write"
     assert stacked_writes(sdfg, "s") == []
@@ -300,7 +295,7 @@ def test_a_write_on_a_back_edge_into_the_start_block_does_not_run_on_entry():
     sink = done.add_tasklet("read", {}, {"res"}, "res = s")
     done.add_edge(sink, "res", done.add_access("out"), None, dace.Memlet("out[0]"))
 
-    sdutil.demote_symbol_to_scalar(sdfg, "s", dace.float64)
+    demote_symbol_to_scalar(sdfg, "s", dace.float64)
 
     assert sdfg.start_block is head, "entering the SDFG must not run the back edge write (X[i - 1] at i = 0)"
     assert writes_per_path(sdfg, body, head, "s") == [1], "the back edge runs its write exactly once"
@@ -318,7 +313,7 @@ def test_an_assigning_edge_between_regions_holding_no_state_gets_its_own_write_s
     sdfg.add_node(after)
     sdfg.add_edge(before, after, dace.InterstateEdge(assignments={"s": "X[0]"}))
 
-    sdutil.demote_symbol_to_scalar(sdfg, "s", dace.float64)
+    demote_symbol_to_scalar(sdfg, "s", dace.float64)
 
     write_state = sdfg.successors(before)
     assert len(write_state) == 1 and isinstance(write_state[0], dace.SDFGState)
@@ -326,3 +321,15 @@ def test_an_assigning_edge_between_regions_holding_no_state_gets_its_own_write_s
     assert writes_scalar(write_state[0], "s")
     assert "s" not in sdfg.symbols and "s" in sdfg.arrays
     assert all("s" not in edge.data.assignments for edge in sdfg.edges())
+
+
+if __name__ == "__main__":
+    for iset in input_sets:
+        test_single_edge(iset)
+    test_complex_expr_and_connector_names()
+    test_a_cpp_guard_tasklet_reading_the_symbol_is_rewritten()
+    test_tasklet_assigns_name_reads_the_statements_not_the_source_text()
+    test_two_branches_assigning_a_symbol_into_one_state_each_keep_their_own_value()
+    test_a_non_assigning_branch_into_the_same_state_does_not_run_the_other_branch_write()
+    test_a_write_on_a_back_edge_into_the_start_block_does_not_run_on_entry()
+    test_an_assigning_edge_between_regions_holding_no_state_gets_its_own_write_state()

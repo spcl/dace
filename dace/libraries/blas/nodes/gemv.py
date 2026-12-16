@@ -11,6 +11,7 @@ from dace.codegen.common import sym2cpp
 from dace.frontend.common import op_repository as oprepo
 from dace.libraries import hip_dialect
 from dace.libraries.blas import blas_helpers, block, environments
+from dace.libraries.blas.blas_helpers import folds_by_beta
 from dace.libraries.blas.nodes.gemm import _cast_to_dtype_str, _is_complex
 from dace.libraries.blas.nodes.matmul import _get_matmul_operands, _matrix_operand
 from dace.libraries.standard.environments.cuda import CUDA
@@ -508,7 +509,7 @@ class Gemv(dace.sdfg.nodes.LibraryNode):
     alpha = properties.SymbolicProperty(allow_none=False, default=1, category="Semantics")
 
     def folds_onto_output(self) -> bool:
-        return self.folds_by_beta(self.beta)
+        return folds_by_beta(self.beta)
 
     beta = properties.SymbolicProperty(allow_none=False, default=0, category="Semantics")
 

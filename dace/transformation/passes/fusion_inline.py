@@ -1,16 +1,26 @@
-# Copyright 2019-2022 ETH Zurich and the DaCe authors. All rights reserved.
+# Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
 """
 Contains implementations of SDFG inlining and state fusion passes.
 """
 
+import time
 from dataclasses import dataclass
 from typing import Any
 
-from dace import SDFG, properties
+from dace import SDFG, config, properties
 from dace.sdfg import nodes
 from dace.sdfg.sdfg import memoize_facts
-from dace.sdfg.state import ConditionalBlock, FunctionCallRegion, LoopRegion, NamedRegion, UnstructuredControlFlow
-from dace.sdfg.utils import fuse_states, inline_control_flow_regions, inline_sdfgs
+from dace.sdfg.state import (
+    ConditionalBlock,
+    ControlFlowBlock,
+    ControlFlowRegion,
+    FunctionCallRegion,
+    LoopRegion,
+    NamedRegion,
+    SDFGState,
+    UnstructuredControlFlow,
+)
+from dace.sdfg.utils import inline_control_flow_regions, inline_sdfgs
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation.transformation import explicit_cf_compatible
 
@@ -244,3 +254,112 @@ class FixNestedSDFGReferences(ppl.Pass):
 
     def report(self, pass_retval: int) -> str:
         return f"Fixed {pass_retval} nested SDFG references."
+
+
+def refusals_after_fusion(
+    cfg: ControlFlowRegion, refused: set, first: ControlFlowBlock, second: ControlFlowBlock
+) -> set:
+    """The refused block pairs of ``cfg`` that still hold after fusing ``first`` and ``second``: a refusal reads the
+    pair, the edges around it and data fusing leaves alone, so only the two blocks and their neighbours lose theirs."""
+    touched = {first, second}
+    for block in (first, second):
+        if block in cfg._nodes:
+            touched.update(cfg.predecessors(block), cfg.successors(block))
+    return {pair for pair in refused if pair[0] not in touched and pair[1] not in touched}
+
+
+def fuse_states(
+    sdfg: SDFG,
+    permissive: bool = False,
+    progress: bool = None,
+    aggressive_merges: bool = False,
+    order_array_seeds: bool = False,
+) -> int:
+    """
+    Fuses all possible states of an SDFG (and all sub-SDFGs) using an optimized
+    routine that uses the structure of the StateFusionExtended transformation.
+
+    :param sdfg: The SDFG to transform.
+    :param permissive: If True, operates in permissive mode, which ignores some
+                       race condition checks.
+    :param progress: If True, prints out a progress bar of fusion (may be
+                     inaccurate, requires ``tqdm``). If None, prints out
+                     progress if over 5 seconds have passed. If False, never
+                     shows progress bar.
+    :return: The total number of states fused.
+    """
+    from dace.transformation.interstate import BlockFusion, StateFusionExtended  # Avoid import loop
+
+    if progress is None and not config.Config.get_bool("progress"):
+        progress = False
+
+    if progress is True or progress is None:
+        try:
+            from tqdm import tqdm
+        except ImportError:
+            tqdm = None
+
+    counter = 0
+    if progress is True or progress is None:
+        fusible_states = 0
+        for cfg in sdfg.all_control_flow_regions():
+            fusible_states += cfg.number_of_edges()
+
+    if progress is True:
+        pbar = tqdm(total=fusible_states, desc="Fusing states")
+
+    start = time.time()
+
+    # One instance, reused: ``setup_match(..., override=True)`` overwrites all a probe reads
+    sf = StateFusionExtended()
+    sf.aggressive_merges = aggressive_merges
+    sf.order_array_seeds = order_array_seeds
+    for sd in sdfg.all_sdfgs_recursive():
+        for cfg in sd.all_control_flow_regions():
+            # Fusing states changes neither the regions nor the symbols the facts of a state are derived from. A fused
+            # state inherits the verdicts on its parts: both had no side effect and a fusible shape.
+            sf.region_facts = {}
+            sf.side_effect_cache = {}
+            sf.shape_cache = {}
+            # Pairs refused in an earlier sweep, see ``refusals_after_fusion``.
+            refused = set()
+            while True:
+                edges = list(cfg.nx.edges)
+                applied = 0
+                skip_nodes = set()
+                for u, v in edges:
+                    if progress is None and tqdm is not None and (time.time() - start) > 5:
+                        progress = True
+                        pbar = tqdm(total=fusible_states, desc="Fusing states", initial=counter)
+
+                    if u in skip_nodes or v in skip_nodes or (u, v) in refused:
+                        continue
+
+                    if isinstance(u, SDFGState) and isinstance(v, SDFGState):
+                        candidate = {StateFusionExtended.first_state: u, StateFusionExtended.second_state: v}
+                        sf.setup_match(cfg, cfg.cfg_id, -1, candidate, 0, override=True)
+                        fusible = sf.can_be_applied(cfg, 0, sd, permissive=permissive)
+                        if fusible:
+                            sf.fuse(cfg, sd)
+                    else:
+                        candidate = {BlockFusion.first_block: u, BlockFusion.second_block: v}
+                        bf = BlockFusion()
+                        bf.setup_match(cfg, cfg.cfg_id, -1, candidate, 0, override=True)
+                        fusible = bf.can_be_applied(cfg, 0, sd, permissive=permissive)
+                        if fusible:
+                            bf.apply(cfg, sd)
+                    if not fusible:
+                        refused.add((u, v))
+                        continue
+                    applied += 1
+                    counter += 1
+                    if progress:
+                        pbar.update(1)
+                    skip_nodes.add(u)
+                    skip_nodes.add(v)
+                    refused = refusals_after_fusion(cfg, refused, u, v)
+                if applied == 0:
+                    break
+    if progress:
+        pbar.close()
+    return counter

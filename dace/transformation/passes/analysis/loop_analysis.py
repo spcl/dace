@@ -15,7 +15,7 @@ from dace import dtypes, subsets, symbolic
 from dace.frontend.python import astutils
 from dace.ordered import OrderedSet
 from dace.sdfg import nodes
-from dace.sdfg.sdfg import interstate_bound_names
+from dace.sdfg.sdfg import SDFG, interstate_bound_names
 from dace.sdfg.state import (
     AbstractControlFlowRegion,
     BreakBlock,
@@ -28,14 +28,9 @@ from dace.sdfg.state import (
     SDFGState,
     is_written,
 )
-from dace.sdfg.utils import enclosing_loops
 
 if TYPE_CHECKING:
-    # Import-time only: ``dace.sdfg.state`` reaches back into this module (LoopRegion.new_symbols does
-    # the import inside the function body, "avoid cyclic import"), so importing the SDFG class here at
-    # module scope would close that cycle from the other side.
     from dace.properties import CodeBlock
-    from dace.sdfg.sdfg import SDFG
 
 
 def loop_header_signature(loop: LoopRegion) -> str:
@@ -364,7 +359,7 @@ def get_loop_end(loop: LoopRegion) -> symbolic.SymbolicType | None:
     return end
 
 
-def range_holds(loop: LoopRegion, bounds: tuple, sdfg: "dace.SDFG", facts: symbolic.Facts | None = None) -> bool:
+def range_holds(loop: LoopRegion, bounds: tuple, sdfg: "SDFG", facts: symbolic.Facts | None = None) -> bool:
     """
     Whether the ``(start, end, step)`` of ``loop`` describe its iterator in every iteration: nothing in the loop changes
     them, and ``end`` is an integer limit reached in the direction of ``step``. A bound may read integer containers the
@@ -868,4 +863,59 @@ def read_outside(sdfg: "SDFG", region: ControlFlowRegion, symbols: set[str], con
         elif isinstance(block, ConditionalBlock):
             if any(c is not None and {str(s) for s in c.get_free_symbols()} & symbols for c, _ in block.branches):
                 return True
+    return False
+
+
+def enclosing_loops(
+    block: ControlFlowBlock, stop: ControlFlowRegion | None = None, across_nested: bool = False
+) -> list[LoopRegion]:
+    """The loops enclosing ``block``, innermost first: those of its own SDFG, or also those around the nested SDFG
+    nodes holding it with ``across_nested``. The walk ends below ``stop`` when given."""
+    found: list[LoopRegion] = []
+    region = block.parent_graph
+    while region is not None and region is not stop:
+        if isinstance(region, LoopRegion):
+            found.append(region)
+        if isinstance(region, SDFG):
+            region = region.parent.parent_graph if across_nested and region.parent is not None else None
+        else:
+            region = region.parent_graph
+    return found
+
+
+def innermost_loop(block: ControlFlowBlock, across_nested: bool = False) -> LoopRegion | None:
+    """The loop directly enclosing ``block`` (see :func:`enclosing_loops`), or ``None``."""
+    loops = enclosing_loops(block, across_nested=across_nested)
+    return loops[0] if loops else None
+
+
+def upward_exposed_reads(st: SDFGState) -> set:
+    """Containers ``st`` reads before writing -- the only reads repetition can change.
+
+    An ordering edge carries no data, but it does order: a read node that a writer of the same container precedes
+    (through data or ordering edges) reads the value written in ``st``.
+
+    :param st: The state to inspect.
+    :returns: The names read before being written in ``st``.
+    """
+    writers: dict[str, list[nodes.AccessNode]] = {}
+    readers: list[nodes.AccessNode] = []
+    for n in st.data_nodes():
+        if any(not e.data.is_empty() for e in st.in_edges(n)):
+            writers.setdefault(n.data, []).append(n)
+        elif any(not e.data.is_empty() for e in st.out_edges(n)):
+            readers.append(n)
+    return {n.data for n in readers if not writers.get(n.data) or not preceded_by(st, n, writers[n.data])}
+
+
+def preceded_by(st: SDFGState, node: nodes.Node, candidates: list[nodes.AccessNode]) -> bool:
+    """Whether a node of ``candidates`` reaches ``node`` in ``st``."""
+    wanted, seen, frontier = set(candidates), {node}, [node]
+    while frontier:
+        for edge in st.in_edges(frontier.pop()):
+            if edge.src in wanted:
+                return True
+            if edge.src not in seen:
+                seen.add(edge.src)
+                frontier.append(edge.src)
     return False

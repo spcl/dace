@@ -615,9 +615,6 @@ class TensorDot(nodes.LibraryNode):
     right_dims = properties.ListProperty(element_type=int, allow_none=True, default=None, category="Semantics")
     out_dims = properties.ListProperty(element_type=int, allow_none=True, default=None, category="Semantics")
 
-    def numbers_operand_dimensions(self) -> bool:
-        return True
-
     def rebind_operand(self, connector: str, dims: list[int]) -> None:
         if connector == "_left_tensor":
             self.left_dims = dims

@@ -13,6 +13,7 @@ from typing import Any
 
 from dace import data as dt
 from dace import dtypes, properties, symbolic
+from dace.libraries.standard.helper import ALL_GPU_SCHEDULES
 from dace.sdfg import nodes
 from dace.sdfg.sdfg import SDFG
 from dace.transformation import pass_pipeline as ppl
@@ -83,7 +84,7 @@ def mapped_and_zeroed_data(sdfg: SDFG) -> tuple[set[str], set[str]]:
                 outermost = scope
                 while outermost is not None and scopes[outermost] is not None:
                     outermost = scopes[outermost]
-                if outermost is not None and outermost.map.schedule not in dtypes.ALL_GPU_SCHEDULES:
+                if outermost is not None and outermost.map.schedule not in ALL_GPU_SCHEDULES:
                     in_maps.add(node.data)
                 if node.setzero:
                     zeroed.add(node.data)

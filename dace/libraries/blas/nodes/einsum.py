@@ -11,6 +11,7 @@ from dace import SDFG, Memlet, SDFGState, dtypes, library, nodes, properties, sy
 from dace import transformation as xf
 from dace.frontend.common import einsum
 from dace.libraries.blas import block
+from dace.libraries.blas.blas_helpers import folds_by_beta
 from dace.libraries.blas.nodes.dot import Dot
 from dace.libraries.standard.environments.cuda import CUDA
 from dace.sdfg.scope import is_devicelevel_gpu
@@ -170,7 +171,7 @@ class Einsum(nodes.LibraryNode):
         return [size[d] for d in dims], dims
 
     def folds_onto_output(self) -> bool:
-        return self.folds_by_beta(self.beta)
+        return folds_by_beta(self.beta)
 
     def expand(self, state_or_sdfg, state_or_impl=None, **kwargs) -> str:
         # linalg registers the TBLIS/cuTENSOR/hipTENSOR expansions; importing it here, not at module load, keeps

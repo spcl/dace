@@ -4,7 +4,6 @@
 from typing import Any
 
 import dace
-import dace.sdfg.utils as sdutil
 from dace import SDFG, SDFGState, dtypes, properties, symbolic
 from dace.ordered import OrderedSet
 from dace.sdfg import ControlFlowRegion, nodes
@@ -12,6 +11,12 @@ from dace.sdfg.state import BreakBlock, ConditionalBlock, ContinueBlock, LoopReg
 from dace.symbolic import as_basic
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation import transformation
+from dace.transformation.passes.canonicalize.normalization.demote_non_structural_symbols import (
+    demote_symbol_to_scalar,
+    structural_symbols,
+    symbol_carries_graph_structure,
+    symbol_demotes_to_transient_scalar,
+)
 from dace.transformation.passes.vectorization.utils.tasklets import is_python_tasklet
 
 
@@ -113,12 +118,12 @@ class LowerInterstateConditionalAssignmentsToTasklets(ppl.Pass):
                 if name in sd.arrays:
                     continue  # already a scalar -- demoted by an earlier round or by another pass
                 if structural is None:
-                    structural = sdutil.structural_symbols(sd)
+                    structural = structural_symbols(sd)
                     # Consulted only for a top-level SDFG; a nested one reads its parent's mapping.
                     free_syms = sd.free_symbols if sd.parent_nsdfg_node is None else set()
-                if not sdutil.symbol_demotes_to_transient_scalar(
+                if not symbol_demotes_to_transient_scalar(
                     sd, name, free_symbols=free_syms
-                ) or sdutil.symbol_carries_graph_structure(sd, name, structural=structural):
+                ) or symbol_carries_graph_structure(sd, name, structural=structural):
                     continue
                 # The symbol's OWN dtype. Overwriting it with fp64 first -- which is what
                 # ``demote_symbol_to_scalar`` reads -- turned an integer accumulator into a
@@ -127,7 +132,7 @@ class LowerInterstateConditionalAssignmentsToTasklets(ppl.Pass):
                 # Nothing downstream wants a float: the ITE rewrite gates the write it finds,
                 # whatever its dtype, and the rest of the graph already read this symbol at the
                 # dtype it was declared with.
-                sdutil.demote_symbol_to_scalar(sd, name, dtype, None)
+                demote_symbol_to_scalar(sd, name, dtype, None)
                 demoted += 1
                 structural = free_syms = None  # the demotion rewrote ``sd``; rebuild before the next ask
         return demoted
@@ -191,15 +196,15 @@ class LowerInterstateConditionalAssignmentsToTasklets(ppl.Pass):
                 # An SDFG argument has no definition here to rewrite, and a symbol the graph
                 # evaluates (subset, map range, loop variable) stops being expressible as a scalar.
                 # Both are uniform across lanes, so the condition holds with them left symbols.
-                if not sdutil.symbol_demotes_to_transient_scalar(
+                if not symbol_demotes_to_transient_scalar(sdfg, conditional_sym) or symbol_carries_graph_structure(
                     sdfg, conditional_sym
-                ) or sdutil.symbol_carries_graph_structure(sdfg, conditional_sym):
+                ):
                     continue
                 # Declared dtype where there is one, for the reason above. A symbol read only
                 # by a lifted guard need not be declared at all, and fp64 stays the fallback for
                 # that case -- it is the one the condition tasklet's operands promote to.
                 sym_dtype = sdfg.symbols[conditional_sym] if conditional_sym in sdfg.symbols else dace.float64
-                sdutil.demote_symbol_to_scalar(sdfg, conditional_sym, sym_dtype, None)
+                demote_symbol_to_scalar(sdfg, conditional_sym, sym_dtype, None)
                 # Set-zero all of them
                 assert conditional_sym not in sdfg.symbols
                 self._applied += 1

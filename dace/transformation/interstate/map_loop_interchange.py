@@ -8,6 +8,7 @@ from dace.sdfg import state as cf
 from dace.sdfg import utils as sdutil
 from dace.sdfg.graph import SubgraphView
 from dace.transformation import helpers, transformation
+from dace.transformation.passes.analysis.loop_analysis import upward_exposed_reads
 
 
 def free_names(expression: str) -> set[str]:
@@ -26,7 +27,7 @@ def carried_across_iterations(loop: cf.LoopRegion, body: sd.SDFG) -> str | None:
                 return f"symbol {name} is carried across iterations"
     for name, desc in body.arrays.items():
         states = [s for s in loop.states() if any(n.data == name for n in s.data_nodes())]
-        if desc.transient and states and (len(states) > 1 or name in sdutil.upward_exposed_reads(states[0])):
+        if desc.transient and states and (len(states) > 1 or name in upward_exposed_reads(states[0])):
             return f"transient {name} is carried across iterations"
     return None
 

@@ -37,7 +37,6 @@ from dace.sdfg.state import (
     SymbolResolver,
     is_written,
 )
-from dace.sdfg.utils import enclosing_loops, require_structured_control_flow
 from dace.symbolic import as_expr
 from dace.symbolic_facts import is_small_extent
 from dace.transformation import pass_pipeline as ppl
@@ -47,7 +46,9 @@ from dace.transformation.interstate.map_loop_interchange import isolate_map
 from dace.transformation.interstate.sdfg_nesting import InlineSDFG
 from dace.transformation.passes import FuseMaps
 from dace.transformation.passes.analysis import loop_analysis
+from dace.transformation.passes.analysis.loop_analysis import enclosing_loops
 from dace.transformation.passes.canonicalize.guards import move_guards_into_maps
+from dace.transformation.passes.canonicalize.require_structured_control_flow import require_structured_control_flow
 from dace.transformation.passes.constant_tables import ConstantTables
 from dace.transformation.passes.cpu_specialization.decide_cpu_parallel_axes import (
     data_derived,

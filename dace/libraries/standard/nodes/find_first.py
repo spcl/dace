@@ -186,7 +186,7 @@ class ExpandFindFirstCPU(ExpandTransformation):
 
     @staticmethod
     def expansion(node: "FindFirst", state: dace.SDFGState, sdfg: dace.SDFG) -> nodes.Tasklet:
-        from dace.transformation.auto.auto_optimize import libnode_is_sequential
+        from dace.transformation.passes.canonicalize.libnode_parallelism import libnode_is_sequential
 
         node.validate(sdfg, state)
         refuse_wrong_machine(node, state, sdfg, want_device=False)
@@ -467,10 +467,6 @@ class FindFirst(nodes.LibraryNode):
     #: ``*out`` on the host. Promoting it to device memory makes host code write a device pointer --
     #: which validates, then corrupts. Declared so an offloader keeps it where the expansion writes.
     host_connectors = frozenset({OUTPUT_CONNECTOR_NAME})
-
-    #: An enclosing loop is not a reason to search on one thread: a lifted early exit's chunk loop
-    #: re-enters the search once per chunk of work, which the fork amortizes as it does a map's.
-    serial_on_loop_reentry = False
 
     predicate = properties.Property(
         dtype=str,

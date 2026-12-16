@@ -5,6 +5,7 @@ from typing import Any
 
 from dace import data as dt
 from dace import dtypes, properties, symbolic
+from dace.libraries.standard.helper import get_parent_maps
 from dace.sdfg import nodes
 from dace.sdfg.sdfg import SDFG
 from dace.sdfg.state import LoopRegion
@@ -117,7 +118,7 @@ def only_sequential_maps_around(state, node) -> bool:
     """Whether every map enclosing ``node``, out through nested SDFGs, is ``Sequential``: no two iterations run at once."""
     return all(
         isinstance(entry, nodes.MapEntry) and entry.map.schedule == dtypes.ScheduleType.Sequential
-        for entry, _ in xfh.get_parent_maps(state, node)
+        for entry, _ in get_parent_maps(state, node)
     )
 
 

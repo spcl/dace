@@ -21,6 +21,7 @@ from dace.libraries.blas.blas_helpers import (
     check_access,
     collapsed_matrix,
     dtype_to_cudadatatype,
+    folds_by_beta,
     matrix_view,
     packed_unit_extent,
     reject_overlapping_output,
@@ -1516,7 +1517,7 @@ class Gemm(dace.sdfg.nodes.LibraryNode):
         return super().operand_dims(connector, subset, array, operand)
 
     def folds_onto_output(self) -> bool:
-        return self.folds_by_beta(self.beta)
+        return folds_by_beta(self.beta)
 
     beta = properties.Property(
         allow_none=False,

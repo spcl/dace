@@ -7,7 +7,7 @@ SDFG itself defines and never evaluates symbolically. Two kinds must be left alo
 
 * an SDFG ARGUMENT (``N`` -- a shape symbol, so a member of ``free_symbols``): there is no
   definition inside the SDFG to rewrite into a scalar assignment, and
-  :func:`~dace.sdfg.utils.demote_symbol_to_scalar` raises on it outright.
+  :func:`~dace.transformation.passes.canonicalize.normalization.demote_non_structural_symbols.demote_symbol_to_scalar` raises on it outright.
 * a symbol the GRAPH evaluates (``i`` -- a loop variable that also indexes a memlet):
   demoting it leaves ``b[i]`` subscripting an array with an fp64 container, which the
   generated C++ rejects (``invalid types 'double*[double]'``).
@@ -21,8 +21,11 @@ import pytest
 
 import dace
 from dace.properties import CodeBlock
-from dace.sdfg import utils as sdutil
 from dace.sdfg.state import ConditionalBlock, ControlFlowRegion, LoopRegion
+from dace.transformation.passes.canonicalize.normalization.demote_non_structural_symbols import (
+    symbol_carries_graph_structure,
+    symbol_demotes_to_transient_scalar,
+)
 from dace.transformation.passes.vectorization.lower_interstate_conditional_assignments_to_tasklets import (
     LowerInterstateConditionalAssignmentsToTasklets,
 )
@@ -94,10 +97,10 @@ def test_demotion_guards_classify_the_three_symbols():
     """The two guards the pass consults, read directly: ``N`` cannot become a transient
     scalar at all, ``i`` carries graph structure, ``v`` is clear on both counts."""
     sdfg = _build_sdfg()
-    assert not sdutil.symbol_demotes_to_transient_scalar(sdfg, "N"), "an argument cannot demote to a transient"
-    assert sdutil.symbol_carries_graph_structure(sdfg, "i"), "a loop variable indexing a memlet is structural"
-    assert sdutil.symbol_demotes_to_transient_scalar(sdfg, "v")
-    assert not sdutil.symbol_carries_graph_structure(sdfg, "v")
+    assert not symbol_demotes_to_transient_scalar(sdfg, "N"), "an argument cannot demote to a transient"
+    assert symbol_carries_graph_structure(sdfg, "i"), "a loop variable indexing a memlet is structural"
+    assert symbol_demotes_to_transient_scalar(sdfg, "v")
+    assert not symbol_carries_graph_structure(sdfg, "v")
 
 
 @pytest.mark.parametrize("declared", [dace.int64, dace.int32, dace.float32, dace.float64])
@@ -105,7 +108,7 @@ def test_demotion_keeps_the_declared_dtype(declared):
     """The demoted scalar carries the symbol's OWN dtype, not a hardcoded fp64.
 
     The pass used to overwrite ``sdfg.symbols[v]`` with fp64 before demoting -- and that entry
-    is exactly what :func:`~dace.sdfg.utils.demote_symbol_to_scalar` reads for the scalar's
+    is exactly what :func:`~dace.transformation.passes.canonicalize.normalization.demote_non_structural_symbols.demote_symbol_to_scalar` reads for the scalar's
     dtype, so every demoted symbol came out a double. An integer accumulator then stopped
     compiling the moment anything shifted or masked it::
 
@@ -156,3 +159,11 @@ def test_undeclared_arm_bound_symbol_is_demoted_from_the_assignment_type():
     assert scalar.dtype == dace.float32, f"dtype must come from the assignment (a is float32), got {scalar.dtype}"
     assert "zlcrit" not in sdfg.symbols, "the demoted name must no longer be a symbol"
     sdfg.validate()
+
+
+if __name__ == "__main__":
+    test_argument_and_loop_symbols_are_not_demoted()
+    test_demotion_guards_classify_the_three_symbols()
+    for declared in [dace.int64, dace.int32, dace.float32, dace.float64]:
+        test_demotion_keeps_the_declared_dtype(declared)
+    test_undeclared_arm_bound_symbol_is_demoted_from_the_assignment_type()

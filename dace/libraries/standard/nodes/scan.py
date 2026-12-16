@@ -1417,7 +1417,7 @@ class ExpandCPU(ExpandTransformation):
         # SCOPE decides the shape, not ``node.schedule``: that is storage-derived, so a Scan
         # nested in a parallel map (directly, or one level down through a NestedSDFG) arrives
         # carrying ``CPU_Multicore``. A re-entered node opens no region of its own.
-        from dace.transformation.auto.auto_optimize import libnode_is_sequential
+        from dace.transformation.passes.canonicalize.libnode_parallelism import libnode_is_sequential
 
         if libnode_is_sequential(node, state, sdfg):
             # Already inside an OpenMP region or a loop: take the sequential naked-loop shape.

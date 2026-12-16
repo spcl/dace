@@ -24,11 +24,12 @@ from typing import Any
 
 from dace import SDFG, SDFGState, data, dtypes, properties, symbolic
 from dace.libraries.standard.block_reduce import gpu_block_implementation
+from dace.libraries.standard.helper import GPU_KERNEL_ACCESSIBLE_STORAGES
 from dace.sdfg import nodes
 from dace.sdfg.sdfg import memoize_facts
-from dace.sdfg.utils import enclosing_loops
 from dace.transformation import helpers as xfh
 from dace.transformation import pass_pipeline as ppl
+from dace.transformation.passes.analysis.loop_analysis import enclosing_loops
 
 #: Storage a transient the body owns can take inside a kernel (a per-thread value, or lifted out of it).
 BODY_LOCAL = (dtypes.StorageType.Register, dtypes.StorageType.Default, dtypes.StorageType.GPU_Global)
@@ -66,7 +67,7 @@ def device_capable(node: nodes.Node, state: SDFGState, owned: bool, memo: dict[A
             # argument may say Register (icon_velocity_tendencies' gather results): still the caller's.
             return True
         return (
-            desc.storage in dtypes.GPU_KERNEL_ACCESSIBLE_STORAGES
+            desc.storage in GPU_KERNEL_ACCESSIBLE_STORAGES
             or (owned and desc.transient and desc.storage in BODY_LOCAL)
             or node.data in constants_of(state.sdfg, memo)  # Written into the code that reads it: nothing to refuse
         )

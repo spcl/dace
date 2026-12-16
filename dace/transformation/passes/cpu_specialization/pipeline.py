@@ -15,7 +15,7 @@ the declared ``SMALL`` facts alone:
    the adjacent proven-parallel loops collapsed with it, reach ``ITERATIONS_PER_THREAD`` per core; a ``SMALL`` or
    few-trip outer loop collapses with, or hands the team to, the loop inside it (``DecideCpuParallelAxes``).
 2. Nothing inside a parallel loop opens a region of its own: a reduction, scan or other library node there takes
-   its sequential expansion (:func:`~dace.transformation.auto.auto_optimize.libnode_is_sequential`), and an
+   its sequential expansion (:func:`~dace.transformation.passes.canonicalize.libnode_parallelism.libnode_is_sequential`), and an
    expansion's own loops around its call share out once instead of forking per iteration (``ExpandReduceOpenMP``).
    On GPU the same node inside a kernel takes its block-collective lowering
    (:func:`~dace.libraries.standard.block_reduce.in_kernel_block_implementation`). A parallel loop under a

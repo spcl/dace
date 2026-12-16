@@ -14,6 +14,7 @@ from typing import Any
 
 from dace import SDFG, Memlet, data, dtypes, properties, subsets, symbolic
 from dace.frontend import operations
+from dace.libraries.tileops.ops import TYPECLASS_BY_NAME
 from dace.sdfg import nodes
 from dace.sdfg import utils as sdutil
 from dace.sdfg.state import (
@@ -208,7 +209,7 @@ def is_pure_call(func: ast.expr) -> bool:
         return func.id in PURE_CALLS
     if isinstance(func, ast.Attribute) and isinstance(func.value, ast.Name):
         if func.value.id == "dace":
-            return func.attr in dtypes.TYPECLASS_BY_NAME
+            return func.attr in TYPECLASS_BY_NAME
         return func.value.id == "math" and func.attr in PURE_CALLS
     return False
 

@@ -1,14 +1,15 @@
-# Copyright 2019-2025 ETH Zurich and the DaCe authors. All rights reserved.
+# Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
 import itertools
 from collections.abc import Sequence
 from numbers import Integral, Number
-from typing import Union
+from typing import Any, Union
 
 import sympy as sp
 
 import dace
 from dace import dtypes, symbolic
 from dace.frontend.common import op_repository as oprepo
+from dace.frontend.python import preprocessing
 from dace.frontend.python.common import StringLiteral
 from dace.frontend.python.replacements.utils import ProgramVisitor
 from dace.memlet import Memlet
@@ -1603,3 +1604,12 @@ def _distr_matmult(
     state.add_edge(tasklet, "_c", cnode, None, Memlet.from_array(*out))
 
     return out[0]
+
+
+def is_mpi_comm(value: Any) -> bool:
+    """Whether ``ProgramVisitor.defined_dict`` adds ``value``, a global, as an MPI communicator."""
+    if value is None or not preprocessing.mpi4py_is_usable():
+        return False
+    from mpi4py import MPI  # Optional dependency
+
+    return isinstance(value, MPI.Comm)
