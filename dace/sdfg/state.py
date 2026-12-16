@@ -1990,7 +1990,11 @@ class SDFGState(OrderedMultiDiConnectorGraph[nd.Node, mm.Memlet], ControlFlowBlo
                 if sym not in sdfg.symbols:
                     if defined_symbols is None:
                         defined_symbols = self.defined_symbols() if self.sdfg is not None else {}
-                    sdfg.add_symbol(sym, infer_expr_type(symval, defined_symbols) or dtypes.typeclass(int))
+                    dtype = infer_expr_type(symval, defined_symbols)
+                    # A symbol no environment types keeps the dtype of its object, as in main
+                    if dtype is None and isinstance(symval, symbolic.symbol):
+                        dtype = symval.declaration.dtype
+                    sdfg.add_symbol(sym, dtype or dtypes.typeclass(int))
 
         return s
 
@@ -2779,19 +2783,10 @@ def numeric_expression(value: Any) -> sympy.Expr | None:
 
 
 class SymbolResolver:
-    """Resolves the symbols visible at a node, reusing the part that only depends on the state.
+    """Resolves visible symbols and facts, caching per-SDFG, per-state and per-scope results.
 
-    ``SDFGState.symbols_defined_at_state()`` is the same answer for every node of one state, and
-    callers such as memlet propagation ask for many nodes of the same state. Pass one resolver to
-    the entry points that belong together; each of them makes its own if it is not given one.
-
-    The reuse is per state on purpose: what a state sees depends on the control flow regions
-    around it and on the inter-state edges that lead to it. Its expensive part, the walk over the
-    data descriptors, is genuinely per SDFG and is reused as such. Only the state and the scope
-    asked about last are kept, one per SDFG: callers resolve the nodes of one state and one scope
-    together, and a copy of every symbol for every state of a large SDFG costs gigabytes. A resolver
-    is only valid while the symbols, data descriptors, control flow regions, inter-state edges and
-    scopes stay unchanged.
+    A resolver is valid only while symbols, descriptors, control flow and scopes stay unchanged;
+    call :meth:`forget` after a change.
     """
 
     def __init__(self) -> None:
