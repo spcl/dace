@@ -245,6 +245,29 @@ def test_an_invariant_assignment_leaves_its_loop():
     assert apply(sdfg) == 0
 
 
+def test_assignments_after_a_loop_or_conditional_stay_after_it():
+    # Reproducer: a CRC bit step and a loop's final value must stay on the edge after their block
+    sdfg = dace.SDFG("hoist_stays_after_blocks")
+    sdfg.add_symbol("N", dace.int64)
+    sdfg.add_symbol("cur", dace.int64)
+    start = sdfg.add_state("start", is_start_block=True)
+    loop = loop_with_assignment("rows", "unused", "0")
+    sdfg.add_node(loop)
+    check = ConditionalBlock("odd")
+    sdfg.add_node(check)
+    branch = ControlFlowRegion("odd_body", sdfg=sdfg)
+    branch.add_state("odd_state", is_start_block=True)
+    check.add_branch(dace.properties.CodeBlock("cur % 2 == 1"), branch)
+    end = sdfg.add_state("end")
+    sdfg.add_edge(start, loop, InterstateEdge())
+    sdfg.add_edge(loop, check, InterstateEdge(assignments={"i_end": "N"}))
+    sdfg.add_edge(check, end, InterstateEdge(assignments={"cur": "cur >> 1"}))
+    apply(sdfg)
+    sdfg.validate()
+    assert sdfg.edges_between(loop, check)[0].data.assignments.keys() == {"i_end"}
+    assert sdfg.edges_between(check, end)[0].data.assignments.keys() == {"cur"}
+
+
 def test_two_sibling_loops_each_hoist_the_same_value():
     sdfg = dace.SDFG("two_sibling_loops")
     sdfg.add_symbol("K", dace.int64)
@@ -733,6 +756,7 @@ if __name__ == "__main__":
     test_a_branch_left_alone_keeps_the_value_the_edge_into_it_assigned()
     test_a_branch_with_dataflow_and_a_read_of_written_data_stay()
     test_an_invariant_assignment_leaves_its_loop()
+    test_assignments_after_a_loop_or_conditional_stay_after_it()
     test_two_sibling_loops_each_hoist_the_same_value()
     test_an_assignment_reading_the_loop_variable_stays()
     test_an_assignment_reading_a_per_iteration_symbol_stays()
