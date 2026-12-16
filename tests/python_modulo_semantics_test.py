@@ -108,6 +108,40 @@ def test_the_c_modulo_of_a_nonnegative_dividend_and_a_positive_divisor_is_sympy_
     assert isinstance(symbolic.pystr_to_symbolic("CMod(k, m)", symbol_map={"k": k, "m": m}), sympy.Mod)
 
 
+def test_the_floored_spellings_are_one_sympy_mod_and_simplify_as_one():
+    """``Mod``, ``PyMod`` and ``FtnModulo`` parse to ``sympy.Mod``, so SymPy's floored rules apply to all."""
+    m = dace.symbol("m", positive=True)
+    symbols = {"I": I, "m": m}
+
+    spellings = [
+        symbolic.pystr_to_symbolic(f"{name}(I + m, m)", symbol_map=symbols) for name in ("Mod", "PyMod", "FtnModulo")
+    ]
+
+    assert spellings == [sympy.Mod(I, m)] * 3
+    assert symbolic.pystr_to_symbolic("FtnModulo(2*I, 2)", symbol_map=symbols) == 0
+
+
+def test_the_truncating_spellings_simplify_only_where_truncation_allows():
+    """``FtnMod`` is ``CMod``: a period shift is kept for a dividend of unknown sign, an exact multiple folds."""
+    m = dace.symbol("m", positive=True)
+    symbols = {"I": I, "m": m}
+
+    shifted = symbolic.pystr_to_symbolic("FtnMod(I + m, m)", symbol_map=symbols)
+
+    assert shifted == symbolic.pystr_to_symbolic("CMod(I + m, m)", symbol_map=symbols)
+    assert isinstance(shifted, symbolic.CMod)
+    assert shifted.subs({I: -2, m: 4}) == 2 and symbolic.CMod(-2, 4) == -2
+    assert symbolic.pystr_to_symbolic("FtnMod(2*I, 2)", symbol_map=symbols) == 0
+
+
+def test_a_floating_point_c_modulo_prints_as_c_mod_in_cpp():
+    """C++ ``%`` rejects a ``double``; an integer ``CMod`` keeps ``%``."""
+    x = sympy.Symbol("x", real=True)
+
+    assert symbolic.symstr(symbolic.CMod(x, 2), cpp_mode=True) == "(c_mod(x, 2))"
+    assert symbolic.symstr(symbolic.CMod(I, N), cpp_mode=True) == "(((I) % (N)))"
+
+
 def elementwise_tasklet_sdfg(name: str, code: str, dtype) -> dace.SDFG:
     """``z = <code>`` over ``a`` and ``b``, built with the SDFG API rather than a frontend."""
     sdfg = dace.SDFG(name)
@@ -261,6 +295,9 @@ if __name__ == "__main__":
         test_a_constant_modulo_folds_with_the_rounding_its_spelling_names(text, value)
     test_a_symbolic_modulo_reads_back_from_its_string_with_its_own_rounding()
     test_the_c_modulo_of_a_nonnegative_dividend_and_a_positive_divisor_is_sympy_mod()
+    test_the_floored_spellings_are_one_sympy_mod_and_simplify_as_one()
+    test_the_truncating_spellings_simplify_only_where_truncation_allows()
+    test_a_floating_point_c_modulo_prints_as_c_mod_in_cpp()
     for label, code, types, reference in TASKLET_CASES:
         test_a_tasklet_modulo_computes_what_its_spelling_names(label, code, types, reference)
     for label, assignment, value in (("percent", "(I - 7) % 3", -1), ("pymod", "PyMod(I - 7, 3)", 2)):

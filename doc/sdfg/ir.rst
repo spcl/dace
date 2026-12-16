@@ -351,6 +351,10 @@ written:
 |                                           |                                | ``MODULO``: floor (``FtnModulo``) |
 +-------------------------------------------+--------------------------------+-----------------------------------+
 
+Each frontend keeps its own spelling, so a call shows where it came from. Symbolically, ``Mod``, ``PyMod``
+and ``FtnModulo`` are one ``sympy.Mod`` (C++ ``py_mod``), and ``FtnMod`` is ``CMod`` (C++ ``%`` on
+integers, ``c_mod`` otherwise).
+
 In the SDFG IR
 ^^^^^^^^^^^^^^
 

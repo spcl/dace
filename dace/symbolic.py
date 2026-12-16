@@ -1270,6 +1270,9 @@ class CMod(sympy.Function):
     def eval(cls, x, y):
         if x.is_Number and y.is_Number and y != 0:
             return x - y * sympy.Integer(int(x / y))
+        # An exact multiple leaves no remainder under either rounding
+        if (x / y).is_integer:
+            return sympy.Integer(0)
         if x.is_nonnegative and y.is_positive:
             return sympy.Mod(x, y)
 
@@ -2807,7 +2810,11 @@ class DaceSympyPrinter(sympy.printing.str.StrPrinter):
         return f"{'py_mod' if self.cpp_mode else 'Mod'}({self._print(dividend)}, {self._print(divisor)})"
 
     def _print_CMod(self, expr):
-        return f"(({self._print(expr.args[0])}) % ({self._print(expr.args[1])}))"
+        dividend, divisor = expr.args
+        # C++ ``%`` takes integers only; ``c_mod`` truncates a floating-point remainder with ``std::fmod``
+        if self.cpp_mode and not (dividend.is_integer and divisor.is_integer):
+            return f"c_mod({self._print(dividend)}, {self._print(divisor)})"
+        return f"(({self._print(dividend)}) % ({self._print(divisor)}))"
 
     def _print_Equality(self, expr):
         return f"(({self._print(expr.args[0])}) == ({self._print(expr.args[1])}))"
