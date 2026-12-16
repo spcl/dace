@@ -33,7 +33,6 @@ from dace.transformation.passes.break_anti_dependence import BreakAntiDependence
 from dace.transformation.passes.canonicalize import options
 from dace.transformation.passes.canonicalize.cascade_iedge_assignments_up import (
     CascadeInterstateEdgeAssignmentsUp,
-    HoistAssignmentsToLoopBodyHead,
 )
 from dace.transformation.passes.canonicalize.collapse_noop_cast import CollapseNoOpCast
 from dace.transformation.passes.canonicalize.dead_stores import EliminateDeadStores
@@ -44,7 +43,6 @@ from dace.transformation.passes.canonicalize.expand_index_remaps import ExpandIn
 from dace.transformation.passes.canonicalize.forward_to_element import ForwardToElement
 from dace.transformation.passes.canonicalize.fuse_scopes import FuseScopes
 from dace.transformation.passes.canonicalize.guards import NormalizeGuards
-from dace.transformation.passes.canonicalize.hoist_element_seed import HoistElementSeed
 from dace.transformation.passes.canonicalize.hoist_symbol_assignments import HoistSymbolAssignments
 from dace.transformation.passes.canonicalize.idiom_recognition.carried import (
     AccumulatorCopiesToWcr,
@@ -73,7 +71,6 @@ from dace.transformation.passes.canonicalize.normalization.normalize_negative_st
 from dace.transformation.passes.canonicalize.normalization.normalize_wcr import NormalizeWCR
 from dace.transformation.passes.canonicalize.normalization.revert_nonreduction_wcr import RevertNonReductionWCR
 from dace.transformation.passes.canonicalize.one_element_copies_to_tasklets import OneElementCopiesToTasklets
-from dace.transformation.passes.canonicalize.premises import PremiseRewrites
 from dace.transformation.passes.canonicalize.premises.assume_symbol_constraints import (
     AssumeSymbolConstraints,
     declare_nonnegative_symbols,
@@ -816,8 +813,6 @@ def recompose(lift: bool, lift_copy: bool, target: str) -> Stages:
     # WCR map from fused-gemv row fuses with the matrix producer.
     s += [(label, LiftContractions(scalar=False))]
     s += [
-        # Per-iteration assignments between body states keep their maps apart.
-        (label, HoistAssignmentsToLoopBodyHead()),
         (label, EmptyStateElimination()),
         (label, PatternApplyOnceEverywhere([TrivialMapElimination()])),
         (label, EmptyLoopElimination()),
@@ -872,7 +867,6 @@ def finish() -> Stages:
         # Scalar-staged reductions write their element.
         (FINISH, ForwardToElement()),
         # The constant such an element starts from is one fill over the blocks, not a store between their kernels
-        (FINISH, HoistElementSeed()),
         # ``x = max(x, Reduce(max, A))`` is the Reduce folding onto x (velocity's max_vcfl_dyn)
         (FINISH, FoldCombines()),
         (FINISH, ppl.Pipeline([ArrayElimination(fold_ordered_copies=True, nested=True, write_through=True)])),
@@ -1352,8 +1346,6 @@ def canonicalize_under_authority(
             stages=stages,
             wavefront=wavefront,
         ).apply_pass(sdfg, {})
-    # Premise rewrites last: rewriting hides the original facts from earlier passes.
-    PremiseRewrites().apply_pass(sdfg, {})
     # Guard stage runs last, so nothing cleans its redundant empty states here; a rerun does.
     EmptyStateElimination().apply_pass(sdfg, {})
     DeadStateElimination().apply_pass(sdfg, {})

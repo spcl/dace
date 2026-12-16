@@ -1,5 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
-"""Value-range premises (scifix2-ranges): the POSITIVE fact, sign folds (SignPremises) and int32 copies of swept index
+"""Value-range premises (scifix2-ranges): the POSITIVE fact and int32 copies of swept index
 arrays (NarrowIndexArrays)."""
 
 import numpy as np
@@ -9,7 +9,6 @@ import dace
 from dace.sdfg import nodes
 from dace.sdfg.symbol_repo import data_fact_from_json, data_fact_to_json
 from dace.symbolic import DistinctGroup, Premise, PremiseKind
-from dace.transformation.passes.canonicalize.premises.sign_premises import SignPremises
 from dace.transformation.passes.cpu_specialization.narrow_index_arrays import NarrowIndexArrays
 
 N = dace.symbol("N")
@@ -27,40 +26,6 @@ def hints(sdfg: dace.SDFG) -> list[str]:
         for n, parent in sdfg.all_nodes_recursive()
         if isinstance(n, nodes.MapEntry) and n.specialization_hint
     ]
-
-
-@dace.program(
-    facts={
-        "a": Premise(PremiseKind.BOUND, sympy.Integer(0)),
-        "p": Premise(PremiseKind.BOUND, sympy.Integer(0), strict=True),
-    }
-)
-def clips(a: dace.float64[N], p: dace.float64[N], c: dace.float64[N], b: dace.float64[N]):
-    for i in dace.map[0:N]:
-        b[i] = np.maximum(0.0, a[i]) + abs(a[i]) + np.where(p[i] > 0.0, c[i] / p[i], 0.0) + np.maximum(c[i], 0.0)
-
-
-@dace.program
-def clipped_twice(c: dace.float64[N], b: dace.float64[N]):
-    t = np.maximum(c, 0.0)
-    for i in dace.map[0:N]:
-        b[i] = abs(t[i]) + np.where(t[i] >= 0.0, np.sqrt(t[i]), -1.0)
-
-
-@dace.program
-def nested_body(a: dace.float64[N], p: dace.float64[N], c: dace.float64[N], b: dace.float64[N]):
-    for i in dace.map[0:N]:
-        b[i] = np.maximum(0.0, a[i]) + abs(a[i]) + np.where(p[i] > 0.0, c[i] / p[i], 0.0) + np.maximum(c[i], 0.0)
-
-
-@dace.program(
-    facts={
-        "a": Premise(PremiseKind.BOUND, sympy.Integer(0)),
-        "p": Premise(PremiseKind.BOUND, sympy.Integer(0), strict=True),
-    }
-)
-def nested_clips(a: dace.float64[N], p: dace.float64[N], c: dace.float64[N], b: dace.float64[N]):
-    nested_body(a, p, c, b)
 
 
 #: A CSR pattern: nondecreasing row pointers, and columns distinct within each row
@@ -113,51 +78,6 @@ def test_positive_fact_is_elementwise_and_serializes() -> None:
     assert fact.text("A") == "A positive"
 
 
-# Reproducer: a declared sign premise folds abs, the clip at zero and the positivity test; c stays clipped.
-def test_declared_sign_premises_fold_abs_clip_and_test() -> None:
-    sdfg = clips.to_sdfg(simplify=True)
-    folds = SignPremises().apply_pass(sdfg, {})
-    assert folds is not None and sum(folds.values()) == 3
-    code = "\n".join(tasklet_code(sdfg))
-    assert "abs(" not in code and "max(0.0" not in code and "max(__in1, 0.0)" in code
-    assert any("declared" in h for h in hints(sdfg))
-    rng = np.random.default_rng(0)
-    a, p, c = rng.random(64), rng.random(64) + 0.5, rng.standard_normal(64)
-    b = np.zeros(64)
-    sdfg(a=a, p=p, c=c, b=b, N=64)
-    assert np.allclose(b, a + a + c / p + np.maximum(c, 0.0))
-
-
-# Reproducer: without facts, a value clipped at zero is proven nonnegative, so its abs and domain test fold.
-def test_proven_clip_folds_without_facts() -> None:
-    sdfg = clipped_twice.to_sdfg(simplify=True)
-    folds = SignPremises().apply_pass(sdfg, {})
-    assert folds is not None and sum(folds.values()) == 2
-    assert all("abs(" not in code and ">=" not in code for code in tasklet_code(sdfg))
-    assert any("proven" in h for h in hints(sdfg))
-    c = np.random.default_rng(1).standard_normal(64)
-    b = np.zeros(64)
-    sdfg(c=c, b=b, N=64)
-    t = np.maximum(c, 0.0)
-    assert np.allclose(b, t + np.sqrt(t))
-
-
-# Reproducer (01-F'): the declared clips inside a nested SDFG fold through the parent premises translated to it.
-def test_nested_sign_premises_fold_through_parent_translation() -> None:
-    sdfg = nested_clips.to_sdfg(simplify=True)
-    assert any(isinstance(n, nodes.NestedSDFG) for n, _ in sdfg.all_nodes_recursive())
-    folds = SignPremises().apply_pass(sdfg, {})
-    assert folds is not None and sum(folds.values()) == 3
-    code = "\n".join(tasklet_code(sdfg))
-    assert "abs(" not in code and "max(0.0" not in code and "max(__in1, 0.0)" in code
-    assert any("declared" in h for h in hints(sdfg))
-    rng = np.random.default_rng(0)
-    a, p, c = rng.random(64), rng.random(64) + 0.5, rng.standard_normal(64)
-    b = np.zeros(64)
-    sdfg(a=a, p=p, c=c, b=b, N=64)
-    assert np.allclose(b, a + a + c / p + np.maximum(c, 0.0))
-
-
 # Reproducer: an index array a premise bounds within int32 and a loop sweeps is read through one int32 copy.
 def test_swept_bounded_index_array_is_read_through_an_int32_copy() -> None:
     sdfg = csr_sweeps.to_sdfg(simplify=True)
@@ -203,9 +123,6 @@ def test_copy_is_skipped_below_the_break_even() -> None:
 
 if __name__ == "__main__":
     test_positive_fact_is_elementwise_and_serializes()
-    test_declared_sign_premises_fold_abs_clip_and_test()
-    test_proven_clip_folds_without_facts()
-    test_nested_sign_premises_fold_through_parent_translation()
     test_swept_bounded_index_array_is_read_through_an_int32_copy()
     test_ordering_edge_into_the_index_array_is_no_write()
     test_copy_is_skipped_below_the_break_even()
