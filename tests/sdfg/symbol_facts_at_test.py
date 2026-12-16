@@ -6,7 +6,7 @@ import sympy
 
 import dace
 from dace import symbolic
-from dace.sdfg.state import LoopRegion, SymbolResolver
+from dace.sdfg.state import LoopRegion, SymbolResolver, numeric_expression
 
 ZERO = symbolic.pystr_to_symbolic("0")
 
@@ -318,6 +318,12 @@ def test_a_nested_mapping_to_a_comparison_adds_no_fact():
     assert symbolic.ask(le("1", "N"), SymbolResolver().facts_at(inner_state)) is symbolic.Truth.TRUE
 
 
+@pytest.mark.parametrize("text", ["la[k - 1] != 0 or k == 2", "k == 2 and la[0] > 0", "la is None", "la is not None"])
+def test_a_condition_is_no_numeric_expression(text: str):
+    """CloudSC's ``if_cond = llfall[it - 1] != 0 or it == 2`` became the fact ``if_cond == OR(...)``."""
+    assert numeric_expression(text) is None
+
+
 if __name__ == "__main__":
     test_loop_body_knows_the_iterator_range()
     test_loop_header_does_not_know_the_iterator_range()
@@ -357,3 +363,7 @@ if __name__ == "__main__":
     test_an_edge_assigning_an_array_read_does_not_create_a_stable_fact()
     test_an_edge_assigning_a_comparison_or_a_call_adds_no_fact()
     test_a_nested_mapping_to_a_comparison_adds_no_fact()
+    test_a_condition_is_no_numeric_expression("la[k - 1] != 0 or k == 2")
+    test_a_condition_is_no_numeric_expression("k == 2 and la[0] > 0")
+    test_a_condition_is_no_numeric_expression("la is None")
+    test_a_condition_is_no_numeric_expression("la is not None")
