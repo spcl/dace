@@ -5,13 +5,12 @@ from enum import Enum
 
 from dace import dtypes
 from dace import graphlib as nx
-from dace.libraries.standard.helper import CURRENT_STREAM_NAME, GPU_KERNEL_ACCESSIBLE_STORAGES
+from dace.libraries.standard.helper import CURRENT_STREAM_NAME, GPU_KERNEL_ACCESSIBLE_STORAGES, get_parent_maps
 from dace.libraries.standard.nodes.copy import CopyLibraryNode
 from dace.libraries.standard.nodes.fill import FillLibraryNode
 from dace.ordered import OrderedSet
 from dace.sdfg import SDFG, SDFGState, nodes
 from dace.sdfg.scope import is_devicelevel_gpu, is_in_scope
-from dace.transformation.helpers import get_parent_maps
 
 #: The stream connector: the legacy codegen's ambient stream name, which expanded code uses under both codegens
 STREAM_CONNECTOR = CURRENT_STREAM_NAME

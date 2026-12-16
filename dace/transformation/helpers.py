@@ -1856,77 +1856,6 @@ def offset_map(state: SDFGState, entry: nodes.MapEntry, dim: int, offset: symbol
         subgraph.replace(param, f"({param} - {offset})")
 
 
-def wrap_code_node_in_unit_gpu_map(state: SDFGState, node: nodes.CodeNode) -> tuple[nodes.MapEntry, nodes.MapExit]:
-    """
-    Wraps a free (top-level) code node in a one-iteration ``GPU_Device`` map, so that it executes
-    as a single-thread GPU kernel instead of host code.
-
-    :param state: The state in which the code node resides.
-    :param node: The code node to wrap. Must be at the top level of the state.
-    :return: The new map entry and exit nodes.
-    """
-    return wrap_code_node_in_unit_map(state, node, dtypes.ScheduleType.GPU_Device, "_gmap")
-
-
-def wrap_code_node_in_unit_map(
-    state: SDFGState, node: nodes.CodeNode, schedule: dtypes.ScheduleType, suffix: str = "_umap"
-) -> tuple[nodes.MapEntry, nodes.MapExit]:
-    """
-    Wraps a free (top-level) code node in a one-iteration map of the given schedule, so that the
-    node executes inside that scope instead of at the state's top level.
-
-    All edges of the node are rerouted through the new map entry/exit. Edges without connectors
-    (empty dependency memlets, common in autodiff-generated graphs) are rerouted without
-    connectors instead of being turned into ``IN_None``/``OUT_None`` connector names.
-
-    :param state: The state in which the code node resides.
-    :param node: The code node to wrap. Must be at the top level of the state.
-    :param schedule: The schedule of the new map.
-    :param suffix: Appended to the node's label to name the map and its parameter.
-    :return: The new map entry and exit nodes.
-    """
-    me, mx = state.add_map(node.label + suffix, {node.label + suffix + "i": "0:1"}, schedule=schedule)
-    in_edges = list(state.in_edges(node))
-    out_edges = list(state.out_edges(node))
-    me.in_connectors = {("IN_" + e.dst_conn): None for e in in_edges if e.dst_conn is not None}
-    me.out_connectors = {("OUT_" + e.dst_conn): None for e in in_edges if e.dst_conn is not None}
-    mx.in_connectors = {("IN_" + e.src_conn): None for e in out_edges if e.src_conn is not None}
-    mx.out_connectors = {("OUT_" + e.src_conn): None for e in out_edges if e.src_conn is not None}
-
-    # A data edge to/from the wrapped code node always carries a named connector, so a connector-less
-    # edge must be an empty-memlet ORDERING edge -- routing a non-empty memlet with no IN_/OUT_
-    # connector would silently drop its data path; assert the invariant to fail loud. Every new edge
-    # gets its own Memlet: never hand two live edges the same object.
-    for e in in_edges:
-        state.remove_edge(e)
-        if e.dst_conn is None:
-            assert e.data is None or e.data.is_empty(), (
-                f"connector-less in-edge into {node.label} carries a non-empty memlet {e.data}"
-            )
-            state.add_edge(e.src, e.src_conn, me, None, Memlet())
-            state.add_edge(me, None, e.dst, None, Memlet())
-        else:
-            state.add_edge(e.src, e.src_conn, me, "IN_" + e.dst_conn, copy.deepcopy(e.data))
-            state.add_edge(me, "OUT_" + e.dst_conn, e.dst, e.dst_conn, copy.deepcopy(e.data))
-    for e in out_edges:
-        state.remove_edge(e)
-        if e.src_conn is None:
-            assert e.data is None or e.data.is_empty(), (
-                f"connector-less out-edge from {node.label} carries a non-empty memlet {e.data}"
-            )
-            state.add_edge(e.src, None, mx, None, Memlet())
-            state.add_edge(mx, None, e.dst, e.dst_conn, Memlet())
-        else:
-            state.add_edge(e.src, e.src_conn, mx, "IN_" + e.src_conn, copy.deepcopy(e.data))
-            state.add_edge(mx, "OUT_" + e.src_conn, e.dst, e.dst_conn, copy.deepcopy(e.data))
-
-    # Keep the node inside the new scope even if it has no (remaining) inputs
-    if len(in_edges) == 0:
-        state.add_nedge(me, node, Memlet())
-
-    return me, mx
-
-
 def split_interstate_edges(cfg: ControlFlowRegion) -> None:
     """
     Splits all inter-state edges into edges with conditions and edges with assignments.
@@ -2480,15 +2409,6 @@ def contained_in(state: SDFGState, node: nodes.Node, scope: nodes.EntryNode) -> 
     return False
 
 
-def inside_map(sdfg: SDFG) -> bool:
-    """Whether ``sdfg`` is the body of a map at some level of nesting."""
-    while sdfg.parent_nsdfg_node is not None:
-        if sdfg.parent.entry_node(sdfg.parent_nsdfg_node) is not None:
-            return True
-        sdfg = sdfg.parent_sdfg
-    return False
-
-
 def get_parent_map(state: SDFGState, node: nodes.Node | None = None) -> tuple[nodes.EntryNode, SDFGState] | None:
     """
     Returns the map in which the state (and node) are contained in, or None if
@@ -2510,25 +2430,6 @@ def get_parent_map(state: SDFGState, node: nodes.Node | None = None) -> tuple[no
         curscope = cursdfg.parent_nsdfg_node
         cursdfg = cursdfg.parent_sdfg
     return None
-
-
-def get_parent_maps(state: SDFGState, node: nodes.Node) -> list[tuple[nodes.EntryNode, SDFGState]]:
-    """
-    Returns every scope enclosing the node, innermost first, continuing through enclosing nested SDFGs.
-
-    :param state: The state of the node.
-    :param node: The node to test.
-    :return: A list of (entry node, state) tuples, as get_parent_map returns them one at a time.
-    """
-    scopes = []
-    while state is not None:
-        entry = state.entry_node(node)
-        while entry is not None:
-            scopes.append((entry, state))
-            entry = state.entry_node(entry)
-        node = state.sdfg.parent_nsdfg_node
-        state = state.sdfg.parent
-    return scopes
 
 
 def redirect_edge(

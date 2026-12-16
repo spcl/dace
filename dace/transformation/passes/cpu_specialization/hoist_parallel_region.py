@@ -140,6 +140,7 @@ from dace.symbolic import as_basic
 from dace.transformation import helpers as xfh
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation.interstate import InlineSDFG
+from dace.transformation.interstate.move_loop_into_map import wrap_code_node_in_unit_map
 from dace.transformation.passes.analysis.loop_analysis import enclosing_loops, get_loop_stride
 from dace.transformation.passes.cpu_specialization.decide_cpu_parallel_axes import small_count, without_sequential_note
 from dace.transformation.passes.cpu_specialization.interchange_loops_into_lane_maps import unfold_small_maps
@@ -1007,8 +1008,8 @@ def outline(loop: LoopRegion, sdfg: SDFG, keep_outside: set[str]) -> None:
         if isinstance(block, SDFGState):
             for node in top_level_nodes(block):
                 if isinstance(node, nodes.Tasklet):
-                    xfh.wrap_code_node_in_unit_map(block, node, WORKSHARED, "_single")
-    team, _ = xfh.wrap_code_node_in_unit_map(state, nsdfg, dtypes.ScheduleType.CPU_Persistent, "_team")
+                    wrap_code_node_in_unit_map(block, node, WORKSHARED, "_single")
+    team, _ = wrap_code_node_in_unit_map(state, nsdfg, dtypes.ScheduleType.CPU_Persistent, "_team")
     if work is not None:
         share = int(Config.get("compiler", "cpu", "parallel_min_work_per_thread"))
         if share > 0:
@@ -1165,9 +1166,9 @@ class HoistParallelRegion(ppl.Pass):
                     # A statement outside a worksharing construct would run once per THREAD. One
                     # iteration of ``omp for`` runs it once, on one thread, with the barrier kept.
                     if isinstance(node, nodes.Tasklet) and node not in replicated:
-                        xfh.wrap_code_node_in_unit_map(block, node, WORKSHARED, "_single")
+                        wrap_code_node_in_unit_map(block, node, WORKSHARED, "_single")
                     elif small_reduction(node, block, resolver):
                         # Inside the ``omp for`` it must not open a team of its own
                         node.schedule = dtypes.ScheduleType.Sequential
-                        xfh.wrap_code_node_in_unit_map(block, node, WORKSHARED, "_single")
+                        wrap_code_node_in_unit_map(block, node, WORKSHARED, "_single")
         outline(loop, sdfg, top_level_loop_locals(sdfg, loop) - private)

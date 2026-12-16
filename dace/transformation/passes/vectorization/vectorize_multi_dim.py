@@ -32,6 +32,7 @@ import dace
 from dace import properties, symbolic
 from dace.config import Config
 from dace.dtypes import DeviceType
+from dace.libraries.standard.helper import get_parent_maps
 from dace.libraries.standard.nodes.reduce import Reduce
 from dace.libraries.tileops.dispatch import CPU_SIMD_ISAS, TileGroup, select_tile_implementation
 from dace.libraries.tileops.nodes import (
@@ -1173,7 +1174,7 @@ class VectorizeMultiDim(ppl.Pipeline):
                 if on_gpu and self._tile_group is not TileGroup.THREAD:
                     node.group, node.num_warps = self._tile_group, self._num_warps
                     node.lanes_per_thread = self._lanes_per_thread
-                    for entry, entry_state in helpers.get_parent_maps(parent, node):
+                    for entry, entry_state in get_parent_maps(parent, node):
                         if entry.map.schedule == dace.ScheduleType.GPU_Device:
                             # The tile maps size the block, not the size the offload chose.
                             entry.map.gpu_block_size = None

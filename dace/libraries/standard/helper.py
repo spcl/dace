@@ -9,8 +9,7 @@ import dace
 from dace import dtypes, library
 from dace.sdfg import nodes
 from dace.sdfg.scope import is_devicelevel_gpu, is_in_scope
-from dace.sdfg.state import LoopRegion, SymbolResolver
-from dace.transformation import helpers as xfh
+from dace.sdfg.state import LoopRegion, SDFGState, SymbolResolver
 from dace.transformation.helpers import get_parent_map_and_loop_scopes
 from dace.transformation.transformation import ExpandTransformation
 
@@ -114,8 +113,7 @@ def call_scratch_lifetime(
     from dace.transformation.passes.persistent_transients import persistent_size_symbols, size_symbols_at_root
 
     if any(
-        entry.schedule != dtypes.ScheduleType.Sequential
-        for entry, entry_state in xfh.get_parent_maps(parent_state, node)
+        entry.schedule != dtypes.ScheduleType.Sequential for entry, entry_state in get_parent_maps(parent_state, node)
     ):
         return dtypes.AllocationLifetime.State
     names = {str(free) for size in sizes for free in dace.symbolic.pystr_to_symbolic(size).free_symbols}
@@ -562,3 +560,22 @@ def connector_array(
     strides = [stride * step for stride, (_, _, step) in zip(desc.strides, memlet.subset)]
     sdfg.add_array(name, shape, dtype or desc.dtype, desc.storage, strides=strides)
     return shape
+
+
+def get_parent_maps(state: SDFGState, node: nodes.Node) -> list[tuple[nodes.EntryNode, SDFGState]]:
+    """
+    Returns every scope enclosing the node, innermost first, continuing through enclosing nested SDFGs.
+
+    :param state: The state of the node.
+    :param node: The node to test.
+    :return: A list of (entry node, state) tuples, as get_parent_map returns them one at a time.
+    """
+    scopes = []
+    while state is not None:
+        entry = state.entry_node(node)
+        while entry is not None:
+            scopes.append((entry, state))
+            entry = state.entry_node(entry)
+        node = state.sdfg.parent_nsdfg_node
+        state = state.sdfg.parent
+    return scopes
