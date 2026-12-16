@@ -1123,6 +1123,8 @@ class DataflowGraphView(BlockGraphView, abc.ABC):
     ):
         from dace.sdfg.replace import replace_dict
 
+        if self.sdfg is not None:
+            self.sdfg.drop_bound_names()
         replace_dict(self, repl, symrepl)
 
 
@@ -1281,6 +1283,8 @@ class ControlGraphView(BlockGraphView, abc.ABC):
         replace_in_graph: bool = True,
         replace_keys: bool = False,
     ):
+        if self.sdfg is not None:
+            self.sdfg.drop_bound_names()
         if symrepl is None:
             symrepl = {
                 symbolic.symbol(k): symbolic.pystr_to_symbolic(v) if isinstance(k, str) else v for k, v in repl.items()
@@ -1557,10 +1561,14 @@ class SDFGState(OrderedMultiDiConnectorGraph[nd.Node, mm.Memlet], ControlFlowBlo
             elif isinstance(node, nd.ConsumeEntry):
                 self.sdfg.release_scope_bound_symbols([node.consume.pe_index])
         self._clear_scopedict_cache()
+        if self.sdfg is not None:
+            self.sdfg.drop_bound_names()
         return super().add_node(node)
 
     def remove_node(self, node):
         self._clear_scopedict_cache()
+        if self.sdfg is not None:
+            self.sdfg.drop_bound_names()
         super().remove_node(node)
 
     def add_edge(self, u, u_connector, v, v_connector, memlet):
@@ -1581,16 +1589,22 @@ class SDFGState(OrderedMultiDiConnectorGraph[nd.Node, mm.Memlet], ControlFlowBlo
             v.add_in_connector(v_connector, force=True)
 
         self._clear_scopedict_cache()
+        if self.sdfg is not None:
+            self.sdfg.drop_bound_names()
         result = super().add_edge(u, u_connector, v, v_connector, memlet)
         memlet.try_initialize(self.sdfg, self, result)
         return result
 
     def remove_edge(self, edge):
         self._clear_scopedict_cache()
+        if self.sdfg is not None:
+            self.sdfg.drop_bound_names()
         super().remove_edge(edge)
 
     def remove_edge_and_connectors(self, edge):
         self._clear_scopedict_cache()
+        if self.sdfg is not None:
+            self.sdfg.drop_bound_names()
         super().remove_edge(edge)
         if edge.src_conn in edge.src.out_connectors:
             edge.src.remove_out_connector(edge.src_conn)
@@ -3293,7 +3307,14 @@ class AbstractControlFlowRegion(
             raise TypeError("Expected InterstateEdge, got " + str(type(data)))
         if dst is self._cached_start_block:
             self._cached_start_block = None
+        if self.sdfg is not None:
+            self.sdfg.drop_bound_names()
         return super().add_edge(src, dst, data)
+
+    def remove_edge(self, edge):
+        if self.sdfg is not None:
+            self.sdfg.drop_bound_names()
+        super().remove_edge(edge)
 
     def _ensure_unique_block_name(self, proposed: str | None = None) -> str:
         # ``add_node`` and the ``label`` setter record every name; a removed block keeps its name reserved
@@ -3334,6 +3355,8 @@ class AbstractControlFlowRegion(
         else:
             sdfg = self.sdfg
         node.sdfg = sdfg
+        if self.sdfg is not None:
+            self.sdfg.drop_bound_names()
         if isinstance(node, SDFGState) and sdfg is not None:
             from dace.sdfg.symbol_repo import bound_names  # Avoid import loop
 
@@ -3374,6 +3397,8 @@ class AbstractControlFlowRegion(
         else:
             start_block = None
             self._start_block = None
+        if self.sdfg is not None:
+            self.sdfg.drop_bound_names()
         super().remove_node(node)
         self._cached_start_block = None
         if start_block is node:
@@ -4458,9 +4483,13 @@ class ConditionalBlock(AbstractControlFlowRegion):
         # invalidate here instead. Without this the branch's blocks keep ``sdfg is None``.
         for n in branch.all_control_flow_blocks():
             n.sdfg = self.sdfg
+        if self.sdfg is not None:
+            self.sdfg.drop_bound_names()
         self.reset_cfg_list()
 
     def remove_branch(self, branch: ControlFlowRegion):
+        if self.sdfg is not None:
+            self.sdfg.drop_bound_names()
         self._branches = [(c, b) for c, b in self._branches if b is not branch]
 
     def get_meta_codeblocks(self):

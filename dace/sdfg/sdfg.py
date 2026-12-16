@@ -611,6 +611,9 @@ class SDFG(ControlFlowRegion):
     the `Memlet` class documentation.
     """
 
+    #: The names the scopes and interstate edges of this SDFG bind, for ``is_name_used``. See ``drop_bound_names``.
+    bound_names_cache: frozenset[str] | None = None
+
     name = Property(dtype=str, category="General", desc="Name of the SDFG")
     arg_names = ListProperty(
         element_type=str, category="Frontend", desc="Ordered argument names (used for calling conventions)."
@@ -2125,7 +2128,18 @@ class SDFG(ControlFlowRegion):
         if name in self.constants_prop:
             return True
         # Scopes and interstate edges bind names the symbol table does not declare
-        return name in scope_bound_names(self) or name in interstate_bound_names(self)
+        if self.bound_names_cache is None:
+            self.bound_names_cache = frozenset(scope_bound_names(self) | interstate_bound_names(self))
+        return name in self.bound_names_cache
+
+    def drop_bound_names(self) -> None:
+        """Drops the cached names this SDFG's scopes and interstate edges bind (see ``is_name_used``).
+
+        Adding or removing a node, an edge or a block and replacing names drop it. Editing scope parameters, loop
+        variables or interstate assignments in place (e.g., ``entry.map.params = [...]``) does not: call this after
+        such an edit.
+        """
+        self.bound_names_cache = None
 
     def is_name_free(self, name: str) -> bool:
         """Test if `name` is free, i.e. is not used by anything else."""

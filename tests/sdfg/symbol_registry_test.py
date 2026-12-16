@@ -340,6 +340,8 @@ def test_bound_names_stay_fresh():
     assert "y" in scope_bound_names(sdfg)
     assert sdfg.add_transient("y", [1], dace.float64, find_new_name=True)[0] != "y"
     entry.map.params = ["z"]
+    # Used names are cached: an in-place edit of scope parameters needs the drop
+    sdfg.drop_bound_names()
     assert sdfg.find_new_symbol("z") != "z"
 
 
@@ -450,6 +452,25 @@ def test_an_undeclared_shape_symbol_takes_the_dtype_of_its_object():
     assert sdfg.symbols["M"] == symbolic.DEFAULT_SYMBOL_TYPE
 
 
+def test_a_name_bound_after_a_lookup_is_used():
+    """``is_name_used`` caches the names scopes and edges bind: binding one after a lookup must still count."""
+    sdfg = dace.SDFG("bound_after_lookup")
+    sdfg.add_array("A", [4], dace.float64)
+    state = sdfg.add_state(is_start_block=True)
+    assert all(sdfg.is_name_free(name) for name in ("k", "k2", "l", "m"))
+    state.add_mapped_tasklet(
+        "t", {"k": "0:4"}, {"a": dace.Memlet("A[k]")}, "b = a", {"b": dace.Memlet("A[k]")}, external_edges=True
+    )
+    assert sdfg.is_name_used("k")
+    loop = LoopRegion("loop", "l < 4", "l", "l = 0", "l = l + 1")
+    loop.add_state(is_start_block=True)
+    sdfg.add_node(loop)
+    sdfg.add_edge(state, loop, dace.InterstateEdge(assignments={"m": "1"}))
+    assert sdfg.is_name_used("l") and sdfg.is_name_used("m")
+    state.replace_dict({"k": "k2"})
+    assert sdfg.is_name_used("k2")
+
+
 if __name__ == "__main__":
     test_loop_variable_cannot_be_added_as_symbol()
     test_scope_takes_over_a_symbol_a_shape_declared()
@@ -490,3 +511,4 @@ if __name__ == "__main__":
     test_a_rounding_folds_once_substitution_leaves_an_integer()
     test_a_rounding_of_a_float_or_a_fraction_stays()
     test_an_undeclared_shape_symbol_takes_the_dtype_of_its_object()
+    test_a_name_bound_after_a_lookup_is_used()
