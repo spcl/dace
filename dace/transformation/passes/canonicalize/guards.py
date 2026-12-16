@@ -2489,12 +2489,36 @@ def distribute_guards_into_maps(sdfg: SDFG, any_chain: bool = False) -> int:
     """Distribute every maps-only guard into its branch maps."""
     moved = 0
     while True:
+        # Innermost first, so a guard whose inner guards moved out comes after them in the same sweep
+        swept = 0
         for cb in reversed(list(sdfg.all_control_flow_regions(recursive=True))):
-            if isinstance(cb, ConditionalBlock) and distribute_guard(cb, any_chain):
-                moved += 1
-                break
-        else:
+            if not isinstance(cb, ConditionalBlock):
+                continue
+            if cb.parent_graph is None or cb not in cb.parent_graph.nodes():
+                continue  # removed by an earlier distribution of this sweep
+            if distribute_guard(cb, any_chain):
+                swept += 1
+        moved += swept
+        if swept == 0:
             return moved
+
+
+class GuardFactCache:
+    """``guard_facts`` of one SDFG, computed once and kept until a rewrite drops them."""
+
+    __slots__ = ("sdfg", "found")
+
+    def __init__(self, sdfg: SDFG) -> None:
+        self.sdfg = sdfg
+        self.found: list[GuardFact] | None = None
+
+    def get(self) -> list[GuardFact]:
+        if self.found is None:
+            self.found = guard_facts(self.sdfg)
+        return self.found
+
+    def drop(self) -> None:
+        self.found = None
 
 
 @make_properties
@@ -2545,29 +2569,37 @@ class NormalizeGuards(ppl.Pass):
     def depends_on(self) -> list[type[ppl.Pass] | ppl.Pass]:
         return []
 
-    def fold_constant_guards(self, sdfg: SDFG) -> int:
+    def fold_constant_guards(self, sdfg: SDFG, facts: GuardFactCache | None = None) -> int:
         """Row 1: fold guards LiftTrivialIf proves constant (literals, contradictions, range decides)."""
-        if not guard_facts(sdfg):
+        facts = facts or GuardFactCache(sdfg)
+        if not facts.get():
             return 0
         return count_rewrites(LiftTrivialIf().apply_pass(sdfg, {}))
 
-    def hoist_guards(self, sdfg: SDFG) -> int:
+    def hoist_guards(self, sdfg: SDFG, facts: GuardFactCache | None = None) -> int:
         """Row 2: hoist each guard out of the maps it is invariant over, one level per fixpoint round."""
-        if not any(isinstance(fact.invariant_up_to, SDFG) for fact in guard_facts(sdfg)):
+        facts = facts or GuardFactCache(sdfg)
+        if not any(isinstance(fact.invariant_up_to, SDFG) for fact in facts.get()):
             return 0
         return count_rewrites(hoist_map_invariant_guards(sdfg))
 
-    def sink_guards_to_maps(self, sdfg: SDFG) -> int:
+    def sink_guards_to_maps(self, sdfg: SDFG, facts: GuardFactCache | None = None) -> int:
         """Row 3: sink a guard whose arms hold only maps into those maps, nested-guard case included.
 
         When row 2 runs in the same fixpoint, a guard around the sole map of its state stays where row 2 put it.
         """
+        facts = facts or GuardFactCache(sdfg)
         keep_unswitched = not self.final_distribute and 2 in self.rows
         total = 0
         while True:
             moved = move_guards_into_maps(sdfg, keep_unswitched)
-            if any(all(kind is ArmKind.MAPS_ONLY for kind in fact.arms) for fact in guard_facts(sdfg)):
-                moved += distribute_guards_into_maps(sdfg)
+            if moved:
+                facts.drop()
+            if any(all(kind is ArmKind.MAPS_ONLY for kind in fact.arms) for fact in facts.get()):
+                distributed = distribute_guards_into_maps(sdfg)
+                if distributed:
+                    facts.drop()
+                moved += distributed
             total += moved
             if moved == 0:
                 return total
@@ -2581,9 +2613,10 @@ class NormalizeGuards(ppl.Pass):
                 merged += try_merge_branch_maps(nested, block, arrays)
         return merged
 
-    def merge_guards(self, sdfg: SDFG) -> int:
+    def merge_guards(self, sdfg: SDFG, facts: GuardFactCache | None = None) -> int:
         """Row 4: merge equal or opposite neighbours and fold a guard nested alone, over per-branch conditions."""
-        if not guard_facts(sdfg):
+        facts = facts or GuardFactCache(sdfg)
+        if not facts.get():
             return 0
         merged = count_rewrites(merge_equal_or_opposite_guards(sdfg))
         selected = self.merge_branch_map_pairs(sdfg)
@@ -2594,11 +2627,12 @@ class NormalizeGuards(ppl.Pass):
         fusion.matching_only = True
         return merged + count_rewrites(PatternMatchAndApplyRepeated([fusion]).apply_pass(sdfg, {}))
 
-    def if_convert(self, sdfg: SDFG) -> int:
+    def if_convert(self, sdfg: SDFG, facts: GuardFactCache | None = None) -> int:
         """Row 5: if-convert arms that only store, element or map granularity, never mixed control flow."""
+        facts = facts or GuardFactCache(sdfg)
         if not any(
             all(kind in (ArmKind.STORES_ONLY, ArmKind.ONE_ELEMENT, ArmKind.MAPS_ONLY) for kind in fact.arms)
-            for fact in guard_facts(sdfg)
+            for fact in facts.get()
         ):
             return 0
         converted = 0
@@ -2609,9 +2643,10 @@ class NormalizeGuards(ppl.Pass):
                     converted += convert_same_element_chain(nested, block)
         return converted
 
-    def bind_equality_guarded_axes(self, sdfg: SDFG) -> int:
+    def bind_equality_guarded_axes(self, sdfg: SDFG, facts: GuardFactCache | None = None) -> int:
         """Row 6: bind a map axis to the value a guard over it compares against, a lookup for a scan."""
-        if not any(isinstance(fact.invariant_up_to, nodes.MapEntry) for fact in guard_facts(sdfg)):
+        facts = facts or GuardFactCache(sdfg)
+        if not any(isinstance(fact.invariant_up_to, nodes.MapEntry) for fact in facts.get()):
             return 0
         applied = 0
         for state in [s for sd in sdfg.all_sdfgs_recursive() for s in sd.states()]:
@@ -2634,6 +2669,7 @@ class NormalizeGuards(ppl.Pass):
             total += distribute_guards_into_maps(sdfg, any_chain=True)
             return total or None
         total = 0
+        facts = GuardFactCache(sdfg)
         while True:
             progress = 0
             for row, apply_row in enumerate(
@@ -2648,7 +2684,10 @@ class NormalizeGuards(ppl.Pass):
                 start=1,
             ):
                 if row in self.rows:
-                    progress += apply_row(sdfg)
+                    changed = apply_row(sdfg, facts)
+                    if changed:
+                        facts.drop()
+                    progress += changed
             total += progress
             if progress == 0:
                 break
