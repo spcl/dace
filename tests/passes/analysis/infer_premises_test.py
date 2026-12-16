@@ -116,7 +116,7 @@ def test_an_unsigned_argument_array_is_nonnegative_and_a_signed_one_is_not():
     sdfg.add_array("T", [4], dace.uint32, transient=True)
     sdfg.add_state()
     assert InferPremises().apply_pass(sdfg, {}) == {"InferDtypeBounds": 1}
-    assert [f.kind for f in sdfg.data_assumptions("U")] == [dace.symbolic.PremiseKind.NONNEGATIVE]
+    assert [f.kind for f in sdfg.data_assumptions("U")] == [dace.symbolic.PremiseKind.BOUND]
     assert sdfg.data_assumptions("S") == () and sdfg.data_assumptions("T") == ()
     assert InferPremises().apply_pass(sdfg, {}) is None
 
@@ -142,7 +142,7 @@ def test_sign_facts_record_nonnegative_squares():
     assert InferPremises().apply_pass(sdfg, {}) == {"InferSignFacts": 5}
     for name in ("t", "u"):
         (fact,) = sdfg.data_assumptions(name)
-        assert fact.kind is dace.symbolic.PremiseKind.NONNEGATIVE
+        assert (fact.kind, fact.lo, fact.hi, fact.strict) == (dace.symbolic.PremiseKind.BOUND, 0, None, False)
         assert fact.source is dace.symbolic.PremiseSource.INFERRED
         assert data_fact_from_json(data_fact_to_json(fact)) == fact
         assert data_fact_to_json(fact)["source"] == "INFERRED"

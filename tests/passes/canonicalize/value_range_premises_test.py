@@ -8,13 +8,13 @@ import sympy
 import dace
 from dace.sdfg import nodes
 from dace.sdfg.symbol_repo import data_fact_from_json, data_fact_to_json
-from dace.symbolic import Premise, PremiseKind
+from dace.symbolic import DistinctGroup, Premise, PremiseKind
 from dace.transformation.passes.canonicalize.premises.sign_premises import SignPremises
 from dace.transformation.passes.cpu_specialization.narrow_index_arrays import NarrowIndexArrays
 
 N = dace.symbol("N")
 NNZ = dace.symbol("NNZ")
-INT32 = Premise(PremiseKind.BOUNDED, sympy.Integer(0), sympy.Integer(2**31 - 1))
+INT32 = Premise(PremiseKind.BOUND, sympy.Integer(0), sympy.Integer(2**31 - 1))
 
 
 def tasklet_code(sdfg: dace.SDFG) -> list[str]:
@@ -29,7 +29,12 @@ def hints(sdfg: dace.SDFG) -> list[str]:
     ]
 
 
-@dace.program(facts={"a": Premise(PremiseKind.NONNEGATIVE), "p": Premise(PremiseKind.POSITIVE)})
+@dace.program(
+    facts={
+        "a": Premise(PremiseKind.BOUND, sympy.Integer(0)),
+        "p": Premise(PremiseKind.BOUND, sympy.Integer(0), strict=True),
+    }
+)
 def clips(a: dace.float64[N], p: dace.float64[N], c: dace.float64[N], b: dace.float64[N]):
     for i in dace.map[0:N]:
         b[i] = np.maximum(0.0, a[i]) + abs(a[i]) + np.where(p[i] > 0.0, c[i] / p[i], 0.0) + np.maximum(c[i], 0.0)
@@ -48,15 +53,20 @@ def nested_body(a: dace.float64[N], p: dace.float64[N], c: dace.float64[N], b: d
         b[i] = np.maximum(0.0, a[i]) + abs(a[i]) + np.where(p[i] > 0.0, c[i] / p[i], 0.0) + np.maximum(c[i], 0.0)
 
 
-@dace.program(facts={"a": Premise(PremiseKind.NONNEGATIVE), "p": Premise(PremiseKind.POSITIVE)})
+@dace.program(
+    facts={
+        "a": Premise(PremiseKind.BOUND, sympy.Integer(0)),
+        "p": Premise(PremiseKind.BOUND, sympy.Integer(0), strict=True),
+    }
+)
 def nested_clips(a: dace.float64[N], p: dace.float64[N], c: dace.float64[N], b: dace.float64[N]):
     nested_body(a, p, c, b)
 
 
 #: A CSR pattern: nondecreasing row pointers, and columns distinct within each row
 CSR = {
-    "ptr": Premise(PremiseKind.NONDECREASING, sympy.Integer(0), N),
-    "idx": [INT32, Premise(PremiseKind.SEGMENT_INJECTIVE, segments="ptr")],
+    "ptr": Premise(PremiseKind.ORDER, sympy.Integer(0), N),
+    "idx": [INT32, Premise(PremiseKind.DISTINCT, group=DistinctGroup.SEGMENT, segments="ptr")],
 }
 
 
@@ -95,7 +105,7 @@ def gather_three_times(idx: dace.int64[NNZ], x: dace.float64[N], y: dace.float64
 def test_positive_fact_is_elementwise_and_serializes() -> None:
     sdfg = dace.SDFG("positive_fact")
     sdfg.add_array("A", [N, 3], dace.float64)
-    sdfg.add_data_assumption("A", Premise(PremiseKind.POSITIVE))
+    sdfg.add_data_assumption("A", Premise(PremiseKind.BOUND, sympy.Integer(0), strict=True))
     sdfg.add_state()
     sdfg.validate()
     (fact,) = sdfg.data_assumptions("A")

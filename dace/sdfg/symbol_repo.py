@@ -18,6 +18,7 @@ from dace.sdfg import nodes
 from dace.sdfg.state import AbstractControlFlowRegion, ControlFlowRegion, LoopRegion, SDFGState
 from dace.sdfg.validation import InvalidSDFGError
 from dace.symbolic_facts import (
+    DistinctGroup,
     Facts,
     InconsistentAssumptionsError,
     Predicate,
@@ -297,6 +298,10 @@ def data_fact_to_json(fact: Premise) -> dict[str, Any]:
             result[key] = symbolic.serialize_symbolic(bound)
     if fact.sentinel is not None:
         result["sentinel"] = fact.sentinel
+    if fact.strict:
+        result["strict"] = True
+    if fact.group is not None:
+        result["group"] = fact.group.name
     if fact.segments is not None:
         result["segments"] = fact.segments
     if fact.partners is not None:
@@ -325,6 +330,8 @@ def data_fact_from_json(obj: dict[str, Any]) -> Premise:
         width,
         partners,
         grid,
+        obj.get("strict", False),
+        DistinctGroup[obj["group"]] if "group" in obj else None,
         PremiseSource[obj["source"]] if "source" in obj else PremiseSource.DECLARED,
         obj.get("origin", ""),
     )
@@ -571,20 +578,10 @@ class SymbolRepo:
 
     def validate_data_fact(self, sdfg: "SDFG", name: str, desc: Any, fact: Premise) -> None:
         """Raises ``InvalidSDFGError`` if ``fact`` cannot hold for container ``name`` with descriptor ``desc``."""
-        elementwise = (
-            PremiseKind.NONNEGATIVE,
-            PremiseKind.BOUNDED,
-            PremiseKind.POSITIVE,
-            PremiseKind.ROW_INJECTIVE,
-            PremiseKind.COLUMN_INJECTIVE,
-            PremiseKind.SYMMETRIC_ADJACENCY,
-            PremiseKind.HERMITIAN,
-            PremiseKind.ZERO_TAIL,
-        )
         if fact.kind is PremiseKind.SYMMETRIC_LAST_TWO_AXES:
             if len(desc.shape) < 2:
                 raise InvalidSDFGError(f'{fact.kind.name} of "{name}" needs rank two or more', sdfg, None)
-        elif fact.kind not in elementwise and len(desc.shape) != 1:
+        elif not fact.any_rank() and len(desc.shape) != 1:
             raise InvalidSDFGError(f'{fact.kind.name} of "{name}" needs a one-dimensional container', sdfg, None)
         missing = fact.missing_fields()
         if missing:

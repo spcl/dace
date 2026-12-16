@@ -1380,13 +1380,13 @@ class SDFG(ControlFlowRegion):
         self._symbol_repo.set_data_facts(name, facts)
 
     def check_data_fact(self, name: str, fact: symbolic.Premise) -> None:
-        """Raises if ``fact`` cannot hold for container ``name``: a kind other than ``NONNEGATIVE``, ``BOUNDED``,
-        ``POSITIVE``, ``ROW_INJECTIVE``, ``COLUMN_INJECTIVE``, ``HERMITIAN`` or ``ZERO_TAIL`` on a container that is not
-        one-dimensional (``SYMMETRIC_ADJACENCY``: not at least two-dimensional, or a block table of another shape), a
-        ``COLUMN_INJECTIVE`` on one that is not two-dimensional, a named container that does not exist, a coloring
-        without a color container of the same shape, a ``HERMITIAN`` without partners and grid, a
-        ``SYMMETRIC_LAST_TWO_AXES`` on one whose last two extents are provably unequal, or a sentinel-free
-        ``INJECTIVE`` whose value range is provably smaller than the container's extent.
+        """Raises if ``fact`` cannot hold for container ``name``: a fact not stated for any rank (see
+        :meth:`~dace.symbolic_facts.Premise.any_rank`) on a container that is not one-dimensional
+        (``SYMMETRIC_ADJACENCY``: not at least two-dimensional, or a block table of another shape), a ``COLUMN``
+        ``DISTINCT`` on one that is not two-dimensional, a named container that does not exist, a ``COLOR``
+        ``DISTINCT`` without a color container of the same shape, a ``HERMITIAN`` without partners and grid, a
+        ``SYMMETRIC_LAST_TWO_AXES`` on one whose last two extents are provably unequal, or a sentinel-free ``ALL``
+        ``DISTINCT`` whose value range is provably smaller than the container's extent.
 
         :raise KeyError: If the container does not exist.
         :raise InconsistentAssumptionsError: If the fact cannot hold.
@@ -1395,15 +1395,6 @@ class SDFG(ControlFlowRegion):
         if desc is None:
             raise KeyError(f'Container "{name}" does not exist')
         problems = []
-        elementwise = (
-            symbolic.PremiseKind.NONNEGATIVE,
-            symbolic.PremiseKind.BOUNDED,
-            symbolic.PremiseKind.POSITIVE,
-            symbolic.PremiseKind.ROW_INJECTIVE,
-            symbolic.PremiseKind.COLUMN_INJECTIVE,
-            symbolic.PremiseKind.HERMITIAN,
-            symbolic.PremiseKind.ZERO_TAIL,
-        )
         if fact.kind is symbolic.PremiseKind.SYMMETRIC_ADJACENCY:
             blocks = self._arrays.get(fact.segments) if fact.segments is not None else desc
             if len(desc.shape) < 2 or (blocks is not None and list(blocks.shape) != list(desc.shape)):
@@ -1415,18 +1406,20 @@ class SDFG(ControlFlowRegion):
                 symbolic.Relation(symbolic.RelationKind.NE, desc.shape[-2], desc.shape[-1]), self.facts()
             ):
                 problems.append(f"{fact.kind.name} needs two equal last axes, not shape {desc.shape}")
-        elif fact.kind not in elementwise and len(desc.shape) != 1:
+        elif not fact.any_rank() and len(desc.shape) != 1:
             problems.append(f"{fact.kind.name} needs a one-dimensional container, not shape {desc.shape}")
-        if fact.kind is symbolic.PremiseKind.COLUMN_INJECTIVE and len(desc.shape) != 2:
-            problems.append(f"COLUMN_INJECTIVE needs a two-dimensional container, not shape {desc.shape}")
+        distinct = fact.kind is symbolic.PremiseKind.DISTINCT
+        if distinct and fact.group is symbolic.DistinctGroup.COLUMN and len(desc.shape) != 2:
+            problems.append(f"a COLUMN DISTINCT needs a two-dimensional container, not shape {desc.shape}")
         problems += [f'"{other}" is not a container' for other in fact.containers() if other not in self._arrays]
-        coloring = self._arrays.get(fact.segments) if fact.kind is symbolic.PremiseKind.COLOR_INJECTIVE else desc
+        coloring = self._arrays.get(fact.segments) if distinct and fact.group is symbolic.DistinctGroup.COLOR else desc
         if coloring is None or (coloring is not desc and list(coloring.shape) != list(desc.shape)):
             problems.append(f"a coloring needs a color container of shape {desc.shape}")
         if fact.kind is symbolic.PremiseKind.HERMITIAN and (fact.partners is None or not fact.grid):
             problems.append("HERMITIAN needs its partner index arrays and the grid shape")
         if (
-            fact.kind is symbolic.PremiseKind.INJECTIVE
+            distinct
+            and fact.group is symbolic.DistinctGroup.ALL
             and fact.sentinel is None
             and fact.lo is not None
             and len(desc.shape) == 1

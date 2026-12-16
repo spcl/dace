@@ -46,7 +46,7 @@ from dace.sdfg.state import (
     rehome_claimed_block,
 )
 from dace.sdfg.tasklet_utils import integer_division
-from dace.symbolic_facts import PremiseKind
+from dace.symbolic_facts import DistinctGroup, PremiseKind
 from dace.transformation import helpers as xfh
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation import transformation
@@ -1210,7 +1210,7 @@ def scalar_load(inner: SDFG, name: str, param: str) -> tuple[str, subsets.Subset
 def bounded_within(inner: SDFG, array: str, low: Any, high: Any) -> bool:
     """Whether a data fact bounds every array entry in [low, high]."""
     for fact in SymbolResolver().data_facts_at(inner.start_block, array):
-        if fact.kind not in (PremiseKind.BOUNDED, PremiseKind.INJECTIVE) or fact.sentinel is not None:
+        if not (fact.kind is PremiseKind.BOUND or fact.is_distinct(DistinctGroup.ALL)) or fact.sentinel is not None:
             continue
         if fact.lo is None or fact.hi is None:
             continue

@@ -346,17 +346,36 @@ def test_a_declared_unbounded_nondecreasing_input_admits_no_decreasing_witness()
     """``p[0] > p[1]`` fires only on a decreasing ``p``: with ``p`` declared nondecreasing (no bounds stated) the
     guard can never hold, so no witness may name it -- the bounded declaration already refused it."""
     assert isinstance(conflict_witness("p[0] > p[1]", None), dict), "undeclared, the guard input can decrease"
-    unbounded = {"p": (symbolic.Premise(symbolic.PremiseKind.NONDECREASING),)}
+    unbounded = {"p": (symbolic.Premise(symbolic.PremiseKind.ORDER),)}
     assert conflict_witness("p[0] > p[1]", unbounded) is None
-    bounded = {"p": (symbolic.Premise(symbolic.PremiseKind.NONDECREASING, sp.Integer(0), N - 1),)}
+    bounded = {"p": (symbolic.Premise(symbolic.PremiseKind.ORDER, sp.Integer(0), N - 1),)}
     assert conflict_witness("p[0] > p[1]", bounded) is None
 
 
+def test_a_declared_strict_bound_excludes_its_lower_end_from_the_witness_search():
+    """``p[0] < 1`` fires on a nonnegative ``p`` (``p[0] == 0``) but never on a positive one: the strict lower bound
+    ``p > 0`` of an integer entry is ``p >= 1``."""
+    nonnegative = {"p": (symbolic.Premise(symbolic.PremiseKind.BOUND, sp.Integer(0)),)}
+    positive = {"p": (symbolic.Premise(symbolic.PremiseKind.BOUND, sp.Integer(0), strict=True),)}
+    assert isinstance(conflict_witness("p[0] < 1", nonnegative), dict)
+    assert conflict_witness("p[0] < 1", positive) is None
+
+
+def test_a_declared_order_with_a_width_admits_no_closer_witness():
+    """``p[1] < p[0] + 2`` never holds when ``p[0] + 2 <= p[1]``, and does when only ``p[0] <= p[1]``."""
+    wide = {"p": (symbolic.disjoint_segments(0, N - 1, 2),)}
+    plain = {"p": (symbolic.Premise(symbolic.PremiseKind.ORDER, sp.Integer(0), N - 1),)}
+    assert isinstance(conflict_witness("p[1] < p[0] + 2", plain), dict)
+    assert conflict_witness("p[1] < p[0] + 2", wide) is None
+
+
 def test_a_declared_fact_of_an_unencoded_kind_refuses_the_witness_search():
-    """A ``SEGMENT_INJECTIVE`` premise is not stated over the read elements, so the search refuses instead of
+    """A ``SEGMENT`` ``DISTINCT`` premise is not stated over the read elements, so the search refuses instead of
     naming a model (``p[i] == 0`` at two iterations) it never checked against the premise."""
     assert isinstance(conflict_witness("p[i] == 0", None), dict), "undeclared, both iterations can read 0"
-    segment = {"p": (symbolic.Premise(symbolic.PremiseKind.SEGMENT_INJECTIVE, segments="rows"),)}
+    segment = {
+        "p": (symbolic.Premise(symbolic.PremiseKind.DISTINCT, group=symbolic.DistinctGroup.SEGMENT, segments="rows"),)
+    }
     assert conflict_witness("p[i] == 0", segment) is None
 
 
@@ -364,7 +383,7 @@ def test_a_declared_fact_on_a_two_dimensional_guard_input_refuses_the_witness_se
     """``p[i, i] < 0`` never fires on a nonnegative ``p``, but the read indices of a two-dimensional input do not
     name its elements to the one-dimensional encoding, so the search refuses rather than choosing ``p[i, i] < 0``."""
     assert isinstance(conflict_witness("p[i, i] < 0", None), dict), "undeclared, the guard input can be negative"
-    nonnegative = {"p": (symbolic.Premise(symbolic.PremiseKind.NONNEGATIVE),)}
+    nonnegative = {"p": (symbolic.Premise(symbolic.PremiseKind.BOUND, sp.Integer(0)),)}
     assert conflict_witness("p[i, i] < 0", nonnegative) is None
 
 
@@ -401,5 +420,7 @@ if __name__ == "__main__":
     test_a_symbolic_power_is_at_least_one_and_a_negative_one_untranslatable()
     test_an_unknown_function_is_the_same_value_for_the_same_arguments()
     test_a_declared_unbounded_nondecreasing_input_admits_no_decreasing_witness()
+    test_a_declared_strict_bound_excludes_its_lower_end_from_the_witness_search()
+    test_a_declared_order_with_a_width_admits_no_closer_witness()
     test_a_declared_fact_of_an_unencoded_kind_refuses_the_witness_search()
     test_a_declared_fact_on_a_two_dimensional_guard_input_refuses_the_witness_search()

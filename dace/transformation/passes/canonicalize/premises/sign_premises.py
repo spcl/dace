@@ -6,7 +6,7 @@ equal to ``c``, and decides ``x >= 0`` and ``x < 0``; a positive ``x`` also deci
 and ``x != 0``. The domain test that guards a ``sqrt``, ``log`` or division is such a test, and a select on a decided
 test keeps one side.
 
-A value is known nonnegative or positive when a recorded ``NONNEGATIVE``, ``POSITIVE`` or ``BOUNDED`` premise says
+A value is known nonnegative or positive when a recorded ``BOUND`` premise says
 so at the tasklet's state: declared on entry for inputs the program never writes before it, or inferred by
 :func:`~dace.transformation.passes.analysis.infer_premises.infer_sign_facts` for transients the program computes
 (a clip at zero, a square). The lookup is the CPF transfer: entry facts killed by a write, joined by intersection,
@@ -21,7 +21,7 @@ from dace.frontend.python import astutils
 from dace.properties import CodeBlock
 from dace.sdfg import nodes
 from dace.sdfg.state import SDFGState, SymbolResolver
-from dace.symbolic_facts import PremiseKind, PremiseSource
+from dace.symbolic_facts import PremiseSource
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation.passes.analysis import array_facts
 from dace.transformation.passes.analysis.infer_premises import SIGN_ORIGIN, infer_sign_facts
@@ -174,11 +174,11 @@ def recorded_signs(resolver: SymbolResolver, state: SDFGState) -> Signs:
     pos: set[str] = set()
     for name in state.sdfg.arrays:
         for fact in resolver.data_facts_at(state, name):
-            low = fact.lo if fact.kind is PremiseKind.BOUNDED and fact.lo is not None and fact.lo.is_number else None
-            if fact.kind is PremiseKind.POSITIVE or (low is not None and low > 0):
+            if not fact.is_nonnegative():
+                continue
+            nonneg.add(name)
+            if fact.strict or fact.lo > 0:
                 pos.add(name)
-            if fact.kind in (PremiseKind.NONNEGATIVE, PremiseKind.POSITIVE) or (low is not None and low >= 0):
-                nonneg.add(name)
     return Signs(frozenset(nonneg), frozenset(pos))
 
 

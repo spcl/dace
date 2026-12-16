@@ -7,6 +7,7 @@ import dataclasses
 
 import numpy as np
 import pytest
+import sympy
 
 import dace
 from dace.libraries.standard.nodes.fill.node import FillLibraryNode
@@ -278,7 +279,7 @@ def tasklet_indexed_scatter(injective: bool) -> dace.SDFG:
     state.add_edge(state.add_read("val"), None, tasklet, "__inp", dace.Memlet("val[r]"))
     state.add_edge(tasklet, "__out", state.add_write("out"), None, dace.Memlet("out[0:N]", dynamic=True))
     if injective:
-        sdfg.add_data_assumption("idx", dace.symbolic.Premise(dace.symbolic.PremiseKind.INJECTIVE))
+        sdfg.add_data_assumption("idx", dace.symbolic.Premise(dace.symbolic.PremiseKind.DISTINCT))
     return sdfg
 
 
@@ -390,7 +391,10 @@ def test_unique_column_indices_per_row_map_the_row_scatter():
     loop's lift creates."""
     sdfg = scatter_rows.to_sdfg(simplify=True)
     sdfg.add_data_assumption(
-        "indices", dace.symbolic.Premise(dace.symbolic.PremiseKind.SEGMENT_INJECTIVE, segments="indptr")
+        "indices",
+        dace.symbolic.Premise(
+            dace.symbolic.PremiseKind.DISTINCT, group=dace.symbolic.DistinctGroup.SEGMENT, segments="indptr"
+        ),
     )
     ParallelizeLoops().apply_pass(sdfg, {})
     assert not loop_variables(sdfg)
@@ -425,7 +429,7 @@ def test_data_assumptions_serialize_rename_and_validate():
     assert str(fact.hi) == "K - 1" and not loaded.data_assumptions("perm")
     loaded.validate()
     sdfg.add_transient("scratch", [M], dace.int64)
-    sdfg.add_data_assumption("scratch", dace.symbolic.Premise(dace.symbolic.PremiseKind.NONNEGATIVE))
+    sdfg.add_data_assumption("scratch", dace.symbolic.Premise(dace.symbolic.PremiseKind.BOUND, sympy.Integer(0)))
     with pytest.raises(dace.sdfg.InvalidSDFGError):
         sdfg.validate()
 
@@ -438,7 +442,7 @@ def test_data_assumptions_follow_the_symbol_registry_api():
     sdfg.add_array("perm", [M], dace.int64, assumptions=[dace.symbolic.permutation(0, M - 1)])
     sdfg.add_data_assumption("perm", dace.symbolic.permutation(0, M - 1))
     assert sdfg.data_assumptions("perm") == (dace.symbolic.permutation(0, M - 1),)
-    nonneg = dace.symbolic.Premise(dace.symbolic.PremiseKind.NONNEGATIVE)
+    nonneg = dace.symbolic.Premise(dace.symbolic.PremiseKind.BOUND, sympy.Integer(0))
     sdfg.set_data_assumptions("perm", [nonneg])
     assert sdfg.data_assumptions("perm") == (nonneg,)
     with pytest.raises(dace.symbolic.InconsistentAssumptionsError):
@@ -530,7 +534,7 @@ def test_a_prefix_sum_of_nonnegative_values_is_nondecreasing_and_nonnegative():
     from dace.libraries.standard.nodes.scan import ScanOp
 
     sdfg, loop = prefix_scan(ScanOp.SUM, 2)
-    (fact,) = [f for f in array_facts.facts_at(sdfg, loop, ["ptr"]) if f.kind is array_facts.FactKind.NONDECREASING]
+    (fact,) = [f for f in array_facts.facts_at(sdfg, loop, ["ptr"]) if f.kind is array_facts.FactKind.ORDER]
     assert (str(fact.lo), str(fact.hi)) == ("0", "M - 1")
     assert "ptr" in array_facts.nonnegative_containers(sdfg)
 
@@ -549,9 +553,9 @@ def test_a_running_maximum_is_nondecreasing_whatever_it_reads():
     from dace.libraries.standard.nodes.scan import ScanOp
 
     sdfg, loop = prefix_scan(ScanOp.MAX, None)
-    assert kinds(sdfg, loop) == {array_facts.FactKind.NONDECREASING}
+    assert kinds(sdfg, loop) == {array_facts.FactKind.ORDER}
     sdfg, loop = prefix_scan(ScanOp.MIN, 2)
-    assert array_facts.FactKind.NONDECREASING not in kinds(sdfg, loop)
+    assert array_facts.FactKind.ORDER not in kinds(sdfg, loop)
 
 
 def stored_index(value: str, assigned: bool = False, span: str = "0:N") -> tuple[dace.SDFG, LoopRegion]:
@@ -583,7 +587,7 @@ def bounded(sdfg: dace.SDFG, loop: LoopRegion) -> list[tuple[str, str]]:
     return [
         (str(f.lo), str(f.hi))
         for f in array_facts.facts_at(sdfg, loop, ["idx"])
-        if f.kind is array_facts.FactKind.BOUNDED
+        if f.kind is array_facts.FactKind.BOUND
     ]
 
 
@@ -666,7 +670,7 @@ def test_a_declared_range_maps_a_gather_through_a_caller_index():
     assert "r" in loop_variables(sdfg)
     sdfg = gather_through_caller_index.to_sdfg(simplify=True)
     sdfg.add_data_assumption(
-        "idx", dace.symbolic.Premise(dace.symbolic.PremiseKind.BOUNDED, dace.symbolic.pystr_to_symbolic("0"), N - 1)
+        "idx", dace.symbolic.Premise(dace.symbolic.PremiseKind.BOUND, dace.symbolic.pystr_to_symbolic("0"), N - 1)
     )
     ParallelizeLoops().apply_pass(sdfg, {})
     assert "r" not in loop_variables(sdfg)

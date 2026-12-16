@@ -146,10 +146,10 @@ def infer_in_bounds_extents(sdfg: SDFG) -> dict[str, int]:
 
 
 def infer_dtype_bounds(sdfg: SDFG) -> int:
-    """Declare ``NONNEGATIVE`` on every unsigned argument array of ``sdfg`` (the root); returns how many were new."""
+    """Declare a nonnegative ``BOUND`` on every unsigned argument array of ``sdfg`` (the root); returns how many were new."""
     added = 0
     for name, desc in sdfg.arrays.items():
-        fact = symbolic.Premise(symbolic.PremiseKind.NONNEGATIVE)
+        fact = symbolic.Premise(symbolic.PremiseKind.BOUND, sympy.Integer(0))
         if desc.transient or desc.dtype not in UNSIGNED_TYPES or fact in sdfg.data_assumptions(name):
             continue
         sdfg.add_data_assumption(name, fact)
@@ -163,39 +163,28 @@ SIGN_ORIGIN = "every store is nonnegative"
 #: Origin of a recorded inferred sign premise whose proof reads a declared premise.
 SIGN_FROM_DECLARED_ORIGIN = "every store is nonnegative from declared premises"
 
-#: Sign premise kinds :func:`infer_sign_facts` records.
-SIGN_KINDS = frozenset({symbolic.PremiseKind.NONNEGATIVE, symbolic.PremiseKind.POSITIVE})
 
-#: Premise kinds that hold per entry, so they translate through any nested SDFG read, not only whole ones.
-ELEMENTWISE_KINDS = frozenset(
-    {symbolic.PremiseKind.NONNEGATIVE, symbolic.PremiseKind.POSITIVE, symbolic.PremiseKind.BOUNDED}
-)
-
-
-def is_sign_nonnegative(fact: symbolic.Premise) -> bool:
-    """Whether ``fact`` says its container holds no negative entries: ``NONNEGATIVE``, ``POSITIVE``, or ``BOUNDED``
-    from a nonnegative bound."""
-    if fact.kind in SIGN_KINDS:
-        return True
-    return fact.kind is symbolic.PremiseKind.BOUNDED and fact.lo is not None and fact.lo.is_number and fact.lo >= 0
+def is_sign_premise(fact: symbolic.Premise) -> bool:
+    """Whether ``fact`` is a sign premise :func:`infer_sign_facts` records: a ``BOUND`` from zero with no upper end."""
+    return fact.kind is symbolic.PremiseKind.BOUND and fact.lo == 0 and fact.hi is None
 
 
 def recorded_signs(sdfg: SDFG) -> set[str]:
     """The containers with a recorded nonnegative premise (declared or already inferred)."""
-    return {name for name in sdfg.arrays if any(is_sign_nonnegative(fact) for fact in sdfg.data_assumptions(name))}
+    return {name for name in sdfg.arrays if any(fact.is_nonnegative() for fact in sdfg.data_assumptions(name))}
 
 
 def proven_alone(facts: Collection[symbolic.Premise]) -> bool:
     """Whether ``facts`` establish their container without any declared premise: every sign premise in them is
     inferred from the program alone."""
-    signs = [fact for fact in facts if is_sign_nonnegative(fact)]
+    signs = [fact for fact in facts if fact.is_nonnegative()]
     return bool(signs) and all(
         fact.source is symbolic.PremiseSource.INFERRED and fact.origin == SIGN_ORIGIN for fact in signs
     )
 
 
 def infer_sign_facts(sdfg: SDFG) -> int:
-    """Record ``INFERRED`` ``NONNEGATIVE`` on every transient every store into which is provably nonnegative; returns
+    """Record ``INFERRED`` nonnegative ``BOUND`` on every transient every store into which is provably nonnegative; returns
     how many were new. The proof is the CPF ``Gen``: every store nonnegative holds at every point, assuming the
     flow-sensitive premises at each nesting point (``data_facts_at``: entry facts killed by a write, joined by
     intersection, dropped at loop headers, translated into nested SDFGs), never local assumptions alone. A rerun
@@ -212,9 +201,7 @@ def infer_sign_facts(sdfg: SDFG) -> int:
             if node is None or not isinstance(state, SDFGState):
                 continue
             parent_facts = {name: resolver.data_facts_at(state, name) for name in state.sdfg.arrays}
-            outer_known = {
-                name for name, facts in parent_facts.items() if any(is_sign_nonnegative(fact) for fact in facts)
-            }
+            outer_known = {name for name, facts in parent_facts.items() if any(fact.is_nonnegative() for fact in facts)}
             child_written = array_facts.written_containers(subsdfg)
             for edge in state.in_edges(node):
                 if (
@@ -244,7 +231,7 @@ def infer_sign_facts(sdfg: SDFG) -> int:
             existing = [
                 fact
                 for fact in subsdfg.data_assumptions(name)
-                if fact.kind is symbolic.PremiseKind.NONNEGATIVE and fact.source is symbolic.PremiseSource.INFERRED
+                if is_sign_premise(fact) and not fact.strict and fact.source is symbolic.PremiseSource.INFERRED
             ]
             if any(fact.origin == origin for fact in existing):
                 continue
@@ -253,14 +240,17 @@ def infer_sign_facts(sdfg: SDFG) -> int:
             subsdfg.add_data_assumption(
                 name,
                 symbolic.Premise(
-                    symbolic.PremiseKind.NONNEGATIVE, source=symbolic.PremiseSource.INFERRED, origin=origin
+                    symbolic.PremiseKind.BOUND,
+                    sympy.Integer(0),
+                    source=symbolic.PremiseSource.INFERRED,
+                    origin=origin,
                 ),
             )
             added += 1
         for name in list(subsdfg.symbol_repo.data.keys()):
             facts = subsdfg.symbol_repo.data[name]
             for fact in [fact for fact in facts if fact.source is symbolic.PremiseSource.INFERRED]:
-                if fact.kind in SIGN_KINDS and name not in proven:
+                if is_sign_premise(fact) and name not in proven:
                     facts.discard(fact)
     return added
 

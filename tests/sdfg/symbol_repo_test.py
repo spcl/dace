@@ -239,7 +239,7 @@ def test_checked_scoped_data_fact_on_transient_validates_while_declared_refuses(
     sdfg.add_node(region, is_start_block=True)
     region.add_state("body", is_start_block=True)
     checked = Premise(
-        PremiseKind.DISJOINT_SEGMENTS,
+        PremiseKind.ORDER,
         lo=sympy.Integer(0),
         hi=sympy.Integer(7),
         width=sympy.Integer(3),
@@ -250,7 +250,7 @@ def test_checked_scoped_data_fact_on_transient_validates_while_declared_refuses(
     sdfg.validate()
 
     declared = Premise(
-        PremiseKind.DISJOINT_SEGMENTS,
+        PremiseKind.ORDER,
         lo=sympy.Integer(0),
         hi=sympy.Integer(7),
         width=sympy.Integer(3),
@@ -288,21 +288,43 @@ def test_removing_a_partner_container_drops_the_facts_naming_it():
 
 
 def test_a_fact_missing_a_field_its_kind_needs_is_refused():
-    # Reproducer: validate_data_fact checked rank, symbols and containers only, so DISJOINT_SEGMENTS without a width
-    # validated and the prover later met ``None`` in its arithmetic.
-    import sympy
-
+    # Reproducer: validate_data_fact checked rank, symbols and containers only, so a SEGMENT DISTINCT without its
+    # segments validated and the prover later met ``None``.
     from dace.sdfg.validation import InvalidSDFGError
-    from dace.symbolic import Premise, PremiseKind
+    from dace.symbolic import DistinctGroup, Premise, PremiseKind
 
-    sdfg = dace.SDFG("missing_width")
+    sdfg = dace.SDFG("missing_segments")
     sdfg.add_array("starts", [8], dace.int64)
     sdfg.add_state("s", is_start_block=True)
-    sdfg.symbol_repo.add_data_fact("starts", Premise(PremiseKind.DISJOINT_SEGMENTS, sympy.Integer(0), sympy.Integer(7)))
-    with pytest.raises(InvalidSDFGError, match='DISJOINT_SEGMENTS of "starts" needs width'):
+    sdfg.symbol_repo.add_data_fact("starts", Premise(PremiseKind.DISTINCT, group=DistinctGroup.SEGMENT))
+    with pytest.raises(InvalidSDFGError, match='DISTINCT of "starts" needs segments'):
         sdfg.validate()
     sdfg.symbol_repo.set_data_facts("starts", [symbolic.disjoint_segments(0, 7, 3)])
     sdfg.validate()
+
+
+def test_every_fact_form_round_trips_and_an_unknown_kind_name_is_refused():
+    import sympy
+
+    from dace.sdfg.symbol_repo import data_fact_from_json, data_fact_to_json
+    from dace.symbolic import DistinctGroup, Premise, PremiseKind
+
+    zero, seven = sympy.Integer(0), sympy.Integer(7)
+    facts = [
+        Premise(PremiseKind.BOUND, zero),
+        Premise(PremiseKind.BOUND, zero, strict=True),
+        Premise(PremiseKind.BOUND, zero, seven),
+        Premise(PremiseKind.ORDER, zero, seven),
+        symbolic.disjoint_segments(0, 7, 3),
+        symbolic.permutation(0, 7),
+        *(Premise(PremiseKind.DISTINCT, group=group, segments="s") for group in DistinctGroup),
+    ]
+    for fact in facts:
+        assert data_fact_from_json(data_fact_to_json(fact)) == fact
+    assert len(set(facts)) == len(facts)
+    assert Premise(PremiseKind.ORDER).width == 0 and Premise(PremiseKind.DISTINCT).group is DistinctGroup.ALL
+    with pytest.raises(KeyError):
+        data_fact_from_json({"kind": "NONNEGATIVE"})
 
 
 if __name__ == "__main__":
@@ -321,3 +343,4 @@ if __name__ == "__main__":
     test_checked_scoped_data_fact_on_transient_validates_while_declared_refuses()
     test_removing_a_partner_container_drops_the_facts_naming_it()
     test_a_fact_missing_a_field_its_kind_needs_is_refused()
+    test_every_fact_form_round_trips_and_an_unknown_kind_name_is_refused()
