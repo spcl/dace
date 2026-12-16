@@ -1174,7 +1174,7 @@ def scope_work_depth(
             nsdfg_work, nsdfg_depth = (
                 nsdfg_work.subs(nested_syms),
                 nsdfg_depth.subs(nested_syms),
-            )  # We cannot use assumptions for nested sdfg analysis. It interfers with the global assumptions. We thus substitute afterwards
+            )
             nsdfg_work, nsdfg_depth = do_initial_subs(nsdfg_work, nsdfg_depth, context)
 
             # add up work for whole state, but also save work for this nested SDFG in w_d_map

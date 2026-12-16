@@ -45,7 +45,7 @@ class ScheduleTreeNode:
         return self.parent.get_root()
 
     def tree_facts(self, root: Optional["ScheduleTreeRoot"] = None) -> symbolic.Facts:
-        """The facts assumed about the tree's symbols, which its root holds."""
+        """The SDFG facts snapshotted on the tree root; per-scope range facts are not included."""
         return (root if root is not None else self.get_root()).facts
 
     def input_memlets(self, root: Optional["ScheduleTreeRoot"] = None, **kwargs: dict[str, Any]) -> MemletSet:
@@ -252,7 +252,7 @@ class ScheduleTreeScope(ScheduleTreeNode):
 class ScheduleTreeRoot(ScheduleTreeScope):
     """
     The root of a schedule tree. This is a `ScheduleTreeScope` with additional information on
-    the available descriptors, symbol types, and constants of the tree, aka the descriptor repository.
+    the available descriptors, symbol types, symbolic facts, and constants of the tree.
 
     Each schedule tree has only one `ScheduleTreeRoot`. The `ScheduleTreeRoot` is the only `ScheduleTreeScope`
     without a parent (because it is the root node of the tree).

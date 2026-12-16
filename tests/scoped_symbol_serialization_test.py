@@ -1,11 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
-"""Scope-driven symbol-dtype serialization.
-
-A symbol's dtype is a deterministic function of the enclosing-scope authority
-(the SDFG's symbol registry, overridden by any map/consume/loop scope that binds
-the name), not of the symbol instance's own (SymPy-cache-stale) dtype. Expressions
-serialize symbols by name only and the registry serializes the dtypes.
-"""
+"""Symbol dtypes serialize through the declaring scope, not the symbol instance."""
 
 import json
 

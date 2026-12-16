@@ -1105,9 +1105,10 @@ class SDFG(ControlFlowRegion):
         """Adds a symbol to the SDFG. Adding a symbol again with the same type and predicates does nothing.
 
         :param name: Symbol name, or a symbol object whose declaration is used.
-        :param stype: Symbol type.
+        :param stype: Symbol type; ignored when ``name`` is a symbol object.
         :param find_new_name: Find a new name.
         :param predicates: Sign predicates assumed for the symbol.
+        :return: The declared symbol name.
         :raise NameCollisionError: If the name is used by a data descriptor.
         :raise InconsistentAssumptionsError: If the symbol exists with another type or other predicates, or the
                                              predicates contradict the SDFG's facts.
@@ -2112,9 +2113,7 @@ class SDFG(ControlFlowRegion):
     def _find_new_name(self, name: str):
         """Tries to find a new name by adding an underscore and a number."""
 
-        # ``find_new_name`` only ever tests membership, so the union set never has to be built:
-        # a view answering ``in`` from :meth:`is_name_used` costs three dict lookups per declared name
-        # (a graph walk for an undeclared one) instead of one set of every name in the SDFG per call.
+        # find_new_name only tests membership; avoid building the full name set per probe.
         return utils.find_new_name(name, _UsedNames(self))
 
     def is_name_used(self, name: str) -> bool:
