@@ -7,6 +7,9 @@ import itertools
 import warnings
 from collections.abc import Collection, Iterable
 from collections.abc import Set as AbstractSet
+from typing import Any
+
+import numpy as np
 
 import dace
 import dace.subsets as subsets
@@ -31,6 +34,18 @@ from dace.sdfg.state import (
 from dace.subsets import Range, union
 from dace.symbolic import as_expr
 from dace.symbolic_facts import SMALL_CONSTANT_EXTENT
+
+
+def holds_constant(sdfg: SDFG, name: str, dtype: data.Data, value: Any) -> bool:
+    """Whether the constant ``name`` visible in ``sdfg`` (its own or an enclosing SDFG's) has the descriptor
+    ``dtype`` and the value ``value``."""
+    while sdfg is not None and name not in sdfg.constants_prop:
+        sdfg = sdfg.parent_sdfg
+    if sdfg is None:
+        return False
+    own_type, own_value = sdfg.constants_prop[name]
+    own_value, value = np.asarray(own_value), np.asarray(value)
+    return own_type == dtype and own_value.dtype == value.dtype and np.array_equal(own_value, value)
 
 
 def staying_descriptor_symbols(sdfg: SDFG, states: list[SDFGState], moved: Collection[str]) -> OrderedSet[str]:
@@ -898,8 +913,12 @@ def nest_state_subgraph(
     ###################
 
     # Add constants to nested SDFG, declared as here: inlining it back then finds them the same and keeps one copy
-    for cstname, (csttype, cstval) in sdfg.constant_declarations().items():
-        nsdfg.add_constant(cstname, cstval, copy.deepcopy(csttype))
+    enclosing = [sdfg]
+    while enclosing[-1].parent_sdfg is not None:
+        enclosing.append(enclosing[-1].parent_sdfg)
+    for parent in reversed(enclosing):
+        for cstname, (csttype, cstval) in parent.constants_prop.items():
+            nsdfg.add_constant(cstname, cstval, copy.deepcopy(csttype))
 
     # Create nested state
     nstate = nsdfg.add_state()
