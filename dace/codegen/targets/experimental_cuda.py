@@ -34,7 +34,7 @@ from dace.codegen.targets.experimental_cuda_helpers.kernel_codegen import (
     distribute_over_chiplets,
     dynamic_map_input_args,
     dynamic_shared_memory_request,
-    fold_grid_x,
+    fold_grid,
     gpu_cmake_options,
     gpu_runtime_code,
     gpu_scope_maps_recursive,
@@ -1501,7 +1501,7 @@ class KernelSpec:
         self.grid_dims, self.chiplet_chunk = distribute_over_chiplets(
             kernel_map_entry, list(self.grid_dims), self.chiplets
         )
-        self.grid_dims, self.grid_folded = fold_grid_x(
+        self.grid_dims, self.grid_folded = fold_grid(
             cudaCodeGen.backend,
             list(self.grid_dims),
             list(self.block_dims),

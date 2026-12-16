@@ -672,25 +672,35 @@ def distribute_over_chiplets(kernelmap_entry: nodes.MapEntry, grid_size: list, c
 #: HIP bounds a grid dimension by its thread count, ``gridDim.x * blockDim.x``, which is a 32-bit unsigned value
 HIP_GRID_THREADS_LIMIT = 2**32 - 1
 
+#: CUDA and HIP bound ``gridDim.y`` and ``gridDim.z`` by this many blocks
+GRID_YZ_LIMIT = 65535
 
-def fold_grid_x(backend: str, grid_size: list, block_size: list, allowed: bool) -> tuple[list, bool]:
-    """
-    On HIP, folds a one-dimensional grid whose threads may exceed :data:`HIP_GRID_THREADS_LIMIT` into rows of as many
-    blocks as the limit admits: ``[min(g, cap), ceil(g / cap), 1]``. The first dimension's block index is then
-    ``blockIdx.x + blockIdx.y * gridDim.x`` (see ``kernel_block_index``), and the trailing blocks of the last row are
-    masked like a chiplet padding. CUDA bounds ``gridDim.x`` by ``2**31 - 1`` blocks instead, so it is left alone.
 
-    :returns: the grid and whether it was folded.
+def fold_grid(backend: str, grid_size: list, block_size: list, allowed: bool) -> tuple[list, int | None]:
     """
-    if backend != "hip" or not allowed or grid_size[1] != 1 or grid_size[2] != 1:
-        return grid_size, False
-    if symbolic.issymbolic(block_size[0]):
-        return grid_size, False
-    # Below ``2**31``: the literal stays signed, like the grid size that ``Min`` and ``int_ceil`` meet it with.
-    cap = min(HIP_GRID_THREADS_LIMIT // int(block_size[0]), 2**31 - 1)
-    if (grid_size[0] > cap) == False:
-        return grid_size, False
-    return [sympy.Min(grid_size[0], cap), symbolic.int_ceil(grid_size[0], cap), 1], True
+    Folds a grid dimension that may exceed its launch limit into the next one, returning the grid and the folded
+    dimension (None if none is folded). The folded dimension ``d`` keeps as many blocks as the limit admits,
+    ``min(g, cap)``, and the next one counts its rows, ``ceil(g / cap)``; its block index is then
+    ``blockIdx[d] + blockIdx[d + 1] * gridDim[d]`` (see ``kernel_block_index``), and the trailing blocks of the
+    last row are masked like a chiplet padding.
+
+    - ``x`` on HIP, for a one-dimensional grid whose threads may exceed :data:`HIP_GRID_THREADS_LIMIT` (CUDA bounds
+      ``gridDim.x`` by ``2**31 - 1`` blocks, which a 32-bit index reaches first, so it is left alone);
+    - ``y`` on both, for a two-dimensional grid whose second dimension may exceed :data:`GRID_YZ_LIMIT`, e.g. a
+      kernel whose unit-stride dimension is short and the other one long.
+
+    A three-dimensional grid has no dimension to fold into and is left as it is.
+    """
+    if not allowed or grid_size[2] != 1:
+        return grid_size, None
+    if backend == "hip" and grid_size[1] == 1 and not symbolic.issymbolic(block_size[0]):
+        # Below ``2**31``: the literal stays signed, like the grid size that ``Min`` and ``int_ceil`` meet it with.
+        cap = min(HIP_GRID_THREADS_LIMIT // int(block_size[0]), 2**31 - 1)
+        if (grid_size[0] > cap) != False:
+            return [sympy.Min(grid_size[0], cap), symbolic.int_ceil(grid_size[0], cap), 1], 0
+    if (grid_size[1] > GRID_YZ_LIMIT) != False:
+        return [grid_size[0], sympy.Min(grid_size[1], GRID_YZ_LIMIT), symbolic.int_ceil(grid_size[1], GRID_YZ_LIMIT)], 1
+    return grid_size, None
 
 
 def default_block_size(kernelmap_entry: nodes.MapEntry, grid_size: list, has_dtbmap: bool) -> list:
@@ -726,14 +736,21 @@ def default_block_size(kernelmap_entry: nodes.MapEntry, grid_size: list, has_dtb
 
 
 def kernel_block_index(
-    i: int, block_dims: list, per_thread: bool, chiplets: int, chunk, index_type: dtypes.typeclass, folded: bool = False
+    i: int,
+    block_dims: list,
+    per_thread: bool,
+    chiplets: int,
+    chunk,
+    index_type: dtypes.typeclass,
+    folded: int | None = None,
 ) -> str:
-    """The block (and, ``per_thread``, thread) index a kernel map's dimension ``i < 3`` is computed from."""
-    if folded and i == 0:
+    """The block (and, ``per_thread``, thread) index a kernel map's dimension ``i < 3`` is computed from; ``folded``
+    is the grid dimension :func:`fold_grid` folded, if any."""
+    if folded == i:
         block_expr = "(%s + %s * %s)" % (
-            cuda._widen_register("blockIdx.x", index_type),
-            cuda._widen_register("blockIdx.y", index_type),
-            cuda._widen_register("gridDim.x", index_type),
+            cuda._widen_register("blockIdx.%s" % cuda._named_idx(i), index_type),
+            cuda._widen_register("blockIdx.%s" % cuda._named_idx(i + 1), index_type),
+            cuda._widen_register("gridDim.%s" % cuda._named_idx(i), index_type),
         )
     elif chiplets > 1 and i == 0:
         # Contiguous partitioning: the chiplet of a block is ``blockIdx.x % chiplets`` and its slot within that
@@ -755,7 +772,7 @@ def kernel_index_definitions(
     chiplets: int,
     chunk,
     index_types: dict[str, dtypes.typeclass],
-    folded: bool = False,
+    folded: int | None = None,
 ) -> list[tuple[str, str]]:
     """``(parameter, expression)`` for every parameter of a kernel map, from the block and thread indices.
 
@@ -789,7 +806,9 @@ def kernel_index_definitions(
     return result
 
 
-def kernel_grid_conditions(kernel_map: nodes.Map, block_dims: list, chiplets: int, folded: bool = False) -> list[str]:
+def kernel_grid_conditions(
+    kernel_map: nodes.Map, block_dims: list, chiplets: int, folded: int | None = None
+) -> list[str]:
     """One condition per parameter (empty if always true) that masks the out-of-range threads of the trailing
     blocks of a kernel without a thread-block map, e.g. ``i >= 0 && i < N``."""
     krange = subsets.Range(kernel_map.range[::-1])
@@ -805,7 +824,8 @@ def kernel_grid_conditions(kernel_map: nodes.Map, block_dims: list, chiplets: in
         # trailing blocks always have to be masked out
         if (
             i >= 3
-            or ((chiplets > 1 or folded) and i == 0)
+            or (chiplets > 1 and i == 0)
+            or folded == i
             or ((dsym_end[i] < maxel) != False and not symbolic.is_multiple(dsym_end[i], block_dims[i]))
             or (block_dims[i] > maxel) == True
         ):
@@ -814,6 +834,8 @@ def kernel_grid_conditions(kernel_map: nodes.Map, block_dims: list, chiplets: in
     return conditions
 
 
-def chiplet_padding_condition(kernel_map: nodes.Map) -> str:
-    """Masks the blocks the chiplet padding adds beyond the first dimension of a kernel with a thread-block map."""
-    return "%s < %s" % (kernel_map.params[-1], c_topy(subsets.Range(kernel_map.range[::-1]).max_element()[0] + 1))
+def chiplet_padding_condition(kernel_map: nodes.Map, dim: int = 0) -> str:
+    """Masks the blocks a chiplet padding or a grid fold adds beyond grid dimension ``dim`` of a kernel with a
+    thread-block map."""
+    maximum = subsets.Range(kernel_map.range[::-1]).max_element()[dim]
+    return "%s < %s" % (kernel_map.params[-dim - 1], c_topy(maximum + 1))
