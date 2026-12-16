@@ -499,7 +499,7 @@ def parse_dace_program(
                     state.replace(name, new_name)
             for name, new_name in repldict.items():
                 sdfg.arrays[new_name] = sdfg.arrays[name]
-                sdfg.remove_data(name, validate=False)
+                del sdfg.arrays[name]
                 if name in sdfg.constants_prop:
                     sdfg.constants_prop[new_name] = sdfg.constants_prop[name]
                     del sdfg.constants_prop[name]
@@ -5228,7 +5228,7 @@ class ProgramVisitor(ExtNodeVisitor):
                         if conn_used:
                             break
                     if not conn_used:
-                        self.sdfg.remove_data(aname, validate=False)
+                        del self.sdfg.arrays[aname]
             if not isinput and aname in self.inputs:
                 # Delete input
                 del self.inputs[aname]
@@ -5350,8 +5350,7 @@ class ProgramVisitor(ExtNodeVisitor):
                 col_offset=node.col_offset,
             )
             assign_node = ast.fix_missing_locations(assign_node)
-            # The call's result is the (empty) return values, whatever the assignment visit returns.
-            self._visit_assign(assign_node, assign_node.targets, None)
+            return self._visit_assign(assign_node, assign_node.targets, None)
 
         # Return SDFG return values, if exist
         if len(rets) == 1:
