@@ -72,6 +72,17 @@ def test_a_scratch_read_before_its_write_in_a_scope_is_kept():
     assert _scratch_names(sdfg) == {"t"}
 
 
+def test_a_scratch_a_scope_only_accumulates_into_is_kept():
+    # Reproducer: written_before_read counted a WCR write as covering the read, so the accumulating scope got a fresh
+    # scratch and summed onto an uninitialized value; privatize's overwrites_first already excludes WCR writes
+    sdfg = _two_branch_sdfg()
+    accumulating = next(st for st in sdfg.states() if st.label == "branch1")
+    write = next(e for e in accumulating.edges() if isinstance(e.dst, nodes.AccessNode) and e.dst.data == "t")
+    write.data.wcr = "lambda a, b: a + b"
+    assert SplitLocalTransients().apply_pass(sdfg, {}) is None
+    assert _scratch_names(sdfg) == {"t"}
+
+
 def test_a_scratch_read_beyond_what_its_scope_writes_is_kept():
     """The second map writes ``t[0]`` but reads ``t[i]``, which the first map left."""
     sdfg = dace.SDFG("shared_scratch_partial")
@@ -100,4 +111,5 @@ def test_a_scratch_read_beyond_what_its_scope_writes_is_kept():
 if __name__ == "__main__":
     test_shared_scratch_is_split_per_map_and_allocated_inside_it()
     test_a_scratch_read_before_its_write_in_a_scope_is_kept()
+    test_a_scratch_a_scope_only_accumulates_into_is_kept()
     test_a_scratch_read_beyond_what_its_scope_writes_is_kept()

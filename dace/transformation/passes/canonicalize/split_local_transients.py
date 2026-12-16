@@ -123,8 +123,14 @@ def written_before_read(state: SDFGState, group: list[nodes.AccessNode]) -> bool
             reached.update(state.bfs_nodes(w))
     if not all(n in reached for n in group if any(not e.data.is_empty() for e in state.out_edges(n))):
         return False
-    # A read of what no write of the scope covers takes its value from another scope.
-    written = [e.data.get_dst_subset(e, state) for w in writes for e in state.in_edges(w) if not e.data.is_empty()]
+    # A read of what no write of the scope covers takes its value from another scope. A WCR write reads the old value
+    # and a dynamic one may not happen, so neither covers.
+    written = [
+        e.data.get_dst_subset(e, state)
+        for w in writes
+        for e in state.in_edges(w)
+        if not e.data.is_empty() and e.data.wcr is None and not e.data.dynamic
+    ]
     facts = state.sdfg.facts()
     reads = [e.data.get_src_subset(e, state) for n in group for e in state.out_edges(n) if not e.data.is_empty()]
     return all(r is not None and any(w is not None and w.covers_precise(r, facts) for w in written) for r in reads)
