@@ -652,6 +652,16 @@ def reads_container(sdfg: SDFG, name: str) -> bool:
     return any(name in edge.data.free_symbols for edge in sdfg.all_interstate_edges())
 
 
+def stores_plainly(sdfg: SDFG, name: str) -> bool:
+    """Whether some state of ``sdfg`` writes ``name`` without a WCR: an overwrite, which no reduction of the
+    container's writes can stand for."""
+    return any(
+        node.data == name and any(not e.data.is_empty() and e.data.wcr is None for e in state.in_edges(node))
+        for state in sdfg.states()
+        for node in state.data_nodes()
+    )
+
+
 def one_edge_each(graph: SDFGState, *pairs: tuple[nodes.Node, nodes.Node]) -> list[MultiConnectorEdge] | None:
     """The one edge between each ``(src, dst)`` pair, or ``None`` when a pair has none or several."""
     found = [graph.edges_between(src, dst) for src, dst in pairs]
@@ -942,6 +952,10 @@ class AugAssignToWCR(transformation.SingleStateTransformation):
         # propagate outwards
         sd = sdfg
         while not sd.arrays[outedge.data.data].transient and sd.parent_nsdfg_node is not None:
+            # A level that also overwrites the container (``out[r] = 0`` before ``out[r] += w``) hands the parent
+            # its final value, not an increment: a reduction there would add the parent's old value back in.
+            if stores_plainly(sd, outedge.data.data):
+                break
             nsdfg = sd.parent_nsdfg_node
             nstate = sd.parent
             name = outedge.data.data

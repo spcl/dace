@@ -14,6 +14,7 @@ import os
 import warnings
 
 import numpy as np
+import pytest
 
 import dace
 from dace.libraries.blas import Gemm
@@ -182,6 +183,10 @@ def test_a_finalized_program_gives_openblas_its_thread_count_back():
     finally:
         Gemm.default_implementation = prev
     library = mapped_openblas()
+    if library.openblas_get_parallel() != 1:
+        # An OpenMP build resets its count from the OpenMP runtime on its own calls (ault's USE_OPENMP 0.3.30 read 4
+        # after a set to 3), and a program pins only a pthreads build: there is no count of its own to give back.
+        pytest.skip("only a pthreads OpenBLAS is pinned; an OpenMP build sets its own thread count per call")
     library.openblas_set_num_threads(3)
     before = library.openblas_get_num_threads()
     A = np.random.rand(32, 24)
@@ -189,8 +194,7 @@ def test_a_finalized_program_gives_openblas_its_thread_count_back():
     assert np.allclose(program(A=A, B=B), A @ B)
     during = library.openblas_get_num_threads()
     program.finalize()
-    if library.openblas_get_parallel() == 1:
-        assert during == 1, "a pthreads OpenBLAS ran beside the OpenMP team"
+    assert during == 1, "a pthreads OpenBLAS ran beside the OpenMP team"
     assert library.openblas_get_num_threads() == before, "the program's exit left OpenBLAS at its pinned count"
 
 
