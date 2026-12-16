@@ -141,6 +141,11 @@ from dace.transformation.passes.vectorization.tasklet_preprocessing_passes impor
 
 #: Canonicalization's simplify fuses states with StateFusionExtended's extra merges.
 CANON_SIMPLIFY_OPTIONS: dict[str, Any] = {"FuseStates.aggressive_merges": True}
+#: Ingest's simplify also promotes loop-carried counter scalars, so LiftScans' COUNTER row sees symbols.
+INGEST_SIMPLIFY_OPTIONS: dict[str, Any] = {
+    **CANON_SIMPLIFY_OPTIONS,
+    "ScalarToSymbolPromotion.keep_loop_carried_scalars": False,
+}
 
 
 def disable_openmp_sections(sdfg: SDFG) -> None:
@@ -494,7 +499,7 @@ def ingest(target: str) -> Stages:
         (INGEST, ContinueToCondition()),
         # Pure maps from the start so normalization sees maps, not opaque library nodes.
         (INGEST, ExpandIndexRemaps()),
-        (INGEST, SimplifyPass(pass_options=CANON_SIMPLIFY_OPTIONS)),
+        (INGEST, SimplifyPass(pass_options=INGEST_SIMPLIFY_OPTIONS)),
         # Constant table before fusion moves its fill into a loop.
         (INGEST, ConstantTables(expand=False)),
         # Scalar constants read as literals for folding and index tests.

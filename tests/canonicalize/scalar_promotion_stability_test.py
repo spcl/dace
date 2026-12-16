@@ -53,6 +53,16 @@ def test_loop_carried_scalar_is_not_promoted_back():
     assert C[0] == 5
 
 
+def test_ingest_promotion_can_bypass_the_demotion_guard():
+    sdfg = loop_counter_sdfg()
+    assert DemoteNonStructuralSymbols().apply_pass(sdfg, {}) == 1
+    promote = ScalarToSymbolPromotion()
+    promote.transients_only = False
+    promote.keep_loop_carried_scalars = False
+    assert promote.apply_pass(sdfg, {}) == {"k"}
+    assert "k" in sdfg.symbols and "k" not in sdfg.arrays
+
+
 def test_assigned_once_scalar_still_promotes():
     sdfg = dace.SDFG("assigned_once")
     sdfg.add_scalar("j", dace.int64, transient=True)
@@ -97,5 +107,6 @@ def test_canonicalize_rounds_keep_the_counter_scalar():
 
 if __name__ == "__main__":
     test_loop_carried_scalar_is_not_promoted_back()
+    test_ingest_promotion_can_bypass_the_demotion_guard()
     test_assigned_once_scalar_still_promotes()
     test_canonicalize_rounds_keep_the_counter_scalar()

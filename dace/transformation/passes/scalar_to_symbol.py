@@ -964,6 +964,13 @@ class ScalarToSymbolPromotion(passes.Pass):
     integers_only = props.Property(
         dtype=bool, default=True, category="Applicability", desc="Allow promotion of integer scalars only."
     )
+    keep_loop_carried_scalars = props.Property(
+        dtype=bool,
+        default=True,
+        category="Applicability",
+        desc="Do not promote loop-carried non-structural scalars that would immediately demote back. "
+        "Ingest scan recognition turns this off so promoted symbols are available to the recognizers.",
+    )
 
     def modifies(self) -> passes.Modifies:
         return passes.Modifies.Descriptors | passes.Modifies.Symbols | passes.Modifies.Nodes | passes.Modifies.Edges
@@ -1002,7 +1009,8 @@ class ScalarToSymbolPromotion(passes.Pass):
         to_promote = find_promotable_scalars(sdfg, transients_only=transients_only, integers_only=integers_only)
         if ignore:
             to_promote -= ignore
-        to_promote -= promotion_demotes(sdfg, to_promote)
+        if self.keep_loop_carried_scalars:
+            to_promote -= promotion_demotes(sdfg, to_promote)
         if len(to_promote) == 0:
             return None
 
