@@ -26,9 +26,9 @@ from dace import SDFG, SDFGState, data, dtypes, properties, symbolic
 from dace.libraries.standard.block_reduce import gpu_block_implementation
 from dace.sdfg import nodes
 from dace.sdfg.sdfg import memoize_facts
-from dace.sdfg.utils import enclosing_loops
 from dace.transformation import helpers as xfh
 from dace.transformation import pass_pipeline as ppl
+from dace.transformation.passes.analysis.loop_analysis import enclosing_loops
 
 #: Storage a transient the body owns can take inside a kernel (a per-thread value, or lifted out of it).
 BODY_LOCAL = (dtypes.StorageType.Register, dtypes.StorageType.Default, dtypes.StorageType.GPU_Global)

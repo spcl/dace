@@ -45,11 +45,11 @@ from typing import Any
 from dace import SDFG, dtypes, symbolic
 from dace.codegen.common import cuda_emits_tree_reductions, gpu_warp_size
 from dace.config import Config
+from dace.libraries.standard.block_reduce import has_literal_capacity
 from dace.libraries.standard.nodes.reduce import Reduce
 from dace.optionals import required
 from dace.sdfg import nodes
 from dace.sdfg.state import SDFGState
-from dace.sdfg.utils import has_literal_capacity
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation import transformation
 from dace.transformation.passes.minimize_access_strides import access_begins

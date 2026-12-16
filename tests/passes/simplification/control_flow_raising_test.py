@@ -9,6 +9,7 @@ import dace
 from dace.sdfg.state import ConditionalBlock, LoopRegion, UnstructuredControlFlow
 from dace.sdfg.utils import inline_control_flow_regions
 from dace.transformation.pass_pipeline import FixedPointPipeline
+from dace.transformation.passes.canonicalize.require_structured_control_flow import require_structured_control_flow
 from dace.transformation.passes.simplification.control_flow_raising import ControlFlowRaising, region_has_cycle
 from tests.sdfg.cfg_list_in_place_test import assert_tree_consistent
 
@@ -356,7 +357,7 @@ def test_an_irreducible_cycle_entered_from_the_start_block_is_lifted_whole_into_
     assert [block.label for block in region.nodes()] == ["start", "left", "right", "end"]
     assert region.number_of_edges() == 5
     with pytest.raises(NotImplementedError, match="X requires structured control flow"):
-        dace.sdfg.utils.require_structured_control_flow(sut, "X")
+        require_structured_control_flow(sut, "X")
 
 
 def add_dead_cycle(sdfg: dace.SDFG) -> dace.SDFGState:

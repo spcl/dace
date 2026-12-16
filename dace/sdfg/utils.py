@@ -1,13 +1,12 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
 """Various utility functions to create, traverse, and modify SDFGs."""
 
-import ast
 import collections
 import copy
 import re
 import time
 import warnings
-from collections.abc import Callable, Collection, Container, Generator, Iterable, Mapping, Sequence
+from collections.abc import Callable, Collection, Generator, Iterable, Mapping, Sequence
 from typing import Any, Optional
 
 import numpy
@@ -1821,28 +1820,10 @@ def trace_nested_access(
     return list(reversed(trace))
 
 
-def refusals_after_fusion(
-    cfg: ControlFlowRegion, refused: set, first: ControlFlowBlock, second: ControlFlowBlock
-) -> set:
-    """The refused block pairs of ``cfg`` that still hold after fusing ``first`` and ``second``: a refusal reads the
-    pair, the edges around it and data fusing leaves alone, so only the two blocks and their neighbours lose theirs."""
-    touched = {first, second}
-    for block in (first, second):
-        if block in cfg._nodes:
-            touched.update(cfg.predecessors(block), cfg.successors(block))
-    return {pair for pair in refused if pair[0] not in touched and pair[1] not in touched}
-
-
-def fuse_states(
-    sdfg: SDFG,
-    permissive: bool = False,
-    progress: bool = None,
-    aggressive_merges: bool = False,
-    order_array_seeds: bool = False,
-) -> int:
+def fuse_states(sdfg: SDFG, permissive: bool = False, progress: bool = None) -> int:
     """
     Fuses all possible states of an SDFG (and all sub-SDFGs) using an optimized
-    routine that uses the structure of the StateFusionExtended transformation.
+    routine that uses the structure of the StateFusion transformation.
 
     :param sdfg: The SDFG to transform.
     :param permissive: If True, operates in permissive mode, which ignores some
@@ -1853,7 +1834,7 @@ def fuse_states(
                      shows progress bar.
     :return: The total number of states fused.
     """
-    from dace.transformation.interstate import BlockFusion, StateFusionExtended  # Avoid import loop
+    from dace.transformation.interstate import BlockFusion, StateFusion  # Avoid import loop
 
     if progress is None and not config.Config.get_bool("progress"):
         progress = False
@@ -1875,19 +1856,8 @@ def fuse_states(
 
     start = time.time()
 
-    # One instance, reused: ``setup_match(..., override=True)`` overwrites all a probe reads
-    sf = StateFusionExtended()
-    sf.aggressive_merges = aggressive_merges
-    sf.order_array_seeds = order_array_seeds
     for sd in sdfg.all_sdfgs_recursive():
         for cfg in sd.all_control_flow_regions():
-            # Fusing states changes neither the regions nor the symbols the facts of a state are derived from. A fused
-            # state inherits the verdicts on its parts: both had no side effect and a fusible shape.
-            sf.region_facts = {}
-            sf.side_effect_cache = {}
-            sf.shape_cache = {}
-            # Pairs refused in an earlier sweep, see ``refusals_after_fusion``.
-            refused = set()
             while True:
                 edges = list(cfg.nx.edges)
                 applied = 0
@@ -1897,32 +1867,33 @@ def fuse_states(
                         progress = True
                         pbar = tqdm(total=fusible_states, desc="Fusing states", initial=counter)
 
-                    if u in skip_nodes or v in skip_nodes or (u, v) in refused:
+                    if u in skip_nodes or v in skip_nodes:
                         continue
 
                     if isinstance(u, SDFGState) and isinstance(v, SDFGState):
-                        candidate = {StateFusionExtended.first_state: u, StateFusionExtended.second_state: v}
+                        candidate = {StateFusion.first_state: u, StateFusion.second_state: v}
+                        sf = StateFusion()
                         sf.setup_match(cfg, cfg.cfg_id, -1, candidate, 0, override=True)
-                        fusible = sf.can_be_applied(cfg, 0, sd, permissive=permissive)
-                        if fusible:
-                            sf.fuse(cfg, sd)
+                        if sf.can_be_applied(cfg, 0, sd, permissive=permissive):
+                            sf.apply(cfg, sd)
+                            applied += 1
+                            counter += 1
+                            if progress:
+                                pbar.update(1)
+                            skip_nodes.add(u)
+                            skip_nodes.add(v)
                     else:
                         candidate = {BlockFusion.first_block: u, BlockFusion.second_block: v}
                         bf = BlockFusion()
                         bf.setup_match(cfg, cfg.cfg_id, -1, candidate, 0, override=True)
-                        fusible = bf.can_be_applied(cfg, 0, sd, permissive=permissive)
-                        if fusible:
+                        if bf.can_be_applied(cfg, 0, sd, permissive=permissive):
                             bf.apply(cfg, sd)
-                    if not fusible:
-                        refused.add((u, v))
-                        continue
-                    applied += 1
-                    counter += 1
-                    if progress:
-                        pbar.update(1)
-                    skip_nodes.add(u)
-                    skip_nodes.add(v)
-                    refused = refusals_after_fusion(cfg, refused, u, v)
+                            applied += 1
+                            counter += 1
+                            if progress:
+                                pbar.update(1)
+                            skip_nodes.add(u)
+                            skip_nodes.add(v)
                 if applied == 0:
                     break
     if progress:
@@ -2163,22 +2134,7 @@ def unique_node_repr(graph: SDFGState | ScopeSubgraphView, node: Node) -> str:
     return str(sdfg.cfg_id) + "_" + str(sdfg.node_id(state)) + "_" + str(state.node_id(node))
 
 
-def view_edge_with_memlet(state: DataflowGraphView, view: nd.AccessNode) -> MultiConnectorEdge[mm.Memlet] | None:
-    """The edge binding ``view`` if it carries a memlet; ``None`` for an orphaned view without one."""
-    e = get_view_edge(state, view)
-    return e if e is not None and e.data else None
-
-
-#: Most elements one array may hold on a thread's stack.
-THREAD_CAPACITY = 4096
-
-
-def has_literal_capacity(desc: dt.Data) -> bool:
-    """A symbolic shape in a literal ``total_size``: every iteration fits what is allocated once."""
-    return bool(desc.free_symbols) and not sympy.sympify(desc.total_size).free_symbols
-
-
-def is_nonfree_sym_dependent(node: nd.AccessNode, desc: dt.Data, state: DataflowGraphView, fsymbols: set[str]) -> bool:
+def is_nonfree_sym_dependent(node: nd.AccessNode, desc: dt.Data, state: SDFGState, fsymbols: set[str]) -> bool:
     """
     Checks whether the Array or View descriptor is non-free symbol dependent.
     An Array is non-free symbol dependent when its attributes (e.g., shape)
@@ -2192,8 +2148,9 @@ def is_nonfree_sym_dependent(node: nd.AccessNode, desc: dt.Data, state: Dataflow
     """
     if isinstance(desc, (dt.View)):
         # Views can be non-free symbol dependent due to the adjacent edges.
-        e = view_edge_with_memlet(state, node)
-        if e is not None:
+        # None for an orphaned view, which has no edge-side dependency to check
+        e = get_view_edge(state, node)
+        if e is not None and e.data:
             src_subset = e.data.get_src_subset(e, state)
             dst_subset = e.data.get_dst_subset(e, state)
             free_symbols = set()
@@ -2207,10 +2164,10 @@ def is_nonfree_sym_dependent(node: nd.AccessNode, desc: dt.Data, state: Dataflow
         # is the View.
         n = get_view_node(state, node)
         if n and isinstance(n, nd.AccessNode):
-            d = state.sdfg.arrays[n.data]
+            d = state.parent.arrays[n.data]
             return is_nonfree_sym_dependent(n, d, state, fsymbols)
     elif isinstance(desc, dt.Array):
-        if any(str(s) not in fsymbols for s in desc.free_symbols) and not has_literal_capacity(desc):
+        if any(str(s) not in fsymbols for s in desc.free_symbols):
             return True
     return False
 
@@ -3331,95 +3288,6 @@ def bake_symbols(sdfg: "dace.SDFG", vals: dict[str, str]) -> None:
                 bake_symbols(node.sdfg, inner)
 
 
-def symbol_demotes_to_transient_scalar(
-    sdfg: "dace.SDFG", symbol_str: str, free_symbols: set[str] | None = None
-) -> bool:
-    """Whether demoting ``symbol_str`` would produce a TRANSIENT scalar of ``sdfg``.
-
-    False for a symbol that enters ``sdfg`` from outside -- a top-level argument (shape,
-    stride or loop bound, i.e. a member of :attr:`~dace.sdfg.SDFG.free_symbols`) or a value
-    bound by the parent nested-SDFG node's symbol mapping. Such a symbol has no definition
-    inside ``sdfg`` to turn into a scalar assignment, so :func:`demote_symbol_to_scalar`
-    needs an ``in_scalar_name`` to write into and raises without one. Callers that demote
-    opportunistically test this first and leave the symbol alone.
-
-    :param sdfg: The SDFG holding the symbol.
-    :param symbol_str: Name of the symbol.
-    :param free_symbols: ``sdfg.free_symbols``, when the caller already holds it for an UNMUTATED
-        span. That property is uncached and re-parses every interstate assignment, so asking it per
-        candidate symbol re-walks the whole SDFG per symbol. ``None`` reads it here, as before.
-    :return: ``True`` if the demoted scalar would be transient.
-    """
-    if sdfg.parent_nsdfg_node is None:
-        return symbol_str not in (sdfg.free_symbols if free_symbols is None else free_symbols)
-    return symbol_str not in sdfg.parent_nsdfg_node.symbol_mapping
-
-
-def structural_symbols(sdfg: "dace.SDFG") -> set[str]:
-    """Every symbol :func:`symbol_carries_graph_structure` would refuse, collected in ONE scan.
-
-    That predicate walks the whole SDFG per symbol, so a selection loop over many candidates is
-    quadratic in the graph. Build this once for a span during which ``sdfg`` is NOT mutated and
-    answer every candidate by membership instead.
-
-    :param sdfg: The SDFG to scan, at the depth :func:`demote_symbol_to_scalar` rewrites (this
-        SDFG's own blocks, not the bodies of nested SDFGs).
-    :return: Names with a structural (non-tasklet) use.
-    """
-    structural: set[str] = set()
-    for desc in sdfg.arrays.values():
-        structural.update(str(s) for s in desc.free_symbols)
-    for cfr in sdfg.all_control_flow_regions():
-        if isinstance(cfr, LoopRegion):
-            structural.update(loop_domain_symbols(cfr))
-    for state in sdfg.states():
-        for node in state.nodes():
-            if isinstance(node, nd.MapEntry):
-                structural.update(str(s) for s in node.map.range.free_symbols)
-            elif isinstance(node, nd.NestedSDFG):
-                structural.update(nested_mapping_symbols(node))
-            elif isinstance(node, nd.LibraryNode):
-                # A library node reads its properties' symbols (a BLAS alpha), which a demotion cannot rewrite
-                structural.update(str(s) for s in node.free_symbols)
-            if isinstance(node, nd.Tasklet) and node.code.language is dtypes.Language.Python:
-                structural.update(
-                    subscript_index_symbols(node.code.code, node.in_connectors.keys() | node.out_connectors.keys())
-                )
-        for edge in state.edges():
-            structural.update(str(s) for s in edge.data.free_symbols)
-    for edge in sdfg.all_interstate_edges():
-        structural.update(subscript_index_symbols(edge.data.condition.code, sdfg.arrays))
-        for value in edge.data.assignments.values():
-            structural.update(subscript_index_symbols(ast.parse(value), sdfg.arrays))
-    for block in sdfg.all_control_flow_blocks():
-        if isinstance(block, (LoopRegion, ConditionalBlock)):
-            for code in block.get_meta_codeblocks():
-                structural.update(subscript_index_symbols(code.code, sdfg.arrays))
-    return structural
-
-
-def subscript_index_symbols(code: ast.AST | list[ast.AST], containers: Container[str]) -> set[str]:
-    """The names an index of a subscript into one of ``containers`` is written in: ``k`` in ``A[k, i] > 0``.
-
-    Such a name selects the element a data access reads, wherever the access is written -- a branch condition, an
-    interstate edge or a tasklet's own subscript of a connector -- so it is a data-access symbol.
-    """
-    names: set[str] = set()
-    for tree in code if isinstance(code, list) else [code]:
-        if isinstance(tree, str):  # C++ has no AST here: every name of the text may index
-            names.update(re.findall(r"[A-Za-z_]\w*", tree))
-            continue
-        for node in ast.walk(tree):
-            if isinstance(node, ast.Subscript) and isinstance(node.value, ast.Name) and node.value.id in containers:
-                names.update(n.id for n in ast.walk(node.slice) if isinstance(n, ast.Name))
-    return names
-
-
-def scalar_like(desc: dt.Data | None) -> bool:
-    """Whether ``desc`` is a ``Scalar`` or a one-element ``Array`` of shape ``(1,)``."""
-    return isinstance(desc, dt.Scalar) or (isinstance(desc, dt.Array) and tuple(desc.shape) == (1,))
-
-
 def is_token_node(state: SDFGState, node: Node) -> bool:
     """Whether ``node`` is the access node of an ordering token (a non-material container)."""
     return isinstance(node, nd.AccessNode) and isinstance(state.sdfg.arrays.get(node.data), dt.NonMaterial)
@@ -3442,176 +3310,6 @@ def data_in_edges(state: SDFGState, node: Node) -> list[MultiConnectorEdge]:
 def data_out_edges(state: SDFGState, node: Node) -> list[MultiConnectorEdge]:
     """The out-edges of ``node`` that carry data: no empty ordering memlet, no edge into an ordering token."""
     return [e for e in state.out_edges(node) if not e.data.is_empty() and not is_token_node(state, e.dst)]
-
-
-def enclosing_loops(
-    block: ControlFlowBlock, stop: ControlFlowRegion | None = None, across_nested: bool = False
-) -> list[LoopRegion]:
-    """The loops enclosing ``block``, innermost first: those of its own SDFG, or also those around the nested SDFG
-    nodes holding it with ``across_nested``. The walk ends below ``stop`` when given."""
-    found: list[LoopRegion] = []
-    region = block.parent_graph
-    while region is not None and region is not stop:
-        if isinstance(region, LoopRegion):
-            found.append(region)
-        if isinstance(region, SDFG):
-            region = region.parent.parent_graph if across_nested and region.parent is not None else None
-        else:
-            region = region.parent_graph
-    return found
-
-
-def innermost_loop(block: ControlFlowBlock, across_nested: bool = False) -> LoopRegion | None:
-    """The loop directly enclosing ``block`` (see :func:`enclosing_loops`), or ``None``."""
-    loops = enclosing_loops(block, across_nested=across_nested)
-    return loops[0] if loops else None
-
-
-def loop_domain_symbols(loop: LoopRegion) -> set[str]:
-    """The symbols ``loop``'s iteration domain is written in: its variable and its init, condition and update."""
-    names = {str(loop.loop_variable)} if loop.loop_variable else set()
-    for code in (loop.init_statement, loop.loop_condition, loop.update_statement):
-        if code is not None:
-            names.update(str(s) for s in code.get_free_symbols())
-    return names
-
-
-def nested_mapping_symbols(node: nd.NestedSDFG) -> set[str]:
-    """The symbols ``node`` passes into its nested SDFG, which reads them as symbols."""
-    return {
-        str(s) for value in node.symbol_mapping.values() for s in dace.symbolic.pystr_to_symbolic(value).free_symbols
-    }
-
-
-def symbol_carries_graph_structure(sdfg: "dace.SDFG", symbol_str: str, structural: set[str] | None = None) -> bool:
-    """Whether ``symbol_str`` is load-bearing anywhere outside tasklet code in ``sdfg``.
-
-    A demoted symbol becomes a scalar container of the demotion dtype, so any use that
-    the graph itself evaluates symbolically -- a descriptor shape or stride, a memlet
-    subset, a map range, a loop's iteration domain, a nested SDFG's symbol mapping -- stops
-    being expressible. Those uses
-    make the symbol undemotable; a symbol read only by tasklet code (typically bound by an
-    interstate-edge assignment) is free to become a scalar.
-
-    Scanned at the same depth :func:`demote_symbol_to_scalar` rewrites: this SDFG's own
-    blocks, not the bodies of nested SDFGs.
-
-    :param sdfg: The SDFG to scan.
-    :param symbol_str: Name of the symbol.
-    :param structural: :func:`structural_symbols` for ``sdfg``, when the caller already holds it for
-        an UNMUTATED span; answered by membership then. ``None`` runs the scan here, as before.
-    :return: ``True`` if some structural use would break under demotion.
-    """
-    return symbol_str in (structural if structural is not None else structural_symbols(sdfg))
-
-
-def demote_symbol_to_scalar(
-    sdfg: "dace.SDFG",
-    symbol_str: str,
-    default_type: Optional["dace.dtypes.typeclass"] = None,
-    in_scalar_name: str | None = None,
-    free_symbols: set[str] | None = None,
-) -> None:
-    # ``free_symbols``: ``sdfg.free_symbols`` when the caller already holds it; see
-    # :func:`symbol_demotes_to_transient_scalar`.
-    # Avoid import loop: both modules import dace.sdfg.utils at module scope.
-    import dace.sdfg.construction_utils as cutil
-    import dace.sdfg.tasklet_utils as tutil
-
-    if default_type is None:
-        default_type = dace.int32
-
-    # If assignment is to symbol_str, append it to last scalar before
-    if symbol_str in sdfg.symbols:
-        sym_dtype = sdfg.symbols[symbol_str]
-    else:
-        warnings.warn(f"Symbol {symbol_str} not in the symbols of {sdfg.label}, using the default type {default_type}")
-        sym_dtype = default_type
-
-    # If top-level and in free symbols
-    # Or not top-level and in symbol mapping need to make it non transient
-    is_transient = symbol_demotes_to_transient_scalar(sdfg, symbol_str, free_symbols=free_symbols)
-
-    if is_transient is False:
-        if in_scalar_name is None:
-            raise Exception(
-                "Scalar to symbol demotion only works if the resulting scalar would be transient or an input scalar name is provided"
-            )
-
-    if symbol_str in sdfg.symbols:
-        sdfg.remove_symbol(symbol_str)
-
-    if is_transient is True:
-        sdfg.add_scalar(
-            name=symbol_str, dtype=sym_dtype, storage=dace.dtypes.StorageType.Register, transient=is_transient
-        )
-        scalar_name = symbol_str
-    else:
-        scalar_name = in_scalar_name
-
-    # For any tasklet that uses the symbol - make an access node to the scalar and connect through the in connector
-    # 1. Replace all symbols of name appearing
-    # 2.1 If symbol <- expr in any interstate edge
-    # 2.2 Add a new state before edge.dst, and add assignment to the scalar
-
-    # 1
-    # Replace all code in tasklets and access nodes
-    for g in sdfg.states():
-        # Once per state, not per match: the mutations below clear the scope-dict cache, and no
-        # lookup here is of a node they touch. Lazy, so a state with no match is never walked.
-        sdict = None
-        for n in g.nodes():
-            if isinstance(n, dace.nodes.Tasklet):
-                assert isinstance(g, dace.SDFGState)
-                if tutil.tasklet_has_symbol(n, symbol_str):
-                    # 2. If used in tasklet try to replace symbol name with an in connector and add an access to the scalar
-                    # Sanity check no tasklet should assign to a symbol. Read off the statements, not
-                    # off a ``" = "`` split of the source: a body need not be a single assignment, or
-                    # any assignment at all -- a C++ guard tasklet is ``if (s > 0) { std::abort(); }``
-                    # and splitting that crashed here instead of checking anything.
-                    assert not tutil.tasklet_assigns_name(n, symbol_str)
-                    assert symbol_str != "True"
-                    assert symbol_str != "False"
-                    # Token replacement over the whole body, in every language: a C++ guard such as
-                    # ``if (s > 0) { std::abort(); }`` must be rewritten too, and a Python body must
-                    # keep its expression as written -- the sympy path reorders it (``a - s`` into
-                    # ``-s + a``) and changes the rounding of anything with three or more terms.
-                    tutil.tasklet_replace_code(n, {symbol_str: f"_in_{symbol_str}"}, py_only=False, use_sym_expr=False)
-                    n.add_in_connector(f"_in_{symbol_str}")
-                    if sdict is None:
-                        sdict = g.scope_dict()
-                    access = g.add_access(scalar_name)
-                    g.add_edge(access, None, n, f"_in_{symbol_str}", dace.memlet.Memlet(expr=f"{scalar_name}[0]"))
-                    # If parent scope is not None add a dependency edge to it
-                    if sdict[n] is not None:
-                        g.add_edge(sdict[n], None, access, None, dace.memlet.Memlet())
-
-    # 2
-    # Snapshot, since the writes add edges. Each write goes on its OWN edge: ``add_state_before`` moves every
-    # in-edge of ``e.dst``, so a join ran every branch's write on every path and the last one won.
-    for e in list(sdfg.all_interstate_edges()):
-        matching_assignments = {(k, v) for k, v in e.data.assignments.items() if k.strip() == symbol_str}
-        if len(matching_assignments) > 0:
-            cfg = e.dst.parent_graph
-            state = cfg.add_state(label=f"_{e.dst}_sym_assign")
-            cfg.remove_edge(e)
-            cfg.add_edge(e.src, state, e.data)
-            cfg.add_edge(state, e.dst, dace.InterstateEdge())
-            # Go through all matching assignments
-            # Add symbols etc. as necessary
-            for k, v in matching_assignments:
-                del e.data.assignments[k]
-                symbol_str = k.strip()
-                if symbol_str in state.sdfg.symbols:
-                    state.sdfg.remove_symbol(symbol_str)
-                if symbol_str not in state.sdfg.arrays:
-                    state.sdfg.add_scalar(
-                        name=symbol_str,
-                        dtype=sym_dtype,
-                        storage=dace.dtypes.StorageType.Register,
-                        transient=is_transient,
-                    )
-                cutil.generate_assignment_as_tasklet_in_state(state, k, v)
 
 
 def in_edge_with_name(node: nd.Node, state: SDFGState, name: str) -> MultiConnectorEdge:
@@ -3715,50 +3413,3 @@ def unstructured_control_flow(sdfg: SDFG, recursive: bool = False) -> Generator[
                 out_edges = region.out_edges(block)
                 if len(out_edges) > 1 or (out_edges and not out_edges[0].data.is_unconditional()):
                     yield block
-
-
-def require_structured_control_flow(sdfg: SDFG, consumer: str) -> None:
-    """Raise if ``sdfg`` or an SDFG nested in it still has unstructured control flow, which ``consumer`` does not support.
-
-    :param sdfg: The SDFG to inspect.
-    :param consumer: The pass or pipeline that relies on structured control flow, named in the error.
-    :raises NotImplementedError: If any block makes the control flow unstructured; the message names every one.
-    """
-    offending = [block.label for block in unstructured_control_flow(sdfg, recursive=True)]
-    if offending:
-        raise NotImplementedError(
-            f"{consumer} requires structured control flow, which ControlFlowRaising could not "
-            f"produce: these blocks branch through interstate edges: {offending}"
-        )
-
-
-def upward_exposed_reads(st: SDFGState) -> set:
-    """Containers ``st`` reads before writing -- the only reads repetition can change.
-
-    An ordering edge carries no data, but it does order: a read node that a writer of the same container precedes
-    (through data or ordering edges) reads the value written in ``st``.
-
-    :param st: The state to inspect.
-    :returns: The names read before being written in ``st``.
-    """
-    writers: dict[str, list[nd.AccessNode]] = {}
-    readers: list[nd.AccessNode] = []
-    for n in st.data_nodes():
-        if any(not e.data.is_empty() for e in st.in_edges(n)):
-            writers.setdefault(n.data, []).append(n)
-        elif any(not e.data.is_empty() for e in st.out_edges(n)):
-            readers.append(n)
-    return {n.data for n in readers if not writers.get(n.data) or not preceded_by(st, n, writers[n.data])}
-
-
-def preceded_by(st: SDFGState, node: nd.Node, candidates: list[nd.AccessNode]) -> bool:
-    """Whether a node of ``candidates`` reaches ``node`` in ``st``."""
-    wanted, seen, frontier = set(candidates), {node}, [node]
-    while frontier:
-        for edge in st.in_edges(frontier.pop()):
-            if edge.src in wanted:
-                return True
-            if edge.src not in seen:
-                seen.add(edge.src)
-                frontier.append(edge.src)
-    return False

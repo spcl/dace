@@ -31,6 +31,7 @@ from dace.transformation.helpers import get_parent_map_and_loop_scopes
 from dace.transformation.passes import FuseStates
 from dace.transformation.passes.analysis import loop_analysis
 from dace.transformation.passes.canonicalize.empty_state_elimination import EmptyStateElimination
+from dace.transformation.passes.canonicalize.normalization.demote_non_structural_symbols import demote_symbol_to_scalar
 from dace.transformation.passes.prune_symbols import RemoveUnusedSymbols
 
 
@@ -1581,7 +1582,7 @@ class BranchElimination(transformation.MultiStateTransformation):
                         # It might be that the symbol is not defined (defined through an interstate edge)
                         # if symbol_str not in sdfg.symbols:
                         #    sdfg.add_symbol(symbol_str, dace.float64)
-                        sdutil.demote_symbol_to_scalar(sdfg, symbol_str, as_typeclass(dace.float64))
+                        demote_symbol_to_scalar(sdfg, symbol_str, as_typeclass(dace.float64))
                         # Get edges of the first nodes
                         edges = list(body.all_edges(*(list(body.bfs_nodes()))[0:2]))
                         if len(edges) == 2:
@@ -1690,7 +1691,7 @@ class BranchElimination(transformation.MultiStateTransformation):
             for symbol_str in symbols_defined:
                 # if symbol_str not in sdfg.symbols:
                 #    sdfg.add_symbol(symbol_str, dace.float64)
-                sdutil.demote_symbol_to_scalar(sdfg, symbol_str, as_typeclass(dace.float64))
+                demote_symbol_to_scalar(sdfg, symbol_str, as_typeclass(dace.float64))
 
             # Get edges coming and out from the first two nodes
             edge0_0, edge0_1 = list(body0.all_edges(*(list(body0.bfs_nodes()))[0:2]))
@@ -2322,7 +2323,7 @@ class BranchElimination(transformation.MultiStateTransformation):
                     required = self._symbols_required_as_symbols(graph.sdfg, src_edge.data.assignments.keys())
                     demotable = {k for k in src_edge.data.assignments if k not in required}
                     for k in demotable:
-                        sdutil.demote_symbol_to_scalar(graph.sdfg, k)
+                        demote_symbol_to_scalar(graph.sdfg, k)
                     for k in demotable:
                         # ``demote_symbol_to_scalar`` may already have dropped the
                         # interstate assignment while materialising it, so pop

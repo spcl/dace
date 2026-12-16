@@ -54,10 +54,11 @@ from dace.sdfg.state import (
     SDFGState,
     SymbolResolver,
 )
-from dace.sdfg.utils import enclosing_loops, value_edges
+from dace.sdfg.utils import value_edges
 from dace.symbolic import as_basic, as_expr
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation.passes.analysis import loop_analysis
+from dace.transformation.passes.analysis.loop_analysis import enclosing_loops
 from dace.transformation.passes.canonicalize.annotate_loop_kinds import CONTRACTION_TYPES
 from dace.transformation.passes.canonicalize.idiom_recognition.candidates import candidate_loops, index_loops
 from dace.transformation.passes.canonicalize.idiom_recognition.contraction import (

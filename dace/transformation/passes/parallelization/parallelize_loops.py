@@ -14,7 +14,6 @@ from dace.sdfg.analysis import cfg as cfg_analysis
 from dace.sdfg.propagation import propagate_memlets_sdfg, propagate_memlets_state
 from dace.sdfg.sdfg import forget_facts, memoize_facts
 from dace.sdfg.state import ControlFlowRegion, LoopRegion, SDFGState, SymbolResolver
-from dace.sdfg.utils import enclosing_loops
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation import transformation
 from dace.transformation.interstate.loop_to_map import (
@@ -34,6 +33,7 @@ from dace.transformation.interstate.loop_to_map import (
     unindex_flow_region,
 )
 from dace.transformation.passes.analysis import array_facts, loop_analysis
+from dace.transformation.passes.analysis.loop_analysis import enclosing_loops
 from dace.transformation.passes.canonicalize.guarded_fusion import plan_guarded_fusion
 
 

@@ -13,10 +13,10 @@ from dace.sdfg import nodes
 from dace.sdfg import utils as sdutil
 from dace.sdfg.scope import is_devicelevel_gpu
 from dace.sdfg.state import LoopRegion
-from dace.sdfg.utils import enclosing_loops
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation import transformation
 from dace.transformation.dataflow.redundant_array import same_extent
+from dace.transformation.passes.analysis.loop_analysis import enclosing_loops
 
 #: Storages whose buffer is a plain allocation this pass may resize.
 RESIZABLE_STORAGE: tuple[dtypes.StorageType, ...] = (

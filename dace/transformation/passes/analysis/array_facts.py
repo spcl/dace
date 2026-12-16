@@ -46,10 +46,10 @@ from dace.sdfg.state import (
     is_written,
 )
 from dace.sdfg.tasklet_utils import tasklet_assignment
-from dace.sdfg.utils import enclosing_loops
 from dace.symbolic import as_expr
 from dace.transformation.passes.analysis import canon_stats, loop_analysis, smt_dependence
 from dace.transformation.passes.analysis.analysis import covers_full_extent
+from dace.transformation.passes.analysis.loop_analysis import enclosing_loops
 from dace.transformation.passes.analysis.smt_dependence import z3
 
 #: What :func:`collect_enclosing_conditions` returns for an unguarded block.
@@ -1833,3 +1833,8 @@ def prove_disjoint_under_facts(
     overlap = z.And(*(z.And(lo1 <= hi2, lo2 <= hi1) for (lo1, hi1), (lo2, hi2) in zip(d1, d2)))
     antecedent = z.And(i1 != i2, *b1, *b2, *conds, *axioms)
     return smt_dependence.prove_unsat(antecedent, z.Not(overlap))
+
+
+def scalar_like(desc: dt.Data | None) -> bool:
+    """Whether ``desc`` is a ``Scalar`` or a one-element ``Array`` of shape ``(1,)``."""
+    return isinstance(desc, dt.Scalar) or (isinstance(desc, dt.Array) and tuple(desc.shape) == (1,))

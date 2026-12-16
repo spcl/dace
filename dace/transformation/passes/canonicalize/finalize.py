@@ -27,7 +27,6 @@ from dace.ordered import OrderedSet
 from dace.sdfg import infer_types, nodes
 from dace.sdfg.scope import is_devicelevel_gpu
 from dace.sdfg.state import ConditionalBlock, SDFGState
-from dace.sdfg.utils import enclosing_loops
 from dace.subsets import as_range
 from dace.transformation import helpers as xfh
 from dace.transformation.auto.auto_optimize import (
@@ -42,6 +41,7 @@ from dace.transformation.auto.auto_optimize import (
 from dace.transformation.dataflow import OTFMapFusion, RedundantArray, RedundantSecondArray
 from dace.transformation.helpers import get_parent_map_and_loop_scopes
 from dace.transformation.interstate import InlineSDFG
+from dace.transformation.passes.analysis.loop_analysis import enclosing_loops
 from dace.transformation.passes.bound_data_dependent_extents import BoundDataDependentExtents
 from dace.transformation.passes.canonicalize.beta_fold import BetaFold
 from dace.transformation.passes.canonicalize.hoist_loop_range_calls import HoistLoopRangeCalls

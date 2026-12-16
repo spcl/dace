@@ -40,7 +40,6 @@ from dace.sdfg.state import (
     SymbolResolver,
     is_written,
 )
-from dace.sdfg.utils import enclosing_loops, innermost_loop
 from dace.symbolic import Subscript
 from dace.transformation.dataflow.wcr_conversion import AugAssignToWCR, sole_access
 from dace.transformation.interstate.loop_to_map import (
@@ -50,6 +49,7 @@ from dace.transformation.interstate.loop_to_map import (
     smt_proves_disjoint_boxes,
 )
 from dace.transformation.passes.analysis import loop_analysis
+from dace.transformation.passes.analysis.loop_analysis import enclosing_loops, innermost_loop
 from dace.transformation.passes.analysis.recurrence import extreme_wcr, guarded_update, reduction_fold
 from dace.transformation.passes.canonicalize.eliminate_trivial_tasklets import EliminateTrivialTasklets
 from dace.transformation.passes.canonicalize.value_forwarding import ForwardValues

@@ -36,8 +36,8 @@ from dace import SDFG, dtypes, symbolic
 from dace.optionals import required
 from dace.sdfg import nodes
 from dace.sdfg.state import ConditionalBlock, ControlFlowBlock, ControlFlowRegion, LoopRegion, SDFGState
-from dace.sdfg.utils import scalar_like
 from dace.transformation.passes.analysis import canon_stats, loop_analysis, smt_dependence
+from dace.transformation.passes.analysis.array_facts import scalar_like
 
 
 @dataclass(frozen=True, slots=True)

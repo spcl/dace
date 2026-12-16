@@ -30,13 +30,14 @@ from dace.sdfg.state import (
     LoopRegion,
     SDFGState,
 )
-from dace.sdfg.utils import ValueEdge, data_in_edges, data_out_edges, enclosing_loops, value_edges
+from dace.sdfg.utils import ValueEdge, data_in_edges, data_out_edges, value_edges
 from dace.transformation import helpers, transformation
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation.interstate import InlineMultistateSDFG
 from dace.transformation.interstate.trivial_loop_elimination import TrivialLoopElimination
 from dace.transformation.passes import loop_fission
 from dace.transformation.passes.analysis import loop_analysis
+from dace.transformation.passes.analysis.loop_analysis import enclosing_loops
 from dace.transformation.passes.buffer_expansion import expand_iteration_private
 from dace.transformation.passes.canonicalize.dependences import (
     components,

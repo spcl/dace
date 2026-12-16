@@ -49,13 +49,13 @@ from dace.sdfg.state import (
     is_written,
 )
 from dace.sdfg.tasklet_utils import tasklet_assignment
-from dace.sdfg.utils import innermost_loop
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation.dataflow.wcr_conversion import read_only_outward
 from dace.transformation.interstate import loop_to_map
 from dace.transformation.interstate.condition_fusion import ConditionFusion
 from dace.transformation.interstate.loop_to_map import LoopRefusal, Refusal
 from dace.transformation.passes.analysis import array_facts, loop_analysis
+from dace.transformation.passes.analysis.loop_analysis import innermost_loop
 from dace.transformation.passes.loop_specialization import (
     SPECIALIZATION_FALLBACK_PIN,
     accumulation,

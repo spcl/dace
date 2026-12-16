@@ -36,12 +36,14 @@ from dace.sdfg.state import (
     SDFGState,
 )
 from dace.sdfg.tasklet_utils import copy_input_connector, tasklet_assignment
-from dace.sdfg.utils import enclosing_loops, scalar_like, value_edges
+from dace.sdfg.utils import value_edges
 from dace.subsets import Subset, as_range
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation.dataflow.wcr_conversion import AugAssignToWCR
 from dace.transformation.interstate.loop_to_map import Refusal
 from dace.transformation.passes.analysis import loop_analysis
+from dace.transformation.passes.analysis.array_facts import scalar_like
+from dace.transformation.passes.analysis.loop_analysis import enclosing_loops
 from dace.transformation.passes.analysis.recurrence import (
     carried_fold,
     fold_identity,

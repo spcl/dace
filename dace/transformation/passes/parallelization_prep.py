@@ -32,7 +32,6 @@ from dace.config import config_int
 from dace.optionals import required
 from dace.properties import CodeBlock
 from dace.sdfg import SDFG, nodes
-from dace.sdfg import utils as sdutil
 from dace.sdfg.propagation import propagate_memlets_sdfg
 from dace.sdfg.sdfg import InterstateEdge, forget_all_facts, memoize_facts
 from dace.sdfg.state import (
@@ -53,6 +52,7 @@ from dace.transformation.interstate.state_fusion_with_happens_before import Stat
 from dace.transformation.passes.analysis import loop_analysis
 from dace.transformation.passes.canonicalize.empty_state_elimination import EmptyStateElimination
 from dace.transformation.passes.canonicalize.normalization.substitute_iterator import replace_subset_expressions
+from dace.transformation.passes.fusion_inline import refusals_after_fusion
 from dace.transformation.passes.lift_trivial_if import LiftTrivialIf
 from dace.transformation.passes.loop_specialization import specialize_loop_under_condition
 from dace.transformation.passes.parallelization.parallelize_loops import loop_parallelizes
@@ -295,7 +295,7 @@ def _local_state_fusion(sdfg: SDFG, region) -> int:
     # match by identity (``PatternNode.__get__`` returns a non-int subgraph value as-is), so a probe
     # pays neither the ``cfg_list.index(self)`` inside ``cfg_id`` nor the ``node_id`` linear scan
     # that the classmethod entry points (``can_be_applied_to``/``apply_to``) redo per candidate.
-    # Mirrors ``sdutil.fuse_states``.
+    # Mirrors ``fusion_inline.fuse_states``.
     xform = StateFusionExtended()
     # Only fusions run in here: see ``fuse_states``.
     xform.region_facts = {}
@@ -330,7 +330,7 @@ def _local_state_fusion(sdfg: SDFG, region) -> int:
                     refused.add((u, v))
                     continue
                 xform.fuse(cfr, sdfg)
-                refused = sdutil.refusals_after_fusion(cfr, refused, u, v)
+                refused = refusals_after_fusion(cfr, refused, u, v)
                 fused += 1
                 applied = True
                 break

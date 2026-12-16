@@ -135,12 +135,12 @@ from dace.sdfg.state import (
     SDFGState,
     SymbolResolver,
 )
-from dace.sdfg.utils import data_in_edges, enclosing_loops
+from dace.sdfg.utils import data_in_edges
 from dace.symbolic import as_basic
 from dace.transformation import helpers as xfh
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation.interstate import InlineSDFG
-from dace.transformation.passes.analysis.loop_analysis import get_loop_stride
+from dace.transformation.passes.analysis.loop_analysis import enclosing_loops, get_loop_stride
 from dace.transformation.passes.cpu_specialization.decide_cpu_parallel_axes import small_count, without_sequential_note
 from dace.transformation.passes.cpu_specialization.interchange_loops_into_lane_maps import unfold_small_maps
 from dace.transformation.passes.loop_fission import LoopFission, block_rw, independent_block_groups

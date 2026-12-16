@@ -4,7 +4,7 @@
 from typing import Any
 
 from dace import SDFG
-from dace.sdfg import utils as sdutil
+from dace.sdfg.utils import unstructured_control_flow
 from dace.transformation import pass_pipeline as ppl
 
 
@@ -20,5 +20,20 @@ class RequireStructuredControlFlow(ppl.Pass):
         return False
 
     def apply_pass(self, sdfg: SDFG, pipeline_results: dict[str, Any]) -> Any | None:
-        sdutil.require_structured_control_flow(sdfg, "Canonicalization")
+        require_structured_control_flow(sdfg, "Canonicalization")
         return None
+
+
+def require_structured_control_flow(sdfg: SDFG, consumer: str) -> None:
+    """Raise if ``sdfg`` or an SDFG nested in it still has unstructured control flow, which ``consumer`` does not support.
+
+    :param sdfg: The SDFG to inspect.
+    :param consumer: The pass or pipeline that relies on structured control flow, named in the error.
+    :raises NotImplementedError: If any block makes the control flow unstructured; the message names every one.
+    """
+    offending = [block.label for block in unstructured_control_flow(sdfg, recursive=True)]
+    if offending:
+        raise NotImplementedError(
+            f"{consumer} requires structured control flow, which ControlFlowRaising could not "
+            f"produce: these blocks branch through interstate edges: {offending}"
+        )

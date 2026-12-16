@@ -23,11 +23,12 @@ from dace.sdfg import SDFG
 from dace.sdfg.graph import MultiConnectorEdge
 from dace.sdfg.nodes import AccessNode, Node, Tasklet
 from dace.sdfg.state import SDFGState
-from dace.sdfg.utils import data_out_edges, scalar_like
+from dace.sdfg.utils import data_out_edges
 from dace.subsets import Subset, as_range
 from dace.symbolic import ONE, as_expr, equal, has_one_marker
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation import transformation
+from dace.transformation.passes.analysis.array_facts import scalar_like
 from dace.transformation.passes.vectorization.utils.broadcast import is_scalar_or_len1_source, splat_scalar_to_tile
 from dace.transformation.passes.vectorization.utils.errors import VectorizeUnsupported
 from dace.transformation.passes.vectorization.utils.map_predicates import (

@@ -3,8 +3,8 @@
 import dace
 from dace.properties import CodeBlock
 from dace.sdfg.state import ConditionalBlock, ControlFlowBlock, ControlFlowRegion, LoopRegion
-from dace.sdfg.utils import enclosing_loops
 from dace.transformation.helpers import all_isedges_between, inside_map, reconnect_edge_through_map
+from dace.transformation.passes.analysis.loop_analysis import enclosing_loops
 
 
 def _make_consecutive_loops_sdfg():

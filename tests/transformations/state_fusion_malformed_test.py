@@ -13,10 +13,10 @@ import pytest
 import dace
 from dace import Memlet, subsets
 from dace.sdfg import nodes
-from dace.sdfg import utils as sdutil
 from dace.sdfg.sdfg import InterstateEdge
 from dace.sdfg.state import SDFGState
 from dace.transformation.interstate import StateFusion, StateFusionExtended
+from dace.transformation.passes.fusion_inline import fuse_states
 
 XFORMS = [StateFusion, StateFusionExtended]
 XFORM_IDS = ["plain", "extended"]
@@ -79,7 +79,7 @@ def test_cyclic_state_not_fused_by_driver(cyclic_second):
     """``fuse_states`` drives StateFusionExtended's can_be_applied+apply directly, permissively
     included; ``apply_transformations_repeated`` is the same path for StateFusion."""
     sdfg, _, _ = make_cyclic("cyclic_driver", cyclic_second)
-    assert sdutil.fuse_states(sdfg, permissive=True) == 0
+    assert fuse_states(sdfg, permissive=True) == 0
     assert sdfg.number_of_nodes() == 2
     # `validate=False`: the SDFG is deliberately invalid, and it is the transformation -- not the
     # validator -- that has to survive it.

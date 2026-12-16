@@ -67,6 +67,7 @@ from dace.transformation import helpers
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation.dataflow.map_for_loop import MapToForLoop
 from dace.transformation.dataflow.tiling import MapTiling
+from dace.transformation.passes.analysis.loop_analysis import enclosing_loops
 from dace.transformation.passes.canonicalize.supply_num_threads import DTYPE as NUM_THREADS_DTYPE
 from dace.transformation.passes.loop_specialization import label_arms, version_block
 from dace.transformation.passes.scope_write_through import copy_map_input
@@ -426,7 +427,7 @@ class ChunkAntiDependence(ppl.Pass):
         if as_basic(offset).is_Integer:
             return offset
         defined = OrderedSet()
-        for loop in sdutil.enclosing_loops(state):
+        for loop in enclosing_loops(state):
             if loop.loop_variable:
                 defined.add(loop.loop_variable)
             defined.update(a for e in loop.all_interstate_edges(recursive=True) for a in e.data.assignments)

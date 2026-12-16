@@ -27,11 +27,11 @@ from dace.ordered import OrderedSet
 from dace.properties import CodeBlock
 from dace.sdfg.replace import replace_properties_dict
 from dace.sdfg.state import ConditionalBlock, LoopRegion, SDFGState
-from dace.sdfg.utils import innermost_loop
 from dace.symbolic import as_basic, as_expr
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation import transformation as xf
 from dace.transformation.passes.analysis import loop_analysis
+from dace.transformation.passes.analysis.loop_analysis import innermost_loop
 from dace.transformation.passes.iteration_domain import loop_trip_count
 
 

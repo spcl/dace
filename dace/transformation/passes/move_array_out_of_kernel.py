@@ -24,6 +24,7 @@ from dace import data as dt
 from dace.codegen.python.kernel import KERNEL_STORAGES, holds_tile_ops, indexed_at_run_time
 from dace.codegen.tile_kernels import is_tile_kernel
 from dace.config import Config
+from dace.libraries.standard.block_reduce import has_literal_capacity
 from dace.libraries.standard.helper import GPU_RESIDENT_STORAGES, host_storages
 from dace.libraries.standard.nodes.reduce import Reduce
 from dace.memlet import Memlet
@@ -32,7 +33,6 @@ from dace.sdfg import dealias, is_devicelevel_gpu, nodes, propagation
 from dace.sdfg.graph import MultiConnectorEdge
 from dace.sdfg.replace import replace_properties_dict
 from dace.sdfg.state import LoopRegion
-from dace.sdfg.utils import THREAD_CAPACITY, has_literal_capacity
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation import transformation
 from dace.transformation.passes.length_one_array_scalar_conversion import rewrite_code_slots
@@ -1149,3 +1149,7 @@ class MoveArrayOutOfKernel(ppl.Pass):
         if self.raise_on_unsupported:
             check_no_global_copy_in_kernel(sdfg)
         return handled or None
+
+
+#: Most elements one array may hold on a thread's stack.
+THREAD_CAPACITY = 4096

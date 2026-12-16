@@ -32,8 +32,8 @@ from dace.sdfg import nodes
 from dace.sdfg import utils as sdutil
 from dace.sdfg.sdfg import InterstateEdge
 from dace.sdfg.state import ConditionalBlock, ControlFlowRegion, LoopRegion, SDFGState, StateSubgraphView
-from dace.sdfg.utils import scalar_like
 from dace.transformation.passes.analysis import loop_analysis, smt_body
+from dace.transformation.passes.analysis.array_facts import scalar_like
 from dace.transformation.passes.analysis.finite_state import StepSlice, step_dataflow
 
 #: Longest constant-trip loop the encoder unrolls.
