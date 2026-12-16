@@ -223,7 +223,6 @@ have hints have to be given explicitly, as keyword arguments. For example:
 
 .. code-block:: python
 
-    # Declare T as positive so symbolic analysis can simplify bounds better
     T = dace.symbol('T', positive=True)
 
     @dace.program
