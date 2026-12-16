@@ -82,7 +82,7 @@ class ClosedFormSubstitution(ppl.Pass):
         count = 0
         for _round in range(1000):
             progressed = False
-            # ``SDFG.free_symbols`` re-derives itself from the whole graph on EVERY access: once per SDFG and round.
+            # Cache free_symbols once per SDFG and round.
             free_symbols_of: dict[int, set[str]] = {}
             for node, _parent in list(sdfg.all_nodes_recursive()):
                 if not isinstance(node, LoopRegion):
@@ -90,14 +90,11 @@ class ClosedFormSubstitution(ppl.Pass):
                 # An early exit makes the trip count data-dependent.
                 if loop_analysis.loop_jumps(node):
                     continue
-                # Nested loops count with their owner SDFG symbols.
                 owner = node.sdfg
                 if id(owner) not in free_symbols_of:
                     free_symbols_of[id(owner)] = owner.free_symbols
                 owner_free_symbols = free_symbols_of[id(owner)]
-                # Whole-loop collapse, use-site expansion, edge IV, derived symbol, branch hoist, unrolled counter.
                 region = node.parent_graph
-                # Spelled out, not a tuple of functions: each name is looked up when the round runs.
                 if (
                     _try_substitute(region, node, owner, owner_free_symbols)
                     or try_substitute_use_site_iv(region, node, owner, owner_free_symbols)
@@ -224,8 +221,7 @@ def _try_substitute(parent: ControlFlowRegion, loop: LoopRegion, sdfg: SDFG, sdf
         return False
     accum, accum_subset, op_type, const_val, trip_count = info
 
-    # The closed-form RHS reads the seed via the tasklet's ``__in`` connector, NOT via a bare ``accum[subset]``
-    # expression -- the SDFG dataflow is what actually wires the read.
+    # Seed read stays wired through the tasklet's ``__in`` connector.
     closed = CLOSED_FORM[op_type]("__in", const_val, symbolic.symstr(trip_count))
 
     _replace_loop_with_closed_form(parent, loop, accum, accum_subset, closed)
@@ -318,8 +314,6 @@ def _extract_iv(
     if not loop.loop_variable:
         return None
 
-    # Body shape first -- the three bound parses below are sympy round trips, and almost no
-    # loop is a single-tasklet body.
     blocks = loop.nodes()
     if len(blocks) != 1 or not isinstance(blocks[0], SDFGState):
         return None
@@ -376,8 +370,7 @@ def tasklet_increment(
         return None
     if len(tree.body) != 1 or not isinstance(tree.body[0], ast.Assign):
         return None
-    # Strip the frontend's defensive ``dace.<typeclass>(...)`` casts before pattern
-    # matching, so ``__in1 + dace.float64(step)`` matches identically to ``__in1 + step``.
+    # Strip frontend ``dace.<type>`` casts before matching.
     rhs = _UnwrapTypecasts().visit(tree.body[0].value)
     if not isinstance(rhs, ast.BinOp) or type(rhs.op) not in CLOSED_FORM:
         return None
@@ -407,7 +400,6 @@ def tasklet_increment(
             # Every remaining name must be a loop-invariant symbol.
             if not step_is_loop_invariant([sub.id], loop, sdfg, sdfg_free_symbols):
                 return None
-        # Spliced into the closed form as source, ``dace.float64(step)`` included.
         const_val = ast.unparse(other)
     return type(rhs.op), var_conn, const_val
 
@@ -427,8 +419,7 @@ def extract_tasklet_iv(
         return None
     (in_edge,) = in_edges
     (write_edge,) = out_edges
-    # A WCR store is ``acc = wcr(acc, rhs)``, not ``acc = rhs``, so it is not the recurrence the
-    # closed form below solves.
+    # A WCR store is ``acc = wcr(acc, rhs)``, not this recurrence.
     if in_edge.data.wcr is not None or write_edge.data.wcr is not None:
         return None
     if in_edge.dst_conn != var_conn:
@@ -453,8 +444,7 @@ def extract_tasklet_iv(
     if subset_uses_symbol(final_subset, loop_var_sym):
         return None
 
-    # Trace the input back to the same accumulator slot: only then is the tasklet a
-    # RECURRENCE (``acc = acc OP c``) rather than an unrelated read that happens to add.
+    # Trace the input back to the same accumulator slot to prove a recurrence.
     src = in_edge.src
     if not isinstance(src, nodes.AccessNode):
         return None
@@ -462,8 +452,7 @@ def extract_tasklet_iv(
     if desc is None:
         return None
     src_name, src_subset = src.data, in_edge.data.subset
-    # ``is_empty()`` FIRST: an empty in-edge is an ORDERING edge (the frontend hangs one off the
-    # accumulator to sequence a WAR), never the staging copy that would redirect the trace.
+    # ``is_empty()`` first: ordering edges are never the staging copy.
     staged = value_edges(state.in_edges(src))
     if desc.transient and len(staged) == 1:
         pred = staged[0]
@@ -488,7 +477,6 @@ def closed_form_state(
     new_state = parent.add_state(label, is_start_block=is_start_block)
     accum_r = new_state.add_read(accum_name)
     accum_w = new_state.add_write(accum_name)
-    # add_tasklet turns a connector set into the in/out-connector dict verbatim
     tasklet = new_state.add_tasklet(
         label + "_tlt", dict.fromkeys(["__in"]), dict.fromkeys(["__out"]), f"__out = {closed_form}"
     )
@@ -644,7 +632,6 @@ def try_substitute_use_site_iv(
     """Expand a data accumulator closed form at use sites."""
     if not loop.loop_variable:
         return False
-    # Body shape first -- the three bound parses below are sympy round trips.
     blocks = loop.nodes()
     if len(blocks) != 1 or not isinstance(blocks[0], SDFGState):
         return False
@@ -703,8 +690,7 @@ def apply_use_site_substitution(
     for n in plan.chain:
         state.remove_node(n)
     state.remove_node(plan.post_node)
-    # Drop every version of the slot nothing reads any more, along with the ordering edges that
-    # only sequenced it against the write we just deleted.
+    # Drop unread versions of the slot and their ordering edges.
     for n in [v for v in state.nodes() if isinstance(v, nodes.AccessNode) and v.data == iv.accum]:
         if not value_edges(state.out_edges(n)):
             state.remove_node(n)
@@ -783,7 +769,6 @@ def hoist_increment(loop: LoopRegion, cb: ConditionalBlock, per: list[dict], sym
         assigns = dict(e.data.assignments)
         assigns.pop(sym, None)
         e.data.assignments = assigns
-    # Asked before adding the hoist state, an isolated second source until it is wired in.
     was_start = loop.start_block is cb
     hoist = loop.add_state(cb.label + "_iv_hoist")
     new_rhs = symbolic.symstr(symbolic.pystr_to_symbolic(sym) + step)
@@ -812,8 +797,7 @@ def _hoist_branch_uniform_iv(
             continue  # no else branch -> a path skips the increment -> unsound to hoist
         per = [branch_increments(br) for br in branches]
         common = set.intersection(*[set(p) for p in per]) if per else set()
-        # sorted: the first symbol hoisted decides whether a second co-incrementing IV (s124/s126/s128) still
-        # passes its guards, so the order must not depend on string hashing.
+        # Sorted so hoisting order does not depend on string hashing.
         for sym in sorted(common):
             found = uniform_increment(loop, cb, branches, per, sym, sdfg, sdfg_free_symbols)
             if found is None:
@@ -1045,7 +1029,6 @@ def iedge_iv(loop: LoopRegion, sdfg: SDFG, sdfg_free_symbols: set[str]) -> tuple
         if e.data.condition.as_string not in ("1", "True", "(1)"):
             return None
         for lhs, rhs in e.data.assignments.items():
-            # Shared edges with siblings; validation keeps siblings from reading the counter.
             diff = edge_step(lhs, rhs, e, loop, sdfg, sdfg_free_symbols)
             if diff is None:
                 continue
@@ -1098,8 +1081,7 @@ def stepped_total(
     total = sympy.summation(term, (trip, 0, as_basic(trips) - 1))
     if total.has(sympy.Sum) or trip in total.free_symbols:
         return None
-    # An integer sum with rational coefficients (``i*(i - 1)/2``): one exact division of its integer numerator, not a
-    # floor per term.
+    # Exact integer sum with rational coefficients: one division of the integer numerator, not a floor per term.
     numerator, denominator = sympy.fraction(sympy.together(sympy.expand(total)))
     if denominator == 1:
         return numerator
@@ -1127,14 +1109,13 @@ def iedge_body_offset(loop: LoopRegion, iv_edge: Any, sym_name: str, norm_iter: 
     elif dst_is_unique_empty_sink:
         body_offset = norm_iter  # update-at-bottom: body is pre-increment
     else:
-        # Between content blocks: substitutable iff every use is on one side (s128).
+        # Substitutable iff every use lies on one side of the increment.
         side = _consistent_use_side(loop, iv_edge, sym_name)
         if side == "before":
             body_offset = norm_iter
         elif side == "after":
             body_offset = norm_iter + 1
         elif side == "unused":
-            # No body reads: any offset works; only the post-loop value matters.
             body_offset = norm_iter
         else:
             return None
@@ -1154,7 +1135,6 @@ def _try_substitute_iedge_iv(
     if sym_name in loop_analysis.loop_header_names(loop):
         return False  # the trip count reads the counter the body changes
 
-    # Bounds parsed only once an IV iedge exists -- three sympy round trips no shape without one ever needs.
     start = loop_analysis.get_init_assignment(loop)
     end = loop_analysis.get_loop_end(loop)
     stride = loop_analysis.get_loop_stride(loop)
@@ -1165,9 +1145,8 @@ def _try_substitute_iedge_iv(
     if _symbol_updated_in_other_loop(loop, sym_name):
         return False
 
-    # 2. Offset in TRIPS (``norm_iter``): an increment on the edge out of the empty start block (TOP)
-    #    is seen by the whole body (``norm_iter + 1``); one into the unique empty sink (BOTTOM, the
-    #    frontend's shape, s318) is not (``norm_iter``).
+    # Offset in trips: update at TOP (out of empty start) is seen by body (+1);
+    # update into unique empty sink (BOTTOM) is not.
     sym_sym = symbolic.pystr_to_symbolic(sym_name)
     norm_iter = trip_index(loop, start, stride)
 
@@ -1176,7 +1155,6 @@ def _try_substitute_iedge_iv(
     if body_offset is None and sides is None:
         return False
 
-    # 3. Closed form: with the increment stripped, ``sym`` is ``sym_init``.
     total = stepped_total(step, loop, start, stride, trip_count(loop, start, end, stride, sdfg))
     offsets = [norm_iter, norm_iter + 1] if sides is not None else [body_offset]
     seen = [stepped_total(step, loop, start, stride, offset) for offset in offsets]
@@ -1184,7 +1162,6 @@ def _try_substitute_iedge_iv(
         return False
     values = [symbolic.symstr(symbolic.simplify(as_expr(sym_sym) + value)) for value in seen]
 
-    # 4. Clear the IV iedge first so the substitution does not rewrite it onto itself.
     del iv_edge.data.assignments[sym_name]
 
     if sides is None:
@@ -1197,12 +1174,11 @@ def _try_substitute_iedge_iv(
                 else:
                     element.replace_dict({sym_name: value})
 
-    # 5. Materialize ``sym + trip_count * step`` for later readers (and the next outer iteration) on
-    #    the iedge into a spliced ``iv_post`` state; existing exit edges are rerouted from it.
+    # Materialize ``sym + trip_count * step`` on the edge into ``iv_post`` for later readers.
     post_loop_expr = symbolic.simplify(as_expr(sym_sym) + total)
     post_loop_value = symbolic.symstr(post_loop_expr)
 
-    # Two-level counter (s126): if the lone unconditional exit edge only assigns ``sym``, compose into it instead
+    # Compose into the lone assigning exit edge instead of adding a state.
     exit_edges = list(parent.out_edges(loop))
     if (
         len(exit_edges) == 1
@@ -1310,8 +1286,7 @@ def _read_after_loop(parent: ControlFlowRegion, loop: LoopRegion, sdfg: SDFG, co
     """Whether ``container`` can be READ on any path leaving ``loop``."""
     if parent is not sdfg:
         return True
-    # An interstate edge can read a container in a condition or an assignment RHS, where "before" and "after" the loop
-    # are not distinguishable by block reachability alone.
+    # Conditions/assignment RHS can reference the container where before/after is ambiguous.
     for e in sdfg.all_interstate_edges():
         if any(m.data == container for m in e.data.get_read_memlets(sdfg.arrays)):
             return True
@@ -1448,7 +1423,6 @@ def rematerializable_producer(
     write_edge: MultiConnectorEdge[mm.Memlet],
 ) -> RematSource | None:
     """Producer whose re-evaluation at i-stride equals a stored value."""
-    # Cheap structural refusals first; the dataflow walk and the symbolic shift come last.
     stage = write_edge.src
     if not isinstance(stage, nodes.AccessNode):
         return None
@@ -1464,8 +1438,7 @@ def rematerializable_producer(
     if source is None or not remat_shifts(source):
         return None  # nothing in the chain moves with i, so there is no delay to remove
 
-    # The staging version dies with the update only when the update is its sole consumer and it holds
-    # no value of its own; otherwise it stays and the update's write edge alone goes.
+    # Keep a staging version with its own value or another consumer; otherwise it dies with the update.
     write_state = chain[wsi]
     dies = write_state.out_degree(stage) == 1 and not value_edges(write_state.in_edges(stage))
     return source._replace(stage=stage if dies else None)
@@ -1504,7 +1477,6 @@ def shifted_source(
             return None  # written LATER in the body -> a carried value, not this iteration's
         if constant_element_count(_subset_at(sedge, snode), sdfg.facts()) != 1:
             return None
-        # The whole staging container dies with the update; (6) proves nothing else reads it.
         chase.extend((st, n) for _, st, n in _body_nodes(chain, cur_node.data))
         touched.add(cur_node.data)
         cur_si, cur_node, cur_sub = ssi, sedge.src, _subset_at(sedge, sedge.src)
@@ -1574,8 +1546,7 @@ def plan_rotation(
     touched: OrderedSet[str] = OrderedSet([accum])
     src_data = shifted = None
 
-    # (2r) the stored value may be a COMPUTED transient instead of an array element, in which case its closed form is
-    # the producer re-evaluated one iteration back.
+    # The stored value may be a computed transient: re-evaluate its producer one iteration back.
     remat = rematerializable_producer(sdfg, chain, accum, loop_var, stride, wsi, write_edge)
     if remat is not None:
         if remat.stage is not None:
@@ -1695,7 +1666,6 @@ def try_substitute_rotation(parent: ControlFlowRegion, loop: LoopRegion, sdfg: S
     """Peel one iteration and close one carried delay line."""
     if not loop.loop_variable or loop.inverted or budget.get(loop, 0) <= 0:
         return False
-    # Body shape first: a scan of the loop's own blocks, against three sympy round trips.
     chain = rotation_body_chain(loop)
     if chain is None:
         return False
@@ -1716,9 +1686,8 @@ def try_substitute_rotation(parent: ControlFlowRegion, loop: LoopRegion, sdfg: S
         trip = constant_trip_count(loop, sdfg)
         if trip is not None and trip < 1:
             return False
-        # The peel is the only step that can still fail, and it runs BETWEEN the two halves of the
-        # rewrite -- so probe its one raising step (the new loop start) while the SDFG is still
-        # untouched, rather than discovering it half-applied.
+        # Probe the peel's only raising step while the SDFG is untouched, so failure
+        # leaves it unmodified.
         try:
             symbolic.evaluate(start + stride, sdfg.constants)
         except Exception:
@@ -1727,9 +1696,8 @@ def try_substitute_rotation(parent: ControlFlowRegion, loop: LoopRegion, sdfg: S
         peel_prefix = f"{loop.label}_{loop.loop_variable}"
         if any(b.label.startswith(peel_prefix) for b in loop.sdfg.all_control_flow_blocks()):
             loop.label = unique_block_label(loop.sdfg, loop.label)
-        # Order matters: the update is dead everywhere once the reads are closed, so it goes before
-        # the peel CLONES the body; the reads shift only in the loop, which the peel has narrowed
-        # to the iterations where the shifted read is in range.
+        # Delete the dead update before peeling clones the body; shift reads only in the
+        # narrowed loop where the shifted read is in range.
         delete_rotation_update(chain, plan)
         LoopPeeling().apply_to(
             sdfg=loop.sdfg, loop=loop, verify=False, options={"count": 1, "begin": True, "guarded": True}
@@ -1771,8 +1739,7 @@ class LoopCarriedRotationSubstitution(ppl.Pass):
     def apply_pass(self, sdfg: SDFG, _: dict[str, Any]) -> int | None:
         if self.peel_limit <= 0:
             return None
-        # Fixed point: a multi-stage delay line only reveals its outer stage once the inner one is gone (``y = x``
-        # becomes ``y = b[i-1]``), so re-scan until nothing matches.
+        # Fixed point: peeling one delay-line stage exposes the next.
         budget: dict[Any, int] = {}
         count = 0
         while True:
