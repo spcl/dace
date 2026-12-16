@@ -186,7 +186,7 @@ class ExpandFindFirstCPU(ExpandTransformation):
 
     @staticmethod
     def expansion(node: "FindFirst", state: dace.SDFGState, sdfg: dace.SDFG) -> nodes.Tasklet:
-        from dace.transformation.auto.auto_optimize import libnode_is_sequential
+        from dace.transformation.passes.canonicalize.libnode_parallelism import libnode_is_sequential
 
         node.validate(sdfg, state)
         refuse_wrong_machine(node, state, sdfg, want_device=False)

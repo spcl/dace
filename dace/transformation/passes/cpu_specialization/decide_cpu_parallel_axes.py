@@ -56,7 +56,6 @@ from dace.sdfg import nodes
 from dace.sdfg.state import ConditionalBlock, ControlFlowRegion, LoopRegion, SDFGState, SymbolResolver
 from dace.symbolic_facts import SMALL_CONSTANT_EXTENT, prove
 from dace.transformation import pass_pipeline as ppl
-from dace.transformation.auto.auto_optimize import libnode_reads_data_segment
 from dace.transformation.dataflow import MapCollapse, MapDimShuffle, MapExpansion, StripMining
 from dace.transformation.dataflow.wcr_conversion import enclosing_map_ranges, outer_maps_vary_index
 from dace.transformation.helpers import (
@@ -74,6 +73,7 @@ from dace.transformation.passes.analysis.owner_axes import (
     reduction_output_params,
 )
 from dace.transformation.passes.canonicalize.annotate_loop_kinds import parallel_hint
+from dace.transformation.passes.canonicalize.libnode_parallelism import libnode_reads_data_segment
 from dace.transformation.passes.canonicalize.supply_num_threads import SupplyNumThreads
 from dace.transformation.passes.cpu_specialization.machine import ITERATIONS_PER_THREAD, topology
 from dace.transformation.passes.loop_specialization import version_block

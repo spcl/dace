@@ -366,7 +366,7 @@ def is_reentered_cpu_transfer(
     would be re-opened on every entry.
 
     Same scope walk (:func:`~dace.transformation.helpers.get_parent_map_and_loop_scopes`) as
-    :func:`~dace.transformation.auto.auto_optimize.libnode_is_sequential`, but TRIP-COUNT aware: a
+    :func:`~dace.transformation.passes.canonicalize.libnode_parallelism.libnode_is_sequential`, but TRIP-COUNT aware: a
     parallel enclosing map is always a hazard (nested parallelism), while an enclosing loop counts
     only when it is not provably short -- pinning every loop-nested transfer sequential throws
     away real parallelism around a handful of trips.

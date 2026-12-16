@@ -88,7 +88,8 @@ def shares_out_batch(node, state, sdfg) -> bool:
     :param state: The state the node lives in.
     :param sdfg: The SDFG the state belongs to.
     """
-    from dace.transformation.auto.auto_optimize import libnode_is_sequential, libnode_runs_multicore  # import cycle
+    from dace.transformation.auto.auto_optimize import libnode_runs_multicore  # import cycle
+    from dace.transformation.passes.canonicalize.libnode_parallelism import libnode_is_sequential
 
     if libnode_is_sequential(node, state, sdfg) or not libnode_runs_multicore(node):
         return False

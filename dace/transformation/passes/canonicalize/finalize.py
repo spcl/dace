@@ -31,10 +31,8 @@ from dace.sdfg.state import ConditionalBlock, SDFGState
 from dace.subsets import as_range
 from dace.transformation import helpers as xfh
 from dace.transformation.auto.auto_optimize import (
-    apply_cpu_library_parallelism,
     apply_gpu_storage,
     find_fast_library,
-    libnode_is_sequential,
     make_transients_persistent,
     move_small_arrays_to_stack,
     set_fast_implementations,
@@ -46,6 +44,10 @@ from dace.transformation.passes.analysis.loop_analysis import enclosing_loops
 from dace.transformation.passes.bound_data_dependent_extents import BoundDataDependentExtents
 from dace.transformation.passes.canonicalize.beta_fold import BetaFold
 from dace.transformation.passes.canonicalize.hoist_loop_range_calls import HoistLoopRangeCalls
+from dace.transformation.passes.canonicalize.libnode_parallelism import (
+    apply_cpu_library_parallelism,
+    libnode_is_sequential,
+)
 from dace.transformation.passes.canonicalize.merge_duplicate_reads import MergeDuplicateReads
 from dace.transformation.passes.canonicalize.move_loop_into_map_gated import MoveLoopIntoMapGated
 from dace.transformation.passes.canonicalize.pipeline import DeadStateEliminationEverywhere, run_structural_cleanup
