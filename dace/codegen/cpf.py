@@ -697,7 +697,7 @@ def renderable_implementations(node: nodes.LibraryNode, state: SDFGState) -> tup
         vendor = VENDOR_IMPLEMENTATIONS_DEVICE[cpf_lowering.active_dialect()] if vendored else ()
         vendor = tuple(impl for impl in vendor if impl not in excluded)
         preferred = vendor + RENDERABLE_BY_NODE_DEVICE.get(type(node).__name__, ()) + preferred
-    elif vendored and not is_devicelevel_gpu(state.sdfg, state, node):
+    elif vendored:
         preferred = dialect_vendor_implementations(node, state) + preferred
     return preferred + RENDERABLE_IMPLEMENTATIONS
 
@@ -2507,24 +2507,10 @@ INT_LITERAL = re.compile(r"\d+")
 ACCESS = re.compile(r"\*(?:\(&?(?P<pointer>\w+)(?: \+ .+)?\)|(?P<deref>\w+))|(?P<name>\w+)(?P<index>\[.+\])?")
 
 
-def closing_bracket(text: str, start: int) -> int | None:
-    """The position of the bracket closing the one at ``start`` of ``text``, ``(`` and ``[`` alike."""
-    depth = 0
-    for position in range(start, len(text)):
-        depth += {"(": 1, "[": 1, ")": -1, "]": -1}.get(text[position], 0)
-        if depth == 0:
-            return position
-    return None
-
-
-def one_group(expression: str) -> bool:
-    """Whether ``expression`` is one parenthesized group, ``(a * b)`` but not ``(a) * (b)``."""
-    return expression.startswith("(") and closing_bracket(expression, 0) == len(expression) - 1
-
-
 def grouped(expression: str) -> str:
     """``expression`` as one operand: parenthesized unless it already is one group or one word."""
-    return expression if one_group(expression) or re.fullmatch(r"\w+", expression) else f"({expression})"
+    one_group = expression.startswith("(") and cpf_lowering.c_encloses(expression, 0)
+    return expression if one_group or re.fullmatch(r"\w+", expression) else f"({expression})"
 
 
 def known_type(expression: str, types: dict[str, str]) -> str | None:
@@ -2539,8 +2525,8 @@ def known_type(expression: str, types: dict[str, str]) -> str | None:
     if access["deref"] is not None:
         return types.get(access["deref"])
     if access["pointer"] is not None:
-        return types.get(access["pointer"]) if closing_bracket(expression, 1) == len(expression) - 1 else None
-    if access["index"] is not None and closing_bracket(expression, len(access["name"])) != len(expression) - 1:
+        return types.get(access["pointer"]) if cpf_lowering.c_closing(expression, 1) == len(expression) - 1 else None
+    if access["index"] is not None and cpf_lowering.c_closing(expression, len(access["name"])) != len(expression) - 1:
         return None
     return types.get(access["name"])
 
@@ -2551,7 +2537,7 @@ def index_view(line: str, name: str, base: str, offset: str) -> str | None:
     pieces: list[str] = []
     position = 0
     for found in re.finditer(rf"\b{name}\b", line):
-        closed = closing_bracket(line, found.end()) if line[found.end() : found.end() + 1] == "[" else None
+        closed = cpf_lowering.c_closing(line, found.end()) if line[found.end() : found.end() + 1] == "[" else None
         if found.start() < position or closed is None:
             return None
         index = line[found.end() + 1 : closed]
@@ -2568,7 +2554,7 @@ def substituted(line: str, name: str, ctype: str, value: str, types: dict[str, s
     base = " ".join(re.sub(r"\bconst\b|\brestrict\b|\b__restrict__\b|\*", " ", ctype).split())
     if "*" in ctype:
         view = re.fullmatch(r"&(\w+)\[(.+)\]|(\w+)(?: \+ (.+))?", value)
-        if view is None or (view[1] is not None and closing_bracket(value, len(view[1]) + 1) != len(value) - 1):
+        if view is None or (view[1] is not None and cpf_lowering.c_closing(value, len(view[1]) + 1) != len(value) - 1):
             return None
         array, offset = (view[1], view[2]) if view[1] is not None else (view[3], view[4] or "0")
         return index_view(line, name, array, offset) if types.get(array) == base else None

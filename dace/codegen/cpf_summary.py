@@ -14,7 +14,7 @@ import sympy
 from ordered_set import OrderedSet
 
 from dace import symbolic, tile_functions
-from dace.cpf_lowering import INLINE_DEFINITIONS, KIND_EXTRAS, LoopClass, Reason, kind_line, reason_of
+from dace.cpf_lowering import INLINE_DEFINITIONS, KIND_EXTRAS, LoopClass, Reason, c_encloses, kind_line, reason_of
 from dace.transformation.passes.canonicalize.annotate_loop_kinds import PARALLEL
 
 CLASSES = "|".join(cls.value for cls in LoopClass if cls is not LoopClass.LIBRARY)
@@ -720,12 +720,7 @@ def entry_preconditions(code: str) -> list[str]:
 
 def unwrapped(text: str) -> str:
     """``text`` without the parentheses that enclose all of it: ``(N <= 0)`` reads ``N <= 0``, ``(a) || (b)`` stays."""
-    while text.startswith("(") and text.endswith(")"):
-        depth = 0
-        for char in text[1:-1]:
-            depth += {"(": 1, ")": -1}.get(char, 0)
-            if depth < 0:
-                return text
+    while text.startswith("(") and c_encloses(text, 0):
         text = text[1:-1]
     return text
 

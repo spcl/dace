@@ -6097,12 +6097,7 @@ def c_rewrite_calls(
 
 def c_encloses(text: str, start: int) -> bool:
     """Whether the bracket opening at ``text[start]`` closes at the last character of ``text``."""
-    depth = 0
-    for position in range(start, len(text)):
-        depth += {"(": 1, "[": 1, ")": -1, "]": -1}.get(text[position], 0)
-        if depth == 0:
-            return position == len(text) - 1
-    return False
+    return c_closing(text, start) == len(text) - 1
 
 
 #: C type spelling -> dace type name, for the type a cast or a scan identity spells.
