@@ -2,13 +2,20 @@
 """ConfigPropagation: one external variant per configuration combination, behind a dispatcher with the signature."""
 
 import os
+import pathlib
+import tempfile
 
 import numpy as np
 import pytest
 
 import dace
 from dace.sdfg.state import ConditionalBlock
-from dace.transformation.passes.config_propagation import ConfigPropagation, specialize_config, staged_copies
+from dace.transformation.passes.config_propagation import (
+    ConfigPropagation,
+    check_specializable,
+    specialize_config,
+    staged_copies,
+)
 from dace.transformation.passes.length_one_array_scalar_conversion import ConvertLengthOneArraysToScalars
 
 N = dace.symbol("N")
@@ -207,3 +214,45 @@ def test_the_dispatcher_keeps_the_argument_order_constants_and_codegen_flags_of_
     assert root.arg_names == sdfg.arg_names
     assert root.constants == sdfg.constants
     assert root.openmp_array_reductions and root.openmp_sections == sdfg.openmp_sections
+
+
+def test_check_specializable_refuses_without_changing_the_sdfg(tmp_path):
+    sdfg = dace.SDFG("checked_flag")
+    sdfg.add_scalar("flag", dace.int32)
+    state = sdfg.add_state(is_start_block=True)
+    tasklet = state.add_tasklet("bump", {}, {"o": None}, "o = 1")
+    state.add_edge(tasklet, "o", state.add_write("flag"), None, dace.Memlet("flag"))
+    before = sdfg.hash_sdfg()
+
+    with pytest.raises(ValueError, match="flag"):
+        check_specializable(sdfg, {"flag": 0})
+    with pytest.raises(ValueError, match="flag"):
+        ConfigPropagation({"flag": [0, 1]}, str(tmp_path)).check_variants(sdfg)
+
+    assert sdfg.hash_sdfg() == before
+    assert os.listdir(tmp_path) == []
+
+
+def test_check_variants_accepts_what_apply_pass_builds(tmp_path):
+    sdfg = tendencies.to_sdfg()
+    ConfigPropagation({"ldeep": [0, 1]}, str(tmp_path)).check_variants(sdfg)
+    assert os.listdir(tmp_path) == []
+
+
+if __name__ == "__main__":
+    for test in (
+        test_variants_and_dispatcher,
+        test_values_outside_the_domains_run_the_generic_sdfg,
+        test_singleton_domains_call_one_variant,
+        test_staged_argument_takes_the_value,
+        test_singleton_values_name_the_variant,
+        test_the_dispatcher_keeps_the_argument_order_constants_and_codegen_flags_of_its_program,
+        test_check_specializable_refuses_without_changing_the_sdfg,
+        test_check_variants_accepts_what_apply_pass_builds,
+    ):
+        test(pathlib.Path(tempfile.mkdtemp()))
+    test_written_configuration_is_refused()
+    test_staged_copy_of_two_values_is_not_baked()
+    test_staged_reduction_is_not_baked()
+    test_multi_element_configuration_is_refused()
+    test_reassigned_symbol_is_refused()

@@ -45,12 +45,8 @@ def staged_copies(sdfg: SDFG, names: dict[str, Value]) -> dict[str, Value]:
     }
 
 
-def specialize_config(sdfg: SDFG, values: dict[str, Value]) -> None:
-    """Bake ``values`` into ``sdfg`` in place: symbols are substituted, data containers become constants.
-
-    A scalar argument stops being an argument: it turns transient and every read folds to the constant. A length-1
-    array argument stays on the signature, since callers pass its buffer; its reads go through a staged scalar, and
-    that scalar -- like any transient a frontend already staged from a configuration container -- takes the value.
+def check_specializable(sdfg: SDFG, values: dict[str, Value]) -> None:
+    """Raise what :func:`specialize_config` would raise for ``values``, leaving ``sdfg`` untouched.
 
     :raises ValueError: If a value would be lost: the SDFG writes a container or assigns a symbol, or a container
                         holds more than one element.
@@ -65,6 +61,19 @@ def specialize_config(sdfg: SDFG, values: dict[str, Value]) -> None:
     rebound = sorted((values.keys() - containers.keys()) & nested_bindings(sdfg))
     if rebound:
         raise ValueError(f"Configuration symbols are not constant, the SDFG assigns {rebound}")
+
+
+def specialize_config(sdfg: SDFG, values: dict[str, Value]) -> None:
+    """Bake ``values`` into ``sdfg`` in place: symbols are substituted, data containers become constants.
+
+    A scalar argument stops being an argument: it turns transient and every read folds to the constant. A length-1
+    array argument stays on the signature, since callers pass its buffer; its reads go through a staged scalar, and
+    that scalar -- like any transient a frontend already staged from a configuration container -- takes the value.
+
+    :raises ValueError: As :func:`check_specializable`.
+    """
+    check_specializable(sdfg, values)
+    containers = {name: val for name, val in values.items() if name in sdfg.arrays}
     specialize_symbols(sdfg, {name: val for name, val in values.items() if name not in containers})
     arrays = {name for name in containers if isinstance(sdfg.arrays[name], data.Array)}
     if arrays:
@@ -122,6 +131,11 @@ class ConfigPropagation(ppl.Pass):
         """Every combination of the domains, singletons included."""
         names = list(self.domains)
         return [dict(zip(names, combo)) for combo in itertools.product(*(self.domains[n] for n in names))]
+
+    def check_variants(self, sdfg: SDFG) -> None:
+        """Raise the ``ValueError`` :meth:`apply_pass` would raise for ``sdfg``, before it builds or writes anything."""
+        for values in self.variant_values():
+            check_specializable(sdfg, values)
 
     def build_variant(self, sdfg: SDFG, values: dict[str, Value]) -> SDFG:
         variant = copy.deepcopy(sdfg)
