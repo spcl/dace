@@ -1,7 +1,6 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
 """TensorTranspose library node and its pure / HPTT / cuTENSOR expansions."""
 
-import warnings
 from collections.abc import Sequence
 from numbers import Number
 from typing import Any
@@ -10,14 +9,14 @@ import sympy
 
 import dace
 from dace import cpf_lowering, dtypes, library, nodes, properties, symbolic
-from dace.codegen.common import get_gpu_backend, global_code_id, sym2cpp
+from dace.codegen.common import global_code_id, sym2cpp
 from dace.data import core as datacore
 from dace.libraries.blas import blas_helpers
 from dace.libraries.linalg import environments
 from dace.libraries.standard import block_reduce
 from dace.libraries.standard.block_reduce import BLOCK_COLLECTIVE_THREADS
 from dace.libraries.standard.environments.tiled_transpose import TiledTranspose
-from dace.libraries.standard.helper import GPU_RESIDENT_STORAGES, single_core_expansion
+from dace.libraries.standard.helper import GPU_RESIDENT_STORAGES
 from dace.sdfg.propagation import propagate_memlets_state
 from dace.sdfg.scope import is_devicelevel_gpu
 from dace.sdfg.symbol_repo import declare_parent_symbols
@@ -199,25 +198,34 @@ class ExpandCPU(ExpandTransformation):
     in the input with the one contiguous in the output (a 64x64 macro tile of 8x8 micro tiles), copies along an axis
     contiguous on both sides, and shares its tiles over the OpenMP team only for a large call outside a parallel
     region. A CPF C unit calls the same kernel's C spelling, one function per element type. A memlet whose rank
-    differs from its container's, a rank past the kernel's, or a C element type without a spelling takes the pure
-    map."""
+    differs from its container's, a rank past the kernel's, or a C element type without a spelling is refused."""
 
     environments = []
 
+    @classmethod
+    def unsupported(cls, node, state, sdfg):
+        inp_tensor, out_tensor, inp_shape, out_shape = node.validate(sdfg, state)
+        if is_single_element(inp_shape):
+            return None
+        rank = len(inp_shape)
+        if rank != len(inp_tensor.strides) or len(out_shape) != len(out_tensor.strides):
+            return "a memlet has a rank differing from its container's"
+        if not 1 <= rank <= cpf_lowering.TTRANSPOSE_MAX_RANK:
+            return f"the kernel takes ranks 1 to {cpf_lowering.TTRANSPOSE_MAX_RANK}, got {rank}"
+        if (
+            cpf_lowering.standalone_c()
+            and out_tensor.dtype.base_type.to_string() not in cpf_lowering.C_TTRANSPOSE_TYPES
+        ):
+            return f"the C unit has no kernel for {out_tensor.dtype}"
+        return None
+
     @staticmethod
     def expansion(node, parent_state, parent_sdfg):
+        ExpandCPU.require_supported(node, parent_state, parent_sdfg)
         inp_tensor, out_tensor, inp_shape, out_shape = node.validate(parent_sdfg, parent_state)
         if is_single_element(inp_shape):
             return single_element_copy(node, parent_state, parent_sdfg)
         rank = len(inp_shape)
-        if (
-            rank != len(inp_tensor.strides)
-            or len(out_shape) != len(out_tensor.strides)
-            or not 1 <= rank <= cpf_lowering.TTRANSPOSE_MAX_RANK
-            or cpf_lowering.standalone_c()
-            and out_tensor.dtype.base_type.to_string() not in cpf_lowering.C_TTRANSPOSE_TYPES
-        ):
-            return single_core_expansion(ExpandPure).expansion(node, parent_state, parent_sdfg)
         out_stride_of_input = [None] * rank
         for k, axis in enumerate(node.axes):
             out_stride_of_input[axis] = out_tensor.strides[k]
@@ -259,20 +267,24 @@ class ExpandHPTT(ExpandTransformation):
 
     environments = [environments.HPTT]
 
+    @classmethod
+    def unsupported(cls, node, state, sdfg):
+        inp_tensor, out_tensor, inp_shape, out_shape = node.validate(sdfg, state)
+        if is_single_element(inp_shape):
+            return None
+        # HPTT takes a non-packed operand only as an "outer size" per mode, no stride array: a subset whose
+        # strides are no such product has no faithful call here.
+        if outer_size(inp_shape, inp_tensor.strides) is None or outer_size(out_shape, out_tensor.strides) is None:
+            return "HPTT takes no stride array, so it cannot transpose this subset of a larger container"
+        return None
+
     @staticmethod
     def expansion(node, parent_state, parent_sdfg):
+        ExpandHPTT.require_supported(node, parent_state, parent_sdfg)
         inp_tensor, out_tensor, inp_shape, out_shape = node.validate(parent_sdfg, parent_state)
         if is_single_element(inp_shape):
             return single_element_copy(node, parent_state, parent_sdfg)
-        # HPTT takes a non-packed operand only as an "outer size" per mode, no stride array: a subset whose
-        # strides are no such product has no faithful call here.
         outer_inp, outer_out = outer_size(inp_shape, inp_tensor.strides), outer_size(out_shape, out_tensor.strides)
-        if outer_inp is None or outer_out is None:
-            warnings.warn(
-                f"TensorTranspose {node.label}: HPTT takes no stride array, so it cannot transpose this subset of a "
-                "larger container, using the pure implementation"
-            )
-            return ExpandPure.delegate(node, parent_state, parent_sdfg)
         axes = ",".join([sym2cpp(a) for a in node.axes])
         shape = ",".join([sym2cpp(s) for s in inp_shape])
         dchar = blas_helpers.to_blastype(inp_tensor.dtype.type).lower()
@@ -385,7 +397,24 @@ class ExpandGPUTensor(ExpandTransformation):
         return sdfg
 
     @classmethod
+    def unsupported(cls, node, state, sdfg):
+        inp_tensor, out_tensor, inp_shape, out_shape = node.validate(sdfg, state)
+        if is_single_element(inp_shape) or node.beta != 0:
+            return None
+        dtype = inp_tensor.dtype.base_type
+        if dtype not in cls.environments[0].TYPE_MAP:
+            return f"{cls.vendor} does not support {dtype} tensors"
+        # Packedness is a property of the moved REGION: a slice of a packed container is not
+        # itself packed, and this vendor writes the output densely whatever its strides say.
+        if cls.fastest_mode_first and not datacore.strides_equal(
+            datacore.packed_c_strides(out_shape), out_tensor.strides
+        ):
+            return f"{cls.vendor} permute ignores the output tensor's strides and would pack a non-packed output"
+        return None
+
+    @classmethod
     def expansion(cls, node, parent_state, parent_sdfg):
+        cls.require_supported(node, parent_state, parent_sdfg)
         inp_tensor, out_tensor, inp_shape, out_shape = node.validate(parent_sdfg, parent_state)
 
         if is_single_element(inp_shape):
@@ -395,16 +424,6 @@ class ExpandGPUTensor(ExpandTransformation):
 
         ndim = len(inp_shape)
         dtype = inp_tensor.dtype.base_type
-
-        if dtype not in cls.environments[0].TYPE_MAP:
-            # Fall back to pure expansion for unsupported types (integers, etc.).
-            # The pure expansion generates a GPU map when data is GPU_Global,
-            # so integer transposes still execute on the GPU.
-            warnings.warn(
-                f"{cls.vendor} does not support {dtype} tensors, falling back to the pure "
-                "implementation (still a GPU map on GPU-resident data)"
-            )
-            return ExpandPure.delegate(node, parent_state, parent_sdfg)
 
         tensor_dtype, compute_desc, alpha_type = cls.environments[0].TYPE_MAP[dtype]
         alpha_val = f"({alpha_type}){node.alpha}"
@@ -422,15 +441,6 @@ class ExpandGPUTensor(ExpandTransformation):
         stride_c = [sym2cpp(s) for s in out_tensor.strides]
 
         if cls.fastest_mode_first:
-            # Packedness is a property of the moved REGION: a slice of a packed container is not
-            # itself packed, and this vendor writes the output densely whatever its strides say.
-            if not datacore.strides_equal(datacore.packed_c_strides(out_shape), out_tensor.strides):
-                warnings.warn(
-                    f"TensorTranspose {node.label}: {cls.vendor} permute ignores the output tensor's strides and "
-                    "would pack a non-packed output, using the pure implementation (still a GPU map on "
-                    "GPU-resident data)"
-                )
-                return ExpandPure.delegate(node, parent_state, parent_sdfg)
             modes_a, modes_c = modes_a[::-1], modes_c[::-1]
             extent_a, extent_c = extent_a[::-1], extent_c[::-1]
             stride_a, stride_c = stride_a[::-1], stride_c[::-1]
@@ -540,42 +550,28 @@ class ExpandTensorTransposeCUDA(ExpandTransformation):
 
     ``cuTENSOR`` stays the right answer for a genuine tensor permutation, but for ``axes == [1, 0]``
     it is a general contraction engine doing a job one coalesced pass can do. Anything that is not a
-    plain rank-2 swap with unit scaling falls through to ``cuTENSOR``'s expansion.
+    plain rank-2 swap with unit scaling is refused.
     """
 
     environments = [TiledTranspose]
 
-    @staticmethod
-    def tensor_delegate():
-        """The vendor tensor library to hand a genuine permutation to, for THIS backend.
-
-        Named by backend rather than hardcoded: a cuTENSOR delegate on an AMD build selects an
-        environment that is not installed, and the configure step fails for a graph that has a
-        working expansion available. For the same reason a backend whose tensor library this host
-        cannot build against gets the pure permutation instead, the availability rule
-        :func:`~dace.transformation.auto.auto_optimize.find_fast_library` applies to the
-        ``hipTENSOR`` / ``cuTENSOR`` keys: on ROCm 6.3, whose hipTensor lacks the v2 header, the
-        delegation carried ``dace_hiptensor.h`` into the build even where an fp64 permute had
-        already fallen back to the pure map.
-        """
-        try:
-            backend = get_gpu_backend()
-        except RuntimeError:
-            backend = "cuda"
-        delegate = ExpandHipTensor if backend == "hip" else ExpandCuTensor
-        return delegate if delegate.environments[0].is_installed() else ExpandPure
+    @classmethod
+    def unsupported(cls, node, state, sdfg):
+        _, _, inp_shape, _ = node.validate(sdfg, state)
+        if is_single_element(inp_shape):
+            return None
+        if not (list(node.axes) == [1, 0] and len(inp_shape) == 2 and node.alpha == 1 and node.beta == 0):
+            return "the tiled kernel takes a plain rank-2 swap with unit scaling only"
+        return None
 
     @staticmethod
     def expansion(node, state, sdfg, **kwargs):
-
+        ExpandTensorTransposeCUDA.require_supported(node, state, sdfg)
         inp_tensor, out_tensor, inp_shape, out_shape = node.validate(sdfg, state)
         if is_single_element(inp_shape):
             # ``apply`` attaches THIS class's ``environments`` to whatever is returned: the copy calls no kernel
             ExpandTensorTransposeCUDA.environments = []
             return single_element_copy(node, state, sdfg)
-        plain_swap = list(node.axes) == [1, 0] and len(inp_shape) == 2 and node.alpha == 1 and node.beta == 0
-        if not plain_swap:
-            return ExpandTensorTransposeCUDA.tensor_delegate().delegate(node, state, sdfg, **kwargs)
         ExpandTensorTransposeCUDA.environments = [TiledTranspose]
 
         # The kernel takes leading dimensions separately, so the extents are the region's and the

@@ -101,11 +101,17 @@ def test_a_one_element_operand_copies_its_value_through_the_cpu_tensor_expansion
 
 
 @pytest.mark.parametrize("implementation", ["HPTT", "CPU", "CUDA"])
-def test_differing_operand_types_warn_and_expand_pure_on_the_tensor_and_tiled_expansions(implementation):
+def test_differing_operand_types_are_refused_by_the_tensor_and_tiled_expansions(implementation):
     sdfg = build((4, 3), implementation)
     sdfg.arrays["out"].dtype = dace.float32
-    with pytest.warns(UserWarning, match="equal operand types"):
+    with pytest.raises(NotImplementedError, match="equal operand types"):
         sdfg.expand_library_nodes()
+
+
+def test_differing_operand_types_expand_pure_when_the_pure_expansion_is_set():
+    sdfg = build((4, 3), "pure")
+    sdfg.arrays["out"].dtype = dace.float32
+    sdfg.expand_library_nodes()
     assert not any(
         isinstance(n, dace.nodes.Tasklet) and n.language == dace.dtypes.Language.CPP
         for n, _ in sdfg.all_nodes_recursive()
@@ -197,7 +203,7 @@ if __name__ == "__main__":
     for s in SHAPES:
         test_transpose_openblas_handles_a_unit_extent(s)
     for impl in ("HPTT", "CPU", "CUDA"):
-        test_differing_operand_types_warn_and_expand_pure_on_the_tensor_and_tiled_expansions(impl)
+        test_differing_operand_types_are_refused_by_the_tensor_and_tiled_expansions(impl)
     test_a_one_element_operand_copies_its_value_through_the_cpu_tensor_expansion()
     for impl in ("MKL", "OpenBLAS", "cuBLAS", "HPTT", "CPU", "CUDA"):
         test_a_one_element_operand_is_a_plain_tasklet_copy_on_every_vendor_expansion(impl)
@@ -207,3 +213,4 @@ if __name__ == "__main__":
     for impl in ("pure", "OpenBLAS"):
         test_a_strided_operand_transposes_correctly(impl)
     test_a_device_resident_operand_expands_to_a_device_map()
+    test_differing_operand_types_expand_pure_when_the_pure_expansion_is_set()

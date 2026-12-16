@@ -656,6 +656,9 @@ def apply_cpu_library_parallelism(node: nodes.LibraryNode, state: SDFGState, sdf
     if isinstance(node, (Reduce, ArgReduce, Scan, ScatterConflictCheck)):
         # The single-core lowering, by name: the pure accumulate loop, pinned Sequential.
         node.implementation = "sequential" if sequential else ("CPU" if "CPU" in impls else node.implementation)
+        # A reduction the chosen lowering refuses (a degenerate one, a struct element type) takes the pure maps
+        if isinstance(node, Reduce) and impls[node.implementation].unsupported(node, state, sdfg) is not None:
+            node.implementation = "pure"
     elif isinstance(node, CopyLibraryNode):
         node.implementation = select_copy_implementation(node, state) if sequential else "Auto"
     else:
@@ -720,7 +723,10 @@ def set_fast_implementations(
                         node.implementation = "pure"
                     continue
                 for impl in implementation_prio:
-                    if impl in node.implementations:
+                    if (
+                        impl in node.implementations
+                        and node.implementations[impl].unsupported(node, state, state.sdfg) is None
+                    ):
                         if (
                             isinstance(node, dace.libraries.standard.nodes.reduce.Reduce)
                             and node.implementation == "CUDA (block)"
@@ -768,6 +774,7 @@ def set_fast_implementations(
                     "GPUAuto" in node.implementations
                     and not is_devicelevel_gpu_kernel(state.parent, state, node)
                     and state.scope_dict()[node] is None
+                    and node.implementations["GPUAuto"].unsupported(node, state, state.sdfg) is None
                 ):
                     node.implementation = "GPUAuto"
                     continue
@@ -776,6 +783,7 @@ def set_fast_implementations(
                     "CUDA (device)" in node.implementations
                     and not is_devicelevel_gpu_kernel(state.parent, state, node)
                     and state.scope_dict()[node] is None
+                    and node.implementations["CUDA (device)"].unsupported(node, state, state.sdfg) is None
                 ):
                     node.implementation = "CUDA (device)"
                     continue
@@ -789,6 +797,7 @@ def set_fast_implementations(
                     "CUDA" in node.implementations
                     and not is_devicelevel_gpu_kernel(state.parent, state, node)
                     and state.scope_dict()[node] is None
+                    and node.implementations["CUDA"].unsupported(node, state, state.sdfg) is None
                 ):
                     node.implementation = "CUDA"
 

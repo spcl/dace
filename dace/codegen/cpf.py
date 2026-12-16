@@ -831,7 +831,18 @@ def force_renderable_expansions(sdfg: SDFG, provenance: dict[str, tuple[str, str
             # A small real product finalize inlines takes LIBXSMM's generated kernel where the unit can call it
             if node.implementation == "rowwise" and "LIBXSMM" in renderable and "LIBXSMM" in available:
                 node.implementation = "LIBXSMM" if real_operands(node, state) else node.implementation
-            selected = node.implementation if pinned else next((c for c in renderable if c in available), None)
+            selected = (
+                node.implementation
+                if pinned
+                else next(
+                    (
+                        c
+                        for c in renderable
+                        if c in available and available[c].unsupported(node, state, state.sdfg) is None
+                    ),
+                    None,
+                )
+            )
             if selected is not None:
                 node.implementation = selected
                 # A device expansion (``CUDA``) is a host call that launches its own kernel. Every

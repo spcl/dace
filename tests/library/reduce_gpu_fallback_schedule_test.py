@@ -1,9 +1,9 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
-"""The GPU reduce expansion falls back to ``pure``, which must still be device code.
+"""The ``pure`` reduce expansion over device operands must still be device code.
 
-``ExpandReduceGPUAuto`` declines a node carrying no identity and hands it to ``ExpandReducePure``,
-whose maps carry the default schedule. Schedule inference has already run by the time a library node
-expands, so those maps reach codegen as host loops over ``GPU_Global`` memory (npbench nbody).
+``ExpandReduceGPUAuto`` refuses a node carrying no identity, and the owner picks ``ExpandReducePure``, whose
+maps carry the default schedule. Schedule inference has already run by the time a library node
+expands, so those maps would reach codegen as host loops over ``GPU_Global`` memory (npbench nbody).
 """
 
 from collections.abc import Callable
@@ -21,14 +21,14 @@ from dace.transformation.passes.gpu_specialization.privatize_scatter_per_block i
 N = dace.symbol("N")
 
 
-def gpu_reduce_without_identity() -> dace.SDFG:
+def gpu_reduce_without_identity(implementation: str = "pure") -> dace.SDFG:
     """Row sums of a device array, by a node whose identity nobody set."""
-    sdfg = dace.SDFG("gpu_reduce_no_identity")
+    sdfg = dace.SDFG(f"gpu_reduce_no_identity_{implementation}")
     sdfg.add_array("A", [8, 256], dace.float64, storage=dtypes.StorageType.GPU_Global)
     sdfg.add_array("out", [8], dace.float64, storage=dtypes.StorageType.GPU_Global)
     state = sdfg.add_state()
     node = Reduce("reduce_sum", wcr="lambda a, b: a + b", axes=[1], identity=None)
-    node.implementation = "GPUAuto"
+    node.implementation = implementation
     state.add_node(node)
     state.add_edge(state.add_access("A"), None, node, "_in", dace.Memlet("A[0:8, 0:256]"))
     state.add_edge(node, "_out", state.add_access("out"), None, dace.Memlet("out[0:8]"))
@@ -38,7 +38,12 @@ def gpu_reduce_without_identity() -> dace.SDFG:
     return sdfg
 
 
-def test_the_pure_fallback_is_scheduled_as_a_kernel():
+def test_the_gpu_auto_expansion_refuses_a_node_without_identity():
+    with pytest.raises(NotImplementedError, match="node.identity is None"):
+        gpu_reduce_without_identity("GPUAuto").expand_library_nodes()
+
+
+def test_the_pure_expansion_is_scheduled_as_a_kernel():
     sdfg = gpu_reduce_without_identity()
     sdfg.expand_library_nodes()
 
@@ -47,9 +52,9 @@ def test_the_pure_fallback_is_scheduled_as_a_kernel():
         for node, state in sdfg.all_nodes_recursive()
         if isinstance(node, nodes.MapEntry)
     }
-    assert schedules, "the fallback emitted no map at all"
+    assert schedules, "the expansion emitted no map at all"
     outer = {label for label, (_, top) in schedules.items() if top}
-    assert outer, "the fallback emitted no outermost map to launch"
+    assert outer, "the expansion emitted no outermost map to launch"
     # Inside the kernel a map runs per thread or over a block's lanes (eight outputs of 256 rows split over blocks).
     inside = {dtypes.ScheduleType.Sequential, dtypes.ScheduleType.GPU_ThreadBlock}
     for label, (schedule, top) in schedules.items():
@@ -65,7 +70,7 @@ def gpu_product_without_identity(length) -> dace.SDFG:
     sdfg.add_array("out", [1], dace.float64, storage=dtypes.StorageType.GPU_Global)
     state = sdfg.add_state()
     node = Reduce("reduce_product", wcr="lambda a, b: a * b", axes=None, identity=None)
-    node.implementation = "GPUAuto"
+    node.implementation = "pure"
     state.add_node(node)
     state.add_edge(state.add_access("A"), None, node, "_in", dace.Memlet(f"A[0:{length}]"))
     state.add_edge(node, "_out", state.add_access("out"), None, dace.Memlet("out[0]"))
@@ -296,7 +301,8 @@ def test_a_whole_array_product_accumulates_onto_the_output():
 
 
 if __name__ == "__main__":
-    test_the_pure_fallback_is_scheduled_as_a_kernel()
+    test_the_gpu_auto_expansion_refuses_a_node_without_identity()
+    test_the_pure_expansion_is_scheduled_as_a_kernel()
     test_a_whole_array_reduction_launches_a_bounded_grid()
     test_a_whole_reduction_over_several_axes_launches_a_bounded_grid()
     test_an_evenly_strided_whole_reduction_is_still_flat()

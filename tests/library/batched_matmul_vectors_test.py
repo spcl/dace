@@ -55,14 +55,20 @@ def operands(case: str) -> tuple[dict, np.ndarray]:
     return args | {"NB": 9, "M": 5, "K": 3} | ({"P": 4} if gathered else {}), np.einsum(subscripts, a, args["X"])
 
 
-@pytest.mark.parametrize("implementation", ["pure", "OpenBLAS"])
 @pytest.mark.parametrize("case", list(CASES))
-def test_vector_products_on_the_cpu(case: str, implementation: str):
-    """The pure expansion, which the CPU BLAS lowerings fall back to for vector operands."""
-    sdfg = vector_product_sdfg(f"vectors_cpu_{case}_{implementation}", case, implementation, dace.StorageType.Default)
+def test_vector_products_on_the_cpu(case: str):
+    sdfg = vector_product_sdfg(f"vectors_cpu_{case}_pure", case, "pure", dace.StorageType.Default)
     args, ref = operands(case)
     sdfg(**args)
     assert np.allclose(args["Y"], ref)
+
+
+@pytest.mark.parametrize("case", list(CASES))
+def test_openblas_refuses_vector_products(case: str):
+    """The CPU BLAS lowerings take matrices: vector operands are refused, not expanded pure."""
+    sdfg = vector_product_sdfg(f"vectors_cpu_{case}_openblas", case, "OpenBLAS", dace.StorageType.Default)
+    with pytest.raises(NotImplementedError, match="OpenBLAS calls take"):
+        sdfg.expand_library_nodes()
 
 
 @pytest.mark.gpu
@@ -84,6 +90,6 @@ def test_vector_products_are_one_batched_vendor_call(case: str):
 
 if __name__ == "__main__":
     for case in CASES:
-        test_vector_products_on_the_cpu(case, "pure")
-        test_vector_products_on_the_cpu(case, "OpenBLAS")
+        test_vector_products_on_the_cpu(case)
+        test_openblas_refuses_vector_products(case)
         test_vector_products_are_one_batched_vendor_call(case)

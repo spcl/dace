@@ -56,16 +56,15 @@ class ExpandSymmPure(ExpandTransformation):
         return sdfg
 
 
+def symm_unsupported(node, state, sdfg, gpu_environment) -> str | None:
+    return blas_helpers.vendor_unsupported(node, state, sdfg, gpu_environment, "_A", ("_A", "_B", "_Cout"))
+
+
 def symm_call(node, state, sdfg, environment=None) -> SDFG:
     """``_Cout = _Cin``, then ``?symm`` updates ``_Cout`` in place, through CBLAS or the GPU library of ``environment``."""
     a, b, c = (operand(node, state, sdfg, conn) for conn in ("_A", "_B", "_Cout"))
     prefix = blas_helpers.blas_prefix(a.desc.dtype)
-    if environment is not None and prefix is not None:
-        layout = blas_helpers.require_layout(node, a, b, c)
-    else:
-        layout = blas_helpers.matrix_layout(a, b, c)
-    if layout is None or prefix is None:
-        return ExpandSymmPure.expansion(node, state, sdfg)
+    layout = blas_helpers.matrix_layout(a, b, c)
     (m, n), (lda, ldb, ldc) = c.shape, layout.leading
     if environment is not None:
         # Row-major C = A B is column-major C^T = B^T A^T = B^T A: the side and the stored triangle flip, the
@@ -103,12 +102,15 @@ class ExpandSymmCUDABlock(ExpandTransformation):
     runs_inside_kernel = True
     environments = [CUDA]
 
+    @classmethod
+    def unsupported(cls, node, state, sdfg):
+        return block.lanes_unsupported(node, blas_helpers.connector_sdfg(node, state, sdfg))
+
     @staticmethod
     def expansion(node, parent_state, parent_sdfg, **kwargs):
         node.validate(parent_sdfg, parent_state)
+        ExpandSymmCUDABlock.require_supported(node, parent_state, parent_sdfg)
         sdfg = blas_helpers.connector_sdfg(node, parent_state, parent_sdfg)
-        if block.lanes_unsupported(node, sdfg):
-            return ExpandSymmPure.delegate(node, parent_state, parent_sdfg)
         dtype = sdfg.arrays["_Cout"].dtype
         m, n = sdfg.arrays["_Cout"].shape
         # Left: C += A[i, k] * B[k, j]; right: C += B[i, k] * A[k, j]
@@ -137,7 +139,7 @@ class Symm(nodes.LibraryNode):
 
     implementations = {
         "pure": ExpandSymmPure,
-        **vendor.vendor_expansions("Symm", symm_call),
+        **vendor.vendor_expansions("Symm", symm_call, symm_unsupported),
         "CUDA (block strided)": ExpandSymmCUDABlock,
     }
     default_implementation = None

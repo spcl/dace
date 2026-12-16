@@ -584,30 +584,39 @@ class ExpandGemmCUDABlock(ExpandTransformation):
     element per lane (:func:`block_tiled_gemm_code`); otherwise (a long K under a small C) each element of C is
     one ``gpucub::BlockReduce`` over K (:func:`block_reduce_code`). A literal small shape takes neither: it gets code
     specialized to that shape, register blocked (:func:`block_small_gemm_code`). A broadcast C or a runtime
-    coefficient takes the ``pure`` expansion instead: slower, never wrong.
+    coefficient is refused.
     """
 
     runs_inside_kernel = True
     environments = [CUDA]
 
+    @classmethod
+    def unsupported(cls, node, state, sdfg):
+        adata, bdata, cdata = _get_matmul_operands(node, state, sdfg)
+        shape_a, shape_b, shape_c = (_matrix_operand(data)[2] for data in (adata, bdata, cdata))
+        op_a = list(reversed(shape_a)) if node.transA else list(shape_a)
+        op_b = list(reversed(shape_b)) if node.transB else list(shape_b)
+        if _coeff_conn_descs(node, state, sdfg):
+            return "a runtime coefficient is not read by the block lanes"
+        if (
+            len(op_a) != 2
+            or len(op_b) != 2
+            or len(shape_c) != 2
+            or equal(op_a[0], shape_c[0]) is not True
+            or equal(op_b[1], shape_c[1]) is not True
+        ):
+            return "the operands are not matrices of provably matching extents (a broadcast C is not supported)"
+        return None
+
     @staticmethod
     def expansion(node, parent_state, parent_sdfg):
+        ExpandGemmCUDABlock.require_supported(node, parent_state, parent_sdfg)
         adata, bdata, cdata = _get_matmul_operands(node, parent_state, parent_sdfg)
         desc_a, shape_a, strides_a = _matrix_operand(adata)[1:]
         desc_b, shape_b, strides_b = _matrix_operand(bdata)[1:]
         desc_c, shape_c, strides_c = _matrix_operand(cdata)[1:]
         op_a = list(reversed(shape_a)) if node.transA else list(shape_a)
         op_b = list(reversed(shape_b)) if node.transB else list(shape_b)
-        runtime_coefficients = _coeff_conn_descs(node, parent_state, parent_sdfg)
-        if (
-            len(op_a) != 2
-            or len(op_b) != 2
-            or len(shape_c) != 2
-            or runtime_coefficients
-            or equal(op_a[0], shape_c[0]) is not True
-            or equal(op_b[1], shape_c[1]) is not True
-        ):
-            return ExpandGemmPure.delegate(node, parent_state, parent_sdfg)
         M, K, N = op_a[0], op_a[1], op_b[1]
         ctype = desc_c.dtype.base_type.ctype
 
@@ -752,14 +761,22 @@ class ExpandGemmPureRowWise(ExpandTransformation):
 class ExpandGemmOpenBLAS(ExpandTransformation):
     environments = [environments.openblas.OpenBLAS]
 
+    @classmethod
+    def unsupported(cls, node, state, sdfg):
+        (_, adesc, _, _, _, _), _, cdata = _get_matmul_operands(node, state, sdfg)
+        _, _, cshape, cstrides = _matrix_operand(cdata)
+        if blas_prefix(adesc.dtype.base_type) is None:
+            return f"BLAS has no gemm for {adesc.dtype.base_type}"
+        # BLAS writes along one unit stride, and a dense copy would have to read back C for beta
+        if 1 not in packed_unit_extent(cshape, cstrides)[-2:]:
+            return "BLAS writes C along one unit stride"
+        return None
+
     @staticmethod
     def expansion(node, state, sdfg):
         node.validate(sdfg, state)
+        ExpandGemmOpenBLAS.require_supported(node, state, sdfg)
         (_, adesc, _, _, _, _), (_, bdesc, _, _, _, _), cdata = _get_matmul_operands(node, state, sdfg)
-        # BLAS has no such type, or writes along one unit stride and a dense copy would have to read back C for beta
-        _, _, cshape, cstrides = _matrix_operand(cdata)
-        if blas_prefix(adesc.dtype.base_type) is None or 1 not in packed_unit_extent(cshape, cstrides)[-2:]:
-            return ExpandGemmPure.make_sdfg(node, state, sdfg)
         dtype = adesc.dtype.base_type
         func = to_blastype(dtype.type).lower() + "gemm"
         alpha = f"{dtype.ctype}({node.alpha})"
@@ -889,13 +906,17 @@ class ExpandGemmPlanned(ExpandTransformation):
     #: The largest result split: beyond it OpenBLAS's own ``M x N`` threading has the work.
     MAX_SPLIT_RESULT = 128 * 128
 
+    @classmethod
+    def unsupported(cls, node, state, sdfg):
+        dtype = _get_matmul_operands(node, state, sdfg)[0][1].dtype.base_type
+        return None if dtype in PLANNED_GEMM_TYPES else f"the planned GEMM does not support {dtype}"
+
     @staticmethod
     def expansion(node, state, sdfg):
         node.validate(sdfg, state)
+        ExpandGemmPlanned.require_supported(node, state, sdfg)
         (_, adesc, _, _, _, _), (_, bdesc, _, _, _, _), _ = _get_matmul_operands(node, state, sdfg)
         dtype = adesc.dtype.base_type
-        if dtype not in PLANNED_GEMM_TYPES:
-            raise ValueError(f"the planned GEMM does not support {dtype}")
         is_complex = dtype in (dace.complex64, dace.complex128)
         scalars = _coeff_conn_descs(node, state, sdfg)
         prefix = to_blastype(dtype.type).lower()
@@ -989,17 +1010,21 @@ if (!__gram && __slices < 2) {{
 class ExpandGemmLIBXSMM(ExpandTransformation):
     """``libxsmm_?gemm``: a JIT-generated kernel for a small real GEMM, no per-call buffer allocation or threading
     (cp2k_grid_integrate's per-task contractions: OpenBLAS spends 41% in ``blas_memory_alloc``/``free`` there).
-    LIBXSMM calls the BLAS ``?gemm_`` for a shape it does not generate; a complex GEMM takes the OpenBLAS call."""
+    LIBXSMM calls the BLAS ``?gemm_`` for a shape it does not generate; it generates no complex GEMM."""
 
     environments = [environments.libxsmm.LIBXSMM, environments.openblas.OpenBLAS]
+
+    @classmethod
+    def unsupported(cls, node, state, sdfg):
+        dtype = _get_matmul_operands(node, state, sdfg)[0][1].dtype.base_type
+        return None if dtype in (dace.float32, dace.float64) else f"LIBXSMM generates no kernel for {dtype}"
 
     @staticmethod
     def expansion(node, state, sdfg):
         node.validate(sdfg, state)
+        ExpandGemmLIBXSMM.require_supported(node, state, sdfg)
         (_, adesc, _, _, _, _), (_, bdesc, _, _, _, _), _ = _get_matmul_operands(node, state, sdfg)
         dtype = adesc.dtype.base_type
-        if dtype not in (dace.float32, dace.float64):
-            return ExpandGemmOpenBLAS.delegate(node, state, sdfg)
         func = to_blastype(dtype.type).lower() + "gemm"
         cdesc = sdfg.arrays[blas_helpers.data_out_edges(node, state)[0].data.data]
         check_access(dtypes.ScheduleType.CPU_Multicore, adesc, bdesc, cdesc)
@@ -1039,6 +1064,10 @@ class ExpandGemmLIBXSMM(ExpandTransformation):
 class ExpandGemmMKL(ExpandTransformation):
     environments = [environments.intel_mkl.IntelMKL]
 
+    @classmethod
+    def unsupported(cls, node, state, sdfg):
+        return ExpandGemmOpenBLAS.unsupported(node, state, sdfg)
+
     @staticmethod
     def expansion(*args, **kwargs):
         return ExpandGemmOpenBLAS.expansion(*args, **kwargs)
@@ -1052,6 +1081,15 @@ class ExpandGemmGPUBLAS(ExpandTransformation):
     def complex_ctype(cls, double: bool) -> str:
         """The C type a complex operand pointer is cast to for this vendor."""
         return f"{cls.dtype_backend}{'Double' if double else ''}Complex"
+
+    @classmethod
+    def unsupported(cls, node, state, sdfg):
+        dtype = _get_matmul_operands(node, state, sdfg)[0][1].dtype.base_type
+        try:
+            blas_helpers.cublas_type_metadata(dtype)
+        except TypeError as ex:
+            return str(ex)
+        return None
 
     @classmethod
     def expansion(cls, node, state, sdfg):

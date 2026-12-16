@@ -5,7 +5,6 @@ import ast
 import functools
 import operator
 import platform
-import warnings
 from collections.abc import Callable
 from copy import deepcopy as dcpy
 
@@ -90,6 +89,14 @@ _ACC = "_reduce_acc"
 #: or a caller can name them without importing the node class.
 INPUT_CONNECTOR_NAME = "_in"
 OUTPUT_CONNECTOR_NAME = "_out"
+
+
+def degenerate_reduction(node: "Reduce", state: SDFGState) -> bool:
+    """Whether no reduced axis has an extent above one: the node copies its input, and has nothing to schedule."""
+    inedge = node.input_edge(state)
+    isqdim = dcpy(inedge.data.subset).squeeze()
+    axes = node.axes if node.axes is not None else list(range(len(inedge.data.subset)))
+    return not [axis for axis in axes if axis in isqdim]
 
 
 @dace.library.expansion
@@ -443,9 +450,18 @@ class ExpandReducePureSequentialDim(pm.ExpandTransformation):
 
     environments = []
 
+    @classmethod
+    def unsupported(cls, node, state, sdfg):
+        if degenerate_reduction(node, state):
+            return "a degenerate reduction (no axis of extent above one) is a copy"
+        if node.identity is None:
+            return "the accumulator needs an identity to start from"
+        return None
+
     @staticmethod
     def expansion(node: "Reduce", state: SDFGState, sdfg: SDFG):
         node.validate(sdfg, state)
+        ExpandReducePureSequentialDim.require_supported(node, state, sdfg)
         stage_reduce_output_wcr(node, state)
         inedge: graph.MultiConnectorEdge = node.input_edge(state)
         outedge: graph.MultiConnectorEdge = node.output_edge(state)
@@ -457,11 +473,6 @@ class ExpandReducePureSequentialDim(pm.ExpandTransformation):
         # Standardize and squeeze axes
         axes = node.axes if node.axes is not None else list(range(len(inedge.data.subset)))
         axes = [axis for axis in axes if axis in isqdim]
-
-        if not axes:  # Degenerate reduction
-            return ExpandReducePure.delegate(node, state, sdfg)
-
-        assert node.identity is not None
 
         # Create nested SDFG. The connectors are the outer containers themselves and every memlet inside is
         # absolute, as the nested SDFG contract requires: a dimension that is not iterated keeps its begin.
@@ -649,14 +660,14 @@ class ExpandReduceAuto(pm.ExpandTransformation):
     * ``Sequential`` (the node is nested in a parallel map) -> the sequential accumulator,
       whose combination order is fixed and therefore independent of the thread count. It needs
       an identity to seed the accumulator, so a node without one goes the parallel way.
-    * a GPU schedule -> ``ExpandReduceGPUAuto``, which plans the device schedule itself and
-      falls back to the pure expansion when it cannot.
+    * a GPU schedule -> ``ExpandReduceGPUAuto``, which plans the device schedule itself, or the pure expansion
+      for a node it refuses.
     * ``Default``, i.e. nobody inferred one -> the pure map+WCR expansion. This is not codegen
       (``codegen.py`` infers schedules *before* it expands), it is a caller running
       ``expand_library_nodes()`` on a graph it still intends to transform, and the OpenMP
       expansion returns an opaque C++ tasklet that no dataflow transformation can see into
       (``LiftEinsum`` stops recognising the reduction, fusion stops fusing it).
-    * any other concrete schedule -> OpenMP, which emits a real ``reduction()`` clause instead
+    * any other concrete schedule -> OpenMP (the pure expansion for a node it refuses), which emits a real ``reduction()`` clause instead
       of a per-element atomic. It reassociates, so it is not reproducible across thread counts;
       that is the accepted cost of a parallel reduction.
     """
@@ -670,13 +681,21 @@ class ExpandReduceAuto(pm.ExpandTransformation):
             node.implementation = block
             release_kernel_block_size(node, state)
             return Reduce.implementations[block].delegate(node, state, sdfg)
-        if node.schedule == dtypes.ScheduleType.Sequential and node.identity is not None:
+        if (
+            node.schedule == dtypes.ScheduleType.Sequential
+            and ExpandReducePureSequentialDim.unsupported(node, state, sdfg) is None
+        ):
             return ExpandReducePureSequentialDim.delegate(node, state, sdfg)
         if node.schedule in dtypes.GPU_SCHEDULES:
+            if ExpandReduceGPUAuto.unsupported(node, state, sdfg) is not None:
+                return ExpandReducePure.delegate(node, state, sdfg)
             stage_gpu_reduction_output(node, state, sdfg)
             return ExpandReduceGPUAuto.delegate(node, state, sdfg)
-        if node.schedule == dtypes.ScheduleType.Default:
-            # Un-inferred: stay in dataflow form so later passes can still match the reduction.
+        # Un-inferred (``Default``): stay in dataflow form so later passes can still match the reduction.
+        if (
+            node.schedule == dtypes.ScheduleType.Default
+            or ExpandReduceOpenMP.unsupported(node, state, sdfg) is not None
+        ):
             return ExpandReducePure.delegate(node, state, sdfg)
         return ExpandReduceOpenMP.delegate(node, state, sdfg)
 
@@ -700,7 +719,7 @@ class ExpandReduceOpenMP(pm.ExpandTransformation):
     it -- shared out under one ``reduction`` clause, each folding its run with the ``seq`` entry, when the node
     opens the region -- and no strided input is ever packed, so a single-axis reduction (the ``LoopToReduce`` shape)
     and a full dense reduction are each ONE call with no loops. A degenerate reduction, unrecognised
-    WCR, non-scalar dtype or Windows falls back to :class:`ExpandReducePure`.
+    WCR, non-scalar dtype or Windows is refused.
     """
 
     environments = []
@@ -837,34 +856,40 @@ class ExpandReduceOpenMP(pm.ExpandTransformation):
         return code + "}\n}\n"
 
     @staticmethod
+    def reduction_type(node: "Reduce") -> dtypes.ReductionType:
+        """The recognised NaN-propagating folds lower exactly (inline fold); every other reduction type goes through
+        the detected builtin."""
+        return nan_propagating_type(node.wcr) or detect_reduction_type(node.wcr, openmp=True)
+
+    @classmethod
+    def unsupported(cls, node, state, sdfg):
+        if platform.system() == "Windows":
+            return "OpenMP reduction expansion is not supported on Visual C++"
+        input_data = sdfg.arrays[node.input_edge(state).data.data]
+        output_data = sdfg.arrays[node.output_edge(state).data.data]
+        # Scalar element types only; a struct / vector / pointer dtype has no OpenMP reduction.
+        if not openmp_reducible_types(input_data.dtype, output_data.dtype):
+            return f"OpenMP takes scalar element types, got {input_data.dtype} -> {output_data.dtype}"
+        if cls.reduction_type(node) not in cls._REDUCTION_TYPE_TO_RUNTIME:
+            return f'the reduction type of "{node.wcr}" is not supported'
+        if degenerate_reduction(node, state):
+            return "a degenerate reduction (no axis of extent above one) is a copy"
+        return None
+
+    @staticmethod
     def expansion(node: "Reduce", state: SDFGState, sdfg: SDFG):
         node.validate(sdfg, state)
+        ExpandReduceOpenMP.require_supported(node, state, sdfg)
         stage_reduce_output_wcr(node, state)
         inedge: graph.MultiConnectorEdge = node.input_edge(state)
         outedge: graph.MultiConnectorEdge = node.output_edge(state)
-        insubset = dcpy(inedge.data.subset)
-        isqdim = insubset.squeeze()
         input_dims = len(inedge.data.subset)
         output_dims = len(outedge.data.subset)
         input_data = sdfg.arrays[inedge.data.data]
         output_data = sdfg.arrays[outedge.data.data]
 
-        if platform.system() == "Windows":
-            warnings.warn("OpenMP reduction expansion not supported on Visual C++")
-            return ExpandReducePure.delegate(node, state, sdfg)
-
-        # Scalar element types only; a struct / vector / pointer dtype has no OpenMP reduction.
-        if not openmp_reducible_types(input_data.dtype, output_data.dtype):
-            warnings.warn(
-                f"Reduce {node.label}: OpenMP takes scalar element types, got {input_data.dtype} -> "
-                f"{output_data.dtype}, using the pure expansion"
-            )
-            return ExpandReducePure.delegate(node, state, sdfg)
-
-        # The recognised NaN-propagating folds lower exactly below (inline fold); every other
-        # reduction type goes through the detected builtin.
         nan_type = nan_propagating_type(node.wcr)
-        redtype = nan_type or detect_reduction_type(node.wcr, openmp=True)
+        redtype = ExpandReduceOpenMP.reduction_type(node)
 
         if redtype in ExpandReduceOpenMP.BITWISE_REDUCTIONS:
             elemtype = output_data.dtype
@@ -886,17 +911,9 @@ class ExpandReduceOpenMP(pm.ExpandTransformation):
                         "product are defined on complex." % (node.wcr, elemtype, name)
                     )
 
-        if redtype not in ExpandReduceOpenMP._REDUCTION_TYPE_TO_RUNTIME:
-            warnings.warn('Reduction type not supported for "%s"' % node.wcr)
-            return ExpandReducePure.delegate(node, state, sdfg)
         fname, seed_fmt, stmt = ExpandReduceOpenMP._REDUCTION_TYPE_TO_RUNTIME[redtype]
 
         axes = node.axes if node.axes is not None else list(range(input_dims))
-        sqaxes = [axis for axis in axes if axis in isqdim]
-
-        if not sqaxes:  # Degenerate reduction
-            return ExpandReducePure.delegate(node, state, sdfg)
-
         raxes = sorted(axes)
         sizes = {a: inedge.data.subset.size()[a] for a in raxes}
         strides = {a: input_data.strides[a] * inedge.data.subset[a][2] for a in raxes}
@@ -1058,12 +1075,27 @@ class ExpandReduceCUDADevice(pm.ExpandTransformation):
         dtypes.ReductionType.Max_Location: "ArgMax",
     }
 
+    @classmethod
+    def unsupported(cls, node, state, sdfg):
+        input_edge = node.input_edge(state)
+        input_dims = len(input_edge.data.subset)
+        if degenerate_reduction(node, state):
+            return "a degenerate reduction (no axis of extent above one) is a copy"
+        if node.axes is not None and len(node.axes) != input_dims:
+            if sorted(node.axes) != list(range(input_dims - len(node.axes), input_dims)):
+                return "CUB reduces all axes or the last ones, not multiple other axes"
+        # A host input cannot feed a device reduce: CUB DeviceReduce reads a device/pinned pointer
+        if sdfg.arrays[input_edge.data.data].storage not in GPU_REDUCE_DEVICE_WRITABLE_STORAGE:
+            return "the input of a GPU reduction must either reside in global GPU memory or pinned CPU memory"
+        return None
+
     @staticmethod
     def expansion(node: "Reduce", state: SDFGState, sdfg: SDFG):
         from dace.codegen.prettycode import CodeIOStream
         from dace.codegen.targets.cpp import mangle_dace_state_struct_name, unparse_cr_split
 
         node.validate(sdfg, state)
+        ExpandReduceCUDADevice.require_supported(node, state, sdfg)
         input_edge: graph.MultiConnectorEdge = node.input_edge(state)
         output_edge: graph.MultiConnectorEdge = node.output_edge(state)
         insubset = dcpy(input_edge.data.subset)
@@ -1072,13 +1104,6 @@ class ExpandReduceCUDADevice(pm.ExpandTransformation):
         output_dims = len(output_edge.data.subset)
         input_data = sdfg.arrays[input_edge.data.data]
         output_data = sdfg.arrays[output_edge.data.data]
-
-        # Standardize axes
-        axes = node.axes if node.axes is not None else list(range(input_dims))
-        sqaxes = [axis for axis in axes if axis in isqdim]
-
-        if not sqaxes:  # Degenerate reduction
-            return ExpandReducePure.delegate(node, state, sdfg)
 
         # Code sinks. No per-libnode init/exit: the per-stream ReduceTag pool
         # (ReduceScratch) owns scratch lifecycle for all CUB reduce calls.
@@ -1147,21 +1172,9 @@ class ExpandReduceCUDADevice(pm.ExpandTransformation):
         else:
             reduce_last_axes = sorted(node.axes) == list(range(input_dims - len(node.axes), input_dims))
 
-        if not reduce_all_axes and not reduce_last_axes:
-            warnings.warn(
-                "Multiple axis reductions not supported with this expansion. Falling back to the pure expansion."
-            )
-            return ExpandReducePureSequentialDim.delegate(node, state, sdfg)
-
-        # Verify that the INPUT is on the GPU (CUB DeviceReduce reads a device/pinned pointer). A
-        # host input cannot feed a device reduce, so fall back to the pure expansion.
-        if input_data.storage not in GPU_REDUCE_DEVICE_WRITABLE_STORAGE:
-            warnings.warn("Input of GPU reduction must either reside  in global GPU memory or pinned CPU memory")
-            return ExpandReducePure.delegate(node, state, sdfg)
-
         # Storage-aware OUTPUT: CUB writes a raw device pointer. A device-writable output
         # (GPU_Global / CPU_Pinned) is written directly (the tasklet is returned as-is). A host output
-        # is NOT a reason to fall back to the slow pure loop -- instead CUB writes a GPU_Global len-1
+        # is NOT a reason to refuse -- instead CUB writes a GPU_Global len-1
         # scratch and a trailing device->host copy moves the result to the real output (built below).
         output_on_device = output_data.storage in GPU_REDUCE_DEVICE_WRITABLE_STORAGE
 
@@ -1725,75 +1738,52 @@ class ExpandReduceGPUAuto(pm.ExpandTransformation):
     environments = []
 
     @staticmethod
-    def expansion(node: "Reduce", state: SDFGState, sdfg: SDFG):
-        """
-        Expands the Reduce node.
-
-        :param node: the node to expand
-        :param state: the state in which the node is in
-        :param sdfg: the SDFG in which the node is in
-        """
+    def plan(node: "Reduce", state: SDFGState, sdfg: SDFG):
+        """Why ``node`` has no device schedule (or None), the axes it reduces, the region the planner sees and the
+        planned schedule. A custom reduction takes the CUB expansion, so it is planned no schedule."""
         from dace.codegen import common
 
-        node.validate(sdfg, state)
         inedge: graph.MultiConnectorEdge = node.input_edge(state)
         outedge: graph.MultiConnectorEdge = node.output_edge(state)
-        insubset = dcpy(inedge.data.subset)
-        isqdim = insubset.squeeze()
+        isqdim = dcpy(inedge.data.subset).squeeze()
         raw_input_data = sdfg.arrays[inedge.data.data]
         raw_output_data = sdfg.arrays[outedge.data.data]
-        warp_size = common.gpu_warp_size()
-
-        in_type = raw_input_data.dtype
 
         # Through the alias rather than off it -- see ``storage_behind_views``.
         in_storage = storage_behind_views(state, inedge.src, raw_input_data.storage)
-        out_storage = storage_behind_views(state, outedge.dst, raw_output_data.storage)
-
         if in_storage != dtypes.StorageType.GPU_Global:
-            # data doesnt reside on GPU --> return pure expansion
-            warnings.warn(
-                "Cannot use GPUAuto expansion: Input data does not reside on GPU. Falling back to Pure expansion"
-            )
-            return ExpandReducePure.delegate(node, state, sdfg)
-
+            return "the input data does not reside on GPU", None, None, None
         if scope.is_devicelevel_gpu_kernel(sdfg, state, node):
-            # Reduce node is already in a GPU kernel
-            warnings.warn(
-                "Cannot use GPUAuto expansion: Node to expand is already inside a GPU kernel. Falling back to Pure expansion"
-            )
-            return ExpandReducePure.delegate(node, state, sdfg)
-
+            return "the node is already inside a GPU kernel", None, None, None
         if node.identity is None:
-            warnings.warn("Cannot use GPUAuto expansion: node.identity is None. Falling back to Pure expansion")
-            return ExpandReducePure.delegate(node, state, sdfg)
+            return "node.identity is None", None, None, None
 
         # A Custom WCR (e.g. an ITE ``a if a > b else b`` -- argmax/argmin-style tiebreak) cannot be
         # expressed through the ``dace::warpReduce<ReductionType, T>`` primitive this expansion uses
-        # (that primitive is templated on a FIXED reduction type, with no Custom variant). Rather than
-        # raise or fall back to the slow pure loop, delegate to the CUB ``DeviceReduce`` expansion,
-        # which lowers a Custom op as a device functor (``struct __reduce_{id}``) -- an efficient
-        # device reduction that is storage-aware (host output via a GPU scratch + copy). Identity is
+        # (that primitive is templated on a FIXED reduction type, with no Custom variant). It is lowered by the CUB
+        # ``DeviceReduce`` expansion instead, which lowers a Custom op as a device functor (``struct __reduce_{id}``)
+        # -- an efficient device reduction that is storage-aware (host output via a GPU scratch + copy). Identity is
         # guaranteed set here (checked above), which CUB device requires.
         redtype = detect_reduction_type(node.wcr)
         if redtype == dtypes.ReductionType.Custom:
-            # The delegation carries CUB's environments, the per-stream scratch pool (ReduceScratch) included.
-            return ExpandReduceCUDADevice.delegate(node, state, sdfg)
+            return ExpandReduceCUDADevice.unsupported(node, state, sdfg), None, None, None
 
         partial_identity = dtypes.reduction_identity(raw_output_data.dtype.base_type, redtype)
         if partial_identity is None:
-            warnings.warn(
-                f"Reduce {node.label}: the GPUAuto expansion needs a neutral partial value, {redtype} on "
-                f"{raw_output_data.dtype.base_type} has none, using the pure expansion"
+            return (
+                f"the GPUAuto expansion needs a neutral partial value, {redtype} on "
+                f"{raw_output_data.dtype.base_type} has none",
+                None,
+                None,
+                None,
             )
-            return ExpandReducePure.delegate(node, state, sdfg)
 
         # Standardize and squeeze axes
         axes = node.axes if node.axes is not None else list(range(len(inedge.data.subset)))
         # this removes reduction of size 1 axes from the list
         axes = [axis for axis in axes if axis in isqdim]
-        if not axes:  # Degenerate reduction: a copy, with no device schedule to plan
-            return ExpandReducePure.delegate(node, state, sdfg)
+        if not axes:
+            return "a degenerate reduction is a copy, with no device schedule to plan", None, None, None
 
         # Describe the actual input region to the planner, whether it is an array or a view. The
         # connector supplies the subset's starting offset; its shape and descriptor-stride × memlet-step
@@ -1810,14 +1800,45 @@ class ExpandReduceGPUAuto(pm.ExpandTransformation):
         # lanes, which cannot hold a wider accumulator, so a widening reduction is scheduled
         # scalar -- the lanes have no widening form to fall back on.
         schedule = red_planner.get_reduction_schedule(
-            planner_input, axes, use_vectorization=(planner_input.dtype == raw_output_data.dtype), warp_size=warp_size
+            planner_input,
+            axes,
+            use_vectorization=(planner_input.dtype == raw_output_data.dtype),
+            warp_size=common.gpu_warp_size(),
         )
+        return (schedule.error or None), axes, planner_input, schedule
 
-        if schedule.error:
-            # return pure expansion if error
-            warnings.warn(schedule.error)
-            pure_sdfg = ExpandReducePure.expansion(node, state, sdfg)
-            return pure_sdfg
+    @classmethod
+    def unsupported(cls, node, state, sdfg):
+        return cls.plan(node, state, sdfg)[0]
+
+    @staticmethod
+    def expansion(node: "Reduce", state: SDFGState, sdfg: SDFG):
+        """
+        Expands the Reduce node.
+
+        :param node: the node to expand
+        :param state: the state in which the node is in
+        :param sdfg: the SDFG in which the node is in
+        """
+        from dace.codegen import common
+
+        node.validate(sdfg, state)
+        reason, axes, planner_input, schedule = ExpandReduceGPUAuto.plan(node, state, sdfg)
+        if reason is not None:
+            raise NotImplementedError(f"Reduce {node.label}: the GPUAuto expansion cannot plan it: {reason}")
+        inedge: graph.MultiConnectorEdge = node.input_edge(state)
+        outedge: graph.MultiConnectorEdge = node.output_edge(state)
+        raw_input_data = sdfg.arrays[inedge.data.data]
+        raw_output_data = sdfg.arrays[outedge.data.data]
+        in_type = raw_input_data.dtype
+        in_storage = storage_behind_views(state, inedge.src, raw_input_data.storage)
+        out_storage = storage_behind_views(state, outedge.dst, raw_output_data.storage)
+        redtype = detect_reduction_type(node.wcr)
+        if redtype == dtypes.ReductionType.Custom:
+            # The delegation carries CUB's environments, the per-stream scratch pool (ReduceScratch) included.
+            return ExpandReduceCUDADevice.delegate(node, state, sdfg)
+        partial_identity = dtypes.reduction_identity(raw_output_data.dtype.base_type, redtype)
+        warp_size = common.gpu_warp_size()
 
         # Create nested SDFG
         nsdfg = SDFG("reduce")

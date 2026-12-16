@@ -1,6 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
 import copy
-import warnings
 
 import dace.library
 import dace.properties
@@ -132,11 +131,17 @@ class ExpandDotCUDABlock(ExpandTransformation):
     runs_inside_kernel = True
     environments = [CUDA]
 
+    @classmethod
+    def unsupported(cls, node, state, sdfg):
+        (desc_x, _), (desc_y, _), _, _ = node.validate(sdfg, state)
+        if desc_x.dtype.veclen > 1 or desc_y.dtype.veclen > 1:
+            return "the block reduction takes no vector operands"
+        return None
+
     @staticmethod
     def expansion(node, parent_state, parent_sdfg, n=None, **kwargs):
+        ExpandDotCUDABlock.require_supported(node, parent_state, parent_sdfg)
         (desc_x, stride_x), (desc_y, stride_y), desc_res, sz = node.validate(parent_sdfg, parent_state)
-        if desc_x.dtype.veclen > 1 or desc_y.dtype.veclen > 1:
-            return ExpandDotPure.delegate(node, parent_state, parent_sdfg, n=n, **kwargs)
         n = n or node.n or sz
         ctype = desc_res.dtype.base_type.ctype
         x_element = f"__x[__bri * ({symbolic.symstr(stride_x)})]"
@@ -181,27 +186,37 @@ class ExpandDotCUDABlock(ExpandTransformation):
         return sdfg
 
 
+def dot_unsupported(node, state, sdfg, library: str, operand_accumulator: bool) -> str | None:
+    """Why ``library``'s ``?dot`` cannot compute ``node``, or None. ``operand_accumulator``: it accumulates in the operand type."""
+    (desc_x, _), _, _, _ = node.validate(sdfg, state)
+    dtype = desc_x.dtype.base_type
+    # There is no ?dot for complex data, which returns through ?dotu and ?dotc, nor for half precision
+    if desc_x.dtype.is_complex() or dtype == dace.dtypes.float16:
+        return f"{library} has no ?dot for {dtype}"
+    try:
+        blas_helpers.cublas_type_metadata(dtype)
+    except TypeError as ex:
+        return str(ex)
+    if operand_accumulator and node.accumulator_type is not None and node.accumulator_type != dtype:
+        return f"{library} has no mixed-precision dot, its accumulator is the operand type {dtype}"
+    return None
+
+
 @dace.library.expansion
 class ExpandDotOpenBLAS(ExpandTransformation):
     environments = [environments.openblas.OpenBLAS]
 
+    @classmethod
+    def unsupported(cls, node, state, sdfg):
+        return dot_unsupported(node, state, sdfg, "cblas", operand_accumulator=True)
+
     @staticmethod
     def expansion(node, parent_state, parent_sdfg, n=None, **kwargs):
+        ExpandDotOpenBLAS.require_supported(node, parent_state, parent_sdfg)
         (desc_x, stride_x), (desc_y, stride_y), desc_res, sz = node.validate(parent_sdfg, parent_state)
         dtype = desc_x.dtype.base_type
         veclen = desc_x.dtype.veclen
-
-        # There is no ?dot for complex data, which returns through ?dotu and ?dotc, nor for half precision
-        if desc_x.dtype.is_complex() or dtype == dace.dtypes.float16:
-            warnings.warn(f"Dot {node.label}: cblas has no ?dot for {dtype}, using the pure expansion")
-            return ExpandDotPure.expansion(node, parent_state, parent_sdfg, n, **kwargs)
-
-        try:
-            func, _, _ = blas_helpers.cublas_type_metadata(dtype)
-        except TypeError as ex:
-            warnings.warn(f"{ex}. Falling back to pure expansion")
-            return ExpandDotPure.expansion(node, parent_state, parent_sdfg, n, **kwargs)
-
+        func, _, _ = blas_helpers.cublas_type_metadata(dtype)
         func = func.lower() + "dot"
 
         n = n or node.n or sz
@@ -221,6 +236,10 @@ class ExpandDotOpenBLAS(ExpandTransformation):
 class ExpandDotMKL(ExpandTransformation):
     environments = [environments.intel_mkl.IntelMKL]
 
+    @classmethod
+    def unsupported(cls, node, state, sdfg):
+        return ExpandDotOpenBLAS.unsupported(node, state, sdfg)
+
     @staticmethod
     def expansion(*args, **kwargs):
         return ExpandDotOpenBLAS.expansion(*args, **kwargs)
@@ -230,22 +249,17 @@ class ExpandDotMKL(ExpandTransformation):
 class ExpandDotCuBLAS(ExpandTransformation):
     environments = [environments.cublas.cuBLAS]
 
+    @classmethod
+    def unsupported(cls, node, state, sdfg):
+        return dot_unsupported(node, state, sdfg, "cuBLAS", operand_accumulator=False)
+
     @staticmethod
     def expansion(node, parent_state, parent_sdfg, n=None, **kwargs):
+        ExpandDotCuBLAS.require_supported(node, parent_state, parent_sdfg)
         (desc_x, stride_x), (desc_y, stride_y), desc_res, sz = node.validate(parent_sdfg, parent_state)
         dtype = desc_x.dtype.base_type
         veclen = desc_x.dtype.veclen
-
-        # There is no ?dot for complex data, which returns through ?dotu and ?dotc, nor for half precision
-        if desc_x.dtype.is_complex() or dtype == dace.dtypes.float16:
-            warnings.warn(f"Dot {node.label}: cuBLAS has no ?dot for {dtype}, using the pure expansion")
-            return ExpandDotPure.expansion(node, parent_state, parent_sdfg, n, **kwargs)
-
-        try:
-            func, _, _ = blas_helpers.cublas_type_metadata(dtype)
-        except TypeError as ex:
-            warnings.warn(f"{ex}. Falling back to pure expansion")
-            return ExpandDotPure.expansion(node, parent_state, parent_sdfg, n, **kwargs)
+        func, _, _ = blas_helpers.cublas_type_metadata(dtype)
         func = func + "dot"
 
         n = n or node.n or sz

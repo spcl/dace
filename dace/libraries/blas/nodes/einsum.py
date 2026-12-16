@@ -358,28 +358,42 @@ def served_by_specialize(parsed: einsum.EinsumParser, einsum_str: str) -> bool:
 class ExpandEinsumCUDABlock(xf.ExpandTransformation):
     """In-kernel contraction by ONE thread block: each lane computes elements of the output, strided over the block,
     summing the product of the operands over every index the output does not name. Runtime coefficients
-    (``_alpha`` / ``_beta``) and operands whose rank the subscripts do not match take ``specialize`` instead."""
+    (``_alpha`` / ``_beta``) and operands whose rank the subscripts do not match are refused."""
 
     runs_inside_kernel = True
     environments = [CUDA]
 
     @staticmethod
-    def expansion(node: Einsum, parent_state: SDFGState, parent_sdfg: SDFG) -> SDFG:
+    def lane_operands(node: Einsum, state: SDFGState, sdfg: SDFG) -> tuple[list, str | None]:
+        """The operands the lanes read, and why they cannot, if so."""
         parsed = einsum.EinsumParser(node.einsum_str)
-        sdfg = SDFG(node.label + "_block")
         inputs = sorted(c for c in node.in_connectors if c not in ("_alpha", "_beta"))
         outputs = list(node.out_connectors)
         if len(inputs) != len(node.in_connectors) or len(inputs) != len(parsed.inputs) or len(outputs) != 1:
-            return SpecializeEinsum.delegate(node, parent_state, parent_sdfg)
+            return [], "a runtime coefficient or an operand count not matching the subscripts"
         infos: list = []
         for conn, term in zip(inputs + outputs, parsed.inputs + [parsed.output]):
-            edge = next(e for e in parent_state.all_edges(node) if conn in (e.dst_conn, e.src_conn))
-            desc = parent_sdfg.arrays[edge.data.data]
+            edge = next(e for e in state.all_edges(node) if conn in (e.dst_conn, e.src_conn))
+            desc = sdfg.arrays[edge.data.data]
             shape, dims = node.operand_window(conn, edge.data.subset)
             strides = [desc.strides[d] * edge.data.subset[d][2] for d in dims]
             if len(shape) != len(term) or desc.dtype.veclen > 1:
-                return SpecializeEinsum.delegate(node, parent_state, parent_sdfg)
+                return [], f"operand {conn} has a rank not matching its subscripts, or vector elements"
             infos.append((conn, term, shape, strides, desc.dtype, desc.storage))
+        return infos, None
+
+    @classmethod
+    def unsupported(cls, node, state, sdfg):
+        return cls.lane_operands(node, state, sdfg)[1]
+
+    @staticmethod
+    def expansion(node: Einsum, parent_state: SDFGState, parent_sdfg: SDFG) -> SDFG:
+        ExpandEinsumCUDABlock.require_supported(node, parent_state, parent_sdfg)
+        parsed = einsum.EinsumParser(node.einsum_str)
+        sdfg = SDFG(node.label + "_block")
+        infos = ExpandEinsumCUDABlock.lane_operands(node, parent_state, parent_sdfg)[0]
+        inputs = [info[0] for info in infos[:-1]]
+        outputs = [infos[-1][0]]
 
         declare_parent_symbols(
             sdfg,

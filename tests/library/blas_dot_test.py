@@ -8,6 +8,7 @@ import dace
 from dace.libraries import blas
 from dace.libraries.blas.nodes.dot import Dot, ExpandDotPure
 from dace.memlet import Memlet
+from dace.transformation.auto.auto_optimize import set_fast_implementations
 
 ###############################################################################
 
@@ -130,13 +131,20 @@ def test_dot_into_one_element_of_an_array():
 ###############################################################################
 
 
-def test_openblas_dot_with_a_wider_accumulator_warns_and_expands_pure():
-    """``cblas_?dot`` accumulates in the operand type, so a wider accumulator takes the pure expansion, with a warning."""
+def test_openblas_dot_with_a_wider_accumulator_raises():
+    """``cblas_?dot`` accumulates in the operand type, so a wider accumulator is refused rather than expanded pure."""
     sdfg = make_sdfg("OpenBLAS", dace.float32)
     dot_node = next(n for n, _ in sdfg.all_nodes_recursive() if isinstance(n, blas.nodes.dot.Dot))
     dot_node.accumulator_type = dace.float64
-    with pytest.warns(UserWarning, match="no mixed-precision dot"):
+    with pytest.raises(NotImplementedError, match="no mixed-precision dot"):
         sdfg.expand_library_nodes()
+
+
+def test_pure_dot_with_a_wider_accumulator_computes_its_value():
+    sdfg = make_sdfg("pure", dace.float32)
+    dot_node = next(n for n, _ in sdfg.all_nodes_recursive() if isinstance(n, blas.nodes.dot.Dot))
+    dot_node.accumulator_type = dace.float64
+    sdfg.expand_library_nodes()
     code = "\n".join(obj.clean_code for obj in sdfg.generate_code())
     assert "cblas_sdot" not in code
     x = np.arange(8, dtype=np.float32)
@@ -144,6 +152,14 @@ def test_openblas_dot_with_a_wider_accumulator_warns_and_expands_pure():
     result = np.zeros(1, dtype=np.float32)
     sdfg(x=x, y=y, result=result, n=8)
     assert result[0] == 28
+
+
+def test_the_chooser_skips_openblas_dot_for_a_wider_accumulator():
+    sdfg = make_sdfg(None, dace.float32)
+    dot_node = next(n for n, _ in sdfg.all_nodes_recursive() if isinstance(n, blas.nodes.dot.Dot))
+    dot_node.accumulator_type = dace.float64
+    set_fast_implementations(sdfg, dace.DeviceType.CPU, find_fast_library_fn=lambda device: ["OpenBLAS"])
+    assert dot_node.implementation == "pure"
 
 
 @pytest.mark.parametrize("implementation", ["OpenBLAS", "pure"])
@@ -217,7 +233,9 @@ if __name__ == "__main__":
     test_dot("cuBLAS", dace.float32)
     test_dot("cuBLAS", dace.float64)
     test_dot_into_one_element_of_an_array()
-    test_openblas_dot_with_a_wider_accumulator_warns_and_expands_pure()
+    test_openblas_dot_with_a_wider_accumulator_raises()
+    test_pure_dot_with_a_wider_accumulator_computes_its_value()
+    test_the_chooser_skips_openblas_dot_for_a_wider_accumulator()
     test_a_length_one_dot_computes_its_value("OpenBLAS")
     test_a_length_one_dot_computes_its_value("pure")
     test_dot_pure_keeps_symbol_provenance()

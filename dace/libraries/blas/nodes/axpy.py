@@ -1,6 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
 import copy
-import warnings
 
 import dace.library
 import dace.properties
@@ -69,6 +68,20 @@ def is_single_element(node, parent_sdfg, parent_state) -> bool:
     return symbolic.equal(shape[0], 1) is True
 
 
+def axpy_unsupported(node, state, sdfg, library: str) -> str | None:
+    """Why ``library``'s ``?axpy`` cannot compute ``node``, or None."""
+    if is_single_element(node, sdfg, state):
+        return f"{library} ?axpy takes a buffer, and a one-element operand is a scalar"
+    # A wired scale may live on either side of the bus; only the pure expansion reads it where it is
+    if library == "cuBLAS" and "_alpha" in node.in_connectors:
+        return "cuBLAS ?axpy takes no wired scale"
+    x_outer = sdfg.arrays[next(state.in_edges_by_connector(node, "_x")).data.data]
+    dtype = x_outer.dtype.base_type
+    if not blas_helpers.blas_supports_type(dtype):
+        return f"{library} has no ?axpy for {dtype}"
+    return None
+
+
 def _axpy_strides(node, parent_sdfg, parent_state):
     """Extract the leading-dim strides from the ``_x`` and ``_y`` memlets."""
     sx = sy = None
@@ -95,16 +108,16 @@ class ExpandAxpyOpenBLAS(ExpandTransformation):
 
     environments = [environments.openblas.OpenBLAS]
 
+    @classmethod
+    def unsupported(cls, node, state, sdfg):
+        return axpy_unsupported(node, state, sdfg, "OpenBLAS")
+
     @staticmethod
     def expansion(node, parent_state, parent_sdfg, **kwargs):
         node.validate(parent_sdfg, parent_state)
-        if is_single_element(node, parent_sdfg, parent_state):
-            return ExpandAxpyVectorized.delegate(node, parent_state, parent_sdfg, **kwargs)
+        ExpandAxpyOpenBLAS.require_supported(node, parent_state, parent_sdfg)
         x_outer = parent_sdfg.arrays[next(parent_state.in_edges_by_connector(node, "_x")).data.data]
         dtype = x_outer.dtype.base_type
-        if not blas_helpers.blas_supports_type(dtype):
-            warnings.warn(f"Axpy {node.label}: OpenBLAS has no ?axpy for {dtype}, using the pure expansion")
-            return ExpandAxpyVectorized.delegate(node, parent_state, parent_sdfg, **kwargs)
         func = blas_helpers.cublas_type_metadata(dtype)[0]
         sx, sy = _axpy_strides(node, parent_sdfg, parent_state)
         prefix = func.lower()
@@ -130,6 +143,10 @@ class ExpandAxpyOpenBLAS(ExpandTransformation):
 class ExpandAxpyMKL(ExpandTransformation):
     environments = [environments.intel_mkl.IntelMKL]
 
+    @classmethod
+    def unsupported(cls, node, state, sdfg):
+        return ExpandAxpyOpenBLAS.unsupported(node, state, sdfg)
+
     @staticmethod
     def expansion(*args, **kwargs):
         return ExpandAxpyOpenBLAS.expansion(*args, **kwargs)
@@ -141,19 +158,16 @@ class ExpandAxpyCuBLAS(ExpandTransformation):
 
     environments = [environments.cublas.cuBLAS]
 
+    @classmethod
+    def unsupported(cls, node, state, sdfg):
+        return axpy_unsupported(node, state, sdfg, "cuBLAS")
+
     @staticmethod
     def expansion(node, parent_state, parent_sdfg, **kwargs):
         node.validate(parent_sdfg, parent_state)
-        if is_single_element(node, parent_sdfg, parent_state):
-            return ExpandAxpyVectorized.delegate(node, parent_state, parent_sdfg, **kwargs)
+        ExpandAxpyCuBLAS.require_supported(node, parent_state, parent_sdfg)
         x_outer = parent_sdfg.arrays[next(parent_state.in_edges_by_connector(node, "_x")).data.data]
         dtype = x_outer.dtype.base_type
-        # A wired scale may live on either side of the bus; the pure expansion reads it where it is
-        if "_alpha" in node.in_connectors:
-            return ExpandAxpyVectorized.delegate(node, parent_state, parent_sdfg, **kwargs)
-        if not blas_helpers.blas_supports_type(dtype):
-            warnings.warn(f"Axpy {node.label}: cuBLAS has no ?axpy for {dtype}, using the pure expansion")
-            return ExpandAxpyVectorized.delegate(node, parent_state, parent_sdfg, **kwargs)
         func = blas_helpers.cublas_type_metadata(dtype)[0]
         sx, sy = _axpy_strides(node, parent_sdfg, parent_state)
         n, a = node.n, node.a
@@ -182,12 +196,15 @@ class ExpandAxpyCUDABlock(ExpandTransformation):
     runs_inside_kernel = True
     environments = [CUDA]
 
+    @classmethod
+    def unsupported(cls, node, state, sdfg):
+        return block.lanes_unsupported(node, blas_helpers.connector_sdfg(node, state, sdfg))
+
     @staticmethod
     def expansion(node, parent_state, parent_sdfg, **kwargs):
         node.validate(parent_sdfg, parent_state)
+        ExpandAxpyCUDABlock.require_supported(node, parent_state, parent_sdfg)
         sdfg = blas_helpers.connector_sdfg(node, parent_state, parent_sdfg)
-        if block.lanes_unsupported(node, sdfg):
-            return ExpandAxpyVectorized.delegate(node, parent_state, parent_sdfg, **kwargs)
         dtype = sdfg.arrays["_res"].dtype
         store = (
             f"{block.at(sdfg, '_res', '__i')} = __a * {block.at(sdfg, '_x', '__i')} + {block.at(sdfg, '_y', '__i')};"

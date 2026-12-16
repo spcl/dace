@@ -21,12 +21,22 @@ from dace.transformation.transformation import ExpandTransformation
 from dace.utils import prod
 
 
-def device_implementation(libnode: nodes.LibraryNode) -> str | None:
-    """The first implementation of ``libnode`` in the GPU fast-library priority other than ``pure``, if any."""
+def device_implementation(libnode: nodes.LibraryNode, state: dace.SDFGState) -> str | None:
+    """The first implementation of ``libnode`` (wired in ``state``) in the GPU fast-library priority other than
+    ``pure`` that supports it, if any."""
     from dace.transformation.auto.auto_optimize import find_fast_library  # Avoid import loop
 
     priority = find_fast_library(dace.dtypes.DeviceType.GPU)
-    return next((impl for impl in priority if impl != "pure" and impl in libnode.implementations), None)
+    return next(
+        (
+            impl
+            for impl in priority
+            if impl != "pure"
+            and impl in libnode.implementations
+            and libnode.implementations[impl].unsupported(libnode, state, state.sdfg) is None
+        ),
+        None,
+    )
 
 
 @library.expansion
@@ -151,10 +161,10 @@ def permuted_copy(
         node, in_conn, out_conn = Transpose("_Transpose_", desc.dtype), "_inp", "_out"
     else:
         node, in_conn, out_conn = TensorTranspose("_TensorTranspose", axes), "_inp_tensor", "_out_tensor"
-    if device:
-        node.implementation = device_implementation(node)
     state.add_edge(src, None, node, in_conn, dace.Memlet.from_array(src.data, desc))
     state.add_edge(node, out_conn, dst, None, dace.Memlet.from_array(dst.data, state.sdfg.arrays[dst.data]))
+    if device:
+        node.implementation = device_implementation(node, state)
 
 
 @library.expansion
@@ -246,8 +256,6 @@ class ExpandTTGT(ExpandTransformation):
             b_split=right_split,
             c_split=out_split,
         )
-        if on_device:
-            gemm.implementation = device_implementation(gemm)
         for conn, name in (("_a", left_mat), ("_b", right_mat)):
             state.add_edge(state.add_read(name), None, gemm, conn, dace.Memlet.from_array(name, sdfg.arrays[name]))
         if not permuted and matrix_ready(out_arr.shape, out_arr.strides, out_split):
@@ -258,6 +266,8 @@ class ExpandTTGT(ExpandTransformation):
             )
         out_node = state.add_write(out_mat)
         state.add_edge(gemm, "_c", out_node, None, dace.Memlet.from_array(out_mat, sdfg.arrays[out_mat]))
+        if on_device:
+            gemm.implementation = device_implementation(gemm, state)
         if out_mat != "_out_tensor":
             permuted_copy(state, out_node, state.add_write("_out_tensor"), out_axes, on_device)
 
@@ -283,19 +293,25 @@ class ExpandGPUTensorDot(ExpandTransformation):
     reads_c_at_zero_beta = False
 
     @classmethod
-    def expansion(cls, node, parent_state, parent_sdfg):
-        left_tensor, right_tensor, out_tensor, left_ext, right_ext, out_ext = node.validate(parent_sdfg, parent_state)
-
+    def unsupported(cls, node, state, sdfg):
+        out_tensor = node.validate(sdfg, state)[2]
         dtype = out_tensor.dtype.base_type
-        supported = cls.environments[0].CONTRACTION_TYPE_MAP
-        out_subset = next(e.data.subset for e in parent_state.out_edges(node) if e.src_conn == "_out_tensor")
+        out_subset = next(e.data.subset for e in state.out_edges(node) if e.src_conn == "_out_tensor")
         if node.out_dims is not None:
             out_subset = dace.subsets.Range([out_subset.ranges[i] for i in node.out_dims])
+        # The vendor library cannot contract this dtype (hipTensor takes no complex one)
+        if dtype not in cls.environments[0].CONTRACTION_TYPE_MAP:
+            return f"the tensor library cannot contract {dtype}"
         # Zeroing is one memset, so it needs the output to be one run of memory.
-        if dtype not in supported or (cls.reads_c_at_zero_beta and not out_subset.is_contiguous_subset(out_tensor)):
-            # The vendor library cannot contract this dtype (hipTensor takes no complex one). The pure
-            # expansion over GPU-resident operands is still a device map, as the environment documents.
-            return ExpandPure.delegate(node, parent_state, parent_sdfg)
+        if cls.reads_c_at_zero_beta and not out_subset.is_contiguous_subset(out_tensor):
+            return "the output cannot be zeroed in one memset"
+        return None
+
+    @classmethod
+    def expansion(cls, node, parent_state, parent_sdfg):
+        cls.require_supported(node, parent_state, parent_sdfg)
+        left_tensor, right_tensor, out_tensor, left_ext, right_ext, out_ext = node.validate(parent_sdfg, parent_state)
+        dtype = out_tensor.dtype.base_type
 
         left_modes = list(range(len(left_ext)))
         right_modes = [

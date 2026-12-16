@@ -108,6 +108,19 @@ def trsm_scalars(dtype: dtypes.typeclass) -> tuple[str, str, str]:
     return letter, ctype, "{1, 0}" if letter in "cz" else "1"
 
 
+def trsm_unsupported(node, state, sdfg, library: str) -> str | None:
+    """Why ``library``'s ``?trsm`` cannot solve ``node``, or None: a type without routines, or operands in no common
+    row- or column-major layout."""
+    ops = Operands(node, state, sdfg)
+    dtype = ops.a.desc.dtype
+    if dtype.base_type not in (dace.float32, dace.float64, dace.complex64, dace.complex128):
+        return f"{library} has no triangular solve for {dtype}"
+    n, columns = ops.a.shape[0], ops.columns
+    if blas_helpers.matrix_layout(ops.a, blas_helpers.Operand(ops.x.desc, [n, columns], matrix_strides(ops.x))) is None:
+        return f"{library} needs the matrices in one row- or column-major layout"
+    return None
+
+
 @dace.library.expansion
 class ExpandTriangularSolveOpenBLAS(ExpandTransformation):
     """``cblas_?trsv`` (one right-hand side) or ``cblas_?trsm`` on ``x`` after ``x = b``: the layout from the strides,
@@ -115,18 +128,19 @@ class ExpandTriangularSolveOpenBLAS(ExpandTransformation):
 
     environments = [blas_environments.openblas.OpenBLAS]
 
+    @classmethod
+    def unsupported(cls, node, state, sdfg):
+        return trsm_unsupported(node, state, sdfg, "cblas")
+
     @staticmethod
     def expansion(node: "TriangularSolve", state: SDFGState, sdfg: SDFG, **kwargs):
+        ExpandTriangularSolveOpenBLAS.require_supported(node, state, sdfg)
         ops = Operands(node, state, sdfg)
         dtype = ops.a.desc.dtype
-        if dtype.base_type not in (dace.float32, dace.float64, dace.complex64, dace.complex128):
-            return ExpandTriangularSolvePure.delegate(node, state, sdfg)
         n, columns = ops.a.shape[0], ops.columns
         layout = blas_helpers.matrix_layout(
             ops.a, blas_helpers.Operand(ops.x.desc, [n, columns], matrix_strides(ops.x))
         )
-        if layout is None:
-            return ExpandTriangularSolvePure.delegate(node, state, sdfg)
         letter, ctype, one = trsm_scalars(dtype)
         order = "CblasRowMajor" if layout.row_major else "CblasColMajor"
         uplo = "CblasLower" if node.lower else "CblasUpper"
@@ -175,17 +189,18 @@ class ExpandTriangularSolveCuBLAS(ExpandTransformation):
     enum = "CUBLAS"
 
     @classmethod
+    def unsupported(cls, node, state, sdfg):
+        return trsm_unsupported(node, state, sdfg, "cuBLAS")
+
+    @classmethod
     def expansion(cls, node: "TriangularSolve", state: SDFGState, sdfg: SDFG, **kwargs):
+        cls.require_supported(node, state, sdfg)
         ops = Operands(node, state, sdfg)
         dtype = ops.a.desc.dtype
-        if dtype.base_type not in (dace.float32, dace.float64, dace.complex64, dace.complex128):
-            return ExpandTriangularSolvePure.delegate(node, state, sdfg)
         n, columns = ops.a.shape[0], ops.columns
         layout = blas_helpers.matrix_layout(
             ops.a, blas_helpers.Operand(ops.x.desc, [n, columns], matrix_strides(ops.x))
         )
-        if layout is None:
-            return ExpandTriangularSolvePure.delegate(node, state, sdfg)
         func, cuda_type, _ = blas_helpers.cublas_type_metadata(dtype)
         one = "{1, 0}" if func in "CZ" else "1"
         lower = node.lower != layout.row_major

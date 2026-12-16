@@ -325,7 +325,7 @@ def get_reduction_schedule(
         num_threads *= t
     if (num_threads > 1024) == True:
         # too many threads per block
-        schedule.error = "Schedule is invalid (more than 1024 threads per block). Falling back to pure expansion."
+        schedule.error = "Schedule is invalid (more than 1024 threads per block)."
     whole_grid = schedule.additional_grid + schedule.grid
     last_grid_dim = 1
     for b in whole_grid[:-2]:
@@ -336,6 +336,6 @@ def get_reduction_schedule(
         or (last_grid_dim > 65535) == True
     ):
         # grid dimension must not exceed 2147483647, resp . 65535
-        schedule.error = "Schedule is invalid (some grid dimension too large). Falling back to pure expansion."
+        schedule.error = "Schedule is invalid (some grid dimension too large)."
 
     return schedule

@@ -122,7 +122,10 @@ def vector_types(sdfg: SDFG) -> bool:
     return any(desc.dtype.veclen > 1 for desc in sdfg.arrays.values())
 
 
-def lanes_unsupported(node: nodes.LibraryNode, sdfg: SDFG) -> bool:
-    """Whether the lanes cannot run ``node``: an array holds vector elements, or a scale is wired as a connector,
-    which the coefficients do not read."""
-    return vector_types(sdfg) or any(c in node.in_connectors for c in SCALE_CONNECTORS)
+def lanes_unsupported(node: nodes.LibraryNode, sdfg: SDFG) -> str | None:
+    """Why the lanes cannot run ``node``, or None."""
+    if vector_types(sdfg):
+        return "an array holds vector elements, which the block lanes do not read"
+    if any(c in node.in_connectors for c in SCALE_CONNECTORS):
+        return "a scale is wired as a connector, which the block coefficients do not read"
+    return None

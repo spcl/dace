@@ -836,6 +836,21 @@ class ExpandTransformation(PatternTransformation):
         pass
 
     @classmethod
+    def unsupported(cls, node: nd.LibraryNode, state: SDFGState, sdfg: SDFG) -> str | None:
+        """Why this expansion cannot expand ``node``, or ``None``. The expansion raises on it through
+        :meth:`require_supported` and the passes choosing an implementation skip an expansion that reports one."""
+        return None
+
+    @classmethod
+    def require_supported(cls, node: nd.LibraryNode, state: SDFGState, sdfg: SDFG) -> None:
+        reason = cls.unsupported(node, state, sdfg)
+        if reason is not None:
+            raise NotImplementedError(
+                f"{type(node).__name__} {node.label}: {reason}; set another implementation "
+                f"(available: {', '.join(type(node).implementations)})"
+            )
+
+    @classmethod
     def delegate(cls, node: nd.LibraryNode, state: SDFGState, sdfg: SDFG, *args: Any, **kwargs: Any) -> Any:
         """Expand ``node`` with this expansion from inside another expansion's ``expansion``. The result carries this
         class's environments, not the caller's: a vendor expansion falling back to its pure one links no vendor

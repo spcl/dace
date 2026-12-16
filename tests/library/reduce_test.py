@@ -9,6 +9,7 @@ import dace
 import dace.libraries.standard as std
 from dace import SDFG, Memlet, dtypes, nodes
 from dace.libraries.standard.nodes.reduce import ExpandReducePure, ExpandReducePureSequentialDim
+from dace.transformation.auto.auto_optimize import set_fast_implementations
 
 C_in, C_out, H, K, N, W = (dace.symbol(s, dace.int64) for s in ("C_in", "C_out", "H", "K", "N", "W"))
 
@@ -222,20 +223,36 @@ def test_pure_sequential_dim_declares_parent_symbols():
     nested.validate()
 
 
-def test_the_openmp_expansion_warns_and_expands_pure_for_a_struct_element():
-    sdfg = SDFG("openmp_struct_reduce")
+def struct_reduce_sdfg(implementation: str) -> SDFG:
+    sdfg = SDFG(f"{implementation.lower()}_struct_reduce")
     element = dace.struct("Pair", a=dace.float64)
     sdfg.add_array("A", [8], element)
     sdfg.add_array("out", [1], element)
     state = sdfg.add_state()
     node = std.Reduce("reduce_sum", wcr="lambda a, b: a + b", axes=[0], identity=0)
-    node.implementation = "CPU"
+    node.implementation = implementation
     state.add_node(node)
     state.add_edge(state.add_read("A"), None, node, "_in", Memlet("A[0:8]"))
     state.add_edge(node, "_out", state.add_write("out"), None, Memlet("out[0]"))
-    with pytest.warns(UserWarning, match="OpenMP takes scalar element types"):
-        sdfg.expand_library_nodes()
+    return sdfg
+
+
+def test_the_openmp_expansion_refuses_a_struct_element():
+    with pytest.raises(NotImplementedError, match="OpenMP takes scalar element types"):
+        struct_reduce_sdfg("CPU").expand_library_nodes()
+
+
+def test_the_pure_expansion_expands_a_struct_element():
+    sdfg = struct_reduce_sdfg("pure")
+    sdfg.expand_library_nodes()
     assert not any(isinstance(n, std.Reduce) for n, _ in sdfg.all_nodes_recursive())
+
+
+def test_the_chooser_skips_the_openmp_expansion_for_a_struct_element():
+    sdfg = struct_reduce_sdfg("CPU")
+    node = next(n for n, _ in sdfg.all_nodes_recursive() if isinstance(n, std.Reduce))
+    set_fast_implementations(sdfg, dace.DeviceType.CPU)
+    assert node.implementation != "CPU" and node.implementation in ("pure", "sequential")
 
 
 if __name__ == "__main__":
@@ -245,4 +262,6 @@ if __name__ == "__main__":
     test_pure_seq_row_sums_in_a_map()
     test_pure_declares_parent_and_scope_symbols()
     test_pure_sequential_dim_declares_parent_symbols()
-    test_the_openmp_expansion_warns_and_expands_pure_for_a_struct_element()
+    test_the_openmp_expansion_refuses_a_struct_element()
+    test_the_pure_expansion_expands_a_struct_element()
+    test_the_chooser_skips_the_openmp_expansion_for_a_struct_element()

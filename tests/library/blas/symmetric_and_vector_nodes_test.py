@@ -376,7 +376,7 @@ def test_gpu_library_rejects_a_matrix_without_a_contiguous_dimension(implementat
     strided = np.zeros((8, 8))[::2, ::2]
     inputs = {"_A": ("a", strided), "_B": ("b", np.zeros((4, 3))), "_Cin": ("cin", np.zeros((4, 3)))}
     sdfg = build("symm_strided", Symm("symm"), implementation, inputs, {"_Cout": ("cout", np.zeros((4, 3)))})
-    with pytest.raises(ValueError, match="row- or column-major"):
+    with pytest.raises(NotImplementedError, match="row- or column-major"):
         sdfg.expand_library_nodes()
 
 
