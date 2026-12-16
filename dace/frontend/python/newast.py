@@ -33,6 +33,7 @@ from dace.frontend.python.common import (
     inverse_dict_lookup,
 )
 from dace.frontend.python.memlet_parser import MemletExpr, ParseMemlet, inner_eval_ast, parse_memlet
+from dace.frontend.python.replacements.mpi import is_mpi_comm
 from dace.memlet import Memlet
 from dace.properties import CodeBlock, LambdaProperty
 from dace.sdfg import SDFG, SDFGState, dealias, nodes
@@ -1620,19 +1621,10 @@ class ProgramVisitor(ExtNodeVisitor):
             if k not in arrays
             and not (k in scope_vars and (scope_vars[k] in arrays or scope_vars[k] in self.scope_arrays))
             and not (k in variables and (variables[k] in arrays or variables[k] in self.sdfg.symbols))
-            and not self._is_mpi_comm(self.globals.get(k))
+            and not is_mpi_comm(self.globals.get(k))
         }
         types.update(self.sdfg.symbols)
         return types
-
-    @staticmethod
-    def _is_mpi_comm(value: Any) -> bool:
-        """Whether ``defined_dict`` adds ``value``, a global, as an MPI communicator."""
-        if value is None or not preprocessing.mpi4py_is_usable():
-            return False
-        from mpi4py import MPI
-
-        return isinstance(value, MPI.Comm)
 
     def edge_bound_symbols(self) -> dict[str, symbolic.symbol]:
         """Typed symbols assigned on interstate edges, including post-loop iterator values."""
