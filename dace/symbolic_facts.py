@@ -656,11 +656,13 @@ def scale_class(expr: sympy.Expr, facts: Facts) -> tuple[Scale | None, tuple[Rel
             return None, ()
         return (Scale.SMALL if expr.name in facts.small else Scale.DEFAULT), ()
     if isinstance(expr, sympy.Add):
-        terms = [scale_class(term, facts) for term in expr.args]
-        if any(scale is None for scale, _ in terms) or sum(scale is Scale.DEFAULT for scale, _ in terms) != 1:
+        # A constant term is small beside a symbol, so ``s - 1`` is SMALL and ``N + 2`` is DEFAULT
+        terms = [(Scale.SMALL, ()) if term.is_number else scale_class(term, facts) for term in expr.args]
+        defaults = sum(scale is Scale.DEFAULT for scale, _ in terms)
+        if any(scale is None for scale, _ in terms) or defaults > 1:
             return None, ()
-        # A leading default term dominates the small terms
-        return Scale.DEFAULT, tuple(guard for _, guards in terms for guard in guards)
+        # A sum of small terms is small; one default term dominates the small ones
+        return (Scale.DEFAULT if defaults else Scale.SMALL), tuple(guard for _, guards in terms for guard in guards)
     if not isinstance(expr, sympy.Mul):
         return None, ()
     coefficient, product = expr.as_coeff_Mul()

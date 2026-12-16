@@ -436,10 +436,14 @@ SCALE_RULE_CASES = (
         Relation(RelationKind.MUCH_LT, S, N),
         (Relation(RelationKind.LT, S, N),),
     ),
+    (
+        Relation(RelationKind.LT, S + 1, N),
+        (Relation(RelationKind.LT, S + 1, N),),
+    ),
 )
 UNSUPPORTED_SCALE_QUERIES = (
     Relation(RelationKind.LT, 2 * S, S),
-    Relation(RelationKind.LT, S + 1, N),
+    Relation(RelationKind.LT, ONE, N),
     Relation(RelationKind.LT, S**2, N),
     Relation(RelationKind.LT, sympy.sin(S), N),
     Relation(RelationKind.LT, S, sympy.sin(N)),

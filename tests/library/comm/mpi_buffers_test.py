@@ -15,7 +15,7 @@ import dace
 from dace.codegen import common
 from dace.libraries import comm
 from dace.libraries.comm import utils
-from dace.libraries.comm.nodes.node import NonblockingCommNode
+from dace.libraries.comm.nodes.node import NonblockingCommNode, same_buffer
 from dace.libraries.standard.nodes.copy import CopyLibraryNode
 from dace.memlet import Memlet
 from dace.sdfg import utils as sdfg_utils
@@ -463,6 +463,23 @@ def test_an_allreduce_between_overlapping_subsets_is_refused():
         _code(_allreduce_within_sdfg("allreduce_overlapping", "2:6"))
 
 
+def test_a_scale_derived_disjointness_is_checked_on_entry():
+    """``x[0:s]`` and ``x[N:2*N]`` are disjoint only because ``s << N``, so the program checks that order on entry."""
+    sdfg = dace.SDFG("allreduce_scale_disjoint")
+    sdfg.add_symbol("s", dace.int64, scale=dace.symbolic.Scale.SMALL)
+    sdfg.add_symbol("N", dace.int64)
+    sdfg.add_array("x", ["2 * N"], dace.float64)
+    state = sdfg.add_state()
+    allreduce = comm.Allreduce("allreduce")
+    state.add_edge(state.add_read("x"), None, allreduce, "_inbuffer", Memlet("x[0:s]"))
+    state.add_edge(allreduce, "_outbuffer", state.add_write("x"), None, Memlet("x[N:2 * N]"))
+    assert not same_buffer(allreduce, state)
+    assert sdfg.symbol_repo.runtime_assumptions
+    assert all(
+        dace.symbolic.relation_names(relation) <= {"s", "N"} for relation in sdfg.symbol_repo.runtime_assumptions
+    )
+
+
 @pytest.mark.mpi
 def test_an_allreduce_into_another_subset_of_its_input_array():
     world = _world()
@@ -532,6 +549,7 @@ if __name__ == "__main__":
     test_waitall_statuses_are_a_stack_array_of_the_request_count()
     test_an_allreduce_between_disjoint_subsets_is_not_in_place()
     test_an_allreduce_between_overlapping_subsets_is_refused()
+    test_a_scale_derived_disjointness_is_checked_on_entry()
     test_an_allreduce_into_another_subset_of_its_input_array()
     test_a_reduce_scatter_into_one_element()
     test_the_overlap_schedule_resolves_implementations_as_expansion_does()
