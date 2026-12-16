@@ -6,6 +6,7 @@ import time
 from collections import defaultdict
 
 import networkx as nx
+from ordered_set import OrderedSet
 
 import dace
 from dace import data, symbolic, utils
@@ -35,7 +36,7 @@ from dace.sdfg.state import (
     SDFGState,
     UnstructuredControlFlow,
 )
-from dace.sdfg.symbol_repo import scope_bound_names
+from dace.sdfg.symbol_repo import integer_names, runtime_assumptions, scope_bound_names
 from dace.transformation.passes.analysis import StateReachability
 
 NODE_TO_SCOPE_TYPE = {
@@ -750,6 +751,9 @@ def _create_unified_descriptor_repository(sdfg: SDFG, stree: tn.ScheduleTreeRoot
     stree.constants = sdfg.constants_prop
     stree.callback_mapping = dict(sdfg.callback_mapping)
     stree.arg_names = list(sdfg.arg_names)
+    relations = list(stree.facts.relations)
+    small = set(stree.facts.small)
+    assumptions = None if stree.facts.assumed is None else runtime_assumptions(sdfg)
 
     # Since the SDFG is assumed to be de-aliased and contain unique names, we union the contents of
     # the nested SDFGs' descriptor repositories. A name a loop or map scope binds is defined by that scope.
@@ -764,6 +768,23 @@ def _create_unified_descriptor_repository(sdfg: SDFG, stree: tn.ScheduleTreeRoot
         for name, callback in nsdfg.callback_mapping.items():
             stree.callback_mapping.setdefault(name, callback)
 
+        if nsdfg is not sdfg:
+            current = nsdfg
+            # Only declared relations propagate; each nested snapshot also contains descriptor-derived facts.
+            nested_relations = list(current.symbol_repo.facts().relations)
+            nested_small = set(current.symbol_repo.small)
+            while current.parent_nsdfg_node is not None:
+                replacements = symbolic.symbol_replacements(current.parent_nsdfg_node.symbol_mapping)
+                nested_relations = [relation.replaced(replacements) for relation in nested_relations]
+                nested_small = {
+                    str(mapped)
+                    for name in nested_small
+                    if (mapped := symbolic.replace_symbols(symbolic.symbol(name), replacements)).is_Symbol
+                }
+                current = current.parent_sdfg
+            relations.extend(nested_relations)
+            small.update(nested_small)
+
         # Code blocks of all SDFGs are merged per code generation target, without duplicates
         for merged, code in (
             (stree.global_code, nsdfg.global_code),
@@ -775,6 +796,17 @@ def _create_unified_descriptor_repository(sdfg: SDFG, stree: tn.ScheduleTreeRoot
                     merged[target] = CodeBlock(block.as_string, block.language)
                 elif block.as_string.strip() and block.as_string not in merged[target].as_string:
                     merged[target] = CodeBlock(merged[target].as_string + "\n" + block.as_string, block.language)
+
+    declared = stree.symbols.keys()
+    stree.facts = symbolic.Facts(
+        [relation for relation in relations if symbolic.relation_names(relation) <= declared],
+        integer_names(stree.symbols),
+        frozenset(small.intersection(declared)),
+        frozenset(declared),
+        None
+        if assumptions is None
+        else OrderedSet(relation for relation in assumptions if symbolic.relation_names(relation) <= declared),
+    )
 
 
 def as_schedule_tree(sdfg: SDFG, *, in_place: bool = False, toplevel: bool = True) -> tn.ScheduleTreeRoot:

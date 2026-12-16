@@ -7,8 +7,13 @@ import sympy
 import dace
 from dace import symbolic
 from dace.sdfg.state import LoopRegion, SymbolResolver, numeric_expression
+from dace.symbolic_facts import Scale
 
 ZERO = symbolic.pystr_to_symbolic("0")
+
+
+def scale_of(facts, name: str) -> Scale:
+    return Scale.SMALL if name in facts.small else Scale.DEFAULT
 
 
 def le(lhs: str, rhs: str) -> symbolic.Relation:
@@ -324,6 +329,36 @@ def test_a_condition_is_no_numeric_expression(text: str):
     assert numeric_expression(text) is None
 
 
+def test_noninteger_enclosing_loop_bound_adds_no_inner_range_fact():
+    sdfg = dace.SDFG("facts_at_float_enclosing")
+    outer = LoopRegion("outer", "x < 10.0", "x", "x = 0.0", "x = x + 0.25")
+    sdfg.add_node(outer, is_start_block=True)
+    outer_body = outer.add_state("outer_body", is_start_block=True)
+    inner = LoopRegion("inner", "j < x", "j", "j = 0", "j = j + 1")
+    outer.add_node(inner)
+    outer.add_edge(outer_body, inner, dace.InterstateEdge())
+    inner_body = inner.add_state("inner_body", is_start_block=True)
+    tasklet = inner_body.add_tasklet("t", {}, {}, "pass")
+    facts = SymbolResolver().facts_at(inner_body, tasklet)
+    assert symbolic.ask(le("j", "x - 1"), facts) is symbolic.Truth.UNKNOWN
+
+
+def test_nested_symbol_mapping_and_shadowing_carry_scale():
+    outer = dace.SDFG("scale_mapping_outer")
+    outer.add_symbol("s", dace.int64, scale=Scale.SMALL)
+    outer.add_symbol("D", dace.int64)
+    outer_state = outer.add_state(is_start_block=True)
+    inner = dace.SDFG("scale_mapping_inner")
+    inner.add_symbol("k", dace.int64)
+    inner.add_symbol("s", dace.int64)
+    inner_state = inner.add_state(is_start_block=True)
+    inner_tasklet = inner_state.add_tasklet("t", {}, {}, "pass")
+    outer_state.add_nested_sdfg(inner, {}, {}, symbol_mapping={"k": "s", "s": "D"})
+    facts = SymbolResolver().facts_at(inner_state, inner_tasklet)
+    assert scale_of(facts, "k") is Scale.SMALL
+    assert scale_of(facts, "s") is Scale.DEFAULT
+
+
 if __name__ == "__main__":
     test_loop_body_knows_the_iterator_range()
     test_loop_header_does_not_know_the_iterator_range()
@@ -367,3 +402,5 @@ if __name__ == "__main__":
     test_a_condition_is_no_numeric_expression("k == 2 and la[0] > 0")
     test_a_condition_is_no_numeric_expression("la is None")
     test_a_condition_is_no_numeric_expression("la is not None")
+    test_noninteger_enclosing_loop_bound_adds_no_inner_range_fact()
+    test_nested_symbol_mapping_and_shadowing_carry_scale()

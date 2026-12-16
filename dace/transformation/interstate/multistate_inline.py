@@ -316,6 +316,13 @@ class InlineMultistateSDFG(transformation.SingleStateTransformation):
         outer_state.parent_graph.add_nodes_from(nsdfg.nodes())
         for ise in nsdfg.edges():
             outer_state.parent_graph.add_edge(ise.src, ise.dst, ise.data)
+        # The nested scale-derived orders hold at entry, where an assigned symbol still has its mapped value
+        entry_mapping = {
+            sym_replacements.get(k, k): symbolic.pystr_to_symbolic(v) for k, v in entry_assignments.items()
+        }
+        sdfg.symbol_repo.runtime_assumptions.update(
+            relation.replaced(entry_mapping) for relation in nsdfg.symbol_repo.runtime_assumptions
+        )
         move_scopes(nsdfg, sdfg)
 
         #######################################################

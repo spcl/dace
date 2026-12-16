@@ -247,7 +247,7 @@ class CompiledSDFG:
         self._gpu_last_error = self.get_exported_function("__dace_gpu_last_error", restype=ctypes.c_int)
         from dace.sdfg.symbol_repo import program_assumptions  # Avoid import loop
 
-        # Checks declared symbol facts on every call
+        # Checks declared symbol facts and scale-derived orders on every call
         self._assumptions = program_assumptions(sdfg)
         self._check_assumptions = (
             lib.get_symbol(f"__dace_check_assumptions_{sdfg.name}", restype=ctypes.c_int) if self._assumptions else None
@@ -446,11 +446,11 @@ class CompiledSDFG:
 
     def _initialize(self, argtuple):
         if self._init is not None:
-            res = ctypes.c_void_p(self._init(*argtuple))
-            if res == ctypes.c_void_p(0):
+            handle = self._init(*argtuple)
+            if handle is None:
                 raise RuntimeError("DaCe application failed to initialize")
 
-            self._libhandle = res
+            self._libhandle = ctypes.c_void_p(handle)
             self._initialized = True
 
     def initialize(self, *args, **kwargs):
@@ -641,7 +641,7 @@ with open(r"{temp_path}", "wb") as f:
             raise
 
     def raise_on_broken_assumption(self, initargs: Sequence[Any]) -> None:
-        """Raises when symbol values violate an explicitly declared fact."""
+        """Raises when symbol values violate an entry assumption."""
         broken = self._check_assumptions(*initargs)
         if broken == 0:
             return

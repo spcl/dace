@@ -46,7 +46,13 @@ from dace.sdfg import nodes as nd
 from dace.sdfg.graph import SubgraphView, generate_element_id
 from dace.sdfg.replace import replace_properties_dict
 from dace.sdfg.state import ConditionalBlock, ControlFlowBlock, ControlFlowRegion, LoopRegion, SDFGState
-from dace.sdfg.symbol_repo import SymbolRepo, integer_names, interstate_bound_names, scope_bound_names
+from dace.sdfg.symbol_repo import (
+    SymbolRepo,
+    integer_names,
+    interstate_bound_names,
+    runtime_assumptions,
+    scope_bound_names,
+)
 from dace.sdfg.type_inference import infer_expr_type
 from dace.sdfg.validation import InvalidSDFGError, validate_sdfg
 
@@ -1104,6 +1110,7 @@ class SDFG(ControlFlowRegion):
         stype=None,
         find_new_name: bool = False,
         predicates: frozenset[symbolic.Predicate] = frozenset(),
+        scale: symbolic.Scale = symbolic.Scale.DEFAULT,
     ):
         """Adds a symbol to the SDFG. Adding a symbol again with the same type and predicates does nothing.
 
@@ -1111,16 +1118,18 @@ class SDFG(ControlFlowRegion):
         :param stype: Symbol type; ignored when ``name`` is a symbol object.
         :param find_new_name: Find a new name.
         :param predicates: Sign predicates assumed for the symbol.
+        :param scale: ``Scale.SMALL`` makes the symbol much smaller than every default one; see ``set_symbol_scale``.
         :return: The declared symbol name.
         :raise NameCollisionError: If the name is used by a data descriptor.
         :raise InconsistentAssumptionsError: If the symbol exists with another type or other predicates, or the
                                              predicates contradict the SDFG's facts.
         """
         if isinstance(name, symbolic.symbol):
-            name, stype, predicates = (
+            name, stype, predicates, scale = (
                 name.name,
                 name.declaration.dtype,
                 name.declaration.predicates,
+                name.declaration.scale,
             )
         dtype = stype if isinstance(stype, dtypes.typeclass) else dtypes.dtype_to_typeclass(stype)
         if not isinstance(dtype, dtypes.typeclass):
@@ -1135,6 +1144,8 @@ class SDFG(ControlFlowRegion):
                 f'Cannot create symbol "{name}", a loop or map scope binds it; its facts come from the scope.'
             )
         self._symbol_repo.add(name, dtype, predicates)
+        if scale is symbolic.Scale.SMALL:
+            self._symbol_repo.set_scale(name, scale)
         return name
 
     def set_symbol_type(self, name: str, dtype: dtypes.typeclass) -> None:
@@ -1143,6 +1154,14 @@ class SDFG(ControlFlowRegion):
         :raise KeyError: If the symbol is not declared.
         """
         self._symbol_repo.set_type(name, dtype)
+
+    def set_symbol_scale(self, name: str, scale: symbolic.Scale) -> None:
+        """Sets the scale of a declared symbol. Proofs may take every ``SMALL`` symbol to be much smaller than every
+        default one (``<<``, which implies ``<``); each order proven so is checked when the program is called.
+
+        :raise KeyError: If the symbol is not declared.
+        """
+        self._symbol_repo.set_scale(name, scale)
 
     def set_symbol_assumptions(self, name: str, predicates: frozenset[symbolic.Predicate]) -> None:
         """Replaces the sign predicates assumed for a declared symbol.
@@ -1169,6 +1188,9 @@ class SDFG(ControlFlowRegion):
             own = symbolic.Facts(
                 [relation for relation in own.relations if not symbolic.relation_names(relation) & assigned],
                 own.integers,
+                own.small - assigned,
+                own.parameters - assigned,
+                own.assumed,
             )
         extents = sorted(
             {
@@ -1714,6 +1736,10 @@ class SDFG(ControlFlowRegion):
             defined_syms.add(name)
 
         defined_syms |= set(self.constants_prop.keys())
+
+        # The program checks the orders proofs took from scales, so it takes their symbols
+        for relation in runtime_assumptions(self):
+            free_syms |= symbolic.relation_names(relation)
 
         # Add used symbols from init and exit code
         for code in self.init_code.values():
@@ -2527,8 +2553,9 @@ class SDFG(ControlFlowRegion):
             ]
             if not new:
                 return
-            # Scope-bound and edge-assigned names are not SDFG symbols
-            scoped = scope_bound_names(sdfg) | interstate_bound_names(sdfg) | bound_names
+            # Scope-bound names are never parameters. An assigned name still is one when control flow reads it first.
+            protected = scope_bound_names(sdfg) | set(bound_names)
+            scoped = protected | (interstate_bound_names(sdfg) - sdfg.used_symbols(all_symbols=False))
             # An undeclared shape symbol takes the dtype of its symbol object (the default for a bare name)
             for sym in new:
                 if sym.name in scoped:

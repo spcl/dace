@@ -3,10 +3,13 @@
 
 from typing import TYPE_CHECKING
 
+from ordered_set import OrderedSet
+
 import dace
 from dace.libraries.standard.helper import CPU_RESIDENT_STORAGES, is_in_parallel_scope, is_parallel_cpu_transfer_size
 from dace.libraries.standard.nodes.fill.common import byte_pattern
 from dace.sdfg.scope import is_devicelevel_gpu
+from dace.sdfg.state import SymbolResolver
 
 if TYPE_CHECKING:
     from dace.libraries.standard.nodes.fill.node import FillLibraryNode
@@ -26,6 +29,8 @@ def select_fill_implementation(node: "FillLibraryNode", parent_state: dace.SDFGS
     :returns: One of ``'pure'``, ``'CUDA'``, ``'CPU'``, or ``'tasklet'``.
     """
     _out_name, out, out_subset = node.validate(parent_state.sdfg, parent_state)
+    # Scheduling may use scale-derived proofs, but its choices must not add entry checks to the SDFG.
+    facts = SymbolResolver().facts_at(parent_state, node).recording(OrderedSet())
     value_info = node.value_descriptor(parent_state)
     is_dynamic = value_info is not None
 
@@ -52,7 +57,7 @@ def select_fill_implementation(node: "FillLibraryNode", parent_state: dace.SDFGS
         # Contiguous CPU/Default/Register destination with a dynamic <=32-bit value.
         allowed = CPU_RESIDENT_STORAGES | {dace.dtypes.StorageType.Default}
         if out.storage in allowed and not (
-            is_parallel_cpu_transfer_size(out_subset.num_elements(), parent_state.sdfg.facts())
+            is_parallel_cpu_transfer_size(out_subset.num_elements(), facts)
             and not is_in_parallel_scope(node, parent_state)
         ):
             return "CPU"
@@ -70,7 +75,7 @@ def select_fill_implementation(node: "FillLibraryNode", parent_state: dace.SDFGS
     allowed = CPU_RESIDENT_STORAGES | {dace.dtypes.StorageType.Default}
     if (
         out.storage in allowed
-        and is_parallel_cpu_transfer_size(out_subset.num_elements(), parent_state.sdfg.facts())
+        and is_parallel_cpu_transfer_size(out_subset.num_elements(), facts)
         and not is_in_parallel_scope(node, parent_state)
     ):
         return "pure"

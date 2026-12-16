@@ -15,7 +15,7 @@ from dace.codegen import common
 from dace.libraries.standard.helper import collapse_shape_and_strides
 from dace.libraries.standard.nodes.copy import CopyLibraryNode, select_copy_implementation
 from dace.libraries.standard.nodes.copy.common import _make_expansion_sdfg, cuda2d_pitch_params
-from dace.libraries.standard.nodes.fill import FillLibraryNode
+from dace.libraries.standard.nodes.fill import FillLibraryNode, select_fill_implementation
 from dace.sdfg.graph import SubgraphView
 from dace.transformation.subgraph import GPUPersistentKernel
 
@@ -2094,6 +2094,26 @@ def test_a_host_level_cross_boundary_copy_never_falls_back_to_a_mapped_tasklet()
         _ArraySpec(shape=(4, 8), storage=dace.dtypes.StorageType.GPU_Global, transient=True),
     )
     assert select_copy_implementation(libnode, sdfg.start_state) == "MemcpyCUDA1D"
+
+
+def test_transfer_selection_does_not_record_scale_assumptions() -> None:
+    sdfg = dace.SDFG("selection_assumptions")
+    sdfg.add_symbol("N", dace.int64)
+    sdfg.add_symbol("s", dace.int64, scale=dace.symbolic.Scale.SMALL)
+    sdfg.add_array("A", ["N"], dace.float64)
+    sdfg.add_array("B", ["N"], dace.float64)
+    state = sdfg.add_state(is_start_block=True)
+    src, dst = state.add_access("A"), state.add_access("B")
+    copy_node = CopyLibraryNode("copy")
+    state.add_edge(src, None, copy_node, CopyLibraryNode.INPUT_CONNECTOR_NAME, dace.Memlet("A[0:Min(s, N)]"))
+    state.add_edge(copy_node, CopyLibraryNode.OUTPUT_CONNECTOR_NAME, dst, None, dace.Memlet("B[0:Min(s, N)]"))
+    fill_node = FillLibraryNode("fill")
+    state.add_edge(fill_node, FillLibraryNode.OUTPUT_CONNECTOR_NAME, dst, None, dace.Memlet("B[0:Min(s, N)]"))
+
+    assert select_copy_implementation(copy_node, state) == "MappedTasklet"
+    assert not sdfg.symbol_repo.runtime_assumptions
+    assert select_fill_implementation(fill_node, state) == "pure"
+    assert not sdfg.symbol_repo.runtime_assumptions
 
 
 if __name__ == "__main__":

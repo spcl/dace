@@ -1397,8 +1397,17 @@ def from_schedule_tree(
         if not isinstance(dtype, dtypes.typeclass):
             raise TypeError(f'Symbol "{name}" of the schedule tree has no type')
         result.add_symbol(name, dtype)
+    # Filter only by descriptors, without recording the scale proofs used by reconstruction itself.
+    descriptor_facts = result.facts().recording(None)
     for relation in stree.facts.relations:
-        result.add_symbol_relation(relation)
+        if symbolic.ask(relation, descriptor_facts) is not symbolic.Truth.TRUE:
+            result.add_symbol_relation(relation)
+    for name in stree.facts.small:
+        result.set_symbol_scale(name, symbolic.Scale.SMALL)
+    if stree.facts.assumed is not None:
+        result.symbol_repo.runtime_assumptions.update(stree.facts.assumed)
+        # Memlet proofs during reconstruction must check the rebuilt SDFG, not its source snapshot.
+        stree.facts = stree.facts.recording(result.symbol_repo.runtime_assumptions)
     result.callback_mapping = copy.deepcopy(stree.callback_mapping)
     for code, tree_code in (
         (result.global_code, stree.global_code),

@@ -11,6 +11,7 @@ from dace.libraries.standard.nodes.copy import CopyLibraryNode
 from dace.memlet import Memlet
 from dace.sdfg import SDFG, SDFGState, nodes
 from dace.sdfg import utils as sdutil
+from dace.sdfg.state import SymbolResolver
 from dace.transformation.transformation import ExpandTransformation
 
 
@@ -278,7 +279,7 @@ def same_buffer(node: nodes.Node, state: SDFGState) -> bool:
         return False
     if inp.subset == out.subset:
         return True
-    if disjoint(inp.subset, out.subset, state.sdfg.facts()):
+    if disjoint(inp.subset, out.subset, SymbolResolver().facts_at(state, node)):
         return False
     raise ValueError(
         f'{type(node).__name__} "{node.label}" reads {inp.data}[{inp.subset}] and writes the (possibly) overlapping '

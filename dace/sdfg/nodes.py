@@ -1036,7 +1036,10 @@ class ExitNode(Node):
 
 
 def dynamic_input_type(entry: "EntryNode", sdfg, edge) -> dtypes.typeclass:
-    """The type of a dynamic scope input: its connector's, or the data's while the connector is still untyped."""
+    """The declared, connector, or source-data type of a dynamic scope input."""
+    declared = sdfg.symbol_repo.declared(entry).types.get(edge.dst_conn)
+    if declared is not None:
+        return declared
     connector = entry.in_connectors[edge.dst_conn]
     return connector if connector is not None and connector.type is not None else sdfg.arrays[edge.data.data].dtype
 
@@ -1493,8 +1496,10 @@ class ConsumeEntry(EntryNode):
     def new_symbols(self, sdfg, state, symbols) -> dict[str, dtypes.typeclass]:
         result = {}
         # Add PE index
-        result[self._consume.pe_index] = infer_iteration_symbol_type(
-            self._consume.num_pes, symbols={**symbols, **_constant_types(sdfg)}
+        declared = sdfg.symbol_repo.declared(self).types
+        result[self._consume.pe_index] = declared.get(
+            self._consume.pe_index,
+            infer_iteration_symbol_type(self._consume.num_pes, symbols={**symbols, **_constant_types(sdfg)}),
         )
 
         # Add dynamic inputs

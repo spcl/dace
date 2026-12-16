@@ -1555,11 +1555,10 @@ class SDFGState(OrderedMultiDiConnectorGraph[nd.Node, mm.Memlet], ControlFlowBlo
             node.sdfg.parent = self
             node.sdfg.parent_sdfg = self.sdfg
             node.sdfg.parent_nsdfg_node = node
-        if self.sdfg is not None:
-            if isinstance(node, nd.MapEntry):
-                self.sdfg.release_scope_bound_symbols(node.map.params)
-            elif isinstance(node, nd.ConsumeEntry):
-                self.sdfg.release_scope_bound_symbols([node.consume.pe_index])
+        if self.sdfg is not None and isinstance(node, nd.EntryNode):
+            from dace.sdfg.symbol_repo import bound_names  # Avoid import loop
+
+            self.sdfg.release_scope_bound_symbols(bound_names(node))
         self._clear_scopedict_cache()
         if self.sdfg is not None:
             self.sdfg.drop_bound_names()
@@ -1591,6 +1590,8 @@ class SDFGState(OrderedMultiDiConnectorGraph[nd.Node, mm.Memlet], ControlFlowBlo
         self._clear_scopedict_cache()
         if self.sdfg is not None:
             self.sdfg.drop_bound_names()
+            if isinstance(v, nd.EntryNode) and v_connector and not v_connector.startswith("IN_"):
+                self.sdfg.release_scope_bound_symbols([v_connector])
         result = super().add_edge(u, u_connector, v, v_connector, memlet)
         memlet.try_initialize(self.sdfg, self, result)
         return result
@@ -2813,7 +2814,9 @@ class SymbolResolver:
         #: Per SDFG, the scope resolved last and the symbols every node directly inside it sees.
         self._per_scope: dict[SDFG, tuple[SDFGState, nd.EntryNode, dict[str, dtypes.typeclass]]] = {}
         self._facts: dict[tuple[ControlFlowBlock, nd.EntryNode | None], symbolic.Facts] = {}
-        self._sdfg_facts: dict[SDFG, tuple[symbolic.Facts, tuple[list[symbolic.Relation], set[str]]]] = {}
+        self._sdfg_facts: dict[
+            SDFG, tuple[symbolic.Facts, tuple[list[symbolic.Relation], set[str], frozenset[str], set[str]]]
+        ] = {}
 
     def defined_at(self, state: "SDFGState", node: nd.Node) -> dict[str, dtypes.typeclass]:
         last = self._per_state.get(state.sdfg)
@@ -2864,9 +2867,12 @@ class SymbolResolver:
         # Cached per SDFG
         if sdfg not in self._sdfg_facts:
             self._sdfg_facts[sdfg] = (sdfg.facts(), self.outer_facts(sdfg))
-        own, (outer_relations, outer_integers) = self._sdfg_facts[sdfg]
+        own, (outer_relations, outer_integers, outer_small, mapped_parameters) = self._sdfg_facts[sdfg]
         relations = [*outer_relations, *own.relations]
         integers = outer_integers | own.integers
+        small = own.small | outer_small
+        nested = sdfg.parent_nsdfg_node is not None and sdfg.parent is not None
+        parameters = own.parameters & mapped_parameters if nested else own.parameters
         if isinstance(block, SDFGState) and block.parent_graph is not None:
             incoming = block.parent_graph.in_edges(block)
             if len(incoming) == 1:
@@ -2915,6 +2921,12 @@ class SymbolResolver:
                 for param, rng in zip(map_entry.map.params, map_entry.map.range.ranges)
             ]
             scopes.append((map_entry, bound, ranges if isinstance(map_entry, nd.MapEntry) else []))
+
+        def is_integer(stype: dtypes.typeclass | None) -> bool:
+            return stype in dtypes.INTEGER_TYPES and stype is not dtypes.bool_
+
+        # Names typed as something other than an integer cannot bound an integer range
+        noninteger = {name for name, stype in sdfg.symbols.items() if not is_integer(stype)}
         from_ranges: list[symbolic.Relation] = []
         for owner, bound, ranges in scopes:
             # Drops outer facts on rebound names
@@ -2922,7 +2934,15 @@ class SymbolResolver:
             integers = (integers - bound.keys()) | {
                 name for name, stype in bound.items() if stype in dtypes.INTEGER_TYPES
             }
+            small -= bound.keys()
+            parameters -= bound.keys()
+            noninteger = (noninteger - bound.keys()) | {
+                name for name, stype in bound.items() if stype is not None and not is_integer(stype)
+            }
             for name, low, high, step in ranges:
+                read = {str(free) for side in (low, high, step) for free in sympy.sympify(side).free_symbols}
+                if not is_integer(bound.get(name)) or read & noninteger:
+                    continue
                 sign = sympy.sympify(step)
                 low, high = (low, high) if sign.is_positive else (high, low) if sign.is_negative else (None, None)
                 # Skips provably empty ranges
@@ -2941,15 +2961,18 @@ class SymbolResolver:
         return symbolic.Facts(
             tuple(relations),
             frozenset(integers),
+            frozenset(small),
+            frozenset(parameters),
+            own.assumed,
             check=False,
             fallback=tuple(relation for relation in relations if relation not in from_ranges),
         )
 
-    def outer_facts(self, sdfg: "SDFG") -> tuple[list[symbolic.Relation], set[str]]:
-        """Outer relations and integer names at the nesting node of ``sdfg``, with outer names renamed ``outer:<name>``."""
+    def outer_facts(self, sdfg: "SDFG") -> tuple[list[symbolic.Relation], set[str], frozenset[str], set[str]]:
+        """Facts visible at a nested SDFG's mapping node, with outer names renamed ``outer:<name>``."""
         nsdfg = sdfg.parent_nsdfg_node
         if nsdfg is None or sdfg.parent is None:
-            return [], set()
+            return [], set(), frozenset(), set()
         outer = self.facts_at(sdfg.parent, nsdfg)
         from dace.sdfg.symbol_repo import interstate_bound_names  # Avoid import loop
 
@@ -2971,7 +2994,21 @@ class SymbolResolver:
             # Skips undefined (``?``) values
             if not value.atoms(symbolic.UndefinedSymbol)
         ]
-        return relations, {f"outer:{name}" for name in outer.integers}
+        # A nested symbol is a parameter if the outer entry check can read its value, and SMALL if that value is SMALL
+        # under the outer facts without unproven guards
+        small = set()
+        parameters = set()
+        for name, value in mapped.items():
+            if value.atoms(symbolic.UndefinedSymbol) or symbolic.arrays(value):
+                continue
+            if symbolic.free_names(value) <= outer.parameters:
+                parameters.add(name)
+            scale, guards = symbolic.scale_class(value, outer)
+            if scale is symbolic.Scale.SMALL and all(
+                symbolic.prove(guard, outer) is symbolic.Truth.TRUE for guard in guards
+            ):
+                small.add(name)
+        return relations, {f"outer:{name}" for name in outer.integers}, frozenset(small), parameters
 
     def forget(self, sdfg: "SDFG") -> None:
         """Drops what was resolved for the states of an SDFG, after its symbols or data descriptors changed.
@@ -2981,6 +3018,7 @@ class SymbolResolver:
         # Clears all facts: nested SDFGs derive theirs from enclosing ones
         self._facts.clear()
         self._sdfg_facts.clear()
+        self._region_updates.clear()
         if self._per_sdfg.pop(sdfg, None) is None:
             return
         self._per_state.pop(sdfg, None)
@@ -3367,11 +3405,9 @@ class AbstractControlFlowRegion(
             for n in node.all_control_flow_blocks():
                 n.sdfg = sdfg
             if sdfg is not None:
-                sdfg.release_scope_bound_symbols(
-                    region.loop_variable
-                    for region in node.all_control_flow_regions()
-                    if isinstance(region, LoopRegion) and region.loop_variable and region.init_statement is not None
-                )
+                from dace.sdfg.symbol_repo import scope_bound_names  # Avoid import loop
+
+                sdfg.release_scope_bound_symbols(scope_bound_names(node))
             # ``cfg_id`` is a position in ``cfg_list``, so a region that is not in the list
             # reports 0 -- the same id as the root and as every other unregistered region.
             # Appending instead would assign positions in insertion order while this assigns
@@ -4354,6 +4390,9 @@ class LoopRegion(ControlFlowRegion):
         from dace.transformation.passes.analysis import loop_analysis
 
         if self.init_statement and self.loop_variable:
+            declared = self.sdfg.symbol_repo.declared(self).types.get(self.loop_variable)
+            if declared is not None:
+                return {self.loop_variable: declared}
             # Reuse the inferred type while the header text and the types of the names it reads are unchanged
             texts = (
                 self.loop_variable,

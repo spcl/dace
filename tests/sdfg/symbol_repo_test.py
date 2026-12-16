@@ -10,8 +10,13 @@ import dace
 from dace import symbolic
 from dace.sdfg import nodes
 from dace.sdfg.state import LoopRegion, SymbolResolver
+from dace.symbolic_facts import Scale
 
 POSITIVE = frozenset({symbolic.Predicate.POSITIVE})
+
+
+def scale_of(facts, name: str) -> Scale:
+    return Scale.SMALL if name in facts.small else Scale.DEFAULT
 
 
 def reloaded(sdfg: dace.SDFG) -> dace.SDFG:
@@ -223,6 +228,128 @@ def test_divisibility_relations_require_integer_symbols():
     assert not sdfg.symbol_repo.params.relations
 
 
+def test_declared_loop_type_is_authoritative():
+    sdfg = dace.SDFG("loop_declared_type")
+    sdfg.add_symbol("N", dace.int64)
+    loop = LoopRegion("loop", "i < N", "i", "i = 0", "i = i + 1")
+    sdfg.add_node(loop, is_start_block=True)
+    body = loop.add_state("body", is_start_block=True)
+    tasklet = body.add_tasklet("t", {}, {}, "pass")
+    sdfg.symbol_repo.add("i", dace.int32, at=loop)
+    assert SymbolResolver().defined_at(body, tasklet)["i"] == dace.int32
+
+
+def test_declared_consume_type_is_authoritative():
+    sdfg = dace.SDFG("consume_declared_type")
+    state = sdfg.add_state(is_start_block=True)
+    entry, exit_node = state.add_consume("c", ("pe", "4"))
+    tasklet = state.add_tasklet("t", {}, {}, "pass")
+    state.add_nedge(entry, tasklet, dace.Memlet())
+    state.add_nedge(tasklet, exit_node, dace.Memlet())
+    sdfg.symbol_repo.add("pe", dace.int16, at=entry)
+    assert SymbolResolver().defined_at(state, tasklet)["pe"] == dace.int16
+
+
+def test_declared_dynamic_map_connector_type_is_authoritative():
+    sdfg = dace.SDFG("dynamic_map_declared_type")
+    sdfg.add_array("L", [1], dace.int64)
+    sdfg.add_array("A", [10], dace.float64)
+    state = sdfg.add_state(is_start_block=True)
+    entry, exit_node = state.add_map("m", {"j": "0:n"})
+    entry.add_in_connector("n", dace.int64)
+    src, dst = state.add_read("L"), state.add_write("A")
+    tasklet = state.add_tasklet("t", {}, {"o"}, "o = 1.0")
+    state.add_edge(src, None, entry, "n", dace.Memlet("L[0]"))
+    state.add_nedge(entry, tasklet, dace.Memlet())
+    state.add_edge(tasklet, "o", dst, None, dace.Memlet("A[j]"))
+    state.add_nedge(tasklet, exit_node, dace.Memlet())
+    sdfg.symbol_repo.add("n", dace.int16, at=entry)
+    assert SymbolResolver().defined_at(state, tasklet)["n"] == dace.int16
+
+
+def test_attaching_a_detached_region_releases_map_and_consume_symbols():
+    sdfg = dace.SDFG("detached_region_release")
+    with pytest.warns(UserWarning):
+        sdfg.add_transient("T", [dace.symbol("j")], dace.float64)
+        sdfg.add_transient("U", [dace.symbol("pe")], dace.float64)
+    loop = LoopRegion("loop", "i < 10", "i", "i = 0", "i = i + 1")
+    state = loop.add_state("body", is_start_block=True)
+    state.add_map("m", {"j": "0:10"})
+    state.add_consume("c", ("pe", "4"))
+    sdfg.add_node(loop, is_start_block=True)
+    assert "j" not in sdfg.symbols and "pe" not in sdfg.symbols
+
+
+def test_resolver_forget_updates_interstate_and_loop_symbol_caches():
+    sdfg = dace.SDFG("resolver_forget_caches")
+    sdfg.add_symbol("N", dace.int64)
+    first = sdfg.add_state("first", is_start_block=True)
+    loop = LoopRegion("loop", "i < N", "i", "i = 0", "i = i + 1")
+    sdfg.add_node(loop)
+    edge = sdfg.add_edge(first, loop, dace.InterstateEdge(assignments={"k": "1"}))
+    body = loop.add_state("body", is_start_block=True)
+    tasklet = body.add_tasklet("t", {}, {}, "pass")
+    resolver = SymbolResolver()
+    assert set(resolver.defined_at(body, tasklet)) == {"N", "k", "i"}
+    edge.data.assignments = {"m": "1"}
+    resolver.forget(sdfg)
+    assert set(resolver.defined_at(body, tasklet)) == {"N", "m", "i"}
+    loop.loop_variable = "j"
+    loop.loop_condition.as_string = "j < N"
+    loop.init_statement.as_string = "j = 0"
+    loop.update_statement.as_string = "j = j + 1"
+    resolver.forget(sdfg)
+    assert set(resolver.defined_at(body, tasklet)) == {"N", "m", "j"}
+
+
+def test_condition_before_assignment_shape_symbol_is_order_independent():
+    def build(array_first: bool) -> dace.SDFG:
+        sdfg = dace.SDFG(f"cond_before_assign_{array_first}")
+        first = sdfg.add_state("first", is_start_block=True)
+        second = sdfg.add_state("second")
+        if array_first:
+            sdfg.add_array("A", [symbolic.symbol("i", dace.int64)], dace.float64)
+            sdfg.add_edge(first, second, dace.InterstateEdge(condition="i < 10", assignments={"i": "0"}))
+        else:
+            sdfg.add_edge(first, second, dace.InterstateEdge(condition="i < 10", assignments={"i": "0"}))
+            sdfg.add_array("A", [symbolic.symbol("i", dace.int64)], dace.float64)
+        return sdfg
+
+    array_first, edge_first = build(True), build(False)
+    assert array_first.symbols == edge_first.symbols == {"i": dace.int64}
+    assert array_first.free_symbols == edge_first.free_symbols == {"i"}
+    array_first.validate()
+    edge_first.validate()
+
+
+def test_add_symbol_keeps_the_declared_scale():
+    sdfg = dace.SDFG("sdfg_small_scale")
+    sdfg.add_symbol(symbolic.symbol("from_object", dace.int64, small=True))
+    sdfg.add_symbol("from_argument", dace.int64, scale=Scale.SMALL)
+    sdfg.add_symbol("default_scale", dace.int64)
+    facts = sdfg.facts()
+    assert scale_of(facts, "from_object") is Scale.SMALL
+    assert scale_of(facts, "from_argument") is Scale.SMALL
+    assert scale_of(facts, "default_scale") is Scale.DEFAULT
+
+
+def test_scale_rename_collision_and_swap():
+    collision = dace.SDFG("scale_collision")
+    collision.add_symbol("a", dace.int64, scale=Scale.SMALL)
+    collision.add_symbol("b", dace.int64)
+    collision.replace_dict({"a": "b"})
+    assert "a" not in collision.symbols
+    assert scale_of(collision.facts(), "b") is Scale.DEFAULT
+
+    swap = dace.SDFG("scale_swap")
+    swap.add_symbol("a", dace.int64, scale=Scale.SMALL)
+    swap.add_symbol("b", dace.int64)
+    swap.replace_dict({"a": "b", "b": "a"})
+    facts = swap.facts()
+    assert scale_of(facts, "a") is Scale.DEFAULT
+    assert scale_of(facts, "b") is Scale.SMALL
+
+
 if __name__ == "__main__":
     test_params_and_facts_round_trip()
     test_symbols_is_a_read_only_view_of_the_params()
@@ -236,3 +363,11 @@ if __name__ == "__main__":
     test_call_checks_declared_assumptions()
     test_init_refuses_values_that_break_declared_assumptions()
     test_divisibility_relations_require_integer_symbols()
+    test_declared_loop_type_is_authoritative()
+    test_declared_consume_type_is_authoritative()
+    test_declared_dynamic_map_connector_type_is_authoritative()
+    test_attaching_a_detached_region_releases_map_and_consume_symbols()
+    test_resolver_forget_updates_interstate_and_loop_symbol_caches()
+    test_condition_before_assignment_shape_symbol_is_order_independent()
+    test_add_symbol_keeps_the_declared_scale()
+    test_scale_rename_collision_and_swap()

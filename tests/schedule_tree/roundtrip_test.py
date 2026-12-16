@@ -1273,23 +1273,87 @@ def test_roundtrip_empty_memlet_boundaries(name: str):
 
 
 def test_roundtrip_keeps_what_the_program_checks_on_entry():
-    """Declared facts remain checked after a schedule-tree round trip."""
+    """Declared and scale-derived assumptions remain checked after a schedule-tree round trip."""
     sdfg = dace.SDFG("entry_checks")
     sdfg.add_symbol("K", dace.int64, predicates=frozenset({dace.symbolic.Predicate.POSITIVE}))
     sdfg.add_symbol("N", dace.int64)
     sdfg.add_symbol("M", dace.int64)
+    sdfg.add_symbol("s", dace.int64, scale=dace.symbolic.Scale.SMALL)
     sdfg.add_array("A", [1], dace.int64)
     state = sdfg.add_state(is_start_block=True)
-    tasklet = state.add_tasklet("use", {}, {"o"}, "o = K + N + M")
+    tasklet = state.add_tasklet("use", {}, {"o"}, "o = K + N + M + s")
     state.add_edge(tasklet, "o", state.add_write("A"), None, dace.Memlet("A[0]"))
-    n, m = dace.symbolic.symbol("N"), dace.symbolic.symbol("M")
+    n, m, s = (dace.symbolic.symbol(name) for name in ("N", "M", "s"))
     sdfg.add_symbol_relation(dace.symbolic.Relation(dace.symbolic.RelationKind.LE, n, m))
     assert dace.symbolic.simplify(sympy.Min(n, m), sdfg.facts()) == n
+    scaled = dace.symbolic.Relation(dace.symbolic.RelationKind.LT, s, n)
+    assert dace.symbolic.holds(scaled, sdfg.facts())
     checked = program_assumptions(sdfg)
-    assert len(checked) == 2
+    assert len(checked) == 3
 
-    roundtripped = t2s.from_schedule_tree(sdfg.as_schedule_tree())
+    stree = sdfg.as_schedule_tree()
+    assert "s" in stree.facts.small
+    roundtripped = t2s.from_schedule_tree(stree)
+    assert "s" in roundtripped.facts().small
     assert set(program_assumptions(roundtripped)) == set(checked)
+
+
+def test_roundtrip_filters_only_descriptor_facts() -> None:
+    sdfg = dace.SDFG("descriptor_facts")
+    sdfg.add_symbol("N", dace.int64)
+    sdfg.add_symbol("M", dace.int64)
+    sdfg.add_array("A", ["N"], dace.float64)
+    sdfg.add_state(is_start_block=True)
+    n, m = dace.symbolic.symbol("N"), dace.symbolic.symbol("M")
+    extent_fact = dace.symbolic.Relation(dace.symbolic.RelationKind.LE, 0, n)
+    declared = [
+        dace.symbolic.Relation(dace.symbolic.RelationKind.LE, n, m),
+        dace.symbolic.Relation(dace.symbolic.RelationKind.LE, m, n),
+        dace.symbolic.Relation(dace.symbolic.RelationKind.EQ, n, m),
+    ]
+    for relation in declared:
+        sdfg.add_symbol_relation(relation)
+
+    stree = sdfg.as_schedule_tree()
+    assert dace.symbolic.ask(extent_fact, stree.facts) is dace.symbolic.Truth.TRUE
+    roundtripped = t2s.from_schedule_tree(stree)
+    assert set(roundtripped.symbol_repo.params.relations) == set(declared)
+    assert dace.symbolic.ask(extent_fact, roundtripped.facts()) is dace.symbolic.Truth.TRUE
+
+
+def test_roundtrip_exports_nested_facts_through_symbol_mappings() -> None:
+    outer = dace.SDFG("nested_facts_outer")
+    for name in ("N", "M", "s"):
+        outer.add_symbol(name, dace.int64)
+    n, m = dace.symbolic.symbol("N"), dace.symbolic.symbol("M")
+    equal = dace.symbolic.Relation(dace.symbolic.RelationKind.EQ, n, m)
+    outer.add_symbol_relation(equal)
+
+    inner = dace.SDFG("nested_facts_inner")
+    inner.add_symbol("k", dace.int64)
+    inner.add_symbol("n", dace.int64)
+    inner.add_symbol("d", dace.int64, scale=dace.symbolic.Scale.SMALL)
+    inner.add_transient("T", [1], dace.int64)
+    k, inner_n, d = (dace.symbolic.symbol(name) for name in ("k", "n", "d"))
+    inner.add_symbol_relation(dace.symbolic.Relation(dace.symbolic.RelationKind.LE, k, inner_n))
+    scaled = dace.symbolic.Relation(dace.symbolic.RelationKind.LT, d, inner_n)
+    assert dace.symbolic.holds(scaled, inner.facts())
+    state = inner.add_state(is_start_block=True)
+    tasklet = state.add_tasklet("use", {}, {"o"}, "o = k + n + d")
+    state.add_edge(tasklet, "o", state.add_write("T"), None, dace.Memlet("T[0]"))
+    outer.add_state(is_start_block=True).add_nested_sdfg(inner, {}, {}, symbol_mapping={"k": "N", "n": "M", "d": "s"})
+
+    mapped = dace.symbolic.Relation(dace.symbolic.RelationKind.LE, n, m)
+    mapped_scaled = dace.symbolic.Relation(dace.symbolic.RelationKind.LT, dace.symbolic.symbol("s"), m)
+    stree = outer.as_schedule_tree()
+    assert {equal, mapped} <= set(stree.facts.relations)
+    assert "s" in stree.facts.small
+    assert mapped_scaled in (stree.facts.assumed or ())
+
+    roundtripped = t2s.from_schedule_tree(stree)
+    assert {equal, mapped} <= set(roundtripped.symbol_repo.params.relations)
+    assert "s" in roundtripped.facts().small
+    assert mapped_scaled in roundtripped.symbol_repo.runtime_assumptions
 
 
 if __name__ == "__main__":
@@ -1343,3 +1407,5 @@ if __name__ == "__main__":
     for name in _EMPTY_MEMLET_ROUNDTRIPS:
         test_roundtrip_empty_memlet_boundaries(name)
     test_roundtrip_keeps_what_the_program_checks_on_entry()
+    test_roundtrip_filters_only_descriptor_facts()
+    test_roundtrip_exports_nested_facts_through_symbol_mappings()

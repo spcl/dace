@@ -668,6 +668,7 @@ class InlineSDFG(transformation.SingleStateTransformation):
         state.add_nodes_from(subgraph.nodes())
         for edge in subgraph.edges():
             state.add_edge(edge.src, edge.src_conn, edge.dst, edge.dst_conn, Memlet.from_memlet(edge.data))
+        sdfg.symbol_repo.runtime_assumptions.update(nsdfg.symbol_repo.runtime_assumptions)
         move_scopes(nsdfg, sdfg)
 
         #######################################################
