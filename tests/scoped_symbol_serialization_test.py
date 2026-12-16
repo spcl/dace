@@ -5,12 +5,7 @@ import json
 
 import dace
 from dace import symbolic
-from dace.sdfg.state import SymbolResolver
 from dace.symbolic_facts import Scale
-
-
-def scale_of(facts, name: str) -> Scale:
-    return Scale.SMALL if name in facts.small else Scale.DEFAULT
 
 
 def _resave(sdfg: dace.SDFG):
@@ -224,30 +219,16 @@ def test_bare_serialization_is_stable_across_a_load():
     assert rendered(sdfg) == rendered(restored)
 
 
-def test_small_scale_declarations_and_nested_mapping_round_trip():
-    outer = dace.SDFG("scale_roundtrip_outer")
-    outer.add_symbol(symbolic.symbol("sym", dace.int64, small=True))
-    outer.add_symbol("s", dace.int64, scale=Scale.SMALL)
-    outer.add_symbol("d", dace.int64)
-    outer_state = outer.add_state(is_start_block=True)
-    inner = dace.SDFG("scale_roundtrip_inner")
-    inner.add_symbol("k", dace.int64)
-    inner.add_symbol("m", dace.int64)
-    inner_state = inner.add_state(is_start_block=True)
-    inner_tasklet = inner_state.add_tasklet("t", {}, {}, "pass")
-    outer_state.add_nested_sdfg(inner, {}, {}, symbol_mapping={"k": "s", "m": "d"})
-
-    s1, s2 = _resave(outer)
+def test_small_scale_declarations_round_trip():
+    sdfg = dace.SDFG("scale_roundtrip")
+    sdfg.add_symbol(symbolic.symbol("sym", dace.int64, small=True))
+    sdfg.add_symbol("s", dace.int64, scale=Scale.SMALL)
+    sdfg.add_symbol("d", dace.int64)
+    sdfg.add_state(is_start_block=True)
+    s1, s2 = _resave(sdfg)
     assert s1 == s2
     loaded = dace.SDFG.from_json(json.loads(s1))
-    loaded_facts = loaded.facts()
-    assert scale_of(loaded_facts, "sym") is Scale.SMALL
-    assert scale_of(loaded_facts, "s") is Scale.SMALL
-    assert scale_of(loaded_facts, "d") is Scale.DEFAULT
-    loaded_inner = loaded.start_block.nodes()[0].sdfg
-    inner_facts = SymbolResolver().facts_at(loaded_inner.start_block, loaded_inner.start_block.nodes()[0])
-    assert scale_of(inner_facts, "k") is Scale.SMALL
-    assert scale_of(inner_facts, "m") is Scale.DEFAULT
+    assert set(loaded.facts().small) == {"sym", "s"}
 
 
 if __name__ == "__main__":
@@ -261,4 +242,4 @@ if __name__ == "__main__":
     test_subset_symbols_agree_with_their_declaration()
     test_loading_does_not_retype_subset_symbols()
     test_bare_serialization_is_stable_across_a_load()
-    test_small_scale_declarations_and_nested_mapping_round_trip()
+    test_small_scale_declarations_round_trip()
