@@ -7,7 +7,6 @@ import copy
 import functools
 import itertools
 import operator
-import warnings
 from collections.abc import Callable, Sequence
 from typing import NamedTuple
 
@@ -210,20 +209,9 @@ def pointer_connectors(transform: FFTTransform) -> tuple[dict, dict]:
     return {"__in": dtypes.pointer(transform.src.dtype)}, {"__out": dtypes.pointer(transform.out.dtype)}
 
 
-def vendor_fft_sdfg(
-    node: FourierTransform, parent_state: SDFGState, parent_sdfg: SDFG, call: VendorCall, backend: str
-) -> SDFG:
-    """Wraps one vendor FFT call in the semantics of the library node.
-
-    Vendors are unnormalized and read one type and layout: another input is staged into a copy, which ``factor``
-    scales (else the output is scaled). A layout no vendor plan covers falls back to ``pure``, with a warning.
-
-    :param node: The FFT or IFFT node.
-    :param call: Builds the vendor tasklet, ``None`` if the vendor cannot address the layout.
-    :param backend: The backend name for the warning.
-    :return: The expanded SDFG.
-    """
-    from dace.libraries.fft.algorithms.dft import complex_of, in_floating_point, is_unit, real_of  # avoid loop
+def vendor_transform(node: FourierTransform, parent_state: SDFGState, parent_sdfg: SDFG):
+    """The complex transform a vendor call is asked for, with the types it reads and the staged copy of its input."""
+    from dace.libraries.fft.algorithms.dft import complex_of, real_of  # avoid loop
 
     inverse = isinstance(node, IFFT)
     indesc, outdesc = input_and_output(parent_state, parent_sdfg, node)
@@ -239,26 +227,66 @@ def vendor_fft_sdfg(
         storage=outdesc.storage,
         strides=outdesc.strides if indesc.shape == outdesc.shape else None,
     )
-    symmetric = symmetric_fft_sdfg(node, parent_state, parent_sdfg, call, transform)
-    if symmetric is not None and node.premise_guard:
-        return checked_fft_sdfg(node, parent_state, parent_sdfg, call, backend, symmetric)
-    if symmetric is not None:
-        return symmetric
+    return transform, complex_type, read_type, staged
+
+
+def vendor_tasklet(transform: FFTTransform, complex_type, read_type, staged, call: VendorCall):
+    """The vendor tasklet of ``transform`` (``None`` if the vendor cannot address the layout) and whether it reads
+    a staged copy of the input."""
     tasklet = None
-    stage = indesc.dtype != read_type or transform.real_output
+    stage = transform.src.dtype != read_type or transform.real_output
     if complex_type in COMPLEX_TYPES:
         if not stage:
             tasklet = call(transform)
             stage = tasklet is None
         if stage:
             tasklet = call(transform._replace(src=staged))
-    if tasklet is None:
-        warnings.warn(
-            f"{backend} cannot transform axes {axes} of {indesc.dtype}{list(indesc.shape)} "
-            f"(strides {list(indesc.strides)}); falling back to the pure expansion",
-            stacklevel=2,
+    return tasklet, stage
+
+
+def vendor_unsupported(
+    node: FourierTransform, state: SDFGState, sdfg: SDFG, call: VendorCall, backend: str
+) -> str | None:
+    """Why ``backend``'s plan cannot transform ``node``, or None. The half-spectrum premise, which may still serve a
+    layout this refuses, is not consulted."""
+    transform, complex_type, read_type, staged = vendor_transform(node, state, sdfg)
+    if vendor_tasklet(transform, complex_type, read_type, staged, call)[0] is None:
+        return (
+            f"{backend} cannot transform axes {transform.axes} of {transform.src.dtype}{list(transform.src.shape)} "
+            f"(strides {list(transform.src.strides)})"
         )
-        return pure_sdfg(node, parent_state, parent_sdfg)
+    return None
+
+
+def vendor_fft_sdfg(
+    node: FourierTransform, parent_state: SDFGState, parent_sdfg: SDFG, call: VendorCall, backend: str
+) -> SDFG:
+    """Wraps one vendor FFT call in the semantics of the library node.
+
+    Vendors are unnormalized and read one type and layout: another input is staged into a copy, which ``factor``
+    scales (else the output is scaled). A layout no vendor plan covers is refused.
+
+    :param node: The FFT or IFFT node.
+    :param call: Builds the vendor tasklet, ``None`` if the vendor cannot address the layout.
+    :param backend: The backend name for the error.
+    :return: The expanded SDFG.
+    :raises NotImplementedError: If the vendor plan cannot transform the layout.
+    """
+    from dace.libraries.fft.algorithms.dft import in_floating_point, is_unit  # avoid loop
+
+    transform, complex_type, read_type, staged = vendor_transform(node, parent_state, parent_sdfg)
+    indesc, outdesc = transform.src, transform.out
+    symmetric = symmetric_fft_sdfg(node, parent_state, parent_sdfg, call, transform)
+    if symmetric is not None and node.premise_guard:
+        return checked_fft_sdfg(node, parent_state, parent_sdfg, call, backend, symmetric)
+    if symmetric is not None:
+        return symmetric
+    tasklet, stage = vendor_tasklet(transform, complex_type, read_type, staged, call)
+    if tasklet is None:
+        raise NotImplementedError(
+            f"{type(node).__name__} {node.label}: {backend} cannot transform axes {transform.axes} of "
+            f'{indesc.dtype}{list(indesc.shape)} (strides {list(indesc.strides)}); set implementation="pure"'
+        )
 
     sdfg = SDFG(f"{node.label}_{backend}")
     sdfg.add_array(
@@ -767,6 +795,10 @@ class ExpandFFTW3(xf.ExpandTransformation):
 
     environments = [env.FFTW3]
 
+    @classmethod
+    def unsupported(cls, node, state, sdfg):
+        return vendor_unsupported(node, state, sdfg, fftw3_call, "FFTW3")
+
     @staticmethod
     def expansion(node: FourierTransform, parent_state: SDFGState, parent_sdfg: SDFG) -> SDFG:
         return vendor_fft_sdfg(node, parent_state, parent_sdfg, fftw3_call, "FFTW3")
@@ -786,6 +818,10 @@ class ExpandCuFFT(xf.ExpandTransformation):
     """GPU cuFFT backend; the hipFFT one is its code renamed."""
 
     environments = [env.cuFFT]
+
+    @classmethod
+    def unsupported(cls, node, state, sdfg):
+        return vendor_unsupported(node, state, sdfg, cufft_call, "cuFFT")
 
     @staticmethod
     def expansion(node: FourierTransform, parent_state: SDFGState, parent_sdfg: SDFG) -> SDFG:
@@ -812,6 +848,10 @@ class ExpandMKL(xf.ExpandTransformation):
     """MKL backend: the FFTW3 expansion's code against MKL's FFTW3 interface, whose planner always threads."""
 
     environments = [env.MKLFFTW3]
+
+    @classmethod
+    def unsupported(cls, node, state, sdfg):
+        return vendor_unsupported(node, state, sdfg, functools.partial(fftw3_call, threaded=True), "MKL")
 
     @staticmethod
     def expansion(node: FourierTransform, parent_state: SDFGState, parent_sdfg: SDFG) -> SDFG:
