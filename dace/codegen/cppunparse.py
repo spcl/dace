@@ -1969,7 +1969,7 @@ CPP_LITERAL = r"\"(?:[^\"\\]|\\.)*\"|'(?:[^'\\]|\\.)*'"
 
 def tasklet_connector_memlets(
     state: "dace.SDFGState", tasklet: "dace.nodes.Tasklet"
-) -> tuple[dict[str, dace.Memlet], dict[str, dace.Memlet]]:
+) -> tuple[dict[str, "dace.Memlet"], dict[str, "dace.Memlet"]]:
     """The memlets of ``tasklet`` by connector, ``(inputs, outputs)``; empty memlets and unconnected edges are left out."""
     reads = {e.dst_conn: e.data for e in state.in_edges(tasklet) if e.dst_conn is not None and not e.data.is_empty()}
     writes = {e.src_conn: e.data for e in state.out_edges(tasklet) if e.src_conn is not None and not e.data.is_empty()}

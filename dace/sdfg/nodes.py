@@ -111,8 +111,9 @@ class Node:
         default=None,
         allow_none=True,
         category="Scheduling",
-        desc="GPU stream this node is scheduled on. Only meaningful for the nodes that "
-        "can run on a GPU -- a MapEntry, a Tasklet or a LibraryNode. None when unassigned.",
+        desc="GPU stream this node is scheduled on: a kernel entry, copy, library node or runtime-call tasklet, "
+        "and under the per-component strategy every node of a GPU component. None when on no stream.",
+        serialize_if=lambda node: node.gpu_stream_id is not None,
     )
     specialization_hint = Property(
         dtype=str,

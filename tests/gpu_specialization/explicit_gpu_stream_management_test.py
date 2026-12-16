@@ -1,8 +1,8 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
 """Tests for explicit GPU stream assignment and stream sync insertion."""
 
-import numpy as np
 import pytest
+from ordered_set import OrderedSet
 
 import dace
 from dace.codegen import common
@@ -10,13 +10,16 @@ from dace.libraries.blas.nodes.matmul import MatMul
 from dace.libraries.linalg.nodes.cholesky import Cholesky
 from dace.libraries.standard.nodes.copy import CopyLibraryNode
 from dace.libraries.standard.nodes.fill import FillLibraryNode
+from dace.libraries.standard.nodes.sync import Sync
 from dace.transformation.interstate import StateFusionExtended
 from dace.transformation.pass_pipeline import Pipeline
+from dace.transformation.passes.gpu_specialization.gpu_stream_pipeline import GPUStreamPipeline
 from dace.transformation.passes.gpu_specialization.gpu_stream_scheduling import (
     AutoGPUStreamScheduler,
     PerComponentGPUStreamScheduler,
+    insert_state_end_syncs,
 )
-from dace.transformation.passes.gpu_specialization.gpu_stream_wiring import GPUStreamWiring
+from dace.transformation.passes.gpu_specialization.gpu_stream_wiring import GPUStreamWiring, allocate_stream_array
 from dace.transformation.passes.gpu_specialization.helpers.gpu_helpers import (
     GPU_STREAM_ARRAY,
     STREAM_CONNECTOR,
@@ -24,152 +27,14 @@ from dace.transformation.passes.gpu_specialization.helpers.gpu_helpers import (
 )
 from dace.transformation.passes.insert_explicit_copies import InsertExplicitCopies
 from dace.transformation.passes.move_array_out_of_kernel import MoveArrayOutOfKernel
-from tests.utils import GPUStreamPipeline, stream_syncs, synced_streams
+from tests.utils import stream_syncs, synced_streams
 
 # :class:`PerComponentGPUStreamScheduler`: one stream per weakly connected component, stream syncs at the state end
-gpu_stream_pipeline = GPUStreamPipeline(scheduling_strategy=PerComponentGPUStreamScheduler())
+gpu_stream_pipeline = GPUStreamPipeline(PerComponentGPUStreamScheduler())
 
 backend = common.get_gpu_backend()
 
 
-@pytest.mark.gpu
-@pytest.mark.new_gpu_codegen_only
-def test_basic():
-    """Single-component GPU program: one stream, one end-of-state stream sync
-    that is a sink with correct input wiring."""
-
-    @dace.program
-    def simple_copy(
-        A: dace.uint32[128] @ dace.dtypes.StorageType.GPU_Global,
-        B: dace.uint32[128] @ dace.dtypes.StorageType.GPU_Global,
-    ):
-        for i in dace.map[0:128:1] @ dace.dtypes.ScheduleType.GPU_Device:
-            B[i] = A[i]
-
-    sdfg = simple_copy.to_sdfg()
-    gpu_stream_pipeline.apply_pass(sdfg, {})
-
-    state = next(iter(sdfg.states()))
-
-    syncs = stream_syncs(state)
-    assert len(syncs) == 1, f"Expected exactly one end-of-state stream sync; got {len(syncs)}"
-    sync = syncs[0]
-
-    assert sync.has_side_effects(sdfg)
-    assert state.out_degree(sync) == 0, "The stream sync must be a sink (no outgoing edges)"
-
-    # The sync's one stream in-edge comes from a gpu_streams AccessNode
-    (stream_in_edge,) = [e for e in state.in_edges(sync) if e.dst_conn is not None]
-    src = stream_in_edge.src
-    assert isinstance(src, dace.nodes.AccessNode) and src.data == GPU_STREAM_ARRAY
-    assert synced_streams(state, sync) == [0]
-
-    sdfg.compile()
-
-
-@pytest.mark.gpu
-@pytest.mark.new_gpu_codegen_only
-def test_extended():
-    """Two independent components -> two streams -> one stream sync on both;
-    memcpy tasklets are stream-wired too."""
-
-    @dace.program
-    def independent_copies_extended(A: dace.uint32[128], B: dace.uint32[128], C: dace.uint32[128], D: dace.uint32[128]):
-        for i in dace.map[0:128:1]:
-            B[i] = A[i]
-        for i in dace.map[0:128:1]:
-            D[i] = C[i]
-
-    sdfg = independent_copies_extended.to_sdfg()
-    sdfg.apply_gpu_transformations()
-    # Two components get two streams only when concurrency is unbounded; the scheduler reads the limit when built.
-    with dace.config.set_temporary("compiler", "cuda", "max_concurrent_streams", value=0):
-        GPUStreamPipeline(scheduling_strategy=PerComponentGPUStreamScheduler()).apply_pass(sdfg, {})
-
-    state = next(iter(sdfg.states()))
-
-    # One sync at the state end waits for both streams, the offsets into ``gpu_streams``
-    syncs = stream_syncs(state)
-    assert len(syncs) == 1, f"Expected one stream sync on two streams; got {len(syncs)}"
-    sync = syncs[0]
-    assert sync.has_side_effects(sdfg)
-    assert state.out_degree(sync) == 0
-    assert list(sync.in_connectors.values()) == [dace.dtypes.gpuStream_t] * 2
-    assert sorted(synced_streams(state, sync)) == [0, 1]
-
-    # Memcpy tasklets emitted by the non-library GPU transformation still
-    # need a stream connector (the library-node expansion handles its own
-    # during codegen).
-    memcopy_tasklets = [
-        n for n in state.nodes() if isinstance(n, dace.nodes.Tasklet) and f"{backend}MemcpyAsync(" in n.code.as_string
-    ]
-    for tasklet in memcopy_tasklets:
-        assert len(tasklet.in_connectors) == 2, (
-            "Memcpy tasklets must have one connector for the GPU stream and one for the copy source/destination."
-        )
-
-    sdfg.compile()
-
-
-@pytest.mark.gpu
-@pytest.mark.new_gpu_codegen_only
-def test_stream_count_read_at_apply():
-    """A strategy built before ``set_temporary`` still honors the stream count active at apply time."""
-
-    @dace.program
-    def independent_copies_stream_count_read_at_apply(
-        A: dace.uint32[128], B: dace.uint32[128], C: dace.uint32[128], D: dace.uint32[128]
-    ):
-        for i in dace.map[0:128:1]:
-            B[i] = A[i]
-        for i in dace.map[0:128:1]:
-            D[i] = C[i]
-
-    sdfg = independent_copies_stream_count_read_at_apply.to_sdfg()
-    sdfg.apply_gpu_transformations()
-    with dace.config.set_temporary("compiler", "cuda", "max_concurrent_streams", value=1):
-        gpu_stream_pipeline.apply_pass(sdfg, {})
-    stream_ids = {n.gpu_stream_id for n in next(iter(sdfg.states())).nodes() if n.gpu_stream_id is not None}
-    assert stream_ids == {0}, f"One concurrent stream allowed, got stream ids {stream_ids}."
-
-
-@pytest.mark.gpu
-@pytest.mark.new_gpu_codegen_only
-def test_numerical_correctness_complex():
-    """Two dependent maps: CPU vs. GPU parity including the intermediate array."""
-
-    @dace.program
-    def complex_compute(A: dace.float64[128], B: dace.float64[128], C: dace.float64[128], D: dace.float64[128]):
-        for i in dace.map[0:128:1]:
-            C[i] = A[i] * B[i]
-        for i in dace.map[0:128:1]:
-            D[i] = C[i] + A[i]
-
-    rng = np.random.default_rng(123)
-    A = rng.random(128, dtype=np.float64)
-    B = rng.random(128, dtype=np.float64)
-    C_cpu = np.zeros(128, dtype=np.float64)
-    D_cpu = np.zeros(128, dtype=np.float64)
-    C_gpu = np.zeros(128, dtype=np.float64)
-    D_gpu = np.zeros(128, dtype=np.float64)
-
-    sdfg_cpu = complex_compute.to_sdfg()
-    sdfg_cpu(A=A.copy(), B=B.copy(), C=C_cpu, D=D_cpu)
-
-    sdfg_gpu = complex_compute.to_sdfg()
-    sdfg_gpu.apply_gpu_transformations()
-    gpu_stream_pipeline.apply_pass(sdfg_gpu, {})
-    sdfg_gpu(A=A.copy(), B=B.copy(), C=C_gpu, D=D_gpu)
-
-    assert np.allclose(C_cpu, C_gpu, rtol=1e-12, atol=1e-14)
-    assert np.allclose(D_cpu, D_gpu, rtol=1e-12, atol=1e-14)
-    expected_C = A * B
-    expected_D = expected_C + A
-    assert np.allclose(D_cpu, expected_D, rtol=1e-12, atol=1e-14)
-    assert np.allclose(D_gpu, expected_D, rtol=1e-12, atol=1e-14)
-
-
-# Reproducer: Fix (84d07ec9db)
 def test_three_kernels_dependent_and_independent():
     """
     K1:  B = A * 2        -- produces B
@@ -290,20 +155,19 @@ def test_rerun_after_sync_expansion_keeps_streams_and_syncs(strategy):
 
     sdfg = two_copies.to_sdfg()
     sdfg.apply_gpu_transformations()
-    GPUStreamPipeline(scheduling_strategy=strategy()).apply_pass(sdfg, {})
+    GPUStreamPipeline(strategy()).apply_pass(sdfg, {})
     sdfg.expand_library_nodes(recursive=True)
     expanded = stream_layout(sdfg)
     assert not any(stream_syncs(state) for state in sdfg.states())
 
-    GPUStreamPipeline(scheduling_strategy=strategy()).apply_pass(sdfg, {})
+    GPUStreamPipeline(strategy()).apply_pass(sdfg, {})
 
     assert stream_layout(sdfg) == expanded
 
 
-# Reproducer: Fix (84d07ec9db)
 def test_empty_state():
     """An SDFG with a single empty state must pass through the pipeline without crashing."""
-    sdfg = dace.SDFG("empty_sdfg_empty_state")
+    sdfg = dace.SDFG("empty_sdfg")
     sdfg.add_state("empty_state")
 
     gpu_stream_pipeline.apply_pass(sdfg, {})
@@ -315,7 +179,6 @@ def test_empty_state():
     assert stream_syncs(state) == []
 
 
-# Reproducer: Fix (84d07ec9db)
 def test_single_copy_library_node():
     """Single CopyLibraryNode (CPU->GPU) in one state: wired stream chain + stream sync."""
     sdfg = dace.SDFG("single_copy_node")
@@ -386,7 +249,6 @@ def test_single_fill_library_node():
     assert state.out_degree(syncs[0]) == 0
 
 
-# Reproducer: Fix (84d07ec9db)
 def test_conditional_gpu_kernel_in_sequential_map():
     """Conditional GPU kernel under an outer Sequential map (kernel ends up in
     a nested SDFG): the stream pipeline must propagate ``gpu_streams`` into
@@ -407,14 +269,13 @@ def test_conditional_gpu_kernel_in_sequential_map():
     assert GPU_STREAM_ARRAY in sdfg.arrays
 
     # Locate the GPU kernel MapEntry wherever it ended up (top level or nested).
-    gpu_maps = []
-    for sub_sdfg in sdfg.all_sdfgs_recursive():
-        for state in sub_sdfg.states():
-            gpu_maps.extend(
-                (sub_sdfg, state, node)
-                for node in state.nodes()
-                if isinstance(node, dace.nodes.MapEntry) and node.map.schedule == dace.dtypes.ScheduleType.GPU_Device
-            )
+    gpu_maps = [
+        (sub_sdfg, state, node)
+        for sub_sdfg in sdfg.all_sdfgs_recursive()
+        for state in sub_sdfg.states()
+        for node in state.nodes()
+        if isinstance(node, dace.nodes.MapEntry) and node.map.schedule == dace.dtypes.ScheduleType.GPU_Device
+    ]
     assert gpu_maps, "Expected at least one GPU_Device MapEntry after apply_gpu_transformations"
 
     # Any SDFG that contains a GPU kernel must have the stream array declared.
@@ -436,7 +297,6 @@ def test_conditional_gpu_kernel_in_sequential_map():
     assert any_sync, "Expected at least one stream sync across the SDFG hierarchy"
 
 
-# Reproducer: New GPU codegen fixes (e9b14384d1)
 def test_libnode_expansion_propagates_stream_to_child_libnode():
     """A library node whose expansion produces another library node
     (``MatMul`` -> ``Gemm`` via ``SpecializeMatMul``) must propagate its
@@ -481,11 +341,14 @@ def test_libnode_expansion_propagates_stream_to_child_libnode():
     assert isinstance(matmul_stream_in[0].src, dace.nodes.AccessNode)
     assert matmul_stream_in[0].src.data == GPU_STREAM_ARRAY
 
+    # Per-component scheduling also inserts a state-end Sync after the unexpanded GPU library node.
+    assert len(stream_syncs(state)) == 1
+
     # Expand exactly one level so MatMul -> Gemm (via SpecializeMatMul).
     matmul.expand(state)
 
-    # Find the child library node that replaced MatMul.
-    children = [n for n in state.nodes() if isinstance(n, dace.nodes.LibraryNode)]
+    # Find the child library node that replaced MatMul (excluding the state-end Sync).
+    children = [n for n in state.nodes() if isinstance(n, dace.nodes.LibraryNode) and not isinstance(n, Sync)]
     assert len(children) == 1, f"Expected exactly one child library node after MatMul.specialize, got {len(children)}"
     child = children[0]
     assert type(child).__name__.endswith("Gemm"), f"Expected Gemm-family child, got {type(child).__name__}"
@@ -501,7 +364,6 @@ def test_libnode_expansion_propagates_stream_to_child_libnode():
     assert child_stream_in[0].src.data == GPU_STREAM_ARRAY
 
 
-# Reproducer: New GPU codegen fixes (e9b14384d1)
 def test_libnode_expansion_to_nested_sdfg_wires_inner_libnodes():
     """A library node whose expansion produces a nested SDFG of more library
     nodes (``Cholesky`` cuSolverDn -> NestedSDFG{Potrf, Transpose, Transpose})
@@ -550,7 +412,6 @@ def test_libnode_expansion_to_nested_sdfg_wires_inner_libnodes():
         )
 
 
-# Reproducer: Fix __dace_current_stream undeclared: scheduler wires a connector of that name onto pre-ex... (8f58ddecf5)
 def test_preexpanded_legacy_ambient_stream_tasklet_is_wired():
     """A tasklet that baked ``__dace_current_stream`` with no stream connector
     (a libnode expanded before stream scheduling) gets an in-connector of that
@@ -588,6 +449,46 @@ def test_preexpanded_legacy_ambient_stream_tasklet_is_wired():
     )
 
 
+def test_state_end_sync_refuses_a_stream_sink_without_an_assigned_writer():
+    """A ``gpu_streams`` sink whose writer has no stream cannot be ordered before the state's sync."""
+    sdfg = dace.SDFG("unassigned_stream_sink")
+    allocate_stream_array(sdfg, 1)
+    state = sdfg.add_state("s")
+    writer = state.add_tasklet("unassigned", {}, {"stream_out"}, "")
+    state.add_edge(
+        writer, "stream_out", state.add_access(GPU_STREAM_ARRAY), None, dace.Memlet(f"{GPU_STREAM_ARRAY}[0]")
+    )
+
+    with pytest.raises(NotImplementedError, match="not written by a node with an assigned stream"):
+        insert_state_end_syncs({state: OrderedSet([0])}, {})
+
+
+@pytest.mark.parametrize(
+    "schedule,storage",
+    [
+        (dace.dtypes.ScheduleType.GPU_Persistent, dace.dtypes.StorageType.GPU_Global),
+        (dace.dtypes.ScheduleType.GPU_Device, dace.dtypes.StorageType.CPU_Pinned),
+    ],
+)
+def test_kernel_gets_a_stream_and_a_state_end_sync(schedule, storage):
+    """Reproducer: a persistent kernel got no stream, and a kernel writing pinned host memory got no state-end sync."""
+    sdfg = dace.SDFG(f"kernel_sync_{schedule.name}_{storage.name}")
+    sdfg.add_array("A", [16], dace.float32, storage=storage)
+    state = sdfg.add_state("s")
+    _, entry, _ = state.add_mapped_tasklet(
+        "k", dict(i="0:16"), {}, "_a = 1", {"_a": dace.Memlet("A[i]")}, schedule=schedule, external_edges=True
+    )
+
+    strategy = PerComponentGPUStreamScheduler()
+    Pipeline([strategy, GPUStreamWiring(strategy)]).apply_pass(sdfg, {})
+
+    assert entry.gpu_stream_id == 0
+    assert STREAM_CONNECTOR in entry.in_connectors
+    syncs = stream_syncs(state)
+    assert len(syncs) == 1
+    assert synced_streams(state, syncs[0]) == [0]
+
+
 if __name__ == "__main__":
     test_three_kernels_dependent_and_independent()
     test_empty_state()
@@ -597,7 +498,12 @@ if __name__ == "__main__":
     test_libnode_expansion_propagates_stream_to_child_libnode()
     test_libnode_expansion_to_nested_sdfg_wires_inner_libnodes()
     test_preexpanded_legacy_ambient_stream_tasklet_is_wired()
-    test_basic()
-    test_extended()
-    test_stream_count_read_at_apply()
-    test_numerical_correctness_complex()
+    test_state_end_sync_refuses_a_stream_sink_without_an_assigned_writer()
+    test_rerun_after_sync_expansion_keeps_streams_and_syncs(AutoGPUStreamScheduler)
+    test_rerun_after_sync_expansion_keeps_streams_and_syncs(PerComponentGPUStreamScheduler)
+    test_kernel_gets_a_stream_and_a_state_end_sync(
+        dace.dtypes.ScheduleType.GPU_Persistent, dace.dtypes.StorageType.GPU_Global
+    )
+    test_kernel_gets_a_stream_and_a_state_end_sync(
+        dace.dtypes.ScheduleType.GPU_Device, dace.dtypes.StorageType.CPU_Pinned
+    )

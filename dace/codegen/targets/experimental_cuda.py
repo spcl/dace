@@ -58,7 +58,6 @@ from dace.frontend import operations
 from dace.libraries.standard.helper import (
     CURRENT_STREAM_NAME,
     EXPERIMENTAL_GPU_SCHEDULES,
-    GPU_KERNEL_ACCESSIBLE_STORAGES,
     GPU_RESIDENT_STORAGES,
 )
 from dace.libraries.standard.nodes.compute_persistent_kernel_range import persistent_blocks_name, sizing_code
@@ -153,7 +152,7 @@ class ExperimentalCUDACodeGen(TargetCodeGenerator):
         self._dispatcher.register_node_dispatcher(self, self.node_dispatch_predicate)
         self._dispatcher.register_state_dispatcher(self, self.state_dispatch_predicate)
 
-        gpu_storage = GPU_KERNEL_ACCESSIBLE_STORAGES
+        gpu_storage = dtypes.GPU_KERNEL_ACCESSIBLE_STORAGES
         self._dispatcher.register_array_dispatcher(gpu_storage, self)
         self._dispatcher.register_array_dispatcher(dtypes.StorageType.CPU_Pinned, self)
         for storage in gpu_storage:

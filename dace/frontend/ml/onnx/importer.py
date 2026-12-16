@@ -101,7 +101,7 @@ from dace.libraries.onnx.schema import ONNXParameterType
 
 # ``GPU_RESIDENT_STORAGES`` ({GPU_Global, GPU_Shared}) lives in the standard-library helper,
 # not in ``dace.dtypes``. ``dtypes.GPU_STORAGES`` is a narrower set ({GPU_Shared}) and
-# ``helper.GPU_KERNEL_ACCESSIBLE_STORAGES`` additionally includes host CPU_Pinned, so neither
+# ``dtypes.GPU_KERNEL_ACCESSIBLE_STORAGES`` additionally includes host CPU_Pinned, so neither
 # is a substitute for deciding whether data is device-resident.
 from dace.libraries.standard.helper import GPU_RESIDENT_STORAGES
 from dace.sdfg import utils as sdfg_utils

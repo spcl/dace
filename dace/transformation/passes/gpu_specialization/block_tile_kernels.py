@@ -44,7 +44,7 @@ from dace.transformation import helpers as xfh
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation.dataflow.warp_tiling import WarpTiling
 from dace.transformation.passes.canonicalize.annotate_loop_kinds import parallel_hint
-from dace.transformation.passes.gpu_specialization.helpers.gpu_helpers import block_states
+from dace.transformation.passes.gpu_specialization.gpu_stream_scheduling import block_states
 from dace.transformation.passes.length_one_array_scalar_conversion import control_flow_reads
 from dace.transformation.passes.lower_dynamic_thread_block_maps import scope_has_dynamic_map
 from dace.transformation.passes.minimize_access_strides import (

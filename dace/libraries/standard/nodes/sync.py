@@ -35,7 +35,7 @@ class SyncScope(enum.Enum):
 #: The in-connector of a stream barrier on one stream, and the prefix of each in-connector of one on several streams
 STREAM_CONNECTOR = "__stream"
 #: The type of :data:`STREAM_CONNECTOR`
-GPU_STREAM = dtypes.opaque("gpuStream_t")
+GPU_STREAM = dtypes.gpuStream_t
 
 
 def sync_code(scope: SyncScope, backend: str, mask: str | None = None, stream: str = "nullptr") -> str:
@@ -103,7 +103,7 @@ class Sync(nodes.LibraryNode):
             raise ValueError(f"Sync {self.name}: a {self.scope.value} barrier takes the in-connectors {expected}")
 
 
-def expand_sync(node: Sync, state: dace.SDFGState, backend: str) -> nodes.Tasklet:
+def _expand(node: Sync, state: dace.SDFGState, backend: str) -> nodes.Tasklet:
     streams = sorted({e.dst_conn for e in state.in_edges(node) if e.dst_conn is not None}) or ["nullptr"]
     tasklet = nodes.Tasklet(
         node.name,
@@ -122,7 +122,7 @@ class ExpandCUDA(ExpandTransformation):
 
     @staticmethod
     def expansion(node: Sync, parent_state: dace.SDFGState, parent_sdfg: dace.SDFG) -> nodes.Tasklet:
-        return expand_sync(node, parent_state, "cuda")
+        return _expand(node, parent_state, "cuda")
 
 
 @library.register_expansion(Sync, "HIP")
@@ -131,7 +131,7 @@ class ExpandHIP(ExpandTransformation):
 
     @staticmethod
     def expansion(node: Sync, parent_state: dace.SDFGState, parent_sdfg: dace.SDFG) -> nodes.Tasklet:
-        return expand_sync(node, parent_state, "hip")
+        return _expand(node, parent_state, "hip")
 
 
 @library.register_expansion(Sync, "Auto")
@@ -146,7 +146,7 @@ class ExpandAuto(ExpandTransformation):
         in_team = enclosing_cpu_parallel_schedule(parent_sdfg, parent_state, node) == dtypes.ScheduleType.CPU_Persistent
         if in_team and not is_devicelevel_gpu(parent_sdfg, parent_state, node):
             return ExpandOpenMP.delegate(node, parent_state, parent_sdfg)
-        return expand_sync(node, parent_state, get_gpu_backend())
+        return _expand(node, parent_state, get_gpu_backend())
 
 
 def is_grid_barrier(node: nodes.Node) -> bool:

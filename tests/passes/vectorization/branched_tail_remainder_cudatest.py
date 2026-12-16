@@ -604,9 +604,7 @@ def test_branched_tail_where_literal_arm_bitexact():
             exp = np.zeros(n, np.float16)
             exp[1 : n - 1] = np.where(A[1 : n - 1] > 0, np.float16(0.0), A[1 : n - 1])
             assert got.dtype == np.float16
-            assert np.array_equal(got.view(np.uint16), exp.view(np.uint16)), (
-                f"N={n}: not bit-exact vs numpy fp16"
-            )
+            assert np.array_equal(got.view(np.uint16), exp.view(np.uint16)), f"N={n}: not bit-exact vs numpy fp16"
 
     work()
 

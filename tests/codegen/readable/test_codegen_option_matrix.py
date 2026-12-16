@@ -222,7 +222,9 @@ def test_readonly_scalar_arg_binds_by_reference() -> None:
 def test_index_helpers_are_int64_constexpr() -> None:
     """Every ``<array>_idx`` helper computes in ``int64_t`` and is ``static DACE_HDFI constexpr``."""
     helpers = [
-        line for line in cpp_text("nv_index_helpers").splitlines() if "_idx(" in line and "return" in line and "{" in line
+        line
+        for line in cpp_text("nv_index_helpers").splitlines()
+        if "_idx(" in line and "return" in line and "{" in line
     ]
     assert helpers
     for line in helpers:
