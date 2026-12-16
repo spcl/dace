@@ -23,8 +23,8 @@ from dace.utils import prod
 
 
 def device_implementation(libnode: nodes.LibraryNode, state: dace.SDFGState) -> str | None:
-    """The first implementation of ``libnode`` (wired in ``state``) in the GPU fast-library priority other than
-    ``pure`` that supports it, if any."""
+    """The first implementation of ``libnode`` (wired in ``state``) in the GPU fast-library priority that supports
+    it. ``pure`` closes the priority and maps over device operands on the device, so it is chosen, not a default."""
     from dace.transformation.auto.auto_optimize import find_fast_library  # Avoid import loop
 
     priority = find_fast_library(dace.dtypes.DeviceType.GPU)
@@ -32,8 +32,7 @@ def device_implementation(libnode: nodes.LibraryNode, state: dace.SDFGState) -> 
         (
             impl
             for impl in priority
-            if impl != "pure"
-            and impl in libnode.implementations
+            if impl in libnode.implementations
             and libnode.implementations[impl].unsupported(libnode, state, state.sdfg) is None
         ),
         None,

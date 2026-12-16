@@ -70,7 +70,11 @@ def test_ttgt_on_device_operands_calls_the_vendor_gemm():
 
 def test_ttgt_on_device_operands_transposes_with_a_device_library():
     """The transposes TTGT creates for inner contraction axes and an output permutation are past implementation
-    selection too: on device operands they take the device implementation, not ``pure``."""
+    selection too: on device operands they take the first device implementation that supports them. The tiled
+    ``CUDA`` kernel refuses a rank-3 permutation, so without a tensor library the chosen one is ``pure``, whose map
+    is a device map on device operands."""
+    # Reproducer: 9d6cc88d4d
+
     sdfg = dace.SDFG("ttgt_device_transposes")
     gpu = dtypes.StorageType.GPU_Global
     sdfg.add_array("A", [4, 3, 5], dace.float64, storage=gpu)
@@ -85,7 +89,7 @@ def test_ttgt_on_device_operands_transposes_with_a_device_library():
     state.add_edge(node, "_out_tensor", state.add_write("C"), None, dace.Memlet("C[0:6, 0:3]"))
     with dace.config.set_temporary("compiler", "cuda", "backend", value="hip"):
         node.expand(state)
-        tensor = "hipTENSOR" if hiptensor.hipTensor.is_installed() else "CUDA"
+        tensor = "hipTENSOR" if hiptensor.hipTensor.is_installed() else "pure"
     tensors = [n for n, _ in sdfg.all_nodes_recursive() if isinstance(n, TensorTranspose)]
     # The rank-2 output permutation is a plain matrix transpose
     matrices = [n for n, _ in sdfg.all_nodes_recursive() if isinstance(n, Transpose)]
