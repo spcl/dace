@@ -2516,15 +2516,16 @@ class SDFG(ControlFlowRegion):
                 return
             # Scope-bound and edge-assigned names are not SDFG symbols
             scoped = scope_bound_names(sdfg) | interstate_bound_names(sdfg) | bound_names
-            # Undeclared shape symbols get the default type
+            # An undeclared shape symbol takes the dtype of its symbol object (the default for a bare name)
             for sym in new:
                 if sym.name in scoped:
                     continue
-                warnings.warn(
-                    f'Symbol "{sym.name}" of data descriptor "{name}" is not declared, so it gets the default type '
-                    f"{symbolic.DEFAULT_SYMBOL_TYPE}; declare it with add_symbol first."
-                )
-                sdfg.add_symbol(sym.name, symbolic.DEFAULT_SYMBOL_TYPE)
+                if sym.declaration.dtype == symbolic.DEFAULT_SYMBOL_TYPE:
+                    warnings.warn(
+                        f'Symbol "{sym.name}" of data descriptor "{name}" is not declared, so it gets the default type '
+                        f"{symbolic.DEFAULT_SYMBOL_TYPE}; declare it with add_symbol first."
+                    )
+                sdfg.add_symbol(sym.name, sym.declaration.dtype)
                 sdfg.symbol_repo.shape_declared.add(sym.name)
 
         # Add the data descriptor to the SDFG and all symbols that are not yet known.

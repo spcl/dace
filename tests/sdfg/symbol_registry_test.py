@@ -264,16 +264,20 @@ def test_removed_symbol_is_no_longer_shape_declared():
     assert "i" not in sdfg.symbols
 
 
-def test_an_undeclared_shape_symbol_gets_the_default_type_and_a_warning():
-    """Only a declaration gives a dtype: the object in a shape may be any symbol of its name."""
+def test_an_undeclared_bare_shape_symbol_gets_the_default_type_and_a_warning():
+    """A shape symbol with no declaration and no dtype on its object falls back to the default, with a warning."""
     sdfg = dace.SDFG("shape_symbol_dtype")
     with pytest.warns(UserWarning, match='"L" of data descriptor "A" is not declared.*add_symbol'):
-        sdfg.add_array("A", [dace.symbol("L", dace.int64)], dace.float64)
+        sdfg.add_array("A", [dace.symbol("L")], dace.float64)
     assert sdfg.symbols["L"] == symbolic.DEFAULT_SYMBOL_TYPE
 
 
-def test_an_earlier_expression_does_not_type_a_shape_symbol():
-    """A shape symbol's type comes from its declaration, not from an earlier expression."""
+def test_only_a_declaration_overrides_an_earlier_expression_of_a_shape_symbol():
+    """SymPy's cache may hand back an earlier expression whose symbol object has another dtype.
+
+    A declaration wins over it. Without one, the shape symbol takes the dtype of the object the
+    expression holds, which is the earlier one.
+    """
     first = dace.symbol("Nhist", dace.int32)
     assert 2 * first == 2 * first
     declared = dace.SDFG("declared_extent")
@@ -283,7 +287,7 @@ def test_an_earlier_expression_does_not_type_a_shape_symbol():
     undeclared = dace.SDFG("undeclared_extent")
     with pytest.warns(UserWarning, match="add_symbol"):
         undeclared.add_array("A", [2 * dace.symbol("Nhist", dace.int64)], dace.float64)
-    assert undeclared.symbols["Nhist"] == symbolic.DEFAULT_SYMBOL_TYPE
+    assert undeclared.symbols["Nhist"] == dace.int32
 
 
 def test_replacing_by_expression_keeps_declared_types_and_declares_no_scope_names():
@@ -437,6 +441,15 @@ def test_a_rounding_of_a_float_or_a_fraction_stays():
     assert sdfg.arrays["tmp"].shape[0].has(sympy.ceiling)
 
 
+# Reproducer: an undeclared shape symbol was declared int32 whatever the dtype of its symbol object
+def test_an_undeclared_shape_symbol_takes_the_dtype_of_its_object():
+    sdfg = dace.SDFG("shape_symbol_object_dtype")
+    sdfg.add_array("A", [dace.symbol("N", dace.int64)], dace.float64)
+    sdfg.add_array("B", ["M"], dace.float64)
+    assert sdfg.symbols["N"] == dace.int64
+    assert sdfg.symbols["M"] == symbolic.DEFAULT_SYMBOL_TYPE
+
+
 if __name__ == "__main__":
     test_loop_variable_cannot_be_added_as_symbol()
     test_scope_takes_over_a_symbol_a_shape_declared()
@@ -462,8 +475,8 @@ if __name__ == "__main__":
     test_sdfg_without_facts_serializes_no_fact_keys()
     test_validation_rejects_facts_on_undeclared_symbols()
     test_removed_symbol_is_no_longer_shape_declared()
-    test_an_undeclared_shape_symbol_gets_the_default_type_and_a_warning()
-    test_an_earlier_expression_does_not_type_a_shape_symbol()
+    test_an_undeclared_bare_shape_symbol_gets_the_default_type_and_a_warning()
+    test_only_a_declaration_overrides_an_earlier_expression_of_a_shape_symbol()
     test_replacing_by_expression_keeps_declared_types_and_declares_no_scope_names()
     test_type_inference_takes_the_declared_type_of_a_symbol()
     test_swapping_two_names_keeps_both()
@@ -476,3 +489,4 @@ if __name__ == "__main__":
     test_arglist_passes_a_scalar_argument_a_shape_names()
     test_a_rounding_folds_once_substitution_leaves_an_integer()
     test_a_rounding_of_a_float_or_a_fraction_stays()
+    test_an_undeclared_shape_symbol_takes_the_dtype_of_its_object()
