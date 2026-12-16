@@ -48,8 +48,6 @@ from dace.transformation.passes.cpu_specialization import range_privatize_scatte
 from dace.transformation.passes.privatize_scatter_reduction import accumulator_scales_with_map
 
 if TYPE_CHECKING:
-    from dace.codegen.targets.cuda import CUDACodeGen
-    from dace.codegen.targets.experimental_cuda import ExperimentalCUDACodeGen
     from dace.codegen.targets.framecode import DaCeCodeGenerator
 
 
@@ -93,7 +91,7 @@ def register_array_on_stack(sdfg: SDFG, nodedesc: data.Data, arrsize, lifetime, 
     """Whether a register array is declared on the stack rather than allocated on the heap. Under
     ``StorageType.Register(force=True)`` every size is, a symbolic one as a variable-length array; otherwise a
     constant size is up to ``compiler.max_stack_array_size`` bytes and a symbolic one never is. A VLA dies with
-    its block, so a lifetime that outlives the block keeps the heap; a split declare/allocate is no VLA either:
+    its block, so a lifetime that outlives the block keeps the heap, and so does a split declare/allocate:
     ``declare_array`` has already emitted the pointer at SDFG scope, and a VLA would shadow it. Allocation and
     deallocation both ask here so they cannot disagree.
     """
@@ -1113,7 +1111,7 @@ class CPUCodeGen(TargetCodeGenerator):
         self._frame = frame_codegen
         self._dispatcher: TargetDispatcher = frame_codegen.dispatcher
         #: The generator whose file the emitted code lands in: this one, or a GPU generator that delegates here.
-        self.calling_codegen: CPUCodeGen | CUDACodeGen | ExperimentalCUDACodeGen = self
+        self.calling_codegen = self
         #: Per-SDFG "may be written" sets, for :meth:`standalone_readonly`. Keyed by id because a
         #: descriptor set is asked for once per pointer connector and the walk behind it is not free.
         self._standalone_mutated: dict[int, set[str]] = {}
@@ -1215,7 +1213,7 @@ class CPUCodeGen(TargetCodeGenerator):
         return options
 
     def get_generated_codeobjects(self):
-        # The CPU target generates inline code: everything lands in the frame's .cpp.
+        # CPU target generates inline code
         return []
 
     @property
@@ -1247,7 +1245,7 @@ class CPUCodeGen(TargetCodeGenerator):
         self,
         sdfg: SDFG,
         cfg: ControlFlowRegion,
-        dfg: StateSubgraphView,
+        dfg: ScopeSubgraphView,
         state_id: int,
         node: nodes.Node,
         function_stream: CodeIOStream,
@@ -1268,11 +1266,12 @@ class CPUCodeGen(TargetCodeGenerator):
         self._locals.clear_scope(self._ldepth + 1)
 
     def _viewed_data_is_const(self, sdfg: SDFG, viewed_dnode: nodes.AccessNode) -> bool:
-        """Whether the data viewed by a ``View`` is already declared ``const`` in the emitted code.
+        """Whether the viewed data is already declared ``const``. It is allocated before the view,
+        so its registered ctype is available.
 
-        A view aliasing ``const`` data must itself be ``const`` (mirroring its parent). The viewed
-        node is allocated before the view (see :meth:`allocate_view`), so its registered ctype is
-        available -- a leading ``const`` qualifier is the signal.
+        :param sdfg: The SDFG owning the descriptors.
+        :param viewed_dnode: The access node the view aliases.
+        :return: True if the viewed data is emitted as pointer-to-const.
         """
         for key in (self.ptr(viewed_dnode.data, viewed_dnode.desc(sdfg), sdfg), viewed_dnode.data):
             try:
@@ -1286,7 +1285,7 @@ class CPUCodeGen(TargetCodeGenerator):
         self,
         sdfg: SDFG,
         cfg: ControlFlowRegion,
-        dfg: StateSubgraphView,
+        dfg: SDFGState,
         state_id: int,
         node: nodes.AccessNode,
         global_stream: CodeIOStream,
@@ -1332,15 +1331,9 @@ class CPUCodeGen(TargetCodeGenerator):
             if memlet.subset is None:
                 memlet.subset = subsets.Range.from_array(viewed_dnode.desc(sdfg))
 
-        # Emit memlet as a reference and register defined variable. A view must mirror the const
-        # qualifier of the data it views: a ``const`` parent (e.g. a read-only nested-SDFG argument)
-        # cannot be aliased by a non-const ``T*`` view (an illegal ``const T* -> T*`` conversion), so
-        # the view is emitted pointer-to-const too. A non-const parent must keep non-const views --
-        # the view edge's read/write *direction* does not imply the view's contents are never written
-        # (reinterpret / same-name views are read-direction yet written), so const-ness is keyed off
-        # the parent, not the direction. ``_mutated_descriptors`` guarantees a const parent is never
-        # written through any view, so mirroring is always sound. A standalone entry signature gets
-        # its ``const`` after generation, so an unwritten entry array is asked about directly.
+        # A view mirrors its parent's const qualifier: a non-const view of const data is an illegal
+        # ``const T* -> T*`` conversion. Keyed off the parent, not the view edge's direction.
+        # A standalone entry array nothing writes is const too.
         const_view = not isinstance(
             sdfg.arrays[viewed_dnode.data], (data.Structure, data.ContainerArray, data.ContainerView)
         ) and (self._viewed_data_is_const(sdfg, viewed_dnode) or self.standalone_readonly(sdfg, viewed_dnode.data))
@@ -1406,7 +1399,7 @@ class CPUCodeGen(TargetCodeGenerator):
         self,
         sdfg: SDFG,
         cfg: ControlFlowRegion,
-        dfg: StateSubgraphView,
+        dfg: SDFGState,
         state_id: int,
         node: nodes.AccessNode,
         global_stream: CodeIOStream,
@@ -1847,11 +1840,11 @@ class CPUCodeGen(TargetCodeGenerator):
         self,
         sdfg: SDFG,
         cfg: ControlFlowRegion,
-        dfg: StateSubgraphView,
+        dfg: ScopeSubgraphView,
         state_id: int,
         src_node: nodes.Tasklet | nodes.AccessNode,
         dst_node: nodes.Tasklet | nodes.AccessNode,
-        edge: MultiConnectorEdge[mmlt.Memlet],
+        edge: tuple[nodes.Node, str | None, nodes.Node, str | None, mmlt.Memlet],
         function_stream: CodeIOStream,
         callsite_stream: CodeIOStream,
     ) -> None:
@@ -1905,7 +1898,7 @@ class CPUCodeGen(TargetCodeGenerator):
         dst_node: nodes.Node,
         dst_storage: dtypes.StorageType,
         dst_schedule: dtypes.ScheduleType,
-        edge: MultiConnectorEdge[mmlt.Memlet],
+        edge: tuple[nodes.Node, str | None, nodes.Node, str | None, mmlt.Memlet],
         dfg: StateSubgraphView,
         stream: CodeIOStream,
     ) -> None:
@@ -2733,7 +2726,7 @@ class CPUCodeGen(TargetCodeGenerator):
                 dims = memlet.subset.data_dims()
 
         else:
-            raise RuntimeError('Memlet type "%s" not implemented' % memlet.subset)
+            raise RuntimeError(f'Memlet type "{memlet.subset}" not implemented')
 
         # If there is a type mismatch, cast pointer (used in vector
         # packing/unpacking)
@@ -3060,7 +3053,7 @@ class CPUCodeGen(TargetCodeGenerator):
         callsite_stream.write(after_memlets_stream.getvalue())
 
         # Instrumentation: Pre-tasklet
-        instr = self._dispatcher.instrumentation.get(tasklet_instrumentation(node, state_dfg))
+        instr = self._dispatcher.instrumentation[node.instrument]
         if instr is not None:
             instr.on_node_begin(sdfg, cfg, state_dfg, node, outer_stream_begin, inner_stream, function_stream)
 
@@ -3628,8 +3621,8 @@ class CPUCodeGen(TargetCodeGenerator):
 
         if inline:
             callsite_stream.write("{", cfg, state_id, node)
-            for atype, aname, argval in memlet_references:
-                callsite_stream.write("%s %s = %s;" % (atype, aname, argval), cfg, state_id, node)
+            for ref in memlet_references:
+                callsite_stream.write("{} {} = {};".format(*ref), cfg, state_id, node)
             # Emit symbol mappings
             # We first emit variables of the form __dacesym_X = Y to avoid
             # overriding symbolic expressions when the symbol names match
@@ -5489,14 +5482,6 @@ class CPUCodeGen(TargetCodeGenerator):
 def is_gpu_stream_access(node: nodes.Node, state: SDFGState) -> bool:
     """An access node of a ``gpuStream_t`` array: it assigns streams to kernels and moves no data."""
     return isinstance(node, nodes.AccessNode) and node.desc(state).dtype == dtypes.gpuStream_t
-
-
-def tasklet_instrumentation(node: nodes.Tasklet, state: SDFGState) -> dtypes.InstrumentationType:
-    """The node's instrumentation, else its state's: library expansions (a copy's ``cudaMemcpyAsync``
-    tasklet) carry no instrumentation of their own."""
-    if node.instrument == dtypes.InstrumentationType.No_Instrumentation:
-        return state.instrument
-    return node.instrument
 
 
 def hands_on_unchanged(
