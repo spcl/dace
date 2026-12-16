@@ -386,9 +386,14 @@ def test_a_body_that_accumulates_outside_the_inner_map_keeps_one_thread_per_iter
 
 # Reproducer: VT's cfl_clipping level kernel walked every column of its level in one thread
 def test_a_maximum_folded_outside_the_inner_maps_still_tiles_the_kernel():
-    """``vmax = max(vmax, row max)`` once per lane is once: a max (min, and, or) is idempotent."""
+    """``vmax = max(vmax, row max)`` once per lane is once: a max (min, and, or) is idempotent. The offload splits the
+    level kernel into one kernel over (levels, columns) per column loop, and each of them tiles."""
     sdfg = canonical_gpu(clip_levels)
-    assert len(maps_by_schedule(sdfg, dtypes.ScheduleType.GPU_ThreadBlock)) == 1
+    level_column_kernels = [
+        entry for entry in maps_by_schedule(sdfg, dtypes.ScheduleType.GPU_Device) if len(entry.map.params) == 2
+    ]
+    assert len(level_column_kernels) == 2
+    assert len(maps_by_schedule(sdfg, dtypes.ScheduleType.GPU_ThreadBlock)) == 2
 
 
 @pytest.mark.gpu
