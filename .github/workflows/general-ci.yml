@@ -198,6 +198,9 @@ jobs:
       run: |
         ulimit -s 65536
         export NOSTATUSBAR=1
+        # The e2e children run test scripts by path; the editable install exposes only dace_fortran, so put the
+        # checkout root on the path for their `tests.*` imports.
+        export PYTHONPATH="$RUNNER_TEMP/dace-fortran${PYTHONPATH:+:$PYTHONPATH}"
         cd "$RUNNER_TEMP/dace-fortran"
         if [ "${{ matrix.suite }}" = "cloudsc" ]; then
           python -m pytest -m e2e --tb=short --durations=10 tests/e2e/test_cloudsc.py
