@@ -255,7 +255,7 @@ class FactsAnalysis(SymbolResolver):
         # changes what it reads
         assigned = self.assignment_facts(block)
         rebound = (
-            self.changes(block).union(*(bound.keys() for owner, bound, _ in scopes if isinstance(owner, nd.Node)))
+            self.changes(block).union(*(scope[1].keys() for scope in scopes if isinstance(scope[0], nd.Node)))
             if assigned
             else frozenset()
         )
