@@ -119,10 +119,9 @@ def test_symbolic_extent_stays_parallel():
 def test_a_symbolic_map_enters_a_team_only_when_its_runtime_extent_pays_for_one():
     """A symbolic extent is not necessarily large. Preserve the parallel map for large inputs, but let small inputs
     take OpenMP's serial path instead of choosing one of those costs statically."""
-    with dace.config.set_temporary("compiler", "cpu", "parallel_min_work_per_region", value=256):
-        sdfg = one_map_sdfg("symbolic_runtime_guard", [N], ["0:N"], loop_end=N)
-        DecideCpuParallelAxes().apply_pass(sdfg, {})
-        code = "\n".join(obj.clean_code for obj in sdfg.generate_code() if obj.language == "cpp")
+    sdfg = one_map_sdfg("symbolic_runtime_guard", [N], ["0:N"], loop_end=N)
+    DecideCpuParallelAxes().apply_pass(sdfg, {})
+    code = "\n".join(obj.clean_code for obj in sdfg.generate_code() if obj.language == "cpp")
     pragma = next(line.strip() for line in code.splitlines() if line.strip().startswith("#pragma omp parallel for"))
     assert re.search(r"\bif\(", pragma), pragma
 
@@ -157,19 +156,9 @@ def test_the_work_guard_counts_every_sequential_map_of_the_body():
         outer_exit.add_in_connector(f"IN_a_{name}")
         outer_exit.add_out_connector(f"OUT_a_{name}")
         state.add_edge(outer_exit, f"OUT_a_{name}", write, None, dace.Memlet("a[0:N, 0:M]"))
-    with dace.config.set_temporary("compiler", "cpu", "parallel_min_work_per_region", value=256):
-        DecideCpuParallelAxes().apply_pass(sdfg, {})
+    DecideCpuParallelAxes().apply_pass(sdfg, {})
     guard = str(outer_entry.map.omp_parallel_if)
     assert "M" in guard, guard
-
-
-def test_runtime_guard_threshold_zero_disables_the_guard():
-    with dace.config.set_temporary("compiler", "cpu", "parallel_min_work_per_region", value=0):
-        sdfg = one_map_sdfg("symbolic_runtime_guard_disabled", [N], ["0:N"])
-        DecideCpuParallelAxes().apply_pass(sdfg, {})
-    entry = next(n for n, parent in sdfg.all_nodes_recursive() if isinstance(n, nodes.MapEntry))
-    assert entry.map.schedule == dtypes.ScheduleType.CPU_Multicore
-    assert entry.map.omp_parallel_if is None
 
 
 # Reproducer: canonicalize: fix untile test assertion, and sequentialize only provably-small top-level maps (1981aec775)
@@ -1075,7 +1064,6 @@ if __name__ == "__main__":
     test_symbolic_extent_stays_parallel()
     test_a_symbolic_map_enters_a_team_only_when_its_runtime_extent_pays_for_one()
     test_the_work_guard_counts_every_sequential_map_of_the_body()
-    test_runtime_guard_threshold_zero_disables_the_guard()
     test_map_re_entered_by_symbolic_loop_stays_parallel()
     for in_loop in [True, False]:
         test_a_data_segment_map_in_a_sequential_loop_goes_sequential(in_loop)
@@ -1094,7 +1082,6 @@ if __name__ == "__main__":
     test_provably_short_loop_is_not_re_entry()
     test_nested_parallel_map_is_always_sequentialized()
     test_nested_parallel_canonical_form_is_valid()
-    test_runtime_guard_threshold_zero_disables_the_guard()
     test_library_node_in_long_loop_stays_parallel()
     test_library_node_over_a_data_segment_in_a_loop_goes_sequential()
     test_library_node_over_a_data_segment_of_wide_rows_stays_parallel()

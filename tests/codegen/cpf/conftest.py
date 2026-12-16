@@ -40,6 +40,7 @@ from dace.libraries.standard.nodes import Scan
 from dace.libraries.standard.nodes.scan import ScanOp
 from dace.transformation.passes.canonicalize.finalize import finalize_for_target, offload_to_gpu
 from dace.transformation.passes.canonicalize.pipeline import canonicalize
+from dace.transformation.passes.gpu_specialization.gpu_specialization_pipeline import GPUSpecializationOptions
 
 #: C++ standard CPF output is emitted against. DaCe is >= C++20 everywhere.
 CXX_STANDARD = "c++20"
@@ -311,7 +312,13 @@ def canonical_gpu_sdfg(program: Any, name: str) -> dace.SDFG:
     return sdfg
 
 
-def render_gpu(program: Any, name: str, language: str = "hip", signature: EntrySignature | None = None) -> Rendering:
+def render_gpu(
+    program: Any,
+    name: str,
+    language: str = "hip",
+    signature: EntrySignature | None = None,
+    gpu: GPUSpecializationOptions = GPUSpecializationOptions(),
+) -> Rendering:
     """The rendering of a ``@dace.program`` taken through the GPU pipeline, as ``language``.
 
     The pipeline is the documented order and all three steps matter here: ``canonicalize`` leaves
@@ -321,7 +328,7 @@ def render_gpu(program: Any, name: str, language: str = "hip", signature: EntryS
     """
     sdfg = canonical_gpu_sdfg(program, name)
     offload_to_gpu(sdfg)
-    finalize_for_target(sdfg, "gpu", validate=True)
+    finalize_for_target(sdfg, "gpu", validate=True, gpu=gpu)
     return render(sdfg, language=language, signature=signature)
 
 

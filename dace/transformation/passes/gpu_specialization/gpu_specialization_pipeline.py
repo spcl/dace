@@ -3,8 +3,9 @@
 codegen; :func:`gpu_specialize_offloaded` resolves the device schedules of an offloaded graph
 (``finalize_for_target('gpu')`` calls it)."""
 
+import dataclasses
+
 from dace import SDFG
-from dace.config import Config
 from dace.sdfg import nodes
 from dace.transformation.pass_pipeline import Pipeline
 from dace.transformation.passes.canonicalize.guards import hoist_invariant_guards
@@ -23,7 +24,7 @@ from dace.transformation.passes.gpu_specialization.codegen_preprocess_passes imp
 from dace.transformation.passes.gpu_specialization.column_lane_kernels import ColumnLaneKernels
 from dace.transformation.passes.gpu_specialization.contiguous_axis_to_threads import ContiguousAxisToThreads
 from dace.transformation.passes.gpu_specialization.dynamic_row_kernels import DynamicRowKernels
-from dace.transformation.passes.gpu_specialization.gpu_stream_scheduling import configured_stream_scheduler
+from dace.transformation.passes.gpu_specialization.gpu_stream_scheduling import AutoGPUStreamScheduler
 from dace.transformation.passes.gpu_specialization.gpu_stream_wiring import GPUStreamWiring
 from dace.transformation.passes.gpu_specialization.grid_stride_kernels import GridStrideKernels
 from dace.transformation.passes.gpu_specialization.kernel_loops_to_threads import KernelLoopsToThreads
@@ -36,14 +37,28 @@ from dace.transformation.passes.gpu_specialization.sequentialize_nested_device_s
 from dace.transformation.passes.gpu_specialization.tile_kernels_coalesced import TileKernelsCoalesced
 from dace.transformation.passes.insert_async_waits import InsertAsyncWaits
 from dace.transformation.passes.insert_explicit_copies import InsertExplicitCopies
-from dace.transformation.passes.insert_memory_engine_bulk_copies import InsertMemoryEngineBulkCopies
 from dace.transformation.passes.minimize_transients import MinimizeTransients
 from dace.transformation.passes.move_array_out_of_kernel import MoveArrayOutOfKernel
 from dace.transformation.passes.persistent_transients import MakeTransientsPersistent
 from dace.transformation.passes.scalar_promotion import PromoteScalarOutputsToArrays
 
 
-def gpu_specialize_offloaded(sdfg: SDFG) -> SDFG:
+@dataclasses.dataclass(frozen=True)
+class GPUSpecializationOptions:
+    """The choices of :func:`gpu_specialize_offloaded`.
+
+    :param auto_specialize: run ``AutoSpecializeKernels`` (each thread one 16-byte word of every unit-stride array).
+    :param coarsen_factor: points of an outer axis per thread of the coalesced thread block; 1 leaves the kernels
+                           untiled.
+    :param dynamic_maps: load-balance a row whose range is read from memory (CSR) at run time.
+    """
+
+    auto_specialize: bool = True
+    coarsen_factor: int = 4
+    dynamic_maps: bool = False
+
+
+def gpu_specialize_offloaded(sdfg: SDFG, options: GPUSpecializationOptions = GPUSpecializationOptions()) -> SDFG:
     """Resolve the device schedules of an offloaded ``sdfg``, in place.
 
     :param sdfg: An offloaded SDFG.
@@ -69,19 +84,19 @@ def gpu_specialize_offloaded(sdfg: SDFG) -> SDFG:
     # A column kernel (a level loop around maps over one column axis) runs a block per outer iteration, a lane per
     # column, before the general tiling below would stride its columns over a fixed block.
     ColumnLaneKernels().apply_pass(sdfg, {})
-    # A row whose range is read from memory (CSR) is load-balanced at run time when gpu_dynamic_maps is set.
-    DynamicRowKernels().apply_pass(sdfg, {})
+    # A row whose range is read from memory (CSR) is load-balanced at run time
+    if options.dynamic_maps:
+        DynamicRowKernels().apply_pass(sdfg, {})
     # What stays nested gets a block per outer iteration and its inner maps across the lanes, where
     # running the body once per lane is sound; the rest is pinned sequential below.
     BlockTileKernels().apply_pass(sdfg, {})
     SequentializeNestedDeviceScopes().apply_pass(sdfg, {})
     # Each thread one 16-byte word of every unit-stride array, before the thread blocks below are cut.
-    if Config.get("optimizer", "canonicalization", "gpu_auto_specialize"):
+    if options.auto_specialize:
         AutoSpecializeKernels().apply_pass(sdfg, {})
     # An explicit thread block along the coalesced axis, each thread several points of an outer axis.
-    factor = Config.get("optimizer", "canonicalization", "gpu_coarsen_factor")
-    if factor > 1:
-        TileKernelsCoalesced(factor=factor).apply_pass(sdfg, {})
+    if options.coarsen_factor > 1:
+        TileKernelsCoalesced(factor=options.coarsen_factor).apply_pass(sdfg, {})
     return sdfg
 
 
@@ -89,17 +104,12 @@ class GPUCodegenPreprocessPipeline(Pipeline):
     """Brings a root SDFG to the form the experimental CUDA codegen emits. Expects the dynamic thread-block and
     nested ``GPU_Device`` maps lowered."""
 
-    def __init__(self, memory_engine_copies: bool | None = None):
-        """
-        :param memory_engine_copies: run ``InsertMemoryEngineBulkCopies``; ``None`` reads
-                                     ``compiler.cuda.memory_engine_copies``.
-        """
+    def __init__(self):
         # Order requirements:
         #   * MakeTransientsPersistent and MinimizeTransients right after MoveArrayOutOfKernel, so the arrays hoisted
         #     out of kernels are among the device buffers they decide
-        #   * InsertMemoryEngineBulkCopies (optional) and InsertAsyncWaits after InsertExplicitCopies, which creates
-        #     the copy nodes, and before ExpandLibraryNodes and AddThreadBlockMaps: the memory engine rejects a copy
-        #     inside a thread-block map
+        #   * InsertAsyncWaits after InsertExplicitCopies, which creates the copy nodes, and before ExpandLibraryNodes and
+        #     AddThreadBlockMaps; memory engine copies are selected beforehand by the user (InsertMemoryEngineBulkCopies)
         #   * The configured stream scheduler (auto depends on SplitStateByGPUClass) and GPUStreamWiring right after
         #     InsertExplicitCopies; ExpandLibraryNodes after them carries each library node's stream onto its expansion
         #   * SequentialMegakernelBodies after ExpandLibraryNodes and before AddThreadBlockMaps: an expansion or the
@@ -113,12 +123,9 @@ class GPUCodegenPreprocessPipeline(Pipeline):
         #   * PrivatizeScatterPerBlock after GridStrideKernels and DemoteKernelInternalArraysToScalars: it
         #     grid-strides the kernels it privatizes, and only codegen addresses its buffers
         #   * ReinferConnectorTypes last
-        strategy = configured_stream_scheduler()
+        strategy = AutoGPUStreamScheduler()
         scalar_promotion = PromoteScalarOutputsToArrays()
         scalar_promotion.gpu = True
-        if memory_engine_copies is None:
-            memory_engine_copies = Config.get_bool("compiler", "cuda", "memory_engine_copies")
-        copy_selection = [InsertMemoryEngineBulkCopies(), InsertAsyncWaits()] if memory_engine_copies else []
         super().__init__(
             [
                 InferDefaultSchedulesAndStorages(),
@@ -127,7 +134,7 @@ class GPUCodegenPreprocessPipeline(Pipeline):
                 MakeTransientsPersistent(),
                 MinimizeTransients(),
                 InsertExplicitCopies(),
-                *copy_selection,
+                InsertAsyncWaits(),
                 strategy,
                 GPUStreamWiring(strategy),
                 ExpandLibraryNodes(),

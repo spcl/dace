@@ -265,30 +265,24 @@ def test_minimal_loop_over_map_hoists():
 def test_the_team_is_sized_to_the_work_one_trip_shares_out():
     """Every thread of the team joins the barrier after each trip's map, so a team of the machine's size around a
     short row costs more than the row: the region takes at most one thread per
-    ``compiler.cpu.parallel_min_work_per_thread`` iterations of the largest map a trip runs, decided at run time."""
-    with dace.config.set_temporary("compiler", "cpu", "parallel_min_work_per_thread", value=1024):
-        sdfg = loop_over_map_sdfg("sized_team")
-        assert HoistParallelRegion().apply_pass(sdfg, {}) == 1
-        (team,) = [
-            n
-            for n, _ in sdfg.all_nodes_recursive()
-            if isinstance(n, nd.MapEntry) and n.map.schedule == dtypes.ScheduleType.CPU_Persistent
-        ]
-        assert team.map.omp_team_work == sympy.Max(0, N) / 1024
-        code = "\n".join(obj.clean_code for obj in sdfg.generate_code())
+    ``PARALLEL_MIN_WORK_PER_THREAD`` iterations of the largest map a trip runs, decided at run time."""
+    sdfg = loop_over_map_sdfg("sized_team")
+    assert HoistParallelRegion().apply_pass(sdfg, {}) == 1
+    (team,) = [
+        n
+        for n, _ in sdfg.all_nodes_recursive()
+        if isinstance(n, nd.MapEntry) and n.map.schedule == dtypes.ScheduleType.CPU_Persistent
+    ]
+    assert team.map.omp_team_work == sympy.Max(0, N) / 1024
+    code = "\n".join(obj.clean_code for obj in sdfg.generate_code())
     assert "#pragma omp parallel num_threads(((Max(0, N) / 1024)) < 1 ? 1 : (" in code, code
-    with dace.config.set_temporary("compiler", "cpu", "parallel_min_work_per_thread", value=0):
-        sdfg = loop_over_map_sdfg("sized_team_unbounded")
-        assert HoistParallelRegion().apply_pass(sdfg, {}) == 1
-        code = "\n".join(obj.clean_code for obj in sdfg.generate_code())
-    assert "num_threads" not in code
 
 
 # Reproducer: QE addusxx_g without array facts shares out its few atoms with a whole G-vector loop inside each, and
 # the team took one thread per 1024 ATOMS -- one thread at every real atom count
 def test_the_team_counts_the_iterations_of_a_sequential_map_inside_the_shared_one():
     """``for it in 0:N { map i in 0:M { seq map k in 0:K: a[i, k] = 1.0 } }``: each shared iteration runs K inner
-    ones, so the team takes one thread per ``parallel_min_work_per_thread`` of the ``M * K`` iterations, not of M."""
+    ones, so the team takes one thread per ``PARALLEL_MIN_WORK_PER_THREAD`` of the ``M * K`` iterations, not of M."""
     M, K = dace.symbol("M"), dace.symbol("K")
     sdfg = dace.SDFG("sized_team_inner_map")
     sdfg.add_symbol("N", dace.int64)
@@ -304,8 +298,7 @@ def test_the_team_counts_the_iterations_of_a_sequential_map_inside_the_shared_on
     state.add_nedge(inner_entry, tasklet, dace.Memlet())
     state.add_memlet_path(tasklet, inner_exit, exit_, write, src_conn="out", memlet=dace.Memlet("a[i, k]"))
     sdfg.validate()
-    with dace.config.set_temporary("compiler", "cpu", "parallel_min_work_per_thread", value=1024):
-        assert HoistParallelRegion().apply_pass(sdfg, {}) == 1
+    assert HoistParallelRegion().apply_pass(sdfg, {}) == 1
     (team,) = [
         n
         for n, parent in sdfg.all_nodes_recursive()
@@ -349,12 +342,11 @@ def team_of(sdfg):
 # Reproducer: trmm's worksharing map over N columns holds a dot over a column slice, and the team took one thread per
 # 1024 COLUMNS -- one thread at N < 2048, 12 s where the machine finishes in under one
 def test_the_team_counts_the_elements_a_body_tasklet_reads_per_iteration():
-    """Each iteration reads K elements at once, so the team takes one thread per ``parallel_min_work_per_thread`` of
+    """Each iteration reads K elements at once, so the team takes one thread per ``PARALLEL_MIN_WORK_PER_THREAD`` of
     the ``M * K`` element reads, not of the M iterations."""
     M, K = dace.symbol("M"), dace.symbol("K")
     sdfg = column_dot_sdfg("sized_team_slice", "0")
-    with dace.config.set_temporary("compiler", "cpu", "parallel_min_work_per_thread", value=1024):
-        assert HoistParallelRegion().apply_pass(sdfg, {}) == 1
+    assert HoistParallelRegion().apply_pass(sdfg, {}) == 1
     assert team_of(sdfg).map.omp_team_work == sympy.Max(0, M * sympy.Max(1, K)) / 1024
 
 

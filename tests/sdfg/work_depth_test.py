@@ -661,34 +661,6 @@ def test_a_map_depth_stops_at_the_last_iteration_a_negative_step_reaches() -> No
     assert maximize_over_range(-i, i, 10, -1, -2) == 0
 
 
-@pytest.mark.parametrize("model,work,depth", [("unit", 2, 2), ("libm", 21, 14)])
-def test_an_exp_costs_its_libm_flops_only_under_the_libm_model(model: str, work: int, depth: int):
-    with dace.config.set_temporary("work_depth", "transcendental_cost", value=model):
-        assert (count_arithmetic_ops_code("y = exp(x) * b"), count_depth_code("y = exp(x) * b")) == (work, depth)
-
-
-def test_a_sine_map_costs_glibcs_reduced_path_per_element():
-    @dace.program
-    def sine(x: dace.float64[N], y: dace.float64[N]):
-        for i in dace.map[0:N]:
-            y[i] = np.sin(x[i])
-
-    sut = sine.to_sdfg()
-    w_d_map: dict[str, sp.Expr] = {}
-    with dace.config.set_temporary("work_depth", "transcendental_cost", value="libm"):
-        analyze_sdfg(sut, w_d_map, get_tasklet_work_depth, [])
-
-    result = w_d_map[get_uuid(sut)]
-    assert_symbolically_equal(result[0], 40 * N)
-    assert_symbolically_equal(result[1], pystr_to_symbolic(22))
-
-
-def test_an_unknown_transcendental_cost_model_is_refused():
-    with dace.config.set_temporary("work_depth", "transcendental_cost", value="taylor"):
-        with raises(ValueError, match="transcendental_cost"):
-            count_arithmetic_ops_code("exp(x)")
-
-
 def test_an_access_node_ordered_by_an_empty_tasklet_is_not_assigned_by_it() -> None:
     """An empty tasklet that only orders (``__x_order -> x`` over an empty memlet, as inlining a nest ordered by empty
     memlets leaves it) assigns nothing: the scalar it orders is no static symbol, and the analysis does not fail."""

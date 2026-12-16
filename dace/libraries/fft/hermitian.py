@@ -37,12 +37,12 @@ from typing import Any, NamedTuple
 
 import dace
 from dace import SDFG, Memlet, data, dtypes, graphlib, symbolic
-from dace.config import Config
 from dace.libraries.fft.nodes import FFT, IFFT
 from dace.sdfg import nodes
 from dace.sdfg.state import ControlFlowRegion, SDFGState
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation import transformation
+from dace.transformation.passes.canonicalize import options
 
 #: Calls a real or conjugate-symmetric operand passes through unchanged in kind.
 KEEPING_CALLS = frozenset({"conj", "complex64", "complex128", "float32", "float64", "int32", "int64"})
@@ -523,7 +523,7 @@ def mark_hermitian_inputs(sdfg: SDFG) -> int | None:
         if shape is not None and not any(same_shape(shape, g) for g in grids):
             grids.append(shape)
     declared = declared_premises(sdfg)
-    speculate = Config.get_bool("optimizer", "canonicalization", "guards")
+    speculate = options.GUARDS.get()
     if not grids or not (declared or speculate):
         return None
     lattice = Lattice(sdfg, declared, speculate)

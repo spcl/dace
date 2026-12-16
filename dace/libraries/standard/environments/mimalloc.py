@@ -55,8 +55,5 @@ class MiMalloc:
 
     @staticmethod
     def enabled() -> bool:
-        """Whether CPU heap arrays are allocated with mimalloc, per ``compiler.cpu.heap_allocator``."""
-        choice = str(config.Config.get("compiler", "cpu", "heap_allocator"))
-        if choice == "mimalloc":
-            return True
-        return choice == "auto" and MiMalloc.library_path() is not None
+        """Whether CPU heap arrays are allocated with mimalloc: whenever it is installed."""
+        return MiMalloc.library_path() is not None

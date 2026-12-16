@@ -16,7 +16,6 @@ from typing import Any
 from ordered_set import OrderedSet
 
 from dace import Memlet, data, dtypes, properties, subsets, symbolic
-from dace.config import Config
 from dace.libraries.standard.helper import GPU_RESIDENT_STORAGES
 from dace.optionals import required
 from dace.sdfg import SDFG, nodes
@@ -208,7 +207,6 @@ class OffloadToAccelerator(ppl.Pass):
         self._read_only_duplicates: OrderedSet = OrderedSet()
         #: Entry states of the empty arms :func:`add_fallthrough_branches` gave conditionals without an ``else``.
         self._fallthrough_entries: OrderedSet[SDFGState] = OrderedSet()
-        self._taskloop_heuristics: bool = False
         self._taskloops: OrderedSet[nodes.MapEntry] = OrderedSet()
         #: Signature arrays whose entry value nothing reads, so staging them down is dead work.
         self._no_copy_in_needed: OrderedSet[str] = OrderedSet()
@@ -241,7 +239,6 @@ class OffloadToAccelerator(ppl.Pass):
         # The copy analysis reads each region as a line of blocks; callers run ControlFlowRaising first (depends_on).
         require_structured_control_flow(sdfg, "OffloadToAccelerator")
 
-        self._taskloop_heuristics = Config.get_bool("optimizer", "gpu_taskloop_heuristics")
         self.cache_scopes(sdfg)
 
         if self.lift_accumulating_copies(sdfg):
@@ -1101,7 +1098,6 @@ class OffloadToAccelerator(ppl.Pass):
                 self.stage_device_scalar_bindings(sdfg, state, node)
                 self.inherit_binding_storage(sdfg, state, node)
                 body = type(self)(self.taskloop_overrides, self._host_maps)
-                body._taskloop_heuristics = self._taskloop_heuristics
                 # Found tree-wide by ``find_taskloops``: a host map or pinned map of the body is one of these.
                 body._taskloops = self._taskloops
                 body._host_map_entries = self._host_map_entries
@@ -1233,10 +1229,10 @@ class OffloadToAccelerator(ppl.Pass):
     def find_taskloops(self, sdfg: SDFG) -> None:
         """Record which maps belong on the host.
 
-        A map enclosing a device-wide library node is recorded whatever the config says: that call is
-        issued by host code, so a kernel cannot contain it. The launch-only rule is the optional half.
+        A map enclosing a device-wide library node is recorded: that call is issued by host code, so a kernel
+        cannot contain it.
         """
-        self._taskloops = taskloop_maps(sdfg, launch_only=self._taskloop_heuristics, overrides=self.taskloop_overrides)
+        self._taskloops = taskloop_maps(sdfg, overrides=self.taskloop_overrides)
         # Kept apart from ``taskloops``: a host map is only a map that does not become the kernel, so
         # it must not pick up the taskloop-specific handling those carry elsewhere in this pass.
         self._host_map_entries = host_maps(sdfg, self._host_maps)

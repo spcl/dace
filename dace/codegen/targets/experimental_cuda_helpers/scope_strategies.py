@@ -380,8 +380,7 @@ class KernelScopeGenerator(ScopeGenerationStrategy):
                 callsite_stream.write(f"{ctype} {var_name} = {expr};", cfg, state_id, kernel_entry_node)
                 self._dispatcher.defined_vars.add(var_name, DefinedType.Scalar, ctype)
             # Without a thread-block map every thread handles one iteration and masks the trailing blocks,
-            # and the kernel map's own WCR accumulators fold across the block (``emit_tree_reductions``
-            # gates the legacy codegen only).
+            # and the kernel map's own WCR accumulators fold across the block.
             reductions = []
             if kernel_spec.per_thread:
                 reductions = open_block_reductions(
@@ -512,8 +511,7 @@ class ThreadBlockScopeGenerator(ScopeGenerationStrategy):
 
             self.codegen._frame.allocate_arrays_in_scope(sdfg, cfg, node, function_stream, callsite_stream)
 
-            # Map-exit WCR accumulators fold by gpucub::BlockReduce and one atomic per block, always
-            # (``emit_tree_reductions`` gates the legacy codegen only).
+            # Map-exit WCR accumulators fold by gpucub::BlockReduce and one atomic per block, always.
             reductions = open_block_reductions(self, sdfg, cfg, state_id, node, kernel_block_dims, callsite_stream)
             unguarded = scope_manager.opened
 

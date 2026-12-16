@@ -27,6 +27,7 @@ from dace.transformation.dataflow import MapCollapse, ReduceExpansion, TrivialMa
 
 # Enumerator
 from dace.transformation.estimator.enumeration import GreedyEnumerator
+from dace.transformation.interstate.loop_to_map import private_large_fills
 
 # Transformations
 from dace.transformation.passes import FuseMaps
@@ -744,10 +745,8 @@ def auto_optimize(
     transformed = True
     sdfg.apply_transformations_repeated(TrivialMapElimination, validate=validate, validate_all=validate_all)
 
-    # The CPU lifts a loop that refills a problem-sized buffer, its private copies on the heap (see the config entry)
-    with config.set_temporary(
-        "optimizer", "canonicalization", "private_large_fills", value=device == dtypes.DeviceType.CPU
-    ):
+    # The CPU lifts a loop that refills a problem-sized buffer, its private copies on the heap
+    with private_large_fills(device == dtypes.DeviceType.CPU):
         while transformed:
             sdfg.simplify(validate=False, validate_all=validate_all)
             l2ms = ParallelizeLoops().apply_pass(sdfg, {}) or 0

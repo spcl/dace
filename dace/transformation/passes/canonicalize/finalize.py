@@ -82,7 +82,10 @@ from dace.transformation.passes.fusion_inline import FuseStates
 from dace.transformation.passes.gpu_block_size_selection import select_gpu_device_block_size
 from dace.transformation.passes.gpu_specialization.coarsen_scatter_kernels import CoarsenScatterKernels
 from dace.transformation.passes.gpu_specialization.fission_imperfect_kernels import FissionImperfectKernels
-from dace.transformation.passes.gpu_specialization.gpu_specialization_pipeline import gpu_specialize_offloaded
+from dace.transformation.passes.gpu_specialization.gpu_specialization_pipeline import (
+    GPUSpecializationOptions,
+    gpu_specialize_offloaded,
+)
 from dace.transformation.passes.gpu_specialization.owner_axes_to_threads import OwnerAxesToThreads
 from dace.transformation.passes.gpu_specialization.promote_warp_tiles import PromoteWarpTiles
 from dace.transformation.passes.length_one_array_scalar_conversion import ConvertLengthOneArraysToScalars
@@ -819,8 +822,14 @@ def codegen_aids(sdfg: SDFG, device: dtypes.DeviceType) -> None:
         IfConvertParallelMapBodies().apply_pass(sdfg, {})
 
 
-def finalize_for_target(sdfg: SDFG, target: str = "cpu", validate: bool = False, specialize: bool = True) -> SDFG:
-    """Apply the performance tail to a canonicalized ``sdfg``, in place: the target's specialization, fast library implementations (expanded at codegen) and transient storage."""
+def finalize_for_target(
+    sdfg: SDFG,
+    target: str = "cpu",
+    validate: bool = False,
+    specialize: bool = True,
+    gpu: GPUSpecializationOptions = GPUSpecializationOptions(),
+) -> SDFG:
+    """Apply the performance tail to a canonicalized ``sdfg``, in place: the target's specialization, fast library implementations (expanded at codegen) and transient storage. ``gpu`` holds the choices of the GPU specialization."""
     if target not in TARGET_DEVICE:
         raise ValueError(f"target must be one of {sorted(TARGET_DEVICE)}; got {target!r}")
 
@@ -830,7 +839,7 @@ def finalize_for_target(sdfg: SDFG, target: str = "cpu", validate: bool = False,
         with equalized(sdfg):
             if specialize and device == dtypes.DeviceType.CPU:
                 unroll_short_loops(sdfg)  # the GPU path ran it before its offload
-            finalize_stages(sdfg, device, specialize)
+            finalize_stages(sdfg, device, specialize, gpu)
     finally:
         CANONICAL_TENSOR_LIBRARY.reset(token)
     if validate:
@@ -839,7 +848,12 @@ def finalize_for_target(sdfg: SDFG, target: str = "cpu", validate: bool = False,
     return sdfg
 
 
-def finalize_stages(sdfg: SDFG, device: dtypes.DeviceType, specialize: bool = True) -> None:
+def finalize_stages(
+    sdfg: SDFG,
+    device: dtypes.DeviceType,
+    specialize: bool = True,
+    gpu: GPUSpecializationOptions = GPUSpecializationOptions(),
+) -> None:
     """The stages of :func:`finalize_for_target`, for the ``device`` it resolved."""
     if device == dtypes.DeviceType.GPU:
         assert_offloaded(sdfg)
@@ -848,7 +862,7 @@ def finalize_stages(sdfg: SDFG, device: dtypes.DeviceType, specialize: bool = Tr
 
     # Schedules before the library selection, which follows them.
     if specialize:
-        specialize_schedules(sdfg, device)
+        specialize_schedules(sdfg, device, gpu)
     else:
         infer_types.set_default_schedule_and_storage_types(sdfg, None)
 
@@ -882,7 +896,9 @@ def finalize_stages(sdfg: SDFG, device: dtypes.DeviceType, specialize: bool = Tr
     FuseStates(aggressive_merges=True, order_array_seeds=True).apply_pass(sdfg, {})
 
 
-def specialize_schedules(sdfg: SDFG, device: dtypes.DeviceType) -> None:
+def specialize_schedules(
+    sdfg: SDFG, device: dtypes.DeviceType, gpu: GPUSpecializationOptions = GPUSpecializationOptions()
+) -> None:
     """The target's specialization passes of :func:`finalize_stages`, which decide the schedules the library selection then reads."""
     from dace.transformation.passes.gpu_specialization.gate_inner_loop_scatter_guards import (
         GateInnerLoopScatterGuards,
@@ -907,7 +923,7 @@ def specialize_schedules(sdfg: SDFG, device: dtypes.DeviceType) -> None:
 
     # Both specializations are idempotent.
     if device == dtypes.DeviceType.GPU:
-        gpu_specialize_offloaded(sdfg)
+        gpu_specialize_offloaded(sdfg, gpu)
     else:
         cpu_specialize(sdfg)
     # like an OpenMP schedule: a scan's chunks fill the target machine

@@ -5035,7 +5035,7 @@ class ExperimentalCPUCodeGen(CPUCodeGen):
             elif node.map.schedule == dtypes.ScheduleType.CPU_Persistent:
                 map_header += "#pragma omp parallel"
                 # Capped at pass time (HoistParallelRegion divides the shared work by
-                # compiler.cpu.parallel_min_work_per_thread): the emitter only renders it.
+                # hoist_parallel_region.PARALLEL_MIN_WORK_PER_THREAD): the emitter only renders it.
                 work = node.map.omp_team_work
                 if node.map.omp_num_threads <= 0 and (symbolic.issymbolic(work) or int(work) > 0):
                     team = f"({sym2cpp(work)})"

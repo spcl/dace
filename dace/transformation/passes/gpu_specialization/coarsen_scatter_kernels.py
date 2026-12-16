@@ -14,11 +14,11 @@ import math
 from typing import Any
 
 from dace import SDFG, SDFGState, properties, symbolic
-from dace.config import Config
 from dace.sdfg import nodes
 from dace.sdfg.graph import MultiConnectorEdge
 from dace.transformation import helpers as xfh
 from dace.transformation import pass_pipeline as ppl
+from dace.transformation.passes import privatize_scatter_reduction
 from dace.transformation.passes.gpu_specialization.block_tile_kernels import is_kernel
 from dace.transformation.passes.gpu_specialization.coarsen_kernel_threads import CoarsenKernelThreads
 
@@ -86,7 +86,7 @@ class CoarsenScatterKernels(ppl.Pass):
             targets = [state.sdfg.arrays[e.data.data] for e in edges]
             # A symbolic size is privatized up to the shared capacity, so the block is sized for that
             size = max(
-                Config.get("compiler", "cuda", "block_private_shared_elements")
+                privatize_scatter_reduction.SHARED_PRIVATE_ELEMENTS
                 if symbolic.issymbolic(t.total_size, state.sdfg.constants)
                 else int(t.total_size)
                 for t in targets

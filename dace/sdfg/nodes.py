@@ -1358,7 +1358,7 @@ class Map:
         category="Scheduling",
         desc="Iterations one execution of the loop under a CPU_Persistent map shares out among its team (set by "
         "HoistParallelRegion); the team takes at most one thread per "
-        "compiler.cpu.parallel_min_work_per_thread of them. 0 emits no clause",
+        "PARALLEL_MIN_WORK_PER_THREAD of them. 0 emits no clause",
         serialize_if=lambda m: m.schedule == dtypes.ScheduleType.CPU_Persistent,
     )
     omp_parallel_if = SymbolicProperty(

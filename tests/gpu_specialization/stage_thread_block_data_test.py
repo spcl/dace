@@ -14,6 +14,7 @@ from dace.libraries.standard.nodes.copy import CopyLibraryNode
 from dace.transformation.passes.canonicalize.finalize import finalize_for_target, offload_to_gpu
 from dace.transformation.passes.canonicalize.pipeline import canonicalize
 from dace.transformation.passes.gpu_specialization.coarsen_kernel_threads import CoarsenKernelThreads
+from dace.transformation.passes.gpu_specialization.gpu_specialization_pipeline import GPUSpecializationOptions
 from dace.transformation.passes.gpu_specialization.stage_thread_block_data import StageThreadBlockData
 from dace.transformation.passes.shared_memory_synchronization import DefaultSharedMemorySync, is_barrier
 
@@ -39,8 +40,7 @@ def canonical_gpu(name: str, dtype: dace.typeclass = dace.float64, factor: int =
     sdfg.name = name
     canonicalize(sdfg, target="gpu")
     offload_to_gpu(sdfg)
-    with dace.config.set_temporary("optimizer", "canonicalization", "gpu_coarsen_factor", value=factor):
-        finalize_for_target(sdfg, "gpu")
+    finalize_for_target(sdfg, "gpu", gpu=GPUSpecializationOptions(coarsen_factor=factor))
     return sdfg
 
 

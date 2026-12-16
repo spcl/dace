@@ -3,7 +3,7 @@
 
 import sympy
 
-from dace import config, dtypes, symbolic
+from dace import dtypes, symbolic
 from dace.libraries.standard.nodes.arg_reduce import ArgReduce
 from dace.libraries.standard.nodes.copy import CopyLibraryNode, select_copy_implementation
 from dace.libraries.standard.nodes.fill import FillLibraryNode, select_fill_implementation
@@ -13,6 +13,9 @@ from dace.libraries.standard.nodes.scan import Scan
 from dace.sdfg import SDFG, nodes
 from dace.sdfg.state import SDFGState, SymbolResolver
 from dace.transformation import helpers as xfh
+
+#: Fewest elements of work for which a parallel region pays for its fork and join.
+PARALLEL_MIN_WORK_PER_REGION = 256
 
 
 def serial_on_loop_reentry(node: nodes.LibraryNode) -> bool:
@@ -33,15 +36,13 @@ def libnode_work_is_below_break_even(node: nodes.LibraryNode, state: SDFGState) 
     Only a PROVABLY small count is sequential. A symbolic one is assumed big and stays parallel --
     reading "unknown" as "small" would single-thread every dynamically sized reduction and scan in
     the program, which is the opposite of the canonical form. The threshold is
-    ``compiler.cpu.parallel_min_work_per_region``.
+    ``PARALLEL_MIN_WORK_PER_REGION``.
 
     :param node: the library node to classify.
     :param state: the state containing it.
     :returns: ``True`` only when the element count is provably below the break-even.
     """
-    threshold = int(config.Config.get("compiler", "cpu", "parallel_min_work_per_region"))
-    if threshold <= 0:  # the size rule is disabled
-        return False
+    threshold = PARALLEL_MIN_WORK_PER_REGION
     counts = [e.data.subset.num_elements() for e in state.in_edges(node) if e.data.subset is not None]
     if not counts:
         return False

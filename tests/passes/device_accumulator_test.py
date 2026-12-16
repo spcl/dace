@@ -88,10 +88,7 @@ def test_the_row_dots_match_numpy_on_the_device():
     rng = np.random.default_rng(0)
     q, w = rng.random((300, 300)), rng.random((300, 300))
     out = cupy.zeros(1)
-    with (
-        dace.config.set_temporary("compiler", "cuda", "implementation", value="experimental"),
-        dace.config.set_temporary("compiler", "emit_tree_reductions", value=True),
-    ):
+    with dace.config.set_temporary("compiler", "cuda", "implementation", value="experimental"):
         sdfg(q=cupy.asarray(q), w=cupy.asarray(w), out=out, N=300)
     np.testing.assert_allclose(cupy.asnumpy(out)[0], (q * w).sum(), rtol=1e-12, atol=0)
 

@@ -13,9 +13,9 @@ from typing import Any, NamedTuple
 import sympy as sp
 
 from dace import symbolic
-from dace.config import Config
 from dace.optionals import required
 from dace.sdfg.analysis.cfg import collect_enclosing_conditions  # noqa: F401 -- re-exported
+from dace.transformation.passes.canonicalize import options
 
 try:
     import z3
@@ -30,8 +30,9 @@ except Exception:
 
 
 def has_z3() -> bool:
-    """Whether the solver may be asked: z3 is importable and ``optimizer.canonicalization.smt`` holds."""
-    return _HAS_Z3 and Config.get_bool("optimizer", "canonicalization", "smt")
+    """Whether the solver may be asked: z3 is importable and :data:`~dace.transformation.passes.canonicalize.options.SMT`
+    holds."""
+    return _HAS_Z3 and options.SMT.get()
 
 
 # Solver budget in z3 resource units, not milliseconds: a wall-clock limit lets machine load flip

@@ -9,9 +9,8 @@ Two independent reasons make a map a taskloop, and each gets its own shape here:
 * it encloses a library node that is neither a copy nor a fill, which expands to a device-wide call
   that only host code can issue.
 
-The second reason is not optional -- a kernel cannot contain a cuBLAS call, so it applies whatever
-the config says. ``optimizer.gpu_taskloop_heuristics`` gates only the first, and every case here
-asserts the knob-off placement as well.
+The second reason is not optional -- a kernel cannot contain a cuBLAS call. The first is opt-in,
+per map, through ``taskloop_overrides``.
 """
 
 import numpy as np
@@ -388,7 +387,7 @@ def outermost_kernel(sdfg: dace.SDFG, label: str) -> nodes.MapEntry:
     return kernel
 
 
-def offloaded(sdfg: dace.SDFG, heuristics: bool) -> dace.SDFG:
+def offloaded(sdfg: dace.SDFG) -> dace.SDFG:
     """The offloading pass's own output, which is what every assertion below is about.
 
     ``simplify`` is left off deliberately. It runs after the offloading and is free to fuse the
@@ -397,8 +396,7 @@ def offloaded(sdfg: dace.SDFG, heuristics: bool) -> dace.SDFG:
     tests name. Simplification has its own tests; asking for it here would only make them assert
     its shape instead of the offloader's.
     """
-    with dace.config.set_temporary("optimizer", "gpu_taskloop_heuristics", value=heuristics):
-        sdfg.apply_gpu_transformations(simplify=False)
+    sdfg.apply_gpu_transformations(simplify=False)
     return sdfg
 
 
@@ -429,40 +427,15 @@ def storages(sdfg: dace.SDFG) -> dict:
     return {name: desc.storage for name, desc in sdfg.arrays.items()}
 
 
-def test_an_uncollapsed_nest_launches_from_the_host():
-    sdfg = offloaded(uncollapsed_nest(), heuristics=True)
-    assert map_schedule(sdfg, "outer") == dtypes.ScheduleType.Sequential
-    assert map_schedule(sdfg, "inner") == dtypes.ScheduleType.GPU_Device
-
-
 def test_an_uncollapsed_nest_is_one_kernel_without_the_heuristics():
-    sdfg = offloaded(uncollapsed_nest(), heuristics=False)
+    sdfg = offloaded(uncollapsed_nest())
     assert map_schedule(sdfg, "outer") == dtypes.ScheduleType.GPU_Device
     assert map_schedule(sdfg, "inner") == dtypes.ScheduleType.Sequential
 
 
-def test_the_launched_kernel_reads_device_copies():
-    """The launcher is host code, but the data it hands down is the kernel's, so it moves once."""
-    sdfg = offloaded(uncollapsed_nest(), heuristics=True)
-    where = storages(sdfg)
-    assert where["A_gpu"] == dtypes.StorageType.GPU_Global
-    assert where["B_gpu"] == dtypes.StorageType.GPU_Global
-    assert where["A"] != dtypes.StorageType.GPU_Global
-    # One copy each way for the whole launcher, not one per iteration.
-    labels = [block.label for block in sdfg.states()]
-    assert sum("to_gpu" in label for label in labels) == 1, labels
-    assert sum("to_host" in label for label in labels) == 1, labels
-
-
-def test_a_map_around_a_device_wide_library_node_launches_from_the_host():
-    sdfg = offloaded(map_over_reduce(), heuristics=True)
-    assert map_schedule(sdfg, "rows") == dtypes.ScheduleType.Sequential
-    assert libnode_schedule(sdfg) == dtypes.ScheduleType.GPU_Device
-
-
 def test_a_map_around_a_library_node_launches_from_the_host_without_the_heuristics_too():
     """Not a heuristic: a device-wide call is issued by host code, so no map around one is a kernel."""
-    sdfg = offloaded(map_over_reduce(), heuristics=False)
+    sdfg = offloaded(map_over_reduce())
     assert map_schedule(sdfg, "rows") == dtypes.ScheduleType.Sequential
     assert libnode_schedule(sdfg) == dtypes.ScheduleType.GPU_Device
 
@@ -476,7 +449,7 @@ def test_a_map_around_a_library_node_left_to_selection_with_a_block_lowering_is_
     entry = next(node for node in state.nodes() if isinstance(node, nodes.MapEntry))
 
     assert not is_taskloop_map(state, entry, state.scope_children())
-    assert map_schedule(offloaded(sdfg, heuristics=False), "rows") == dtypes.ScheduleType.GPU_Device
+    assert map_schedule(offloaded(sdfg), "rows") == dtypes.ScheduleType.GPU_Device
 
 
 @pytest.mark.parametrize("rows", ["8", "M"])
@@ -533,7 +506,7 @@ def test_a_map_around_an_in_kernel_library_node_is_still_the_kernel():
     entry = next(node for node in state.nodes() if isinstance(node, nodes.MapEntry))
 
     assert not is_taskloop_map(state, entry, state.scope_children())
-    assert map_schedule(offloaded(sdfg, heuristics=False), "rows") == dtypes.ScheduleType.GPU_Device
+    assert map_schedule(offloaded(sdfg), "rows") == dtypes.ScheduleType.GPU_Device
 
 
 @pytest.mark.parametrize("small", [True, False])
@@ -597,20 +570,14 @@ def test_a_library_node_over_an_extent_the_task_body_assigns_is_one_threads_work
     assert small_operands(node, state) is assigned_in_body
 
 
-def test_the_staged_row_of_a_launched_library_node_is_device_memory():
-    sdfg = offloaded(map_over_reduce(), heuristics=True)
-    assert storages(sdfg)["row"] == dtypes.StorageType.GPU_Global
-
-
-@pytest.mark.parametrize("heuristics", [True, False])
-def test_a_tasklet_beside_a_launched_library_node_becomes_a_kernel(heuristics):
+def test_a_tasklet_beside_a_launched_library_node_becomes_a_kernel():
     """The tasklet may not stay host code reading a device array: it gets a size-1 kernel.
 
     The wrapper judged it scalar-only because it looked for access nodes, but a tasklet inside a
     scope reaches its arrays through the scope's entry and exit. It was left on the host,
     and validation rejected the graph: ``stored as StorageType.GPU_Global but accessed on host``.
     """
-    sdfg = offloaded(map_over_reduce_beside_a_tasklet(), heuristics)
+    sdfg = offloaded(map_over_reduce_beside_a_tasklet())
     assert map_schedule(sdfg, "rows") == dtypes.ScheduleType.Sequential
     state, scale = next(
         (state, node)
@@ -622,54 +589,42 @@ def test_a_tasklet_beside_a_launched_library_node_becomes_a_kernel(heuristics):
 
 
 @pytest.mark.parametrize("side_tasklet", [False, True])
-@pytest.mark.parametrize("heuristics", [True, False])
-def test_a_nested_body_around_a_reduce_is_not_wrapped_into_a_kernel(heuristics, side_tasklet):
+def test_a_nested_body_around_a_reduce_is_not_wrapped_into_a_kernel(side_tasklet):
     """The nested SDFG is device work, not host work to lift: its ``Reduce`` stays a host-issued call.
 
     Wrapped into a size-1 map, the whole body -- the device-wide ``Reduce`` included -- ran in one
     GPU thread per row. npbench gem hit it on the GPU canonicalize column: no result within 420 s,
     against 2.3 s a call without the wrap.
     """
-    sdfg = offloaded(rows_over_a_reducing_body(side_tasklet), heuristics)
+    sdfg = offloaded(rows_over_a_reducing_body(side_tasklet))
     assert map_schedule(sdfg, "rows") == dtypes.ScheduleType.Sequential
     assert not node_is_device_code(sdfg, "Reduce"), "the Reduce was wrapped into a kernel"
     sdfg.validate()
 
 
-@pytest.mark.parametrize("heuristics", [True, False])
-def test_the_single_element_tasklet_beside_the_nested_reduce_becomes_a_kernel(heuristics):
+def test_the_single_element_tasklet_beside_the_nested_reduce_becomes_a_kernel():
     """``zero`` shares its state with the ``Reduce`` -- a hybrid state -- so it gets a size-1 kernel."""
-    sdfg = offloaded(rows_over_a_reducing_body(side_tasklet=False), heuristics)
+    sdfg = offloaded(rows_over_a_reducing_body(side_tasklet=False))
     assert node_is_device_code(sdfg, "zero"), "the tasklet beside the Reduce stayed host code"
 
 
-@pytest.mark.parametrize("heuristics", [True, False])
-def test_a_tasklet_beside_a_nested_reducing_body_becomes_a_kernel(heuristics):
+def test_a_tasklet_beside_a_nested_reducing_body_becomes_a_kernel():
     """Host work beside the nested SDFG is the hybrid case: ``side`` may not read a device ``T`` on the host."""
-    sdfg = offloaded(rows_over_a_reducing_body(side_tasklet=True), heuristics)
+    sdfg = offloaded(rows_over_a_reducing_body(side_tasklet=True))
     assert node_is_device_code(sdfg, "side"), "the side tasklet stayed host code"
     sdfg.validate()
 
 
-@pytest.mark.parametrize("heuristics", [True, False])
-def test_a_run_of_single_element_states_beside_inner_reduces_is_one_kernel(heuristics):
+def test_a_run_of_single_element_states_beside_inner_reduces_is_one_kernel():
     """One kernel for the row body, not one per lone single-element state inside it.
 
     Each lone state wrapped on its own is a launch per state per row: npbench cp2k_density_matrix_trs4
     ran 4x slower on the GPU canonicalize column (210 ms against 51 ms a call at preset M).
     """
-    sdfg = offloaded(rows_over_a_scalar_body_with_inner_reduces(), heuristics)
+    sdfg = offloaded(rows_over_a_scalar_body_with_inner_reduces())
     kernels = {outermost_kernel(sdfg, f"flag{index}") for index in range(3)}
     assert len(kernels) == 1, f"the lone states launch {len(kernels)} kernels"
     sdfg.validate()
-
-
-def test_a_block_body_in_a_hybrid_state_is_not_wrapped_into_a_kernel():
-    """A nested SDFG that only launches keeps its maps as kernels instead of one thread running them."""
-    sdfg = offloaded(blocked_nest_beside_a_host_read(), heuristics=True)
-    assert map_schedule(sdfg, "nblks") == dtypes.ScheduleType.Sequential
-    assert not node_is_device_code(sdfg, "block_body"), "the block body was wrapped into a kernel"
-    assert map_schedule(sdfg, "scale") == dtypes.ScheduleType.GPU_Device
 
 
 def test_a_fill_does_not_make_its_parent_a_taskloop():
@@ -702,17 +657,6 @@ def nest_with_a_side_tasklet() -> dace.SDFG:
     return sdfg
 
 
-def test_a_map_that_computes_in_its_own_scope_is_not_a_taskloop():
-    """A tasklet beside the inner map means the outer one does work, not only launching."""
-    sdfg = nest_with_a_side_tasklet()
-    state = next(iter(sdfg.states()))
-    outer = next(n for n in state.nodes() if isinstance(n, nodes.MapEntry) and n.map.label == "outer")
-    assert not is_taskloop_map(state, outer, state.scope_children())
-    # The kernel splits into one per part: the side tasklet's, and the inner map's collapsed with it
-    schedules = map_schedules(offloaded(sdfg, heuristics=True), "outer")
-    assert len(schedules) == 2 and set(schedules) == {dtypes.ScheduleType.GPU_Device}
-
-
 def triangular_nest() -> dace.SDFG:
     """The cholesky shape: an inner map whose extent is written in the OUTER map's parameter."""
     sdfg = dace.SDFG("triangular_nest")
@@ -731,44 +675,12 @@ def triangular_nest() -> dace.SDFG:
     return sdfg
 
 
-def test_a_map_whose_body_extent_names_it_is_not_a_taskloop():
-    """An inner extent written in the outer parameter disqualifies the outer map.
-
-    Keeping it on the host would launch a different, shrinking kernel per iteration -- measured as a
-    1.12x regression on polybench cholesky and 1.14x on npbench cholesky2, against a 5% floor -- and
-    the extent has to reach a launch configuration where the outer parameter is not in scope, which
-    is how polybench correlation fails to build at all.
-    """
-    sdfg = triangular_nest()
-    state = next(iter(sdfg.states()))
-    outer = next(n for n in state.nodes() if isinstance(n, nodes.MapEntry) and n.map.label == "outer")
-    assert not is_taskloop_map(state, outer, state.scope_children())
-    assert map_schedule(offloaded(sdfg, heuristics=True), "outer") == dtypes.ScheduleType.GPU_Device
-
-
-def test_a_block_map_over_a_nested_sdfg_launches_its_states_kernels():
-    """Interstate edges inside the body are symbol preparation, not computation."""
-    sdfg = offloaded(blocked_nest(), heuristics=True)
-    assert map_schedule(sdfg, "nblks") == dtypes.ScheduleType.Sequential
-    assert map_schedule(sdfg, "scale") == dtypes.ScheduleType.GPU_Device
-    assert map_schedule(sdfg, "shift") == dtypes.ScheduleType.GPU_Device
-
-
 def test_a_block_maps_body_splits_into_kernels_over_blocks_and_columns_without_the_heuristics():
     """The block map is the kernel; each map of its body becomes a kernel of its own, collapsed with it, so no map
     over the columns runs sequentially on one thread per block."""
-    sdfg = offloaded(blocked_nest(), heuristics=False)
+    sdfg = offloaded(blocked_nest())
     assert map_schedules(sdfg, "nblks") == [dtypes.ScheduleType.GPU_Device] * 2
     assert not map_schedules(sdfg, "scale") and not map_schedules(sdfg, "shift"), "collapsed into the block kernels"
-
-
-def test_the_body_of_a_block_map_copies_nothing_of_its_own():
-    """The launcher already placed the bound arrays, so the body inherits them instead of copying."""
-    sdfg = offloaded(blocked_nest(), heuristics=True)
-    body = next(n.sdfg for n, _ in sdfg.all_nodes_recursive() if isinstance(n, nodes.NestedSDFG))
-    assert [state.label for state in body.states()] == ["scale", "shift"]
-    assert body.arrays["a"].storage == dtypes.StorageType.GPU_Global
-    assert body.arrays["b"].storage == dtypes.StorageType.GPU_Global
 
 
 def test_taskloop_maps_finds_the_launchers_of_a_whole_tree():
@@ -778,9 +690,8 @@ def test_taskloop_maps_finds_the_launchers_of_a_whole_tree():
 
 
 @pytest.mark.gpu
-@pytest.mark.parametrize("heuristics", [True, False])
-def test_a_launched_nest_computes_what_the_single_kernel_computes(heuristics):
-    sdfg = offloaded(uncollapsed_nest(), heuristics)
+def test_a_launched_nest_computes_what_the_single_kernel_computes():
+    sdfg = offloaded(uncollapsed_nest())
     A = np.random.default_rng(0).random((16, 16))
     B = np.zeros((16, 16))
     sdfg(A=A, B=B)
@@ -788,9 +699,8 @@ def test_a_launched_nest_computes_what_the_single_kernel_computes(heuristics):
 
 
 @pytest.mark.gpu
-@pytest.mark.parametrize("heuristics", [True, False])
-def test_a_launched_library_node_computes_what_the_kernel_computes(heuristics):
-    sdfg = offloaded(map_over_reduce(), heuristics)
+def test_a_launched_library_node_computes_what_the_kernel_computes():
+    sdfg = offloaded(map_over_reduce())
     A = np.random.default_rng(1).random((8, 16))
     B = np.zeros(8)
     sdfg(A=A, B=B)
@@ -798,11 +708,10 @@ def test_a_launched_library_node_computes_what_the_kernel_computes(heuristics):
 
 
 @pytest.mark.gpu
-@pytest.mark.parametrize("heuristics", [True, False])
-def test_a_tasklet_beside_a_launched_library_node_computes_its_values(heuristics):
+def test_a_tasklet_beside_a_launched_library_node_computes_its_values():
     import cupy  # GPU-only dependency; a CPU collection of this file must not need it
 
-    sdfg = offloaded(map_over_reduce_beside_a_tasklet(), heuristics)
+    sdfg = offloaded(map_over_reduce_beside_a_tasklet())
     A = np.random.default_rng(3).random((8, 16))
     arrays = {"A": cupy.asarray(A), "B": cupy.zeros(8), "C": cupy.zeros(8)}
     sdfg(**arrays)
@@ -811,9 +720,8 @@ def test_a_tasklet_beside_a_launched_library_node_computes_its_values(heuristics
 
 
 @pytest.mark.gpu
-@pytest.mark.parametrize("heuristics", [True, False])
-def test_a_nested_reducing_body_beside_a_tasklet_computes_its_values(heuristics):
-    sdfg = offloaded(rows_over_a_reducing_body(side_tasklet=True), heuristics)
+def test_a_nested_reducing_body_beside_a_tasklet_computes_its_values():
+    sdfg = offloaded(rows_over_a_reducing_body(side_tasklet=True))
     A = np.random.default_rng(4).random((8, 16))
     B, C = np.zeros(8), np.zeros(8)
     sdfg(A=A.copy(), B=B, C=C, k=np.array([2.0]))
@@ -822,9 +730,8 @@ def test_a_nested_reducing_body_beside_a_tasklet_computes_its_values(heuristics)
 
 
 @pytest.mark.gpu
-@pytest.mark.parametrize("heuristics", [True, False])
-def test_a_launched_block_body_computes_what_the_kernel_computes(heuristics):
-    sdfg = offloaded(blocked_nest(), heuristics)
+def test_a_launched_block_body_computes_what_the_kernel_computes():
+    sdfg = offloaded(blocked_nest())
     A = np.random.default_rng(2).random((NBLKS, NPROMA, NLEV))
     B = np.zeros((NBLKS, NPROMA, NLEV))
     sdfg(A=A, B=B)
@@ -1015,15 +922,14 @@ def body_taking_one_element_by_scalar() -> tuple:
     return sdfg, nested
 
 
-@pytest.mark.parametrize("heuristics", [False, True])
-def test_a_scalar_bound_to_device_memory_is_staged_on_the_host(heuristics):
+def test_a_scalar_bound_to_device_memory_is_staged_on_the_host():
     """A scalar connector reaches the body BY REFERENCE, so host code there reads the outer array.
 
     Placement cannot see it -- it works on arrays, and this pass asserts no scalar ever enters its
     sets -- so the element itself is copied to a host scalar and the connector rebound onto it.
     """
     sdfg, nested = body_taking_one_element_by_scalar()
-    offloaded(sdfg, heuristics=heuristics)
+    offloaded(sdfg)
     infer_types.set_default_schedule_and_storage_types(sdfg, None)
 
     on_device = {
@@ -1035,11 +941,10 @@ def test_a_scalar_bound_to_device_memory_is_staged_on_the_host(heuristics):
     sdfg.validate()
 
 
-@pytest.mark.parametrize("heuristics", [False, True])
-def test_an_unmapped_body_reads_its_interstate_arrays_on_the_host(heuristics):
+def test_an_unmapped_body_reads_its_interstate_arrays_on_the_host():
     """Every nested SDFG still on the host is its own level, not only the ones a taskloop launches."""
     sdfg, nested = unmapped_body_over_a_kernel()
-    offloaded(sdfg, heuristics=heuristics)
+    offloaded(sdfg)
     infer_types.set_default_schedule_and_storage_types(sdfg, None)
 
     on_device = {
@@ -1110,19 +1015,17 @@ def uploads(sdfg: dace.SDFG) -> set:
     return found
 
 
-@pytest.mark.parametrize("heuristics", [False, True])
-def test_a_body_uploads_what_its_host_fallback_arm_writes(heuristics):
+def test_a_body_uploads_what_its_host_fallback_arm_writes():
     sdfg, nested = body_with_a_sequential_fallback_arm()
-    offloaded(sdfg, heuristics=heuristics)
+    offloaded(sdfg)
     sdfg.validate()
     assert "lap" in uploads(nested.sdfg), uploads(nested.sdfg)
 
 
 @pytest.mark.gpu
-@pytest.mark.parametrize("heuristics", [False, True])
-def test_the_kernel_after_a_host_fallback_arm_reads_its_writes(heuristics):
+def test_the_kernel_after_a_host_fallback_arm_reads_its_writes():
     sdfg, _ = body_with_a_sequential_fallback_arm()
-    offloaded(sdfg, heuristics=heuristics)
+    offloaded(sdfg)
     for node, _ in sdfg.all_nodes_recursive():
         if isinstance(node, nodes.MapEntry) and node.map.schedule == dtypes.ScheduleType.GPU_Device:
             node.map.gpu_block_size = [128, 1, 1]
@@ -1132,15 +1035,14 @@ def test_the_kernel_after_a_host_fallback_arm_reads_its_writes(heuristics):
     np.testing.assert_array_equal(B, 4.0 * A)
 
 
-@pytest.mark.parametrize("heuristics", [False, True])
-def test_a_taskloop_body_reads_its_interstate_arrays_on_the_host(heuristics):
+def test_a_taskloop_body_reads_its_interstate_arrays_on_the_host():
     """A taskloop exists whatever the config says, so its body must be placed whatever it says too.
 
     Left unplaced, the body keeps reading the outer level's device array from host code, which is
     an invalid SDFG (npbench spmv's ``start = A_indptr[i]``).
     """
     sdfg, nested = rows_over_a_libnode_body("k:N")
-    offloaded(sdfg, heuristics=heuristics)
+    offloaded(sdfg)
     # The step of the real pipeline that makes the omission visible: it propagates the outer
     # binding's storage into the body's own descriptors, so a body nobody placed ends up reading
     # device memory under a host schedule.
@@ -1157,11 +1059,10 @@ def test_a_taskloop_body_reads_its_interstate_arrays_on_the_host(heuristics):
     sdfg.validate()
 
 
-@pytest.mark.parametrize("heuristics", [False, True])
-def test_a_row_body_summing_a_span_it_reads_from_data_is_the_kernel(heuristics):
+def test_a_row_body_summing_a_span_it_reads_from_data_is_the_kernel():
     """The sum over one row's span is a thread's work, so the row map launches no calls: it is the kernel."""
     sdfg = rows_over_a_libnode_body("0:k")[0]
-    offloaded(sdfg, heuristics=heuristics)
+    offloaded(sdfg)
     assert map_schedule(sdfg, "rows") is dtypes.ScheduleType.GPU_Device
     sdfg.validate()
 
@@ -1184,26 +1085,6 @@ def wide_outer_narrow_body() -> dace.SDFG:
     return sdfg
 
 
-def symbolic_blocked_nest() -> dace.SDFG:
-    """ICON's shape with every extent left as a symbol: ``nblks`` outside, ``nproma`` x ``nlev`` in.
-
-    Nothing pins the three at compile time, so the rule has only their shapes to go on -- one axis
-    against two. That is what "assume every unpinned symbol is worth the same" is for.
-    """
-    sdfg = dace.SDFG("symbolic_blocked_nest")
-    for name in ("nblks", "nproma", "nlev"):
-        sdfg.add_symbol(name, dace.int64)
-    sdfg.add_array("A", [dace.symbol("nblks"), dace.symbol("nproma"), dace.symbol("nlev")], dace.float64)
-    state = sdfg.add_state("body")
-    outer_in, outer_out = state.add_map("blocks", dict(b="0:nblks"))
-    inner_in, inner_out = state.add_map("columns", dict(p="0:nproma", k="0:nlev"))
-    read, write = state.add_access("A"), state.add_access("A")
-    tasklet = state.add_tasklet("scale", {"a"}, {"c"}, "c = a * 2.0")
-    state.add_memlet_path(read, outer_in, inner_in, tasklet, dst_conn="a", memlet=dace.Memlet("A[b, p, k]"))
-    state.add_memlet_path(tasklet, inner_out, outer_out, write, src_conn="c", memlet=dace.Memlet("A[b, p, k]"))
-    return sdfg
-
-
 def outer_entry(sdfg: dace.SDFG, label: str) -> nodes.MapEntry:
     """The map entry with this label, and the state it lives in."""
     for state in sdfg.states():
@@ -1214,31 +1095,11 @@ def outer_entry(sdfg: dace.SDFG, label: str) -> nodes.MapEntry:
 
 
 def classify(sdfg: dace.SDFG, label: str, overrides=None) -> bool:
-    """Would ``label`` be a taskloop, with the heuristics on?"""
+    """Would ``label`` be a taskloop?"""
     state = next(
         s for s in sdfg.states() if any(isinstance(n, nodes.MapEntry) and n.map.label == label for n in s.nodes())
     )
-    return is_taskloop_map(state, outer_entry(sdfg, label), state.scope_children(), True, overrides)
-
-
-def test_a_map_wider_than_its_body_keeps_the_kernel_to_itself():
-    """4096 outside against 8 inside: the wider launch wins and the map is not a taskloop."""
-    assert not classify(wide_outer_narrow_body(), "outer")
-
-
-def test_a_map_narrower_than_its_body_hands_the_kernel_down():
-    """16 outside against 16 x 16 inside: the body is wider, so the map launches rather than computes."""
-    sdfg = uncollapsed_nest()
-    assert classify(sdfg, "outer")
-
-
-def test_unpinned_extents_are_compared_by_shape_alone():
-    """``nblks`` against ``nproma * nlev``: one symbolic axis against two, so the body is wider.
-
-    No extent is known here. Giving every unpinned symbol the same value is what lets the rule
-    answer at all, and it answers on the only thing that is actually visible -- the nesting.
-    """
-    assert classify(symbolic_blocked_nest(), "blocks")
+    return is_taskloop_map(state, outer_entry(sdfg, label), state.scope_children(), overrides)
 
 
 def test_a_named_map_is_taskloop_or_not_whatever_the_rules_say():
@@ -1247,28 +1108,23 @@ def test_a_named_map_is_taskloop_or_not_whatever_the_rules_say():
     assert not classify(wide, "outer")
     assert classify(wide, "outer", {"outer": True}), "an override could not force a taskloop on"
 
-    narrow = uncollapsed_nest()
-    assert classify(narrow, "outer")
-    assert not classify(narrow, "outer", {"outer": False}), "an override could not force a taskloop off"
+    launcher = map_over_reduce()
+    assert classify(launcher, "rows")
+    assert not classify(launcher, "rows", {"rows": False}), "an override could not force a taskloop off"
 
 
 def test_an_override_reaches_the_pass_through_its_property():
     """The dict handed to ``OffloadToAccelerator`` is what ``find_taskloops`` classifies with."""
     sdfg = wide_outer_narrow_body()
     entry = outer_entry(sdfg, "outer")
-    with dace.config.set_temporary("optimizer", "gpu_taskloop_heuristics", value=True):
-        offloader = OffloadToAccelerator(taskloop_overrides={"outer": True})
-        offloader.cache_scopes(sdfg)
-        offloader._taskloop_heuristics = True
-        offloader.find_taskloops(sdfg)
+    offloader = OffloadToAccelerator(taskloop_overrides={"outer": True})
+    offloader.cache_scopes(sdfg)
+    offloader.find_taskloops(sdfg)
     assert entry in offloader._taskloops, "the pass ignored the override it was constructed with"
 
 
 if __name__ == "__main__":
-    test_an_uncollapsed_nest_launches_from_the_host()
     test_an_uncollapsed_nest_is_one_kernel_without_the_heuristics()
-    test_the_launched_kernel_reads_device_copies()
-    test_a_map_around_a_device_wide_library_node_launches_from_the_host()
     test_a_map_around_a_library_node_launches_from_the_host_without_the_heuristics_too()
     test_a_map_around_a_library_node_left_to_selection_with_a_block_lowering_is_the_kernel()
     test_few_iterations_of_a_large_library_node_left_to_selection_launch_from_the_host("8")
@@ -1280,52 +1136,26 @@ if __name__ == "__main__":
     test_a_map_around_a_library_node_over_small_operands_is_the_kernel(False)
     test_a_library_node_over_an_extent_the_task_body_assigns_is_one_threads_work(True)
     test_a_library_node_over_an_extent_the_task_body_assigns_is_one_threads_work(False)
-    test_the_staged_row_of_a_launched_library_node_is_device_memory()
-    test_a_tasklet_beside_a_launched_library_node_becomes_a_kernel(True)
-    test_a_tasklet_beside_a_launched_library_node_becomes_a_kernel(False)
-    test_a_nested_body_around_a_reduce_is_not_wrapped_into_a_kernel(True, False)
-    test_a_nested_body_around_a_reduce_is_not_wrapped_into_a_kernel(False, False)
-    test_a_nested_body_around_a_reduce_is_not_wrapped_into_a_kernel(True, True)
-    test_a_nested_body_around_a_reduce_is_not_wrapped_into_a_kernel(False, True)
-    test_the_single_element_tasklet_beside_the_nested_reduce_becomes_a_kernel(True)
-    test_the_single_element_tasklet_beside_the_nested_reduce_becomes_a_kernel(False)
-    test_a_tasklet_beside_a_nested_reducing_body_becomes_a_kernel(True)
-    test_a_tasklet_beside_a_nested_reducing_body_becomes_a_kernel(False)
-    test_a_run_of_single_element_states_beside_inner_reduces_is_one_kernel(True)
-    test_a_run_of_single_element_states_beside_inner_reduces_is_one_kernel(False)
-    test_a_block_body_in_a_hybrid_state_is_not_wrapped_into_a_kernel()
+    test_a_tasklet_beside_a_launched_library_node_becomes_a_kernel()
+    test_a_nested_body_around_a_reduce_is_not_wrapped_into_a_kernel(False)
+    test_a_nested_body_around_a_reduce_is_not_wrapped_into_a_kernel(True)
+    test_the_single_element_tasklet_beside_the_nested_reduce_becomes_a_kernel()
+    test_a_tasklet_beside_a_nested_reducing_body_becomes_a_kernel()
+    test_a_run_of_single_element_states_beside_inner_reduces_is_one_kernel()
     test_a_fill_does_not_make_its_parent_a_taskloop()
-    test_a_map_that_computes_in_its_own_scope_is_not_a_taskloop()
-    test_a_map_whose_body_extent_names_it_is_not_a_taskloop()
-    test_a_block_map_over_a_nested_sdfg_launches_its_states_kernels()
     test_a_block_maps_body_splits_into_kernels_over_blocks_and_columns_without_the_heuristics()
-    test_the_body_of_a_block_map_copies_nothing_of_its_own()
     test_taskloop_maps_finds_the_launchers_of_a_whole_tree()
-    test_a_launched_nest_computes_what_the_single_kernel_computes(True)
-    test_a_launched_nest_computes_what_the_single_kernel_computes(False)
-    test_a_launched_library_node_computes_what_the_kernel_computes(True)
-    test_a_launched_library_node_computes_what_the_kernel_computes(False)
-    test_a_tasklet_beside_a_launched_library_node_computes_its_values(True)
-    test_a_tasklet_beside_a_launched_library_node_computes_its_values(False)
-    test_a_nested_reducing_body_beside_a_tasklet_computes_its_values(True)
-    test_a_nested_reducing_body_beside_a_tasklet_computes_its_values(False)
-    test_a_launched_block_body_computes_what_the_kernel_computes(True)
-    test_a_launched_block_body_computes_what_the_kernel_computes(False)
+    test_a_launched_nest_computes_what_the_single_kernel_computes()
+    test_a_launched_library_node_computes_what_the_kernel_computes()
+    test_a_tasklet_beside_a_launched_library_node_computes_its_values()
+    test_a_nested_reducing_body_beside_a_tasklet_computes_its_values()
+    test_a_launched_block_body_computes_what_the_kernel_computes()
     test_the_wrapper_leaves_an_ordering_edge_without_a_connector()
-    test_a_scalar_bound_to_device_memory_is_staged_on_the_host(False)
-    test_a_scalar_bound_to_device_memory_is_staged_on_the_host(True)
-    test_an_unmapped_body_reads_its_interstate_arrays_on_the_host(False)
-    test_an_unmapped_body_reads_its_interstate_arrays_on_the_host(True)
-    test_a_body_uploads_what_its_host_fallback_arm_writes(False)
-    test_a_body_uploads_what_its_host_fallback_arm_writes(True)
-    test_the_kernel_after_a_host_fallback_arm_reads_its_writes(False)
-    test_the_kernel_after_a_host_fallback_arm_reads_its_writes(True)
-    test_a_taskloop_body_reads_its_interstate_arrays_on_the_host(False)
-    test_a_taskloop_body_reads_its_interstate_arrays_on_the_host(True)
-    test_a_row_body_summing_a_span_it_reads_from_data_is_the_kernel(False)
-    test_a_row_body_summing_a_span_it_reads_from_data_is_the_kernel(True)
-    test_a_map_wider_than_its_body_keeps_the_kernel_to_itself()
-    test_a_map_narrower_than_its_body_hands_the_kernel_down()
-    test_unpinned_extents_are_compared_by_shape_alone()
+    test_a_scalar_bound_to_device_memory_is_staged_on_the_host()
+    test_an_unmapped_body_reads_its_interstate_arrays_on_the_host()
+    test_a_body_uploads_what_its_host_fallback_arm_writes()
+    test_the_kernel_after_a_host_fallback_arm_reads_its_writes()
+    test_a_taskloop_body_reads_its_interstate_arrays_on_the_host()
+    test_a_row_body_summing_a_span_it_reads_from_data_is_the_kernel()
     test_a_named_map_is_taskloop_or_not_whatever_the_rules_say()
     test_an_override_reaches_the_pass_through_its_property()

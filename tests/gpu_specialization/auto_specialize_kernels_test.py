@@ -15,6 +15,7 @@ from dace.transformation.passes.canonicalize.finalize import finalize_for_target
 from dace.transformation.passes.canonicalize.pipeline import canonicalize
 from dace.transformation.passes.gpu_specialization.auto_specialize_kernels import AutoSpecializeKernels
 from dace.transformation.passes.gpu_specialization.coarsen_kernel_threads import CoarsenKernelThreads
+from dace.transformation.passes.gpu_specialization.gpu_specialization_pipeline import GPUSpecializationOptions
 
 NPROMA, NLEV = 97, 6
 NUMPY = {dace.float64: np.float64, dace.float32: np.float32, dace.float16: np.float16}
@@ -133,8 +134,7 @@ def test_a_coarsened_kernel_is_reported():
 def test_finalize_vectorizes_by_default_and_the_switch_turns_it_off():
     for enabled, step in ((True, 2), (False, 1)):
         sdfg = offloaded(zekin("klev", dace.float64), f"auto_switch_{enabled}")
-        with dace.config.set_temporary("optimizer", "canonicalization", "gpu_auto_specialize", value=enabled):
-            finalize_for_target(sdfg, "gpu")
+        finalize_for_target(sdfg, "gpu", gpu=GPUSpecializationOptions(auto_specialize=enabled))
         strided = [
             int(node.map.range[-1][2])
             for node, parent in sdfg.all_nodes_recursive()

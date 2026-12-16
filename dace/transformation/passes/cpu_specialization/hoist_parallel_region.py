@@ -119,7 +119,6 @@ import sympy
 from ordered_set import OrderedSet
 
 from dace import SDFG, Memlet, data, dtypes, properties, subsets, symbolic
-from dace.config import Config
 from dace.libraries.standard.nodes import FillLibraryNode, MergeLibraryNode, Reduce
 from dace.sdfg import memlet_utils, nodes
 from dace.sdfg import utils as sdutil
@@ -160,6 +159,10 @@ SHARED_LIFETIMES = (
     dtypes.AllocationLifetime.Global,
     dtypes.AllocationLifetime.External,
 )
+
+
+#: Iterations of work per thread of a hoisted team: the team takes one thread per this many.
+PARALLEL_MIN_WORK_PER_THREAD = 1024
 
 
 def top_level_nodes(state: SDFGState) -> list[nodes.Node]:
@@ -1011,11 +1014,7 @@ def outline(loop: LoopRegion, sdfg: SDFG, keep_outside: set[str]) -> None:
                     wrap_code_node_in_unit_map(block, node, WORKSHARED, "_single")
     team, _ = wrap_code_node_in_unit_map(state, nsdfg, dtypes.ScheduleType.CPU_Persistent, "_team")
     if work is not None:
-        share = int(Config.get("compiler", "cpu", "parallel_min_work_per_thread"))
-        if share > 0:
-            team.map.omp_team_work = work / sympy.Integer(share)
-        else:
-            team.map.omp_team_work = 0
+        team.map.omp_team_work = work / sympy.Integer(PARALLEL_MIN_WORK_PER_THREAD)
 
 
 def distribute_over_components(loop: LoopRegion) -> list[LoopRegion] | None:

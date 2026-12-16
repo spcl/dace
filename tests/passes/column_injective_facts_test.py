@@ -66,9 +66,7 @@ def loops(sdfg: dace.SDFG) -> list[LoopRegion]:
 def derived(facts: dict, guards: bool, program=corner_scatter) -> dace.SDFG:
     """The scatter through canonicalization's parallelism derivation, where :class:`InjectiveColumnScatters` runs."""
     sdfg = dace.program(facts=facts)(program).to_sdfg(simplify=True)
-    with dace.config.temporary_config():
-        dace.Config.set("optimizer", "canonicalization", "guards", value=guards)
-        canonicalize(sdfg, target="cpu", validate=True, validate_all=False, stages=STAGES)
+    canonicalize(sdfg, target="cpu", validate=True, validate_all=False, stages=STAGES, guards=guards)
     return sdfg
 
 
@@ -142,9 +140,7 @@ def test_one_check_versions_consecutive_scatters_together():
 def test_the_guarded_scatter_runs_on_the_gpu_with_more_rows_than_a_grid_spans_in_y():
     """69k rows: the check as a 2-D map launched a grid of 68920 in y, which CUDA refuses ("invalid argument")."""
     sdfg = dace.program(corner_scatter).to_sdfg(simplify=True)
-    with dace.config.temporary_config():
-        dace.Config.set("optimizer", "canonicalization", "guards", value=True)
-        canonicalize(sdfg, target="gpu", validate=True, validate_all=False)
+    canonicalize(sdfg, target="gpu", validate=True, validate_all=False, guards=True)
     offload_to_gpu(sdfg)
     finalize_for_target(sdfg, "gpu")
     import cupy  # only the GPU leg needs it
@@ -186,9 +182,7 @@ def test_the_shared_probes_after_a_declared_lift_answer_as_fresh_ones():
     # so it kept answering from the sweep's record: a pinned corner loop still refused on its scatter, and the time
     # loop on a store the lift had turned into a map.
     sdfg = dace.program(facts={"nodelist": COLUMN})(two_scatters).to_sdfg(simplify=True)
-    with dace.config.temporary_config():
-        dace.Config.set("optimizer", "canonicalization", "guards", value=False)
-        canonicalize(sdfg, target="cpu", validate=True, validate_all=False, stages=STAGES[:-1])
+    canonicalize(sdfg, target="cpu", validate=True, validate_all=False, stages=STAGES[:-1], guards=False)
     results: dict = {}
     ParallelizeLoops().apply_pass(sdfg, results)
     session = probes_of(results)

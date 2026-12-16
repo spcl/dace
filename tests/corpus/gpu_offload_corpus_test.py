@@ -29,13 +29,10 @@ from tests.corpus import corpus_suite as suite
 
 
 def canon_gpu(sdfg: dace.SDFG) -> None:
-    """The canonicalize-then-offload GPU pipeline with the taskloop knob off, named rather than inherited:
+    """The canonicalize-then-offload GPU pipeline, with the stream count named rather than inherited:
     a test that reads the ambient config asserts about whichever configuration the box carries."""
     canonicalize(sdfg, validate=False, validate_all=False, target="gpu")
-    with (
-        dace.config.set_temporary("optimizer", "gpu_taskloop_heuristics", value=False),
-        dace.config.set_temporary("compiler", "cuda", "max_concurrent_streams", value=-1),
-    ):
+    with dace.config.set_temporary("compiler", "cuda", "max_concurrent_streams", value=-1):
         recompute_fuse_for_gpu(sdfg)
         sdfg.apply_gpu_transformations()
         select_gpu_device_block_size(sdfg)

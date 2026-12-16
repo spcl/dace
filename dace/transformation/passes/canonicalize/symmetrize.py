@@ -11,7 +11,6 @@ import sympy
 
 import dace
 from dace import SDFG, InterstateEdge, Memlet, dtypes, subsets, symbolic
-from dace.config import Config
 from dace.libraries.standard.nodes import Symmetrize
 from dace.properties import CodeBlock
 from dace.sdfg import nodes
@@ -31,6 +30,7 @@ from dace.symbolic import as_basic, as_expr
 from dace.symbolic_facts import PremiseKind
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation.passes.analysis import array_facts, loop_analysis
+from dace.transformation.passes.canonicalize import options
 from dace.transformation.passes.canonicalize.idiom_recognition.candidates import candidate_loops
 from dace.transformation.passes.canonicalize.idiom_recognition.contraction import match_copy_chain
 from dace.transformation.passes.canonicalize.loop_iteration_value import perfect_nest, unit_stride
@@ -1021,7 +1021,7 @@ def outermost_loop(block: ControlFlowBlock) -> LoopRegion:
 
 def fold_pair_sums(sdfg: SDFG, pipeline_results: dict[str, Any]) -> int | None:
     """Fold pair sums read through symmetric tables onto ``j >= i`` (module docstring)."""
-    guards = Config.get_bool("optimizer", "canonicalization", "guards")
+    guards = options.GUARDS.get()
     found = [
         fold
         for entry in candidate_loops(sdfg, pipeline_results)

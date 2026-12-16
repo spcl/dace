@@ -20,6 +20,7 @@ until a value-preserving fix is found. Do not re-add their tests without a numer
 """
 
 import os
+from unittest import mock
 
 os.environ.setdefault("MPI4PY_RC_INITIALIZE", "0")
 os.environ.setdefault("OMPI_MCA_pml", "ob1")
@@ -29,6 +30,7 @@ os.environ.setdefault("UCX_VFS_ENABLE", "n")
 import numpy as np
 
 import dace
+from dace.transformation.passes.canonicalize import libnode_parallelism
 
 
 # Reproducer: fix(canonicalize): REVERT 3 numerically-unsound fixes (silent miscompiles); keep verified... (b81ad9d538)
@@ -307,11 +309,7 @@ def test_reduction_in_sequential_loop_is_not_parallelized():
                     # in-place compute-then-accumulate max-reduction over k (nussinov's shape)
                     out[i, j] = max(out[i, j], A[i, k] + A[k, j])
 
-    with dace.config.set_temporary("compiler", "cpu", "parallel_min_work_per_region", value=REDUCTION_BREAK_EVEN):
-        assert int(dace.Config.get("compiler", "cpu", "parallel_min_work_per_region")) == REDUCTION_BREAK_EVEN, (
-            "DACE_compiler_cpu_parallel_min_work_per_region overrides the pin, so the reduction no "
-            "longer sits below the break-even; unset it to run this test"
-        )
+    with mock.patch.object(libnode_parallelism, "PARALLEL_MIN_WORK_PER_REGION", REDUCTION_BREAK_EVEN):
         sdfg = nussinov_shaped.to_sdfg(simplify=False)
         sdfg = canonicalize(
             sdfg,

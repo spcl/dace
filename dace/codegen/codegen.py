@@ -20,7 +20,6 @@ from dace.sdfg.infer_types import mapped_symbol_types, same_scalar_kind
 from dace.sdfg.scope import is_devicelevel_gpu
 from dace.sdfg.state import AbstractControlFlowRegion, LoopRegion, SDFGState
 from dace.transformation import pass_pipeline
-from dace.transformation import pass_pipeline as ppl
 from dace.transformation.dataflow.fuse_identical_connectors import FuseIdenticalConnectors
 from dace.transformation.interstate.multistate_inline import InlineMultistateSDFG
 from dace.transformation.interstate.sdfg_nesting import InlineSDFG
@@ -38,7 +37,6 @@ from dace.transformation.passes.gpu_specialization.helpers.gpu_helpers import GP
 from dace.transformation.passes.inline_tasklet_connectors import InlineTaskletConnectors
 from dace.transformation.passes.insert_async_waits import InsertAsyncWaits
 from dace.transformation.passes.insert_explicit_copies import InsertExplicitCopies
-from dace.transformation.passes.insert_memory_engine_bulk_copies import InsertMemoryEngineBulkCopies
 from dace.transformation.passes.length_one_array_scalar_conversion import ConvertLengthOneArraysToScalars
 from dace.transformation.passes.lower_dynamic_thread_block_maps import LowerDynamicThreadBlockMaps
 from dace.transformation.passes.lower_nested_gpu_device_maps import NestedGPUDeviceMapLowering
@@ -490,14 +488,6 @@ def lower_and_generate_code(sdfg: SDFG, validate: bool) -> list[CodeObject]:
     from dace.transformation.passes.memlet_access_policy_lowering import LowerMemletAccessPolicies
 
     LowerMemletAccessPolicies().apply_pass(sdfg, {})
-
-    # The experimental CUDA code generator selects memory engine copies in its preprocessing, which runs after the
-    # expansion below has already given every copy node a default implementation
-    if config.Config.get("compiler", "cuda", "implementation") == "experimental" and config.Config.get_bool(
-        "compiler", "cuda", "memory_engine_copies"
-    ):
-        ppl.Pipeline([InsertMemoryEngineBulkCopies()]).apply_pass(sdfg, {})
-        infer_types.infer_connector_types(sdfg)
 
     # Lower multiple buffering into plain loops, then make memory engine loads asynchronous by placing their waits
     # (pipelined on per-slot barriers in the lowered loops). Must happen after the copies are explicit and their

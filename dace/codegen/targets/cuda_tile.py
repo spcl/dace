@@ -20,7 +20,6 @@ from dace import SDFG, dtypes
 from dace.codegen import cppunparse
 from dace.codegen.exceptions import CodegenError
 from dace.codegen.python.kernel import Dialect, Element, KernelEmitter
-from dace.config import Config
 from dace.symbolic import TileCppPrinter
 
 #: A name the dialect spells with template arguments in brackets, ``ct::sum[0]``.
@@ -431,6 +430,4 @@ class CudaTileCppFlags:
 
     @staticmethod
     def cmake_variables() -> dict[str, str]:
-        return {
-            "CMAKE_CUDA_FLAGS": "_DACE_CMAKE_EXPAND{CMAKE_CUDA_FLAGS} " + Config.get("compiler", "cuda", "tile_args")
-        }
+        return {"CMAKE_CUDA_FLAGS": "_DACE_CMAKE_EXPAND{CMAKE_CUDA_FLAGS} --enable-tile"}

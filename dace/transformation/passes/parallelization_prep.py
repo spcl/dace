@@ -28,7 +28,6 @@ import sympy
 
 from dace import properties, subsets, symbolic
 from dace.codegen.common import sym2cpp
-from dace.config import config_int
 from dace.optionals import required
 from dace.properties import CodeBlock
 from dace.sdfg import SDFG, nodes
@@ -58,13 +57,11 @@ from dace.transformation.passes.loop_specialization import specialize_loop_under
 from dace.transformation.passes.parallelization.parallelize_loops import loop_parallelizes
 from dace.transformation.passes.unique_loop_iterators import freshen_copied_loops
 
-#: Default trip-count threshold below which a constant-trip loop is unrolled
-#: (``optimizer.canonicalization.unroll_limit``).
-DEFAULT_UNROLL_LIMIT = config_int("optimizer", "canonicalization", "unroll_limit")
-DEFAULT_UNROLL_TASKLET_BUDGET = config_int("optimizer", "canonicalization", "unroll_tasklet_budget")
-#: Default maximum number of iterations peeled (per side) when searching for a
-#: peel that unblocks parallelization (``optimizer.canonicalization.peel_limit``).
-DEFAULT_PEEL_LIMIT = config_int("optimizer", "canonicalization", "peel_limit")
+#: Trip-count threshold below which a constant-trip loop is unrolled.
+DEFAULT_UNROLL_LIMIT = 10
+DEFAULT_UNROLL_TASKLET_BUDGET = 200
+#: Maximum number of iterations peeled (per side) when searching for a peel that unblocks parallelization.
+DEFAULT_PEEL_LIMIT = 8
 #: Modulo spellings the peel rewrite folds; ``CMod`` only over a nonnegative band.
 _MODULO_FUNC_NAMES = frozenset({"Mod", "py_mod", "ftn_modulo", "CMod"})
 

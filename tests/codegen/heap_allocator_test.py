@@ -40,8 +40,7 @@ def linked_libraries(compiled) -> str:
 
 @pytest.mark.skipif(MiMalloc.library_path() is None, reason="mimalloc is not installed")
 def test_heap_arrays_come_from_mimalloc():
-    with dace.config.set_temporary("compiler", "cpu", "heap_allocator", value="mimalloc"):
-        compiled = heap_transient_sdfg("heap_mimalloc").compile()
+    compiled = heap_transient_sdfg("heap_mimalloc").compile()
     assert "mimalloc" in linked_libraries(compiled)
     A = np.random.default_rng(1).random(1000)
     B = np.zeros(1000)
@@ -59,17 +58,16 @@ def needed_libraries(compiled) -> list[str]:
 def test_a_mimalloc_program_binds_operator_delete_to_libstdcxx_not_mimalloc():
     """libmimalloc exports ``operator new`` / ``delete`` too: listed before libstdc++, a program's ``delete`` of
     memory libstdc++ allocated went to ``mi_free`` and crashed (a later program's instrumentation report)."""
-    with dace.config.set_temporary("compiler", "cpu", "heap_allocator", value="mimalloc"):
-        compiled = heap_transient_sdfg("heap_mimalloc_order").compile()
+    compiled = heap_transient_sdfg("heap_mimalloc_order").compile()
     needed = needed_libraries(compiled)
     cxx = next(i for i, name in enumerate(needed) if name.startswith("libstdc++"))
     mimalloc = next(i for i, name in enumerate(needed) if name.startswith("libmimalloc"))
     assert cxx < mimalloc, needed
 
 
+@pytest.mark.skipif(MiMalloc.library_path() is not None, reason="mimalloc is installed")
 def test_the_system_allocator_links_no_mimalloc():
-    with dace.config.set_temporary("compiler", "cpu", "heap_allocator", value="system"):
-        compiled = heap_transient_sdfg("heap_system").compile()
+    compiled = heap_transient_sdfg("heap_system").compile()
     assert "mimalloc" not in linked_libraries(compiled)
     A = np.random.default_rng(2).random(1000)
     B = np.zeros(1000)

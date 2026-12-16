@@ -15,7 +15,6 @@ import astunparse
 import sympy as sp
 
 from dace import SDFG, SDFGState, dtypes
-from dace.config import Config
 from dace.libraries.blas import Dot, Gemm, Gemv, MatMul
 from dace.libraries.linalg import Cholesky, Inv, Solve, TensorTranspose, Transpose
 from dace.libraries.sort import IntegerSort, ScatterConflictCheck
@@ -443,13 +442,13 @@ def count_depth_tree_reduction(connector_of: Callable[[nd.LibraryNode], str]):
 def count_work_norm2(node: Norm2, symbols, state):
     """Work of a Euclidean norm: ``n`` squares, ``n - 1`` additions and one square root."""
     n = input_volume(node, state, symbols, "_x")
-    return 2 * n - 1 + call_cost("sqrt", libm_costs_enabled())[0]
+    return 2 * n - 1 + call_cost("sqrt")[0]
 
 
 def count_depth_norm2(node: Norm2, symbols, state):
     """Depth of a Euclidean norm: one square layer, the addition tree, the square root."""
     n = input_volume(node, state, symbols, "_x")
-    return 1 + tree_depth(n) + call_cost("sqrt", libm_costs_enabled())[1]
+    return 1 + tree_depth(n) + call_cost("sqrt")[1]
 
 
 RADIX_BITS = 8
@@ -617,48 +616,9 @@ PYFUNC_TO_ARITHMETICS = {
     "abs": 0,
 }
 
-# (work, depth) of one double-precision libm call on its common path, in flops (an FMA is 2), used when
-# ``work_depth.transcendental_cost`` is ``libm``. Counted from glibc's sysdeps/ieee754/dbl-64 sources (exp, exp2,
-# log and log2 come from Arm optimized-routines): a table lookup plus a short minimax polynomial, not a long Taylor
-# series. sin/cos take the Cody-Waite reduced path (|x| >= 2.4); tan, atan, atan2, asin, acos and cbrt are estimates.
-LIBM_COSTS: dict[str, tuple[int, int]] = {
-    "exp": (20, 13),
-    "exp2": (18, 11),
-    "expm1": (30, 18),
-    "log": (22, 10),
-    "log2": (26, 11),
-    "log10": (26, 12),
-    "sin": (40, 22),
-    "cos": (40, 22),
-    "tan": (45, 24),
-    "sinh": (34, 22),
-    "cosh": (24, 15),
-    "tanh": (34, 22),
-    "atan": (25, 14),
-    "atan2": (30, 16),
-    "asin": (30, 16),
-    "acos": (30, 16),
-    "sqrt": (1, 1),
-    "cbrt": (20, 12),
-}
 
-TRANSCENDENTAL_COST_MODELS = ("unit", "libm")
-
-
-def libm_costs_enabled() -> bool:
-    """Whether ``work_depth.transcendental_cost`` selects the libm cost table."""
-    model = Config.get("work_depth", "transcendental_cost")
-    if model not in TRANSCENDENTAL_COST_MODELS:
-        raise ValueError(f"work_depth.transcendental_cost is {model!r}, expected one of {TRANSCENDENTAL_COST_MODELS}")
-    return model == "libm"
-
-
-def call_cost(fname: str, libm: bool) -> tuple[int, int] | None:
+def call_cost(fname: str) -> tuple[int, int] | None:
     """(work, depth) of a call to ``fname``, or None for a function the analysis does not know."""
-    if libm:
-        cost = LIBM_COSTS.get(fname.removeprefix("math."))
-        if cost is not None:
-            return cost
     unit = PYFUNC_TO_ARITHMETICS.get(fname)
     return None if unit is None else (unit, unit)
 
@@ -666,7 +626,6 @@ def call_cost(fname: str, libm: bool) -> tuple[int, int] | None:
 class ArithmeticCounter(ast.NodeVisitor):
     def __init__(self):
         self.count = 0
-        self.libm = libm_costs_enabled()
 
     def visit_BinOp(self, node):
         if isinstance(node.op, ast.MatMult):
@@ -680,7 +639,7 @@ class ArithmeticCounter(ast.NodeVisitor):
 
     def visit_Call(self, node):
         fname = astunparse.unparse(node.func)[:-1]
-        cost = call_cost(fname, self.libm)
+        cost = call_cost(fname)
         if cost is None:
             warnings.warn(f'Unrecognized function "{fname}" in tasklet code; assuming it performs zero work.')
             return self.generic_visit(node)
@@ -727,7 +686,6 @@ class DepthCounter(ast.NodeVisitor):
     def __init__(self):
         # Track the depth at which each variable was last assigned
         self.var_depths: dict[str, int] = {}
-        self.libm = libm_costs_enabled()
 
     def visit_BinOp(self, node):
         if isinstance(node.op, ast.MatMult):
@@ -744,7 +702,7 @@ class DepthCounter(ast.NodeVisitor):
 
     def visit_Call(self, node):
         fname = astunparse.unparse(node.func)[:-1]
-        cost = call_cost(fname, self.libm)
+        cost = call_cost(fname)
         if cost is None:
             warnings.warn(f'Unrecognized function "{fname}" in tasklet code; assuming it performs zero work.')
             # Still need to visit arguments to get their depth

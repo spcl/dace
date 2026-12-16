@@ -235,24 +235,13 @@ def warn_if_cxx_miscompiles_inline_selects() -> None:
     )
 
 
-def emits_tree_reductions(experimental: bool) -> bool:
-    """Whether a WCR accumulator folds into a tree reduction rather than a per-thread atomic.
-
-    Always on for the experimental targets -- the fold IS how they lower a reduction, so there is
-    nothing to opt into. The legacy targets keep it behind ``compiler.emit_tree_reductions``.
-    """
-    return experimental or config.Config.get_bool("compiler", "emit_tree_reductions")
-
-
 def cuda_emits_tree_reductions() -> bool:
-    """:func:`emits_tree_reductions` for whichever CUDA codegen ``compiler.cuda.implementation`` picks.
+    """Whether a GPU WCR accumulator folds into a block tree reduction rather than a per-thread atomic.
 
     The fold redirects each thread's WCR write into its register partial, which only the readable CPU generator
     (the one emitting the kernel tasklets) does: under main's ``CPUCodeGen`` the per-thread write stays an atomic.
     """
-    return readable_cpu() and emits_tree_reductions(
-        config.Config.get("compiler", "cuda", "implementation") == "experimental"
-    )
+    return readable_cpu()
 
 
 def get_gpu_backend() -> str:

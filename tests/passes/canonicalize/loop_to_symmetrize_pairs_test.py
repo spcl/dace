@@ -10,6 +10,7 @@ import dace
 from dace.sdfg.state import ConditionalBlock, LoopRegion
 from dace.symbolic import InconsistentAssumptionsError, Premise, PremiseKind
 from dace.transformation.passes.canonicalize import pipeline
+from dace.transformation.passes.canonicalize.options import canonicalize_options
 
 N = dace.symbol("N")
 G = dace.symbol("G")
@@ -86,7 +87,7 @@ def packed(n: int, symmetric: bool = True) -> np.ndarray:
 
 def ingested(function, facts: dict, guards: bool) -> dace.SDFG:
     sdfg = dace.program(facts=facts)(function).to_sdfg(simplify=True)
-    with dace.config.set_temporary("optimizer", "canonicalization", "guards", value=guards):
+    with canonicalize_options(guards=guards):
         for stage in pipeline.ingest("cpu"):
             stage[1].apply_pass(sdfg, {})
     sdfg.validate()

@@ -1,8 +1,6 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
 """GPU stream scheduling strategies, which set ``Node.gpu_stream_id`` on the root SDFG, and the wiring primitives
-that :class:`GPUStreamWiring` applies afterwards.
-
-``compiler.cuda.gpu_stream_scheduler`` selects a strategy; :func:`configured_stream_scheduler` builds it."""
+that :class:`GPUStreamWiring` applies afterwards."""
 
 import copy
 from collections import defaultdict
@@ -12,7 +10,7 @@ from ordered_set import OrderedSet
 
 import dace
 from dace import SDFG, SDFGState, data, dtypes, properties
-from dace.config import Config, config_int
+from dace.config import config_int
 from dace.libraries.standard.helper import GPU_KERNEL_ACCESSIBLE_STORAGES, GPU_RESIDENT_STORAGES
 from dace.libraries.standard.nodes.sync import GPU_STREAM, Sync, SyncScope
 from dace.libraries.standard.nodes.sync import STREAM_CONNECTOR as SYNC_STREAM_CONNECTOR
@@ -382,19 +380,14 @@ class AutoGPUStreamScheduler(GPUStreamSchedulingStrategy):
     the rule of waiting only before a host read; a loop whose host work reads what its kernels wrote also waits at the
     end of its body, for the next iteration."""
 
-    def __init__(self, synchronize_on_exit: bool | None = None):
-        # ``None`` reads ``compiler.cuda.synchronize_on_exit``
-        self._synchronize_on_exit: bool | None = synchronize_on_exit
+    def __init__(self, synchronize_on_exit: bool = True):
+        # False drops the exit wait of a sink whose outputs stay on the device (a host app that syncs on its own)
+        self._synchronize_on_exit = synchronize_on_exit
         # The ``MIXED`` states, synchronized by ``_inside_mixed``
         self._mixed_blocks: list[Any] = []
         self._inside_mixed = per_state_stream_scheduler()
         self._state_kinds: dict[SDFGState, NodeKind] = {}
         self._gpu_written: OrderedSet[str] = OrderedSet()
-
-    def should_synchronize_on_exit(self) -> bool:
-        if self._synchronize_on_exit is not None:
-            return self._synchronize_on_exit
-        return bool(Config.get("compiler", "cuda", "synchronize_on_exit"))
 
     def depends_on(self) -> list[type[ppl.Pass] | ppl.Pass]:
         return [*super().depends_on(), SplitStateByGPUClass]
@@ -521,7 +514,7 @@ class AutoGPUStreamScheduler(GPUStreamSchedulingStrategy):
 
     def append_exit_syncs(self, sdfg: dace.SDFG, sync_states, stream_array_name: str):
         """Sync after each sink block that GPU work, its own or queued before it, leaves unfinished. The host must
-        wait if that work wrote a non-transient host array, or if ``compiler.cuda.synchronize_on_exit`` is set."""
+        wait if that work wrote a non-transient host array, or if the strategy synchronizes on exit."""
         for block in list(sdfg.nodes()):
             if sdfg.out_degree(block) > 0:
                 continue
@@ -530,33 +523,13 @@ class AutoGPUStreamScheduler(GPUStreamSchedulingStrategy):
             if not pending:
                 continue
             host_visible = any(isinstance(b, SDFGState) and sink_writes_host_visible_output(b) for b in pending)
-            if host_visible or self.should_synchronize_on_exit():
+            if host_visible or self._synchronize_on_exit:
                 append_program_end_sync_state(sdfg, block, stream_array_name)
 
 
 def per_state_stream_scheduler() -> PerComponentGPUStreamScheduler:
     """Every state waits for the GPU work it issued, all on stream 0: the per-component rule on one stream."""
     return PerComponentGPUStreamScheduler(max_concurrent_streams=-1)
-
-
-#: ``compiler.cuda.gpu_stream_scheduler`` values and the strategies they build.
-STREAM_SCHEDULERS = {
-    "auto": AutoGPUStreamScheduler,
-    "per_state": per_state_stream_scheduler,
-    "per_component": PerComponentGPUStreamScheduler,
-}
-
-
-def configured_stream_scheduler() -> GPUStreamSchedulingStrategy:
-    """The strategy ``compiler.cuda.gpu_stream_scheduler`` names.
-
-    :raises ValueError: The setting names no strategy."""
-    name = str(Config.get("compiler", "cuda", "gpu_stream_scheduler"))
-    if name not in STREAM_SCHEDULERS:
-        raise ValueError(
-            f"compiler.cuda.gpu_stream_scheduler is {name!r}; choose one of {', '.join(sorted(STREAM_SCHEDULERS))}"
-        )
-    return STREAM_SCHEDULERS[name]()
 
 
 def allocate_stream_array(sdfg: SDFG, num_streams: int):

@@ -26,7 +26,6 @@ from ordered_set import OrderedSet
 import dace
 from dace import SDFG, InterstateEdge, Memlet, data, dtypes, properties, subsets, symbolic
 from dace import graphlib as nx
-from dace.config import Config
 from dace.cpf_lowering import LoopClass
 from dace.frontend.operations import detect_reduction_type
 from dace.libraries.blas.nodes.matmul import MatMul
@@ -56,6 +55,7 @@ from dace.transformation.interstate.condition_fusion import ConditionFusion
 from dace.transformation.interstate.loop_to_map import LoopRefusal, Refusal
 from dace.transformation.passes.analysis import array_facts, loop_analysis
 from dace.transformation.passes.analysis.loop_analysis import innermost_loop
+from dace.transformation.passes.canonicalize import options
 from dace.transformation.passes.loop_specialization import (
     SPECIALIZATION_FALLBACK_PIN,
     accumulation,
@@ -2411,7 +2411,7 @@ def level_case(loop: LoopRegion, context: ContractContext) -> tuple[Schedule, bo
     if not context.session.verdict(loop, frozenset({target}), frozenset({target})).accepted:
         return None
     validity = not level_declared(loop, schedule, context.session.resolver)
-    if validity and not Config.get_bool("optimizer", "canonicalization", "guards"):
+    if validity and not options.GUARDS.get():
         return None
     return schedule, validity
 
