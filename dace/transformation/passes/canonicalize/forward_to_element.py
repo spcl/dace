@@ -268,6 +268,9 @@ def accumulates_a_product(sdfg: SDFG, states: list[SDFGState], scalar: str) -> b
             # The sum may go to a staging scalar copied back into ``scalar`` (``acc = acc + t``)
             if not any(access_data(e.src) == scalar for e in state.in_edges(update)):
                 continue
+            # A sum: a ``max`` or ``min`` of products is no contraction
+            if "+" not in update.code.as_string:
+                continue
             for edge in state.in_edges(update):
                 term = edge.src
                 if access_data(term) == scalar or not isinstance(term, nodes.AccessNode):
