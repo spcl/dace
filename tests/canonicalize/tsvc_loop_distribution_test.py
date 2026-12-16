@@ -1,13 +1,8 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
-"""Loop DISTRIBUTION on the TSVC kernels it frees, asserted structurally and numerically.
+"""Structural and numerical tests for loop distribution on TSVC kernels.
 
-Every kernel here was one sequential loop until the split learned something: to order more than
-two groups instead of flipping one bit, to follow a producer chain across states, to keep a
-carried scalar's reader and writer in one group, to read an in-place ``a[i] = a[i] + x[i]`` as
-data-parallel rather than as a recurrence, and to drop the dead staging the per-group pruning
-leaves behind. The assertions are on what ``canonicalize`` PRODUCES -- how many sequential loops
-survive and which arrays each still writes -- because a numeric comparison alone passes just as
-happily on the un-split loop, and "it parallelized" is the property at stake.
+Structure is asserted alongside values because a numeric comparison alone also passes on an
+unsplit loop.
 """
 
 import os
@@ -38,11 +33,7 @@ def canonicalized(name):
 
 
 def distributed(name):
-    """``(kernel, sdfg)`` stopped right after ``DistributeLoops``, where the split's own output shows.
-
-    The full recipe turns the split's loops into maps and re-fuses what belongs together, so the
-    number and ORDER of the loops the split emitted is only readable here.
-    """
+    """``(kernel, sdfg)`` stopped right after ``DistributeLoops``, before maps and re-fusion hide loop count/order."""
     kernel = tsvc.collect(name=name)[0]
     sdfg = tsvc.to_sdfg(kernel, "split_" + name, simplify=True)
     for stage_label, unit in first_round_stages(build_stages()):
@@ -67,11 +58,7 @@ def split_loops_in_order(sdfg):
 
 
 def reaches(state, src, dst):
-    """Whether the dataflow FORCES ``src`` to run before ``dst`` -- a path between them.
-
-    Two scopes in one state with no path between them are UNORDERED, so a topological listing
-    would report an order the graph does not actually promise. Only a path does.
-    """
+    """Whether dataflow forces ``src`` before ``dst``; unordered scopes have no path."""
     seen, stack = {id(src): None}, [src]
     while stack:
         node = stack.pop()
@@ -134,10 +121,9 @@ def written_arrays(loop):
 
 
 def assert_matches_reference(kernel, sdfg):
-    """The canonicalized kernel must reproduce the numpy reference element for element.
+    """Canonicalized kernel must reproduce the numpy reference element for element.
 
-    Structure is read off ``sdfg`` BEFORE this runs: compiling is one-way, and the SDFG a
-    ``CompiledSDFG`` still points at is not the object to inspect afterwards.
+    Read structure off ``sdfg`` before compiling; compiling is one-way.
     """
     arrays, call_kwargs = tsvc.make_inputs(kernel)
     ref = {n: a.copy() for n, a in arrays.items()}
@@ -155,8 +141,7 @@ def test_s211_reader_and_writer_of_b_become_two_maps():
     """``a[i] = b[i-1] + c[i]*d[i]; b[i] = b[i+1] - e[i]*d[i]``.
 
     ``b`` is read one behind by one statement and one ahead by the other, so no single loop is
-    parallel -- but the ``b`` writer read AHEAD of its own store, which puts it first, and ``a``
-    then reads the finished ``b``. Two loops, both data-parallel.
+    parallel; the ``b`` writer reads ahead of its store, so it runs first and ``a`` reads finished ``b``.
     """
     kernel, sdfg = canonicalized("s211_d_single")
     assert residual_loops(sdfg) == [], "s211 must distribute into two parallel maps"
@@ -167,9 +152,8 @@ def test_s211_reader_and_writer_of_b_become_two_maps():
 def test_s261_dead_staging_does_not_keep_the_clone_sequential():
     """``t = a[i]+b[i]; a[i] = t + c[i-1]; c[i] = c[i]*d[i]``.
 
-    The split fires either way; what used to cost the ``c`` clone its map is the dead read of
-    ``c[i-1]`` the pruning left behind, staged into a transient nothing reads and held alive by
-    ordering edges. With the staging gone the clone reads and writes only ``c[i]``.
+    Pruning must drop the dead ``c[i-1]`` read and its unused staging so the ``c`` clone reads and writes
+    only ``c[i]`` and maps.
     """
     kernel, sdfg = canonicalized("s261_d_single")
     assert residual_loops(sdfg) == [], "s261 must distribute into two parallel maps"
@@ -178,13 +162,11 @@ def test_s261_dead_staging_does_not_keep_the_clone_sequential():
 
 
 def test_s261_runs_the_writer_of_c_before_its_reader():
-    """The ORDER the s261 split has to pick, asserted on both forms it passes through.
+    """The s261 split order, asserted on both forms it passes through.
 
-    ``a[i] = (a[i] + b[i]) + c[i - 1]`` reads the ``c`` that ``c[i] = c[i] * d[i]`` stored one
-    iteration earlier -- a true carried dependence at distance 1 -- so only one order of the two
-    loops reproduces the fused loop: all of ``c``, then all of ``a``. Run them the other way round
-    and the reader sees the ORIGINAL ``c``, which still validates and still parallelizes. Counting
-    loops or maps cannot tell the two apart, so the order is what has to be pinned.
+    ``a[i] = (a[i] + b[i]) + c[i - 1]`` reads the ``c`` stored one iteration earlier, a carried
+    dependence at distance 1, so only ``c`` then ``a`` reproduces the fused loop. Reverse order sees the
+    original ``c`` and still validates/parallelizes, so pin the loop order.
     """
     _kernel, split = distributed("s261_d_single")
     assert split_loops_in_order(split) == [["c"], ["a"]], "the c loop must be emitted before the a loop"
@@ -201,29 +183,22 @@ def test_s261_runs_the_writer_of_c_before_its_reader():
 
 
 def test_s241_raw_dependence_cycle_is_refused():
-    """``a[i] = b[i]*c[i]*d[i]; b[i] = a[i]*a[i+1]*d[i]`` -- the split must NOT fire on this shape.
+    """``a[i] = b[i]*c[i]*d[i]; b[i] = a[i]*a[i+1]*d[i]`` -- the split must NOT fire.
 
-    S1 feeds S2 through ``a[i]`` in the same iteration, and S2 reads ``a[i + 1]`` before a later
-    iteration of S1 overwrites it. The first constraint puts S1 first, the second puts S2 first,
-    and no order of the two loops satisfies both -- which is why TSVC files this kernel under node
-    splitting rather than distribution. Splitting it either way silently changes the values.
-
-    Pinned on the RAW shape, which is what this refusal protects. Later in the recipe
-    ``BreakAntiDependence(forward_reads=True)`` snapshots ``a``, so the ``a[i + 1]`` read no longer
-    names the array S1 writes; with the cycle broken the distribution IS legal and the recipe does
-    take it. Turning that pass off leaves this kernel one sequential loop, which is the property
-    the refusal is responsible for.
+    S1 feeds S2 through ``a[i]`` in the same iteration, and S2 reads ``a[i + 1]`` before S1's next
+    iteration overwrites it: S1 must run first on one constraint and S2 on the other, so neither order
+    is legal. Pinned on the RAW shape; later ``BreakAntiDependence(forward_reads=True)`` snapshots
+    ``a`` and may legally enable distribution.
     """
     _kernel, split = distributed("s241_d_single")
     assert split_loops_in_order(split) == [["a", "b"]], "s241 is a dependence cycle and must stay one loop"
 
 
 def test_s243_dependence_cycle_is_refused():
-    """``a[i] = ..; b[i] = a[i] + ..; a[i] = b[i] + a[i+1]*d[i]`` -- the same cycle, three statements.
+    """``a[i] = ..; b[i] = a[i] + ..; a[i] = b[i] + a[i+1]*d[i]`` -- three-statement dependence cycle.
 
-    ``a`` and ``b`` feed each other within the iteration and ``a[i + 1]`` reaches back across it,
-    so the groups are one strongly connected component however they are cut. Unlike ``s241`` this
-    one is never distributed at all: the split declines it at every point in the recipe.
+    ``a`` and ``b`` feed each other within an iteration and ``a[i + 1]`` reaches across it, so the groups
+    form one strongly connected component and the split declines at every point in the recipe.
     """
     _kernel, split = distributed("s243_d_single")
     assert split_loops_in_order(split) == [["a", "b"]], "s243 is a dependence cycle and must stay one loop"
@@ -232,10 +207,9 @@ def test_s243_dependence_cycle_is_refused():
 def test_s3251_three_groups_need_a_sorted_order():
     """``a[i+1] = b[i]+c[i]; b[i] = c[i]*e[i]; d[i] = a[i]*e[i]`` -- three groups, two constraints.
 
-    ``d`` reads ``a`` before ``a``'s own store reaches that element, and ``a``'s statement reads the
-    ``b`` the third group overwrites. One order satisfies both, and it is not expressible as "which
-    of two goes first". The body is also three STATES, so the producer cones have to cross them to
-    see the groups apart at all.
+    ``d`` reads ``a`` before its store reaches that element, and ``a`` reads the ``b`` overwritten by the
+    third group. One legal order exists, but not a binary choice. The body has three states, so cones
+    must cross them to separate the groups.
     """
     kernel, sdfg = canonicalized("s3251_d_single")
     assert residual_loops(sdfg) == [], "s3251 must distribute into parallel maps"
@@ -246,10 +220,9 @@ def test_s3251_three_groups_need_a_sorted_order():
 def test_s2251_carried_scalar_stays_with_its_reader_and_then_rotates():
     """``a[i] = s*e[i]; s = b[i]+c[i]; b[i] = a[i]+d[i]`` -- ``s`` holds ``b[i-1]+c[i-1]``.
 
-    No order of ``s``'s reader against its writer reproduces the fused loop, so they stay in one
-    group and only the ``b`` statement is peeled off. That is what makes the rotation legal: in the
-    peeled group ``b`` is no longer written, so ``s``'s producer can be re-evaluated one iteration
-    back and the carry disappears.
+    No order separates ``s``'s reader from its writer, so they stay one group and only ``b`` is peeled.
+    With ``b`` no longer written in that group, ``s``'s producer rotates one iteration back and the carry
+    disappears.
     """
     kernel, sdfg = canonicalized("s2251_d_single")
     assert residual_loops(sdfg) == [], "s2251 must lose its carried scalar and fully parallelize"
@@ -269,9 +242,8 @@ def test_s2251_peel_limit_zero_keeps_the_carried_loop():
 def test_s222_elementwise_statement_is_peeled_off_the_recurrence():
     """``a[i] += b[i]*c[i]; e[i] = e[i-1]*e[i-1]; a[i] -= b[i]*c[i]``.
 
-    Both arrays are read and written by the loop. Only ``e`` reads an element other than the one it
-    writes, so only ``e`` keeps a sequential loop; the ``a`` statements are per-element and become a
-    map. Reading ``a`` as carried too leaves no free group and refuses the split outright.
+    Only ``e`` reads an element other than the one it writes, so only ``e`` stays sequential while the
+    ``a`` statements become a map. Treating ``a`` as carried too leaves no free group and refuses.
     """
     kernel, sdfg = canonicalized("s222_d_single")
     loops = residual_loops(sdfg)

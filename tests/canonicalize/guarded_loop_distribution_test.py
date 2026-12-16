@@ -1,7 +1,6 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
-"""Statement distribution through a guarded branch (ICON velocity_tendencies' CFL clipping, ``mo_velocity_advection``):
-each statement gets its own copy of the guard and recomputes the scalar temporary, so the column loop distributes into
-one loop per statement."""
+"""Guarded-branch statement distribution (ICON velocity_tendencies CFL clipping): each statement gets its own
+copy of the guard and recomputes the scalar temporary."""
 
 import ctypes
 import os
@@ -33,8 +32,8 @@ def guarded_column(
 
 
 def test_a_guarded_body_distributes_one_loop_per_statement():
-    """Each statement keeps its own copy of the guard and recomputes ``vcfl``; the store to ``z`` runs last, after the
-    two statements that read ``z`` through ``vcfl``."""
+    """Each statement keeps its guard copy and recomputes ``vcfl``; the ``z`` store runs last, after the two
+    statements reading ``z`` through ``vcfl``."""
     sdfg = guarded_column.to_sdfg(simplify=True)
     sdfg.name = "guarded_column"
     assert sum(isinstance(r, LoopRegion) for r in sdfg.all_control_flow_regions(recursive=True)) == 1
@@ -97,7 +96,6 @@ def cfl_reference(z: np.ndarray, dd: np.ndarray, dtime: float, wlim: float) -> d
     }
 
 
-# Reproducer: Canon: a guarded store of a truth value the loop counter does not index is a logical reduc... (84da7dacc5)
 def test_the_cfl_clipping_loop_distributes_into_maps_and_reductions():
     sdfg = cfl_clipping.to_sdfg(simplify=True)
     sdfg.name = "guarded_cfl_clipping"
