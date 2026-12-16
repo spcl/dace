@@ -185,6 +185,51 @@ def test_a_vectorized_zekin_computes_what_numpy_does(dtype):
     assert np.abs(cp.asnumpy(out).astype(np.float64) - expected).max() < TOLERANCE[dtype]
 
 
+def body_scalar_into_nest_kernel() -> dace.SDFG:
+    """``for i in GPU_Device map(0:N): d = A[i] - B[i]; C[i] += 3 * d`` with the accumulation in a nest inlining cannot
+    take."""
+    inner = dace.SDFG("accumulate_inner")
+    inner.add_symbol("i", dace.int64)
+    inner.add_scalar("s", dace.float32)
+    inner.add_array("o", [NPROMA], dace.float32)
+    istate = inner.add_state()
+    acc = istate.add_tasklet("acc", {"a", "c"}, {"b"}, "b = c + 3 * a")
+    istate.add_edge(istate.add_read("s"), None, acc, "a", dace.Memlet("s[0]"))
+    istate.add_edge(istate.add_read("o"), None, acc, "c", dace.Memlet("o[i]"))
+    istate.add_edge(acc, "b", istate.add_write("o"), None, dace.Memlet("o[i]"))
+    sdfg = dace.SDFG("auto_body_scalar_into_nest")
+    for name in "ABC":
+        sdfg.add_array(name, [NPROMA], dace.float32, storage=dace.StorageType.GPU_Global)
+    sdfg.add_scalar("d", dace.float32, transient=True)
+    state = sdfg.add_state()
+    entry, exit_ = state.add_map("m", {"i": f"0:{NPROMA}"}, schedule=dace.ScheduleType.GPU_Device)
+    sub = state.add_tasklet("sub", {"a", "b"}, {"c"}, "c = a - b")
+    state.add_memlet_path(state.add_read("A"), entry, sub, dst_conn="a", memlet=dace.Memlet("A[i]"))
+    state.add_memlet_path(state.add_read("B"), entry, sub, dst_conn="b", memlet=dace.Memlet("B[i]"))
+    d = state.add_access("d")
+    state.add_edge(sub, "c", d, None, dace.Memlet("d[0]"))
+    nest = state.add_nested_sdfg(inner, {"s", "o"}, {"o"}, symbol_mapping={"i": "i"})
+    nest.no_inline = True
+    state.add_edge(d, None, nest, "s", dace.Memlet("d[0]"))
+    state.add_memlet_path(state.add_read("C"), entry, nest, dst_conn="o", memlet=dace.Memlet("C[i]"))
+    state.add_memlet_path(nest, exit_, state.add_write("C"), src_conn="o", memlet=dace.Memlet("C[i]"))
+    sdfg.validate()
+    return sdfg
+
+
+# Reproducer: the scope test admitted this kernel, the vectorizer left its map scalar (a kept nest takes a body value),
+# and the post-check raised "did not vectorize ... though it passed the scope test" (CloudSC single_state_body_4_map)
+def test_a_kernel_the_vectorizer_leaves_scalar_stays_scalar_and_is_reported():
+    sdfg = body_scalar_into_nest_kernel()
+    with pytest.warns(UserWarning, match="un-tiled: nested SDFG 'accumulate_inner'"):
+        report = AutoSpecializeKernels().apply_pass(sdfg, {})
+    assert report and list(report.values()) == [
+        "the vectorizer left its map scalar (a nested SDFG in its body could not be inlined)"
+    ], report
+    assert set(kernel_steps(sdfg)) == {1}
+    sdfg.validate()
+
+
 if __name__ == "__main__":
     for t in (dace.float64, dace.float32, dace.float16):
         test_each_thread_takes_one_16_byte_word_of_the_unit_stride_axis(t)
@@ -194,6 +239,7 @@ if __name__ == "__main__":
     test_a_kernel_out_of_scope_is_unchanged_and_reported(transpose, "b is not unit stride along jc")
     test_a_kernel_out_of_scope_is_unchanged_and_reported(column_sum, "write-conflict-resolved output s")
     test_a_coarsened_kernel_is_reported()
+    test_a_kernel_the_vectorizer_leaves_scalar_stays_scalar_and_is_reported()
     test_finalize_vectorizes_by_default_and_the_switch_turns_it_off()
     test_a_masked_store_stays_ordered_after_the_copy_of_its_destination()
     for t in (dace.float64, dace.float32, dace.float16):

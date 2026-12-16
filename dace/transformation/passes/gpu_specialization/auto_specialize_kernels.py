@@ -22,7 +22,9 @@ is never rounded up. A kernel stays unchanged, with the reason in the pass resul
 * has a write-conflict-resolved output, is a tree reduction, or is already tiled into thread blocks,
 * spans fewer elements of ``threadIdx.x`` than one word holds,
 * branches on data that differs per lane,
-* holds a body the vectorizer refuses (an inner map, a library node, per-lane control flow).
+* holds a body the vectorizer refuses (an inner map, a library node, per-lane control flow), or one whose nested
+  SDFG body flattening cannot inline and that indexes by the lane (the vectorizer then leaves the map scalar, which
+  only the vectorization shows).
 
 The vectorizer normalizes every map and write-conflict resolution of the SDFG it runs on, so each chosen kernel is
 vectorized alone in a nested SDFG, inlined back after: no other kernel changes. A kernel that passes the test and is
@@ -45,7 +47,11 @@ from dace.transformation.interstate import sdfg_nesting
 from dace.transformation.passes.canonicalize.annotate_loop_kinds import label_loops_around
 from dace.transformation.passes.gpu_block_size_selection import map_is_tree_reduction, scope_contains_threadblock_map
 from dace.transformation.passes.gpu_specialization.block_tile_kernels import is_kernel
-from dace.transformation.passes.vectorization.utils.map_predicates import is_vectorizable_map, map_tile_widths
+from dace.transformation.passes.vectorization.utils.map_predicates import (
+    NO_VECTORIZE_MARKER,
+    is_vectorizable_map,
+    map_tile_widths,
+)
 
 #: Bytes of the widest aligned load or store a thread issues.
 WORD_BYTES = 16
@@ -161,14 +167,19 @@ class AutoSpecializeKernels(ppl.Pass):
             else:
                 chosen.append((state, kernel, width, key))
         for state, kernel, width, key in chosen:
-            vectorize(state, kernel, width, key)
-            report[key] = f"vectorized, {width} elements per thread"
+            if vectorize(state, kernel, width, key):
+                report[key] = f"vectorized, {width} elements per thread"
+            else:
+                report[key] = "the vectorizer left its map scalar (a nested SDFG in its body could not be inlined)"
         return report or None
 
 
-def vectorize(state: SDFGState, kernel: nodes.MapEntry, width: int, key: str) -> None:
-    """Give each thread of ``kernel`` ``width`` lanes. The vectorizer normalizes every map and WCR of the SDFG it runs
-    on, so it runs on a nested SDFG that holds the kernel alone, inlined back after."""
+def vectorize(state: SDFGState, kernel: nodes.MapEntry, width: int, key: str) -> bool:
+    """Give each thread of ``kernel`` ``width`` lanes, and return whether it did. The vectorizer marks a map it
+    deliberately leaves scalar (:data:`NO_VECTORIZE_MARKER`, with a warning): that decision falls out of body
+    flattening, after the scope test, so it is read back here and the kernel stays scalar. The vectorizer
+    normalizes every map and WCR of the SDFG it runs on, so it runs on a nested SDFG that holds the kernel alone,
+    inlined back after."""
     # The vectorizer imports canonicalization, which the codegen (and so this module) is imported under
     from dace.transformation.passes.vectorization.config import TileGroup, VectorizeConfig
     from dace.transformation.passes.vectorization.vectorize_multi_dim import VectorizeGPUMultiDim
@@ -177,13 +188,15 @@ def vectorize(state: SDFGState, kernel: nodes.MapEntry, width: int, key: str) ->
     label_loops_around(state)
     nested = xfh.nest_state_subgraph(state.sdfg, state, state.scope_subgraph(kernel), name=f"{kernel.map.label}_word")
     VectorizeGPUMultiDim(VectorizeConfig(widths=(width,), tile_group=TileGroup.THREAD)).apply_pass(nested.sdfg, {})
-    if symbolic.simplify(kernel.map.range[-1][2]) != width:
+    declined = kernel.map.label.endswith(NO_VECTORIZE_MARKER)
+    if not declined and symbolic.simplify(kernel.map.range[-1][2]) != width:
         raise RuntimeError(
             f"AutoSpecializeKernels did not vectorize {key} at {width} elements per thread, though it passed the "
             f"scope test."
         )
     order_unread_inputs(state, nested)
     sdfg_nesting.InlineSDFG.apply_to(state.sdfg, nested_sdfg=nested, save=False)
+    return not declined
 
 
 def order_unread_inputs(state: SDFGState, nested: nodes.NestedSDFG) -> None:
