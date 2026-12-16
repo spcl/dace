@@ -92,6 +92,9 @@ from dace.transformation import pass_pipeline as ppl
 from dace.transformation import transformation as xf
 from dace.transformation.dataflow.wcr_conversion import wcr_operator
 
+#: Elements of a block-private scatter copy that fit in shared memory; a larger target takes a global slice.
+SHARED_PRIVATE_ELEMENTS = 2048
+
 #: Reduction operators OpenMP's ``reduction`` clause supports (Strategy A). ``-`` /
 #: ``/`` and custom lambdas are refused (left as the correct contended atomic).
 SCATTER_REDUCIBLE_OPS = frozenset({"+", "*", "min", "max"})

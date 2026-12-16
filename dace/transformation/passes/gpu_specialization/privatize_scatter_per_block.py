@@ -12,7 +12,7 @@ A slice pays only when a block covers many more writes than the copy has element
 grid of at most the blocks the device holds resident
 (:meth:`~dace.transformation.passes.gpu_specialization.resident_blocks.DeviceLimits.resident_blocks`), each walking
 many iterations. The target must be an array of at
-most ``compiler.cuda.block_private_global_elements`` elements whose size does not grow with the iteration space, which
+most ``GLOBAL_PRIVATE_ELEMENTS`` elements whose size does not grow with the iteration space, which
 the kernel only reduces into with one associative, commutative operator with an identity and never reads
 (:func:`~dace.codegen.targets.experimental_cuda_helpers.block_reductions.block_private_target`). Anything else keeps the atomics.
 """
@@ -20,12 +20,12 @@ the kernel only reduces into with one associative, commutative operator with an 
 from typing import Any
 
 from dace import SDFG, Memlet, dtypes, properties
-from dace.config import Config
 from dace.frontend import operations
 from dace.sdfg import nodes
 from dace.sdfg.state import SDFGState
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation.dataflow.gpu_grid_stride_tiling import GPUGridStridedTiling
+from dace.transformation.passes import privatize_scatter_reduction
 from dace.transformation.passes.gpu_specialization.coarsen_scatter_kernels import COVERAGE
 from dace.transformation.passes.gpu_specialization.grid_stride_kernels import (
     as_int,
@@ -34,6 +34,9 @@ from dace.transformation.passes.gpu_specialization.grid_stride_kernels import (
     thread_block_child,
 )
 from dace.transformation.passes.gpu_specialization.resident_blocks import DeviceLimits, device_limits
+
+#: Elements of the largest scatter target a block's slice of the global buffer holds.
+GLOBAL_PRIVATE_ELEMENTS = 8192
 
 
 @properties.make_properties
@@ -50,9 +53,7 @@ class PrivatizeScatterPerBlock(ppl.Pass):
 
     def apply_pass(self, sdfg: SDFG, _pipeline_results: dict[str, Any]) -> int | None:
         """:returns: The number of targets privatized, or ``None`` if none."""
-        elements = Config.get("compiler", "cuda", "block_private_global_elements")
-        if elements <= 0:
-            return None
+        elements = GLOBAL_PRIVATE_ELEMENTS
         kernels = [
             (n, s)
             for n, s in sdfg.all_nodes_recursive()
@@ -96,10 +97,7 @@ class PrivatizeScatterPerBlock(ppl.Pass):
             ):
                 continue  # one block-invariant element: a tree reduction, not a scatter
             size = as_int(desc.total_size)
-            if (
-                size is not None
-                and not Config.get("compiler", "cuda", "block_private_shared_elements") < size <= elements
-            ):
+            if size is not None and not privatize_scatter_reduction.SHARED_PRIVATE_ELEMENTS < size <= elements:
                 continue  # fits shared memory, or no slice holds it
             if isinstance(desc.dtype, dtypes.vector):
                 continue

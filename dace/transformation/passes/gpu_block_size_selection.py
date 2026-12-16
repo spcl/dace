@@ -97,9 +97,8 @@ def next_power_of_two(value: int) -> int:
 
 
 def coalesced_lane_floor() -> int:
-    """Fewest threads on a multi-dimensional block's coalesced axis: half a warp of the backend, or
-    ``compiler.cuda.block_min_lanes`` where that is larger, rounded up to a power of two."""
-    return next_power_of_two(max(gpu_warp_size() // 2, Config.get("compiler", "cuda", "block_min_lanes")))
+    """Fewest threads on a multi-dimensional block's coalesced axis: half a warp of the backend."""
+    return gpu_warp_size() // 2
 
 
 def domain_matched_block(

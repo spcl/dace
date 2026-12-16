@@ -4,12 +4,13 @@
 import numpy as np
 from ordered_set import OrderedSet
 
-from dace import Config, cpf_lowering, data, dtypes, subsets, symbolic
+from dace import cpf_lowering, data, dtypes, subsets, symbolic
 from dace import memlet as mmlt
 from dace.codegen.common import cuda_emits_tree_reductions, sym2cpp
 from dace.codegen.targets import cpp
 from dace.frontend import operations
 from dace.sdfg import SDFG, SDFGState, nodes
+from dace.transformation.passes import privatize_scatter_reduction
 from dace.transformation.passes.cpu_specialization import range_privatize_scatter_reductions as rpsr
 from dace.transformation.passes.privatize_scatter_reduction import accumulator_scales_with_map
 
@@ -277,7 +278,7 @@ def block_private_capacities(
     size = desc.total_size
     fixed = not symbolic.issymbolic(size, sdfg.constants)
     copies = []
-    shared = Config.get("compiler", "cuda", "block_private_shared_elements")
+    shared = privatize_scatter_reduction.SHARED_PRIVATE_ELEMENTS
     if shared > 0 and not (fixed and int(size) > shared):
         copies.append((None, int(size) if fixed else shared))
         if fixed:
@@ -290,7 +291,7 @@ def block_private_capacities(
 
 def shared_scatter_target(sdfg: SDFG, state: SDFGState, scope_entry: nodes.MapEntry, name: str, desc) -> bool:
     """Whether the scatter WCR target ``name`` of ``scope_entry`` is privatized per block in shared memory: a
-    :func:`block_private_target` of at most ``compiler.cuda.block_private_shared_elements`` elements, or of a symbolic
+    :func:`block_private_target` of at most ``SHARED_PRIVATE_ELEMENTS`` elements, or of a symbolic
     size checked against that capacity at run time."""
     return any(
         buffer is None for buffer, unused_capacity in block_private_capacities(sdfg, state, scope_entry, name, desc)

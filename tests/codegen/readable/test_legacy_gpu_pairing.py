@@ -39,7 +39,6 @@ def device_code(program) -> str:
         dace.config.set_temporary("compiler", "cpu", "implementation", value="experimental_readable"),
         dace.config.set_temporary("compiler", "cuda", "implementation", value="legacy"),
         dace.config.set_temporary("compiler", "cuda", "backend", value="hip"),
-        dace.config.set_temporary("compiler", "emit_tree_reductions", value=False),
     ):
         sdfg = program.to_sdfg()
         canonicalize(sdfg, target="gpu", validate_all=False)

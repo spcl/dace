@@ -21,8 +21,7 @@ import pytest
 import dace
 from dace.transformation.passes.gpu_specialization.gpu_stream_scheduling import (
     AutoGPUStreamScheduler,
-    PerComponentGPUStreamScheduler,
-    configured_stream_scheduler,
+    per_state_stream_scheduler,
 )
 from dace.transformation.passes.gpu_specialization.helpers.gpu_helpers import GPU_STREAM_ARRAY
 from tests.utils import GPUStreamPipeline, gpu_stream_sdfg, stream_syncs
@@ -123,18 +122,6 @@ def test_gpu_states_around_a_mixed_block_keep_the_auto_rule():
     } == {0}
 
 
-def test_configured_stream_scheduler_builds_the_named_strategy():
-    with dace.config.set_temporary("compiler", "cuda", "gpu_stream_scheduler", value="per_component"):
-        assert isinstance(configured_stream_scheduler(), PerComponentGPUStreamScheduler)
-    with dace.config.set_temporary("compiler", "cuda", "gpu_stream_scheduler", value="auto"):
-        assert isinstance(configured_stream_scheduler(), AutoGPUStreamScheduler)
-    with dace.config.set_temporary("compiler", "cuda", "gpu_stream_scheduler", value="per_state"):
-        assert isinstance(configured_stream_scheduler(), PerComponentGPUStreamScheduler)
-    with dace.config.set_temporary("compiler", "cuda", "gpu_stream_scheduler", value="per_kernel"):
-        with pytest.raises(ValueError, match="choose one of auto, per_component, per_state"):
-            configured_stream_scheduler()
-
-
 def test_per_state_puts_every_component_on_stream_zero():
     """``per_state`` is the per-component rule on one stream: two independent kernels share stream 0."""
     outer = dace.SDFG("two_components")
@@ -146,8 +133,7 @@ def test_per_state_puts_every_component_on_stream_zero():
     state.add_memlet_path(state.add_read("B"), me, body, dst_conn="_x", memlet=dace.Memlet("B[i]"))
     state.add_memlet_path(body, mx, state.add_write("B"), src_conn="_y", memlet=dace.Memlet("B[i]"))
 
-    with dace.config.set_temporary("compiler", "cuda", "gpu_stream_scheduler", value="per_state"):
-        GPUStreamPipeline(scheduling_strategy=configured_stream_scheduler()).apply_pass(outer, {})
+    GPUStreamPipeline(scheduling_strategy=per_state_stream_scheduler()).apply_pass(outer, {})
 
     streams = {n.gpu_stream_id for n in state.nodes() if n.gpu_stream_id is not None}
     assert streams == {0}
@@ -353,7 +339,7 @@ def test_sync_count_independent_of_kernel_count():
     assert len(syncs) == 1, f"sync count must be independent of kernel count (expected 1, got {len(syncs)})"
 
 
-# compiler.cuda.synchronize_on_exit -- drop the per-SDFG exit sync for GPU-resident pipelines.
+# AutoGPUStreamScheduler(synchronize_on_exit=False) -- drop the per-SDFG exit sync for GPU-resident pipelines.
 # The exit sync is what serializes the host across back-to-back stencil calls; for a host app that
 # shares one GPU stream and syncs at its own boundaries (e.g. icon4py) it is pure overhead. Opting
 # out removes it for sinks whose outputs stay GPU-resident, while sinks that write host-visible
@@ -390,8 +376,7 @@ def test_gpu_resident_sink_synced_by_default():
 def test_gpu_resident_sink_exit_sync_dropped_when_opted_out():
     """synchronize_on_exit=False: a GPU-resident sink (no host-visible output) gets NO exit sync;
     stream-0 ordering still covers the GPU->GPU hand-off. This removes the per-stencil host stall."""
-    with dace.config.set_temporary("compiler", "cuda", "synchronize_on_exit", value=False):
-        sdfg = _build_gpu_resident_pipeline()
+    sdfg = _build_gpu_resident_pipeline(strategy=AutoGPUStreamScheduler(synchronize_on_exit=False))
     assert len(all_sync_states(sdfg)) == 0, "opted-out GPU-resident sink must get no exit sync"
     streams = {
         n.gpu_stream_id
@@ -409,13 +394,12 @@ def test_host_visible_output_always_synced_even_when_opted_out():
     """Safety: even with synchronize_on_exit=False, a sink that writes a host (numpy) output keeps
     its sync, so copy-out SDFGs stay correct."""
     n_val = 128
-    with dace.config.set_temporary("compiler", "cuda", "synchronize_on_exit", value=False):
-        sdfg = gpu_stream_sdfg(stencil_chain_with_transients)
-        assert all_sync_states(sdfg), "host-visible (numpy) output must still be synchronized"
-        rng = np.random.default_rng(5)
-        A = rng.standard_normal(n_val)
-        OUT = np.zeros(n_val)
-        sdfg(A=A.copy(), OUT=OUT, N=n_val)
+    sdfg = gpu_stream_sdfg(stencil_chain_with_transients, AutoGPUStreamScheduler(synchronize_on_exit=False))
+    assert all_sync_states(sdfg), "host-visible (numpy) output must still be synchronized"
+    rng = np.random.default_rng(5)
+    A = rng.standard_normal(n_val)
+    OUT = np.zeros(n_val)
+    sdfg(A=A.copy(), OUT=OUT, N=n_val)
     t1 = np.zeros(n_val)
     t2 = np.zeros(n_val)
     ref = np.zeros(n_val)
@@ -452,22 +436,9 @@ def test_gpu_to_host_nonconsumer_edge_sync_gated_by_flag():
     GPUStreamPipeline(scheduling_strategy=AutoGPUStreamScheduler()).apply_pass(sdfg, {})
     assert len(all_sync_states(sdfg)) == 1, "default must keep the GPU->host edge sync"
 
-    with dace.config.set_temporary("compiler", "cuda", "synchronize_on_exit", value=False):
-        sdfg = _build_gpu_then_host_nonconsumer()
-        GPUStreamPipeline(scheduling_strategy=AutoGPUStreamScheduler()).apply_pass(sdfg, {})
+    sdfg = _build_gpu_then_host_nonconsumer()
+    GPUStreamPipeline(scheduling_strategy=AutoGPUStreamScheduler(synchronize_on_exit=False)).apply_pass(sdfg, {})
     assert len(all_sync_states(sdfg)) == 0, "opt-out must drop the sync to a non-GPU-consuming host block"
-
-
-def test_synchronize_on_exit_as_strategy_argument():
-    """synchronize_on_exit is also a strategy constructor argument; an explicit value wins over the
-    config (None defers to config, which is the path the codegen takes)."""
-    # explicit False drops the exit sync even with the config left at its default (True)
-    sdfg = _build_gpu_resident_pipeline(strategy=AutoGPUStreamScheduler(synchronize_on_exit=False))
-    assert len(all_sync_states(sdfg)) == 0, "explicit synchronize_on_exit=False must drop the exit sync"
-    # explicit True overrides a config that is flipped off
-    with dace.config.set_temporary("compiler", "cuda", "synchronize_on_exit", value=False):
-        sdfg = _build_gpu_resident_pipeline(strategy=AutoGPUStreamScheduler(synchronize_on_exit=True))
-    assert len(all_sync_states(sdfg)) == 1, "explicit synchronize_on_exit=True must override config=False"
 
 
 def test_wired_stream_array_validates_without_an_uninitialized_transient_warning():
@@ -487,7 +458,6 @@ def test_wired_stream_array_validates_without_an_uninitialized_transient_warning
 if __name__ == "__main__":
     test_mixed_block_waits_inside_itself_on_stream_zero()
     test_gpu_states_around_a_mixed_block_keep_the_auto_rule()
-    test_configured_stream_scheduler_builds_the_named_strategy()
     test_per_state_puts_every_component_on_stream_zero()
     test_a_nested_host_level_waits_only_before_its_internal_host_read()
     test_a_nested_host_level_exposes_gpu_work_to_its_parents_host_read()
@@ -496,7 +466,6 @@ if __name__ == "__main__":
     test_gpu_resident_sink_synced_by_default()
     test_gpu_resident_sink_exit_sync_dropped_when_opted_out()
     test_gpu_to_host_nonconsumer_edge_sync_gated_by_flag()
-    test_synchronize_on_exit_as_strategy_argument()
     test_multikernel_stencil_pipeline_one_sync_at_exit()
     test_host_visible_output_always_synced_even_when_opted_out()
     test_wired_stream_array_validates_without_an_uninitialized_transient_warning()

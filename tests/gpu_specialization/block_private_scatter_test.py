@@ -1,20 +1,21 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
 """A GPU kernel's scatter reduction folds into a private copy per thread block, which commits once per element.
 
-A copy of at most ``compiler.cuda.block_private_shared_elements`` elements lives in shared memory; a larger one, of at
-most ``compiler.cuda.block_private_global_elements``, is the block's slice of a global buffer ``PrivatizeScatterPerBlock``
+A copy of at most ``SHARED_PRIVATE_ELEMENTS`` elements lives in shared memory; a larger one, of at
+most ``GLOBAL_PRIVATE_ELEMENTS``, is the block's slice of a global buffer ``PrivatizeScatterPerBlock``
 adds to a kernel it grid-strides. Each path is forced through the shared capacity. The structural checks need no GPU;
 the numeric ones run on the device, at sizes that leave the last block partial.
 """
 
 import contextlib
 import re
+from unittest import mock
 
 import numpy as np
 import pytest
 
 import dace
-from dace.codegen.targets.experimental_cuda_helpers import block_reductions
+from dace.transformation.passes import privatize_scatter_reduction
 from dace.transformation.passes.canonicalize.finalize import finalize_for_target, offload_to_gpu
 from dace.transformation.passes.canonicalize.pipeline import canonicalize
 
@@ -102,7 +103,7 @@ SHARED_CAPACITY = {"shared": 2048, "global": 16}
 
 @contextlib.contextmanager
 def copies_in(path: str):
-    with dace.config.set_temporary("compiler", "cuda", "block_private_shared_elements", value=SHARED_CAPACITY[path]):
+    with mock.patch.object(privatize_scatter_reduction, "SHARED_PRIVATE_ELEMENTS", SHARED_CAPACITY[path]):
         yield
 
 

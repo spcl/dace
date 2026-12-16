@@ -64,8 +64,7 @@ def test_toplevel_openmp_team_schedule_opens_a_region(schedule):
     top-level scope to ``CPU_Multicore``, so a node introduced before type inference has run would
     otherwise be silently single-threaded for the rest of the pipeline."""
     sdfg, state, node = build_toplevel_reduce(4096, schedule)
-    with dace.config.set_temporary("compiler", "cpu", "parallel_min_work_per_region", value=THRESHOLD):
-        assert apply_cpu_library_parallelism(node, state, sdfg) is True
+    assert apply_cpu_library_parallelism(node, state, sdfg) is True
     assert node.implementation == "CPU"
 
 
@@ -74,8 +73,7 @@ def test_toplevel_non_team_schedule_takes_the_single_core_expansion():
     OpenMP team (here ``SVE_Map``, an Arm vector map) names an execution context that cannot host a
     ``#pragma omp parallel`` -- selecting ``CPU`` for it emits a team inside a vector map."""
     sdfg, state, node = build_toplevel_reduce(4096, dtypes.ScheduleType.SVE_Map)
-    with dace.config.set_temporary("compiler", "cpu", "parallel_min_work_per_region", value=THRESHOLD):
-        assert apply_cpu_library_parallelism(node, state, sdfg) is True
+    assert apply_cpu_library_parallelism(node, state, sdfg) is True
     assert node.implementation == "sequential"
 
 
@@ -83,8 +81,7 @@ def test_provably_small_toplevel_scan_stays_sequential():
     """The size half, replacing the ``PARALLEL_MIN_ELEMENTS_CONTIGUOUS`` gate that ``scan.hpp`` used
     to re-test on every call. Eight elements cannot pay for a fork/join."""
     sdfg, state, node = build_toplevel_scan(8)
-    with dace.config.set_temporary("compiler", "cpu", "parallel_min_work_per_region", value=THRESHOLD):
-        assert apply_cpu_library_parallelism(node, state, sdfg) is True
+    assert apply_cpu_library_parallelism(node, state, sdfg) is True
     assert node.implementation == "sequential"
 
 
@@ -94,8 +91,7 @@ def test_symbolic_extent_scan_is_assumed_big_and_stays_parallel():
     form, and unrecoverable later because the sequential choice is what reaches codegen."""
     n = dace.symbol("N", dtype=dace.int64)
     sdfg, state, node = build_toplevel_scan(n)
-    with dace.config.set_temporary("compiler", "cpu", "parallel_min_work_per_region", value=THRESHOLD):
-        assert apply_cpu_library_parallelism(node, state, sdfg) is True
+    assert apply_cpu_library_parallelism(node, state, sdfg) is True
     assert node.implementation == "CPU"
 
 
@@ -103,8 +99,7 @@ def test_large_toplevel_scan_is_parallel():
     """The counterpart of the small case on the same node type, so the ``pure`` verdict above is
     attributable to the element count and not to something else about a top-level ``Scan``."""
     sdfg, state, node = build_toplevel_scan(4096)
-    with dace.config.set_temporary("compiler", "cpu", "parallel_min_work_per_region", value=THRESHOLD):
-        assert apply_cpu_library_parallelism(node, state, sdfg) is True
+    assert apply_cpu_library_parallelism(node, state, sdfg) is True
     assert node.implementation == "CPU"
 
 

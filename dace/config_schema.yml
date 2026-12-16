@@ -155,22 +155,6 @@ required:
                     and returns what it returns. A plugin that compiles programs through DaCe sets this key
                     to empty for those builds.
 
-            emit_tree_reductions:
-                type: bool
-                default: false
-                title: Emit tree reductions for parallel WCR (legacy codegen only)
-                description: >
-                    LEGACY CODE GENERATORS ONLY -- the experimental CPU/CUDA targets always
-                    tree-reduce and ignore this flag, since the fold is how they lower a
-                    reduction at all.
-                    If enabled, a conflict-free (WCR) reduction accumulator written from a
-                    parallel map is lowered to a privatize-and-tree-reduce form: on CPU an
-                    OpenMP ``reduction(op:var)`` clause on the ``parallel for``, and on GPU a
-                    per-thread-block ``cub::BlockReduce`` (one atomic per block). If disabled,
-                    the same reduction instead lowers to a plain atomic WCR (one atomic per
-                    iteration on CPU / ``atomicAdd`` per thread on GPU) -- correct but
-                    contended. Only affects codegen; the SDFG is unchanged either way.
-
             build_folder_mode:
                 type: str
                 default: development
@@ -482,32 +466,6 @@ required:
                             every copy has to be a node an ordering edge can point at -- and run
                             it regardless of this key.
 
-                    parallel_min_work_per_region:
-                        type: int
-                        default: 256
-                        title: Parallel region break-even iterations
-                        description: >
-                            Iterations a top-level map must have to pay for the fork/join of
-                            its own OpenMP region. The cpu_specialize band sequentializes a
-                            parallel map whose iteration count is PROVABLY below this. A
-                            symbolic count over SDFG argument symbols stays parallel on the
-                            graph, but its generated OpenMP region takes the serial branch
-                            below this runtime count. An
-                            enclosing loop is NOT a reason to sequentialize: it multiplies
-                            the parallel and the sequential cost alike. 0 disables the size
-                            rule, leaving only the nested-parallelism rule.
-
-                    parallel_min_work_per_thread:
-                        type: int
-                        default: 1024
-                        title: Iterations per thread of a hoisted team
-                        description: >
-                            A team opened once around a sequential loop (HoistParallelRegion)
-                            joins one barrier per worksharing map per trip. Its size is capped at
-                            the iterations one trip shares out divided by this, decided at run
-                            time, so a short row is not spread over a whole machine. 0 leaves
-                            the team at its default size.
-
                     implementation:
                         type: str
                         default: experimental_readable
@@ -537,24 +495,6 @@ required:
                         default: ''
                         title: CUDA/HIP path override
                         description: Path to CUDA toolkit or ROCm/HIP root directory
-
-                    block_private_shared_elements:
-                        type: int
-                        default: 2048
-                        title: Shared-memory block-private scatter capacity
-                        description: >
-                            Elements a thread block may privatize in shared memory for one scatter-reduced
-                            array (16 KiB of doubles); a target of symbolic size gets this capacity and uses
-                            it when it fits at run time.
-
-                    block_private_global_elements:
-                        type: int
-                        default: 8192
-                        title: Global-memory block-private scatter capacity
-                        description: >
-                            Elements of a scatter-reduced array too large for shared memory that each thread
-                            block of a grid-strided kernel may privatize in its own slice of global memory
-                            (``PrivatizeScatterPerBlock``). 0 disables the global slices.
 
                     args:
                         type: str
@@ -740,16 +680,6 @@ required:
                             a specified overall larger block size. Default value is derived from hardware
                             limits on common GPUs.
 
-                    block_min_lanes:
-                        type: int
-                        title: Raise the fewest threads on the coalesced axis of a domain-matched block
-                        default: 0
-                        description: >
-                            A multi-dimensional GPU kernel's domain-matched thread block (``SelectGPUDeviceBlockSize``)
-                            starts its coalesced axis (the one indexing the most accesses at unit stride) at half a
-                            warp of the backend (16 on NVIDIA, 32 on AMD), or the axis' extent if smaller. A value
-                            above that raises the floor (rounded up to a power of two); 0 keeps half a warp.
-
                     block_size_lastdim_limit:
                         type: int
                         title: Maximum last dimension thread-block size in code generation
@@ -791,14 +721,6 @@ required:
                             ``cuda_tile`` writes it as a CUDA Tile C++ ``__tile_global__`` kernel, one tile
                             block per map iteration; it needs CUDA 13.3 or newer and sm_80 or newer.
 
-                    tile_args:
-                        type: str
-                        title: CUDA Tile C++ arguments
-                        default: '--enable-tile'
-                        description: >
-                            nvcc arguments added to a build only when it holds a CUDA Tile C++ kernel
-                            (``tile_backend: cuda_tile``), on top of ``compiler.cuda.args``.
-
                     allow_implicit_memlet_to_map:
                         type: bool
                         title: Allow the implicit conversion of Memlets to Maps during code generation.
@@ -809,29 +731,6 @@ required:
                             explicitly copy the data around. If this value is ``false`` the code generator
                             will raise an exception if such a Memlet is encountered. This allows the user
                             to have full control over all Maps in the SDFG.
-
-                    gpu_stream_scheduler:
-                        type: str
-                        title: GPU stream scheduling strategy
-                        description: >
-                            How the GPU code generator assigns streams and places host waits. "auto": one
-                            stream, and the host waits only before it reads or overwrites data that queued
-                            GPU work uses; a block that mixes host and GPU work falls back to "per_state"
-                            inside itself. "per_state": one stream, and every state waits for the GPU work
-                            it issued. "per_component": one stream per weakly connected component (up to
-                            max_concurrent_streams), and every state waits for the GPU work it issued, as
-                            the legacy CUDA code generator does.
-                        default: auto
-
-                    synchronize_on_exit:
-                        type: bool
-                        title: Synchronize GPU stream at SDFG exit
-                        description: >
-                            If enabled, the GPU stream is synchronized at every GPU sink state, so an SDFG
-                            is synchronous on return. Disable only when the host application shares one GPU
-                            stream across all SDFG calls and synchronizes at its own host reads. Sink states
-                            that write host-visible outputs are synchronized regardless of this setting.
-                        default: true
 
             #############################################
             # MPI compiler
@@ -1260,20 +1159,6 @@ required:
                 description: >
                     If False (default), saving an SDFG keeps only the modified non-default properties. If True,
                     saves all fields.
-
-    work_depth:
-        type: dict
-        title: Work-depth analysis
-        description: Settings of the work-depth analysis (dace/sdfg/performance_evaluation/work_depth.py).
-        required:
-            transcendental_cost:
-                type: str
-                default: 'unit'
-                title: Transcendental call cost
-                description: >
-                    Cost of a libm call (exp, log, sin, ...) in tasklet code. "unit" counts each call as
-                    one operation of depth one. "libm" uses the flop count and dependency depth of
-                    glibc's double-precision implementation (table lookup plus a short polynomial).
 
     #############################################
     # DaCe library settings

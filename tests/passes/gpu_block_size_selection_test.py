@@ -95,33 +95,21 @@ def make_wcr_reduction_sdfg():
 
 
 def test_tree_reduction_wcr_map_gets_deep_block():
-    # A WCR-reduction device map (tree_reduction on) takes the deep 512-thread block, not the
-    # 1-D 128 default, so the block-reduce folds more of the reduction per block.
+    # Under the readable CPU generator a WCR-reduction device map folds through a block tree-reduce,
+    # so it takes the deep 512-thread block, not the 1-D 128 default.
     sdfg, m = make_wcr_reduction_sdfg()
-    with dace.config.set_temporary("compiler", "cuda", "implementation", value="legacy"):
-        with dace.config.set_temporary("compiler", "emit_tree_reductions", value=True):
-            select_gpu_device_block_size(sdfg)
+    with dace.config.set_temporary("compiler", "cpu", "implementation", value="experimental_readable"):
+        select_gpu_device_block_size(sdfg)
     assert m.gpu_block_size == [512, 1, 1]
 
 
-def test_wcr_map_uses_default_block_when_tree_reduction_off():
-    # Legacy codegen with the flag off: the WCR write is a plain atomic, not a block tree-reduce,
+def test_wcr_map_uses_default_block_under_main_cpu_codegen():
+    # Main's CPUCodeGen emits the kernel tasklets with a plain atomic WCR, not a block tree-reduce,
     # so the map keeps the ordinary 1-D default block.
     sdfg, m = make_wcr_reduction_sdfg()
-    with dace.config.set_temporary("compiler", "cuda", "implementation", value="legacy"):
-        with dace.config.set_temporary("compiler", "emit_tree_reductions", value=False):
-            select_gpu_device_block_size(sdfg)
+    with dace.config.set_temporary("compiler", "cpu", "implementation", value="legacy"):
+        select_gpu_device_block_size(sdfg)
     assert m.gpu_block_size == BLOCK_1D
-
-
-def test_experimental_codegen_gets_deep_block_with_the_flag_off():
-    # ``compiler.emit_tree_reductions`` is legacy-only: the experimental CUDA target always folds
-    # the WCR through gpucub::BlockReduce, so the map still wants the deep block with the flag off.
-    sdfg, m = make_wcr_reduction_sdfg()
-    with dace.config.set_temporary("compiler", "cuda", "implementation", value="experimental"):
-        with dace.config.set_temporary("compiler", "emit_tree_reductions", value=False):
-            select_gpu_device_block_size(sdfg)
-    assert m.gpu_block_size == [512, 1, 1]
 
 
 def make_row_reduction_sdfg(target: str):
@@ -172,7 +160,7 @@ def test_pick_block_size_3d_is_a_cube():
 @pytest.mark.parametrize("backend, lanes", [("cuda", 16), ("hip", 32)])
 def test_the_coalesced_axis_starts_at_half_a_warp(backend: str, lanes: int):
     """Half a warp of contiguous elements per load (16 on NVIDIA, 32 on a CDNA wavefront), wherever the domain is that
-    wide; the rest of the block still follows the domain, and ``block_min_lanes`` only raises the floor."""
+    wide; the rest of the block still follows the domain, and ``min_lanes`` only raises the floor."""
     with dace.config.set_temporary("compiler", "cuda", "backend", value=backend):
         assert pick_gpu_block_size(make_device_map(["i", "j"], [(0, N - 1, 1), (0, M - 1, 1)])) == [
             lanes,
@@ -191,10 +179,7 @@ def test_the_coalesced_axis_starts_at_half_a_warp(backend: str, lanes: int):
         # The unit-stride axis takes the lanes, not ``x``; an axis narrower than the floor keeps its extent.
         assert domain_matched_block([N, N], [0, 1]) == [256 // lanes, lanes, 1]
         assert domain_matched_block([8, N]) == [8, 32, 1]
-        with dace.config.set_temporary("compiler", "cuda", "block_min_lanes", value=64):
-            assert domain_matched_block([N, N]) == [64, 4, 1]
-        with dace.config.set_temporary("compiler", "cuda", "block_min_lanes", value=1):
-            assert domain_matched_block([N, N]) == [lanes, 256 // lanes, 1]
+        assert domain_matched_block([N, N], min_lanes=64) == [64, 4, 1]
 
 
 # Reproducer: Canon fixes and performance work (canon-wip WIP 1-32) (eabfcf9196)
@@ -464,7 +449,6 @@ if __name__ == "__main__":
     test_pass_still_sizes_a_kernel_over_an_untagged_sequential_map()
     test_a_pending_warp_tile_reaches_codegen_without_a_block_size_conflict()
     test_tree_reduction_wcr_map_gets_deep_block()
-    test_wcr_map_uses_default_block_when_tree_reduction_off()
-    test_experimental_codegen_gets_deep_block_with_the_flag_off()
+    test_wcr_map_uses_default_block_under_main_cpu_codegen()
     test_a_nested_body_decides_the_unit_stride_parameter()
     print("OK")

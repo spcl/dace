@@ -48,7 +48,7 @@ from typing import Any
 
 import sympy
 
-from dace import SDFG, Config, cpf_lowering, data, dtypes, properties, subsets, symbolic
+from dace import SDFG, cpf_lowering, data, dtypes, properties, subsets, symbolic
 from dace.libraries.standard.helper import is_reentered_cpu_transfer
 from dace.libraries.standard.nodes.copy import CopyLibraryNode
 from dace.libraries.standard.nodes.fill import FillLibraryNode
@@ -72,6 +72,7 @@ from dace.transformation.passes.analysis.owner_axes import (
     owned_by_iteration,
     reduction_output_params,
 )
+from dace.transformation.passes.canonicalize import libnode_parallelism
 from dace.transformation.passes.canonicalize.annotate_loop_kinds import parallel_hint
 from dace.transformation.passes.canonicalize.libnode_parallelism import (
     libnode_reads_data_segment,
@@ -123,11 +124,10 @@ def pinned_inner_trips(entry: nodes.MapEntry, children: dict[Any, list[nodes.Nod
 
 
 def set_parallel_work_guard(state: SDFGState, entry: nodes.MapEntry, count: Any) -> None:
-    """Let a symbolic map use a team only when its runtime work reaches the configured threshold."""
-    min_work = int(Config.get("compiler", "cpu", "parallel_min_work_per_region"))
+    """Let a symbolic map use a team only when its runtime work reaches :data:`PARALLEL_MIN_WORK_PER_REGION`."""
+    min_work = libnode_parallelism.PARALLEL_MIN_WORK_PER_REGION
     can_guard = (
-        min_work > 0
-        and symbolic.issymbolic(count)
+        symbolic.issymbolic(count)
         and {str(free) for free in sympy.sympify(count).free_symbols} <= state.sdfg.symbols.keys()
     )
     entry.map.omp_parallel_if = f"({count}) >= {min_work}" if can_guard else None

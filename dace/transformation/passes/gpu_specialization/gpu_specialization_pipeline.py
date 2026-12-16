@@ -24,7 +24,7 @@ from dace.transformation.passes.gpu_specialization.codegen_preprocess_passes imp
 from dace.transformation.passes.gpu_specialization.column_lane_kernels import ColumnLaneKernels
 from dace.transformation.passes.gpu_specialization.contiguous_axis_to_threads import ContiguousAxisToThreads
 from dace.transformation.passes.gpu_specialization.dynamic_row_kernels import DynamicRowKernels
-from dace.transformation.passes.gpu_specialization.gpu_stream_scheduling import configured_stream_scheduler
+from dace.transformation.passes.gpu_specialization.gpu_stream_scheduling import AutoGPUStreamScheduler
 from dace.transformation.passes.gpu_specialization.gpu_stream_wiring import GPUStreamWiring
 from dace.transformation.passes.gpu_specialization.grid_stride_kernels import GridStrideKernels
 from dace.transformation.passes.gpu_specialization.kernel_loops_to_threads import KernelLoopsToThreads
@@ -123,7 +123,7 @@ class GPUCodegenPreprocessPipeline(Pipeline):
         #   * PrivatizeScatterPerBlock after GridStrideKernels and DemoteKernelInternalArraysToScalars: it
         #     grid-strides the kernels it privatizes, and only codegen addresses its buffers
         #   * ReinferConnectorTypes last
-        strategy = configured_stream_scheduler()
+        strategy = AutoGPUStreamScheduler()
         scalar_promotion = PromoteScalarOutputsToArrays()
         scalar_promotion.gpu = True
         super().__init__(
