@@ -216,19 +216,11 @@ def block_fold_note(
         for node in state.scope_subgraph(entry, include_entry=False, include_exit=False).nodes()
         if isinstance(node, nodes.MapEntry) and node.map.schedule == dtypes.ScheduleType.GPU_ThreadBlock
     ]
-    folds = []
-    for scope in scopes:
-        for red in collect_gpu_block_reductions(sdfg, state, scope, block_dims, frame):
-            if red["shared"]:
-                folds.append(
-                    f"each block accumulates {red['data']} in a block-private copy and commits each element with one "
-                    "atomic"
-                )
-            else:
-                folds.append(
-                    f"each block folds its threads' partials of {red['data']} (gpucub::BlockReduce) and adds them with "
-                    "one atomic"
-                )
+    folds = [
+        f"each block folds its threads' partials of {red['data']} (gpucub::BlockReduce) and adds them with one atomic"
+        for scope in scopes
+        for red in collect_gpu_block_reductions(sdfg, state, scope, block_dims, frame)
+    ]
     return "; ".join(dict.fromkeys(folds))
 
 

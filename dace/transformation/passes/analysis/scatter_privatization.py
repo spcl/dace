@@ -4,7 +4,7 @@
 The CPU passes (:class:`~dace.transformation.passes.privatize_scatter_reduction.PrivatizeScatterReduction`,
 :func:`~dace.transformation.passes.cpu_specialization.range_privatize_scatter_reductions.range_private_accumulators`)
 and the GPU per-block privatization
-(:func:`~dace.codegen.targets.experimental_cuda_helpers.block_reductions.block_private_target`) each give a map's
+(:func:`~dace.transformation.passes.analysis.block_private_scatter.block_private_target`) each give a map's
 accumulator a private copy. Whether a copy is legal at all is decided here, once; what each device does with it, and
 which operators it combines, stays in its own pass.
 """
@@ -16,6 +16,9 @@ from dace.symbolic import as_expr
 
 #: Elements of a block-private scatter copy that fit in shared memory; a larger target takes a global slice.
 SHARED_PRIVATE_ELEMENTS = 2048
+
+#: Elements of the largest scatter target a block's slice of a global buffer holds.
+GLOBAL_PRIVATE_ELEMENTS = 8192
 
 
 def plain_array(desc: data.Data) -> bool:
@@ -57,6 +60,7 @@ def map_reads_accumulator(state: SDFGState, map_entry: nodes.MapEntry, name: str
 
 __all__ = [
     "SHARED_PRIVATE_ELEMENTS",
+    "GLOBAL_PRIVATE_ELEMENTS",
     "plain_array",
     "accumulator_scales_with_map",
     "resolve_root_data",

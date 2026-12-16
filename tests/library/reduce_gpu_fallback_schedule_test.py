@@ -16,7 +16,7 @@ from dace import dtypes
 from dace.libraries.standard.block_reduce import BLOCK_COLLECTIVE_THREADS
 from dace.libraries.standard.nodes.reduce import ExpandReducePure, Reduce
 from dace.sdfg import nodes
-from dace.transformation.passes.gpu_specialization.privatize_scatter_per_block import PrivatizeScatterPerBlock
+from dace.transformation.passes.gpu_specialization.scatter_reduce_passes import LiftScatterToScatterReduce
 
 N = dace.symbol("N")
 
@@ -208,11 +208,11 @@ def test_few_outputs_split_the_reduced_axis_over_blocks(axis: int):
 
 def test_a_split_output_is_not_privatized_as_a_scatter():
     """A block of the split writes one output, which its grid index alone picks: the code generator folds it in
-    registers, so the per-block privatization must not name a [blocks, outputs] global buffer the kernel never uses."""
+    registers, so no scatter reduction is lifted to name a [blocks, outputs] global buffer the kernel never uses."""
     sdfg = gpu_reduce_one_axis(8192, 8192, axis=0)
     sdfg.expand_library_nodes()
     with dace.config.set_temporary("compiler", "cuda", "device_multiprocessors", value=132):
-        assert PrivatizeScatterPerBlock().apply_pass(sdfg, {}) is None
+        assert LiftScatterToScatterReduce().apply_pass(sdfg, {}) is None
     assert not any(name.endswith("_block_private") for owner, name, desc in sdfg.arrays_recursive())
 
 

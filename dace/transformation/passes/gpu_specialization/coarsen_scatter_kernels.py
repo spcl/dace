@@ -1,9 +1,9 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
-"""Coarsen a kernel whose WCR scatters into a small array, so the block-private copy codegen keeps of that array pays.
+"""Coarsen a kernel whose WCR scatters into a small array, so the block-private copy of that array pays.
 
 A kernel scattering into a small target (``h[idx[i]] += w[i]``, ``s[j] += a[i, j]``) folds per block into a
 shared-memory copy and commits it with one global atomic per element (see
-:func:`~dace.codegen.targets.experimental_cuda_helpers.block_reductions.shared_scatter_target`). That trades the per-thread global atomics for ``m`` per
+:func:`~dace.transformation.passes.gpu_specialization.scatter_reduce_passes.LiftScatterToScatterReduce`). That trades the per-thread global atomics for ``m`` per
 block, which only pays when a block covers many more elements than the target has: the kernel is coarsened along
 its outermost parameter until a block covers ``COVERAGE`` times the target. A thread already covers the iterations of
 the maps it loops over around the write: a loop of unknown trip count is taken to cover enough, and its kernel is
@@ -18,6 +18,7 @@ from dace.sdfg import nodes
 from dace.sdfg.graph import MultiConnectorEdge
 from dace.transformation import helpers as xfh
 from dace.transformation import pass_pipeline as ppl
+from dace.transformation.passes.analysis import block_private_scatter as bps
 from dace.transformation.passes.analysis import scatter_privatization
 from dace.transformation.passes.gpu_specialization.block_tile_kernels import is_kernel
 from dace.transformation.passes.gpu_specialization.coarsen_kernel_threads import CoarsenKernelThreads
@@ -54,8 +55,6 @@ class CoarsenScatterKernels(ppl.Pass):
         return False
 
     def apply_pass(self, sdfg: SDFG, _pipeline_results: dict[str, Any]) -> int | None:
-        from dace.codegen.targets.experimental_cuda_helpers.block_reductions import shared_scatter_target
-
         kernels = [(s, n) for n, s in sdfg.all_nodes_recursive() if isinstance(n, nodes.MapEntry) and is_kernel(s, n)]
         coarsened = 0
         for state, kernel in kernels:
@@ -70,9 +69,8 @@ class CoarsenScatterKernels(ppl.Pass):
                 if e.data.wcr is not None
                 and not e.data.wcr_nonatomic
                 and (e.data.dynamic or {str(sym) for sym in e.data.subset.free_symbols} & params)
-                and shared_scatter_target(
-                    state.sdfg, state, kernel, e.data.data, desc := state.sdfg.arrays[e.data.data]
-                )
+                and bps.fits_shared(state.sdfg, desc := state.sdfg.arrays[e.data.data])
+                and bps.block_private_target(state.sdfg, state, kernel, e.data.data, desc)
                 # A target sized by the iteration space grows with it: no block holds it once that is large
                 and not symbolic.free_symbols_and_functions(desc.total_size) & extent
             ]

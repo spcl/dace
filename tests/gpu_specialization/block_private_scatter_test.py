@@ -1,10 +1,12 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
 """A GPU kernel's scatter reduction folds into a private copy per thread block, which commits once per element.
 
-A copy of at most ``SHARED_PRIVATE_ELEMENTS`` elements lives in shared memory; a larger one, of at
-most ``GLOBAL_PRIVATE_ELEMENTS``, is the block's slice of a global buffer ``PrivatizeScatterPerBlock``
-adds to a kernel it grid-strides. Each path is forced through the shared capacity. The structural checks need no GPU;
-the numeric ones run on the device, at sizes that leave the last block partial.
+A ``ScatterReduce`` node lowers the copy to plain SDFG nodes before code generation: a copy of at most
+``SHARED_PRIVATE_ELEMENTS`` elements lives in shared memory; a larger one, of at most ``GLOBAL_PRIVATE_ELEMENTS``, is
+the block's slice of a global buffer, in a kernel the expansion grid-strides. A size known at run time gets one version
+of the kernel per copy it allows. Each path is forced through the shared capacity. The structural checks need no GPU;
+the numeric ones run on the device, at sizes that leave the last block partial. The node itself is checked in
+``tests/library/scatter_reduce_test.py``.
 """
 
 import contextlib
@@ -15,8 +17,7 @@ import numpy as np
 import pytest
 
 import dace
-from dace.codegen.targets.experimental_cuda_helpers import block_reductions
-from dace.transformation.passes.analysis import scatter_privatization
+from dace.transformation.passes.analysis import block_private_scatter, scatter_privatization
 from dace.transformation.passes.canonicalize.finalize import finalize_for_target, offload_to_gpu
 from dace.transformation.passes.canonicalize.pipeline import canonicalize
 
@@ -117,9 +118,17 @@ def canonical_gpu(program, name: str) -> dace.SDFG:
     return sdfg
 
 
+@contextlib.contextmanager
+def no_device():
+    """The code of a device this machine need not have: 108 multiprocessors, no chiplets to detect."""
+    with dace.config.set_temporary("compiler", "cuda", "device_multiprocessors", value=108):
+        with dace.config.set_temporary("compiler", "cuda", "chiplet_number", value=1):
+            yield
+
+
 def kernel_code(program, name: str, path: str = "shared") -> tuple[dace.SDFG, str]:
     sdfg = canonical_gpu(program, name)
-    with copies_in(path):
+    with copies_in(path), no_device():
         code = "\n".join(obj.clean_code for obj in sdfg.generate_code())
     return sdfg, code
 
@@ -132,7 +141,7 @@ def kernel_bodies(code: str) -> str:
 def atomics_into(code: str, array: str) -> list[str]:
     """The pointer argument of every atomic update of ``array`` itself (not of a private copy) in the kernels."""
     pointers = re.findall(r"reduce_atomic\(\s*([^,]*),", kernel_bodies(code))
-    return [p for p in pointers if re.search(rf"(^|[^\w]){array}\b", p) and "__bpart" not in p]
+    return [p for p in pointers if re.search(rf"(^|[^\w]){array}\b", p)]
 
 
 def bins(rng, n: int, m: int) -> np.ndarray:
@@ -153,31 +162,30 @@ def run_on_device(program, name: str, path: str, target: str, **arrays) -> np.nd
 
 def test_a_scatter_into_a_small_array_folds_into_shared_memory_and_commits_once_per_element():
     _, code = kernel_code(scatter_add, "bps_shared_code")
-    copy = re.search(rf"__shared__ double (__bpart_\w+)\[{BINS}\];", code).group(1)
+    copy = re.search(rf"__shared__ (?:__align__\(\d+\) )?double (\w+_block_private)\[{BINS}\];", code).group(1)
     # The lanes update the block's copy, the body's nested SDFG through it; the array itself only takes the commit
     assert f"&{copy}[0]" in kernel_bodies(code)
-    assert atomics_into(code, "h") and all("__bk_" in p for p in atomics_into(code, "h"))
+    assert atomics_into(code, "h") and all("_commit_k" in p for p in atomics_into(code, "h"))
 
 
 @pytest.mark.parametrize("backend", ["hip", "cuda"])
 def test_a_scatter_too_large_for_shared_memory_is_a_slice_of_a_global_buffer_per_block(backend):
     with dace.config.set_temporary("compiler", "cuda", "backend", value=backend):
         _, code = kernel_code(scatter_add, f"bps_global_code_{backend}", "global")
-    assert "__shared__ double __bpart" not in code
-    # The block's own slice of the buffer; the lanes update the array itself only when the grid outgrows the buffer
-    slice_ = re.search(rf"double \* const (__bpart_\w+_g) = \w+ \+ \(size_t\)\(.*\) \* {BINS};", code).group(1)
-    commits = [p for p in atomics_into(code, "h") if "__bk_" in p]
-    fallbacks = [p for p in atomics_into(code, "h") if "__bk_" not in p]
-    assert commits and len(fallbacks) <= 1
-    taken = rf"\(\({slice_}_on\) \? \((&{slice_}\[0\]|dace::wcr_fixed<[^>]*>::reduce_atomic\(&{slice_}\[)"
-    assert re.search(taken, kernel_bodies(code))
+    assert "__shared__ double" not in code and "__shared__ __align__(128) double" not in code
+    # The block's own slice of the buffer, which the lanes update; the array itself only takes the commit
+    slice_ = re.search(rf"double \* (\w+_slice);\s*\1 = &\w+\[\(?{BINS} \* \w+\)?\];", code).group(1)
+    assert f"&{slice_}[0]" in kernel_bodies(code)
+    assert atomics_into(code, "h") and all("_commit_k" in p for p in atomics_into(code, "h"))
 
 
-def test_a_symbolic_extent_gets_a_shared_copy_and_a_global_slice():
-    _, code = kernel_code(scatter_add_symbolic, "bps_symbolic_code")
-    shared = re.search(r"__shared__ double (__bpart_\w+)\[2048\];", code).group(1)
-    assert f"const bool {shared}_on = (M <= 2048);" in code
-    assert re.search(rf"const bool {shared}_g_on = !{shared}_on && \(M <= 8192\) && ", code)
+def test_a_symbolic_extent_gets_a_version_per_copy_its_size_allows():
+    sdfg, code = kernel_code(scatter_add_symbolic, "bps_symbolic_code")
+    assert re.search(r"__shared__ (?:__align__\(\d+\) )?double \w+_block_private\[2048\];", code)
+    assert re.search(r"double \* __restrict__ \w+_block_private\w*,", code)
+    assert "if ((M <= 2048))" in code and "else if ((M <= 8192))" in code
+    # Three kernels: shared, global, and the original atomics
+    assert len(re.findall(r"__global__ void", kernel_bodies(code))) == 3
 
 
 @pytest.mark.parametrize(
@@ -188,7 +196,7 @@ def test_a_symbolic_extent_gets_a_shared_copy_and_a_global_slice():
 @pytest.mark.parametrize("path", ["shared", "global"])
 def test_a_scatter_that_is_not_a_privatizable_reduction_keeps_its_atomics(program, path):
     _, code = kernel_code(program, f"bps_refuse_{program.name}_{path}", path)
-    assert "__bpart" not in code
+    assert "h_block_private" not in code
 
 
 @pytest.mark.gpu
@@ -266,13 +274,14 @@ def element_fold(size) -> tuple[dace.SDFG, dace.SDFGState, dace.nodes.MapEntry]:
     return sdfg, state, entry
 
 
+# Reproducer: ICON velocity's CFL maximum into ``vcflmax[jb]`` was privatized per block as a whole array
 def test_a_fold_into_one_element_of_an_array_is_no_scatter():
     """Reproducer (ICON velocity's CFL maximum into ``vcflmax[jb]``): the whole array was privatized per block, and
     ``CoarsenScatterKernels`` sized the kernel's threads down by 64 for it. A one-element target still folds."""
     sdfg, state, entry = element_fold(M)
-    assert not block_reductions.block_private_target(sdfg, state, entry, "h", sdfg.arrays["h"])
+    assert not block_private_scatter.block_private_target(sdfg, state, entry, "h", sdfg.arrays["h"])
     sdfg, state, entry = element_fold(1)
-    assert block_reductions.block_private_target(sdfg, state, entry, "h", sdfg.arrays["h"])
+    assert block_private_scatter.block_private_target(sdfg, state, entry, "h", sdfg.arrays["h"])
 
 
 def looping_scatter(inner) -> dace.SDFG:
@@ -296,6 +305,7 @@ def looping_scatter(inner) -> dace.SDFG:
     return sdfg
 
 
+# Reproducer: ls3df's fragment scatter fused into its density map was coarsened by 64 along an axis of a few hundred
 def test_a_thread_looping_over_its_scatter_is_coarsened_by_what_its_loop_covers():
     """Reproducer (ls3df's fragment scatter fused into its density map): a thread looping over a symbolic count of
     writes was coarsened by 64 along an outer axis of a few hundred iterations. A known count divides the factor."""
@@ -314,7 +324,7 @@ if __name__ == "__main__":
     test_a_scatter_into_a_small_array_folds_into_shared_memory_and_commits_once_per_element()
     for backend in ["hip", "cuda"]:
         test_a_scatter_too_large_for_shared_memory_is_a_slice_of_a_global_buffer_per_block(backend)
-    test_a_symbolic_extent_gets_a_shared_copy_and_a_global_slice()
+    test_a_symbolic_extent_gets_a_version_per_copy_its_size_allows()
     for path in ["shared", "global"]:
         for program in [scatter_write, scatter_reading_target, scatter_sub, scatter_huge, scatter_per_iteration]:
             test_a_scatter_that_is_not_a_privatizable_reduction_keeps_its_atomics(program, path)

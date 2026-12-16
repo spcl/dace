@@ -1,22 +1,16 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
-"""GPU thread-block tree reductions and block-private scatter copies, shared by both CUDA code generators."""
+"""GPU thread-block tree reductions, shared by both CUDA code generators."""
 
-import numpy as np
-from ordered_set import OrderedSet
-
-from dace import cpf_lowering, dtypes, subsets, symbolic
-from dace import memlet as mmlt
+from dace import cpf_lowering, dtypes, symbolic
 from dace.codegen.common import cuda_emits_tree_reductions, sym2cpp
 from dace.codegen.targets import cpp
 from dace.frontend import operations
 from dace.sdfg import SDFG, SDFGState, nodes
-from dace.transformation.passes.analysis import scatter_privatization
-from dace.transformation.passes.analysis.scatter_privatization import (
-    accumulator_scales_with_map,
-    map_reads_accumulator,
-    plain_array,
+from dace.transformation.passes.analysis.block_private_scatter import (
+    block_invariant_params,
+    identity_literal,
+    indirect_write,
 )
-from dace.transformation.passes.cpu_specialization import range_privatize_scatter_reductions as rpsr
 
 #: ReductionType -> OpenMP ``reduction(op:var)`` clause operator. Only the
 #: ops OpenMP's reduction clause natively supports are listed. ``Custom`` and
@@ -57,16 +51,6 @@ def gpu_block_reduction_write_slot(subset, base, length, strides=(1,)):
         if int(offset) < 0 or int(offset) >= length:
             return None
     return offset
-
-
-def block_invariant_params(scope_entry: nodes.MapEntry, block_dims: tuple[int, int, int]) -> set[str]:
-    """The parameters of a kernel map every thread of one block shares: those whose thread-block extent is 1 (the
-    last parameter runs along ``x``, the one before along ``y``, then ``z``), each the block's base. A map of more
-    parameters, folded onto the three axes, has none."""
-    params = scope_entry.map.params
-    if len(params) > 3:
-        return set()
-    return {param for param, extent in zip(reversed(params), block_dims) if extent == 1}
 
 
 def union_of_spans(edges: list, strides, base, redtype, invariant: set[str]) -> tuple | None:
@@ -149,50 +133,29 @@ def collect_gpu_block_reductions(sdfg: SDFG, state: SDFGState, scope_entry: node
         if outer_symbols is None:
             outer_symbols = set(map(str, frame.symbols_defined_at(state, scope_entry))) - map_params
             outer_symbols |= block_invariant_params(scope_entry, (block_x, block_y, block_z))
-        shared = (
+        scatter = (
             iedge.data.dynamic
             or any(str(s) not in outer_symbols for s in subset.free_symbols)
             or indirect_write(iedge.data)
         )
-        if shared:
-            # A scatter: privatized per block, in shared memory or in the block's slice of a global buffer. The
-            # copy spans ``total_size`` elements and is drained as one flat run, so only a packed accumulator
-            # maps onto it; a strided one (a view ``y[:, i, j, :]``) keeps the per-thread atomics.
-            if not (acc_desc.is_packed_c_strides() or acc_desc.is_packed_fortran_strides()):
-                continue
-            copies = block_private_capacities(sdfg, state, scope_entry, iedge.data.data, acc_desc)
-            if not copies:
-                continue
-            base = 0
-            m = max(capacity for unused_buffer, capacity in copies)
-            extent = sym2cpp(acc_desc.total_size)
-        else:
-            # One contiguous run of the accumulator: a 1-D span, or a row of a multi-dimensional one
-            span = contiguous_span(subset, acc_desc.strides)
-            if span is None:
-                continue
-            base, length = span
-            try:
-                m = int(length)
-            except (TypeError, ValueError):
-                continue  # symbolic length: cannot size the register partial / drain loop
-            union = union_of_spans(wcr_edges[iedge.data.data], acc_desc.strides, base, redtype, outer_symbols)
-            if union is not None:
-                base, m = union
-            extent = str(m)
+        if scatter:
+            # A scatter: a ScatterReduce gave it a block-private copy, or it keeps its per-thread atomics
+            continue
+        # One contiguous run of the accumulator: a 1-D span, or a row of a multi-dimensional one
+        span = contiguous_span(subset, acc_desc.strides)
+        if span is None:
+            continue
+        base, length = span
+        try:
+            m = int(length)
+        except (TypeError, ValueError):
+            continue  # symbolic length: cannot size the register partial / drain loop
+        union = union_of_spans(wcr_edges[iedge.data.data], acc_desc.strides, base, redtype, outer_symbols)
+        if union is not None:
+            base, m = union
         seen_targets.add(iedge.data.data)
         ctype = acc_desc.dtype.ctype
         partial = f"__bpart_{state.block_id}_{state.node_id(scope_entry)}_{i}"
-        # Emit integers as integers: routing a 64-bit extreme (e.g. a Min identity of INT64_MAX)
-        # through ``float`` rounds to 2**63 and overflows the cast.
-        if np.issubdtype(acc_desc.dtype.type, np.integer):
-            identity_literal = f"{ctype}({int(identity)})"
-        elif np.issubdtype(acc_desc.dtype.type, np.complexfloating):
-            # Emit both parts: ``float()`` of a complex identity drops the imaginary part and warns.
-            identity_literal = f"{ctype}({complex(identity).real!r}, {complex(identity).imag!r})"
-        else:
-            identity_literal = f"{ctype}({float(identity)!r})"
-        copies = block_private_copies(partial, ctype, extent, copies, sdfg, frame) if shared else []
         out.append(
             {
                 "acc_ptr": cpp.ptr(iedge.data.data, acc_desc, sdfg, frame),
@@ -203,157 +166,17 @@ def collect_gpu_block_reductions(sdfg: SDFG, state: SDFGState, scope_entry: node
                 # operator without ``dace::_wcr_fixed``; Custom never reaches here (filtered above), so
                 # standalone_wcr_expression always has a spelling for it.
                 "redtype": redtype,
-                "identity": identity_literal,
+                "identity": identity_literal(acc_desc.dtype, redtype),
                 "block_x": block_x,
                 "block_y": block_y,
                 "block_z": block_z,
                 "m": m,
                 "base": base,
                 "data": iedge.data.data,
-                "shared": shared,
-                "extent": extent,
-                # The block-private copies of a scatter target, each used while its run-time condition holds
-                "copies": copies,
                 "sdfg": sdfg,
             }
         )
     return out
-
-
-def indirect_write(memlet: mmlt.Memlet) -> bool:
-    """Whether ``memlet`` writes fewer elements than its subset spans, each chosen at run time (``out[ix] = v`` into
-    ``h(1)[0:n]``): a scatter, even when no symbol of its subset varies."""
-    try:
-        return int(memlet.volume) < int(memlet.subset.num_elements())
-    except (TypeError, ValueError):
-        return False
-
-
-#: The flat index of this block within the grid, and the number of blocks in it.
-FLAT_BLOCK_ID = "(blockIdx.x + gridDim.x * (blockIdx.y + gridDim.y * blockIdx.z))"
-GRID_BLOCKS = "(gridDim.x * gridDim.y * gridDim.z)"
-
-
-def block_private_copies(partial: str, ctype: str, extent: str, capacities: list, sdfg: SDFG, frame) -> list[dict]:
-    """One dict per block-private copy of :func:`block_private_capacities`: the C name ``copy`` of its first element,
-    its declaration ``decl``, and the uniform flag ``on`` (``None``: always) under which the block uses it, true at
-    most for one copy. A symbolic ``extent`` must fit the capacity; a global slice also needs its block to have one."""
-    copies = []
-    for buffer, m in capacities:
-        conditions = [f"!{c['on']}" for c in copies]
-        if extent != str(m):
-            conditions.append(f"({extent} <= {m})")
-        if buffer is None:
-            copy, decl = partial, f"__shared__ {ctype} {partial}[{m}];"
-        else:
-            desc = sdfg.arrays[buffer]
-            conditions.append(f"({GRID_BLOCKS} <= {sym2cpp(desc.shape[0])})")
-            copy = f"{partial}_g"
-            decl = f"{ctype} * const {copy} = {cpp.ptr(buffer, desc, sdfg, frame)} + (size_t)({FLAT_BLOCK_ID}) * {m};"
-        on = f"{copy}_on" if conditions else None
-        if on is not None:
-            decl += f"\nconst bool {on} = {' && '.join(conditions)};"
-        copies.append({"copy": copy, "decl": decl, "on": on})
-        if on is None:
-            break
-    return copies
-
-
-def block_private_select(copies: list[dict], pick, fallback) -> str:
-    """The C expression ``pick(copy)`` of the copy the block uses, ``fallback()`` when it uses none."""
-    *conditional, last = copies
-    expr = pick(last) if last["on"] is None else f"(({last['on']}) ? ({pick(last)}) : ({fallback()}))"
-    for c in reversed(conditional):
-        expr = f"(({c['on']}) ? ({pick(c)}) : ({expr}))"
-    return expr
-
-
-def block_private_capacities(
-    sdfg: SDFG, state: SDFGState, scope_entry: nodes.MapEntry, name: str, desc
-) -> list[tuple[str | None, int]]:
-    """The block-private copies the scatter WCR target ``name`` of ``scope_entry`` folds into, in the order a block
-    tries them at run time: ``(None, m)`` for an ``m``-element copy in shared memory, ``(buffer, m)`` for the block's
-    ``m``-element slice of the global ``[blocks, m]`` ``buffer`` that
-    :class:`~dace.transformation.passes.gpu_specialization.privatize_scatter_per_block.PrivatizeScatterPerBlock` named
-    for it on the map. A symbolic size gets every capacity and uses the first it fits at run time. Empty when the
-    target cannot be privatized (:func:`block_private_target`)."""
-    if not block_private_target(sdfg, state, scope_entry, name, desc):
-        return []
-    size = desc.total_size
-    fixed = not symbolic.issymbolic(size, sdfg.constants)
-    copies = []
-    shared = scatter_privatization.SHARED_PRIVATE_ELEMENTS
-    if shared > 0 and not (fixed and int(size) > shared):
-        copies.append((None, int(size) if fixed else shared))
-        if fixed:
-            return copies
-    buffer = scope_entry.map.gpu_block_private.get(name)
-    if buffer is not None and buffer in sdfg.arrays:
-        copies.append((buffer, int(sdfg.arrays[buffer].shape[1])))
-    return copies
-
-
-def shared_scatter_target(sdfg: SDFG, state: SDFGState, scope_entry: nodes.MapEntry, name: str, desc) -> bool:
-    """Whether the scatter WCR target ``name`` of ``scope_entry`` is privatized per block in shared memory: a
-    :func:`block_private_target` of at most ``SHARED_PRIVATE_ELEMENTS`` elements, or of a symbolic
-    size checked against that capacity at run time."""
-    return any(
-        buffer is None for buffer, unused_capacity in block_private_capacities(sdfg, state, scope_entry, name, desc)
-    )
-
-
-def block_private_target(sdfg: SDFG, state: SDFGState, scope_entry: nodes.MapEntry, name: str, desc) -> bool:
-    """Whether the scatter WCR target ``name`` of ``scope_entry`` can be privatized per block: an array with no start
-    offset (a copy of ``total_size`` elements addressed by its strides), of a size the scope knows and no enclosing
-    map's range grows with (:func:`~dace.transformation.passes.analysis.scatter_privatization.accumulator_scales_with_map`),
-    which the scope only reduces into with one operator and does not read, and which a nested SDFG in the scope only
-    reduces into with that operator as a whole (it is handed the copy). Not in standalone CPF."""
-    if cpf_lowering.standalone() or not plain_array(desc):
-        return False
-
-    # A copy sized by the iteration space costs every block as much as the whole kernel does
-    scope = scope_entry
-    while scope is not None:
-        if accumulator_scales_with_map(desc, scope):
-            return False
-        scope = state.entry_node(scope)
-    writes = [e for e in state.in_edges(state.exit_node(scope_entry)) if e.data.data == name]
-    if not writes or writes[0].data.wcr is None:
-        return False
-    # Folding into one element of a larger array, the same for every iteration (VT's vcflmax[jb]), scatters nothing:
-    # a copy would move the whole array per block. An element the map's parameters pick (s[j]) is a scatter
-    params = OrderedSet(scope_entry.map.params)
-    if desc.total_size != 1 and all(
-        e.data.subset.num_elements() == 1 and not params & OrderedSet(str(free) for free in e.data.subset.free_symbols)
-        for e in writes
-    ):
-        return False
-    redtype = operations.detect_reduction_type(writes[0].data.wcr)
-    if any(e.data.wcr is None or operations.detect_reduction_type(e.data.wcr) != redtype for e in writes):
-        return False
-    if map_reads_accumulator(state, scope_entry, name):
-        return False
-    scope = state.scope_subgraph(scope_entry)
-    if symbolic.issymbolic(desc.total_size, sdfg.constants):
-        # The symbols a kernel receives: a shape symbol nothing in the scope uses is not among them
-        if not {str(sym) for sym in desc.total_size.free_symbols} <= set(scope.arglist()):
-            return False
-    # A nested SDFG writing the target is handed the block's copy whole, so it must address the whole array and
-    # only reduce into it, with the same operator
-    for node in scope.nodes():
-        if isinstance(node, nodes.NestedSDFG):
-            for edge in state.out_edges(node):
-                if edge.data.data != name:
-                    continue
-                if edge.data.subset != subsets.Range.from_array(desc):
-                    return False
-                analysis = rpsr.ScatterAnalysis(state, scope_entry, name, redtype)
-                try:
-                    for unused_site in analysis.paths([], state, node, edge.src_conn, desc):
-                        pass
-                except rpsr.Refuse:
-                    return False
-    return True
 
 
 def register_gpu_block_reduction(red: dict, covered: dict) -> str:
@@ -368,40 +191,12 @@ def register_gpu_block_reduction(red: dict, covered: dict) -> str:
         "ctype": red["ctype"],
         "base": red["base"],
         "m": red["m"],
-        "shared": red["shared"],
-        "copies": red["copies"],
         "sdfg": red["sdfg"],
     }
-    if red["shared"]:
-        # One copy per block, initialized by the block's threads together; the flags choosing it are uniform
-        return "\n".join(
-            [c["decl"] for c in red["copies"]]
-            + [
-                for_block_copy(
-                    c, f"for (int __bi = {FLAT_THREAD_ID}; __bi < {red['extent']}; __bi += {block_threads(red)})"
-                )
-                + f" {c['copy']}[__bi] = {red['identity']};"
-                for c in red["copies"]
-            ]
-            + ["__syncthreads();"]
-        )
     return (
         f"{red['ctype']} {red['partial']}[{red['m']}];\n"
         f"for (int __bi = 0; __bi < {red['m']}; ++__bi) {red['partial']}[__bi] = {red['identity']};"
     )
-
-
-def for_block_copy(copy: dict, loop: str) -> str:
-    """``loop`` over the elements of the block-private ``copy``, run only when the block uses that copy."""
-    return loop if copy["on"] is None else f"if ({copy['on']}) {loop}"
-
-
-#: The flat thread index within a block.
-FLAT_THREAD_ID = "(threadIdx.x + blockDim.x * (threadIdx.y + blockDim.y * threadIdx.z))"
-
-
-def block_threads(red: dict) -> int:
-    return red["block_x"] * red["block_y"] * red["block_z"]
 
 
 def standalone_wcr_expression(
@@ -470,15 +265,6 @@ def drain_gpu_block_reduction(red: dict, idstr: str, covered: dict) -> str:
     """
     covered.pop(red["data"], None)
     base_cpp = sym2cpp(red["base"])
-    if red["shared"]:
-        # After the block's last update of its copy: each element commits with one global atomic
-        loop = f"for (int __bk_{idstr} = {FLAT_THREAD_ID}; __bk_{idstr} < {red['extent']}; __bk_{idstr} += {block_threads(red)})"
-        commits = [
-            for_block_copy(c, loop) + f" dace::wcr_fixed<{red['credtype']}, {red['ctype']}>::reduce_atomic("
-            f"{red['acc_ptr']} + __bk_{idstr}, {c['copy']}[__bk_{idstr}]);"
-            for c in red["copies"]
-        ]
-        return "{\n__syncthreads();\n" + "\n".join(commits) + "\n}"
     if cpf_lowering.standalone():
         # Same fold, none of the runtime: the reduction functor becomes a lambda, and the one atomic
         # per block becomes the preamble's CAS loop, which covers every operator rather than the few

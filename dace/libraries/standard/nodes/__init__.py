@@ -15,6 +15,7 @@ from .merge_node import MergeLibraryNode
 from .norm2 import Norm2
 from .reduce import Reduce
 from .scan import Scan, ScanOp
+from .scatter_reduce import ScatterReduce
 from .state_scan import StateScan
 from .symmetrize import Symmetrize
 from .sync import Sync, SyncScope
