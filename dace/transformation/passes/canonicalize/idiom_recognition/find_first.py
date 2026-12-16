@@ -26,6 +26,7 @@ from dace.sdfg.state import (
     is_written,
 )
 from dace.transformation import pass_pipeline as ppl
+from dace.transformation.helpers import names_in
 from dace.transformation.passes.analysis.loop_analysis import (
     get_init_assignment,
     get_loop_end,
@@ -181,11 +182,6 @@ def searched(
     memlet = Memlet.from_array(name, desc)
     memlet.volume = subsets.Range(ranges).num_elements()
     return memlet
-
-
-def names_in(code: str) -> set[str]:
-    """Every bare name ``code`` reads."""
-    return {n.id for n in ast.walk(ast.parse(code, mode="eval")) if isinstance(n, ast.Name)}
 
 
 def split_conjunction(code: str) -> list[str]:

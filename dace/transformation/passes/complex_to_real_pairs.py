@@ -43,6 +43,7 @@ from dace.sdfg import nodes
 from dace.sdfg.state import ConditionalBlock, LoopRegion, SDFGState
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation import transformation
+from dace.transformation.helpers import names_in
 from dace.transformation.passes.split_tasklets import SplitTasklets
 from dace.transformation.passes.vectorization.split_constant_indexed_buffers import split_constant_indexed_buffer
 
@@ -119,10 +120,6 @@ def negated(value: ast.expr) -> ast.expr:
 
 def call(name: str, *args: ast.expr) -> ast.expr:
     return ast.Call(ast.parse(name, mode="eval").body, list(args), [])
-
-
-def names_in(node: ast.AST) -> OrderedSet:
-    return OrderedSet(n.id for n in ast.walk(node) if isinstance(n, ast.Name))
 
 
 class TaskletRewrite:
