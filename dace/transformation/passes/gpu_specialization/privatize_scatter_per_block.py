@@ -21,7 +21,7 @@ from typing import Any
 
 from dace import SDFG, Memlet, dtypes, properties
 from dace.frontend import operations
-from dace.sdfg import nodes
+from dace.sdfg import nodes, propagation
 from dace.sdfg.state import SDFGState
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation.dataflow.gpu_grid_stride_tiling import GPUGridStridedTiling
@@ -60,10 +60,15 @@ class PrivatizeScatterPerBlock(ppl.Pass):
             if isinstance(n, nodes.MapEntry) and n.map.schedule == dtypes.ScheduleType.GPU_Device
         ]
         limits: list[DeviceLimits] = []  # asked for at the first kernel that gets that far, once
-        count = sum(self.privatize(state, entry, elements, limits) for entry, state in kernels)
+        tiled: dict[int, SDFG] = {}  # the SDFGs a kernel was tiled in, propagated once at the end
+        count = sum(self.privatize(state, entry, elements, limits, tiled) for entry, state in kernels)
+        for tiled_sdfg in tiled.values():
+            propagation.propagate_memlets_sdfg(tiled_sdfg)
         return count or None
 
-    def privatize(self, state: SDFGState, entry: nodes.MapEntry, elements: int, limits: list[DeviceLimits]) -> int:
+    def privatize(
+        self, state: SDFGState, entry: nodes.MapEntry, elements: int, limits: list[DeviceLimits], tiled: dict[int, SDFG]
+    ) -> int:
         """Privatize the large scatter targets of the kernel ``entry``. :returns: How many."""
         from dace.codegen.targets.experimental_cuda_helpers.block_reductions import block_private_target, indirect_write
 
@@ -117,7 +122,9 @@ class PrivatizeScatterPerBlock(ppl.Pass):
             options = {"max_grid_dim": blocks, "block_dim": threads}
             if not GPUGridStridedTiling.can_be_applied_to(state.sdfg, options=options, **where):
                 return 0
-            GPUGridStridedTiling.apply_to(state.sdfg, options=options, save=False, **where)
+            # Not one whole-SDFG propagation per tiled kernel: on CloudSC those exceeded 20 minutes
+            GPUGridStridedTiling.apply_to(state.sdfg, options=options, save=False, annotate=False, **where)
+            tiled[id(state.sdfg)] = state.sdfg
             # ``entry`` is now the sequential walk under the new device map's thread-block map
             lanes = state.entry_node(entry)
         for name in targets:
