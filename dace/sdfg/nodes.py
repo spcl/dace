@@ -2158,17 +2158,3 @@ class UnregisteredLibraryNode(LibraryNode):
 
     def expand(self, sdfg, state, *args, **kwargs):
         raise TypeError(f'Cannot expand unregistered library node "{self.name}"')
-
-
-def as_map_entry(node: Node | None) -> MapEntry:
-    """``node`` as a :class:`~dace.sdfg.MapEntry`; scope lookups return the abstract ``EntryNode | None``."""
-    if not isinstance(node, MapEntry):
-        raise TypeError(f"expected a MapEntry, got {type(node).__name__}")
-    return node
-
-
-def as_access(node: Node) -> AccessNode:
-    """``node`` as an :class:`~dace.sdfg.AccessNode`."""
-    if not isinstance(node, AccessNode):
-        raise TypeError(f"expected an AccessNode, got {type(node).__name__}")
-    return node

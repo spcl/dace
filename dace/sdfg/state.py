@@ -6320,17 +6320,3 @@ class FunctionCallRegion(NamedRegion):
     ):
         super().__init__(label, sdfg, debuginfo)
         self.arguments = arguments
-
-
-def as_state(block: ControlFlowBlock) -> SDFGState:
-    """``block`` as an :class:`~dace.sdfg.state.SDFGState`; the control-flow region it came from must hold a state."""
-    if not isinstance(block, SDFGState):
-        raise TypeError(f"expected an SDFGState, got {type(block).__name__}")
-    return block
-
-
-def as_loop(region: ControlFlowRegion | ControlFlowBlock | None) -> LoopRegion:
-    """``region`` as a :class:`~dace.sdfg.state.LoopRegion`; parent-graph walks answer with the abstract region."""
-    if not isinstance(region, LoopRegion):
-        raise TypeError(f"expected a LoopRegion, got {type(region).__name__}")
-    return region

@@ -14,7 +14,6 @@ from dace.frontend.operations import detect_reduction_type
 from dace.memlet import Memlet
 from dace.sdfg import SDFGState, nodes
 from dace.sdfg.graph import MultiConnectorEdge
-from dace.sdfg.nodes import as_map_entry
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation import transformation as xf
 from dace.transformation.passes.analysis.map_scope import map_body_nodes
@@ -83,7 +82,8 @@ class PrepareReductionForWidening(ppl.Pass):
         between = map_body_nodes(state, map_entry)
         if any(isinstance(n, nodes.MapEntry) for n in between):
             return False
-        return all(str(step) == "1" for _, _, step in as_map_entry(map_entry).map.range)
+        assert isinstance(map_entry, nodes.MapEntry)
+        return all(str(step) == "1" for _, _, step in map_entry.map.range)
 
     def _is_array_slot_reduction(
         self, state: SDFGState, map_exit: nodes.MapExit, iedge: MultiConnectorEdge[Memlet]
@@ -110,7 +110,9 @@ class PrepareReductionForWidening(ppl.Pass):
         write_subset = iedge.data.subset
         if write_subset is None or write_subset.num_elements() != 1:
             return False
-        map_param_set = set(as_map_entry(state.entry_node(map_exit)).map.params)
+        map_entry = state.entry_node(map_exit)
+        assert isinstance(map_entry, nodes.MapEntry)
+        map_param_set = set(map_entry.map.params)
         if any(s in map_param_set for s in (str(x) for x in write_subset.free_symbols)):
             return False
         # A read of the accumulator inside the map scope would make this a cross-iteration

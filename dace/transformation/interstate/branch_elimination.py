@@ -14,7 +14,6 @@ from dace import InterstateEdge, properties, subsets, symbolic, transformation
 from dace.dtypes import typeclass
 from dace.ordered import OrderedSet
 from dace.properties import CodeBlock
-from dace.sdfg.nodes import as_access
 from dace.sdfg.sdfg import SDFG
 from dace.sdfg.state import (
     ConditionalBlock,
@@ -22,7 +21,6 @@ from dace.sdfg.state import (
     ControlFlowRegion,
     LoopRegion,
     SDFGState,
-    as_state,
     enclosing_region_symbols,
 )
 from dace.subsets import as_range
@@ -826,8 +824,10 @@ class BranchElimination(transformation.MultiStateTransformation):
                     return False
 
             # Check write sets are equivalent
-            state0 = as_state(body0.nodes()[0])
-            state1 = as_state(body1.nodes()[0])
+            state0 = body0.nodes()[0]
+            assert isinstance(state0, SDFGState)
+            state1 = body1.nodes()[0]
+            assert isinstance(state1, SDFGState)
 
             # Need to consist of top level tasklets
             all_top_level0 = self.only_top_level_tasklets(body0)
@@ -963,7 +963,8 @@ class BranchElimination(transformation.MultiStateTransformation):
                 return False
 
             # Check write sets are equivalent
-            state0 = as_state(body0.nodes()[0])
+            state0 = body0.nodes()[0]
+            assert isinstance(state0, SDFGState)
 
             read_sets0, write_sets0 = state0.read_and_write_sets()
 
@@ -1497,8 +1498,10 @@ class BranchElimination(transformation.MultiStateTransformation):
                 tup1 = self.conditional.branches[1]
                 body0 = tup0[1]
                 body1 = tup1[1]
-                state0 = as_state(body0.nodes()[0])
-                state1 = as_state(body1.nodes()[0])
+                state0 = body0.nodes()[0]
+                assert isinstance(state0, SDFGState)
+                state1 = body1.nodes()[0]
+                assert isinstance(state1, SDFGState)
                 if self._is_disjoint_subset(state0, state1):  # Then we need to sequentialize branches
                     first_if, second_if = self._split_branches(parent_graph=graph, if_block=self.conditional)
                     return first_if, second_if
@@ -1599,16 +1602,16 @@ class BranchElimination(transformation.MultiStateTransformation):
                         # Copy all access nodes to the next state, connect the sink node from prev. state
                         # to the next state
                         body.reset_cfg_list()
-                        assignment_state, other_state = (as_state(block) for block in list(body.bfs_nodes())[1:3])
+                        assignment_state, other_state = list(body.bfs_nodes())[1:3]
+                        assert isinstance(assignment_state, SDFGState) and isinstance(other_state, SDFGState)
                         node_map = cutil.copy_state_contents(assignment_state, other_state)
                         # Multiple symbols -> multiple sink nodes
 
-                        sink_nodes = {
-                            as_access(n) for n in assignment_state.nodes() if assignment_state.out_degree(n) == 0
-                        }
+                        sink_nodes = {n for n in assignment_state.nodes() if assignment_state.out_degree(n) == 0}
                         # print("Sink nodes:", sink_nodes, " of:", assignment_state.nodes())
 
                         for sink_node in sink_nodes:
+                            assert isinstance(sink_node, dace.nodes.AccessNode)
                             sink_data = sink_node.data
                             sink_node_in_other_state = node_map[sink_node]
 
@@ -1709,14 +1712,16 @@ class BranchElimination(transformation.MultiStateTransformation):
 
             for body in [body0, body1]:
                 # print("CCC", body)
-                assignment_state, other_state = (as_state(block) for block in list(body.bfs_nodes())[1:3])
+                assignment_state, other_state = list(body.bfs_nodes())[1:3]
+                assert isinstance(assignment_state, SDFGState) and isinstance(other_state, SDFGState)
                 node_map = cutil.copy_state_contents(assignment_state, other_state)
                 # Multiple symbols -> multiple sink nodes
 
-                sink_nodes = {as_access(n) for n in assignment_state.nodes() if assignment_state.out_degree(n) == 0}
+                sink_nodes = {n for n in assignment_state.nodes() if assignment_state.out_degree(n) == 0}
                 # print("Sink nodes:", sink_nodes, " of:", assignment_state.nodes())
 
                 for sink_node in sink_nodes:
+                    assert isinstance(sink_node, dace.nodes.AccessNode)
                     sink_data = sink_node.data
                     sink_node_in_other_state = node_map[sink_node]
 
@@ -2001,8 +2006,10 @@ class BranchElimination(transformation.MultiStateTransformation):
             body0 = tup0[1]
             body1 = tup1[1]
 
-            state0 = as_state(body0.nodes()[0])
-            state1 = as_state(body1.nodes()[0])
+            state0 = body0.nodes()[0]
+            assert isinstance(state0, SDFGState)
+            state1 = body1.nodes()[0]
+            assert isinstance(state1, SDFGState)
 
             # Disjoint subsets do not require the combine tasklet.
             # Therefore we need to split:
@@ -2062,8 +2069,10 @@ class BranchElimination(transformation.MultiStateTransformation):
             body0 = tup0[1]
             body1 = tup1[1]
 
-            state0 = as_state(body0.nodes()[0])
-            state1 = as_state(body1.nodes()[0])
+            state0 = body0.nodes()[0]
+            assert isinstance(state0, SDFGState)
+            state1 = body1.nodes()[0]
+            assert isinstance(state1, SDFGState)
 
             if self._is_disjoint_subset(state0, state1):
                 raise Exception("The case shoudl have been handled by branch split")
@@ -2106,8 +2115,10 @@ class BranchElimination(transformation.MultiStateTransformation):
                 assert len(state0_write_accesses) == 1
 
                 state0_write_access = state0_write_accesses.pop()
-                state0_in_new_state_write_access = as_access(state0_write_accesses_in_new_state.pop())
-                state1_in_new_state_write_access = as_access(state1_write_accesses_in_new_state.pop())
+                state0_in_new_state_write_access = state0_write_accesses_in_new_state.pop()
+                assert isinstance(state0_in_new_state_write_access, dace.nodes.AccessNode)
+                state1_in_new_state_write_access = state1_write_accesses_in_new_state.pop()
+                assert isinstance(state1_in_new_state_write_access, dace.nodes.AccessNode)
 
                 combine_tasklet, tmp1_access, tmp2_access, float_cond_access, new_scalar_names = (
                     self.add_conditional_write_combination(
@@ -2133,7 +2144,8 @@ class BranchElimination(transformation.MultiStateTransformation):
             tup0 = self.conditional.branches[0]
             body0 = tup0[1]
 
-            state0 = as_state(body0.nodes()[0])
+            state0 = body0.nodes()[0]
+            assert isinstance(state0, SDFGState)
             state1 = SDFGState("tmp_branch", sdfg=state0.sdfg)
 
             new_state = dace.SDFGState(f"fused_{state0.label}_and_{state1.label}")
@@ -2223,8 +2235,10 @@ class BranchElimination(transformation.MultiStateTransformation):
                 # Because of this we check the new_reads and its mapping to the new state
                 for i, (state0_write_access) in enumerate(state0_write_accesses):
                     new_read_name, new_read_memlet, nodes = new_reads[state0_write_access]
-                    state1_in_new_state_write_access = as_access(state1_to_new_state_node_map[nodes[-1]])
-                    state0_in_new_state_write_access = as_access(state0_to_new_state_node_map[state0_write_access])
+                    state1_in_new_state_write_access = state1_to_new_state_node_map[nodes[-1]]
+                    assert isinstance(state1_in_new_state_write_access, dace.nodes.AccessNode)
+                    state0_in_new_state_write_access = state0_to_new_state_node_map[state0_write_access]
+                    assert isinstance(state0_in_new_state_write_access, dace.nodes.AccessNode)
                     assert state0_in_new_state_write_access in new_state.nodes()
                     assert state1_in_new_state_write_access in new_state.nodes()
 
@@ -2370,7 +2384,8 @@ class BranchElimination(transformation.MultiStateTransformation):
         memo: dict[int, object] = {}
         for n in state2.nodes():
             if n in state2_src_nodes:
-                src_access = as_access(n)
+                src_access = n
+                assert isinstance(src_access, dace.nodes.AccessNode)
                 if src_access.data in state1_sink_data:
                     sink_nodes = {n2 for n2 in state1_sink_nodes if n2.data == src_access.data}
                     assert len(sink_nodes) == 1

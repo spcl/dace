@@ -18,7 +18,7 @@ from dace.sdfg import SDFGState
 from dace.sdfg import utils as sdutil
 from dace.sdfg.graph import Edge, MultiConnectorEdge
 from dace.sdfg.sdfg import InterstateEdge
-from dace.sdfg.state import ConditionalBlock, ControlFlowBlock, ControlFlowRegion, LoopRegion, as_state
+from dace.sdfg.state import ConditionalBlock, ControlFlowBlock, ControlFlowRegion, LoopRegion
 from dace.sdfg.tasklet_utils import tasklet_assignment
 from dace.sdfg.utils import value_edges
 from dace.symbolic import as_basic, as_expr
@@ -1294,7 +1294,8 @@ def rotation_body_chain(loop: LoopRegion) -> list[SDFGState] | None:
         if cur in seen:
             return None
         seen.add(cur)
-        chain.append(as_state(cur))
+        assert isinstance(cur, SDFGState)
+        chain.append(cur)
         out = loop.out_edges(cur)
         cur = out[0].dst if out else None
     if len(chain) != len(blocks):

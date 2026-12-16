@@ -59,7 +59,6 @@ from dace.ordered import OrderedSet
 from dace.sdfg import SDFG, nodes
 from dace.sdfg import utils as sdutil
 from dace.sdfg.graph import SubgraphView
-from dace.sdfg.nodes import as_map_entry
 from dace.sdfg.scope import is_devicelevel_gpu
 from dace.sdfg.state import ConditionalBlock, SDFGState
 from dace.symbolic import as_basic, as_expr
@@ -543,12 +542,13 @@ class ChunkAntiDependence(ppl.Pass):
             verify=False,
         )
         outer = state.entry_node(me)
-        as_map_entry(outer).map.schedule = dtypes.ScheduleType.CPU_Multicore
+        assert isinstance(outer, nodes.MapEntry)
+        outer.map.schedule = dtypes.ScheduleType.CPU_Multicore
         # Chunks are equal work by construction (the last may be short), so the schedule is static:
         # left Default, ChooseOmpSchedule reads the inner sweep's param-naming bounds as uneven work
         # and picks guided, whose per-trip atomic grabs among a persistent team's threads cost more
         # than the sweep they share out.
-        as_map_entry(outer).map.omp_schedule = dtypes.OMPScheduleType.Static
+        outer.map.omp_schedule = dtypes.OMPScheduleType.Static
         # Sequential inner, parallel outer. The differing schedules also stop MapCollapse
         # from fusing the two back into one parallel map, which would race the seam.
         me.map.schedule = dtypes.ScheduleType.Sequential

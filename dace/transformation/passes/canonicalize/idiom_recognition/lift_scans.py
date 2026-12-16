@@ -50,7 +50,6 @@ from dace.sdfg.state import (
     ReturnBlock,
     SDFGState,
     SymbolResolver,
-    as_loop,
     block_writes,
     is_written,
 )
@@ -2169,8 +2168,10 @@ def _mutate_body_to_delta_buffer(
     state.remove_edge(final_edge)
     if inner_start is not None:
         inner_region = state.parent_graph
-        outer_var = as_loop(inner_region.parent_graph).loop_variable
-        inner_var = as_loop(inner_region).loop_variable
+        outer_loop = inner_region.parent_graph
+        assert isinstance(inner_region, LoopRegion) and isinstance(outer_loop, LoopRegion)
+        outer_var = outer_loop.loop_variable
+        inner_var = inner_region.loop_variable
         outer_idx = symbolic.simplify(symbolic.pystr_to_symbolic(outer_var) - info.iter_start)
         inner_idx = symbolic.simplify(symbolic.pystr_to_symbolic(inner_var) - inner_start)
         buf_subset = subsets.Range([(outer_idx, outer_idx, 1), (inner_idx, inner_idx, 1)])
@@ -2180,7 +2181,8 @@ def _mutate_body_to_delta_buffer(
             cur = cur.parent_graph
         if cur is None:
             return
-        idx_expr = symbolic.simplify(symbolic.pystr_to_symbolic(as_loop(cur).loop_variable) - info.iter_start)
+        assert isinstance(cur, LoopRegion)
+        idx_expr = symbolic.simplify(symbolic.pystr_to_symbolic(cur.loop_variable) - info.iter_start)
         buf_subset = subsets.Range([(idx_expr, idx_expr, 1)])
     buf_an = state.add_write(delta_buf)
     state.add_edge(
@@ -2817,7 +2819,9 @@ def direct_operand(info: "_AffineScan", code: str, sdfg: SDFG) -> tuple[str, Any
     subset = leaf.memlet.subset if leaf.memlet.data == name else leaf.memlet.other_subset
     if subset is None:
         return None
-    axis, offset, others, coef = classify_subset(subset, as_loop(info.body_state.parent_graph).loop_variable)
+    loop = info.body_state.parent_graph
+    assert isinstance(loop, LoopRegion)
+    axis, offset, others, coef = classify_subset(subset, loop.loop_variable)
     if axis != 0 or coef != 1 or others or offset is None:
         return None
     return name, offset
@@ -2832,7 +2836,9 @@ def mutate_body_to_affine_buffers(
 ):
     """Replace the recurrence with per-iteration coefficient/delta writes."""
     state = info.body_state
-    idx = symbolic.simplify(symbolic.pystr_to_symbolic(as_loop(state.parent_graph).loop_variable) - info.iter_start)
+    loop = state.parent_graph
+    assert isinstance(loop, LoopRegion)
+    idx = symbolic.simplify(symbolic.pystr_to_symbolic(loop.loop_variable) - info.iter_start)
 
     if coef_buf is not None:
         emit_affine_build_tasklet(state, info, "affine_coef", info.coef_code, coef_buf, idx)
