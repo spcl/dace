@@ -103,6 +103,13 @@ class ExpandGemvPure(ExpandTransformation):
             (edge_x, outer_array_x, _, _, shape_x, strides_x),
             (edge_y, outer_array_y, _, _, shape_y, strides_y),
         ) = gemv_operands(node, parent_state, parent_sdfg)
+        declare_parent_symbols(
+            sdfg,
+            parent_sdfg,
+            [shape_a, strides_a, shape_x, strides_x, shape_y, strides_y, node.alpha, node.beta, node.m, node.n],
+            parent_state,
+            node,
+        )
         dtype_a = outer_array_a.dtype.type
         dtype_x = outer_array_x.dtype.type
         dtype_y = outer_array_y.dtype.type
