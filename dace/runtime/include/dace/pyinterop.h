@@ -41,19 +41,29 @@ private:
 
 typedef void *pyobject;
 
+// True if any argument is a dace::float16: Min/Max then compare in the common type
+// instead of the first argument's type, so Min(h, 1e-20) is not rounded to half.
+template <typename... Ts>
+struct _dace_has_half : std::disjunction<std::is_same<Ts, dace::float16>...> {};
+
 // Sympy functions
-// Promote all arguments to their wider common type (std::common_type<U, T...>) rather than the
-// first argument's type U, so mixed-width and mixed-type calls (e.g. Max(1, int64_N),
-// Min(1, double_x), Min(half_h, 1e-20)) do not truncate or round to the first argument's type.
 template <typename U, typename... T>
 static DACE_HDFI auto Min(U val, T... vals) {
-    using R = typename std::common_type<U, T...>::type;
-    return min(R(val), R(vals)...);
+    if constexpr (_dace_has_half<U, T...>::value) {
+        using R = typename std::common_type<U, T...>::type;
+        return min(R(val), R(vals)...);
+    } else {
+        return min(val, vals...);
+    }
 }
 template <typename U, typename... T>
 static DACE_HDFI auto Max(U val, T... vals) {
-    using R = typename std::common_type<U, T...>::type;
-    return max(R(val), R(vals)...);
+    if constexpr (_dace_has_half<U, T...>::value) {
+        using R = typename std::common_type<U, T...>::type;
+        return max(R(val), R(vals)...);
+    } else {
+        return max(val, vals...);
+    }
 }
 // Deduced, not ``T``: ``abs`` of a complex value is real, so pinning the return to the argument
 // type turns ``Abs(z)`` back into a complex and every comparison on it loses its candidate.
