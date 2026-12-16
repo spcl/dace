@@ -7,7 +7,7 @@ from typing import Any
 from ordered_set import OrderedSet
 
 import dace
-from dace import data, properties, subsets, symbolic, transformation
+from dace import data, dtypes, properties, subsets, symbolic, transformation
 from dace.sdfg import SDFG, SDFGState, dealias, graph, nodes, propagation
 from dace.sdfg.state import SymbolResolver
 from dace.sdfg.type_inference import infer_expr_type
@@ -1945,9 +1945,7 @@ class MapFusionVertical(transformation.SingleStateTransformation):
                     else:
                         # NOTE: This code is copied from `SDFGState.add_nested_sdfg()`, according
                         #   to the description this is not a very good implementation.
-                        new_inner_value_type = (
-                            infer_expr_type(outer_value, outer_sdfg.symbols) or symbolic.DEFAULT_SYMBOL_TYPE
-                        )
+                        new_inner_value_type = infer_expr_type(outer_value, outer_sdfg.symbols) or dtypes.typeclass(int)
                     inner_sdfg.add_symbol(new_inner_value_sym, new_inner_value_type)
             return new_inner_values
 

@@ -1990,7 +1990,7 @@ class SDFGState(OrderedMultiDiConnectorGraph[nd.Node, mm.Memlet], ControlFlowBlo
                 if sym not in sdfg.symbols:
                     if defined_symbols is None:
                         defined_symbols = self.defined_symbols() if self.sdfg is not None else {}
-                    sdfg.add_symbol(sym, infer_expr_type(symval, defined_symbols) or symbolic.DEFAULT_SYMBOL_TYPE)
+                    sdfg.add_symbol(sym, infer_expr_type(symval, defined_symbols) or dtypes.typeclass(int))
 
         return s
 

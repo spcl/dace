@@ -145,7 +145,7 @@ def test_three_levels_under_a_map(kinds):
     _check(("window",) + kinds, symbolic_top=True)
 
 
-def test_restating_with_an_unknown_symbol_type_uses_the_default():
+def test_restating_with_an_unknown_symbol_type_uses_int64():
     top = SDFG("unknown_restate_symbol_type")
     top.add_array("A", [4], dace.float64)
     inner = SDFG("inner")
@@ -159,7 +159,7 @@ def test_restating_with_an_unknown_symbol_type_uses_the_default():
     new = dace.data.Array(dace.float64, [dace.symbol("N")], transient=False)
     window = dace.Memlet("A[0:4]")
     dealias._widen_container(top, "A", old, new, window, {})
-    assert inner.symbols["N"] == symbolic.DEFAULT_SYMBOL_TYPE
+    assert inner.symbols["N"] == dace.int64
 
 
 def test_three_levels_run():
@@ -188,5 +188,5 @@ if __name__ == "__main__":
         test_three_levels(kinds)
     for kinds in itertools.product(["whole", "window"], repeat=2):
         test_three_levels_under_a_map(kinds)
-    test_restating_with_an_unknown_symbol_type_uses_the_default()
+    test_restating_with_an_unknown_symbol_type_uses_int64()
     test_three_levels_run()

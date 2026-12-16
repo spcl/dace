@@ -194,7 +194,7 @@ def dealias_sdfg(sdfg: SDFG, symbols: SymbolResolver | None = None):
             for sym in new_syms:
                 if str(sym) not in sdfg.symbols:
                     symtype = defined_symbols.get(str(sym))
-                    sdfg.add_symbol(str(sym), symtype or symbolic.DEFAULT_SYMBOL_TYPE)
+                    sdfg.add_symbol(str(sym), symtype or dtypes.typeclass(int))
                     parent_node.symbol_mapping[str(sym)] = symbolic.pystr_to_symbolic(str(sym))
 
             if isinstance(parent_arr, data.ArrayView):
@@ -503,7 +503,7 @@ def rebase_descendants(sdfg: SDFG, name: str, old_desc: data.Data, new_desc: dat
                 for sym in replacement.free_symbols:
                     sym_name = str(sym)
                     if sym_name not in node.sdfg.symbols:
-                        sym_type = defined_here.get(sym_name) or symbolic.DEFAULT_SYMBOL_TYPE
+                        sym_type = defined_here.get(sym_name) or dtypes.typeclass(int)
                         node.sdfg.add_symbol(sym_name, sym_type)
                         if sym_name not in node.symbol_mapping:
                             node.symbol_mapping[sym_name] = symbolic.pystr_to_symbolic(sym_name)
@@ -701,7 +701,7 @@ def _restate_container(
                 # The nested SDFG has to know the parent's symbols, which are passed down unchanged
                 for sym in passed_symbols:
                     if sym not in node.sdfg.symbols:
-                        node.sdfg.add_symbol(sym, symbol_types.get(sym, symbolic.DEFAULT_SYMBOL_TYPE))
+                        node.sdfg.add_symbol(sym, symbol_types.get(sym, dtypes.int64))
                     if sym not in node.symbol_mapping:
                         node.symbol_mapping[sym] = symbolic.pystr_to_symbolic(sym)
                 replacement = copy.deepcopy(new_desc)
@@ -869,7 +869,7 @@ def rebase_connector(
         return False
     for sym in passed_symbols:
         if sym not in sdfg.symbols:
-            sdfg.add_symbol(sym, symbol_types.get(sym, symbolic.DEFAULT_SYMBOL_TYPE))
+            sdfg.add_symbol(sym, symbol_types.get(sym, dtypes.int64))
         if sym not in node.symbol_mapping:
             node.symbol_mapping[sym] = symbolic.pystr_to_symbolic(sym)
 
@@ -1080,7 +1080,7 @@ def widen_windowed_connectors(sdfg: SDFG, symbols: SymbolResolver | None = None)
         window = Memlet(data=connector, subset=copy.deepcopy(memlet.subset))
         for sym in passed_symbols:
             if sym not in sdfg.symbols:
-                sdfg.add_symbol(sym, symbol_types.get(sym, symbolic.DEFAULT_SYMBOL_TYPE))
+                sdfg.add_symbol(sym, symbol_types.get(sym, dtypes.int64))
             if sym not in parent_node.symbol_mapping:
                 parent_node.symbol_mapping[sym] = symbolic.pystr_to_symbolic(sym)
         _widen_container(sdfg, connector, old_desc, new_desc, window, symbol_types)
