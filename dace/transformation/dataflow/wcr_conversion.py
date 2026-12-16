@@ -952,13 +952,15 @@ class AugAssignToWCR(transformation.SingleStateTransformation):
         # propagate outwards
         sd = sdfg
         while not sd.arrays[outedge.data.data].transient and sd.parent_nsdfg_node is not None:
-            # A level that also overwrites the container (``out[r] = 0`` before ``out[r] += w``) hands the parent
-            # its final value, not an increment: a reduction there would add the parent's old value back in.
-            if stores_plainly(sd, outedge.data.data):
-                break
             nsdfg = sd.parent_nsdfg_node
             nstate = sd.parent
             name = outedge.data.data
+            # A level that also overwrites the container (``out[r] = 0`` before ``out[r] += w``) hands the parent
+            # its final value, not an increment: a reduction there would add the parent's old value back in.
+            # A parent transient has no old value to add back, so its boundary keeps the reduction.
+            parent_data = nstate.memlet_path(next(iter(nstate.out_edges_by_connector(nsdfg, name))))[-1].dst.data
+            if stores_plainly(sd, name) and not sd.parent_sdfg.arrays[parent_data].transient:
+                break
             # The update no longer reads the accumulator; a read connector left for it is a stale read of the
             # outer array, which keeps a loop around the nest refused on a read-after-write.
             # A read of a node written in that state stays: it orders the nest behind the write.

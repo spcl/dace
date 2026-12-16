@@ -36,6 +36,8 @@ def csr_residual(
         r[i] = s
 
 
+# Reproducer: 885742206b stopped the boundary WCR at every overwriting level, so the row sum became an N-sized buffer
+# and a second loop. A level whose parent container is a transient keeps the reduction.
 def test_a_row_sum_stays_a_scalar_of_its_row():
     sdfg = csr_residual.to_sdfg(simplify=True)
     sdfg.name = "cpf_private_row_reduction"
