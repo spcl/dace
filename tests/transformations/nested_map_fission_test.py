@@ -504,8 +504,8 @@ def test_library_node_beside_the_children_refuses():
             external_edges=True,
         )
     reduce = state.add_reduce("lambda p, q: p + q", None, 0)
-    state.add_edge(state.add_read("x"), None, reduce, None, mm.Memlet("x[0:2]"))
-    state.add_edge(reduce, None, state.add_write("w"), None, mm.Memlet("w[0]"))
+    state.add_edge(state.add_read("x"), None, reduce, "_in", mm.Memlet("x[0:2]"))
+    state.add_edge(reduce, "_out", state.add_write("w"), None, mm.Memlet("w[0]"))
 
     sdfg = SDFG("library_beside_children")
     sdfg.add_array("x", [3, 3], dace.float64)

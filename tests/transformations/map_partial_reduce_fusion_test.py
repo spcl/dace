@@ -47,8 +47,8 @@ def distances(name: str, block: bool, consumer: bool = True, upstream: bool = Fa
         path(q, *([outer[0]] if block else []), me, t, dst_conn="c", memlet=dace.Memlet("q[j, k]"))
     path(t, mx, sq, src_conn="o", memlet=dace.Memlet("sq[i, j, k]"))
     red = state.add_reduce("lambda x, y: x + y", axes=[2], identity=0)
-    state.add_edge(sq, None, red, None, dace.Memlet(f"sq[0:{rows}, 0:M, 0:3]"))
-    state.add_edge(red, None, s, None, dace.Memlet(f"s[0:{rows}, 0:M]"))
+    state.add_edge(sq, None, red, "_in", dace.Memlet(f"sq[0:{rows}, 0:M, 0:3]"))
+    state.add_edge(red, "_out", s, None, dace.Memlet(f"s[0:{rows}, 0:M]"))
     if consumer:
         ce, cx = state.add_map("root", dict(i=f"0:{rows}", j="0:M"))
         t2 = state.add_tasklet("root", {"a"}, {"o"}, "o = sqrt(a)")
