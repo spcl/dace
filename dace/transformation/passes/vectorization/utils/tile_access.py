@@ -29,16 +29,14 @@ class PerDimKind(enum.Enum):
     #: ``iter_var + c`` -- stride 1, constant offset. Lane ``l`` reads index ``l`` more.
     LINEAR = "linear"
 
-    #: ``py_floor(c * iter_var + c0, k)`` / ``int_ceil(...)`` with ``1 < k < W`` -- group-broadcast
-    #: within the dim, factor ``k`` (codegen loads ``W/k``, replicates each ``k`` times).
+    #: ``py_floor(c * iter_var + c0, k)`` / ``int_ceil(...)`` with ``1 < k < W``:
+    #: group-broadcast factor ``k`` (loads ``W/k`` values, replicated ``k`` times).
     REPLICATE = "replicate"
 
-    #: ``s * iter_var + c``, ``s`` outer-scope constant, ``s >= 1``. Strided load. Multiple iter-vars
-    #: sharing a dim → GATHER.
+    #: ``s * iter_var + c`` with outer-scope constant ``s >= 1``; multiple iter-vars sharing a dim -> GATHER.
     AFFINE = "affine"
 
-    #: ``(c * iter_var + c0) % N``, ``N`` outer-scope constant. Cyclic wrap. When ``N | c * W_p``
-    #: (tile-aligned), reduces to LINEAR with a per-tile constant offset.
+    #: ``(c * iter_var + c0) % N`` with outer constant ``N``; cyclic wrap, reduces to LINEAR when tile-aligned.
     MODULAR = "modular"
 
     #: Data-dependent / unsupported. Tile-dependent symbols force GATHER (section 4.2 join rule).
@@ -68,47 +66,30 @@ class TileAccess:
     #: Per-dim classification, one entry per subset dim (in subset order).
     per_dim_kind: tuple[PerDimKind, ...]
 
-    #: Per-dim stride. ``0`` = broadcast; ``1`` = identity; ``c > 1`` = affine coeff. ``None`` for
-    #: GATHER dims (stride lives in the gather-index expr). Same length as ``per_dim_kind``.
+    #: Per-dim stride: ``0`` broadcast, ``1`` identity, ``c > 1`` affine; ``None`` for GATHER dims.
     dim_strides: tuple[int | None, ...]
 
-    #: STRUCTURED_1 / AFFINE dims: which tile iter-var drives the dim's per-lane stride. ``None`` for
-    #: BROADCAST / GATHER dims. Same length as ``per_dim_kind``.
+    #: STRUCTURED_1/AFFINE dims: tile iter-var driving the per-lane stride; ``None`` for BROADCAST/GATHER.
     dim_iter_var: tuple[str | None, ...]
 
-    #: GATHER dims: the in-scope :class:`AccessNode` of the index array, when resolvable. ``None``
-    #: for non-GATHER dims OR when the index source isn't a direct array read. Same length as
-    #: ``per_dim_kind``.
+    #: GATHER dims: in-scope index AccessNode when directly resolvable; ``None`` otherwise or non-GATHER.
     gather_index_per_dim: tuple[nodes.AccessNode | None, ...]
 
-    #: STRUCTURED_1 / AFFINE dims: the constant offset (``c`` in ``iter_var + c``). ``None`` for
-    #: BROADCAST / GATHER dims.
+    #: STRUCTURED_1/AFFINE dims: constant offset ``c`` in ``iter_var + c``; ``None`` for BROADCAST/GATHER.
     dim_offset: tuple[sympy.Expr | None, ...]
 
-    #: Per-dim replicate factor (lanes-per-distinct-value within the dim); unifies BROADCAST /
-    #: STRUCTURED_1 / REPLICATE. Same length as :attr:`per_dim_kind`:
-    #:
-    #: * ``None`` BROADCAST -- one element splat to dim's full W lanes (factor = W, but W invisible
-    #:   to classifier → ``None`` = "all lanes" sentinel).
-    #: * ``1`` STRUCTURED_1 -- each lane reads a distinct consecutive element, no replication.
-    #: * ``k > 1`` REPLICATE (``py_floor`` / ``int_ceil`` of affine arg) -- ``k`` consecutive lanes
-    #:   share each element; codegen loads ``W / k``, group-broadcasts each ``k`` times.
-    #: * ``None`` AFFINE / GATHER -- N/A.
+    #: Per-dim replicate factor: ``None`` broadcast (all lanes), ``1`` distinct consecutive,
+    #: ``k > 1`` group-broadcast of ``k`` lanes per element; ``None`` for AFFINE/GATHER.
     replicate_factor_per_dim: tuple[int | None, ...]
 
-    #: Diagonal composition: tile iter-var name → tuple of subset dims it appears in directly. Only
-    #: populated when one iter-var spans multiple dims. Empty dict when no diagonal.
+    #: Diagonal map: tile iter-var -> subset dims it directly drives (non-empty only for coupled dims).
     diagonal: dict[str, tuple[int, ...]] = field(default_factory=dict)
 
-    #: Transpose composition: permutation of tile iter-vars across subset dims as
-    #: ``(perm_0, ..., perm_{K-1})``, ``perm_d`` = iter-var INDEX in ``spec.iter_vars`` driving dim
-    #: ``d``. ``None`` when the dim order is canonical or the subset isn't a pure permutation.
+    #: Transpose permutation of tile iter-var indices across dims, or ``None`` when canonical/non-permutation.
     transpose: tuple[int, ...] | None = None
 
 
-#: Everything :func:`build_symbol_definition_map` derives from ``inner_sdfg`` alone, in the order it
-#: unpacks them: interstate RHS strings, scalar-write defs, unreadable writes, unique interstate
-#: defs, the sympify memo, the recurrence symbols, and the free-symbol names of each definition.
+#: Cached derivations from ``inner_sdfg``: RHS, scalar defs, unreadable writes, memo, recurrences, free names.
 ScanCache: TypeAlias = tuple[
     dict[str, set[str]],
     dict[str, set[sympy.Expr]],
@@ -157,20 +138,13 @@ def _direct_symbols(expr: sympy.Expr) -> set[str]:
     return result
 
 
-#: DaCe / numpy dtype names appearing as cast *functions* in tasklet bodies (``int64(i)``,
-#: ``float64(x)``), LONGEST FIRST so a name can never be shadowed by one it starts with
-#: (``float`` ahead of ``float64``). Taken from the dtype registry, not written out: the hand list
-#: this replaced predated ``bfloat16`` / the fp8 pair and never held ``complex*`` or bare
-#: ``int`` / ``float``, so a cast in any of those kept its Function node and hid the affine
-#: structure underneath it.
+#: Cast-function names from dtype registry, longest first to avoid prefix shadowing.
 _CAST_NAMES_LONGEST_FIRST: tuple[str, ...] = tuple(sorted(dtypes.TYPECLASS_STRINGS, key=lambda n: (-len(n), n)))
 
 #: Membership form of the same names, for :func:`_strip_casts`.
 _CAST_NAMES: frozenset[str] = frozenset(_CAST_NAMES_LONGEST_FIRST)
 
-#: Strip ``dace.`` / ``np.`` / ``numpy.`` prefix before a cast name so the remainder parses
-#: (``dace.int64(`` -> ``int64(``). Attribute form ``dace.int64`` is what
-#: :func:`dace.symbolic.pystr_to_symbolic` can't parse; this minimal strip = only text fixup.
+#: Strip ``dace.``/``np.``/``numpy.`` prefixes before parsing casts.
 _CAST_PREFIX_RE = re.compile(
     r"\b(?:dace|np|numpy)\.(?=(?:" + "|".join(re.escape(n) for n in _CAST_NAMES_LONGEST_FIRST) + r")\b)"
 )
@@ -225,11 +199,7 @@ def build_symbol_definition_map(
     if inner_sdfg is None:
         return {}
 
-    # Both raw scans below (source 1 = interstate-edge assignments, source 2 = single-tasklet scalar
-    # writes) are a function of ``inner_sdfg`` ALONE: ``state`` is consulted only afterwards, to
-    # disambiguate a multiply-assigned symbol. ``scan_cache`` -- a dict the caller keeps for the span
-    # of an UNMUTATED SDFG -- memoizes them by SDFG identity, together with every value DERIVED from
-    # them alone, so a hit re-parses nothing. Omitting it reproduces the original scan exactly.
+    #: Scans depend on ``inner_sdfg`` alone; optional ``scan_cache`` memoizes them per unmutated SDFG.
     cache_key = id(inner_sdfg)
     cached = scan_cache.get(cache_key) if scan_cache is not None else None
     if cached is not None:
@@ -242,15 +212,9 @@ def build_symbol_definition_map(
             for k, v in assigns.items():
                 ise_rhs.setdefault(k, set()).add(str(v))
 
-        # source 2: scalars written by a single tasklet ``__out = <body>``
-        # name -> set of resolved exprs; keep only unambiguous singletons. Keyed on the EXPRESSION,
-        # not its printed form: sympy expressions hash structurally, so they dedupe just as well, and
-        # printing one is expensive -- the round trip (print here, re-parse below, print again for
-        # the recurrence scan) made this the single most costly step of the tile pipeline on a large
-        # body. The loop state is ``scan_state`` (not ``state``): this scan must not touch the param.
+        #: Single-tasklet scalar defs: name -> unique resolved expressions; key by expression, not printed text.
         scalar_defs: dict[str, set[sympy.Expr]] = {}
-        # Names with an unreadable write (WCR, multi-edge, non-``__out = <body>`` producer): must
-        # be excluded below, or a later readable write alone would look like the whole definition.
+        #: Names with unreadable writes (WCR, multi-edge, non-simple producer) are excluded.
         unreadable_writes: set[str] = set()
         for sd in inner_sdfg.all_sdfgs_recursive():
             for scan_state in sd.states():
@@ -292,10 +256,7 @@ def build_symbol_definition_map(
                                 source += f"[{', '.join(map(str, as_range(ie.data.subset).min_element()))}]"
                             rename[symbolic.pystr_to_symbolic(ie.dst_conn)] = symbolic.pystr_to_symbolic(source)
                     if rename:
-                        # ``xreplace``, not ``subs``: every key is a plain symbol being renamed to
-                        # another plain symbol, which is exact structural replacement. ``subs`` sorts
-                        # the keys and re-sympifies them to handle expression patterns none of these
-                        # are.
+                        #: ``xreplace`` is exact structural symbol renaming here; avoids ``subs`` sorting/re-sympifying.
                         rhs_expr = rhs_expr.xreplace(rename)
                     scalar_defs.setdefault(node.data, set()).add(rhs_expr)
 
@@ -309,17 +270,8 @@ def build_symbol_definition_map(
             if uexpr is not None:
                 unique_ise_defs[k] = uexpr
 
-        # A symbol whose own definition references itself (``j = j + 1``) is a loop-carried RECURRENCE:
-        # its value changes between program points. Such a loop is never a tiled parallel map (LoopToMap
-        # refuses recurrences) → access stays in scalar control flow, so leave the symbol UNRESOLVED,
-        # preserving the subset (``a[j]``) verbatim. Substituting would run ``resolve_index_expr``'s
-        # fixpoint to the cap (``j`` -> ``j + _max_depth``) and corrupt the subset (TSVC s123). The same
-        # instability propagates transitively: an index DEFINED from a recurrence symbol (``k = j + 1``,
-        # snapshotted at loop-top while ``j`` is bumped before the ``b[k]``/``c[k]`` use -- TSVC s128) is
-        # equally unstable, because the substituted ``j`` would read its post-update value at the use
-        # site. Collect every recurrence symbol from the raw assignment RHSs and drop both the
-        # self-referential defs AND any def whose RHS depends on one. (Tiled access carrying such an
-        # index is refused downstream by the tile-index builder, not rewritten -- see InsertTileLoadStore.)
+        #: Self-referential definitions are loop-carried recurrences: leave unresolved, drop dependent
+        #: defs transitively (including promoted aliases), and let the downstream tile-index builder refuse.
         recurrence_syms: set[str] = set()
         for sym, rhs_set in ise_rhs.items():
             for rhs in rhs_set:
@@ -331,8 +283,7 @@ def build_symbol_definition_map(
             if any(name in {str(s) for s in rhs.free_symbols} for rhs in rhs_set):
                 recurrence_syms.add(name)
 
-        # Printing a symbol is the costly part of naming it, and the taint walk below names every
-        # definition once per state: equal expressions print alike, so one entry per expression.
+        #: Cache expression printing once per expression; print is costly.
         free_names: dict[sympy.Expr, frozenset[str]] = {}
         if scan_cache is not None:
             scan_cache[cache_key] = (
@@ -363,17 +314,8 @@ def build_symbol_definition_map(
         if name in defs or name in unreadable_writes or len(rhs_set) != 1:
             continue  # ISE def wins / partially-readable or ambiguous scalar def -> skip
         defs[name] = next(iter(rhs_set))
-    # Taint every def transitively reaching a recurrence symbol, to a fixpoint. A def that
-    # references a recurrence symbol is itself unstable (``LEN_1D_minus_k = LEN_1D - k``, ``k``
-    # carried; ``k = j + 1``, ``j`` carried), and so is any def that references such a tainted mint
-    # in turn (``__sym_LEN_1D_minus_k = LEN_1D_minus_k`` -- the frontend's promoted subset symbol).
-    # Propagating the taint UP the whole chain is essential: dropping only the leaf ``LEN_1D - k``
-    # link while keeping ``__sym_LEN_1D_minus_k -> LEN_1D_minus_k`` leaves resolution stranded at the
-    # dropped intermediate ``LEN_1D_minus_k`` -- a scalar the frontend already promoted away and no
-    # longer declares in the tiled scope, so the subset ``b[LEN_1D_minus_k]`` compiles to an
-    # undeclared reference (TSVC s122). Dropping the whole chain instead leaves the ORIGINAL promoted
-    # subset symbol unresolved (matching s128's fully-unresolved ``b[k]``), which the downstream
-    # tile-index builder refuses cleanly.
+    #: Propagate recurrence taint to a fixpoint through every dependent definition, including
+    #: frontend-promoted aliases, so no stale intermediate symbol survives in a rewritten subset.
     tainted: set[str] = set(recurrence_syms)
     changed = True
     while changed:
@@ -499,10 +441,7 @@ def propagate_subset(
         resolved = resolve_index_expr(e, inner_sdfg, _defs=defs)
         if resolved == e:
             return bound, False
-        # A memlet subset may name symbols only. A resolved form that names a data CONTAINER
-        # (``_exit_i_0 = _exit_i_buf_0``, the library-node-written exit buffer) survives CPU codegen
-        # by accident but is a device pointer on GPU, so the subscript does not compile.
-        # Membership, not ``arrays.keys()``: NestedDict rebuilds that set on every call.
+        #: Resolved subsets may name only symbols; container names fail on GPU. Use membership, not ``arrays.keys()``.
         names = {str(s) for s in resolved.free_symbols}
         if expr_is_data_dependent(resolved, inner_sdfg, data_dep_memo) or any(n in inner_sdfg.arrays for n in names):
             return bound, False  # gather / container-valued index -> keep
@@ -578,22 +517,14 @@ def detect_replicate_factor(expr: sympy.Expr, var_name: str) -> int | None:
     if expr is None:
         return None
     fname = type(expr).__name__
-    # ``py_floor`` (Python's ``i // 4``) floors, which the replicated lane groups need. ``int_floor`` is C's
-    # truncation: it equals the floor only for a nonnegative dividend, which nothing here proves, so it is no group.
+    #: ``py_floor`` matches Python floor and lane groups; ``int_floor`` truncates and is not proved nonnegative.
     if fname not in ("py_floor", "int_ceil", "__int_ceil"):
         return None
     if len(expr.args) != 2:
         return None
     dividend, divisor = expr.args
-    # Divisor: positive integer OR symbolic (e.g. ``DV`` in ``i // DV``).
-    # The tile dim must be a multiple of the replicate factor:
-    # * Static: TileGather construction validates ``W % k == 0``, ValueError on violation.
-    # * Symbolic: not statically verifiable; codegen emits ``__l / DV``, CORRECT only when
-    #   ``W % DV == 0`` at runtime (user responsibility, documented on TileGather property).
-    #   Non-dividing symbolic divisors (e.g. ``test_div_index_symbol[3]``: DV=3, W=8) give wrong
-    #   results -- by-design refusal, not a codegen bug.
-    # Refuse floats: access exprs integer-valued; float divisor = upstream pass leaked a numeric
-    # type. Fall to AFFINE/GATHER rather than truncating to int.
+    #: Replicate divisor: positive integer or symbolic. Static ``W % k`` is validated by TileGather;
+    #: symbolic divisors require runtime ``W % k == 0``. Refuse floats; fall back to AFFINE/GATHER.
     if isinstance(divisor, (sympy.Float, float)):
         return None
     try:
@@ -603,10 +534,9 @@ def detect_replicate_factor(expr: sympy.Expr, var_name: str) -> int | None:
     except (TypeError, ValueError):
         if divisor is None:
             return None
-        k = divisor  # symbolic -- runtime check (W % k == 0) at codegen per 2c7b88e26
-    # Dividend must be affine in ``var_name`` (regular replication -- ``py_floor(idx[i], 2)`` is
-    # data-dependent → GATHER, not REPLICATE).
-    # The contracted-box load is exact only for ``py_floor(var + c0, k)`` with ``c0 % k == 0``.
+        k = divisor  # symbolic: runtime check W % k == 0 at codegen
+    # Dividend must be affine in ``var_name`` (data-dependent -> GATHER);
+    # contracted-box load requires ``py_floor(var + c0, k)`` with ``c0 % k == 0``.
     coeff = affine_coeff_for(as_expr(dividend), var_name)
     offset = affine_offset_for(as_expr(dividend), var_name)
     if fname != "py_floor" or coeff != 1 or offset is None or sympy.Mod(offset, k) != 0:
@@ -654,8 +584,7 @@ def _resolve_gather_index_an(inner_sdfg: SDFG | None, expr: sympy.Expr) -> nodes
 
 
 def index_symbol_subscripts(sdfg: SDFG, state: SDFGState, begin_str: str) -> dict[str, symbolic.Subscript]:
-    """Map each data-dependent index symbol in ``begin_str`` to the pure array-read :class:`~dace.symbolic.Subscript`
-    defining it, following bare-symbol aliases."""
+    """Map data-dependent index symbols in ``begin_str`` to the pure array-read Subscript defining them."""
     defs = build_symbol_definition_map(sdfg, state=state)
 
     def chase(name: str, seen: set[str]) -> symbolic.Subscript | None:
@@ -680,13 +609,7 @@ def index_symbol_subscripts(sdfg: SDFG, state: SDFGState, begin_str: str) -> dic
 
 
 def index_reads(sdfg: SDFG, state: SDFGState, begin_str: str) -> tuple[sympy.Expr, dict[str, symbolic.Subscript]]:
-    """The gather/scatter index ``begin_str`` as ``(expression, array reads it is built from)``.
-
-    A symbol defined as arithmetic over an array read stands for that arithmetic: SymbolSSA's ``j_0 = rank[i] - 1``
-    makes TSVC s342's ``j_0 + 1`` gather read ``rank[i]``. A bare array read is the index itself (no reads left to
-    name). Otherwise the reads are the symbols defined by one, and each inline subscript of a compound index
-    (``LEN_1D - ip[i] - 1``, s4114) under a fresh symbol ``__gidx_inl<n>`` substituted into the expression.
-    """
+    """The gather/scatter index as ``(expression, array reads it is built from)``."""
     parsed = symbolic.pystr_to_symbolic(begin_str)
     defs = build_symbol_definition_map(sdfg, state=state)
     arithmetic = {}
@@ -707,11 +630,7 @@ def index_reads(sdfg: SDFG, state: SDFGState, begin_str: str) -> tuple[sympy.Exp
 
 
 def jointly_indexed_dims(record: TileAccess) -> tuple[int, ...]:
-    """The dims of ``record`` indexed JOINTLY by several tile iter-vars.
-
-    Stop 4 of :func:`classify_tile_access` is the only site pairing AFFINE with a ``None`` stride: jointly affine in
-    more than one tile iter-var (``flat[N*i + j]`` under an ``(i, j)`` tile).
-    """
+    """Subset dims jointly indexed by several tile iter-vars (e.g. ``flat[N*i + j]``)."""
     return tuple(
         d for d, kind in enumerate(record.per_dim_kind) if kind == PerDimKind.AFFINE and record.dim_strides[d] is None
     )
@@ -741,9 +660,7 @@ def classify_tile_access(
     iter_var_in_dim: dict[str, list[int]] = {v: [] for v in iter_vars}
     dim_to_canonical_iter_var: list[int | None] = []
 
-    # Resolve promoted index symbols (``__sym_i_plus_offset1`` -> ``i + offset1``) once per subset so
-    # each dim's iter-var dependence is visible. Empty/unresolvable leaves exprs untouched. ``state``
-    # disambiguates multiply-assigned interstate symbols by reaching def.
+    #: Resolve promoted index symbols once per subset so per-dim iter-var dependence is visible.
     _sym_defs = build_symbol_definition_map(inner_sdfg, state) if sym_defs is None else sym_defs
 
     for d, (lo, _hi, _stp) in enumerate(subset.ranges):
@@ -757,8 +674,7 @@ def classify_tile_access(
         gather_dim = False
         if lo_sym is not None:
             for sub in _gather_subscripts(lo_sym):
-                # Subscript args = (container, idx0, idx1, ...); iter-var nested if in any idx arg's
-                # free symbols.
+                #: Subscript args are (container, idx0, ...); iter-var nested if in any index arg.
                 for sub_arg in sub.args[1:]:
                     fs = {str(s) for s in sub_arg.free_symbols}
                     if fs & iter_var_set:
@@ -776,9 +692,7 @@ def classify_tile_access(
             dim_to_canonical_iter_var.append(None)
             continue
 
-        # Section 4.2 join rule: any non-iter-var symbol that is transitively tile-dependent
-        # (defined by an interstate edge whose RHS touches a tile iter-var) forces GATHER. Catches
-        # ``a[2*sym + 1]`` (sym <- i + 3), which would else look CONSTANT to the direct-symbol check.
+        #: Tile-dependent non-iter-var symbols (transitively) force GATHER.
         if lo_sym is not None and inner_sdfg is not None:
             non_tile_syms = direct - iter_var_set
             if any(is_tile_dependent(s, iter_var_set, inner_sdfg) for s in non_tile_syms):
@@ -791,8 +705,7 @@ def classify_tile_access(
                 dim_to_canonical_iter_var.append(None)
                 continue
 
-        # Stop 2: no tile iter-var as direct symbol -> BROADCAST dim (replicate_factor = None: all W
-        # lanes share one element).
+        #: No direct tile iter-var: BROADCAST dim (all lanes share one element).
         if not direct_tile_vars:
             per_dim_kind.append(PerDimKind.BROADCAST)
             dim_strides.append(0)
@@ -803,11 +716,10 @@ def classify_tile_access(
             dim_to_canonical_iter_var.append(None)
             continue
 
-        # Stop 3: exactly one tile iter-var directly -> STRUCTURED_1, REPLICATE, or AFFINE.
+        #: Exactly one direct tile iter-var: STRUCTURED_1, REPLICATE, or AFFINE.
         if len(direct_tile_vars) == 1:
             tvar = next(iter(direct_tile_vars))
-            # Stop 3a: ``py_floor(c*tvar + c0, k)`` / ``int_ceil(...)`` -> REPLICATE factor k.
-            # Before the affine check so the function call doesn't fall through to AFFINE.
+            #: ``py_floor``/``int_ceil`` affine arg -> REPLICATE factor k; check before AFFINE.
             replicate_k = detect_replicate_factor(lo_sym, tvar)
             if replicate_k is not None:
                 per_dim_kind.append(PerDimKind.REPLICATE)
@@ -819,12 +731,7 @@ def classify_tile_access(
                 iter_var_in_dim[tvar].append(d)
                 dim_to_canonical_iter_var.append(list(iter_vars).index(tvar))
                 continue
-            # Stop 3b: ``(c * tvar + c0) % N`` (a tile iter-var nested inside ``mod``) -> GATHER.
-            # The value ``a[(c*l+c0) mod N]`` is single-element but NOT contiguous across lanes
-            # (it wraps), so it cannot be a structured contiguous-widened tile. The emitter builds
-            # a per-lane index tile ``[f(l+0), .., f(l+W-1)]`` (expand the modulus per lane, then
-            # gather). Recorded as GATHER so the shared emit dispatch routes it to the gather
-            # path; the per-lane expression is recovered from the subset-begin text.
+            #: Modular index wraps per lane, so GATHER with per-lane expression (not contiguous widen).
             modular_N = detect_modular_factor(lo_sym, tvar)
             if modular_N is not None:
                 per_dim_kind.append(PerDimKind.GATHER)
@@ -848,10 +755,7 @@ def classify_tile_access(
                 dim_to_canonical_iter_var.append(list(iter_vars).index(tvar))
                 continue
             if coeff is not None:
-                # G6 (design section 4.2 join rule): AFFINE coefficient must be tile-independent.
-                # ``a[N*i]`` with N outer-constant = AFFINE stride N; with N tile-dependent (defined
-                # by an interstate edge whose RHS touches a tile iter-var) → GATHER. Forces GATHER for
-                # symbolic coefficients whose tile-independence we can't prove.
+                #: AFFINE coefficient must be tile-independent; tile-dependent or unproved symbolic coeff -> GATHER.
                 tile_dep_coeff = False
                 if inner_sdfg is not None:
                     coeff_syms = free_symbol_names(coeff)
@@ -866,10 +770,7 @@ def classify_tile_access(
                     replicate_factor_per_dim.append(None)
                     dim_to_canonical_iter_var.append(None)
                     continue
-                # Affine in one iter-var. Coerce to int when possible (emitter prefers concrete
-                # strides). Symbolic tile-independent coefficient: keep the sympy expr so the lib
-                # node's ListProperty (element_type=pystr_to_symbolic) serialises it and codegen
-                # inlines it as a C++ variable.
+                #: Affine in one iter-var; keep concrete int where possible, else symbolic stride expression.
                 try:
                     stride_value = int(coeff)
                 except (TypeError, ValueError):
@@ -883,12 +784,7 @@ def classify_tile_access(
                 iter_var_in_dim[tvar].append(d)
                 dim_to_canonical_iter_var.append(list(iter_vars).index(tvar))
                 continue
-            # Non-affine, not py_floor/int_ceil (e.g. ``i**2`` or ``py_mod(i, K)`` whose modulus
-            # is symbolic / whose name ``detect_modular_factor`` doesn't match): a tile iter-var
-            # nested inside a function with no resolvable integer stride. NOT contiguous across
-            # lanes -> GATHER with the per-lane expression, evaluated ``f(l+0), .., f(l+W-1)`` and
-            # gathered (matches the Stop-3b modular case; the emitter recovers the expression from
-            # the subset-begin text).
+            #: Non-affine function of one tile iter-var -> GATHER with per-lane expression.
             per_dim_kind.append(PerDimKind.GATHER)
             dim_strides.append(None)
             dim_iter_var.append(None)
@@ -898,11 +794,7 @@ def classify_tile_access(
             dim_to_canonical_iter_var.append(None)
             continue
 
-        # Stop 4: multiple tile iter-vars in the dim. AFFINE only if JOINTLY affine -- each tile
-        # var's coefficient must be tile-independent (e.g. ``i + j``, a diagonal). Cross-term like
-        # ``i*j`` (or resolved ``syma*i`` with ``syma <- j``) makes one var's coefficient depend on
-        # another tile var -> non-linear in tile vars -> GATHER (G6 join rule, section 4.2). Mirrors
-        # the single-var check at Stop 3.
+        #: Multiple tile iter-vars: AFFINE only if jointly affine with independent coeffs; cross-terms -> GATHER.
         multi_var_gather = False
         for tv in direct_tile_vars:
             c = affine_coeff_for(lo_sym, tv)
@@ -939,17 +831,10 @@ def classify_tile_access(
 
     # Diagonal: any tile iter-var that DIRECTLY drives >= 2 subset dims (``a[i, i]``, ``a[2i, i]``).
     diagonal = {v: tuple(dims) for v, dims in iter_var_in_dim.items() if len(dims) >= 2}
-    # A coupled access like this is NOT per-dim contiguously widenable: widening each dim to
-    # ``[beg : beg + W]`` reads a W×W block, not the W diagonal elements ``a[f(i+l), g(i+l)]``.
-    # Route the coupled dims to GATHER so the emitter builds a per-lane index per dim (from the
-    # subset-begin expression) and gathers / scatters the coupled position -- the same treatment as
-    # a modular / non-affine single-dim index. Only DIRECT-index dims reach ``diagonal`` (a GATHER /
-    # BROADCAST dim never appends to ``iter_var_in_dim``), so this only re-marks structured dims.
+    #: Coupled diagonal dims cannot widen independently (W×W vs W elements); route to GATHER.
     for _coupled_dims in diagonal.values():
         for d in _coupled_dims:
-            # Clear ALL per-dim fields (matching every other GATHER site) so a re-marked diagonal
-            # dim carries no stale STRUCTURED/AFFINE ``dim_offset`` / ``replicate_factor`` that a
-            # gather-emit consumer could later read for a GATHER dim.
+            #: Clear all per-dim fields when re-marking a GATHER dim to drop stale offsets/factors.
             per_dim_kind[d] = PerDimKind.GATHER
             dim_strides[d] = None
             dim_iter_var[d] = None
@@ -958,8 +843,7 @@ def classify_tile_access(
             replicate_factor_per_dim[d] = None
             dim_to_canonical_iter_var[d] = None
 
-    # Whole-subset kind: strongest per-dim kind. MODULAR / REPLICATE share the STRUCTURED bucket
-    # (both perfectly regular; codegen picks the intrinsic from the per-dim records).
+    #: Whole-subset kind: strongest per-dim kind; MODULAR/REPLICATE share STRUCTURED regularity.
     kinds = set(per_dim_kind)
     if PerDimKind.GATHER in kinds or PerDimKind.MODULAR in kinds:
         # MODULAR routes to GATHER until the tile-aligned reduction lands (section 4.2 future work).
@@ -971,8 +855,7 @@ def classify_tile_access(
     else:
         kind = TileAccessKind.BROADCAST
 
-    # Transpose: STRUCTURED with iter-vars in non-canonical order (canonical: dim ``d`` carries
-    # ``iter_vars[d]``).
+    #: STRUCTURED with iter-vars in non-canonical order is a transpose.
     transpose: tuple[int, ...] | None = None
     if kind == TileAccessKind.STRUCTURED and len(per_dim_kind) == len(iter_vars):
         perm = tuple(dim_to_canonical_iter_var)  # type: ignore[arg-type]
@@ -1052,13 +935,7 @@ def data_is_lane_indexed(inner_sdfg: SDFG, name: str, iter_vars: Sequence[str]) 
     desc = inner_sdfg.arrays.get(name)
     if desc is None:
         return False
-    # A scalar-like buffer has no lane axis to carry: it holds ONE value, so whatever its memlets
-    # say it is a per-lane buffer whose DESCRIPTOR must be swapped for a ``(W,)`` tile, never an
-    # array already spanning the lane dimension. Answering True for one seeds it for in-place
-    # widening instead: its memlets go to ``[0:W]`` while the descriptor stays ``(1,)``, which is
-    # the "Memlet subset out-of-bounds" TSVC-2.5 ``scan_conditional`` hits on ``_then__scan_in_out``.
-    # Two of the three callers ask only after their own widenable check; this keeps the answer
-    # right for the one that does not, and for anyone who asks later.
+    #: Scalar-like buffer holds one value; treat as per-lane buffer needing descriptor swap, not already lane-spanning.
     if _holds_one_value(desc):
         return False
     only = set(iter_vars)
@@ -1069,14 +946,7 @@ def data_is_lane_indexed(inner_sdfg: SDFG, name: str, iter_vars: Sequence[str]) 
             if edge.data.data == name:
                 sub = edge.data.subset
             else:
-                # An AN-to-AN copy holds one endpoint's region in ``subset`` and the other's in
-                # ``other_subset``, and WHICH end ``subset`` names is the memlet's orientation, not
-                # the endpoint being asked about. A copy built from the source names the SOURCE, so
-                # matching on ``edge.data.data`` alone finds no access at all to a lane-indexed
-                # transient that a source-oriented copy writes -- ``WidenAccesses`` then refuses it
-                # as an unwidenable per-lane buffer (CloudSC's ``loop_body_zsolqa``, shape
-                # ``(5, 5, klon)``, written by exactly such a copy). ``an_side_subset`` resolves the
-                # orientation and returns this name's own side.
+                #: AN-to-AN copy stores source/dest regions in ``subset``/``other_subset``; resolve this side.
                 sub = None
                 for endpoint in (edge.src, edge.dst):
                     if isinstance(endpoint, nodes.AccessNode) and endpoint.data == name:
