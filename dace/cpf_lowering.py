@@ -1540,7 +1540,7 @@ def atomic_minmax_body(op: str, ctype: str) -> list[str]:
     ]
 
 
-#: A conflicting min / max accumulation (:meth:`~dace.codegen.targets.cpu.CPUCodeGen.standalone_atomic_wcr`).
+#: A conflicting min / max accumulation (:meth:`~dace.codegen.targets.experimental_cpu.ExperimentalCPUCodeGen.standalone_atomic_wcr`).
 INLINE_DEFINITIONS.update(
     {
         f"cpf_atomic_{op}": "\n".join(

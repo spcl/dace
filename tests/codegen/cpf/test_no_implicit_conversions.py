@@ -21,7 +21,7 @@ import re
 import dace
 from dace import cpf_lowering, dtypes
 from dace.codegen.cpf import render
-from dace.codegen.targets.cpu import CPUCodeGen
+from dace.codegen.targets.experimental_cpu import ExperimentalCPUCodeGen
 from tests.codegen.cpf.conftest import compile_standalone
 
 #: What a strict consumer builds with; the shared WARNING_FLAGS do not include these.
@@ -58,16 +58,18 @@ def test_a_strict_conversion_build_of_the_c_render_is_clean():
 def test_a_nested_symbol_parameter_is_int64_under_cpf():
     """An integer symbol widens, whatever the symbol table says, so no call site narrows."""
     with cpf_lowering.dialect_scope(cpf_lowering.Dialect.STANDALONE):
-        assert CPUCodeGen.nsdfg_symbol_argument(dtypes.int32, "_loop_it_0") == dtypes.int64.as_arg("_loop_it_0")
-        assert CPUCodeGen.nsdfg_symbol_argument(dtypes.int64, "N") == dtypes.int64.as_arg("N")
+        assert ExperimentalCPUCodeGen.nsdfg_symbol_argument(dtypes.int32, "_loop_it_0") == dtypes.int64.as_arg(
+            "_loop_it_0"
+        )
+        assert ExperimentalCPUCodeGen.nsdfg_symbol_argument(dtypes.int64, "N") == dtypes.int64.as_arg("N")
         # A non-integer symbol is not this rule's business.
-        assert CPUCodeGen.nsdfg_symbol_argument(dtypes.float64, "f") == dtypes.float64.as_arg("f")
+        assert ExperimentalCPUCodeGen.nsdfg_symbol_argument(dtypes.float64, "f") == dtypes.float64.as_arg("f")
 
 
 def test_main_signatures_are_left_alone():
     """Outside a standalone dialect the symbol keeps its own type: main's text is not ours to change."""
-    assert CPUCodeGen.nsdfg_symbol_argument(dtypes.int32, "_loop_it_0") == dtypes.int32.as_arg("_loop_it_0")
-    assert "int64_t" not in CPUCodeGen.nsdfg_symbol_argument(dtypes.int32, "_loop_it_0")
+    assert ExperimentalCPUCodeGen.nsdfg_symbol_argument(dtypes.int32, "_loop_it_0") == dtypes.int32.as_arg("_loop_it_0")
+    assert "int64_t" not in ExperimentalCPUCodeGen.nsdfg_symbol_argument(dtypes.int32, "_loop_it_0")
 
 
 def test_no_nested_body_signature_narrows_a_symbol():

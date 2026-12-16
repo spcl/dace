@@ -1,7 +1,7 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
 """The comment above a conflicting accumulation names its operator, its container and why iterations collide."""
 
-from dace.codegen.targets.cpu import atomic_hint
+from dace.codegen.targets.experimental_cpu import atomic_hint
 from dace.memlet import Memlet
 
 

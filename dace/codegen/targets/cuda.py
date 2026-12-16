@@ -30,7 +30,7 @@ from dace.codegen.targets.cpp import (
     synchronize_streams,
     unparse_cr,
 )
-from dace.codegen.targets.cpu import (
+from dace.codegen.targets.experimental_cuda_helpers.block_reductions import (
     collect_gpu_block_reductions,
     drain_gpu_block_reduction,
     register_gpu_block_reduction,
@@ -161,7 +161,7 @@ class CUDACodeGen(TargetCodeGenerator):
         self._kernel_grid_conditions: list[str] = []
         # Reductions folded by thread-block gpucub::BlockReduce for the current kernel
         # (one per map-exit WCR accumulator). Filled at kernel-scope entry, drained at
-        # exit. See cpu.collect_gpu_block_reductions / generate_kernel_scope.
+        # exit. See block_reductions.collect_gpu_block_reductions / generate_kernel_scope.
         self._gpu_block_reductions: list[dict] = []
         self._scope_has_collaborative_copy = False
         self._localcode = CodeIOStream()
@@ -2401,9 +2401,10 @@ gpuError_t __err = {backend}{launch}((void*){kname}, dim3({gdims}), dim3({bdims}
             self._gpu_block_reductions = collect_gpu_block_reductions(
                 sdfg, cfg.node(state_id), node, block_dims, self._frame
             )
-        covered = self._cpu_codegen._gpu_block_reduction_covered
         for red in self._gpu_block_reductions:
-            kernel_stream.write(register_gpu_block_reduction(red, covered), cfg, state_id, node)
+            kernel_stream.write(
+                register_gpu_block_reduction(red, self._cpu_codegen._gpu_block_reduction_covered), cfg, state_id, node
+            )
 
         # Generate conditions for this block's execution using min and max
         # element, e.g., skipping out-of-bounds threads in trailing block
@@ -2778,9 +2779,13 @@ gpuError_t __err = {backend}{launch}((void*){kname}, dim3({gdims}), dim3({bdims}
                 self._gpu_block_reductions = collect_gpu_block_reductions(
                     sdfg, dfg, scope_entry, self._block_dims, self._frame
                 )
-            covered = self._cpu_codegen._gpu_block_reduction_covered
             for red in self._gpu_block_reductions:
-                callsite_stream.write(register_gpu_block_reduction(red, covered), cfg, state_id, scope_entry)
+                callsite_stream.write(
+                    register_gpu_block_reduction(red, self._cpu_codegen._gpu_block_reduction_covered),
+                    cfg,
+                    state_id,
+                    scope_entry,
+                )
 
             # Generate conditions for this block's execution using min and max
             # element, e.g. skipping out-of-bounds threads in trailing block
@@ -2946,10 +2951,14 @@ gpuError_t __err = {backend}{launch}((void*){kname}, dim3({gdims}), dim3({bdims}
             # Drain thread-block reductions primed at scope entry: bounds guard just closed,
             # all threads live for the (barrier-using) cub fold. Out-of-range threads carry the
             # identity; thread 0 commits the single atomic.
-            covered = self._cpu_codegen._gpu_block_reduction_covered
             for i, red in enumerate(self._gpu_block_reductions):
                 callsite_stream.write(
-                    drain_gpu_block_reduction(red, "%s_%d" % (node.map.label, i), covered), cfg, state_id, node
+                    drain_gpu_block_reduction(
+                        red, "%s_%d" % (node.map.label, i), self._cpu_codegen._gpu_block_reduction_covered
+                    ),
+                    cfg,
+                    state_id,
+                    node,
                 )
             self._gpu_block_reductions = []
 

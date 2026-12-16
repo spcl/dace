@@ -300,7 +300,7 @@ def ptr(name: str, desc: data.Data, sdfg: SDFG = None, framecode: "DaCeCodeGener
             return f"__state->{name}"
         return name
 
-    # A reduction accumulator a map names through a local pointer (``CPUCodeGen._bind_reduction_aliases``)
+    # A reduction accumulator a map names through a local pointer (``ExperimentalCPUCodeGen.bind_reduction_aliases``)
     if framecode is not None and sdfg is not None and (sdfg.cfg_id, name) in framecode.reduction_aliases:
         return framecode.reduction_aliases[(sdfg.cfg_id, name)]
 
@@ -1174,8 +1174,21 @@ def current_stream_declaration(sdfg: SDFG, state_dfg: SDFGState, node: nodes.Tas
 
 
 def unparse_tasklet(
-    sdfg, cfg, state_id, dfg, node, function_stream, callsite_stream, locals, ldepth, toplevel_schedule, codegen
+    sdfg,
+    cfg,
+    state_id,
+    dfg,
+    node,
+    function_stream,
+    callsite_stream,
+    locals,
+    ldepth,
+    toplevel_schedule,
+    codegen,
+    readable: bool = False,
 ):
+    """``readable``: ``codegen`` is the experimental readable generator, which rewrites C++ bodies, removes keywords
+    with its own remover and writes no ``// Tasklet code`` banner."""
 
     if node.label is None or node.label == "":
         return ""
@@ -1248,7 +1261,11 @@ def unparse_tasklet(
             # A native body is emitted verbatim, so this is the only point where CPF can re-spell the
             # ``dace::`` names a library expansion wrote by hand (see cpf_lowering.rewrite_native_code).
             # A no-op outside a standalone rendering.
-            body = codegen.rewrite_cpp_tasklet_body(node, sdfg, state_dfg)
+            body = (
+                codegen.rewrite_cpp_tasklet_body(node, sdfg, state_dfg)
+                if readable
+                else type(node).__properties__["code"].to_string(node.code)
+            )
             if cpf_lowering.standalone():
                 site = native_site(sdfg, cfg, state_id, state_dfg, node) if cpf_lowering.standalone_c() else None
                 body = cpf_lowering.rewrite_native_code(body, site=site)
@@ -1323,7 +1340,8 @@ def unparse_tasklet(
             if name not in defined_symbols and defined_vars.has(name):
                 defined_symbols[name] = defined_vars.get(name)[1]
 
-    callsite_stream.write(codegen.tasklet_body_comment(node), cfg, state_id, node)
+    if not readable:
+        callsite_stream.write(f"// Tasklet code ({node.label})\n", cfg, state_id, node)
     # Struct initializers only apply to calls of the SDFG's struct types or explicitly marked ones
     structs = frame.struct_types(sdfg) if frame is not None else StructInitializer.struct_types(sdfg)
     struct_initializer = None
@@ -1338,7 +1356,12 @@ def unparse_tasklet(
         stmt = astutils.copy_tree(stmt)
         # The locals earlier statements declared keep their types for a statement the remover prints itself
         local_types = {name: dtype for name, dtype in locals.get_name_type_associations().items() if dtype is not None}
-        remover = codegen.make_keyword_remover(sdfg, memlets, {**defined_symbols, **local_types})
+        scope_symbols = {**defined_symbols, **local_types}
+        remover = (
+            codegen.make_keyword_remover(sdfg, memlets, scope_symbols)
+            if readable
+            else DaCeKeywordRemover(sdfg, memlets, sdfg.constants, codegen, scope_symbols)
+        )
         if isinstance(stmt, ast.Expr):
             rk = remover.visit_TopLevelExpr(stmt)
         else:

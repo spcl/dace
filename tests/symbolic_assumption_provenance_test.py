@@ -16,7 +16,7 @@ import pytest
 
 import dace
 from dace import data, subsets, symbolic
-from dace.codegen.targets.cpu import contiguous_element_count
+from dace.codegen.targets.experimental_cpu import contiguous_element_count
 from dace.sdfg import nodes
 from dace.sdfg.state import LoopRegion
 from dace.transformation.dataflow.wcr_conversion import WCRToAugAssign

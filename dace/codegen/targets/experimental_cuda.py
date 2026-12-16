@@ -16,7 +16,7 @@ from dace.codegen.prettycode import CodeIOStream
 from dace.codegen.target import TargetCodeGenerator
 from dace.codegen.targets import cpp
 from dace.codegen.targets.cpp import mangle_dace_state_struct_name, ptr, sym2cpp
-from dace.codegen.targets.cpu import CPUCodeGen, hands_on_unchanged
+from dace.codegen.targets.cpu import CPUCodeGen
 from dace.codegen.targets.cuda import (
     _DYNAMIC_SHARED_MEMORY_SYMBOL,
     STATIC_SHARED_MEMORY_ALIGNMENT,
@@ -36,7 +36,7 @@ from dace.codegen.targets.cuda import (
     plan_shared_memory,
     reset_shared_code,
 )
-from dace.codegen.targets.experimental_cpu import ExperimentalCPUCodeGen, format_index_access
+from dace.codegen.targets.experimental_cpu import ExperimentalCPUCodeGen, format_index_access, hands_on_unchanged
 from dace.codegen.targets.experimental_cuda_helpers.gpu_utils import (
     assigned_stream_expr,
     generate_sync_debug_call,

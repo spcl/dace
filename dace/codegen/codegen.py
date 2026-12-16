@@ -11,7 +11,7 @@ from dace.codegen.codeobject import CodeObject
 from dace.codegen.common import warn_if_cxx_miscompiles_inline_selects
 from dace.codegen.instrumentation import InstrumentationProvider
 from dace.codegen.targets import experimental_cpu, framecode
-from dace.codegen.targets.cpu import same_constant
+from dace.codegen.targets.experimental_cpu import same_constant
 from dace.codegen.tile_kernels import check_tile_toolchain, expand_outside_tile_kernels, tile_kernels
 from dace.config import Config
 from dace.libraries.standard.nodes.copy import CopyLibraryNode
@@ -243,7 +243,7 @@ def inline_host_nested_sdfgs(sdfg: SDFG, validate: bool = True) -> None:
 def share_root_constants(sdfg: SDFG) -> None:
     """A host nested SDFG reads a root constant of the same name and value directly, as the root's own code does: the
     argument that carried it becomes the nested SDFG's copy of that constant, which the unit declares once at file
-    scope (:func:`dace.codegen.targets.cpu.file_scope_constants`)."""
+    scope (:func:`dace.codegen.targets.experimental_cpu.file_scope_constants`)."""
     for nested in sdfg.all_sdfgs_recursive():
         node, state = nested.parent_nsdfg_node, nested.parent
         if node is None or is_devicelevel_gpu(state.sdfg, state, node):

@@ -500,7 +500,7 @@ def _build_wcr_array_sum(dtype, flag: bool, wcr: str = "lambda a, b: a + b", str
     a WHOLE array ``A`` with WCR -- ``outer(k){ inner(i,j){ A[i,j] op= X[k,i,j] } }``.
 
     The WCR memlet at the OUTER map exit covers ``A[0:NR,0:NM]`` (independent of ``k``),
-    exactly the shape ``_collect_omp_reductions`` turns into ``reduction(op:A[0:NR*NM])``
+    exactly the shape ``collect_omp_reductions`` turns into ``reduction(op:A[0:NR*NM])``
     when ``openmp_array_reductions`` is on. ``strides`` forces a non-contiguous layout
     (to exercise the atomic fallback).
     """

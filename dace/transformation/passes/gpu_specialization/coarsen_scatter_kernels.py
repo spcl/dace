@@ -3,7 +3,7 @@
 
 A kernel scattering into a small target (``h[idx[i]] += w[i]``, ``s[j] += a[i, j]``) folds per block into a
 shared-memory copy and commits it with one global atomic per element (see
-:func:`~dace.codegen.targets.cpu.shared_scatter_target`). That trades the per-thread global atomics for ``m`` per
+:func:`~dace.codegen.targets.experimental_cuda_helpers.block_reductions.shared_scatter_target`). That trades the per-thread global atomics for ``m`` per
 block, which only pays when a block covers many more elements than the target has: the kernel is coarsened along
 its outermost parameter until a block covers ``COVERAGE`` times the target. A thread already covers the iterations of
 the maps it loops over around the write: a loop of unknown trip count is taken to cover enough, and its kernel is
@@ -54,7 +54,7 @@ class CoarsenScatterKernels(ppl.Pass):
         return False
 
     def apply_pass(self, sdfg: SDFG, _pipeline_results: dict[str, Any]) -> int | None:
-        from dace.codegen.targets.cpu import shared_scatter_target
+        from dace.codegen.targets.experimental_cuda_helpers.block_reductions import shared_scatter_target
 
         kernels = [(s, n) for n, s in sdfg.all_nodes_recursive() if isinstance(n, nodes.MapEntry) and is_kernel(s, n)]
         coarsened = 0
