@@ -12,6 +12,7 @@ from dace.transformation import helpers as xfh
 from dace.transformation.passes.scalar_to_symbol import find_promotable_scalars
 
 
+# Reproducer: helpers.state_fission asserted a boundary node had no in-edge, but a copy between two boundary nodes and an ordering edge both legitimately reach it.
 def test_state_fission_drops_a_copy_between_two_boundary_nodes():
     """``offsets -> idx`` split off while both are read on: the copy ran in the first state, so the second state's
     copy of it goes (it asserted)."""
