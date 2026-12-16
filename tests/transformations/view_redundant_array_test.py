@@ -271,8 +271,8 @@ def test_identity_view_written_by_library_node(identity: bool):
     state = sdfg.add_state()
     reduce = state.add_reduce("lambda a, b: a + b", axes=[2], identity=0)
     view = state.add_access("V")
-    state.add_edge(state.add_read("X"), None, reduce, None, dace.Memlet("X[0:4, 1, 0:5]"))
-    state.add_edge(reduce, None, view, None, dace.Memlet("V[0:4, 1]" if identity else "V[4:8]"))
+    state.add_edge(state.add_read("X"), None, reduce, "_in", dace.Memlet("X[0:4, 1, 0:5]"))
+    state.add_edge(reduce, "_out", view, None, dace.Memlet("V[0:4, 1]" if identity else "V[4:8]"))
     state.add_edge(view, "views", state.add_write("B"), None, dace.Memlet("B[0:4, 0:3]"))
     sdfg.validate()
 
