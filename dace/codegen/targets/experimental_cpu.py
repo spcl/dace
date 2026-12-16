@@ -51,7 +51,7 @@ from dace.frontend import operations
 from dace.frontend.python import astutils
 from dace.frontend.python.astutils import rname
 from dace.libraries.standard.environments.mimalloc import MiMalloc
-from dace.libraries.standard.nodes.sync import omp_nowait, validate_explicit_barriers
+from dace.libraries.standard.nodes.sync import omp_nowait
 from dace.optionals import required
 from dace.properties import CodeBlock
 from dace.sdfg import SDFG, is_array_stream_view, nodes, scope_contains_scope, type_inference
@@ -5186,8 +5186,6 @@ class ExperimentalCPUCodeGen(CPUCodeGen):
             result.write(map_header, cfg, state_id, node)
 
         if node.map.schedule == dtypes.ScheduleType.CPU_Persistent:
-            # Its loops end ``nowait`` when the producer placed explicit barriers: refuse a loop racing later work
-            validate_explicit_barriers(state_dfg, node)
             result.write("{\n", cfg, state_id, node)
 
             # Find if bounds are used within the scope

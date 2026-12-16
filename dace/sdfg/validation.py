@@ -899,6 +899,12 @@ def validate_state(
                         nid,
                     )
 
+        if isinstance(node, nd.MapEntry) and node.map.schedule == dtypes.ScheduleType.CPU_Persistent:
+            # The barrier analysis lives with Sync, whose library imports this module
+            from dace.libraries.standard.nodes.sync import validate_explicit_barriers
+
+            validate_explicit_barriers(state, node)
+
         # Node-specific tests
         ########################################
         if isinstance(node, nd.AccessNode):

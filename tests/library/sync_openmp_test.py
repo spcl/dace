@@ -157,9 +157,8 @@ def test_loops_of_a_region_with_explicit_barriers_end_without_their_own():
 
 def test_a_loop_reading_another_iterations_element_without_a_barrier_is_refused():
     sdfg = two_loops_sdfg("omp_explicit_barriers_race", "i + 1", barrier=True)
-    sdfg.validate()
     with pytest.raises(dace.sdfg.InvalidSDFGError, match="first_map .* second_map .* shares A"):
-        sdfg.generate_code()
+        sdfg.validate()
 
 
 def test_loops_of_a_region_without_barriers_keep_their_own():
