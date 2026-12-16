@@ -4,15 +4,19 @@
 import numpy as np
 from ordered_set import OrderedSet
 
-from dace import cpf_lowering, data, dtypes, subsets, symbolic
+from dace import cpf_lowering, dtypes, subsets, symbolic
 from dace import memlet as mmlt
 from dace.codegen.common import cuda_emits_tree_reductions, sym2cpp
 from dace.codegen.targets import cpp
 from dace.frontend import operations
 from dace.sdfg import SDFG, SDFGState, nodes
-from dace.transformation.passes import privatize_scatter_reduction
+from dace.transformation.passes.analysis import scatter_privatization
+from dace.transformation.passes.analysis.scatter_privatization import (
+    accumulator_scales_with_map,
+    map_reads_accumulator,
+    plain_array,
+)
 from dace.transformation.passes.cpu_specialization import range_privatize_scatter_reductions as rpsr
-from dace.transformation.passes.privatize_scatter_reduction import accumulator_scales_with_map
 
 #: ReductionType -> OpenMP ``reduction(op:var)`` clause operator. Only the
 #: ops OpenMP's reduction clause natively supports are listed. ``Custom`` and
@@ -278,7 +282,7 @@ def block_private_capacities(
     size = desc.total_size
     fixed = not symbolic.issymbolic(size, sdfg.constants)
     copies = []
-    shared = privatize_scatter_reduction.SHARED_PRIVATE_ELEMENTS
+    shared = scatter_privatization.SHARED_PRIVATE_ELEMENTS
     if shared > 0 and not (fixed and int(size) > shared):
         copies.append((None, int(size) if fixed else shared))
         if fixed:
@@ -301,10 +305,10 @@ def shared_scatter_target(sdfg: SDFG, state: SDFGState, scope_entry: nodes.MapEn
 def block_private_target(sdfg: SDFG, state: SDFGState, scope_entry: nodes.MapEntry, name: str, desc) -> bool:
     """Whether the scatter WCR target ``name`` of ``scope_entry`` can be privatized per block: an array with no start
     offset (a copy of ``total_size`` elements addressed by its strides), of a size the scope knows and no enclosing
-    map's range grows with (:func:`~dace.transformation.passes.privatize_scatter_reduction.accumulator_scales_with_map`),
+    map's range grows with (:func:`~dace.transformation.passes.analysis.scatter_privatization.accumulator_scales_with_map`),
     which the scope only reduces into with one operator and does not read, and which a nested SDFG in the scope only
     reduces into with that operator as a whole (it is handed the copy). Not in standalone CPF."""
-    if cpf_lowering.standalone() or type(desc) is not data.Array or desc.start_offset != 0:
+    if cpf_lowering.standalone() or not plain_array(desc):
         return False
 
     # A copy sized by the iteration space costs every block as much as the whole kernel does
@@ -327,7 +331,7 @@ def block_private_target(sdfg: SDFG, state: SDFGState, scope_entry: nodes.MapEnt
     redtype = operations.detect_reduction_type(writes[0].data.wcr)
     if any(e.data.wcr is None or operations.detect_reduction_type(e.data.wcr) != redtype for e in writes):
         return False
-    if any(e.data.data == name for e in state.in_edges(scope_entry) if not e.data.is_empty()):
+    if map_reads_accumulator(state, scope_entry, name):
         return False
     scope = state.scope_subgraph(scope_entry)
     if symbolic.issymbolic(desc.total_size, sdfg.constants):

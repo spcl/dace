@@ -29,6 +29,7 @@ from dace.sdfg.state import (
 from dace.sdfg.tasklet_utils import tasklet_assignment
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation import transformation
+from dace.transformation.passes.analysis.scatter_privatization import map_reads_accumulator, plain_array
 
 #: The schedules whose maps run on several threads of a CPU.
 PARALLEL_CPU_SCHEDULES = (dtypes.ScheduleType.CPU_Multicore, dtypes.ScheduleType.CPU_Persistent)
@@ -166,7 +167,7 @@ class Refuse(Exception):
 
 def contiguous_rows(desc: data.Data) -> bool:
     """Whether ``desc`` is a plain C-contiguous array, so its rows are consecutive ``strides[0]``-long spans."""
-    if type(desc) is not data.Array or desc.start_offset != 0:
+    if not plain_array(desc):
         return False
     expected = 1
     for size, stride in reversed(list(zip(desc.shape, desc.strides))):
@@ -850,13 +851,16 @@ def range_private_accumulators(state: SDFGState, map_entry: nodes.MapEntry) -> d
         return {}
     if sdutil.is_parallel(state, map_entry, PARALLEL_CPU_SCHEDULES):
         return {}
-    read = {
-        e.src.data for e in state.in_edges(map_entry) if isinstance(e.src, nodes.AccessNode) and not e.data.is_empty()
-    }
     out = {}
     for edge in state.out_edges(state.exit_node(map_entry)):
         name = edge.data.data
-        if edge.data.wcr is None or edge.data.wcr_nonatomic or name is None or name in out or name in read:
+        if (
+            edge.data.wcr is None
+            or edge.data.wcr_nonatomic
+            or name is None
+            or name in out
+            or map_reads_accumulator(state, map_entry, name)
+        ):
             continue
         desc = state.sdfg.arrays[name]
         if desc.may_alias or desc.lifetime == dtypes.AllocationLifetime.External:

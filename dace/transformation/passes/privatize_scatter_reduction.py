@@ -86,14 +86,15 @@ the refuse path keeps the non-reducible cases correct.
 
 from dace import SDFG, data, dtypes, properties
 from dace.sdfg import SDFGState, nodes
-from dace.sdfg.utils import get_last_view_node
 from dace.symbolic import as_expr
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation import transformation as xf
 from dace.transformation.dataflow.wcr_conversion import wcr_operator
-
-#: Elements of a block-private scatter copy that fit in shared memory; a larger target takes a global slice.
-SHARED_PRIVATE_ELEMENTS = 2048
+from dace.transformation.passes.analysis.scatter_privatization import (
+    accumulator_scales_with_map,
+    map_reads_accumulator,
+    resolve_root_data,
+)
 
 #: Reduction operators OpenMP's ``reduction`` clause supports (Strategy A). ``-`` /
 #: ``/`` and custom lambdas are refused (left as the correct contended atomic).
@@ -278,25 +279,6 @@ def map_is_parallel(state: SDFGState, map_entry: nodes.MapEntry) -> bool:
     return map_entry.map.schedule != dtypes.ScheduleType.Sequential
 
 
-def accumulator_scales_with_map(desc: data.Data, map_entry: nodes.MapEntry) -> bool:
-    """True if the accumulator's size shares a symbol with the map's range, so a private copy per thread
-    costs ``T`` times the iteration space (``bins[ip[i]] += src[i]`` with ``bins`` of length ``N``: 96 private
-    ``N``-element copies, a stack overflow or a blown memory cap at large ``N``). Privatisation pays only for
-    a histogram whose bin count is independent of the iteration count; such an accumulator keeps the atomic."""
-    range_symbols = {str(s) for s in map_entry.map.range.free_symbols}
-    return bool(range_symbols & {str(s) for s in as_expr(desc.total_size).free_symbols})
-
-
-def resolve_root_data(state: SDFGState, node: nodes.AccessNode) -> str:
-    """The underlying array name ``node`` ultimately accesses: follow a View chain to its
-    root viewed AccessNode (:func:`~dace.sdfg.utils.get_last_view_node`), else ``node``'s
-    own ``data``. A plain array resolves to itself; a View (or a chain of Views) resolves
-    to the concrete array it aliases, so a self-referential accumulator read *through a
-    View* is not missed by a name-only comparison."""
-    root = get_last_view_node(state, node)
-    return root.data if root is not None else node.data
-
-
 def surface_scatter_reduction(state: SDFGState, nsdfg: nodes.NestedSDFG, oc: str) -> bool:
     """Surface the scatter reduction on output ``oc`` of ``nsdfg`` onto the
     ``NestedSDFG -> MapExit -> accumulator`` edge chain. Returns ``True`` on rewrite.
@@ -332,11 +314,7 @@ def surface_scatter_reduction(state: SDFGState, nsdfg: nodes.NestedSDFG, oc: str
         return False
     if accumulator_scales_with_map(state.sdfg.arrays[accumulator.data], map_entry):
         return False
-    acc_root = resolve_root_data(state, accumulator)
-    if any(
-        isinstance(ie.src, nodes.AccessNode) and resolve_root_data(state, ie.src) == acc_root
-        for ie in state.in_edges(map_entry)
-    ):
+    if map_reads_accumulator(state, map_entry, resolve_root_data(state, accumulator)):
         return False
     # Surface: copy the reduction operator onto every edge of the accumulator path.
     for e in path:
@@ -350,9 +328,7 @@ __all__ = [
     "scatter_reduction_wcr_edge",
     "data_dependent_scatter_wcr_edge",
     "is_data_dependent_scatter_sink",
-    "accumulator_scales_with_map",
     "map_is_parallel",
-    "resolve_root_data",
     "scatter_wcr_op",
     "SCATTER_REDUCIBLE_OPS",
 ]

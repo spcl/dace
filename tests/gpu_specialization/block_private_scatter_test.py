@@ -16,7 +16,7 @@ import pytest
 
 import dace
 from dace.codegen.targets.experimental_cuda_helpers import block_reductions
-from dace.transformation.passes import privatize_scatter_reduction
+from dace.transformation.passes.analysis import scatter_privatization
 from dace.transformation.passes.canonicalize.finalize import finalize_for_target, offload_to_gpu
 from dace.transformation.passes.canonicalize.pipeline import canonicalize
 
@@ -104,7 +104,7 @@ SHARED_CAPACITY = {"shared": 2048, "global": 16}
 
 @contextlib.contextmanager
 def copies_in(path: str):
-    with mock.patch.object(privatize_scatter_reduction, "SHARED_PRIVATE_ELEMENTS", SHARED_CAPACITY[path]):
+    with mock.patch.object(scatter_privatization, "SHARED_PRIVATE_ELEMENTS", SHARED_CAPACITY[path]):
         yield
 
 

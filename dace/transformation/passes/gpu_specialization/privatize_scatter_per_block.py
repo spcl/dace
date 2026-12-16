@@ -26,7 +26,7 @@ from dace.sdfg.state import SDFGState
 from dace.transformation import helpers
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation.dataflow.gpu_grid_stride_tiling import GPUGridStridedTiling
-from dace.transformation.passes import privatize_scatter_reduction
+from dace.transformation.passes.analysis import scatter_privatization
 from dace.transformation.passes.gpu_specialization.coarsen_scatter_kernels import COVERAGE
 from dace.transformation.passes.gpu_specialization.grid_stride_kernels import (
     as_int,
@@ -109,7 +109,7 @@ class PrivatizeScatterPerBlock(ppl.Pass):
             ):
                 continue  # one block-invariant element: a tree reduction, not a scatter
             size = as_int(desc.total_size)
-            if size is not None and not privatize_scatter_reduction.SHARED_PRIVATE_ELEMENTS < size <= elements:
+            if size is not None and not scatter_privatization.SHARED_PRIVATE_ELEMENTS < size <= elements:
                 continue  # fits shared memory, or no slice holds it
             if isinstance(desc.dtype, dtypes.vector):
                 continue
