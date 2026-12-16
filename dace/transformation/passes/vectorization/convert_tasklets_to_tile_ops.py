@@ -1,11 +1,9 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
 """Convert in-body tasklets to ``TileBinop`` / ``TileUnop`` / ``TileITE`` / ``TileReduce``.
 
-After :class:`InsertTileLoadStore` stages non-transient reads through tile transients,
-the body still holds raw per-lane scalar tasklets. Walk the tile-tagged body NSDFGs and
-replace each with the matching tile lib node, so the expanded loop body operates on
-tile-shape register transients. Handles binary/unary/ITE/masked-write/reduction shapes
-over Tile/Scalar/Symbol operands.
+After :class:`InsertTileLoadStore` tiles non-transient inputs, the body still holds per-lane scalar
+tasklets. Replace binary, unary, ITE, masked-write and reduction shapes over Tile/Scalar/Symbol
+operands with the matching tile lib node so the expanded body operates on tile-shape registers.
 """
 
 import ast
@@ -67,9 +65,8 @@ from dace.transformation.passes.vectorization.utils.tasklets import (
 )
 from dace.transformation.passes.vectorization.utils.tile_access import affine_coeff_for, affine_offset_for
 
-#: Binary ops -> :class:`TileBinop`. Comparisons produce bool tile outputs -> :class:`TileITE`
-#: cond input. ``pow``/``ipow`` are the function-form power spellings; ``**`` stays for any
-#: exponent ``PowerOperatorExpansion``/``RelaxIntegerPowers`` did not rewrite.
+#: Binary ops -> :class:`TileBinop`. Comparisons produce bool tiles -> :class:`TileITE` cond input.
+#: ``pow``/``ipow`` are function-form spellings; ``**`` stays for unrewritten exponents.
 _SUPPORTED_BINOPS = {
     "+",
     "-",
@@ -104,9 +101,7 @@ _SUPPORTED_BINOPS = {
 #: Binops in function-call form ``op(a, b)``, not infix. ``**`` keeps its own infix case below.
 FUNCTION_FORM_BINOPS = ("min", "max", "py_mod", "c_mod", "atan2", "hypot", "fmod", "pow", "ipow")
 
-#: Call spellings a function-form binop can carry. The sympy symbolic printer emits the
-#: runtime's variadic ``Min``/``Max`` (capitalized); missing this alias left CloudSC's
-#: ``Min(1.0, __t0)`` unmatched and forced the orchestrator to refuse the whole SDFG.
+#: Call spellings for function-form binops, including the symbolic printer's variadic ``Min``/``Max``.
 _CALL_ALIASES = {"min": ("min", "Min"), "max": ("max", "Max")}
 
 
@@ -115,9 +110,7 @@ def call_spellings(op: str) -> tuple[str, ...]:
     return _CALL_ALIASES.get(op, (op,))
 
 
-#: Comparison ops: result dtype ``bool`` regardless of operand dtype (``double > double
-#: -> bool``). :meth:`_convert_binop`'s mixed-dtype guard excludes output dtype from
-#: operand-uniformity for these.
+#: Comparison ops: bool output regardless of operand dtype (excluded from operand uniformity).
 _COMPARISON_BINOPS = {"<", "<=", ">", ">=", "==", "!="}
 
 #: Reduction ops -> :class:`TileReduce`: associative subset of :data:`_SUPPORTED_BINOPS`
@@ -165,17 +158,13 @@ SUPPORTED_UNOPS = {
     "sign_numpy_2",
 }
 
-#: Registered dtype-cast call names (``float64`` / ``int32`` / ...), from the dtype
-#: registry (never hardcoded). A call ``[dace.]<dtype>(<arg>)`` -> ``TileUnop`` whose
-#: ``op`` IS the dtype name (an explicit per-lane cast). Set membership (not a regex)
-#: excludes non-cast calls like ``int_floor``.
+#: Registered dtype-cast call names (``float64`` / ``int32`` / ...), never hardcoded. A call maps to a
+#: ``TileUnop`` whose ``op`` is the dtype name; set membership excludes non-cast calls like ``int_floor``.
 _CAST_OP_NAMES = frozenset(s.split("::")[-1] for s in dace.dtypes.TYPECLASS_TO_STRING.values())
 
 
 def call_argument(text: str, prefix: str) -> str | None:
-    """The argument text of ``text`` when it is one call (or parenthesis) ``prefix...)`` whose ``prefix`` ends in the
-    opening parenthesis that the last character closes, else ``None``: ``f(a) * f(b)`` starts with ``f(`` and ends
-    with ``)`` but is no call of ``f``."""
+    """Argument text of one call ``prefix...)`` whose opening parenthesis the last character closes, else ``None``."""
     if not (text.startswith(prefix) and text.endswith(")") and prefix.endswith("(")):
         return None
     depth = 0
@@ -193,8 +182,7 @@ def unwrapped(text: str) -> str:
 
 
 def _cast_call_inner(rhs: str) -> tuple[str, str] | None:
-    # If ``rhs`` is a dtype-cast call ``[dace.]<dtype>(<arg>)``, return ``(dtype_name, arg)`` (``dtype_name`` a
-    # registered cast op); else ``None``.
+    # Dtype-cast call ``[dace.]<dtype>(<arg>)`` -> ``(dtype_name, arg)``; else ``None``.
     rhs = rhs.strip()
     open_idx = rhs.find("(")
     if open_idx < 0:
@@ -208,15 +196,9 @@ def _cast_call_inner(rhs: str) -> tuple[str, str] | None:
 
 
 def numeric_constant_domain(rhs: str) -> str | None:
-    """Numeric domain of a bare compile-time literal ``rhs``: ``"int"`` for an integer
-    literal, ``"float"`` for a floating-point literal, ``None`` when ``rhs`` is not a pure
-    numeric constant (a symbol, an expression with free symbols, or unparseable).
+    """Numeric domain of a bare literal ``rhs``: ``"int"``, ``"float"``, or ``None``.
 
-    Drives the "constant stays a single-element broadcast" decision: a scalar produced by
-    a pure ``out = <literal>`` (or a same-domain ``out = TYPE(<literal>)`` cast) is a
-    narrowed compile-time constant that the consuming tile op splats across lanes, so it
-    must NOT be materialised as a per-lane fill tile. Domain is read off the sympy literal
-    type (``Integer`` vs ``Float``), never a hardcoded dtype.
+    Keeps same-domain compile-time constants single-element broadcasts instead of per-lane fill tiles.
     """
     try:
         expr = dace.symbolic.pystr_to_symbolic(rhs)
@@ -232,12 +214,7 @@ def numeric_constant_domain(rhs: str) -> str | None:
 
 
 def dtype_numeric_domain(dtype: dtypes.typeclass) -> str | None:
-    """Numeric domain of a DaCe descriptor ``dtype``: ``"int"`` (signed/unsigned integer),
-    ``"float"`` (floating point), else ``None`` (bool / complex / no numpy mapping).
-
-    Inferred from the numpy dtype kind so no specific dtype is hardcoded; the classifier
-    only ever compares the *kind* (int vs fp) of a constant against its target descriptor.
-    """
+    """Numeric domain of descriptor ``dtype``: ``"int"``, ``"float"``, or ``None`` (bool/complex/unmapped)."""
     if dtype is None:
         return None
     try:
@@ -252,18 +229,9 @@ def dtype_numeric_domain(dtype: dtypes.typeclass) -> str | None:
 
 
 def is_same_domain_constant(rhs: str, target_dtype: dtypes.typeclass) -> bool:
-    """True iff ``rhs`` is a pure compile-time numeric constant whose domain matches
-    ``target_dtype``'s domain -- an integer literal into an integer dtype, or a
-    floating-point literal into a floating-point dtype. Sees THROUGH one dtype-cast layer,
-    so both a bare literal (``0.125``) and a cast-of-literal (``dace.float16(0.125)``) are
-    matched against the target descriptor's domain.
+    """Whether ``rhs`` is a compile-time numeric constant matching ``target_dtype``'s domain, through one cast.
 
-    Such a constant is a same-domain narrowing (``dace.float16(0.125)`` into a float16
-    tile): value-preserving in kind, so it stays a single-element broadcast operand fed
-    straight to the tile intrinsic. A CROSS-domain literal (fp -> int, int -> fp) is a
-    genuine numeric conversion (truncation / promotion) and is deliberately excluded --
-    those keep the real, materialised lowering, matching the frontend's conversion
-    semantics. Symbols / free-symbol expressions are not constants and return False.
+    Same-domain narrowing stays a broadcast operand; cross-domain literals keep materialised conversion.
     """
     lit = rhs.strip()
     hit = _cast_call_inner(lit)
@@ -279,40 +247,27 @@ def ordering_edge(edge: MultiConnectorEdge[Memlet], tokens: list[Node]) -> bool:
 
 
 def data_in_edges(state: SDFGState, node: Node) -> dict[str | None, Any]:
-    """In-edges of ``node`` keyed by destination connector, EXCLUDING ordering edges (:func:`ordering_edge`).
+    """In-edges of ``node`` keyed by destination connector, excluding ordering edges.
 
-    An empty memlet carries no data -- it is a happens-before ORDERING edge minted by
-    ``StateFusionExtended`` for a WAR/WAW hazard. It has no connector, so it lands under the
-    ``None`` key and then flows into the bulk ``in_edges.values()`` removal at the end of
-    every conversion, silently deleting a dependency the rest of the pipeline still needs.
+    Empty memlets carry WAR/WAW ordering between fused states; including them would delete a live dependency.
     """
     tokens = state.adjacent_tokens(node)
     return {e.dst_conn: e for e in state.in_edges(node) if not ordering_edge(e, tokens)}
 
 
 def data_out_edges(state: SDFGState, node: Node) -> list[MultiConnectorEdge[Memlet]]:
-    """Out-edges of ``node`` carrying data, in order, EXCLUDING empty ordering memlets.
+    """Out-edges of ``node`` carrying data in order, excluding empty ordering memlets.
 
-    Every conversion resolves the produced value as ``out_edges[0]``; an ordering edge
-    sorting first would wire the lib node's result connector to a connector-less endpoint
-    and drop the real output (``s1251``: ``TileBinop`` validation fails on a ``None``
-    output). See :func:`data_in_edges`.
+    Conversions take ``out_edges[0]``; an ordering edge first would wire output to a connector-less node.
     """
     tokens = state.adjacent_tokens(node)
     return [e for e in state.out_edges(node) if not ordering_edge(e, tokens)]
 
 
 def reanchor_order_edges(state: SDFGState, tasklet: Tasklet, replacement: Node) -> None:
-    """Move ``tasklet``'s happens-before order onto the node that replaces it.
+    """Move ``tasklet``'s happens-before order onto ``replacement`` before the tasklet is removed.
 
-    Called just before the tasklet is removed. ``replacement`` is the new lib node, or -- for
-    a conversion that lowers to a plain AN->AN copy -- the copy's DESTINATION AccessNode:
-    anchoring an incoming ordering edge on the node the tasklet wrote preserves
-    "predecessor before this write", and an outgoing one preserves "this write before
-    successor", with no new reachability either way.
-
-    An order is an empty edge or a token pair (:meth:`~dace.sdfg.state.SDFGState.add_order`): the tasklet's tokens
-    go with it, since the order they carried now runs through ``replacement``.
+    ``replacement`` is the new lib node, or the destination AccessNode of a lowered copy; token pairs move with it.
     """
     before, after = state.ordering_neighbors(tasklet)
     tokens = state.adjacent_tokens(tasklet)
@@ -333,8 +288,7 @@ def normalize_python_tasklet_body(body: str) -> str | None:
 
 
 def free_symbol_names(expr: str) -> list[str]:
-    """Free-symbol names of ``expr``, empty when it does not parse. Sorted: the caller reports
-    the first hit in a message, and a set of strings iterates by ``PYTHONHASHSEED``."""
+    """Free-symbol names of ``expr``, sorted; empty when unparseable."""
     try:
         return sorted(str(s) for s in dace.symbolic.pystr_to_symbolic(expr).free_symbols)
     except Exception:  # noqa: BLE001
@@ -344,14 +298,9 @@ def free_symbol_names(expr: str) -> list[str]:
 def lane_dependent_through_interstate_assignment(
     inner_state: SDFGState, expr: str, iter_vars: tuple[str, ...]
 ) -> str | None:
-    """Name of the symbol in ``expr`` whose interstate definition ties it to a tile iter_var,
-    or ``None`` when every symbol in ``expr`` is genuinely tile-invariant.
+    """Symbol in ``expr`` whose interstate assignment stems from a tile iter_var, else ``None``.
 
-    :meth:`ConvertTaskletsToTileOps._is_lane_id_dependent` only sees the names SPELLED in
-    ``expr``. The frontend routes an array element into a tasklet through an interstate
-    assignment (``b_index = b[i]``), so the body reads a bare ``b_index`` that names no
-    iter_var yet holds a different value in every lane. "Does not mention an iter_var" is
-    not "is loop-invariant": resolve the assignment chain before believing it.
+    Resolve the assignment chain before treating a bare symbol as tile-invariant.
     """
     names = free_symbol_names(expr)
     if not names:
@@ -477,8 +426,7 @@ def detect_const_assign(tasklet: Tasklet) -> tuple[str, str] | None:
 def tile_body_tasklets(
     sdfg: dace.SDFG, widths: tuple[int, ...]
 ) -> Iterator[tuple[SDFGState, Tasklet, dace.nodes.MapEntry, tuple[str, ...]]]:
-    """Every tasklet in the body of an innermost tile map, nested SDFGs included, as ``(state, tasklet, map entry,
-    tile iter-vars)``."""
+    """Every tasklet in an innermost tile map (nested SDFGs included) as state, tasklet, entry, iter-vars."""
     for _, state, entry, iter_vars in innermost_tile_maps(sdfg, widths):
         body = map_body_nodes(state, entry)
         pairs = [(state, node) for node in body if isinstance(node, Tasklet)]
@@ -492,8 +440,7 @@ def tile_body_tasklets(
 
 
 def lane_id_const_assign_violations(sdfg: dace.SDFG, widths: tuple[int, ...]) -> Iterator[tuple[str, str]]:
-    """Every ``_o = <expr>`` zero-input assign in an innermost tile map whose ``expr`` differs per lane, as
-    ``(message, map label)``: :meth:`ConvertTaskletsToTileOps.convert_const_assign` would splat lane 0's value."""
+    """Lane-dependent zero-input assigns that :meth:`convert_const_assign` would splat from lane 0."""
     converter = ConvertTaskletsToTileOps(widths)
     for owner, tasklet, entry, iter_vars in tile_body_tasklets(sdfg, widths):
         detected = converter.reaches_const_assign(owner, tasklet)
@@ -512,8 +459,7 @@ def lane_id_const_assign_violations(sdfg: dace.SDFG, widths: tuple[int, ...]) ->
 
 
 def pair_part_read(state: SDFGState, tasklet: Tasklet) -> bool:
-    """Whether ``tasklet`` is ``r = x[0]`` or ``r = x[1]`` on a read of a whole complex pair (``ComplexToRealPairs``):
-    tiling widens the read into the pair tile whose part :meth:`ConvertTaskletsToTileOps.detect_pair_part` lowers."""
+    """Whether ``tasklet`` is ``r = x[0]`` or ``x[1]`` on a whole complex pair tile."""
     if len(tasklet.in_connectors) != 1 or len(tasklet.out_connectors) != 1:
         return False
     out_conn, a_conn = next(iter(tasklet.out_connectors)), next(iter(tasklet.in_connectors))
@@ -524,9 +470,7 @@ def pair_part_read(state: SDFGState, tasklet: Tasklet) -> bool:
 
 
 def unlowerable_indexed_read_violations(sdfg: dace.SDFG, widths: tuple[int, ...]) -> Iterator[tuple[str, str]]:
-    """Every tasklet of an innermost tile map that subscripts an array connector in a form other than the plain
-    per-lane gather ``_o = _arr[_idx]``, as ``(message, map label)``: no tile op lowers it, so its operands would
-    be widened around a scalar body."""
+    """Innermost-map tasklets subscripting an array connector outside the per-lane gather shape ``_o = _arr[_idx]``."""
     converter = ConvertTaskletsToTileOps(widths)
     for owner, tasklet, entry, _ in tile_body_tasklets(sdfg, widths):
         if tasklet.language != dace.dtypes.Language.Python or converter._detect_indirection(tasklet) is not None:
@@ -550,8 +494,7 @@ def unlowerable_indexed_read_violations(sdfg: dace.SDFG, widths: tuple[int, ...]
 
 
 def lane_invariant_source(state: SDFGState, edge: MultiConnectorEdge[Memlet], iter_vars: tuple[str, ...]) -> bool:
-    """Whether everything ``edge`` is computed from is provably the same for every lane of the tile: no memlet reads
-    at a tile iter-var and no tasklet names one. A nested SDFG upstream is not looked into, so it counts as varying."""
+    """Whether everything ``edge`` reads is lane-invariant (no iter_var in memlets or tasklets)."""
     seen = set()
     pending = [edge]
     while pending:
@@ -575,10 +518,7 @@ def lane_invariant_source(state: SDFGState, edge: MultiConnectorEdge[Memlet], it
 
 
 def invariant_reduction_addend_violations(sdfg: dace.SDFG, widths: tuple[int, ...]) -> Iterator[tuple[str, str]]:
-    """Every reduction of an innermost tile map, a WCR into a destination that no tile iter-var indexes, whose
-    addend is the same for every lane, as ``(message, map label)``: the addend never widens to a tile, so no tile-op
-    fold expresses it (``WidenAccesses`` lowers the copyback to a ``reduce_accum`` tasklet that
-    :meth:`ConvertTaskletsToTileOps._convert_one` refuses once tiling has begun; TSVC s317 ``q *= 0.99``)."""
+    """Lane-invariant WCR reductions on non-lane-indexed destinations; no tile-op fold expresses them."""
     for _, state, entry, iter_vars in innermost_tile_maps(sdfg, widths):
         for edge in state.in_edges(state.exit_node(entry)):
             reduces = edge.data.wcr is not None and edge.data.subset is not None
@@ -594,9 +534,7 @@ def invariant_reduction_addend_violations(sdfg: dace.SDFG, widths: tuple[int, ..
 
 
 def unfoldable_reduction_violations(sdfg: dace.SDFG, widths: tuple[int, ...]) -> Iterator[tuple[str, str]]:
-    """Every reduction of an innermost tile map, a WCR into a destination that no tile iter-var indexes, whose
-    combiner is none of ``+``, ``*``, ``min``, ``max``, as ``(message, map label)``: ``TileReduce`` folds no other
-    (``and``, ``or``, ``^``), so its ``reduce_accum`` tasklet matches no tile-op shape once tiling has begun."""
+    """Lane-invariant WCR reductions with a combiner ``TileReduce`` does not fold (``and``/``or``/``^``)."""
     for _, state, entry, iter_vars in innermost_tile_maps(sdfg, widths):
         for edge in state.in_edges(state.exit_node(entry)):
             reduces = edge.data.wcr is not None and edge.data.subset is not None
@@ -651,7 +589,7 @@ def match_binary_forms(
 
 
 def split_top_level(text: str, sep: str) -> tuple[str, str] | None:
-    """Split ``text`` at the first occurrence of ``sep`` outside parentheses; ``None`` if absent or either side empty."""
+    """Split ``text`` at the first top-level ``sep``; ``None`` if absent or either side empty."""
     depth = 0
     step = len(sep)
     for i in range(len(text) - step + 1):
@@ -693,10 +631,7 @@ def parse_unary_rhs(rhs: str, allow_not: bool = False) -> tuple[str, str] | None
 
 
 class IteMatch(NamedTuple):
-    """A ternary if-then-else tasklet: ``out_conn = cond ? then_arg : else_arg``.
-
-    The ``*_is_symbol`` flags tell an argument that is a symbol or literal from one that is an in-connector.
-    """
+    """Ternary if-then-else tasklet; flags tell a symbol/literal arm from an in-connector."""
 
     out_conn: str
     cond: str
@@ -710,9 +645,9 @@ class IteMatch(NamedTuple):
 @properties.make_properties
 @transformation.explicit_cf_compatible
 class ConvertTaskletsToTileOps(ppl.Pass):
-    """Convert in-body tasklets to tile lib nodes (first slice: binary Tile+Tile only).
+    """Convert in-body tasklets to tile lib nodes.
 
-    :ivar widths: Per-tile-dim widths; mirrors :class:`InsertTileLoadStore`.
+    :ivar widths: Per-tile-dim widths, mirroring :class:`InsertTileLoadStore`.
     """
 
     CATEGORY: str = "Vectorization"
@@ -826,7 +761,7 @@ class ConvertTaskletsToTileOps(ppl.Pass):
         inner_state.add_edge(mask_an, None, lib_node, "_mask", dace.Memlet(f"{mask_an.data}[{subset}]"))
 
     def _lock_mask_storage(self, sdfg: SDFG, name: str) -> None:
-        # Give a mask tile the ``Register`` storage the section 10.2 descriptor lock demands.
+        # Give a mask tile Register storage required by the tile descriptor.
         desc = sdfg.arrays.get(name)
         if not isinstance(desc, dace.data.Array) or not desc.transient:
             return
@@ -962,9 +897,7 @@ class ConvertTaskletsToTileOps(ppl.Pass):
         return None  # |coeff| != 1 needs a multiply too -- deferred
 
     def _reads_scalar_operand_inline(self, node: Node) -> bool:
-        # True if ``node`` is a compute tasklet that reads a Scalar operand as an INLINE broadcast when converted -- a
-        # plain binop (``_o = _a <op> _b``), a binop with an inline symbol operand, a unary op / dtype cast, or a
-        # trivial assign.
+        # Whether ``node`` is a compute tasklet that reads a Scalar as an inline broadcast when converted.
         if not isinstance(node, Tasklet):
             return False
         # An ITE / masked-write consumer must NOT keep a scalar arm (it would fill per lane).
@@ -980,8 +913,7 @@ class ConvertTaskletsToTileOps(ppl.Pass):
     def _convert_const_assign(
         self, inner_state: SDFGState, tasklet: Tasklet, detected: tuple[str, str], iter_vars: tuple[str, ...]
     ) -> bool:
-        # Replace ``_o = <const_expr>`` (loop-invariant literal / symbol store) with a ``TileGather(src_kind='Symbol')``
-        # broadcast writing the value to every lane -- no CPP fill, no intermediate transient, no AN->AN copy.
+        # Replace ``_o = <const_expr>`` with a full-tile ``TileGather(src_kind='Symbol')`` broadcast.
         out_conn, expr = detected
         out_edges = data_out_edges(inner_state, tasklet)
         if not out_edges:
@@ -1000,10 +932,8 @@ class ConvertTaskletsToTileOps(ppl.Pass):
                     f"write lane 0's value"
                 )
         out_edge = out_edges[0]
-        # Keep a same-domain compile-time constant (fp literal into fp scalar, int into int) a Scalar so
-        # the consumer splats it, matching the inline-literal shape; cross-domain literals are conversions.
-        # Only when every consumer is a plain binop / unop / assign that broadcasts a Scalar inline; ITE,
-        # masked-write, reduction and store consumers need the widened tile.
+        # Keep a same-domain compile-time constant a Scalar so consumers splat it; cross-domain literals
+        # stay conversions, and ITE/masked-write/reduction/store consumers still need the widened tile.
         const_dst = out_edge.dst
         if out_edge.data is not None and isinstance(const_dst, dace.nodes.AccessNode):
             const_desc = inner_state.sdfg.arrays.get(const_dst.data)
@@ -1023,10 +953,8 @@ class ConvertTaskletsToTileOps(ppl.Pass):
         # Widen the output transient to tile shape when widenable; a genuinely
         # scalar (non-widenable) output stays the python scalar assign.
         self._ensure_output_widened(inner_state, out_edge)
-        # Tile broadcast ONLY when the output writes a tile-shape AccessNode transient. A
-        # const feeding directly into another tasklet (``__t = 0`` -> an ITE-select operand)
-        # has a Tasklet (no ``.data``) as ``out_edge.dst``; leave it as the scalar tasklet
-        # the downstream tile op reads as a Symbol/Scalar broadcast.
+        # Broadcast only when the output writes a tile-shape transient; a direct tasklet operand remains a
+        # scalar/symbol broadcast.
         out_dst = out_edge.dst
         out_desc = (
             inner_state.sdfg.arrays.get(out_dst.data)
@@ -1102,9 +1030,7 @@ class ConvertTaskletsToTileOps(ppl.Pass):
         return (out_conn, a_conn, hit[0]) if hit is not None and hit[1] == a_conn else None
 
     def _operand_kind(self, inner_state: SDFGState, edge: MultiConnectorEdge[Memlet]) -> str:
-        # Classify the lib-node operand kind from the source descriptor (design 6.5): Scalar / length-1 Array source ->
-        # ``"Scalar"`` (hardware splat across lanes); tile-shape source (LINEAR / AFFINE / REPLICATE / MODULAR / GATHER)
-        # -> ``"Tile"``.
+        # Operand kind from descriptor: Scalar / length-1 Array -> "Scalar" broadcast; tile-shape -> "Tile".
 
         if edge.data is None or edge.data.data is None:
             return "Tile"
@@ -1170,8 +1096,7 @@ class ConvertTaskletsToTileOps(ppl.Pass):
         if out_n != 1:  # the accumulator sink must be a scalar / length-1
             return None
         a_n, b_n = _elems(in_edges[a]), _elems(in_edges[b])
-        # Exactly one input is the tile addend (>1 lanes); the other is the scalar
-        # accumulator read-back. A tile input with a scalar output is a fold, not a binop.
+        # Exactly one input is the tile addend (>1 lanes); the other is the scalar accumulator read-back.
         if a_n is not None and a_n > 1 and b_n == 1:
             return b, a, matched_op
         if b_n is not None and b_n > 1 and a_n == 1:
@@ -1182,9 +1107,7 @@ class ConvertTaskletsToTileOps(ppl.Pass):
         # If ``tasklet`` is a ternary if-then-else, return ``(out_conn, cond, t, e, has_t_sym, has_e_sym,
         # has_cond_sym)``; else ``None``.
         n_in = len(tasklet.in_connectors)
-        # n_in == 1: ``ITE(cond, <sym>, <sym>)`` -- only cond is a connector, both arms
-        # Symbols/literals (find-first phi ``ITE(pred, _loop_it_0, LEN_1D)``). n_in in
-        # (2, 3): one or zero Symbol arms.
+        # n_in == 1: ``ITE(cond, <sym>, <sym>)``; n_in in (2, 3): one or zero Symbol arms.
         if n_in not in (1, 2, 3) or len(tasklet.out_connectors) != 1:
             return None
         body = stripped_tasklet_body(tasklet)
@@ -1233,8 +1156,7 @@ class ConvertTaskletsToTileOps(ppl.Pass):
                 is_cond_conn = cond_arg in in_conns
                 is_t_conn = t_arg in in_conns
                 is_e_conn = e_arg in in_conns
-                # cond may be a loop-invariant Symbol (CloudSC ``ITE(llfall_index_2_0, _new, _old)``); TileITE
-                # inlines it via ``kind_mask='Symbol'``. ``_convert_ite`` still refuses a per-lane symbol.
+                # Loop-invariant Symbol cond inlines via ``kind_mask='Symbol'``; per-lane symbols refuse.
                 return IteMatch(out_conn, cond_arg, t_arg, e_arg, not is_t_conn, not is_e_conn, not is_cond_conn)
         return None
 
@@ -1279,14 +1201,10 @@ class ConvertTaskletsToTileOps(ppl.Pass):
             return False
         a_edge = in_edges[a_conn]
         out_edge = out_edges[0]
-        # Scalar src -> tile dst is a BROADCAST (e.g. ``c[jk, jc] = a[0]``): lower to
-        # ``TileGather(src_kind="Scalar")`` (per-lane splat), not a rank-mismatched AN->AN
-        # copy.
+        # Scalar src -> tile dst is a broadcast: lower to ``TileGather(src_kind="Scalar")``.
         if self._maybe_emit_scalar_broadcast(inner_state, tasklet, a_edge, out_edge):
             return True
-        # Use the input-side memlet so the new edge's memlet.data matches its source, and keep the
-        # element the tasklet wrote as the destination side: ``zvqx[1] = rvice`` must not land in
-        # ``zvqx[0]``.
+        # Use input-side memlet data and the destination-side element the tasklet wrote.
         copy_memlet = dace.Memlet.from_memlet(a_edge.data)
         if isinstance(a_edge.src, dace.nodes.AccessNode) and isinstance(out_edge.dst, dace.nodes.AccessNode):
             copy_memlet.other_subset = copy.deepcopy(out_edge.data.get_dst_subset(out_edge, inner_state))
@@ -1380,8 +1298,7 @@ class ConvertTaskletsToTileOps(ppl.Pass):
             has_mask=mask_an is not None,
         )
         inner_state.add_node(load)
-        # ``_src`` <- the whole base array: the gather dim spans full extent, the per-lane
-        # ``_idx_0`` supplies the position (lib-node-boundary memlet -- data + subset only).
+        # Whole base array source; the per-lane index supplies the gather position.
         src_full = ", ".join(f"0:{s}" for s in arr_desc.shape)
         inner_state.add_edge(
             arr_edge.src, arr_edge.src_conn, load, "_src", dace.Memlet(data=arr_edge.data.data, subset=src_full)
@@ -1447,9 +1364,8 @@ class ConvertTaskletsToTileOps(ppl.Pass):
         # and re-parsing them misreads a ``<`` loop bound as a comparison.
         if tasklet.language != dace.dtypes.Language.Python:
             return False
-        # Masked conditional write ``_o = IT(cond, val)`` -- detect FIRST (``IT(`` prefix
-        # unambiguous vs every op shape and vs ``ITE(``). Lowers to a masked ``TileScatter``,
-        # then re-dispatches the stripped ``_o = val`` through the normal path.
+        # Masked conditional write ``_o = IT(cond, val)`` first: lowers to a masked TileScatter, then
+        # re-dispatches the stripped value assignment.
         cond_write = self._detect_conditional_write(tasklet)
         if cond_write is not None:
             return self._convert_conditional_write(inner_state, tasklet, cond_write, iter_vars)
@@ -1460,9 +1376,7 @@ class ConvertTaskletsToTileOps(ppl.Pass):
         pair_join = self.detect_pair_join(tasklet)
         if pair_join is not None:
             return self._convert_binop(inner_state, tasklet, pair_join)
-        # Per-lane gather ``_out = _arr[_idx]`` (the frontend ``x[idx[i]]`` indirection) --
-        # detect FIRST among the 2-in shapes: the ``_arr[_idx]`` subscript is unambiguous vs
-        # every arithmetic op form, and it lowers to a TileGather gather, not a binop.
+        # Per-lane gather ``_out = _arr[_idx]`` first among 2-in shapes; lowers to TileGather.
         indirection = self._detect_indirection(tasklet)
         if indirection is not None:
             return self._convert_indirection(inner_state, tasklet, indirection)
@@ -1486,19 +1400,15 @@ class ConvertTaskletsToTileOps(ppl.Pass):
         symbol_binop = self._detect_binop_with_symbol(tasklet)
         if symbol_binop is not None:
             return self._convert_binop_with_symbol(inner_state, tasklet, symbol_binop, iter_vars)
-        # Affine-in-one-operand, operand buried among symbolic terms (e.g. reverse
-        # gather ``(LEN_1D - _in0) - 1``); reuses the symbol-binop converter.
+        # Operand buried in symbolic terms (e.g. reverse gather); reuses the symbol-binop converter.
         affine_sym = self._detect_affine_unit_with_symbol(tasklet)
         if affine_sym is not None:
             return self._convert_binop_with_symbol(inner_state, tasklet, affine_sym, iter_vars)
-        # Fused multiply-add ``_o = fma(_a, _b, _c)`` (minted by FuseMultiplyAdd). Detect before
-        # ITE (also 3-in-conn) -- the ``fma(`` head is unambiguous vs every other op shape.
+        # Fused multiply-add ``fma(_a, _b, _c)`` before ITE (also 3-in-conn).
         fma_detected = self._detect_fma(tasklet)
         if fma_detected is not None:
             return self._convert_fma(inner_state, tasklet, fma_detected)
-        # ITE (``if..else`` or ``ITE(...)``) -- detect before binop/reduction so the
-        # 2-in-conn ``ITE(_cond, _t, <symbol>)`` isn't miscaptured. Precise body match
-        # keeps binop fall-through safe.
+        # ITE before binop/reduction so 2-in-conn symbol-arm ``ITE(...)`` is not miscaptured.
         ite = self._detect_ite(tasklet)
         if ite is not None:
             return self._convert_ite(inner_state, tasklet, ite, iter_vars)
@@ -1506,16 +1416,13 @@ class ConvertTaskletsToTileOps(ppl.Pass):
         reduction = self._detect_reduction(tasklet)
         if reduction is not None:
             return self._convert_reduction(inner_state, tasklet, reduction)
-        # ``WCRToAugAssign`` reduction ``__out = __in1 op __in2`` uses DISTINCT connector
-        # names (accumulator read-back + write), which :meth:`_detect_reduction` (same-conn
-        # RMW) misses. Recognize by shape signature (tile-in + scalar-out) so it folds to a
-        # TileReduce, BEFORE the binop check.
+        # WCRToAugAssign has distinct accumulator read-back/write connectors; match tile-in/scalar-out
+        # before the binop check so it folds to TileReduce.
         aug_reduction = self._detect_augassign_reduction(inner_state, tasklet)
         if aug_reduction is not None:
             return self._convert_reduction(inner_state, tasklet, aug_reduction)
-        # A ``reduce_accum`` no detector recognised would collapse every lane to its seed (TSVC s4115 /
-        # s4116 returned 0.0); refuse. :func:`invariant_reduction_addend_violations` leaves the maps with an
-        # invariant addend scalar before tiling, so this is reached only by a shape that gate misses.
+        # An unrecognized reduce_accum would collapse every lane to its seed; refuse.
+        # :func:`invariant_reduction_addend_violations` filters the common invariant-addend case before tiling.
         if tasklet.label.startswith("reduce_accum"):
             raise VectorizeUnsupported(
                 f"reduction tasklet {tasklet.label!r} ({tasklet.code.as_string.strip()!r}) matches no tile-op "
@@ -1550,9 +1457,7 @@ class ConvertTaskletsToTileOps(ppl.Pass):
             val_edge.src, val_edge.src_conn, reduce_node, "_src", dace.Memlet.from_memlet(val_edge.data)
         )
         dst_memlet = dace.Memlet.from_memlet(out_edge.data)
-        # The dropped read-back is what accumulated across tiles; a No-View body writes a whole-container connector's
-        # element in place (its WCR sits on the boundary edge, which a pointer never applies), so the write carries
-        # the reduction itself.
+        # The dropped read-back accumulated across tiles; a No-View body writes the whole-container element in place.
         read = acc_in_edge.data
         staged = acc_in_edge.src
         if isinstance(staged, AccessNode) and inner_state.in_degree(staged) == 1:
@@ -1627,7 +1532,7 @@ class ConvertTaskletsToTileOps(ppl.Pass):
 
         kind_t, expr_t, wire_t = _plan_arm(t_arg, t_is_sym)
         kind_e, expr_e, wire_e = _plan_arm(e_arg, e_is_sym)
-        # TileITE select-arm predicate wired via the unified ``_mask`` connector. Downstream global TileScatter gates the iter-mask; no separate one.
+        # Select-arm predicate uses unified ``_mask``; downstream TileScatter gates the iter-mask.
         ite = TileITE(
             name=f"{tasklet.label}_ite",
             widths=tuple(self.body_widths),
@@ -1642,9 +1547,7 @@ class ConvertTaskletsToTileOps(ppl.Pass):
         # A Symbol condition carries no ``_mask`` connector -- the predicate is embedded in the
         # rendered select -- so there is nothing to wire for it.
         if not cond_is_sym:
-            # A connector cond (the upstream comparison result). A Scalar cond (from an all-Symbol
-            # comparison like ``FLAG > 0``) is broadcast to a full bool tile (design 7.5) --
-            # TileITE's pure expansion expects one.
+            # Connector cond or broadcast Scalar cond (e.g. all-Symbol comparison) needs a full bool tile.
             cond_edge = in_edges[cond_arg]
             if is_scalar_or_len1_source(inner_state, cond_edge):
                 broadcast_name = self._broadcast_scalar_to_tile(inner_state, cond_edge, dtype=dace.bool_)
@@ -1812,9 +1715,8 @@ class ConvertTaskletsToTileOps(ppl.Pass):
     def _materialise_symbol_to_tile(
         self, inner_state: SDFGState, expr: str, iter_vars: tuple[str, ...], out_edge: MultiConnectorEdge[Memlet]
     ) -> AccessNode:
-        # Materialise a Symbol / literal expr as a FULL-TILE transient (design 7.5), in the OUTPUT-edge dtype: the
-        # explicit narrowing of an int64 lane index into an int32 result is the tile's own cast. Lane-id-dependent
-        # (references an iter_var) -> :meth:`materialise_lane_id_tile`; loop-invariant -> constant-fill broadcast.
+        # Materialise a Symbol/literal as a full-tile transient in output-edge dtype: lane-dependent ->
+        # :meth:`materialise_lane_id_tile`; loop-invariant -> constant-fill broadcast.
         if lane_id_dependent(expr, iter_vars):
             out_desc = inner_state.sdfg.arrays[out_edge.data.data]
             an_name = self.materialise_lane_id_tile(inner_state, expr, iter_vars, out_desc.dtype)
@@ -1910,8 +1812,7 @@ class ConvertTaskletsToTileOps(ppl.Pass):
                 f"direction the walker-primary path locks a single dtype per lib node. Rewrite the "
                 f"kernel with an explicit cast tasklet upstream OR widen the destination dtype."
             )
-        # Operand kind from the source descriptor: Scalar / length-1 Array -> Scalar
-        # broadcast operand (design 6.5).
+        # Operand kind from descriptor: Scalar / length-1 Array -> broadcast Scalar.
         kind_a = self._operand_kind(inner_state, a_edge)
         kind_b = self._operand_kind(inner_state, b_edge)
         # Output shape is preset by WidenAccesses. Under an iteration mask, mask the op so inactive lanes
@@ -1940,7 +1841,7 @@ class ConvertTaskletsToTileOps(ppl.Pass):
             return False
         out_edge = out_edges[0]
         a_edge, b_edge, c_edge = in_edges[a_conn], in_edges[b_conn], in_edges[c_conn]
-        # One dtype per lib node (design 6.2): refuse a mixed-dtype fma so callers cast upstream.
+        # One dtype per lib node: refuse a mixed-dtype fma so callers cast upstream.
         sdfg = inner_state.sdfg
         dtypes_seen = {
             sdfg.arrays[e.data.data].dtype
@@ -2003,9 +1904,8 @@ class ConvertTaskletsToTileOps(ppl.Pass):
     def _convert_binop_with_symbol(
         self, inner_state: SDFGState, tasklet: Tasklet, detected: SymbolBinopMatch, iter_vars: tuple[str, ...]
     ) -> bool:
-        # Emit a TileBinop whose second operand is a Symbol expr: loop-invariant -> ``kind=Symbol`` + ``expr_*`` (no
-        # connector, broadcast at expansion); lane-id-dependent -> per-lane tile (:meth:`materialise_lane_id_tile`),
-        # ``kind=Tile``.
+        # TileBinop second operand: loop-invariant Symbol -> kind=Symbol + expr (no connector);
+        # lane-dependent -> materialised tile, kind=Tile.
         out_conn, a_conn, op, symbol_side, symbol_expr = detected
         in_edges = data_in_edges(inner_state, tasklet)
         out_edges = data_out_edges(inner_state, tasklet)
@@ -2075,10 +1975,8 @@ class ConvertTaskletsToTileOps(ppl.Pass):
         if lib_node is not None:
             any_tile_in = False
             for e in inner_state.in_edges(lib_node):
-                # The gating predicate (``_mask``) is always tile-shape by construction and
-                # carries no data-operand kind -- counting it here widens a Scalar/Symbol-only
-                # op (e.g. a masked constant broadcast) just because it happens to be masked.
-                # A select's ``_mask`` is its condition, an operand: a tile condition makes a tile result.
+                # The gating _mask carries no data-operand kind; count data operands only, except a select's
+                # mask, whose tile condition makes a tile result.
                 if e.dst_conn == "_mask" and not (isinstance(lib_node, TileITE) and lib_node.kind_mask == TILE):
                     continue
                 if not isinstance(e.src, AccessNode):
@@ -2198,8 +2096,7 @@ class ConvertTaskletsToTileOps(ppl.Pass):
         return self.finish_tasklet_conversion(inner_state, tasklet, unop, "_c", in_edges, out_edges, mask_an)
 
     def reaches_const_assign(self, inner_state: SDFGState, tasklet: Tasklet) -> tuple[str, str] | None:
-        # ``(out_conn, expr)`` when ``_convert_one`` dispatches ``tasklet`` to ``_convert_const_assign``: no detector
-        # it tries first matches, and the body is a zero-input ``_o = <expr>``; else ``None``. Mirrors its dispatch.
+        # Whether ``_convert_one`` dispatches to ``_convert_const_assign``: unmatched zero-input ``_o = <expr>``.
         if (
             self._detect_conditional_write(tasklet) is not None
             or self.detect_pair_part(inner_state, tasklet) is not None
@@ -2418,9 +2315,7 @@ class ConvertTaskletsToTileOps(ppl.Pass):
         return len(cands)
 
     def _classifies_single_op(self, tasklet: Tasklet) -> bool:
-        # True if a planned single-op statement matches a stateless detector. Stateful detectors
-        # (pair parts, augassign reductions) need graph edges, so standalone probes cannot reach
-        # them -- and a single arithmetic op over data connectors never matches them anyway.
+        # Stateless detector check for a planned single-op statement; pair/augassign detectors need graph edges.
         return (
             self._detect_conditional_write(tasklet) is not None
             or self._detect_indirection(tasklet) is not None
@@ -2440,9 +2335,7 @@ class ConvertTaskletsToTileOps(ppl.Pass):
     def _plan_shared_emission(
         self, inner_state: SDFGState, cands: list[tuple[Tasklet, dict]], chains: list[list[str]]
     ) -> dict | None:
-        # Canonical temp for every SSA statement: identical computations share one temp even
-        # across tasklets. Keys use source signatures, so different connector spellings of the
-        # same source still share; emission keeps first-seen spellings. Finals stay per-output.
+        # Canonical temp per SSA statement so identical computations share a temp; finals stay per-output.
         signatures: dict[tuple[Tasklet, str], tuple] = {}
         for node, shape in cands:
             for name, edge in shape["in_edges"].items():
@@ -2451,9 +2344,7 @@ class ConvertTaskletsToTileOps(ppl.Pass):
         emit_info: dict[str, tuple[str, list[str]]] = {}
         final_specs: list[dict] = []
         counter = 0
-        # Minted temp names must not shadow user names: a colliding connector
-        # would be rewired to the temp instead of its own edge (silent wrong
-        # numerics). Decline instead, as for the __oc_ temps above.
+        # Minted temp names must not shadow user names (would miswire edges); decline on collision.
         taken: set[str] = set()
         for _, shape in cands:
             taken.update(shape["in_edges"])
@@ -2634,9 +2525,8 @@ class ConvertTaskletsToTileOps(ppl.Pass):
                 inner_state.add_edge(tasklet, spec["output"], an, None, dace.Memlet(f"{arr_name}[{subset}]"))
         for node, _ in cands:
             inner_state.remove_node(node)
-        # Chain the emitted tasklets in emission (statement) order: splitting one sequential
-        # body drops its read-before-write order on arrays both read and written here (the
-        # deriche shift registers). Later conversions carry these edges onto what they produce.
+        # Chain emitted tasklets in statement order: splitting a body drops read-before-write order on
+        # arrays it both reads and writes.
         seen_pairs: set[tuple[int, int]] = set()
         for first, second in zip(emitted, emitted[1:]):
             if (id(first), id(second)) not in seen_pairs:
