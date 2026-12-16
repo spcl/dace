@@ -1,9 +1,10 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
 import re
 
+from ordered_set import OrderedSet
+
 from dace import SDFG, SDFGState, dtypes, properties, symbolic
 from dace.memlet import Memlet
-from dace.ordered import OrderedSet
 from dace.sdfg import nodes, utils
 from dace.sdfg.analysis import cfg
 from dace.transformation import helpers

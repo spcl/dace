@@ -20,13 +20,13 @@ from collections.abc import Iterator
 from typing import Any, NamedTuple, Optional
 
 import sympy
+from ordered_set import OrderedSet
 
 import dace
 from dace import SDFG, SDFGState, data, dtypes, nodes, properties, subsets, symbolic
 from dace import memlet as mm
 from dace.codegen.targets.framecode import written_before_read
 from dace.libraries.standard.nodes.reduce import Reduce
-from dace.ordered import OrderedSet
 from dace.sdfg import graph as gr
 from dace.sdfg.analysis.injectivity import write_subset_is_injective
 from dace.sdfg.propagation import propagate_memlets_sdfg, propagate_subset

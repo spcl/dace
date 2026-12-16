@@ -23,6 +23,7 @@ from collections import deque
 from dataclasses import dataclass, field
 
 import numpy as np
+from ordered_set import OrderedSet
 
 import dace
 from dace import dtypes, properties
@@ -30,7 +31,6 @@ from dace.config import Config
 from dace.frontend.operations import detect_reduction_type
 from dace.libraries.standard.nodes.reduce import Reduce
 from dace.libraries.standard.nodes.scan import Scan, ScanOp
-from dace.ordered import OrderedSet
 from dace.properties import CodeBlock
 from dace.sdfg import nodes
 from dace.sdfg.state import ConditionalBlock, LoopRegion

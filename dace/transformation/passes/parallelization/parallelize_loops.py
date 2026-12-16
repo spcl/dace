@@ -7,8 +7,9 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any, NamedTuple
 
+from ordered_set import OrderedSet
+
 from dace import properties, subsets, symbolic
-from dace.ordered import OrderedSet
 from dace.sdfg import SDFG, nodes
 from dace.sdfg.analysis import cfg as cfg_analysis
 from dace.sdfg.propagation import propagate_memlets_sdfg, propagate_memlets_state

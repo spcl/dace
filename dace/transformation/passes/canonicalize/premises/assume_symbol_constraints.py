@@ -6,9 +6,9 @@ from collections.abc import Iterable
 from typing import Any
 
 import sympy
+from ordered_set import OrderedSet
 
 from dace import SDFG, dtypes, symbolic
-from dace.ordered import OrderedSet
 from dace.sdfg import SDFGState, nodes
 from dace.sdfg import tasklet_utils as tutil
 from dace.sdfg.state import ControlFlowBlock

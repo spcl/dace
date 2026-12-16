@@ -11,12 +11,13 @@ import ast
 import copy
 from typing import Any
 
+from ordered_set import OrderedSet
+
 import dace
 from dace import dtypes, nodes, symbolic
 from dace.frontend.operations import detect_reduction_type
 from dace.memlet import Memlet
 from dace.optionals import required
-from dace.ordered import OrderedSet
 from dace.sdfg.graph import MultiConnectorEdge
 from dace.sdfg.tasklet_utils import single_assignment
 from dace.sdfg.utils import data_in_edges

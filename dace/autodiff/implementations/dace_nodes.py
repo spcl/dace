@@ -12,6 +12,7 @@ from typing import TYPE_CHECKING
 
 import astunparse
 import sympy as sp
+from ordered_set import OrderedSet
 
 # DaCe imports
 import dace
@@ -22,7 +23,6 @@ from dace import dtypes
 # Autodiff imports
 from dace.autodiff.base_abc import AutoDiffException, BackwardResult
 from dace.data import Reference, Structure, View
-from dace.ordered import OrderedSet
 from dace.sdfg import SDFGState
 from dace.sdfg import utils as sdutil
 

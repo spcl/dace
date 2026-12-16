@@ -9,9 +9,10 @@ SDFG of ``nproma``/``nlev`` maps -- Which maps those are is named by the caller;
 import itertools
 from collections.abc import Sequence
 
+from ordered_set import OrderedSet
+
 import dace.transformation.passes.offloading.offloading_helpers as helpers
 from dace import dtypes, symbolic
-from dace.ordered import OrderedSet
 from dace.sdfg import SDFG, nodes
 from dace.sdfg.state import ConditionalBlock, ControlFlowRegion, LoopRegion, SDFGState, SymbolResolver, is_written
 from dace.symbolic_facts import is_small_extent

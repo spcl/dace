@@ -10,10 +10,10 @@ from collections import defaultdict
 from dataclasses import dataclass, field
 
 import sympy
+from ordered_set import OrderedSet
 
 import dace
 from dace import SDFG, Memlet, data, dtypes, registry, subsets, symbolic
-from dace.ordered import OrderedSet
 from dace.sdfg import SDFGState, graph, nodes, scope
 from dace.sdfg import graph as gr
 from dace.sdfg.analysis import cfg as cfg_analysis

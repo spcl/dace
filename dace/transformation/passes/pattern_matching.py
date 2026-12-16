@@ -8,11 +8,12 @@ from collections.abc import Callable, Iterable, Iterator
 from dataclasses import dataclass
 from typing import Any, ClassVar, Optional
 
+from ordered_set import OrderedSet
+
 from dace import graphlib as nx
 from dace import properties, symbolic
 from dace.config import Config
 from dace.graphlib import isomorphism as iso
-from dace.ordered import OrderedSet
 from dace.sdfg import SDFG, SDFGState
 from dace.sdfg import graph as gr
 from dace.sdfg import nodes as nd

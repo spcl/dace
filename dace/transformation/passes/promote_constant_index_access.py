@@ -89,9 +89,10 @@ import itertools
 import re
 from typing import Any
 
+from ordered_set import OrderedSet
+
 from dace import SDFG, InterstateEdge, data, dtypes, properties, subsets, symbolic
 from dace.memlet import Memlet
-from dace.ordered import OrderedSet
 from dace.sdfg import nodes
 from dace.sdfg.state import (
     BreakBlock,

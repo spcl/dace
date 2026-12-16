@@ -10,6 +10,7 @@ from typing import Any, ClassVar, NamedTuple, TypeVar
 
 import numpy as np
 import sympy
+from ordered_set import OrderedSet
 
 import dace
 from dace import SDFG, data, dtypes, properties, subsets, symbolic
@@ -18,7 +19,6 @@ from dace.frontend.python import astutils
 from dace.libraries.standard.nodes import ArgReduce
 from dace.libraries.standard.nodes.reduce import Reduce
 from dace.optionals import required
-from dace.ordered import OrderedSet
 from dace.sdfg import nodes
 from dace.sdfg.state import (
     BreakBlock,

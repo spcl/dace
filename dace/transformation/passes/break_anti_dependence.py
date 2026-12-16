@@ -57,9 +57,9 @@ from functools import lru_cache
 from typing import Any
 
 import sympy
+from ordered_set import OrderedSet
 
 from dace import Memlet, data, properties, subsets, symbolic
-from dace.ordered import OrderedSet
 from dace.sdfg import SDFG, nodes, propagation
 from dace.sdfg import tasklet_utils as tutil
 from dace.sdfg.analysis import cfg as cfg_analysis

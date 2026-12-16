@@ -41,8 +41,9 @@ import copy
 import re
 from typing import Any
 
+from ordered_set import OrderedSet
+
 from dace import SDFG, properties, symbolic
-from dace.ordered import OrderedSet
 from dace.properties import CodeBlock
 from dace.sdfg import nodes
 from dace.sdfg.sdfg import InterstateEdge

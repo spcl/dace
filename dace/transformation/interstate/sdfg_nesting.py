@@ -9,9 +9,10 @@ from collections.abc import Iterable
 from copy import deepcopy as dc
 from functools import reduce
 
+from ordered_set import OrderedSet
+
 from dace import Memlet, data, dtypes, memlet, subsets, symbolic
 from dace import graphlib as nx
-from dace.ordered import OrderedSet
 from dace.properties import Property, make_properties
 from dace.sdfg import SDFG, SDFGState, dealias, nodes, propagation, utils
 from dace.sdfg import utils as sdutil

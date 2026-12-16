@@ -17,9 +17,10 @@ change; subsets and memlets stay, so the result computes exactly what the input 
 
 from typing import Any
 
+from ordered_set import OrderedSet
+
 from dace import SDFG, data, properties, symbolic
 from dace.libraries.standard.nodes.fill.node import FillLibraryNode
-from dace.ordered import OrderedSet
 from dace.sdfg import nodes
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation import transformation as xf

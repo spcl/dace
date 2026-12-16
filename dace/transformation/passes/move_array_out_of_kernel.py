@@ -18,6 +18,7 @@ from typing import NamedTuple
 
 import numpy as np
 import sympy
+from ordered_set import OrderedSet
 
 from dace import SDFG, SDFGState, dtypes, properties, subsets, symbolic, utils
 from dace import data as dt
@@ -30,7 +31,6 @@ from dace.libraries.standard.block_reduce import has_literal_capacity
 from dace.libraries.standard.helper import GPU_RESIDENT_STORAGES, host_storages
 from dace.libraries.standard.nodes.reduce import Reduce
 from dace.memlet import Memlet
-from dace.ordered import OrderedSet
 from dace.sdfg import dealias, is_devicelevel_gpu, nodes, propagation
 from dace.sdfg.graph import MultiConnectorEdge
 from dace.sdfg.replace import replace_properties_dict

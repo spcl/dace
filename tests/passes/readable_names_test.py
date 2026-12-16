@@ -3,9 +3,9 @@
 
 import numpy as np
 import pytest
+from ordered_set import OrderedSet
 
 import dace
-from dace.ordered import OrderedSet
 from dace.transformation.passes.readable_names import ReadableNames, fresh, is_free
 
 

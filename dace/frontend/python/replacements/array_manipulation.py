@@ -19,7 +19,7 @@ from collections.abc import Sequence
 
 import numpy as np
 import sympy
-from dace.ordered import OrderedSet
+from ordered_set import OrderedSet
 from dace.frontend.python.replacements.array_creation_dace import promote_size_scalars_in_shape
 from dace.libraries.standard.nodes import Broadcast
 

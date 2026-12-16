@@ -4,11 +4,11 @@ import ast
 import warnings
 
 import sympy
+from ordered_set import OrderedSet
 
 from dace import graphlib as nx
 from dace import properties
 from dace.frontend.python import astutils
-from dace.ordered import OrderedSet
 from dace.sdfg import utils as sdutil
 from dace.sdfg.analysis import cfg as cfg_analysis
 from dace.sdfg.sdfg import SDFG, InterstateEdge

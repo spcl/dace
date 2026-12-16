@@ -5,6 +5,7 @@ import copy
 import dataclasses
 
 import sympy
+from ordered_set import OrderedSet
 from sympy import diff
 
 import dace.transformation.helpers as helpers
@@ -15,7 +16,6 @@ from dace import sdfg as sd
 from dace import subsets as sbs
 from dace.libraries.standard.nodes.copy import node as copy_node
 from dace.libraries.standard.nodes.fill import node as fill_node
-from dace.ordered import OrderedSet
 from dace.sdfg import graph as gr
 from dace.sdfg import propagation
 from dace.sdfg import utils as sdutil

@@ -5,9 +5,9 @@ import copy
 
 import numpy as np
 import pytest
+from ordered_set import OrderedSet
 
 import dace
-from dace.ordered import OrderedSet
 from dace.transformation.passes.canonicalize.finalize import finalize_transient_storage
 from dace.transformation.passes.canonicalize.shrink_map_local_transients import (
     ShrinkMapLocalTransients,

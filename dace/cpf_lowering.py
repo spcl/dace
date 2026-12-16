@@ -26,8 +26,8 @@ therefore has to be re-expressed, and there are four ways to do it:
     C++ helper whose C answer is a rewrite rather than a definition, which is what lets the anti-rot
     tests still demand an answer for each one.
 
-This module is deliberately a LEAF: it imports nothing from ``dace`` but the leaves :mod:`dace.optionals`,
-:mod:`dace.ordered` and :mod:`dace.tile_functions`. ``dace.symbolic`` (which
+This module is deliberately a LEAF: it imports nothing from ``dace`` but the leaves :mod:`dace.optionals`
+and :mod:`dace.tile_functions`. ``dace.symbolic`` (which
 imports no code generator) and ``dace.codegen.cppunparse`` both consume it, and a shared table is
 what keeps the two printers from drifting -- the same expression reaching C++ through a memlet
 subset and through a tasklet body must produce the same text.
@@ -46,9 +46,10 @@ import re
 from collections.abc import Callable
 from typing import Any, NamedTuple
 
+from ordered_set import OrderedSet
+
 from dace import tile_functions
 from dace.optionals import required
-from dace.ordered import OrderedSet
 
 
 class Dialect(enum.Enum):

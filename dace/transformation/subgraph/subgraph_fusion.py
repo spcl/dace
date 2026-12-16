@@ -6,11 +6,12 @@ from collections import defaultdict
 from copy import deepcopy as dcpy
 from itertools import chain
 
+from ordered_set import OrderedSet
+
 import dace
 from dace import data, dtypes, subsets, symbolic
 from dace import graphlib as nx
 from dace.memlet import Memlet
-from dace.ordered import OrderedSet
 from dace.properties import EnumProperty, ListProperty, Property, make_properties
 from dace.sdfg import SDFG, dealias, nodes
 from dace.sdfg import utils as sdutil

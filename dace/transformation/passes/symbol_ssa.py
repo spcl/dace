@@ -2,9 +2,10 @@
 from collections import defaultdict, deque
 from typing import Any
 
+from ordered_set import OrderedSet
+
 from dace import SDFG, SDFGState, symbolic
 from dace.graphlib import UnionFind
-from dace.ordered import OrderedSet
 from dace.sdfg import nodes
 from dace.sdfg.graph import Edge
 from dace.sdfg.replace import replace_in_codeblock

@@ -4,6 +4,8 @@
 import functools
 from typing import TYPE_CHECKING, Any
 
+from ordered_set import OrderedSet
+
 import dace
 from dace import Memlet, cpf_lowering, dtypes, registry, symbolic
 from dace import data as dt
@@ -62,7 +64,6 @@ from dace.libraries.standard.helper import (
     GPU_RESIDENT_STORAGES,
 )
 from dace.libraries.standard.nodes.sync import SyncScope, has_grid_sync, sync_code
-from dace.ordered import OrderedSet
 from dace.sdfg import SDFG, ScopeSubgraphView, SDFGState, nodes
 from dace.sdfg import utils as sdutil
 from dace.sdfg.graph import MultiConnectorEdge

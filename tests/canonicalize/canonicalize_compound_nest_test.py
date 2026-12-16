@@ -41,9 +41,9 @@ the structural contract canonicalize is expected to deliver today.
 
 import numpy as np
 import pytest
+from ordered_set import OrderedSet
 
 import dace
-from dace.ordered import OrderedSet
 from dace.sdfg import nodes
 from dace.sdfg.state import LoopRegion, SDFGState
 from dace.transformation.passes.canonicalize.pipeline import canonicalize

@@ -11,12 +11,12 @@ from typing import Any, Union
 
 import sympy as sp
 from numpy.typing import ArrayLike
+from ordered_set import OrderedSet
 
 from dace import DataInstrumentationType, data, utils
 from dace import graphlib as nx
 from dace.graphlib.algorithms.flow import edmondskarp
 from dace.memlet import Memlet
-from dace.ordered import OrderedSet
 from dace.sdfg import SDFG, InterstateEdge, SDFGState
 from dace.sdfg import nodes as nd
 from dace.sdfg import utils as sdutil

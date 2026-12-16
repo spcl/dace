@@ -11,13 +11,13 @@ from typing import Any, NamedTuple
 
 import islpy as isl
 import sympy
+from ordered_set import OrderedSet
 
 from dace import SDFG, InterstateEdge, Memlet, data, dtypes, properties, subsets, symbolic
 from dace import graphlib as nx
 from dace.config import Config
 from dace.libraries.standard.nodes import scan
 from dace.optionals import required
-from dace.ordered import OrderedSet
 from dace.sdfg import nodes
 from dace.sdfg import utils as sdutil
 from dace.sdfg.analysis import polyhedral_isl

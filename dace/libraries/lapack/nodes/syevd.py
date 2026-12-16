@@ -16,6 +16,8 @@ costs one stream synchronization.
 import copy
 from typing import Any
 
+from ordered_set import OrderedSet
+
 import dace.library
 import dace.properties
 import dace.sdfg.nodes
@@ -27,7 +29,6 @@ from dace.libraries.lapack import block as lapack_block
 from dace.libraries.lapack import environments
 from dace.libraries.lapack.block import BLOCK_LAPACK, ExpandLapackBlock
 from dace.optionals import required
-from dace.ordered import OrderedSet
 from dace.subsets import as_range
 from dace.transformation.transformation import ExpandTransformation
 

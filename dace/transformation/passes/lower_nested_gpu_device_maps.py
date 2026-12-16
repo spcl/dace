@@ -6,11 +6,12 @@ import typing
 import warnings
 from collections.abc import Iterator
 
+from ordered_set import OrderedSet
+
 import dace
 from dace import SDFG, data, dtypes, properties, subsets, symbolic
 from dace.libraries.standard.nodes.sync import Sync, SyncScope, has_grid_sync
 from dace.optionals import required
-from dace.ordered import OrderedSet
 from dace.sdfg import nodes, propagation
 from dace.sdfg import utils as sdutil
 from dace.sdfg.graph import SubgraphView

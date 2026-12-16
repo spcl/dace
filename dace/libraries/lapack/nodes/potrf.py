@@ -1,6 +1,8 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
 import copy
 
+from ordered_set import OrderedSet
+
 import dace.library
 import dace.properties
 import dace.sdfg.nodes
@@ -13,7 +15,6 @@ from dace.libraries.lapack import block as lapack_block
 from dace.libraries.lapack import environments
 from dace.libraries.lapack.block import BLOCK_LAPACK, ExpandLapackBlock
 from dace.libraries.standard.block_reduce import add_lane_tasklet
-from dace.ordered import OrderedSet
 from dace.sdfg.symbol_repo import declare_parent_symbols
 from dace.transformation.transformation import ExpandTransformation
 

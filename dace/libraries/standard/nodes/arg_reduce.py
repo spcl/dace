@@ -48,6 +48,8 @@ position.
 
 from collections.abc import Callable
 
+from ordered_set import OrderedSet
+
 import dace
 from dace import cpf_lowering, library, properties, symbolic
 from dace.codegen.common import global_code_id, sym2cpp
@@ -58,7 +60,6 @@ from dace.libraries.standard.helper import single_core_expansion
 from dace.libraries.standard.pure_components import chain, counted_loop, element, operand_array, tasklet_state
 from dace.memlet import Memlet
 from dace.optionals import required
-from dace.ordered import OrderedSet
 from dace.sdfg import nodes
 from dace.subsets import as_range
 from dace.symbolic import as_expr

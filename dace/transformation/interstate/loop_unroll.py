@@ -3,9 +3,10 @@
 
 import copy
 
+from ordered_set import OrderedSet
+
 from dace import data, dtypes, subsets, symbolic
 from dace import sdfg as sd
-from dace.ordered import OrderedSet
 from dace.properties import Property, make_properties
 from dace.sdfg import SDFG, nodes
 from dace.sdfg import utils as sdutil

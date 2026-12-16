@@ -2,6 +2,7 @@
 import copy
 
 import numpy as np
+from ordered_set import OrderedSet
 
 import dace
 import dace.library
@@ -21,7 +22,6 @@ from dace.libraries.standard.helper import (
     host_accessible_info_storage,
     scratch_storage,
 )
-from dace.ordered import OrderedSet
 from dace.transformation.transformation import ExpandTransformation
 
 

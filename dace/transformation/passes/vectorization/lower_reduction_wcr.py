@@ -7,9 +7,10 @@ it to ``TileReduce``; the cross-tile reduction stays on the boundary chain.
 
 import copy
 
+from ordered_set import OrderedSet
+
 from dace import SDFG, subsets
 from dace.memlet import Memlet
-from dace.ordered import OrderedSet
 from dace.sdfg import nodes
 from dace.transformation.dataflow.wcr_conversion import wcr_augassign_body
 from dace.transformation.passes.vectorization.utils.map_predicates import is_scatter_add

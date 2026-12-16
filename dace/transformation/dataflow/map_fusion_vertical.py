@@ -9,10 +9,11 @@ from typing import (
     Any,
 )
 
+from ordered_set import OrderedSet
+
 import dace
 from dace import data, dtypes, properties, subsets, symbolic, transformation
 from dace import graphlib as nx
-from dace.ordered import OrderedSet
 from dace.sdfg import SDFG, SDFGState, dealias, graph, nodes, propagation
 from dace.sdfg.analysis import cfg as cfg_analysis
 from dace.sdfg.state import BreakBlock, ContinueBlock, ControlFlowRegion, LoopRegion, ReturnBlock, SymbolResolver

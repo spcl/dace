@@ -8,11 +8,11 @@ from functools import lru_cache
 from typing import Any
 
 import sympy
+from ordered_set import OrderedSet
 
 from dace import SDFG, InterstateEdge, Memlet, SDFGState, dtypes, properties, symbolic
 from dace import data as dt
 from dace import graphlib as nx
-from dace.ordered import OrderedSet
 from dace.sdfg import nodes as nd
 from dace.sdfg import utils as sdutil
 from dace.sdfg.analysis import cfg as cfg_analysis

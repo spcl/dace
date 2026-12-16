@@ -14,10 +14,10 @@ import sys
 
 import numpy as np
 import pytest
+from ordered_set import OrderedSet
 
 import dace
 from dace import InterstateEdge, Memlet
-from dace.ordered import OrderedSet
 from dace.properties import CodeBlock
 from dace.sdfg.state import ConditionalBlock, ControlFlowRegion, LoopRegion
 from dace.transformation import pass_pipeline as ppl

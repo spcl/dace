@@ -6,11 +6,12 @@ import re
 from collections.abc import Iterable, Mapping
 from typing import Any
 
+from ordered_set import OrderedSet
+
 import dace
 from dace import graphlib as nx
 from dace import symbolic
 from dace.memlet import Memlet
-from dace.ordered import OrderedSet
 from dace.sdfg import nodes, tasklet_utils
 from dace.sdfg import utils as sdutil
 from dace.sdfg.graph import MultiConnectorEdge

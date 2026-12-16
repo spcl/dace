@@ -6,11 +6,11 @@ from dataclasses import dataclass
 from typing import Any
 
 import sympy
+from ordered_set import OrderedSet
 
 from dace import SDFG, data, symbolic
 from dace.libraries.blas import nodes as blas
 from dace.memlet import Memlet
-from dace.ordered import OrderedSet
 from dace.sdfg import nodes
 from dace.sdfg.graph import MultiConnectorEdge
 from dace.sdfg.state import SDFGState

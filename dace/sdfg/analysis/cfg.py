@@ -5,10 +5,10 @@ from collections import defaultdict
 from collections.abc import Iterator
 
 import sympy as sp
+from ordered_set import OrderedSet
 
 from dace import graphlib as nx
 from dace import symbolic
-from dace.ordered import OrderedSet
 from dace.sdfg import InterstateEdge, SDFGState
 from dace.sdfg import graph as gr
 from dace.sdfg import utils as sdutil

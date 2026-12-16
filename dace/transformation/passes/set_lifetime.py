@@ -14,8 +14,9 @@ import dataclasses
 from collections.abc import Sequence
 from typing import Any, Literal
 
+from ordered_set import OrderedSet
+
 from dace import SDFG, data, dtypes, symbolic
-from dace.ordered import OrderedSet
 from dace.sdfg import nodes
 from dace.sdfg.state import LoopRegion
 from dace.transformation import pass_pipeline as ppl

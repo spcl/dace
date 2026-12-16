@@ -5,9 +5,10 @@ from collections import defaultdict
 from dataclasses import dataclass, field
 from typing import Any
 
+from ordered_set import OrderedSet
+
 from dace import SDFG, Memlet, SDFGState, data, dtypes, properties, subsets, symbolic
 from dace.frontend.python import astutils
-from dace.ordered import OrderedSet
 from dace.sdfg import infer_types, nodes
 from dace.sdfg import utils as sdutil
 from dace.sdfg.analysis import cfg

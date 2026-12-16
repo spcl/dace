@@ -28,6 +28,7 @@ from typing import TYPE_CHECKING, Any, NamedTuple
 
 import numpy
 import sympy
+from ordered_set import OrderedSet
 from sympy.core.function import AppliedUndef
 
 import dace
@@ -43,7 +44,6 @@ from dace.libraries.blas.nodes.syrk import Syrk
 from dace.libraries.linalg.nodes.transpose import Transpose
 from dace.libraries.linalg.nodes.ttranspose import TensorTranspose
 from dace.memlet import Memlet
-from dace.ordered import OrderedSet
 from dace.sdfg import nodes
 from dace.sdfg.graph import Edge, MultiConnectorEdge
 from dace.sdfg.state import (

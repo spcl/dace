@@ -19,6 +19,8 @@ import operator
 import warnings
 from collections.abc import Iterator
 
+from ordered_set import OrderedSet
+
 from dace import SDFG, data, dtypes, subsets
 from dace.frontend.operations import detect_reduction_type
 from dace.libraries import python_expansions
@@ -37,7 +39,6 @@ from dace.libraries.linalg.nodes.ttranspose import TensorTranspose
 from dace.libraries.standard.nodes.reduce import Reduce
 from dace.libraries.tileops.ops import TYPECLASS_BY_NAME
 from dace.memlet import Memlet
-from dace.ordered import OrderedSet
 from dace.sdfg import nodes
 from dace.sdfg.state import ConditionalBlock, LoopRegion, SDFGState
 from dace.transformation import pass_pipeline as ppl

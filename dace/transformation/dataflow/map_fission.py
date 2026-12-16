@@ -6,11 +6,12 @@ from collections import Counter, defaultdict
 from copy import deepcopy as dcpy
 from functools import reduce
 
+from ordered_set import OrderedSet
+
 from dace import data as dt
 from dace import memlet as mm
 from dace import sdfg as sd
 from dace import subsets, symbolic
-from dace.ordered import OrderedSet
 from dace.properties import CodeBlock
 from dace.sdfg import graph as gr
 from dace.sdfg import nodes

@@ -6,10 +6,10 @@ from collections.abc import Iterable
 from typing import Any
 
 import sympy
+from ordered_set import OrderedSet
 
 import dace
 from dace import SDFG, SDFGState, data, properties, subsets, symbolic
-from dace.ordered import OrderedSet
 from dace.properties import CodeBlock
 from dace.sdfg import nodes
 from dace.sdfg import utils as sdutil

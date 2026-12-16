@@ -8,10 +8,10 @@ from collections.abc import Iterator
 from typing import Any
 
 import sympy
+from ordered_set import OrderedSet
 
 import dace
 from dace import SDFG, dtypes, properties, subsets, symbolic
-from dace.ordered import OrderedSet
 from dace.sdfg import nodes
 from dace.sdfg.graph import NodeNotFoundError
 from dace.sdfg.propagation import propagate_memlets_sdfg, propagate_memlets_state

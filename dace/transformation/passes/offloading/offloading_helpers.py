@@ -1,10 +1,11 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
 
 
+from ordered_set import OrderedSet
+
 from dace import data, dtypes
 from dace.libraries.standard.helper import GPU_RESIDENT_STORAGES
 from dace.optionals import required
-from dace.ordered import OrderedSet
 from dace.sdfg import SDFG, SDFGState, nodes
 from dace.sdfg.state import BreakBlock, ConditionalBlock, ContinueBlock, ControlFlowRegion, ReturnBlock
 from dace.sdfg.utils import get_last_view_node

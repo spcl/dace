@@ -36,10 +36,11 @@ the buffer-reclaim ``MapFusionVertical`` does for maps, decided here on the loop
 
 import copy
 
+from ordered_set import OrderedSet
+
 from dace import SDFG, properties, subsets, symbolic
 from dace import data as dt
 from dace.optionals import required
-from dace.ordered import OrderedSet
 from dace.sdfg import nodes
 from dace.sdfg import utils as sdutil
 from dace.sdfg.sdfg import InterstateEdge

@@ -8,6 +8,8 @@ import copy
 from collections import defaultdict
 from typing import Any
 
+from ordered_set import OrderedSet
+
 import dace
 from dace import SDFG, SDFGState, data, dtypes, properties
 from dace.config import Config, config_int
@@ -15,7 +17,6 @@ from dace.libraries.standard.helper import GPU_KERNEL_ACCESSIBLE_STORAGES, GPU_R
 from dace.libraries.standard.nodes.sync import GPU_STREAM, Sync, SyncScope
 from dace.libraries.standard.nodes.sync import STREAM_CONNECTOR as SYNC_STREAM_CONNECTOR
 from dace.memlet import Memlet
-from dace.ordered import OrderedSet
 from dace.sdfg import nodes
 from dace.sdfg.graph import NodeT
 from dace.sdfg.nodes import AccessNode, MapExit, Node

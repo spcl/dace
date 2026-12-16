@@ -35,9 +35,10 @@ dimension of the device-memory accesses in its body, and no outer parameter may 
 import copy
 from typing import Any
 
+from ordered_set import OrderedSet
+
 from dace import SDFG, Memlet, SDFGState, dtypes, properties, symbolic
 from dace.optionals import required
-from dace.ordered import OrderedSet
 from dace.sdfg import nodes
 from dace.sdfg.state import SymbolResolver
 from dace.transformation import pass_pipeline as ppl

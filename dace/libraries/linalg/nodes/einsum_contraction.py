@@ -5,6 +5,8 @@ environments would import linalg's LAPACK-backed nodes while LAPACK, which impor
 
 from math import prod
 
+from ordered_set import OrderedSet
+
 from dace import SDFG, Memlet, SDFGState, dtypes, library, nodes, symbolic
 from dace import transformation as xf
 from dace.frontend.common import einsum
@@ -19,7 +21,6 @@ from dace.libraries.linalg.nodes.tensordot import (
     ExpandTBLIS,
     TBLISOperand,
 )
-from dace.ordered import OrderedSet
 from dace.sdfg.scope import is_devicelevel_gpu
 
 

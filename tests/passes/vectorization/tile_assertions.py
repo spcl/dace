@@ -3,6 +3,8 @@
 
 from __future__ import annotations
 
+from ordered_set import OrderedSet
+
 import dace
 from dace.libraries.tileops import (
     MaskedCopyLibraryNode,
@@ -17,7 +19,6 @@ from dace.libraries.tileops import (
     TileScatter,
     TileUnop,
 )
-from dace.ordered import OrderedSet
 
 # Spelled out, not imported from the pass: the assertion audits production code, not restates it.
 TILE_NODE_TYPES = (

@@ -5,6 +5,7 @@ import json
 
 import numpy as np
 import pytest
+from ordered_set import OrderedSet
 
 import dace
 from dace import symbolic
@@ -245,7 +246,7 @@ def test_checked_scoped_data_fact_on_transient_validates_while_declared_refuses(
         source=PremiseSource.CHECKED,
         origin="guarded",
     )
-    sdfg.symbol_repo.scope(region).data.setdefault("idx", dace.ordered.OrderedSet()).add(checked)
+    sdfg.symbol_repo.scope(region).data.setdefault("idx", OrderedSet()).add(checked)
     sdfg.validate()
 
     declared = Premise(
@@ -255,7 +256,7 @@ def test_checked_scoped_data_fact_on_transient_validates_while_declared_refuses(
         width=sympy.Integer(3),
         source=PremiseSource.DECLARED,
     )
-    sdfg.symbol_repo.scope(region).data["idx"] = dace.ordered.OrderedSet([declared])
+    sdfg.symbol_repo.scope(region).data["idx"] = OrderedSet([declared])
     with pytest.raises(InvalidSDFGError, match='Data facts name "idx"'):
         sdfg.validate()
 

@@ -10,10 +10,10 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Optional
 
 import sympy
+from ordered_set import OrderedSet
 
 from dace import dtypes, subsets, symbolic
 from dace.frontend.python import astutils
-from dace.ordered import OrderedSet
 from dace.sdfg import nodes
 from dace.sdfg.sdfg import SDFG, interstate_bound_names
 from dace.sdfg.state import (

@@ -13,9 +13,10 @@ import functools
 import itertools
 from collections.abc import Callable, Iterable, Iterator
 
+from ordered_set import OrderedSet
+
 from dace import graphlib as nx
 from dace.optionals import required
-from dace.ordered import OrderedSet
 from dace.sdfg.sdfg import SDFG
 from dace.sdfg.state import AbstractControlFlowRegion, ControlFlowBlock, ControlFlowRegion, LoopRegion, SDFGState
 

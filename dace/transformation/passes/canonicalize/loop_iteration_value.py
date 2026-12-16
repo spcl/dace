@@ -7,13 +7,13 @@ from enum import Enum, auto
 from typing import NamedTuple
 
 import sympy
+from ordered_set import OrderedSet
 from sympy.core.function import AppliedUndef
 
 from dace import SDFG, dtypes, subsets, symbolic
 from dace import data as dt
 from dace import graphlib as nx
 from dace import memlet as mm
-from dace.ordered import OrderedSet
 from dace.sdfg import nodes
 from dace.sdfg.graph import MultiConnectorEdge
 from dace.sdfg.sdfg import InterstateEdge

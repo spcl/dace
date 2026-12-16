@@ -12,11 +12,11 @@ import copy
 from typing import Any
 
 import sympy
+from ordered_set import OrderedSet
 
 from dace import SDFG, symbolic
 from dace.graphlib import UnionFind
 from dace.optionals import required
-from dace.ordered import OrderedSet
 from dace.sdfg import nodes
 from dace.sdfg.sdfg import InterstateEdge
 from dace.sdfg.state import ConditionalBlock, ControlFlowBlock, ControlFlowRegion, LoopRegion, SDFGState, is_written

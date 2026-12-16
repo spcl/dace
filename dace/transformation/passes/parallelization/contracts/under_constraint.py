@@ -34,10 +34,10 @@ from copy import deepcopy as dcpy
 from dataclasses import dataclass
 
 import sympy
+from ordered_set import OrderedSet
 
 from dace import SDFG, Memlet, dtypes, subsets, symbolic
 from dace.optionals import required
-from dace.ordered import OrderedSet
 from dace.sdfg import nodes
 from dace.sdfg.propagation import propagate_memlet
 from dace.sdfg.state import ConditionalBlock, ControlFlowBlock, LoopRegion, SDFGState

@@ -6,9 +6,10 @@ from collections import Counter
 from collections.abc import Callable, Iterable
 from typing import Any
 
+from ordered_set import OrderedSet
+
 from dace import SDFG, nodes, properties, subsets, symbolic
 from dace.optionals import required
-from dace.ordered import OrderedSet
 from dace.sdfg import InterstateEdge, SDFGState
 from dace.sdfg import utils as sdutil
 from dace.sdfg.replace import replace_datadesc_names

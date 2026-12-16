@@ -6,9 +6,10 @@ import sys
 import types
 from typing import TypeVar
 
+from ordered_set import OrderedSet
+
 import dace.properties
 from dace import graphlib as nx
-from dace.ordered import OrderedSet
 from dace.sdfg.nodes import LibraryNode, full_class_path
 from dace.transformation.transformation import ExpandTransformation, PatternTransformation
 

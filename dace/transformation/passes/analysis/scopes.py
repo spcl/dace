@@ -5,10 +5,11 @@ import collections
 from collections.abc import Mapping
 from typing import Final, NoReturn
 
+from ordered_set import OrderedSet
+
 from dace import data, dtypes, properties
 from dace.dtypes import typeclass
 from dace.memlet import Memlet
-from dace.ordered import OrderedSet
 from dace.sdfg import graph as dgraph
 from dace.sdfg import nodes
 from dace.sdfg.analysis import cfg as cfg_analysis

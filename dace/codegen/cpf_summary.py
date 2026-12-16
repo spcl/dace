@@ -11,10 +11,10 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 
 import sympy
+from ordered_set import OrderedSet
 
 from dace import symbolic, tile_functions
 from dace.cpf_lowering import INLINE_DEFINITIONS, KIND_EXTRAS, LoopClass, Reason, kind_line, reason_of
-from dace.ordered import OrderedSet
 from dace.transformation.passes.canonicalize.annotate_loop_kinds import PARALLEL
 
 CLASSES = "|".join(cls.value for cls in LoopClass if cls is not LoopClass.LIBRARY)

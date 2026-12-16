@@ -5,8 +5,9 @@ import itertools
 from collections import defaultdict
 from collections.abc import Callable
 
+from ordered_set import OrderedSet
+
 import dace.sdfg.nodes as nodes
-from dace.ordered import OrderedSet
 from dace.properties import Property, make_properties
 from dace.sdfg import SDFG, SDFGState
 from dace.sdfg.graph import SubgraphView

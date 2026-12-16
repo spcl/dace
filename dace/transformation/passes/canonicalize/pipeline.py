@@ -6,10 +6,11 @@ import os
 from collections.abc import Callable, Iterable, Sequence
 from typing import Any
 
+from ordered_set import OrderedSet
+
 from dace import SDFG, data, properties, symbolic
 from dace.config import Config, set_temporary
 from dace.libraries.fft.hermitian import MarkHermitianInputs
-from dace.ordered import OrderedSet
 from dace.sdfg.state import ControlFlowRegion
 from dace.sdfg.utils import specialize_scalars, specialize_symbols
 from dace.transformation import pass_pipeline as ppl

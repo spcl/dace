@@ -15,6 +15,8 @@ is frozen at the first call and every grid after the first would silently have
 been the first one.
 """
 
+from ordered_set import OrderedSet
+
 import dace.library
 import dace.properties
 import dace.sdfg.nodes
@@ -22,7 +24,6 @@ from dace import dtypes
 from dace.libraries.comm.nodes.node import expanded_input_connectors, validate_integer_descriptor
 from dace.libraries.pblas import environments
 from dace.libraries.pblas.nodes.node import blacs_grid_code, resolve_comm
-from dace.ordered import OrderedSet
 from dace.transformation.transformation import ExpandTransformation
 
 

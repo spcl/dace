@@ -13,6 +13,7 @@ from collections.abc import Sequence
 from typing import Any, NamedTuple
 
 import sympy
+from ordered_set import OrderedSet
 
 import dace
 from dace import SDFG, data, dtypes, properties, subsets, symbolic
@@ -34,7 +35,6 @@ from dace.libraries.standard.nodes.scan import (
 from dace.libraries.standard.nodes.state_scan import INIT_CONNECTOR, OUT_CONNECTOR, StateScan, StateScanKind
 from dace.memlet import Memlet
 from dace.optionals import required
-from dace.ordered import OrderedSet
 from dace.sdfg import nodes
 from dace.sdfg.propagation import propagate_memlets_sdfg
 from dace.sdfg.replace import replace_in_codeblock

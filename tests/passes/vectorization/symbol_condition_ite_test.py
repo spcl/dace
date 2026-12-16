@@ -17,12 +17,12 @@ import copy
 
 import numpy as np
 import pytest
+from ordered_set import OrderedSet
 
 import dace
 from dace import nodes
 from dace.libraries.tileops.dispatch import detect_host_isa, select_tile_implementation
 from dace.libraries.tileops.nodes.tile_ite import TileITE
-from dace.ordered import OrderedSet
 from dace.transformation.passes.canonicalize.pipeline import canonicalize
 from dace.transformation.passes.vectorization.config import VectorizeConfig
 from dace.transformation.passes.vectorization.convert_tasklets_to_tile_ops import ConvertTaskletsToTileOps
