@@ -151,13 +151,13 @@ def test_typecast_function_namespacing():
     # Sized typeclasses get the ``dace::`` prefix.
     success &= _test_pyexpr2cpp("float64(x)", "dace::float64(x)")
     success &= _test_pyexpr2cpp("int32(a + b)", "dace::int32((a + b))")
-    # The call name is qualified now: a bare ``sqrt`` binds to ``std::sqrt``, whose float,
+    # The call name is qualified: a bare ``sqrt`` binds to ``std::sqrt``, whose float,
     # double and long double overloads are all equally good for a 16-bit float, so nvcc
     # rejects the translation unit as ambiguous. What this case is about is the CAST inside
     # the call, which is namespaced either way.
     success &= _test_pyexpr2cpp("sqrt(float64(i + k))", "dace::math::sqrt(dace::float64((i + k)))")
     success &= _test_pyexpr2cpp("uint64(n)", "dace::uint64(n)")
-    # The explicit attribute form is unchanged, and now matches the bare form.
+    # The explicit attribute form matches the bare form.
     success &= _test_pyexpr2cpp("dace.float64(x)", "dace::float64(x)")
     # Plain C++ builtin casts must NOT be namespaced (there is no dace::int).
     success &= _test_pyexpr2cpp("int(x)", "int(x)")
