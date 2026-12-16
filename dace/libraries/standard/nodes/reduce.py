@@ -678,6 +678,7 @@ class ExpandReduceAuto(pm.ExpandTransformation):
     def expansion(node: "Reduce", state: SDFGState, sdfg: SDFG):
         block = in_kernel_block_implementation(node, state)
         if block is not None:
+            stage_reduce_output_wcr(node, state)
             node.implementation = block
             release_kernel_block_size(node, state)
             return Reduce.implementations[block].delegate(node, state, sdfg)
