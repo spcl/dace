@@ -773,3 +773,8 @@ def cublas_host_scalar_mode(body: str) -> str:
         f"{body}\n"
         f"{check}(cublasSetPointerMode({CUBLAS_HANDLE}, CUBLAS_POINTER_MODE_DEVICE));\n"
     )
+
+
+def folds_by_beta(beta: Any) -> bool:
+    """Whether a node scaling its prior output by ``beta`` folds its result onto that output (``folds_onto_output``)."""
+    return beta is not None and not symbolic.equal_valued(0, beta)

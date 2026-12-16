@@ -19,6 +19,7 @@ from dace.libraries.blas.blas_helpers import (
     data_in_edges,
     data_out_edges,
     dtype_to_cudadatatype,
+    folds_by_beta,
     get_gemm_opts,
     packed_unit_extent,
     to_blastype,
@@ -1054,7 +1055,7 @@ class BatchedMatMul(dace.sdfg.nodes.LibraryNode):
     )
 
     def folds_onto_output(self) -> bool:
-        return self.folds_by_beta(self.beta)
+        return folds_by_beta(self.beta)
 
     beta = properties.Property(
         allow_none=False,

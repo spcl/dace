@@ -1809,9 +1809,6 @@ def full_class_path(cls_or_obj: type | object):
 
 @make_properties
 class LibraryNode(CodeNode):
-    #: Whether a parallel schedule of this node is serialized when an enclosing loop re-enters it (see
-    #: ``DecideCpuParallelAxes``). A node whose work per entry is the chunk the loop hands it opts out.
-    serial_on_loop_reentry: bool = True
     #: How the node reads an operand memlet over a slice of a larger array: ``None`` -- not at all, a View gives the
     #: operand its own descriptor; ``"exact"`` -- as every dimension of the subset, which it numbers in its properties;
     #: ``"squeeze"`` -- as the subset's dimensions of extent other than 1 and as many of its unit dimensions as the
@@ -1851,11 +1848,6 @@ class LibraryNode(CodeNode):
                 return dims
         return None
 
-    def numbers_operand_dimensions(self) -> bool:
-        """Whether the node numbers the dimensions of an operand subset in properties, which a dimension prepended to
-        the subset (``MoveArrayOutOfKernel``) shifts: such a node is expanded before it."""
-        return self.operand_subsets == "exact"
-
     def rebind_operand(self, connector: str, dims: list[int]) -> None:
         """Called once ``connector`` reads a subset whose dimensions ``dims`` (:meth:`operand_dims`) were the operand's
         own: a property numbering the operand's dimensions moves with them."""
@@ -1869,11 +1861,6 @@ class LibraryNode(CodeNode):
     def rename_symbols(self, repl: dict[str, str]) -> None:
         """Called before ``repl`` reaches this node's properties; a node that holds a body of its own, closed over
         names of the caller, renames them there."""
-
-    @staticmethod
-    def folds_by_beta(beta) -> bool:
-        """:meth:`folds_onto_output` of a node scaling its prior output by ``beta``."""
-        return beta is not None and not dace.symbolic.equal_valued(0, beta)
 
     name = Property(dtype=str, category="General", desc="Name of node")
     implementation = LibraryImplementationProperty(

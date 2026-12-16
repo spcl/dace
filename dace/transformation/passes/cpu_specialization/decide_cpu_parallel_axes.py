@@ -73,7 +73,10 @@ from dace.transformation.passes.analysis.owner_axes import (
     reduction_output_params,
 )
 from dace.transformation.passes.canonicalize.annotate_loop_kinds import parallel_hint
-from dace.transformation.passes.canonicalize.libnode_parallelism import libnode_reads_data_segment
+from dace.transformation.passes.canonicalize.libnode_parallelism import (
+    libnode_reads_data_segment,
+    serial_on_loop_reentry,
+)
 from dace.transformation.passes.canonicalize.supply_num_threads import SupplyNumThreads
 from dace.transformation.passes.cpu_specialization.machine import ITERATIONS_PER_THREAD, topology
 from dace.transformation.passes.loop_specialization import version_block
@@ -917,7 +920,7 @@ class DecideCpuParallelAxes(ppl.Pass):
             elif isinstance(node, nodes.LibraryNode):
                 # A node whose work per entry is the chunk an enclosing loop hands it (FindFirst) opts out of
                 # the loop half of the re-entry rule; an enclosing parallel map still serializes it.
-                loop_reentry = node.serial_on_loop_reentry
+                loop_reentry = serial_on_loop_reentry(node)
                 if node.schedule in CPU_PARALLEL_SCHEDULES and (
                     in_parallel or (loop_reentry and self.loop_serializes(state, node))
                 ):

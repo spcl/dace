@@ -7,11 +7,19 @@ from dace import config, dtypes, symbolic
 from dace.libraries.standard.nodes.arg_reduce import ArgReduce
 from dace.libraries.standard.nodes.copy import CopyLibraryNode, select_copy_implementation
 from dace.libraries.standard.nodes.fill import FillLibraryNode, select_fill_implementation
+from dace.libraries.standard.nodes.find_first import FindFirst
 from dace.libraries.standard.nodes.reduce import Reduce
 from dace.libraries.standard.nodes.scan import Scan
 from dace.sdfg import SDFG, nodes
 from dace.sdfg.state import SDFGState, SymbolResolver
 from dace.transformation import helpers as xfh
+
+
+def serial_on_loop_reentry(node: nodes.LibraryNode) -> bool:
+    """Whether a parallel schedule of ``node`` is serialized when an enclosing loop re-enters it. ``FindFirst`` opts
+    out: a lifted early exit's chunk loop re-enters the search once per chunk of work, which the fork amortizes as it
+    does a map's."""
+    return not isinstance(node, FindFirst)
 
 
 def libnode_work_is_below_break_even(node: nodes.LibraryNode, state: SDFGState) -> bool:
@@ -148,7 +156,7 @@ def libnode_is_sequential(node: nodes.LibraryNode, state: SDFGState, sdfg: SDFG)
             return True
     if libnode_domain_small(node, state):
         return True
-    return node.serial_on_loop_reentry and libnode_reads_data_segment(node, state)
+    return serial_on_loop_reentry(node) and libnode_reads_data_segment(node, state)
 
 
 def apply_cpu_library_parallelism(node: nodes.LibraryNode, state: SDFGState, sdfg: SDFG) -> bool:

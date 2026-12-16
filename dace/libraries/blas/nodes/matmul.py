@@ -6,7 +6,7 @@ from typing import Any
 
 import dace
 from dace import properties, symbolic
-from dace.libraries.blas.blas_helpers import collapsed_matrix, matrix_view, stepped_strides
+from dace.libraries.blas.blas_helpers import collapsed_matrix, folds_by_beta, matrix_view, stepped_strides
 
 
 def _matrix_subset_size(subset):
@@ -431,7 +431,7 @@ class MatMul(dace.sdfg.nodes.LibraryNode):
     )
 
     def folds_onto_output(self) -> bool:
-        return self.folds_by_beta(self.beta)
+        return folds_by_beta(self.beta)
 
     beta = properties.Property(
         allow_none=False,

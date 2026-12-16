@@ -42,6 +42,7 @@ import dataclasses
 
 import dace
 from dace import library, properties
+from dace.libraries.blas.blas_helpers import folds_by_beta
 from dace.libraries.tileops.expansions import ExpandTilePure
 from dace.libraries.tileops.lanes import (
     SEQUENTIAL,
@@ -79,7 +80,7 @@ class TileMMA(TileOp):
     )
 
     def folds_onto_output(self) -> bool:
-        return self.folds_by_beta(self.beta)
+        return folds_by_beta(self.beta)
 
     beta = properties.Property(
         allow_none=False,

@@ -468,10 +468,6 @@ class FindFirst(nodes.LibraryNode):
     #: which validates, then corrupts. Declared so an offloader keeps it where the expansion writes.
     host_connectors = frozenset({OUTPUT_CONNECTOR_NAME})
 
-    #: An enclosing loop is not a reason to search on one thread: a lifted early exit's chunk loop
-    #: re-enters the search once per chunk of work, which the fork amortizes as it does a map's.
-    serial_on_loop_reentry = False
-
     predicate = properties.Property(
         dtype=str,
         default="false",
