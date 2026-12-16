@@ -716,6 +716,9 @@ def canonicalize_memlet_trees_of_scope_node(
     modified_memlet = 0
     for outer_edge in outer_edges:
         outer_edge_connector = get_outer_edge_connector(outer_edge)
+        if outer_edge_connector is None:
+            # An empty Memlet (e.g., an ordering dependency) is not part of a Memlet tree.
+            continue
         if may_have_dynamic_map_range and (not outer_edge_connector.startswith(outer_prefix)):
             continue
         assert outer_edge_connector.startswith(outer_prefix)
