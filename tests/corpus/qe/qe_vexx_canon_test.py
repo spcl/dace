@@ -29,7 +29,7 @@ from dace.sdfg import nodes
 from dace.sdfg.state import LoopRegion
 from dace.transformation.passes.canonicalize.pipeline import canonicalize
 
-pytestmark = pytest.mark.long
+pytestmark = [pytest.mark.long, pytest.mark.llvm22]
 
 #: Maps and loops after canonicalization (measured 2026-12-07). ``MAP_COUNT`` is a ceiling, like ``UNKNOWN_BOUND``:
 #: dace-fortran 2.0.0a5 gives 139, the earlier frontend 136; a change may lower it, never raise it. Since the frontend
