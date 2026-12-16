@@ -557,13 +557,13 @@ class FactsAnalysis(SymbolResolver):
         point its proof covers, so a write does not kill it; a declared one holds on entry only. A per-entry premise
         (a sign or bound) translates through any nested SDFG read of its container; any other premise only through a
         whole one."""
-        from dace.transformation.passes.analysis.infer_premises import ELEMENTWISE_KINDS, SIGN_KINDS
+        from dace.transformation.passes.analysis.infer_premises import is_sign_premise
 
         sdfg = block.sdfg
         inferred = tuple(
             fact
             for fact in sdfg.data_assumptions(name)
-            if fact.source is symbolic.PremiseSource.INFERRED and fact.kind in SIGN_KINDS
+            if fact.source is symbolic.PremiseSource.INFERRED and is_sign_premise(fact)
         )
         if not self.reaches_entry_unwritten(block, name):
             found = list(inferred)
@@ -596,7 +596,7 @@ class FactsAnalysis(SymbolResolver):
             if not fact.names() <= inverse.keys() or fact.partners is not None:
                 continue
             if elementwise:
-                if fact.kind not in ELEMENTWISE_KINDS or fact.segments is not None:
+                if fact.kind is not symbolic.PremiseKind.BOUND or fact.segments is not None:
                     continue
                 if written and fact.source is not symbolic.PremiseSource.INFERRED:
                     continue

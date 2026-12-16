@@ -880,11 +880,7 @@ def table_term(values: tuple[int, ...]) -> Any:
 def element_range(fact: Any, sym_cache: dict[str, Any]) -> tuple[Any, Any] | None:
     """``(low, high)`` z3 bounds (``None`` for an open end) every element of the array of ``fact`` lies in, else None
     for a fact that is not a range."""
-    if fact.kind is symbolic.PremiseKind.NONNEGATIVE:
-        return required(z3).IntVal(0), None
-    if fact.kind is symbolic.PremiseKind.POSITIVE:
-        return required(z3).IntVal(1), None
-    if fact.kind is not symbolic.PremiseKind.BOUNDED:
+    if fact.kind is not symbolic.PremiseKind.BOUND:
         return None
     bounds = [
         None if b is None else _sympy_to_z3(symbolic.pystr_to_symbolic(str(b)), sym_cache, {})
@@ -892,7 +888,8 @@ def element_range(fact: Any, sym_cache: dict[str, Any]) -> tuple[Any, Any] | Non
     ]
     if any(b is not None and not required(z3).is_int(b) for b in bounds):
         return None
-    return bounds[0], bounds[1]
+    # An integer entry above a strict bound is at least one more
+    return (bounds[0] + 1 if fact.strict and bounds[0] is not None else bounds[0]), bounds[1]
 
 
 def declared_bound(bound: Any, sym_cache: dict[str, Any]) -> Any | None:
@@ -921,7 +918,7 @@ def declared_element_terms(facts: Any, array: Any, xs: list[Any], sym_cache: dic
                     for c in (bounds[0] is None or bounds[0] <= element, bounds[1] is None or element <= bounds[1])
                     if c is not True
                 ]
-        elif fact.kind is symbolic.PremiseKind.INJECTIVE:
+        elif fact.kind is symbolic.PremiseKind.DISTINCT and fact.group is symbolic.DistinctGroup.ALL:
             low, high = declared_bound(fact.lo, sym_cache), declared_bound(fact.hi, sym_cache)
             for x in xs:
                 element = z.Select(array, x)
@@ -933,13 +930,17 @@ def declared_element_terms(facts: Any, array: Any, xs: list[Any], sym_cache: dic
                 left, right = z.Select(array, a), z.Select(array, b)
                 spared = [] if fact.sentinel is None else [left == fact.sentinel]
                 terms.append(z.Or(a == b, left != right, *spared))
-        elif fact.kind is symbolic.PremiseKind.NONDECREASING:
-            low, high = declared_bound(fact.lo, sym_cache), declared_bound(fact.hi, sym_cache)
+        elif fact.kind is symbolic.PremiseKind.ORDER:
+            low, high, width = (declared_bound(b, sym_cache) for b in (fact.lo, fact.hi, fact.width))
+            if width is None:
+                return None
             for a, b in pairs:
                 for first, second in ((a, b), (b, a)):
                     inside = [c for c in (low is None or low <= first, high is None or second <= high) if c is not True]
                     terms.append(
-                        z.Implies(z.And(first <= second, *inside), z.Select(array, first) <= z.Select(array, second))
+                        z.Implies(
+                            z.And(first < second, *inside), z.Select(array, first) + width <= z.Select(array, second)
+                        )
                     )
         else:
             return None

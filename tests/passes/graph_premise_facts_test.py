@@ -64,7 +64,7 @@ def edge_laplacian(src: dace.int64[E], dst: dace.int64[E], w: dace.float64[E], x
 
 
 def unique_pairs(partner: str) -> symbolic.Premise:
-    return symbolic.Premise(symbolic.PremiseKind.UNIQUE_PAIRS, segments=partner)
+    return symbolic.Premise(symbolic.PremiseKind.DISTINCT, group=symbolic.DistinctGroup.COLOR, segments=partner)
 
 
 def test_unique_pairs_map_a_coo_scatter():
@@ -75,7 +75,7 @@ def test_unique_pairs_map_a_coo_scatter():
     ParallelizeLoops().apply_pass(sdfg, {})
     assert "k" not in loop_variables(sdfg)
     notes = [n.specialization_hint for n, parent in sdfg.all_nodes_recursive() if isinstance(n, dace.nodes.MapEntry)]
-    assert any("pairs (rows, cols) distinct (declared)" in (n or "") for n in notes)
+    assert any("rows injective within each color of cols (declared)" in (n or "") for n in notes)
     rows = np.array([0, 0, 1, 2, 2, 1], dtype=np.int64)
     cols = np.array([1, 2, 0, 0, 3, 3], dtype=np.int64)
     vals = np.arange(6, dtype=np.float64) + 1

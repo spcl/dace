@@ -2,6 +2,7 @@
 
 import numpy as np
 import pytest
+import sympy
 
 import dace
 from dace import symbolic
@@ -457,7 +458,7 @@ def test_nesting_a_subgraph_drops_the_facts_of_the_transients_it_moves():
     state.add_edge(tmp, None, second, "t", dace.Memlet("tmp[i]"))
     state.add_memlet_path(second, mx, state.add_write("B"), src_conn="b", memlet=dace.Memlet("B[i]"))
     sdfg._symbol_repo.add_data_fact(
-        "tmp", symbolic.Premise(symbolic.PremiseKind.NONNEGATIVE, source=symbolic.PremiseSource.INFERRED)
+        "tmp", symbolic.Premise(symbolic.PremiseKind.BOUND, sympy.Integer(0), source=symbolic.PremiseSource.INFERRED)
     )
     sdfg.validate()
 

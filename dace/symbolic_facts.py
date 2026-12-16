@@ -59,52 +59,32 @@ class Relation(NamedTuple):
 
 
 class PremiseKind(enum.Enum):
-    """A property of the contents of a one-dimensional container ``A``."""
+    """The form of a fact about the entries of a container ``A``."""
 
-    #: The entries other than ``sentinel`` are pairwise distinct and lie in ``[lo, hi]``; ``permutation(0..N-1)`` is
-    #: ``INJECTIVE`` with ``lo = 0``, ``hi = N - 1`` and no sentinel over an array of extent ``N``.
-    INJECTIVE = enum.auto()
-    #: ``A[x] <= A[y]`` for ``lo <= x <= y <= hi`` (CSR row pointers, prefix sums).
-    NONDECREASING = enum.auto()
-    #: Every entry is ``>= 0``.
-    NONNEGATIVE = enum.auto()
-    #: The entries are pairwise distinct within each segment ``[segments[r], segments[r + 1])`` (unique column
-    #: indices in every row of a CSR matrix whose row pointers are ``segments``).
-    SEGMENT_INJECTIVE = enum.auto()
-    #: Every entry lies in ``[lo, hi]``; a side that is None is open.
-    BOUNDED = enum.auto()
-    #: The entries are pairwise distinct among the positions where the container ``segments`` names (the coloring, of
-    #: the same extent, nonnegative) holds one value: a write index injective within each color class (FEM assembly).
-    COLOR_INJECTIVE = enum.auto()
+    #: Every entry lies in ``[lo, hi]``; a side that is None is open, and ``strict`` makes ``lo`` exclusive. ``lo = 0``
+    #: is nonnegative, with ``strict`` positive.
+    BOUND = enum.auto()
+    #: ``A[x] + width <= A[y]`` for ``lo <= x < y <= hi`` (an end that is None is the container's). Width 0 is
+    #: nondecreasing (CSR row pointers, prefix sums); a larger width makes the segments ``[A[x], A[x] + width)`` ascend
+    #: without overlap (box offsets of an owner-computes block scatter, a prefix sum of sizes >= ``width``).
+    ORDER = enum.auto()
+    #: The entries are pairwise distinct within the :class:`DistinctGroup` ``group``.
+    DISTINCT = enum.auto()
     #: One half of a valid level schedule, declared on two containers: on the row order ``Q`` with ``segments`` the
     #: level pointers ``P`` (level ``l`` holds the rows ``Q[P[l] .. P[l + 1]]``, none twice), and on the column
     #: indices ``J`` with ``segments`` the row pointers ``R`` of the CSR pattern it orders: every nonzero ``(i, j)``,
     #: ``j != i``, has ``level(j) < level(i)``.
     LEVEL_SCHEDULE = enum.auto()
-    #: Of a container of any rank: the entries are pairwise distinct within each row along the last axis
-    #: (``A[r, x] != A[r, y]`` for ``x != y``); two rows may share values (per-k-point G-to-grid maps).
-    ROW_INJECTIVE = enum.auto()
-    #: The segments ``[A[x], A[x] + width)`` for ``lo <= x <= hi`` ascend without overlap: ``A[x] + width <= A[y]``
-    #: for ``lo <= x < y <= hi`` (box offsets of an owner-computes block scatter, a prefix sum of sizes >= ``width``).
-    DISJOINT_SEGMENTS = enum.auto()
     #: Of a neighbour table ``A`` of shape ``(degree, *entities)``: slot ``k`` of entity ``e`` names an entity of the
     #: same set, ``A[k, e]`` (or ``(B[k, e], A[k, e])`` with ``segments`` naming the block table ``B`` of a blocked
     #: ``(blocks, nproma)`` set), and ``e`` lists ``f`` as often as ``f`` lists ``e`` (ICON's cell neighbours).
     SYMMETRIC_ADJACENCY = enum.auto()
-    #: Of a two-dimensional container: the entries are pairwise distinct within each column along the first axis
-    #: (``A[x, c] != A[y, c]`` for ``x != y``); two columns may share values (LULESH's per-corner node lists).
-    COLUMN_INJECTIVE = enum.auto()
     #: ``partners = (plus, minus)`` name two index arrays into a C-order grid of shape ``grid``: ``plus`` is
     #: injective, ``minus[i]`` is the grid point of ``-plus[i]`` (every axis negated modulo its extent), the images
     #: meet only where ``plus[i] == minus[i]``, and there every row of ``A`` (its last axis indexed by ``i``) is real.
     #: So scattering a row through ``plus`` and its conjugate through ``minus`` into a zeroed grid gives a
     #: conjugate-symmetric grid, whose inverse Fourier transform is real (QE's gamma-only ``psi``, ``nl``, ``nlm``).
     HERMITIAN = enum.auto()
-    #: Every entry is ``> 0``.
-    POSITIVE = enum.auto()
-    #: The pairs ``(A[x], B[x])``, ``B`` the container ``segments`` names, are pairwise distinct (a COO list after
-    #: ``sum_duplicates``, a mesh edge list): a store into ``C[A[x], B[x]]`` meets no other iteration's.
-    UNIQUE_PAIRS = enum.auto()
     #: Of a container of rank two or more: ``A[..., p, q] == A[..., q, p]`` (QE's pair index ``ijtoh``).
     SYMMETRIC_LAST_TWO_AXES = enum.auto()
     #: Along the last axis, within ``[lo, hi]``, the zero entries form a suffix: ``A[.., x] == 0`` implies
@@ -113,13 +93,34 @@ class PremiseKind(enum.Enum):
     ZERO_TAIL = enum.auto()
 
 
-#: The fields a premise of each kind cannot do without; the others default to the whole container or are unused.
-REQUIRED_FIELDS: dict[PremiseKind, tuple[str, ...]] = {
-    PremiseKind.SEGMENT_INJECTIVE: ("segments",),
-    PremiseKind.COLOR_INJECTIVE: ("segments",),
+class DistinctGroup(enum.Enum):
+    """Which entries of a container a ``DISTINCT`` premise keeps pairwise distinct."""
+
+    #: All entries other than ``sentinel``, which lie in ``[lo, hi]``; ``permutation(0..N-1)`` has ``lo = 0``,
+    #: ``hi = N - 1`` and no sentinel over an array of extent ``N``.
+    ALL = enum.auto()
+    #: Of a container of any rank: the entries of each row along the last axis (``A[r, x] != A[r, y]`` for
+    #: ``x != y``); two rows may share values (per-k-point G-to-grid maps).
+    ROW = enum.auto()
+    #: Of a two-dimensional container: the entries of each column along the first axis (``A[x, c] != A[y, c]`` for
+    #: ``x != y``); two columns may share values (LULESH's per-corner node lists).
+    COLUMN = enum.auto()
+    #: The entries within each segment ``[segments[r], segments[r + 1])`` (unique column indices in every row of a CSR
+    #: matrix whose row pointers are ``segments``).
+    SEGMENT = enum.auto()
+    #: The entries at the positions where the container ``segments`` names (the coloring, of the same extent) holds one
+    #: value: a write index injective within each color class (FEM assembly). With ``segments`` a second index array
+    #: the pairs ``(A[x], segments[x])`` are distinct (a COO list after ``sum_duplicates``, a mesh edge list): a store
+    #: into ``C[A[x], B[x]]`` meets no other iteration's.
+    COLOR = enum.auto()
+
+
+#: The fields a premise of each kind, or of each distinct group, cannot do without; the others default to the whole
+#: container or are unused.
+REQUIRED_FIELDS: dict[PremiseKind | DistinctGroup, tuple[str, ...]] = {
+    DistinctGroup.SEGMENT: ("segments",),
+    DistinctGroup.COLOR: ("segments",),
     PremiseKind.LEVEL_SCHEDULE: ("segments",),
-    PremiseKind.UNIQUE_PAIRS: ("segments",),
-    PremiseKind.DISJOINT_SEGMENTS: ("lo", "hi", "width"),
     PremiseKind.HERMITIAN: ("partners", "grid"),
 }
 
@@ -135,7 +136,8 @@ class PremiseSource(enum.Enum):
 @dataclasses.dataclass(frozen=True, slots=True)
 class Premise:
     """A fact about the contents of one container; ``lo``, ``hi``, ``width`` and ``grid`` are symbolic, ``segments``
-    and ``partners`` name containers."""
+    and ``partners`` name containers. An ``ORDER`` premise without ``width`` has width 0, a ``DISTINCT`` premise
+    without ``group`` the group ``ALL``."""
 
     kind: PremiseKind
     lo: sympy.Expr | None = None
@@ -145,8 +147,16 @@ class Premise:
     width: sympy.Expr | None = None
     partners: tuple[str, str] | None = None
     grid: tuple[sympy.Expr, ...] | None = None
+    strict: bool = False
+    group: DistinctGroup | None = None
     source: PremiseSource = dataclasses.field(default=PremiseSource.DECLARED, compare=False)
     origin: str = dataclasses.field(default="", compare=False)
+
+    def __post_init__(self) -> None:
+        if self.kind is PremiseKind.ORDER and self.width is None:
+            object.__setattr__(self, "width", sympy.Integer(0))
+        if self.kind is PremiseKind.DISTINCT and self.group is None:
+            object.__setattr__(self, "group", DistinctGroup.ALL)
 
     def replaced(self, mapping, renames: dict[str, str] | None = None) -> "Premise":
         """This fact with its bounds', width's and grid's symbols replaced, as ``symbolic.replace_symbols`` does, and
@@ -160,8 +170,8 @@ class Premise:
             else (names.get(self.partners[0], self.partners[0]), names.get(self.partners[1], self.partners[1]))
         )
         grid = None if self.grid is None else tuple(symbolic.replace_symbols(e, mapping) for e in self.grid)
-        return Premise(
-            self.kind, bound[0], bound[1], self.sentinel, segments, bound[2], partners, grid, self.source, self.origin
+        return dataclasses.replace(
+            self, lo=bound[0], hi=bound[1], segments=segments, width=bound[2], partners=partners, grid=grid
         )
 
     def names(self) -> set[str]:
@@ -170,7 +180,7 @@ class Premise:
         return {str(s) for b in exprs for s in b.free_symbols}
 
     def missing_fields(self) -> list[str]:
-        """The fields :data:`REQUIRED_FIELDS` asks of this premise's kind that it leaves unset."""
+        """The fields :data:`REQUIRED_FIELDS` asks of this premise's kind or group that it leaves unset."""
         values = {
             "lo": self.lo,
             "hi": self.hi,
@@ -179,58 +189,76 @@ class Premise:
             "partners": self.partners,
             "grid": self.grid,
         }
-        return [name for name in REQUIRED_FIELDS.get(self.kind, ()) if values[name] is None]
+        form = self.group if self.kind is PremiseKind.DISTINCT else self.kind
+        return [name for name in REQUIRED_FIELDS.get(form, ()) if values[name] is None]
 
     def containers(self) -> list[str]:
         """The other containers this fact names."""
         return ([self.segments] if self.segments is not None else []) + list(self.partners or ())
 
+    def is_distinct(self, group: DistinctGroup) -> bool:
+        """Whether this is a ``DISTINCT`` premise of ``group``."""
+        return self.kind is PremiseKind.DISTINCT and self.group is group
+
+    def is_nonnegative(self) -> bool:
+        """Whether this says every entry is ``>= 0``: a ``BOUND`` from a nonnegative number."""
+        return self.kind is PremiseKind.BOUND and self.lo is not None and self.lo.is_number and self.lo >= 0
+
+    def any_rank(self) -> bool:
+        """Whether the fact is stated for a container of any rank, not only a one-dimensional one."""
+        if self.kind is PremiseKind.DISTINCT:
+            return self.group in (DistinctGroup.ROW, DistinctGroup.COLUMN)
+        return self.kind in (
+            PremiseKind.BOUND,
+            PremiseKind.SYMMETRIC_ADJACENCY,
+            PremiseKind.HERMITIAN,
+            PremiseKind.ZERO_TAIL,
+        )
+
     def text(self, array: str) -> str:
-        if self.kind is PremiseKind.INJECTIVE:
+        if self.kind is PremiseKind.BOUND:
+            if self.lo == 0 and self.hi is None:
+                return f"{array} positive" if self.strict else f"{array} nonnegative"
+            opening = "(" if self.strict or self.lo is None else "["
+            closing = ")" if self.hi is None else "]"
+            return f"{array} in {opening}{'-oo' if self.lo is None else self.lo}, {'oo' if self.hi is None else self.hi}{closing}"
+        if self.kind is PremiseKind.ORDER:
+            if self.width == 0:
+                return f"{array} nondecreasing on [{self.lo}, {self.hi}]"
+            return f"{array} starts ascending disjoint segments of width {self.width} on [{self.lo}, {self.hi}]"
+        if self.kind is PremiseKind.DISTINCT:
+            if self.group is DistinctGroup.ROW:
+                return f"{array} injective within each row"
+            if self.group is DistinctGroup.COLUMN:
+                return f"{array} injective within each column"
+            if self.group is DistinctGroup.SEGMENT:
+                return f"{array} injective within each segment of {self.segments}"
+            if self.group is DistinctGroup.COLOR:
+                return f"{array} injective within each color of {self.segments}"
             values = f" with values in [{self.lo}, {self.hi}]" if self.lo is not None else ""
             off = f" apart from {self.sentinel}" if self.sentinel is not None else ""
             return f"{array} injective{off}{values}"
-        if self.kind is PremiseKind.NONDECREASING:
-            return f"{array} nondecreasing on [{self.lo}, {self.hi}]"
-        if self.kind is PremiseKind.SEGMENT_INJECTIVE:
-            return f"{array} injective within each segment of {self.segments}"
-        if self.kind is PremiseKind.COLOR_INJECTIVE:
-            return f"{array} injective within each color of {self.segments}"
         if self.kind is PremiseKind.LEVEL_SCHEDULE:
             return f"{array} level-scheduled with {self.segments}"
-        if self.kind is PremiseKind.ROW_INJECTIVE:
-            return f"{array} injective within each row"
-        if self.kind is PremiseKind.DISJOINT_SEGMENTS:
-            return f"{array} starts ascending disjoint segments of width {self.width} on [{self.lo}, {self.hi}]"
         if self.kind is PremiseKind.SYMMETRIC_ADJACENCY:
             blocks = f" with blocks {self.segments}" if self.segments is not None else ""
             return f"{array} a symmetric adjacency{blocks}"
-        if self.kind is PremiseKind.COLUMN_INJECTIVE:
-            return f"{array} injective within each column"
         if self.kind is PremiseKind.HERMITIAN and self.partners is not None:
             plus, minus = self.partners
             return f"{array} conjugate-symmetric through {plus} (G) and {minus} (-G) on the grid {self.grid}"
-        if self.kind is PremiseKind.UNIQUE_PAIRS:
-            return f"pairs ({array}, {self.segments}) distinct"
         if self.kind is PremiseKind.SYMMETRIC_LAST_TWO_AXES:
             return f"{array} symmetric in its last two axes"
-        if self.kind is PremiseKind.BOUNDED:
-            return f"{array} in [{'-oo' if self.lo is None else self.lo}, {'oo' if self.hi is None else self.hi}]"
-        if self.kind is PremiseKind.POSITIVE:
-            return f"{array} positive"
-        if self.kind is PremiseKind.ZERO_TAIL:
-            return f"{array} zero from its first zero on, on [{self.lo}, {self.hi}] of its last axis"
-        return f"{array} nonnegative"
+        return f"{array} zero from its first zero on, on [{self.lo}, {self.hi}] of its last axis"
 
 
 def permutation(lo: sympy.Expr, hi: sympy.Expr) -> Premise:
     """``permutation(lo..hi)``: every value in ``[lo, hi]`` once (over an array of extent ``hi - lo + 1``)."""
-    return Premise(PremiseKind.INJECTIVE, sympy.sympify(lo), sympy.sympify(hi))
+    return Premise(PremiseKind.DISTINCT, sympy.sympify(lo), sympy.sympify(hi))
 
 
 def disjoint_segments(lo: sympy.Expr, hi: sympy.Expr, width: sympy.Expr) -> Premise:
     """``A[x] + width <= A[y]`` for ``lo <= x < y <= hi``: the segments ``[A[x], A[x] + width)`` ascend disjoint."""
-    return Premise(PremiseKind.DISJOINT_SEGMENTS, sympy.sympify(lo), sympy.sympify(hi), width=sympy.sympify(width))
+    return Premise(PremiseKind.ORDER, sympy.sympify(lo), sympy.sympify(hi), width=sympy.sympify(width))
 
 
 class Truth(enum.Enum):

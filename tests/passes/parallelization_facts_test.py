@@ -5,6 +5,7 @@ with the fact; each negative removes one premise."""
 
 import numpy as np
 import pytest
+import sympy
 
 import dace
 from dace import symbolic
@@ -129,7 +130,7 @@ def test_a_fact_about_an_index_array_the_loop_rewrites_is_not_assumed():
 def test_break_anti_dependence_snapshots_a_read_ahead_only_under_a_nonnegative_index(declared):
     sdfg = read_ahead_through_index.to_sdfg(simplify=True)
     if declared:
-        sdfg.add_data_assumption("idx", Premise(PremiseKind.NONNEGATIVE))
+        sdfg.add_data_assumption("idx", Premise(PremiseKind.BOUND, sympy.Integer(0)))
     renamed = BreakAntiDependence().apply_pass(sdfg, {})
     assert (renamed == 1) is declared, "a[i + 1 + idx[i]] reads ahead only when idx >= 0"
     if not declared:

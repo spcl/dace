@@ -3,14 +3,14 @@
 
 A fact is a property of an array's contents at one program point:
 
-* ``INJECTIVE``: the entries other than ``sentinel`` are pairwise distinct, each within ``[lo, hi]``
-  (a permutation, the output of a counting-sort scatter);
-* ``NONDECREASING``: ``A[x] <= A[y]`` for ``lo <= x <= y <= hi`` (a prefix sum, CSR row pointers);
-* ``NONNEGATIVE``: every entry is ``>= 0``;
-* ``BOUNDED``: every entry lies in ``[lo, hi]`` (an index array every store into which is in range);
-* ``ROW_INJECTIVE``: the entries of each row along the last axis are pairwise distinct (declared only);
-* ``COLUMN_INJECTIVE``: the entries of each column along the first axis are pairwise distinct (declared or checked);
-* ``DISJOINT_SEGMENTS``: ``A[x] + width <= A[y]`` for ``lo <= x < y <= hi`` (box offsets, a prefix sum of sizes);
+* ``DISTINCT``, group ``ALL``: the entries other than ``sentinel`` are pairwise distinct, each within ``[lo, hi]``
+  (a permutation, the output of a counting-sort scatter); group ``ROW``: the entries of each row along the last axis
+  are pairwise distinct (declared only); group ``COLUMN``: the entries of each column along the first axis are
+  pairwise distinct (declared or checked);
+* ``ORDER``: ``A[x] + width <= A[y]`` for ``lo <= x < y <= hi``: nondecreasing at width 0 (a prefix sum, CSR row
+  pointers), disjoint segments at a larger width (box offsets, a prefix sum of sizes);
+* ``BOUND``: every entry lies in ``[lo, hi]`` (an index array every store into which is in range); ``lo = 0`` is
+  nonnegative;
 * ``ZERO_TAIL``: along the last axis the zero entries form a suffix (band occupations that end in exact zeros).
 
 Facts are derived from the producer blocks preceding the reading loop (:func:`facts_at`), and enter the
@@ -46,7 +46,7 @@ from dace.sdfg.state import (
     is_written,
 )
 from dace.sdfg.tasklet_utils import tasklet_assignment
-from dace.symbolic import as_expr
+from dace.symbolic import DistinctGroup, as_expr
 from dace.transformation.passes.analysis import canon_stats, loop_analysis, smt_dependence
 from dace.transformation.passes.analysis.analysis import covers_full_extent
 from dace.transformation.passes.analysis.loop_analysis import enclosing_loops
@@ -344,7 +344,7 @@ def scatter_store(block: ControlFlowBlock, name: str) -> Store | None:
 
 
 def injective_fact(chain: list[ControlFlowBlock], name: str, desc: dt.Data) -> symbolic.Premise | None:
-    """``INJECTIVE`` from the nearest writers of ``name``: a scatter after a constant fill.
+    """``DISTINCT`` from the nearest writers of ``name``: a scatter after a constant fill.
 
     Each surviving non-sentinel entry was stored by a distinct iteration, since every iteration stores at most one
     entry and the value names its iteration; overwrites only drop values. The solver proves that the value is
@@ -363,7 +363,7 @@ def injective_fact(chain: list[ControlFlowBlock], name: str, desc: dt.Data) -> s
         return None
     lo, hi = value_range(store.value, store.itervar, start, end)
     origin = f"scatter {writers[0].label} after fill {writers[1].label}"
-    return symbolic.Premise(FactKind.INJECTIVE, lo, hi, sentinel, source=symbolic.PremiseSource.INFERRED, origin=origin)
+    return symbolic.Premise(FactKind.DISTINCT, lo, hi, sentinel, source=symbolic.PremiseSource.INFERRED, origin=origin)
 
 
 def writer_chain(block: ControlFlowBlock, name: str) -> list[ControlFlowBlock]:
@@ -424,16 +424,16 @@ def row_copy_source(block: ControlFlowBlock, name: str, desc: dt.Data) -> str | 
 
 
 def row_copy_fact(block: ControlFlowBlock, name: str, desc: dt.Data) -> symbolic.Premise | None:
-    """``INJECTIVE`` of ``name`` on entry to ``block`` when it is a whole copy of one row (:func:`row_copy_source`) of
-    a container declared ``ROW_INJECTIVE``."""
+    """``DISTINCT`` of ``name`` on entry to ``block`` when it is a whole copy of one row (:func:`row_copy_source`) of
+    a container declared ``DISTINCT`` by row."""
     source = row_copy_source(block, name, desc)
     writer = next((b for b in writer_chain(block, name) if writes(b, name)), None)
     if source is None or writer is None:
         return None
-    if not any(f.kind is FactKind.ROW_INJECTIVE for f in declared_facts(writer, source)):
+    if not any(f.is_distinct(symbolic.DistinctGroup.ROW) for f in declared_facts(writer, source)):
         return None
     return symbolic.Premise(
-        FactKind.INJECTIVE, source=symbolic.PremiseSource.INFERRED, origin=f"copy {writer.label} of one row of {source}"
+        FactKind.DISTINCT, source=symbolic.PremiseSource.INFERRED, origin=f"copy {writer.label} of one row of {source}"
     )
 
 
@@ -569,7 +569,7 @@ def only_grows(loop: LoopRegion, acc: str, nonneg: set[str]) -> bool:
 
 
 def scan_fact(state: SDFGState, name: str, nonneg: set[str]) -> symbolic.Premise | None:
-    """``NONDECREASING`` over the elements a prefix ``Scan``, ``state``'s one store into ``name``, writes: a running
+    """nondecreasing ``ORDER`` over the elements a prefix ``Scan``, ``state``'s one store into ``name``, writes: a running
     maximum, or a running sum of nonnegative values (a seed or an exclusive scan's identity only shifts it)."""
     edges = write_edges(state, name)
     if len(edges) != 1 or not isinstance(edges[0][1].src, Scan):
@@ -581,7 +581,7 @@ def scan_fact(state: SDFGState, name: str, nonneg: set[str]) -> symbolic.Premise
     if node.op is ScanOp.SUM:
         inputs = [e.data.data for e in state.in_edges(node) if e.dst_conn == Scan.INPUT_CONNECTOR_NAME]
         if len(inputs) != 1 or not (
-            inputs[0] in nonneg or any(f.kind is FactKind.NONNEGATIVE for f in declared_facts(state, inputs[0]))
+            inputs[0] in nonneg or any(f.is_nonnegative() for f in declared_facts(state, inputs[0]))
         ):
             return None
     elif node.op is not ScanOp.MAX:
@@ -590,7 +590,7 @@ def scan_fact(state: SDFGState, name: str, nonneg: set[str]) -> symbolic.Premise
     if subset.dims() != 1 or subset[0][2] != 1:
         return None
     return symbolic.Premise(
-        FactKind.NONDECREASING,
+        FactKind.ORDER,
         subset[0][0],
         subset[0][1],
         source=symbolic.PremiseSource.INFERRED,
@@ -716,7 +716,7 @@ def scan_total(state: SDFGState, name: str, nonneg: set[str]) -> str | None:
 def copied_nondecreasing(
     chain: list[ControlFlowBlock], copy: SDFGState, tail: SDFGState | None, name: str, nonneg: set[str]
 ) -> symbolic.Premise | None:
-    """``NONDECREASING`` of ``name`` from ``copy``, a state copying a nondecreasing range of another container into
+    """nondecreasing ``ORDER`` of ``name`` from ``copy``, a state copying a nondecreasing range of another container into
     it (:func:`copy_store`), optionally followed by ``tail``, one store of that container's prefix-sum total right
     after the copied range (:func:`scan_total`): CSR row pointers built from an exclusive scan and its total."""
     found = copy_store(copy, name)
@@ -729,7 +729,7 @@ def copied_nondecreasing(
         return None
     origin = f"copy {copy.label} of {fact.origin}"
     if tail is None:
-        return symbolic.Premise(FactKind.NONDECREASING, lo, hi, source=symbolic.PremiseSource.INFERRED, origin=origin)
+        return symbolic.Premise(FactKind.ORDER, lo, hi, source=symbolic.PremiseSource.INFERRED, origin=origin)
     scans = [b for b in rest if writes(b, source)]
     total = scan_total(scans[0], source, nonneg) if isinstance(scans[0], SDFGState) else None
     edges = write_edges(tail, name)
@@ -752,7 +752,7 @@ def copied_nondecreasing(
     if any(writes(b, total) for b in between):
         return None
     return symbolic.Premise(
-        FactKind.NONDECREASING,
+        FactKind.ORDER,
         lo,
         hi + 1,
         source=symbolic.PremiseSource.INFERRED,
@@ -763,7 +763,7 @@ def copied_nondecreasing(
 def nondecreasing_fact(
     chain: list[ControlFlowBlock], name: str, desc: dt.Data, nonneg: set[str]
 ) -> symbolic.Premise | None:
-    """``NONDECREASING`` from the nearest writers of ``name``: a prefix ``Scan`` (:func:`scan_fact`), a copy of a
+    """nondecreasing ``ORDER`` from the nearest writers of ``name``: a prefix ``Scan`` (:func:`scan_fact`), a copy of a
     nondecreasing range (:func:`copied_nondecreasing`), or a running-sum loop storing the sum at ``i + b`` on every
     iteration, optionally followed by one store of the final sum at ``end + b + 1``."""
     if len(desc.shape) != 1:
@@ -816,11 +816,11 @@ def nondecreasing_fact(
             return None
         hi = hi + 1
         origin += f" and its total in {tail.label}"
-    return symbolic.Premise(FactKind.NONDECREASING, lo, hi, source=symbolic.PremiseSource.INFERRED, origin=origin)
+    return symbolic.Premise(FactKind.ORDER, lo, hi, source=symbolic.PremiseSource.INFERRED, origin=origin)
 
 
 def segments_fact(chain: list[ControlFlowBlock], name: str, desc: dt.Data) -> symbolic.Premise | None:
-    """``DISJOINT_SEGMENTS`` of width ``w`` from the nearest writer of ``name`` in ``chain``, a loop or map that stores
+    """disjoint-segments ``ORDER`` of width ``w`` from the nearest writer of ``name`` in ``chain``, a loop or map that stores
     at ``i + b`` once per iteration the cumulative sum of a width ``w >= 0`` it does not change: its closed form
     ``w * i + c``, or a running sum the iteration adds ``w`` to once (``offs[i] = pos; pos = pos + w``)."""
     writers = [b for b in chain if writes(b, name)]
@@ -871,7 +871,7 @@ def segments_fact(chain: list[ControlFlowBlock], name: str, desc: dt.Data) -> sy
         return None
     start, end = store.bounds[:2]
     return symbolic.Premise(
-        FactKind.DISJOINT_SEGMENTS,
+        FactKind.ORDER,
         start + offset,
         end + offset,
         width=width,
@@ -881,7 +881,7 @@ def segments_fact(chain: list[ControlFlowBlock], name: str, desc: dt.Data) -> sy
 
 
 def checked_fact(block: ControlFlowBlock, name: str) -> symbolic.Premise | None:
-    """The ``DISJOINT_SEGMENTS`` fact of ``name`` a segment check establishes where ``block`` runs (the check
+    """The disjoint-segments ``ORDER`` fact of ``name`` a segment check establishes where ``block`` runs (the check
     the ``VersionUnder*Premises`` passes emit): ``block`` lies in the branch a conditional takes on the check's flag, and
     neither the conditional nor anything between the check and it writes ``name``."""
     current = block
@@ -928,7 +928,7 @@ def flag_fact(conditional: ConditionalBlock, condition: str, name: str) -> symbo
         lo, hi = bounds
         width_expr = symbolic.pystr_to_symbolic(width)
         return symbolic.Premise(
-            FactKind.DISJOINT_SEGMENTS,
+            FactKind.ORDER,
             lo,
             hi,
             width=width_expr,
@@ -1256,7 +1256,7 @@ def widest(bounds: list[Any], upper: bool, facts: symbolic.Facts) -> Any | None:
 
 
 def bounded_facts(sdfg: SDFG) -> dict[str, symbolic.Premise]:
-    """``BOUNDED`` of each one-dimensional integer transient of ``sdfg`` every store into which is bounded
+    """``BOUND`` of each one-dimensional integer transient of ``sdfg`` every store into which is bounded
     (:func:`store_bounds`): over the smallest of their lower bounds and the largest of their upper bounds, if the
     SDFG's facts order them. Holds for every value the program stores, so at every point. Derived in one walk over
     the SDFG's states, for the span of one :func:`facts_at` caller, as :func:`nonnegative_containers` is."""
@@ -1285,7 +1285,7 @@ def bounded_facts(sdfg: SDFG) -> dict[str, symbolic.Premise]:
         lo, hi = widest([b[0] for b in bounds], False, facts), widest([b[1] for b in bounds], True, facts)
         if lo is not None and hi is not None:
             found[name] = symbolic.Premise(
-                FactKind.BOUNDED, lo, hi, source=symbolic.PremiseSource.INFERRED, origin="every store is bounded"
+                FactKind.BOUND, lo, hi, source=symbolic.PremiseSource.INFERRED, origin="every store is bounded"
             )
     return found
 
@@ -1317,7 +1317,8 @@ def facts_at(
         elif nonneg is not None and name in nonneg:
             found.append(
                 symbolic.Premise(
-                    FactKind.NONNEGATIVE,
+                    FactKind.BOUND,
+                    sympy.Integer(0),
                     source=symbolic.PremiseSource.INFERRED,
                     origin="every store is nonnegative",
                 )
@@ -1633,7 +1634,7 @@ def conflict_free_under_facts(
 
 
 def segment_hypotheses(sdfg: SDFG, loop: LoopRegion, name: str) -> list[Fact]:
-    """The ``DISJOINT_SEGMENTS`` facts that would make the stores of ``loop`` into ``name`` own a segment each, each
+    """The disjoint-segments ``ORDER`` facts that would make the stores of ``loop`` into ``name`` own a segment each, each
     with the table it holds of: for a store box ``[T[e] + a, T[e] + b]`` of an iteration, with ``T`` a one-dimensional
     container the loop does not write, segments of width ``b + 1`` over all of ``T``
     (``fv[box_offsets[l] : box_offsets[l] + ppb] += ...``). A width that varies with the iteration, or a point store,
@@ -1666,7 +1667,7 @@ def segment_hypotheses(sdfg: SDFG, loop: LoopRegion, name: str) -> list[Fact]:
                     fact = (
                         table,
                         symbolic.Premise(
-                            FactKind.DISJOINT_SEGMENTS,
+                            FactKind.ORDER,
                             zero,
                             last,
                             width=width,
@@ -1698,13 +1699,13 @@ def fact_axioms(facts: Iterable[Fact], arrays: dict[str, Any], terms: list[Any],
         if any(b is not None and not z.is_int(b) for b in bound):
             continue
         lo, hi, width = bound
-        if fact.kind is FactKind.ROW_INJECTIVE:
+        if fact.is_distinct(DistinctGroup.ROW):
             axioms += row_injective_axioms(array, terms)
             continue
-        if fact.kind is FactKind.COLUMN_INJECTIVE:
+        if fact.is_distinct(DistinctGroup.COLUMN):
             axioms += column_injective_axioms(array, terms)
             continue
-        if fact.kind is FactKind.SEGMENT_INJECTIVE:
+        if fact.is_distinct(DistinctGroup.SEGMENT):
             if fact.segments not in reads:
                 continue
             seg = z.Array(fact.segments, z.IntSort(), z.IntSort())
@@ -1717,7 +1718,7 @@ def fact_axioms(facts: Iterable[Fact], arrays: dict[str, Any], terms: list[Any],
                         inside = z.And(seg[r] <= x, x < seg[r + 1], seg[r] <= y, y < seg[r + 1])
                         axioms.append(z.Implies(z.And(x != y, inside), arr[x] != arr[y]))
             continue
-        if fact.kind is FactKind.UNIQUE_PAIRS:
+        if fact.is_distinct(DistinctGroup.COLOR):
             if fact.segments not in reads:
                 continue
             other = z.Array(fact.segments, z.IntSort(), z.IntSort())
@@ -1732,24 +1733,22 @@ def fact_axioms(facts: Iterable[Fact], arrays: dict[str, Any], terms: list[Any],
             continue
         for x in idx:
             ax = arr[x]
-            if fact.kind is FactKind.NONNEGATIVE:
-                axioms.append(ax >= 0)
-            elif fact.kind is FactKind.BOUNDED:
-                axioms += [c for c in (lo is None or lo <= ax, hi is None or ax <= hi) if c is not True]
-            elif fact.kind is FactKind.INJECTIVE and lo is not None:
+            if fact.kind is FactKind.BOUND:
+                above = None if lo is None else (lo < ax if fact.strict else lo <= ax)
+                axioms += [c for c in (above is None or above, hi is None or ax <= hi) if c is not True]
+            elif fact.is_distinct(DistinctGroup.ALL) and lo is not None:
                 inside = z.And(lo <= ax, ax <= hi)
                 axioms.append(inside if fact.sentinel is None else z.Or(ax == fact.sentinel, inside))
             for y in idx:
                 if x is y:
                     continue
                 ay = arr[y]
-                if fact.kind is FactKind.INJECTIVE:
+                if fact.is_distinct(DistinctGroup.ALL):
                     premise = x != y if fact.sentinel is None else z.And(x != y, ax != fact.sentinel)
                     axioms.append(z.Implies(premise, ax != ay))
-                elif fact.kind is FactKind.NONDECREASING:
-                    axioms.append(z.Implies(z.And(lo <= x, x <= y, y <= hi), ax <= ay))
-                elif fact.kind is FactKind.DISJOINT_SEGMENTS and width is not None:
-                    axioms.append(z.Implies(z.And(lo <= x, x < y, y <= hi), ax + width <= ay))
+                elif fact.kind is FactKind.ORDER:
+                    ordered = [x < y] + [c for c in (lo is None or lo <= x, hi is None or y <= hi) if c is not True]
+                    axioms.append(z.Implies(z.And(*ordered), ax + width <= ay))
     return axioms
 
 

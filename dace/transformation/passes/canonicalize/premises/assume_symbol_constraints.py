@@ -48,7 +48,7 @@ def declare_nonnegative_symbols(sdfg: SDFG, names: Iterable[str]) -> None:
             name in root.arrays and not root.arrays[name].transient and root.arrays[name].dtype in SIGNED_INTEGER_DTYPES
         ):
             # A scalar promoted to a symbol later carries the fact on (ScalarToSymbolPromotion)
-            root.add_data_assumption(name, symbolic.Premise(symbolic.PremiseKind.NONNEGATIVE))
+            root.add_data_assumption(name, symbolic.Premise(symbolic.PremiseKind.BOUND, sympy.Integer(0)))
 
 
 def sized_symbols(sdfg: SDFG) -> list[sympy.Symbol]:

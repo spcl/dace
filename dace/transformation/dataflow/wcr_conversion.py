@@ -129,7 +129,7 @@ def outer_maps_vary_index(
 
 def index_loaded_injectively(sdfg: SDFG, write_subset, outer_params: set) -> bool:
     """Whether a dimension of ``write_subset`` is a symbol ``sdfg`` loads once per call, on an unconditional edge of its
-    top level, from ``X[e]``: ``X`` holds pairwise distinct entries by an ``INJECTIVE`` fact without sentinel and is not
+    top level, from ``X[e]``: ``X`` holds pairwise distinct entries by an ``ALL`` ``DISTINCT`` fact without sentinel and is not
     written in ``sdfg``, and ``e`` is one to one in every map parameter of ``outer_params``. Distinct outer iterations
     then write distinct elements (``out[perm[i]] += v`` over a declared permutation)."""
     # Avoid an import loop: the vectorization package imports this module.
@@ -172,8 +172,8 @@ def index_loaded_injectively(sdfg: SDFG, write_subset, outer_params: set) -> boo
 def owns_segment(sdfg: SDFG, write_subset, params: set[str], ranges: Sequence[tuple[str, Any, Any]]) -> bool:
     """Whether a dimension of ``write_subset`` is ``s + r`` with ``s`` loaded once per call, on an unconditional edge
     of ``sdfg``'s top level, from ``T[e]``: ``T`` is not written and its segments of width ``W`` are disjoint (a
-    ``DISJOINT_SEGMENTS`` fact over all of ``T``), ``e`` is one to one in the parameters of ``params`` it names, ``r``
-    one to one in the others, and ``0 <= r < W`` over ``ranges``; or ``T`` is ``NONDECREASING`` over all of it and
+    disjoint-segments ``ORDER`` fact over all of ``T``), ``e`` is one to one in the parameters of ``params`` it names, ``r``
+    one to one in the others, and ``0 <= r < W`` over ``ranges``; or ``T`` is nondecreasing ``ORDER`` over all of it and
     ``0 <= r < T[e + 1] - T[e]``, ``T[e + 1]`` loaded the same way (a ragged row of offsets). Two iterations then write distinct elements: in
     distinct segments, or at distinct offsets of one (lavaMD's ``fv[box_offsets[l] + j] += v``, ``j < ppb``)."""
     # Avoid an import loop: the vectorization package imports this module, and the facts reach the canonicalization.
@@ -206,9 +206,9 @@ def owns_segment(sdfg: SDFG, write_subset, params: set[str], ranges: Sequence[tu
                 continue
             facts = SymbolResolver().facts_at(block)
             for fact in array_facts.facts_at(owner, block, [array]):
-                if fact.kind is array_facts.FactKind.DISJOINT_SEGMENTS and fact.width is not None:
+                if fact.kind is array_facts.FactKind.ORDER and fact.width != 0:
                     width = fact.width
-                elif fact.kind is array_facts.FactKind.NONDECREASING:
+                elif fact.kind is array_facts.FactKind.ORDER:
                     # A ragged segment ``[T[e], T[e + 1])``: ``r`` stays below ``T[e + 1] - T[e]``
                     width = next_segment_start(sdfg, high, owner, array, index)
                     if width is None:
@@ -319,7 +319,7 @@ def enclosing_map_ranges(sdfg: SDFG, state: SDFGState, node: nodes.Node) -> list
 
 def column_entry_injective(sdfg: SDFG, edge, load: symbolic.Subscript, params: set[str]) -> bool:
     """Whether ``load``, bound on ``edge``, reads ``X[r, c]`` of an input ``X`` that holds distinct entries in each
-    column (``COLUMN_INJECTIVE``), ``r`` one to one in the map parameters ``params`` and ``c`` fixed while they vary,
+    column (a ``DISTINCT`` fact by column), ``r`` one to one in the map parameters ``params`` and ``c`` fixed while they vary,
     read here or through a connector binding one such element of the caller's ``X``: distinct outer iterations load
     distinct entries of one column (one corner of LULESH's ``nodelist``)."""
     array = str(load.args[0])
@@ -371,7 +371,7 @@ def column_injective(sdfg: SDFG, block, name: str) -> bool:
     # Avoid an import loop: the facts reach the canonicalization.
     from dace.transformation.passes.analysis import array_facts
 
-    return any(f.kind is array_facts.FactKind.COLUMN_INJECTIVE for f in array_facts.facts_at(sdfg, block, [name]))
+    return any(f.is_distinct(symbolic.DistinctGroup.COLUMN) for f in array_facts.facts_at(sdfg, block, [name]))
 
 
 def injective_entries(sdfg: SDFG, block, name: str) -> bool:
@@ -380,7 +380,7 @@ def injective_entries(sdfg: SDFG, block, name: str) -> bool:
     from dace.transformation.passes.analysis import array_facts
 
     return any(
-        f.kind is array_facts.FactKind.INJECTIVE and f.sentinel is None
+        f.is_distinct(symbolic.DistinctGroup.ALL) and f.sentinel is None
         for f in array_facts.facts_at(sdfg, block, [name])
     )
 

@@ -6,6 +6,7 @@ from typing import Any
 
 import numpy as np
 import pytest
+import sympy
 
 import dace
 from dace import SDFG, SDFGState
@@ -4820,7 +4821,7 @@ def test_exclusive_fusion_purges_removed_intermediate_data_facts() -> None:
             out[i] = t[i] + 1.0
 
     sdfg = chain_with_fact.to_sdfg(simplify=True)
-    sdfg.symbol_repo.add_data_fact("t", Premise(PremiseKind.NONNEGATIVE, source=PremiseSource.INFERRED))
+    sdfg.symbol_repo.add_data_fact("t", Premise(PremiseKind.BOUND, sympy.Integer(0), source=PremiseSource.INFERRED))
     sdfg.validate()
     assert sdfg.apply_transformations_repeated(MapFusionVertical) == 1
     assert "t" not in sdfg.arrays

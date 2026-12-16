@@ -2,9 +2,9 @@
 """Give each thread of a kernel the elements it accumulates into, so the accumulation needs no atomic.
 
 A kernel over ``(nt, na, ig)`` accumulating ``rhoc[nl[ig]] += aux2(na, ig)`` (QE ``addusxx_g``, ``nl`` declared
-``INJECTIVE``) updates each element of ``rhoc`` from every ``(nt, na)``: one device atomic per update. When every
+``DISTINCT``) updates each element of ``rhoc`` from every ``(nt, na)``: one device atomic per update. When every
 write-conflict-resolved output of a kernel is owned by the same of its axes (:mod:`~dace.transformation.passes.
-analysis.owner_axes`: the write index is affine in them, or loaded through an ``INJECTIVE`` array without sentinel) and
+analysis.owner_axes`: the write index is affine in them, or loaded through an ``DISTINCT`` array without sentinel) and
 the others are reduced, the owner axes stay the kernel's threads and the reduced ones become a ``Sequential`` loop
 each thread walks, the CPU's split (:func:`~dace.transformation.passes.split_reduced_axes.split_off_reduced_axes`):
 a fixed target element accumulates in a register, and every update is a plain read-modify-write.

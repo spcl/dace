@@ -433,7 +433,7 @@ def build_guard_states(
 
 def insert_row_injective_guard(sdfg: SDFG, source: str) -> str:
     """Check once, at ``sdfg``'s entry, that each row of the two-dimensional integer input ``source``, which nothing
-    writes, holds pairwise distinct entries (``ROW_INJECTIVE``): one ``ScatterConflictCheck`` per row, O(rows * cols)
+    writes, holds pairwise distinct entries (``DISTINCT`` by row): one ``ScatterConflictCheck`` per row, O(rows * cols)
     in all. A scatter through a whole copy of any one row is then conflict-free. Returns the symbol counting the rows
     that hold a value twice, bound on the guard's exit; a second call for ``source`` returns the same symbol."""
     total = f"__row_guard_dups_{source}"

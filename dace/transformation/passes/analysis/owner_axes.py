@@ -2,7 +2,7 @@
 """Which axes of a map own the elements its write-conflict-resolved outputs update, and which ones it reduces.
 
 A map accumulating into elements that only some of its axes name (tsvc ``s176``'s ``a[i] += b[...] * c[j]``, QE
-``addusxx_g``'s ``rhoc[nl[ig]] += aux[na, ig]`` with ``nl`` declared ``INJECTIVE``) updates each element from every
+``addusxx_g``'s ``rhoc[nl[ig]] += aux[na, ig]`` with ``nl`` declared ``DISTINCT``) updates each element from every
 iteration of the other axes. Walked with the owner axes outside and the reduced ones in order inside, one iteration of
 the owner axes updates its elements alone, so no update needs an atomic. The CPU shares the owner axes out over the
 OpenMP team (:mod:`~dace.transformation.passes.cpu_specialization.decide_cpu_parallel_axes`), the GPU makes them the
@@ -62,7 +62,7 @@ def injective_scatter_params(
     state: SDFGState, entry: nodes.MapEntry, edge: MultiConnectorEdge, chain: list[nodes.MapEntry] | None = None
 ) -> set[str]:
     """The parameters of ``entry`` along which every write a nested SDFG makes through ``edge`` lands on a distinct
-    element: the write's index is loaded from an array with pairwise distinct entries (an ``INJECTIVE`` fact), at an
+    element: the write's index is loaded from an array with pairwise distinct entries (an ``DISTINCT`` fact), at an
     argument that moves with one axis ``p`` of ``entry`` alone, and whose range over the maps between ``entry`` and
     the nested SDFG is disjoint across ``p``. QE ``addusxx_g``'s ``rhoc[nl[ig]] += aux[na, ig]`` over ``(ig, na)`` is
     distinct in ``ig`` and reduced over ``na``; its blocked form over ``(iblock, na)`` with ``ig`` in
@@ -162,7 +162,7 @@ def injective_scatter_params(
 
 def injective_connector_offset(state: SDFGState, nsdfg: nodes.NestedSDFG, name: str) -> Any:
     """Where connector ``name`` of ``nsdfg`` starts in a one-dimensional caller array whose entries are pairwise
-    distinct (``INJECTIVE`` without sentinel) and that nothing writes, or ``None``: entry ``x`` of the connector is
+    distinct (``DISTINCT`` without sentinel) and that nothing writes, or ``None``: entry ``x`` of the connector is
     then entry ``offset + x`` of that array."""
     edges = [e for e in state.in_edges(nsdfg) if e.dst_conn == name and e.data.data is not None]
     if len(edges) != 1 or edges[0].data.subset is None or len(edges[0].data.subset) != 1:

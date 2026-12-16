@@ -1532,7 +1532,7 @@ def sole_store(states: list[SDFGState], path: list) -> bool:
 def injectively_owned_folds(cut: Cut) -> set[str]:
     """The folds of ``cut`` each tile owns alone: stored once, by one target, through an index distinct along the
     target's cut parameter (:func:`~dace.transformation.passes.analysis.owner_axes.injective_scatter_params`, an
-    ``INJECTIVE`` index array). Tiles hold disjoint positions of that parameter, so they store disjoint elements: QE
+    ``DISTINCT`` index array). Tiles hold disjoint positions of that parameter, so they store disjoint elements: QE
     ``addusxx_g``'s ``rhoc[nl[ig]] += ...`` cut along ``ig`` needs neither a private copy of ``rhoc`` per thread
     nor atomics. A fold through an index that may repeat stays the tile loop's reduction."""
     # The statements are the only stores into data from outside the loop (a statement beside them is replicated

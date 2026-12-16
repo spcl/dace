@@ -87,12 +87,14 @@ register(
 # positive, nonnegative: of a symbol or of every entry of an array
 
 
-def sign_assume(kind: symbolic.RelationKind, data: symbolic.PremiseKind):
+def sign_assume(kind: symbolic.RelationKind, strict: bool):
 
     def assume(premise: PremiseUse, sdfg: SDFG) -> None:
         name = premise.subjects[0]
         if is_array(sdfg, name):
-            sdfg.add_data_assumption(name, symbolic.Premise(data))
+            sdfg.add_data_assumption(
+                name, symbolic.Premise(symbolic.PremiseKind.BOUND, sympy.Integer(0), strict=strict)
+            )
         else:
             sdfg.add_symbol_relation(symbolic.Relation(kind, sympy.Integer(0), symbolic.symbol(name)))
 
@@ -106,7 +108,7 @@ register(
         lean("Positive"),
         "`{0}` is positive (every entry > 0)",
         lambda premise, inputs: bool((array(premise, inputs) > 0).all()),
-        assume=sign_assume(symbolic.RelationKind.LT, symbolic.PremiseKind.POSITIVE),
+        assume=sign_assume(symbolic.RelationKind.LT, strict=True),
     )
 )
 register(
@@ -119,7 +121,7 @@ register(
         shape=lambda premise, inputs, rng, violate: inputs.__setitem__(
             premise.subjects[0], -np.abs(array(premise, inputs)) - 1 if violate else np.abs(array(premise, inputs))
         ),
-        assume=sign_assume(symbolic.RelationKind.LE, symbolic.PremiseKind.NONNEGATIVE),
+        assume=sign_assume(symbolic.RelationKind.LE, strict=False),
     )
 )
 
@@ -130,7 +132,7 @@ def nondecreasing_assume(premise: PremiseUse, sdfg: SDFG) -> None:
     name = premise.subjects[0]
     # DaCe states the order of one-dimensional containers only; of a higher rank the premise is stated and checked
     if len(sdfg.arrays[name].shape) == 1:
-        fact = symbolic.Premise(symbolic.PremiseKind.NONDECREASING, sympy.Integer(0), extent_minus_one(sdfg, name))
+        fact = symbolic.Premise(symbolic.PremiseKind.ORDER, sympy.Integer(0), extent_minus_one(sdfg, name))
         sdfg.add_data_assumption(name, fact)
 
 
@@ -186,7 +188,7 @@ register(
         lambda premise, inputs: np.unique(array(premise, inputs)).size == array(premise, inputs).size,
         shape=injective_shape,
         assume=lambda premise, sdfg: sdfg.add_data_assumption(
-            premise.subjects[0], symbolic.Premise(symbolic.PremiseKind.INJECTIVE)
+            premise.subjects[0], symbolic.Premise(symbolic.PremiseKind.DISTINCT)
         ),
     )
 )
@@ -214,7 +216,7 @@ register(
 
 def bounded_assume(premise: PremiseUse, sdfg: SDFG) -> None:
     lo, hi = (symbolic.pystr_to_symbolic(str(premise.args[side])) for side in ("low", "high"))
-    sdfg.add_data_assumption(premise.subjects[0], symbolic.Premise(symbolic.PremiseKind.BOUNDED, lo, hi))
+    sdfg.add_data_assumption(premise.subjects[0], symbolic.Premise(symbolic.PremiseKind.BOUND, lo, hi))
 
 
 def bounded_holds(premise: PremiseUse, inputs: Mapping[str, object]) -> bool:
@@ -256,7 +258,9 @@ register(
         roles=("indices", "segments"),
         assume=lambda premise, sdfg: sdfg.add_data_assumption(
             premise.subjects[0],
-            symbolic.Premise(symbolic.PremiseKind.SEGMENT_INJECTIVE, segments=premise.subjects[1]),
+            symbolic.Premise(
+                symbolic.PremiseKind.DISTINCT, segments=premise.subjects[1], group=symbolic.DistinctGroup.SEGMENT
+            ),
         ),
     )
 )

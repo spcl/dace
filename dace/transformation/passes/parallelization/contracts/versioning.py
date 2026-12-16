@@ -244,7 +244,7 @@ class SegmentCase(NamedTuple):
 
 def segment_case(loop: LoopRegion, context: ContractContext) -> SegmentCase | None:
     """``(refused container, index table, proven fact)`` when the loop stores one segment per iteration and the solver
-    proves the segments disjoint under a ``DISJOINT_SEGMENTS`` hypothesis on the index table; ``None`` otherwise."""
+    proves the segments disjoint under a disjoint-segments ``ORDER`` hypothesis on the index table; ``None`` otherwise."""
     sdfg = loop.sdfg
     refusal = refusal_of(loop, context, WRITE_REFUSALS)
     if refusal is None:
@@ -312,7 +312,7 @@ def checked_segment(loop: LoopRegion, table: str, fact: symbolic.Premise) -> boo
 
 @explicit_cf_compatible
 def disjoint_hypothesis(loop: LoopRegion, context: ContractContext) -> list[Fact] | None:
-    """The ``DISJOINT_SEGMENTS`` facts the dependence check may assume for ``loop``: the proven segment hypothesis,
+    """The disjoint-segments ``ORDER`` facts the dependence check may assume for ``loop``: the proven segment hypothesis,
     ``[]`` when the O(1) footprints check justifies the rewrite alone, ``None`` when neither mode applies."""
     cased = disjoint_case(loop, context)
     if cased is None:
@@ -382,7 +382,7 @@ def disjoint_rewrite(par_loop: LoopRegion, context: ContractContext) -> bool:
 #: a container and writes another versions on an O(1) check that the parts are apart (mg's prolongation).
 DISJOINT_SEGMENTS_ROW = Contract(
     name="disjoint_segments",
-    fact=FactKind.DISJOINT_SEGMENTS,
+    fact=FactKind.ORDER,
     hypothesis=disjoint_hypothesis,
     check=disjoint_check,
     rewrite=disjoint_rewrite,
@@ -550,7 +550,10 @@ def column_guarded(loop: LoopRegion, inner: LoopRegion, name: str) -> str | None
 
 #: The premise a column check establishes at run time.
 COLUMN_CHECKED = symbolic.Premise(
-    FactKind.COLUMN_INJECTIVE, source=symbolic.PremiseSource.INFERRED, origin="runtime check"
+    FactKind.DISTINCT,
+    group=symbolic.DistinctGroup.COLUMN,
+    source=symbolic.PremiseSource.INFERRED,
+    origin="runtime check",
 )
 
 
@@ -611,14 +614,16 @@ def column_rewrite(par_loop: LoopRegion, context: ContractContext) -> bool:
     for state in par_loop.nodes():
         for node in state.nodes() if isinstance(state, SDFGState) else ():
             if isinstance(node, nodes.NestedSDFG) and idx in node.in_connectors:
-                node.sdfg.add_data_assumption(idx, symbolic.Premise(FactKind.COLUMN_INJECTIVE))
+                node.sdfg.add_data_assumption(
+                    idx, symbolic.Premise(FactKind.DISTINCT, group=symbolic.DistinctGroup.COLUMN)
+                )
     return True
 
 
 #: Corner scatters version on increasing index columns; declared facts map without a check.
 COLUMN_INJECTIVE_ROW = Contract(
     name="injective_columns",
-    fact=FactKind.COLUMN_INJECTIVE,
+    fact=FactKind.DISTINCT,
     hypothesis=column_hypothesis,
     check=column_check,
     rewrite=column_rewrite,
@@ -1159,7 +1164,7 @@ def declared_monotone(loop: LoopRegion, proof: Proof) -> frozenset[str]:
     found = []
     for pointer in sorted({proof.pointer} | proof.secondary):
         for fact in array_facts.declared_facts(loop, pointer):
-            if fact.kind is not symbolic.PremiseKind.NONDECREASING or fact.lo is None or fact.hi is None:
+            if fact.kind is not symbolic.PremiseKind.ORDER or fact.width != 0 or fact.lo is None or fact.hi is None:
                 continue
             hi, n = symbolic.equalize_symbols_across(fact.hi, count)
             if symbolic.simplify(fact.lo) == 0 and symbolic.simplify(hi - n).is_nonnegative:
@@ -1368,7 +1373,7 @@ def segment_declared(loop: LoopRegion) -> bool:
 #: Segment-confined loops version on the entry guard checking their pointer, index and CSR facts.
 SEGMENT_CONFINED_ROW = Contract(
     name="segment_confined",
-    fact=FactKind.NONDECREASING,
+    fact=FactKind.ORDER,
     hypothesis=segment_hypothesis,
     check=segment_check,
     rewrite=segment_rewrite,
@@ -2991,7 +2996,7 @@ def pointer_fact(loop: LoopRegion, pointer: str) -> tuple[Fact, str, str]:
     fact = (
         pointer,
         symbolic.Premise(
-            FactKind.NONDECREASING,
+            FactKind.ORDER,
             symbolic.pystr_to_symbolic(low),
             symbolic.pystr_to_symbolic(high),
             source=symbolic.PremiseSource.INFERRED,
@@ -3089,7 +3094,7 @@ def constraint_case(loop: LoopRegion, context: ContractContext) -> ConstraintCas
 
 
 def constraint_hypothesis(loop: LoopRegion, context: ContractContext) -> list[Fact] | None:
-    """``[(pointer, NONDECREASING)]`` for a pointer-segment loop, ``[]`` for the O(1)-check sub-cases."""
+    """``[(pointer, ORDER)]`` for a pointer-segment loop, ``[]`` for the O(1)-check sub-cases."""
     case = constraint_case(loop, context)
     if case is None:
         return None
@@ -3194,7 +3199,7 @@ def constraint_finalize(conditional: ConditionalBlock, condition: str, context: 
 #: pointer, or an invariant storing branch) version on that constraint; see ``constraint_case``.
 CONSTRAINT_ROW = Contract(
     name="constraint",
-    fact=FactKind.NONDECREASING,
+    fact=FactKind.ORDER,
     hypothesis=constraint_hypothesis,
     check=constraint_check,
     rewrite=constraint_rewrite,
@@ -3335,7 +3340,7 @@ def check_key(contract: Contract, assumed: list[Fact]) -> tuple[str, str]:
     return (
         contract.name,
         ";".join(
-            f"{table}:{fact.kind}:{spelling(fact.lo)}:{spelling(fact.hi)}:{spelling(fact.width)}"
+            f"{table}:{fact.kind}:{fact.group}:{spelling(fact.lo)}:{spelling(fact.hi)}:{spelling(fact.width)}"
             for table, fact in assumed
         ),
     )

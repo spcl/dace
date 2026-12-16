@@ -9,7 +9,7 @@ import pytest
 
 import dace
 from dace.sdfg.state import ConditionalBlock, LoopRegion
-from dace.symbolic import Premise, PremiseKind
+from dace.symbolic import DistinctGroup, Premise, PremiseKind
 from dace.transformation.interstate.move_loop_into_map import MoveLoopIntoMap
 from dace.transformation.passes.canonicalize.finalize import finalize_for_target, offload_to_gpu
 from dace.transformation.passes.canonicalize.pipeline import canonicalize
@@ -18,7 +18,7 @@ from dace.transformation.passes.parallelization.parallelize_loops import Paralle
 
 E = dace.symbol("E")
 N = dace.symbol("N")
-COLUMN = Premise(PremiseKind.COLUMN_INJECTIVE)
+COLUMN = Premise(PremiseKind.DISTINCT, group=DistinctGroup.COLUMN)
 STAGES = ["ingest", "lift_semantics", "normalize_statements", "cleanup", "derive_parallelism"]
 
 
