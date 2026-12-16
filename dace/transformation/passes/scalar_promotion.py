@@ -21,6 +21,7 @@ from typing import Any
 
 from dace import data, dtypes, properties, symbolic
 from dace.sdfg import SDFG, SDFGState, infer_types, nodes
+from dace.sdfg import utils as sdutil
 from dace.sdfg.utils import dynamic_map_inputs
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation import transformation
@@ -116,7 +117,7 @@ def rename_same_named_range_inputs(state: SDFGState, name: str) -> None:
         for edge in dynamic_map_inputs(state, entry):
             if edge.dst_conn != name or edge.data.data != name:
                 continue
-            fresh = sdfg.find_new_name_avoiding_connectors(f"{name}_value")
+            fresh = sdutil.find_new_name_avoiding_connectors(sdfg, f"{name}_value")
             dtype = entry.in_connectors[name]
             state.remove_edge(edge)
             entry.remove_in_connector(name)

@@ -66,7 +66,6 @@ from dace.ordered import OrderedSet
 from dace.sdfg import SDFG, ScopeSubgraphView, SDFGState, nodes
 from dace.sdfg import utils as sdutil
 from dace.sdfg.graph import MultiConnectorEdge
-from dace.sdfg.nodes import as_access
 from dace.sdfg.scope import is_in_scope, scope_contains_scope
 from dace.sdfg.state import ControlFlowRegion, StateSubgraphView, SymbolResolver
 from dace.subsets import as_range
@@ -931,7 +930,7 @@ class ExperimentalCUDACodeGen(TargetCodeGenerator):
         function_stream: CodeIOStream,
         declaration_stream: CodeIOStream,
     ) -> None:
-        node = as_access(node)
+        assert isinstance(node, nodes.AccessNode)
         ptrname = ptr(node.data, nodedesc, sdfg, self._frame)
         fsymbols = self._frame.symbols_and_constants(sdfg)
 
@@ -984,7 +983,7 @@ class ExperimentalCUDACodeGen(TargetCodeGenerator):
         Views and references fall through to the CPU codegen.  The actual allocation for
         GPU/CPU-pinned/shared arrays is delegated to ``_prepare_<storage>_array``.
         """
-        node = as_access(node)
+        assert isinstance(node, nodes.AccessNode)
         dataname = ptr(node.data, nodedesc, sdfg, self._frame)
 
         if self._dispatcher.defined_vars.has(dataname):
@@ -1252,7 +1251,7 @@ class ExperimentalCUDACodeGen(TargetCodeGenerator):
         function_stream: CodeIOStream,
         callsite_stream: CodeIOStream,
     ) -> None:
-        node = as_access(node)
+        assert isinstance(node, nodes.AccessNode)
         dataname = ptr(node.data, nodedesc, sdfg, self._frame)
 
         if isinstance(nodedesc, dt.Array) and nodedesc.start_offset != 0:

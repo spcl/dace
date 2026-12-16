@@ -16,11 +16,11 @@ reduction. A direct caller that builds an SDFG straight from the Python frontend
 lifts must run it first.
 """
 
-from typing import Any
+from typing import Any, cast
 
 from dace import SDFG
 from dace.sdfg import nodes
-from dace.sdfg.state import LoopRegion, SDFGState, as_state, is_written
+from dace.sdfg.state import LoopRegion, SDFGState, is_written
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation import transformation as xf
 from dace.transformation.interstate.state_fusion_with_happens_before import StateFusionExtended
@@ -89,7 +89,7 @@ def fuse_body_states(loop: LoopRegion) -> int:
         blocks = loop.nodes()
         if not all(isinstance(b, SDFGState) for b in blocks):
             return n_fused
-        states = [as_state(b) for b in blocks]
+        states = cast(list[SDFGState], blocks)
         # Find a fusion candidate: a pair (s1, s2) with one s1->s2 edge, both
         # states non-empty, and the ``StateFusionExtended`` matcher's checks
         # all green. The matcher takes the parent CFG region as ``graph`` and

@@ -17,7 +17,7 @@ from dace.data import Data
 from dace.memlet import Memlet
 from dace.optionals import required
 from dace.sdfg.graph import MultiConnectorEdge
-from dace.sdfg.nodes import Node, Tasklet, as_map_entry
+from dace.sdfg.nodes import MapEntry, Node, Tasklet
 from dace.sdfg.sdfg import SDFG
 from dace.sdfg.state import SDFGState, SymbolResolver
 from dace.subsets import as_range
@@ -78,12 +78,13 @@ def enclosing_param_ranges(
     while state is not None:
         entry = state.entry_node(cur_node)
         while entry is not None:
-            for param, rng in zip(as_map_entry(entry).map.params, as_map_entry(entry).map.range):
+            assert isinstance(entry, MapEntry)
+            for param, rng in zip(entry.map.params, entry.map.range):
                 ranges.setdefault(str(param), (rng[0], rng[1], rng[2]))
                 step = dace.symbolic.simplify(rng[2])
                 # Only a TILED dim (step == its width > 1) carries a guarantee; a step-1 dim's
                 # extent divides 1 and says nothing.
-                if as_map_entry(entry).map.label.endswith(TILE_MAIN_MARKER) and as_basic(step).is_Integer and step > 1:
+                if entry.map.label.endswith(TILE_MAIN_MARKER) and as_basic(step).is_Integer and step > 1:
                     even.append((as_expr(rng[1]) - as_expr(rng[0]) + 1, int(as_expr(step))))
             entry = state.entry_node(entry)
         nsdfg_node = sdfg.parent_nsdfg_node

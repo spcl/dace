@@ -6,7 +6,6 @@ from dace import memlet as mm
 from dace.optionals import required
 from dace.sdfg import SDFGState, nodes
 from dace.sdfg.graph import MultiConnectorEdge
-from dace.sdfg.nodes import as_map_entry
 from dace.sdfg.state import SymbolResolver
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation.passes.mark_simd_maps import MarkSIMDMaps
@@ -51,7 +50,8 @@ def reduction_slot(
     if write_subset is None or write_subset.num_elements() != 1:
         return None
     map_entry = state.entry_node(map_exit)
-    map_param_set = dict.fromkeys(as_map_entry(map_entry).map.params)
+    assert isinstance(map_entry, nodes.MapEntry)
+    map_param_set = dict.fromkeys(map_entry.map.params)
     if any(s in map_param_set for s in (str(x) for x in write_subset.free_symbols)):
         return None
     # Every edge of the scope's path writes that slot: a map nest renames them all to the scalar.

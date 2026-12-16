@@ -6,6 +6,7 @@ from typing import Any
 from dace import SDFG, SDFGState, data, subsets, symbolic
 from dace.ordered import OrderedSet
 from dace.sdfg import nodes
+from dace.sdfg import utils as sdutil
 from dace.sdfg.state import AbstractControlFlowRegion
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation.passes.canonicalize.value_forwarding import reachable_nodes, writers
@@ -67,7 +68,7 @@ def rename_nested_returns(sdfg: SDFG) -> int:
     nested_sdfgs = [(node, state) for node, state in sdfg.all_nodes_recursive() if isinstance(node, nodes.NestedSDFG)]
     for node, state in nested_sdfgs:
         for old in [name for name in node.sdfg.arrays if is_return_slot(name)]:
-            new = node.sdfg.find_new_name_avoiding_connectors("returned")
+            new = sdutil.find_new_name_avoiding_connectors(node.sdfg, "returned")
             node.sdfg.replace_dict({old: new})
             rename_connector(state, node, old, new)
             renamed += 1

@@ -339,7 +339,9 @@ def recompute(p: Producer, readers: list[tuple[SDFGState, Any]], reads: list[lis
                 continue
             outer_desc = sdfg.arrays[memlet.data]
             inner = (
-                memlet.data if memlet.data not in body.arrays else body.find_new_name_avoiding_connectors(memlet.data)
+                memlet.data
+                if memlet.data not in body.arrays
+                else sdutil.find_new_name_avoiding_connectors(body, memlet.data)
             )
             desc = copy.deepcopy(outer_desc)
             desc.transient = False

@@ -19,7 +19,7 @@ from dace.libraries.tileops.alignment import TILE_MAIN_MARKER
 from dace.memlet import Memlet
 from dace.sdfg import SDFG, SDFGState
 from dace.sdfg.graph import MultiConnectorEdge
-from dace.sdfg.nodes import AccessNode, MapEntry, MapExit, NestedSDFG, as_map_entry
+from dace.sdfg.nodes import AccessNode, MapEntry, MapExit, NestedSDFG
 from dace.sdfg.state import ConditionalBlock, LoopRegion
 from dace.subsets import as_range
 from dace.symbolic import as_expr
@@ -439,7 +439,10 @@ def _is_lifted_reduction_wcr(sdfg: SDFG, state: SDFGState, edge: MultiConnectorE
     if detect_reduction_type(origin.data.wcr) not in _ASSOCIATIVE_REDUCTIONS:
         return False
     map_entry = state.entry_node(origin.dst)
-    if map_entry is None or not as_map_entry(map_entry).map.params:
+    if map_entry is None:
+        return False
+    assert isinstance(map_entry, MapEntry)
+    if not map_entry.map.params:
         return False
     # The accumulator array must not also be READ inside the map: lu's ``A[i, j] (+)= -A[i, k] *
     # A[k, j]`` routes reads and the reduction write through ONE connector, so the body is a
@@ -449,7 +452,7 @@ def _is_lifted_reduction_wcr(sdfg: SDFG, state: SDFGState, edge: MultiConnectorE
     if any(e.data is not None and e.data.data == sink.data for e in state.out_edges(map_entry)):
         return False
     syms = {str(s) for s in subset.free_symbols}
-    if as_map_entry(map_entry).map.params[-1] in syms:
+    if map_entry.map.params[-1] in syms:
         return False
     return syms <= _iteration_symbols_in_scope(sdfg, state)
 

@@ -3,6 +3,7 @@
 accesses."""
 
 import warnings
+from typing import cast
 
 from ordered_set import OrderedSet
 
@@ -16,7 +17,7 @@ from dace.libraries.standard.nodes.sync import Sync, SyncScope, enclosing_kernel
 from dace.libraries.tileops.expansions import TILE_THREADS_MAP
 from dace.optionals import required
 from dace.sdfg.graph import MultiConnectorEdge
-from dace.sdfg.nodes import AccessNode, MapEntry, MapExit, NestedSDFG, Node, Tasklet, as_map_entry
+from dace.sdfg.nodes import AccessNode, MapEntry, MapExit, NestedSDFG, Node, Tasklet
 from dace.sdfg.scope import is_in_scope
 from dace.sdfg.state import LoopRegion
 from dace.transformation import helpers, transformation
@@ -139,7 +140,7 @@ class DefaultSharedMemorySync(ppl.Pass):
         """
         nested_sdfgs = [n.sdfg for n in state.all_nodes_between(map_entry, map_exit) if isinstance(n, NestedSDFG)]
         race_cond_danger = any(self.writes_to_smem_inside_loopregion(sd) for sd in nested_sdfgs) or any(
-            as_map_entry(inner_scope).map.schedule == dtypes.ScheduleType.Sequential
+            cast(MapEntry, inner_scope).map.schedule == dtypes.ScheduleType.Sequential
             and self.map_writes_to_smem(inner_scope, inner_state)
             for inner_state, inner_scope in helpers.get_internal_scopes(state, map_entry)
         )
@@ -208,9 +209,10 @@ def nested_in_threadblock_map(state: SDFGState, map_entry: MapEntry) -> bool:
     parent = helpers.get_parent_map(state, map_entry)
     while parent:
         parent_map, parent_state = parent
-        if as_map_entry(parent_map).map.schedule == dtypes.ScheduleType.GPU_ThreadBlock:
+        assert isinstance(parent_map, MapEntry)
+        if parent_map.map.schedule == dtypes.ScheduleType.GPU_ThreadBlock:
             return True
-        if as_map_entry(parent_map).map.schedule == dtypes.ScheduleType.GPU_Device:
+        if parent_map.map.schedule == dtypes.ScheduleType.GPU_Device:
             return False
         parent = helpers.get_parent_map(parent_state, parent_map)
     return False

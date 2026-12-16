@@ -23,7 +23,6 @@ from hashlib import md5, sha256
 from numbers import Integral
 from typing import TYPE_CHECKING, Any, AnyStr, BinaryIO, Optional, Union
 
-import numpy as np
 import sympy
 
 import dace
@@ -714,41 +713,18 @@ class _UsedNames:
     arrays, constants and symbols on every mint. Not a container in any other sense --
     it is deliberately not iterable, because there is no cheap order to iterate in. The names
     scopes and interstate edges bind come from :meth:`SDFG.bound_names`.
-
-    ``include_connectors`` additionally rejects names in use as a tasklet connector, because a
-    connector may not share its name with a data descriptor, constant or symbol -- see
-    ``validation.py``, "Connector name '%s' is already used as a symbol, constant, or array name".
-    That answer costs a walk over every state and every node, so it is opt in, and
-    :meth:`SDFG.find_new_name_avoiding_connectors` is the caller-visible name for the cost. The
-    walk is memoised per instance, so a name needing several attempts (``tmp``, ``tmp_0``, ...)
-    still walks once. ``states()`` stays inside this SDFG's own namespace: it descends into
-    control flow regions but not into NestedSDFG nodes, which have namespaces of their own.
     """
 
-    __slots__ = ("sdfg", "include_connectors", "connectors")
+    __slots__ = ("sdfg",)
 
-    def __init__(self, sdfg: "SDFG", include_connectors: bool = False) -> None:
+    def __init__(self, sdfg: "SDFG") -> None:
         self.sdfg = sdfg
-        self.include_connectors = include_connectors
-        self.connectors: set[str] | None = None
 
     def __contains__(self, name: str) -> bool:
         if self.sdfg.is_name_declared(name):
             return True
         scoped, assigned = self.sdfg.bound_names()
-        if name in scoped or name in assigned:
-            return True
-        if not self.include_connectors:
-            return False
-        if self.connectors is None:
-            self.connectors = {
-                conn
-                for st in self.sdfg.states()
-                for n in st.nodes()
-                if isinstance(n, nd.CodeNode)
-                for conn in (n.in_connectors.keys() | n.out_connectors.keys())
-            }
-        return name in self.connectors
+        return name in scoped or name in assigned
 
 
 @make_properties
@@ -2537,18 +2513,6 @@ class SDFG(ControlFlowRegion):
         # instead of one set the size of every name in the SDFG per call.
         return utils.find_new_name(name, _UsedNames(self))
 
-    def find_new_name_avoiding_connectors(self, name: str) -> str:
-        """Like the private name minter, but also dodges names in use as a tasklet connector.
-
-        For a caller minting a GENERIC name (``tmp``, ``val``) into a graph whose connectors it did
-        not choose: an array named after an existing connector is a graph validation rejects
-        ("Connector name '%s' is already used as a symbol, constant, or array name").
-
-        Costs a walk over every state and every node, so it is separate from the ordinary minter
-        rather than folded into it -- the ordinary one runs thousands of times in a single parse.
-        """
-        return utils.find_new_name(name, _UsedNames(self, include_connectors=True))
-
     def is_name_declared(self, name: str) -> bool:
         """Checks if `name` is a data descriptor, symbol or constant of the SDFG."""
         return name in self._arrays or name in self.symbols or name in self.constants_prop
@@ -2561,30 +2525,6 @@ class SDFG(ControlFlowRegion):
     def is_name_free(self, name: str) -> bool:
         """Test if `name` is free, i.e. is not used by anything else."""
         return not self.is_name_used(name)
-
-    def constant_declarations(self) -> dict[str, tuple[dt.Data, Any]]:
-        """The descriptor and value of every constant visible here, its own and its enclosing SDFGs': what
-        ``constants`` casts, the nearest declaration of a name winning."""
-        chain = []
-        sdfg = self
-        while sdfg is not None:
-            chain.append(sdfg)
-            sdfg = sdfg._parent_sdfg
-        result = {}
-        for sdfg in reversed(chain):
-            result.update(sdfg.constants_prop)
-        return result
-
-    def holds_constant(self, name: str, dtype: dt.Data, value: Any) -> bool:
-        """Whether the constant ``name`` visible here has the descriptor ``dtype`` and the value ``value``."""
-        sdfg = self
-        while sdfg is not None and name not in sdfg.constants_prop:
-            sdfg = sdfg._parent_sdfg
-        if sdfg is None:
-            return False
-        own_type, own_value = sdfg.constants_prop[name]
-        own_value, value = np.asarray(own_value), np.asarray(value)
-        return own_type == dtype and own_value.dtype == value.dtype and np.array_equal(own_value, value)
 
     def find_new_constant(self, name: str):
         """

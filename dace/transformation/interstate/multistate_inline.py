@@ -438,7 +438,7 @@ class InlineMultistateSDFG(transformation.SingleStateTransformation):
         renamed_constants: dict[str, str] = {}
         for cstname, (csttype, cstval) in nsdfg.constants_prop.items():
             # The parent's own constant of the same name, type and value is this one: nesting copied it down
-            if cstname not in transients and sdfg.holds_constant(cstname, csttype, cstval):
+            if cstname not in transients and helpers.holds_constant(sdfg, cstname, csttype, cstval):
                 continue
             if not sdfg.is_name_free(cstname):
                 if cstname in transients:

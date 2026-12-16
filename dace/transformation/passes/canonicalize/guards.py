@@ -26,7 +26,6 @@ from dace.properties import CodeBlock, ListProperty, Property, make_properties
 from dace.sdfg import nodes
 from dace.sdfg import utils as sdutil
 from dace.sdfg.graph import SubgraphView
-from dace.sdfg.nodes import as_map_entry
 from dace.sdfg.propagation import propagate_memlets_sdfg, propagate_memlets_state
 from dace.sdfg.scope import is_devicelevel_gpu
 from dace.sdfg.state import (
@@ -1581,7 +1580,8 @@ def enclosing_map_params(st: SDFGState, me: nodes.MapEntry) -> set[str]:
     params: set[str] = set()
     scope = st.entry_node(me)
     while scope is not None:
-        params |= {str(p) for p in as_map_entry(scope).map.params}
+        assert isinstance(scope, nodes.MapEntry)
+        params |= {str(p) for p in scope.map.params}
         scope = st.entry_node(scope)
     return params
 

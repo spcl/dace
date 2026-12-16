@@ -46,6 +46,37 @@ from dace.sdfg.state import (
 )
 
 
+class UsedNamesAndConnectors:
+    """Membership view over the names ``sdfg`` uses and every code-node connector of its own states: validation
+    rejects a data descriptor, constant or symbol named like a connector. Nested SDFGs have their own namespaces."""
+
+    __slots__ = ("sdfg", "connectors")
+
+    def __init__(self, sdfg: SDFG) -> None:
+        self.sdfg = sdfg
+        self.connectors = OrderedSet(
+            conn
+            for state in sdfg.states()
+            for node in state.nodes()
+            if isinstance(node, nd.CodeNode)
+            for conn in (*node.in_connectors, *node.out_connectors)
+        )
+
+    def __contains__(self, name: str) -> bool:
+        return name in self.connectors or self.sdfg.is_name_used(name)
+
+
+def find_new_name_avoiding_connectors(sdfg: SDFG, name: str) -> str:
+    """A fresh name in ``sdfg`` that is no code-node connector either, for minting a generic name (``tmp``) into a
+    graph whose connectors the caller did not choose. Walks every state, so the ordinary minter stays separate.
+
+    :param sdfg: The SDFG to mint the name in.
+    :param name: The preferred name.
+    :returns: ``name`` or ``name`` with a numeric suffix.
+    """
+    return dace.utils.find_new_name(name, UsedNamesAndConnectors(sdfg))
+
+
 def node_path_graph(*args) -> gr.OrderedDiGraph:
     """
     Generates a path graph passing through the input nodes.

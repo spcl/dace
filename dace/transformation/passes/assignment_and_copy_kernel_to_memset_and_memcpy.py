@@ -12,7 +12,6 @@ from dace.optionals import required
 from dace.ordered import OrderedSet
 from dace.sdfg import graph
 from dace.sdfg import utils as sdutils
-from dace.sdfg.nodes import as_map_entry
 from dace.sdfg.scope import is_devicelevel_gpu
 from dace.sdfg.state import LoopRegion, is_written
 from dace.symbolic import as_expr
@@ -1112,7 +1111,8 @@ class AssignmentAndCopyKernelToMemsetAndMemcpy(ppl.Pass):
         parent_tuple = helpers.get_parent_map(state, node)
         while parent_tuple is not None:
             parent_map, parent_state = parent_tuple
-            if as_map_entry(parent_map).map.schedule in dace.dtypes.GPU_SCHEDULES:
+            assert isinstance(parent_map, dace.nodes.MapEntry)
+            if parent_map.map.schedule in dace.dtypes.GPU_SCHEDULES:
                 return True
             parent_tuple = helpers.get_parent_map(parent_state, parent_map)
         return False

@@ -28,7 +28,6 @@ from dace.codegen.targets.experimental_cuda_helpers.block_reductions import (
 from dace.config import Config
 from dace.cpf_lowering import LoopClass, Reason
 from dace.sdfg import SDFG, ScopeSubgraphView, SDFGState, nodes
-from dace.sdfg.nodes import as_map_entry
 from dace.sdfg.state import ControlFlowRegion, StateSubgraphView
 from dace.sdfg.utils import dfs_topological_sort
 from dace.transformation import helpers
@@ -103,7 +102,9 @@ class ScopeGenerationStrategy(ABC):
         function_stream: CodeIOStream,
         callsite_stream: CodeIOStream,
     ) -> bool:
-        return as_map_entry(dfg_scope.source_nodes()[0]).map.schedule == self.SCHEDULE
+        entry = dfg_scope.source_nodes()[0]
+        assert isinstance(entry, nodes.MapEntry)
+        return entry.map.schedule == self.SCHEDULE
 
     @abstractmethod
     def generate(
@@ -427,7 +428,8 @@ class TileKernelScopeGenerator(KernelScopeGenerator):
     SCOPE_COMMENT = "Tile kernel scope"
 
     def applicable(self, sdfg, cfg, dfg_scope, state_id, function_stream, callsite_stream) -> bool:
-        entry = as_map_entry(dfg_scope.source_nodes()[0])
+        entry = dfg_scope.source_nodes()[0]
+        assert isinstance(entry, nodes.MapEntry)
         return (
             super().applicable(sdfg, cfg, dfg_scope, state_id, function_stream, callsite_stream)
             and Config.get("compiler", "cuda", "tile_backend") == "cuda_tile"
@@ -491,7 +493,8 @@ class ThreadBlockScopeGenerator(ScopeGenerationStrategy):
             comment=self.SCOPE_COMMENT,
         ) as scope_manager:
             node = dfg_scope.source_nodes()[0]
-            scope_map = as_map_entry(node).map
+            assert isinstance(node, nodes.MapEntry)
+            scope_map = node.map
             kernel_block_dims = self._current_kernel_spec.block_dims
 
             state = cfg.state(state_id)
@@ -571,7 +574,8 @@ class WarpScopeGenerator(ScopeGenerationStrategy):
 
             state_dfg = cfg.state(state_id)
             node = dfg_scope.source_nodes()[0]
-            scope_map = as_map_entry(node).map
+            assert isinstance(node, nodes.MapEntry)
+            scope_map = node.map
 
             map_range = subsets.Range(scope_map.range[::-1])  # Reversed for potential better performance
             warp_dim = len(map_range)
