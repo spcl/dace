@@ -281,7 +281,6 @@ def extend_dace():
 ############################################################################
 # Sample code that uses tensor cores
 
-# Declare N as positive so symbolic analysis can simplify bounds better
 N = dace.symbol("N", positive=True)
 
 
