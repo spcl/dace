@@ -18,7 +18,7 @@ from dace import data, dtypes, symbolic, typeclass
 from dace.graphlib import MultiDiGraph
 from dace.memlet import Memlet
 from dace.properties import CodeBlock
-from dace.sdfg import SDFG, InterstateEdge, SDFGState, graph, nodes, utils
+from dace.sdfg import SDFG, InterstateEdge, SDFGState, graph, nodes, propagation, utils
 from dace.sdfg.graph import Edge, MultiConnectorEdge, SubgraphView
 from dace.sdfg.scope import ScopeSubgraphView, ScopeTree
 from dace.sdfg.state import (
@@ -3114,3 +3114,23 @@ def inline_freed_nested_sdfgs(sdfg: SDFG, freed: Iterable[nodes.NestedSDFG]) -> 
                 inlined += 1
                 break
     return inlined
+
+
+def propagate_inside_scopes(scopes: dict[SDFGState, list[nodes.EntryNode]]) -> None:
+    """Propagate memlets out of every scope inside (and including) the given entries, once per state, inner first.
+
+    For rewrites that keep the footprint of the given scopes, so nothing outside them changes but the memlets that
+    summarize them.
+    """
+    symbols = SymbolResolver()
+    for state, entries in scopes.items():
+        # A scope is inside a given entry when walking up its parents meets one
+        def inside(entry: nodes.EntryNode | None) -> bool:
+            while entry is not None:
+                if any(entry is given for given in entries):
+                    return True
+                entry = state.entry_node(entry)
+            return False
+
+        leaves = [tree for tree in state.scope_tree().values() if not tree.children and inside(tree.entry)]
+        propagation.propagate_memlets_scope(state.sdfg, state, leaves, symbols=symbols)

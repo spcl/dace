@@ -21,8 +21,9 @@ from typing import Any
 
 from dace import SDFG, Memlet, dtypes, properties
 from dace.frontend import operations
-from dace.sdfg import nodes, propagation
-from dace.sdfg.state import SDFGState, SymbolResolver
+from dace.sdfg import nodes
+from dace.sdfg.state import SDFGState
+from dace.transformation import helpers
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation.dataflow.gpu_grid_stride_tiling import GPUGridStridedTiling
 from dace.transformation.passes import privatize_scatter_reduction
@@ -37,15 +38,6 @@ from dace.transformation.passes.gpu_specialization.resident_blocks import Device
 
 #: Elements of the largest scatter target a block's slice of the global buffer holds.
 GLOBAL_PRIVATE_ELEMENTS = 8192
-
-
-def in_kernels(state: SDFGState, entry: nodes.EntryNode | None, kernels: list[nodes.MapEntry]) -> bool:
-    """Whether ``entry`` is one of ``kernels`` or inside one."""
-    while entry is not None:
-        if any(entry is kernel for kernel in kernels):
-            return True
-        entry = state.entry_node(entry)
-    return False
 
 
 @properties.make_properties
@@ -72,12 +64,8 @@ class PrivatizeScatterPerBlock(ppl.Pass):
         # The kernels tiled, by state: only their scopes changed, so only those propagate, once, after the last
         tiled: dict[SDFGState, list[nodes.MapEntry]] = {}
         count = sum(self.privatize(state, entry, elements, limits, tiled) for entry, state in kernels)
-        symbols = SymbolResolver()
-        for state, entries in tiled.items():
-            trees = state.scope_tree()
-            # Tiling leaves the kernel's footprint as it was, so its scopes, inner first, are all that propagate
-            leaves = [tree for tree in trees.values() if not tree.children and in_kernels(state, tree.entry, entries)]
-            propagation.propagate_memlets_scope(state.sdfg, state, leaves, symbols=symbols)
+        # Tiling leaves the kernel's footprint as it was, so its scopes, inner first, are all that propagate
+        helpers.propagate_inside_scopes(tiled)
         return count or None
 
     def privatize(

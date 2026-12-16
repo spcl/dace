@@ -41,7 +41,7 @@ from dace.sdfg import nodes
 from dace.sdfg.state import LoopRegion, SDFGState
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation.dataflow.gpu_grid_stride_tiling import GPUGridStridedTiling
-from dace.transformation.helpers import get_parent_map_and_loop_scopes
+from dace.transformation.helpers import get_parent_map_and_loop_scopes, propagate_inside_scopes
 from dace.transformation.passes.canonicalize.annotate_loop_kinds import parallel_hint
 from dace.transformation.passes.gpu_specialization.resident_blocks import DeviceLimits, device_limits
 from dace.transformation.passes.iteration_domain import loop_trip_count
@@ -234,11 +234,18 @@ class GridStrideKernels(ppl.Pass):
         ]
         strided = hinted = 0
         limits: list[DeviceLimits] = []  # asked for at the first kernel that gets that far, once
+        tiled: dict[SDFGState, list[nodes.MapEntry]] = {}
         for entry, state in kernels:
             # Hint first: the tiling rewrites ``entry`` into a sequential map under a fresh device
             # map, and the launch shape being recorded is the one BEFORE that rewrite.
             hinted += self.hint_persistent(sdfg, state, entry)
-            strided += self.grid_stride(sdfg, state, entry, limits)
+            folded = self.grid_stride(sdfg, state, entry, limits)
+            if folded:
+                # ``entry`` is now the sequential walk under the new device map's thread-block map
+                tiled.setdefault(state, []).append(state.entry_node(state.entry_node(entry)))
+            strided += folded
+        # Tiling keeps a kernel's footprint, so only the tiled kernels' scopes propagate, once, after the last
+        propagate_inside_scopes(tiled)
         return (strided, hinted) if strided or hinted else None
 
     def grid_stride(self, sdfg: SDFG, state: SDFGState, entry: nodes.MapEntry, limits: list[DeviceLimits]) -> int:
@@ -278,7 +285,7 @@ class GridStrideKernels(ppl.Pass):
         owner = state.sdfg
         if not GPUGridStridedTiling.can_be_applied_to(owner, options=options, **where):
             return 0
-        GPUGridStridedTiling.apply_to(owner, options=options, save=False, **where)
+        GPUGridStridedTiling.apply_to(owner, options=options, save=False, annotate=False, **where)
         note_grid_stride(state, entry, inner, resident, block_dim)
         return 1
 

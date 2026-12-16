@@ -16,7 +16,7 @@ import copy
 from typing import Any
 
 from dace import SDFG, Memlet, dtypes
-from dace.sdfg import nodes
+from dace.sdfg import nodes, propagation
 from dace.sdfg.state import SDFGState
 from dace.sdfg.utils import data_in_edges
 from dace.transformation import pass_pipeline as ppl
@@ -153,10 +153,11 @@ class FissionImperfectKernels(ppl.Pass):
                 for entry in [n for n in state.nodes() if isinstance(n, nodes.MapEntry) and imperfect(state, n)]:
                     sink_inner_prep(nested, state, entry)
                     if MapFission.can_be_applied_to(nested, map_entry=entry):
-                        MapFission.apply_to(nested, verify=False, map_entry=entry)
+                        MapFission.apply_to(nested, verify=False, annotate=False, map_entry=entry)
                         split += 1
                         touched.append(nested)
-        # The split parts are perfect nests now
+        # The split parts are perfect nests now. Propagated once per SDFG split, not after every split map
         for nested in dict.fromkeys(touched):
+            propagation.propagate_memlets_sdfg(nested)
             nested.apply_transformations_repeated(MapCollapse, validate=False)
         return split or None
