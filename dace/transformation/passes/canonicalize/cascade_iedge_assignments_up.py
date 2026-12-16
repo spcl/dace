@@ -22,12 +22,12 @@ class HoistAnalysisCache:
     __slots__ = ("reads", "writes", "preds", "region_indices")
 
     def __init__(self) -> None:
-        self.reads: dict[int, OrderedSet[str] | None] = {}
+        self.reads: dict[int, OrderedSet[str]] = {}
         self.writes: dict[int, tuple[OrderedSet[str], OrderedSet[str]]] = {}
         self.preds: dict[tuple[int, int], OrderedSet[ControlFlowBlock]] = {}
         self.region_indices: dict[int, tuple[dict[str, list[str]], OrderedSet[str]]] = {}
 
-    def block_reads(self, block: ControlFlowBlock) -> OrderedSet[str] | None:
+    def block_reads(self, block: ControlFlowBlock) -> OrderedSet[str]:
         block_id = id(block)
         if block_id not in self.reads:
             self.reads[block_id] = _block_reads_symbols(block)
@@ -60,11 +60,8 @@ class HoistAnalysisCache:
 
 def names_read_by(expr: str) -> OrderedSet[str]:
     """Every name a string expression reads: symbols AND the data containers it subscripts."""
-    try:
-        visitor = astutils.TaskletFreeSymbolVisitor([])
-        visitor.visit(ast.parse(expr.strip(), mode="eval"))
-    except Exception:
-        return OrderedSet()
+    visitor = astutils.TaskletFreeSymbolVisitor([])
+    visitor.visit(ast.parse(expr.strip(), mode="eval"))
     # Consumed only by membership tests, so the visitor's unordered set cannot reach codegen.
     return OrderedSet(visitor.free_symbols)
 
@@ -149,17 +146,14 @@ def _read_after(parent: ControlFlowRegion, child: ControlFlowBlock, key: str, ca
     """True iff something after ``child`` in ``parent`` reads the value of ``key`` that ``child`` leaves."""
     for e in parent.dfs_edges(child):
         reads = cache.block_reads(e.dst)
-        if reads is None or key in e.data.read_symbols() or key in reads and key not in e.data.assignments:
+        if key in e.data.read_symbols() or key in reads and key not in e.data.assignments:
             return True
     return False
 
 
-def _block_reads_symbols(block: ControlFlowBlock) -> OrderedSet[str] | None:
+def _block_reads_symbols(block: ControlFlowBlock) -> OrderedSet[str]:
     """The symbols a block reads from outside it (state, region, etc.)."""
-    try:
-        return OrderedSet(str(s) for s in block.free_symbols)
-    except Exception:
-        return None
+    return OrderedSet(str(s) for s in block.free_symbols)
 
 
 def _block_writes(block: ControlFlowBlock) -> tuple[OrderedSet[str], OrderedSet[str]]:
@@ -212,8 +206,7 @@ def predecessors_clear(
 ) -> bool:
     """Whether no block in ``preds`` reads ``key`` or writes ``key`` or a symbol of the rhs."""
     for b in preds:
-        reads = cache.block_reads(b)
-        if reads is None or key in reads:
+        if key in cache.block_reads(b):
             return False  # L3: a predecessor would observe the moved assignment
         b_asyms, b_wdata = cache.block_writes(b)
         if key in b_asyms or key in b_wdata:
@@ -276,8 +269,7 @@ def _find_destination(
     rhs_syms = names_read_by(rhs)
     # legality scan (early-exit AND): iteration order does not affect the True/False outcome
     for b in OrderedSet([*cache.predecessors(edge_region, origin), origin]):
-        reads = cache.block_reads(b)
-        if reads is None or key in reads:
+        if key in cache.block_reads(b):
             return None
         # L5, for the edges of the region itself: an assignment behind a condition does not always run.
         if any(not e.data.is_unconditional() or key in e.data.read_symbols() for e in edge_region.out_edges(b)):
