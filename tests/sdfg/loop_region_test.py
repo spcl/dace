@@ -334,6 +334,7 @@ def test_loop_to_stree_triple_nested_for():
     assert [type(n) for n in po_nodes] == [tn.ForScope, tn.ForScope, tn.ForScope, tn.TaskletNode, tn.LibraryCall]
 
 
+# Reproducer: LoopRegion.read_and_write_sets missed a container read only by the loop condition.
 def test_loop_region_read_and_write_sets_bound_scalar():
     """A LoopRegion's own condition/init/update reads (here a scalar loop bound) are invisible to
     ``nodes()``/``edges()``, which only see the body -- they must still show up in read_and_write_sets().

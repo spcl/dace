@@ -1,4 +1,4 @@
-# Copyright 2019-2024 ETH Zurich and the DaCe authors. All rights reserved.
+# Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
 import warnings
 from copy import deepcopy
 
@@ -367,6 +367,20 @@ def test_removing_a_path_between_access_nodes_and_a_tasklet_removes_only_the_tas
     assert not tasklet.in_connectors and not tasklet.out_connectors
 
 
+# Reproducer: a state-local transient scalar that a tasklet names in its code became a state argument.
+def test_a_local_transient_scalar_a_tasklet_names_is_no_argument() -> None:
+    sdfg = dace.SDFG("named_local_scalar")
+    sdfg.add_scalar("s", dace.float64, transient=True)
+    sdfg.add_array("B", [4], dace.float64)
+    state = sdfg.add_state()
+    writer = state.add_tasklet("writer", {}, {"c"}, "c = 1.0")
+    state.add_edge(writer, "c", state.add_write("s"), None, dace.Memlet("s[0]"))
+    reader = state.add_tasklet("reader", {}, {"b"}, "b = s")
+    state.add_edge(reader, "b", state.add_write("B"), None, dace.Memlet("B[0]"))
+
+    assert list(state.arglist()) == ["B"]
+
+
 if __name__ == "__main__":
     test_read_and_write_set_selection()
     test_read_and_write_set_filter()
@@ -384,3 +398,4 @@ if __name__ == "__main__":
     for _cls in (SDFGState, BreakBlock, ContinueBlock, ReturnBlock):
         test_every_control_flow_block_answers_the_meta_access_queries(_cls)
     test_removing_a_path_between_access_nodes_and_a_tasklet_removes_only_the_tasklet_connectors()
+    test_a_local_transient_scalar_a_tasklet_names_is_no_argument()
