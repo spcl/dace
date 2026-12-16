@@ -5342,7 +5342,8 @@ class ProgramVisitor(ExtNodeVisitor):
                 col_offset=node.col_offset,
             )
             assign_node = ast.fix_missing_locations(assign_node)
-            return self._visit_assign(assign_node, assign_node.targets, None)
+            # The caller unpacks (results, arguments): the output-slice call has no results.
+            self._visit_assign(assign_node, assign_node.targets, None)
 
         # Return SDFG return values, if exist
         if len(rets) == 1:
