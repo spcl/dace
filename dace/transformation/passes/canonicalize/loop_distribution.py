@@ -40,7 +40,6 @@ from dace.transformation.passes.analysis import loop_analysis
 from dace.transformation.passes.buffer_expansion import expand_iteration_private
 from dace.transformation.passes.canonicalize.dependences import (
     components,
-    dependences,
     expansion_groups,
     output_merged_components,
     region_setup,
@@ -218,10 +217,13 @@ def separates_ordered_side_effects(groups: list[list[ControlFlowBlock]]) -> bool
 
 def dependence_component_groups(
     loop: LoopRegion,
+    session: ProbeSession | None = None,
     tried: "weakref.WeakSet[LoopRegion] | None" = None,
     expanded_buffers: dict[int, list[str]] | None = None,
 ) -> list[list[ControlFlowBlock]] | None:
-    """Partition ``loop``'s body blocks into its dependence components, or ``None`` to refuse."""
+    """Partition ``loop``'s body blocks into its dependence components, or ``None`` to refuse. ``session`` holds the
+    loop probes of the caller's sweep; an expansion here forgets what it changed there."""
+    session = ProbeSession() if session is None else session
     if not loop.loop_variable or not loop_analysis.fixed_iteration_space(loop):
         return None
     if linear_blocks(loop, allow_assignments=True) is None:
@@ -234,18 +236,17 @@ def dependence_component_groups(
             direct_states = list(block.states())
         if any(state_has_dropped_access(state) for state in direct_states):
             return None
-    statements, deps = dependences(loop, (loop.loop_variable,))
+    axes = (loop.loop_variable,)
+    statements, params_of, bound, smt = region_setup(loop, axes)
+    deps = statement_dependences(statements, axes, params_of, bound, smt)
     groups = components(statements, deps) if linear_blocks(loop) is not None else []
     expanded_here = expanded_buffers.get(id(loop.sdfg), []) if expanded_buffers is not None else []
     if expanded_here and linear_blocks(loop) is not None:
-        axes = (loop.loop_variable,)
-        statements, params_of, bound, smt = region_setup(loop, axes)
-        deps = statement_dependences(statements, axes, params_of, bound, smt)
         groups = output_merged_components(statements, deps, expanded_here, axes, params_of, bound, smt)
     if len(groups) < 2:
         if tried is not None and loop in tried:
             return None
-        expanded = expansion_groups(loop, statements)
+        expanded = expansion_groups(loop, statements, (params_of, bound, smt), session)
         if expanded is None:
             return None
         if tried is not None:
@@ -256,7 +257,7 @@ def dependence_component_groups(
                 if name not in known:
                     known.append(name)
         expand_iteration_private(loop.sdfg, loop, expanded[1])
-        axes = (loop.loop_variable,)
+        session.forget(loop.sdfg)
         statements, params_of, bound, smt = region_setup(loop, axes)
         deps = statement_dependences(statements, axes, params_of, bound, smt)
         groups = output_merged_components(statements, deps, expanded[1], axes, params_of, bound, smt)
@@ -277,9 +278,11 @@ def dependence_component_groups(
 def distribute_loops(
     sdfg: SDFG,
     diagnostics: list[tuple[str, int, int]] | None = None,
-    grouping: Callable[[LoopRegion], list[list[ControlFlowBlock]] | None] = dependence_component_groups,
+    grouping: Callable[[LoopRegion, ProbeSession], list[list[ControlFlowBlock]] | None] = dependence_component_groups,
 ) -> int:
     """Distribute every loop of ``sdfg`` whose body splits into more than one dependence component."""
+    # The loop probes of the sweep share one session, each split forgetting the SDFG it changed
+    session = ProbeSession()
     count = 0
     changed = True
     refused: set[LoopRegion] = set()
@@ -288,14 +291,16 @@ def distribute_loops(
         for loop in list(sdfg.all_control_flow_regions(recursive=True)):
             if not isinstance(loop, LoopRegion) or loop in refused:
                 continue
-            groups = grouping(loop)
+            groups = grouping(loop, session)
             if groups is None or separates_ordered_side_effects(groups):
                 refused.add(loop)
                 continue
             if diagnostics is not None:
                 diagnostics.append((loop.label,) + parallel_level_diagnostic(loop, groups))
             refused -= set(enclosing_loops(loop, across_nested=True))
+            owner = loop.sdfg
             LoopFission._fission_blocks(loop, groups)
+            session.forget(owner)
             count += 1
             changed = True
             break
