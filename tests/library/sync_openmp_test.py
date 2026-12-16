@@ -85,6 +85,89 @@ def test_an_automatic_barrier_in_a_team_is_a_team_barrier():
     assert code.count("#pragma omp barrier") == 1 and "cooperative_groups" not in code
 
 
+N = 64
+
+
+def two_loops_sdfg(name: str, read: str, barrier: bool) -> dace.SDFG:
+    """A team runs ``A[i] = x[i] + 1`` then ``B[i] = 2 * A[read]``, two static ``omp for`` loops over ``0:N`` in one
+    state with no barrier between them, and, with ``barrier``, a grid ``Sync`` in a state after them."""
+    body = dace.SDFG(f"{name}_body")
+    for array, size in (("x", N), ("A", N + 1), ("B", N)):
+        body.add_array(array, (size,), dace.float64)
+    stage = body.add_state("stage", is_start_block=True)
+    a_node = stage.add_access("A")
+    for label, inputs, code, outputs, input_nodes, output_nodes in (
+        ("first", {"v": dace.Memlet("x[i]")}, "a = v + 1", {"a": dace.Memlet("A[i]")}, {}, {"A": a_node}),
+        ("second", {"a": dace.Memlet(f"A[{read}]")}, "b = 2 * a", {"b": dace.Memlet("B[i]")}, {"A": a_node}, {}),
+    ):
+        tasklet, entry, exit_ = stage.add_mapped_tasklet(
+            label,
+            {"i": f"0:{N}"},
+            inputs,
+            code,
+            outputs,
+            schedule=dace.ScheduleType.CPU_Multicore,
+            input_nodes=input_nodes,
+            output_nodes=output_nodes,
+            external_edges=True,
+        )
+        entry.map.omp_schedule = dace.OMPScheduleType.Static
+    if barrier:
+        body.add_state_after(stage, "wait").add_node(Sync("barrier", scope=SyncScope.GRID))
+
+    sdfg = dace.SDFG(name)
+    for array, size in (("x", N), ("A", N + 1), ("B", N)):
+        sdfg.add_array(array, (size,), dace.float64)
+    state = sdfg.add_state()
+    entry, exit_ = state.add_map("team", {"t": "0:1"}, schedule=dace.ScheduleType.CPU_Persistent)
+    entry.map.omp_num_threads = NTHREADS
+    nsdfg = state.add_nested_sdfg(body, {"x": None, "A": None}, {"A": None, "B": None})
+    for array in ("x", "A"):
+        state.add_memlet_path(
+            state.add_read(array),
+            entry,
+            nsdfg,
+            dst_conn=array,
+            memlet=dace.Memlet.from_array(array, sdfg.arrays[array]),
+        )
+    for array in ("A", "B"):
+        state.add_memlet_path(
+            nsdfg,
+            exit_,
+            state.add_write(array),
+            src_conn=array,
+            memlet=dace.Memlet.from_array(array, sdfg.arrays[array]),
+        )
+    return sdfg
+
+
+def test_loops_of_a_region_with_explicit_barriers_end_without_their_own():
+    """The team holds a ``Sync``, so its producer placed every barrier: both loops are ``nowait``. The second reads
+    only the element the same iteration of the first wrote, and a static schedule gives a thread the same iterations
+    of both, so no barrier is missing."""
+    sdfg = two_loops_sdfg("omp_explicit_barriers", "i", barrier=True)
+    sdfg.validate()
+    code = sdfg.generate_code()[0].clean_code
+    assert code.count("nowait schedule(static)") == 2 and code.count("#pragma omp barrier") == 1
+
+    x, a, b = np.arange(N, dtype=np.float64), np.zeros(N + 1), np.zeros(N)
+    sdfg(x=x, A=a, B=b)
+    assert np.array_equal(b, 2 * (x + 1))
+
+
+def test_a_loop_reading_another_iterations_element_without_a_barrier_is_refused():
+    sdfg = two_loops_sdfg("omp_explicit_barriers_race", "i + 1", barrier=True)
+    with pytest.raises(dace.sdfg.InvalidSDFGError, match="first_map .* second_map .* shares A"):
+        sdfg.validate()
+
+
+def test_loops_of_a_region_without_barriers_keep_their_own():
+    sdfg = two_loops_sdfg("omp_implicit_barriers", "i + 1", barrier=False)
+    sdfg.validate()
+    code = sdfg.generate_code()[0].clean_code
+    assert code.count("schedule(static)") == 2 and "nowait" not in code
+
+
 if __name__ == "__main__":
     test_team_barrier_orders_the_phases()
     test_warp_barrier_on_a_cpu_waits_for_nobody()
@@ -92,3 +175,6 @@ if __name__ == "__main__":
     test_worksharing_map_cannot_hold_a_barrier()
     test_grid_barrier_in_a_team_is_a_team_barrier()
     test_an_automatic_barrier_in_a_team_is_a_team_barrier()
+    test_loops_of_a_region_with_explicit_barriers_end_without_their_own()
+    test_a_loop_reading_another_iterations_element_without_a_barrier_is_refused()
+    test_loops_of_a_region_without_barriers_keep_their_own()

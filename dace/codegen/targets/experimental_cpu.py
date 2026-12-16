@@ -38,6 +38,7 @@ from dace.config import Config
 from dace.cpf_lowering import LoopClass, Reason
 from dace.frontend.python import astutils
 from dace.frontend.python.astutils import rname
+from dace.libraries.standard.nodes.sync import omp_nowait
 from dace.optionals import required
 from dace.ordered import OrderedSet
 from dace.properties import CodeBlock
@@ -517,7 +518,12 @@ class ExperimentalCPUCodeGen(CPUCodeGen):
         text = map_hint(node)
         if self.thread_zero_block(sdfg, cfg.state(state_id), node):
             # Rendered as thread 0's block, not a loop: the comment says what runs, not what a loop would be.
-            text = "\n".join([THREAD_ZERO_NOWAIT if node.map.omp_nowait else THREAD_ZERO, *text.split("\n")[1:]])
+            text = "\n".join(
+                [
+                    THREAD_ZERO_NOWAIT if omp_nowait(sdfg, cfg.state(state_id), node) else THREAD_ZERO,
+                    *text.split("\n")[1:],
+                ]
+            )
         # The header first, so the comment can say whether it carries ``omp simd``
         header = CodeIOStream()
         super()._generate_MapEntry(sdfg, cfg, dfg, state_id, node, function_stream, header)
