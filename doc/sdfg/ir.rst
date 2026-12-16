@@ -333,19 +333,23 @@ C/C++ and Fortran's ``/`` and ``MOD`` truncate the quotient toward zero. Python,
 
 Both conventions agree whenever the dividend is nonnegative and the divisor is positive. Because SDFGs
 can be constructed by different frontends, manipulated symbolically with SymPy, or built directly
-through the Python API, bare ``//`` and ``%`` have different meanings depending on where they are written:
+through the Python API, integer division and modulo have different meanings depending on where they are
+written:
 
-+-------------------------------------------+----------------------------+-------------------------+
-| Context                                   | Bare ``a // b``            | Bare ``a % b``          |
-+===========================================+============================+=========================+
-| SDFG IR symbolic expression (string)      | truncating (``int_floor``) | truncating (``CMod``)   |
-+-------------------------------------------+----------------------------+-------------------------+
-| Hand-written Python tasklet               | floored (``py_floor``)     | truncating (C++ ``%``)  |
-+-------------------------------------------+----------------------------+-------------------------+
-| SymPy in Python (``symbol``/``SymExpr``)  | floored (``py_floor``)     | floored (``sympy.Mod``) |
-+-------------------------------------------+----------------------------+-------------------------+
-| Python frontend (``@dace.program``)       | floored (``py_floor``)     | floored (``PyMod``)     |
-+-------------------------------------------+----------------------------+-------------------------+
++-------------------------------------------+--------------------------------+-----------------------------------+
+| Context                                   | Integer division               | Modulo / remainder                |
++===========================================+================================+===================================+
+| SDFG IR symbolic expression (string)      | ``//``: trunc. (``int_floor``) | ``%``: trunc. (``CMod``)          |
++-------------------------------------------+--------------------------------+-----------------------------------+
+| Hand-written Python tasklet               | ``//``: floor (``py_floor``)   | ``%``: trunc. (C++ ``%``)         |
++-------------------------------------------+--------------------------------+-----------------------------------+
+| SymPy in Python (``symbol``/``SymExpr``)  | ``//``: floor (``py_floor``)   | ``%``: floor (``sympy.Mod``)      |
++-------------------------------------------+--------------------------------+-----------------------------------+
+| Python frontend (``@dace.program``)       | ``//``: floor (``py_floor``)   | ``%``: floor (``PyMod``)          |
++-------------------------------------------+--------------------------------+-----------------------------------+
+| Fortran frontend (``dace-fortran``)       | ``/``: trunc. (``int_floor``)  | ``MOD``: trunc. (``FtnMod``);     |
+|                                           |                                | ``MODULO``: floor (``FtnModulo``) |
++-------------------------------------------+--------------------------------+-----------------------------------+
 
 In the SDFG IR
 ^^^^^^^^^^^^^^
