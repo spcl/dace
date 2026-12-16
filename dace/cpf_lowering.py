@@ -5525,14 +5525,16 @@ def vendor_wrapper(path: str, seen: set[str], hip: bool = False) -> tuple[list[s
                     depth -= 1
                 if not branch:
                     continue
-                define = re.match(r"\s*#\s*define\s+(\w+)(?:\s+(\w+))?", line)
-                if define:
-                    if define.group(2):
-                        renames[define.group(1)] = define.group(2)
-                    continue
-                if depth > 0:
-                    body.append(line.rstrip("\n"))
-                    continue
+            # A flag or an object-like rename only: a function-like macro stays in the text, where the banned check
+            # refuses it
+            define = re.match(r"\s*#\s*define\s+(\w+)(?:\s+(\w+))?\s*(?://.*)?$", line)
+            if define:
+                if define.group(2):
+                    renames[define.group(1)] = define.group(2)
+                continue
+            if branch is not None and depth > 0:
+                body.append(line.rstrip("\n"))
+                continue
             include = re.match(r'\s*#\s*include\s*([<"])([^>"]+)[>"]', line)
             if include and include.group(1) == "<":
                 headers.append(f"<{include.group(2)}>")
