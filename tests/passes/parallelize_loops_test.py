@@ -22,6 +22,7 @@ import pytest
 import dace
 from dace.properties import CodeBlock
 from dace.sdfg import nodes
+from dace.sdfg.facts_analysis import FactsAnalysis
 from dace.sdfg.propagation import propagate_memlets_sdfg
 from dace.sdfg.state import BreakBlock, ConditionalBlock, ControlFlowRegion, LoopRegion, SymbolResolver
 from dace.transformation.interstate.loop_to_map import (
@@ -747,7 +748,7 @@ def test_the_probes_of_a_sweep_derive_each_scopes_facts_once_per_lift(monkeypatc
     derived: Counter = Counter()
     outside: Counter = Counter()
     probing = [False]
-    original_derive, original_probe = SymbolResolver.derive_facts, LoopLift.can_lift
+    original_derive, original_probe = FactsAnalysis.derive_facts, LoopLift.can_lift
 
     def derive(self: SymbolResolver, block: Any, entry: Any) -> dace.symbolic.Facts:
         if probing[0]:
@@ -763,7 +764,7 @@ def test_the_probes_of_a_sweep_derive_each_scopes_facts_once_per_lift(monkeypatc
         finally:
             probing[0] = False
 
-    monkeypatch.setattr(SymbolResolver, "derive_facts", derive)
+    monkeypatch.setattr(FactsAnalysis, "derive_facts", derive)
     monkeypatch.setattr(LoopLift, "can_lift", probe)
     lifted = ParallelizeLoops(propagate=False).apply_pass(sdfg, {})
     assert lifted == 5 and len(candidate_loops(sdfg)) == 1, "the inner scatter must stay a loop, every other lift"
@@ -779,7 +780,7 @@ def test_every_shared_scope_fact_of_a_sweep_is_the_derived_one(program, monkeypa
 
     sdfg = program.to_sdfg(simplify=True)
     checked = [0]
-    original = SymbolResolver.facts_in_scope
+    original = FactsAnalysis.facts_in_scope
 
     def checked_facts(self: SymbolResolver, block: Any, entry: Any) -> dace.symbolic.Facts:
         facts = original(self, block, entry)
@@ -788,7 +789,7 @@ def test_every_shared_scope_fact_of_a_sweep_is_the_derived_one(program, monkeypa
             checked[0] += 1
         return facts
 
-    monkeypatch.setattr(SymbolResolver, "facts_in_scope", checked_facts)
+    monkeypatch.setattr(FactsAnalysis, "facts_in_scope", checked_facts)
     assert ParallelizeLoops(propagate=False).apply_pass(sdfg, {})
     assert checked[0] > 10, "no shared facts were read, so nothing was exercised"
 
