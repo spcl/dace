@@ -15,7 +15,7 @@ import numpy as np
 import pytest
 
 import dace
-from dace.codegen.targets.cpu import CPUCodeGen
+from dace.codegen.targets.experimental_cpu import ExperimentalCPUCodeGen
 from dace.config import set_temporary
 from dace.sdfg import nodes
 
@@ -76,9 +76,9 @@ def test_map_scope_key_is_independent_of_map_object_identity():
     exit_node = next(n for n in state.nodes() if isinstance(n, nodes.MapExit))
     entry_node = state.entry_node(exit_node)
 
-    key = CPUCodeGen.map_scope_key(sdfg, state.block_id, state, entry_node)
+    key = ExperimentalCPUCodeGen.map_scope_key(sdfg, state.block_id, state, entry_node)
     _split_map_identity(sdfg)
-    assert CPUCodeGen.map_scope_key(sdfg, state.block_id, state, state.entry_node(exit_node)) == key
+    assert ExperimentalCPUCodeGen.map_scope_key(sdfg, state.block_id, state, state.entry_node(exit_node)) == key
 
 
 def test_map_scope_key_distinguishes_sibling_maps():
@@ -97,7 +97,7 @@ def test_map_scope_key_distinguishes_sibling_maps():
 
     entries = [n for n in state.nodes() if isinstance(n, nodes.MapEntry)]
     assert len(entries) == 2
-    keys = {CPUCodeGen.map_scope_key(sdfg, state.block_id, state, e) for e in entries}
+    keys = {ExperimentalCPUCodeGen.map_scope_key(sdfg, state.block_id, state, e) for e in entries}
     assert len(keys) == 2
 
 

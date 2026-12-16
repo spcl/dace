@@ -14,7 +14,7 @@ import numpy as np
 import pytest
 
 import dace
-from dace.codegen.targets import cpu
+from dace.codegen.targets.experimental_cuda_helpers import block_reductions
 from dace.transformation.passes.canonicalize.finalize import finalize_for_target, offload_to_gpu
 from dace.transformation.passes.canonicalize.pipeline import canonicalize
 
@@ -268,9 +268,9 @@ def test_a_fold_into_one_element_of_an_array_is_no_scatter():
     """Reproducer (ICON velocity's CFL maximum into ``vcflmax[jb]``): the whole array was privatized per block, and
     ``CoarsenScatterKernels`` sized the kernel's threads down by 64 for it. A one-element target still folds."""
     sdfg, state, entry = element_fold(M)
-    assert not cpu.block_private_target(sdfg, state, entry, "h", sdfg.arrays["h"])
+    assert not block_reductions.block_private_target(sdfg, state, entry, "h", sdfg.arrays["h"])
     sdfg, state, entry = element_fold(1)
-    assert cpu.block_private_target(sdfg, state, entry, "h", sdfg.arrays["h"])
+    assert block_reductions.block_private_target(sdfg, state, entry, "h", sdfg.arrays["h"])
 
 
 def looping_scatter(inner) -> dace.SDFG:

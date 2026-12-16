@@ -11,11 +11,6 @@ from dace.codegen.dispatcher import DefinedType, TargetDispatcher
 from dace.codegen.prettycode import CodeIOStream
 from dace.codegen.python.kernel import holds_tile_ops
 from dace.codegen.targets.cpp import sym2cpp
-from dace.codegen.targets.cpu import (
-    collect_gpu_block_reductions,
-    drain_gpu_block_reduction,
-    register_gpu_block_reduction,
-)
 from dace.codegen.targets.cuda import (
     _named_idx,
     chiplet_padding_condition,
@@ -25,6 +20,11 @@ from dace.codegen.targets.cuda import (
     kernel_launch_qualifiers,
 )
 from dace.codegen.targets.cuda_tile import PRELUDE, CppKernelEmitter, CudaTileCpp, CudaTileCppFlags
+from dace.codegen.targets.experimental_cuda_helpers.block_reductions import (
+    collect_gpu_block_reductions,
+    drain_gpu_block_reduction,
+    register_gpu_block_reduction,
+)
 from dace.config import Config
 from dace.cpf_lowering import LoopClass, Reason
 from dace.sdfg import SDFG, ScopeSubgraphView, SDFGState, nodes
@@ -158,9 +158,13 @@ def open_block_reductions(
     reductions = collect_gpu_block_reductions(
         sdfg, cfg.state(state_id), scope_entry, block_dims, strategy.codegen._frame
     )
-    covered = strategy.codegen._cpu_codegen._gpu_block_reduction_covered
     for red in reductions:
-        stream.write(register_gpu_block_reduction(red, covered), cfg, state_id, scope_entry)
+        stream.write(
+            register_gpu_block_reduction(red, strategy.codegen._cpu_codegen._gpu_block_reduction_covered),
+            cfg,
+            state_id,
+            scope_entry,
+        )
     return reductions
 
 
@@ -174,9 +178,13 @@ def drain_block_reductions(
     stream: CodeIOStream,
 ):
     """Fold the partials :func:`open_block_reductions` declared; emit after the bounds guard closes."""
-    covered = strategy.codegen._cpu_codegen._gpu_block_reduction_covered
     for i, red in enumerate(reductions):
-        stream.write(drain_gpu_block_reduction(red, f"{label}_{i}", covered), cfg, state_id, scope_entry)
+        stream.write(
+            drain_gpu_block_reduction(red, f"{label}_{i}", strategy.codegen._cpu_codegen._gpu_block_reduction_covered),
+            cfg,
+            state_id,
+            scope_entry,
+        )
 
 
 def class_line_and_notes(hint: str | None, sdfg: SDFG) -> tuple[str, str]:

@@ -33,7 +33,7 @@ from dace.codegen.exceptions import CompilationError, CompilerConfigurationError
 from dace.config import Config
 from dace.libraries.standard.nodes.fill import FillLibraryNode
 from dace.sdfg import nodes
-from tests.codegen.readable.conftest import EXPERIMENTAL, LEGACY
+from tests.codegen.readable.conftest import EXPERIMENTAL, LEGACY, without_simd
 
 N, M, K = (dace.symbol(s) for s in ("N", "M", "K"))
 
@@ -217,13 +217,15 @@ def _gemm_equiv(blas_impl, gpu=False):
     base_c = np.zeros((6, 7))
 
     cl = copy.deepcopy(base_c)
-    _build_gemm("legacy", blas_impl, "mm_%s_leg" % blas_impl.lower(), gpu).compile()(
-        A=copy.deepcopy(a), B=copy.deepcopy(b), C=cl, M=6, K=5, N=7
-    )
     ce = copy.deepcopy(base_c)
-    _build_gemm(EXPERIMENTAL, blas_impl, "mm_%s_exp" % blas_impl.lower(), gpu).compile()(
-        A=copy.deepcopy(a), B=copy.deepcopy(b), C=ce, M=6, K=5, N=7
-    )
+    # A vectorized reduction reassociates its sum, and only the readable generator renders ``simd``
+    with without_simd():
+        _build_gemm("legacy", blas_impl, "mm_%s_leg" % blas_impl.lower(), gpu).compile()(
+            A=copy.deepcopy(a), B=copy.deepcopy(b), C=cl, M=6, K=5, N=7
+        )
+        _build_gemm(EXPERIMENTAL, blas_impl, "mm_%s_exp" % blas_impl.lower(), gpu).compile()(
+            A=copy.deepcopy(a), B=copy.deepcopy(b), C=ce, M=6, K=5, N=7
+        )
     assert np.array_equal(cl, ce), "%s: experimental output differs from legacy" % blas_impl
     return cl
 

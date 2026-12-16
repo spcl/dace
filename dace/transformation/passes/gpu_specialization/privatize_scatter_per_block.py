@@ -5,7 +5,7 @@ A kernel accumulating ``A[f(i, B), ...] (op)= v`` updates ``A`` with one global 
 CPU privatization (:mod:`~dace.transformation.passes.cpu_specialization.range_privatize_scatter_reductions`) gives each
 thread block a private copy of ``A``: its lanes fold into the copy, and after a barrier the block commits each element
 with one atomic. The code generator keeps a copy that fits in shared memory on its own
-(:func:`~dace.codegen.targets.cpu.block_private_capacities`); this pass gives the larger ones a ``[blocks, elements]``
+(:func:`~dace.codegen.targets.experimental_cuda_helpers.block_reductions.block_private_capacities`); this pass gives the larger ones a ``[blocks, elements]``
 buffer in global memory, one slice per block, and names it on the thread-block map in ``Map.gpu_block_private``.
 
 A slice pays only when a block covers many more writes than the copy has elements, so the kernel is grid-strided: a
@@ -14,7 +14,7 @@ grid of at most the blocks the device holds resident
 many iterations. The target must be an array of at
 most ``compiler.cuda.block_private_global_elements`` elements whose size does not grow with the iteration space, which
 the kernel only reduces into with one associative, commutative operator with an identity and never reads
-(:func:`~dace.codegen.targets.cpu.block_private_target`). Anything else keeps the atomics.
+(:func:`~dace.codegen.targets.experimental_cuda_helpers.block_reductions.block_private_target`). Anything else keeps the atomics.
 """
 
 from typing import Any
@@ -64,7 +64,7 @@ class PrivatizeScatterPerBlock(ppl.Pass):
 
     def privatize(self, state: SDFGState, entry: nodes.MapEntry, elements: int, limits: list[DeviceLimits]) -> int:
         """Privatize the large scatter targets of the kernel ``entry``. :returns: How many."""
-        from dace.codegen.targets.cpu import block_private_target, indirect_write
+        from dace.codegen.targets.experimental_cuda_helpers.block_reductions import block_private_target, indirect_write
 
         # Cheapest first: a reduction leaves the kernel
         wcr = [e for e in state.in_edges(state.exit_node(entry)) if e.data.wcr is not None and e.data.data]

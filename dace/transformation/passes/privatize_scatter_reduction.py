@@ -22,7 +22,7 @@ size is the bin count, independent of ``N``) and the reduction operator is one
 OpenMP's ``reduction`` clause supports (``+`` / ``*`` / ``min`` / ``max``), the
 whole buffer is marked as the map's reduction target so the CPU codegen emits
 ``#pragma omp parallel for reduction(op:hist[0:nbins])`` (see
-:func:`dace.codegen.targets.cpu.CPUCodeGen._collect_omp_reductions`, gated on
+:func:`dace.codegen.targets.experimental_cpu.ExperimentalCPUCodeGen.collect_omp_reductions`, gated on
 ``sdfg.openmp_array_reductions`` which ``canonicalize`` turns on). OpenMP then
 gives each thread a private, identity-initialised copy of ``hist``, the body
 accumulates into that private copy with no cross-thread contention, and the runtime

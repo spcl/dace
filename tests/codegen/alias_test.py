@@ -1,4 +1,4 @@
-# Copyright 2019-2022 ETH Zurich and the DaCe authors. All rights reserved.
+# Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
 """Tests aliasing analysis."""
 
 import re
@@ -61,17 +61,20 @@ def test_local_pointer_into_a_tasklet(may_alias):
     sdfg.add_array("A", [20], dace.float64, may_alias=may_alias)
     sdfg.add_array("B", [20], dace.float64)
     state = sdfg.add_state("s0")
+    # A preprocessor line keeps the readable generator from inlining the connectors, so ``_a`` stays a local pointer
     tasklet = state.add_tasklet(
-        "copy20", {"_a"}, {"_b"}, "for (int i = 0; i < 20; ++i) _b[i] = _a[i];", language=dace.Language.CPP
+        "copy20",
+        {"_a"},
+        {"_b"},
+        "#pragma omp simd\nfor (int i = 0; i < 20; ++i) _b[i] = _a[i];",
+        language=dace.Language.CPP,
     )
     tasklet.in_connectors["_a"] = dace.dtypes.pointer(dace.float64)
     tasklet.out_connectors["_b"] = dace.dtypes.pointer(dace.float64)
     state.add_edge(state.add_read("A"), None, tasklet, "_a", dace.Memlet("A[0:20]"))
     state.add_edge(tasklet, "_b", state.add_write("B"), None, dace.Memlet("B[0:20]"))
 
-    # The legacy generator reads the array through a local pointer; the readable one names the array directly
-    with dace.config.set_temporary("compiler", "cpu", "implementation", value="legacy"):
-        code = sdfg.generate_code()[0].clean_code
+    code = sdfg.generate_code()[0].clean_code
     declaration = next(line for line in code.splitlines() if "_a = " in line)
     assert ("__restrict__" in declaration) is (not may_alias), declaration
 

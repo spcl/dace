@@ -31,6 +31,7 @@ from tests.codegen.readable.conftest import (
     assert_outputs_equivalent,
     run_isolated,
     use_implementation,
+    without_simd,
 )
 
 N = dace.symbol("N")
@@ -105,7 +106,8 @@ def expand_and_run(program, inputs, symbols, implementation, blas_implementation
         sdfg.compile()(**work_arrays, **symbols)
         return work_arrays
 
-    with use_implementation(implementation):
+    # A vectorized reduction reassociates its sum, and only the readable generator renders ``simd``
+    with use_implementation(implementation), without_simd():
         if gpu:
             return work()
         return run_isolated(work)
