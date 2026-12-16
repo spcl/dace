@@ -287,7 +287,7 @@ class GPUGridStridedTiling(transformation.SingleStateTransformation):
                 tile_i_entry.remove_in_connector(e.dst_conn)
 
         # Interchange middle two maps
-        MapInterchange.apply_to(sdfg, outer_map_entry=o_entry, inner_map_entry=tile_i_entry)
+        MapInterchange.apply_to(sdfg, outer_map_entry=o_entry, inner_map_entry=tile_i_entry, annotate=False)
 
     @staticmethod
     def annotates_memlets():
