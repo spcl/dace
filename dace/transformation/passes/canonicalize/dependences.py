@@ -12,7 +12,7 @@ import enum
 import functools
 import math
 from dataclasses import dataclass
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import sympy as sp
 
@@ -32,6 +32,9 @@ from dace.transformation.passes.analysis import loop_analysis
 from dace.transformation.passes.buffer_expansion import iteration_private_buffers
 from dace.transformation.passes.canonicalize.value_forwarding import wcr_writer
 from dace.transformation.passes.loop_fission import linear_blocks
+
+if TYPE_CHECKING:
+    from dace.transformation.passes.parallelization.parallelize_loops import ProbeSession
 
 
 @dataclass(frozen=True)
@@ -73,8 +76,11 @@ def parsed_bound(bound: object) -> sp.Basic:
 
 
 def bound_names(expr: sp.Basic) -> set[str]:
-    """Free symbol names of an expression."""
-    return {str(symbol) for symbol in expr.free_symbols}
+    """Free symbol names of an expression: a plain symbol prints as its name, so that is read instead of printed."""
+    return {
+        symbol.name if isinstance(symbol, sp.Symbol) and not isinstance(symbol, (sp.Dummy, sp.Wild)) else str(symbol)
+        for symbol in expr.free_symbols
+    }
 
 
 def owner_arrays(body: SDFGState | ControlFlowRegion) -> dict[str, object]:
@@ -903,8 +909,10 @@ def expanded_subset(subset: subsets.Range, slot: Any) -> subsets.Range:
     return subsets.Range([(expr, expr, 1), *subset.ndrange()])
 
 
-def expansion_candidates(loop: LoopRegion, statements: list[Statement]) -> tuple[list[str], Any] | None:
-    """Privatizable transients coupling blocks and the per-iteration slot."""
+def expansion_candidates(
+    loop: LoopRegion, statements: list[Statement], session: "ProbeSession"
+) -> tuple[list[str], Any] | None:
+    """Privatizable transients coupling blocks and the per-iteration slot; ``session`` probes whether ``loop`` lifts."""
     if not loop.loop_variable:
         return None
     sdfg = loop.sdfg
@@ -919,10 +927,7 @@ def expansion_candidates(loop: LoopRegion, statements: list[Statement]) -> tuple
         accumulated |= writes & reads
     shared = {name for name, count in seen.items() if count > 1}
     transients = {name for name in shared & accumulated if sdfg.arrays[name].transient}
-    # avoid an import cycle (parallelize_loops reaches the canonicalization package)
-    from dace.transformation.passes.parallelization.parallelize_loops import loop_parallelizes
-
-    if not transients or loop_parallelizes(loop):
+    if not transients or session.verdict(loop).accepted:
         return None
     return iteration_private_buffers(sdfg, loop, shared)
 
@@ -956,11 +961,17 @@ def output_merged_components(
     return components(statements, [*deps, *extra])
 
 
-def expansion_groups(loop: LoopRegion, statements: list[Statement]) -> tuple[list[list[int]], list[str]] | None:
-    """Components after per-iteration expansion and buffers to expand, or None."""
+def expansion_groups(
+    loop: LoopRegion,
+    statements: list[Statement],
+    setup: tuple[list[set[str]], set[str], tuple[object, object, object, set[str], str] | None],
+    session: "ProbeSession",
+) -> tuple[list[list[int]], list[str]] | None:
+    """Components after per-iteration expansion and buffers to expand, or None. ``setup`` is the scope params,
+    bound names and SMT oracle :func:`region_setup` gave with ``statements``."""
     if not loop.loop_variable:
         return None
-    found = expansion_candidates(loop, statements)
+    found = expansion_candidates(loop, statements, session)
     if found is None:
         return None
     buffers, slot = found
@@ -980,7 +991,7 @@ def expansion_groups(loop: LoopRegion, statements: list[Statement]) -> tuple[lis
         for statement in statements
     ]
     axes = (loop.loop_variable,)
-    _, params_of, bound, smt = region_setup(loop, axes)
+    params_of, bound, smt = setup
     simulated_deps = statement_dependences(simulated, axes, params_of, bound, smt)
     groups = output_merged_components(simulated, simulated_deps, buffers, axes, params_of, bound, smt)
     if len(groups) < 2:
