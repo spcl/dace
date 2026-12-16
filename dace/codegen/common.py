@@ -241,10 +241,12 @@ def emits_tree_reductions(experimental: bool) -> bool:
 def cuda_emits_tree_reductions() -> bool:
     """:func:`emits_tree_reductions` for whichever CUDA codegen ``compiler.cuda.implementation`` picks.
 
-    For callers outside codegen (a pass sizing thread blocks for a fold that codegen may or may not
-    emit) that have no code generator to ask.
+    The fold redirects each thread's WCR write into its register partial, which only the readable CPU generator
+    (the one emitting the kernel tasklets) does: under main's ``CPUCodeGen`` the per-thread write stays an atomic.
     """
-    return emits_tree_reductions(config.Config.get("compiler", "cuda", "implementation") == "experimental")
+    return readable_cpu() and emits_tree_reductions(
+        config.Config.get("compiler", "cuda", "implementation") == "experimental"
+    )
 
 
 def get_gpu_backend() -> str:

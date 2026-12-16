@@ -115,6 +115,17 @@ def test_single_line_no_block(require_experimental):
     assert LEGACY_SEPARATOR in legacy
 
 
+# Reproducer: main's CPUCodeGen driving the experimental CUDA generator raised AttributeError on the block-reduction
+# state only the readable CPU generator holds.
+@pytest.mark.parametrize("implementation, folds", [(LEGACY, False), (EXPERIMENTAL, True)])
+def test_a_device_wcr_folds_per_block_only_under_the_readable_cpu_generator(implementation, folds):
+    """Main's CPU generator keeps the kernel's per-thread atomic, the readable one folds by gpucub::BlockReduce."""
+    with dace.config.set_temporary("compiler", "cuda", "device_multiprocessors", value=82):
+        code = generated_for(wcr_reduction_sdfg, f"wcr_fold_{implementation}", implementation, gpu=True)
+    assert ("gpucub::BlockReduce" in code) is folds
+    assert "reduce_atomic" in code
+
+
 # #
 # Numerical equivalence (compile + run): CPU (fork) and GPU (in-process)
 # #
@@ -175,6 +186,8 @@ if __name__ == "__main__":
         print("experimental readable codegen not ready; skipping")
     else:
         test_single_line_no_block(None)
+        test_a_device_wcr_folds_per_block_only_under_the_readable_cpu_generator(LEGACY, False)
+        test_a_device_wcr_folds_per_block_only_under_the_readable_cpu_generator(EXPERIMENTAL, True)
         test_single_line_bit_exact(None, "cpu")
         test_wcr_reduction_bit_exact(None, "cpu")
         test_single_line_bit_exact(None, "gpu")
