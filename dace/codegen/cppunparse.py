@@ -119,7 +119,6 @@ _IMPLICITLY_CONVERTING_TYPES = frozenset(dtypes.FLOAT_TYPES - {dtypes.float32, d
 
 
 def _is_str_constant(node: ast.AST) -> bool:
-    # ``ast.Str`` was removed in Python 3.14; it matched a string ``ast.Constant``.
     return isinstance(node, ast.Constant) and isinstance(node.value, str)
 
 
@@ -691,13 +690,6 @@ class CPPUnparser:
     def _Assign(self, t):
         self.fill()
 
-        # ``out = IT(cond, value)`` -- the write-only conditional write. Unlike ``ITE(c, t, e)``
-        # this has NO else arm, so it cannot be a function: there is no value to return when the
-        # predicate is false, and the destination must keep whatever it already held. It is
-        # inherently a STATEMENT, so lower it as one -- exactly the guarded assignment the Python
-        # frontend emits for a masked assignment ``A[mask] = value``, and what the tile path turns
-        # into a masked ``TileScatter``. Emitting it here makes ``IT`` a first-class primitive
-        # everywhere (like ``ITE``), so a masked write no longer has to stay tile-only.
         conditional_write = self._conditional_write_parts(t)
         if conditional_write is not None:
             target, cond, value = conditional_write
@@ -1405,8 +1397,6 @@ class CPPUnparser:
         return True
 
     def _BinOp(self, t):
-        # Two numeric literals whose result is complex fold to one complex constant, so that no
-        # int/complex mixed arithmetic (illegal for std::complex) is emitted.
         if self._complex_literal_fold(t):
             return
         if self._is_floored(t.op):
@@ -1456,13 +1446,11 @@ class CPPUnparser:
                 )
                 self.write(runtime_call("reciprocal", [base]) if negative else "(%s)" % base)
                 return
-            elif power is not None and (float(power) == 0.5 or float(power) == -0.5):  # Square root
+            elif power is not None and (float(power) == 0.5 or float(power) == -0.5):
                 root = runtime_call("dace::math::sqrt", [self.render(t.left)], self.c_argument_types([t.left]))
-                # rsqrt
                 self.write(runtime_call("reciprocal", [root]) if float(power) == -0.5 else root)
                 return
 
-            # A ``p/q`` exponent is C++ integer division: ``pow(x, 1/3)`` is ``pow(x, 0)``
             quotient = quotient_exponent(t.right)
             if quotient is not None:
                 numerator, denominator, negated = quotient
@@ -1613,8 +1601,7 @@ class CPPUnparser:
     # Bitwise and shift functions arriving as a CALL rather than an operator. ``dace.symbolic``
     # models every Python bitwise operator as a function (``a & b`` parses to ``__bitwise_and``),
     # and a producer that writes a tasklet body with ``str()`` instead of ``symstr`` keeps that
-    # call spelling -- ``__bitwise_and(c, 1)``. C++ has no such function, so the body reached the
-    # compiler as a call to an undeclared name. Both spellings are listed: the ``__``-prefixed
+    # call spelling -- ``__bitwise_and(c, 1)``. Both spellings are listed: the ``__``-prefixed
     # variants come from a parsed operator, the bare ones from the frontend's own replacements.
     callbinops = {
         "bitwise_and": ast.BitAnd,

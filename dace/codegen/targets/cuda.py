@@ -49,7 +49,6 @@ from dace.sdfg.state import ControlFlowRegion, StateSubgraphView, SymbolResolver
 from dace.transformation import gpu_helpers
 from dace.transformation import helpers as xfh
 from dace.transformation.dataflow.add_threadblock_map import AddThreadBlockMap
-from dace.transformation.passes import analysis as ap
 from dace.transformation.passes import gpu_shared_memory, move_array_out_of_kernel
 
 if TYPE_CHECKING:
@@ -173,6 +172,8 @@ class CUDACodeGen(TargetCodeGenerator):
 
         # Positions at which to deallocate memory pool arrays
         self.pool_release: dict[tuple[SDFG, str], tuple[SDFGState, set[nodes.Node]]] = {}
+        # Every pooled array released early, which the end of its lifetime must not free again
+        self.pool_released_early: set[tuple[SDFG, str]] = set()
         self.has_pool = False
 
         # Register dispatchers
@@ -359,101 +360,14 @@ class CUDACodeGen(TargetCodeGenerator):
         :param top_sdfg: The top-level SDFG to traverse.
         :raises ValueError: If the backend does not support memory pools.
         """
-        # Find release points for every array in every SDFG
-        reachability = access_nodes = None
-        for sdfg in top_sdfg.all_sdfgs_recursive():
-            # Skip SDFGs without memory pool hints
-            pooled = {
-                aname
-                for aname, arr in sdfg.arrays.items()
-                if isinstance(arr, (dt.Array, dt.Scalar, dt.Structure)) and arr.pool is True and arr.transient
-            }
-            if not pooled:
-                continue
+        from dace.codegen.targets.experimental_cuda_helpers.kernel_codegen import (
+            compute_pool_release,
+            tag_default_stream,
+        )
+
+        if compute_pool_release(top_sdfg, self.pool_release, tag_default_stream):
             self.has_pool = True
-
-            # Keep only global arrays
-            pooled = filter(
-                lambda aname: (
-                    sdfg.arrays[aname].lifetime
-                    in (
-                        dtypes.AllocationLifetime.Global,
-                        dtypes.AllocationLifetime.Persistent,
-                        dtypes.AllocationLifetime.External,
-                    )
-                ),
-                pooled,
-            )
-
-            # Lazily compute reachability and access nodes
-            if reachability is None:
-                reachability = ap.StateReachability().apply_pass(top_sdfg, {})
-                access_nodes = ap.FindAccessStates().apply_pass(top_sdfg, {})
-
-            reachable = reachability[sdfg.cfg_id]
-            access_sets = access_nodes[sdfg.cfg_id]
-            for state in sdfg.states():
-                # Find all data descriptors that will no longer be used after this state
-                last_state_arrays: set[str] = {
-                    s
-                    for s in access_sets
-                    if s in pooled and state in access_sets[s] and not (access_sets[s] & reachable[state]) - {state}
-                }
-
-                anodes = list(state.data_nodes())
-                for aname in last_state_arrays:
-                    # Find out if there is a common descendant access node.
-                    # If not, release at end of state
-                    ans = [an for an in anodes if an.data == aname]
-                    terminator = None
-                    for an1 in ans:
-                        if all(nx.has_path(state.nx, an2, an1) for an2 in ans if an2 is not an1):
-                            terminator = an1
-                            break
-
-                    # Enforce a cuda_stream field so that the state-wide deallocation would work
-                    if not hasattr(an1, "_cuda_stream"):
-                        an1._cuda_stream = "nullptr"
-
-                    # If access node was found, find the point where all its reads are complete
-                    terminators = set()
-                    if terminator is not None:
-                        parent = state.entry_node(terminator)
-                        # If within a scope, once all memlet paths going out of that scope are complete,
-                        # it is time to release the memory
-                        if parent is not None:
-                            # Just to be safe, release at end of state (e.g., if misused in Sequential map)
-                            terminators = set()
-                        else:
-                            # Otherwise, find common descendant (or end of state) following the ends of
-                            # all memlet paths (e.g., (a)->...->[tasklet]-->...->(b))
-                            for e in state.out_edges(terminator):
-                                if isinstance(e.dst, nodes.EntryNode):
-                                    terminators.add(state.exit_node(e.dst))
-                                else:
-                                    terminators.add(e.dst)
-                            # After all outgoing memlets of all the terminators have been processed, memory
-                            # will be released
-
-                    self.pool_release[(sdfg, aname)] = (state, terminators)
-
-            # If there is unfreed pooled memory, free at the end of the SDFG
-            unfreed = {arr for arr in pooled if (sdfg, arr) not in self.pool_release}
-            if unfreed:
-                # Find or make single sink node
-                sinks = sdfg.sink_nodes()
-                if len(sinks) == 1:
-                    sink = sinks[0]
-                elif len(sinks) > 1:
-                    sink = sdfg.add_state()
-                    for s in sinks:
-                        sdfg.add_edge(s, sink)
-                else:  # len(sinks) == 0:
-                    raise ValueError("End state not found when trying to free pooled memory")
-
-                # Add sink as terminator state
-                for arr in unfreed:
-                    self.pool_release[(sdfg, arr)] = (sink, set())
+        self.pool_released_early = set(self.pool_release)
 
     # Generate final code
     def get_generated_codeobjects(self):
@@ -492,10 +406,10 @@ class CUDACodeGen(TargetCodeGenerator):
         if self.has_pool:
             poolcfg = int(Config.get("compiler", "cuda", "mempool_release_threshold"))
             pool_header = """
-    {backend}MemPool_t mempool;
-    DACE_GPU_CHECK({backend}DeviceGetDefaultMemPool(&mempool, __dace_device));
-    uint64_t threshold = {poolcfg_threshold};
-    DACE_GPU_CHECK({backend}MemPoolSetAttribute(mempool, {backend}MemPoolAttrReleaseThreshold, &threshold));
+    {backend}MemPool_t __dace_mempool;
+    DACE_GPU_CHECK({backend}DeviceGetDefaultMemPool(&__dace_mempool, __dace_device));
+    uint64_t __dace_mempool_release_threshold = {poolcfg_threshold};
+    DACE_GPU_CHECK({backend}MemPoolSetAttribute(__dace_mempool, {backend}MemPoolAttrReleaseThreshold, &__dace_mempool_release_threshold));
 """.format(backend=self.backend, poolcfg_threshold=("UINT64_MAX" if poolcfg == -1 else poolcfg))
 
         self._codeobject.code = """
@@ -1057,7 +971,7 @@ void __dace_alloc_{location}(uint32_t {size}, dace::GPUStream<{type}, {is_pow2}>
 
         if nodedesc.storage == dtypes.StorageType.GPU_Global:
             if nodedesc.pool:
-                if (sdfg, dataname) not in self.pool_release:  # If pooled, will be freed somewhere else
+                if (sdfg, node.data) not in self.pool_released_early:  # If pooled, freed somewhere else
                     cudastream = common.gpu_stream_expr(getattr(node, "_cuda_stream", "nullptr"))
                     callsite_stream.write(
                         "DACE_GPU_CHECK(%sFreeAsync(%s, %s));\n" % (self.backend, dataname, cudastream),
@@ -1067,8 +981,10 @@ void __dace_alloc_{location}(uint32_t {size}, dace::GPUStream<{type}, {is_pow2}>
                     )
             else:
                 callsite_stream.write(f"DACE_GPU_CHECK({self.backend}Free({dataname}));\n", cfg, state_id, node)
+            callsite_stream.write(f"{self.ptr(node.data, nodedesc, sdfg)} = nullptr;\n", cfg, state_id, node)
         elif nodedesc.storage == dtypes.StorageType.CPU_Pinned:
             callsite_stream.write(f"DACE_GPU_CHECK({self.backend}FreeHost({dataname}));\n", cfg, state_id, node)
+            callsite_stream.write(f"{self.ptr(node.data, nodedesc, sdfg)} = nullptr;\n", cfg, state_id, node)
         elif nodedesc.storage == dtypes.StorageType.GPU_Shared or nodedesc.storage == dtypes.StorageType.Register:
             pass  # Do nothing
         else:
@@ -2359,15 +2275,9 @@ int dace_number_blocks = ((int) ceil({fraction} * dace_number_SMs)) * {occupancy
                 scope_entry,
             )
 
-        # Beyond the limit, devices only grant dynamic shared memory to kernels that opt in
-        limit = common.gpu_max_static_shared_memory()
-        if (dynsmem_size > limit) != False:
-            request = (
-                f'DACE_KERNEL_REQUEST_DYNAMIC_SHARED_MEMORY({kernel_name}, "{kernel_name}", {_topy(dynsmem_size)});'
-            )
-            if symbolic.issymbolic(dynsmem_size):
-                request = f"if (({_topy(dynsmem_size)}) > {limit}) {{\n{request}\n}}"
-            self._localcode.write(request, cfg, state_id, scope_entry)
+        from dace.codegen.targets.experimental_cuda_helpers.kernel_codegen import dynamic_shared_memory_request
+
+        self._localcode.write(dynamic_shared_memory_request(kernel_name, scope_entry), cfg, state_id, scope_entry)
 
         self._localcode.write(
             """

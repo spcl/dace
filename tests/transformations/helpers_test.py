@@ -1,9 +1,11 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
 
+import ast
+
 import dace
 from dace.properties import CodeBlock
 from dace.sdfg.state import ConditionalBlock, ControlFlowBlock, ControlFlowRegion, LoopRegion
-from dace.transformation.helpers import all_isedges_between, reconnect_edge_through_map
+from dace.transformation.helpers import all_isedges_between, names_in, reconnect_edge_through_map
 from dace.transformation.passes.analysis.loop_analysis import enclosing_loops
 from dace.transformation.passes.cpu_specialization.chunk_stream_compaction import inside_map
 
@@ -274,6 +276,12 @@ def test_inside_map_is_false_above_the_map() -> None:
     assert inside_map(deep)
 
 
+def test_names_in_reads_expression_statement_and_ast() -> None:
+    assert names_in("a[i] + min(b, c)") == {"a", "i", "min", "b", "c"}
+    assert names_in("i = i + 1\nif a[i] > b: pass") == {"i", "a", "b"}
+    assert list(names_in(ast.parse("b + a + b", mode="eval"))) == ["b", "a"]
+
+
 if __name__ == "__main__":
     test_all_isedges_between_consecutive_loops()
     test_all_isedges_between_nested_loops()
@@ -288,3 +296,4 @@ if __name__ == "__main__":
     test_inside_map_false_without_an_enclosing_map()
     test_inside_map_counts_a_map_inside_a_loop()
     test_inside_map_is_false_above_the_map()
+    test_names_in_reads_expression_statement_and_ast()

@@ -15,7 +15,6 @@ on the canonical form. 15% rule: the full-sweep gain measurement is pending (no 
 until that sweep either confirms the gain or deletes it.
 """
 
-import ast
 from typing import Any
 
 import sympy
@@ -25,6 +24,7 @@ from dace.sdfg import nodes
 from dace.sdfg.state import LoopRegion
 from dace.symbolic_facts import DistinctGroup, PremiseKind
 from dace.transformation import pass_pipeline as ppl
+from dace.transformation.helpers import names_in
 from dace.transformation.passes.analysis import array_facts, loop_analysis
 
 INT32_RANGE = (-(2**31), 2**31 - 1)
@@ -61,10 +61,6 @@ def trip_count_below_break_even(loop: LoopRegion) -> bool:
         return False
     count = sympy.sympify(symbolic.simplify((end - start) // step + 1))
     return bool(count.is_number and count <= BREAK_EVEN_SWEEPS)
-
-
-def names_in(code: str) -> set[str]:
-    return {n.id for n in ast.walk(ast.parse(code)) if isinstance(n, ast.Name)}
 
 
 def varying_names(loop: LoopRegion) -> set[str]:

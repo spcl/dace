@@ -1344,8 +1344,12 @@ def single_meaningful_conditional(inner: SDFG) -> ConditionalBlock | None:
     return cbs[0]
 
 
-def staged_guard(inner: SDFG) -> bool:
-    """Whether ``inner`` is one single-arm guard after non-empty states that write only transients (its staged test)."""
+def staged_guard(
+    inner: SDFG,
+    map_params: Iterable[str] | None = None,
+    symbol_mapping: Mapping[str, Any] | None = None,
+) -> bool:
+    """Whether ``inner`` is one single-arm guard after non-empty transient-writing states whose staged test depends on ``map_params``."""
     cbs = [b for b in inner.nodes() if isinstance(b, ConditionalBlock)]
     if len(cbs) != 1 or len(cbs[0].branches) != 1 or cbs[0].branches[0][0] is None:
         return False
@@ -1354,7 +1358,95 @@ def staged_guard(inner: SDFG) -> bool:
         return False
     if all(b.number_of_nodes() == 0 for b in prelude):
         return False
-    return all(inner.arrays[node.data].transient for b in prelude for node in b.data_nodes() if is_written(b, node))
+    if not all(inner.arrays[node.data].transient for b in prelude for node in b.data_nodes() if is_written(b, node)):
+        return False
+    if any(not isinstance(node, (nodes.AccessNode, nodes.Tasklet)) for b in prelude for node in b.nodes()):
+        return True  # Fail closed: unanalyzed staging dataflow may carry the parameter.
+    parent_node = inner.parent_nsdfg_node
+    if map_params is None:
+        state = inner.parent
+        if isinstance(parent_node, nodes.NestedSDFG) and isinstance(state, SDFGState):
+            found: set[str] = set()
+            scope = state.entry_node(parent_node)
+            while scope is not None:
+                if isinstance(scope, nodes.MapEntry):
+                    found |= {str(p) for p in scope.map.params}
+                scope = state.entry_node(scope)
+            map_params = found
+        else:
+            map_params = set(inner.symbols)
+    params = {str(p) for p in map_params}
+    if not params:
+        return False
+    if symbol_mapping is None:
+        symbol_mapping = parent_node.symbol_mapping if isinstance(parent_node, nodes.NestedSDFG) else {}
+    mapping = dict(symbol_mapping)
+
+    def depends(name: str) -> bool:
+        if name in params:
+            return True
+        if name in mapping:
+            _, resolved_syms = resolve_through_mapping(CodeBlock(name), mapping)
+            return bool(resolved_syms & params)
+        return False
+
+    def expr_depends(expr: str) -> bool:
+        return any(depends(name) for name in identifiers_in(expr))
+
+    def names_depend(names: Iterable[str]) -> bool:
+        return any(depends(str(name)) for name in names)
+
+    assignments = [(lhs, rhs) for edge in inner.all_interstate_edges() for lhs, rhs in edge.data.assignments.items()]
+    tainted: set[str] = set()
+    tainted_symbols: set[str] = {name for name in inner.symbols if depends(name)}
+    changed = True
+    while changed:
+        changed = False
+        for lhs, rhs in assignments:
+            if lhs not in tainted_symbols and (
+                expr_depends(rhs) or any(name in tainted or name in tainted_symbols for name in identifiers_in(rhs))
+            ):
+                tainted_symbols.add(lhs)
+                changed = True
+        for state in prelude:
+            tainted_nodes: set[nodes.Tasklet] = {
+                node
+                for node in state.nodes()
+                if isinstance(node, nodes.Tasklet)
+                and (
+                    expr_depends(node.code.as_string)
+                    or any(name in tainted_symbols for name in identifiers_in(node.code.as_string))
+                )
+            }
+            state_changed = True
+            while state_changed:
+                state_changed = False
+                for edge in state.edges():
+                    subset_syms: set[str] = set()
+                    for subset in (edge.data.subset, edge.data.other_subset):
+                        if subset is not None:
+                            subset_syms |= {str(s) for s in subset.free_symbols}
+                    dep = names_depend(subset_syms)
+                    src_taint = (
+                        edge.src.data in tainted
+                        if isinstance(edge.src, nodes.AccessNode)
+                        else edge.src in tainted_nodes
+                    )
+                    if not (dep or src_taint):
+                        continue
+                    if isinstance(edge.dst, nodes.Tasklet):
+                        if edge.dst not in tainted_nodes:
+                            tainted_nodes.add(edge.dst)
+                            state_changed = changed = True
+                    elif (
+                        isinstance(edge.dst, nodes.AccessNode)
+                        and is_written(state, edge.dst)
+                        and edge.dst.data not in tainted
+                    ):
+                        tainted.add(edge.dst.data)
+                        state_changed = changed = True
+    cond = cbs[0].branches[0][0]
+    return any(depends(name) or name in tainted or name in tainted_symbols for name in identifiers_in(cond.as_string))
 
 
 def resolve_through_mapping(cond: CodeBlock, symbol_mapping: dict[str, Any]) -> tuple[str, set[str]]:
@@ -1514,10 +1606,11 @@ def equal_guards_at(st: SDFGState, me: nodes.MapEntry) -> list[nodes.NestedSDFG]
     body = [n for n in st.nodes() if st.entry_node(n) is me]
     if any(not isinstance(n, (nodes.NestedSDFG, nodes.Tasklet, nodes.AccessNode, nodes.MapExit)) for n in body):
         return None
+    map_params = {str(p) for p in me.map.params}
     guards: list[nodes.NestedSDFG] = []
     conditions: list[str] = []
     for ns in (n for n in body if isinstance(n, nodes.NestedSDFG)):
-        if staged_guard(ns.sdfg):
+        if staged_guard(ns.sdfg, map_params, ns.symbol_mapping):
             # A demoted guard (``cond[i]`` staged into a scalar) still predicates its work: its test reads a value
             # the body loads per element, so no invariant guard equals it and unswitching one around it would only
             # duplicate the map.
@@ -1533,7 +1626,6 @@ def equal_guards_at(st: SDFGState, me: nodes.MapEntry) -> list[nodes.NestedSDFG]
         return None
     if not all(symbolic.guards_equal(conditions[0], c) for c in conditions[1:]):
         return None
-    map_params = {str(p) for p in me.map.params}
     mx = st.exit_node(me)
     written = {e.data.data for e in st.in_edges(mx) if e.data.data is not None}
     written |= {n.data for n in body if isinstance(n, nodes.AccessNode) and st.in_degree(n) > 0}

@@ -22,7 +22,7 @@ from typing import Any
 import sympy
 from ordered_set import OrderedSet
 
-from dace import SDFG, InterstateEdge, SDFGState, properties, symbolic
+from dace import SDFG, InterstateEdge, SDFGState, dtypes, properties, symbolic
 from dace.frontend.python import astutils
 from dace.sdfg import state as cf
 from dace.transformation import pass_pipeline as ppl
@@ -50,6 +50,83 @@ def order_free(assignments: dict[str, str]) -> bool:
     )
 
 
+_INTEGER_DIVISION_CALLS = frozenset(
+    {
+        "CMod",
+        "FtnMod",
+        "PyMod",
+        "Mod",
+        "c_mod",
+        "ftn_mod",
+        "py_mod",
+        "py_floor",
+        "int_floor",
+        "int_ceil",
+        "PyFloor",
+        "__int_floor",
+    }
+)
+
+
+def floating(node: ast.expr, sdfg: SDFG) -> bool:
+    """Whether ``node`` is definitely floating-point, so ``/`` cannot trap on a zero divisor."""
+    if isinstance(node, ast.Constant):
+        return isinstance(node.value, float)
+    if isinstance(node, ast.Name):
+        dtype = sdfg.symbols.get(node.id) or (sdfg.arrays[node.id].dtype if node.id in sdfg.arrays else None)
+        return dtype is not None and (dtype in dtypes.FLOAT_TYPES or dtype.is_complex())
+    if isinstance(node, ast.Subscript):
+        return floating(node.value, sdfg)
+    if isinstance(node, ast.UnaryOp):
+        return floating(node.operand, sdfg)
+    if isinstance(node, ast.BinOp):
+        if isinstance(node.op, ast.FloorDiv | ast.Mod):
+            return False
+        return floating(node.left, sdfg) or floating(node.right, sdfg)
+    if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == "float":
+        return True
+    return False
+
+
+def provably_nonzero(node: ast.expr, sdfg: SDFG) -> bool:
+    """Whether ``node`` is a nonzero literal or proven nonzero under the SDFG's symbol facts."""
+    try:
+        expr = symbolic.pystr_to_symbolic(ast.unparse(node))
+        if expr.is_number:
+            return expr.is_zero is False
+        return symbolic.holds(symbolic.Relation(symbolic.RelationKind.NE, expr, sympy.Integer(0)), sdfg.facts())
+    except Exception:
+        return False
+
+
+def arithmetic_safe(rhs: str, sdfg: SDFG) -> bool:
+    """Whether every integer division or modulo in ``rhs`` has a provably nonzero divisor."""
+    try:
+        tree = ast.parse(rhs.strip(), mode="eval")
+    except SyntaxError:
+        return False
+    for node in ast.walk(tree):
+        divisor = None
+        if isinstance(node, ast.BinOp):
+            if isinstance(node.op, ast.FloorDiv | ast.Mod):
+                divisor = node.right
+            elif isinstance(node.op, ast.Div) and not (floating(node.left, sdfg) or floating(node.right, sdfg)):
+                divisor = node.right
+        elif isinstance(node, ast.Call):
+            name = (
+                node.func.id
+                if isinstance(node.func, ast.Name)
+                else node.func.attr
+                if isinstance(node.func, ast.Attribute)
+                else None
+            )
+            if name in _INTEGER_DIVISION_CALLS and len(node.args) >= 2:
+                divisor = node.args[1]
+        if divisor is not None and not provably_nonzero(divisor, sdfg):
+            return False
+    return True
+
+
 def branch_assignments(region: cf.ControlFlowRegion) -> dict[str, str] | None:
     """The assignments a branch makes, composed in order, when it is a chain of empty states joined by unconditional
     edges; ``None`` for any other branch."""
@@ -66,7 +143,9 @@ def branch_assignments(region: cf.ControlFlowRegion) -> dict[str, str] | None:
             return None
         env.update({key: substitute(value, env) for key, value in assignments.items()})
         block, visited = edges[0].dst, visited + 1
-    return env if visited == region.number_of_nodes() else None
+    if visited != region.number_of_nodes() or any(not arithmetic_safe(value, region.sdfg) for value in env.values()):
+        return None
+    return env
 
 
 def fold_conditional(parent: cf.ControlFlowRegion, block: cf.ConditionalBlock) -> bool:
@@ -135,7 +214,10 @@ def effects(block: cf.ControlFlowBlock) -> Effects:
 
 
 def speculation_safe(rhs: str, sdfg: SDFG) -> bool:
-    """Whether evaluating ``rhs`` where it would not run reads only array elements provably in bounds."""
+    """Whether evaluating ``rhs`` where it would not run reads only in-bounds array elements and divides only by
+    provably nonzero divisors."""
+    if not arithmetic_safe(rhs, sdfg):
+        return False
     facts = None
     for subscript in symbolic.pystr_to_symbolic(rhs).atoms(symbolic.Subscript):
         name, *indices = subscript.args

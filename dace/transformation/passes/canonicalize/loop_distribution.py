@@ -68,7 +68,7 @@ def interstate_reads(block: ControlFlowBlock) -> list[str]:
     arrays = block.sdfg.arrays
     found: OrderedSet[str] = OrderedSet()
     for edge in block.all_interstate_edges(recursive=True):
-        # Sorted: free symbols are a set, and their hash order would order the reads the grouping visits.
+        # Sorted: free_symbols is a set; hash order would make grouping non-deterministic.
         found.update(sorted(name for name in edge.data.free_symbols if name in arrays))
     for region in block.all_control_flow_regions(recursive=True):
         if not isinstance(region, ConditionalBlock):
@@ -107,12 +107,10 @@ def rw_subsets(
                 narrow(reads, n.data, e.data.get_src_subset(e, st))
             if not stores and not loads:
                 reads.setdefault(n.data, UNALIGNED)
-    # Unaligned: the subset an interstate read uses is not analyzable here, and the forward producer->consumer split is
-    # only legal when BOTH sides are provably per-iteration.
+    # Interstate reads are unaligned: forward splitting is legal only when both sides are per-iteration.
     for name in interstate_reads(block):
         reads[name] = UNALIGNED
-    # A symbol is never a per-iteration subset: one assigned inside the block (KMP's state ``q``) is written, one
-    # the block uses is read, so a block reading a symbol another block assigns stays fused with it.
+    # Symbols are never per-iteration: assigned symbols are written, used ones read, keeping dependent blocks fused.
     if not isinstance(block, SDFGState):
         for edge in block.all_interstate_edges(recursive=True):
             writes.update(dict.fromkeys(edge.data.assignments, UNALIGNED))
@@ -122,8 +120,7 @@ def rw_subsets(
     return writes, reads
 
 
-#: Safety bound on fixpoint rounds -- a perfect nest is at most this deep in
-#: practice; the loop breaks as soon as a round changes nothing.
+#: Safety bound on fixpoint rounds; stops early once a round changes nothing.
 MAX_ROUNDS = 8
 
 #: A loop's iterator and its init, condition and update statements as text, and whether a jump targets it.
@@ -138,7 +135,7 @@ def loop_header(loop: LoopRegion) -> LoopHeader:
         None if init is None else init.as_string,
         None if condition is None else condition.as_string,
         None if update is None else update.as_string,
-        # A single trip is spliced only without a ``break`` or ``continue``: two loops of one header differ here
+        # A single trip is spliced only without ``break``/``continue``; loops with one header differ here.
         bool(loop_analysis.loop_jumps(loop)),
     )
 
@@ -229,8 +226,7 @@ def dependence_component_groups(
         return None
     if linear_blocks(loop, allow_assignments=True) is None:
         return None
-    # A direct body state whose accesses the summary drops would split on an incomplete
-    # dependence picture (see state_has_dropped_access); nested loops judge themselves.
+    # Refuse a body state with dropped accesses (incomplete dependence picture); nested loops judge themselves.
     for block in loop.nodes():
         direct_states = [block] if isinstance(block, SDFGState) else []
         if isinstance(block, ConditionalBlock):
@@ -282,7 +278,7 @@ def distribute_loops(
     grouping: Callable[[LoopRegion, ProbeSession], list[list[ControlFlowBlock]] | None] = dependence_component_groups,
 ) -> int:
     """Distribute every loop of ``sdfg`` whose body splits into more than one dependence component."""
-    # The loop probes of the sweep share one session, each split forgetting the SDFG it changed
+    # Loop probes share one session; each split forgets the SDFG it changed.
     session = ProbeSession()
     count = 0
     changed = True
@@ -318,7 +314,7 @@ def split_statements(sdfg: SDFG) -> int:
 def split_last_values(sdfg: SDFG) -> int:
     """Split every loop whose only refusal is a conditional last-value scalar."""
     split = 0
-    # The probes share one session until a split changes the graph
+    # Probes share one session until a split changes the graph.
     session = ProbeSession()
     for owner in list(sdfg.all_sdfgs_recursive()):
         loops = [r for r in owner.all_control_flow_regions() if isinstance(r, LoopRegion) and r.loop_variable]
@@ -401,15 +397,13 @@ class DistributeLoops(ppl.Pass):
                 changed = True
             if eliminate_trivial_loops(sdfg, verdicts):
                 changed = True
-            # Sink LAST in the round: give the distribution the first chance to separate the
-            # statements outright, and only sink what is still stuck in an imperfect nest.
+            # Sink last so distribution can separate statements before imperfect-nest sinking.
             if self.target == "gpu" and sift_imperfect_nests(sdfg):
                 changed = True
             if not changed:
                 break
             guard_changed = True
-            # SSA-rename cloned iterators (a pure relabelling; not a fixpoint signal, it just keeps the next round's
-            # matchers clean).
+            # SSA-rename cloned iterators (relabelling only, not a fixpoint signal; keeps matchers clean).
             uniq.apply_pass(sdfg, {})
         return distributed, guard_changed
 
@@ -425,8 +419,7 @@ Cone = dict[str, list[ConeRead]]
 
 
 def states_touch_view(states: Iterable[SDFGState], arrays: dict[str, data.Data]) -> bool:
-    """Whether any state names a ``View``: it owns no storage, so a clone cut from its binding
-    edge is unbound, and the split refuses rather than try to carry the binding."""
+    """Whether any state names a ``View``; clones cannot carry its binding edge."""
     return any(isinstance(arrays[n.data], data.View) for st in states for n in st.data_nodes() if n.data in arrays)
 
 
@@ -539,7 +532,7 @@ def local_transient_index(sdfg: SDFG) -> LocalTransientIndex:
             names = dict.fromkeys(s for s in cfr.loop_condition.get_free_symbols() if s in sdfg.arrays)
             cond_names[id(cfr)] = names
             in_conditions.update(names.keys())
-    # Only these names can be local to any loop; the position keeps the answer in ``sdfg.arrays`` order.
+    # Only these can be loop-local; position preserves ``sdfg.arrays`` order.
     position = {nm: i for i, (nm, desc) in enumerate(sdfg.arrays.items()) if desc.transient and nm not in always}
     unnamed = [nm for nm in position if in_states[nm] == 0 and in_conditions[nm] == 0]
     return state_names, in_states, always, cond_names, in_conditions, position, unnamed
@@ -554,7 +547,7 @@ def loop_local_transients(loop: LoopRegion, sdfg: SDFG, index: LocalTransientInd
         if names is not None:
             inner.update(names.keys())
     own_cond = cond_names.get(id(loop), {})
-    # A name every state outside the loop leaves alone is one the loop's states all hold, or one no state holds.
+    # Loop-local names are held by all loop states (or no state) and untouched by outside states or conditions.
     local = [
         nm
         for nm, count in inner.items()
@@ -590,7 +583,7 @@ class LoopSplitIndex:
         return loop_local_transients(loop, self.sdfg, self.local)
 
     def clear(self) -> None:
-        # Both key on id(), which CPython recycles once a split destroys the blocks.
+        # Keyed on id(), which CPython recycles once a split destroys blocks.
         self.use = None
         self.local = None
         self.rebinding = None
@@ -598,10 +591,7 @@ class LoopSplitIndex:
 
 def masked_store(state: SDFGState, node: nodes.AccessNode, out_name: str) -> bool:
     """Whether ``node`` is a masked store of ``out_name``: its tasklet writer reads the same element it writes.
-
-    A converted select chain's writer keeps the old value of its own target (the value the arm that
-    does not run keeps); a shifted read (``a[i - 1]`` feeding ``a[i]``) is a carry, not a masked store.
-    """
+    A shifted read (``a[i - 1]`` feeding ``a[i]``) is a carry, not a masked store."""
     for edge in producer_edges(state, node):
         writer = edge.src
         if not isinstance(writer, nodes.Tasklet):
@@ -628,10 +618,8 @@ def output_dependency(sdfg: SDFG, out_name: str, input_names: dict[str, None]) -
                 continue
             seen[(st, node)] = None
             if isinstance(node, nodes.AccessNode):
-                # A masked store keeps the old value of its own target, which lists the output among the inputs:
-                # cross the node instead of stopping there, so the walk sees what computes the stored value -- a
-                # guard the whole converted chain shares, a value another arm feeds. A shifted read is a carry:
-                # stopping there keeps a recurrence's shared temporaries out of the other outputs' cones.
+                # Cross a masked store's self-read of ``out_name`` to see what computes the stored value (shared
+                # guard or other arm); a shifted read is a carry and stays a stop, keeping recurrences in their cone.
                 if node.data in input_names and (node.data != out_name or not masked_store(st, node, out_name)):
                     continue
                 deps[node.data] = None
@@ -663,11 +651,10 @@ def output_input_reads(sdfg: SDFG, out_name: str, input_names: dict[str, None]) 
 
 def rmw_confined(body: Body, in_names: dict[str, None], rmw: list[str], groups: list[dict[str, None]]) -> bool:
     """Whether every read-modify-write array is read ONLY by the group that writes it."""
-    # A branch guard / index-symbol assignment is duplicated into EVERY clone and re-evaluated there against
-    # already-updated data, and it is not dataflow, so the walk below cannot see which array it reads.
+    # Guards/index assignments duplicate into every clone and re-evaluate against updated data; the walk cannot see their reads.
     if has_conditional(body) or has_interstate_assignments(body):
         return False
-    # ``output_input_reads`` walks a single state at a time, so a producer chain that crosses states is invisible to it
+    # ``output_input_reads`` walks one state at a time; cross-state producer chains are invisible.
     if body.num_states() != 1:
         return False
     for grp in groups:
@@ -712,9 +699,8 @@ def access_offset(read_subset: subsets.Subset | None, write_subset: subsets.Subs
         return None
     for r, w in zip(read, write):
         try:
-            # Same-named symbols from two memlets can be different INSTANCES (the dtype is not part
-            # of symbol identity), and then ``i + 1 - i`` stays an unevaluated Add instead of 1 --
-            # the offset reads as unknown and every split is refused. Equalize before subtracting.
+            # Same-named symbols from two memlets can be distinct instances (dtype is not part of identity),
+            # leaving ``i + 1 - i`` unevaluated; equalize before subtracting.
             r, w = symbolic.equalize_symbols(r, w)
             diff = symbolic.simplify(r - w)
         except (TypeError, ValueError, AttributeError):
@@ -729,8 +715,7 @@ def access_offset(read_subset: subsets.Subset | None, write_subset: subsets.Subs
 def iteration_direction(
     read_subset: subsets.Subset | None, write_subset: subsets.Subset | None, loop: LoopRegion
 ) -> int | None:
-    """``+1`` when the store at ``write_subset`` that hits the element read at ``read_subset`` runs in a LATER
-    iteration than the read, ``-1`` when it ran in an EARLIER one, ``None`` when undecidable."""
+    """``+1`` when the store hitting the read element runs in a later iteration, ``-1`` earlier, ``None`` undecidable."""
     stride = loop_analysis.get_loop_stride(loop)
     read, write = subset_point(read_subset), subset_point(write_subset)
     if stride is None or read is None or write is None or len(read) != len(write):
@@ -765,9 +750,8 @@ def iteration_direction(
 def conflict_directions(
     first: subsets.Subset | None, second: subsets.Subset | None, loop: LoopRegion
 ) -> OrderedSet[int] | None:
-    """The signs of ``k2 - k1`` over the iteration pairs at which ``first`` (in iteration ``k1``) and ``second`` (in
-    iteration ``k2``) touch one element, decided exactly by ISL; ``None`` when ISL cannot state the accesses: a range
-    or non-affine subscript, a symbol the body assigns, an unknown bound or a non-constant stride."""
+    """Signs of ``k2 - k1`` where ``first`` (iteration ``k1``) and ``second`` (``k2``) touch one element, via ISL;
+    ``None`` for non-point/non-affine subscripts, body-assigned symbols, unknown bounds or non-constant stride."""
     one, two = subset_point(first), subset_point(second)
     start, end = loop_analysis.get_init_assignment(loop), loop_analysis.get_loop_end(loop)
     stride = loop_analysis.get_loop_stride(loop)
@@ -865,8 +849,7 @@ def remove_scope(state: SDFGState, entry: nodes.EntryNode) -> None:
 def cut_store(state: SDFGState, edge: ValueEdge) -> None:
     """Remove the store ``edge`` with the dataflow feeding only it; a scope left storing nothing goes whole."""
     src = edge.src
-    # ``remove_edge_and_dangling_path`` from a scope exit's out-edge would keep the IN_ edge without its OUT_ edge,
-    # and from an edge into the exit it removes an emptied exit but not its entry.
+    # ``remove_edge_and_dangling_path`` mishandles scope exits: keeps IN_ without OUT_, or removes exit but not entry.
     if isinstance(src, nodes.ExitNode):
         if len(list(state.out_edges_by_connector(src, edge.src_conn))) > 1:
             state.remove_edge(edge)
@@ -915,7 +898,7 @@ def drop_dataless_access_nodes(body: SDFG) -> None:
                     body.arrays[node.data].transient and node.data not in read_for_value
                 ):
                     continue
-                # Only the EMPTY in-edges carry order worth keeping
+                # Only EMPTY in-edges carry order worth keeping.
                 preds = [e.src for e in state.in_edges(node) if e.data.is_empty()]
                 succs = [e.dst for e in state.out_edges(node)]
                 for e in producer_edges(state, node):
@@ -927,10 +910,8 @@ def drop_dataless_access_nodes(body: SDFG) -> None:
                     for dst in succs:
                         state.add_nedge(src, dst, Memlet())
                 removed = True
-            # A CodeNode whose out-edges carry no data (empty ordering edges, ordering tokens) computes a value nobody
-            # reads: the node is dead but its ORDERING is not, so removing it keeps the order it carried. A token edge
-            # is a non-empty memlet, so ``value_edges`` would count it as a value and leave the node with a dangling
-            # out-connector once the access node it wrote is gone.
+            # A CodeNode with no data out-edges (empty ordering edges or ordering tokens) computes an unread value;
+            # removing it keeps order. Token edges are non-empty memlets, so ``value_edges`` would count them as values.
             for producer in [
                 n for n in state.nodes() if isinstance(n, nodes.CodeNode) and not data_out_edges(state, n)
             ]:
@@ -946,41 +927,33 @@ def rmw_analyzable(body: Body) -> bool:
 
 
 def affine_point_in(subset: subsets.Subset, loop_var: str) -> bool:
-    # Whether every loop-variable-indexed dimension of ``subset`` is an affine point in it.
-    # A repeated element across iterations (``buf[j % 4]``) aliases, so only an affine
-    # point with a provably nonzero slope names a different element per iteration; a
-    # symbolic slope that may be zero at run time (``(K - 1) * j`` at ``K = 1``) aliases
-    # every iteration, and a non-affine subscript is undecidable here.
+    # Each loop-var dimension must be one point with a provably nonzero, non-fractional affine slope.
     try:
-        ranges = list(subset.ndrange())
+        point = subset_point(subset)
     except Exception:
         return False
-    for rb, re, _ in ranges:
-        for bound in (rb, re):
-            expr = bound.expr if isinstance(bound, symbolic.SymExpr) else bound
-            if not isinstance(expr, sympy.Basic):
-                try:
-                    expr = symbolic.pystr_to_symbolic(str(expr))
-                except Exception:
-                    return False
-            if loop_var not in (symbol.name for symbol in expr.free_symbols):
-                continue
-            parts = symbolic.affine_coefficients(expr, loop_var)
-            if parts is None:
+    if point is None:
+        return False
+    for expr in point:
+        if not isinstance(expr, sympy.Basic):
+            try:
+                expr = symbolic.pystr_to_symbolic(str(expr))
+            except Exception:
                 return False
-            slope, _ = parts
-            if symbolic.simplify(slope).is_nonzero is not True:
-                return False
+        if loop_var not in (symbol.name for symbol in expr.free_symbols):
+            continue
+        parts = symbolic.affine_coefficients(expr, loop_var)
+        if parts is None:
+            return False
+        slope = symbolic.simplify(parts[0])
+        if slope.is_nonzero is not True or slope.as_numer_denom()[1] != 1:
+            return False
     return True
 
 
 def iteration_distinct(subsets: Sequence[subsets.Subset | None], loop_var: str) -> bool:
-    """Whether ``subsets`` name a DIFFERENT element on every iteration of ``loop_var``.
-
-    Merely mentioning the loop variable is not enough: a non-affine index such as
-    ``Mod(j, 4)`` repeats elements periodically, so equal subscripts at different
-    iterations alias and the stores are not distinct.
-    """
+    """Whether ``subsets`` name a distinct element on every iteration of ``loop_var`` (non-affine indices
+    such as ``Mod(j, 4)`` repeat and alias)."""
     return bool(subsets) and all(
         sub is not None and loop_var in (str(s) for s in sub.free_symbols) and affine_point_in(sub, loop_var)
         for sub in subsets
@@ -1030,8 +1003,7 @@ def split_order(
                 if node.data != name:
                     continue
                 if stores is None:
-                    # Asked here rather than per name: a name no OTHER group reads imposes no order, so what its writes
-                    # look like never comes up.
+                    # Lazy: a name no other group reads imposes no order, so its writes need not be inspected.
                     stores = write_subsets(body, name)
                     if not iteration_distinct(stores, body.loop_variable):
                         return None
@@ -1044,8 +1016,8 @@ def split_order(
                     # Same element, same iteration: whether the read already sees the write decides.
                     first = writer if sees_written_value(states, name, state, node) else reader
                 else:
-                    # The element offset alone flips under a reversed subscript (``a[N - i]``) or a negative stride;
-                    # what decides is whether the store hitting the read element runs before or after the read.
+                    # Offset alone flips under reversed subscripts (``a[N - i]``) or negative strides; use the
+                    # store's iteration direction instead.
                     directions = {iteration_direction(read, w, body) for w in stores}
                     if len(directions) != 1 or None in directions:
                         return None
@@ -1133,8 +1105,7 @@ def independent_groups(body: Body, out_names: list[str], in_names: dict[str, Non
         for b in out_names[i + 1 :]:
             if any(s in dep[b] for s in dep[a]):
                 uf.union(a, b)
-    # A converted select chain: arms selecting over one guard are one statement (a masked store each -- the value
-    # the arm that does not run keeps), so the fission keeps them one loop rather than one loop per output.
+    # Select arms over one guard stay one group; see :func:`merge_select_arms`.
     guards = select_conditions(body, out_names)
     for i, a in enumerate(out_names):
         for b in out_names[i + 1 :]:
@@ -1148,7 +1119,7 @@ def independent_groups(body: Body, out_names: list[str], in_names: dict[str, Non
 
 def pruned_group_clone(node: nodes.NestedSDFG, grp: dict[str, None]) -> tuple[SDFG, list[str]] | None:
     """A copy of ``node``'s SDFG pruned to the outputs of ``grp``, and the input connectors it still reads."""
-    # Pruned before it is wired: the surviving descriptors decide the connector set.
+    # Prune before wiring: surviving descriptors decide the connector set.
     clone_sdfg = copy.deepcopy(node.sdfg)
     for other in [c for c in node.out_connectors if c not in grp]:
         suppress_writes(clone_sdfg, other)
@@ -1157,10 +1128,9 @@ def pruned_group_clone(node: nodes.NestedSDFG, grp: dict[str, None]) -> tuple[SD
         desc = clone_sdfg.arrays[arr]
         if not desc.transient:
             desc.transient = True
-    # Detached, the clone has no cfg list for SimplifyPass to root at.
+    # Detached clone has no cfg list for SimplifyPass.
     clone_sdfg.reset_cfg_list()
     SimplifyPass().apply_pass(clone_sdfg, {})
-    # Kept: the inputs the clone still moves a value through.
     used = {
         n.data for st in clone_sdfg.states() for n in st.data_nodes() if value_edges(st.in_edges(n) + st.out_edges(n))
     }
@@ -1173,13 +1143,13 @@ def pruned_group_clone(node: nodes.NestedSDFG, grp: dict[str, None]) -> tuple[SD
 
 
 def splittable_loop_states(loop: LoopRegion, sdfg: SDFG, index: LoopSplitIndex) -> list[SDFGState] | None:
-    """The body's compute states, when every clone can recompute the body and sweep the same iterations: plain
-    dataflow, no NestedSDFG, view or opaque code, bounds from symbols alone, and a counter nothing outside reads."""
+    """The body's compute states if clones can recompute it over the same iterations: plain dataflow, no
+    NestedSDFG/view/opaque code, symbol-only bounds, and a counter unread outside."""
     states = body_compute_states(loop)
     if states is None:
         return None
     body_nodes = [n for state in states for n in state.nodes()]
-    # A NestedSDFG body is _replicate_components' shape: it splits in place, no outlining needed.
+    # A NestedSDFG body belongs to :func:`replicate_components` (in-place split).
     if any(isinstance(n, nodes.NestedSDFG) for n in body_nodes):
         return None
     if any(is_opaque_code(n, sdfg) for n in body_nodes):
@@ -1190,8 +1160,7 @@ def splittable_loop_states(loop: LoopRegion, sdfg: SDFG, index: LoopSplitIndex) 
 
 
 def clonable_counter(loop: LoopRegion, sdfg: SDFG, index: LoopSplitIndex) -> bool:
-    """Whether every clone of ``loop`` sweeps the same iterations: bounds from symbols alone, and a counter nothing
-    outside reads."""
+    """Whether clones sweep the same iterations: symbol-only bounds and a counter unread outside."""
     if not loop.loop_variable or not loop.init_statement:
         return False
     if any(s in sdfg.arrays for s in loop.loop_condition.get_free_symbols()):
@@ -1232,9 +1201,8 @@ class GuardedBody(NamedTuple):
 
 
 def chain_sites(region: ControlFlowRegion) -> list[tuple[Any, ControlFlowRegion]] | None:
-    """``(site, region)`` for the blocks and interstate edges of ``region`` in execution order, descending into every
-    branch; ``None`` unless every region is a chain of unconditional edges holding only states and conditional
-    blocks."""
+    """``(site, region)`` for blocks and edges of a chain in execution order, descending into branches;
+    ``None`` unless every region chains unconditional edges of states and conditional blocks only."""
     if any(len(region.out_edges(b)) > 1 for b in region.nodes()):
         return None
     if any(not e.data.is_unconditional() for e in region.edges()):
@@ -1278,9 +1246,8 @@ def site_reads(site: Any, arrays: dict[str, data.Data]) -> list[Memlet]:
 def cone_reads(
     state: SDFGState, store: nodes.AccessNode, site: int, region: ControlFlowRegion, earlier: dict[str, Any]
 ) -> list[Access] | None:
-    """The reads feeding ``store`` within ``state``, and through each loop-local temporary an earlier state of the
-    iteration wrote (``earlier``: name -> ``(region, reads)``) the reads that fed it there; ``None`` when a temporary on
-    the way may be read before this iteration writes it (it would carry a value between iterations)."""
+    """Reads feeding ``store`` in ``state``, plus reads that fed loop-local temporaries an earlier state wrote
+    (``earlier``: name -> ``(region, reads)``); ``None`` if a temporary may be read before this iteration writes it."""
     found = []
     seen = {store}
     stack = [e.src for e in producer_edges(state, store)]
@@ -1296,7 +1263,7 @@ def cone_reads(
                     return None
                 found.extend(written[1])
         elif isinstance(node, nodes.AccessNode):
-            # Within the state, a read from a source node happens before the state's stores, any other after them
+            # A source node's read precedes the state's stores; any other follows them.
             when = site - 0.5 if state.in_degree(node) == 0 else site + 0.5
             found.extend(
                 Access(when, node.data, e.data.get_src_subset(e, state)) for e in value_edges(state.out_edges(node))
@@ -1306,9 +1273,8 @@ def cone_reads(
 
 
 def guarded_body(loop: LoopRegion, sdfg: SDFG, index: LoopSplitIndex) -> GuardedBody | None:
-    """The accesses of a loop body that holds a guarded branch, when each clone can recompute what its statement
-    needs: states and conditional blocks only, plain dataflow, symbols each iteration assigns before it reads them
-    and nothing after the loop reads; ``None`` otherwise."""
+    """Accesses of a guarded-branch loop body when clones can recompute each statement: states/conditional blocks
+    only, plain dataflow, symbols assigned before each read, nothing read after the loop; ``None`` otherwise."""
     sites = chain_sites(loop)
     if sites is None or not any(isinstance(site, ConditionalBlock) for site, region in sites):
         return None
@@ -1321,12 +1287,12 @@ def guarded_body(loop: LoopRegion, sdfg: SDFG, index: LoopSplitIndex) -> Guarded
     local = index.local_transients(loop)
     assigned = loop_assigned(loop)
     body = GuardedBody({}, {}, [], [])
-    # per interstate edge: the symbols it assigns, the symbols it reads and its container reads
+    # Per interstate edge: assigned symbols, read symbols, container reads.
     edges: list[tuple[set[str], set[str], list[Access]]] = []
     tested: set[str] = set()
-    # symbol -> (site, region) of its one assignment
+    # Symbol -> (site, region) of its single assignment.
     assigned_at: dict[str, tuple[int, ControlFlowRegion]] = {}
-    # loop-local temporary -> (region, reads) of the state that last wrote it; "local" -> the temporaries themselves
+    # Loop-local temporary -> (region, reads) of its last writer; "local" -> the temporaries themselves.
     temporaries: dict[str, Any] = {"local": local}
     for position, (site, region) in enumerate(sites):
         if isinstance(site, SDFGState):
@@ -1335,7 +1301,7 @@ def guarded_body(loop: LoopRegion, sdfg: SDFG, index: LoopSplitIndex) -> Guarded
             read_names = {str(sym) for cond in branch_conditions(site) for sym in cond.get_free_symbols()}
         else:
             read_names = set(site.data.read_symbols())
-        # A symbol read where its iteration's assignment may not have run holds an earlier iteration's value
+        # A symbol read where its iteration's assignment may not have run may hold a prior iteration's value.
         if any(name not in assigned_at or not within(region, assigned_at[name][1]) for name in read_names & assigned):
             return None
         if isinstance(site, SDFGState):
@@ -1349,7 +1315,7 @@ def guarded_body(loop: LoopRegion, sdfg: SDFG, index: LoopSplitIndex) -> Guarded
                 if reads is None:
                     return None
                 if node.data in local:
-                    # Every clone that reads the temporary recomputes it, from these reads
+                    # Clones recompute a temporary they read from these reads.
                     temporaries[node.data] = (region, reads)
                     continue
                 body.stores.setdefault(node.data, []).extend(
@@ -1371,7 +1337,7 @@ def guarded_body(loop: LoopRegion, sdfg: SDFG, index: LoopSplitIndex) -> Guarded
                 if name in assigned_at or used_outside(name, loop, sdfg, index):
                     return None
                 assigned_at[name] = (position, region)
-    # A symbol assignment precedes its reads, so one backward sweep closes the tested symbols
+    # Assignments precede reads; one backward sweep closes the tested symbols.
     for names, read_names, accesses in reversed(edges):
         if names & tested:
             tested |= read_names
@@ -1387,7 +1353,6 @@ def enclosing_loop_variables(loop: LoopRegion) -> OrderedSet[str]:
     """The loop variables of the loops around ``loop`` in its SDFG."""
     names: OrderedSet[str] = OrderedSet()
     region = loop.parent_graph
-    # Climb to the SDFG, collecting each enclosing loop's variable
     while region is not None and not isinstance(region, SDFG):
         if isinstance(region, LoopRegion) and region.loop_variable:
             names.add(region.loop_variable)
@@ -1396,26 +1361,18 @@ def enclosing_loop_variables(loop: LoopRegion) -> OrderedSet[str]:
 
 
 def guarded_groups(loop: LoopRegion, sdfg: SDFG, index: LoopSplitIndex) -> list[dict[str, None]] | None:
-    """One group per output of a loop body with a guarded branch, in an order the clones may run one after the other,
-    or ``None``. A clone repeats every guard and every symbol assignment, which is what expands a scalar temporary
-    per statement; an output another clone reads must be read at the one element it stores, in the same iteration,
-    either before every store of it (that clone runs first) or after every store (that clone runs after)."""
+    """One single-output group per output in a serial clone order, or ``None``. Clones repeat guards and symbol
+    assignments (expanding scalar temporaries); another clone's read of an output must be at the stored element in
+    the same iteration, ordered entirely before or after its stores."""
     body = guarded_body(loop, sdfg, index)
     if body is None or len(body.stores) < 2:
         return None
-    # Guards that read no container test the counter and parameters only (``if i < K``): an index-set split turns
-    # them into guard-free loops each lift reads whole, which per-statement copies of the guard would hide
+    # Guards reading no container (``if i < K``) test only the counter/parameters; leave them to index-set splitting.
     if not body.guard_reads:
         return None
-    # A guard that tests a value the body stores later couples the statements: a compare-and-update (a masked argmin)
-    # or a test-and-clear is one statement other lifts match whole, and per-statement copies of its guard only multiply
-    # it. A guard that tests a value stored before it (``c = test; if c: ...``) is an ordinary read of an earlier group
-    # A store at its own element per iteration (``if a[i] < 0: ... a[i] = ...``) is no such coupling: every clone repeats
-    # the guard, and the ordering below runs the clone that stores the element after every clone that tests it.
-    # That holds only when every output is one element per iteration: an output shared by iterations (a flag, a
-    # running max, an argmin's best) is a reduction the guard and the stores form together.
-    # The element must also move with every enclosing loop: one an outer loop revisits is that loop's reduction slot
-    # (a masked argmin's ``zmin[k]`` inside its ``n`` loop).
+    # A guard reading an earlier store is an ordinary read of that group. A guard testing a value stored later
+    # couples statements (e.g. masked argmin/test-and-clear) unless every output is one element per iteration that
+    # moves with all enclosing loops; shared slots/iterations are reductions.
     outer = enclosing_loop_variables(loop)
     per_iteration = all(
         iteration_distinct([a.subset for a in stores], loop.loop_variable)
@@ -1441,9 +1398,8 @@ def guarded_groups(loop: LoopRegion, sdfg: SDFG, index: LoopSplitIndex) -> list[
                 return None
             offsets = OrderedSet(access_offset(r.subset, w.subset) for r in reads for w in stores)
             if set(offsets) != {0}:
-                # A read at a constant offset from the stores sees another iteration's store: the iteration that runs
-                # it orders the clones whole, the store's clone first when it ran earlier (TSVC s161: ``c[i + 1]``
-                # stored, ``c[i]`` read in the other arm), the reader's first when it runs later.
+                # A constant-offset read sees another iteration's store; that iteration orders the clones whole:
+                # store clone first if it ran earlier, reader clone first if it ran later.
                 directions = store_directions(reads, stores, offsets, loop)
                 if directions is not None and set(directions) == {-1}:
                     after[writer][reader] = None
@@ -1466,15 +1422,14 @@ def guarded_groups(loop: LoopRegion, sdfg: SDFG, index: LoopSplitIndex) -> list[
 def store_directions(
     reads: list[Access], stores: list[Access], offsets: OrderedSet[int | None], loop: LoopRegion
 ) -> OrderedSet[int] | None:
-    """Where the stores hitting the elements ``reads`` read run, ``+1`` later or ``-1`` earlier than the read; ``None``
-    when one runs in the read's own iteration or is undecidable. ``offsets`` are the constant offsets of the pairs."""
+    """Where stores hitting the read elements run: ``+1`` later, ``-1`` earlier; ``None`` if same iteration or
+    undecidable. ``offsets`` are the pairs' constant offsets."""
     if 0 in offsets:
         return None
     if None not in offsets:
         constant = [iteration_direction(r.subset, w.subset, loop) for r in reads for w in stores]
         return None if None in constant else OrderedSet(d for d in constant if d is not None)
-    # Not a constant offset (``c[i]`` read, ``c[2 * i + 1]`` stored): ISL decides where every store hitting a read
-    # element runs, and a store in the read's own iteration has no clone order.
+    # Non-constant offset (``c[i]`` read, ``c[2 * i + 1]`` stored): ISL decides; same-iteration stores have no order.
     found: OrderedSet[int] = OrderedSet()
     for r in reads:
         for w in stores:
@@ -1508,11 +1463,8 @@ def statement_groups(state: SDFGState, shared: list[nodes.AccessNode]) -> list[l
 
 
 def merge_select_arms(groups: list[list[nodes.Node]]) -> list[list[nodes.Node]]:
-    """``groups`` with the arms of one converted select chain joined into one statement group.
-
-    Arms selecting over one guard are one statement (a masked store each -- the value the arm that
-    does not run keeps), so the fission keeps them one loop rather than one loop per arm.
-    """
+    """``groups`` with arms of one converted select chain joined: masked stores over one guard are one statement,
+    so fission keeps one loop rather than one loop per arm."""
     owner: dict[str, int] = {}
     parent = list(range(len(groups)))
 
@@ -1559,8 +1511,8 @@ def pair_order(
     loop: LoopRegion,
     accesses: tuple[list, list],
 ) -> int | None:
-    """``1`` when every conflicting instance pair of two statements runs the first statement's instance first, ``-1``
-    when every one runs the second's first, ``0`` without a conflict, ``None`` when mixed or undecidable."""
+    """``1`` if every conflicting instance pair runs the first statement's instance first, ``-1`` if the second's,
+    ``0`` without conflict, ``None`` if mixed or undecidable."""
     first_first = second_first = False
     for container, sub1, write1, node1 in accesses[0]:
         for other, sub2, write2, node2 in accesses[1]:
@@ -1570,8 +1522,8 @@ def pair_order(
             if directions is None:
                 return None
             if 0 in directions:
-                # Same iteration: a path between the two conflicting accesses themselves orders them; a path between
-                # the statements says nothing about this container (each may read what the other then overwrites)
+                # Same iteration: a path between the conflicting accesses orders them; a statement-level path
+                # says nothing about this container.
                 if node1 is not node2 and node2 in OrderedSet(state.bfs_nodes(node1)):
                     first_first = True
                 elif node1 is not node2 and node1 in OrderedSet(state.bfs_nodes(node2)):
@@ -1586,9 +1538,9 @@ def pair_order(
 
 
 def ordered_statements(loop: LoopRegion, sdfg: SDFG, index: LoopSplitIndex) -> list[list[int]] | None:
-    """Node indices of the single compute state's statements, in an order the per-statement loops may run one after the
-    other, when two statements touch a container one of them stores (dependences decided exactly by ISL); ``None``
-    otherwise. A statement loop that runs whole before another holds every instance that ran first in the fused loop."""
+    """Node indices of single-state statements in a serial loop order, when two statements touch a container one
+    stores (dependences decided by ISL); ``None`` otherwise. A loop run whole before another preserves its
+    first-run instances from the fused loop."""
     if splittable_loop_states(loop, sdfg, index) is None:
         return None
     if any(e.data.assignments for e in loop.edges()):
@@ -1602,8 +1554,6 @@ def ordered_statements(loop: LoopRegion, sdfg: SDFG, index: LoopSplitIndex) -> l
     groups = statement_groups(state, shared)
     if len(groups) < 2:
         return None
-    # A converted select chain: arms selecting over one guard are one statement (a masked store each -- the value
-    # the arm that does not run keeps), so the fission keeps them one loop rather than one loop per arm.
     groups = merge_select_arms(groups)
     if len(groups) < 2:
         return None
@@ -1621,7 +1571,7 @@ def ordered_statements(loop: LoopRegion, sdfg: SDFG, index: LoopSplitIndex) -> l
         if order:
             after[i if order > 0 else j][j if order > 0 else i] = None
             coupled = True
-    # Statements with no dependence between them are the independent-output split's case
+    # Independent statements belong to the independent-output split.
     if not coupled:
         return None
     position = {n: k for k, n in enumerate(state.nodes())}
@@ -1639,7 +1589,7 @@ def split_statements_in_order(loop: LoopRegion, groups: list[list[int]]) -> None
         clone.label = f"{loop.label}_stmt{gi}"
         clones.append(clone)
     loop_fission.splice_clones(loop, clones)
-    # Each copy keeps its group's nodes; pruned once spliced, as removal reads the SDFG's descriptors (tokens)
+    # Prune after splicing: node removal reads the SDFG's descriptors (tokens).
     for clone, keep in zip(clones, groups, strict=True):
         cstate = list(clone.nodes())[cidx]
         kept = dict.fromkeys(keep)
@@ -1647,10 +1597,10 @@ def split_statements_in_order(loop: LoopRegion, groups: list[list[int]]) -> None
 
 
 def body_reads_and_writes(states: list[SDFGState], local: Any) -> tuple[dict[str, None], dict[str, None]] | None:
-    """The containers the body reads and writes by value, or ``None`` on a WCR store or a loop-local temporary read
-    before the body writes it (a carried value no single clone holds)."""
-    # Empty memlets are ORDERING edges, so they neither read nor write: counting one as a write
-    # turns a plain input into a read-modify-write output and refuses the whole split.
+    """Value read/write containers, or ``None`` on a WCR store or a loop-local temporary read before it is written
+    (a carried value no single clone holds)."""
+    # Empty memlets are ORDERING edges: they neither read nor write. Counting one as a write would make a plain
+    # input a read-modify-write output and refuse the split.
     reads: dict[str, None] = {}
     writes: dict[str, None] = {}
     for state in states:
@@ -1674,7 +1624,7 @@ def body_reads_and_writes(states: list[SDFGState], local: Any) -> tuple[dict[str
 
 def replicate_components(sdfg: SDFG) -> int:
     count = 0
-    # Innermost first: splitting a node retires its whole nested SDFG tree, the clones hold copies of it
+    # Innermost first: splitting a node retires its nested SDFG tree; clones hold copies.
     for nsdfg in reversed(list(sdfg.all_sdfgs_recursive())):
         for state in list(nsdfg.states()):
             for node in [n for n in state.nodes() if isinstance(n, nodes.NestedSDFG)]:
@@ -1697,18 +1647,17 @@ def independent_output_groups(state: SDFGState, node: nodes.NestedSDFG) -> list[
     for e in state.out_edges(node):
         if e.data is None or e.data.wcr is not None:
             return None
-    # In-place read-modify-write: output arrays that are ALSO input connectors.
+    # In-place read-modify-write: outputs that are also input connectors.
     rmw = [c for c in out_conns if c in node.in_connectors]
-    # The same carry under two connector names (a privatized ``_nnr_rwout_a`` writing back the ``a`` an input
-    # reads) is invisible to that test and to the per-group dependency analysis: refuse it outright.
+    # A carry under two connector names (a privatized ``_nnr_rwout_a`` writing back input ``a``) escapes the
+    # test and per-group dependence analysis: refuse it.
     read_outer = {e.data.data for e in state.in_edges(node) if e.data is not None and e.dst_conn not in rmw}
     if any(
         e.data is not None and e.data.data in read_outer and e.src_conn not in node.in_connectors
         for e in state.out_edges(node)
     ):
         return None
-    # A black-box body is not analyzable: ``_output_dependency`` reads the memlets, which
-    # do not describe an opaque node's effects, and ``_split`` would then duplicate them.
+    # Opaque body: memlets do not describe its effects, and splitting would duplicate them.
     if has_opaque_code(node.sdfg):
         return None
     in_names = dict.fromkeys(node.in_connectors)
@@ -1737,16 +1686,15 @@ def split_nested_sdfg(
         else:
             kept_in = list(node.in_connectors)
         clone_sdfg = copy.deepcopy(node.sdfg)
-        # The clone is still detached, so its cfg list is empty and the passes below cannot find a root.
+        # Detached clone has no cfg list for the passes below to root at.
         clone_sdfg.reset_cfg_list()
         if cut_other_stores:
             for other in [c for c in node.out_connectors if c not in grp]:
                 suppress_writes(clone_sdfg, other)
             drop_dataless_access_nodes(clone_sdfg)
             SimplifyPass().apply_pass(clone_sdfg, {})
-            # Cutting a store leaves the inputs only that statement read with no reader, and an input connector
-            # nothing reads makes the inliner materialise an access node the next pass to derive read sets from
-            # memlets does not know about (``LoopToMap`` on TSVC ``s211``).
+            # Drop input connectors left unread: an unused input makes the inliner materialize an access node
+            # unknown to later memlet-based passes (e.g. ``LoopToMap``).
             used = {
                 n.data
                 for st in clone_sdfg.states()
@@ -1754,8 +1702,7 @@ def split_nested_sdfg(
                 if value_edges(st.in_edges(n) + st.out_edges(n))
             }
             kept_in = [c for c in kept_in if c in clone_sdfg.arrays and c in used]
-        # dicts/sorted, not sets: these become the clone's connector dicts, which are
-        # observable in validation and codegen order.
+        # Dict/sorted, not set: connector order is observable in validation and codegen.
         clone = state.add_nested_sdfg(
             clone_sdfg,
             inputs=dict.fromkeys(kept_in),
@@ -1833,8 +1780,7 @@ def loop_output_groups(
     if not rmw or rmw_confined(loop, in_names, rmw, groups):
         minimal = minimal_loops(loop, groups, rmw, in_names, cone)
         return None if minimal is None else (minimal, False)
-    # The clones cannot stand as unordered siblings, but ONE order of the two loops may still reproduce the fused
-    # loop exactly -- see :func:`split_order`.
+    # Unordered siblings are illegal, but one loop order may reproduce the fused loop; see :func:`split_order`.
     ordered = split_order(loop, in_names, rmw, groups, cone)
     return None if ordered is None else (ordered, True)
 
@@ -1863,7 +1809,7 @@ def split_one_loop(sdfg: SDFG, loop: LoopRegion, groups: list[dict[str, None]], 
     """Outline ``loop``, clone it per group, inline the clones back; return whether it fired."""
     outer = helpers.nest_sdfg_subgraph(sdfg, SubgraphView(loop.parent_graph, [loop]))
     node = next(n for n in outer.nodes() if isinstance(n, nodes.NestedSDFG))
-    # The outlining decides the connector set itself
+    # Outlining decides the connector set; refuse if it differs from the planned outputs.
     covered = dict.fromkeys(o for grp in groups for o in grp)
     if dict.fromkeys(node.out_connectors) != covered:
         InlineMultistateSDFG.apply_to(sdfg, nested_sdfg=node, save=False, verify=False)
@@ -1875,8 +1821,8 @@ def split_one_loop(sdfg: SDFG, loop: LoopRegion, groups: list[dict[str, None]], 
             InlineMultistateSDFG.apply_to(sdfg, nested_sdfg=node, save=False, verify=False)
             return False
     else:
-        # ``rmw_read_is_dead``: the sibling split only runs once ``rmw_confined`` has proved a read-modify-write
-        # array is read by nobody but its writer, so the read is dead in every other clone.
+        # ``rmw_read_is_dead``: ``rmw_confined`` proved an RMW array is read only by its writer, so the read is dead
+        # in other clones.
         split_nested_sdfg(sdfg, outer, node, groups, rmw_read_is_dead=True, cut_other_stores=True)
         clones = [n for n in outer.nodes() if isinstance(n, nodes.NestedSDFG) and n not in before]
     for clone in clones:
@@ -1896,8 +1842,8 @@ def split_ordered(
         return None
     if any(not isinstance(e.dst, nodes.AccessNode) for e in out_edges):
         return None
-    # An ORDERING edge cannot be re-homed: the clones land in CONSECUTIVE states, so a copy in
-    # a later state constrains nothing about the endpoint left behind in the first. Refuse.
+    # An ORDERING edge cannot be re-homed across consecutive states: a copy in a later state constrains
+    # nothing about the endpoint in the first. Refuse.
     if any(e.data is not None and e.data.is_empty() for e in in_edges + out_edges):
         return None
     parent = state.parent_graph
@@ -1910,8 +1856,7 @@ def split_ordered(
         if pruned is None:
             return None
         clone_sdfg, kept_in = pruned
-        # dicts/sorted, not sets: these become the clone's connector dicts, which are
-        # observable in validation and codegen order.
+        # Dict/sorted, not set: connector order is observable in validation and codegen.
         clone = target.add_nested_sdfg(
             clone_sdfg,
             inputs=dict.fromkeys(kept_in),
@@ -1933,8 +1878,7 @@ def split_ordered(
     for e in in_edges + out_edges:
         state.remove_edge(e)
     state.remove_node(node)
-    # The first group's clone stays in ``state`` and rewires only ITS OWN edges, so an access
-    # node that served only a later group is left behind with nothing attached.
+    # The first clone rewires only its own edges, leaving access nodes used only by later groups detached.
     for n in endpoints:
         if n in state.nodes() and state.degree(n) == 0:
             state.remove_node(n)
@@ -2026,7 +1970,7 @@ def add_mark(state: SDFGState, mark: str, offset: Any, value: str) -> None:
 
 
 def split_loop(sdfg: SDFG, loop: LoopRegion, found: LastValueStore) -> None:
-    """Store per iteration, scan the last writer, and read the picked value in a second loop (module docstring)."""
+    """Store per iteration, max-scan the last writer, and read the picked value in a second loop."""
     start, end = loop_analysis.get_init_assignment(loop), loop_analysis.get_loop_end(loop)
     offset = symbolic.pystr_to_symbolic(loop.loop_variable) - start
     point = (offset, offset, 1)
@@ -2054,19 +1998,16 @@ def split_loop(sdfg: SDFG, loop: LoopRegion, found: LastValueStore) -> None:
         second.remove_node(block)
     second.label = f"{loop.label}_after_{found.name}"
     edges = [(a, b, loop.edges_between(a, b)[0].data) for a, b in zip(found.after, found.after[1:])]
-    # The blocks after the store leave the first loop
     for block in found.after:
         loop.remove_node(block)
     head = second.add_state(f"pick_{found.name}", is_start_block=True)
     add_pick(sdfg, head, values, last, point, found.name, held)
-    # Move each later block into the second loop, reading the picked value in place of the scalar
+    # Move each later block into the second loop, reading the picked value in place of the scalar.
     for block in found.after:
         second.add_node(block)
-        # Access nodes of the scalar now read the picked value
         for node in block.data_nodes():
             if node.data == found.name:
                 node.data = held
-        # Memlets of the scalar now name the picked value
         for edge in block.edges():
             if edge.data.data == found.name:
                 edge.data.data = held

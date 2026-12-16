@@ -62,7 +62,6 @@ from dace.transformation.passes.canonicalize.normalization.demote_non_structural
 from dace.transformation.passes.canonicalize.normalization.iteration_domains import NormalizeIterationDomains
 from dace.transformation.passes.canonicalize.normalization.normalize_integer_division import NormalizeIntegerDivision
 from dace.transformation.passes.canonicalize.normalization.normalize_map_body import NormalizeMapBody
-from dace.transformation.passes.canonicalize.normalization.normalize_negative_stride import NormalizeNegativeStride
 from dace.transformation.passes.canonicalize.normalization.normalize_wcr import NormalizeWCR
 from dace.transformation.passes.canonicalize.normalization.revert_nonreduction_wcr import RevertNonReductionWCR
 from dace.transformation.passes.canonicalize.one_element_copies_to_tasklets import OneElementCopiesToTasklets
@@ -492,7 +491,6 @@ def ingest(target: str) -> Stages:
         (INGEST, RemoveViews()),
         (INGEST, EliminateTrivialTasklets()),
         (INGEST, ForwardValues(scopes=False)),
-        (INGEST, NormalizeNegativeStride()),
         (INGEST, ContinueToCondition()),
         # Pure maps from the start so normalization sees maps, not opaque library nodes.
         (INGEST, ExpandIndexRemaps()),
@@ -608,7 +606,6 @@ def derive_parallelism(
     s += [(label, SymbolSSA())]
     # Single definitions forward before loops are judged.
     s += [(label, PropagateSymbols())]
-    s += [(label, HoistInterstateAssignments())]
     # Demoted guards read as opaque scalars to the anti-dependence proof; run both directions.
     s += [(label, BreakAntiDependence(forward_reads=True)), (label, BreakAntiDependence())]
     # Promotion can resurrect a demoted counter: demote again before lifting.

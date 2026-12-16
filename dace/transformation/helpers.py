@@ -36,6 +36,12 @@ from dace.symbolic import as_expr
 from dace.symbolic_facts import SMALL_CONSTANT_EXTENT
 
 
+def names_in(code: str | ast.AST) -> OrderedSet[str]:
+    """Every ``ast.Name`` identifier in Python source ``code`` or AST node, in walk order."""
+    tree = ast.parse(code) if isinstance(code, str) else code
+    return OrderedSet(n.id for n in ast.walk(tree) if isinstance(n, ast.Name))
+
+
 def holds_constant(sdfg: SDFG, name: str, dtype: data.Data, value: Any) -> bool:
     """Whether the constant ``name`` visible in ``sdfg`` (its own or an enclosing SDFG's) has the descriptor
     ``dtype`` and the value ``value``."""
