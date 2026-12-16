@@ -1,6 +1,7 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
 """Automatic optimization routines for SDFGs."""
 
+import itertools
 from collections.abc import Callable
 from typing import Any
 
@@ -197,6 +198,30 @@ def greedy_fuse(
             graph.validate()
 
 
+def map_touches_gpu_global(state, mapentry: nodes.MapEntry, sdfg: SDFG) -> bool:
+    """Whether the scope rooted at ``mapentry`` reads or writes a ``GPU_Global`` array."""
+    mapexit = state.exit_node(mapentry)
+    for boundary_edge in itertools.chain(state.in_edges(mapentry), state.out_edges(mapexit)):
+        for path_edge in state.memlet_path(boundary_edge):
+            for endpoint in (path_edge.src, path_edge.dst):
+                if isinstance(endpoint, nodes.AccessNode):
+                    if sdfg.arrays[endpoint.data].storage == dtypes.StorageType.GPU_Global:
+                        return True
+    return False
+
+
+def make_small_map_sequential(state, mapentry: nodes.MapEntry, sdfg: SDFG, debugprint: bool) -> None:
+    """Schedule a map smaller than a tile sequentially, unless it touches ``GPU_Global`` data, which a
+    sequential (host) loop cannot."""
+    if map_touches_gpu_global(state, mapentry, sdfg):
+        if debugprint:
+            print(f'Keeping map "{mapentry}" device-scheduled (touches GPU_Global data)')
+        return
+    if debugprint:
+        print(f'Making map "{mapentry}" sequential due to being smaller than tile size')
+    mapentry.map.schedule = dtypes.ScheduleType.Sequential
+
+
 def tile_wcrs(graph_or_subgraph: GraphViewType, validate_all: bool, prefer_partial_parallelism: bool = None) -> None:
     """
     Tiles parallel write-conflict resolution maps in an SDFG, state,
@@ -231,7 +256,12 @@ def tile_wcrs(graph_or_subgraph: GraphViewType, validate_all: bool, prefer_parti
         raise TypeError("Graph must be a state, an SDFG, a control flow region, or a subgraph of either")
     sdfg = graph.parent
 
-    edges_to_consider: set[tuple[gr.MultiConnectorEdge[Memlet], nodes.MapEntry]] = set()
+    # Ordered, not plain sets: every one of these is ITERATED to decide which map is tiled and in
+    # what order, and a plain set of unhashable-by-value graph objects iterates by id(), which
+    # tracks allocation history. Two runs of the same program then transform in different orders --
+    # and for a partially-conflicted 2-D reduction that is the difference between a right and a
+    # wrong answer, not just different code.
+    edges_to_consider: OrderedSet[tuple[gr.MultiConnectorEdge[Memlet], nodes.MapEntry]] = OrderedSet()
     for edge in graph_or_subgraph.edges():
         if edge.data.wcr is not None:
             if isinstance(edge.src, (nodes.MapExit, nodes.NestedSDFG)) or isinstance(edge.dst, nodes.MapEntry):
@@ -260,22 +290,22 @@ def tile_wcrs(graph_or_subgraph: GraphViewType, validate_all: bool, prefer_parti
     if prefer_partial_parallelism is None:
         prefer_partial_parallelism = config.Config.get_bool("optimizer", "autotile_partial_parallelism")
 
-    maps_to_consider: set[nodes.MapEntry] = {me for _, me in edges_to_consider}
+    maps_to_consider: OrderedSet[nodes.MapEntry] = OrderedSet(me for _, me in edges_to_consider)
 
-    transformed: set[nodes.MapEntry] = set()
+    transformed: OrderedSet[nodes.MapEntry] = OrderedSet()
 
     # Heuristic: If the map is only partially conflicted, extract
     # parallel dimensions instead of tiling
     if prefer_partial_parallelism:
         for mapentry in maps_to_consider:
             # Check the write-conflicts of all WCR edges in map
-            conflicts: set[str] = set()
+            conflicts: OrderedSet[str] = OrderedSet()
             for edge, me in edges_to_consider:
                 if me is not mapentry:
                     continue
-                conflicts |= set(cpp.write_conflicted_map_params(mapentry, edge))
+                conflicts |= OrderedSet(cpp.write_conflicted_map_params(mapentry, edge))
 
-            nonconflicted_dims = set(mapentry.params) - conflicts
+            nonconflicted_dims = OrderedSet(mapentry.params) - conflicts
             if nonconflicted_dims:
                 dims = [i for i, p in enumerate(mapentry.params) if p in nonconflicted_dims]
                 if (dt._prod(s for i, s in enumerate(mapentry.range.size()) if i in dims) < tile_size) == True:
@@ -294,15 +324,21 @@ def tile_wcrs(graph_or_subgraph: GraphViewType, validate_all: bool, prefer_parti
         # NOTE: The test "(x < y) == True" below is crafted for SymPy
         # to be "definitely True"
         if all((s < tile_size) == True for s in mapentry.map.range.size()):
-            # If smaller than tile size, don't transform and instead
-            # make map sequential
-            if debugprint:
-                print(f'Making map "{mapentry}" sequential due to being smaller than tile size')
-            mapentry.map.schedule = dtypes.ScheduleType.Sequential
+            # If smaller than tile size, don't transform and instead make map sequential
+            make_small_map_sequential(graph, mapentry, sdfg, debugprint)
             continue
 
         # MapTiling -> AccumulateTransient / AccumulateStream
         outer_mapentry = dataflow.MapTiling.apply_to(sdfg, dict(tile_sizes=(tile_size,)), map_entry=mapentry)
+
+        # The tile body accumulates into the per-tile transient one element after another -- that
+        # accumulation is what removes the atomics, and it is sequential by construction. MapTiling
+        # copies the original schedule onto both halves, so on GPU the body stayed GPU_Device: a
+        # kernel inside a kernel, which the codegen refuses and NestedGPUDeviceMapLowering then has
+        # to flatten by hoisting a range naming the outer map's own parameter. Sequential here is a
+        # device-side loop, not the host loop the small-map branch above has to guard against,
+        # because this map now sits inside the outer kernel's scope.
+        mapentry.map.schedule = dtypes.ScheduleType.Sequential
 
         # Transform all outgoing WCR and stream edges
         mapexit = graph.exit_node(mapentry)
