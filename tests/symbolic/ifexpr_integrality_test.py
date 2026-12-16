@@ -1,7 +1,7 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
 """A conditional expression of integer arms is integer arithmetic: its predicate is no value of it.
 
-HoistSymbolAssignments folds ICON's ``get_indices`` into ``e = (e_in if jb == endblk else nproma)``; a buffer sized
+HoistAssignments folds ICON's ``get_indices`` into ``e = (e_in if jb == endblk else nproma)``; a buffer sized
 ``e - s + 1`` (LiftScans' mask) was rejected as a non-integral extent.
 """
 
