@@ -1446,21 +1446,6 @@ INLINE_DEFINITIONS.update(
 # argmax / argmin
 # ``dace/arg_reduction.h`` declares the (value, index) pair and its ``arg_max_pair`` / ``arg_min_pair`` OpenMP
 # reductions; the ``ArgReduce`` CPU lowering names them. CPF carries the same text without the namespace.
-ARG_VALUE_CTYPES: tuple[str, ...] = (
-    "float",
-    "double",
-    "int8_t",
-    "int16_t",
-    "int32_t",
-    "int64_t",
-    "uint8_t",
-    "uint16_t",
-    "uint32_t",
-    "uint64_t",
-    "std::complex<float>",
-    "std::complex<double>",
-)
-ARG_INDEX_CTYPES: tuple[str, ...] = ("int32_t", "int64_t")
 
 
 def arg_step_cpp(op: str, last: bool) -> str:
@@ -5746,9 +5731,6 @@ TABLES: dict[Dialect, Tables] = {
         DEFINITION_HEADERS,
     ),
 }
-
-#: Every runtime function the C dialect knows about, in any lane.
-C_KNOWN: set[str] = TABLES[Dialect.STANDALONE_C].known
 
 
 def tables_for(dialect: Dialect | None = None) -> Tables:

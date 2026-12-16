@@ -510,7 +510,7 @@ def instance_description(node: nodes.LibraryNode, state: SDFGState) -> str | Non
     return None
 
 
-def subtree_guids(node: nodes.Node, state: SDFGState) -> set[str]:
+def subtree_guids(node: nodes.Node) -> set[str]:
     """GUIDs of ``node`` and, if it is a nested SDFG, of every node inside it.
 
     An expansion usually lands as a single nested SDFG, and the code the reader sees comes from the
@@ -879,7 +879,7 @@ def force_renderable_expansions(sdfg: SDFG, provenance: dict[str, tuple[str, str
             for produced in state.nodes():
                 if produced.guid in before:
                     continue
-                for guid in subtree_guids(produced, state):
+                for guid in subtree_guids(produced):
                     required(provenance).setdefault(guid, (origin, description))
 
 
@@ -2109,7 +2109,7 @@ def merge_nested_ifs(lines: list[str], indent: str) -> list[str]:
         if "||" in conditions or "?" in conditions:
             outer += 1
             continue
-        depth, pairs = brace_structure(lines)
+        depth = brace_structure(lines)[0]
         depth.append(0)
         outer_end, inner_end = block_end(lines, depth, outer), block_end(lines, depth, outer + 1)
         if inner_end < 0 or outer_end != inner_end + 1 or code_line(lines, outer_end + 1, 1).startswith("else"):
