@@ -130,12 +130,6 @@ HOST_SCHEDULES = frozenset(
     }
 )
 
-#: Lifetimes whose buffer the ordinary generators park in the state struct, and what CPF turns each
-#: into. ``Persistent`` and ``Global`` outlive one call only so a repeated invocation can reuse the
-#: allocation; a single self-contained entry point has no second invocation to reuse it, so SDFG
-#: lifetime -- allocate on entry, free on return -- computes the same values. ``External`` is NOT
-#: here: its buffer comes from the caller through an init handshake, so demoting it would allocate
-#: a private buffer and silently discard what the caller passed. framecode refuses it instead.
 #: What each library node computes, as one line CPF writes above the code its expansion produced.
 #:
 #: A pure expansion is loops and tasklets; nothing in it says the loops were a Cholesky
@@ -426,6 +420,12 @@ VENDOR_LIBRARY_NAMES: frozenset[str] = frozenset(VENDOR_IMPLEMENTATIONS_HOST).un
 #: unchanged before it refuses. NOT a bound on total rounds: a state needs one round per node.
 MAX_EXPANSION_STALLED_ROUNDS = 16
 
+#: Lifetimes whose buffer the ordinary generators park in the state struct, and what CPF turns each
+#: into. ``Persistent`` and ``Global`` outlive one call only so a repeated invocation can reuse the
+#: allocation; a single self-contained entry point has no second invocation to reuse it, so SDFG
+#: lifetime -- allocate on entry, free on return -- computes the same values. ``External`` is NOT
+#: here: its buffer comes from the caller through an init handshake, so demoting it would allocate
+#: a private buffer and silently discard what the caller passed. framecode refuses it instead.
 LIFETIME_DEMOTIONS = {
     dtypes.AllocationLifetime.Persistent: dtypes.AllocationLifetime.SDFG,
     dtypes.AllocationLifetime.Global: dtypes.AllocationLifetime.SDFG,
@@ -725,29 +725,12 @@ def target_tile_functions(sdfg: SDFG, isa: ISA) -> None:
 
 
 def schedule_host_level_device_node(node: nodes.LibraryNode, state: SDFGState) -> None:
-    """Make a host-level node over device memory expand into a KERNEL rather than a host map.
+    """Make a host-level node over device memory (:func:`on_device_at_host_level`) expand into a kernel.
 
-    A library node whose operands live in device memory and which sits at host level
-    (:func:`on_device_at_host_level`) is left ``Sequential`` by
-    :func:`~dace.transformation.passes.canonicalize.finalize.canonicalize_set_fast_implementations`,
-    because it was pointed at a device LIBRARY CALL (cuBLAS/cuSolverDn/CUB) and a call needs no
-    schedule of its own. CPF cannot render that call, so :func:`renderable_implementations` re-points
-    the node at ``pure``/``Auto``, whose expansion is MAPS -- and those maps inherit ``node.schedule``.
-    Left ``Sequential`` they are host code indexing ``GPU_Global`` operands, which validation rejects
-    outright ("stored as StorageType.GPU_Global but accessed on host"): measured on the
-    scientific_computing Gemm/Dot/Reduce/TensorDot nodes (lulesh, cholesky, minife, channel_flow,
-    ls3df_scf), every one of which refused to render as ``hip``.
-
-    Setting the schedule here is the same correction
-    :func:`~dace.transformation.passes.canonicalize.finalize.canonicalize_set_fast_implementations`
-    already makes for a node with NO device expansion; CPF reaches the same state by a different
-    route -- a device expansion exists, but not one a standalone unit can compile.
-
-    A node already ``GPU_Device``, a host-dialect rendering and a node inside a kernel are all left
-    alone: only the host-level device-memory case is wrong, and only in a device dialect. So is a
-    node whose implementation CPF did not choose -- its caller leaves that one's expansion alone. Any
-    other device schedule at host level is corrected too: an offloaded node's expansion hands the
-    nodes it produces the thread-block schedule of the scope they would be in (doitgen's matmul).
+    Finalize leaves it ``Sequential`` for the device library call it was pointed at. CPF re-points it at a map
+    expansion (:func:`renderable_implementations`), whose maps inherit that schedule and would index ``GPU_Global``
+    operands from the host. Only under a device dialect; a node already ``GPU_Device`` is left alone, and any other
+    device schedule at host level is corrected too (doitgen's matmul).
     """
     if not cpf_lowering.device() or node.schedule == dtypes.ScheduleType.GPU_Device:
         return
@@ -1936,9 +1919,6 @@ _C_DECLARED_TYPES = (
     r"(?:\s+_Complex)?"
 )
 
-#: What a finished C rendering must not contain, on top of :data:`BANNED`. Every one of these is
-#: valid C++ that the C++ dialect emits on purpose, so a leak is a dialect branch that was missed
-#: rather than a construct that should never exist.
 #: What a finished DEVICE rendering must not contain. The state-struct entry is dropped from
 #: :data:`BANNED` because the unit DECLARES that struct, which carries the stream, rather than
 #: borrowing it (:func:`~dace.cpf_lowering.device_entry_prologue`). Every ``DACE_*`` spelling is
@@ -1947,6 +1927,9 @@ BANNED_DEVICE: tuple[tuple[re.Pattern, str], ...] = tuple(
     entry for entry in BANNED if entry[1] != "a state-struct dereference"
 )
 
+#: What a finished C rendering must not contain, on top of :data:`BANNED`. Every one of these is
+#: valid C++ that the C++ dialect emits on purpose, so a leak is a dialect branch that was missed
+#: rather than a construct that should never exist.
 BANNED_C: tuple[tuple[re.Pattern, str], ...] = BANNED + (
     (re.compile(r"\bstd\s*::"), "a C++ standard-library symbol"),
     (re.compile(r"\btemplate\s*<"), "a C++ template"),
@@ -2458,8 +2441,7 @@ def render(
                                  message names the construct.
     :raises RuntimeError: if a finished unit is not self-contained, or does not compile.
     :raises ValueError: if ``language`` is neither, if ``hints`` is not ``'proofs'``, ``'kinds'`` or ``'none'``, or if
-                        ``signature`` does not fit the entry
-                        (see :class:`EntrySignature`).
+                        ``signature`` does not fit the entry (see :class:`EntrySignature`).
     """
     with (
         cpf_lowering.hint_detail_scope(cpf_lowering.HintDetail(hints)),
@@ -2750,8 +2732,6 @@ def render_unit(
             )
         with cpf_lowering.dialect_scope(dialect):
             with cpf_lowering.provenance_scope(provenance):
-                # Same reasoning as the prepare() call above: codegen's own lowering passes (copy
-                # lifting, library expansion) add nodes whose debuginfo nothing here reads.
                 # The caller's workspace: a host one is laid out now, a device one by the GPU generator after its
                 # pipeline, which still adds device buffers (``place_device_transients``).
                 request = None
@@ -2766,6 +2746,7 @@ def render_unit(
                 if not cpf_lowering.no_boilerplate():
                     placed = request.layout.descriptors if request is not None and request.layout is not None else {}
                     held = {name: prepared.arrays[name] for name in persistent if name not in placed}
+                # No lineinfo, as for prepare() above: nothing here reads the debuginfo of the nodes codegen adds.
                 # ``ReadableNames`` gave every nested SDFG its function name; ``hash`` would add id suffixes.
                 with (
                     set_temporary("compiler", "lineinfo", value="none"),
@@ -2943,9 +2924,8 @@ def cpf(
               ``void <sdfg.name>(<arglist>)`` in C, whose ABI is the same.
     :raises NotImplementedError: if the SDFG needs anything a single host unit cannot hold; the
                                  message names the construct.
-    :raises ValueError: if ``language`` is neither, if ``hints`` is not ``'proofs'``, ``'kinds'`` or ``'none'``, or if
-                        ``signature`` does not fit the entry
-                        (see :class:`EntrySignature`).
+    :raises ValueError: if ``language`` is neither, or if ``signature`` does not fit the entry (see
+                        :class:`EntrySignature`).
     """
     if dialect_for(language) in cpf_lowering.DEVICE_DIALECTS:
         raise ValueError(f"CPF renders {language!r} as a host and a device unit: call render(), not cpf()")

@@ -21,9 +21,9 @@ CLASSES = "|".join(cls.value for cls in LoopClass if cls is not LoopClass.LIBRAR
 CLASS_LINE = re.compile(rf"^\s*// ({CLASSES}) -- (.*)$")
 #: The comment of a library lowering's loop: its construct and role in parentheses (:func:`library_comment`).
 LIBRARY_LINE = re.compile(rf"^\s*// ({LoopClass.LIBRARY.value}) \((.*)\): not a tuning target$")
-#: A class line of the kinds rendering (:func:`dace.cpf_lowering.kind_line`): the word, and a reason after ``: ``.
 #: A class line anywhere in a unit, with its `` -- `` after the class.
 CLASS_LINE_ANYWHERE = re.compile(rf"// ({CLASSES}) -- |// ({LoopClass.LIBRARY.value}) \(")
+#: A class line of the kinds rendering (:func:`dace.cpf_lowering.kind_line`): the word, and a reason after ``: ``.
 KIND_LINE = re.compile(
     rf"^\s*// ({LoopClass.PARALLEL.value}(?: {Reason.REDUCTION.value}| {Reason.SCAN.value})?|{LoopClass.SEQUENTIAL.value}|{LoopClass.UNKNOWN.value})(?:: (.*))?$"
 )
@@ -44,8 +44,6 @@ NESTED_LOOPS = re.compile(r"the (\d+) nested loops over .* are all parallel")
 FOLD = re.compile(r"(\S+) into (\w+)")
 PRIVATE = re.compile(r"private per iteration: ([\w, ]+)")
 EXAMPLE = re.compile(r" \(example[^)]*\)")
-#: Lines codegen puts between a loop's comment and its head: an accumulator load, the bounds of a range read from
-#: data, a step check, a lone brace.
 #: A line between a loop's comment and its head: an opening brace, an assert, or the declaration of a reduction
 #: accumulator or map buffer of a C or C++ type (``std::complex<double>``), spelled ``__acc_*`` / ``__map_*`` by the
 #: generator and ``<container>_acc<n>`` once ``cpf_compact`` respells it (``__acc_1_0_out`` -> ``out_acc0``).
