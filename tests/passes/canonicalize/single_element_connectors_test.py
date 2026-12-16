@@ -147,8 +147,8 @@ def library_results_sdfg() -> dace.SDFG:
     state = sdfg.add_state("main")
     a, s, d = state.add_read("a"), state.add_access("s"), state.add_access("d")
     reduce = state.add_reduce("lambda x, y: x + y", None, identity=0.0)
-    state.add_edge(a, None, reduce, None, dace.Memlet("a[0:N]"))
-    state.add_edge(reduce, None, s, None, dace.Memlet("s[0]"))
+    state.add_edge(a, None, reduce, "_in", dace.Memlet("a[0:N]"))
+    state.add_edge(reduce, "_out", s, None, dace.Memlet("s[0]"))
     dot = Dot("dot")
     dot.implementation = "pure"
     state.add_node(dot)

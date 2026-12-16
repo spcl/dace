@@ -222,10 +222,10 @@ def reduce_across_block(state: SDFGState, kernel: nodes.MapEntry) -> bool:
         state.add_edge(lanes_exit, f"OUT_{conn}", slots, None, Memlet.from_array(partials, sdfg.arrays[partials]))
         # No identity: the fold starts from the element (``Reduce.folds_onto_output``)
         fold = state.add_reduce(edge.data.wcr, None, None)
-        state.add_edge(slots, None, fold, None, Memlet.from_array(partials, sdfg.arrays[partials]))
+        state.add_edge(slots, None, fold, "_in", Memlet.from_array(partials, sdfg.arrays[partials]))
         # One element of as many dimensions as the accumulated subset (``single_elements``)
         state.add_edge(
-            fold, None, exit_node, edge.dst_conn, Memlet(data=edge.data.data, subset=copy.deepcopy(edge.data.subset))
+            fold, "_out", exit_node, edge.dst_conn, Memlet(data=edge.data.data, subset=copy.deepcopy(edge.data.subset))
         )
         # One block per owner iteration is the element's one writer: a plain update, past the kernel too
         for out in state.out_edges_by_connector(exit_node, edge.dst_conn.replace("IN_", "OUT_", 1)):

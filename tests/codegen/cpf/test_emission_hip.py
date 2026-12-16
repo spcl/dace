@@ -264,8 +264,8 @@ def test_a_host_level_reduce_over_device_memory_expands_into_a_kernel():
     node.implementation = "GPUAuto"
     node.schedule = dace.dtypes.ScheduleType.Sequential
     state.add_node(node)
-    state.add_edge(state.add_read("a"), None, node, None, dace.Memlet.from_array("a", sdfg.arrays["a"]))
-    state.add_edge(node, None, state.add_write("s"), None, dace.Memlet.from_array("s", sdfg.arrays["s"]))
+    state.add_edge(state.add_read("a"), None, node, "_in", dace.Memlet.from_array("a", sdfg.arrays["a"]))
+    state.add_edge(node, "_out", state.add_write("s"), None, dace.Memlet.from_array("s", sdfg.arrays["s"]))
     rendering = cpf.render(sdfg, language="hip")
     assert_standalone_units(rendering, "cpf_hip_host_reduce")
 

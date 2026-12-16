@@ -20,8 +20,8 @@ def test_reduce_pure_seq_expansion_builds_ordered_tasklet_connectors():
     node = standard.Reduce("sum", wcr="lambda a, b: a + b", axes=[1], identity=0)
     node.implementation = "pure-seq"
     state.add_node(node)
-    state.add_edge(state.add_read("A"), None, node, None, dace.Memlet("A[0:8, 0:8]"))
-    state.add_edge(node, None, state.add_write("B"), None, dace.Memlet("B[0:8]"))
+    state.add_edge(state.add_read("A"), None, node, "_in", dace.Memlet("A[0:8, 0:8]"))
+    state.add_edge(node, "_out", state.add_write("B"), None, dace.Memlet("B[0:8]"))
 
     with warnings.catch_warnings():
         warnings.filterwarnings("error", message="Using sets for connectors")

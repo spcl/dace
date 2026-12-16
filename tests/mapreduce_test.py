@@ -368,8 +368,8 @@ def test_a_second_body_tasklet_does_not_break_the_match():
     state.add_memlet_path(scale, mx, tmp, src_conn="o", memlet=dace.Memlet("tmp[i]"))
 
     red = state.add_reduce("lambda a, b: a + b", None, identity=0)
-    state.add_edge(tmp, None, red, None, dace.Memlet("tmp[0:N]"))
-    state.add_edge(red, None, state.add_write("out"), None, dace.Memlet("out[0]"))
+    state.add_edge(tmp, None, red, "_in", dace.Memlet("tmp[0:N]"))
+    state.add_edge(red, "_out", state.add_write("out"), None, dace.Memlet("out[0]"))
     sdfg.validate()
 
     with contextlib.redirect_stdout(io.StringIO()) as captured:
@@ -412,8 +412,8 @@ def test_a_reduction_inside_an_outer_map_is_reinitialized_every_outer_iteration(
     state.add_memlet_path(state.add_read("a"), ome, ime, square, dst_conn="inp", memlet=dace.Memlet("a[b, j]"))
     state.add_memlet_path(square, imx, tmp, src_conn="o", memlet=dace.Memlet("tmp[j]"))
     red = state.add_reduce("lambda x, y: x + y", None, identity=0)
-    state.add_edge(tmp, None, red, None, dace.Memlet("tmp[0:M]"))
-    state.add_edge(red, None, acc, None, dace.Memlet("s[0]"))
+    state.add_edge(tmp, None, red, "_in", dace.Memlet("tmp[0:M]"))
+    state.add_edge(red, "_out", acc, None, dace.Memlet("s[0]"))
     store = state.add_tasklet("store", {"inp"}, {"o"}, "o = inp")
     state.add_edge(acc, None, store, "inp", dace.Memlet("s[0]"))
     state.add_memlet_path(store, omx, state.add_write("out"), src_conn="o", memlet=dace.Memlet("out[b]"))
@@ -458,8 +458,8 @@ def test_a_full_reduction_into_an_element_of_a_matrix_keeps_the_element():
     state.add_memlet_path(state.add_read("a"), ome, ime, square, dst_conn="inp", memlet=dace.Memlet("a[b, j]"))
     state.add_memlet_path(square, imx, tmp, src_conn="o", memlet=dace.Memlet("tmp[0, j]"))
     red = state.add_reduce("lambda x, y: x + y", [0, 1], identity=0)
-    state.add_edge(tmp, None, red, None, dace.Memlet("tmp[0, 0:M]"))
-    state.add_memlet_path(red, omx, state.add_write("out"), memlet=dace.Memlet("out[b, 0]"))
+    state.add_edge(tmp, None, red, "_in", dace.Memlet("tmp[0, 0:M]"))
+    state.add_memlet_path(red, omx, state.add_write("out"), memlet=dace.Memlet("out[b, 0]"), src_conn="_out")
     sdfg.validate()
 
     assert sdfg.apply_transformations_repeated(MapReduceFusion) == 1
@@ -488,8 +488,8 @@ def test_a_partial_reduction_preserves_singleton_output_axes():
         external_edges=True,
     )
     red = state.add_reduce("lambda x, y: x + y", axes=[1], identity=0)
-    state.add_edge(sq, None, red, None, dace.Memlet("tmp[0:N, 0:M]"))
-    state.add_edge(red, None, state.add_write("out"), None, dace.Memlet("out[0:N, 0:1]"))
+    state.add_edge(sq, None, red, "_in", dace.Memlet("tmp[0:N, 0:M]"))
+    state.add_edge(red, "_out", state.add_write("out"), None, dace.Memlet("out[0:N, 0:1]"))
     sdfg.validate()
 
     assert sdfg.apply_transformations_repeated(MapReduceFusion) == 1
@@ -523,9 +523,9 @@ def test_a_reduction_folding_into_an_earlier_fill_stays_after_it():
     state.add_memlet_path(state.add_read("a"), ome, ime, square, dst_conn="inp", memlet=dace.Memlet("a[b, j]"))
     state.add_memlet_path(square, imx, tmp, src_conn="o", memlet=dace.Memlet("tmp[0, j]"))
     red = state.add_reduce("lambda x, y: x + y", [0, 1], identity=None)
-    state.add_edge(tmp, None, red, None, dace.Memlet("tmp[0, 0:M]"))
+    state.add_edge(tmp, None, red, "_in", dace.Memlet("tmp[0, 0:M]"))
     state.add_nedge(fill, red, dace.Memlet())
-    state.add_memlet_path(red, omx, out, memlet=dace.Memlet("out[b, 0]", wcr="lambda x, y: x + y"))
+    state.add_memlet_path(red, omx, out, memlet=dace.Memlet("out[b, 0]", wcr="lambda x, y: x + y"), src_conn="_out")
     state.add_memlet_path(fill, omx, out, src_conn="o", memlet=dace.Memlet("out[b, 0]"))
     sdfg.validate()
 
@@ -562,8 +562,8 @@ def test_an_ordering_edge_to_the_reduced_intermediate_does_not_block_fusion():
     state.add_edge(init_out, "value", old_out, None, dace.Memlet("out[0]"))
     state.add_nedge(old_out, tmp, dace.Memlet())
     reduction = state.add_reduce("lambda a, b: a + b", axes=None, identity=0)
-    state.add_edge(tmp, None, reduction, None, dace.Memlet("tmp[0:8]"))
-    state.add_edge(reduction, None, state.add_write("out"), None, dace.Memlet("out[0]"))
+    state.add_edge(tmp, None, reduction, "_in", dace.Memlet("tmp[0:8]"))
+    state.add_edge(reduction, "_out", state.add_write("out"), None, dace.Memlet("out[0]"))
     sdfg.validate()
 
     assert sdfg.apply_transformations_repeated(MapReduceFusion) == 1
@@ -605,8 +605,8 @@ def test_a_reduction_written_straight_into_the_outer_map_exit_fuses():
     sq = state.add_access("sq")
     state.add_memlet_path(square, imx, sq, src_conn="o", memlet=dace.Memlet("sq[i, j]"))
     red = state.add_reduce("lambda x, y: x + y", axes=[1], identity=0)
-    state.add_edge(sq, None, red, None, dace.Memlet("sq[0:4, 0:M]"))
-    state.add_memlet_path(red, omx, state.add_write("out"), memlet=dace.Memlet("out[4*b:4*b + 4]"))
+    state.add_edge(sq, None, red, "_in", dace.Memlet("sq[0:4, 0:M]"))
+    state.add_memlet_path(red, omx, state.add_write("out"), memlet=dace.Memlet("out[4*b:4*b + 4]"), src_conn="_out")
     sdfg.validate()
 
     assert sdfg.apply_transformations_repeated(MapReduceFusion) == 1
@@ -635,9 +635,9 @@ def blocked_row_sums(stride: int, flag: bool = False, tail: bool = False) -> dac
     sq = state.add_access("sq")
     state.add_memlet_path(square, imx, sq, src_conn="o", memlet=dace.Memlet("sq[i, j]"))
     red = state.add_reduce("lambda x, y: x + y", axes=[1], identity=0)
-    state.add_edge(sq, None, red, None, dace.Memlet("sq[0:4, 0:M]"))
+    state.add_edge(sq, None, red, "_in", dace.Memlet("sq[0:4, 0:M]"))
     out = state.add_write("out")
-    state.add_memlet_path(red, omx, out, memlet=dace.Memlet(f"out[{stride}*b:{stride}*b + 4]"))
+    state.add_memlet_path(red, omx, out, memlet=dace.Memlet(f"out[{stride}*b:{stride}*b + 4]"), src_conn="_out")
     if flag:
         mark = state.add_tasklet("mark", {}, {"o"}, "o = 1.0")
         state.add_nedge(ome, mark, dace.Memlet())
@@ -731,8 +731,8 @@ def test_a_reduction_into_an_offset_slice_keeps_the_offset():
         external_edges=True,
     )
     red = state.add_reduce("lambda x, y: x + y", axes=[1], identity=0)
-    state.add_edge(sq, None, red, None, dace.Memlet("sq[0:4, 0:M]"))
-    state.add_edge(red, None, state.add_write("out"), None, dace.Memlet("out[2:6]"))
+    state.add_edge(sq, None, red, "_in", dace.Memlet("sq[0:4, 0:M]"))
+    state.add_edge(red, "_out", state.add_write("out"), None, dace.Memlet("out[2:6]"))
     sdfg.validate()
 
     assert sdfg.apply_transformations_repeated(MapReduceFusion) == 1
@@ -765,8 +765,8 @@ def test_a_map_reading_the_reduction_output_is_not_fused():
         )
         reduction = stdlib.Reduce("sum", "lambda a, b: a + b", axes=None, identity=0)
         state.add_node(reduction)
-        state.add_nedge(intermediate, reduction, dace.Memlet("T[0:4]"))
-        state.add_edge(reduction, None, state.add_write("O"), None, dace.Memlet("O[0]"))
+        state.add_edge(intermediate, None, reduction, "_in", dace.Memlet("T[0:4]"))
+        state.add_edge(reduction, "_out", state.add_write("O"), None, dace.Memlet("O[0]"))
         if fuse:
             FuseMaps().apply_pass(sdfg, {})
         out = np.array([3.0])
@@ -865,8 +865,8 @@ def test_a_device_reduction_initializes_its_device_output_on_the_device():
     state.add_memlet_path(square, exit_, tmp, src_conn="o", memlet=dace.Memlet("tmp[i]"))
     red = state.add_reduce("lambda x, y: min(x, y)", None, identity=dace.dtypes.max_value(dace.float64))
     red.schedule = dace.ScheduleType.GPU_Device
-    state.add_edge(tmp, None, red, None, dace.Memlet("tmp[0:N]"))
-    state.add_edge(red, None, state.add_write("out"), None, dace.Memlet("out[0]"))
+    state.add_edge(tmp, None, red, "_in", dace.Memlet("tmp[0:N]"))
+    state.add_edge(red, "_out", state.add_write("out"), None, dace.Memlet("out[0]"))
     sdfg.validate()
 
     assert sdfg.apply_transformations_repeated(MapReduceFusion) == 1

@@ -654,8 +654,8 @@ def reduce_then_map_sdfg(name, extent):
     outer = loop_region(sdfg, "outer", "N")
     head = outer.add_state("head", is_start_block=True)
     reduce = head.add_reduce("lambda p, q: p + q", axes=None, identity=0)
-    head.add_edge(head.add_read("x"), None, reduce, None, dace.Memlet(f"x[0:{extent}]"))
-    head.add_edge(reduce, None, head.add_write("s"), None, dace.Memlet("s[0]"))
+    head.add_edge(head.add_read("x"), None, reduce, "_in", dace.Memlet(f"x[0:{extent}]"))
+    head.add_edge(reduce, "_out", head.add_write("s"), None, dace.Memlet("s[0]"))
     body = outer.add_state("body")
     body.add_mapped_tasklet(
         "add",

@@ -1125,8 +1125,8 @@ def _reduce_into_view(view_shape, view_subset, out_shape):
     state = sdfg.add_state()
     red = state.add_reduce("lambda a, b: a + b", axes=[1], identity=0)
     v = state.add_access("V")
-    state.add_edge(state.add_read("A"), None, red, None, Memlet("A[0:4, 0:5]"))
-    state.add_edge(red, None, v, None, Memlet(data="V", subset=",".join(f"0:{n}" for n in view_shape)))
+    state.add_edge(state.add_read("A"), None, red, "_in", Memlet("A[0:4, 0:5]"))
+    state.add_edge(red, "_out", v, None, Memlet(data="V", subset=",".join(f"0:{n}" for n in view_shape)))
     state.add_edge(v, "views", state.add_write("out"), None, Memlet(data="out", subset=view_subset))
     sdfg.validate()
     return sdfg

@@ -221,8 +221,8 @@ def build_map_then_reduce() -> dace.SDFG:
     tmp = state.add_access("tmp")
     state.add_memlet_path(square, exit_node, tmp, src_conn="y", memlet=dace.Memlet("tmp[i]"))
     red = state.add_reduce("lambda x, y: x + y", None, identity=0)
-    state.add_edge(tmp, None, red, None, dace.Memlet("tmp[0:N]"))
-    state.add_edge(red, None, state.add_write("out"), None, dace.Memlet("out[0]"))
+    state.add_edge(tmp, None, red, "_in", dace.Memlet("tmp[0:N]"))
+    state.add_edge(red, "_out", state.add_write("out"), None, dace.Memlet("out[0]"))
     sdfg.validate()
     return sdfg
 

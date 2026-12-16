@@ -25,8 +25,8 @@ def reduce_into(sdfg: dace.SDFG, wcr: str) -> dace.SDFGState:
     state = sdfg.add_state("reduce", is_start_block=True)
     node = Reduce("total", wcr=wcr, identity=0)
     state.add_node(node)
-    state.add_edge(state.add_read("a"), None, node, None, dace.Memlet("a[0:N]"))
-    state.add_edge(node, None, state.add_write("s"), None, dace.Memlet("s[0]"))
+    state.add_edge(state.add_read("a"), None, node, "_in", dace.Memlet("a[0:N]"))
+    state.add_edge(node, "_out", state.add_write("s"), None, dace.Memlet("s[0]"))
     return state
 
 
