@@ -34,11 +34,12 @@ from dace import SDFG, data, dtypes, properties, subsets, symbolic
 from dace.frontend.operations import detect_reduction_type
 from dace.libraries.standard.nodes.reduce import Reduce
 from dace.memlet import Memlet
-from dace.sdfg import dealias, nodes
+from dace.sdfg import dealias, nodes, propagation
 from dace.sdfg import utils as sdutil
 from dace.sdfg.state import BreakBlock, ConditionalBlock, ContinueBlock, LoopRegion, ReturnBlock, SDFGState
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation.dataflow.map_fission import MapFission
+from dace.transformation.helpers import propagate_memlets_of_states
 from dace.transformation.interstate import map_loop_interchange as mli
 from dace.transformation.passes.analysis import loop_analysis
 from dace.transformation.passes.analysis.loop_analysis import upward_exposed_reads
@@ -329,12 +330,14 @@ def drop_unused(body: SDFG, keep: set[str]) -> None:
         body.remove_data(name, validate=False)
 
 
-def interchange(m: Match) -> None:
-    """Rewrite one match in place (module docstring)."""
+def interchange(m: Match) -> list[SDFGState]:
+    """Rewrite one match in place (module docstring); returns the states whose memlets are left to propagate."""
     nsdfg = m.nsdfg
     entry = m.entry
     if len(m.state.scope_children()[entry]) > 2:
-        MapFission.apply_to(m.state.sdfg, map_entry=entry)
+        MapFission.apply_to(m.state.sdfg, map_entry=entry, annotate=False)
+        # The init copies the memlets into the fold's nested SDFG, which propagation sets
+        propagation.propagate_memlets_state(m.state.sdfg, m.state)
         entry = m.state.entry_node(nsdfg)
     state = mli.isolate_map(m.state, entry)
     outer = state.sdfg
@@ -430,12 +433,13 @@ def interchange(m: Match) -> None:
     # Each carried value is now an element of its column array: restate the scalar connectors as the arrays.
     dealias.widen_windowed_connectors(init_body)
     dealias.widen_windowed_connectors(nsdfg.sdfg)
-    mli.MapLoopInterchange.apply_to(outer, map_entry=entry, nested_sdfg=nsdfg)
+    mli.MapLoopInterchange.apply_to(outer, map_entry=entry, nested_sdfg=nsdfg, annotate=False)
     # A max reduction of the same columns right after the loop reads them all again: it takes the fold's value
     after = [e.dst for e in m.loop.parent_graph.out_edges(m.loop)]
     if len(after) == 1 and isinstance(after[0], SDFGState):
         for name, source in m.maxima.items():
             share_maximum(after[0], expanded[name], source)
+    return [init_state, state]
 
 
 @properties.make_properties
@@ -456,10 +460,13 @@ class InterchangeColumnFolds(ppl.Pass):
     def apply_pass(self, sdfg: SDFG, pipeline_results: dict[str, Any]) -> int | None:
         """Interchange every column fold; returns how many, or ``None``."""
         applied = 0
+        changed: list[SDFGState] = []
         # One at a time: a rewrite splits its state, which stales the other matches found with it
         while (m := self.first_match(sdfg)) is not None:
-            interchange(m)
+            changed += interchange(m)
             applied += 1
+        # Matching reads only the folds' nested bodies: the rewritten states propagate once, after the last
+        propagate_memlets_of_states(changed)
         return applied or None
 
     @staticmethod

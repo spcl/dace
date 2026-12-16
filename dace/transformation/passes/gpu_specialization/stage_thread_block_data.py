@@ -43,7 +43,7 @@ from ordered_set import OrderedSet
 
 from dace import SDFG, Memlet, SDFGState, data, dtypes, properties, subsets, symbolic
 from dace.libraries.standard.nodes.copy import CopyLibraryNode
-from dace.sdfg import nodes
+from dace.sdfg import nodes, propagation
 from dace.sdfg import utils as sdutil
 from dace.sdfg.graph import MultiConnectorEdge
 from dace.transformation import helpers as xfh
@@ -215,7 +215,9 @@ class StageThreadBlockData(ppl.Pass):
         if xfh.gpu_map_has_explicit_threadblocks(state, kernel):
             return kernel, None
         # AddThreadBlockMap tiles the kernel: the original entry becomes the thread-block map, a new one the grid.
-        AddThreadBlockMap.apply_to(state.sdfg, map_entry=kernel, verify=False)
+        AddThreadBlockMap.apply_to(state.sdfg, map_entry=kernel, verify=False, annotate=False)
+        # Staging reads the tile's memlets: the tiled kernel propagates now, the rest of the SDFG did not change
+        propagation.propagate_memlets_map_scope(state.sdfg, state, state.entry_node(kernel))
         if kernel.map.schedule != dtypes.ScheduleType.GPU_ThreadBlock:
             return kernel, None
         return state.entry_node(kernel), kernel

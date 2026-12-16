@@ -4,6 +4,7 @@
 from typing import Any
 
 import sympy
+from ordered_set import OrderedSet
 
 from dace import SDFG, SDFGState, subsets, symbolic
 from dace.properties import CodeBlock
@@ -12,6 +13,7 @@ from dace.sdfg.replace import replace_dict
 from dace.sdfg.state import LoopRegion
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation import transformation
+from dace.transformation.helpers import propagate_memlets_of_states
 from dace.transformation.interstate.move_loop_into_map import MoveLoopIntoMap
 from dace.transformation.passes.analysis import loop_analysis
 
@@ -141,7 +143,14 @@ class SkewLoopIntoDiagonalMap(ppl.Pass):
         entry.map.params = [w]
         entry.map.range = type(entry.map.range)([(lo - last, hi - first, 1)])
         sdfg = state.sdfg
-        MoveLoopIntoMap.apply_to(sdfg, verify=False, loop=loop)
+        parent = loop.parent_graph
+        before = OrderedSet(parent.nodes())
+        MoveLoopIntoMap.apply_to(sdfg, verify=False, annotate=False, loop=loop)
+        # Only the blocks that replaced the loop changed; the edges below take whole arrays after propagating them
+        placed = [block for block in parent.nodes() if block not in before]
+        propagate_memlets_of_states(
+            [s for block in placed for s in ([block] if isinstance(block, SDFGState) else block.states())]
+        )
         # The diagonals' union of positions propagates past the array's edges: the scope's memlets take whole arrays
         exit_node = state.exit_node(entry)
         nested = entry_nested(state, entry)

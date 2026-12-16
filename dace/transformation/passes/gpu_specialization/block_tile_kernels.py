@@ -37,7 +37,7 @@ from dace.cpf_lowering import LoopClass, Reason, reason_of
 from dace.frontend import operations
 from dace.libraries.standard.block_reduce import BLOCK_COLLECTIVE_THREADS
 from dace.optionals import required
-from dace.sdfg import dealias, nodes
+from dace.sdfg import dealias, nodes, propagation
 from dace.sdfg.graph import SubgraphView
 from dace.sdfg.state import ConditionalBlock, ControlFlowRegion, LoopRegion, SymbolResolver
 from dace.transformation import helpers as xfh
@@ -692,8 +692,11 @@ class BlockTileKernels(ppl.Pass):
                 # The block collective at any width: a CPF unit has no dace:: runtime to call warpReduce from.
                 options={"warp_size": width, "replicate_maps": False, "block_collective": True},
                 verify=False,
+                annotate=False,
                 mapentry=kernel,
             )
+            # Only this kernel changed, and nesting its lane-zero code below takes the memlets around it
+            propagation.propagate_memlets_map_scope(state.sdfg, state, kernel)
             # WarpTiling nests the body, so each tasklet is found again by identity.
             owners = {node: owner for node, owner in sdfg.all_nodes_recursive() if node in single or node in waiting}
             for node in single:

@@ -205,7 +205,8 @@ class LowerDynamicThreadBlockMaps(ppl.Pass):
         # whole block, past the end of the range, and every thread of the block reaches the queue
         end = kernel.map.range[-1][1]
         kernel.map.gpu_block_size = [block_size, 1, 1]
-        AddThreadBlockMap.apply_to(sdfg, verify=False, map_entry=kernel)
+        # Propagated with the state below: nesting the thread-block body reads only memlets inside the tile
+        AddThreadBlockMap.apply_to(sdfg, verify=False, annotate=False, map_entry=kernel)
         thread_block = kernel
         param = thread_block.map.params[-1]
         first, _, stride = thread_block.map.range[-1]
