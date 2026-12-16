@@ -4,13 +4,15 @@ accesses."""
 
 import warnings
 
+from ordered_set import OrderedSet
+
 import dace
 from dace import SDFG, SDFGState, dtypes, properties
 from dace.libraries.standard.nodes.copy.common import (
     MEMORY_ENGINE_BARRIER_INPUT_NAME,
     MEMORY_ENGINE_BARRIER_OUTPUT_NAME,
 )
-from dace.libraries.standard.nodes.sync import Sync, SyncScope
+from dace.libraries.standard.nodes.sync import Sync, SyncScope, enclosing_kernel, has_grid_sync
 from dace.libraries.tileops.expansions import TILE_THREADS_MAP
 from dace.optionals import required
 from dace.sdfg.graph import MultiConnectorEdge
@@ -47,21 +49,6 @@ def followed_by_barrier(node: Node, state: SDFGState) -> bool:
     return any(is_barrier(succ) for succ in state.successors(node))
 
 
-def in_explicitly_synchronized_kernel(state: SDFGState, node: Node) -> bool:
-    """Whether ``node`` runs in a kernel whose producer placed every barrier (``Map.explicit_sync``), across nested
-    SDFGs."""
-    sdfg = state.sdfg
-    while True:
-        scope = state.entry_node(node)
-        while scope is not None:
-            if scope.map.schedule == dtypes.ScheduleType.GPU_Device:
-                return scope.map.explicit_sync
-            scope = state.entry_node(scope)
-        if sdfg.parent_nsdfg_node is None:
-            return False
-        sdfg, state, node = sdfg.parent_sdfg, sdfg.parent, sdfg.parent_nsdfg_node
-
-
 @properties.make_properties
 @transformation.explicit_cf_compatible
 class DefaultSharedMemorySync(ppl.Pass):
@@ -82,9 +69,17 @@ class DefaultSharedMemorySync(ppl.Pass):
     def apply_pass(self, sdfg: SDFG, _):
         tb_map_exits: dict[MapExit, SDFGState] = {}
         collaborative_smem_copies: dict[AccessNode, SDFGState] = {}
+        # The producer of a kernel with a grid barrier placed every barrier of it
+        synchronized = OrderedSet(
+            n
+            for n, state in sdfg.all_nodes_recursive()
+            if isinstance(n, MapEntry) and n.map.schedule == dtypes.ScheduleType.GPU_Device and has_grid_sync(state, n)
+        )
         for node, parent_state in sdfg.all_nodes_recursive():
-            if isinstance(node, (MapExit, AccessNode)) and in_explicitly_synchronized_kernel(parent_state, node):
-                continue
+            if isinstance(node, (MapExit, AccessNode)) and synchronized:
+                kernel = enclosing_kernel(parent_state.sdfg, parent_state, node)
+                if kernel is not None and kernel[1] in synchronized:
+                    continue
             if isinstance(node, MapExit) and node.schedule == dtypes.ScheduleType.GPU_ThreadBlock:
                 # The barriers of a tile node's threads are placed by InsertTileSync
                 if not node.map.label.startswith(TILE_THREADS_MAP):

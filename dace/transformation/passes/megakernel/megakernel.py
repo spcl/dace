@@ -17,6 +17,7 @@ from ordered_set import OrderedSet
 from dace import SDFG, SDFGState, dtypes, properties, symbolic
 from dace.libraries.standard.nodes import ComputePersistentKernelRange
 from dace.libraries.standard.nodes.compute_persistent_kernel_range import NBLK_CONNECTOR
+from dace.libraries.standard.nodes.sync import Sync, SyncScope, is_team_barrier, nowait_violations
 from dace.memlet import Memlet
 from dace.properties import CodeBlock
 from dace.sdfg import nodes
@@ -134,7 +135,7 @@ def nest_chain(chain: MegakernelChain, target: Target) -> tuple[SDFGState, nodes
 
 
 def launch_cooperatively(host: SDFGState, node: nodes.NestedSDFG, handle: str, block_size: int) -> str:
-    """Wraps ``node`` into a cooperative ``GPU_Device`` map of ``block_size``-thread blocks, sized by a
+    """Wraps ``node`` into a ``GPU_Device`` map of ``block_size``-thread blocks, sized by a
     ``ComputePersistentKernelRange`` in a state before ``host``.
 
     :return: The symbol holding the block count.
@@ -149,12 +150,11 @@ def launch_cooperatively(host: SDFGState, node: nodes.NestedSDFG, handle: str, b
     size.add_edge(sizing, NBLK_CONNECTOR, size.add_write(nblk_data), None, Memlet(f"{nblk_data}[0]"))
     region.out_edges(size)[0].data.assignments[nblk] = nblk_data
 
+    # The kernel map's label is the handle the sizing names
     entry, exit_ = host.add_map(
         handle, {THREAD_INDEX: f"0:{nblk}*{block_size}"}, schedule=dtypes.ScheduleType.GPU_Device
     )
     entry.map.gpu_block_size = [block_size, 1, 1]
-    entry.map.cooperative = entry.map.explicit_sync = True
-    entry.map.kernel_handle = handle
     for sym in (THREAD_INDEX, THREAD_COUNT):
         node.sdfg.add_symbol(sym, dtypes.int64)
     node.symbol_mapping[THREAD_INDEX] = THREAD_INDEX
@@ -242,9 +242,22 @@ def copies_to_maps(body: SDFG, target: Target) -> None:
         RemoveViews().apply_pass(body, {})  # The expansions leave views of the copied subsets
 
 
-def outputs_read_in_state(state: SDFGState, entry: nodes.MapEntry) -> bool:
-    """Whether a node of ``state`` reads what the map writes."""
-    return any(state.out_degree(e.dst) > 0 for e in state.out_edges(state.exit_node(entry)))
+def order_in_state_work(body: SDFG) -> None:
+    """In a team ``body`` with explicit barriers, where no worksharing loop keeps its own barrier, puts a barrier
+    between a loop and the later work of its stage that races with it (a copy after the loop,
+    :func:`~dace.libraries.standard.nodes.sync.nowait_violations`)."""
+    if not any(is_team_barrier(n) for state in body.states() for n in state.nodes()):
+        return
+    for state in body.states():
+        barriers: dict[nodes.MapEntry, Sync] = {}
+        ordered: OrderedSet[tuple[nodes.MapEntry, nodes.Node]] = OrderedSet()
+        for entry, later, *reason in nowait_violations(state):
+            if entry not in barriers:
+                barriers[entry] = Sync(f"{entry.map.label}_done", scope=SyncScope.GRID)
+                state.add_nedge(state.exit_node(entry), barriers[entry], Memlet())
+            if (entry, later) not in ordered:
+                ordered.add((entry, later))
+                state.add_nedge(barriers[entry], later, Memlet())
 
 
 @properties.make_properties
@@ -336,9 +349,9 @@ class MegaKernelOptimization(ppl.Pass):
                 elif gpu:
                     grid_stride(body, state, entry, THREAD_INDEX, THREAD_COUNT, self.small_symbols)
                 else:  # Work-shared by the team, which the stage's barrier (if any) waits for
-                    # A consumer in the same stage (a copy after the loop) needs the loop's own barrier
-                    entry.map.omp_nowait = not outputs_read_in_state(state, entry)
                     entry.map.omp_schedule = dtypes.OMPScheduleType.Static
+        if not gpu:
+            order_in_state_work(body)
 
 
 def loop_chains(chains: list[MegakernelChain]) -> list[MegakernelChain]:

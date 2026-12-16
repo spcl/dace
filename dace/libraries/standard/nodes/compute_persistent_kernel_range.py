@@ -13,7 +13,7 @@ NBLK_CONNECTOR = "resident_blocks"
 
 @library.node
 class ComputePersistentKernelRange(nodes.LibraryNode):
-    """Writes to :data:`NBLK_CONNECTOR` how many blocks of the cooperative kernel whose map has ``kernel_handle`` are
+    """Writes to :data:`NBLK_CONNECTOR` how many blocks of the cooperative kernel whose map is labeled ``kernel_handle`` are
     resident on the device at once, within the configured share (``persistent_map_SM_fraction`` and
     ``persistent_map_occupancy``). The kernel's grid takes it as a dynamic map range, so its grid barriers are legal.
     """
@@ -21,7 +21,7 @@ class ComputePersistentKernelRange(nodes.LibraryNode):
     implementations = {}
     default_implementation = "native"
 
-    kernel_handle = properties.Property(dtype=str, default="", desc="The kernel_handle of the cooperative kernel map.")
+    kernel_handle = properties.Property(dtype=str, default="", desc="The label of the cooperative kernel map.")
 
     def __init__(self, name: str, *, kernel_handle: str = "", **kwargs):
         super().__init__(name, outputs={NBLK_CONNECTOR}, **kwargs)
@@ -34,6 +34,11 @@ class ComputePersistentKernelRange(nodes.LibraryNode):
             raise ValueError(f"ComputePersistentKernelRange {self.name}: takes no input and writes {NBLK_CONNECTOR}")
         if is_devicelevel_gpu(sdfg, state, self):
             raise ValueError(f"ComputePersistentKernelRange {self.name}: runs on the host, not in a kernel")
+        if not any(
+            isinstance(n, nodes.MapEntry) and n.map.label == self.kernel_handle
+            for n, parent in sdfg.all_nodes_recursive()
+        ):
+            raise ValueError(f"ComputePersistentKernelRange {self.name}: no kernel map is labeled {self.kernel_handle}")
 
 
 @library.register_expansion(ComputePersistentKernelRange, "native")

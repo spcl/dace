@@ -28,6 +28,7 @@ from dace.codegen.target import TargetCodeGenerator, make_absolute
 from dace.codegen.targets import cpp
 from dace.frontend import operations
 from dace.libraries.standard.environments.mimalloc import MiMalloc
+from dace.libraries.standard.nodes.sync import omp_nowait
 from dace.ordered import OrderedSet
 from dace.sdfg import (
     SDFG,
@@ -4822,7 +4823,7 @@ class CPUCodeGen(TargetCodeGenerator):
                 if in_persistent:
                     # If already in a #pragma omp parallel, no need to use it twice
                     map_header += "#pragma omp for"
-                    if node.map.omp_nowait:
+                    if omp_nowait(sdfg, state_dfg, node):
                         map_header += " nowait"
                 elif not range_private:
                     # A range-privatized map opens its region and partitions its loops in its prelude.
@@ -4976,7 +4977,7 @@ class CPUCodeGen(TargetCodeGenerator):
                 # iteration to thread 0 (``single`` would give it to any thread, and the body may read the thread
                 # id); the exit keeps the loop's barrier unless it had ``nowait``.
                 map_header = "if (omp_get_thread_num() == 0)"
-                self.thread_zero_blocks[node.map] = node.map.omp_nowait
+                self.thread_zero_blocks[node.map] = omp_nowait(sdfg, state_dfg, node)
             result.write(map_header, cfg, state_id, node)
 
         if node.map.schedule == dtypes.ScheduleType.CPU_Persistent:

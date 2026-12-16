@@ -10,6 +10,7 @@ import numpy as np
 import pytest
 
 import dace
+from dace.libraries.standard.nodes.sync import has_grid_sync
 from dace.properties import CodeBlock
 from dace.sdfg.state import ConditionalBlock, LoopRegion
 from dace.transformation.auto.auto_optimize import auto_optimize
@@ -79,7 +80,13 @@ def straight_kernels() -> dace.SDFG:
 
 
 def cooperative_maps(graph) -> list:
-    return [n for n, _ in graph.all_nodes_recursive() if isinstance(n, dace.nodes.MapEntry) and n.map.cooperative]
+    return [
+        n
+        for n, state in graph.all_nodes_recursive()
+        if isinstance(n, dace.nodes.MapEntry)
+        and n.map.schedule == dace.ScheduleType.GPU_Device
+        and has_grid_sync(state, n)
+    ]
 
 
 def test_a_kernel_loop_runs_persistently_behind_a_test_of_its_launch_size():
@@ -128,8 +135,8 @@ def test_a_named_run_of_straight_kernels_is_one_persistent_kernel_behind_its_siz
         len(
             [
                 n
-                for n, _ in sdfg.all_nodes_recursive()
-                if isinstance(n, dace.nodes.MapEntry) and n.map.label == "three_map" and not n.map.cooperative
+                for n, state in sdfg.all_nodes_recursive()
+                if isinstance(n, dace.nodes.MapEntry) and n.map.label == "three_map" and not has_grid_sync(state, n)
             ]
         )
         == 1
