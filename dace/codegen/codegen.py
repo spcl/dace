@@ -34,6 +34,7 @@ from dace.transformation.passes.cpu_specialization.specialize_transfers_under_th
 from dace.transformation.passes.equalize_symbol_dtypes import equalize
 from dace.transformation.passes.gpu_shared_memory import PrivatizeKernelSharedMemory
 from dace.transformation.passes.gpu_specialization.codegen_preprocess_passes import InferDefaultSchedulesAndStorages
+from dace.transformation.passes.gpu_specialization.helpers.gpu_helpers import GPU_STREAM_ARRAY
 from dace.transformation.passes.inline_tasklet_connectors import InlineTaskletConnectors
 from dace.transformation.passes.insert_async_waits import InsertAsyncWaits
 from dace.transformation.passes.insert_explicit_copies import InsertExplicitCopies
@@ -602,6 +603,14 @@ def lower_and_generate_code(sdfg: SDFG, validate: bool) -> list[CodeObject]:
         raise exc.CodegenError(
             f"SDFG '{sdfg.name}' has undefined symbols in its arguments. "
             "Please ensure all symbols are defined before generating code."
+        )
+
+    # The legacy CPU generator declares the stream array without binding it to the context's streams
+    if GPU_STREAM_ARRAY in sdfg.arrays and not common.readable_cpu():
+        raise exc.CodegenError(
+            f"SDFG '{sdfg.name}' uses the experimental CUDA generator's '{GPU_STREAM_ARRAY}' array, which the legacy "
+            "CPU generator cannot bind. Select compiler.cpu.implementation 'experimental_readable', or "
+            "compiler.cuda.implementation 'legacy'."
         )
 
     # Instantiate CPU first (as it is used by the other code generators)

@@ -63,7 +63,13 @@ def _sym2cpp(s, arrayexprs, dialect, fp_ctype, context):
 
 def readable_cpu() -> bool:
     """Whether the experimental readable CPU code generator is selected."""
-    return config.Config.get("compiler", "cpu", "implementation") == "experimental_readable"
+    cpu_impl = config.Config.get("compiler", "cpu", "implementation")
+    if cpu_impl not in ("legacy", "experimental_readable"):
+        raise ValueError(
+            f"Invalid compiler.cpu.implementation: {cpu_impl!r}. Please select one of 'legacy' or "
+            "'experimental_readable'."
+        )
+    return cpu_impl == "experimental_readable"
 
 
 def sym2cpp(

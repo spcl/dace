@@ -33,7 +33,8 @@ from tests.corpus.polybench import polybench
 
 pytestmark = pytest.mark.gpu
 
-CODEGENS = ["legacy", "experimental"]
+# (CPU generator, CUDA generator): main's legacy pair, and the readable CPU generator with the experimental CUDA one
+CODEGENS = {"legacy": ("legacy", "legacy"), "experimental": ("experimental_readable", "experimental")}
 
 
 def _cpu_pipeline(sdfg):
@@ -144,6 +145,8 @@ def test_solve_libnode_gpu(dtype):
 # the CPU legacy result on identical inputs.
 
 
+# Reproducer: "experimental" was no compiler.cpu.implementation value, so both cases ran the legacy CPU generator
+# beside the experimental CUDA one, which left the gpu_streams array unbound: cuBLAS failed on a garbage stream.
 @pytest.mark.parametrize("codegen", CODEGENS)
 def test_polybench_cholesky_gpu(codegen):
     kernel = polybench.collect("cholesky")[0]
@@ -154,7 +157,11 @@ def test_polybench_cholesky_gpu(codegen):
     cpu_out = copy.deepcopy(arrays)
     cpu.compile()(**cpu_out, **psize)
 
-    with set_temporary("compiler", "cpu", "implementation", value=codegen):
+    cpu_impl, cuda_impl = CODEGENS[codegen]
+    with (
+        set_temporary("compiler", "cpu", "implementation", value=cpu_impl),
+        set_temporary("compiler", "cuda", "implementation", value=cuda_impl),
+    ):
         gpu = polybench.fresh_sdfg(kernel)
         gpu.name = f"{gpu.name}_gpu_{codegen}"
         _gpu_pipeline(gpu)
