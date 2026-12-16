@@ -375,6 +375,14 @@ class MapFission(transformation.SingleStateTransformation):
         return found
 
     @staticmethod
+    def inner_parameters(nsdfg_node: nodes.NestedSDFG, params: list[str]) -> OrderedSet[str]:
+        """The names the map parameters ``params`` have inside ``nsdfg_node``: each parameter, and each inner symbol the
+        nest binds to exactly one of them (``j := i``)."""
+        return OrderedSet(params) | OrderedSet(
+            inner for inner, outer in nsdfg_node.symbol_mapping.items() if str(outer) in params
+        )
+
+    @staticmethod
     def remove_iteration_slice_views(nsdfg: sd.SDFG, params: list[str]) -> bool:
         """Folds every view in ``nsdfg`` whose window moves with the map parameters into the memlets that use it, as
         fission widens the containers it reaches but not such a window. Returns whether all of them were folded."""
@@ -518,10 +526,11 @@ class MapFission(transformation.SingleStateTransformation):
             reductions = self.reduction_nodes(graph, nsdfg_node, map_exit)
             if any(e.dst is not map_exit and e.dst not in reductions for e in graph.out_edges(nsdfg_node)):
                 return False
+            inner_params = self.inner_parameters(nsdfg_node, map_node.map.params)
 
             # Fissioning a component across a conditional needs the branch
             # condition replicated into each fissioned map, currently not supported.
-            if not self.conditionals_stay_whole(nsdfg_node.sdfg, set(map_node.map.params)):
+            if not self.conditionals_stay_whole(nsdfg_node.sdfg, set(inner_params)):
                 return False
 
             reduced = OrderedSet(
@@ -542,13 +551,13 @@ class MapFission(transformation.SingleStateTransformation):
                         if c is not None:
                             conditions.append(c)
                 for cond in conditions:
-                    if any(p in cond.get_free_symbols() for p in map_node.map.params):
+                    if any(p in cond.get_free_symbols() for p in inner_params):
                         return False
                     for s in cond.get_free_symbols():
                         for e in graph.edges_by_connector(self.nested_sdfg, s):
                             if any(p in e.data.free_symbols for p in map_node.map.params):
                                 return False
-                    if any(p in cond.get_free_symbols() for p in map_node.map.params):
+                    if any(p in cond.get_free_symbols() for p in inner_params):
                         return False
             # Reject if any interstate edge inside the nested SDFG has an
             # assignment that depends on the map iterator, either directly or
@@ -606,7 +615,7 @@ class MapFission(transformation.SingleStateTransformation):
                         assign_free.update(str(s) for s in pystr_to_symbolic(expr).free_symbols)
                     except Exception:
                         pass
-                if assign_free & map_params:
+                if assign_free & map_params or assign_free & set(inner_params):
                     return False
                 if assign_free & inputs_dep_on_map:
                     return False
@@ -871,6 +880,15 @@ class MapFission(transformation.SingleStateTransformation):
                         nsdfg_node.sdfg.set_symbol_type(symname, dtype)
                     else:
                         nsdfg_node.sdfg.add_symbol(symname, dtype)
+
+            # A nest binding a parameter under another name (``j := i``) uses the parameter's own name inside, where
+            # the fissioned maps define it
+            for inner, outer in list(nsdfg_node.symbol_mapping.items()):
+                if str(outer) in outer_map.params and inner != str(outer):
+                    nsdfg_node.sdfg.replace(inner, str(outer))
+                    del nsdfg_node.symbol_mapping[inner]
+                    if inner in nsdfg_node.sdfg.symbols:
+                        nsdfg_node.sdfg.remove_symbol(inner)
 
             # Remove map symbols from nested mapping
             for name in outer_map.params:
