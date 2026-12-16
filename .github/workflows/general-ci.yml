@@ -128,6 +128,9 @@ jobs:
     env:
       # Test this DaCe checkout, not dace-fortran's pinned DaCe revision.
       DACE_FORTRAN_NO_DACE_SETUP: '1'
+      # Workflow-level UV_NO_EDITABLE=1 would copy dace-fortran into site-packages, causing child processes
+      # to see a different source tree than $RUNNER_TEMP/dace-fortran when checking the CMake bridge cache.
+      UV_NO_EDITABLE: '0'
       LLVM_VERSION: '22'
       UV_PROJECT_ENVIRONMENT: ${{ github.workspace }}/.venv
       OMP_STACKSIZE: '64M'
@@ -168,6 +171,7 @@ jobs:
         echo "LLVM_FULL_VERSION=$(llvm-config-$LLVM_VERSION --version)" >> "$GITHUB_ENV"
         echo "DACE_FORTRAN_BUILD_DIR=$RUNNER_TEMP/bridge" >> "$GITHUB_ENV"
         git clone --depth 1 --branch "v$VER" https://github.com/spcl/dace-fortran.git "$RUNNER_TEMP/dace-fortran"
+        uv pip uninstall dace-fortran
         uv pip install --no-deps -e "$RUNNER_TEMP/dace-fortran"
     - name: Restore the HLFIR bridge
       id: bridge
@@ -181,8 +185,9 @@ jobs:
           touch "$DACE_FORTRAN_BUILD_DIR"/hlfir_bridge*.so
           ln -sf "$DACE_FORTRAN_BUILD_DIR"/hlfir_bridge*.so "$RUNNER_TEMP/dace-fortran/dace_fortran/"
         fi
-        cd "$RUNNER_TEMP/dace-fortran"
-        python -c "import pathlib, dace, dace_fortran; assert pathlib.Path(dace.__file__).resolve().is_relative_to(pathlib.Path('$GITHUB_WORKSPACE').resolve()), dace.__file__; dace_fortran.SDFGBuilder"
+        # Verify from /tmp (not repo CWD) that parent and child processes resolve the exact same editable trees.
+        cd /tmp
+        python -c "import pathlib, dace, dace_fortran; assert pathlib.Path(dace.__file__).resolve().is_relative_to(pathlib.Path('$GITHUB_WORKSPACE').resolve()), dace.__file__; assert pathlib.Path(dace_fortran.__file__).resolve().is_relative_to(pathlib.Path('$RUNNER_TEMP/dace-fortran').resolve()), dace_fortran.__file__; dace_fortran.SDFGBuilder"
     - name: Save the HLFIR bridge
       if: ${{ steps.bridge.outputs.cache-hit != 'true' }}
       uses: actions/cache/save@v4

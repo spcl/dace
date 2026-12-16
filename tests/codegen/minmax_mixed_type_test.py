@@ -1,35 +1,18 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
-"""Tests that the C++ ``Min``/``Max`` templates reject mixing floating-point and
-integer arguments.
+"""Tests that C++ ``Min``/``Max`` promote arguments to their wider common type.
 
-Background: a symbolic ``Min(1, x)`` (where ``x`` is a double) used to compile to
-a template whose return type was deduced from the first argument, silently
-truncating the double result to an integer. We now make that a hard compile-time
-error instead of producing wrong numbers, while still allowing all-integer and
-all-floating-point ``Min``/``Max``.
+Previously ``Min(1, x)`` (int + double) and ``Max(1, N)`` (int32 + int64) cast the result to the
+first argument's type, silently truncating doubles to integers and wrapping 64-bit integers.
 """
 
 import numpy as np
-import pytest
 
 import dace
-from dace.codegen.exceptions import CompilationError
 from dace.sdfg import SDFG, InterstateEdge
-
-# The static_assert messages, so a compile error is known to come from the guard
-_MIXED_TYPE_ERROR = "{}: integer and floating-point arguments mixed"
 
 
 def _build_minmax_interstate_sdfg(rhs: str) -> SDFG:
-    """Build an SDFG whose only work is a ``zanew = <rhs>`` interstate assignment.
-
-    The double symbol ``zanew`` is seeded to ``0.375`` (a cloud fraction in
-    ``[0, 1]``), the assignment ``rhs`` is applied on the next edge, and the
-    result is written to the single-element output array.
-
-    :param rhs: the right-hand side of the ``zanew`` interstate assignment.
-    :return: the constructed SDFG.
-    """
+    """Build an SDFG whose only work is a ``zanew = <rhs>`` interstate assignment."""
     sdfg = SDFG("minmax_interstate")
     sdfg.add_array("out", [1], dace.float64)
     sdfg.add_symbol("zanew", dace.float64)
@@ -44,25 +27,24 @@ def _build_minmax_interstate_sdfg(rhs: str) -> SDFG:
     return sdfg
 
 
-def test_min_mixed_int_double_is_compile_error():
-    """A ``Min`` mixing an integer literal with a double must fail to compile."""
+def test_min_mixed_int_double_keeps_double():
+    """``Min(1, double)`` must promote to double rather than truncating to int."""
     sdfg = _build_minmax_interstate_sdfg("Min(1, zanew)")
     out = np.zeros(1, dtype=np.float64)
-    with pytest.raises(CompilationError) as excinfo:
-        sdfg(out=out)
-    assert _MIXED_TYPE_ERROR.format("Min") in str(excinfo.value)
+    sdfg(out=out)
+    assert out[0] == 0.375
 
 
-def test_max_mixed_int_double_is_compile_error():
-    """A ``Max`` mixing an integer literal with a double must fail to compile."""
+def test_max_mixed_int_double_keeps_double():
+    """``Max(0, double)`` must promote to double rather than truncating to int."""
     sdfg = _build_minmax_interstate_sdfg("Max(0, zanew)")
     out = np.zeros(1, dtype=np.float64)
-    with pytest.raises(CompilationError) as excinfo:
-        sdfg(out=out)
-    assert _MIXED_TYPE_ERROR.format("Max") in str(excinfo.value)
+    sdfg(out=out)
+    assert out[0] == 0.375
 
 
 def test_max_keeps_the_wider_integer():
+    """``Max(1, int64)`` must promote to int64 rather than wrapping to int32."""
     sdfg = dace.SDFG("max_int64")
     sdfg.add_symbol("N", dace.int64)
     sdfg.add_array("result", [1], dace.int64)
@@ -77,6 +59,6 @@ def test_max_keeps_the_wider_integer():
 
 
 if __name__ == "__main__":
-    test_min_mixed_int_double_is_compile_error()
-    test_max_mixed_int_double_is_compile_error()
+    test_min_mixed_int_double_keeps_double()
+    test_max_mixed_int_double_keeps_double()
     test_max_keeps_the_wider_integer()

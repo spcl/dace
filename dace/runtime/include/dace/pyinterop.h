@@ -41,25 +41,17 @@ private:
 
 typedef void *pyobject;
 
-// Floating-point for Min/Max: the built-in types and dace::float16.
-template <typename T>
-inline constexpr bool dace_is_float_v = std::is_floating_point_v<T> || std::is_same_v<T, dace::float16>;
-
 // Sympy functions
-// Min/Max promote all arguments to their wider common type (std::common_type<U, T...>) rather than
-// the first argument's type U, which would truncate Max(1, N) on an int64 N or round Min(h, 1e-20)
-// to float16.
+// Promote all arguments to their wider common type (std::common_type<U, T...>) rather than the
+// first argument's type U, so mixed-width and mixed-type calls (e.g. Max(1, int64_N),
+// Min(1, double_x), Min(half_h, 1e-20)) do not truncate or round to the first argument's type.
 template <typename U, typename... T>
 static DACE_HDFI auto Min(U val, T... vals) {
-    static_assert(((dace_is_float_v<U> == dace_is_float_v<T>) && ...),
-                  "Min: integer and floating-point arguments mixed; cast them to one type, e.g. Min(x, 1.0)");
     using R = typename std::common_type<U, T...>::type;
     return min(R(val), R(vals)...);
 }
 template <typename U, typename... T>
 static DACE_HDFI auto Max(U val, T... vals) {
-    static_assert(((dace_is_float_v<U> == dace_is_float_v<T>) && ...),
-                  "Max: integer and floating-point arguments mixed; cast them to one type, e.g. Max(x, 1.0)");
     using R = typename std::common_type<U, T...>::type;
     return max(R(val), R(vals)...);
 }
