@@ -1341,6 +1341,19 @@ def single_meaningful_conditional(inner: SDFG) -> ConditionalBlock | None:
     return cbs[0]
 
 
+def staged_guard(inner: SDFG) -> bool:
+    """Whether ``inner`` is one single-arm guard after non-empty states that write only transients (its staged test)."""
+    cbs = [b for b in inner.nodes() if isinstance(b, ConditionalBlock)]
+    if len(cbs) != 1 or len(cbs[0].branches) != 1 or cbs[0].branches[0][0] is None:
+        return False
+    prelude = [b for b in inner.nodes() if b is not cbs[0]]
+    if not prelude or not all(isinstance(b, SDFGState) for b in prelude):
+        return False
+    if all(b.number_of_nodes() == 0 for b in prelude):
+        return False
+    return all(inner.arrays[node.data].transient for b in prelude for node in b.data_nodes() if is_written(b, node))
+
+
 def resolve_through_mapping(cond: CodeBlock, symbol_mapping: dict[str, Any]) -> tuple[str, set[str]]:
     """Rewrite ``cond`` to outer-scope names via mapping; return text and free symbols."""
     expr = symbolic.pystr_to_symbolic(cond.as_string)
@@ -1501,6 +1514,11 @@ def equal_guards_at(st: SDFGState, me: nodes.MapEntry) -> list[nodes.NestedSDFG]
     guards: list[nodes.NestedSDFG] = []
     conditions: list[str] = []
     for ns in (n for n in body if isinstance(n, nodes.NestedSDFG)):
+        if staged_guard(ns.sdfg):
+            # A demoted guard (``cond[i]`` staged into a scalar) still predicates its work: its test reads a value
+            # the body loads per element, so no invariant guard equals it and unswitching one around it would only
+            # duplicate the map.
+            return None
         cb = single_meaningful_conditional(ns.sdfg)
         if cb is None or len(cb.branches) != 1 or cb.branches[0][0] is None or not cb.branches[0][1].nodes():
             continue
