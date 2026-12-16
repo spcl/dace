@@ -282,6 +282,18 @@ class DeadDataflowElimination(ppl.ControlFlowRegionPass):
                 for node in sdutil.dfs_topological_sort(state, reverse=True):
                     if self._is_node_dead(node, sdfg, state, dead_nodes, no_longer_used, access_sets[state]):
                         dead_nodes.append(node)
+                # A token orders nothing once every producer is dead; ``keep_order_through`` keeps the rest of the order
+                dead_nodes += list(
+                    dict.fromkeys(
+                        e.dst
+                        for n in dead_nodes
+                        if isinstance(n, nodes.Tasklet)
+                        for e in state.out_edges(n)
+                        if sdutil.is_token_node(state, e.dst)
+                        and e.dst not in dead_nodes
+                        and all(ie.src in dead_nodes for ie in state.in_edges(e.dst))
+                    )
+                )
 
                 # Scope exit nodes are only dead if their corresponding entry nodes are
                 live_nodes = set()
@@ -575,6 +587,16 @@ class DeadDataflowElimination(ppl.ControlFlowRegionPass):
             and edge.data.is_empty()
         )
 
+    @staticmethod
+    def orders_only(state: SDFGState, node: nodes.Node, edge: MultiConnectorEdge) -> bool:
+        # An order out of a Python tasklet that computes (a WAR order from a reader) lives only as long as its values
+        return (
+            isinstance(node, nodes.Tasklet)
+            and node.language is dtypes.Language.Python
+            and bool(node.in_connectors or node.out_connectors)
+            and (edge.data.is_empty() or sdutil.is_token_node(state, edge.dst))
+        )
+
     def _is_node_dead(
         self,
         node: nodes.Node,
@@ -609,7 +631,10 @@ class DeadDataflowElimination(ppl.ControlFlowRegionPass):
                 # while a sibling access node still reads the same data.
                 if isinstance(e.dst, nodes.AccessNode) and e.dst.data == node.data:
                     return False
-        elif any(e.dst not in dead_nodes and not self._closes_scope_only(node, e) for e in state.out_edges(node)):
+        elif any(
+            e.dst not in dead_nodes and not self._closes_scope_only(node, e) and not self.orders_only(state, node, e)
+            for e in state.out_edges(node)
+        ):
             return False
 
         # Determine on a case-by-case basis
