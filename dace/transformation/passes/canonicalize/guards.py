@@ -26,7 +26,13 @@ from dace.properties import CodeBlock, ListProperty, Property, make_properties
 from dace.sdfg import nodes
 from dace.sdfg import utils as sdutil
 from dace.sdfg.graph import SubgraphView
-from dace.sdfg.propagation import propagate_memlets_sdfg, propagate_memlets_state
+from dace.sdfg.propagation import (
+    propagate_memlets_nested_sdfg,
+    propagate_memlets_scope,
+    propagate_memlets_sdfg,
+    propagate_states,
+    reset_state_annotations,
+)
 from dace.sdfg.scope import is_devicelevel_gpu
 from dace.sdfg.state import (
     ConditionalBlock,
@@ -2358,7 +2364,20 @@ def guard_maps(match: GuardMatch, label: str, conditions: list[str], states: lis
                 for edge in state.memlet_path(out):
                     edge.data.dynamic = True
         # Each iteration's own elements, not the whole containers nesting the body bound: fusion reads them per element
-        propagate_memlets_state(state.sdfg, state)
+        propagate_guarded_bodies(state)
+
+
+def propagate_guarded_bodies(state: SDFGState) -> None:
+    """Propagate a state whose map bodies just gained a guard. The guard wraps each body nest's top level and adds read
+    connectors, so the nests below are unchanged: their memlets stay, and only each nest's own interstate annotations,
+    its boundary and the map scopes are recomputed."""
+    symbols = SymbolResolver()
+    for node in state.nodes():
+        if isinstance(node, nodes.NestedSDFG):
+            reset_state_annotations(node.sdfg)
+            propagate_states(node.sdfg)
+            propagate_memlets_nested_sdfg(state.sdfg, state, node, symbols)
+    propagate_memlets_scope(state.sdfg, state, state.scope_leaves(), symbols=symbols)
 
 
 def touched(state: SDFGState, entry: nodes.MapEntry) -> set[str]:
