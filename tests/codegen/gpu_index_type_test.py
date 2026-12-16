@@ -187,17 +187,25 @@ def nested_device_map_code() -> str:
     return _cuda_code(sdfg)
 
 
+#: ``i`` spans the grid's second dimension, which ``N`` may push past the 65535 blocks of ``gridDim.y``: the grid
+#: folds its rows into ``gridDim.z``
+FOLDED_B_I = (
+    "int64_t b_i = (static_cast<int64_t>(blockIdx.y) + static_cast<int64_t>(blockIdx.z) * "
+    "static_cast<int64_t>(gridDim.y));"
+)
+
+
 def test_nested_device_map():
     # The inner map becomes a dimension of the kernel, as wide as it
     code = nested_device_map_code()
-    assert _declaration(code, "b_i") == "int64_t b_i = static_cast<int64_t>(blockIdx.y);"
+    assert _declaration(code, "b_i") == FOLDED_B_I
     assert _declaration(code, "b_j") == "int64_t b_j = (32 * static_cast<int64_t>(blockIdx.x));"
 
 
 @pytest.mark.new_gpu_codegen_only
 def test_nested_device_map_is_lowered_to_one_two_dimensional_kernel_map():
     code = nested_device_map_code()
-    assert _declaration(code, "b_i") == "int64_t b_i = static_cast<int64_t>(blockIdx.y);"
+    assert _declaration(code, "b_i") == FOLDED_B_I
     assert _declaration(code, "i") == "int64_t i = (threadIdx.y + b_i);"
     assert _declaration(code, "j") == "int64_t j = (threadIdx.x + b_j);"
 
