@@ -190,6 +190,22 @@ class LiftTrivialIf(ppl.Pass):
             return True
         return self._range_verdict(code, cfb) == "false" or self.facts_verdict(code, cfb) is symbolic.Truth.FALSE
 
+    def decided(self, code: CodeBlock, cfb: ConditionalBlock) -> bool | None:
+        """``True`` when :meth:`_trivially_true` holds, else ``False`` when :meth:`_trivially_false` does, else
+        ``None``: their checks run once each."""
+        constant = constant_truth(code, cfb.sdfg)
+        if constant is True:
+            return True
+        ranged = self._range_verdict(code, cfb)
+        if ranged == "true":
+            return True
+        truth = self.facts_verdict(code, cfb)
+        if truth is symbolic.Truth.TRUE:
+            return True
+        if constant is False or ranged == "false" or truth is symbolic.Truth.FALSE:
+            return False
+        return None
+
     @classmethod
     def facts_verdict(cls, code: CodeBlock, cfb: ConditionalBlock) -> symbolic.Truth:
         """Whether a comparison guard (or its negation) holds under the facts at ``cfb``."""
@@ -376,10 +392,9 @@ class LiftTrivialIf(ppl.Pass):
             return True, first_cfg
         if len(branches) == 1:
             cond, cfg = branches[0]
-            if self._trivially_true(cond, cfb):
-                return True, cfg
-            if self._trivially_false(cond, cfb):
-                return True, None
+            decided = self.decided(cond, cfb)
+            if decided is not None:
+                return True, cfg if decided else None
         elif len(branches) == 2:
             (cond1, cfg1), (cond2, cfg2) = branches
             # Either one of them must be none
@@ -388,10 +403,9 @@ class LiftTrivialIf(ppl.Pass):
             (not_none_cond, not_none_cfg), none_cfg = (
                 ((cond1, cfg1), cfg2) if cond1 is not None else ((cond2, cfg2), cfg1)
             )
-            if self._trivially_true(not_none_cond, cfb):
-                return True, not_none_cfg
-            if self._trivially_false(not_none_cond, cfb):
-                return True, none_cfg
+            decided = self.decided(not_none_cond, cfb)
+            if decided is not None:
+                return True, not_none_cfg if decided else none_cfg
         return False, None
 
     def _detect_and_remove_top_level_trivial_ifs(self, graph: ControlFlowRegion | SDFG) -> int:
