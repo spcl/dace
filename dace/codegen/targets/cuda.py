@@ -2364,9 +2364,16 @@ int dace_number_blocks = ((int) ceil({fraction} * dace_number_SMs)) * {occupancy
                 scope_entry,
             )
 
-        from dace.codegen.targets.experimental_cuda_helpers.kernel_codegen import dynamic_shared_memory_request
-
-        self._localcode.write(dynamic_shared_memory_request(kernel_name, scope_entry), cfg, state_id, scope_entry)
+        # Beyond the limit, devices only grant dynamic shared memory to kernels that opt in
+        limit = common.gpu_max_static_shared_memory()
+        total_smem_size = dynsmem_size + vars(scope_entry).get("_cuda_static_shared_memory", 0)
+        if (total_smem_size > limit) != False:
+            request = (
+                f'DACE_KERNEL_REQUEST_DYNAMIC_SHARED_MEMORY({kernel_name}, "{kernel_name}", {_topy(dynsmem_size)});'
+            )
+            if symbolic.issymbolic(total_smem_size):
+                request = f"if (({_topy(total_smem_size)}) > {limit}) {{\n{request}\n}}"
+            self._localcode.write(request, cfg, state_id, scope_entry)
 
         self._localcode.write(
             """
