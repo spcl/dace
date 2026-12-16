@@ -10,6 +10,7 @@ import dace.libraries.standard as std
 from dace import SDFG, Memlet, dtypes, nodes
 from dace.libraries.standard.nodes.reduce import ExpandReducePure, ExpandReducePureSequentialDim
 from dace.transformation.auto.auto_optimize import set_fast_implementations
+from dace.transformation.passes.canonicalize.finalize import refuse_silent_pure
 
 C_in, C_out, H, K, N, W = (dace.symbol(s, dace.int64) for s in ("C_in", "C_out", "H", "K", "N", "W"))
 
@@ -255,6 +256,37 @@ def test_the_chooser_skips_the_openmp_expansion_for_a_struct_element():
     assert node.implementation != "CPU" and node.implementation in ("pure", "sequential")
 
 
+def accumulating_device_reduce_sdfg() -> SDFG:
+    """A top-level Reduce with no identity, which folds onto the old value of its device output."""
+    sdfg = SDFG("accumulating_device_reduce")
+    sdfg.add_array("A", [64], dace.float64, storage=dtypes.StorageType.GPU_Global)
+    sdfg.add_array("out", [1], dace.float64, storage=dtypes.StorageType.GPU_Global)
+    state = sdfg.add_state()
+    node = state.add_reduce("lambda a, b: a + b", [0], None, schedule=dtypes.ScheduleType.GPU_Device)
+    state.add_edge(state.add_read("A"), None, node, "_in", Memlet("A[0:64]"))
+    state.add_edge(node, "_out", state.add_write("out"), None, Memlet("out[0]"))
+    return sdfg
+
+
+# Reproducer: tsvc s171 offloaded a zero-stride accumulation onto CUB, whose expansion then raised "For device reduce
+# nodes, initial value must be specified"; with CUB skipped, finalize refused the pure lowering as a silent one.
+def test_an_accumulating_device_reduce_takes_the_pure_lowering():
+    sdfg = accumulating_device_reduce_sdfg()
+    node = next(n for n, _ in sdfg.all_nodes_recursive() if isinstance(n, std.Reduce))
+    with dace.config.set_temporary("compiler", "cuda", "backend", value="cuda"):
+        set_fast_implementations(sdfg, dace.DeviceType.GPU)
+        refuse_silent_pure(sdfg, dace.DeviceType.GPU)
+    assert node.implementation == "pure"
+
+
+def test_the_requested_cub_expansion_refuses_an_accumulating_reduce():
+    sdfg = accumulating_device_reduce_sdfg()
+    node = next(n for n, _ in sdfg.all_nodes_recursive() if isinstance(n, std.Reduce))
+    node.implementation = "CUDA (device)"
+    with pytest.raises(NotImplementedError, match="a device reduce needs an identity to start from"):
+        sdfg.expand_library_nodes()
+
+
 if __name__ == "__main__":
     for params in itertools.product(_impls, _case_params):
         test_multidim_gpu(params[0], params[1])
@@ -265,3 +297,5 @@ if __name__ == "__main__":
     test_the_openmp_expansion_refuses_a_struct_element()
     test_the_pure_expansion_expands_a_struct_element()
     test_the_chooser_skips_the_openmp_expansion_for_a_struct_element()
+    test_an_accumulating_device_reduce_takes_the_pure_lowering()
+    test_the_requested_cub_expansion_refuses_an_accumulating_reduce()
