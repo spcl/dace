@@ -4,9 +4,10 @@
 import collections
 from typing import Any
 
+from ordered_set import OrderedSet
+
 from dace import SDFG
 from dace.memlet import Memlet
-from dace.ordered import OrderedSet
 from dace.sdfg import nodes
 from dace.sdfg import utils as sdutil
 from dace.sdfg.graph import MultiConnectorEdge

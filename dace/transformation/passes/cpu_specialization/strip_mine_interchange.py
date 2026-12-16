@@ -102,11 +102,11 @@ from functools import lru_cache
 from typing import Any, NamedTuple
 
 import sympy
+from ordered_set import OrderedSet
 
 from dace import SDFG, data, dtypes, properties, subsets, symbolic
 from dace.frontend.operations import detect_reduction_type
 from dace.optionals import required
-from dace.ordered import OrderedSet
 from dace.sdfg import nodes
 from dace.sdfg import utils as sdutil
 from dace.sdfg.sdfg import memlets_in_ast

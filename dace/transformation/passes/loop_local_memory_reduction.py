@@ -3,11 +3,12 @@
 import copy
 from typing import Any
 
+from ordered_set import OrderedSet
+
 from dace import data as dt
 from dace import properties, symbolic
 from dace import sdfg as sd
 from dace.data import Scalar
-from dace.ordered import OrderedSet
 from dace.sdfg.state import LoopRegion, SymbolResolver, is_written
 from dace.subsets import Range
 from dace.symbolic import issymbolic, pystr_to_symbolic

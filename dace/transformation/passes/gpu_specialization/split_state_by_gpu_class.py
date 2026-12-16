@@ -6,8 +6,9 @@ predecessor state; lifting the GPU middle out leaves the CPU suffix in the origi
 (``GPU -> CPU -> GPU``, cycles, ``MIXED`` interior nodes) are refused.
 """
 
+from ordered_set import OrderedSet
+
 from dace import SDFG, SDFGState
-from dace.ordered import OrderedSet
 from dace.sdfg import nodes
 from dace.sdfg.graph import SubgraphView
 from dace.sdfg.utils import dfs_topological_sort

@@ -1,10 +1,11 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
 import copy
 
+from ordered_set import OrderedSet
+
 import dace
 from dace import Memlet, nodes
 from dace.dtypes import ScheduleType, StorageType
-from dace.ordered import OrderedSet
 from dace.properties import Property, make_properties
 from dace.sdfg import SDFG, InterstateEdge, SDFGState, dealias
 from dace.sdfg.graph import SubgraphView

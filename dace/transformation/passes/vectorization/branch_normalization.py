@@ -16,6 +16,7 @@ from collections.abc import Callable, Iterator
 from typing import Any
 
 import numpy
+from ordered_set import OrderedSet
 
 import dace
 from dace import properties, subsets, symbolic
@@ -24,7 +25,6 @@ from dace.codegen.cppunparse import CONDITIONAL_WRITE_FUNC
 from dace.frontend.operations import detect_reduction_type
 from dace.memlet import Memlet
 from dace.optionals import required
-from dace.ordered import OrderedSet
 from dace.properties import CodeBlock
 from dace.sdfg.construction_utils import assert_connector_role_matches_edges
 from dace.sdfg.graph import MultiConnectorEdge

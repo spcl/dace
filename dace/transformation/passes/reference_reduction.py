@@ -3,8 +3,9 @@ import copy
 from collections import defaultdict
 from typing import Any
 
+from ordered_set import OrderedSet
+
 from dace import SDFG, Memlet, SDFGState, data, properties
-from dace.ordered import OrderedSet
 from dace.sdfg import nodes
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation import transformation

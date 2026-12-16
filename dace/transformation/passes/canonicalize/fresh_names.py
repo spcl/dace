@@ -1,9 +1,10 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
 """Fresh ``<prefix><N>`` name suffixes shared by the canonicalization passes."""
 
+from ordered_set import OrderedSet
+
 from dace import SDFG
 from dace.libraries.standard.nodes.external_call import kernel_bodies
-from dace.ordered import OrderedSet
 from dace.sdfg.state import LoopRegion
 
 __all__ = ["lowest_free_suffix"]

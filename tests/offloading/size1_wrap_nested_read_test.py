@@ -5,8 +5,9 @@ The exit of the wrapping map would end the nested SDFG's input path at the map e
 consolidating the exit's edges asserts on). distribution_search's GPU canon hit it through ``__map_fusion_count_c``.
 """
 
+from ordered_set import OrderedSet
+
 import dace
-from dace.ordered import OrderedSet
 from dace.transformation.passes.offloading.offload_to_accelerator import OffloadToAccelerator
 
 

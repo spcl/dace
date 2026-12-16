@@ -10,11 +10,12 @@ import re
 from collections.abc import Iterator
 from typing import Any
 
+from ordered_set import OrderedSet
+
 import dace
 from dace import data as dd
 from dace import properties, subsets, symbolic
 from dace.memlet import Memlet
-from dace.ordered import OrderedSet
 from dace.sdfg import SDFG
 from dace.sdfg.graph import Edge, MultiConnectorEdge
 from dace.sdfg.nodes import AccessNode, NestedSDFG, Tasklet

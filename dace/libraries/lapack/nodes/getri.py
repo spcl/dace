@@ -8,6 +8,8 @@ it reads the factors column-major as their ``getrf`` leaves them. The thread-blo
 
 import copy
 
+from ordered_set import OrderedSet
+
 import dace.library
 import dace.properties
 import dace.sdfg.nodes
@@ -20,7 +22,6 @@ from dace.libraries.lapack.block import BLOCK_LAPACK, ExpandLapackBlock
 from dace.libraries.lapack.nodes.getrs import Getrs
 from dace.libraries.standard.helper import GPU_RESIDENT_STORAGES, call_scratch_lifetime, scratch_storage
 from dace.libraries.standard.pure_components import operand_array
-from dace.ordered import OrderedSet
 from dace.transformation.transformation import ExpandTransformation
 
 

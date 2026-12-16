@@ -3,9 +3,10 @@
 
 import copy
 
+from ordered_set import OrderedSet
+
 from dace import properties
 from dace import sdfg as sd
-from dace.ordered import OrderedSet
 from dace.sdfg import graph as gr
 from dace.sdfg import nodes
 from dace.sdfg import state as cf

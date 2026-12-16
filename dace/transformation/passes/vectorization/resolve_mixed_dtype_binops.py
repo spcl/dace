@@ -11,11 +11,12 @@ import ast
 from collections.abc import Callable
 from typing import Any
 
+from ordered_set import OrderedSet
+
 import dace
 from dace import dtypes
 from dace.memlet import Memlet
 from dace.optionals import required
-from dace.ordered import OrderedSet
 from dace.sdfg import nodes
 from dace.sdfg.graph import MultiConnectorEdge
 from dace.sdfg.state import SDFGState

@@ -4,12 +4,13 @@ ICON's shape: an ``nblks`` map over one nested SDFG of ``nproma``/``nlev`` maps.
 
 from collections.abc import Callable
 
+from ordered_set import OrderedSet
+
 from dace import dtypes, subsets, symbolic
 from dace.libraries.blas.nodes.matmul import MatMul, specialized_type
 from dace.libraries.standard.block_reduce import GPU_BLOCK_IMPLEMENTATIONS, gpu_block_implementation, small_operands
 from dace.libraries.standard.nodes.copy import CopyLibraryNode
 from dace.libraries.standard.nodes.fill import FillLibraryNode
-from dace.ordered import OrderedSet
 from dace.sdfg import SDFG, nodes
 from dace.sdfg.state import SDFGState, SymbolResolver
 from dace.subsets import Range

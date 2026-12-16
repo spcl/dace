@@ -15,13 +15,13 @@ from collections.abc import Iterable
 from typing import Any
 
 import sympy
+from ordered_set import OrderedSet
 
 import dace
 from dace import graphlib as nx
 from dace import properties, subsets, symbolic
 from dace.memlet import Memlet
 from dace.optionals import required
-from dace.ordered import OrderedSet
 from dace.properties import CodeBlock
 from dace.sdfg.construction_utils import (
     assert_connector_role_matches_edges,

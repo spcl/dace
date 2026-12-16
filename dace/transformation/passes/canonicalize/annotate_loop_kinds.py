@@ -8,6 +8,7 @@ from typing import Any, NamedTuple
 
 import numpy as np
 import sympy
+from ordered_set import OrderedSet
 
 from dace import SDFG, data, dtypes, symbolic, symbolic_facts
 from dace.cpf_lowering import LoopClass, Reason
@@ -16,7 +17,6 @@ from dace.libraries.blas import nodes as blas
 from dace.libraries.linalg.nodes.tensordot import TensorDot
 from dace.memlet import Memlet
 from dace.optionals import required
-from dace.ordered import OrderedSet
 from dace.sdfg import nodes, tasklet_utils
 from dace.sdfg import utils as sdutil
 from dace.sdfg.graph import MultiConnectorEdge

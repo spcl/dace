@@ -17,12 +17,12 @@ import copy
 from typing import Any
 
 import sympy
+from ordered_set import OrderedSet
 from sympy.core.function import AppliedUndef
 
 from dace import SDFG, InterstateEdge, Memlet, dtypes, subsets, symbolic
 from dace.frontend.operations import detect_reduction_type
 from dace.frontend.python import astutils
-from dace.ordered import OrderedSet
 from dace.sdfg import nodes
 from dace.sdfg import utils as sdutil
 from dace.sdfg.graph import MultiConnectorEdge

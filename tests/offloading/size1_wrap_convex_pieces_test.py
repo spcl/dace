@@ -6,8 +6,9 @@ two host regions with a kernel on the path from one to the other. Splitting them
 and dropping it afterwards left a piece with a path through the dropped node, and wrapping it formed a cycle.
 """
 
+from ordered_set import OrderedSet
+
 import dace
-from dace.ordered import OrderedSet
 from dace.transformation.passes.offloading.offload_to_accelerator import OffloadToAccelerator
 
 

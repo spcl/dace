@@ -8,6 +8,7 @@ import re
 
 import astunparse
 import sympy as sp
+from ordered_set import OrderedSet
 
 # DaCe imports
 import dace
@@ -18,7 +19,6 @@ from dace import dtypes, symbolic
 # Autodiff imports
 from dace.autodiff.base_abc import AutoDiffException, BackwardContext, BackwardResult
 from dace.frontend.python.parser import DaceProgram
-from dace.ordered import OrderedSet
 from dace.sdfg import SDFG, SDFGState
 from dace.sdfg import graph as dgraph
 from dace.sdfg import nodes as nd

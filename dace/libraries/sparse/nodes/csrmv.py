@@ -1,4 +1,6 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+from ordered_set import OrderedSet
+
 import dace.library
 import dace.sdfg.nodes
 from dace import SDFG, SDFGState, dtypes, propagate_memlets_sdfg, properties
@@ -15,7 +17,6 @@ from dace.libraries.sparse import environments, sparse_dialect
 from dace.libraries.sparse.block import csr_block_sdfg
 from dace.libraries.sparse.staging import CONNECTORS, needs_copy, require_contiguous, stage_on_device
 from dace.libraries.standard.environments.cuda import CUDA
-from dace.ordered import OrderedSet
 from dace.symbolic import symstr
 from dace.transformation.transformation import ExpandTransformation
 

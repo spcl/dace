@@ -52,10 +52,10 @@ import copy
 from typing import Any
 
 import sympy
+from ordered_set import OrderedSet
 
 from dace import Memlet, data, dtypes, properties, subsets, symbolic
 from dace.optionals import required
-from dace.ordered import OrderedSet
 from dace.sdfg import SDFG, nodes
 from dace.sdfg import utils as sdutil
 from dace.sdfg.graph import SubgraphView

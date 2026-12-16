@@ -8,6 +8,7 @@ from dataclasses import dataclass
 from typing import Any
 
 import numpy as np
+from ordered_set import OrderedSet
 
 import dace
 from dace import data as dt
@@ -17,7 +18,6 @@ from dace import properties as props
 from dace import sdfg as sd
 from dace.frontend.python import astutils
 from dace.libraries.tileops.ops import TYPECLASS_BY_NAME
-from dace.ordered import OrderedSet
 from dace.sdfg import SDFG
 from dace.sdfg import graph as gr
 from dace.sdfg import utils as sdutils

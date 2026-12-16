@@ -26,6 +26,8 @@ import dataclasses
 from collections.abc import Iterator
 from typing import NamedTuple
 
+from ordered_set import OrderedSet
+
 from dace import SDFG, SDFGState, data, dtypes, properties, subsets, symbolic
 from dace.libraries.standard.helper import EXPERIMENTAL_GPU_SCHEDULES
 from dace.libraries.standard.nodes.sync import Sync, SyncScope
@@ -33,7 +35,6 @@ from dace.libraries.tileops.dispatch import TileGroup
 from dace.libraries.tileops.expansions import TILE_THREADS_MAP, BlockLayout, block_layout
 from dace.libraries.tileops.nodes.tile_op import TileOp
 from dace.memlet import Memlet
-from dace.ordered import OrderedSet
 from dace.sdfg import nodes
 from dace.sdfg import utils as sdutil
 from dace.sdfg.state import (

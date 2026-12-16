@@ -3,11 +3,11 @@ import re
 from math import ceil
 
 import numpy as np
+from ordered_set import OrderedSet
 
 import dace
 from dace import dtypes
 from dace.memlet import Memlet
-from dace.ordered import OrderedSet
 
 
 def add_cublas_cusolver(sdfg: dace.SDFG):

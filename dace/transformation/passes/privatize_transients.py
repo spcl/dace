@@ -17,9 +17,10 @@ import math
 from collections.abc import Sequence
 from typing import Any
 
+from ordered_set import OrderedSet
+
 from dace import SDFG, SDFGState, data, dtypes, subsets, symbolic
 from dace import graphlib as nx
-from dace.ordered import OrderedSet
 from dace.sdfg import dealias, nodes
 from dace.sdfg.graph import MultiConnectorEdge
 from dace.transformation import pass_pipeline as ppl

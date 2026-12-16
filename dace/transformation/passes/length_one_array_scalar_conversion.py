@@ -42,10 +42,11 @@ import re
 from collections.abc import Callable
 from collections.abc import Set as AbstractSet
 
+from ordered_set import OrderedSet
+
 import dace
 from dace import Memlet, dtypes, properties, subsets, symbolic
 from dace.libraries.standard.nodes.reduce import Reduce
-from dace.ordered import OrderedSet
 from dace.properties import CodeBlock
 from dace.sdfg import SDFG, InterstateEdge, SDFGState, nodes
 from dace.sdfg import utils as sdutil

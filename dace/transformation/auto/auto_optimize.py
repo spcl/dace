@@ -5,6 +5,7 @@ from collections.abc import Callable
 from typing import Any
 
 import sympy
+from ordered_set import OrderedSet
 
 import dace
 from dace import Memlet, config, dtypes, symbolic
@@ -15,7 +16,6 @@ from dace.libraries.blas.environments import intel_mkl as mkl
 from dace.libraries.blas.environments import openblas
 from dace.libraries.fft.environments import fftw3
 from dace.libraries.linalg.environments import cutensor, hiptensor
-from dace.ordered import OrderedSet
 from dace.sdfg import SDFG, infer_types, nodes
 from dace.sdfg import graph as gr
 from dace.sdfg.graph import SubgraphView

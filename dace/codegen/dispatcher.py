@@ -8,13 +8,14 @@ functionality to registered code generators based on user-defined predicates.
 from collections.abc import Callable
 from enum import auto
 
+from ordered_set import OrderedSet
+
 from dace import attr_enum, config, dtypes, nodes, symbolic
 from dace import data as dt
 from dace.codegen import exceptions as cgx
 from dace.codegen import prettycode, target
 from dace.codegen.prettycode import CodeIOStream
 from dace.memlet import Memlet
-from dace.ordered import OrderedSet
 from dace.sdfg import SDFG, ScopeSubgraphView, SDFGState
 from dace.sdfg import utils as sdutil
 from dace.sdfg.graph import MultiConnectorEdge

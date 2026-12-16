@@ -12,6 +12,7 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, NamedTuple, Union
 
 import sympy
+from ordered_set import OrderedSet
 
 from dace import SDFG, data, dtypes, subsets, symbolic
 from dace.frontend.operations import detect_reduction_type
@@ -19,7 +20,6 @@ from dace.frontend.python import astutils
 from dace.libraries.blas import nodes as blas
 from dace.libraries.linalg.nodes.tensordot import TensorDot
 from dace.memlet import Memlet
-from dace.ordered import OrderedSet
 from dace.sdfg import nodes
 from dace.sdfg.graph import MultiConnectorEdge
 from dace.sdfg.state import LoopRegion, SDFGState

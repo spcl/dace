@@ -15,6 +15,7 @@ from typing import Any
 
 import numpy as np
 import sympy
+from ordered_set import OrderedSet
 
 from dace import SDFG, Memlet, data, dtypes, properties, subsets, symbolic
 from dace.frontend.operations import detect_reduction_type
@@ -22,7 +23,6 @@ from dace.frontend.python import astutils
 from dace.libraries.standard.nodes.reduce import Reduce
 from dace.libraries.standard.nodes.scan import ScanOp
 from dace.optionals import required
-from dace.ordered import OrderedSet
 from dace.sdfg import nodes
 from dace.sdfg.graph import MultiConnectorEdge
 from dace.sdfg.sdfg import InterstateEdge, memoize_facts

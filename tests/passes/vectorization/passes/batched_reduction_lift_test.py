@@ -10,11 +10,11 @@ with no graph mutation.
 """
 
 import numpy as np
+from ordered_set import OrderedSet
 
 import dace
 from dace import nodes
 from dace.memlet import Memlet
-from dace.ordered import OrderedSet
 from dace.transformation.passes.vectorization.lift_map_reduction import LiftMapReductionToReduce
 
 

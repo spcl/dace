@@ -62,11 +62,11 @@ import re
 from collections.abc import Iterator
 
 import sympy
+from ordered_set import OrderedSet
 
 from dace import SDFG, dtypes, properties, symbolic
 from dace import data as dt
 from dace.optionals import required
-from dace.ordered import OrderedSet
 from dace.properties import CodeBlock
 from dace.sdfg import nodes
 from dace.sdfg.propagation import propagate_memlets_sdfg

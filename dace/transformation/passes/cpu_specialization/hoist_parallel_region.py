@@ -116,11 +116,11 @@ import copy
 from typing import Any
 
 import sympy
+from ordered_set import OrderedSet
 
 from dace import SDFG, Memlet, data, dtypes, properties, subsets, symbolic
 from dace.config import Config
 from dace.libraries.standard.nodes import FillLibraryNode, MergeLibraryNode, Reduce
-from dace.ordered import OrderedSet
 from dace.sdfg import memlet_utils, nodes
 from dace.sdfg import utils as sdutil
 from dace.sdfg.graph import MultiConnectorEdge, SubgraphView

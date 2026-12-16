@@ -7,10 +7,11 @@ Provably-divisible trips stay un-nested unless the masked-tail path needs a body
 
 from typing import Any
 
+from ordered_set import OrderedSet
+
 import dace
 from dace import properties, symbolic
 from dace.optionals import required
-from dace.ordered import OrderedSet
 from dace.sdfg.graph import SubgraphView
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation.helpers import nest_state_subgraph

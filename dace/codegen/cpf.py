@@ -51,6 +51,8 @@ from collections import Counter
 from collections.abc import Callable, Iterable, Sequence
 from typing import NamedTuple
 
+from ordered_set import OrderedSet
+
 from dace import cpf_lowering, dtypes, subsets, symbolic, tile_functions
 from dace import data as dt
 from dace.codegen import codegen, cpf_compact, cpf_summary
@@ -71,7 +73,6 @@ from dace.libraries.tileops.nodes.tile_op import TileOp
 from dace.library import get_environment
 from dace.memlet import Memlet
 from dace.optionals import required
-from dace.ordered import OrderedSet
 from dace.properties import CodeBlock
 from dace.sdfg import SDFG, SDFGState, memlet_utils, nodes
 from dace.sdfg import utils as sdutil

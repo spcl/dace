@@ -4,6 +4,8 @@
 import collections
 from typing import NamedTuple
 
+from ordered_set import OrderedSet
+
 import dace
 from dace import library, nodes, properties, symbolic
 from dace.codegen.common import sym2cpp
@@ -14,7 +16,6 @@ from dace.libraries.linalg.nodes.transpose import Transpose
 from dace.libraries.standard import block_reduce
 from dace.libraries.standard.block_reduce import spread_over_lanes
 from dace.libraries.standard.helper import GPU_RESIDENT_STORAGES
-from dace.ordered import OrderedSet
 from dace.sdfg.scope import is_devicelevel_gpu
 from dace.symbolic import symstr
 from dace.transformation.transformation import ExpandTransformation

@@ -8,12 +8,12 @@ from typing import Any, NamedTuple
 
 import numpy as np
 import sympy
+from ordered_set import OrderedSet
 
 from dace import SDFG, data, dtypes, graphlib, nodes, properties, subsets, symbolic
 from dace import memlet as mm
 from dace.frontend.python import astutils
 from dace.optionals import required
-from dace.ordered import OrderedSet
 from dace.sdfg import SDFGState
 from dace.sdfg import utils as sdutil
 from dace.sdfg.graph import Edge, MultiConnectorEdge

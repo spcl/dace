@@ -25,6 +25,7 @@ from typing import (
 )
 
 import sympy
+from ordered_set import OrderedSet
 
 import dace
 import dace.serialize
@@ -33,7 +34,6 @@ from dace import dtypes, serialize, symbolic, utils
 from dace import memlet as mm
 from dace import subsets as sbs
 from dace.frontend.python import astutils
-from dace.ordered import OrderedSet
 from dace.properties import (
     CodeBlock,
     CodeProperty,

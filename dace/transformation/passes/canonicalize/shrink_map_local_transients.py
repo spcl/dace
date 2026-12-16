@@ -4,11 +4,12 @@
 import re
 from typing import Any
 
+from ordered_set import OrderedSet
+
 from dace import SDFG, SDFGState, data, dtypes, properties, subsets, symbolic
 from dace.libraries.standard.helper import ALL_GPU_SCHEDULES
 from dace.memlet import Memlet
 from dace.optionals import required
-from dace.ordered import OrderedSet
 from dace.sdfg import graph as gr
 from dace.sdfg import nodes
 from dace.sdfg import utils as sdutil

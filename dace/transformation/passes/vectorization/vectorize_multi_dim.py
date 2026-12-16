@@ -27,6 +27,7 @@ from collections.abc import Sequence
 from typing import Any
 
 import sympy
+from ordered_set import OrderedSet
 
 import dace
 from dace import properties, symbolic
@@ -49,7 +50,6 @@ from dace.libraries.tileops.nodes import (
     TileUnop,
 )
 from dace.optionals import required
-from dace.ordered import OrderedSet
 from dace.sdfg import infer_types
 from dace.sdfg.nodes import LibraryNode
 from dace.sdfg.scope import is_devicelevel_gpu

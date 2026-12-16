@@ -7,11 +7,11 @@ from collections.abc import Sequence
 from typing import Any
 
 import sympy
+from ordered_set import OrderedSet
 
 from dace import SDFG, Memlet, SDFGState, data, dtypes, nodes, subsets, symbolic
 from dace.frontend.python import astutils
 from dace.optionals import required
-from dace.ordered import OrderedSet
 from dace.sdfg import utils as sdutil
 from dace.sdfg.analysis.injectivity import guarded_nonzero_symbols, write_subset_is_injective
 from dace.sdfg.graph import MultiConnectorEdge

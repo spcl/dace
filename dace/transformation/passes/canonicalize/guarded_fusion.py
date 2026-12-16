@@ -7,10 +7,10 @@ from collections.abc import Callable, Container
 from typing import Any
 
 import sympy
+from ordered_set import OrderedSet
 
 import dace
 from dace import symbolic
-from dace.ordered import OrderedSet
 from dace.sdfg import nodes, tasklet_utils
 from dace.sdfg import utils as sdutil
 from dace.sdfg.state import ControlFlowRegion, LoopRegion, SDFGState, SymbolResolver

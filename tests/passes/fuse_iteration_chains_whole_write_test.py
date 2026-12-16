@@ -1,8 +1,9 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
 """A chain whose map writes a transient whole, not at its own iteration's element, is not fused."""
 
+from ordered_set import OrderedSet
+
 import dace
-from dace.ordered import OrderedSet
 from dace.transformation.passes.cpu_specialization.fuse_iteration_chains import FuseIterationChains, element_marks
 
 N = dace.symbol("N", dtype=dace.int64, positive=True)

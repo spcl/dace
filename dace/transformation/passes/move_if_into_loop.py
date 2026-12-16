@@ -39,10 +39,11 @@ import copy
 import warnings
 from typing import Any
 
+from ordered_set import OrderedSet
+
 import dace.symbolic
 from dace import SDFG, Memlet, properties, subsets
 from dace.optionals import required
-from dace.ordered import OrderedSet
 from dace.properties import CodeBlock
 from dace.sdfg import nodes, propagation
 from dace.sdfg.sdfg import InterstateEdge, memlets_in_ast

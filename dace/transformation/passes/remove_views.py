@@ -47,11 +47,11 @@ from collections.abc import Set as AbstractSet
 from typing import Any
 
 import sympy
+from ordered_set import OrderedSet
 
 from dace import SDFG, Memlet, SDFGState, config, dtypes, properties, subsets, symbolic
 from dace import data as dt
 from dace.frontend.python import astutils
-from dace.ordered import OrderedSet
 from dace.sdfg import graph as gr
 from dace.sdfg import nodes as nd
 from dace.sdfg import utils as sdutil

@@ -19,6 +19,7 @@ these assertions need no GPU.
 
 import numpy as np
 import pytest
+from ordered_set import OrderedSet
 
 import dace
 from dace import dtypes
@@ -31,7 +32,6 @@ from dace.libraries.standard.nodes.find_first import INDEX_NAME, OUTPUT_CONNECTO
 from dace.libraries.standard.nodes.merge_node import MergeLibraryNode
 from dace.libraries.standard.nodes.reduce import Reduce
 from dace.libraries.standard.nodes.scan import Scan, ScanOp
-from dace.ordered import OrderedSet
 from dace.sdfg import nodes
 from dace.sdfg.state import ConditionalBlock, ControlFlowRegion, LoopRegion, SDFGState
 from dace.sdfg.utils import dfs_topological_sort

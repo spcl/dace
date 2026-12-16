@@ -13,10 +13,11 @@ Under a loop only tasklet-written scalars become private: a previous trip may le
 
 from typing import Any
 
+from ordered_set import OrderedSet
+
 from dace import SDFG, dtypes, properties, subsets, symbolic
 from dace.libraries.standard.nodes.fill.node import FillLibraryNode
 from dace.memlet import Memlet
-from dace.ordered import OrderedSet
 from dace.sdfg import nodes
 from dace.sdfg.graph import MultiConnectorEdge, SubgraphView
 from dace.sdfg.propagation import propagate_memlets_nested_sdfg, propagate_memlets_state

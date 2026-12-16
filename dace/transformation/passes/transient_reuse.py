@@ -5,11 +5,11 @@ import re
 from dataclasses import dataclass, field
 
 import sympy
+from ordered_set import OrderedSet
 
 from dace import SDFG, Memlet, SDFGState, dtypes, properties, subsets, symbolic
 from dace import data as dt
 from dace.config import Config
-from dace.ordered import OrderedSet
 from dace.sdfg import nodes
 from dace.sdfg.replace import replace_in_codeblock
 from dace.sdfg.state import (

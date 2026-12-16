@@ -11,6 +11,7 @@ from typing import Any, Optional
 
 import numpy
 import sympy
+from ordered_set import OrderedSet
 
 import dace.sdfg.nodes
 from dace import config, dtypes
@@ -22,7 +23,6 @@ from dace.cli.progress import optional_progressbar
 from dace.codegen import compiled_sdfg as csdfg
 from dace.codegen import compiler as sdfg_compiler
 from dace.frontend.python import astutils
-from dace.ordered import OrderedSet
 from dace.properties import CodeBlock
 from dace.sdfg import graph as gr
 from dace.sdfg import nodes as nd

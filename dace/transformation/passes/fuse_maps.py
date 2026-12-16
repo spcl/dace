@@ -5,10 +5,10 @@ from collections.abc import Callable, Iterator
 from typing import Any
 
 import sympy
+from ordered_set import OrderedSet
 
 from dace import SDFG, SDFGState, properties, symbolic, transformation
 from dace.config import Config
-from dace.ordered import OrderedSet
 from dace.sdfg import nodes
 from dace.sdfg.sdfg import forget_all_facts, memoize_facts
 from dace.sdfg.state import ControlFlowRegion

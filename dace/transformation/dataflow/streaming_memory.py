@@ -5,12 +5,12 @@ import warnings
 from collections import defaultdict
 
 import sympy
+from ordered_set import OrderedSet
 
 from dace import Memlet, data, dtypes, nodes, properties, subsets, symbol, symbolic
 from dace import graphlib as nx
 from dace import memlet as mm
 from dace.libraries.standard import Gearbox
-from dace.ordered import OrderedSet
 from dace.sdfg import SDFG, SDFGState
 from dace.sdfg import graph as gr
 from dace.sdfg import utils as sdutil

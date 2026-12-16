@@ -2,13 +2,13 @@
 """GPU thread-block tree reductions and block-private scatter copies, shared by both CUDA code generators."""
 
 import numpy as np
+from ordered_set import OrderedSet
 
 from dace import Config, cpf_lowering, data, dtypes, subsets, symbolic
 from dace import memlet as mmlt
 from dace.codegen.common import sym2cpp
 from dace.codegen.targets import cpp
 from dace.frontend import operations
-from dace.ordered import OrderedSet
 from dace.sdfg import SDFG, SDFGState, nodes
 from dace.transformation.passes.cpu_specialization import range_privatize_scatter_reductions as rpsr
 from dace.transformation.passes.privatize_scatter_reduction import accumulator_scales_with_map

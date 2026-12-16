@@ -4,12 +4,13 @@
 import warnings
 from collections.abc import Iterable
 
+from ordered_set import OrderedSet
+
 import dace
 from dace import properties
 from dace.libraries.standard.nodes import copy, fill
 from dace.memlet import Memlet
 from dace.optionals import required
-from dace.ordered import OrderedSet
 from dace.sdfg import graph
 from dace.sdfg import utils as sdutils
 from dace.sdfg.scope import is_devicelevel_gpu

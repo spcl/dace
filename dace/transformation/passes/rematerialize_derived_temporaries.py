@@ -29,9 +29,10 @@ reads the container that value was also stored to.
 import copy
 from typing import Any
 
+from ordered_set import OrderedSet
+
 from dace import SDFG, data, dtypes, properties, subsets, symbolic
 from dace.memlet import Memlet
-from dace.ordered import OrderedSet
 from dace.sdfg import nodes
 from dace.sdfg.propagation import propagate_memlets_map_scope
 from dace.sdfg.state import SDFGState

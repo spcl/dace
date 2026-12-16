@@ -2,6 +2,7 @@
 """Frame code emits environment headers in the order ``get_environments_and_dependencies`` returns."""
 
 import pytest
+from ordered_set import OrderedSet
 
 import dace.library
 from dace.libraries.standard.environments.cub import (
@@ -13,7 +14,6 @@ from dace.libraries.standard.environments.cub import (
     SortScratch,
 )
 from dace.libraries.standard.environments.cuda import CUDA
-from dace.ordered import OrderedSet
 
 CUB_USERS = [SortScratch, ScanScratch, BlockCollectives, ReduceScratch, DetectScratch]
 

@@ -6,10 +6,10 @@ from functools import reduce
 from numbers import Number
 
 import sympy
+from ordered_set import OrderedSet
 
 import dace
 from dace import data, subsets, symbolic
-from dace.ordered import OrderedSet
 from dace.sdfg import dealias, nodes
 from dace.sdfg import utils as sdutil
 from dace.transformation import transformation as pm

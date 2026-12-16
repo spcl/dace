@@ -21,6 +21,7 @@ from functools import cached_property
 from typing import TYPE_CHECKING, Any, NamedTuple, TypeVar
 
 import sympy
+from ordered_set import OrderedSet
 
 import dace
 from dace import SDFG, InterstateEdge, Memlet, data, dtypes, properties, subsets, symbolic
@@ -32,7 +33,6 @@ from dace.libraries.blas.nodes.matmul import MatMul
 from dace.libraries.fft.nodes.fft import FFT, IFFT
 from dace.libraries.linalg.nodes.transpose import Transpose
 from dace.libraries.linalg.nodes.ttranspose import TensorTranspose
-from dace.ordered import OrderedSet
 from dace.properties import CodeBlock
 from dace.sdfg import nodes
 from dace.sdfg.graph import MultiConnectorEdge

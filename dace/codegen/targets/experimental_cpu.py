@@ -21,6 +21,7 @@ from typing import NamedTuple, Optional
 
 import numpy
 import sympy
+from ordered_set import OrderedSet
 
 from dace import cpf_lowering, dtypes, subsets, symbolic
 from dace import data as dt
@@ -52,7 +53,6 @@ from dace.frontend.python.astutils import rname
 from dace.libraries.standard.environments.mimalloc import MiMalloc
 from dace.libraries.standard.nodes.sync import omp_nowait
 from dace.optionals import required
-from dace.ordered import OrderedSet
 from dace.properties import CodeBlock
 from dace.sdfg import SDFG, is_array_stream_view, nodes, scope_contains_scope, type_inference
 from dace.sdfg import scope as sdfg_scope

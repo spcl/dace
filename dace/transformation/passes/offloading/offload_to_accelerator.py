@@ -13,11 +13,12 @@ from collections.abc import Set as AbstractSet
 from copy import deepcopy
 from typing import Any
 
+from ordered_set import OrderedSet
+
 from dace import Memlet, data, dtypes, properties, subsets, symbolic
 from dace.config import Config
 from dace.libraries.standard.helper import GPU_RESIDENT_STORAGES
 from dace.optionals import required
-from dace.ordered import OrderedSet
 from dace.sdfg import SDFG, nodes
 from dace.sdfg import utils as sdutil
 from dace.sdfg.graph import MultiConnectorEdge, SubgraphView

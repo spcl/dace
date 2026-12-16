@@ -9,12 +9,12 @@ from collections.abc import Iterable
 from typing import Any
 
 import sympy
+from ordered_set import OrderedSet
 
 import dace
 from dace import SDFG, properties, subsets, symbolic
 from dace import graphlib as nx
 from dace.libraries.tileops.ops import TYPECLASS_BY_NAME
-from dace.ordered import OrderedSet
 from dace.sdfg import utils as sdutil
 from dace.sdfg.nodes import CodeBlock
 from dace.sdfg.state import SymbolResolver

@@ -62,10 +62,11 @@ os.environ.setdefault("UCX_VFS_ENABLE", "n")
 from collections.abc import Iterable
 from typing import Any
 
+from ordered_set import OrderedSet
+
 import dace
 from dace import symbolic
 from dace.memlet import Memlet
-from dace.ordered import OrderedSet
 from dace.sdfg import nodes as nd
 from dace.sdfg.graph import MultiConnectorEdge
 from dace.sdfg.state import BreakBlock, LoopRegion, SDFGState

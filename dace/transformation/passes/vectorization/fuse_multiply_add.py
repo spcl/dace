@@ -12,9 +12,10 @@ NumPy. OFF by default; enabled via ``VectorizeConfig.fuse_multiply_add``.
 import ast
 from typing import Any
 
+from ordered_set import OrderedSet
+
 import dace
 from dace import properties
-from dace.ordered import OrderedSet
 from dace.sdfg import nodes
 from dace.sdfg.state import SDFGState
 from dace.sdfg.tasklet_utils import tasklet_assignment

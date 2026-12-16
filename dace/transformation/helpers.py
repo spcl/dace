@@ -10,13 +10,13 @@ from collections.abc import Set as AbstractSet
 from typing import Any
 
 import numpy as np
+from ordered_set import OrderedSet
 
 import dace
 import dace.subsets as subsets
 from dace import data, dtypes, symbolic, typeclass
 from dace.graphlib import MultiDiGraph
 from dace.memlet import Memlet
-from dace.ordered import OrderedSet
 from dace.properties import CodeBlock
 from dace.sdfg import SDFG, InterstateEdge, SDFGState, graph, nodes, utils
 from dace.sdfg.graph import Edge, MultiConnectorEdge, SubgraphView

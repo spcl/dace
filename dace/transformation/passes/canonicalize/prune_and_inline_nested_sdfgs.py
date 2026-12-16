@@ -4,9 +4,10 @@
 from dataclasses import dataclass, field
 from typing import Any
 
+from ordered_set import OrderedSet
+
 from dace import SDFG
 from dace.config import Config
-from dace.ordered import OrderedSet
 from dace.properties import Property, make_properties
 from dace.sdfg import nodes
 from dace.sdfg.propagation import propagate_memlets_state

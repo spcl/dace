@@ -4,9 +4,10 @@
 import ast
 from typing import Any
 
+from ordered_set import OrderedSet
+
 from dace import SDFG, data
 from dace.frontend.python import astutils
-from dace.ordered import OrderedSet
 from dace.sdfg import nodes
 from dace.sdfg.sdfg import InterstateEdge
 from dace.sdfg.state import ConditionalBlock, ControlFlowBlock, ControlFlowRegion, LoopRegion, SDFGState, is_written

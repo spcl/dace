@@ -32,8 +32,9 @@ import dataclasses
 import math
 from typing import Any
 
+from ordered_set import OrderedSet
+
 from dace import SDFG, Memlet, SDFGState, data, dtypes, subsets, symbolic
-from dace.ordered import OrderedSet
 from dace.sdfg import dealias, nodes
 from dace.sdfg.state import LoopRegion
 from dace.transformation import pass_pipeline as ppl

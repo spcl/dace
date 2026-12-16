@@ -22,8 +22,9 @@ Scope is limited to:
 
 from typing import Any
 
+from ordered_set import OrderedSet
+
 from dace import SDFG, data, nodes, properties, symbolic
-from dace.ordered import OrderedSet
 from dace.properties import CodeBlock
 from dace.sdfg.replace import replace_properties_dict
 from dace.sdfg.state import ConditionalBlock, LoopRegion, SDFGState

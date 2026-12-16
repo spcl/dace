@@ -6,11 +6,11 @@ from collections.abc import Iterable
 from typing import Any
 
 import sympy
+from ordered_set import OrderedSet
 
 import dace
 from dace import subsets, symbolic
 from dace.cpf_lowering import LoopClass
-from dace.ordered import OrderedSet
 from dace.sdfg import graph, propagation, validation
 from dace.sdfg import nodes as nodes
 from dace.sdfg import utils as sdutils

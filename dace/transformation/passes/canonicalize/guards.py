@@ -17,11 +17,11 @@ from dataclasses import dataclass, replace
 from typing import Any
 
 import sympy
+from ordered_set import OrderedSet
 
 from dace import SDFG, InterstateEdge, dtypes, graphlib, subsets, symbolic
 from dace.data import Data, Scalar
 from dace.memlet import Memlet
-from dace.ordered import OrderedSet
 from dace.properties import CodeBlock, ListProperty, Property, make_properties
 from dace.sdfg import nodes
 from dace.sdfg import utils as sdutil

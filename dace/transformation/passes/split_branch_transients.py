@@ -13,9 +13,10 @@ that uses it assigns its size before each of its uses, no value crosses from one
 
 import copy
 
+from ordered_set import OrderedSet
+
 from dace import data, dtypes, properties
 from dace.codegen.targets.framecode import contains, precedes
-from dace.ordered import OrderedSet
 from dace.sdfg import SDFG
 from dace.sdfg.state import AbstractControlFlowRegion, ConditionalBlock, ControlFlowBlock, SDFGState
 from dace.transformation import pass_pipeline as ppl

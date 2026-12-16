@@ -4,6 +4,7 @@ import copy
 
 import numpy
 import sympy
+from ordered_set import OrderedSet
 from sympy import Function
 
 import dace
@@ -12,7 +13,6 @@ import dace.sdfg.tasklet_utils as tutil
 import dace.sdfg.utils as sdutil
 from dace import InterstateEdge, properties, subsets, symbolic, transformation
 from dace.dtypes import typeclass
-from dace.ordered import OrderedSet
 from dace.properties import CodeBlock
 from dace.sdfg.sdfg import SDFG
 from dace.sdfg.state import (

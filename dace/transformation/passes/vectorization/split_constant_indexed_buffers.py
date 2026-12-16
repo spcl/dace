@@ -11,11 +11,11 @@ from itertools import product
 from typing import Any
 
 import sympy
+from ordered_set import OrderedSet
 
 from dace import data, properties, subsets
 from dace.memlet import Memlet
 from dace.optionals import required
-from dace.ordered import OrderedSet
 from dace.sdfg import SDFG, SDFGState, nodes, propagation
 from dace.symbolic import as_expr
 from dace.transformation import pass_pipeline as ppl

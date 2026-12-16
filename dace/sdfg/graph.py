@@ -9,11 +9,11 @@ from collections.abc import Callable, Iterable, Iterator, Sequence
 from typing import TYPE_CHECKING, Any, Generic, TypeVar
 
 import networkx as nx
+from ordered_set import OrderedSet
 
 import dace.serialize
 from dace import graphlib
 from dace.dtypes import deduplicate
-from dace.ordered import OrderedSet
 
 
 class NodeNotFoundError(Exception):

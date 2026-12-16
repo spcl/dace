@@ -83,10 +83,11 @@ nests (no intervening nodes) keep their original fast path unchanged.
 
 import copy as _copy
 
+from ordered_set import OrderedSet
+
 from dace import memlet as mm
 from dace import nodes, properties
 from dace.optionals import required
-from dace.ordered import OrderedSet
 from dace.sdfg import SDFG, SDFGState
 from dace.sdfg import utils as sdutil
 from dace.transformation import transformation as xf

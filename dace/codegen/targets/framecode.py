@@ -8,6 +8,7 @@ from typing import Any
 
 import networkx as nx
 import numpy as np
+from ordered_set import OrderedSet
 
 import dace
 from dace import config, cpf_lowering, data, dtypes, symbolic, tile_functions
@@ -17,7 +18,6 @@ from dace.codegen import dispatcher as disp
 from dace.codegen.common import codeblock_to_cpp, readable_cpu, sym2cpp
 from dace.codegen.prettycode import CodeIOStream
 from dace.codegen.target import TargetCodeGenerator
-from dace.ordered import OrderedSet
 from dace.sdfg import SDFG, SDFGState, nodes, utils
 from dace.sdfg import scope as sdscope
 from dace.sdfg.state import (

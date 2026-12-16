@@ -4,11 +4,12 @@
 import copy
 import itertools
 
+from ordered_set import OrderedSet
+
 from dace import dtypes
 from dace import sdfg as sd
 from dace import subsets as sbs
 from dace.memlet import Memlet
-from dace.ordered import OrderedSet
 from dace.properties import CodeBlock
 from dace.sdfg import dealias
 from dace.sdfg import utils as sdutil

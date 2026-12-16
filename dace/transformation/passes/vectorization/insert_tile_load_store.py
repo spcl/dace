@@ -11,6 +11,8 @@ import copy
 from collections.abc import Sequence
 from typing import Any, Optional
 
+from ordered_set import OrderedSet
+
 from dace import data, dtypes, properties, subsets, symbolic
 from dace.libraries.standard.helper import collapse_shape_and_strides
 from dace.libraries.tileops import MaskedCopyLibraryNode, TileGather, TileMaskGen, TileScatter
@@ -18,7 +20,6 @@ from dace.libraries.tileops.nodes import TILE_TRANSFER_NODES
 from dace.libraries.tileops.nodes.masked_copy import LOAD_STORAGES, STORE_STORAGES
 from dace.memlet import Memlet
 from dace.optionals import required
-from dace.ordered import OrderedSet
 from dace.sdfg import SDFG
 from dace.sdfg.graph import MultiConnectorEdge
 from dace.sdfg.nodes import AccessNode, Node, Tasklet

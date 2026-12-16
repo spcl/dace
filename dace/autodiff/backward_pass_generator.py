@@ -3,6 +3,7 @@ import copy
 from collections.abc import Sequence
 
 import sympy as sp
+from ordered_set import OrderedSet
 
 # DaCe imports
 import dace
@@ -10,7 +11,6 @@ import dace.transformation.transformation as xf
 from dace import data as dt
 from dace import dtypes
 from dace.memlet import Memlet
-from dace.ordered import OrderedSet
 from dace.properties import CodeBlock
 from dace.sdfg import SDFG, SDFGState, dealias, nodes
 from dace.sdfg import state as dstate

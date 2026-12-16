@@ -7,6 +7,7 @@ once, at codegen) and the storage of transients. ``canonicalize(s); finalize_for
 from collections.abc import Callable
 
 import sympy
+from ordered_set import OrderedSet
 
 from dace import SDFG, config, dtypes, symbolic
 from dace import data as dt
@@ -24,7 +25,6 @@ from dace.libraries.standard.block_reduce import in_kernel_block_implementation,
 from dace.libraries.standard.helper import GPU_KERNEL_ACCESSIBLE_STORAGES
 from dace.libraries.standard.nodes.scan import Scan
 from dace.libraries.standard.nodes.symmetrize import Symmetrize
-from dace.ordered import OrderedSet
 from dace.sdfg import infer_types, nodes
 from dace.sdfg.scope import is_devicelevel_gpu
 from dace.sdfg.state import ConditionalBlock, SDFGState

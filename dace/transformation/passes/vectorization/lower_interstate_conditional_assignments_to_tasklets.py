@@ -3,9 +3,10 @@
 
 from typing import Any
 
+from ordered_set import OrderedSet
+
 import dace
 from dace import SDFG, SDFGState, dtypes, properties, symbolic
-from dace.ordered import OrderedSet
 from dace.sdfg import ControlFlowRegion, nodes
 from dace.sdfg.state import BreakBlock, ConditionalBlock, ContinueBlock, LoopRegion, ReturnBlock
 from dace.symbolic import as_basic

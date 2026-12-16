@@ -27,9 +27,9 @@ import re
 from typing import Any
 
 import numpy as np
+from ordered_set import OrderedSet
 
 from dace import data, dtypes, properties, symbolic
-from dace.ordered import OrderedSet
 from dace.sdfg import SDFG, nodes
 from dace.sdfg import utils as sdutil
 from dace.sdfg.state import ConditionalBlock, ControlFlowRegion, LoopRegion, SDFGState

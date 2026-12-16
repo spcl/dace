@@ -4,8 +4,9 @@
 from dataclasses import dataclass
 from typing import Any
 
+from ordered_set import OrderedSet
+
 from dace import SDFG, properties
-from dace.ordered import OrderedSet
 from dace.sdfg import nodes
 from dace.sdfg.state import LoopRegion
 from dace.symbolic import pystr_to_symbolic

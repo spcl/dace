@@ -10,8 +10,9 @@ assignment as a tasklet reading the arrays through memlets.
 
 from typing import Any
 
+from ordered_set import OrderedSet
+
 from dace import SDFG, properties, symbolic
-from dace.ordered import OrderedSet
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation import transformation
 from dace.transformation.passes.canonicalize.normalization.demote_non_structural_symbols import demote_symbols

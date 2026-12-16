@@ -1,11 +1,12 @@
 # Copyright 2019-2021 ETH Zurich and the DaCe authors. All rights reserved.
+from ordered_set import OrderedSet
+
 import dace.library
 import dace.sdfg.nodes
 from dace.libraries.blas import blas_helpers
 from dace.libraries.comm.nodes.node import expanded_input_connectors
 from dace.libraries.pblas import environments
 from dace.libraries.pblas.nodes.node import scalapack_grid_code
-from dace.ordered import OrderedSet
 from dace.symbolic import symstr
 from dace.transformation.transformation import ExpandTransformation
 
