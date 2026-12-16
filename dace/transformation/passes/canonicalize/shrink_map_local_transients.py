@@ -14,11 +14,11 @@ from dace.sdfg import graph as gr
 from dace.sdfg import nodes
 from dace.sdfg import utils as sdutil
 from dace.sdfg.scope import is_devicelevel_gpu
-from dace.sdfg.state import LoopRegion
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation import transformation
 from dace.transformation.dataflow.redundant_array import same_extent
-from dace.transformation.passes.analysis.loop_analysis import enclosing_loops
+from dace.transformation.passes.analysis.loop_analysis import assigned_symbols, enclosing_loops
+from dace.transformation.passes.privatize_transients import nest_connector, path_leaves
 
 #: Storages whose buffer is a plain allocation this pass may resize.
 RESIZABLE_STORAGE: tuple[dtypes.StorageType, ...] = (
@@ -216,13 +216,7 @@ def nest_invariant_accesses(
 
 def box_is_invariant(sdfg: SDFG, box: subsets.Range) -> bool:
     """Whether the symbols ``box`` names keep one value for a whole execution of ``sdfg``."""
-    assigned = set()
-    for edge in sdfg.all_interstate_edges():
-        assigned.update(edge.data.assignments.keys())
-    for region in sdfg.all_control_flow_regions():
-        if isinstance(region, LoopRegion) and region.loop_variable:
-            assigned.add(region.loop_variable)
-    return not ({str(sym) for sym in box.free_symbols} & assigned)
+    return not (OrderedSet(str(sym) for sym in box.free_symbols) & assigned_symbols(sdfg))
 
 
 def bound_in_nests(
@@ -285,30 +279,31 @@ def map_bound_nest(uses: Uses, name: str) -> NestBinding | None:
         return None
     ((state, _, nodes_here),) = uses[name]
     sdict = state.scope_dict()
-    bound: list[gr.MultiConnectorEdge[Memlet]] = []
-    for node in nodes_here:
-        if sdict[node] is not None or (state.in_degree(node) > 0 and state.out_degree(node) > 0):
-            return None
-        for edge in state.all_edges(node):
-            if edge.data.is_empty():
-                return None
-            for inner in state.memlet_tree(edge).leaves():
-                # Straight from the map into the body: a nested map would split the iterations further
-                if (inner.src is not edge.dst) if edge.src is node else (inner.dst is not edge.src):
-                    return None
-                bound.append(inner)
-    nests = list(OrderedSet(e.dst if isinstance(e.dst, nodes.NestedSDFG) else e.src for e in bound))
-    if len(nests) != 1 or not isinstance(nests[0], nodes.NestedSDFG):
+    if any(sdict[n] is not None or (state.in_degree(n) > 0 and state.out_degree(n) > 0) for n in nodes_here):
         return None
-    nest = nests[0]
+    leaves = path_leaves(state, name)
+    # Straight from the map into the body: a nested map would split the iterations further
+    if (
+        isinstance(leaves, str)
+        or not leaves
+        or any(
+            (leaf.src is not outer.dst) if far is leaf.dst else (leaf.dst is not outer.src)
+            for leaf, outer, far, conn in leaves
+        )
+    ):
+        return None
+    found = nest_connector(leaves, name)
+    if isinstance(found, str):
+        return None
+    nest, connector = found
     entry = sdict[nest]
-    connectors = list(OrderedSet(e.dst_conn if e.dst is nest else e.src_conn for e in bound))
-    if not isinstance(entry, nodes.MapEntry) or sdict[entry] is not None or len(connectors) != 1:
+    if not isinstance(entry, nodes.MapEntry) or sdict[entry] is not None:
         return None
+    bound = [leaf for leaf, outer, far, conn in leaves]
     # A value read from outside may come from an earlier iteration of a loop around the map
     if any(e.dst is nest for e in bound) and enclosing_loops(state):
         return None
-    return state, bound, nest, connectors[0]
+    return state, bound, nest, connector
 
 
 def lane_private_binding(uses: Uses, name: str, code: dict[int, str]) -> LaneBinding | None:
