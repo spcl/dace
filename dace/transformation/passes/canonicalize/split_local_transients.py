@@ -12,6 +12,7 @@ from dace.sdfg.state import LoopRegion, SDFGState
 from dace.sdfg.utils import data_in_edges
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation.passes.analysis import loop_analysis
+from dace.transformation.passes.privatize_transients import surely_written_subsets
 from dace.transformation.transformation import explicit_cf_compatible
 
 
@@ -30,12 +31,10 @@ def overwrites_first(state: SDFGState, sdfg: SDFG, name: str) -> bool:
     accesses = [n for n in state.data_nodes() if n.data == name]
     full = subsets.Range.from_array(sdfg.arrays[name])
     for node in accesses:
-        writes = data_in_edges(state, node)
-        if any(e.data.wcr is not None or e.data.dynamic for e in writes):
+        if any(e.data.wcr is not None or e.data.dynamic for e in data_in_edges(state, node)):
             continue
         facts = sdfg.facts()
-        covered = [e.data.get_dst_subset(e, state) for e in writes]
-        if not any(c is not None and c.covers_precise(full, facts) for c in covered):
+        if not any(c.covers_precise(full, facts) for c in surely_written_subsets(state, node)):
             continue
         # Every other access of the state comes after this write
         if all(other is node or nx.has_path(state._nx, node, other) for other in accesses):
@@ -123,17 +122,11 @@ def written_before_read(state: SDFGState, group: list[nodes.AccessNode]) -> bool
             reached.update(state.bfs_nodes(w))
     if not all(n in reached for n in group if any(not e.data.is_empty() for e in state.out_edges(n))):
         return False
-    # A read of what no write of the scope covers takes its value from another scope. A WCR write reads the old value
-    # and a dynamic one may not happen, so neither covers.
-    written = [
-        e.data.get_dst_subset(e, state)
-        for w in writes
-        for e in state.in_edges(w)
-        if not e.data.is_empty() and e.data.wcr is None and not e.data.dynamic
-    ]
+    # A read of what no write of the scope covers takes its value from another scope
+    written = [subset for w in writes for subset in surely_written_subsets(state, w)]
     facts = state.sdfg.facts()
     reads = [e.data.get_src_subset(e, state) for n in group for e in state.out_edges(n) if not e.data.is_empty()]
-    return all(r is not None and any(w is not None and w.covers_precise(r, facts) for w in written) for r in reads)
+    return all(r is not None and any(w.covers_precise(r, facts) for w in written) for r in reads)
 
 
 def split_map_scopes(sdfg: SDFG) -> int:
