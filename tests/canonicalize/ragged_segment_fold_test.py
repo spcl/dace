@@ -3,6 +3,7 @@
 iteration of the parallel map over ``b`` owns its segment, so the CPU form folds with plain updates, not atomics."""
 
 import numpy as np
+import pytest
 
 import dace
 from dace import symbolic
@@ -37,25 +38,43 @@ def canonical_cpu(nondecreasing: bool) -> dace.SDFG:
 
 
 def test_a_fold_into_a_nondecreasing_segment_needs_no_atomic():
-    """Without the fact two segments may overlap, and the folds stay atomic."""
+    """Without the fact two segments may overlap: the parallel map over ``b`` runs only where a runtime check finds
+    ``offsets`` nondecreasing, and no reduction clause privatizes ``out``."""
     code = "\n".join(obj.clean_code for obj in canonical_cpu(True).generate_code())
     assert "#pragma omp parallel for" in code and "reduce_atomic" not in code
     code = "\n".join(obj.clean_code for obj in canonical_cpu(False).generate_code())
-    assert "reduce_atomic" in code
+    assert "if ((offsets_descents == 0))" in code, code
+    assert "reduction(+:out" not in code, code
 
 
-def test_a_fold_into_a_nondecreasing_segment_matches_numpy():
+def ragged_inputs() -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     offsets = np.array([0, 3, 3, 40, 41, 100], dtype=np.int64)
     x = np.random.default_rng(0).uniform(-1.0, 1.0, (int(offsets[-1]), 3, 5))
     expected = np.zeros_like(x)
     for b in range(len(offsets) - 1):
         seg = x[offsets[b] : offsets[b + 1]]
         expected[offsets[b] : offsets[b + 1]] = np.einsum("ihd,jhd,jhe->ihe", seg, seg, seg)
+    return offsets, x, expected
+
+
+def test_a_fold_into_a_nondecreasing_segment_matches_numpy():
+    offsets, x, expected = ragged_inputs()
     out = np.zeros_like(x)
     canonical_cpu(True)(offsets=offsets, x=x, out=out, NB=len(offsets) - 1, H=3, D=5, T=int(offsets[-1]))
+    np.testing.assert_allclose(out, expected, rtol=1e-12)
+
+
+# Reproducer: without the fact, a reduction clause on the b map added what ``out`` held to every row it overwrote
+@pytest.mark.parametrize("nondecreasing", [True, False])
+def test_a_fold_into_a_segment_overwrites_what_out_held(nondecreasing: bool):
+    offsets, x, expected = ragged_inputs()
+    out = np.ones_like(x)
+    canonical_cpu(nondecreasing)(offsets=offsets, x=x, out=out, NB=len(offsets) - 1, H=3, D=5, T=int(offsets[-1]))
     np.testing.assert_allclose(out, expected, rtol=1e-12)
 
 
 if __name__ == "__main__":
     test_a_fold_into_a_nondecreasing_segment_needs_no_atomic()
     test_a_fold_into_a_nondecreasing_segment_matches_numpy()
+    test_a_fold_into_a_segment_overwrites_what_out_held(True)
+    test_a_fold_into_a_segment_overwrites_what_out_held(False)
