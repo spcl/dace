@@ -68,7 +68,6 @@ from dace.transformation.passes.canonicalize.normalization.iteration_domains imp
 from dace.transformation.passes.canonicalize.normalization.normalize_integer_division import NormalizeIntegerDivision
 from dace.transformation.passes.canonicalize.normalization.normalize_map_body import NormalizeMapBody
 from dace.transformation.passes.canonicalize.normalization.normalize_negative_stride import NormalizeNegativeStride
-from dace.transformation.passes.canonicalize.normalization.normalize_returns import NormalizeReturnedArguments
 from dace.transformation.passes.canonicalize.normalization.normalize_wcr import NormalizeWCR
 from dace.transformation.passes.canonicalize.normalization.revert_nonreduction_wcr import RevertNonReductionWCR
 from dace.transformation.passes.canonicalize.one_element_copies_to_tasklets import OneElementCopiesToTasklets
@@ -498,8 +497,6 @@ def normalize_symbols(peel_limit: int = 4) -> list[ppl.Pass]:
 def ingest(target: str) -> Stages:
     """Raise control flow and settle one spelling, then first SimplifyPass and cleanup."""
     s: Stages = [
-        # ``return b`` hands back ``b`` with no ``__return`` copy.
-        (INGEST, NormalizeReturnedArguments()),
         # Frontend integer ``/`` is C's, not sympy's.
         (INGEST, NormalizeIntegerDivision()),
         (INGEST, ControlFlowRaising()),

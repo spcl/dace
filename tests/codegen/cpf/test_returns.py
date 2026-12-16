@@ -5,7 +5,8 @@ DaCe carries a return value in a container named ``__return`` (a single value) o
 ``__return_1``, ... (a returned tuple). CPF emits one plain entry point, so the only way a result
 can leave it is through a parameter, and whether that works turns entirely on the DESCRIPTOR:
 
-* an ``Array`` return is spelled ``T * __restrict__`` -- an out-parameter, which works,
+* an ``Array`` return is spelled ``T * __restrict__`` -- an out-parameter, which works; the entry names it
+  ``result`` (``result_0``, ``result_1``, ... for a tuple), as ``ReturnsToOutputBuffers`` renames it,
 * a ``Scalar`` return is spelled ``T`` -- a BY-VALUE parameter, so the rendering would compute the
   result into the callee's own copy and the caller would read whatever it passed in.
 
@@ -44,15 +45,15 @@ def test_returned_array_is_an_out_parameter():
         return a + 1.0
 
     sdfg, code = render(returns_array, "cpf_ret_array")
-    assert "__return" in sdfg.arglist(), "the return container left the entry signature"
-    assert "double * __restrict__ __return" in code, (
+    assert "result" in sdfg.arglist() and "__return" not in sdfg.arglist(), "the return container is no output buffer"
+    assert "double * __restrict__ result" in code, (
         "the return container is not a pointer parameter, so the caller could not read the result"
     )
     assert_standalone(code, "cpf_ret_array")
 
     a = rng.random(20)
     result = np.zeros(20)
-    call_standalone(build_standalone(code, "cpf_ret_array"), sdfg, {"a": a, "__return": result})
+    call_standalone(build_standalone(code, "cpf_ret_array"), sdfg, {"a": a, "result": result})
     assert np.allclose(result, a + 1.0)
 
 
@@ -67,12 +68,12 @@ def test_returned_tuple_becomes_one_out_parameter_each():
 
     sdfg, code = render(returns_tuple, "cpf_ret_tuple")
     arglist = sdfg.arglist()
-    assert "__return_0" in arglist and "__return_1" in arglist, f"a return container was dropped: {list(arglist)}"
-    assert "__return" not in arglist, "the single-value name must not appear alongside the tuple names"
+    assert "result_0" in arglist and "result_1" in arglist, f"a return container was dropped: {list(arglist)}"
+    assert "result" not in arglist, "the single-value name must not appear alongside the tuple names"
 
     a = rng.random(20)
     first, second = np.zeros(20), np.zeros(20)
-    call_standalone(build_standalone(code, "cpf_ret_tuple"), sdfg, {"a": a, "__return_0": first, "__return_1": second})
+    call_standalone(build_standalone(code, "cpf_ret_tuple"), sdfg, {"a": a, "result_0": first, "result_1": second})
     assert np.allclose(first, a + 1.0)
     assert np.allclose(second, a * 2.0)
 
@@ -91,13 +92,13 @@ def test_scalar_return_from_the_frontend_is_widened_to_an_array():
         return np.sum(a)
 
     sdfg, code = render(returns_scalar, "cpf_ret_scalar")
-    descriptor = sdfg.arrays["__return"]
-    assert isinstance(descriptor, dace.data.Array), f"__return is a {type(descriptor).__name__}, not an Array"
+    descriptor = sdfg.arrays["result"]
+    assert isinstance(descriptor, dace.data.Array), f"the return is a {type(descriptor).__name__}, not an Array"
     assert descriptor.shape == (1,), descriptor.shape
 
     a = rng.random(20)
     result = np.zeros(1)
-    call_standalone(build_standalone(code, "cpf_ret_scalar"), sdfg, {"a": a, "__return": result})
+    call_standalone(build_standalone(code, "cpf_ret_scalar"), sdfg, {"a": a, "result": result})
     assert np.allclose(result[0], a.sum())
 
 
@@ -126,15 +127,15 @@ def test_written_scalar_return_is_promoted_to_an_out_parameter():
     )
 
     rendering = render_sdfg(sdfg, validate=False)
-    assert isinstance(rendering.sdfg.arrays["__return"], dace.data.Array), "the return scalar was not promoted"
-    assert "double * __restrict__ __return" in rendering.code, (
+    assert isinstance(rendering.sdfg.arrays["result"], dace.data.Array), "the return scalar was not promoted"
+    assert "double * __restrict__ result" in rendering.code, (
         "the promoted return is still not a pointer parameter, so the result cannot leave the callee"
     )
     assert_standalone(rendering.code, "cpf_ret_promoted")
 
     a = rng.random(20)
     result = np.zeros(1)
-    call_standalone(build_standalone(rendering.code, "cpf_ret_promoted"), rendering.sdfg, {"a": a, "__return": result})
+    call_standalone(build_standalone(rendering.code, "cpf_ret_promoted"), rendering.sdfg, {"a": a, "result": result})
     assert np.allclose(result[0], a[0] * 3.0)
 
 
@@ -164,7 +165,7 @@ def test_promotion_leaves_no_reference_parameter():
     a = rng.random(20)
     result = np.zeros(1)
     call_standalone(
-        build_standalone(rendering.code, "cpf_ret_nested_scalar"), rendering.sdfg, {"a": a, "__return": result}
+        build_standalone(rendering.code, "cpf_ret_nested_scalar"), rendering.sdfg, {"a": a, "result": result}
     )
     assert np.allclose(result[0], a[0] * 3.0)
 
@@ -228,7 +229,7 @@ def test_nested_return_connector_is_allowed():
 
     a = rng.random(20)
     result = np.zeros(20)
-    call_standalone(build_standalone(rendering.code, "cpf_ret_nested"), rendering.sdfg, {"a": a, "__return": result})
+    call_standalone(build_standalone(rendering.code, "cpf_ret_nested"), rendering.sdfg, {"a": a, "result": result})
     assert np.allclose(result, (a + 1.0) * 2.0)
 
 
@@ -268,10 +269,6 @@ def test_transient_return_is_refused():
         render_sdfg(sdfg, validate=False)
 
 
-if __name__ == "__main__":
-    pytest.main([__file__])
-
-
 def test_a_read_only_scalar_argument_of_an_inlined_program_stays_by_value():
     """``np.zeros_like`` in an inlined callee leaves empty ordering edges into every later read. CPF counted them
     as writes and rendered ``double *s`` against an ABI passing ``double s``; channel_flow's drop-in crashed."""
@@ -295,3 +292,18 @@ def test_a_read_only_scalar_argument_of_an_inlined_program_stays_by_value():
 
     signature = re.search(r"void \w*outer\([^)]*\)", render(outer.to_sdfg(simplify=True), language="c").code).group(0)
     assert re.search(r"\bdouble s\b", signature), signature
+
+
+if __name__ == "__main__":
+    test_returned_array_is_an_out_parameter()
+    test_returned_tuple_becomes_one_out_parameter_each()
+    test_scalar_return_from_the_frontend_is_widened_to_an_array()
+    test_written_scalar_return_is_promoted_to_an_out_parameter()
+    test_promotion_leaves_no_reference_parameter()
+    test_a_map_range_over_a_promoted_scalar_compiles_and_reads_its_value("c")
+    test_a_map_range_over_a_promoted_scalar_compiles_and_reads_its_value("c++")
+    test_unwritten_scalar_return_is_refused()
+    test_nested_return_connector_is_allowed()
+    test_transient_return_inside_a_nested_sdfg_is_refused()
+    test_transient_return_is_refused()
+    test_a_read_only_scalar_argument_of_an_inlined_program_stays_by_value()

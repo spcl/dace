@@ -47,6 +47,7 @@ from dace.transformation.passes.multiple_buffering import LowerMultipleBuffering
 from dace.transformation.passes.promote_constant_transients import PromoteConstantTransients
 from dace.transformation.passes.region_boundary_states import RegionBoundaryStates
 from dace.transformation.passes.relax_integer_powers import RelaxIntegerPowers
+from dace.transformation.passes.returns_to_output_buffers import ReturnsToOutputBuffers
 from dace.transformation.passes.scalar_promotion import PromoteScalarOutputsToArrays
 from dace.transformation.passes.simplification.control_flow_raising import ControlFlowRaising
 from dace.transformation.passes.split_branch_transients import SplitBranchTransients
@@ -445,6 +446,9 @@ def lower_and_generate_code(sdfg: SDFG, validate: bool) -> list[CodeObject]:
                 os.remove(tmp2_path)
             except OSError:
                 pass
+
+    # A standalone unit is called by position, so its entry drops the ``__return`` names too
+    ReturnsToOutputBuffers(entry=cpf_lowering.standalone()).apply_pass(sdfg, {})
 
     if config.Config.get_bool("optimizer", "detect_control_flow"):
         # TODO: move earlier / into modular codegen; kept here for now to preserve legacy-test semantics.
