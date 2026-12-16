@@ -812,13 +812,13 @@ def test_a_tasklet_beside_a_launched_library_node_computes_its_values(heuristics
 
 @pytest.mark.gpu
 @pytest.mark.parametrize("heuristics", [True, False])
-def test_a_nested_reducing_body_beside_a_tasklet_computes_its_values(heuristics):
+def test_a_nested_reducing_body_beside_a_tasklet_refuses_the_requested_gpuauto_expansion(heuristics):
+    """The body's Reduce asks for GPUAuto and has no identity, which GPUAuto cannot start from."""
     sdfg = offloaded(rows_over_a_reducing_body(side_tasklet=True), heuristics)
     A = np.random.default_rng(4).random((8, 16))
     B, C = np.zeros(8), np.zeros(8)
-    sdfg(A=A.copy(), B=B, C=C, k=np.array([2.0]))
-    assert np.allclose(B, (A * -2.0).sum(axis=1))
-    assert np.allclose(C, A[:, 0] * -6.0)
+    with pytest.raises(NotImplementedError, match="the GPUAuto expansion cannot plan it: node.identity is None"):
+        sdfg(A=A.copy(), B=B, C=C, k=np.array([2.0]))
 
 
 @pytest.mark.gpu
@@ -1307,8 +1307,8 @@ if __name__ == "__main__":
     test_a_launched_library_node_computes_what_the_kernel_computes(False)
     test_a_tasklet_beside_a_launched_library_node_computes_its_values(True)
     test_a_tasklet_beside_a_launched_library_node_computes_its_values(False)
-    test_a_nested_reducing_body_beside_a_tasklet_computes_its_values(True)
-    test_a_nested_reducing_body_beside_a_tasklet_computes_its_values(False)
+    test_a_nested_reducing_body_beside_a_tasklet_refuses_the_requested_gpuauto_expansion(True)
+    test_a_nested_reducing_body_beside_a_tasklet_refuses_the_requested_gpuauto_expansion(False)
     test_a_launched_block_body_computes_what_the_kernel_computes(True)
     test_a_launched_block_body_computes_what_the_kernel_computes(False)
     test_the_wrapper_leaves_an_ordering_edge_without_a_connector()

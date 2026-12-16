@@ -90,12 +90,18 @@ _case_params = [
 ]
 
 
-@pytest.mark.gpu
-@pytest.mark.parametrize("impl,test_case", itertools.product(_impls, _case_params))
-def test_multidim_gpu(impl, test_case):
-    in_shape, ax, out_shape, dtype = test_case
-    print(in_shape, ax, out_shape, dtype)
-    axes = ax
+#: Reductions over leading or interior axes, which the explicitly requested CUB expansion refuses.
+cub_refused_cases = [_case_params[i] for i in (0, 1, 2, 3, 4, 8, 9, 10)]
+multidim_cases = [
+    (impl, case)
+    for impl, case in itertools.product(_impls, _case_params)
+    if not (impl == "CUDA (device)" and case in cub_refused_cases)
+]
+
+
+def multidim_reduction(impl, test_case):
+    """The offloaded ``b[:] = np.sum(a, axis=axes)`` with its Reduce set to ``impl``, and its arguments."""
+    in_shape, axes, out_shape, dtype = test_case
 
     @dace.program
     def multidimred(a, b):
@@ -109,10 +115,25 @@ def test_multidim_gpu(impl, test_case):
     sdfg.apply_gpu_transformations()
     rednode = next(n for n, _ in sdfg.all_nodes_recursive() if isinstance(n, std.Reduce))
     rednode.implementation = impl
+    return sdfg, a, b
+
+
+@pytest.mark.gpu
+@pytest.mark.parametrize("impl,test_case", multidim_cases)
+def test_multidim_gpu(impl, test_case):
+    sdfg, a, b = multidim_reduction(impl, test_case)
 
     sdfg(a, b)
 
-    assert np.allclose(b, np.sum(a, axis=axes))
+    assert np.allclose(b, np.sum(a, axis=test_case[1]))
+
+
+@pytest.mark.gpu
+@pytest.mark.parametrize("test_case", cub_refused_cases)
+def test_the_requested_cub_expansion_refuses_leading_or_interior_axes(test_case):
+    sdfg, a, b = multidim_reduction("CUDA (device)", test_case)
+    with pytest.raises(NotImplementedError, match="CUB reduces all axes or the last ones"):
+        sdfg(a, b)
 
 
 def test_gpu_auto_expansion_keeps_descriptor_ranks_consistent():
@@ -288,8 +309,10 @@ def test_the_requested_cub_expansion_refuses_an_accumulating_reduce():
 
 
 if __name__ == "__main__":
-    for params in itertools.product(_impls, _case_params):
+    for params in multidim_cases:
         test_multidim_gpu(params[0], params[1])
+    for case in cub_refused_cases:
+        test_the_requested_cub_expansion_refuses_leading_or_interior_axes(case)
     test_library_node_expand_reduce_pure()
     test_pure_seq_row_sums_in_a_map()
     test_pure_declares_parent_and_scope_symbols()

@@ -90,10 +90,12 @@ dtype_params = [
     pytest.param(np.float64, dace.float64, "f64", marks=pytest.mark.cutensor, id="f64"),
     pytest.param(np.int32, dace.int32, "i32", id="i32"),
 ]
+#: The dtypes the vendor permutes; neither cuTENSOR nor hipTENSOR takes an int32 tensor.
+vendor_dtype_params = dtype_params[:1]
 
 
 @pytest.mark.gpu
-@pytest.mark.parametrize("dtype_np,dtype_dace,type_name", dtype_params, ids=[p.id for p in dtype_params])
+@pytest.mark.parametrize("dtype_np,dtype_dace,type_name", vendor_dtype_params, ids=[p.id for p in vendor_dtype_params])
 def test_transpose_3d_jik(dtype_np, dtype_dace, type_name):
     """(i,j,k) -> (j,i,k)"""
     _run_transpose_test(
@@ -105,7 +107,7 @@ def test_transpose_3d_jik(dtype_np, dtype_dace, type_name):
 
 
 @pytest.mark.gpu
-@pytest.mark.parametrize("dtype_np,dtype_dace,type_name", dtype_params, ids=[p.id for p in dtype_params])
+@pytest.mark.parametrize("dtype_np,dtype_dace,type_name", vendor_dtype_params, ids=[p.id for p in vendor_dtype_params])
 def test_transpose_3d_kji(dtype_np, dtype_dace, type_name):
     """(i,j,k) -> (k,j,i)"""
     _run_transpose_test(
@@ -117,7 +119,7 @@ def test_transpose_3d_kji(dtype_np, dtype_dace, type_name):
 
 
 @pytest.mark.gpu
-@pytest.mark.parametrize("dtype_np,dtype_dace,type_name", dtype_params, ids=[p.id for p in dtype_params])
+@pytest.mark.parametrize("dtype_np,dtype_dace,type_name", vendor_dtype_params, ids=[p.id for p in vendor_dtype_params])
 def test_transpose_4d_reverse(dtype_np, dtype_dace, type_name):
     """(i,j,k,l) -> (l,k,j,i)"""
     _run_transpose_test(
@@ -129,7 +131,7 @@ def test_transpose_4d_reverse(dtype_np, dtype_dace, type_name):
 
 
 @pytest.mark.gpu
-@pytest.mark.parametrize("dtype_np,dtype_dace,type_name", dtype_params, ids=[p.id for p in dtype_params])
+@pytest.mark.parametrize("dtype_np,dtype_dace,type_name", vendor_dtype_params, ids=[p.id for p in vendor_dtype_params])
 def test_transpose_4d_cyclic(dtype_np, dtype_dace, type_name):
     """(i,j,k,l) -> (j,k,l,i)"""
     _run_transpose_test(
@@ -138,6 +140,16 @@ def test_transpose_4d_cyclic(dtype_np, dtype_dace, type_name):
         dtype_np=dtype_np,
         dtype_dace=dtype_dace,
     )
+
+
+@pytest.mark.gpu
+@pytest.mark.parametrize(
+    "inp_shape, axes",
+    [((3, 5, 7), [1, 0, 2]), ((4, 6, 8), [2, 1, 0]), ((2, 3, 5, 7), [3, 2, 1, 0]), ((2, 4, 6, 8), [1, 2, 3, 0])],
+)
+def test_the_requested_vendor_transpose_refuses_an_int32_tensor(inp_shape, axes):
+    with pytest.raises(NotImplementedError, match="TENSOR does not support int tensors"):
+        _run_transpose_test(inp_shape=inp_shape, axes=axes, dtype_np=np.int32, dtype_dace=dace.int32)
 
 
 def _build_pure_sdfg(name, inp_shape, axes, dtype):
@@ -215,8 +227,13 @@ def test_a_vendor_transpose_with_beta_folds_onto_the_output():
 if __name__ == "__main__":
     for nptype, dacetype, strtype in (p.values for p in dtype_params):
         test_transpose_pure_3d_jik(nptype, dacetype, strtype)
+    for nptype, dacetype, strtype in (p.values for p in vendor_dtype_params):
         test_transpose_3d_jik(nptype, dacetype, strtype)
         test_transpose_3d_kji(nptype, dacetype, strtype)
         test_transpose_4d_reverse(nptype, dacetype, strtype)
         test_transpose_4d_cyclic(nptype, dacetype, strtype)
+    test_the_requested_vendor_transpose_refuses_an_int32_tensor((3, 5, 7), [1, 0, 2])
+    test_the_requested_vendor_transpose_refuses_an_int32_tensor((4, 6, 8), [2, 1, 0])
+    test_the_requested_vendor_transpose_refuses_an_int32_tensor((2, 3, 5, 7), [3, 2, 1, 0])
+    test_the_requested_vendor_transpose_refuses_an_int32_tensor((2, 4, 6, 8), [1, 2, 3, 0])
     test_a_vendor_transpose_with_beta_folds_onto_the_output()
