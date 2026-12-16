@@ -71,8 +71,10 @@
 
 import ast
 import inspect
+import re
 import sys
 import warnings
+from collections.abc import Mapping
 from functools import lru_cache
 from io import StringIO
 from numbers import Number
@@ -1945,6 +1947,60 @@ def cppunparse(node, expr_semicolon=True, locals=None, defined_symbols=None, dat
         c_operators=c_operators,
     )
     return strio.getvalue().strip()
+
+
+class ConnectorUnparser(CPPUnparser):
+    """The C++ unparser, printing each name of ``accesses`` as the C++ text it maps to."""
+
+    def __init__(self, tree, depth, locals, file, accesses: Mapping[str, str], **kwargs):
+        self.accesses = accesses
+        super().__init__(tree, depth, locals, file, **kwargs)
+
+    def _Name(self, t):
+        if t.id in self.accesses:
+            self.write(self.accesses[t.id])
+        else:
+            super()._Name(t)
+
+
+#: A string or character literal in C++: its text names no connector.
+CPP_LITERAL = r"\"(?:[^\"\\]|\\.)*\"|'(?:[^'\\]|\\.)*'"
+
+
+def tasklet_connector_memlets(
+    state: "dace.SDFGState", tasklet: "dace.nodes.Tasklet"
+) -> tuple[dict[str, dace.Memlet], dict[str, dace.Memlet]]:
+    """The memlets of ``tasklet`` by connector, ``(inputs, outputs)``; empty memlets and unconnected edges are left out."""
+    reads = {e.dst_conn: e.data for e in state.in_edges(tasklet) if e.dst_conn is not None and not e.data.is_empty()}
+    writes = {e.src_conn: e.data for e in state.out_edges(tasklet) if e.src_conn is not None and not e.data.is_empty()}
+    return reads, writes
+
+
+def unparse_tasklet_code(tasklet: "dace.nodes.Tasklet", accesses: Mapping[str, str]) -> list[str]:
+    """The body of ``tasklet`` as C++ lines, each connector in ``accesses`` replaced by the C++ text it maps to.
+
+    A Python body is unparsed with the connectors declared, so none is printed as a new local. A C++ body is
+    already C++: its connectors are replaced outside string and character literals.
+
+    :param tasklet: The tasklet to print.
+    :param accesses: Connector name to the C++ access that stands for it. Other names print as they are.
+    :returns: The non-empty lines of the body.
+    """
+    code = tasklet.code.as_string
+    if tasklet.language is dtypes.Language.Python:
+        connectors = {**tasklet.in_connectors, **tasklet.out_connectors}
+        out = StringIO()
+        ConnectorUnparser(ast.parse(code), 0, CPPLocals(), out, accesses, defined_symbols=connectors)
+        text = out.getvalue()
+    elif tasklet.language is dtypes.Language.CPP:
+        names = "|".join(map(re.escape, sorted(accesses, key=len, reverse=True)))
+        pattern = re.compile(CPP_LITERAL + (r"|\b(" + names + r")\b" if names else ""))
+        text = pattern.sub(lambda m: m.group(0) if m.lastindex is None else accesses[m.group(1)], code)
+    else:
+        raise ValueError(
+            f"Tasklet {tasklet.label} is {tasklet.language.name}: only Python and C++ bodies unparse to C++"
+        )
+    return [line for line in text.splitlines() if line.strip()]
 
 
 def cpp_assignment(target: str, value, defined_symbols=None, data_names=None) -> str:

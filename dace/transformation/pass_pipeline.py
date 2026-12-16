@@ -1,8 +1,9 @@
-# Copyright 2019-2022 ETH Zurich and the DaCe authors. All rights reserved.
+# Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
 """
 API for SDFG analysis and manipulation Passes, as well as Pipelines that contain multiple dependent passes.
 """
 
+import copy
 import inspect
 from collections.abc import Iterable, Iterator
 from dataclasses import dataclass
@@ -120,6 +121,17 @@ class Pass:
         :return: Some object if pass was applied, or None if nothing changed.
         """
         raise NotImplementedError
+
+    def would_change(self, sdfg: SDFG, pipeline_results: dict[str, Any] | None = None) -> bool:
+        """
+        Whether :meth:`apply_pass` would change ``sdfg``. The default applies the pass to a deep copy and leaves
+        ``sdfg`` alone; a pass that can answer without rewriting overrides it. An error ``apply_pass`` raises propagates.
+
+        :param sdfg: The SDFG to ask about.
+        :param pipeline_results: As for :meth:`apply_pass`; ``None`` for an empty dictionary.
+        :return: True if the pass would apply.
+        """
+        return self.apply_pass(copy.deepcopy(sdfg), {} if pipeline_results is None else pipeline_results) is not None
 
     def report(self, pass_retval: Any) -> str | None:
         """

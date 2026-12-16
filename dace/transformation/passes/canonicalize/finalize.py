@@ -4,6 +4,7 @@ once, at codegen) and the storage of transients. ``canonicalize(s); finalize_for
 ``auto_optimize(s)``.
 """
 
+import copy
 from collections.abc import Callable
 
 import sympy
@@ -288,17 +289,21 @@ def canonicalize_set_fast_implementations(
     device: dtypes.DeviceType,
     small_dim: int = SMALL_MATMUL_DIM,
     selects: Callable[[nodes.LibraryNode, SDFGState], bool] | None = None,
+    only: nodes.LibraryNode | None = None,
 ) -> None:
-    """Select every library node's fast implementation (:func:`canonicalize_fast_library_priority`), then the per-node overrides below; a GEMM/MatMul whose every extent is a constant of at most ``small_dim`` takes the inlined ``rowwise`` loop nest."""
+    """Select every library node's fast implementation (:func:`canonicalize_fast_library_priority`), then the per-node overrides below; a GEMM/MatMul whose every extent is a constant of at most ``small_dim`` takes the inlined ``rowwise`` loop nest. ``only`` restricts the selection to that one node."""
     if device == dtypes.DeviceType.GPU and selects is None:
         canonicalize_set_fast_implementations(
-            sdfg, dtypes.DeviceType.CPU, small_dim, lambda node, state: libnode_on_host(node, state, sdfg)
+            sdfg, dtypes.DeviceType.CPU, small_dim, lambda node, state: libnode_on_host(node, state, sdfg), only
         )
 
         def on_device(node: nodes.LibraryNode, state: SDFGState) -> bool:
             return not libnode_on_host(node, state, sdfg)
 
         selects = on_device
+    if only is not None:
+        chosen = selects
+        selects = lambda node, state: node is only and (chosen is None or chosen(node, state))  # noqa: E731
     set_fast_implementations(
         sdfg, device, blocklist=["MKL"], find_fast_library_fn=canonicalize_fast_library_priority, selects=selects
     )
@@ -309,6 +314,17 @@ def canonicalize_set_fast_implementations(
         if not isinstance(node, nodes.LibraryNode) or selects is not None and not selects(node, state):
             continue
         select_implementation(node, state, sdfg, device, small_dim, gpu_priority, has_libxsmm)
+
+
+def choose_fast_implementation(node: nodes.LibraryNode, state: SDFGState, device: dtypes.DeviceType) -> str:
+    """The implementation :func:`canonicalize_set_fast_implementations` gives ``node`` for ``device``, worked out on a
+    copy of the whole SDFG: ``node`` and its program stay untouched, and the copy costs as much as the program is large."""
+    memo: dict[int, object] = {}
+    twin = copy.deepcopy(state.sdfg.root_sdfg, memo)
+    twin_node = memo[id(node)]
+    assert isinstance(twin_node, nodes.LibraryNode)
+    canonicalize_set_fast_implementations(twin, device, only=twin_node)
+    return twin_node.implementation or twin_node.default_implementation
 
 
 def select_implementation(

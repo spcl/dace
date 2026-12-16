@@ -1,8 +1,9 @@
-# Copyright 2019-2023 ETH Zurich and the DaCe authors. All rights reserved.
+# Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
 import numpy as np
 import pytest
 
 import dace
+from dace.codegen.cppunparse import tasklet_connector_memlets, unparse_tasklet_code
 
 
 def test_integer_power():
@@ -212,6 +213,42 @@ c = dace.complex64(product.imag + row[0].real, product.real)
     assert np.allclose(c, product.imag + b[0].real + 1j * product.real)
 
 
+def one_tasklet_sdfg(language: dace.Language, code: str) -> tuple[dace.SDFG, dace.SDFGState, dace.nodes.Tasklet]:
+    sdfg = dace.SDFG("unparse_accesses_" + language.name.lower())
+    sdfg.add_array("A", [8], dace.float64)
+    sdfg.add_array("B", [8], dace.float64)
+    state = sdfg.add_state()
+    tasklet = state.add_tasklet("t", {"a"}, {"b"}, code, language=language)
+    state.add_edge(state.add_read("A"), None, tasklet, "a", dace.Memlet("A[3]"))
+    state.add_edge(tasklet, "b", state.add_write("B"), None, dace.Memlet("B[2]"))
+    return sdfg, state, tasklet
+
+
+def test_tasklet_connector_memlets_map_each_connector_to_its_memlet():
+    sdfg, state, tasklet = one_tasklet_sdfg(dace.Language.Python, "b = a + 1")
+    reads, writes = tasklet_connector_memlets(state, tasklet)
+    assert list(reads) == ["a"] and reads["a"].data == "A"
+    assert list(writes) == ["b"] and writes["b"].data == "B"
+
+
+def test_unparse_python_tasklet_with_accesses():
+    sdfg, state, tasklet = one_tasklet_sdfg(dace.Language.Python, "b = a * 2.0 + abs(a)")
+    lines = unparse_tasklet_code(tasklet, {"a": "A[3]", "b": "B[2]"})
+    assert lines == ["B[2] = ((A[3] * 2.0) + abs(A[3]));"]
+
+
+def test_unparse_cpp_tasklet_keeps_literals():
+    sdfg, state, tasklet = one_tasklet_sdfg(dace.Language.CPP, "b = a; printf(\"a %d\", 1); char c = 'a';")
+    (line,) = unparse_tasklet_code(tasklet, {"a": "A[3]", "b": "B[2]"})
+    assert line == "B[2] = A[3]; printf(\"a %d\", 1); char c = 'a';"
+
+
+def test_unparse_refuses_other_languages():
+    sdfg, state, tasklet = one_tasklet_sdfg(dace.Language.MLIR, "b = a")
+    with pytest.raises(ValueError, match="only Python and C"):
+        unparse_tasklet_code(tasklet, {})
+
+
 if __name__ == "__main__":
     test_integer_power()
     test_integer_power_constant()
@@ -220,3 +257,7 @@ if __name__ == "__main__":
     test_tasklets_with_same_local_name()
     test_a_method_called_on_an_expression()
     test_complex_parts()
+    test_tasklet_connector_memlets_map_each_connector_to_its_memlet()
+    test_unparse_python_tasklet_with_accesses()
+    test_unparse_cpp_tasklet_keeps_literals()
+    test_unparse_refuses_other_languages()
