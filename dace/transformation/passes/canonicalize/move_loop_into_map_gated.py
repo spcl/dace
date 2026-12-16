@@ -196,7 +196,7 @@ class MoveLoopIntoMapGated(ppl.Pass):
                     refused.add(loop)
                     continue
                 for block in placed:
-                    changed_states.extend([block] if isinstance(block, SDFGState) else block.all_states())
+                    changed_states.extend([block] if isinstance(block, SDFGState) else block.states())
                 applied += 1
                 changed = True
                 refused -= around
