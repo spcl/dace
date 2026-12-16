@@ -115,7 +115,6 @@ from dace.symbolic import as_basic
 from dace.transformation import transformation
 from dace.transformation.passes.analysis import loop_analysis
 from dace.transformation.passes.analysis.owner_axes import injective_scatter_params, owned_by_iteration
-from dace.transformation.passes.canonicalize.supply_num_threads import DTYPE as NUM_THREADS_DTYPE
 from dace.transformation.passes.cpu_specialization.hoist_parallel_region import (
     WORKSHARED,
     HoistParallelRegion,
@@ -127,6 +126,7 @@ from dace.transformation.passes.cpu_specialization.hoist_parallel_region import 
 from dace.transformation.passes.cpu_specialization.interchange_loops_into_lane_maps import iterator_indexes
 from dace.transformation.passes.cpu_specialization.machine import MAX_TILE, MIN_TILE, topology
 from dace.transformation.passes.cpu_specialization.range_privatize_scatter_reductions import RANGE_PRIVATIZABLE_OPS
+from dace.transformation.passes.cpu_specialization.supply_num_threads import DTYPE as NUM_THREADS_DTYPE
 
 #: Parameter name of the tile loop. One name, so the reshape can find the map it just made.
 TILE_PARAM = "__dace_tile"

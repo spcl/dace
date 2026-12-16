@@ -1,8 +1,7 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
-"""Collapse a no-op cast tasklet ``x = cast(y)`` into a plain assignment ``x = y``."""
+"""Collapse a no-op cast tasklet ``x = cast(y)`` into a plain assignment ``x = y`` (run by ``EliminateTrivialTasklets``)."""
 
 import ast
-from typing import Any
 
 from dace import SDFG, dtypes
 from dace.frontend.python import astutils
@@ -10,8 +9,6 @@ from dace.optionals import required
 from dace.properties import CodeBlock
 from dace.sdfg import nodes
 from dace.sdfg.state import SDFGState
-from dace.transformation import pass_pipeline as ppl
-from dace.transformation import transformation
 from dace.transformation.passes.analysis import scopes
 
 
@@ -97,62 +94,49 @@ def source_dtype(
     return resolver.resolve_dtype_or_undetermined(in_name, sdfg, state, tasklet)
 
 
-@transformation.explicit_cf_compatible
-class CollapseNoOpCast(ppl.Pass):
-    """Rewrite a no-op cast tasklet ``x = cast(y)`` into the plain assignment ``x = y`` -- only when ``y`` is a non-constant data/symbol reference and source, destination and cast-target dtype all coincide (the cast is identity and the store is exact)."""
-
-    CATEGORY: str = "Canonicalization"
-
-    def modifies(self) -> ppl.Modifies:
-        return ppl.Modifies.Tasklets
-
-    def should_reapply(self, modified: ppl.Modifies) -> bool:
-        return False
-
-    def apply_pass(self, sdfg: SDFG, _pipeline_results: dict[str, Any]) -> int | None:
-        casts = string_to_typeclass()
-        # ONE resolver for the whole run: the pass rewrites tasklet CODE only, so no scope or
-        # declaration it caches ever goes stale and nothing has to be invalidated.
-        resolver = scopes.ScopedSymbolResolver()
-        count = 0
-        for nsdfg in sdfg.all_sdfgs_recursive():
-            for state in nsdfg.states():
-                for tasklet in [n for n in state.nodes() if isinstance(n, nodes.Tasklet)]:
-                    candidate = noop_cast_candidate(tasklet.code, casts)
-                    if candidate is None:
-                        count += self.collapse_identity_product(state, tasklet, nsdfg, resolver)
-                        continue
-                    target_conn, arg, cast_dtype = candidate
-                    dst_dtype = destination_dtype(state, tasklet, target_conn, nsdfg, resolver)
-                    src_dtype = source_dtype(state, tasklet, base_name(arg), nsdfg, resolver)
-                    # An undeterminable end of the cast is not a mismatch and not a match: nothing is known, so nothing
-                    # is rewritten.
-                    if src_dtype is scopes.UNDETERMINED or dst_dtype is scopes.UNDETERMINED:
-                        continue
-                    # A genuine no-op: the cast is identity (source already the target dtype) AND the destination has
-                    # that same dtype (guard (b)).
-                    if src_dtype != cast_dtype or dst_dtype != cast_dtype:
-                        continue
-                    tasklet.code = CodeBlock(f"{target_conn} = {required(astutils.unparse(arg)).strip()}")
-                    count += 1
-        return count or None
-
-    def collapse_identity_product(
-        self, state: SDFGState, tasklet: nodes.Tasklet, sdfg: SDFG, resolver: scopes.ScopedSymbolResolver
-    ) -> int:
-        """Rewrite an exact ``x = 1 * y`` tasklet to ``x = y``; returns 1 if rewritten, else 0."""
-        candidate = identity_product_candidate(tasklet.code)
-        if candidate is None:
-            return 0
-        target_conn, arg, literal = candidate
-        dst_dtype = destination_dtype(state, tasklet, target_conn, sdfg, resolver)
-        src_dtype = source_dtype(state, tasklet, base_name(arg), sdfg, resolver)
-        if src_dtype is scopes.UNDETERMINED or dst_dtype is scopes.UNDETERMINED:
-            return 0
-        if src_dtype != dst_dtype or not product_is_exact(literal, dst_dtype):
-            return 0
-        tasklet.code = CodeBlock(f"{target_conn} = {required(astutils.unparse(arg)).strip()}")
-        return 1
+def collapse_identity_product(
+    state: SDFGState, tasklet: nodes.Tasklet, sdfg: SDFG, resolver: scopes.ScopedSymbolResolver
+) -> int:
+    """Rewrite an exact ``x = 1 * y`` tasklet to ``x = y``; returns 1 if rewritten, else 0."""
+    candidate = identity_product_candidate(tasklet.code)
+    if candidate is None:
+        return 0
+    target_conn, arg, literal = candidate
+    dst_dtype = destination_dtype(state, tasklet, target_conn, sdfg, resolver)
+    src_dtype = source_dtype(state, tasklet, base_name(arg), sdfg, resolver)
+    if src_dtype is scopes.UNDETERMINED or dst_dtype is scopes.UNDETERMINED:
+        return 0
+    if src_dtype != dst_dtype or not product_is_exact(literal, dst_dtype):
+        return 0
+    tasklet.code = CodeBlock(f"{target_conn} = {required(astutils.unparse(arg)).strip()}")
+    return 1
 
 
-__all__ = ["CollapseNoOpCast"]
+def collapse_noop_casts(sdfg: SDFG) -> int:
+    """Rewrite every no-op cast tasklet ``x = cast(y)`` and exact ``x = 1 * y`` into the copy ``x = y``.
+
+    Only when ``y`` is a non-constant data/symbol reference and source, destination and cast-target dtype all coincide
+    (the cast is identity and the store is exact). Returns the number of rewritten tasklets.
+    """
+    casts = string_to_typeclass()
+    # One resolver for the whole run: only tasklet code changes, so no cached scope or declaration goes stale.
+    resolver = scopes.ScopedSymbolResolver()
+    count = 0
+    for nsdfg in sdfg.all_sdfgs_recursive():
+        for state in nsdfg.states():
+            for tasklet in [n for n in state.nodes() if isinstance(n, nodes.Tasklet)]:
+                candidate = noop_cast_candidate(tasklet.code, casts)
+                if candidate is None:
+                    count += collapse_identity_product(state, tasklet, nsdfg, resolver)
+                    continue
+                target_conn, arg, cast_dtype = candidate
+                dst_dtype = destination_dtype(state, tasklet, target_conn, nsdfg, resolver)
+                src_dtype = source_dtype(state, tasklet, base_name(arg), nsdfg, resolver)
+                # An undeterminable end of the cast is neither a match nor a mismatch: nothing is rewritten.
+                if src_dtype is scopes.UNDETERMINED or dst_dtype is scopes.UNDETERMINED:
+                    continue
+                if src_dtype != cast_dtype or dst_dtype != cast_dtype:
+                    continue
+                tasklet.code = CodeBlock(f"{target_conn} = {required(astutils.unparse(arg)).strip()}")
+                count += 1
+    return count

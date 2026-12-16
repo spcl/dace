@@ -18,7 +18,7 @@ import pytest
 import dace
 from dace import dtypes, symbolic
 from dace.codegen.targets import framecode
-from dace.transformation.passes.canonicalize.supply_num_threads import DTYPE, SupplyNumThreads
+from dace.transformation.passes.cpu_specialization.supply_num_threads import DTYPE, SupplyNumThreads
 
 N = dace.symbol("N", dtype=dace.int64)
 NT = symbolic.pystr_to_symbolic(symbolic.NUM_THREADS_SYMBOL)

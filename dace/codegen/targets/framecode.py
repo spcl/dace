@@ -35,7 +35,7 @@ from dace.sdfg.type_inference import infer_expr_type, infer_iteration_symbol_typ
 from dace.sdfg.validation import validate_declared_symbols
 from dace.transformation.passes.analysis import loop_analysis
 from dace.transformation.passes.analysis.scopes import AccessInstances, AllocationScopes, CodegenAnalysisPipeline
-from dace.transformation.passes.canonicalize import supply_num_threads
+from dace.transformation.passes.cpu_specialization import supply_num_threads
 from dace.transformation.passes.persistent_transients import reassigned_symbols
 
 #: Scalar constants of these types are written as ``constexpr float``: their vendor types have no constexpr

@@ -78,8 +78,8 @@ from dace.transformation.passes.canonicalize.libnode_parallelism import (
     libnode_reads_data_segment,
     serial_on_loop_reentry,
 )
-from dace.transformation.passes.canonicalize.supply_num_threads import SupplyNumThreads
 from dace.transformation.passes.cpu_specialization.machine import ITERATIONS_PER_THREAD, topology
+from dace.transformation.passes.cpu_specialization.supply_num_threads import SupplyNumThreads
 from dace.transformation.passes.loop_specialization import version_block
 from dace.transformation.passes.minimize_access_strides import (
     UndecidableStride,

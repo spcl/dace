@@ -1,5 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
-"""Remove every copy tasklet ``TrivialTaskletElimination`` accepts, in one traversal."""
+"""Collapse no-op casts to copies, then remove every copy tasklet ``TrivialTaskletElimination`` accepts."""
 
 from collections.abc import Iterator
 from typing import Any
@@ -10,6 +10,7 @@ from dace.sdfg.state import SDFGState
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation import transformation
 from dace.transformation.dataflow.trivial_tasklet_elimination import TrivialTaskletElimination
+from dace.transformation.passes.canonicalize.collapse_noop_cast import collapse_noop_casts
 from dace.transformation.passes.canonicalize.normalization.revert_nonreduction_wcr import Binding, apply_at_candidates
 
 
@@ -54,12 +55,13 @@ def trivial_tasklet_candidates(state: SDFGState) -> Iterator[tuple[int, Binding]
 
 @transformation.explicit_cf_compatible
 class EliminateTrivialTasklets(ppl.Pass):
-    """Apply ``TrivialTaskletElimination`` at every copy tasklet it accepts, to a fixpoint."""
+    """Collapse no-op cast tasklets to copies, then apply ``TrivialTaskletElimination`` at every copy tasklet it
+    accepts, to a fixpoint."""
 
     CATEGORY: str = "Canonicalization"
 
     def modifies(self) -> ppl.Modifies:
-        return ppl.Modifies.Nodes | ppl.Modifies.Edges | ppl.Modifies.Memlets
+        return ppl.Modifies.Nodes | ppl.Modifies.Edges | ppl.Modifies.Memlets | ppl.Modifies.Tasklets
 
     def should_reapply(self, modified: ppl.Modifies) -> bool:
         return False
@@ -68,5 +70,6 @@ class EliminateTrivialTasklets(ppl.Pass):
         return []
 
     def apply_pass(self, sdfg: SDFG, _pipeline_results: dict[str, Any]) -> int | None:
-        """Eliminate every trivial copy tasklet in ``sdfg`` and its nested SDFGs."""
-        return apply_at_candidates(sdfg, TrivialTaskletElimination, trivial_tasklet_candidates) or None
+        """Collapse no-op casts and eliminate every trivial copy tasklet in ``sdfg`` and its nested SDFGs."""
+        collapsed = collapse_noop_casts(sdfg)
+        return (collapsed + apply_at_candidates(sdfg, TrivialTaskletElimination, trivial_tasklet_candidates)) or None

@@ -21,7 +21,7 @@ def symbol_dtype(sdfg: SDFG) -> dtypes.typeclass:
 class SupplyNumThreads(ppl.Pass):
     """Declare ``__dace_num_threads`` on the top-level SDFG."""
 
-    CATEGORY: str = "Canonicalization"
+    CATEGORY: str = "Optimization Preparation"
 
     def modifies(self) -> ppl.Modifies:
         return ppl.Modifies.Symbols

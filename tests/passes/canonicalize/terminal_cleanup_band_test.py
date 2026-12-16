@@ -17,7 +17,7 @@ The reclaimers, as one fixpoint pipeline:
   is impossible while the source still has another reader), and the mirrored ``RedundantSecondArray``
   is unsafe to run bare.
 
-Then the state-machine tidy-up -- ``_inline_single_state`` + ``_structural_cleanup`` plus
+Then the state-machine tidy-up -- ``_inline_single_state`` + ``StructuralCleanup`` plus
 ``PruneEmptyConditionalBranches``, which splice out the scaffolding earlier stages leave behind,
 such as the empty ``else`` arm ``LoopToScan`` leaves when it splits a masked scan.
 
@@ -93,9 +93,8 @@ def _is_reclaim_stage(unit: ppl.Pass) -> bool:
     return ArrayElimination.__name__ in unit._pass_names
 
 
-#: Unit types of :func:`_structural_cleanup`, taken from the helper itself rather than transcribed:
-#: the A/B below has to skip exactly the cleanup, and a transcribed list goes stale silently.
-CLEANUP_TYPES = frozenset(type(p).__name__ for label, p in canon_pipeline.structural_cleanup("probe"))
+#: Unit type of the structural cleanup the A/B below has to skip.
+CLEANUP_TYPES = frozenset({canon_pipeline.StructuralCleanup.__name__})
 
 
 def _members(unit: ppl.Pass) -> list[ppl.Pass]:
@@ -154,7 +153,7 @@ def _cleanup_slots() -> list[int]:
     stages = canon_pipeline.build_stages()
     start = _band_start()
     names = [type(p).__name__ for label, p in stages]
-    want = [type(p).__name__ for label, p in canon_pipeline.structural_cleanup("probe")]
+    want = [canon_pipeline.StructuralCleanup.__name__]
     # The FIRST full occurrence of the helper after the reclaimers -- matched as a run, not by
     # membership: the recipe's tail holds further symbol passes of the same types, and picking
     # those up would make the A/B skip work that is not cleanup at all.

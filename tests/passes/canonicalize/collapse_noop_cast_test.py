@@ -1,5 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
-"""Unit tests for :class:`CollapseNoOpCast`.
+"""Unit tests for :func:`collapse_noop_casts`.
 
 The pass rewrites a no-op cast tasklet ``x = cast(y)`` into the plain assignment
 ``x = y`` when -- and only when -- the cast is genuine noise: ``y`` is a data/symbol
@@ -18,7 +18,7 @@ import dace
 from dace import subsets, symbolic
 from dace.sdfg import nodes
 from dace.transformation.dataflow.trivial_tasklet_elimination import TrivialTaskletElimination
-from dace.transformation.passes.canonicalize.collapse_noop_cast import CollapseNoOpCast
+from dace.transformation.passes.canonicalize.collapse_noop_cast import collapse_noop_casts
 
 
 def build_cast_sdfg(src_ty, dst_ty, body):
@@ -44,7 +44,7 @@ def test_noop_cast_collapsed():
     # dace.<type>(...) spelling that _datatype_converter emits, source == dest == target.
     sdfg, _, tasklet = build_cast_sdfg(dace.float64, dace.float64, "out = dace.float64(inp)")
     assert tasklet.code.as_string == "out = dace.float64(inp)"  # pre-state: the cast is present (RED baseline)
-    count = CollapseNoOpCast().apply_pass(sdfg, {})
+    count = collapse_noop_casts(sdfg)
     assert count == 1
     assert tasklet.code.as_string == "out = inp"
 
@@ -52,7 +52,7 @@ def test_noop_cast_collapsed():
 def test_bare_spelling_collapsed():
     # The bare ``int64(...)`` spelling the Fortran frontend / sympy printer produce.
     sdfg, _, tasklet = build_cast_sdfg(dace.int64, dace.int64, "out = int64(inp)")
-    assert CollapseNoOpCast().apply_pass(sdfg, {}) == 1
+    assert collapse_noop_casts(sdfg) == 1
     assert tasklet.code.as_string == "out = inp"
 
 
@@ -65,28 +65,28 @@ def test_subscript_argument_collapsed():
     tasklet = st.add_tasklet("cast", {"inp"}, {"out"}, "out = dace.float32(inp)")
     st.add_edge(a, None, tasklet, "inp", dace.Memlet("a[1]"))
     st.add_edge(tasklet, "out", b, None, dace.Memlet("b[0]"))
-    assert CollapseNoOpCast().apply_pass(sdfg, {}) == 1
+    assert collapse_noop_casts(sdfg) == 1
     assert tasklet.code.as_string == "out = inp"
 
 
 def test_genuine_cast_kept():
     # float32 -> float64 is a real conversion: source dtype != target, so it must survive.
     sdfg, _, tasklet = build_cast_sdfg(dace.float32, dace.float64, "out = dace.float64(inp)")
-    assert CollapseNoOpCast().apply_pass(sdfg, {}) is None
+    assert collapse_noop_casts(sdfg) == 0
     assert tasklet.code.as_string == "out = dace.float64(inp)"
 
 
 def test_typed_constant_kept():
     # ``float64(2.0)`` is a typed constant, not a no-op cast of a variable -- leave it.
     sdfg, _, tasklet = build_cast_sdfg(dace.float64, dace.float64, "out = dace.float64(2.0)")
-    assert CollapseNoOpCast().apply_pass(sdfg, {}) is None
+    assert collapse_noop_casts(sdfg) == 0
     assert tasklet.code.as_string == "out = dace.float64(2.0)"
 
 
 def test_non_cast_tasklet_untouched():
     sdfg, _, tasklet = build_cast_sdfg(dace.float64, dace.float64, "out = inp * 2.0")
     before = tasklet.code.as_string
-    assert CollapseNoOpCast().apply_pass(sdfg, {}) is None
+    assert collapse_noop_casts(sdfg) == 0
     assert tasklet.code.as_string == before
 
 
@@ -117,7 +117,7 @@ def test_program_noop_astype_collapsed_and_correct():
     sdfg = noop_astype_prog.to_sdfg(simplify=False)
     # The frontend emits a no-op cast tasklet ``__out = dace.float64(__inp)``.
     assert any("dace.float64" in body for body in cast_tasklet_bodies(sdfg))
-    assert CollapseNoOpCast().apply_pass(sdfg, {}) == 1
+    assert collapse_noop_casts(sdfg) == 1
     assert not any("dace.float64" in body for body in cast_tasklet_bodies(sdfg))
 
     a = rng.random(8).astype(np.float64)
@@ -129,7 +129,7 @@ def test_program_noop_astype_collapsed_and_correct():
 def test_program_genuine_astype_kept_and_correct():
     rng = np.random.default_rng(42)
     sdfg = genuine_astype_prog.to_sdfg(simplify=False)
-    assert CollapseNoOpCast().apply_pass(sdfg, {}) is None
+    assert collapse_noop_casts(sdfg) == 0
     assert any("dace.float64" in body for body in cast_tasklet_bodies(sdfg))
 
     a = (rng.random(8) * 1e8).astype(np.float32)
@@ -145,7 +145,7 @@ def test_program_genuine_astype_kept_and_correct():
 def test_collapsed_noop_then_eliminated():
     """A no-op cast collapses to ``out = inp`` and is then legitimately eliminated."""
     sdfg, _, _ = build_cast_sdfg(dace.float64, dace.float64, "out = dace.float64(inp)")
-    assert CollapseNoOpCast().apply_pass(sdfg, {}) == 1
+    assert collapse_noop_casts(sdfg) == 1
     assert sdfg.apply_transformations_repeated(TrivialTaskletElimination) == 1
     assert not any(isinstance(n, nodes.Tasklet) for st in sdfg.states() for n in st.nodes())
 
@@ -153,7 +153,7 @@ def test_collapsed_noop_then_eliminated():
 def test_genuine_cast_survives_both_passes():
     """A real float32 -> float64 cast is refused by both passes -- never dropped."""
     sdfg, _, tasklet = build_cast_sdfg(dace.float32, dace.float64, "out = dace.float64(inp)")
-    assert CollapseNoOpCast().apply_pass(sdfg, {}) is None
+    assert collapse_noop_casts(sdfg) == 0
     assert sdfg.apply_transformations_repeated(TrivialTaskletElimination) == 0
     assert tasklet.code.as_string == "out = dace.float64(inp)"
 
@@ -162,8 +162,8 @@ def test_idempotent():
     """Re-running must be a no-op: the pass leads the canonicalize ``clean`` block, which is
     expected to reach a fixed point, so the rewritten ``out = inp`` must not re-match."""
     sdfg, _, tasklet = build_cast_sdfg(dace.float64, dace.float64, "out = dace.float64(inp)")
-    assert CollapseNoOpCast().apply_pass(sdfg, {}) == 1
-    assert CollapseNoOpCast().apply_pass(sdfg, {}) is None
+    assert collapse_noop_casts(sdfg) == 1
+    assert collapse_noop_casts(sdfg) == 0
     assert tasklet.code.as_string == "out = inp"
 
 
@@ -197,7 +197,7 @@ def build_map_param_cast_sdfg(ndrange, out_ty, body):
 def test_cast_of_a_sugared_map_parameter_to_its_own_width_is_collapsed():
     """``for i in 0:N`` carries the int32 parameter its bounds infer, so ``int32(i)`` into an int32 slot is noise."""
     sdfg, tasklet = build_map_param_cast_sdfg({"i": "0:N"}, dace.int32, "out = int32(i)")
-    assert CollapseNoOpCast().apply_pass(sdfg, {}) == 1
+    assert collapse_noop_casts(sdfg) == 1
     assert tasklet.code.as_string == "out = i"
 
 
@@ -209,7 +209,7 @@ def test_cast_of_a_32_bit_map_parameter_to_64_bits_is_a_real_widening_and_is_kep
         dace.int64,
         "out = int64(i)",
     )
-    assert CollapseNoOpCast().apply_pass(sdfg, {}) is None
+    assert collapse_noop_casts(sdfg) == 0
     assert tasklet.code.as_string == "out = int64(i)"
 
 
@@ -221,7 +221,7 @@ def test_cast_of_a_32_bit_map_parameter_to_its_own_width_is_collapsed():
         dace.int32,
         "out = int32(i)",
     )
-    assert CollapseNoOpCast().apply_pass(sdfg, {}) == 1
+    assert collapse_noop_casts(sdfg) == 1
     assert tasklet.code.as_string == "out = i"
 
 
@@ -230,19 +230,19 @@ def test_a_cast_of_an_undeclared_name_is_left_alone():
     default width for the source would make this look like a no-op and collapse it. An
     undeterminable width is reported by refusing to rewrite, never by defaulting to one."""
     sdfg, _, tasklet = build_cast_sdfg(dace.int64, dace.int64, "out = int64(ghost)")
-    assert CollapseNoOpCast().apply_pass(sdfg, {}) is None
+    assert collapse_noop_casts(sdfg) == 0
     assert tasklet.code.as_string == "out = int64(ghost)"
 
 
 def test_float_product_with_one_collapsed():
     sdfg, _, tasklet = build_cast_sdfg(dace.float64, dace.float64, "out = (1.0 * inp)")
-    assert CollapseNoOpCast().apply_pass(sdfg, {}) == 1
+    assert collapse_noop_casts(sdfg) == 1
     assert tasklet.code.as_string == "out = inp"
 
 
 def test_float32_product_with_integer_one_on_the_right_collapsed():
     sdfg, _, tasklet = build_cast_sdfg(dace.float32, dace.float32, "out = inp * 1")
-    assert CollapseNoOpCast().apply_pass(sdfg, {}) == 1
+    assert collapse_noop_casts(sdfg) == 1
     assert tasklet.code.as_string == "out = inp"
 
 
@@ -250,20 +250,20 @@ def test_integer_product_with_float_one_kept():
     """``1.0 * i`` rounds an int64 through a double: not exact above 2**53."""
     sdfg, _, tasklet = build_cast_sdfg(dace.int64, dace.int64, "out = 1.0 * inp")
     before = tasklet.code.as_string
-    assert CollapseNoOpCast().apply_pass(sdfg, {}) is None
+    assert collapse_noop_casts(sdfg) == 0
     assert tasklet.code.as_string == before
 
 
 def test_widening_product_with_one_kept():
     sdfg, _, tasklet = build_cast_sdfg(dace.float32, dace.float64, "out = 1.0 * inp")
     before = tasklet.code.as_string
-    assert CollapseNoOpCast().apply_pass(sdfg, {}) is None
+    assert collapse_noop_casts(sdfg) == 0
     assert tasklet.code.as_string == before
 
 
 def test_product_with_other_constant_kept():
     sdfg, _, tasklet = build_cast_sdfg(dace.float64, dace.float64, "out = 1.5 * inp")
-    assert CollapseNoOpCast().apply_pass(sdfg, {}) is None
+    assert collapse_noop_casts(sdfg) == 0
 
 
 @dace.program
@@ -278,7 +278,7 @@ def cast_or_product_bodies(sdfg):
 def test_program_product_with_one_becomes_an_assignment():
     """The collapsed product is a plain assignment and computes the same values."""
     sdfg = scale_by_one_prog.to_sdfg(simplify=False)
-    assert CollapseNoOpCast().apply_pass(sdfg, {}) == 1
+    assert collapse_noop_casts(sdfg) == 1
     assert not any("*" in body for body in cast_or_product_bodies(sdfg))
     a = np.random.default_rng(3).random(8)
     b = np.zeros(8)

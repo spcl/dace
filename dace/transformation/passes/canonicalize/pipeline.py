@@ -31,7 +31,6 @@ from dace.transformation.passes.assignment_and_copy_kernel_to_memset_and_memcpy 
 )
 from dace.transformation.passes.break_anti_dependence import BreakAntiDependence
 from dace.transformation.passes.canonicalize import options
-from dace.transformation.passes.canonicalize.collapse_noop_cast import CollapseNoOpCast
 from dace.transformation.passes.canonicalize.dead_stores import EliminateDeadStores
 from dace.transformation.passes.canonicalize.eliminate_trivial_tasklets import EliminateTrivialTasklets
 from dace.transformation.passes.canonicalize.empty_state_elimination import EmptyStateElimination
@@ -79,7 +78,6 @@ from dace.transformation.passes.canonicalize.reroll_unrolled_loops import Reroll
 from dace.transformation.passes.canonicalize.route_ordering_through_data import RouteOrderingThroughData
 from dace.transformation.passes.canonicalize.shrink_map_local_transients import ShrinkMapLocalTransients
 from dace.transformation.passes.canonicalize.split_local_transients import SplitLocalTransients
-from dace.transformation.passes.canonicalize.supply_num_threads import SupplyNumThreads
 from dace.transformation.passes.canonicalize.symbol_dedup import SymbolDedup
 from dace.transformation.passes.canonicalize.symmetrize import LiftSymmetrize
 from dace.transformation.passes.canonicalize.untile_loops import UntileMaps
@@ -150,11 +148,6 @@ def disable_openmp_sections(sdfg: SDFG) -> None:
     """Opt ``sdfg`` and every nested SDFG out of ``#pragma omp parallel sections``."""
     for nested in sdfg.all_sdfgs_recursive():
         nested.openmp_sections = False
-
-
-def structural_cleanup(label: str) -> list[tuple[str, ppl.Pass]]:
-    """Tidy symbols, then the state machine, between phases; never ``SimplifyPass`` mid-pipeline."""
-    return [(label, StructuralCleanup())]
 
 
 @properties.make_properties
@@ -241,7 +234,8 @@ class DeadStateEliminationEverywhere(ppl.Pass):
 @properties.make_properties
 @transformation.explicit_cf_compatible
 class StructuralCleanup(ppl.Pass):
-    """The between-phase structural cleanup, as ONE unit."""
+    """The between-phase structural cleanup, as ONE unit: tidy symbols, then the state machine; never
+    ``SimplifyPass`` mid-pipeline."""
 
     CATEGORY: str = "Canonicalization"
 
@@ -288,8 +282,7 @@ class StructuralCleanup(ppl.Pass):
 
 def run_structural_cleanup(sdfg: SDFG) -> None:
     """Apply the between-phase structural cleanup once, to a finished SDFG."""
-    for label, unit in structural_cleanup("structural_cleanup"):
-        unit.apply_pass(sdfg, {})
+    StructuralCleanup().apply_pass(sdfg, {})
 
 
 def _inline_single_state(label: str) -> list[tuple[str, ppl.Pass]]:
@@ -499,10 +492,8 @@ def ingest(target: str) -> Stages:
         (INGEST, RemoveViews()),
         (INGEST, EliminateTrivialTasklets()),
         (INGEST, ForwardValues(scopes=False)),
-        (INGEST, CollapseNoOpCast()),
         (INGEST, NormalizeNegativeStride()),
         (INGEST, ContinueToCondition()),
-        (INGEST, SupplyNumThreads()),
         # Pure maps from the start so normalization sees maps, not opaque library nodes.
         (INGEST, ExpandIndexRemaps()),
         (INGEST, SimplifyPass(pass_options=CANON_SIMPLIFY_OPTIONS)),
