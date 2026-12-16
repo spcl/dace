@@ -8,7 +8,7 @@ import dace
 # Create an empty SDFG
 sdfg = dace.SDFG("jagged")
 
-# Symbols (declared positive so symbolic analysis can simplify bounds better):
+# Symbols:
 num_arrays = dace.symbol("num_arrays", positive=True)  # Number of arrays
 L = dace.symbol("L", positive=True)  # Total length
 
