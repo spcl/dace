@@ -200,6 +200,16 @@ def test_bfloat16_cast_converter_to_sdfg():
     assert sdfg.arrays["b"].dtype == dace.bfloat16
 
 
+# Reproducer: max_value and min_value raised "Unsupported type" for the ml_dtypes floats.
+@pytest.mark.parametrize(
+    "tc,largest",
+    [(dace.bfloat16, 3.3895313892515355e38), (dace.float8_e4m3fn, 448.0), (dace.float8_e5m2, 57344.0)],
+)
+def test_the_low_precision_floats_have_a_finite_range(tc, largest):
+    assert float(dtypes.max_value(tc)) == largest
+    assert float(dtypes.min_value(tc)) == -largest
+
+
 if __name__ == "__main__":
     for args in LOWP:
         test_typeclass_registered(*args)
@@ -209,4 +219,7 @@ if __name__ == "__main__":
     test_openmp_reduction_bf16()
     test_lowp_array_declaration_and_to_sdfg()
     test_bfloat16_cast_converter_to_sdfg()
+    test_the_low_precision_floats_have_a_finite_range(dace.bfloat16, 3.3895313892515355e38)
+    test_the_low_precision_floats_have_a_finite_range(dace.float8_e4m3fn, 448.0)
+    test_the_low_precision_floats_have_a_finite_range(dace.float8_e5m2, 57344.0)
     print("fp8/bf16 dtype tests passed")
