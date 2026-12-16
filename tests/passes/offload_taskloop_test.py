@@ -683,10 +683,10 @@ def test_a_block_maps_body_splits_into_kernels_over_blocks_and_columns_without_t
     assert not map_schedules(sdfg, "scale") and not map_schedules(sdfg, "shift"), "collapsed into the block kernels"
 
 
-def test_taskloop_maps_finds_the_launchers_of_a_whole_tree():
-    sdfg = blocked_nest()
-    labels = {entry.map.label for entry in taskloop_maps(sdfg)}
-    assert labels == {"nblks"}
+def test_taskloop_maps_leaves_a_block_map_without_a_library_call_on_the_device():
+    """Only a device-wide library call makes a map a taskloop: the block map over kernels stays the kernel, and
+    fission splits its body (the test above)."""
+    assert not taskloop_maps(blocked_nest())
 
 
 @pytest.mark.gpu
@@ -1144,7 +1144,7 @@ if __name__ == "__main__":
     test_a_run_of_single_element_states_beside_inner_reduces_is_one_kernel()
     test_a_fill_does_not_make_its_parent_a_taskloop()
     test_a_block_maps_body_splits_into_kernels_over_blocks_and_columns_without_the_heuristics()
-    test_taskloop_maps_finds_the_launchers_of_a_whole_tree()
+    test_taskloop_maps_leaves_a_block_map_without_a_library_call_on_the_device()
     test_a_launched_nest_computes_what_the_single_kernel_computes()
     test_a_launched_library_node_computes_what_the_kernel_computes()
     test_a_tasklet_beside_a_launched_library_node_computes_its_values()
