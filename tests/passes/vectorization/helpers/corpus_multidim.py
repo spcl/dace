@@ -71,12 +71,9 @@ BRANCH_CALLS = frozenset({"where", "select", "clip", "min", "max", "minimum", "m
 def exercises_branch_lowering(program) -> bool:
     """Can ``branch_mode`` change this kernel's lowering at all?
 
-    ``fp_factor`` differs from ``merge`` by exactly three extra passes:
-    :class:`LowerITEToFpFactor` (rewrites an INTEGER-dtype ``ITE(c, t, e)`` tasklet body to
-    ``c*t + (1-c)*e``), :class:`EliminateBranches` (matches a ``ConditionalBlock``) and
-    :class:`LowerInterstateConditionalAssignmentsToTasklets` (consumes only the
-    ``condition_symbol_to_scalar`` tasklets ``EliminateBranches`` mints). Every one of them needs
-    a conditional in the SDFG, and neither the python frontend nor :func:`base_pipeline`
+    ``fp_factor`` differs from ``merge`` by :class:`LowerITEToFpFactor` (rewrites an INTEGER-dtype
+    ``ITE(c, t, e)`` tasklet body to ``c*t + (1-c)*e``) and by the order of the ITE passes. Both
+    need a conditional in the SDFG, and neither the python frontend nor :func:`base_pipeline`
     (``simplify`` / ``LoopToMap`` / ``MapFusion``) manufactures one from straight-line source --
     so on a branchless kernel both modes run the identical pipeline and emit identical code.
 
