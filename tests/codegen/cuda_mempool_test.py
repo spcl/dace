@@ -5,7 +5,7 @@ import pytest
 
 import dace
 from dace.codegen import common
-from dace.codegen.targets.cuda import compute_pool_release
+from dace.codegen.targets.experimental_cuda_helpers.kernel_codegen import compute_pool_release
 from dace.sdfg.state import LoopRegion
 
 

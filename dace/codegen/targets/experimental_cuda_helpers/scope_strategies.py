@@ -11,19 +11,19 @@ from dace.codegen.dispatcher import DefinedType, TargetDispatcher
 from dace.codegen.prettycode import CodeIOStream
 from dace.codegen.python.kernel import holds_tile_ops
 from dace.codegen.targets.cpp import sym2cpp
-from dace.codegen.targets.cuda import (
-    _named_idx,
-    chiplet_padding_condition,
-    flat_thread_id,
-    kernel_grid_conditions,
-    kernel_index_definitions,
-    kernel_launch_qualifiers,
-)
+from dace.codegen.targets.cuda import _named_idx
 from dace.codegen.targets.cuda_tile import PRELUDE, CppKernelEmitter, CudaTileCpp, CudaTileCppFlags
 from dace.codegen.targets.experimental_cuda_helpers.block_reductions import (
     collect_gpu_block_reductions,
     drain_gpu_block_reduction,
     register_gpu_block_reduction,
+)
+from dace.codegen.targets.experimental_cuda_helpers.kernel_codegen import (
+    chiplet_padding_condition,
+    flat_thread_id,
+    kernel_grid_conditions,
+    kernel_index_definitions,
+    kernel_launch_qualifiers,
 )
 from dace.config import Config
 from dace.cpf_lowering import LoopClass, Reason

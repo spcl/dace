@@ -19,9 +19,16 @@ from dace.codegen.target import TargetCodeGenerator
 from dace.codegen.targets import cpp
 from dace.codegen.targets.cpp import mangle_dace_state_struct_name, ptr, sym2cpp
 from dace.codegen.targets.cpu import CPUCodeGen
-from dace.codegen.targets.cuda import (
-    _DYNAMIC_SHARED_MEMORY_SYMBOL,
-    STATIC_SHARED_MEMORY_ALIGNMENT,
+from dace.codegen.targets.cuda import _DYNAMIC_SHARED_MEMORY_SYMBOL, STATIC_SHARED_MEMORY_ALIGNMENT, is_grid_constant
+from dace.codegen.targets.experimental_cpu import ExperimentalCPUCodeGen, format_index_access, hands_on_unchanged
+from dace.codegen.targets.experimental_cuda_helpers.gpu_utils import (
+    assigned_stream_expr,
+    generate_sync_debug_call,
+    host_read_device_copies,
+    issues_on_gpu_stream,
+    num_gpu_streams,
+)
+from dace.codegen.targets.experimental_cuda_helpers.kernel_codegen import (
     chiplet_count,
     compute_pool_release,
     distribute_over_chiplets,
@@ -31,20 +38,11 @@ from dace.codegen.targets.cuda import (
     gpu_cmake_options,
     gpu_runtime_code,
     gpu_scope_maps_recursive,
-    is_grid_constant,
     kernel_read_only_data,
     location_condition,
     location_index_exprs,
     plan_shared_memory,
     reset_shared_code,
-)
-from dace.codegen.targets.experimental_cpu import ExperimentalCPUCodeGen, format_index_access, hands_on_unchanged
-from dace.codegen.targets.experimental_cuda_helpers.gpu_utils import (
-    assigned_stream_expr,
-    generate_sync_debug_call,
-    host_read_device_copies,
-    issues_on_gpu_stream,
-    num_gpu_streams,
 )
 from dace.codegen.targets.experimental_cuda_helpers.scope_strategies import (
     KernelScopeGenerator,

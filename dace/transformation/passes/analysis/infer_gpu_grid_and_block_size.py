@@ -6,7 +6,11 @@ import warnings
 import sympy
 
 from dace import SDFG, SDFGState, dtypes, symbolic
-from dace.codegen.targets.cuda import default_block_size, gpu_scope_maps_recursive, thread_block_extent
+from dace.codegen.targets.experimental_cuda_helpers.kernel_codegen import (
+    default_block_size,
+    gpu_scope_maps_recursive,
+    thread_block_extent,
+)
 from dace.sdfg import nodes
 from dace.transformation import gpu_helpers
 from dace.transformation.dataflow.add_threadblock_map import to_3d_dims, validate_block_size_limits
