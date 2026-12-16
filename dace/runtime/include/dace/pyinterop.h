@@ -46,8 +46,9 @@ template <typename T>
 inline constexpr bool dace_is_float_v = std::is_floating_point_v<T> || std::is_same_v<T, dace::float16>;
 
 // Sympy functions
-// Min/Max compare in the common type: the first argument's type would wrap Max(1, N) on an int64 N
-// and round Min(h, 1e-20) to half.
+// Min/Max promote all arguments to their wider common type (std::common_type<U, T...>) rather than
+// the first argument's type U, which would truncate Max(1, N) on an int64 N or round Min(h, 1e-20)
+// to float16.
 template <typename U, typename... T>
 static DACE_HDFI auto Min(U val, T... vals) {
     static_assert(((dace_is_float_v<U> == dace_is_float_v<T>) && ...),

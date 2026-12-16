@@ -45,7 +45,14 @@ def simple_call(
     """
     Implements a simple call of the form `out = func(inp)`.
 
-    :param expr: The Python expression of the result, with ``{}`` for the input, if not ``func({})``.
+    :param pv: The Python frontend program visitor.
+    :param sdfg: The SDFG to add the call to.
+    :param state: The SDFG state to add the call to.
+    :param inpname: Input data name, symbolic expression, or constant value.
+    :param func: Name of the function (used for the tasklet/map label and default expression).
+    :param restype: Output element type, defaulting to the input's dtype.
+    :param expr: Python expression template for the result with ``{}`` for the input, if not ``func({})``.
+    :return: Name of the output transient container.
     """
     if expr is None:
         expr = func + "({})"

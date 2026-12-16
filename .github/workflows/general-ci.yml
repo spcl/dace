@@ -168,6 +168,7 @@ jobs:
         echo "LLVM_FULL_VERSION=$(llvm-config-$LLVM_VERSION --version)" >> "$GITHUB_ENV"
         echo "DACE_FORTRAN_BUILD_DIR=$RUNNER_TEMP/bridge" >> "$GITHUB_ENV"
         git clone --depth 1 --branch "v$VER" https://github.com/spcl/dace-fortran.git "$RUNNER_TEMP/dace-fortran"
+        uv pip install --no-deps -e "$RUNNER_TEMP/dace-fortran"
     - name: Restore the HLFIR bridge
       id: bridge
       uses: actions/cache/restore@v4
