@@ -583,8 +583,7 @@ class _UsedNames:
     :func:`dace.utils.find_new_name` only ever asks whether a candidate is taken, so this
     answers ``in`` from :meth:`SDFG.is_name_used` rather than materializing the union of
     arrays, constants and symbols on every mint. Not a container in any other sense --
-    it is deliberately not iterable, because there is no cheap order to iterate in. The names
-    scopes and interstate edges bind come from the graph.
+    it is deliberately not iterable, because there is no cheap order to iterate in.
     """
 
     __slots__ = ("sdfg",)
@@ -593,9 +592,7 @@ class _UsedNames:
         self.sdfg = sdfg
 
     def __contains__(self, name: str) -> bool:
-        if self.sdfg.is_name_declared(name):
-            return True
-        return name in scope_bound_names(self.sdfg) or name in interstate_bound_names(self.sdfg)
+        return self.sdfg.is_name_used(name)
 
 
 @make_properties
@@ -1715,11 +1712,11 @@ class SDFG(ControlFlowRegion):
         defined_syms |= set(self.constants_prop.keys())
 
         # Add used symbols from init and exit code
-        declared = set(self.symbols)
         for code in self.init_code.values():
-            free_syms |= symbolic.symbols_in_code(code.as_string, declared)
+            free_syms |= symbolic.symbols_in_code(code.as_string, self.symbols.keys())
         for code in self.exit_code.values():
-            free_syms |= symbolic.symbols_in_code(code.as_string, declared)
+            free_syms |= symbolic.symbols_in_code(code.as_string, self.symbols.keys())
+
         # Snapshot the set so super() can filter array names out of
         # ``free_syms``; we re-extract them from internal references below.
         result = super()._used_symbols_internal(
@@ -2116,18 +2113,20 @@ class SDFG(ControlFlowRegion):
         """Tries to find a new name by adding an underscore and a number."""
 
         # ``find_new_name`` only ever tests membership, so the union set never has to be built:
-        # a view answering ``in`` from :meth:`is_name_used` costs three dict lookups per probe
-        # instead of one set the size of every name in the SDFG per call.
+        # a view answering ``in`` from :meth:`is_name_used` costs three dict lookups per declared name
+        # (a graph walk for an undeclared one) instead of one set of every name in the SDFG per call.
         return utils.find_new_name(name, _UsedNames(self))
-
-    def is_name_declared(self, name: str) -> bool:
-        """Checks if `name` is a data descriptor, symbol or constant of the SDFG."""
-        return name in self._arrays or name in self.symbols or name in self.constants_prop
 
     def is_name_used(self, name: str) -> bool:
         """Checks if `name` is already used inside the SDFG."""
-        # Includes names bound by scopes and interstate edges
-        return name in _UsedNames(self)
+        if name in self._arrays:
+            return True
+        if name in self.symbols:
+            return True
+        if name in self.constants_prop:
+            return True
+        # Scopes and interstate edges bind names the symbol table does not declare
+        return name in scope_bound_names(self) or name in interstate_bound_names(self)
 
     def is_name_free(self, name: str) -> bool:
         """Test if `name` is free, i.e. is not used by anything else."""

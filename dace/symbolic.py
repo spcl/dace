@@ -7,7 +7,12 @@ from collections import Counter
 from collections.abc import Callable, Iterable, Mapping
 from contextvars import ContextVar
 from functools import cache, lru_cache
-from typing import TYPE_CHECKING, Any, NamedTuple, TypeAlias, Union
+from typing import (
+    TYPE_CHECKING,
+    Any,
+    NamedTuple,
+    Union,
+)
 
 import numpy
 import packaging.version as packaging_version
@@ -114,7 +119,7 @@ class symbol(sympy.Symbol):
             raise NameError(f'Invalid symbol name "{name}"')
 
         if not isinstance(dtype, dtypes.typeclass):
-            raise TypeError("dtype must be a DaCe type, got %s" % str(dtype))
+            raise TypeError(f"dtype must be a DaCe type, got {str(dtype)}")
         if dtype in (dtypes.complex64, dtypes.complex128):
             raise TypeError(f'Symbol "{name}" cannot be complex: symbols are real scalars')
 
@@ -587,7 +592,7 @@ def _typed_constant_to_string(expr: TypedConstant) -> str:
 
 
 # Type hint for symbolic expressions
-SymbolicType: TypeAlias = sympy.Basic | SymExpr
+SymbolicType = sympy.Basic | SymExpr
 
 
 # http://stackoverflow.com/q/3844948/

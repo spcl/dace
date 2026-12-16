@@ -14,6 +14,7 @@ from collections import deque
 from typing import TYPE_CHECKING, Optional, cast
 
 import sympy
+from ordered_set import OrderedSet
 from sympy.concrete.summations import Sum
 
 from dace import data, dtypes, registry, subsets, symbolic
@@ -556,14 +557,6 @@ class Trend(enum.Enum):
 FLIPPED_TREND = {Trend.INCREASING: Trend.DECREASING, Trend.DECREASING: Trend.INCREASING}
 
 
-def combined_trend(trends: list[Trend]) -> Trend:
-    """The trend of a sum or extremum of terms with the given trends."""
-    varying = set(trends) - {Trend.CONSTANT}
-    if not varying:
-        return Trend.CONSTANT
-    return varying.pop() if len(varying) == 1 else Trend.UNKNOWN
-
-
 def trend_of(expr: sympy.Expr, param: sympy.Symbol, facts: symbolic.Facts) -> Trend:
     """The monotonicity of ``expr`` in ``param``, where ``facts`` hold; ``UNKNOWN`` unless proven."""
     if not expr.has(param):
@@ -571,7 +564,11 @@ def trend_of(expr: sympy.Expr, param: sympy.Symbol, facts: symbolic.Facts) -> Tr
     if expr == param:
         return Trend.INCREASING
     if isinstance(expr, (sympy.Add, sympy.Min, sympy.Max)):
-        return combined_trend([trend_of(arg, param, facts) for arg in expr.args])
+        # A sum or extremum follows its varying terms if they agree
+        varying = OrderedSet(trend_of(arg, param, facts) for arg in expr.args) - OrderedSet([Trend.CONSTANT])
+        if not varying:
+            return Trend.CONSTANT
+        return varying[0] if len(varying) == 1 else Trend.UNKNOWN
     if isinstance(expr, (symbolic.int_floor, symbolic.int_ceil)):
         numerator, denominator = cast(tuple[sympy.Expr, sympy.Expr], expr.args)
         if denominator.has(param) or not symbolic.provably_le(sympy.Integer(1), denominator, facts):
@@ -1357,13 +1354,7 @@ def _positive_step_range(start, stop, step):
 
 
 def ascending_range(start, stop, step):
-    """The ascending equivalent of a range with a negative ``step``, e.g. 10:1:-4 to 2:10:4.
-
-    :param start: First index.
-    :param stop: Last bound (inclusive).
-    :param step: The negative step.
-    :return: The equivalent ``(start, stop, step)`` triple.
-    """
+    """The ascending equivalent of an inclusive range with a negative ``step``, e.g. 10:1:-4 to 2:10:4."""
     return stop + (0 if step == -1 else (start - stop) % -step), start, -step
 
 

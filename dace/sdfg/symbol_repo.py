@@ -2,7 +2,7 @@
 """The symbol repository of an SDFG: the dtypes and facts of its parameters and of the names its scopes open."""
 
 import enum
-from collections.abc import Collection, Iterable, Iterator, Mapping
+from collections.abc import Collection, Iterator, Mapping
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, NamedTuple, Union
 
@@ -136,27 +136,22 @@ def integer_names(types: dict[str, dtypes.typeclass]) -> frozenset[str]:
     return frozenset(name for name, dtype in types.items() if dtype in dtypes.INTEGER_TYPES and dtype != dtypes.bool_)
 
 
-def symbol_facts(
-    types: dict[str, dtypes.typeclass], predicates: dict[str, frozenset[Predicate]], relations: Iterable[Relation]
-) -> Facts:
-    """The facts of a symbol table; raises ``InconsistentAssumptionsError`` if they contradict."""
-    integers = integer_names(types)
-    for relation in relations:
+def scope_facts(scope: Scope) -> Facts:
+    """The facts a scope declares on its own; raises ``InconsistentAssumptionsError`` if they contradict."""
+    integers = integer_names(scope.types)
+    for relation in scope.relations:
         if relation.kind is RelationKind.DIVIDES and not relation_names(relation) <= integers:
             raise TypeError(f"Divisibility relations require integer symbols: {relation}")
     # Unsigned types imply nonnegativity
-    unsigned = {name: frozenset({Predicate.NONNEGATIVE}) for name, dtype in types.items() if dtype in UNSIGNED_TYPES}
+    unsigned = {
+        name: frozenset({Predicate.NONNEGATIVE}) for name, dtype in scope.types.items() if dtype in UNSIGNED_TYPES
+    }
     signs = [
         predicate_relation(predicate, symbolic.symbol(name))
-        for name, named in [*predicates.items(), *unsigned.items()]
+        for name, named in [*scope.predicates.items(), *unsigned.items()]
         for predicate in named
     ]
-    return Facts((*signs, *relations), integers)
-
-
-def scope_facts(scope: Scope) -> Facts:
-    """The facts a scope declares on its own."""
-    return symbol_facts(scope.types, scope.predicates, scope.relations)
+    return Facts((*signs, *scope.relations), integers)
 
 
 def relation_to_json(relation: Relation) -> dict[str, str]:
@@ -464,7 +459,11 @@ def assumption_check(name: str, params: str, assumptions: list[Relation], readab
                 f"Runtime assumption {relation_text(relation)} names {sorted(unreadable)}, which {name} does not take"
             )
         lhs, rhs = (symbolic.symstr(side, cpp_mode=True) for side in (relation.lhs, relation.rhs))
-        lines.append(f"    if (!({relation_cpp(relation.kind, lhs, rhs)})) return {index};")
+        if relation.kind is RelationKind.DIVIDES:
+            holds = f"({lhs}) == 0 ? ({rhs}) == 0 : ({rhs}) % ({lhs}) == 0"
+        else:
+            holds = f"({lhs}) {RELATION_OPERATORS[relation.kind]} ({rhs})"
+        lines.append(f"    if (!({holds})) return {index};")
     body = "\n".join(lines)
     return f"""
 DACE_EXPORTED int __dace_check_assumptions_{name}({params})
@@ -482,12 +481,6 @@ RELATION_OPERATORS = {
     RelationKind.EQ: "==",
     RelationKind.NE: "!=",
 }
-
-
-def relation_cpp(kind: RelationKind, lhs: str, rhs: str) -> str:
-    if kind is RelationKind.DIVIDES:
-        return f"({lhs}) == 0 ? ({rhs}) == 0 : ({rhs}) % ({lhs}) == 0"
-    return f"({lhs}) {RELATION_OPERATORS[kind]} ({rhs})"
 
 
 def relation_text(relation: Relation) -> str:
