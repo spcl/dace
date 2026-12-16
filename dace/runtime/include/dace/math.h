@@ -416,7 +416,9 @@ static DACE_CONSTEXPR DACE_HDFI T py_mod(const T& numerator, const T& denominato
 template<typename T, std::enable_if_t<std::is_floating_point<T>::value>* = nullptr>
 static DACE_CONSTEXPR DACE_HDFI T py_mod(const T& numerator, const T& denominator) {
     const T remainder = (T)std::fmod(numerator, denominator);
-    return (remainder != 0 && (remainder < 0) != (denominator < 0)) ? remainder + denominator : remainder;
+    // A zero remainder takes the denominator's sign, as Python's does (-0.0 % 3 is 0.0)
+    if (remainder == 0) return (T)std::copysign((T)0, denominator);
+    return ((remainder < 0) != (denominator < 0)) ? remainder + denominator : remainder;
 }
 
 template<typename T1, typename T2, std::enable_if_t<!std::is_same<T1, T2>::value>* = nullptr>
