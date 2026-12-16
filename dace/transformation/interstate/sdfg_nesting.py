@@ -79,13 +79,18 @@ def keep_nest_order(
         if pred not in state._nodes:
             continue
         reached = descendants(state, pred)
-        before_reads, before_writes = accessed(state, pred)
-        for node in ancestors(state, pred):
-            reads, writes = accessed(state, node)
-            before_reads, before_writes = before_reads | reads, before_writes | writes
+        before = [pred, *ancestors(state, pred)]
         for node, last in inlined.items():
             if node not in state._nodes or node is pred or node in reached or isinstance(node, nodes.ExitNode):
                 continue
+            # A node already behind one of them (the scope entry feeding both) is ordered after it by that path
+            ordered = ancestors(state, node)
+            before_reads: set[str] = set()
+            before_writes: set[str] = set()
+            for earlier in before:
+                if earlier not in ordered:
+                    reads, writes = accessed(state, earlier)
+                    before_reads, before_writes = before_reads | reads, before_writes | writes
             reads, writes = accessed(state, node)
             reads, writes = reads | accessed(state, last)[0], writes | accessed(state, last)[1]
             if reads & before_writes or writes & (before_reads | before_writes):

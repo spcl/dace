@@ -174,3 +174,63 @@ def test_a_nested_constant_does_not_take_over_a_parent_symbol():
     sdfg(o=o)
 
     assert list(o) == [3.0, 100.0]
+
+
+def copy_beside_a_produced_input() -> dace.SDFG:
+    """In a map over i, ``produce`` writes ``t``; a one-state nest copies ``B[i]`` into its scalar ``s`` and adds ``t``.
+    The copy into ``s`` depends on nothing ``produce`` touches."""
+    inner = dace.SDFG("copy_and_add")
+    inner.add_array("x", [1], dace.float64)
+    inner.add_array("b", [4], dace.float64)
+    inner.add_array("o", [4], dace.float64)
+    inner.add_symbol("i", dace.int64)
+    inner.add_scalar("s", dace.float64, transient=True)
+    nstate = inner.add_state(is_start_block=True)
+    s = nstate.add_access("s")
+    nstate.add_nedge(nstate.add_read("b"), s, dace.Memlet(data="s", subset="0", other_subset="i"))
+    add = nstate.add_tasklet("add", {"p", "q"}, {"r"}, "r = p + q")
+    nstate.add_edge(s, None, add, "p", dace.Memlet("s[0]"))
+    nstate.add_edge(nstate.add_read("x"), None, add, "q", dace.Memlet("x[0]"))
+    nstate.add_edge(add, "r", nstate.add_write("o"), None, dace.Memlet("o[i]"))
+    sdfg = dace.SDFG("copy_beside_a_produced_input")
+    for name in ("A", "B", "O"):
+        sdfg.add_array(name, [4], dace.float64)
+    sdfg.add_transient("t", [1], dace.float64)
+    state = sdfg.add_state(is_start_block=True)
+    entry, exit_node = state.add_map("outer", {"i": "0:4"})
+    produce = state.add_tasklet("produce", {"a"}, {"r"}, "r = 2.0 * a")
+    state.add_memlet_path(state.add_read("A"), entry, produce, dst_conn="a", memlet=dace.Memlet("A[i]"))
+    t = state.add_access("t")
+    state.add_edge(produce, "r", t, None, dace.Memlet("t[0]"))
+    nest = state.add_nested_sdfg(inner, {"x", "b"}, {"o"}, symbol_mapping={"i": "i"})
+    state.add_edge(t, None, nest, "x", dace.Memlet("t[0]"))
+    state.add_memlet_path(state.add_read("B"), entry, nest, dst_conn="b", memlet=dace.Memlet("B[0:4]"))
+    state.add_memlet_path(nest, exit_node, state.add_write("O"), src_conn="o", memlet=dace.Memlet("O[0:4]"))
+    sdfg.validate()
+    return sdfg
+
+
+# Reproducer: canonicalize_real_world_patterns_test::test_cloudsc_iphase_shape kept three JL maps where two fuse, because
+# inlining ordered the copy ``iphase -> iphase_index`` behind the fluxq producer: the map entry feeding that copy counted
+# as an earlier write of ``iphase_index``.
+def test_a_copy_the_scope_entry_feeds_is_not_ordered_behind_an_unrelated_input():
+    sdfg = copy_beside_a_produced_input()
+
+    assert sdfg.apply_transformations_repeated(InlineSDFG) == 1
+
+    state = sdfg.start_state
+    s = next(n for n in state.data_nodes() if n.data == "s")
+    t = next(n for n in state.data_nodes() if n.data == "t")
+    assert not has_path(state, t, s)
+    A, B, O = np.arange(4.0), np.arange(4.0) + 10.0, np.zeros(4)
+    sdfg(A=A, B=B, O=O)
+    assert np.allclose(O, 2.0 * A + B)
+
+
+if __name__ == "__main__":
+    test_the_read_of_a_container_stays_before_a_later_write_of_it()
+    test_the_inlined_program_reads_the_old_value()
+    test_a_map_in_the_nest_runs_before_a_copy_of_what_it_wrote()
+    test_a_mapped_value_is_not_captured_by_an_inner_map()
+    test_a_nested_constant_does_not_take_over_a_parent_symbol()
+    test_a_copy_the_scope_entry_feeds_is_not_ordered_behind_an_unrelated_input()
