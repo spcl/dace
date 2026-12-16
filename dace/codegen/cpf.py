@@ -130,12 +130,6 @@ HOST_SCHEDULES = frozenset(
     }
 )
 
-#: Lifetimes whose buffer the ordinary generators park in the state struct, and what CPF turns each
-#: into. ``Persistent`` and ``Global`` outlive one call only so a repeated invocation can reuse the
-#: allocation; a single self-contained entry point has no second invocation to reuse it, so SDFG
-#: lifetime -- allocate on entry, free on return -- computes the same values. ``External`` is NOT
-#: here: its buffer comes from the caller through an init handshake, so demoting it would allocate
-#: a private buffer and silently discard what the caller passed. framecode refuses it instead.
 #: What each library node computes, as one line CPF writes above the code its expansion produced.
 #:
 #: A pure expansion is loops and tasklets; nothing in it says the loops were a Cholesky
@@ -426,6 +420,12 @@ VENDOR_LIBRARY_NAMES: frozenset[str] = frozenset(VENDOR_IMPLEMENTATIONS_HOST).un
 #: unchanged before it refuses. NOT a bound on total rounds: a state needs one round per node.
 MAX_EXPANSION_STALLED_ROUNDS = 16
 
+#: Lifetimes whose buffer the ordinary generators park in the state struct, and what CPF turns each
+#: into. ``Persistent`` and ``Global`` outlive one call only so a repeated invocation can reuse the
+#: allocation; a single self-contained entry point has no second invocation to reuse it, so SDFG
+#: lifetime -- allocate on entry, free on return -- computes the same values. ``External`` is NOT
+#: here: its buffer comes from the caller through an init handshake, so demoting it would allocate
+#: a private buffer and silently discard what the caller passed. framecode refuses it instead.
 LIFETIME_DEMOTIONS = {
     dtypes.AllocationLifetime.Persistent: dtypes.AllocationLifetime.SDFG,
     dtypes.AllocationLifetime.Global: dtypes.AllocationLifetime.SDFG,
@@ -510,7 +510,7 @@ def instance_description(node: nodes.LibraryNode, state: SDFGState) -> str | Non
     return None
 
 
-def subtree_guids(node: nodes.Node, state: SDFGState) -> set[str]:
+def subtree_guids(node: nodes.Node) -> set[str]:
     """GUIDs of ``node`` and, if it is a nested SDFG, of every node inside it.
 
     An expansion usually lands as a single nested SDFG, and the code the reader sees comes from the
@@ -697,7 +697,7 @@ def renderable_implementations(node: nodes.LibraryNode, state: SDFGState) -> tup
         vendor = VENDOR_IMPLEMENTATIONS_DEVICE[cpf_lowering.active_dialect()] if vendored else ()
         vendor = tuple(impl for impl in vendor if impl not in excluded)
         preferred = vendor + RENDERABLE_BY_NODE_DEVICE.get(type(node).__name__, ()) + preferred
-    elif vendored and not is_devicelevel_gpu(state.sdfg, state, node):
+    elif vendored:
         preferred = dialect_vendor_implementations(node, state) + preferred
     return preferred + RENDERABLE_IMPLEMENTATIONS
 
@@ -725,29 +725,12 @@ def target_tile_functions(sdfg: SDFG, isa: ISA) -> None:
 
 
 def schedule_host_level_device_node(node: nodes.LibraryNode, state: SDFGState) -> None:
-    """Make a host-level node over device memory expand into a KERNEL rather than a host map.
+    """Make a host-level node over device memory (:func:`on_device_at_host_level`) expand into a kernel.
 
-    A library node whose operands live in device memory and which sits at host level
-    (:func:`on_device_at_host_level`) is left ``Sequential`` by
-    :func:`~dace.transformation.passes.canonicalize.finalize.canonicalize_set_fast_implementations`,
-    because it was pointed at a device LIBRARY CALL (cuBLAS/cuSolverDn/CUB) and a call needs no
-    schedule of its own. CPF cannot render that call, so :func:`renderable_implementations` re-points
-    the node at ``pure``/``Auto``, whose expansion is MAPS -- and those maps inherit ``node.schedule``.
-    Left ``Sequential`` they are host code indexing ``GPU_Global`` operands, which validation rejects
-    outright ("stored as StorageType.GPU_Global but accessed on host"): measured on the
-    scientific_computing Gemm/Dot/Reduce/TensorDot nodes (lulesh, cholesky, minife, channel_flow,
-    ls3df_scf), every one of which refused to render as ``hip``.
-
-    Setting the schedule here is the same correction
-    :func:`~dace.transformation.passes.canonicalize.finalize.canonicalize_set_fast_implementations`
-    already makes for a node with NO device expansion; CPF reaches the same state by a different
-    route -- a device expansion exists, but not one a standalone unit can compile.
-
-    A node already ``GPU_Device``, a host-dialect rendering and a node inside a kernel are all left
-    alone: only the host-level device-memory case is wrong, and only in a device dialect. So is a
-    node whose implementation CPF did not choose -- its caller leaves that one's expansion alone. Any
-    other device schedule at host level is corrected too: an offloaded node's expansion hands the
-    nodes it produces the thread-block schedule of the scope they would be in (doitgen's matmul).
+    Finalize leaves it ``Sequential`` for the device library call it was pointed at. CPF re-points it at a map
+    expansion (:func:`renderable_implementations`), whose maps inherit that schedule and would index ``GPU_Global``
+    operands from the host. Only under a device dialect; a node already ``GPU_Device`` is left alone, and any other
+    device schedule at host level is corrected too (doitgen's matmul).
     """
     if not cpf_lowering.device() or node.schedule == dtypes.ScheduleType.GPU_Device:
         return
@@ -879,7 +862,7 @@ def force_renderable_expansions(sdfg: SDFG, provenance: dict[str, tuple[str, str
             for produced in state.nodes():
                 if produced.guid in before:
                     continue
-                for guid in subtree_guids(produced, state):
+                for guid in subtree_guids(produced):
                     required(provenance).setdefault(guid, (origin, description))
 
 
@@ -1936,9 +1919,6 @@ _C_DECLARED_TYPES = (
     r"(?:\s+_Complex)?"
 )
 
-#: What a finished C rendering must not contain, on top of :data:`BANNED`. Every one of these is
-#: valid C++ that the C++ dialect emits on purpose, so a leak is a dialect branch that was missed
-#: rather than a construct that should never exist.
 #: What a finished DEVICE rendering must not contain. The state-struct entry is dropped from
 #: :data:`BANNED` because the unit DECLARES that struct, which carries the stream, rather than
 #: borrowing it (:func:`~dace.cpf_lowering.device_entry_prologue`). Every ``DACE_*`` spelling is
@@ -1947,6 +1927,9 @@ BANNED_DEVICE: tuple[tuple[re.Pattern, str], ...] = tuple(
     entry for entry in BANNED if entry[1] != "a state-struct dereference"
 )
 
+#: What a finished C rendering must not contain, on top of :data:`BANNED`. Every one of these is
+#: valid C++ that the C++ dialect emits on purpose, so a leak is a dialect branch that was missed
+#: rather than a construct that should never exist.
 BANNED_C: tuple[tuple[re.Pattern, str], ...] = BANNED + (
     (re.compile(r"\bstd\s*::"), "a C++ standard-library symbol"),
     (re.compile(r"\btemplate\s*<"), "a C++ template"),
@@ -2109,7 +2092,7 @@ def merge_nested_ifs(lines: list[str], indent: str) -> list[str]:
         if "||" in conditions or "?" in conditions:
             outer += 1
             continue
-        depth, pairs = brace_structure(lines)
+        depth = brace_structure(lines)[0]
         depth.append(0)
         outer_end, inner_end = block_end(lines, depth, outer), block_end(lines, depth, outer + 1)
         if inner_end < 0 or outer_end != inner_end + 1 or code_line(lines, outer_end + 1, 1).startswith("else"):
@@ -2458,8 +2441,7 @@ def render(
                                  message names the construct.
     :raises RuntimeError: if a finished unit is not self-contained, or does not compile.
     :raises ValueError: if ``language`` is neither, if ``hints`` is not ``'proofs'``, ``'kinds'`` or ``'none'``, or if
-                        ``signature`` does not fit the entry
-                        (see :class:`EntrySignature`).
+                        ``signature`` does not fit the entry (see :class:`EntrySignature`).
     """
     with (
         cpf_lowering.hint_detail_scope(cpf_lowering.HintDetail(hints)),
@@ -2507,24 +2489,10 @@ INT_LITERAL = re.compile(r"\d+")
 ACCESS = re.compile(r"\*(?:\(&?(?P<pointer>\w+)(?: \+ .+)?\)|(?P<deref>\w+))|(?P<name>\w+)(?P<index>\[.+\])?")
 
 
-def closing_bracket(text: str, start: int) -> int | None:
-    """The position of the bracket closing the one at ``start`` of ``text``, ``(`` and ``[`` alike."""
-    depth = 0
-    for position in range(start, len(text)):
-        depth += {"(": 1, "[": 1, ")": -1, "]": -1}.get(text[position], 0)
-        if depth == 0:
-            return position
-    return None
-
-
-def one_group(expression: str) -> bool:
-    """Whether ``expression`` is one parenthesized group, ``(a * b)`` but not ``(a) * (b)``."""
-    return expression.startswith("(") and closing_bracket(expression, 0) == len(expression) - 1
-
-
 def grouped(expression: str) -> str:
     """``expression`` as one operand: parenthesized unless it already is one group or one word."""
-    return expression if one_group(expression) or re.fullmatch(r"\w+", expression) else f"({expression})"
+    one_group = expression.startswith("(") and cpf_lowering.c_encloses(expression, 0)
+    return expression if one_group or re.fullmatch(r"\w+", expression) else f"({expression})"
 
 
 def known_type(expression: str, types: dict[str, str]) -> str | None:
@@ -2539,8 +2507,8 @@ def known_type(expression: str, types: dict[str, str]) -> str | None:
     if access["deref"] is not None:
         return types.get(access["deref"])
     if access["pointer"] is not None:
-        return types.get(access["pointer"]) if closing_bracket(expression, 1) == len(expression) - 1 else None
-    if access["index"] is not None and closing_bracket(expression, len(access["name"])) != len(expression) - 1:
+        return types.get(access["pointer"]) if cpf_lowering.c_closing(expression, 1) == len(expression) - 1 else None
+    if access["index"] is not None and cpf_lowering.c_closing(expression, len(access["name"])) != len(expression) - 1:
         return None
     return types.get(access["name"])
 
@@ -2551,7 +2519,7 @@ def index_view(line: str, name: str, base: str, offset: str) -> str | None:
     pieces: list[str] = []
     position = 0
     for found in re.finditer(rf"\b{name}\b", line):
-        closed = closing_bracket(line, found.end()) if line[found.end() : found.end() + 1] == "[" else None
+        closed = cpf_lowering.c_closing(line, found.end()) if line[found.end() : found.end() + 1] == "[" else None
         if found.start() < position or closed is None:
             return None
         index = line[found.end() + 1 : closed]
@@ -2568,7 +2536,7 @@ def substituted(line: str, name: str, ctype: str, value: str, types: dict[str, s
     base = " ".join(re.sub(r"\bconst\b|\brestrict\b|\b__restrict__\b|\*", " ", ctype).split())
     if "*" in ctype:
         view = re.fullmatch(r"&(\w+)\[(.+)\]|(\w+)(?: \+ (.+))?", value)
-        if view is None or (view[1] is not None and closing_bracket(value, len(view[1]) + 1) != len(value) - 1):
+        if view is None or (view[1] is not None and cpf_lowering.c_closing(value, len(view[1]) + 1) != len(value) - 1):
             return None
         array, offset = (view[1], view[2]) if view[1] is not None else (view[3], view[4] or "0")
         return index_view(line, name, array, offset) if types.get(array) == base else None
@@ -2764,8 +2732,6 @@ def render_unit(
             )
         with cpf_lowering.dialect_scope(dialect):
             with cpf_lowering.provenance_scope(provenance):
-                # Same reasoning as the prepare() call above: codegen's own lowering passes (copy
-                # lifting, library expansion) add nodes whose debuginfo nothing here reads.
                 # The caller's workspace: a host one is laid out now, a device one by the GPU generator after its
                 # pipeline, which still adds device buffers (``place_device_transients``).
                 request = None
@@ -2780,6 +2746,7 @@ def render_unit(
                 if not cpf_lowering.no_boilerplate():
                     placed = request.layout.descriptors if request is not None and request.layout is not None else {}
                     held = {name: prepared.arrays[name] for name in persistent if name not in placed}
+                # No lineinfo, as for prepare() above: nothing here reads the debuginfo of the nodes codegen adds.
                 # ``ReadableNames`` gave every nested SDFG its function name; ``hash`` would add id suffixes.
                 with (
                     set_temporary("compiler", "lineinfo", value="none"),
@@ -2957,9 +2924,8 @@ def cpf(
               ``void <sdfg.name>(<arglist>)`` in C, whose ABI is the same.
     :raises NotImplementedError: if the SDFG needs anything a single host unit cannot hold; the
                                  message names the construct.
-    :raises ValueError: if ``language`` is neither, if ``hints`` is not ``'proofs'``, ``'kinds'`` or ``'none'``, or if
-                        ``signature`` does not fit the entry
-                        (see :class:`EntrySignature`).
+    :raises ValueError: if ``language`` is neither, or if ``signature`` does not fit the entry (see
+                        :class:`EntrySignature`).
     """
     if dialect_for(language) in cpf_lowering.DEVICE_DIALECTS:
         raise ValueError(f"CPF renders {language!r} as a host and a device unit: call render(), not cpf()")

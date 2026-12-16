@@ -14,16 +14,16 @@ import sympy
 from ordered_set import OrderedSet
 
 from dace import symbolic, tile_functions
-from dace.cpf_lowering import INLINE_DEFINITIONS, KIND_EXTRAS, LoopClass, Reason, kind_line, reason_of
+from dace.cpf_lowering import INLINE_DEFINITIONS, KIND_EXTRAS, LoopClass, Reason, c_encloses, kind_line, reason_of
 from dace.transformation.passes.canonicalize.annotate_loop_kinds import PARALLEL
 
 CLASSES = "|".join(cls.value for cls in LoopClass if cls is not LoopClass.LIBRARY)
 CLASS_LINE = re.compile(rf"^\s*// ({CLASSES}) -- (.*)$")
 #: The comment of a library lowering's loop: its construct and role in parentheses (:func:`library_comment`).
 LIBRARY_LINE = re.compile(rf"^\s*// ({LoopClass.LIBRARY.value}) \((.*)\): not a tuning target$")
-#: A class line of the kinds rendering (:func:`dace.cpf_lowering.kind_line`): the word, and a reason after ``: ``.
 #: A class line anywhere in a unit, with its `` -- `` after the class.
 CLASS_LINE_ANYWHERE = re.compile(rf"// ({CLASSES}) -- |// ({LoopClass.LIBRARY.value}) \(")
+#: A class line of the kinds rendering (:func:`dace.cpf_lowering.kind_line`): the word, and a reason after ``: ``.
 KIND_LINE = re.compile(
     rf"^\s*// ({LoopClass.PARALLEL.value}(?: {Reason.REDUCTION.value}| {Reason.SCAN.value})?|{LoopClass.SEQUENTIAL.value}|{LoopClass.UNKNOWN.value})(?:: (.*))?$"
 )
@@ -44,8 +44,6 @@ NESTED_LOOPS = re.compile(r"the (\d+) nested loops over .* are all parallel")
 FOLD = re.compile(r"(\S+) into (\w+)")
 PRIVATE = re.compile(r"private per iteration: ([\w, ]+)")
 EXAMPLE = re.compile(r" \(example[^)]*\)")
-#: Lines codegen puts between a loop's comment and its head: an accumulator load, the bounds of a range read from
-#: data, a step check, a lone brace.
 #: A line between a loop's comment and its head: an opening brace, an assert, or the declaration of a reduction
 #: accumulator or map buffer of a C or C++ type (``std::complex<double>``), spelled ``__acc_*`` / ``__map_*`` by the
 #: generator and ``<container>_acc<n>`` once ``cpf_compact`` respells it (``__acc_1_0_out`` -> ``out_acc0``).
@@ -720,12 +718,7 @@ def entry_preconditions(code: str) -> list[str]:
 
 def unwrapped(text: str) -> str:
     """``text`` without the parentheses that enclose all of it: ``(N <= 0)`` reads ``N <= 0``, ``(a) || (b)`` stays."""
-    while text.startswith("(") and text.endswith(")"):
-        depth = 0
-        for char in text[1:-1]:
-            depth += {"(": 1, ")": -1}.get(char, 0)
-            if depth < 0:
-                return text
+    while text.startswith("(") and c_encloses(text, 0):
         text = text[1:-1]
     return text
 
