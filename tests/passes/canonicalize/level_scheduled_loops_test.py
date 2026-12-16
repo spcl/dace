@@ -9,7 +9,6 @@ import pytest
 
 import dace
 from dace import symbolic
-from dace.config import Config
 from dace.sdfg import nodes
 from dace.sdfg.state import ConditionalBlock, LoopRegion
 from dace.transformation.passes.canonicalize.finalize import finalize_for_target
@@ -84,8 +83,7 @@ def reference(args: dict[str, np.ndarray]) -> np.ndarray:
 
 def canonical(facts: dict, guards: bool = True) -> dace.SDFG:
     sdfg = dace.program(facts=facts)(sptrsv_level).to_sdfg(simplify=False)
-    with dace.config.set_temporary("optimizer", "canonicalization", "guards", value=guards):
-        canonicalize(sdfg, target="cpu")
+    canonicalize(sdfg, target="cpu", guards=guards)
     return sdfg
 
 
@@ -248,7 +246,6 @@ def test_the_row_doall_runs_only_for_a_nonempty_level():
 # Reproducer: level-schedule premise kind (scifix-levels)
 def test_without_guards_or_facts_the_row_loop_stays_sequential():
     assert level_maps(canonical({}, guards=False)) == []
-    assert Config.get_bool("optimizer", "canonicalization", "guards")
 
 
 if __name__ == "__main__":

@@ -9,7 +9,6 @@ from typing import Any
 from ordered_set import OrderedSet
 
 from dace import SDFG, data, properties, symbolic
-from dace.config import Config
 from dace.libraries.fft.hermitian import MarkHermitianInputs
 from dace.sdfg.state import ControlFlowRegion
 from dace.sdfg.utils import specialize_scalars, specialize_symbols
@@ -31,6 +30,7 @@ from dace.transformation.passes.assignment_and_copy_kernel_to_memset_and_memcpy 
     AssignmentAndCopyKernelToMemsetAndMemcpy,
 )
 from dace.transformation.passes.break_anti_dependence import BreakAntiDependence
+from dace.transformation.passes.canonicalize import options
 from dace.transformation.passes.canonicalize.cascade_iedge_assignments_up import (
     CascadeInterstateEdgeAssignmentsUp,
     HoistAssignmentsToLoopBodyHead,
@@ -524,7 +524,7 @@ def ingest(target: str) -> Stages:
         # Weight trailing zeros make later iterations no-ops: stop the loop there.
         *(
             [(INGEST, VersionUnderTailPremises()), (INGEST, VersionUnderSymmetricPremises())]
-            if Config.get_bool("optimizer", "canonicalization", "guards")
+            if options.GUARDS.get()
             else [(INGEST, LiftDeclaredTails()), (INGEST, LiftDeclaredSymmetric())]
         ),
     ]
@@ -617,7 +617,7 @@ def derive_parallelism(
     s: Stages = []
     # CPU scatters become gathers before judging; GPU keeps scatters (atomics cheaper than indirect loads).
     if target == "cpu":
-        scatter_guards = Config.get_bool("optimizer", "canonicalization", "guards")
+        scatter_guards = options.GUARDS.get()
         s += [(label, VersionUnderSymmetricPremises() if scatter_guards else LiftDeclaredSymmetric())]
     # SSA leaves one definition per name, which is when propagation can substitute it (``j = j_0 + 1`` into ``b[j]``);
     # the lifts above (a compaction's ``j = total``) write fresh definitions the ingest SSA never saw.
@@ -673,8 +673,8 @@ def derive_parallelism(
         s += [(label, PatternApplyOnceEverywhere([NestedMapFission()]))]
     # First lift nests scratch scalars as symbols so dependence tests read table lookups.
     s += [(label, PropagateAndPrune())]
-    # Config ``guards`` off drops versioning behind an entry guard.
-    guards = Config.get_bool("optimizer", "canonicalization", "guards")
+    # ``guards`` off drops versioning behind an entry guard.
+    guards = options.GUARDS.get()
     # Per-column injective scatter: short corner loop outside, element loops map without atomics.
     s += [(label, VersionUnderColumnPremises() if guards else LiftDeclaredColumns())]
     if guards:
@@ -1267,8 +1267,14 @@ def canonicalize(
     nonnegative_symbols: Iterable[str] | None = None,
     stats: dict | str | None = None,
     wavefront: bool = True,
+    guards: bool = True,
+    smt: bool = True,
 ) -> SDFG:
-    """Canonicalize ``sdfg`` in place and return it."""
+    """Canonicalize ``sdfg`` in place and return it.
+
+    :param guards: Version a loop behind a runtime entry guard when a premise is not declared but can be checked.
+    :param smt: Ask z3 (when installed) to decide dependences the symbolic tests leave open.
+    """
     arguments = (
         validate,
         validate_all,
@@ -1289,7 +1295,7 @@ def canonicalize(
     )
     recorder = canon_stats.CanonStats(sdfg.name) if stats is not None else None
     recording = recorder.recording(sdfg) if recorder is not None else contextlib.nullcontext()
-    with recording:
+    with recording, options.canonicalize_options(guards=guards, smt=smt):
         if nonnegative_symbols is not None:
             declare_nonnegative_symbols(sdfg, nonnegative_symbols)
         InferPremises().apply_pass(sdfg, {})

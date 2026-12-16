@@ -86,8 +86,7 @@ def ingested(declared: bool, guards: bool, stages: tuple[str, ...] | None = ("in
         grid = tuple(dace.symbolic.pystr_to_symbolic(n) for n in ("N3", "N2", "N1"))
         fact = dace.symbolic.Premise(dace.symbolic.PremiseKind.HERMITIAN, partners=("nl", "nlm"), grid=grid)
         sdfg.add_data_assumption("psi", fact)
-    with dace.config.set_temporary("optimizer", "canonicalization", "guards", value=guards):
-        canonicalize(sdfg, target="cpu", validate=True, stages=stages)
+    canonicalize(sdfg, target="cpu", validate=True, stages=stages, guards=guards)
     return sdfg
 
 

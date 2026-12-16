@@ -94,33 +94,6 @@ required:
                     function, if True the exception is raised further. Otherwise
                     the exception is printed as a warning.
 
-            canonicalization:
-                type: dict
-                title: Canonicalization pipeline defaults
-                description: >
-                    Default limits for the canonicalization / parallelization loop
-                    passes. Each seeds the matching pass Property default (read once
-                    at import); an explicit constructor argument still overrides.
-                required:
-                    guards:
-                        type: bool
-                        default: true
-                        title: Emit guarded parallel loops
-                        description: >
-                            Let canonicalization version a loop behind a runtime entry guard
-                            (the VersionUnder*Premises passes, ScatterToGuardedMaps).
-                            False keeps such loops sequential, for an ablation.
-
-                    smt:
-                        type: bool
-                        default: true
-                        title: Use the SMT solver
-                        description: >
-                            Let canonicalization ask z3 (dependence level three, guarded loops, and the
-                            solver-checked steps of loop fission, anti-dependence renaming, array facts and
-                            scan lifting). False runs every pass as if z3 were not installed, for an ablation.
-                            Read on every query.
-
     compiler:
         type: dict
         title: Compiler

@@ -283,11 +283,10 @@ def test_guarded_region_counts_as_parallel():
 
 
 def test_guards_off_keeps_symbolic_stride_store_sequential():
-    """Config ``optimizer.canonicalization.guards`` off (the assumption ablation): no entry guard is emitted, so
+    """``canonicalize(guards=False)`` (the assumption ablation): no entry guard is emitted, so
     the ``S != 0`` store stays one sequential loop and still computes the strided store."""
     sdfg = symbolic_stride_store.to_sdfg(simplify=True)
-    with dace.config.set_temporary("optimizer", "canonicalization", "guards", value=False):
-        canonicalize(sdfg, validate=True)
+    canonicalize(sdfg, validate=True, guards=False)
     conditionals = [b for b in sdfg.all_control_flow_blocks() if isinstance(b, ConditionalBlock)]
     assert not conditionals, f"guards off must emit no guard conditional: {conditionals}"
     assert not has_map(sdfg), "without the S != 0 guard the store must not become a Map"
