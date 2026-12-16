@@ -1,19 +1,21 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
-"""A vendor tensor contraction the library cannot do in the operands' type falls back to ``pure``.
+"""A vendor tensor contraction the library cannot do in the operands' type is refused.
 
-The expansion raised for a dtype outside the environment's map, so every such contraction on the
-HIP canon GPU column was unsupported. It now falls back to the pure expansion, which on
-GPU-resident operands is still a device map.
+The ``pure`` expansion over GPU-resident operands is still a device map, and the owner picks it.
 
 What hipTensor can contract is measured, and it differs from what it can permute: fp64
 contraction runs (checked against a host reference in the ROCm 7.2 judge image on gfx942), while
-fp64 permute is refused at every rank. So double takes the vendor call and complex takes the
-fallback.
+fp64 permute is refused at every rank. So double takes the vendor call and complex is refused.
 """
+
+from unittest import mock
+
+import pytest
 
 import dace
 from dace import dtypes
-from dace.libraries.linalg.nodes.tensordot import TensorDot
+from dace.libraries.linalg.nodes.tensordot import TensorDot, device_implementation
+from dace.libraries.linalg.nodes.transpose import Transpose
 
 
 def double_contraction(implementation: str, dtype: dace.typeclass = dace.complex128) -> dace.SDFG:
@@ -32,9 +34,15 @@ def double_contraction(implementation: str, dtype: dace.typeclass = dace.complex
     return sdfg
 
 
-def test_a_contraction_hiptensor_cannot_do_expands_to_the_pure_map():
-    """complex128 is outside the contraction map, so it takes the fallback without raising."""
+def test_a_contraction_hiptensor_cannot_do_is_refused():
+    """complex128 is outside the contraction map."""
     sdfg = double_contraction("hipTENSOR")
+    with pytest.raises(NotImplementedError, match="the tensor library cannot contract"):
+        sdfg.expand_library_nodes()
+
+
+def test_a_contraction_hiptensor_cannot_do_expands_to_the_pure_map():
+    sdfg = double_contraction("pure")
     sdfg.expand_library_nodes()
     code = "\n".join(n.code.as_string for n, _ in sdfg.all_nodes_recursive() if isinstance(n, dace.nodes.Tasklet))
     assert "hiptensor" not in code.lower(), code[:400]
@@ -50,14 +58,14 @@ def test_a_double_contraction_takes_the_vendor_call():
     assert not any(isinstance(n, dace.nodes.MapEntry) for n, _ in sdfg.all_nodes_recursive())
 
 
-def test_the_pure_fallback_maps_device_operands_on_the_device():
+def test_the_pure_maps_device_operands_on_the_device():
     """Both maps it builds, the zero-init and the contraction, must run on the device.
 
     The init map took the default schedule, so the fallback wrote GPU_Global memory from host code
     and validation rejected the expansion: ls3df_scf's canon GPU run died on
     ``Data container "__inl9_acc_0" is stored as StorageType.GPU_Global but accessed on host``.
     """
-    sdfg = double_contraction("hipTENSOR")
+    sdfg = double_contraction("pure")
     sdfg.expand_library_nodes()
     sdfg.validate()
     maps = [n for n, _ in sdfg.all_nodes_recursive() if isinstance(n, dace.nodes.MapEntry)]
@@ -84,3 +92,32 @@ def test_a_host_contraction_keeps_the_default_schedule():
     assert maps and all(n.map.schedule == dtypes.ScheduleType.Default for n in maps), [
         (n.map.label, n.map.schedule) for n in maps
     ]
+
+
+def device_transpose(dtype: dace.typeclass) -> tuple[Transpose, dace.SDFGState]:
+    sdfg = dace.SDFG(f"device_transpose_{dtype.to_string()}")
+    for name, shape in (("A", [4, 5]), ("B", [5, 4])):
+        sdfg.add_array(name, shape, dtype, storage=dtypes.StorageType.GPU_Global)
+    state = sdfg.add_state()
+    node = Transpose("t", dtype)
+    state.add_edge(state.add_read("A"), None, node, "_inp", dace.Memlet("A"))
+    state.add_edge(node, "_out", state.add_write("B"), None, dace.Memlet("B"))
+    return node, state
+
+
+def test_the_device_chooser_skips_a_vendor_transpose_for_an_unsupported_type():
+    """cuBLAS ``geam`` has no integer routine: the chooser takes the next implementation that does."""
+    with mock.patch("dace.codegen.common.get_gpu_backend", return_value="cuda"):
+        supported = device_implementation(*device_transpose(dace.float64))
+        unsupported = device_implementation(*device_transpose(dace.int64))
+    assert supported == "cuBLAS"
+    assert unsupported != "cuBLAS"
+
+
+if __name__ == "__main__":
+    test_a_contraction_hiptensor_cannot_do_is_refused()
+    test_a_contraction_hiptensor_cannot_do_expands_to_the_pure_map()
+    test_a_double_contraction_takes_the_vendor_call()
+    test_the_pure_maps_device_operands_on_the_device()
+    test_a_host_contraction_keeps_the_default_schedule()
+    test_the_device_chooser_skips_a_vendor_transpose_for_an_unsupported_type()

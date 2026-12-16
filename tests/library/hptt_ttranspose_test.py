@@ -121,14 +121,14 @@ def test_hptt_transposes_a_ttgt_window_through_its_outer_sizes():
 
 
 def test_hptt_refuses_a_subset_without_a_unit_innermost_stride():
-    """A step on the innermost axis leaves no outer size HPTT can take: the expansion warns and takes the pure expansion."""
+    """A step on the innermost axis leaves no outer size HPTT can take: the expansion raises."""
     sdfg, state, node = transpose_sdfg("hptt_inner_step", dace.float64)
     (edge,) = state.in_edges(node)
     edge.data = dace.Memlet("x[0:2, 0:4, 0:3:2]")
     (edge,) = state.out_edges(node)
     edge.data = dace.Memlet("y[0:2, 0:2, 0:4]")
-    with pytest.warns(UserWarning, match="HPTT takes no stride array"):
-        assert isinstance(ExpandHPTT.expansion(node, state, sdfg), dace.SDFG)
+    with pytest.raises(NotImplementedError, match="HPTT takes no stride array"):
+        ExpandHPTT.expansion(node, state, sdfg)
 
 
 @pytest.mark.skipif("HPTT_ROOT" not in os.environ, reason="HPTT is not installed")

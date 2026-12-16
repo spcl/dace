@@ -18,6 +18,7 @@ import os
 import pathlib
 import re
 import subprocess
+from unittest import mock
 
 import pytest
 
@@ -229,27 +230,45 @@ def test_a_host_tensor_contraction_reaches_openblas(monkeypatch) -> None:
     assert gemms and all(n.implementation == "Planned" for n in gemms), [n.implementation for n in gemms]
 
 
-@pytest.mark.parametrize("backend, env", [("cuda", cutensor.cuTensor), ("hip", hiptensor.hipTensor)])
-@pytest.mark.parametrize("dtype", [dace.float32, dace.float64])
-def test_a_tensor_permutation_does_not_delegate_to_a_library_the_host_cannot_build(
-    backend, env, dtype, monkeypatch
-) -> None:
-    """TensorTranspose's ``CUDA`` key hands a rank-3 permutation to the backend's tensor library, and
-    that expansion's environment -- with its header -- came along even when the library was absent.
-    fp64 is the sharpest case: hipTensor permutes no doubles, so the body already falls back to the
-    pure map, and the build still included ``hiptensor/hiptensor.h`` (ROCm 6.3 has none)."""
-    monkeypatch.setattr(env, "is_installed", staticmethod(lambda: False))
+def device_permutation(dtype) -> tuple[dace.SDFG, dace.SDFGState, TensorTranspose]:
     sdfg = dace.SDFG("portability_ttranspose")
     sdfg.add_array("a", (2, 3, 4), dtype, storage=dtypes.StorageType.GPU_Global)
     sdfg.add_array("b", (4, 3, 2), dtype, storage=dtypes.StorageType.GPU_Global)
     state = sdfg.add_state()
     node = TensorTranspose("_TensorTranspose_", axes=[2, 1, 0])
-    node.implementation = "CUDA"
     state.add_edge(state.add_read("a"), None, node, "_inp_tensor", dace.Memlet("a[0:2, 0:3, 0:4]"))
     state.add_edge(node, "_out_tensor", state.add_write("b"), None, dace.Memlet("b[0:4, 0:3, 0:2]"))
+    return sdfg, state, node
+
+
+@pytest.mark.parametrize("backend", ["cuda", "hip"])
+@pytest.mark.parametrize("dtype", [dace.float32, dace.float64])
+def test_the_tiled_kernel_refuses_a_tensor_permutation(backend, dtype) -> None:
+    """TensorTranspose's ``CUDA`` key is a rank-2 swap only: a rank-3 permutation was handed to the backend's tensor
+    library, whose environment -- with its header -- came along even when the library was absent. It raises now."""
+    _, state, node = device_permutation(dtype)
+    node.implementation = "CUDA"
     with dace.config.set_temporary("compiler", "cuda", "backend", value=backend):
+        with pytest.raises(NotImplementedError, match="plain rank-2 swap"):
+            node.expand(state)
+
+
+@pytest.mark.parametrize("backend, env", [("cuda", cutensor.cuTensor), ("hip", hiptensor.hipTensor)])
+@pytest.mark.parametrize("dtype", [dace.float32, dace.float64])
+def test_the_chooser_gives_a_tensor_permutation_the_pure_map_when_the_host_cannot_build_the_library(
+    backend, env, dtype
+) -> None:
+    """With no tensor library installed the chooser reaches the tiled kernel, which refuses a rank-3 permutation: the
+    node takes ``pure``, whose build includes no ``hiptensor/hiptensor.h`` (ROCm 6.3 has none)."""
+    sdfg, state, node = device_permutation(dtype)
+    with (
+        mock.patch.object(env, "is_installed", staticmethod(lambda: False)),
+        mock.patch("dace.codegen.common.get_gpu_backend", return_value=backend),
+    ):
+        set_fast_implementations(sdfg, dtypes.DeviceType.GPU)
         node.expand(state)
     expanded = [n for n in state.nodes() if isinstance(n, (dace.nodes.Tasklet, dace.nodes.NestedSDFG))]
+    assert node.implementation == "pure"
     assert len(expanded) == 1, expanded
     assert env.full_class_path() not in expanded[0].environments, expanded[0].environments
 
