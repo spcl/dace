@@ -719,6 +719,20 @@ def untile_state_maps(sdfg: SDFG, state: SDFGState) -> int:
     return total
 
 
+@dataclasses.dataclass(frozen=True)
+class TileLoopPair:
+    """What :meth:`UntileLoops.match_tile_pair` found for a loop over tiles."""
+
+    inner: LoopRegion
+    case: str
+    inner_stride: symbolic.SymbolicType
+    needs_div_assumption: bool
+    clamped: bool
+    tile: symbolic.SymbolicType
+    outer_start: symbolic.SymbolicType
+    outer_end: symbolic.SymbolicType
+
+
 @properties.make_properties
 @xf.explicit_cf_compatible
 class UntileLoops(ppl.Pass):
@@ -769,32 +783,23 @@ class UntileLoops(ppl.Pass):
         propagate_memlets_sdfg(sdfg)
         return total
 
-    def untile_loop(self, outer: LoopRegion, sdfg: SDFG) -> bool:
-        """Collapse ``outer``, a loop over tiles, with the loop over one tile's points inside it; ``False``, with ``sdfg`` untouched, when ``outer`` is no such pair."""
+    def match_tile_pair(self, outer: LoopRegion) -> TileLoopPair | None:
+        """The loop over one tile's points that ``outer`` can collapse with, or ``None``; reads the SDFG only."""
         # The outer must be ``for i in range(0, N, K)`` with a positive tile ``K``
         outer_stride = loop_analysis.get_loop_stride(outer)
         if outer_stride is None:
-            return False
+            return None
         tile = _tile_size(outer_stride)
         if tile is None:
-            return False  # stride <= 1, or a provably non-positive symbol
+            return None  # stride <= 1, or a provably non-positive symbol
         # Start / end parsed only past the tile-stride gate -- two sympy round trips a unit-stride loop never needs.
         outer_start = loop_analysis.get_init_assignment(outer)
         outer_end = loop_analysis.get_loop_end(outer)
         if outer_start is None or outer_end is None:
-            return False
+            return None
         K_expr, K_const = tile
-        # ``outer_start`` need not be 0: a tiled stencil walks tile origins over the interior ``[S, N)`` (e.g. ``for ii
-        # in range(1, N-1-K, K)``).
-        outer_start_sym = symbolic.simplify(outer_start)
-
         # Walk down through perfect 1-child intermediate chains and pick the first descendant LoopRegion whose shape +
         # audit match the tile-pair contract with ``outer``.
-        case: str | None = None
-        inner_stride: symbolic.SymbolicType = None
-        needs_div_assumption = False
-        clamped = False
-        inner: LoopRegion | None = None
         for candidate in _iter_candidate_inners(outer):
             if not candidate.loop_variable:
                 continue
@@ -815,14 +820,30 @@ class UntileLoops(ppl.Pass):
                 continue
             if candidate.parent_graph is not outer and not tiles_visit_points_in_order(outer, candidate):
                 continue
-            inner = candidate
-            case = cand_case
-            inner_stride = cand_stride
-            needs_div_assumption = cand_needs_div
-            clamped = cand_clamped
-            break
-        if inner is None:
+            return TileLoopPair(
+                inner=candidate,
+                case=cand_case,
+                inner_stride=cand_stride,
+                needs_div_assumption=cand_needs_div,
+                clamped=cand_clamped,
+                tile=K_expr,
+                outer_start=symbolic.simplify(outer_start),
+                outer_end=outer_end,
+            )
+        return None
+
+    def can_untile(self, outer: LoopRegion) -> bool:
+        """Whether :meth:`untile_loop` would collapse ``outer``; changes nothing."""
+        return self.match_tile_pair(outer) is not None
+
+    def untile_loop(self, outer: LoopRegion, sdfg: SDFG) -> bool:
+        """Collapse ``outer``, a loop over tiles, with the loop over one tile's points inside it; ``False``, with ``sdfg`` untouched, when ``outer`` is no such pair."""
+        pair = self.match_tile_pair(outer)
+        if pair is None:
             return False
+        inner, case, inner_stride = pair.inner, pair.case, pair.inner_stride
+        needs_div_assumption, clamped = pair.needs_div_assumption, pair.clamped
+        K_expr, outer_start_sym, outer_end = pair.tile, pair.outer_start, pair.outer_end
 
         # A cascade rung whose stride divides the tile only under an unprovable relation (symbolic tile and/or symbolic
         # stride) is admitted here; record ``K % S == 0`` so the terminal AssumeSymbolConstraints pass emits a runtime
@@ -921,4 +942,4 @@ class UntileMaps(ppl.Pass):
         return total or None
 
 
-__all__ = ["UntileLoops", "UntileMaps"]
+__all__ = ["TileLoopPair", "UntileLoops", "UntileMaps"]
