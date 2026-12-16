@@ -20,6 +20,7 @@ from dace.frontend.python.parser import DaceProgram
 from dace.libraries.blas import Gemm
 from dace.libraries.standard.nodes.fill.node import FillLibraryNode
 from dace.libraries.standard.nodes.scan import Scan, ScanOp
+from dace.transformation.passes.gpu_specialization.gpu_specialization_pipeline import GPUSpecializationOptions
 from tests.codegen.cpf.conftest import assert_standalone_units, entry_argtypes, render_gpu, require_gpu_backend
 from tests.codegen.cpf.test_emission_cuda import nvcc_library
 
@@ -173,8 +174,12 @@ def test_a_block_level_fill_renders_as_its_lane_loop(language: str):
 # The arms of a row's if/else (a fill and a copy) are one selecting [M, N] map: a 2-D grid, no lane loop per arm.
 @pytest.mark.parametrize("language", ["cuda", "hip"])
 def test_a_masked_row_fill_or_copy_is_one_two_dimensional_selecting_kernel(language: str):
-    with dace.config.set_temporary("optimizer", "canonicalization", "gpu_auto_specialize", value=False):
-        device = render_gpu(masked_rows, f"cpf_masked_rows_{language}", language=language).device_code
+    device = render_gpu(
+        masked_rows,
+        f"cpf_masked_rows_{language}",
+        language=language,
+        gpu=GPUSpecializationOptions(auto_specialize=False),
+    ).device_code
     assert device.count("__global__") == 1, device
     assert "? 0.0 :" in device and "+= 256" not in device, device
 

@@ -489,13 +489,14 @@ def _tasklet_labels(sdfg):
 
 @pytest.mark.parametrize("kernel", ["transpose", "store"])
 def test_preprocess_pipeline_inserts_memory_engine_copies(kernel):
-    """With ``memory_engine_copies``, the experimental GPU preprocessing selects and expands the memory engine."""
+    """After ``InsertMemoryEngineBulkCopies``, the experimental GPU preprocessing expands the memory engine."""
     sdfg, _, is_load = _tma_kernel_without_implementation(kernel)
     with (
         dace.config.set_temporary("compiler", "cuda", "backend", value="cuda"),
         dace.config.set_temporary("compiler", "cuda", "cuda_arch", value="90"),
     ):
-        GPUCodegenPreprocessPipeline(memory_engine_copies=True).apply_pass(sdfg, {})
+        InsertMemoryEngineBulkCopies().apply_pass(sdfg, {})
+        GPUCodegenPreprocessPipeline().apply_pass(sdfg, {})
     assert _count_copy_nodes(sdfg) == 0
     labels = _tasklet_labels(sdfg)
     assert "tma_copy_tma_desc_init" in labels
@@ -504,7 +505,7 @@ def test_preprocess_pipeline_inserts_memory_engine_copies(kernel):
 
 
 def test_preprocess_pipeline_memory_engine_copies_disabled():
-    """By default (``compiler.cuda.memory_engine_copies`` is off) the memory engine is not selected."""
+    """Without ``InsertMemoryEngineBulkCopies`` the preprocessing does not select the memory engine."""
     sdfg, _, _ = _tma_kernel_without_implementation("transpose")
     with (
         dace.config.set_temporary("compiler", "cuda", "backend", value="cuda"),
@@ -517,15 +518,16 @@ def test_preprocess_pipeline_memory_engine_copies_disabled():
 @pytest.mark.parametrize("kernel", ["transpose", "store"])
 # Reproducer: Fix more compilation errors (ec3434a930)
 def test_codegen_selects_memory_engine_copies(kernel):
-    """Code generation applies ``compiler.cuda.memory_engine_copies`` before library nodes get a default expansion."""
+    """Code generation keeps the memory engine copies ``InsertMemoryEngineBulkCopies`` selected before it."""
     _, _, is_load = _TMA_KERNELS[kernel]
     for enabled in (True, False):
         sdfg, _, _ = _tma_kernel_without_implementation(kernel)
         with (
             dace.config.set_temporary("compiler", "cuda", "backend", value="cuda"),
             dace.config.set_temporary("compiler", "cuda", "implementation", value="experimental"),
-            dace.config.set_temporary("compiler", "cuda", "memory_engine_copies", value=enabled),
         ):
+            if enabled:
+                InsertMemoryEngineBulkCopies().apply_pass(sdfg, {})
             code = {obj.title: obj.clean_code for obj in sdfg.generate_code()}
         # Loads are asynchronous by default: ``InsertAsyncWaits`` waits on their arrival token
         call = "dace::cuda::tma_load_async<2>" if is_load else "dace::cuda::tma_store<2>"
@@ -536,15 +538,13 @@ def test_codegen_selects_memory_engine_copies(kernel):
 @pytest.mark.gpu
 @pytest.mark.parametrize("kernel", ["transpose", "store"])
 def test_experimental_codegen_memory_engine_copies(kernel):
-    """End to end: the experimental codegen with ``compiler.cuda.memory_engine_copies`` computes correctly."""
+    """End to end: the experimental codegen computes correctly with ``InsertMemoryEngineBulkCopies`` applied."""
     cp = _require_memory_engine()
     sdfg, expected, _ = _tma_kernel_without_implementation(kernel)
     A = (cp.arange(_TMA_M * _TMA_N) % 50).astype(cp.float64).reshape((_TMA_M, _TMA_N))
     B = cp.zeros_like(expected(A))
-    with (
-        dace.config.set_temporary("compiler", "cuda", "implementation", value="experimental"),
-        dace.config.set_temporary("compiler", "cuda", "memory_engine_copies", value=True),
-    ):
+    with dace.config.set_temporary("compiler", "cuda", "implementation", value="experimental"):
+        InsertMemoryEngineBulkCopies().apply_pass(sdfg, {})
         sdfg(A=A, B=B)
     cp.testing.assert_array_equal(expected(A), B)
 

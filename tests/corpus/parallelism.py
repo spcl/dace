@@ -46,7 +46,7 @@ from tests.corpus.tsvc import tsvc as _TS
 from tests.corpus.tsvc_2_5 import tsvc_2_5 as _T25
 
 #: The correct CPU canonicalize parameters (the numerical gate's ``_CPU`` set).
-#: ``peel_limit`` is overridable for the peel study (default: the config value); the rest are the CPU defaults.
+#: ``peel_limit`` is overridable for the peel study (default: ``DEFAULT_PEEL_LIMIT``); the rest are the CPU defaults.
 
 # Every corpus compares through ``polybench.outputs_match``, whose tolerance is DTYPE-AWARE:
 # integers and bools exactly, fp32 with an fp32-appropriate tolerance, fp64 tightly. A single

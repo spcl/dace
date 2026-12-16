@@ -94,20 +94,6 @@ required:
                     function, if True the exception is raised further. Otherwise
                     the exception is printed as a warning.
 
-            gpu_taskloop_heuristics:
-                type: bool
-                default: false
-                title: "Recognize kernel-launching maps as host taskloops"
-                description: >
-                    Let ``OffloadToAccelerator`` keep a map on the host when its body only launches
-                    work, rather than making every top-level map a kernel. A map qualifies when all
-                    computation under it sits inside inner maps (its own scope holds no tasklet), or
-                    when it encloses a library node that is neither a copy nor a fill -- a
-                    device-wide call such as a BLAS node cannot be issued from inside a kernel, so
-                    every map around it has to stay host code. The maps and library nodes below such
-                    a taskloop become the kernels, nested SDFGs included, which is the ICON blocking
-                    shape: the ``nblks`` map launches, the ``nproma``/``nlev`` maps compute.
-
             canonicalization:
                 type: dict
                 title: Canonicalization pipeline defaults
@@ -116,31 +102,6 @@ required:
                     passes. Each seeds the matching pass Property default (read once
                     at import); an explicit constructor argument still overrides.
                 required:
-                    unroll_limit:
-                        type: int
-                        default: 10
-                        title: Short-loop unroll limit
-                        description: >
-                            Fully unroll constant-trip loops with at most this many
-                            iterations (0 disables). Seeds ``ShortLoopUnroll.unroll_limit``.
-
-                    unroll_tasklet_budget:
-                        type: int
-                        default: 200
-                        title: Short-loop unroll tasklet budget
-                        description: >
-                            Leave a constant-trip loop rolled when its body holds a map or more
-                            than this many tasklets (nested SDFGs included). Inner loops do not
-                            block it. Seeds ``ShortLoopUnroll.unroll_tasklet_budget``.
-
-                    peel_limit:
-                        type: int
-                        default: 8
-                        title: Best-effort loop peel limit
-                        description: >
-                            Bounds the wrapping-modulo peel to 1..peel_limit iterations
-                            (0 disables). Seeds ``BestEffortLoopPeeling.peel_limit``.
-
                     guards:
                         type: bool
                         default: true
@@ -149,16 +110,6 @@ required:
                             Let canonicalization version a loop behind a runtime entry guard
                             (the VersionUnder*Premises passes, ScatterToGuardedMaps).
                             False keeps such loops sequential, for an ablation.
-
-                    private_large_fills:
-                        type: bool
-                        default: false
-                        title: Privatize a problem-sized buffer a loop refills
-                        description: >
-                            Let LoopToMap give each iteration its own copy of a problem-sized buffer that is only
-                            zero-filled outside the loop and written before it is read inside, on the heap rather than
-                            the thread stack. ``canonicalize`` and ``auto_optimize`` set it for the CPU target; the GPU keeps such a loop
-                            sequential, as a host map around kernels cannot be offloaded.
 
                     smt:
                         type: bool
@@ -170,57 +121,6 @@ required:
                             scan lifting). False runs every pass as if z3 were not installed, for an ablation.
                             Read on every query.
 
-                    fp_stable:
-                        type: bool
-                        default: true
-                        title: Reassociated float results are stable
-                        description: >
-                            Let canonicalization lift a floating-point reduction whose reassociated result
-                            reaches a discrete value (an integer or boolean container, a symbol, or a branch
-                            or loop condition), reporting the flow with a warning and continuing -- the caller
-                            asserts the outcome does not depend on the summation order. False raises instead,
-                            refusing to continue. Read on every canonicalization.
-
-                    gpu_auto_specialize:
-                        type: bool
-                        default: true
-                        title: Vectorize GPU kernels along their unit-stride axis
-                        description: >
-                            Give each thread of a GPU kernel 16 / e consecutive elements of its threadIdx.x axis,
-                            loaded and stored as one aligned 16-byte word per access (``AutoSpecializeKernels``), when
-                            every array the kernel touches along that axis is unit stride on it. Gathers, stencils,
-                            write-conflict-resolved outputs and kernels already tiled into thread blocks stay as they
-                            are. Runs before ``gpu_coarsen_factor``'s tiling, which skips the kernels it strided.
-
-                    gpu_coarsen_factor:
-                        type: int
-                        default: 4
-                        title: GPU thread coarsening factor
-                        description: >
-                            Points of an outer axis each thread of a multi-dimensional GPU kernel computes,
-                            under an explicit thread block whose lanes walk the coalesced axis
-                            (``TileKernelsCoalesced``); one-dimensional, warp-tiled and tree-reduction kernels
-                            keep their selected block. 1 disables. Measured on MI300A, 20 2-D / 3-D LLR kernels at M
-                            (then with 64-lane blocks): 4 is 1.05x geomean over 1 (stencils up to 1.25x).
-
-                    gpu_dynamic_maps:
-                        type: bool
-                        default: false
-                        title: Load-balance data-bounded inner maps of GPU kernels
-                        description: >
-                            Make a one-dimensional kernel's inner map whose range is read from memory (a CSR row)
-                            a GPU_ThreadBlock_Dynamic map (``DynamicRowKernels``), its block sized by
-                            compiler.cuda.dynamic_map_block_size, instead of a thread block per outer iteration.
-
-                    gpu_loaded_bound_lanes:
-                        type: int
-                        default: 128
-                        title: Lanes of a GPU kernel's collapsed data-bounded inner map
-                        description: >
-                            Threads of the block that runs one iteration of a kernel whose collapsed inner map has a
-                            range read from memory (ragged attention's rows over heads), in place of the 256 of other
-                            block-tiled kernels (``BlockTileKernels``); a one-dimensional row folded into one element
-                            (a CSR row) takes one warp. Raised to the warp size at least.
     compiler:
         type: dict
         title: Compiler
@@ -932,17 +832,6 @@ required:
                             stream across all SDFG calls and synchronizes at its own host reads. Sink states
                             that write host-visible outputs are synchronized regardless of this setting.
                         default: true
-
-                    memory_engine_copies:
-                        type: bool
-                        title: Use the memory engine for in-kernel copies
-                        description: >
-                            If enabled, the GPU preprocessing of ExperimentalCUDACodeGen runs
-                            InsertMemoryEngineBulkCopies, which selects the MemoryEngineBulk (TMA)
-                            implementation for every in-kernel GPU_Global <-> GPU_Shared CopyLibraryNode
-                            the memory engine supports. Copies with an explicitly chosen implementation,
-                            and every copy on GPUs older than compute capability 9.0, are left unchanged.
-                        default: false
 
             #############################################
             # MPI compiler

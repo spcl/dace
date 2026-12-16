@@ -9,7 +9,7 @@ from typing import Any
 from ordered_set import OrderedSet
 
 from dace import SDFG, data, properties, symbolic
-from dace.config import Config, set_temporary
+from dace.config import Config
 from dace.libraries.fft.hermitian import MarkHermitianInputs
 from dace.sdfg.state import ControlFlowRegion
 from dace.sdfg.utils import specialize_scalars, specialize_symbols
@@ -21,6 +21,7 @@ from dace.transformation.dataflow.mapreduce import MapReduceFusion, MapWCRFusion
 from dace.transformation.dataflow.nested_map_fission import NestedMapFission
 from dace.transformation.dataflow.redundant_array import RedundantArray, RedundantMapReadCopy
 from dace.transformation.dataflow.trivial_map_elimination import TrivialMapElimination
+from dace.transformation.interstate.loop_to_map import private_large_fills
 from dace.transformation.interstate.trivial_loop_elimination import TrivialLoopElimination
 from dace.transformation.passes.analysis import canon_stats
 from dace.transformation.passes.analysis.float_to_discrete import FloatToDiscreteFlow
@@ -1326,7 +1327,7 @@ def canonicalize_under_authority(
     wavefront: bool = True,
 ) -> SDFG:
     """The body of :func:`canonicalize`, run with the SDFG's symbol dtypes already in scope."""
-    with set_temporary("optimizer", "canonicalization", "private_large_fills", value=target == "cpu"):
+    with private_large_fills(target == "cpu"):
         CanonicalizationPipeline(
             validate=validate,
             validate_all=validate_all,

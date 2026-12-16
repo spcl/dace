@@ -2,6 +2,7 @@
 """Loop to map transformation"""
 
 import contextlib
+import contextvars
 import copy
 import enum
 import itertools
@@ -1916,17 +1917,29 @@ def problem_sized(sdfg: SDFG, name: str) -> bool:
     return not (size.is_number or symbolic.is_small(size, sdfg.facts()))
 
 
+#: Whether a problem-sized buffer a loop refills gets a private copy per iteration. A pipeline sets it for its target:
+#: on the CPU each copy goes to the heap; on the thread stacks a copy per concurrent iteration overflowed them
+#: (icon_aes_graupel's level loop), and on the GPU it left a host map around kernels.
+PRIVATE_LARGE_FILLS: contextvars.ContextVar[bool] = contextvars.ContextVar("private_large_fills", default=False)
+
+
+@contextlib.contextmanager
+def private_large_fills(value: bool):
+    """Sets :data:`PRIVATE_LARGE_FILLS` within the block."""
+    token = PRIVATE_LARGE_FILLS.set(value)
+    try:
+        yield
+    finally:
+        PRIVATE_LARGE_FILLS.reset(token)
+
+
 def dead_fill(state: SDFGState, name: str) -> bool:
     """Whether ``state`` writes ``name`` and never reads it: an initialization nothing consumes, which a loop that
     writes ``name`` before each read leaves dead (``counts = np.zeros(3)`` ahead of a loop that refills it). A
-    problem-sized buffer stays shared unless ``optimizer.canonicalization.private_large_fills`` is set (the CPU
-    target, where each copy goes to the heap): on the thread stacks a copy per concurrent iteration overflowed
-    them (icon_aes_graupel's level loop), and on the GPU it left a host map around kernels."""
+    problem-sized buffer stays shared unless :data:`PRIVATE_LARGE_FILLS` is set."""
     if not all(all(e.data.is_empty() for e in state.out_edges(n)) for n in state.data_nodes() if n.data == name):
         return False
-    return Config.get_bool("optimizer", "canonicalization", "private_large_fills") or not problem_sized(
-        state.sdfg, name
-    )
+    return PRIVATE_LARGE_FILLS.get() or not problem_sized(state.sdfg, name)
 
 
 def split_loop_containers(sdfg: SDFG, loop_states: OrderedSet, ctx: "LiftContext") -> tuple[set[str], set[str]]:

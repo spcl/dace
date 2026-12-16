@@ -19,7 +19,7 @@ than its row's, so the row's private accumulator becomes the accumulation into i
 (atomic), which the accumulator was initialized from and written back to.
 
 The block size is ``compiler.cuda.dynamic_map_block_size``. The pass runs only when
-``optimizer.canonicalization.gpu_dynamic_maps`` is set, before ``BlockTileKernels``, which then leaves the kernel
+``GPUSpecializationOptions.dynamic_maps`` is set, before ``BlockTileKernels``, which then leaves the kernel
 alone.
 """
 
@@ -27,7 +27,6 @@ import copy
 from typing import Any
 
 from dace import SDFG, Memlet, SDFGState, dtypes, symbolic
-from dace.config import Config
 from dace.sdfg import nodes
 from dace.transformation import helpers as xfh
 from dace.transformation import pass_pipeline as ppl
@@ -42,10 +41,6 @@ DYNAMIC_SPREAD = (
     "dynamic, a work queue per thread block: a long range runs over the block, a medium one over its warp, the "
     "short ones over the warp's lanes; the partials accumulate atomically"
 )
-
-
-def enabled() -> bool:
-    return Config.get_bool("optimizer", "canonicalization", "gpu_dynamic_maps")
 
 
 def kernel_sdfgs(state: SDFGState, kernel: nodes.MapEntry) -> list[SDFG]:
@@ -162,8 +157,6 @@ class DynamicRowKernels(ppl.Pass):
 
     def apply_pass(self, sdfg: SDFG, pipeline_results: dict[str, Any]) -> int | None:
         """:returns: how many kernels became dynamic, or ``None`` if none did."""
-        if not enabled():
-            return None
         kernels = [
             (node, state)
             for node, state in sdfg.all_nodes_recursive()

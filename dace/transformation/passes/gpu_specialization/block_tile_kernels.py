@@ -33,7 +33,6 @@ from ordered_set import OrderedSet
 from dace import SDFG, Memlet, SDFGState, cpf_lowering, data, dtypes, properties, subsets, symbolic
 from dace import graphlib as nx
 from dace.codegen.common import gpu_warp_size
-from dace.config import Config
 from dace.cpf_lowering import LoopClass, Reason, reason_of
 from dace.frontend import operations
 from dace.libraries.standard.block_reduce import BLOCK_COLLECTIVE_THREADS
@@ -186,9 +185,8 @@ def loaded_symbols(sdfg: SDFG) -> set[str]:
 
 
 def loaded_bound_lanes() -> int:
-    """The lanes of a block whose collapsed inner map's range is read from memory (``gpu_loaded_bound_lanes``), a warp
-    at least."""
-    return max(Config.get("optimizer", "canonicalization", "gpu_loaded_bound_lanes"), gpu_warp_size())
+    """The lanes of a block whose collapsed inner map's range is read from memory, a warp at least."""
+    return max(128, gpu_warp_size())
 
 
 def bounded_by_memory(state: SDFGState, inner: nodes.MapEntry) -> bool:
@@ -679,7 +677,7 @@ class BlockTileKernels(ppl.Pass):
             }
             # A range read from memory is a sparse row, tens of iterations long: a full block would idle most of its
             # lanes, so a row folded into one element takes a warp (Bell and Garland's CSR-vector kernel) and a
-            # collapsed ragged map, several axes long, gpu_loaded_bound_lanes.
+            # collapsed ragged map, several axes long, loaded_bound_lanes().
             width = BLOCK_COLLECTIVE_THREADS
             if flattened and all(bounded_by_memory(owner, inner) for owner, inner in strided):
                 width = loaded_bound_lanes()

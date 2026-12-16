@@ -27,7 +27,6 @@ from ordered_set import OrderedSet
 
 import dace
 from dace import dtypes, properties
-from dace.config import Config
 from dace.frontend.operations import detect_reduction_type
 from dace.libraries.standard.nodes.reduce import Reduce
 from dace.libraries.standard.nodes.scan import Scan, ScanOp
@@ -211,16 +210,11 @@ class FloatToDiscreteFlow(ppl.Pass):
             sinks = graph.reached_from(source)
             if sinks:
                 found.append(FloatToDiscrete(source[1], sinks))
-        # fp_stable rules a flow that reaches a discrete value: true (the default) warns and continues; false raises,
-        # refusing to continue -- never rolling back nor permitting a lift already performed.
+        # A flow that reaches a discrete value is reported and canonicalization continues
         if found:
-            report = (
+            warnings.warn(
                 f"{sdfg.name}: the reassociated floating-point result(s) {', '.join(map(str, found))} reach a "
                 "discrete value (an integer or boolean container, a symbol, or a branch or loop condition), so the "
                 "outcome may depend on the summation order"
             )
-            if Config.get_bool("optimizer", "canonicalization", "fp_stable"):
-                warnings.warn(report + "; continuing (optimizer.canonicalization.fp_stable is true)")
-            else:
-                raise RuntimeError(report + "; refusing to continue (optimizer.canonicalization.fp_stable is false)")
         return found
