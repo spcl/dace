@@ -4,9 +4,11 @@
 import math
 from typing import Any
 
+from ordered_set import OrderedSet
+
 from dace import SDFG, data, properties, symbolic
 from dace.sdfg import propagation
-from dace.sdfg.state import LoopRegion
+from dace.sdfg.state import ControlFlowBlock, LoopRegion, SDFGState, SymbolResolver
 from dace.symbolic import as_basic, as_expr
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation import transformation
@@ -144,12 +146,12 @@ class MoveLoopIntoMapGated(ppl.Pass):
     def depends_on(self) -> list[type[ppl.Pass] | ppl.Pass]:
         return []
 
-    def try_interchange(self, loop: LoopRegion, gpu: bool) -> bool:
-        """Interchange ``loop`` with its map when the policy approves; whether it did."""
+    def try_interchange(self, loop: LoopRegion, gpu: bool) -> list[ControlFlowBlock] | None:
+        """Interchange ``loop`` with its map when the policy approves; the blocks that replaced it, or ``None``."""
         if self.single_iteration_only and not single_iteration_lanes(loop):
-            return False
+            return None
         if gpu and not interchange_pays_on_gpu(loop, loop.sdfg):
-            return False
+            return None
         # A short constant loop moves in whole on CPU too: its body's maps of one range (velocity's gather and
         # accumulation per neighbour) become one map whose unrolled loop keeps the accumulator in a register.
         short = not gpu and short_constant_trip(loop, loop.sdfg)
@@ -161,11 +163,13 @@ class MoveLoopIntoMapGated(ppl.Pass):
         slices = gpu and slices_on_plain_lanes(loop)
         options = {"cfg_body": gpu or short or repeat, "lane_axis": repeat or slices, "shared_axes": slices}
         if not MoveLoopIntoMap.can_be_applied_to(loop.sdfg, options=options, loop=loop):
-            return False
+            return None
         if not gpu and not (short or repeat or interchange_lowers_stride(loop, loop.sdfg)):
-            return False
+            return None
+        parent = loop.parent_graph
+        before = OrderedSet(parent.nodes())
         MoveLoopIntoMap.apply_to(loop.sdfg, options=options, loop=loop, verify=False, annotate=False)
-        return True
+        return [block for block in parent.nodes() if block not in before]
 
     def apply_pass(self, sdfg: SDFG, _: dict[str, Any]) -> int | None:
         """Interchange every approved loop<->map pair in ``sdfg``."""
@@ -180,20 +184,45 @@ class MoveLoopIntoMapGated(ppl.Pass):
         changed = True
         while changed:
             changed = False
+            changed_states: list[SDFGState] = []
             stale: set[LoopRegion] = set()
             live: set[LoopRegion] | None = None
             for loop in live_loops():
                 if loop in refused or loop in stale or (live is not None and loop not in live):
                     continue
                 around = set(enclosing_loops(loop, across_nested=True))
-                if not self.try_interchange(loop, gpu):
+                placed = self.try_interchange(loop, gpu)
+                if placed is None:
                     refused.add(loop)
                     continue
+                for block in placed:
+                    changed_states.extend([block] if isinstance(block, SDFGState) else block.all_states())
                 applied += 1
                 changed = True
                 refused -= around
                 stale |= around
                 live = set(live_loops())
             if changed:
-                propagation.propagate_memlets_sdfg(sdfg)
+                propagate_changed(changed_states)
         return applied or None
+
+
+def propagate_changed(states: list[SDFGState]) -> None:
+    """Propagate memlets in ``states`` only, then the state annotations of their SDFGs, then out through every
+    nested SDFG node around them: what a whole-SDFG propagation would change after rewriting just these states."""
+    symbols = SymbolResolver()
+    owners: OrderedSet[SDFG] = OrderedSet()
+    for state in states:
+        propagation.propagate_memlets_state(state.sdfg, state, symbols)
+        owners.add(state.sdfg)
+    for owner in owners:
+        propagation.reset_state_annotations(owner)
+        propagation.propagate_states(owner)
+        nested = owner
+        while nested.parent_nsdfg_node is not None:
+            outer_state = nested.parent
+            propagation.propagate_memlets_nested_sdfg(outer_state.sdfg, outer_state, nested.parent_nsdfg_node, symbols)
+            propagation.propagate_memlets_scope(
+                outer_state.sdfg, outer_state, outer_state.scope_leaves(), symbols=symbols
+            )
+            nested = outer_state.sdfg
