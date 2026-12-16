@@ -43,8 +43,7 @@ def names_in(code: str | ast.AST) -> OrderedSet[str]:
 
 
 def holds_constant(sdfg: SDFG, name: str, dtype: data.Data, value: Any) -> bool:
-    """Whether the constant ``name`` visible in ``sdfg`` (its own or an enclosing SDFG's) has the descriptor
-    ``dtype`` and the value ``value``."""
+    """Whether visible constant ``name`` in ``sdfg`` has ``dtype`` and value ``value``."""
     while sdfg is not None and name not in sdfg.constants_prop:
         sdfg = sdfg.parent_sdfg
     if sdfg is None:
@@ -55,8 +54,7 @@ def holds_constant(sdfg: SDFG, name: str, dtype: data.Data, value: Any) -> bool:
 
 
 def staying_descriptor_symbols(sdfg: SDFG, states: list[SDFGState], moved: Collection[str]) -> OrderedSet[str]:
-    """The symbols the descriptors left outside ``states`` mention: those of ``sdfg`` not in ``moved`` and those of
-    the SDFGs not nested in ``states``."""
+    """Symbols mentioned by descriptors outside ``states`` (excluding moved and inside descriptors)."""
     inner = {
         id(nested)
         for state in states
@@ -80,16 +78,7 @@ from dace.sdfg.symbol_repo import move_scopes
 def nest_sdfg_subgraph(
     sdfg: SDFG, subgraph: SubgraphView, start: ControlFlowBlock | None = None, keep_outside: Collection[str] = ()
 ) -> SDFGState:
-    """
-    Nests an SDFG subgraph (SDFGStates and InterstateEdges).
-
-    :param sdfg: The SDFG containing the subgraph.
-    :param subgraph: The SubgraphView description of the subgraph.
-    :param start: The start state of the subgraph.
-    :param keep_outside: Transients that stay in ``sdfg`` and cross the boundary as connectors even when
-                         only the subgraph uses them.
-    :return: The SDFGState containing the NestedSDFG node (containing the nested SDFG subgraph).
-    """
+    """Nest an SDFG state/interstate subgraph; returns the state holding the NestedSDFG."""
 
     # Nest states
     blocks: list[ControlFlowBlock] = subgraph.nodes()
@@ -142,8 +131,7 @@ def nest_sdfg_subgraph(
             rset, wset = state.read_and_write_sets()
             read_set |= rset
             write_set |= wset
-            # A node joined by empty memlets alone orders its neighbors and moves no data, so neither set names its
-            # container, yet the nest holds the node and needs the descriptor
+            # An empty-memlet-only node moves no data; keep its container descriptor in the nest.
             read_set |= {n.data for n in state.data_nodes()} - rset - wset
             # Add to write set also scalars between tasklets
             for src_node in state.nodes():
@@ -174,15 +162,8 @@ def nest_sdfg_subgraph(
                     if s in sdfg.arrays:
                         read_set.add(s)
 
-        # Find NestedSDFG's unique data -- the transients nothing OUTSIDE the subgraph observes, which
-        # move into the nest instead of crossing its boundary as connectors.
+        # Transients used only inside the subgraph move into the nest; include region blocks.
         rw_set = read_set | write_set
-        #
-        # ``blocks`` is the subgraph at BLOCK level, so it holds a control-flow region as ONE node
-        # while ``sdfg.states()`` yields the states nested inside it -- ``state in blocks`` therefore
-        # never matched for a region subgraph, and a transient used only inside an outlined
-        # LoopRegion still came back out as a connector. ``all_blocks`` is the same subgraph
-        # flattened to every block it contains, which is the container this test has to consult.
         inside = set(all_blocks)
         outside_names: set[str] = set()
         for block in sdfg.all_control_flow_blocks():
@@ -196,8 +177,7 @@ def nest_sdfg_subgraph(
                         outside_names.update(c.get_free_symbols())
             elif isinstance(block, LoopRegion):
                 outside_names.update(block.loop_condition.get_free_symbols())
-        # A promoted scalar is read by NAME on an interstate edge, not through an access node, so the
-        # node walk alone would call it unused and move a live value into the nest.
+        # A promoted scalar read by name on an interstate edge is still used; keep it outside.
         for edge in sdfg.all_interstate_edges():
             if edge.src not in inside or edge.dst not in inside:
                 outside_names.update(edge.data.free_symbols)
@@ -206,11 +186,7 @@ def nest_sdfg_subgraph(
             if sdfg.arrays[name].transient and name not in outside_names and name not in keep_outside:
                 unique_set.add(name)
 
-        # Find NestedSDFG's connectors. Ordered: these name the nested SDFG's connectors and fix
-        # the order its access nodes are wired, which numbers the enclosing map's IN_n / OUT_n.
-        # Sorted, since a set of container names carries no order of its own to preserve.
-        # A constant only read inside is a constant of the nest too, declared there as here: a connector
-        # would bind a parameter of the very name the nest declares ``constexpr``
+        # Connectors stay ordered for deterministic IN_n/OUT_n; constants read only inside stay constants of the nest.
         constant_reads = {n for n in read_set if n in sdfg.constants_prop and n not in write_set}
         read_set = OrderedSet(
             sorted(
@@ -219,9 +195,8 @@ def nest_sdfg_subgraph(
         )
         write_set = OrderedSet(sorted(n for n in write_set if n not in unique_set or not sdfg.arrays[n].transient))
 
-        # Find defined subgraph symbols
-        use_sites, all_descriptor_symbols = loop_analysis.symbol_use_sites(sdfg)  # indexed once for all queries
-        # A descriptor that moves into the nest is evaluated there, not where the parent reads exit values
+        # Index defined symbols once; moved descriptors are evaluated in the nest.
+        use_sites, all_descriptor_symbols = loop_analysis.symbol_use_sites(sdfg)
         descriptor_symbols = staying_descriptor_symbols(sdfg, states, unique_set)
         inside_sites: set[int] = {id(b) for b in all_blocks}
         inside_sites.update(id(e) for e in is_edges)
@@ -242,31 +217,25 @@ def nest_sdfg_subgraph(
                     continue
                 if self_referencing:
                     continue
-                # ``sdfg.symbols`` does not answer where the value comes from -- the Python frontend
-                # declares its indirection indices there too. Mapping a symbol the subgraph owns makes
-                # it free at the PARENT boundary, surfacing as a required root-SDFG argument.
+                # Do not map symbols the subgraph owns; that makes them free at the parent boundary.
                 observed = loop_analysis.symbol_used_outside(k, inside_sites, use_sites, descriptor_symbols)
                 if not observed:
-                    # A value the parent had before is no reason to hand the new one back: nothing reads it there
+                    # Parent values are not returned unless the subgraph assigns them.
                     unobserved_symbols.add(k)
                 if k not in incoming_symbols and not observed:
                     internal_symbols.add(k)
                     strictly_defined_symbols.add(k)
                 elif k not in sdfg.symbols:
                     strictly_defined_symbols.add(k)
-        # A counter is internal iff its init binds it outright (``i = 0``, not ``i = i + 1``) AND nothing
-        # outside the loop observes it. Declaration in ``sdfg.symbols`` answers neither question: DaCe
-        # declares every counter there, and this function deletes the declaration again.
+        # A counter is internal only if its init binds it outright and nothing outside the loop observes it.
         loop_regions: list[LoopRegion] = [b for b in all_blocks if isinstance(b, LoopRegion) and b.loop_variable]
         internal_counters: set[str] = set()
         external_counters: set[str] = set()
-        # Counters whose value the subgraph sets itself: never mapped from, nor declared for, the parent
+        # Counters initialized by the subgraph are neither mapped nor declared for the parent.
         outright_counters: set[str] = set()
         for b in loop_regions:
             defined_symbols.add(b.loop_variable)
-            # ``get_init_assignment`` returns None -- it does not raise -- when the init assigns the
-            # counter ambiguously or not at all. That is not "binds outright": the value comes in from
-            # outside, so the counter must keep both its declaration and its outbound propagation.
+            # Missing init assignment means external value: keep declaration and outbound propagation.
             init = loop_analysis.get_init_assignment(b) if b.init_statement else None
             binds_outright = not b.init_statement or (
                 init is not None and b.loop_variable not in symbolic.free_symbols_and_functions(init)
@@ -277,13 +246,10 @@ def nest_sdfg_subgraph(
                 b.loop_variable, b, sdfg, use_sites=use_sites, descriptor_symbols=descriptor_symbols
             )
             (internal_counters if internal else external_counters).add(b.loop_variable)
-        # Classification is per REGION but every consumer below is keyed by NAME, so a name several
-        # regions share is internal only when every one of them binds it internally.
+        # A name shared by regions is internal only if every binding region binds it internally.
         internal_counters -= external_counters
         strictly_defined_symbols.update(internal_counters)
-        # Every edge leaving the start block assigns these before anything in the subgraph reads them, so the
-        # caller's value is dead: mapping one in makes it free where nothing defines it yet (``k = 0`` ahead of a
-        # loop, read after the subgraph, became a required root-SDFG argument).
+        # Symbols assigned on every edge out of the start deaden the caller value: do not map them in.
         start_edges = graph.out_edges(source_node)
         outright_assigned: set[str] = set()
         if start_edges and all(e.dst in blocks for e in start_edges):
@@ -294,8 +260,7 @@ def nest_sdfg_subgraph(
 
         return_state = new_state = graph.add_state("nested_sdfg_parent")
 
-        # If there is a return that is being nested in, a conditional return is added right after the new nested SDFG
-        # which will be taken if the inner, nested return was hit.
+        # Nested conditional return: after the new nested SDFG, return if the inner return fired.
         ret_cond = None
         if len(return_blocks) > 0:
             ret_cond = ConditionalBlock("return_" + sdfg.label + "_from_nested", sdfg, graph)
@@ -316,8 +281,7 @@ def nest_sdfg_subgraph(
                 if isinstance(node, nodes.NestedSDFG):
                     node.sdfg.parent_sdfg = nsdfg
 
-        # Annotate any transitions to return blocks in the inner, nested SDFG by first setting the added transient
-        # scalar to 1 / true to detect that the inner SDFG returned.
+        # Mark transitions to inner return blocks by setting the added return transient.
         if len(return_blocks) > 0:
             for blk in nsdfg.all_control_flow_blocks():
                 if blk in return_blocks:
@@ -356,15 +320,11 @@ def nest_sdfg_subgraph(
         for name in constant_reads:
             nsdfg.arrays[name] = copy.deepcopy(sdfg.arrays[name])
 
-        # If there are symbols (new or not) assigned value in the subgraph, their values will be propagated to the
-        # (outer) SDFG through a symbol-scalar-symbol conversion. This is happening in two parts: (1) inside the nested
-        # SDFG (symbol -> scalar), (2) in the outer SDFG, just after the SDFGState containing the NestedSDFG node
-        # (scalar -> symbol).
+        # Exported symbols cross boundary via symbol-scalar-symbol conversion: inside nest, then after the state.
         ndefined_symbols = set()
         out_mapping = {}
         out_state = None
-        # A loop that initializes its variable binds it, so the variable is not visible after the loop
-        # A name an edge assigns without a declaration is typed by its edge, as code generation types it
+        # Loop init binds the variable; edge-assigned undeclared names take their edge type.
         types = {**sdfg.symbols, **nsdfg.symbols}
         enclosing = graph
         while enclosing is not None and enclosing is not sdfg:
@@ -375,12 +335,10 @@ def nest_sdfg_subgraph(
         for e in nsdfg.all_interstate_edges():
             ndefined_symbols.update(set(e.data.assignments.keys()))
             types.update({k: v for k, v in e.data.new_symbols(nsdfg, types).items() if k not in types})
-        # Nothing outside reads these, so the scalar and the extra state would be dead weight.
+        # Drop dead exported-symbol scalar and state when nothing outside reads them.
         ndefined_symbols -= internal_symbols
         ndefined_symbols.difference_update(unobserved_symbols)
-        # Export a counter only if something outside the loop observes it. Exporting unconditionally
-        # costs a ``symbolic_output`` state, and that state is a second component -- which defeated
-        # MapFission's single-component termination guard and let it renest forever (TSVC s1119).
+        # Export a counter only if observed outside; unconditional export adds a component and breaks MapFission.
         for b in loop_regions:
             if b.init_statement:
                 if b.loop_variable in internal_counters:
@@ -388,12 +346,7 @@ def nest_sdfg_subgraph(
                 else:
                     ndefined_symbols.add(b.loop_variable)
         if ndefined_symbols:
-            # Type every exported symbol BEFORE adding any state: an untypeable one has to raise out of a
-            # function that has not touched the graph yet, or the caller is left holding a half-built
-            # nested SDFG it cannot roll back. A counter's own loop is the authority on its type, since
-            # the declaration may sit in an SDFG this subgraph does not contain (TSVC s114 raised a bare
-            # ``KeyError: '_loop_it_0'`` here) -- consulted only for the counters actually exported,
-            # because ``new_symbols`` re-infers three expressions and copies every array dtype.
+            # Type exported symbols before mutating the graph; a counter's loop is authoritative for its type.
             counter_regions = {b.loop_variable: b for b in loop_regions}
             symbol_dtypes: dict[str, dtypes.typeclass] = {}
             for s in ndefined_symbols:
@@ -429,12 +382,8 @@ def nest_sdfg_subgraph(
                 out_state.add_edge(tasklet, "__out", acc, None, Memlet.from_array(nname, ndesc))
                 write_set.add(name)
 
-        # Add NestedSDFG node. ``strictly_defined_symbols`` already carries the counters the subgraph
-        # binds itself, and subtracting it is what keeps a region-bound iterator out of the mapping --
-        # mapping one makes it free at the PARENT boundary, where nothing defines it. Do NOT also drop
-        # the rest of ``defined_symbols``: an inter-state assignment target still crosses the boundary
-        # (nest-forge stages a float read as exactly such a symbol and needs it in the ABI).
-        # Only what the nest reads or assigns: a declared parent symbol it never touches would become free above it
+        # Map only symbols the nest reads or assigns; strictly defined counters stay internal.
+        # Interstate assignment targets still cross the boundary.
         fsymbols = set(nsdfg.free_symbols)
         fsymbols.update(defined_symbols)
         fsymbols = fsymbols - strictly_defined_symbols - outright_counters - outright_assigned
@@ -445,8 +394,7 @@ def nest_sdfg_subgraph(
         move_scopes(sdfg, nsdfg)
         for s in strictly_defined_symbols:
             if s in sdfg.symbols:
-                # The subgraph owns the symbol now: it keeps its declared type there, or codegen infers one from
-                # the assigned value (a float symbol set to ``3`` became an int64_t)
+                # Assigned symbols keep their declared type inside the nest.
                 if s not in nsdfg.symbols:
                     nsdfg.add_symbol(s, sdfg.symbols[s])
                 sdfg.remove_symbol(s)
@@ -457,8 +405,7 @@ def nest_sdfg_subgraph(
             new_state.add_edge(r, None, cnode, name, Memlet.from_array(name, sdfg.arrays[name]))
         for name in write_set:
             w = new_state.add_write(name)
-            # The nested blocks may write any part of the container, not each element: an exact whole-array write
-            # lets the offloader skip the copy-in, and the elements they leave come back as uninitialized memory.
+            # A boundary write may cover only part of the container; keep the subset so copy-in cannot be skipped.
             written = Memlet.from_array(name, sdfg.arrays[name])
             written.dynamic = True
             new_state.add_edge(cnode, name, w, None, written)
@@ -479,11 +426,7 @@ def nest_sdfg_subgraph(
 
 
 def nest_sdfg_control_flow(sdfg: SDFG):
-    """
-    Partitions the SDFG to subgraphs and nests them.
-
-    :param sdfg: The SDFG to be partitioned.
-    """
+    """Partition ``sdfg`` into subgraphs and nest them."""
     for nd in sdfg.nodes():
         if isinstance(nd, AbstractControlFlowRegion):
             nest_sdfg_subgraph(sdfg, SubgraphView(sdfg, [nd]))
@@ -497,41 +440,7 @@ def drop_folded_boundary_edge(
     nested_sdfg: nodes.NestedSDFG,
     is_input: bool,
 ) -> None:
-    """Remove ``edge`` and its scope plumbing once ``kept`` owns the nested connector they share.
-
-    :func:`nest_state_subgraph` gives the nested SDFG one descriptor -- hence one connector -- per
-    data name, so several boundary edges fold onto the same connector and only the first is
-    reconnected. Dropping the rest by simply not reconnecting them strands the ``IN_x``/``OUT_x``
-    pair each entered the enclosing scope through: nothing feeds it once the subgraph is removed,
-    and validation rejects the dangling connector. :func:`~dace.sdfg.utils.consolidate_edges` folds
-    such pairs away up front where it can, but it refuses to fold a read whose source access node is
-    written in the same state (that would move the read in front of the write), which is exactly the
-    case reaching here.
-
-    The nested connector carries the union of every folded subset, so ``kept``'s outer memlets are
-    widened to cover ``edge``'s before its path goes away.
-
-    ``edge`` is a happens-before as well as a transfer, and ``kept`` inherits only its own endpoint's
-    half of that. The outer endpoint of a folded edge that still has users is therefore left
-    concurrent with the nest -- the state then means whatever node order says, which is how cavity
-    flow's lid assignment ended up racing the column zeroing it must follow. Re-state the constraint
-    as an ordering edge instead.
-
-    A folded WRITE goes further: its outer access node is left with no producer at all, because the
-    write it received is now covered by ``kept``'s widened memlet on a DIFFERENT node. Anything
-    ordered after the stranded node is then ordered after nothing. The constraint has not gone away,
-    it has moved -- to the scope that now delivers the write -- so the ordering edges move with it.
-    ``u[:, 0] = 0; u[:, -1] = 0; u[-1, :] = 1`` is the case: both column writes fold onto one node,
-    and the lid's ordering edges are left hanging off the other, so the lid ran first and zeroed
-    corners came out where ones belong.
-
-    :param sdfg: SDFG holding the descriptors the union falls back to.
-    :param state: State holding both edges.
-    :param edge: Boundary edge being folded away.
-    :param kept: Boundary edge already reconnected to the shared nested connector.
-    :param nested_sdfg: The nested SDFG node both edges cross into.
-    :param is_input: ``edge`` enters the nested SDFG (its outer endpoint is ``edge.src``).
-    """
+    """Fold ``edge`` into ``kept``, widen the shared connector, and reattach ordering edges to its new owner."""
     kept_level, level = state.memlet_tree(kept).parent, state.memlet_tree(edge).parent
     while kept_level is not None and level is not None and kept_level.edge is not level.edge:
         kept_memlet, memlet = kept_level.edge.data, level.edge.data
@@ -540,18 +449,12 @@ def drop_folded_boundary_edge(
             kept_memlet.subset = widened if widened is not None else Range.from_array(sdfg.arrays[kept_memlet.data])
         kept_level, level = kept_level.parent, level.parent
     outer = edge.src if is_input else edge.dst
-    # The far end of the memlet PATH, not the immediate endpoint: a boundary edge of a nested map
-    # body ends at the enclosing MapExit, while the access node the write lands on -- and whose
-    # ordering edges are what go stale -- sits beyond it. Taken before the removal, which is what
-    # strands it.
+    # Record the far end of the memlet path before removal; ordering edges on the access node beyond the map go stale.
     path = state.memlet_path(edge)
     path_end = path[0].src if is_input else path[-1].dst
-    # What delivered the folded write to ``path_end``: the last hop's source, or the nested SDFG when
-    # ``edge`` is that hop. NOT ``kept``'s access node -- it may have other writers ordered after
-    # ``path_end`` (CloudSC: a later map writes the same node), so anchoring there closes a cycle.
+    # Anchor re-stated ordering to what delivered the folded write (last hop source or nested SDFG), not kept's node.
     anchor = nested_sdfg if path[-1] is edge else path[-1].src
-    # The inner endpoint has already moved into the nested state, where its own edges still use its connectors
-    # (a scope node's IN_/OUT_ pair included). Only the parent-side path is pruned; the moved node keeps them all.
+    # Inner endpoint already moved with its connectors; prune only the parent-side path.
     inner = edge.dst if is_input else edge.src
     kept_in, kept_out = dict(inner.in_connectors), dict(inner.out_connectors)
     utils.remove_edge_and_dangling_path(state, edge)
@@ -562,8 +465,7 @@ def drop_folded_boundary_edge(
         if name not in inner.out_connectors:
             inner.add_out_connector(name, dtype, force=True)
     if is_input:
-        # A dropped path can take its own root with it, and an endpoint nothing else uses carries no
-        # constraint worth restating. A fresh Memlet per edge -- never the object the old edge carried.
+        # Drop paths whose endpoint has no other use; construct a fresh Memlet per edge.
         if (
             outer in state.nodes()
             and state.degree(outer) > 0
@@ -573,7 +475,7 @@ def drop_folded_boundary_edge(
         return
     if utils.reanchor_stranded_ordering(state, path_end, anchor, is_input):
         return
-    # ``path_end`` keeps other writers or readers, and it still happens after the folded write.
+    # ``path_end`` retains other users and runs after the folded write.
     present = state.nodes()
     if (
         anchor in present
@@ -585,16 +487,7 @@ def drop_folded_boundary_edge(
 
 
 def nodes_between(state: SDFGState, subgraph_nodes: Iterable[nodes.Node]) -> list[nodes.Node]:
-    """The nodes of ``state`` outside ``subgraph_nodes`` that lie on a path leaving the set and coming back into it.
-
-    A set with such a node is not convex. Nesting it as it is leaves the path outside the new nested SDFG, so the
-    nest both feeds the node and is fed by it: a cycle. The node set closed over these nodes is the smallest convex
-    superset.
-
-    :param state: The state holding the nodes.
-    :param subgraph_nodes: The nodes of the subgraph.
-    :return: The nodes to add, in the order of ``state.nodes()``.
-    """
+    """Nodes outside ``subgraph_nodes`` on a leave-and-return path; adding them closes a nesting cycle."""
     inside = set(subgraph_nodes)
 
     def reach(edges_of, end_of) -> set[nodes.Node]:
@@ -612,10 +505,7 @@ def nodes_between(state: SDFGState, subgraph_nodes: Iterable[nodes.Node]) -> lis
 
 
 def split_shared_access_nodes(state: SDFGState, members: Collection[nodes.Node]) -> None:
-    """Give each top-level access node of ``members`` that feeds a code node outside them an outside twin of its
-    container, which takes those edges and is fed from it: the nest then writes the container through its output into
-    the parent, which keeps it (fuse_diamond: a map outside reads the node between two nested maps; the container
-    moved into the nest, and the map outside read data the parent no longer had)."""
+    """Give each top-level access node feeding outside code an outside twin so the nest can write through its output."""
     member_set = set(members)
     for node in [n for n in members if isinstance(n, nodes.AccessNode) and state.entry_node(n) is None]:
         leaving = [
@@ -637,28 +527,13 @@ def nest_state_subgraph(
     name: str | None = None,
     bound_inside: AbstractSet[str] = frozenset(),
 ) -> nodes.NestedSDFG:
-    """Turns a state subgraph into a nested SDFG. Operates in-place.
-
-    :param sdfg: The SDFG containing the state subgraph.
-    :param state: The state containing the subgraph.
-    :param subgraph: Subgraph to nest. Nodes on a path that leaves it and comes back (see :func:`nodes_between`) are
-                     nested with it.
-    :param name: An optional name for the nested SDFG.
-    :param bound_inside: Symbols the caller binds inside the nested SDFG next; they are neither mapped nor
-                         declared (see ``SDFGState.add_nested_sdfg``).
-    :return: The nested SDFG node.
-    :raise KeyError: Some or all nodes in the subgraph are not located in
-                     this state, or the state does not belong to the given
-                     SDFG.
-    :raise ValueError: The subgraph is contained in more than one scope.
-    """
+    """Nest a state subgraph in place, including leave-and-return cycle nodes; returns the NestedSDFG node."""
     if state.sdfg != sdfg:
         raise KeyError("State does not belong to given SDFG")
     if subgraph is not state and subgraph.graph is not state:
         raise KeyError("Subgraph does not belong to given state")
 
-    # A path that leaves the subgraph and comes back (a read-after-write through an access node the caller left out)
-    # would stay outside the nest and close a cycle with it: nest the nodes on it too.
+    # Include outside nodes on leave-and-return paths so the nest does not form a cycle with them.
     if subgraph is not state:
         between = nodes_between(state, subgraph.nodes())
         if between:
@@ -695,8 +570,7 @@ def nest_state_subgraph(
     scope = scope_tree[top_scopenode]
     ###
 
-    # Consolidate edges in top scope. A subgraph at the top level of its state has none: the
-    #  consolidation then matches no state and returns 0 after scanning every state of the SDFG.
+    # Consolidate top-scope edges only; a top-level subgraph matches no state.
     if scope.entry is not None:
         utils.consolidate_edges(sdfg, scope)
     snodes = subgraph.nodes()
@@ -708,27 +582,18 @@ def nest_state_subgraph(
         inputs.extend(edge for edge in state.in_edges(node) if edge.src not in snodes)
         outputs.extend(edge for edge in state.out_edges(node) if edge.dst not in snodes)
 
-    # Collect transients not used outside of subgraph (will be removed of
-    # top-level graph)
-    # NOTE: the name collections below are ORDERED (``dict`` used as an ordered set), not
-    # ``set``. They are iterated to insert descriptors into the nested SDFG, and a ``set`` of
-    # strings iterates in an order that depends on PYTHONHASHSEED -- so the nested SDFG's
-    # descriptor/connector order, and with it the generated code, changed from run to run.
-    # That is the durbin miscompile: same structure, different wiring, correct on some seeds.
+    # Ordered dicts as sets for deterministic descriptor/connector insertion independent of PYTHONHASHSEED.
     data_in_subgraph = dict.fromkeys(n.data for n in subgraph.nodes() if isinstance(n, nodes.AccessNode))
-    # Find other occurrences in SDFG
-    # ``other_nodes`` is only ever queried for these names, so collect occurrences of THESE and
-    # nothing else. Building a dict of every data name in the SDFG (two full scans) to then read a
-    # handful of entries was 20% of ``MapToForLoop.apply``.
+    # Collect outside occurrences only for the candidate names (avoids scanning the whole SDFG).
     wanted = {dname for dname in data_in_subgraph if sdfg.arrays[dname].transient}
 
     subgraph_edge_ids = {id(e) for e in subgraph.edges()}
     subgraph_node_set = dict.fromkeys(subgraph.nodes())  # hoisted: membership below else rebuilt per scanned node
     other_nodes = {}
-    # Lazily: the scan mostly stops at the first state, and ``states()`` would list every state first.
+    # Scan states lazily; most candidates stop at the first match.
     for s in sdfg.states():
         if len(other_nodes) == len(wanted):
-            break  # every name already has an occurrence outside; the rest of the scan cannot change an answer
+            break  # Every name already has an outside occurrence; stop scanning.
         for n in s.nodes():
             if isinstance(n, nodes.AccessNode) and n.data in wanted and n not in subgraph_node_set:
                 other_nodes[n.data] = None
@@ -743,24 +608,13 @@ def nest_state_subgraph(
                 other_nodes[dname] = None
 
     subgraph_transients = {}
-    # ``dname``, not ``data``: the module is imported under that name and is read further down.
+    # Use module alias ``dname``; ``data`` is imported under that name above.
     for dname in data_in_subgraph:
         if dname in wanted and dname not in other_nodes:
             subgraph_transients[dname] = None
 
-    # A boundary memlet must name the container on the PARENT side of its edge, and it does not
-    # always: a versioning pass renames the inner end of a staging copy and the memlet on the
-    # boundary edge follows the INNER name (``ScalarFission`` versioning ``c2`` into an outer
-    # ``c2_1`` plus a scope-local ``c2_0``, ``replicate_scope`` giving a remainder tail its own
-    # ``c2_0_0``). That container moves into the nested SDFG below, so a parent edge left naming it
-    # would reference data the parent no longer has, and its connector would be minted around the
-    # moved descriptor (moved-in ``c2_0_0`` -> connector ``c2_0_0_0``, parent memlet still
-    # ``c2_0_0`` -> ``KeyError`` in every consumer that resolves the memlet against the parent).
-    # Re-anchor such an edge on the AccessNode outside the subgraph. A wider memlet is unambiguous
-    # only when it carries the outer subset as its other subset (icon_scatter's per-iteration
-    # slice copy); then every edge from the outer node up to the boundary is restated in it. Any
-    # other wide memlet does not say which outer elements it moves, so it is left exactly as it is.
-    # An empty boundary edge names no container, and a scope-binding one may carry a connector on one side only
+    # Boundary memlets must name the parent container; re-anchor inner-renamed containers on the outside AccessNode.
+    # Widen only when other_subset gives the outer slice.
     outer_ends = []
     for e in inputs:
         if e.data.data is not None:
@@ -793,12 +647,10 @@ def nest_state_subgraph(
         boundary_edge.data.data = outer_node.data
         boundary_edge.data.subset = Range.from_array(outer_desc)
 
-    # Collect data used in access nodes within subgraph (will be referenced in
-    # full upon nesting)
+    # Collect data referenced by access nodes inside the subgraph.
     input_arrays = {}
     output_arrays = {}
-    # A boundary edge's own endpoint is that boundary's interface, whatever its other edges are. A copy memlet naming
-    # the edge's other end carries that container, and this one needs its own interface.
+    # A copy memlet naming the other endpoint belongs to that endpoint's interface.
     carried = {id(e.dst) for e in inputs if e.data.data == getattr(e.dst, "data", None) and e.data.data is not None} | {
         id(e.src) for e in outputs if e.data.data == getattr(e.src, "data", None) and e.data.data is not None
     }
@@ -810,10 +662,7 @@ def nest_state_subgraph(
                 input_arrays[node.data] = None
             if node.has_writes(state):
                 output_arrays[node.data] = state.in_edges(node)[0].data.wcr
-    # One container, one connector: a container a boundary edge already moves in a direction needs no
-    # full-array interface in that direction, and its boundary connector takes the container's own name
-    # (below). A second interface binds the same outer container twice, and its writebacks are unordered
-    # with the boundary one's.
+    # One connector per (container, direction); a second interface would leave writebacks unordered.
     for edge in inputs:
         input_arrays.pop(edge.data.data, None)
     for edge in outputs:
@@ -822,10 +671,7 @@ def nest_state_subgraph(
     # Create the nested SDFG
     nsdfg = SDFG(name or "nested_" + state.label)
 
-    # Scope symbols are declared with their types before the descriptors, which would declare them default-typed.
-    # Only what the moved nodes or their containers name: an unused one would become a free symbol outside.
-    # Reuse one state walk: enclosing LoopRegions/interstate names come from it, the top dataflow
-    # scope adds its own params next (a top-level `None` defines nothing, regions still count).
+    # Declare scope symbols with their real types before descriptors; only names the moved nodes/containers use.
     state_symbols = state.symbols_defined_at_state()
     symbols_at_top = state.symbols_defined_at(top_scopenode, state_symbols=state_symbols)
     if isinstance(top_scopenode, nodes.EntryNode):
@@ -834,11 +680,7 @@ def nest_state_subgraph(
     nested_data = {n.data for n in subgraph.nodes() if isinstance(n, nodes.AccessNode)}
     nested_data |= {e.data.data for e in [*inputs, *outputs] if e.data.data is not None}
     used_symbols |= {str(s) for name in nested_data for s in sdfg.arrays[name].free_symbols}
-    # Names the moved scopes bind (map/consume params, dynamic connectors): scope-bound inside the nest, so a
-    # transient shaped by one (``i + 1``) must not declare it default-typed via ``add_datadesc``.
-    # Outer scope names (e.g. an outer map `i` a nested inner map names) are scope-bound in the
-    # parent and map across the boundary: never globally declared, but also passed as bound names
-    # so an `i + 1` descriptor added before any scope exists does not default-declare them.
+    # Scope-bound names stay scope-bound; outer scope names are mapped, never globally declared.
     inner_bound: set[str] = set(bound_inside)
     for _node in subgraph.nodes():
         if isinstance(_node, nodes.EntryNode):
@@ -851,9 +693,7 @@ def nest_state_subgraph(
     parent_predicates = sdfg.symbol_repo.params.predicates
     parent_small = sdfg.symbol_repo.small
     parent_shape_declared = sdfg.symbol_repo.shape_declared
-    # Ordered: this drives ``add_symbol`` order, which is the nested SDFG's symbol order.
-    # Only independent outer extents (true SDFG symbols) are declared here, with parent
-    # assumptions; scope-bound names stay mapped/scope-bound, never globally declared.
+    # Preserve symbol order and parent assumptions; scope-bound names remain mapped.
     for v in dict.fromkeys([*symbols_at_top, *sdfg.symbols]):
         if v in nsdfg.symbols or v in nest_bound or v not in used_symbols:
             continue
@@ -868,31 +708,24 @@ def nest_state_subgraph(
         if v in parent_shape_declared:
             nsdfg.symbol_repo.shape_declared.add(v)
 
-    # Transients are added to the nested graph as-is. Copied, not shared: the parent keeps its own
-    # descriptor whenever the transient has another user (below), and one descriptor object living
-    # in two SDFGs is what validation rejects as a duplicate reference.
+    # Copy transient descriptors into the nest so no descriptor object is shared across SDFGs.
     for name in subgraph_transients:
         nsdfg.add_datadesc(name, copy.deepcopy(sdfg.arrays[name]), bound_names=nest_bound)
 
-    # Input/output data that are not source/sink nodes are added to the graph
-    # as non-transients
-    # ``input_arrays.keys() | output_arrays.keys()`` would be a plain ``set`` again --
-    # union the ordered way.
+    # Add non-transient boundary data; union ordered sets, not plain set.
     for name in dict.fromkeys([*input_arrays, *output_arrays]):
         datadesc = copy.deepcopy(sdfg.arrays[name])
         datadesc.transient = False
         nsdfg.add_datadesc(name, datadesc, bound_names=nest_bound)
 
     def boundary_descriptor(name: str) -> dace.data.Data:
-        """A View is a view only next to the data it views; the parent keeps its ``views`` edge, so inside the
-        nested SDFG the connector is a plain array."""
+        """View connector becomes a plain array inside the nested SDFG; the parent keeps its ``views`` edge."""
         desc = sdfg.arrays[name]
         datadesc = desc.as_array() if isinstance(desc, dace.data.View) else copy.deepcopy(desc)
         datadesc.transient = False
         return datadesc
 
-    # Connected source/sink nodes outside subgraph become global data
-    # descriptors in nested SDFG
+    # Connected outside source/sink nodes become global data descriptors in the nest.
     input_names = {}
     output_names = {}
     nested_names: dict[str, str] = {name: name for name in [*input_arrays, *output_arrays]}
@@ -918,7 +751,7 @@ def nest_state_subgraph(
         output_names[edge] = new_name
     ###################
 
-    # Add constants to nested SDFG, declared as here: inlining it back then finds them the same and keeps one copy
+    # Add constants to the nest, declared as in the parent.
     enclosing = [sdfg]
     while enclosing[-1].parent_sdfg is not None:
         enclosing.append(enclosing[-1].parent_sdfg)
@@ -942,17 +775,10 @@ def nest_state_subgraph(
             node.sdfg.parent_nsdfg_node = node
 
     def reads_the_connector(edge: MultiConnectorEdge, name: str) -> bool:
-        """Whether the input boundary ``edge`` already ends on an AccessNode of ``name``.
-
-        Then it needs no access node of its own inside: the ``name -> name`` copy that would be
-        added is a no-op, and its write turns the input connector into a written descriptor, which
-        validation rejects. The connector IS that array inside the nested SDFG, in the outer
-        descriptor's coordinates (:func:`boundary_descriptor`), so an access node of it already reads
-        the boundary data at its own subsets.
-        """
+        """Whether boundary input already ends on an AccessNode of ``name``; no second copy is needed."""
         return isinstance(edge.dst, nodes.AccessNode) and edge.dst.data == name
 
-    # Add access nodes and edges as necessary, each with the outer name its memlet tree spoke
+    # Add access nodes and edges with the outer names their memlet trees used.
     edges_to_rename = []
     for edge, name in input_names.items():
         if reads_the_connector(edge, name):
@@ -962,16 +788,14 @@ def nest_state_subgraph(
         new_edge.data = name
         edges_to_rename.append((nstate.add_edge(node, None, edge.dst, edge.dst_conn, new_edge), edge.data.data))
     for edge, name in output_names.items():
-        # Written from an access node of the connector itself (a map body's last write feeding the exit): that
-        # node already writes the connector, so a ``name -> name`` copy into a second node would be redundant.
+        # A connector's own access node already writes it; skip a redundant name->name copy.
         if isinstance(edge.src, nodes.AccessNode) and edge.src.data == name:
             continue
         node = nstate.add_write(name)
         new_edge = copy.deepcopy(edge.data)
         new_edge.data = name
         edges_to_rename.append((nstate.add_edge(edge.src, edge.src_conn, node, None, new_edge), edge.data.data))
-    # A node whose every edge crossed the boundary (an ordering edge in, a copy of its connector out) does nothing
-    # inside, where it would stay isolated: the connector already is that container (qe_regterg's warp tiling)
+    # Drop nodes whose edges all crossed the boundary; the connector already is that container inside.
     for node in subgraph.nodes():
         if isinstance(node, nodes.AccessNode) and nstate.degree(node) == 0:
             nstate.remove_node(node)
@@ -979,42 +803,32 @@ def nest_state_subgraph(
     # Rename memlet paths inside nested SDFG to the nested data names
     for new_edge, outer_name in edges_to_rename:
         for edge in nstate.memlet_tree(new_edge):
-            # An empty memlet on the same scope connector is a happens-before ordering edge;
-            # stamping ``data`` on it makes a connector-less fake data edge later passes drop.
+            # Preserve empty-memlet ordering edges; do not stamp data on them.
             if edge.data.is_empty():
                 continue
-            # A copy memlet named after its OTHER end (``row[0:K] -> src[j, 0:K]`` into ``row``) keeps that name:
-            # its subset is that container's, not the connector's.
+            # A copy memlet named for its other end keeps that name and subset.
             if edge.data.data != outer_name and edge is not new_edge:
                 continue
             edge.data.data = new_edge.data.data
-            # A bare whole-container memlet (``Memlet(data='s')``) names the whole connector, which validation
-            # can only check through an explicit subset.
+            # Bare whole-container memlets need an explicit subset for validation.
             if edge.data.subset is None:
                 edge.data.subset = Range.from_array(nsdfg.arrays[edge.data.data])
 
-    # Add nested SDFG node to the input state. Ordered: these become the node's in/out
-    # CONNECTORS, so a hash-ordered set here reorders the nested SDFG's interface.
+    # Keep connector insertion ordered for deterministic nested interface.
     nested_sdfg = state.add_nested_sdfg(
         nsdfg,
         dict.fromkeys([*input_names.values(), *input_arrays]),
         dict.fromkeys([*output_names.values(), *output_arrays]),
         bound_inside=bound_inside,
-        # A scope symbol only the boundary memlets name (a map parameter subscripting the inputs) is declared at the
-        # type its scope defines it with: the state's table knows no map parameter and would default it to int
+        # Declare boundary-only scope symbols at their scope-defined type.
         defined_symbols={**sdfg.symbols, **symbols_at_top},
     )
     move_scopes(sdfg, nsdfg)
 
-    # Reconnect memlets to nested SDFG. Each map holds the boundary edge that CLAIMED the nested
-    # connector, not a bare marker: every later edge folding onto the same connector is dropped, and
-    # ``drop_folded_boundary_edge`` needs the claimant to widen and the scope pair to strip.
+    # Keep the claiming boundary edge per nested connector so later folds can widen and strip scope plumbing.
     reconnected_in: dict[str, MultiConnectorEdge] = {}
     reconnected_out: dict[str, MultiConnectorEdge] = {}
-    # An edge carrying an EMPTY memlet is a happens-before constraint, not a data
-    # transfer: it is how a state orders two accesses that dataflow alone would leave
-    # concurrent. Every one of them must survive the nesting, so collect them all --
-    # a single slot silently kept only the last.
+    # Preserve every empty-memlet ordering edge; collect all, not just the last.
     empty_inputs = []
     empty_outputs = []
     for edge in inputs:
@@ -1041,8 +855,7 @@ def nest_state_subgraph(
             continue
         data = Memlet.from_array(edge.data.data, sdfg.arrays[edge.data.data])
         data.wcr = edge.data.wcr
-        # The connector passes the whole container, but the nest writes only what the boundary edge wrote: a
-        # partial write claimed in full lets the offloader skip the copy-in and return uninitialized elements.
+        # Keep partial boundary write subsets so offloader cannot skip copy-in.
         data.dynamic = edge.data.dynamic or edge.data.subset != data.subset
         state.add_edge(nested_sdfg, name, edge.dst, edge.dst_conn, data)
         reconnected_out[name] = edge
@@ -1076,15 +889,11 @@ def nest_state_subgraph(
     # Remove subgraph nodes from graph
     state.remove_nodes_from(subgraph.nodes())
 
-    # Remove subgraph transients from top-level graph -- only the ones that really were
-    # subgraph-local. A code-node bridge transient some other part of the SDFG still names stays
-    # put; the nested SDFG was given its own copy of the descriptor above.
+    # Remove only subgraph-local transients from the parent; keep descriptors still used elsewhere.
     for transient in (t for t in subgraph_transients if t not in other_nodes):
         sdfg.remove_data(transient, validate=False)
 
-    # Remove newly isolated nodes due to memlet consolidation. Deduplicated (one node is the
-    # endpoint of several boundary edges) and membership-guarded: ``degree`` raises on a node
-    # ``drop_folded_boundary_edge`` already took away as the isolated root of a folded path.
+    # Deduplicate newly isolated nodes and guard membership after folded-path removal.
     present = dict.fromkeys(state.nodes())
     for node in dict.fromkeys([*(edge.src for edge in inputs), *(edge.dst for edge in outputs)]):
         if node in present and state.degree(node) == 0:
@@ -1098,48 +907,11 @@ def state_fission(
     label: str | None = None,
     allow_isolated_nodes: bool = True,
 ) -> SDFGState:
-    """Splits the state into two connected states such that `subgraph` is located in the first/top state.
-
-    The function will create a new state before the state in which `subgraph` is located in, this
-    new state is also returned. Then the function will then distribute the dataflow onto these two
-    states. In general it will move the dataflow defined by `subgraph`, together with all its
-    dependencies into the first/top state and the rest will be in the second state (which is the
-    current state).
-    Beside the dependencies of `subgraph` the function might also move nodes located downstream of
-    `subgraph` into the first state. The first reason is that the "cut" at that location is not
-    possible, i.e. there must be a non view AccessNode to transmit data from the first to the
-    second state. Another reason is that the function maintains the number of "writing nodes", i.e
-    AccessNodes with incoming connections, this behaviour is analogous to `isolate_nested_sdfg()`.
-    Another reason why more nodes are moved to the first state are scopes. It is only possible to
-    split a state at the top scope, not as an example, within a Map. Thus if a node inside `subgraph`
-    if not at the global scope the function will include its containing state. Thus if you only
-    pass a Tasklet, with a Map, as `subgraph` then the function will add the surrounding Map
-    to the first state as well.
-
-    Note, the split might result in a state where nodes become isolated inside a state. By default
-    the function allows this to happen in either state. However, it will cause a validation error.
-    By  setting `allow_isolated_nodes` to `False` the function will remove all isolated nodes in
-    both states.
-
-    :param subgraph: The graph that describes the split location.
-    :param label: The label to use for the new state.
-    :param allow_isolated_nodes: If `True`, the default, then the function might create isolated
-        nodes. If it is `False` all isolated nodes will be removed after the split in both states.
-
-    :return: The newly created state that is located before the one containing `subgraph`.
-
-    :note: Currently scopes are not handled, if for example `subgraph` only contains a Tasklet from
-        inside a Map, then the function will add all dependencies, i.e. the MapEntry, but will
-        most likely fail to pick up the MapExit.
-
-    :todo: Handle partial Map scopes.
-    """
+    """Split ``state`` before itself so ``subgraph`` and dependencies are in the new top state."""
     state: SDFGState = subgraph.graph
     sdfg: SDFG = state.sdfg
 
-    # State fissions can not occur within a scope, i.e., the MapEntry of a Map scope can not end up
-    #  in the first state while the MapExit lands in the second state. Extend the set of nodes to
-    #  make sure we have only top level nodes and their scope.
+    # Scopes cannot be split; include every containing top-level scope node.
     initial_first_nodes: OrderedSet[nodes.Node] = OrderedSet()
     scope_dict = state.scope_dict()
     for node in subgraph.nodes():
@@ -1149,8 +921,7 @@ def state_fission(
             continue  # Already added by a previous node.
 
         elif isinstance(node, nodes.EntryNode):
-            # Add the whole body of the Map to the first state. ExitNodes are handled by the scope
-            #  implementation, as they are located inside the scope of their associated EntryNode.
+            # Keep the whole map body in the first state; ExitNode handling follows the scope.
             initial_first_nodes.update(state.scope_subgraph(node).nodes())
 
         elif containing_scope is None:
@@ -1172,9 +943,7 @@ def state_fission(
             seen=first_nodes,  # Inplace update.
         )
 
-    # For semantic reasons we can only split certain Memlets, i.e. Memlets that started at an
-    #  AccessNode. We now have to inspect the boundary of the nodes defining `first_nodes`.
-    #  If we found a Memlet that can not be split, then we add the node also to `first_nodes`.
+    # Only memlets starting at an AccessNode can be split; extend first_nodes to its boundary.
     nodes_to_scan: list[nodes.Node] = list(first_nodes)
     boundary_nodes: OrderedSet[nodes.Node] = OrderedSet()
     pure_first_nodes: OrderedSet[nodes.Node] = OrderedSet()
@@ -1188,21 +957,18 @@ def state_fission(
         ]
 
         if len(non_first_state_consumer) == 0:
-            # There are no consumer that are not inside `first_nodes` thus it is inside `first_nodes`
-            #  and it is "pure", i.e. not a boundary node.
+            # No consumers outside first_nodes: node is pure.
             assert node_to_scan in first_nodes
             pure_first_nodes.add(node_to_scan)
             boundary_nodes.discard(node_to_scan)
 
         elif isinstance(node_to_scan, nodes.AccessNode) and (not isinstance(node_to_scan.desc(sdfg), data.View)):
-            # There are consumer that are not inside the first state, but `node_to_scan` is a non
-            #  view AccessNode, it therefore qualifies to be a boundary node.
+            # Consumer outside first state but node is non-view AccessNode: it qualifies as boundary.
             assert node_to_scan in first_nodes
             boundary_nodes.add(node_to_scan)
 
         else:
-            # There are non first state consumer and `node_to_scan` does not qualify to be a boundary
-            #  node. Thus we have to add all its consumer and their producer, to the first state as well.
+            # Non-boundary node with outside consumers: include its consumers and producers in first state.
             new_first_nodes: OrderedSet[nodes.Node] = OrderedSet()
             for new_first_state_node_seed in non_first_state_consumer:
                 utils.find_upstream_nodes(
@@ -1211,8 +977,7 @@ def state_fission(
                     seen=new_first_nodes,  # Inplace update!
                 )
 
-            # All nodes that we found are first state nodes. However, we have to reevaluate if they
-            #  are still boundary nodes or have become pure nodes.
+            # Reclassify included nodes as boundary or pure.
             boundary_nodes.difference_update(new_first_nodes)
             nodes_to_scan.extend(new_first_nodes)
             first_nodes.update(new_first_nodes)
@@ -1235,21 +1000,11 @@ def state_fission(
             + (", that will be removed." if not allow_isolated_nodes else ".")
         )
 
-    # Now create the new states on which we will operate. It is important that the newly created
-    #  state is at the top.
-    # NOTE: There is the case that `subgraph` contains the entire dataflow in `state`, in that case
-    #   one might think, that we could perform an optimization, such as just create a new state and
-    #   keep the nodes. However, this is not possible, since the function only returns the new state
-    #   and code assumes that this is the first/top state containing the `subgraph` dataflow. Thus
-    #   we have to perform the relocation.
+    # The new state must be first/top even when subgraph covers the whole state; relocate rather than reuse.
     second_state = state
     first_state = state.parent_graph.add_state_before(state, label=label)
 
-    # This map maps the nodes from the old/original state to the corresponding node in the first/new
-    #  state. The pure nodes are the exact same objects, but the we copy the boundary nodes, since
-    #  they have also to be present inside the second state.
-    # NOTE: The map is built in the node order of `state`, not by iterating over the sets above,
-    #   in order to ensure deterministic code generation.
+    # Map original nodes to first-state nodes: pure shared, boundary copied; preserve node order for determinism.
     first_nodes_map: dict[nodes.Node, nodes.Node] = {
         node: (node if node in pure_first_nodes else copy.deepcopy(node))
         for node in state.nodes()
@@ -1260,8 +1015,7 @@ def state_fission(
     subgraph_to_copy = graph.SubgraphView(second_state, first_nodes)
     edges_to_copy = list(subgraph_to_copy.edges())
 
-    # Now remove and the nodes from the first state and add them to the second state.
-    # Moves the nodes: adds them first, so detaching releases nothing; moved tokens keep their descriptors.
+    # Move nodes to the second state after adding; detaching releases nothing, tokens keep descriptors.
     first_state.add_nodes_from(first_nodes_map.values())
     moved_tokens = [
         n for n in pure_first_nodes if isinstance(n, nodes.AccessNode) and isinstance(n.desc(state), data.NonMaterial)
@@ -1282,19 +1036,10 @@ def state_fission(
             original_edge.data,
         )
 
-    # Cleaning the connectors of the boundary nodes. In the first state we have to remove all
-    #  outgoing connectors and in the second state all incoming.
-    # NOTE: I am actually not sure why this is here, it was in the original code, so I retained it.
-    #   Since, only non view AccessNodes can transmit data across states, the connectors for them
-    #   should be `None` anyway.
+    # Clear outgoing connectors of boundary nodes in first state and incoming in second.
     for second_state_boundary_node in boundary_nodes:
         first_state_boundary_node = first_nodes_map[second_state_boundary_node]
-        # Only DATA in-edges must be gone: everything producing into a boundary node moved to the
-        # first state. An empty memlet carries no data, it orders one node after another, and two
-        # boundary nodes ordered that way both stay in the second state -- so their ordering edge
-        # legitimately survives here (``__return`` before the arrays it aliases, in spmv). A copy from
-        # another boundary node (``offsets -> offsets_index`` with both read on) ran in the first
-        # state already, so the second state's copy of it is dropped.
+        # Drop data in-edges into boundary nodes; keep empty-memlet ordering and first-state copy handling.
         for iedge in list(second_state.in_edges(second_state_boundary_node)):
             if not iedge.data.is_empty() and iedge.src in boundary_nodes:
                 second_state.remove_edge(iedge)
@@ -1303,7 +1048,6 @@ def state_fission(
         second_state_boundary_node._in_connectors.clear()
 
     # Remove isolated nodes.
-    # TODO(phimuell): Is this the best approach, it might be a bit too far reaching.
     if not allow_isolated_nodes:
         warning_was_issued = False
         for state_to_clean in [first_state, second_state]:
@@ -1313,8 +1057,7 @@ def state_fission(
                     continue
                 elif state_to_clean.degree(node) == 0:
                     if (not warning_was_issued) and (state_to_clean is second_state):
-                        # Warning for isolated nodes in the second state if we do not delete it.
-                        #  is a bit expensive, this is why we do not issue a warning in that case.
+                        # Avoid expensive isolated-node warning scan in second state.
                         warnings.warn(
                             f"While splitting state `{state.label}` some nodes in the original state, got isolated and are now deleted."
                         )
@@ -1325,8 +1068,7 @@ def state_fission(
 
 
 def ordering_edge(state: SDFGState, edge: MultiConnectorEdge[Memlet]) -> bool:
-    """Whether ``edge`` into a nested SDFG only orders its source first: an empty edge from code, or from an access
-    node something writes. An access node nothing writes orders nothing and would be left isolated."""
+    """Whether ``edge`` into a nested SDFG only orders a real source first (empty edge or written access)."""
     if not edge.data.is_empty() or edge.dst_conn is not None:
         return False
     return not isinstance(edge.src, nodes.AccessNode) or state.in_degree(edge.src) > 0
@@ -1337,41 +1079,15 @@ def isolate_nested_sdfg(
     nsdfg_node: nodes.NestedSDFG | nodes.LibraryNode,
     test_if_applicable: bool = False,
 ) -> tuple[SDFGState, SDFGState, SDFGState] | bool:
-    """Isolate the nested SDFG (or a library node, whose inputs and outputs are access nodes alike).
+    """Split ``state`` into pre/middle/post states around ``nested_sdfg``; optionally only test applicability."""
 
-    The function will split ``state`` into three states:
-
-        - Pre State: Contains the data flow that is needed to compute the dependency
-          of the nested SDFG.
-        - Middle State: This state contains the nested SDFG and the nodes that are needed
-          as input or output to the nested SDFG.
-        - Post State: Contains the data flow that uses the data that was computed
-          by the nested SDFG.
-
-    The important aspect of this function is, that it will not increase the
-    number of AccessNodes that are written to, it might, however, add new AccessNodes
-    that read data.
-
-    :param state: The state on which we operate.
-    :param nested_sdfg: The nested SDFG node that should be isolated.
-    :param test_if_applicable: If ``True`` then do not perform the splitting, only verify
-        that it can be performed by returning either ``True`` or ``False``.
-    :return: If ``test_if_applicable`` is ``False`` then the function will return a tuple of the three states
-        (pre, middle, post). If ``test_if_applicable`` is ``True``, then the function will return ``True``
-        if the split can be performed and ``False`` otherwise.
-    """
-
-    # We can only isolate the nested SDFG if it is on global scope, for example
-    #  inside a Map it is impossible to split the state.
+    # Isolate only at global scope; a map scope cannot be split.
     if state.scope_dict()[nsdfg_node] is not None:
         if test_if_applicable:
             return False
         raise ValueError(f'Cannot isolate NestedSDFG "{nsdfg_node}" because it is within a scope.')
 
-    # These are the nodes of the middle state. Which are all access nodes that serves
-    #  as input to the nested SDFG and the nested SDFG itself.
-    #  Note that the AccessNodes serving as input and output of the nested SDFG
-    #  belonging to the pre and post set, respectively, as well.
+    # Middle-state nodes: nested SDFG inputs/outputs and the nested SDFG itself.
     middle_nodes: OrderedSet[nodes.Node] = OrderedSet((nsdfg_node,))
     for iedge in state.in_edges(nsdfg_node):
         if ordering_edge(state, iedge):
@@ -1382,11 +1098,7 @@ def isolate_nested_sdfg(
             raise ValueError("Can only split if the inputs to the nested SDFG are AccessNodes to non view data.")
         middle_nodes.add(iedge.src)
     for oedge in state.out_edges(nsdfg_node):
-        # We require that there is only one incoming edge on an output node. This seems
-        #  like a restriction but it is not, because the inliner for nested SDFGs
-        #  requires that the whole array is mapped inside. So if there would be
-        #  multiple incoming edges the original SDFG would be invalid, because the
-        #  same memory would be written to multiple times.
+        # Require one incoming edge per output node; multiple writers would duplicate memory writes.
         if (
             (not all(iedge.src is nsdfg_node for iedge in state.in_edges(oedge.dst)))
             or (not isinstance(oedge.dst, nodes.AccessNode))
@@ -1399,28 +1111,13 @@ def isolate_nested_sdfg(
             )
         middle_nodes.add(oedge.dst)
 
-    # These are the nodes that will be moved to the Pre State, they are found through
-    #  a backwards search starting from the nodes that serve as input to the nested
-    #  SDFG. We extend the classic edge-only walk with *data-name ordering*: when we
-    #  visit (or start from) an AccessNode for data ``D`` and another AccessNode in
-    #  the same state also writes ``D`` via a disjoint subgraph (separate Python
-    #  object, no edge between them), that other writer is a predecessor of the
-    #  NSDFG via the array memory itself and must also land in the pre state.
-    #  Writers that belong to ``middle_nodes`` (the NSDFG's own output AccessNodes)
-    #  are excluded so we never put a successor on the wrong side of the split.
+    # Pre-state nodes: backward walk from inputs, plus same-data writers in separate subgraphs; exclude middle outputs.
     data_writers: dict[str, set[nodes.AccessNode]] = {}
     for n in state.nodes():
         if isinstance(n, nodes.AccessNode) and state.in_degree(n) != 0 and n not in middle_nodes:
             data_writers.setdefault(n.data, set()).add(n)
 
-    # Nodes reachable FORWARD from the nested SDFG (its transitive successors
-    # via value-flow edges) are genuine POST-state nodes. The same-array
-    # ``data_writers`` heuristic below must never pull one of them into the
-    # pre set: a writer that consumes the NSDFG's output and writes back to an
-    # array the NSDFG also reads (a read-then-overwrite alias, as in a stencil's
-    # ``B = f(A); A = f(B)`` pair) is sequenced AFTER the NSDFG by the real
-    # output-edge chain, even though it shares the input's data name. The
-    # edge-implied ordering is authoritative and wins over the name-based guess.
+    # Forward successors of the nested SDFG stay in post; real output ordering overrides same-array name heuristics.
     forward_from_nsdfg: OrderedSet[nodes.Node] = OrderedSet()
     fwd_stack: list[nodes.Node] = [oedge.dst for oedge in state.out_edges(nsdfg_node)]
     while fwd_stack:
@@ -1430,9 +1127,7 @@ def isolate_nested_sdfg(
         forward_from_nsdfg.add(fnode)
         fwd_stack.extend(oedge.dst for oedge in state.out_edges(fnode))
 
-    # Likewise a writer reachable FORWARD from an AccessNode that the pre walk reads: it overwrites the
-    # data after every read of that node (CloudSC's ``safe = where(x != 0, x, 1)`` beside
-    # ``x = where(m, x - e, x)``, both off one ``x`` node). In PRE it would run before those reads.
+    # Exclude forward writers reachable from a pre-read node; writing in pre would precede its reads.
     downstream: dict[nodes.AccessNode, set[nodes.Node]] = {}
 
     def overwrites_after(read: nodes.AccessNode, writer: nodes.AccessNode) -> bool:
@@ -1482,12 +1177,7 @@ def isolate_nested_sdfg(
                 and not overwrites_after(node_to_process, other_writer)
             )
 
-    # A code node the walk pulled in (through an ordering edge, say) writes its outputs in the pre state too: left to
-    # the post state, an output would lose its producer and the split would be refused. Only an output every producer
-    # of which is in the pre state moves: the pre state keeps just the edges among its own nodes, so another writer's
-    # edge into it would be dropped.
-    # Nor an output written by accumulation: it stays where the isolated node's own accumulations reach it (moved,
-    # the backward pass of a model lost two of its three gradient contributions).
+    # Move output producers into pre only when all producers are in pre; keep accumulated outputs with the nest.
     for node in list(pre_nodes):
         if not isinstance(node, nodes.AccessNode):
             pre_nodes.update(
@@ -1499,15 +1189,12 @@ def isolate_nested_sdfg(
                 and all(iedge.data.wcr is None for iedge in state.in_edges(oedge.dst))
             )
 
-    # These are the nodes that belongs to the Post State. There are two reasons why a
-    #  node belongs to the set of post nodes.
-    #  The first is that the node does not belong to any other set.
+    # Post-state nodes are everything not assigned to another set.
     post_nodes: OrderedSet[nodes.Node] = OrderedSet(
         node for node in state.nodes() if (node not in pre_nodes) and (node not in middle_nodes)
     )
 
-    # The second reason, are read dependencies, for this we have to look at the incoming
-    #  edges and add any node that we need. Such a node is only read in the post state: its writes stay where they are.
+    # Also pull in read dependencies from incoming edges; their writes stay where they are.
     replicated: set[nodes.Node] = set()
     if len(post_nodes) != 0:
         for pnode in post_nodes.copy():
@@ -1522,8 +1209,7 @@ def isolate_nested_sdfg(
                     and not isinstance(pnode.desc(state.sdfg), data.View)
                     and all(e.src in pre_nodes or e.src in forward_from_nsdfg for e in state.in_edges(pnode))
                 ):
-                    # Its other writers run after the isolated node, so this write lands first in either form: it writes
-                    # a copy of the node in the pre state (graupel's species limiter: ``sink = 0`` ahead of the nest)
+                    # Other writers run after the isolated node, so this write must land first either way.
                     pre_nodes.add(pnode)
                     continue
                 if node not in post_nodes:
@@ -1534,9 +1220,7 @@ def isolate_nested_sdfg(
                     post_nodes.add(node)
                     replicated.add(node)
 
-    # A read node replicated into POST loses the paths through the middle state. If such a path was all
-    # that ordered one of its POST readers before a POST overwrite of the same data, the split would leave
-    # that read and the overwrite unordered, so it is refused.
+    # Refuse if replicating a read into post loses ordering against a post overwrite.
     def reaches_in_post(source: nodes.Node, target: nodes.Node) -> bool:
         seen: set[nodes.Node] = set()
         stack = [source]
@@ -1566,10 +1250,9 @@ def isolate_nested_sdfg(
     if test_if_applicable:
         return True
 
-    # The larger of the pre and post parts stays in ``state``: only the other one and the middle move, so isolating
-    # every nested SDFG of a state one after the other does not move the whole state each time.
+    # Keep the larger part in the original state and move only the smaller part plus middle.
     parent_graph = state.parent_graph
-    # Only a source or an explicitly set start can be the start block: the check skips the source-node walk otherwise
+    # Only a source or explicit start block can be the start block.
     was_start = (
         parent_graph.in_degree(state) == 0 or parent_graph._start_block is not None
     ) and parent_graph.start_block is state
@@ -1587,8 +1270,7 @@ def isolate_nested_sdfg(
         middle_state = parent_graph.add_state_after(state=state, label=label and label + "_nsdfg_state")
         post_state = parent_graph.add_state_after(state=middle_state, label=label and label + "_post_state")
 
-    # A node moves to the first other state that takes it; any further one gets a copy, as does every one that also
-    # stays. A moved edge keeps its memlet: only an edge that also stays is copied.
+    # Move node to first other state that takes it, copy for further states and stayers; only staying edges copy.
     moved: set[nodes.Node] = set()
     for target, members in ((pre_state, pre_nodes), (middle_state, middle_nodes), (post_state, post_nodes)):
         if target is state:
@@ -1617,7 +1299,7 @@ def isolate_nested_sdfg(
         for node in (n for n in replicated if n in state):
             for edge in list(state.in_edges(node)):
                 state.remove_edge(edge)
-    # A token whose writer and reader now sit in different states is ordered by the states themselves
+    # Tokens whose writer and reader move to different states are ordered by the states.
     for part in (pre_state, middle_state, post_state):
         for token in [
             n
@@ -1632,15 +1314,7 @@ def isolate_nested_sdfg(
 def _get_internal_subset(
     internal_memlet: Memlet, external_memlet: Memlet, use_src_subset: bool = False, use_dst_subset: bool = False
 ) -> tuple[subsets.Subset, bool]:
-    """
-    Determines the internal memlet's subset to use based on the external memlet and the flags.
-
-    :param internal_memlet: The internal memlet (inside nested SDFG).
-    :param external_memlet: The external memlet before modification.
-    :param use_src_subset: If both sides of the memlet refer to the same array, prefer source subset.
-    :param use_dst_subset: If both sides of the memlet refer to the same array, prefer destination subset.
-    :return: The internal subset to use and a boolean indicating if the ``other_subset`` field was used.
-    """
+    """Pick internal subset and whether ``other_subset`` is used from the external memlet and preference flags."""
     if not use_src_subset and not use_dst_subset:
         if internal_memlet.data != external_memlet.data and internal_memlet.other_subset is not None:
             return internal_memlet.other_subset, True
@@ -1663,22 +1337,8 @@ def unsqueeze_memlet(
     external_offset: tuple[int] = None,
     return_dims: bool = False,
 ) -> Memlet | list[int]:
-    """Unsqueezes and offsets a memlet, as per the semantics of nested SDFGs.
-    Generally, this function is the inverse of the array narrowing rules found in languages such as Python
-    (specifically in frameworks such as NumPy or PyTorch) and FORTRAN.
-
-    :param internal_memlet: The internal memlet (inside nested SDFG) before modification.
-    :param external_memlet: The external memlet before modification.
-    :param use_src_subset: If both sides of the memlet refer to same array, prefer source subset.
-    :param use_dst_subset: If both sides of the memlet refer to same array, prefer destination subset.
-    :param internal_offset: The internal memlet's data descriptor offset.
-    :param external_offset: The external memlet's data descriptor offset.
-    :param return_dims: If ``True``, returns the dimensions that were detected as squeezed.
-    :return: Offset Memlet to set on the resulting graph, or a list of squeezed dimensions if ``return_dims`` is
-             ``True``.
-    """
-    # We always use external_memlet's subset as the base.
-    # We either modify the internal memlet's subset or other_subset. Find out which one to use.
+    """Offset/unsqueeze a nested memlet per nested-SDFG semantics; optionally return squeezed dimensions."""
+    # Start from external_memlet's subset; choose internal subset or other_subset.
     internal_subset, used_other_subset = _get_internal_subset(
         internal_memlet, external_memlet, use_src_subset, use_dst_subset
     )
@@ -1694,9 +1354,7 @@ def unsqueeze_memlet(
     shape = external_memlet.subset.size()
     if len(internal_subset) < len(external_memlet.subset):
         ones = [i for i, d in enumerate(shape) if d == 1]
-        # Special case: If internal memlet is one element and the top
-        # memlet uses all its dimensions, ignore the internal element
-        # TODO: There must be a better solution
+        # Unit external dimension on internal element: ignore the internal element.
         if (
             len(internal_subset) == 1
             and ones == list(range(len(shape)))
@@ -1706,9 +1364,7 @@ def unsqueeze_memlet(
         else:
             to_unsqueeze = ones
 
-        # NOTE: There can be an issue where a unitary dimension wasn't squeezed, e.g., when using the dataflow syntax.
-        # In such cases, more ones than necessary will be detected.
-        # TODO: Find a better solution
+        # Some unitary dimensions may not be squeezed (e.g. dataflow syntax).
         if len(internal_subset) + len(to_unsqueeze) > len(external_memlet.subset):
             external_subset = external_memlet.subset.offset_new(external_offset, False)
             to_unsqueeze = [i for i, d in enumerate(shape) if d == 1 and external_subset[i] != (0, 0, 1)]
@@ -1746,15 +1402,7 @@ def unsqueeze_memlet(
 
 
 def replicate_scope(sdfg: SDFG, state: SDFGState, scope: ScopeSubgraphView) -> ScopeSubgraphView:
-    """
-    Replicates a scope subgraph view within a state, reconnecting all external
-    edges to the same nodes.
-
-    :param sdfg: The SDFG in which the subgraph scope resides.
-    :param state: The SDFG state in which the subgraph scope resides.
-    :param scope: The scope subgraph to replicate.
-    :return: A reconnected replica of the scope.
-    """
+    """Replicate a scope subgraph within a state, reconnecting external edges to the replica."""
     exit_node = state.exit_node(scope.entry)
 
     # Replicate internal graph
@@ -1763,15 +1411,9 @@ def replicate_scope(sdfg: SDFG, state: SDFGState, scope: ScopeSubgraphView) -> S
     new_exit = None
     # List, not a set: rename order must stay deterministic run to run.
     to_find_new_names: list[nodes.AccessNode] = []
-    # One memo for the whole clone: a scope's entry and exit share a single Map/Consume object,
-    # and a per-node deepcopy hands them one copy each -- an identity split that validate_state
-    # now rejects and that CPU codegen would otherwise turn into an unbalanced map brace.
-    # The explicit new_exit.map fix-up below only repairs the OUTERMOST pair; nested maps need this.
+    # Share one deepcopy memo per clone so scope entry/exit keep one Map/Consume object.
     memo = {}
-    # Rename only a scope- or state-lifetime transient local to the scope. One the scope never writes holds a
-    # value from outside it, and one accessed outside it too carries its value across the boundary: a replica
-    # renaming either reads a container nothing writes or writes one nothing reads. A longer lifetime keeps
-    # its value across calls, so it keeps its name.
+    # Rename only scope/state-lifetime transients local to and written in the scope; longer lifetimes keep names.
     scope_nodes = OrderedSet(scope.nodes())
     local_lifetimes = (dtypes.AllocationLifetime.Scope, dtypes.AllocationLifetime.State)
     scope_local: OrderedSet[str] = OrderedSet(
@@ -1811,8 +1453,7 @@ def replicate_scope(sdfg: SDFG, state: SDFGState, scope: ScopeSubgraphView) -> S
     # Set the exit node's map to match the entry node
     new_exit.map = new_entry.map
 
-    # Replicate all temporary transients within scope. One new name per container, shared by
-    # every AccessNode replica of it, so a later reader stays bound to its writer's name.
+    # Replicate scope-local temporary transients with one new name per container shared by replicas.
     renamed: dict[str, str] = {}
     for node in to_find_new_names:
         desc = node.desc(sdfg)
@@ -1824,17 +1465,10 @@ def replicate_scope(sdfg: SDFG, state: SDFGState, scope: ScopeSubgraphView) -> S
         node.data = new_name
         for edge in state.all_edges(node):
             for e in state.memlet_tree(edge):
-                # Only rename memlets that actually reference THIS transient. The
-                # memlet tree of an edge touching ``node`` spans the whole map path
-                # (e.g. up through the MapEntry to a DIFFERENT source array, as in a
-                # ``c[i, j] = a[i // 2]`` broadcast staged through ``c_slice``);
-                # blindly renaming every edge corrupts those unrelated memlets. A
-                # dependency edge (structural, no data) carries ``data is None`` and
-                # is skipped by the same guard.
+                # Rename only memlets referencing this transient; memlet paths can include unrelated arrays.
                 if e.data is None or e.data.data != old_name:
                     continue
-                # Skip an edge touching an out-of-scope AccessNode of the same container (its
-                # container wasn't renamed); an in-scope sibling replica shares the new name.
+                # Skip edges to out-of-scope AccessNodes whose container was not renamed.
                 if any(
                     n is not node
                     and isinstance(n, nodes.AccessNode)
@@ -1849,8 +1483,7 @@ def replicate_scope(sdfg: SDFG, state: SDFGState, scope: ScopeSubgraphView) -> S
 
 
 def swept_range(sub: subsets.Range | None, ivar: str, lo, hi) -> subsets.Range | None:
-    """The box ``sub`` covers as ``ivar`` runs over ``[lo, hi]``, for bounds affine in ``ivar`` with a constant
-    coefficient; ``None`` otherwise."""
+    """Box ``sub`` covers as ``ivar`` runs over ``[lo, hi]`` with affine bounds, or ``None``."""
     if sub is None or lo is None or hi is None:
         return None
     itersym = symbolic.symbol(ivar)
@@ -1871,15 +1504,7 @@ def swept_range(sub: subsets.Range | None, ivar: str, lo, hi) -> subsets.Range |
 
 
 def offset_map(state: SDFGState, entry: nodes.MapEntry, dim: int, offset: symbolic.SymbolicType, negative: bool = True):
-    """
-    Offsets a map parameter and its contents by a value.
-
-    :param state: The state in which the map resides.
-    :param entry: The map entry node.
-    :param dim: The map dimension to offset.
-    :param offset: The value to offset by.
-    :param negative: If True, offsets by ``-offset``.
-    """
+    """Offset map parameter ``dim`` and map contents by ``offset`` (or ``-offset``)."""
     entry.map.range.offset(offset, negative, indices=[dim])
     param = entry.map.params[dim]
     subgraph = state.scope_subgraph(entry)
@@ -1891,13 +1516,7 @@ def offset_map(state: SDFGState, entry: nodes.MapEntry, dim: int, offset: symbol
 
 
 def split_interstate_edges(cfg: ControlFlowRegion) -> None:
-    """
-    Splits all inter-state edges into edges with conditions and edges with assignments.
-    This procedure helps in nested loop detection.
-
-    :param cfg: The control flow graph to split
-    :note: Operates in-place on the graph.
-    """
+    """Split interstate edges into condition-only and assignment-only edges, in place."""
     for cfg in cfg.all_control_flow_regions():
         for e in cfg.edges():
             if e.data.assignments and not e.data.is_unconditional():
@@ -1908,15 +1527,8 @@ def split_interstate_edges(cfg: ControlFlowRegion) -> None:
 
 
 def is_symbol_unused(sdfg: SDFG, sym: str) -> bool:
-    """
-    Checks for uses of symbol in an SDFG, and if there are none returns False.
-
-    :param sdfg: The SDFG to search.
-    :param sym: The symbol to test.
-    :return: True if the symbol can be removed, False otherwise.
-    """
-    # TODO: Investigate if this function can be replaced by a call to `used_symbols()`.
-    #   See https://github.com/spcl/dace/pull/2080#discussion_r2226418881
+    """Whether symbol ``sym`` has no uses in ``sdfg``."""
+    # TODO: check whether ``used_symbols()`` can replace this.
     for desc in sdfg.arrays.values():
         if sym in map(str, desc.free_symbols):
             return False
@@ -1936,8 +1548,7 @@ def are_subsets_contiguous(
 ) -> bool:
 
     if dim is not None:
-        # A version that only checks for contiguity in certain
-        # dimension (e.g., to prioritize stride-1 range)
+        # Check contiguity only in the requested dimension.
         if not isinstance(subset_a, subsets.Range) or not isinstance(subset_b, subsets.Range):
             raise NotImplementedError("Contiguous subset check only implemented for ranges")
 
@@ -1970,13 +1581,7 @@ def are_subsets_contiguous(
 def find_contiguous_subsets(
     subset_list: list[subsets.Subset], facts: symbolic.Facts, dim: int = None
 ) -> set[subsets.Subset]:
-    """
-    Finds the set of largest contiguous subsets in a list of subsets.
-
-    :param subsets: Iterable of subset objects.
-    :param dim: Check for contiguity only for the specified dimension.
-    :return: A list of contiguous subsets.
-    """
+    """Largest contiguous subsets, optionally only in dimension ``dim``."""
     # Currently O(n^3) worst case. TODO: improve
     subset_set = set(subset_list)
     while True:
@@ -2000,28 +1605,13 @@ def find_contiguous_subsets(
 
 
 def constant_symbols(sdfg: SDFG) -> set[str]:
-    """
-    Returns a set of symbols that will never change values throughout the course
-    of the given SDFG. Specifically, these are the input symbols (i.e., not
-    defined in a particular scope) that are never set by interstate edges.
-
-    :param sdfg: The input SDFG.
-    :return: A set of symbol names that remain constant throughout the SDFG.
-    """
+    """Symbols never assigned by interstate edges in the SDFG."""
     interstate_symbols = {k for e in sdfg.all_interstate_edges() for k in e.data.assignments.keys()}
     return set(sdfg.symbols) - interstate_symbols
 
 
 def simplify_state(state: SDFGState, remove_views: bool = False) -> MultiDiGraph:
-    """
-    Returns a networkx MultiDiGraph object that contains all the access nodes
-    and corresponding edges of an SDFG state. The removed code nodes and map
-    scopes are replaced by edges that connect their ancestor and succesor access
-    nodes.
-
-    :param state: The input SDFG state.
-    :return: The MultiDiGraph object.
-    """
+    """MultiDiGraph of access nodes connected across removed code and map scopes."""
 
     sdfg = state.parent
 
@@ -2038,8 +1628,7 @@ def simplify_state(state: SDFGState, remove_views: bool = False) -> MultiDiGraph
         if isinstance(n, nodes.EntryNode):
             G.add_edges_from([(n, x) for (y, x) in G.out_edges(state.exit_node(n))])
             G.remove_nodes_from(scope_children[n])
-    # Remove all nodes that are not AccessNodes or have incoming
-    # wcr edges and connect their predecessors and successors
+    # Remove nodes that are not AccessNodes or have incoming WCR edges; bridge predecessors to successors.
     for n in state.nodes():
         if n in G.nodes():
             if not isinstance(n, nodes.AccessNode) or (remove_views and isinstance(sdfg.arrays[n.data], data.View)):
@@ -2060,21 +1649,7 @@ def simplify_state(state: SDFGState, remove_views: bool = False) -> MultiDiGraph
 
 
 def tile(sdfg: SDFG, map_entry: nodes.MapEntry, divides_evenly: bool, skew: bool, **tile_sizes: symbolic.SymbolicType):
-    """
-    Helper function that tiles a Map scope by the given sizes, in the
-    given order.
-
-    :param sdfg: The SDFG where the map resides.
-    :param map_entry: The map entry node to tile.
-    :param divides_evenly: If True, skips pre/postamble for cases
-                           where the map dimension is not a multiplier
-                           of the tile size.
-    :param skew: If True, skews the tiled map to start from zero. Helps
-                 compilers improve performance in certain cases.
-    :param tile_sizes: An ordered dictionary of the map parameter names
-                       to tile and their respective tile size (which can be
-                       symbolic expressions).
-    """
+    """Tile map parameters in ``tile_sizes``, optionally evenly or skewed to start at zero."""
     # Avoid import loop
     from dace.transformation.dataflow import StripMining
 
@@ -2095,15 +1670,7 @@ def permute_map(map_entry: nodes.MapEntry, perm: list[int]):
 def extract_map_dims(
     sdfg: SDFG, map_entry: nodes.MapEntry, dims: list[int]
 ) -> tuple[nodes.MapEntry, nodes.MapEntry | None]:
-    """
-    Helper function that extracts specific map dimensions into an outer map.
-
-    :param sdfg: The SDFG where the map resides.
-    :param map_entry: Map entry node to extract.
-    :param dims: A list of dimension indices to extract.
-    :return: A 2-tuple containing the extracted map and the remainder map.
-    :note: If all dimensions are extracted, the remainder map is None.
-    """
+    """Extract map dimensions into an outer map and return (extracted, remainder)."""
     # Avoid import loop
     from dace.transformation.dataflow import MapCollapse, MapExpansion
 
@@ -2113,8 +1680,7 @@ def extract_map_dims(
     if len(map_entry.map.params) > 1:
         entries = MapExpansion.apply_to(sdfg, map_entry=map_entry)
 
-        # Collapse extracted maps. A collapse keeps the outer map's external memlets, which already hold the union
-        # over both maps, so nothing is propagated again
+        # Collapse keeps the outer map's external memlets (already the union), so no repropagation.
         extracted_map = entries[0]
         for idx in range(len(dims) - 1):
             extracted_map, _ = MapCollapse.apply_to(
@@ -2147,11 +1713,10 @@ def extract_map_dims(
 
 
 def small_map_axes(state: SDFGState, map_entry: nodes.MapEntry, resolver: SymbolResolver) -> list[bool]:
-    """Per parameter of ``map_entry``, whether its extent is too small to share out
-    (:func:`~dace.symbolic.is_small_extent`), at the facts around the map."""
+    """Per map parameter, whether its extent is too small to share out."""
     # A range bound may be a SymExpr; its main expression is the extent
     extents = [symbolic.sympy.sympify(as_expr(end - begin + 1)) for begin, end, step in map_entry.map.range.ranges]
-    # Only an extent over the SDFG's SMALL names needs the facts at the map, which cost a scope walk per map
+    # Only SMALL extents need map facts (one scope walk per map).
     small = resolver.sdfg_small(state.sdfg)
     if not any(not extent.is_number and {str(free) for free in extent.free_symbols} <= small for extent in extents):
         axes = [bool(extent.is_number and extent < SMALL_CONSTANT_EXTENT) for extent in extents]
@@ -2163,14 +1728,7 @@ def small_map_axes(state: SDFGState, map_entry: nodes.MapEntry, resolver: Symbol
 
 
 def small_dimension_params(state: SDFGState, map_entry: nodes.MapEntry, small: AbstractSet[str]) -> dict[str, set[str]]:
-    """The parameters of ``map_entry`` that an edge at the map's boundary reads at ``param + c`` (``c`` the same in
-    every iteration, such as a Fortran lower bound) in a dimension whose size names only ``small`` symbols or is a
-    literal below :data:`SMALL_CONSTANT_EXTENT`, each with the symbols of those sizes. An access is in bounds, so such a
-    parameter takes no more values than the size: ICON's block maps over ``start_blk:end_blk``, read from data, index
-    the ``nblks`` dimension of their fields (``p_prog_w[..., jb]``).
-
-    shortcut: a dynamic memlet counts too (a nested SDFG's accesses all propagate as dynamic), although an access
-    under a condition bounds only the iterations that take it; the answer picks a schedule, never the result."""
+    """Map params indexing small/literal-extent dimensions at fixed offset, with those size symbols; conservative."""
     params = set(map_entry.map.params)
     found: dict[str, set[str]] = {}
     for edge in [*state.out_edges(map_entry), *state.in_edges(state.exit_node(map_entry))]:
@@ -2200,16 +1758,7 @@ def small_dimension_params(state: SDFGState, map_entry: nodes.MapEntry, small: A
 def isolate_small_map_axes(
     state: SDFGState, map_entry: nodes.MapEntry, resolver: SymbolResolver | None = None
 ) -> nodes.MapEntry | None:
-    """Move the ``SMALL`` axes of ``map_entry`` (``nblks``: a handful, much smaller than every other size) into an
-    inner map, so that the map that remains -- the one a schedule shares out -- holds only the others, in their
-    order. The inner map keeps the schedule :func:`extract_map_dims` gives it, ``Sequential``.
-
-    A map over ``SMALL`` axes only is first collapsed with the map it holds, when that is all it holds and that map
-    has an axis that is not ``SMALL``. Otherwise a map without both kinds of axis is left as it is.
-
-    :param resolver: shared across calls to reuse the facts it derives.
-    :return: the map entry over the remaining axes, or ``None`` if nothing changed.
-    """
+    """Move SMALL axes of ``map_entry`` into an inner map, returning remaining entry or ``None``."""
     # Avoid import loop
     from dace.transformation.dataflow import MapCollapse
 
@@ -2222,8 +1771,7 @@ def isolate_small_map_axes(
         inner = next(iter(children))
         if not isinstance(inner, nodes.MapEntry) or all(small_map_axes(state, inner, resolver)):
             return None
-        # ``permissive``: a map nested in a scheduled one is already ``Sequential``, and the collapse takes the outer
-        # schedule. It still refuses an inner range that reads an outer parameter.
+        # Permissive: nested map takes outer schedule; inner range still cannot read outer params.
         if not MapCollapse.can_be_applied_to(
             state.sdfg, outer_map_entry=map_entry, inner_map_entry=inner, permissive=True
         ):
@@ -2241,18 +1789,7 @@ def isolate_small_map_axes(
 def share_out_past_leading_small_axes(
     state: SDFGState, map_entry: nodes.MapEntry, resolver: SymbolResolver | None = None
 ) -> nodes.MapEntry | None:
-    """Share out the ``SMALL`` axes ``map_entry`` has before its first larger one together with that axis (an
-    OpenMP ``collapse``), keeping every axis in its order (the stride order :class:`MinimizeAccessStrides`
-    set) and one parallel region.
-
-    A map over ``SMALL`` axes only whose body is a single map with a larger axis is first collapsed with it; when
-    the inner range reads an outer parameter it becomes ``Sequential`` instead and hands its schedule to the inner
-    map, which is then treated the same way. A map whose first axis is not ``SMALL``, or whose axes are all
-    ``SMALL``, is left as it is.
-
-    :param resolver: shared across calls to reuse the facts it derives.
-    :return: the map entry that shares out a larger axis, or ``None`` if nothing changed.
-    """
+    """Share leading SMALL axes and the first larger axis together, keeping order and one parallel region."""
     # Avoid import loop
     from dace.transformation.dataflow import MapCollapse
 
@@ -2265,8 +1802,7 @@ def share_out_past_leading_small_axes(
         inner = next(iter(children))
         if not isinstance(inner, nodes.MapEntry) or all(small_map_axes(state, inner, resolver)):
             return None
-        # ``permissive``: a map nested in a scheduled one is already ``Sequential``, and the collapse takes the outer
-        # schedule. It still refuses an inner range that reads an outer parameter.
+        # Permissive: nested map takes outer schedule; inner range still cannot read outer params.
         if not MapCollapse.can_be_applied_to(
             state.sdfg, outer_map_entry=map_entry, inner_map_entry=inner, permissive=True
         ):
@@ -2285,20 +1821,8 @@ def share_out_past_leading_small_axes(
 
 
 def scope_tree_recursive(state: SDFGState, entry: nodes.EntryNode | None = None) -> ScopeTree:
-    """
-    Returns a scope tree that includes scopes from nested SDFGs.
-
-    :param state: The state that contains the root of the scope tree.
-    :param entry: A scope entry node to set as root, otherwise the state is
-                  the root if None is given.
-
-    :note: This function adds a `state` attribute to the `ScopeTree` objects, it refers to
-        the state to which the scope was found.
-    """
-    # We have to make a copy because we modify the `ScopeTree` objects that are returned and they
-    #  are cached. We can not use `deepcopy()` here because this would also copy scope nodes,
-    #  which we do not want. Thus we call `ScopeTree.copy()` which only copies the `ScopeTree`s
-    #  inside `children` but everything else is just assigned.
+    """Scope tree including scopes inside nested SDFGs; adds ``state`` to each ScopeTree."""
+    # Copy the cached ScopeTree with ScopeTree.copy() (not deepcopy, which would clone scope nodes).
     stree = copy.copy(state.scope_tree()[entry])
     stree.state = state  # Annotate state in tree
 
@@ -2326,15 +1850,7 @@ def scope_tree_recursive(state: SDFGState, entry: nodes.EntryNode | None = None)
 def get_internal_scopes(
     state: SDFGState, entry: nodes.EntryNode, immediate: bool = False, recursive_scope_tree: ScopeTree | None = None
 ) -> list[tuple[SDFGState, nodes.EntryNode]]:
-    """
-    Returns all internal scopes within a given scope, including if they
-    reside in nested SDFGs.
-
-    :param state: State in which entry node resides.
-    :param entry: The entry node to start from.
-    :param immediate: If True, only returns the scopes that are immediately nested in the map.
-    :param recursive_scope_tree: The recursive scope tree, see `scope_tree_recursive()` for more.
-    """
+    """Scopes inside ``entry`` including nested SDFGs; optionally immediate only."""
 
     if recursive_scope_tree is None:
         recursive_scope_tree = scope_tree_recursive(state, entry)
@@ -2355,9 +1871,7 @@ def get_internal_scopes(
 
 
 def gpu_map_has_explicit_threadblocks(state: SDFGState, entry: nodes.EntryNode) -> bool:
-    """
-    Returns True if GPU_Device map has explicit thread-block maps nested within.
-    """
+    """Whether GPU_Device map has explicit thread-block maps nested."""
     rstree = scope_tree_recursive(state, entry)
     internal_maps = get_internal_scopes(state, entry, recursive_scope_tree=rstree)
     if any(
@@ -2374,9 +1888,7 @@ def gpu_map_has_explicit_threadblocks(state: SDFGState, entry: nodes.EntryNode) 
 
 
 def gpu_map_has_explicit_dyn_threadblocks(state: SDFGState, entry: nodes.EntryNode) -> bool:
-    """
-    Returns True if GPU_Device map has explicit thread-block maps nested within.
-    """
+    """Whether GPU_Device map has explicit dynamic thread-block maps nested."""
     internal_maps = get_internal_scopes(state, entry)
     if any(m.schedule == dtypes.ScheduleType.GPU_ThreadBlock_Dynamic for _, m in internal_maps):
         return True
@@ -2390,19 +1902,9 @@ def reconnect_edge_through_map(
     new_node: nodes.EntryNode | nodes.ExitNode,
     keep_src: bool,
 ) -> tuple[graph.MultiConnectorEdge[Memlet], graph.MultiConnectorEdge[Memlet]]:
-    """
-    Reconnects an edge through a map scope, removes old edge, and returns the
-    two new edges.
-
-    :param state: The state in which the edge and map reside.
-    :param edge: The edge to reconnect and remove.
-    :param new_node: The scope (map) entry or exit to reconnect through.
-    :param keep_src: If True, keeps the source of the edge intact, otherwise
-                     keeps destination of edge.
-    :return: A 2-tuple of (incoming edge, outgoing edge).
-    """
+    """Reconnect an edge through map entry/exit, removing the old edge; returns both new edges."""
     if edge.data.is_empty():
-        # An empty memlet binds to a scope without connectors; a connector pair would leave one side ``None``
+        # Empty memlet binds scope without connectors; avoid leaving one side None.
         result = (
             state.add_edge(edge.src, edge.src_conn, new_node, None, Memlet()),
             state.add_edge(new_node, None, edge.dst, edge.dst_conn, Memlet()),
@@ -2422,10 +1924,7 @@ def reconnect_edge_through_map(
 
 
 def contained_in(state: SDFGState, node: nodes.Node, scope: nodes.EntryNode) -> bool:
-    """
-    Returns true if the specified node is contained within the scope opened
-    by the given entry node (including through nested SDFGs).
-    """
+    """Whether ``node`` lies in the scope opened by ``entry`` including nested SDFGs."""
     # A node is contained within itself
     if node is scope:
         return True
@@ -2444,14 +1943,7 @@ def contained_in(state: SDFGState, node: nodes.Node, scope: nodes.EntryNode) -> 
 
 
 def get_parent_map(state: SDFGState, node: nodes.Node | None = None) -> tuple[nodes.EntryNode, SDFGState] | None:
-    """
-    Returns the map in which the state (and node) are contained in, or None if
-    it is free.
-
-    :param state: The state to test or parent of the node to test.
-    :param node: The node to test (optional).
-    :return: A tuple of (entry node, state) or None.
-    """
+    """Innermost enclosing map of ``state``/``node`` as ``(entry, state)``, or ``None``."""
     cursdfg = state.parent
     curstate = state
     curscope = node
@@ -2476,23 +1968,7 @@ def redirect_edge(
     new_data: str | None = None,
     new_memlet: Memlet | None = None,
 ) -> graph.MultiConnectorEdge[Memlet]:
-    """
-    Redirects an edge in a state. Choose which elements to override by setting
-    the keyword arguments.
-
-    :param state: The SDFG state in which the edge resides.
-    :param edge: The edge to redirect.
-    :param new_src: If provided, redirects the source of the new edge.
-    :param new_dst: If provided, redirects the destination of the new edge.
-    :param new_src_conn: If provided, renames the source connector of the edge.
-    :param new_dst_conn: If provided, renames the destination connector of the
-                         edge.
-    :param new_data: If provided, changes the data on the memlet of the edge,
-                     and the entire associated memlet tree.
-    :param new_memlet: If provided, changes only the memlet of the new edge.
-    :return: The new, redirected edge.
-    :note: ``new_data`` and ``new_memlet`` cannot be used at the same time.
-    """
+    """Redirect an edge's endpoints, connectors or memlet; returns the new edge."""
     if new_data is not None and new_memlet is not None:
         raise ValueError("new_data and new_memlet cannot both be given.")
     mtree = None
@@ -2516,20 +1992,9 @@ def redirect_edge(
 def make_map_internal_write_external(
     sdfg: SDFG, state: SDFGState, map_exit: nodes.MapExit, access: nodes.AccessNode, sink: nodes.AccessNode
 ):
-    """
-    Any writes to the Access node `access` that occur inside the Map with exit node `map_exit` are redirected to the
-    Access node `sink` that is outside the Map. This method will remove, if possible, `access` and replace it with a
-    transient.
+    """Redirect writes of ``access`` inside map to outside ``sink`` and replace with a transient when possible."""
 
-    :param sdfg: The SDFG in which the Access node resides.
-    :param state: The State in which the Access node resides.
-    :param map_exit: The exit node of the Map.
-    :param access: The Access node being written inside the Map.
-    :param sink: The Access node to be written outside the Map.
-    """
-
-    # Special case for scalars: if there is no write conflict resolution, then abort, since it is implied that the
-    # scalar is thread-local.
+    # Scalar without WCR is thread-local; abort.
     if isinstance(access.desc(sdfg), data.Scalar):
         if any(e.data.wcr is None for e in state.in_edges(access)):
             return
@@ -2550,7 +2015,7 @@ def make_map_internal_write_external(
         else:
             in_union = subsets.union(in_union, subset, facts)
 
-    # If none of the input subsets depend on the map parameters, then abort, since the array is thread-local.
+    # If no input subset depends on map params, array is thread-local; abort.
     if not map_dependency:
         return
 
@@ -2565,7 +2030,7 @@ def make_map_internal_write_external(
                 covers_out = False
                 break
 
-    # If the union covers the output edges of `access`, then we can remove `access` and replace it with a transient.
+    # If union covers access's output edges, replace access with a transient.
     if covers_out:
         shape = in_union.size()
         if shape == [1]:
@@ -2640,18 +2105,7 @@ def make_map_internal_write_external(
 
 
 def all_isedges_between(src: ControlFlowBlock, dst: ControlFlowBlock) -> Iterable[Edge[InterstateEdge]]:
-    """
-    Collects all interstate edges that may lie on a path between two blocks (e.g., states, loop regions).
-
-    The result is conservative: when paths cross nested control-flow regions,
-    interstate edges inside those regions that may contribute to the path are
-    included as well.
-
-    :param src: The control-flow block where the path starts.
-    :param dst: The control-flow block where the path ends.
-    :return: An iterable of unique interstate edges that may be encountered on
-             any path from ``src`` to ``dst``.
-    """
+    """Conservative interstate edges on paths from ``src`` to ``dst``, including nested regions."""
 
     def _parent_chain(block: ControlFlowBlock) -> list[ControlFlowRegion]:
         result = [block.parent_graph]
@@ -2684,19 +2138,8 @@ def all_isedges_between(src: ControlFlowBlock, dst: ControlFlowBlock) -> Iterabl
                         _add_edge(edges, nested_edge)
         return list(edges.values())
     else:
-        # In the case where the two blocks are not in the same graph, we follow this procedure:
-        # 1. Collect the list of control flow regions on the direct path between the source and destination:
-        #   a) Determine the 'lowest common parent' region
-        #   b) Determine the list of parents of the source before the common parent is reached
-        #   c) Determine the list of parents of the destination before the common parent is reached.
-        # 2. In each of the parents of the source, add all edges from the source or the next parent until the
-        #    end(s) of each region to the result
-        # 3. In each of the destination's parents, add all edges from the start block on until the destination
-        #    or next parent to the result.
-        # 4. In the lowest common parent region, find all edge paths between the next parent regions for both
-        #    the source and destination.
-        # Note that for each edge, if the destination is a control flow region, any edges inside of it may also
-        # be on the path and consequently also need to be added.
+        # For different graphs, collect edges along the path through the lowest common parent region:
+        # source parents upward, destination parents downward, then paths in that common parent.
         edges: dict[tuple[int, int, str | None, tuple[tuple[str, str], ...]], Edge[InterstateEdge]] = {}
 
         # Step 1.a): Find the lowest common parent region.
@@ -2706,7 +2149,7 @@ def all_isedges_between(src: ControlFlowBlock, dst: ControlFlowBlock) -> Iterabl
         if common_parent is None:
             raise RuntimeError("No common parent found")
 
-        # Step 1.b) and 1.c): Determine the list of parents involved in the path for the source and destination.
+        # Detect source/destination parent chains relative to their lowest common parent.
         involved_src: list[ControlFlowRegion] = []
         involved_dst: list[ControlFlowRegion] = []
         for r in all_parent_regions_src:
@@ -2762,12 +2205,7 @@ def all_isedges_between(src: ControlFlowBlock, dst: ControlFlowBlock) -> Iterabl
 
 
 def _assigned_names_in_ast(node: ast.AST) -> set[str]:
-    """
-    Returns symbol names assigned by an assignment-target AST node (left-hand side of an assignment).
-
-    :param node: The AST node representing an assignment target.
-    :return: A set of assigned symbol names extracted from the target.
-    """
+    """Assigned symbol names in an assignment-target AST node."""
     if isinstance(node, ast.Name):
         return {node.id}
     if isinstance(node, (ast.Tuple, ast.List)):
@@ -2779,15 +2217,7 @@ def _assigned_names_in_ast(node: ast.AST) -> set[str]:
 
 
 def _symbols_assigned_in_codeblock(codeblock: CodeBlock | None) -> set[str]:
-    """
-    Collects symbols assigned within a Python code block.
-
-    Only assignment-like statements represented as Python AST nodes are
-    inspected.
-
-    :param codeblock: The code block to inspect.
-    :return: A set of symbol names assigned within the code block.
-    """
+    """Assigned symbol names in a Python code block's AST."""
     if codeblock is None or not isinstance(codeblock.code, list):
         return set()
 
@@ -2804,15 +2234,7 @@ def _symbols_assigned_in_codeblock(codeblock: CodeBlock | None) -> set[str]:
 
 
 def _modified_symbols_in_region(region: ControlFlowRegion) -> set[str]:
-    """
-    Collects symbols modified directly by control flow region metadata.
-
-    This currently includes loop variables and symbols assigned in loop
-    initializer and update code blocks.
-
-    :param region: The control-flow region to inspect.
-    :return: A set of symbol names modified by the region metadata itself.
-    """
+    """Symbols modified by region metadata (loop variables, initializer/update assignments)."""
     result = set()
     if isinstance(region, LoopRegion):
         if region.loop_variable:
@@ -2823,18 +2245,7 @@ def _modified_symbols_in_region(region: ControlFlowRegion) -> set[str]:
 
 
 def modified_symbols_between(src: ControlFlowBlock, dst: ControlFlowBlock) -> set[str]:
-    """
-    Returns symbols that may be modified on any path between two blocks.
-
-    In addition to assignments on interstate edges, this includes symbol
-    mutations expressed in loop-region metadata, such as loop initializers,
-    update statements, and loop variables.
-
-    :param src: The control-flow block where the path starts.
-    :param dst: The control-flow block where the path ends.
-    :return: A conservative set of symbol names that may be modified on any
-             path between ``src`` and ``dst``.
-    """
+    """Conservative symbols modifiable on any path between ``src`` and ``dst``."""
     result = set()
     for edge in all_isedges_between(src, dst):
         result.update(edge.data.assignments.keys())
@@ -2850,13 +2261,7 @@ def replace_sdfg_dtypes(
     from_type: typeclass,
     to_type: typeclass,
 ) -> int:
-    """
-    Iterate over an SDFG and replace all instances of simple data types
-    like float64 with another data type.
-
-    Returns:
-        int: Number of replacements performed.
-    """
+    """Replace simple dtypes throughout an SDFG; returns replacement count."""
     swaps_count = 0
 
     if sdfg.orig_sdfg:
@@ -2978,16 +2383,7 @@ def _is_structure_view(obj) -> bool:
 
 
 def move_branch_cfg_up_discard_conditions(if_block: ConditionalBlock, body_to_take: ControlFlowRegion):
-    """
-    Move a branch of a ``ConditionalBlock`` up into its parent CFG, replacing the
-    conditional with the selected branch body and discarding the condition check
-    and every other branch. Incoming and outgoing edges of the conditional are
-    rewired to the spliced branch's start and end nodes.
-
-    :param if_block: The conditional block to dissolve.
-    :param body_to_take: The branch body whose nodes and edges are spliced into
-        ``if_block.parent_graph`` in place of ``if_block``.
-    """
+    """Splice selected branch body into parent CFG and rewire conditional edges."""
     bodies = {b for _, b in if_block.branches}
     assert body_to_take in bodies
     assert isinstance(if_block, ConditionalBlock)
@@ -2998,8 +2394,7 @@ def move_branch_cfg_up_discard_conditions(if_block: ConditionalBlock, body_to_ta
     new_start_block = None
     new_end_block = None
 
-    # Read both entries BEFORE the loop: the first add_node gives `graph` a second source, after
-    # which `graph.start_block` raises instead of answering.
+    # Read both entries before mutating: ``add_node`` can change ``graph.start_block``.
     body_start_block = body_to_take.start_block
     if_block_is_start = graph.start_block == if_block
 
@@ -3013,10 +2408,7 @@ def move_branch_cfg_up_discard_conditions(if_block: ConditionalBlock, body_to_ta
         if body_to_take.out_degree(node) == 0:
             assert new_end_block is None
             new_end_block = copynode
-        # ``ensure_unique_name``: the copy keeps the branch's label, and the destination may
-        # already hold a block of that name -- two arms spliced into one parent, or one arm
-        # spliced beside an earlier copy of itself. A duplicate block name is an invalid SDFG,
-        # and it is caught far downstream, at whichever pass validates next.
+        # Ensure copied branch has a unique label; duplicate block names are invalid.
         graph.add_node(copynode, is_start_block=start_block_case, ensure_unique_name=True)
 
     for edge in body_to_take.edges():
@@ -3037,28 +2429,13 @@ def get_parent_map_and_loop_scopes(
     node: nodes.MapEntry | ControlFlowRegion | nodes.Tasklet | ConditionalBlock,
     parent_state: SDFGState | None,
 ):
-    """Collect parent ``MapEntry`` / ``LoopRegion`` scopes enclosing
-    ``node``, walking scope dicts, control-flow regions and nested-SDFG
-    boundaries up to the root SDFG.  ``SDFG.parent`` (O(1)) finds the
-    state containing a nested-SDFG node instead of a recursive
-    ``all_nodes_recursive`` scan.
-
-    :param root_sdfg: The top-level SDFG.  Retained for call-site
-        stability; no longer needs a recursive search from the root.
-    :param node: Starting node or control-flow region.
-    :param parent_state: The state containing ``node``, or ``None``.
-    :returns: Parent scopes (MapEntry or LoopRegion), innermost first.
-    """
+    """Enclosing MapEntry/LoopRegion scopes of ``node``, innermost first across CFG and nested boundaries."""
     scope_dict = parent_state.scope_dict() if parent_state is not None else None
     cur_node = node
     parent_scopes = list()
 
     if isinstance(cur_node, (nodes.MapEntry, nodes.Tasklet, nodes.LibraryNode)):
-        # A LibraryNode is a scope child like a Tasklet (a "special tasklet"): its enclosing
-        # MapEntry scopes are read from the same ``scope_dict``. Without it, a caller asking for
-        # the parent maps of a library node (e.g. the SharedMemoryCollective GPU_ThreadBlock
-        # rejection, or the libnode-schedule decision in canonicalize's finalize) would miss every
-        # map in the node's own state.
+        # LibraryNode is a scope child like Tasklet; include its parent MapEntry scopes for callers.
         while scope_dict[cur_node] is not None:
             if isinstance(scope_dict[cur_node], nodes.MapEntry):
                 parent_scopes.append(scope_dict[cur_node])
@@ -3095,20 +2472,12 @@ def get_parent_map_and_loop_scopes(
 
 
 def inline_freed_nested_sdfgs(sdfg: SDFG, freed: Iterable[nodes.NestedSDFG]) -> int:
-    """Inline every nested SDFG of ``freed`` that no scope encloses any more: through ``InlineSDFG`` if it has one
-    state, else through ``InlineMultistateSDFG`` where that is legal. A transformation that removes a map scope calls
-    it with the nested SDFGs it unwrapped; no later stage inlines a multistate body, and nothing else is probed.
-
-    :param sdfg: The SDFG whose states hold ``freed``.
-    :param freed: The nested SDFG nodes the caller took out of a scope.
-    :returns: How many were inlined.
-    """
+    """Inline freed nested SDFGs (single-state via InlineSDFG, else multistate where legal); returns count."""
     from dace.transformation.interstate import InlineMultistateSDFG, InlineSDFG
 
     inlined = 0
     for node in freed:
-        # An inlining over several states moves the nodes after the nested SDFG into a state of their own, and an
-        #  inlined wrapper moves the node into its parent
+        # Multi-state inlining moves nodes after the nested SDFG into a new state; wrapper inlining moves into parent.
         state = node.sdfg.parent
         if not isinstance(state, SDFGState) or node not in state.nodes():
             state = next((st for st in sdfg.states() if node in st.nodes()), None)
@@ -3123,11 +2492,7 @@ def inline_freed_nested_sdfgs(sdfg: SDFG, freed: Iterable[nodes.NestedSDFG]) -> 
 
 
 def propagate_inside_scopes(scopes: dict[SDFGState, list[nodes.EntryNode]]) -> None:
-    """Propagate memlets out of every scope inside (and including) the given entries, once per state, inner first.
-
-    For rewrites that keep the footprint of the given scopes, so nothing outside them changes but the memlets that
-    summarize them.
-    """
+    """Propagate memlets out of each given scope, inner first, once per state."""
     symbols = SymbolResolver()
     for state, entries in scopes.items():
         # A scope is inside a given entry when walking up its parents meets one
