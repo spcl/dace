@@ -38,6 +38,7 @@ from tests.codegen.readable.conftest import (
     assert_outputs_equivalent,
     run_isolated,
     use_implementation,
+    without_simd,
 )
 from tests.corpus.polybench import polybench
 from tests.corpus.tsvc import tsvc
@@ -131,7 +132,8 @@ def build_and_run(corpus, name, implementation, target, base):
 def run_case(corpus, name, implementation, target, base):
     """Run one kernel under ``implementation``; fork on CPU, in-process on GPU."""
     work = lambda: build_and_run(corpus, name, implementation, target, base)
-    with use_implementation(implementation):
+    # A vectorized reduction reassociates its sum, and only the readable generator renders ``simd``
+    with use_implementation(implementation), without_simd():
         if target == "gpu":
             # CUDA and os.fork do not mix; run in-process (existing dace GPU tests do too).
             return work()
