@@ -16,7 +16,7 @@ dtype = dace.float64
 # Set number of repetitions
 REPS = 10
 
-# Define positive dimension symbols so symbolic analysis can simplify bounds better
+# Define symbols
 M, K, N = tuple(dace.symbol(name, positive=True) for name in ("M", "K", "N"))
 
 
