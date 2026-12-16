@@ -15,6 +15,16 @@ from dace.transformation.passes.analysis import loop_analysis
 from dace.transformation.transformation import explicit_cf_compatible
 
 
+def rename_in_state(state: SDFGState, old: str, new: str) -> None:
+    """Rename every access of ``old`` in ``state`` to ``new``."""
+    for node in state.data_nodes():
+        if node.data == old:
+            node.data = new
+    for edge in state.edges():
+        if edge.data.data == old:
+            edge.data.data = new
+
+
 def overwrites_first(state: SDFGState, sdfg: SDFG, name: str) -> bool:
     """Whether ``state`` writes all of ``name`` before it reads any of it."""
     accesses = [n for n in state.data_nodes() if n.data == name]
@@ -83,7 +93,7 @@ class SplitLocalTransients(ppl.Pass):
             for loop in used[1:]:
                 fresh = sdfg.add_datadesc(name, desc.clone(), find_new_name=True)
                 for state in (s for s, home in homes.items() if home is loop):
-                    self.rename(state, name, fresh)
+                    rename_in_state(state, name, fresh)
                 split += 1
         return split
 
@@ -96,16 +106,6 @@ class SplitLocalTransients(ppl.Pass):
                 return True
             parent = parent.parent_graph
         return False
-
-    @staticmethod
-    def rename(state: SDFGState, old: str, new: str) -> None:
-        """Rename every access of ``old`` in ``state`` to ``new``."""
-        for node in state.data_nodes():
-            if node.data == old:
-                node.data = new
-        for edge in state.edges():
-            if edge.data.data == old:
-                edge.data.data = new
 
 
 #: Lifetimes whose buffer outlives one scope by design.

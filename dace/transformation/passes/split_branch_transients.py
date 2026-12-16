@@ -20,6 +20,7 @@ from dace.codegen.targets.framecode import contains, precedes
 from dace.sdfg import SDFG
 from dace.sdfg.state import AbstractControlFlowRegion, ConditionalBlock, ControlFlowBlock, SDFGState
 from dace.transformation import pass_pipeline as ppl
+from dace.transformation.passes.canonicalize.split_local_transients import rename_in_state
 
 
 def enclosing_branch(block: ControlFlowBlock) -> tuple[ConditionalBlock, int] | None:
@@ -169,14 +170,6 @@ class SplitBranchTransients(ppl.Pass):
         # Each block gets its own copy of the descriptor
         for suffix, block in blocks.items():
             new_name = sdfg.add_datadesc(f"{name}_{suffix}", copy.deepcopy(desc), find_new_name=True)
-            # Rename the container in every state of this block
             for state in [block] if isinstance(block, SDFGState) else block.states():
-                # Access nodes take the new name
-                for node in state.data_nodes():
-                    if node.data == name:
-                        node.data = new_name
-                # Memlets take the new name
-                for edge in state.edges():
-                    if edge.data.data == name:
-                        edge.data.data = new_name
+                rename_in_state(state, name, new_name)
         sdfg.remove_data(name, validate=False)

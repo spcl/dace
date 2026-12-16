@@ -100,39 +100,32 @@ def plan_privatization(sdfg: SDFG, name: str) -> Privatization | str:
     desc = sdfg.arrays.get(name)
     if desc is None or not desc.transient or not isinstance(desc, data.Array) or isinstance(desc, data.View):
         return f"{name!r} is not a transient array of the root SDFG"
-    for edge in sdfg.all_interstate_edges(recursive=True):
-        if name in edge.data.read_symbols():
-            return f"interstate edge {edge.src} -> {edge.dst} reads {name!r}"
-    for block in sdfg.all_control_flow_blocks(recursive=True):
-        if any(m.data == name for m in block.get_meta_read_memlets()):
-            return f"control flow of {block.label!r} reads {name!r}"
+    reason = control_flow_read(sdfg, name)
+    if reason is not None:
+        return reason
 
-    # (state, innermost edge of a memlet path from an access node, node at its far end, connector there)
-    leaves: list[tuple[SDFGState, MultiConnectorEdge, nodes.Node, str | None]] = []
+    leaves: list[PathLeaf] = []
+    states: list[SDFGState] = []
     for state in sdfg.states():
-        for access in state.data_nodes():
-            if access.data != name:
-                continue
-            for edge in state.all_edges(access):
-                if edge.data.is_empty():
-                    return f"access node of {name!r} in {state.label!r} has an ordering edge"
-                is_read = edge.src is access
-                leaves.extend(
-                    (state, leaf, leaf.dst if is_read else leaf.src, leaf.dst_conn if is_read else leaf.src_conn)
-                    for leaf in state.memlet_tree(edge).leaves()
-                )
+        found = path_leaves(state, name)
+        if isinstance(found, str):
+            return found
+        if found:
+            states.append(state)
+        leaves += found
     if not leaves:
         return f"{name!r} is never accessed"
-    state, first, node, connector = leaves[0]
-    if not isinstance(node, nodes.NestedSDFG) or any(
-        (s, far, conn) != (state, node, connector) for s, e, far, conn in leaves
-    ):
-        return f"{name!r} is not reached only through connector {connector!r} of one nested SDFG"
-    slabs = OrderedSet(str(e.data.subset) for s, e, far, conn in leaves)
+    # A node lies in one state, so one nested SDFG connector means one state
+    bound = nest_connector(leaves, name)
+    if isinstance(bound, str):
+        return bound
+    node, connector = bound
+    state = states[0]
+    slabs = OrderedSet(str(leaf.data.subset) for leaf, outer, far, conn in leaves)
     if len(slabs) != 1:
         return f"{name!r} is passed to {node.label!r} through different slabs {list(slabs)}"
 
-    slab = copy.deepcopy(first.data.subset)
+    slab = copy.deepcopy(leaves[0][0].data.subset)
     map_dims = map_dims_of(state, node, slab, desc)
     if isinstance(map_dims, str):
         return map_dims
@@ -141,7 +134,48 @@ def plan_privatization(sdfg: SDFG, name: str) -> Privatization | str:
         return f"{name!r} would carry values between calls of {node.label!r}: {reason}"
     if len(map_dims) == len(desc.shape):
         return f"privatizing {name!r} would drop every dim"
-    return Privatization(name, state, node, connector, [e for s, e, far, conn in leaves], slab, map_dims)
+    return Privatization(name, state, node, connector, [leaf for leaf, outer, far, conn in leaves], slab, map_dims)
+
+
+#: The innermost edge of a memlet path from an access node, the edge at that access node, and the node and connector
+#: at the far end of the path.
+PathLeaf = tuple[MultiConnectorEdge, MultiConnectorEdge, nodes.Node, str | None]
+
+
+def path_leaves(state: SDFGState, name: str) -> list[PathLeaf] | str:
+    """Every memlet path from an access node of ``name`` in ``state``, or the reason one is an ordering edge."""
+    leaves: list[PathLeaf] = []
+    for access in state.data_nodes():
+        if access.data != name:
+            continue
+        for edge in state.all_edges(access):
+            if edge.data.is_empty():
+                return f"access node of {name!r} in {state.label!r} has an ordering edge"
+            is_read = edge.src is access
+            leaves.extend(
+                (leaf, edge, leaf.dst if is_read else leaf.src, leaf.dst_conn if is_read else leaf.src_conn)
+                for leaf in state.memlet_tree(edge).leaves()
+            )
+    return leaves
+
+
+def nest_connector(leaves: list[PathLeaf], name: str) -> tuple[nodes.NestedSDFG, str] | str:
+    """The one nested SDFG connector all ``leaves`` end at, or the reason there is none."""
+    node, connector = leaves[0][2], leaves[0][3]
+    if not isinstance(node, nodes.NestedSDFG) or any((far, conn) != (node, connector) for e, o, far, conn in leaves):
+        return f"{name!r} is not reached only through connector {connector!r} of one nested SDFG"
+    return node, connector
+
+
+def control_flow_read(sdfg: SDFG, name: str) -> str | None:
+    """An interstate edge or control flow block of ``sdfg`` or its nests that reads ``name``, or ``None``."""
+    for edge in sdfg.all_interstate_edges(recursive=True):
+        if name in edge.data.read_symbols():
+            return f"interstate edge {edge.src} -> {edge.dst} reads {name!r}"
+    for block in sdfg.all_control_flow_blocks(recursive=True):
+        if any(m.data == name for m in block.get_meta_read_memlets()):
+            return f"control flow of {block.label!r} reads {name!r}"
+    return None
 
 
 def map_dims_of(state: SDFGState, node: nodes.NestedSDFG, slab: subsets.Range, desc: data.Array) -> list[int] | str:
@@ -180,12 +214,9 @@ def read_before_write(inner: SDFG, name: str) -> str | None:
     for block in blocks:
         if inner.out_degree(block) > 1 or inner.in_degree(block) > 1:
             return f"control flow of {inner.label!r} is not a straight chain of blocks"
-    for edge in inner.all_interstate_edges(recursive=True):
-        if name in edge.data.read_symbols():
-            return f"interstate edge {edge.src} -> {edge.dst} reads {name!r}"
-    for block in inner.all_control_flow_blocks(recursive=True):
-        if any(m.data == name for m in block.get_meta_read_memlets()):
-            return f"control flow of {block.label!r} reads {name!r}"
+    reason = control_flow_read(inner, name)
+    if reason is not None:
+        return reason
 
     facts = inner.facts()
     full = subsets.Range.from_array(inner.arrays[name])
