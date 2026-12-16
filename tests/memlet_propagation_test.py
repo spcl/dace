@@ -6,7 +6,14 @@ import pytest
 import sympy
 
 import dace
-from dace.sdfg.propagation import ascending_range, propagate_memlets_sdfg, propagate_subset
+from dace.sdfg.propagation import (
+    GenericSMemlet,
+    Trend,
+    ascending_range,
+    propagate_memlets_sdfg,
+    propagate_subset,
+    trend_of,
+)
 from dace.sdfg.state import SymbolResolver
 
 
@@ -428,6 +435,25 @@ def test_nested_sdfg_own_constant_is_not_the_outer_symbol_of_the_same_name():
     assert memlet.dynamic
 
 
+def test_negative_affine_transform_detects_negative_multiplier():
+    """`match[a] < 0 == True` was a chained comparison, so a negative multiplier was never
+    detected, and a symbolic one raised a TypeError instead of returning False."""
+    i, j, n = (dace.symbol(name) for name in "ijN")
+    facts = dace.symbolic.Facts.none()
+
+    assert trend_of(-2 * i + 3 * j, i, facts) is Trend.DECREASING
+    assert trend_of(2 * i + 3 * j, i, facts) is Trend.INCREASING
+    assert trend_of(n * i + 3 * j, i, facts) is Trend.UNKNOWN
+
+    # the interval of a negative multiplier must come out ordered
+    pattern = GenericSMemlet()
+    expr = (-2 * i + 3 * j, -2 * i + 3 * j, 1)
+    rng = dace.subsets.Range([(0, 10, 1)])
+    assert pattern.can_be_applied([expr], [{j}, [i]], rng, [], 0, 1, facts)
+    begin, end, _, _ = pattern.propagate(None, expr, rng, facts)
+    assert sympy.simplify(end - begin).is_positive
+
+
 if __name__ == "__main__":
     test_conditional()
     test_conditional_nested()
@@ -450,3 +476,4 @@ if __name__ == "__main__":
     test_nested_sdfg_own_symbol_is_not_the_outer_symbol_of_the_same_name()
     test_widened_border_memlet_is_dynamic()
     test_nested_sdfg_own_constant_is_not_the_outer_symbol_of_the_same_name()
+    test_negative_affine_transform_detects_negative_multiplier()

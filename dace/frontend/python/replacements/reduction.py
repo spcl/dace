@@ -109,7 +109,7 @@ def _any(pv: ProgramVisitor, sdfg: SDFG, state: SDFGState, a: str, axis=None):
 
 @oprepo.replaces("numpy.all")
 def _all(pv: ProgramVisitor, sdfg: SDFG, state: SDFGState, a: str, axis=None):
-    return reduce(pv, sdfg, state, "lambda x, y: x and y", a, axis=axis, identity=0)
+    return reduce(pv, sdfg, state, "lambda x, y: x and y", a, axis=axis, identity=1)
 
 
 @oprepo.replaces("numpy.mean")
