@@ -1008,9 +1008,9 @@ class NestedSDFG(CodeNode):
                     f"Inout connector {conn} is connected to different input ({inputs}) and output ({outputs}) arrays"
                 )
 
-        # Validate undefined symbols; NoneSymbol is an optional-array marker, not a runtime symbol.
+        # Validate undefined symbols
         if self.sdfg:
-            symbols = {k for k in self.sdfg.used_symbols(False) if k not in connectors and k != "NoneSymbol"}
+            symbols = {k for k in self.sdfg.used_symbols(False) if k not in connectors}
             missing_symbols = [s for s in symbols if s not in self.symbol_mapping]
             if missing_symbols:
                 raise ValueError(f"Missing symbols on nested SDFG: {missing_symbols}")
