@@ -308,6 +308,7 @@ def branch_in_loop_sdfg(name: str) -> dace.SDFG:
     return sdfg
 
 
+# Reproducer: allocation read sdfg.free_symbols, so a size assigned in a loop became an entry parameter.
 def test_a_size_assigned_in_a_loop_is_not_a_parameter_of_the_allocation():
     """``K`` is no free symbol of the program (no caller passes it), so ``tmp`` is allocated where the loop body
     assigned it, never at function entry where ``K`` has no value yet (qe_cegterg's ``nvec * nbase`` buffers)."""
