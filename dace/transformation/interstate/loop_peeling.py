@@ -1,4 +1,4 @@
-# Copyright 2019-2025 ETH Zurich and the DaCe authors. All rights reserved.
+# Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
 """Loop peeling transformation"""
 
 import ast
@@ -13,6 +13,7 @@ from dace.properties import CodeBlock, Property, make_properties
 from dace.sdfg.nodes import NestedSDFG
 from dace.sdfg.state import ConditionalBlock, ControlFlowBlock, ControlFlowRegion, LoopRegion, SDFGState
 from dace.symbolic import pystr_to_symbolic
+from dace.transformation.helpers import propagate_memlets_of_states
 from dace.transformation.interstate.loop_unroll import LoopUnroll
 from dace.transformation.passes.analysis import loop_analysis
 from dace.transformation.transformation import explicit_cf_compatible
@@ -38,6 +39,11 @@ class LoopPeeling(LoopUnroll):
         category="Parameters",
         desc="If True, a peeled iteration the loop is not proven to run sits behind its own loop-range check.",
     )
+
+    @staticmethod
+    def annotates_memlets() -> bool:
+        # ``apply`` propagates the peeled iterations itself: the rest of the SDFG keeps its memlets
+        return True
 
     def can_be_applied(self, graph, expr_index, sdfg, permissive=False):
         if not super().can_be_applied(graph, expr_index, sdfg, permissive):
@@ -264,3 +270,6 @@ class LoopPeeling(LoopUnroll):
                 graph.remove_edge(oe)
             graph.add_edge(self.loop, peeled_iterations[-1], sd.InterstateEdge())
             self.loop.loop_condition = CodeBlock(condition)
+        propagate_memlets_of_states(
+            [s for block in peeled_iterations for s in ([block] if isinstance(block, SDFGState) else block.states())]
+        )

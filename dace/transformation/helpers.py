@@ -3134,3 +3134,16 @@ def propagate_inside_scopes(scopes: dict[SDFGState, list[nodes.EntryNode]]) -> N
 
         leaves = [tree for tree in state.scope_tree().values() if not tree.children and inside(tree.entry)]
         propagation.propagate_memlets_scope(state.sdfg, state, leaves, symbols=symbols)
+
+
+def propagate_memlets_of_states(states: Iterable[SDFGState]) -> None:
+    """Propagate memlets in ``states`` only, then the state annotations of their SDFGs: what ``propagate_memlets_sdfg``
+    of those SDFGs changes after a rewrite confined to these states (and their control flow)."""
+    symbols = SymbolResolver()
+    owners: OrderedSet[SDFG] = OrderedSet()
+    for state in states:
+        propagation.propagate_memlets_state(state.sdfg, state, symbols)
+        owners.add(state.sdfg)
+    for owner in owners:
+        propagation.reset_state_annotations(owner)
+        propagation.propagate_states(owner)
