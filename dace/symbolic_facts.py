@@ -310,6 +310,7 @@ class Facts:
         "assumed",
         "solution",
         "fallback",
+        "memo",
     )
 
     relations: tuple[Relation, ...]
@@ -340,6 +341,10 @@ class Facts:
         self.assumed = assumed
         self.fallback = None if fallback is None else tuple(sorted(dict.fromkeys(fallback), key=relation_order))
         self.solution = solve(self.relations, integers) if check else None
+        #: Per ``known()``: its relations with their symbol names, and ``about`` by the names asked
+        self.memo: (
+            tuple[tuple[Relation, ...], list[tuple[Relation, frozenset[str]]], dict[frozenset[str], Facts]] | None
+        ) = None
 
     def solved(
         self,
@@ -394,16 +399,29 @@ class Facts:
     def about(self, names: set[str]) -> "Facts":
         """These facts without the relations sharing no symbol with ``names``, directly or through other relations:
         what they prove about an expression over ``names`` is the same."""
-        names, kept, rest = set(names), [], list(self.known())
+        known = self.known()
+        if self.memo is None or self.memo[0] is not known:
+            self.memo = (known, [(relation, relation_names(relation)) for relation in known], {})
+        asked = frozenset(names)
+        found = self.memo[2].get(asked)
+        if found is None:
+            found = self.memo[2][asked] = self.connected_part(asked, self.memo[1])
+        return found
+
+    def connected_part(self, asked: frozenset[str], named: list[tuple[Relation, frozenset[str]]]) -> "Facts":
+        names, kept, rest = set(asked), [], named
         grown = True
         while grown:
             grown = False
-            for relation in list(rest):
-                if relation_names(relation) & names:
-                    names |= relation_names(relation)
+            unrelated = []
+            for relation, used in rest:
+                if used & names:
+                    names |= used
                     kept.append(relation)
-                    rest.remove(relation)
                     grown = True
+                else:
+                    unrelated.append((relation, used))
+            rest = unrelated
         if not rest and self.fallback is None and names >= self.integers | self.small | self.parameters:
             return self
         # A part of facts is as consistent as the whole
@@ -415,6 +433,8 @@ class Facts:
         """These facts, recording into ``assumed`` instead."""
         recording = copy.copy(self)
         recording.assumed = assumed
+        # ``about`` hands its parts the assumptions recorded into
+        recording.memo = None
         return recording
 
     # Determined by what it proves, so equal facts share cached proofs; where proofs are recorded is no part of it,
