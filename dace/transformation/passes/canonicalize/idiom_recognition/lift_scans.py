@@ -215,6 +215,7 @@ def attached(region: ControlFlowRegion, sdfg: SDFG) -> bool:
     return True
 
 
+from dace.sdfg.facts_analysis import FactsAnalysis
 from dace.transformation.passes.analysis.carried_state import gf2_state
 from dace.transformation.passes.analysis.finite_state import (
     StepSlice,
@@ -4628,7 +4629,7 @@ class LiftScans(ppl.Pass):
         for loop, dtype in zip(loops, iterator_dtypes):
             self.rename_iterator(loop, m.sdfg, loop.label)
         guard_edges = list(loops[-1].in_edges(guard))
-        if len(guard_edges) == 1 and not SymbolResolver.starts(loops[-1], guard):
+        if len(guard_edges) == 1 and not FactsAnalysis.starts(loops[-1], guard):
             replace_in_codeblock(guard.branches[0][0], guard_edges[0].data.assignments)
         inner, target = (loops[-1], guard) if len(loops) == 1 else (loops[-2], loops[-1])
         # An interstate assignment IS text
