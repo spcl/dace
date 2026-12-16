@@ -5,7 +5,6 @@ indices, shared memory, memory pool release and CMake options. The legacy ``cuda
 import functools
 import re
 import warnings
-from collections.abc import Callable
 
 import sympy
 from ordered_set import OrderedSet
@@ -333,17 +332,10 @@ def gpu_cmake_options() -> list[str]:
     return options
 
 
-def tag_default_stream(node: nodes.AccessNode) -> None:
-    # A stream field lets the state-wide deallocation of a pooled array work
-    if not hasattr(node, "_cuda_stream"):
-        node._cuda_stream = "nullptr"
-
-
-def compute_pool_release(top_sdfg: SDFG, pool_release: dict, tag: Callable | None = None) -> bool:
+def compute_pool_release(top_sdfg: SDFG, pool_release: dict) -> bool:
     """Record in ``pool_release`` where each pooled array is last used and released, as
     ``(sdfg, name) -> (state, terminator nodes)``; an empty terminator set means the end of the state.
 
-    :param tag: called with the access node a release follows, if given.
     :returns: whether any SDFG in the hierarchy has pooled arrays.
     """
     has_pool = False
@@ -359,12 +351,12 @@ def compute_pool_release(top_sdfg: SDFG, pool_release: dict, tag: Callable | Non
         if reachability is None:
             reachability = ap.StateReachability().apply_pass(top_sdfg, {})
             access_nodes = ap.FindAccessStates().apply_pass(top_sdfg, {})
-        record_pool_releases(sdfg, pooled, reachability[sdfg.cfg_id], access_nodes[sdfg.cfg_id], pool_release, tag)
+        record_pool_releases(sdfg, pooled, reachability[sdfg.cfg_id], access_nodes[sdfg.cfg_id], pool_release)
     return has_pool
 
 
 def record_pool_releases(
-    sdfg: SDFG, pooled: OrderedSet, reachable: dict, access_sets: dict, pool_release: dict, tag: Callable | None
+    sdfg: SDFG, pooled: OrderedSet, reachable: dict, access_sets: dict, pool_release: dict
 ) -> None:
     """Release every array of ``pooled`` after the last state that accesses it, or else at the end of ``sdfg``."""
     for state in sdfg.states():
@@ -374,7 +366,7 @@ def record_pool_releases(
             s for s in access_sets if s in pooled and state in access_sets[s] and not access_sets[s] & reachable[state]
         )
         for aname in last_state_arrays:
-            pool_release[(sdfg, aname)] = release_point(state, aname, tag)
+            pool_release[(sdfg, aname)] = release_point(state, aname)
     unfreed = OrderedSet(arr for arr in pooled if (sdfg, arr) not in pool_release)
     if unfreed:
         sink = single_sink_state(sdfg)
@@ -390,15 +382,13 @@ def pooled_transients(sdfg: SDFG) -> OrderedSet:
     )
 
 
-def release_point(state: SDFGState, aname: str, tag: Callable | None = None) -> tuple[SDFGState, OrderedSet]:
+def release_point(state: SDFGState, aname: str) -> tuple[SDFGState, OrderedSet]:
     """Where a pooled array last used in ``state`` is released: after the nodes reading the access node that
     every other access of it reaches, or, without one or inside a scope, at the end of the state."""
     ans = [an for an in state.data_nodes() if an.data == aname]
     terminator = next(
         (an1 for an1 in ans if all(nx.has_path(state.nx, an2, an1) for an2 in ans if an2 is not an1)), None
     )
-    if tag is not None and ans:
-        tag(terminator if terminator is not None else ans[-1])
     if terminator is None or state.entry_node(terminator) is not None:
         return state, OrderedSet()
     return state, OrderedSet(
