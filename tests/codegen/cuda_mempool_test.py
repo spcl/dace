@@ -5,6 +5,7 @@ import pytest
 
 import dace
 from dace.codegen import common
+from dace.codegen.targets.cuda import CUDACodeGen
 from dace.codegen.targets.experimental_cuda_helpers.kernel_codegen import compute_pool_release
 from dace.sdfg.state import LoopRegion
 
@@ -267,10 +268,12 @@ def pooled_through_two_states(lifetime: dace.AllocationLifetime) -> dace.SDFG:
 
 
 @pytest.mark.parametrize("lifetime", (dace.AllocationLifetime.Global, dace.AllocationLifetime.Persistent))
-def test_pooled_array_is_freed_once(lifetime):
+@pytest.mark.parametrize("implementation", ("legacy", "experimental"))
+def test_pooled_array_is_freed_once(lifetime, implementation):
     """A global pooled array is released right after its last use, and every pooled array exactly once: a
     persistent one outlives the call, so it is only freed on exit."""
-    code = "".join(obj.clean_code for obj in pooled_through_two_states(lifetime).generate_code())
+    with dace.config.set_temporary("compiler", "cuda", "implementation", value=implementation):
+        code = "".join(obj.clean_code for obj in pooled_through_two_states(lifetime).generate_code())
 
     frees = [m.start() for m in re.finditer(r"(cuda|hip)Free(Async)?\((__state->__\d+_)?tmp\b", code)]
     assert len(frees) == 1, code
@@ -282,7 +285,8 @@ def test_pooled_array_is_freed_once(lifetime):
 
 
 @pytest.mark.gpu
-def test_memory_pool_setup_leaves_the_program_names_free():
+@pytest.mark.parametrize("implementation", ("legacy", "experimental"))
+def test_memory_pool_setup_leaves_the_program_names_free(implementation):
     """The pool setup in the GPU init function shares its scope with the program's symbols: a parameter named
     ``threshold`` or ``mempool`` must not be redeclared there (cp2k_density_matrix_trs4's ``threshold``)."""
     sdfg = dace.SDFG("mempool_names")
@@ -304,12 +308,14 @@ def test_memory_pool_setup_leaves_the_program_names_free():
     tmp = next(n for n in state.data_nodes() if n.data == "tmp")
     state.add_nedge(tmp, state.add_write("A"), dace.Memlet("A[0:20]"))
 
-    gpu_code = "\n".join(c.clean_code for c in sdfg.generate_code())
+    with dace.config.set_temporary("compiler", "cuda", "implementation", value=implementation):
+        gpu_code = "\n".join(c.clean_code for c in sdfg.generate_code())
     assert "MemPoolSetAttribute" in gpu_code
     assert not re.search(r"\b(?:uint64_t|\w+MemPool_t)\s+(?:threshold|mempool)\b", gpu_code)
 
 
-def test_a_pooled_array_used_in_a_loop_is_not_released_inside_it():
+@pytest.mark.parametrize("implementation", ("legacy", "experimental"))
+def test_a_pooled_array_used_in_a_loop_is_not_released_inside_it(implementation):
     """A program-long pooled array allocated once and used in every iteration of a loop must outlive the loop:
     released at the end of the body, the next iteration writes into freed memory the pool hands out again
     (cloudsc on the GPU at M, wrong from level 68 down)."""
@@ -337,20 +343,30 @@ def test_a_pooled_array_used_in_a_loop_is_not_released_inside_it():
     body.add_nedge(tmp, body.add_write("A"), dace.Memlet("A[0:20]"))
     sdfg.add_state_after(loop, "done")
 
-    release: dict = {}
-    compute_pool_release(sdfg, release)
+    if implementation == "legacy":
+        codegen = CUDACodeGen.__new__(CUDACodeGen)
+        codegen.pool_release = {}
+        codegen.pool_released_early = set()
+        codegen.has_pool = False
+        codegen._compute_pool_release(sdfg)
+        release = codegen.pool_release
+        assert codegen.pool_released_early == set(release)
+    else:
+        release = {}
+        compute_pool_release(sdfg, release)
     state, _ = release[(sdfg, "tmp")]
     assert state is not body, "released at the end of the loop body, so every later iteration uses freed memory"
 
 
 if __name__ == "__main__":
-    test_a_pooled_array_used_in_a_loop_is_not_released_inside_it()
-    for lifetime in [dace.AllocationLifetime.Global, dace.AllocationLifetime.Persistent]:
-        test_pooled_array_is_freed_once(lifetime)
+    for implementation in ("legacy", "experimental"):
+        test_a_pooled_array_used_in_a_loop_is_not_released_inside_it(implementation)
+        test_memory_pool_setup_leaves_the_program_names_free(implementation)
+        for lifetime in [dace.AllocationLifetime.Global, dace.AllocationLifetime.Persistent]:
+            test_pooled_array_is_freed_once(lifetime, implementation)
     test_memory_pool()
     test_memory_pool_state()
     test_memory_pool_tasklet()
     test_memory_pool_multistate()
     for cnd in [0, 1]:
         test_memory_pool_if_states(cnd)
-    test_memory_pool_setup_leaves_the_program_names_free()

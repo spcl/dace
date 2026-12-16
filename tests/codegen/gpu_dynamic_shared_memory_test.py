@@ -387,10 +387,11 @@ def test_configured_limit():
     assert re.search(r'DACE_KERNEL_REQUEST_DYNAMIC_SHARED_MEMORY\((\w+), "\1", 32768\);', code)
 
 
-def test_static_and_dynamic_beyond_the_limit_request_dynamic_shared_memory():
+@pytest.mark.parametrize("implementation", ["legacy", "experimental"])
+def test_static_and_dynamic_beyond_the_limit_request_dynamic_shared_memory(implementation):
     """40 KiB static and 40 KiB dynamic shared memory each fit the 48 KiB limit, but together they need the opt-in."""
     sdfg = two_large_arrays.to_sdfg(simplify=False)
-    code, _ = _generate(sdfg)
+    code, _ = _generate(sdfg, implementation=implementation)
     assert _placement(sdfg, "s1") is False and _placement(sdfg, "s2") is True
     assert re.search(r'DACE_KERNEL_REQUEST_DYNAMIC_SHARED_MEMORY\((\w+), "\1", 40960\);', code)
     assert re.search(r"LaunchKernel\(.*, 40960, ", code)
@@ -418,8 +419,10 @@ def test_dynamic_shared_memory_beyond_the_default_limit():
 
 @pytest.mark.gpu
 @NVIDIA_ONLY
-def test_static_and_dynamic_beyond_the_limit():
-    B = _run(two_large_arrays)
+@pytest.mark.parametrize("implementation", ["legacy", "experimental"])
+def test_static_and_dynamic_beyond_the_limit(implementation):
+    with dace.config.set_temporary("compiler", "cuda", "implementation", value=implementation):
+        B = _run(two_large_arrays)
     assert np.array_equal(B, np.arange(1024, dtype=np.float64) * 2 + 1)
 
 
