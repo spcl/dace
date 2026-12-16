@@ -158,8 +158,8 @@ def test_a_bare_state_handed_to_a_region_is_claimed():
     """A cloned ``SDFGState`` is claimed like a cloned region: it holds nested SDFGs the same way.
 
     ``SDFGState`` is not an ``AbstractControlFlowRegion``, so gating the claim on that type left
-    exactly this shape -- ``region.add_node(copy.deepcopy(state))``, which ``MoveIfIntoLoop`` and
-    ``BranchElimination`` both do -- with the nested SDFGs still naming the donor.
+    exactly this shape -- ``region.add_node(copy.deepcopy(state))``, which ``MoveIfIntoLoop``
+    does -- with the nested SDFGs still naming the donor.
     """
     donor = host_sdfg("donor")
     state = donor.add_state("s")

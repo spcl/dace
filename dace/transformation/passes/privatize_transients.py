@@ -229,7 +229,7 @@ def read_before_write(inner: SDFG, name: str) -> str | None:
             if reason is not None:
                 return reason
         if isinstance(block, SDFGState):
-            written.extend(write_subsets(block, name, full))
+            written.extend(write_subsets(block, name))
         successors = inner.successors(block)
         block = successors[0] if successors else None
     return None
@@ -248,7 +248,7 @@ def reads_uncovered(
             subset
             for writer in accesses
             if writer is reader or nx.has_path(state.nx, writer, reader)
-            for subset in write_subsets_of(state, writer, full)
+            for subset in surely_written_subsets(state, writer)
         ]
         for read in reads:
             if not any(w.covers(read, facts) for w in covering):
@@ -256,13 +256,19 @@ def reads_uncovered(
     return None
 
 
-def write_subsets_of(state: SDFGState, node: nodes.AccessNode, full: subsets.Range) -> list[subsets.Subset]:
-    """What the plain writes into ``node`` surely write: a WCR or dynamic write may leave elements as they were."""
-    return [e.data.dst_subset or full for e in state.in_edges(node) if e.data.wcr is None and not e.data.dynamic]
+def surely_written_subsets(state: SDFGState, node: nodes.AccessNode) -> list[subsets.Subset]:
+    """What the writes into ``node`` surely write. A WCR write reads the old value, a dynamic one may not happen, and
+    one whose subset is unknown may write anything, so none of them covers a read."""
+    return [
+        subset
+        for e in state.in_edges(node)
+        if not e.data.is_empty() and e.data.wcr is None and not e.data.dynamic
+        if (subset := e.data.get_dst_subset(e, state)) is not None
+    ]
 
 
-def write_subsets(state: SDFGState, name: str, full: subsets.Range) -> list[subsets.Subset]:
-    return [s for n in state.data_nodes() if n.data == name for s in write_subsets_of(state, n, full)]
+def write_subsets(state: SDFGState, name: str) -> list[subsets.Subset]:
+    return [s for n in state.data_nodes() if n.data == name for s in surely_written_subsets(state, n)]
 
 
 def apply_privatization(sdfg: SDFG, plan: Privatization) -> None:

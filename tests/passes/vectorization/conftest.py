@@ -4,7 +4,7 @@
 Provides the ``branch_mode`` fixture, parameterized over the two branch
 lowering paths ``VectorizeCPUMultiDim`` supports:
 
-- ``"fp_factor"``: ``EliminateBranches`` collapses if/else to
+- ``"fp_factor"``: ``LowerITEToFpFactor`` rewrites ITE tasklets to
   ``a = c*x + (1-c)*y``, lowered on the tile path via tile binops.
 - ``"merge"``: ``SameWriteSetIfElseToITECFG`` plus ``BranchNormalization``
   rewrite arms into ``ITE(cond, ..., ...)`` tasklets that the tile path
@@ -46,8 +46,8 @@ def branch_mode(request) -> BranchMode:
     """Branch lowering variant the K=1 tile path must support:
 
     - ``"merge"`` — same-write-set if/else -> per-lane ``TileITE`` select.
-    - ``"fp_factor"`` — ``c*x + (1-c)*y`` arithmetic (the
-      ``EliminateBranches`` form), lowered on the tile path via tile binops.
+    - ``"fp_factor"`` — ``c*x + (1-c)*y`` arithmetic, lowered on the tile
+      path via tile binops.
 
     Both must produce numerically identical results against the unvectorized
     scalar reference."""

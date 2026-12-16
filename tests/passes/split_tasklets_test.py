@@ -795,106 +795,6 @@ def _assert_no_math_dot_call_in_tasklets(sdfg: dace.SDFG):
             assert "math." not in n.code.as_string
 
 
-def test_branch_fusion_tasklets():
-    try:
-        from dace.transformation.passes.eliminate_branches import EliminateBranches
-
-        st = EliminateBranches()
-    except Exception as e:
-        return
-
-    _S1 = 0
-    _S2 = 64
-    _S = _S2 - _S1
-    A = numpy.random.random((_S, _S))
-    B = numpy.random.random((_S, _S))
-    C = numpy.random.random((1,))
-    D = numpy.random.random((_S, _S))
-
-    # Create copies for comparison
-    A_orig = A.copy()
-    B_orig = B.copy()
-    C_orig = C.copy()
-    D_orig = D.copy()
-    A_vec = A.copy()
-    B_vec = B.copy()
-    C_vec = C.copy()
-    D_vec = D.copy()
-
-    # Original SDFG
-    sdfg = tasklets_in_if.to_sdfg()
-    c_sdfg = sdfg.compile()
-
-    # Vectorized SDFG
-    copy_sdfg = copy.deepcopy(sdfg)
-    st.apply_pass(copy_sdfg, {})
-    SplitTasklets().apply_pass(copy_sdfg, {})
-    _assert_no_math_dot_call_in_tasklets(copy_sdfg)
-    c_copy_sdfg = copy_sdfg.compile()
-
-    c_sdfg(a=A_orig, b=B_orig, c=C_orig[0], d=D_orig, S=_S, S1=_S1, S2=_S2)
-    c_copy_sdfg(a=A_vec, b=B_vec, c=C_vec[0], d=D_vec, S=_S, S1=_S1, S2=_S2)
-
-    assert_all_tasklets_are_ssa(copy_sdfg)
-    # Compare results
-    assert numpy.allclose(A_orig, A_vec)
-    assert numpy.allclose(B_orig, B_vec)
-    assert numpy.allclose(C_orig, C_vec)
-    assert numpy.allclose(D_orig, D_vec)
-
-
-def test_branch_fusion_tasklets_two():
-    try:
-        from dace.transformation.passes.eliminate_branches import EliminateBranches
-
-        st = EliminateBranches()
-    except Exception as e:
-        return
-
-    _S1 = 0
-    _S2 = 64
-    _S = _S2 - _S1
-    A = numpy.random.random((_S, _S))
-    B = numpy.random.random((1,))
-    C = numpy.random.random((_S, _S))
-    E = numpy.random.random((_S, _S))
-    F = numpy.random.random((1,))
-
-    # Create copies for comparison
-    A_orig = A.copy()
-    B_orig = B.copy()
-    C_orig = C.copy()
-    E_orig = E.copy()
-    F_orig = F.copy()
-    A_vec = A.copy()
-    B_vec = B.copy()
-    C_vec = C.copy()
-    E_vec = E.copy()
-    F_vec = F.copy()
-
-    # Original SDFG
-    sdfg = tasklets_in_if_two.to_sdfg()
-    c_sdfg = sdfg.compile()
-
-    # Vectorized SDFG
-    copy_sdfg = copy.deepcopy(sdfg)
-    st.apply_pass(copy_sdfg, {})
-    SplitTasklets().apply_pass(copy_sdfg, {})
-    _assert_no_math_dot_call_in_tasklets(copy_sdfg)
-    c_copy_sdfg = copy_sdfg.compile()
-
-    c_sdfg(a=A_orig, b=B_orig[0], c=C_orig, e=E_orig, f=F_orig[0], S=_S)
-    c_copy_sdfg(a=A_vec, b=B_vec[0], c=C_vec, e=E_vec, f=F_vec[0], S=_S)
-
-    assert_all_tasklets_are_ssa(sdfg)
-    # Compare results
-    assert numpy.allclose(A_orig, A_vec)
-    assert numpy.allclose(B_orig, B_vec)
-    assert numpy.allclose(C_orig, C_vec)
-    assert numpy.allclose(E_orig, E_vec)
-    assert numpy.allclose(F_orig, F_vec)
-
-
 def test_expressions_with_nested_sdfg_and_explicit_typecast():
     _S1 = 1
     _S2 = 65
@@ -1493,8 +1393,6 @@ if __name__ == "__main__":
     for _dt in [dace.float16, dace.int8, dace.complex64]:
         test_split_infers_intermediate_dtype_rigorously(_dt)
     test_symbol_in_tasklet()
-    test_branch_fusion_tasklets()
-    test_branch_fusion_tasklets_two()
     test_expressions_with_nested_sdfg_and_explicit_typecast()
     test_expressions_with_typecast_first_in_map()
     for _id, _expression_str, _expected_num_statements in example_expressions:

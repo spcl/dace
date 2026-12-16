@@ -75,7 +75,6 @@ from dace.transformation.passes.canonicalize.premises.assume_symbol_constraints 
     insert_assumption_guards,
 )
 from dace.transformation.passes.complex_to_real_pairs import ComplexToRealPairs
-from dace.transformation.passes.eliminate_branches import EliminateBranches
 from dace.transformation.passes.equalize_symbol_dtypes import equalized
 from dace.transformation.passes.length_one_array_scalar_conversion import (
     ConvertLengthOneArraysToScalars,
@@ -882,12 +881,10 @@ class VectorizeMultiDim(ppl.Pipeline):
         ]
         if branch_mode is BranchMode.FP_FACTOR:
             # FP-factor lowering: same-write-set conditionals -> ITE -> ``c*t + (1-c)*e``.
-            # ``EliminateBranches`` runs last, non-permissive, so a map-param guard stays for the full-mask pass.
             passes += [
                 SameWriteSetIfElseToITECFG(),
                 BranchNormalization(),
                 LowerITEToFpFactor(),
-                EliminateBranches(),
                 LowerInterstateConditionalAssignmentsToTasklets(),
             ]
         else:
