@@ -6,9 +6,11 @@ A host map whose body calls kernels (a loop over blocks of columns) becomes a lo
 (``MapToForLoop``, then inlining), so one megakernel can run the loop in every thread. Between and inside such loops,
 host code often only computes grid-uniform values: tasklets that copy a host scalar or array element into a scalar,
 and interstate assignments that read loop bounds from host arrays. The scalars become symbols
-(``ScalarToSymbolPromotion``), ``SymbolSSA`` gives each assignment a symbol of its own, ``SiftAssignmentsUp`` moves the
+(``ScalarToSymbolPromotion``), ``SymbolSSA`` gives each assignment a symbol of its own, ``HoistAssignments`` moves the
 assignments ahead of the loops and states, and ``StateFusionExtended`` fuses the kernel states.
 """
+
+from ordered_set import OrderedSet
 
 from dace import SDFG, SDFGState, dtypes, properties
 from dace import data as dt
@@ -21,6 +23,8 @@ from dace.transformation import pass_pipeline as ppl
 from dace.transformation import transformation
 from dace.transformation.dataflow.map_for_loop import MapToForLoop
 from dace.transformation.interstate import InlineMultistateSDFG, StateFusionExtended
+from dace.transformation.passes.analysis import analysis
+from dace.transformation.passes.hoist_assignments import HoistAssignments, effects
 from dace.transformation.passes.megakernel.discovery import (
     TARGETS,
     Target,
@@ -30,7 +34,6 @@ from dace.transformation.passes.megakernel.discovery import (
     outside_kernels,
 )
 from dace.transformation.passes.scalar_to_symbol import ScalarToSymbolPromotion
-from dace.transformation.passes.sift_assignments_up import SiftAssignmentsUp, effects, rhs_names
 from dace.transformation.passes.symbol_ssa import SymbolSSA
 
 
@@ -156,14 +159,15 @@ def swappable(region: ControlFlowRegion, block: ControlFlowBlock, state: SDFGSta
         return False
     state_reads, state_writes = effects(state)
     block_reads, block_changes = effects(block)
-    between_names = set(between.assignments) | {n for rhs in between.assignments.values() for n in rhs_names(rhs)}
-    after_reads = {n for rhs in after.assignments.values() for n in rhs_names(rhs)}
+    between_names = OrderedSet(between.assignments)
+    between_names |= OrderedSet(n for rhs in between.assignments.values() for n in analysis.names_read_by_text(rhs))
+    after_reads = OrderedSet(n for rhs in after.assignments.values() for n in analysis.names_read_by_text(rhs))
     return not (
         block_changes & state_reads
         or (block_reads | block_changes) & state_writes
         or between_names & (state_reads | state_writes)
-        or set(after.assignments) & between_names
-        or after_reads & set(between.assignments)
+        or OrderedSet(after.assignments) & between_names
+        or after_reads & OrderedSet(between.assignments)
     )
 
 
@@ -297,7 +301,7 @@ class GatherKernelStates(ppl.Pass):
         before = sum(1 for state in sdfg.states())
         lower_host_maps(sdfg, target)
         promote_host_scalars(sdfg, target)
-        ppl.Pipeline([SymbolSSA(), SiftAssignmentsUp()]).apply_pass(sdfg, {})
+        ppl.Pipeline([SymbolSSA(), HoistAssignments()]).apply_pass(sdfg, {})
         hoist_host_scalar_states(sdfg, target)
         for region, run in self.runs(sdfg, target):
             fuse(region, run)

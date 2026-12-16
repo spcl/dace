@@ -31,9 +31,6 @@ from dace.transformation.passes.assignment_and_copy_kernel_to_memset_and_memcpy 
 )
 from dace.transformation.passes.break_anti_dependence import BreakAntiDependence
 from dace.transformation.passes.canonicalize import options
-from dace.transformation.passes.canonicalize.cascade_iedge_assignments_up import (
-    CascadeInterstateEdgeAssignmentsUp,
-)
 from dace.transformation.passes.canonicalize.collapse_noop_cast import CollapseNoOpCast
 from dace.transformation.passes.canonicalize.dead_stores import EliminateDeadStores
 from dace.transformation.passes.canonicalize.eliminate_trivial_tasklets import EliminateTrivialTasklets
@@ -43,7 +40,6 @@ from dace.transformation.passes.canonicalize.expand_index_remaps import ExpandIn
 from dace.transformation.passes.canonicalize.forward_to_element import ForwardToElement
 from dace.transformation.passes.canonicalize.fuse_scopes import FuseScopes
 from dace.transformation.passes.canonicalize.guards import NormalizeGuards
-from dace.transformation.passes.canonicalize.hoist_symbol_assignments import HoistSymbolAssignments
 from dace.transformation.passes.canonicalize.idiom_recognition.carried import (
     AccumulatorCopiesToWcr,
     CarriedAccumulationToWcr,
@@ -99,6 +95,7 @@ from dace.transformation.passes.detach_disjoint_reads import DetachDisjointReads
 from dace.transformation.passes.empty_loop_elimination import EmptyLoopElimination
 from dace.transformation.passes.equalize_symbol_dtypes import EqualizeSymbolDtypes, equalize
 from dace.transformation.passes.fusion_inline import FuseStates, InlineControlFlowRegions
+from dace.transformation.passes.hoist_assignments import HoistAssignments
 from dace.transformation.passes.length_one_array_scalar_conversion import ConvertLengthOneArraysToScalars
 from dace.transformation.passes.loop_invariant_code_motion import LoopInvariantCodeMotion
 from dace.transformation.passes.minimize_access_strides import MinimizeAccessStrides
@@ -487,7 +484,7 @@ def normalize_symbols(peel_limit: int = 4) -> list[ppl.Pass]:
         SymbolSSA(),
         ClosedFormSubstitution(),
         LoopCarriedRotationSubstitution(peel_limit),
-        CascadeInterstateEdgeAssignmentsUp(),
+        HoistAssignments(),
         DemoteNonStructuralSymbols(),
     ]
 
@@ -579,7 +576,7 @@ def normalize_statements(
     # Split stores one chain per element: each is a select now.
     s += [(label, NormalizeGuards(rows=(1, 4, 5)))]
     # Assignments out of loops and to the start so no state stands between maps.
-    s += [(label, HoistSymbolAssignments())]
+    s += [(label, HoistAssignments())]
     # Unrolled bodies show ``a[4*i + c]`` copies only once IV substitution closed the counter.
     s += [(label, RerollUnrolledLoops())]
     s += [(label, DistributeLoops(target=target, peel_limit=peel_limit))]
@@ -620,7 +617,7 @@ def derive_parallelism(
     s += [(label, SymbolSSA())]
     # Single definitions forward before loops are judged.
     s += [(label, PropagateSymbols())]
-    s += [(label, HoistSymbolAssignments())]
+    s += [(label, HoistAssignments())]
     # Demoted guards read as opaque scalars to the anti-dependence proof; run both directions.
     s += [(label, BreakAntiDependence(forward_reads=True)), (label, BreakAntiDependence())]
     # Promotion can resurrect a demoted counter: demote again before lifting.
@@ -961,7 +958,7 @@ SETTLED_UNITS: tuple[type[ppl.Pass], ...] = (
     PruneAndInlineNestedSDFGs,
     PropagateAndPrune,
     SymbolDedup,
-    HoistSymbolAssignments,
+    HoistAssignments,
     PrivatizeScalars,
     PrivatizeScalarsAndArrays,
 )
