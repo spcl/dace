@@ -256,6 +256,71 @@ def test_the_arm_without_the_guard_drops_the_access_node_it_wrote():
         assert np.array_equal(b, np.full(4, want)) and np.array_equal(d, 2 * a)
 
 
+def staged_guard_nest(name: str) -> dace.SDFG:
+    """``t = g[i]; if t > 0: y[i] = y[i] * 2``: a guard whose test the derive-stage demotion staged into a scalar."""
+    inner = dace.SDFG(name)
+    inner.add_array("g", [4], dace.float64)
+    inner.add_array("y", [4], dace.float64)
+    inner.add_scalar("t", dace.float64, transient=True)
+    inner.add_symbol("i", dace.int64)
+    stage = inner.add_state("stage", is_start_block=True)
+    stage.add_nedge(stage.add_read("g"), stage.add_write("t"), dace.Memlet("g[i]"))
+    branch = ControlFlowRegion("taken")
+    state = branch.add_state(is_start_block=True)
+    tasklet = state.add_tasklet("double", {"q": None}, {"o": None}, "o = q * 2")
+    state.add_edge(state.add_read("y"), None, tasklet, "q", dace.Memlet("y[i]"))
+    state.add_edge(tasklet, "o", state.add_write("y"), None, dace.Memlet("y[i]"))
+    guard = ConditionalBlock("guard")
+    guard.add_branch(dace.properties.CodeBlock("t > 0"), branch)
+    inner.add_node(guard)
+    inner.add_edge(stage, guard, dace.InterstateEdge())
+    return inner
+
+
+def invariant_guard_nest(name: str) -> dace.SDFG:
+    """``if c > 0: z[i] = z[i] + 1``."""
+    inner = dace.SDFG(name)
+    inner.add_array("z", [4], dace.float64)
+    inner.add_symbol("i", dace.int64)
+    inner.add_symbol("c", dace.int64)
+    branch = ControlFlowRegion("taken")
+    state = branch.add_state(is_start_block=True)
+    tasklet = state.add_tasklet("inc", {"q": None}, {"o": None}, "o = q + 1")
+    state.add_edge(state.add_read("z"), None, tasklet, "q", dace.Memlet("z[i]"))
+    state.add_edge(tasklet, "o", state.add_write("z"), None, dace.Memlet("z[i]"))
+    guard = ConditionalBlock("guard")
+    guard.add_branch(dace.properties.CodeBlock("c > 0"), branch)
+    inner.add_node(guard, is_start_block=True)
+    return inner
+
+
+# Reproducer (never remove): the derive-stage demotion stages ``cond[i]`` into a scalar, so the per-element guard no
+# longer read as a guard and the invariant ``K > 0`` guard beside it unswitched the fused map into two (focus40
+# fuse_move_ifs, 3 maps instead of 1)
+def test_an_invariant_guard_beside_a_staged_per_element_guard_stays_a_predicate():
+    sdfg = dace.SDFG("staged_guard_beside_invariant")
+    for name in ("g", "b", "d"):
+        sdfg.add_array(name, [4], dace.float64)
+    sdfg.add_symbol("c", dace.int64)
+    state = sdfg.add_state(is_start_block=True)
+    entry, exit_node = state.add_map("m", {"i": "0:4"})
+    staged = state.add_nested_sdfg(staged_guard_nest("staged"), {"g", "y"}, {"y"}, symbol_mapping={"i": "i"})
+    state.add_memlet_path(state.add_read("g"), entry, staged, dst_conn="g", memlet=dace.Memlet("g[0:4]"))
+    state.add_memlet_path(state.add_read("b"), entry, staged, dst_conn="y", memlet=dace.Memlet("b[0:4]"))
+    state.add_memlet_path(staged, exit_node, state.add_write("b"), src_conn="y", memlet=dace.Memlet("b[0:4]"))
+    invariant = state.add_nested_sdfg(
+        invariant_guard_nest("invariant"), {"z"}, {"z"}, symbol_mapping={"i": "i", "c": "c"}
+    )
+    state.add_memlet_path(state.add_read("d"), entry, invariant, dst_conn="z", memlet=dace.Memlet("d[0:4]"))
+    state.add_memlet_path(invariant, exit_node, state.add_write("d"), src_conn="z", memlet=dace.Memlet("d[0:4]"))
+    sdfg.validate()
+
+    assert hoist_map_invariant_guards(sdfg) is None
+
+    assert not any(isinstance(b, ConditionalBlock) for b in sdfg.nodes())
+    assert sum(isinstance(n, nodes.MapEntry) for n, parent in sdfg.all_nodes_recursive()) == 1
+
+
 # Reproducer (never remove): the arm without the guard is a copy of the state outside the graph, and removing the
 # guard and its token from it looked up their descriptors through the copy's missing SDFG (AttributeError on
 # ``arrays``, ICON velocity tendencies, warpx, ls3df in the 12-08 canonicalize sweep)
@@ -349,5 +414,6 @@ if __name__ == "__main__":
     test_guards_not_provably_equal_unswitch_apart()
     test_work_reading_a_guards_in_place_value_keeps_the_guard_in_the_map()
     test_the_arm_without_the_guard_drops_the_access_node_it_wrote()
+    test_an_invariant_guard_beside_a_staged_per_element_guard_stays_a_predicate()
     test_the_arm_without_a_token_ordered_guard_drops_the_guard_and_its_token()
     test_the_arm_without_an_in_place_guard_keeps_the_value_it_read()
