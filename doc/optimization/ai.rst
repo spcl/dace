@@ -21,7 +21,6 @@ Requesting an implementation
 
 .. code-block:: python
 
-    # Declare N as positive so symbolic analysis can simplify bounds better
     N = dace.symbol('N', positive=True)
 
     @dace.program
