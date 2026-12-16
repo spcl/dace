@@ -10,6 +10,7 @@ from dace.libraries.linalg import TensorTranspose
 from dace.transformation.passes.canonicalize.finalize import (
     SilentPureLowering,
     canonicalize_set_fast_implementations,
+    choose_fast_implementation,
     refuse_silent_pure,
 )
 
@@ -76,8 +77,20 @@ def test_a_transpose_in_a_parallel_map_is_not_refused():
     refuse_silent_pure(sdfg, dtypes.DeviceType.CPU)
 
 
+def test_choose_fast_implementation_answers_without_changing_the_program():
+    for in_map, expected in ((True, "sequential"), (False, "CPU")):
+        sdfg, node = transpose_sdfg(in_map)
+        state = sdfg.start_state
+        before = sdfg.hash_sdfg()
+        assert choose_fast_implementation(node, state, dtypes.DeviceType.CPU) == expected
+        assert sdfg.hash_sdfg() == before
+        canonicalize_set_fast_implementations(sdfg, dtypes.DeviceType.CPU)
+        assert node.implementation == expected
+
+
 if __name__ == "__main__":
     test_a_transpose_inside_a_parallel_map_takes_the_in_thread_loop()
     test_a_top_level_transpose_calls_dace_ttranspose()
     test_a_top_level_transpose_left_pure_is_refused()
     test_a_transpose_in_a_parallel_map_is_not_refused()
+    test_choose_fast_implementation_answers_without_changing_the_program()
