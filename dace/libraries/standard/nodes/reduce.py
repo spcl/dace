@@ -1081,6 +1081,9 @@ class ExpandReduceCUDADevice(pm.ExpandTransformation):
         input_dims = len(input_edge.data.subset)
         if degenerate_reduction(node, state):
             return "a degenerate reduction (no axis of extent above one) is a copy"
+        # CUB writes the output, so a Reduce accumulating onto it (no identity) has no device form
+        if node.identity is None:
+            return "a device reduce needs an identity to start from"
         if node.axes is not None and len(node.axes) != input_dims:
             if sorted(node.axes) != list(range(input_dims - len(node.axes), input_dims)):
                 return "CUB reduces all axes or the last ones, not multiple other axes"
@@ -1122,9 +1125,6 @@ class ExpandReduceCUDADevice(pm.ExpandTransformation):
         # Element type comes from the memlet's data descriptor, never from a connector: a library
         # node connector types the tasklet INTERFACE, which the frame hands a pointer.
         output_type = output_data.dtype.ctype
-
-        if node.identity is None:
-            raise ValueError("For device reduce nodes, initial value must be specified")
 
         # Create a functor or use an existing one for reduction
         if redtype == dtypes.ReductionType.Custom:

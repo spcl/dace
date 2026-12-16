@@ -233,7 +233,7 @@ def rows_over_a_reducing_body(side_tasklet: bool) -> dace.SDFG:
     zero = compute.add_tasklet("zero", {}, {"o"}, "o = 0")
     zeroed = compute.add_access("res")
     row = compute.add_read("a")
-    reduce_node = compute.add_reduce("lambda a, b: a + b", None, None)
+    reduce_node = compute.add_reduce("lambda a, b: a + b", None, 0)
     reduce_node.implementation = "GPUAuto"  # a device-wide call the host issues
     compute.add_edge(zero, "o", zeroed, None, dace.Memlet("res[0]"))
     compute.add_nedge(zeroed, row, dace.Memlet())

@@ -11,6 +11,17 @@ from dace.transformation.transformation import ExpandTransformation
 NBLK_CONNECTOR = "resident_blocks"
 
 
+def persistent_blocks_name(handle: str) -> str:
+    """The host function returning how many blocks of the persistent kernel whose map is labeled ``handle`` fit the
+    device, which the CUDA/HIP code generator emits next to the kernel's launcher."""
+    return f"__dace_persistent_blocks_{handle}"
+
+
+def sizing_code(handle: str) -> str:
+    """The C++ body of the native expansion sizing the kernel labeled ``handle``."""
+    return f"{NBLK_CONNECTOR} = {persistent_blocks_name(handle)}(__state);"
+
+
 @library.node
 class ComputePersistentKernelRange(nodes.LibraryNode):
     """Writes to :data:`NBLK_CONNECTOR` how many blocks of the cooperative kernel whose map is labeled ``kernel_handle`` are
@@ -51,13 +62,11 @@ class ExpandNative(ExpandTransformation):
     def expansion(
         node: ComputePersistentKernelRange, parent_state: dace.SDFGState, parent_sdfg: dace.SDFG
     ) -> nodes.Tasklet:
-        from dace.codegen.targets.experimental_cuda import persistent_blocks_name
-
         return nodes.Tasklet(
             node.name,
             {},
             {NBLK_CONNECTOR: dtypes.int32},
-            f"{NBLK_CONNECTOR} = {persistent_blocks_name(node.kernel_handle)}(__state);",
+            sizing_code(node.kernel_handle),
             language=dtypes.Language.CPP,
             side_effects=True,
         )

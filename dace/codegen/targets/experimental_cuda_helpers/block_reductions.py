@@ -6,7 +6,7 @@ from ordered_set import OrderedSet
 
 from dace import Config, cpf_lowering, data, dtypes, subsets, symbolic
 from dace import memlet as mmlt
-from dace.codegen.common import sym2cpp
+from dace.codegen.common import cuda_emits_tree_reductions, sym2cpp
 from dace.codegen.targets import cpp
 from dace.frontend import operations
 from dace.sdfg import SDFG, SDFGState, nodes
@@ -88,7 +88,8 @@ def union_of_spans(edges: list, strides, base, redtype, invariant: set[str]) -> 
 def collect_gpu_block_reductions(sdfg: SDFG, state: SDFGState, scope_entry: nodes.MapEntry, block_dims, frame) -> list:
     """Scalar/array map-exit WCR accumulators under ``scope_entry`` that fold via ``gpucub::BlockReduce``
     + one atomic per block -- the GPU mirror of an OpenMP ``reduction(op:var)`` clause. Shared by both
-    the legacy and the experimental CUDA code generators so the two emit one tree reduction.
+    the legacy and the experimental CUDA code generators so the two emit one tree reduction. None where
+    :func:`~dace.codegen.common.cuda_emits_tree_reductions` is off.
 
     Each thread accumulates into a private register partial and cub folds the partials, so thread 0
     commits a single atomic (versus one contended atomic per thread). A scalar accumulator is one slot
@@ -103,6 +104,8 @@ def collect_gpu_block_reductions(sdfg: SDFG, state: SDFGState, scope_entry: node
              and :func:`drain_gpu_block_reduction`.
     """
     out: list = []
+    if not cuda_emits_tree_reductions():
+        return out
     try:
         map_exit = state.exit_node(scope_entry)
     except (KeyError, StopIteration):

@@ -153,7 +153,8 @@ class SilentPureLowering(RuntimeError):
 
 
 def refuse_silent_pure(sdfg: SDFG, device: dtypes.DeviceType) -> None:
-    """Raise :class:`SilentPureLowering` for every top-level library node left on ``pure`` whose type has one of the device's fast lowerings."""
+    """Raise :class:`SilentPureLowering` for every top-level library node left on ``pure`` that one of the device's fast
+    lowerings supports."""
     fast = (
         set(find_fast_library(device)) - {"pure"} if device == dtypes.DeviceType.GPU else set(CPU_FAST_IMPLEMENTATIONS)
     )
@@ -163,7 +164,12 @@ def refuse_silent_pure(sdfg: SDFG, device: dtypes.DeviceType) -> None:
             continue
         if (node.implementation or node.default_implementation) != "pure":
             continue
-        vendors = sorted(fast & set(type(node).implementations))
+        # A fast lowering that cannot expand this node leaves ``pure`` as the one correct choice
+        vendors = sorted(
+            impl
+            for impl in fast & set(type(node).implementations)
+            if type(node).implementations[impl].unsupported(node, state, state.sdfg) is None
+        )
         if not vendors or isinstance(node, Gemm) and not blas_addresses(node, state):
             continue
         if libnode_is_sequential(node, state, state.sdfg) or libnode_is_device_code(node, state, state.sdfg):

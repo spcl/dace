@@ -2390,14 +2390,10 @@ gpuError_t __err = {backend}{launch}((void*){kname}, dim3({gdims}), dim3({bdims}
         # Default path only (no explicit tb map). Partial register identity-inited BEFORE the
         # bounds guard (out-of-range threads still join the fold); per-thread atomic suppressed;
         # block fold emitted once the guard closes below.
-        # Gated by compiler.emit_tree_reductions: OFF skips the block fold so the WCR falls back to
-        # a per-thread atomicAdd (correct but contended) instead of gpucub::BlockReduce.
+        # Gated by common.cuda_emits_tree_reductions: without it the WCR stays a per-thread atomicAdd
+        # (correct but contended) instead of gpucub::BlockReduce.
         self._gpu_block_reductions = []
-        if (
-            not has_tbmap
-            and node.map.schedule != dtypes.ScheduleType.GPU_Persistent
-            and Config.get_bool("compiler", "emit_tree_reductions")
-        ):
+        if not has_tbmap and node.map.schedule != dtypes.ScheduleType.GPU_Persistent:
             self._gpu_block_reductions = collect_gpu_block_reductions(
                 sdfg, cfg.node(state_id), node, block_dims, self._frame
             )
@@ -2777,13 +2773,11 @@ gpuError_t __err = {backend}{launch}((void*){kname}, dim3({gdims}), dim3({bdims}
             # threads still join the fold); per-thread atomic suppressed; fold emitted once the
             # guard closes at the thread-block MapExit. Detected on the enclosing device map,
             # whose exit carries the reduction WCR.
-            # Gated by compiler.emit_tree_reductions: OFF skips the block fold so the WCR falls back
-            # to a per-thread atomicAdd (correct but contended) instead of gpucub::BlockReduce.
-            self._gpu_block_reductions = []
-            if Config.get_bool("compiler", "emit_tree_reductions"):
-                self._gpu_block_reductions = collect_gpu_block_reductions(
-                    sdfg, dfg, scope_entry, self._block_dims, self._frame
-                )
+            # Gated by common.cuda_emits_tree_reductions: without it the WCR stays a per-thread atomicAdd
+            # (correct but contended) instead of gpucub::BlockReduce.
+            self._gpu_block_reductions = collect_gpu_block_reductions(
+                sdfg, dfg, scope_entry, self._block_dims, self._frame
+            )
             for red in self._gpu_block_reductions:
                 callsite_stream.write(
                     register_gpu_block_reduction(red, self._cpu_codegen._gpu_block_reduction_covered),
