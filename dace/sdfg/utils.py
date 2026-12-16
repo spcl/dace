@@ -3006,9 +3006,6 @@ def _get_used_symbols_impl(
             return offset_symbols | used_symbols
     elif isinstance(scope, nd.MapEntry):
         used_symbols = scope.used_symbols_within_scope(parent_state=parent_state)
-        if not include_symbols_for_offset_calculations:
-            # used_symbols_within_scope names the map's own range symbols, which are offset-calculation symbols
-            used_symbols -= scope.free_symbols
         return offset_symbols | used_symbols
     else:
         raise Exception(f"Unsupported scope type for get_constant_data: {type(scope)}")
