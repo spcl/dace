@@ -5,6 +5,7 @@ from typing import Any
 
 from dace import SDFG, properties
 from dace.sdfg import nodes
+from dace.sdfg import utils as sdutil
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation.passes.unique_names import rename_connector
 
@@ -18,7 +19,7 @@ def is_return_name(name: str) -> bool:
 
 def buffer_name(sdfg: SDFG, name: str) -> str:
     """``result`` for ``__return``, ``result_<i>`` for ``__return_<i>``, made unique in ``sdfg``."""
-    return sdfg.find_new_name_avoiding_connectors("result" + name[len(RETURN_PREFIX) :])
+    return sdutil.find_new_name_avoiding_connectors(sdfg, "result" + name[len(RETURN_PREFIX) :])
 
 
 @properties.make_properties

@@ -26,11 +26,11 @@ from dace.transformation.dataflow import MapCollapse, ReduceExpansion, TrivialMa
 
 # Enumerator
 from dace.transformation.estimator.enumeration import GreedyEnumerator
-from dace.transformation.interstate import LoopToMap
 
 # Transformations
 from dace.transformation.passes import FuseMaps
 from dace.transformation.passes.canonicalize.libnode_parallelism import apply_cpu_library_parallelism
+from dace.transformation.passes.parallelization.parallelize_loops import ParallelizeLoops
 from dace.transformation.passes.persistent_transients import MakeTransientsPersistent
 from dace.transformation.subgraph import helpers as xfsh
 from dace.transformation.subgraph.composite import CompositeFusion
@@ -708,10 +708,16 @@ def auto_optimize(
     transformed = True
     sdfg.apply_transformations_repeated(TrivialMapElimination, validate=validate, validate_all=validate_all)
 
-    while transformed:
-        sdfg.simplify(validate=False, validate_all=validate_all)
-        l2ms = sdfg.apply_transformations_repeated(LoopToMap, validate=False, validate_all=validate_all)
-        transformed = l2ms > 0
+    # The CPU lifts a loop that refills a problem-sized buffer, its private copies on the heap (see the config entry)
+    with config.set_temporary(
+        "optimizer", "canonicalization", "private_large_fills", value=device == dtypes.DeviceType.CPU
+    ):
+        while transformed:
+            sdfg.simplify(validate=False, validate_all=validate_all)
+            l2ms = ParallelizeLoops().apply_pass(sdfg, {}) or 0
+            if validate_all:
+                sdfg.validate()
+            transformed = l2ms > 0
 
     # Collapse maps and eliminate trivial dimensions
     sdfg.simplify()

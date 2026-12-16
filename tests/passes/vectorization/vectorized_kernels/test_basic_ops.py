@@ -195,6 +195,8 @@ def test_memset(remainder_strategy):
     )
 
 
+# Reproducer: a nested call writing through an output slice (foo(A[i, j])) returned the assignment visit instead of
+# the (results, arguments) pair visit_Call unpacks (35d6335fb9, reverted by 3bf8b8b730).
 def test_nested_memset_with_fuse_and_copyin_enabled(remainder_strategy):
     N = 64
     A = numpy.random.random((N, N))

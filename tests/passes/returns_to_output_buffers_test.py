@@ -53,6 +53,7 @@ def return_names(sdfg: dace.SDFG) -> list[tuple[str, str]]:
     return sorted(entry for entry in dict.fromkeys(found) if entry[1].startswith("__return"))
 
 
+# Reproducer: buffer_name still called the SDFG method 729b5a7949 moved to sdfg.utils (AttributeError on every return).
 def test_a_returned_argument_is_handed_back_by_value():
     sdfg = canonical(returns_its_argument)
     a, b = np.arange(7.0), np.zeros(7)
