@@ -75,70 +75,41 @@ if TYPE_CHECKING:
 DEFAULT_SYMBOL_TYPE = dtypes.int32
 
 
-class AuthorityKey:
-    """Content fingerprint of one authority level, hashed once at push: a parse-cache lookup hashes its key per call.
-
-    Interned by content (:meth:`of`), so a re-pushed authority compares by identity instead of entry by entry."""
-
-    __slots__ = ("entries", "digest", "__weakref__")
-
-    def __init__(self, entries: tuple[tuple[str, str], ...]) -> None:
-        self.entries = entries
-        self.digest = hash(entries)
-
-    @staticmethod
-    def of(entries: tuple[tuple[str, str], ...]) -> "AuthorityKey":
-        key = INTERNED_AUTHORITY_KEYS.get(entries)
-        if key is None:
-            key = AuthorityKey(entries)
-            INTERNED_AUTHORITY_KEYS[entries] = key
-        return key
-
-    def __hash__(self) -> int:
-        return self.digest
-
-    def __eq__(self, other: object) -> bool:
-        return self is other or (
-            isinstance(other, AuthorityKey) and self.digest == other.digest and self.entries == other.entries
-        )
-
-
-INTERNED_AUTHORITY_KEYS: "weakref.WeakValueDictionary[tuple[tuple[str, str], ...], AuthorityKey]" = (
-    weakref.WeakValueDictionary()
-)
-
-
 class _SymbolDTypeContext(threading.local):
     def __init__(self):
 
         # The lowest level in the stack is reserved for "no stack active".
         self.ctx_stack: list[types.MappingProxyType[str, dtypes.typeclass]] = [types.MappingProxyType({})]
         # Fingerprint stack parallel to ``ctx_stack``: parse caching keys on the active authority.
-        self.key_stack: list[AuthorityKey] = [AuthorityKey.of(())]
+        self.key_stack: list[tuple[tuple[str, str], ...]] = [()]
 
-    def prepare(self, authority: dict[str, "dtypes.typeclass"]) -> tuple[types.MappingProxyType, "AuthorityKey"]:
+    def prepare(
+        self, authority: dict[str, "dtypes.typeclass"]
+    ) -> tuple[types.MappingProxyType, tuple[tuple[str, str], ...]]:
         """The stack level and fingerprint ``push`` would add for ``authority``; a caller pushing the same authority
         many times prepares it once and pushes it with :meth:`push_prepared`."""
         level = types.MappingProxyType({n: dt for n, dt in authority.items() if self._is_scalar_symbol_dtype(dt)})
-        return level, AuthorityKey.of(tuple(sorted((n, dt.ctype) for n, dt in level.items())))
+        return level, tuple(sorted((n, dt.ctype) for n, dt in level.items()))
 
     def prepare_inherited(
         self, authority: Mapping[str, "dtypes.typeclass"]
-    ) -> tuple[types.MappingProxyType, "AuthorityKey"]:
+    ) -> tuple[types.MappingProxyType, tuple[tuple[str, str], ...]]:
         """:meth:`prepare` of the active level with ``authority`` on top, at the cost of what ``authority`` changes."""
         level, key = self.ctx_stack[-1], self.key_stack[-1]
         changed = {n: dt for n, dt in authority.items() if level.get(n) is not dt and not level.get(n) == dt}
         if not changed:
             return level, key
         scalars = {n: dt for n, dt in changed.items() if self._is_scalar_symbol_dtype(dt)}
-        entries = {**dict(key.entries), **{n: dt.ctype for n, dt in scalars.items()}}
+        entries = {**dict(key), **{n: dt.ctype for n, dt in scalars.items()}}
         merged = {**level, **scalars}
         for name in changed.keys() - scalars.keys():
             entries.pop(name, None)
             merged.pop(name, None)
-        return types.MappingProxyType(merged), AuthorityKey.of(tuple(sorted(entries.items())))
+        return types.MappingProxyType(merged), tuple(sorted(entries.items()))
 
-    def push_prepared(self, prepared: tuple[types.MappingProxyType, "AuthorityKey"]) -> types.MappingProxyType:
+    def push_prepared(
+        self, prepared: tuple[types.MappingProxyType, tuple[tuple[str, str], ...]]
+    ) -> types.MappingProxyType:
         """Adds a level :meth:`prepare` built."""
         self.ctx_stack.append(prepared[0])
         self.key_stack.append(prepared[1])
@@ -175,7 +146,7 @@ class _SymbolDTypeContext(threading.local):
             raise IndexError("Symbol type stack is empty.")
         return self.ctx_stack[-1]
 
-    def cache_key(self) -> AuthorityKey:
+    def cache_key(self) -> tuple[tuple[str, str], ...]:
         """Hashable stand-in for the active authority, for use in a parse cache key."""
         return self.key_stack[-1]
 
@@ -3632,7 +3603,7 @@ def pystr_to_symbolic(expr, symbol_map=None, simplify=None) -> sympy.Basic:
 
 
 @lru_cache(maxsize=16384, typed=True)
-def _pystr_to_symbolic_cached(expr, simplify, authority_key: AuthorityKey) -> sympy.Basic:
+def _pystr_to_symbolic_cached(expr, simplify, authority_key: tuple[tuple[str, str], ...]) -> sympy.Basic:
     return _pystr_to_symbolic_uncached(expr, None, simplify)
 
 
