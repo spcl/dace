@@ -100,6 +100,40 @@ def bound_names(owner: ScopeOwner) -> set[str]:
     return {*params, *(connector for connector in owner.in_connectors if not connector.startswith("IN_"))}
 
 
+def enclosing_bound_names(sdfg: "SDFG", owned: list[tuple[ScopeKey, ScopeOwner]]) -> dict[ScopeOwner, set[str]]:
+    """The names bound in each owner's enclosing chain: its own names, those of the regions enclosing it, and, for a
+    map or consume entry, those of the entries enclosing it in its state."""
+    by_path: dict[tuple[int, ...], list[ScopeOwner]] = {}
+    paths: dict[ScopeOwner, tuple[int, ...]] = {}
+    for key, owner in owned:
+        # A loop opens its body region; an edge binds in the region holding it, an entry in its state
+        path = (*key.graph, key.position) if key.kind is OwnerKind.LOOP else key.graph
+        paths[owner] = path
+        by_path.setdefault(path, []).append(owner)
+    result: dict[ScopeOwner, set[str]] = {}
+    for key, owner in owned:
+        path = paths[owner]
+        names = {
+            name
+            for length in range(len(path) + 1)
+            for other in by_path.get(path[:length], ())
+            # Sibling entries of a state are not enclosing scopes; the scope chain below handles those
+            if other is owner or not (key.kind is OwnerKind.ENTRY and isinstance(other, nodes.EntryNode))
+            for name in bound_names(other)
+        }
+        if key.kind is OwnerKind.ENTRY:
+            state = sdfg
+            for index in key.graph:
+                state = state.nodes()[index]
+            sdict = state.scope_dict(validate=False)
+            entry = sdict.get(owner)
+            while isinstance(entry, nodes.EntryNode):
+                names |= bound_names(entry)
+                entry = sdict.get(entry)
+        result[owner] = names
+    return result
+
+
 def scope_bound_names(region: AbstractControlFlowRegion) -> set[str]:
     """Names bound by ``region`` and the scopes in it, excluding nested SDFGs: variables of loops with an initializer,
     map and consume parameters, and dynamic scope-entry connectors."""
@@ -403,7 +437,7 @@ class SymbolRepo:
         symbol, or the parameters' facts contradict. Skips scopes of owners no longer in ``sdfg``."""
         owned = list(scope_owners(sdfg))
         owners = {owner for _, owner in owned}
-        bound = {name for _, owner in owned for name in bound_names(owner)}
+        visible_bound = enclosing_bound_names(sdfg, owned)
         for owner, scope in [(None, self.params), *self.scopes.items()]:
             if owner is not None and owner not in owners:
                 continue
@@ -412,7 +446,7 @@ class SymbolRepo:
                     f"{owner} does not bind the symbols {sorted(scope.types)} its scope declares", sdfg, None
                 )
             named = {*scope.predicates, *(name for relation in scope.relations for name in relation_names(relation))}
-            visible = self.params.types.keys() | (bound if owner is not None else set())
+            visible = self.params.types.keys() | (visible_bound[owner] if owner is not None else set())
             if not named <= visible:
                 raise InvalidSDFGError(f"Symbol facts name undeclared symbols {sorted(named - visible)}", sdfg, None)
         try:

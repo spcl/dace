@@ -223,6 +223,27 @@ def test_divisibility_relations_require_integer_symbols():
     assert not sdfg.symbol_repo.params.relations
 
 
+def test_a_scope_fact_names_only_symbols_visible_at_its_owner():
+    """A sibling loop's iterator is not visible in the enclosing chain of another loop's scope."""
+    sdfg = dace.SDFG("scope_fact_visibility")
+    sdfg.add_symbol("N", dace.int64)
+    l1 = LoopRegion("l1", "i < N", "i", "i = 0", "i = i + 1", sdfg=sdfg)
+    l2 = LoopRegion("l2", "j < N", "j", "j = 0", "j = j + 1", sdfg=sdfg)
+    sdfg.add_node(l1, is_start_block=True)
+    sdfg.add_node(l2)
+    sdfg.add_edge(l1, l2, dace.InterstateEdge())
+    l1.add_state("b1", is_start_block=True)
+    l2.add_state("b2", is_start_block=True)
+    sdfg.symbol_repo.add("i", dace.int32, at=l1)
+    sdfg.symbol_repo.add("j", dace.int32, at=l2)
+    sdfg.symbol_repo.add_relation(relation(symbolic.RelationKind.LE, "i", "N"), at=l1)
+    sdfg.validate()
+
+    sdfg.symbol_repo.add_relation(relation(symbolic.RelationKind.LE, "i", "j"), at=l1)
+    with pytest.raises(dace.sdfg.InvalidSDFGError, match=r"name undeclared symbols \['j'\]"):
+        sdfg.validate()
+
+
 def test_declared_loop_type_is_authoritative():
     sdfg = dace.SDFG("loop_declared_type")
     sdfg.add_symbol("N", dace.int64)
@@ -330,6 +351,7 @@ if __name__ == "__main__":
     test_call_checks_declared_assumptions()
     test_init_refuses_values_that_break_declared_assumptions()
     test_divisibility_relations_require_integer_symbols()
+    test_a_scope_fact_names_only_symbols_visible_at_its_owner()
     test_declared_loop_type_is_authoritative()
     test_declared_consume_type_is_authoritative()
     test_declared_dynamic_map_connector_type_is_authoritative()
