@@ -521,14 +521,17 @@ static DACE_CONSTEXPR DACE_HDFI std::complex<double> np_float_pow(const std::com
   return std::pow((std::complex<double>)base, (std::complex<double>)exponent);
 }
 
-// Computes Python modulus (also NumPy remainder)
-// Formula: num - (num // den) * den
+// Computes Python modulus (also NumPy remainder): the remainder half of py_divmod. Recomputing it as
+// num - (num // den) * den is wrong for an integer zero divisor: that yields the numerator, while
+// NumPy yields 0 without trapping. py_divmod also fixes the quotient at MIN // -1.
 // NOTE: This is different than Python math.remainder and C remainder,
 // which are equivalent to the IEEE remainder: num - round(num / den) * den
-template<typename T, std::enable_if_t<!std::is_floating_point<T>::value>* = nullptr>
-static DACE_CONSTEXPR DACE_HDFI T py_mod(const T& numerator, const T& denominator) {
-    T quotient = py_floor(numerator, denominator);
-    return (T)(numerator - quotient * denominator);
+template <typename T, std::enable_if_t<std::is_integral<T>::value>* = nullptr>
+static DACE_CONSTEXPR DACE_HDFI T py_mod(T numerator, T denominator) {
+  T quotient = 0;
+  T remainder = 0;
+  py_divmod(numerator, denominator, quotient, remainder);
+  return remainder;
 }
 // fmod is exact; the formula above rounds the division first (1.0 % 0.1, 1e20 % 3, 5 % inf)
 template<typename T, std::enable_if_t<std::is_floating_point<T>::value>* = nullptr>
@@ -538,6 +541,13 @@ static DACE_CONSTEXPR DACE_HDFI T py_mod(const T& numerator, const T& denominato
     if (remainder == 0) return (T)std::copysign((T)0, denominator);
     return ((remainder < 0) != (denominator < 0)) ? remainder + denominator : remainder;
 }
+#ifndef DACE_SYNTHESIS
+template <typename T>
+static DACE_CONSTEXPR DACE_HDFI std::complex<T> py_mod(const std::complex<T>& numerator,
+                                                       const std::complex<T>& denominator) {
+  return numerator - py_floor(numerator, denominator) * denominator;
+}
+#endif
 
 template <typename T1, typename T2, std::enable_if_t<!std::is_same<T1, T2>::value>* = nullptr>
 static DACE_CONSTEXPR DACE_HDFI auto py_mod(const T1& numerator, const T2& denominator)
