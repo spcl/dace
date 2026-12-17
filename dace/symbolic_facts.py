@@ -987,26 +987,42 @@ def is_small_extent(expr: sympy.Expr, facts: Facts) -> bool:
     return is_small(expr, facts)
 
 
+def is_linear_small(expr: sympy.Expr, facts: Facts) -> bool:
+    """Whether ``expr`` is a linear combination of ``SMALL`` parameter symbols (plus optional constants)."""
+    expr = sympy.expand(sympy.sympify(_main_expr(expr)))
+    names = {str(free) for free in expr.free_symbols}
+    if not names or not names <= (facts.small & facts.parameters):
+        return False
+    for term in sympy.Add.make_args(expr):
+        if term.is_number:
+            continue
+        _, rest = term.as_coeff_Mul()
+        if not isinstance(rest, sympy.Symbol):
+            return False
+    return True
+
+
 def is_large(expr: sympy.Expr, facts: Facts) -> bool:
-    """Whether ``expr`` grows with a ``DEFAULT`` parameter: every term naming one has a positive coefficient, and it
-    names parameters only."""
-    expr = sympy.expand(sympy.sympify(expr))
+    """Whether ``expr`` grows linearly with a ``DEFAULT`` parameter: every term naming a ``DEFAULT`` parameter is a
+    positive constant multiple of that symbol, and all symbols are declared parameters."""
+    expr = sympy.expand(sympy.sympify(_main_expr(expr)))
     names = {str(free) for free in expr.free_symbols}
     large = names - facts.small
     if not large or not names <= facts.parameters:
         return False
-    terms = [term for term in sympy.Add.make_args(expr) if {str(free) for free in term.free_symbols} & large]
-    return all(cast(sympy.Expr, term.as_coeff_Mul()[0]).is_positive for term in terms)
+    for term in sympy.Add.make_args(expr):
+        term_names = {str(free) for free in term.free_symbols}
+        if term_names & large:
+            coeff, rest = term.as_coeff_Mul()
+            if not (coeff.is_positive is True and isinstance(rest, sympy.Symbol)):
+                return False
+    return True
 
 
 def much_less(lhs: sympy.Expr, rhs: sympy.Expr, facts: Facts) -> bool:
-    """Whether ``lhs << rhs`` follows from the scales: ``lhs`` is small and ``rhs`` large, both over parameters."""
-    return (
-        facts.assumed is not None
-        and is_small(lhs, facts)
-        and {str(free) for free in sympy.sympify(lhs).free_symbols} <= facts.parameters
-        and is_large(rhs, facts)
-    )
+    """Whether ``lhs << rhs`` follows from the scales: ``lhs`` is linear in ``SMALL`` parameters and ``rhs`` grows
+    linearly in ``DEFAULT`` parameters."""
+    return facts.assumed is not None and is_linear_small(lhs, facts) and is_large(rhs, facts)
 
 
 def ask(query: Relation, facts: Facts) -> Truth:

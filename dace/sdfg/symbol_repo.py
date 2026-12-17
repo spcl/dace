@@ -15,7 +15,7 @@ from dace import data as dt
 from dace import dtypes, symbolic
 from dace.dtypes import validate_name
 from dace.sdfg import nodes
-from dace.sdfg.state import AbstractControlFlowRegion, ControlFlowRegion, LoopRegion, SDFGState
+from dace.sdfg.state import AbstractControlFlowRegion, ConditionalBlock, ControlFlowRegion, LoopRegion, SDFGState
 from dace.sdfg.validation import InvalidSDFGError
 from dace.symbolic_facts import (
     DistinctGroup,
@@ -679,10 +679,21 @@ class SymbolRepo:
         )
 
 
+def in_conditional(state: SDFGState, sdfg: "SDFG") -> bool:
+    """Whether ``state`` lies inside a ``ConditionalBlock`` of ``sdfg``."""
+    region = state.parent_graph
+    while region is not None and region is not sdfg:
+        if isinstance(region, ConditionalBlock):
+            return True
+        region = region.parent_graph
+    return False
+
+
 def declared_assumptions(sdfg: "SDFG") -> list[Relation]:
-    """The signs and relations declared of the symbols ``sdfg`` takes, its nested SDFGs' translated through each
-    nesting node's symbol mapping: what the caller promised, which the program checks on every call alongside the
-    orders proofs took from the scales. One naming a symbol bound inside (a loop iterator) has no value at the call."""
+    """The signs and relations declared of the symbols ``sdfg`` takes, its unconditionally reachable nested SDFGs'
+    translated through each nesting node's symbol mapping: what the caller promised, which the program checks on every
+    call alongside the orders proofs took from the scales. One naming a symbol bound inside (a loop iterator) has no
+    value at the call."""
     # What the generated code passes (the used symbols), less what a scope binds inside (iterators)
     free = {str(name) for name in sdfg.free_symbols}
     taken = {name for name in sdfg.used_symbols(all_symbols=False) if name in free and not name.startswith("__dace")}
@@ -694,7 +705,9 @@ def declared_assumptions(sdfg: "SDFG") -> list[Relation]:
         for predicate in sorted(named, key=lambda predicate: predicate.name)
     )
     declared.update(relation for relation in params.relations if relation_names(relation) <= taken)
-    for node in nested_sdfg_nodes(sdfg):
+    for state, node in nested_sdfg_entries(sdfg):
+        if in_conditional(state, sdfg):
+            continue
         mapped = {name: symbolic.pystr_to_symbolic(value) for name, value in node.symbol_mapping.items()}
         declared.update(
             relation
@@ -705,16 +718,28 @@ def declared_assumptions(sdfg: "SDFG") -> list[Relation]:
 
 
 def runtime_assumptions(sdfg: "SDFG") -> list[Relation]:
-    """The runtime assumptions stated of ``sdfg`` and of the SDFGs nested in it, over the symbols of ``sdfg``."""
+    """The runtime assumptions stated of ``sdfg`` and of the unconditionally reachable SDFGs nested in it, over the
+    declared parameters of ``sdfg``."""
+    declared_params = sdfg.symbol_repo.params.types.keys()
     assumptions = OrderedSet(sdfg.symbol_repo.runtime_assumptions)
-    for node in nested_sdfg_nodes(sdfg):
+    for state, node in nested_sdfg_entries(sdfg):
+        if in_conditional(state, sdfg):
+            continue
         mapped = {name: symbolic.pystr_to_symbolic(value) for name, value in node.symbol_mapping.items()}
-        assumptions.update(relation.replaced(mapped) for relation in runtime_assumptions(node.sdfg))
+        assumptions.update(
+            relation
+            for relation in (relation.replaced(mapped) for relation in runtime_assumptions(node.sdfg))
+            if relation_names(relation) <= declared_params
+        )
     return list(assumptions)
 
 
+def nested_sdfg_entries(sdfg: "SDFG") -> list[tuple[SDFGState, nodes.NestedSDFG]]:
+    return [(state, node) for state in sdfg.states() for node in state.nodes() if isinstance(node, nodes.NestedSDFG)]
+
+
 def nested_sdfg_nodes(sdfg: "SDFG") -> list[nodes.NestedSDFG]:
-    return [node for state in sdfg.states() for node in state.nodes() if isinstance(node, nodes.NestedSDFG)]
+    return [node for _, node in nested_sdfg_entries(sdfg)]
 
 
 def program_assumptions(sdfg: "SDFG") -> list[Relation]:

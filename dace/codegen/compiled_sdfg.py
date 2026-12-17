@@ -283,7 +283,7 @@ class CompiledSDFG:
         self._check_assumptions = (
             lib.get_symbol(f"__dace_check_assumptions_{sdfg.name}", restype=ctypes.c_int) if self._assumptions else None
         )
-        self._initarg_names: tuple[str, ...] = ()
+        self._initarg_names: tuple[str, ...] = tuple(aname for aname in sdfg.arglist() if aname in sdfg.free_symbols)
 
         # Cache SDFG return values
         self._return_syms: dict[str, Any] = None
@@ -543,6 +543,9 @@ class CompiledSDFG:
 
         # Construct arguments in the exported C function order
         callargtuple, initargtuple = self.construct_arguments(*args, **kwargs)
+        self._lib.load()
+        if self._check_assumptions is not None:
+            self.raise_on_broken_assumption(initargtuple)
         self._initialize(initargtuple)
 
         # The main reason for setting `_lastargs` here is, to allow calls to `get_workspace_size()`.

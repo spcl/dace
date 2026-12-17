@@ -476,6 +476,14 @@ def nondecreasing_check(sdfg: SDFG, before: LoopRegion, pointer: str, low: str, 
     return count
 
 
+def __getattr__(name: str):
+    if name == "ParallelizeUnderConstraint":
+        from dace.transformation.passes.parallelization.contracts.versioning import VersionUnderConstraintPremises
+
+        return VersionUnderConstraintPremises
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+
 __all__ = [
     "CarriedDistance",
     "ScopeFacts",
