@@ -3,6 +3,7 @@
 
 import pytest
 
+import dace
 from dace import subsets, symbolic
 
 
@@ -63,7 +64,15 @@ def test_replace_matches_a_full_subs():
         assert rng.ndrange() == expected, case
 
 
+# Reproducer: "A[0:2, (c - 2 * (c // 2)) * 24:4]" raised IndentationError: the dimension after ", " kept its space
+def test_a_dimension_after_a_spaced_comma_parses_a_floor_division():
+    spaced = dace.Memlet("A[0:2, (c - 2 * (c // 2)) * 24:4]").subset
+    unspaced = dace.Memlet("A[0:2,(c - 2 * (c // 2)) * 24:4]").subset
+    assert spaced == unspaced
+
+
 if __name__ == "__main__":
     test_setitem_keeps_bounds_symbolic()
     test_replace_renames_a_subscripted_container()
     test_replace_matches_a_full_subs()
+    test_a_dimension_after_a_spaced_comma_parses_a_floor_division()
