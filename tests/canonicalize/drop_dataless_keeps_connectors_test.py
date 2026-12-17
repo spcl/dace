@@ -1,5 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
-"""``drop_dataless_access_nodes`` removes a producer whose only remaining out-edges are ordering tokens."""
+"""``drop_dataless_access_nodes`` removes a producer whose only remaining out-edges are ordering edges."""
 
 import numpy as np
 
@@ -8,7 +8,7 @@ from dace.transformation.passes.canonicalize.loop_distribution import drop_datal
 
 
 def producer_chain_with_dead_tail() -> tuple[dace.SDFG, dace.SDFGState]:
-    """``t = a + 1`` (ordered before ``o = a - 1`` by a token) feeds ``dead = t * 2``, which nothing reads."""
+    """``t = a + 1`` (ordered before ``o = a - 1`` by an empty edge) feeds ``dead = t * 2``, which nothing reads."""
     sdfg = dace.SDFG("drop_dataless_keeps_connectors")
     for name in ("a", "o"):
         sdfg.add_array(name, [1], dace.float64)
