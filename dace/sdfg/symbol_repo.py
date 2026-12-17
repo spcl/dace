@@ -454,13 +454,22 @@ def declared_assumptions(sdfg: "SDFG") -> list[Relation]:
     free = {str(name) for name in sdfg.free_symbols}
     taken = {name for name in sdfg.used_symbols(all_symbols=False) if name in free and not name.startswith("__dace")}
     params = sdfg.symbol_repo.params
+    constants = {name: value for name, value in sdfg.constants.items() if name not in sdfg.arrays}
+
+    def specialized(relation: Relation) -> Relation:
+        # Specialize before filtering: a constant is no name the program takes, but its value is checkable.
+        return relation.replaced(constants)
+
     declared = OrderedSet(
-        predicate_relation(predicate, symbolic.symbol(name))
-        for name, named in params.predicates.items()
-        if name in taken
-        for predicate in sorted(named, key=lambda predicate: predicate.name)
+        relation
+        for relation in (
+            specialized(predicate_relation(predicate, symbolic.symbol(name)))
+            for name, named in params.predicates.items()
+            for predicate in sorted(named, key=lambda predicate: predicate.name)
+        )
+        if relation_names(relation) <= taken
     )
-    declared.update([relation for relation in params.relations if relation_names(relation) <= taken])
+    declared.update(relation for relation in map(specialized, params.relations) if relation_names(relation) <= taken)
     for state in sdfg.states():
         for node in state.nodes():
             if not isinstance(node, nodes.NestedSDFG) or not runs_on_every_call(state, node, sdfg):
@@ -469,7 +478,7 @@ def declared_assumptions(sdfg: "SDFG") -> list[Relation]:
             declared.update(
                 [
                     relation
-                    for relation in (relation.replaced(mapped) for relation in declared_assumptions(node.sdfg))
+                    for relation in (specialized(rel.replaced(mapped)) for rel in declared_assumptions(node.sdfg))
                     if relation_names(relation) <= taken
                 ]
             )
@@ -478,9 +487,7 @@ def declared_assumptions(sdfg: "SDFG") -> list[Relation]:
 
 def program_assumptions(sdfg: "SDFG") -> list[Relation]:
     """The declared facts to check on entry, with constants substituted."""
-    assumptions = declared_assumptions(sdfg)
-    constants = {name: value for name, value in sdfg.constants.items() if name not in sdfg.arrays}
-    return [relation.replaced(constants) for relation in assumptions]
+    return declared_assumptions(sdfg)
 
 
 def assumption_check(name: str, params: str, assumptions: list[Relation], readable: set[str]) -> str:

@@ -9,7 +9,7 @@ import dace
 from dace import symbolic
 from dace.properties import CodeBlock
 from dace.sdfg.state import ConditionalBlock, ControlFlowRegion, LoopRegion
-from dace.sdfg.symbol_repo import program_assumptions
+from dace.sdfg.symbol_repo import assumption_check, program_assumptions
 from dace.transformation.interstate import InlineSDFG
 
 
@@ -49,6 +49,36 @@ def test_fast_call_names_the_values_of_a_broken_fact():
     initargs = tuple(ctypes.c_int64(values[name]) for name in compiled._initarg_names)
     with pytest.raises(ValueError, match=r"M=9.*N=8"):
         compiled.fast_call((), initargs)
+
+
+def test_constants_are_substituted_before_declared_facts_are_filtered():
+    """``K <= N`` with ``N`` specialized to 5 is checked on entry; an unreadable fact is still refused."""
+    sdfg = dace.SDFG("declared_constant_check")
+    for name in ("N", "K", "Z"):
+        sdfg.add_symbol(name, dace.int64)
+    sdfg.add_array("A", [1], dace.float64)
+    state = sdfg.add_state(is_start_block=True)
+    tasklet = state.add_tasklet("write", {}, {"out"}, "out = N + K")
+    state.add_edge(tasklet, "out", state.add_write("A"), None, dace.Memlet("A[0]"))
+    k, n, z = (symbolic.symbol(name) for name in ("K", "N", "Z"))
+    sdfg.add_symbol_relation(symbolic.Relation(symbolic.RelationKind.LE, k, n))
+    sdfg.add_constant("N", 5)
+    substituted = symbolic.Relation(symbolic.RelationKind.LE, k, symbolic.pystr_to_symbolic("5"))
+    assert program_assumptions(sdfg) == [substituted]
+
+    compiled = sdfg.compile()
+    A = np.zeros(1, dtype=np.float64)
+    with pytest.raises(ValueError, match=r"K <= 5.*K=10"):
+        compiled(A=A, K=10)
+    compiled(A=A, K=3)
+    assert A[0] == 8
+
+    # A relation still naming a symbol outside the signature stays out of the checks and is refused loudly.
+    unreadable = symbolic.Relation(symbolic.RelationKind.LE, k, z)
+    sdfg.add_symbol_relation(unreadable)
+    assert program_assumptions(sdfg) == [substituted]
+    with pytest.raises(ValueError, match=r"names \['Z'\].*does not take"):
+        assumption_check(sdfg.name, "long long K", [substituted, unreadable], {"K"})
 
 
 @pytest.mark.parametrize("guard", ["conditional", "loop"])
@@ -92,5 +122,6 @@ def test_a_nested_fact_that_may_not_run_is_not_checked_on_entry(guard: str):
 if __name__ == "__main__":
     test_a_broken_declared_fact_raises_on_initialize_and_on_every_call()
     test_fast_call_names_the_values_of_a_broken_fact()
+    test_constants_are_substituted_before_declared_facts_are_filtered()
     test_a_nested_fact_that_may_not_run_is_not_checked_on_entry("conditional")
     test_a_nested_fact_that_may_not_run_is_not_checked_on_entry("loop")
