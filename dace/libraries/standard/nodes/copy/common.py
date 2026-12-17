@@ -322,6 +322,15 @@ def _memcpy_kind(inp: data.Data, out: data.Data) -> str:
     return f"{backend}Memcpy{src_loc}To{dst_loc}"
 
 
+def reject_dtype_change(label: str, inp: data.Data, out: data.Data) -> None:
+    """A byte-moving expansion cannot convert; only the tasklet-based and CastOnDevice ones emit casts."""
+    if inp.dtype != out.dtype:
+        raise ValueError(
+            f"{label} moves bytes and cannot convert {inp.dtype} to {out.dtype}; "
+            "use a cast-capable copy implementation for these storages (the Auto implementation selects one)."
+        )
+
+
 def _make_memcpy_tasklet(node: "CopyLibraryNode", parent_state: dace.SDFGState, *, cuda: bool) -> nodes.Tasklet:
     """Build a Tasklet emitting one contiguous-block copy. Raises ``ValueError`` on a
     non-contiguous subset (the single-call form would overrun the region; use ``MappedTasklet``).
@@ -340,6 +349,7 @@ def _make_memcpy_tasklet(node: "CopyLibraryNode", parent_state: dace.SDFGState, 
     inp_name, inp, in_subset, out_name, out, out_subset = node.validate(
         parent_state.sdfg, parent_state, allow_cross_storage=cuda
     )
+    reject_dtype_change(label, inp, out)
     single_elt = in_subset.num_elements_exact() == 1 and out_subset.num_elements_exact() == 1
     if single_elt:
         pass

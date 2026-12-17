@@ -788,6 +788,20 @@ def test_copy_across_dtypes_casts_rather_than_memcpying():
     assert any("dace.float64(" in c for c in casts), casts
 
 
+def test_pinned_memcpy_cpu_rejects_dtype_change():
+    """A pinned byte-moving expansion must refuse a cast instead of sizing the transfer by the wrong dtype."""
+    sdfg, _ = _make_copy_sdfg(
+        _ArraySpec(shape=[10], storage=dace.dtypes.StorageType.CPU_Heap, dtype=dace.float32, name="A"),
+        _ArraySpec(shape=[10], storage=dace.dtypes.StorageType.CPU_Heap, dtype=dace.float64, name="B"),
+        implementation="MemcpyCPU",
+        name="pinned_memcpy_cpu_cast",
+        libnode_name="cp_pinned_cast",
+    )
+    with pytest.raises(ValueError, match="MemcpyCPU") as err:
+        sdfg.expand_library_nodes()
+    assert "cast-capable copy implementation for these storages" in str(err.value)
+
+
 def tasklet_codes(sdfg: dace.SDFG) -> list[str]:
     """The code of every tasklet in ``sdfg`` and its nested SDFGs."""
     return [n.code.as_string for n, _ in sdfg.all_nodes_recursive() if isinstance(n, dace.sdfg.nodes.Tasklet)]

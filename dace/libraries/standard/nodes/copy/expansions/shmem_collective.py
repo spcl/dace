@@ -50,7 +50,7 @@ class ExpandSharedMemoryCollective(ExpandTransformation):
         if inp.dtype != out.dtype:
             raise ValueError(
                 f"SharedMemoryCollective moves bytes and cannot convert {inp.dtype} to {out.dtype}; "
-                "use MappedTasklet, which emits the cast."
+                "use a cast-capable copy implementation for these storages (the Auto implementation selects one)."
             )
 
         if is_in_scope(parent_sdfg, parent_state, node, [dtypes.ScheduleType.GPU_ThreadBlock]):
