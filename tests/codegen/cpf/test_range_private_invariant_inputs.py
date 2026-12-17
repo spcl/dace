@@ -48,7 +48,8 @@ def test_a_scatter_reading_a_set_scalar_and_a_gather_range_privatizes():
         finalize_for_target(sdfg, "cpu")
     rendering = render(sdfg, language="c")
     code = rendering.code
-    assert "res_range_private" in code and "res_thread_private" not in code, code
+    # The scatter folds into the transient ``sums``, which then copies to ``res``
+    assert "sums_range_private" in code and "sums_thread_private" not in code, code
     rng = np.random.default_rng(11)
     data, radius = rng.random(4099), rng.random(4099)
     res = np.zeros(37)

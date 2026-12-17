@@ -326,11 +326,27 @@ def distance_zero_refusal(state: dace.SDFGState, entry: nodes.MapEntry, later: n
     return None
 
 
+#: Lifetimes of a buffer every thread of a team shares; any other transient of a team body is each thread's own.
+SHARED_LIFETIMES = (
+    dtypes.AllocationLifetime.Persistent,
+    dtypes.AllocationLifetime.Global,
+    dtypes.AllocationLifetime.External,
+)
+
+
+def thread_local(sdfg: dace.SDFG, name: str) -> bool:
+    """Whether ``name``, a container of ``sdfg``, which a team runs, is allocated by each thread of the team: a
+    transient of no shared lifetime (a copy per thread, its row bounds)."""
+    desc = sdfg.arrays[name]
+    return desc.transient and desc.lifetime not in SHARED_LIFETIMES
+
+
 def nowait_violations(state: dace.SDFGState) -> list[tuple[nodes.MapEntry, nodes.Node, str, str]]:
     """``(loop, later, container, why)`` for each worksharing loop of ``state`` (a state of a ``CPU_Persistent``
     region with explicit barriers, so the loop ends without its implicit one) and top-level work ``later`` that can
     run after it with no team barrier between them, sharing ``container`` (``later`` reads what the loop writes, or
-    writes what it reads or writes) at another element than the same iteration touched."""
+    writes what it reads or writes) at another element than the same iteration touched. A container each thread
+    allocates for itself (:func:`thread_local`) races with nothing."""
     found = []
     for entry in [n for n in state.nodes() if is_worksharing(state, n)]:
         reads, writes = top_level_access(state, entry)
@@ -351,7 +367,7 @@ def nowait_violations(state: dace.SDFGState) -> list[tuple[nodes.MapEntry, nodes
                 continue
             their_reads, their_writes = top_level_access(state, later)
             shared = (writes & (their_reads | their_writes)) | (reads & their_writes)
-            for name in sorted(shared):
+            for name in sorted(n for n in shared if not thread_local(state.sdfg, n)):
                 why = distance_zero_refusal(state, entry, later, name)
                 if why is not None:
                     found.append((entry, later, name, why))

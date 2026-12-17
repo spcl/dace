@@ -20,7 +20,6 @@ import copy
 from ordered_set import OrderedSet
 
 from dace import SDFG, Memlet, data, dtypes, symbolic
-from dace.codegen.common import sym2cpp
 from dace.frontend import operations
 from dace.sdfg import nodes
 from dace.sdfg.construction_utils import copy_state_contents
@@ -68,14 +67,12 @@ def range_unsupported(body: SDFG, targets: list[str]) -> str | None:
                     continue
                 if not isinstance(leaf.src, nodes.NestedSDFG):
                     return f"{leaf.src} writes {name}"
-                if tps.all_rows(leaf.data, desc):
+                inner_desc = leaf.src.sdfg.arrays.get(leaf.src_conn)
+                if inner_desc is not None and scatter_privatization.same_layout(inner_desc, desc):
                     # The nested rows are the outer rows: the row copy takes the nested array's place
-                    if not scatter_privatization.same_layout(leaf.src.sdfg.arrays[leaf.src_conn], desc):
-                        return f"{leaf.src} indexes {name} in another layout"
                     inner_desc = desc
-                else:
-                    # A slice of rows: its memlet names the rows
-                    inner_desc = leaf.src.sdfg.arrays.get(leaf.src_conn)
+                elif tps.all_rows(leaf.data, desc):
+                    return f"{leaf.src} indexes {name} in another layout"
                 if inner_desc is None or not scatter_privatization.nested_only_reduces(
                     leaf.src, leaf.src_conn, inner_desc, redtype
                 ):
@@ -95,12 +92,9 @@ def bound_writes(state: SDFGState, roots: list, lo: str, hi: str) -> None:
             sources = [(leaf.src, inner_lo, lo_node, MIN_WCR), (leaf.src, inner_hi, hi_node, MAX_WCR)]
         else:
             first, last, unused_step = leaf.data.get_dst_subset(leaf, state)[0]
+            # Python, so the symbols the rows read count as used (a C++ tasklet hides them from pruning)
             rows = state.add_tasklet(
-                f"{lo}_rows",
-                {},
-                {"__lo", "__hi"},
-                f"__lo = {sym2cpp(first)};\n__hi = {sym2cpp(last)};",
-                language=dtypes.Language.CPP,
+                f"{lo}_rows", {}, {"__lo", "__hi"}, f"__lo = {symbolic.symstr(first)}\n__hi = {symbolic.symstr(last)}"
             )
             scope = state.entry_node(leaf.src)
             if scope is not None:
@@ -215,11 +209,7 @@ def add_pre_pass(state: SDFGState, entry: nodes.MapEntry, targets: list[str]) ->
         bound_writes(pre, [edge for sink in sinks for edge in pre.in_edges(sink)], lo, hi)
         # Start at an empty span: no row is written until a write says so
         start = pre.add_tasklet(
-            f"{name}_no_rows",
-            {},
-            {"__lo", "__hi"},
-            f"__lo = {sym2cpp(sdfg.arrays[name].shape[0])};\n__hi = -1;",
-            language=dtypes.Language.CPP,
+            f"{name}_no_rows", {}, {"__lo", "__hi"}, f"__lo = {symbolic.symstr(sdfg.arrays[name].shape[0])}\n__hi = -1"
         )
         for conn, bound in (("__lo", lo), ("__hi", hi)):
             written = pre.add_access(bound)

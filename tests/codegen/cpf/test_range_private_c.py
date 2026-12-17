@@ -133,9 +133,9 @@ def test_two_scatters_of_one_index_in_a_time_loop_take_row_copies(language: str)
 def test_a_serial_scatter_opens_its_team_only_past_the_threshold(language: str):
     name = f"cpf_rp_serial_{'c' if language == 'c' else 'cxx'}"
     sdfg, code = render_range_private(element_scatter_steps, name, language, parallel_if="N >= 256")
-    # Below the threshold the team is one thread, which folds into its rows alone. Each scatter has two versions,
-    # whole copies while ``M`` is small and row copies past it, so four teams, each with the threshold
-    assert code.count("#pragma omp parallel if(") == code.count("#pragma omp parallel") == 4, code
+    # Below the threshold the team is one thread, which folds into its rows alone. With no capacity for whole copies
+    # each scatter takes only row copies: two teams, each with the threshold
+    assert code.count("#pragma omp parallel if(") == code.count("#pragma omp parallel") == 2, code
     conn, nodes = hex_mesh(7)
     v = np.random.default_rng(15).random((7, 8))
     f, g = np.zeros(nodes), np.zeros(nodes)

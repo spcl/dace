@@ -225,7 +225,11 @@ def test_a_scatter_into_a_symbolic_array_holds_whole_or_row_copies_per_thread():
 
     code = bench_c(hist, "cpf_review2_hist_rp")
     assert "reduction(+:h" not in code, code
-    assert "h_thread_private" in code and "h_range_private" in code, code
+    # The LLM-friendly names hide the copies' names: a size check picks a whole copy of h per thread, else a copy of
+    # the rows h_lo..h_hi a pre-pass finds
+    assert "((8 * M) <= 1048576)" in code, code
+    assert "sizeof(double) * (size_t)(M)" in code, code
+    assert "cpf_min_int64(*h_lo" in code and "cpf_max_int64(*h_hi" in code, code
 
 
 def test_a_fork_note_simplifies_its_trip_counts_and_bounds_a_moving_one():

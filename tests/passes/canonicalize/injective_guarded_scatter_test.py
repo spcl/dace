@@ -94,12 +94,28 @@ def test_an_injective_guarded_scatter_runs_its_scatter_axis_in_parallel_without_
     np.testing.assert_allclose(out, expected, rtol=1e-12)
 
 
+def sequential_loops_over(code: str, bound: str) -> list[str]:
+    """The loops of ``code`` up to ``bound`` that are no dimension of a collapsed ``omp for`` nest."""
+    lines = code.splitlines()
+    found = []
+    for at, line in enumerate(lines):
+        if not re.search(rf"for\s*\([^;]*;\s*\w+\s*<\s*{bound}\b", line):
+            continue
+        above = at - 1
+        while above >= 0 and lines[above].strip().startswith("//") and "dimension" not in lines[above]:
+            above -= 1
+        context = lines[above] if above >= 0 else ""
+        if "collapse(" not in context and "nested loops from" not in context:
+            found.append(line.strip())
+    return found
+
+
 def test_a_guarded_scatter_through_an_unconstrained_index_keeps_its_reduction():
     rendering = render_cpu(False, "unconstrained_guarded_scatter_cpu")
     code = rendering.code
     assert "atomic" in code or "reduction(" in code, code
     # The scatter axis K joins the perfected parallel nest rather than running sequentially inside M.
-    assert not re.search(r"for\s*\([^;]*;\s*\w+\s*<\s*K\b", code), code
+    assert not sequential_loops_over(code, "K"), code
     rng = np.random.default_rng(1)
     n, m, k, t = 25, 7, 40, 3
     a, scale = rng.random((m, k)), rng.random(t)

@@ -236,6 +236,9 @@ def by_capacity(sizes: list, candidates: list[tuple[str, int]]) -> list[tuple[st
     that may hold all of ``sizes``: the condition checks the symbolic ones at run time."""
     versions = []
     for implementation, capacity in candidates:
+        # A capacity of nothing turns the implementation off
+        if capacity <= 0:
+            continue
         if any(not symbolic.issymbolic(size) and int(size) > capacity for size in sizes):
             continue
         checks = [f"{symbolic.symstr(size)} <= {capacity}" for size in sizes if symbolic.issymbolic(size)]

@@ -21,6 +21,7 @@ from dace.sdfg import nodes
 from dace.sdfg.state import SDFGState
 from dace.transformation.interstate.move_loop_into_map import wrap_code_node_in_unit_map
 from dace.transformation.passes.analysis import block_private_scatter as bps
+from dace.transformation.passes.analysis.scatter_privatization import same_layout
 from dace.transformation.passes.analysis.scatter_reductions import data_dependent_scatter_wcr_edge
 from dace.transformation.passes.gpu_specialization.scatter_reduce_lowering import element_subset, written_tree
 
@@ -166,8 +167,13 @@ def lower_target(state: SDFGState, entry: nodes.MapEntry, name: str, rows: tuple
         for written in written_tree(state, edge):
             written.data.data = private
             written.data.wcr_nonatomic = True
-            # A nest handed all rows holds the copy's rows instead; one handed a slice keeps its own array
-            whole = rows is not None and all_rows(written.data, desc)
+            # A nest whose array is laid out as the target, whatever rows its memlet names, holds the copy's rows
+            # instead (its descriptor must match the copy's); one with an array of its own keeps it
+            whole = (
+                rows is not None
+                and isinstance(written.src, nodes.NestedSDFG)
+                and same_layout(written.src.sdfg.arrays[written.src_conn], desc)
+            )
             if rows is not None:
                 span_rows(written.data, desc, lo, shape[0])
             # A nested scatter folds inside: its own WCR lands on the copy too
