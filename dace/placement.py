@@ -31,6 +31,11 @@ def check_block_cyclic(expr: sympy.Basic, params: Mapping[str, sympy.Symbol]) ->
     if isinstance(expr, sympy.Pow) and isinstance(expr.exp, sympy.Integer) and expr.exp > 0:
         check_block_cyclic(expr.base, params)
         return
+    if isinstance(expr, symbolic.int_floor):
+        # DaCe's own spelling of ``//``
+        for arg in expr.args:
+            check_block_cyclic(arg, params)
+        return
     if isinstance(expr, sympy.floor):
         # floor(x / y) is how Python's ``//`` arrives; the quotient inside it is the only allowed division
         for part in sympy.fraction(sympy.together(expr.args[0])):

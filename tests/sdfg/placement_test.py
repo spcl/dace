@@ -147,6 +147,12 @@ def test_array_placement_survives_json_and_clone():
         assert desc.placement.index_map.exprs == place.index_map.exprs
 
 
+# Reproducer: check_block_cyclic rejected int_floor(N, 32), DaCe's own spelling of ``//``
+def test_check_accepts_dace_floor_division():
+    i = placement.index_symbol("i")
+    placement.check_block_cyclic(dace.symbolic.int_floor(i + dace.symbol("N"), 32) % 4, {"i": i})
+
+
 if __name__ == "__main__":
     test_trace_normalizes_floor_division()
     test_trace_accepts_its_parameters_after_the_symbol_cache_dropped_them()
@@ -167,3 +173,4 @@ if __name__ == "__main__":
     test_check_rejects_bad_maps()
     test_tensix_interleaved_tiles()
     test_array_placement_survives_json_and_clone()
+    test_check_accepts_dace_floor_division()

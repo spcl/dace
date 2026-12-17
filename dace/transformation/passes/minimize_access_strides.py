@@ -78,7 +78,7 @@ from dace.transformation import transformation
 from dace.transformation.dataflow.map_expansion import MapExpansion
 from dace.transformation.dataflow.map_interchange import MapInterchange
 from dace.transformation.passes.analysis import loop_analysis
-from dace.transformation.passes.parallelization.parallelize_loops import loop_parallelizes
+from dace.transformation.passes.parallelization.parallelize_loops import ProbeSession, loop_parallelizes
 
 #: Sentinel score for a parameter that never indexes any axis with a unit
 #: coefficient (it has no contiguous "home" and is sorted outermost).
@@ -408,19 +408,26 @@ def unit_stride_loop_vars(sdfg: SDFG, innermost: LoopRegion, loop_vars: set[str]
     return unit
 
 
-def bubble_loop_to_inner(chain: list[LoopRegion], pos: int) -> bool:
+def bubble_loop_to_inner(chain: list[LoopRegion], pos: int, session: ProbeSession) -> bool:
     """Bubble ``chain[pos]``'s loop variable to the innermost slot by adjacent control swaps, and revert the whole
     bubble on failure. Each swap keeps a rectangular iteration space or rebuilds a trapezoid. Legality comes from the
-    moved loop being DOALL at its ORIGINAL level; the DOALL re-check after the move is the benefit guard."""
-    if not loop_parallelizes(chain[pos]):
+    moved loop being DOALL at its ORIGINAL level; the DOALL re-check after the move is the benefit guard.
+    ``session`` shares the probes' analysis while the nest stands; every swap and revert makes it forget the SDFG."""
+    sdfg = chain[0].sdfg
+
+    def doall(loop: LoopRegion) -> bool:
+        return loop_parallelizes(loop, session=session)
+
+    if not doall(chain[pos]):
         return False
-    doall_before = sum(1 for loop in chain if loop_parallelizes(loop))
+    doall_before = sum(1 for loop in chain if doall(loop))
     snapshot = [loop_meta(loop) for loop in chain]
 
     def revert() -> None:
         # Restore rather than re-swap: a trapezoid rewrite is not its own inverse.
         for loop, meta in zip(chain, snapshot):
             set_loop_meta(loop, meta)
+        session.forget(sdfg)
 
     for k in range(pos, len(chain) - 1):
         if bounds_independent(chain[k], chain[k + 1]):
@@ -428,19 +435,20 @@ def bubble_loop_to_inner(chain: list[LoopRegion], pos: int) -> bool:
         elif not swap_loop_trapezoid(chain[k], chain[k + 1]):
             revert()
             return False
+    session.forget(sdfg)
     # The unit-stride loop carries a dependence once innermost (or the body is multi-statement before fission)
-    if not loop_parallelizes(chain[-1]):
+    if not doall(chain[-1]):
         revert()
         return False
     # A LEGAL interchange can still cost a parallel level: the trapezoid rewrite leaves the new outer loop a
     # ``min``/``py_floor`` bound that ``LoopToMap`` will not take, trading two maps for one map and a loop.
-    if sum(1 for loop in chain if loop_parallelizes(loop)) < doall_before:
+    if sum(1 for loop in chain if doall(loop)) < doall_before:
         revert()
         return False
     return True
 
 
-def interchange_loop_nest(sdfg: SDFG, chain: list[LoopRegion]) -> int:
+def interchange_loop_nest(sdfg: SDFG, chain: list[LoopRegion], session: ProbeSession) -> int:
     """Bubble the unit-stride DOALL loop of ``chain`` nearest the inner slot to the innermost one.
     :return: 1 if an interchange was committed, else 0."""
     loop_vars = [loop.loop_variable for loop in chain]
@@ -449,7 +457,7 @@ def interchange_loop_nest(sdfg: SDFG, chain: list[LoopRegion]) -> int:
     if not unit_vars or loop_vars[-1] in unit_vars:
         return 0
     for pos in range(len(chain) - 2, -1, -1):
-        if loop_vars[pos] in unit_vars and bubble_loop_to_inner(chain, pos):
+        if loop_vars[pos] in unit_vars and bubble_loop_to_inner(chain, pos, session):
             return 1
     return 0
 
@@ -556,8 +564,10 @@ class MinimizeAccessStrides(ppl.Pass):
         for nested in sdfg.all_sdfgs_recursive():
             for state in nested.states():
                 applied += self._process_state(state, nested)
+            # One analysis for the probes of every nest: rebuilding it per probe made each one rescan the loop bodies
+            session = ProbeSession()
             for chain in perfect_loop_nests(nested):
-                applied += interchange_loop_nest(nested, chain)
+                applied += interchange_loop_nest(nested, chain, session)
         if self._expanded:
             propagate_memlets_sdfg(sdfg)
         return applied or None

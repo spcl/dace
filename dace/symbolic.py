@@ -3576,7 +3576,7 @@ def _pystr_to_symbolic_uncached(expr, symbol_map=None, simplify=None) -> sympy.B
         # Sympy processes "not/and/or" as direct evaluation. Replace with And/Or(x, y), Not(x)
         # Also replaces bitwise operations with user-functions since SymPy does not support bitwise operations.
         if _NEEDS_AST_REWRITE.search(expr):
-            expr = unparse(PythonOpToSympyConverter().visit(ast.parse(expr).body[0]))
+            expr = unparse(PythonOpToSympyConverter().visit(ast.parse(expr.strip()).body[0]))
 
     # TODO: support SymExpr over-approximated expressions
     if isinstance(expr, str):
