@@ -4045,11 +4045,64 @@ class LiftScans(ppl.Pass):
                 return False  # the gathered source is rewritten inside the loop
         return True
 
+    def fresh_index_forms(self, loop: LoopRegion, cursor: str) -> dict[str, Any]:
+        """Expressions the loop's fresh index symbols stand for: the front end names a memlet subset after its own
+        assignment when the index expression reads a local (``out[base + n]`` becomes ``out_slice = 4 + n`` and a
+        subset of ``out_slice``). Such a symbol is assigned exactly once per iteration from an expression that does
+        not read itself. The carried cursor is excluded -- it is the scan state, not a fresh index -- and forms are
+        resolved through one another so a chain of fresh symbols still names the cursor and its loop-invariant
+        offset."""
+        indexed: set[str] = set()
+        for state in loop.states():
+            for edge in state.edges():
+                if edge.data is None or edge.data.is_empty():
+                    continue
+                for sub in (edge.data.subset, edge.data.other_subset):
+                    if sub is not None:
+                        indexed |= {str(s) for s in sub.free_symbols}
+        sites: dict[str, list[str]] = {}
+        for edge in loop.all_interstate_edges():
+            for name, rhs in edge.data.assignments.items():
+                sites.setdefault(name, []).append(rhs)
+        forms: dict[str, Any] = {}
+        changed = True
+        while changed:
+            changed = False
+            for name, values in sites.items():
+                if name not in indexed or name == cursor or name in forms or len(values) != 1:
+                    continue
+                expr = symbolic.pystr_to_symbolic(values[0])
+                if any(str(s) == name for s in expr.free_symbols):
+                    continue  # updated from itself: carried state, not a fresh index
+                expr = expr.subs({symbolic.symbol(other): form for other, form in forms.items()})
+                # Only a form with ONE defining assignment that is affine in everything it reads can be
+                # handed to LoopToMap as an index: a non-affine form has no injective closed form, so it
+                # is refused here and the symbol stays opaque rather than being resolved unsoundly.
+                try:
+                    if any(symbolic.affine_coefficients(expr, s) is None for s in expr.free_symbols):
+                        continue
+                except (TypeError, ValueError, sympy.SympifyError):
+                    continue
+                forms[name] = expr
+                changed = True
+        return forms
+
+    def resolved_subset(self, subset: Any, forms: dict[str, Any]) -> Any:
+        """``subset`` with fresh index symbols replaced by the expressions they stand for, so a cursor hidden behind
+        one is visible to the match and to ``LoopToMap``'s closed-forms probe."""
+        if subset is None or not forms:
+            return subset
+        subset = copy.deepcopy(subset)
+        subset.replace({symbolic.symbol(name): form for name, form in forms.items()})
+        return subset
+
     def cursor_accesses(
         self, loop: LoopRegion, cursor: str, sdfg: SDFG
     ) -> tuple[dict[str, int], dict[str, int], dict[str, int], dict[str, int]]:
         """Access counts per container in ``loop``: written through ``cursor``, read through it, written
-        otherwise, read otherwise."""
+        otherwise, read otherwise. Subsets naming a fresh index symbol are read through what that symbol stands
+        for, so a cursor the front end hid in a per-iteration assignment is still seen."""
+        forms = self.fresh_index_forms(loop, cursor)
         cursor_written: dict[str, int] = {}
         cursor_read: dict[str, int] = {}
         plain_written: dict[str, int] = {}
@@ -4068,7 +4121,8 @@ class LiftScans(ppl.Pass):
                 else:
                     accesses.append((edge.data.data, edge.data.subset, False))
                 for name, sub, writes in accesses:
-                    uses_cursor = cursor in {str(s) for s in required(sub).free_symbols}
+                    subset = self.resolved_subset(sub, forms)
+                    uses_cursor = cursor in {str(s) for s in required(subset).free_symbols}
                     target = (
                         (cursor_written if uses_cursor else plain_written)
                         if writes
@@ -4077,17 +4131,20 @@ class LiftScans(ppl.Pass):
                     target[name] = target.get(name, 0) + 1
         # Interstate edges and branch conditions read data too
         for memlet in self.meta_reads(loop, sdfg):
-            uses_cursor = cursor in {str(s) for s in required(memlet.subset).free_symbols}
+            subset = self.resolved_subset(memlet.subset, forms)
+            uses_cursor = cursor in {str(s) for s in required(subset).free_symbols}
             target = cursor_read if uses_cursor else read
             target[memlet.data] = target.get(memlet.data, 0) + 1
         return cursor_written, cursor_read, plain_written, read
 
     def cursor_writes_move_with_iteration(self, loop: LoopRegion, levels: tuple[NestLevel, ...], cursor: str) -> bool:
-        """Does a cursor-indexed write also read a symbol that changes from one iteration to the next?"""
+        """Does a cursor-indexed write also read a symbol that changes from one iteration to the next? Fresh index
+        symbols are read through what they stand for, so the offset they hide is checked too."""
         moving = {level.loop.loop_variable for level in levels}
         for edge in loop.all_interstate_edges():
             moving.update(edge.data.assignments.keys())
         moving.discard(cursor)
+        forms = self.fresh_index_forms(loop, cursor)
         for state in loop.states():
             for edge in state.edges():
                 if edge.data.is_empty() or edge.data.data is None:
@@ -4095,7 +4152,7 @@ class LiftScans(ppl.Pass):
                 # A copy named after its source writes its destination at the other subset
                 if not isinstance(edge.dst, nodes.AccessNode):
                     continue
-                written = edge.data.get_dst_subset(edge, state)
+                written = self.resolved_subset(edge.data.get_dst_subset(edge, state), forms)
                 if written is None:
                     continue
                 names = {str(sym) for sym in written.free_symbols}
@@ -4174,6 +4231,12 @@ class LiftScans(ppl.Pass):
         """Ask ``LoopToMap`` about the residual body with the cursor modelled as an injective affine index."""
         outer = levels[0]
         closed = {cursor: step * (symbolic.pystr_to_symbolic(outer.loop.loop_variable) - outer.start)}
+        # A fresh index the front end named after its own assignment hides the cursor behind a symbol
+        # (``out_slice = 4 + n``). Give LoopToMap that symbol's affine form too, so its write is proved
+        # disjoint through the cursor's injective index rather than left as an unknown index.
+        for name, form in self.fresh_index_forms(loop, cursor).items():
+            own = next((s for s in form.free_symbols if str(s) == cursor), None)
+            closed[name] = form if own is None else form.subs(own, closed[cursor])
         probe = LoopLift()
         while not loop_parallelizes(loop, probe, closed_forms=closed):
             refusal = probe.last_refusal
