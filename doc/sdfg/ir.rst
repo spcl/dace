@@ -285,6 +285,15 @@ symbols with :func:`~dace.sdfg.sdfg.SDFG.add_symbol_relation`. :func:`~dace.sdfg
 transformations may assume, and :func:`dace.symbolic.ask` decides a relation as true, false or unknown under those facts.
 The compiled program checks the declared facts of its parameters on entry and raises ``ValueError`` if a call breaks one.
 
+Free parameters whose signs are not declared are no longer assumed positive. Main's global
+``optimizer.symbolic_positive`` configuration guessed a sign for every symbol; dropping it fixes incorrect
+simplifications of programs with negative or unknown-sign parameters, rather than removing a fact a program stated.
+To recover the simplifications main allowed, declare the facts instead: sign predicates in symbol declarations,
+:func:`~dace.sdfg.sdfg.SDFG.set_symbol_assumptions`, or :func:`~dace.sdfg.sdfg.SDFG.add_symbol_relation`. Such
+declarations are checked on program entry.
+:class:`~dace.transformation.passes.loop_local_memory_reduction.LoopLocalMemoryReduction` retains
+``assume_positive_symbols`` as a pass-scoped override for its applicability proofs; it declares no fact on the SDFG.
+
 DaCe also provides a special kind of symbol called :class:`~dace.symbolic.UndefinedSymbol` that represents values which are
 undefined and deferred to runtime. This allows symbolic analysis to continue even when some data container dimensions
 or other symbolic values cannot be determined at analysis time.
