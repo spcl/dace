@@ -233,7 +233,9 @@ def isolate_small_map_axes(
         small = small_map_axes(state, map_entry, resolver)
     if all(small) or not any(small):
         return None
-    outer, extracted_dims = extract_map_dims(state.sdfg, map_entry, [dim for dim, is_small in enumerate(small) if not is_small])
+    outer, extracted_dims = extract_map_dims(
+        state.sdfg, map_entry, [dim for dim, is_small in enumerate(small) if not is_small]
+    )
     return outer
 
 
