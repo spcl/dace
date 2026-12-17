@@ -896,6 +896,12 @@ def remove_scalar_reads(sdfg: sd.SDFG, array_names: dict[str, str]):
                     else:
                         raise ValueError(f'Node type "{type(dst).__name__}" not supported for promotion')
 
+                    # If nodes were disconnected, reconnect with empty memlet. Do this before the ordering guard
+                    # below: that guard asks for scopes, and the memlet-tree removal can leave a scope entry with
+                    # no path to its contents until this edge is back.
+                    if isinstance(e.src, nodes.EntryNode) and len(state.edges_between(e.src, dst)) == 0:
+                        state.add_nedge(e.src, dst, mm.Memlet())
+
                     # An empty memlet into the removed scalar node is an ORDER, not a value: every reader of the
                     # promoted value must keep waiting for what that edge ordered it behind. ``keep_order_through``
                     # only carries orders whose endpoints conflict on data, so a read-only argument's explicit
@@ -910,10 +916,6 @@ def remove_scalar_reads(sdfg: sd.SDFG, array_names: dict[str, str]):
                             and not state.edges_between(src, dst)
                         ):
                             state.add_nedge(src, dst, mm.Memlet())
-
-                    # If nodes were disconnected, reconnect with empty memlet
-                    if isinstance(e.src, nodes.EntryNode) and len(state.edges_between(e.src, dst)) == 0:
-                        state.add_nedge(e.src, dst, mm.Memlet())
 
         # Remove newly-isolated nodes, and read nodes left with ordering edges only (their order was kept above)
         state.remove_nodes_from(
