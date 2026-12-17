@@ -3,6 +3,8 @@
 shared-memory atomics and each block commits every element with one global atomic, instead of one global atomic
 per thread. The emitted HIP/CUDA is what is under test; the GPU run checks the values."""
 
+import re
+
 import numpy as np
 import pytest
 
@@ -34,9 +36,10 @@ def _device_code(sdfg) -> str:
 
 def test_a_small_scatter_target_is_privatized_in_shared_memory():
     code = _device_code(_gpu_sdfg(column_sums))
-    assert "__shared__ double __bpart_" in code, "the block's copy of the target is not in shared memory"
-    assert "&__bpart_" in code, "threads must fold into the shared copy"
-    assert "__syncthreads();" in code
+    copy = re.search(r"__shared__ (?:__align__\(\d+\) )?double (\w+_block_private)\[64\];", code)
+    assert copy, "the block's copy of the target is not in shared memory"
+    assert f"reduce_atomic({copy.group(1)} + j," in code, "threads must fold into the shared copy"
+    assert code.count("__syncthreads();") == 2
 
 
 def nested_scatter_of_symbolic_size() -> dace.SDFG:
@@ -92,19 +95,20 @@ def tasklet_scatter() -> dace.SDFG:
     return sdfg
 
 
+# Reproducer: ``o[ix] = v`` folded into slot 0 of the shared copy instead of slot ``ix``
 def test_a_subscripted_scatter_folds_into_the_slot_it_subscripts():
     """``o[ix] = v`` writes ``ix`` past the start of ``h``: the shared copy is updated there too, not at slot 0."""
     code = _device_code(tasklet_scatter())
-    folds = [line for line in code.splitlines() if "reduce_atomic(&__bpart_" in line]
-    assert folds and all("idx_gpu[" in line.split("reduce_atomic(&__bpart_")[1].split("]")[0] + "]" for line in folds)
+    folds = [line for line in code.splitlines() if re.search(r"reduce_atomic\(h_gpu_block_private\w* \+ ", line)]
+    assert folds and all("idx_gpu[" in line.split("reduce_atomic(")[1].split(",")[0] for line in folds)
 
 
+# Reproducer: the capacity check ``M <= ...`` of a shared copy did not compile in a kernel that is not passed ``M``
 def test_a_scatter_target_sized_by_a_symbol_the_kernel_does_not_receive_keeps_global_atomics():
     """``h`` is ``M`` long and nothing in the kernel reads ``M``: the kernel is not passed ``M``, so the run-time
     capacity check ``M <= ...`` of a shared copy could not compile there."""
     code = _device_code(nested_scatter_of_symbolic_size())
-    kernel = next(line for line in code.splitlines() if "__global__" in line)
-    assert "M" in kernel.replace("(", " ").replace(",", " ").split() or "__bpart_" not in code
+    assert "_block_private" not in code
 
 
 @pytest.mark.gpu
@@ -133,3 +137,5 @@ if __name__ == "__main__":
     test_a_small_scatter_target_is_privatized_in_shared_memory()
     test_a_scatter_target_sized_by_a_symbol_the_kernel_does_not_receive_keeps_global_atomics()
     test_a_subscripted_scatter_folds_into_the_slot_it_subscripts()
+    test_a_privatized_scatter_matches_numpy()
+    test_a_subscripted_scatter_matches_numpy()

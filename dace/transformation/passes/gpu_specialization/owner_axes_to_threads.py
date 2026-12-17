@@ -14,7 +14,7 @@ resolution is a sum. Guards inside are fine: a skipped iteration adds nothing. A
 axes provably span fewer threads than the device holds resident (a ``SMALL`` or bounded extent, against the device
 query or ``compiler.cuda.device_*``), keeps the thread-block reduction and atomics, which
 :class:`~dace.transformation.passes.gpu_specialization.coarsen_scatter_kernels.CoarsenScatterKernels` and
-:class:`~dace.transformation.passes.gpu_specialization.privatize_scatter_per_block.PrivatizeScatterPerBlock` serve.
+:class:`~dace.transformation.passes.gpu_specialization.scatter_reduce_passes.LiftScatterToScatterReduce` serve.
 Runs after the offload and before the block size is chosen, which then sees the owner axes alone.
 """
 

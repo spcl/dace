@@ -84,17 +84,13 @@ for the rest, so Strategy B is documented but intentionally not built here (YAGN
 the refuse path keeps the non-reducible cases correct.
 """
 
-from dace import SDFG, data, dtypes, properties
+from dace import SDFG, dtypes, properties
 from dace.sdfg import SDFGState, nodes
-from dace.symbolic import as_expr
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation import transformation as xf
 from dace.transformation.dataflow.wcr_conversion import wcr_operator
-from dace.transformation.passes.analysis.scatter_privatization import (
-    accumulator_scales_with_map,
-    map_reads_accumulator,
-    resolve_root_data,
-)
+from dace.transformation.passes.analysis.scatter_privatization import accumulator_scales_with_map, resolve_root_data
+from dace.transformation.passes.analysis.scatter_reductions import data_dependent_scatter_wcr_edge, scatter_reductions
 
 #: Reduction operators OpenMP's ``reduction`` clause supports (Strategy A). ``-`` /
 #: ``/`` and custom lambdas are refused (left as the correct contended atomic).
@@ -106,97 +102,6 @@ def scatter_wcr_op(wcr: str) -> str | None:
     (an associative, commutative fold a whole-buffer reduction may reassociate); ``None`` otherwise."""
     op = wcr_operator(wcr)
     return op if op in SCATTER_REDUCIBLE_OPS else None
-
-
-def _is_single_element(desc: data.Data) -> bool:
-    """True if ``desc`` holds at most one element (a scalar accumulator -- that is
-    :class:`~dace.transformation.passes.canonicalize.normalization.normalize_wcr.NormalizeWCR`'s job, not a
-    scatter into a bounded buffer)."""
-    if isinstance(desc, data.Scalar):
-        return True
-    try:
-        return int(as_expr(desc.total_size)) <= 1
-    except (TypeError, ValueError):
-        return False  # symbolic size -> a genuine bounded array (e.g. ``bins``)
-
-
-def _data_dependent_index(inner: SDFG, subset, in_connectors: set[str]) -> bool:
-    """True if ``subset``'s index is a runtime value derived from data -- a
-    data-dependent scatter index -- rather than a constant slot or a map-parameter
-    affine offset.
-
-    The scatter index is a symbol that is computed INSIDE the map body: either a
-    nested INPUT connector used directly (``oc[__idx_r]``, ``bin`` read straight from
-    an array) or a symbol bound within the body from such a read (``bin :=
-    min(compute_bin_ret[0], bins - 1)`` -- azimint's index). Both are distinguished
-    from the two non-scatter cases by NOT being passed in from outside the body:
-
-    * A constant slot ``oc[0]`` has no free symbol at all.
-    * A loop-invariant program parameter (``bins``, ``N``) and the enclosing map
-      iterator (threaded in through ``symbol_mapping``) are both *free symbols* of the
-      nested SDFG -- bound by the caller, not the body. A data-derived index symbol is
-      bound by the body's own dataflow / interstate edges, so it is NOT free.
-
-    Hence the index is data-dependent iff the subset references an input connector, or
-    a symbol that the nested SDFG does not receive from its caller.
-    """
-    subsyms = {str(s) for s in subset.free_symbols}
-    if not subsyms:
-        return False  # constant slot -> a same-slot fold, not a scatter
-    # An input connector used directly as the scatter-index symbol.
-    if subsyms & in_connectors:
-        return True
-    # A symbol bound INSIDE the body (not received from the caller) -> data-derived.
-    inner_free = {str(s) for s in inner.free_symbols}
-    return bool(subsyms - inner_free - in_connectors)
-
-
-def data_dependent_scatter_wcr_edge(nsdfg: nodes.NestedSDFG, oc: str):
-    """Return the inner single-element data-dependent WCR edge accumulating into a
-    write-only bounded output ``oc`` of ``nsdfg`` -- the scatter-reduction signature --
-    REGARDLESS of the reduction operator, or ``None``.
-
-    This is the operator-agnostic core of the scatter detection. A match requires: ``oc``
-    is a write-only output (not also an input -- an aliased live value) holding more than
-    one element; and its body contains exactly one WCR edge into a pure-sink
-    ``AccessNode`` named ``oc`` whose write subset is a single, *data-dependent* element
-    (a runtime index read from data, not a constant slot or a map-parameter affine
-    offset). The reducer is *not* consulted -- ``+`` / ``-`` / ``*`` / ``/`` / ``min`` /
-    ``max`` / a custom lambda all match.
-
-    It is the fail-safe predicate the WCR normalization
-    (:class:`~dace.transformation.passes.canonicalize.normalization.normalize_wcr.NormalizeWCR`) keys its
-    refusal on: the drop-WCR / whole-buffer ``_nnr_out`` / ``_wcr_priv`` rewrites are
-    UNSOUND for such a sink -- only one element of a per-iteration whole-array buffer is
-    written, the rest read back uninitialised -- so both refuse it (any op, any device)
-    and it falls back to the correct per-element atomic.
-    """
-    if oc in nsdfg.in_connectors or oc not in nsdfg.out_connectors:
-        return None  # in/out (aliased live value) or not an output -> not a fresh scatter accumulator
-    inner = nsdfg.sdfg
-    oc_desc = inner.arrays.get(oc)
-    if oc_desc is None or _is_single_element(oc_desc):
-        return None
-    in_conns = set(nsdfg.in_connectors.keys())
-    found = None
-    for ist in inner.states():
-        for e in ist.edges():
-            if (
-                e.data is not None
-                and e.data.wcr is not None
-                and e.data.data == oc
-                and e.data.subset is not None
-                and e.data.subset.num_elements() == 1
-                and isinstance(e.dst, nodes.AccessNode)
-                and e.dst.data == oc
-                and ist.out_degree(e.dst) == 0
-            ):
-                if not _data_dependent_index(inner, e.data.subset, in_conns):
-                    return None  # constant slot / affine per-element -> not a scatter reduction
-                if found is not None:
-                    return None  # more than one write-only reduction sink -> not this shape
-                found = e
-    return found
 
 
 def is_data_dependent_scatter_sink(nsdfg: nodes.NestedSDFG, oc: str) -> bool:
@@ -299,11 +204,9 @@ def surface_scatter_reduction(state: SDFGState, nsdfg: nodes.NestedSDFG, oc: str
     accumulator = path[-1].dst
     if not isinstance(accumulator, nodes.AccessNode):
         return False
-    # Refuse a self-referential / read-then-accumulate accumulator: if the map also
-    # READS the accumulator array, a whole-buffer privatisation would make those reads
-    # see the private identity copy (the live contribution is silently dropped). Compare
-    # on the RESOLVED root array, not the AccessNode name: a read through a View (or a
-    # differently-named alias) of the accumulator would slip past a name-only check.
+    # A self-referential / read-then-accumulate accumulator is refused by the analysis
+    # (:func:`~dace.transformation.passes.analysis.scatter_reductions.scatter_reductions`): a whole-buffer
+    # privatisation would make the map's reads see the private identity copy.
     map_entry = state.entry_node(nsdfg)
     # Only a PARALLEL scatter benefits from OpenMP array-section privatisation. A sequential
     # map (explicitly ``Sequential``, or nested inside an outer map so it runs single-threaded
@@ -314,7 +217,8 @@ def surface_scatter_reduction(state: SDFGState, nsdfg: nodes.NestedSDFG, oc: str
         return False
     if accumulator_scales_with_map(state.sdfg.arrays[accumulator.data], map_entry):
         return False
-    if map_reads_accumulator(state, map_entry, resolve_root_data(state, accumulator)):
+    # The analysis refused an accumulator the map reads (through a View too), or one with no single operator
+    if resolve_root_data(state, accumulator) not in scatter_reductions(state, map_entry):
         return False
     # Surface: copy the reduction operator onto every edge of the accumulator path.
     for e in path:
@@ -326,7 +230,6 @@ __all__ = [
     "PrivatizeScatterReduction",
     "surface_scatter_reduction",
     "scatter_reduction_wcr_edge",
-    "data_dependent_scatter_wcr_edge",
     "is_data_dependent_scatter_sink",
     "map_is_parallel",
     "scatter_wcr_op",

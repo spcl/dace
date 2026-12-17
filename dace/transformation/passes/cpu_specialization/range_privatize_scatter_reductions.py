@@ -29,7 +29,8 @@ from dace.sdfg.state import (
 from dace.sdfg.tasklet_utils import tasklet_assignment
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation import transformation
-from dace.transformation.passes.analysis.scatter_privatization import map_reads_accumulator, plain_array
+from dace.transformation.passes.analysis.scatter_privatization import plain_array
+from dace.transformation.passes.analysis.scatter_reductions import scatter_reductions
 
 #: The schedules whose maps run on several threads of a CPU.
 PARALLEL_CPU_SCHEDULES = (dtypes.ScheduleType.CPU_Multicore, dtypes.ScheduleType.CPU_Persistent)
@@ -838,8 +839,8 @@ def scatter_index_sources(
 def range_private_accumulators(state: SDFGState, map_entry: nodes.MapEntry) -> dict[str, tuple]:
     """``{accumulator: (reduction type, ScatterIndexSources)}`` of the scatters ``map_entry`` can range-privatize.
 
-    The map must be a statically scheduled ``CPU_Multicore`` map outside any other parallel scope, and an
-    accumulator a transient-or-argument array the map does not also read.
+    The map must be a statically scheduled ``CPU_Multicore`` map outside any other parallel scope, and an accumulator
+    one of its scatter reductions (:func:`scatter_reductions`) that is a transient-or-argument array.
     """
     m = map_entry.map
     if m.schedule != dtypes.ScheduleType.CPU_Multicore or m.omp_schedule not in (
@@ -852,21 +853,13 @@ def range_private_accumulators(state: SDFGState, map_entry: nodes.MapEntry) -> d
     if sdutil.is_parallel(state, map_entry, PARALLEL_CPU_SCHEDULES):
         return {}
     out = {}
-    for edge in state.out_edges(state.exit_node(map_entry)):
-        name = edge.data.data
-        if (
-            edge.data.wcr is None
-            or edge.data.wcr_nonatomic
-            or name is None
-            or name in out
-            or map_reads_accumulator(state, map_entry, name)
-        ):
-            continue
+    for name, redtype in scatter_reductions(state, map_entry).items():
         desc = state.sdfg.arrays[name]
-        if desc.may_alias or desc.lifetime == dtypes.AllocationLifetime.External:
-            continue
-        redtype = operations.detect_reduction_type(edge.data.wcr)
-        if redtype not in RANGE_PRIVATIZABLE_OPS:
+        if (
+            desc.may_alias
+            or desc.lifetime == dtypes.AllocationLifetime.External
+            or redtype not in RANGE_PRIVATIZABLE_OPS
+        ):
             continue
         sources = scatter_index_sources(state, map_entry, name, redtype)
         if sources is not None:

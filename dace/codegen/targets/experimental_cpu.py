@@ -35,7 +35,6 @@ from dace.codegen.targets import cpp, cpu
 from dace.codegen.targets.cpu import CPUCodeGen, register_array_on_stack
 from dace.codegen.targets.experimental_cuda_helpers.block_reductions import (
     REDUCTION_TO_OMP_OP,
-    block_private_select,
     gpu_block_reduction_write_slot,
     standalone_gpu_atomic,
     standalone_wcr_expression,
@@ -2580,9 +2579,8 @@ class ExperimentalCPUCodeGen(CPUCodeGen):
             slot = gpu_block_reduction_write_slot(
                 memlet.subset, cover["base"], cover["m"], sdfg.arrays[memlet.data].strides
             )
-            # Vector shared copies and subscripted writes bypass the scalar register partial.
-            if cover["shared"] and isinstance(dtype, dtypes.vector):
-                slot = None
+            # A subscripted write (``o[ix] = v``) lands ``indices`` past the subset's start, as the direct path's
+            # pointer does; one subscripted otherwise goes to memory, the partial left at the identity
             if slot is not None and indices is not None and not isinstance(indices, str):
                 slot = None
             if slot is not None:
@@ -2605,25 +2603,6 @@ class ExperimentalCPUCodeGen(CPUCodeGen):
                         sdfg, memlet, redtype, lhs, inname, f"{memlet.data}[{memlet.subset}]"
                     )
                     return f"{lhs} = {value}"
-                if cover["shared"]:
-                    # The block's copy: other threads of the block update it too
-                    element = lhs[len(cover["partial"]) :]
-
-                    def into(copy: dict) -> str:
-                        return (
-                            f"dace::wcr_fixed<{cover['credtype']}, {cover['ctype']}>::reduce_atomic("
-                            f"&{copy['copy']}{element}, {inname})"
-                        )
-
-                    def direct() -> str:
-                        # No copy fits at run time: the global atomic, as without one
-                        del self._gpu_block_reduction_covered[memlet.data]
-                        try:
-                            return self.write_and_resolve_expr(sdfg, memlet, nc, outname, inname, indices, dtype)
-                        finally:
-                            self._gpu_block_reduction_covered[memlet.data] = cover
-
-                    return block_private_select(cover["copies"], into, direct)
                 return f"{lhs} = dace::_wcr_fixed<{cover['credtype']}, {cover['ctype']}>()({lhs}, {inname})"
         # Sequential accumulators hoisted into a local scalar; require the same SDFG and subset.
         for frame in reversed(self._seq_accumulator_stack):
@@ -3500,12 +3479,6 @@ class ExperimentalCPUCodeGen(CPUCodeGen):
                 reference = cpp.emit_memlet_reference(
                     self._dispatcher, sdfg, out_memlet, uconn, codegen=self, conntype=node.out_connectors[uconn]
                 )
-                # A target privatized per block in shared memory: the body folds into the block's copy (its own
-                # WCR is atomic already), which the kernel exit commits
-                cover = self._gpu_block_reduction_covered.get(out_memlet.data)
-                if cover is not None and cover["shared"] and cover["sdfg"] is sdfg:
-                    copy = block_private_select(cover["copies"], lambda c: f"&{c['copy']}[0]", lambda: reference[2])
-                    reference = (reference[0], reference[1], copy)
                 memlet_references.append(reference)
 
         # Transients of the nested SDFG that the frame allocated in an ancestor scope must be passed in
