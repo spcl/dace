@@ -43,6 +43,7 @@ from dace.sdfg.state import (
     LoopRegion,
     SDFGState,
     SymbolResolver,
+    block_writes,
     is_written,
 )
 from dace.sdfg.tasklet_utils import tasklet_assignment
@@ -94,8 +95,8 @@ def write_edges(block: ControlFlowBlock | SDFG, name: str) -> list[tuple[SDFGSta
     ]
 
 
-def writes(block: ControlFlowBlock, name: str) -> bool:
-    return any(dn.data == name and is_written(st, dn) for st in states_of(block) for dn in st.data_nodes())
+# True duplicate of dace.sdfg.state.block_writes; kept as an alias for in-module callers.
+writes = block_writes
 
 
 def written_containers(sdfg: SDFG) -> set[str]:

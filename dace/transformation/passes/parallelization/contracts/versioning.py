@@ -40,6 +40,7 @@ from dace.sdfg.state import (
     ReturnBlock,
     SDFGState,
     SymbolResolver,
+    block_writes,
     is_written,
 )
 from dace.sdfg.tasklet_utils import tasklet_assignment
@@ -147,7 +148,7 @@ def assumption_host(loop: LoopRegion, tables: set[str], names: set[str]) -> Cont
     host: ControlFlowBlock = loop
     region = loop.parent_graph
     while isinstance(region, LoopRegion):
-        if any(array_facts.writes(region, table) for table in tables) or names & (
+        if any(block_writes(region, table) for table in tables) or names & (
             {region.loop_variable} | array_facts.assigned_in(region).keys()
         ):
             break
@@ -2154,7 +2155,7 @@ def anchor_of(loop: LoopRegion, schedule: Schedule) -> ControlFlowBlock:
     names = (schedule.levels, schedule.order, schedule.indptr, schedule.indices)
     anchor: ControlFlowBlock = loop
     region = loop.parent_graph
-    while isinstance(region, LoopRegion) and not any(array_facts.writes(region, n) for n in names):
+    while isinstance(region, LoopRegion) and not any(block_writes(region, n) for n in names):
         anchor, region = region, region.parent_graph
     return anchor
 

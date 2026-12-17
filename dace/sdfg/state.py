@@ -3493,17 +3493,48 @@ def is_read(state: SDFGState, node: nd.Node) -> bool:
 
 
 def written_containers(block: ControlFlowBlock) -> frozenset[str]:
-    """The containers a state in ``block`` writes."""
-    states = (
-        [block]
-        if isinstance(block, SDFGState)
-        else [b for b in block.all_control_flow_blocks() if isinstance(b, SDFGState)]
-    )
-    return frozenset(dn.data for st in states for dn in st.data_nodes() if is_written(st, dn))
+    """The containers a state in ``block`` writes.
+
+    Superset over the historical duplicates: descends into nested SDFGs (via ``all_control_flow_blocks(recursive=True)``),
+    resolves a View's underlying container from its edges, counts WCR (read-modify-write) edges as writes of their
+    destination, and includes containers/symbols assigned on interstate edges inside ``block``.
+    """
+    from dace import data as dacedata
+    from dace.sdfg import utils as sdfgutils
+
+    names: set[str] = set()
+    if isinstance(block, SDFGState):
+        states = [block]
+    else:
+        states = [b for b in block.all_control_flow_blocks(recursive=True) if isinstance(b, SDFGState)]
+    for st in states:
+        for dn in st.data_nodes():
+            if not is_written(st, dn):
+                continue
+            names.add(dn.data)
+            # A View's underlying container is read off its edges, not its own descriptor.
+            if isinstance(st.sdfg.arrays.get(dn.data), dacedata.View):
+                viewed = sdfgutils.get_last_view_node(st, dn)
+                if viewed is not None:
+                    names.add(viewed.data)
+        # Nested SDFGs held directly in a state are not reached by all_control_flow_blocks above.
+        for node in st.nodes():
+            if isinstance(node, nd.NestedSDFG) and node.sdfg is not None:
+                names.update(written_containers(node.sdfg))
+    # Interstate assignments inside ``block`` (and nested regions) are writes.
+    if isinstance(block, AbstractControlFlowRegion):
+        for edge in block.all_interstate_edges(recursive=True):
+            if edge.data is not None:
+                names.update(edge.data.assignments)
+    return frozenset(names)
 
 
 def block_writes(block: ControlFlowBlock, name: str) -> bool:
-    """Whether a state in ``block`` writes container ``name``."""
+    """Whether a state in ``block`` writes container ``name``.
+
+    Superset over the historical duplicates: handles WCR edges (read-modify-write), Views (array read off edges), nested
+    SDFGs (recursive), and interstate assignments. No options.
+    """
     return name in written_containers(block)
 
 
