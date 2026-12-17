@@ -1,6 +1,7 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
 """Tests for ``CastNestedSDFGArguments``: a nested SDFG handed a container of another dtype gets a converting copy."""
 
+import json
 import warnings
 
 import numpy as np
@@ -141,8 +142,35 @@ def test_gpu_kernel_scalar_is_cast_per_thread():
     np.testing.assert_allclose(x, ref, rtol=1e-12)
 
 
+def test_compile_converts_mismatched_argument_automatically():
+    """A hand-built direct mismatch compiles through the codegen-prep hook without applying the pass by hand."""
+    sdfg = build(dace.float32, dace.float64)
+    sdfg.name = "compile_hook_cast_nsdfg_args"
+    assert "__cast_s" not in sdfg.arrays
+    rng = np.random.default_rng(3)
+    x, s = rng.random(N), 1.0 / 3.0
+    ref = expected(dace.float32, dace.float64, x, s)
+    with pytest.warns(UserWarning, match="inserted a converting copy"):
+        sdfg(S=s, X=x)
+    np.testing.assert_allclose(x, ref, rtol=1e-12)
+
+
+def test_apply_twice_is_a_noop():
+    """The second application finds no mismatched edge, warns nothing, and leaves the SDFG bit-identical."""
+    sdfg = build(dace.float32, dace.float64)
+    with pytest.warns(UserWarning, match="declares 's' as float"):
+        assert CastNestedSDFGArguments().apply_pass(sdfg, {}) == 1
+    before = json.dumps(sdfg.to_json(), sort_keys=True)
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        assert CastNestedSDFGArguments().apply_pass(sdfg, {}) is None
+    assert json.dumps(sdfg.to_json(), sort_keys=True) == before
+
+
 if __name__ == "__main__":
     test_validator_names_the_pass_for_a_dtype_only_mismatch()
+    test_compile_converts_mismatched_argument_automatically()
+    test_apply_twice_is_a_noop()
     test_scalar_input_is_cast_with_a_warning()
     test_inout_array_is_cast_in_and_back_through_one_transient()
     test_matching_dtypes_are_left_alone()

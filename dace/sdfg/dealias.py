@@ -17,6 +17,7 @@ from dace.sdfg.replace import replace_datadesc_names
 from dace.sdfg.sdfg import SDFG
 from dace.sdfg.state import SymbolResolver
 from dace.transformation.helpers import unsqueeze_memlet
+from dace.transformation.passes.cast_nested_sdfg_arguments import CastNestedSDFGArguments
 
 
 def names_in_subtree(sdfg: SDFG) -> set[str]:
@@ -1194,6 +1195,13 @@ def integrate_nested_sdfg(sdfg: SDFG, symbols: SymbolResolver | None = None):
     :raises ValueError: If a connector is read and written through different windows of its container.
     :note: This function operates in-place.
     """
+    # The call's memlets are wired when integration begins; a dtype-only mismatch has to become a
+    # converting copy before a connector is retyped into a view of the parent's descriptor.
+    root = sdfg
+    while root.parent_sdfg is not None:
+        root = root.parent_sdfg
+    CastNestedSDFGArguments().apply_pass(root, {})
+
     if sdfg.parent is None:
         return
     if symbols is None:

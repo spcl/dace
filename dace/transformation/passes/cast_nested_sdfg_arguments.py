@@ -45,6 +45,10 @@ class CastNestedSDFGArguments(ppl.Pass):
     transient of the nested dtype before the call, an output is cast back after it, both by a
     :class:`CopyLibraryNode`; the transient is the container retyped, so the memlets keep their subsets. Each
     rewrite warns.
+
+    Scope: dtype mismatches at a NestedSDFG call are rewritten on call integration and again before codegen.
+    A dtype-changing View already present in a stored/older SDFG (no NestedSDFG boundary remains) is deliberately
+    out of scope: such SDFGs keep failing loudly at codegen and should be regenerated from source.
     """
 
     CATEGORY: str = "Cleanup"

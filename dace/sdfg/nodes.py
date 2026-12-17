@@ -934,7 +934,11 @@ class NestedSDFG(CodeNode):
 
                     hint = "If a reinterpretation or a subset is needed, use a view."
                     if dtype_only_mismatch(inner_desc, sdfg.arrays[edge.data.data], self.symbol_mapping):
-                        hint = "To convert the values, apply the CastNestedSDFGArguments pass."
+                        hint = (
+                            "CastNestedSDFGArguments runs automatically when the call is integrated and before "
+                            "codegen; it could not rewrite this edge (e.g., a WCR memlet or an unsupported "
+                            "descriptor)."
+                        )
                     raise ValueError(
                         f'Connector "{conn}" was given but the internal data descriptor ({self.sdfg.arrays[conn]}) '
                         f'is not equivalent to the data descriptor connected to it ("{edge.data.data}", '
