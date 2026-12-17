@@ -36,10 +36,12 @@ def _device_code(sdfg) -> str:
 
 def test_a_small_scatter_target_is_privatized_in_shared_memory():
     code = _device_code(_gpu_sdfg(column_sums))
-    copy = re.search(r"__shared__ (?:__align__\(\d+\) )?double (\w+_block_private)\[64\];", code)
-    assert copy, "the block's copy of the target is not in shared memory"
-    assert f"reduce_atomic({copy.group(1)} + j," in code, "threads must fold into the shared copy"
-    assert code.count("__syncthreads();") == 2
+    # 64 bins fit a copy per warp: one shared buffer of a 64-element slice for each of the block's 4 warps
+    copy = re.search(r"__shared__ (?:__align__\(\d+\) )?double (\w+_warp_private)\[256\];", code)
+    assert copy, "the warps' copies of the target are not in shared memory"
+    assert f"reduce_atomic({copy.group(1)}_slice + j," in code, "threads must fold into their warp's copy"
+    # After the fill, after the fold, and after the commit
+    assert code.count("__syncthreads();") == 3
 
 
 def nested_scatter_of_symbolic_size() -> dace.SDFG:

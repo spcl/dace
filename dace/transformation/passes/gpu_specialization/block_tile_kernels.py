@@ -28,6 +28,7 @@ runtime size (each lane would allocate and fill all of it).
 
 from typing import Any
 
+import sympy
 from ordered_set import OrderedSet
 
 from dace import SDFG, Memlet, SDFGState, cpf_lowering, data, dtypes, properties, subsets, symbolic
@@ -133,10 +134,26 @@ def lane_width(strided: list[tuple[SDFGState, nodes.MapEntry]]) -> int:
     return min(BLOCK_COLLECTIVE_THREADS, -(-int(max(extents)) // warp) * warp)
 
 
+def tiles_kernel_axis(kernel: nodes.MapEntry, inner: nodes.MapEntry) -> bool:
+    """Whether ``inner`` is a thread's tile of an axis of ``kernel`` (thread coarsening): it starts at a kernel
+    parameter whose step is the tile's width, so the kernel's threads already share that axis."""
+    steps = {param: step for param, (_, _, step) in zip(kernel.map.params, kernel.map.range)}
+    for begin, end, _ in inner.map.range:
+        step = steps.get(str(begin), 1)
+        if step == 1:
+            continue
+        # The last tile is clamped to the axis: ``Min(N - 1, c + F - 1)``
+        end = end.expr if isinstance(end, symbolic.SymExpr) else end
+        ends = end.args if isinstance(end, sympy.Min) else (end,)
+        if any(symbolic.equal(bound, begin + step - 1) is True for bound in ends):
+            return True
+    return False
+
+
 def strided_maps(state: SDFGState, kernel: nodes.MapEntry) -> list[tuple[SDFGState, nodes.MapEntry]]:
     """The inner maps to stride across the lanes (CTA first): every immediate one that is not
     :func:`too_small`, nor a map whose accesses the kernel's own threads already coalesce
-    (:func:`coalesced_by_the_kernel`). A map is parallel by definition; the ``Sequential`` schedule inference gives
+    (:func:`coalesced_by_the_kernel`), nor a thread's coarsened tile (:func:`tiles_kernel_axis`). A map is parallel by definition; the ``Sequential`` schedule inference gives
     a map nested in a kernel only says one thread would walk it."""
     resolver = SymbolResolver()
     return [
@@ -146,6 +163,7 @@ def strided_maps(state: SDFGState, kernel: nodes.MapEntry) -> list[tuple[SDFGSta
         and not too_small(inner_state, inner, resolver)
         and not coalesced_by_the_kernel(inner_state, kernel, inner)
         and not reduces_in_loop(inner_state, kernel, inner)
+        and not tiles_kernel_axis(kernel, inner)
     ]
 
 
