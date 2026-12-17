@@ -20,7 +20,7 @@ from dace.symbolic import as_expr
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation.passes.analysis import scopes
 from dace.transformation.passes.vectorization.split_map_for_tile_remainder import MASKED_TAIL_MARKER, SCALAR_TAIL_MARKER
-from dace.transformation.passes.vectorization.utils.map_predicates import map_tile_widths
+from dace.transformation.passes.vectorization.utils.map_predicates import map_tile_widths, tile_widths_state
 
 #: Tail markers this pass folds into the ``else`` arm. ``__masked_tail`` is a tile body placed as
 #: is; ``__scalar_tail`` is a step-1 body that needs the lane loop around it.
@@ -152,13 +152,14 @@ class FuseBranchedTailRemainder(ppl.Pass):
         # The dtype of an outer-scope symbol the fused body will re-declare.
         return resolver.resolve_dtype(sym, sdfg, state=state, node=node)
 
-    def apply_pass(self, sdfg: dace.SDFG, _: dict[str, Any]) -> int | None:
+    def apply_pass(self, sdfg: dace.SDFG, pipeline_results: dict[str, Any]) -> int | None:
         """Fuse every ``(__tile_main, tail)`` sibling pair in the SDFG.
 
         :param sdfg: SDFG to transform in place.
-        :param _: Unused pipeline results.
+        :param pipeline_results: Pipeline state carrying the vectorizer's per-map tile widths.
         :returns: Number of pairs fused, or ``None`` if none.
         """
+        self.tile_widths = tile_widths_state(pipeline_results)
         fused = 0
         resolver = scopes.ScopedSymbolResolver()
         for sd in list(sdfg.all_sdfgs_recursive()):
@@ -193,7 +194,7 @@ class FuseBranchedTailRemainder(ppl.Pass):
         ):
             return False
 
-        W = map_tile_widths(state, main_entry, tuple(self.widths))[-1]
+        W = map_tile_widths(state, main_entry, tuple(self.widths), self.tile_widths)[-1]
         tiled_param = main_entry.map.params[-1]
         main_ranges = list(main_entry.map.range.ranges)
         rem_ranges = list(rem_entry.map.range.ranges)

@@ -146,6 +146,7 @@ from dace.transformation.passes.vectorization.utils.map_predicates import (
     innermost_enclosing_map_label,
     is_gpu_resident_map,
     mark_maps_no_vectorize,
+    tile_widths_state,
 )
 from dace.transformation.passes.vectorization.utils.mask_scaffold import thread_symbols_into_nsdfg
 from dace.transformation.passes.vectorization.utils.pass_invariants import (
@@ -580,13 +581,14 @@ class _AssertTileOpsLowered(ppl.Pass):
         return []
 
     def apply_pass(self, sdfg: dace.SDFG, pipeline_results: dict[str, Any]) -> dict[str, Any] | None:
-        found = no_widened_scalar_tasklets(sdfg, self._widths)
+        tile_widths = tile_widths_state(pipeline_results)
+        found = no_widened_scalar_tasklets(sdfg, self._widths, tile_widths)
         if found is not None:
             raise VectorizeUnsupported(f"tasklet not lowered to a tile op: {found[1]}", maps=(found[0],))
-        found = no_lane_collapsing_nested_sdfgs(sdfg, self._widths)
+        found = no_lane_collapsing_nested_sdfgs(sdfg, self._widths, tile_widths)
         if found is not None:
             raise VectorizeUnsupported(f"nested SDFG collapses the tile to one lane: {found[1]}", maps=(found[0],))
-        found = lane_varying_interstate_guard(sdfg, self._widths)
+        found = lane_varying_interstate_guard(sdfg, self._widths, tile_widths)
         if found is not None:
             block, violation = found
             raise VectorizeUnsupported(

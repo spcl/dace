@@ -37,6 +37,7 @@ from dace.transformation.passes.vectorization.utils.map_predicates import (
     lane_widths,
     map_tile_widths,
     tile_body_nsdfgs,
+    tile_widths_state,
 )
 from dace.transformation.passes.vectorization.utils.name_schemes import LaneIdScheme
 from dace.transformation.passes.vectorization.utils.pass_invariants import (
@@ -867,9 +868,10 @@ class WidenAccesses(ppl.Pass):
         :returns: Total widenings (descriptor swaps + memlet rewrites on non-transients) across
             the SDFG, or ``None`` if zero.
         """
+        widths = tile_widths_state(pipeline_results)
         total = 0
         for state, nsdfg_node, map_entry in tile_body_nsdfgs(sdfg, self.widths):
-            map_widths = map_tile_widths(state, map_entry, self.widths)
+            map_widths = map_tile_widths(state, map_entry, self.widths, widths)
             self.body_widths = map_widths
             K = len(map_widths)
             iter_vars = tuple(map_entry.map.params[len(map_entry.map.params) - K :])
@@ -916,7 +918,7 @@ class WidenAccesses(ppl.Pass):
             no_memlet_dim_mismatch(sdfg), "WidenAccesses", "memlet subset and other_subset have matching dimensionality"
         )
         assert_invariant(
-            lane_dep_transients_widened(sdfg, tuple(self.widths)),
+            lane_dep_transients_widened(sdfg, tuple(self.widths), widths),
             "WidenAccesses",
             "lane-dep transients widened to (W_0,...,W_{K-1}) or kept as Scalar bridge",
         )

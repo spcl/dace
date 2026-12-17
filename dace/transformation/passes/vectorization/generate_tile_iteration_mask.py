@@ -23,6 +23,7 @@ from dace.transformation.passes.vectorization.utils.map_predicates import (
     check_tile_widths,
     is_vectorizable_map,
     map_tile_widths,
+    tile_widths_state,
 )
 from dace.transformation.passes.vectorization.utils.mask_scaffold import (
     prepend_dominating_init_state,
@@ -67,7 +68,7 @@ class GenerateTileIterationMask(ppl.Pass):
 
     def _spec_for(self, state: dace.SDFGState, map_entry: MapEntry) -> TileDimSpec | None:
         # Rebuild a :class:`TileDimSpec` from a map's tiled params (:func:`map_tile_widths`).
-        widths = map_tile_widths(state, map_entry, tuple(self.widths))
+        widths = map_tile_widths(state, map_entry, tuple(self.widths), self.tile_widths)
         if not widths:
             return None
         K = len(widths)
@@ -157,6 +158,7 @@ class GenerateTileIterationMask(ppl.Pass):
 
     def apply_pass(self, sdfg: dace.SDFG, pipeline_results: dict[str, Any] | None) -> int | None:
         """Walk every innermost map and attach the mask to its scope."""
+        self.tile_widths = tile_widths_state(pipeline_results if pipeline_results is not None else {})
         specs: dict[MapEntry, TileDimSpec] | None = None
         if pipeline_results and "MarkTileDims" in pipeline_results:
             specs = pipeline_results["MarkTileDims"]
