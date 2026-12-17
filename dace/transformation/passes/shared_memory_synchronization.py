@@ -255,16 +255,20 @@ def reads_after_nested_sdfg(sdfg: SDFG, published: set[str]) -> bool:
 
     :param sdfg: A nested SDFG whose top level holds the writer.
     :param published: Names of the published arrays inside ``sdfg``.
-    :return: True if a later node in the kernel reads one of them, or the nested SDFG node sits outside any map of
-             its state, so the kernel lies further out and the walk cannot tell.
+    :return: True if a later node in the kernel reads one of them, or no GPU_Device map of its state encloses the
+             nested SDFG node, so the kernel lies further out and the walk cannot tell.
     """
     node, state = sdfg.parent_nsdfg_node, sdfg.parent
-    if state.entry_node(node) is None:
+    scope = state.entry_node(node)
+    while scope is not None and scope.map.schedule != dtypes.ScheduleType.GPU_Device:
+        scope = state.entry_node(scope)
+    if scope is None:
+        # The kernel lies further out: later states of the enclosing SDFG still run in it.
         return True
     outer = {
         edge.data.data for edge in state.out_edges(node) if edge.src_conn in published and not edge.data.is_empty()
     }
-    seen: set[Node] = set()
+    seen: OrderedSet[Node] = OrderedSet()
     frontier = [edge.dst for edge in state.out_edges(node)]
     while frontier:
         current = frontier.pop()

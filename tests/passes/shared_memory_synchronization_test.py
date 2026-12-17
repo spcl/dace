@@ -220,6 +220,30 @@ def test_a_reader_in_an_outer_sequential_map_keeps_the_barrier():
     assert any(isinstance(n, Sync) for n, _ in sdfg.all_nodes_recursive())
 
 
+def test_a_reader_in_a_later_state_inside_the_kernel_keeps_the_barrier():
+    # Reproducer: v120 review of the nested-SDFG walk. The writer's nested SDFG sits in a plain map of a middle
+    # SDFG that itself runs inside the kernel; a later state of the middle SDFG reads the array, still in the kernel
+    middle, state, nested = lanes_in_nested_sdfg_writing("reader_in_later_state")
+    sentry, sexit = state.add_map("steps", {"i": "0:1"}, schedule=dace.ScheduleType.Default)
+    state.add_nedge(sentry, nested, dace.Memlet())
+    state.add_memlet_path(nested, sexit, state.add_write("go"), src_conn="g", memlet=dace.Memlet("go[0:32]"))
+    later = middle.add_state_after(state, "later")
+    r = later.add_tasklet("r", {"_i"}, {"_o"}, "_o = _i")
+    later.add_edge(later.add_read("go"), None, r, "_i", dace.Memlet("go[31]"))
+    later.add_edge(r, "_o", later.add_write("h"), None, dace.Memlet("h[0]"))
+    sdfg = dace.SDFG("reader_in_later_state_kernel")
+    sdfg.add_array("go", [32], dace.float64, dace.StorageType.GPU_Global)
+    sdfg.add_array("h", [32], dace.float64, dace.StorageType.GPU_Global)
+    outer = sdfg.add_state()
+    kentry, kexit = outer.add_map("kernel", {"b": "0:1"}, schedule=dace.ScheduleType.GPU_Device)
+    node = outer.add_nested_sdfg(middle, {"go"}, {"go", "h"}, symbol_mapping={})
+    outer.add_memlet_path(outer.add_read("go"), kentry, node, dst_conn="go", memlet=dace.Memlet("go[0:32]"))
+    for name in ("go", "h"):
+        outer.add_memlet_path(node, kexit, outer.add_write(name), src_conn=name, memlet=dace.Memlet(f"{name}[0:32]"))
+    DefaultSharedMemorySync().apply_pass(sdfg, {})
+    assert any(isinstance(n, Sync) for n, _ in sdfg.all_nodes_recursive())
+
+
 def _kernel_writing_shared(name: str, inputs: set, outputs: set, out_conn: str) -> tuple[dace.SDFG, dace.SDFGState]:
     """A kernel whose tasklet (with the given connectors) writes shared memory ``s`` read by a later tasklet."""
     sdfg = dace.SDFG(name)
@@ -275,6 +299,7 @@ if __name__ == "__main__":
     test_a_loop_whose_only_reader_copies_the_published_global_keeps_the_barrier()
     test_a_reader_after_the_nested_sdfg_keeps_the_barrier()
     test_a_reader_in_an_outer_sequential_map_keeps_the_barrier()
+    test_a_reader_in_a_later_state_inside_the_kernel_keeps_the_barrier()
     test_writes_to_smem_inside_loopregion_absent()
     test_is_shared_memory_write_predicate()
     test_plain_collaborative_write_is_synchronized()
