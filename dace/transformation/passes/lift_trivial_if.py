@@ -1,7 +1,6 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
 """Simplification pass that removes ``ConditionalBlock`` nodes whose condition is provably constant."""
 
-import ast
 import re
 from functools import lru_cache
 from typing import Any
@@ -12,7 +11,7 @@ import dace
 from dace import SDFG, ControlFlowRegion, symbolic
 from dace.properties import CodeBlock
 from dace.sdfg.sdfg import ConditionalBlock
-from dace.sdfg.state import BreakBlock, ContinueBlock, ReturnBlock
+from dace.sdfg.state import BreakBlock, ContinueBlock, ReturnBlock, SymbolResolver
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation import transformation
 from dace.transformation.helpers import move_branch_cfg_up_discard_conditions
@@ -61,13 +60,8 @@ def _trivial_cond_check_cached(code_string: str, val: bool) -> bool:
 class LiftTrivialIf(ppl.Pass):
     """Remove ``ConditionalBlock`` nodes whose condition is provably constant.
 
-    A condition is provably constant either statically (it evaluates to a literal,
-    e.g. ``1 < 2``) or *over the iteration range of an enclosing loop*: a guard
-    ``i == 0`` is a contradiction once the loop runs ``i`` in ``[2, N-1]``, and its
-    negation ``not(i == 0)`` is then a tautology. Detecting these iteration
-    tautologies/contradictions lets the pass collapse the boundary guards a loop
-    peel leaves behind (``if i == N-1`` in a ``[0, N-2]`` remainder, the
-    special-cased arms of an if/elif chain) so the remainder is clean affine code.
+    A condition is provably constant if it evaluates to a literal (e.g. ``1 < 2``), or if it is a comparison or
+    its negation that the facts at the conditional decide (e.g. ``i == 0`` inside a loop over ``[2, N-1]``).
 
     Handles two shapes: a single-branch ``if`` (drop or replace with an empty
     branch depending on the truth value) and an ``if/else`` pair (drop the side
@@ -123,135 +117,30 @@ class LiftTrivialIf(ppl.Pass):
     def _trivially_true(self, code: CodeBlock, cfb: ConditionalBlock | None = None) -> bool:
         if self._trivial_cond_check(code, True):
             return True
-        return cfb is not None and self._range_verdict(code, cfb) == "true"
+        return cfb is not None and self.facts_verdict(code, cfb) is symbolic.Truth.TRUE
 
     def _trivially_false(self, code: CodeBlock, cfb: ConditionalBlock | None = None) -> bool:
         if self._trivial_cond_check(code, False):
             return True
-        return cfb is not None and self._range_verdict(code, cfb) == "false"
+        return cfb is not None and self.facts_verdict(code, cfb) is symbolic.Truth.FALSE
 
-    def _loop_iter_ranges(self, cfb: ConditionalBlock):
-        """The ``(loop_variable, start, end)`` iteration range of every
-        ``LoopRegion`` enclosing ``cfb``, innermost first. ``start`` / ``end`` are
-        the inclusive bounds under normal (no-break) termination."""
-        from dace.sdfg.state import LoopRegion
-        from dace.transformation.passes.analysis import loop_analysis
-
-        ranges = []
-        graph = cfb.parent_graph
-        seen = set()
-        while graph is not None and id(graph) not in seen:
-            seen.add(id(graph))
-            if isinstance(graph, LoopRegion) and graph.loop_variable:
-                start = loop_analysis.get_init_assignment(graph)
-                end = loop_analysis.get_loop_end(graph)
-                if start is not None and end is not None:
-                    ranges.append((graph.loop_variable, start, end))
-            graph = getattr(graph, "parent_graph", None)
-        return ranges
-
-    @staticmethod
-    def _cmp_verdict(opname: str, c, start, end) -> str:
-        """Whether ``i <opname> c`` is ``'true'`` / ``'false'`` for every ``i`` in
-        ``[start, end]``, or ``'unknown'`` when the bounds are too symbolic to
-        decide. ``c``, ``start`` and ``end`` are symbolic; a verdict is only
-        returned when the deciding difference reduces to a concrete number."""
-
-        def num(x):
-            s = symbolic.simplify(x)
-            return s if s.is_number else None
-
-        def pos(x):  # provably x > 0
-            n = num(x)
-            return n is not None and n > 0
-
-        def nonneg(x):  # provably x >= 0
-            n = num(x)
-            return n is not None and n >= 0
-
-        def single_point(x_lo, x_hi, target):  # provably start == end == target
-            return nonneg(x_hi - x_lo) and not pos(x_hi - x_lo) and num(x_lo - target) == 0
-
-        if opname == "Eq":  # i == c
-            if pos(start - c) or pos(c - end):
-                return "false"
-            if single_point(start, end, c):
-                return "true"
-        elif opname == "NotEq":  # i != c
-            if pos(start - c) or pos(c - end):
-                return "true"
-            if single_point(start, end, c):
-                return "false"
-        elif opname == "Lt":  # i < c
-            if pos(c - end):
-                return "true"
-            if nonneg(start - c):
-                return "false"
-        elif opname == "LtE":  # i <= c
-            if nonneg(c - end):
-                return "true"
-            if pos(start - c):
-                return "false"
-        elif opname == "Gt":  # i > c
-            if pos(start - c):
-                return "true"
-            if nonneg(c - end):
-                return "false"
-        elif opname == "GtE":  # i >= c
-            if nonneg(start - c):
-                return "true"
-            if pos(c - end):
-                return "false"
-        return "unknown"
-
-    def _range_verdict(self, code: CodeBlock, cfb: ConditionalBlock) -> str:
-        """Whether guard ``code`` is a tautology (``'true'``) or contradiction
-        (``'false'``) over an enclosing loop's iteration range, else ``'unknown'``.
-        Recognizes ``ivar <cmp> C`` / ``C <cmp> ivar`` (with a loop-invariant ``C``)
-        and ``not(<compare>)``, matching the compared variable to the enclosing
-        ``LoopRegion`` whose iterator it is."""
+    @classmethod
+    def facts_verdict(cls, code: CodeBlock, cfb: ConditionalBlock) -> symbolic.Truth:
+        """Whether a comparison guard (or its negation) holds under the facts at ``cfb``."""
         if code is None or code.language != dace.dtypes.Language.Python:
-            return "unknown"
-        ranges = self._loop_iter_ranges(cfb)
-        if not ranges:
-            return "unknown"
+            return symbolic.Truth.UNKNOWN
         try:
-            node = code.code[0]
-        except (AttributeError, IndexError, TypeError):
-            return "unknown"
-        if isinstance(node, ast.Expr):
-            node = node.value
-        negate = isinstance(node, ast.UnaryOp) and isinstance(node.op, ast.Not)
-        if negate:
-            node = node.operand
-        if not isinstance(node, ast.Compare) or len(node.ops) != 1:
-            return "unknown"
-        left, op, right = node.left, node.ops[0], node.comparators[0]
-        opname = type(op).__name__
-
-        def name_of(n):
-            return n.id if isinstance(n, ast.Name) else None
-
-        ivar_to_range = {iv: (s, e) for iv, s, e in ranges}
-        lname, rname = name_of(left), name_of(right)
-        if lname in ivar_to_range and rname not in ivar_to_range:
-            ivar, other = lname, right
-        elif rname in ivar_to_range and lname not in ivar_to_range:
-            ivar, other = rname, left
-            opname = {"Lt": "Gt", "LtE": "GtE", "Gt": "Lt", "GtE": "LtE"}.get(opname, opname)
-        else:
-            return "unknown"
-        try:
-            c = symbolic.pystr_to_symbolic(ast.unparse(other))
+            condition = symbolic.pystr_to_symbolic(code.as_string)
         except Exception:
-            return "unknown"
-        if symbolic.pystr_to_symbolic(ivar) in c.free_symbols:
-            return "unknown"  # C must be loop-invariant
-        start, end = ivar_to_range[ivar]
-        verdict = self._cmp_verdict(opname, c, start, end)
-        if negate and verdict != "unknown":
-            verdict = "false" if verdict == "true" else "true"
-        return verdict
+            return symbolic.Truth.UNKNOWN
+        negated = isinstance(condition, sympy.Not)
+        relation = symbolic.comparison_relation(condition.args[0] if negated else condition)
+        if relation is None:
+            return symbolic.Truth.UNKNOWN
+        truth = symbolic.ask(relation, SymbolResolver().facts_at(cfb))
+        if negated and truth is not symbolic.Truth.UNKNOWN:
+            return symbolic.Truth.FALSE if truth is symbolic.Truth.TRUE else symbolic.Truth.TRUE
+        return truth
 
     @staticmethod
     def _is_conjunction(expr) -> bool:

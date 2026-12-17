@@ -23,6 +23,7 @@ from dace import SDFG, SDFGState, dtypes, properties, subsets, symbolic, utils
 from dace import data as dt
 from dace.memlet import Memlet
 from dace.sdfg import dealias, is_devicelevel_gpu, nodes, propagation
+from dace.sdfg import utils as sdutils
 from dace.sdfg.graph import MultiConnectorEdge
 from dace.sdfg.replace import replace_properties_dict
 from dace.sdfg.state import LoopRegion
@@ -67,7 +68,7 @@ def tile_extent(max_elem: symbolic.SymbolicType, min_elem: symbolic.SymbolicType
     """Per-iteration extent of an inner-map range; a ``Min``-bounded tile yields its static width."""
     if isinstance(max_elem, sympy.Min):
         for arg in max_elem.args:
-            diff = symbolic.simplify(arg - min_elem)
+            diff = symbolic.simplify(arg - min_elem, symbolic.Facts.none())
             if diff.is_Integer and diff >= 0:
                 return diff + 1
     return max_elem + 1 - min_elem
@@ -436,9 +437,48 @@ def pass_out_through_nests(plan: LiftPlan) -> None:
         inner_name = outer_name
 
 
+def window_strides(
+    view: dt.Data, subset: subsets.Subset, old: list[symbolic.SymbolicType], new: list[symbolic.SymbolicType]
+) -> list[symbolic.SymbolicType] | None:
+    """The strides ``view`` takes when the array it views goes from strides ``old`` to ``new``, or ``None`` if it is
+    no plain window of that array. A window may drop the unit dimensions of ``subset``: a copy views
+    ``tmp[0, 0:NZ]`` as ``[NZ]``."""
+    strides = list(view.strides)
+    if strides == old:
+        return new
+    kept = [dim for dim, size in enumerate(subset.size()) if size != 1]
+    if len(kept) == len(strides) and strides == [old[dim] for dim in kept]:
+        return [new[dim] for dim in kept]
+    return None
+
+
+def restride_views(sdfg: SDFG, name: str, old: list[symbolic.SymbolicType], new: list[symbolic.SymbolicType]) -> None:
+    """Views of ``name`` in ``sdfg`` take the strides of their window in its new strides ``new``.
+
+    :raises NotImplementedError: A view reinterprets ``name`` beyond a window, so no stride change keeps it valid.
+    """
+    for state in sdfg.states():
+        for node in state.data_nodes():
+            view = sdfg.arrays[node.data]
+            if not isinstance(view, dt.View):
+                continue
+            viewed = sdutils.get_view_node(state, node)
+            if viewed is None or viewed.data != name:
+                continue
+            memlet = sdutils.get_view_edge(state, node).data
+            subset = memlet.subset if memlet.data == name else memlet.other_subset
+            if subset is None:
+                subset = subsets.Range.from_array(sdfg.arrays[name])
+            strides = window_strides(view, subset, old, new)
+            if strides is None:
+                raise NotImplementedError(f"Cannot lift '{name}': view '{node.data}' reinterprets it")
+            view.set_shape(view.shape, strides=strides, total_size=view.total_size)
+
+
 def restride_nests(sdfg: SDFG, name: str, old: list[symbolic.SymbolicType], new: list[symbolic.SymbolicType]) -> None:
     """Nests below that describe ``name`` with its own strides ``old`` take ``new``, so their window stays a plain
-    slice of the lifted array that ``dealias`` widens."""
+    slice of the lifted array that ``dealias`` widens. Views of it in each take their window's new strides."""
+    restride_views(sdfg, name, old, new)
     for state in sdfg.states():
         for node in state.nodes():
             if not isinstance(node, nodes.NestedSDFG):

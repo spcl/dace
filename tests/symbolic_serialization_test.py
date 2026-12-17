@@ -1,7 +1,6 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
 
 import json
-import threading
 
 import numpy as np
 import pytest
@@ -14,7 +13,7 @@ from dace.properties import DictProperty, ListProperty
 from dace.sdfg.infer_types import infer_connector_types
 
 
-def test_symbolic_serialization_roundtrip_preserves_metadata():
+def test_symbolic_serialization_roundtrip_preserves_constant_types():
     typed_sym = symbolic.symbol("test_sym", dtype=dace.uint64, nonnegative=True)
     expr = symbolic.SymExpr(
         typed_sym + symbolic.TypedConstant(np.int16(2)), typed_sym + symbolic.TypedConstant(np.int16(4))
@@ -30,8 +29,6 @@ def test_symbolic_serialization_roundtrip_preserves_metadata():
     restored_sym = next(iter(restored.expr.free_symbols))
     assert isinstance(restored_sym, symbolic.symbol)
     assert restored_sym.name == "test_sym"
-    assert restored_sym.dtype == dace.uint64
-    assert restored_sym.is_nonnegative
 
     constants = [atom for atom in restored.expr.atoms() if isinstance(atom, symbolic.TypedConstant)]
     assert len(constants) == 1
@@ -62,8 +59,7 @@ def test_range_json_roundtrip_uses_symbolic_deserializer():
 
     restored_sym = next(iter(end.free_symbols))
     assert isinstance(restored_sym, symbolic.symbol)
-    assert restored_sym.dtype == dace.uint64
-    assert restored_sym.is_nonnegative
+    assert restored_sym.name == "N"
 
     assert isinstance(step, symbolic.TypedConstant)
     assert step.dtype == dace.int16
@@ -90,18 +86,6 @@ def test_symbol_name_clash_roundtrip():
     restored_sym = next(iter(restored.free_symbols))
     assert isinstance(restored_sym, symbolic.symbol)
     assert restored_sym.name == "sin"
-    assert restored_sym.dtype == dace.uint64
-
-
-def test_complex_symbol_roundtrip_preserves_dtype():
-    expr = symbolic.symbol("c", dtype=dace.complex128)
-
-    restored = symbolic.deserialize_symbolic(symbolic.serialize_symbolic(expr))
-
-    restored_sym = next(iter(restored.free_symbols))
-    assert isinstance(restored_sym, symbolic.symbol)
-    assert restored_sym.name == "c"
-    assert restored_sym.dtype == dace.complex128
 
 
 @pytest.mark.parametrize("dtype", [dace.complex64, dace.complex128])
@@ -158,6 +142,13 @@ def test_sym2cpp_emits_float32_literals():
     assert "1.5f" in cpp_expr
 
 
+@pytest.mark.parametrize("rounding", [sympy.floor, sympy.ceiling])
+def test_compound_denominator_rounding(rounding):
+    """C's truncating int_floor/int_ceil cannot implement rounding with unknown operand signs."""
+    expr = rounding(symbolic.symbol("N") / (symbolic.symbol("M") + 1))
+    assert symbolic.sympy_intdiv_fix(expr) == expr
+
+
 def test_undefined_symbol_serialization_uses_dollar_prefix():
     undefined = symbolic.UndefinedSymbol()
 
@@ -168,66 +159,46 @@ def test_undefined_symbol_serialization_uses_dollar_prefix():
     assert isinstance(restored, symbolic.UndefinedSymbol)
 
 
-def test_symbol_assumption_roundtrip_preserves_bool_metadata():
-    serialized = "symbol($i, nonnegative=True)"
-
-    restored = symbolic.deserialize_symbolic(serialized)
-
-    assert symbolic.serialize_symbolic(restored) == serialized
-
-
-def test_same_name_symbols_with_different_dtypes_serialize_independently():
-    typed = symbolic.symbol("i", dtype=dace.int16)
-    default = symbolic.symbol("i")
-
-    assert symbolic.serialize_symbolic(typed) == "symbol($i, dtype=dace.int16)"
-    assert symbolic.serialize_symbolic(default) == "$i"
+def test_symbol_serializes_as_its_bare_name():
+    """Serialized symbols carry no dtype or assumptions."""
+    for sym in (symbolic.symbol("i"), symbolic.symbol("i", dtype=dace.int16), symbolic.symbol("i", positive=True)):
+        assert symbolic.serialize_symbolic(sym) == "$i"
+        assert symbolic.serialize_symbolic(sym + 1) == "1 + $i"
 
 
-def test_symbol_dtype_is_part_of_identity():
-    """SymPy's equality, hashing and constructor caches key on ``_hashable_content``. With the dtype left out of it,
-    an expression built around a default-typed symbol is handed back from the cache for the same-name symbol of
-    another dtype, so the typed expression silently loses its dtype."""
+def test_legacy_typed_symbol_loads_by_name():
+    """Legacy symbol declarations load; output keeps declarations in the symbol repository only."""
+    sdfg = dace.SDFG("legacy_typed_symbol")
+    sdfg.add_symbol("N", dace.int16)
+    sdfg.add_array("A", ["N + 1"], dace.float64)
+    sdfg.add_state(is_start_block=True)
+    saved = sdfg.to_json()
+    legacy = "1 + symbol($N, dtype=dace.int16, nonnegative=True)"
+    descriptor = saved["attributes"]["_arrays"]["A"]["attributes"]
+    descriptor["shape"] = [legacy]
+    descriptor["total_size"] = legacy
+    del saved["attributes"]["symbol_repo"]
+    saved["attributes"]["symbols"] = {"N": "int16"}
+
+    with pytest.warns(UserWarning, match="Unused properties: symbols"):
+        restored = dace.SDFG.from_json(saved)
+
+    assert restored.symbols == {"N": dace.int16}
+    assert restored.arrays["A"].shape == (symbolic.symbol("N") + 1,)
+    assert restored.to_json()["attributes"]["_arrays"]["A"]["attributes"]["shape"] == ["1 + $N"]
+
+
+def test_symbol_identity_is_its_name():
+    """Same-named symbols with different declarations are equal and round-trip as one symbol."""
     default = symbolic.symbol("dtype_alias_sym")
-    typed = symbolic.symbol("dtype_alias_sym", dtype=dace.int64)
+    typed = symbolic.symbol("dtype_alias_sym", dtype=dace.int64, positive=True)
 
-    assert default != typed
-    assert hash(default) != hash(typed)
-    assert default == symbolic.symbol("dtype_alias_sym")
-    assert typed == symbolic.symbol("dtype_alias_sym", dtype=dace.int64)
-
-    # Prime SymPy's constructor caches with the default-typed symbol first
-    default_expr = default + 2
-    typed_expr = typed + 2
-    assert default_expr != typed_expr
-    assert [s.dtype for s in typed_expr.free_symbols] == [dace.int64]
-
-    serialized = symbolic.serialize_symbolic(typed_expr)
-    assert serialized == "2 + symbol($dtype_alias_sym, dtype=dace.int64)"
-    restored = symbolic.deserialize_symbolic(serialized)
-    assert [s.dtype for s in restored.free_symbols] == [dace.int64]
-
-    # Substitution remains name-based across dtypes
-    assert typed_expr.subs(default, 3) == 5
-
-
-def test_typed_symbol_deserialization_does_not_strip_dtype():
-    # Input may not be in canonical order, but dtype must survive a round-trip
-    original = "2*(1 + symbol($M, dtype=dace.int16))*symbol($M, dtype=dace.int16)"
-    restored = symbolic.deserialize_symbolic(original)
-    reserialized = symbolic.serialize_symbolic(restored)
-
-    # Dtype still appears in the output
-    assert "symbol($M, dtype=dace.int16)" in reserialized
-
-    # The round-trip is now a fixed point (deterministic)
-    assert symbolic.serialize_symbolic(symbolic.deserialize_symbolic(reserialized)) == reserialized
-
-    # Also verify the symbol object itself has the correct dtype
-    from dace import int16
-
-    syms = {s.name: s for s in restored.free_symbols}
-    assert "M" in syms and syms["M"].dtype == int16
+    assert default == typed
+    assert hash(default) == hash(typed)
+    assert typed - default == 0
+    assert symbolic.pystr_to_symbolic("dtype_alias_sym") == typed
+    assert symbolic.serialize_symbolic(typed + 2) == "2 + $dtype_alias_sym"
+    assert symbolic.deserialize_symbolic(symbolic.serialize_symbolic(typed + 2)) == default + 2
 
 
 def test_rational_addition_roundtrip_preserves_serialization():
@@ -242,23 +213,14 @@ def test_pystr_to_symbolic_preserves_typed_symbols():
     # Prime the parser cache with an equal untyped SymPy expression.
     cache_seed_expr = symbolic.deserialize_symbolic("-1 + $N")
     cache_seed_restored = symbolic.pystr_to_symbolic(cache_seed_expr)
-    typed_expr = symbolic.deserialize_symbolic("-1 + symbol($N, dtype=dace.int16)")
+    typed_expr = symbolic.symbol("N", dtype=dace.int16) - 1
 
     typed_restored = symbolic.pystr_to_symbolic(typed_expr)
 
     assert cache_seed_restored is cache_seed_expr
     assert symbolic.serialize_symbolic(cache_seed_restored) == "-1 + $N"
     assert typed_restored is typed_expr
-    assert symbolic.serialize_symbolic(typed_restored) == "-1 + symbol($N, dtype=dace.int16)"
-
-
-def test_power_deserialization_preserves_typed_symbols_after_plain_power():
-    plain_power = symbolic.deserialize_symbolic("$N**2")
-
-    typed_power = symbolic.deserialize_symbolic("symbol($N, dtype=dace.int16)**2")
-
-    assert symbolic.serialize_symbolic(plain_power) == "$N**2"
-    assert symbolic.serialize_symbolic(typed_power) == "symbol($N, dtype=dace.int16)**2"
+    assert symbolic.serialize_symbolic(typed_restored) == "-1 + $N"
 
 
 @pytest.mark.parametrize("simplify", [None, False])
@@ -280,13 +242,13 @@ def test_pystr_to_symbolic_simplifies_basic_when_requested():
     assert len(restored.args) == 2
 
 
-def test_range_json_roundtrip_preserves_typed_symbol_minus_one():
+def test_range_json_roundtrip_preserves_symbol_minus_one():
     json_range = {
         "type": "Range",
         "ranges": [
             {
                 "start": "0",
-                "end": "-1 + symbol($N, dtype=dace.int16)",
+                "end": "-1 + $N",
                 "step": "1",
                 "tile": "1",
             }
@@ -296,14 +258,15 @@ def test_range_json_roundtrip_preserves_typed_symbol_minus_one():
     rng = subsets.Range.from_json(json_range, {"version": dace.__version__})
 
     assert symbolic.serialize_symbolic(rng.ranges[0][0]) == "0"
-    assert symbolic.serialize_symbolic(rng.ranges[0][1]) == "-1 + symbol($N, dtype=dace.int16)"
+    assert symbolic.serialize_symbolic(rng.ranges[0][1]) == "-1 + $N"
     assert symbolic.serialize_symbolic(rng.ranges[0][2]) == "1"
     assert symbolic.serialize_symbolic(rng.tile_sizes[0]) == "1"
 
 
 def test_scalar_memlet_connector_type_after_symbolic_range_roundtrip():
-    i = symbolic.symbol("i", dtype=dace.int64)
-    stencil_i = symbolic.symbol("stencil_i", dtype=dace.int64)
+    # Restored symbols have the default dtype
+    i = symbolic.symbol("i")
+    stencil_i = symbolic.symbol("stencil_i")
     start = 2 * i - 2 * stencil_i + 1
     rng = subsets.Range([(start, start, 1)])
     restored = subsets.Range.from_json(rng.to_json(), {"version": dace.__version__})
@@ -482,76 +445,6 @@ def test_legacy_complex_form_normalizes_to_canonical_suffix(input_form, canonica
     assert first == second
 
 
-def test_serialization_symbol_dtypes_isolation_multi_thread():
-    first_thread_waits_to_enter_context = threading.Event()
-    first_thread_has_entered_context = threading.Event()
-    second_thread_has_entered_context = threading.Event()
-    first_thread_has_serialized = threading.Event()
-    second_thread_has_serialized = threading.Event()
-    failures = []
-    lock = threading.Lock()
-
-    def worker(
-        native_dtype,
-        override_dtype,
-        wait_to_enter_context,
-        sig_entered_context,
-        do_serialize,
-        sig_serialize,
-        do_non_scoped_serialize,
-    ):
-        try:
-            sym = symbolic.symbol("N", dtype=native_dtype)
-            assert wait_to_enter_context.wait(timeout=10)
-            with symbolic.serialization_symbol_dtypes({"N": override_dtype}):
-                sig_entered_context.set()
-                assert do_serialize.wait(timeout=10)
-                assert symbolic.serialize_symbolic(sym) == f"symbol($N, dtype=dace.{override_dtype.to_string()})"
-                sig_serialize.set()
-            assert do_non_scoped_serialize.wait(timeout=10)
-            assert symbolic.serialize_symbolic(sym) == f"symbol($N, dtype=dace.{native_dtype.to_string()})"
-        except BaseException as ex:
-            with lock:
-                failures.append(ex)
-
-    thread1 = threading.Thread(
-        target=worker,
-        args=(
-            dace.int64,  # native_dtype
-            dace.int16,  # override_dtype
-            first_thread_waits_to_enter_context,  # wait_to_enter_context
-            first_thread_has_entered_context,  # sig_entered_context
-            second_thread_has_entered_context,  # do_serializing
-            first_thread_has_serialized,  # sig_serialize
-            second_thread_has_serialized,  # do_non_scoped_serialize
-        ),
-    )
-    thread2 = threading.Thread(
-        target=worker,
-        args=(
-            dace.uint64,  # native_dtype
-            dace.uint32,  # override_dtype
-            first_thread_has_entered_context,  # wait_to_enter_context
-            second_thread_has_entered_context,  # sig_entered_context
-            first_thread_has_serialized,  # do_serialize
-            second_thread_has_serialized,  # sig_serialize
-            second_thread_has_serialized,  # do_non_scoped_serialize
-        ),
-    )
-
-    thread1.start()
-    thread2.start()
-
-    # To set it in motion we must allow the first thread to enter the context.
-    first_thread_waits_to_enter_context.set()
-
-    thread1.join()
-    thread2.join()
-
-    if failures:
-        raise failures[0]
-
-
 def _roundtrip(expr):
     """Return (first serialization, serialization after one parse round-trip)."""
     s1 = symbolic.serialize_symbolic(expr)
@@ -677,22 +570,12 @@ def test_add_order_independent_of_arg_order():
     )
 
 
-def test_integer_symbol_assumptions_preserved():
-    """No extra explicit assumptions (e.g. commutative) may leak in on reparse."""
+def test_reparsed_symbols_carry_no_extra_assumptions():
+    """A reparsed symbol is only assumed real."""
     expr = _max_of_integers()
-    # FIX: Use deserialize_symbolic instead of pystr_to_symbolic
     reparsed = symbolic.deserialize_symbolic(symbolic.serialize_symbolic(expr))
     assert sympy.srepr(reparsed) == sympy.srepr(expr)
-    assert all(s.is_integer for s in reparsed.free_symbols)
-
-
-def test_int64_symbol_dtype_preserved():
-    k = symbolic.symbol("k", dace.int64)
-    # FIX: Use deserialize_symbolic instead of pystr_to_symbolic
-    reparsed = symbolic.deserialize_symbolic(symbolic.serialize_symbolic(k))
-    (rk,) = reparsed.free_symbols
-    assert rk.name == "k"
-    assert rk.dtype == dace.int64
+    assert all(s.assumptions0 == symbolic.symbol(s.name).assumptions0 for s in reparsed.free_symbols)
 
 
 def test_sdfg_json_roundtrip_is_fixed_point():
@@ -748,18 +631,18 @@ def test_operator_derived_function_roundtrip_preserves_class_identity(expr_str):
 
 def test_ceiling_of_roundtripped_floor_division_simplifies():
     """The symbolic expression: ``ceiling(__int_floor(a, b) - c)`` must collapse
-    back to ``__int_floor(a, b) - c`` after a serialize/deserialize round-trip,
-    because the round-tripped ``__int_floor`` still carries ``is_integer=True``
-    and sympy's ``ceiling._eval`` returns a known-integer argument unchanged."""
+    back to ``__int_floor(a, b) - c`` after a serialize/deserialize round-trip:
+    the round-tripped ``__int_floor`` is still integer, and ``c`` is an integer
+    by the facts the expression is simplified under."""
     # ``symbol // 2`` is SymPy's ``floor`` (only ``SymExpr`` defines ``__floordiv__``), which is
     # integer on its own; the operator class only appears when the expression is parsed.
     expr = symbolic.pystr_to_symbolic("upper_i // 2 - lower_i")
     assert any(type(f).__name__ == "__int_floor" for f in expr.atoms(sympy.Function))
 
     restored = symbolic.deserialize_symbolic(symbolic.serialize_symbolic(expr))
-    ceiling_of_restored = sympy.ceiling(restored)
+    integers = symbolic.Facts((), frozenset({"upper_i", "lower_i"}))
 
-    assert ceiling_of_restored == restored
+    assert symbolic.simplify(sympy.ceiling(restored), integers) == restored
 
 
 def test_stored_ceiling_in_map_bound_lowers_to_an_integer_expression():

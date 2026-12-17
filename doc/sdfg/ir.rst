@@ -278,6 +278,24 @@ Symbols that are defined outside a state can also be given to an SDFG as paramet
 have symbolic sizes. We say that a symbol that does not have a defined value is a *free symbol*. The free symbols of an
 SDFG have to be added to the symbol store (``sdfg.symbols``) using :func:`~dace.sdfg.sdfg.SDFG.add_symbol`.
 
+Each SDFG keeps the type and the facts of its symbols in its symbol repository (``sdfg.symbol_repo``). A symbol is a
+name, and its facts belong to the SDFG. Sign predicates are declared with
+``sdfg.add_symbol("N", dace.int64, predicates=frozenset({dace.symbolic.Predicate.POSITIVE}))`` and relations between
+symbols with :func:`~dace.sdfg.sdfg.SDFG.add_symbol_relation`. :func:`~dace.sdfg.sdfg.SDFG.facts` returns what
+transformations may assume, and :func:`dace.symbolic.ask` decides a relation as true, false or unknown under those facts.
+The compiled program checks the declared facts of its parameters on entry and raises ``ValueError`` if a call breaks one.
+
+Free parameters whose signs are not declared are no longer assumed positive. Main's global
+``optimizer.symbolic_positive`` configuration guessed a sign for every symbol; dropping it fixes incorrect
+simplifications of programs with negative or unknown-sign parameters, rather than removing a fact a program stated.
+To recover the simplifications main allowed, declare the facts instead: sign predicates in symbol declarations,
+:func:`~dace.sdfg.sdfg.SDFG.set_symbol_assumptions`, or :func:`~dace.sdfg.sdfg.SDFG.add_symbol_relation`. Such
+declarations are checked on program entry. Declarations are recorded for symbols explicitly added with
+:func:`~dace.sdfg.sdfg.SDFG.add_symbol`; shape expressions may reuse cached instances of same-named symbols, so the
+declarations of their symbol objects are not trusted.
+:class:`~dace.transformation.passes.loop_local_memory_reduction.LoopLocalMemoryReduction` retains
+``assume_positive_symbols`` as a pass-scoped override for its applicability proofs; it declares no fact on the SDFG.
+
 DaCe also provides a special kind of symbol called :class:`~dace.symbolic.UndefinedSymbol` that represents values which are
 undefined and deferred to runtime. This allows symbolic analysis to continue even when some data container dimensions
 or other symbolic values cannot be determined at analysis time.

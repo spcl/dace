@@ -1126,19 +1126,21 @@ class Structure(Data):
                 fields_and_types[k] = v
             elif isinstance(v, (sp.Basic, symbolic.SymExpr)):
                 symbols |= v.free_symbols
-                fields_and_types[k] = symbolic.symtype(v)
+                # Types a symbol object by its declaration
+                fields_and_types[k] = v.declaration.dtype if isinstance(v, symbolic.symbol) else symbolic.symtype(v, {})
             elif isinstance(v, (int, np.integer)):
                 fields_and_types[k] = dtypes.typeclass(type(v))
             else:
                 raise TypeError(f"Attribute {k}'s value {v} has unsupported type: {type(v)}")
 
         # NOTE: We will not store symbols in the dtype for now, but leaving it as a comment to investigate later.
-        # NOTE: See discussion about data/object symbols.
+        # NOTE: See discussion about data/object symbols. Names identify symbols; dtype and assumptions live in the
+        # SDFG's registry, so a symbol object only carries its declaration.
         # for s in symbols:
         #     if str(s) in fields_and_types:
         #         continue
-        #     if hasattr(s, "dtype"):
-        #         fields_and_types[str(s)] = s.dtype
+        #     if hasattr(s, "declaration"):
+        #         fields_and_types[str(s)] = s.declaration.dtype
         #     else:
         #         fields_and_types[str(s)] = dtypes.int32
 

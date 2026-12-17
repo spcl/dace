@@ -17,6 +17,7 @@ from dace.sdfg import utils as sdutil
 from dace.sdfg.graph import MultiConnectorEdge, SubgraphView
 from dace.sdfg.replace import rename_clashing_tasklet_connectors
 from dace.sdfg.state import LoopRegion
+from dace.sdfg.symbol_repo import inherit_parameter_facts, move_scopes, runs_on_every_call
 from dace.transformation import helpers, transformation
 
 
@@ -393,6 +394,8 @@ class InlineSDFG(transformation.SingleStateTransformation):
     def apply(self, state: SDFGState, sdfg: SDFG):
         nsdfg_node = self.nested_sdfg
         nsdfg: SDFG = nsdfg_node.sdfg
+        # Taken before inlining moves the node: only facts of a call that always runs reach the entry check
+        unconditional = runs_on_every_call(state, nsdfg_node, sdfg)
 
         nstate: SDFGState = nsdfg.nodes()[0]
 
@@ -667,6 +670,9 @@ class InlineSDFG(transformation.SingleStateTransformation):
         state.add_nodes_from(subgraph.nodes())
         for edge in subgraph.edges():
             state.add_edge(edge.src, edge.src_conn, edge.dst, edge.dst_conn, Memlet.from_memlet(edge.data))
+        move_scopes(nsdfg, sdfg)
+        if unconditional:
+            inherit_parameter_facts(nsdfg, sdfg)
 
         #######################################################
         # Reconnect inlined SDFG
@@ -1354,10 +1360,14 @@ class NestSDFG(transformation.MultiStateTransformation):
         defined_syms |= set(nested_sdfg.constants.keys())
 
         for s in defined_syms:
-            type = outer_sdfg.symbols.pop(s, None)
+            type = outer_sdfg.symbols.get(s)
             if type is not None:
+                outer_sdfg.remove_symbol(s)
                 # update or add the symbol in the nested sdfg
-                nested_sdfg.symbols[s] = type
+                if s in nested_sdfg.symbols:
+                    nested_sdfg.set_symbol_type(s, type)
+                else:
+                    nested_sdfg.add_symbol(s, type)
 
         # Add the nested SDFG to the parent state and connect it
         nested_node = outer_state.add_nested_sdfg(nested_sdfg, set(inputs.values()), set(outputs.values()))
