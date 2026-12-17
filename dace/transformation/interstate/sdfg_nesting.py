@@ -25,21 +25,33 @@ from dace.transformation.interstate.multistate_inline import disambiguate_code_c
 from dace.utils import find_new_name
 
 
-def remove_emptied_map_scopes(state: SDFGState, entry: nodes.Node | None) -> None:
+def remove_emptied_map_scopes(state: SDFGState, entry: nodes.Node | None, exit_node: nodes.Node | None) -> None:
     """Remove ``entry``'s map, then each enclosing map, while nothing lies between its entry and its exit.
 
     Inlining a node-less nested SDFG out of nested maps leaves such a scope. With no path from the entry to the
     exit every later scope walk fails, so the scope dict cannot be used here: the exit is matched by its map and
-    the enclosing entry is read off the incoming edges.
+    the enclosing entry is read off the incoming edges. Edge-path cleanup may already have dropped the entry of
+    an emptied scope; its exit then has to go too. When the entry still has content but the nested node was the
+    sole feeder of its exit, an empty entry-to-exit edge restores the path instead of dropping the scope.
     """
     while isinstance(entry, nodes.MapEntry) and entry in state.nodes() and state.out_degree(entry) == 0:
-        exit_node = next(node for node in state.nodes() if isinstance(node, nodes.MapExit) and node.map is entry.map)
+        exit_node = exit_node if exit_node is not None and exit_node in state.nodes() else None
+        if exit_node is None:
+            exit_node = next(
+                node for node in state.nodes() if isinstance(node, nodes.MapExit) and node.map is entry.map
+            )
         if state.in_degree(exit_node) != 0:
             return
         parent = next((edge.src for edge in state.in_edges(entry) if isinstance(edge.src, nodes.MapEntry)), None)
         state.remove_node(entry)
         state.remove_node(exit_node)
         entry = parent
+        exit_node = None
+    if exit_node is not None and exit_node in state.nodes():
+        if entry not in state.nodes() and state.in_degree(exit_node) == 0:
+            state.remove_node(exit_node)
+        elif state.in_degree(exit_node) == 0 and not state.edges_between(entry, exit_node):
+            state.add_nedge(entry, exit_node, Memlet())
 
 
 def _is_view_of(state: SDFGState, node: nodes.Node, viewed: nodes.AccessNode) -> bool:
@@ -1156,7 +1168,7 @@ class InlineSDFG(transformation.SingleStateTransformation):
         # Remove nested SDFG node
         state.remove_node(nsdfg_node)
         # A node-less body leaves its enclosing maps with nothing between entry and exit
-        remove_emptied_map_scopes(state, nsdfg_scope_entry)
+        remove_emptied_map_scopes(state, nsdfg_scope_entry, nsdfg_scope_exit)
 
         # Remove newly-generated isolated nodes if exist
         for dnode in state.data_nodes():

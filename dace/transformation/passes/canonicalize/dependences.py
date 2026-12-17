@@ -11,6 +11,7 @@ answers of ONE dependence analysis over a body or a pair of scopes.
 import enum
 import functools
 import math
+from collections.abc import Set as AbstractSet
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
@@ -909,6 +910,20 @@ def expanded_subset(subset: subsets.Range, slot: Any) -> subsets.Range:
     return subsets.Range([(expr, expr, 1), *subset.ndrange()])
 
 
+def nested_loop_carried_buffers(loop: LoopRegion, names: AbstractSet[str]) -> set[str]:
+    """Buffers in ``names`` that a loop nested in ``loop`` writes, and so carries across its own iterations."""
+    carried: set[str] = set()
+    for nested in loop.all_control_flow_regions(recursive=True):
+        if nested is loop or not isinstance(nested, LoopRegion):
+            continue
+        for state in nested.states():
+            for node in state.data_nodes():
+                if isinstance(node, nodes.AccessNode) and node.data in names:
+                    if any(e.data is not None and not e.data.is_empty() for e in state.in_edges(node)):
+                        carried.add(node.data)
+    return carried
+
+
 def expansion_candidates(
     loop: LoopRegion, statements: list[Statement], session: "ProbeSession"
 ) -> tuple[list[str], Any] | None:
@@ -929,7 +944,9 @@ def expansion_candidates(
     transients = {name for name in shared & accumulated if sdfg.arrays[name].transient}
     if not transients or session.verdict(loop).accepted:
         return None
-    return iteration_private_buffers(sdfg, loop, shared)
+    # A buffer a nested loop writes carries that loop's iterations. Giving it one slot per OUTER iteration hides the
+    # carry from the nested loop's own lifting: its writes become growing prefixes, which no parallel proof accepts.
+    return iteration_private_buffers(sdfg, loop, shared - nested_loop_carried_buffers(loop, transients))
 
 
 def output_merged_components(
