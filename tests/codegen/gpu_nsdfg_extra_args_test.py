@@ -13,7 +13,7 @@ import re
 
 import dace
 
-N = dace.symbol("N")
+N = dace.symbol("N", positive=True)
 _SYMBOLS = {"N": "N", "i": "i"}
 
 
