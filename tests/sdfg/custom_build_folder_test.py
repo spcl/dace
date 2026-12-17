@@ -32,12 +32,18 @@ def unlaunched(monkeypatch):
 
 
 def test_default_build_folder(unlaunched):
-    """Tests if the `default_build_folder` configuration key is respected."""
+    """Tests if the `default_build_folder` configuration key is respected.
+
+    Pin every key that shapes the folder in one isolation block, so an exported
+    ``DACE_default_build_folder`` (or any other ambient ``DACE_*`` value) cannot
+    decide where this test builds: the whole block is restored on exit.
+    """
     with tempfile.TemporaryDirectory() as tmpdir:
-        with (
-            dace.config.set_temporary("default_build_folder", value=tmpdir),
-            dace.config.set_temporary("cache", value="single"),
-        ):
+        with dace.config.temporary_config():
+            dace.config.Config.set("default_build_folder", value=tmpdir)
+            dace.config.Config.set("cache", value="single")
+            dace.config.Config.set("cache_distaware", value=False)
+
             # Ensure build folder matches
             sdfg = customprog.to_sdfg()
             assert str(sdfg.build_folder).startswith(tmpdir)
