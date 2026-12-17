@@ -171,6 +171,55 @@ def test_a_loop_whose_only_reader_copies_the_published_global_keeps_the_barrier(
     assert any(isinstance(n, Sync) for n, _ in sdfg.all_nodes_recursive())
 
 
+def lanes_in_nested_sdfg_writing(name: str) -> tuple[dace.SDFG, dace.SDFGState, dace.nodes.NestedSDFG]:
+    """A kernel state whose nested SDFG holds a top-level thread-block map writing ``g``, which the outer SDFG
+    names ``go``: the kernel's own SDFG sees the array under another name."""
+    sdfg = dace.SDFG(name)
+    sdfg.add_array("go", [32], dace.float64, dace.StorageType.GPU_Global)
+    sdfg.add_array("h", [32], dace.float64, dace.StorageType.GPU_Global)
+    inner = dace.SDFG(f"{name}_lanes")
+    inner.add_array("g", [32], dace.float64, dace.StorageType.GPU_Global)
+    body = inner.add_state("body", is_start_block=True)
+    tentry, texit = body.add_map("lanes", {"t": "0:32"}, schedule=dace.ScheduleType.GPU_ThreadBlock)
+    w = body.add_tasklet("w", {}, {"_o"}, "_o = t")
+    body.add_nedge(tentry, w, dace.Memlet())
+    body.add_memlet_path(w, texit, body.add_write("g"), src_conn="_o", memlet=dace.Memlet("g[t]"))
+    state = sdfg.add_state()
+    nested = state.add_nested_sdfg(inner, {}, {"g"}, symbol_mapping={})
+    return sdfg, state, nested
+
+
+def test_a_reader_after_the_nested_sdfg_keeps_the_barrier():
+    # Reproducer: the writer sits at the top of a nested SDFG and a later node of the kernel reads the array under
+    # its outer name, so another lane reads before every lane has written
+    sdfg, state, nested = lanes_in_nested_sdfg_writing("reader_after_nested")
+    kentry, kexit = state.add_map("kernel", {"b": "0:1"}, schedule=dace.ScheduleType.GPU_Device)
+    go = state.add_access("go")
+    r = state.add_tasklet("r", {"_i"}, {"_o"}, "_o = _i")
+    state.add_nedge(kentry, nested, dace.Memlet())
+    state.add_edge(nested, "g", go, None, dace.Memlet("go[0:32]"))
+    state.add_edge(go, None, r, "_i", dace.Memlet("go[31]"))
+    state.add_memlet_path(r, kexit, state.add_write("h"), src_conn="_o", memlet=dace.Memlet("h[0]"))
+    DefaultSharedMemorySync().apply_pass(sdfg, {})
+    assert any(isinstance(n, Sync) for n, _ in sdfg.all_nodes_recursive())
+
+
+def test_a_reader_in_an_outer_sequential_map_keeps_the_barrier():
+    # Reproducer: the writer's nested SDFG runs in a sequential map of the outer SDFG, whose other work reads the
+    # array under its outer name, so the next step may overwrite it while lanes still read it
+    sdfg, state, nested = lanes_in_nested_sdfg_writing("reader_in_outer_loop")
+    kentry, kexit = state.add_map("kernel", {"b": "0:1"}, schedule=dace.ScheduleType.GPU_Device)
+    sentry, sexit = state.add_map("steps", {"i": "0:4"}, schedule=dace.ScheduleType.Sequential)
+    r = state.add_tasklet("r", {"_i"}, {"_o"}, "_o = _i")
+    state.add_nedge(kentry, sentry, dace.Memlet())
+    state.add_nedge(sentry, nested, dace.Memlet())
+    state.add_memlet_path(state.add_read("go"), kentry, sentry, r, dst_conn="_i", memlet=dace.Memlet("go[31]"))
+    state.add_memlet_path(nested, sexit, kexit, state.add_write("go"), src_conn="g", memlet=dace.Memlet("go[0:32]"))
+    state.add_memlet_path(r, sexit, kexit, state.add_write("h"), src_conn="_o", memlet=dace.Memlet("h[i]"))
+    DefaultSharedMemorySync().apply_pass(sdfg, {})
+    assert any(isinstance(n, Sync) for n, _ in sdfg.all_nodes_recursive())
+
+
 def _kernel_writing_shared(name: str, inputs: set, outputs: set, out_conn: str) -> tuple[dace.SDFG, dace.SDFGState]:
     """A kernel whose tasklet (with the given connectors) writes shared memory ``s`` read by a later tasklet."""
     sdfg = dace.SDFG(name)
@@ -224,6 +273,8 @@ if __name__ == "__main__":
     test_a_thread_block_map_writing_global_memory_nothing_reads_gets_no_barrier()
     test_a_thread_block_map_in_a_loop_writing_an_unread_global_gets_no_barrier()
     test_a_loop_whose_only_reader_copies_the_published_global_keeps_the_barrier()
+    test_a_reader_after_the_nested_sdfg_keeps_the_barrier()
+    test_a_reader_in_an_outer_sequential_map_keeps_the_barrier()
     test_writes_to_smem_inside_loopregion_absent()
     test_is_shared_memory_write_predicate()
     test_plain_collaborative_write_is_synchronized()
