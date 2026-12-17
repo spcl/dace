@@ -5,6 +5,7 @@ import pathlib
 import re
 from typing import Any
 
+import networkx as nx
 import numpy as np
 
 import dace
@@ -18,9 +19,16 @@ from dace.codegen.target import TargetCodeGenerator
 from dace.sdfg import SDFG, SDFGState, nodes, utils
 from dace.sdfg import scope as sdscope
 from dace.sdfg.analysis import cfg as cfg_analysis
-from dace.sdfg.state import AbstractControlFlowRegion, ControlFlowBlock, ControlFlowRegion, LoopRegion, SymbolResolver
+from dace.sdfg.state import (
+    AbstractControlFlowRegion,
+    ConditionalBlock,
+    ControlFlowBlock,
+    ControlFlowRegion,
+    LoopRegion,
+    SymbolResolver,
+)
 from dace.sdfg.type_inference import infer_expr_type
-from dace.transformation.passes.analysis import StateReachability, loop_analysis
+from dace.transformation.passes.analysis import loop_analysis
 
 
 def _get_or_eval_sdfg_first_arg(func, sdfg):
@@ -678,11 +686,9 @@ DACE_EXPORTED void __dace_set_external_memory_{storage.name}({mangle_dace_state_
         # Gather shared transients, free symbols, and first/last appearance
         shared_transients = {}
         fsyms = {}
-        reachability = StateReachability().apply_pass(top_sdfg, {})
         access_instances: dict[int, dict[str, list[tuple[SDFGState, nodes.AccessNode]]]] = {}
-        # Per SDFG cfg_id, built on first need
-        dominance: dict[int, tuple[DominatorTree, DominatorTree]] = {}
         code_instances: dict[int, dict[str, list[tuple[SDFGState, nodes.Node]]]] = {}
+        dom_cache: dict[ControlFlowRegion, tuple[DominatorTree, DominatorTree, object]] = {}
         for sdfg in top_sdfg.all_sdfgs_recursive():
             shared_transients[sdfg.cfg_id] = sdfg.shared_transients(check_toplevel=False, include_nested_data=True)
             fsyms[sdfg.cfg_id] = self.symbols_and_constants(sdfg)
@@ -948,27 +954,25 @@ DACE_EXPORTED void __dace_set_external_memory_{storage.name}({mangle_dace_state_
                         self.where_allocated[(sdfg, name)] = cursdfg
                         continue
 
-                    if any(inst not in reachability[sdfg.cfg_id][first_state_instance] for inst in instances):
-                        if sdfg.cfg_id not in dominance:
-                            dominance[sdfg.cfg_id] = dominator_trees(sdfg)
-                        first_state_instance, last_state_instance = _get_dominator_and_postdominator(
-                            instances, *dominance[sdfg.cfg_id]
+                    access_states = {state for state, _ in instances}
+                    first_block, last_block = paired_allocation_blocks(
+                        [state for state, _ in instances], dom_cache=dom_cache
+                    )
+                    if first_block is first_state_instance:
+                        self.to_allocate[curscope].append(
+                            (sdfg, first_state_instance, first_node_instance, True, False, False)
                         )
+                    else:
                         # Declare in SDFG scope
                         # NOTE: Even if we declare the data at a common dominator, we keep the first and last node
                         # instances. This is especially needed for Views which require both the SDFGState and the
                         # AccessNode.
                         self.to_allocate[curscope].append((sdfg, None, nodes.AccessNode(name), True, False, False))
-                    else:
-                        self.to_allocate[curscope].append(
-                            (sdfg, first_state_instance, first_node_instance, True, False, False)
-                        )
 
-                    curscope = allocation_block(first_state_instance, desc, {state for state, _ in instances})
-                    self.to_allocate[curscope].append(
-                        (sdfg, first_state_instance, first_node_instance, False, True, False)
-                    )
-                    curscope = last_state_instance
+                    curscope = allocation_block(first_block, desc, access_states)
+                    alloc_state = curscope if isinstance(curscope, SDFGState) else first_state_instance
+                    self.to_allocate[curscope].append((sdfg, alloc_state, first_node_instance, False, True, False))
+                    curscope = last_block
                     # A control flow region has no state to dispatch the deallocation through
                     dealloc_state = curscope if isinstance(curscope, SDFGState) else instances[-1][0]
                     self.to_allocate[curscope].append((sdfg, dealloc_state, last_node_instance, False, False, True))
@@ -1340,37 +1344,112 @@ class DominatorTree:
         return self.entry[a] <= self.entry[b] and self.exit[b] <= self.exit[a]
 
 
-def dominator_trees(sdfg: SDFG) -> tuple[DominatorTree, DominatorTree]:
-    """The dominator and post-dominator trees of the blocks of ``sdfg``, across its control flow regions."""
-    idom: dict[ControlFlowBlock, ControlFlowBlock] = {}
-    ipostdom: dict[ControlFlowBlock, ControlFlowBlock] = {}
-    utils.get_control_flow_block_dominators(sdfg, idom, None, ipostdom, None)
-    return DominatorTree(idom), DominatorTree(ipostdom)
+def common_dominator(tree: DominatorTree, blocks) -> Any:
+    """The nearest block that dominates every one of ``blocks`` in ``tree``."""
+    cur = blocks[0]
+    while any(not tree.dominates(cur, block) for block in blocks):
+        cur = tree.immediate[cur]
+    return cur
 
 
-def _get_dominator_and_postdominator(
-    accesses: list[tuple[SDFGState, nodes.AccessNode]], dom: DominatorTree, postdom: DominatorTree
-):
+def region_dominators(
+    region: ControlFlowRegion,
+    dom_cache: dict[ControlFlowRegion, tuple[DominatorTree, DominatorTree, object]] | None = None,
+) -> tuple[DominatorTree, DominatorTree, object]:
+    """The dominator and post-dominator trees of ``region``'s own blocks, and the exit node its sinks lead to."""
+    if dom_cache is not None and region in dom_cache:
+        return dom_cache[region]
+    exit_node = object()
+    graph = nx.DiGraph()
+    graph.add_nodes_from(region.nodes())
+    graph.add_edges_from((edge.src, edge.dst) for edge in region.edges())
+    graph.add_edges_from((sink, exit_node) for sink in region.sink_nodes())
+    result = (
+        DominatorTree(utils.immediate_dominators(graph, region.start_block)),
+        DominatorTree(utils.immediate_dominators(graph.reverse(), exit_node)),
+        exit_node,
+    )
+    if dom_cache is not None:
+        dom_cache[region] = result
+    return result
+
+
+def paired_blocks_in(
+    region: ControlFlowRegion,
+    blocks: list[ControlFlowBlock],
+    dom_cache: dict[ControlFlowRegion, tuple[DominatorTree, DominatorTree, object]] | None = None,
+) -> tuple | None:
+    """Blocks ``(first, last)`` of ``region`` where ``first`` dominates and ``last`` post-dominates ``blocks`` and
+    each other in ``region``'s own graph, or ``None`` when no block of ``region`` post-dominates them."""
+    dom, postdom, exit_node = region_dominators(region, dom_cache)
+    if any(block not in dom.immediate or block not in postdom.immediate for block in blocks):
+        return None
+    first, last = common_dominator(dom, blocks), common_dominator(postdom, blocks)
+    while True:
+        new_first = common_dominator(dom, [*blocks, last]) if last is not exit_node else first
+        new_last = common_dominator(postdom, [*blocks, new_first])
+        if new_first is first and new_last is last:
+            return None if last is exit_node else (first, last)
+        first, last = new_first, new_last
+
+
+def paired_allocation_blocks(
+    states: list[SDFGState],
+    dom_cache: dict[ControlFlowRegion, tuple[DominatorTree, DominatorTree, object]] | None = None,
+) -> tuple[ControlFlowBlock, ControlFlowBlock]:
+    """The block whose entry allocates and the block whose exit frees a container accessed in ``states``.
+
+    Both are blocks of one control flow region, the first dominating and the second post-dominating every access and
+    each other there, so each allocation is freed exactly once, wherever the accesses sit in branches or loop bodies.
+    The region is the innermost one holding every access; a conditional counts as one block of its parent.
     """
-    Gets the closest common dominator and post-dominator for a list of states.
-    Used for determining allocation of data used in branched states.
-    """
-    states = [a for a, _ in accesses]
-    data_name = accesses[0][1].data
+    chains = []
+    for state in states:
+        chain = [state]
+        while not isinstance(chain[-1], SDFG):
+            chain.append(chain[-1].parent_graph)
+        chains.append(chain)
+    region = next(
+        r
+        for r in chains[0][1:]
+        if not isinstance(r, ConditionalBlock) and all(any(r is other for other in chain) for chain in chains[1:])
+    )
+    blocks = []
+    for chain in chains:
+        block = chain[next(i for i, r in enumerate(chain) if r is region) - 1]
+        if not any(block is other for other in blocks):
+            blocks.append(block)
+    while True:
+        pair = paired_blocks_in(region, blocks, dom_cache)
+        if pair is not None:
+            return entered_block(pair[0], chains, dom_cache), pair[1]
+        if isinstance(region, SDFG):
+            raise NotImplementedError(f"No block pair allocates and frees a container accessed in {states}")
+        blocks = [region]
+        region = region.parent_graph
+        while isinstance(region, ConditionalBlock):
+            blocks, region = [region], region.parent_graph
 
-    start_state = states[0]
-    while any(not dom.dominates(start_state, n) for n in states):
-        if dom.immediate[start_state] is start_state:
-            raise NotImplementedError(f'Could not find an appropriate dominator for allocation of "{data_name}"')
-        start_state = dom.immediate[start_state]
 
-    end_state = states[-1]
-    while any(not postdom.dominates(end_state, n) for n in states):
-        if postdom.immediate[end_state] is end_state:
-            raise NotImplementedError(f'Could not find an appropriate post-dominator for deallocation of "{data_name}"')
-        end_state = postdom.immediate[end_state]
-
-    # TODO(later): If any of the symbols were not yet defined, or have changed afterwards, fail
-    # raise NotImplementedError
-
-    return start_state, end_state
+def entered_block(
+    block: ControlFlowBlock,
+    chains: list[list[ControlFlowBlock]],
+    dom_cache: dict[ControlFlowRegion, tuple[DominatorTree, DominatorTree, object]] | None = None,
+) -> ControlFlowBlock:
+    """Descends from a region that runs its body once per entry (not a loop or a conditional) to the block in it that
+    every entry passes and that dominates the accesses on ``chains`` there: an allocation at that block follows the
+    assignments the region makes first (a call region binding the size symbols of its result)."""
+    while isinstance(block, ControlFlowRegion) and not isinstance(block, LoopRegion):
+        inner = []
+        for chain in chains:
+            at = next((i for i, r in enumerate(chain) if r is block), None)
+            if at is not None and not any(chain[at - 1] is other for other in inner):
+                inner.append(chain[at - 1])
+        dom, postdom, _ = region_dominators(block, dom_cache)
+        if not inner or any(b not in dom.immediate for b in inner):
+            return block
+        dom_block = common_dominator(dom, inner)
+        if not postdom.dominates(dom_block, block.start_block):
+            return block
+        block = dom_block
+    return block

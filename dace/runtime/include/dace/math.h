@@ -60,6 +60,12 @@ static DACE_CONSTEXPR DACE_HDFI int frexp(const T& a) {
   return exponent;
 }
 
+// Fortran SCALE(x, n): x * 2^n.
+template<typename T, std::enable_if_t<std::is_floating_point<T>::value>* = nullptr>
+static DACE_CONSTEXPR DACE_HDFI T ldexp(const T& x, int n) {
+    return std::ldexp(x, n);
+}
+
 // Implement to support Fortran's intrinsic NINT - round, but return an integer
 template<typename T, std::enable_if_t<std::is_floating_point<T>::value>* = nullptr>
 static DACE_CONSTEXPR DACE_HDFI int iround(const T& a) {
@@ -456,6 +462,16 @@ static DACE_CONSTEXPR DACE_HDFI auto ftn_mod(const T1& numerator, const T2& deno
 template<typename T1, typename T2>
 static DACE_CONSTEXPR DACE_HDFI auto ftn_modulo(const T1& numerator, const T2& denominator) -> decltype(py_mod(numerator, denominator)) {
     return py_mod(numerator, denominator);
+}
+
+// Fortran ISHFT: shifts on the unsigned bit pattern, so the right shift zero-fills (C++ >> sign-extends).
+template<typename T, typename TShift>
+static DACE_CONSTEXPR DACE_HDFI T logical_left_shift(const T& x, const TShift& n) {
+    return (T)(((typename std::make_unsigned<T>::type)x) << n);
+}
+template<typename T, typename TShift>
+static DACE_CONSTEXPR DACE_HDFI T logical_right_shift(const T& x, const TShift& n) {
+    return (T)(((typename std::make_unsigned<T>::type)x) >> n);
 }
 
 // Computes C/C++ divmod (std::div)
