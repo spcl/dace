@@ -38,6 +38,12 @@ from dace.transformation.passes.analysis.scopes import AccessInstances, Allocati
 from dace.transformation.passes.cpu_specialization import supply_num_threads
 from dace.transformation.passes.persistent_transients import reassigned_symbols
 
+# Public re-exports: these control-flow helpers moved to loop_analysis, but callers may still import
+# them from framecode. Assigning them here keeps that import path working without an unused import.
+contains = loop_analysis.contains
+precedes = loop_analysis.precedes
+reachable = loop_analysis.reachable
+
 #: Scalar constants of these types are written as ``constexpr float``: their vendor types have no constexpr
 #: constructor.
 LOW_PRECISION_CONSTANT_TYPES = frozenset({dtypes.float16, dtypes.bfloat16})
