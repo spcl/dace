@@ -591,8 +591,8 @@ class _UsedNames:
     def __init__(self, sdfg: "SDFG") -> None:
         self.sdfg = sdfg
 
-    def __contains__(self, name: str) -> bool:
-        return self.sdfg.is_name_used(name)
+    def __contains__(self, name: object) -> bool:
+        return isinstance(name, str) and self.sdfg.is_name_used(name)
 
 
 @make_properties
@@ -1217,7 +1217,7 @@ class SDFG(ControlFlowRegion):
 
     def release_scope_bound_symbols(self, names: Iterable[str]) -> None:
         """Removes the shape-declared symbols in ``names``. Keeps explicitly declared symbols."""
-        for name in sorted(self._symbol_repo.shape_declared.intersection(names)):
+        for name in sorted(self._symbol_repo.shape_declared.intersection(set(names))):
             self.remove_symbol(name)
 
     @property
@@ -2523,7 +2523,7 @@ class SDFG(ControlFlowRegion):
                 for v in desc.members.values():
                     if isinstance(v, dt.Data):
                         _add_symbols(sdfg, v)
-            new = [
+            new: list[symbolic.symbol] = [
                 sym
                 for sym in sorted(desc.free_symbols, key=str)
                 if isinstance(sym, symbolic.symbol) and sym.name not in sdfg.symbols and sym.name not in sdfg.arg_names

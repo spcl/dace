@@ -10,6 +10,7 @@ the SDFG's facts and the enclosing iterator ranges (``K - i - 1`` with ``for i i
 """
 
 import ast
+import functools
 from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any, cast
@@ -177,7 +178,7 @@ class PowerRelaxer:
                 # ``i = end + step``; init runs before binding it), so they are relaxed under the enclosing facts.
                 self.relax_code(block.loop_condition, inside)
                 self.relax_code(block.init_statement, inside)
-                self.relax_code(block.update_statement, lambda loop=block: self.resolver.facts_at(loop))
+                self.relax_code(block.update_statement, functools.partial(self.resolver.facts_at, block))
                 self.visit_region(block, relaxed_arrays)
             elif isinstance(block, SDFGState):
                 self.visit_state(block, relaxed_arrays)

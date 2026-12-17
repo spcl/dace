@@ -5,6 +5,7 @@ import pickle
 import re
 from collections import Counter
 from collections.abc import Callable, Iterable, Mapping
+from collections.abc import Set as AbstractSet
 from contextvars import ContextVar
 from functools import cache, lru_cache
 from typing import (
@@ -3046,7 +3047,9 @@ def equal(a: SymbolicType, b: SymbolicType, is_length: bool = True) -> bool | No
         return sympy.ask(sympy.Q.is_true(sympy.Eq(*args)))
 
 
-def symbols_in_code(code: str, potential_symbols: set[str] = None, symbols_to_ignore: set[str] = None) -> set[str]:
+def symbols_in_code(
+    code: str, potential_symbols: AbstractSet[str] | None = None, symbols_to_ignore: AbstractSet[str] | None = None
+) -> set[str]:
     """
     Tokenizes a code string for symbols and returns a set thereof.
 

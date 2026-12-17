@@ -141,7 +141,7 @@ def _is_op_boolean(op: str):
 
 def result_type(
     arguments: Sequence[str | Number | symbolic.symbol | sp.Basic],
-    operator: str = None,
+    operator: str | None = None,
     *,
     symbols: Mapping[str, dtypes.typeclass],
 ) -> tuple[list[dtypes.typeclass] | dtypes.typeclass | str, ...]:

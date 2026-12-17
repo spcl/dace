@@ -565,10 +565,10 @@ def trend_of(expr: sympy.Expr, param: sympy.Symbol, facts: symbolic.Facts) -> Tr
         return Trend.INCREASING
     if isinstance(expr, (sympy.Add, sympy.Min, sympy.Max)):
         # A sum or extremum follows its varying terms if they agree
-        varying = OrderedSet(trend_of(arg, param, facts) for arg in expr.args) - OrderedSet([Trend.CONSTANT])
-        if not varying:
+        trends = list(OrderedSet(trend_of(arg, param, facts) for arg in expr.args) - OrderedSet([Trend.CONSTANT]))
+        if not trends:
             return Trend.CONSTANT
-        return varying[0] if len(varying) == 1 else Trend.UNKNOWN
+        return trends[0] if len(trends) == 1 else Trend.UNKNOWN
     if isinstance(expr, (symbolic.int_floor, symbolic.int_ceil)):
         numerator, denominator = cast(tuple[sympy.Expr, sympy.Expr], expr.args)
         if denominator.has(param) or not symbolic.provably_le(sympy.Integer(1), denominator, facts):
@@ -1223,7 +1223,7 @@ def _append_border_memlet_candidates(border_memlets, propagated_memlets) -> None
                 border_memlets[direction][connector].append(memlet)
 
 
-def _merge_border_memlet(existing: Memlet, incoming: Memlet, array: data.Data, facts: symbolic.Facts) -> Memlet:
+def _merge_border_memlet(existing: Memlet | None, incoming: Memlet, array: data.Data, facts: symbolic.Facts) -> Memlet:
     """
     Merge two border memlets using union aggregation semantics.
 
@@ -1275,7 +1275,7 @@ def _merge_border_memlet(existing: Memlet, incoming: Memlet, array: data.Data, f
 
 
 def _merge_border_memlet_upper_bound(
-    existing: Memlet, incoming: Memlet, array: data.Data, facts: symbolic.Facts
+    existing: Memlet | None, incoming: Memlet, array: data.Data, facts: symbolic.Facts
 ) -> Memlet:
     """
     Merge two border memlets using upper-bound conditional semantics.
@@ -1941,10 +1941,10 @@ def propagate_memlet(
 
     # Propagate subset
     if isinstance(entry_node, nodes.MapEntry):
-        from dace.sdfg.state import StateSubgraphView, SymbolResolver
+        from dace.sdfg.state import SDFGState, StateSubgraphView, SymbolResolver
 
         # Facts inside the map
-        state = dfg_state.graph if isinstance(dfg_state, StateSubgraphView) else dfg_state
+        state = cast(SDFGState, dfg_state.graph if isinstance(dfg_state, StateSubgraphView) else dfg_state)
         facts = (symbols if symbols is not None else SymbolResolver()).facts_in_scope(state, entry_node)
         mapnode = entry_node.map
         return propagate_subset(

@@ -10,7 +10,7 @@ import itertools
 import re
 import sys
 import warnings
-from collections.abc import Callable, Iterable, Iterator
+from collections.abc import Callable, Iterable, Iterator, Mapping
 from collections.abc import Set as AbstractSet
 from typing import (
     TYPE_CHECKING,
@@ -18,6 +18,7 @@ from typing import (
     AnyStr,
     Optional,
     Union,
+    cast,
     overload,
 )
 
@@ -2847,7 +2848,11 @@ class SymbolResolver:
         """Facts inside ``block`` (a loop's body), or at ``node`` of the state ``block``. Includes the SDFG's facts, the
         ranges of enclosing loops and maps whose step sign is known, and the enclosing SDFG's facts translated through
         the symbol mapping."""
-        return self.facts_in_scope(block, block.scope_dict()[node] if node is not None else None)
+        if node is None:
+            return self.facts_in_scope(block, None)
+        if not isinstance(block, SDFGState):
+            raise TypeError(f"Facts at a node need a state, got {type(block).__name__}")
+        return self.facts_in_scope(block, cast(nd.EntryNode | None, block.scope_dict()[node]))
 
     def facts_in_scope(self, block: "ControlFlowBlock", entry: nd.EntryNode | None) -> symbolic.Facts:
         """Facts inside the scope of ``entry`` in the state ``block``, or inside ``block`` if ``entry`` is None."""
@@ -2884,11 +2889,11 @@ class SymbolResolver:
                     ):
                         relation = symbolic.Relation(symbolic.RelationKind.EQ, symbolic.symbol(name), expression)
                         relations.append(relation)
-        scopes: list[tuple[Any, dict[str, dtypes.typeclass], list[tuple[str, Any, Any, Any]]]] = []
+        scopes: list[tuple[Any, Mapping[str, dtypes.typeclass | None], list[tuple[str, Any, Any, Any]]]] = []
         region = block
         while region is not None and region is not sdfg:
             if isinstance(region, LoopRegion) and region.loop_variable:
-                bounds = (
+                bounds: tuple[Any, Any, Any] = (
                     loop_analysis.get_init_assignment(region),
                     loop_analysis.get_loop_end(region),
                     loop_analysis.get_loop_stride(region),
@@ -2906,18 +2911,25 @@ class SymbolResolver:
                 )
             region = region.parent_graph
         scopes.reverse()
-        maps = []
-        while entry is not None:
-            maps.append(entry)
-            entry = block.scope_dict()[entry]
-        for map_entry in reversed(maps):
-            bound = map_entry.new_symbols(sdfg, block, self.defined_at(block, map_entry))
-            # Uses the exact expression of approximated bounds
-            ranges = [
-                (param, *(b.expr if isinstance(b, symbolic.SymExpr) else b for b in rng[:3]))
-                for param, rng in zip(map_entry.map.params, map_entry.map.range.ranges)
-            ]
-            scopes.append((map_entry, bound, ranges if isinstance(map_entry, nd.MapEntry) else []))
+        if entry is not None:
+            if not isinstance(block, SDFGState):
+                raise TypeError(f"Scope facts need a state, got {type(block).__name__}")
+            maps: list[nd.EntryNode] = []
+            while entry is not None:
+                maps.append(entry)
+                entry = cast(nd.EntryNode | None, block.scope_dict()[entry])
+            for map_entry in reversed(maps):
+                map_bound = map_entry.new_symbols(sdfg, block, self.defined_at(block, map_entry))
+                # Uses the exact expression of approximated bounds
+                ranges = (
+                    [
+                        (param, *(b.expr if isinstance(b, symbolic.SymExpr) else b for b in rng[:3]))
+                        for param, rng in zip(map_entry.map.params, map_entry.map.range.ranges)
+                    ]
+                    if isinstance(map_entry, nd.MapEntry)
+                    else []
+                )
+                scopes.append((map_entry, map_bound, ranges))
 
         def is_integer(stype: dtypes.typeclass | None) -> bool:
             return stype in dtypes.INTEGER_TYPES and stype is not dtypes.bool_
@@ -2942,12 +2954,12 @@ class SymbolResolver:
                 low, high = (low, high) if sign.is_positive else (high, low) if sign.is_negative else (None, None)
                 # Skips provably empty ranges
                 if low is not None and not (sympy.sympify(high) - sympy.sympify(low)).is_negative:
-                    bounds = [
+                    range_bounds = [
                         symbolic.Relation(symbolic.RelationKind.LE, sympy.sympify(low), symbolic.symbol(name)),
                         symbolic.Relation(symbolic.RelationKind.LE, symbolic.symbol(name), sympy.sympify(high)),
                     ]
-                    relations += bounds
-                    from_ranges += bounds
+                    relations += range_bounds
+                    from_ranges += range_bounds
             if owner in sdfg.symbol_repo.scopes:
                 declared = scope_facts(sdfg.symbol_repo.scopes[owner])
                 relations.extend(declared.relations)

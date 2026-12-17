@@ -3,12 +3,17 @@
 Various analyses concerning LopoRegions, and utility functions to get information about LoopRegions for other passes.
 """
 
+from typing import TYPE_CHECKING
+
 import sympy
 
 from dace import dtypes, symbolic
 from dace.frontend.python import astutils
 from dace.sdfg.state import LoopRegion
 from dace.sdfg.symbol_repo import interstate_bound_names
+
+if TYPE_CHECKING:
+    from dace.sdfg.sdfg import SDFG
 
 
 def get_loop_end(loop: LoopRegion) -> symbolic.SymbolicType | None:
@@ -39,7 +44,7 @@ def get_loop_end(loop: LoopRegion) -> symbolic.SymbolicType | None:
     return end
 
 
-def range_holds(loop: LoopRegion, bounds: tuple, sdfg: "dace.SDFG") -> bool:
+def range_holds(loop: LoopRegion, bounds: tuple, sdfg: "SDFG") -> bool:
     """Whether ``(start, end, step)`` bound the iterator of ``loop`` in every iteration. Requires bounds the loop does
     not write, an integer ``end``, and a condition along ``step``."""
     iterator = loop.loop_variable
