@@ -15,7 +15,7 @@ from dace import symbolic
 from dace.dtypes import ScheduleType
 from dace.sdfg import nodes as nd
 from dace.transformation.helpers import get_parent_map_and_loop_scopes
-from dace.transformation.passes.canonicalize import finalize
+from dace.transformation.passes.finalize import finalize
 from dace.transformation.passes.canonicalize import pipeline as cp
 
 

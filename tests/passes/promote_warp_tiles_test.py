@@ -17,7 +17,7 @@ import pytest
 import dace
 from dace import dtypes
 from dace.sdfg import nodes
-from dace.transformation.passes.canonicalize import finalize
+from dace.transformation.passes.finalize import finalize
 from dace.transformation.passes.gpu_specialization.promote_warp_tiles import PromoteWarpTiles
 
 N = dace.symbol("N", dtype=dace.int64)

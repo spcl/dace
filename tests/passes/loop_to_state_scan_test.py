@@ -403,7 +403,7 @@ def test_a_kmp_search_whose_step_holds_a_while_loop_becomes_a_map_around_it():
 def test_a_dfa_scan_offloaded_to_the_gpu_counts_the_states_the_loop_counted():
     import cupy  # Only present on GPU runners.
 
-    from dace.transformation.passes.canonicalize import finalize
+    from dace.transformation.passes.finalize import finalize
 
     rng = np.random.default_rng(17)
     trans, symbols = automaton(rng, 64, 4, 200000)
@@ -453,7 +453,7 @@ def test_a_crc_through_the_gf2_scan_equals_the_bytewise_crc(length):
 def test_a_crc_through_the_gf2_scan_on_the_gpu_equals_the_bytewise_crc():
     import cupy  # Only present on GPU runners.
 
-    from dace.transformation.passes.canonicalize import finalize
+    from dace.transformation.passes.finalize import finalize
 
     data = np.random.default_rng(19).integers(0, 256, 100000).astype(np.uint8)
     sdfg = crc16.to_sdfg(simplify=True)
@@ -546,7 +546,7 @@ def batched_dfa(trans: dace.int64[8, 4], symbols: dace.int64[R, N], final: dace.
 
 
 def offloaded_batched_dfa() -> dace.SDFG:
-    from dace.transformation.passes.canonicalize import finalize
+    from dace.transformation.passes.finalize import finalize
 
     sdfg = batched_dfa.to_sdfg(simplify=True)
     pipeline.canonicalize(sdfg, target="gpu")
@@ -570,7 +570,7 @@ def test_a_map_around_a_state_scan_is_the_kernel_it_runs_in():
 def test_a_state_scan_in_a_kernel_takes_the_block_and_keeps_its_states_where_the_lanes_share_them():
     """Each thread held its own copy of the states, which lanes splitting the scan cannot fill; in global memory, one
     slice per block, they can."""
-    from dace.transformation.passes.canonicalize import finalize
+    from dace.transformation.passes.finalize import finalize
 
     sdfg = offloaded_batched_dfa()
     (scan,) = state_scans(sdfg)
@@ -586,7 +586,7 @@ def test_a_state_scan_in_a_kernel_takes_the_block_and_keeps_its_states_where_the
 def test_a_state_scan_in_a_kernel_runs_on_the_block_and_matches_each_row():
     import cupy  # Only present on GPU runners.
 
-    from dace.transformation.passes.canonicalize import finalize
+    from dace.transformation.passes.finalize import finalize
 
     rng = np.random.default_rng(5)
     trans, rows = rng.integers(0, 8, (8, 4)), rng.integers(0, 4, (300, 700))

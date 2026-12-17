@@ -1114,7 +1114,7 @@ def jacobi_reference(A, B, n, tsteps):
 
 def run_against_flat_stencil(prog, n=96, tsteps=3):
     """Canonicalize, run, and compare against the flat nest. Returns the surviving loops."""
-    from dace.transformation.passes.canonicalize import finalize
+    from dace.transformation.passes.finalize import finalize
     from dace.transformation.passes.canonicalize import pipeline as canon
 
     rng = np.random.default_rng(5)
