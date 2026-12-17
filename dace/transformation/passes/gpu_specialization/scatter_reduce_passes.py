@@ -1,8 +1,11 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
 """The passes of :class:`~dace.libraries.standard.nodes.scatter_reduce.ScatterReduce`, in the order they run:
 
-* :class:`LiftScatterToScatterReduce` replaces each GPU kernel with a scatter reduction by the node.
-* :class:`SpecializeScatterReduce` picks the implementation of each node by the size of its targets: a copy of the
+* :class:`LiftScatterToScatterReduce` replaces each GPU kernel with a scatter reduction by the node, and
+  :class:`LiftCPUScatterToScatterReduce` each top-level parallel CPU map.
+* :class:`SpecializeScatterReduce` picks the implementation of each node: a copy per thread on the CPU; on the GPU by
+  the size of its targets, a copy per warp in shared memory when the copies of all warps of a block fit
+  ``SHARED_PRIVATE_ELEMENTS``, else a copy of the
   targets in shared memory when they hold at most ``SHARED_PRIVATE_ELEMENTS`` elements, in global memory when at most
   ``GLOBAL_PRIVATE_ELEMENTS`` and a block covers many more writes than they have elements, else the atomics. Targets of
   a size known at run time get one version of the node per implementation their size allows.
@@ -12,7 +15,10 @@
 import copy
 from typing import Any
 
+from ordered_set import OrderedSet
+
 from dace import SDFG, dtypes, properties, symbolic
+from dace.codegen.common import gpu_warp_size
 from dace.libraries.standard.nodes.scatter_reduce import ScatterReduce
 from dace.sdfg import nodes
 from dace.sdfg.construction_utils import copy_state_contents
@@ -22,6 +28,13 @@ from dace.transformation import pass_pipeline as ppl
 from dace.transformation.interstate.sdfg_nesting import InlineSDFG
 from dace.transformation.passes.analysis import block_private_scatter as bps
 from dace.transformation.passes.analysis import scatter_privatization
+from dace.transformation.passes.analysis.scatter_reductions import (
+    PRIVATIZABLE_OPS,
+    data_dependent_scatter_wcr_edge,
+    map_is_parallel,
+    scatter_reductions,
+)
+from dace.transformation.passes.cpu_specialization.thread_private_scatter import CPU_PARALLEL, find_parallel_map
 from dace.transformation.passes.gpu_specialization import scatter_reduce_lowering as lowering
 from dace.transformation.passes.gpu_specialization.coarsen_scatter_kernels import COVERAGE
 from dace.transformation.passes.gpu_specialization.grid_stride_kernels import as_int
@@ -30,6 +43,13 @@ from dace.transformation.passes.gpu_specialization.resident_blocks import device
 ATOMICS = "atomics"
 SHARED = "block_private_shared"
 GLOBAL = "block_private_global"
+THREAD_PRIVATE = "thread_private"
+WARP = "warp_private"
+
+
+def warps_of(shape: lowering.KernelShape) -> int:
+    """The warps of a block of the kernel of ``shape``."""
+    return -(-shape.threads // gpu_warp_size())
 
 
 def is_walk(shape: lowering.KernelShape, memlet) -> bool:
@@ -99,27 +119,98 @@ class LiftScatterToScatterReduce(ppl.Pass):
         targets = [] if shape is None else scatter_targets(shape)
         if not targets:
             return 0
-        sdfg = state.sdfg
-        nested = helpers.nest_state_subgraph(sdfg, state, state.scope_subgraph(entry))
-        # The connector of each target: the kernel's boundary names it as the array it was nested over
-        connectors = [
-            edge.src_conn for target in targets for edge in state.out_edges(nested) if edge.data.data == target
-        ]
-        body = nested.sdfg
-        if any(key != str(value) for key, value in nested.symbol_mapping.items()):
-            raise NotImplementedError(
-                f"The kernel {entry.label} is nested over renamed symbols: {nested.symbol_mapping}"
-            )
-        body.parent = body.parent_sdfg = body.parent_nsdfg_node = None
-        body.reset_cfg_list()
-        node = ScatterReduce(entry.label, body, connectors, dict(nested.in_connectors), dict(nested.out_connectors))
-        state.add_node(node)
-        for edge in state.in_edges(nested):
-            state.add_edge(edge.src, edge.src_conn, node, edge.dst_conn, edge.data)
-        for edge in state.out_edges(nested):
-            state.add_edge(node, edge.src_conn, edge.dst, edge.dst_conn, edge.data)
-        state.remove_node(nested)
+        lift_scope(state, entry, targets)
         return 1
+
+
+def cpu_scatter_targets(state: SDFGState, entry: nodes.MapEntry) -> list[str]:
+    """The arrays the parallel CPU map ``entry`` folds into that a copy per thread can take: one operator with an
+    identity, an array with no start offset the map does not read, of a size no enclosing map grows."""
+    # A map the range privatization took keeps its copies of only the rows its chunks write
+    if not map_is_parallel(state, entry) or entry.map.omp_range_privatize:
+        return []
+    sdfg = state.sdfg
+    # Only a fold through data-dependent indices: the CPU parallel axes already gave a plain fold its copies
+    scattered = OrderedSet(
+        scatter_privatization.resolve_root_data(state, state.memlet_path(edge)[-1].dst)
+        for node in state.scope_children()[entry]
+        if isinstance(node, nodes.NestedSDFG)
+        for edge in state.out_edges(node)
+        if data_dependent_scatter_wcr_edge(node, edge.src_conn) is not None
+        and isinstance(state.memlet_path(edge)[-1].dst, nodes.AccessNode)
+    )
+    return [
+        name
+        for name, redtype in scatter_reductions(state, entry).items()
+        if name in scattered
+        and redtype in PRIVATIZABLE_OPS
+        and scatter_privatization.plain_array(sdfg.arrays[name])
+        and not scatter_privatization.accumulator_scales_with_map(sdfg.arrays[name], entry)
+    ]
+
+
+def lift_scope(state: SDFGState, entry: nodes.MapEntry, targets: list[str]) -> ScatterReduce:
+    """Replace the scope of ``entry`` by a :class:`ScatterReduce` holding it, reducing into ``targets``."""
+    sdfg = state.sdfg
+    nested = helpers.nest_state_subgraph(sdfg, state, state.scope_subgraph(entry))
+    # The connector of each target: the scope's boundary names it as the array it was nested over
+    connectors = list(
+        dict.fromkeys(
+            edge.src_conn for target in targets for edge in state.out_edges(nested) if edge.data.data == target
+        )
+    )
+    body = nested.sdfg
+    if any(key != str(value) for key, value in nested.symbol_mapping.items()):
+        raise NotImplementedError(f"The map {entry.label} is nested over renamed symbols: {nested.symbol_mapping}")
+    body.parent = body.parent_sdfg = body.parent_nsdfg_node = None
+    body.reset_cfg_list()
+    node = ScatterReduce(entry.label, body, connectors, dict(nested.in_connectors), dict(nested.out_connectors))
+    state.add_node(node)
+    for edge in state.in_edges(nested):
+        state.add_edge(edge.src, edge.src_conn, node, edge.dst_conn, edge.data)
+    for edge in state.out_edges(nested):
+        state.add_edge(node, edge.src_conn, edge.dst, edge.dst_conn, edge.data)
+    state.remove_node(nested)
+    return node
+
+
+def on_cpu(body: SDFG) -> bool:
+    """Whether the scatter ``body`` holds a parallel CPU map, else a GPU kernel; raises if it holds neither."""
+    try:
+        lowering.find_kernel(body)
+        return False
+    except ValueError:
+        find_parallel_map(body)
+        return True
+
+
+@properties.make_properties
+class LiftCPUScatterToScatterReduce(ppl.Pass):
+    """Replace every top-level parallel CPU map with a scatter reduction a copy per thread can take by a
+    :class:`ScatterReduce` holding it."""
+
+    CATEGORY: str = "CPU Specialization"
+
+    def modifies(self) -> ppl.Modifies:
+        return ppl.Modifies.Nodes | ppl.Modifies.Edges | ppl.Modifies.Descriptors
+
+    def should_reapply(self, modified: ppl.Modifies) -> bool:
+        return False
+
+    def apply_pass(self, sdfg: SDFG, pipeline_results: dict[str, Any]) -> int | None:
+        """:returns: The number of maps lifted, or ``None`` if none."""
+        maps = [
+            (n, s)
+            for n, s in sdfg.all_nodes_recursive()
+            if isinstance(n, nodes.MapEntry) and n.map.schedule in CPU_PARALLEL
+        ]
+        count = 0
+        for entry, state in maps:
+            targets = cpu_scatter_targets(state, entry)
+            if targets:
+                lift_scope(state, entry, targets)
+                count += 1
+        return count or None
 
 
 @properties.make_properties
@@ -156,6 +247,9 @@ class SpecializeScatterReduce(ppl.Pass):
 
     def specialize(self, node: ScatterReduce, state: SDFGState) -> None:
         body = node.body
+        if on_cpu(body):
+            node.implementation = THREAD_PRIVATE
+            return
         shape = lowering.kernel_shape(*lowering.find_kernel(body))
         if shape is None:
             raise ValueError(f"The kernel of {node.label} has no thread-block map of known size")
@@ -175,6 +269,9 @@ class SpecializeScatterReduce(ppl.Pass):
         self.version(node, state, sizes, global_possible, shared_possible)
 
     def by_size(self, shape: lowering.KernelShape, size: int, global_possible: bool, shared_possible: bool) -> str:
+        # The warps of a block contend less than its threads: a copy per warp where they all fit shared memory
+        if size * warps_of(shape) <= scatter_privatization.SHARED_PRIVATE_ELEMENTS:
+            return WARP if shared_possible else ATOMICS
         if size <= scatter_privatization.SHARED_PRIVATE_ELEMENTS:
             return SHARED if shared_possible else ATOMICS
         if size > scatter_privatization.GLOBAL_PRIVATE_ELEMENTS or not global_possible:
@@ -198,7 +295,11 @@ class SpecializeScatterReduce(ppl.Pass):
             cfg.add_edge(edge.src, branches, copy.deepcopy(edge.data))
         for edge in cfg.out_edges(state):
             cfg.add_edge(branches, edge.dst, copy.deepcopy(edge.data))
-        candidates = [(SHARED, scatter_privatization.SHARED_PRIVATE_ELEMENTS)] if shared_possible else []
+        shape = lowering.kernel_shape(*lowering.find_kernel(node.body))
+        candidates = []
+        if shared_possible:
+            candidates.append((WARP, scatter_privatization.SHARED_PRIVATE_ELEMENTS // warps_of(shape)))
+            candidates.append((SHARED, scatter_privatization.SHARED_PRIVATE_ELEMENTS))
         if global_possible:
             candidates.append((GLOBAL, scatter_privatization.GLOBAL_PRIVATE_ELEMENTS))
         for implementation, capacity in candidates:
@@ -264,4 +365,9 @@ class ExpandScatterReduce(ppl.Pass):
         InlineSDFG.apply_to(state.sdfg, nested_sdfg=nested, save=False, annotate=False)
 
 
-__all__ = ["LiftScatterToScatterReduce", "SpecializeScatterReduce", "ExpandScatterReduce"]
+__all__ = [
+    "LiftScatterToScatterReduce",
+    "LiftCPUScatterToScatterReduce",
+    "SpecializeScatterReduce",
+    "ExpandScatterReduce",
+]

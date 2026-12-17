@@ -30,25 +30,10 @@ from dace.sdfg.tasklet_utils import tasklet_assignment
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation import transformation
 from dace.transformation.passes.analysis.scatter_privatization import plain_array
-from dace.transformation.passes.analysis.scatter_reductions import scatter_reductions
+from dace.transformation.passes.analysis.scatter_reductions import PRIVATIZABLE_OPS, scatter_reductions
 
 #: The schedules whose maps run on several threads of a CPU.
 PARALLEL_CPU_SCHEDULES = (dtypes.ScheduleType.CPU_Multicore, dtypes.ScheduleType.CPU_Persistent)
-
-#: Operators the lowering combines: each has an identity and a ``wcr_fixed`` update.
-RANGE_PRIVATIZABLE_OPS = frozenset(
-    {
-        dtypes.ReductionType.Sum,
-        dtypes.ReductionType.Product,
-        dtypes.ReductionType.Min,
-        dtypes.ReductionType.Max,
-        dtypes.ReductionType.Logical_And,
-        dtypes.ReductionType.Logical_Or,
-        dtypes.ReductionType.Bitwise_And,
-        dtypes.ReductionType.Bitwise_Or,
-        dtypes.ReductionType.Bitwise_Xor,
-    }
-)
 
 #: Operators that need an ordered element type.
 ORDERED_OPS = frozenset({dtypes.ReductionType.Min, dtypes.ReductionType.Max})
@@ -855,11 +840,7 @@ def range_private_accumulators(state: SDFGState, map_entry: nodes.MapEntry) -> d
     out = {}
     for name, redtype in scatter_reductions(state, map_entry).items():
         desc = state.sdfg.arrays[name]
-        if (
-            desc.may_alias
-            or desc.lifetime == dtypes.AllocationLifetime.External
-            or redtype not in RANGE_PRIVATIZABLE_OPS
-        ):
+        if desc.may_alias or desc.lifetime == dtypes.AllocationLifetime.External or redtype not in PRIVATIZABLE_OPS:
             continue
         sources = scatter_index_sources(state, map_entry, name, redtype)
         if sources is not None:

@@ -115,6 +115,7 @@ from dace.symbolic import as_basic
 from dace.transformation import transformation
 from dace.transformation.passes.analysis import loop_analysis
 from dace.transformation.passes.analysis.owner_axes import injective_scatter_params, owned_by_iteration
+from dace.transformation.passes.analysis.scatter_reductions import PRIVATIZABLE_OPS
 from dace.transformation.passes.cpu_specialization.hoist_parallel_region import (
     WORKSHARED,
     HoistParallelRegion,
@@ -125,7 +126,6 @@ from dace.transformation.passes.cpu_specialization.hoist_parallel_region import 
 )
 from dace.transformation.passes.cpu_specialization.interchange_loops_into_lane_maps import iterator_indexes
 from dace.transformation.passes.cpu_specialization.machine import MAX_TILE, MIN_TILE, topology
-from dace.transformation.passes.cpu_specialization.range_privatize_scatter_reductions import RANGE_PRIVATIZABLE_OPS
 from dace.transformation.passes.cpu_specialization.supply_num_threads import DTYPE as NUM_THREADS_DTYPE
 
 #: Parameter name of the tile loop. One name, so the reshape can find the map it just made.
@@ -1000,7 +1000,7 @@ def folds_only(loop: LoopRegion, names: Iterable[str]) -> dict[str, str]:
     folded = {}
     for name in names:
         wcrs = fold_wcrs(loop, name)
-        if wcrs is not None and len(wcrs) == 1 and next(iter(wcrs)) in RANGE_PRIVATIZABLE_OPS:
+        if wcrs is not None and len(wcrs) == 1 and next(iter(wcrs)) in PRIVATIZABLE_OPS:
             folded[name] = next(iter(wcrs.values()))
     return folded
 

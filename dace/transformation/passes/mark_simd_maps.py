@@ -15,6 +15,7 @@ from dace.transformation import pass_pipeline as ppl
 from dace.transformation import transformation
 from dace.transformation.dataflow import MapExpansion
 from dace.transformation.passes.analysis.map_scope import map_body_nodes
+from dace.transformation.passes.analysis.scatter_reductions import data_dependent_scatter_wcr_edge
 from dace.transformation.passes.canonicalize import annotate_loop_kinds
 from dace.transformation.passes.unroll_small_maps import constant_trips, outside_every_map
 
@@ -276,12 +277,31 @@ class MarkSIMDMaps(ppl.Pass):
         if map_entry.map.schedule == dtypes.ScheduleType.CPU_Multicore:
             # A conflicted WCR write lowers through ``wcr_fixed::reduce_atomic``, which composes
             # with ``simd``, so only the min/max combine withholds the clause here.
-            return map_body_is_leaf(state, map_entry) and not map_has_minmax_wcr(state, map_entry)
+            return (
+                map_body_is_leaf(state, map_entry)
+                and not map_has_minmax_wcr(state, map_entry)
+                and not scatters_without_atomics(state, map_entry)
+            )
         if map_entry.map.schedule == dtypes.ScheduleType.Sequential:
             return map_body_is_leaf(state, map_entry) and (
                 not map_has_wcr(state, map_entry) or reduces_into_fixed_elements(state, map_entry)
             )
         return False
+
+
+def scatters_without_atomics(state: SDFGState, map_entry: nodes.MapEntry) -> bool:
+    """Whether the map folds into data-dependent elements with non-atomic WCRs (a copy private to its thread): two
+    lanes of one vector may update one element."""
+    for node in state.scope_children()[map_entry]:
+        if isinstance(node, nodes.NestedSDFG):
+            for connector in node.out_connectors:
+                inner = data_dependent_scatter_wcr_edge(node, connector)
+                if inner is not None and inner.data.wcr_nonatomic:
+                    return True
+    return any(
+        edge.data.wcr is not None and edge.data.wcr_nonatomic and edge.data.dynamic
+        for edge in state.scope_subgraph(map_entry).edges()
+    )
 
 
 def relabel_expanded(state: SDFGState, nest: list[nodes.MapEntry], original: str | None) -> None:

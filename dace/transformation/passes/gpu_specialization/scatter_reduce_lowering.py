@@ -21,6 +21,7 @@ import math
 from dataclasses import dataclass
 
 from dace import SDFG, Memlet, dtypes, subsets, symbolic
+from dace.codegen.common import gpu_warp_size
 from dace.frontend import operations
 from dace.libraries.standard.nodes.sync import Sync, SyncScope
 from dace.sdfg import nodes
@@ -130,6 +131,17 @@ def block_index(kernel: nodes.MapEntry) -> symbolic.SymbolicType:
     return index
 
 
+def warp_index(lanes: nodes.MapEntry, dims: tuple[int, int, int]) -> symbolic.SymbolicType:
+    """The warp of a block a lane of the thread-block map ``lanes``, of ``dims`` threads per axis, runs in. The last
+    parameter is the fastest axis (``x``)."""
+    flat, stride = 0, 1
+    for param, (begin, unused_end, step), extent in zip(reversed(lanes.map.params), reversed(lanes.map.range), dims):
+        offset = symbolic.pystr_to_symbolic(param) - begin
+        flat += stride * (offset if step == 1 else symbolic.int_floor(offset, step))
+        stride *= extent
+    return symbolic.int_floor(flat, gpu_warp_size())
+
+
 def thread_map(
     state: SDFGState, label: str, dims: tuple[int, int, int]
 ) -> tuple[nodes.MapEntry, nodes.MapExit, symbolic.SymbolicType]:
@@ -173,18 +185,32 @@ def elementwise(
     return block, block_exit, walk, walk_exit, walk_param
 
 
-def add_copy(sdfg: SDFG, name: str, slices: int | None) -> str:
-    """The block-private copy of the target ``name``: in shared memory, or a ``[slices, *shape]`` global buffer, which
-    is an argument of the kernel (:func:`hoist_buffer` allocates it). A symbolic extent is capped: the node's
-    implementation is only chosen when the target fits the capacity."""
+def add_copy(sdfg: SDFG, name: str, slices: int | None, per_warp: bool = False) -> str:
+    """The block-private copy of the target ``name``: in shared memory, a ``[slices, *shape]`` global buffer, which
+    is an argument of the kernel (:func:`hoist_buffer` allocates it), or with ``per_warp`` a ``[slices, *shape]``
+    shared buffer of one slice per warp. A symbolic extent is capped: the node's implementation is only chosen when
+    the target fits the capacity."""
     desc = sdfg.arrays[name]
     elements = desc.total_size
     if symbolic.issymbolic(elements, sdfg.constants):
-        elements = (
-            scatter_privatization.SHARED_PRIVATE_ELEMENTS
-            if slices is None
-            else scatter_privatization.GLOBAL_PRIVATE_ELEMENTS
-        )
+        if slices is None:
+            elements = scatter_privatization.SHARED_PRIVATE_ELEMENTS
+        elif per_warp:
+            elements = scatter_privatization.SHARED_PRIVATE_ELEMENTS // slices
+        else:
+            elements = scatter_privatization.GLOBAL_PRIVATE_ELEMENTS
+    if per_warp:
+        return sdfg.add_array(
+            f"{name}_warp_private",
+            [slices, *desc.shape],
+            desc.dtype,
+            strides=[elements, *desc.strides],
+            total_size=slices * elements,
+            storage=dtypes.StorageType.GPU_Shared,
+            transient=True,
+            lifetime=dtypes.AllocationLifetime.Scope,
+            find_new_name=True,
+        )[0]
     if slices is None:
         return sdfg.add_array(
             f"{name}_block_private",
@@ -208,11 +234,13 @@ def add_copy(sdfg: SDFG, name: str, slices: int | None) -> str:
     )[0]
 
 
-def lower(shape: KernelShape, name: str, slices: int | None) -> str:
-    """Rewrite the kernel to fold the writes of its lanes to ``name`` into a copy per block, committed at the end.
+def lower(shape: KernelShape, name: str, slices: int | None, per_warp: bool = False) -> str:
+    """Rewrite the kernel to fold the writes of its lanes to ``name`` into a copy per block, or per warp of a block,
+    committed at the end.
 
-    :param slices: Blocks of the kernel for a buffer in global memory, ``None`` for one in shared memory.
-    :returns: The block-private array.
+    :param slices: Blocks of the kernel for a buffer in global memory, warps of a block with ``per_warp``, ``None`` for
+                   one copy per block in shared memory.
+    :returns: The private array.
     """
     state, kernel, lanes, dims = shape.state, shape.entry, shape.lanes, shape.dims
     sdfg = state.sdfg
@@ -222,8 +250,12 @@ def lower(shape: KernelShape, name: str, slices: int | None) -> str:
     writes = [e for e in state.out_edges(lanes_exit) if e.data.data == name]
     wcr = writes[0].data.wcr
     redtype = operations.detect_reduction_type(wcr)
-    buffer = add_copy(sdfg, name, slices)
-    lead = [] if slices is None else [block_index(kernel)]
+    buffer = add_copy(sdfg, name, slices, per_warp)
+    lead = [] if slices is None else [warp_index(lanes, dims) if per_warp else block_index(kernel)]
+    storage = dtypes.StorageType.GPU_Shared if per_warp else dtypes.StorageType.GPU_Global
+    # A block fills and commits its whole buffer when the warps share it, else only its own slice
+    buffer_desc = sdfg.arrays[buffer]
+    walked, walked_lead = (buffer_desc.total_size, []) if per_warp else (total, lead)
 
     # The kernel's own writes fold into the buffer, a global one through a view of the block's slice, which is
     # shaped like the target so the writers (tasklets, nested SDFGs) address it as they did the target
@@ -234,7 +266,7 @@ def lower(shape: KernelShape, name: str, slices: int | None) -> str:
             desc.shape,
             desc.dtype,
             strides=desc.strides,
-            storage=dtypes.StorageType.GPU_Global,
+            storage=storage,
             find_new_name=True,
         )[0]
     for edge in writes:
@@ -247,7 +279,7 @@ def lower(shape: KernelShape, name: str, slices: int | None) -> str:
     state.add_nodes_from([init_sync, fold_sync])
 
     # Fill the buffer with the identity
-    block, block_exit, walk, walk_exit, k = elementwise(state, f"{buffer}_init", dims, total)
+    block, block_exit, walk, walk_exit, k = elementwise(state, f"{buffer}_init", dims, walked)
     literal = bps.identity_literal(desc.dtype, redtype)
     fill = state.add_tasklet(f"{buffer}_identity", {}, {"out"}, f"out = {literal};", language=dtypes.Language.CPP)
     state.add_nedge(walk, fill, Memlet())
@@ -257,7 +289,7 @@ def lower(shape: KernelShape, name: str, slices: int | None) -> str:
         block_exit,
         initialized,
         src_conn="out",
-        memlet=Memlet(data=buffer, subset=element_subset(k, desc, lead)),
+        memlet=Memlet(data=buffer, subset=element_subset(k, buffer_desc if per_warp else desc, walked_lead)),
     )
     state.add_nedge(kernel, block, Memlet())
     state.add_edge(initialized, None, init_sync, None, Memlet())
@@ -265,7 +297,7 @@ def lower(shape: KernelShape, name: str, slices: int | None) -> str:
     state.add_edge(init_sync, None, lanes, None, Memlet())
 
     # One atomic per element commits it
-    block, block_exit, walk, walk_exit, k = elementwise(state, f"{buffer}_commit", dims, total)
+    block, block_exit, walk, walk_exit, k = elementwise(state, f"{buffer}_commit", dims, walked)
     move = state.add_tasklet(f"{buffer}_commit_move", {"inp"}, {"out"}, "out = inp")
     state.add_memlet_path(
         committed,
@@ -273,9 +305,10 @@ def lower(shape: KernelShape, name: str, slices: int | None) -> str:
         walk,
         move,
         dst_conn="inp",
-        memlet=Memlet(data=buffer, subset=element_subset(k, desc, lead)),
+        memlet=Memlet(data=buffer, subset=element_subset(k, buffer_desc if per_warp else desc, walked_lead)),
     )
     (final,) = {e.dst_conn for e in writes}
+    element = f"({k}) % ({symbolic.symstr(total)})" if per_warp else k
     state.add_memlet_path(
         move,
         walk_exit,
@@ -283,7 +316,7 @@ def lower(shape: KernelShape, name: str, slices: int | None) -> str:
         kernel_exit,
         src_conn="out",
         dst_conn=final,
-        memlet=Memlet(data=name, subset=element_subset(k, desc, []), wcr=wcr),
+        memlet=Memlet(data=name, subset=element_subset(element, desc, []), wcr=wcr),
     )
     state.add_edge(lanes_exit, None, fold_sync, None, Memlet())
     state.add_edge(committed, None, fold_sync, None, Memlet())
@@ -308,6 +341,18 @@ def privatize_shared(body: SDFG, targets: list[str]) -> SDFG:
         raise ValueError(f"The kernel of {body.name} has no thread-block map of known size to privatize in")
     for name in targets:
         lower(shape, name, None)
+    return body
+
+
+def privatize_warps(body: SDFG, targets: list[str]) -> SDFG:
+    """``body`` with each of ``targets`` folded into a copy per warp of a block in shared memory."""
+    body = copy.deepcopy(body)
+    shape = kernel_shape(*find_kernel(body))
+    if shape is None:
+        raise ValueError(f"The kernel of {body.name} has no thread-block map of known size to privatize in")
+    warps = -(-shape.threads // gpu_warp_size())
+    for name in targets:
+        lower(shape, name, warps, per_warp=True)
     return body
 
 

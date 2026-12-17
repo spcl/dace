@@ -29,6 +29,7 @@ from dace.transformation.passes.gpu_specialization.stage_thread_block_data impor
 N, M = dace.symbol("N"), dace.symbol("M")
 BINS = 100
 SMALL_SHARED = 16  # the shared capacity that sends a ``BINS``-element target to a global slice
+BINS_PER_BLOCK = 2 * BINS  # holds one ``BINS``-element copy, not one per warp
 
 
 @dace.program
@@ -162,11 +163,12 @@ def test_a_scatter_of_rows_is_lifted():
 @pytest.mark.parametrize(
     "program, shared, expected",
     [
-        (scatter_add, scatter_privatization.SHARED_PRIVATE_ELEMENTS, "block_private_shared"),
+        (scatter_add, scatter_privatization.SHARED_PRIVATE_ELEMENTS, "warp_private"),
+        (scatter_add, BINS_PER_BLOCK, "block_private_shared"),
         (scatter_add, SMALL_SHARED, "block_private_global"),
         (scatter_huge, scatter_privatization.SHARED_PRIVATE_ELEMENTS, "atomics"),
     ],
-    ids=["fits_shared", "fits_global", "fits_neither"],
+    ids=["fits_per_warp", "fits_shared", "fits_global", "fits_neither"],
 )
 def test_the_implementation_is_chosen_by_the_size_of_the_target(program, shared, expected):
     sdfg = run_until(program, f"sr_choice_{expected}", SpecializeScatterReduce, shared)
@@ -185,9 +187,10 @@ def test_a_target_of_a_size_known_at_run_time_gets_a_version_per_implementation_
     sdfg = run_until(scatter_add_symbolic, "sr_symbolic", SpecializeScatterReduce)
     (branches,) = [n for n, unused in sdfg.all_nodes_recursive() if isinstance(n, ConditionalBlock)]
     conditions = [None if cond is None else cond.as_string for cond, unused in branches.branches]
-    assert conditions == ["(M <= 2048)", "(M <= 8192)", None]
+    assert conditions[1:] == ["(M <= 2048)", "(M <= 8192)", None]
+    assert conditions[0].startswith("(M <= ") and int(conditions[0][6:-1]) < 2048, conditions
     versions = [n.implementation for n in scatter_nodes(sdfg)]
-    assert versions == ["block_private_shared", "block_private_global", "atomics"]
+    assert versions == ["warp_private", "block_private_shared", "block_private_global", "atomics"]
 
 
 # Reproducer: the earlier in-place rewrite versioned one symbolic target per kernel
@@ -213,12 +216,13 @@ def test_two_targets_of_a_size_known_at_run_time_share_the_versions():
         external_edges=True,
     )
     sdfg = halted_after(sdfg, SpecializeScatterReduce)
-    shared = [n for n in scatter_nodes(sdfg) if n.implementation == "block_private_shared"]
-    assert len(shared) == 1 and sorted(shared[0].targets) == ["g", "h"]
+    for implementation in ("warp_private", "block_private_shared"):
+        copies = [n for n in scatter_nodes(sdfg) if n.implementation == implementation]
+        assert len(copies) == 1 and sorted(copies[0].targets) == ["g", "h"], implementation
 
 
 def test_the_shared_expansion_is_plain_nodes_around_the_kernels_lanes():
-    sdfg = run_until(scatter_add, "sr_ir_shared", ExpandScatterReduce)
+    sdfg = run_until(scatter_add, "sr_ir_shared", ExpandScatterReduce, BINS_PER_BLOCK)
     assert not scatter_nodes(sdfg)
     copy_desc = kernel_arrays(sdfg)["h_block_private"]
     assert copy_desc.storage == dace.StorageType.GPU_Shared and tuple(copy_desc.shape) == (BINS,)
@@ -229,6 +233,23 @@ def test_the_shared_expansion_is_plain_nodes_around_the_kernels_lanes():
     barriers = [n for n, unused in sdfg.all_nodes_recursive() if isinstance(n, Sync) and n.scope == SyncScope.BLOCK]
     assert len(barriers) == 2
     sdfg.validate()
+
+
+def test_the_warp_expansion_gives_each_warp_a_slice_of_one_shared_buffer():
+    """The CTA lowering: each warp folds into its own slice in shared memory, the block commits every slice."""
+    sdfg = run_until(scatter_add, "sr_ir_warp", ExpandScatterReduce)
+    assert not scatter_nodes(sdfg)
+    copy_desc = kernel_arrays(sdfg)["h_warp_private"]
+    assert copy_desc.storage == dace.StorageType.GPU_Shared
+    assert tuple(copy_desc.shape)[1:] == (BINS,) and tuple(copy_desc.shape)[0] > 1
+    schedules = map_schedules(sdfg)
+    assert schedules["h_warp_private_init"] == dace.ScheduleType.GPU_ThreadBlock
+    assert schedules["h_warp_private_commit"] == dace.ScheduleType.GPU_ThreadBlock
+    sdfg.validate()
+    with dace.config.set_temporary("compiler", "cuda", "chiplet_number", value=1):
+        with dace.config.set_temporary("compiler", "cuda", "backend", value="cuda"):
+            code = "\n".join(c.clean_code for c in sdfg.generate_code() if c.title == "CUDA")
+    assert "__shared__" in code and "h_warp_private" in code
 
 
 def test_the_global_expansion_adds_a_buffer_of_one_slice_per_resident_block():
@@ -341,8 +362,9 @@ if __name__ == "__main__":
         test_a_scatter_that_is_not_a_privatizable_reduction_is_not_lifted(program)
     test_a_scatter_of_rows_is_lifted()
     test_the_implementation_is_chosen_by_the_size_of_the_target(
-        scatter_add, scatter_privatization.SHARED_PRIVATE_ELEMENTS, "block_private_shared"
+        scatter_add, scatter_privatization.SHARED_PRIVATE_ELEMENTS, "warp_private"
     )
+    test_the_implementation_is_chosen_by_the_size_of_the_target(scatter_add, BINS_PER_BLOCK, "block_private_shared")
     test_the_implementation_is_chosen_by_the_size_of_the_target(scatter_add, SMALL_SHARED, "block_private_global")
     test_the_implementation_is_chosen_by_the_size_of_the_target(
         scatter_huge, scatter_privatization.SHARED_PRIVATE_ELEMENTS, "atomics"
@@ -351,6 +373,7 @@ if __name__ == "__main__":
     test_a_target_of_a_size_known_at_run_time_gets_a_version_per_implementation_its_size_allows()
     test_two_targets_of_a_size_known_at_run_time_share_the_versions()
     test_the_shared_expansion_is_plain_nodes_around_the_kernels_lanes()
+    test_the_warp_expansion_gives_each_warp_a_slice_of_one_shared_buffer()
     test_the_global_expansion_adds_a_buffer_of_one_slice_per_resident_block()
     test_the_atomics_expansion_keeps_the_kernel_as_it_was()
     test_the_atomics_expansion_generates_the_code_the_kernel_generated_before_the_lift()
