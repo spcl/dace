@@ -626,9 +626,6 @@ class WavefrontSkew(ppl.Pass):
                 rewrite_map(st, k_var, "0", str(tp.bj - 1), repl, hint, sdfg)
                 st.node.map.schedule = dace.ScheduleType.Default
                 guard_map_body(st, sdfg, condition)
-        for node, _ in i_loop.all_nodes_recursive():
-            if isinstance(node, nodes.MapEntry):
-                node.map.is_warp_tile = True
 
     def lift(self, scope: ControlFlowRegion, loop: LoopRegion, sdfg: SDFG, hint: str) -> None:
         """Lift ``loop`` to a map on the legality proof; ``hint`` names the fresh map. The lift propagates the state

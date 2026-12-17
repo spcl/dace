@@ -24,8 +24,7 @@ Left alone: a kernel whose threads already hold several elements of a strided ax
 (:class:`~dace.transformation.passes.gpu_specialization.coarsen_kernel_threads.CoarsenKernelThreads`,
 :class:`~dace.transformation.passes.gpu_specialization.auto_specialize_kernels.AutoSpecializeKernels`), a one-parameter kernel (folding a streaming map measured no gain on MI300A, see
 :mod:`~dace.transformation.passes.gpu_specialization.grid_stride_kernels`; its block is the domain-matched line),
-a kernel that owns or will own a thread-block level (an inner thread-block map, or a map tagged ``is_warp_tile``
-that ``PromoteWarpTiles`` turns into one), and a tree reduction, whose block is the width of its block-reduce.
+a kernel that owns a thread-block level (an inner thread-block map), and a tree reduction, whose block is the width of its block-reduce.
 Re-blocking any of these after the block selection conflicts with what was sized from it.
 """
 

@@ -34,9 +34,8 @@ rather than a cube that cannot be filled evenly), then ``x``.
 
 The pass never overrides a user-set ``gpu_block_size`` and skips any device map
 that already carries an inner ``GPU_ThreadBlock`` / ``GPU_ThreadBlock_Dynamic``
-map, or a map still tagged ``is_warp_tile`` and waiting to become one -- those
-derive the block size from the thread-block map, and a preset ``gpu_block_size``
-would conflict at codegen.
+map -- those derive the block size from the thread-block map, and a preset
+``gpu_block_size`` would conflict at codegen.
 """
 
 import math
@@ -246,14 +245,9 @@ def scope_owns_capacities(state: SDFGState, map_entry: nodes.MapEntry) -> bool:
 def owns_the_thread_block(node) -> bool:
     """True iff ``node`` is a map that gives its enclosing kernel a thread-block level of its own.
 
-    Two spellings of one thing. A map already on a thread-block schedule is one. A map tagged
-    ``is_warp_tile`` is the other: the tag is a request the device offload could not honour, and
-    ``PromoteWarpTiles`` redeems it as ``GPU_ThreadBlock`` during codegen preprocessing. The tag has
-    to count here, because the promotion is still ahead of any pipeline that has not run that pass
-    itself -- a block size chosen now would meet a thread-block map that did not exist when it was
-    chosen, and codegen refuses that pair as a conflict rather than picking one.
+    A map ``BlockTileKernels`` later spreads over the lanes is not one yet: that pass clears the block size it chose.
     """
-    return isinstance(node, nodes.MapEntry) and (node.map.schedule in THREADBLOCK_SCHEDULES or node.map.is_warp_tile)
+    return isinstance(node, nodes.MapEntry) and node.map.schedule in THREADBLOCK_SCHEDULES
 
 
 def scope_contains_threadblock_map(state: SDFGState, map_entry: nodes.MapEntry) -> bool:

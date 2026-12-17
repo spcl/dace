@@ -29,7 +29,6 @@ from dace.transformation.passes.gpu_specialization.gpu_stream_wiring import GPUS
 from dace.transformation.passes.gpu_specialization.grid_stride_kernels import GridStrideKernels
 from dace.transformation.passes.gpu_specialization.kernel_loops_to_threads import KernelLoopsToThreads
 from dace.transformation.passes.gpu_specialization.promote_host_maps_to_kernels import PromoteHostMapsToKernels
-from dace.transformation.passes.gpu_specialization.promote_warp_tiles import PromoteWarpTiles
 from dace.transformation.passes.gpu_specialization.scatter_reduce_passes import (
     ExpandScatterReduce,
     LiftScatterToScatterReduce,
@@ -119,8 +118,6 @@ class GPUCodegenPreprocessPipeline(Pipeline):
         #   * SequentialMegakernelBodies after ExpandLibraryNodes and before AddThreadBlockMaps: an expansion or the
         #     default schedule can put a thread-block map in a megakernel, which would then go untiled
         #   * SynchronizeStreamUnawareGPUCallbacks after GPUStreamWiring
-        #   * PromoteWarpTiles before AddThreadBlockMaps: a kernel with a pending ``is_warp_tile`` takes its
-        #     thread-block level from the tile
         #   * MoveArrayOutOfKernel before AddThreadBlockMaps: host-side allocation sizes take no thread-block symbols
         #   * GridStrideKernels right after AddThreadBlockMaps, whose (GPU_Device, GPU_ThreadBlock) pair it folds
         #   * DemoteKernelInternalArraysToScalars before ReinferConnectorTypes, which types the reset connectors
@@ -145,7 +142,6 @@ class GPUCodegenPreprocessPipeline(Pipeline):
                 ExpandLibraryNodes(),
                 SequentialMegakernelBodies(),
                 SynchronizeStreamUnawareGPUCallbacks(),
-                PromoteWarpTiles(),
                 AddThreadBlockMaps(),
                 GridStrideKernels(),
                 DemoteKernelInternalArraysToScalars(),

@@ -416,8 +416,7 @@ def split_out(state: SDFGState, entry: nodes.MapEntry, outer: list[str]) -> node
 def collapse_into_inner_map(state: SDFGState, entry: nodes.MapEntry) -> bool:
     """Collapse ``entry`` with the one map its body holds when the two are perfectly nested; whether it did."""
     inner = [n for n in state.scope_children()[entry] if isinstance(n, nodes.MapEntry)]
-    # A warp tile is a thread block PromoteWarpTiles redeems after the offload: collapsing would erase it.
-    if len(inner) != 1 or inner[0].map.is_warp_tile:
+    if len(inner) != 1:
         return False
     where = {"outer_map_entry": entry, "inner_map_entry": inner[0]}
     if not MapCollapse.can_be_applied_to(state.sdfg, **where):

@@ -513,6 +513,16 @@ required:
                             Can be set to 'max' to maximize occupancy.
                         default: '128,1,1'
 
+                    min_block_map_extent:
+                        type: int
+                        title: Smallest map a kernel spreads over the threads of a block
+                        description: >
+                            A map nested in a GPU kernel is spread over the threads of a block
+                            (``BlockTileKernels``) unless its extent is a constant below this value or
+                            it spans ``SMALL`` symbols only. A constant map below this value runs
+                            sequentially in each thread, unrolled.
+                        default: 8
+
                     chiplet_number:
                         type: int
                         title: Number of chiplets of the target GPU
