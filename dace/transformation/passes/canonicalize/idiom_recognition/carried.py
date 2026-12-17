@@ -40,7 +40,6 @@ from dace.sdfg.utils import value_edges
 from dace.subsets import Subset, as_range
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation.dataflow.wcr_conversion import AugAssignToWCR
-from dace.transformation.interstate.loop_to_map import Refusal
 from dace.transformation.passes.analysis import loop_analysis
 from dace.transformation.passes.analysis.array_facts import scalar_like
 from dace.transformation.passes.analysis.loop_analysis import enclosing_loops
@@ -71,7 +70,6 @@ from dace.transformation.passes.loop_to_reduce import (
     map_tasklet_augassign_candidates,
     only_read_modify_written,
 )
-from dace.transformation.passes.parallelization.parallelize_loops import loop_parallelizes, rescuing_wcr
 
 __all__ = [
     "ACC_PREV",
@@ -79,7 +77,6 @@ __all__ = [
     "Carried",
     "ChainStep",
     "AccumulatorCopiesToWcr",
-    "CarriedAccumulationToWcr",
     "LiftReductions",
     "Row",
     "ScanRow",
@@ -2109,16 +2106,6 @@ def fold_identity_seeds(sdfg: SDFG) -> int:
     return folded
 
 
-def updated_containers(loop: LoopRegion) -> set[str]:
-    """Containers a tasklet in ``loop`` both reads and writes: the candidates for an in-place update."""
-    names: set[str] = set()
-    for state in loop.states():
-        for tasklet in [n for n in state.nodes() if isinstance(n, nodes.Tasklet)]:
-            reads = {e.data.data for e in state.in_edges(tasklet) if not e.data.is_empty()}
-            names |= reads & {e.data.data for e in state.out_edges(tasklet) if not e.data.is_empty()}
-    return names
-
-
 def updates_of(state: SDFGState, name: str) -> list[tuple[nodes.Tasklet, AugAssignToWCR | None]]:
     """Each tasklet in ``state`` reading and writing ``name``, with its WCR-matching update or ``None``."""
     found: list[tuple[nodes.Tasklet, AugAssignToWCR | None]] = []
@@ -2177,69 +2164,6 @@ def convert_updates(loop: LoopRegion, name: str) -> int:
             return converted
 
 
-def writes_move_with_the_iteration(loop: LoopRegion, name: str) -> bool:
-    """Whether every write of ``name`` addresses through the loop variable or a body-defined symbol."""
-    moving = loop_analysis.body_local_symbols(loop) | {loop.loop_variable}
-    found = False
-    for state in loop.states():
-        for node in state.data_nodes():
-            if node.data != name:
-                continue
-            for edge in state.in_edges(node):
-                if edge.data.is_empty():
-                    continue
-                subset = edge.data.get_dst_subset(edge, state)
-                if subset is None or not {str(sym) for sym in subset.free_symbols} & moving:
-                    return False
-                found = True
-    return found
-
-
-def wcr_writes(loop: LoopRegion) -> dict[str, int]:
-    """Per container, how many tasklets in ``loop`` write it with WCR (converted now or by an earlier run)."""
-    counts: dict[str, int] = {}
-    for state in loop.states():
-        for tasklet in [n for n in state.nodes() if isinstance(n, nodes.Tasklet)]:
-            for edge in state.out_edges(tasklet):
-                if not edge.data.is_empty() and edge.data.wcr is not None:
-                    counts[edge.data.data] = counts.get(edge.data.data, 0) + 1
-    return counts
-
-
-def carried_accumulation_to_wcr(sdfg: SDFG) -> int:
-    """Turn refused loops' in-place ``X[s] = X[s] + r`` updates into WCR so they map; how many."""
-    ForwardValues().apply_pass(sdfg, {})
-    converted = 0
-    for entry in index_loops(sdfg):
-        loop = entry.loop
-        updated = updated_containers(loop)
-        wcr_counts = wcr_writes(loop)
-        if not updated and not wcr_counts:
-            continue
-        names = rescuing_wcr(
-            loop,
-            lambda r: (
-                r.kind is Refusal.NON_UNIQUE_WRITE
-                and (r.container in updated or r.container in wcr_counts)
-                and writes_move_with_the_iteration(loop, r.container)
-                and only_read_modify_written(loop, r.container)
-            ),
-        )
-        if names:
-            if all_convertible(loop, names):
-                converted += sum(wcr_counts.get(name, 0) for name in names)
-                for name in sorted(names):
-                    converted += convert_updates(loop, name)
-        elif loop_parallelizes(loop):
-            # Already parallelizes on converted updates: report them so the watched mapping site fires.
-            ready = {
-                n for n in wcr_counts if writes_move_with_the_iteration(loop, n) and only_read_modify_written(loop, n)
-            }
-            if ready and all_convertible(loop, ready):
-                converted += sum(wcr_counts[name] for name in ready)
-    return converted
-
-
 class FoldCombines(ppl.Pass):
     """Fold every identity seed and every ``X[s] = op(X[s], Reduce(op, A))`` into its Reduce (:func:`fold_seed`,
     :func:`fold_combine`): the seeds and combines late forwarding exposes after recognize (velocity's
@@ -2275,25 +2199,6 @@ class AccumulatorCopiesToWcr(ppl.Pass):
     def apply_pass(self, sdfg: SDFG, pipeline_results: dict[str, Any]) -> int | None:
         """:returns: how many rewrites ran, or ``None``."""
         return accumulator_copies_to_wcr(sdfg)
-
-
-class CarriedAccumulationToWcr(ppl.Pass):
-    """Turn refused loops' in-place ``X[s] = X[s] + r`` updates into WCR so they map."""
-
-    CATEGORY: str = "Canonicalization"
-
-    def modifies(self) -> ppl.Modifies:
-        return ppl.Modifies.Everything
-
-    def should_reapply(self, modified: ppl.Modifies) -> bool:
-        return False
-
-    def depends_on(self) -> set[type[ppl.Pass] | ppl.Pass]:
-        return set()
-
-    def apply_pass(self, sdfg: SDFG, pipeline_results: dict[str, Any]) -> int | None:
-        """:returns: how many updates were converted, or ``None``."""
-        return carried_accumulation_to_wcr(sdfg) or None
 
 
 @properties.make_properties
