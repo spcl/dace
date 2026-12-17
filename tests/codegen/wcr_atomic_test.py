@@ -1,5 +1,7 @@
-# Copyright 2019-2023 ETH Zurich and the DaCe authors. All rights reserved.
+# Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
 """Tests atomic WCR detection in code generation."""
+
+import numpy as np
 
 import dace
 
@@ -80,9 +82,15 @@ def _nested_wcr_sdfg(through_view: bool) -> dace.SDFG:
     return sdfg
 
 
-def test_wcr_nested_atomic():
-    code: str = _nested_wcr_sdfg(through_view=False).generate_code()[0].code
-    assert code.count("atomic(") == 1
+# Reproducer: ault gate 940285. A map folding into one element through a nested SDFG takes a reduction clause on
+# that element (2007bb83fe) instead of an atomic per write; the run checks the clause reaches the nested write.
+def test_wcr_nested_one_element_takes_the_reduction_clause():
+    sdfg = _nested_wcr_sdfg(through_view=False)
+    code: str = sdfg.generate_code()[0].code
+    assert "reduction(+:A[5:1])" in code and code.count("atomic(") == 0
+    A = np.zeros(1000)
+    sdfg(A=A)
+    assert A[5] == 1000 and np.count_nonzero(A) == 1
 
 
 def test_wcr_through_view_atomic():
@@ -115,6 +123,6 @@ if __name__ == "__main__":
     test_wcr_strided_atomic()
     test_wcr_strided_nonatomic()
     test_wcr_strided_nonatomic_offset()
-    test_wcr_nested_atomic()
+    test_wcr_nested_one_element_takes_the_reduction_clause()
     test_wcr_through_view_atomic()
     test_wcr_through_view_leaving_the_map_exit_atomic()

@@ -272,16 +272,22 @@ def test_a_chained_tail_bound_guard_is_not_batched_and_keeps_its_numerics():
     check_declined_numerics("chained_tail_bound_guard", chained_tail_bound_guard_products, a_index, rows)
 
 
-def test_a_carry_in_read_in_the_work_is_not_batched_and_keeps_its_numerics():
-    """``u`` is read in the work and assigned only in the tail; cloning would rename it uninitialized."""
+# Reproducer: ault gate 940285. Early demotion of fresh symbols (2007bb83fe) makes ``u`` a container, so the product,
+# which never reads ``u``, batches; the carried ``u`` still reaches each row.
+def test_a_carry_in_read_in_the_work_batches_the_product_and_keeps_its_numerics():
+    """``u`` is read in the work and assigned only in the tail; the product does not read it."""
+    sdfg = carry_in_guard_products.to_sdfg(simplify=True)
+    sdfg.name = "carry_in_guard"
+    canonicalize(sdfg, target="gpu")
+    assert [n for n, parent_state in sdfg.all_nodes_recursive() if isinstance(n, BatchedMatMul)]
+    sdfg.validate()
     a_index = np.array([[1, 0], [2, 1], [0, 2], [3, 3]], dtype=np.int64)
-    rows = [
-        lambda a, w: a[0] @ w + 0,
-        lambda a, w: a[1] @ w + 1,
-        lambda a, w: a[2] @ w + 2,
-        lambda a, w: a[3] @ w + 0,
-    ]
-    check_declined_numerics("carry_in_guard", carry_in_guard_products, a_index, rows)
+    rng = np.random.default_rng(7)
+    a_blocks, W = rng.random((4, 3, 3)), rng.random((3, 3))
+    C = np.zeros((12, 3))
+    sdfg(a_index=a_index, a_blocks=a_blocks, W=W, C=C, NA=4, BS=3)
+    ref = np.concatenate([a_blocks[ia] @ W + u for ia, u in enumerate([0, 1, 2, 0])])
+    assert np.allclose(C, ref, rtol=1e-12), (C, ref)
 
 
 def test_chained_dominating_guard_bindings_are_batched():
@@ -330,5 +336,5 @@ if __name__ == "__main__":
     test_a_tail_bound_guard_is_not_batched_and_keeps_its_numerics()
     test_a_rebound_rhs_guard_is_not_batched_and_keeps_its_numerics()
     test_a_chained_tail_bound_guard_is_not_batched_and_keeps_its_numerics()
-    test_a_carry_in_read_in_the_work_is_not_batched_and_keeps_its_numerics()
+    test_a_carry_in_read_in_the_work_batches_the_product_and_keeps_its_numerics()
     test_chained_dominating_guard_bindings_are_batched()
