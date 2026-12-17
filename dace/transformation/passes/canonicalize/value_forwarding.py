@@ -30,6 +30,7 @@ from dace.sdfg.state import (
     LoopRegion,
     SDFGState,
     SymbolResolver,
+    block_writes,
     is_written,
 )
 from dace.sdfg.tasklet_utils import tasklet_assignment
@@ -111,16 +112,6 @@ def reachable_nodes(state: SDFGState, start: nodes.Node, forward: bool = True) -
 def writers(state: SDFGState, name: str) -> list[nodes.Node]:
     """The nodes through which ``state`` writes container ``name``: the access nodes it flows into."""
     return [node for node in state.data_nodes() if node.data == name and state.in_degree(node) > 0]
-
-
-def block_writes(block: ControlFlowBlock, name: str) -> bool:
-    """Whether ``block`` (any state inside it) writes ``name``."""
-    states = (
-        [block]
-        if isinstance(block, SDFGState)
-        else [item for item in block.all_control_flow_blocks() if isinstance(item, SDFGState)]
-    )
-    return any(is_written(state, node) for state in states for node in state.data_nodes() if node.data == name)
 
 
 def block_in(region: ControlFlowRegion, state: SDFGState) -> ControlFlowBlock | None:
