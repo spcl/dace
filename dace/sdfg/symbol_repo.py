@@ -111,6 +111,8 @@ def enclosing_bound_names(sdfg: "SDFG", owned: list[tuple[ScopeKey, ScopeOwner]]
         paths[owner] = path
         by_path.setdefault(path, []).append(owner)
     result: dict[ScopeOwner, set[str]] = {}
+    # One scope dict per state: every entry of a state shares it
+    scope_dicts: dict[Any, dict] = {}
     for key, owner in owned:
         path = paths[owner]
         names = {
@@ -125,7 +127,11 @@ def enclosing_bound_names(sdfg: "SDFG", owned: list[tuple[ScopeKey, ScopeOwner]]
             state = sdfg
             for index in key.graph:
                 state = state.nodes()[index]
-            sdict = state.scope_dict(validate=False)
+            # A cyclic state is invalid and state validation rejects it below, so skip its entry scopes rather
+            # than letting _scope_dict_inner recurse forever on the cycle
+            if state not in scope_dicts:
+                scope_dicts[state] = state.scope_dict(validate=False) if not state.has_cycles() else {}
+            sdict = scope_dicts[state]
             entry = sdict.get(owner)
             while isinstance(entry, nodes.EntryNode):
                 names |= bound_names(entry)
