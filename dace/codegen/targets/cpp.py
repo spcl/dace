@@ -1081,7 +1081,9 @@ class InterstateEdgeUnparser(cppunparse.CPPUnparser):
     def __init__(self, sdfg: SDFG, tree: ast.AST, file: IO[str], defined_symbols=None, framecode=None):
         self.sdfg = sdfg
         self.framecode = framecode
-        super().__init__(tree, 0, cppunparse.CPPLocals(), file, expr_semicolon=False, defined_symbols=defined_symbols)
+        # The SDFG's symbol types, so an operator can follow its operands' types (e.g. ``%`` on a ``double``)
+        symbols = {**sdfg.symbols, **(defined_symbols or {})}
+        super().__init__(tree, 0, cppunparse.CPPLocals(), file, expr_semicolon=False, defined_symbols=symbols)
 
     def _Name(self, t: ast.Name):
         if t.id not in self.sdfg.arrays:
