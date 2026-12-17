@@ -1,10 +1,13 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
-"""A histogram over a clamped bin index reduces into per-thread rows, not through atomics on shared bins."""
+"""A histogram over a clamped bin index reduces into copies per thread, not through atomics on shared bins."""
+
+from unittest import mock
 
 import numpy as np
 
 import dace
 from dace.codegen.cpf import EntrySignature, render
+from dace.transformation.passes.analysis import scatter_privatization
 from dace.transformation.passes.canonicalize.finalize import finalize_for_target
 from dace.transformation.passes.canonicalize.pipeline import canonicalize
 from tests.codegen.cpf.conftest import build_standalone, call_standalone
@@ -69,7 +72,7 @@ def run_histogram(sdfg: dace.SDFG, result, h: int, w: int, bins: int) -> None:
 # destination, so every pixel took an atomic on shared bins, 0.18x numba (histogram_equalization, L sweep 927096)
 def test_a_workspace_histogram_reduces_into_per_thread_copies():
     sdfg, result = render_histogram(cpf_ws_histogram)
-    assert "reduction(+:" in result.code or "range-private" in result.code, result.code
+    assert "hist_thread_private" in result.code, result.code
     run_histogram(sdfg, result, 150, 130, 64)
 
 
@@ -78,10 +81,11 @@ def test_a_workspace_histogram_reduces_into_per_thread_copies():
 # nest uncollapsed since 21aa5aa378 (a ``for i: for j:`` histogram chunks its rows and walks each row), so the chunk over
 # both axes comes from a two-dimensional map
 def test_a_range_private_chunk_steps_its_indices_without_dividing():
-    sdfg, result = render_histogram(cpf_ws_histogram_2d)
-    assert "range-private" in result.code, result.code
-    divisions = [line.strip() for line in result.code.splitlines() if "% (W)" in line]
-    assert divisions and all(line.startswith("int64_t __rp") for line in divisions), divisions
+    with mock.patch.object(scatter_privatization, "THREAD_PRIVATE_BYTES", 0):
+        sdfg, result = render_histogram(cpf_ws_histogram_2d)
+    assert "hist_range_private" in result.code, result.code
+    divisions = [line.strip() for line in result.code.splitlines() if "% (W)" in line or "/ (W)" in line]
+    assert not divisions, divisions
     # 37 x 53 pixels: the thread chunks start inside rows, so the carry crosses a row in every chunk
     run_histogram(sdfg, result, 37, 53, 64)
 

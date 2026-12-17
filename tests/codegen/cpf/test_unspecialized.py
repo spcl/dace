@@ -61,13 +61,10 @@ def arguments(n: int, m: int) -> tuple[dict[str, np.ndarray], dict[str, np.ndarr
 
 def test_unspecialized_cpu_form_scatters_by_atomics_and_runs_correct():
     sdfg = finalized("cpf_unspecialized_cpu", "cpu", specialize=False)
-    for node, owner in sdfg.all_nodes_recursive():
-        if isinstance(node, dace.nodes.MapEntry):
-            assert not node.map.omp_range_privatize, node.map.label
     rendering = render(sdfg)
     code = rendering.code
     assert "#pragma omp atomic update" in code, code
-    assert "range-private" not in code and "__rp" not in code, code
+    assert "_range_private" not in code and "_thread_private" not in code, code
     assert "cblas_dgemm" in code, code
     library = build_standalone(code, rendering.sdfg.name, link=rendering.link)
     data, expected = arguments(48, 4000)
@@ -75,9 +72,10 @@ def test_unspecialized_cpu_form_scatters_by_atomics_and_runs_correct():
     assert_matches(expected, {name: data[name] for name in expected}, rendering.sdfg.name)
 
 
-def test_specialized_cpu_form_still_range_privatizes_the_scatter():
+def test_specialized_cpu_form_still_privatizes_the_scatter():
     code = render(finalized("cpf_specialized_cpu", "cpu", specialize=True)).code
-    assert "range-private scatter reduction into h" in code, code
+    # ``h`` has a symbolic size: whole copies per thread while they are small, copies of the written rows past that
+    assert "h_thread_private" in code and "h_range_private" in code, code
 
 
 @pytest.mark.gpu
@@ -112,5 +110,5 @@ def test_unspecialized_cuda_form_uses_the_default_block_and_atomics_and_runs_cor
 
 if __name__ == "__main__":
     test_unspecialized_cpu_form_scatters_by_atomics_and_runs_correct()
-    test_specialized_cpu_form_still_range_privatizes_the_scatter()
+    test_specialized_cpu_form_still_privatizes_the_scatter()
     test_unspecialized_cuda_form_uses_the_default_block_and_atomics_and_runs_correct()

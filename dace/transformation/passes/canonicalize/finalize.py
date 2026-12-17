@@ -71,9 +71,6 @@ from dace.transformation.passes.cpu_specialization.if_convert_map_bodies import 
 from dace.transformation.passes.cpu_specialization.interchange_column_folds import InterchangeColumnFolds
 from dace.transformation.passes.cpu_specialization.interchange_loops_into_lane_maps import InterchangeLoopsIntoLaneMaps
 from dace.transformation.passes.cpu_specialization.pipeline import cpu_specialize
-from dace.transformation.passes.cpu_specialization.range_privatize_scatter_reductions import (
-    RangePrivatizeScatterReductions,
-)
 from dace.transformation.passes.cpu_specialization.recompute_elementwise_reads import RecomputeElementwiseReads
 from dace.transformation.passes.cpu_specialization.strip_mine_interchange import StripMineInterchange
 from dace.transformation.passes.equalize_symbol_dtypes import equalized
@@ -87,6 +84,7 @@ from dace.transformation.passes.gpu_specialization.gpu_specialization_pipeline i
     gpu_specialize_offloaded,
 )
 from dace.transformation.passes.gpu_specialization.owner_axes_to_threads import OwnerAxesToThreads
+from dace.transformation.passes.gpu_specialization.scatter_reduce_passes import privatize_cpu_scatters
 from dace.transformation.passes.length_one_array_scalar_conversion import ConvertLengthOneArraysToScalars
 from dace.transformation.passes.minimize_transients import MinimizeTransients
 from dace.transformation.passes.offloading.batch_map_products import BatchMapProducts
@@ -540,6 +538,15 @@ def outermost_map(state: SDFGState, node: nodes.Node) -> nodes.EntryNode | None:
     return outer
 
 
+def iteration_scope(state: SDFGState, node: nodes.Node) -> nodes.EntryNode | None:
+    """The outermost scope entry around ``node`` whose iterations each allocate it, or ``None``: a thread team
+    (``CPU_Persistent``) allocates once per thread for the whole region, as its body's copies per thread need."""
+    outer = outermost_map(state, node)
+    if isinstance(outer, nodes.MapEntry) and outer.map.schedule == dtypes.ScheduleType.CPU_Persistent:
+        return None
+    return outer
+
+
 def force_map_scoped_registers(sdfg: SDFG, in_map: bool = False) -> int:
     """Pin every transient array allocated inside a map body to ``StorageType.Register(force=True)``: it lives for one iteration, and unforced, codegen moves a symbolically sized one to the heap."""
     homes: dict[str, set[tuple[SDFGState, nodes.EntryNode | None]]] = {}
@@ -547,9 +554,9 @@ def force_map_scoped_registers(sdfg: SDFG, in_map: bool = False) -> int:
     for state in sdfg.states():
         for node in state.nodes():
             if isinstance(node, nodes.AccessNode):
-                homes.setdefault(node.data, set()).add((state, outermost_map(state, node)))
+                homes.setdefault(node.data, set()).add((state, iteration_scope(state, node)))
             elif isinstance(node, nodes.NestedSDFG):
-                pinned += force_map_scoped_registers(node.sdfg, in_map or outermost_map(state, node) is not None)
+                pinned += force_map_scoped_registers(node.sdfg, in_map or iteration_scope(state, node) is not None)
     for name, desc in sdfg.arrays.items():
         if not (
             # A Scalar too: storage inference puts a scope-lifetime one in a loop on the heap.
@@ -896,8 +903,8 @@ def finalize_stages(
         # tile: one worksharing construct outside the carry.
         tiled = StripMineInterchange().apply_pass(sdfg, {})
         if tiled is not None:
-            # A tile loop that folds into a scatter takes the range-private reduction its tiled map had
-            RangePrivatizeScatterReductions().apply_pass(sdfg, {})
+            # A tile loop that folds into a scatter takes the copy per thread its tiled map had
+            privatize_cpu_scatters(sdfg)
         if HoistParallelRegion().apply_pass(sdfg, {}) is not None or tiled is not None:
             infer_types.infer_connector_types(sdfg)
     # The states specialization adds beside states they fuse with: a flag set ahead of a privatized loop, an

@@ -1,15 +1,16 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
-"""CPF units lower ``Map.omp_range_privatize`` scatters to per-thread private rows instead of a whole-array
-``reduction(+:f[0:M])`` clause, in plain C that is also C++ (no ``range_private.h``)."""
+"""CPF units lower ``range_private`` ScatterReduce scatters to per-thread copies of the rows each thread writes
+instead of a whole-array ``reduction(+:f[0:M])`` clause, in plain C that is also C++ (no DaCe runtime header)."""
+
+from unittest import mock
 
 import numpy as np
 import pytest
 
 import dace
 from dace.codegen.cpf import render as render_sdfg
-from dace.transformation.passes.cpu_specialization.range_privatize_scatter_reductions import (
-    RangePrivatizeScatterReductions,
-)
+from dace.transformation.passes.analysis import scatter_privatization
+from dace.transformation.passes.gpu_specialization.scatter_reduce_passes import privatize_cpu_scatters
 from tests.codegen.cpf.conftest import (
     assert_matches,
     assert_standalone,
@@ -54,7 +55,9 @@ def render_range_private(
             node.map.schedule = dace.ScheduleType.CPU_Multicore
             node.map.omp_parallel_if = parallel_if
     if range_privatize:
-        assert RangePrivatizeScatterReductions().apply_pass(sdfg, {})
+        # Every array fold takes the copies of only the rows a thread writes
+        with mock.patch.object(scatter_privatization, "THREAD_PRIVATE_BYTES", 0):
+            assert privatize_cpu_scatters(sdfg)
     rendering = render_sdfg(sdfg, language=language)
     assert_standalone(rendering.code, name, language=language)
     # The lowering adds no warning (unprivatized, the entry's unused extent ``M`` warns, which is not its own)
@@ -75,8 +78,8 @@ def test_a_lulesh_scatter_takes_private_rows_not_a_whole_array_clause(language: 
     name = f"cpf_rp_scatter_{'c' if language == 'c' else 'cxx'}"
     sdfg, code = render_range_private(element_scatter, name, language)
     assert "reduction(+:f" not in code, code
-    assert "range-private pre-pass:" in code and "range-private fold:" in code, code
-    assert "range_private.h" not in code and "dace::" not in code, code
+    assert "f_range_private" in code, code
+    assert "dace::" not in code, code
     conn, nodes = hex_mesh(997)
     v = np.random.default_rng(3).random((997, 8))
     f = np.random.default_rng(4).random(nodes)
@@ -92,7 +95,7 @@ def test_a_lulesh_scatter_takes_private_rows_not_a_whole_array_clause(language: 
 def test_an_unprivatized_scatter_takes_atomics_not_a_whole_array_clause(language: str):
     name = f"cpf_rp_atomic_{'c' if language == 'c' else 'cxx'}"
     sdfg, code = render_range_private(element_scatter, name, language, range_privatize=False)
-    assert "reduction(+:f" not in code and "range-private" not in code, code
+    assert "reduction(+:f" not in code and "_range_private" not in code, code
     assert "#pragma omp atomic update" in code, code
     conn, nodes = hex_mesh(301)
     v = np.random.default_rng(6).random((301, 8))
@@ -106,14 +109,11 @@ def test_an_unprivatized_scatter_takes_atomics_not_a_whole_array_clause(language
 
 
 @pytest.mark.parametrize("language", ["c", "c++"])
-def test_two_scatters_of_one_index_in_a_time_loop_share_one_hoisted_pre_pass(language: str):
+def test_two_scatters_of_one_index_in_a_time_loop_take_row_copies(language: str):
     name = f"cpf_rp_steps_{'c' if language == 'c' else 'cxx'}"
     sdfg, code = render_range_private(element_scatter_steps, name, language)
     assert "reduction(+:" not in code, code
-    # One pre-pass for both loops, rebuilt only when the time loop is entered anew; the second copies its spans
-    assert code.count("range-private pre-pass:") == 1, code
-    assert code.count("range-private rebuild:") == 2, code
-    assert "_cache = NULL;" in code, code
+    assert "f_range_private" in code and "g_range_private" in code, code
     conn, nodes = hex_mesh(501)
     v = np.random.default_rng(5).random((501, 8))
     f, g = np.zeros(nodes), np.zeros(nodes)
@@ -130,18 +130,17 @@ def test_two_scatters_of_one_index_in_a_time_loop_share_one_hoisted_pre_pass(lan
 
 
 @pytest.mark.parametrize("language", ["c", "c++"])
-def test_a_serial_scatter_skips_private_bookkeeping(language: str):
+def test_a_serial_scatter_opens_its_team_only_past_the_threshold(language: str):
     name = f"cpf_rp_serial_{'c' if language == 'c' else 'cxx'}"
     sdfg, code = render_range_private(element_scatter_steps, name, language, parallel_if="N >= 256")
-    for p in ("__rp0", "__rp1"):
-        assert f"#pragma omp parallel num_threads({p}_nt) if(" in code, code
-        assert code.count(f"if ({p}_T > 1) {{") == 2, code
-        assert f"* const {p}_priv_f = ({p}_T > 1) ?" in code or f"* const {p}_priv_g = ({p}_T > 1) ?" in code, code
+    # Below the threshold the team is one thread, which folds into its rows alone. Each scatter has two versions,
+    # whole copies while ``M`` is small and row copies past it, so four teams, each with the threshold
+    assert code.count("#pragma omp parallel if(") == code.count("#pragma omp parallel") == 4, code
     conn, nodes = hex_mesh(7)
     v = np.random.default_rng(15).random((7, 8))
     f, g = np.zeros(nodes), np.zeros(nodes)
     expected_f, expected_g = f.copy(), g.copy()
-    for _ in range(3):
+    for step in range(3):
         np.add.at(expected_f, conn, v.reshape(-1))
         np.add.at(expected_g, conn, expected_f[conn] * v.reshape(-1))
     call_standalone(
@@ -157,7 +156,7 @@ if __name__ == "__main__":
     test_a_lulesh_scatter_takes_private_rows_not_a_whole_array_clause("c++")
     test_an_unprivatized_scatter_takes_atomics_not_a_whole_array_clause("c")
     test_an_unprivatized_scatter_takes_atomics_not_a_whole_array_clause("c++")
-    test_two_scatters_of_one_index_in_a_time_loop_share_one_hoisted_pre_pass("c")
-    test_two_scatters_of_one_index_in_a_time_loop_share_one_hoisted_pre_pass("c++")
-    test_a_serial_scatter_skips_private_bookkeeping("c")
-    test_a_serial_scatter_skips_private_bookkeeping("c++")
+    test_two_scatters_of_one_index_in_a_time_loop_take_row_copies("c")
+    test_two_scatters_of_one_index_in_a_time_loop_take_row_copies("c++")
+    test_a_serial_scatter_opens_its_team_only_past_the_threshold("c")
+    test_a_serial_scatter_opens_its_team_only_past_the_threshold("c++")

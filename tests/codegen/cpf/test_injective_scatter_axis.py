@@ -233,7 +233,8 @@ def test_a_flag_guarded_species_scatter_renders_and_matches():
 def test_an_index_that_moves_with_the_reduced_axis_stays_a_reduction():
     """``nl[ig + na]`` hits one element from ``(ig, na)`` and ``(ig + 1, na - 1)``: no axis is distinct."""
     sdfg, code = lowered(shifted, "cpf_injective_scatter_shifted")
-    assert not class_lines(code)[0].startswith("// parallel -- independent"), code
+    # A reduction folds into copies per thread; a distinct axis would write rhoc in place
+    assert "rhoc_thread_private" in code and "rhoc_range_private" in code, code
 
 
 if __name__ == "__main__":

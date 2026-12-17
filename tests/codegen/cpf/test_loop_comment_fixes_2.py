@@ -24,18 +24,13 @@ M = dace.symbol("M")
 T = dace.symbol("T")
 
 
-def bench_c(program: dace.program, name: str, range_privatize: bool = True, lift: bool = True) -> str:
-    """``program`` as the bench renders it for the CPU: canonicalized, finalized, LLM-friendly C; without
-    ``range_privatize``, a scatter keeps the array-section clause it has where range privatization refuses; without
-    ``lift``, a guard's zero-stride arm stays the sequential loop and does not lift to a reduction."""
+def bench_c(program: dace.program, name: str, lift: bool = True) -> str:
+    """``program`` as the bench renders it for the CPU: canonicalized, finalized, LLM-friendly C; without ``lift``, a
+    guard's zero-stride arm stays the sequential loop and does not lift to a reduction."""
     sdfg = program.to_sdfg(simplify=True)
     sdfg.name = name
     canonicalize(sdfg, validate=True, validate_all=False, target="cpu", lift=lift)
     finalize_for_target(sdfg, "cpu", validate=True)
-    if not range_privatize:
-        for node, parent in sdfg.all_nodes_recursive():
-            if isinstance(node, dace.nodes.MapEntry):
-                node.map.omp_range_privatize = False
     return render(sdfg, language="c", llm_friendly=True).code
 
 
@@ -205,23 +200,23 @@ def test_a_gpu_fallback_arm_says_it_runs_on_the_host_and_what_it_copies():
 
 @pytest.mark.parametrize("dtype", [dace.float64, dace.complex128], ids=["real", "complex"])
 def test_an_unprivatized_scatter_takes_atomics_not_an_array_section(dtype):
-    """A scatter range privatization does not lower takes per-element atomics, never a whole-array copy per thread:
-    a copy per thread is a ScatterReduce implementation's choice. A complex element takes one atomic per part."""
+    """A scatter folds into copies per thread (a ScatterReduce implementation's choice), never an array-section
+    clause; the copies commit with per-element atomics that say why. A complex element takes one atomic per part."""
 
     @dace.program
     def hist(a: dtype[N], idx: dace.int64[N], h: dtype[M]):
         for i in range(N):
             h[idx[i]] += a[i]
 
-    code = bench_c(hist, f"cpf_review2_hist_atomic_{dtype.to_string()}", range_privatize=False)
+    code = bench_c(hist, f"cpf_review2_hist_atomic_{dtype.to_string()}")
     assert "reduction(+:h" not in code and "reduction(cpf_cadd:h" not in code, code
     (line,) = [line for line in comment_above(code, "#pragma omp atomic update") if "atomic update:" in line]
     assert "the index may repeat across iterations" in line, line
 
 
-def test_a_range_privatized_scatter_says_each_thread_holds_only_its_rows():
-    """A range-privatized scatter has no array-section clause: its class line, above the body loop, says what each
-    thread holds instead."""
+def test_a_scatter_into_a_symbolic_array_holds_whole_or_row_copies_per_thread():
+    """A scatter into an array of run-time size has no array-section clause: each thread folds into a copy of the
+    whole array where the copies stay small, else into a copy of only the rows it writes."""
 
     @dace.program
     def hist(a: dace.float64[N], idx: dace.int64[N], h: dace.float64[M]):
@@ -230,9 +225,7 @@ def test_a_range_privatized_scatter_says_each_thread_holds_only_its_rows():
 
     code = bench_c(hist, "cpf_review2_hist_rp")
     assert "reduction(+:h" not in code, code
-    (line,) = [line for line in code.splitlines() if "parallel -- reduction: + into h" in line]
-    assert "each thread holds a private copy of only the rows its chunk writes" in line, line
-    assert "range-private pre-pass:" in code, code
+    assert "h_thread_private" in code and "h_range_private" in code, code
 
 
 def test_a_fork_note_simplifies_its_trip_counts_and_bounds_a_moving_one():
@@ -555,7 +548,7 @@ if __name__ == "__main__":
     test_a_gpu_fallback_arm_says_it_runs_on_the_host_and_what_it_copies()
     test_an_unprivatized_scatter_takes_atomics_not_an_array_section(dace.float64)
     test_an_unprivatized_scatter_takes_atomics_not_an_array_section(dace.complex128)
-    test_a_range_privatized_scatter_says_each_thread_holds_only_its_rows()
+    test_a_scatter_into_a_symbolic_array_holds_whole_or_row_copies_per_thread()
     test_a_fork_note_simplifies_its_trip_counts_and_bounds_a_moving_one()
     test_an_inline_fused_scan_names_the_scan_not_the_kernel_function()
     test_a_carried_counter_is_named_without_a_stray_space()

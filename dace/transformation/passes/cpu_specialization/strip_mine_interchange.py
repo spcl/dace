@@ -1451,9 +1451,6 @@ class StripMineInterchange(HoistParallelRegion):
             # The tile loop is the worksharing construct now; everything under it is one thread's.
             for entry in map_nest(statement.entry, statement.state.scope_children()):
                 entry.map.schedule = dtypes.ScheduleType.Sequential
-                # Range privatization is the tile loop's now (re-decided on it after tiling)
-                entry.map.omp_range_privatize = False
-                entry.map.omp_range_privatize_stale = None
             for target in statement.targets:
                 if target.nested is not None:
                     for inner, _ in target.nested.sdfg.all_nodes_recursive():

@@ -1374,23 +1374,6 @@ class Map:
         desc="Vectorize the innermost loop with an OpenMP simd clause",
         serialize_if=lambda m: m.omp_simd,
     )
-    omp_range_privatize = Property(
-        dtype=bool,
-        default=False,
-        category="Scheduling",
-        desc="Give each thread a private copy of only the span of a scatter-reduced array its chunk writes "
-        "(set by RangePrivatizeScatterReductions)",
-        serialize_if=lambda m: m.omp_range_privatize,
-    )
-    omp_range_privatize_stale = Property(
-        dtype=str,
-        default=None,
-        allow_none=True,
-        category="Scheduling",
-        desc="Persistent bool a state ahead of an enclosing loop sets: a range-privatized map re-runs its index "
-        "pre-pass only while it is set, else reuses the order of its previous execution",
-        serialize_if=lambda m: m.omp_range_privatize_stale is not None,
-    )
     tile_widths = ListProperty(
         element_type=int,
         default=None,

@@ -1,10 +1,13 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
 """A scatter whose row reads a scalar set before the map and gathers from a read-only array range-privatizes."""
 
+from unittest import mock
+
 import numpy as np
 
 import dace
 from dace.codegen.cpf import render
+from dace.transformation.passes.analysis import scatter_privatization
 from dace.transformation.passes.canonicalize.finalize import finalize_for_target
 from dace.transformation.passes.canonicalize.pipeline import canonicalize
 from tests.codegen.cpf.conftest import assert_matches, build_standalone, call_standalone
@@ -39,11 +42,13 @@ def reference(data: np.ndarray, radius: np.ndarray, bins: int) -> np.ndarray:
 def test_a_scatter_reading_a_set_scalar_and_a_gather_range_privatizes():
     sdfg = radial_histogram.to_sdfg(simplify=True)
     sdfg.name = "cpf_rp_radial_histogram"
-    canonicalize(sdfg, target="cpu", validate=True, validate_all=False)
-    finalize_for_target(sdfg, "cpu")
+    # Every array fold takes the copies of only the rows a thread writes
+    with mock.patch.object(scatter_privatization, "THREAD_PRIVATE_BYTES", 0):
+        canonicalize(sdfg, target="cpu", validate=True, validate_all=False)
+        finalize_for_target(sdfg, "cpu")
     rendering = render(sdfg, language="c")
     code = rendering.code
-    assert "range-private pre-pass:" in code and "range-private fold:" in code, code
+    assert "res_range_private" in code and "res_thread_private" not in code, code
     rng = np.random.default_rng(11)
     data, radius = rng.random(4099), rng.random(4099)
     res = np.zeros(37)

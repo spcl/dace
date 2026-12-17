@@ -73,12 +73,13 @@ def subtracted_histogram(binidx: dace.int64[N], weights: dace.float64[N]):
 
 # Helpers
 def privatized_folds(sdfg: dace.SDFG) -> list:
-    """The scatter folds CPU finalization privatized: maps range-privatized, and copies per thread."""
+    """The scatter folds CPU finalization privatized: copies per thread, of the whole target or of its rows."""
     return [
-        node
-        for node, _ in sdfg.all_nodes_recursive()
-        if isinstance(node, dace.nodes.MapEntry) and node.map.omp_range_privatize
-    ] + [name for g in sdfg.all_sdfgs_recursive() for name in g.arrays if name.endswith("_thread_private")]
+        name
+        for g in sdfg.all_sdfgs_recursive()
+        for name in g.arrays
+        if name.endswith("_thread_private") or "_range_private" in name
+    ]
 
 
 def codegen_text(sdfg: dace.SDFG) -> str:

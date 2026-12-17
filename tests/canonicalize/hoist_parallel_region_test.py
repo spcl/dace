@@ -41,11 +41,9 @@ from dace.transformation.passes.cpu_specialization.hoist_parallel_region import 
     HoistParallelRegion,
     narrow_whole_fills,
 )
-from dace.transformation.passes.cpu_specialization.range_privatize_scatter_reductions import (
-    RangePrivatizeScatterReductions,
-)
 from dace.transformation.passes.cpu_specialization.strip_mine_interchange import StripMineInterchange
 from dace.transformation.passes.cpu_specialization.supply_num_threads import SupplyNumThreads
+from dace.transformation.passes.gpu_specialization.scatter_reduce_passes import privatize_cpu_scatters
 from tests.cfg_tree import assert_tree_matches_a_reset, spy_on_resets
 from tests.corpus.tsvc import tsvc
 from tests.corpus.tsvc.tsvc_numpy import REFERENCES
@@ -1608,8 +1606,8 @@ def scatter_fold_sdfg():
 
 def test_strip_mine_cuts_a_scatter_fold_along_its_rows():
     """A loop that only folds into rows read at run time carries no dependence across tiles: the tiles take the
-    scatter map's rows (one worksharing construct, the loop inside each tile), and the tile loop keeps the fold as
-    its range-private reduction. Cut along the loop's own short axis instead, cp2k_trs4 ran one tile on one thread."""
+    scatter map's rows (one worksharing construct, the loop inside each tile), and the tile loop folds into copies per
+    thread. Cut along the loop's own short axis instead, cp2k_trs4 ran one tile on one thread."""
     # Reproducer: cp2k_density_matrix_trs4's sink scatter tiled along t1 (ceil(6/16) = 1 tile) with atomics
     sdfg = scatter_fold_sdfg()
     assert tiled(sdfg) is not None
@@ -1622,8 +1620,8 @@ def test_strip_mine_cuts_a_scatter_fold_along_its_rows():
     # Tiles of the rows ``0:N``, not of the loop's eight positions
     assert "N" in {str(symbol) for symbol in team.map.range.free_symbols}
     assert [e.data.wcr is not None for e in state.out_edges(state.exit_node(team))] == [True]
-    assert RangePrivatizeScatterReductions().apply_pass(sdfg, {}) is not None
-    assert team.map.omp_range_privatize
+    assert privatize_cpu_scatters(sdfg) == 1
+    assert any("out_" in name and "_private" in name for g in sdfg.all_sdfgs_recursive() for name in g.arrays)
     rng = np.random.default_rng(7)
     x = rng.integers(0, 5, 37).astype(np.int64)
     v = rng.random((37, 8))

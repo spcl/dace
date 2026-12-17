@@ -15,7 +15,7 @@
 import copy
 from typing import Any
 
-from dace import SDFG, dtypes, properties, symbolic
+from dace import SDFG, dtypes, properties, subsets, symbolic
 from dace.codegen.common import gpu_warp_size
 from dace.libraries.standard.nodes.scatter_reduce import ScatterReduce
 from dace.sdfg import nodes
@@ -26,10 +26,12 @@ from dace.transformation import pass_pipeline as ppl
 from dace.transformation.interstate.sdfg_nesting import InlineSDFG
 from dace.transformation.passes.analysis import block_private_scatter as bps
 from dace.transformation.passes.analysis import scatter_privatization
+from dace.transformation.passes.analysis.owner_axes import owned_by_iteration
 from dace.transformation.passes.analysis.scatter_reductions import (
     PRIVATIZABLE_OPS,
     scatter_reductions,
 )
+from dace.transformation.passes.cpu_specialization import range_private_scatter
 from dace.transformation.passes.cpu_specialization.thread_private_scatter import CPU_PARALLEL, find_parallel_map
 from dace.transformation.passes.gpu_specialization import scatter_reduce_lowering as lowering
 from dace.transformation.passes.gpu_specialization.coarsen_scatter_kernels import COVERAGE
@@ -40,6 +42,7 @@ ATOMICS = "atomics"
 SHARED = "block_private_shared"
 GLOBAL = "block_private_global"
 THREAD_PRIVATE = "thread_private"
+RANGE_PRIVATE = "range_private"
 WARP = "warp_private"
 
 
@@ -135,8 +138,7 @@ def runs_on_threads(state: SDFGState, entry: nodes.MapEntry) -> bool:
 def cpu_scatter_targets(state: SDFGState, entry: nodes.MapEntry) -> list[str]:
     """The arrays the parallel CPU map ``entry`` folds into that a copy per thread can take: one operator with an
     identity, an array with no start offset the map does not read, of a size no enclosing map grows."""
-    # A map the range privatization took keeps its copies of only the rows its chunks write
-    if not runs_on_threads(state, entry) or entry.map.omp_range_privatize:
+    if not runs_on_threads(state, entry):
         return []
     sdfg = state.sdfg
     return [
@@ -146,8 +148,21 @@ def cpu_scatter_targets(state: SDFGState, entry: nodes.MapEntry) -> list[str]:
         and scatter_privatization.plain_array(sdfg.arrays[name])
         # One element folds through an OpenMP reduction clause, as a scalar does
         and sdfg.arrays[name].total_size != 1
-        and not scatter_privatization.accumulator_scales_with_map(sdfg.arrays[name], entry)
+        and not rows_owned(state, entry, name)
     ]
+
+
+def rows_owned(state: SDFGState, entry: nodes.MapEntry, name: str) -> bool:
+    """Whether every iteration of ``entry`` folds into rows of ``name`` no other iteration touches: the dimensions the
+    exit names by one index are owned by the map's parameters (``out[j, 0:M]`` in a map over ``j``)."""
+    ranges = dict(zip(entry.map.params, entry.map.range.ndrange()))
+    for edge in state.in_edges(state.exit_node(entry)):
+        if edge.data.data != name or edge.data.is_empty():
+            continue
+        fixed = [dim for dim in edge.data.subset.ndrange() if symbolic.equal(dim[0], dim[1]) is True]
+        if not fixed or not owned_by_iteration(subsets.Range(fixed), entry.map.params, ranges):
+            return False
+    return True
 
 
 def lift_scope(state: SDFGState, entry: nodes.MapEntry, targets: list[str]) -> ScatterReduce:
@@ -216,6 +231,18 @@ class LiftCPUScatterToScatterReduce(ppl.Pass):
         return count or None
 
 
+def by_capacity(sizes: list, candidates: list[tuple[str, int]]) -> list[tuple[str, str]]:
+    """The ``(implementation, condition)`` of each of ``candidates``, an implementation and the largest size it holds,
+    that may hold all of ``sizes``: the condition checks the symbolic ones at run time."""
+    versions = []
+    for implementation, capacity in candidates:
+        if any(not symbolic.issymbolic(size) and int(size) > capacity for size in sizes):
+            continue
+        checks = [f"{symbolic.symstr(size)} <= {capacity}" for size in sizes if symbolic.issymbolic(size)]
+        versions.append((implementation, " and ".join(checks)))
+    return versions
+
+
 @properties.make_properties
 class SpecializeScatterReduce(ppl.Pass):
     """Set the implementation of every :class:`ScatterReduce` by the size of its targets (module docstring)."""
@@ -251,7 +278,7 @@ class SpecializeScatterReduce(ppl.Pass):
     def specialize(self, node: ScatterReduce, state: SDFGState) -> None:
         body = node.body
         if on_cpu(body):
-            node.implementation = THREAD_PRIVATE
+            self.specialize_cpu(node, state)
             return
         shape = lowering.kernel_shape(*lowering.find_kernel(body))
         if shape is None:
@@ -270,6 +297,27 @@ class SpecializeScatterReduce(ppl.Pass):
             )
             return
         self.version(node, state, sizes, global_possible, shared_possible)
+
+    def specialize_cpu(self, node: ScatterReduce, state: SDFGState) -> None:
+        """A copy of the whole target per thread while the copies stay small, else a copy of only the rows each thread
+        writes; a target as large as the map's iterations takes only the rows, or atomics where those are refused."""
+        body = node.body
+        entry = find_parallel_map(body)[1]
+        unsupported = range_private_scatter.range_unsupported(body, list(node.targets))
+        descs = [body.arrays[target] for target in node.targets]
+        if any(scatter_privatization.accumulator_scales_with_map(desc, entry) for desc in descs):
+            node.implementation = RANGE_PRIVATE if unsupported is None else ATOMICS
+            return
+        if unsupported is not None:
+            node.implementation = THREAD_PRIVATE
+            return
+        capacity = scatter_privatization.THREAD_PRIVATE_BYTES
+        sizes = [desc.total_size * desc.dtype.bytes for desc in descs]
+        if not any(symbolic.issymbolic(size, state.sdfg.constants) for size in sizes):
+            fits = all(int(size) <= capacity for size in sizes)
+            node.implementation = THREAD_PRIVATE if fits else RANGE_PRIVATE
+            return
+        self.branch(node, state, by_capacity(sizes, [(THREAD_PRIVATE, capacity)]), RANGE_PRIVATE)
 
     def by_size(self, shape: lowering.KernelShape, size: int, global_possible: bool, shared_possible: bool) -> str:
         # The warps of a block contend less than its threads: a copy per warp where they all fit shared memory
@@ -291,13 +339,6 @@ class SpecializeScatterReduce(ppl.Pass):
     ) -> None:
         """Replace ``state`` by a conditional block of one version per implementation the sizes allow: the first of
         the shared and the global copy whose capacity holds every target, else the atomics."""
-        cfg = state.parent_graph
-        branches = ConditionalBlock(f"{state.label}_block_private")
-        cfg.add_node(branches, is_start_block=cfg.start_block is state)
-        for edge in cfg.in_edges(state):
-            cfg.add_edge(edge.src, branches, copy.deepcopy(edge.data))
-        for edge in cfg.out_edges(state):
-            cfg.add_edge(branches, edge.dst, copy.deepcopy(edge.data))
         shape = lowering.kernel_shape(*lowering.find_kernel(node.body))
         candidates = []
         if shared_possible:
@@ -305,12 +346,27 @@ class SpecializeScatterReduce(ppl.Pass):
             candidates.append((SHARED, scatter_privatization.SHARED_PRIVATE_ELEMENTS))
         if global_possible:
             candidates.append((GLOBAL, scatter_privatization.GLOBAL_PRIVATE_ELEMENTS))
-        for implementation, capacity in candidates:
-            if any(not symbolic.issymbolic(size) and int(size) > capacity for size in sizes):
-                continue
-            checks = [f"{symbolic.symstr(size)} <= {capacity}" for size in sizes if symbolic.issymbolic(size)]
-            self.add_version(branches, state, node, implementation, " and ".join(checks))
-        self.add_version(branches, state, node, ATOMICS, None)
+        self.branch(node, state, by_capacity(sizes, candidates), ATOMICS)
+
+    def branch(self, node: ScatterReduce, state: SDFGState, versions: list[tuple[str, str]], last: str) -> None:
+        """Replace ``state`` by a conditional block of one version of ``node`` per ``(implementation, condition)`` of
+        ``versions``, then ``last`` for every other case."""
+        if not versions:
+            node.implementation = last
+            return
+        # Version the scatter alone, not every other node of its state once per version
+        if helpers.isolate_nested_sdfg(state, node, test_if_applicable=True):
+            state = helpers.isolate_nested_sdfg(state, node)[1]
+        cfg = state.parent_graph
+        branches = ConditionalBlock(f"{state.label}_{node.label}_versions")
+        cfg.add_node(branches, is_start_block=cfg.start_block is state)
+        for edge in cfg.in_edges(state):
+            cfg.add_edge(edge.src, branches, copy.deepcopy(edge.data))
+        for edge in cfg.out_edges(state):
+            cfg.add_edge(branches, edge.dst, copy.deepcopy(edge.data))
+        for implementation, condition in versions:
+            self.add_version(branches, state, node, implementation, condition)
+        self.add_version(branches, state, node, last, None)
         cfg.remove_node(state)
 
     def add_version(

@@ -18,7 +18,6 @@ from dace.transformation.passes.analysis.scatter_privatization import (
     plain_array,
 )
 from dace.transformation.passes.analysis.scatter_reductions import scatter_reductions
-from dace.transformation.passes.cpu_specialization import range_privatize_scatter_reductions as rpsr
 
 
 def indirect_write(memlet: mmlt.Memlet) -> bool:
@@ -126,10 +125,6 @@ def block_private_target(sdfg: SDFG, state: SDFGState, scope_entry: nodes.MapEnt
                     continue
                 if edge.data.subset != subsets.Range.from_array(desc):
                     return False
-                analysis = rpsr.ScatterAnalysis(state, scope_entry, name, redtype)
-                try:
-                    for unused_site in analysis.paths([], state, node, edge.src_conn, desc):
-                        pass
-                except rpsr.Refuse:
+                if not scatter_privatization.nested_only_reduces(node, edge.src_conn, desc, redtype):
                     return False
     return True

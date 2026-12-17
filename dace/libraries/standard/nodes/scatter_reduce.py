@@ -9,6 +9,8 @@ pick differently. Its implementation is chosen by the device and the size of the
 * ``atomics``: the map as it is, one atomic per write.
 * ``thread_private`` (CPU): each thread of one OpenMP team folds into a copy of its own and commits it with one atomic
   per element.
+* ``range_private`` (CPU): the same with a copy of only the rows the thread's share writes, found by a pre-pass over
+  the share; for a target too large to copy whole per thread.
 * ``warp_private``: each warp of a block folds into a copy of the target in shared memory, initialized to the identity
   of the operator; the block commits each warp's element with one global atomic.
 * ``block_private_shared``: each block folds into a copy of the target in shared memory, initialized to the identity
@@ -97,6 +99,22 @@ class ExpandThreadPrivate(ExpandTransformation):
         )
 
 
+@library.expansion
+class ExpandRangePrivate(ExpandTransformation):
+    """A copy per thread of one OpenMP team of only the rows of each target the thread writes."""
+
+    environments: list[type] = []
+
+    @staticmethod
+    def expansion(node: "ScatterReduce", state: SDFGState, sdfg: SDFG) -> SDFG:
+        # The lowering imports the transformations, which import this library
+        from dace.transformation.passes.cpu_specialization import range_private_scatter
+
+        return range_private_scatter.privatize_ranges(
+            node.body, list(node.targets), set(node.in_connectors), set(node.out_connectors)
+        )
+
+
 @library.node
 class ScatterReduce(nodes.LibraryNode):
     """A parallel map with a WCR scatter, whose implementation picks where the scatter accumulates."""
@@ -104,6 +122,7 @@ class ScatterReduce(nodes.LibraryNode):
     implementations = {
         "atomics": ExpandAtomics,
         "thread_private": ExpandThreadPrivate,
+        "range_private": ExpandRangePrivate,
         "warp_private": ExpandWarpPrivate,
         "block_private_shared": ExpandBlockPrivateShared,
         "block_private_global": ExpandBlockPrivateGlobal,

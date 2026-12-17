@@ -69,12 +69,9 @@ Order within the stage, and why:
    ``SMALL`` axes are shared out with the first larger one. Schedule inference then resolves what it left unset.
    A copy or fill it sequentializes picks its single ``memcpy`` / ``memset`` itself, at implementation selection.
 6. :class:`~dace.transformation.passes.cpu_specialization.fold_symbol_clamps.FoldSymbolClamps` gives a clamped scatter
-   index one definition, then
-   :class:`~dace.transformation.passes.cpu_specialization.range_privatize_scatter_reductions.RangePrivatizeScatterReductions`
-   then :func:`~dace.transformation.passes.gpu_specialization.scatter_reduce_passes.privatize_cpu_scatters`
-   -- after the schedules are final: a parallel map scattering into an array through data-dependent
-   indices reduces into a private copy of only the rows its chunk writes where that is smaller than the whole
-   array, and every other array fold of a parallel map into a copy per thread (a ``ScatterReduce``).
+   index one definition, then :func:`~dace.transformation.passes.gpu_specialization.scatter_reduce_passes.privatize_cpu_scatters`
+   -- after the schedules are final: every array fold of a parallel map goes into a copy per thread (a
+   ``ScatterReduce``), of the whole array while the copies stay small, else of only the rows each thread writes.
 7. :class:`~dace.transformation.passes.specialize_small_gemms.SpecializeSmallGemms` -- a small GEMM a map or
    loop repeats runs as the row-wise loop nest in the iteration's thread, not as a BLAS call per iteration.
 8. :class:`~dace.transformation.passes.cpu_specialization.choose_omp_schedule.ChooseOmpSchedule` -- once the parallel
@@ -92,9 +89,6 @@ from dace.transformation.passes.cpu_specialization.fuse_iteration_chains import 
 from dace.transformation.passes.cpu_specialization.fuse_scan_chains import FuseScanChains
 from dace.transformation.passes.cpu_specialization.narrow_index_arrays import NarrowIndexArrays
 from dace.transformation.passes.cpu_specialization.pad_transient_rows import PadTransientRows
-from dace.transformation.passes.cpu_specialization.range_privatize_scatter_reductions import (
-    RangePrivatizeScatterReductions,
-)
 from dace.transformation.passes.cpu_specialization.recompute_index_tables import RecomputeIndexTables
 from dace.transformation.passes.cpu_specialization.recompute_oversized_intermediates import (
     RecomputeIntermediates,
@@ -142,10 +136,9 @@ def cpu_specialize(sdfg: SDFG) -> SDFG:
     # Small loops of an iteration's own values unrolled, their buffers scalars: the enclosing loop vectorizes
     if UnrollStraightLineMaps().apply_pass(sdfg, {}) is not None:
         SplitConstantIndexedBuffers(scopes=True).apply_pass(sdfg, {})
-    # A clamped scatter index (a histogram's last bin) has one definition, which range privatization needs
+    # A clamped scatter index (a histogram's last bin) has one definition
     FoldSymbolClamps().apply_pass(sdfg, {})
-    RangePrivatizeScatterReductions().apply_pass(sdfg, {})
-    # The array folds left fold into a copy per thread: a ScatterReduce, expanded at once
+    # The array folds fold into a copy per thread: a ScatterReduce, expanded at once
     privatize_cpu_scatters(sdfg)
     SpecializeSmallGemms(dtypes.DeviceType.CPU).apply_pass(sdfg, {})
     ChooseOmpSchedule().apply_pass(sdfg, {})

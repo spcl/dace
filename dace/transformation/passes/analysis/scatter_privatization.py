@@ -1,15 +1,14 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
 """Device-neutral legality predicates of scatter-reduction privatization.
 
-The CPU passes (the ``thread_private`` ScatterReduce,
-:func:`~dace.transformation.passes.cpu_specialization.range_privatize_scatter_reductions.range_private_accumulators`)
-and the GPU per-block privatization
+The CPU lowerings (the ``thread_private`` and ``range_private`` ScatterReduce) and the GPU per-block privatization
 (:func:`~dace.transformation.passes.analysis.block_private_scatter.block_private_target`) each give a map's
 accumulator a private copy. Whether a copy is legal at all is decided here, once; what each device does with it, and
 which operators it combines, stays in its own pass.
 """
 
-from dace import data
+from dace import data, dtypes, symbolic
+from dace.frontend import operations
 from dace.sdfg import SDFGState, nodes
 from dace.sdfg.utils import get_last_view_node
 from dace.symbolic import as_expr
@@ -19,6 +18,9 @@ SHARED_PRIVATE_ELEMENTS = 2048
 
 #: Elements of the largest scatter target a block's slice of a global buffer holds.
 GLOBAL_PRIVATE_ELEMENTS = 8192
+
+#: Bytes of the largest CPU scatter target a thread copies whole; a larger one takes only the rows the thread writes.
+THREAD_PRIVATE_BYTES = 1 << 20
 
 
 def plain_array(desc: data.Data) -> bool:
@@ -58,11 +60,61 @@ def map_reads_accumulator(state: SDFGState, map_entry: nodes.MapEntry, name: str
     return False
 
 
+def same_layout(inner: data.Data, outer: data.Data) -> bool:
+    """Whether ``inner`` indexes the memory of ``outer`` element for element."""
+    if len(inner.shape) != len(outer.shape) or inner.start_offset != outer.start_offset:
+        return False
+    pairs = list(zip(inner.shape, outer.shape)) + list(zip(inner.strides, outer.strides))
+    return all(symbolic.equal(a, b) is True for a, b in pairs)
+
+
+def nested_only_reduces(node: nodes.NestedSDFG, conn: str, outer: data.Data, redtype: dtypes.ReductionType) -> bool:
+    """Whether ``node`` only folds into its array ``conn``, which holds all of ``outer``: it never reads it, and every
+    write folds with ``redtype`` through sequential maps only, from a tasklet, an access node or a nested SDFG that
+    does the same. A copy handed in for ``conn`` then takes every write."""
+    inner = node.sdfg
+    if conn not in inner.arrays or not same_layout(inner.arrays[conn], outer):
+        return False
+    for region in inner.all_control_flow_regions():
+        if any(conn in code.get_free_symbols() for code in region.get_meta_codeblocks()):
+            return False
+        if any(conn in edge.data.read_symbols() for edge in region.edges()):
+            return False
+    found = False
+    for state in inner.states():
+        for access in state.data_nodes():
+            if access.data != conn:
+                continue
+            if any(not e.data.is_empty() for e in state.out_edges(access)):
+                return False
+            for edge in state.in_edges(access):
+                path = state.memlet_path(edge)
+                for step in path:
+                    if step.data.wcr is None or operations.detect_reduction_type(step.data.wcr) != redtype:
+                        return False
+                for step in path[:-1]:
+                    if not isinstance(step.dst, nodes.MapExit):
+                        return False
+                    if step.dst.map.schedule not in (dtypes.ScheduleType.Sequential, dtypes.ScheduleType.Default):
+                        return False
+                leaf = path[0]
+                found = True
+                if isinstance(leaf.src, nodes.NestedSDFG):
+                    if not nested_only_reduces(leaf.src, leaf.src_conn, inner.arrays[conn], redtype):
+                        return False
+                elif not isinstance(leaf.src, (nodes.Tasklet, nodes.AccessNode)):
+                    return False
+    return found
+
+
 __all__ = [
     "SHARED_PRIVATE_ELEMENTS",
     "GLOBAL_PRIVATE_ELEMENTS",
+    "THREAD_PRIVATE_BYTES",
     "plain_array",
     "accumulator_scales_with_map",
     "resolve_root_data",
     "map_reads_accumulator",
+    "same_layout",
+    "nested_only_reduces",
 ]

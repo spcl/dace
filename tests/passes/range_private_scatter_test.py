@@ -1,26 +1,32 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
-"""``RangePrivatizeScatterReductions``: a parallel scatter ``out[f(i, idx)] (op)= v`` keeps a private copy of only
-the rows its thread's chunk writes, instead of an OpenMP ``reduction(op:out[0:M])`` copy of all of ``out``.
+"""The ``range_private`` lowering of the ``ScatterReduce`` library node on the CPU: a parallel scatter
+``out[f(i, idx)] (op)= v`` keeps, per thread of an OpenMP team, a transient holding only the rows that thread writes.
+A pre-pass over a copy of the map finds the first and last row of the thread, the map folds into the transient, and
+the transient is committed to the target with one atomic per element, instead of an OpenMP ``reduction(op:out[0:M])``
+copy of all of ``out``.
 
-Each test runs canonicalize + finalize for the CPU and asserts the emitted shape (the pre-pass and private span,
-no array-section clause) and the values against numpy. The scatter maps run on a fixed team of four threads, so
-the combine of overlapping spans and the atomic fallback run even when the suite pins one OpenMP thread.
+Each test runs canonicalize + finalize for the CPU with the thread-private size limit at zero, so every array scatter
+takes ``range_private``, and asserts the transient ``<target>_range_private`` and the values against numpy. The teams
+run on a fixed number of threads, so the commit of overlapping row ranges runs even when the suite pins one OpenMP
+thread.
 """
 
 import os
+import re
+from unittest import mock
 
 import numpy as np
 import pytest
-from dace.transformation.passes.cpu_specialization.range_privatize_scatter_reductions import (
-    range_private_accumulators,
-)
 
 import dace
 from dace import nodes
 from dace.config import set_temporary
 from dace.frontend import operations
+from dace.transformation.passes.analysis import scatter_privatization
 from dace.transformation.passes.canonicalize.finalize import finalize_for_target
 from dace.transformation.passes.canonicalize.pipeline import canonicalize
+from dace.transformation.passes.cpu_specialization.range_private_scatter import contiguous_rows
+from dace.transformation.passes.gpu_specialization.scatter_reduce_passes import cpu_scatter_targets
 
 N = dace.symbol("N", dace.int64, positive=True)
 M = dace.symbol("M", dace.int64, positive=True)
@@ -119,30 +125,10 @@ def scatter_in_time_loop(idx: dace.int64[N], val: dace.float64[N], out: dace.flo
 
 
 @dace.program
-def relax_with_nested_team_change(
-    idx: dace.int64[N], val: dace.float64[N], out: dace.float64[M], w: dace.float64[N, M]
-):
-    for _ in range(T):
-        for i in dace.map[0:N]:
-            out[idx[i]] += val[i]
-        val[:] = 0.5 * val + 0.001 * (w @ out)
-        with dace.tasklet("CPP", side_effects=True):
-            """
-            omp_set_max_active_levels(1);
-            """
-
-
-@dace.program
 def clamped_histogram(r: dace.float64[N], out: dace.int64[M]):
     for i in dace.map[0:N]:
         k = min(max(int(r[i] * M), 0), M - 1)
         out[k] += 1
-
-
-@dace.program
-def image_histogram(img: dace.int64[K, N], out: dace.int64[M]):
-    for i, j in dace.map[0:K, 0:N]:
-        out[img[i, j]] += 1
 
 
 @dace.program
@@ -231,24 +217,6 @@ def gather_sum(idx: dace.int64[N], val: dace.float64[M], out: dace.float64[N]):
         out[i] += val[idx[i]]
 
 
-@dace.program
-def scatter_relax_steps(idx: dace.int64[N], val: dace.float64[N], out: dace.float64[M], w: dace.float64[N, M]):
-    for t in range(T):
-        for i in dace.map[0:N]:
-            out[idx[i]] += val[i]
-        val[:] = 0.5 * val + 0.001 * (w @ out)
-
-
-@dace.program
-def scatter_moving_index(idx: dace.int64[N], val: dace.float64[N], out: dace.float64[M], w: dace.float64[N, M]):
-    for t in range(T):
-        for i in dace.map[0:N]:
-            out[idx[i]] += val[i]
-        val[:] = 0.5 * val + 0.001 * (w @ out)
-        for i in dace.map[0:N]:
-            idx[i] = (idx[i] + 7) % M
-
-
 def _canonical(program) -> dace.SDFG:
     sdfg = program.to_sdfg(simplify=True)
     canonicalize(sdfg, target="cpu")
@@ -256,15 +224,19 @@ def _canonical(program) -> dace.SDFG:
     return sdfg
 
 
-def _marked_maps(sdfg: dace.SDFG) -> list[nodes.Map]:
-    return [n.map for n, _ in sdfg.all_nodes_recursive() if isinstance(n, nodes.MapEntry) and n.map.omp_range_privatize]
+def range_copies(sdfg: dace.SDFG) -> list[str]:
+    """The names of the arrays of ``sdfg`` and its nested SDFGs that hold a thread's rows of a scatter target."""
+    return [name for sd in sdfg.all_sdfgs_recursive() for name in sd.arrays if "_range_private" in name]
 
 
 def _specialize(program, tag: str, threads: int = THREADS) -> tuple[dace.SDFG, str]:
-    """``program`` specialized for the CPU, its range-privatized maps on ``threads`` threads, and its code."""
-    sdfg = _canonical(program)
-    for m in _marked_maps(sdfg):
-        m.omp_num_threads = threads
+    """``program`` specialized for the CPU with every array scatter range-private, its teams on ``threads`` threads,
+    and its code."""
+    with mock.patch.object(scatter_privatization, "THREAD_PRIVATE_BYTES", 0):
+        sdfg = _canonical(program)
+    for node, state in sdfg.all_nodes_recursive():
+        if isinstance(node, nodes.MapEntry) and node.map.schedule == dace.ScheduleType.CPU_Persistent:
+            node.map.omp_num_threads = threads
     sdfg.name = f"{sdfg.name}_{tag}"
     sdfg.build_folder = os.path.join(sdfg.build_folder + f"_{os.getpid()}")
     with set_temporary("compiler", "cpu", "implementation", value="experimental_readable"):
@@ -273,10 +245,14 @@ def _specialize(program, tag: str, threads: int = THREADS) -> tuple[dace.SDFG, s
 
 
 def _assert_range_privatized(sdfg: dace.SDFG, code: str, *names: str, maps: int = 1) -> None:
-    assert len(_marked_maps(sdfg)) == maps, "the scatter map must be range-privatized"
+    copies = range_copies(sdfg)
     for name in names or ("out",):
-        assert f"__rp0_{name}.open(" in code, code
-    assert "reduction(" not in code, "no thread may hold an array-section copy of the whole accumulator"
+        assert any(copy.startswith(f"{name}_range_private") for copy in copies), copies
+    first = (names or ("out",))[0]
+    assert len([copy for copy in copies if copy.startswith(f"{first}_range_private")]) == maps, copies
+    # A scalar clause (the pre-pass's row bounds in a vector loop) is fine, an array section ``acc[0:M]`` is not
+    sections = re.findall(r"reduction\([^)]*\[", code)
+    assert not sections, "no thread may hold an array-section copy of the whole accumulator"
 
 
 def _indices(pattern: str, shape, m: int) -> np.ndarray:
@@ -311,10 +287,9 @@ def _run(sdfg: dace.SDFG, **kwargs) -> None:
 )
 def test_float_sum_matches_add_at(pattern, m):
     """Equal indices contend on one row, extremes and a sparse random scatter span the whole array with few
-    updates per row, so a thread there updates the shared rows atomically instead of privatizing."""
+    updates per row."""
     sdfg, code = _specialize(scatter_sum, f"sum_{pattern}_{m}")
     _assert_range_privatized(sdfg, code)
-    assert "__rp0_atomic_out ? (void)dace::wcr_fixed<dace::ReductionType::Sum, double>::reduce_atomic(" in code
     idx = _indices(pattern, NV, m)
     val = np.random.default_rng(1).random(NV)
     out = np.random.default_rng(2).random(m)
@@ -341,7 +316,6 @@ def test_fewer_iterations_than_threads(n):
 def test_complex_sum_matches_add_at():
     sdfg, code = _specialize(scatter_complex_sum, "csum")
     _assert_range_privatized(sdfg, code)
-    assert "Accumulator<dace::ReductionType::Sum, dace::complex128, false>" in code, "no host atomic on complex"
     assert "declare reduction" not in code
     rng = np.random.default_rng(3)
     idx = _indices("random", NV, MV)
@@ -366,11 +340,8 @@ def test_integer_histogram_is_exact(pattern):
 
 @pytest.mark.parametrize("program, combine", [(scatter_min, np.minimum), (scatter_max, np.maximum)])
 def test_min_max_start_at_the_identity_and_are_exact(program, combine):
-    """min / max have no lock-free host atomic, so every thread privatizes, whatever its span."""
     sdfg, code = _specialize(program, program.name)
     _assert_range_privatized(sdfg, code)
-    op = "Min" if program is scatter_min else "Max"
-    assert f"Accumulator<dace::ReductionType::{op}, double, false>" in code
     idx = _indices("random", NV, MV)
     val = np.random.default_rng(4).standard_normal(NV)
     out = np.random.default_rng(5).standard_normal(MV)
@@ -406,11 +377,9 @@ def test_bitwise_identities_are_exact():
         assert np.array_equal(got, ref)
 
 
-def test_two_accumulators_of_different_types_share_one_pre_pass():
+def test_two_accumulators_of_different_types_each_have_a_range_copy():
     sdfg, code = _specialize(scatter_two_dtypes, "twotypes")
     _assert_range_privatized(sdfg, code, "out", "cnt")
-    assert "Accumulator<dace::ReductionType::Sum, int, true>" in code
-    assert "__rp0_lo[0] = " in code and "__rp0_lo[1] = " not in code, "the same rows need one pre-pass"
     idx = _indices("random", NV, MV)
     val = np.random.default_rng(12).random(NV)
     out = np.zeros(MV)
@@ -422,10 +391,9 @@ def test_two_accumulators_of_different_types_share_one_pre_pass():
     assert np.array_equal(cnt, np.bincount(idx, minlength=MV))
 
 
-def test_two_accumulators_with_different_indices_have_one_span_each():
+def test_two_accumulators_with_different_indices_each_have_a_range_copy():
     sdfg, code = _specialize(scatter_two_index_sets, "twoindex")
     _assert_range_privatized(sdfg, code, "out", "cnt")
-    assert "__rp0_lo[1] = " in code
     a = _indices("sorted", NV, MV)
     b = _indices("random", NV, MV)
     val = np.random.default_rng(19).random(NV)
@@ -464,14 +432,10 @@ def test_element_corners_lulesh_shape():
     assert np.allclose(out, ref, rtol=1e-12, atol=1e-12)
 
 
-def test_a_block_row_read_inside_the_block_loops_is_noted_once():
-    """The row ``idx[k]`` is bound inside the ``a, b`` block loops, but reads neither and the loops run (``K`` is
-    positive): the pre-pass reads it once per ``k`` and counts the ``K * K`` writes, with no loop of its own."""
+def test_a_block_row_read_inside_the_block_loops_matches_add_at():
+    """The row ``idx[k]`` is bound inside the ``a, b`` block loops, but reads neither."""
     sdfg, code = _specialize(scatter_block_loop, "block_loop")
     _assert_range_privatized(sdfg, code)
-    noted = code.index("__rp0_order.note(")
-    prepass = code[code.rindex("__rp0_lo[0] = std", 0, noted) : noted]  # the sample ahead of it visits alike
-    assert "for (" not in prepass, prepass
     k = 3
     idx = _indices("sorted", NV, MV)
     val = np.random.default_rng(11).random((NV, k, k))
@@ -484,10 +448,12 @@ def test_a_block_row_read_inside_the_block_loops_is_noted_once():
 
 def test_scatter_under_a_sequential_loop():
     """The map over ``(t, i)`` keeps ``i`` as an inner loop, which takes no ``simd``: its writes into the
-    private span are plain read-modify-writes."""
+    range copy are plain read-modify-writes."""
     sdfg, code = _specialize(scatter_in_time_loop, "timeloop")
     _assert_range_privatized(sdfg, code)
-    assert "omp simd" not in code
+    for node, state in sdfg.all_nodes_recursive():
+        if isinstance(node, nodes.MapEntry) and node.map.schedule == dace.ScheduleType.CPU_Multicore:
+            assert not node.map.omp_simd, node.map
     idx = _indices("random", NV, MV)
     val = np.random.default_rng(8).random(NV)
     out = np.zeros(MV)
@@ -526,7 +492,6 @@ def test_arithmetic_index_of_an_index_array():
 def test_guarded_write_is_counted_only_where_it_runs():
     sdfg, code = _specialize(scatter_guarded, "guarded")
     _assert_range_privatized(sdfg, code)
-    assert "if ((__rp_val_index > 0.5))" in code, "the pre-pass evaluates the guard"
     idx = _indices("random", NV, MV)
     val = np.random.default_rng(16).random(NV)
     out = np.zeros(MV)
@@ -555,18 +520,10 @@ def test_index_inside_a_data_dependent_loop():
     assert np.allclose(out, ref, rtol=1e-12, atol=1e-12)
 
 
-def test_a_privatized_body_is_not_shared_with_an_unprivatized_twin():
-    """Two maps run the same body; only the first is range-privatized, so its nest (which takes the atomic
-    flag) must not be reused by the second."""
-    sdfg = _canonical(scatter_twice)
-    marked = _marked_maps(sdfg)
-    assert len(marked) == 2
-    marked[0].omp_num_threads = THREADS
-    marked[1].omp_range_privatize = False
-    sdfg.name = f"{sdfg.name}_twins"
-    with set_temporary("compiler", "cpu", "implementation", value="experimental_readable"):
-        code = "\n".join(obj.clean_code for obj in sdfg.generate_code())
-    assert code.count("__rp0_out.open(") == 1 and "__rp1" not in code
+def test_two_scatters_into_one_target_each_have_a_range_copy():
+    """Two maps run the same body, and each folds into its own range copy of ``out``."""
+    sdfg, code = _specialize(scatter_twice, "twins")
+    _assert_range_privatized(sdfg, code, maps=2)
     idx = _indices("random", NV, MV)
     val = np.random.default_rng(18).random(NV)
     out = np.zeros(MV)
@@ -578,8 +535,8 @@ def test_a_privatized_body_is_not_shared_with_an_unprivatized_twin():
 
 def test_a_row_owned_by_the_map_variable_is_left_alone():
     """``out[j, idx[j, i]]``: each iteration of the parallel ``j`` map writes its own row, no reduction."""
-    sdfg = _canonical(scatter_own_row)
-    assert not _marked_maps(sdfg)
+    sdfg, code = _specialize(scatter_own_row, "own_row")
+    assert not range_copies(sdfg)
 
 
 def test_a_scatter_inside_another_parallel_scope_is_refused():
@@ -593,22 +550,16 @@ def test_a_scatter_inside_another_parallel_scope_is_refused():
     edge = next(e for e in state.out_edges(state.exit_node(inner)) if e.data.wcr is not None)
     assert operations.detect_reduction_type(edge.data.wcr) == dace.ReductionType.Sum
     assert outer.map.schedule == dace.ScheduleType.CPU_Multicore
-    assert range_private_accumulators(state, inner) == {}
+    assert cpu_scatter_targets(state, inner) == []
     outer.map.schedule = dace.ScheduleType.Sequential
-    assert set(range_private_accumulators(state, inner)) == {"out"}
+    assert cpu_scatter_targets(state, inner) == ["out"]
 
 
-def test_the_analysis_leaves_the_sdfg_unchanged():
-    """tsvc s141: the analysis walks the header of the inner loop before refusing the carried ``k``; it must
-    not rewrite the loop's code while renaming its variable."""
+def test_a_packed_triangular_scatter_with_a_carried_index_matches_numpy():
+    """tsvc s141: the inner loop carries the flat index ``k``, so the loop is no scatter map and runs as written."""
     sdfg = triangular_packed_scatter.to_sdfg(simplify=True)
     canonicalize(sdfg, target="cpu")
     finalize_for_target(sdfg, "cpu")
-    before = sdfg.hash_sdfg()
-    for node, state in sdfg.all_nodes_recursive():
-        if isinstance(node, nodes.MapEntry):
-            range_private_accumulators(state, node)
-    assert sdfg.hash_sdfg() == before
     sdfg.validate()
     bb = np.random.default_rng(20).random((11, 11))
     flat = np.zeros(121)
@@ -625,8 +576,8 @@ def test_the_analysis_leaves_the_sdfg_unchanged():
 @pytest.mark.parametrize("program", [elementwise_add, gather_sum])
 def test_a_map_that_does_not_scatter_is_left_alone(program):
     sdfg, code = _specialize(program, program.name)
-    assert not _marked_maps(sdfg)
-    assert "__rp0" not in code
+    assert not range_copies(sdfg)
+    assert "out_range_private" not in code
     idx = _indices("random", NV, MV)
     val = np.random.default_rng(9).random(MV if program is gather_sum else NV)
     out = np.random.default_rng(10).random(NV)
@@ -636,12 +587,10 @@ def test_a_map_that_does_not_scatter_is_left_alone(program):
     assert np.allclose(out, ref)
 
 
-def test_a_persistent_accumulator_of_a_range_privatized_map_is_privatized_through_a_local_alias():
-    """``acc`` lives in the state struct, whose member is no name to shadow: a local pointer bound ahead of the
-    region names it, and its private rows shadow that pointer as they do an argument's."""
+def test_a_persistent_accumulator_of_a_range_private_map_has_a_range_copy():
+    """``acc`` lives in the state struct and folds in the same map as ``out``: it gets a range copy too."""
     sdfg, code = _specialize(scatter_and_total, "persistent_total")
-    assert len(_marked_maps(sdfg)) == 1
-    assert "__rp0___rd_0_acc" in code, code
+    _assert_range_privatized(sdfg, code, "out", "acc")
     rng = np.random.default_rng(1)
     idx, val = rng.integers(0, MV, NV), rng.random(NV)
     out, tot = np.zeros(MV), np.zeros(4)
@@ -669,8 +618,6 @@ def test_an_index_read_through_a_view_of_the_map_state_is_sliced():
 def test_a_row_stride_spelled_as_a_power_is_contiguous():
     """cp2k_trs4's ``sink[3 * n + 1, b, b]`` reaches the check with the row stride ``ipow(b, 2)``: the same
     ``b * b`` as the extents, so the scatter into it is range-privatized, not left to an atomic per element."""
-    from dace.transformation.passes.cpu_specialization.range_privatize_scatter_reductions import contiguous_rows
-
     from dace.data import Array
     from dace.symbolic import pystr_to_symbolic
 
@@ -678,31 +625,9 @@ def test_a_row_stride_spelled_as_a_power_is_contiguous():
     assert contiguous_rows(desc)
 
 
-def _map_state(sdfg: dace.SDFG, m: nodes.Map) -> dace.SDFGState:
-    return next(s for n, s in sdfg.all_nodes_recursive() if isinstance(n, nodes.MapEntry) and n.map is m)
-
-
-def _enclosing_loops(state: dace.SDFGState) -> list:
-    loops, block = [], state.parent_graph
-    while block is not state.sdfg:
-        if isinstance(block, dace.sdfg.state.LoopRegion):
-            loops.append(block)
-        block = block.parent_graph
-    return loops
-
-
-def _relax_reference(idx, val, out, w, moving: bool):
-    idx, val, out = idx.copy(), val.copy(), out.copy()
-    for _ in range(3):
-        np.add.at(out, idx, val)
-        val = 0.5 * val + 0.001 * (w @ out)
-        idx = (idx + 7) % MV if moving else idx
-    return idx, val, out
-
-
-def test_an_index_a_sequential_loop_computes_per_iteration_is_range_privatized():
+def test_an_index_a_sequential_loop_computes_per_iteration_is_a_scatter_target():
     """ls3df_fragment_patch_density's flat index: computed in the sequential map around the write, not in the
-    parallel map's own scope. Refused, every thread held an array-section copy of all of ``out``."""
+    parallel map's own scope. It is a target a copy per thread can take."""
     sdfg = dace.SDFG("rp_window")
     sdfg.add_array("off", [N], dace.int64)
     sdfg.add_array("out", [M], dace.float64)
@@ -734,7 +659,7 @@ def test_an_index_a_sequential_loop_computes_per_iteration_is_range_privatized()
         memlet=dace.Memlet("out[0:M]", wcr="lambda x, y: x + y", dynamic=True),
     )
     sdfg.validate()
-    assert "out" in range_private_accumulators(state, outer_entry)
+    assert cpu_scatter_targets(state, outer_entry) == ["out"]
 
 
 if __name__ == "__main__":
@@ -749,24 +674,24 @@ if __name__ == "__main__":
     test_min_max_start_at_the_identity_and_are_exact(scatter_max, np.maximum)
     test_product_starts_at_one()
     test_bitwise_identities_are_exact()
-    test_two_accumulators_of_different_types_share_one_pre_pass()
-    test_two_accumulators_with_different_indices_have_one_span_each()
+    test_two_accumulators_of_different_types_each_have_a_range_copy()
+    test_two_accumulators_with_different_indices_each_have_a_range_copy()
     test_multidimensional_rows_match_add_at("sorted")
     test_multidimensional_rows_match_add_at("random")
     test_element_corners_lulesh_shape()
-    test_a_block_row_read_inside_the_block_loops_is_noted_once()
+    test_a_block_row_read_inside_the_block_loops_matches_add_at()
     test_scatter_under_a_sequential_loop()
     test_clamped_computed_index_is_re_evaluated()
     test_arithmetic_index_of_an_index_array()
     test_guarded_write_is_counted_only_where_it_runs()
     test_index_inside_a_data_dependent_loop()
-    test_a_privatized_body_is_not_shared_with_an_unprivatized_twin()
+    test_two_scatters_into_one_target_each_have_a_range_copy()
     test_a_row_owned_by_the_map_variable_is_left_alone()
     test_a_scatter_inside_another_parallel_scope_is_refused()
-    test_the_analysis_leaves_the_sdfg_unchanged()
+    test_a_packed_triangular_scatter_with_a_carried_index_matches_numpy()
     test_a_map_that_does_not_scatter_is_left_alone(elementwise_add)
     test_a_map_that_does_not_scatter_is_left_alone(gather_sum)
-    test_a_persistent_accumulator_of_a_range_privatized_map_is_privatized_through_a_local_alias()
+    test_a_persistent_accumulator_of_a_range_private_map_has_a_range_copy()
     test_an_index_read_through_a_view_of_the_map_state_is_sliced()
     test_a_row_stride_spelled_as_a_power_is_contiguous()
-    test_an_index_a_sequential_loop_computes_per_iteration_is_range_privatized()
+    test_an_index_a_sequential_loop_computes_per_iteration_is_a_scatter_target()

@@ -25,7 +25,6 @@ from dace.codegen import cppunparse
 from dace.codegen.common import (
     codeblock_to_cpp,
     sym2cpp,
-    unparse_interstate_edge,
     update_persistent_desc,
 )
 from dace.codegen.dispatcher import DefinedType, TargetDispatcher
@@ -59,7 +58,6 @@ from dace.sdfg.validation import validate_memlet_data
 from dace.symbolic import as_basic, as_expr
 from dace.transformation.passes.analysis.loop_analysis import counter_used_outside_loop, symbol_use_sites
 from dace.transformation.passes.canonicalize.annotate_loop_kinds import MAP_DIMENSIONS, PARALLEL
-from dace.transformation.passes.cpu_specialization import range_privatize_scatter_reductions as rpsr
 from dace.transformation.passes.cpu_specialization.decide_cpu_parallel_axes import NESTED_REASON
 from dace.utils import find_new_name
 
@@ -168,66 +166,6 @@ def loop_local_counter_loop(name: str, index: LoopCounterIndex) -> LoopRegion | 
 
 #: Element types an OpenMP ``reduction`` clause combines without a declared reduction.
 SIMD_REDUCTION_TYPES = dtypes.INT_TYPES | {dtypes.bool_, dtypes.float32, dtypes.float64}
-
-
-#: A thread privatizes its rows while they number at most this many per update (``range_private.h``'s kRowsPerUpdate).
-RANGE_PRIVATE_ROWS_PER_UPDATE = 6
-
-
-#: ``(lowest, highest)`` of an integer element type, as ``<stdint.h>`` spells them in C and C++.
-INTEGER_LIMITS = {
-    dtypes.int8: ("INT8_MIN", "INT8_MAX"),
-    dtypes.int16: ("INT16_MIN", "INT16_MAX"),
-    dtypes.int32: ("INT32_MIN", "INT32_MAX"),
-    dtypes.int64: ("INT64_MIN", "INT64_MAX"),
-    dtypes.uint8: ("0", "UINT8_MAX"),
-    dtypes.uint16: ("0", "UINT16_MAX"),
-    dtypes.uint32: ("0", "UINT32_MAX"),
-    dtypes.uint64: ("0", "UINT64_MAX"),
-}
-
-
-def range_private_identity(redtype: dtypes.ReductionType, dtype: dtypes.typeclass) -> str | None:
-    """The C (and C++) value a standalone range-private row starts at under ``redtype``, or ``None``."""
-    real = dtype in (dtypes.float32, dtypes.float64)
-    if dtype not in INTEGER_LIMITS and not real and dtype != dtypes.bool_:
-        return None
-    if redtype in (
-        dtypes.ReductionType.Sum,
-        dtypes.ReductionType.Logical_Or,
-        dtypes.ReductionType.Bitwise_Or,
-        dtypes.ReductionType.Bitwise_Xor,
-    ):
-        return "0"
-    if redtype in (dtypes.ReductionType.Product, dtypes.ReductionType.Logical_And):
-        return "1"
-    if redtype is dtypes.ReductionType.Bitwise_And and dtype in INTEGER_LIMITS:
-        return f"({dtype.ctype})~({dtype.ctype})0"
-    if redtype in (dtypes.ReductionType.Min, dtypes.ReductionType.Max) and dtype != dtypes.bool_:
-        low, high = ("-INFINITY", "INFINITY") if real else INTEGER_LIMITS[dtype]
-        return high if redtype is dtypes.ReductionType.Min else low
-    return None
-
-
-def node_is_range_private_cached(sdfg: SDFG, node: nodes.Node, stale: str | None) -> bool:
-    """Whether ``node`` is a range-privatized map whose pre-pass a loop of ``sdfg`` leaves invariant, flagged by the
-    transient scalar ``stale`` (``Persistent``, or ``SDFG`` where a CPF unit demoted it to one call)."""
-    desc = sdfg.arrays.get(stale) if stale is not None else None
-    return (
-        isinstance(node, nodes.MapEntry)
-        and node.map.omp_range_privatize
-        and desc is not None
-        and desc.transient
-        and desc.lifetime in (dtypes.AllocationLifetime.Persistent, dtypes.AllocationLifetime.SDFG)
-    )
-
-
-def range_private_free(cache: str) -> str:
-    """Frees a standalone range-private cache block ``cache`` (``NULL`` allowed): its private rows, then itself."""
-    return (
-        f"if ({cache}) {{ for (int64_t {cache}_i = 0; {cache}_i < {cache}[1]; ++{cache}_i) "
-        f"free((void*)(intptr_t){cache}[{cache}[2] + {cache}_i]); free({cache}); {cache} = NULL; }}"
-    )
 
 
 def replace_float_literals(expr: str) -> str:
@@ -401,15 +339,6 @@ def hands_on_unchanged(
 
 #: The pragma of a loop whose iterations run as vector lanes of one thread.
 SIMD_PRAGMA = re.compile(r"^\s*#pragma omp simd\b", re.MULTILINE)
-#: The class-line note of a standalone range-privatized map (``ExperimentalCPUCodeGen.open_standalone_range_private``).
-RANGE_PRIVATE_NOTE = (
-    "; each thread holds a private copy of only the rows its chunk writes (range-private, see the lowering above), "
-    "or updates the shared rows atomically where those rows are too spread, combined after the loop"
-)
-#: What a multi-dimensional range-privatized map's loop says in place of :data:`MAP_DIMENSIONS`.
-COLLAPSED_DIMENSIONS = "the {count} parallel loops over {params} run as one loop over {counter}, which steps {params}"
-
-
 # ``<array>_idx`` / symbolic ``<array>_size`` qualifier: host+device callable, inlined, constexpr.
 INDEX_FUNCTION_QUALIFIER = "static DACE_HDFI constexpr"
 # Constant ``<array>_size`` qualifier: ``consteval`` folds the extent at compile time (C++20).
@@ -790,18 +719,8 @@ class ExperimentalCPUCodeGen(CPUCodeGen):
         # strictly wasted work (and would be incorrect in the rare case
         # the OMP runtime privatizes-by-value rather than by-pointer).
         self._omp_reduction_scope_stack = []
-        self._range_private_maps = {}
         # Team one-trip maps rendered as thread 0's block -> whether the loop they replace had ``nowait``
         self.thread_zero_blocks: dict = {}
-        self._range_private_count = 0
-        #: Per range-privatized scope: ``{data name: flag variable or None}``, the flag naming whether a thread
-        #: updates the shared rows atomically instead (None: it never does).
-        self._range_private_flags = []
-        #: Per SDFG id: ``{stale flag: (state, map entry)}`` of its cached standalone range-privatized maps.
-        self.range_private_stale: dict[int, dict[str, tuple]] = {}
-        #: ``(sdfg id, hoisting loop id, pre-pass, trips, team)`` -> ``(stale flag, cache)`` of the map whose
-        #: pre-pass a later map with the same index computation reuses.
-        self.range_private_donors: dict[tuple, tuple[str, str]] = {}
         #: Per sequential-map scope: ``{data name: {'var', 'op', 'subset', 'target'}}`` for WCR
         #: accumulators hoisted into a local scalar for the duration of the loop nest. Pushed by
         #: ``emit_map_entry``, read by ``write_and_resolve_expr``, drained by ``_generate_MapExit``.
@@ -900,34 +819,14 @@ class ExperimentalCPUCodeGen(CPUCodeGen):
         self.emit_map_entry(sdfg, cfg, dfg, state_id, node, function_stream, header)
         simd = SIMD_PRAGMA.search(header.getvalue()) is not None
         text = self.with_not_parallelized(sdfg, cfg.state(state_id), node, text, simd)
-        # A standalone range-privatized map's loop is the body loop after its rebuild and pre-pass loops
-        plan = self._range_private_maps.get(node.map)
-        lead, body = "", header.getvalue()
-        if plan is not None and plan["standalone"]:
-            first, newline, notes = text.partition("\n")
-            text = f"{first}{RANGE_PRIVATE_NOTE}{newline}{notes}"
-            # The chunk loop runs the map's dimensions as one linear counter, not as nested loops
-            nest = MAP_DIMENSIONS.format(count=len(node.map.params), params=", ".join(node.map.params))
-            collapsed = COLLAPSED_DIMENSIONS.format(
-                count=len(node.map.params), params=", ".join(node.map.params), counter=f"{plan['prefix']}_k"
-            )
-            text = text.replace(nest, collapsed)
-            head = f"for (int64_t {plan['prefix']}_k = {plan['prefix']}_first;"
-            lead, sep, rest = body.partition(head)
-            body = sep + rest
-        else:
-            # Declarations ahead of the loop (a held one-element reduction's local) go above the comment, which
-            # belongs on the loop's own pragma or head
-            head_lines = body.split("\n")
-            first_loop = next(
-                (
-                    n
-                    for n, line in enumerate(head_lines)
-                    if line.lstrip().startswith(("#pragma", "for ", "for(", "if ("))
-                ),
-                0,
-            )
-            lead, body = "\n".join(head_lines[:first_loop]), "\n".join(head_lines[first_loop:])
+        # Declarations ahead of the loop (a held one-element reduction's local) go above the comment, which
+        # belongs on the loop's own pragma or head
+        head_lines = header.getvalue().split("\n")
+        first_loop = next(
+            (n for n, line in enumerate(head_lines) if line.lstrip().startswith(("#pragma", "for ", "for(", "if ("))),
+            0,
+        )
+        lead, body = "\n".join(head_lines[:first_loop]), "\n".join(head_lines[first_loop:])
         if lead:
             callsite_stream.write(lead, cfg, state_id, node)
         hint = cpf_lowering.hint_comment(text)
@@ -1955,9 +1854,6 @@ class ExperimentalCPUCodeGen(CPUCodeGen):
             else:
                 declaration_stream.write(f"{nodedesc.dtype.ctype} {name};\n", cfg, state_id, node)
             define_var(name, DefinedType.Scalar, nodedesc.dtype.ctype)
-            # A CPF unit's range-private cache lives as long as the stale flag that says when to rebuild it
-            if cpf_lowering.standalone() and node.data in self.range_private_stale_maps(sdfg):
-                declaration_stream.write(f"int64_t* {name}_cache = NULL;\n", cfg, state_id, node)
         elif isinstance(nodedesc, dt.Stream):
             ###################################################################
             # Stream directly connected to an array
@@ -2165,8 +2061,6 @@ class ExperimentalCPUCodeGen(CPUCodeGen):
         arrsize = nodedesc.total_size
 
         alloc_name = self.ptr(node.data, nodedesc, sdfg)
-        if cpf_lowering.standalone() and node.data in self.range_private_stale_maps(sdfg):
-            callsite_stream.write(range_private_free(f"{alloc_name}_cache"), cfg, state_id, node)
         if isinstance(nodedesc, dt.Array) and nodedesc.start_offset != 0:
             alloc_name = f"({alloc_name} - {cpp.sym2cpp(nodedesc.start_offset)})"
 
@@ -2542,10 +2436,6 @@ class ExperimentalCPUCodeGen(CPUCodeGen):
                     return f"{acc['var']} = ({inname}) {than} {acc['var']} ? ({inname}) : {acc['var']}"
                 return f"{acc['var']} = {acc['var']} {acc['op']} ({inname})"
         omp_covered = any(memlet.data in frame for frame in self._omp_reduction_scope_stack)
-        # A range-privatized accumulator a thread may instead update in place: atomic under its flag.
-        rp_flag = self.range_private_flag(memlet.data) if omp_covered else None
-        if rp_flag is not None and isinstance(dtype, dtypes.vector):
-            omp_covered, nc = False, False
         atomic = "" if (nc or omp_covered) else "_atomic"
         wcr_desc = sdfg.arrays[memlet.data]
         ptrname = self.ptr(memlet.data, wcr_desc, sdfg)
@@ -2568,18 +2458,6 @@ class ExperimentalCPUCodeGen(CPUCodeGen):
         # OMP-privatized scalar: use plain infix operators where available, else fall through.
         if omp_covered:
             omp_op = REDUCTION_TO_OMP_OP.get(redtype)
-            if rp_flag is not None and cpf_lowering.standalone():
-                # The thread's flag picks the shared rows (atomic) or its private rows (plain update)
-                base = dtype.base_type if isinstance(dtype, dtypes.pointer) else dtype
-                shared = self.standalone_atomic_wcr(sdfg, memlet, redtype, ptr, inname, base, memlet.data)
-                plain = self.standalone_wcr(sdfg, memlet, redtype, ptr, inname, base, False)
-                return f"if ({rp_flag}) {{\n{shared};\n}} else {{\n{plain};\n}}"
-            if rp_flag is not None:
-                credtype = "dace::ReductionType::" + str(redtype)[str(redtype).find(".") + 1 :]
-                return (
-                    f"({rp_flag} ? (void)dace::wcr_fixed<{credtype}, {wcr_desc.dtype.ctype}>::reduce_atomic("
-                    f"{ptr}, {inname}) : (void)({lvalue} = {lvalue} {omp_op} ({inname})))"
-                )
             if omp_op in ("+", "*", "&", "|", "^", "&&", "||"):
                 return f"{lvalue} = {lvalue} {omp_op} ({inname})"
 
@@ -3461,7 +3339,7 @@ class ExperimentalCPUCodeGen(CPUCodeGen):
             sdfg_label = "%s_%d_%d_%d" % (node.sdfg.name, cfg.cfg_id, state_id, dfg.node_id(node))
 
         code_already_generated = False
-        if unique_functions and not inline and not self._range_private_flags:
+        if unique_functions and not inline:
             if unique_functions_hash:
                 # Use hashing to check whether this Nested SDFG has been already generated. If that is the case,
                 # use the saved name to call it, otherwise save the hash and the associated name. A nest no
@@ -3490,12 +3368,6 @@ class ExperimentalCPUCodeGen(CPUCodeGen):
         # Arguments are input connectors, output connectors, and symbols
         codegen = self.calling_codegen
         memlet_references = codegen.generate_nsdfg_arguments(sdfg, cfg, dfg, state_dfg, node)
-        # Inside a range-privatized region the body writes accumulators by a flag the region owns, so
-        # the nest takes the flags and is never shared with a call site outside.
-        range_private = self.range_private_nest(state_dfg, node)
-        flags = list(OrderedSet(f for f in range_private.values() if f is not None))
-        if flags and not inline:
-            memlet_references += [("bool", f, f) for f in flags]
 
         if not inline and (not unique_functions or not code_already_generated):
             # A standalone unit defines and calls the nest in the SAME file, so it takes internal
@@ -3549,76 +3421,68 @@ class ExperimentalCPUCodeGen(CPUCodeGen):
             nested_stream = callsite_stream
             nested_global_stream = function_stream
 
-        if range_private:
-            self._omp_reduction_scope_stack.append(dict.fromkeys(range_private))
-            self._range_private_flags.append(range_private)
-        try:
-            if not unique_functions or not code_already_generated:
-                if not inline:
-                    # A standalone unit's helper sees the file-scope constants, so it does not declare them again
-                    standalone = cpf_lowering.standalone() and codegen is self
-                    shared = file_scope_constants(node.sdfg) if standalone else ()
-                    # A constant the nest receives through a connector is already the parameter of that name
-                    passed = {name for _, name, _ in memlet_references}
-                    self._frame.generate_constants(node.sdfg, nested_stream, skip={*shared, *passed})
-
-                old_schedule = self._toplevel_schedule
-
-                # Generate code for internal SDFG
-                global_code, local_code, used_targets, used_environments = self._frame.generate_code(
-                    node.sdfg, old_schedule, sdfg_label
-                )
-                self._dispatcher._used_environments |= used_environments
-
-                self._toplevel_schedule = old_schedule
-
-                nested_stream.write(local_code)
-
-                if inline:
-                    # `global_code` -- helpers/globals emitted while generating the inlined nest's OWN
-                    # states (e.g. a readable ``<array>_idx``/``_size`` helper first referenced inside
-                    # it, registered against the shared per-build registry but flushed into THIS call's
-                    # own throwaway global stream) -- is only written out by the ``if not inline:``
-                    # block below. An inlined nest never reaches that block, so without this write the
-                    # helper text is silently dropped while the shared registry still marks it emitted,
-                    # leaving `local_code` (just written above) referencing an undeclared name.
-                    nested_global_stream.write(global_code)
-
-                # Process outgoing memlets with the internal SDFG
-                codegen.process_out_memlets(
-                    sdfg,
-                    cfg,
-                    state_id,
-                    node,
-                    state_dfg,
-                    self._dispatcher,
-                    nested_stream,
-                    True,
-                    nested_global_stream,
-                    skip_wcr=True,
-                )
-
-                nested_stream.write("}\n\n", cfg, state_id, node)
-
+        if not unique_functions or not code_already_generated:
             if not inline:
-                # Generate function call
-                callsite_stream.write(
-                    codegen.generate_nsdfg_call(sdfg, cfg, state_dfg, node, memlet_references, sdfg_label),
-                    cfg,
-                    state_id,
-                    node,
-                )
+                # A standalone unit's helper sees the file-scope constants, so it does not declare them again
+                standalone = cpf_lowering.standalone() and codegen is self
+                shared = file_scope_constants(node.sdfg) if standalone else ()
+                # A constant the nest receives through a connector is already the parameter of that name
+                passed = {name for _, name, _ in memlet_references}
+                self._frame.generate_constants(node.sdfg, nested_stream, skip={*shared, *passed})
 
-                # Write generated code in the proper places (nested SDFG writes location info). With
-                # ``unique_functions`` deduplicating this label onto a body already emitted, the streams are empty.
-                if not unique_functions or not code_already_generated:
-                    function_stream.write(global_code)
-                function_stream.write(nested_global_stream.getvalue())
-                function_stream.write(nested_stream.getvalue())
-        finally:
-            if range_private:
-                self._omp_reduction_scope_stack.pop()
-                self._range_private_flags.pop()
+            old_schedule = self._toplevel_schedule
+
+            # Generate code for internal SDFG
+            global_code, local_code, used_targets, used_environments = self._frame.generate_code(
+                node.sdfg, old_schedule, sdfg_label
+            )
+            self._dispatcher._used_environments |= used_environments
+
+            self._toplevel_schedule = old_schedule
+
+            nested_stream.write(local_code)
+
+            if inline:
+                # `global_code` -- helpers/globals emitted while generating the inlined nest's OWN
+                # states (e.g. a readable ``<array>_idx``/``_size`` helper first referenced inside
+                # it, registered against the shared per-build registry but flushed into THIS call's
+                # own throwaway global stream) -- is only written out by the ``if not inline:``
+                # block below. An inlined nest never reaches that block, so without this write the
+                # helper text is silently dropped while the shared registry still marks it emitted,
+                # leaving `local_code` (just written above) referencing an undeclared name.
+                nested_global_stream.write(global_code)
+
+            # Process outgoing memlets with the internal SDFG
+            codegen.process_out_memlets(
+                sdfg,
+                cfg,
+                state_id,
+                node,
+                state_dfg,
+                self._dispatcher,
+                nested_stream,
+                True,
+                nested_global_stream,
+                skip_wcr=True,
+            )
+
+            nested_stream.write("}\n\n", cfg, state_id, node)
+
+        if not inline:
+            # Generate function call
+            callsite_stream.write(
+                codegen.generate_nsdfg_call(sdfg, cfg, state_dfg, node, memlet_references, sdfg_label),
+                cfg,
+                state_id,
+                node,
+            )
+
+            # Write generated code in the proper places (nested SDFG writes location info). With
+            # ``unique_functions`` deduplicating this label onto a body already emitted, the streams are empty.
+            if not unique_functions or not code_already_generated:
+                function_stream.write(global_code)
+            function_stream.write(nested_global_stream.getvalue())
+            function_stream.write(nested_stream.getvalue())
 
         self._dispatcher.declared_arrays.exit_scope(sdfg)
         self._dispatcher.defined_vars.exit_scope(sdfg)
@@ -3679,10 +3543,8 @@ class ExperimentalCPUCodeGen(CPUCodeGen):
                 op_str in ("min", "max") and desc is not None and desc.dtype in dtypes.INT_TYPES
             ):
                 continue
-            # Shared or range-privatized targets may be written by other threads.
+            # Shared targets may be written by other threads.
             if cpp.is_write_conflicted(state, iedge, sdfg_schedule=self._toplevel_schedule):
-                continue
-            if self.range_private_flag(iedge.data.data) is not None:
                 continue
             path = state.memlet_path(iedge)
             if not path or not isinstance(path[0].src, nodes.Tasklet):
@@ -3851,685 +3713,9 @@ class ExperimentalCPUCodeGen(CPUCodeGen):
         out = [clause for clause in out if covered[written_as[clause[2]]] == writers[written_as[clause[2]]]]
         return out
 
-    def range_private_targets(self, sdfg: SDFG, state: SDFGState, map_entry: nodes.MapEntry) -> dict[str, tuple]:
-        """Range-privatized scatter reductions of ``map_entry``."""
-        if not map_entry.map.omp_range_privatize:
-            return {}
-        # A standalone unit spells the private rows' identity itself; an element type it cannot keeps the clause
-        standalone = cpf_lowering.standalone()
-        return {
-            name: plan
-            for name, plan in rpsr.range_private_accumulators(state, map_entry).items()
-            if (reduction_alias(sdfg, name) or self.ptr(name, sdfg.arrays[name], sdfg)).isidentifier()
-            and (not standalone or range_private_identity(plan[0], sdfg.arrays[name].dtype) is not None)
-        }
-
-    #: ``(operator, element types)`` whose update ``wcr_fixed`` emits as an ``omp atomic`` on the host.
-    HOST_ATOMIC_UPDATES = (
-        ({dtypes.ReductionType.Sum, dtypes.ReductionType.Product}, {dtypes.float32, dtypes.float64}),
-        (
-            {
-                dtypes.ReductionType.Sum,
-                dtypes.ReductionType.Product,
-                dtypes.ReductionType.Bitwise_And,
-                dtypes.ReductionType.Bitwise_Or,
-                dtypes.ReductionType.Bitwise_Xor,
-            },
-            {dtypes.int8, dtypes.int16, dtypes.int32, dtypes.int64}
-            | {dtypes.uint8, dtypes.uint16, dtypes.uint32, dtypes.uint64},
-        ),
-    )
-
-    def range_private_site(self, sdfg: SDFG, stmts: tuple, types: dict, row: str) -> list[str]:
-        """C++ of a statement tree of :class:`rpsr.ScatterIndexSources`; ``row`` formats a written row."""
-
-        def expr(e) -> str:
-            if isinstance(e, str):
-                return unparse_interstate_edge(e, sdfg, symbols=types, codegen=self._frame)
-            return cpp.sym2cpp(e)
-
-        lines = []
-        for stmt in stmts:
-            if isinstance(stmt, rpsr.Let):
-                lines.append(f"const {stmt.dtype.ctype} {stmt.name} = {expr(stmt.expr)};")
-            elif isinstance(stmt, rpsr.Row):
-                lines.append(row.format(expr(stmt.expr), expr(stmt.weight)))
-            elif isinstance(stmt, rpsr.Guard):
-                lines += [f"if ({expr(stmt.cond)}) {{", *self.range_private_site(sdfg, stmt.body, types, row), "}"]
-            elif isinstance(stmt, rpsr.Loop):
-                v = stmt.var
-                lines.append(
-                    f"for ({stmt.dtype.ctype} {v} = {expr(stmt.init)}; {expr(stmt.cond)}; {v} = {expr(stmt.update)}) {{"
-                )
-                lines += [*self.range_private_site(sdfg, stmt.body, types, row), "}"]
-            else:
-                for v, dtype, (begin, end, step) in zip(stmt.vars, stmt.dtypes, stmt.ranges):
-                    lines.append(
-                        f"for ({dtype.ctype} {v} = {expr(begin)}; {v} < {expr(end + 1)}; {v} += {expr(step)}) {{"
-                    )
-                lines += [*self.range_private_site(sdfg, stmt.body, types, row), *["}"] * len(stmt.vars)]
-        return lines
-
-    @staticmethod
-    def range_private_locals(stmts: tuple, types: dict) -> dict:
-        for stmt in stmts:
-            if isinstance(stmt, rpsr.Let):
-                types[stmt.name] = stmt.dtype
-            elif isinstance(stmt, rpsr.Loop):
-                types[stmt.var] = stmt.dtype
-            elif isinstance(stmt, rpsr.MapLoop):
-                types.update(zip(stmt.vars, stmt.dtypes))
-            if isinstance(stmt, (rpsr.Loop, rpsr.MapLoop, rpsr.Guard)):
-                ExperimentalCPUCodeGen.range_private_locals(stmt.body, types)
-        return types
-
-    def range_private_params(
-        self, sdfg: SDFG, state: SDFGState, node: nodes.MapEntry, index: str, counter: str | None = None
-    ) -> list[str]:
-        """Declarations of the parameters of ``node`` at the linear iteration ``index`` of its range, the last
-        parameter running fastest. With ``counter``, the positions are the counters ``{counter}{d}``."""
-        lines, stride = [], ""
-        sizes = node.map.range.size(for_codegen=True)
-        for d, (var, (begin, end, step), size, ctype) in reversed(
-            list(enumerate(zip(node.map.params, node.map.range, sizes, self.map_loop_ctypes(sdfg, state, node))))
-        ):
-            ctype = "int64_t" if ctype == "auto" else ctype
-            if counter is not None:
-                position = f"{counter}{d}"
-            elif d == 0:
-                # the slowest position is below its extent: the linear index is below the trip count
-                position = f"({index}{stride})"
-            else:
-                position = f"(({index}{stride}) % ({cpp.sym2cpp(size)}))"
-            lines.append(f"const {ctype} {var} = {cpp.sym2cpp(begin)} + {cpp.sym2cpp(step)} * {position};")
-            stride += f" / ({cpp.sym2cpp(size)})"
-        return lines[::-1]
-
-    @staticmethod
-    def range_private_odometer(
-        node: nodes.MapEntry, counter: str, first: str = "", last: str = ""
-    ) -> tuple[list[str], str]:
-        """``(declarations, step)`` of the positions of ``node``'s parameters over consecutive linear iterations from
-        ``first``: one division per parameter before the loop, then the step atop each iteration carries the last
-        position into the earlier ones, where the delinearization costs a division per parameter per iteration
-        (two 64-bit divisions per pixel of a histogram). The last position starts one below, as the step comes
-        first. An empty chunk ``[first, last)`` divides by nothing: an extent may be zero."""
-        sizes = [cpp.sym2cpp(size) for size in node.map.range.size(for_codegen=True)]
-        final = len(sizes) - 1
-        declarations, stride = [], ""
-        for d in reversed(range(len(sizes))):
-            position = f"({first}{stride})" if d == 0 else f"(({first}{stride}) % ({sizes[d]}))"
-            start = f"({first} < {last}) ? {position} : 0"
-            declarations.append(f"int64_t {counter}{d} = ({start}){' - 1' if d == final else ''};")
-            stride += f" / ({sizes[d]})"
-        step = f"++{counter}0;"
-        for d in range(1, len(sizes)):
-            step = f"if (++{counter}{d} == ({sizes[d]})) {{ {counter}{d} = 0; {step} }}"
-        return declarations[::-1], step
-
-    def open_range_private(
-        self,
-        sdfg: SDFG,
-        state: SDFGState,
-        node: nodes.MapEntry,
-        targets: dict[str, tuple],
-        function_stream: CodeIOStream,
-        result: CodeIOStream,
-        cfg: ControlFlowRegion,
-        state_id: int,
-    ) -> dict:
-        """Open a range-privatized map's parallel region, returning its plan."""
-        if cpf_lowering.standalone():
-            return self.open_standalone_range_private(
-                sdfg, state, node, targets, function_stream, result, cfg, state_id
-            )
-        function_stream.write("#include <omp.h>\n#include <dace/range_private.h>", cfg, state_id, node)
-        prefix = f"__rp{self._range_private_count}"
-        self._range_private_count += 1
-        groups: dict[tuple, list[str]] = {}
-        for name, (unused_redtype, sources) in targets.items():
-            groups.setdefault(sources.sites, []).append(name)
-
-        nthreads = str(node.map.omp_num_threads) if node.map.omp_num_threads > 0 else "omp_get_max_threads()"
-        parallel_if = node.map.omp_parallel_if
-        condition = None if parallel_if is None else sym2cpp(parallel_if)
-        if condition is not None:
-            nthreads = f"(({condition}) ? {nthreads} : 1)"
-        trips = " * ".join(
-            f"std::max<int64_t>(0, {cpp.sym2cpp(size)})" for size in node.map.range.size(for_codegen=True)
-        )
-        order = f"{prefix}_order"
-        # A persistent accumulator is named by a local pointer, which its private rows then shadow
-        lines = [
-            *self.bind_reduction_aliases(sdfg, list(targets)).splitlines(),
-            f"const int {prefix}_nt = {nthreads};",
-        ]
-        plan = {"prefix": prefix, "accumulators": [], "flags": {}, "standalone": False}
-        for name, (redtype, unused_sources) in targets.items():
-            desc = sdfg.arrays[name]
-            ptr = self.ptr(name, desc, sdfg)
-            atomic = any(redtype in ops and desc.dtype in types for ops, types in self.HOST_ATOMIC_UPDATES)
-            credtype = "dace::ReductionType::" + str(redtype)[str(redtype).find(".") + 1 :]
-            lines.append(
-                f"dace::range_private::Accumulator<{credtype}, {desc.dtype.ctype}, {str(atomic).lower()}> "
-                f"{prefix}_{ptr}({prefix}_nt, {cpp.sym2cpp(desc.shape[0])}, {cpp.sym2cpp(desc.strides[0])});"
-            )
-            plan["accumulators"].append(ptr)
-            plan["flags"][name] = f"{prefix}_atomic_{ptr}" if atomic else None
-        row_bytes = [
-            " + ".join(f"{cpp.sym2cpp(sdfg.arrays[n].strides[0])} * {sdfg.arrays[n].dtype.bytes}" for n in names)
-            for names in groups.values()
-        ]
-        atomic_groups = [str(all(plan["flags"][n] is not None for n in names)).lower() for names in groups.values()]
-        row_counts = [cpp.sym2cpp(sdfg.arrays[names[0]].shape[0]) for names in groups.values()]
-        g = len(groups)
-        # Loop-invariant orders cache in the state struct until invalidated or team changes.
-        stale = node.map.omp_range_privatize_stale
-        cached = (
-            stale in sdfg.arrays
-            and sdfg.arrays[stale].transient
-            and sdfg.arrays[stale].lifetime == dtypes.AllocationLifetime.Persistent
-        )
-        if cached:
-            self._frame.statestruct.append(f"std::shared_ptr<void> {prefix}_cache;")
-            flag = self.ptr(stale, sdfg.arrays[stale], sdfg)
-            lines += [
-                f"bool {prefix}_reuse;",
-                f"dace::range_private::Order& {order} = dace::range_private::cached_order(__state->{prefix}_cache, "
-                f"{flag}, {prefix}_nt, {trips}, {g}, {prefix}_reuse);",
-                f"{flag} = false;",
-            ]
-        else:
-            lines.append(f"dace::range_private::Order {order}({prefix}_nt, {trips}, {g});")
-        lines += [
-            f"const int64_t {prefix}_rb[{g}] = {{{', '.join(f'(int64_t)({b})' for b in row_bytes)}}};",
-            f"const bool {prefix}_at[{g}] = {{{', '.join(atomic_groups)}}};",
-            f"const int64_t {prefix}_rows[{g}] = {{{', '.join(f'(int64_t)({r})' for r in row_counts)}}};",
-            f"#pragma omp parallel num_threads({prefix}_nt)" + ("" if condition is None else f" if({condition})"),
-            "{",
-            f"const int {prefix}_t = omp_get_thread_num();",
-            f"const int {prefix}_T = omp_get_num_threads();",
-        ]
-        if cached:
-            lines += [f"if ({prefix}_T == 1 && {prefix}_reuse) {{", f"{order}.restart();", "}"]
-        lines.append(f"if ({prefix}_T > 1) {{")
-        if cached:
-            lines += [
-                f"if (!({prefix}_reuse && {prefix}_T == {order}.teams())) {{",
-                f"if ({prefix}_reuse) {{",
-                "#pragma omp single",
-                f"{order}.restart();",
-                "}",
-            ]
-        # Per-iteration row bounds and update count.
-        visit = [
-            *self.range_private_params(sdfg, state, node, f"{prefix}_k"),
-            f"int64_t {prefix}_lo[{g}], {prefix}_hi[{g}], {prefix}_n[{g}];",
-        ]
-        for i, sites in enumerate(groups):
-            lo, hi, count = f"{prefix}_lo[{i}]", f"{prefix}_hi[{i}]", f"{prefix}_n[{i}]"
-            visit.append(
-                f"{lo} = std::numeric_limits<int64_t>::max(); {hi} = std::numeric_limits<int64_t>::min(); {count} = 0;"
-            )
-            row = (
-                f"{{{{ const int64_t {prefix}_v = (int64_t)({{}}); {lo} = std::min({lo}, {prefix}_v); "
-                f"{hi} = std::max({hi}, {prefix}_v); {count} += {{}}; }}}}"
-            )
-            for site in sites:
-                types = self.range_private_locals(site, {})
-                visit += ["{", *self.range_private_site(sdfg, site, types, row), "}"]
-        # Cache chunk bounds because accumulator stores may alias the order's members.
-        first, last = f"{prefix}_first", f"{prefix}_last"
-        lines += [
-            f"const int64_t {first} = {order}.first({prefix}_t, {prefix}_T);",
-            f"const int64_t {last} = {order}.first({prefix}_t + 1, {prefix}_T);",
-            # Sample spans first: wide chunks fall back to atomics without a pre-pass or order.
-            f"int64_t {prefix}_slo[{g}], {prefix}_shi[{g}], {prefix}_sn[{g}];",
-            f"for (int {prefix}_g = 0; {prefix}_g < {g}; ++{prefix}_g) {{ {prefix}_slo[{prefix}_g] = "
-            f"std::numeric_limits<int64_t>::max(); {prefix}_shi[{prefix}_g] = std::numeric_limits<int64_t>::min(); "
-            f"{prefix}_sn[{prefix}_g] = 0; }}",
-            f"const int64_t {prefix}_step = dace::range_private::sample_step({last} - {first});",
-            f"for (int64_t {prefix}_k = {first}; {prefix}_k < {last}; {prefix}_k += {prefix}_step) {{",
-            *visit,
-            f"for (int {prefix}_g = 0; {prefix}_g < {g}; ++{prefix}_g) {{ {prefix}_slo[{prefix}_g] = "
-            f"std::min({prefix}_slo[{prefix}_g], {prefix}_lo[{prefix}_g]); {prefix}_shi[{prefix}_g] = "
-            f"std::max({prefix}_shi[{prefix}_g], {prefix}_hi[{prefix}_g]); {prefix}_sn[{prefix}_g] += "
-            f"{prefix}_n[{prefix}_g]; }}",
-            "}",
-            f"if (!{order}.sampled_atomic({prefix}_t, {prefix}_T, {prefix}_slo, {prefix}_shi, {prefix}_sn, "
-            f"{prefix}_step, {prefix}_at, {prefix}_rows)) {{",
-            f"for (int64_t {prefix}_k = {first}; {prefix}_k < {last}; ++{prefix}_k) {{",
-            *visit,
-            f"{order}.note({prefix}_t, {prefix}_k, {prefix}_lo, {prefix}_hi, {prefix}_n);",
-            "}",
-            f"{order}.arrange({prefix}_t, {prefix}_T, {prefix}_rb, {prefix}_at);",
-            "}",
-            *(["}"] if cached else []),
-            "}",
-        ]
-        for i, names in enumerate(groups.values()):
-            for name in names:
-                desc = sdfg.arrays[name]
-                ptr, ctype = self.ptr(name, desc, sdfg), desc.dtype.ctype
-                flag = f"{prefix}_atomic_{ptr}"
-                lines += [
-                    f"{ctype}* const {prefix}_shared_{ptr} = {ptr};",
-                    f"bool {flag};",
-                    f"{ctype}* {ptr} = {prefix}_{ptr}.open({prefix}_t, {prefix}_shared_{ptr}, "
-                    f"{order}.lo({prefix}_t, {i}), {order}.hi({prefix}_t, {i}), {order}.updates({prefix}_t, {i}), "
-                    f"{prefix}_T == 1 || {order}.owned({prefix}_t, {i}), {flag});",
-                ]
-        result.write("\n".join(lines), cfg, state_id, node)
-        return plan
-
-    def range_private_loop(self, sdfg: SDFG, state: SDFGState, node: nodes.MapEntry, plan: dict) -> str:
-        """The body loop of a range-privatized map in the chosen order."""
-        if plan["standalone"]:
-            return self.standalone_range_private_loop(sdfg, state, node, plan)
-        p = plan["prefix"]
-        # Bounds hoisted as in the pre-pass: the arranged chunk, read once
-        bounds = [
-            f"const int64_t {p}_first = {p}_order.first({p}_t, {p}_T);",
-            f"const int64_t {p}_last = {p}_order.first({p}_t + 1, {p}_T);",
-        ]
-        if len(node.map.params) == 1:
-            lines = [
-                *bounds,
-                f"for (int64_t {p}_k = {p}_first; {p}_k < {p}_last; ++{p}_k) {{",
-                f"const int64_t {p}_i = {p}_order[{p}_k];",
-            ]
-            return "\n".join(lines + self.range_private_params(sdfg, state, node, f"{p}_i"))
-        # Group consecutive last-parameter iterations into an inner loop to avoid per-iteration division.
-        sizes = [cpp.sym2cpp(size) for size in node.map.range.size(for_codegen=True)]
-        final, outer, stride = len(sizes) - 1, [], f" / ({sizes[-1]})"
-        for d in reversed(range(final)):
-            position = f"{p}_i{stride}" if d == 0 else f"({p}_i{stride}) % ({sizes[d]})"
-            outer.append(f"const int64_t {p}_c{d} = {position};")
-            stride += f" / ({sizes[d]})"
-        lines = [
-            *bounds,
-            f"const bool {p}_runs = {p}_order.identity();",
-            f"for (int64_t {p}_k = {p}_first, {p}_run = 1; {p}_k < {p}_last; {p}_k += {p}_run) {{",
-            f"const int64_t {p}_i = {p}_order[{p}_k];",
-            *outer[::-1],
-            f"const int64_t {p}_r = {p}_i % ({sizes[final]});",
-            f"{p}_run = {p}_runs ? std::min<int64_t>({p}_last - {p}_k, ({sizes[final]}) - {p}_r) : 1;",
-            f"for (int64_t {p}_c{final} = {p}_r; {p}_c{final} < {p}_r + {p}_run; ++{p}_c{final}) {{",
-            *self.range_private_params(sdfg, state, node, f"{p}_i", f"{p}_c"),
-        ]
-        return "\n".join(lines + ["{"] * (len(node.map.params) - 2))
-
-    def close_range_private(
-        self, plan: dict, result: CodeIOStream, cfg: ControlFlowRegion, state_id: int, node: nodes.MapExit
-    ) -> None:
-        """Combine private rows into shared accumulators and close the region."""
-        if plan["standalone"]:
-            self.close_standalone_range_private(plan, result, cfg, state_id, node)
-            return
-        p = plan["prefix"]
-        lines = [f"if ({p}_T > 1) {{", "#pragma omp barrier"]
-        lines += [f"{p}_{ptr}.combine({p}_t, {p}_T, {p}_shared_{ptr});" for ptr in plan["accumulators"]]
-        lines += ["}", "}"]
-        result.write("\n".join(lines), cfg, state_id, node)
-
-    def range_private_stale_maps(self, sdfg: SDFG) -> dict[str, tuple]:
-        """``{stale flag: (state, map entry)}`` of cached loop-invariant range-privatized maps."""
-        found = self.range_private_stale.get(sdfg.cfg_id)
-        if found is None:
-            found = {}
-            for state in sdfg.states():
-                for node in state.nodes():
-                    stale = node.map.omp_range_privatize_stale if isinstance(node, nodes.MapEntry) else None
-                    if node_is_range_private_cached(sdfg, node, stale):
-                        found[stale] = (state, node)
-            self.range_private_stale[sdfg.cfg_id] = found
-        return found
-
-    def range_private_hoist(self, sdfg: SDFG, stale: str) -> LoopRegion | None:
-        """The loop ahead of which the state setting ``stale`` runs."""
-        for state in sdfg.states():
-            if any(
-                isinstance(n, nodes.AccessNode) and n.data == stale and state.in_degree(n) > 0 for n in state.nodes()
-            ):
-                block = state
-                while block is not None and not isinstance(block, LoopRegion):
-                    following = block.parent_graph.successors(block)
-                    block = following[0] if len(following) == 1 else None
-                return block
-        return None
-
-    def range_private_prepass(
-        self, sdfg: SDFG, state: SDFGState, node: nodes.MapEntry, groups: dict[tuple, list[str]], p: str
-    ) -> list[str]:
-        """Index pre-pass body folding each write site's row into its bounds and count."""
-        lines = [
-            self.range_private_odometer(node, f"{p}_d")[1],
-            *self.range_private_params(sdfg, state, node, f"{p}_j", f"{p}_d"),
-        ]
-        for i, sites in enumerate(groups):
-            lo, hi, count = f"{p}_lo[{i}]", f"{p}_hi[{i}]", f"{p}_cnt[{i}]"
-            row = (
-                f"{{{{ const int64_t {p}_v = (int64_t)({{}}); if ({p}_v < {lo}) {lo} = {p}_v; "
-                f"if ({p}_v > {hi}) {hi} = {p}_v; {count} += {{}}; }}}}"
-            )
-            for site in sites:
-                types = self.range_private_locals(site, {})
-                lines += ["{", *self.range_private_site(sdfg, site, types, row), "}"]
-        return lines
-
-    def open_standalone_range_private(
-        self,
-        sdfg: SDFG,
-        state: SDFGState,
-        node: nodes.MapEntry,
-        targets: dict[str, tuple],
-        function_stream: CodeIOStream,
-        result: CodeIOStream,
-        cfg: ControlFlowRegion,
-        state_id: int,
-    ) -> dict:
-        """CPF variant of :meth:`open_range_private` using plain C with cached row spans."""
-        function_stream.write("#include <omp.h>", cfg, state_id, node)
-        p = f"__rp{self._range_private_count}"
-        self._range_private_count += 1
-        groups: dict[tuple, list[str]] = {}
-        for name, (redtype, sources) in targets.items():
-            groups.setdefault(sources.sites, []).append(name)
-        g, a = len(groups), len(targets)
-        nthreads = str(node.map.omp_num_threads) if node.map.omp_num_threads > 0 else "omp_get_max_threads()"
-        parallel_if = node.map.omp_parallel_if
-        condition = None if parallel_if is None else sym2cpp(parallel_if)
-        if condition is not None:
-            nthreads = f"(({condition}) ? {nthreads} : 1)"
-        sizes = [cpp.sym2cpp(size) for size in node.map.range.size(for_codegen=True)]
-        trips = " * ".join(f"(({size}) > 0 ? (int64_t)({size}) : 0)" for size in sizes)
-        stale = node.map.omp_range_privatize_stale
-        cached = stale in self.range_private_stale_maps(sdfg)
-        flag = self.ptr(stale, sdfg.arrays[stale], sdfg) if cached else None
-        cache = f"{flag}_cache" if cached else f"{p}_cache"
-        atomics = not cpf_lowering.device() and all(
-            any(plan[0] in ops and sdfg.arrays[name].dtype in types for ops, types in self.HOST_ATOMIC_UPDATES)
-            for name, plan in targets.items()
-        )
-        # Reuse spans from an earlier matching map in the same hoisting loop when still current.
-        donor = None
-        if cached:
-            prepass = "\n".join(self.range_private_prepass(sdfg, state, node, groups, "P"))
-            local = list(node.map.params) + [
-                v for sites in groups for site in sites for v in self.range_private_locals(site, {})
-            ]
-            for i, v in enumerate(dict.fromkeys(local)):
-                prepass = re.sub(rf"\b{re.escape(v)}\b", f"P_v{i}", prepass)
-            key = (sdfg.cfg_id, id(self.range_private_hoist(sdfg, stale)), prepass, trips, nthreads)
-            donor = self.range_private_donors.setdefault(key, (flag, cache))
-            donor = None if donor == (flag, cache) or not atomics else donor
-        # Cache layout: team, ptr count, ptr start, then per-thread spans and pointers.
-        spans, ranges, pointers = "3", f"{p}_r", f"{p}_q"
-        lines = [
-            f"// range-private scatter reduction into {', '.join(targets)}: the iterations write rows found only at",
-            "// run time (an index array), so no thread can be given a fixed slice of the accumulator. Instead of a",
-            "// private copy of the WHOLE accumulator per thread (an OpenMP array-section reduction clause, which",
-            "// fills and combines every row on every thread), each thread copies only the rows its own iterations",
-            "// write:",
-            "//   1. every thread takes one contiguous chunk of the iterations, the same static split every time;",
-            "//   2. a pre-pass over the chunk evaluates only the index computation of each write and records the",
-            "//      lowest and highest row written ([lo, hi]) and the number of updates;",
-            f"//   3. a thread whose span is at most {RANGE_PRIVATE_ROWS_PER_UPDATE} rows per update accumulates into a "
-            "private copy of",
-            "//      rows [lo, hi] only, reset to the operator's identity before each execution; a thread whose span",
-            "//      is wider (scattered indices: filling and folding the copy would cost more than the updates it",
-            "//      saves) updates the shared rows with omp atomic updates instead, where the element type admits one;",
-            "//   4. the loop body runs over the same chunk, writing through the chosen pointer;",
-            "//   5. after a barrier, the union of all private spans is cut into one block of rows per thread, and each",
-            "//      thread folds every thread's private rows of its block into the shared rows in thread order 0, 1,",
-            "//      ...: no two threads write one row, and each row combines its copies in a fixed order.",
-        ]
-        if cached:
-            lines += [
-                f"// The spans and the private rows live in the block {cache}, declared and freed with {flag}: the",
-                "// index computation reads nothing the enclosing loop writes, so steps 1-3 run only when that loop",
-                f"// is entered anew ({flag} set ahead of it) or the team size changed; other executions reuse them.",
-            ]
-            if donor is not None:
-                lines += [
-                    f"// An earlier loop of this one's index computation and iteration space keeps its spans in "
-                    f"{donor[1]}: while",
-                    f"// they are current ({donor[0]} clear, same team) this loop copies them and runs no pre-pass of its",
-                    "// own; while they are not (that loop did not run since this one's was entered), every thread updates",
-                    "// the shared rows atomically and the spans are copied on a later execution.",
-                ]
-        else:
-            lines.append(f"// The spans and the private rows live in the block {cache} for this execution.")
-        lines += [
-            *self.bind_reduction_aliases(sdfg, list(targets)).splitlines(),
-            f"const int {p}_nt = {nthreads};",
-            f"const int64_t {p}_n = {trips};",
-            *([] if cached else [f"int64_t* {cache} = NULL;"]),
-            f"int {p}_parallel = 0;",
-            f"#pragma omp parallel num_threads({p}_nt)" + ("" if condition is None else f" if({condition})"),
-            "{",
-            f"const int {p}_t = omp_get_thread_num();",
-            f"const int {p}_T = omp_get_num_threads();",
-            f"// This thread's chunk: iterations [{p}_first, {p}_last) of the linearized range, in index order",
-            f"const int64_t {p}_first = {p}_n * {p}_t / {p}_T;",
-            f"const int64_t {p}_last = {p}_n * ({p}_t + 1) / {p}_T;",
-            f"// Words of the cache block where the private spans ({p}_r) and the private-row pointers ({p}_q) start",
-            f"const int64_t {p}_r = 3 + 3 * {g} * {p}_T;",
-            f"const int64_t {p}_q = {p}_r + 2 * {a} * {p}_T;",
-            f"if ({p}_T > 1) {{",
-            f"if ({f'{flag} || ' if cached else ''}!{cache} || {cache}[0] != {p}_T) {{",
-            "// range-private rebuild: every thread has read the old block before one thread replaces it",
-            "#pragma omp barrier",
-            "#pragma omp single",
-            "{",
-            range_private_free(cache),
-            f"{cache} = (int64_t*)malloc(sizeof(int64_t) * (size_t)({pointers} + {a} * {p}_T));",
-            f"if (!{cache}) abort();",
-            f"{cache}[0] = {p}_T;",
-            f"{cache}[1] = {a} * {p}_T;",
-            f"{cache}[2] = {pointers};",
-            f"for (int64_t {p}_i = 0; {p}_i < {a} * {p}_T; ++{p}_i) {cache}[{pointers} + {p}_i] = 0;",
-            "}",
-        ]
-        span = f"{cache}[{spans} + 3 * ({p}_t * {g} + {{0}}) + {{1}}]"
-        note = [
-            "// range-private pre-pass: per group of accumulators sharing their write sites, the lowest and highest",
-            "// row the chunk writes and how many updates it makes",
-        ]
-        prepass = [
-            f"int64_t {p}_lo[{g}], {p}_hi[{g}], {p}_cnt[{g}];",
-            *[f"{p}_lo[{i}] = INT64_MAX; {p}_hi[{i}] = INT64_MIN; {p}_cnt[{i}] = 0;" for i in range(g)],
-            *self.range_private_odometer(node, f"{p}_d", f"{p}_first", f"{p}_last")[0],
-            f"for (int64_t {p}_j = {p}_first; {p}_j < {p}_last; ++{p}_j) {{",
-            *self.range_private_prepass(sdfg, state, node, groups, p),
-            "}",
-            *[
-                f"{span.format(i, 0)} = {p}_lo[{i}]; {span.format(i, 1)} = {p}_hi[{i}]; "
-                f"{span.format(i, 2)} = {p}_cnt[{i}];"
-                for i in range(g)
-            ],
-        ]
-        if donor is not None:
-            other = donor[1]
-            lines += [
-                "// range-private spans: per group, the lowest and highest row the chunk writes and its update count,",
-                f"// copied from {other} while it is current (no pre-pass of its own)",
-                f"if (!{donor[0]} && {other} && {other}[0] == {p}_T) {{",
-                f"for (int64_t {p}_i = 0; {p}_i < 3 * {g}; ++{p}_i) {cache}[{spans} + 3 * {g} * {p}_t + {p}_i] = "
-                f"{other}[{spans} + 3 * {g} * {p}_t + {p}_i];",
-                "} else {",
-                *[
-                    f"{span.format(i, 0)} = INT64_MAX; {span.format(i, 1)} = INT64_MIN; {span.format(i, 2)} = 0;"
-                    for i in range(g)
-                ],
-                "}",
-            ]
-        else:
-            lines += [*note, "{", *prepass, "}"]
-        decide, body, entries = [], [], {}
-        for i, names_in_group in enumerate(groups.values()):
-            for name in names_in_group:
-                index = list(targets).index(name)
-                desc = sdfg.arrays[name]
-                ptr, ctype = self.ptr(name, desc, sdfg), desc.dtype.ctype
-                rows, row = cpp.sym2cpp(desc.shape[0]), cpp.sym2cpp(desc.strides[0])
-                redtype = targets[name][0]
-                atomic = not cpf_lowering.device() and any(
-                    redtype in ops and desc.dtype in types for ops, types in self.HOST_ATOMIC_UPDATES
-                )
-                rflag = f"{p}_atomic_{ptr}" if atomic else None
-                types = (desc.dtype.to_string(), desc.dtype.to_string())
-                entries[name] = (ptr, redtype, ctype, row, types, index, rflag)
-                lo, hi, size, own = f"{p}_lo_{ptr}", f"{p}_hi_{ptr}", f"{p}_size_{ptr}", f"{p}_priv_{ptr}"
-                mine_lo = f"{cache}[{ranges} + 2 * ({index} * {p}_T + {p}_t)]"
-                mine_hi = f"{cache}[{ranges} + 2 * ({index} * {p}_T + {p}_t) + 1]"
-                base = f"{cache}[{pointers} + {index} * {p}_T + {p}_t]"
-                wanted = f"{hi} >= {lo}"
-                if atomic:
-                    wanted += f" && {hi} - {lo} + 1 <= {RANGE_PRIVATE_ROWS_PER_UPDATE} * {span.format(i, 2)}"
-                decide += [
-                    "{",
-                    f"// {name}: the rows [lo, hi] the chunk writes, clipped to the array; private rows only while",
-                    "// the span is narrow, or always where no atomic update exists",
-                    f"const int64_t {lo} = {span.format(i, 0)} > 0 ? {span.format(i, 0)} : 0;",
-                    f"const int64_t {hi} = {span.format(i, 1)} < ({rows}) - 1 ? {span.format(i, 1)} : ({rows}) - 1;",
-                    f"{ctype}* const {own} = ({wanted}) ? ({ctype}*)malloc(sizeof({ctype}) * (size_t)(({hi} - {lo} + 1) * "
-                    f"({row}))) : NULL;",
-                    *([] if atomic else [f"if (({wanted}) && !{own}) abort();"]),
-                    f"{mine_lo} = {own} ? {lo} : 1;",
-                    f"{mine_hi} = {own} ? {hi} : 0;",
-                    f"{base} = (int64_t)(intptr_t){own};",
-                    "}",
-                ]
-                identity = range_private_identity(redtype, desc.dtype)
-                body += [
-                    f"// {name}: this thread's private rows (NULL: it updates the shared rows), reset to the identity",
-                    f"{ctype}* const {p}_shared_{ptr} = {ptr};",
-                    f"{ctype}* const {own} = ({p}_T > 1) ? ({ctype}*)(intptr_t){base} : NULL;",
-                    f"const int64_t {lo} = ({p}_T > 1) ? {mine_lo} : 0;",
-                    f"const int64_t {size} = {own} ? ({mine_hi} - {lo} + 1) * ({row}) : 0;",
-                    f"for (int64_t {p}_i = 0; {p}_i < {size}; ++{p}_i) {own}[{p}_i] = {identity};",
-                    *([f"const bool {rflag} = {p}_T > 1 && !{own};"] if atomic else []),
-                    f"// The body writes {name} through this pointer: the private rows, offset so that row r is at r",
-                    f"{ctype}* {ptr} = {own} ? {own} - {lo} * ({row}) : {p}_shared_{ptr};",
-                ]
-        lines += [*decide, "}", "}", *body]
-        plan = {
-            "prefix": p,
-            "standalone": True,
-            "cache": cache,
-            "flag": flag,
-            "donor": donor,
-            "ranges": ranges,
-            "pointers": pointers,
-            "accumulators": list(entries.values()),
-            "flags": {name: entry[-1] for name, entry in entries.items()},
-        }
-        result.write("\n".join(lines), cfg, state_id, node)
-        return plan
-
-    def standalone_range_private_loop(self, sdfg: SDFG, state: SDFGState, node: nodes.MapEntry, plan: dict) -> str:
-        """The body loop of a standalone range-privatized map: the same chunk the pre-pass visited."""
-        p = plan["prefix"]
-        lines = [
-            *self.range_private_odometer(node, f"{p}_c", f"{p}_first", f"{p}_last")[0],
-            f"for (int64_t {p}_k = {p}_first; {p}_k < {p}_last; ++{p}_k) {{",
-            self.range_private_odometer(node, f"{p}_c")[1],
-            *self.range_private_params(sdfg, state, node, f"{p}_k", f"{p}_c"),
-        ]
-        return "\n".join(lines + ["{"] * (len(node.map.params) - 1))
-
-    def close_standalone_range_private(
-        self, plan: dict, result: CodeIOStream, cfg: ControlFlowRegion, state_id: int, node: nodes.MapExit
-    ) -> None:
-        """Fold the private rows by row owner in fixed thread order and close the region; the cache stays for the
-        next execution (or is freed here when it is this execution's own)."""
-        p, cache, ranges, pointers = plan["prefix"], plan["cache"], plan["ranges"], plan["pointers"]
-        lines = [
-            f"if ({p}_T > 1) {{",
-            f"if ({p}_t == 0) {p}_parallel = 1;",
-            "// range-private fold: every body is done; each thread folds into its block of the rows any thread",
-            "// holds privately, the copies taken in thread order, so the result does not depend on the schedule",
-            "#pragma omp barrier",
-        ]
-        for ptr, redtype, ctype, row, types, index, rflag in plan["accumulators"]:
-            shared = f"{p}_shared_{ptr}"
-            slo = f"{cache}[{ranges} + 2 * ({index} * {p}_T + {p}_s)]"
-            shi = f"{cache}[{ranges} + 2 * ({index} * {p}_T + {p}_s) + 1]"
-            fold = standalone_wcr_expression(redtype, f"{shared}[{p}_e]", f"{p}_src[{p}_e - {p}_off]", types)
-            lines += [
-                "{",
-                f"int64_t {p}_a = INT64_MAX, {p}_b = INT64_MIN;",
-                f"for (int {p}_s = 0; {p}_s < {p}_T; ++{p}_s) {{",
-                f"if ({slo} <= {shi}) {{",
-                f"if ({slo} < {p}_a) {p}_a = {slo};",
-                f"if ({shi} > {p}_b) {p}_b = {shi};",
-                "}",
-                "}",
-                f"if ({p}_a <= {p}_b) {{",
-                f"// This thread's block of rows [{p}_blo, {p}_bhi) of the union [{p}_a, {p}_b] of the private spans",
-                f"const int64_t {p}_blo = {p}_a + ({p}_b - {p}_a + 1) * {p}_t / {p}_T;",
-                f"const int64_t {p}_bhi = {p}_a + ({p}_b - {p}_a + 1) * ({p}_t + 1) / {p}_T;",
-                f"for (int {p}_s = 0; {p}_s < {p}_T; ++{p}_s) {{",
-                f"const {ctype}* const {p}_src = (const {ctype}*)(intptr_t){cache}[{pointers} + {index} * {p}_T + {p}_s];",
-                f"const int64_t {p}_off = {slo} * ({row});",
-                f"const int64_t {p}_from = {slo} > {p}_blo ? {slo} : {p}_blo;",
-                f"const int64_t {p}_to = {shi} + 1 < {p}_bhi ? {shi} + 1 : {p}_bhi;",
-                f"for (int64_t {p}_e = {p}_from * ({row}); {p}_e < {p}_to * ({row}); ++{p}_e) {{",
-                f"{shared}[{p}_e] = {fold};",
-                "}",
-                "}",
-                "}",
-                "}",
-            ]
-        lines += ["}", "}", f"if ({p}_parallel) {{"]
-        donor = plan["donor"]
-        if donor is not None:
-            current = f"!{donor[0]} && {donor[1]} && {donor[1]}[0] == {cache}[0]"
-            lines += [
-                f"// The spans in {cache} are current until the loop is entered anew, once copied from {donor[1]}",
-                f"{plan['flag']} = !({current});",
-            ]
-        elif plan["flag"] is not None:
-            lines += [f"// The spans in {cache} are current until the loop is entered anew", f"{plan['flag']} = false;"]
-        else:
-            lines.append(range_private_free(cache))
-        lines.append("}")
-        result.write("\n".join(lines), cfg, state_id, node)
-
-    def range_private_flag(self, name: str) -> str | None:
-        """The variable telling whether a thread updates the range-privatized ``name`` atomically, if it may."""
-        for flags in reversed(self._range_private_flags):
-            if name in flags:
-                return flags[name]
-        return None
-
-    def range_private_nest(self, state: SDFGState, node: nodes.NestedSDFG) -> dict[str, str | None]:
-        """``{connector: flag or None}`` of the outputs of ``node`` that write a range-privatized accumulator."""
-        if not self._range_private_flags:
-            return {}
-        out = {}
-        for e in state.out_edges(node):
-            if e.src_conn is not None and any(e.data.data in flags for flags in self._range_private_flags):
-                out[e.src_conn] = self.range_private_flag(e.data.data)
-        return out
-
-    def accumulates_into_privatized_array(self, sdfg: SDFG, state: SDFGState, map_entry: nodes.MapEntry) -> bool:
-        """Whether ``map_entry``'s body, nested SDFGs included, has a WCR write to an accumulator an enclosing
-        range-privatized map holds a private span of."""
-        privatized = {name for flags in self._range_private_flags for name in flags}
-        if not privatized:
-            return False
-        scope = state.scope_subgraph(map_entry, include_entry=False, include_exit=True)
-        edges = list(scope.edges())
-        for node in scope.nodes():
-            if isinstance(node, nodes.NestedSDFG):
-                edges += [e for nested in node.sdfg.all_sdfgs_recursive() for st in nested.states() for e in st.edges()]
-        return any(e.data.wcr is not None and e.data.data in privatized for e in edges)
-
     def renders_simd(self, sdfg: SDFG, state: SDFGState, map_entry: nodes.MapEntry) -> bool:
         """Whether ``map_entry``'s loop carries ``simd`` without racing fallback atomics or scatter updates."""
-        if not map_entry.map.omp_simd or self.accumulates_into_privatized_array(sdfg, state, map_entry):
+        if not map_entry.map.omp_simd:
             return False
         if not cpf_lowering.standalone():
             return True
@@ -4563,13 +3749,12 @@ class ExperimentalCPUCodeGen(CPUCodeGen):
         function_stream: CodeIOStream,
         callsite_stream: CodeIOStream,
     ):
-        """Open the map scope with OpenMP reductions, SIMD and range privatization."""
+        """Open the map scope with OpenMP reductions and SIMD."""
         state_dfg = cfg.state(state_id)
         map_params = node.map.params
 
         result = callsite_stream
         map_header = ""
-        range_private = {}
         in_persistent = False
         omp_reductions = []
         held_reductions = []
@@ -4605,15 +3790,12 @@ class ExperimentalCPUCodeGen(CPUCodeGen):
                 omp_reductions = self.collect_omp_reductions(sdfg, state_dfg, node)
             if node.map.schedule == dtypes.ScheduleType.CPU_Multicore:
                 in_persistent = is_in_scope(sdfg, state_dfg, node, [dtypes.ScheduleType.CPU_Persistent])
-                if not in_persistent:
-                    range_private = self.range_private_targets(sdfg, state_dfg, node)
                 if in_persistent:
                     # If already in a #pragma omp parallel, no need to use it twice
                     map_header += "#pragma omp for"
                     if omp_nowait(sdfg, state_dfg, node):
                         map_header += " nowait"
-                elif not range_private:
-                    # A range-privatized map opens its region and partitions its loops in its prelude.
+                else:
                     map_header += "#pragma omp parallel for"
 
             elif node.map.schedule == dtypes.ScheduleType.CPU_Persistent:
@@ -4629,25 +3811,24 @@ class ExperimentalCPUCodeGen(CPUCodeGen):
                     )
 
             # OpenMP schedule properties, also on a worksharing loop inside a persistent team
-            if not range_private:
-                if node.map.omp_schedule != dtypes.OMPScheduleType.Default:
-                    schedule = " schedule("
-                    if node.map.omp_schedule == dtypes.OMPScheduleType.Static:
-                        schedule += "static"
-                    elif node.map.omp_schedule == dtypes.OMPScheduleType.Dynamic:
-                        schedule += "dynamic"
-                    elif node.map.omp_schedule == dtypes.OMPScheduleType.Guided:
-                        schedule += "guided"
-                    else:
-                        raise ValueError("Unknown OpenMP schedule type")
-                    # Symbolic chunks cannot be compared; only literal 0 omits the chunk clause.
-                    chunk = node.map.omp_chunk_size
-                    if symbolic.issymbolic(chunk) or int(chunk) > 0:
-                        schedule += f", {sym2cpp(chunk)}"
-                    schedule += ")"
-                    map_header += schedule
+            if node.map.omp_schedule != dtypes.OMPScheduleType.Default:
+                schedule = " schedule("
+                if node.map.omp_schedule == dtypes.OMPScheduleType.Static:
+                    schedule += "static"
+                elif node.map.omp_schedule == dtypes.OMPScheduleType.Dynamic:
+                    schedule += "dynamic"
+                elif node.map.omp_schedule == dtypes.OMPScheduleType.Guided:
+                    schedule += "guided"
+                else:
+                    raise ValueError("Unknown OpenMP schedule type")
+                # Symbolic chunks cannot be compared; only literal 0 omits the chunk clause.
+                chunk = node.map.omp_chunk_size
+                if symbolic.issymbolic(chunk) or int(chunk) > 0:
+                    schedule += f", {sym2cpp(chunk)}"
+                schedule += ")"
+                map_header += schedule
 
-            if not in_persistent and not range_private:
+            if not in_persistent:
                 if node.map.omp_parallel_if is not None:
                     map_header += f" if({sym2cpp(node.map.omp_parallel_if)})"
                 if node.map.omp_num_threads > 0:
@@ -4658,7 +3839,7 @@ class ExperimentalCPUCodeGen(CPUCodeGen):
                 map_header += " collapse(%d)" % node.map.collapse
 
             # Nested reductions cover covered targets so write_and_resolve_expr skips redundant atomics.
-            if omp_reductions and not range_private and not in_persistent:
+            if omp_reductions and not in_persistent:
                 omp_reductions, held_reductions = self.one_element_reductions(sdfg, state_dfg, node, omp_reductions)
             # Team clauses require shared variables; reduce pointer-held scalars via one element.
             references = ""
@@ -4666,16 +3847,10 @@ class ExperimentalCPUCodeGen(CPUCodeGen):
                 omp_reductions, references = self.bind_reference_reductions(sdfg, omp_reductions)
             if omp_reductions:
                 declares = []
-                aliases = references + (
-                    ""
-                    if range_private
-                    else self.bind_reduction_aliases(
-                        sdfg, [d for unused_op, unused_target, d, unused_declare in omp_reductions]
-                    )
+                aliases = references + self.bind_reduction_aliases(
+                    sdfg, [d for unused_op, unused_target, d, unused_declare in omp_reductions]
                 )
                 for op_str, clause_target, dname, declare in omp_reductions:
-                    if dname in range_private:
-                        continue
                     map_header += f" reduction({op_str}:{clause_target})"
                     if declare is not None and declare not in declares:
                         declares.append(declare)
@@ -4685,18 +3860,13 @@ class ExperimentalCPUCodeGen(CPUCodeGen):
                 if aliases:
                     map_header = aliases + map_header
 
-            # Render MarkSIMDMaps's verdict on the existing pragma; range-private scatters take no simd.
-            if (
-                node.map.schedule == dtypes.ScheduleType.CPU_Multicore
-                and not range_private
-                and self.renders_simd(sdfg, state_dfg, node)
-            ):
+            # Render MarkSIMDMaps's verdict on the existing pragma.
+            if node.map.schedule == dtypes.ScheduleType.CPU_Multicore and self.renders_simd(sdfg, state_dfg, node):
                 head, sep, rest = map_header.partition(" for")
                 map_header = f"{head}{sep} simd{rest}"
 
             # Always push so MapExit can pop; keyed by target for covered-WCR checks.
-            frame = {} if range_private else {dname: op for op, target, dname, declare in omp_reductions}
-            frame.update({name: plan[0] for name, plan in range_private.items()})
+            frame = {dname: op for op, target, dname, declare in omp_reductions}
             self._omp_reduction_scope_stack.append(frame)
 
         # Sequential-map accumulators live in locals for the loop; push unconditionally for MapExit.
@@ -4727,17 +3897,11 @@ class ExperimentalCPUCodeGen(CPUCodeGen):
                     node,
                 )
 
-        if range_private:
-            plan = self.open_range_private(sdfg, state_dfg, node, range_private, function_stream, result, cfg, state_id)
-            self._range_private_maps[node.map] = plan
-            self._range_private_flags.append(plan["flags"])
-            result.write(self.range_private_loop(sdfg, state_dfg, node, plan), cfg, state_id, node)
-        else:
-            if self.one_trip_in_team(node, in_persistent, omp_reductions):
-                # One-trip team loop runs on thread 0; the body may read the thread id.
-                map_header = "if (omp_get_thread_num() == 0)"
-                self.thread_zero_blocks[node.map] = omp_nowait(sdfg, state_dfg, node)
-            result.write(map_header, cfg, state_id, node)
+        if self.one_trip_in_team(node, in_persistent, omp_reductions):
+            # One-trip team loop runs on thread 0; the body may read the thread id.
+            map_header = "if (omp_get_thread_num() == 0)"
+            self.thread_zero_blocks[node.map] = omp_nowait(sdfg, state_dfg, node)
+        result.write(map_header, cfg, state_id, node)
 
         if node.map.schedule == dtypes.ScheduleType.CPU_Persistent:
             # Its loops end ``nowait`` when the producer placed explicit barriers: refuse a loop racing later work
@@ -4761,7 +3925,7 @@ class ExperimentalCPUCodeGen(CPUCodeGen):
                 result.write(f"int {node.map.params[0]} = omp_get_thread_num();", cfg, state_id, node)
             if ntid_is_used:
                 result.write("int __omp_num_threads = omp_get_num_threads();", cfg, state_id, node)
-        elif not range_private:
+        else:
             loop_ctypes = self.map_loop_ctypes(sdfg, state_dfg, node)
             for i, r in enumerate(node.map.range):
                 var = map_params[i]
@@ -4864,10 +4028,6 @@ class ExperimentalCPUCodeGen(CPUCodeGen):
                 result.write("}", cfg, state_id, node)
         if self.thread_zero_blocks.pop(map_node.map, True) is False:
             result.write("#pragma omp barrier", cfg, state_id, node)
-        range_private = self._range_private_maps.pop(map_node.map, None)
-        if range_private:
-            self._range_private_flags.pop()
-            self.close_range_private(range_private, result, cfg, state_id, node)
 
         result.write(outer_stream.getvalue())
 

@@ -76,6 +76,8 @@ class CanonicalizeNestedIndexNames(ppl.Pass):
 
     def apply_pass(self, sdfg: SDFG, pipeline_results) -> int | None:
         registry: dict[str, tuple] = {}  # name -> signature that owns it
+        # One new name per clash, so nests with equal bodies stay equal and share one function
+        clashes: dict[tuple[str, tuple], str] = {}
         used: set[str] = self.all_names(sdfg)
         renamed = 0
         # Top SDFG first, then nested SDFGs depth-first: on a clash, the nested array is renamed
@@ -95,8 +97,11 @@ class CanonicalizeNestedIndexNames(ppl.Pass):
                     continue
                 # A derived name stays out of the ``__return`` namespace that validation reads as return values
                 base = "nested" + name if name.startswith(RETURN_NAMESPACE) else name
-                new = find_new_name(base, used)
-                used.add(new)
+                new = clashes.get((name, sig))
+                if new is None or new in sub.arrays:
+                    new = find_new_name(base, used)
+                    used.add(new)
+                    clashes[(name, sig)] = new
                 self.rename_in_nested(sub, name, new)
                 registry[new] = sig
                 renamed += 1
