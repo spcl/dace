@@ -24,7 +24,7 @@ from dace.transformation.passes.analysis import scopes
 from dace.transformation.passes.analysis.array_facts import scalar_like
 from dace.transformation.passes.analysis.loop_analysis import enclosing_loops
 from dace.transformation.passes.analysis.recurrence import fold_identity
-from dace.transformation.passes.privatize_scatter_reduction import is_data_dependent_scatter_sink
+from dace.transformation.passes.analysis.scatter_reductions import is_data_dependent_scatter_sink
 
 #: Reduction op -> the augassign op it normalizes to (``-`` accumulates like ``+``).
 WCR_OP = {"+": "+", "-": "+", "*": "*", "min": "min", "max": "max", "or": "or", "and": "and"}

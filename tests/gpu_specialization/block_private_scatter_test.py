@@ -99,8 +99,8 @@ def scatter_huge(idx: dace.int64[N], w: dace.float64[N], h: dace.float64[1000000
         h[idx[i]] += w[i]
 
 
-#: The shared capacity that sends a ``BINS``-element target to each copy.
-SHARED_CAPACITY = {"shared": 2048, "global": 16}
+#: The shared capacity that sends a ``BINS``-element target to each copy: one per warp, one per block, a global slice.
+SHARED_CAPACITY = {"warp": 2048, "shared": 2 * BINS, "global": 16}
 
 
 @contextlib.contextmanager
@@ -161,11 +161,19 @@ def run_on_device(program, name: str, path: str, target: str, **arrays) -> np.nd
 
 
 def test_a_scatter_into_a_small_array_folds_into_shared_memory_and_commits_once_per_element():
-    _, code = kernel_code(scatter_add, "bps_shared_code")
+    _, code = kernel_code(scatter_add, "bps_shared_code", "shared")
     copy = re.search(rf"__shared__ (?:__align__\(\d+\) )?double (\w+_block_private)\[{BINS}\];", code).group(1)
     # The lanes update the block's copy, the body's nested SDFG through it; the array itself only takes the commit
     assert f"&{copy}[0]" in kernel_bodies(code)
     assert atomics_into(code, "h") and all("_commit_k" in p for p in atomics_into(code, "h"))
+
+
+# Reproducer: the CTA lowering -- 256 lanes contended for one shared copy of a few bins
+def test_a_scatter_into_a_few_bins_gives_each_warp_its_own_shared_copy():
+    _, code = kernel_code(scatter_add, "bps_warp_code", "warp")
+    copy = re.search(r"__shared__ (?:__align__\(\d+\) )?double (\w+_warp_private)\[(\d+)\];", code)
+    assert copy and int(copy.group(2)) > BINS and int(copy.group(2)) % BINS == 0, "one slice of the bins per warp"
+    assert f"{copy.group(1)}_slice" in kernel_bodies(code), "each lane folds into its warp's slice"
 
 
 @pytest.mark.parametrize("backend", ["hip", "cuda"])
@@ -189,12 +197,16 @@ def test_the_global_buffer_is_allocated_once_with_the_program_and_not_on_every_c
 
 
 def test_a_symbolic_extent_gets_a_version_per_copy_its_size_allows():
-    sdfg, code = kernel_code(scatter_add_symbolic, "bps_symbolic_code")
+    sdfg, code = kernel_code(scatter_add_symbolic, "bps_symbolic_code", "warp")
+    warps = re.search(r"if \(\(M <= (\d+)\)\)", code)
+    assert warps and int(warps.group(1)) < 2048
+    # Every warp's slice holds the capped size, so the shared buffer stays within the shared capacity
+    assert re.search(r"__shared__ (?:__align__\(\d+\) )?double \w+_warp_private\[2048\];", code)
     assert re.search(r"__shared__ (?:__align__\(\d+\) )?double \w+_block_private\[2048\];", code)
     assert re.search(r"double \* __restrict__ \w+_block_private\w*,", code)
-    assert "if ((M <= 2048))" in code and "else if ((M <= 8192))" in code
-    # Three kernels: shared, global, and the original atomics
-    assert len(re.findall(r"__global__ void", kernel_bodies(code))) == 3
+    assert "if ((M <= 2048))" in code and "if ((M <= 8192))" in code
+    # Four kernels: per warp, shared, global, and the original atomics
+    assert len(re.findall(r"__global__ void", kernel_bodies(code))) == 4
 
 
 @pytest.mark.parametrize(
@@ -202,14 +214,14 @@ def test_a_symbolic_extent_gets_a_version_per_copy_its_size_allows():
     [scatter_write, scatter_reading_target, scatter_sub, scatter_huge, scatter_per_iteration],
     ids=["plain_write", "target_read", "non_associative", "huge_extent", "extent_grows_with_the_work"],
 )
-@pytest.mark.parametrize("path", ["shared", "global"])
+@pytest.mark.parametrize("path", ["warp", "shared", "global"])
 def test_a_scatter_that_is_not_a_privatizable_reduction_keeps_its_atomics(program, path):
     _, code = kernel_code(program, f"bps_refuse_{program.name}_{path}", path)
     assert "h_block_private" not in code
 
 
 @pytest.mark.gpu
-@pytest.mark.parametrize("path", ["shared", "global"])
+@pytest.mark.parametrize("path", ["warp", "shared", "global"])
 def test_a_scatter_add_with_repeated_bins_matches_numpy(path):
     rng = np.random.default_rng(1)
     idx, w = bins(rng, SIZE, BINS), rng.random(SIZE)
@@ -221,7 +233,7 @@ def test_a_scatter_add_with_repeated_bins_matches_numpy(path):
 
 
 @pytest.mark.gpu
-@pytest.mark.parametrize("path", ["shared", "global"])
+@pytest.mark.parametrize("path", ["warp", "shared", "global"])
 def test_a_scatter_of_rows_matches_numpy(path):
     rng = np.random.default_rng(2)
     idx, w = bins(rng, SIZE, BINS), rng.random((SIZE, 3))
@@ -233,7 +245,7 @@ def test_a_scatter_of_rows_matches_numpy(path):
 
 
 @pytest.mark.gpu
-@pytest.mark.parametrize("path", ["shared", "global"])
+@pytest.mark.parametrize("path", ["warp", "shared", "global"])
 @pytest.mark.parametrize("program, ufunc", [(scatter_min, np.minimum), (scatter_max, np.maximum)], ids=["min", "max"])
 def test_a_min_or_max_scatter_matches_numpy(program, ufunc, path):
     rng = np.random.default_rng(3)
@@ -331,11 +343,12 @@ def test_a_thread_looping_over_its_scatter_is_coarsened_by_what_its_loop_covers(
 
 if __name__ == "__main__":
     test_a_scatter_into_a_small_array_folds_into_shared_memory_and_commits_once_per_element()
+    test_a_scatter_into_a_few_bins_gives_each_warp_its_own_shared_copy()
     for backend in ["hip", "cuda"]:
         test_a_scatter_too_large_for_shared_memory_is_a_slice_of_a_global_buffer_per_block(backend)
     test_the_global_buffer_is_allocated_once_with_the_program_and_not_on_every_call()
     test_a_symbolic_extent_gets_a_version_per_copy_its_size_allows()
-    for path in ["shared", "global"]:
+    for path in ["warp", "shared", "global"]:
         for program in [scatter_write, scatter_reading_target, scatter_sub, scatter_huge, scatter_per_iteration]:
             test_a_scatter_that_is_not_a_privatizable_reduction_keeps_its_atomics(program, path)
         test_a_scatter_add_with_repeated_bins_matches_numpy(path)

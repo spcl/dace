@@ -150,3 +150,33 @@ def data_dependent_index(inner: SDFG, subset, in_connectors: set[str]) -> bool:
     # A symbol bound INSIDE the body (not received from the caller) -> data-derived.
     inner_free = {str(s) for s in inner.free_symbols}
     return bool(subsyms - inner_free - in_connectors)
+
+
+#: Operators a private copy can fold with: each has an identity and is associative and commutative.
+PRIVATIZABLE_OPS = frozenset(
+    {
+        dtypes.ReductionType.Sum,
+        dtypes.ReductionType.Product,
+        dtypes.ReductionType.Min,
+        dtypes.ReductionType.Max,
+        dtypes.ReductionType.Logical_And,
+        dtypes.ReductionType.Logical_Or,
+        dtypes.ReductionType.Bitwise_And,
+        dtypes.ReductionType.Bitwise_Or,
+        dtypes.ReductionType.Bitwise_Xor,
+    }
+)
+
+
+def is_data_dependent_scatter_sink(nsdfg: nodes.NestedSDFG, oc: str) -> bool:
+    """Whether ``oc`` is a data-dependent multi-element scatter WCR sink of ``nsdfg``, for any operator: the refuse
+    predicate of the WCR normalizations (:func:`data_dependent_scatter_wcr_edge`)."""
+    return data_dependent_scatter_wcr_edge(nsdfg, oc) is not None
+
+
+def map_is_parallel(state: SDFGState, map_entry: nodes.MapEntry) -> bool:
+    """Whether ``map_entry`` runs on several threads: a map no other map encloses (an inner map runs on one thread per
+    outer iteration) whose schedule is not ``Sequential``. Only then do threads contend for a scatter target."""
+    if state.entry_node(map_entry) is not None:
+        return False
+    return map_entry.map.schedule != dtypes.ScheduleType.Sequential

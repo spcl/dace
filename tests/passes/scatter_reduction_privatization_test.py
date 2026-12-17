@@ -173,16 +173,16 @@ def _build_scatter_nsdfg(wcr: str, read_accumulator: bool = False, size: str = "
     return sdfg
 
 
-def test_cpu_specialization_surfaces_the_scatter_reduction():
-    """The privatization is a CPU specialization: ``cpu_specialize`` surfaces the scatter's WCR onto the map exit,
-    a non-reducible one keeps its plain boundary (and its atomic)."""
+def test_cpu_specialization_privatizes_the_scatter_per_thread():
+    """The privatization is a CPU specialization: ``cpu_specialize`` folds a reducible scatter into a copy per thread,
+    a non-reducible one keeps its atomic."""
     from dace.transformation.passes.cpu_specialization.pipeline import cpu_specialize
 
-    for wcr, surfaced in (("lambda x, y: (x + y)", True), ("lambda x, y: (x - y)", False)):
+    for wcr, privatized in (("lambda x, y: (x + y)", True), ("lambda x, y: (x - y)", False)):
         sdfg = _build_scatter_nsdfg(wcr)
         cpu_specialize(sdfg)
-        exits = [e for e in sdfg.node(0).edges() if isinstance(e.dst, nodes.MapExit)]
-        assert any(e.data.wcr is not None for e in exits) == surfaced, wcr
+        copies = [name for g in sdfg.all_sdfgs_recursive() for name in g.arrays if name.endswith("_thread_private")]
+        assert bool(copies) == privatized, wcr
 
 
 # Reproducer: canon: schedule-aware finalize + perf/correctness fixes (snapshot) (9501372125)

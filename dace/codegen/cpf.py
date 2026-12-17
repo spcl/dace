@@ -192,6 +192,10 @@ LIBRARY_NODE_DESCRIPTIONS: dict[str, str] = {
         "which costs more than a scatter that only copies. When the inputs guarantee unique\n"
         "indices, the parallel branch alone is correct and the check can be removed."
     ),
+    "ScatterReduce": (
+        "scatter reduce: data-dependent reduction writes, folded into a private copy per thread, warp or block\n"
+        "and committed once, or applied as atomics"
+    ),
     "Send": "MPI_Send: blocking send",
     "Sort": "sort: stable ascending sort (or argsort) of every row along an axis, NaN last",
     "Solve": "solve the linear system A @ X = B",

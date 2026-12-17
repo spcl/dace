@@ -3,8 +3,8 @@
 
 Its load ``o[b]`` is an integer, so the frontend makes it a symbol, and demotion put the load in a state of its own,
 apart from the store, behind a scalar copy: no ``AugAssignToWCR`` shape matched and the loop stayed sequential
-(azimint_hist). The histogram buffer then also has to stay a local array, not a state-struct member, or the
-``reduction(+:o[0:npt])`` clause is lost to per-element atomics.
+(azimint_hist). Each thread then folds into a copy of the histogram of its own (a ``thread_private``
+``ScatterReduce``) and commits it once, instead of an atomic per element.
 """
 
 import numpy as np
@@ -41,7 +41,9 @@ def test_a_count_histogram_is_a_parallel_array_reduction(dtype):
     assert not any(isinstance(r, LoopRegion) for r in sdfg.all_control_flow_regions()), "the counting loop must map"
     finalize_for_target(sdfg, "cpu")
     code = sdfg.generate_code()[0].clean_code
-    assert "reduction(+:" in code and "reduce_atomic" not in code, "the bins must be reduced, not atomically added"
+    atomics = [line for line in code.splitlines() if "reduce_atomic" in line]
+    assert "_thread_private" in code, "the bins must fold into a copy per thread"
+    assert all("_commit_k" in line for line in atomics), "only the commit of a thread's copy is atomic"
 
     r = np.random.default_rng(0).random(5000)
     out = np.zeros(17)
