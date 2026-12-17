@@ -189,7 +189,13 @@ def _bcast(
     if isinstance(root, str) and root in sdfg.arrays.keys():
         root_node = state.add_read(root)
     else:
-        root_name = _define_local_scalar(pv, sdfg, state, dace.int32)
+        root_name = _define_local_scalar(
+            pv,
+            sdfg,
+            state,
+            dace.int32,
+            node=(pv.current_ast_stack[-1] if getattr(pv, "current_ast_stack", None) else None),
+        )
         root_node = state.add_access(root_name)
         root_tasklet = state.add_tasklet("_set_root_", {}, {"__out"}, f"__out = {root}")
         state.add_edge(root_tasklet, "__out", root_node, None, Memlet.simple(root_name, "0"))
@@ -278,7 +284,13 @@ def _Reduce(
     if isinstance(root, str) and root in sdfg.arrays.keys():
         root_node = state.add_read(root)
     else:
-        root_name = _define_local_scalar(pv, sdfg, state, dace.int32)
+        root_name = _define_local_scalar(
+            pv,
+            sdfg,
+            state,
+            dace.int32,
+            node=(pv.current_ast_stack[-1] if getattr(pv, "current_ast_stack", None) else None),
+        )
         root_node = state.add_access(root_name)
         root_tasklet = state.add_tasklet("_set_root_", {}, {"__out"}, f"__out = {root}")
         state.add_edge(root_tasklet, "__out", root_node, None, Memlet.simple(root_name, "0"))
@@ -421,7 +433,13 @@ def _scatter(
     if isinstance(root, str) and root in sdfg.arrays.keys():
         root_node = state.add_read(root)
     else:
-        root_name = _define_local_scalar(pv, sdfg, state, dace.int32)
+        root_name = _define_local_scalar(
+            pv,
+            sdfg,
+            state,
+            dace.int32,
+            node=(pv.current_ast_stack[-1] if getattr(pv, "current_ast_stack", None) else None),
+        )
         root_node = state.add_access(root_name)
         root_tasklet = state.add_tasklet("_set_root_", {}, {"__out"}, f"__out = {root}")
         state.add_edge(root_tasklet, "__out", root_node, None, Memlet.simple(root_name, "0"))
@@ -454,7 +472,13 @@ def _gather(
     if isinstance(root, str) and root in sdfg.arrays.keys():
         root_node = state.add_read(root)
     else:
-        root_name = _define_local_scalar(pv, sdfg, state, dace.int32)
+        root_name = _define_local_scalar(
+            pv,
+            sdfg,
+            state,
+            dace.int32,
+            node=(pv.current_ast_stack[-1] if getattr(pv, "current_ast_stack", None) else None),
+        )
         root_node = state.add_access(root_name)
         root_tasklet = state.add_tasklet("_set_root_", {}, {"__out"}, f"__out = {root}")
         state.add_edge(root_tasklet, "__out", root_node, None, Memlet.simple(root_name, "0"))
@@ -503,7 +527,13 @@ def _send(
         dst_name = dst
         dst_node = state.add_read(dst_name)
     else:
-        dst_name = _define_local_scalar(pv, sdfg, state, dace.int32)
+        dst_name = _define_local_scalar(
+            pv,
+            sdfg,
+            state,
+            dace.int32,
+            node=(pv.current_ast_stack[-1] if getattr(pv, "current_ast_stack", None) else None),
+        )
         dst_node = state.add_access(dst_name)
         dst_tasklet = state.add_tasklet("_set_dst_", {}, {"__out"}, f"__out = {dst}")
         state.add_edge(dst_tasklet, "__out", dst_node, None, Memlet.simple(dst_name, "0"))
@@ -516,7 +546,13 @@ def _send(
         tag_name = tag
         tag_node = state.add_read(tag)
     else:
-        tag_name = _define_local_scalar(pv, sdfg, state, dace.int32)
+        tag_name = _define_local_scalar(
+            pv,
+            sdfg,
+            state,
+            dace.int32,
+            node=(pv.current_ast_stack[-1] if getattr(pv, "current_ast_stack", None) else None),
+        )
         tag_node = state.add_access(tag_name)
         tag_tasklet = state.add_tasklet("_set_tag_", {}, {"__out"}, f"__out = {tag}")
         state.add_edge(tag_tasklet, "__out", tag_node, None, Memlet.simple(tag_name, "0"))
@@ -632,7 +668,13 @@ def _isend(
         dst_name = dst
         dst_node = state.add_read(dst_name)
     else:
-        dst_name = _define_local_scalar(pv, sdfg, state, dace.int32)
+        dst_name = _define_local_scalar(
+            pv,
+            sdfg,
+            state,
+            dace.int32,
+            node=(pv.current_ast_stack[-1] if getattr(pv, "current_ast_stack", None) else None),
+        )
         dst_node = state.add_access(dst_name)
         dst_tasklet = state.add_tasklet("_set_dst_", {}, {"__out"}, f"__out = {dst}")
         state.add_edge(dst_tasklet, "__out", dst_node, None, Memlet.simple(dst_name, "0"))
@@ -645,7 +687,13 @@ def _isend(
         tag_name = tag
         tag_node = state.add_read(tag)
     else:
-        tag_name = _define_local_scalar(pv, sdfg, state, dace.int32)
+        tag_name = _define_local_scalar(
+            pv,
+            sdfg,
+            state,
+            dace.int32,
+            node=(pv.current_ast_stack[-1] if getattr(pv, "current_ast_stack", None) else None),
+        )
         tag_node = state.add_access(tag_name)
         tag_tasklet = state.add_tasklet("_set_tag_", {}, {"__out"}, f"__out = {tag}")
         state.add_edge(tag_tasklet, "__out", tag_node, None, Memlet.simple(tag_name, "0"))
@@ -755,7 +803,13 @@ def _recv(
         src_name = src
         src_node = state.add_read(src_name)
     else:
-        src_name = _define_local_scalar(pv, sdfg, state, dace.int32)
+        src_name = _define_local_scalar(
+            pv,
+            sdfg,
+            state,
+            dace.int32,
+            node=(pv.current_ast_stack[-1] if getattr(pv, "current_ast_stack", None) else None),
+        )
         src_node = state.add_access(src_name)
         src_tasklet = state.add_tasklet("_set_src_", {}, {"__out"}, f"__out = {src}")
         state.add_edge(src_tasklet, "__out", src_node, None, Memlet.simple(src_name, "0"))
@@ -768,7 +822,13 @@ def _recv(
         tag_name = tag
         tag_node = state.add_read(tag)
     else:
-        tag_name = _define_local_scalar(pv, sdfg, state, dace.int32)
+        tag_name = _define_local_scalar(
+            pv,
+            sdfg,
+            state,
+            dace.int32,
+            node=(pv.current_ast_stack[-1] if getattr(pv, "current_ast_stack", None) else None),
+        )
         tag_node = state.add_access(tag_name)
         tag_tasklet = state.add_tasklet("_set_tag_", {}, {"__out"}, f"__out = {tag}")
         state.add_edge(tag_tasklet, "__out", tag_node, None, Memlet.simple(tag_name, "0"))
@@ -883,7 +943,13 @@ def _irecv(
         src_name = src
         src_node = state.add_read(src_name)
     else:
-        src_name = _define_local_scalar(pv, sdfg, state, dace.int32)
+        src_name = _define_local_scalar(
+            pv,
+            sdfg,
+            state,
+            dace.int32,
+            node=(pv.current_ast_stack[-1] if getattr(pv, "current_ast_stack", None) else None),
+        )
         src_node = state.add_access(src_name)
         src_tasklet = state.add_tasklet("_set_src_", {}, {"__out"}, f"__out = {src}")
         state.add_edge(src_tasklet, "__out", src_node, None, Memlet.simple(src_name, "0"))
@@ -896,7 +962,13 @@ def _irecv(
         tag_name = tag
         tag_node = state.add_read(tag)
     else:
-        tag_name = _define_local_scalar(pv, sdfg, state, dace.int32)
+        tag_name = _define_local_scalar(
+            pv,
+            sdfg,
+            state,
+            dace.int32,
+            node=(pv.current_ast_stack[-1] if getattr(pv, "current_ast_stack", None) else None),
+        )
         tag_node = state.add_access(tag_name)
         tag_tasklet = state.add_tasklet("_set_tag_", {}, {"__out"}, f"__out = {tag}")
         state.add_edge(tag_tasklet, "__out", tag_node, None, Memlet.simple(tag_name, "0"))
