@@ -3699,6 +3699,9 @@ def written_containers(block: ControlFlowBlock) -> frozenset[str]:
     resolves a View's underlying container from its edges, counts WCR (read-modify-write) edges as writes of their
     destination, and includes containers/symbols assigned on interstate edges inside ``block``.
     """
+    from dace import data as dacedata
+    from dace.sdfg import utils as sdfgutils
+
     names: set[str] = set()
     if isinstance(block, SDFGState):
         states = [block]
@@ -3710,19 +3713,13 @@ def written_containers(block: ControlFlowBlock) -> frozenset[str]:
                 continue
             names.add(dn.data)
             # A View's underlying container is read off its edges, not its own descriptor.
-            try:
-                from dace import data as dacedata
-                from dace.sdfg import utils as sdfgutils
-
-                if isinstance(st.sdfg.arrays.get(dn.data), dacedata.View):
-                    viewed = sdfgutils.get_last_view_node(st, dn)
-                    if viewed is not None:
-                        names.add(viewed.data)
-            except Exception:
-                pass
+            if isinstance(st.sdfg.arrays.get(dn.data), dacedata.View):
+                viewed = sdfgutils.get_last_view_node(st, dn)
+                if viewed is not None:
+                    names.add(viewed.data)
         # Nested SDFGs held directly in a state are not reached by all_control_flow_blocks above.
         for node in st.nodes():
-            if isinstance(node, nd.NestedSDFG) and getattr(node, "sdfg", None) is not None:
+            if isinstance(node, nd.NestedSDFG) and node.sdfg is not None:
                 names.update(written_containers(node.sdfg))
     # Interstate assignments inside ``block`` (and nested regions) are writes.
     if isinstance(block, AbstractControlFlowRegion):
