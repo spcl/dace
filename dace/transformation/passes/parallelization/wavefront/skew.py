@@ -35,7 +35,6 @@ from dace.sdfg import tasklet_utils as tutil
 from dace.sdfg.propagation import propagate_memlets_state
 from dace.sdfg.replace import replace_dict as replace_in_subgraph
 from dace.sdfg.state import ConditionalBlock, ControlFlowRegion, LoopRegion, SDFGState, SymbolResolver
-from dace.subsets import ndrange_exprs
 from dace.symbolic import as_expr, simplified
 from dace.transformation import helpers as xfh
 from dace.transformation import pass_pipeline as ppl
@@ -71,6 +70,7 @@ from dace.transformation.passes.parallelization.wavefront.statements import (
     extract_body,
     free_names,
     is_time_step_loop,
+    ndrange_exprs,
     occurrence_index,
     unit_loop_bounds,
 )
