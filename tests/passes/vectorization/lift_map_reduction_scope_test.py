@@ -71,7 +71,7 @@ def test_trmm_has_no_map_param_in_its_signature():
 
     Skipped if the corpus harness is unavailable in this environment.
     """
-    from dace.transformation.passes.canonicalize.finalize import finalize_for_target
+    from dace.transformation.passes.finalize.finalize import finalize_for_target
 
     for config in ("canon+vec",):
         base, checker = mp.CORPORA["poly"][1]("trmm")

@@ -19,7 +19,7 @@ from dace.codegen.targets.framecode import DaCeCodeGenerator
 from dace.dtypes import AllocationLifetime, StorageType
 from dace.properties import CodeBlock
 from dace.sdfg.state import ConditionalBlock, ControlFlowRegion, LoopRegion
-from dace.transformation.passes.canonicalize.finalize import force_loop_scoped_registers
+from dace.transformation.passes.finalize.finalize import force_loop_scoped_registers
 
 N = dace.symbol("N", dtype=dace.int64)
 

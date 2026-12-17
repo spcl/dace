@@ -11,8 +11,8 @@ import dace
 from dace.frontend.python.parser import DaceProgram
 from dace.sdfg import nodes
 from dace.sdfg.state import ConditionalBlock, ControlFlowRegion, SDFGState
-from dace.transformation.passes.canonicalize.finalize import finalize_for_target
 from dace.transformation.passes.canonicalize.pipeline import canonicalize
+from dace.transformation.passes.finalize.finalize import finalize_for_target
 
 NTYP = dace.symbol("NTYP")
 NAT = dace.symbol("NAT")

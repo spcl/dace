@@ -8,9 +8,9 @@ import dace
 from dace import symbolic
 from dace.sdfg import nodes
 from dace.sdfg.state import SDFGState
-from dace.transformation.passes.canonicalize.finalize import finalize_for_target
 from dace.transformation.passes.canonicalize.pipeline import canonicalize
 from dace.transformation.passes.cpu_specialization.fuse_iteration_chains import FuseIterationChains
+from dace.transformation.passes.finalize.finalize import finalize_for_target
 
 N = dace.symbol("N", dtype=dace.int64, positive=True)
 O = dace.symbol("O", dtype=dace.int64)

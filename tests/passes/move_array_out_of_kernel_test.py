@@ -12,7 +12,7 @@ import dace
 from dace import dtypes, symbolic
 from dace.sdfg.state import LoopRegion
 from dace.transformation.helpers import nest_state_subgraph
-from dace.transformation.passes.canonicalize.finalize import force_loop_scoped_registers
+from dace.transformation.passes.finalize.finalize import force_loop_scoped_registers
 from dace.transformation.passes.move_array_out_of_kernel import (
     MoveArrayOutOfKernel,
     lifted_layout,

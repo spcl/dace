@@ -182,7 +182,7 @@ def offload_stage() -> list[Stage]:
     parallelize (CloudSC's ``nssopt`` switch without its constant) writes arrays the kernels also use, which the
     mirror leaves unmirrored, and the kernels then read host memory. The offload pass places the copies both ways.
     """
-    from dace.transformation.passes.canonicalize.finalize import finalize_for_target, offload_to_gpu
+    from dace.transformation.passes.finalize.finalize import finalize_for_target, offload_to_gpu
 
     def apply(sdfg):
         offload_to_gpu(sdfg)

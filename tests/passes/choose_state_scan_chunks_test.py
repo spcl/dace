@@ -12,9 +12,9 @@ import numpy as np
 
 import dace
 from dace.libraries.standard.nodes.state_scan import StateScan
-from dace.transformation.passes.canonicalize.finalize import finalize_for_target
 from dace.transformation.passes.canonicalize.pipeline import canonicalize
 from dace.transformation.passes.choose_state_scan_chunks import capped, machine_chunks
+from dace.transformation.passes.finalize.finalize import finalize_for_target
 
 # int64, as HPCAgent-Bench declares its kernels' extents: a name re-parsed alone comes back int
 N, NS, NA = (dace.symbol(name, dace.int64) for name in ("N", "NS", "NA"))

@@ -21,8 +21,8 @@ keeps its pre-scalarization RANK and validation rejects it with
 import numpy as np
 import pytest
 
-from dace.transformation.passes.canonicalize.finalize import finalize_for_target
 from dace.transformation.passes.canonicalize.pipeline import canonicalize
+from dace.transformation.passes.finalize.finalize import finalize_for_target
 from dace.transformation.passes.length_one_array_scalar_conversion import ConvertLengthOneArraysToScalars
 from tests.npbench.weather_stencils import vadv_test as vadv
 

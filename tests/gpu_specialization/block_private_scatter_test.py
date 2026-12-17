@@ -18,8 +18,8 @@ import pytest
 
 import dace
 from dace.transformation.passes.analysis import block_private_scatter, scatter_privatization
-from dace.transformation.passes.canonicalize.finalize import finalize_for_target, offload_to_gpu
 from dace.transformation.passes.canonicalize.pipeline import canonicalize
+from dace.transformation.passes.finalize.finalize import finalize_for_target, offload_to_gpu
 
 N, M = dace.symbol("N"), dace.symbol("M")
 BINS = 100  # not a multiple of the 256-thread block

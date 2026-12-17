@@ -58,7 +58,7 @@ def test_gemver_vectorizes_correctly_both_pipelines():
     """
     import copy
 
-    from dace.transformation.passes.canonicalize.finalize import finalize_for_target
+    from dace.transformation.passes.finalize.finalize import finalize_for_target
 
     base, checker = mp.CORPORA["poly"][1]("gemver")
     for config in ("canon+vec",):

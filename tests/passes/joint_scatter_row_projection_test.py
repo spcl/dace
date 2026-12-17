@@ -150,7 +150,7 @@ def test_the_row_check_flags_only_a_repeat_within_a_row(implementation: str):
 def test_row_scatter_on_gpu_checks_each_row(colliding: bool):
     import cupy as cp  # Optional dependency: GPU tests only
 
-    from dace.transformation.passes.canonicalize.finalize import finalize_for_target, offload_to_gpu
+    from dace.transformation.passes.finalize.finalize import finalize_for_target, offload_to_gpu
 
     sdfg = guarded(row_scatter, "gpu")
     (check,) = checks(sdfg)

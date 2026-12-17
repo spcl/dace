@@ -4,7 +4,7 @@
 A speedup table cannot say why a kernel is fast, and a value comparison cannot say whether anything
 was parallelized at all -- a kernel left as one sequential loop reproduces its reference perfectly.
 This file pins the third thing: the shape ``canonicalize(target='cpu')`` plus
-:func:`~dace.transformation.passes.canonicalize.finalize.finalize_for_target` leaves behind. How many
+:func:`~dace.transformation.passes.finalize.finalize.finalize_for_target` leaves behind. How many
 maps carry the work, how many of them are ``CPU_Multicore``, how many sequential ``LoopRegion`` s
 survive, which library nodes the recurrences lifted into, and whether those nodes lowered to their
 PARALLEL or their SERIAL runtime entry point.
@@ -57,8 +57,8 @@ from dace.codegen.compiled_sdfg import CompiledSDFG
 from dace.frontend.python.parser import DaceProgram
 from dace.sdfg import nodes as nd
 from dace.sdfg.state import ConditionalBlock, LoopRegion
-from dace.transformation.passes.canonicalize.finalize import finalize_for_target
 from dace.transformation.passes.canonicalize.pipeline import canonicalize
+from dace.transformation.passes.finalize.finalize import finalize_for_target
 from tests.corpus.tsvc import tsvc
 from tests.corpus.tsvc.tsvc_numpy import REFERENCES
 from tests.corpus.tsvc_2_5 import tsvc_2_5, tsvc_2_5_numpy

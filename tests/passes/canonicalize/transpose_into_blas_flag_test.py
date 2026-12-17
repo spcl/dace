@@ -7,9 +7,9 @@ import dace
 from dace.libraries.blas.nodes.matmul import MatMul
 from dace.libraries.linalg.nodes.transpose import Transpose
 from dace.libraries.linalg.nodes.ttranspose import TensorTranspose
-from dace.transformation.passes.canonicalize.finalize import finalize_for_target
 from dace.transformation.passes.canonicalize.pipeline import canonicalize
-from dace.transformation.passes.canonicalize.transpose_into_blas_flag import transposes_as_blas_flags
+from dace.transformation.passes.finalize.finalize import finalize_for_target
+from dace.transformation.passes.finalize.transpose_into_blas_flag import transposes_as_blas_flags
 
 G, P, S = (dace.symbol(s) for s in "GPS")
 

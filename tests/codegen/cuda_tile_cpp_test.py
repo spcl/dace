@@ -15,8 +15,8 @@ from dace.codegen.exceptions import CodegenError
 from dace.libraries.tileops.dispatch import TileGroup
 from dace.libraries.tileops.nodes.tile_op import TileOp
 from dace.transformation.interstate import LoopToMap
-from dace.transformation.passes.canonicalize.finalize import offload_to_gpu
 from dace.transformation.passes.canonicalize.pipeline import canonicalize
+from dace.transformation.passes.finalize.finalize import offload_to_gpu
 from dace.transformation.passes.vectorization.config import VectorizeConfig
 from dace.transformation.passes.vectorization.enums import RemainderStrategy
 from dace.transformation.passes.vectorization.vectorize_multi_dim import VectorizeGPUMultiDim

@@ -5,8 +5,8 @@ import numpy as np
 
 import dace
 from dace.codegen.cpf import cpf
-from dace.transformation.passes.canonicalize.finalize import finalize_for_target
 from dace.transformation.passes.canonicalize.pipeline import canonicalize
+from dace.transformation.passes.finalize.finalize import finalize_for_target
 
 N = dace.symbol("N", dace.int64)
 M = dace.symbol("M", dace.int64)

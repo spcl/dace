@@ -19,8 +19,8 @@ from dace import symbolic
 from dace.codegen import cpf
 from dace.libraries.standard.nodes.state_scan import StateScan
 from dace.sdfg.state import ConditionalBlock
-from dace.transformation.passes.canonicalize.finalize import finalize_for_target
 from dace.transformation.passes.canonicalize.pipeline import canonicalize
+from dace.transformation.passes.finalize.finalize import finalize_for_target
 from tests.codegen.cpf.conftest import build_standalone, call_standalone
 from tests.corpus.automata.automata import kmp, reference_kmp
 

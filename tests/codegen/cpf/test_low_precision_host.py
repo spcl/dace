@@ -18,8 +18,8 @@ import pytest
 
 import dace
 from dace.codegen import cpf
-from dace.transformation.passes.canonicalize.finalize import finalize_for_target
 from dace.transformation.passes.canonicalize.pipeline import canonicalize
+from dace.transformation.passes.finalize.finalize import finalize_for_target
 
 N = dace.symbol("N")
 NATIVE = {dace.bfloat16: "__bf16", dace.float16: "_Float16"}

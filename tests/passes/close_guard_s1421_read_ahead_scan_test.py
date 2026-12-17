@@ -30,12 +30,12 @@ from dace import symbolic
 from dace.sdfg import nodes as nd
 from dace.sdfg.state import ConditionalBlock, LoopRegion
 from dace.transformation.passes import contract_facts
-from dace.transformation.passes.canonicalize.finalize import finalize_for_target
 from dace.transformation.passes.canonicalize.idiom_recognition.lift_scans import (
     admissible_scan_stride,
     provably_nonpositive_stride,
 )
 from dace.transformation.passes.canonicalize.pipeline import canonicalize
+from dace.transformation.passes.finalize.finalize import finalize_for_target
 
 LEN_1D = dace.symbol("LEN_1D")
 

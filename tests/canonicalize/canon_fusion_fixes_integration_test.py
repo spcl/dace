@@ -13,9 +13,9 @@ from dace import symbolic
 from dace.libraries.standard.nodes import Reduce
 from dace.sdfg import nodes
 from dace.transformation.dataflow import MapFusionVertical
-from dace.transformation.passes.canonicalize.finalize import finalize_for_target
 from dace.transformation.passes.canonicalize.fuse_scopes import FuseScopes
 from dace.transformation.passes.canonicalize.pipeline import canonicalize
+from dace.transformation.passes.finalize.finalize import finalize_for_target
 
 N = dace.symbol("N", dace.int64)
 M = dace.symbol("M", dace.int64)

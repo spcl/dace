@@ -7,8 +7,8 @@ import pytest
 
 import dace
 from dace import symbolic
-from dace.transformation.passes.canonicalize.finalize import finalize_for_target
 from dace.transformation.passes.canonicalize.pipeline import canonicalize
+from dace.transformation.passes.finalize.finalize import finalize_for_target
 
 NB, H, D, T = (dace.symbol(s) for s in ("NB", "H", "D", "T"))
 

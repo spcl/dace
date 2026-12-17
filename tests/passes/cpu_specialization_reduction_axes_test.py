@@ -359,8 +359,8 @@ def kmeans(X: dace.float64[npoints, dim], centroids: dace.float64[nclusters, dim
 # Reproducer: the walk over j folded into x_sqnorm[k] through an omp atomic although the map over k gives every
 # element to one thread (kmeans, L recheck 927127)
 def test_a_fold_into_an_element_its_iteration_owns_needs_no_atomic():
-    from dace.transformation.passes.canonicalize.finalize import finalize_for_target
     from dace.transformation.passes.canonicalize.pipeline import canonicalize
+    from dace.transformation.passes.finalize.finalize import finalize_for_target
 
     sdfg = kmeans.to_sdfg(simplify=True)
     canonicalize(sdfg, target="cpu")
@@ -383,8 +383,8 @@ def test_a_fold_into_an_element_its_iteration_owns_needs_no_atomic():
 # out to onehot[i0, :]; the level demotion scored only the planes, so it ran the points one by one inside a map over
 # the clusters, a column of onehot per thread again
 def test_a_column_sum_beside_a_row_read_is_striped_along_the_columns():
-    from dace.transformation.passes.canonicalize.finalize import finalize_for_target
     from dace.transformation.passes.canonicalize.pipeline import canonicalize
+    from dace.transformation.passes.finalize.finalize import finalize_for_target
 
     # Without the semantic lifts: onehot.T @ X stays a matrix product
     sdfg = kmeans.to_sdfg(simplify=True)
@@ -443,8 +443,8 @@ def guarded_species_sum(
 # Reproducer: ICON graupel's species sum, guarded per column, folded into arr175[j] through an omp atomic although the
 # stripes over j give each column to one thread: the stripe split marked only the folds outside the guard's nested SDFG
 def test_a_guarded_fold_inside_the_column_stripes_needs_no_atomic():
-    from dace.transformation.passes.canonicalize.finalize import finalize_for_target
     from dace.transformation.passes.canonicalize.pipeline import canonicalize
+    from dace.transformation.passes.finalize.finalize import finalize_for_target
 
     sdfg = guarded_species_sum.to_sdfg(simplify=True)
     canonicalize(sdfg, target="cpu")

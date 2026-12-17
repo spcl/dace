@@ -10,13 +10,13 @@ from dace import dtypes, symbolic
 from dace.codegen import cpf
 from dace.sdfg.utils import specialize_symbols
 from dace.transformation.helpers import small_dimension_params
-from dace.transformation.passes.canonicalize.finalize import finalize_for_target, offload_to_gpu
 from dace.transformation.passes.canonicalize.pipeline import canonicalize
 from dace.transformation.passes.cpu_specialization.demote_level_maps import (
     host_code_moves_data,
     rejoin_block_maps,
     small_maps,
 )
+from dace.transformation.passes.finalize.finalize import finalize_for_target, offload_to_gpu
 
 N = dace.symbol("N")
 

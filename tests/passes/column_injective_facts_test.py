@@ -11,8 +11,8 @@ import dace
 from dace.sdfg.state import ConditionalBlock, LoopRegion
 from dace.symbolic import DistinctGroup, Premise, PremiseKind
 from dace.transformation.interstate.move_loop_into_map import MoveLoopIntoMap
-from dace.transformation.passes.canonicalize.finalize import finalize_for_target, offload_to_gpu
 from dace.transformation.passes.canonicalize.pipeline import canonicalize
+from dace.transformation.passes.finalize.finalize import finalize_for_target, offload_to_gpu
 from dace.transformation.passes.parallelization.contracts.versioning import VersionUnderColumnPremises
 from dace.transformation.passes.parallelization.parallelize_loops import ParallelizeLoops, ProbeSession, probes_of
 

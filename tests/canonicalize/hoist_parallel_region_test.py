@@ -34,7 +34,6 @@ from dace.properties import CodeBlock
 from dace.sdfg import nodes as nd
 from dace.sdfg.dealias import convert_legacy_nested_sdfgs
 from dace.sdfg.state import ConditionalBlock, ControlFlowRegion, LoopRegion
-from dace.transformation.passes.canonicalize.finalize import finalize_for_target
 from dace.transformation.passes.canonicalize.pipeline import canonicalize
 from dace.transformation.passes.cpu_specialization.hoist_parallel_region import (
     WORKSHARED,
@@ -43,6 +42,7 @@ from dace.transformation.passes.cpu_specialization.hoist_parallel_region import 
 )
 from dace.transformation.passes.cpu_specialization.strip_mine_interchange import StripMineInterchange
 from dace.transformation.passes.cpu_specialization.supply_num_threads import SupplyNumThreads
+from dace.transformation.passes.finalize.finalize import finalize_for_target
 from dace.transformation.passes.gpu_specialization.scatter_reduce_passes import privatize_cpu_scatters
 from tests.cfg_tree import assert_tree_matches_a_reset, spy_on_resets
 from tests.corpus.tsvc import tsvc

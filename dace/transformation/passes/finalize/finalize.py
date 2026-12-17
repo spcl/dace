@@ -38,13 +38,12 @@ from dace.transformation.auto.auto_optimize import (
     set_fast_implementations,
 )
 from dace.transformation.dataflow import OTFMapFusion, RedundantArray, RedundantSecondArray
+from dace.transformation.dataflow.nested_map_fission import NestedMapFission
 from dace.transformation.helpers import get_parent_map_and_loop_scopes
 from dace.transformation.interstate import InlineSDFG
 from dace.transformation.passes.analysis.loop_analysis import enclosing_loops
 from dace.transformation.passes.bound_data_dependent_extents import BoundDataDependentExtents
-from dace.transformation.passes.canonicalize.beta_fold import BetaFold
 from dace.transformation.passes.canonicalize.common_subexpressions import EliminateCommonSubexpressions
-from dace.transformation.passes.canonicalize.hoist_loop_range_calls import HoistLoopRangeCalls
 from dace.transformation.passes.canonicalize.libnode_parallelism import (
     apply_cpu_library_parallelism,
     libnode_is_sequential,
@@ -53,9 +52,7 @@ from dace.transformation.passes.canonicalize.move_loop_into_map_gated import Mov
 from dace.transformation.passes.canonicalize.pipeline import DeadStateEliminationEverywhere, run_structural_cleanup
 from dace.transformation.passes.canonicalize.redundant_ordering_edge_elimination import drop_unguarding_edges
 from dace.transformation.passes.canonicalize.shrink_map_local_transients import ShrinkMapLocalTransients
-from dace.transformation.passes.canonicalize.skew_loop_into_diagonal_map import SkewLoopIntoDiagonalMap
 from dace.transformation.passes.canonicalize.split_local_transients import SplitLocalTransients
-from dace.transformation.passes.canonicalize.transpose_into_blas_flag import transposes_as_blas_flags
 from dace.transformation.passes.choose_state_scan_chunks import ChooseStateScanChunks
 from dace.transformation.passes.complex_to_real_pairs import ComplexToRealPairs
 from dace.transformation.passes.constant_tables import read_constant_table_guards
@@ -74,6 +71,10 @@ from dace.transformation.passes.cpu_specialization.pipeline import cpu_specializ
 from dace.transformation.passes.cpu_specialization.recompute_elementwise_reads import RecomputeElementwiseReads
 from dace.transformation.passes.cpu_specialization.strip_mine_interchange import StripMineInterchange
 from dace.transformation.passes.equalize_symbol_dtypes import equalized
+from dace.transformation.passes.finalize.beta_fold import BetaFold
+from dace.transformation.passes.finalize.hoist_loop_range_calls import HoistLoopRangeCalls
+from dace.transformation.passes.finalize.skew_loop_into_diagonal_map import SkewLoopIntoDiagonalMap
+from dace.transformation.passes.finalize.transpose_into_blas_flag import transposes_as_blas_flags
 from dace.transformation.passes.fuse_maps import FuseMaps
 from dace.transformation.passes.fusion_inline import FuseStates
 from dace.transformation.passes.gpu_block_size_selection import select_gpu_device_block_size
@@ -91,6 +92,7 @@ from dace.transformation.passes.offloading.batch_map_products import BatchMapPro
 from dace.transformation.passes.offloading.batch_row_scans import BatchRowScans
 from dace.transformation.passes.offloading.fuse_copy_chains import FuseCopyChains
 from dace.transformation.passes.parallelization_prep import ShortLoopUnroll
+from dace.transformation.passes.pattern_matching import PatternApplyOnceEverywhere
 from dace.transformation.passes.simplify import SimplifyPass
 from dace.transformation.passes.specialize_small_gemms import (
     SMALL_MATMUL_DIM,
@@ -743,6 +745,8 @@ def offload_to_gpu(sdfg: SDFG, validate: bool = False, tile_programs: bool = Fal
 
 def specialize_before_offload(sdfg: SDFG) -> None:
     """The GPU rewrites of :func:`offload_to_gpu` that run while the schedules are still ``Default``."""
+    # A map whose body nests a map and other work splits per statement, while the schedules are still Default.
+    PatternApplyOnceEverywhere([NestedMapFission()]).apply_pass(sdfg, {})
     # Before the rewrites below split and fuse the maps that define the symbols an extent is read from
     BoundDataDependentExtents().apply_pass(sdfg, {})
     # Before the offload makes each copy of a chain its own transfer: independent copies are one kernel.

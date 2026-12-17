@@ -2,7 +2,7 @@
 """Recompute a producer map inside its consumer maps (``OTFMapFusion``) wherever that is legal and deletes the
 intermediate.
 
-The CPU counterpart of :func:`~dace.transformation.passes.canonicalize.finalize.recompute_fuse_for_gpu`. A chain
+The CPU counterpart of :func:`~dace.transformation.passes.finalize.finalize.recompute_fuse_for_gpu`. A chain
 ``producer map -> transient -> consumer maps`` is fused when every reader of the transient is a map reading it from
 that one access node: each consumer recomputes the producer in registers, which is cheaper than storing and loading
 the intermediate (a 5-point stencil of a stencil becomes one map), and the transient is deleted.

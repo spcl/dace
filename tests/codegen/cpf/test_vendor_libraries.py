@@ -295,8 +295,8 @@ def test_a_product_whose_operand_no_blas_call_addresses_keeps_its_loops(language
     it (``sAM or sAK should be 1``: conv_transpose3d_avg_pool_clamp_softmax_multiply's weight tap)."""
     if not OpenBLAS.is_installed():
         pytest.skip("OpenBLAS is not installed here")
-    from dace.transformation.passes.canonicalize.finalize import finalize_for_target
     from dace.transformation.passes.canonicalize.pipeline import canonicalize
+    from dace.transformation.passes.finalize.finalize import finalize_for_target
 
     sdfg = strided_tap_tensordot.to_sdfg(simplify=True)
     sdfg.name = f"cpf_strided_tap_{'c' if language == 'c' else 'cpp'}"
@@ -327,8 +327,8 @@ def vendor_scaled_gemm(
 def test_a_top_level_gemm_splits_its_result_over_the_openmp_team(language):
     if not OpenBLAS.is_installed():
         pytest.skip("OpenBLAS is not installed here")
-    from dace.transformation.passes.canonicalize.finalize import finalize_for_target
     from dace.transformation.passes.canonicalize.pipeline import canonicalize
+    from dace.transformation.passes.finalize.finalize import finalize_for_target
 
     sdfg = vendor_scaled_gemm.to_sdfg(simplify=True)
     sdfg.name = f"cpf_team_gemm_{'c' if language == 'c' else 'cpp'}"
@@ -357,8 +357,8 @@ def vendor_tall_product(c: dace.float64[TI, TJ], a: dace.float64[TK, TI], b: dac
 def test_a_small_product_over_a_long_k_splits_k_over_the_openmp_team(language):
     if not OpenBLAS.is_installed():
         pytest.skip("OpenBLAS is not installed here")
-    from dace.transformation.passes.canonicalize.finalize import finalize_for_target
     from dace.transformation.passes.canonicalize.pipeline import canonicalize
+    from dace.transformation.passes.finalize.finalize import finalize_for_target
 
     sdfg = vendor_tall_product.to_sdfg(simplify=True)
     sdfg.name = f"cpf_split_k_gemm_{'c' if language == 'c' else 'cpp'}"
@@ -385,8 +385,8 @@ def vendor_tall_complex_product(c: dace.complex128[TI, TJ], a: dace.complex128[T
 def test_a_small_complex_product_over_a_long_k_splits_k_over_the_openmp_team(language):
     if not OpenBLAS.is_installed():
         pytest.skip("OpenBLAS is not installed here")
-    from dace.transformation.passes.canonicalize.finalize import finalize_for_target
     from dace.transformation.passes.canonicalize.pipeline import canonicalize
+    from dace.transformation.passes.finalize.finalize import finalize_for_target
 
     sdfg = vendor_tall_complex_product.to_sdfg(simplify=True)
     sdfg.name = f"cpf_split_k_zgemm_{'c' if language == 'c' else 'cpp'}"

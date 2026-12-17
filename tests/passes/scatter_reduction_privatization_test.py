@@ -27,9 +27,9 @@ import numpy as np
 
 import dace
 from dace.config import set_temporary
-from dace.transformation.passes.canonicalize.finalize import finalize_for_target
 from dace.transformation.passes.canonicalize.pipeline import canonicalize
 from dace.transformation.passes.cpu_specialization.pipeline import cpu_specialize
+from dace.transformation.passes.finalize.finalize import finalize_for_target
 
 N, bins, npt = (dace.symbol(s, dtype=dace.int64) for s in ("N", "bins", "npt"))
 

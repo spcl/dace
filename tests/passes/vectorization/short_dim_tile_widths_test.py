@@ -95,7 +95,7 @@ def test_a_fact_bounded_row_dim_tiles_the_power_of_two_above_its_bound():
 def test_a_one_row_gpu_map_runs_one_wide_row_tiles_in_triton():
     import cupy
 
-    from dace.transformation.passes.canonicalize.finalize import offload_to_gpu
+    from dace.transformation.passes.finalize.finalize import offload_to_gpu
     from dace.transformation.passes.vectorization.vectorize_multi_dim import VectorizeGPUMultiDim
 
     sdfg = scale_rows_sdfg("one_row_triton", "1")

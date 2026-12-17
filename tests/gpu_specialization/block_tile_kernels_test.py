@@ -12,8 +12,8 @@ from ordered_set import OrderedSet
 
 import dace
 from dace import dtypes
-from dace.transformation.passes.canonicalize.finalize import finalize_for_target, offload_to_gpu
 from dace.transformation.passes.canonicalize.pipeline import canonicalize
+from dace.transformation.passes.finalize.finalize import finalize_for_target, offload_to_gpu
 from dace.transformation.passes.gpu_specialization.block_tile_kernels import (
     BlockTileKernels,
     strided_maps,

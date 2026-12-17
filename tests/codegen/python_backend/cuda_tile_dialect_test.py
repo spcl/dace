@@ -17,8 +17,8 @@ from dace.codegen.targets.cuda_tile import CudaTileCpp, TileScopeQualifier, cpp
 from dace.codegen.tile_kernels import check_tile_toolchain
 from dace.libraries.tileops import TileBinop, TileReduce, TileScan, TileUnop
 from dace.libraries.tileops.ops import BINARY_OPS, REDUCE_OPS, UNARY_OPS
-from dace.transformation.passes.canonicalize.finalize import offload_to_gpu
 from dace.transformation.passes.canonicalize.pipeline import canonicalize
+from dace.transformation.passes.finalize.finalize import offload_to_gpu
 from dace.transformation.passes.vectorization.config import VectorizeConfig
 from dace.transformation.passes.vectorization.vectorize_multi_dim import VectorizeGPUMultiDim
 

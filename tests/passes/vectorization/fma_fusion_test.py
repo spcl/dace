@@ -23,7 +23,7 @@ from dace.libraries.tileops import TileBinop, TileFMA
 from dace.libraries.tileops.dispatch import detect_host_isa
 from dace.symbolic import fma, pystr_to_symbolic
 from dace.transformation.interstate import LoopToMap
-from dace.transformation.passes.canonicalize.finalize import offload_to_gpu
+from dace.transformation.passes.finalize.finalize import offload_to_gpu
 from dace.transformation.passes.vectorization.config import VectorizeConfig
 from dace.transformation.passes.vectorization.enums import ISA
 from dace.transformation.passes.vectorization.fuse_multiply_add import FuseMultiplyAdd

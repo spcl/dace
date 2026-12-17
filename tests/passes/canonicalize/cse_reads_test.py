@@ -7,8 +7,8 @@ import dace
 from dace import data
 from dace.sdfg import nodes
 from dace.transformation.passes.canonicalize.common_subexpressions import EliminateCommonSubexpressions
-from dace.transformation.passes.canonicalize.finalize import offload_to_gpu
 from dace.transformation.passes.canonicalize.pipeline import canonicalize
+from dace.transformation.passes.finalize.finalize import offload_to_gpu
 
 N = dace.symbol("N")
 M = dace.symbol("M")

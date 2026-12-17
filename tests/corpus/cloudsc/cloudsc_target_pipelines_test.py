@@ -12,7 +12,7 @@ legs are the five recipes this branch ships for CloudSC:
 * ``canonicalize_gpu`` -- ``canonicalize(target='gpu')`` followed by CloudSC's own offload recipe
   (:func:`~tests.corpus.cloudsc.offload_cloudsc_to_gpu.offload_cloudsc_to_gpu`), RUN ON THE DEVICE.
 * ``gpu_offload_of_canonical_cpu`` -- the generic device move
-  :func:`~dace.transformation.passes.canonicalize.finalize.offload_to_gpu` (whose offload step IS
+  :func:`~dace.transformation.passes.finalize.finalize.offload_to_gpu` (whose offload step IS
   ``apply_gpu_transformations``) applied to the CPU-canonicalized graph, then
   ``finalize_for_target(..., 'gpu')``, RUN ON THE DEVICE.
 * ``vectorize_canonical_cpu`` -- ``VectorizeCPUMultiDim`` on top of the CPU-canonicalized graph,
@@ -56,8 +56,8 @@ import pytest
 import dace
 from dace.libraries.tileops.dispatch import detect_host_isa
 from dace.sdfg import nodes
-from dace.transformation.passes.canonicalize.finalize import finalize_for_target, offload_to_gpu
 from dace.transformation.passes.canonicalize.pipeline import canonicalize
+from dace.transformation.passes.finalize.finalize import finalize_for_target, offload_to_gpu
 from dace.transformation.passes.vectorization.config import VectorizeConfig
 from dace.transformation.passes.vectorization.vectorize_multi_dim import VectorizeCPUMultiDim, VectorizeGPUMultiDim
 from tests.corpus.cloudsc.generate_data_for_cloudsc import (

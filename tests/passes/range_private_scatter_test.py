@@ -23,9 +23,9 @@ from dace import nodes
 from dace.config import set_temporary
 from dace.frontend import operations
 from dace.transformation.passes.analysis import scatter_privatization
-from dace.transformation.passes.canonicalize.finalize import finalize_for_target
 from dace.transformation.passes.canonicalize.pipeline import canonicalize
 from dace.transformation.passes.cpu_specialization.range_private_scatter import contiguous_rows
+from dace.transformation.passes.finalize.finalize import finalize_for_target
 from dace.transformation.passes.gpu_specialization.scatter_reduce_passes import cpu_scatter_targets
 
 N = dace.symbol("N", dace.int64, positive=True)

@@ -8,8 +8,8 @@ import collections
 import re
 
 import dace
-from dace.transformation.passes.canonicalize.finalize import finalize_for_target, offload_to_gpu
 from dace.transformation.passes.canonicalize.pipeline import canonicalize
+from dace.transformation.passes.finalize.finalize import finalize_for_target, offload_to_gpu
 
 LEN_1D = dace.symbol("LEN_1D", dtype=dace.int64, positive=True)
 

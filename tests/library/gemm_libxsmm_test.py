@@ -8,7 +8,7 @@ import dace
 from dace import dtypes
 from dace.libraries.blas import BatchedMatMul, Gemm
 from dace.libraries.blas.environments.libxsmm import LIBXSMM
-from dace.transformation.passes.canonicalize.finalize import canonicalize_set_fast_implementations
+from dace.transformation.passes.finalize.finalize import canonicalize_set_fast_implementations
 
 pytestmark = pytest.mark.skipif(not LIBXSMM.is_installed(), reason="LIBXSMM is not installed (LIBXSMM_ROOT)")
 

@@ -19,8 +19,8 @@ from dace.libraries.standard.nodes.sync import Sync, SyncScope, has_grid_sync
 from dace.properties import CodeBlock
 from dace.sdfg.state import BreakBlock, ConditionalBlock, ControlFlowRegion, LoopRegion
 from dace.transformation.auto.auto_optimize import auto_optimize
-from dace.transformation.passes.canonicalize.finalize import finalize_for_target, offload_to_gpu
 from dace.transformation.passes.canonicalize.pipeline import canonicalize
+from dace.transformation.passes.finalize.finalize import finalize_for_target, offload_to_gpu
 from dace.transformation.passes.megakernel import MegaKernelOptimization
 from dace.transformation.passes.megakernel.discovery import GPU, find_chains, linear_chain
 from dace.transformation.passes.megakernel.gather_kernels import hoist_host_scalar_states

@@ -15,9 +15,9 @@ from dace.sdfg import nodes
 from dace.sdfg.state import LoopRegion, SymbolResolver
 from dace.symbolic import Scale
 from dace.transformation import helpers as xfh
-from dace.transformation.passes.canonicalize.finalize import finalize_for_target
 from dace.transformation.passes.canonicalize.pipeline import canonicalize
 from dace.transformation.passes.cpu_specialization.decide_cpu_parallel_axes import DecideCpuParallelAxes
+from dace.transformation.passes.finalize.finalize import finalize_for_target
 from dace.transformation.passes.parallelization.parallelize_loops import ParallelizeLoops, parallelize_loop
 from dace.transformation.passes.parallelization.wavefront.skew import WavefrontSkew
 

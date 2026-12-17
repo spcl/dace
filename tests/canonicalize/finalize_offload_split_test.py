@@ -17,7 +17,7 @@ import pytest
 
 import dace
 from dace import dtypes
-from dace.transformation.passes.canonicalize.finalize import assert_offloaded, finalize_for_target, offload_to_gpu
+from dace.transformation.passes.finalize.finalize import assert_offloaded, finalize_for_target, offload_to_gpu
 from tests.sdfg.cfg_list_in_place_test import assert_tree_consistent
 
 

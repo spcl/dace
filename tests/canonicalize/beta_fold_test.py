@@ -6,9 +6,9 @@ import numpy as np
 
 import dace
 from dace.libraries.blas import nodes as blas
-from dace.transformation.passes.canonicalize.beta_fold import BetaFold
-from dace.transformation.passes.canonicalize.finalize import finalize_for_target
 from dace.transformation.passes.canonicalize.pipeline import canonicalize
+from dace.transformation.passes.finalize.beta_fold import BetaFold
+from dace.transformation.passes.finalize.finalize import finalize_for_target
 
 N, K, M = 6, 7, 8
 

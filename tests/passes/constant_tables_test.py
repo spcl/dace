@@ -12,9 +12,9 @@ from dace.sdfg.graph import SubgraphView
 from dace.sdfg.state import ConditionalBlock, ControlFlowRegion, LoopRegion
 from dace.transformation import helpers as xfh
 from dace.transformation.pass_pipeline import Pipeline
-from dace.transformation.passes.canonicalize.finalize import unroll_short_loops
 from dace.transformation.passes.canonicalize.pipeline import canonicalize, run_structural_cleanup
 from dace.transformation.passes.constant_tables import ConstantTables, affine_table, read_constant_tables
+from dace.transformation.passes.finalize.finalize import unroll_short_loops
 
 N = 8
 TABLE = (1, 2, 1, 2, 0)

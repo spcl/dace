@@ -11,7 +11,7 @@ import numpy as np
 import dace
 from dace import dtypes
 from dace.libraries.blas.nodes.gemm import Gemm
-from dace.transformation.passes.canonicalize.finalize import canonicalize_set_fast_implementations
+from dace.transformation.passes.finalize.finalize import canonicalize_set_fast_implementations
 
 N = dace.symbol("N")
 

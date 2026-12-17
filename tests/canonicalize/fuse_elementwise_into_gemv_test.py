@@ -7,9 +7,9 @@ import numpy as np
 import dace
 from dace.libraries.blas.nodes.matmul import MatMul
 from dace.transformation.pass_pipeline import Pipeline
-from dace.transformation.passes.canonicalize.finalize import finalize_for_target
 from dace.transformation.passes.canonicalize.idiom_recognition.lift_contractions import LiftContractions
 from dace.transformation.passes.canonicalize.pipeline import canonicalize
+from dace.transformation.passes.finalize.finalize import finalize_for_target
 
 N = dace.symbol("N")
 

@@ -7,7 +7,7 @@ import pytest
 import dace
 from dace import dtypes
 from dace.libraries.linalg import TensorTranspose
-from dace.transformation.passes.canonicalize.finalize import (
+from dace.transformation.passes.finalize.finalize import (
     SilentPureLowering,
     canonicalize_set_fast_implementations,
     choose_fast_implementation,

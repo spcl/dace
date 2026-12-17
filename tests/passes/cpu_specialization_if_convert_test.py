@@ -9,9 +9,9 @@ from dace.codegen.cpf import cpf
 from dace.properties import CodeBlock
 from dace.sdfg.state import ConditionalBlock
 from dace.sdfg.tasklet_utils import integer_division
-from dace.transformation.passes.canonicalize.finalize import finalize_for_target
 from dace.transformation.passes.canonicalize.pipeline import canonicalize
 from dace.transformation.passes.cpu_specialization.if_convert_map_bodies import if_convert
+from dace.transformation.passes.finalize.finalize import finalize_for_target
 
 N = dace.symbol("N", dace.int64)
 

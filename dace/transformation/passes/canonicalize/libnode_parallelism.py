@@ -165,7 +165,7 @@ def apply_cpu_library_parallelism(node: nodes.LibraryNode, state: SDFGState, sdf
 
     The single home for the CPU parallel-lowering rule, shared by :func:`~dace.transformation.auto.auto_optimize.set_fast_implementations`
     and canonicalize's
-    :func:`~dace.transformation.passes.canonicalize.finalize.canonicalize_set_fast_implementations`,
+    :func:`~dace.transformation.passes.finalize.finalize.canonicalize_set_fast_implementations`,
     so the ``auto_optimize`` and ``canonicalize`` paths cannot drift onto different implementations
     of the same node. :func:`~dace.transformation.auto.auto_optimize.find_fast_library` lists only the vendor BLAS names, so without this the
     nodes below all fell through to the terminal ``pure`` fallback and a top-level reduction/scan lost

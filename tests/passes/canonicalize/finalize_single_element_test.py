@@ -10,7 +10,7 @@ import numpy as np
 
 import dace
 import dace.data as dd
-from dace.transformation.passes.canonicalize.finalize import finalize_transient_storage
+from dace.transformation.passes.finalize.finalize import finalize_transient_storage
 
 
 def two_d_scratch_sdfg() -> dace.SDFG:

@@ -39,8 +39,8 @@ import pytest
 import dace
 from dace.libraries.standard.nodes import ArgReduce
 from dace.sdfg.state import LoopRegion
-from dace.transformation.passes.canonicalize import finalize
 from dace.transformation.passes.canonicalize.pipeline import canonicalize
+from dace.transformation.passes.finalize import finalize
 from tests.corpus.tsvc import tsvc
 from tests.corpus.tsvc.tsvc_numpy import REFERENCES
 

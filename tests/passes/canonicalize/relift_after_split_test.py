@@ -14,8 +14,8 @@ import numpy as np
 import dace
 from dace.libraries.standard.nodes.scan import Scan
 from dace.sdfg.state import LoopRegion
-from dace.transformation.passes.canonicalize.finalize import finalize_for_target
 from dace.transformation.passes.canonicalize.pipeline import canonicalize
+from dace.transformation.passes.finalize.finalize import finalize_for_target
 from tests.corpus.parallelism import cpu_params
 
 N, K, NNZ = (dace.symbol(name) for name in ("N", "K", "NNZ"))

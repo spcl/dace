@@ -10,8 +10,8 @@ import numpy as np
 import dace
 from dace.sdfg import nodes
 from dace.transformation.passes.analysis.element_ranges import scatter_rows, segment_rows
-from dace.transformation.passes.canonicalize.finalize import finalize_for_target
 from dace.transformation.passes.canonicalize.pipeline import canonicalize
+from dace.transformation.passes.finalize.finalize import finalize_for_target
 
 N = dace.symbol("N", dtype=dace.int64)
 

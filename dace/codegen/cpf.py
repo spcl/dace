@@ -63,8 +63,8 @@ from dace.transformation.passes.canonicalize.annotate_loop_kinds import (
     AnnotateLoopKinds,
     require_classes,
 )
-from dace.transformation.passes.canonicalize.finalize import blas_addresses, libnode_is_device_code
 from dace.transformation.passes.canonicalize.privatize_reduction_accumulator import FoldSequentialPrivateAccumulators
+from dace.transformation.passes.finalize.finalize import blas_addresses, libnode_is_device_code
 from dace.transformation.passes.readable_names import ReadableNames
 from dace.transformation.passes.returns_to_output_buffers import is_return_name
 from dace.transformation.passes.scalar_fission import AccessIndex, MustDefinition, SubsetAccesses, edge_subset
