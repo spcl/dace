@@ -170,8 +170,8 @@ class NormalizeWCR(ppl.Pass):
         # of a bounded ``oc`` per iteration, so materializing a per-iteration whole-array
         # buffer reads its other n-1 elements back uninitialised (garbage histogram). This
         # holds REGARDLESS of op (``+ - * / min max`` ...) and device: an un-privatised
-        # scatter -- every device during canonicalization (``PrivatizeScatterReduction`` is a CPU
-        # specialization), or a non-reducible op like ``-`` that it refuses -- falls back to the
+        # scatter -- every device during canonicalization (the ``thread_private`` ScatterReduce is a
+        # CPU specialization), or a non-reducible op like ``-`` that it refuses -- falls back to the
         # correct per-element ``reduce_atomic`` / atomicAdd instead of a broken whole-buffer
         # reduction.
         if is_data_dependent_scatter_sink(nsdfg, oc):
@@ -686,7 +686,7 @@ class NormalizeWCR(ppl.Pass):
             if isinstance(src, nodes.NestedSDFG) and src_conn in src.in_connectors:
                 continue
             # A data-dependent scatter accumulates on its inner per-element WCR; a whole-array partial reads back the
-            # elements the iteration never wrote (``PrivatizeScatterReduction`` owns the reducible ones).
+            # elements the iteration never wrote (the ``thread_private`` ScatterReduce owns the reducible ones).
             if isinstance(src, nodes.NestedSDFG) and is_data_dependent_scatter_sink(src, src_conn):
                 continue
             # A tasklet writing more than one element subscripts its connector (``o[p] = ...``): no scalar holds that

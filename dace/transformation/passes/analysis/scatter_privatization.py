@@ -1,7 +1,7 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
 """Device-neutral legality predicates of scatter-reduction privatization.
 
-The CPU passes (:class:`~dace.transformation.passes.privatize_scatter_reduction.PrivatizeScatterReduction`,
+The CPU passes (the ``thread_private`` ScatterReduce,
 :func:`~dace.transformation.passes.cpu_specialization.range_privatize_scatter_reductions.range_private_accumulators`)
 and the GPU per-block privatization
 (:func:`~dace.transformation.passes.analysis.block_private_scatter.block_private_target`) each give a map's

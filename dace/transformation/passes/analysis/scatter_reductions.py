@@ -6,11 +6,11 @@ copy of ``A`` when the fold is one built-in associative operator with an identit
 and the map does not read ``A``. :func:`scatter_reductions` answers this for one map; each device specialization calls
 it and adds its own conditions:
 
-* :class:`~dace.transformation.passes.privatize_scatter_reduction.PrivatizeScatterReduction` and
-  :class:`~dace.transformation.passes.cpu_specialization.range_privatize_scatter_reductions.RangePrivatizeScatterReductions`
-  render the CPU privatizations,
-* :class:`~dace.transformation.passes.gpu_specialization.scatter_reduce_passes.LiftScatterToScatterReduce` lifts the
-  kernel to a :class:`~dace.libraries.standard.nodes.scatter_reduce.ScatterReduce`.
+* :class:`~dace.transformation.passes.cpu_specialization.range_privatize_scatter_reductions.RangePrivatizeScatterReductions`
+  renders the CPU range privatization,
+* :class:`~dace.transformation.passes.gpu_specialization.scatter_reduce_passes.LiftScatterToScatterReduce` and
+  :class:`~dace.transformation.passes.gpu_specialization.scatter_reduce_passes.LiftCPUScatterToScatterReduce` lift the
+  map to a :class:`~dace.libraries.standard.nodes.scatter_reduce.ScatterReduce`.
 """
 
 from dace import SDFG, data, dtypes

@@ -12,8 +12,8 @@ edge chain. Three correctness guards are exercised here:
    (``+`` / ``-`` / ``*`` / ``min`` / ``max`` ...) and ANY device, so an un-privatised
    scatter (GPU, or a non-reducible op like ``-``) falls back to the correct per-element
    atomic. ``NormalizeWCR`` widens its skip the same way.
-2. The scatter is STILL optimised to the fast OpenMP array-section ``reduction(op:hist[0:n])``
-   by ``PrivatizeScatterReduction`` -- but only when the map is PARALLEL. A sequential /
+2. The scatter is STILL optimised to a copy per thread by the CPU ``thread_private``
+   ScatterReduce -- but only when the map is PARALLEL. A sequential /
    nested map has no cross-thread contention, so it is left a plain serial WCR accumulate.
 3. A self-referential accumulator read -- directly OR through a View / alias of the same
    array -- is refused (a whole-buffer privatisation would make those reads see the private
@@ -46,13 +46,7 @@ from dace.sdfg.dealias import convert_legacy_nested_sdfgs
 from dace.transformation.passes.analysis.scatter_reductions import data_dependent_scatter_wcr_edge
 from dace.transformation.passes.canonicalize.normalization.normalize_wcr import NormalizeWCR
 from dace.transformation.passes.canonicalize.pipeline import canonicalize
-from dace.transformation.passes.privatize_scatter_reduction import (
-    PrivatizeScatterReduction,
-    is_data_dependent_scatter_sink,
-    map_is_parallel,
-    scatter_reduction_wcr_edge,
-    surface_scatter_reduction,
-)
+from dace.transformation.passes.cpu_specialization.pipeline import cpu_specialize
 
 N, bins = (dace.symbol(s, dtype=dace.int64) for s in ("N", "bins"))
 
@@ -98,6 +92,12 @@ def nnr_out_arrays(sdfg: dace.SDFG):
     """Every ``_nnr_out*`` transient -- NormalizeWCR's per-iteration whole-array scatter
     buffer, the marker of the unsound rewrite -- across the SDFG and its nested SDFGs."""
     return [nm for sd in sdfg.all_sdfgs_recursive() for nm in sd.arrays if nm.startswith("_nnr_out")]
+
+
+def thread_private_copies(sdfg: dace.SDFG) -> list[str]:
+    """The per-thread scatter copies ``cpu_specialize`` gives ``sdfg``."""
+    cpu_specialize(sdfg)
+    return [name for g in sdfg.all_sdfgs_recursive() for name in g.arrays if name.endswith("_thread_private")]
 
 
 def scatter_nsdfgs(sdfg: dace.SDFG):
@@ -207,28 +207,25 @@ def build_self_ref_via_view() -> dace.SDFG:
 # Detection unit tests
 # Reproducer: canon: schedule-aware finalize + perf/correctness fixes (snapshot) (9501372125)
 def test_data_dependent_scatter_sink_is_op_agnostic():
-    """``is_data_dependent_scatter_sink`` fires for ANY op (the fail-safe refuse predicate),
-    while ``scatter_reduction_wcr_edge`` narrows to the OpenMP-reducible ops."""
-    plus = weighted_histogram.to_sdfg(simplify=True)
-    minus = subtracted_histogram.to_sdfg(simplify=True)
-    for sdfg, reducible in ((plus, True), (minus, False)):
-        found = [(n, oc) for _, n, oc in scatter_nsdfgs(sdfg) if is_data_dependent_scatter_sink(n, oc)]
+    """``data_dependent_scatter_wcr_edge`` fires for ANY op (the fail-safe refuse predicate), while
+    ``cpu_specialize`` privatizes only the associative and commutative ones."""
+    for prog, wcr, reducible in (
+        (weighted_histogram, "lambda x, y: (x + y)", True),
+        (subtracted_histogram, "lambda x, y: (x - y)", False),
+    ):
+        sdfg = prog.to_sdfg(simplify=True)
+        found = [(n, oc) for _, n, oc in scatter_nsdfgs(sdfg) if data_dependent_scatter_wcr_edge(n, oc) is not None]
         assert len(found) == 1, f"expected exactly one data-dependent scatter sink; got {len(found)}"
-        n, oc = found[0]
-        assert data_dependent_scatter_wcr_edge(n, oc) is not None
-        # The reducible-op filter agrees only for the associative/commutative ops.
-        assert (scatter_reduction_wcr_edge(n, oc) is not None) is reducible
+        sdfg = build_scatter(dace.ScheduleType.CPU_Multicore, wcr=wcr)
+        assert bool(thread_private_copies(sdfg)) is reducible, wcr
 
 
 # Reproducer: canon: schedule-aware finalize + perf/correctness fixes (snapshot) (9501372125)
-def test_map_is_parallel_predicate():
-    """``map_is_parallel``: top-level non-Sequential map -> parallel; explicit Sequential or
-    a nested map -> not parallel."""
-    par = build_scatter(dace.ScheduleType.CPU_Multicore)
-    seq = build_scatter(dace.ScheduleType.Sequential)
-    for sdfg, expected in ((par, True), (seq, False)):
-        st, me = next((s, n) for s in sdfg.states() for n in s.nodes() if isinstance(n, nodes.MapEntry))
-        assert map_is_parallel(st, me) is expected
+def test_only_a_parallel_map_privatizes_its_scatter():
+    """A top-level non-Sequential map gets a copy per thread; an explicitly Sequential map keeps its plain
+    accumulate."""
+    for schedule, expected in ((dace.ScheduleType.CPU_Multicore, True), (dace.ScheduleType.Sequential, False)):
+        assert bool(thread_private_copies(build_scatter(schedule))) is expected, schedule
 
 
 # NormalizeWCR / NormalizeWCR refuse (bugs 1 + 2)
@@ -285,7 +282,7 @@ def test_cpu_parallel_reducible_scatter_privatized_and_bit_exact():
 
 # Reproducer: canon: schedule-aware finalize + perf/correctness fixes (snapshot) (9501372125)
 def test_cpu_subtraction_scatter_refused_and_bit_exact():
-    """Bug 2: a ``-`` scatter is non-reducible, so ``PrivatizeScatterReduction`` refuses it AND
+    """Bug 2: a ``-`` scatter is non-reducible, so ``cpu_specialize`` gives it no copy per thread AND
     ``NormalizeWCR`` must NOT apply the unsound whole-buffer rewrite -- it falls back to the
     correct atomic. No ``_nnr_out``, no reduction clause, and matches numpy's sequential scatter."""
     sdfg = subtracted_histogram.to_sdfg(simplify=True)
@@ -331,16 +328,9 @@ def test_self_reference_via_view_refused_and_matches_reference():
     sdfg = build_self_ref_via_view()
     # The shape IS an otherwise-eligible reducible scatter -- so the refusal is specifically
     # the View self-reference, not an unrelated mismatch.
-    st, nsdfg, _ = next(iter(scatter_nsdfgs(sdfg)))
-    assert scatter_reduction_wcr_edge(nsdfg, "oc") is not None
-    assert surface_scatter_reduction(st, nsdfg, "oc") is False, "self-reference through a View must be refused"
-    assert PrivatizeScatterReduction().apply_pass(sdfg, {}) is None
-    assert not any(
-        e.data is not None and e.data.wcr is not None
-        for s in sdfg.states()
-        for e in s.edges()
-        if isinstance(e.dst, nodes.MapExit)
-    ), "no reduction WCR may be surfaced onto the MapExit"
+    _, nsdfg, _ = next(iter(scatter_nsdfgs(sdfg)))
+    assert data_dependent_scatter_wcr_edge(nsdfg, "oc") is not None
+    assert not thread_private_copies(sdfg), "self-reference through a View must be refused"
 
     sdfg = build_self_ref_via_view()
     unique_build(sdfg, "selfrefview")
@@ -365,10 +355,11 @@ def test_self_reference_via_view_refused_and_matches_reference():
 # Reproducer: canon: schedule-aware finalize + perf/correctness fixes (snapshot) (9501372125)
 def test_sequential_scatter_not_privatized_and_bit_exact():
     """A SEQUENTIAL scatter has no cross-thread contention, so it is left a plain serial WCR
-    accumulate -- ``PrivatizeScatterReduction`` does not fire and no OpenMP reduction clause is
+    accumulate -- ``cpu_specialize`` gives it no copy per thread and no OpenMP reduction clause is
     emitted -- yet it stays bit-exact (and unmangled: no ``_nnr_out`` whole-buffer rewrite)."""
-    sdfg = build_scatter(dace.ScheduleType.Sequential)
-    assert PrivatizeScatterReduction().apply_pass(sdfg, {}) is None, "sequential scatter must not be privatized"
+    assert not thread_private_copies(build_scatter(dace.ScheduleType.Sequential)), (
+        "sequential scatter must not be privatized"
+    )
 
     sdfg = build_scatter(dace.ScheduleType.Sequential)
     unique_build(sdfg, "seq")
@@ -390,6 +381,13 @@ def test_sequential_scatter_not_privatized_and_bit_exact():
 
 
 if __name__ == "__main__":
-    import sys
-
-    sys.exit(pytest.main([__file__, "-v"]))
+    test_data_dependent_scatter_sink_is_op_agnostic()
+    test_only_a_parallel_map_privatizes_its_scatter()
+    test_normalize_wcr_refuses_data_dependent_scatter(weighted_histogram)
+    test_normalize_wcr_refuses_data_dependent_scatter(subtracted_histogram)
+    test_normalize_wcr_source_skips_scatter_sink_regardless_of_op()
+    test_cpu_parallel_reducible_scatter_privatized_and_bit_exact()
+    test_cpu_subtraction_scatter_refused_and_bit_exact()
+    test_gpu_target_scatter_not_whole_array_buffered()
+    test_self_reference_via_view_refused_and_matches_reference()
+    test_sequential_scatter_not_privatized_and_bit_exact()

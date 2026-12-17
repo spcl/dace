@@ -1,6 +1,6 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
-"""Tests for ``PrivatizeScatterReduction`` -- the azimint-histogram scatter-reduction
-privatization pass.
+"""Tests for the CPU ``thread_private`` ScatterReduce, the azimint-histogram scatter-reduction
+privatization.
 
 A data-dependent scatter accumulate ``hist[bin[i]] (+)= w[i]`` under a parallel map
 must lower to an OpenMP array-section ``reduction(op:hist[0:n])`` clause (each thread
@@ -16,7 +16,7 @@ Covered:
   ``np.add.at`` (float reassociation across threads, so not bit-identical);
 * an integer count histogram -- bit-exact (integer ``+`` is associative);
 * refuse cases (non-reducible operator, self-referential accumulator, per-element
-  and scalar reductions) -- the pass leaves them alone;
+  and scalar reductions) -- ``cpu_specialize`` gives them no copy per thread;
 * the azimint_hist kernel end-to-end through ``canonicalize`` -- bit-close to numpy
   and free of the per-iteration scatter buffer.
 """
@@ -24,17 +24,11 @@ Covered:
 import os
 
 import numpy as np
-import pytest
 
 import dace
-from dace import nodes
 from dace.config import set_temporary
 from dace.transformation.passes.canonicalize.pipeline import canonicalize
-from dace.transformation.passes.privatize_scatter_reduction import (
-    SCATTER_REDUCIBLE_OPS,
-    PrivatizeScatterReduction,
-    scatter_wcr_op,
-)
+from dace.transformation.passes.cpu_specialization.pipeline import cpu_specialize
 
 N, bins, npt = (dace.symbol(s, dtype=dace.int64) for s in ("N", "bins", "npt"))
 
@@ -81,44 +75,6 @@ def _unique_build(sdfg: dace.SDFG, tag: str) -> None:
 
 
 # Reproducer: canon: schedule-aware finalize + perf/correctness fixes (snapshot) (9501372125)
-def test_scatter_wcr_op_recognizes_reducible_ops():
-    assert scatter_wcr_op("lambda x, y: (x + y)") == "+"
-    assert scatter_wcr_op("lambda x, y: (x * y)") == "*"
-    assert scatter_wcr_op("lambda x, y: min(x, y)") == "min"
-    assert scatter_wcr_op("lambda x, y: max(x, y)") == "max"
-    # Non-reducible / non-associative reducers are refused.
-    assert scatter_wcr_op("lambda x, y: (x - y)") is None
-    assert scatter_wcr_op("lambda x, y: (x / y)") is None
-    assert scatter_wcr_op("lambda x, y: (2 * x + y)") is None
-    assert set(SCATTER_REDUCIBLE_OPS) == {"+", "*", "min", "max"}
-
-
-# Reproducer: canon: schedule-aware finalize + perf/correctness fixes (snapshot) (9501372125)
-def test_pass_fires_on_weighted_histogram():
-    """On the raw frontend histogram the pass surfaces exactly one scatter reduction,
-    and the surfaced ``NestedSDFG -> MapExit -> accumulator`` edge chain now carries the
-    ``+`` WCR (idempotent: a second run finds nothing)."""
-    sdfg = weighted_histogram.to_sdfg(simplify=True)
-    # The frontend surfaces the body's WCR onto the boundary itself; plain boundary edges are the shape the pass
-    # still meets from bodies other passes build.
-    for st in sdfg.states():
-        for e in st.edges():
-            if isinstance(e.dst, nodes.MapExit) or isinstance(e.src, nodes.MapExit):
-                e.data.wcr = None
-    n = PrivatizeScatterReduction().apply_pass(sdfg, {})
-    assert n == 1
-    # The accumulator's map-exit edge chain now carries a WCR.
-    wcr_into_mapexit = [
-        e
-        for _, st in [(sd, s) for sd in sdfg.all_sdfgs_recursive() for s in sd.states()]
-        for e in st.edges()
-        if e.data is not None and e.data.wcr is not None and isinstance(e.dst, nodes.MapExit)
-    ]
-    assert wcr_into_mapexit, "expected a WCR edge surfaced onto the MapExit"
-    # Idempotent second run.
-    assert PrivatizeScatterReduction().apply_pass(sdfg, {}) is None
-
-
 # Refuse cases
 
 
@@ -173,41 +129,44 @@ def _build_scatter_nsdfg(wcr: str, read_accumulator: bool = False, size: str = "
     return sdfg
 
 
-def test_cpu_specialization_privatizes_the_scatter_per_thread():
-    """The privatization is a CPU specialization: ``cpu_specialize`` folds a reducible scatter into a copy per thread,
-    a non-reducible one keeps its atomic."""
-    from dace.transformation.passes.cpu_specialization.pipeline import cpu_specialize
+def thread_private_copies(sdfg: dace.SDFG) -> list[str]:
+    """The per-thread scatter copies ``cpu_specialize`` gives ``sdfg``."""
+    cpu_specialize(sdfg)
+    return [name for g in sdfg.all_sdfgs_recursive() for name in g.arrays if name.endswith("_thread_private")]
 
-    for wcr, privatized in (("lambda x, y: (x + y)", True), ("lambda x, y: (x - y)", False)):
-        sdfg = _build_scatter_nsdfg(wcr)
-        cpu_specialize(sdfg)
-        copies = [name for g in sdfg.all_sdfgs_recursive() for name in g.arrays if name.endswith("_thread_private")]
-        assert bool(copies) == privatized, wcr
+
+def test_cpu_specialization_privatizes_the_scatter_per_thread():
+    """The privatization is a CPU specialization: ``cpu_specialize`` folds a scatter with an associative and
+    commutative reducer into a copy per thread, any other reducer keeps its atomic."""
+    for wcr, privatized in (
+        ("lambda x, y: (x + y)", True),
+        ("lambda x, y: (x * y)", True),
+        ("lambda x, y: min(x, y)", True),
+        ("lambda x, y: max(x, y)", True),
+        ("lambda x, y: (x - y)", False),
+        ("lambda x, y: (x / y)", False),
+        ("lambda x, y: (2 * x + y)", False),
+    ):
+        assert bool(thread_private_copies(_build_scatter_nsdfg(wcr))) == privatized, wcr
 
 
 # Reproducer: canon: schedule-aware finalize + perf/correctness fixes (snapshot) (9501372125)
 def test_refuse_non_reducible_op():
     """A data-dependent scatter with a non-associative reducer (``-``) is left alone."""
-    sdfg = _build_scatter_nsdfg("lambda x, y: (x - y)")
-    assert PrivatizeScatterReduction().apply_pass(sdfg, {}) is None
-    # No WCR was surfaced onto the map-exit edge chain.
-    st = sdfg.node(0)
-    assert all(e.data is None or e.data.wcr is None for e in st.edges() if isinstance(e.dst, nodes.MapExit))
+    assert not thread_private_copies(_build_scatter_nsdfg("lambda x, y: (x - y)"))
 
 
 # Reproducer: canon: schedule-aware finalize + perf/correctness fixes (snapshot) (9501372125)
 def test_refuse_self_referential_accumulator():
     """A scatter whose map also READS the accumulator array is refused (a whole-buffer
     privatization would make those reads see the private identity copy)."""
-    sdfg = _build_scatter_nsdfg("lambda x, y: (x + y)", read_accumulator=True)
-    assert PrivatizeScatterReduction().apply_pass(sdfg, {}) is None
+    assert not thread_private_copies(_build_scatter_nsdfg("lambda x, y: (x + y)", read_accumulator=True))
 
 
 def test_refuse_accumulator_sized_by_the_map():
     """``bins[ip[i]] += src[i]`` with ``bins`` as long as the loop: a private copy per thread costs the
     thread count times the iteration space, so the scatter keeps its atomic."""
-    sdfg = _build_scatter_nsdfg("lambda x, y: (x + y)", size="N")
-    assert PrivatizeScatterReduction().apply_pass(sdfg, {}) is None
+    assert not thread_private_copies(_build_scatter_nsdfg("lambda x, y: (x + y)", size="N"))
 
 
 # Reproducer: canon: schedule-aware finalize + perf/correctness fixes (snapshot) (9501372125)
@@ -222,8 +181,7 @@ def test_refuse_scalar_reduction():
             s += a[i] * b[i]
         return s
 
-    sdfg = dot.to_sdfg(simplify=True)
-    assert PrivatizeScatterReduction().apply_pass(sdfg, {}) is None
+    assert not thread_private_copies(dot.to_sdfg(simplify=True))
 
 
 # End-to-end: codegen shape + numerical correctness
@@ -348,6 +306,11 @@ def test_azimint_hist_end_to_end():
 
 
 if __name__ == "__main__":
-    import sys
-
-    sys.exit(pytest.main([__file__, "-v"]))
+    test_cpu_specialization_privatizes_the_scatter_per_thread()
+    test_refuse_non_reducible_op()
+    test_refuse_self_referential_accumulator()
+    test_refuse_accumulator_sized_by_the_map()
+    test_refuse_scalar_reduction()
+    test_weighted_histogram_codegen_and_values()
+    test_count_histogram_bit_exact()
+    test_azimint_hist_end_to_end()
