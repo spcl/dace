@@ -57,7 +57,7 @@ def test_a_fill_a_wcr_sums_onto_through_a_view_is_kept():
     EliminateDeadStores(peel=False).apply_pass(sdfg, {})
     sdfg.validate()
     # Fresh heap memory often reads as zero, so the values alone may not show a dropped fill
-    maps = sorted(n.map.label for n, _ in sdfg.all_nodes_recursive() if isinstance(n, dace.nodes.MapEntry))
+    maps = sorted(pair[0].map.label for pair in sdfg.all_nodes_recursive() if isinstance(pair[0], dace.nodes.MapEntry))
     assert maps == ["fill_map", "sum_map"], maps
     a = np.random.default_rng(3).standard_normal((4, 9))
     out = np.full(9, np.nan)
