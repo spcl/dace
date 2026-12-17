@@ -474,14 +474,16 @@ def statement_round(target: str = "cpu", peel_limit: int = 4) -> list[ppl.Pass]:
 
 
 def normalize_symbols(peel_limit: int = 4) -> list[ppl.Pass]:
-    """One spelling for loop-carried symbols: unique iterators, SSA, closed forms, LICM. Demotion stays in
-    ``derive_parallelism``, after the lifts: a scan lifts only a carried state that is still a symbol."""
+    """One spelling for loop-carried symbols: unique iterators, SSA, closed forms, LICM, demotion of the symbols
+    assigned afresh each iteration. A symbol a loop updates from itself is demoted in ``derive_parallelism``, after
+    the lifts: a scan lifts only a carried state that is still a symbol."""
     return [
         UniqueLoopIterators(),
         SymbolSSA(),
         ClosedFormSubstitution(),
         LoopCarriedRotationSubstitution(peel_limit),
         HoistInterstateAssignments(),
+        DemoteNonStructuralSymbols(fresh_only=True),
     ]
 
 

@@ -50,11 +50,10 @@ def test_symmap():
     sdfg = sum.to_sdfg()
     aopt.auto_optimize(sdfg, dace.DeviceType.CPU)
     code: str = sdfg.generate_code()[0].code
-    # One atomic for the whole map -- that is what tiling the conflict buys. The tile-local
-    # half used to read as a ``wcr_fixed::reduce`` into the tile scalar; the sequential tile
-    # loop now accumulates in a register and stores once, so assert the register instead of
-    # the memory round-trip it replaced.
-    assert "__acc_" in code and code.count("atomic") == 1
+    # Tiling the conflict leaves one partial sum per tile: the sequential tile loop accumulates
+    # in a register, and the tiles combine through the parallel map's OpenMP reduction clause
+    # (the one-element target folds through ScatterReduce), so no atomic is left.
+    assert "__acc_" in code and "reduction(+:" in code and "atomic" not in code
     _runtest(sdfg, 257)
     del sdfg
 
@@ -77,11 +76,10 @@ def test_libnode():
     sdfg.expand_library_nodes()
     aopt.auto_optimize(sdfg, dace.DeviceType.CPU)
     code: str = sdfg.generate_code()[0].code
-    # One atomic for the whole map -- that is what tiling the conflict buys. The tile-local
-    # half used to read as a ``wcr_fixed::reduce`` into the tile scalar; the sequential tile
-    # loop now accumulates in a register and stores once, so assert the register instead of
-    # the memory round-trip it replaced.
-    assert "__acc_" in code and code.count("atomic") == 1
+    # Tiling the conflict leaves one partial sum per tile: the sequential tile loop accumulates
+    # in a register, and the tiles combine through the parallel map's OpenMP reduction clause
+    # (the one-element target folds through ScatterReduce), so no atomic is left.
+    assert "__acc_" in code and "reduction(+:" in code and "atomic" not in code
     _runtest(sdfg, 257)
     del sdfg
 

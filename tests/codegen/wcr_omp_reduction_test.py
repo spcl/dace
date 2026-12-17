@@ -666,7 +666,7 @@ def test_array_wcr_read_target_keeps_the_atomic():
     assert np.allclose(_run_arr(sd, X, A0), A0 + X.sum(axis=0)), "atomic fallback numerically wrong"
 
 
-def build_wcr_element_sum(elements) -> dace.SDFG:
+def build_wcr_element_sum(elements, privatize: bool = True) -> dace.SDFG:
     """An outer CPU_Multicore map over ``k`` accumulating ``X[k]`` into single ELEMENTS of ``A``, one
     tasklet output per element -- tsvc ``s311``'s ``sum_out[0]`` of a length-N ``sum_out``."""
     sd = dace.SDFG("wcr_elem_%d" % len(elements))
@@ -687,16 +687,19 @@ def build_wcr_element_sum(elements) -> dace.SDFG:
             memlet=dace.Memlet(data="A", subset="%d, %d" % (i, j), wcr="lambda a, b: a + b"),
         )
     sd.validate()
-    return privatized(sd)
+    return privatized(sd) if privatize else sd
 
 
-def test_array_wcr_of_one_element_folds_into_a_heap_copy():
+def test_array_wcr_of_one_element_folds_through_a_one_element_clause():
     """s311: ``reduction(+:sum_out[0:LEN_1D])`` for a write to ``sum_out[0]`` gave every thread a
-    private copy of the whole array on its stack and overflowed it at judge size. The copy per thread is on the
-    heap, and the fold takes no atomic."""
-    sd = build_wcr_element_sum([(2, 3)])
+    private copy of the whole array on its stack and overflowed it at judge size. The clause names only the
+    element written, as for a scalar, so no thread copies the array, and the fold takes no atomic."""
+    sd = build_wcr_element_sum([(2, 3)], privatize=False)
+    assert privatize_cpu_scatters(sd) is None
     _, src = _compile_and_read_src(sd)
-    assert "A_thread_private" in src and "aligned_new_array" in src, src
+    pragma = [line for line in src.splitlines() if "#pragma omp parallel for" in line]
+    assert any("reduction(+:A[17:1])" in line for line in pragma), "\n".join(pragma)
+    assert "A_thread_private" not in src, src
     assert not fold_atomics(src), fold_atomics(src)
     X = np.random.default_rng(3).standard_normal(KK)
     A0 = np.random.default_rng(4).standard_normal((NR, NM))
@@ -858,7 +861,7 @@ if __name__ == "__main__":
     test_one_element_array_wcr_reduces_into_a_local_scalar()
     test_two_maps_reducing_into_one_element_each_hold_their_own_local_scalar()
     test_view_wcr_target_emits_section_clause()
-    test_array_wcr_of_one_element_folds_into_a_heap_copy()
+    test_array_wcr_of_one_element_folds_through_a_one_element_clause()
     test_array_wcr_two_elements_of_one_array_share_one_copy()
     test_array_wcr_read_target_keeps_the_atomic()
     test_mixed_copy_and_reduce_map()

@@ -33,12 +33,14 @@ def finalized(sdfg: dace.SDFG) -> dace.SDFG:
 
 
 def transient_extents(sdfg: dace.SDFG) -> list[tuple[str, ...]]:
-    """The shape of every transient array (no View, no single element) anywhere in ``sdfg``."""
+    """The shape of every transient array (no View, no single element, no copy per thread of a ScatterReduce, which
+    folds a reduction and holds no forwarded value) anywhere in ``sdfg``."""
     return [
         tuple(str(extent) for extent in desc.shape)
         for nested in sdfg.all_sdfgs_recursive()
-        for desc in nested.arrays.values()
+        for name, desc in nested.arrays.items()
         if desc.transient
+        and not name.endswith(("_thread_private", "_range_private"))
         and isinstance(desc, dt.Array)
         and not isinstance(desc, dt.View)
         and any(str(extent) != "1" for extent in desc.shape)

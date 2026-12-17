@@ -153,8 +153,10 @@ def assigned_symbols(sd: SDFG) -> OrderedSet[str]:
     return OrderedSet(name.strip() for edge in sd.all_interstate_edges() for name in edge.data.assignments)
 
 
-def loop_carried_symbols(sd: SDFG) -> OrderedSet[str]:
-    """Every symbol a loop body of ``sd`` updates from itself: ``count := count + 1``, or through the symbols the same loop assigns on the way (``count_0 := count + 1; count := count_0``)."""
+def loop_carried_symbols(sd: SDFG, fresh_only: bool = False) -> OrderedSet[str]:
+    """Every symbol a loop body of ``sd`` assigns, or with ``fresh_only`` only those it does not update from
+    themselves (``count := count + 1``, or through the symbols the same loop assigns on the way:
+    ``count_0 := count + 1; count := count_0``)."""
     carried: OrderedSet[str] = OrderedSet()
     for loop in sd.all_control_flow_regions(recursive=True):
         if not isinstance(loop, LoopRegion):
@@ -165,19 +167,24 @@ def loop_carried_symbols(sd: SDFG) -> OrderedSet[str]:
                 reads.setdefault(name.strip(), set()).update(symbolic.free_symbols_and_functions(value))
         # A symbol a body assigns afresh each iteration (``idx := a[i]``) carries nothing either, but it keeps
         # ``LoopToMap`` from the loop; as a scalar it is per-iteration data.
-        carried.update(reads)
         for name in reads:
-            seen: set[str] = set()
-            frontier = set(reads[name])
-            while frontier:
-                current = frontier.pop()
-                if current == name:
-                    carried.add(name)
-                    break
-                if current in reads and current not in seen:
-                    seen.add(current)
-                    frontier |= reads[current]
+            if not (fresh_only and updates_itself(name, reads)):
+                carried.add(name)
     return carried
+
+
+def updates_itself(name: str, reads: dict[str, set[str]]) -> bool:
+    """Whether ``name`` reads itself through the symbols ``reads`` maps to what their assignments read."""
+    seen: set[str] = set()
+    frontier = set(reads[name])
+    while frontier:
+        current = frontier.pop()
+        if current == name:
+            return True
+        if current in reads and current not in seen:
+            seen.add(current)
+            frontier |= reads[current]
+    return False
 
 
 def loop_carried_scalars(sd: SDFG, names: set[str]) -> set[str]:
@@ -324,6 +331,17 @@ class DemoteNonStructuralSymbols(ppl.Pass):
 
     CATEGORY: str = "Canonicalization"
 
+    fresh_only = properties.Property(
+        dtype=bool,
+        default=False,
+        desc="Demote only the symbols a loop assigns afresh each iteration: one it updates from itself stays a"
+        " symbol, which is the carried state a scan lifts.",
+    )
+
+    def __init__(self, fresh_only: bool = False):
+        super().__init__()
+        self.fresh_only = fresh_only
+
     def modifies(self) -> ppl.Modifies:
         return ppl.Modifies.Everything
 
@@ -336,7 +354,7 @@ class DemoteNonStructuralSymbols(ppl.Pass):
     def apply_pass(self, sdfg: SDFG, _pipeline_results: dict[str, Any]) -> int | None:
         """:returns: how many symbols were demoted, or ``None`` when none was."""
         before = {id(state) for state in sdfg.states()}
-        demoted = demote_symbols(sdfg, loop_carried_symbols)
+        demoted = demote_symbols(sdfg, lambda sd: loop_carried_symbols(sd, self.fresh_only))
         if demoted:
             fuse_with_neighbour([state for state in sdfg.states() if id(state) not in before])
         return demoted or None

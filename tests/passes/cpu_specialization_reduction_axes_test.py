@@ -118,7 +118,7 @@ def fold_atomics(code: str) -> list[str]:
 def test_a_reduction_indexed_by_a_small_axis_loops_over_it_outside_one_parallel_map():
     """ICON velocity's ``max_abs_vcfl[blk]`` over few blocks, reduced over levels and cells: sharing out the blocks
     leaves the threads idle, so the blocks become the outer loop and the reduced axes one parallel map inside, whose
-    write names none of its own parameters."""
+    write names none of its own parameters and so reduces through a clause on that one element."""
     sdfg = dace.SDFG("cpu_reduction_axes_small_index")
     sdfg.add_symbol("nblks", dace.int64, scale=Scale.SMALL)
     sdfg.add_array("a", ["nblks", N, N], dace.float64)
@@ -139,9 +139,10 @@ def test_a_reduction_indexed_by_a_small_axis_loops_over_it_outside_one_parallel_
         if isinstance(node, nodes.MapEntry)
     )
     assert maps == [(["b"], dtypes.ScheduleType.Sequential), (["k", "i"], dtypes.ScheduleType.CPU_Multicore)], maps
-    assert privatize_cpu_scatters(sdfg) == 1
+    # The inner map folds into the one element ``m[b]``: an OpenMP clause on that element, as for a scalar
+    assert privatize_cpu_scatters(sdfg) is None
     code = "".join(obj.clean_code for obj in sdfg.generate_code())
-    assert "m_thread_private" in code and not fold_atomics(code), "each thread folds a block's peak into its own copy"
+    assert "reduction(max:m[b:1])" in code and not fold_atomics(code), code
 
     a = np.random.default_rng(7).standard_normal((3, N, N))
     m = np.full(3, -np.inf)

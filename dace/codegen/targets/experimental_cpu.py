@@ -3664,8 +3664,8 @@ class ExperimentalCPUCodeGen(CPUCodeGen):
     def collect_omp_reductions(self, sdfg: SDFG, state: SDFGState, map_entry: nodes.MapEntry):
         """Eligible WCR accumulators for OpenMP ``reduction(...)`` clauses, as clause tuples.
 
-        Targets are loop-invariant, unread in the map body, and either scalars or single-element
-        arrays; every write through the exit must be covered, and complex types need a declaration.
+        Targets are loop-invariant, unread in the map body, and either scalars or one element of an
+        array; every write through the exit must be covered, and complex types need a declaration.
         """
         out = []
         seen = set()
@@ -3682,7 +3682,7 @@ class ExperimentalCPUCodeGen(CPUCodeGen):
         # The reduction targets reachable from the map scope.
         for iedge, oedge, desc, op_str in omp_reduction_writes(sdfg, state, map_entry, map_exit):
             var_name = reduction_alias(sdfg, oedge.dst.data) or self.ptr(oedge.dst.data, desc, sdfg)
-            # Scalars and single-element arrays only: a larger array folds through a ScatterReduce copy per thread.
+            # Scalars and single elements only: a larger section folds through a ScatterReduce copy per thread.
             declare = None
             if isinstance(desc, dt.Scalar):
                 # Pointer-held scalars reduce through their single element.
@@ -3693,6 +3693,9 @@ class ExperimentalCPUCodeGen(CPUCodeGen):
                 clause_target = f"{var_name}[0:1]" if by_pointer else var_name
             elif contiguous_element_count(desc) == 1:
                 clause_target = f"{var_name}[0:1]"
+            elif contiguous_element_count(desc) is not None and iedge.data.subset.num_elements() == 1:
+                # One element the whole map folds into, as a scalar does
+                clause_target = f"{var_name}[{cpp.cpp_offset_expr(desc, iedge.data.subset)}:1]"
             else:
                 continue
 
@@ -3716,6 +3719,12 @@ class ExperimentalCPUCodeGen(CPUCodeGen):
     def renders_simd(self, sdfg: SDFG, state: SDFGState, map_entry: nodes.MapEntry) -> bool:
         """Whether ``map_entry``'s loop carries ``simd`` without racing fallback atomics or scatter updates."""
         if not map_entry.map.omp_simd:
+            return False
+        # GCC 15 combines a section that starts at a run-time offset into the wrong element under ``for simd``
+        if map_entry.map.schedule == dtypes.ScheduleType.CPU_Multicore and any(
+            target.endswith(":1]") and not target.endswith("[0:1]")
+            for _, target, _, _ in self.collect_omp_reductions(sdfg, state, map_entry)
+        ):
             return False
         if not cpf_lowering.standalone():
             return True
