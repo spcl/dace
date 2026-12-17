@@ -43,11 +43,11 @@ import dace
 from dace import nodes
 from dace.config import set_temporary
 from dace.sdfg.dealias import convert_legacy_nested_sdfgs
+from dace.transformation.passes.analysis.scatter_reductions import data_dependent_scatter_wcr_edge
 from dace.transformation.passes.canonicalize.normalization.normalize_wcr import NormalizeWCR
 from dace.transformation.passes.canonicalize.pipeline import canonicalize
 from dace.transformation.passes.privatize_scatter_reduction import (
     PrivatizeScatterReduction,
-    data_dependent_scatter_wcr_edge,
     is_data_dependent_scatter_sink,
     map_is_parallel,
     scatter_reduction_wcr_edge,

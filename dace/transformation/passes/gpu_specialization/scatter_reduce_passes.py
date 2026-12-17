@@ -13,7 +13,6 @@ import copy
 from typing import Any
 
 from dace import SDFG, dtypes, properties, symbolic
-from dace.frontend import operations
 from dace.libraries.standard.nodes.scatter_reduce import ScatterReduce
 from dace.sdfg import nodes
 from dace.sdfg.construction_utils import copy_state_contents
@@ -52,9 +51,6 @@ def scatter_targets(shape: lowering.KernelShape) -> list[str]:
             continue
         desc = sdfg.arrays[name]
         if isinstance(desc.dtype, dtypes.vector) or not bps.packed(desc):
-            continue
-        redtype = operations.detect_reduction_type(edge.data.wcr)
-        if redtype == dtypes.ReductionType.Custom or dtypes.reduction_identity(desc.dtype, redtype) is None:
             continue
         if any(
             out.dst is not state.exit_node(shape.entry) for out in state.out_edges(lanes_exit) if out.data.data == name

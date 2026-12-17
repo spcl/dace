@@ -11,14 +11,13 @@ from ordered_set import OrderedSet
 
 from dace import SDFG, cpf_lowering, dtypes, subsets, symbolic
 from dace import memlet as mmlt
-from dace.frontend import operations
 from dace.sdfg import SDFGState, nodes
 from dace.transformation.passes.analysis import scatter_privatization
 from dace.transformation.passes.analysis.scatter_privatization import (
     accumulator_scales_with_map,
-    map_reads_accumulator,
     plain_array,
 )
+from dace.transformation.passes.analysis.scatter_reductions import scatter_reductions
 from dace.transformation.passes.cpu_specialization import range_privatize_scatter_reductions as rpsr
 
 
@@ -99,8 +98,10 @@ def block_private_target(sdfg: SDFG, state: SDFGState, scope_entry: nodes.MapEnt
         if accumulator_scales_with_map(desc, scope):
             return False
         scope = state.entry_node(scope)
+    # One operator, applied the same way by every write and not read by the kernel: the analysis' verdict
+    recorded = scatter_reductions(state, scope_entry)
     writes = [e for e in state.in_edges(state.exit_node(scope_entry)) if e.data.data == name]
-    if not writes or writes[0].data.wcr is None:
+    if name not in recorded or not writes or any(e.data.wcr is None for e in writes):
         return False
     # Folding into one element of a larger array, the same for every iteration (VT's vcflmax[jb]), scatters nothing:
     # a copy would move the whole array per block. An element the map's parameters pick (s[j]) is a scatter
@@ -110,11 +111,7 @@ def block_private_target(sdfg: SDFG, state: SDFGState, scope_entry: nodes.MapEnt
         for e in writes
     ):
         return False
-    redtype = operations.detect_reduction_type(writes[0].data.wcr)
-    if any(e.data.wcr is None or operations.detect_reduction_type(e.data.wcr) != redtype for e in writes):
-        return False
-    if map_reads_accumulator(state, scope_entry, name):
-        return False
+    redtype = recorded[name]
     scope = state.scope_subgraph(scope_entry)
     if symbolic.issymbolic(desc.total_size, sdfg.constants):
         # The symbols a kernel receives: a shape symbol nothing in the scope uses is not among them
