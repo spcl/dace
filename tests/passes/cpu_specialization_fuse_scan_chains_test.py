@@ -21,7 +21,7 @@ N = dace.symbol("N")
 def chain_sdfg(name: str, op: ScanOp, seeded: bool, buffer_readers: int = 1, shared_read: bool = False) -> dace.SDFG:
     """``b[1:N] = scan(c[i]*d[i] + c[i]*e[i] for i in 1:N)``, seeded with ``b[0]`` when ``seeded``; the producer is a
     map of two tasklets through a scalar temporary writing ``tmp[i - 1]``, as LoopToScan leaves it. With
-    ``shared_read`` both tasklets read ``c[i]`` from one scalar copy, as MergeDuplicateReads leaves it."""
+    ``shared_read`` both tasklets read ``c[i]`` from one scalar copy, as EliminateCommonSubexpressions leaves it."""
     sdfg = dace.SDFG(name)
     for array in "cdeb":
         sdfg.add_array(array, [N], dace.float64)
@@ -92,7 +92,7 @@ def test_a_seeded_producer_chain_fuses_into_one_scan_over_several_tiles(op: Scan
 
 
 def test_a_chain_sharing_one_merged_read_still_fuses():
-    """A scalar temporary two chain tasklets read (MergeDuplicateReads' one ``c[i]`` copy) blocked the fusion."""
+    """A scalar temporary two chain tasklets read (EliminateCommonSubexpressions' one ``c[i]`` copy) blocked the fusion."""
     sdfg = chain_sdfg("fuse_merged_read", ScanOp.SUM, seeded=True, shared_read=True)
     assert FuseScanChains().apply_pass(sdfg, {}) == 1
     assert not any(isinstance(n, Scan) for n, parent in sdfg.all_nodes_recursive())

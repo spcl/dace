@@ -31,6 +31,7 @@ from dace.transformation.passes.assignment_and_copy_kernel_to_memset_and_memcpy 
 )
 from dace.transformation.passes.break_anti_dependence import BreakAntiDependence
 from dace.transformation.passes.canonicalize import options
+from dace.transformation.passes.canonicalize.common_subexpressions import EliminateCommonSubexpressions
 from dace.transformation.passes.canonicalize.dead_stores import EliminateDeadStores
 from dace.transformation.passes.canonicalize.eliminate_trivial_tasklets import EliminateTrivialTasklets
 from dace.transformation.passes.canonicalize.empty_state_elimination import EmptyStateElimination
@@ -53,8 +54,6 @@ from dace.transformation.passes.canonicalize.induction_variable_substitution imp
 )
 from dace.transformation.passes.canonicalize.inline_scalar_constants import InlineScalarConstants
 from dace.transformation.passes.canonicalize.loop_distribution import DistributeLoops
-from dace.transformation.passes.canonicalize.merge_duplicate_reads import MergeDuplicateReads
-from dace.transformation.passes.canonicalize.merge_duplicate_scalars import MergeDuplicateScalars
 from dace.transformation.passes.canonicalize.move_loop_into_map_gated import MoveLoopIntoMapGated
 from dace.transformation.passes.canonicalize.normalization.demote_non_structural_symbols import (
     DemoteNonStructuralSymbols,
@@ -769,7 +768,7 @@ def maximal_fusion(target: str, after: Callable[[], list[ppl.Pass]] | None = Non
 
 def after_fusion_units(lift: bool, lift_copy: bool, target: str) -> list[ppl.Pass]:
     """Lift and tidy what fusion exposed; closes each maximal-fusion round."""
-    units: list[ppl.Pass] = [UntileMaps(), MergeDuplicateScalars()]
+    units: list[ppl.Pass] = [UntileMaps(), EliminateCommonSubexpressions(reads=False)]
     units += [PatternApplyOnceEverywhere([TrivialMapElimination()])]
     # Fused map form needed before these matchers fire.
     if lift_copy:
@@ -852,7 +851,7 @@ def finish() -> Stages:
         (FINISH, ShrinkMapLocalTransients()),
         (FINISH, ConvertLengthOneArraysToScalars(single_element=True)),
         # Folds give each element reader its own read before the last cleanup.
-        (FINISH, MergeDuplicateReads()),
+        (FINISH, EliminateCommonSubexpressions(values=False)),
         # Scalar-staged reductions write their element.
         (FINISH, ForwardToElement()),
         # The constant such an element starts from is one fill over the blocks, not a store between their kernels

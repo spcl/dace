@@ -43,12 +43,12 @@ from dace.transformation.interstate import InlineSDFG
 from dace.transformation.passes.analysis.loop_analysis import enclosing_loops
 from dace.transformation.passes.bound_data_dependent_extents import BoundDataDependentExtents
 from dace.transformation.passes.canonicalize.beta_fold import BetaFold
+from dace.transformation.passes.canonicalize.common_subexpressions import EliminateCommonSubexpressions
 from dace.transformation.passes.canonicalize.hoist_loop_range_calls import HoistLoopRangeCalls
 from dace.transformation.passes.canonicalize.libnode_parallelism import (
     apply_cpu_library_parallelism,
     libnode_is_sequential,
 )
-from dace.transformation.passes.canonicalize.merge_duplicate_reads import MergeDuplicateReads
 from dace.transformation.passes.canonicalize.move_loop_into_map_gated import MoveLoopIntoMapGated
 from dace.transformation.passes.canonicalize.pipeline import DeadStateEliminationEverywhere, run_structural_cleanup
 from dace.transformation.passes.canonicalize.redundant_ordering_edge_elimination import drop_unguarding_edges
@@ -727,7 +727,7 @@ def offload_to_gpu(sdfg: SDFG, validate: bool = False, tile_programs: bool = Fal
     if specialize:
         specialize_after_offload(sdfg, tile_programs)
     # The structural cleanup above folded the canonical form's shared element reads back into each reader
-    MergeDuplicateReads().apply_pass(sdfg, {})
+    EliminateCommonSubexpressions(values=False).apply_pass(sdfg, {})
     if tile_programs:
         # A tile DSL has no complex type: the kernels, tiled or not, take complex data as float pairs
         ComplexToRealPairs().apply_pass(sdfg, {})

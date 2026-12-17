@@ -1,11 +1,11 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
-"""Unit test for :class:`MergeDuplicateScalars`: two scalars computed alike from one unwritten input are one."""
+"""Unit test for :class:`EliminateCommonSubexpressions` (values): two scalars computed alike from one unwritten input are one."""
 
 import numpy as np
 
 import dace
 from dace.sdfg import nodes
-from dace.transformation.passes.canonicalize.merge_duplicate_scalars import MergeDuplicateScalars
+from dace.transformation.passes.canonicalize.common_subexpressions import EliminateCommonSubexpressions
 
 N = dace.symbol("N")
 
@@ -35,7 +35,7 @@ def test_duplicate_invariant_scalars_merge() -> None:
             output_nodes={"b": b},
             external_edges=True,
         )
-    assert MergeDuplicateScalars().apply_pass(sdfg, {}) == 1
+    assert EliminateCommonSubexpressions(reads=False).apply_pass(sdfg, {}) == 1
     sdfg.validate()
     assert "s1" not in sdfg.arrays
     assert sum(isinstance(n, nodes.Tasklet) and n.label.startswith("neg_") for n in state.nodes()) == 1

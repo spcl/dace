@@ -6,8 +6,8 @@ import numpy as np
 import dace
 from dace import data
 from dace.sdfg import nodes
+from dace.transformation.passes.canonicalize.common_subexpressions import EliminateCommonSubexpressions
 from dace.transformation.passes.canonicalize.finalize import offload_to_gpu
-from dace.transformation.passes.canonicalize.merge_duplicate_reads import MergeDuplicateReads
 from dace.transformation.passes.canonicalize.pipeline import canonicalize
 
 N = dace.symbol("N")
@@ -130,7 +130,7 @@ def two_readers(wcr: bool = False, dynamic: bool = False) -> tuple[dace.SDFG, da
 
 def test_reads_merge_into_one_scalar():
     sdfg, state, entry = two_readers()
-    assert MergeDuplicateReads().apply_pass(sdfg, {}) == 1
+    assert EliminateCommonSubexpressions(values=False).apply_pass(sdfg, {}) == 1
     sdfg.validate()
     assert duplicate_reads(sdfg) == 0
     A, B, C = np.random.rand(5), np.zeros(5), np.zeros(5)
@@ -151,7 +151,7 @@ def test_a_reader_copying_the_element_is_the_merged_read():
     state.remove_edge(state.in_edges(r2)[0])
     state.add_edge(t, None, r2, "x", dace.Memlet("t[0]"))
     sdfg.validate()
-    assert MergeDuplicateReads().apply_pass(sdfg, {}) == 1
+    assert EliminateCommonSubexpressions(values=False).apply_pass(sdfg, {}) == 1
     sdfg.validate()
     assert "A_read" not in sdfg.arrays
     assert sum(isinstance(n, nodes.Tasklet) and n.code.as_string.strip() == "__out = __in" for n in state.nodes()) == 1
@@ -173,7 +173,7 @@ def test_a_copy_ordered_after_another_reader_is_not_the_merged_read():
     state.add_edge(t, None, r2, "x", dace.Memlet("t[0]"))
     state.add_nedge(r1, copy_tasklet, dace.Memlet())
     sdfg.validate()
-    assert MergeDuplicateReads().apply_pass(sdfg, {}) == 1
+    assert EliminateCommonSubexpressions(values=False).apply_pass(sdfg, {}) == 1
     sdfg.validate()
     assert duplicate_reads(sdfg) == 0
     A, B, C = np.random.rand(5), np.zeros(5), np.zeros(5)
@@ -191,7 +191,7 @@ def test_read_after_a_write_of_the_element_stays():
     state.add_memlet_path(r1, exit_node, a_out, src_conn="w", memlet=dace.Memlet("A[i]"))
     r1.code = dace.properties.CodeBlock("y = x + 1\nw = x * 2")
     state.add_nedge(r1, r2, dace.Memlet())
-    assert MergeDuplicateReads().apply_pass(sdfg, {}) is None
+    assert EliminateCommonSubexpressions(values=False).apply_pass(sdfg, {}) is None
     assert duplicate_reads(sdfg) == 1
 
 
@@ -203,13 +203,13 @@ def test_unordered_wcr_write_keeps_both_reads():
     state.add_memlet_path(
         w, exit_node, state.add_access("A"), src_conn="o", memlet=dace.Memlet("A[i]", wcr="lambda a, b: a + b")
     )
-    assert MergeDuplicateReads().apply_pass(sdfg, {}) is None
+    assert EliminateCommonSubexpressions(values=False).apply_pass(sdfg, {}) is None
     assert duplicate_reads(sdfg) == 1
 
 
 def test_dynamic_reads_stay():
     sdfg, state, entry = two_readers(dynamic=True)
-    assert MergeDuplicateReads().apply_pass(sdfg, {}) is None
+    assert EliminateCommonSubexpressions(values=False).apply_pass(sdfg, {}) is None
 
 
 if __name__ == "__main__":
