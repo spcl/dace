@@ -272,13 +272,13 @@ def nested_leaf_covers(leaf: Any, desc: data.Array, reads: Reads | None, contain
     return reads is not None and nested_covers_reads(leaf, desc, reads, container)
 
 
-def from_a_view(state: SDFGState, edge: MultiConnectorEdge) -> bool:
+def from_a_view(state: SDFGState, edge: MultiConnectorEdge[Memlet]) -> bool:
     """Whether ``edge`` binds a View to the array it views: the writes into the View land in the array, and one of
     them may fold onto what the array holds (a WCR into the View), so the binding is no copy that overwrites it."""
     return isinstance(edge.src, nodes.AccessNode) and isinstance(edge.src.desc(state.sdfg), data.View)
 
 
-def folds_onto(state: SDFGState, edge: MultiConnectorEdge) -> bool:
+def folds_onto(state: SDFGState, edge: MultiConnectorEdge[Memlet]) -> bool:
     """Whether ``edge`` writes the output of a Reduce without identity: it folds onto the values already there, so it
     reads them although no memlet says so (``s = 0`` before ``s = sum(x)`` lifted to a Reduce keeps its fill)."""
     writer = state.memlet_path(edge)[0].src

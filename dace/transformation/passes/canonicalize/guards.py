@@ -1361,8 +1361,9 @@ def staged_guard(
     cbs = [b for b in inner.nodes() if isinstance(b, ConditionalBlock)]
     if len(cbs) != 1 or len(cbs[0].branches) != 1 or cbs[0].branches[0][0] is None:
         return False
-    prelude = [b for b in inner.nodes() if b is not cbs[0]]
-    if not prelude or not all(isinstance(b, SDFGState) for b in prelude):
+    blocks = [b for b in inner.nodes() if b is not cbs[0]]
+    prelude = [b for b in blocks if isinstance(b, SDFGState)]
+    if not prelude or len(prelude) != len(blocks):
         return False
     if all(b.number_of_nodes() == 0 for b in prelude):
         return False
@@ -1419,7 +1420,7 @@ def staged_guard(
                 tainted_symbols.add(lhs)
                 changed = True
         for state in prelude:
-            tainted_nodes |= (
+            tainted_nodes |= OrderedSet(
                 node
                 for node in state.nodes()
                 if isinstance(node, nodes.Tasklet)
