@@ -49,6 +49,7 @@ from dace.transformation.passes.vectorization.utils.map_predicates import (
     check_tile_widths,
     map_tile_widths,
     tile_body_nsdfgs,
+    tile_widths_state,
 )
 from dace.transformation.passes.vectorization.utils.pass_invariants import (
     assert_invariant,
@@ -2555,12 +2556,13 @@ class ConvertTaskletsToTileOps(ppl.Pass):
         """Walk every tile-tagged body NSDFG; convert recognised tasklets to tile lib nodes.
 
         :param sdfg: Top-level SDFG.
-        :param pipeline_results: Pipeline results (unused).
+        :param pipeline_results: Pipeline state carrying the vectorizer's per-map tile widths.
         :returns: Number of tasklets converted, or ``None`` if zero.
         """
+        widths = tile_widths_state(pipeline_results)
         total = 0
         for state, nsdfg_node, map_entry in tile_body_nsdfgs(sdfg, self.widths):
-            self.body_widths = map_tile_widths(state, map_entry, self.widths)
+            self.body_widths = map_tile_widths(state, map_entry, self.widths, widths)
             params = map_entry.map.params
             iter_vars = tuple(params[len(params) - len(self.body_widths) :])
             try:

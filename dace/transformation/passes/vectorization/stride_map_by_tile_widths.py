@@ -22,6 +22,7 @@ from dace.transformation.passes.vectorization.utils.map_predicates import (
     check_tile_widths,
     is_vectorizable_map,
     record_tile_widths,
+    tile_widths_state,
 )
 from dace.transformation.passes.vectorization.utils.pass_invariants import (
     assert_invariant,
@@ -81,6 +82,7 @@ class StrideMapByTileWidths(ppl.Pass):
 
     def apply_pass(self, sdfg: dace.SDFG, pipeline_results: dict[str, Any] | None) -> int | None:
         """Stride every map ``MarkTileDims`` tagged."""
+        self.tile_widths = tile_widths_state(pipeline_results if pipeline_results is not None else {})
         specs: dict[MapEntry, TileDimSpec] | None = None
         if pipeline_results and "MarkTileDims" in pipeline_results:
             specs = pipeline_results["MarkTileDims"]
@@ -106,7 +108,7 @@ class StrideMapByTileWidths(ppl.Pass):
             if n.map.label.endswith(TILE_K1_TAIL_MARKER):
                 map_widths = (1,)
             else:
-                map_widths = record_tile_widths(g, n, tuple(self.widths))
+                map_widths = record_tile_widths(g, n, tuple(self.widths), self.tile_widths)
             if not map_widths:
                 continue
             if self._stride_one(n, map_widths):
@@ -118,7 +120,7 @@ class StrideMapByTileWidths(ppl.Pass):
             "memlet subset and other_subset have matching dimensionality",
         )
         assert_invariant(
-            tile_main_map_step_is_widths(sdfg, K, tuple(self.widths)),
+            tile_main_map_step_is_widths(sdfg, K, tuple(self.widths), self.tile_widths),
             "StrideMapByTileWidths",
             "TILE_MAIN map's last-K dim steps equal widths",
         )

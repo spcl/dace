@@ -51,6 +51,7 @@ from dace.transformation.passes.vectorization.utils.map_predicates import (
     NO_VECTORIZE_MARKER,
     is_vectorizable_map,
     map_tile_widths,
+    tile_widths_state,
 )
 
 #: Bytes of the widest aligned load or store a thread issues.
@@ -82,7 +83,9 @@ def inner_lane_names(node: nodes.NestedSDFG, outer: OrderedSet[str]) -> OrderedS
     )
 
 
-def vector_width(state: SDFGState, kernel: nodes.MapEntry) -> int | str:
+def vector_width(
+    state: SDFGState, kernel: nodes.MapEntry, tile_widths: dict[nodes.MapEntry, tuple[int, ...]]
+) -> int | str:
     """Elements of ``threadIdx.x`` (the last parameter) each thread of ``kernel`` takes, or the reason it takes one."""
     if xfh.gpu_map_has_explicit_threadblocks(state, kernel) or scope_contains_threadblock_map(state, kernel):
         return "already tiled into thread blocks"
@@ -132,7 +135,7 @@ def vector_width(state: SDFGState, kernel: nodes.MapEntry) -> int | str:
     if widest > WORD_BYTES // 2:
         return f"elements of {widest} bytes fill a word alone"
     width = WORD_BYTES // widest
-    if map_tile_widths(state, kernel, (width,)) != (width,):
+    if map_tile_widths(state, kernel, (width,), tile_widths) != (width,):
         return f"{lane} spans fewer than {width} elements"
     return width
 
@@ -152,6 +155,7 @@ class AutoSpecializeKernels(ppl.Pass):
     def apply_pass(self, sdfg: SDFG, pipeline_results: dict[str, Any]) -> dict[str, str] | None:
         """:returns: per kernel ``state/label``, what the pass did or why it left the kernel alone; None without
         kernels."""
+        tile_widths = tile_widths_state(pipeline_results)
         report: dict[str, str] = {}
         chosen: list[tuple[SDFGState, nodes.MapEntry, int, str]] = []
         kernels = [
@@ -161,7 +165,7 @@ class AutoSpecializeKernels(ppl.Pass):
         ]
         for state, kernel in kernels:
             key = f"{state.label}/{kernel.map.label}"
-            width = vector_width(state, kernel)
+            width = vector_width(state, kernel, tile_widths)
             if isinstance(width, str):
                 report[key] = width
             else:

@@ -16,7 +16,11 @@ from dace.libraries.tileops.nodes import TILE_NODES, TileMaskGen
 from dace.sdfg.nodes import MapEntry
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation.passes.vectorization.utils.errors import VectorizeUnsupported
-from dace.transformation.passes.vectorization.utils.map_predicates import check_tile_widths, map_tile_widths
+from dace.transformation.passes.vectorization.utils.map_predicates import (
+    check_tile_widths,
+    map_tile_widths,
+    tile_widths_state,
+)
 
 
 @properties.make_properties
@@ -86,13 +90,14 @@ class RestoreUntiledMapStride(ppl.Pass):
         repaired = [(lb, ub, symbolic.SymExpr(1)) for (lb, ub, _step) in ranges[-K:]]
         map_entry.map.range = subsets.Range(ranges[:-K] + repaired)
 
-    def apply_pass(self, sdfg: dace.SDFG, _: dict[str, Any]) -> int | None:
+    def apply_pass(self, sdfg: dace.SDFG, pipeline_results: dict[str, Any]) -> int | None:
         """Repair every W-strided map the emitters left untiled."""
+        widths_state = tile_widths_state(pipeline_results)
         repaired = 0
         for node, graph in list(sdfg.all_nodes_recursive()):
             if not isinstance(node, MapEntry) or not isinstance(graph, dace.SDFGState):
                 continue
-            widths = map_tile_widths(graph, node, tuple(self.widths))
+            widths = map_tile_widths(graph, node, tuple(self.widths), widths_state)
             # A map of width-1 dims only was never strided
             if not self.steps_match_widths(node, widths) or all(w == 1 for w in widths):
                 continue

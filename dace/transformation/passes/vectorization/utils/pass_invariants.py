@@ -26,6 +26,7 @@ from dace.symbolic import as_expr
 from dace.transformation.dataflow.wcr_conversion import nested_connector_subset
 from dace.transformation.passes.analysis.map_scope import map_body_nodes
 from dace.transformation.passes.vectorization.utils.map_predicates import (
+    TileWidthsState,
     innermost_enclosing_map_label,
     is_innermost_map,
     is_scatter_add,
@@ -492,9 +493,11 @@ def nested_sdfg_wcr_violations(
 # K-dim pipeline invariants (require widths / K context).
 
 
-def no_widened_scalar_tasklets(sdfg: SDFG, widths: tuple[int, ...]) -> tuple[str, str] | None:
+def no_widened_scalar_tasklets(
+    sdfg: SDFG, widths: tuple[int, ...], tile_widths: TileWidthsState
+) -> tuple[str, str] | None:
     """No plain-Python tasklet in a tile-tagged body may still read/write a tile."""
-    for _state, nsdfg_node, map_entry, map_widths in _tile_tagged_bodies(sdfg, widths):
+    for _state, nsdfg_node, map_entry, map_widths in _tile_tagged_bodies(sdfg, widths, tile_widths):
         inner_sdfg = nsdfg_node.sdfg
         for state in inner_sdfg.states():
             for node in state.nodes():
@@ -518,9 +521,11 @@ def no_widened_scalar_tasklets(sdfg: SDFG, widths: tuple[int, ...]) -> tuple[str
     return None
 
 
-def no_lane_collapsing_nested_sdfgs(sdfg: SDFG, widths: tuple[int, ...]) -> tuple[str, str] | None:
+def no_lane_collapsing_nested_sdfgs(
+    sdfg: SDFG, widths: tuple[int, ...], tile_widths: TileWidthsState
+) -> tuple[str, str] | None:
     """No NestedSDFG in a tile-tagged body may collapse a tile through a single-element connector."""
-    for _state, nsdfg_node, map_entry, map_widths in _tile_tagged_bodies(sdfg, widths):
+    for _state, nsdfg_node, map_entry, map_widths in _tile_tagged_bodies(sdfg, widths, tile_widths):
         inner_sdfg = nsdfg_node.sdfg
         for state in inner_sdfg.states():
             for node in state.nodes():
@@ -550,9 +555,9 @@ def no_lane_collapsing_nested_sdfgs(sdfg: SDFG, widths: tuple[int, ...]) -> tupl
     return None
 
 
-def lane_dep_transients_widened(sdfg: SDFG, widths: tuple[int, ...]) -> str | None:
+def lane_dep_transients_widened(sdfg: SDFG, widths: tuple[int, ...], tile_widths: TileWidthsState) -> str | None:
     """Every lane-dependent transient in a tile-tagged body must be at tile shape (exempt bridges excepted)."""
-    for _state, nsdfg_node, map_entry, map_widths in _tile_tagged_bodies(sdfg, widths):
+    for _state, nsdfg_node, map_entry, map_widths in _tile_tagged_bodies(sdfg, widths, tile_widths):
         inner_sdfg = nsdfg_node.sdfg
         iter_vars = tuple(map_entry.map.params[-len(map_widths) :])
         for name, desc in inner_sdfg.arrays.items():
@@ -588,7 +593,9 @@ def lane_dep_transients_widened(sdfg: SDFG, widths: tuple[int, ...]) -> str | No
     return None
 
 
-def tile_main_map_step_is_widths(sdfg: SDFG, K: int, widths: tuple[int, ...]) -> str | None:
+def tile_main_map_step_is_widths(
+    sdfg: SDFG, K: int, widths: tuple[int, ...], tile_widths: TileWidthsState
+) -> str | None:
     """Every TILE_MAIN map must have tiled-dim steps equal to its tile widths."""
     for sd in sdfg.all_sdfgs_recursive():
         for state in sd.states():
@@ -599,7 +606,7 @@ def tile_main_map_step_is_widths(sdfg: SDFG, K: int, widths: tuple[int, ...]) ->
                     continue
                 if len(node.map.range) < K:
                     continue
-                map_widths = map_tile_widths(state, node, tuple(widths))
+                map_widths = map_tile_widths(state, node, tuple(widths), tile_widths)
                 tail_steps = tuple(rng[2] for rng in node.map.range[len(node.map.range) - len(map_widths) :])
                 if tuple(str(s) for s in tail_steps) != tuple(str(s) for s in map_widths):
                     return (
@@ -630,10 +637,15 @@ def no_strided_map_param_in_surviving_condition(sdfg: SDFG, K: int) -> str | Non
     return None
 
 
-def lane_varying_interstate_guard(sdfg: SDFG, widths: tuple[int, ...]) -> tuple[ConditionalBlock, str] | None:
+def lane_varying_interstate_guard(
+    sdfg: SDFG, widths: tuple[int, ...], tile_widths: TileWidthsState
+) -> tuple[ConditionalBlock, str] | None:
     """No ConditionalBlock guarded by widened data may survive branch lowering."""
     narrowed = (
-        w for n, parent in sdfg.all_nodes_recursive() if isinstance(n, MapEntry) for w in n.map.tile_widths or ()
+        w
+        for n, parent in sdfg.all_nodes_recursive()
+        if isinstance(n, MapEntry) and n in tile_widths
+        for w in tile_widths[n]
     )
     widths = (*widths, *(w for w in narrowed if w > 1))
     bindings: dict[SDFG, dict[str, set[str]]] = {}
@@ -691,7 +703,7 @@ def _iter_states(scope: SDFG | SDFGState) -> Iterator[tuple[SDFG, SDFGState]]:
 
 
 def _tile_tagged_bodies(
-    sdfg: SDFG, widths: tuple[int, ...]
+    sdfg: SDFG, widths: tuple[int, ...], tile_widths: TileWidthsState
 ) -> Iterator[tuple[SDFGState, NestedSDFG, MapEntry, tuple[int, ...]]]:
     """Yield ``(state, nsdfg_node, map_entry, map_widths)`` for every tile-tagged body."""
     from dace.transformation.passes.vectorization.split_map_for_tile_remainder import (
@@ -709,7 +721,7 @@ def _tile_tagged_bodies(
                         continue
                 except (StopIteration, ValueError):
                     continue
-                map_widths = map_tile_widths(state, node, tuple(widths))
+                map_widths = map_tile_widths(state, node, tuple(widths), tile_widths)
                 if not map_widths:
                     continue
                 if node.map.label.endswith(SCALAR_TAIL_MARKER) or node.map.label.endswith(TILE_K1_TAIL_MARKER):

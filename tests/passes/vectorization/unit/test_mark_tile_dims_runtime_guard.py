@@ -29,6 +29,7 @@ from dace.libraries.tileops.dispatch import detect_host_isa
 from dace.transformation.passes.vectorization.config import VectorizeConfig
 from dace.transformation.passes.vectorization.enums import ISA, BranchMode, RemainderStrategy
 from dace.transformation.passes.vectorization.mark_tile_dims import MarkTileDims
+from dace.transformation.passes.vectorization.utils.map_predicates import TILE_WIDTHS_KEY
 from dace.transformation.passes.vectorization.vectorize_multi_dim import VectorizeCPUMultiDim
 
 GUARD_STATE_LABEL = "_tile_runtime_check"  # the now-removed guard's state label
@@ -105,10 +106,12 @@ def test_split_map_agrees_a_power_of_two_trip_below_width_is_the_whole_interior(
     from dace.transformation.passes.vectorization.split_map_for_tile_remainder import SplitMapForTileRemainder
 
     sdfg = _build_inner_map_sdfg("static_trip_below_w_split", 4)
-    assert SplitMapForTileRemainder(widths=(8,), tail_mode="masked").apply_pass(sdfg, {}) == 1
+    results: dict = {}
+    assert SplitMapForTileRemainder(widths=(8,), tail_mode="masked").apply_pass(sdfg, results) == 1
     (state,) = sdfg.states()
     (map_entry,) = (n for n in state.nodes() if isinstance(n, dace.nodes.MapEntry))
-    assert map_entry.map.label.endswith(TILE_MAIN_MARKER) and map_entry.map.tile_widths == [4]
+    assert map_entry.map.label.endswith(TILE_MAIN_MARKER)
+    assert results[TILE_WIDTHS_KEY][map_entry] == (4,)
     assert [(r[0], r[1], r[2]) for r in map_entry.map.range.ranges] == [(0, 3, 1)], "the map range must be untouched"
 
 
