@@ -62,7 +62,30 @@ def test_conditional_branch_hoists_nothing():
     assert symbol_repo.runtime_assumptions(host) == []
 
 
+def test_undeclared_nested_relation_raises():
+    """A nested proof relying on a symbol the caller does not declare is refused, not dropped."""
+    inner = dace.SDFG("undeclared_inner")
+    inner.add_symbol("k", dace.int64)
+    inner.add_symbol("N", dace.int64)
+    inner.add_state(is_start_block=True)
+    inner.symbol_repo.runtime_assumptions.add(dace.symbolic.Relation(dace.symbolic.RelationKind.LT, k, N))
+    outer = dace.SDFG("undeclared_outer")
+    outer.add_symbol("N", dace.int64)
+    state = outer.add_state(is_start_block=True)
+    state.add_nested_sdfg(inner, {}, {}, symbol_mapping={"k": "k", "N": "N"})
+    for collect in (symbol_repo.runtime_assumptions, symbol_repo.program_assumptions):
+        try:
+            collect(outer)
+        except dace.sdfg.validation.InvalidSDFGError as error:
+            message = str(error)
+        else:
+            raise AssertionError("undeclared nested relation was dropped silently")
+        assert "k < N" in message
+        assert "undeclared_inner" in message
+
+
 if __name__ == "__main__":
     test_zero_trip_loop_hoists_nothing()
     test_proven_nonempty_loop_still_hoists()
     test_conditional_branch_hoists_nothing()
+    test_undeclared_nested_relation_raises()

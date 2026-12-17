@@ -730,11 +730,16 @@ def runtime_assumptions(sdfg: "SDFG") -> list[Relation]:
         if not reached_on_every_call(state, sdfg):
             continue
         mapped = {name: symbolic.pystr_to_symbolic(value) for name, value in node.symbol_mapping.items()}
-        assumptions.update(
-            relation
-            for relation in (relation.replaced(mapped) for relation in runtime_assumptions(node.sdfg))
-            if relation_names(relation) <= declared_params
-        )
+        for relation in (relation.replaced(mapped) for relation in runtime_assumptions(node.sdfg)):
+            undeclared = relation_names(relation) - declared_params
+            if undeclared:
+                raise InvalidSDFGError(
+                    f'Runtime assumption {relation_text(relation)} of nested SDFG "{node.sdfg.name}" names '
+                    f"undeclared symbols {sorted(undeclared)}",
+                    sdfg,
+                    None,
+                )
+            assumptions.add(relation)
     return list(assumptions)
 
 
