@@ -579,7 +579,7 @@ def normalize_statements(
     if normalize_loop_and_map_origin:
         s += [(label, NormalizeIterationDomains())]
     # The special cleanup after normalization.
-    s += [(label, SimplifyPass(pass_options=CANON_SIMPLIFY_OPTIONS))]
+    s += [(label, StructuralCleanup())]
     return s
 
 
