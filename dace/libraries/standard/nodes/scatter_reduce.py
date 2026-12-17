@@ -57,7 +57,10 @@ class ExpandBlockPrivateGlobal(ExpandTransformation):
         # The lowering imports the transformations, which import this library
         from dace.transformation.passes.gpu_specialization import scatter_reduce_lowering
 
-        return scatter_reduce_lowering.privatize_global(node.body, list(node.targets))
+        body, buffers = scatter_reduce_lowering.privatize_global(node.body, list(node.targets))
+        for buffer in buffers:
+            scatter_reduce_lowering.hoist_buffer(body, buffer, node, state)
+        return body
 
 
 @library.node

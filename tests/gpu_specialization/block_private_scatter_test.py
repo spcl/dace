@@ -179,6 +179,15 @@ def test_a_scatter_too_large_for_shared_memory_is_a_slice_of_a_global_buffer_per
     assert atomics_into(code, "h") and all("_commit_k" in p for p in atomics_into(code, "h"))
 
 
+def test_the_global_buffer_is_allocated_once_with_the_program_and_not_on_every_call():
+    _, code = kernel_code(scatter_add, "bps_global_persistent", "global")
+    allocations = [m.start() for m in re.finditer(r"cudaMalloc\(\(void\*\*\)&[\w>-]*h_block_private\w*,", code)]
+    assert len(allocations) == 1
+    init = code.index("__dace_init_bps_global_persistent(")
+    assert init < allocations[0] < code.index("__dace_exit_bps_global_persistent(", init)
+    assert "cudaFree(__state->" in code
+
+
 def test_a_symbolic_extent_gets_a_version_per_copy_its_size_allows():
     sdfg, code = kernel_code(scatter_add_symbolic, "bps_symbolic_code")
     assert re.search(r"__shared__ (?:__align__\(\d+\) )?double \w+_block_private\[2048\];", code)
@@ -324,6 +333,7 @@ if __name__ == "__main__":
     test_a_scatter_into_a_small_array_folds_into_shared_memory_and_commits_once_per_element()
     for backend in ["hip", "cuda"]:
         test_a_scatter_too_large_for_shared_memory_is_a_slice_of_a_global_buffer_per_block(backend)
+    test_the_global_buffer_is_allocated_once_with_the_program_and_not_on_every_call()
     test_a_symbolic_extent_gets_a_version_per_copy_its_size_allows()
     for path in ["shared", "global"]:
         for program in [scatter_write, scatter_reading_target, scatter_sub, scatter_huge, scatter_per_iteration]:

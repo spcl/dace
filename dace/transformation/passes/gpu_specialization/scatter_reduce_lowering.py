@@ -174,8 +174,9 @@ def elementwise(
 
 
 def add_copy(sdfg: SDFG, name: str, slices: int | None) -> str:
-    """The block-private copy of the target ``name``: in shared memory, or a ``[slices, *shape]`` global buffer. A
-    symbolic extent is capped: the node's implementation is only chosen when the target fits the capacity."""
+    """The block-private copy of the target ``name``: in shared memory, or a ``[slices, *shape]`` global buffer, which
+    is an argument of the kernel (:func:`hoist_buffer` allocates it). A symbolic extent is capped: the node's
+    implementation is only chosen when the target fits the capacity."""
     desc = sdfg.arrays[name]
     elements = desc.total_size
     if symbolic.issymbolic(elements, sdfg.constants):
@@ -203,16 +204,15 @@ def add_copy(sdfg: SDFG, name: str, slices: int | None) -> str:
         strides=[elements, *desc.strides],
         total_size=slices * elements,
         storage=dtypes.StorageType.GPU_Global,
-        transient=True,
-        lifetime=dtypes.AllocationLifetime.SDFG,
         find_new_name=True,
     )[0]
 
 
-def lower(shape: KernelShape, name: str, slices: int | None) -> None:
+def lower(shape: KernelShape, name: str, slices: int | None) -> str:
     """Rewrite the kernel to fold the writes of its lanes to ``name`` into a copy per block, committed at the end.
 
     :param slices: Blocks of the kernel for a buffer in global memory, ``None`` for one in shared memory.
+    :returns: The block-private array.
     """
     state, kernel, lanes, dims = shape.state, shape.entry, shape.lanes, shape.dims
     sdfg = state.sdfg
@@ -297,6 +297,7 @@ def lower(shape: KernelShape, name: str, slices: int | None) -> None:
             whole = [(i, i, 1) for i in lead] + [(0, extent - 1, 1) for extent in desc.shape]
             state.add_edge(view, None, committed, None, Memlet(data=buffer, subset=subsets.Range(whole)))
         state.remove_edge(edge)
+    return buffer
 
 
 def privatize_shared(body: SDFG, targets: list[str]) -> SDFG:
@@ -310,8 +311,9 @@ def privatize_shared(body: SDFG, targets: list[str]) -> SDFG:
     return body
 
 
-def privatize_global(body: SDFG, targets: list[str]) -> SDFG:
-    """``body`` with each of ``targets`` folded into a slice per block of a global buffer, the kernel grid-strided."""
+def privatize_global(body: SDFG, targets: list[str]) -> tuple[SDFG, list[str]]:
+    """``body`` with each of ``targets`` folded into a slice per block of a global buffer, the kernel grid-strided,
+    and the buffers, which are arguments of ``body``."""
     body = copy.deepcopy(body)
     shape = kernel_shape(*find_kernel(body))
     if shape is None:
@@ -332,8 +334,50 @@ def privatize_global(body: SDFG, targets: list[str]) -> SDFG:
         lanes = state.entry_node(shape.entry)
         tiled = state.entry_node(lanes)
         shape = KernelShape(state, tiled, lanes, shape.dims, True)
-    for name in targets:
-        lower(shape, name, slices)
+    buffers = [lower(shape, name, slices) for name in targets]
     if tiled is not None:
         helpers.propagate_inside_scopes({state: [tiled]})
-    return body
+    return body, buffers
+
+
+def hoist_buffer(body: SDFG, buffer: str, node: nodes.LibraryNode, state: SDFGState) -> None:
+    """Make the argument ``buffer`` of ``body`` a persistent array of the root SDFG, so it is allocated once, and
+    connect it to ``node`` through the SDFGs between: ``body`` is the expansion of ``node``, which is in ``state``."""
+    chain = [state.sdfg]
+    while chain[-1].parent_sdfg is not None:
+        chain.append(chain[-1].parent_sdfg)
+    name = buffer
+    count = 0
+    while any(name in level.arrays for level in chain):
+        name = f"{buffer}_{count}"
+        count += 1
+    if name != buffer:
+        body.replace(buffer, name)
+    desc = body.arrays[name]
+    for level in chain[:-1]:
+        level.add_datadesc(name, copy.deepcopy(desc))
+    root_desc = copy.deepcopy(desc)
+    root_desc.transient = True
+    root_desc.lifetime = dtypes.AllocationLifetime.Persistent
+    chain[-1].add_datadesc(name, root_desc)
+    level_state, consumer = state, node
+    while True:
+        # The kernel fills the buffer before it reads it: the data is an output of the node
+        consumer.add_out_connector(name)
+        scopes = level_state.scope_dict()
+        entries = []
+        entry = scopes[consumer]
+        while entry is not None:
+            entries.append(entry)
+            entry = scopes[entry]
+        level_state.add_memlet_path(
+            consumer,
+            *[level_state.exit_node(entry) for entry in entries],
+            level_state.add_access(name),
+            src_conn=name,
+            memlet=Memlet.from_array(name, level_state.sdfg.arrays[name]),
+        )
+        parent = level_state.sdfg.parent_nsdfg_node
+        if parent is None:
+            return
+        level_state, consumer = level_state.sdfg.parent, parent
