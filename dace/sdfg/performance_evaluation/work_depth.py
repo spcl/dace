@@ -638,7 +638,7 @@ class ArithmeticCounter(ast.NodeVisitor):
         return self.generic_visit(node)
 
     def visit_Call(self, node):
-        fname = astutils.unparse(node.func)[:-1]
+        fname = astutils.unparse(node.func)
         cost = call_cost(fname)
         if cost is None:
             warnings.warn(f'Unrecognized function "{fname}" in tasklet code; assuming it performs zero work.')
@@ -701,7 +701,7 @@ class DepthCounter(ast.NodeVisitor):
         return 1 + operand_depth
 
     def visit_Call(self, node):
-        fname = astutils.unparse(node.func)[:-1]
+        fname = astutils.unparse(node.func)
         cost = call_cost(fname)
         if cost is None:
             warnings.warn(f'Unrecognized function "{fname}" in tasklet code; assuming it performs zero work.')
