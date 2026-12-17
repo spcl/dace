@@ -223,6 +223,26 @@ def test_divisibility_relations_require_integer_symbols():
     assert not sdfg.symbol_repo.params.relations
 
 
+def test_a_shape_symbol_declaration_keeps_its_predicates():
+    """An extent built from a positive symbol object declares POSITIVE, a bare extent only gets the extent fact."""
+    sdfg = dace.SDFG("shape_declared_predicates")
+    with pytest.warns(UserWarning, match="not declared"):
+        sdfg.add_array("A", [dace.symbol("N", positive=True)], dace.float64)
+    assert sdfg.symbol_repo.params.predicates == {"N": POSITIVE}
+    assert set(sdfg.facts().relations) == {
+        relation(symbolic.RelationKind.LE, "0", "N"),
+        relation(symbolic.RelationKind.LT, "0", "N"),
+    }
+    with pytest.raises(symbolic.InconsistentAssumptionsError, match="POSITIVE"):
+        sdfg.add_symbol("N", dace.int32, predicates=frozenset({symbolic.Predicate.NEGATIVE}))
+
+    plain = dace.SDFG("shape_declared_plain")
+    with pytest.warns(UserWarning, match="not declared"):
+        plain.add_array("A", [dace.symbol("N")], dace.float64)
+    assert not plain.symbol_repo.params.predicates
+    assert list(plain.facts().relations) == [relation(symbolic.RelationKind.LE, "0", "N")]
+
+
 def test_a_scope_fact_names_only_symbols_visible_at_its_owner():
     """A sibling loop's iterator is not visible in the enclosing chain of another loop's scope."""
     sdfg = dace.SDFG("scope_fact_visibility")
@@ -351,6 +371,7 @@ if __name__ == "__main__":
     test_call_checks_declared_assumptions()
     test_init_refuses_values_that_break_declared_assumptions()
     test_divisibility_relations_require_integer_symbols()
+    test_a_shape_symbol_declaration_keeps_its_predicates()
     test_a_scope_fact_names_only_symbols_visible_at_its_owner()
     test_declared_loop_type_is_authoritative()
     test_declared_consume_type_is_authoritative()
