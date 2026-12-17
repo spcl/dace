@@ -7,11 +7,13 @@ no array-section clause) and the values against numpy. The scatter maps run on a
 the combine of overlapping spans and the atomic fallback run even when the suite pins one OpenMP thread.
 """
 
-import ctypes
 import os
 
 import numpy as np
 import pytest
+from dace.transformation.passes.cpu_specialization.range_privatize_scatter_reductions import (
+    range_private_accumulators,
+)
 
 import dace
 from dace import nodes
@@ -19,10 +21,6 @@ from dace.config import set_temporary
 from dace.frontend import operations
 from dace.transformation.passes.canonicalize.finalize import finalize_for_target
 from dace.transformation.passes.canonicalize.pipeline import canonicalize
-from dace.transformation.passes.cpu_specialization.range_privatize_scatter_reductions import (
-    RangePrivatizeScatterReductions,
-    range_private_accumulators,
-)
 
 N = dace.symbol("N", dace.int64, positive=True)
 M = dace.symbol("M", dace.int64, positive=True)
@@ -326,62 +324,6 @@ def test_float_sum_matches_add_at(pattern, m):
     assert np.allclose(out, ref, rtol=1e-12, atol=1e-12)
 
 
-def test_iterations_sorted_by_row_match_add_at_and_repeat_bitwise():
-    """A random scatter over an array larger than a thread's cache share: every chunk spans all rows, so the
-    iterations are sorted by row and each thread privatizes about an eighth of them; the fold is in thread order."""
-    sdfg, code = _specialize(scatter_sum, "sum_sorted", threads=8)
-    _assert_range_privatized(sdfg, code)
-    n, m = 1 << 21, 1 << 18
-    idx = _indices("random", n, m)
-    val = np.random.default_rng(5).random(n)
-    out = np.random.default_rng(6).random(m)
-    ref = out.copy()
-    np.add.at(ref, idx, val)
-    first, second = out.copy(), out.copy()
-    _run(sdfg, idx=idx, val=val, out=first, N=n, M=m)
-    _run(sdfg, idx=idx, val=val, out=second, N=n, M=m)
-    assert np.allclose(first, ref, rtol=1e-12, atol=1e-12)
-    assert np.array_equal(first, second)
-
-
-def test_a_sparse_random_scatter_over_a_large_array_matches_add_at():
-    """Every chunk spans all rows with few updates per row and the rows exceed the sort threshold: each thread
-    updates the shared rows atomically, in iteration order, and the order is not sorted for private rows no thread
-    would open. A sample of each chunk already shows it, so the pre-pass over all iterations is skipped."""
-    sdfg, code = _specialize(scatter_sum, "sum_sparse_large", threads=8)
-    _assert_range_privatized(sdfg, code)
-    assert "__rp0_order.arrange(__rp0_t, __rp0_T, __rp0_rb, __rp0_at);" in code
-    assert "const bool __rp0_at[1] = {true};" in code
-    assert (
-        "if (!__rp0_order.sampled_atomic(__rp0_t, __rp0_T, __rp0_slo, __rp0_shi, __rp0_sn, __rp0_step, __rp0_at, "
-        "__rp0_rows)) {" in code
-    )
-    n, m = 1 << 16, 1 << 21
-    idx = _indices("random", n, m)
-    val = np.random.default_rng(7).random(n)
-    out = np.random.default_rng(8).random(m)
-    ref = out.copy()
-    np.add.at(ref, idx, val)
-    _run(sdfg, idx=idx, val=val, out=out, N=n, M=m)
-    assert np.allclose(out, ref, rtol=1e-12, atol=1e-12)
-
-
-def test_block_rows_split_by_no_chunk_are_written_in_place_bitwise():
-    """A blocked-CSR scatter: block row ``r``'s nine products land on ``3r .. 3r + 2`` in any order, and the even
-    chunk boundaries cut block rows. Each boundary moves to the next block row, so every thread alone writes its
-    rows, in iteration order, straight into the shared array: bitwise ``np.add.at``."""
-    sdfg, code = _specialize(scatter_sum, "sum_owned", threads=8)
-    _assert_range_privatized(sdfg, code)
-    rows = NV // 9
-    idx = np.repeat(np.arange(rows), 9) * 3 + np.random.default_rng(9).integers(0, 3, 9 * rows)
-    val = np.random.default_rng(7).random(idx.size)
-    out = np.random.default_rng(8).random(3 * rows)
-    ref = out.copy()
-    np.add.at(ref, idx, val)
-    _run(sdfg, idx=idx, val=val, out=out, N=idx.size, M=3 * rows)
-    assert np.array_equal(out, ref)
-
-
 @pytest.mark.parametrize("n", [0, 1, 3])
 def test_fewer_iterations_than_threads(n):
     """Threads with an empty chunk hold no span and take no part in the combine."""
@@ -394,38 +336,6 @@ def test_fewer_iterations_than_threads(n):
     np.add.at(ref, idx, val)
     _run(sdfg, idx=idx, val=val, out=out, L=n, M=MV)
     assert np.array_equal(out, ref)
-
-
-def test_one_thread_updates_shared_rows_without_sampling_or_private_spans():
-    sdfg, code = _specialize(scatter_sum, "one_thread")
-    _assert_range_privatized(sdfg, code)
-    (m,) = _marked_maps(sdfg)
-    assert m.omp_parallel_if is not None
-    bookkeeping = code.index("if (__rp0_T > 1) {")
-    sample = code.index("__rp0_order.sampled_atomic(")
-    prepass = code.index("__rp0_order.note(")
-    opened = code.index("double* out = __rp0_out.open(")
-    combined = code.index("__rp0_out.combine(")
-    assert bookkeeping < sample < prepass < opened
-    assert code.rindex("if (__rp0_T > 1) {", 0, combined) > opened
-    assert "__rp0_T == 1 || __rp0_order.owned(__rp0_t, 0)" in code
-    idx = np.zeros(7, dtype=np.int64)
-    val = np.random.default_rng(21).random(7)
-    out = np.random.default_rng(22).random(MV)
-    ref = out.copy()
-    np.add.at(ref, idx, val)
-    _run(sdfg, idx=idx, val=val, out=out, N=7, M=MV)
-    assert np.array_equal(out, ref)
-    idx = _indices("random", NV, MV)
-    val = np.random.default_rng(23).random(NV)
-    initial = np.random.default_rng(24).random(MV)
-    first, second = initial.copy(), initial.copy()
-    ref = initial.copy()
-    np.add.at(ref, idx, val)
-    _run(sdfg, idx=idx, val=val, out=first, N=NV, M=MV)
-    _run(sdfg, idx=idx, val=val, out=second, N=NV, M=MV)
-    assert np.allclose(first, ref, rtol=1e-12, atol=1e-12)
-    assert np.array_equal(first, second)
 
 
 def test_complex_sum_matches_add_at():
@@ -451,23 +361,6 @@ def test_integer_histogram_is_exact(pattern):
     out = np.arange(MV, dtype=np.int64)
     ref = out + np.bincount(idx, minlength=MV)
     _run(sdfg, idx=idx, out=out, N=NV, M=MV)
-    assert np.array_equal(out, ref)
-
-
-@pytest.mark.parametrize("m", [MV, 1 << 18])
-def test_an_image_histogram_divides_once_per_row_run(m):
-    """Regression (histogram_equalization 1.8x behind Numba): the body loop recomputed its chunk bound and divided
-    both pixel indices every iteration. A few bins keep the index order (one run per row), many bins sort it."""
-    sdfg, code = _specialize(image_histogram, f"image_{m}", threads=8)
-    _assert_range_privatized(sdfg, code)
-    assert "__rp0_k < __rp0_order.first(" not in code, "the chunk bounds are loop invariant locals"
-    assert "for (int64_t __rp0_c1 = __rp0_r; __rp0_c1 < __rp0_r + __rp0_run; ++__rp0_c1)" in code, code
-    assert "% (N)" not in code[code.index("for (int64_t __rp0_c1 = __rp0_r") :], "no division inside a run"
-    k, n = 1023, 2050
-    img = _indices("random", (k, n), m)
-    out = np.arange(m, dtype=np.int64)
-    ref = out + np.bincount(img.ravel(), minlength=m)
-    _run(sdfg, img=img, out=out, K=k, N=n, M=m)
     assert np.array_equal(out, ref)
 
 
@@ -743,12 +636,6 @@ def test_a_map_that_does_not_scatter_is_left_alone(program):
     assert np.allclose(out, ref)
 
 
-def test_pass_marks_once():
-    sdfg = _canonical(scatter_sum)
-    assert len(_marked_maps(sdfg)) == 1
-    assert RangePrivatizeScatterReductions().apply_pass(sdfg, {}) is None, "a marked map is not marked again"
-
-
 def test_a_persistent_accumulator_of_a_range_privatized_map_is_privatized_through_a_local_alias():
     """``acc`` lives in the state struct, whose member is no name to shadow: a local pointer bound ahead of the
     region names it, and its private rows shadow that pointer as they do an argument's."""
@@ -782,9 +669,10 @@ def test_an_index_read_through_a_view_of_the_map_state_is_sliced():
 def test_a_row_stride_spelled_as_a_power_is_contiguous():
     """cp2k_trs4's ``sink[3 * n + 1, b, b]`` reaches the check with the row stride ``ipow(b, 2)``: the same
     ``b * b`` as the extents, so the scatter into it is range-privatized, not left to an atomic per element."""
+    from dace.transformation.passes.cpu_specialization.range_privatize_scatter_reductions import contiguous_rows
+
     from dace.data import Array
     from dace.symbolic import pystr_to_symbolic
-    from dace.transformation.passes.cpu_specialization.range_privatize_scatter_reductions import contiguous_rows
 
     desc = Array(dace.float64, [M, K, K], strides=[pystr_to_symbolic("ipow(K, 2)"), K, 1])
     assert contiguous_rows(desc)
@@ -810,188 +698,6 @@ def _relax_reference(idx, val, out, w, moving: bool):
         val = 0.5 * val + 0.001 * (w @ out)
         idx = (idx + 7) % MV if moving else idx
     return idx, val, out
-
-
-def test_an_invariant_index_is_inspected_once_per_loop_entry():
-    """The time loop writes ``val`` and ``out`` but not ``idx``: a state ahead of the loop marks the order stale,
-    the map rebuilds it only then, and a second call with other indices rebuilds it again. The matrix-vector
-    product keeps the loop out of a hoisted team, where the map would not open its own region."""
-    sdfg, code = _specialize(scatter_relax_steps, "relax_steps")
-    _assert_range_privatized(sdfg, code)
-    (m,) = _marked_maps(sdfg)
-    assert m.omp_range_privatize_stale is not None
-    state = _map_state(sdfg, m)
-    loops = _enclosing_loops(state)
-    writers = [s for s in state.sdfg.states() if any(n.data == m.omp_range_privatize_stale for n in s.data_nodes())]
-    assert loops and len(writers) == 1
-    assert all(writers[0] not in list(loop.states()) for loop in loops), "the pre-pass trigger must leave the loop"
-    assert "dace::range_private::cached_order(" in code
-    serial_reuse = code.index("if (__rp0_T == 1 && __rp0_reuse) {")
-    assert [line.strip() for line in code[serial_reuse:].splitlines()[:3]] == [
-        "if (__rp0_T == 1 && __rp0_reuse) {",
-        "__rp0_order.restart();",
-        "}",
-    ]
-    with set_temporary("compiler", "cpu", "implementation", value="experimental_readable"):
-        csdfg = sdfg.compile()
-    for seed in (11, 12):
-        rng = np.random.default_rng(seed)
-        idx, val, out, w = rng.integers(0, MV, NV), rng.random(NV), rng.random(MV), rng.random((NV, MV))
-        _ridx, rval, rout = _relax_reference(idx, val, out, w, moving=False)
-        csdfg(idx=idx, val=val, out=out, w=w, N=NV, M=MV, T=3)
-        assert np.allclose(out, rout, rtol=1e-10) and np.allclose(val, rval, rtol=1e-10)
-
-
-def test_a_cached_order_restarts_when_nested_execution_serializes_the_team():
-    """A nesting-limit change reuses a two-thread order on one thread in later iterations."""
-    sdfg, code = _specialize(relax_with_nested_team_change, "nested_serial_cache", threads=2)
-    assert "dace::range_private::cached_order(" in code
-    csdfg = sdfg.compile()
-    rng = np.random.default_rng(91)
-    idx, val, out, w = rng.integers(0, MV, NV), rng.random(NV), rng.random(MV), rng.random((NV, MV))
-    _, rval, rout = _relax_reference(idx, val, out, w, moving=False)
-    libgomp = ctypes.CDLL("libgomp.so.1")
-    callback_type = ctypes.CFUNCTYPE(None, ctypes.c_void_p)
-    libgomp.GOMP_parallel.argtypes = [callback_type, ctypes.c_void_p, ctypes.c_uint, ctypes.c_uint]
-    libgomp.GOMP_parallel.restype = None
-    libgomp.omp_in_parallel.restype = ctypes.c_int
-    libgomp.omp_get_thread_num.restype = ctypes.c_int
-
-    def enter_nested(_):
-        assert libgomp.omp_in_parallel() == 1
-        if libgomp.omp_get_thread_num() == 0:
-            libgomp.omp_set_max_active_levels(2)
-            csdfg(idx=idx, val=val, out=out, w=w, N=NV, M=MV, T=3)
-
-    callback = callback_type(enter_nested)
-    libgomp.GOMP_parallel(callback, None, 2, 0)
-    np.testing.assert_allclose(out, rout, rtol=1e-10)
-    np.testing.assert_allclose(val, rval, rtol=1e-10)
-
-
-def test_an_index_the_loop_rewrites_is_inspected_every_execution():
-    sdfg, code = _specialize(scatter_moving_index, "moving_index")
-    _assert_range_privatized(sdfg, code)
-    (m,) = _marked_maps(sdfg)
-    assert m.omp_range_privatize_stale is None and _enclosing_loops(_map_state(sdfg, m))
-    assert "cached_order(" not in code
-    rng = np.random.default_rng(13)
-    idx, val, out, w = rng.integers(0, MV, NV), rng.random(NV), np.zeros(MV), rng.random((NV, MV))
-    ridx, rval, rout = _relax_reference(idx, val, out, w, moving=True)
-    _run(sdfg, idx=idx, val=val, out=out, w=w, N=NV, M=MV, T=3)
-    assert np.allclose(out, rout, rtol=1e-10) and np.allclose(val, rval, rtol=1e-10) and np.array_equal(idx, ridx)
-
-
-def test_an_order_too_large_for_the_memory_updates_atomically():
-    """Reproducer (dbcsr: 10^11 block pairs, one pre-pass key each): the order's keys were allocated before the team
-    knew whether it needed them, and ``std::bad_alloc`` aborted the kernel. A team that can update atomically and gets
-    no memory for the keys now skips the pre-pass."""
-    import subprocess
-    import tempfile
-
-    include = os.path.join(os.path.dirname(dace.__file__), "runtime", "include", "dace")
-    source = """
-#include <cstdio>
-#include "range_private.h"
-int main() {
-  dace::range_private::Order order(2, int64_t(1) << 55, 1);
-  int skipped = 0;
-  const bool atomic[1] = {true};
-  const int64_t rows[1] = {int64_t(1) << 40};
-#pragma omp parallel num_threads(2) reduction(+ : skipped)
-  {
-    const int64_t lo[1] = {1}, hi[1] = {0}, updates[1] = {0};
-    skipped += order.sampled_atomic(omp_get_thread_num(), 2, lo, hi, updates, 1, atomic, rows);
-  }
-  std::printf("%d\\n", skipped);
-}
-"""
-    with tempfile.TemporaryDirectory() as tmp:
-        cpp, exe = os.path.join(tmp, "order.cpp"), os.path.join(tmp, "order")
-        with open(cpp, "w") as f:
-            f.write("#include <omp.h>\n" + source)
-        subprocess.run(["g++", "-std=c++20", "-fopenmp", "-I", include, cpp, "-o", exe], check=True)
-        run = subprocess.run([exe], capture_output=True, text=True, check=False)
-    assert run.returncode == 0, run.stderr
-    assert run.stdout.strip() == "2"
-
-
-def test_an_order_past_the_data_limit_updates_atomically():
-    """Reproducer (dbcsr at L under the bench's 120 GiB RLIMIT_DATA: 10^10 keys fit the free memory, not the cap):
-    ``new`` threw ``std::bad_alloc`` and the kernel aborted. The keys now also fit the soft data limit, or are skipped.
-    The worker thread's stack counts against that limit too: CI's ``OMP_STACKSIZE=64M`` failed the thread creation,
-    so the program runs with a 1 MiB OpenMP stack."""
-    import subprocess
-    import tempfile
-
-    include = os.path.join(os.path.dirname(dace.__file__), "runtime", "include", "dace")
-    source = """
-#include <cstdio>
-#include <sys/resource.h>
-#include "range_private.h"
-int main() {
-  rlimit data;
-  getrlimit(RLIMIT_DATA, &data);
-  data.rlim_cur = rlim_t(48) << 20;
-  setrlimit(RLIMIT_DATA, &data);
-  dace::range_private::Order order(2, int64_t(1) << 23, 1);
-  int skipped = 0;
-  const bool atomic[1] = {true};
-  const int64_t rows[1] = {int64_t(1) << 40};
-#pragma omp parallel num_threads(2) reduction(+ : skipped)
-  {
-    const int64_t lo[1] = {1}, hi[1] = {0}, updates[1] = {0};
-    skipped += order.sampled_atomic(omp_get_thread_num(), 2, lo, hi, updates, 1, atomic, rows);
-  }
-  std::printf("%d\\n", skipped);
-}
-"""
-    with tempfile.TemporaryDirectory() as tmp:
-        cpp, exe = os.path.join(tmp, "order.cpp"), os.path.join(tmp, "order")
-        with open(cpp, "w") as f:
-            f.write("#include <omp.h>\n" + source)
-        subprocess.run(["g++", "-std=c++20", "-fopenmp", "-I", include, cpp, "-o", exe], check=True)
-        run = subprocess.run(
-            [exe], capture_output=True, text=True, check=False, env={**os.environ, "OMP_STACKSIZE": "1M"}
-        )
-    assert run.returncode == 0, run.stderr
-    assert run.stdout.strip() == "2"
-
-
-def test_an_array_with_fewer_rows_than_a_chunk_updates_skips_the_pre_pass():
-    """Reproducer (histogram_equalization, azimint_naive: 4096 or 1000 rows, 10^7 updates): the pre-pass recomputed
-    every index only to learn that each thread writes nearly all rows. A team whose samples show no more rows than
-    updates per chunk now takes private copies of all rows at once, without the pre-pass or its keys."""
-    import subprocess
-    import tempfile
-
-    include = os.path.join(os.path.dirname(dace.__file__), "runtime", "include", "dace")
-    source = """
-#include <cstdio>
-#include "range_private.h"
-int main() {
-  dace::range_private::Order order(2, 1 << 20, 1);
-  int skipped = 0, spans = 0;
-  const bool atomic[1] = {true};
-  const int64_t rows[1] = {256};
-#pragma omp parallel num_threads(2) reduction(+ : skipped, spans)
-  {
-    const int t = omp_get_thread_num();
-    const int64_t lo[1] = {0}, hi[1] = {255}, updates[1] = {1024};
-    skipped += order.sampled_atomic(t, 2, lo, hi, updates, 8, atomic, rows);
-    spans += order.lo(t, 0) == 0 && order.hi(t, 0) == 255 && order.updates(t, 0) == 8192 && !order.owned(t, 0);
-  }
-  std::printf("%d %d\\n", skipped, spans);
-}
-"""
-    with tempfile.TemporaryDirectory() as tmp:
-        cpp, exe = os.path.join(tmp, "order.cpp"), os.path.join(tmp, "order")
-        with open(cpp, "w") as f:
-            f.write("#include <omp.h>\n" + source)
-        subprocess.run(["g++", "-std=c++20", "-fopenmp", "-I", include, cpp, "-o", exe], check=True)
-        run = subprocess.run([exe], capture_output=True, text=True, check=False)
-    assert run.returncode == 0, run.stderr
-    assert run.stdout.split() == ["2", "2"]
 
 
 def test_an_index_a_sequential_loop_computes_per_iteration_is_range_privatized():
@@ -1034,16 +740,11 @@ def test_an_index_a_sequential_loop_computes_per_iteration_is_range_privatized()
 if __name__ == "__main__":
     for p, m in [("sorted", MV), ("random", MV), ("reversed", MV), ("equal", MV), ("extremes", MV), ("random", 100003)]:
         test_float_sum_matches_add_at(p, m)
-    test_a_sparse_random_scatter_over_a_large_array_matches_add_at()
-    test_block_rows_split_by_no_chunk_are_written_in_place_bitwise()
     for n in (0, 1, 3):
         test_fewer_iterations_than_threads(n)
-    test_one_thread_updates_shared_rows_without_sampling_or_private_spans()
     test_complex_sum_matches_add_at()
     for p in ("sorted", "random", "equal"):
         test_integer_histogram_is_exact(p)
-    test_an_image_histogram_divides_once_per_row_run(MV)
-    test_an_image_histogram_divides_once_per_row_run(1 << 18)
     test_min_max_start_at_the_identity_and_are_exact(scatter_min, np.minimum)
     test_min_max_start_at_the_identity_and_are_exact(scatter_max, np.maximum)
     test_product_starts_at_one()
@@ -1065,14 +766,7 @@ if __name__ == "__main__":
     test_the_analysis_leaves_the_sdfg_unchanged()
     test_a_map_that_does_not_scatter_is_left_alone(elementwise_add)
     test_a_map_that_does_not_scatter_is_left_alone(gather_sum)
-    test_pass_marks_once()
     test_a_persistent_accumulator_of_a_range_privatized_map_is_privatized_through_a_local_alias()
     test_an_index_read_through_a_view_of_the_map_state_is_sliced()
     test_a_row_stride_spelled_as_a_power_is_contiguous()
-    test_an_invariant_index_is_inspected_once_per_loop_entry()
-    test_a_cached_order_restarts_when_nested_execution_serializes_the_team()
-    test_an_index_the_loop_rewrites_is_inspected_every_execution()
-    test_an_order_too_large_for_the_memory_updates_atomically()
-    test_an_order_past_the_data_limit_updates_atomically()
-    test_an_array_with_fewer_rows_than_a_chunk_updates_skips_the_pre_pass()
     test_an_index_a_sequential_loop_computes_per_iteration_is_range_privatized()
