@@ -923,8 +923,6 @@ class SDFG(ControlFlowRegion):
         result._parent = memo.get(id(self._parent))
         result._parent_sdfg = memo.get(id(self._parent_sdfg))
         result._parent_nsdfg_node = memo.get(id(self._parent_nsdfg_node))
-        # Copy SDFG list and transformation history
-        result._transformation_hist = copy.deepcopy(self._transformation_hist, memo)
         result._cfg_list = []
         if self._parent_sdfg is None:
             # Avoid import loops
@@ -934,6 +932,10 @@ class SDFG(ControlFlowRegion):
             fixed = FixNestedSDFGReferences().apply_pass(result, {})
             if fixed:
                 warnings.warn(f"Fixed {fixed} nested SDFG parent references during deep copy.")
+        # A history entry's subgraph view names live graph objects, some of which a later pass removed. Copy it with
+        # its own memo, seeded with this SDFG so the view's back-reference terminates on the live copy: a detached
+        # snapshot must not resolve a shared nested SDFG onto a state that is no longer in the tree.
+        result._transformation_hist = copy.deepcopy(self._transformation_hist, {id(self): result})
 
         return result
 
