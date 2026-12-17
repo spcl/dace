@@ -66,6 +66,7 @@ from dace.transformation import helpers
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation.dataflow.map_for_loop import MapToForLoop
 from dace.transformation.dataflow.tiling import MapTiling
+from dace.transformation.passes import contract_facts
 from dace.transformation.passes.analysis.loop_analysis import enclosing_loops
 from dace.transformation.passes.cpu_specialization.supply_num_threads import DTYPE as NUM_THREADS_DTYPE
 from dace.transformation.passes.loop_specialization import label_arms, version_block
@@ -286,7 +287,7 @@ class ChunkAntiDependence(ppl.Pass):
                 continue
             # With one read per iteration (``s116`` steps and reads four), the coordinate
             # distance and the seam width differ: one boundary iteration needs one old cell.
-            behind = not symbolic.provably_nonnegative(read_ahead, symbolic.contract_facts(read_ahead))
+            behind = not symbolic.provably_nonnegative(read_ahead, contract_facts.contract_facts(read_ahead))
             offset = 1 if step != 1 else (-read_ahead if behind else read_ahead)
             return snap_node, arr, me, lo, hi, step, offset, read_ahead, shift, copy_state, copy_edge
         return None
@@ -392,7 +393,7 @@ class ChunkAntiDependence(ppl.Pass):
         """A nonzero integer offset, or an expression with a provable sign, else None."""
         if as_basic(off).is_Integer:
             return int(off) if int(off) != 0 else None
-        facts = symbolic.contract_facts(off)
+        facts = contract_facts.contract_facts(off)
         if symbolic.provably_nonnegative(off, facts) or symbolic.provably_nonnegative(-as_expr(off), facts):
             return off
         return None
@@ -486,7 +487,7 @@ class ChunkAntiDependence(ppl.Pass):
             inner_slot, inner_base = slot, base
             if outer_entry is not None:
                 lo, hi, read_ahead, shift, step, chunk, iteration = chunk_info
-                behind = not symbolic.provably_nonnegative(read_ahead, symbolic.contract_facts(read_ahead))
+                behind = not symbolic.provably_nonnegative(read_ahead, contract_facts.contract_facts(read_ahead))
                 first = lo if behind else lo + read_ahead
                 chunk_id = symbolic.py_floor(symbolic.pystr_to_symbolic(iteration) - first, chunk)
                 if behind:
@@ -625,7 +626,7 @@ class ChunkAntiDependence(ppl.Pass):
         first_cell = last_iteration + shift + step
         last_cell = first_cell + offset - 1
         facts = seam.sdfg.facts()
-        runs = symbolic.provably_le(as_expr(lo), as_expr(hi), symbolic.contract_facts(as_expr(lo), as_expr(hi)))
+        runs = symbolic.provably_le(as_expr(lo), as_expr(hi), contract_facts.contract_facts(as_expr(lo), as_expr(hi)))
         in_bounds = symbolic.provably_le(0, first_cell, facts) and symbolic.provably_le(
             last_cell, as_expr(seam.sdfg.arrays[arr].shape[0]) - 1, facts
         )
@@ -727,7 +728,7 @@ class ChunkAntiDependence(ppl.Pass):
 
     def _rewrite(self, state: SDFGState, sdfg: SDFG, match: tuple) -> None:
         snap_node, arr, me, lo, hi, step, offset, read_ahead, shift, copy_state, copy_edge = match
-        if not symbolic.provably_nonnegative(read_ahead, symbolic.contract_facts(read_ahead)):
+        if not symbolic.provably_nonnegative(read_ahead, contract_facts.contract_facts(read_ahead)):
             self._rewrite_read_behind(state, sdfg, match)
             return
         snap = snap_node.data

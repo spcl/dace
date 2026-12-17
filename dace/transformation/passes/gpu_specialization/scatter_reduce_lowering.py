@@ -27,12 +27,12 @@ from dace.libraries.standard.nodes.sync import Sync, SyncScope
 from dace.sdfg import nodes
 from dace.sdfg.graph import MultiConnectorEdge
 from dace.sdfg.state import SDFGState
-from dace.transformation import helpers
 from dace.transformation.dataflow.gpu_grid_stride_tiling import GPUGridStridedTiling
 from dace.transformation.passes.analysis import block_private_scatter as bps
 from dace.transformation.passes.analysis import scatter_privatization
 from dace.transformation.passes.gpu_specialization.grid_stride_kernels import (
     as_int,
+    propagate_inside_scopes,
     strip_mined_pair,
     thread_block_child,
 )
@@ -381,7 +381,7 @@ def privatize_global(body: SDFG, targets: list[str]) -> tuple[SDFG, list[str]]:
         shape = KernelShape(state, tiled, lanes, shape.dims, True)
     buffers = [lower(shape, name, slices) for name in targets]
     if tiled is not None:
-        helpers.propagate_inside_scopes({state: [tiled]})
+        propagate_inside_scopes({state: [tiled]})
     return body, buffers
 
 

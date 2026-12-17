@@ -47,7 +47,7 @@ from dace.sdfg.state import (
 from dace.sdfg.symbol_repo import bound_names
 from dace.sdfg.type_inference import infer_expr_type
 from dace.sdfg.utils import data_in_edges
-from dace.symbolic import as_basic
+from dace.symbolic import Facts, as_basic, provably_nonnegative, simplify
 from dace.transformation import helpers
 from dace.transformation import transformation as xf
 from dace.transformation.dataflow.wcr_conversion import wcr_operator
@@ -65,6 +65,32 @@ def _align_itersym(expr, itersym):
     """Re-point symbols named like ``itersym`` at it."""
     repl = {s: itersym for s in expr.free_symbols if s.name == itersym.name and s is not itersym}
     return expr.subs(repl) if repl else expr
+
+
+def slabs_disjoint(stride: Any, begin: Any, end: Any, step: Any = 1, reach: Any = None) -> bool:
+    """Whether the range ``begin:end+1:step`` and its shifts by nonzero multiples of the integer ``stride`` provably
+    never share an element: the range fits in ``|stride|`` (each argument of a ``Min`` term of ``end`` bounds it),
+    or every shift, at most ``reach`` in the direction of ``stride``, is shorter than ``step`` and so falls between two
+    of its elements."""
+    clamps = [term for term in sp.Add.make_args(end) if isinstance(term, sp.Min)]
+    ends = [arg + end - clamps[0] for arg in clamps[0].args] if len(clamps) == 1 else [end]
+    if any(
+        provably_nonnegative(simplify(bound - last - 1 + begin), Facts.none())
+        for last in ends
+        for bound in (1, stride, -stride)
+    ):
+        return True
+    if reach is None:
+        return False
+    # The shifts run in the direction of ``stride`` (a loop's span has its step's sign); testing ``-reach`` as well
+    # passed every upward loop (``Q[k:5]`` under ``k < 4`` reaches 3 with step 1)
+    if provably_nonnegative(simplify(stride), Facts.none()):
+        shift = reach
+    elif provably_nonnegative(simplify(-stride), Facts.none()):
+        shift = -reach
+    else:
+        return False
+    return provably_nonnegative(simplify(step - 1 - shift), Facts.none())
 
 
 def _check_range(subset, a, itersym, b, step, span=None, memo: dict | None = None):
@@ -91,7 +117,7 @@ def _check_range(subset, a, itersym, b, step, span=None, memo: dict | None = Non
             continue
         if (abs(m[a]) >= 1) != True and not slope_covers_width(m[a] * step, rb, sp.sympify(re_)):
             continue
-        if span is not None and not symbolic.slabs_disjoint(
+        if span is not None and not slabs_disjoint(
             m[a] * step, rb, _align_itersym(sp.sympify(re_), itersym), rs, m[a] * span
         ):
             continue

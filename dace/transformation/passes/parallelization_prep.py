@@ -34,6 +34,7 @@ from dace.transformation.interstate.loop_peeling import LoopPeeling
 from dace.transformation.interstate.loop_to_map import loop_varying_symbols
 from dace.transformation.interstate.loop_unroll import LoopUnroll
 from dace.transformation.interstate.state_fusion_with_happens_before import StateFusionExtended
+from dace.transformation.passes import lift_trivial_if
 from dace.transformation.passes.analysis import loop_analysis
 from dace.transformation.passes.canonicalize.empty_state_elimination import EmptyStateElimination
 from dace.transformation.passes.canonicalize.normalization.substitute_iterator import replace_subset_expressions
@@ -522,7 +523,7 @@ class BestEffortLoopPeeling(ppl.Pass):
                         x = as_expr(symbolic.pystr_to_symbolic(ast.unparse(other))) + offset
                     else:
                         # Solve where a monotone guard crosses its bound.
-                        x = symbolic.guard_crossing(
+                        x = lift_trivial_if.guard_crossing(
                             ast.unparse(varying),
                             loop.loop_variable,
                             ast.unparse(other),

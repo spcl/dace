@@ -1,12 +1,34 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
 """Contains classes that implement the trivial-map-elimination transformation."""
 
+from collections.abc import Iterable
+
 import dace
 from dace.memlet import Memlet
 from dace.properties import Property, make_properties
-from dace.sdfg import nodes
+from dace.sdfg import SDFG, SDFGState, nodes
 from dace.sdfg import utils as sdutil
-from dace.transformation import helpers, transformation
+from dace.transformation import transformation
+
+
+def inline_freed_nested_sdfgs(sdfg: SDFG, freed: Iterable[nodes.NestedSDFG]) -> int:
+    """Inline freed nested SDFGs (single-state via InlineSDFG, else multistate where legal); returns count."""
+    from dace.transformation.interstate import InlineMultistateSDFG, InlineSDFG
+
+    inlined = 0
+    for node in freed:
+        # Multi-state inlining moves nodes after the nested SDFG into a new state; wrapper inlining moves into parent.
+        state = node.sdfg.parent
+        if not isinstance(state, SDFGState) or node not in state.nodes():
+            state = next((st for st in sdfg.states() if node in st.nodes()), None)
+        if state is None or state.entry_node(node) is not None:
+            continue
+        for inline in (InlineSDFG, InlineMultistateSDFG):
+            if inline.can_be_applied_to(state.sdfg, nested_sdfg=node):
+                inline.apply_to(state.sdfg, verify=False, nested_sdfg=node)
+                inlined += 1
+                break
+    return inlined
 
 
 @make_properties
@@ -125,7 +147,7 @@ class TrivialMapElimination(transformation.SingleStateTransformation):
         for src, dst in conflicts:
             if not graph.edges_between(src, dst):
                 graph.add_order(src, dst)
-        helpers.inline_freed_nested_sdfgs(sdfg, freed)
+        inline_freed_nested_sdfgs(sdfg, freed)
 
     @staticmethod
     def ordering_pairs(graph, map_entry, map_exit):

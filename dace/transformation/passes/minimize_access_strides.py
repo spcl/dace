@@ -77,6 +77,7 @@ from dace.transformation import pass_pipeline as ppl
 from dace.transformation import transformation
 from dace.transformation.dataflow.map_expansion import MapExpansion
 from dace.transformation.dataflow.map_interchange import MapInterchange
+from dace.transformation.passes import contract_facts
 from dace.transformation.passes.analysis import loop_analysis
 from dace.transformation.passes.parallelization.parallelize_loops import ProbeSession, loop_parallelizes
 
@@ -219,7 +220,7 @@ def stride_difference_sign(a, b) -> int:
         return 0
     if as_basic(diff).is_number:
         return -1 if diff < 0 else 1
-    extents = symbolic.contract_facts(
+    extents = contract_facts.contract_facts(
         as_basic(diff), positive=frozenset(sym.name for sym in as_basic(diff).free_symbols)
     )
     # Non-STRICT: ``1`` vs ``LEN_2D`` orders, though the two coincide at ``LEN_2D == 1``. Both orders proven make the

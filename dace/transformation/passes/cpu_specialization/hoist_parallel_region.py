@@ -139,6 +139,7 @@ from dace.symbolic import as_basic
 from dace.transformation import helpers as xfh
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation.interstate import InlineSDFG
+from dace.transformation.interstate.loop_peeling import propagate_memlets_of_states
 from dace.transformation.interstate.move_loop_into_map import wrap_code_node_in_unit_map
 from dace.transformation.passes.analysis.loop_analysis import enclosing_loops, get_loop_stride
 from dace.transformation.passes.cpu_specialization.decide_cpu_parallel_axes import small_count, without_sequential_note
@@ -575,7 +576,7 @@ def unfold_maps_over_teams(loop: LoopRegion) -> bool:
     if not unfold_small_maps(loop, None, loop.sdfg.facts()):
         return False
     # The checks that follow read the loop's memlets, and only the loop changed
-    xfh.propagate_memlets_of_states(loop.states())
+    propagate_memlets_of_states(loop.states())
     return True
 
 

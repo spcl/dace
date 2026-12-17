@@ -4,12 +4,13 @@ from typing import Any
 
 import sympy
 
-from dace import properties, symbolic
+from dace import properties
 from dace import sdfg as sd
 from dace.sdfg.sdfg import SDFG
 from dace.sdfg.state import ConditionalBlock, ContinueBlock, ControlFlowRegion, LoopRegion, SDFGState
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation import transformation
+from dace.transformation.interstate import move_loop_invariant_if_up
 from dace.transformation.passes.analysis import loop_analysis
 
 
@@ -80,7 +81,7 @@ def drop_zero_trip_guard(guard: ConditionalBlock) -> None:
     step = loop_analysis.get_loop_stride(loop)
     if start is None or end is None or step is None or not (sympy.sympify(step).is_number and step > 0):
         return
-    if symbolic.guards_equal(cond.as_string, f"not (({end}) < ({start}))"):
+    if move_loop_invariant_if_up.guards_equal(cond.as_string, f"not (({end}) < ({start}))"):
         splice_guard(region, guard, take=True)
 
 

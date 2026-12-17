@@ -14,6 +14,16 @@ from dace import SDFG, ControlFlowRegion, symbolic
 from dace.properties import CodeBlock
 from dace.sdfg.sdfg import ConditionalBlock, forget_all_facts, memoize_facts
 from dace.sdfg.state import BreakBlock, ContinueBlock, ReturnBlock, SymbolResolver
+from dace.symbolic import (
+    Facts,
+    SymbolicType,
+    int_ceil,
+    int_floor,
+    int_sqrt,
+    integral_quotient,
+    provably_nonnegative,
+    pystr_to_symbolic,
+)
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation import transformation
 from dace.transformation.helpers import move_branch_cfg_up_discard_conditions
@@ -131,6 +141,51 @@ def relaxed_bounds(bound, clamp: type) -> list:
     """
     clamps = [c for c in bound.atoms(clamp) if not (bound - c).has(c)]
     return [bound, *(bound.subs(c, argument) for c in clamps for argument in c.args)]
+
+
+def guard_crossing(
+    expr: SymbolicType | str, var: str, bound: SymbolicType | str, strict: bool, facts: Facts
+) -> SymbolicType | None:
+    """First integer ``var`` where an increasing ``expr`` crosses ``bound``, or ``None`` for other shapes."""
+    difference = sympy.expand(pystr_to_symbolic(expr) - pystr_to_symbolic(bound))
+    symbol = next((s for s in difference.free_symbols if str(s) == var), None)
+    if symbol is None or not difference.is_polynomial(symbol):
+        return None
+    poly = sympy.Poly(difference, symbol)
+    coeffs = poly.all_coeffs()
+    if poly.degree() == 1 and coeffs[0].is_number and coeffs[0] > 0:
+        numerator, denominator = sympy.fraction(sympy.together(-coeffs[1] / coeffs[0]))
+        if not (denominator.is_integer and denominator.is_number and denominator > 0):
+            return None
+        # The runtime rounds like C division, which is the ceiling / floor only for a nonnegative numerator. A shifted
+        # guard (``(i + 1) * 4 < N``, an origin-normalized loop) has ``N - 4``: round ``N - 4 + 4k`` and take ``k`` back.
+        constant = numerator.as_coeff_Add()[0]
+        lift = int_ceil_number(-constant, denominator) if constant.is_integer and constant < 0 else 0
+        if not provably_nonnegative(numerator + lift * denominator, facts):
+            return None
+        shifted = numerator + lift * denominator
+        crossing = int_ceil(shifted, denominator) if strict else int_floor(shifted, denominator) + 1
+        return crossing - lift
+    if (
+        poly.degree() == 2
+        and coeffs[0] == 1
+        and coeffs[1].is_integer
+        and coeffs[1].is_number
+        and coeffs[1] % 2 == 0
+        and coeffs[1] >= 0
+    ):
+        # ``(var + s)**2 + d``, increasing for ``var >= 0``: ``var + s`` crosses where ``var**2 + d`` would
+        shift = coeffs[1] / 2
+        square = shift**2 - coeffs[2]
+        if not integral_quotient(square):
+            return None
+        return (int_sqrt(square - 1) + 1 if strict else int_sqrt(square) + 1) - shift
+    return None
+
+
+def int_ceil_number(numerator: sympy.Integer, denominator: sympy.Integer) -> int:
+    """``ceil(numerator / denominator)`` of two numbers, ``denominator > 0``."""
+    return -((-int(numerator)) // int(denominator))
 
 
 @transformation.explicit_cf_compatible
@@ -349,7 +404,7 @@ class LiftTrivialIf(ppl.Pass):
                     ivar_to_range[ivar][0], cfb.sdfg.facts()
                 ):
                     return "unknown"
-                c = symbolic.guard_crossing(
+                c = guard_crossing(
                     ast.unparse(varying), ivar, c, strict=opname in ("Lt", "GtE"), facts=SymbolResolver().facts_at(cfb)
                 )
                 if c is None:

@@ -29,6 +29,7 @@ import dace
 from dace import symbolic
 from dace.sdfg import nodes as nd
 from dace.sdfg.state import ConditionalBlock, LoopRegion
+from dace.transformation.passes import contract_facts
 from dace.transformation.passes.canonicalize.finalize import finalize_for_target
 from dace.transformation.passes.canonicalize.idiom_recognition.lift_scans import (
     admissible_scan_stride,
@@ -62,7 +63,7 @@ def test_int_floor_stride_is_proven_nonpositive():
     stride = -symbolic.py_floor(n, 2)
 
     # Canonicalization's contract makes ``LEN_1D`` nonnegative: a nonnegative dividend over a positive divisor.
-    facts = symbolic.contract_facts(n)
+    facts = contract_facts.contract_facts(n)
     assert provably_nonpositive_stride(stride, facts)
     assert admissible_scan_stride(stride, facts) is None
 
@@ -74,14 +75,14 @@ def test_unknown_sign_stride_still_admitted():
     ``K`` may be ``0`` at runtime, so its sign is NOT provable and the guard MUST stay.
     """
     k = symbolic.symbol("K", dtype=dace.int64, nonnegative=True)
-    facts = symbolic.contract_facts(k)
+    facts = contract_facts.contract_facts(k)
     assert not provably_nonpositive_stride(k, facts)
     assert admissible_scan_stride(k, facts) is k
 
     # A positive-but-not-provably-so floor stride is likewise still admitted (only PROVABLE
     # nonpositivity refuses).
     n = symbolic.symbol("LEN_1D", dtype=dace.int64, nonnegative=True)
-    assert not provably_nonpositive_stride(symbolic.py_floor(n, 2), symbolic.contract_facts(n))
+    assert not provably_nonpositive_stride(symbolic.py_floor(n, 2), contract_facts.contract_facts(n))
 
 
 # Reproducer: Fix five canonicalization miscompiles and close guarded-parallel fallbacks (ce6403bce4)

@@ -21,7 +21,7 @@ from dace.sdfg.replace import replace_in_codeblock
 from dace.sdfg.state import LoopRegion, is_read, is_written
 from dace.sdfg.symbol_repo import move_scopes
 from dace.transformation import helpers, transformation
-from dace.transformation.interstate.multistate_inline import disambiguate_code_connectors
+from dace.transformation.interstate.multistate_inline import disambiguate_code_connectors, holds_constant
 from dace.utils import find_new_name
 
 
@@ -876,7 +876,7 @@ class InlineSDFG(transformation.SingleStateTransformation):
         renamed_constants: dict[str, str] = {}
         for cstname, (csttype, cstval) in nsdfg.constants_prop.items():
             # The parent's own constant of the same name, type and value is this one: nesting copied it down
-            if cstname not in transients and helpers.holds_constant(sdfg, cstname, csttype, cstval):
+            if cstname not in transients and holds_constant(sdfg, cstname, csttype, cstval):
                 continue
             if not sdfg.is_name_free(cstname):
                 if cstname in transients:

@@ -18,7 +18,7 @@ from collections.abc import Iterable, Mapping, Sequence
 import islpy as isl
 import sympy
 
-from dace.symbolic import SymbolicLike, as_expr, coeff_of, free_symbols, int_ceil, py_floor, simplified
+from dace.symbolic import SymbolicLike, as_expr, free_symbols, int_ceil, py_floor, simplified
 
 
 def safe_name(prefix: str, index: int) -> str:
@@ -174,6 +174,14 @@ def collect_basic_sets(s: isl.Set) -> list[isl.BasicSet]:
     out: list[isl.BasicSet] = []
     s.foreach_basic_set(lambda b: out.append(b))
     return out
+
+
+def coeff_of(expr: sympy.Expr, symbol: sympy.Expr, power: int = 1) -> sympy.Expr:
+    """``expr.coeff(symbol, power)`` narrowed from sympy's ``Expr | None`` (it returns ``0`` for no match)."""
+    coeff = expr.coeff(symbol, power)
+    if coeff is None:
+        raise TypeError(f"{expr} has no coefficient for {symbol}**{power}")
+    return coeff
 
 
 def classify_dim(e: sympy.Expr, dsym: sympy.Expr) -> tuple[list[sympy.Expr], list[sympy.Expr], bool]:

@@ -43,7 +43,7 @@ from dace.sdfg import nodes
 from dace.sdfg.state import SymbolResolver
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation.dataflow.map_collapse import MapCollapse
-from dace.transformation.helpers import isolate_small_map_axes, redirect_edge, small_map_axes
+from dace.transformation.helpers import extract_map_dims, redirect_edge, small_map_axes
 from dace.transformation.passes.minimize_access_strides import access_begins
 
 #: The lanes of one warp
@@ -207,6 +207,34 @@ def sink_node(state: SDFGState, node: nodes.Node, ends: tuple[nodes.Node, ...], 
     # The sunk node may have been the inner map's only link to the outer one: keep the inner map in its scope
     if not state.edges_between(outer, inner):
         state.add_nedge(outer, inner, Memlet())
+
+
+def isolate_small_map_axes(
+    state: SDFGState, map_entry: nodes.MapEntry, resolver: SymbolResolver | None = None
+) -> nodes.MapEntry | None:
+    """Move SMALL axes of ``map_entry`` into an inner map, returning remaining entry or ``None``."""
+    resolver = resolver or SymbolResolver()
+    small = small_map_axes(state, map_entry, resolver)
+    if all(small):
+        children = {edge.dst for edge in state.out_edges(map_entry)}
+        if len(children) != 1:
+            return None
+        inner = next(iter(children))
+        if not isinstance(inner, nodes.MapEntry) or all(small_map_axes(state, inner, resolver)):
+            return None
+        # Permissive: nested map takes outer schedule; inner range still cannot read outer params.
+        if not MapCollapse.can_be_applied_to(
+            state.sdfg, outer_map_entry=map_entry, inner_map_entry=inner, permissive=True
+        ):
+            return None
+        map_entry, collapsed = MapCollapse.apply_to(
+            state.sdfg, outer_map_entry=map_entry, inner_map_entry=inner, permissive=True, save=False
+        )
+        small = small_map_axes(state, map_entry, resolver)
+    if all(small) or not any(small):
+        return None
+    outer, extracted_dims = extract_map_dims(state.sdfg, map_entry, [dim for dim, is_small in enumerate(small) if not is_small])
+    return outer
 
 
 @properties.make_properties

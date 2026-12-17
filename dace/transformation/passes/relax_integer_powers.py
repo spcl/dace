@@ -25,6 +25,7 @@ from dace.sdfg.state import ConditionalBlock, ControlFlowRegion, LoopRegion, SDF
 from dace.symbolic import ipow
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation import transformation
+from dace.transformation.passes import parse_or_none
 
 #: The facts at the expression being relaxed, derived only when it holds a power.
 FactsOf = Callable[[], symbolic.Facts]
@@ -61,7 +62,7 @@ class PowToIpow(ast.NodeTransformer):
         self.generic_visit(node)
         if not isinstance(node.op, ast.Pow):
             return node
-        exp = symbolic.parse_or_none(astutils.unparse(node.right))
+        exp = parse_or_none.parse_or_none(astutils.unparse(node.right))
         if not isinstance(exp, sympy.Basic):  # a non-symbolic exponent stays a power
             return node
         result = relaxed_exponent(exp, self.facts_of())

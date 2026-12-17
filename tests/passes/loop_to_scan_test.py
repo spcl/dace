@@ -10,6 +10,7 @@ import pytest
 import dace
 from dace.libraries.standard.nodes.scan import Scan, ScanOp, in_connector, init_connector, out_connector
 from dace.sdfg.state import ConditionalBlock, LoopRegion
+from dace.transformation.passes import contract_facts
 from dace.transformation.passes.canonicalize.idiom_recognition.lift_preprocess import LiftPreprocess
 from dace.transformation.passes.canonicalize.idiom_recognition.lift_scans import LiftScans
 from dace.transformation.passes.canonicalize.pipeline import canonicalize
@@ -3019,7 +3020,7 @@ def test_a_read_ahead_is_refused_rather_than_guarded():
 
     N, M, K = (symbolic.symbol(s) for s in ("N", "M", "K"))
     # Canonicalization's contract, as the facts at the loop carry it
-    facts = symbolic.contract_facts(N, M, K)
+    facts = contract_facts.contract_facts(N, M, K)
     for distance in (-symbolic.py_floor(N, 2), -symbolic.py_floor(N, M), -N, -K, 0, -1):
         assert carry_distance_kind(distance, facts) is None, f"{distance} is not a carry, but was not refused"
 

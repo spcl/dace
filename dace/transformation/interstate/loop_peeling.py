@@ -3,20 +3,35 @@
 
 import ast
 import copy
+from collections.abc import Iterable
 
 import sympy as sp
+from ordered_set import OrderedSet
 
+from dace import SDFG, symbolic
 from dace import sdfg as sd
-from dace import symbolic
 from dace.frontend.python.astutils import ASTFindReplace
 from dace.properties import CodeBlock, Property, make_properties
+from dace.sdfg import propagation
 from dace.sdfg.nodes import NestedSDFG
-from dace.sdfg.state import ConditionalBlock, ControlFlowBlock, ControlFlowRegion, LoopRegion, SDFGState
+from dace.sdfg.state import ConditionalBlock, ControlFlowBlock, ControlFlowRegion, LoopRegion, SDFGState, SymbolResolver
 from dace.symbolic import pystr_to_symbolic
-from dace.transformation.helpers import propagate_memlets_of_states
 from dace.transformation.interstate.loop_unroll import LoopUnroll
 from dace.transformation.passes.analysis import loop_analysis
 from dace.transformation.transformation import explicit_cf_compatible
+
+
+def propagate_memlets_of_states(states: Iterable[SDFGState]) -> None:
+    """Propagate memlets in ``states`` only, then the state annotations of their SDFGs: what ``propagate_memlets_sdfg``
+    of those SDFGs changes after a rewrite confined to these states (and their control flow)."""
+    symbols = SymbolResolver()
+    owners: OrderedSet[SDFG] = OrderedSet()
+    for state in states:
+        propagation.propagate_memlets_state(state.sdfg, state, symbols)
+        owners.add(state.sdfg)
+    for owner in owners:
+        propagation.reset_state_annotations(owner)
+        propagation.propagate_states(owner)
 
 
 @make_properties

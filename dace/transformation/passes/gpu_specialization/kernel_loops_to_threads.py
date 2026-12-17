@@ -23,7 +23,7 @@ are its own, this pass makes them so and gives the loop to the threads::
    iterations still depend on each other, and the kernel is left as it was.
 3. The body is inlined and the map collapsed into the kernel, its parameters ordered by stride (the most contiguous
    innermost, the thread axis), and the ``SMALL`` axes moved into a loop inside each thread
-   (:func:`~dace.transformation.helpers.isolate_small_map_axes`).
+   (:func:`~dace.transformation.passes.gpu_specialization.contiguous_axis_to_threads.isolate_small_map_axes`).
 
 The kernel launch count stays one; nothing turns device work into host work.
 """
@@ -37,8 +37,9 @@ from dace.sdfg.state import LoopRegion, SymbolResolver
 from dace.transformation import helpers as xfh
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation.dataflow.map_collapse import MapCollapse
-from dace.transformation.helpers import isolate_small_map_axes, permute_map
+from dace.transformation.helpers import permute_map
 from dace.transformation.interstate.sdfg_nesting import InlineSDFG
+from dace.transformation.passes.gpu_specialization.contiguous_axis_to_threads import isolate_small_map_axes
 from dace.transformation.passes.minimize_access_strides import min_stride_order
 from dace.transformation.passes.parallelization.parallelize_loops import loop_parallelizes, parallelize_loop
 

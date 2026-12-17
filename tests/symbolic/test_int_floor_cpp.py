@@ -14,6 +14,7 @@ import sympy
 import dace
 from dace import symbolic
 from dace.symbolic import symstr
+from dace.transformation.passes import contract_facts
 
 N = dace.symbol("N")
 P = dace.symbol("P", dace.int64, positive=True)
@@ -41,7 +42,7 @@ def test_floor_division_of_nonnegative_symbols_prints_division():
     expr = symbolic.pystr_to_symbolic(symstr(nonnegative // 2))
     assert expr.func is symbolic.py_floor
     assert symstr(expr, cpp_mode=True) == "(py_floor(K, 2))"
-    with symbolic.printing_facts(lambda: symbolic.contract_facts(nonnegative)):
+    with symbolic.printing_facts(lambda: contract_facts.contract_facts(nonnegative)):
         assert symstr(expr, cpp_mode=True) == "(((K) / (2)))"
     assert symbolic.py_floor(-sympy.Symbol("S", nonnegative=True, integer=True), -2).func is symbolic.int_floor
 
@@ -116,7 +117,7 @@ def test_frontend_divides_in_c_only_for_a_positive_symbol():
     """The facts at the generated code prove ``P`` positive, where #2807 reads the SymPy assumption on ``P``."""
     code = floor_indexed_by_sign.to_sdfg().generate_code()[0].clean_code
     assert "py_floor(N, 4)" in code
-    with symbolic.printing_facts(lambda: symbolic.contract_facts(P)):
+    with symbolic.printing_facts(lambda: contract_facts.contract_facts(P)):
         assert symstr(P // 4, cpp_mode=True) == "(((P) / (4)))"
         assert symstr(N // 4 + 4, cpp_mode=True) == "(py_floor(N, 4) + 4)"
 

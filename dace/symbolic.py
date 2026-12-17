@@ -10,7 +10,6 @@ import types
 import weakref
 from collections import Counter
 from collections.abc import Callable, Iterable, Mapping, Sequence
-from collections.abc import Set as AbstractSet
 from functools import cache, lru_cache
 from typing import (
     TYPE_CHECKING,
@@ -1952,18 +1951,6 @@ def relax_ipow(expr: SymbolicType) -> SymbolicType:
     if not isinstance(expr, sympy.Basic):
         return expr
     return expr.rewrite(sympy.Pow)
-
-
-#: What :func:`pystr_to_symbolic` raises on text that is no expression SymPy reads (tasklet code, a chained comparison)
-PARSE_ERRORS = (sympy.SympifyError, SyntaxError, TypeError, NotImplementedError)
-
-
-def parse_or_none(text: str) -> sympy.Basic | None:
-    """``text`` as SymPy, or ``None`` when it is not an expression SymPy reads (:data:`PARSE_ERRORS`)."""
-    try:
-        return pystr_to_symbolic(text)
-    except PARSE_ERRORS:
-        return None
 
 
 def relax_int_floor(expr: SymbolicType) -> SymbolicType:
@@ -3927,51 +3914,6 @@ def has_rounding(expr) -> bool:
     return bool(expr.atoms(*ROUNDING_FUNCTIONS))
 
 
-def guard_crossing(
-    expr: SymbolicType | str, var: str, bound: SymbolicType | str, strict: bool, facts: Facts
-) -> SymbolicType | None:
-    """First integer ``var`` where an increasing ``expr`` crosses ``bound``, or ``None`` for other shapes."""
-    difference = sympy.expand(pystr_to_symbolic(expr) - pystr_to_symbolic(bound))
-    symbol = next((s for s in difference.free_symbols if str(s) == var), None)
-    if symbol is None or not difference.is_polynomial(symbol):
-        return None
-    poly = sympy.Poly(difference, symbol)
-    coeffs = poly.all_coeffs()
-    if poly.degree() == 1 and coeffs[0].is_number and coeffs[0] > 0:
-        numerator, denominator = sympy.fraction(sympy.together(-coeffs[1] / coeffs[0]))
-        if not (denominator.is_integer and denominator.is_number and denominator > 0):
-            return None
-        # The runtime rounds like C division, which is the ceiling / floor only for a nonnegative numerator. A shifted
-        # guard (``(i + 1) * 4 < N``, an origin-normalized loop) has ``N - 4``: round ``N - 4 + 4k`` and take ``k`` back.
-        constant = numerator.as_coeff_Add()[0]
-        lift = int_ceil_number(-constant, denominator) if constant.is_integer and constant < 0 else 0
-        if not provably_nonnegative(numerator + lift * denominator, facts):
-            return None
-        shifted = numerator + lift * denominator
-        crossing = int_ceil(shifted, denominator) if strict else int_floor(shifted, denominator) + 1
-        return crossing - lift
-    if (
-        poly.degree() == 2
-        and coeffs[0] == 1
-        and coeffs[1].is_integer
-        and coeffs[1].is_number
-        and coeffs[1] % 2 == 0
-        and coeffs[1] >= 0
-    ):
-        # ``(var + s)**2 + d``, increasing for ``var >= 0``: ``var + s`` crosses where ``var**2 + d`` would
-        shift = coeffs[1] / 2
-        square = shift**2 - coeffs[2]
-        if not integral_quotient(square):
-            return None
-        return (int_sqrt(square - 1) + 1 if strict else int_sqrt(square) + 1) - shift
-    return None
-
-
-def int_ceil_number(numerator: sympy.Integer, denominator: sympy.Integer) -> int:
-    """``ceil(numerator / denominator)`` of two numbers, ``denominator > 0``."""
-    return -((-int(numerator)) // int(denominator))
-
-
 #: The facts at the code being printed, for the C++ printer to prove what SymPy's assumptions cannot (a registry symbol
 #: is a bare name). The code generator sets it around each node it generates; see :func:`printing_facts`.
 _printing_facts: "contextvars.ContextVar[Callable[[], Facts] | None]" = contextvars.ContextVar(
@@ -5315,29 +5257,6 @@ def free_symbol_like(expr: Any, sym: Any) -> sympy.Symbol | None:
     return matches[0] if len(matches) == 1 else min(matches, key=structural_repr)
 
 
-def contract_facts(*exprs: Any, positive: AbstractSet[str] = frozenset()) -> Facts:
-    """Canonicalization's standing contract, stated as facts: every free symbol of ``exprs`` is a nonnegative integer
-    (``positive`` names a positive one). For a caller with no SDFG in reach; a caller that has one asks its facts
-    (``sdfg.facts()``, ``SymbolResolver().facts_at(...)``) instead, which is where this contract is meant to end up."""
-    names = sorted(
-        {
-            str(sym)
-            for expr in exprs
-            if isinstance(expr, sympy.Basic)
-            for sym in expr.free_symbols
-            if isinstance(sym, sympy.Symbol) and not isinstance(sym, UndefinedSymbol)
-        }
-        | set(positive)
-    )
-    return Facts(
-        [
-            predicate_relation(Predicate.POSITIVE if name in positive else Predicate.NONNEGATIVE, symbol(name))
-            for name in names
-        ],
-        frozenset(names),
-    )
-
-
 def tile_extent(max_elem: Any, min_elem: Any) -> Any:
     """Extent of the range ``[min_elem, max_elem]``; a ``Min``-bounded tile yields its static width."""
     if isinstance(max_elem, sympy.Min):
@@ -5346,32 +5265,6 @@ def tile_extent(max_elem: Any, min_elem: Any) -> Any:
             if diff.is_Integer and diff >= 0:
                 return diff + 1
     return max_elem + 1 - min_elem
-
-
-def slabs_disjoint(stride: Any, begin: Any, end: Any, step: Any = 1, reach: Any = None) -> bool:
-    """Whether the range ``begin:end+1:step`` and its shifts by nonzero multiples of the integer ``stride`` provably
-    never share an element: the range fits in ``|stride|`` (each argument of a ``Min`` term of ``end`` bounds it),
-    or every shift, at most ``reach`` in the direction of ``stride``, is shorter than ``step`` and so falls between two
-    of its elements."""
-    clamps = [term for term in sympy.Add.make_args(end) if isinstance(term, sympy.Min)]
-    ends = [arg + end - clamps[0] for arg in clamps[0].args] if len(clamps) == 1 else [end]
-    if any(
-        provably_nonnegative(simplify(bound - last - 1 + begin), Facts.none())
-        for last in ends
-        for bound in (1, stride, -stride)
-    ):
-        return True
-    if reach is None:
-        return False
-    # The shifts run in the direction of ``stride`` (a loop's span has its step's sign); testing ``-reach`` as well
-    # passed every upward loop (``Q[k:5]`` under ``k < 4`` reaches 3 with step 1)
-    if provably_nonnegative(simplify(stride), Facts.none()):
-        shift = reach
-    elif provably_nonnegative(simplify(-stride), Facts.none()):
-        shift = -reach
-    else:
-        return False
-    return provably_nonnegative(simplify(step - 1 - shift), Facts.none())
 
 
 def affine_coefficients(expr: Any, sym: Any) -> tuple[Any, Any] | None:
@@ -5537,25 +5430,6 @@ def equal(a: SymbolicType, b: SymbolicType, is_length: bool = True) -> bool | No
     return ask_equal(*args, is_length)
 
 
-def guards_equal(first: str, second: str) -> bool:
-    """Whether two branch guards are provably the same predicate (``C > 0`` and ``0 < C`` too). ``False`` when
-    unknown or unparsable."""
-    try:
-        a, b = pystr_to_symbolic(first), pystr_to_symbolic(second)
-        return bool(a == b) or simplify(sympy.Equivalent(a, b)) == sympy.true
-    except Exception:  # noqa: BLE001 -- an unparsable guard is simply not provably equal
-        return False
-
-
-def guards_opposite(first: str, second: str) -> bool:
-    """Whether ``second`` is provably the negation of ``first``. ``False`` when unknown or unparsable."""
-    try:
-        a, b = pystr_to_symbolic(first), pystr_to_symbolic(second)
-        return simplify(sympy.Equivalent(sympy.Not(a), b)) == sympy.true
-    except Exception:  # noqa: BLE001 -- an unparsable guard is simply not provably opposite
-        return False
-
-
 @lru_cache(maxsize=16384, typed=True)
 def ask_equal(a: SymbolicType, b: SymbolicType, is_length: bool) -> bool | None:
     """Cached assumption-solver verdict for ``a == b`` used by :func:`equal`."""
@@ -5621,11 +5495,3 @@ def symbols_in_code(code: str, potential_symbols: set[str] = None, symbols_to_ig
     if symbols_to_ignore is None:
         return tokens
     return tokens - symbols_to_ignore
-
-
-def coeff_of(expr: sympy.Expr, symbol: sympy.Expr, power: int = 1) -> sympy.Expr:
-    """``expr.coeff(symbol, power)`` narrowed from sympy's ``Expr | None`` (it returns ``0`` for no match)."""
-    coeff = expr.coeff(symbol, power)
-    if coeff is None:
-        raise TypeError(f"{expr} has no coefficient for {symbol}**{power}")
-    return coeff

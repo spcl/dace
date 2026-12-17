@@ -7,9 +7,7 @@ import itertools
 import warnings
 from collections.abc import Collection, Iterable
 from collections.abc import Set as AbstractSet
-from typing import Any
 
-import numpy as np
 from ordered_set import OrderedSet
 
 import dace
@@ -18,7 +16,7 @@ from dace import data, dtypes, symbolic, typeclass
 from dace.graphlib import MultiDiGraph
 from dace.memlet import Memlet
 from dace.properties import CodeBlock
-from dace.sdfg import SDFG, InterstateEdge, SDFGState, graph, nodes, propagation, utils
+from dace.sdfg import SDFG, InterstateEdge, SDFGState, graph, nodes, utils
 from dace.sdfg.graph import Edge, MultiConnectorEdge, SubgraphView
 from dace.sdfg.scope import ScopeSubgraphView, ScopeTree
 from dace.sdfg.state import (
@@ -40,17 +38,6 @@ def names_in(code: str | ast.AST) -> OrderedSet[str]:
     """Every ``ast.Name`` identifier in Python source ``code`` or AST node, in walk order."""
     tree = ast.parse(code) if isinstance(code, str) else code
     return OrderedSet(n.id for n in ast.walk(tree) if isinstance(n, ast.Name))
-
-
-def holds_constant(sdfg: SDFG, name: str, dtype: data.Data, value: Any) -> bool:
-    """Whether visible constant ``name`` in ``sdfg`` has ``dtype`` and value ``value``."""
-    while sdfg is not None and name not in sdfg.constants_prop:
-        sdfg = sdfg.parent_sdfg
-    if sdfg is None:
-        return False
-    own_type, own_value = sdfg.constants_prop[name]
-    own_value, value = np.asarray(own_value), np.asarray(value)
-    return own_type == dtype and own_value.dtype == value.dtype and np.array_equal(own_value, value)
 
 
 def staying_descriptor_symbols(sdfg: SDFG, states: list[SDFGState], moved: Collection[str]) -> OrderedSet[str]:
@@ -1491,27 +1478,6 @@ def replicate_scope(sdfg: SDFG, state: SDFGState, scope: ScopeSubgraphView) -> S
     return ScopeSubgraphView(state, new_nodes, new_entry)
 
 
-def swept_range(sub: subsets.Range | None, ivar: str, lo, hi) -> subsets.Range | None:
-    """Box ``sub`` covers as ``ivar`` runs over ``[lo, hi]`` with affine bounds, or ``None``."""
-    if sub is None or lo is None or hi is None:
-        return None
-    itersym = symbolic.symbol(ivar)
-    ranges = []
-    for begin, end, step in sub.ndrange():
-        if step != 1:
-            return None
-        bounds = []
-        for bound, pick_low in ((begin, True), (end, False)):
-            expr = symbolic.pystr_to_symbolic(str(bound))
-            coeff = expr.diff(itersym)
-            if coeff.free_symbols or expr.diff(itersym, 2) != 0:
-                return None
-            low, high = (lo, hi) if coeff >= 0 else (hi, lo)
-            bounds.append(expr.subs(itersym, low if pick_low else high))
-        ranges.append((bounds[0], bounds[1], 1))
-    return subsets.Range(ranges)
-
-
 def offset_map(state: SDFGState, entry: nodes.MapEntry, dim: int, offset: symbolic.SymbolicType, negative: bool = True):
     """
     Offsets a map parameter and its contents by a value.
@@ -1813,37 +1779,6 @@ def small_dimension_params(state: SDFGState, map_entry: nodes.MapEntry, small: A
             if (size.is_number and size < SMALL_CONSTANT_EXTENT) or (names and names <= small):
                 found.setdefault(param, set()).update(names)
     return found
-
-
-def isolate_small_map_axes(
-    state: SDFGState, map_entry: nodes.MapEntry, resolver: SymbolResolver | None = None
-) -> nodes.MapEntry | None:
-    """Move SMALL axes of ``map_entry`` into an inner map, returning remaining entry or ``None``."""
-    # Avoid import loop
-    from dace.transformation.dataflow import MapCollapse
-
-    resolver = resolver or SymbolResolver()
-    small = small_map_axes(state, map_entry, resolver)
-    if all(small):
-        children = {edge.dst for edge in state.out_edges(map_entry)}
-        if len(children) != 1:
-            return None
-        inner = next(iter(children))
-        if not isinstance(inner, nodes.MapEntry) or all(small_map_axes(state, inner, resolver)):
-            return None
-        # Permissive: nested map takes outer schedule; inner range still cannot read outer params.
-        if not MapCollapse.can_be_applied_to(
-            state.sdfg, outer_map_entry=map_entry, inner_map_entry=inner, permissive=True
-        ):
-            return None
-        map_entry, _ = MapCollapse.apply_to(
-            state.sdfg, outer_map_entry=map_entry, inner_map_entry=inner, permissive=True, save=False
-        )
-        small = small_map_axes(state, map_entry, resolver)
-    if all(small) or not any(small):
-        return None
-    outer, _ = extract_map_dims(state.sdfg, map_entry, [dim for dim, is_small in enumerate(small) if not is_small])
-    return outer
 
 
 def share_out_past_leading_small_axes(
@@ -2627,52 +2562,3 @@ def get_parent_map_and_loop_scopes(
         parent_nsdfg_parent_state = parent_sdfg.parent if parent_nsdfg_node is not None else None
 
     return parent_scopes
-
-
-def inline_freed_nested_sdfgs(sdfg: SDFG, freed: Iterable[nodes.NestedSDFG]) -> int:
-    """Inline freed nested SDFGs (single-state via InlineSDFG, else multistate where legal); returns count."""
-    from dace.transformation.interstate import InlineMultistateSDFG, InlineSDFG
-
-    inlined = 0
-    for node in freed:
-        # Multi-state inlining moves nodes after the nested SDFG into a new state; wrapper inlining moves into parent.
-        state = node.sdfg.parent
-        if not isinstance(state, SDFGState) or node not in state.nodes():
-            state = next((st for st in sdfg.states() if node in st.nodes()), None)
-        if state is None or state.entry_node(node) is not None:
-            continue
-        for inline in (InlineSDFG, InlineMultistateSDFG):
-            if inline.can_be_applied_to(state.sdfg, nested_sdfg=node):
-                inline.apply_to(state.sdfg, verify=False, nested_sdfg=node)
-                inlined += 1
-                break
-    return inlined
-
-
-def propagate_inside_scopes(scopes: dict[SDFGState, list[nodes.EntryNode]]) -> None:
-    """Propagate memlets out of each given scope, inner first, once per state."""
-    symbols = SymbolResolver()
-    for state, entries in scopes.items():
-        # A scope is inside a given entry when walking up its parents meets one
-        def inside(entry: nodes.EntryNode | None) -> bool:
-            while entry is not None:
-                if any(entry is given for given in entries):
-                    return True
-                entry = state.entry_node(entry)
-            return False
-
-        leaves = [tree for tree in state.scope_tree().values() if not tree.children and inside(tree.entry)]
-        propagation.propagate_memlets_scope(state.sdfg, state, leaves, symbols=symbols)
-
-
-def propagate_memlets_of_states(states: Iterable[SDFGState]) -> None:
-    """Propagate memlets in ``states`` only, then the state annotations of their SDFGs: what ``propagate_memlets_sdfg``
-    of those SDFGs changes after a rewrite confined to these states (and their control flow)."""
-    symbols = SymbolResolver()
-    owners: OrderedSet[SDFG] = OrderedSet()
-    for state in states:
-        propagation.propagate_memlets_state(state.sdfg, state, symbols)
-        owners.add(state.sdfg)
-    for owner in owners:
-        propagation.reset_state_annotations(owner)
-        propagation.propagate_states(owner)

@@ -11,6 +11,7 @@ from dace import subsets, symbolic
 from dace.frontend.python import astutils
 from dace.frontend.python.newast import _subset_has_indirection
 from dace.symbolic import arrays, bitwise_or, free_symbols_and_functions, pystr_to_symbolic, symstr
+from dace.transformation.passes import contract_facts
 
 
 def _roundtrip(s, cpp_mode=False):
@@ -507,7 +508,7 @@ def test_power_of_two_shift_precedence():
     # Provably nonnegative exponents keep the shift, parenthesized as one operand.
     B = symbolic.symbol("B")
     C = symbolic.symbol("C")
-    with symbolic.printing_facts(lambda: symbolic.contract_facts(B, C)):
+    with symbolic.printing_facts(lambda: contract_facts.contract_facts(B, C)):
         for expr, values, expected in [
             (2**B + 1, {"B": 4}, 17),
             ((2**B) - 1, {"B": 4}, 15),

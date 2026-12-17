@@ -20,6 +20,7 @@ most values of ``N`` but false for some.
 import pytest
 
 from dace import subsets, symbolic
+from dace.transformation.passes import contract_facts
 
 N = symbolic.pystr_to_symbolic("N")
 FLOOR = symbolic.py_floor(N, 2)
@@ -67,7 +68,7 @@ def test_nonnegative_symbol_contract_is_opt_in():
     """``py_floor(N, 2) >= 0`` needs ``N >= 0``, which is CANONICALIZATION's contract and not a
     property of SDFGs at large. It must not be assumed by the default (library-wide) caller."""
     assert symbolic.provably_nonnegative(FLOOR, NO_FACTS) is False
-    assert symbolic.provably_nonnegative(FLOOR, symbolic.contract_facts(N)) is True
+    assert symbolic.provably_nonnegative(FLOOR, contract_facts.contract_facts(N)) is True
 
 
 def test_has_rounding_gates_the_expensive_path():

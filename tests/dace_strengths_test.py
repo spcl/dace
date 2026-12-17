@@ -18,6 +18,7 @@ from dace import dtypes, subsets, symbolic
 from dace.libraries.standard.nodes.scan import Scan, ScanOp
 from dace.sdfg import nodes
 from dace.sdfg.state import LoopRegion
+from dace.transformation.passes import contract_facts
 from dace.transformation.passes.canonicalize.idiom_recognition.lift_preprocess import LiftPreprocess
 from dace.transformation.passes.canonicalize.idiom_recognition.lift_scans import LiftScans
 from dace.transformation.passes.canonicalize.induction_variable_substitution import ClosedFormSubstitution
@@ -186,7 +187,7 @@ def test_symbolic_subset_non_overlap_proven_at_ir_level():
     # ``intersects`` returns ``False`` when proven non-overlapping, ``True`` when
     # provably overlapping, ``None`` when indeterminate. We assert PROVEN
     # non-overlapping -- the symbolic strength that LLVM AA cannot reach.
-    result = lower.intersects(upper, symbolic.contract_facts(positive={"M"}))
+    result = lower.intersects(upper, contract_facts.contract_facts(positive={"M"}))
     assert result is symbolic.Truth.FALSE, (
         f"symbolic non-overlap proof failed: lower={lower}, upper={upper}, "
         f"intersects() returned {result!r} (expected False)"
