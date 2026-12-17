@@ -28,6 +28,7 @@ collision the abort fires before any consumer reads the corrupted output.
 
 import ast
 import copy
+import dataclasses
 from collections.abc import Iterable
 from typing import Any, NamedTuple
 
@@ -209,6 +210,7 @@ class ScatterToGuardedMaps(ppl.Pass):
         # index array can. Emitted first so the count symbols exist for the dispatcher below.
         joint_dup_syms: dict = {}
         joint_anchors: dict[int, ControlFlowBlock] = {}
+        guarded_joint_writes: dict[int, list] = {}
         for loop, write in joint_writes:
             # The key array and the guard states belong to the sdfg named by the write's plan --
             # the loop's own owner normally, and the region above it when that owner is a trivial
@@ -219,6 +221,7 @@ class ScatterToGuardedMaps(ppl.Pass):
             trap_sym = guard_joint_scatter_write(sdfg, loop, write, emit_trap=not self.emit_unparallelized_else_branch)
             if trap_sym is not None:
                 joint_dup_syms.setdefault(id(loop), []).append(trap_sym)
+                guarded_joint_writes.setdefault(id(loop), []).append((loop, write))
                 if plan is not None and plan.map_dims:
                     # The count is bound where the guard was hoisted to, so the dispatch goes there too.
                     joint_anchors[id(loop)] = plan.anchor
@@ -325,7 +328,10 @@ class ScatterToGuardedMaps(ppl.Pass):
                 cond = " + ".join(joint_dup_syms[id(loop)]) + " > 0"
                 anchor = joint_anchors.get(id(loop), loop)
                 meaning = guard_meaning(joint_dup_syms[id(loop)], "two iterations write the same element")
-                _wrap_loop_in_dispatcher(required(anchor).parent_graph, loop, cond, targets, anchor, meaning)
+                premises = joint_guard_premises(sdfg, owner_sdfg, loop, guarded_joint_writes.get(id(loop), ()))
+                _wrap_loop_in_dispatcher(
+                    required(anchor).parent_graph, loop, cond, targets, anchor, meaning, premises=premises
+                )
                 continue
 
             if self.emit_unparallelized_else_branch and (dup_count_syms or sliced_dup_syms):
@@ -346,7 +352,8 @@ class ScatterToGuardedMaps(ppl.Pass):
                     cond = " + ".join(loop_idx_syms) + " > 0"
                     guarded = [i for i in loop_idx if i in dup_count_syms or (id(loop), i) in sliced_dup_syms]
                     meaning = guard_meaning(loop_idx_syms, f"{' or '.join(guarded)} holds a value twice")
-                    _wrap_loop_in_dispatcher(parent, loop, cond, targets, meaning=meaning)
+                    premises = index_guard_premises(loop, owner_sdfg, dup_count_syms)
+                    _wrap_loop_in_dispatcher(parent, loop, cond, targets, meaning=meaning, premises=premises)
                     continue
 
             parallelize_loop(sdfg, loop, proven=True, contract_arrays=targets, propagate=False)
@@ -1901,6 +1908,65 @@ def guard_meaning(symbols: list[str], fact: str) -> str:
     return f", where {which} is 1 when {fact}, as the scatter conflict check above sets it"
 
 
+def joint_guard_premises(
+    root: SDFG, owner: SDFG, loop: LoopRegion, guarded: Iterable[tuple[LoopRegion, JointScatterWrite]]
+) -> list[tuple[str, symbolic.Premise]]:
+    """The data facts the joint checks of ``guarded`` establish for ``loop`` inside the parallel arm."""
+    init = loop_analysis.get_init_assignment(loop)
+    end = loop_analysis.get_loop_end(loop)
+    stride = loop_analysis.get_loop_stride(loop)
+    if init is None or end is None or stride is None or symbolic.simplify(init) != 0 or symbolic.simplify(stride) != 1:
+        return []
+    premises = []
+    for other, write in guarded:
+        if other is not loop or write.mask_expr is not None or len(write.dim_exprs) != 2:
+            continue
+        plan = joint_guard_plan(root, loop, write)
+        if plan is None or plan.map_dims:
+            continue
+        arrays = []
+        indices = []
+        for expr in write.dim_exprs:
+            try:
+                node = ast.parse(expr, mode="eval").body
+            except (SyntaxError, ValueError):
+                break
+            if not (isinstance(node, ast.Subscript) and isinstance(node.value, ast.Name)):
+                break
+            arrays.append(node.value.id)
+            indices.append(astutils.unparse(node.slice))
+        else:
+            if len(set(arrays)) != 2 or indices[0] != indices[1] or indices[0] != loop.loop_variable:
+                continue
+            descs = [owner.arrays.get(name) for name in arrays]
+            if any(desc is None or len(desc.shape) != 1 for desc in descs):
+                continue
+            end_expr = symbolic.pystr_to_symbolic(str(end))
+            if any(
+                symbolic.simplify(end_expr + 1 - symbolic.pystr_to_symbolic(str(desc.shape[0]))) != 0 for desc in descs
+            ):
+                continue
+            fact = symbolic.Premise(
+                symbolic.PremiseKind.DISTINCT, group=symbolic.DistinctGroup.COLOR, segments=arrays[1]
+            )
+            if (arrays[0], fact) not in premises:
+                premises.append((arrays[0], fact))
+    return premises
+
+
+def index_guard_premises(loop: LoopRegion, owner: SDFG, dup_count_syms: dict) -> list[tuple[str, symbolic.Premise]]:
+    """The data facts the full-array duplicate checks of ``loop`` establish inside its parallel arm."""
+    found = []
+    for idx_name in sorted(_scatter_idx_arrays_for_loop(loop, owner)):
+        if idx_name not in dup_count_syms:
+            continue
+        desc = owner.arrays.get(idx_name)
+        if desc is None or len(desc.shape) != 1:
+            continue
+        found.append((idx_name, symbolic.Premise(symbolic.PremiseKind.DISTINCT)))
+    return found
+
+
 def _wrap_loop_in_dispatcher(
     parent,
     loop: LoopRegion,
@@ -1908,6 +1974,7 @@ def _wrap_loop_in_dispatcher(
     targets: frozenset[str],
     block: ControlFlowBlock | None = None,
     meaning: str = "",
+    premises: Iterable[tuple[str, symbolic.Premise]] = (),
 ) -> None:
     """Replace ``loop`` in ``parent`` with a ``ConditionalBlock`` that picks
     between a sequential clone (taken when ``condition_expr`` is true -- the
@@ -1932,6 +1999,7 @@ def _wrap_loop_in_dispatcher(
         but a state holding the map nest ``loop`` sits in (a guard hoisted out of a trivial map
         wrapper, see :func:`joint_guard_plan`). ``loop`` is still the one lifted and pinned.
     :param meaning: What the guard's symbols are (:func:`guard_meaning`), for the arms' class lines.
+    :param premises: The data facts the check establishes inside the parallel arm (``source=CHECKED``).
     """
     block = loop if block is None else block
     if block not in parent.nodes():
@@ -1973,6 +2041,13 @@ def _wrap_loop_in_dispatcher(
     if block is not loop:
         # The clone brought its own nested sdfgs along.
         root.reset_cfg_list()
+    for container, fact in premises:
+        if container not in par_branch.sdfg.arrays or any(
+            other not in par_branch.sdfg.arrays for other in fact.containers()
+        ):
+            continue
+        checked = dataclasses.replace(fact, source=symbolic.PremiseSource.CHECKED)
+        par_branch.sdfg.symbol_repo.add_data_fact(container, checked, at=par_branch)
     # ScatterToGuardedMaps propagates once
     parallelize_loop(root, loop, proven=True, contract_arrays=targets, propagate=False)
     # The parallel arm is the else branch, so it runs under the negated guard.

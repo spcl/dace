@@ -50,7 +50,7 @@ from dace.transformation.interstate.loop_to_map import (
     rmw_edges,
     smt_proves_disjoint_boxes,
 )
-from dace.transformation.passes.analysis import loop_analysis
+from dace.transformation.passes.analysis import array_facts, loop_analysis
 from dace.transformation.passes.analysis.loop_analysis import enclosing_loops, innermost_loop
 from dace.transformation.passes.analysis.recurrence import extreme_wcr, guarded_update, reduction_fold
 from dace.transformation.passes.canonicalize.eliminate_trivial_tasklets import EliminateTrivialTasklets
@@ -688,6 +688,25 @@ def enclosing_loops_across_nesting(state: SDFGState) -> list[LoopRegion]:
     return loops
 
 
+def map_scope_conflict_free(state: SDFGState, entry: nodes.MapEntry, edges: list, names: set[str]) -> bool:
+    """Whether the writes ``edges`` hand to ``names`` through the map ``entry`` are disjoint across iterations."""
+    writes: dict[str, list[tuple[subsets.Subset, Any]]] = {name: [] for name in names}
+    for edge in edges:
+        if edge.data is None or edge.data.data not in writes:
+            continue
+        exact = exact_accesses(state, edge)
+        if exact is None:
+            if edge.data.subset is None:
+                return False
+            writes[edge.data.data].append((edge.data.subset, None))
+            continue
+        for access in exact:
+            if access.subset is None:
+                return False
+            writes[edge.data.data].append((access.subset, access.guard))
+    return array_facts.map_writes_conflict_free(state, entry, writes)
+
+
 def accumulates(state: SDFGState, tasklet: nodes.Tasklet, cache: WcrRescues) -> bool:
     """Whether tasklet writes repeat across an enclosing iterator or refused loop that a WCR would unlock.
 
@@ -751,7 +770,9 @@ def accumulates(state: SDFGState, tasklet: nodes.Tasklet, cache: WcrRescues) -> 
             scope = outer.entry_node(nsdfg)
             while scope is not None:
                 if not all(separates(rename.get(param), param) for param in scope.map.params):
-                    return not private_to_scope(outer, scope, targets)
+                    proven = isinstance(scope, nodes.MapEntry) and map_scope_conflict_free(outer, scope, out, targets)
+                    if not proven:
+                        return not private_to_scope(outer, scope, targets)
                 scope = outer.entry_node(scope)
             block = outer
             continue

@@ -1633,6 +1633,62 @@ def conflict_free_under_facts(
     return facts
 
 
+def map_writes_conflict_free(
+    state: SDFGState, entry: nodes.MapEntry, writes: dict[str, list[tuple[subsets.Subset, Any]]]
+) -> bool:
+    """Whether the per-container ``writes`` of the map ``entry`` in ``state`` hit pairwise distinct elements across
+    iterations, proven under the data facts holding at ``state``.
+
+    Each write is an outer-namespace subset and its branch guard (or ``None``); returns ``False`` when the map has more
+    than one parameter or any pair cannot be proven disjoint (the conservative result).
+    """
+    if len(entry.map.params) != 1 or len(entry.map.range) != 1:
+        return False
+    if not writes or any(not found for found in writes.values()):
+        return False
+    sdfg = state.sdfg
+    start, end, step = (symbolic.pystr_to_symbolic(str(bound)) for bound in entry.map.range.ranges[0][:3])
+    terms: list[Any] = []
+    stores: dict[str, list[tuple[list[tuple[Any, Any]], Any]]] = {}
+    for name, accesses in writes.items():
+        container = []
+        for subset, guard in accesses:
+            if not isinstance(subset, subsets.Range):
+                return False
+            box = []
+            for low, high, _ in subset.ndrange():
+                lo = symbolic.pystr_to_symbolic(str(low))
+                hi = symbolic.pystr_to_symbolic(str(high))
+                box.append((lo, hi))
+                terms.extend((lo, hi))
+            cond = None
+            if guard is not None and str(guard) != "True":
+                cond = guard if isinstance(guard, sympy.Basic) else symbolic.pystr_to_symbolic(str(guard))
+                if not isinstance(cond, sympy.Basic):
+                    return False
+                terms.append(cond)
+            container.append((box, cond))
+        stores[name] = container
+    arrays = {str(a.args[0]) for e in terms for a in e.atoms(symbolic.Subscript)}
+    if arrays & set(writes):
+        return False
+    tables = {name: table for name in sorted(arrays) if (table := constant_table(sdfg, name)) is not None}
+    read = sorted(arrays - tables.keys())
+    nonneg = nonnegative_containers(sdfg) if read else None
+    bounded = bounded_facts(sdfg) if read else None
+    facts = [(array, fact) for array in read for fact in facts_at(sdfg, state, [array], nonneg=nonneg, bounded=bounded)]
+    with canon_stats.timed("z3", sdfg):
+        for container in stores.values():
+            for index, first in enumerate(container):
+                for second in container[index:]:
+                    if (
+                        prove_disjoint_under_facts(first, second, entry.map.params[0], start, end, step, facts, tables)
+                        is not True
+                    ):
+                        return False
+    return True
+
+
 def segment_hypotheses(sdfg: SDFG, loop: LoopRegion, name: str) -> list[Fact]:
     """The disjoint-segments ``ORDER`` facts that would make the stores of ``loop`` into ``name`` own a segment each, each
     with the table it holds of: for a store box ``[T[e] + a, T[e] + b]`` of an iteration, with ``T`` a one-dimensional
