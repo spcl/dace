@@ -190,6 +190,23 @@ def launch_team(host: SDFGState, node: nodes.NestedSDFG, handle: str, num_thread
     wrap(host, node, entry, exit_)
 
 
+def map_only_used_symbols(node: nodes.NestedSDFG) -> None:
+    """Drops the symbols ``node`` and the nests inside it map but do not read, innermost first. Lowering decides which
+    symbols a body reads: a work-shared team never reads its thread index."""
+    for state in node.sdfg.states():
+        for inner in state.nodes():
+            if isinstance(inner, nodes.NestedSDFG):
+                map_only_used_symbols(inner)
+    # What ``NestedSDFG.validate`` counts as used: what the body reads, and the shapes of its connector descriptors
+    used = node.sdfg.used_symbols(all_symbols=False)
+    for conn in (*node.in_connectors, *node.out_connectors):
+        used |= {str(s) for s in node.sdfg.arrays[conn].free_symbols}
+    for name in [name for name in node.symbol_mapping if name not in used]:
+        del node.symbol_mapping[name]
+        if name in node.sdfg.symbols:
+            node.sdfg.remove_symbol(name)
+
+
 def wrap(host: SDFGState, node: nodes.NestedSDFG, entry: nodes.MapEntry, exit_: nodes.MapExit) -> None:
     """Routes the connectors of ``node`` through the map ``entry`` / ``exit_``."""
     for edge in host.in_edges(node):
@@ -329,6 +346,7 @@ class MegaKernelOptimization(ppl.Pass):
         else:
             launch_team(host, node, handle, self.num_threads)
         self.lower_body(node.sdfg, target)
+        map_only_used_symbols(node)
         return host, nblk
 
     def lower_body(self, body: SDFG, target: Target) -> None:
