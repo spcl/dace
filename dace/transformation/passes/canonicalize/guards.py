@@ -1407,6 +1407,8 @@ def staged_guard(
     assignments = [(lhs, rhs) for edge in inner.all_interstate_edges() for lhs, rhs in edge.data.assignments.items()]
     tainted: set[str] = set()
     tainted_symbols: set[str] = {name for name in inner.symbols if depends(name)}
+    # Kept across rounds: rebuilt each round, rediscovering the same tasklets would never reach a fixpoint
+    tainted_nodes: OrderedSet[nodes.Tasklet] = OrderedSet()
     changed = True
     while changed:
         changed = False
@@ -1417,7 +1419,7 @@ def staged_guard(
                 tainted_symbols.add(lhs)
                 changed = True
         for state in prelude:
-            tainted_nodes: set[nodes.Tasklet] = {
+            tainted_nodes |= (
                 node
                 for node in state.nodes()
                 if isinstance(node, nodes.Tasklet)
@@ -1425,7 +1427,7 @@ def staged_guard(
                     expr_depends(node.code.as_string)
                     or any(name in tainted_symbols for name in identifiers_in(node.code.as_string))
                 )
-            }
+            )
             state_changed = True
             while state_changed:
                 state_changed = False
