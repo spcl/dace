@@ -481,6 +481,55 @@ def accumulator(store: Store) -> str | None:
     return None
 
 
+def staged_increment(state: SDFGState, edge: Any, depth: int = SUBSTITUTION_DEPTH) -> Any | None:
+    """The value ``edge`` stores, following one-element staged transients and pure-copy tasklets back to the tasklet
+    that computes it; its input connectors are renamed to the containers they read, so ``__in1 + W`` over ``acc[0]``
+    becomes ``acc + W``. ``None`` when the chain is ambiguous or reads more than one element."""
+    if depth == 0:
+        return None
+    node = edge.src
+    if isinstance(node, nodes.AccessNode):
+        desc = state.sdfg.arrays[node.data]
+        into = state.in_edges(node)
+        if not (desc.transient and desc.total_size == 1) or len(into) != 1:
+            return None
+        return staged_increment(state, into[0], depth - 1)
+    if not isinstance(node, nodes.Tasklet):
+        return None
+    text = assignment_value(node)
+    if text is None:
+        return None
+    inputs = [e for e in state.in_edges(node) if e.dst_conn]
+    if any(e.data.data is None or e.data.subset is None or e.data.subset.num_elements() != 1 for e in inputs):
+        return None
+    if text in node.in_connectors and len(inputs) == 1:
+        return staged_increment(state, inputs[0], depth - 1)
+    expr = symbolic.pystr_to_symbolic(text)
+    return expr.subs({symbolic.symbol(e.dst_conn): symbolic.symbol(e.data.data) for e in inputs})
+
+
+def loop_accumulator_width(loop: LoopRegion, acc: str, assigned: Counter) -> Any | None:
+    """The amount ``loop`` adds to its accumulator ``acc`` once per iteration: the interstate assignment
+    ``acc = acc + w``, or a state store of ``acc + w`` through staged one-element transients."""
+    edges = [e for e in loop.all_interstate_edges() if acc in e.data.assignments]
+    if edges:
+        if assigned[acc] != 1 or writes(loop, acc) or edges[0] not in loop.edges():
+            return None
+        value = symbolic.pystr_to_symbolic(edges[0].data.assignments[acc])
+    else:
+        written = write_edges(loop, acc)
+        if assigned[acc] or len(written) != 1 or written[0][1].data.wcr is not None:
+            return None
+        state, edge = written[0]
+        if state.entry_node(edge.src) is not None:
+            return None
+        value = staged_increment(state, edge)
+        if value is None:
+            return None
+    own = next((x for x in value.free_symbols if str(x) == acc), None)
+    return None if own is None else symbolic.simplify(value - own)
+
+
 def real_connectors(state: SDFGState, node: nodes.Tasklet) -> set[str]:
     """The input connectors of ``node`` reading a container whose dtype is not complex: squaring them is
     nonnegative."""
@@ -946,12 +995,9 @@ def segments_fact(chain: list[ControlFlowBlock], name: str, desc: dt.Data) -> sy
         if stepped in symbolic.simplify(store.value - width * stepped).free_symbols:
             return None
     elif isinstance(block, LoopRegion) and (acc := accumulator(store)) is not None:
-        edges = [e for e in block.all_interstate_edges() if acc in e.data.assignments]
-        if assigned[acc] != 1 or writes(block, acc) or edges[0] not in block.edges():
+        width = loop_accumulator_width(block, acc, assigned)
+        if width is None:
             return None
-        value = symbolic.pystr_to_symbolic(edges[0].data.assignments[acc])
-        own = next((x for x in value.free_symbols if str(x) == acc), None)
-        width = None if own is None else symbolic.simplify(value - own)
         assigned[store.itervar] += 1
         assigned[acc] += 1
     if (
