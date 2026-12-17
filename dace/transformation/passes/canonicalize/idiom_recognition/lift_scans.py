@@ -4050,8 +4050,10 @@ class LiftScans(ppl.Pass):
         assignment when the index expression reads a local (``out[base + n]`` becomes ``out_slice = 4 + n`` and a
         subset of ``out_slice``). Such a symbol is assigned exactly once per iteration from an expression that does
         not read itself. The carried cursor is excluded -- it is the scan state, not a fresh index -- and forms are
-        resolved through one another so a chain of fresh symbols still names the cursor and its loop-invariant
-        offset."""
+        resolved through one another until a fixed point, so a chain of fresh symbols still names the cursor and its
+        loop-invariant offset. A form that still reads a loop-assigned symbol whose own form is not resolved is
+        refused: that symbol may change non-affinely from one iteration to the next, so substituting it as an opaque
+        invariant would hand ``LoopToMap`` an unsound closed form."""
         indexed: set[str] = set()
         for state in loop.states():
             for edge in state.edges():
@@ -4064,17 +4066,23 @@ class LiftScans(ppl.Pass):
         for edge in loop.all_interstate_edges():
             for name, rhs in edge.data.assignments.items():
                 sites.setdefault(name, []).append(rhs)
+        loop_var = str(getattr(loop, "loop_variable", ""))
         forms: dict[str, Any] = {}
         changed = True
         while changed:
             changed = False
             for name, values in sites.items():
-                if name not in indexed or name == cursor or name in forms or len(values) != 1:
+                if name not in indexed or name == cursor or len(values) != 1:
                     continue
-                expr = symbolic.pystr_to_symbolic(values[0])
-                if any(str(s) == name for s in expr.free_symbols):
+                base = symbolic.pystr_to_symbolic(values[0])
+                if any(str(s) == name for s in base.free_symbols):
                     continue  # updated from itself: carried state, not a fresh index
-                expr = expr.subs({symbolic.symbol(other): form for other, form in forms.items()})
+                expr = base.subs({symbolic.symbol(other): form for other, form in forms.items()})
+                # A still-unresolved loop-assigned symbol may vary non-affinely from one iteration to the next,
+                # so a form that reads one is refused rather than handed to LoopToMap as a closed form. The cursor
+                # and the loop variable are the quantities closed forms are written in and are allowed through.
+                if any(str(s) != cursor and str(s) != loop_var and str(s) in sites for s in expr.free_symbols):
+                    continue
                 # Only a form with ONE defining assignment that is affine in everything it reads can be
                 # handed to LoopToMap as an index: a non-affine form has no injective closed form, so it
                 # is refused here and the symbol stays opaque rather than being resolved unsoundly.
@@ -4083,8 +4091,9 @@ class LiftScans(ppl.Pass):
                         continue
                 except (TypeError, ValueError, sympy.SympifyError):
                     continue
-                forms[name] = expr
-                changed = True
+                if name not in forms or forms[name] != expr:
+                    forms[name] = expr
+                    changed = True
         return forms
 
     def resolved_subset(self, subset: Any, forms: dict[str, Any]) -> Any:
