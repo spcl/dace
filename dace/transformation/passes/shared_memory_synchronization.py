@@ -17,7 +17,7 @@ from dace.libraries.standard.nodes.sync import Sync, SyncScope, enclosing_kernel
 from dace.libraries.tileops.expansions import TILE_THREADS_MAP
 from dace.optionals import required
 from dace.sdfg.graph import MultiConnectorEdge
-from dace.sdfg.nodes import AccessNode, MapEntry, MapExit, NestedSDFG, Node, Tasklet
+from dace.sdfg.nodes import AccessNode, LibraryNode, MapEntry, MapExit, NestedSDFG, Node, Tasklet
 from dace.sdfg.scope import is_in_scope
 from dace.sdfg.state import LoopRegion
 from dace.transformation import helpers, transformation
@@ -204,31 +204,53 @@ def is_memory_engine_write(edge: MultiConnectorEdge[dace.Memlet], state: SDFGSta
     )
 
 
+def reads_arrays(node: Node, state: SDFGState, arrays: set[str]) -> bool:
+    """Whether ``node`` consumes one of ``arrays``."""
+    return isinstance(node, (Tasklet, NestedSDFG, LibraryNode)) and any(
+        not edge.data.is_empty() and edge.data.data in arrays for edge in state.in_edges(node)
+    )
+
+
+def region_reads_arrays(region: LoopRegion | MapEntry, arrays: set[str]) -> bool:
+    """Whether work inside ``region`` consumes one of ``arrays``."""
+    return any(reads_arrays(node, parent, arrays) for node, parent in region.all_nodes_recursive())
+
+
 def publishes_to_later_work(state: SDFGState, entry: MapEntry, exit_node: MapExit) -> bool:
-    """Whether the thread-block map writes data every thread of the block sees (global memory or an argument) that
-    later work in the same kernel may touch on other threads: work after it in its state, in a later state of a nested
-    SDFG, or the next execution of the map when a loop or sequential map inside the kernel reruns it. A loop around the
-    kernel relaunches it, which synchronizes on its own."""
+    """Whether the thread-block map writes data that later work in the same kernel reads on another thread.
+
+    A non-private write alone is not enough: a pipelined loop's lanes can write an output that no work in the kernel
+    reads (the host reads it after the kernel), and its own slot barriers already order the iterations. A block barrier
+    is only due when a consumer of the published data can run before the writing lanes have all finished.
+    """
     sdfg = state.sdfg
-    if not any(
-        not edge.data.is_empty()
+    published = {
+        edge.data.data
+        for edge in state.out_edges(exit_node)
+        if not edge.data.is_empty()
         and (
             not sdfg.arrays[edge.data.data].transient
             or sdfg.arrays[edge.data.data].storage == dtypes.StorageType.GPU_Global
         )
-        for edge in state.out_edges(exit_node)
-    ):
+    }
+    if not published:
         return False
     for scope in helpers.get_parent_map_and_loop_scopes(sdfg, entry, state):
         if isinstance(scope, MapEntry) and scope.map.schedule == dtypes.ScheduleType.GPU_Device:
             break
-        if isinstance(scope, LoopRegion) or scope.map.schedule == dtypes.ScheduleType.Sequential:
-            return True
-    if state.entry_node(entry) is None:
-        # At the top of a nested SDFG in the kernel: later work is in other states
+        if isinstance(scope, LoopRegion) or (
+            isinstance(scope, MapEntry) and scope.map.schedule == dtypes.ScheduleType.Sequential
+        ):
+            if region_reads_arrays(scope, published):
+                return True
+    if state.entry_node(entry) is None and any(
+        parent is not state and reads_arrays(node, parent, published) for node, parent in sdfg.all_nodes_recursive()
+    ):
         return True
-    # Access nodes and scope exits on the way out of the kernel are no work
-    return any(not isinstance(edge.dst, (AccessNode, MapExit)) for edge in state.dfs_edges(exit_node))
+    return any(
+        reads_arrays(edge.dst, state, published) and not isinstance(edge.dst, (AccessNode, MapExit))
+        for edge in state.dfs_edges(exit_node)
+    )
 
 
 def nested_in_threadblock_map(state: SDFGState, map_entry: MapEntry) -> bool:
