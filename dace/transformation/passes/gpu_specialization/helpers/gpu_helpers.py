@@ -5,10 +5,10 @@ from enum import Flag
 from functools import reduce
 from operator import or_
 
-import networkx as nx
 from ordered_set import OrderedSet
 
 from dace import data, dtypes
+from dace import graphlib as nx
 from dace.libraries.standard.helper import CURRENT_STREAM_NAME
 from dace.libraries.standard.nodes.copy import CopyLibraryNode
 from dace.libraries.standard.nodes.fill import FillLibraryNode
