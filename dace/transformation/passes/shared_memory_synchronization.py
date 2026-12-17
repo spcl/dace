@@ -211,9 +211,28 @@ def reads_arrays(node: Node, state: SDFGState, arrays: set[str]) -> bool:
     )
 
 
-def region_reads_arrays(region: LoopRegion | MapEntry, arrays: set[str]) -> bool:
-    """Whether work inside ``region`` consumes one of ``arrays``."""
-    return any(reads_arrays(node, parent, arrays) for node, parent in region.all_nodes_recursive())
+def region_reads_arrays(region: LoopRegion | MapEntry, arrays: set[str], root: SDFG) -> bool:
+    """Whether work inside ``region`` consumes one of ``arrays``.
+
+    :param region: The enclosing loop or sequential map to inspect.
+    :param arrays: Names of the arrays published by the writer.
+    :param root: The outermost SDFG. A map entry reached through a nested SDFG boundary lives in an enclosing SDFG's
+                 state, not the state holding the writer, so its scope is looked up in the state containing it.
+    :return: True if a code node in the region reads one of ``arrays``, or a map scope could not be located.
+    """
+    if isinstance(region, LoopRegion):
+        return any(reads_arrays(node, parent, arrays) for node, parent in region.all_nodes_recursive())
+    state = next(
+        (parent for node, parent in root.all_nodes_recursive() if node is region and isinstance(parent, SDFGState)),
+        None,
+    )
+    if state is None:
+        # An unlocated map scope is a potential reader: keep the barrier rather than risk a race.
+        return True
+    return any(
+        reads_arrays(node, state, arrays)
+        for node in state.scope_subgraph(region, include_entry=False, include_exit=False).nodes()
+    )
 
 
 def publishes_to_later_work(state: SDFGState, entry: MapEntry, exit_node: MapExit) -> bool:
@@ -235,13 +254,16 @@ def publishes_to_later_work(state: SDFGState, entry: MapEntry, exit_node: MapExi
     }
     if not published:
         return False
+    root = sdfg
+    while root.parent_sdfg is not None:
+        root = root.parent_sdfg
     for scope in helpers.get_parent_map_and_loop_scopes(sdfg, entry, state):
         if isinstance(scope, MapEntry) and scope.map.schedule == dtypes.ScheduleType.GPU_Device:
             break
         if isinstance(scope, LoopRegion) or (
             isinstance(scope, MapEntry) and scope.map.schedule == dtypes.ScheduleType.Sequential
         ):
-            if region_reads_arrays(scope, published):
+            if region_reads_arrays(scope, published, root):
                 return True
     if state.entry_node(entry) is None and any(
         parent is not state and reads_arrays(node, parent, published) for node, parent in sdfg.all_nodes_recursive()
