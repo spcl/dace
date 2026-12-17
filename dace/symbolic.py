@@ -2518,8 +2518,8 @@ def symbol_replacements(
     ``replace_symbols`` replaces all at once. For example, ``{'N': 'M', 'M': 'N'}`` swaps the two symbols rather than
     replacing both with one of them. Identity entries (e.g., ``{'N': 'N'}``) are left out.
 
-    The dictionary is keyed by symbol name: a mapping names its symbols, which have a type of their own that is part
-    of their identity (e.g., ``symbol('N')`` is not ``symbol('N', dtype=dace.int64)``).
+    The dictionary is keyed by symbol name: symbols are identified by name alone (e.g., ``symbol('N')`` equals
+    ``symbol('N', dtype=dace.int64)``), and their dtypes and assumptions live in the declaring SDFG's registry.
 
     :param symbol_mapping: A mapping from symbol names or symbols to expressions, or None.
     :return: The replacement dictionary, or None if the mapping replaces nothing.

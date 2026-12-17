@@ -1128,7 +1128,7 @@ def fold_symbol_mapping(sdfg: SDFG, symbols: SymbolResolver | None = None) -> di
     if remove_symbol_aliases(sdfg, folded):
         # Internal names that clashed were renamed, possibly along with entries of the mapping
         folded = foldable()
-    # A symbol's type is part of its identity, so the inner symbols become the parent's as it types them
+    # Names, not dtypes, identify symbols; the parent's registry types them, so carry that type in the replacement
     if symbols is None:
         symbols = SymbolResolver()
     parent_types = symbols.defined_at(sdfg.parent, parent_node)

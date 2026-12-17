@@ -1134,12 +1134,13 @@ class Structure(Data):
                 raise TypeError(f"Attribute {k}'s value {v} has unsupported type: {type(v)}")
 
         # NOTE: We will not store symbols in the dtype for now, but leaving it as a comment to investigate later.
-        # NOTE: See discussion about data/object symbols.
+        # NOTE: See discussion about data/object symbols. Names identify symbols; dtype and assumptions live in the
+        # SDFG's registry, so a symbol object only carries its declaration.
         # for s in symbols:
         #     if str(s) in fields_and_types:
         #         continue
-        #     if hasattr(s, "dtype"):
-        #         fields_and_types[str(s)] = s.dtype
+        #     if hasattr(s, "declaration"):
+        #         fields_and_types[str(s)] = s.declaration.dtype
         #     else:
         #         fields_and_types[str(s)] = dtypes.int32
 

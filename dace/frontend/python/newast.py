@@ -461,8 +461,8 @@ def _retype_symbols_like(subset: subsets.Subset, reference: subsets.Subset) -> s
     """
     Replaces the symbols of a subset, by name, with the same-named symbols of another subset.
 
-    Symbols compare by name *and* dtype, and a memlet built from a string carries default-typed symbols. Without this,
-    bounds of the two subsets could not be ordered (e.g., ``N - 1`` and ``N - 2`` if ``N`` is typed in only one).
+    Symbols compare equal by name; their dtype and assumptions live in the declaring SDFG's registry. This aligns the
+    declarations of a memlet's symbols with a reference subset (one built from a string has default-typed ones).
 
     :param subset: The subset whose symbols to replace. It is not modified; a copy is returned if any symbol differs.
     :param reference: The subset whose symbols to use.
