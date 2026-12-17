@@ -22,6 +22,7 @@ from dace.sdfg.state import (
     LoopRegion,
     SDFGState,
     SymbolResolver,
+    block_writes,
 )
 from dace.sdfg.tasklet_utils import tasklet_assignment
 from dace.sdfg.utils import data_in_edges
@@ -387,7 +388,7 @@ def read_only(sdfg: SDFG, text: str) -> bool:
             name = node.id
         if name is not None:
             desc = sdfg.arrays.get(name)
-            if desc is None or desc.transient or array_facts.writes(sdfg, name):
+            if desc is None or desc.transient or block_writes(sdfg, name):
                 return False
     return True
 
@@ -474,9 +475,7 @@ def reads_outside(
 ) -> bool:
     """Whether every leaf of ``term`` reads a container ``host`` does not write, at an index naming only ``keep`` of the names ``host`` binds."""
     bound = bound_inside(host) - keep
-    return not any(
-        subset_names(leaves[s]) & bound or array_facts.writes(host, leaves[s].data) for s in term.free_symbols
-    )
+    return not any(subset_names(leaves[s]) & bound or block_writes(host, leaves[s].data) for s in term.free_symbols)
 
 
 def code_of(expr: sympy.Expr, names: dict[sympy.Symbol, str]) -> str:
@@ -540,7 +539,7 @@ def pair_loops(outer: LoopRegion, inner: LoopRegion) -> tuple[str, str, str] | N
         return None
     if any({i, j} & names_of_text(e) for e in index[:-2]):
         return None
-    if sdfg.arrays[table].transient or array_facts.writes(sdfg, table):
+    if sdfg.arrays[table].transient or block_writes(sdfg, table):
         return None
     return table, name, rhs
 
@@ -799,7 +798,7 @@ def fission_prologue(rows: LoopRegion) -> list[str]:
         if counted(candidate) is None or names_of(counted(candidate)) & bound_inside(candidate):
             break
         reads = {e.data.data for s in array_facts.states_of(rows) for e in s.edges() if e.data.data != matrix}
-        if any(array_facts.writes(candidate, name) for name in reads):
+        if any(block_writes(candidate, name) for name in reads):
             break
         if not all(read_only(sdfg, text) for text in header_texts(candidate) if text and text != "1"):
             break

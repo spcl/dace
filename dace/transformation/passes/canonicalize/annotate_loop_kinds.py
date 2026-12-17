@@ -28,6 +28,7 @@ from dace.sdfg.state import (
     LoopRegion,
     SDFGState,
     SymbolResolver,
+    block_writes,
 )
 from dace.sdfg.utils import data_in_edges, data_out_edges
 from dace.subsets import Range, Subset, as_range
@@ -35,7 +36,7 @@ from dace.symbolic import as_basic, free_symbols
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation import transformation as xf
 from dace.transformation.interstate.loop_to_map import LoopLift, LoopRefusal, Refusal, loop_varying_symbols
-from dace.transformation.passes.analysis import array_facts, canon_stats, loop_analysis, smt_dependence
+from dace.transformation.passes.analysis import canon_stats, loop_analysis, smt_dependence
 from dace.transformation.passes.parallelization.facts import SolverFacts
 from dace.transformation.passes.parallelization.parallelize_loops import ProbeSession, loop_parallelizes
 
@@ -898,7 +899,7 @@ def is_scratch(sdfg: SDFG, name: str) -> bool:
 def is_free_input(sdfg: SDFG, name: str) -> bool:
     """Whether container ``name`` of ``sdfg`` is input the program never computes: not a transient, not written in ``sdfg``, and, as an argument of a nested SDFG, bound by every caller to such a container."""
     desc = sdfg.arrays.get(name)
-    if desc is None or desc.transient or array_facts.writes(sdfg, name):
+    if desc is None or desc.transient or block_writes(sdfg, name):
         return False
     if sdfg.parent_nsdfg_node is None:
         return True
