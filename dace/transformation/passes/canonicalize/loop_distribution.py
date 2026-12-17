@@ -910,8 +910,8 @@ def drop_dataless_access_nodes(body: SDFG) -> None:
                     for dst in succs:
                         state.add_nedge(src, dst, Memlet())
                 removed = True
-            # A CodeNode with no data out-edges (empty ordering edges or ordering tokens) computes an unread value;
-            # removing it keeps order. Token edges are non-empty memlets, so ``value_edges`` would count them as values.
+            # A CodeNode with no data out-edges (only empty ordering edges) computes an unread value; removing it keeps
+            # order.
             for producer in [
                 n for n in state.nodes() if isinstance(n, nodes.CodeNode) and not data_out_edges(state, n)
             ]:
@@ -1589,7 +1589,7 @@ def split_statements_in_order(loop: LoopRegion, groups: list[list[int]]) -> None
         clone.label = f"{loop.label}_stmt{gi}"
         clones.append(clone)
     loop_fission.splice_clones(loop, clones)
-    # Prune after splicing: node removal reads the SDFG's descriptors (tokens).
+    # Prune after splicing: node removal reads the SDFG's descriptors to decide which orders to keep.
     for clone, keep in zip(clones, groups, strict=True):
         cstate = list(clone.nodes())[cidx]
         kept = dict.fromkeys(keep)
