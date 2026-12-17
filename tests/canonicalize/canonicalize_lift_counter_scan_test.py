@@ -10,7 +10,7 @@ import pytest
 import dace
 from dace.libraries.standard.nodes.scan import Scan
 from dace.sdfg import nodes as nd
-from dace.sdfg.state import LoopRegion
+from dace.sdfg.state import ConditionalBlock, LoopRegion
 from dace.transformation.passes.analysis import array_facts
 from dace.transformation.passes.canonicalize.idiom_recognition.lift_scans import (
     INCREMENT_PREFIX,
@@ -542,6 +542,27 @@ def test_a_segment_counter_over_species_and_atoms_runs_the_atom_loop_in_parallel
     assert np.array_equal(vkb, want)
 
 
+# Reproducer: QE init_us_2 jkb nest after the K1 merge. The increments store 0, then nh[j] under ityp[k] == j, and
+# only the run-time check counter_min >= 0 makes them nonnegative: under it the scan's segments prove the atom loop
+def test_the_checked_species_segments_prove_the_atom_loop_conflict_free():
+    sdfg = projector_segments_per_species.to_sdfg(simplify=True)
+    canonicalize(sdfg, stages=(INGEST, NORMALIZE_STATEMENTS))
+    checked = [
+        region
+        for region in sdfg.all_control_flow_regions(recursive=True)
+        if isinstance(region, LoopRegion)
+        and region.parent_graph.parent_graph is not None
+        and isinstance(region.parent_graph.parent_graph, ConditionalBlock)
+        and any(
+            branch is region.parent_graph and c is not None and "counter_min" in c.as_string
+            for c, branch in region.parent_graph.parent_graph.branches
+        )
+    ]
+    assert checked
+    proofs = [array_facts.conflict_free_under_facts(sdfg, loop, "vkb") for loop in checked]
+    assert all(proofs) and all(name.startswith(RANK_PREFIX) for proof in proofs for name, fact in proof)
+
+
 @dace.program
 def projector_segments_through_scratch(
     ityp: dace.int64[NAT], nh: dace.int64[NSP], sk: dace.float64[NAT, P], vkb: dace.float64[NAT * NH, P]
@@ -616,3 +637,4 @@ if __name__ == "__main__":
         test_a_segment_counter_over_species_and_atoms_runs_the_atom_loop_in_parallel(seed)
     for seed in (1, 2):
         test_a_segment_counter_through_a_shared_scratch_runs_the_atom_loop_in_parallel(seed)
+    test_the_checked_species_segments_prove_the_atom_loop_conflict_free()

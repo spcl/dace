@@ -27,7 +27,7 @@ import numpy as np
 import sympy
 
 from dace import data as dt
-from dace import dtypes, subsets, symbolic
+from dace import dtypes, graphlib, subsets, symbolic
 from dace.frontend.operations import detect_reduction_type
 from dace.libraries.standard.nodes.fill.node import FillLibraryNode
 from dace.libraries.standard.nodes.reduce import Reduce
@@ -286,6 +286,8 @@ def iteration_store(block: ControlFlowBlock, name: str, reads: bool = False) -> 
     """The :class:`Store` of ``block`` into ``name``: a loop whose body, or a state whose one-dimensional map,
     stores into ``name`` through one edge, at most once per iteration; ``reads`` as :func:`stored` takes it."""
     edges = write_edges(block, name)
+    if len(edges) == 2 and isinstance(block, LoopRegion):
+        return guarded_store(block, edges, reads)
     if len(edges) != 1:
         return None
     state, edge = edges[0]
@@ -323,6 +325,41 @@ def iteration_store(block: ControlFlowBlock, name: str, reads: bool = False) -> 
         return None
     index = symbolic.pystr_to_symbolic(str(inner.data.subset[0][0]))
     return Store(param, bounds, index, what[0], what[1], True)
+
+
+def guarded_store(loop: LoopRegion, edges: list[tuple[SDFGState, Any]], reads: bool) -> Store | None:
+    """The :class:`Store` of a loop iteration that sets an element to a constant, then overwrites it under a one-armed
+    guard at the top of the body (``w[k] = 0; if c: w[k] = v``, a lifted counter's increments): ``IfExpr(c, v, 0)``."""
+    bounds = loop_analysis.loop_range(loop)
+    if bounds is None or any(e.data.wcr is not None or e.data.subset.num_elements() != 1 for _, e in edges):
+        return None
+    if len({str(e.data.subset) for _, e in edges}) != 1:
+        return None
+    for (plain, plain_edge), (kept, kept_edge) in (edges, edges[::-1]):
+        guard = kept.parent_graph.parent_graph if kept.parent_graph is not None else None
+        if (
+            not runs_once(plain, loop)
+            or not isinstance(guard, ConditionalBlock)
+            or guard.parent_graph is not loop
+            or len(guard.branches) != 1
+            or guard.branches[0][0] is None
+            or not runs_once(kept, guard.branches[0][1])
+            or enclosing_loops(kept, loop)
+        ):
+            continue
+        # The constant store runs first: the top-level block holding it precedes the guard in the body
+        top = plain
+        while top.parent_graph is not loop:
+            top = top.parent_graph
+        if top not in graphlib.ancestors(loop.nx, guard):
+            return None
+        default, value = stored(plain, plain_edge, reads), stored(kept, kept_edge, reads)
+        if default is None or value is None or default[0] is None or value[0] is None or not default[0].is_Number:
+            return None
+        condition = symbolic.pystr_to_symbolic(guard.branches[0][0].as_string)
+        index = symbolic.pystr_to_symbolic(str(kept_edge.data.subset[0][0]))
+        return Store(loop.loop_variable, bounds, index, symbolic.IfExpr(condition, value[0], default[0]), None, True)
+    return None
 
 
 def fill_value(block: ControlFlowBlock, name: str, desc: dt.Data) -> int | None:
@@ -682,10 +719,13 @@ def nonnegative_width(value: Any, facts: symbolic.Facts) -> bool:
     return symbolic.holds(symbolic.Relation(symbolic.RelationKind.LE, zero, value), facts)
 
 
-def scan_segments(chain: list[ControlFlowBlock], state: SDFGState, name: str) -> symbolic.Premise | None:
+def scan_segments(
+    chain: list[ControlFlowBlock], state: SDFGState, name: str, checked: str | None = None
+) -> symbolic.Premise | None:
     """The disjoint-segments ``ORDER`` an exclusive prefix sum ``name``, ``state``'s one store into it, starts: the
     nearest writer of the summed widths stores a nonnegative closed form of its iterator at ``i + b``, so
-    ``name[x] + w(x) <= name[y]`` for ``x < y``, with ``w`` that closed form at the width read with ``name[x]``."""
+    ``name[x] + w(x) <= name[y]`` for ``x < y``, with ``w`` that closed form at the width read with ``name[x]``.
+    ``checked`` names a widths array a run-time check proved nonnegative where the fact is used."""
     edges = write_edges(state, name)
     if len(edges) != 1 or not isinstance(edges[0][1].src, Scan):
         return None
@@ -735,7 +775,7 @@ def scan_segments(chain: list[ControlFlowBlock], state: SDFGState, name: str) ->
         return None
     # A stored comparison counts 1 where it holds (a compaction's keep flag)
     value = symbolic.IfExpr(store.value, 1, 0) if isinstance(store.value, sympy.logic.boolalg.Boolean) else store.value
-    if not isinstance(value, sympy.Expr) or not nonnegative_width(value, sdfg.facts()):
+    if not isinstance(value, sympy.Expr) or (widths != checked and not nonnegative_width(value, sdfg.facts())):
         return None
     # Element x of ``name`` sums the widths before element x - start(target) + start(source)
     at = itervar + symbolic.simplify(source[0][0] - target[0][0] - shift)
@@ -1046,6 +1086,50 @@ def checked_fact(block: ControlFlowBlock, name: str) -> symbolic.Premise | None:
                 return fact
         current = region if conditional is None else conditional
     return None
+
+
+def min_checked_segments(block: ControlFlowBlock, name: str) -> symbolic.Premise | None:
+    """The disjoint-segments ``ORDER`` of the exclusive prefix sum ``name`` where ``block`` runs under ``m >= 0``, ``m``
+    the minimum the scan's state reduces from the same widths (a lifted counter's check of a negative step)."""
+    current = block
+    while isinstance(current.parent_graph, ControlFlowRegion) and not isinstance(current.parent_graph, SDFG):
+        region = current.parent_graph
+        conditional = region.parent_graph
+        if isinstance(conditional, ConditionalBlock) and not writes(conditional, name):
+            condition = next((c for c, branch in conditional.branches if branch is region), None)
+            test = None if condition is None else ast.parse(condition.as_string.strip(), mode="eval").body
+            if (
+                isinstance(test, ast.Compare)
+                and isinstance(test.left, ast.Name)
+                and len(test.ops) == 1
+                and isinstance(test.ops[0], ast.GtE)
+                and isinstance(test.comparators[0], ast.Constant)
+                and test.comparators[0].value == 0
+            ):
+                chain = preceding_chain(conditional)[0]
+                writer = next((b for b in chain if writes(b, name)), None)
+                lowest = next((b for b in chain if writes(b, test.left.id)), None)
+                widths = None if writer is not lowest else minimum_of(writer, test.left.id)
+                if widths is not None and isinstance(writer, SDFGState):
+                    return scan_segments(chain, writer, name, checked=widths)
+        current = region if conditional is None else conditional
+    return None
+
+
+def minimum_of(state: SDFGState, name: str) -> str | None:
+    """The array whose every element ``state``'s one write of ``name``, a min ``Reduce`` over all of it, bounds."""
+    edges = write_edges(state, name)
+    if len(edges) != 1 or not isinstance(edges[0][1].src, Reduce):
+        return None
+    node = edges[0][1].src
+    if detect_reduction_type(node.wcr) != dtypes.ReductionType.Min:
+        return None
+    inputs = [e for e in state.in_edges(node) if not e.data.is_empty()]
+    if len(inputs) != 1:
+        return None
+    source = inputs[0].data
+    desc = state.sdfg.arrays[source.data]
+    return source.data if covers_full_extent(source.subset, desc) else None
 
 
 def flag_fact(conditional: ConditionalBlock, condition: str, name: str) -> symbolic.Premise | None:
@@ -1459,7 +1543,7 @@ def facts_at(
         if fact is None:
             if nonneg is None:
                 nonneg = nonnegative_containers(sdfg)
-            fact = nondecreasing_fact(chain, name, desc, nonneg)
+            fact = nondecreasing_fact(chain, name, desc, nonneg) or min_checked_segments(block, name)
         if fact is not None:
             found.append(fact)
         elif nonneg is not None and name in nonneg:
@@ -1643,15 +1727,45 @@ def write_bounds(
         inner = bound_expression(inner, bindings, assigned)
         if inner is not None:
             guard = inner if guard == UNGUARDED else symbolic.pystr_to_symbolic(f"({guard}) and ({inner})")
-    # An inner loop repeats the access at the same place: the store is the same box in every one of its iterations
-    # unless its index or branch names the inner iterator
-    around = inner_iterators(state, loop)
-    named = {str(x) for lo, hi in box for x in (*lo.free_symbols, *hi.free_symbols)}
-    if guard != UNGUARDED:
-        named |= {str(x) for x in guard.free_symbols}
-    if around & named:
+    # An inner loop repeats the access at the same place, or, when the index steps with its iterator, sweeps the
+    # index over the iterator's range: the box spans both ends
+    if guard != UNGUARDED and inner_iterators(state, loop) & {str(x) for x in guard.free_symbols}:
         return None
+    region = state.parent_graph
+    while region is not None and region is not loop:
+        if isinstance(region, LoopRegion):
+            box = swept_box(box, region, bindings, assigned)
+            if box is None:
+                return None
+        region = region.parent_graph
     return (box, None) if guard == UNGUARDED else (box, guard)
+
+
+def swept_box(
+    box: list[tuple[Any, Any]], inner: LoopRegion, bindings: dict[str, Any], assigned: Counter
+) -> list[tuple[Any, Any]] | None:
+    """``box`` over every iteration of the inner loop ``inner``: each bound linear in its iterator takes the end of
+    the iterator's range that makes it lowest or highest."""
+    name = inner.loop_variable
+    if not any(name in {str(x) for x in (*lo.free_symbols, *hi.free_symbols)} for lo, hi in box):
+        return box
+    bounds = loop_analysis.loop_range(inner)
+    if bounds is None or bounds[2] != 1:
+        return None
+    first = bound_expression(symbolic.pystr_to_symbolic(str(bounds[0])), bindings, assigned)
+    last = bound_expression(symbolic.pystr_to_symbolic(str(bounds[1])), bindings, assigned)
+    if first is None or last is None:
+        return None
+    iterator = next((x for lo, hi in box for x in (*lo.free_symbols, *hi.free_symbols) if str(x) == name), None)
+    swept = []
+    for lo, hi in box:
+        slopes = [sympy.expand(e).coeff(iterator) for e in (lo, hi)]
+        if any(not slope.is_number or (e - slope * iterator).has(iterator) for slope, e in zip(slopes, (lo, hi))):
+            return None
+        low = lo.subs(iterator, first if slopes[0] >= 0 else last)
+        high = hi.subs(iterator, last if slopes[1] >= 0 else first)
+        swept.append((low, high))
+    return swept
 
 
 def resolved_range(loop: LoopRegion) -> tuple[Any, Any, Any] | None:
