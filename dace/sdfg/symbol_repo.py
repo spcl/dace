@@ -679,14 +679,18 @@ class SymbolRepo:
         )
 
 
-def in_conditional(state: SDFGState, sdfg: "SDFG") -> bool:
-    """Whether ``state`` lies inside a ``ConditionalBlock`` of ``sdfg``."""
-    region = state.parent_graph
+def reached_on_every_call(state: SDFGState, sdfg: "SDFG") -> bool:
+    """Whether ``state`` is reached on every call: no enclosing ConditionalBlock or maybe-zero-trip LoopRegion."""
+    from dace.transformation.passes.analysis import loop_analysis  # Avoid import loop
+
+    region: AbstractControlFlowRegion | SDFG | None = state.parent_graph
     while region is not None and region is not sdfg:
         if isinstance(region, ConditionalBlock):
-            return True
+            return False
+        if isinstance(region, LoopRegion) and not loop_analysis.loop_provably_at_least_one_iteration(region):
+            return False
         region = region.parent_graph
-    return False
+    return True
 
 
 def declared_assumptions(sdfg: "SDFG") -> list[Relation]:
@@ -706,7 +710,7 @@ def declared_assumptions(sdfg: "SDFG") -> list[Relation]:
     )
     declared.update(relation for relation in params.relations if relation_names(relation) <= taken)
     for state, node in nested_sdfg_entries(sdfg):
-        if in_conditional(state, sdfg):
+        if not reached_on_every_call(state, sdfg):
             continue
         mapped = {name: symbolic.pystr_to_symbolic(value) for name, value in node.symbol_mapping.items()}
         declared.update(
@@ -718,12 +722,12 @@ def declared_assumptions(sdfg: "SDFG") -> list[Relation]:
 
 
 def runtime_assumptions(sdfg: "SDFG") -> list[Relation]:
-    """The runtime assumptions stated of ``sdfg`` and of the unconditionally reachable SDFGs nested in it, over the
-    declared parameters of ``sdfg``."""
+    """The runtime assumptions stated of ``sdfg`` and of the nested SDFGs reached on every call, over the declared
+    parameters of ``sdfg``."""
     declared_params = sdfg.symbol_repo.params.types.keys()
     assumptions = OrderedSet(sdfg.symbol_repo.runtime_assumptions)
     for state, node in nested_sdfg_entries(sdfg):
-        if in_conditional(state, sdfg):
+        if not reached_on_every_call(state, sdfg):
             continue
         mapped = {name: symbolic.pystr_to_symbolic(value) for name, value in node.symbol_mapping.items()}
         assumptions.update(
