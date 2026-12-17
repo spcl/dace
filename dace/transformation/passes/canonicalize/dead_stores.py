@@ -272,6 +272,12 @@ def nested_leaf_covers(leaf: Any, desc: data.Array, reads: Reads | None, contain
     return reads is not None and nested_covers_reads(leaf, desc, reads, container)
 
 
+def from_a_view(state: SDFGState, edge: MultiConnectorEdge) -> bool:
+    """Whether ``edge`` binds a View to the array it views: the writes into the View land in the array, and one of
+    them may fold onto what the array holds (a WCR into the View), so the binding is no copy that overwrites it."""
+    return isinstance(edge.src, nodes.AccessNode) and isinstance(edge.src.desc(state.sdfg), data.View)
+
+
 def folds_onto(state: SDFGState, edge: MultiConnectorEdge) -> bool:
     """Whether ``edge`` writes the output of a Reduce without identity: it folds onto the values already there, so it
     reads them although no memlet says so (``s = 0`` before ``s = sum(x)`` lifted to a Reduce keeps its fill)."""
@@ -347,7 +353,7 @@ def covers_every_element(
 
 def copy_covers(state: SDFGState, edge, desc: data.Array, fixed: Fixed, reads: Reads | None = None) -> bool:
     """Whether the copy ``edge`` writes every element of ``desc`` (``fixed`` axes at that one index) or read."""
-    if edge.data.dynamic or edge.data.wcr is not None or edge.src.data == edge.dst.data:
+    if edge.data.dynamic or edge.data.wcr is not None or edge.src.data == edge.dst.data or from_a_view(state, edge):
         return False
     subset = edge.data.get_dst_subset(edge, state)
     if subset is None or len(subset.ranges) != len(desc.shape):
@@ -424,7 +430,7 @@ def copy_leaves(state: SDFGState, written: nodes.AccessNode, desc: data.Array) -
     if len(in_edges) != 1 or not isinstance(in_edges[0].src, nodes.AccessNode):
         return None
     edge = in_edges[0]
-    if edge.data.dynamic or edge.data.wcr is not None or edge.src.data == edge.dst.data:
+    if edge.data.dynamic or edge.data.wcr is not None or edge.src.data == edge.dst.data or from_a_view(state, edge):
         return None
     subset = edge.data.get_dst_subset(edge, state)
     if subset is None or len(subset.ranges) != len(desc.shape):
@@ -754,7 +760,7 @@ def overwriter(state: SDFGState, written: nodes.AccessNode) -> nodes.AccessNode 
                 cover += boxes or []
             elif isinstance(edge.src, nodes.Tasklet):
                 cover += exact_writes(state, edge.src, name) or []
-            elif isinstance(edge.src, nodes.AccessNode):
+            elif isinstance(edge.src, nodes.AccessNode) and not from_a_view(state, edge):
                 subset = edge.data.get_dst_subset(edge, state)
                 if isinstance(subset, subsets.Range):
                     cover.append(subset)
