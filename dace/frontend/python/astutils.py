@@ -460,7 +460,7 @@ class TreeCopier(ast.NodeTransformer):
         return ast.copy_location(ast.Constant(value=node.value, kind=node.kind), node)
 
     def visit(self, node):
-        if node.__class__.__name__ in {"Num", "Constant"}:
+        if node.__class__.__name__ == "Constant":
             method = "visit_" + node.__class__.__name__
             visitor = getattr(self, method, self.generic_visit)
             return visitor(node)

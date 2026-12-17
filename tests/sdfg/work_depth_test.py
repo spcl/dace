@@ -1,6 +1,8 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
 """Contains test cases for the work depth analysis."""
 
+import warnings
+
 import numpy as np
 import pytest
 import sympy as sp
@@ -520,6 +522,16 @@ x += 3
     code14 = "(a+b)*(c+d) + (e+f)*(g+h) + (i+j)*(k+l)"
     assert count_arithmetic_ops_code(code14) == 11, "Work should be 11"
     assert count_depth_code(code14) == 4, "Depth should be 4"
+
+
+def test_recognized_call_names_not_truncated():
+    """``astutils.unparse`` returns no trailing newline, so the callee name must not be sliced with ``[:-1]``;
+    otherwise every recognized intrinsic (``sin``, ``math.sqrt``, ...) becomes an unrecognized call."""
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        assert count_arithmetic_ops_code("y = sin(x) + math.sqrt(z)") == 3
+        assert count_depth_code("y = sin(x) + math.sqrt(z)") == 2
+    assert not [w for w in caught if "Unrecognized function" in str(w.message)]
 
 
 def one_node_sdfg(node: dace.nodes.LibraryNode, inputs: dict[str, str], outputs: dict[str, str]) -> dace.SDFG:
