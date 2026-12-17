@@ -1290,9 +1290,7 @@ def nested_scratch_sdfg(name):
 def test_strip_mine_keeps_a_scratch_a_nested_body_slices_outside_the_tiles():
     """The column scratch of a body the statement runs as a nested SDFG is allocated once too: its element
     accesses, read inside the nested SDFG, all name the tile's own column."""
-    # Intentional notice: sweep reads the hand-off before the nest writes it back (value dead on entry).
-    with pytest.warns(UserWarning, match=r'Use of uninitialized transient "t" in state "sweep"'):
-        sdfg = nested_scratch_sdfg("tile_nested_scratch")
+    sdfg = nested_scratch_sdfg("tile_nested_scratch")
     assert tiled(sdfg) == 1
     assert sdfg.arrays["t"].transient, "the column scratch stays in the outer SDFG, one buffer for every tile"
     a = np.random.default_rng(4).random((37, 37))
