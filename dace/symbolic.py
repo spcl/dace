@@ -1621,18 +1621,15 @@ def rounds_like_flooring(x, y, remainder) -> bool:
     return bool(y.is_positive and x.is_nonnegative and remainder.is_nonnegative)
 
 
-def quotient_is_nonnegative(self):
-    x, y = self.args
-    if x.is_nonnegative and y.is_positive:
-        return True
-
-
 #: The integer division heads: an integer, nonnegative over a nonnegative dividend and a positive divisor. SymPy looks up
 #: its assumption hooks by their underscored names, which the dict spells as keys.
 IntegerDivision = type(
     "IntegerDivision",
     (DaceFunction,),
-    {"_eval_is_integer": lambda self: True, "_eval_is_nonnegative": quotient_is_nonnegative},
+    {
+        "_eval_is_integer": lambda self: True,
+        "_eval_is_nonnegative": lambda self: True if self.args[0].is_nonnegative and self.args[1].is_positive else None,
+    },
 )
 
 
@@ -2299,19 +2296,13 @@ class Subscript(DaceFunction):
     def _subs(self, *args, **kwargs):
         return Subscript(*(a.subs(*args, **kwargs) for a in self.args))
 
-
-def subscript_str(expr: Subscript, printer) -> str:
-    """``a[i]`` under sympy's string printer, which spelled a ``Subscript`` inside a larger expression as a call,
-    ``Max(j, Subscript(off, 0))``: written back as code (an interstate assignment), that is a call to an undefined
-    ``Subscript``. DaCe's own printers keep their handling (C indexing, serialization)."""
-    if isinstance(printer, (CppPrinter, PythonPrinter, DaceSympySerializer)):
-        return printer._print_Function(expr)
-    indices = ", ".join(printer._print(a) for a in expr.args[1:])
-    return f"{printer._print(expr.args[0])}[{indices}]"
-
-
-# sympy's printers ask an expression for its ``_sympystr`` before their own by-class lookup.
-Subscript._sympystr = subscript_str
+    def _sympystr(self, printer) -> str:
+        """``a[i]`` under sympy's string printer, which spelled a nested ``Subscript`` as a call. DaCe's own printers
+        keep their handling (C indexing, serialization)."""
+        if isinstance(printer, (CppPrinter, PythonPrinter, DaceSympySerializer)):
+            return printer._print_Function(self)
+        indices = ", ".join(printer._print(a) for a in self.args[1:])
+        return f"{printer._print(self.args[0])}[{indices}]"
 
 
 def recombined_fraction(arg):
