@@ -9,7 +9,7 @@ from dace.data import Scalar, View
 from dace.memlet import Memlet
 from dace.sdfg import SDFG, SDFGState, nodes
 from dace.sdfg import utils as sdutil
-from dace.sdfg.state import LoopRegion, is_written
+from dace.sdfg.state import LoopRegion
 from dace.transformation import transformation
 from dace.transformation.helpers import inline_freed_nested_sdfgs
 
@@ -126,10 +126,6 @@ class MapToForLoop(transformation.SingleStateTransformation):
         # Everything below is the canonicalization PREFERENCE, not legality -- see
         # ``keep_reductions_parallel``.
         if self.keep_reductions_parallel:
-            # A map lifted on a proof the dependence test cannot redo: as a loop it would stay sequential.
-            if self.map_entry.map.proven_parallel:
-                return False
-
             # Refuse a map that still has a WCR (reduction) output. By this point
             # WCRToAugAssign has rewritten every conflict-free (injective) WCR into an
             # explicit RMW, so a surviving WCR output is a genuine parallel reduction.
@@ -387,11 +383,4 @@ class MapToForLoop(transformation.SingleStateTransformation):
 
         if self.inline_freed:
             inline_freed_nested_sdfgs(sdfg, freed)
-        if parallel:
-            from dace.transformation.passes.analysis import loop_analysis  # Avoid import loop
-
-            written = {n.data for st in loop_region.states() for n in st.data_nodes() if is_written(st, n)}
-            # Marked last: the signature must describe the loop as this lowering leaves it, the freed inlining
-            # above included (it rewrites accesses and assignments of the body).
-            loop_analysis.mark_known_parallel(loop_region, written)
         return node, nstate

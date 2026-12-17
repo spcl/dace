@@ -1391,22 +1391,6 @@ class Map:
         "pre-pass only while it is set, else reuses the order of its previous execution",
         serialize_if=lambda m: m.omp_range_privatize_stale is not None,
     )
-    proven_parallel = Property(
-        dtype=bool,
-        default=False,
-        category="Semantics",
-        desc="Lifted on a proof ``LoopToMap`` cannot redo (wavefront, stream compaction, a guard or contract): "
-        "canonicalization keeps this map instead of lowering it to a loop nothing would lift again. It adds no "
-        "parallelism: a map is independent whether or not this is set.",
-        serialize_if=lambda m: m.proven_parallel,
-    )
-    conflict_free_writes = ListProperty(
-        element_type=str,
-        category="Semantics",
-        desc="Containers whose read-modify-writes no two iterations collide on, by the array-fact proof or "
-        "contract the map's loop lifted on: an update of one is no reduction across the map",
-        serialize_if=lambda m: bool(m.conflict_free_writes),
-    )
     tile_widths = ListProperty(
         element_type=int,
         default=None,

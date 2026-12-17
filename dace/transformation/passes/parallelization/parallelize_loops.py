@@ -552,10 +552,7 @@ def lift(
         expanded = rescuing_buffers(xform, loop, facts, permissive) if expand_buffers else None
         if expanded is None:
             return False
-    # A known-parallel loop is mapped as it is: no sibling chain holds it, and its scale is the CPU specialization's
-    # to settle.
-    known_parallel = loop_analysis.is_known_parallel(loop)
-    if not proven and not known_parallel and hold_sibling_chains and held_sibling(loop, permissive, xform):
+    if not proven and hold_sibling_chains and held_sibling(loop, permissive, xform):
         return False
     if expanded:
         # avoid an import cycle
@@ -569,7 +566,7 @@ def lift(
         if xform.symbol_resolver is not None:
             xform.symbol_resolver.forget_within(sd)
     # A proof of independence replaces the dependence test, not the scale rule: a SMALL loop stays sequential.
-    if proven and not known_parallel and xform.keep_small_loops_sequential and spans_small_symbols(loop):
+    if proven and xform.keep_small_loops_sequential and spans_small_symbols(loop):
         return False
     if before_apply is not None:
         before_apply()
@@ -595,12 +592,6 @@ def lift(
         # LoopToMap ends the map at the loop bound; a strided map ends at its last iterate, or the memlets
         # propagated over it reach past the array (s351: ``range(0, 4 * N, 4)`` reading ``b[i + 3]``).
         node.map.range = subsets.Range([(rb, last, rs)])
-    # The caller's proof replaced the dependence test, whole or for its contract arrays (a compaction's scatter
-    # through the cursor), so nothing could lift this map's loop again.
-    if proven or permissive or xform.contract_arrays:
-        node.map.proven_parallel = True
-    # An update of a container no two iterations write alike is no reduction: ``accumulates`` reads this
-    node.map.conflict_free_writes = sorted((xform.contract_arrays | set(vouched)) - xform.assume_wcr)
     if facts:
         note = FACTS_NOTE.format(facts="; ".join(array_facts.describe(array, fact) for array, fact in facts))
         node.specialization_hint = "\n".join(h for h in (node.specialization_hint, note) if h)

@@ -2637,10 +2637,7 @@ def movable(match: AdjacencyScatter) -> bool:
     """Whether the slot loop can move innermost with only copy states between it and the entity loops."""
     slot, sdfg = match.slot, match.state.sdfg
     loops = [slot, *match.entity]
-    if (
-        any(loop.inverted or loop_analysis.is_known_parallel(loop) for loop in loops)
-        or len({l.update_before_condition for l in loops}) > 1
-    ):
+    if any(loop.inverted for loop in loops) or len({l.update_before_condition for l in loops}) > 1:
         return False
     copies = [b for b in slot.nodes() if b is not match.entity[0]]
     if len(copies) > 1 or any(not isinstance(b, SDFGState) or b is not slot.start_block for b in copies):
