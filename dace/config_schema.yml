@@ -579,6 +579,29 @@ required:
                             will raise an exception if such a Memlet is encountered. This allows the user
                             to have full control over all Maps in the SDFG.
 
+                    gpu_stream_scheduler:
+                        type: str
+                        title: GPU stream scheduling strategy
+                        description: >
+                            How the GPU code generator assigns streams and places host waits. "auto": one
+                            stream, and the host waits only before it reads or overwrites data that queued
+                            GPU work uses; a block that mixes host and GPU work falls back to "per_state"
+                            inside itself. "per_state": one stream, and every state waits for the GPU work
+                            it issued. "per_component": one stream per weakly connected component (up to
+                            max_concurrent_streams), and every state waits for the GPU work it issued, as
+                            the legacy CUDA code generator does.
+                        default: auto
+
+                    synchronize_on_exit:
+                        type: bool
+                        title: Synchronize GPU stream at SDFG exit
+                        description: >
+                            If enabled, the GPU stream is synchronized at every GPU sink state, so an SDFG
+                            is synchronous on return. Disable only when the host application shares one GPU
+                            stream across all SDFG calls and synchronizes at its own host reads. Sink states
+                            that write host-visible outputs are synchronized regardless of this setting.
+                        default: true
+
             #############################################
             # MPI compiler
             mpi:
