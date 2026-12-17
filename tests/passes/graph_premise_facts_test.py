@@ -89,13 +89,11 @@ def test_unique_pairs_map_a_coo_scatter():
 def test_a_coo_update_mapped_on_unique_pairs_stays_a_plain_update():
     """Reproducer: SciPy's ``coo_todense`` adds ``vals[k]`` into ``dense[rows[k], cols[k]]``. The pair fact maps the
     loop with a plain read-modify-write, and the accumulator pass then made it a WCR sum anyway (the index is no affine
-    function of ``k``), which the CPU lowered to range-private accumulators. The lift records ``dense`` as
-    conflict-free on the map, so the update stays a plain store."""
+    function of ``k``), which the CPU lowered to range-private accumulators. The pair fact proves ``dense``
+    conflict-free, so the update stays a plain store."""
     sdfg = coo_add_to_dense.to_sdfg(simplify=True)
     sdfg.add_data_assumption("rows", unique_pairs("cols"))
     canonicalize(sdfg, target="cpu")
-    entries = [n for n, parent in sdfg.all_nodes_recursive() if isinstance(n, dace.nodes.MapEntry)]
-    assert [e.map.conflict_free_writes for e in entries] == [["dense"]]
     wcr = [e.data.data for sd in sdfg.all_sdfgs_recursive() for st in sd.states() for e in st.edges() if e.data.wcr]
     assert wcr == []
     rows = np.array([0, 0, 1, 2, 2, 1], dtype=np.int64)
@@ -123,11 +121,11 @@ def test_a_coo_update_without_the_pair_fact_is_versioned_on_its_joint_key():
     canonicalize(sdfg, target="cpu")
     assert sum(isinstance(r, ConditionalBlock) for r in sdfg.all_control_flow_regions(recursive=True)) == 1
     bodies = [
-        (n.map.conflict_free_writes, scope_has_wcr(parent, n))
+        scope_has_wcr(parent, n)
         for n, parent in sdfg.all_nodes_recursive()
         if isinstance(n, dace.nodes.MapEntry) and n.map.label == "single_state_body_map"
     ]
-    assert sorted(bodies) == [([], True), (["dense"], False)]
+    assert sorted(bodies) == [False, True]
     vals = np.arange(6, dtype=np.float64) + 1
     for rows, cols in (([0, 0, 1, 2, 2, 1], [1, 2, 0, 0, 3, 3]), ([0, 0, 1, 2, 0, 1], [1, 2, 0, 0, 1, 0])):
         dense = np.ones((3, 4))

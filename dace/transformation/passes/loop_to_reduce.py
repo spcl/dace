@@ -750,9 +750,7 @@ def accumulates(state: SDFGState, tasklet: nodes.Tasklet, cache: WcrRescues) -> 
             rename = mapped
             scope = outer.entry_node(nsdfg)
             while scope is not None:
-                # Conflict-free map writes are already proven independent.
-                proven = targets <= set(scope.map.conflict_free_writes)
-                if not proven and not all(separates(rename.get(param), param) for param in scope.map.params):
+                if not all(separates(rename.get(param), param) for param in scope.map.params):
                     return not private_to_scope(outer, scope, targets)
                 scope = outer.entry_node(scope)
             block = outer

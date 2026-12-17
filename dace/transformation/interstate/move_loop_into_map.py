@@ -1109,10 +1109,8 @@ class MoveLoopIntoMap(transformation.MultiStateTransformation):
             nsdfg.sdfg,
             self.loop.update_before_condition,
         )
-        # The replica is the same loop around the nest: it stays as pinned and as conflict-free as the original
+        # The replica is the same loop around the nest: it stays as pinned as the original
         inner_loop.pinned_by = self.loop.pinned_by
-        inner_loop.conflict_free_writes = self.loop.conflict_free_writes
-        inner_loop.conflict_free_header = self.loop.conflict_free_header
         inner_loop.add_node(nested_state, is_start_block=True)
         nsdfg.sdfg.remove_node(nested_state)
         nsdfg.sdfg.add_node(inner_loop, is_start_block=True)
