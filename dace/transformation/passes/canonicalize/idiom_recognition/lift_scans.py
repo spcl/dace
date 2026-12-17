@@ -59,6 +59,7 @@ from dace.transformation import pass_pipeline as ppl
 from dace.transformation import transformation
 from dace.transformation.interstate.loop_to_map import LoopLift, Refusal
 from dace.transformation.passes.analysis import canon_stats, loop_analysis, scopes
+from dace.transformation.passes.analysis.array_facts import preceding_chain
 from dace.transformation.passes.analysis.loop_analysis import get_init_assignment, get_loop_end, get_loop_stride
 from dace.transformation.passes.analysis.recurrence import (
     Leaf,
@@ -4054,19 +4055,29 @@ class LiftScans(ppl.Pass):
         loop-invariant offset. A form that still reads a loop-assigned symbol whose own form is not resolved is
         refused: that symbol may change non-affinely from one iteration to the next, so substituting it as an opaque
         invariant would hand ``LoopToMap`` an unsound closed form."""
-        indexed: set[str] = set()
+        users: dict[str, OrderedSet[SDFGState]] = {}
         for state in loop.states():
             for edge in state.edges():
                 if edge.data is None or edge.data.is_empty():
                     continue
                 for sub in (edge.data.subset, edge.data.other_subset):
                     if sub is not None:
-                        indexed |= {str(s) for s in sub.free_symbols}
+                        for s in sub.free_symbols:
+                            users.setdefault(str(s), OrderedSet()).add(state)
         sites: dict[str, list[str]] = {}
+        defined: dict[str, ControlFlowBlock] = {}
         for edge in loop.all_interstate_edges():
             for name, rhs in edge.data.assignments.items():
                 sites.setdefault(name, []).append(rhs)
-        loop_var = str(getattr(loop, "loop_variable", ""))
+                defined[name] = edge.dst
+        # A fresh index stands for its value only where its assignment ran earlier in the same iteration
+        indexed = {
+            name
+            for name, states in users.items()
+            if name in defined
+            and all(state is defined[name] or defined[name] in preceding_chain(state)[0] for state in states)
+        }
+        loop_var = loop.loop_variable
         forms: dict[str, Any] = {}
         changed = True
         while changed:

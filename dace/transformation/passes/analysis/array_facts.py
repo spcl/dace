@@ -500,7 +500,10 @@ def staged_increment(state: SDFGState, edge: Any, depth: int = SUBSTITUTION_DEPT
     if text is None:
         return None
     inputs = [e for e in state.in_edges(node) if e.dst_conn]
-    if any(e.data.data is None or e.data.subset is None or e.data.subset.num_elements() != 1 for e in inputs):
+    # A container enters the value by its name, so only a single-element one may: ``W[i]`` would read as ``W``
+    if any(
+        e.data.data is None or e.data.subset is None or state.sdfg.arrays[e.data.data].total_size != 1 for e in inputs
+    ):
         return None
     if text in node.in_connectors and len(inputs) == 1:
         return staged_increment(state, inputs[0], depth - 1)
@@ -527,7 +530,11 @@ def loop_accumulator_width(loop: LoopRegion, acc: str, assigned: Counter) -> Any
         if value is None:
             return None
     own = next((x for x in value.free_symbols if str(x) == acc), None)
-    return None if own is None else symbolic.simplify(value - own)
+    width = None if own is None else symbolic.simplify(value - own)
+    # A container the loop writes changes between iterations, though it reads as a name
+    if width is None or any(writes(loop, str(x)) for x in width.free_symbols):
+        return None
+    return width
 
 
 def real_connectors(state: SDFGState, node: nodes.Tasklet) -> set[str]:
