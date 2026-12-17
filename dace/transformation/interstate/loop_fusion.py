@@ -89,13 +89,6 @@ class LoopFusion(transformation.MultiStateTransformation):
         desc="Refuse a pair with an independently parallel loop: serializing it is LoopToMap's work undone.",
     )
 
-    dont_mix_known_parallel = properties.Property(
-        dtype=bool,
-        default=True,
-        desc="Fuse a known-parallel loop with one that is not only if that one is provably parallel (it is then "
-        "marked known-parallel before the merge): fusing it with a sequential loop serializes independent work.",
-    )
-
     @classmethod
     def expressions(cls):
         return [
@@ -152,10 +145,6 @@ class LoopFusion(transformation.MultiStateTransformation):
         # this is already true of every candidate; the guard keeps it correct if it runs earlier.
         if self.defer_doall and (loop_parallelizes(first) or loop_parallelizes(second)):
             return False
-        known1, known2 = loop_analysis.is_known_parallel(first), loop_analysis.is_known_parallel(second)
-        if self.dont_mix_known_parallel and known1 != known2:
-            if not loop_parallelizes(second if known1 else first):
-                return False
         return self._fusion_legal(first, second, acc1, acc2) and not self._iterator_read_after(graph, first, second)
 
     @staticmethod
@@ -187,22 +176,8 @@ class LoopFusion(transformation.MultiStateTransformation):
         if not self._same_iteration_space(first, second):
             merge_adjacent(graph, first, second)
             return
-        known1, known2 = loop_analysis.is_known_parallel(first), loop_analysis.is_known_parallel(second)
-        # ``can_be_applied`` proved the unmarked one parallel when ``dont_mix_known_parallel`` let a mixed pair through.
-        promoted = self.dont_mix_known_parallel and known1 != known2
-        # Known-parallel survives a merge of two parallel loops whose bodies meet at the same iteration only.
-        acc1, acc2 = required(self._body_accesses(first)), required(self._body_accesses(second))
-        keeps_parallel = (known1 and known2 or promoted) and self._same_iteration_only(first, second, acc1, acc2)
-        # A container stays collision-free only if one body alone writes it: two scatters into it may meet.
-        free1, free2 = loop_analysis.conflict_free_writes(first), loop_analysis.conflict_free_writes(second)
-        conflict_free = (free1 - set(acc2[1])) | (free2 - set(acc1[1]))
         self._merge(sdfg, graph, first, second)
         self._contract_localized_intermediates(sdfg, first)
-        loop_analysis.forget_known_parallel(first)
-        if keeps_parallel:
-            loop_analysis.mark_known_parallel(first, conflict_free)
-        else:
-            loop_analysis.record_conflict_free_writes(first, conflict_free)
 
     # legality kernel (shared source of truth; the FuseScopes pass calls this transformation)
 
@@ -512,29 +487,6 @@ class LoopFusion(transformation.MultiStateTransformation):
             )
             for region in loop.all_control_flow_blocks()
         )
-
-    def _same_iteration_only(
-        self,
-        first: LoopRegion,
-        second: LoopRegion,
-        acc1: tuple[dict[str, list], dict[str, list]],
-        acc2: tuple[dict[str, list], dict[str, list]],
-    ) -> bool:
-        """Whether every access one body makes to a container the other writes hits the same point: the fused
-        iterations then stay as independent as the two loops' own were."""
-        r1, w1 = acc1
-        r2, w2 = acc2
-        if second.loop_variable and second.loop_variable != first.loop_variable:
-            r2 = self._rename_ivar(r2, second.loop_variable, first.loop_variable)
-            w2 = self._rename_ivar(w2, second.loop_variable, first.loop_variable)
-        for arr in (set(w1) & (set(r2) | set(w2))) | (set(w2) & set(r1)):
-            pairs = [(a, b) for a in w1.get(arr, []) for b in r2.get(arr, []) + w2.get(arr, [])]
-            pairs += [(a, b) for a in r1.get(arr, []) for b in w2.get(arr, [])]
-            if any(
-                a is None or b is None or not (self._same_point(a, b) or self._apart(first, a, b)) for a, b in pairs
-            ):
-                return False
-        return True
 
     def _apart(self, loop: LoopRegion, a, b) -> bool:
         """Whether ``a`` and ``b``, each swept over ``loop``'s whole range, touch no common element: no dependence

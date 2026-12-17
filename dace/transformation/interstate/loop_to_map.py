@@ -2679,7 +2679,7 @@ class LoopLift:
 
     def waives(self, name: str, permissive: bool) -> bool:
         """Whether dependence test waives conflicts for ``name`` under probe options."""
-        return permissive or name in self.contract_arrays or name in loop_analysis.conflict_free_writes(self.loop)
+        return permissive or name in self.contract_arrays
 
     def probe_resolver(self) -> SymbolResolver:
         """Resolver for probe facts, shared from pass or fresh."""
@@ -2755,9 +2755,7 @@ class LoopLift:
         # Fixed for the whole loop, so computed once and shared with every dependence test below.
         varying = iteration_varying_symbols(self.loop) - closed
         self.solver_facts = SolverFacts(self.loop, facts, varying)
-        # A loop marked known-parallel is mapped whatever its scale.
-        known_parallel = loop_analysis.is_known_parallel(self.loop)
-        if self.keep_small_loops_sequential and not known_parallel and spans_small_symbols(self.loop, facts):
+        if self.keep_small_loops_sequential and spans_small_symbols(self.loop, facts):
             return refuse(Refusal.SMALL, f"loop range {start}..{end} spans SMALL symbols only")
 
         # Requires a step of known sign
@@ -2844,15 +2842,7 @@ class LoopLift:
                 )
             return True
 
-        # A known-parallel signature is not trusted for carried transients or nested-SDFG accesses; re-derive here.
-        if loop_analysis.loop_provably_at_most_one_iteration(
-            self.loop, None if ctx is None else lift_facts(ctx, sdfg)
-        ) or (
-            known_parallel
-            and not closed
-            and not self.known_parallel_carries_transient(sdfg, ctx)
-            and not self.known_parallel_scoped_access_differs()
-        ):
+        if loop_analysis.loop_provably_at_most_one_iteration(self.loop, None if ctx is None else lift_facts(ctx, sdfg)):
             return leaves_nothing_live(
                 {k for e in self.loop.all_interstate_edges() for k in e.data.assignments} | {itervar}
             )
@@ -3271,129 +3261,6 @@ class LoopLift:
                         f"read-after-write conflict on {name} within the loop body - src_subset={src_subset}",
                     )
         return None
-
-    def known_parallel_carries_transient(self, sdfg: SDFG, ctx: Optional["LiftContext"]) -> bool:
-        """Whether a loop-local transient is carried with an observable value despite a known-parallel mark."""
-        loop_states = OrderedSet(self.loop.states())
-        if ctx is None:
-            # A transient only filled outside the loop is not shared.
-            local_transients = {
-                n.data for state in loop_states for n in state.data_nodes() if sdfg.arrays[n.data].transient
-            }
-            for name in list(local_transients):
-                outside = [
-                    state
-                    for state in sdfg.states()
-                    if state not in loop_states and any(dn.data == name for dn in state.data_nodes())
-                ]
-                if any(not dead_fill(state, name) for state in outside):
-                    local_transients.discard(name)
-        else:
-            _, local_transients = split_loop_containers(sdfg, loop_states, ctx)
-        if local_transients:
-            local_transients -= flow_read_outside(sdfg, self.loop, local_transients, ctx)
-            local_transients -= self.assume_private
-        if not local_transients:
-            return False
-        if not (
-            any(
-                n.data in local_transients and state.out_degree(n) > 0
-                for state in loop_states
-                for n in state.data_nodes()
-            )
-            or (local_transients & control_flow_reads(self.loop, ctx))
-        ):
-            return False
-        return bool(carried_local_transients(self.loop, local_transients, ctx, self.probe_resolver()))
-
-    def known_parallel_scoped_access_differs(self) -> bool:
-        """Whether nested-SDFG accesses in ``self.loop`` read a container at a different affine index."""
-        if not self.loop.loop_variable:
-            return False
-        loop_states = list(self.loop.states())
-        nested = [
-            (state, node) for state in loop_states for node in state.nodes() if isinstance(node, nodes.NestedSDFG)
-        ]
-        if not nested:
-            return False
-        itersym = symbolic.pystr_to_symbolic(self.loop.loop_variable)
-
-        def pattern(subset) -> tuple | None:
-            """Affine ``(slope, offset, width)`` of each subset dimension in the iteration variable."""
-            if not isinstance(subset, subsets.Range):
-                return None
-            dims = []
-            for low, high, unused_stride in subset.ndrange():
-                lo = sp.sympify(low)
-                slope = sp.diff(lo, itersym)
-                if itersym in slope.free_symbols:
-                    return None
-                offset = sp.expand(lo - slope * itersym)
-                if itersym in offset.free_symbols:
-                    return None
-                dims.append((str(slope), str(offset), str(sp.expand(sp.sympify(high) - lo))))
-            return tuple(dims)
-
-        def collect(ns_node, outers_by_conn, seen):
-            """Accesses ``ns_node``'s SDFG makes per connector through nested SDFGs."""
-            found = []
-            for conn, outers in outers_by_conn.items():
-                for inner_state in ns_node.sdfg.states():
-                    for dn in inner_state.data_nodes():
-                        if dn.data != conn:
-                            continue
-                        if inner_state.out_degree(dn) > 0:
-                            for e in inner_state.out_edges(dn):
-                                if e.data is None or e.data.is_empty():
-                                    continue
-                                if isinstance(e.dst, nodes.NestedSDFG):
-                                    if id(e.dst) not in seen:
-                                        for subset, chain, names, is_write in collect(
-                                            e.dst, {e.dst_conn: outers}, seen | {id(e.dst)}
-                                        ):
-                                            found.append((subset, chain + [ns_node], names, is_write))
-                                elif (subset := e.data.get_src_subset(e, inner_state)) is not None:
-                                    found.append((subset, [ns_node], outers, False))
-                        for e in inner_state.in_edges(dn):
-                            if e.data is None or e.data.is_empty():
-                                continue
-                            if isinstance(e.src, nodes.NestedSDFG):
-                                if id(e.src) not in seen:
-                                    for subset, chain, names, is_write in collect(
-                                        e.src, {e.src_conn: outers}, seen | {id(e.src)}
-                                    ):
-                                        found.append((subset, chain + [ns_node], names, is_write))
-                            elif (subset := e.data.get_dst_subset(e, inner_state)) is not None:
-                                found.append((subset, [ns_node], outers, True))
-            return found
-
-        reads: dict[str, list[tuple]] = {}
-        writes: dict[str, list[tuple]] = {}
-        for state, ns_node in nested:
-            # Outer container wired to each connector in this state, through map scopes.
-            wired: dict[str, set[str]] = {}
-            for edge in state.edges():
-                if edge.data is None or edge.data.is_empty():
-                    continue
-                if edge.src is ns_node:
-                    wired.setdefault(edge.src_conn, set()).add(edge.data.data)
-                elif edge.dst is ns_node:
-                    wired.setdefault(edge.dst_conn, set()).add(edge.data.data)
-            for subset, chain, outers, is_write in collect(ns_node, wired, {id(ns_node)}):
-                mapped = subset
-                for carrying in chain:
-                    mapped = _through_symbol_mapping(mapped, carrying)
-                pat = pattern(mapped)
-                if pat is None:
-                    continue
-                for outer_name in outers:
-                    (writes if is_write else reads).setdefault(outer_name, []).append(pat)
-        return any(
-            read_pat != write_pat
-            for name, read_pats in reads.items()
-            for read_pat in read_pats
-            for write_pat in writes.get(name, ())
-        )
 
     def carried_witness(self, sdfg: SDFG, name: str, loop_states: OrderedSet, ctx: "LiftContext") -> bool:
         """Whether the probe still analyzes loop-local transient ``name``."""

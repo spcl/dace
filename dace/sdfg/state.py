@@ -38,7 +38,6 @@ from dace.properties import (
     DebugInfoProperty,
     DictProperty,
     EnumProperty,
-    ListProperty,
     Property,
     SubsetProperty,
     SymbolicProperty,
@@ -4590,29 +4589,6 @@ class LoopRegion(ControlFlowRegion):
         desc="Non-empty if this loop is pinned sequential (a deliberate sequential fallback, e.g. the else branch of "
         "an ``if cond: parallel else: sequential`` specialization): who pinned it and why, which the CPF comment "
         "names. Parallelizing passes (``LoopToMap`` / ``LoopToReduce``) must leave a pinned loop as a loop.",
-    )
-    # Analysis caches (``loop_analysis.mark_known_parallel``), never serialized: what a pass learned of the loop holds
-    # only while the loop still matches the signature taken with it
-    known_parallel_signature = Property(
-        dtype=str,
-        default=None,
-        allow_none=True,
-        desc="Analysis cache, not serialized: the ``loop_signature`` taken when the iterations were independent by "
-        "construction (a map lowered to this loop, or a piece of one); ``loop_analysis.is_known_parallel`` holds while "
-        "the loop still matches it, and ``LoopToMap`` then lifts it without a dependence test",
-        serialize_if=lambda loop: False,
-    )
-    conflict_free_writes = ListProperty(
-        element_type=str,
-        desc="Analysis cache, not serialized: containers whose writes no two iterations collide on (the containers "
-        "the map this loop came from wrote); they hold while the header still matches ``conflict_free_header``",
-        serialize_if=lambda loop: False,
-    )
-    conflict_free_header = Property(
-        dtype=str,
-        default="",
-        desc="Analysis cache, not serialized: the loop header when ``conflict_free_writes`` was recorded",
-        serialize_if=lambda loop: False,
     )
     pipeline_depth = Property(
         dtype=int,

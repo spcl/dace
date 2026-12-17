@@ -4,7 +4,6 @@ Various analyses concerning LopoRegions, and utility functions to get informatio
 """
 
 import ast
-import hashlib
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Optional
@@ -12,7 +11,7 @@ from typing import TYPE_CHECKING, Optional
 import sympy
 from ordered_set import OrderedSet
 
-from dace import dtypes, subsets, symbolic
+from dace import dtypes, symbolic
 from dace.frontend.python import astutils
 from dace.sdfg import nodes
 from dace.sdfg.sdfg import SDFG, interstate_bound_names
@@ -33,122 +32,12 @@ if TYPE_CHECKING:
     from dace.properties import CodeBlock
 
 
-def loop_header_signature(loop: LoopRegion) -> str:
-    """The iterator and range of ``loop``, as text."""
-    codes = (loop.init_statement, loop.loop_condition, loop.update_statement)
-    return "|".join([loop.loop_variable or "", *(code.as_string if code is not None else "" for code in codes)])
-
-
 def body_local_symbols(loop: LoopRegion) -> set[str]:
     """The symbols ``loop``'s body defines: interstate assignments and the iterators of the loops inside it."""
     local = {name for edge in loop.all_interstate_edges() for name in edge.data.assignments}
     local |= {block.loop_variable for block in loop.all_control_flow_regions() if isinstance(block, LoopRegion)}
     local.discard(loop.loop_variable)
     return local
-
-
-def loop_signature(loop: LoopRegion) -> str:
-    """A digest of ``loop``'s header and of the elements one iteration reads and writes: per non-transient container,
-    the subsets of its top-level accesses (map scopes and nested SDFGs through their propagated memlets)
-    and its WCR ops, the values its edges assign to symbols some subset or condition of the body indexes by, and its
-    nested headers and branch conditions. A dimension that names a symbol the body defines is its full extent, so
-    inlining a nested body, renaming its blocks, moving a read through a body symbol or introducing a scratch scalar
-    keeps the digest; the assignment lines still tell ``k = i`` from ``k = i - 1``, and a rewrite that makes an
-    iteration touch another element or run under another condition does not."""
-    sdfg = loop.sdfg
-    local = body_local_symbols(loop)
-    states = list(loop.states())
-    shared = {name for name, desc in sdfg.arrays.items() if not desc.transient}
-
-    def per_iteration(name: str, subset) -> str:
-        if not isinstance(subset, subsets.Range):
-            return str(subset)
-        shape = sdfg.arrays[name].shape
-        ranges = [
-            (0, extent - 1, 1) if {str(free) for free in subsets.Range([rng]).free_symbols} & local else rng
-            for extent, rng in zip(shape, subset.ranges)
-        ]
-        return str(subsets.Range(ranges))
-
-    lines = []
-    for state in states:
-        scopes = state.scope_dict()
-        for node in state.data_nodes():
-            if node.data not in shared or scopes[node] is not None:
-                continue
-            lines.extend(
-                f"W {node.data} {per_iteration(node.data, edge.data.get_dst_subset(edge, state))} {edge.data.wcr}"
-                for edge in state.in_edges(node)
-                if not edge.data.is_empty()
-            )
-            lines.extend(
-                f"R {node.data} {per_iteration(node.data, edge.data.get_src_subset(edge, state))}"
-                for edge in state.out_edges(node)
-                if not edge.data.is_empty()
-            )
-    # The symbols a subset or a condition of the body indexes by: an assignment to one of them decides which element
-    # an iteration touches, so its value belongs in the digest even though the subset widens over it above.
-    indexed = {
-        str(sym)
-        for state in states
-        for edge in state.edges()
-        if edge.data is not None and edge.data.data in shared
-        for subset in (edge.data.subset, edge.data.other_subset)
-        if subset is not None
-        for sym in subset.free_symbols
-    }
-    for block in loop.all_control_flow_regions():
-        if isinstance(block, LoopRegion) and block is not loop:
-            lines.append(f"H {loop_header_signature(block)}")
-        elif isinstance(block, ConditionalBlock):
-            lines.extend(f"C {condition.as_string}" for condition, unused in block.branches if condition is not None)
-            indexed |= {
-                str(sym)
-                for condition, unused in block.branches
-                if condition is not None
-                for sym in condition.get_free_symbols()
-            }
-    for edge in loop.all_interstate_edges():
-        lines.extend(f"A {name} = {value}" for name, value in edge.data.assignments.items() if name in indexed)
-        lines.extend(
-            f"R {memlet.data} {per_iteration(memlet.data, memlet.subset)}"
-            for memlet in edge.data.get_read_memlets(sdfg.arrays, include_scalars=True)
-            if memlet.data in shared
-        )
-    return hashlib.sha1("\n".join([loop_header_signature(loop), *sorted(set(lines))]).encode()).hexdigest()
-
-
-def mark_known_parallel(loop: LoopRegion, conflict_free: Iterable[str] = ()) -> None:
-    """Records that ``loop``'s iterations are independent as it stands now, and that its writes to the
-    ``conflict_free`` containers never collide under its current header."""
-    loop.known_parallel_signature = loop_signature(loop)
-    names = sorted(set(conflict_free))
-    if names:
-        record_conflict_free_writes(loop, names)
-
-
-def record_conflict_free_writes(loop: LoopRegion, names: Iterable[str]) -> None:
-    """Records that ``loop``'s writes to ``names`` never collide under its current header (none: forgets it)."""
-    loop.conflict_free_writes = sorted(set(names))
-    loop.conflict_free_header = loop_header_signature(loop) if loop.conflict_free_writes else ""
-
-
-def forget_known_parallel(loop: LoopRegion) -> None:
-    """Drops the known-parallel mark of ``loop`` (its conflict-free writes stay)."""
-    loop.known_parallel_signature = None
-
-
-def is_known_parallel(loop: LoopRegion) -> bool:
-    """Whether ``loop`` is known-parallel and unchanged since it was marked: a pass that rewrites its body or header
-    (an interchange swapping headers, a WCR turned into an explicit update) leaves it to the dependence test."""
-    return loop.known_parallel_signature is not None and loop.known_parallel_signature == loop_signature(loop)
-
-
-def conflict_free_writes(loop: LoopRegion) -> frozenset[str]:
-    """The containers whose writes no two iterations of ``loop`` collide on, while its header is the one recorded."""
-    if not loop.conflict_free_writes or loop.conflict_free_header != loop_header_signature(loop):
-        return frozenset()
-    return frozenset(loop.conflict_free_writes)
 
 
 def symbol_use_sites(sdfg: "SDFG") -> tuple[dict[str, set[int]], set[str]]:
