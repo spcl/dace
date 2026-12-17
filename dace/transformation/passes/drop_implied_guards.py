@@ -23,7 +23,7 @@ import re
 
 import sympy
 
-from dace import SDFG, SDFGState, dtypes, graphlib, symbolic
+from dace import SDFG, Memlet, SDFGState, dtypes, graphlib, symbolic
 from dace.frontend import operations
 from dace.properties import CodeBlock
 from dace.sdfg import nodes
@@ -401,8 +401,15 @@ def drop_implied_guard(guard: ImpliedGuard) -> None:
     nest = map_body(guard.state, guard.guarded)
     name = str(next(iter(guard.conjunct.free_symbols)))
     if not reads(nest.sdfg, name):
-        for edge in [e for e in guard.state.in_edges(nest) if e.dst_conn == name]:
-            guard.state.remove_memlet_path(edge, remove_orphans=True)
+        state = guard.state
+        for edge in [e for e in state.in_edges(nest) if e.dst_conn == name]:
+            source = state.memlet_path(edge)[0].src
+            state.remove_memlet_path(edge, remove_orphans=True)
+            # A count left without readers inside a map still belongs to its scope: codegen emits a node that no
+            # path ties to the scope exit outside the scope
+            scope = state.scope_dict().get(source)
+            if source in state.nodes() and scope is not None and state.out_degree(source) == 0:
+                state.add_nedge(source, state.exit_node(scope), Memlet())
         nest.remove_in_connector(name)
         nest.sdfg.remove_data(name, validate=False)
 

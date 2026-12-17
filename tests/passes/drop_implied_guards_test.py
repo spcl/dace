@@ -7,7 +7,7 @@ import pytest
 import dace
 from dace.sdfg import nodes
 from dace.transformation.passes.canonicalize.pipeline import canonicalize, stage_labels
-from dace.transformation.passes.drop_implied_guards import DropImpliedGuards, implied_guards
+from dace.transformation.passes.drop_implied_guards import DropImpliedGuards, drop_implied_guard, implied_guards
 
 K, N = dace.symbol("K"), dace.symbol("N")
 SIZES = {"K": 6, "N": 16}
@@ -147,6 +147,23 @@ def implied_guards_everywhere(sdfg: dace.SDFG) -> list:
     return [g for nested in sdfg.all_sdfgs_recursive() for g in implied_guards(nested)]
 
 
+# Reproducer: Tactics blocker 10, the count lost its reader inside the level map and was emitted outside it, where the
+# C++ named an undeclared ``count`` and loop iterator
+def test_one_guard_dropped_alone_keeps_its_count_inside_the_map() -> None:
+    sut = canonical(clip, fused=False)
+    (guard,) = implied_guards_everywhere(sut)
+
+    drop_implied_guard(guard)
+    sut.validate()
+
+    z, lim = clipping_inputs()
+    flag, out = np.zeros(z.shape, bool), np.full(z.shape, -1.0)
+    ref_flag, ref_out = flag.copy(), out.copy()
+    sut(z=z, lim=lim, flag=flag, out=out, **SIZES)
+    reference(z, lim, ref_flag, ref_out)
+    assert np.array_equal(flag, ref_flag) and np.array_equal(out, ref_out)
+
+
 if __name__ == "__main__":
     test_count_guard_implied_by_the_flag_is_dropped_and_the_result_is_unchanged(True)
     test_count_guard_implied_by_the_flag_is_dropped_and_the_result_is_unchanged(False)
@@ -154,3 +171,4 @@ if __name__ == "__main__":
     test_without_the_guard_the_flag_map_and_the_clipping_map_fuse()
     test_a_guard_over_a_different_flag_is_kept()
     test_a_count_that_can_go_negative_keeps_its_guard()
+    test_one_guard_dropped_alone_keeps_its_count_inside_the_map()
