@@ -315,10 +315,8 @@ def _generic_FunctionDef(t, symbols, inferred_symbols):
         _dispatch(deco, symbols, inferred_symbols)
 
     if getattr(t, "returns", False):
-        if isinstance(t.returns, ast.NameConstant):
-            if t.returns.value is not None:
-                _dispatch(t.returns, symbols, inferred_symbols)
-        else:
+        # A ``-> None`` annotation has no type to infer.
+        if not (isinstance(t.returns, ast.Constant) and t.returns.value is None):
             _dispatch(t.returns, symbols, inferred_symbols)
 
     _dispatch(t.args, symbols, inferred_symbols)
@@ -385,18 +383,23 @@ def _Str(t, symbols, inferred_symbols):
     return dtypes.pointer(dtypes.int8)
 
 
+def _is_str_constant(node: ast.AST) -> bool:
+    # ``ast.Str`` was removed in Python 3.14; it matched a string ``ast.Constant``.
+    return isinstance(node, ast.Constant) and isinstance(node.value, str)
+
+
 def _FormattedValue(t, symbols, inferred_symbols):
     # FormattedValue(expr value, int? conversion, expr? format_spec)
     _dispatch(t.value, symbols, inferred_symbols)
 
     if t.format_spec is not None:
-        if not isinstance(t.format_spec, ast.Str):
+        if not _is_str_constant(t.format_spec):
             _dispatch(t.format_spec, symbols, inferred_symbols)
 
 
 def _JoinedStr(t, symbols, inferred_symbols):
     for value in t.values:
-        if not isinstance(value, ast.Str):
+        if not _is_str_constant(value):
             _dispatch(value, symbols, inferred_symbols)
     return dtypes.pointer(dtypes.int8)
 
