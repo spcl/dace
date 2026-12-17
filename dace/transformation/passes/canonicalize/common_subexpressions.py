@@ -243,7 +243,7 @@ class EliminateCommonSubexpressions(ppl.Pass):
     def should_reapply(self, modified: ppl.Modifies) -> bool:
         return self.reads and bool(modified & (ppl.Modifies.AccessNodes | ppl.Modifies.Memlets))
 
-    def apply_pass(self, sdfg: SDFG, _: dict[str, Any]) -> int | None:
+    def apply_pass(self, sdfg: SDFG, pipeline_results: dict[str, Any]) -> int | None:
         merged = 0
         for sd in sdfg.all_sdfgs_recursive():
             counts, interstate = access_counts(sd) if self.values else ({}, set())
