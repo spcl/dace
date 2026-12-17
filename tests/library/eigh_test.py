@@ -12,8 +12,8 @@ import pytest
 import dace
 from dace.codegen import common
 from dace.libraries.linalg import Eigh
-from dace.transformation.passes.canonicalize.finalize import finalize_for_target, offload_to_gpu
 from dace.transformation.passes.canonicalize.pipeline import canonicalize
+from dace.transformation.passes.finalize.finalize import finalize_for_target, offload_to_gpu
 
 N = 12
 DTYPES = [dace.float32, dace.float64, dace.complex64, dace.complex128]

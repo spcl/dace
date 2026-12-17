@@ -1,6 +1,6 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
 """Regression test for a crash in the canonicalize finalize tail's nested-SDFG schedule
-handling (``dace/transformation/passes/canonicalize/finalize.py``).
+handling (``dace/transformation/passes/finalize/finalize.py``).
 
 ``libnode_is_sequential`` used to read ``state.sdfg.parent_nsdfg_node.schedule`` to decide
 whether a library node lives inside a "Sequential-scheduled nested SDFG". A ``NestedSDFG``
@@ -21,8 +21,8 @@ import dace
 from dace import dtypes
 from dace.libraries.standard.nodes.reduce import Reduce
 from dace.sdfg.dealias import convert_legacy_nested_sdfgs
-from dace.transformation.passes.canonicalize.finalize import libnode_is_sequential
 from dace.transformation.passes.cpu_specialization.decide_cpu_parallel_axes import DecideCpuParallelAxes
+from dace.transformation.passes.finalize.finalize import libnode_is_sequential
 
 
 def _build_nested_reduce_in_parallel_map():

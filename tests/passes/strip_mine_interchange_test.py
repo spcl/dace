@@ -16,10 +16,10 @@ import dace
 from dace import dtypes
 from dace.sdfg.propagation import propagate_memlets_sdfg
 from dace.sdfg.state import LoopRegion
-from dace.transformation.passes.canonicalize.finalize import finalize_for_target
 from dace.transformation.passes.canonicalize.pipeline import canonicalize
 from dace.transformation.passes.cpu_specialization import strip_mine_interchange as smi
 from dace.transformation.passes.cpu_specialization.supply_num_threads import SupplyNumThreads
+from dace.transformation.passes.finalize.finalize import finalize_for_target
 
 N = dace.symbol("N")
 

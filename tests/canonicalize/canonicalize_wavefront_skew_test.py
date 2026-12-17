@@ -14,8 +14,8 @@ import dace
 from dace import symbolic
 from dace.sdfg.state import LoopRegion
 from dace.transformation.interstate.loop_to_map import LoopToMap
-from dace.transformation.passes.canonicalize.finalize import finalize_for_target
 from dace.transformation.passes.canonicalize.pipeline import canonicalize
+from dace.transformation.passes.finalize.finalize import finalize_for_target
 from dace.transformation.passes.parallelization.parallelize_loops import ParallelizeLoops, ProbeSession, probes_of
 from dace.transformation.passes.parallelization.wavefront.skew import SKEW_P_PREFIX, SKEW_T_PREFIX, WavefrontSkew
 

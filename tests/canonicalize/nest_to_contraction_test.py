@@ -9,10 +9,10 @@ from dace.codegen import common
 from dace.libraries.blas import nodes as blas
 from dace.libraries.linalg.nodes.tensordot import TensorDot
 from dace.sdfg.state import LoopRegion
-from dace.transformation.passes.canonicalize.finalize import finalize_for_target, offload_to_gpu
 from dace.transformation.passes.canonicalize.idiom_recognition.contraction import Contraction, Operand
 from dace.transformation.passes.canonicalize.idiom_recognition.lift_contractions import LiftContractions, add_einsum
 from dace.transformation.passes.canonicalize.pipeline import canonicalize
+from dace.transformation.passes.finalize.finalize import finalize_for_target, offload_to_gpu
 
 NB, N, K, M = (dace.symbol(s, dace.int64) for s in ("NB", "N", "K", "M"))
 SIZES = dict(NB=5, N=6, K=7, M=8)

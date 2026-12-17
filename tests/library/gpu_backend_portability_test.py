@@ -39,7 +39,7 @@ from dace.libraries.standard.nodes.scan import Scan, ScanOp
 from dace.libraries.standard.nodes.symmetrize import Symmetrize
 from dace.library import get_environments_and_dependencies
 from dace.transformation.auto.auto_optimize import set_fast_implementations
-from dace.transformation.passes.canonicalize.finalize import (
+from dace.transformation.passes.finalize.finalize import (
     canonicalize_fast_library_priority,
     canonicalize_set_fast_implementations,
 )

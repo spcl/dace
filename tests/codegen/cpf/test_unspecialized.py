@@ -11,8 +11,8 @@ import pytest
 
 import dace
 from dace.codegen.cpf import render
-from dace.transformation.passes.canonicalize.finalize import finalize_for_target, offload_to_gpu
 from dace.transformation.passes.canonicalize.pipeline import canonicalize
+from dace.transformation.passes.finalize.finalize import finalize_for_target, offload_to_gpu
 from tests.codegen.cpf.conftest import assert_matches, build_standalone, call_standalone, entry_argtypes
 from tests.codegen.cpf.test_emission_cuda import nvcc_library
 

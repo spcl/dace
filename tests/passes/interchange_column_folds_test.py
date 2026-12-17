@@ -7,9 +7,9 @@ import numpy as np
 
 import dace
 from dace.libraries.standard.nodes.reduce import Reduce
-from dace.transformation.passes.canonicalize.finalize import finalize_for_target
 from dace.transformation.passes.canonicalize.pipeline import canonicalize
 from dace.transformation.passes.cpu_specialization.interchange_column_folds import InterchangeColumnFolds
+from dace.transformation.passes.finalize.finalize import finalize_for_target
 
 N, K = (dace.symbol(name, dace.int64, positive=True) for name in ("N", "K"))
 

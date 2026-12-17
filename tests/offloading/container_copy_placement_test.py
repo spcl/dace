@@ -5,7 +5,7 @@ import numpy as np
 import pytest
 
 import dace
-from dace.transformation.passes.canonicalize.finalize import apply_gpu_storage
+from dace.transformation.passes.finalize.finalize import apply_gpu_storage
 
 N = dace.symbol("N")
 

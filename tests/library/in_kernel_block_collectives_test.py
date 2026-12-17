@@ -181,8 +181,8 @@ def test_row_find_first_in_a_kernel_matches_numpy():
 def test_a_complex_block_reduce_starts_from_a_cpp_identity():
     """A complex row sum lowers to a block reduction whose accumulator starts at the identity spelled in C++:
     Python's ``0j`` is a GNU ``_Complex int`` literal there, which HIP refuses to convert (vexx_k)."""
-    from dace.transformation.passes.canonicalize.finalize import finalize_for_target, offload_to_gpu
     from dace.transformation.passes.canonicalize.pipeline import canonicalize
+    from dace.transformation.passes.finalize.finalize import finalize_for_target, offload_to_gpu
 
     n = dace.symbol("n", dtype=dace.int64, positive=True)
 

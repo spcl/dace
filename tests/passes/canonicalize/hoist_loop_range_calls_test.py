@@ -1,5 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
-"""Tests for :class:`~dace.transformation.passes.canonicalize.hoist_loop_range_calls.HoistLoopRangeCalls`.
+"""Tests for :class:`~dace.transformation.passes.finalize.hoist_loop_range_calls.HoistLoopRangeCalls`.
 
 The pass binds a call-bearing map STEP to a fresh symbol so the emitted increment is a plain
 name. Minting that symbol is where dtype identity bites: on this branch ``dtype`` is part of a
@@ -24,12 +24,12 @@ import dace
 from dace import subsets, symbolic
 from dace.sdfg import nodes
 from dace.sdfg.state import SDFGState
-from dace.transformation.passes.canonicalize.hoist_loop_range_calls import (
+from dace.transformation.passes.canonicalize.pipeline import canonicalize
+from dace.transformation.passes.finalize.hoist_loop_range_calls import (
     RANGE_SYMBOL_PREFIX,
     HoistLoopRangeCalls,
     contains_call,
 )
-from dace.transformation.passes.canonicalize.pipeline import canonicalize
 
 
 def chunked_map_sdfg(

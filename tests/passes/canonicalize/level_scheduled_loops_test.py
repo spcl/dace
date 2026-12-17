@@ -11,8 +11,8 @@ import dace
 from dace import symbolic
 from dace.sdfg import nodes
 from dace.sdfg.state import ConditionalBlock, LoopRegion
-from dace.transformation.passes.canonicalize.finalize import finalize_for_target
 from dace.transformation.passes.canonicalize.pipeline import canonicalize
+from dace.transformation.passes.finalize.finalize import finalize_for_target
 from dace.transformation.passes.parallelization.contracts.versioning import ROWS_PER_LEVEL
 from tests.helpers.isolation import exit_code
 

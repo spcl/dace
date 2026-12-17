@@ -151,7 +151,7 @@ def test_data_dependent_value_selecting_guard_is_if_convertible():
 def test_s276_lowers_to_a_per_lane_blend():
     """End-to-end: s276 vectorizes (a ``TileITE`` blend) and stays value-correct."""
     from dace.libraries.tileops.nodes import TileITE
-    from dace.transformation.passes.canonicalize.finalize import finalize_for_target
+    from dace.transformation.passes.finalize.finalize import finalize_for_target
 
     base, checker = mp.CORPORA["tsvc"][1]("s276_d_single")
     sd = copy.deepcopy(base)

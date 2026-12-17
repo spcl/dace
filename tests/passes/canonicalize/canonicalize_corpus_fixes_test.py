@@ -56,8 +56,8 @@ def test_finalize_does_not_persist_reduction_scalar():
     (``__state->x``) and breaks the OpenMP ``reduction(op:var)`` clause -- the go_fast
     ``trace`` failure (``reduction(+:__state->__0_trace)`` did not compile). The
     accumulator must stay a non-persistent (register) local."""
-    from dace.transformation.passes.canonicalize.finalize import finalize_for_target
     from dace.transformation.passes.canonicalize.pipeline import canonicalize
+    from dace.transformation.passes.finalize.finalize import finalize_for_target
 
     Nsym = dace.symbol("N", dtype=dace.int64)
 
@@ -112,8 +112,8 @@ def test_finalize_selects_openmp_for_reduce():
     import numpy as np
 
     from dace.libraries.standard.nodes.reduce import Reduce
-    from dace.transformation.passes.canonicalize.finalize import finalize_for_target
     from dace.transformation.passes.canonicalize.pipeline import canonicalize
+    from dace.transformation.passes.finalize.finalize import finalize_for_target
 
     header = os.path.join(os.path.dirname(os.path.abspath(dace.__file__)), "runtime", "include", "dace", "reduction.h")
     with open(header) as f:
@@ -172,8 +172,8 @@ def test_finalize_selects_openmp_scan_for_prefix_scan():
     import numpy as np
 
     from dace.libraries.standard.nodes.scan import Scan
-    from dace.transformation.passes.canonicalize.finalize import finalize_for_target
     from dace.transformation.passes.canonicalize.pipeline import canonicalize
+    from dace.transformation.passes.finalize.finalize import finalize_for_target
 
     Nsym = dace.symbol("N", dtype=dace.int64)
 
@@ -217,8 +217,8 @@ def test_finalize_nested_reduction_stays_sequential():
     import numpy as np
 
     from dace.libraries.standard.nodes.reduce import Reduce
-    from dace.transformation.passes.canonicalize.finalize import finalize_for_target
     from dace.transformation.passes.canonicalize.pipeline import canonicalize
+    from dace.transformation.passes.finalize.finalize import finalize_for_target
 
     Nsym = dace.symbol("N", dtype=dace.int64)
 
@@ -294,9 +294,9 @@ def test_reduction_in_sequential_loop_is_not_parallelized():
     """
     from dace.sdfg import nodes as nd
     from dace.sdfg.state import LoopRegion
-    from dace.transformation.passes.canonicalize.finalize import finalize_for_target
     from dace.transformation.passes.canonicalize.pipeline import canonicalize
     from dace.transformation.passes.cpu_specialization.pipeline import cpu_specialize
+    from dace.transformation.passes.finalize.finalize import finalize_for_target
 
     @dace.program
     def nussinov_shaped(
@@ -374,7 +374,7 @@ def test_finalize_never_selects_mkl_prefers_openblas():
     """The canonicalize perf tail must never pick ``MKL`` -- it prefers OpenBLAS (and OpenMP /
     HPTT / cuBLAS). A large matmul lowers to OpenBLAS, and no library node is left on ``MKL``."""
     from dace.sdfg import nodes
-    from dace.transformation.passes.canonicalize.finalize import canonicalize_fast_library_priority, finalize_for_target
+    from dace.transformation.passes.finalize.finalize import canonicalize_fast_library_priority, finalize_for_target
 
     assert "MKL" not in canonicalize_fast_library_priority(dace.dtypes.DeviceType.CPU)
 
@@ -400,8 +400,8 @@ def test_offload_to_gpu_sets_domain_matched_block_and_finalize_generates_cuda():
     needed); idempotent."""
     from dace.codegen.common import gpu_warp_size
     from dace.sdfg import nodes
-    from dace.transformation.passes.canonicalize.finalize import finalize_for_target, offload_to_gpu
     from dace.transformation.passes.canonicalize.pipeline import canonicalize
+    from dace.transformation.passes.finalize.finalize import finalize_for_target, offload_to_gpu
 
     Nsym = dace.symbol("N", dtype=dace.int64)
 
@@ -439,7 +439,7 @@ def test_offload_to_gpu_sets_domain_matched_block_and_finalize_generates_cuda():
 def test_a_buffer_only_a_guard_admits_is_persistent_and_sized_at_least_zero():
     """``tmp`` (``N - 4`` elements) exists only under ``N > 4``: it is Persistent, allocated with ``Max(0, N - 4)``
     elements, so an ``N`` the guard rejects allocates nothing and an ``N`` it admits computes."""
-    from dace.transformation.passes.canonicalize.finalize import finalize_transient_storage
+    from dace.transformation.passes.finalize.finalize import finalize_transient_storage
 
     N = dace.symbol("N")
 
@@ -470,8 +470,8 @@ def test_a_persistent_accumulator_of_a_parallel_map_is_reduced_through_a_local_a
     """A column sum into a transient of a size fixed for the run: the accumulator stays Persistent, and the map reduces
     into it with an OpenMP clause on a local pointer to the state-struct member rather than atomically. Every output
     reads ``acc[0]``, so no consumer iteration holds one column's finished sum and the sum is not fused into it."""
-    from dace.transformation.passes.canonicalize.finalize import finalize_for_target
     from dace.transformation.passes.canonicalize.pipeline import canonicalize
+    from dace.transformation.passes.finalize.finalize import finalize_for_target
 
     N = dace.symbol("N")
 
@@ -504,7 +504,7 @@ def test_finalize_transient_storage_converts_len1_transient_array_to_scalar():
     (a single internal value belongs in a scalar, not a heap array), while leaving a
     length-1 *non-transient* array (an SDFG-external return / handle) as an Array."""
     from dace import data as ddata
-    from dace.transformation.passes.canonicalize.finalize import finalize_transient_storage
+    from dace.transformation.passes.finalize.finalize import finalize_transient_storage
 
     sdfg = dace.SDFG("fin_len1")
     sdfg.add_array("A", [4], dace.float64)  # non-transient input

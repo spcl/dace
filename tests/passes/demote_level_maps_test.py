@@ -6,12 +6,12 @@ import numpy as np
 
 import dace
 from dace.sdfg.state import LoopRegion
-from dace.transformation.passes.canonicalize.finalize import offload_to_gpu
 from dace.transformation.passes.canonicalize.pipeline import canonicalize
 from dace.transformation.passes.cpu_specialization.demote_level_maps import (
     demote_strided_level_maps,
     demote_uncoalesced_level_maps,
 )
+from dace.transformation.passes.finalize.finalize import offload_to_gpu
 
 N = dace.symbol("N")
 K = dace.symbol("K")

@@ -9,8 +9,8 @@ import dace
 from dace import data as dt
 from dace.sdfg.sdfg import interstate_bound_names
 from dace.transformation.passes.bound_data_dependent_extents import BoundDataDependentExtents
-from dace.transformation.passes.canonicalize.finalize import finalize_for_target
 from dace.transformation.passes.canonicalize.pipeline import canonicalize
+from dace.transformation.passes.finalize.finalize import finalize_for_target
 
 N = dace.symbol("N", dace.int64)
 K = dace.symbol("K", dace.int64)
@@ -129,7 +129,7 @@ def test_an_access_under_another_buffers_trip_count_bounds_nothing():
 def test_the_offload_bounds_a_data_read_extent_by_an_argument_extent():
     import cupy
 
-    from dace.transformation.passes.canonicalize.finalize import offload_to_gpu
+    from dace.transformation.passes.finalize.finalize import offload_to_gpu
 
     sdfg = canonical(rows_bounded_by_argument, "canon_fix_rows_bounded_by_argument_gpu", target="gpu")
     offload_to_gpu(sdfg)

@@ -9,7 +9,7 @@ import dace
 from dace import dtypes
 from dace.libraries.blas import Gemm
 from dace.libraries.blas.environments.openblas import OpenBLAS
-from dace.transformation.passes.canonicalize.finalize import canonicalize_set_fast_implementations
+from dace.transformation.passes.finalize.finalize import canonicalize_set_fast_implementations
 
 pytestmark = pytest.mark.skipif(not OpenBLAS.is_installed(), reason="OpenBLAS is not installed")
 

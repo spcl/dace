@@ -8,7 +8,7 @@ the vectorizer makes from a sequential map, so the tile-program offload leaves t
 
 import dace
 from dace.sdfg import nodes
-from dace.transformation.passes.canonicalize.finalize import offload_to_gpu
+from dace.transformation.passes.finalize.finalize import offload_to_gpu
 from dace.transformation.passes.parallelization.wavefront.skew import WavefrontSkew
 
 N = dace.symbol("N")

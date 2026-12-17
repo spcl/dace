@@ -220,8 +220,8 @@ def test_a_host_level_node_keeps_its_pure_lowering():
 
 def test_the_offloader_keeps_a_row_loop_around_a_norm_a_kernel():
     """Without a block lowering the map holding the node would be pinned to the host."""
-    from dace.transformation.passes.canonicalize.finalize import offload_to_gpu
     from dace.transformation.passes.canonicalize.pipeline import canonicalize
+    from dace.transformation.passes.finalize.finalize import offload_to_gpu
 
     @dace.program
     def row_norms(a: dace.float64[R, N], out: dace.float64[R]):

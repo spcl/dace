@@ -16,7 +16,7 @@ import pytest
 import dace
 from dace import dtypes
 from dace.codegen.cpf import render
-from dace.transformation.passes.canonicalize.finalize import finalize_for_target, offload_to_gpu
+from dace.transformation.passes.finalize.finalize import finalize_for_target, offload_to_gpu
 from tests.codegen.cpf.conftest import canonical_gpu_sdfg, entry_argtypes, render_gpu, require_gpu_backend
 from tests.codegen.cpf.test_emission_cuda import nvcc_library
 from tests.codegen.cpf.test_loop_comment_fixes_2 import bench_c

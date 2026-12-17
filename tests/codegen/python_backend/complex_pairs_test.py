@@ -11,9 +11,9 @@ import dace
 from dace.libraries.blas.nodes.gemm import Gemm
 from dace.libraries.fft.nodes.fft import FFT
 from dace.libraries.tileops.nodes.tile_op import TileOp
-from dace.transformation.passes.canonicalize.finalize import offload_to_gpu
 from dace.transformation.passes.canonicalize.pipeline import canonicalize
 from dace.transformation.passes.complex_to_real_pairs import ComplexToRealPairs
+from dace.transformation.passes.finalize.finalize import offload_to_gpu
 from dace.transformation.passes.vectorization.config import VectorizeConfig
 from dace.transformation.passes.vectorization.vectorize_multi_dim import VectorizeGPUMultiDim
 

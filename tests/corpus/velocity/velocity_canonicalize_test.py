@@ -25,10 +25,10 @@ from dace import dtypes, symbolic
 from dace.libraries.standard import nodes as library
 from dace.sdfg import nodes
 from dace.sdfg.state import LoopRegion
-from dace.transformation.passes.canonicalize.finalize import offload_to_gpu
 from dace.transformation.passes.canonicalize.pipeline import canonicalize
 from dace.transformation.passes.config_propagation import specialize_variant
 from dace.transformation.passes.cpu_specialization.demote_level_maps import SMALL_DIMENSION_HINT
+from dace.transformation.passes.finalize.finalize import offload_to_gpu
 from dace.transformation.passes.offloading.host_maps import only_launches
 from tests.corpus.velocity.velocity_pipeline_test import config, velocity_sdfg
 

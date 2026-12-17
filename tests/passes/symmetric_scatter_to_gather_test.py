@@ -13,8 +13,8 @@ import pytest
 import dace
 from dace import symbolic
 from dace.codegen.cpf import render
-from dace.transformation.passes.canonicalize.finalize import finalize_for_target
 from dace.transformation.passes.canonicalize.pipeline import canonicalize
+from dace.transformation.passes.finalize.finalize import finalize_for_target
 from tests.codegen.cpf.conftest import build_standalone, call_standalone, render_gpu
 
 NLEV = dace.symbol("NLEV", dtype=dace.int64, positive=True)

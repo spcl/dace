@@ -8,8 +8,8 @@ import numpy as np
 import dace
 from dace.sdfg.state import LoopRegion
 from dace.transformation.interstate.loop_fusion import LoopFusion
-from dace.transformation.passes.canonicalize.finalize import finalize_for_target
 from dace.transformation.passes.canonicalize.pipeline import canonicalize
+from dace.transformation.passes.finalize.finalize import finalize_for_target
 from dace.transformation.passes.parallelization.parallelize_loops import ParallelizeLoops
 
 N = dace.symbol("N", dtype=dace.int64)

@@ -17,12 +17,12 @@ import dace
 from dace import nodes
 from dace.config import set_temporary
 from dace.frontend import operations
-from dace.transformation.passes.canonicalize.finalize import finalize_for_target
 from dace.transformation.passes.canonicalize.pipeline import canonicalize
 from dace.transformation.passes.cpu_specialization.range_privatize_scatter_reductions import (
     RangePrivatizeScatterReductions,
     range_private_accumulators,
 )
+from dace.transformation.passes.finalize.finalize import finalize_for_target
 
 N = dace.symbol("N", dace.int64, positive=True)
 M = dace.symbol("M", dace.int64, positive=True)

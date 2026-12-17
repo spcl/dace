@@ -14,8 +14,8 @@ import pytest
 import dace
 from dace.libraries.blas.nodes.batched_matmul import BATCH_INDEX, BatchedMatMul
 from dace.libraries.blas.nodes.matmul import MatMul
-from dace.transformation.passes.canonicalize.finalize import finalize_for_target, offload_to_gpu
 from dace.transformation.passes.canonicalize.pipeline import canonicalize
+from dace.transformation.passes.finalize.finalize import finalize_for_target, offload_to_gpu
 
 NA, NB, BS, R = (dace.symbol(s) for s in ("NA", "NB", "BS", "R"))
 

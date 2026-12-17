@@ -10,9 +10,9 @@ import numpy as np
 import dace
 from dace.codegen.cpf import render
 from dace.sdfg.state import LoopRegion
-from dace.transformation.passes.canonicalize.finalize import finalize_for_target
 from dace.transformation.passes.canonicalize.loop_distribution import DistributeLoops
 from dace.transformation.passes.canonicalize.pipeline import canonicalize
+from dace.transformation.passes.finalize.finalize import finalize_for_target
 from tests.codegen.cpf.conftest import assert_matches, build_standalone, call_standalone
 
 NC = dace.symbol("NC")

@@ -32,7 +32,7 @@ from dace.libraries.blas.nodes.gemm import Gemm
 from dace.libraries.standard.nodes import FindFirst, Reduce, Scan
 from dace.libraries.standard.nodes.scan import ScanOp
 from dace.libraries.standard.nodes.state_scan import StateScan
-from dace.transformation.passes.canonicalize.finalize import finalize_for_target, offload_to_gpu
+from dace.transformation.passes.finalize.finalize import finalize_for_target, offload_to_gpu
 from tests.codegen.cpf.conftest import (
     assert_standalone_units,
     canonical_gpu_sdfg,

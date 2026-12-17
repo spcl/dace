@@ -353,8 +353,8 @@ def gathered_sum(
 
 def test_a_lifted_gather_reduction_keeps_its_accumulator():
     """s4115: re-propagating the lifted reduction's nested body lost the sum (it came back 0)."""
-    from dace.transformation.passes.canonicalize.finalize import finalize_for_target
     from dace.transformation.passes.canonicalize.pipeline import canonicalize
+    from dace.transformation.passes.finalize.finalize import finalize_for_target
 
     sdfg = gathered_sum.to_sdfg(simplify=False)
     canonicalize(sdfg, validate=True, validate_all=False, target="cpu")

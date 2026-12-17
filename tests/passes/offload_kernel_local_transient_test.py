@@ -38,8 +38,8 @@ def test_a_constant_array_a_kernel_reads_is_defined_in_the_device_unit():
     reading it must not take the host address (cp2k_density_matrix_trs4's ``np.arange(3)``). The kernel gathers from
     the table at data-dependent indices, so normalization cannot read it as its values; the device unit defines the
     table itself, and the launch passes nothing for it."""
-    from dace.transformation.passes.canonicalize.finalize import finalize_for_target, offload_to_gpu
     from dace.transformation.passes.canonicalize.pipeline import canonicalize
+    from dace.transformation.passes.finalize.finalize import finalize_for_target, offload_to_gpu
 
     n = dace.symbol("n", dtype=dace.int64, positive=True)
 

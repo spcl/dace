@@ -8,7 +8,7 @@ import pytest
 
 import dace
 from dace import dtypes
-from dace.transformation.passes.canonicalize.finalize import finalize_for_target, offload_to_gpu
+from dace.transformation.passes.finalize.finalize import finalize_for_target, offload_to_gpu
 
 
 def staged_running_max() -> dace.SDFG:

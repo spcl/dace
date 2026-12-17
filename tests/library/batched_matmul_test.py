@@ -595,7 +595,7 @@ def test_symbolic_products_dispatch_small_and_large_shapes():
 def test_small_products_of_a_large_batch_expand_inline():
     """lulesh's ``einsum('eik,ek->ei')`` over numElem elements is a batch of 4x8 products: one BLAS call per element
     cost more than the product (105M calls at preset L). Each small product takes the inline ``rowwise`` nest."""
-    from dace.transformation.passes.canonicalize.finalize import canonicalize_set_fast_implementations
+    from dace.transformation.passes.finalize.finalize import canonicalize_set_fast_implementations
 
     N = dace.symbol("N")
 

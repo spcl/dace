@@ -5,9 +5,9 @@ import numpy as np
 
 import dace
 from dace.sdfg.state import LoopRegion
-from dace.transformation.passes.canonicalize.finalize import finalize_for_target
 from dace.transformation.passes.canonicalize.pipeline import canonicalize
 from dace.transformation.passes.cpu_specialization.recompute_elementwise_reads import RecomputeElementwiseReads
+from dace.transformation.passes.finalize.finalize import finalize_for_target
 
 T, K, M, N = (dace.symbol(name, dace.int64, positive=True) for name in ("T", "K", "M", "N"))
 R, C = dace.symbol("R", dace.int64, positive=True), dace.symbol("C", dace.int64, positive=True)

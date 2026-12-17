@@ -23,7 +23,7 @@ from dace.dtypes import ScheduleType
 from dace.libraries.tileops import TileBinop, TileMaskGen
 from dace.libraries.tileops.dispatch import TileGroup
 from dace.transformation.interstate import LoopToMap
-from dace.transformation.passes.canonicalize.finalize import offload_to_gpu
+from dace.transformation.passes.finalize.finalize import offload_to_gpu
 from dace.transformation.passes.vectorization.config import VectorizeConfig
 from dace.transformation.passes.vectorization.enums import ISA, RemainderStrategy
 from dace.transformation.passes.vectorization.vectorize_multi_dim import TILE_NODE_TYPES, VectorizeGPUMultiDim

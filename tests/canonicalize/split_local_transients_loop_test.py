@@ -7,9 +7,9 @@ import numpy as np
 import dace
 from dace.codegen.cpf import render
 from dace.sdfg.state import LoopRegion
-from dace.transformation.passes.canonicalize.finalize import finalize_for_target
 from dace.transformation.passes.canonicalize.pipeline import canonicalize
 from dace.transformation.passes.canonicalize.split_local_transients import SplitLocalTransients
+from dace.transformation.passes.finalize.finalize import finalize_for_target
 
 NB, NP, NL, NE = (dace.symbol(s, dace.int64, positive=True) for s in ("NB", "NP", "NL", "NE"))
 

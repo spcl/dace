@@ -14,7 +14,7 @@ import dace
 from dace.memlet import Memlet
 from dace.sdfg import nodes
 from dace.sdfg.dealias import convert_legacy_nested_sdfgs
-from dace.transformation.passes.canonicalize.finalize import recompute_fuse_for_gpu
+from dace.transformation.passes.finalize.finalize import recompute_fuse_for_gpu
 
 N = dace.symbol("N")
 

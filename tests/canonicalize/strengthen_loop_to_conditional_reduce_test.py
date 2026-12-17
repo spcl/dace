@@ -165,8 +165,8 @@ def test_lifts_through_the_full_canonicalize_pipeline():
     guarded atomic survives to codegen. Pin the end state: guard folded away, the
     reduction lowered WITHOUT a per-passing-thread ``reduce_atomic``, bit-exact.
     """
-    from dace.transformation.passes.canonicalize.finalize import finalize_for_target
     from dace.transformation.passes.canonicalize.pipeline import canonicalize
+    from dace.transformation.passes.finalize.finalize import finalize_for_target
 
     @dace.program
     def sumsq(a: dace.float64[N], out: dace.float64[1]):

@@ -123,7 +123,7 @@ def test_a_product_pinned_to_its_pure_expansion_keeps_it_and_renders_as_loops():
 # Reproducer: lulesh rendered its batches of 4x8 products as one cblas_dgemm per element although finalize chose rowwise
 def test_a_batch_of_small_products_finalize_chose_inline_renders_without_a_blas_call_per_element():
     from dace.libraries.blas.nodes.batched_matmul import BatchedMatMul
-    from dace.transformation.passes.canonicalize.finalize import canonicalize_set_fast_implementations
+    from dace.transformation.passes.finalize.finalize import canonicalize_set_fast_implementations
 
     @dace.program
     def corner_products(gam: dace.float64[M, 4, 8], xd: dace.float64[M, 8, 1], out: dace.float64[M, 4, 1]):
@@ -150,7 +150,7 @@ def test_a_batch_of_small_products_finalize_chose_inline_renders_without_a_blas_
 @pytest.mark.parametrize("language", ["c++", "c"])
 def test_a_small_batch_given_libxsmm_in_a_unit_without_it_renders_inline(language: str):
     from dace.libraries.blas.nodes.batched_matmul import BatchedMatMul
-    from dace.transformation.passes.canonicalize.finalize import canonicalize_set_fast_implementations
+    from dace.transformation.passes.finalize.finalize import canonicalize_set_fast_implementations
 
     @dace.program
     def corner_products(gam: dace.float64[M, 4, 8], xd: dace.float64[M, 8, 1], out: dace.float64[M, 4, 1]):

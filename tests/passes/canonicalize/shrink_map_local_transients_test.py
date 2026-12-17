@@ -8,12 +8,12 @@ import pytest
 from ordered_set import OrderedSet
 
 import dace
-from dace.transformation.passes.canonicalize.finalize import finalize_transient_storage
 from dace.transformation.passes.canonicalize.shrink_map_local_transients import (
     ShrinkMapLocalTransients,
     shared_dimensions,
     uniform_subset,
 )
+from dace.transformation.passes.finalize.finalize import finalize_transient_storage
 
 N = dace.symbol("N", dace.int64)
 

@@ -13,8 +13,8 @@ import pytest
 import dace
 from dace import data as dt
 from dace.sdfg import nodes
-from dace.transformation.passes.canonicalize.finalize import finalize_for_target
 from dace.transformation.passes.canonicalize.pipeline import canonicalize
+from dace.transformation.passes.finalize.finalize import finalize_for_target
 
 M, N, K, L = 5, 6, 7, 3
 
@@ -172,7 +172,7 @@ def test_a_unit_row_is_read_without_a_view():
 )
 def test_the_gpu_canonical_form_reads_the_slice(prog):
     """cuBLAS / hipBLAS and the vendor tensor library read the subset right."""
-    from dace.transformation.passes.canonicalize.finalize import offload_to_gpu
+    from dace.transformation.passes.finalize.finalize import offload_to_gpu
 
     sdfg = prog.to_sdfg(simplify=True)
     canonicalize(sdfg, validate=True, validate_all=False, target="gpu")

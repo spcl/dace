@@ -8,8 +8,8 @@ import pytest
 
 import dace
 from dace.libraries.standard.nodes.state_scan import StateScan
-from dace.transformation.passes.canonicalize.finalize import finalize_for_target
 from dace.transformation.passes.canonicalize.pipeline import canonicalize
+from dace.transformation.passes.finalize.finalize import finalize_for_target
 
 N, NS, NA = (dace.symbol(name, dace.int64) for name in ("N", "NS", "NA"))
 

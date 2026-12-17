@@ -253,7 +253,7 @@ def test_real_kernels_tile_exactly_their_lane_uniform_maps_and_stay_correct(name
     """End-to-end on the polybench kernels whose maps run sequential sweeps: the maps after canon+vec are exactly
     the expected ones (a sweep's map refused and scalar, a lane-uniform map tiled with its remainder), every sweep
     stays a loop, and every kernel stays value-correct."""
-    from dace.transformation.passes.canonicalize.finalize import finalize_for_target
+    from dace.transformation.passes.finalize.finalize import finalize_for_target
 
     base, checker = mp.CORPORA["poly"][1](name)
     sd = copy.deepcopy(base)

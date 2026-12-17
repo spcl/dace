@@ -11,8 +11,8 @@ from dace.codegen import cpf
 from dace.codegen.python.prepare import require_python_tasklets
 from dace.libraries.standard import Reduce
 from dace.transformation.dataflow.map_fusion_vertical import MapFusionVertical
-from dace.transformation.passes.canonicalize.finalize import finalize_for_target, offload_to_gpu
 from dace.transformation.passes.canonicalize.pipeline import canonicalize
+from dace.transformation.passes.finalize.finalize import finalize_for_target, offload_to_gpu
 
 A, H, B, N = (dace.symbol(s, dtype=dace.int64) for s in ("A", "H", "B", "N"))
 

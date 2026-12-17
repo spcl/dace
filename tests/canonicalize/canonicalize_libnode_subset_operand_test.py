@@ -6,8 +6,8 @@ import numpy as np
 import dace
 from dace import data as dt
 from dace.sdfg import nodes
-from dace.transformation.passes.canonicalize.finalize import finalize_for_target
 from dace.transformation.passes.canonicalize.pipeline import canonicalize
+from dace.transformation.passes.finalize.finalize import finalize_for_target
 
 R, C, K, M, N, I, J = (dace.symbol(s) for s in "RCKMNIJ")
 

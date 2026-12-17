@@ -36,7 +36,7 @@ from dace import dtypes
 from dace.libraries.tileops import TileReduce
 from dace.transformation.dataflow.wcr_conversion import AugAssignToWCR
 from dace.transformation.interstate import LoopToMap
-from dace.transformation.passes.canonicalize.finalize import offload_to_gpu
+from dace.transformation.passes.finalize.finalize import offload_to_gpu
 from dace.transformation.passes.vectorization.config import VectorizeConfig
 from dace.transformation.passes.vectorization.vectorize_multi_dim import VectorizeGPUMultiDim
 

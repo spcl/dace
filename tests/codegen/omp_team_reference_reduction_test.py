@@ -9,8 +9,8 @@ is ``tests/canonicalize/s118_duplicate_block_names_test.py``, which clang now co
 import re
 
 import dace
-from dace.transformation.passes.canonicalize.finalize import finalize_for_target
 from dace.transformation.passes.canonicalize.pipeline import canonicalize
+from dace.transformation.passes.finalize.finalize import finalize_for_target
 from tests.corpus.parallelism import cpu_params
 from tests.corpus.tsvc import tsvc as TS
 

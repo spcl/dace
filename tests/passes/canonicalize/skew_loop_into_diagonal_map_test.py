@@ -7,7 +7,7 @@ import pytest
 import dace
 from dace.sdfg import nodes
 from dace.sdfg.state import LoopRegion
-from dace.transformation.passes.canonicalize.skew_loop_into_diagonal_map import SkewLoopIntoDiagonalMap
+from dace.transformation.passes.finalize.skew_loop_into_diagonal_map import SkewLoopIntoDiagonalMap
 
 N = dace.symbol("N")
 

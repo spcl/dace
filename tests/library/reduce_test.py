@@ -10,7 +10,7 @@ import dace.libraries.standard as std
 from dace import SDFG, Memlet, dtypes, nodes
 from dace.libraries.standard.nodes.reduce import ExpandReducePure, ExpandReducePureSequentialDim
 from dace.transformation.auto.auto_optimize import set_fast_implementations
-from dace.transformation.passes.canonicalize.finalize import refuse_silent_pure
+from dace.transformation.passes.finalize.finalize import refuse_silent_pure
 
 C_in, C_out, H, K, N, W = (dace.symbol(s, dace.int64) for s in ("C_in", "C_out", "H", "K", "N", "W"))
 

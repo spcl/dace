@@ -34,8 +34,8 @@ from dace.codegen.cpf import render
 from dace.sdfg import nodes
 from dace.sdfg.state import LoopRegion
 from dace.transformation.passes.analysis.loop_analysis import get_init_assignment, get_loop_end
-from dace.transformation.passes.canonicalize.finalize import finalize_for_target, offload_to_gpu
 from dace.transformation.passes.canonicalize.pipeline import canonicalize
+from dace.transformation.passes.finalize.finalize import finalize_for_target, offload_to_gpu
 from dace.transformation.passes.gpu_specialization.column_lane_kernels import BLOCK_LANES, COLUMN_LANES_HINT
 
 pytestmark = [pytest.mark.long, pytest.mark.llvm22]

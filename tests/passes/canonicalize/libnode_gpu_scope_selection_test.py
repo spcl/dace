@@ -5,7 +5,7 @@
 schedule on GPU as "inside a kernel" and pins the node to ``pure``, the only lowering that may be
 emitted as device code. A host loop and a taskloop body are ``Sequential`` too, and there ``pure``
 is host code operating on ``GPU_Global`` memory -- the polybench trisolv and npbench stockham_fft
-failure. :func:`~dace.transformation.passes.canonicalize.finalize.canonicalize_set_fast_implementations`
+failure. :func:`~dace.transformation.passes.finalize.finalize.canonicalize_set_fast_implementations`
 therefore decides from the enclosing scopes instead, which is what the cases below pin.
 """
 
@@ -15,7 +15,7 @@ from dace.libraries.blas.nodes.dot import Dot
 from dace.libraries.standard.nodes.arg_reduce import ArgReduce
 from dace.libraries.standard.nodes.merge_node import MergeLibraryNode
 from dace.libraries.standard.nodes.reduce import Reduce
-from dace.transformation.passes.canonicalize.finalize import canonicalize_set_fast_implementations
+from dace.transformation.passes.finalize.finalize import canonicalize_set_fast_implementations
 
 
 def toplevel_sequential_reduce() -> dace.SDFG:

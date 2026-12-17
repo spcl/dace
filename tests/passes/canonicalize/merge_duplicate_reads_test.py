@@ -6,9 +6,9 @@ import numpy as np
 import dace
 from dace import data
 from dace.sdfg import nodes
-from dace.transformation.passes.canonicalize.finalize import offload_to_gpu
 from dace.transformation.passes.canonicalize.merge_duplicate_reads import MergeDuplicateReads
 from dace.transformation.passes.canonicalize.pipeline import canonicalize
+from dace.transformation.passes.finalize.finalize import offload_to_gpu
 
 N = dace.symbol("N")
 M = dace.symbol("M")

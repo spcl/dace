@@ -10,10 +10,10 @@ from dace.libraries.blas.nodes.batched_matmul import BatchedMatMul
 from dace.sdfg.facts_analysis import FactsAnalysis
 from dace.sdfg.state import LoopRegion
 from dace.transformation.passes.analysis.scopes import UndeterminedSymbolDType
-from dace.transformation.passes.canonicalize.finalize import finalize_for_target, offload_to_gpu
 from dace.transformation.passes.canonicalize.idiom_recognition.lift_contractions import batch_gathered_products
 from dace.transformation.passes.canonicalize.idiom_recognition.lift_scans import IDX_PREFIX, MASK_PREFIX
 from dace.transformation.passes.canonicalize.pipeline import canonicalize
+from dace.transformation.passes.finalize.finalize import finalize_for_target, offload_to_gpu
 
 NA = dace.symbol("NA", dtype=dace.int64)
 NB = dace.symbol("NB", dtype=dace.int64)

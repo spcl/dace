@@ -5,7 +5,7 @@ import pytest
 import dace
 from dace import dtypes
 from dace.sdfg.state import LoopRegion
-from dace.transformation.passes.canonicalize.finalize import finalize_transient_storage
+from dace.transformation.passes.finalize.finalize import finalize_transient_storage
 
 N, K = dace.symbol("N"), dace.symbol("K")
 
@@ -129,7 +129,7 @@ def test_a_heap_intermediate_inside_a_map_inside_a_loop_goes_on_the_stack():
 
 def test_only_host_register_arrays_of_a_device_program_are_pinned():
     """A host map's register scratch goes on the stack as on the CPU; a kernel's stays for MoveArrayOutOfKernel."""
-    from dace.transformation.passes.canonicalize.finalize import force_registers
+    from dace.transformation.passes.finalize.finalize import force_registers
 
     sdfg = dace.SDFG("pin_host_registers")
     sdfg.add_array("a", ["N"], dace.float64)

@@ -15,7 +15,7 @@ from dace.libraries.blas.nodes.gemm import Gemm
 from dace.libraries.blas.nodes.matmul import MatMul
 from dace.libraries.linalg.nodes.ttranspose import TensorTranspose
 from dace.sdfg import nodes
-from dace.transformation.passes.canonicalize.finalize import canonicalize_set_fast_implementations
+from dace.transformation.passes.finalize.finalize import canonicalize_set_fast_implementations
 from dace.transformation.passes.offloading.taskloop import is_device_wide_libnode
 from dace.transformation.passes.specialize_small_gemms import SpecializeSmallGemms
 

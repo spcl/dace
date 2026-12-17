@@ -38,8 +38,8 @@ from dace.codegen import common
 from dace.codegen.cpf import EntrySignature, Rendering, render
 from dace.libraries.standard.nodes import Scan
 from dace.libraries.standard.nodes.scan import ScanOp
-from dace.transformation.passes.canonicalize.finalize import finalize_for_target, offload_to_gpu
 from dace.transformation.passes.canonicalize.pipeline import canonicalize
+from dace.transformation.passes.finalize.finalize import finalize_for_target, offload_to_gpu
 from dace.transformation.passes.gpu_specialization.gpu_specialization_pipeline import GPUSpecializationOptions
 
 #: C++ standard CPF output is emitted against. DaCe is >= C++20 everywhere.

@@ -8,7 +8,7 @@ import pytest
 
 import dace
 from dace.libraries.blas import Dot, MatMul
-from dace.transformation.passes.canonicalize.finalize import finalize_for_target, offload_to_gpu
+from dace.transformation.passes.finalize.finalize import finalize_for_target, offload_to_gpu
 from dace.transformation.passes.gpu_specialization.promote_host_maps_to_kernels import PromoteHostMapsToKernels
 
 N = dace.symbol("N")

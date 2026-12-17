@@ -802,8 +802,8 @@ def _subset_sum(items: dace.int64[N], target: dace.int64[1], count: dace.int64[1
 
 def test_symbolic_read_behind_chunks_the_scicomp_subset_sum():
     """The SciComp tag reads behind by the runtime item weight ``v`` and keeps exact integer subset counts."""
-    from dace.transformation.passes.canonicalize.finalize import finalize_for_target
     from dace.transformation.passes.canonicalize.pipeline import canonicalize
+    from dace.transformation.passes.finalize.finalize import finalize_for_target
 
     reference = canonicalize(_subset_sum.to_sdfg(simplify=True), target="cpu", validate=True, nonnegative_symbols=["N"])
     sdfg = canonicalize(_subset_sum.to_sdfg(simplify=True), target="cpu", validate=True, nonnegative_symbols=["N"])

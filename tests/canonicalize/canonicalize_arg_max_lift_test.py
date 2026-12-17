@@ -2064,8 +2064,8 @@ def test_partial_nan_propagating_max_canonicalizes_to_parallel_code():
     """Through the whole pipeline: the lifted nest compiles to a parallel loop over the kept axis whose combine
     is never vectorized with ``omp simd`` (a custom combine read-modify-writes one accumulator), and the result
     stays bit-identical."""
-    from dace.transformation.passes.canonicalize.finalize import finalize_for_target
     from dace.transformation.passes.canonicalize.pipeline import canonicalize
+    from dace.transformation.passes.finalize.finalize import finalize_for_target
 
     sdfg = nan_propagating_max_3d.to_sdfg(simplify=True)
     canonicalize(sdfg, validate=True)

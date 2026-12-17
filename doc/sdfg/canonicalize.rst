@@ -13,7 +13,7 @@ form claims no maximality: a loop it leaves sequential or unknown may still be p
 
 Canonicalization is the first of two steps. It stops where the target begins: wherever the choice between a parallel
 and a sequential form is open, it keeps the parallel form, because a CPU, a GPU, and a vectorizer can each still
-specialize from it. The second step, :func:`~dace.transformation.passes.canonicalize.finalize.finalize_for_target`,
+specialize from it. The second step, :func:`~dace.transformation.passes.finalize.finalize.finalize_for_target`,
 makes the target decisions (which maps become OpenMP regions or kernels, which library implementation runs, where
 transients live).
 
@@ -28,7 +28,7 @@ returns the same SDFG. ``canonicalize`` followed by ``finalize_for_target`` is t
 .. code-block:: python
 
     from dace.transformation.passes.canonicalize import canonicalize
-    from dace.transformation.passes.canonicalize.finalize import finalize_for_target, offload_to_gpu
+    from dace.transformation.passes.finalize.finalize import finalize_for_target, offload_to_gpu
 
     sdfg = program.to_sdfg()
 

@@ -12,8 +12,8 @@ from dace.libraries.linalg import TensorDot, TensorTranspose
 from dace.libraries.standard import Reduce
 from dace.libraries.standard.nodes.symmetrize import Symmetrize
 from dace.sdfg import nodes
-from dace.transformation.passes.canonicalize.finalize import finalize_for_target
 from dace.transformation.passes.canonicalize.pipeline import canonicalize
+from dace.transformation.passes.finalize.finalize import finalize_for_target
 from dace.transformation.passes.remove_views import RemoveViews
 
 L, M, K, N = 3, 5, 7, 6
@@ -238,7 +238,7 @@ def run_canonical(prog, target: str = "cpu") -> None:
     canonicalize(sdfg, validate=True, validate_all=False, target=target)
     assert not views(sdfg)
     if target == "gpu":
-        from dace.transformation.passes.canonicalize.finalize import offload_to_gpu
+        from dace.transformation.passes.finalize.finalize import offload_to_gpu
 
         offload_to_gpu(sdfg)
     finalize_for_target(sdfg, target, validate=True)

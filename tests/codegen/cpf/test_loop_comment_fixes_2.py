@@ -15,8 +15,8 @@ from dace.codegen import common, cpf, cpf_summary
 from dace.codegen.cpf import render
 from dace.cpf_lowering import LoopClass, Reason
 from dace.transformation.passes.analysis import smt_dependence
-from dace.transformation.passes.canonicalize.finalize import finalize_for_target
 from dace.transformation.passes.canonicalize.pipeline import canonicalize
+from dace.transformation.passes.finalize.finalize import finalize_for_target
 from tests.codegen.cpf.conftest import render_gpu
 
 N = dace.symbol("N")

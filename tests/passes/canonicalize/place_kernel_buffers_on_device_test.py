@@ -5,7 +5,7 @@ import numpy as np
 import pytest
 
 import dace
-from dace.transformation.passes.canonicalize.finalize import place_kernel_buffers_on_device
+from dace.transformation.passes.finalize.finalize import place_kernel_buffers_on_device
 
 
 def block_loop_sdfg(host_reads: bool = False) -> dace.SDFG:

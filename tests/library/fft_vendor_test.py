@@ -25,7 +25,7 @@ from dace.libraries.fft.environments import fftw3
 from dace.libraries.fft.nodes import FFT, IFFT
 from dace.libraries.fft.nodes.fft import FFTTransform, GPUFFTLayout, cufft_call, fftw3_call, gpu_fft_layout
 from dace.transformation.auto import auto_optimize
-from dace.transformation.passes.canonicalize.finalize import canonicalize_set_fast_implementations
+from dace.transformation.passes.finalize.finalize import canonicalize_set_fast_implementations
 
 N = dace.symbol("N")
 

@@ -151,8 +151,8 @@ def test_the_chunked_search_stays_parallel_inside_its_chunk_loop(program):
     """Canonicalize lifts the break from the unsimplified frontend graph, whose guard reads its condition through
     a preparation region (TSVC ``s481``), and the chunk loop hands the search a chunk of work per entry: the CPU
     tail must not serialize it."""
-    from dace.transformation.passes.canonicalize.finalize import finalize_for_target
     from dace.transformation.passes.canonicalize.pipeline import canonicalize
+    from dace.transformation.passes.finalize.finalize import finalize_for_target
 
     sdfg = program.to_sdfg(simplify=False)
     sdfg.name = f"lift_ff_parallel_chunk_{program.name}"
