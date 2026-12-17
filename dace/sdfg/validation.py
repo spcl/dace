@@ -573,8 +573,8 @@ def state_has_reachable_cycle(state: "dace.sdfg.SDFGState") -> bool:
 
 def _validate_memlet_tree_roots(state: "dace.sdfg.SDFGState", state_id: int):
     """
-    Checks that every non-empty memlet tree is rooted at an AccessNode, and that no semantic code-to-code ordering
-    uses an empty memlet.
+    Checks that every non-empty memlet tree is rooted at an AccessNode, and that an empty memlet between two code
+    nodes uses no connector.
 
     :param state: The state to check.
     :param state_id: The index of the state, for error reporting.

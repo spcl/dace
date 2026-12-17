@@ -904,7 +904,8 @@ class DataflowGraphView(BlockGraphView, abc.ABC):
             subgraph_write_set = collections.defaultdict(list)
             for n in utils.dfs_topological_sort(subgraph, sources=subgraph.source_nodes()):
                 if not isinstance(n, nd.AccessNode):
-                    # Read and writes can only be done through access nodes, so ignore every other node.
+                    # Read and writes can only be done through access nodes,
+                    #  so ignore every other node.
                     continue
 
                 # Get a list of all incoming (writes) and outgoing (reads) edges of the
@@ -1522,8 +1523,7 @@ class ControlFlowBlock(BlockGraphView, abc.ABC):
     @label.setter
     def label(self, label: str):
         self._label = label
-        # A rename in place is the one way, besides ``add_node``, that a name becomes live in the
-        # parent region, so it is recorded there too (see ``_ensure_unique_block_name``).
+        # An in-place rename reserves the new name in the parent region too
         if self._parent_graph is not None:
             self._parent_graph._labels.add(label)
 
@@ -3830,8 +3830,6 @@ class AbstractControlFlowRegion(
         ControlFlowBlock.__init__(self, label, sdfg, parent)
 
         self._labels: set[str] = set()
-        # Held as the block itself, not its position: removing a node shifts every position after it,
-        # which would silently re-point the start block at a different block.
         self._start_block: int | None = None
         self._cached_start_block: ControlFlowBlock | None = None
         self._cfg_list: list[ControlFlowRegion] = [self]
@@ -4336,12 +4334,13 @@ class AbstractControlFlowRegion(
         with_contents: bool = True,
         partially_defined: set | None = None,
     ) -> tuple[set[str], set[str], set[str]]:
-        """``partially_defined`` holds the symbols in ``defined_syms`` that only some paths assign (one arm of a
-        conditional): a read of one still needs the caller's value."""
         defined_syms = set() if defined_syms is None else defined_syms
         free_syms = set() if free_syms is None else free_syms
         used_before_assignment = set() if used_before_assignment is None else used_before_assignment
+        # The symbols in ``defined_syms`` only some paths assign (one arm of a conditional): a read still needs the
+        # caller's value
         partially_defined = set() if partially_defined is None else partially_defined
+
         if with_contents:
             try:
                 ordered_blocks = self.bfs_nodes(self.start_block)

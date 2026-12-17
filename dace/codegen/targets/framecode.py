@@ -941,8 +941,6 @@ DACE_EXPORTED void __dace_set_external_memory_{storage.name}({mangle_dace_state_
         if dtypes.can_allocate(desc.storage, schedule):
             return True
 
-            # If any state is not reachable from first state, find common denominators in the form of
-            # dominator and postdominator.
         # Check for device-level memory recursively
         node = scope if isinstance(scope, nodes.EntryNode) else None
         cstate = scope if isinstance(scope, SDFGState) else state
