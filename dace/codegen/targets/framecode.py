@@ -1764,7 +1764,9 @@ def late_allocation_block(
             graph in access_states if isinstance(graph, SDFGState) else any(s in access_states for s in graph.states())
         )
 
-    span = reachable(alloc_block, region.successors) & reachable(last_block, region.predecessors)
+    span = loop_analysis.reachable(alloc_block, region.successors) & loop_analysis.reachable(
+        last_block, region.predecessors
+    )
     edges = [e for e in region.edges() if e.src in span and e.dst in span]
     edges += [e for b in span if isinstance(b, AbstractControlFlowRegion) for e in b.all_interstate_edges()]
 
@@ -1787,17 +1789,17 @@ def late_allocation_block(
     if not blocks:
         return [alloc_block], []
     # The size is final at the block every other assignment runs before (QE's nij: set to 0, then summed in a loop)
-    last = [b for b in blocks if all(o is b or precedes(o, b) for o in blocks)]
+    last = [b for b in blocks if all(o is b or loop_analysis.precedes(o, b) for o in blocks)]
     if len(last) != 1:
         # Or at the last assignment in each arm of one conditional that sizes it on every path (QE h_psi's tg_v)
-        last = [b for b in blocks if not any(o is not b and precedes(b, o) for o in blocks)]
+        last = [b for b in blocks if not any(o is not b and loop_analysis.precedes(b, o) for o in blocks)]
         if not one_per_arm(last):
             raise NotImplementedError(f"{desc} is sized at {len(blocks)} places: it would need a reallocation")
     refuse_loops(last, region, desc)
     # Accessed before the assignment: the earlier accesses use the size in force at the dominating block, as before;
     # accessed on both sides of a size that changes in between needs a reallocation, however many places assign it (a
     # buffer sized N + 2, read, then filled to N + 3 overflowed when the first size lay before the span)
-    if any(precedes(state, block) for state in access_states for block in last):
+    if any(loop_analysis.precedes(state, block) for state in access_states for block in last):
         # An in-edge read runs before that edge's assignments and is recorded on its source state too (tmp1 in N = tmp1[0])
         later = [state for state in access_states if uses_in_state_or_after(state, name)]
         if not any(after(block, state) for state in later for block in last):
@@ -1824,12 +1826,12 @@ def refuse_loops(blocks: list[ControlFlowBlock], region: ControlFlowRegion, desc
 
 def after(block: ControlFlowBlock, state: SDFGState) -> bool:
     """Whether ``state`` is ``block``, lies in it, or runs after it on some path."""
-    return block is state or precedes(block, state) or contains(block, state)
+    return block is state or loop_analysis.precedes(block, state) or loop_analysis.contains(block, state)
 
 
 def written_before_read(block: ControlFlowBlock, name: str, states: list[SDFGState]) -> bool:
     """Whether each of ``states`` that reads ``name`` follows another of them that writes it, as
-    :meth:`~dace.transformation.passes.split_branch_transients.SplitBranchTransients.sequential_blocks` asks of a
+    :meth:`~dace.transformation.passes.canonicalize.split_local_transients.SplitLocalTransients.sequential_blocks` asks of a
     split: the buffer ``block`` allocates anew carries no value from before. A read on a path that skips every write
     reads undefined values, as Fortran's does after ``ALLOCATE`` (QE matcalc's ``rmexx`` when ``calbec`` is skipped)."""
     writes = [s for s in states if any(n.data == name and s.in_degree(n) > 0 for n in s.data_nodes())]
@@ -1840,7 +1842,7 @@ def written_before_read(block: ControlFlowBlock, name: str, states: list[SDFGSta
         or any(name in n.free_symbols for n in s.nodes() if not isinstance(n, nodes.AccessNode))
         or any(name in e.data.used_arrays(s.sdfg.arrays) for e in s.parent_graph.out_edges(s))
     ]
-    return all(any(w is not r and precedes(w, r) for w in writes) for r in reads)
+    return all(any(w is not r and loop_analysis.precedes(w, r) for w in writes) for r in reads)
 
 
 def uses_in_state_or_after(state: SDFGState, name: str) -> bool:
@@ -1861,7 +1863,7 @@ def one_per_arm(blocks: list[ControlFlowBlock]) -> bool:
     # The conditional holding the first block, climbing out until one holds every block
     owner = blocks[0].parent_graph
     while owner is not None and not (
-        isinstance(owner, ConditionalBlock) and all(contains(owner, b) for b in blocks[1:])
+        isinstance(owner, ConditionalBlock) and all(loop_analysis.contains(owner, b) for b in blocks[1:])
     ):
         owner = owner.parent_graph if not isinstance(owner, SDFG) else None
     if owner is None:
@@ -1871,45 +1873,7 @@ def one_per_arm(blocks: list[ControlFlowBlock]) -> bool:
     if len(conditions) == len(arms) and not last_condition_negates_the_others(conditions):
         return False
     # Over the arms: each holds exactly one of the blocks
-    return len(blocks) == len(arms) and all(sum(contains(arm, b) for b in blocks) == 1 for arm in arms)
-
-
-def contains(block: ControlFlowBlock, state: SDFGState) -> bool:
-    """Whether ``state`` lies inside the region ``block``."""
-    graph = state.parent_graph
-    while graph is not None and not isinstance(graph, SDFG):
-        if graph is block:
-            return True
-        graph = graph.parent_graph
-    return False
-
-
-def precedes(first: ControlFlowBlock, block: ControlFlowBlock) -> bool:
-    """Whether ``first`` runs before ``block`` is entered on some path, in one iteration of the loops around both."""
-    chain = [first]
-    while not isinstance(chain[-1], SDFG):
-        chain.append(chain[-1].parent_graph)
-    if any(block is other for other in chain):
-        return False
-    inner = block
-    while not any(inner.parent_graph is other for other in chain):
-        inner = inner.parent_graph
-    common = inner.parent_graph
-    if isinstance(common, ConditionalBlock):
-        return False
-    start = chain[next(i for i, r in enumerate(chain) if r is common) - 1]
-    return inner in reachable(start, common.successors)
-
-
-def reachable(start: ControlFlowBlock, step) -> set[ControlFlowBlock]:
-    """``start`` and every block ``step`` (a region's ``successors`` or ``predecessors``) reaches from it."""
-    seen, stack = {start}, [start]
-    while stack:
-        for nxt in step(stack.pop()):
-            if nxt not in seen:
-                seen.add(nxt)
-                stack.append(nxt)
-    return seen
+    return len(blocks) == len(arms) and all(sum(loop_analysis.contains(arm, b) for b in blocks) == 1 for arm in arms)
 
 
 def pad_control_flow_region_boundaries(top_sdfg: SDFG):

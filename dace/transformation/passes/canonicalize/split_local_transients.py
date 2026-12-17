@@ -1,14 +1,24 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
-"""Give each loop/map scope that owns a shared transient its own copy."""
+"""Give each loop, map scope, conditional branch or block in a row that owns a shared transient its own copy.
+
+A transient several loops or map scopes share by name is split per owner when each overwrites it before reading it.
+Branches of one conditional, or blocks in a row, that size a transient with their own symbols and each use only their
+own allocation get one container each, allocated where their size is assigned: Fortran allocates a local array in
+each arm of an ``IF`` with the arm's own size (QE's ``fwfft_orbital_gamma``: ``ALLOCATE(psio(ngk(1), incr))`` in one
+arm, ``ALLOCATE(psio(ngk(1), brange))`` in the other), where the frontend gives both one container sized by symbols
+each arm assigns and one allocation cannot follow two sizes.
+"""
 
 import copy
 from typing import Any
+
+from ordered_set import OrderedSet
 
 from dace import SDFG, data, dtypes, subsets
 from dace import graphlib as nx
 from dace.sdfg import nodes
 from dace.sdfg.sdfg import memoize_facts
-from dace.sdfg.state import LoopRegion, SDFGState
+from dace.sdfg.state import AbstractControlFlowRegion, ConditionalBlock, ControlFlowBlock, LoopRegion, SDFGState
 from dace.sdfg.utils import data_in_edges
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation.passes.analysis import loop_analysis
@@ -24,6 +34,31 @@ def rename_in_state(state: SDFGState, old: str, new: str) -> None:
     for edge in state.edges():
         if edge.data.data == old:
             edge.data.data = new
+
+
+def enclosing_branch(block: ControlFlowBlock) -> tuple[ConditionalBlock, int] | None:
+    """The innermost conditional around ``block`` and the index of the branch holding it."""
+    child, parent = block, block.parent_graph
+    # Climb until the region that is a branch of a conditional
+    while parent is not None and not isinstance(parent, SDFG):
+        if isinstance(parent, ConditionalBlock):
+            # Find which branch the child is
+            for index, branch in enumerate(region for condition, region in parent.branches):
+                if branch is child:
+                    return parent, index
+        child, parent = parent, parent.parent_graph
+    return None
+
+
+def branch_of(block: ControlFlowBlock, conditional: ConditionalBlock) -> int | None:
+    """The index of the branch of ``conditional`` that holds ``block``, at any depth."""
+    found = enclosing_branch(block)
+    # Climb conditional by conditional until the one asked for
+    while found is not None:
+        if found[0] is conditional:
+            return found[1]
+        found = enclosing_branch(found[0])
+    return None
 
 
 def overwrites_first(state: SDFGState, sdfg: SDFG, name: str) -> bool:
@@ -50,7 +85,8 @@ def owning_loop(loop: LoopRegion, sdfg: SDFG, name: str) -> bool:
 
 @explicit_cf_compatible
 class SplitLocalTransients(ppl.Pass):
-    """Rename a transient per loop that overwrites it at the start of each iteration, and per map scope that writes it before reading it (module docstring)."""
+    """Rename a transient per loop, map scope, conditional branch or sequential block that owns it
+    (module docstring)."""
 
     CATEGORY: str = "Canonicalization"
 
@@ -66,7 +102,120 @@ class SplitLocalTransients(ppl.Pass):
         with memoize_facts(sdfg):
             for sd in sdfg.all_sdfgs_recursive():
                 split += self.split(sd) + split_map_scopes(sd)
+        # Each split can expose another inside a copy (two allocations in a row in one arm): repeat until none
+        while (found := self.split_branches_once(sdfg)) > 0:
+            split += found
         return split or None
+
+    def split_branches_once(self, sdfg: SDFG) -> int:
+        """Split every branch-local and block-local transient once; :returns: how many containers were split."""
+        split = 0
+        # Each SDFG owns its transients
+        for sd in list(sdfg.all_sdfgs_recursive()):
+            users: dict[str, list[SDFGState]] = {}
+            # Record the states that use each container
+            for state in sd.states():
+                # Every access node is a use
+                for node in state.data_nodes():
+                    users.setdefault(node.data, []).append(state)
+            read_on_edges = OrderedSet(name for edge in sd.all_interstate_edges() for name in edge.data.free_symbols)
+            # Each candidate splits when its users span two or more branches of one conditional
+            for name, states in users.items():
+                desc = sd.arrays[name]
+                if not self.candidate(desc) or name in read_on_edges:
+                    continue
+                found = enclosing_branch(states[0])
+                # Widen to the conditional whose branches hold every user
+                while found is not None:
+                    arms = OrderedSet(branch_of(state, found[0]) for state in states)
+                    if None not in arms:
+                        break
+                    found = enclosing_branch(found[0])
+                if found is not None and len(arms) >= 2 and self.sized_in(desc, found[0], arms):
+                    self.split_branch(
+                        sd, name, {f"branch{index}": found[0].branches[index][1] for index in sorted(arms)}
+                    )
+                    split += 1
+                    continue
+                blocks = self.sequential_blocks(name, desc, states)
+                if blocks:
+                    self.split_branch(sd, name, {f"part{index}": block for index, block in enumerate(blocks)})
+                    split += 1
+        return split
+
+    @staticmethod
+    def candidate(desc: data.Data) -> bool:
+        """A transient array sized by symbols, allocated by the code that uses it."""
+        return (
+            isinstance(desc, data.Array)
+            and not isinstance(desc, data.View)
+            and desc.transient
+            and bool(desc.free_symbols)
+            and desc.lifetime == dtypes.AllocationLifetime.Scope
+        )
+
+    @staticmethod
+    def sized_in(desc: data.Data, conditional: ConditionalBlock, arms: OrderedSet[int]) -> bool:
+        """Whether a branch assigns a symbol the size of ``desc`` reads: a size fixed before the conditional keeps one
+        allocation for all branches."""
+        sizes = OrderedSet(str(symbol) for symbol in desc.free_symbols)
+        return any(
+            sizes & edge.data.assignments.keys()
+            for index in arms
+            for edge in conditional.branches[index][1].all_interstate_edges()
+        )
+
+    @staticmethod
+    def sequential_blocks(name: str, desc: data.Data, states: list[SDFGState]) -> list[ControlFlowBlock] | None:
+        """The blocks of the innermost region holding every use of ``name``, one per group of uses, when there are two
+        or more and each assigns the size before every use it holds and writes the container before every read: no
+        value crosses from one block to the next. Else ``None``."""
+        region = states[0].parent_graph
+        # Climb to the innermost region, not a conditional, that holds every use
+        while not isinstance(region, SDFG) and (
+            isinstance(region, ConditionalBlock)
+            or not all(s is region or loop_analysis.contains(region, s) for s in states)
+        ):
+            region = region.parent_graph
+        blocks: list[ControlFlowBlock] = []
+        # Over the uses: the block of the region each lies in
+        for state in states:
+            block = state
+            while block.parent_graph is not region:
+                block = block.parent_graph
+            if not any(block is other for other in blocks):
+                blocks.append(block)
+        if len(blocks) < 2:
+            return None
+        sizes = OrderedSet(str(symbol) for symbol in desc.free_symbols)
+        # Over the blocks: each must assign the size, on an edge into it or inside it, ahead of every use it holds
+        for block in blocks:
+            inner = block.all_interstate_edges() if isinstance(block, AbstractControlFlowRegion) else []
+            sized = [e.dst for e in inner if sizes & e.data.assignments.keys()]
+            if any(sizes & e.data.assignments.keys() for e in region.in_edges(block)):
+                sized.append(block)
+            uses = [s for s in states if s is block or loop_analysis.contains(block, s)]
+            if not sized or not all(
+                any(b is s or loop_analysis.contains(b, s) or loop_analysis.precedes(b, s) for b in sized) for s in uses
+            ):
+                return None
+            writes = [s for s in uses if any(s.in_degree(n) > 0 for n in s.data_nodes() if n.data == name)]
+            reads = [s for s in uses if any(s.out_degree(n) > 0 for n in s.data_nodes() if n.data == name)]
+            # Over the reads: each needs a write of this block ahead of it, else it reads the previous block's values
+            if not all(any(loop_analysis.precedes(w, r) for w in writes) for r in reads):
+                return None
+        return blocks
+
+    @staticmethod
+    def split_branch(sdfg: SDFG, name: str, blocks: dict[str, ControlFlowBlock]) -> None:
+        """Rename ``name`` in each of ``blocks`` to a copy of its own, named by the block's key."""
+        desc = sdfg.arrays[name]
+        # Each block gets its own copy of the descriptor
+        for suffix, block in blocks.items():
+            new_name = sdfg.add_datadesc(f"{name}_{suffix}", copy.deepcopy(desc), find_new_name=True)
+            for state in [block] if isinstance(block, SDFGState) else block.states():
+                rename_in_state(state, name, new_name)
+        sdfg.remove_data(name, validate=False)
 
     def split(self, sdfg: SDFG) -> int:
         loops = [

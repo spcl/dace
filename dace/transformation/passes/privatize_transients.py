@@ -14,7 +14,7 @@ call: no value crosses iterations, calls or scopes. ``privatize_refusal`` return
 import copy
 import dataclasses
 import math
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from typing import Any
 
 from ordered_set import OrderedSet
@@ -271,6 +271,37 @@ def write_subsets(state: SDFGState, name: str) -> list[subsets.Subset]:
     return [s for n in state.data_nodes() if n.data == name for s in surely_written_subsets(state, n)]
 
 
+def privatize_connector(
+    sdfg: SDFG,
+    name: str,
+    state: SDFGState,
+    nest: nodes.NestedSDFG,
+    connector: str,
+    bound: list[MultiConnectorEdge],
+    restate: Callable[[], None],
+) -> None:
+    """Make ``connector`` of ``nest`` a transient the nested SDFG owns: ``restate`` rewrites it and its accesses,
+    then the paths in ``bound`` binding root transient ``name`` to it and ``name`` itself leave ``sdfg``."""
+    restate()
+    desc = nest.sdfg.arrays[connector]
+    desc.transient = True
+    desc.lifetime = dtypes.AllocationLifetime.Scope
+    # Also removes the connectors and the orphaned outer access nodes
+    for edge in bound:
+        state.remove_memlet_path(edge)
+    for conns, remove in (
+        (nest.in_connectors, nest.remove_in_connector),
+        (nest.out_connectors, nest.remove_out_connector),
+    ):
+        if connector in conns:
+            remove(connector)
+    for node in [n for n in state.data_nodes() if n.data == name]:
+        if state.degree(node) == 0:
+            state.remove_node(node)
+    if not any(n.data == name for other in sdfg.states() for n in other.data_nodes()):
+        sdfg.remove_data(name, validate=False)
+
+
 def apply_privatization(sdfg: SDFG, plan: Privatization) -> None:
     inner = plan.node.sdfg
     inner_desc = inner.arrays[plan.connector]
@@ -288,11 +319,12 @@ def apply_privatization(sdfg: SDFG, plan: Privatization) -> None:
     offset = subsets.Range.from_indices(
         [plan.slab.ndrange()[d][0] if d in plan.map_dims else 0 for d in range(len(inner_desc.shape))]
     )
-    dealias.reduce_connector(inner, plan.connector, private, offset=offset, squeeze=sorted(plan.map_dims))
-    inner.arrays[plan.connector].transient = True
-
-    # Also removes the connectors and the orphaned outer access nodes
-    for edge in plan.outer_edges:
-        plan.state.remove_memlet_path(edge)
-    if not any(n.data == plan.name for state in sdfg.states() for n in state.data_nodes()):
-        sdfg.remove_data(plan.name, validate=False)
+    privatize_connector(
+        sdfg,
+        plan.name,
+        plan.state,
+        plan.node,
+        plan.connector,
+        plan.outer_edges,
+        lambda: dealias.reduce_connector(inner, plan.connector, private, offset=offset, squeeze=sorted(plan.map_dims)),
+    )

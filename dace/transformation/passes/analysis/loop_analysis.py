@@ -5,7 +5,7 @@ Various analyses concerning LopoRegions, and utility functions to get informatio
 
 import ast
 import hashlib
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Optional
 
@@ -928,3 +928,43 @@ def preceded_by(st: SDFGState, node: nodes.Node, candidates: list[nodes.AccessNo
                 seen.add(edge.src)
                 frontier.append(edge.src)
     return False
+
+
+def contains(block: ControlFlowBlock, state: SDFGState) -> bool:
+    """Whether ``state`` lies inside the region ``block``."""
+    graph = state.parent_graph
+    while graph is not None and not isinstance(graph, SDFG):
+        if graph is block:
+            return True
+        graph = graph.parent_graph
+    return False
+
+
+def precedes(first: ControlFlowBlock, block: ControlFlowBlock) -> bool:
+    """Whether ``first`` runs before ``block`` is entered on some path, in one iteration of the loops around both."""
+    chain = [first]
+    while not isinstance(chain[-1], SDFG):
+        chain.append(chain[-1].parent_graph)
+    if any(block is other for other in chain):
+        return False
+    inner = block
+    while not any(inner.parent_graph is other for other in chain):
+        inner = inner.parent_graph
+    common = inner.parent_graph
+    if isinstance(common, ConditionalBlock):
+        return False
+    start = chain[next(i for i, r in enumerate(chain) if r is common) - 1]
+    return inner in reachable(start, common.successors)
+
+
+def reachable(
+    start: ControlFlowBlock, step: Callable[[ControlFlowBlock], Iterable[ControlFlowBlock]]
+) -> set[ControlFlowBlock]:
+    """``start`` and every block ``step`` (a region's ``successors`` or ``predecessors``) reaches from it."""
+    seen, stack = {start}, [start]
+    while stack:
+        for nxt in step(stack.pop()):
+            if nxt not in seen:
+                seen.add(nxt)
+                stack.append(nxt)
+    return seen
