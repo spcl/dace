@@ -129,6 +129,34 @@ def test_a_thread_block_map_writing_global_memory_nothing_reads_gets_no_barrier(
     assert not any(isinstance(n, Sync) for n in state.nodes())
 
 
+def lanes_in_loop_writing_an_unread_global() -> dace.SDFG:
+    """A kernel loop whose thread-block map writes a global array that nothing in the kernel reads afterwards."""
+    sdfg = dace.SDFG("lanes_in_loop_unread")
+    sdfg.add_array("g", [32], dace.float64, dace.StorageType.GPU_Global)
+    inner = dace.SDFG("loop_kernel")
+    inner.add_array("g", [32], dace.float64, dace.StorageType.GPU_Global)
+    loop = LoopRegion("step", "i < 4", "i", "i = 0", "i = i + 1")
+    inner.add_node(loop, is_start_block=True)
+    body = loop.add_state("body", is_start_block=True)
+    tentry, texit = body.add_map("lanes", {"t": "0:32"}, schedule=dace.ScheduleType.GPU_ThreadBlock)
+    w = body.add_tasklet("w", {}, {"_o"}, "_o = t")
+    body.add_nedge(tentry, w, dace.Memlet())
+    body.add_memlet_path(w, texit, body.add_write("g"), src_conn="_o", memlet=dace.Memlet("g[t]"))
+    state = sdfg.add_state()
+    kentry, kexit = state.add_map("kernel", {"b": "0:1"}, schedule=dace.ScheduleType.GPU_Device)
+    nested = state.add_nested_sdfg(inner, {}, {"g"}, symbol_mapping={})
+    state.add_nedge(kentry, nested, dace.Memlet())
+    state.add_memlet_path(nested, kexit, state.add_write("g"), src_conn="g", memlet=dace.Memlet("g[0:32]"))
+    return sdfg
+
+
+def test_a_thread_block_map_in_a_loop_writing_an_unread_global_gets_no_barrier():
+    # Reproducer: TMA multiple buffering; the lowered loop's slot barriers already order its iterations
+    sdfg = lanes_in_loop_writing_an_unread_global()
+    DefaultSharedMemorySync().apply_pass(sdfg, {})
+    assert not any(isinstance(n, Sync) for n, _ in sdfg.all_nodes_recursive())
+
+
 def _kernel_writing_shared(name: str, inputs: set, outputs: set, out_conn: str) -> tuple[dace.SDFG, dace.SDFGState]:
     """A kernel whose tasklet (with the given connectors) writes shared memory ``s`` read by a later tasklet."""
     sdfg = dace.SDFG(name)
@@ -180,6 +208,7 @@ if __name__ == "__main__":
     test_a_thread_block_map_that_forces_a_barrier_is_followed_by_a_block_sync()
     test_a_thread_block_map_publishing_global_memory_gets_a_barrier_unasked()
     test_a_thread_block_map_writing_global_memory_nothing_reads_gets_no_barrier()
+    test_a_thread_block_map_in_a_loop_writing_an_unread_global_gets_no_barrier()
     test_writes_to_smem_inside_loopregion_absent()
     test_is_shared_memory_write_predicate()
     test_plain_collaborative_write_is_synchronized()
