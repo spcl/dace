@@ -28,8 +28,11 @@ def test_small_symbols_are_much_less_than_default_ones():
     assert symbolic.ask(Relation(RelationKind.LT, n1 + n2, N), facts) is Truth.TRUE
     assert symbolic.ask(Relation(RelationKind.MUCH_LT, n1, N - 1), facts) is Truth.TRUE
     assert symbolic.ask(Relation(RelationKind.LE, N, n1), facts) is Truth.FALSE
-    # ``10 - N`` shrinks as N grows, so nothing follows
+    # ``10 - N`` shrinks as N grows, and nonlinear products/powers are not scale-ordered
     assert symbolic.ask(Relation(RelationKind.LT, n1, 10 - N), facts) is Truth.UNKNOWN
+    assert symbolic.ask(Relation(RelationKind.LT, n1**2, N), facts) is Truth.UNKNOWN
+    assert symbolic.ask(Relation(RelationKind.LT, 2**n1, N), facts) is Truth.UNKNOWN
+    assert symbolic.ask(Relation(RelationKind.LT, n1, N * n2), facts) is Truth.UNKNOWN
     assert list(sdfg.symbol_repo.runtime_assumptions) == [
         Relation(RelationKind.LT, n1 + n2, N),
         Relation(RelationKind.LT, n1, N - 1),
@@ -109,6 +112,9 @@ def test_call_checks_the_assumed_orders():
     A, B = np.arange(10, dtype=np.float64), np.zeros(10)
     with pytest.raises(ValueError, match=r"n1 \+ n2 < N"):
         csdfg(A=A, B=B, n1=8, n2=8, N=10)
+    csdfg2 = checked_program("scale_checked_initialize").compile()
+    with pytest.raises(ValueError, match=r"n1 \+ n2 < N"):
+        csdfg2.initialize(A=A, B=B, n1=8, n2=8, N=10)
 
 
 def test_init_refuses_values_that_break_an_assumed_order():
@@ -122,7 +128,6 @@ def test_init_refuses_values_that_break_an_assumed_order():
     assert init(ctypes.c_longlong(10), ctypes.c_longlong(8), ctypes.c_longlong(8)) is None
 
 
-# Reproducer: Fix ten symbol-registry review findings (648819b75d)
 def test_a_cached_proof_records_its_assumption_in_every_sdfg():
     """Equal facts share cached proofs, but each SDFG still records the order its result relies on."""
     first, second = scaled_sdfg("scale_cache_first"), scaled_sdfg("scale_cache_second")
