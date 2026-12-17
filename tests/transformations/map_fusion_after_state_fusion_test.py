@@ -460,27 +460,11 @@ if __name__ == "__main__":
     test_war_from_dace_program_fuses_and_matches_reference()
 
 
-def plain_code_orders(sdfg: SDFG) -> list:
-    """The empty edges between two code nodes of one scope: such an order is a token pair, the form loading takes."""
-    found = []
-    for state in sdfg.states():
-        scope = state.scope_dict()
-        found.extend(
-            edge
-            for edge in state.edges()
-            if edge.data.is_empty()
-            and isinstance(edge.src, dnodes.CodeNode)
-            and isinstance(edge.dst, dnodes.CodeNode)
-            and scope[edge.src] is scope[edge.dst]
-        )
-    return found
-
-
-# Reproducer: MapFusionHorizontal orders the fused bodies with a token pair, so the SDFG saves back to the same file
-def test_the_inner_ordering_of_a_horizontal_fusion_is_a_token_pair():
-    """The order MapFusionHorizontal puts between the two bodies is a token pair: a plain empty edge between two
-    tasklets of one Map turns into tokens on loading, and the SDFG would not save back to the same file."""
+# Reproducer: MapFusionHorizontal orders the fused bodies, and the SDFG saves back to the same file
+def test_the_inner_ordering_of_a_horizontal_fusion_saves_back_unchanged():
+    """The order MapFusionHorizontal puts between the two bodies is an empty edge, and the SDFG saves back to the
+    same file."""
     map_fused = _map_fuse(_state_fuse(_war_two_maps(read_offset=0)))
     assert _count_maps(map_fused) == 1
-    assert not plain_code_orders(map_fused)
+    assert SDFG.from_json(map_fused.to_json()).to_json() == map_fused.to_json()
     _assert_ordered_inside_one_map(map_fused, "_out = _in", "_out = 99.0")

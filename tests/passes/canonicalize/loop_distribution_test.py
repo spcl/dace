@@ -27,6 +27,7 @@ import pytest
 import sympy as sp
 
 import dace
+from dace import symbolic
 from dace.sdfg import nodes
 from dace.sdfg import utils as sdutil
 from dace.sdfg.state import LoopRegion, SDFGState
@@ -153,13 +154,15 @@ def is_perfect_nest(loop):
 
 
 def has_open_induction_variable(sdfg):
-    """Whether any loop body edge still ASSIGNS -- an induction variable the IV passes have not
-    closed. Observable, so a test never has to assume which state the tree is in."""
+    """Whether any loop body edge still steps a counter (``k = k + 1``) -- an induction variable the IV passes have
+    not closed. A symbol derived from the iterators (``k_minus_1 = i + j - 1``) is no counter. Observable, so a test
+    never has to assume which state the tree is in."""
     return any(
-        edge.data.assignments
+        name in {str(sym) for sym in symbolic.pystr_to_symbolic(value).free_symbols}
         for region in sdfg.all_control_flow_regions(recursive=True)
         if isinstance(region, LoopRegion)
         for edge in region.edges()
+        for name, value in edge.data.assignments.items()
     )
 
 
