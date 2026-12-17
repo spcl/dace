@@ -17,7 +17,6 @@ from dace.transformation import transformation
 from dace.transformation.dataflow.map_collapse import MapCollapse
 from dace.transformation.dataflow.map_for_loop import MapToForLoop
 from dace.transformation.dataflow.mapreduce import MapReduceFusion, MapWCRFusion
-from dace.transformation.dataflow.nested_map_fission import NestedMapFission
 from dace.transformation.dataflow.redundant_array import RedundantArray, RedundantMapReadCopy
 from dace.transformation.dataflow.trivial_map_elimination import TrivialMapElimination
 from dace.transformation.interstate.loop_to_map import private_large_fills
@@ -71,7 +70,6 @@ from dace.transformation.passes.canonicalize.premises.assume_symbol_constraints 
 )
 from dace.transformation.passes.canonicalize.prune_and_inline_nested_sdfgs import PruneAndInlineNestedSDFGs
 from dace.transformation.passes.canonicalize.redundant_ordering_edge_elimination import RedundantOrderingEdgeElimination
-from dace.transformation.passes.canonicalize.reorder_state_for_loop_fusion import ReorderStateForLoopFusion
 from dace.transformation.passes.canonicalize.require_structured_control_flow import RequireStructuredControlFlow
 from dace.transformation.passes.canonicalize.reroll_unrolled_loops import RerollUnrolledLoops
 from dace.transformation.passes.canonicalize.route_ordering_through_data import RouteOrderingThroughData
@@ -655,8 +653,6 @@ def derive_parallelism(
     # Fill map from stride specialization lifts before cleanup fuses a second writer into its state.
     if lift_copy:
         s += [(LIFT_SEMANTICS, AssignmentAndCopyKernelToMemsetAndMemcpy())]
-    if target == "gpu":
-        s += [(label, PatternApplyOnceEverywhere([NestedMapFission()]))]
     # First lift nests scratch scalars as symbols so dependence tests read table lookups.
     s += [(label, PropagateAndPrune())]
     # ``guards`` off drops versioning behind an entry guard.
@@ -726,8 +722,6 @@ def derive_parallelism(
     # Wavefront: map what now maps, then skew the nests left sequential on a carried dependence.
     s += [(label, RevertNonReductionWCR()), *_inline_single_state(label)]
     s += [(label, EliminateTrivialTasklets())]
-    if target == "gpu":
-        s += [(label, ppl.Pipeline([ReorderStateForLoopFusion()]))]
     s += [(label, ppl.Pipeline([FuseScopes(perform_map_fusion=False)]))]
     s += [(label, Parallelize(target=target, hold_sibling_chains=False, wavefront=wavefront))]
     return s

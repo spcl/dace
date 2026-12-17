@@ -38,6 +38,7 @@ from dace.transformation.auto.auto_optimize import (
     set_fast_implementations,
 )
 from dace.transformation.dataflow import OTFMapFusion, RedundantArray, RedundantSecondArray
+from dace.transformation.dataflow.nested_map_fission import NestedMapFission
 from dace.transformation.helpers import get_parent_map_and_loop_scopes
 from dace.transformation.interstate import InlineSDFG
 from dace.transformation.passes.analysis.loop_analysis import enclosing_loops
@@ -94,6 +95,7 @@ from dace.transformation.passes.offloading.batch_map_products import BatchMapPro
 from dace.transformation.passes.offloading.batch_row_scans import BatchRowScans
 from dace.transformation.passes.offloading.fuse_copy_chains import FuseCopyChains
 from dace.transformation.passes.parallelization_prep import ShortLoopUnroll
+from dace.transformation.passes.pattern_matching import PatternApplyOnceEverywhere
 from dace.transformation.passes.simplify import SimplifyPass
 from dace.transformation.passes.specialize_small_gemms import (
     SMALL_MATMUL_DIM,
@@ -737,6 +739,8 @@ def offload_to_gpu(sdfg: SDFG, validate: bool = False, tile_programs: bool = Fal
 
 def specialize_before_offload(sdfg: SDFG) -> None:
     """The GPU rewrites of :func:`offload_to_gpu` that run while the schedules are still ``Default``."""
+    # A map whose body nests a map and other work splits per statement, while the schedules are still Default.
+    PatternApplyOnceEverywhere([NestedMapFission()]).apply_pass(sdfg, {})
     # Before the rewrites below split and fuse the maps that define the symbols an extent is read from
     BoundDataDependentExtents().apply_pass(sdfg, {})
     # Before the offload makes each copy of a chain its own transfer: independent copies are one kernel.
