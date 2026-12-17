@@ -211,6 +211,7 @@ class PropagateAndPrune(ppl.Pass):
         return changed or None
 
 
+# Kept because DeadStateElimination does not recurse into nested SDFGs.
 @properties.make_properties
 @transformation.explicit_cf_compatible
 class DeadStateEliminationEverywhere(ppl.Pass):
