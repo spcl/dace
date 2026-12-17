@@ -1,8 +1,9 @@
-# Copyright 2019-2021 ETH Zurich and the DaCe authors. All rights reserved.
+# Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
 import copy
 import re
 
 import numpy as np
+import pytest
 
 import dace
 
@@ -124,6 +125,25 @@ def test_nested_sdfg_with_return_value_assignment():
     assert np.allclose(B, expected)
 
 
+def test_nested_sdfg_with_cast_and_constant():
+
+    @dace.program
+    def nested(A: dace.float64[20], constant: dace.float64):
+        return A + constant
+
+    sdfg = nested.to_sdfg()
+
+    @dace.program
+    def cast_constant_mainprog(A: dace.float64[30], B: dace.float64[20]):
+        return sdfg(A[10:], dace.float32(3.2) + 20.0) + B
+
+    A = np.random.rand(30)
+    B = np.random.rand(20)
+    expected = A[10:] + 23.2 + B
+    with pytest.warns(UserWarning, match="inserted a converting copy"):
+        assert np.allclose(cast_constant_mainprog(A, B), expected)
+
+
 def test_multiple_calls():
 
     @dace.program
@@ -158,4 +178,5 @@ if __name__ == "__main__":
     test_call_multiple_sdfgs()
     test_nested_sdfg_with_return_value()
     test_nested_sdfg_with_return_value_assignment()
+    test_nested_sdfg_with_cast_and_constant()
     test_multiple_calls()
