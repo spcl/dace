@@ -854,9 +854,6 @@ def remove_scalar_reads(sdfg: sd.SDFG, array_names: dict[str, str]):
                         state.add_edge(
                             t, "__out", dst, e.dst_conn, mm.Memlet(data=dst.data, subset=e.data.dst_subset, volume=1)
                         )
-                        for src in held:
-                            if src in state and state.entry_node(src) is state.entry_node(dst):
-                                state.add_nedge(src, t, mm.Memlet())
                         # Reassign destination for check below
                         dst = t
                     elif isinstance(dst, nodes.NestedSDFG):
@@ -899,9 +896,26 @@ def remove_scalar_reads(sdfg: sd.SDFG, array_names: dict[str, str]):
                     else:
                         raise ValueError(f'Node type "{type(dst).__name__}" not supported for promotion')
 
-                    # If nodes were disconnected, reconnect with empty memlet
+                    # If nodes were disconnected, reconnect with empty memlet. Do this before the ordering guard
+                    # below: that guard asks for scopes, and the memlet-tree removal can leave a scope entry with
+                    # no path to its contents until this edge is back.
                     if isinstance(e.src, nodes.EntryNode) and len(state.edges_between(e.src, dst)) == 0:
                         state.add_nedge(e.src, dst, mm.Memlet())
+
+                    # An empty memlet into the removed scalar node is an ORDER, not a value: every reader of the
+                    # promoted value must keep waiting for what that edge ordered it behind. ``keep_order_through``
+                    # only carries orders whose endpoints conflict on data, so a read-only argument's explicit
+                    # order would otherwise be dropped when its access node goes. Reconnect the ordering sources
+                    # to the reader here (Step 3.3's ``symassign`` tasklet included, since ``dst`` was reassigned).
+                    for src in held:
+                        if (
+                            src in state
+                            and dst in state
+                            and src is not dst
+                            and state.entry_node(src) is state.entry_node(dst)
+                            and not state.edges_between(src, dst)
+                        ):
+                            state.add_nedge(src, dst, mm.Memlet())
 
         # Remove newly-isolated nodes, and read nodes left with ordering edges only (their order was kept above)
         state.remove_nodes_from(
