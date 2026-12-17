@@ -5485,11 +5485,3 @@ def symbols_in_code(code: str, potential_symbols: set[str] = None, symbols_to_ig
     if symbols_to_ignore is None:
         return tokens
     return tokens - symbols_to_ignore
-
-
-def coeff_of(expr: sympy.Expr, symbol: sympy.Expr, power: int = 1) -> sympy.Expr:
-    """``expr.coeff(symbol, power)`` narrowed from sympy's ``Expr | None`` (it returns ``0`` for no match)."""
-    coeff = expr.coeff(symbol, power)
-    if coeff is None:
-        raise TypeError(f"{expr} has no coefficient for {symbol}**{power}")
-    return coeff

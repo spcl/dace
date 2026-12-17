@@ -18,7 +18,7 @@ from collections.abc import Iterable, Mapping, Sequence
 import islpy as isl
 import sympy
 
-from dace.symbolic import SymbolicLike, as_expr, coeff_of, free_symbols, int_ceil, py_floor, simplified
+from dace.symbolic import SymbolicLike, as_expr, free_symbols, int_ceil, py_floor, simplified
 
 
 def safe_name(prefix: str, index: int) -> str:
@@ -191,7 +191,7 @@ def classify_dim(e: sympy.Expr, dsym: sympy.Expr) -> tuple[list[sympy.Expr], lis
     native integer-division intrinsics, so the resulting loop / Map bound is
     codegen-legal.
     """
-    coeff = coeff_of(e, dsym)
+    coeff = e.coeff(dsym)
     rest = simplified(e - coeff * dsym)
     if coeff == 0:
         return [], [], True
