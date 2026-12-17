@@ -507,9 +507,7 @@ def test_a_sequential_map_staging_through_a_persistent_scratch_gets_a_copy_per_t
     assert seq.map.schedule == WORKSHARED
     n = 4096
     b = np.zeros(n)
-    # Intentional notice: the team nest heap-allocates the symbolic scratch (not a miscompile).
-    with pytest.warns(UserWarning, match=r"Variable-length array scratch with size N\b.*allocated on the heap"):
-        sdfg(b=b, N=n)
+    sdfg(b=b, N=n)
     np.testing.assert_array_equal(b, 2.0 * np.arange(n) + 1.0)
 
 
@@ -567,9 +565,7 @@ def test_a_private_scratch_inside_a_loop_of_the_map_body_is_allocated_once_per_i
     assert seq.map.schedule == WORKSHARED
     n = 4096
     b = np.zeros(n)
-    # Intentional notice: the team nest heap-allocates the symbolic scratch (not a miscompile).
-    with pytest.warns(UserWarning, match=r"Variable-length array scratch with size N\b.*allocated on the heap"):
-        sdfg(b=b, N=n)
+    sdfg(b=b, N=n)
     np.testing.assert_array_equal(b, 2.0 * np.arange(n) + 1.0)
 
 
@@ -1250,11 +1246,10 @@ def test_strip_mine_keeps_a_column_scratch_outside_the_tiles():
     assert nest.sdfg.arrays["s"].transient, "a scratch at a fixed position stays private to the tile"
     a = np.random.default_rng(3).random((37, 37))
     ref = sweep_reference(a, lambda prev, row: 2.0 * prev + 1.0)
-    # Intentional notices: the tiled nest heap-allocates the symbolic scratch (not a miscompile),
-    # and its validation pass trips the conservative uninitialized check both oracle-proved defined.
-    with pytest.warns(UserWarning, match=r"Variable-length array s with size N\b.*allocated on the heap"):
-        with pytest.warns(UserWarning, match=r'Use of uninitialized transient "t" in state "nested_sdfg_parent"'):
-            matches_at_every_team_size(sdfg, {"a": ref}, a=a, N=37)
+    # Intentional notice: the nest's validation pass trips the conservative uninitialized check the oracle proved
+    # defined.
+    with pytest.warns(UserWarning, match=r'Use of uninitialized transient "t" in state "nested_sdfg_parent"'):
+        matches_at_every_team_size(sdfg, {"a": ref}, a=a, N=37)
 
 
 def nested_scratch_sdfg(name):
@@ -1878,9 +1873,7 @@ def test_strip_mine_cuts_the_column_maps_inside_a_species_body():
     assert len(narrowed) == 2, "the column map and the copy's map are both cut"
     a = np.random.default_rng(14).random((37, 3, 37))
     ref = species_reference(a)
-    # Intentional notice: the team nest heap-allocates the symbolic scratch (not a miscompile).
-    with pytest.warns(UserWarning, match=r"Variable-length array t with size N\b.*allocated on the heap"):
-        matches_at_every_team_size(sdfg, {"a": ref}, a=a, N=37)
+    matches_at_every_team_size(sdfg, {"a": ref}, a=a, N=37)
 
 
 def test_strip_mine_refuses_a_neighbour_read_inside_a_species_body():
@@ -1890,9 +1883,7 @@ def test_strip_mine_refuses_a_neighbour_read_inside_a_species_body():
     assert HoistParallelRegion().apply_pass(sdfg, {}) == 1
     a = np.random.default_rng(15).random((37, 3, 37))
     ref = species_reference(a, offset=1)
-    # Intentional notice: the team nest heap-allocates the symbolic scratch (not a miscompile).
-    with pytest.warns(UserWarning, match=r"Variable-length array t with size N\b.*allocated on the heap"):
-        matches_at_every_team_size(sdfg, {"a": ref}, a=a, N=37)
+    matches_at_every_team_size(sdfg, {"a": ref}, a=a, N=37)
 
 
 def test_strip_mine_refuses_control_flow_reading_data_inside_a_species_body():
@@ -1907,9 +1898,7 @@ def test_strip_mine_refuses_control_flow_reading_data_inside_a_species_body():
         for s in range(3):
             if ref[it, s, 0] > 0.5:
                 ref[it + 1, s] = 2.0 * ref[it, s]
-    # Intentional notice: the team nest heap-allocates the symbolic scratch (not a miscompile).
-    with pytest.warns(UserWarning, match=r"Variable-length array t with size N\b.*allocated on the heap"):
-        matches_at_every_team_size(sdfg, {"a": ref}, a=a, N=37)
+    matches_at_every_team_size(sdfg, {"a": ref}, a=a, N=37)
 
 
 def test_strip_mine_refuses_a_scalar_statement_reading_a_column_inside_a_species_body():
@@ -1919,9 +1908,7 @@ def test_strip_mine_refuses_a_scalar_statement_reading_a_column_inside_a_species
     assert HoistParallelRegion().apply_pass(sdfg, {}) == 1
     a = np.random.default_rng(16).random((37, 3, 37))
     ref = species_reference(a, scalar_read=True)
-    # Intentional notice: the team nest heap-allocates the symbolic scratch (not a miscompile).
-    with pytest.warns(UserWarning, match=r"Variable-length array t with size N\b.*allocated on the heap"):
-        matches_at_every_team_size(sdfg, {"a": ref}, a=a, N=37)
+    matches_at_every_team_size(sdfg, {"a": ref}, a=a, N=37)
 
 
 @pytest.mark.parametrize("name", TSVC_KERNELS)
