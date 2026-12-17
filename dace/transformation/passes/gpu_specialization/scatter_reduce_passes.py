@@ -29,6 +29,7 @@ from dace.transformation.passes.analysis import scatter_privatization
 from dace.transformation.passes.analysis.owner_axes import owned_by_iteration
 from dace.transformation.passes.analysis.scatter_reductions import (
     PRIVATIZABLE_OPS,
+    one_element,
     scatter_reductions,
 )
 from dace.transformation.passes.cpu_specialization import range_private_scatter
@@ -150,16 +151,6 @@ def cpu_scatter_targets(state: SDFGState, entry: nodes.MapEntry) -> list[str]:
         and not one_element(state, entry, name)
         and not rows_owned(state, entry, name)
     ]
-
-
-def one_element(state: SDFGState, entry: nodes.MapEntry, name: str) -> bool:
-    """Whether the map ``entry`` folds into one element of ``name``, the same in every iteration."""
-    folds = [
-        edge.data.subset
-        for edge in state.in_edges(state.exit_node(entry))
-        if edge.data.data == name and not edge.data.is_empty()
-    ]
-    return len({str(subset) for subset in folds}) == 1 and folds[0].num_elements() == 1
 
 
 def rows_owned(state: SDFGState, entry: nodes.MapEntry, name: str) -> bool:

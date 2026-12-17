@@ -61,6 +61,17 @@ def scatter_reductions(state: SDFGState, entry: nodes.MapEntry) -> dict[str, dty
     return result
 
 
+def one_element(state: SDFGState, entry: nodes.MapEntry, name: str) -> bool:
+    """Whether the map ``entry`` folds into one element of ``name``, the same in every iteration: such a fold takes an
+    OpenMP reduction clause on that element, as a scalar does, and no copy per thread."""
+    folds = [
+        edge.data.subset
+        for edge in state.in_edges(state.exit_node(entry))
+        if edge.data.data == name and not edge.data.is_empty()
+    ]
+    return len({str(subset) for subset in folds}) == 1 and folds[0].num_elements() == 1
+
+
 def is_single_element(desc: data.Data) -> bool:
     """True if ``desc`` holds at most one element (a scalar accumulator -- that is
     :class:`~dace.transformation.passes.canonicalize.normalization.normalize_wcr.NormalizeWCR`'s job, not a

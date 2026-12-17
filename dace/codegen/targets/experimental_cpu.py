@@ -57,6 +57,7 @@ from dace.sdfg.utils import dynamic_map_inputs
 from dace.sdfg.validation import validate_memlet_data
 from dace.symbolic import as_basic, as_expr
 from dace.transformation.passes.analysis.loop_analysis import counter_used_outside_loop, symbol_use_sites
+from dace.transformation.passes.analysis.scatter_reductions import one_element
 from dace.transformation.passes.canonicalize.annotate_loop_kinds import MAP_DIMENSIONS, PARALLEL
 from dace.transformation.passes.cpu_specialization.decide_cpu_parallel_axes import NESTED_REASON
 from dace.utils import find_new_name
@@ -3691,10 +3692,7 @@ class ExperimentalCPUCodeGen(CPUCodeGen):
                 except KeyError:
                     by_pointer = False
                 clause_target = f"{var_name}[0:1]" if by_pointer else var_name
-            elif contiguous_element_count(desc) == 1:
-                clause_target = f"{var_name}[0:1]"
-            elif contiguous_element_count(desc) is not None and iedge.data.subset.num_elements() == 1:
-                # One element the whole map folds into, as a scalar does
+            elif contiguous_element_count(desc) is not None and one_element(state, map_entry, iedge.data.data):
                 clause_target = f"{var_name}[{cpp.cpp_offset_expr(desc, iedge.data.subset)}:1]"
             else:
                 continue
