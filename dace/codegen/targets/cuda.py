@@ -235,6 +235,9 @@ class CUDACodeGen(TargetCodeGenerator):
         for e, state in list(sdfg.all_edges_recursive()):
             if isinstance(e.src, nodes.AccessNode) and isinstance(e.dst, nodes.AccessNode) and (not e.data.is_empty()):
                 nsdfg = state.parent
+                # Setting a reference (``set`` connector) only assigns a pointer, it is not a copy.
+                if e.dst_conn == "set" and isinstance(e.dst.desc(nsdfg), dt.Reference):
+                    continue
                 if (
                     e.src.desc(nsdfg).storage == dtypes.StorageType.GPU_Global
                     and e.dst.desc(nsdfg).storage == dtypes.StorageType.GPU_Global
@@ -1020,7 +1023,8 @@ void __dace_alloc_{location}(uint32_t {size}, dace::GPUStream<{type}, {is_pow2}>
 
         if isinstance(nodedesc, dace.data.Stream):
             return self.deallocate_stream(sdfg, cfg, dfg, state_id, node, nodedesc, function_stream, callsite_stream)
-        elif isinstance(nodedesc, dace.data.View):
+        elif isinstance(nodedesc, (dace.data.View, dace.data.Reference)):
+            # Views and references do not own their memory.
             return
 
         if nodedesc.storage == dtypes.StorageType.GPU_Global:
@@ -1698,6 +1702,16 @@ void __dace_alloc_{location}(uint32_t {size}, dace::GPUStream<{type}, {is_pow2}>
         function_stream: CodeIOStream,
         callsite_stream: CodeIOStream,
     ) -> None:
+        # Setting a reference only assigns a pointer, never a copy: the CPU code generator handles it.
+        if (
+            isinstance(dst_node, nodes.AccessNode)
+            and isinstance(dst_node.desc(sdfg), dt.Reference)
+            and tuple(memlet)[3] == "set"
+        ):
+            self._cpu_codegen.copy_memory(
+                sdfg, cfg, dfg, state_id, src_node, dst_node, memlet, function_stream, callsite_stream
+            )
+            return
         state = cfg.state(state_id)
         if isinstance(src_node, nodes.Tasklet):
             src_storage = dtypes.StorageType.Register
