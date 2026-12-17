@@ -1,17 +1,15 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
-"""Each unrolled copy of a loop body orders its code nodes through its own token.
+"""Unrolling a loop whose body orders two code nodes keeps the enclosing loop parallel.
 
-``SDFGState.add_dependency`` orders two code nodes through a :class:`~dace.data.Token` that serves one pair, and
-validation refuses a reused one. ``LoopUnroll`` gave every copy the token of the body, outside any map, so all copies
-shared it: the SDFG no longer validated, and ``LoopToMap`` read the shared token's ``[0]`` as a store every iteration
-of an enclosing loop makes to one element (CloudSC ``loop_jl_99`` stayed sequential, refused with
-``NON_UNIQUE_WRITE`` on ``__dep_6`` after ``ConstantTables`` unrolled the species loop).
+The order is an empty edge (``SDFGState.add_order``). When the order was a token container, ``LoopUnroll`` gave every
+copy the body's token, and ``LoopToMap`` read the shared token's ``[0]`` as a store every iteration of an enclosing
+loop makes to one element (CloudSC ``loop_jl_99`` stayed sequential, refused with ``NON_UNIQUE_WRITE`` after
+``ConstantTables`` unrolled the species loop).
 """
 
 import numpy as np
 
 import dace
-from dace import data
 from dace.sdfg.state import LoopRegion
 from dace.transformation.interstate.loop_to_map import LoopToMap
 from dace.transformation.interstate.loop_unroll import LoopUnroll
@@ -35,15 +33,6 @@ def species_loop_in_cell_loop() -> tuple[dace.SDFG, LoopRegion, LoopRegion]:
     state.add_order(first, second)
     sdfg.validate()
     return sdfg, cells, species
-
-
-def tokens(sdfg: dace.SDFG) -> list[str]:
-    return [
-        node.data
-        for state in sdfg.states()
-        for node in state.data_nodes()
-        if isinstance(sdfg.arrays[node.data], data.NonMaterial)
-    ]
 
 
 def test_enclosing_loop_parallelizes_after_unroll():

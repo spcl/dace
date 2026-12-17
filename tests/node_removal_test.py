@@ -45,7 +45,7 @@ def test_detach_drops_the_order():
 
 
 # Reproducer (never remove): removing B from A -> B -> {C, D} added A -> C and A -> D for pairs that share no data,
-# an order nothing needs (owner design review of ordering tokens, 2026-12-17)
+# an order nothing needs
 def test_removal_drops_an_order_without_conflict():
     sdfg = dace.SDFG("removal_drops_unneeded_order")
     for name in "XYZ":

@@ -910,7 +910,7 @@ def drop_dataless_access_nodes(body: SDFG) -> None:
                     for dst in succs:
                         state.add_nedge(src, dst, Memlet())
                 removed = True
-            # A CodeNode with no data out-edges (empty ordering edges or ordering tokens) computes an unread value;
+            # A CodeNode with no data out-edges (empty ordering edges) computes an unread value;
             # removing it keeps order. Token edges are non-empty memlets, so ``value_edges`` would count them as values.
             for producer in [
                 n for n in state.nodes() if isinstance(n, nodes.CodeNode) and not data_out_edges(state, n)
