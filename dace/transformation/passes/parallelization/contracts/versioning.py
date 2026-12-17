@@ -158,7 +158,8 @@ def assumption_host(loop: LoopRegion, tables: set[str], names: set[str]) -> Cont
 
 def fact_names(fact: symbolic.Premise) -> set[str]:
     """The symbol names a fact about a container reads."""
-    return {str(x) for bound in (fact.lo, fact.hi, fact.width) if bound is not None for x in bound.free_symbols}
+    names = {str(x) for bound in (fact.lo, fact.hi, fact.width) if bound is not None for x in bound.free_symbols}
+    return names - {fact.element}
 
 
 def spelling(value: Any) -> str:

@@ -304,6 +304,8 @@ def data_fact_to_json(fact: Premise) -> dict[str, Any]:
         result["group"] = fact.group.name
     if fact.segments is not None:
         result["segments"] = fact.segments
+    if fact.element is not None:
+        result["element"] = fact.element
     if fact.partners is not None:
         result["partners"] = list(fact.partners)
     if fact.grid is not None:
@@ -332,6 +334,7 @@ def data_fact_from_json(obj: dict[str, Any]) -> Premise:
         grid,
         obj.get("strict", False),
         DistinctGroup[obj["group"]] if "group" in obj else None,
+        obj.get("element"),
         PremiseSource[obj["source"]] if "source" in obj else PremiseSource.DECLARED,
         obj.get("origin", ""),
     )

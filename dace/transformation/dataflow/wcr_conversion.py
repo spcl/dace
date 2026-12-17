@@ -188,7 +188,7 @@ def owns_segment(sdfg: SDFG, write_subset, params: set[str], ranges: Sequence[tu
             facts = SymbolResolver().facts_at(block)
             for fact in array_facts.facts_at(owner, block, [array]):
                 if fact.kind is array_facts.FactKind.ORDER and fact.width != 0:
-                    width = fact.width
+                    width = symbolic.replace_symbols(fact.width, {fact.element: index} if fact.element else None)
                 elif fact.kind is array_facts.FactKind.ORDER:
                     # A ragged segment ``[T[e], T[e + 1])``: ``r`` stays below ``T[e + 1] - T[e]``
                     width = next_segment_start(sdfg, high, owner, array, index)

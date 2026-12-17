@@ -369,6 +369,16 @@ def test_a_declared_order_with_a_width_admits_no_closer_witness():
     assert conflict_witness("p[1] < p[0] + 2", wide) is None
 
 
+# Reproducer: a counter scan's segments [p[x], p[x] + 2x + 1) were not known disjoint (canonicalize_lift_counter_scan)
+def test_a_declared_order_with_a_width_per_segment_admits_no_closer_witness():
+    """Segment ``x`` is ``2x + 1`` wide: ``p[2] < p[1] + 3`` never holds, ``p[2] < p[1] + 4`` can."""
+    width = symbolic.pystr_to_symbolic("2 * x + 1")
+    ragged = {"p": (symbolic.Premise(symbolic.PremiseKind.ORDER, sp.Integer(0), None, width=width, element="x"),)}
+    assert conflict_witness("p[2] < p[1] + 3", ragged) is None
+    assert conflict_witness("p[1] < p[0] + 1", ragged) is None
+    assert isinstance(conflict_witness("p[2] < p[1] + 4", ragged), dict)
+
+
 def test_a_declared_fact_of_an_unencoded_kind_refuses_the_witness_search():
     """A ``SEGMENT`` ``DISTINCT`` premise is not stated over the read elements, so the search refuses instead of
     naming a model (``p[i] == 0`` at two iterations) it never checked against the premise."""
@@ -422,5 +432,6 @@ if __name__ == "__main__":
     test_a_declared_unbounded_nondecreasing_input_admits_no_decreasing_witness()
     test_a_declared_strict_bound_excludes_its_lower_end_from_the_witness_search()
     test_a_declared_order_with_a_width_admits_no_closer_witness()
+    test_a_declared_order_with_a_width_per_segment_admits_no_closer_witness()
     test_a_declared_fact_of_an_unencoded_kind_refuses_the_witness_search()
     test_a_declared_fact_on_a_two_dimensional_guard_input_refuses_the_witness_search()

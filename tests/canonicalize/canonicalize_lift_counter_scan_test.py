@@ -11,13 +11,15 @@ import dace
 from dace.libraries.standard.nodes.scan import Scan
 from dace.sdfg import nodes as nd
 from dace.sdfg.state import LoopRegion
+from dace.transformation.passes.analysis import array_facts
 from dace.transformation.passes.canonicalize.idiom_recognition.lift_scans import (
     INCREMENT_PREFIX,
     MASK_PREFIX,
     MIN_PREFIX,
+    RANK_PREFIX,
     LiftScans,
 )
-from dace.transformation.passes.canonicalize.pipeline import canonicalize
+from dace.transformation.passes.canonicalize.pipeline import INGEST, NORMALIZE_STATEMENTS, canonicalize
 from tests.corpus import corpus_suite as suite
 from tests.corpus.gpu_offload_corpus_test import canon_gpu
 from tests.corpus.tsvc import tsvc
@@ -339,6 +341,25 @@ def test_a_counter_that_indexes_its_own_segment_becomes_a_scan_and_a_parallel_ma
     assert np.array_equal(ylm, want)
 
 
+# Reproducer: K1 dropped the known-parallel mark and the re-proof of the segment loop no longer knew its segments
+def test_the_scanned_counter_states_the_segments_each_iteration_owns():
+    """The exclusive scan of the steps ``1 + 2 * max(0, i)`` starts ascending disjoint segments: degree ``i`` (element
+    ``i - 1``, the loop starts at 1) owns ``2i + 1`` entries, so each fact names the width at its own element."""
+    sdfg = harmonics_segments.to_sdfg(simplify=True)
+    # Where derive_parallelism re-proves the lowered segment loop
+    canonicalize(sdfg, validate=True, stages=(INGEST, NORMALIZE_STATEMENTS))
+    found = []
+    for sd in sdfg.all_sdfgs_recursive():
+        ranks = [name for name in sd.arrays if name.startswith(RANK_PREFIX)]
+        loops_after = [r for r in sd.all_control_flow_regions() if isinstance(r, LoopRegion)]
+        found += [f for loop in loops_after for f in array_facts.facts_at(sd, loop, ranks) if f.element]
+    assert found, "no segment fact on the counter's ranks"
+    for fact in found:
+        assert fact.kind is dace.symbolic.PremiseKind.ORDER
+        widths = [dace.symbolic.replace_symbols(fact.width, {fact.element: x}) for x in range(3)]
+        assert widths == [3, 5, 7], widths
+
+
 @pytest.mark.parametrize("j", [0, 3, 9])
 def test_a_triangular_segment_counter_fills_each_pair_once(j):
     sdfg = canonical(triangle_segments)
@@ -578,6 +599,7 @@ if __name__ == "__main__":
     test_a_step_that_reads_what_the_body_writes_is_refused()
     for degree in (0, 1, 6):
         test_a_counter_that_indexes_its_own_segment_becomes_a_scan_and_a_parallel_map(degree)
+    test_the_scanned_counter_states_the_segments_each_iteration_owns()
     for j in (0, 3, 9):
         test_a_triangular_segment_counter_fills_each_pair_once(j)
     for nhnt in (3, 0, -2):

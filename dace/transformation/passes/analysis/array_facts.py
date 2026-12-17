@@ -228,8 +228,9 @@ class Store(NamedTuple):
     once: bool
 
 
-def stored(state: SDFGState, edge: Any) -> tuple[Any, str | None] | None:
-    """``(value, source)`` of the tasklet or copy feeding ``edge``, see :class:`Store`."""
+def stored(state: SDFGState, edge: Any, reads: bool = False) -> tuple[Any, str | None] | None:
+    """``(value, source)`` of the tasklet or copy feeding ``edge``, see :class:`Store`. With ``reads``, a tasklet's
+    inputs that each read one element ``A[e]`` enter ``value`` as the read ``A[e]``."""
     node = edge.src
     if isinstance(node, nodes.AccessNode):
         return None, node.data
@@ -241,6 +242,17 @@ def stored(state: SDFGState, edge: Any) -> tuple[Any, str | None] | None:
     if not node.in_connectors:
         value = symbolic.pystr_to_symbolic(text)
         return (None if value.atoms(symbolic.Subscript) else value), None
+    if reads and text not in node.in_connectors:
+        feeds = {e.dst_conn: e.data for e in state.in_edges(node) if not e.data.is_empty()}
+        if set(feeds) != set(node.in_connectors) or any(
+            m.data is None or m.subset.num_elements() != 1 for m in feeds.values()
+        ):
+            return None
+        loads = {
+            conn: symbolic.pystr_to_symbolic(f"{m.data}[{', '.join(str(r[0]) for r in m.subset.ndrange())}]")
+            for conn, m in feeds.items()
+        }
+        return symbolic.replace_symbols(symbolic.pystr_to_symbolic(text), loads), None
     if len(node.in_connectors) != 1 or text != next(iter(node.in_connectors)):
         return None
     sources = [e for e in state.in_edges(node) if e.dst_conn == text]
@@ -270,9 +282,9 @@ def nested_store(node: nodes.NestedSDFG, conn: str) -> tuple[Any, Any, bool] | N
     return index.subs(mapping), value.subs(mapping), runs_once(state, node.sdfg)
 
 
-def iteration_store(block: ControlFlowBlock, name: str) -> Store | None:
+def iteration_store(block: ControlFlowBlock, name: str, reads: bool = False) -> Store | None:
     """The :class:`Store` of ``block`` into ``name``: a loop whose body, or a state whose one-dimensional map,
-    stores into ``name`` through one edge, at most once per iteration."""
+    stores into ``name`` through one edge, at most once per iteration; ``reads`` as :func:`stored` takes it."""
     edges = write_edges(block, name)
     if len(edges) != 1:
         return None
@@ -285,7 +297,7 @@ def iteration_store(block: ControlFlowBlock, name: str) -> Store | None:
             return None
         if edge.data.subset.num_elements() != 1:
             return None
-        what = stored(state, edge)
+        what = stored(state, edge, reads)
         if what is None:
             return None
         index = symbolic.pystr_to_symbolic(str(edge.data.subset[0][0]))
@@ -306,7 +318,7 @@ def iteration_store(block: ControlFlowBlock, name: str) -> Store | None:
         return Store(param, bounds, index, value, None, once)
     if inner.data.subset.num_elements() != 1:
         return None
-    what = stored(state, inner)
+    what = stored(state, inner, reads)
     if what is None:
         return None
     index = symbolic.pystr_to_symbolic(str(inner.data.subset[0][0]))
@@ -606,6 +618,82 @@ def scan_fact(state: SDFGState, name: str, nonneg: set[str]) -> symbolic.Premise
     )
 
 
+def nonnegative_width(value: Any, facts: symbolic.Facts) -> bool:
+    """Whether ``value`` is ``>= 0`` under ``facts``, each branch of a select on its own."""
+    if isinstance(value, SELECTS):
+        return all(nonnegative_width(branch, facts) for branch in value.args[1:])
+    zero = symbolic.pystr_to_symbolic("0")
+    return symbolic.holds(symbolic.Relation(symbolic.RelationKind.LE, zero, value), facts)
+
+
+def scan_segments(chain: list[ControlFlowBlock], state: SDFGState, name: str) -> symbolic.Premise | None:
+    """The disjoint-segments ``ORDER`` an exclusive prefix sum ``name``, ``state``'s one store into it, starts: the
+    nearest writer of the summed widths stores a nonnegative closed form of its iterator at ``i + b``, so
+    ``name[x] + w(x) <= name[y]`` for ``x < y``, with ``w`` that closed form at the width read with ``name[x]``."""
+    edges = write_edges(state, name)
+    if len(edges) != 1 or not isinstance(edges[0][1].src, Scan):
+        return None
+    edge = edges[0][1]
+    node = edge.src
+    inputs = [e for e in state.in_edges(node) if e.dst_conn == Scan.INPUT_CONNECTOR_NAME]
+    if (
+        node.op is not ScanOp.SUM
+        or not node.exclusive
+        or len(inputs) != 1
+        or node.chains != 1
+        or segmented(node)
+        or not symbolic.equal_valued(1, node.stride)
+    ):
+        return None
+    widths = inputs[0].data.data
+    source, target = inputs[0].data.src_subset or inputs[0].data.subset, edge.data.dst_subset or edge.data.subset
+    # The map storing the widths may run in the scan's own state, upstream of it
+    writers = [b for b in chain if writes(b, widths)]
+    store = iteration_store(writers[0], widths, reads=True) if writers else None
+    if (
+        store is None
+        or not store.once
+        or store.value is None
+        or store.source is not None
+        or source.dims() != 1
+        or target.dims() != 1
+        or target[0][2] != 1
+    ):
+        return None
+    itervar = symbolic.symbol(store.itervar)
+    shift = symbolic.simplify(store.index - itervar)
+    assigned = assigned_in(writers[0]) if isinstance(writers[0], LoopRegion) else Counter()
+    if isinstance(writers[0], LoopRegion):
+        # A symbol the iteration binds once from an array it does not write (``c_index = c[i]``) stands for that read
+        bindings, _ = loop_bindings(writers[0])
+        store = store._replace(value=symbolic.replace_symbols(store.value, {str(k): v for k, v in bindings.items()}))
+    # A width reads only containers nothing in the SDFG writes, so it means the same wherever the fact is used
+    loads = {str(load.args[0]) for load in store.value.atoms(symbolic.Subscript)}
+    sdfg = state.sdfg
+    if (
+        any(writes(other, array) for array in loads for other in sdfg.states())
+        or any(not isinstance(sdfg.arrays.get(array), dt.Array) for array in loads)
+        or {str(x) for x in shift.free_symbols} & {store.itervar, *assigned}
+        or {str(x) for x in store.value.free_symbols} & set(assigned)
+    ):
+        return None
+    # A stored comparison counts 1 where it holds (a compaction's keep flag)
+    value = symbolic.IfExpr(store.value, 1, 0) if isinstance(store.value, sympy.logic.boolalg.Boolean) else store.value
+    if not isinstance(value, sympy.Expr) or not nonnegative_width(value, sdfg.facts()):
+        return None
+    # Element x of ``name`` sums the widths before element x - start(target) + start(source)
+    at = itervar + symbolic.simplify(source[0][0] - target[0][0] - shift)
+    return symbolic.Premise(
+        FactKind.ORDER,
+        target[0][0],
+        target[0][1],
+        width=symbolic.simplify(symbolic.replace_symbols(value, {store.itervar: at})),
+        element=store.itervar,
+        source=symbolic.PremiseSource.INFERRED,
+        origin=f"exclusive prefix sum {node.label} of widths {widths}",
+    )
+
+
 def accessed(edge: Any, name: str) -> Any:
     """The subset of ``name`` the memlet of ``edge`` accesses."""
     return edge.data.subset if edge.data.data == name else edge.data.other_subset
@@ -777,6 +865,8 @@ def nondecreasing_fact(
     if len(desc.shape) != 1:
         return None
     writers = [b for b in chain if writes(b, name)]
+    if writers and isinstance(writers[0], SDFGState) and (fact := scan_segments(chain, writers[0], name)) is not None:
+        return fact
     if writers and isinstance(writers[0], SDFGState) and (fact := scan_fact(writers[0], name, nonneg)) is not None:
         return fact
     if (
@@ -1389,6 +1479,39 @@ def loop_bindings(loop: LoopRegion) -> tuple[dict[str, Any], Counter]:
     return bindings, assigned
 
 
+def loop_copies(loop: LoopRegion, written: Collection[str]) -> dict[str, tuple[SDFGState, Any]]:
+    """The single-element transients ``loop`` writes once per iteration, each by a plain copy of one element of a
+    container it does not write (``c_index = c[i]``): the writing state and the element read, over the loop's names."""
+    sdfg = loop.sdfg
+    found: dict[str, tuple[SDFGState, Any]] = {}
+    for name in written:
+        desc = sdfg.arrays.get(name)
+        if desc is None or not desc.transient or desc.total_size != 1:
+            continue
+        edges = write_edges(loop, name)
+        if len(edges) != 1:
+            continue
+        state, edge = edges[0]
+        source = copied_read(state, edge, desc.dtype)
+        origin = None
+        if source is not None:
+            origin = source.src.data if isinstance(source.src, nodes.AccessNode) else source.data.data
+        if (
+            origin is None
+            or state.entry_node(edge.src) is not None
+            or enclosing_loops(state, loop)
+            or origin in written
+            or origin == name
+        ):
+            continue
+        read = accessed(source, origin)
+        if read is None or read.num_elements() != 1:
+            continue
+        load = f"{origin}[{', '.join(str(r[0]) for r in read.ndrange())}]"
+        found[name] = (state, symbolic.pystr_to_symbolic(load))
+    return found
+
+
 def stored_accesses(state: SDFGState, edge: Any) -> list[tuple[subsets.Subset, Any, str | None, bool]]:
     """What the store ``edge`` really writes, each with the branch conditions inside the nested SDFG it runs under (or
     ``None``), its write-conflict resolution and whether it is a read-modify-write: the accesses of the nested SDFG behind a map exit (one box each), else
@@ -1589,11 +1712,17 @@ def conflict_free_under_facts(
     if not edges:
         return None
     bindings, assigned = loop_bindings(loop)
+    copies = loop_copies(loop, written)
     stores, reductions = [], []
     for state, edge in edges:
+        # A branch on a copied element reads that element, when the copy runs before the store in every iteration
+        before, _ = preceding_chain(state)
+        copied = {name: load for name, (writer, load) in copies.items() if writer in before and name not in bindings}
+        guard_bindings = {**bindings, **copied}
+        guard_assigned = assigned + Counter(dict.fromkeys(copied, 1))
         for subset, inner, wcr, update in stored_accesses(state, edge):
             wcr = wcr or ("update" if accumulating and update else None)
-            store = write_bounds(loop, state, edge, bindings, assigned, subset, inner)
+            store = write_bounds(loop, state, edge, guard_bindings, guard_assigned, subset, inner)
             if store is None or len(store[0]) != edges[0][1].data.subset.dims():
                 return None
             stores.append(store)
@@ -1755,7 +1884,7 @@ def fact_axioms(facts: Iterable[Fact], arrays: dict[str, Any], terms: list[Any],
         idx = list({x.sexpr(): x for x in reads[array]}.values())
         bound = [
             None if b is None else smt_dependence._sympy_to_z3(symbolic.pystr_to_symbolic(str(b)), sym_cache, arrays)
-            for b in (fact.lo, fact.hi, fact.width)
+            for b in (fact.lo, fact.hi, None if fact.element is not None else fact.width)
         ]
         if any(b is not None and not z.is_int(b) for b in bound):
             continue
@@ -1808,8 +1937,11 @@ def fact_axioms(facts: Iterable[Fact], arrays: dict[str, Any], terms: list[Any],
                     premise = x != y if fact.sentinel is None else z.And(x != y, ax != fact.sentinel)
                     axioms.append(z.Implies(premise, ax != ay))
                 elif fact.kind is FactKind.ORDER:
+                    span = width if fact.element is None else smt_dependence.segment_width(fact, x, sym_cache, arrays)
+                    if span is None:
+                        continue
                     ordered = [x < y] + [c for c in (lo is None or lo <= x, hi is None or y <= hi) if c is not True]
-                    axioms.append(z.Implies(z.And(*ordered), ax + width <= ay))
+                    axioms.append(z.Implies(z.And(*ordered), ax + span <= ay))
     return axioms
 
 

@@ -316,6 +316,7 @@ def test_every_fact_form_round_trips_and_an_unknown_kind_name_is_refused():
         Premise(PremiseKind.BOUND, zero, seven),
         Premise(PremiseKind.ORDER, zero, seven),
         symbolic.disjoint_segments(0, 7, 3),
+        symbolic.disjoint_segments(0, 7, symbolic.pystr_to_symbolic("2 * x + 1"), "x"),
         symbolic.permutation(0, 7),
         *(Premise(PremiseKind.DISTINCT, group=group, segments="s") for group in DistinctGroup),
     ]

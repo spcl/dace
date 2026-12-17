@@ -149,6 +149,8 @@ class Premise:
     grid: tuple[sympy.Expr, ...] | None = None
     strict: bool = False
     group: DistinctGroup | None = None
+    #: The symbol ``width`` names for the segment's own index: ``A[x] + width(x) <= A[y]``; ``None`` for a fixed width.
+    element: str | None = None
     source: PremiseSource = dataclasses.field(default=PremiseSource.DECLARED, compare=False)
     origin: str = dataclasses.field(default="", compare=False)
 
@@ -161,7 +163,10 @@ class Premise:
     def replaced(self, mapping, renames: dict[str, str] | None = None) -> "Premise":
         """This fact with its bounds', width's and grid's symbols replaced, as ``symbolic.replace_symbols`` does, and
         the containers it names renamed by ``renames``."""
-        bound = [None if b is None else symbolic.replace_symbols(b, mapping) for b in (self.lo, self.hi, self.width)]
+        bound = [None if b is None else symbolic.replace_symbols(b, mapping) for b in (self.lo, self.hi)]
+        # The segment index is bound in the width, not a symbol of the program
+        own = {key: value for key, value in (mapping or {}).items() if key != self.element}
+        bound.append(None if self.width is None else symbolic.replace_symbols(self.width, own))
         names = renames or {}
         segments = None if self.segments is None else names.get(self.segments, self.segments)
         partners = (
@@ -177,7 +182,7 @@ class Premise:
     def names(self) -> set[str]:
         """The symbols the bounds, the width and the grid name."""
         exprs = [b for b in (self.lo, self.hi, self.width) if b is not None] + list(self.grid or ())
-        return {str(s) for b in exprs for s in b.free_symbols}
+        return {str(s) for b in exprs for s in b.free_symbols} - {self.element}
 
     def missing_fields(self) -> list[str]:
         """The fields :data:`REQUIRED_FIELDS` asks of this premise's kind or group that it leaves unset."""
@@ -225,7 +230,8 @@ class Premise:
         if self.kind is PremiseKind.ORDER:
             if self.width == 0:
                 return f"{array} nondecreasing on [{self.lo}, {self.hi}]"
-            return f"{array} starts ascending disjoint segments of width {self.width} on [{self.lo}, {self.hi}]"
+            at = "" if self.element is None else f" (segment {self.element})"
+            return f"{array} starts ascending disjoint segments of width {self.width}{at} on [{self.lo}, {self.hi}]"
         if self.kind is PremiseKind.DISTINCT:
             if self.group is DistinctGroup.ROW:
                 return f"{array} injective within each row"
@@ -256,9 +262,10 @@ def permutation(lo: sympy.Expr, hi: sympy.Expr) -> Premise:
     return Premise(PremiseKind.DISTINCT, sympy.sympify(lo), sympy.sympify(hi))
 
 
-def disjoint_segments(lo: sympy.Expr, hi: sympy.Expr, width: sympy.Expr) -> Premise:
-    """``A[x] + width <= A[y]`` for ``lo <= x < y <= hi``: the segments ``[A[x], A[x] + width)`` ascend disjoint."""
-    return Premise(PremiseKind.ORDER, sympy.sympify(lo), sympy.sympify(hi), width=sympy.sympify(width))
+def disjoint_segments(lo: sympy.Expr, hi: sympy.Expr, width: sympy.Expr, element: str | None = None) -> Premise:
+    """``A[x] + width <= A[y]`` for ``lo <= x < y <= hi``: the segments ``[A[x], A[x] + width)`` ascend disjoint. A
+    width that names ``element`` is the width of segment ``x`` at ``element = x``."""
+    return Premise(PremiseKind.ORDER, sympy.sympify(lo), sympy.sympify(hi), width=sympy.sympify(width), element=element)
 
 
 class Truth(enum.Enum):

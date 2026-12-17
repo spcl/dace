@@ -262,6 +262,21 @@ def _sympy_to_z3(expr: sp.Basic, sym_cache: dict[str, Any], arr_cache: dict[str,
     return required(z3).Function(f"fn_{name}", *[required(z3).IntSort()] * (len(args) + 1))(*args)
 
 
+def element_predicate(expr: sp.Rel, sym_cache: dict[str, Any], arr_cache: dict[str, Any]) -> Any:
+    """A comparison of one array element with a floating-point constant (``c[i] > 0.0``) as an uninterpreted predicate
+    of the element's index: two reads of one element agree on it, and nothing else is assumed of the value."""
+    load, constant = (expr.lhs, expr.rhs) if isinstance(expr.lhs, symbolic.Subscript) else (expr.rhs, expr.lhs)
+    if not isinstance(load, symbolic.Subscript) or not isinstance(constant, sp.Float) or len(load.args) != 2:
+        return None
+    index = _sympy_to_z3(load.args[1], sym_cache, arr_cache)
+    if index is None or not required(z3).is_int(index):
+        return None
+    z = required(z3)
+    side = "l" if load is expr.lhs else "r"
+    name = f"{load.args[0]}_{type(expr).__name__}_{side}_{constant}"
+    return z.Function(name, z.IntSort(), z.BoolSort())(index)
+
+
 def _bool_to_z3(expr: sp.Basic, sym_cache: dict[str, Any], arr_cache: dict[str, Any]) -> Any:
     """Translate a sympy boolean into a z3 boolean."""
     if expr is None or expr is True:
@@ -271,7 +286,7 @@ def _bool_to_z3(expr: sp.Basic, sym_cache: dict[str, Any], arr_cache: dict[str, 
         lhs = _sympy_to_z3(expr.lhs, sym_cache, arr_cache)
         rhs = _sympy_to_z3(expr.rhs, sym_cache, arr_cache)
         if lhs is None or rhs is None:
-            return None
+            return element_predicate(expr, sym_cache, arr_cache)
         if isinstance(expr, sp.StrictLessThan):
             return lhs < rhs
         if isinstance(expr, sp.LessThan):
@@ -900,6 +915,15 @@ def declared_bound(bound: Any, sym_cache: dict[str, Any]) -> Any | None:
     return term if term is not None and required(z3).is_int(term) else None
 
 
+def segment_width(fact: Any, at: Any, sym_cache: dict[str, Any], arrays: dict[str, Any]) -> Any | None:
+    """The width of the ``ORDER`` segment of ``fact`` that starts at element ``at``, a z3 integer term: the fixed width,
+    or the width at its element index (``fact.element``), else ``None``."""
+    if fact.element is None:
+        return declared_bound(fact.width, sym_cache)
+    term = _sympy_to_z3(symbolic.pystr_to_symbolic(str(fact.width)), {**sym_cache, fact.element: at}, arrays)
+    return term if term is not None and required(z3).is_int(term) else None
+
+
 def declared_element_terms(facts: Any, array: Any, xs: list[Any], sym_cache: dict[str, Any]) -> list[Any] | None:
     """What the declared ``facts`` of a one-dimensional input ``array`` say of its elements at the indices ``xs`` the
     witness reads: a witness may choose only contents the program declares possible. ``None`` when a fact's kind is
@@ -931,11 +955,12 @@ def declared_element_terms(facts: Any, array: Any, xs: list[Any], sym_cache: dic
                 spared = [] if fact.sentinel is None else [left == fact.sentinel]
                 terms.append(z.Or(a == b, left != right, *spared))
         elif fact.kind is symbolic.PremiseKind.ORDER:
-            low, high, width = (declared_bound(b, sym_cache) for b in (fact.lo, fact.hi, fact.width))
-            if width is None:
-                return None
+            low, high = (declared_bound(b, sym_cache) for b in (fact.lo, fact.hi))
             for a, b in pairs:
                 for first, second in ((a, b), (b, a)):
+                    width = segment_width(fact, first, sym_cache, {})
+                    if width is None:
+                        return None
                     inside = [c for c in (low is None or low <= first, high is None or second <= high) if c is not True]
                     terms.append(
                         z.Implies(
