@@ -820,37 +820,38 @@ def validate_state(
     # read of it (in_degree == 0) is not "uninitialized" even though it precedes its write in
     # the (single) pass validation performs over the body. Collect those transients here.
     loop_written_transients = set()
-    parent_region = getattr(state, "parent_graph", None)
-    try:
-        from dace.sdfg.state import LoopRegion
+    parent_region = state.parent_graph
+    from dace.sdfg.state import LoopRegion
 
-        if isinstance(parent_region, LoopRegion):
-            from dace.sdfg.state import ConditionalBlock, ControlFlowRegion, SDFGState
+    if isinstance(parent_region, LoopRegion):
+        from dace.sdfg.state import ConditionalBlock, ControlFlowRegion, SDFGState
 
-            def collect_states(region):
-                result = []
-                if isinstance(region, SDFGState):
-                    result.append(region)
-                elif isinstance(region, (LoopRegion, ControlFlowRegion)):
-                    for child in region.nodes():
-                        result.extend(collect_states(child))
-                elif isinstance(region, ConditionalBlock):
-                    for _, branch in region.branches:
-                        if branch is not None:
-                            result.extend(collect_states(branch))
-                return result
+        def collect_states(region):
+            result = []
+            if isinstance(region, SDFGState):
+                result.append(region)
+            elif isinstance(region, (LoopRegion, ControlFlowRegion)):
+                for child in region.nodes():
+                    result.extend(collect_states(child))
+            elif isinstance(region, ConditionalBlock):
+                for _, branch in region.branches:
+                    if branch is not None:
+                        result.extend(collect_states(branch))
+            else:
+                # Conservatively ignore blocks that hold no dataflow states (e.g. break/continue): a
+                # transient they reference is still checked in the states that actually access it.
+                pass
+            return result
 
-            for loop_state in collect_states(parent_region):
-                for loop_node in loop_state.nodes():
-                    if not isinstance(loop_node, nd.AccessNode):
-                        continue
-                    arr = sdfg.arrays.get(loop_node.data)
-                    if arr is None or not getattr(arr, "transient", False):
-                        continue
-                    if loop_state.in_degree(loop_node) > 0:
-                        loop_written_transients.add(loop_node.data)
-    except Exception:
-        loop_written_transients = set()
+        for loop_state in collect_states(parent_region):
+            for loop_node in loop_state.nodes():
+                if not isinstance(loop_node, nd.AccessNode):
+                    continue
+                arr = sdfg.arrays.get(loop_node.data)
+                if arr is None or not arr.transient:
+                    continue
+                if loop_state.in_degree(loop_node) > 0:
+                    loop_written_transients.add(loop_node.data)
 
     for nid, node in enumerate(state.nodes()):
         # Reference check
