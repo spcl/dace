@@ -110,6 +110,14 @@ class LoopLocalMemoryReduction(ppl.Pass):
         desc="Whether or not to round up the reduced memory size to the next power of two (enables bitmasking instead of modulo).",
     )
 
+    assume_positive_symbols = properties.Property(
+        dtype=bool,
+        default=False,
+        category="Applicability",
+        desc="Assume all symbols are positive when checking for applicability (this pass's proofs only; declare "
+        "facts on the SDFG for a program-wide, entry-checked assumption).",
+    )
+
     num_applications = 0  # To track number of applications for testing
 
     def modifies(self) -> ppl.Modifies:
@@ -291,7 +299,16 @@ class LoopLocalMemoryReduction(ppl.Pass):
             # Requires the facts to prove a symbolic condition
             if issymbolic(cond):
                 relation = symbolic.comparison_relation(cond)
-                cond = relation is not None and symbolic.holds(relation, facts)
+                proof_facts = facts
+                if self.assume_positive_symbols:
+                    # This override vouches positivity to this applicability check only, not to the SDFG's registry
+                    try:
+                        proof_facts = facts.with_relations(
+                            symbolic.Relation(symbolic.RelationKind.LT, sp.Integer(0), s) for s in cond.free_symbols
+                        )
+                    except symbolic.InconsistentAssumptionsError:
+                        pass  # Declared facts contradict the override: keep proving from the SDFG's facts alone
+                cond = relation is not None and symbolic.holds(relation, proof_facts)
 
             # Take maximum from previous accesses into account
             try:

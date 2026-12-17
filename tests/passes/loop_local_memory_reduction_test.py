@@ -20,6 +20,7 @@ def check_transformation_option(orig_sdfg: dace.SDFG, N: int, options: dict[str,
     llmr = LoopLocalMemoryReduction()
     llmr.bitmask_indexing = options["bitmask_indexing"]
     llmr.next_power_of_two = options["next_power_of_two"]
+    llmr.assume_positive_symbols = options["assume_positive_symbols"]
     llmr.apply_pass(llmr_sdfg, {})
     apps = llmr.num_applications
 
@@ -71,10 +72,12 @@ def check_transformation_option(orig_sdfg: dace.SDFG, N: int, options: dict[str,
 
 
 # Checks if LoopLocalMemoryReduction applied at least N times and if memory footprint was reduced for all options
-def check_transformation(sdfg: dace.SDFG, N: int):
+def check_transformation(sdfg: dace.SDFG, N: int, aps: bool = False):
     for bitmask in [False, True]:
         for np2 in [False, True]:
-            check_transformation_option(sdfg, N, options={"bitmask_indexing": bitmask, "next_power_of_two": np2})
+            check_transformation_option(
+                sdfg, N, options={"bitmask_indexing": bitmask, "next_power_of_two": np2, "assume_positive_symbols": aps}
+            )
 
 
 def test_simple():
@@ -914,7 +917,7 @@ def test_symbolic_sizes():
 
 
 def test_symbolic_k():
-    """The window ``a[i - N]`` lies behind the write ``a[i]`` only for a positive ``N``."""
+    """The window ``a[i - N]`` lies behind the write ``a[i]`` only for a positive ``N``, declared or assumed."""
     N = dace.symbol("N")
     P = dace.symbol("P", positive=True)
 
@@ -937,6 +940,7 @@ def test_symbolic_k():
             a[i] = c[i] * 2
 
     check_transformation(unknown_sign.to_sdfg(simplify=True), 0)
+    check_transformation(unknown_sign.to_sdfg(simplify=True), 1, aps=True)
     check_transformation(positive.to_sdfg(simplify=True), 1)
 
 
