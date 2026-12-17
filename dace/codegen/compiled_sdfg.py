@@ -247,12 +247,11 @@ class CompiledSDFG:
         self._gpu_last_error = self.get_exported_function("__dace_gpu_last_error", restype=ctypes.c_int)
         from dace.sdfg.symbol_repo import program_assumptions  # Avoid import loop
 
-        # Checks declared symbol facts and scale-derived orders on every call
+        # Checks declared symbol facts on every call
         self._assumptions = program_assumptions(sdfg)
         self._check_assumptions = (
             lib.get_symbol(f"__dace_check_assumptions_{sdfg.name}", restype=ctypes.c_int) if self._assumptions else None
         )
-        self._initarg_names: tuple[str, ...] = ()
 
         # Cache SDFG return values
         self._return_syms: dict[str, Any] = None
@@ -284,6 +283,8 @@ class CompiledSDFG:
         self._typedict = self._sdfg.arglist()
         self._sig = self._sdfg.signature_arglist(with_types=False, arglist=self._typedict)
         self._free_symbols = self._sdfg.free_symbols
+        #: Names of the initialization arguments, in their order (``construct_arguments`` refines it)
+        self._initarg_names: tuple[str, ...] = tuple(name for name in self._sig if name in self._free_symbols)
         self._constants = self._sdfg.constants
         self.argnames = argnames
 
@@ -467,6 +468,8 @@ class CompiledSDFG:
 
         # Construct arguments in the exported C function order
         callargtuple, initargtuple = self.construct_arguments(*args, **kwargs)
+        if self._check_assumptions is not None:
+            self.raise_on_broken_assumption(initargtuple)
         self._initialize(initargtuple)
 
         # The main reason for setting `_lastargs` here is, to allow calls to `get_workspace_size()`.
@@ -641,7 +644,7 @@ with open(r"{temp_path}", "wb") as f:
             raise
 
     def raise_on_broken_assumption(self, initargs: Sequence[Any]) -> None:
-        """Raises when symbol values violate an entry assumption."""
+        """Raises when symbol values violate an explicitly declared fact."""
         broken = self._check_assumptions(*initargs)
         if broken == 0:
             return

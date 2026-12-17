@@ -4,8 +4,6 @@
 import itertools
 from typing import TYPE_CHECKING
 
-from ordered_set import OrderedSet
-
 import dace
 from dace import dtypes, symbolic
 from dace.libraries.standard.helper import (
@@ -81,7 +79,6 @@ def select_copy_implementation(node: "CopyLibraryNode", parent_state: dace.SDFGS
             )
         return "MappedTasklet"
 
-    # Scale-derived scheduling proofs are discarded rather than becoming SDFG entry checks.
     # Host CPU-resident: same-shape/contiguous/same-layout below the parallel-transfer threshold
     # is one MemcpyCPU; otherwise falls through to a parallel MappedTasklet. The threshold only
     # applies where the copy runs once: inside a parallel map the mapped form is sequentialized to
@@ -97,9 +94,7 @@ def select_copy_implementation(node: "CopyLibraryNode", parent_state: dace.SDFGS
         and out_subset.is_contiguous_subset(out)
         and _both_packed_same_layout(inp, out)
         and not (
-            is_parallel_cpu_transfer_size(
-                in_subset.num_elements(), SymbolResolver().facts_at(parent_state, node).recording(OrderedSet())
-            )
+            is_parallel_cpu_transfer_size(in_subset.num_elements(), SymbolResolver().facts_at(parent_state, node))
             and not is_in_parallel_scope(node, parent_state)
         )
     ):

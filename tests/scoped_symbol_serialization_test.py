@@ -5,7 +5,6 @@ import json
 
 import dace
 from dace import symbolic
-from dace.symbolic_facts import Scale
 
 
 def _resave(sdfg: dace.SDFG):
@@ -219,18 +218,6 @@ def test_bare_serialization_is_stable_across_a_load():
     assert rendered(sdfg) == rendered(restored)
 
 
-def test_small_scale_declarations_round_trip():
-    sdfg = dace.SDFG("scale_roundtrip")
-    sdfg.add_symbol(symbolic.symbol("sym", dace.int64, small=True))
-    sdfg.add_symbol("s", dace.int64, scale=Scale.SMALL)
-    sdfg.add_symbol("d", dace.int64)
-    sdfg.add_state(is_start_block=True)
-    s1, s2 = _resave(sdfg)
-    assert s1 == s2
-    loaded = dace.SDFG.from_json(json.loads(s1))
-    assert set(loaded.facts().small) == {"sym", "s"}
-
-
 if __name__ == "__main__":
     test_scope_authority_overrides_and_restores()
     test_scope_authority_only_overrides_named_symbols()
@@ -242,4 +229,3 @@ if __name__ == "__main__":
     test_subset_symbols_agree_with_their_declaration()
     test_loading_does_not_retype_subset_symbols()
     test_bare_serialization_is_stable_across_a_load()
-    test_small_scale_declarations_round_trip()

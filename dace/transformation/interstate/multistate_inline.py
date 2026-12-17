@@ -11,7 +11,7 @@ from dace.sdfg import utils as sdutil
 from dace.sdfg.graph import MultiConnectorEdge
 from dace.sdfg.replace import rename_clashing_tasklet_connectors, replace_datadesc_names, replace_properties_dict
 from dace.sdfg.state import LoopRegion, ReturnBlock
-from dace.sdfg.symbol_repo import move_scopes, scope_bound_names
+from dace.sdfg.symbol_repo import inherit_parameter_facts, move_scopes, scope_bound_names
 from dace.transformation import helpers, transformation
 
 
@@ -316,14 +316,8 @@ class InlineMultistateSDFG(transformation.SingleStateTransformation):
         outer_state.parent_graph.add_nodes_from(nsdfg.nodes())
         for ise in nsdfg.edges():
             outer_state.parent_graph.add_edge(ise.src, ise.dst, ise.data)
-        # The nested scale-derived orders hold at entry, where an assigned symbol still has its mapped value
-        entry_mapping = {
-            sym_replacements.get(k, k): symbolic.pystr_to_symbolic(v) for k, v in entry_assignments.items()
-        }
-        sdfg.symbol_repo.runtime_assumptions.update(
-            relation.replaced(entry_mapping) for relation in nsdfg.symbol_repo.runtime_assumptions
-        )
         move_scopes(nsdfg, sdfg)
+        inherit_parameter_facts(nsdfg, sdfg)
 
         #######################################################
         # Reconnect inlined SDFG

@@ -2814,9 +2814,7 @@ class SymbolResolver:
         #: Per SDFG, the scope resolved last and the symbols every node directly inside it sees.
         self._per_scope: dict[SDFG, tuple[SDFGState, nd.EntryNode, dict[str, dtypes.typeclass]]] = {}
         self._facts: dict[tuple[ControlFlowBlock, nd.EntryNode | None], symbolic.Facts] = {}
-        self._sdfg_facts: dict[
-            SDFG, tuple[symbolic.Facts, tuple[list[symbolic.Relation], set[str], frozenset[str], set[str]]]
-        ] = {}
+        self._sdfg_facts: dict[SDFG, tuple[symbolic.Facts, tuple[list[symbolic.Relation], set[str]]]] = {}
 
     def defined_at(self, state: "SDFGState", node: nd.Node) -> dict[str, dtypes.typeclass]:
         last = self._per_state.get(state.sdfg)
@@ -2867,12 +2865,9 @@ class SymbolResolver:
         # Cached per SDFG
         if sdfg not in self._sdfg_facts:
             self._sdfg_facts[sdfg] = (sdfg.facts(), self.outer_facts(sdfg))
-        own, (outer_relations, outer_integers, outer_small, mapped_parameters) = self._sdfg_facts[sdfg]
+        own, (outer_relations, outer_integers) = self._sdfg_facts[sdfg]
         relations = [*outer_relations, *own.relations]
         integers = outer_integers | own.integers
-        small = own.small | outer_small
-        nested = sdfg.parent_nsdfg_node is not None and sdfg.parent is not None
-        parameters = own.parameters & mapped_parameters if nested else own.parameters
         if isinstance(block, SDFGState) and block.parent_graph is not None:
             incoming = block.parent_graph.in_edges(block)
             if len(incoming) == 1:
@@ -2934,8 +2929,6 @@ class SymbolResolver:
             integers = (integers - bound.keys()) | {
                 name for name, stype in bound.items() if stype in dtypes.INTEGER_TYPES
             }
-            small -= bound.keys()
-            parameters -= bound.keys()
             noninteger = (noninteger - bound.keys()) | {
                 name for name, stype in bound.items() if stype is not None and not is_integer(stype)
             }
@@ -2961,18 +2954,15 @@ class SymbolResolver:
         return symbolic.Facts(
             tuple(relations),
             frozenset(integers),
-            frozenset(small),
-            frozenset(parameters),
-            own.assumed,
             check=False,
             fallback=tuple(relation for relation in relations if relation not in from_ranges),
         )
 
-    def outer_facts(self, sdfg: "SDFG") -> tuple[list[symbolic.Relation], set[str], frozenset[str], set[str]]:
-        """Facts visible at a nested SDFG's mapping node, with outer names renamed ``outer:<name>``."""
+    def outer_facts(self, sdfg: "SDFG") -> tuple[list[symbolic.Relation], set[str]]:
+        """Outer relations and integer names at the nesting node of ``sdfg``, with outer names renamed ``outer:<name>``."""
         nsdfg = sdfg.parent_nsdfg_node
         if nsdfg is None or sdfg.parent is None:
-            return [], set(), frozenset(), set()
+            return [], set()
         outer = self.facts_at(sdfg.parent, nsdfg)
         from dace.sdfg.symbol_repo import interstate_bound_names  # Avoid import loop
 
@@ -2994,21 +2984,7 @@ class SymbolResolver:
             # Skips undefined (``?``) values
             if not value.atoms(symbolic.UndefinedSymbol)
         ]
-        # A nested symbol is a parameter if the outer entry check can read its value, and SMALL if that value is SMALL
-        # under the outer facts without unproven guards
-        small = set()
-        parameters = set()
-        for name, value in mapped.items():
-            if value.atoms(symbolic.UndefinedSymbol) or symbolic.arrays(value):
-                continue
-            if symbolic.free_names(value) <= outer.parameters:
-                parameters.add(name)
-            scale, guards = symbolic.scale_class(value, outer)
-            if scale is symbolic.Scale.SMALL and all(
-                symbolic.prove(guard, outer) is symbolic.Truth.TRUE for guard in guards
-            ):
-                small.add(name)
-        return relations, {f"outer:{name}" for name in outer.integers}, frozenset(small), parameters
+        return relations, {f"outer:{name}" for name in outer.integers}
 
     def forget(self, sdfg: "SDFG") -> None:
         """Drops what was resolved for the states of an SDFG, after its symbols or data descriptors changed.

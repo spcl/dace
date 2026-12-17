@@ -29,19 +29,15 @@ from dace.symbolic_facts import (  # noqa: F401
     Predicate,
     Relation,
     RelationKind,
-    Scale,
     Truth,
     ask,
     cached_proof,
     comparison_relation,
-    free_names,
     holds,
     predicate_relation,
     provably_le,
     provably_nonnegative,
-    prove,
     relation_names,
-    scale_class,
     with_integers,
 )
 
@@ -97,11 +93,10 @@ else:
 
 
 class SymbolDeclaration(NamedTuple):
-    """The dtype, predicates and scale a symbol object was created with."""
+    """The dtype and predicates a symbol object was created with."""
 
     dtype: dtypes.typeclass
     predicates: frozenset[Predicate]
-    scale: Scale = Scale.DEFAULT
 
 
 class symbol(sympy.Symbol):
@@ -133,7 +128,6 @@ class symbol(sympy.Symbol):
         self.declaration = SymbolDeclaration(
             dtype,
             frozenset(predicate for predicate in Predicate if assumptions.get(predicate.name.lower())),
-            Scale.SMALL if assumptions.get("small") else Scale.DEFAULT,
         )
         self._constraints = []
         return self

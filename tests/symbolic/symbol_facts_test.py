@@ -3,7 +3,6 @@ from typing import cast
 
 import pytest
 import sympy
-from ordered_set import OrderedSet
 
 import dace
 from dace import dtypes, subsets, symbolic
@@ -22,7 +21,6 @@ from dace.symbolic_facts import (
 N = symbolic.symbol("N", dtypes.int64)
 K = symbolic.symbol("K", dtypes.int32)
 M = symbolic.symbol("M", dtypes.int64)
-S = symbolic.symbol("s", dtypes.int64)
 ITERATOR = symbolic.symbol("i", dtypes.int32)
 ZERO = sympy.Integer(0)
 ONE = sympy.Integer(1)
@@ -384,7 +382,7 @@ def test_an_unbounded_iterator_proves_nothing():
     assert symbolic.provably_nonnegative(K - i - 1, facts) is False
 
 
-# Reproducer: a nested SDFG assuming ``0 < R`` in a map ``0:N + 2*R:512`` was refused as not provable
+# Reproducer: a nested SDFG assuming ``0 < R`` in a map ``0:N + 2*R:512`` keeps the fact provable
 def test_a_given_fact_stays_provable_beside_a_bound_that_mixes_its_symbols():
     r = symbolic.symbol("R", dtypes.int64)
     given = Relation(RelationKind.LT, ZERO, r)
@@ -401,85 +399,18 @@ def test_a_given_fact_stays_provable_beside_a_bound_that_mixes_its_symbols():
     assert ask(given, facts) is Truth.TRUE
 
 
-def small_facts(assumed=None) -> Facts:
-    integers = frozenset({"s", "N", "M"})
-    return Facts((), integers, small=frozenset({"s"}), parameters=integers, assumed=assumed)
-
-
-def test_much_lt_implies_only_order_without_a_ratio():
-    facts = facts_of(Relation(RelationKind.MUCH_LT, K, N))
-    assert ask(Relation(RelationKind.MUCH_LT, K, N), facts) is Truth.TRUE
-    assert ask(Relation(RelationKind.LT, K, N), facts) is Truth.TRUE
-    assert ask(Relation(RelationKind.LE, K, N), facts) is Truth.TRUE
-    assert ask(Relation(RelationKind.LT, 2 * K, N), facts) is Truth.UNKNOWN
-    assert ask(Relation(RelationKind.MUCH_LT, K, N), facts_of(Relation(RelationKind.LT, K, N))) is Truth.UNKNOWN
-
-
-def test_scales_require_a_runtime_recorder():
-    assert ask(Relation(RelationKind.LT, S, N), small_facts()) is Truth.UNKNOWN
-
-
-SCALE_RULE_CASES = (
-    (
-        Relation(RelationKind.LT, 2 * S, N),
-        (Relation(RelationKind.LT, 2 * S, N),),
-    ),
-    (
-        Relation(RelationKind.LT, N * S, M),
-        (Relation(RelationKind.LT, ZERO, N), Relation(RelationKind.LT, N * S, M)),
-    ),
-    (
-        Relation(RelationKind.LT, S, N + S),
-        (Relation(RelationKind.LT, S, N + S),),
-    ),
-    (
-        Relation(RelationKind.MUCH_LT, S, N),
-        (Relation(RelationKind.LT, S, N),),
-    ),
-    (
-        Relation(RelationKind.LT, S + 1, N),
-        (Relation(RelationKind.LT, S + 1, N),),
-    ),
-)
-UNSUPPORTED_SCALE_QUERIES = (
-    Relation(RelationKind.LT, 2 * S, S),
-    Relation(RelationKind.LT, ONE, N),
-    Relation(RelationKind.LT, S**2, N),
-    Relation(RelationKind.LT, sympy.sin(S), N),
-    Relation(RelationKind.LT, S, sympy.sin(N)),
-)
-
-
-@pytest.mark.parametrize("query, guards", SCALE_RULE_CASES)
-def test_scale_class_rules_record_their_exact_guards(query, guards):
-    assumed = OrderedSet()
-    assert ask(query, small_facts(assumed)) is Truth.TRUE
-    assert tuple(assumed) == guards
-
-
-@pytest.mark.parametrize("query", UNSUPPORTED_SCALE_QUERIES)
-def test_unsupported_scale_algebra_records_nothing(query):
-    assumed = OrderedSet()
-    assert ask(query, small_facts(assumed)) is Truth.UNKNOWN
-    assert not assumed
-
-
-def test_cached_scale_simplification_replays_assumptions():
-    symbolic.simplify.cache_clear()
-    first, second = OrderedSet(), OrderedSet()
-    expected = (Relation(RelationKind.LT, S, N),)
-    assert symbolic.simplify(sympy.Min(S, N), small_facts(first)) == S
-    assert tuple(first) == expected
-    hits_before = symbolic.simplify.cache_info().hits
-    assert symbolic.simplify(sympy.Min(S, N), small_facts(second)) == S
-    assert symbolic.simplify.cache_info().hits == hits_before + 1
-    assert tuple(second) == expected
-
-
-def test_a_failed_trial_discards_scale_assumptions():
-    assumed = OrderedSet()
-    assert symbolic.holds(Relation(RelationKind.LE, N, S), small_facts(assumed)) is False
-    assert not assumed
+def test_floor_and_ceiling_of_a_real_quotient_take_real_bounds():
+    """For a real ``x``, ``floor(x / 2)`` is 0 at ``x = 1.9`` and ``ceiling(x / 2)`` is 1 at ``x = 0.5``: the integer
+    division bounds would prove both wrong."""
+    x = sympy.Symbol("x")
+    two = sympy.Integer(2)
+    above_one = Facts((Relation(RelationKind.LT, ONE, x),), frozenset())
+    assert ask(Relation(RelationKind.LT, ZERO, sympy.floor(x / two)), above_one) is not Truth.TRUE
+    in_unit = Facts((Relation(RelationKind.LT, ZERO, x), Relation(RelationKind.LT, x, ONE)), frozenset())
+    assert ask(Relation(RelationKind.LT, sympy.ceiling(x / two), ONE), in_unit) is not Truth.TRUE
+    # The real bounds still decide what holds for every real
+    assert ask(Relation(RelationKind.LE, sympy.floor(x / two), x / two), above_one) is Truth.TRUE
+    assert ask(Relation(RelationKind.LE, x / two, sympy.ceiling(x / two)), in_unit) is Truth.TRUE
 
 
 if __name__ == "__main__":
@@ -525,11 +456,4 @@ if __name__ == "__main__":
     test_an_iterator_range_proves_the_remaining_extent_nonnegative()
     test_an_unbounded_iterator_proves_nothing()
     test_a_given_fact_stays_provable_beside_a_bound_that_mixes_its_symbols()
-    test_much_lt_implies_only_order_without_a_ratio()
-    test_scales_require_a_runtime_recorder()
-    for case in SCALE_RULE_CASES:
-        test_scale_class_rules_record_their_exact_guards(*case)
-    for query in UNSUPPORTED_SCALE_QUERIES:
-        test_unsupported_scale_algebra_records_nothing(query)
-    test_cached_scale_simplification_replays_assumptions()
-    test_a_failed_trial_discards_scale_assumptions()
+    test_floor_and_ceiling_of_a_real_quotient_take_real_bounds()

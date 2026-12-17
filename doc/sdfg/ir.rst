@@ -278,6 +278,13 @@ Symbols that are defined outside a state can also be given to an SDFG as paramet
 have symbolic sizes. We say that a symbol that does not have a defined value is a *free symbol*. The free symbols of an
 SDFG have to be added to the symbol store (``sdfg.symbols``) using :func:`~dace.sdfg.sdfg.SDFG.add_symbol`.
 
+Each SDFG keeps the type and the facts of its symbols in its symbol repository (``sdfg.symbol_repo``). A symbol is a
+name, and its facts belong to the SDFG. Sign predicates are declared with
+``sdfg.add_symbol("N", dace.int64, predicates=frozenset({dace.symbolic.Predicate.POSITIVE}))`` and relations between
+symbols with :func:`~dace.sdfg.sdfg.SDFG.add_symbol_relation`. :func:`~dace.sdfg.sdfg.SDFG.facts` returns what
+transformations may assume, and :func:`dace.symbolic.ask` decides a relation as true, false or unknown under those facts.
+The compiled program checks the declared facts of its parameters on entry and raises ``ValueError`` if a call breaks one.
+
 DaCe also provides a special kind of symbol called :class:`~dace.symbolic.UndefinedSymbol` that represents values which are
 undefined and deferred to runtime. This allows symbolic analysis to continue even when some data container dimensions
 or other symbolic values cannot be determined at analysis time.

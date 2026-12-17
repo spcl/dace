@@ -20,7 +20,6 @@ from dace.symbolic_facts import (
     Predicate,
     Relation,
     RelationKind,
-    Scale,
     predicate_relation,
     relation_names,
 )
@@ -136,6 +135,21 @@ def move_scopes(source: "SDFG", target: "SDFG") -> None:
         target.symbol_repo.scopes[owner] = source.symbol_repo.scopes.pop(owner)
 
 
+def inherit_parameter_facts(source: "SDFG", target: "SDFG") -> None:
+    """Declares in ``target`` the facts ``source`` declares for its parameters that name only parameters of
+    ``target``, so inlining ``source`` (already written in ``target``'s names) keeps checking them on entry."""
+    params = source.symbol_repo.params
+    declared = [
+        predicate_relation(predicate, symbolic.symbol(name))
+        for name, predicates in params.predicates.items()
+        for predicate in sorted(predicates, key=lambda predicate: predicate.name)
+    ]
+    visible = target.symbols.keys() - interstate_bound_names(target)
+    for relation in [*declared, *params.relations]:
+        if relation_names(relation) <= visible:
+            target.add_symbol_relation(relation)
+
+
 def integer_names(types: dict[str, dtypes.typeclass]) -> frozenset[str]:
     return frozenset(name for name, dtype in types.items() if dtype in dtypes.INTEGER_TYPES and dtype != dtypes.bool_)
 
@@ -215,14 +229,11 @@ def inconsistent(name: str, declared: SymbolInfo, added: SymbolInfo) -> Inconsis
 @dataclass(slots=True)
 class SymbolRepo:
     """Symbol declarations of one SDFG: its parameters and the scopes of loops, scope entries and interstate edges.
-    ``small`` names the ``Scale.SMALL`` parameters; ``runtime_assumptions`` are the scale-derived orders checked on
-    every call. ``shape_declared`` lists parameters declared only by a descriptor shape."""
+    ``shape_declared`` lists parameters declared only by a descriptor shape."""
 
     params: Scope = field(default_factory=Scope)
     scopes: dict[ScopeOwner, Scope] = field(default_factory=dict)
     shape_declared: OrderedSet[str] = field(default_factory=lambda: OrderedSet[str]([]))
-    small: OrderedSet[str] = field(default_factory=lambda: OrderedSet[str]([]))
-    runtime_assumptions: OrderedSet[Relation] = field(default_factory=lambda: OrderedSet[Relation]([]))
 
     def scope(self, at: ScopeOwner | None) -> Scope:
         """The declarations of ``at`` (``None``: the parameters), created empty on first use."""
@@ -237,23 +248,8 @@ class SymbolRepo:
         return self.scopes.get(at, Scope())
 
     def facts(self) -> Facts:
-        """The facts explicitly declared for the parameters, with scales and runtime assumptions for proofs."""
-        own = scope_facts(self.params)
-        return Facts(
-            own.relations, own.integers, frozenset(self.small), frozenset(self.params.types), self.runtime_assumptions
-        )
-
-    def set_scale(self, name: str, scale: Scale) -> None:
-        """Sets the scale of a declared parameter.
-
-        :raise KeyError: If the parameter is not declared.
-        """
-        if name not in self.params.types:
-            raise KeyError(f'Symbol "{name}" is not declared')
-        if scale is Scale.SMALL:
-            self.small.add(name)
-        else:
-            self.small.discard(name)
+        """The facts explicitly declared for the parameters."""
+        return scope_facts(self.params)
 
     def add(
         self,
@@ -338,14 +334,11 @@ class SymbolRepo:
         if name not in scope.types:
             raise KeyError(f'Symbol "{name}" is not declared in this scope')
         mentioning = [relation for relation in scope.relations if name in relation_names(relation)]
-        if at is None:
-            mentioning += [relation for relation in self.runtime_assumptions if name in relation_names(relation)]
         if mentioning:
             raise ValueError(f'Cannot remove symbol "{name}": the relations {mentioning} still name it')
         scope.predicates.pop(name, None)
         del scope.types[name]
         if at is None:
-            self.small.discard(name)
             self.shape_declared.discard(name)
 
     def replace(
@@ -354,20 +347,9 @@ class SymbolRepo:
         """Applies ``SDFG.replace_dict`` to every scope. A renamed name keeps its declaration. A name replaced by an
         expression turns its predicates into relations over the expression; in the parameters, undeclared free names
         of the expression outside ``reserved`` get its dtype."""
-        self.runtime_assumptions = OrderedSet(relation.replaced(replacements) for relation in self.runtime_assumptions)
-
-        # A renamed name keeps its metadata unless it lands on a declared parameter that is not renamed itself
-        kept = self.params.types.keys() - names.keys()
-
-        def renamed(metadata: OrderedSet[str]) -> OrderedSet[str]:
-            return OrderedSet(
-                names.get(name, name)
-                for name in metadata
-                if name not in names or (validate_name(names[name]) and names[name] not in kept)
-            )
-
-        self.small = renamed(self.small)
-        self.shape_declared = renamed(self.shape_declared)
+        self.shape_declared = OrderedSet(
+            names.get(name, name) for name in self.shape_declared if name not in names or validate_name(names[name])
+        )
         for owner, scope in [(None, self.params), *self.scopes.items()]:
             scope.relations = OrderedSet(relation.replaced(replacements) for relation in scope.relations)
             # Supports swaps (``a -> b``, ``b -> a``)
@@ -416,17 +398,6 @@ class SymbolRepo:
             visible = self.params.types.keys() | (bound if owner is not None else set())
             if not named <= visible:
                 raise InvalidSDFGError(f"Symbol facts name undeclared symbols {sorted(named - visible)}", sdfg, None)
-        runtime_named = {name for relation in self.runtime_assumptions for name in relation_names(relation)}
-        if not runtime_named <= self.params.types.keys():
-            raise InvalidSDFGError(
-                f"Runtime assumptions name undeclared symbols {sorted(runtime_named - self.params.types.keys())}",
-                sdfg,
-                None,
-            )
-        if not set(self.small) <= self.params.types.keys():
-            raise InvalidSDFGError(
-                f"SMALL symbols {sorted(set(self.small) - self.params.types.keys())} are not declared", sdfg, None
-            )
         try:
             self.facts()
         except InconsistentAssumptionsError as error:
@@ -435,10 +406,6 @@ class SymbolRepo:
     def to_json(self, sdfg: "SDFG") -> dict[str, Any]:
         """Serializes the repository, keying scopes by owner position in ``sdfg``. Drops scopes of removed owners."""
         result: dict[str, Any] = {"params": scope_to_json(self.params)}
-        if self.small:
-            result["small"] = list(self.small)
-        if self.runtime_assumptions:
-            result["runtime_assumptions"] = [relation_to_json(relation) for relation in self.runtime_assumptions]
         if self.shape_declared:
             result["shape_declared"] = list(self.shape_declared)
         keys = {owner: key for key, owner in scope_owners(sdfg)} if self.scopes else {}
@@ -462,8 +429,6 @@ class SymbolRepo:
             scope_from_json(obj["params"], context),
             {owner_at(scope["owner"]): scope_from_json(scope, context) for scope in obj.get("scopes", [])},
             OrderedSet(obj.get("shape_declared", [])),
-            OrderedSet(obj.get("small", [])),
-            OrderedSet(relation_from_json(relation) for relation in obj.get("runtime_assumptions", [])),
         )
 
 
@@ -479,7 +444,7 @@ def declared_assumptions(sdfg: "SDFG") -> list[Relation]:
         for predicate in sorted(named, key=lambda predicate: predicate.name)
     )
     declared.update([relation for relation in params.relations if relation_names(relation) <= taken])
-    for node in nested_sdfgs(sdfg):
+    for node in (node for state in sdfg.states() for node in state.nodes() if isinstance(node, nodes.NestedSDFG)):
         mapped = {name: symbolic.pystr_to_symbolic(value) for name, value in node.symbol_mapping.items()}
         declared.update(
             [
@@ -491,24 +456,9 @@ def declared_assumptions(sdfg: "SDFG") -> list[Relation]:
     return list(declared)
 
 
-def runtime_assumptions(sdfg: "SDFG") -> list[Relation]:
-    """Orders proofs took from scales in ``sdfg`` and its nested SDFGs, translated to ``sdfg``'s symbols. A scale proof
-    uses only symbols the entry check reads, so every translated order names readable symbols."""
-    assumptions = OrderedSet(sdfg.symbol_repo.runtime_assumptions)
-    for node in nested_sdfgs(sdfg):
-        mapped = {name: symbolic.pystr_to_symbolic(value) for name, value in node.symbol_mapping.items()}
-        assumptions.update(relation.replaced(mapped) for relation in runtime_assumptions(node.sdfg))
-    return list(assumptions)
-
-
-def nested_sdfgs(sdfg: "SDFG") -> list[nodes.NestedSDFG]:
-    return [node for state in sdfg.states() for node in state.nodes() if isinstance(node, nodes.NestedSDFG)]
-
-
 def program_assumptions(sdfg: "SDFG") -> list[Relation]:
-    """The declared facts and scale-derived orders to check on entry, with constants substituted."""
-    assumptions = OrderedSet(declared_assumptions(sdfg))
-    assumptions.update(runtime_assumptions(sdfg))
+    """The declared facts to check on entry, with constants substituted."""
+    assumptions = declared_assumptions(sdfg)
     constants = {name: value for name, value in sdfg.constants.items() if name not in sdfg.arrays}
     return [relation.replaced(constants) for relation in assumptions]
 
@@ -548,7 +498,6 @@ RELATION_OPERATORS = {
     RelationKind.LE: "<=",
     RelationKind.EQ: "==",
     RelationKind.NE: "!=",
-    RelationKind.MUCH_LT: "<",
 }
 
 

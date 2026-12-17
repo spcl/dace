@@ -3,8 +3,6 @@
 
 from typing import TYPE_CHECKING
 
-from ordered_set import OrderedSet
-
 import dace
 from dace.libraries.standard.helper import CPU_RESIDENT_STORAGES, is_in_parallel_scope, is_parallel_cpu_transfer_size
 from dace.libraries.standard.nodes.fill.common import byte_pattern
@@ -29,8 +27,7 @@ def select_fill_implementation(node: "FillLibraryNode", parent_state: dace.SDFGS
     :returns: One of ``'pure'``, ``'CUDA'``, ``'CPU'``, or ``'tasklet'``.
     """
     _out_name, out, out_subset = node.validate(parent_state.sdfg, parent_state)
-    # Scheduling may use scale-derived proofs, but its choices must not add entry checks to the SDFG.
-    facts = SymbolResolver().facts_at(parent_state, node).recording(OrderedSet())
+    facts = SymbolResolver().facts_at(parent_state, node)
     value_info = node.value_descriptor(parent_state)
     is_dynamic = value_info is not None
 

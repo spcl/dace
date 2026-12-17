@@ -178,7 +178,7 @@ def test_a_wired_scale_survives_a_json_round_trip():
     np.testing.assert_allclose(res, ALPHA * x)
 
 
-# Reproducer: the nested SDFG of a BLAS node declared the parent's int64 extent as int32
+# Reproducer: the nested SDFG of a BLAS node declares the parent's int64 extent with the same dtype
 @pytest.mark.parametrize("spelled", ["object", "string"])
 def test_the_connector_sdfg_keeps_the_extent_dtype(spelled: str):
     sdfg = dace.SDFG(f"connector_sdfg_extent_{spelled}")

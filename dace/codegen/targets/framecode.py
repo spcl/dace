@@ -366,7 +366,7 @@ struct {mangle_dace_state_struct_name(sdfg)} {{
                     sdfg,
                 )
 
-        # Rejects values that violate declared symbol facts or scale-derived orders
+        # Rejects values that violate declared symbol facts
         assumptions = program_assumptions(sdfg)
         if assumptions:
             readable = {name for name in self.free_symbols(sdfg) if not name.startswith("__dace")}

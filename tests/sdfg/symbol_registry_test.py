@@ -10,6 +10,7 @@ from dace.sdfg.state import LoopRegion
 from dace.sdfg.symbol_repo import scope_bound_names
 from dace.sdfg.type_inference import infer_types
 from dace.sdfg.validation import InvalidSDFGError
+from dace.transformation.interstate import InlineMultistateSDFG, InlineSDFG
 
 POSITIVE = frozenset({symbolic.Predicate.POSITIVE})
 NONNEGATIVE = frozenset({symbolic.Predicate.NONNEGATIVE})
@@ -57,6 +58,39 @@ def test_add_symbol_takes_dtype_and_declared_assumptions_of_a_symbol():
     assert by_symbol.symbols == by_name.symbols == {"Px": dace.int32}
     assert by_symbol.symbol_repo.params.predicates == by_name.symbol_repo.params.predicates == {"Px": POSITIVE}
     assert by_name.add_symbol(dace.symbol("Px", dtype=dace.int32, positive=True)) == "Px"
+
+
+def test_add_symbol_refuses_a_symbol_whose_declaration_the_arguments_contradict():
+    sdfg = dace.SDFG("add_by_symbol_conflict")
+    with pytest.raises(ValueError, match="int64"):
+        sdfg.add_symbol(dace.symbol("Px", dtype=dace.int32), dace.int64)
+    with pytest.raises(ValueError, match="NONNEGATIVE"):
+        sdfg.add_symbol(dace.symbol("Px", dtype=dace.int32, positive=True), predicates=NONNEGATIVE)
+    assert "Px" not in sdfg.symbols
+
+
+@pytest.mark.parametrize("multistate", [False, True])
+def test_inlining_keeps_the_facts_a_nested_sdfg_declares(multistate):
+    inner = dace.SDFG(f"inline_facts_inner_{multistate}")
+    inner.add_symbol("n", dace.int64, predicates=POSITIVE)
+    inner.add_symbol("k", dace.int64)
+    inner.add_symbol_relation(less_than("k", "n"))
+    inner.add_array("A", [10], dace.float64)
+    inner.add_state(is_start_block=True).add_mapped_tasklet(
+        "m", {"j": "0:n"}, {}, "a = k", {"a": dace.Memlet("A[j]")}, external_edges=True
+    )
+    outer = dace.SDFG(f"inline_facts_outer_{multistate}")
+    outer.add_symbol("N", dace.int64)
+    outer.add_symbol("K", dace.int64)
+    outer.add_array("A", [10], dace.float64)
+    state = outer.add_state(is_start_block=True)
+    node = state.add_nested_sdfg(inner, {}, {"A"}, symbol_mapping={"n": "N", "k": "K"})
+    state.add_edge(node, "A", state.add_write("A"), None, dace.Memlet("A[0:10]"))
+    transformation = InlineMultistateSDFG if multistate else InlineSDFG
+    assert outer.apply_transformations(transformation) == 1
+    facts = outer.facts()
+    assert symbolic.holds(less_than("0", "N"), facts)
+    assert symbolic.holds(less_than("K", "N"), facts)
 
 
 def test_symbol_and_descriptor_names_collide():
@@ -443,7 +477,7 @@ def test_a_rounding_of_a_float_or_a_fraction_stays():
     assert sdfg.arrays["tmp"].shape[0].has(sympy.ceiling)
 
 
-# Reproducer: an undeclared shape symbol was declared int32 whatever the dtype of its symbol object
+# Reproducer: an undeclared shape symbol takes the dtype of its symbol object
 def test_an_undeclared_shape_symbol_takes_the_dtype_of_its_object():
     sdfg = dace.SDFG("shape_symbol_object_dtype")
     sdfg.add_array("A", [dace.symbol("N", dace.int64)], dace.float64)
@@ -484,6 +518,9 @@ if __name__ == "__main__":
     test_readd_with_other_type_or_predicates_raises("N", dace.int64, NONNEGATIVE)
     test_readd_with_other_type_or_predicates_raises("K", dace.int32, frozenset())
     test_add_symbol_takes_dtype_and_declared_assumptions_of_a_symbol()
+    test_add_symbol_refuses_a_symbol_whose_declaration_the_arguments_contradict()
+    test_inlining_keeps_the_facts_a_nested_sdfg_declares(False)
+    test_inlining_keeps_the_facts_a_nested_sdfg_declares(True)
     test_symbol_and_descriptor_names_collide()
     test_contradicting_add_leaves_sdfg_unchanged()
     test_symbol_predicates_check_existing_scope_relations()

@@ -10,13 +10,8 @@ import dace
 from dace import symbolic
 from dace.sdfg import nodes
 from dace.sdfg.state import LoopRegion, SymbolResolver
-from dace.symbolic_facts import Scale
 
 POSITIVE = frozenset({symbolic.Predicate.POSITIVE})
-
-
-def scale_of(facts, name: str) -> Scale:
-    return Scale.SMALL if name in facts.small else Scale.DEFAULT
 
 
 def reloaded(sdfg: dace.SDFG) -> dace.SDFG:
@@ -322,34 +317,6 @@ def test_condition_before_assignment_shape_symbol_is_order_independent():
     edge_first.validate()
 
 
-def test_add_symbol_keeps_the_declared_scale():
-    sdfg = dace.SDFG("sdfg_small_scale")
-    sdfg.add_symbol(symbolic.symbol("from_object", dace.int64, small=True))
-    sdfg.add_symbol("from_argument", dace.int64, scale=Scale.SMALL)
-    sdfg.add_symbol("default_scale", dace.int64)
-    facts = sdfg.facts()
-    assert scale_of(facts, "from_object") is Scale.SMALL
-    assert scale_of(facts, "from_argument") is Scale.SMALL
-    assert scale_of(facts, "default_scale") is Scale.DEFAULT
-
-
-def test_scale_rename_collision_and_swap():
-    collision = dace.SDFG("scale_collision")
-    collision.add_symbol("a", dace.int64, scale=Scale.SMALL)
-    collision.add_symbol("b", dace.int64)
-    collision.replace_dict({"a": "b"})
-    assert "a" not in collision.symbols
-    assert scale_of(collision.facts(), "b") is Scale.DEFAULT
-
-    swap = dace.SDFG("scale_swap")
-    swap.add_symbol("a", dace.int64, scale=Scale.SMALL)
-    swap.add_symbol("b", dace.int64)
-    swap.replace_dict({"a": "b", "b": "a"})
-    facts = swap.facts()
-    assert scale_of(facts, "a") is Scale.DEFAULT
-    assert scale_of(facts, "b") is Scale.SMALL
-
-
 if __name__ == "__main__":
     test_params_and_facts_round_trip()
     test_symbols_is_a_read_only_view_of_the_params()
@@ -369,5 +336,3 @@ if __name__ == "__main__":
     test_attaching_a_detached_region_releases_map_and_consume_symbols()
     test_resolver_forget_updates_interstate_and_loop_symbol_caches()
     test_condition_before_assignment_shape_symbol_is_order_independent()
-    test_add_symbol_keeps_the_declared_scale()
-    test_scale_rename_collision_and_swap()

@@ -1,14 +1,12 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
 """Facts about symbols (sign predicates and relations) and the prover that answers questions under them."""
 
-import copy
 import enum
 import functools
 from collections.abc import Callable, Iterable
 from typing import NamedTuple, TypeVar, cast
 
 import sympy
-from ordered_set import OrderedSet
 
 from dace import symbolic
 
@@ -23,14 +21,6 @@ class Predicate(enum.Enum):
     NONZERO = enum.auto()
 
 
-class Scale(enum.Enum):
-    """How large a symbol's values are. A ``SMALL`` symbol is much smaller than every ``DEFAULT`` one; a proof that
-    relies on this records the order, and the compiled program checks it on every call."""
-
-    SMALL = enum.auto()
-    DEFAULT = enum.auto()
-
-
 class RelationKind(enum.Enum):
     LT = enum.auto()
     LE = enum.auto()
@@ -38,8 +28,6 @@ class RelationKind(enum.Enum):
     NE = enum.auto()
     #: ``lhs`` divides ``rhs``: ``rhs`` is ``lhs`` times an integer
     DIVIDES = enum.auto()
-    #: ``lhs << rhs``: supplies strict ``lhs < rhs`` plus a scale/order marker, never a numeric ratio or bound
-    MUCH_LT = enum.auto()
 
 
 class Relation(NamedTuple):
@@ -98,16 +86,6 @@ def comparison_relation(condition: sympy.Basic) -> Relation | None:
     return None
 
 
-def main_expr(expr: sympy.Expr) -> sympy.Expr:
-    """The exact form of a ``SymExpr``; ``sympy.sympify`` rejects the pair."""
-    return expr.expr if isinstance(expr, symbolic.SymExpr) else expr
-
-
-def free_names(expr: sympy.Expr) -> set[str]:
-    """The symbol names of ``expr``, read from a ``SymExpr``'s exact form."""
-    return {str(free) for free in sympy.sympify(main_expr(expr)).free_symbols}
-
-
 @functools.lru_cache(maxsize=1 << 16, typed=True)
 def relation_order_text(kind: RelationKind, lhs: sympy.Expr, rhs: sympy.Expr) -> tuple[str, str, str]:
     return kind.name, str(lhs), str(rhs)
@@ -121,27 +99,19 @@ def relation_order(relation: Relation) -> tuple[str, str, str]:
 class Facts:
     """Relations that hold at one graph point, with integer names known from dtypes or scope declarations.
 
-    ``small`` names the ``SMALL`` symbols and ``parameters`` the symbols a check at program entry can read; an order
-    proven only from their scales is added to ``assumed``, the runtime assumptions of the SDFG the facts belong to.
-    Without ``assumed``, scales prove nothing. ``Facts.none()`` assumes nothing. Unsupported proofs return
-    ``Truth.UNKNOWN``. Solutions rewrite symbols in nonnegative slack variables and are cached explicitly.
+    ``Facts.none()`` assumes nothing. Unsupported proofs return ``Truth.UNKNOWN``. Solutions rewrite symbols in
+    nonnegative slack variables and are cached explicitly.
     """
 
-    __slots__ = ("relations", "integers", "small", "parameters", "assumed", "solution", "fallback", "memo")
+    __slots__ = ("relations", "integers", "solution", "fallback", "memo")
 
     relations: tuple[Relation, ...]
     integers: frozenset[str]
-    small: frozenset[str]
-    parameters: frozenset[str]
-    assumed: OrderedSet[Relation] | None
 
     def __init__(
         self,
         relations: Iterable[Relation],
         integers: frozenset[str],
-        small: frozenset[str] = frozenset(),
-        parameters: frozenset[str] = frozenset(),
-        assumed: OrderedSet[Relation] | None = None,
         *,
         check: bool = True,
         fallback: Iterable[Relation] | None = None,
@@ -150,9 +120,6 @@ class Facts:
         :param fallback: Relations to use instead if ``relations`` contradict with lazy checking."""
         self.relations = tuple(sorted(dict.fromkeys(relations), key=relation_order))
         self.integers = integers
-        self.small = frozenset(small)
-        self.parameters = frozenset(parameters)
-        self.assumed = assumed
         self.fallback = None if fallback is None else tuple(sorted(dict.fromkeys(fallback), key=relation_order))
         self.solution = solve(self.relations, integers) if check else None
         #: Per ``known()``: its relations with their symbol names, and ``about`` by the names asked
@@ -202,8 +169,8 @@ class Facts:
         return cls((), frozenset())
 
     def with_relations(self, relations: Iterable[Relation]) -> "Facts":
-        """These facts with more relations, the same scales and recording destination."""
-        return Facts((*self.known(), *relations), self.integers, self.small, self.parameters, self.assumed)
+        """These facts with more relations."""
+        return Facts((*self.known(), *relations), self.integers)
 
     def about(self, names: set[str]) -> "Facts":
         """The relations connected to ``names``: the part that decides their proofs."""
@@ -230,21 +197,12 @@ class Facts:
                 else:
                     unrelated.append((relation, used))
             rest = unrelated
-        if not rest and self.fallback is None and names >= self.integers | self.small | self.parameters:
+        if not rest and self.fallback is None and names >= self.integers:
             return self
-        return Facts(
-            kept, self.integers & names, self.small & names, self.parameters & names, self.assumed, check=False
-        )
-
-    def recording(self, assumed: OrderedSet[Relation] | None) -> "Facts":
-        """These facts recording derived orders into ``assumed`` instead; warm memo entries are not shared."""
-        recording = copy.copy(self)
-        recording.assumed = assumed
-        recording.memo = None
-        return recording
+        return Facts(kept, self.integers & names, check=False)
 
     def key(self) -> tuple[object, ...]:
-        return (self.relations, self.integers, self.small, self.parameters, self.assumed is not None)
+        return (self.relations, self.integers)
 
     def __eq__(self, other: object) -> bool:
         return isinstance(other, Facts) and self.key() == other.key()
@@ -262,11 +220,11 @@ class Facts:
             (RelationKind.LT, free, zero, "negative"),
             (RelationKind.LE, free, zero, "nonpositive"),
         ):
-            if holds(Relation(kind, lhs, rhs), self):
+            if ask(Relation(kind, lhs, rhs), self) is Truth.TRUE:
                 assumed[sign] = True
                 break
         else:
-            if holds(Relation(RelationKind.NE, free, zero), self):
+            if ask(Relation(RelationKind.NE, free, zero), self) is Truth.TRUE:
                 assumed["nonzero"] = True
         return assumed
 
@@ -275,21 +233,16 @@ Result = TypeVar("Result")
 
 
 def cached_proof(function: Callable[[sympy.Expr, Facts], Result]) -> Callable[[sympy.Expr, Facts], Result]:
-    """Caches proofs using the connected facts and replays recorded assumptions on every call, hit or miss."""
+    """Caches proofs using only the facts connected to the expression."""
 
     @functools.lru_cache(maxsize=2048, typed=True)
-    def cached(expr: sympy.Expr, facts: Facts) -> tuple[Result, tuple[Relation, ...]]:
-        assumed: OrderedSet[Relation] | None = None if facts.assumed is None else OrderedSet()
-        result = function(expr, facts.recording(assumed))
-        return result, tuple(assumed or ())
+    def cached(expr: sympy.Expr, facts: Facts) -> Result:
+        return function(expr, facts)
 
     @functools.wraps(cached)
     def normalized(expr: sympy.Expr, facts: Facts) -> Result:
-        names = free_names(expr)
-        result, assumed = cached(expr, facts.about(names))
-        if facts.assumed is not None and assumed:
-            facts.assumed.update(assumed)
-        return result
+        names = {str(free) for free in sympy.sympify(expr).free_symbols}
+        return cached(expr, facts.about(names))
 
     setattr(normalized, "cache_info", cached.cache_info)
     setattr(normalized, "cache_clear", cached.cache_clear)
@@ -298,9 +251,7 @@ def cached_proof(function: Callable[[sympy.Expr, Facts], Result]) -> Callable[[s
 
 @functools.lru_cache(maxsize=4096, typed=True)
 def relation_names(relation: Relation) -> frozenset[str]:
-    return frozenset(
-        str(free) for side in (relation.lhs, relation.rhs) for free in sympy.sympify(main_expr(side)).free_symbols
-    )
+    return frozenset(str(free) for side in (relation.lhs, relation.rhs) for free in sympy.sympify(side).free_symbols)
 
 
 def with_integers(expr: sympy.Expr, integers: frozenset[str]) -> sympy.Expr:
@@ -401,12 +352,7 @@ def eliminate(
     substitution: dict[sympy.Symbol, sympy.Expr] = {}
     slacks: dict[sympy.Dummy, sympy.Expr] = {}
     residuals: list[sympy.Expr] = []
-    # A MUCH_LT fact supplies only strict LT for solving
-    normalized = [
-        Relation(RelationKind.LT, relation.lhs, relation.rhs) if relation.kind is RelationKind.MUCH_LT else relation
-        for relation in relations
-    ]
-    splits = [split for relation in normalized for split in split_extrema(relation)]
+    splits = [split for relation in relations for split in split_extrema(relation)]
     # Solves divisibility facts last
     for relation in sorted(splits, key=lambda relation: relation.kind is RelationKind.DIVIDES):
         # Skips ``!=`` facts and facts containing ``Mod``
@@ -488,14 +434,21 @@ class Division(NamedTuple):
     kind: DivisionKind
     numerator: sympy.Expr
     denominator: sympy.Expr
+    #: Whether both operands are integers. A ``floor`` or ``ceiling`` of other operands may be a real's: its quotient
+    #: then only lies within one of ``x / y``
+    integral: bool = True
 
     def bounds(self, lower: bool) -> tuple[sympy.Expr, ...]:
         """The lower (or upper) bounds of the quotient (or remainder), for a nonnegative numerator over a positive
         denominator."""
         x, y = self.numerator, self.denominator
         if self.kind is DivisionKind.FLOOR:
+            if not self.integral:
+                return (sympy.Integer(0), x / y - 1) if lower else (x / y,)
             return (sympy.Integer(0), (x - y + 1) / y) if lower else (x / y, x)
         if self.kind is DivisionKind.CEIL:
+            if not self.integral:
+                return (sympy.Integer(0), x / y) if lower else (x / y + 1,)
             return (sympy.Integer(0), x / y) if lower else ((x + y - 1) / y, x)
         if self.kind is DivisionKind.REAL_FLOOR:
             return (x - 1,) if lower else (x,)
@@ -553,7 +506,12 @@ def lowered(
                 )
                 for arg in division_operands(atom)
             )
-            division = Division(division_kind(atom), numerator, denominator)
+            division = Division(
+                division_kind(atom),
+                numerator,
+                denominator,
+                numerator.is_integer is True and denominator.is_integer is True,
+            )
             # Folds exact floor quotients and remainders; not int_ceil
             quotient = cast(sympy.Expr, sympy.cancel(numerator / denominator))
             if division.kind is not DivisionKind.CEIL and quotient.is_integer:
@@ -632,9 +590,7 @@ def by_cases(expr: sympy.Expr, kind: RelationKind, extremum: sympy.Expr, facts: 
             case_facts = facts.with_relations(case)
         except InconsistentAssumptionsError:
             continue  # The argument is never the extremum
-        truths.add(
-            prove(Relation(kind, sympy.Integer(0), cast(sympy.Expr, expr.xreplace({extremum: arg}))), case_facts)
-        )
+        truths.add(ask(Relation(kind, sympy.Integer(0), cast(sympy.Expr, expr.xreplace({extremum: arg}))), case_facts))
     return truths.pop() if len(truths) == 1 else Truth.UNKNOWN
 
 
@@ -642,95 +598,20 @@ def divides(query: Relation, facts: Facts) -> Truth:
     """Whether ``lhs`` divides ``rhs``: true when their quotient is an integer under the facts."""
     divisor, multiple = (rewritten(side, facts.integers, facts.substitution) for side in (query.lhs, query.rhs))
     if divisor.is_zero:
-        return prove(Relation(RelationKind.EQ, query.rhs, sympy.Integer(0)), facts)
+        return ask(Relation(RelationKind.EQ, query.rhs, sympy.Integer(0)), facts)
     if cast(sympy.Expr, sympy.cancel(multiple / divisor)).is_integer:
         return Truth.TRUE
     return Truth.FALSE if divisor.is_number and multiple.is_number else Truth.UNKNOWN
 
 
-def scale_class(expr: sympy.Expr, facts: Facts) -> tuple[Scale | None, tuple[Relation, ...]]:
-    """The scale of an expression under the supported algebra, and the positivity guards that algebra needs."""
-    expr = sympy.sympify(main_expr(expr))
-    if isinstance(expr, sympy.Symbol):
-        if expr.name not in facts.parameters:
-            return None, ()
-        return (Scale.SMALL if expr.name in facts.small else Scale.DEFAULT), ()
-    if isinstance(expr, sympy.Add):
-        # A constant term is small beside a symbol, so ``s - 1`` is SMALL and ``N + 2`` is DEFAULT
-        terms = [(Scale.SMALL, ()) if term.is_number else scale_class(term, facts) for term in expr.args]
-        defaults = sum(scale is Scale.DEFAULT for scale, _ in terms)
-        if any(scale is None for scale, _ in terms) or defaults > 1:
-            return None, ()
-        # A sum of small terms is small; one default term dominates the small ones
-        return (Scale.DEFAULT if defaults else Scale.SMALL), tuple(guard for _, guards in terms for guard in guards)
-    if not isinstance(expr, sympy.Mul):
-        return None, ()
-    coefficient, product = expr.as_coeff_Mul()
-    if coefficient.is_positive is not True:
-        return None, ()
-    factors = [(factor, *scale_class(factor, facts)) for factor in sympy.Mul.make_args(product)]
-    if any(scale is None for _, scale, _ in factors):
-        return None, ()
-    guards = tuple(guard for _, _, required in factors for guard in required)
-    if len(factors) == 1:
-        # A positive literal rescaling preserves either scale
-        return factors[0][1], guards
-    if len(factors) == 2 and {scale for _, scale, _ in factors} == {Scale.DEFAULT, Scale.SMALL}:
-        default = next(factor for factor, scale, _ in factors if scale is Scale.DEFAULT)
-        positive = Relation(RelationKind.LT, sympy.Integer(0), default)
-        return Scale.SMALL, (*guards, positive)
-    return None, ()
-
-
-def assume(order: Relation, facts: Facts) -> Truth:
-    """TRUE when ``lhs`` is SMALL and ``rhs`` is DEFAULT-scale, recording every unproven runtime guard."""
-    if order.kind is RelationKind.MUCH_LT:
-        order = Relation(RelationKind.LT, order.lhs, order.rhs)
-    elif order.kind is not RelationKind.LT:
-        return Truth.UNKNOWN
-    if facts.assumed is None:
-        return Truth.UNKNOWN
-    lhs_scale, lhs_guards = scale_class(order.lhs, facts)
-    rhs_scale, rhs_guards = scale_class(order.rhs, facts)
-    if lhs_scale is not Scale.SMALL or rhs_scale is not Scale.DEFAULT:
-        return Truth.UNKNOWN
-    guards = {guard: prove(guard, facts) for guard in dict.fromkeys((*lhs_guards, *rhs_guards, order))}
-    if Truth.FALSE in guards.values():
-        return Truth.UNKNOWN
-    facts.assumed.update(guard for guard, truth in guards.items() if truth is Truth.UNKNOWN)
-    return Truth.TRUE
-
-
 def ask(query: Relation, facts: Facts) -> Truth:
-    """Whether the query holds under the facts. Scale-derived orders are recorded in ``facts.assumed``."""
-    answer = prove(query, facts)
-    if query.kind is RelationKind.MUCH_LT:
-        return assume(Relation(RelationKind.LT, query.lhs, query.rhs), facts) if answer is Truth.UNKNOWN else answer
-    if answer is not Truth.UNKNOWN or query.kind not in (RelationKind.LT, RelationKind.LE):
-        return answer
-    if (truth := assume(Relation(RelationKind.LT, query.lhs, query.rhs), facts)) is Truth.TRUE:
-        return truth
-    if assume(Relation(RelationKind.LT, query.rhs, query.lhs), facts) is Truth.TRUE:
-        return Truth.FALSE
-    return Truth.UNKNOWN
-
-
-def prove(query: Relation, facts: Facts) -> Truth:
-    """Whether the query follows from the relations alone (scale proofs are not used)."""
-    if query.kind is RelationKind.MUCH_LT:
-        if query in facts.known():
-            return Truth.TRUE
-        reverse = Relation(RelationKind.LE, query.rhs, query.lhs)
-        return Truth.FALSE if prove(reverse, facts) is Truth.TRUE else Truth.UNKNOWN
+    """Whether the query holds under the facts."""
     if query.kind is RelationKind.DIVIDES:
         return divides(query, facts)
     # The elimination may have solved a fact's symbols away (``0 < R`` beside ``i <= N + 2 * R - 1``)
-    known = facts.known()
-    if query in known:
+    if query in facts.known():
         return Truth.TRUE
-    if query.kind is RelationKind.LT and Relation(RelationKind.MUCH_LT, query.lhs, query.rhs) in known:
-        return Truth.TRUE
-    expr = cast(sympy.Expr, sympy.sympify(main_expr(query.rhs - query.lhs)))
+    expr = cast(sympy.Expr, sympy.sympify(query.rhs - query.lhs))
     if expr.is_number:
         answer = {
             RelationKind.EQ: expr.is_zero,
@@ -739,7 +620,7 @@ def prove(query: Relation, facts: Facts) -> Truth:
             RelationKind.LE: expr.is_nonnegative,
         }[query.kind]
         return Truth.UNKNOWN if answer is None else Truth.TRUE if answer else Truth.FALSE
-    facts = facts.about(free_names(expr))
+    facts = facts.about({str(free) for free in expr.free_symbols})
     extrema = sorted(expr.atoms(sympy.Min, sympy.Max), key=str)
     if extrema:
         truth = by_cases(expr, query.kind, extrema[0], facts)
@@ -771,15 +652,9 @@ def prove(query: Relation, facts: Facts) -> Truth:
 def ordered_equality(lhs: sympy.Expr, rhs: sympy.Expr, facts: Facts) -> bool | None:
     """Whether ``lhs == rhs`` follows from order facts: False if one side is less than the other, True if each is at
     most the other, None otherwise."""
-    if (
-        prove(Relation(RelationKind.LT, lhs, rhs), facts) is Truth.TRUE
-        or prove(Relation(RelationKind.LT, rhs, lhs), facts) is Truth.TRUE
-    ):
+    if holds(Relation(RelationKind.LT, lhs, rhs), facts) or holds(Relation(RelationKind.LT, rhs, lhs), facts):
         return False
-    if (
-        prove(Relation(RelationKind.LE, lhs, rhs), facts) is Truth.TRUE
-        and prove(Relation(RelationKind.LE, rhs, lhs), facts) is Truth.TRUE
-    ):
+    if holds(Relation(RelationKind.LE, lhs, rhs), facts) and holds(Relation(RelationKind.LE, rhs, lhs), facts):
         return True
     return None
 
@@ -801,15 +676,8 @@ def residual_bounds(difference: sympy.Expr, facts: Facts) -> list[sympy.Expr]:
 
 
 def holds(query: Relation, facts: Facts) -> bool:
-    """Whether the query is TRUE under the facts. Scale-derived orders are recorded only for a TRUE answer."""
-    if facts.assumed is None:
-        return ask(query, facts) is Truth.TRUE
-    trial: OrderedSet[Relation] = OrderedSet()
-    if ask(query, facts.recording(trial)) is not Truth.TRUE:
-        return False
-    if trial:
-        facts.assumed.update(trial)
-    return True
+    """Whether the query is TRUE under the facts."""
+    return ask(query, facts) is Truth.TRUE
 
 
 def provably_nonnegative(expr: sympy.Expr, facts: Facts) -> bool:
