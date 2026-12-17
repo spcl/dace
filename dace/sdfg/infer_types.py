@@ -610,12 +610,19 @@ def _set_default_schedule_in_scope(
     return nested_scopes
 
 
-def storage_in_scope(desc: data.Data, sdfg: SDFG, child_storage: dtypes.StorageType) -> dtypes.StorageType:
-    """``child_storage`` for ``desc``, except that a block's array of a size known only at run time goes to
+def storage_in_scope(
+    desc: data.Data, sdfg: SDFG, child_storage: dtypes.StorageType, parent_schedules: list[dtypes.ScheduleType]
+) -> dtypes.StorageType:
+    """``child_storage`` for ``desc``, except for an array of a size known only at run time. A block's goes to
     ``GPU_Global``: shared memory is bounded, and ``MoveArrayOutOfKernel`` gives each block its slice of the global
-    buffer (seidel_2d's skew tile rows, one ``N - 2`` row per block)."""
-    if child_storage == dtypes.StorageType.GPU_Shared and symbolic.issymbolic(desc.total_size, sdfg.constants):
+    buffer (seidel_2d's skew tile rows, one ``N - 2`` row per block). A CPU thread's goes to ``CPU_Heap``, where
+    codegen would put a ``Register`` one anyway, warning that it did."""
+    if not symbolic.issymbolic(desc.total_size, sdfg.constants):
+        return child_storage
+    if child_storage == dtypes.StorageType.GPU_Shared:
         return dtypes.StorageType.GPU_Global
+    if child_storage == dtypes.StorageType.Register and not any(s in dtypes.GPU_SCHEDULES for s in parent_schedules):
+        return dtypes.StorageType.CPU_Heap
     return child_storage
 
 
@@ -660,7 +667,7 @@ def _set_default_storage_in_scope(
             if isinstance(desc, data.View):
                 view_nodes.append(node)
             else:
-                desc.storage = storage_in_scope(desc, sdfg, child_storage)
+                desc.storage = storage_in_scope(desc, sdfg, child_storage, parent_schedules)
 
     for node in view_nodes:
         desc = node.desc(sdfg)
@@ -673,7 +680,7 @@ def _set_default_storage_in_scope(
         desc.storage = (
             viewed_storage
             if viewed_storage != dtypes.StorageType.Default
-            else storage_in_scope(desc, sdfg, child_storage)
+            else storage_in_scope(desc, sdfg, child_storage, parent_schedules)
         )
 
     # Take care of code->code edges that do not have access nodes
@@ -684,7 +691,7 @@ def _set_default_storage_in_scope(
             if not desc.transient and sdfg.parent is not None:
                 desc.storage = get_storage_from_parent(edge.data.data, sdfg)
             elif desc.storage == dtypes.StorageType.Default:
-                desc.storage = storage_in_scope(desc, sdfg, child_storage)
+                desc.storage = storage_in_scope(desc, sdfg, child_storage, parent_schedules)
 
 
 def get_storage_from_parent(data_name: str, sdfg: SDFG) -> dtypes.StorageType:

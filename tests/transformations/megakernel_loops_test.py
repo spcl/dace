@@ -4,6 +4,7 @@ of their size on the GPU; straight-line kernels keep one launch each."""
 
 import copy
 import sys
+import warnings
 from pathlib import Path
 
 import numpy as np
@@ -175,6 +176,17 @@ def test_a_cpu_time_loop_is_one_omp_team_and_matches_the_per_map_version():
         np.testing.assert_array_equal(inputs[name], want[name])
 
 
+# Reproducer: Tactics blocker 6, the team's body mapped the thread index it never read ("maps to unused symbol(s):
+# {'__mk_tid'}"), an InvalidSDFGNodeError under warnings as errors
+def test_a_cpu_team_maps_only_the_symbols_its_body_reads():
+    sdfg = jacobi_2d_test.kernel.to_sdfg(simplify=True)
+    auto_optimize(sdfg, dace.dtypes.DeviceType.CPU)
+    assert MegakernelLoops(dace.dtypes.DeviceType.CPU).apply_pass(sdfg, {}) == 1
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        sdfg.validate()
+
+
 @pytest.mark.gpu
 @pytest.mark.parametrize("size", [64, 4096], ids=["fits_the_device", "larger_than_the_device"])
 def test_a_gpu_time_loop_matches_the_per_launch_version_on_both_sides_of_its_size_test(size):
@@ -201,5 +213,6 @@ if __name__ == "__main__":
     test_named_blocks_that_do_not_follow_one_another_are_refused_and_change_nothing()
     test_kernels_outside_a_loop_keep_one_launch_each()
     test_a_cpu_time_loop_is_one_omp_team_and_matches_the_per_map_version()
+    test_a_cpu_team_maps_only_the_symbols_its_body_reads()
     test_a_gpu_time_loop_matches_the_per_launch_version_on_both_sides_of_its_size_test(64)
     test_a_gpu_time_loop_matches_the_per_launch_version_on_both_sides_of_its_size_test(4096)

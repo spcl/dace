@@ -1384,6 +1384,11 @@ def get_view_edge(state: SDFGState, view: nd.AccessNode) -> gr.MultiConnectorEdg
         return out_edges[0]
     if len(out_edges) == len(in_edges) and len(out_edges) != 1:
         return None
+    # One side empty, the other with several edges: only a ``views`` connector names the viewed data
+    if not in_edges:
+        return next((e for e in out_edges if e.src_conn == "views"), None)
+    if not out_edges:
+        return next((e for e in in_edges if e.dst_conn == "views"), None)
 
     in_edge = in_edges[0]
     out_edge = out_edges[0] if len(out_edges) > 0 else None

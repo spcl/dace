@@ -7,6 +7,7 @@ import os
 import re
 import sys
 import tempfile
+import warnings
 
 import numpy as np
 import pytest
@@ -157,6 +158,31 @@ def test_an_auto_symbolic_register_array_stays_on_the_heap():
         code = sdfg.generate_code()[0].clean_code
     assert HEAP_ALLOC.search(code), code
     assert "double tmp[" not in code, code
+
+
+T = dace.symbol("T")
+
+
+@dace.program
+def steps_inside_a_map(A: dace.float64[N, T], C: dace.float64[N, T]):
+    for i in dace.map[0:N]:
+        for t in range(1, T):
+            tmp = np.empty(T, dace.float64)
+            for j in dace.map[0:T]:
+                tmp[j] = A[i, j] * t
+            for j in dace.map[0:T]:
+                C[i, j] = C[i, j] + tmp[j]
+
+
+# Reproducer: Tactics blocker 13, inference gave a thread's runtime-sized transient Register storage, which codegen
+# then moved to the heap with a "Variable-length array" warning, an error under warnings as errors
+def test_an_inferred_symbolic_thread_array_is_a_heap_array_without_a_warning():
+    sdfg = steps_inside_a_map.to_sdfg(simplify=True)
+    A, C = np.random.default_rng(3).random((4, 3)), np.zeros((4, 3))
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", UserWarning)
+        sdfg(A=A, C=C, N=4, T=3)
+    assert np.allclose(C, A * sum(range(1, 3)))
 
 
 def test_a_small_constant_register_array_stays_aligned_on_the_stack():
@@ -351,6 +377,7 @@ if __name__ == "__main__":
     test_a_zero_extent_stack_array_has_a_positive_bound()
     test_a_zeroed_symbolic_stack_array_is_cleared_by_memset()
     test_an_auto_symbolic_register_array_stays_on_the_heap()
+    test_an_inferred_symbolic_thread_array_is_a_heap_array_without_a_warning()
     test_a_small_constant_register_array_stays_aligned_on_the_stack()
     test_a_large_constant_register_array_moves_to_the_heap()
     test_a_global_lifetime_keeps_a_symbolic_stack_array_on_the_heap()
