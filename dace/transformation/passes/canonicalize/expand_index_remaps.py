@@ -50,8 +50,7 @@ class ExpandIndexRemaps(ppl.Pass):
                     # A CShift whose amount is still unknown has no map yet; it expands at code generation
                     if isinstance(node, CShift) and node.shift is None:
                         continue
-                    node.implementation = "pure"
-                    node.expand(sd, state)
+                    node.expand(state, "pure")
                     expanded += 1
         return expanded or None
 

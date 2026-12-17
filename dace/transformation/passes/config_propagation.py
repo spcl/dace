@@ -176,12 +176,12 @@ class ConfigPropagation(ppl.Pass):
         root.constants_prop = copy.deepcopy(sdfg.constants_prop)
         root.openmp_sections = sdfg.openmp_sections
         root.openmp_array_reductions = sdfg.openmp_array_reductions
+        # Symbols first: a descriptor added before the symbols its shape uses declares them with the default type
+        for name in sorted(str(s) for s in sdfg.free_symbols):
+            root.add_symbol(name, sdfg.symbols[name])
         for name, desc in sdfg.arrays.items():
             if not desc.transient:
                 root.add_datadesc(name, copy.deepcopy(desc))
-        for name in sorted(str(s) for s in sdfg.free_symbols):
-            if name not in root.symbols:  # a shape may have declared it already
-                root.add_symbol(name, sdfg.symbols[name])
         os.makedirs(self.output_dir, exist_ok=True)
         cond = ConditionalBlock("config_dispatch")
         root.add_node(cond, is_start_block=True)

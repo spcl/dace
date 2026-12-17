@@ -209,8 +209,7 @@ def replace_getrf_nopivot(parent: ControlFlowRegion, loop: LoopRegion, array: st
     state.add_edge(node, "_x", state.add_write(array), None, full_memlet(sdfg, array))
     if not expand:
         return
-    node.implementation = "pure"
-    node.expand(sdfg, state)
+    node.expand(state, "pure")
     (nested,) = [n for n in state.nodes() if isinstance(n, nodes.NestedSDFG)]
     # Refused only for a shape the lift never produces (a view, an in-scope node); the nested nest stays correct.
     if InlineMultistateSDFG.can_be_applied_to(sdfg, nested_sdfg=nested):

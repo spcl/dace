@@ -664,7 +664,7 @@ def expand_gathered_dots(sdfg: SDFG) -> int:
             node.implementation = "pure_accumulate"
             count += 1
         before = OrderedSet(n for n in state.nodes() if isinstance(n, nodes.NestedSDFG))
-        node.expand(state.sdfg, state)
+        node.expand(state)
         if isinstance(node, Dot):
             for nested in [n for n in state.nodes() if isinstance(n, nodes.NestedSDFG) and n not in before]:
                 InlineSDFG.apply_to(state.sdfg, nested_sdfg=nested, verify=False, save=False)
