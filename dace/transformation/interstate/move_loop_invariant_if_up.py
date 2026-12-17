@@ -30,7 +30,7 @@ Conservative -- only fires when:
 
 Equal guards around unguarded work unswitch together: ``for k: { if c: A; B; if c: C }`` becomes
 ``if c: { for k: { A; B; C } } else: { for k: { B } }`` when every guard is a single ``if`` branch, the conditions
-are provably equal (:func:`~dace.symbolic.guards_equal`) and each is invariant by the rules above; an ``else`` loop
+are provably equal (:func:`guards_equal`) and each is invariant by the rules above; an ``else`` loop
 left without work is dropped.
 
 Anything else is a no-op. Linear-CFG assumption: the loop body is a plain
@@ -41,13 +41,15 @@ import copy
 import re
 from typing import Any
 
+import sympy
 from ordered_set import OrderedSet
 
-from dace import SDFG, properties, symbolic
+from dace import SDFG, properties
 from dace.properties import CodeBlock
 from dace.sdfg import nodes
 from dace.sdfg.sdfg import InterstateEdge
 from dace.sdfg.state import ConditionalBlock, ControlFlowRegion, LoopRegion, SDFGState, rehome_claimed_block
+from dace.symbolic import pystr_to_symbolic, simplify
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation import transformation
 from dace.transformation.interstate.block_fusion import splice_empty_state
@@ -307,6 +309,25 @@ def match_loop(
     return None if h is None else (loop, cbs[0], h[0], h[1])
 
 
+def guards_equal(first: str, second: str) -> bool:
+    """Whether two branch guards are provably the same predicate (``C > 0`` and ``0 < C`` too). ``False`` when
+    unknown or unparsable."""
+    try:
+        a, b = pystr_to_symbolic(first), pystr_to_symbolic(second)
+        return bool(a == b) or simplify(sympy.Equivalent(a, b)) == sympy.true
+    except Exception:  # noqa: BLE001 -- an unparsable guard is simply not provably equal
+        return False
+
+
+def guards_opposite(first: str, second: str) -> bool:
+    """Whether ``second`` is provably the negation of ``first``. ``False`` when unknown or unparsable."""
+    try:
+        a, b = pystr_to_symbolic(first), pystr_to_symbolic(second)
+        return simplify(sympy.Equivalent(sympy.Not(a), b)) == sympy.true
+    except Exception:  # noqa: BLE001 -- an unparsable guard is simply not provably opposite
+        return False
+
+
 def match_equal_guards(
     sdfg: SDFG, loop: LoopRegion, require_full_hoist: bool = False
 ) -> tuple[LoopRegion, list[ConditionalBlock], list[tuple[str, str]]] | None:
@@ -329,7 +350,7 @@ def match_equal_guards(
         hoisted = verdict[1]
     # Compared with the hoisted prep substituted: ``g_index > 0`` and ``g_index_0 > 0`` both read ``g[0]``.
     conditions = [expand_prep(g.branches[0][0].as_string, hoisted) for g in guards]
-    if not all(symbolic.guards_equal(conditions[0], c) for c in conditions[1:]):
+    if not all(guards_equal(conditions[0], c) for c in conditions[1:]):
         return None
     return loop, guards, hoisted
 
@@ -466,8 +487,8 @@ def decide_known_guards_in(region: ControlFlowRegion, cond: str, value: bool, na
                 if isinstance(block, ConditionalBlock)
                 and block.branches[0][0] is not None
                 and (
-                    symbolic.guards_equal(block.branches[0][0].as_string, cond)
-                    or symbolic.guards_opposite(cond, block.branches[0][0].as_string)
+                    guards_equal(block.branches[0][0].as_string, cond)
+                    or guards_opposite(cond, block.branches[0][0].as_string)
                 )
             ),
             None,
@@ -475,7 +496,7 @@ def decide_known_guards_in(region: ControlFlowRegion, cond: str, value: bool, na
         if found is None:
             break
         cfg, block = found
-        take = value == symbolic.guards_equal(block.branches[0][0].as_string, cond)
+        take = value == guards_equal(block.branches[0][0].as_string, cond)
         if not take and len(block.branches) > 1:
             # A decided-false first branch of ``if c: A elif d: B``: the guard becomes ``if d: B`` (``B`` for an else).
             block.remove_branch(block.branches[0][1])

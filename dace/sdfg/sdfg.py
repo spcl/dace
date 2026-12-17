@@ -1203,6 +1203,7 @@ class SDFG(ControlFlowRegion):
 
         :param name: Name to find.
         :param new_name: Name to replace.
+        :raise FileExistsError: If name and new_name already exist as data descriptors or symbols.
         """
         if name == new_name:
             return
@@ -3640,10 +3641,10 @@ class SDFG(ControlFlowRegion):
         Examples::
 
                   # Applies MapTiling, then MapFusionVertical, followed by
-                  # MapCollapse, specifying parameters only for the
+                  # GPUTransformSDFG, specifying parameters only for the
                   # first transformation.
                   sdfg.apply_transformations(
-                    [MapTiling, MapFusionVertical, MapCollapse],
+                    [MapTiling, MapFusionVertical, GPUTransformSDFG],
                     options=[{'tile_size': 16}, {}, {}])
         """
         from dace.transformation.passes.pattern_matching import PatternMatchAndApply  # Avoid import loops

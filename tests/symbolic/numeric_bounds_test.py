@@ -5,6 +5,7 @@ in its body sequential."""
 
 import dace
 from dace import symbolic
+from dace.transformation.passes import contract_facts
 
 ANSWERS = {symbolic.Truth.TRUE: True, symbolic.Truth.FALSE: False, symbolic.Truth.UNKNOWN: None}
 
@@ -15,7 +16,7 @@ def ask(predicate: str, expr, positive: frozenset[str] = frozenset()) -> bool | 
     so without the contract nothing is known of ``int_floor(N, 8)`` or ``Mod(N, 8)``."""
     expr = symbolic.pystr_to_symbolic(expr)
     relation = symbolic.predicate_relation(symbolic.Predicate[predicate.upper()], expr)
-    return ANSWERS[symbolic.ask(relation, symbolic.contract_facts(expr, positive=positive))]
+    return ANSWERS[symbolic.ask(relation, contract_facts.contract_facts(expr, positive=positive))]
 
 
 # Reproducer: symbolic.ask bounds Min, Max and the rounding heads; the divide fix mints DaCe's int_floor (772101470e)

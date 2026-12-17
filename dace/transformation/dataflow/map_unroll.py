@@ -7,7 +7,8 @@ from dace import data as dt
 from dace.sdfg import InterstateEdge, nodes
 from dace.sdfg import utils as sdutil
 from dace.sdfg.state import SDFGState
-from dace.transformation import helpers, transformation
+from dace.transformation import transformation
+from dace.transformation.dataflow.trivial_map_elimination import inline_freed_nested_sdfgs
 
 
 class MapUnroll(transformation.SingleStateTransformation):
@@ -138,4 +139,4 @@ class MapUnroll(transformation.SingleStateTransformation):
 
         for mem in local_memories:
             sdfg.remove_data(mem)
-        helpers.inline_freed_nested_sdfgs(sdfg, freed)
+        inline_freed_nested_sdfgs(sdfg, freed)

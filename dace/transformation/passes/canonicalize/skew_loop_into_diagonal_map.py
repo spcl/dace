@@ -13,7 +13,7 @@ from dace.sdfg.replace import replace_dict
 from dace.sdfg.state import LoopRegion
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation import transformation
-from dace.transformation.helpers import propagate_memlets_of_states
+from dace.transformation.interstate.loop_peeling import propagate_memlets_of_states
 from dace.transformation.interstate.move_loop_into_map import MoveLoopIntoMap
 from dace.transformation.passes.analysis import loop_analysis
 

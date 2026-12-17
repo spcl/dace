@@ -15,6 +15,7 @@ import dace
 from dace.sdfg import nodes
 from dace.sdfg import utils as sdutil
 from dace.sdfg.state import ConditionalBlock
+from dace.transformation.interstate import move_loop_invariant_if_up
 from dace.transformation.passes.canonicalize.guards import hoist_map_invariant_guards
 from tests.cfg_tree import assert_tree_matches_a_reset, spy_on_resets
 
@@ -423,7 +424,7 @@ def test_swapped_symbols_resolve_simultaneously():
     from dace.transformation.passes.canonicalize.guards import resolve_through_mapping
 
     resolved, free = resolve_through_mapping(CodeBlock("i < j + 1"), {"i": "j", "j": "i"})
-    assert dace.symbolic.guards_equal(resolved, "j < i + 1")
+    assert move_loop_invariant_if_up.guards_equal(resolved, "j < i + 1")
     assert free == {"i", "j"}
 
 

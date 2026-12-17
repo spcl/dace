@@ -7,9 +7,7 @@ import itertools
 import warnings
 from collections.abc import Collection, Iterable
 from collections.abc import Set as AbstractSet
-from typing import Any
 
-import numpy as np
 from ordered_set import OrderedSet
 
 import dace
@@ -18,7 +16,7 @@ from dace import data, dtypes, symbolic, typeclass
 from dace.graphlib import MultiDiGraph
 from dace.memlet import Memlet
 from dace.properties import CodeBlock
-from dace.sdfg import SDFG, InterstateEdge, SDFGState, graph, nodes, propagation, utils
+from dace.sdfg import SDFG, InterstateEdge, SDFGState, graph, nodes, utils
 from dace.sdfg.graph import Edge, MultiConnectorEdge, SubgraphView
 from dace.sdfg.scope import ScopeSubgraphView, ScopeTree
 from dace.sdfg.state import (
@@ -40,17 +38,6 @@ def names_in(code: str | ast.AST) -> OrderedSet[str]:
     """Every ``ast.Name`` identifier in Python source ``code`` or AST node, in walk order."""
     tree = ast.parse(code) if isinstance(code, str) else code
     return OrderedSet(n.id for n in ast.walk(tree) if isinstance(n, ast.Name))
-
-
-def holds_constant(sdfg: SDFG, name: str, dtype: data.Data, value: Any) -> bool:
-    """Whether visible constant ``name`` in ``sdfg`` has ``dtype`` and value ``value``."""
-    while sdfg is not None and name not in sdfg.constants_prop:
-        sdfg = sdfg.parent_sdfg
-    if sdfg is None:
-        return False
-    own_type, own_value = sdfg.constants_prop[name]
-    own_value, value = np.asarray(own_value), np.asarray(value)
-    return own_type == dtype and own_value.dtype == value.dtype and np.array_equal(own_value, value)
 
 
 def staying_descriptor_symbols(sdfg: SDFG, states: list[SDFGState], moved: Collection[str]) -> OrderedSet[str]:
@@ -1297,7 +1284,15 @@ def isolate_nested_sdfg(
 def _get_internal_subset(
     internal_memlet: Memlet, external_memlet: Memlet, use_src_subset: bool = False, use_dst_subset: bool = False
 ) -> tuple[subsets.Subset, bool]:
-    """Pick internal subset and whether ``other_subset`` is used from the external memlet and preference flags."""
+    """
+    Determines the internal memlet's subset to use based on the external memlet and the flags.
+
+    :param internal_memlet: The internal memlet (inside nested SDFG).
+    :param external_memlet: The external memlet before modification.
+    :param use_src_subset: If both sides of the memlet refer to the same array, prefer source subset.
+    :param use_dst_subset: If both sides of the memlet refer to the same array, prefer destination subset.
+    :return: The internal subset to use and a boolean indicating if the ``other_subset`` field was used.
+    """
     if not use_src_subset and not use_dst_subset:
         if internal_memlet.data != external_memlet.data and internal_memlet.other_subset is not None:
             return internal_memlet.other_subset, True
@@ -1320,8 +1315,22 @@ def unsqueeze_memlet(
     external_offset: tuple[int] = None,
     return_dims: bool = False,
 ) -> Memlet | list[int]:
-    """Offset/unsqueeze a nested memlet per nested-SDFG semantics; optionally return squeezed dimensions."""
-    # Start from external_memlet's subset; choose internal subset or other_subset.
+    """Unsqueezes and offsets a memlet, as per the semantics of nested SDFGs.
+    Generally, this function is the inverse of the array narrowing rules found in languages such as Python
+    (specifically in frameworks such as NumPy or PyTorch) and FORTRAN.
+
+    :param internal_memlet: The internal memlet (inside nested SDFG) before modification.
+    :param external_memlet: The external memlet before modification.
+    :param use_src_subset: If both sides of the memlet refer to same array, prefer source subset.
+    :param use_dst_subset: If both sides of the memlet refer to same array, prefer destination subset.
+    :param internal_offset: The internal memlet's data descriptor offset.
+    :param external_offset: The external memlet's data descriptor offset.
+    :param return_dims: If ``True``, returns the dimensions that were detected as squeezed.
+    :return: Offset Memlet to set on the resulting graph, or a list of squeezed dimensions if ``return_dims`` is
+             ``True``.
+    """
+    # We always use external_memlet's subset as the base.
+    # We either modify the internal memlet's subset or other_subset. Find out which one to use.
     internal_subset, used_other_subset = _get_internal_subset(
         internal_memlet, external_memlet, use_src_subset, use_dst_subset
     )
@@ -1337,7 +1346,9 @@ def unsqueeze_memlet(
     shape = external_memlet.subset.size()
     if len(internal_subset) < len(external_memlet.subset):
         ones = [i for i, d in enumerate(shape) if d == 1]
-        # Unit external dimension on internal element: ignore the internal element.
+        # Special case: If internal memlet is one element and the top
+        # memlet uses all its dimensions, ignore the internal element
+        # TODO: There must be a better solution
         if (
             len(internal_subset) == 1
             and ones == list(range(len(shape)))
@@ -1347,7 +1358,9 @@ def unsqueeze_memlet(
         else:
             to_unsqueeze = ones
 
-        # Some unitary dimensions may not be squeezed (e.g. dataflow syntax).
+        # NOTE: There can be an issue where a unitary dimension wasn't squeezed, e.g., when using the dataflow syntax.
+        # In such cases, more ones than necessary will be detected.
+        # TODO: Find a better solution
         if len(internal_subset) + len(to_unsqueeze) > len(external_memlet.subset):
             external_subset = external_memlet.subset.offset_new(external_offset, False)
             to_unsqueeze = [i for i, d in enumerate(shape) if d == 1 and external_subset[i] != (0, 0, 1)]
@@ -1465,29 +1478,16 @@ def replicate_scope(sdfg: SDFG, state: SDFGState, scope: ScopeSubgraphView) -> S
     return ScopeSubgraphView(state, new_nodes, new_entry)
 
 
-def swept_range(sub: subsets.Range | None, ivar: str, lo, hi) -> subsets.Range | None:
-    """Box ``sub`` covers as ``ivar`` runs over ``[lo, hi]`` with affine bounds, or ``None``."""
-    if sub is None or lo is None or hi is None:
-        return None
-    itersym = symbolic.symbol(ivar)
-    ranges = []
-    for begin, end, step in sub.ndrange():
-        if step != 1:
-            return None
-        bounds = []
-        for bound, pick_low in ((begin, True), (end, False)):
-            expr = symbolic.pystr_to_symbolic(str(bound))
-            coeff = expr.diff(itersym)
-            if coeff.free_symbols or expr.diff(itersym, 2) != 0:
-                return None
-            low, high = (lo, hi) if coeff >= 0 else (hi, lo)
-            bounds.append(expr.subs(itersym, low if pick_low else high))
-        ranges.append((bounds[0], bounds[1], 1))
-    return subsets.Range(ranges)
-
-
 def offset_map(state: SDFGState, entry: nodes.MapEntry, dim: int, offset: symbolic.SymbolicType, negative: bool = True):
-    """Offset map parameter ``dim`` and map contents by ``offset`` (or ``-offset``)."""
+    """
+    Offsets a map parameter and its contents by a value.
+
+    :param state: The state in which the map resides.
+    :param entry: The map entry node.
+    :param dim: The map dimension to offset.
+    :param offset: The value to offset by.
+    :param negative: If True, offsets by ``-offset``.
+    """
     entry.map.range.offset(offset, negative, indices=[dim])
     param = entry.map.params[dim]
     subgraph = state.scope_subgraph(entry)
@@ -1499,7 +1499,13 @@ def offset_map(state: SDFGState, entry: nodes.MapEntry, dim: int, offset: symbol
 
 
 def split_interstate_edges(cfg: ControlFlowRegion) -> None:
-    """Split interstate edges into condition-only and assignment-only edges, in place."""
+    """
+    Splits all inter-state edges into edges with conditions and edges with assignments.
+    This procedure helps in nested loop detection.
+
+    :param cfg: The control flow graph to split
+    :note: Operates in-place on the graph.
+    """
     for cfg in cfg.all_control_flow_regions():
         for e in cfg.edges():
             if e.data.assignments and not e.data.is_unconditional():
@@ -1510,8 +1516,15 @@ def split_interstate_edges(cfg: ControlFlowRegion) -> None:
 
 
 def is_symbol_unused(sdfg: SDFG, sym: str) -> bool:
-    """Whether symbol ``sym`` has no uses in ``sdfg``."""
-    # TODO: check whether ``used_symbols()`` can replace this.
+    """
+    Checks for uses of symbol in an SDFG, and if there are none returns False.
+
+    :param sdfg: The SDFG to search.
+    :param sym: The symbol to test.
+    :return: True if the symbol can be removed, False otherwise.
+    """
+    # TODO: Investigate if this function can be replaced by a call to `used_symbols()`.
+    #   See https://github.com/spcl/dace/pull/2080#discussion_r2226418881
     for desc in sdfg.arrays.values():
         if sym in map(str, desc.free_symbols):
             return False
@@ -1588,13 +1601,28 @@ def find_contiguous_subsets(
 
 
 def constant_symbols(sdfg: SDFG) -> set[str]:
-    """Symbols never assigned by interstate edges in the SDFG."""
+    """
+    Returns a set of symbols that will never change values throughout the course
+    of the given SDFG. Specifically, these are the input symbols (i.e., not
+    defined in a particular scope) that are never set by interstate edges.
+
+    :param sdfg: The input SDFG.
+    :return: A set of symbol names that remain constant throughout the SDFG.
+    """
     interstate_symbols = {k for e in sdfg.all_interstate_edges() for k in e.data.assignments.keys()}
     return set(sdfg.symbols) - interstate_symbols
 
 
 def simplify_state(state: SDFGState, remove_views: bool = False) -> MultiDiGraph:
-    """MultiDiGraph of access nodes connected across removed code and map scopes."""
+    """
+    Returns a networkx MultiDiGraph object that contains all the access nodes
+    and corresponding edges of an SDFG state. The removed code nodes and map
+    scopes are replaced by edges that connect their ancestor and succesor access
+    nodes.
+
+    :param state: The input SDFG state.
+    :return: The MultiDiGraph object.
+    """
 
     sdfg = state.parent
 
@@ -1611,7 +1639,8 @@ def simplify_state(state: SDFGState, remove_views: bool = False) -> MultiDiGraph
         if isinstance(n, nodes.EntryNode):
             G.add_edges_from([(n, x) for (y, x) in G.out_edges(state.exit_node(n))])
             G.remove_nodes_from(scope_children[n])
-    # Remove nodes that are not AccessNodes or have incoming WCR edges; bridge predecessors to successors.
+    # Remove all nodes that are not AccessNodes or have incoming
+    # wcr edges and connect their predecessors and successors
     for n in state.nodes():
         if n in G.nodes():
             if not isinstance(n, nodes.AccessNode) or (remove_views and isinstance(sdfg.arrays[n.data], data.View)):
@@ -1632,7 +1661,21 @@ def simplify_state(state: SDFGState, remove_views: bool = False) -> MultiDiGraph
 
 
 def tile(sdfg: SDFG, map_entry: nodes.MapEntry, divides_evenly: bool, skew: bool, **tile_sizes: symbolic.SymbolicType):
-    """Tile map parameters in ``tile_sizes``, optionally evenly or skewed to start at zero."""
+    """
+    Helper function that tiles a Map scope by the given sizes, in the
+    given order.
+
+    :param sdfg: The SDFG where the map resides.
+    :param map_entry: The map entry node to tile.
+    :param divides_evenly: If True, skips pre/postamble for cases
+                           where the map dimension is not a multiplier
+                           of the tile size.
+    :param skew: If True, skews the tiled map to start from zero. Helps
+                 compilers improve performance in certain cases.
+    :param tile_sizes: An ordered dictionary of the map parameter names
+                       to tile and their respective tile size (which can be
+                       symbolic expressions).
+    """
     # Avoid import loop
     from dace.transformation.dataflow import StripMining
 
@@ -1738,37 +1781,6 @@ def small_dimension_params(state: SDFGState, map_entry: nodes.MapEntry, small: A
     return found
 
 
-def isolate_small_map_axes(
-    state: SDFGState, map_entry: nodes.MapEntry, resolver: SymbolResolver | None = None
-) -> nodes.MapEntry | None:
-    """Move SMALL axes of ``map_entry`` into an inner map, returning remaining entry or ``None``."""
-    # Avoid import loop
-    from dace.transformation.dataflow import MapCollapse
-
-    resolver = resolver or SymbolResolver()
-    small = small_map_axes(state, map_entry, resolver)
-    if all(small):
-        children = {edge.dst for edge in state.out_edges(map_entry)}
-        if len(children) != 1:
-            return None
-        inner = next(iter(children))
-        if not isinstance(inner, nodes.MapEntry) or all(small_map_axes(state, inner, resolver)):
-            return None
-        # Permissive: nested map takes outer schedule; inner range still cannot read outer params.
-        if not MapCollapse.can_be_applied_to(
-            state.sdfg, outer_map_entry=map_entry, inner_map_entry=inner, permissive=True
-        ):
-            return None
-        map_entry, _ = MapCollapse.apply_to(
-            state.sdfg, outer_map_entry=map_entry, inner_map_entry=inner, permissive=True, save=False
-        )
-        small = small_map_axes(state, map_entry, resolver)
-    if all(small) or not any(small):
-        return None
-    outer, _ = extract_map_dims(state.sdfg, map_entry, [dim for dim, is_small in enumerate(small) if not is_small])
-    return outer
-
-
 def share_out_past_leading_small_axes(
     state: SDFGState, map_entry: nodes.MapEntry, resolver: SymbolResolver | None = None
 ) -> nodes.MapEntry | None:
@@ -1833,7 +1845,15 @@ def scope_tree_recursive(state: SDFGState, entry: nodes.EntryNode | None = None)
 def get_internal_scopes(
     state: SDFGState, entry: nodes.EntryNode, immediate: bool = False, recursive_scope_tree: ScopeTree | None = None
 ) -> list[tuple[SDFGState, nodes.EntryNode]]:
-    """Scopes inside ``entry`` including nested SDFGs; optionally immediate only."""
+    """
+    Returns all internal scopes within a given scope, including if they
+    reside in nested SDFGs.
+
+    :param state: State in which entry node resides.
+    :param entry: The entry node to start from.
+    :param immediate: If True, only returns the scopes that are immediately nested in the map.
+    :param recursive_scope_tree: The recursive scope tree, see `scope_tree_recursive()` for more.
+    """
 
     if recursive_scope_tree is None:
         recursive_scope_tree = scope_tree_recursive(state, entry)
@@ -1854,7 +1874,9 @@ def get_internal_scopes(
 
 
 def gpu_map_has_explicit_threadblocks(state: SDFGState, entry: nodes.EntryNode) -> bool:
-    """Whether GPU_Device map has explicit thread-block maps nested."""
+    """
+    Returns True if GPU_Device map has explicit thread-block maps nested within.
+    """
     rstree = scope_tree_recursive(state, entry)
     internal_maps = get_internal_scopes(state, entry, recursive_scope_tree=rstree)
     if any(
@@ -1871,7 +1893,9 @@ def gpu_map_has_explicit_threadblocks(state: SDFGState, entry: nodes.EntryNode) 
 
 
 def gpu_map_has_explicit_dyn_threadblocks(state: SDFGState, entry: nodes.EntryNode) -> bool:
-    """Whether GPU_Device map has explicit dynamic thread-block maps nested."""
+    """
+    Returns True if GPU_Device map has explicit thread-block maps nested within.
+    """
     internal_maps = get_internal_scopes(state, entry)
     if any(m.schedule == dtypes.ScheduleType.GPU_ThreadBlock_Dynamic for _, m in internal_maps):
         return True
@@ -1907,7 +1931,10 @@ def reconnect_edge_through_map(
 
 
 def contained_in(state: SDFGState, node: nodes.Node, scope: nodes.EntryNode) -> bool:
-    """Whether ``node`` lies in the scope opened by ``entry`` including nested SDFGs."""
+    """
+    Returns true if the specified node is contained within the scope opened
+    by the given entry node (including through nested SDFGs).
+    """
     # A node is contained within itself
     if node is scope:
         return True
@@ -1926,7 +1953,14 @@ def contained_in(state: SDFGState, node: nodes.Node, scope: nodes.EntryNode) -> 
 
 
 def get_parent_map(state: SDFGState, node: nodes.Node | None = None) -> tuple[nodes.EntryNode, SDFGState] | None:
-    """Innermost enclosing map of ``state``/``node`` as ``(entry, state)``, or ``None``."""
+    """
+    Returns the map in which the state (and node) are contained in, or None if
+    it is free.
+
+    :param state: The state to test or parent of the node to test.
+    :param node: The node to test (optional).
+    :return: A tuple of (entry node, state) or None.
+    """
     cursdfg = state.parent
     curstate = state
     curscope = node
@@ -1951,7 +1985,23 @@ def redirect_edge(
     new_data: str | None = None,
     new_memlet: Memlet | None = None,
 ) -> graph.MultiConnectorEdge[Memlet]:
-    """Redirect an edge's endpoints, connectors or memlet; returns the new edge."""
+    """
+    Redirects an edge in a state. Choose which elements to override by setting
+    the keyword arguments.
+
+    :param state: The SDFG state in which the edge resides.
+    :param edge: The edge to redirect.
+    :param new_src: If provided, redirects the source of the new edge.
+    :param new_dst: If provided, redirects the destination of the new edge.
+    :param new_src_conn: If provided, renames the source connector of the edge.
+    :param new_dst_conn: If provided, renames the destination connector of the
+                         edge.
+    :param new_data: If provided, changes the data on the memlet of the edge,
+                     and the entire associated memlet tree.
+    :param new_memlet: If provided, changes only the memlet of the new edge.
+    :return: The new, redirected edge.
+    :note: ``new_data`` and ``new_memlet`` cannot be used at the same time.
+    """
     if new_data is not None and new_memlet is not None:
         raise ValueError("new_data and new_memlet cannot both be given.")
     mtree = None
@@ -2088,7 +2138,18 @@ def make_map_internal_write_external(
 
 
 def all_isedges_between(src: ControlFlowBlock, dst: ControlFlowBlock) -> Iterable[Edge[InterstateEdge]]:
-    """Conservative interstate edges on paths from ``src`` to ``dst``, including nested regions."""
+    """
+    Collects all interstate edges that may lie on a path between two blocks (e.g., states, loop regions).
+
+    The result is conservative: when paths cross nested control-flow regions,
+    interstate edges inside those regions that may contribute to the path are
+    included as well.
+
+    :param src: The control-flow block where the path starts.
+    :param dst: The control-flow block where the path ends.
+    :return: An iterable of unique interstate edges that may be encountered on
+             any path from ``src`` to ``dst``.
+    """
 
     def _parent_chain(block: ControlFlowBlock) -> list[ControlFlowRegion]:
         result = [block.parent_graph]
@@ -2121,8 +2182,19 @@ def all_isedges_between(src: ControlFlowBlock, dst: ControlFlowBlock) -> Iterabl
                         _add_edge(edges, nested_edge)
         return list(edges.values())
     else:
-        # For different graphs, collect edges along the path through the lowest common parent region:
-        # source parents upward, destination parents downward, then paths in that common parent.
+        # In the case where the two blocks are not in the same graph, we follow this procedure:
+        # 1. Collect the list of control flow regions on the direct path between the source and destination:
+        #   a) Determine the 'lowest common parent' region
+        #   b) Determine the list of parents of the source before the common parent is reached
+        #   c) Determine the list of parents of the destination before the common parent is reached.
+        # 2. In each of the parents of the source, add all edges from the source or the next parent until the
+        #    end(s) of each region to the result
+        # 3. In each of the destination's parents, add all edges from the start block on until the destination
+        #    or next parent to the result.
+        # 4. In the lowest common parent region, find all edge paths between the next parent regions for both
+        #    the source and destination.
+        # Note that for each edge, if the destination is a control flow region, any edges inside of it may also
+        # be on the path and consequently also need to be added.
         edges: dict[tuple[int, int, str | None, tuple[tuple[str, str], ...]], Edge[InterstateEdge]] = {}
 
         # Step 1.a): Find the lowest common parent region.
@@ -2132,7 +2204,7 @@ def all_isedges_between(src: ControlFlowBlock, dst: ControlFlowBlock) -> Iterabl
         if common_parent is None:
             raise RuntimeError("No common parent found")
 
-        # Detect source/destination parent chains relative to their lowest common parent.
+        # Step 1.b) and 1.c): Determine the list of parents involved in the path for the source and destination.
         involved_src: list[ControlFlowRegion] = []
         involved_dst: list[ControlFlowRegion] = []
         for r in all_parent_regions_src:
@@ -2188,7 +2260,12 @@ def all_isedges_between(src: ControlFlowBlock, dst: ControlFlowBlock) -> Iterabl
 
 
 def _assigned_names_in_ast(node: ast.AST) -> set[str]:
-    """Assigned symbol names in an assignment-target AST node."""
+    """
+    Returns symbol names assigned by an assignment-target AST node (left-hand side of an assignment).
+
+    :param node: The AST node representing an assignment target.
+    :return: A set of assigned symbol names extracted from the target.
+    """
     if isinstance(node, ast.Name):
         return {node.id}
     if isinstance(node, (ast.Tuple, ast.List)):
@@ -2200,7 +2277,15 @@ def _assigned_names_in_ast(node: ast.AST) -> set[str]:
 
 
 def _symbols_assigned_in_codeblock(codeblock: CodeBlock | None) -> set[str]:
-    """Assigned symbol names in a Python code block's AST."""
+    """
+    Collects symbols assigned within a Python code block.
+
+    Only assignment-like statements represented as Python AST nodes are
+    inspected.
+
+    :param codeblock: The code block to inspect.
+    :return: A set of symbol names assigned within the code block.
+    """
     if codeblock is None or not isinstance(codeblock.code, list):
         return set()
 
@@ -2217,7 +2302,15 @@ def _symbols_assigned_in_codeblock(codeblock: CodeBlock | None) -> set[str]:
 
 
 def _modified_symbols_in_region(region: ControlFlowRegion) -> set[str]:
-    """Symbols modified by region metadata (loop variables, initializer/update assignments)."""
+    """
+    Collects symbols modified directly by control flow region metadata.
+
+    This currently includes loop variables and symbols assigned in loop
+    initializer and update code blocks.
+
+    :param region: The control-flow region to inspect.
+    :return: A set of symbol names modified by the region metadata itself.
+    """
     result = set()
     if isinstance(region, LoopRegion):
         if region.loop_variable:
@@ -2228,7 +2321,18 @@ def _modified_symbols_in_region(region: ControlFlowRegion) -> set[str]:
 
 
 def modified_symbols_between(src: ControlFlowBlock, dst: ControlFlowBlock) -> set[str]:
-    """Conservative symbols modifiable on any path between ``src`` and ``dst``."""
+    """
+    Returns symbols that may be modified on any path between two blocks.
+
+    In addition to assignments on interstate edges, this includes symbol
+    mutations expressed in loop-region metadata, such as loop initializers,
+    update statements, and loop variables.
+
+    :param src: The control-flow block where the path starts.
+    :param dst: The control-flow block where the path ends.
+    :return: A conservative set of symbol names that may be modified on any
+             path between ``src`` and ``dst``.
+    """
     result = set()
     for edge in all_isedges_between(src, dst):
         result.update(edge.data.assignments.keys())
@@ -2244,7 +2348,13 @@ def replace_sdfg_dtypes(
     from_type: typeclass,
     to_type: typeclass,
 ) -> int:
-    """Replace simple dtypes throughout an SDFG; returns replacement count."""
+    """
+    Iterate over an SDFG and replace all instances of simple data types
+    like float64 with another data type.
+
+    Returns:
+        int: Number of replacements performed.
+    """
     swaps_count = 0
 
     if sdfg.orig_sdfg:
@@ -2452,52 +2562,3 @@ def get_parent_map_and_loop_scopes(
         parent_nsdfg_parent_state = parent_sdfg.parent if parent_nsdfg_node is not None else None
 
     return parent_scopes
-
-
-def inline_freed_nested_sdfgs(sdfg: SDFG, freed: Iterable[nodes.NestedSDFG]) -> int:
-    """Inline freed nested SDFGs (single-state via InlineSDFG, else multistate where legal); returns count."""
-    from dace.transformation.interstate import InlineMultistateSDFG, InlineSDFG
-
-    inlined = 0
-    for node in freed:
-        # Multi-state inlining moves nodes after the nested SDFG into a new state; wrapper inlining moves into parent.
-        state = node.sdfg.parent
-        if not isinstance(state, SDFGState) or node not in state.nodes():
-            state = next((st for st in sdfg.states() if node in st.nodes()), None)
-        if state is None or state.entry_node(node) is not None:
-            continue
-        for inline in (InlineSDFG, InlineMultistateSDFG):
-            if inline.can_be_applied_to(state.sdfg, nested_sdfg=node):
-                inline.apply_to(state.sdfg, verify=False, nested_sdfg=node)
-                inlined += 1
-                break
-    return inlined
-
-
-def propagate_inside_scopes(scopes: dict[SDFGState, list[nodes.EntryNode]]) -> None:
-    """Propagate memlets out of each given scope, inner first, once per state."""
-    symbols = SymbolResolver()
-    for state, entries in scopes.items():
-        # A scope is inside a given entry when walking up its parents meets one
-        def inside(entry: nodes.EntryNode | None) -> bool:
-            while entry is not None:
-                if any(entry is given for given in entries):
-                    return True
-                entry = state.entry_node(entry)
-            return False
-
-        leaves = [tree for tree in state.scope_tree().values() if not tree.children and inside(tree.entry)]
-        propagation.propagate_memlets_scope(state.sdfg, state, leaves, symbols=symbols)
-
-
-def propagate_memlets_of_states(states: Iterable[SDFGState]) -> None:
-    """Propagate memlets in ``states`` only, then the state annotations of their SDFGs: what ``propagate_memlets_sdfg``
-    of those SDFGs changes after a rewrite confined to these states (and their control flow)."""
-    symbols = SymbolResolver()
-    owners: OrderedSet[SDFG] = OrderedSet()
-    for state in states:
-        propagation.propagate_memlets_state(state.sdfg, state, symbols)
-        owners.add(state.sdfg)
-    for owner in owners:
-        propagation.reset_state_annotations(owner)
-        propagation.propagate_states(owner)

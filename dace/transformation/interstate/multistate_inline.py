@@ -5,6 +5,7 @@ import itertools
 from copy import deepcopy as dc
 from typing import Any
 
+import numpy as np
 import sympy
 
 from dace import data, dtypes, symbolic, utils
@@ -157,6 +158,17 @@ def tasklet_connector_names(sdfg: SDFG) -> set[str]:
         if isinstance(node, nodes.Tasklet)
         for conn in node.in_connectors.keys() | node.out_connectors.keys()
     }
+
+
+def holds_constant(sdfg: SDFG, name: str, dtype: data.Data, value: Any) -> bool:
+    """Whether visible constant ``name`` in ``sdfg`` has ``dtype`` and value ``value``."""
+    while sdfg is not None and name not in sdfg.constants_prop:
+        sdfg = sdfg.parent_sdfg
+    if sdfg is None:
+        return False
+    own_type, own_value = sdfg.constants_prop[name]
+    own_value, value = np.asarray(own_value), np.asarray(value)
+    return own_type == dtype and own_value.dtype == value.dtype and np.array_equal(own_value, value)
 
 
 @make_properties
@@ -438,7 +450,7 @@ class InlineMultistateSDFG(transformation.SingleStateTransformation):
         renamed_constants: dict[str, str] = {}
         for cstname, (csttype, cstval) in nsdfg.constants_prop.items():
             # The parent's own constant of the same name, type and value is this one: nesting copied it down
-            if cstname not in transients and helpers.holds_constant(sdfg, cstname, csttype, cstval):
+            if cstname not in transients and holds_constant(sdfg, cstname, csttype, cstval):
                 continue
             if not sdfg.is_name_free(cstname):
                 if cstname in transients:

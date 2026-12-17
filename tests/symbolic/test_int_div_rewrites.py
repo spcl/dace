@@ -25,13 +25,14 @@ from dace.symbolic import (
     sympy_intdiv_fix,
     symstr,
 )
+from dace.transformation.passes import contract_facts
 
 N = pystr_to_symbolic("N")
 M = pystr_to_symbolic("M")
 #: A stride and a trip count, under the facts an extent normally arrives with.
 P = symbol("P", dtype=dtypes.int64)
 K = symbol("K", dtype=dtypes.int64)
-EXTENT_FACTS = dace.symbolic.contract_facts(K, positive={"P"})
+EXTENT_FACTS = contract_facts.contract_facts(K, positive={"P"})
 
 
 def under(expr):

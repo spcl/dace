@@ -40,6 +40,7 @@ from dace.sdfg.utils import value_edges
 from dace.subsets import Subset, as_range
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation.dataflow.wcr_conversion import AugAssignToWCR
+from dace.transformation.passes import parse_or_none
 from dace.transformation.passes.analysis import loop_analysis
 from dace.transformation.passes.analysis.array_facts import scalar_like
 from dace.transformation.passes.analysis.loop_analysis import enclosing_loops
@@ -968,7 +969,7 @@ def guard_condition(carried: Carried) -> sympy.Basic | None:
     for edge in carried.loop.all_interstate_edges():
         for name, value in (edge.data.assignments or {}).items():
             if name == str(guard):
-                parsed = symbolic.parse_or_none(str(value))
+                parsed = parse_or_none.parse_or_none(str(value))
                 return guard if parsed is None else parsed
     return guard
 
@@ -1236,7 +1237,7 @@ def edge_guard(state: SDFGState) -> sympy.Basic | None:
         return None
     try:
         return incoming[0].data.condition_sympy()
-    except symbolic.PARSE_ERRORS:
+    except parse_or_none.PARSE_ERRORS:
         return guard_from_block(incoming[0].data.condition)
 
 
@@ -1248,7 +1249,7 @@ def guard_from_block(cond: Any) -> sympy.Basic | None:
         text = str(cond)
     if text is None or str(text).strip() in ("", "1", "True", "true"):
         return None
-    parsed = symbolic.parse_or_none(str(text))
+    parsed = parse_or_none.parse_or_none(str(text))
     return symbolic.pystr_to_symbolic("guard") if parsed is None else parsed
 
 
@@ -1458,7 +1459,7 @@ def rough_update(tasklet: nodes.Tasklet, out_conn: str) -> sympy.Basic | None:
     for stmt in tree.body:
         if isinstance(stmt, ast.Assign) and len(stmt.targets) == 1 and isinstance(stmt.targets[0], ast.Name):
             if stmt.targets[0].id == out_conn:
-                return symbolic.parse_or_none(astutils.unparse(stmt.value))
+                return parse_or_none.parse_or_none(astutils.unparse(stmt.value))
     return None
 
 

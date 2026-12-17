@@ -19,7 +19,6 @@ from dace.sdfg import utils as sdutil
 from dace.sdfg.analysis import cfg
 from dace.sdfg.graph import MultiConnectorEdge
 from dace.sdfg.state import ControlFlowBlock, ControlFlowRegion, LoopRegion, SDFGState
-from dace.subsets import ndrange_exprs
 from dace.symbolic import as_expr, free_symbols, simplified
 from dace.transformation.interstate.loop_to_map import carried_local_transients
 from dace.transformation.passes.analysis import loop_analysis
@@ -132,6 +131,11 @@ def loop_context(block: ControlFlowBlock, stop: ControlFlowRegion) -> list[Dim]:
                 ctx.append((g.loop_variable, *interval(*header)))
         g = g.parent_graph
     return ctx
+
+
+def ndrange_exprs(subset: subsets.Subset) -> list[tuple[sympy.Expr, sympy.Expr, sympy.Expr]]:
+    """``subset.ndrange()`` with every ``(begin, end, step)`` entry narrowed to a sympy ``Expr``."""
+    return [(as_expr(begin), as_expr(end), as_expr(step)) for begin, end, step in subset.ndrange()]
 
 
 def scope_context(state: SDFGState, node: nodes.Node, stop: nodes.EntryNode | None) -> list[Dim] | None:

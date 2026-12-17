@@ -11,7 +11,7 @@ from dace.sdfg import SDFG, SDFGState, nodes
 from dace.sdfg import utils as sdutil
 from dace.sdfg.state import LoopRegion
 from dace.transformation import transformation
-from dace.transformation.helpers import inline_freed_nested_sdfgs
+from dace.transformation.dataflow.trivial_map_elimination import inline_freed_nested_sdfgs
 
 
 def dynamic_range_ref(sdfg: SDFG, memlet: Memlet) -> str:

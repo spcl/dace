@@ -37,6 +37,7 @@ import pytest
 import dace
 from dace.sdfg import nodes as nd
 from dace.sdfg.state import ConditionalBlock, LoopRegion
+from dace.transformation.passes import contract_facts
 from dace.transformation.passes.analysis import loop_analysis
 from dace.transformation.passes.parallelization_prep import BestEffortLoopPeeling
 
@@ -83,7 +84,7 @@ def test_provably_nonneg_symbolic_discharges_the_floor_membership_sides():
     n = dace.symbolic.pystr_to_symbolic("LEN_1D")
     x = dace.symbolic.pystr_to_symbolic("py_floor(LEN_1D, 2)")
     # after side: start <= x, i.e. py_floor(N, 2) - 0 >= 0.
-    facts = dace.symbolic.contract_facts(n)  # the facts at a loop of ``LEN_1D`` iterations
+    facts = contract_facts.contract_facts(n)  # the facts at a loop of ``LEN_1D`` iterations
     assert peel.provably_nonneg_symbolic(x, facts) is True
     # before side against the TRUE bound: x <= end + 1, i.e. (N-1) + 1 - py_floor(N, 2) >= 0.
     assert peel.provably_nonneg_symbolic((n - 1) + 1 - x, facts) is True
@@ -98,7 +99,7 @@ def test_provably_nonneg_symbolic_rejects_the_over_strict_bound_and_false_claims
     # The STRICTER (historical) bound ``x <= end`` is genuinely false at N == 0 (0 <= -1), so it
     # must stay unproven -- this is what forces the closure onto the correct ``x <= end + 1``.
     k = dace.symbolic.pystr_to_symbolic("KOFF")
-    facts = dace.symbolic.contract_facts(n, k)  # even with every symbol nonnegative
+    facts = contract_facts.contract_facts(n, k)  # even with every symbol nonnegative
     assert peel.provably_nonneg_symbolic((n - 1) - x, facts) is False
     # Plainly false / undecidable claims stay unproven.
     assert peel.provably_nonneg_symbolic(-n, facts) is False

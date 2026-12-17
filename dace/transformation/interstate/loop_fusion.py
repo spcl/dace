@@ -53,7 +53,8 @@ from dace.sdfg.state import (
     SymbolResolver,
     is_written,
 )
-from dace.transformation import helpers, transformation
+from dace.transformation import transformation
+from dace.transformation.dataflow import map_fusion_vertical
 from dace.transformation.passes.analysis import loop_analysis
 from dace.transformation.passes.break_anti_dependence import BreakAntiDependence
 from dace.transformation.passes.canonicalize.guarded_fusion import (
@@ -493,7 +494,7 @@ class LoopFusion(transformation.MultiStateTransformation):
         between them in either order. Asked inside the loop, where its range is nonempty."""
         ivar = loop.loop_variable
         lo, hi = loop_analysis.get_init_assignment(loop), loop_analysis.get_loop_end(loop)
-        sa, sb = helpers.swept_range(a, ivar, lo, hi), helpers.swept_range(b, ivar, lo, hi)
+        sa, sb = map_fusion_vertical.swept_range(a, ivar, lo, hi), map_fusion_vertical.swept_range(b, ivar, lo, hi)
         if sa is None or sb is None:
             return False
         return sa.intersects(sb, SymbolResolver().facts_at(loop)) is symbolic.Truth.FALSE

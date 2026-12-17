@@ -19,8 +19,28 @@ from dace.sdfg.analysis import cfg as cfg_analysis
 from dace.sdfg.state import BreakBlock, ContinueBlock, ControlFlowRegion, LoopRegion, ReturnBlock, SymbolResolver
 from dace.sdfg.type_inference import infer_expr_type
 from dace.sdfg.utils import data_in_edges
-from dace.transformation import helpers
 from dace.transformation.dataflow import map_fusion_helper as mfhelper
+
+
+def swept_range(sub: subsets.Range | None, ivar: str, lo, hi) -> subsets.Range | None:
+    """Box ``sub`` covers as ``ivar`` runs over ``[lo, hi]`` with affine bounds, or ``None``."""
+    if sub is None or lo is None or hi is None:
+        return None
+    itersym = symbolic.symbol(ivar)
+    ranges = []
+    for begin, end, step in sub.ndrange():
+        if step != 1:
+            return None
+        bounds = []
+        for bound, pick_low in ((begin, True), (end, False)):
+            expr = symbolic.pystr_to_symbolic(str(bound))
+            coeff = expr.diff(itersym)
+            if coeff.free_symbols or expr.diff(itersym, 2) != 0:
+                return None
+            low, high = (lo, hi) if coeff >= 0 else (hi, lo)
+            bounds.append(expr.subs(itersym, low if pick_low else high))
+        ranges.append((bounds[0], bounds[1], 1))
+    return subsets.Range(ranges)
 
 
 @properties.make_properties
@@ -1905,10 +1925,10 @@ class MapFusionVertical(transformation.SingleStateTransformation):
                 if not left:
                     continue
                 for lo, hi in ((begin, here - 1), (here + 1, end)):
-                    swept = helpers.swept_range(write, param, lo, hi)
+                    swept = swept_range(write, param, lo, hi)
                     for other, other_begin, other_end in params:
                         if other != param:
-                            swept = helpers.swept_range(swept, other, other_begin, other_end)
+                            swept = swept_range(swept, other, other_begin, other_end)
                     if swept is None:
                         return False
                     if any(swept.intersects(read, facts) is not symbolic.Truth.FALSE for read in left):
@@ -2313,6 +2333,7 @@ class MapFusionVertical(transformation.SingleStateTransformation):
         Both sides must be single-branch guarded nested SDFGs with one state, no interstate
         assignments, and symbol-only condition independent of Map parameters.
         """
+        from dace.transformation.interstate import move_loop_invariant_if_up
         from dace.transformation.interstate.move_if_into_map import single_meaningful_state
         from dace.transformation.passes.canonicalize.guards import (
             resolve_through_mapping,
@@ -2349,7 +2370,7 @@ class MapFusionVertical(transformation.SingleStateTransformation):
                 continue
             for inner in state.out_edges_by_connector(second_map_entry, "OUT_" + edge.dst_conn[3:]):
                 consumer = guard(inner.dst, second_map_entry.map.params)
-                if consumer is None or not symbolic.guards_equal(producer[0], consumer[0]):
+                if consumer is None or not move_loop_invariant_if_up.guards_equal(producer[0], consumer[0]):
                     return False
         return True
 

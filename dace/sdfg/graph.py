@@ -468,7 +468,6 @@ class SubgraphView(Graph[NodeT, EdgeT], Generic[NodeT, EdgeT]):
         #  in their source graph. If there is no reason we can even drop the `sorted()`
         #  and store them in a `set`. Note as of Pathon 3.6, `dict` is ordered.
         if isinstance(graph, OrderedDiGraph):
-            # ``node_id`` is the position in ``nodes()``: one filtered walk replaces a scan per member.
             members = dict.fromkeys(subgraph_nodes)
             self._subgraph_nodes = {n: None for n in graph.nodes() if n in members}
             if len(self._subgraph_nodes) != len(members):

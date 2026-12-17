@@ -16,7 +16,6 @@ import sympy
 
 from dace import symbolic
 from dace.sdfg.analysis.polyhedral_isl import subs_by_name, to_isl
-from dace.subsets import ndrange_exprs
 from dace.symbolic import as_expr, simplified
 from dace.symbolic_facts import RelationKind, relation_names
 from dace.transformation.passes.parallelization.wavefront import polyhedron as poly
@@ -26,6 +25,7 @@ from dace.transformation.passes.parallelization.wavefront.statements import (
     Snapshot,
     Statement,
     free_names,
+    ndrange_exprs,
     sequenced,
 )
 

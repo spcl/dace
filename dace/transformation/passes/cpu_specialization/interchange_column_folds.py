@@ -39,8 +39,8 @@ from dace.sdfg import utils as sdutil
 from dace.sdfg.state import BreakBlock, ConditionalBlock, ContinueBlock, LoopRegion, ReturnBlock, SDFGState
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation.dataflow.map_fission import MapFission
-from dace.transformation.helpers import propagate_memlets_of_states
 from dace.transformation.interstate import map_loop_interchange as mli
+from dace.transformation.interstate.loop_peeling import propagate_memlets_of_states
 from dace.transformation.passes.analysis import loop_analysis
 from dace.transformation.passes.analysis.loop_analysis import upward_exposed_reads
 

@@ -20,6 +20,7 @@ import dace
 import tests.corpus.parallelism as mp
 from dace.sdfg.state import ConditionalBlock
 from dace.symbolic import provably_nonnegative
+from dace.transformation.passes import contract_facts
 from dace.transformation.passes.vectorization.same_write_set_if_else_to_ite_cfg import (
     arm_accesses_are_in_range_unguarded,
     condition_guards_iteration_symbol,
@@ -27,7 +28,7 @@ from dace.transformation.passes.vectorization.same_write_set_if_else_to_ite_cfg 
 
 N = dace.symbol("N")
 #: A shape symbol is positive.
-SHAPE_FACTS = dace.symbolic.contract_facts(positive={"N"})
+SHAPE_FACTS = contract_facts.contract_facts(positive={"N"})
 
 
 def test_nonnegativity_uses_the_positive_symbol_assumption():

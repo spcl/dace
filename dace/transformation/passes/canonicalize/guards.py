@@ -48,6 +48,7 @@ from dace.symbolic_facts import DistinctGroup, PremiseKind
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation import transformation
 from dace.transformation.helpers import nest_state_subgraph, state_fission
+from dace.transformation.interstate import move_loop_invariant_if_up
 from dace.transformation.interstate.condition_fusion import ConditionFusion
 from dace.transformation.interstate.move_if_into_map import (
     GuardMatch,
@@ -928,9 +929,9 @@ def guard_relation(guard: str, other: str, verdicts: Verdicts) -> str | None:
     """Whether other is provably equal or opposite to guard."""
     key = (guard, other)
     if key not in verdicts:
-        if symbolic.guards_equal(guard, other):
+        if move_loop_invariant_if_up.guards_equal(guard, other):
             verdicts[key] = "equal"
-        elif symbolic.guards_opposite(guard, other):
+        elif move_loop_invariant_if_up.guards_opposite(guard, other):
             verdicts[key] = "opposite"
         else:
             verdicts[key] = None
@@ -1599,7 +1600,7 @@ def equal_guards_at(st: SDFGState, me: nodes.MapEntry) -> list[nodes.NestedSDFG]
     # A lone guard with nothing beside it is ``sole_map_hoist_candidate``'s case.
     if not guards or (len(guards) == 1 and not unguarded):
         return None
-    if not all(symbolic.guards_equal(conditions[0], c) for c in conditions[1:]):
+    if not all(move_loop_invariant_if_up.guards_equal(conditions[0], c) for c in conditions[1:]):
         return None
     mx = st.exit_node(me)
     written = {e.data.data for e in st.in_edges(mx) if e.data.data is not None}

@@ -35,7 +35,7 @@ from dace.symbolic import as_expr
 from dace.symbolic_facts import is_small_extent
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation.dataflow import MapCollapse, MapFission, TrivialMapElimination
-from dace.transformation.helpers import isolate_nested_sdfg, isolate_small_map_axes, nest_sdfg_subgraph
+from dace.transformation.helpers import isolate_nested_sdfg, nest_sdfg_subgraph
 from dace.transformation.interstate.map_loop_interchange import isolate_map
 from dace.transformation.interstate.sdfg_nesting import InlineSDFG
 from dace.transformation.passes import FuseMaps
@@ -49,6 +49,7 @@ from dace.transformation.passes.cpu_specialization.decide_cpu_parallel_axes impo
     sequential_reason,
     short_loop,
 )
+from dace.transformation.passes.gpu_specialization.contiguous_axis_to_threads import isolate_small_map_axes
 from dace.transformation.passes.length_one_array_scalar_conversion import (
     ConvertLengthOneArraysToScalars,
     ConvertScalarsToLengthOneArrays,

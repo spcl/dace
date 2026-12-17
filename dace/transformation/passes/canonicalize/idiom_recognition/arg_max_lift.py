@@ -32,6 +32,7 @@ from dace.sdfg.state import (
 from dace.subsets import as_range
 from dace.symbolic import as_expr, simplified
 from dace.transformation.dataflow.wcr_conversion import AugAssignToWCR
+from dace.transformation.passes import parse_or_none
 from dace.transformation.passes.analysis import loop_analysis
 from dace.transformation.passes.analysis.array_facts import scalar_like
 from dace.transformation.passes.analysis.recurrence import (
@@ -189,7 +190,7 @@ class GuardReadWiring(ast.NodeTransformer):
 
     def position(self, idx_str: str) -> Any | None:
         """The single array position a guard read touches -- affine in the loop variable, or wholly loop-invariant."""
-        idx = symbolic.parse_or_none(idx_str)
+        idx = parse_or_none.parse_or_none(idx_str)
         if idx is None:
             return None
         loop_var = symbolic.pystr_to_symbolic(self.loop.loop_variable)
@@ -1208,7 +1209,7 @@ class ArgReductionLift:
         for lhs, rhs in preloop.items():
             if lhs == value_carrier or lhs == idx_carrier:
                 continue
-            expr = symbolic.parse_or_none(rhs)
+            expr = parse_or_none.parse_or_none(rhs)
             if expr is None:
                 continue
             if any(str(s) in sdfg.arrays for s in expr.free_symbols):
@@ -1216,7 +1217,7 @@ class ArgReductionLift:
             subs[symbolic.pystr_to_symbolic(lhs)] = expr
 
         def _resolve(expr: object) -> symbolic.SymbolicType | None:
-            parsed = symbolic.parse_or_none(str(expr))
+            parsed = parse_or_none.parse_or_none(str(expr))
             return None if parsed is None else symbolic.simplify(parsed.subs(subs))
 
         seed_pos = _resolve(base + coeff * (start - 1))
@@ -1558,7 +1559,7 @@ class ArgReductionLift:
                     return None  # cycle has no single pre-loop value
                 walked.add(edge.src)
                 cur = edge.src
-        seed = symbolic.parse_or_none(str(rhs))
+        seed = parse_or_none.parse_or_none(str(rhs))
         if seed is None:
             return None
         blocked = OrderedSet([loop.loop_variable, idx_carrier, *bindings])

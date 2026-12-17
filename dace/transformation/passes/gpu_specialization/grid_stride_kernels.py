@@ -37,11 +37,11 @@ from dace import SDFG, cpf_lowering, dtypes, properties, symbolic
 from dace.codegen.tile_kernels import is_tile_kernel
 from dace.cpf_lowering import LoopClass
 from dace.libraries.standard.nodes.sync import has_grid_sync
-from dace.sdfg import nodes
-from dace.sdfg.state import LoopRegion, SDFGState
+from dace.sdfg import nodes, propagation
+from dace.sdfg.state import LoopRegion, SDFGState, SymbolResolver
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation.dataflow.gpu_grid_stride_tiling import GPUGridStridedTiling
-from dace.transformation.helpers import get_parent_map_and_loop_scopes, propagate_inside_scopes
+from dace.transformation.helpers import get_parent_map_and_loop_scopes
 from dace.transformation.passes.canonicalize.annotate_loop_kinds import parallel_hint
 from dace.transformation.passes.gpu_specialization.resident_blocks import DeviceLimits, device_limits
 from dace.transformation.passes.iteration_domain import loop_trip_count
@@ -198,6 +198,22 @@ def grid_text(entry: nodes.MapEntry) -> str:
     begin, end, step = entry.map.range[0]
     span = symbolic.simplify(end - begin + 1)
     return str(span) if step == 1 else f"ceil(({span})/{step})"
+
+
+def propagate_inside_scopes(scopes: dict[SDFGState, list[nodes.EntryNode]]) -> None:
+    """Propagate memlets out of each given scope, inner first, once per state."""
+    symbols = SymbolResolver()
+    for state, entries in scopes.items():
+        # A scope is inside a given entry when walking up its parents meets one
+        def inside(entry: nodes.EntryNode | None) -> bool:
+            while entry is not None:
+                if any(entry is given for given in entries):
+                    return True
+                entry = state.entry_node(entry)
+            return False
+
+        leaves = [tree for tree in state.scope_tree().values() if not tree.children and inside(tree.entry)]
+        propagation.propagate_memlets_scope(state.sdfg, state, leaves, symbols=symbols)
 
 
 @properties.make_properties

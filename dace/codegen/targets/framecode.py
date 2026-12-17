@@ -6,12 +6,12 @@ from collections.abc import Collection
 from collections.abc import Set as AbstractSet
 from typing import Any
 
-import networkx as nx
 import numpy as np
 from ordered_set import OrderedSet
 
 import dace
 from dace import config, cpf_lowering, data, dtypes, symbolic, tile_functions
+from dace import graphlib as nx
 from dace.cli import progress
 from dace.codegen import control_flow as cflow
 from dace.codegen import dispatcher as disp
@@ -941,8 +941,6 @@ DACE_EXPORTED void __dace_set_external_memory_{storage.name}({mangle_dace_state_
         if dtypes.can_allocate(desc.storage, schedule):
             return True
 
-            # If any state is not reachable from first state, find common denominators in the form of
-            # dominator and postdominator.
         # Check for device-level memory recursively
         node = scope if isinstance(scope, nodes.EntryNode) else None
         cstate = scope if isinstance(scope, SDFGState) else state
