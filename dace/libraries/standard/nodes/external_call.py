@@ -362,16 +362,14 @@ class ExternalCall(nodes.LibraryNode):
 
     @property
     def free_symbols(self) -> set[str]:
-        """The symbols the call passes by value: every ``abi_order`` argument no connector carries. A data name among
-        them is no symbol of the parent, which drops it."""
+        """The symbols the call passes by value: every ``abi_order`` argument no connector carries."""
         connected = self.connector_names()
         return super().free_symbols | {arg for arg in self.abi_order if arg not in connected}
 
     def connector_names(self) -> set[str]:
-        """The call's connector names (``_in_<name>``/``_out_<name>``), as ``free_symbols`` and ``rename_symbols``
-        compare them: an ``abi_order`` entry is a bare data or symbol name, so a data name among the free symbols
-        is no symbol of the parent, which drops it."""
-        return set(self.in_connectors) | set(self.out_connectors)
+        """The data names the call's connectors carry, without their ``_in_``/``_out_`` prefix: ``abi_order`` entries
+        are bare data or symbol names, and ``free_symbols`` and ``rename_symbols`` compare against them."""
+        return {data_name(conn) for conn in (*self.in_connectors, *self.out_connectors)}
 
     def rename_symbols(self, repl: dict[str, str]) -> None:
         """A symbol argument has one name on both sides of the call, so the nest follows ``abi_order``, which

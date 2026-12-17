@@ -5,6 +5,7 @@ import pathlib
 import re
 import shutil
 import subprocess
+import warnings
 
 import numpy as np
 import pytest
@@ -345,6 +346,18 @@ def test_an_external_call_has_side_effects_only_when_declared():
     assert linked.label in loop_analysis.ordered_side_effects(linked_loop)
     reloaded.side_effects = True
     assert reloaded.has_side_effects(sdfg)
+
+
+# Reproducer: Tactics blocker 5, every data argument counted as a free symbol, so the expansion warned
+# "maps to unused symbol(s)", an InvalidSDFGNodeError under warnings as errors
+def test_data_arguments_are_no_free_symbols_of_the_call():
+    sdfg, loop, call = kernel_in_loop("extcall_data_not_symbols")
+    assert {"a", "b"} <= set(call.abi_order) and not {"a", "b"} & call.free_symbols
+    assert loop.loop_variable in call.free_symbols
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        sdfg.expand_library_nodes()
+        sdfg.validate()
 
 
 def test_a_kernel_follows_the_rename_of_its_symbol_argument():
