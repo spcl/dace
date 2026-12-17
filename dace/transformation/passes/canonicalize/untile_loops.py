@@ -14,7 +14,7 @@ import dace
 from dace import SDFG, dtypes, properties, subsets, symbolic
 from dace.sdfg import nodes
 from dace.sdfg.graph import NodeNotFoundError
-from dace.sdfg.propagation import propagate_memlets_sdfg, propagate_memlets_state
+from dace.sdfg.propagation import propagate_memlets_sdfg
 from dace.sdfg.state import BreakBlock, ControlFlowRegion, LoopRegion, SDFGState
 from dace.subsets import as_range
 from dace.symbolic import as_basic, as_expr
@@ -914,32 +914,4 @@ class UntileLoops(ppl.Pass):
         return True
 
 
-@properties.make_properties
-@xf.explicit_cf_compatible
-class UntileMaps(ppl.Pass):
-    """The Map half of :class:`UntileLoops`: collapse each manually-tiled perfect Map nest to one Map, for the nests that only fusion makes perfect (a tile loop whose body was several Maps over one tile)."""
-
-    CATEGORY: str = "Canonicalization"
-
-    def modifies(self) -> ppl.Modifies:
-        return ppl.Modifies.Symbols | ppl.Modifies.Memlets | ppl.Modifies.Nodes
-
-    def should_reapply(self, modified: ppl.Modifies) -> bool:
-        return False
-
-    def apply_pass(self, sdfg: SDFG, _: dict[str, Any]) -> int | None:
-        """Collapse every Map tile pair, state by state; memlets are propagated in the states that changed."""
-        total = 0
-        for sd in sdfg.all_sdfgs_recursive():
-            for state in sd.states():
-                # Cheapest test first: a pair needs two Map dimensions in the state
-                if sum(len(n.map.params) for n in state.nodes() if isinstance(n, nodes.MapEntry)) < 2:
-                    continue
-                collapsed = untile_state_maps(sd, state)
-                if collapsed:
-                    propagate_memlets_state(sd, state)
-                    total += collapsed
-        return total or None
-
-
-__all__ = ["TileLoopPair", "UntileLoops", "UntileMaps"]
+__all__ = ["TileLoopPair", "UntileLoops"]

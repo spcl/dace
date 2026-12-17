@@ -42,7 +42,6 @@ from dace.transformation.passes.canonicalize.fuse_scopes import FuseScopes
 from dace.transformation.passes.canonicalize.guards import NormalizeGuards
 from dace.transformation.passes.canonicalize.idiom_recognition.carried import (
     AccumulatorCopiesToWcr,
-    CarriedAccumulationToWcr,
     FoldCombines,
 )
 from dace.transformation.passes.canonicalize.idiom_recognition.lift_contractions import LiftContractions
@@ -78,7 +77,6 @@ from dace.transformation.passes.canonicalize.shrink_map_local_transients import 
 from dace.transformation.passes.canonicalize.split_local_transients import SplitLocalTransients
 from dace.transformation.passes.canonicalize.symbol_dedup import SymbolDedup
 from dace.transformation.passes.canonicalize.symmetrize import LiftSymmetrize
-from dace.transformation.passes.canonicalize.untile_loops import UntileMaps
 from dace.transformation.passes.canonicalize.value_forwarding import ForwardValues
 from dace.transformation.passes.canonicalize.while_to_for import WhileToFor
 from dace.transformation.passes.consolidate_edges import ConsolidateEdges
@@ -213,6 +211,7 @@ class PropagateAndPrune(ppl.Pass):
         return changed or None
 
 
+# Kept because DeadStateElimination does not recurse into nested SDFGs.
 @properties.make_properties
 @transformation.explicit_cf_compatible
 class DeadStateEliminationEverywhere(ppl.Pass):
@@ -706,7 +705,6 @@ def derive_parallelism(
                     (StructuralCleanup(), False),
                     # Reductions surface onto the map boundary for lifts and fusion; WCR from access nodes.
                     (NormalizeWCR(), False),
-                    (CarriedAccumulationToWcr(), True),
                 ],
                 [
                     ParallelizeLoops(propagate=False, hold_sibling_chains=True),
@@ -770,7 +768,7 @@ def maximal_fusion(target: str, after: Callable[[], list[ppl.Pass]] | None = Non
 
 def after_fusion_units(lift: bool, lift_copy: bool, target: str) -> list[ppl.Pass]:
     """Lift and tidy what fusion exposed; closes each maximal-fusion round."""
-    units: list[ppl.Pass] = [UntileMaps(), EliminateCommonSubexpressions(reads=False)]
+    units: list[ppl.Pass] = [EliminateCommonSubexpressions(reads=False)]
     units += [PatternApplyOnceEverywhere([TrivialMapElimination()])]
     # Fused map form needed before these matchers fire.
     if lift_copy:
