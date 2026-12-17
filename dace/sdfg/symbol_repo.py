@@ -12,7 +12,7 @@ from ordered_set import OrderedSet
 from dace import dtypes, symbolic
 from dace.dtypes import validate_name
 from dace.sdfg import nodes
-from dace.sdfg.state import AbstractControlFlowRegion, LoopRegion, SDFGState
+from dace.sdfg.state import AbstractControlFlowRegion, ConditionalBlock, LoopRegion, SDFGState
 from dace.sdfg.validation import InvalidSDFGError
 from dace.symbolic_facts import (
     Facts,
@@ -135,9 +135,22 @@ def move_scopes(source: "SDFG", target: "SDFG") -> None:
         target.symbol_repo.scopes[owner] = source.symbol_repo.scopes.pop(owner)
 
 
-def inherit_parameter_facts(source: "SDFG", target: "SDFG") -> None:
+def in_conditional(state: SDFGState, sdfg: "SDFG") -> bool:
+    """Whether ``state`` lies inside a ``ConditionalBlock`` of ``sdfg``."""
+    region = state.parent_graph
+    while region is not None and region is not sdfg:
+        if isinstance(region, ConditionalBlock):
+            return True
+        region = region.parent_graph
+    return False
+
+
+def inherit_parameter_facts(source: "SDFG", target: "SDFG", state: SDFGState | None = None) -> None:
     """Declares in ``target`` the facts ``source`` declares for its parameters that name only parameters of
-    ``target``, so inlining ``source`` (already written in ``target``'s names) keeps checking them on entry."""
+    ``target``, so inlining ``source`` (already written in ``target``'s names) keeps checking them on entry.
+    Skips nested SDFGs inside conditional blocks so entry checks never reject unreachable branches."""
+    if state is not None and in_conditional(state, target):
+        return
     params = source.symbol_repo.params
     declared = [
         predicate_relation(predicate, symbolic.symbol(name))
@@ -444,15 +457,20 @@ def declared_assumptions(sdfg: "SDFG") -> list[Relation]:
         for predicate in sorted(named, key=lambda predicate: predicate.name)
     )
     declared.update([relation for relation in params.relations if relation_names(relation) <= taken])
-    for node in (node for state in sdfg.states() for node in state.nodes() if isinstance(node, nodes.NestedSDFG)):
-        mapped = {name: symbolic.pystr_to_symbolic(value) for name, value in node.symbol_mapping.items()}
-        declared.update(
-            [
-                relation
-                for relation in (relation.replaced(mapped) for relation in declared_assumptions(node.sdfg))
-                if relation_names(relation) <= taken
-            ]
-        )
+    for state in sdfg.states():
+        if in_conditional(state, sdfg):
+            continue
+        for node in state.nodes():
+            if not isinstance(node, nodes.NestedSDFG):
+                continue
+            mapped = {name: symbolic.pystr_to_symbolic(value) for name, value in node.symbol_mapping.items()}
+            declared.update(
+                [
+                    relation
+                    for relation in (relation.replaced(mapped) for relation in declared_assumptions(node.sdfg))
+                    if relation_names(relation) <= taken
+                ]
+            )
     return list(declared)
 
 

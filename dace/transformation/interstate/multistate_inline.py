@@ -317,7 +317,7 @@ class InlineMultistateSDFG(transformation.SingleStateTransformation):
         for ise in nsdfg.edges():
             outer_state.parent_graph.add_edge(ise.src, ise.dst, ise.data)
         move_scopes(nsdfg, sdfg)
-        inherit_parameter_facts(nsdfg, sdfg)
+        inherit_parameter_facts(nsdfg, sdfg, outer_state)
 
         #######################################################
         # Reconnect inlined SDFG

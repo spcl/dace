@@ -468,6 +468,7 @@ class CompiledSDFG:
 
         # Construct arguments in the exported C function order
         callargtuple, initargtuple = self.construct_arguments(*args, **kwargs)
+        self._lib.load()
         if self._check_assumptions is not None:
             self.raise_on_broken_assumption(initargtuple)
         self._initialize(initargtuple)

@@ -669,7 +669,7 @@ class InlineSDFG(transformation.SingleStateTransformation):
         for edge in subgraph.edges():
             state.add_edge(edge.src, edge.src_conn, edge.dst, edge.dst_conn, Memlet.from_memlet(edge.data))
         move_scopes(nsdfg, sdfg)
-        inherit_parameter_facts(nsdfg, sdfg)
+        inherit_parameter_facts(nsdfg, sdfg, state)
 
         #######################################################
         # Reconnect inlined SDFG
