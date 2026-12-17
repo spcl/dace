@@ -77,7 +77,6 @@ from dace.transformation.passes.canonicalize.shrink_map_local_transients import 
 from dace.transformation.passes.canonicalize.split_local_transients import SplitLocalTransients
 from dace.transformation.passes.canonicalize.symbol_dedup import SymbolDedup
 from dace.transformation.passes.canonicalize.symmetrize import LiftSymmetrize
-from dace.transformation.passes.canonicalize.untile_loops import UntileMaps
 from dace.transformation.passes.canonicalize.value_forwarding import ForwardValues
 from dace.transformation.passes.canonicalize.while_to_for import WhileToFor
 from dace.transformation.passes.consolidate_edges import ConsolidateEdges
@@ -766,7 +765,7 @@ def maximal_fusion(target: str, after: Callable[[], list[ppl.Pass]] | None = Non
 
 def after_fusion_units(lift: bool, lift_copy: bool, target: str) -> list[ppl.Pass]:
     """Lift and tidy what fusion exposed; closes each maximal-fusion round."""
-    units: list[ppl.Pass] = [UntileMaps(), EliminateCommonSubexpressions(reads=False)]
+    units: list[ppl.Pass] = [EliminateCommonSubexpressions(reads=False)]
     units += [PatternApplyOnceEverywhere([TrivialMapElimination()])]
     # Fused map form needed before these matchers fire.
     if lift_copy:
