@@ -10,13 +10,15 @@ each arm assigns and one allocation cannot follow two sizes.
 """
 
 import copy
+from collections.abc import Iterable
 from typing import Any
 
 from ordered_set import OrderedSet
 
-from dace import SDFG, data, dtypes, subsets
+from dace import SDFG, InterstateEdge, data, dtypes, subsets
 from dace import graphlib as nx
 from dace.sdfg import nodes
+from dace.sdfg.graph import Edge
 from dace.sdfg.sdfg import memoize_facts
 from dace.sdfg.state import AbstractControlFlowRegion, ConditionalBlock, ControlFlowBlock, LoopRegion, SDFGState
 from dace.sdfg.utils import data_in_edges
@@ -59,6 +61,17 @@ def branch_of(block: ControlFlowBlock, conditional: ConditionalBlock) -> int | N
             return found[1]
         found = enclosing_branch(found[0])
     return None
+
+
+def branch_indices(states: list[SDFGState], conditional: ConditionalBlock) -> OrderedSet[int] | None:
+    """The branches of ``conditional`` holding ``states``, or ``None`` when one of them lies outside it."""
+    indices: OrderedSet[int] = OrderedSet()
+    for state in states:
+        index = branch_of(state, conditional)
+        if index is None:
+            return None
+        indices.add(index)
+    return indices
 
 
 def overwrites_first(state: SDFGState, sdfg: SDFG, name: str) -> bool:
@@ -125,13 +138,14 @@ class SplitLocalTransients(ppl.Pass):
                 if not self.candidate(desc) or name in read_on_edges:
                     continue
                 found = enclosing_branch(states[0])
+                arms: OrderedSet[int] | None = None
                 # Widen to the conditional whose branches hold every user
                 while found is not None:
-                    arms = OrderedSet(branch_of(state, found[0]) for state in states)
-                    if None not in arms:
+                    arms = branch_indices(states, found[0])
+                    if arms is not None:
                         break
                     found = enclosing_branch(found[0])
-                if found is not None and len(arms) >= 2 and self.sized_in(desc, found[0], arms):
+                if found is not None and arms is not None and len(arms) >= 2 and self.sized_in(desc, found[0], arms):
                     self.split_branch(
                         sd, name, {f"branch{index}": found[0].branches[index][1] for index in sorted(arms)}
                     )
@@ -180,7 +194,7 @@ class SplitLocalTransients(ppl.Pass):
         blocks: list[ControlFlowBlock] = []
         # Over the uses: the block of the region each lies in
         for state in states:
-            block = state
+            block: ControlFlowBlock = state
             while block.parent_graph is not region:
                 block = block.parent_graph
             if not any(block is other for other in blocks):
@@ -190,7 +204,9 @@ class SplitLocalTransients(ppl.Pass):
         sizes = OrderedSet(str(symbol) for symbol in desc.free_symbols)
         # Over the blocks: each must assign the size, on an edge into it or inside it, ahead of every use it holds
         for block in blocks:
-            inner = block.all_interstate_edges() if isinstance(block, AbstractControlFlowRegion) else []
+            inner: Iterable[Edge[InterstateEdge]] = (
+                block.all_interstate_edges() if isinstance(block, AbstractControlFlowRegion) else []
+            )
             sized = [e.dst for e in inner if sizes & e.data.assignments.keys()]
             if any(sizes & e.data.assignments.keys() for e in region.in_edges(block)):
                 sized.append(block)
@@ -213,8 +229,13 @@ class SplitLocalTransients(ppl.Pass):
         # Each block gets its own copy of the descriptor
         for suffix, block in blocks.items():
             new_name = sdfg.add_datadesc(f"{name}_{suffix}", copy.deepcopy(desc), find_new_name=True)
-            for state in [block] if isinstance(block, SDFGState) else block.states():
-                rename_in_state(state, name, new_name)
+            if isinstance(block, SDFGState):
+                rename_in_state(block, name, new_name)
+            elif isinstance(block, AbstractControlFlowRegion):
+                for state in block.states():
+                    rename_in_state(state, name, new_name)
+            else:
+                raise TypeError(f"Cannot rename {name} in {type(block).__name__} block {block.label}")
         sdfg.remove_data(name, validate=False)
 
     def split(self, sdfg: SDFG) -> int:
