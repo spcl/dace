@@ -2870,7 +2870,9 @@ class SymbolResolver:
         integers = outer_integers | own.integers
         if isinstance(block, SDFGState) and block.parent_graph is not None:
             incoming = block.parent_graph.in_edges(block)
-            if len(incoming) == 1:
+            # A self-loop of the start state has not run on the first visit, so its assignment is no fact yet.
+            # Any other state with only a self-loop as incoming edge is unreachable.
+            if len(incoming) == 1 and incoming[0].src is not block:
                 assignments = incoming[0].data.assignments
                 for name, value in assignments.items():
                     expression = numeric_expression(value)
