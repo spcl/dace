@@ -13,6 +13,7 @@ coexisting index guards (tests/canonicalize/canonicalize_coexisting_guards_test.
 from typing import Any
 
 import numpy as np
+import pytest
 
 import dace
 from dace import SDFG, ControlFlowRegion, InterstateEdge
@@ -24,6 +25,7 @@ from dace.transformation.passes.canonicalize.guards import (
     ArmKind,
     GuardFact,
     NormalizeGuards,
+    distribute_guard,
     guard_facts,
     guarded_chains,
     move_guard_match,
@@ -386,11 +388,13 @@ def test_normalize_hoists_map_invariant_guard() -> None:
     assert guards[0].parent_graph is sdfg
 
 
-def test_normalize_sinks_guard_into_maps() -> None:
-    """Rows 3 then 2: a maps-only guard moves into the maps, then hoists back above them to its level."""
+# Reproducer: Tactics item 14 (see test_distribute_leaves_a_guard_over_sole_maps_to_the_hoist). Row 3 used to sink
+# this guard into its map and row 2 hoisted it straight back, a round trip that only re-nested the map body.
+def test_normalize_leaves_a_guard_around_its_sole_map_in_place() -> None:
+    """Rows 2 and 3 together: a guard around the sole map of its state is row 2's form, so nothing moves it."""
     sdfg = guarded_with_producer.to_sdfg(simplify=True)
     assert len(all_guards(sdfg)) == 1
-    assert NormalizeGuards().apply_pass(sdfg, {}) is not None
+    assert NormalizeGuards().apply_pass(sdfg, {}) is None
     guards = all_guards(sdfg)
     assert len(guards) == 1
     assert guards[0].parent_graph is sdfg
@@ -623,6 +627,80 @@ def test_final_distribute_still_sinks_a_guard_around_a_sole_map() -> None:
     assert NormalizeGuards(final_distribute=True).apply_pass(sdfg, {}) == 1
 
 
+def flag_guarded_map_chain() -> SDFG:
+    """``if flag == 0: {map i: A[i] += 1; map i: B[i] = 2 A[i]}; if flag == 1: map i: C[i] = 0; map i: B[i] += A[i]``."""
+    sdfg = dace.SDFG("flag_guarded_map_chain")
+    sdfg.add_array("A", [GN], dace.float64)
+    sdfg.add_array("B", [GN], dace.float64)
+    sdfg.add_array("C", [GN], dace.float64)
+    sdfg.add_symbol("flag", dace.int64)
+    block = ConditionalBlock("flag_guard")
+    sdfg.add_node(block, is_start_block=True)
+    region = ControlFlowRegion("flag_set", sdfg=sdfg)
+    bump = region.add_state("bump", is_start_block=True)
+    bump.add_mapped_tasklet(
+        "bump",
+        {"i": "0:GN"},
+        {"a": dace.Memlet("A[i]")},
+        "b = a + 1.0",
+        {"b": dace.Memlet("A[i]")},
+        external_edges=True,
+    )
+    double = region.add_state_after(bump, "double")
+    double.add_mapped_tasklet(
+        "double",
+        {"i": "0:GN"},
+        {"a": dace.Memlet("A[i]")},
+        "b = 2.0 * a",
+        {"b": dace.Memlet("B[i]")},
+        external_edges=True,
+    )
+    block.add_branch(CodeBlock("flag == 0"), region)
+    # A one-map guard opens row 3's maps-only gate; its sweep then reaches the chain above.
+    reset = ConditionalBlock("reset_guard")
+    sdfg.add_node(reset)
+    sdfg.add_edge(block, reset, InterstateEdge())
+    region = ControlFlowRegion("flag_reset", sdfg=sdfg)
+    region.add_state("zero", is_start_block=True).add_mapped_tasklet(
+        "zero", {"i": "0:GN"}, {}, "c = 0.0", {"c": dace.Memlet("C[i]")}, external_edges=True
+    )
+    reset.add_branch(CodeBlock("flag == 1"), region)
+    add = sdfg.add_state_after(reset, "add")
+    add.add_mapped_tasklet(
+        "add",
+        {"i": "0:GN"},
+        {"a": dace.Memlet("A[i]"), "b": dace.Memlet("B[i]")},
+        "c = a + b",
+        {"c": dace.Memlet("B[i]")},
+        external_edges=True,
+    )
+    return sdfg
+
+
+# Reproducer: Tactics item 14, canonicalize(target="gpu") on ICON velocity tendencies never ended in
+# sink_guards_to_maps: row 3 distributed a guard over a chain of sole maps, row 2 hoisted it out of each map,
+# row 4 merged the hoisted guards back into one chain, every round.
+def test_distribute_leaves_a_guard_over_sole_maps_to_the_hoist() -> None:
+    sdfg = flag_guarded_map_chain()
+    block = next(b for b in guards_of(sdfg) if b.label == "flag_guard")
+    assert not distribute_guard(block, keep_unswitched=True)
+    assert distribute_guard(block, keep_unswitched=False)
+
+
+@pytest.mark.timeout(120)
+def test_normalize_guards_ends_on_a_guard_over_a_map_chain_and_values_kept() -> None:
+    sdfg = flag_guarded_map_chain()
+    NormalizeGuards().apply_pass(sdfg, {})
+    for flag in (0, 1):
+        a, b, c = np.arange(5, dtype=np.float64), np.ones(5), np.ones(5)
+        want_a = a + (1.0 if flag == 0 else 0.0)
+        want_b = (want_a * 2.0 if flag == 0 else b) + want_a
+        sdfg(A=a, B=b, C=c, flag=flag, GN=5)
+        assert (
+            np.array_equal(a, want_a) and np.array_equal(b, want_b) and np.array_equal(c, np.full(5, float(flag != 1)))
+        )
+
+
 if __name__ == "__main__":
     test_guard_over_loop_found()
     test_loop_variant_guard_stays_inside()
@@ -643,7 +721,7 @@ if __name__ == "__main__":
     test_normalize_folds_constant_guard()
     test_normalize_keeps_dynamic_guard()
     test_normalize_hoists_map_invariant_guard()
-    test_normalize_sinks_guard_into_maps()
+    test_normalize_leaves_a_guard_around_its_sole_map_in_place()
     test_normalize_merges_equal_guards()
     test_normalize_if_converts_chain()
     test_normalize_merges_branch_maps()
@@ -657,3 +735,5 @@ if __name__ == "__main__":
     test_sink_leaves_a_guard_around_the_sole_map_of_its_state_to_the_hoist()
     test_normalize_guards_ends_with_the_invariant_guard_outermost_and_values_kept()
     test_final_distribute_still_sinks_a_guard_around_a_sole_map()
+    test_distribute_leaves_a_guard_over_sole_maps_to_the_hoist()
+    test_normalize_guards_ends_on_a_guard_over_a_map_chain_and_values_kept()

@@ -2206,12 +2206,19 @@ def guarded_chains(
     return found
 
 
-def distribute_guard(cb: ConditionalBlock, any_chain: bool = False) -> bool:
-    """Replace a guard by the guarded map states of its branches."""
+def distribute_guard(cb: ConditionalBlock, any_chain: bool = False, keep_unswitched: bool = False) -> bool:
+    """Replace a guard by the guarded map states of its branches; ``keep_unswitched`` as in :func:`move_guard_match`."""
     if merge_match(cb.sdfg, cb, set(cb.sdfg.arrays)) is not None:
         return False
     found = guarded_chains(cb, any_chain)
     if found is None:
+        return False
+    # Row 2 hoists the guard back out of every map that is the sole one of its state.
+    if keep_unswitched and all(
+        len(sibling_maps(state)) == 1 and sole_top_level_map(state, sibling_maps(state)[0])
+        for guards, states, match in found
+        for state in states
+    ):
         return False
     for guards, states, match in found:
         for state in states:
@@ -2239,8 +2246,8 @@ def distribute_guard(cb: ConditionalBlock, any_chain: bool = False) -> bool:
     return True
 
 
-def distribute_guards_into_maps(sdfg: SDFG, any_chain: bool = False) -> int:
-    """Distribute every maps-only guard into its branch maps."""
+def distribute_guards_into_maps(sdfg: SDFG, any_chain: bool = False, keep_unswitched: bool = False) -> int:
+    """Distribute every maps-only guard into its branch maps; ``keep_unswitched`` as in :func:`move_guard_match`."""
     moved = 0
     while True:
         # Innermost first so inner guard moves finish before outer ones in the same sweep.
@@ -2250,7 +2257,7 @@ def distribute_guards_into_maps(sdfg: SDFG, any_chain: bool = False) -> int:
                 continue
             if cb.parent_graph is None or cb not in cb.parent_graph.nodes():
                 continue  # removed by an earlier distribution of this sweep
-            if distribute_guard(cb, any_chain):
+            if distribute_guard(cb, any_chain, keep_unswitched):
                 swept += 1
         moved += swept
         if swept == 0:
@@ -2340,7 +2347,7 @@ class NormalizeGuards(ppl.Pass):
             if moved:
                 facts.drop()
             if any(all(kind is ArmKind.MAPS_ONLY for kind in fact.arms) for fact in facts.get()):
-                distributed = distribute_guards_into_maps(sdfg)
+                distributed = distribute_guards_into_maps(sdfg, keep_unswitched=keep_unswitched)
                 if distributed:
                     facts.drop()
                 moved += distributed
