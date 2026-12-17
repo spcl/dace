@@ -26,7 +26,6 @@ from dace.sdfg.state import (
     LoopRegion,
     SDFGState,
     SymbolResolver,
-    enclosing_region_symbols,
 )
 from dace.symbolic import as_basic, as_expr
 from dace.transformation import pass_pipeline as ppl
@@ -35,7 +34,7 @@ from dace.transformation.interstate.loop_to_map import loop_varying_symbols
 from dace.transformation.interstate.loop_unroll import LoopUnroll
 from dace.transformation.interstate.state_fusion_with_happens_before import StateFusionExtended
 from dace.transformation.passes import lift_trivial_if
-from dace.transformation.passes.analysis import loop_analysis
+from dace.transformation.passes.analysis import loop_analysis, scopes
 from dace.transformation.passes.canonicalize.empty_state_elimination import EmptyStateElimination
 from dace.transformation.passes.canonicalize.normalization.substitute_iterator import replace_subset_expressions
 from dace.transformation.passes.fusion_inline import refusals_after_fusion
@@ -1058,7 +1057,7 @@ class BestEffortLoopPeeling(ppl.Pass):
                 end = loop_analysis.get_loop_end(graph)
                 if start is not None and end is not None:
                     owner = graph.sdfg
-                    scoped = enclosing_region_symbols(graph, owner.symbols)
+                    scoped = scopes.enclosing_region_symbols(graph, owner.symbols)
                     scoped.update(graph.new_symbols(scoped))
                     ranges[_retyped(symbolic.pystr_to_symbolic(graph.loop_variable), owner, scoped)] = (
                         _retyped(_as_symbolic(start), owner, scoped),
@@ -1144,7 +1143,7 @@ class BestEffortLoopPeeling(ppl.Pass):
         if start is None or end is None or not loop.loop_variable:
             return {}
         owner = loop.sdfg
-        scoped = enclosing_region_symbols(loop, owner.symbols)
+        scoped = scopes.enclosing_region_symbols(loop, owner.symbols)
         scoped.update(loop.new_symbols(scoped))
         return {
             _retyped(symbolic.pystr_to_symbolic(loop.loop_variable), owner, scoped): (

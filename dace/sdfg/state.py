@@ -1583,21 +1583,6 @@ def sdfg_scope_symbols(sdfg) -> dict[str, dtypes.typeclass]:
     return symbols
 
 
-def enclosing_region_symbols(state, base: dict[str, dtypes.typeclass]) -> dict[str, dtypes.typeclass]:
-    """``base`` plus what the control-flow regions enclosing ``state`` bind, outermost first (a
-    LoopRegion binds its iterator; ``new_symbols`` returns {} otherwise). Without it a node in a loop
-    body does not see the loop variable and memlet propagation widens a jk-indexed access to the whole array."""
-    symbols = collections.OrderedDict(base)
-    enclosing_regions = []
-    cfg = state.parent_graph
-    while cfg is not None:
-        enclosing_regions.append(cfg)
-        cfg = cfg.parent_graph
-    for region in reversed(enclosing_regions):
-        symbols.update(region.new_symbols(symbols))
-    return symbols
-
-
 @make_properties
 class SDFGState(OrderedMultiDiConnectorGraph[nd.Node, mm.Memlet], ControlFlowBlock, DataflowGraphView):
     """An acyclic dataflow multigraph in an SDFG, corresponding to a

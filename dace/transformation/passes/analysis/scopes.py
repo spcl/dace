@@ -14,13 +14,28 @@ from dace.sdfg import graph as dgraph
 from dace.sdfg import nodes
 from dace.sdfg.analysis import cfg as cfg_analysis
 from dace.sdfg.sdfg import SDFG, InterstateEdge
-from dace.sdfg.state import LoopRegion, SDFGState, enclosing_region_symbols, sdfg_scope_symbols
+from dace.sdfg.state import LoopRegion, SDFGState, sdfg_scope_symbols
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation import transformation
 from dace.transformation.passes.analysis.analysis import StateReachability
 
 #: The scopes of one state mapped to the symbols visible there; ``None`` keys the state's own top level.
 StateScopeTables = dict[nodes.EntryNode | None, dict[str, typeclass]]
+
+
+def enclosing_region_symbols(state, base: dict[str, dtypes.typeclass]) -> dict[str, dtypes.typeclass]:
+    """``base`` plus what the control-flow regions enclosing ``state`` bind, outermost first (a
+    LoopRegion binds its iterator; ``new_symbols`` returns {} otherwise). Without it a node in a loop
+    body does not see the loop variable and memlet propagation widens a jk-indexed access to the whole array."""
+    symbols = collections.OrderedDict(base)
+    enclosing_regions = []
+    cfg = state.parent_graph
+    while cfg is not None:
+        enclosing_regions.append(cfg)
+        cfg = cfg.parent_graph
+    for region in reversed(enclosing_regions):
+        symbols.update(region.new_symbols(symbols))
+    return symbols
 
 
 def state_scope_symbol_tables(
@@ -38,7 +53,7 @@ def state_scope_symbol_tables(
     :param state: The state to tabulate.
     :param base: :func:`~dace.sdfg.state.sdfg_scope_symbols` of ``sdfg``, which is per-SDFG invariant
                  and therefore worth hoisting out of a loop over states.
-    :param region_tables: Optional memo of :func:`~dace.sdfg.state.enclosing_region_symbols`, keyed by
+    :param region_tables: Optional memo of :func:`enclosing_region_symbols`, keyed by
                           ``id(state.parent_graph)``. That table depends only on ``base`` and the region
                           chain above the state, so all states of one region share it. Valid while
                           ``base`` and the region tree are unchanged -- one table-building run, which
@@ -310,7 +325,7 @@ class ScopedSymbolResolver:
     The shared scoped-symbol and dtype oracle for canonicalization, vectorization and tileops.
 
     :meth:`defined_at` answers :meth:`~dace.sdfg.state.SDFGState.symbols_defined_at` without paying for it per node:
-    that call rebuilds :func:`~dace.sdfg.state.sdfg_scope_symbols`, :func:`~dace.sdfg.state.enclosing_region_symbols`
+    that call rebuilds :func:`~dace.sdfg.state.sdfg_scope_symbols`, :func:`enclosing_region_symbols`
     and ``scope_dict()`` before reaching the cheap scope walk, and all three are invariant per ``(sdfg, state)``.
     :meth:`resolve_dtype` puts the dtype ladder behind one entry point. Construct one per pass run; tabulation is
     lazy, so a pass touching three states of four hundred pays for three.
