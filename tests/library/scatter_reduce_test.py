@@ -275,6 +275,43 @@ def test_a_symbolic_extent_needs_no_leading_symbolic_dimension():
     assert {n.implementation for n in scatter_nodes(sdfg)} >= {"block_private_shared"}
 
 
+def block_walk_kernel(rows: int) -> dace.SDFG:
+    """A kernel of blocks of 256 iterations, each folding into the row ``(b // 256) % rows`` of ``h``, its block's."""
+    size = rows
+    sdfg = dace.SDFG(f"sr_walk_{rows}")
+    gpu = dace.StorageType.GPU_Global
+    sdfg.add_array("w", [N], dace.float64, storage=gpu)
+    sdfg.add_array("h", [rows, 3], dace.float64, storage=gpu)
+    state = sdfg.add_state()
+    grid, grid_exit = state.add_map("grid", {"b": "0:N:256"}, schedule=dace.ScheduleType.GPU_Device)
+    lanes, lanes_exit = state.add_map("lanes", {"i": "b:Min(N, b + 256)"}, schedule=dace.ScheduleType.GPU_ThreadBlock)
+    fold = state.add_tasklet("fold", {"a"}, {"o"}, "o[0] = a\no[1] = a\no[2] = a")
+    state.add_memlet_path(state.add_read("w"), grid, lanes, fold, dst_conn="a", memlet=dace.Memlet("w[i]"))
+    state.add_memlet_path(
+        fold,
+        lanes_exit,
+        grid_exit,
+        state.add_write("h"),
+        src_conn="o",
+        memlet=dace.Memlet(f"h[int_floor(b, 256) % {size}, 0:3]", wcr="lambda x, y: x + y"),
+    )
+    return sdfg
+
+
+# Reproducer: Map.gpu_block_private privatized a target indexed by the device map's own parameter, which the grid-stride
+# tiling turns into the walk of one block; the first ScatterReduce lift left it to the atomics
+def test_a_target_indexed_by_the_device_maps_parameter_is_lifted_and_takes_a_global_slice():
+    sdfg = halted_after(block_walk_kernel(1600), SpecializeScatterReduce)
+    (node,) = scatter_nodes(sdfg)
+    assert node.targets == ["h"] and node.implementation == "block_private_global"
+    halted_after(block_walk_kernel(1600), ExpandScatterReduce).validate()
+
+
+def test_a_walked_target_that_fits_shared_memory_is_a_tree_reduction_and_not_lifted():
+    sdfg = halted_after(block_walk_kernel(100), LiftScatterToScatterReduce)
+    assert not scatter_nodes(sdfg)
+
+
 def test_the_map_has_no_block_private_property_any_more():
     assert "gpu_block_private" not in nodes.Map.__properties__
 
@@ -299,4 +336,6 @@ if __name__ == "__main__":
     test_the_global_expansion_adds_a_buffer_of_one_slice_per_resident_block()
     test_the_atomics_expansion_keeps_the_kernel_as_it_was()
     test_a_symbolic_extent_needs_no_leading_symbolic_dimension()
+    test_a_target_indexed_by_the_device_maps_parameter_is_lifted_and_takes_a_global_slice()
+    test_a_walked_target_that_fits_shared_memory_is_a_tree_reduction_and_not_lifted()
     test_the_map_has_no_block_private_property_any_more()

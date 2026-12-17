@@ -32,9 +32,16 @@ SHARED = "block_private_shared"
 GLOBAL = "block_private_global"
 
 
+def is_walk(shape: lowering.KernelShape, memlet) -> bool:
+    """Whether ``memlet`` is indexed by a parameter of the device map of a kernel that is not yet grid-strided: the
+    grid-stride tiling turns that parameter into the walk of one block, which then folds many elements."""
+    return not shape.strided and any(str(sym) in shape.entry.map.params for sym in memlet.subset.free_symbols)
+
+
 def scatter_targets(shape: lowering.KernelShape) -> list[str]:
-    """The arrays the kernel of ``shape`` reduces into at an index its threads of a block pick differently, and a
-    private copy per block can take."""
+    """The arrays the kernel of ``shape`` reduces into at an index its threads of a block pick differently, or that a
+    block walks over (:func:`is_walk`), and a private copy per block can take. A walked array that fits shared memory
+    is no scatter: its element is block-invariant and folds as a tree reduction."""
     state, sdfg = shape.state, shape.state.sdfg
     lanes_exit = state.exit_node(shape.lanes)
     targets: list[str] = []
@@ -52,9 +59,15 @@ def scatter_targets(shape: lowering.KernelShape) -> list[str]:
             out.dst is not state.exit_node(shape.entry) for out in state.out_edges(lanes_exit) if out.data.data == name
         ):
             continue
-        if bps.is_scatter(state, shape.lanes, edge.data, shape.dims) and bps.block_private_target(
-            sdfg, state, shape.lanes, name, desc
-        ):
+        scatter = bps.is_scatter(state, shape.lanes, edge.data, shape.dims)
+        if not scatter:
+            size = desc.total_size
+            if not is_walk(shape, edge.data) or (
+                not symbolic.issymbolic(size, sdfg.constants)
+                and int(size) <= scatter_privatization.SHARED_PRIVATE_ELEMENTS
+            ):
+                continue
+        if bps.block_private_target(sdfg, state, shape.lanes, name, desc):
             targets.append(name)
     return targets
 
@@ -150,16 +163,23 @@ class SpecializeScatterReduce(ppl.Pass):
         if shape is None:
             raise ValueError(f"The kernel of {node.label} has no thread-block map of known size")
         sizes = [body.arrays[target].total_size for target in node.targets]
+        shared_possible = all(
+            bps.is_scatter(shape.state, shape.lanes, edge.data, shape.dims)
+            for edge in shape.state.in_edges(shape.state.exit_node(shape.lanes))
+            if edge.data.data in node.targets
+        )
         symbolic_sizes = [size for size in sizes if symbolic.issymbolic(size, state.sdfg.constants)]
         global_possible = lowering.global_unsupported(shape) is None
         if not symbolic_sizes:
-            node.implementation = self.by_size(shape, max(int(size) for size in sizes), global_possible)
+            node.implementation = self.by_size(
+                shape, max(int(size) for size in sizes), global_possible, shared_possible
+            )
             return
-        self.version(node, state, sizes, global_possible)
+        self.version(node, state, sizes, global_possible, shared_possible)
 
-    def by_size(self, shape: lowering.KernelShape, size: int, global_possible: bool) -> str:
+    def by_size(self, shape: lowering.KernelShape, size: int, global_possible: bool, shared_possible: bool) -> str:
         if size <= scatter_privatization.SHARED_PRIVATE_ELEMENTS:
-            return SHARED
+            return SHARED if shared_possible else ATOMICS
         if size > scatter_privatization.GLOBAL_PRIVATE_ELEMENTS or not global_possible:
             return ATOMICS
         # A block must cover many more iterations than its slice has elements
@@ -169,7 +189,9 @@ class SpecializeScatterReduce(ppl.Pass):
             return ATOMICS
         return GLOBAL
 
-    def version(self, node: ScatterReduce, state: SDFGState, sizes: list, global_possible: bool) -> None:
+    def version(
+        self, node: ScatterReduce, state: SDFGState, sizes: list, global_possible: bool, shared_possible: bool
+    ) -> None:
         """Replace ``state`` by a conditional block of one version per implementation the sizes allow: the first of
         the shared and the global copy whose capacity holds every target, else the atomics."""
         cfg = state.parent_graph
@@ -179,7 +201,7 @@ class SpecializeScatterReduce(ppl.Pass):
             cfg.add_edge(edge.src, branches, copy.deepcopy(edge.data))
         for edge in cfg.out_edges(state):
             cfg.add_edge(branches, edge.dst, copy.deepcopy(edge.data))
-        candidates = [(SHARED, scatter_privatization.SHARED_PRIVATE_ELEMENTS)]
+        candidates = [(SHARED, scatter_privatization.SHARED_PRIVATE_ELEMENTS)] if shared_possible else []
         if global_possible:
             candidates.append((GLOBAL, scatter_privatization.GLOBAL_PRIVATE_ELEMENTS))
         for implementation, capacity in candidates:
