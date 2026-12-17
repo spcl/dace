@@ -816,6 +816,42 @@ def validate_state(
 
     scope = state.scope_dict()
 
+    # In a loop body, a transient written in any iteration is available in the next one, so a
+    # read of it (in_degree == 0) is not "uninitialized" even though it precedes its write in
+    # the (single) pass validation performs over the body. Collect those transients here.
+    loop_written_transients = set()
+    parent_region = getattr(state, "parent_graph", None)
+    try:
+        from dace.sdfg.state import LoopRegion
+
+        if isinstance(parent_region, LoopRegion):
+            from dace.sdfg.state import ConditionalBlock, ControlFlowRegion, SDFGState
+
+            def collect_states(region):
+                result = []
+                if isinstance(region, SDFGState):
+                    result.append(region)
+                elif isinstance(region, (LoopRegion, ControlFlowRegion)):
+                    for child in region.nodes():
+                        result.extend(collect_states(child))
+                elif isinstance(region, ConditionalBlock):
+                    for _, branch in region.branches:
+                        if branch is not None:
+                            result.extend(collect_states(branch))
+                return result
+
+            for loop_state in collect_states(parent_region):
+                for loop_node in loop_state.nodes():
+                    if not isinstance(loop_node, nd.AccessNode):
+                        continue
+                    arr = sdfg.arrays.get(loop_node.data)
+                    if arr is None or not getattr(arr, "transient", False):
+                        continue
+                    if loop_state.in_degree(loop_node) > 0:
+                        loop_written_transients.add(loop_node.data)
+    except Exception:
+        loop_written_transients = set()
+
     for nid, node in enumerate(state.nodes()):
         # Reference check
         if id(node) in references:
@@ -938,6 +974,9 @@ def validate_state(
                     # Skips streams, tokens and the GPU stream handles codegen creates: they need no initialization
                     and not isinstance(arr, (dt.Stream, dt.NonMaterial))
                     and arr.dtype != dtypes.gpuStream_t
+                    # A transient written later in the same loop body is carried across iterations, so a
+                    # read of it in an earlier position of the body is not an uninitialized use.
+                    and node.data not in loop_written_transients
                 ):
                     if node.setzero == False:
                         warnings.warn(f'WARNING: Use of uninitialized transient "{node.data}" in state "{state.label}"')
