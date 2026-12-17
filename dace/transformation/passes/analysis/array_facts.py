@@ -535,6 +535,7 @@ def adds_nonnegative(expr: ast.AST, own: set[str], names: set[str], real: Collec
 
 def only_grows(loop: LoopRegion, acc: str, nonneg: set[str]) -> bool:
     """Whether every update of the container or symbol ``acc`` inside ``loop`` adds a nonnegative value to it."""
+    bindings, assigned = loop_bindings(loop)
     for edge in loop.all_interstate_edges():
         value = edge.data.assignments.get(acc)
         if value is None:
@@ -553,9 +554,15 @@ def only_grows(loop: LoopRegion, acc: str, nonneg: set[str]) -> bool:
         if value is None:
             return False
         sources = {e.dst_conn: e.data.data for e in state.in_edges(node) if e.dst_conn}
-        own = {c for c, d in sources.items() if d == acc}
+        own = {c for c, d in sources.items() if d == acc} | {acc}
         names = {c for c, d in sources.items() if d in nonneg} | (nonneg - set(sources))
         try:
+            tree = ast.parse(value, mode="eval").body
+            if any(isinstance(n, ast.Name) and n.id in bindings for n in ast.walk(tree)):
+                resolved = bound_expression(symbolic.pystr_to_symbolic(value), bindings, assigned)
+                if resolved is None:
+                    return False
+                value = str(resolved)
             if not adds_nonnegative(
                 ast.parse(canonical_squares(value, state, node), mode="eval").body,
                 own,
