@@ -2,6 +2,7 @@
 import copy
 
 import numpy as np
+import pytest
 
 import dace
 from dace.codegen import codegen
@@ -156,6 +157,60 @@ def test_a_tasklet_leaves_a_detached_state_copy():
     assert not any(isinstance(n, nd.AccessNode) for n in copy_state.nodes())
 
 
+def hub_program(in_map: bool, name: str) -> dace.SDFG:
+    """``A`` and ``B`` written, then read through other access nodes ordered only by an ``order_hub`` tasklet."""
+    sdfg = dace.SDFG(name)
+    for array in "ABCD":
+        sdfg.add_array(array, [4], dace.float64)
+    state = sdfg.add_state()
+    index = "i" if in_map else "0"
+    writers = [state.add_tasklet(f"w{a}", {}, {"o"}, f"o = {v}") for a, v in (("A", 1.0), ("B", 2.0))]
+    hub = state.add_tasklet("order_hub", {}, {}, "")
+    reads = [state.add_access(a) for a in "AB"]
+    for writer, array in zip(writers, "AB"):
+        written = state.add_access(array)
+        state.add_edge(writer, "o", written, None, Memlet(f"{array}[{index}]"))
+        state.add_nedge(written, hub, Memlet())
+    for read in reads:
+        state.add_nedge(hub, read, Memlet())
+    if in_map:
+        entry, exit_ = state.add_map("m", dict(i="0:4"))
+        for writer in writers:
+            state.add_nedge(entry, writer, Memlet())
+    for out, code in (("C", "o = a + b"), ("D", "o = a * b")):
+        compute = state.add_tasklet(f"t{out}", {"a", "b"}, {"o"}, code)
+        for read, conn in zip(reads, "ab"):
+            state.add_edge(read, None, compute, conn, Memlet(f"{read.data}[{index}]"))
+        if in_map:
+            state.add_memlet_path(compute, exit_, state.add_access(out), src_conn="o", memlet=Memlet(f"{out}[i]"))
+        else:
+            state.add_edge(compute, "o", state.add_access(out), None, Memlet(f"{out}[0]"))
+    sdfg.validate()
+    return sdfg
+
+
+@pytest.mark.parametrize("implementation", ["legacy", "experimental_readable"])
+@pytest.mark.parametrize("in_map", [False, True])
+def test_order_hub_compiles_to_nothing_and_orders(implementation: str, in_map: bool):
+    # Reproducer: the empty ``order_hub`` tasklet ``keep_order_through`` inserts must emit no code and keep the order.
+    with dace.config.set_temporary("compiler", "cpu", "implementation", value=implementation):
+        sdfg = hub_program(in_map, f"order_hub_{implementation}_{int(in_map)}")
+        arrays = {array: np.zeros(4) for array in "ABCD"}
+        sdfg(**arrays)
+    count = 4 if in_map else 1
+    assert np.all(arrays["C"][:count] == 3.0) and np.all(arrays["D"][:count] == 2.0)
+
+
+def test_order_hub_in_a_gpu_kernel_generates():
+    # Reproducer: an ``order_hub`` inside a GPU kernel map goes through the CUDA generator (code only, no device).
+    sdfg = hub_program(True, "order_hub_gpu")
+    sdfg.apply_gpu_transformations()
+    with dace.config.set_temporary("compiler", "cuda", "chiplet_number", value=1):
+        with dace.config.set_temporary("compiler", "cuda", "backend", value="cuda"):
+            objects = codegen.generate_code(sdfg)
+    assert any(o.language == "cu" and "order_hub" in o.clean_code for o in objects)
+
+
 if __name__ == "__main__":
     test_removal_keeps_a_conflicting_order()
     test_detach_drops_the_order()
@@ -166,3 +221,7 @@ if __name__ == "__main__":
     test_control_flow_explicit_removal_keeps_valid_start_state()
     test_inline_sinkless_region_discards_unconnectable_exit()
     test_a_tasklet_leaves_a_detached_state_copy()
+    for implementation in ("legacy", "experimental_readable"):
+        test_order_hub_compiles_to_nothing_and_orders(implementation, False)
+        test_order_hub_compiles_to_nothing_and_orders(implementation, True)
+    test_order_hub_in_a_gpu_kernel_generates()
