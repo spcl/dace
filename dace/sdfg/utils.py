@@ -1255,7 +1255,7 @@ def get_view_node(state: DataflowGraphView, view: nd.AccessNode) -> nd.AccessNod
     if existent, else None
     """
     view_edge = get_view_edge(state, view)
-    if view_edge is None:
+    if view_edge is None or not names_viewed_data(state, view_edge):
         return None
 
     # Follow the memlet path
@@ -1346,6 +1346,17 @@ def get_all_view_edges(state: SDFGState, view: nd.AccessNode) -> list[gr.MultiCo
     return result
 
 
+def names_viewed_data(state: SDFGState, edge: gr.MultiConnectorEdge[mm.Memlet]) -> bool:
+    """Whether ``edge`` can lead to viewed data: a memlet path through a scope boundary needs that
+    boundary to name its pass-through connector, so an edge crossing one with no connector cannot
+    resolve a view (``get_view_edge`` returns None for such edges, per its invalid-view contract)."""
+    if isinstance(edge.src, nd.EntryNode) and edge.src_conn is None:
+        return False
+    if isinstance(edge.dst, nd.ExitNode) and edge.dst_conn is None:
+        return False
+    return True
+
+
 def get_view_edge(state: SDFGState, view: nd.AccessNode) -> gr.MultiConnectorEdge[mm.Memlet]:
     """
     Given a view access node, returns the
@@ -1370,6 +1381,8 @@ def get_view_edge(state: SDFGState, view: nd.AccessNode) -> gr.MultiConnectorEdg
     # node, and the other side (out/in) has a different number of edges.
     if len(in_edges) == 1 and len(out_edges) != 1:
         # If the edge is not leading to an access node, fail
+        if not names_viewed_data(state, in_edges[0]):
+            return None
         mpath = state.memlet_path(in_edges[0])
         if not isinstance(mpath[0].src, nd.AccessNode):
             return None
@@ -1377,6 +1390,8 @@ def get_view_edge(state: SDFGState, view: nd.AccessNode) -> gr.MultiConnectorEdg
         return in_edges[0]
     if len(out_edges) == 1 and len(in_edges) != 1:
         # If the edge is not leading to an access node, fail
+        if not names_viewed_data(state, out_edges[0]):
+            return None
         mpath = state.memlet_path(out_edges[0])
         if not isinstance(mpath[-1].dst, nd.AccessNode):
             return None
@@ -1395,10 +1410,10 @@ def get_view_edge(state: SDFGState, view: nd.AccessNode) -> gr.MultiConnectorEdg
 
     # If there is one incoming and one outgoing edge, and one leads to a code
     # node, the one that leads to an access node is the viewed data.
-    inmpath = state.memlet_path(in_edge)
-    outmpath = state.memlet_path(out_edge) if out_edge else None
+    inmpath = state.memlet_path(in_edge) if names_viewed_data(state, in_edge) else None
+    outmpath = state.memlet_path(out_edge) if out_edge and names_viewed_data(state, out_edge) else None
     src_is_data, dst_is_data = False, False
-    if isinstance(inmpath[0].src, nd.AccessNode):
+    if inmpath and isinstance(inmpath[0].src, nd.AccessNode):
         src_is_data = True
     if outmpath and isinstance(outmpath[-1].dst, nd.AccessNode):
         dst_is_data = True
