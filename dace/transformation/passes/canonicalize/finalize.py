@@ -87,7 +87,6 @@ from dace.transformation.passes.gpu_specialization.gpu_specialization_pipeline i
     gpu_specialize_offloaded,
 )
 from dace.transformation.passes.gpu_specialization.owner_axes_to_threads import OwnerAxesToThreads
-from dace.transformation.passes.gpu_specialization.promote_warp_tiles import PromoteWarpTiles
 from dace.transformation.passes.length_one_array_scalar_conversion import ConvertLengthOneArraysToScalars
 from dace.transformation.passes.minimize_transients import MinimizeTransients
 from dace.transformation.passes.offloading.batch_map_products import BatchMapProducts
@@ -774,10 +773,6 @@ def specialize_after_offload(sdfg: SDFG, tile_programs: bool) -> None:
     """The GPU rewrites of :func:`offload_to_gpu` that read the kernels the device move made, block sizes included."""
     # A host block map whose body the offload left as one kernel map: one launch over both, not one per block.
     rejoin_block_maps(sdfg)
-    # After the offload, which makes nested scopes Sequential, and before the block size, which skips a kernel holding
-    # a thread-block map.
-    if not tile_programs:
-        PromoteWarpTiles().apply_pass(sdfg, {})
     # Before the block size, which then sees a kernel whose threads own its accumulations over their axes alone
     owner_axes_to_threads = OwnerAxesToThreads()
     owner_axes_to_threads.tile_programs = tile_programs

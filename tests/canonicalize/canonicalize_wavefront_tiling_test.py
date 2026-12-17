@@ -197,8 +197,8 @@ def test_both_targets_block_and_the_gpu_also_skews_the_tile(prog):
     A GPU tile is what turns one kernel launch per element anti-diagonal into one per TILE
     anti-diagonal. That alone would leave each block running its whole tile on one thread, so the
     interior is skewed a second time: a sequential intra-tile diagonal over a parallel Map across
-    the block's threads. Two loops, two Maps -- and the inner Map carries ``is_warp_tile``, the
-    request :class:`PromoteWarpTiles` redeems after the device offload has sequentialized it.
+    the block's threads. Two loops, two Maps -- the inner Map becomes the kernel's thread block after the
+    device offload (:class:`BlockTileKernels`).
 
     The pair is what makes this a test of the target gate rather than of the nest: both targets
     must still skew, and to the SAME answer, which the numeric check below pins."""
@@ -208,9 +208,7 @@ def test_both_targets_block_and_the_gpu_also_skews_the_tile(prog):
 
     assert len(loops(cpu)) == 3, f"{prog.name}: cpu tiles; got {[l.loop_variable for l in loops(cpu)]}"
     cpu_maps = [n.map for n, _ in cpu.all_nodes_recursive() if isinstance(n, nodes.MapEntry)]
-    assert len(cpu_maps) == 1 and not cpu_maps[0].is_warp_tile, (
-        f"{prog.name}: the cpu interior stays sequential; got {[m.params for m in cpu_maps]}"
-    )
+    assert len(cpu_maps) == 1, f"{prog.name}: the cpu interior stays sequential; got {[m.params for m in cpu_maps]}"
 
     gpu_loops = loops(gpu)
     assert len(gpu_loops) == 2 and all(l.loop_variable.startswith(SKEW_T_PREFIX) for l in gpu_loops), (
@@ -221,9 +219,6 @@ def test_both_targets_block_and_the_gpu_also_skews_the_tile(prog):
     assert len(gpu_maps) == 2, f"{prog.name}: grid Map over thread-block Map; got {[m.params for m in gpu_maps]}"
     assert all(m.params[0].startswith(SKEW_P_PREFIX) for m in gpu_maps), (
         f"{prog.name}: both Maps are skewed parallel axes; got {[m.params for m in gpu_maps]}"
-    )
-    assert sum(m.is_warp_tile for m in gpu_maps) == 1, (
-        f"{prog.name}: exactly the interior Map is tagged; got {[(m.params, m.is_warp_tile) for m in gpu_maps]}"
     )
 
     n = 96

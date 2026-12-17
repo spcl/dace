@@ -33,6 +33,7 @@ from ordered_set import OrderedSet
 from dace import SDFG, Memlet, SDFGState, cpf_lowering, data, dtypes, properties, subsets, symbolic
 from dace import graphlib as nx
 from dace.codegen.common import gpu_warp_size
+from dace.config import Config
 from dace.cpf_lowering import LoopClass, Reason, reason_of
 from dace.frontend import operations
 from dace.libraries.standard.block_reduce import BLOCK_COLLECTIVE_THREADS
@@ -112,20 +113,37 @@ def is_kernel(state: SDFGState, entry: nodes.MapEntry) -> bool:
     )
 
 
+def too_small(state: SDFGState, inner: nodes.MapEntry, resolver: SymbolResolver) -> bool:
+    """Whether ``inner`` runs sequentially in each thread: its extent is a constant below
+    ``compiler.cuda.min_block_map_extent``, or it spans ``SMALL`` axes only (``nblks``: the offload put them in
+    the kernel to run sequentially)."""
+    extent = inner.map.range.num_elements()
+    if symbolic.issymbolic(extent):
+        return all(xfh.small_map_axes(state, inner, resolver))
+    return extent < Config.get("compiler", "cuda", "min_block_map_extent")
+
+
+def lane_width(strided: list[tuple[SDFGState, nodes.MapEntry]]) -> int:
+    """The lanes of a block: the widest constant extent among ``strided``, in whole warps and at most a block,
+    else a full block."""
+    extents = [inner.map.range.num_elements() for _, inner in strided]
+    if any(symbolic.issymbolic(extent) for extent in extents):
+        return BLOCK_COLLECTIVE_THREADS
+    warp = gpu_warp_size()
+    return min(BLOCK_COLLECTIVE_THREADS, -(-int(max(extents)) // warp) * warp)
+
+
 def strided_maps(state: SDFGState, kernel: nodes.MapEntry) -> list[tuple[SDFGState, nodes.MapEntry]]:
-    """The inner maps to stride across the lanes: the immediate ones that are not provably narrower than
-    the block and do not span ``SMALL`` axes only (``nblks``: the offload put them in the kernel to run
-    sequentially, and a handful of iterations would leave all but a handful of lanes idle). Nor a map whose
-    accesses the kernel's own threads already coalesce (:func:`coalesced_by_the_kernel`). A map is
-    parallel by definition; the ``Sequential`` schedule inference gives a map nested in a kernel only
-    says one thread would walk it."""
+    """The inner maps to stride across the lanes (CTA first): every immediate one that is not
+    :func:`too_small`, nor a map whose accesses the kernel's own threads already coalesce
+    (:func:`coalesced_by_the_kernel`). A map is parallel by definition; the ``Sequential`` schedule inference gives
+    a map nested in a kernel only says one thread would walk it."""
     resolver = SymbolResolver()
     return [
         (inner_state, inner)
         for inner_state, inner in xfh.get_internal_scopes(state, kernel, immediate=True)
         if isinstance(inner, nodes.MapEntry)
-        and (inner.map.range.size()[-1] < BLOCK_COLLECTIVE_THREADS) != True
-        and not all(xfh.small_map_axes(inner_state, inner, resolver))
+        and not too_small(inner_state, inner, resolver)
         and not coalesced_by_the_kernel(inner_state, kernel, inner)
         and not reduces_in_loop(inner_state, kernel, inner)
     ]
@@ -645,7 +663,17 @@ class BlockTileKernels(ppl.Pass):
             if isinstance(node, nodes.MapEntry) and is_kernel(state, node)
         ]
         tiled = 0
+        resolver = SymbolResolver()
         for kernel, state in kernels:
+            # A constant map too small for the lanes runs in each thread, unrolled
+            for inner_state, inner in xfh.get_internal_scopes(state, kernel, immediate=True):
+                if (
+                    isinstance(inner, nodes.MapEntry)
+                    and inner.map.schedule == dtypes.ScheduleType.Sequential
+                    and not symbolic.issymbolic(inner.map.range.num_elements())
+                    and too_small(inner_state, inner, resolver)
+                ):
+                    inner.map.unroll = True
             if xfh.gpu_map_has_explicit_threadblocks(state, kernel) or scope_has_dynamic_map(state, kernel):
                 continue
             strided = strided_maps(state, kernel)
@@ -678,7 +706,7 @@ class BlockTileKernels(ppl.Pass):
             # A range read from memory is a sparse row, tens of iterations long: a full block would idle most of its
             # lanes, so a row folded into one element takes a warp (Bell and Garland's CSR-vector kernel) and a
             # collapsed ragged map, several axes long, loaded_bound_lanes().
-            width = BLOCK_COLLECTIVE_THREADS
+            width = lane_width(strided)
             if flattened and all(bounded_by_memory(owner, inner) for owner, inner in strided):
                 width = loaded_bound_lanes()
             elif folds_rows(state, strided):

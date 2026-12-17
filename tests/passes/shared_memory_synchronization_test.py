@@ -105,10 +105,28 @@ def test_a_thread_block_map_that_forces_a_barrier_is_followed_by_a_block_sync():
     assert [e.src.map.label for e in state.in_edges(syncs[0])] == ["lanes"]
 
 
-def test_a_thread_block_map_writing_global_memory_gets_no_barrier_unasked():
+def test_a_thread_block_map_publishing_global_memory_gets_a_barrier_unasked():
+    # Reproducer: CTA-first; lanes write global memory another lane reads next, so the barrier needs no request
     sdfg = lanes_publishing_global_memory(force=False)
     DefaultSharedMemorySync().apply_pass(sdfg, {})
-    assert not any(isinstance(n, Sync) for n in sdfg.start_state.nodes())
+    state = sdfg.start_state
+    syncs = [n for n in state.nodes() if isinstance(n, Sync)]
+    assert len(syncs) == 1 and [e.src.map.label for e in state.in_edges(syncs[0])] == ["lanes"]
+
+
+def test_a_thread_block_map_writing_global_memory_nothing_reads_gets_no_barrier():
+    """A barrier costs the whole block: lanes whose writes only leave the kernel need none."""
+    sdfg = dace.SDFG("lanes_leave")
+    sdfg.add_array("g", [32], dace.float64, dace.StorageType.GPU_Global)
+    state = sdfg.add_state()
+    kentry, kexit = state.add_map("kernel", {"b": "0:1"}, schedule=dace.ScheduleType.GPU_Device)
+    tentry, texit = state.add_map("lanes", {"t": "0:32"}, schedule=dace.ScheduleType.GPU_ThreadBlock)
+    w = state.add_tasklet("w", {}, {"_o"}, "_o = t")
+    state.add_nedge(kentry, tentry, dace.Memlet())
+    state.add_nedge(tentry, w, dace.Memlet())
+    state.add_memlet_path(w, texit, kexit, state.add_write("g"), src_conn="_o", memlet=dace.Memlet("g[t]"))
+    DefaultSharedMemorySync().apply_pass(sdfg, {})
+    assert not any(isinstance(n, Sync) for n in state.nodes())
 
 
 def _kernel_writing_shared(name: str, inputs: set, outputs: set, out_conn: str) -> tuple[dace.SDFG, dace.SDFGState]:
@@ -160,7 +178,8 @@ if __name__ == "__main__":
     test_is_shared_memory_write_predicate()
     test_a_thread_block_map_writing_shared_memory_is_followed_by_a_block_sync()
     test_a_thread_block_map_that_forces_a_barrier_is_followed_by_a_block_sync()
-    test_a_thread_block_map_writing_global_memory_gets_no_barrier_unasked()
+    test_a_thread_block_map_publishing_global_memory_gets_a_barrier_unasked()
+    test_a_thread_block_map_writing_global_memory_nothing_reads_gets_no_barrier()
     test_writes_to_smem_inside_loopregion_absent()
     test_is_shared_memory_write_predicate()
     test_plain_collaborative_write_is_synchronized()

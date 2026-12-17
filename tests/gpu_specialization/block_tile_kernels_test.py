@@ -345,19 +345,8 @@ def test_an_in_place_update_outside_the_inner_map_runs_on_lane_zero_between_barr
     assert len(barriers) == 2
     # A side effect: fusion keeps the states fencing the guard apart
     assert all(n.side_effects for n in barriers)
-    # Reproducer: the fences ordered the guard with plain empty edges, which a serialized SDFG reads back as token
-    # pairs; an order between two code nodes of one scope is a token pair from the start
-    for nested in sdfg.all_sdfgs_recursive():
-        for state in nested.states():
-            scope = state.scope_dict()
-            assert not [
-                edge
-                for edge in state.edges()
-                if edge.data.is_empty()
-                and isinstance(edge.src, dace.nodes.CodeNode)
-                and isinstance(edge.dst, dace.nodes.CodeNode)
-                and scope[edge.src] == scope[edge.dst]
-            ]
+    # Reproducer: the fences ordered the guard with empty edges, which a serialized SDFG must read back unchanged
+    assert dace.SDFG.from_json(sdfg.to_json()).to_json() == sdfg.to_json()
     code = "\n".join(obj.clean_code for obj in sdfg.generate_code())
     assert code.count("__syncthreads();") >= 2
 
@@ -769,6 +758,107 @@ def test_an_inner_map_the_kernel_threads_already_coalesce_is_not_strided_across_
     assert strided_maps(state, kernel) == [(state, rows)]
 
 
+T = dace.symbol("T", dtype=dace.int64)
+TILE = 64
+
+
+def tile_maps(sdfg: dace.SDFG) -> list:
+    return [n for n, _ in sdfg.all_nodes_recursive() if isinstance(n, dace.nodes.MapEntry) and n.map.label == "tile"]
+
+
+def gpu_finalized(sdfg: dace.SDFG) -> dace.SDFG:
+    offload_to_gpu(sdfg)
+    finalize_for_target(sdfg, "gpu")
+    return sdfg
+
+
+M2 = dace.symbol("M2", dtype=dace.int64)
+
+
+def stepped_two_level(tile=128):
+    """Two thread-block maps re-entered by a sequential loop inside the kernel, each reading what the other wrote on
+    another thread -- the shape that needs barriers."""
+    inner = dace.SDFG("stepped_body")
+    inner.add_array("b", [T, tile], dace.float64)
+    inner.add_array("c", [T, tile], dace.float64)
+    inner.add_symbol("ti", dace.int64)
+    loop = dace.sdfg.state.LoopRegion("step", "step < M2", "step", "step = 0", "step = step + 1")
+    inner.add_node(loop, is_start_block=True)
+    body = loop.add_state("body", is_start_block=True)
+    c_mid = body.add_access("c")
+    for label, src, dst, read, code, src_node, dst_node in (
+        ("tile", "b", "c", f"b[ti, {tile - 1} - tj]", "__out = __in * 2.0", body.add_read("b"), c_mid),
+        ("tile2", "c", "b", "c[ti, tj]", "__out = __in + 1.0", c_mid, body.add_write("b")),
+    ):
+        entry, exit_ = body.add_map(label, {"tj": f"0:{tile}"})
+        tasklet = body.add_tasklet(label, {"__in"}, {"__out"}, code)
+        body.add_memlet_path(src_node, entry, tasklet, dst_conn="__in", memlet=dace.Memlet(read))
+        body.add_memlet_path(tasklet, exit_, dst_node, src_conn="__out", memlet=dace.Memlet(f"{dst}[ti, tj]"))
+
+    sdfg = dace.SDFG("stepped")
+    sdfg.add_array("a", [T, tile], dace.float64)
+    sdfg.add_array("t", [T, tile], dace.float64)
+    sdfg.add_symbol("M2", dace.int64)
+    state = sdfg.add_state("s", is_start_block=True)
+    dev_e, dev_x = state.add_map("outer", {"ti": "0:T"})
+    nested = state.add_nested_sdfg(
+        inner, {"b": None, "c": None}, {"b": None, "c": None}, symbol_mapping={"T": "T", "M2": "M2", "ti": "ti"}
+    )
+    for outer, conn in (("a", "b"), ("t", "c")):
+        whole = f"{outer}[0:T, 0:{tile}]"
+        state.add_memlet_path(state.add_read(outer), dev_e, nested, dst_conn=conn, memlet=dace.Memlet(whole))
+        state.add_memlet_path(nested, dev_x, state.add_write(outer), src_conn=conn, memlet=dace.Memlet(whole))
+    sdfg.validate()
+    return sdfg
+
+
+# Reproducer: the wavefront's 64-wide tile stayed Sequential in its kernel, one thread walking the whole tile
+def test_a_map_narrower_than_a_block_is_spread_over_its_own_width():
+    """CTA first: a map in a kernel takes the lanes of the block unless it is smaller than
+    ``compiler.cuda.min_block_map_extent``. A 64-wide map gets 64 lanes, not a 256-lane block."""
+    sdfg = gpu_finalized(stepped_two_level(tile=TILE))
+    lanes = maps_by_schedule(sdfg, dtypes.ScheduleType.GPU_ThreadBlock)
+    assert lanes, "the tile map stayed sequential in each thread"
+    assert all(e.map.range.num_elements() <= TILE for e in lanes), [str(e.map.range) for e in lanes]
+
+
+def test_a_small_constant_map_stays_sequential_and_unrolled():
+    """Below ``min_block_map_extent`` a map runs in each thread, unrolled; the threshold is tunable."""
+    sdfg = gpu_finalized(stepped_two_level(tile=4))
+    assert not maps_by_schedule(sdfg, dtypes.ScheduleType.GPU_ThreadBlock)
+    small = tile_maps(sdfg)
+    assert small and all(e.map.unroll for e in small), "a small constant map is unrolled"
+    with dace.config.set_temporary("compiler", "cuda", "min_block_map_extent", value=2):
+        sdfg = gpu_finalized(stepped_two_level(tile=4))
+    assert maps_by_schedule(sdfg, dtypes.ScheduleType.GPU_ThreadBlock), "the threshold is not read"
+
+
+def test_a_map_a_loop_in_the_kernel_reenters_ends_each_trip_at_a_barrier():
+    """Each map reads what another lane wrote in the trip before: a barrier must reach the emitted kernel."""
+    sdfg = gpu_finalized(stepped_two_level())
+    assert maps_by_schedule(sdfg, dtypes.ScheduleType.GPU_ThreadBlock)
+    with dace.config.set_temporary("compiler", "cuda", "chiplet_number", value=1):
+        with dace.config.set_temporary("compiler", "cuda", "backend", value="cuda"):
+            code = "\n".join(c.clean_code for c in sdfg.generate_code() if c.title == "CUDA")
+    assert "__syncthreads();" in code, "the barrier never reached the generated kernel"
+
+
+@pytest.mark.gpu
+def test_a_map_narrower_than_a_block_matches_numpy():
+    cupy = pytest.importorskip("cupy")
+    sdfg = gpu_finalized(stepped_two_level(tile=TILE))
+    rng = np.random.default_rng(7)
+    a, t = rng.random((40, TILE)), rng.random((40, TILE))
+    b, c = a.copy(), t.copy()
+    for _ in range(3):
+        c = b[:, ::-1] * 2.0
+        b = c + 1.0
+    da, dt = cupy.asarray(a), cupy.asarray(t)
+    sdfg(a=da, t=dt, T=40, M2=3)
+    np.testing.assert_allclose(cupy.asnumpy(da), b)
+    np.testing.assert_allclose(cupy.asnumpy(dt), c)
+
+
 if __name__ == "__main__":
     test_a_zero_filled_matvec_and_gemm_lift_to_blas()
     test_an_inner_reduction_runs_across_the_lanes_of_one_block()
@@ -797,3 +887,7 @@ if __name__ == "__main__":
     test_a_reduction_inside_a_loop_of_the_kernel_is_each_threads_own()
     test_a_staged_row_the_next_map_reads_whole_is_the_blocks_not_a_lanes()
     test_an_inner_map_the_kernel_threads_already_coalesce_is_not_strided_across_the_lanes()
+    test_a_map_narrower_than_a_block_is_spread_over_its_own_width()
+    test_a_small_constant_map_stays_sequential_and_unrolled()
+    test_a_map_a_loop_in_the_kernel_reenters_ends_each_trip_at_a_barrier()
+    test_a_map_narrower_than_a_block_matches_numpy()

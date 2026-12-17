@@ -308,7 +308,7 @@ def test_a_carried_counter_is_named_without_a_stray_space():
     assert "// sequential -- proven dependence: the counter " in code, code
 
 
-def test_a_promoted_warp_tile_keeps_one_class_line_and_its_kernel_runs_a_block_per_tile():
+def test_a_lane_strided_wavefront_step_keeps_one_class_line_and_its_kernel_runs_a_block_per_tile():
     """LLR40 wf_triangular: ``warp tile`` stacked a second class line on the wavefront step, and the kernel said one
     GPU thread per tile column."""
     L = dace.symbol("L", dtype=dace.int64, positive=True)
@@ -320,9 +320,9 @@ def test_a_promoted_warp_tile_keeps_one_class_line_and_its_kernel_runs_a_block_p
                 a[i, j] = (a[i, j] + a[i - 1, j] + a[i, j - 1]) / 3.0
 
     device = render_gpu(triangular, "cpf_review2_triangular", "cuda").device_code
-    assert "// parallel -- warp tile" not in device, device
     step = next(line for line in device.splitlines() if "// parallel -- one wavefront step" in line)
-    assert "; warp tile: spread over the threads of the block" in step, step
+    assert "lane-strided" in step, step
+    assert sum("lane-strided, lane t" in line for line in device.splitlines()) == 1, device
     kernel = comment_above(device, "__global__")[0]
     assert "kernel: one thread block per iteration of j" in kernel, kernel
 

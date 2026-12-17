@@ -120,7 +120,7 @@ class DefaultSharedMemorySync(ppl.Pass):
         for map_exit, state in tb_map_exits.items():
             map_entry = state.entry_node(map_exit)
             writes_to_smem, race_cond_danger, has_tb_parent = self.tb_exits_analysis(map_entry, map_exit, state)
-            forced = map_exit.map.gpu_force_syncthreads
+            forced = map_exit.map.gpu_force_syncthreads or publishes_to_later_work(state, map_entry, map_exit)
             if has_tb_parent or not (writes_to_smem or forced) or followed_by_barrier(map_exit, state):
                 continue
             if race_cond_danger:
@@ -202,6 +202,33 @@ def is_memory_engine_write(edge: MultiConnectorEdge[dace.Memlet], state: SDFGSta
     return (
         MEMORY_ENGINE_BARRIER_INPUT_NAME in src.in_connectors or MEMORY_ENGINE_BARRIER_OUTPUT_NAME in src.out_connectors
     )
+
+
+def publishes_to_later_work(state: SDFGState, entry: MapEntry, exit_node: MapExit) -> bool:
+    """Whether the thread-block map writes data every thread of the block sees (global memory or an argument) that
+    later work in the same kernel may touch on other threads: work after it in its state, in a later state of a nested
+    SDFG, or the next execution of the map when a loop or sequential map inside the kernel reruns it. A loop around the
+    kernel relaunches it, which synchronizes on its own."""
+    sdfg = state.sdfg
+    if not any(
+        not edge.data.is_empty()
+        and (
+            not sdfg.arrays[edge.data.data].transient
+            or sdfg.arrays[edge.data.data].storage == dtypes.StorageType.GPU_Global
+        )
+        for edge in state.out_edges(exit_node)
+    ):
+        return False
+    for scope in helpers.get_parent_map_and_loop_scopes(sdfg, entry, state):
+        if isinstance(scope, MapEntry) and scope.map.schedule == dtypes.ScheduleType.GPU_Device:
+            break
+        if isinstance(scope, LoopRegion) or scope.map.schedule == dtypes.ScheduleType.Sequential:
+            return True
+    if state.entry_node(entry) is None:
+        # At the top of a nested SDFG in the kernel: later work is in other states
+        return True
+    # Access nodes and scope exits on the way out of the kernel are no work
+    return any(not isinstance(edge.dst, (AccessNode, MapExit)) for edge in state.dfs_edges(exit_node))
 
 
 def nested_in_threadblock_map(state: SDFGState, map_entry: MapEntry) -> bool:
