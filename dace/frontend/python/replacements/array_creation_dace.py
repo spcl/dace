@@ -4,6 +4,7 @@ Contains definitions of new data containers (arrays, locals, streams) as per DaC
 array creation functions for NumPy that reuse the same functionality.
 """
 
+import ast
 from copy import deepcopy as dcpy
 from numbers import Integral
 from typing import Any
@@ -77,9 +78,10 @@ def _define_local_scalar(
     dtype: dtypes.typeclass,
     storage: dtypes.StorageType = dtypes.StorageType.Default,
     lifetime: dtypes.AllocationLifetime = dtypes.AllocationLifetime.Scope,
+    node: ast.AST | None = None,
 ):
     """Defines a local scalar in a DaCe program."""
-    name = pv.get_target_name()
+    name = pv.get_target_name(node=node)
     name, desc = sdfg.add_scalar(name, dtype, transient=True, storage=storage, lifetime=lifetime, find_new_name=True)
     pv.variables[name] = name
     return name

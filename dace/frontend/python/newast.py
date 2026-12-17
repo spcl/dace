@@ -1655,13 +1655,17 @@ class ProgramVisitor(ExtNodeVisitor):
 
         return result
 
-    def get_target_name(self, output_index: int | None = None, default: str | None = None) -> str:
+    def get_target_name(
+        self, output_index: int | None = None, default: str | None = None, node: ast.AST | None = None
+    ) -> str:
         """:meth:`target_name_candidate`, unless that is a name no container may take (``max`` for ``a.max()``):
         then that name with ``_value`` appended."""
-        name = self.target_name_candidate(output_index, default)
+        name = self.target_name_candidate(output_index, default, node=node)
         return f"{name}_value" if name in FORBIDDEN_ARRAY_NAMES else name
 
-    def target_name_candidate(self, output_index: int | None = None, default: str | None = None) -> str:
+    def target_name_candidate(
+        self, output_index: int | None = None, default: str | None = None, node: ast.AST | None = None
+    ) -> str:
         """
         A heuristic that returns a human-readable name of the current assignment target or expression,
         in a way that is closest to the original Python code.
@@ -1675,20 +1679,23 @@ class ProgramVisitor(ExtNodeVisitor):
         :param default: A default name to return if no target can be determined. If not given, uses ``temp_data_name``.
         :return: A string representing the target name.
         """
-        if not self.current_ast_stack:
-            warnings.warn(
-                "get_target_name() called without a current AST node. Returning placeholder name.", UserWarning
-            )
+        if node is None:
+            node = self.current_ast_stack[-1] if self.current_ast_stack else None
+
+        if node is None:
             return default or self.sdfg.temp_data_name()
 
         output_index = output_index if output_index is not None else self.default_output_index
 
-        current_ast_node = self.current_ast_stack[-1]
+        current_ast_node = node
+
+        # Assignment-target detection only when the parse stack is available.
+        ast_stack = self.current_ast_stack
 
         # If the current AST node is a direct descendant of an assignment,
         # return the name of the left-hand side of the assignment.
-        if len(self.current_ast_stack) > 1 and isinstance(self.current_ast_stack[-2], ast.Assign):
-            target = self.current_ast_stack[-2].targets[0]
+        if len(ast_stack) > 1 and isinstance(ast_stack[-2], ast.Assign):
+            target = ast_stack[-2].targets[0]
             if isinstance(target, ast.Tuple) and len(target.elts) > output_index:
                 candidate = self._get_name_from_node(target.elts[output_index])
             elif isinstance(target, (ast.Name, ast.Subscript, ast.Attribute)):
