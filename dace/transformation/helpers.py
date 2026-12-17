@@ -989,11 +989,6 @@ def state_fission(
     assert boundary_nodes.isdisjoint(pure_first_nodes)
     assert set(boundary_nodes | pure_first_nodes) == set(first_nodes)
 
-    # Drops tokens that cross the split; the state order orders their endpoints.
-    crossing_tokens = {n for n in boundary_nodes if isinstance(n.desc(state), data.NonMaterial)}
-    boundary_nodes.difference_update(crossing_tokens)
-    first_nodes.difference_update(crossing_tokens)
-
     if len(first_nodes) == 1:
         warnings.warn(
             f"While splitting `{state.label}` the supplied `subgraph` leads to isolated nodes in the first state"
@@ -1015,16 +1010,10 @@ def state_fission(
     subgraph_to_copy = graph.SubgraphView(second_state, first_nodes)
     edges_to_copy = list(subgraph_to_copy.edges())
 
-    # Move nodes to the second state after adding; detaching releases nothing, tokens keep descriptors.
+    # Move nodes to the second state after adding; detaching releases nothing.
     first_state.add_nodes_from(first_nodes_map.values())
-    moved_tokens = [
-        n for n in pure_first_nodes if isinstance(n, nodes.AccessNode) and isinstance(n.desc(state), data.NonMaterial)
-    ]
-    for node in moved_tokens:
-        graph.OrderedMultiDiConnectorGraph.remove_node(second_state, node)
     for node in pure_first_nodes:
         second_state.detach_node(node)
-    second_state.remove_nodes_from(crossing_tokens)
 
     # Now recreate the edge structure in the first state based on the first state.
     for original_edge in edges_to_copy:
@@ -1200,6 +1189,9 @@ def isolate_nested_sdfg(
         for pnode in post_nodes.copy():
             for iedge in state.in_edges(pnode):
                 node: nodes.Node = iedge.src
+                # The state order runs every pre node first
+                if iedge.data.is_empty() and node in pre_nodes:
+                    continue
                 if (
                     node in pre_nodes
                     and not isinstance(node, nodes.AccessNode)
@@ -1299,15 +1291,6 @@ def isolate_nested_sdfg(
         for node in (n for n in replicated if n in state):
             for edge in list(state.in_edges(node)):
                 state.remove_edge(edge)
-    # Tokens whose writer and reader move to different states are ordered by the states.
-    for part in (pre_state, middle_state, post_state):
-        for token in [
-            n
-            for n in part.data_nodes()
-            if isinstance(n.desc(part), data.NonMaterial) and (part.in_degree(n) == 0 or part.out_degree(n) == 0)
-        ]:
-            part.detach_node(token)
-
     return (pre_state, middle_state, post_state)
 
 

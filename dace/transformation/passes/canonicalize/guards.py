@@ -1980,9 +1980,6 @@ def move_equal_map_guards(st: SDFGState, me: nodes.MapEntry, guards: list[nodes.
             if kept is not None:
                 skipped.add_edge(kept, None, out.dst, out.dst_conn, copy.deepcopy(out.data))
                 skipped.remove_edge(out)
-        # Token ordering leaves with the skipped guard.
-        for token in skipped.adjacent_tokens(ns):
-            skipped.detach_node(token)
         for e in list(skipped.in_edges(ns)) + list(skipped.out_edges(ns)):
             if e in skipped.edges():
                 skipped.remove_memlet_path(e)

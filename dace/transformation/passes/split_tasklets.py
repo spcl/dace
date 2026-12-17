@@ -15,7 +15,6 @@ import dace
 from dace import SDFG, properties, subsets, symbolic
 from dace import graphlib as nx
 from dace.libraries.tileops.ops import TYPECLASS_BY_NAME
-from dace.sdfg import utils as sdutil
 from dace.sdfg.nodes import CodeBlock
 from dace.sdfg.state import SymbolResolver
 from dace.sdfg.type_inference import infer_types
@@ -624,7 +623,7 @@ def plan_output(
 def output_edges(tasklet: dace.nodes.Tasklet, state: dace.SDFGState) -> dict[str, Any] | None:
     edges: dict[str, Any] = {}
     for edge in state.out_edges(tasklet):
-        if edge.src_conn is None and sdutil.is_ordering_memlet(state.sdfg, edge.data):
+        if edge.src_conn is None and edge.data.is_empty():
             continue
         if edge.src_conn in edges or edge.data.data is None:
             return None
@@ -745,9 +744,7 @@ def connect_inputs(
 ) -> None:
     in_edges = {edge.dst_conn: edge for edge in original_in_edges if edge.dst_conn is not None}
     for edge in original_in_edges:
-        # A token's order moves through restore_order: a token has one reader
-        token = isinstance(edge.src, dace.nodes.AccessNode) and isinstance(edge.src.desc(state), dace.data.NonMaterial)
-        if edge.dst_conn is None and not token:
+        if edge.dst_conn is None:
             state.add_edge(edge.src, edge.src_conn, split, None, dace.Memlet())
     for conn in plan.input_reads:
         edge = in_edges[conn]
@@ -788,7 +785,7 @@ def emit_output_split(tasklet: dace.nodes.Tasklet, state: dace.SDFGState, plans:
     original_in_edges = list(state.in_edges(tasklet))
     scope_entry = state.entry_node(tasklet)
     read_outputs = OrderedSet(name for plan in plans for name in plan.cross_reads)
-    # The split tasklets take over the data edges here and the order (empty edges and tokens) below
+    # The split tasklets take over the data edges here and the order (empty edges) below
     order = state.release_order(tasklet)
     produced: dict[str, dace.nodes.AccessNode] = {}
     emitted: list[dace.nodes.Tasklet] = []
@@ -1042,8 +1039,6 @@ class SplitTasklets(ppl.Pass):
                         continue
                     if ie.data.data is None:
                         continue
-                    if isinstance(g.sdfg.arrays[ie.data.data], dace.data.NonMaterial):
-                        continue
                     input_types.add(g.sdfg.arrays[ie.data.data].dtype)
 
                 # Collect symbolic types: every name the assignment reads or writes that is an SDFG symbol.
@@ -1122,7 +1117,6 @@ class SplitTasklets(ppl.Pass):
             assert isinstance(state, dace.SDFGState)
             assert isinstance(tasklet, dace.nodes.Tasklet)
             assert tasklet in state.nodes()
-            scope = state.scope_dict()
             tasklet_output_edges = state.out_edges(tasklet)
 
             tasklet_in_degree = state.in_degree(tasklet)
@@ -1211,13 +1205,8 @@ class SplitTasklets(ppl.Pass):
                     # but if we for example inside a map we need to add a dependency edge
                     if len(matched_in_conns) == 0 and tasklet_in_degree > 0:
                         for ie in tasklet_in_edges:
-                            if not ie.data.is_empty() and not isinstance(
-                                state.sdfg.arrays.get(ie.data.data), dace.data.NonMaterial
-                            ):
-                                if isinstance(ie.src, dace.nodes.CodeNode) and scope[ie.src] == scope[tasklet]:
-                                    state.add_dependency(ie.src, t)
-                                else:
-                                    state.add_edge(ie.src, None, t, None, dace.memlet.Memlet())
+                            if not ie.data.is_empty():
+                                state.add_edge(ie.src, None, t, None, dace.memlet.Memlet())
                 else:
                     # Input comes from transient accesses (each unique and needs to be added to the SDFG)
                     # or from the unused in edges

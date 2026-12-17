@@ -25,7 +25,7 @@ def test_a_dead_token_after_a_nested_sdfg_leaves_its_connectors_alone():
     state.add_edge(nested, "out", state.add_write("A"), None, dace.Memlet("A[0:4]"))
     dead = state.add_tasklet("dead", {}, {"o"}, "o = 2.0")
     state.add_edge(dead, "o", state.add_write("t"), None, dace.Memlet("t[0]"))
-    state.add_dependency(nested, dead)
+    state.add_order(nested, dead)
 
     Pipeline([DeadDataflowElimination()]).apply_pass(sdfg, {})
     assert dead not in state.nodes()
@@ -47,22 +47,17 @@ def test_a_dead_reader_ordered_before_a_live_writer_goes_with_its_order():
     state.add_memlet_path(state.add_read("A"), entry, dead, dst_conn="__in_a", memlet=dace.Memlet("A[i]"))
     state.add_memlet_path(state.add_read("B"), entry, dead, dst_conn="__in_b", memlet=dace.Memlet("B[i]"))
     state.add_edge(dead, "__out", state.add_access("zrat"), None, dace.Memlet("zrat[0]"))
-    # The reset hangs off the map entry by the token alone, as in CloudSC
+    # The reset hangs off the map entry by the order alone, as in CloudSC
     exit_.add_in_connector("IN_A")
     exit_.add_out_connector("OUT_A")
     state.add_edge(reset, "__out", exit_, "IN_A", dace.Memlet("A[i]"))
     state.add_edge(exit_, "OUT_A", state.add_write("A"), None, dace.Memlet("A[0:8]"))
-    # Wired by hand: ``add_dependency`` reads the scopes, which the reset joins through this very token
-    sdfg.add_datadesc("__dep_0", dace.data.Token())
-    token = state.add_access("__dep_0")
-    state.add_edge(dead, None, token, None, dace.Memlet("__dep_0[0]"))
-    state.add_edge(token, None, reset, None, dace.Memlet("__dep_0[0]"))
+    state.add_nedge(dead, reset, dace.Memlet())
     sdfg.validate()
 
     Pipeline([DeadDataflowElimination()]).apply_pass(sdfg, {})
 
     assert dead not in state.nodes()
-    assert [n.data for n in state.data_nodes() if n.data.startswith("__dep_")] == []
     assert reset in state.nodes()
     sdfg.validate()
     a = np.arange(8, dtype=np.float64)

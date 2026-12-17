@@ -55,11 +55,6 @@ def loop_local_names(loop: LoopRegion, sdfg: SDFG) -> OrderedSet:
     for state in body:
         for node in state.data_nodes():
             desc = sdfg.arrays[node.data]
-            if isinstance(desc, data.NonMaterial):
-                # A token carries no value, only one ordering pair: every copy needs its own (validation refuses a
-                # reused token, and LoopToMap reads a shared one as a store to one element).
-                names.add(node.data)
-                continue
             if isinstance(desc, data.View) or desc.transient:
                 names.add(node.data)
             if not isinstance(desc, data.View) and (

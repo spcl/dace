@@ -389,11 +389,6 @@ def lower_and_generate_code(sdfg: SDFG, validate: bool) -> list[CodeObject]:
     # of this SDFG, and the failure it causes is a silent wrong number much later.
     warn_if_cxx_miscompiles_inline_selects()
 
-    # The form loading gives an order between two code nodes of one scope, so the program emitted and the program
-    # saved are the ones a reload yields
-    for state in sdfg.states():
-        state.tokenize_code_orders()
-
     if validate:
         sdfg.validate()
 
@@ -602,15 +597,6 @@ def lower_and_generate_code(sdfg: SDFG, validate: bool) -> list[CodeObject]:
             "CPU generator cannot bind. Select compiler.cpu.implementation 'experimental_readable', or "
             "compiler.cuda.implementation 'legacy'."
         )
-    # The legacy CPU generator is main's and emits every container, ordering tokens included
-    if not common.readable_cpu():
-        for nested in sdfg.all_sdfgs_recursive():
-            tokens = [name for name, desc in nested.arrays.items() if isinstance(desc, data.NonMaterial)]
-            if tokens:
-                raise exc.CodegenError(
-                    f"SDFG '{nested.name}' orders through the non-material containers {tokens}, which the legacy CPU "
-                    "generator cannot emit. Select compiler.cpu.implementation 'experimental_readable'."
-                )
 
     # Instantiate CPU first (as it is used by the other code generators)
     # TODO: Refactor the parts used by other code generators out of CPU

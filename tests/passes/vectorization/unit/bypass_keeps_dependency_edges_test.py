@@ -95,7 +95,7 @@ def test_a_token_pair_is_an_ordering_edge_not_data():
     written = state.add_write("A")
     state.add_edge(first, "o", written, None, dace.Memlet("A[0]"))
     state.add_edge(second, "o", state.add_write("B"), None, dace.Memlet("B[0]"))
-    token = state.add_dependency(first, second)
+    token = state.add_order(first, second)
 
     assert [e.dst.data for e in data_out_edges(state, first)] == ["A"]
     assert list(data_in_edges(state, second)) == []

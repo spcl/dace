@@ -695,8 +695,8 @@ def test_a_guard_bound_to_a_parsed_conjunction_substitutes():
 
 
 # Reproducer: cloudsc_monolith_structure_test, TypeError '<' between str and None in nonnegative_containers (CI 12-12)
-def test_a_token_ordering_a_nested_sdfg_is_no_container_to_prove():
-    """A token out of a nested SDFG has no connector; taken as a store it put ``None`` among the names."""
+def test_an_order_out_of_a_nested_sdfg_is_no_container_to_prove():
+    """An ordering edge out of a nested SDFG has no connector; taken as a store it put ``None`` among the names."""
     inner = dace.SDFG("token_inner")
     inner.add_array("o", [1], dace.float64)
     body = inner.add_state()
@@ -709,8 +709,7 @@ def test_a_token_ordering_a_nested_sdfg_is_no_container_to_prove():
     state.add_edge(nested, "o", state.add_write("o"), None, dace.Memlet("o[0]"))
     after = state.add_tasklet("after", {}, {"y"}, "y = 2.0")
     state.add_edge(after, "y", state.add_write("p"), None, dace.Memlet("p[0]"))
-    token = state.add_dependency(nested, after)
-    assert token.data in sdfg.arrays
+    state.add_order(nested, after)
     assert array_facts.nonnegative_containers(sdfg) == {"o"}
 
 

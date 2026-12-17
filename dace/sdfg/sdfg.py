@@ -1117,9 +1117,6 @@ class SDFG(ControlFlowRegion):
         ret._symbol_repo = SymbolRepo.from_json(repo_json, ret, context)
         ret.reset_cfg_list()
 
-        for state in ret.states():
-            state.tokenize_code_orders()
-
         if "source_files" in json_obj:  # This will only happen on the root SDFG, once deserialization is complete
             ret.rematerialize_debuginfo_files(json_obj["source_files"])
 

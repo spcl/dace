@@ -66,7 +66,7 @@ def test_an_empty_memlet_between_two_tasklets_carries_no_connector():
     state.add_edge(tmp, None, consumer, "inp", dace.Memlet("tmp[0]"))
     state.add_edge(consumer, "out", state.add_write("B"), None, dace.Memlet("B[0]"))
     after = state.add_tasklet("after", {}, {}, "")
-    state.add_dependency(consumer, after)
+    state.add_order(consumer, after)
     sdfg.validate()
 
     after.add_in_connector("inp")

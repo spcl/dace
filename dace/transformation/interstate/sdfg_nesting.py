@@ -1044,13 +1044,12 @@ class InlineSDFG(transformation.SingleStateTransformation):
 
         # If source/sink node is not connected to a source/destination access
         # node, and the nested SDFG is in a scope, connect to scope with empty
-        # memlets. A token anchors no node in a scope, so a code node with only tokens on a side counts as unconnected.
+        # memlets.
         if nsdfg_scope_entry is not None:
             for node in subgraph.nodes():
-                tokens = state.adjacent_tokens(node)
-                if all(e.src in tokens for e in state.in_edges(node)):
+                if state.in_degree(node) == 0:
                     state.add_edge(nsdfg_scope_entry, None, node, None, Memlet())
-                if all(e.dst in tokens for e in state.out_edges(node)):
+                if state.out_degree(node) == 0:
                     state.add_edge(node, None, nsdfg_scope_exit, None, Memlet())
 
         # Replace nested SDFG parents with new SDFG
@@ -1163,8 +1162,6 @@ class InlineSDFG(transformation.SingleStateTransformation):
         for dnode in state.data_nodes():
             if state.degree(dnode) == 0 and dnode not in isolated_nodes:
                 state.remove_node(dnode)
-        # The ordering tasklets standing in for boundary nodes can now meet another code node of one scope
-        state.tokenize_code_orders()
 
     @staticmethod
     def _order_carriers(nstate: SDFGState, connectors: set[str]) -> list[nodes.AccessNode]:

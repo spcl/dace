@@ -904,9 +904,8 @@ class DataflowGraphView(BlockGraphView, abc.ABC):
             subgraph_read_set = collections.defaultdict(list)  # read and write set of this subgraph.
             subgraph_write_set = collections.defaultdict(list)
             for n in utils.dfs_topological_sort(subgraph, sources=subgraph.source_nodes()):
-                if not isinstance(n, nd.AccessNode) or isinstance(n.desc(self.sdfg), dt.NonMaterial):
-                    # Read and writes can only be done through access nodes, so ignore every other node. A
-                    #  non-materialized access node (a token) only orders code nodes and carries no data.
+                if not isinstance(n, nd.AccessNode):
+                    # Read and writes can only be done through access nodes, so ignore every other node.
                     continue
 
                 # Get a list of all incoming (writes) and outgoing (reads) edges of the
@@ -1600,32 +1599,6 @@ def enclosing_region_symbols(state, base: dict[str, dtypes.typeclass]) -> dict[s
     return symbols
 
 
-def validate_node_splicing(state: "SDFGState", node: nd.Node) -> None:
-    """Checks that a node can be bypassed without reconstructing material dataflow.
-
-    :param state: Dataflow state containing the node.
-    :param node: Candidate node to bypass.
-    :raises NodeNotFoundError: If the node is not in ``state``.
-    :raises ValueError: If the node is a scope entry/exit or has a self-loop.
-    :raises NotImplementedError: If an incident memlet carries material data.
-    """
-    if node not in state.nodes():
-        raise NodeNotFoundError(node)
-
-    incident_edges = list(state.in_edges(node)) + list(state.out_edges(node))
-    if isinstance(node, (nd.EntryNode, nd.ExitNode)):
-        raise ValueError(f"Cannot splice scope entry/exit node '{node}'")
-    if any(edge.src is node and edge.dst is node for edge in incident_edges):
-        raise ValueError(f"Cannot splice node '{node}' with a self-loop")
-
-    for edge in incident_edges:
-        memlet = edge.data
-        if memlet is not None and not memlet.is_empty():
-            descriptor = state.sdfg.arrays.get(memlet.data)
-            if not isinstance(descriptor, dt.NonMaterial):
-                raise NotImplementedError(f"Cannot splice node '{node}' with real-data or unsupported memlets")
-
-
 @make_properties
 class SDFGState(OrderedMultiDiConnectorGraph[nd.Node, mm.Memlet], ControlFlowBlock, DataflowGraphView):
     """An acyclic dataflow multigraph in an SDFG, corresponding to a
@@ -1736,84 +1709,25 @@ class SDFGState(OrderedMultiDiConnectorGraph[nd.Node, mm.Memlet], ControlFlowBlo
     def remove_node(self, node):
         """Remove ``node`` and its edges, keeping the order it carried between live nodes (:meth:`keep_order_through`)."""
         if node in self._nodes and self.in_degree(node) and self.out_degree(node):
-            self.keep_order_through([node, *self.adjacent_tokens(node)])
+            self.keep_order_through([node])
         self.detach_node(node)
 
     def remove_nodes_from(self, node_list):
         removed = [node for node in node_list if node in self._nodes]
-        self.keep_order_through(list(dict.fromkeys(t for n in removed for t in (n, *self.adjacent_tokens(n)))))
+        self.keep_order_through(removed)
         for node in removed:
             self.detach_node(node)
 
-    def adjacent_tokens(self, node: nd.Node) -> list[nd.AccessNode]:
-        """Returns the token access nodes ``node`` writes or reads. Empty for a non-code node."""
-        # A detached state (a deepcopy) has no descriptors to tell a token by
-        if not isinstance(node, nd.CodeNode) or self.sdfg is None:
-            return []
-        neighbors = [e.dst for e in self.out_edges(node)] + [e.src for e in self.in_edges(node)]
-        return list(
-            dict.fromkeys(
-                n
-                for n in neighbors
-                if isinstance(n, nd.AccessNode) and isinstance(self.sdfg.arrays.get(n.data), dt.NonMaterial)
-            )
-        )
-
-    def tokenize_code_orders(self) -> None:
-        """Replaces each empty edge between two code nodes of one scope with a token pair, the form such an order
-        takes; loading an SDFG does the same, so a state left with the edge would not save back to the same file. An
-        edge stays empty where its node, inside a scope, would keep no edge but tokens."""
-        scope = self.scope_dict()
-        orders = [
-            edge
-            for edge in self.edges()
-            if edge.data.is_empty()
-            and isinstance(edge.src, nd.CodeNode)
-            and isinstance(edge.dst, nd.CodeNode)
-            and edge.src is not edge.dst
-            and scope[edge.src] == scope[edge.dst]
-        ]
-        candidates = set(orders)
-
-        def anchored(node: nd.Node) -> bool:
-            # Validation needs a node inside a scope to keep one edge that is not a token's
-            tokens = self.adjacent_tokens(node)
-            return scope[node] is None or any(
-                e not in candidates and e.src not in tokens and e.dst not in tokens for e in self.all_edges(node)
-            )
-
-        for edge in orders:
-            if anchored(edge.src) and anchored(edge.dst):
-                self.add_dependency(edge.src, edge.dst)
-                self.remove_edge(edge)
-
     def add_order(self, src: nd.Node, dst: nd.Node) -> None:
-        """Orders ``src`` before ``dst``: a token pair between two code nodes of one scope, an empty edge otherwise."""
-        if isinstance(src, nd.CodeNode) and isinstance(dst, nd.CodeNode):
-            scope = self.scope_dict()
-            if scope[src] == scope[dst]:
-                self.add_dependency(src, dst)
-                return
+        """Orders ``src`` before ``dst`` by an empty edge."""
         self.add_nedge(src, dst, mm.Memlet())
 
     def ordering_neighbors(self, node: nd.Node) -> tuple[list[nd.Node], list[nd.Node]]:
-        """The nodes ordered before and after ``node`` by ordering edges alone: empty memlets, and tokens, resolved to
-        the code node on the token's other side. A node that replaces ``node`` takes this order over through
-        :meth:`carry_order`."""
-        before: dict[nd.Node, None] = {}
-        after: dict[nd.Node, None] = {}
-        tokens = self.adjacent_tokens(node)
-        for edge in self.in_edges(node):
-            if edge.src in tokens:
-                before.update((e.src, None) for e in self.in_edges(edge.src))
-            elif edge.data.is_empty():
-                before[edge.src] = None
-        for edge in self.out_edges(node):
-            if edge.dst in tokens:
-                after.update((e.dst, None) for e in self.out_edges(edge.dst))
-            elif edge.data.is_empty():
-                after[edge.dst] = None
-        return list(before), list(after)
+        """The nodes ordered before and after ``node`` by empty edges alone. A node that replaces ``node`` takes this
+        order over through :meth:`carry_order`."""
+        before = list(dict.fromkeys(e.src for e in self.in_edges(node) if e.data.is_empty()))
+        after = list(dict.fromkeys(e.dst for e in self.out_edges(node) if e.data.is_empty()))
+        return before, after
 
     def carry_order(
         self,
@@ -1833,15 +1747,9 @@ class SDFGState(OrderedMultiDiConnectorGraph[nd.Node, mm.Memlet], ControlFlowBlo
         self, node: nd.Node
     ) -> tuple[list[tuple[nd.Node, nd.Node, mm.Memlet]], list[nd.Node], list[nd.Node]]:
         """Takes ``node`` out (:meth:`release_node`) and returns the order it carried, for :meth:`restore_order`: its
-        ordering edges (empty memlets and token edges; the tokens stay in the state) and its
-        :meth:`ordering_neighbors`."""
+        empty edges and its :meth:`ordering_neighbors`."""
         before, after = self.ordering_neighbors(node)
-        tokens = self.adjacent_tokens(node)
-        edges = [
-            (e.src, e.dst, e.data)
-            for e in self.all_edges(node)
-            if e.data.is_empty() or e.src in tokens or e.dst in tokens
-        ]
+        edges = [(e.src, e.dst, e.data) for e in self.all_edges(node) if e.data.is_empty()]
         self.release_node(node)
         return edges, before, after
 
@@ -1852,25 +1760,27 @@ class SDFGState(OrderedMultiDiConnectorGraph[nd.Node, mm.Memlet], ControlFlowBlo
         firsts: Sequence[nd.Node],
         lasts: Sequence[nd.Node],
     ) -> None:
-        """Gives the order :meth:`release_order` took from ``node`` to its replacements: its ordering edges, tokens
-        included, move to ``firsts[0]`` and ``lasts[0]``, and the other replacements are ordered against the same
-        neighbors (:meth:`carry_order`)."""
+        """Gives the order :meth:`release_order` took from ``node`` to its replacements: its empty edges move to
+        ``firsts[0]`` and ``lasts[0]``, and the other replacements are ordered against the same neighbors
+        (:meth:`carry_order`)."""
         edges, before, after = order
         for src, dst, memlet in edges:
             src, dst = (src, firsts[0]) if dst is node else (lasts[0], dst)
             # An empty edge the replacement already took with its data edges stays single
-            if not (memlet.is_empty() and self.edges_between(src, dst)):
+            if not self.edges_between(src, dst):
                 self.add_edge(src, None, dst, None, memlet)
         self.carry_order(before, after, firsts[1:], lasts[1:])
 
     def keep_order_through(self, removed: Sequence[nd.Node]) -> None:
         """Before ``removed`` leave the state: order each live node before the live nodes it reached only through
-        them, by empty edges (one predecessor or successor) or through one empty ``order_hub`` tasklet. Skips
-        predecessors that are access nodes nothing live writes, successors that are access nodes nothing live reads, pairs
-        another path already orders, and pairs that would cross a scope boundary.
+        them, by empty edges (one predecessor or successor) or through one empty ``order_hub`` tasklet. Skips pairs
+        with no conflict (:meth:`order_needed`), predecessors that are access nodes nothing live writes, successors
+        that are access nodes nothing live reads, pairs another path already orders, and pairs that would cross a
+        scope boundary.
         """
         gone = set(removed)
         reached: dict[nd.Node, OrderedSet] = {}
+        touched: dict[nd.Node, tuple[set[str], set[str]] | None] = {}
         for dead in removed:
             for edge in self.in_edges(dead):
                 src = edge.src
@@ -1890,6 +1800,7 @@ class SDFGState(OrderedMultiDiConnectorGraph[nd.Node, mm.Memlet], ControlFlowBlo
                         elif level == 0 and e.dst is not src and not self.unordered_access(e.dst, gone, incoming=False):
                             found.add(e.dst)
                 found = self.not_reached_without(src, found, gone)
+                found = OrderedSet(dst for dst in found if self.order_needed(src, dst, touched))
                 if found:
                     reached[src] = found
         groups: dict[tuple, list[nd.Node]] = {}
@@ -1906,6 +1817,41 @@ class SDFGState(OrderedMultiDiConnectorGraph[nd.Node, mm.Memlet], ControlFlowBlo
                 self.add_nedge(src, hub, mm.Memlet())
             for dst in found:
                 self.add_nedge(hub, dst, mm.Memlet())
+
+    def order_needed(
+        self, first: nd.Node, second: nd.Node, touched: dict[nd.Node, tuple[set[str], set[str]] | None]
+    ) -> bool:
+        """Whether ``second`` must stay after ``first`` once the nodes between them leave: one writes data the other
+        touches, or either may do more than its edges show (side effects, scope and library nodes, views, aliasing
+        data). ``touched`` caches :meth:`touched_data` per node."""
+        for node in (first, second):
+            if node not in touched:
+                touched[node] = self.touched_data(node)
+        if touched[first] is None or touched[second] is None:
+            return True
+        reads1, writes1 = touched[first]
+        reads2, writes2 = touched[second]
+        return bool(writes1 & (reads2 | writes2) or writes2 & reads1)
+
+    def touched_data(self, node: nd.Node) -> tuple[set[str], set[str]] | None:
+        """The data ``node`` reads and writes through its edges, or None where its edges do not tell all it does."""
+        # A detached state (a deepcopy) has no descriptors to tell views and aliasing data by
+        if self.sdfg is None:
+            return None
+        if isinstance(node, nd.AccessNode):
+            names = {node.data}
+        elif isinstance(node, (nd.Tasklet, nd.NestedSDFG)) and not node.has_side_effects(self.sdfg):
+            reads = {e.data.data for e in self.in_edges(node) if not e.data.is_empty()}
+            writes = {e.data.data for e in self.out_edges(node) if not e.data.is_empty()}
+            names = reads | writes
+        else:
+            return None
+        descs = [self.sdfg.arrays.get(name) for name in names]
+        if any(desc is None or isinstance(desc, dt.View) or desc.may_alias for desc in descs):
+            return None
+        if isinstance(node, nd.AccessNode):
+            return names, names
+        return reads, writes
 
     def unordered_access(self, node: nd.Node, gone: set, incoming: bool) -> bool:
         """Whether ``node`` is an access node that, once ``gone`` leaves, nothing writes (``incoming``) or reads."""
@@ -1930,24 +1876,9 @@ class SDFGState(OrderedMultiDiConnectorGraph[nd.Node, mm.Memlet], ControlFlowBlo
         return left
 
     def detach_node(self, node):
-        """Removes ``node``, its edges and its adjacent tokens, without keeping the order it carried (see
-        :meth:`remove_node`). Removes the descriptor of a removed token with its last access: copies of a state (loop
-        fission, unrolling) share token names."""
-        if node not in self._nodes:
-            return
-        for token in self.adjacent_tokens(node):
-            self.detach_node(token)
-        self.release_node(node)
-        if (
-            self.sdfg is not None
-            and isinstance(node, nd.AccessNode)
-            and isinstance(self.sdfg.arrays.get(node.data), dt.NonMaterial)
-        ):
-            name = node.data
-            if not any(
-                isinstance(n, nd.AccessNode) and n.data == name for st in self.sdfg.states() for n in st.nodes()
-            ):
-                self.sdfg.remove_data(name, validate=False)
+        """Removes ``node`` and its edges without keeping the order it carried (see :meth:`remove_node`)."""
+        if node in self._nodes:
+            self.release_node(node)
 
     def release_node(self, node: nd.Node) -> None:
         """Takes ``node`` and its edges out of the graph and the region tree, and nothing else: its descriptor stays."""
@@ -1960,8 +1891,8 @@ class SDFGState(OrderedMultiDiConnectorGraph[nd.Node, mm.Memlet], ControlFlowBlo
         unregister_regions(self, node, released)
 
     def move_contents_to(self, target: "SDFGState") -> None:
-        """Moves every node and edge of this state into ``target`` of the same SDFG. A move removes nothing: tokens
-        keep their descriptors, and no ordering is added (as :meth:`remove_node` adds for a removed node)."""
+        """Moves every node and edge of this state into ``target`` of the same SDFG. A move removes nothing: no
+        ordering is added (as :meth:`remove_node` adds for a removed node)."""
         edges = [(e.src, e.src_conn, e.dst, e.dst_conn, e.data) for e in self.edges()]
         moved = list(self.nodes())
         for node in moved:
@@ -1970,106 +1901,6 @@ class SDFGState(OrderedMultiDiConnectorGraph[nd.Node, mm.Memlet], ControlFlowBlo
             target.add_node(node)
         for edge in edges:
             target.add_edge(*edge)
-
-    def splice_node(self, node: nd.Node) -> None:
-        """Bypasses a node with only structural memlets or non-material token reads/writes.
-
-        Semantic code-to-code ordering is recreated as token pairs; scope ordering remains structural.
-
-        :param node: Node to bypass and remove.
-        :raises NodeNotFoundError: If the node is not in the state.
-        :raises ValueError: If the node has a self-loop or is a scope entry/exit node.
-        :raises NotImplementedError: If incident edges carry material data or cannot form local token pairs.
-        """
-        validate_node_splicing(self, node)
-        in_edges = list(self.in_edges(node))
-        out_edges = list(self.out_edges(node))
-
-        def is_token(candidate: nd.Node) -> bool:
-            return isinstance(candidate, nd.AccessNode) and isinstance(
-                self.sdfg.arrays.get(candidate.data), dt.NonMaterial
-            )
-
-        token_nodes = {node: None} if is_token(node) else {}
-        if isinstance(node, nd.CodeNode):
-            for edge in in_edges + out_edges:
-                other = edge.src if edge.dst is node else edge.dst
-                if is_token(other):
-                    token_nodes[other] = None
-        for token in token_nodes:
-            if len(self.in_edges(token)) != 1 or len(self.out_edges(token)) != 1:
-                raise NotImplementedError(f"Cannot splice malformed token '{token}'")
-
-        def source(incoming):
-            if incoming.src not in token_nodes:
-                return incoming.src, incoming.src_conn
-            return self.in_edges(incoming.src)[0].src, None
-
-        def target(outgoing):
-            if outgoing.dst not in token_nodes:
-                return outgoing.dst, outgoing.dst_conn
-            return self.out_edges(outgoing.dst)[0].dst, None
-
-        def path_exists(src: nd.Node, dst: nd.Node) -> bool:
-            if src is dst:
-                return True
-            visited = {}
-            stack = [src]
-            while stack:
-                current = stack.pop()
-                if current is node or current in visited:
-                    continue
-                if current is dst:
-                    return True
-                visited[current] = None
-                stack.extend(edge.dst for edge in self.out_edges(current))
-            return False
-
-        unique_candidates = {}
-        for incoming in in_edges:
-            for outgoing in out_edges:
-                src, src_conn = source(incoming)
-                dst, dst_conn = target(outgoing)
-                unique_candidates[src, src_conn, dst, dst_conn] = None
-        candidates = [
-            (src, src_conn, dst, dst_conn)
-            for src, src_conn, dst, dst_conn in unique_candidates
-            if not path_exists(src, dst)
-        ]
-
-        scope_caches = (
-            self._scope_dict_toparent_cached,
-            self._scope_dict_tochildren_cached,
-            self._scope_tree_cached,
-            self._scope_leaves_cached,
-        )
-        added_tokens = []
-        original_edge_ids = dict.fromkeys(id(edge) for edge in self.edges())
-        scope = self.scope_dict()
-        try:
-            for src, src_conn, dst, dst_conn in candidates:
-                if isinstance(src, nd.CodeNode) and isinstance(dst, nd.CodeNode) and scope[src] == scope[dst]:
-                    added_tokens.append(self.add_dependency(src, dst))
-                else:
-                    self.add_edge(src, src_conn, dst, dst_conn, mm.Memlet())
-        except Exception:
-            for token in reversed(added_tokens):
-                self.detach_node(token)
-            for edge in reversed(self.edges()):
-                if id(edge) not in original_edge_ids and edge.dst not in added_tokens:
-                    self.remove_edge(edge)
-            (
-                self._scope_dict_toparent_cached,
-                self._scope_dict_tochildren_cached,
-                self._scope_tree_cached,
-                self._scope_leaves_cached,
-            ) = scope_caches
-            raise
-
-        for token in token_nodes:
-            if token is not node:
-                self.detach_node(token)
-        self.detach_node(node)
 
     def add_edge(self, u, u_connector, v, v_connector, memlet):
         if not isinstance(u, nd.Node):
@@ -2440,37 +2271,6 @@ class SDFGState(OrderedMultiDiConnectorGraph[nd.Node, mm.Memlet], ControlFlowBlo
         node = nd.AccessNode(array_or_stream_name, debuginfo=debuginfo)
         self.add_node(node)
         return node
-
-    def add_dependency(self, src: nd.CodeNode, dst: nd.CodeNode) -> nd.AccessNode:
-        """Orders two code nodes through a fresh non-material token pair.
-
-        The token has one incoming write from ``src`` and one outgoing read by ``dst``. Both endpoints must belong to
-        this state and the same dataflow scope.
-
-        :param src: Code node that must execute first.
-        :param dst: Code node that must execute second.
-        :return: The fresh access node for the ordering token.
-        :raises ValueError: If the endpoints belong to different dataflow scopes.
-        """
-        scope = self.scope_dict()
-        if scope[src] != scope[dst]:
-            raise ValueError("Dependency tokens cannot cross scope boundaries")
-
-        index = 0
-        while not self.sdfg.is_name_free(token_name := f"__dep_{index}"):
-            index += 1
-        token = None
-        try:
-            self.sdfg.add_datadesc(token_name, dt.Token())
-            token = self.add_access(token_name)
-            self.add_edge(src, None, token, None, mm.Memlet(data=token_name, subset=sbs.Range([(0, 0, 1)]), volume=1))
-            self.add_edge(token, None, dst, None, mm.Memlet(data=token_name, subset=sbs.Range([(0, 0, 1)]), volume=1))
-        except Exception:
-            if token is not None:
-                self.detach_node(token)
-            self.sdfg.remove_data(token_name, validate=False)
-            raise
-        return token
 
     def add_tasklet(
         self,

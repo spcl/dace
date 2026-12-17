@@ -665,23 +665,23 @@ def make_ordering_sdfg(expression: str):
     tasklet = state.add_tasklet("ordered", {"inp": None}, {"out": None}, expression)
     state.add_edge(input_access, None, tasklet, "inp", dace.Memlet("input[0]"))
     state.add_edge(tasklet, "out", output_access, None, dace.Memlet("output[0]"))
-    before_token = state.add_dependency(before, tasklet)
-    after_token = state.add_dependency(tasklet, after)
+    state.add_order(before, tasklet)
+    state.add_order(tasklet, after)
     sdfg.validate()
-    return sdfg, state, input_access, output_access, before, after, before_token, after_token
+    return sdfg, state, input_access, output_access, before, after
 
 
 @pytest.mark.parametrize(
     ("expression", "input_tasklet_index", "expected_empty_input_sources"),
     [
-        ("out = inp + 1.0 + 2.0", 0, []),
-        ("out = dace.float64(S) + inp", 1, ["input"]),
+        ("out = inp + 1.0 + 2.0", 0, ["before"]),
+        ("out = dace.float64(S) + inp", 1, ["before", "input"]),
     ],
 )
 def test_ordering_edges_survive_alongside_data_connections(
     expression: str, input_tasklet_index: int, expected_empty_input_sources: list[str]
 ):
-    sdfg, state, input_access, output_access, before, after, before_token, after_token = make_ordering_sdfg(expression)
+    sdfg, state, input_access, output_access, before, after = make_ordering_sdfg(expression)
 
     SplitTasklets().apply_pass(sdfg, {})
     sdfg.validate()
@@ -697,12 +697,8 @@ def test_ordering_edges_survive_alongside_data_connections(
         if edge.data.is_empty()
     )
     assert empty_input_sources == expected_empty_input_sources
-    assert before_token in state.nodes()
-    assert state.in_edges(before_token)[0].src is before
-    assert state.out_edges(before_token)[0].dst is first
-    assert after_token in state.nodes()
-    assert state.in_edges(after_token)[0].src is last
-    assert state.out_edges(after_token)[0].dst is after
+    assert state.edges_between(before, first)
+    assert state.edges_between(last, after)
 
     input_edges = [
         edge

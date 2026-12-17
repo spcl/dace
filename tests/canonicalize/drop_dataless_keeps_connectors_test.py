@@ -25,7 +25,7 @@ def producer_chain_with_dead_tail() -> tuple[dace.SDFG, dace.SDFGState]:
     state.add_edge(second, "y", dead, None, dace.Memlet("dead[0]"))
     state.add_edge(a, None, last, "x", dace.Memlet("a[0]"))
     state.add_edge(last, "y", o, None, dace.Memlet("o[0]"))
-    state.add_dependency(first, last)
+    state.add_order(first, last)
     sdfg.validate()
     return sdfg, state
 

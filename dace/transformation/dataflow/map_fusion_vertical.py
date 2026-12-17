@@ -293,8 +293,6 @@ class MapFusionVertical(transformation.SingleStateTransformation):
         first_map_entry: nodes.MapEntry = scope[first_map_exit]
         if not isinstance(first_map_entry, nodes.MapEntry):
             return False
-        if isinstance(self.array.desc(sdfg), dace.data.NonMaterial):
-            return False
 
         # Structural check first (cheap refusal); it returns the parameter-renaming map or None.
         param_repl = mfhelper.can_topologically_be_fused(

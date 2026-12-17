@@ -1493,13 +1493,6 @@ def lifted_copy_orders_before(sdfg: dace.SDFG, tasklet_label: str) -> bool:
         for edge in state.in_edges(target):
             if isinstance(edge.src, CopyLibraryNode) and edge.data.is_empty():
                 return True
-            if not isinstance(edge.src, nodes.AccessNode) or not isinstance(
-                sdfg.arrays[edge.src.data], dace.data.Token
-            ):
-                continue
-            incoming = state.in_edges(edge.src)
-            if len(incoming) == 1 and isinstance(incoming[0].src, CopyLibraryNode):
-                return True
     return False
 
 

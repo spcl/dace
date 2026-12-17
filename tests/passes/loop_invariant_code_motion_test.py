@@ -1637,7 +1637,7 @@ def test_an_ordering_tasklet_writing_a_token_stays_in_the_loop():
     store = body.add_tasklet("store", {"x"}, {"y"}, "y = x")
     body.add_edge(body.add_read("d"), None, store, "x", mm.Memlet("d[i]"))
     body.add_edge(store, "y", body.add_write("outp"), None, mm.Memlet("outp[i]"))
-    body.add_dependency(order, store)
+    body.add_order(order, store)
     sdfg.validate()
 
     LoopInvariantCodeMotion().apply_pass(sdfg, {})

@@ -32,7 +32,7 @@ def species_loop_in_cell_loop() -> tuple[dace.SDFG, LoopRegion, LoopRegion]:
     second = state.add_tasklet("second", {}, {"o"}, "o = 2.0")
     state.add_edge(first, "o", state.add_write("A"), None, dace.Memlet("A[i, k]"))
     state.add_edge(second, "o", state.add_write("B"), None, dace.Memlet("B[i, k]"))
-    state.add_dependency(first, second)
+    state.add_order(first, second)
     sdfg.validate()
     return sdfg, cells, species
 
@@ -44,15 +44,6 @@ def tokens(sdfg: dace.SDFG) -> list[str]:
         for node in state.data_nodes()
         if isinstance(sdfg.arrays[node.data], data.NonMaterial)
     ]
-
-
-def test_unrolled_copies_own_their_tokens():
-    # Reproducer: every unrolled copy shared the body's token, which validation refuses
-    sdfg, _, species = species_loop_in_cell_loop()
-    LoopUnroll.apply_to(sdfg, loop=species)
-    names = tokens(sdfg)
-    assert len(names) == 3 and len(set(names)) == 3
-    sdfg.validate()
 
 
 def test_enclosing_loop_parallelizes_after_unroll():

@@ -1539,10 +1539,6 @@ class OffloadToAccelerator(ppl.Pass):
                     if isinstance(edge.src, nodes.AccessNode):
                         return get_data_used_by_incoming_access_nodes(sdfg, state, edge.src)
 
-            elif isinstance(sdfg.arrays.get(data_name), data.NonMaterial):
-                # An ordering token holds no data: nothing to place, nothing to copy
-                return OrderedSet()
-
             elif is_stream(data_name, sdfg):
                 # A Stream has its own device push/pop protocol and codegen allocation; it is not placed or copied here.
                 return OrderedSet()

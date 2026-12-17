@@ -299,10 +299,8 @@ def build_temp_name_body(first_in, out_names=("o1", "o2"), map_param="ii", label
 
 
 def temp_arrays(inner, known=("A", "B", "C", "O", "O1", "O2")):
-    """Shared-temp arrays minted by decomposition (anything beyond the known fixture arrays and ordering tokens)."""
-    return sorted(
-        name for name, desc in inner.arrays.items() if name not in known and not isinstance(desc, dace.data.Token)
-    )
+    """Shared-temp arrays minted by decomposition (anything beyond the known fixture arrays)."""
+    return sorted(name for name, desc in inner.arrays.items() if name not in known)
 
 
 def composite_tasklets(inner):

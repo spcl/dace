@@ -394,7 +394,7 @@ def _store_data(
                 # We need to add an empty memlet from the new store tasklet to everything else that reads from that connector
                 for out_edge in collusion_edges:
                     if isinstance(out_edge.dst, nodes.CodeNode):
-                        forward_state.add_dependency(assign_tasklet_node, out_edge.dst)
+                        forward_state.add_order(assign_tasklet_node, out_edge.dst)
                     else:
                         forward_state.add_edge(assign_tasklet_node, None, out_edge.dst, None, Memlet())
 

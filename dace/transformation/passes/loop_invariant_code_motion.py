@@ -35,7 +35,6 @@ from dace.sdfg.state import (
     is_read,
     is_written,
 )
-from dace.sdfg.utils import is_token_node
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation import transformation as xf
 
@@ -508,11 +507,11 @@ def _find_one_invariant_tasklet(
     return None
 
 
-def _touches_token(state: SDFGState, tasklet: nodes.Tasklet) -> bool:
-    """Whether ``tasklet`` reads or writes an ordering token: such a tasklet is part of an order between two code nodes
-    of one state, which a hoist into another state or scope would split."""
-    return any(is_token_node(state, e.src) for e in state.in_edges(tasklet)) or any(
-        is_token_node(state, e.dst) for e in state.out_edges(tasklet)
+def touches_order(state: SDFGState, tasklet: nodes.Tasklet) -> bool:
+    """Whether an empty edge orders ``tasklet`` against another code node of its state: a hoist into another state or
+    scope would split that order."""
+    return any(e.data.is_empty() and isinstance(e.src, nodes.CodeNode) for e in state.in_edges(tasklet)) or any(
+        e.data.is_empty() and isinstance(e.dst, nodes.CodeNode) for e in state.out_edges(tasklet)
     )
 
 
@@ -529,7 +528,7 @@ def _is_tasklet_invariant(
             return False
     except AttributeError:
         pass
-    if _touches_token(state, tasklet):
+    if touches_order(state, tasklet):
         return False
     for oe in state.out_edges(tasklet):
         if oe.data is not None and oe.data.wcr is not None:
@@ -898,7 +897,7 @@ def _is_map_tasklet_invariant(
             return False
     except AttributeError:
         pass
-    if _touches_token(state, tasklet):
+    if touches_order(state, tasklet):
         return False
     for oe in state.out_edges(tasklet):
         if oe.data is not None and oe.data.wcr is not None:

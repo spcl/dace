@@ -14,8 +14,6 @@ For backward compatibility, all classes and functions are re-exported from the t
 from dace.data.core import (
     Data,
     Scalar,
-    NonMaterial,
-    Token,
     Array,
     ContainerArray,
     Stream,
@@ -74,8 +72,6 @@ __all__ = [
     # Core classes
     "Data",
     "Scalar",
-    "NonMaterial",
-    "Token",
     "Array",
     "ContainerArray",
     "Stream",

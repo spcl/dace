@@ -1,6 +1,6 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
-"""A pass that replaces a node keeps the order the node carried: ``SDFGState.ordering_neighbors`` reads it (empty edges
-and tokens) and ``SDFGState.carry_order`` gives it to the replacements."""
+"""A pass that replaces a node keeps the order the node carried: ``SDFGState.ordering_neighbors`` reads it (empty edges)
+and ``SDFGState.carry_order`` gives it to the replacements."""
 
 import numpy as np
 import pytest
@@ -13,7 +13,7 @@ from dace.transformation.passes.split_tasklets import SplitTasklets
 
 def ordered_middle(code: str, outputs: dict[str, str]) -> dace.SDFG:
     """``first`` writes ``F``; ``middle`` (``code``, reading ``A``) writes each output connector to its array; ``last``
-    writes ``L``. ``middle`` runs after ``first`` and before ``last`` by tokens alone."""
+    writes ``L``. ``middle`` runs after ``first`` and before ``last`` by empty edges alone."""
     sdfg = dace.SDFG("ordered_middle")
     for name in ("A", "F", "L", *outputs.values()):
         sdfg.add_array(name, [1], dace.float64)
@@ -26,8 +26,8 @@ def ordered_middle(code: str, outputs: dict[str, str]) -> dace.SDFG:
     for conn, name in outputs.items():
         state.add_edge(middle, conn, state.add_write(name), None, Memlet(f"{name}[0]"))
     state.add_edge(last, "o", state.add_write("L"), None, Memlet("L[0]"))
-    state.add_dependency(first, middle)
-    state.add_dependency(middle, last)
+    state.add_order(first, middle)
+    state.add_order(middle, last)
     sdfg.validate()
     return sdfg
 
@@ -44,7 +44,7 @@ def reaches(state: dace.SDFGState, src: nodes.Node, dst: nodes.Node) -> bool:
     return False
 
 
-def test_ordering_neighbors_resolve_tokens_and_empty_edges():
+def test_ordering_neighbors_resolve_empty_edges():
     sdfg = ordered_middle("x = a", {"x": "X"})
     state = sdfg.start_state
     by_label = {n.label: n for n in state.nodes() if isinstance(n, nodes.Tasklet)}
@@ -68,10 +68,10 @@ def test_ordering_neighbors_resolve_tokens_and_empty_edges():
     sdfg.validate()
 
 
-# Reproducer (never remove): SplitTasklets detached a tasklet, which deleted its tokens, and re-added only empty
-# ordering edges without connectors, so a split tasklet lost the order its tokens carried (12-08, owner review of #2812)
+# Reproducer (never remove): SplitTasklets detached a tasklet and re-added only some of its ordering edges, so a split
+# tasklet lost the order it carried (12-08, owner review of #2812)
 @pytest.mark.parametrize("operations", [False, True])
-def test_split_tasklets_keep_the_order_their_tokens_carried(operations: bool):
+def test_split_tasklets_keep_the_order_they_carried(operations: bool):
     if operations:
         sdfg = ordered_middle("x = a * 3.0 + 1.0", {"x": "X"})
         split = SplitTasklets(split_multi_output=False, split_operations=True)
@@ -89,7 +89,7 @@ def test_split_tasklets_keep_the_order_their_tokens_carried(operations: bool):
     assert len(pieces) >= 2, [t.label for t in tasklets]
     assert all(reaches(state, first, piece) and reaches(state, piece, last) for piece in pieces)
 
-    arrays = {name: np.zeros(1) for name in sdfg.arrays if not isinstance(sdfg.arrays[name], dace.data.NonMaterial)}
+    arrays = {name: np.zeros(1) for name in sdfg.arrays}
     arrays["A"][0] = 2.0
     sdfg(**arrays)
     assert arrays["F"][0] == 1.0 and arrays["L"][0] == 2.0
@@ -99,6 +99,6 @@ def test_split_tasklets_keep_the_order_their_tokens_carried(operations: bool):
 
 
 if __name__ == "__main__":
-    test_ordering_neighbors_resolve_tokens_and_empty_edges()
-    test_split_tasklets_keep_the_order_their_tokens_carried(False)
-    test_split_tasklets_keep_the_order_their_tokens_carried(True)
+    test_ordering_neighbors_resolve_empty_edges()
+    test_split_tasklets_keep_the_order_they_carried(False)
+    test_split_tasklets_keep_the_order_they_carried(True)

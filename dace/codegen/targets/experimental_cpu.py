@@ -1938,8 +1938,6 @@ class ExperimentalCPUCodeGen(CPUCodeGen):
         allocate_nested_data: bool = True,
     ) -> None:
         """Allocates ``node``'s data: the CPU generator's allocation, extended with the CPF and C-dialect forms."""
-        if isinstance(nodedesc, dt.NonMaterial):
-            return
         alloc_name = self.ptr(node.data, nodedesc, sdfg)
         name = alloc_name
 
@@ -2236,8 +2234,6 @@ class ExperimentalCPUCodeGen(CPUCodeGen):
         function_stream: CodeIOStream,
         callsite_stream: CodeIOStream,
     ) -> None:
-        if isinstance(nodedesc, dt.NonMaterial):
-            return
         arrsize = nodedesc.total_size
 
         alloc_name = self.ptr(node.data, nodedesc, sdfg)
@@ -2301,8 +2297,6 @@ class ExperimentalCPUCodeGen(CPUCodeGen):
         stream: CodeIOStream,
     ) -> None:
         u, uconn, v, vconn, memlet = edge
-        if sdutils.is_nonmaterial_memlet(sdfg, memlet):
-            return
         orig_vconn = vconn
 
         # Determine memlet directionality
@@ -2842,8 +2836,6 @@ class ExperimentalCPUCodeGen(CPUCodeGen):
 
         for edge in dfg.out_edges(node):
             _, uconn, v, _, memlet = edge
-            if sdutils.is_nonmaterial_memlet(sdfg, memlet):
-                continue
             if skip_wcr and memlet.wcr is not None:
                 continue
             dst_edge = dfg.memlet_path(edge)[-1]
@@ -3281,8 +3273,6 @@ class ExperimentalCPUCodeGen(CPUCodeGen):
         function_stream: CodeIOStream,
         callsite_stream: CodeIOStream,
     ) -> None:
-        if sdutils.is_nonmaterial_memlet(sdfg, edge.data):
-            return
         cdtype = src_node.out_connectors[edge.src_conn]
         if isinstance(sdfg.arrays[edge.data.data], dt.Stream) or is_gpu_stream_access(dst_node, state_dfg):
             pass
@@ -3490,7 +3480,7 @@ class ExperimentalCPUCodeGen(CPUCodeGen):
 
         memlet_references = []
         for _, _, _, vconn, in_memlet in sorted(state.in_edges(node), key=lambda e: e.dst_conn or ""):
-            if vconn in inout or in_memlet.data is None or sdutils.is_nonmaterial_memlet(sdfg, in_memlet):
+            if vconn in inout or in_memlet.data is None:
                 continue
             memlet_references.append(
                 cpp.emit_memlet_reference(
@@ -3506,7 +3496,7 @@ class ExperimentalCPUCodeGen(CPUCodeGen):
             )
 
         for _, uconn, _, _, out_memlet in sorted(state.out_edges(node), key=lambda e: e.src_conn or ""):
-            if out_memlet.data is not None and not sdutils.is_nonmaterial_memlet(sdfg, out_memlet):
+            if out_memlet.data is not None:
                 reference = cpp.emit_memlet_reference(
                     self._dispatcher, sdfg, out_memlet, uconn, codegen=self, conntype=node.out_connectors[uconn]
                 )

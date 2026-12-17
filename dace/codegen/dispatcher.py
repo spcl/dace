@@ -536,9 +536,7 @@ class TargetDispatcher:
         declare: bool = True,
         allocate: bool = True,
     ) -> None:
-        """Dispatches a code generator for data allocation. Non-material data (a token) has nothing to allocate."""
-        if isinstance(datadesc, dt.NonMaterial):
-            return
+        """Dispatches a code generator for data allocation."""
         self._used_targets.add(self._array_dispatchers[datadesc.storage])
 
         if datadesc.lifetime == dtypes.AllocationLifetime.Persistent:
@@ -570,9 +568,7 @@ class TargetDispatcher:
         function_stream: prettycode.CodeIOStream,
         callsite_stream: prettycode.CodeIOStream,
     ) -> None:
-        """Dispatches a code generator for a data deallocation. Non-material data (a token) has nothing to free."""
-        if isinstance(datadesc, dt.NonMaterial):
-            return
+        """Dispatches a code generator for a data deallocation."""
         self._used_targets.add(self._array_dispatchers[datadesc.storage])
 
         if datadesc.lifetime == dtypes.AllocationLifetime.Persistent:
@@ -684,10 +680,10 @@ class TargetDispatcher:
         function_stream: CodeIOStream,
         output_stream: CodeIOStream,
     ) -> None:
-        """Dispatches a code generator for a memory copy operation; an edge that moves no data emits nothing."""
-        state = cfg.state(state_id)
-        if sdutil.moves_no_data(sdfg, state, edge):
+        """Dispatches a code generator for a memory copy operation."""
+        if edge.data.is_empty():
             return
+        state = cfg.state(state_id)
         target = self.get_copy_dispatcher(src_node, dst_node, edge, sdfg, state)
         if target is None:
             return
@@ -710,12 +706,9 @@ class TargetDispatcher:
         output_stream: CodeIOStream,
     ) -> None:
         """
-        Dispatches a code generator for an output memlet definition in a tasklet; an edge that moves no data (a token
-        write) defines nothing.
+        Dispatches a code generator for an output memlet definition in a tasklet.
         """
         state = cfg.state(state_id)
-        if sdutil.moves_no_data(sdfg, state, edge):
-            return
         target = self.get_copy_dispatcher(src_node, dst_node, edge, sdfg, state)
         if target is None:
             raise ValueError(

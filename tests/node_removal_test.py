@@ -1,103 +1,115 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
 import copy
 
-import pytest
+import numpy as np
 
 import dace
-from dace import data as dt
+from dace.codegen import codegen
 from dace.memlet import Memlet
-from dace.sdfg import graph as gr
 from dace.sdfg import nodes as nd
 
 
-def chain_state(name="node_removal_chain"):
+def empty_edges(state):
+    return [(e.src, e.dst) for e in state.edges() if e.data.is_empty()]
+
+
+def conflicting_chain(name):
+    """``first`` writes ``A``, ``middle`` is ordered between it and ``last``, which reads ``A``."""
     sdfg = dace.SDFG(name)
+    sdfg.add_array("A", [1], dace.float64)
+    sdfg.add_array("B", [1], dace.float64)
     state = sdfg.add_state("state")
-    predecessor = state.add_tasklet("predecessor", {}, {}, "pass")
-    node = state.add_tasklet("node", {}, {}, "pass")
-    successor = state.add_tasklet("successor", {}, {}, "pass")
-    state.add_dependency(predecessor, node)
-    state.add_dependency(node, successor)
-    return state, predecessor, node, successor
+    first = state.add_tasklet("first", {}, {"o"}, "o = 1")
+    state.add_edge(first, "o", state.add_write("A"), None, Memlet("A[0]"))
+    middle = state.add_tasklet("middle", {}, {}, "pass")
+    last = state.add_tasklet("last", {"i"}, {"o"}, "o = i")
+    state.add_edge(state.add_read("A"), None, last, "i", Memlet("A[0]"))
+    state.add_edge(last, "o", state.add_write("B"), None, Memlet("B[0]"))
+    state.add_nedge(first, middle, Memlet())
+    state.add_nedge(middle, last, Memlet())
+    return state, first, middle, last
 
 
-def assert_dependency_pair(state, producer, consumer):
-    pairs = [
-        node
-        for node in state.data_nodes()
-        if isinstance(node.desc(state.sdfg), dt.NonMaterial)
-        and state.in_edges(node)[0].src is producer
-        and state.out_edges(node)[0].dst is consumer
-    ]
-    assert len(pairs) == 1
-    token = pairs[0]
-    assert len(state.in_edges(token)) == len(state.out_edges(token)) == 1
-    return token
-
-
-def state_snapshot(state):
-    return state.nodes(), state.edges(), list(state.sdfg.arrays.items())
-
-
-def scope_cache_snapshot(state):
-    return (
-        state._scope_dict_toparent_cached,
-        state._scope_dict_tochildren_cached,
-        state._scope_tree_cached,
-        state._scope_leaves_cached,
-    )
-
-
-def prime_scope_caches(state):
-    state.scope_dict()
-    state.scope_children()
-    state.scope_tree()
-    state.scope_leaves()
-
-
-def assert_snapshot(state, snapshot):
-    nodes, edges, arrays = snapshot
-    assert state.nodes() == nodes
-    assert state.edges() == edges
-    assert all(current is original for current, original in zip(state.edges(), edges, strict=True))
-    assert list(state.sdfg.arrays.items()) == arrays
-    assert all(
-        current is original
-        for current, original in zip(state.sdfg.arrays.values(), (desc for name, desc in arrays), strict=True)
-    )
-
-
-def assert_scope_caches(state, snapshot):
-    current = scope_cache_snapshot(state)
-    assert all(cached is expected for cached, expected in zip(current, snapshot, strict=True))
-
-
-def test_splice_preserves_chain():
-    state, predecessor, node, successor = chain_state()
-    old_tokens = [token.data for token in state.data_nodes()]
-
-    state.splice_node(node)
-
-    token = assert_dependency_pair(state, predecessor, successor)
-    assert len(state.nodes()) == 3
-    assert set(state.sdfg.arrays) == {token.data}
-    assert token.data not in old_tokens
+def test_removal_keeps_a_conflicting_order():
+    state, first, middle, last = conflicting_chain("removal_keeps_conflict")
+    state.remove_node(middle)
+    assert (first, last) in empty_edges(state)
     state.sdfg.validate()
 
 
-def test_destructive_removal_discards_dependencies_and_cleans_tokens():
-    for bulk in (False, True):
-        state, predecessor, node, successor = chain_state(f"destructive_removal_{bulk}")
-        # ``detach_node`` is the destructive removal; ``remove_node`` keeps the order the node carried
-        if bulk:
-            for removed in [node, node]:
-                state.detach_node(removed)
-        else:
-            state.detach_node(node)
-            state.detach_node(node)
-        assert state.nodes() == [predecessor, successor]
-        assert state.number_of_edges() == 0
-        assert not state.sdfg.arrays
+def test_detach_drops_the_order():
+    state, first, middle, last = conflicting_chain("detach_drops_order")
+    state.detach_node(middle)
+    assert (first, last) not in empty_edges(state)
+
+
+# Reproducer (never remove): removing B from A -> B -> {C, D} added A -> C and A -> D for pairs that share no data,
+# an order nothing needs (owner design review of ordering tokens, 2026-12-17)
+def test_removal_drops_an_order_without_conflict():
+    sdfg = dace.SDFG("removal_drops_unneeded_order")
+    for name in "XYZ":
+        sdfg.add_array(name, [1], dace.float64)
+    state = sdfg.add_state("state")
+    writer = state.add_tasklet("writer", {}, {"o"}, "o = 1")
+    state.add_edge(writer, "o", state.add_write("X"), None, Memlet("X[0]"))
+    middle = state.add_tasklet("middle", {}, {}, "pass")
+    readers = []
+    for name in "YZ":
+        reader = state.add_tasklet(f"write_{name}", {}, {"o"}, "o = 2")
+        state.add_edge(reader, "o", state.add_write(name), None, Memlet(f"{name}[0]"))
+        state.add_nedge(middle, reader, Memlet())
+        readers.append(reader)
+    state.add_nedge(writer, middle, Memlet())
+    state.remove_node(middle)
+    assert empty_edges(state) == []
+
+
+def test_side_effects_keep_the_order():
+    state, first, middle, last = conflicting_chain("side_effects_keep_order")
+    first.side_effects = True
+    state.remove_edge(state.out_edges(first)[0])
+    first.remove_out_connector("o")
+    state.remove_node(middle)
+    assert (first, last) in empty_edges(state)
+
+
+def test_many_to_many_goes_through_one_hub():
+    sdfg = dace.SDFG("removal_order_hub")
+    sdfg.add_array("A", [1], dace.float64)
+    state = sdfg.add_state("state")
+    middle = state.add_tasklet("middle", {}, {}, "pass")
+    sources, sinks = [], []
+    for i in range(2):
+        src = state.add_tasklet(f"src{i}", {}, {}, "pass", side_effects=True)
+        dst = state.add_tasklet(f"dst{i}", {}, {}, "pass", side_effects=True)
+        state.add_nedge(src, middle, Memlet())
+        state.add_nedge(middle, dst, Memlet())
+        sources.append(src)
+        sinks.append(dst)
+    state.remove_node(middle)
+    (hub,) = [n for n in state.nodes() if isinstance(n, nd.Tasklet) and n.label == "order_hub"]
+    assert len(state.edges()) == 4
+    assert all(state.edges_between(src, hub) for src in sources)
+    assert all(state.edges_between(hub, dst) for dst in sinks)
+
+
+def test_war_order_by_empty_edge_runs():
+    sdfg = dace.SDFG("war_empty_edge")
+    sdfg.add_array("A", [1], dace.int32)
+    sdfg.add_array("B", [1], dace.int32)
+    state = sdfg.add_state("war")
+    reader = state.add_tasklet("reader", {"value_in"}, {"value_out"}, "value_out = value_in")
+    writer = state.add_tasklet("writer", {}, {"new_value"}, "new_value = 42")
+    state.add_edge(state.add_read("A"), None, reader, "value_in", Memlet("A[0]"))
+    state.add_edge(reader, "value_out", state.add_write("B"), None, Memlet("B[0]"))
+    state.add_edge(writer, "new_value", state.add_write("A"), None, Memlet("A[0]"))
+    state.add_nedge(reader, writer, Memlet())
+    codegen.generate_code(sdfg)
+    a = np.array([7], dtype=np.int32)
+    b = np.array([0], dtype=np.int32)
+    sdfg(A=a, B=b)
+    assert b[0] == 7
+    assert a[0] == 42
 
 
 def test_control_flow_explicit_removal_keeps_valid_start_state():
@@ -130,154 +142,27 @@ def test_inline_sinkless_region_discards_unconnectable_exit():
     assert not sdfg.in_edges(after) and not sdfg.out_edges(after)
 
 
-def test_splice_deduplicates_and_uses_fresh_memlets():
-    state, predecessor, node, successor = chain_state()
-    second_successor = state.add_tasklet("second_successor", {}, {}, "pass")
-    state.add_dependency(predecessor, node)
-    state.add_dependency(node, second_successor)
-
-    state.splice_node(node)
-
-    assert node not in state.nodes()
-    first_token = assert_dependency_pair(state, predecessor, successor)
-    second_token = assert_dependency_pair(state, predecessor, second_successor)
-    assert first_token is not second_token
-    first = state.in_edges(first_token)[0]
-    second = state.in_edges(second_token)[0]
-    assert first.data is not second.data
-    assert first.data.subset is not second.data.subset
-    assert len(state.sdfg.arrays) == 2
-    state.sdfg.validate()
-
-
-def test_splice_reuses_an_existing_path():
-    state, predecessor, node, successor = chain_state()
-    existing = state.add_dependency(predecessor, successor)
-
-    state.splice_node(node)
-
-    assert assert_dependency_pair(state, predecessor, successor) is existing
-    assert len(state.data_nodes()) == 1
-    assert list(state.sdfg.arrays) == [existing.data]
-    state.sdfg.validate()
-
-
-def test_splice_add_failure_rolls_back():
-    state, predecessor, node, successor = chain_state()
-    entry = state.add_map("scope", {"i": "0:1"})[0]
-    entry_edge = state.add_nedge(entry, node, Memlet())
-    entry_edge.src_conn = "invalid"
-    snapshot = state_snapshot(state)
-    cache_snapshot = scope_cache_snapshot(state)
-
-    with pytest.raises(AssertionError):
-        state.splice_node(node)
-
-    assert_snapshot(state, snapshot)
-    assert_scope_caches(state, cache_snapshot)
-
-
-def test_splice_rejects_real_data_atomically():
-    sdfg = dace.SDFG("real_data_splice")
-    sdfg.add_array("A", [1], dace.int32)
-    state = sdfg.add_state("state")
-    predecessor = state.add_tasklet("predecessor", {}, {"output": dace.int32}, "output = 1")
-    node = state.add_access("A")
-    successor = state.add_tasklet("successor", {"input": dace.int32}, {}, "pass")
-    state.add_edge(predecessor, "output", node, None, Memlet("A[0]"))
-    state.add_edge(node, None, successor, "input", Memlet("A[0]"))
-    prime_scope_caches(state)
-    snapshot = state_snapshot(state)
-    cache_snapshot = scope_cache_snapshot(state)
-
-    with pytest.raises(NotImplementedError):
-        state.splice_node(node)
-
-    assert_snapshot(state, snapshot)
-    assert_scope_caches(state, cache_snapshot)
-
-
-def test_splice_rejects_missing_self_loop_and_scope_nodes():
-    state, predecessor, node, successor = chain_state()
-    snapshot = state_snapshot(state)
-    with pytest.raises(gr.NodeNotFoundError):
-        state.splice_node(nd.Tasklet("missing"))
-    assert_snapshot(state, snapshot)
-
-    loop_state, loop_predecessor, loop_node, loop_successor = chain_state("self_loop_splice")
-    loop_state.add_nedge(loop_node, loop_node, Memlet())
-    loop_snapshot = state_snapshot(loop_state)
-    with pytest.raises(ValueError):
-        loop_state.splice_node(loop_node)
-    assert_snapshot(loop_state, loop_snapshot)
-
-    scope_sdfg = dace.SDFG("scope_splice")
-    scope_state = scope_sdfg.add_state("state")
-    entry, exit_node = scope_state.add_map("map", {"i": "0:1"})
-    scope_snapshot = state_snapshot(scope_state)
-    with pytest.raises(ValueError):
-        scope_state.splice_node(entry)
-    with pytest.raises(ValueError):
-        scope_state.splice_node(exit_node)
-    assert_snapshot(scope_state, scope_snapshot)
-
-
-def test_token_pair_splice_and_malformed_token_refusal():
-    sdfg = dace.SDFG("token_splice")
-    state = sdfg.add_state("state")
-    predecessor = state.add_tasklet("predecessor", {}, {}, "pass")
-    successor = state.add_tasklet("successor", {}, {}, "pass")
-    old_token = state.add_dependency(predecessor, successor)
-
-    state.splice_node(old_token)
-
-    new_token = assert_dependency_pair(state, predecessor, successor)
-    assert new_token is not old_token
-    assert new_token.data != old_token.data
-    assert list(state.sdfg.arrays) == [new_token.data]
-    sdfg.validate()
-
-    malformed_sdfg = dace.SDFG("malformed_token_splice")
-    malformed_sdfg.add_datadesc("token", dt.Token())
-    malformed_state = malformed_sdfg.add_state("state")
-    malformed_node = malformed_state.add_tasklet("node", {}, {}, "pass")
-    malformed_token = malformed_state.add_access("token")
-    malformed_state.add_nedge(malformed_token, malformed_node, Memlet("token[0]"))
-    malformed_snapshot = state_snapshot(malformed_state)
-    with pytest.raises(NotImplementedError):
-        malformed_state.splice_node(malformed_node)
-    assert_snapshot(malformed_state, malformed_snapshot)
-
-
-# Reproducer (never remove): LoopToScan prunes a deepcopied loop body, whose state has no SDFG to resolve tokens by
+# Reproducer (never remove): LoopToScan prunes a deepcopied loop body, whose state has no SDFG to read descriptors from
 def test_a_tasklet_leaves_a_detached_state_copy():
-    sdfg = dace.SDFG("detached_removal")
-    sdfg.add_array("A", [4], dace.float64)
-    state = sdfg.add_state("state")
-    first = state.add_tasklet("first", {}, {}, "pass")
-    second = state.add_tasklet("second", {}, {}, "pass")
-    state.add_dependency(first, second)
+    state, first, middle, last = conflicting_chain("detached_removal")
     copy_state = copy.deepcopy(state)
     assert copy_state.sdfg is None
-    copy_first = next(n for n in copy_state.nodes() if isinstance(n, nd.Tasklet) and n.label == "first")
-    copy_state.remove_nodes_from([copy_first])
-    assert copy_first not in copy_state.nodes()
-    assert first in state.nodes()
+    copy_middle = next(n for n in copy_state.nodes() if isinstance(n, nd.Tasklet) and n.label == "middle")
+    copy_state.remove_nodes_from([copy_middle])
+    assert copy_middle not in copy_state.nodes()
+    assert middle in state.nodes()
     # The access nodes go too (thomas_solve's split carriers): a detached state keeps every descriptor
-    copy_state.add_access("A")
     copy_state.remove_nodes_from([n for n in copy_state.nodes() if isinstance(n, nd.AccessNode)])
     assert not any(isinstance(n, nd.AccessNode) for n in copy_state.nodes())
 
 
 if __name__ == "__main__":
-    test_splice_preserves_chain()
-    test_destructive_removal_discards_dependencies_and_cleans_tokens()
+    test_removal_keeps_a_conflicting_order()
+    test_detach_drops_the_order()
+    test_removal_drops_an_order_without_conflict()
+    test_side_effects_keep_the_order()
+    test_many_to_many_goes_through_one_hub()
+    test_war_order_by_empty_edge_runs()
     test_control_flow_explicit_removal_keeps_valid_start_state()
     test_inline_sinkless_region_discards_unconnectable_exit()
-    test_splice_deduplicates_and_uses_fresh_memlets()
-    test_splice_reuses_an_existing_path()
-    test_splice_add_failure_rolls_back()
-    test_splice_rejects_real_data_atomically()
-    test_splice_rejects_missing_self_loop_and_scope_nodes()
-    test_token_pair_splice_and_malformed_token_refusal()
     test_a_tasklet_leaves_a_detached_state_copy()

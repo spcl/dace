@@ -1574,7 +1574,7 @@ def test_a_dependency_token_in_the_body_does_not_block_the_map():
     body.add_edge(body.add_read("A"), None, reader, "a", dace.Memlet("A[i]"))
     body.add_edge(reader, "b", body.add_write("B"), None, dace.Memlet("B[i]"))
     body.add_edge(writer, "o", body.add_write("A"), None, dace.Memlet("A[i]"))
-    body.add_dependency(reader, writer)
+    body.add_order(reader, writer)
 
     assert sdfg.apply_transformations_repeated(LoopToMap) == 1
     a = np.arange(8, dtype=np.float64)

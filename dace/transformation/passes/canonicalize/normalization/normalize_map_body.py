@@ -359,16 +359,10 @@ class NormalizeMapBody(ppl.Pass):
             carried = shared_carrier_connectors(state, keep, drop)
             if carried is None:
                 break
-            # The token pairs ordering ``keep`` before ``drop``: the sequenced graphs keep that order
-            between = [token for token in state.adjacent_tokens(keep) if token in state.adjacent_tokens(drop)]
-            if linked_through_other_nodes(
-                state, keep, drop, {carrier for _, carrier, _ in carried.values()} | set(between)
-            ):
+            if linked_through_other_nodes(state, keep, drop, {carrier for _, carrier, _ in carried.values()}):
                 # The merged node would feed the nodes between and read them back: a cycle
                 continue
             merged = True
-            for token in between:
-                state.remove_node(token)
             tail = copy.deepcopy(drop.sdfg)
             # Same-named symbols are shared, unless the siblings bind them to different values (``OTFMapFusion``
             # replicates a producer per element it recomputes, each with its own ``_i0``): those are renamed apart

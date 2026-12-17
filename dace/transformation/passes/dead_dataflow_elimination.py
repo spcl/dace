@@ -282,18 +282,6 @@ class DeadDataflowElimination(ppl.ControlFlowRegionPass):
                 for node in sdutil.dfs_topological_sort(state, reverse=True):
                     if self._is_node_dead(node, sdfg, state, dead_nodes, no_longer_used, access_sets[state]):
                         dead_nodes.append(node)
-                # A token orders nothing once every producer is dead; ``keep_order_through`` keeps the rest of the order
-                dead_nodes += list(
-                    dict.fromkeys(
-                        e.dst
-                        for n in dead_nodes
-                        if isinstance(n, nodes.Tasklet)
-                        for e in state.out_edges(n)
-                        if sdutil.is_token_node(state, e.dst)
-                        and e.dst not in dead_nodes
-                        and all(ie.src in dead_nodes for ie in state.in_edges(e.dst))
-                    )
-                )
 
                 # Scope exit nodes are only dead if their corresponding entry nodes are
                 live_nodes = set()
@@ -594,7 +582,7 @@ class DeadDataflowElimination(ppl.ControlFlowRegionPass):
             isinstance(node, nodes.Tasklet)
             and node.language is dtypes.Language.Python
             and bool(node.in_connectors or node.out_connectors)
-            and (edge.data.is_empty() or sdutil.is_token_node(state, edge.dst))
+            and edge.data.is_empty()
         )
 
     def _is_node_dead(

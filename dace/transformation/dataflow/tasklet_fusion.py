@@ -243,21 +243,7 @@ class TaskletFusion(pm.SingleStateTransformation):
             debuginfo=_merge_debuginfo(t1.debuginfo, t2.debuginfo),
         )
 
-        for old_tasklet in (t1, t2):
-            for edge in list(graph.all_edges(old_tasklet)):
-                token = edge.dst if edge.src is old_tasklet else edge.src
-                if not isinstance(token, nodes.AccessNode) or not isinstance(
-                    sdfg.arrays.get(token.data), dace.data.NonMaterial
-                ):
-                    continue
-                graph.remove_edge(edge)
-                if edge.src is old_tasklet:
-                    graph.add_edge(new_tasklet, edge.src_conn, token, None, edge.data)
-                else:
-                    graph.add_edge(token, None, new_tasklet, edge.dst_conn, edge.data)
-
-        # Ordering pairs become tokens only once the fused tasklet is wired: before that it may have no edge into its
-        # scope yet, so add_dependency would see it at the top level
+        # Ordering pairs are added once the old tasklets leave, so their removal adds no order of its own
         dependencies: list[tuple[nodes.CodeNode, nodes.CodeNode]] = []
         for in_edge in graph.in_edges(t1):
             if in_edge.src_conn is None and isinstance(in_edge.src, dace.nodes.EntryNode):
@@ -308,7 +294,7 @@ class TaskletFusion(pm.SingleStateTransformation):
 
         graph.remove_node(t2)
         for src, dst in dependencies:
-            graph.add_dependency(src, dst)
+            graph.add_order(src, dst)
 
 
 def _merge_dicts(a: dict[Any, Any] | None, b: dict[Any, Any] | None):

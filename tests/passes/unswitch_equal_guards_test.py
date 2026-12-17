@@ -352,7 +352,7 @@ def test_the_arm_without_a_token_ordered_guard_drops_the_guard_and_its_token():
     written = state.add_access("b")
     state.add_edge(nest, "y", written, None, dace.Memlet("b[0:4]"))
     state.add_memlet_path(written, exit_node, state.add_write("b"), memlet=dace.Memlet("b[0:4]"))
-    state.add_dependency(work, nest)
+    state.add_order(work, nest)
     sdfg.validate()
 
     assert hoist_map_invariant_guards(sdfg) == 1

@@ -416,15 +416,15 @@ def test_the_ordering_edges_of_both_tasklets_survive():
     state.add_edge(rotate, "n", middle, None, dace.Memlet("nre[0]"))
     state.add_edge(middle, None, copy, "n", dace.Memlet("nre[0]"))
     state.add_edge(copy, "r", written, None, dace.Memlet("R[0]"))
-    state.add_dependency(readers[1], rotate)
-    state.add_dependency(readers[0], copy)
+    state.add_order(readers[1], rotate)
+    state.add_order(readers[0], copy)
 
     assert sdfg.apply_transformations(TaskletFusion) == 1
     for reader in readers:
         assert nx.has_path(state.nx, reader, written), f"{reader} must stay ordered before the write of R"
 
 
-def make_fusion_ordering_sdfg(token_dependencies: bool):
+def make_fusion_ordering_sdfg():
     sdfg = dace.SDFG("tasklet_fusion_ordering")
     sdfg.add_array("A", (1,), datatype)
     sdfg.add_array("B", (1,), datatype)
@@ -442,16 +442,12 @@ def make_fusion_ordering_sdfg(token_dependencies: bool):
     state.add_edge(tmp, None, t2, "value", dace.Memlet("tmp[0]"))
     state.add_edge(t2, "b", b, None, dace.Memlet("B[0]"))
     dependencies = []
-    tokens = []
     for i, target in enumerate((t1, t2, t2)):
         dependency = state.add_tasklet(f"order{i}", {}, {"out": datatype}, f"out = {i}")
         dependencies.append(dependency)
         state.add_edge(dependency, "out", ordering, None, dace.Memlet(f"ordering[{i}]"))
-        if token_dependencies:
-            tokens.append(state.add_dependency(dependency, target))
-        else:
-            state.add_edge(dependency, None, target, None, dace.Memlet())
-    return sdfg, state, dependencies, tokens
+        state.add_edge(dependency, None, target, None, dace.Memlet())
+    return sdfg, state, dependencies
 
 
 def check_fused_ordering_sdfg(sdfg, state, dependencies):
@@ -470,40 +466,11 @@ def check_fused_ordering_sdfg(sdfg, state, dependencies):
     return fused
 
 
-def test_legacy_empty_inputs_become_token_pairs():
-    sdfg, state, dependencies, unused_tokens = make_fusion_ordering_sdfg(False)
-
+def test_ordering_edges_survive_fusion():
+    sdfg, state, dependencies = make_fusion_ordering_sdfg()
     fused = check_fused_ordering_sdfg(sdfg, state, dependencies)
-
-    tokens = [node for node in state.data_nodes() if isinstance(sdfg.arrays[node.data], dace.data.NonMaterial)]
-    assert len(tokens) == 3
     for dependency in dependencies:
-        assert (
-            sum(
-                state.in_edges(token)[0].src is dependency and state.out_edges(token)[0].dst is fused
-                for token in tokens
-            )
-            == 1
-        )
-    assert not any(edge.data.is_empty() for edge in state.in_edges(fused))
-
-
-def test_existing_token_pairs_survive_fusion():
-    sdfg, state, dependencies, tokens = make_fusion_ordering_sdfg(True)
-    for index, token in enumerate(tokens):
-        edge = state.out_edges(token)[0]
-        connector = f"ordering_{index}"
-        edge.dst.add_in_connector(connector, datatype)
-        edge.dst_conn = connector
-    sdfg.validate()
-
-    fused = check_fused_ordering_sdfg(sdfg, state, dependencies)
-
-    for dependency, token in zip(dependencies, tokens):
-        assert token in state.nodes()
-        assert token.data in sdfg.arrays
-        assert state.in_edges(token)[0].src is dependency
-        assert state.out_edges(token)[0].dst is fused
+        assert state.edges_between(dependency, fused)
 
 
 def test_additional_intermediate_producer_prevents_fusion():
@@ -517,7 +484,7 @@ def test_additional_intermediate_producer_prevents_fusion():
     consumer = state.add_tasklet("consumer", {"value": datatype}, {"b": datatype}, "b = value * 2")
     for producer in producers:
         state.add_edge(producer, "out", tmp, None, dace.Memlet("tmp[0]"))
-    state.add_dependency(producers[0], producers[1])
+    state.add_order(producers[0], producers[1])
     state.add_edge(tmp, None, consumer, "value", dace.Memlet("tmp[0]"))
     state.add_edge(consumer, "b", b, None, dace.Memlet("B[0]"))
 
@@ -545,42 +512,5 @@ if __name__ == "__main__":
     test_a_write_to_an_argument_is_not_folded()
     test_a_scalar_a_branch_condition_reads_is_not_folded()
     test_the_ordering_edges_of_both_tasklets_survive()
-    test_legacy_empty_inputs_become_token_pairs()
-    test_existing_token_pairs_survive_fusion()
+    test_ordering_edges_survive_fusion()
     test_additional_intermediate_producer_prevents_fusion()
-
-
-def test_a_legacy_ordering_edge_inside_a_map_becomes_a_token_pair():
-    """Inside a map, a legacy empty edge orders ``order`` before ``first``: fusion converted it to a token pair while
-    the fused tasklet had no edge into the map yet, so ``add_dependency`` saw it at the top level and raised
-    "Dependency tokens cannot cross scope boundaries" (CloudSC monolith render, RealTaskletFusion, 12-12)."""
-    sdfg = dace.SDFG("tasklet_fusion_ordering_in_map")
-    sdfg.add_array("A", (4,), datatype)
-    sdfg.add_array("B", (4,), datatype)
-    sdfg.add_array("ordering", (4,), datatype)
-    sdfg.add_array("tmp", (1,), datatype, transient=True)
-    state = sdfg.add_state(is_start_block=True)
-    entry, exit_ = state.add_map("cells", {"i": "0:4"})
-    first = state.add_tasklet("first", {}, {"tmp_out": datatype}, "tmp_out = 3")
-    second = state.add_tasklet("second", {"value": datatype, "a": datatype}, {"b": datatype}, "b = value * a")
-    order = state.add_tasklet("order", {}, {"out": datatype}, "out = i")
-    tmp = state.add_access("tmp")
-    state.add_memlet_path(state.add_read("A"), entry, second, dst_conn="a", memlet=dace.Memlet("A[i]"))
-    state.add_edge(first, "tmp_out", tmp, None, dace.Memlet("tmp[0]"))
-    state.add_edge(tmp, None, second, "value", dace.Memlet("tmp[0]"))
-    state.add_nedge(entry, order, dace.Memlet())
-    state.add_memlet_path(order, exit_, state.add_write("ordering"), src_conn="out", memlet=dace.Memlet("ordering[i]"))
-    state.add_edge(order, None, first, None, dace.Memlet())
-    state.add_memlet_path(second, exit_, state.add_write("B"), src_conn="b", memlet=dace.Memlet("B[i]"))
-
-    assert sdfg.apply_transformations(TaskletFusion) == 1
-    sdfg.validate()
-    (fused,) = [node for node in state.nodes() if isinstance(node, dace.nodes.Tasklet) and node.label != "order"]
-    (token,) = [node for node in state.data_nodes() if isinstance(sdfg.arrays[node.data], dace.data.NonMaterial)]
-    assert state.in_edges(token)[0].src is order and state.out_edges(token)[0].dst is fused
-    A = np.arange(4, dtype=np_datatype)
-    B = np.empty(4, dtype=np_datatype)
-    ordering_values = np.empty(4, dtype=np_datatype)
-    sdfg(A=A, B=B, ordering=ordering_values)
-    assert np.allclose(B, 3 * A)
-    assert np.allclose(ordering_values, np.arange(4))

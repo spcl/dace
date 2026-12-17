@@ -27,7 +27,7 @@ def test_scan_update_with_a_dependency_token_still_lifts_and_computes_the_prefix
     ]
     assert len(updates) == 1
     state, update = updates[0]
-    state.add_dependency(state.add_tasklet("first", {}, {}, ""), update)
+    state.add_order(state.add_tasklet("first", {}, {}, ""), update)
     canonicalize(sdfg, validate=True)
     a, b = np.random.rand(16), np.random.rand(16)
     reference = a.copy()

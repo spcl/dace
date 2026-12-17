@@ -1018,6 +1018,7 @@ def test_a_node_written_before_and_after_the_isolated_node_takes_both_writes_in_
 
 # Reproducer: an empty edge from a code node into a node written after the isolated node only orders that code node
 # first; taken for a write, it put a copy of the node into the pre state (cloudsc: zac_mask, tendency_loc_t wrong)
+# The state order keeps that order, so the node stays in the post state.
 def test_an_empty_edge_into_a_node_written_after_the_isolated_node_is_no_write_before_it():
     sdfg = dace.SDFG("empty_edge_into_node_written_after_isolated")
     for name in "ACDP":
@@ -1038,7 +1039,9 @@ def test_an_empty_edge_into_a_node_written_after_the_isolated_node_is_no_write_b
     state.add_edge(second, "B", p, None, dace.Memlet("P[0:10]"))
     sdfg.validate()
 
-    assert isolate_nested_sdfg(state, isolated, test_if_applicable=True) is False
+    pre, middle, post = isolate_nested_sdfg(state, isolated)
+    assert isolated in middle.nodes() and p in post.nodes() and not any(n.data == "P" for n in pre.data_nodes())
+    sdfg.validate()
 
 
 def test_an_ordering_edge_into_the_isolated_node_puts_its_source_in_the_pre_state():
@@ -1104,7 +1107,7 @@ def test_an_ordering_edge_from_a_written_access_node_runs_its_writer_first():
 # Reproducer (never remove): tokens ordering a pre-state tasklet before both a pre and a post reader are replicated
 # into the post state, and the tasklet moving out took the token with it before the replicated edges were trimmed
 # (KeyError on the token's access node, cloudsc and graupel in the 12-08 canonicalize sweep)
-def test_a_token_read_on_both_sides_of_the_isolated_node_leaves_with_its_writer():
+def test_an_order_read_on_both_sides_of_the_isolated_node_leaves_with_its_writer():
     sdfg = dace.SDFG("token_on_both_sides")
     for name in "ABC":
         sdfg.add_array(name, shape=(10,), dtype=dace.float64)
@@ -1114,8 +1117,8 @@ def test_a_token_read_on_both_sides_of_the_isolated_node_leaves_with_its_writer(
     state.add_edge(fill, "o", state.add_write("A"), None, dace.Memlet("A[0]"))
     later = state.add_tasklet("later", {}, {"o"}, "o = 2.0")
     state.add_edge(later, "o", state.add_write("C"), None, dace.Memlet("C[0]"))
-    state.add_dependency(first, fill)
-    state.add_dependency(first, later)
+    state.add_order(first, fill)
+    state.add_order(first, later)
     isolated = state.add_nested_sdfg(_make_nested_sdfg_simple(), {"A"}, {"B"})
     a = next(n for n in state.data_nodes() if n.data == "A")
     state.add_edge(a, None, isolated, "A", dace.Memlet("A[0:10]"))
@@ -1150,4 +1153,4 @@ if __name__ == "__main__":
     test_an_ordering_edge_into_the_isolated_node_puts_its_source_in_the_pre_state()
     test_an_ordering_edge_from_an_access_node_leaves_no_isolated_node()
     test_an_ordering_edge_from_a_written_access_node_runs_its_writer_first()
-    test_a_token_read_on_both_sides_of_the_isolated_node_leaves_with_its_writer()
+    test_an_order_read_on_both_sides_of_the_isolated_node_leaves_with_its_writer()

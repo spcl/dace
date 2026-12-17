@@ -70,7 +70,7 @@ def _carry_write_ordering(state: SDFGState, written: nodes.AccessNode, libnode: 
         if any(existing.src is edge.src for existing in state.in_edges(libnode)):
             continue
         if isinstance(edge.src, nodes.CodeNode):
-            state.add_dependency(edge.src, libnode)
+            state.add_order(edge.src, libnode)
         else:
             state.add_edge(edge.src, None, libnode, None, Memlet())
 
@@ -141,7 +141,7 @@ def order_against_competing_writes(
             and any(e.src is source for e in state.in_edges(other.src))
         ):
             if isinstance(other.src, nodes.CodeNode):
-                state.add_dependency(other.src, libnode)
+                state.add_order(other.src, libnode)
             else:
                 state.add_edge(other.src, None, libnode, None, Memlet())
     after_source = sdutils.find_downstream_nodes(source, state)
@@ -151,7 +151,7 @@ def order_against_competing_writes(
         writer = state.entry_node(other.src) if isinstance(other.src, nodes.ExitNode) else other.src
         if writer in after_source and writer not in before_libnode and writer not in after_libnode:
             if isinstance(writer, nodes.CodeNode):
-                state.add_dependency(libnode, writer)
+                state.add_order(libnode, writer)
             else:
                 state.add_edge(libnode, None, writer, None, Memlet())
 
@@ -261,8 +261,8 @@ class InsertExplicitCopies(ppl.Pass):
             dst_node: nodes.AccessNode = edge.dst
             memlet: Memlet = edge.data
 
-            # An ordering edge, or one to or from a token, moves no data
-            if sdutils.moves_no_data(sdfg, state, edge):
+            # An ordering edge moves no data
+            if memlet.is_empty():
                 continue
 
             if self._only is not None and not self._only(state, edge):
@@ -383,7 +383,7 @@ class InsertExplicitCopies(ppl.Pass):
         """
         sdfg = state.sdfg
         inner_node = edge.dst if stage_in else edge.src
-        if not isinstance(inner_node, nodes.AccessNode) or sdutils.moves_no_data(sdfg, state, edge):
+        if not isinstance(inner_node, nodes.AccessNode) or edge.data.is_empty():
             return False
         # A reference-set edge binds a POINTER rather than moving data; lifting it would drop the
         # ``set`` connector and leave the Reference unbound.

@@ -241,18 +241,12 @@ def is_same_domain_constant(rhs: str, target_dtype: dtypes.typeclass) -> bool:
     return lit_domain is not None and lit_domain == dtype_numeric_domain(target_dtype)
 
 
-def ordering_edge(edge: MultiConnectorEdge[Memlet], tokens: list[Node]) -> bool:
-    """Whether ``edge`` only orders: an empty memlet, or one to or from an ordering token of ``tokens``."""
-    return (edge.data is not None and edge.data.is_empty()) or edge.src in tokens or edge.dst in tokens
-
-
 def data_in_edges(state: SDFGState, node: Node) -> dict[str | None, Any]:
     """In-edges of ``node`` keyed by destination connector, excluding ordering edges.
 
     Empty memlets carry WAR/WAW ordering between fused states; including them would delete a live dependency.
     """
-    tokens = state.adjacent_tokens(node)
-    return {e.dst_conn: e for e in state.in_edges(node) if not ordering_edge(e, tokens)}
+    return {e.dst_conn: e for e in state.in_edges(node) if not e.data.is_empty()}
 
 
 def data_out_edges(state: SDFGState, node: Node) -> list[MultiConnectorEdge[Memlet]]:
@@ -260,22 +254,16 @@ def data_out_edges(state: SDFGState, node: Node) -> list[MultiConnectorEdge[Meml
 
     Conversions take ``out_edges[0]``; an ordering edge first would wire output to a connector-less node.
     """
-    tokens = state.adjacent_tokens(node)
-    return [e for e in state.out_edges(node) if not ordering_edge(e, tokens)]
+    return [e for e in state.out_edges(node) if not e.data.is_empty()]
 
 
 def reanchor_order_edges(state: SDFGState, tasklet: Tasklet, replacement: Node) -> None:
     """Move ``tasklet``'s happens-before order onto ``replacement`` before the tasklet is removed.
 
-    ``replacement`` is the new lib node, or the destination AccessNode of a lowered copy; token pairs move with it.
+    ``replacement`` is the new lib node, or the destination AccessNode of a lowered copy.
     """
     before, after = state.ordering_neighbors(tasklet)
-    tokens = state.adjacent_tokens(tasklet)
     state.carry_order(before, after, [replacement], [replacement])
-    for token in tokens:
-        state.remove_node(token)
-        if not any(n.data == token.data for other in state.sdfg.states() for n in other.data_nodes()):
-            state.sdfg.remove_data(token.data, validate=False)
 
 
 def normalize_python_tasklet_body(body: str) -> str | None:

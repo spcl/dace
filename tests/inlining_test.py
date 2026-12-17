@@ -290,7 +290,7 @@ def test_empty_memlets():
     state.add_edge(
         nsdfg2_node, "field_a", state.add_write("field_a"), None, dace.Memlet.simple("field_a", subset_str="0")
     )
-    state.add_dependency(nsdfg1_node, nsdfg2_node)
+    state.add_order(nsdfg1_node, nsdfg2_node)
 
     sdfg.validate()
     sdfg.simplify()

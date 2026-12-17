@@ -1391,14 +1391,7 @@ def test_an_ordering_edge_out_of_the_map_is_kept_on_the_fissioned_maps():
 
     assert sdfg.apply_transformations(MapFission) > 0
 
-    dependencies = [
-        node
-        for node in state.successors(body)
-        if isinstance(node, nodes.AccessNode) and isinstance(sdfg.arrays[node.data], dace.data.Token)
-    ]
-    assert len(dependencies) == 1, "the later writer must stay ordered after the split maps"
-    assert list(state.successors(dependencies[0])) == [later]
-    assert len(state.in_edges(dependencies[0])) == 1
+    assert later in state.successors(body), "the later writer must stay ordered after the split maps"
     D = np.zeros(1)
     sdfg(A=A, B=B, D=D)
     assert np.allclose(B, expected) and D[0] == 7.0
