@@ -2313,10 +2313,10 @@ class MapFusionVertical(transformation.SingleStateTransformation):
         Both sides must be single-branch guarded nested SDFGs with one state, no interstate
         assignments, and symbol-only condition independent of Map parameters.
         """
+        from dace.transformation.interstate.move_if_into_map import single_meaningful_state
         from dace.transformation.passes.canonicalize.guards import (
             resolve_through_mapping,
             single_meaningful_conditional,
-            single_meaningful_state,
         )
 
         def guard(nsdfg: nodes.Node, params: list[str]) -> tuple[str, SDFGState] | None:
