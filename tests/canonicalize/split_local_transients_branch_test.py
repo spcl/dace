@@ -15,7 +15,7 @@ import dace
 from dace import InterstateEdge
 from dace.properties import CodeBlock
 from dace.sdfg.state import ConditionalBlock, ControlFlowRegion, LoopRegion
-from dace.transformation.passes.split_branch_transients import SplitBranchTransients
+from dace.transformation.passes.canonicalize.split_local_transients import SplitLocalTransients
 
 N = dace.symbol("N")
 
@@ -175,7 +175,7 @@ def test_a_buffer_read_before_its_allocation_keeps_one_container():
     """The second ``IF`` reads the first one's values before it allocates the buffer again: a copy per ``IF`` would
     lose them."""
     sdfg = build_in_sequence(read_first=True)
-    SplitBranchTransients().apply_pass(sdfg, {})
+    SplitLocalTransients().apply_pass(sdfg, {})
     assert [name for name in sdfg.arrays if name.startswith("buf")] == ["buf"]
 
 

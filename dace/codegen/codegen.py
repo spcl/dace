@@ -26,6 +26,7 @@ from dace.transformation.interstate.sdfg_nesting import InlineSDFG
 from dace.transformation.pass_pipeline import FixedPointPipeline, Pipeline
 from dace.transformation.passes import pattern_matching
 from dace.transformation.passes.analysis.scopes import ScopedSymbolResolver
+from dace.transformation.passes.canonicalize.split_local_transients import SplitLocalTransients
 from dace.transformation.passes.canonicalize_nested_index_names import CanonicalizeNestedIndexNames
 from dace.transformation.passes.cpu_specialization.specialize_transfers_under_threshold import (
     SpecializeTransfersUnderThreshold,
@@ -49,7 +50,6 @@ from dace.transformation.passes.relax_integer_powers import RelaxIntegerPowers
 from dace.transformation.passes.returns_to_output_buffers import ReturnsToOutputBuffers
 from dace.transformation.passes.scalar_promotion import PromoteScalarOutputsToArrays
 from dace.transformation.passes.simplification.control_flow_raising import ControlFlowRaising
-from dace.transformation.passes.split_branch_transients import SplitBranchTransients
 from dace.transformation.passes.unique_names import UniqueNames
 
 
@@ -450,7 +450,7 @@ def lower_and_generate_code(sdfg: SDFG, validate: bool) -> list[CodeObject]:
 
     # Data sized by a symbol that a region's incoming edge assigns can only be allocated once the region is entered.
     # A transient each branch of a conditional allocates with its own size gets a copy per branch, allocated there
-    SplitBranchTransients().apply_pass(sdfg, {})
+    SplitLocalTransients().apply_pass(sdfg, {})
     RegionBoundaryStates().apply_pass(sdfg, {})
 
     # Before generating the code, run type inference on the SDFG connectors

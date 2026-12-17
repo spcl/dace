@@ -12,11 +12,11 @@ from dace.memlet import Memlet
 from dace.optionals import required
 from dace.sdfg import graph as gr
 from dace.sdfg import nodes
-from dace.sdfg import utils as sdutil
 from dace.sdfg.scope import is_devicelevel_gpu
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation import transformation
 from dace.transformation.dataflow.redundant_array import same_extent
+from dace.transformation.passes import privatize_transients
 from dace.transformation.passes.analysis.loop_analysis import assigned_symbols, enclosing_loops
 from dace.transformation.passes.privatize_transients import nest_connector, path_leaves
 
@@ -490,55 +490,35 @@ def slice_private_binding(sdfg: SDFG, uses: Uses, name: str, code: dict[int, str
 def localize_slice(sdfg: SDFG, name: str, binding: SliceBinding) -> None:
     """Move ``name`` into the nested SDFG of ``binding`` as one block: the block dimensions become extent one in the body and every nest it is bound into, so each iteration allocates its own block."""
     (state, bound, nest, inner), dims, reshaped = binding
-    for sd, conn, edges in reshaped:
-        desc = sd.arrays[conn]
-        desc.set_shape(tuple(1 if d in dims else extent for d, extent in enumerate(desc.shape)))
-        for edge, sides in edges:
-            for other in sides:
-                named = edge.data.other_subset if other else edge.data.subset
-                block = subsets.Range([(0, 0, 1) if d in dims else r for d, r in enumerate(named.ranges)])
-                if other:
-                    edge.data.other_subset = block
-                else:
-                    edge.data.subset = block
-    desc = nest.sdfg.arrays[inner]
-    desc.transient = True
-    desc.lifetime = dtypes.AllocationLifetime.Scope
-    unbind(sdfg, name, state, bound, nest, inner)
+
+    def restate() -> None:
+        for sd, conn, edges in reshaped:
+            desc = sd.arrays[conn]
+            desc.set_shape(tuple(1 if d in dims else extent for d, extent in enumerate(desc.shape)))
+            for edge, sides in edges:
+                for other in sides:
+                    named = edge.data.other_subset if other else edge.data.subset
+                    block = subsets.Range([(0, 0, 1) if d in dims else r for d, r in enumerate(named.ranges)])
+                    if other:
+                        edge.data.other_subset = block
+                    else:
+                        edge.data.subset = block
+
+    privatize_transients.privatize_connector(sdfg, name, state, nest, inner, bound, restate)
 
 
 def localize(sdfg: SDFG, name: str, binding: LaneBinding) -> None:
     """Move ``name`` into the nested SDFG of ``binding`` as a one-element transient."""
     state, bound, nest, inner, edges = binding
-    desc = nest.sdfg.arrays[inner]
-    nest.sdfg.remove_data(inner, validate=False)
-    nest.sdfg.add_transient(inner, [1], desc.dtype, storage=dtypes.StorageType.Register)
-    for edge in edges:
-        edge.data.subset = subsets.Range([(0, 0, 1)])
-    unbind(sdfg, name, state, bound, nest, inner)
 
+    def restate() -> None:
+        desc = nest.sdfg.arrays[inner]
+        nest.sdfg.remove_data(inner, validate=False)
+        nest.sdfg.add_transient(inner, [1], desc.dtype, storage=dtypes.StorageType.Register)
+        for edge in edges:
+            edge.data.subset = subsets.Range([(0, 0, 1)])
 
-def unbind(
-    sdfg: SDFG,
-    name: str,
-    state: SDFGState,
-    bound: list[gr.MultiConnectorEdge[Memlet]],
-    nest: nodes.NestedSDFG,
-    inner: str,
-) -> None:
-    """Remove the edges binding ``name`` to ``nest``'s connector ``inner``, then ``name`` itself."""
-    for edge in bound:
-        sdutil.remove_edge_and_dangling_path(state, edge)
-    for conns, remove in (
-        (nest.in_connectors, nest.remove_in_connector),
-        (nest.out_connectors, nest.remove_out_connector),
-    ):
-        if inner in conns:
-            remove(inner)
-    for node in [n for n in state.data_nodes() if n.data == name]:
-        if state.degree(node) == 0:
-            state.remove_node(node)
-    sdfg.remove_data(name, validate=False)
+    privatize_transients.privatize_connector(sdfg, name, state, nest, inner, bound, restate)
 
 
 def shrinks_the_buffer(desc: data.Array, size: tuple[Any, ...]) -> bool:
