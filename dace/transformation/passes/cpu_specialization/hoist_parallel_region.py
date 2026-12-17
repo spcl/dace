@@ -498,6 +498,32 @@ def _shares_real_work(entry: nodes.MapEntry, state: SDFGState, resolver: SymbolR
     return False
 
 
+def nested_team(node: nodes.Node) -> nodes.MapEntry | None:
+    """The team map of ``node`` if it is a nested SDFG that is one thread team (an expanded CPU ``ScatterReduce``): one
+    state holding access nodes and one unit ``CPU_Persistent`` map; else ``None``."""
+    if not isinstance(node, nodes.NestedSDFG) or len(node.sdfg.nodes()) != 1:
+        return None
+    state = node.sdfg.nodes()[0]
+    if not isinstance(state, SDFGState):
+        return None
+    entries = [n for n in state.nodes() if isinstance(n, nodes.MapEntry)]
+    if len(entries) != 1 or entries[0].map.schedule != dtypes.ScheduleType.CPU_Persistent:
+        return None
+    if entries[0].map.range.num_elements() != 1:
+        return None
+    if any(not isinstance(n, nodes.AccessNode) for n in top_level_nodes(state) if n is not entries[0]):
+        return None
+    return entries[0]
+
+
+def join_team(entry: nodes.MapEntry, state: SDFGState) -> None:
+    """Run the team of ``entry`` on the threads of the enclosing team: every thread runs its body, whose maps share
+    their iterations out among them, then waits for the others where the team's own region would have ended."""
+    entry.map.schedule = dtypes.ScheduleType.Sequential
+    barrier = state.add_tasklet(f"{entry.map.label}_join", {}, {}, "#pragma omp barrier", language=dtypes.Language.CPP)
+    state.add_nedge(state.exit_node(entry), barrier, Memlet())
+
+
 def replication_free(loop: LoopRegion, resolver: SymbolResolver, memo: dict[nodes.MapEntry, bool]) -> bool:
     """Condition (H): every statement at the top level of ``loop``'s states is a worksharing map or one
     :func:`share_out_bulk_statements` repairs, and at least one worksharing map is there already.
@@ -521,6 +547,10 @@ def replication_free(loop: LoopRegion, resolver: SymbolResolver, memo: dict[node
                 or elementwise(node)
                 or small_reduction(node, block, resolver)
             ):
+                continue
+            # A team of its own joins the loop's team: its maps share their iterations out among those threads
+            if nested_team(node) is not None:
+                worksharing = True
                 continue
             if isinstance(node, (nodes.MapEntry, nodes.MapExit)) and node.map.schedule == WORKSHARED:
                 entry = block.entry_node(node) if isinstance(node, nodes.MapExit) else node
@@ -1013,6 +1043,11 @@ def outline(loop: LoopRegion, sdfg: SDFG, keep_outside: set[str]) -> None:
             for node in top_level_nodes(block):
                 if isinstance(node, nodes.Tasklet):
                     wrap_code_node_in_unit_map(block, node, WORKSHARED, "_single")
+    for block in nsdfg.sdfg.states():
+        for node in top_level_nodes(block):
+            entry = nested_team(node)
+            if entry is not None:
+                join_team(entry, node.sdfg.nodes()[0])
     team, _ = wrap_code_node_in_unit_map(state, nsdfg, dtypes.ScheduleType.CPU_Persistent, "_team")
     if work is not None:
         team.map.omp_team_work = work / sympy.Integer(PARALLEL_MIN_WORK_PER_THREAD)

@@ -281,14 +281,14 @@ def lower(shape: KernelShape, name: str, slices: int | None, per_warp: bool = Fa
     # Fill the buffer with the identity
     block, block_exit, walk, walk_exit, k = elementwise(state, f"{buffer}_init", dims, walked)
     literal = bps.identity_literal(desc.dtype, redtype)
-    fill = state.add_tasklet(f"{buffer}_identity", {}, {"out"}, f"out = {literal};", language=dtypes.Language.CPP)
+    fill = state.add_tasklet(f"{buffer}_identity", {}, {"__out"}, f"__out = {literal};", language=dtypes.Language.CPP)
     state.add_nedge(walk, fill, Memlet())
     state.add_memlet_path(
         fill,
         walk_exit,
         block_exit,
         initialized,
-        src_conn="out",
+        src_conn="__out",
         memlet=Memlet(data=buffer, subset=element_subset(k, buffer_desc if per_warp else desc, walked_lead)),
     )
     state.add_nedge(kernel, block, Memlet())
@@ -298,13 +298,13 @@ def lower(shape: KernelShape, name: str, slices: int | None, per_warp: bool = Fa
 
     # One atomic per element commits it
     block, block_exit, walk, walk_exit, k = elementwise(state, f"{buffer}_commit", dims, walked)
-    move = state.add_tasklet(f"{buffer}_commit_move", {"inp"}, {"out"}, "out = inp")
+    move = state.add_tasklet(f"{buffer}_commit_move", {"__inp"}, {"__out"}, "__out = __inp")
     state.add_memlet_path(
         committed,
         block,
         walk,
         move,
-        dst_conn="inp",
+        dst_conn="__inp",
         memlet=Memlet(data=buffer, subset=element_subset(k, buffer_desc if per_warp else desc, walked_lead)),
     )
     (final,) = {e.dst_conn for e in writes}
@@ -314,7 +314,7 @@ def lower(shape: KernelShape, name: str, slices: int | None, per_warp: bool = Fa
         walk_exit,
         block_exit,
         kernel_exit,
-        src_conn="out",
+        src_conn="__out",
         dst_conn=final,
         memlet=Memlet(data=name, subset=element_subset(element, desc, []), wcr=wcr),
     )

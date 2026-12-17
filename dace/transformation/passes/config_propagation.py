@@ -175,7 +175,6 @@ class ConfigPropagation(ppl.Pass):
         root.arg_names = list(sdfg.arg_names)
         root.constants_prop = copy.deepcopy(sdfg.constants_prop)
         root.openmp_sections = sdfg.openmp_sections
-        root.openmp_array_reductions = sdfg.openmp_array_reductions
         # Symbols first: a descriptor added before the symbols its shape uses declares them with the default type
         for name in sorted(str(s) for s in sdfg.free_symbols):
             root.add_symbol(name, sdfg.symbols[name])

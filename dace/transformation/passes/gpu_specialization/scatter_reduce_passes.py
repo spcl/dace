@@ -15,8 +15,6 @@
 import copy
 from typing import Any
 
-from ordered_set import OrderedSet
-
 from dace import SDFG, dtypes, properties, symbolic
 from dace.codegen.common import gpu_warp_size
 from dace.libraries.standard.nodes.scatter_reduce import ScatterReduce
@@ -30,8 +28,6 @@ from dace.transformation.passes.analysis import block_private_scatter as bps
 from dace.transformation.passes.analysis import scatter_privatization
 from dace.transformation.passes.analysis.scatter_reductions import (
     PRIVATIZABLE_OPS,
-    data_dependent_scatter_wcr_edge,
-    map_is_parallel,
     scatter_reductions,
 )
 from dace.transformation.passes.cpu_specialization.thread_private_scatter import CPU_PARALLEL, find_parallel_map
@@ -123,28 +119,33 @@ class LiftScatterToScatterReduce(ppl.Pass):
         return 1
 
 
+def runs_on_threads(state: SDFGState, entry: nodes.MapEntry) -> bool:
+    """Whether the CPU map ``entry`` shares its iterations out among threads: its schedule is not ``Sequential`` and
+    every map enclosing it is (a map inside a parallel one runs on the one thread of its outer iteration)."""
+    if entry.map.schedule == dtypes.ScheduleType.Sequential:
+        return False
+    scope = state.entry_node(entry)
+    while scope is not None:
+        if scope.map.schedule != dtypes.ScheduleType.Sequential:
+            return False
+        scope = state.entry_node(scope)
+    return True
+
+
 def cpu_scatter_targets(state: SDFGState, entry: nodes.MapEntry) -> list[str]:
     """The arrays the parallel CPU map ``entry`` folds into that a copy per thread can take: one operator with an
     identity, an array with no start offset the map does not read, of a size no enclosing map grows."""
     # A map the range privatization took keeps its copies of only the rows its chunks write
-    if not map_is_parallel(state, entry) or entry.map.omp_range_privatize:
+    if not runs_on_threads(state, entry) or entry.map.omp_range_privatize:
         return []
     sdfg = state.sdfg
-    # Only a fold through data-dependent indices: the CPU parallel axes already gave a plain fold its copies
-    scattered = OrderedSet(
-        scatter_privatization.resolve_root_data(state, state.memlet_path(edge)[-1].dst)
-        for node in state.scope_children()[entry]
-        if isinstance(node, nodes.NestedSDFG)
-        for edge in state.out_edges(node)
-        if data_dependent_scatter_wcr_edge(node, edge.src_conn) is not None
-        and isinstance(state.memlet_path(edge)[-1].dst, nodes.AccessNode)
-    )
     return [
         name
         for name, redtype in scatter_reductions(state, entry).items()
-        if name in scattered
-        and redtype in PRIVATIZABLE_OPS
+        if redtype in PRIVATIZABLE_OPS
         and scatter_privatization.plain_array(sdfg.arrays[name])
+        # One element folds through an OpenMP reduction clause, as a scalar does
+        and sdfg.arrays[name].total_size != 1
         and not scatter_privatization.accumulator_scales_with_map(sdfg.arrays[name], entry)
     ]
 
@@ -199,10 +200,12 @@ class LiftCPUScatterToScatterReduce(ppl.Pass):
 
     def apply_pass(self, sdfg: SDFG, pipeline_results: dict[str, Any]) -> int | None:
         """:returns: The number of maps lifted, or ``None`` if none."""
+        # Collected before any lift, which moves the maps it encloses out of their state: none of those runs on
+        # threads, so none is collected
         maps = [
             (n, s)
             for n, s in sdfg.all_nodes_recursive()
-            if isinstance(n, nodes.MapEntry) and n.map.schedule in CPU_PARALLEL
+            if isinstance(n, nodes.MapEntry) and n.map.schedule in CPU_PARALLEL and runs_on_threads(s, n)
         ]
         count = 0
         for entry, state in maps:
@@ -365,7 +368,21 @@ class ExpandScatterReduce(ppl.Pass):
         InlineSDFG.apply_to(state.sdfg, nested_sdfg=nested, save=False, annotate=False)
 
 
+def privatize_cpu_scatters(sdfg: SDFG) -> int | None:
+    """Fold every array reduction of a parallel CPU map of ``sdfg`` a copy per thread can take into such copies: lift
+    each map to a :class:`ScatterReduce`, choose its implementation, expand it.
+
+    :returns: The number of maps privatized, or ``None`` if none.
+    """
+    lifted = LiftCPUScatterToScatterReduce().apply_pass(sdfg, {})
+    if lifted is not None:
+        SpecializeScatterReduce().apply_pass(sdfg, {})
+        ExpandScatterReduce().apply_pass(sdfg, {})
+    return lifted
+
+
 __all__ = [
+    "privatize_cpu_scatters",
     "LiftScatterToScatterReduce",
     "LiftCPUScatterToScatterReduce",
     "SpecializeScatterReduce",

@@ -44,6 +44,7 @@ from dace import nodes
 from dace.config import set_temporary
 from dace.sdfg.dealias import convert_legacy_nested_sdfgs
 from dace.transformation.passes.analysis.scatter_reductions import data_dependent_scatter_wcr_edge
+from dace.transformation.passes.canonicalize.finalize import finalize_for_target
 from dace.transformation.passes.canonicalize.normalization.normalize_wcr import NormalizeWCR
 from dace.transformation.passes.canonicalize.pipeline import canonicalize
 from dace.transformation.passes.cpu_specialization.pipeline import cpu_specialize
@@ -71,6 +72,15 @@ def subtracted_histogram(binidx: dace.int64[N], weights: dace.float64[N]):
 
 
 # Helpers
+def privatized_folds(sdfg: dace.SDFG) -> list:
+    """The scatter folds CPU finalization privatized: maps range-privatized, and copies per thread."""
+    return [
+        node
+        for node, _ in sdfg.all_nodes_recursive()
+        if isinstance(node, dace.nodes.MapEntry) and node.map.omp_range_privatize
+    ] + [name for g in sdfg.all_sdfgs_recursive() for name in g.arrays if name.endswith("_thread_private")]
+
+
 def codegen_text(sdfg: dace.SDFG) -> str:
     """Generated C++ for ``sdfg``, pinned to the generator canonicalize targets.
 
@@ -261,13 +271,14 @@ def test_normalize_wcr_source_skips_scatter_sink_regardless_of_op():
 # CPU end-to-end: parallel privatizes, refuse cases fall back
 # Reproducer: canon: schedule-aware finalize + perf/correctness fixes (snapshot) (9501372125)
 def test_cpu_parallel_reducible_scatter_privatized_and_bit_exact():
-    """Regression guard (do not over-refuse): the parallel ``+`` histogram STILL privatizes to
-    the fast ``reduction(+:hist[0:n])`` clause, with no ``_nnr_out`` buffer, and matches numpy."""
+    """Regression guard (do not over-refuse): the parallel ``+`` histogram STILL folds into private
+    copies, with no ``_nnr_out`` buffer, and matches numpy."""
     sdfg = weighted_histogram.to_sdfg(simplify=True)
     unique_build(sdfg, "par_plus")
     canonicalize(sdfg, validate=True, target="cpu")
+    finalize_for_target(sdfg, "cpu")
     code = codegen_text(sdfg)
-    assert "reduction(+:" in code, "a parallel reducible scatter must keep the fast OpenMP reduction"
+    assert privatized_folds(sdfg), "a parallel reducible scatter folds into private copies"
     assert "_nnr_out" not in code, "no per-iteration whole-array scatter buffer"
 
     rng = np.random.default_rng(0)

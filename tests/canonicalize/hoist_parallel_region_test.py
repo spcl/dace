@@ -985,7 +985,6 @@ def test_a_one_element_reduction_in_the_team_reduces_into_the_shared_section():
     )
     outer.add_edge(seed, total, dace.InterstateEdge())
     outer.add_edge(total, body, dace.InterstateEdge())
-    sdfg.openmp_array_reductions = True
     sdfg.validate()
     assert HoistParallelRegion().apply_pass(sdfg, {}) == 1
     assert teams(sdfg) == 1

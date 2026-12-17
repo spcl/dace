@@ -49,7 +49,6 @@ def render_range_private(
     specialization leaves them."""
     sdfg = program.to_sdfg(simplify=True)
     sdfg.name = name
-    sdfg.openmp_array_reductions = True
     for node, parent in sdfg.all_nodes_recursive():
         if isinstance(node, dace.nodes.MapEntry):
             node.map.schedule = dace.ScheduleType.CPU_Multicore

@@ -1342,9 +1342,6 @@ def canonicalize_under_authority(
         if isinstance(region, ControlFlowRegion) and len(region.source_nodes()) == 1:
             region._start_block = None
             region._cached_start_block = None
-    # Whole-buffer WCR accumulators codegen as OpenMP array-section reductions.
-    for nested in sdfg.all_sdfgs_recursive():
-        nested.openmp_array_reductions = True
     # Pipeline opts out of omp sections; a global opt-in must not undo it.
     assert not any(nested.openmp_sections for nested in sdfg.all_sdfgs_recursive())
     return sdfg

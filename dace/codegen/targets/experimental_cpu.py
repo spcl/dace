@@ -256,11 +256,6 @@ def replace_float_literals(expr: str) -> str:
 COMPLEX_TYPES = (dtypes.complex64, dtypes.complex128)
 
 
-def array_reductions_enabled(sdfg: SDFG) -> bool:
-    """Whether ``sdfg`` or its root enables OpenMP array-section reductions."""
-    return sdfg.openmp_array_reductions or sdfg.root_sdfg.openmp_array_reductions
-
-
 def contiguous_element_count(desc):
     """Element count for a plain, 0-offset, C-contiguous ``Array``/``ArrayView``; else ``None``."""
     # Exact types only -- other subclasses (Reference, Stream) are not plain buffers.
@@ -283,14 +278,6 @@ def contiguous_element_count(desc):
     except TypeError:
         return None
     return acc
-
-
-def written_span(desc: dt.Array, subset: subsets.Subset | None, count):
-    """Flat section length starting at 0 covering ``subset``; GCC 16 miscompiles nonzero lower bounds."""
-    if subset is None or subset.dims() != len(desc.strides):
-        return count
-    last = sum(high * stride for high, stride in zip(subset.max_element(), desc.strides))
-    return symbolic.simplify(last + 1)
 
 
 def omp_reduction_writes(sdfg: SDFG, state: SDFGState, map_entry: nodes.MapEntry, map_exit: nodes.MapExit):
@@ -351,44 +338,6 @@ def omp_reduction_writes(sdfg: SDFG, state: SDFGState, map_entry: nodes.MapEntry
         ):
             continue
         yield iedge, oedge, desc, op_str
-
-
-def array_section(
-    state: SDFGState,
-    map_entry: nodes.MapEntry,
-    iedge: MultiConnectorEdge[mmlt.Memlet],
-    oedge: MultiConnectorEdge[mmlt.Memlet],
-    desc: dt.Data,
-) -> tuple[symbolic.SymbolicType, symbolic.SymbolicType] | None:
-    """``(element count, written span)`` of the OpenMP array section reducing ``iedge`` into ``desc``; else ``None``."""
-    count = contiguous_element_count(desc)
-    if count is None:
-        return None
-    length = written_span(desc, oedge.data.get_dst_subset(oedge, state), count)
-    # A section sized by the iteration space would copy it per thread; use atomics instead.
-    if symbolic.symlist(length).keys() & map_entry.map.range.free_symbols:
-        return None
-    # Standalone dynamic scatters and non-complex types take per-element atomics.
-    if cpf_lowering.standalone() and iedge.data.dynamic and desc.dtype not in COMPLEX_TYPES:
-        return None
-    return count, length
-
-
-def one_section_per_array(clauses: list[tuple], whole_targets: dict[str, str]) -> list[tuple]:
-    """``clauses`` with one section per array: OpenMP refuses an array in two reduction clauses, so an
-    array reduced through two different spans falls back to its whole buffer."""
-    targets: dict[str, OrderedSet] = {}
-    for unused_op, target, name, unused_declare in clauses:
-        targets.setdefault(name, OrderedSet()).add(target)
-    out = []
-    seen = OrderedSet()
-    for op_str, target, name, declare in clauses:
-        if len(targets[name]) > 1:
-            target = whole_targets[name]
-        if (op_str, target) not in seen:
-            seen.add((op_str, target))
-            out.append((op_str, target, name, declare))
-    return out
 
 
 def reduction_alias(sdfg: SDFG, name: str) -> str | None:
@@ -452,10 +401,6 @@ def hands_on_unchanged(
 
 #: The pragma of a loop whose iterations run as vector lanes of one thread.
 SIMD_PRAGMA = re.compile(r"^\s*#pragma omp simd\b", re.MULTILINE)
-#: An array section of a thread pragma's ``reduction`` clause: ``reduction(+:h[0:M])`` -> ``h``, ``0``, ``M``.
-REDUCED_SECTION = re.compile(r"#pragma omp parallel\b.*?\breduction\([^:]+:\s*(\w+)\[([^:\]]+):([^\]]+)\]")
-
-
 #: The class-line note of a standalone range-privatized map (``ExperimentalCPUCodeGen.open_standalone_range_private``).
 RANGE_PRIVATE_NOTE = (
     "; each thread holds a private copy of only the rows its chunk writes (range-private, see the lowering above), "
@@ -463,20 +408,6 @@ RANGE_PRIVATE_NOTE = (
 )
 #: What a multi-dimensional range-privatized map's loop says in place of :data:`MAP_DIMENSIONS`.
 COLLAPSED_DIMENSIONS = "the {count} parallel loops over {params} run as one loop over {counter}, which steps {params}"
-
-
-def with_private_copies(text: str, header: CodeIOStream) -> str:
-    """``text`` annotated with the per-thread private-copy cost of array-section reductions."""
-    sections = REDUCED_SECTION.findall(header.getvalue())
-    if not sections or not text.startswith(LoopClass.PARALLEL.prefix):
-        return text
-    first, newline, notes = text.partition("\n")
-    for name, start, length in sections:
-        first += (
-            f"; each thread holds a private copy of the {length} elements {name}[{start}:{length}], combined into "
-            f"{name} after the loop; alt: omp atomic updates of {name}, where a copy per thread does not fit in memory"
-        )
-    return f"{first}{newline}{notes}"
 
 
 # ``<array>_idx`` / symbolic ``<array>_size`` qualifier: host+device callable, inlined, constexpr.
@@ -850,8 +781,6 @@ class ExperimentalCPUCodeGen(CPUCodeGen):
         #: Per-SDFG "may be written" sets, for :meth:`standalone_readonly`. Keyed by id because a
         #: descriptor set is asked for once per pointer connector and the walk behind it is not free.
         self._standalone_mutated: dict[int, set[str]] = {}
-        #: Per-SDFG :meth:`reduction_section_symbols`, keyed by id like the free-symbol cache of the frame.
-        self._section_symbols: dict[int, tuple[SDFG, frozenset[str]]] = {}
         # Stack of {memlet_data_name -> op_str} -- one frame per enclosing
         # OpenMP-reducible map. ``write_and_resolve_expr`` checks the union
         # of frames before emitting a WCR atomic: if the target is already
@@ -970,7 +899,7 @@ class ExperimentalCPUCodeGen(CPUCodeGen):
         header = CodeIOStream()
         self.emit_map_entry(sdfg, cfg, dfg, state_id, node, function_stream, header)
         simd = SIMD_PRAGMA.search(header.getvalue()) is not None
-        text = with_private_copies(self.with_not_parallelized(sdfg, cfg.state(state_id), node, text, simd), header)
+        text = self.with_not_parallelized(sdfg, cfg.state(state_id), node, text, simd)
         # A standalone range-privatized map's loop is the body loop after its rebuild and pre-pass loops
         plan = self._range_private_maps.get(node.map)
         lead, body = "", header.getvalue()
@@ -3327,43 +3256,8 @@ class ExperimentalCPUCodeGen(CPUCodeGen):
         return ctypes
 
     def nsdfg_symbols(self, nsdfg: SDFG) -> frozenset[str]:
-        """The symbols of ``nsdfg`` its function takes (header and call): those its code uses, and those its
-        OpenMP array-section reduction clauses spell (:meth:`reduction_section_symbols`)."""
-        return self._frame.free_symbols(nsdfg, keep_defined_in_mapping=True) | self.reduction_section_symbols(nsdfg)
-
-    def reduction_section_symbols(self, sdfg: SDFG) -> frozenset[str]:
-        """Symbols of ``sdfg`` that the OpenMP array-section reduction clauses in it, or in the SDFGs it nests, spell.
-
-        A section is often the whole accumulator, ``A[0:n]``, and ``n`` the extent of an argument array, which the
-        used symbols leave out: the code passes the array's pointer, never its extent. A nested SDFG holding such a
-        clause (the body of a ``HoistParallelRegion`` thread team) must take ``n`` too, or the clause names an
-        undeclared symbol. The scan applies the clause's structural conditions (:func:`omp_reduction_writes`,
-        :func:`array_section`), so a clause the map then drops costs at most one unused argument.
-        """
-        cached = self._section_symbols.get(id(sdfg))
-        if cached is not None and cached[0] is sdfg:
-            return cached[1]
-        sections = array_reductions_enabled(sdfg)
-        result: set[str] = set()
-        for state in sdfg.states():
-            for node in state.nodes():
-                if isinstance(node, nodes.NestedSDFG):
-                    inner = self.reduction_section_symbols(node.sdfg)
-                    for name in inner & node.symbol_mapping.keys():
-                        result |= symbolic.symlist(node.symbol_mapping[name]).keys()
-                elif (
-                    sections
-                    and isinstance(node, nodes.MapExit)
-                    and node.map.schedule == dtypes.ScheduleType.CPU_Multicore
-                ):
-                    entry = state.entry_node(node)
-                    for iedge, oedge, desc, _ in omp_reduction_writes(sdfg, state, entry, node):
-                        section = array_section(state, entry, iedge, oedge, desc)
-                        if section is not None:
-                            result |= symbolic.symlist(section).keys()
-        frozen = frozenset(result)
-        self._section_symbols[id(sdfg)] = (sdfg, frozen)
-        return frozen
+        """The symbols of ``nsdfg`` its function takes (header and call): those its code uses."""
+        return self._frame.free_symbols(nsdfg, keep_defined_in_mapping=True)
 
     def generate_nsdfg_header(self, sdfg, cfg, state, state_id, node, memlet_references, sdfg_label, state_struct=True):
         arguments = []
@@ -3908,12 +3802,11 @@ class ExperimentalCPUCodeGen(CPUCodeGen):
     def collect_omp_reductions(self, sdfg: SDFG, state: SDFGState, map_entry: nodes.MapEntry):
         """Eligible WCR accumulators for OpenMP ``reduction(...)`` clauses, as clause tuples.
 
-        Targets are loop-invariant, unread in the map body, and either scalars or enabled contiguous
+        Targets are loop-invariant, unread in the map body, and either scalars or single-element
         arrays; every write through the exit must be covered, and complex types need a declaration.
         """
         out = []
         seen = set()
-        whole_targets: dict[str, str] = {}
         try:
             map_exit = state.exit_node(map_entry)
         except (KeyError, StopIteration):
@@ -3927,24 +3820,17 @@ class ExperimentalCPUCodeGen(CPUCodeGen):
         # The reduction targets reachable from the map scope.
         for iedge, oedge, desc, op_str in omp_reduction_writes(sdfg, state, map_entry, map_exit):
             var_name = reduction_alias(sdfg, oedge.dst.data) or self.ptr(oedge.dst.data, desc, sdfg)
-            # Scalars are always eligible; arrays need openmp_array_reductions and contiguity.
-            is_scalar = isinstance(desc, dt.Scalar)
+            # Scalars and single-element arrays only: a larger array folds through a ScatterReduce copy per thread.
             declare = None
-            if is_scalar:
+            if isinstance(desc, dt.Scalar):
                 # Pointer-held scalars reduce through their single element.
                 try:
                     by_pointer = self._dispatcher.defined_vars.get(var_name)[0] == DefinedType.Pointer
                 except KeyError:
                     by_pointer = False
                 clause_target = f"{var_name}[0:1]" if by_pointer else var_name
-            elif array_reductions_enabled(sdfg):
-                # Size the clause to the written span, not the whole buffer.
-                section = array_section(state, map_entry, iedge, oedge, desc)
-                if section is None:
-                    continue
-                count, length = section
-                clause_target = "%s[0:%s]" % (var_name, cpp.sym2cpp(length))
-                whole_targets[oedge.dst.data] = "%s[0:%s]" % (var_name, cpp.sym2cpp(count))
+            elif contiguous_element_count(desc) == 1:
+                clause_target = f"{var_name}[0:1]"
             else:
                 continue
 
@@ -3963,7 +3849,7 @@ class ExperimentalCPUCodeGen(CPUCodeGen):
             seen.add(key)
             out.append((op_str, clause_target, oedge.dst.data, declare))
         out = [clause for clause in out if covered[written_as[clause[2]]] == writers[written_as[clause[2]]]]
-        return one_section_per_array(out, whole_targets)
+        return out
 
     def range_private_targets(self, sdfg: SDFG, state: SDFGState, map_entry: nodes.MapEntry) -> dict[str, tuple]:
         """Range-privatized scatter reductions of ``map_entry``."""

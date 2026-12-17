@@ -90,11 +90,11 @@ def lower_target(state: SDFGState, entry: nodes.MapEntry, name: str) -> None:
     # The thread fills its copy with the identity before its share of the map
     init, init_exit, k = sequential_walk(state, f"{private}_init", total)
     identity = bps.identity_literal(desc.dtype, redtype)
-    fill = state.add_tasklet(f"{private}_identity", {}, {"out"}, f"out = {identity};", language=dtypes.Language.CPP)
+    fill = state.add_tasklet(f"{private}_identity", {}, {"__out"}, f"__out = {identity};", language=dtypes.Language.CPP)
     initialized = state.add_access(private)
     state.add_nedge(init, fill, Memlet())
     state.add_memlet_path(
-        fill, init_exit, initialized, src_conn="out", memlet=Memlet(data=private, subset=element_subset(k, desc, []))
+        fill, init_exit, initialized, src_conn="__out", memlet=Memlet(data=private, subset=element_subset(k, desc, []))
     )
     state.add_nedge(initialized, entry, Memlet())
 
@@ -117,15 +117,15 @@ def lower_target(state: SDFGState, entry: nodes.MapEntry, name: str) -> None:
 
     # One atomic per element commits it
     commit, commit_exit, k = sequential_walk(state, f"{private}_commit", total)
-    move = state.add_tasklet(f"{private}_commit_move", {"inp"}, {"out"}, "out = inp")
+    move = state.add_tasklet(f"{private}_commit_move", {"__inp"}, {"__out"}, "__out = __inp")
     state.add_memlet_path(
-        folded, commit, move, dst_conn="inp", memlet=Memlet(data=private, subset=element_subset(k, desc, []))
+        folded, commit, move, dst_conn="__inp", memlet=Memlet(data=private, subset=element_subset(k, desc, []))
     )
     state.add_memlet_path(
         move,
         commit_exit,
         targets[0],
-        src_conn="out",
+        src_conn="__out",
         memlet=Memlet(data=name, subset=element_subset(k, desc, []), wcr=commit_wcr),
     )
     for target in targets:

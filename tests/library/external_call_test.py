@@ -609,12 +609,10 @@ def parallel_total(a: dace.float64[N], out: dace.float64[1]):
 
 def test_a_kernel_cut_from_a_program_with_array_reductions_reduces_its_accumulator_argument():
     sdfg = parallel_total.to_sdfg(simplify=True)
-    sdfg.openmp_array_reductions = True  # what canonicalize sets on its output
     (call,) = passes.outline_to_external_calls(sdfg)
 
     code = cpf.render(call.standalone_sdfg, check_compiles=False).code
 
-    assert call.standalone_sdfg.openmp_array_reductions
     # the one-element accumulator reduces in a local scalar stored back to the argument
     (local,) = set(re.findall(r"reduction\(\+:(__red_0_\w*_out_out)\)", code))
     assert f"_out_out[0] = {local};" in code

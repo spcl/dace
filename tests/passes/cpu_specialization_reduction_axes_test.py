@@ -15,6 +15,7 @@ from dace.sdfg.state import ConditionalBlock
 from dace.symbolic import Scale
 from dace.transformation.passes.analysis.owner_axes import owned_by_iteration
 from dace.transformation.passes.cpu_specialization.decide_cpu_parallel_axes import DecideCpuParallelAxes
+from dace.transformation.passes.gpu_specialization.scatter_reduce_passes import privatize_cpu_scatters
 
 N = 64
 
@@ -109,6 +110,11 @@ def test_a_reduction_to_one_element_is_left_to_the_openmp_reduction_clause():
     assert DecideCpuParallelAxes().apply_pass(sdfg, {}) is None
 
 
+def fold_atomics(code: str) -> list[str]:
+    """The atomics of ``code`` outside the commit of a copy per thread: the fold itself must take none."""
+    return [line for line in code.splitlines() if "atomic" in line and "_thread_private_commit" not in line]
+
+
 def test_a_reduction_indexed_by_a_small_axis_loops_over_it_outside_one_parallel_map():
     """ICON velocity's ``max_abs_vcfl[blk]`` over few blocks, reduced over levels and cells: sharing out the blocks
     leaves the threads idle, so the blocks become the outer loop and the reduced axes one parallel map inside, whose
@@ -133,9 +139,9 @@ def test_a_reduction_indexed_by_a_small_axis_loops_over_it_outside_one_parallel_
         if isinstance(node, nodes.MapEntry)
     )
     assert maps == [(["b"], dtypes.ScheduleType.Sequential), (["k", "i"], dtypes.ScheduleType.CPU_Multicore)], maps
-    sdfg.openmp_array_reductions = True
+    assert privatize_cpu_scatters(sdfg) == 1
     code = "".join(obj.clean_code for obj in sdfg.generate_code())
-    assert "reduction(max:m[" in code and "atomic" not in code, "each block's peak is one OpenMP reduction"
+    assert "m_thread_private" in code and not fold_atomics(code), "each thread folds a block's peak into its own copy"
 
     a = np.random.default_rng(7).standard_normal((3, N, N))
     m = np.full(3, -np.inf)
@@ -229,16 +235,16 @@ def test_a_contiguous_indexing_axis_is_shared_out_in_stripes_walked_inside_the_r
         schedule=dtypes.ScheduleType.CPU_Multicore,
         external_edges=True,
     )
-    # As canonicalize leaves it: a fold into a whole small array may take OpenMP's array reduction
-    sdfg.openmp_array_reductions = True
     assert DecideCpuParallelAxes().apply_pass(sdfg, {}) == 1
     assert versions(sdfg) == {
         "stripes": [(["tile_j"], dtypes.ScheduleType.CPU_Multicore), (["i", "j"], dtypes.ScheduleType.Sequential)],
         "per_thread_copies": [(["i"], dtypes.ScheduleType.CPU_Multicore), (["j"], dtypes.ScheduleType.Sequential)],
     }, versions(sdfg)
+    # Before the copies: the versions are the axes' decision, the copies the lowering of one version
+    assert privatize_cpu_scatters(sdfg) == 1
     code = "".join(obj.clean_code for obj in sdfg.generate_code())
-    assert "atomic" not in code, "each stripe is one iteration's own, and each thread folds into its own copy"
-    assert "reduction(max:m[0:192])" in code, code
+    assert "m_thread_private" in code, code
+    assert not fold_atomics(code), "each stripe is one iteration's own, and each thread folds into its own copy"
 
     h = np.random.default_rng(11).standard_normal((N, 3 * N))
     m = np.zeros(3 * N)
@@ -294,7 +300,6 @@ def test_the_stripe_count_includes_the_indexing_axes_collapsed_with_the_stripes(
         schedule=dtypes.ScheduleType.CPU_Multicore,
         external_edges=True,
     )
-    sdfg.openmp_array_reductions = True
     assert DecideCpuParallelAxes().apply_pass(sdfg, {}) == 1
     [versioned] = [
         block
@@ -394,8 +399,18 @@ def test_a_column_sum_beside_a_row_read_is_striped_along_the_columns():
     assert folds, "counts is folded into one cluster at a time inside a map"
     # Collapsed to [points, clusters], the fold is versioned on the stripe count: with a few clusters the points are
     # shared out, every thread walking whole rows of onehot into its own copy of counts
-    shared = [owner.entry_node(node) for node, owner in folds if owner.parent_graph.label == "per_thread_copies"]
-    assert len(shared) == 1 and shared[0].map.schedule == dtypes.ScheduleType.CPU_Multicore, folds
+    shared = [
+        node
+        for node, owner in sdfg.all_nodes_recursive()
+        if isinstance(node, nodes.MapEntry)
+        and owner.entry_node(node) is None
+        and node.map.schedule == dtypes.ScheduleType.CPU_Multicore
+        and any(
+            e.data.data == "counts_thread_private" and e.data.wcr is not None
+            for e in owner.in_edges(owner.exit_node(node))
+        )
+    ]
+    assert len(shared) == 1, shared
     assert shared[0].map.range.size() == [npoints], shared[0].map.range
 
     rng = np.random.default_rng(20261130)

@@ -16,6 +16,7 @@ import numpy as np
 import pytest
 
 import dace
+from dace.transformation.passes.gpu_specialization.scatter_reduce_passes import privatize_cpu_scatters
 
 N = dace.symbol("N")
 
@@ -70,11 +71,10 @@ def _compile_and_read_src(sdfg: dace.SDFG):
         return csdfg, f.read()
 
 
-def test_complex_scalar_wcr_declares_reduction_without_flag():
-    """A complex scalar accumulator takes the ``declare reduction`` with ``openmp_array_reductions`` off: a plain
+def test_complex_scalar_wcr_declares_reduction():
+    """A complex scalar accumulator takes the ``declare reduction``: a plain
     ``reduction(+:acc)`` on ``dace::complex128`` does not compile (NestForge newdxx_g)."""
     sdfg = _build_wcr_scalar_sum(dace.complex128)
-    assert not sdfg.openmp_array_reductions
     csdfg, src = _compile_and_read_src(sdfg)
     assert "declare reduction(cpf_cadd : dace::complex128" in src
     src_in = np.random.default_rng(0).random(64) * (1 + 2j)
@@ -309,13 +309,11 @@ def test_unsupported_op_falls_back_to_atomic():
     )
 
 
-def test_length_one_array_target_falls_back_to_atomic():
+def test_length_one_array_target_reduces_in_a_local_scalar():
     """A length-1 ``Array`` accumulator (``arr[0]``) is emitted by DaCe as a
-    ``T*`` pointer slot, which OpenMP's ``reduction(...)`` clause cannot use
-    (it needs a scalar VARIABLE). Detection must refuse this case; the atomic
-    path must fire instead. ``privatize_reduction_accumulator`` is the upstream
-    rewrite that converts such targets into a transient ``Scalar``; without
-    it, atomic is the correct fallback.
+    ``T*`` pointer slot, which OpenMP's ``reduction(...)`` clause cannot name
+    (it needs a scalar VARIABLE). The map reduces into a local scalar loaded from
+    and stored back to ``acc[0]`` instead, with no atomic.
 
     ``acc`` is deliberately NOT transient. ``compiler.cpu.implementation`` defaults to
     ``experimental_readable``, whose pipeline runs ``ConvertLengthOneArraysToScalars`` before
@@ -350,9 +348,12 @@ def test_length_one_array_target_falls_back_to_atomic():
 
     _, src = _compile_and_read_src(sdfg)
     pragma_lines = [l for l in src.splitlines() if "#pragma omp parallel for" in l]
-    assert not any("reduction(" in l for l in pragma_lines), (
-        "expected NO reduction clause for length-1 Array target; got:\n" + "\n".join(pragma_lines)
-    )
+    assert any(re.search(r"reduction\(\+:__red_\w*acc\)", l) for l in pragma_lines), "\n".join(pragma_lines)
+    assert "reduce_atomic" not in src, "a held one-element accumulator must not fall back to atomics"
+    values = np.random.default_rng(13).standard_normal(1000)
+    out = np.zeros(1)
+    sdfg(src=values, acc=np.zeros(1), out=out, N=1000)
+    assert np.allclose(out[0], values.sum())
 
 
 def test_persistent_scalar_target_falls_back_to_atomic():
@@ -491,20 +492,42 @@ def test_mixed_copy_and_product_reduce_detects_star_op():
     assert np.isclose(float(out[0]), float(np.prod(c))), "product reduction p=prod(c) wrong"
 
 
-# OpenMP array-section reduction  reduction(op:A[0:n])  (openmp_array_reductions flag)
+# Array folds: a copy per thread (the CPU ScatterReduce), committed with one atomic per element
 KK, NR, NM = 200, 5, 7
 
 
-def _build_wcr_array_sum(dtype, flag: bool, wcr: str = "lambda a, b: a + b", strides=None) -> dace.SDFG:
+def privatized(sd: dace.SDFG) -> dace.SDFG:
+    """``sd`` with every array fold of its parallel maps folded into a copy per thread, as ``cpu_specialize`` does."""
+    assert privatize_cpu_scatters(sd) is not None, "expected a fold a copy per thread can take"
+    return sd
+
+
+def fold_atomics(src: str) -> list[str]:
+    """The atomics of ``src`` outside the commit of a copy per thread: the fold itself must take none."""
+    return [line for line in src.splitlines() if "reduce_atomic" in line and "_thread_private_commit" not in line]
+
+
+def with_four_threads(run):
+    """``run()`` under four OpenMP threads: a race shows at several threads, not at one."""
+    old = os.environ.get("OMP_NUM_THREADS")
+    os.environ["OMP_NUM_THREADS"] = "4"
+    try:
+        return run()
+    finally:
+        if old is None:
+            os.environ.pop("OMP_NUM_THREADS", None)
+        else:
+            os.environ["OMP_NUM_THREADS"] = old
+
+
+def _build_wcr_array_sum(dtype, privatize: bool, wcr: str = "lambda a, b: a + b", strides=None) -> dace.SDFG:
     """Hand-built target shape: an outer CPU_Multicore reduction map whose body writes
     a WHOLE array ``A`` with WCR -- ``outer(k){ inner(i,j){ A[i,j] op= X[k,i,j] } }``.
 
-    The WCR memlet at the OUTER map exit covers ``A[0:NR,0:NM]`` (independent of ``k``),
-    exactly the shape ``collect_omp_reductions`` turns into ``reduction(op:A[0:NR*NM])``
-    when ``openmp_array_reductions`` is on. ``strides`` forces a non-contiguous layout
-    (to exercise the atomic fallback).
+    The WCR memlet at the OUTER map exit covers ``A[0:NR,0:NM]`` (independent of ``k``). ``privatize`` folds it
+    into a copy of ``A`` per thread; ``strides`` forces a non-contiguous layout.
     """
-    sd = dace.SDFG("wcr_arr_%s_%d_%s" % (dtype.to_string(), int(flag), "s" if strides else "c"))
+    sd = dace.SDFG("wcr_arr_%s_%d_%s" % (dtype.to_string(), int(privatize), "s" if strides else "c"))
     sd.add_array("X", [KK, NR, NM], dtype)
     if strides is None:
         sd.add_array("A", [NR, NM], dtype)
@@ -519,8 +542,7 @@ def _build_wcr_array_sum(dtype, flag: bool, wcr: str = "lambda a, b: a + b", str
         t, ix, ox, st.add_write("A"), src_conn="aout", memlet=dace.Memlet(data="A", subset="i, j", wcr=wcr)
     )
     sd.validate()
-    sd.openmp_array_reductions = flag
-    return sd
+    return privatized(sd) if privatize else sd
 
 
 def _run_arr(sd, X, A0):
@@ -529,107 +551,86 @@ def _run_arr(sd, X, A0):
     return A
 
 
-def test_array_wcr_emits_omp_array_section_clause():
-    """Flag on: a whole-buffer WCR accumulator of a parallel map becomes
-    ``reduction(+:A[0:35])`` and the covered inner write skips ``reduce_atomic``."""
-    sd = _build_wcr_array_sum(dace.float64, flag=True)
+def test_array_wcr_folds_into_a_copy_per_thread():
+    """A whole-buffer WCR accumulator of a parallel map folds into a copy per thread with no atomic, and no
+    array-section clause: GCC places an array section's copy on the thread stack."""
+    sd = _build_wcr_array_sum(dace.float64, privatize=True)
     _, src = _compile_and_read_src(sd)
-    pragma = [l for l in src.splitlines() if "#pragma omp parallel for" in l]
-    assert any("reduction(+:A[0:" in l for l in pragma), (
-        "expected reduction(+:A[0:n]) array-section clause -- got:\n" + "\n".join(pragma)
-    )
-    assert not any("reduce_atomic" in l and "A " in l for l in src.splitlines()), (
-        "covered array target must not use the atomic path"
-    )
+    assert "A_thread_private" in src, src
+    assert not fold_atomics(src), fold_atomics(src)
+    pragma = [l for l in src.splitlines() if "#pragma omp" in l]
+    assert not any("reduction(+:A[0:" in l for l in pragma), "\n".join(pragma)
 
 
-def test_array_wcr_flag_off_falls_back_to_atomic():
-    """Flag off (default): no array-section clause; the atomic path emits as before."""
-    sd = _build_wcr_array_sum(dace.float64, flag=False)
+def test_array_wcr_unprivatized_keeps_the_atomic():
+    """Not privatized: no array-section clause; the atomic path emits as before."""
+    sd = _build_wcr_array_sum(dace.float64, privatize=False)
     _, src = _compile_and_read_src(sd)
     pragma = [l for l in src.splitlines() if "#pragma omp parallel for" in l]
     assert not any("[0:" in l and "reduction(" in l for l in pragma), (
-        "flag off must NOT emit an array-section reduction clause -- got:\n" + "\n".join(pragma)
+        "an array fold must NOT emit an array-section reduction clause -- got:\n" + "\n".join(pragma)
     )
-    assert "reduce_atomic" in src, "flag off must keep the atomic path"
+    assert "reduce_atomic" in src, "an unprivatized array fold keeps the atomic path"
 
 
 def test_array_wcr_numerically_correct_omp4():
-    """Flag on, OMP=4: the array reduction is race-free and bit-exact vs the sequential sum,
-    and matches the flag-off atomic result."""
+    """OMP=4: the copy per thread is race-free and matches the sequential sum and the atomic result."""
     rng = np.random.default_rng(2)
     X = rng.standard_normal((KK, NR, NM))
     A0 = rng.standard_normal((NR, NM))
     ref = A0 + X.sum(axis=0)
-    old = os.environ.get("OMP_NUM_THREADS")
-    os.environ["OMP_NUM_THREADS"] = "4"
-    try:
-        got_on = _run_arr(_build_wcr_array_sum(dace.float64, flag=True), X, A0)
-        got_off = _run_arr(_build_wcr_array_sum(dace.float64, flag=False), X, A0)
-    finally:
-        if old is None:
-            os.environ.pop("OMP_NUM_THREADS", None)
-        else:
-            os.environ["OMP_NUM_THREADS"] = old
-    assert np.allclose(got_on, ref), "flag-on array reduction numerically wrong"
-    assert np.allclose(got_off, ref), "flag-off atomic reduction numerically wrong"
+    got_on, got_off = with_four_threads(
+        lambda: (
+            _run_arr(_build_wcr_array_sum(dace.float64, privatize=True), X, A0),
+            _run_arr(_build_wcr_array_sum(dace.float64, privatize=False), X, A0),
+        )
+    )
+    assert np.allclose(got_on, ref), "privatized array reduction numerically wrong"
+    assert np.allclose(got_off, ref), "atomic array reduction numerically wrong"
 
 
-def test_complex_array_wcr_emits_declare_reduction_and_is_correct():
-    """Complex element type: flag on emits a ``#pragma omp declare reduction`` for
-    ``dace::complex128`` (OpenMP has no built-in complex reduction) plus the array-section
-    clause, and is bit-exact at OMP=4."""
-    sd = _build_wcr_array_sum(dace.complex128, flag=True)
+def test_complex_array_wcr_folds_into_a_copy_per_thread():
+    """Complex element type: the copy starts at the complex identity 0 and the result is right at OMP=4."""
+    sd = _build_wcr_array_sum(dace.complex128, privatize=True)
     _, src = _compile_and_read_src(sd)
-    assert "declare reduction(cpf_cadd : dace::complex128" in src, "expected complex declare-reduction directive"
-    assert any("reduction(cpf_cadd:A[0:" in l for l in src.splitlines() if "#pragma omp parallel for" in l)
+    assert "dace::complex128(0.0, 0.0)" in src, "expected the complex sum identity"
+    assert not fold_atomics(src), fold_atomics(src)
 
     rng = np.random.default_rng(3)
     X = rng.standard_normal((KK, NR, NM)) + 1j * rng.standard_normal((KK, NR, NM))
     A0 = np.zeros((NR, NM), np.complex128)
     ref = A0 + X.sum(axis=0)
-    old = os.environ.get("OMP_NUM_THREADS")
-    os.environ["OMP_NUM_THREADS"] = "4"
-    try:
-        got = _run_arr(_build_wcr_array_sum(dace.complex128, flag=True), X, A0)
-    finally:
-        if old is None:
-            os.environ.pop("OMP_NUM_THREADS", None)
-        else:
-            os.environ["OMP_NUM_THREADS"] = old
+    got = with_four_threads(lambda: _run_arr(_build_wcr_array_sum(dace.complex128, privatize=True), X, A0))
     assert np.allclose(got, ref), "complex array reduction numerically wrong"
 
 
-def test_noncontiguous_array_target_falls_back_to_atomic():
-    """Safety: a non-contiguous (transposed-stride) buffer can't be reduced as a flat
-    ``A[0:n]`` section, so even with the flag on it falls back to the atomic path."""
-    sd = _build_wcr_array_sum(dace.float64, flag=True, strides=[1, NR])
+def test_noncontiguous_array_target_is_right():
+    """A non-contiguous (transposed-stride) buffer folds right: the copy and the commit address it by its strides."""
+    rng = np.random.default_rng(4)
+    X = rng.standard_normal((KK, NR, NM))
+    A0 = rng.standard_normal((NR, NM))
+    got = np.asfortranarray(A0)
+    sd = _build_wcr_array_sum(dace.float64, privatize=True, strides=[1, NR])
+    with_four_threads(lambda: sd(X=X, A=got))
+    assert np.allclose(got, A0 + X.sum(axis=0))
+
+
+def test_complex_product_copy_starts_at_one():
+    """A complex ``*`` reduction's copy starts at the identity 1 (not 0)."""
+    sd = _build_wcr_array_sum(dace.complex128, privatize=True, wcr="lambda a, b: a * b")
     _, src = _compile_and_read_src(sd)
-    pragma = [l for l in src.splitlines() if "#pragma omp parallel for" in l]
-    assert not any("[0:" in l and "reduction(" in l for l in pragma), (
-        "non-contiguous buffer must NOT take the array-section clause -- got:\n" + "\n".join(pragma)
-    )
+    assert "dace::complex128(1.0, 0.0)" in src, src
 
 
-def test_complex_product_declare_uses_identity_one():
-    """A complex ``*`` reduction declares identity 1 (not 0)."""
-    sd = _build_wcr_array_sum(dace.complex128, flag=True, wcr="lambda a, b: a * b")
-    _, src = _compile_and_read_src(sd)
-    assert "declare reduction(cpf_cmul : dace::complex128" in src
-    assert "initializer(omp_priv = dace::complex128(1))" in src
-
-
-def _build_wcr_array_sum_reads_target(dtype, flag: bool) -> dace.SDFG:
+def _build_wcr_array_sum_reads_target(dtype) -> dace.SDFG:
     """Like :func:`_build_wcr_array_sum`, but the reducing tasklet ALSO READS ``A``
     (input connector ``ain`` at ``A[i, j]``, nulled out of the value so numerics stay a
     pure ``sum_k X``). Models polybench ``trisolv``, whose forward-substitution map
-    reduces into ``x[i]`` yet also reads ``x[j]``: a whole-buffer ``reduction(+:A[0:n])``
-    privatizes ``A`` (identity-initialized), so every read of ``A`` would see the private
-    zero copy instead of the shared values -- silently wrong. When the reduction array is
-    also read, codegen must NOT take the array-section clause and must fall back to the
-    (correct) atomic path, even with ``openmp_array_reductions`` on.
+    reduces into ``x[i]`` yet also reads ``x[j]``: a copy per thread starts at the identity,
+    so every read of ``A`` would see the private zero copy instead of the shared values --
+    silently wrong. When the reduction array is also read, it must keep the (correct) atomic path.
     """
-    sd = dace.SDFG("wcr_arr_read_%s_%d" % (dtype.to_string(), int(flag)))
+    sd = dace.SDFG("wcr_arr_read_%s" % dtype.to_string())
     sd.add_array("X", [KK, NR, NM], dtype)
     sd.add_array("A", [NR, NM], dtype)
     st = sd.add_state()
@@ -647,32 +648,22 @@ def _build_wcr_array_sum_reads_target(dtype, flag: bool) -> dace.SDFG:
         memlet=dace.Memlet(data="A", subset="i, j", wcr="lambda a, b: a + b"),
     )
     sd.validate()
-    sd.openmp_array_reductions = flag
     return sd
 
 
-def test_array_wcr_read_target_falls_back_to_atomic():
-    """A map that WCR-reduces into ``A`` AND reads ``A`` must NOT take the array-section
-    ``reduction(+:A[0:n])`` clause even with the flag on: the clause privatizes the whole
-    buffer (identity-initialized), so the in-body reads of ``A`` would see zeros. Regression
-    for polybench ``trisolv`` (the ``-sum L[i,j]x[j]`` term was dropped, giving
-    ``x[i]=b[i]/L[i,i]``). Falls back to the atomic path; flag-on then equals flag-off and
-    the oracle."""
-    sd_on = _build_wcr_array_sum_reads_target(dace.float64, flag=True)
-    _, src = _compile_and_read_src(sd_on)
-    pragma = [l for l in src.splitlines() if "#pragma omp parallel for" in l]
-    assert not any("reduction(+:A[0:" in l for l in pragma), (
-        "reduction array is also READ -> must NOT emit the array-section clause; got:\n" + "\n".join(pragma)
-    )
+def test_array_wcr_read_target_keeps_the_atomic():
+    """A map that WCR-reduces into ``A`` AND reads ``A`` gets no copy per thread: the reads would see the copy's
+    identity. Regression for polybench ``trisolv`` (the ``-sum L[i,j]x[j]`` term was dropped, giving
+    ``x[i]=b[i]/L[i,i]``). It keeps the atomic path and matches the oracle."""
+    sd = _build_wcr_array_sum_reads_target(dace.float64)
+    assert privatize_cpu_scatters(sd) is None, "a fold whose map reads its target must not be privatized"
+    _, src = _compile_and_read_src(sd)
+    assert "reduce_atomic" in src
 
     rng = np.random.default_rng(0)
     X = rng.random((KK, NR, NM))
     A0 = rng.random((NR, NM))
-    ref = A0 + X.sum(axis=0)
-    got_on = _run_arr(sd_on, X, A0)
-    got_off = _run_arr(_build_wcr_array_sum_reads_target(dace.float64, flag=False), X, A0)
-    assert np.allclose(got_on, ref), "flag-on (atomic fallback) numerically wrong"
-    assert np.allclose(got_off, ref), "flag-off numerically wrong"
+    assert np.allclose(_run_arr(sd, X, A0), A0 + X.sum(axis=0)), "atomic fallback numerically wrong"
 
 
 def build_wcr_element_sum(elements) -> dace.SDFG:
@@ -696,18 +687,17 @@ def build_wcr_element_sum(elements) -> dace.SDFG:
             memlet=dace.Memlet(data="A", subset="%d, %d" % (i, j), wcr="lambda a, b: a + b"),
         )
     sd.validate()
-    sd.openmp_array_reductions = True
-    return sd
+    return privatized(sd)
 
 
-def test_array_wcr_section_covers_only_the_written_element():
+def test_array_wcr_of_one_element_folds_into_a_heap_copy():
     """s311: ``reduction(+:sum_out[0:LEN_1D])`` for a write to ``sum_out[0]`` gave every thread a
-    private copy of the whole array and overflowed the thread stack at judge size. The section
-    ends at the last written element and starts at 0, which GCC's ``simd`` reduction needs."""
+    private copy of the whole array on its stack and overflowed it at judge size. The copy per thread is on the
+    heap, and the fold takes no atomic."""
     sd = build_wcr_element_sum([(2, 3)])
     _, src = _compile_and_read_src(sd)
-    pragma = [l for l in src.splitlines() if "#pragma omp parallel for" in l]
-    assert any("reduction(+:A[0:18])" in l for l in pragma), "\n".join(pragma)
+    assert "A_thread_private" in src and "aligned_new_array" in src, src
+    assert not fold_atomics(src), fold_atomics(src)
     X = np.random.default_rng(3).standard_normal(KK)
     A0 = np.random.default_rng(4).standard_normal((NR, NM))
     ref = A0.copy()
@@ -731,7 +721,6 @@ def test_view_wcr_target_emits_section_clause():
     st.add_memlet_path(t, mx, view, src_conn="vout", memlet=dace.Memlet(data="V", subset="0", wcr="lambda a, b: a + b"))
     st.add_edge(view, None, st.add_write("A"), "views", dace.Memlet(data="A", subset="2"))
     sd.validate()
-    sd.openmp_array_reductions = True
     _, src = _compile_and_read_src(sd)
     pragma = [l for l in src.splitlines() if "#pragma omp parallel for" in l]
     assert any(re.search(r"reduction\(\+:\w+\[0:1\]\)", l) for l in pragma), "\n".join(pragma)
@@ -742,14 +731,11 @@ def test_view_wcr_target_emits_section_clause():
     assert np.allclose(_run_arr(sd, X, A0), ref)
 
 
-def test_array_wcr_two_spans_of_one_array_share_one_clause():
-    """OpenMP refuses an array in two reduction clauses, so two written spans fall back to the
-    whole buffer once."""
+def test_array_wcr_two_elements_of_one_array_share_one_copy():
+    """Two written elements of one array fold into one copy per thread."""
     sd = build_wcr_element_sum([(0, 0), (4, 6)])
     _, src = _compile_and_read_src(sd)
-    pragma = [l for l in src.splitlines() if "#pragma omp parallel for" in l]
-    assert any("reduction(+:A[0:%d])" % (NR * NM) in l for l in pragma), "\n".join(pragma)
-    assert not any(l.count("A[") > 1 for l in pragma), "\n".join(pragma)
+    assert len(set(re.findall(r"\bA_thread_private\w*\s*=\s*dace::aligned_new_array", src))) == 1, src
     X = np.random.default_rng(5).standard_normal(KK)
     A0 = np.random.default_rng(6).standard_normal((NR, NM))
     ref = A0.copy()
@@ -758,11 +744,10 @@ def test_array_wcr_two_spans_of_one_array_share_one_clause():
     assert np.allclose(_run_arr(sd, X, A0), ref)
 
 
-def _nest_in_flagged_root(inner: dace.SDFG) -> dace.SDFG:
-    """``inner`` as a nested SDFG of a root that carries ``openmp_array_reductions`` while ``inner`` does not: the
-    shape ``finalize_for_target`` leaves when it outlines a loop or expands a library node after ``canonicalize``
-    set the flag. The nested SDFG sits under a one-trip map and has two states, as an outlined loop body does, so
-    codegen emits it as its own function rather than inlining it into the root."""
+def nest_in_root(inner: dace.SDFG) -> dace.SDFG:
+    """``inner`` as a nested SDFG of a root, the shape ``finalize_for_target`` leaves when it outlines a loop or
+    expands a library node. The nested SDFG sits under a one-trip map and has two states, as an outlined loop body
+    does, so codegen emits it as its own function rather than inlining it into the root."""
     inner.add_state_before(inner.start_state, "entry")
     root = dace.SDFG(inner.name + "_root")
     for name, desc in inner.arrays.items():
@@ -772,22 +757,17 @@ def _nest_in_flagged_root(inner: dace.SDFG) -> dace.SDFG:
     node = st.add_nested_sdfg(inner, {"X"}, {"A"})
     st.add_memlet_path(st.add_read("X"), me, node, dst_conn="X", memlet=dace.Memlet.from_array("X", root.arrays["X"]))
     st.add_memlet_path(node, mx, st.add_write("A"), src_conn="A", memlet=dace.Memlet.from_array("A", root.arrays["A"]))
-    root.openmp_array_reductions = True
     root.validate()
     return root
 
 
-def test_nested_sdfg_built_after_canonicalize_takes_the_root_flag():
-    """A nested SDFG made after ``canonicalize`` flagged the root still takes the array-section clause and the
-    complex ``declare reduction``: the flag is the root's, not each nested SDFG's own."""
-    inner = _build_wcr_array_sum(dace.complex128, flag=False)
-    root = _nest_in_flagged_root(inner)
-    assert not inner.openmp_array_reductions
+def test_a_fold_in_a_nested_sdfg_gets_a_copy_per_thread():
+    """A fold in a nested SDFG made after ``canonicalize`` is privatized like one at the top: the passes walk every
+    nested SDFG."""
+    root = privatized(nest_in_root(_build_wcr_array_sum(dace.complex128, privatize=False)))
     _, src = _compile_and_read_src(root)
-    assert "declare reduction(cpf_cadd : dace::complex128" in src, "expected the complex declare-reduction"
-    pragma = [l for l in src.splitlines() if "#pragma omp parallel for" in l]
-    assert any("reduction(cpf_cadd:A[0:" in l for l in pragma), "\n".join(pragma)
-    assert "reduce_atomic" not in src, "a covered complex accumulator must not fall back to atomics"
+    assert "A_thread_private" in src, src
+    assert not fold_atomics(src), fold_atomics(src)
 
     rng = np.random.default_rng(5)
     X = rng.standard_normal((KK, NR, NM)) + 1j * rng.standard_normal((KK, NR, NM))
@@ -812,7 +792,6 @@ def build_one_element_gather_sum() -> dace.SDFG:
     st.add_memlet_path(st.add_read("ip"), me, t, dst_conn="ix", memlet=dace.Memlet("ip[i]"))
     st.add_memlet_path(t, mx, st.add_write("acc"), src_conn="r", memlet=dace.Memlet("acc[0]", wcr="lambda x, y: x + y"))
     sd.validate()
-    sd.openmp_array_reductions = True
     return sd
 
 
@@ -857,7 +836,6 @@ def test_two_maps_reducing_into_one_element_each_hold_their_own_local_scalar():
         t = st.add_tasklet(f"take_{half}", {"x"}, {"r"}, "r = x")
         st.add_memlet_path(st.add_read("a"), me, t, dst_conn="x", memlet=dace.Memlet("a[i]"))
         st.add_memlet_path(t, mx, acc, src_conn="r", memlet=dace.Memlet("acc[0]", wcr="lambda x, y: x + y"))
-    sd.openmp_array_reductions = True
     src = _compile_and_read_src(sd)[1]
     held_locals = re.findall(r"double (__red_\w+) = ", src)
     assert len(held_locals) == 2 and len(set(held_locals)) == 2, held_locals
@@ -880,22 +858,22 @@ if __name__ == "__main__":
     test_one_element_array_wcr_reduces_into_a_local_scalar()
     test_two_maps_reducing_into_one_element_each_hold_their_own_local_scalar()
     test_view_wcr_target_emits_section_clause()
-    test_array_wcr_section_covers_only_the_written_element()
-    test_array_wcr_two_spans_of_one_array_share_one_clause()
-    test_array_wcr_read_target_falls_back_to_atomic()
+    test_array_wcr_of_one_element_folds_into_a_heap_copy()
+    test_array_wcr_two_elements_of_one_array_share_one_copy()
+    test_array_wcr_read_target_keeps_the_atomic()
     test_mixed_copy_and_reduce_map()
     test_mixed_copy_and_product_reduce_detects_star_op()
     test_persistent_scalar_target_falls_back_to_atomic()
-    test_complex_scalar_wcr_declares_reduction_without_flag()
+    test_complex_scalar_wcr_declares_reduction()
     test_multiple_omp_reducible_targets_emit_multiple_clauses()
     for case in PER_OP_CASES:
         test_per_operator_emits_correct_omp_reduction_clause(*case)
     test_unsupported_op_falls_back_to_atomic()
-    test_length_one_array_target_falls_back_to_atomic()
-    test_array_wcr_emits_omp_array_section_clause()
-    test_array_wcr_flag_off_falls_back_to_atomic()
+    test_length_one_array_target_reduces_in_a_local_scalar()
+    test_array_wcr_folds_into_a_copy_per_thread()
+    test_array_wcr_unprivatized_keeps_the_atomic()
     test_array_wcr_numerically_correct_omp4()
-    test_complex_array_wcr_emits_declare_reduction_and_is_correct()
-    test_noncontiguous_array_target_falls_back_to_atomic()
-    test_complex_product_declare_uses_identity_one()
-    test_nested_sdfg_built_after_canonicalize_takes_the_root_flag()
+    test_complex_array_wcr_folds_into_a_copy_per_thread()
+    test_noncontiguous_array_target_is_right()
+    test_complex_product_copy_starts_at_one()
+    test_a_fold_in_a_nested_sdfg_gets_a_copy_per_thread()

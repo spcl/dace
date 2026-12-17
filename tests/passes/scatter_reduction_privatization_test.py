@@ -3,21 +3,21 @@
 privatization.
 
 A data-dependent scatter accumulate ``hist[bin[i]] (+)= w[i]`` under a parallel map
-must lower to an OpenMP array-section ``reduction(op:hist[0:n])`` clause (each thread
-a private copy, uncontended accumulate, runtime tree-merge) instead of a contended
+must fold into private copies (a copy per thread, or the rows its chunk writes; an
+uncontended accumulate, then one commit) instead of a contended
 per-element atomic on a shared ``hist``, and must NOT lower to the per-iteration
 whole-array private buffer that the generic WCR normalization would otherwise insert
 (that path is both slow and -- for a straight-line scatter -- numerically wrong).
 
 Covered:
 
-* a float weighted histogram -- codegen has ``reduction(+:...)`` and no per-iteration
+* a float weighted histogram -- CPU finalization privatizes it with no per-iteration
   whole-array buffer / ``Accumulate_atomic``; result is ``np.allclose`` to
   ``np.add.at`` (float reassociation across threads, so not bit-identical);
 * an integer count histogram -- bit-exact (integer ``+`` is associative);
 * refuse cases (non-reducible operator, self-referential accumulator, per-element
   and scalar reductions) -- ``cpu_specialize`` gives them no copy per thread;
-* the azimint_hist kernel end-to-end through ``canonicalize`` -- bit-close to numpy
+* the azimint_hist kernel end-to-end through ``canonicalize`` and CPU finalization -- bit-close to numpy
   and free of the per-iteration scatter buffer.
 """
 
@@ -27,6 +27,7 @@ import numpy as np
 
 import dace
 from dace.config import set_temporary
+from dace.transformation.passes.canonicalize.finalize import finalize_for_target
 from dace.transformation.passes.canonicalize.pipeline import canonicalize
 from dace.transformation.passes.cpu_specialization.pipeline import cpu_specialize
 
@@ -53,6 +54,15 @@ def count_histogram(binidx: dace.int64[N]):
     return hist
 
 
+def privatized_folds(sdfg: dace.SDFG) -> list:
+    """The scatter folds CPU finalization privatized: maps range-privatized, and copies per thread."""
+    return [
+        node
+        for node, parent in sdfg.all_nodes_recursive()
+        if isinstance(node, dace.nodes.MapEntry) and node.map.omp_range_privatize
+    ] + [name for g in sdfg.all_sdfgs_recursive() for name in g.arrays if name.endswith("_thread_private")]
+
+
 def _codegen_text(sdfg: dace.SDFG) -> str:
     """Generated C++ for ``sdfg``, pinned to the generator canonicalize targets.
 
@@ -71,10 +81,6 @@ def _unique_build(sdfg: dace.SDFG, tag: str) -> None:
     sdfg.build_folder = os.path.join(sdfg.build_folder + f"_{tag}_{os.getpid()}")
 
 
-# Detection unit tests
-
-
-# Reproducer: canon: schedule-aware finalize + perf/correctness fixes (snapshot) (9501372125)
 # Refuse cases
 
 
@@ -189,13 +195,14 @@ def test_refuse_scalar_reduction():
 
 # Reproducer: canon: schedule-aware finalize + perf/correctness fixes (snapshot) (9501372125)
 def test_weighted_histogram_codegen_and_values():
-    """Float histogram: codegen privatizes via ``reduction(+:...)`` with no per-iteration
+    """Float histogram: CPU finalization privatizes it with no per-iteration
     whole-array buffer / ``Accumulate_atomic``; result matches ``np.add.at``."""
     sdfg = weighted_histogram.to_sdfg(simplify=True)
     _unique_build(sdfg, "whist")
     canonicalize(sdfg, validate=True, target="cpu")
+    finalize_for_target(sdfg, "cpu")
     code = _codegen_text(sdfg)
-    assert "reduction(+:" in code, "expected an OpenMP array-section reduction clause"
+    assert privatized_folds(sdfg), "a parallel reducible scatter folds into private copies"
     # No whole-array atomic copy and no per-iteration whole-array reduction buffer
     # (both are the markers of the generic-normalization mangling this pass avoids;
     # the harmless scalar ``_wcr_priv_assign_*`` temp for the inner WCR may remain).
@@ -219,8 +226,9 @@ def test_count_histogram_bit_exact():
     sdfg = count_histogram.to_sdfg(simplify=True)
     _unique_build(sdfg, "chist")
     canonicalize(sdfg, validate=True, target="cpu")
+    finalize_for_target(sdfg, "cpu")
     code = _codegen_text(sdfg)
-    assert "reduction(+:" in code
+    assert privatized_folds(sdfg), "a parallel reducible scatter folds into private copies"
 
     rng = np.random.default_rng(1)
     n, nb = 20000, 29
@@ -294,8 +302,9 @@ def test_azimint_hist_end_to_end():
     sdfg = azimint_hist.to_sdfg(simplify=True)
     _unique_build(sdfg, "azimint")
     canonicalize(sdfg, validate=True, target="cpu")
+    finalize_for_target(sdfg, "cpu")
     code = _codegen_text(sdfg)
-    assert "reduction(+:" in code
+    assert privatized_folds(sdfg), "a parallel reducible scatter folds into private copies"
     assert "Accumulate_atomic" not in code, "no per-iteration whole-array scatter accumulate"
 
     val = sdfg(data=data, radius=radius, N=nv, npt=nptv)

@@ -994,7 +994,6 @@ def render_c_array_reductions(program, name: str):
     """``(sdfg, code)`` for ``program`` rendered as C with array reductions on, as canonicalize sets them."""
     sdfg = program.to_sdfg(simplify=True)
     sdfg.name = name
-    sdfg.openmp_array_reductions = True
     rendering = render_sdfg(sdfg, language="c")
     return rendering.sdfg, rendering.code
 
