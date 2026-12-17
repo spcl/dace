@@ -20,6 +20,7 @@ from dace.sdfg.construction_utils import copy_state_contents
 from dace.sdfg.state import ConditionalBlock, ControlFlowRegion, SDFGState
 from dace.transformation import helpers
 from dace.transformation import pass_pipeline as ppl
+from dace.transformation.interstate.sdfg_nesting import InlineSDFG
 from dace.transformation.passes.analysis import block_private_scatter as bps
 from dace.transformation.passes.analysis import scatter_privatization
 from dace.transformation.passes.gpu_specialization import scatter_reduce_lowering as lowering
@@ -228,7 +229,8 @@ class SpecializeScatterReduce(ppl.Pass):
 
 @properties.make_properties
 class ExpandScatterReduce(ppl.Pass):
-    """Expand every :class:`ScatterReduce` into the SDFG nodes of its implementation."""
+    """Expand every :class:`ScatterReduce` into the SDFG nodes of its implementation. The atomics keep the kernel as it
+    was before the lift: the node is replaced by its kernel inlined."""
 
     CATEGORY: str = "Device Specialization"
 
@@ -240,9 +242,30 @@ class ExpandScatterReduce(ppl.Pass):
 
     def apply_pass(self, sdfg: SDFG, pipeline_results: dict[str, Any]) -> int | None:
         """:returns: The number of nodes expanded, or ``None`` if none."""
-        count = sum(isinstance(node, ScatterReduce) for node, unused in sdfg.all_nodes_recursive())
+        scatters = [(node, state) for node, state in sdfg.all_nodes_recursive() if isinstance(node, ScatterReduce)]
+        for node, state in scatters:
+            if node.implementation == ATOMICS:
+                self.inline(node, state)
         sdfg.expand_library_nodes(predicate=lambda node: isinstance(node, ScatterReduce))
-        return count or None
+        return len(scatters) or None
+
+    def inline(self, node: ScatterReduce, state: SDFGState) -> None:
+        """Replace ``node`` by the kernel it holds, in ``state``."""
+        nested = state.add_nested_sdfg(
+            copy.deepcopy(node.body),
+            dict(node.in_connectors),
+            dict(node.out_connectors),
+            symbol_mapping={symbol: symbol for symbol in sorted(node.free_symbols)},
+            name=node.label,
+        )
+        for edge in state.in_edges(node):
+            state.add_edge(edge.src, edge.src_conn, nested, edge.dst_conn, edge.data)
+        for edge in state.out_edges(node):
+            state.add_edge(nested, edge.src_conn, edge.dst, edge.dst_conn, edge.data)
+        state.remove_node(node)
+        if not InlineSDFG.can_be_applied_to(state.sdfg, nested_sdfg=nested):
+            raise NotImplementedError(f"The kernel of {node.label} cannot be inlined back into its state")
+        InlineSDFG.apply_to(state.sdfg, nested_sdfg=nested, save=False, annotate=False)
 
 
 __all__ = ["LiftScatterToScatterReduce", "SpecializeScatterReduce", "ExpandScatterReduce"]

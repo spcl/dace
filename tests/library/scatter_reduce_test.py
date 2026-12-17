@@ -5,6 +5,7 @@ SDFGs, the numeric checks are in ``tests/gpu_specialization/block_private_scatte
 
 import contextlib
 import copy
+import re
 from unittest import mock
 
 import pytest
@@ -254,6 +255,23 @@ def test_the_atomics_expansion_keeps_the_kernel_as_it_was():
 
 
 # Reproducer: the earlier in-place rewrite kept the atomics of a target sized ``(M, 3)``
+def device_code(program, name: str, lifted: bool) -> str:
+    sdfg = canonical_gpu(program, name)
+    with device_config(), contextlib.ExitStack() as stack:
+        if not lifted:
+            stack.enter_context(mock.patch.object(LiftScatterToScatterReduce, "apply_pass", return_value=None))
+        return "\n".join(obj.clean_code for obj in sdfg.generate_code())
+
+
+def test_the_atomics_expansion_generates_the_code_the_kernel_generated_before_the_lift():
+    with_lift = device_code(scatter_huge, "sr_same_code", lifted=True)
+    without = device_code(scatter_huge, "sr_same_code", lifted=False)
+    assert "reduce_atomic" in without
+    # The generated names end in the ids of the nodes, which the lift and its inlining renumber
+    ids = r"(scatter_huge)(?:_\d+)+"
+    assert re.sub(ids, r"\1_ID", with_lift) == re.sub(ids, r"\1_ID", without)
+
+
 def test_a_symbolic_extent_needs_no_leading_symbolic_dimension():
     """The copy is the target's shape at the capacity, so no leading extent has to fit the shared memory."""
     sdfg = dace.SDFG("sr_matrix_rows")
@@ -335,6 +353,7 @@ if __name__ == "__main__":
     test_the_shared_expansion_is_plain_nodes_around_the_kernels_lanes()
     test_the_global_expansion_adds_a_buffer_of_one_slice_per_resident_block()
     test_the_atomics_expansion_keeps_the_kernel_as_it_was()
+    test_the_atomics_expansion_generates_the_code_the_kernel_generated_before_the_lift()
     test_a_symbolic_extent_needs_no_leading_symbolic_dimension()
     test_a_target_indexed_by_the_device_maps_parameter_is_lifted_and_takes_a_global_slice()
     test_a_walked_target_that_fits_shared_memory_is_a_tree_reduction_and_not_lifted()
