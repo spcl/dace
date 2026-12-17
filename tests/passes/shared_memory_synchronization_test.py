@@ -157,6 +157,20 @@ def test_a_thread_block_map_in_a_loop_writing_an_unread_global_gets_no_barrier()
     assert not any(isinstance(n, Sync) for n, _ in sdfg.all_nodes_recursive())
 
 
+def test_a_loop_whose_only_reader_copies_the_published_global_keeps_the_barrier():
+    # Reproducer: a copy between access nodes reads the published global on other threads, so the loop's next
+    # iteration may not overwrite it before every lane has written
+    sdfg = lanes_in_loop_writing_an_unread_global()
+    (inner,) = [n.sdfg for n, _ in sdfg.all_nodes_recursive() if isinstance(n, dace.nodes.NestedSDFG)]
+    inner.add_array("h", [32], dace.float64, dace.StorageType.GPU_Global)
+    (loop,) = [r for r in inner.all_control_flow_regions() if isinstance(r, LoopRegion)]
+    (body,) = loop.nodes()
+    copy = loop.add_state_after(body, "copy")
+    copy.add_nedge(copy.add_read("g"), copy.add_write("h"), dace.Memlet("g[0:32]"))
+    DefaultSharedMemorySync().apply_pass(sdfg, {})
+    assert any(isinstance(n, Sync) for n, _ in sdfg.all_nodes_recursive())
+
+
 def _kernel_writing_shared(name: str, inputs: set, outputs: set, out_conn: str) -> tuple[dace.SDFG, dace.SDFGState]:
     """A kernel whose tasklet (with the given connectors) writes shared memory ``s`` read by a later tasklet."""
     sdfg = dace.SDFG(name)
@@ -209,6 +223,7 @@ if __name__ == "__main__":
     test_a_thread_block_map_publishing_global_memory_gets_a_barrier_unasked()
     test_a_thread_block_map_writing_global_memory_nothing_reads_gets_no_barrier()
     test_a_thread_block_map_in_a_loop_writing_an_unread_global_gets_no_barrier()
+    test_a_loop_whose_only_reader_copies_the_published_global_keeps_the_barrier()
     test_writes_to_smem_inside_loopregion_absent()
     test_is_shared_memory_write_predicate()
     test_plain_collaborative_write_is_synchronized()

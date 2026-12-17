@@ -205,10 +205,17 @@ def is_memory_engine_write(edge: MultiConnectorEdge[dace.Memlet], state: SDFGSta
 
 
 def reads_arrays(node: Node, state: SDFGState, arrays: set[str]) -> bool:
-    """Whether ``node`` consumes one of ``arrays``."""
-    return isinstance(node, (Tasklet, NestedSDFG, LibraryNode)) and any(
-        not edge.data.is_empty() and edge.data.data in arrays for edge in state.in_edges(node)
-    )
+    """Whether ``node`` consumes one of ``arrays``: a code node reading it, or an access node a copy fills from it."""
+    if isinstance(node, (Tasklet, NestedSDFG, LibraryNode)):
+        return any(not edge.data.is_empty() and edge.data.data in arrays for edge in state.in_edges(node))
+    if isinstance(node, AccessNode):
+        return any(
+            not edge.data.is_empty()
+            and isinstance(source := state.memlet_path(edge)[0].src, AccessNode)
+            and source.data in arrays
+            for edge in state.in_edges(node)
+        )
+    return False
 
 
 def region_reads_arrays(region: LoopRegion | MapEntry, arrays: set[str], root: SDFG) -> bool:
@@ -269,10 +276,7 @@ def publishes_to_later_work(state: SDFGState, entry: MapEntry, exit_node: MapExi
         parent is not state and reads_arrays(node, parent, published) for node, parent in sdfg.all_nodes_recursive()
     ):
         return True
-    return any(
-        reads_arrays(edge.dst, state, published) and not isinstance(edge.dst, (AccessNode, MapExit))
-        for edge in state.dfs_edges(exit_node)
-    )
+    return any(reads_arrays(edge.dst, state, published) for edge in state.dfs_edges(exit_node))
 
 
 def nested_in_threadblock_map(state: SDFGState, map_entry: MapEntry) -> bool:
