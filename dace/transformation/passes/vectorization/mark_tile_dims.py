@@ -21,6 +21,7 @@ from dace.transformation.passes.vectorization.utils.map_predicates import (
     is_gpu_resident_map,
     is_vectorizable_map,
     map_tile_widths,
+    tile_widths_state,
 )
 from dace.transformation.passes.vectorization.utils.pass_invariants import assert_invariant, no_memlet_dim_mismatch
 from dace.transformation.passes.vectorization.utils.tile_dims import TileDimSpec
@@ -115,7 +116,7 @@ class MarkTileDims(ppl.Pass):
         widths = (
             (1,)
             if map_entry.map.label.endswith(TILE_K1_TAIL_MARKER)
-            else map_tile_widths(state, map_entry, tuple(self.widths))
+            else map_tile_widths(state, map_entry, tuple(self.widths), self.tile_widths)
         )
         K = len(widths)
         params = list(map_entry.map.params)
@@ -161,8 +162,9 @@ class MarkTileDims(ppl.Pass):
             return None
         raise NotImplementedError(f"MarkTileDims: {msg}")
 
-    def apply_pass(self, sdfg: dace.SDFG, _: dict[str, Any]) -> dict[MapEntry, TileDimSpec] | None:
+    def apply_pass(self, sdfg: dace.SDFG, pipeline_results: dict[str, Any]) -> dict[MapEntry, TileDimSpec] | None:
         """Walk every innermost map and record its K-dim spec."""
+        self.tile_widths = tile_widths_state(pipeline_results)
         specs: dict[MapEntry, TileDimSpec] = {}
         # Safe: this loop only classifies, so the gate's whole-SDFG scan is shared, not O(maps^2).
         scan_cache: dict[int, Any] = {}

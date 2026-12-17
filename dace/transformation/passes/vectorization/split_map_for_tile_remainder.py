@@ -21,6 +21,8 @@ from dace.transformation.passes.vectorization.utils.map_predicates import (
     check_tile_widths,
     is_vectorizable_map,
     record_tile_widths,
+    store_tile_widths,
+    tile_widths_state,
 )
 from dace.transformation.passes.vectorization.utils.pass_invariants import assert_invariant, no_memlet_dim_mismatch
 
@@ -241,6 +243,9 @@ class SplitMapForTileRemainder(ppl.Pass):
             slab = replicate_scope(state.sdfg, state, scope_view)
             slab.entry.map.range[d] = (main_end + 1, ub, step)
             map_entry.map.range[d] = (lb, main_end, step)
+            # The replica is a fresh MapEntry; carry the pre-split widths over verbatim so the
+            # masked tail tiles at the same width instead of narrowing from its tightened extent.
+            store_tile_widths(slab.entry, widths, self.tile_widths)
             self._mark_tail(slab.entry)
         # Interior fully tiled on every dim (skipped = divisible, peeled =
         # tightened to multiple of W) -> mark mask-free.
@@ -262,13 +267,14 @@ class SplitMapForTileRemainder(ppl.Pass):
         if marker is not None and not entry.map.label.endswith(marker):
             entry.map.label = entry.map.label + marker
 
-    def apply_pass(self, sdfg: dace.SDFG, _: dict[str, Any]) -> int | None:
+    def apply_pass(self, sdfg: dace.SDFG, pipeline_results: dict[str, Any]) -> int | None:
         """Split every eligible innermost K-dim map into interior + remainders.
 
         :param sdfg: The SDFG to transform in place.
-        :param _: Unused pipeline results.
+        :param pipeline_results: Pipeline state carrying the vectorizer's per-map tile widths.
         :returns: Number of maps split, or ``None`` if none.
         """
+        self.tile_widths = tile_widths_state(pipeline_results)
         K = len(self.widths)
         applied = 0
         # Collectors for the runtime guards, filled below and drained by ``_emit_range_checks``.
@@ -279,7 +285,7 @@ class SplitMapForTileRemainder(ppl.Pass):
         # Safe: the comprehension is fully evaluated before the first ``_split`` mutates anything.
         scan_cache: dict[int, Any] = {}
         eligible = [
-            (n, g, record_tile_widths(g, n, tuple(self.widths)))
+            (n, g, record_tile_widths(g, n, tuple(self.widths), self.tile_widths))
             for n, g in sdfg.all_nodes_recursive()
             if isinstance(n, MapEntry)
             and isinstance(g, dace.SDFGState)

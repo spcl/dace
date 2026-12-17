@@ -20,5 +20,5 @@ def no_wcr_inside_nested_sdfgs(
 
 
 def no_conditional_interstate_assign_on_widened_data(sdfg: dace.SDFG, widths: tuple[int, ...]) -> str | None:
-    found = lane_varying_interstate_guard(sdfg, widths)
+    found = lane_varying_interstate_guard(sdfg, widths, {})
     return None if found is None else found[1]

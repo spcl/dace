@@ -351,10 +351,25 @@ def tiled_param_count(state: SDFGState, map_entry: dace.nodes.MapEntry, K: int) 
     return count
 
 
-def map_tile_widths(state: SDFGState, map_entry: dace.nodes.MapEntry, widths: tuple[int, ...]) -> tuple[int, ...]:
-    """Tile widths of the tiled params: stored widths, else innermost widths narrowed to extents."""
-    if map_entry.map.tile_widths is not None:
-        return tuple(map_entry.map.tile_widths)
+#: Per-map tile widths the vectorizer tracks for the duration of one run, keyed by the
+#: ``MapEntry`` they were chosen for. Lives in the pipeline's ``pipeline_results`` dict, never on the IR.
+TileWidthsState = dict[dace.nodes.MapEntry, tuple[int, ...]]
+TILE_WIDTHS_KEY = "TileWidths"
+
+
+def tile_widths_state(pipeline_results: dict[str, Any]) -> TileWidthsState:
+    """The vectorizer's per-map tile-width state carried in ``pipeline_results``."""
+    if TILE_WIDTHS_KEY not in pipeline_results:
+        pipeline_results[TILE_WIDTHS_KEY] = {}
+    return pipeline_results[TILE_WIDTHS_KEY]
+
+
+def map_tile_widths(
+    state: SDFGState, map_entry: dace.nodes.MapEntry, widths: tuple[int, ...], tile_widths: TileWidthsState
+) -> tuple[int, ...]:
+    """Tile widths of the tiled params: widths tracked by the vectorizer, else innermost widths narrowed to extents."""
+    if map_entry in tile_widths:
+        return tile_widths[map_entry]
     if len(map_entry.map.params) < len(widths):
         return ()
     count = tiled_param_count(state, map_entry, len(widths))
@@ -366,11 +381,18 @@ def map_tile_widths(state: SDFGState, map_entry: dace.nodes.MapEntry, widths: tu
     return tuple(extent_tile_width(extent, w, facts) for extent, w in zip(extents, widths[-count:], strict=True))
 
 
-def record_tile_widths(state: SDFGState, map_entry: dace.nodes.MapEntry, widths: tuple[int, ...]) -> tuple[int, ...]:
-    """Store :func:`map_tile_widths` on ``map_entry`` and return it."""
-    map_widths = map_tile_widths(state, map_entry, widths)
-    map_entry.map.tile_widths = list(map_widths)
+def record_tile_widths(
+    state: SDFGState, map_entry: dace.nodes.MapEntry, widths: tuple[int, ...], tile_widths: TileWidthsState
+) -> tuple[int, ...]:
+    """Track :func:`map_tile_widths` for ``map_entry`` in the vectorizer state and return it."""
+    map_widths = map_tile_widths(state, map_entry, widths, tile_widths)
+    tile_widths[map_entry] = map_widths
     return map_widths
+
+
+def store_tile_widths(map_entry: dace.nodes.MapEntry, widths: tuple[int, ...], tile_widths: TileWidthsState) -> None:
+    """Track ``widths`` for a replicated ``map_entry`` verbatim, without recomputing from its tightened extent."""
+    tile_widths[map_entry] = tuple(widths)
 
 
 def extent_tile_width(extent: sympy.Expr, width: int, facts: symbolic.Facts) -> int:

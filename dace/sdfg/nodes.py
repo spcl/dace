@@ -1391,16 +1391,6 @@ class Map:
         "pre-pass only while it is set, else reuses the order of its previous execution",
         serialize_if=lambda m: m.omp_range_privatize_stale is not None,
     )
-    tile_widths = ListProperty(
-        element_type=int,
-        default=None,
-        allow_none=True,
-        category="Scheduling",
-        desc="Tile widths of the innermost params, innermost last, the tile vectorizer chose from the map's extents "
-        "before it split or strided the map; every later vectorization pass reads them instead of recomputing",
-        serialize_if=lambda m: m.tile_widths is not None,
-    )
-
     gpu_block_size = ListProperty(
         element_type=int,
         default=None,

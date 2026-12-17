@@ -22,6 +22,7 @@ from dace.transformation.passes.vectorization.config import VectorizeConfig
 from dace.transformation.passes.vectorization.split_map_for_tile_remainder import (
     SplitMapForTileRemainder,
 )
+from dace.transformation.passes.vectorization.utils.map_predicates import TILE_WIDTHS_KEY
 from dace.transformation.passes.vectorization.vectorize_multi_dim import VectorizeCPUMultiDim
 from tests.helpers.isolation import exit_code
 from tests.passes.vectorization.tile_assertions import assert_tiled
@@ -120,9 +121,10 @@ def test_K1_extent_below_the_width_is_one_whole_tile(extent, tail_mode, expected
     """A map shorter than width 8 is one tile of the least power of two covering it, never a ``0:-1`` interior
     (ecf86b6ea): one element a mask-free width-1 interior, three elements the whole map as the width-4 remainder."""
     sdfg, state, me = _build_kernel(K=1, bounds=(extent,), widths=(8,))
-    SplitMapForTileRemainder(widths=(8,), tail_mode=tail_mode).apply_pass(sdfg, {})
+    results: dict = {}
+    SplitMapForTileRemainder(widths=(8,), tail_mode=tail_mode).apply_pass(sdfg, results)
     entries = [n for n, _ in sdfg.all_nodes_recursive() if isinstance(n, MapEntry)]
-    assert [(e.map.label, str(e.map.range), e.map.tile_widths) for e in entries] == [expected]
+    assert [(e.map.label, str(e.map.range), list(results[TILE_WIDTHS_KEY][e])) for e in entries] == [expected]
 
 
 def test_K2_both_non_divisible_produces_3_regions():
