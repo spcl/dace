@@ -2544,7 +2544,8 @@ class SDFG(ControlFlowRegion):
                         f'Symbol "{sym.name}" of data descriptor "{name}" is not declared, so it gets the default type '
                         f"{symbolic.DEFAULT_SYMBOL_TYPE}; declare it with add_symbol first."
                     )
-                sdfg.add_symbol(sym.name, sym.declaration.dtype, predicates=sym.declaration.predicates)
+                # SymPy may return cached instances of same-named symbols; only explicit add_symbol declares facts
+                sdfg.add_symbol(sym.name, sym.declaration.dtype)
                 sdfg.symbol_repo.shape_declared.add(sym.name)
 
         # Add the data descriptor to the SDFG and all symbols that are not yet known.

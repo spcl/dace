@@ -223,11 +223,12 @@ def test_divisibility_relations_require_integer_symbols():
     assert not sdfg.symbol_repo.params.relations
 
 
-def test_a_shape_symbol_declaration_keeps_its_predicates():
-    """An extent built from a positive symbol object declares POSITIVE, a bare extent only gets the extent fact."""
+def test_shape_symbols_take_predicates_only_from_explicit_declarations():
+    """An explicitly added symbol keeps its predicates; an auto-declared extent only gets the extent fact."""
+    declared = dace.symbol("N", positive=True)
     sdfg = dace.SDFG("shape_declared_predicates")
-    with pytest.warns(UserWarning, match="not declared"):
-        sdfg.add_array("A", [dace.symbol("N", positive=True)], dace.float64)
+    sdfg.add_symbol(declared)
+    sdfg.add_array("A", [dace.symbol("N", positive=True)], dace.float64)
     assert sdfg.symbol_repo.params.predicates == {"N": POSITIVE}
     assert set(sdfg.facts().relations) == {
         relation(symbolic.RelationKind.LE, "0", "N"),
@@ -238,9 +239,24 @@ def test_a_shape_symbol_declaration_keeps_its_predicates():
 
     plain = dace.SDFG("shape_declared_plain")
     with pytest.warns(UserWarning, match="not declared"):
-        plain.add_array("A", [dace.symbol("N")], dace.float64)
+        plain.add_array("A", [dace.symbol("N", positive=True)], dace.float64)
     assert not plain.symbol_repo.params.predicates
     assert list(plain.facts().relations) == [relation(symbolic.RelationKind.LE, "0", "N")]
+
+
+def test_a_cached_shape_expression_declares_no_predicates():
+    """A cached ``R**M`` carries the poisoner's symbol objects; auto-declaration must ignore their declarations."""
+    poison = dace.symbol("R", positive=True, integer=True) ** dace.symbol("M", positive=True, integer=True)
+    shape = dace.symbol("R", positive=True, integer=True) ** dace.symbol("M", integer=True)
+    assert shape is poison  # SymPy's construction cache returned the first expression
+
+    sdfg = dace.SDFG("cached_shape_symbols")
+    with pytest.warns(UserWarning, match="not declared"):
+        sdfg.add_array("A", [shape], dace.float64)
+    assert "M" not in sdfg.symbol_repo.params.predicates
+    facts = sdfg.facts()
+    assert not any(symbolic.relation_names(r) == {"M"} for r in facts.relations)
+    assert symbolic.ask(relation(symbolic.RelationKind.LT, "0", "M"), facts) is symbolic.Truth.UNKNOWN
 
 
 def test_a_scope_fact_names_only_symbols_visible_at_its_owner():
@@ -371,7 +387,8 @@ if __name__ == "__main__":
     test_call_checks_declared_assumptions()
     test_init_refuses_values_that_break_declared_assumptions()
     test_divisibility_relations_require_integer_symbols()
-    test_a_shape_symbol_declaration_keeps_its_predicates()
+    test_shape_symbols_take_predicates_only_from_explicit_declarations()
+    test_a_cached_shape_expression_declares_no_predicates()
     test_a_scope_fact_names_only_symbols_visible_at_its_owner()
     test_declared_loop_type_is_authoritative()
     test_declared_consume_type_is_authoritative()

@@ -290,7 +290,9 @@ Free parameters whose signs are not declared are no longer assumed positive. Mai
 simplifications of programs with negative or unknown-sign parameters, rather than removing a fact a program stated.
 To recover the simplifications main allowed, declare the facts instead: sign predicates in symbol declarations,
 :func:`~dace.sdfg.sdfg.SDFG.set_symbol_assumptions`, or :func:`~dace.sdfg.sdfg.SDFG.add_symbol_relation`. Such
-declarations are checked on program entry.
+declarations are checked on program entry. Declarations are recorded for symbols explicitly added with
+:func:`~dace.sdfg.sdfg.SDFG.add_symbol`; shape expressions may reuse cached instances of same-named symbols, so the
+declarations of their symbol objects are not trusted.
 :class:`~dace.transformation.passes.loop_local_memory_reduction.LoopLocalMemoryReduction` retains
 ``assume_positive_symbols`` as a pass-scoped override for its applicability proofs; it declares no fact on the SDFG.
 
