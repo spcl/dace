@@ -3478,6 +3478,7 @@ class LiftDeclaredTails(LiftDeclaredNests):
         return tail_declared(loop)
 
 
+# Kept because it is the guards=False path in ingest and derive_parallelism.
 @explicit_cf_compatible
 class LiftDeclaredSymmetric(LiftDeclaredNests):
     """Gather the scatters through declared symmetric tables, with no check."""
