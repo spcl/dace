@@ -135,22 +135,26 @@ def move_scopes(source: "SDFG", target: "SDFG") -> None:
         target.symbol_repo.scopes[owner] = source.symbol_repo.scopes.pop(owner)
 
 
-def in_conditional(state: SDFGState, sdfg: "SDFG") -> bool:
-    """Whether ``state`` lies inside a ``ConditionalBlock`` of ``sdfg``."""
+def runs_on_every_call(state: SDFGState, node: nodes.Node, sdfg: "SDFG") -> bool:
+    """Whether ``node`` runs whenever ``sdfg`` runs: outside map and consume scopes, loops and conditional blocks,
+    in regions without conditional interstate edges."""
+    if state.entry_node(node) is not None:
+        return False
     region = state.parent_graph
-    while region is not None and region is not sdfg:
-        if isinstance(region, ConditionalBlock):
+    while True:
+        if isinstance(region, (ConditionalBlock, LoopRegion)):
+            return False
+        if any(not edge.data.is_unconditional() for edge in region.edges()):
+            return False
+        if region is sdfg:
             return True
         region = region.parent_graph
-    return False
 
 
-def inherit_parameter_facts(source: "SDFG", target: "SDFG", state: SDFGState | None = None) -> None:
+def inherit_parameter_facts(source: "SDFG", target: "SDFG") -> None:
     """Declares in ``target`` the facts ``source`` declares for its parameters that name only parameters of
-    ``target``, so inlining ``source`` (already written in ``target``'s names) keeps checking them on entry.
-    Skips nested SDFGs inside conditional blocks so entry checks never reject unreachable branches."""
-    if state is not None and in_conditional(state, target):
-        return
+    ``target``, so inlining ``source`` (already written in ``target``'s names) keeps checking them on entry. Callers
+    inline only a nested SDFG that ``runs_on_every_call``, since an entry check must not reject a call that skips it."""
     params = source.symbol_repo.params
     declared = [
         predicate_relation(predicate, symbolic.symbol(name))
@@ -458,10 +462,8 @@ def declared_assumptions(sdfg: "SDFG") -> list[Relation]:
     )
     declared.update([relation for relation in params.relations if relation_names(relation) <= taken])
     for state in sdfg.states():
-        if in_conditional(state, sdfg):
-            continue
         for node in state.nodes():
-            if not isinstance(node, nodes.NestedSDFG):
+            if not isinstance(node, nodes.NestedSDFG) or not runs_on_every_call(state, node, sdfg):
                 continue
             mapped = {name: symbolic.pystr_to_symbolic(value) for name, value in node.symbol_mapping.items()}
             declared.update(

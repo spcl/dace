@@ -2531,8 +2531,10 @@ class SDFG(ControlFlowRegion):
             if not new:
                 return
             # Scope-bound names are never parameters. An assigned name still is one when control flow reads it first.
-            protected = scope_bound_names(sdfg) | set(bound_names)
-            scoped = protected | (interstate_bound_names(sdfg) - sdfg.used_symbols(all_symbols=False))
+            scoped = scope_bound_names(sdfg) | bound_names
+            assigned = interstate_bound_names(sdfg)
+            if assigned.intersection(sym.name for sym in new):
+                scoped |= assigned - sdfg.used_symbols(all_symbols=False)
             # An undeclared shape symbol takes the dtype of its symbol object (the default for a bare name)
             for sym in new:
                 if sym.name in scoped:

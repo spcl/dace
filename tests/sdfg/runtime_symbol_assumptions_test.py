@@ -7,6 +7,10 @@ import pytest
 
 import dace
 from dace import symbolic
+from dace.properties import CodeBlock
+from dace.sdfg.state import ConditionalBlock, ControlFlowRegion, LoopRegion
+from dace.sdfg.symbol_repo import program_assumptions
+from dace.transformation.interstate import InlineSDFG
 
 
 def test_a_broken_declared_fact_raises_on_initialize_and_on_every_call():
@@ -47,41 +51,46 @@ def test_fast_call_names_the_values_of_a_broken_fact():
         compiled.fast_call((), initargs)
 
 
-def test_conditional_nested_declared_fact_is_not_hoisted_to_entry():
-    from dace.sdfg.symbol_repo import program_assumptions
-    from dace.transformation.interstate import InlineSDFG
-
-    inner = dace.SDFG("cond_declared_inner")
+@pytest.mark.parametrize("guard", ["conditional", "loop"])
+def test_a_nested_fact_that_may_not_run_is_not_checked_on_entry(guard: str):
+    """A nested SDFG under a branch or a loop may not run, so its declared ``0 < k`` is no entry check, before and
+    after inlining."""
+    inner = dace.SDFG(f"guarded_fact_inner_{guard}")
     inner.add_symbol("k", dace.int64, predicates=frozenset({symbolic.Predicate.POSITIVE}))
     inner.add_array("A", [1], dace.int64)
-    istate = inner.add_state(is_start_block=True)
-    itask = istate.add_tasklet("set", {}, {"out"}, "out = k")
-    istate.add_edge(itask, "out", istate.add_write("A"), None, dace.Memlet("A[0]"))
+    inner_state = inner.add_state(is_start_block=True)
+    tasklet = inner_state.add_tasklet("set", {}, {"out"}, "out = k")
+    inner_state.add_edge(tasklet, "out", inner_state.add_write("A"), None, dace.Memlet("A[0]"))
 
-    outer = dace.SDFG("cond_declared_outer")
+    outer = dace.SDFG(f"guarded_fact_outer_{guard}")
     outer.add_symbol("k", dace.int64)
+    outer.add_symbol("n", dace.int64)
     outer.add_array("A", [1], dace.int64)
-    cond = dace.sdfg.state.ConditionalBlock("guard", sdfg=outer)
-    body = dace.sdfg.state.ControlFlowRegion("then", sdfg=outer)
-    bstate = body.add_state(is_start_block=True)
-    nsdfg = bstate.add_nested_sdfg(inner, set(), {"A"}, symbol_mapping={"k": "k"})
-    bstate.add_edge(nsdfg, "A", bstate.add_write("A"), None, dace.Memlet("A[0]"))
-    cond.add_branch(dace.properties.CodeBlock("k > 0"), body)
-    outer.add_node(cond, is_start_block=True)
+    if guard == "conditional":
+        block = ConditionalBlock("guard", sdfg=outer)
+        body = ControlFlowRegion("then", sdfg=outer)
+        block.add_branch(CodeBlock("n > 0"), body)
+    else:
+        block = body = LoopRegion("loop", "i < n", "i", "i = 0", "i = i + 1", sdfg=outer)
+    outer.add_node(block, is_start_block=True)
+    body_state = body.add_state(is_start_block=True)
+    nested = body_state.add_nested_sdfg(inner, set(), {"A"}, symbol_mapping={"k": "k"})
+    body_state.add_edge(nested, "A", body_state.add_write("A"), None, dace.Memlet("A[0]"))
 
     assert program_assumptions(outer) == []
-    InlineSDFG().apply_to(outer, nested_sdfg=nsdfg, validate=False)
+    InlineSDFG().apply_to(outer, nested_sdfg=nested, validate=False)
     assert program_assumptions(outer) == []
 
     compiled = outer.compile()
     A = np.array([7], dtype=np.int64)
-    compiled(A=A, k=-1)
+    compiled(A=A, k=-1, n=0)
     assert A[0] == 7
-    compiled(A=A, k=5)
+    compiled(A=A, k=5, n=1)
     assert A[0] == 5
 
 
 if __name__ == "__main__":
     test_a_broken_declared_fact_raises_on_initialize_and_on_every_call()
     test_fast_call_names_the_values_of_a_broken_fact()
-    test_conditional_nested_declared_fact_is_not_hoisted_to_entry()
+    test_a_nested_fact_that_may_not_run_is_not_checked_on_entry("conditional")
+    test_a_nested_fact_that_may_not_run_is_not_checked_on_entry("loop")
