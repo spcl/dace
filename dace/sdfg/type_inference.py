@@ -471,9 +471,9 @@ def _Constant(t, symbols, inferred_symbols):
 
 
 def _Num(t, symbols, inferred_symbols):
-    # get the minimum between the minimum type needed to represent this number and the corresponding default data types
-    # e.g., if num=1, then it will be represented by using the default integer type (int32 if C data types are used)
-    return dtypes.result_type_of(dtypes.typeclass(type(t.n)), dtypes.typeclass(np.min_scalar_type(t.n).name))
+    # ``ast.Num`` was removed in Python 3.14; treat like an ``ast.Constant``.
+    value = getattr(t, "value", getattr(t, "n", None))
+    return dtypes.result_type_of(dtypes.typeclass(type(value)), dtypes.typeclass(np.min_scalar_type(value).name))
 
 
 def _IfExp(t, symbols, inferred_symbols):

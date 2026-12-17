@@ -11,10 +11,10 @@ from collections.abc import Callable, Sequence
 from copy import deepcopy
 from dataclasses import dataclass
 
-import astunparse
 import sympy as sp
 
 from dace import SDFG, SDFGState, dtypes
+from dace.frontend.python import astutils
 from dace.libraries.blas import Dot, Gemm, Gemv, MatMul
 from dace.libraries.linalg import Cholesky, Inv, Solve, TensorTranspose, Transpose
 from dace.libraries.sort import IntegerSort, ScatterConflictCheck
@@ -638,7 +638,7 @@ class ArithmeticCounter(ast.NodeVisitor):
         return self.generic_visit(node)
 
     def visit_Call(self, node):
-        fname = astunparse.unparse(node.func)[:-1]
+        fname = astutils.unparse(node.func)[:-1]
         cost = call_cost(fname)
         if cost is None:
             warnings.warn(f'Unrecognized function "{fname}" in tasklet code; assuming it performs zero work.')
@@ -701,7 +701,7 @@ class DepthCounter(ast.NodeVisitor):
         return 1 + operand_depth
 
     def visit_Call(self, node):
-        fname = astunparse.unparse(node.func)[:-1]
+        fname = astutils.unparse(node.func)[:-1]
         cost = call_cost(fname)
         if cost is None:
             warnings.warn(f'Unrecognized function "{fname}" in tasklet code; assuming it performs zero work.')
@@ -766,10 +766,6 @@ class DepthCounter(ast.NodeVisitor):
 
     def visit_Constant(self, node):
         # Constants have no computational depth
-        return 0
-
-    def visit_Num(self, node):
-        # For older Python AST compatibility - numbers have no depth
         return 0
 
     def visit_Subscript(self, node):

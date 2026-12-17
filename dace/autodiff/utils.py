@@ -304,8 +304,8 @@ def cast_consts_to_type(code: str, dtype: dace.typeclass) -> str:
         def __init__(self):
             self._in_div_stack = collections.deque()
 
-        def visit_Num(self, node):
-            if self._in_div_stack:
+        def visit_Constant(self, node):
+            if isinstance(node.value, (int, float, complex)) and self._in_div_stack:
                 return ast.copy_location(
                     ast.parse(f"dace.{dtype.to_string()}({astunparse.unparse(node)})").body[0].value, node
                 )
@@ -327,14 +327,6 @@ def cast_consts_to_type(code: str, dtype: dace.typeclass) -> str:
                 node = self.generic_visit(node)
                 self._in_div_stack.popleft()
                 return node
-            else:
-                return self.generic_visit(node)
-
-        def visit_Constant(self, node):
-            if self._in_div_stack:
-                return ast.copy_location(
-                    ast.parse(f"dace.{dtype.to_string()}({astunparse.unparse(node)})").body[0].value, node
-                )
             else:
                 return self.generic_visit(node)
 
