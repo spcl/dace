@@ -2,6 +2,8 @@
 """Reproducers for loop comments a corpus audit (``loop_comment_check``) found claiming what the code does not do,
 and the audit run on representative renderings."""
 
+import re
+
 import dace
 from dace import cpf_lowering, tile_functions
 from dace.codegen import cpf_summary
@@ -73,8 +75,14 @@ def test_a_thread_block_that_fills_its_block_claims_no_masked_threads():
     assert block.endswith("thread block: one iteration per thread"), block
     assert loop_comment_check.check(device) == []
     device = render_gpu(rows, "cpf_audit_rows_lanes", "cuda").device_code
-    masked = [line for line in device.splitlines() if "thread block: one iteration per thread" in line]
-    assert masked and all(line.endswith(", trailing threads masked") for line in masked), device
+    lines = device.splitlines()
+    mapped = [at for at, line in enumerate(lines) if "thread block: one iteration per thread" in line]
+    full = [at for at in mapped if not lines[at].endswith(", trailing threads masked")]
+    assert len(full) < len(mapped), device
+    # A block-wide fold or tile takes exactly the block's lanes: its guard has no upper bound, so it masks no thread
+    assert all(any(re.fullmatch(r"\s*if \(\w+ >= 0\) \{", line) for line in lines[at + 1 : at + 6]) for at in full), (
+        device
+    )
     assert loop_comment_check.check(device) == []
 
 
