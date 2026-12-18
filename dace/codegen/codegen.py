@@ -12,6 +12,7 @@ from dace.config import Config
 from dace.sdfg import SDFG, infer_types
 from dace.sdfg.state import SDFGState
 from dace.transformation.pass_pipeline import FixedPointPipeline
+from dace.transformation.passes.cast_nested_sdfg_arguments import CastNestedSDFGArguments
 from dace.transformation.passes.relax_integer_powers import RelaxIntegerPowers
 from dace.transformation.passes.simplification.control_flow_raising import ControlFlowRaising
 
@@ -184,6 +185,9 @@ def generate_code(sdfg: SDFG, validate=True) -> list[CodeObject]:
 
 def lower_and_generate_code(sdfg: SDFG, validate: bool) -> list[CodeObject]:
     from dace.codegen.target import TargetCodeGenerator  # Avoid import loop
+
+    # Convert mismatched nested SDFG arguments before the copies they introduce are inferred and expanded.
+    CastNestedSDFGArguments().apply_pass(sdfg, {})
 
     # Before compiling, validate SDFG correctness
     if validate:

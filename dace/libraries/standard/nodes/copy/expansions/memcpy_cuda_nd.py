@@ -13,6 +13,7 @@ from dace.libraries.standard.nodes.copy.common import (
     OUTPUT_CONNECTOR_NAME,
     _make_expansion_sdfg,
     _memcpy_kind,
+    reject_dtype_change,
 )
 from dace.libraries.standard.nodes.copy.node import CopyLibraryNode
 from dace.transformation.transformation import ExpandTransformation
@@ -34,6 +35,7 @@ class ExpandMemcpyCUDANDStrided(ExpandTransformation):
         inp_name, inp, in_subset, out_name, out, out_subset = node.validate(
             parent_sdfg, parent_state, allow_cross_storage=True
         )
+        reject_dtype_change("MemcpyCUDANDStrided", inp, out)
         in_shape_collapsed, in_strides_collapsed = collapse_shape_and_strides(in_subset, inp.strides)
         out_shape_collapsed, out_strides_collapsed = collapse_shape_and_strides(out_subset, out.strides)
 

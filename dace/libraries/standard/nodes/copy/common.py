@@ -287,11 +287,11 @@ def _make_mapped_tasklet_expansion(
         inputs = {inner_in: _side_access(ctx.inp_name, in_shape)}
         outputs = {inner_out: _side_access(ctx.out_name, out_shape)}
 
-    _, map_entry, _ = ctx.state.add_mapped_tasklet(
+    ctx.state.add_mapped_tasklet(
         f"{node.label}_tasklet",
         map_rng,
         inputs,
-        f"{inner_out} = {inner_in}",
+        copy_assignment_code(inp, out, inner_in, inner_out),
         outputs,
         schedule=schedule,
         external_edges=True,
@@ -300,12 +300,35 @@ def _make_mapped_tasklet_expansion(
     return ctx.sdfg
 
 
+def copy_assignment_code(inp: data.Data, out: data.Data, in_conn: str, out_conn: str) -> str:
+    """The tasklet body for one element of a copy: an assignment, or a CAST when the copy changes
+    dtype.
+
+    Written out as ``dace.<dtype>(...)`` rather than left to C++'s implicit conversion so the
+    narrowing is visible in the graph and in the emitted code.
+    """
+    if inp.dtype == out.dtype:
+        return f"{out_conn} = {in_conn}"
+    name = out.dtype.to_string()
+    cast = name if out.dtype in (dtypes.bool, dtypes.bool_) else f"dace.{name}"
+    return f"{out_conn} = {cast}({in_conn})"
+
+
 def _memcpy_kind(inp: data.Data, out: data.Data) -> str:
     """``cudaMemcpy<src>To<dst>`` from endpoint storages."""
     src_loc = "Device" if inp.storage == dace.dtypes.StorageType.GPU_Global else "Host"
     dst_loc = "Device" if out.storage == dace.dtypes.StorageType.GPU_Global else "Host"
     backend = get_gpu_backend()
     return f"{backend}Memcpy{src_loc}To{dst_loc}"
+
+
+def reject_dtype_change(label: str, inp: data.Data, out: data.Data) -> None:
+    """A byte-moving expansion cannot convert; only the tasklet-based and CastOnDevice ones emit casts."""
+    if inp.dtype != out.dtype:
+        raise ValueError(
+            f"{label} moves bytes and cannot convert {inp.dtype} to {out.dtype}; "
+            "use a cast-capable copy implementation for these storages (the Auto implementation selects one)."
+        )
 
 
 def _make_memcpy_tasklet(node: "CopyLibraryNode", parent_state: dace.SDFGState, *, cuda: bool) -> nodes.Tasklet:
@@ -326,6 +349,7 @@ def _make_memcpy_tasklet(node: "CopyLibraryNode", parent_state: dace.SDFGState, 
     inp_name, inp, in_subset, out_name, out, out_subset = node.validate(
         parent_state.sdfg, parent_state, allow_cross_storage=cuda
     )
+    reject_dtype_change(label, inp, out)
     single_elt = in_subset.num_elements_exact() == 1 and out_subset.num_elements_exact() == 1
     if single_elt:
         pass

@@ -46,6 +46,19 @@ def select_copy_implementation(node: "CopyLibraryNode", parent_state: dace.SDFGS
             return "Tasklet" if single_elt else "MappedTasklet"
         return "SharedMemoryCollective"
 
+    # A cast is not a byte move, so this follows the GPU_Shared branch and refuses in-kernel boundary crossings.
+    if inp.dtype != out.dtype:
+        crosses = _is_cross_cpu_gpu(inp.storage, out.storage, node, parent_state)
+        in_kernel = is_devicelevel_gpu(parent_state.sdfg, parent_state, node)
+        if crosses and in_kernel and not single_elt:
+            raise ValueError(
+                f"No copy implementation crosses the CPU/GPU boundary inside a kernel "
+                f"(got {inp.storage} -> {out.storage} for '{node.label}'); place the copy outside the kernel."
+            )
+        if crosses and not in_kernel:
+            return "CastOnDevice"
+        return "Tasklet" if single_elt else "MappedTasklet"
+
     # Single-element non-Shared: MemcpyCUDA1D crossing CPU/GPU or GPU<->GPU from host; else Tasklet.
     if single_elt:
         # Device code cannot issue cudaMemcpyAsync at all, so an in-kernel single-element transfer
