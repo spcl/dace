@@ -3,9 +3,72 @@ import numpy as np
 import pytest
 
 import dace
+import dace.library
+from dace.data import Scalar
+from dace.frontend.common import op_repository
 from dace.frontend.python.common import DaceSyntaxError, SDFGConvertible
-from dace.sdfg.nodes import NestedSDFG
-from samples.simple.sdfg_callback import ScalarCallback, apply_callback, square_shifted
+from dace.properties import SDFGReferenceProperty
+from dace.sdfg.nodes import LibraryNode, NestedSDFG
+from dace.sdfg.replace import replace_datadesc_names
+from dace.transformation.transformation import ExpandTransformation
+
+
+def apply_callback(callback, array):
+    """Apply a unary callback with the same input and output dtype."""
+    result = np.empty_like(array)
+    for index in np.ndindex(array.shape):
+        result[index] = callback(array[index])
+    return result
+
+
+@dace.library.expansion
+class ExpandScalarCallback(ExpandTransformation):
+    environments = []
+
+    @staticmethod
+    def expansion(node, state, sdfg):
+        return node.callback
+
+
+@dace.library.node
+class ScalarCallback(LibraryNode):
+    implementations = {"SDFG": ExpandScalarCallback}
+    default_implementation = "SDFG"
+
+    callback = SDFGReferenceProperty(
+        dtype=dace.SDFG, allow_none=True, desc="The typed graph implementing the scalar callback"
+    )
+
+    def __init__(self, callback, inputs, output):
+        super().__init__("scalar_callback", inputs=dict.fromkeys(inputs), outputs={output: None})
+        self.callback = callback
+
+
+@op_repository.replaces(f"{__name__}.apply_callback")
+def _replace_apply_callback(visitor, sdfg, state, callback, array):
+    desc = sdfg.arrays[array]
+    graph, captures = visitor.parse_sdfg_callback(callback, Scalar(desc.dtype))
+    (scalar_arg,) = graph.arglist().keys() - graph.symbols.keys() - captures.keys() - {"__return"}
+
+    output = dace.utils.find_new_name("result", graph.arrays)
+    replace_datadesc_names(graph, {"__return": output})
+    result, _ = visitor.add_temp_transient(desc.shape, desc.dtype, desc.storage)
+    ranges = {f"__i{i}": f"0:{size}" for i, size in enumerate(desc.shape)}
+    index = ",".join(ranges)
+    entry, exit_node = state.add_map("apply_callback", ranges)
+    node = ScalarCallback(graph, [scalar_arg, *captures], output)
+    state.add_node(node)
+    state.add_memlet_path(
+        state.add_read(array), entry, node, dst_conn=scalar_arg, memlet=dace.Memlet(f"{array}[{index}]")
+    )
+    for connector, name in captures.items():
+        memlet = dace.Memlet.from_array(name, sdfg.arrays[name])
+        state.add_memlet_path(state.add_read(name), entry, node, dst_conn=connector, memlet=memlet)
+    state.add_memlet_path(
+        node, exit_node, state.add_write(result), src_conn=output, memlet=dace.Memlet(f"{result}[{index}]")
+    )
+    return result
+
 
 N = dace.symbol("N")
 
@@ -69,6 +132,14 @@ def test_replacement_callback_types(kind):
 
 
 def test_inline_definition_roundtrip():
+    @dace.program
+    def square_shifted(array: dace.float64[N], shift: dace.float64):
+        def square(x):
+            shifted = x + shift
+            return shifted * shifted
+
+        return apply_callback(square, array)
+
     sdfg = square_shifted.to_sdfg(simplify=False)
     assert "shift" in _check_graph(sdfg).in_connectors
     sdfg = dace.SDFG.from_json(sdfg.to_json())

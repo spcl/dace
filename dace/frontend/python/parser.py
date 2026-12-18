@@ -395,6 +395,10 @@ class DaceProgram(pycommon.SDFGConvertible):
             return {k: eval(v, self.global_vars) if isinstance(v, str) else v for k, v in reevaluate.items()}
 
     def closure_resolver(self, constant_args, given_args, parent_closure=None):
+        _, closure = self._preprocess(constant_args, given_args, parent_closure)
+        return closure
+
+    def _preprocess(self, constant_args, given_args, parent_closure=None):
         # Parse allowed global variables
         # (for inferring types and values in the DaCe program)
         global_vars = copy.copy(self.global_vars)
@@ -426,7 +430,7 @@ class DaceProgram(pycommon.SDFGConvertible):
         global_vars.update(gvars)
 
         # Parse AST to create the SDFG
-        _, closure = preprocessing.preprocess_dace_program(
+        return preprocessing.preprocess_dace_program(
             self.f,
             {},
             global_vars,
@@ -435,7 +439,6 @@ class DaceProgram(pycommon.SDFGConvertible):
             parent_closure=parent_closure,
             default_args=given_default_args.keys(),
         )
-        return closure
 
     def _set_closure(self, closure, removed_args):
         self.closure_arg_mapping = {k: get for k, (_, _, get, _) in closure.closure_arrays.items()}

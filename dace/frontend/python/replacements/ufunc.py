@@ -26,7 +26,7 @@ import functools
 import itertools
 from numbers import Integral, Number
 from typing import Any
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 import warnings
 
 import numpy as np
@@ -842,6 +842,31 @@ ufuncs = dict(
         initial=np.trunc.identity,
     ),
 )
+
+
+def _binary_ufunc_reduction(function: Callable) -> str | None:
+    """Recover a native callable's reduction if it dispatches directly to a known binary ufunc."""
+    operation = None
+
+    class Operand(np.lib.mixins.NDArrayOperatorsMixin):
+        def __array_ufunc__(self, ufunc, method, first, second, **kwargs):
+            nonlocal operation
+            if operation is None and method == "__call__" and not kwargs and first is left and second is right:
+                operation = ufunc
+                return result
+            return NotImplemented
+
+        def __bool__(self):
+            raise TypeError("A reduction operand has no compile-time truth value")
+
+    left, right, result = Operand(), Operand(), Operand()
+    try:
+        output = function(left, right)
+    except (TypeError, ValueError):
+        return None
+    if output is result and operation is not None and getattr(np, operation.__name__, None) is operation:
+        return ufuncs.get(operation.__name__, {}).get("reduce")
+    return None
 
 
 def _get_ufunc_impl(visitor: ProgramVisitor, ast_node: ast.Call, ufunc_name: str) -> dict[str, Any]:

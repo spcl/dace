@@ -10,11 +10,60 @@ from dace.frontend.python.nested_call import NestedCall
 from dace.frontend.python.replacements.utils import ProgramVisitor, normalize_axes
 from dace import dtypes, nodes, subsets, symbolic, Memlet, SDFG, SDFGState
 
+import ast
 import copy
 import functools
+import inspect
 from numbers import Integral, Number
 from typing import Any
 from collections.abc import Callable
+
+import numpy as np
+
+
+def _reduction_expression(visitor, reducer):
+    """Lower a named binary function to the scalar expression stored by Reduce."""
+    from dace.frontend.python import astutils
+    from dace.frontend.python.common import DaceSyntaxError
+    from dace.frontend.python.parser import DaceProgram
+
+    if inspect.isbuiltin(reducer) or isinstance(reducer, np.ufunc):
+        from dace.frontend.python.replacements.ufunc import _binary_ufunc_reduction
+
+        expression = _binary_ufunc_reduction(reducer)
+        if expression is None:
+            raise DaceSyntaxError(visitor, None, "The native reduction callable must implement a binary scalar operation")
+        return expression
+
+    if inspect.isfunction(reducer) or isinstance(reducer, DaceProgram):
+        program = DaceProgram._as_callback(reducer)
+        source, closure = program._preprocess({}, set(program.argnames))
+        reducer = source.preprocessed_ast.body[0]
+        if closure.closure_arrays or closure.callbacks:
+            raise DaceSyntaxError(visitor, reducer, "A reduction expression cannot capture runtime data or call Python")
+    if not isinstance(reducer, ast.FunctionDef):
+        return reducer
+
+    params = reducer.args
+    args = [a.arg for a in (*params.posonlyargs, *params.args)]
+    if len(args) != 2 or params.vararg or params.kwarg or params.kwonlyargs:
+        raise DaceSyntaxError(visitor, reducer, "A reduction requires two positional parameters")
+    body = reducer.body[1:] if ast.get_docstring(reducer) is not None else reducer.body
+    if not body or not isinstance(body[-1], ast.Return) or body[-1].value is None:
+        raise DaceSyntaxError(visitor, reducer, "A reduction must return a scalar expression")
+
+    # Inline local intermediates in statement order, preserving parentheses and operand order.
+    bindings = {}
+    for stmt in body[:-1]:
+        if not (isinstance(stmt, ast.Assign) and len(stmt.targets) == 1 and isinstance(stmt.targets[0], ast.Name)):
+            raise DaceSyntaxError(visitor, stmt, "Expected local assignments followed by a return in the reduction")
+        bindings[stmt.targets[0].id] = astutils.ASTFindReplace(bindings).visit(astutils.copy_tree(stmt.value))
+    expr = astutils.ASTFindReplace(bindings).visit(astutils.copy_tree(body[-1].value))
+    if any(isinstance(n, ast.Name) and n.id not in args and n.id in visitor.defined for n in ast.walk(expr)):
+        raise DaceSyntaxError(visitor, reducer, "A reduction expression cannot capture runtime data")
+    if any(isinstance(n, ast.Constant) and hasattr(n.value, "__sdfg__") for n in ast.walk(expr)):
+        raise DaceSyntaxError(visitor, reducer, "A reduction expression cannot call a nested SDFG")
+    return f"lambda {args[0]}, {args[1]}: {astutils.unparse(expr)}"
 
 
 @oprepo.replaces("dace.reduce")
@@ -28,6 +77,7 @@ def reduce(
     axis=None,
     identity=None,
 ):
+    redfunction = _reduction_expression(pv, redfunction)
     if out_array is None:
         inarr = in_array
         # Convert axes to tuple

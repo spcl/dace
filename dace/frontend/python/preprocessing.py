@@ -681,7 +681,7 @@ class GlobalResolver(astutils.ExtNodeTransformer, astutils.ASTHelperMixin):
                 return newnode
         elif (
             getattr(parent_node, "is_call_argument", False)
-            and inspect.isfunction(value)
+            and (inspect.isfunction(value) or inspect.isbuiltin(value) or isinstance(value, numpy.ufunc))
             and qualname == astutils.rname(parent_node)
         ):
             newnode = astutils.create_constant(value)
@@ -1476,6 +1476,10 @@ class CallTreeResolver(ast.NodeVisitor):
         value = arg.value
         if isinstance(value, SDFG):
             self.closure.function_args.append(value.hash_sdfg())
+            return
+        if inspect.isbuiltin(value) or isinstance(value, numpy.ufunc):
+            # Native functions have no Python body or closure to preprocess.
+            self.closure.function_args.append(value)
             return
         if not (inspect.isfunction(value) or hasattr(value, "__sdfg__")):
             return
