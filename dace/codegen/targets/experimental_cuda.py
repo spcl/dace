@@ -636,9 +636,16 @@ class ExperimentalCUDACodeGen(TargetCodeGenerator):
     ) -> None:
         if hands_on_unchanged(dfg, src_node, dst_node, edge):
             return
+        # Setting a reference only assigns a pointer: the CPU code generator emits it, as for any storage.
+        sets_reference = (
+            edge.dst_conn == "set"
+            and isinstance(dst_node, nodes.AccessNode)
+            and isinstance(dst_node.desc(sdfg), dt.Reference)
+        )
         # Supports device-side copies only: InsertExplicitCopies turns host-side GPU copies into CopyLibraryNodes
         if (
             not self._in_device_code
+            and not sets_reference
             and isinstance(src_node, nodes.AccessNode)
             and isinstance(dst_node, nodes.AccessNode)
             and GPU_RESIDENT_STORAGES & {sdfg.arrays[src_node.data].storage, sdfg.arrays[dst_node.data].storage}
