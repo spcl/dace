@@ -32,7 +32,9 @@ def _reduction_expression(visitor, reducer):
 
         expression = _binary_ufunc_reduction(reducer)
         if expression is None:
-            raise DaceSyntaxError(visitor, None, "The native reduction callable must implement a binary scalar operation")
+            raise DaceSyntaxError(
+                visitor, None, "The native reduction callable must implement a binary scalar operation"
+            )
         return expression
 
     if inspect.isfunction(reducer) or isinstance(reducer, DaceProgram):

@@ -4151,8 +4151,8 @@ class ProgramVisitor(ExtNodeVisitor):
             )
             graph = parse_dace_program(callback.name, past, types, {}, self.closure, progress=False)
             # A nested call in the callback body can itself bring in closure data.
-            for name in (graph.arglist().keys() & self.closure.closure_arrays.keys()) - types.keys():
-                captures[name] = name
+            nested_captures = (graph.arglist().keys() & self.closure.closure_arrays.keys()) - types.keys()
+            captures.update({name: name for name in nested_captures})
         else:
             program = DaceProgram._as_callback(callback)
             if not self._has_sdfg(program):
