@@ -53,7 +53,7 @@ static DACE_HDFI auto Min(U val, T... vals) {
         using R = typename std::common_type<U, T...>::type;
         return min(R(val), R(vals)...);
     } else {
-        return U(min(val, vals...));
+        return min(val, vals...);
     }
 }
 template <typename U, typename... T>
@@ -62,7 +62,7 @@ static DACE_HDFI auto Max(U val, T... vals) {
         using R = typename std::common_type<U, T...>::type;
         return max(R(val), R(vals)...);
     } else {
-        return U(max(val, vals...));
+        return max(val, vals...);
     }
 }
 // Deduced, not ``T``: ``abs`` of a complex value is real, so pinning the return to the argument

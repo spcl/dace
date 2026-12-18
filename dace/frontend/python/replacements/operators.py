@@ -826,7 +826,7 @@ _pyop2symtype = {
     ">": sp.StrictGreaterThan,
     "<": sp.StrictLessThan,
     # Binary ops
-    "//": symbolic.int_floor,
+    "//": symbolic.py_floor,
     # Bitwise ops (the variants that print as the operators, as parsed from strings)
     "<<": symbolic._SERIALIZED_OPERATOR_FUNCTIONS["__left_shift"],
     ">>": symbolic._SERIALIZED_OPERATOR_FUNCTIONS["__right_shift"],

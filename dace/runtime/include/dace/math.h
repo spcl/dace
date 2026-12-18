@@ -60,6 +60,12 @@ static DACE_CONSTEXPR DACE_HDFI int frexp(const T& a) {
   return exponent;
 }
 
+// Fortran SCALE(x, n): x * 2^n.
+template<typename T, std::enable_if_t<std::is_floating_point<T>::value>* = nullptr>
+static DACE_CONSTEXPR DACE_HDFI T ldexp(const T& x, int n) {
+    return std::ldexp(x, n);
+}
+
 // Implement to support Fortran's intrinsic NINT - round, but return an integer
 template<typename T, std::enable_if_t<std::is_floating_point<T>::value>* = nullptr>
 static DACE_CONSTEXPR DACE_HDFI int iround(const T& a) {
@@ -68,7 +74,11 @@ static DACE_CONSTEXPR DACE_HDFI int iround(const T& a) {
 
 template <typename T, typename T2>
 static DACE_CONSTEXPR DACE_HDFI T int_ceil(const T& numerator, const T2& denominator) {
-    return (numerator + denominator - 1) / denominator;
+    if constexpr (std::is_floating_point<T>::value || std::is_floating_point<T2>::value) {
+        return T(std::ceil(numerator / denominator));
+    } else {
+        return (numerator + denominator - 1) / denominator;
+    }
 }
 
 static DACE_CONSTEXPR DACE_HDFI int ceiling(int arg) {
@@ -85,7 +95,12 @@ static DACE_HDFI double ceiling(double /*arg*/) {
 
 template <typename T, typename T2>
 static DACE_CONSTEXPR DACE_HDFI T int_floor(const T& numerator, const T2& denominator) {
-    return numerator / denominator;
+    // C's truncating division; a floating-point quotient is truncated explicitly
+    if constexpr (std::is_floating_point<T>::value || std::is_floating_point<T2>::value) {
+        return T(std::trunc(numerator / denominator));
+    } else {
+        return numerator / denominator;
+    }
 }
 
 template <typename T>
@@ -343,10 +358,7 @@ static_assert(std::is_same_v<std::common_type_t<dace::float16, dace::float16>, d
 #endif
 
 
-#ifndef DACE_SYNTHESIS
-
-
-
+// Integer and floating-point floor division, outside DACE_SYNTHESIS: loop bounds and indices print it
 // Computes integer floor, rounding the remainder towards negative infinity.
 // https://stackoverflow.com/a/39304947
 template <typename T, std::enable_if_t<std::is_integral<T>::value && std::is_signed<T>::value>* = nullptr>
@@ -379,6 +391,10 @@ static DACE_CONSTEXPR DACE_HDFI auto py_floor(const T1& numerator, const T2& den
     using T = decltype(numerator + denominator);
     return py_floor<T>((T)numerator, (T)denominator);
 }
+#ifndef DACE_SYNTHESIS
+
+
+
 template<typename T>
 static DACE_CONSTEXPR DACE_HDFI std::complex<T> py_floor(const std::complex<T>& numerator, const std::complex<T>& denominator) {
     std::complex<T> quotient = numerator / denominator;
@@ -401,10 +417,18 @@ static DACE_CONSTEXPR DACE_HDFI std::complex<double> np_float_pow(const std::com
 // Formula: num - (num // den) * den
 // NOTE: This is different than Python math.remainder and C remainder,
 // which are equivalent to the IEEE remainder: num - round(num / den) * den
-template<typename T>
+template<typename T, std::enable_if_t<!std::is_floating_point<T>::value>* = nullptr>
 static DACE_CONSTEXPR DACE_HDFI T py_mod(const T& numerator, const T& denominator) {
     T quotient = py_floor(numerator, denominator);
     return (T)(numerator - quotient * denominator);
+}
+// fmod is exact; the formula above rounds the division first (1.0 % 0.1, 1e20 % 3, 5 % inf)
+template<typename T, std::enable_if_t<std::is_floating_point<T>::value>* = nullptr>
+static DACE_CONSTEXPR DACE_HDFI T py_mod(const T& numerator, const T& denominator) {
+    const T remainder = (T)std::fmod(numerator, denominator);
+    // A zero remainder takes the denominator's sign, as Python's does (-0.0 % 3 is 0.0)
+    if (remainder == 0) return (T)std::copysign((T)0, denominator);
+    return ((remainder < 0) != (denominator < 0)) ? remainder + denominator : remainder;
 }
 
 template<typename T1, typename T2, std::enable_if_t<!std::is_same<T1, T2>::value>* = nullptr>
@@ -438,6 +462,16 @@ static DACE_CONSTEXPR DACE_HDFI auto ftn_mod(const T1& numerator, const T2& deno
 template<typename T1, typename T2>
 static DACE_CONSTEXPR DACE_HDFI auto ftn_modulo(const T1& numerator, const T2& denominator) -> decltype(py_mod(numerator, denominator)) {
     return py_mod(numerator, denominator);
+}
+
+// Fortran ISHFT: shifts on the unsigned bit pattern, so the right shift zero-fills (C++ >> sign-extends).
+template<typename T, typename TShift>
+static DACE_CONSTEXPR DACE_HDFI T logical_left_shift(const T& x, const TShift& n) {
+    return (T)(((typename std::make_unsigned<T>::type)x) << n);
+}
+template<typename T, typename TShift>
+static DACE_CONSTEXPR DACE_HDFI T logical_right_shift(const T& x, const TShift& n) {
+    return (T)(((typename std::make_unsigned<T>::type)x) >> n);
 }
 
 // Computes C/C++ divmod (std::div)

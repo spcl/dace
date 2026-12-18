@@ -114,13 +114,13 @@ def _block_local_sdfg(name: str, num_blocks: int, threads: int) -> dace.SDFG:
     return sdfg
 
 
-def _cuda_code(sdfg: dace.SDFG) -> str:
-    return next(obj.clean_code for obj in sdfg.generate_code() if obj.language == "cu")
+def _gpu_code(sdfg: dace.SDFG) -> str:
+    return next(obj.clean_code for obj in sdfg.generate_code() if obj.target.target_name == "cuda")
 
 
 def test_device_popped_stream_is_a_work_queue():
     """A stream popped in a kernel while tasks push is a ``GPUQueue`` everywhere it is passed."""
-    code = _cuda_code(_fibonacci_sdfg("consume_queue_type", 64, 1, block_pes=False))
+    code = _gpu_code(_fibonacci_sdfg("consume_queue_type", 64, 1, block_pes=False))
     assert "dace::GPUQueue<int>" in code
     assert "dace::GPUStream" not in code
     assert "S.pop_try(" in code
@@ -129,7 +129,7 @@ def test_device_popped_stream_is_a_work_queue():
 def test_block_pes_pop_collectively():
     """A body of thread-block maps makes each block one PE, which pops its chunk into shared memory."""
     sdfg = _fibonacci_sdfg("consume_block_code", 16, 64, block_pes=True)
-    code = _cuda_code(sdfg)
+    code = _gpu_code(sdfg)
     assert ".block_pop_try(" in code and ".block_task_done(" in code and ".block_pending()" in code
     assert "__shared__ int __dace_cons_elements[64];" in code
 
@@ -152,7 +152,7 @@ def test_recursive_pushes_on_gpu(num_pes: int, chunksize: int, block_pes: bool):
 
 def test_block_local_queue_in_shared_memory():
     """A stream in shared memory is a queue of the block, set up by all its threads."""
-    code = _cuda_code(_block_local_sdfg("consume_local_code", 4, 64))
+    code = _gpu_code(_block_local_sdfg("consume_local_code", 4, 64))
     assert "dace::GPUQueue<int, true> S;" in code
     assert "S.init_block(" in code
 

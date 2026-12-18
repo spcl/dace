@@ -256,6 +256,7 @@ def unparse(node):
         return v.getvalue().strip()
     # Support for SymPy expressions (with DaCe's functions, such as integer division and bitwise operators)
     if isinstance(node, sympy.Basic):
+        # DaCe's printer: it spells py_floor, CMod and the other DaCe functions so the string parses back the same
         return symbolic.symstr(node)
     # Support for numerical constants
     if isinstance(node, (numbers.Number, numpy.bool_)):
