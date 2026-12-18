@@ -41,6 +41,7 @@ from dace.transformation.passes.canonicalize.fuse_scopes import FuseScopes
 from dace.transformation.passes.canonicalize.guards import NormalizeGuards
 from dace.transformation.passes.canonicalize.idiom_recognition.carried import (
     AccumulatorCopiesToWcr,
+    CarriedAccumulationToWcr,
     FoldCombines,
 )
 from dace.transformation.passes.canonicalize.idiom_recognition.lift_contractions import LiftContractions
@@ -701,6 +702,7 @@ def derive_parallelism(
                     (StructuralCleanup(), False),
                     # Reductions surface onto the map boundary for lifts and fusion; WCR from access nodes.
                     (NormalizeWCR(), False),
+                    (CarriedAccumulationToWcr(), True),
                 ],
                 [
                     ParallelizeLoops(propagate=False, hold_sibling_chains=True),
