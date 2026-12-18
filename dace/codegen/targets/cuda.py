@@ -119,7 +119,7 @@ def mark_device_queues(sdfg: SDFG) -> None:
     """Marks the global-memory streams that device code pops while tasks may push to them.
 
     Such a stream needs a queue in which every push is visible on its own (``dace::GPUQueue``); every
-    descriptor of the stream, in every nested SDFG, says so through ``device_queue``.
+    descriptor of the stream, in every nested SDFG, gets the same runtime representation.
     """
     for owner in sdfg.all_sdfgs_recursive():
         for name, desc in owner.arrays.items():
@@ -132,7 +132,7 @@ def mark_device_queues(sdfg: SDFG) -> None:
             aliases, popped = _stream_aliases(owner, name)
             if popped:
                 for alias in aliases:
-                    alias.device_queue = True
+                    alias._use_gpu_queue = True
 
 
 def cpu_to_gpu_cpred(sdfg, state, src_node, dst_node):
@@ -713,6 +713,12 @@ void __dace_gpu_set_all_streams({sdfg_state_name} *__state, gpuStream_t stream)
 
         # Get CUDA architectures from configuration
         backend = common.get_gpu_backend()
+        timeout = Config.get("compiler", "cuda", "gpu_queue_timeout_ns")
+        if not 0 <= timeout < 2**64:
+            raise ValueError("compiler.cuda.gpu_queue_timeout_ns must be a nonnegative 64-bit unsigned integer")
+        timeout_flags = []
+        if timeout != Config.get_default("compiler", "cuda", "gpu_queue_timeout_ns"):
+            timeout_flags.append(f"-DDACE_GPUQUEUE_TIMEOUT_NS={timeout}ull")
         if backend == "cuda":
             if cuda_arch := Config.get("compiler", "cuda", "cuda_arch"):
                 # A CUDA architecture was provided so use it.
@@ -723,7 +729,9 @@ void __dace_gpu_set_all_streams({sdfg_state_name} *__state, gpuStream_t stream)
             # One ``-Xcompiler`` per flag, since nvcc splits the comma-separated form on commas.
             # CMake hands nvcc nothing from CMAKE_CXX_FLAGS, so this is the only route.
             flags = " ".join(
-                [Config.get("compiler", "cuda", "args")] + [f"-Xcompiler={flag}" for flag in forwarded_host_args()]
+                timeout_flags
+                + [Config.get("compiler", "cuda", "args")]
+                + [f"-Xcompiler={flag}" for flag in forwarded_host_args()]
             )
             options.append(f'-DCMAKE_CUDA_FLAGS="{flags}"')
 
@@ -735,7 +743,7 @@ void __dace_gpu_set_all_streams({sdfg_state_name} *__state, gpuStream_t stream)
                 options.append(f'-DDACE_HIP_ARCHITECTURES_DEFAULT="{";".join(hip_arch)}"')
 
             # No wrapping: hipcc is one driver, with no separate host compiler to forward to.
-            flags = " ".join([Config.get("compiler", "cuda", "hip_args")] + forwarded_host_args())
+            flags = " ".join(timeout_flags + [Config.get("compiler", "cuda", "hip_args")] + forwarded_host_args())
             options.append(f'-DCMAKE_HIP_FLAGS="{flags}"')
 
         if Config.get("compiler", "cpu", "executable"):
@@ -954,7 +962,7 @@ void __dace_gpu_set_all_streams({sdfg_state_name} *__state, gpuStream_t stream)
     ) -> None:
         dataname = node.data
         allocname = self.ptr(dataname, nodedesc, sdfg)
-        if nodedesc.storage == dtypes.StorageType.GPU_Shared and nodedesc.device_queue:
+        if nodedesc.storage == dtypes.StorageType.GPU_Shared and nodedesc._use_gpu_queue:
             # A work queue of the thread block, in shared memory, set up by the whole block
             capacity = nodedesc.buffer_size
             if symbolic.issymbolic(capacity, sdfg.constants):
@@ -1037,7 +1045,7 @@ void __dace_alloc_{location}({type} *ptr, uint32_t size, dace::GPUStream<{type},
                 allocation_stream.write(
                     "__dace_alloc_{location}({ptr}, {size}, {allocname});".format(**fmtargs), cfg, state_id, node
                 )
-            elif nodedesc.device_queue:
+            elif nodedesc._use_gpu_queue:
                 # Popped on the device while tasks push: a queue whose every push is visible on its own
                 fmtargs["size"] = sym2cpp(nodedesc.buffer_size)
                 ctypedef = "dace::GPUQueue<{type}>".format(**fmtargs)

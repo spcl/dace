@@ -3,6 +3,7 @@ import copy
 import subprocess
 import sys
 import textwrap
+from collections import deque
 
 import numpy as np
 import pytest
@@ -10,6 +11,16 @@ import pytest
 import dace
 import dace as dp
 from dace.transformation.passes.lower_consume import LowerConsumeScopes
+
+
+def test_python_consume_is_fifo():
+    stream = deque([1, 2, 3])
+    seen = []
+    for value, pe in dace.consume(stream, 2):
+        seen.append((value, pe))
+        if value == 1:
+            stream.append(4)
+    assert seen == [(1, 0), (2, 1), (3, 0), (4, 1)]
 
 
 def setup_sdfg() -> dp.SDFG:

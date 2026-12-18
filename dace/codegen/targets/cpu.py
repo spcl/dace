@@ -1536,6 +1536,13 @@ class CPUCodeGen(TargetCodeGenerator):
         ``task_done``, the protocol consume termination relies on. The count is assigned to the
         target of the ``num_popped`` edge out of ``src_node``, if there is one.
         """
+        if src_desc.storage in (dtypes.StorageType.GPU_Global, dtypes.StorageType.GPU_Shared) and not (
+            src_desc._use_gpu_queue
+        ):
+            raise ValueError(
+                f'Cannot pop GPU stream "{src_node.data}" dynamically in "{sdfg.name}": '
+                "it must be backed by a transient GPU stream allocation"
+            )
         stream_ptr = self.ptr(src_node.data, src_desc, sdfg)
         dst_ptr = self.ptr(dst_node.data, dst_desc, sdfg)
         num_elements = array_subset.num_elements()

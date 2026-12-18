@@ -1686,13 +1686,15 @@ class ProgramVisitor(ExtNodeVisitor):
 
             self._add_dependencies(state, internal_node, None, None, inputs, outputs)
 
-        elif dec.startswith("dace.map") or dec.startswith("dace.consume"):  # Scope or scope+tasklet
-            if "map" in dec:
+        elif dec in ("dace.map", "dace.mapscope", "dace.consume", "dace.consumescope"):
+            is_tasklet = dec in ("dace.map", "dace.consume")
+            is_consume = dec in ("dace.consume", "dace.consumescope")
+            if not is_consume:
                 params = self._decorator_or_annotation_params(node)
                 params, map_inputs = self._parse_map_inputs(node.name, params, node)
                 map_symbols = self._symbols_from_params(params, map_inputs)
                 entry, exit = state.add_map(node.name, ndrange=params, debuginfo=self.current_lineinfo)
-            elif "consume" in dec:
+            else:
                 (stream_name, stream_elem, PE_tuple, condition, chunksize) = self._parse_consume_inputs(node)
                 params = [PE_tuple, (stream_elem, self.sdfg.arrays[stream_name].dtype)]
                 map_inputs = {}
@@ -1703,26 +1705,13 @@ class ProgramVisitor(ExtNodeVisitor):
                     node.name, PE_tuple, condition, chunksize=chunksize, debuginfo=self.current_lineinfo
                 )
 
-            if dec.endswith("scope"):  # @dace.mapscope or @dace.consumescope
-                # TODO: Now that we return the nested for-loop symbols,
-                # can we use them for something here?
-                sdfg, inputs, outputs, _ = self._parse_subprogram(
-                    node.name,
-                    node,
-                    extra_symbols=self._symbols_from_params(params, map_inputs),
-                    extra_map_symbols=map_symbols,
-                )
-            else:  # Scope + tasklet (e.g., @dace.map)
-                name = f"{entry.label}_body"
-                # TODO: Now that we return the nested for-loop symbols,
-                # can we use them for something here?
-                sdfg, inputs, outputs, _ = self._parse_subprogram(
-                    name,
-                    node,
-                    True,
-                    extra_symbols=self._symbols_from_params(params, map_inputs),
-                    extra_map_symbols=map_symbols,
-                )
+            sdfg, inputs, outputs, _ = self._parse_subprogram(
+                f"{entry.label}_body" if is_tasklet else node.name,
+                node,
+                is_tasklet=is_tasklet,
+                extra_symbols=self._symbols_from_params(params, map_inputs),
+                extra_map_symbols=map_symbols,
+            )
 
             internal_node = state.add_nested_sdfg(
                 sdfg, set(inputs.keys()), set(outputs.keys()), debuginfo=self.current_lineinfo
@@ -1730,15 +1719,17 @@ class ProgramVisitor(ExtNodeVisitor):
             self._add_nested_symbols(internal_node)
 
             # If consume scope, inject stream inputs to the internal SDFG
-            if "consume" in dec:
+            if is_consume:
                 free_symbols_before = copy.copy(sdfg.free_symbols)
-                self._inject_consume_memlets(dec, entry, inputs, internal_node, sdfg, state, stream_elem, stream_name)
+                self._inject_consume_memlets(
+                    is_tasklet, entry, inputs, internal_node, sdfg, state, stream_elem, stream_name
+                )
                 # Remove symbols defined after injection
                 syms_to_remove = free_symbols_before - sdfg.free_symbols
                 syms_to_remove.add(stream_elem)
                 for sym in syms_to_remove:
                     del internal_node.symbol_mapping[sym]
-                    if sym != stream_elem or not dec.endswith("scope"):  # A scope body keeps the element symbol
+                    if sym != stream_elem or is_tasklet:  # A scope body keeps the element symbol
                         del sdfg.symbols[sym]
 
             # Connect internal node with scope/access nodes
@@ -1749,7 +1740,9 @@ class ProgramVisitor(ExtNodeVisitor):
         else:
             raise DaceSyntaxError(self, node, "Unsupported function decorator")
 
-    def _inject_consume_memlets(self, dec, entry, inputs, internal_node, sdfg: SDFG, state, stream_elem, stream_name):
+    def _inject_consume_memlets(
+        self, is_tasklet, entry, inputs, internal_node, sdfg: SDFG, state, stream_elem, stream_name
+    ):
         """Inject stream inputs to subgraph when creating a consume scope."""
 
         # Inject element to internal SDFG arrays
@@ -1759,7 +1752,7 @@ class ProgramVisitor(ExtNodeVisitor):
         external_memlet = dace.Memlet.simple(stream_name, subsets.Range.from_indices([0]), num_accesses=-1)
 
         # A scope body uses the element as a symbol: define it from the element on entry
-        if dec.endswith("scope"):
+        if not is_tasklet:
             sdfg.add_state_before(
                 sdfg.start_block, f"read_{stream_elem}", is_start_block=True, assignments={stream_elem: f"{ntrans}[0]"}
             )

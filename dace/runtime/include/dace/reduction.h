@@ -57,7 +57,7 @@ namespace dace {
     };
 
 
-#if __cplusplus >= 202002L
+#if defined(__cpp_lib_atomic_ref) && __cpp_lib_atomic_ref >= 201806L
     /// Whether the CPU updates ``T`` atomically without a lock (``std::atomic_ref`` needs a trivially copyable type)
     template <typename T, bool = std::is_trivially_copyable<T>::value>
     struct _cpu_lock_free : std::false_type {};
@@ -70,7 +70,7 @@ namespace dace {
     /// fences around it (``wcr_acq_rel``).
     template <typename T, typename WCR>
     inline T _cpu_atomic_update(WCR wcr, T *ptr, const T& value) {
-        #if __cplusplus >= 202002L
+        #if defined(__cpp_lib_atomic_ref) && __cpp_lib_atomic_ref >= 201806L
             if constexpr (_cpu_lock_free<T>::value) {
                 std::atomic_ref<T> ref(*ptr);
                 T old = ref.load(std::memory_order_relaxed);
@@ -130,7 +130,7 @@ namespace dace {
             // this should only happen in case of unrecognized lambdas
             #ifdef DACE_USE_GPU_ATOMICS
                 // Adapted from CUDA's pre-v8.0 double atomicAdd implementation
-                int *iptr = (int *)ptr;
+                auto *iptr = reinterpret_cast<int *>(ptr);
                 int old = *iptr, assumed;
                 do {
                     assumed = old;
@@ -160,7 +160,7 @@ namespace dace {
             // this should only happen in case of unrecognized lambdas
             #ifdef DACE_USE_GPU_ATOMICS
                 // Adapted from CUDA's pre-v8.0 double atomicAdd implementation
-                unsigned long long *iptr = (unsigned long long *)ptr;
+                auto *iptr = reinterpret_cast<unsigned long long *>(ptr);
                 unsigned long long old = *iptr, assumed;  // The bits of the double, not its value
                 do {
                     assumed = old;
@@ -241,7 +241,7 @@ namespace dace {
     struct _wcr_fixed<ReductionType::Sum, double> {
 
         static DACE_HDFI double reduce_atomic(double *ptr, const double& value) {
-            unsigned long long int* address_as_ull = (unsigned long long int*)ptr;
+            auto *address_as_ull = reinterpret_cast<unsigned long long *>(ptr);
             unsigned long long int old = *address_as_ull, assumed;
             do {
                 assumed = old;
@@ -260,8 +260,8 @@ namespace dace {
     struct _wcr_fixed<ReductionType::Sum, int64_t> {
 
         static DACE_HDFI int64_t reduce_atomic(int64_t *ptr, const int64_t& value) {
-            return _wcr_fixed<ReductionType::Sum, unsigned long long>::reduce_atomic((
-                unsigned long long *)ptr,
+            return _wcr_fixed<ReductionType::Sum, unsigned long long>::reduce_atomic(
+                reinterpret_cast<unsigned long long *>(ptr),
                 static_cast<unsigned long long>(value));
         }
 
@@ -272,8 +272,8 @@ namespace dace {
     struct _wcr_fixed<ReductionType::Sum, uint64_t> {
 
         static DACE_HDFI uint64_t reduce_atomic(uint64_t *ptr, const uint64_t& value) {
-            return _wcr_fixed<ReductionType::Sum, unsigned long long>::reduce_atomic((
-                unsigned long long *)ptr,
+            return _wcr_fixed<ReductionType::Sum, unsigned long long>::reduce_atomic(
+                reinterpret_cast<unsigned long long *>(ptr),
                 static_cast<unsigned long long>(value));
         }
 

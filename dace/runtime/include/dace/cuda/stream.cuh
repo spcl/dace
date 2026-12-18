@@ -203,7 +203,7 @@ class GPUStream {
  * so the capacity must hold every element that can be queued at once: when
  * every processing element waits to push, none pops. A wait that lasts
  * ``DACE_GPUQUEUE_TIMEOUT_NS`` nanoseconds (10 s by default; 0 waits forever)
- * prints the queue state and stops the kernel, which fails with an error.
+ * prints the queue state and traps, which may leave the GPU context unusable.
  */
 #ifndef DACE_GPUQUEUE_TIMEOUT_NS
 #define DACE_GPUQUEUE_TIMEOUT_NS 10000000000ull
@@ -217,7 +217,8 @@ class GPUStream {
 #define DACE_GPUQUEUE_WAIT(cond, what, pos, seq)                                  \
   do {                                                                           \
     if (cond) {                                                                  \
-      const unsigned long long __start = gpu_queue_now_ns();                     \
+      const unsigned long long __start =                                        \
+          DACE_GPUQUEUE_TIMEOUT_NS > 0 ? gpu_queue_now_ns() : 0;                 \
       while (cond) {                                                             \
         /* The first wait that times out reports and stops the kernel */         \
         if (DACE_GPUQUEUE_TIMEOUT_NS > 0 &&                                      \
@@ -583,11 +584,11 @@ GPUQueue<T> AllocGPUQueue(uint32_t capacity) {
   gpuMalloc(&queue.m_seq, size * sizeof(uint32_t));
   gpuMalloc(&queue.m_counters, GPUQueue<T>::NUM_COUNTERS * GPUQueue<T>::COUNTER_STRIDE * sizeof(uint32_t));
   void *args[1] = {&queue};
-  gpuLaunchKernel((void *)&InitGPUQueue_kernel<T>, dim3((size + 255) / 256),
-                  dim3(256), args, 0, (gpuStream_t)0);
+  gpuLaunchKernel(reinterpret_cast<const void *>(&InitGPUQueue_kernel<T>),
+                  dim3((size + 255) / 256), dim3(256), args, 0, nullptr);
   // Kernels run on non-blocking streams, which do not wait for the default
   // stream: the queue must be set up before any of them touches it
-  gpuStreamSynchronize((gpuStream_t)0);
+  gpuStreamSynchronize(nullptr);
   return queue;
 }
 

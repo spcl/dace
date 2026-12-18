@@ -335,7 +335,7 @@ class consume(Generic[T]):
         """
         pe = 0
         while len(self.stream) > 0 and (self.condition is None or not self.condition()):
-            yield self.stream.pop(), pe
+            yield self.stream.popleft(), pe
             pe = (pe + 1) % self.pes
 
     def __call__(self, body: Callable[[T, int], None]) -> None:

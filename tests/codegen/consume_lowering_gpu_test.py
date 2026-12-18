@@ -4,7 +4,11 @@
 import pytest
 
 import dace
+from dace.codegen.targets import cuda
+from dace.config import set_temporary
+from dace.properties import CodeBlock
 from dace.sdfg import nodes
+from dace.sdfg.validation import InvalidSDFGNodeError
 
 GLOBAL = dace.StorageType.GPU_Global
 
@@ -126,12 +130,51 @@ def test_device_popped_stream_is_a_work_queue():
     assert "S.pop_try(" in code
 
 
+def test_nontransient_gpu_stream_cannot_be_popped_dynamically():
+    sdfg = _fibonacci_sdfg("consume_external_gpu_stream", 64, 1, block_pes=False)
+    sdfg.arrays["S"].transient = False
+    with pytest.raises(ValueError, match="must be backed by a transient GPU stream allocation"):
+        _gpu_code(sdfg)
+
+
+@pytest.mark.parametrize("backend, cmake_var", [("cuda", "CMAKE_CUDA_FLAGS"), ("hip", "CMAKE_HIP_FLAGS")])
+@pytest.mark.parametrize("timeout", [0, 500000000])
+def test_gpu_queue_timeout_flag(monkeypatch, backend, cmake_var, timeout):
+    monkeypatch.setattr(cuda.common, "get_gpu_backend", lambda: backend)
+    with set_temporary("compiler", "cuda", "gpu_queue_timeout_ns", value=timeout):
+        options = cuda.CUDACodeGen.cmake_options()
+    flags = next(option for option in options if option.startswith(f"-D{cmake_var}="))
+    assert f"-DDACE_GPUQUEUE_TIMEOUT_NS={timeout}ull" in flags
+
+
+def test_consume_condition_cannot_depend_on_enclosing_map():
+    sdfg = _block_local_sdfg("consume_map_condition", 4, 64)
+    entry = next(node for state in sdfg.states() for node in state.nodes() if isinstance(node, nodes.ConsumeEntry))
+    entry.consume.condition = CodeBlock("b == 0")
+    with pytest.raises(InvalidSDFGNodeError, match="scope-local symbols: b"):
+        sdfg.validate()
+
+
 def test_block_pes_pop_collectively():
     """A body of thread-block maps makes each block one PE, which pops its chunk into shared memory."""
     sdfg = _fibonacci_sdfg("consume_block_code", 16, 64, block_pes=True)
     code = _gpu_code(sdfg)
     assert ".block_pop_try(" in code and ".block_task_done(" in code and ".block_pending()" in code
     assert "__shared__ int __dace_cons_elements[64];" in code
+
+
+@pytest.mark.gpu
+def test_block_pes_stop_collectively():
+    import cupy as cp
+
+    sdfg = _fibonacci_sdfg("consume_block_condition", 1, 64, block_pes=True)
+    entry = next(node for state in sdfg.states() for node in state.nodes() if isinstance(node, nodes.ConsumeEntry))
+    entry.consume.condition = CodeBlock("res[0] > 0")
+    assert "__syncthreads_or(" in _gpu_code(sdfg)
+    iv = cp.array([1], dtype=cp.int32)
+    res = cp.zeros(1, dtype=cp.int64)
+    sdfg(iv=iv, res=res)
+    assert int(res[0]) == 1
 
 
 @pytest.mark.gpu

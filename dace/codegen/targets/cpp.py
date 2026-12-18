@@ -1047,11 +1047,20 @@ def unparse_tasklet(
         struct_initializer = StructInitializer(sdfg, structs)
     # The outputs with a write-conflict resolution that the tasklet reads: their old value (see DaCeKeywordRemover)
     wcr_outputs = {conn for conn, (_, _, wcr, _) in memlets.items() if conn is not None and wcr is not None}
-    old_value_reads = {
-        n.id
+    indexed_stores = {
+        node.value
         for stmt in body
-        for n in ast.walk(stmt)
-        if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Load) and n.id in wcr_outputs
+        for node in ast.walk(stmt)
+        if isinstance(node, ast.Subscript) and isinstance(node.ctx, ast.Store)
+    }
+    old_value_reads = {
+        node.id
+        for stmt in body
+        for node in ast.walk(stmt)
+        if isinstance(node, ast.Name)
+        and isinstance(node.ctx, ast.Load)
+        and node.id in wcr_outputs
+        and node not in indexed_stores
     }
     for stmt in body:
         stmt = copy.deepcopy(stmt)
@@ -1322,7 +1331,7 @@ class DaCeKeywordRemover(ExtNodeTransformer):
                     cppunparse.cppunparse(value, expr_semicolon=False),
                     indices=self._expand_nested(sym2cpp(subscript)),
                     dtype=dtype,
-                    acq_rel=len(node.targets) > 1,  # old = conn[i] = value
+                    acq_rel=len(node.targets) > 1 or target in self.old_value_reads,
                 )
                 + ";"
             )

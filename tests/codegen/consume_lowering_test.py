@@ -2,8 +2,10 @@
 """Tests consume scopes, which code generation lowers to maps of processing-element loops."""
 
 import numpy as np
+import pytest
 
 import dace
+from dace.sdfg.validation import InvalidSDFGNodeError
 from dace.transformation.passes.lower_consume import LowerConsumeScopes
 
 
@@ -56,6 +58,54 @@ def _fill_and_consume(
 
 def _fibonacci(n: int) -> int:
     return n if n < 2 else _fibonacci(n - 1) + _fibonacci(n - 2)
+
+
+def test_consume_validation_requires_connected_stream():
+    sdfg, state, entry = _fill_and_consume(
+        "consume_missing_stream", 2, 1, "val = s", {"val": dace.Memlet("R[0]")}, {"R": ([1], dace.int32)}
+    )
+    state.remove_edge(next(iter(state.in_edges_by_connector(entry, "IN_stream"))))
+    with pytest.raises(InvalidSDFGNodeError, match="input stream connected to IN_stream"):
+        sdfg.validate()
+
+
+def test_consume_condition_cannot_depend_on_pe():
+    sdfg, _, _ = _fill_and_consume(
+        "consume_pe_condition",
+        2,
+        2,
+        "val = s",
+        {"val": dace.Memlet("R[0]")},
+        {"R": ([1], dace.int32)},
+        condition="p == 0",
+    )
+    with pytest.raises(InvalidSDFGNodeError, match="scope-local symbols: p"):
+        sdfg.validate()
+
+
+def test_consume_condition_cannot_depend_on_remapped_map_index():
+    inner, _, _ = _fill_and_consume(
+        "consume_nested_condition",
+        2,
+        1,
+        "val = s",
+        {"val": dace.Memlet("R[0]")},
+        {"R": ([1], dace.int32)},
+        condition="stop == 0",
+    )
+    inner.add_symbol("stop", dace.int32)
+    sdfg = dace.SDFG("consume_condition_mapping")
+    sdfg.add_array("values", [2], dace.int32)
+    sdfg.add_array("results", [1], dace.int32)
+    state = sdfg.add_state()
+    entry, exit_node = state.add_map("outer", {"index": "0:2"})
+    nested = state.add_nested_sdfg(inner, {"V"}, {"R"}, symbol_mapping={"stop": "index + 1"})
+    state.add_memlet_path(state.add_read("values"), entry, nested, dst_conn="V", memlet=dace.Memlet("values[0:2]"))
+    state.add_memlet_path(
+        nested, exit_node, state.add_write("results"), src_conn="R", memlet=dace.Memlet("results[0]")
+    )
+    with pytest.raises(InvalidSDFGNodeError, match="scope-local symbols: index"):
+        sdfg.validate()
 
 
 def test_recursive_pushes_with_several_pes():

@@ -152,10 +152,12 @@ def lower_consume(sdfg: SDFG, state: SDFGState, entry: nodes.ConsumeEntry) -> no
     :param entry: The entry node of the consume scope.
     :return: The entry node of the map that replaces the scope.
     """
-    exit_node = state.exit_node(entry)
     consume: nodes.Consume = entry.consume
 
-    stream_edge = next(e for e in state.in_edges(entry) if e.dst_conn == "IN_stream")
+    stream_edge = next(iter(state.in_edges_by_connector(entry, "IN_stream")), None)
+    if stream_edge is None:
+        raise ValueError(f'Consume "{consume.label}" has no input stream connected to IN_stream')
+    exit_node = state.exit_node(entry)
     stream_name = stream_edge.data.data
     stream_desc = sdfg.arrays[stream_name]
     if not isinstance(stream_desc, data.Stream):
@@ -344,7 +346,10 @@ def _build_pe_loop(
         )
         loop = LoopRegion(f"consume_{consume.label}", f"{count} > 0 or {pending} > 0", inverted=True)
     else:
-        loop = LoopRegion(f"consume_{consume.label}", CodeBlock(f"not ({consume.condition.as_string})"))
+        condition = consume.condition.as_string
+        if block_pes:
+            condition = f"__syncthreads_or({condition})"
+        loop = LoopRegion(f"consume_{consume.label}", CodeBlock(f"not ({condition})"))
     nsdfg.add_node(loop, is_start_block=True)
 
     stream_desc = nsdfg.arrays[stream]

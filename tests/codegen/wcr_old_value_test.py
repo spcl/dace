@@ -75,6 +75,24 @@ def test_chained_subscript():
     _check_last_arriver(sdfg, num_elements=2)
 
 
+@pytest.mark.parametrize("read_destination", [False, True])
+def test_indexed_destination_read_codegen(read_destination):
+    sdfg = dace.SDFG("indexed_wcr_read")
+    sdfg.add_array("counter", [2], dace.int32)
+    sdfg.add_array("result", [1], dace.int32)
+    state = sdfg.add_state()
+    code = "c[0] = 1\nout = c[0]" if read_destination else "c[0] = 1\nout = 0"
+    state.add_mapped_tasklet(
+        "update",
+        {"index": "0:2"},
+        {},
+        code,
+        {"c": dace.Memlet("counter[0:2]", dynamic=True, wcr="lambda a, b: a + b"), "out": dace.Memlet("result[0]")},
+        external_edges=True,
+    )
+    assert ("dace::wcr_acq_rel<false>::fixed<" in _code(sdfg)) == read_destination
+
+
 def test_custom_reduction():
     """A reduction that is not built in declares its function before the update."""
 
