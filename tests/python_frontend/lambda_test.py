@@ -8,6 +8,7 @@ import pytest
 
 import dace
 from dace.frontend.python.common import DaceSyntaxError
+from dace.frontend.python.replacements.ufunc import _binary_ufunc_reduction
 
 
 def test_inline_lambda_tasklet():
@@ -175,6 +176,15 @@ def test_reduce_native_callable_without_scalar_expression():
         reduce_array.to_sdfg()
 
 
+@pytest.mark.parametrize(
+    "operation",
+    [lambda a, b: b - a, lambda a, b: (a + b, a * b)[1], lambda a, b: (a + b) or 1],
+    ids=["reversed-operands", "two-operations", "branches-on-result"],
+)
+def test_binary_ufunc_lookup_requires_direct_dispatch(operation):
+    assert _binary_ufunc_reduction(operation) is None
+
+
 def test_reduction_rejects_loop_in_function():
     def add_repeatedly(left, right):
         for _ in range(right):
@@ -186,6 +196,25 @@ def test_reduction_rejects_loop_in_function():
         return dace.reduce(add_repeatedly, values, identity=0)
 
     with pytest.raises(DaceSyntaxError, match="Expected local assignments followed by a return"):
+        reduce_array.to_sdfg()
+
+
+@pytest.mark.parametrize("as_sdfg", [False, True], ids=["program", "sdfg"])
+def test_reduction_rejects_nested_sdfg(as_sdfg):
+    @dace.program
+    def add(left: dace.int64, right: dace.int64):
+        return left + right
+
+    nested = add.to_sdfg() if as_sdfg else add
+
+    @dace.program
+    def reduce_array(values: dace.int64[5]):
+        def combine(left, right):
+            return nested(left, right)
+
+        return dace.reduce(combine, values, identity=0)
+
+    with pytest.raises(DaceSyntaxError, match="cannot call a nested SDFG"):
         reduce_array.to_sdfg()
 
 

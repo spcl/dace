@@ -50,8 +50,16 @@ class PreprocessedAST:
     program_globals: dict[str, Any]
 
 
-def _bind_local_functions(body: ast.FunctionDef, cells: tuple[str, ...]):
-    """Substitute single, unconditional function bindings used only as call arguments."""
+def _bind_local_functions(body: ast.FunctionDef, cells: tuple[str, ...]) -> None:
+    """Substitute single, unconditional function bindings used only as call arguments.
+
+    For example, the two statements::
+
+        add = lambda x, y: x + y
+        result = dace.reduce(add, values)
+
+    become ``result = dace.reduce(lambda x, y: x + y, values)``.
+    """
     definitions = {}
     for index, stmt in enumerate(body.body):
         if isinstance(stmt, ast.FunctionDef) and not stmt.decorator_list:
@@ -70,7 +78,9 @@ def _bind_local_functions(body: ast.FunctionDef, cells: tuple[str, ...]):
         yield node
         if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)):
             # Defaults and decorators are evaluated in the enclosing scope.
-            children = [*node.args.defaults, *filter(None, node.args.kw_defaults), *getattr(node, "decorator_list", ())]
+            children = [*node.args.defaults, *filter(None, node.args.kw_defaults)]
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                children.extend(node.decorator_list)
         else:
             children = ast.iter_child_nodes(node)
         for child in children:
@@ -1467,9 +1477,9 @@ class CallTreeResolver(ast.NodeVisitor):
 
         return result
 
-    def _function_argument(self, arg):
+    def _function_argument(self, arg: ast.expr) -> None:
         """Include a statically resolved function operand in the ordinary call tree."""
-        from dace.frontend.python.parser import DaceProgram
+        from dace.frontend.python.parser import DaceProgram  # parser imports preprocessing
 
         if not isinstance(arg, ast.Constant):
             return

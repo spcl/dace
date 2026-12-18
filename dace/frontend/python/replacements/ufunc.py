@@ -844,28 +844,39 @@ ufuncs = dict(
 )
 
 
-def _binary_ufunc_reduction(function: Callable) -> str | None:
-    """Recover a native callable's reduction if it dispatches directly to a known binary ufunc."""
-    operation = None
+class _ReductionOperand(np.lib.mixins.NDArrayOperatorsMixin):
+    """Identify a single binary operation on the original operands.
 
-    class Operand(np.lib.mixins.NDArrayOperatorsMixin):
-        def __array_ufunc__(self, ufunc, method, first, second, **kwargs):
-            nonlocal operation
-            if operation is None and method == "__call__" and not kwargs and first is left and second is right:
-                operation = ufunc
-                return result
+    For example, ``left * right`` returns an operand carrying ``np.multiply``.
+    Only the left operand has a partner, so the result cannot be used in another operation.
+    """
+
+    def __init__(self, *, right: "_ReductionOperand | None" = None, ufunc: np.ufunc | None = None):
+        self.right = right
+        self.ufunc = ufunc
+
+    def __array_ufunc__(self, ufunc, method, first, second, **kwargs):
+        if method != "__call__" or kwargs or self.right is None or first is not self or second is not self.right:
             return NotImplemented
+        self.right = None  # A second dispatch would make this a compound operation.
+        return _ReductionOperand(ufunc=ufunc)
 
-        def __bool__(self):
-            raise TypeError("A reduction operand has no compile-time truth value")
+    def __bool__(self):
+        raise TypeError("A reduction operand has no compile-time truth value")
 
-    left, right, result = Operand(), Operand(), Operand()
+
+def _binary_ufunc_reduction(function: Callable) -> str | None:
+    """Look up the scalar reduction for the NumPy ufunc invoked by a native callable."""
+    right = _ReductionOperand()
     try:
-        output = function(left, right)
+        result = function(_ReductionOperand(right=right), right)
     except (TypeError, ValueError):
         return None
-    if output is result and operation is not None and getattr(np, operation.__name__, None) is operation:
-        return ufuncs.get(operation.__name__, {}).get("reduce")
+    if isinstance(result, _ReductionOperand) and result.ufunc is not None:
+        name = result.ufunc.__name__
+        # A third-party ufunc can have the same name as a NumPy ufunc.
+        if vars(np).get(name) is result.ufunc:
+            return ufuncs.get(name, {}).get("reduce")
     return None
 
 
@@ -1728,7 +1739,7 @@ def implement_ufunc_reduce(
 
     :return: List of output datanames
     """
-    from dace.frontend.python.replacements.reduction import reduce
+    from dace.frontend.python.replacements.reduction import reduce  # reduction imports the ufunc table
 
     # Flatten arguments
     args = _flatten_args(args)

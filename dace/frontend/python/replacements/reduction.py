@@ -6,7 +6,10 @@ and Sorting, Searching, and Counting Functions (e.g., ``numpy.argmax``).
 
 import dace  # noqa
 from dace.frontend.common import op_repository as oprepo
+from dace.frontend.python import astutils, parser
+from dace.frontend.python.common import DaceSyntaxError
 from dace.frontend.python.nested_call import NestedCall
+from dace.frontend.python.replacements.ufunc import _binary_ufunc_reduction, implement_ufunc_reduce
 from dace.frontend.python.replacements.utils import ProgramVisitor, normalize_axes
 from dace import dtypes, nodes, subsets, symbolic, Memlet, SDFG, SDFGState
 
@@ -21,15 +24,22 @@ from collections.abc import Callable
 import numpy as np
 
 
-def _reduction_expression(visitor, reducer):
-    """Lower a named binary function to the scalar expression stored by Reduce."""
-    from dace.frontend.python import astutils
-    from dace.frontend.python.common import DaceSyntaxError
-    from dace.frontend.python.parser import DaceProgram
+def _reduction_expression(
+    visitor: ProgramVisitor, reducer: str | ast.Lambda | ast.FunctionDef | Callable
+) -> str | ast.Lambda:
+    """Lower a named binary function to the scalar lambda stored by Reduce.
 
+    For example, the reducer::
+
+        def add_modulo(a, b):
+            total = a + b
+            return total % 7
+
+    becomes ``lambda a, b: (a + b) % 7``.
+    """
+    if isinstance(reducer, (str, ast.Lambda)):
+        return reducer
     if inspect.isbuiltin(reducer) or isinstance(reducer, np.ufunc):
-        from dace.frontend.python.replacements.ufunc import _binary_ufunc_reduction
-
         expression = _binary_ufunc_reduction(reducer)
         if expression is None:
             raise DaceSyntaxError(
@@ -37,14 +47,14 @@ def _reduction_expression(visitor, reducer):
             )
         return expression
 
-    if inspect.isfunction(reducer) or isinstance(reducer, DaceProgram):
-        program = DaceProgram._as_callback(reducer)
+    if not isinstance(reducer, ast.FunctionDef):
+        program = parser.DaceProgram._as_callback(reducer)
+        if not isinstance(program, parser.DaceProgram):
+            raise DaceSyntaxError(visitor, None, "Expected a binary function as the reduction operator")
         source, closure = program._preprocess({}, set(program.argnames))
         reducer = source.preprocessed_ast.body[0]
         if closure.closure_arrays or closure.callbacks:
             raise DaceSyntaxError(visitor, reducer, "A reduction expression cannot capture runtime data or call Python")
-    if not isinstance(reducer, ast.FunctionDef):
-        return reducer
 
     params = reducer.args
     args = [a.arg for a in (*params.posonlyargs, *params.args)]
@@ -63,7 +73,8 @@ def _reduction_expression(visitor, reducer):
     expr = astutils.ASTFindReplace(bindings).visit(astutils.copy_tree(body[-1].value))
     if any(isinstance(n, ast.Name) and n.id not in args and n.id in visitor.defined for n in ast.walk(expr)):
         raise DaceSyntaxError(visitor, reducer, "A reduction expression cannot capture runtime data")
-    if any(isinstance(n, ast.Constant) and hasattr(n.value, "__sdfg__") for n in ast.walk(expr)):
+    # GlobalResolver stores the resolved Python object (e.g. a @dace.program) in Constant.value.
+    if any(isinstance(n, ast.Constant) and visitor._has_sdfg(n.value) for n in ast.walk(expr)):
         raise DaceSyntaxError(visitor, reducer, "A reduction expression cannot call a nested SDFG")
     return f"lambda {args[0]}, {args[1]}: {astutils.unparse(expr)}"
 
@@ -73,7 +84,7 @@ def reduce(
     pv: ProgramVisitor,
     sdfg: SDFG,
     state: SDFGState,
-    redfunction: Callable[[Any, Any], Any],
+    redfunction: str | ast.Lambda | ast.FunctionDef | Callable[[Any, Any], Any],
     in_array: str,
     out_array=None,
     axis=None,
@@ -202,8 +213,6 @@ def _min(pv: ProgramVisitor, sdfg: SDFG, state: SDFGState, a: str, axis=None, in
 @oprepo.replaces_method("Scalar", "max")
 @oprepo.replaces_method("View", "max")
 def _ndarray_max(pv: ProgramVisitor, sdfg: SDFG, state: SDFGState, arr: str, kwargs: dict[str, Any] = None) -> str:
-    from dace.frontend.python.replacements.ufunc import implement_ufunc_reduce  # Avoid import loop
-
     kwargs = kwargs or dict(axis=None)
     return implement_ufunc_reduce(pv, None, sdfg, state, "maximum", [arr], kwargs)[0]
 
@@ -212,8 +221,6 @@ def _ndarray_max(pv: ProgramVisitor, sdfg: SDFG, state: SDFGState, arr: str, kwa
 @oprepo.replaces_method("Scalar", "min")
 @oprepo.replaces_method("View", "min")
 def _ndarray_min(pv: ProgramVisitor, sdfg: SDFG, state: SDFGState, arr: str, kwargs: dict[str, Any] = None) -> str:
-    from dace.frontend.python.replacements.ufunc import implement_ufunc_reduce  # Avoid import loop
-
     kwargs = kwargs or dict(axis=None)
     return implement_ufunc_reduce(pv, None, sdfg, state, "minimum", [arr], kwargs)[0]
 

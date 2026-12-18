@@ -1,7 +1,7 @@
 # Copyright 2019-2021 ETH Zurich and the DaCe authors. All rights reserved.
 import ast
 import collections
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass
 from typing import Any, Optional
 
@@ -168,9 +168,14 @@ class SDFGClosure:
 
     def specialization(self):
         """Constants and callees folded into a function argument, including its nested calls."""
+        from dace.frontend.python.parser import DaceProgram  # parser imports SDFGClosure
+
         return (
             tuple(sorted(self.closure_constants.items())),
-            tuple((name, getattr(callee, "f", callee)) for name, callee in self.closure_sdfgs.values()),
+            tuple(
+                (name, callee.f if isinstance(callee, DaceProgram) else callee)
+                for name, callee in self.closure_sdfgs.values()
+            ),
             tuple(child.specialization() for _, child in self.nested_closures),
         )
 
@@ -185,7 +190,13 @@ class SDFGClosure:
             value += child.call_tree_length()
         return value
 
-    def combine_nested_closures(self, reserved_names=()):
+    def combine_nested_closures(self, reserved_names: Iterable[str] = ()) -> None:
+        """Merge child array captures, callbacks and function arguments into this closure.
+
+        For example, if the caller reserves ``values`` and a child captures a different
+        array as ``values``, the parent records the capture as ``values_0``. Children
+        capturing the same array object share its name in the parent.
+        """
         array_names = set(self.closure_arrays).union(reserved_names)
         for _, child in self.nested_closures:
             self.function_args.extend(child.function_args)

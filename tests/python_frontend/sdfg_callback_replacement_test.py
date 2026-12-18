@@ -416,6 +416,30 @@ def test_lambda_captures_function_with_nonlocal_constant():
     np.testing.assert_allclose(apply_program(values, fn), 3 * values)
 
 
+def test_cache_tracks_convertible_captured_by_function():
+    @dace.program
+    def twice(x: dace.float64):
+        return x + x
+
+    class Operation(SquareConvertible):
+        f = None  # A custom convertible can use this attribute for its own purposes.
+
+        def __init__(self, program):
+            self.program = program
+
+        def __sdfg__(self, x):
+            return self.program.to_sdfg(simplify=False)
+
+    def callback(x):
+        return operation(x)
+
+    values = np.arange(4, dtype=np.float64)
+    operation = Operation(square_program)
+    np.testing.assert_allclose(apply_program(values, callback), values**2)
+    operation = Operation(twice)
+    np.testing.assert_allclose(apply_program(values, callback), values * 2)
+
+
 def test_cold_hash_tracks_function_closure():
     def parent(values: dace.float64[N], fn: dace.compiletime):
         return apply_callback(fn, values)

@@ -6,7 +6,9 @@ import copy
 import inspect
 import linecache
 import numbers
+import sys
 from io import StringIO
+from types import FunctionType, MethodType
 from typing import Any
 
 import astunparse
@@ -36,19 +38,19 @@ def _remove_outer_indentation(src: str):
     return "\n".join([line[indentation:] for line in lines])
 
 
-def function_to_ast(f):
+def function_to_ast(function: FunctionType | MethodType) -> tuple[ast.Module, str, int, str]:
     """Obtain the source code of a Python function and create an AST.
 
-    :param f: Python function.
+    :param function: Python function to parse.
     :return: A 4-tuple of (AST, function filename, function line-number,
                            source code as string).
     """
-    if getattr(f, "__name__", None) == "<lambda>":
-        return lambda_to_ast(f)
+    if function.__name__ == "<lambda>":
+        return lambda_to_ast(function)
     try:
-        src = inspect.getsource(f)
-        src_file = inspect.getfile(f)
-        _, src_line = inspect.findsource(f)
+        src = inspect.getsource(function)
+        src_file = inspect.getfile(function)
+        _, src_line = inspect.findsource(function)
     # TypeError: X is not a module, class, method, function, traceback, frame,
     # or code object; OR OSError: could not get source code
     except (TypeError, OSError):
@@ -56,7 +58,7 @@ def function_to_ast(f):
         try:
             import dill
 
-            src = dill.source.getsource(f)
+            src = dill.source.getsource(function)
             src_file = "<interpreter>"
             src_line = 0
         except (ImportError, ModuleNotFoundError, TypeError, OSError):
@@ -75,7 +77,10 @@ def function_to_ast(f):
 
 
 def lambda_to_function(node: ast.Lambda, name: str) -> ast.FunctionDef:
-    """Represent a lambda as a function with a single return statement."""
+    """Wrap a lambda body in a named function's return statement.
+
+    For example, naming ``lambda x: x + 1`` as ``increment`` yields ``def increment(x): return x + 1``.
+    """
     return ast.copy_location(
         ast.FunctionDef(
             name=name,
@@ -90,25 +95,31 @@ def lambda_to_function(node: ast.Lambda, name: str) -> ast.FunctionDef:
     )
 
 
-def lambda_to_ast(f):
-    """Obtain a function AST for a file-backed Python lambda."""
-    filename = inspect.getfile(f)
-    lines = linecache.getlines(filename, f.__globals__)
+def lambda_to_ast(function: FunctionType | MethodType) -> tuple[ast.Module, str, int, str]:
+    """Extract a file-backed lambda as a function named by its source location.
+
+    For example, ``op = lambda x: x + 1`` on line 10 yields a module containing
+    ``def lambda_10_5(x): return x + 1``.
+    """
+    filename = inspect.getfile(function)
+    lines = linecache.getlines(filename, function.__globals__)
     if not lines:
         raise TypeError("Cannot obtain source code for a DaCe callback lambda")
-    first_line = f.__code__.co_firstlineno
+    code = function.__code__
+    first_line = code.co_firstlineno
     candidates = [
         node
         for node in ast.walk(ast.parse("".join(lines)))
         if isinstance(node, ast.Lambda) and node.lineno == first_line
     ]
-    if len(candidates) != 1 and hasattr(f.__code__, "co_positions"):
-        # Bytecode for the body has a real source span. The position of the
-        # initial RESUME instruction can have zero width.
+    if len(candidates) > 1 and sys.version_info >= (3, 11):
+        # Two lambdas can start on the same line. Python 3.11+ records the source
+        # columns for each bytecode instruction, locating the body of this lambda.
+        # Ignore instructions such as RESUME that have an empty source span.
         positions = [
             ((line, col), (end, end_col))
-            for line, end, col, end_col in f.__code__.co_positions()
-            if line is not None and col is not None and end_col is not None and (line, col) < (end, end_col)
+            for line, end, col, end_col in code.co_positions()
+            if None not in (line, end, col, end_col) and (line, col) < (end, end_col)
         ]
         candidates = [
             node

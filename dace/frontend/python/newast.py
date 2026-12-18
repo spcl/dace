@@ -4100,8 +4100,10 @@ class ProgramVisitor(ExtNodeVisitor):
 
         The replacement supplies data descriptors for the callback's explicit parameters.
         Captured caller data are implicit parameters of the resulting graph.
+        For example, ``lambda x: x + bias[0]`` with a caller array ``bias`` produces
+        a graph with inputs ``x`` and ``bias`` and the capture mapping ``{"bias": "bias"}``.
         """
-        from dace.frontend.python.parser import DaceProgram
+        from dace.frontend.python.parser import DaceProgram  # parser imports newast
 
         if isinstance(callback, _LambdaSource):
             callback = astutils.lambda_to_function(callback.node, "lambda_callback")
