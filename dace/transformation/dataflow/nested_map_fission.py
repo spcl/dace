@@ -116,6 +116,15 @@ class NestedMapFission(xf.SingleStateTransformation):
         body = [n for n in graph.nodes() if scope[n] is pe]
         nsdfgs = [n for n in body if isinstance(n, nodes.NestedSDFG)]
 
+        # A buffer sized by the parent map's parameter is one slice per iteration of that map: copies of the map
+        # cannot widen it, because the parameter is undefined where the widened buffer lives.
+        params = set(pe.map.params)
+        if any(
+            any(str(s) in params for s in sdfg.arrays[n.data].free_symbols)
+            for n in graph.scope_subgraph(pe).data_nodes()
+        ):
+            return False
+
         # Inlined same-state form (no NestedSDFG indirection): a parent map --
         # at any nesting depth -- directly encloses two or more inner maps.
         # Duplicating the parent per independent inner map while respecting
