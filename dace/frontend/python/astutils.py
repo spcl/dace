@@ -4,6 +4,7 @@
 import ast
 import copy
 import inspect
+import linecache
 import numbers
 from io import StringIO
 from typing import Any
@@ -42,6 +43,8 @@ def function_to_ast(f):
     :return: A 4-tuple of (AST, function filename, function line-number,
                            source code as string).
     """
+    if getattr(f, "__name__", None) == "<lambda>":
+        return lambda_to_ast(f)
     try:
         src = inspect.getsource(f)
         src_file = inspect.getfile(f)
@@ -69,6 +72,64 @@ def function_to_ast(f):
     ast.increment_lineno(src_ast, src_line)
 
     return src_ast, src_file, src_line, src
+
+
+def lambda_to_function(node: ast.Lambda, name: str) -> ast.FunctionDef:
+    """Represent a lambda as a function with a single return statement."""
+    return ast.copy_location(
+        ast.FunctionDef(
+            name=name,
+            args=node.args,
+            body=[ast.copy_location(ast.Return(value=node.body), node.body)],
+            decorator_list=[],
+            returns=None,
+            type_comment=None,
+            type_params=[],
+        ),
+        node,
+    )
+
+
+def lambda_to_ast(f):
+    """Obtain a function AST for a file-backed Python lambda."""
+    filename = inspect.getfile(f)
+    lines = linecache.getlines(filename, f.__globals__)
+    if not lines:
+        raise TypeError("Cannot obtain source code for a DaCe callback lambda")
+    first_line = f.__code__.co_firstlineno
+    candidates = [
+        node
+        for node in ast.walk(ast.parse("".join(lines)))
+        if isinstance(node, ast.Lambda) and node.lineno == first_line
+    ]
+    if len(candidates) != 1 and hasattr(f.__code__, "co_positions"):
+        # Bytecode for the body has a real source span. The position of the
+        # initial RESUME instruction can have zero width.
+        positions = [
+            ((line, col), (end, end_col))
+            for line, end, col, end_col in f.__code__.co_positions()
+            if line is not None and col is not None and end_col is not None and (line, col) < (end, end_col)
+        ]
+        candidates = [
+            node
+            for node in candidates
+            if positions
+            and all(
+                (node.body.lineno, node.body.col_offset)
+                <= start
+                <= end
+                <= (node.body.end_lineno, node.body.end_col_offset)
+                for start, end in positions
+            )
+        ]
+        # For a lambda returning another lambda, choose the innermost match.
+        candidates.sort(key=lambda node: node.col_offset, reverse=True)
+        candidates = candidates[:1]
+    if len(candidates) != 1:
+        raise TypeError("Cannot identify the source of a DaCe callback lambda")
+    node = candidates[0]
+    definition = lambda_to_function(node, f"lambda_{first_line}_{node.col_offset}")
+    return ast.Module(body=[definition], type_ignores=[]), filename, first_line - 1, ast.unparse(definition)
 
 
 def is_constant(node: ast.AST) -> bool:

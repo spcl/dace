@@ -150,6 +150,9 @@ class SDFGClosure:
     # Maps same array objects (checked via python id) to the same name
     array_mapping: dict[int, str]
 
+    # Specializations of function operands in the call tree, in traversal order.
+    function_args: list[Any]
+
     # Trace of called functions (as their `id`) until this point
     callstack: list[int]
 
@@ -161,6 +164,15 @@ class SDFGClosure:
         self.nested_closures = []
         self.array_mapping = {}
         self.callstack = []
+        self.function_args = []
+
+    def specialization(self):
+        """Constants and callees folded into a function argument, including its nested calls."""
+        return (
+            tuple(sorted(self.closure_constants.items())),
+            tuple((name, getattr(callee, "f", callee)) for name, callee in self.closure_sdfgs.values()),
+            tuple(child.specialization() for _, child in self.nested_closures),
+        )
 
     def print_call_tree(self, name, indent=0):
         print("  " * indent + name)
@@ -173,14 +185,10 @@ class SDFGClosure:
             value += child.call_tree_length()
         return value
 
-    def combine_nested_closures(self):
-        # Remove previous nested closures if there are any
-        # self.closure_arrays = {
-        #     k: v
-        #     for k, v in self.closure_arrays.items() if v[3] is False
-        # }
-
+    def combine_nested_closures(self, reserved_names=()):
+        array_names = set(self.closure_arrays).union(reserved_names)
         for _, child in self.nested_closures:
+            self.function_args.extend(child.function_args)
             for arrname, (_, desc, evaluator, _) in sorted(child.closure_arrays.items()):
                 # Check if the same array is already passed as part of a
                 # nested closure
@@ -188,8 +196,9 @@ class SDFGClosure:
                 if id(arr) in self.array_mapping:
                     continue
 
-                new_name = utils.find_new_name(arrname, self.closure_arrays.keys())
                 if not desc.transient:
+                    new_name = utils.find_new_name(arrname, array_names)
+                    array_names.add(new_name)
                     self.closure_arrays[new_name] = (arrname, desc, evaluator, True)
                     self.array_mapping[id(arr)] = new_name
 

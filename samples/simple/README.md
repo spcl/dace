@@ -10,6 +10,10 @@ The examples found in this folder are:
 * `laplace.py`: Stencil operation, demonstrating the `dace.map` parallel scope.
 * `mandelbrot.py`: Mandelbrot set computation, demonstrating control flow in a
    parallel scope (nested SDFGs).
+* `sdfg_callback.py` applies a scalar callback to each array element. Its frontend
+  replacement creates a library node that stores the callback SDFG and expands
+  into a nested graph. Run it on the CPU with
+  `python -m samples.simple.sdfg_callback` from the repository root.
 * `spmv.py`: Sparse matrix-vector multiplication, demonstrating dynamic-range
   map scopes and indirect memory access.
 

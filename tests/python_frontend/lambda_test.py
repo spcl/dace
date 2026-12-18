@@ -106,6 +106,16 @@ def test_lambda_nested_call():
     assert np.allclose(A, B + C)
 
 
+def test_statically_assigned_reduce_lambda():
+    @dace.program
+    def reduce_array(values: dace.float64[7]):
+        add = lambda x, y: x + y
+        return dace.reduce(add, values, identity=0)
+
+    values = np.arange(1, 8, dtype=np.float64)
+    np.testing.assert_allclose(reduce_array(values), values.sum())
+
+
 if __name__ == "__main__":
     test_inline_lambda_tasklet()
     # test_inline_lambda_scalar()

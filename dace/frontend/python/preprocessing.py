@@ -6,6 +6,7 @@ import inspect
 import numbers
 import re
 import warnings
+from collections import Counter
 from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any, NamedTuple
@@ -47,6 +48,68 @@ class PreprocessedAST:
     src: str
     preprocessed_ast: ast.AST
     program_globals: dict[str, Any]
+
+
+def _bind_local_functions(body: ast.FunctionDef, cells: tuple[str, ...]):
+    """Substitute single, unconditional function bindings used only as call arguments."""
+    definitions = {}
+    for index, stmt in enumerate(body.body):
+        if isinstance(stmt, ast.FunctionDef) and not stmt.decorator_list:
+            definitions[stmt.name] = (index, ast.Constant(value=stmt))
+        elif (
+            isinstance(stmt, ast.Assign)
+            and isinstance(stmt.value, ast.Lambda)
+            and len(stmt.targets) == 1
+            and isinstance(stmt.targets[0], ast.Name)
+        ):
+            definitions[stmt.targets[0].id] = (index, stmt.value)
+    if not definitions:
+        return
+
+    def in_scope(node):
+        yield node
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)):
+            # Defaults and decorators are evaluated in the enclosing scope.
+            children = [*node.args.defaults, *filter(None, node.args.kw_defaults), *getattr(node, "decorator_list", ())]
+        else:
+            children = ast.iter_child_nodes(node)
+        for child in children:
+            yield from in_scope(child)
+
+    stores, loads, passed = Counter(), Counter(), Counter()
+    calls = []
+    for index, stmt in enumerate(body.body):
+        for node in in_scope(stmt):
+            if isinstance(node, ast.Name):
+                counter = loads if isinstance(node.ctx, ast.Load) else stores
+                counter[node.id] += 1
+            elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                stores[node.name] += 1
+            elif isinstance(node, ast.Call):
+                calls.append(node)
+                for arg in [*node.args, *(kw.value for kw in node.keywords)]:
+                    if isinstance(arg, ast.Name) and arg.id in definitions and definitions[arg.id][0] < index:
+                        passed[arg.id] += 1
+
+    # Cell variables have other users in nested scopes. A local with the same
+    # spelling in a sibling function, however, is an independent binding.
+    values = {
+        name: value
+        for name, (_, value) in definitions.items()
+        if stores[name] == 1 and name not in cells and passed[name] and passed[name] == loads[name]
+    }
+    declarations = {body.body[definitions[name][0]] for name in values}
+    body.body = [stmt for stmt in body.body if stmt not in declarations]
+
+    def substitute(arg):
+        if isinstance(arg, ast.Name) and arg.id in values:
+            return ast.copy_location(astutils.copy_tree(values[arg.id]), arg)
+        return arg
+
+    for call in calls:
+        call.args = [substitute(arg) for arg in call.args]
+        for kw in call.keywords:
+            kw.value = substitute(kw.value)
 
 
 class StructTransformer(ast.NodeTransformer):
@@ -616,6 +679,13 @@ class GlobalResolver(astutils.ExtNodeTransformer, astutils.ASTHelperMixin):
                 return res
             except Exception:  # Parsing failed (almost any exception can occur)
                 return newnode
+        elif (
+            getattr(parent_node, "is_call_argument", False)
+            and inspect.isfunction(value)
+            and qualname == astutils.rname(parent_node)
+        ):
+            newnode = astutils.create_constant(value)
+            newnode.qualname = qualname
         elif keep_object:
             # General object, keep in globals and give a unique name
             objname = self._qualname_to_array_name(qualname, prefix="")
@@ -637,6 +707,10 @@ class GlobalResolver(astutils.ExtNodeTransformer, astutils.ASTHelperMixin):
             node.decorator_list = []  # Skip decorators
             return self.generic_visit(node)
 
+        if isinstance(node, ast.FunctionDef):
+            self.current_scope.add(node.name)
+        oldscope = self.current_scope
+        self.current_scope = oldscope.copy()
         for arg in ast.walk(node.args):
             if isinstance(arg, ast.arg):
                 # Skip unspecified default arguments
@@ -654,7 +728,10 @@ class GlobalResolver(astutils.ExtNodeTransformer, astutils.ASTHelperMixin):
                         pass
                 if not is_constant:
                     self.current_scope.add(arg.arg)
-        return self.generic_visit(node)
+        try:
+            return self.generic_visit(node)
+        finally:
+            self.current_scope = oldscope
 
     def visit_AsyncFunctionDef(self, node: ast.AsyncFunctionDef) -> Any:
         return self.visit_FunctionDef(node)
@@ -754,6 +831,10 @@ class GlobalResolver(astutils.ExtNodeTransformer, astutils.ASTHelperMixin):
 
     def visit_Call(self, node: ast.Call) -> Any:
         from dace.frontend.python.interface import in_program, inline, is_always_inline  # Avoid import loop
+
+        for arg in [*node.args, *(kw.value for kw in node.keywords)]:
+            if isinstance(arg, (ast.Name, ast.Attribute)):
+                arg.is_call_argument = True
 
         if hasattr(node.func, "value") and isinstance(node.func.value, SDFGConvertible):
             # Skip already-parsed calls
@@ -1386,10 +1467,43 @@ class CallTreeResolver(ast.NodeVisitor):
 
         return result
 
+    def _function_argument(self, arg):
+        """Include a statically resolved function operand in the ordinary call tree."""
+        from dace.frontend.python.parser import DaceProgram
+
+        if not isinstance(arg, ast.Constant):
+            return
+        value = arg.value
+        if isinstance(value, SDFG):
+            self.closure.function_args.append(value.hash_sdfg())
+            return
+        if not (inspect.isfunction(value) or hasattr(value, "__sdfg__")):
+            return
+        try:
+            program = DaceProgram._as_callback(value)
+            names, _ = program.__sdfg_signature__()
+            child = (
+                program.closure_resolver({}, set(names), self.closure)
+                if hasattr(program, "closure_resolver")
+                else SDFGClosure()
+            )
+        except (TypeError, SyntaxError, OSError):
+            # A replacement may consume the Python object directly. Graph conversion,
+            # if requested by the replacement, reports its own source or syntax error.
+            self.closure.function_args.append(value)
+            return
+        if not isinstance(program, DaceProgram):
+            for name, array in program.__sdfg_closure__().items():
+                child.closure_arrays[name] = (name, data.create_datadescriptor(array), lambda array=array: array, False)
+        self.closure.function_args.append((value, child.specialization()))
+        self.closure.nested_closures.append((getattr(value, "__name__", type(value).__name__), child))
+
     def visit_Call(self, node: ast.Call):
         # Only parse calls to parsed SDFGConvertibles
         if not isinstance(node.func, ast.Constant):
             self.seen_calls.add(astutils.unparse(node.func))
+            for arg in [*node.args, *(kw.value for kw in node.keywords)]:
+                self._function_argument(arg)
             return self.generic_visit(node)
         if hasattr(node.func, "oldnode"):
             if isinstance(node.func.oldnode, ast.Call):
@@ -1446,7 +1560,7 @@ class CallTreeResolver(ast.NodeVisitor):
                 # Revert to old call AST
                 node.func = node.func.oldnode.func
 
-            return self.generic_visit(node)
+        return self.generic_visit(node)
 
 
 class ArrayClosureResolver(ast.NodeVisitor):
@@ -1668,7 +1782,12 @@ def preprocess_dace_program(
 
     # Resolve constants to their values (if they are not already defined in this scope)
     # and symbols to their names
-    resolved = {k: v for k, v in global_vars.items() if k not in (argtypes.keys() - default_args) and k != "_"}
+    local_names = argtypes.keys() - (default_args or ())
+    # A lambda can close over a local assigned later. A global with the same
+    # spelling is shadowed throughout the function, even before the assignment.
+    if f.__code__.co_cellvars:
+        local_names.update(set(f.__code__.co_cellvars) - inspect.signature(f).parameters.keys())
+    resolved = {k: v for k, v in global_vars.items() if k not in local_names and k != "_"}
     closure_resolver = GlobalResolver(resolved, resolve_functions, default_args=default_args)
 
     # Append element to call stack and handle max recursion depth
@@ -1758,8 +1877,9 @@ def preprocess_dace_program(
     argtypes.update({arrname: v[1] for arrname, v in closure_resolver.closure.closure_arrays.items()})
 
     # Combine nested closures with the current one
-    closure_resolver.closure.combine_nested_closures()
+    closure_resolver.closure.combine_nested_closures((*f.__code__.co_varnames, *f.__code__.co_cellvars))
 
+    _bind_local_functions(src_ast.body[0], f.__code__.co_cellvars)
     past = PreprocessedAST(src_file, src_line, src, src_ast, program_globals)
 
     return past, closure_resolver.closure
