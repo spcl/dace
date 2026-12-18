@@ -43,7 +43,7 @@ def label_of_map_writing(sdfg: dace.SDFG, name: str) -> str:
 def refuse_once(label: str):
     """A stand-in gate refusing the body of the map labelled ``label``, found as a real gate finds it."""
 
-    def gate(sdfg: dace.SDFG, widths):
+    def gate(sdfg: dace.SDFG, widths, tile_widths):
         for node, _ in sdfg.all_nodes_recursive():
             if isinstance(node, nodes.NestedSDFG) and innermost_enclosing_map_label(node.sdfg) == (label,):
                 return node.sdfg.start_block, f"test refusal of {label}"
@@ -65,7 +65,7 @@ def labels_starting_with(sdfg: dace.SDFG, label: str) -> tuple[str, ...]:
     )
 
 
-def refuse_always(sdfg: dace.SDFG, widths):
+def refuse_always(sdfg: dace.SDFG, widths, tile_widths):
     """A stand-in gate that refuses on every attempt; paired with :func:`labels_starting_with`."""
     return sdfg.start_block, "test refusal on every attempt"
 

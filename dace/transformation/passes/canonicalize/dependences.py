@@ -911,10 +911,18 @@ def expanded_subset(subset: subsets.Range, slot: Any) -> subsets.Range:
 
 
 def nested_loop_carried_buffers(loop: LoopRegion, names: AbstractSet[str]) -> set[str]:
-    """Buffers in ``names`` that a loop nested in ``loop`` writes, and so carries across its own iterations."""
+    """Buffers in ``names`` that a loop nested in ``loop`` writes, and so carries across its own iterations.
+
+    Only a nested loop with the same bounds in every iteration of ``loop`` counts: it lifts as a WCR reduction into
+    the unexpanded buffer. A nested loop whose bounds vary with the iteration (a CSR row ``row_ptr[i]:row_ptr[i + 1]``)
+    is one segment per iteration, and one slot per iteration is that segment's accumulator."""
+    varying = {loop.loop_variable, *(name for e in loop.all_interstate_edges() for name in e.data.assignments)}
     carried: set[str] = set()
     for nested in loop.all_control_flow_regions(recursive=True):
         if nested is loop or not isinstance(nested, LoopRegion):
+            continue
+        bounds = nested.init_statement.get_free_symbols() | nested.loop_condition.get_free_symbols()
+        if bounds & varying:
             continue
         for state in nested.states():
             for node in state.data_nodes():
