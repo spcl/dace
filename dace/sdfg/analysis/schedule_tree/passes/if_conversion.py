@@ -4,9 +4,7 @@
 import ast
 import copy
 
-import sympy
-
-from dace import data, dtypes, utils
+from dace import data, dtypes, symbolic, utils
 from dace.memlet import Memlet
 from dace.properties import CodeBlock
 from dace.sdfg import nodes
@@ -28,11 +26,11 @@ from dace.sdfg.analysis.schedule_tree.passes.rerolling import roll_key
 _UNSAFE_OPERATORS = (ast.FloorDiv, ast.Mod)
 
 
-def _speculatable(statement: tn.TaskletNode) -> bool:
-    """Whether a tasklet may run where it did not before: Python code without side effects, integer division or
-    modulo, and calls only to pure functions."""
+def _speculatable(statement: tn.TaskletNode, root: tn.ScheduleTreeRoot) -> bool:
+    """Whether a tasklet may run where it did not before: Python code without side effects (including accesses to
+    streams), integer division or modulo, and calls only to pure functions."""
     node = statement.node
-    if node.language != dtypes.Language.Python or getattr(node, "side_effects", False):
+    if node.language != dtypes.Language.Python or statement.has_side_effects(root):
         return False
     for n in ast.walk(ast.Module(body=list(node.code.code), type_ignores=[])):
         if isinstance(n, ast.BinOp) and isinstance(n.op, _UNSAFE_OPERATORS):
@@ -60,18 +58,18 @@ def _within_bounds(memlet: Memlet, desc: data.Data, facts: RangeFacts) -> bool:
     if isinstance(desc, data.Scalar):
         return True
     for dim, index in enumerate(memlet.subset.min_element()):
-        expr = sympy.expand(sympy.sympify(index))
+        expr = symbolic.pystr_to_symbolic(index).expand()
         lo = hi = expr
         for sym in expr.free_symbols:
-            if str(sym) not in facts.known:
+            if sym.name not in facts.known:
                 continue  # Invariant symbol: compared symbolically with the shape
             coefficient = expr.coeff(sym)
-            _, interval = facts.known[str(sym)]
+            _, interval = facts.known[sym.name]
             if not coefficient.is_number or interval.lo is None or interval.hi is None:
                 return False
             lo = lo.subs(sym, interval.lo if coefficient > 0 else interval.hi)
             hi = hi.subs(sym, interval.hi if coefficient > 0 else interval.lo)
-        if any(str(s) in facts.known for s in (lo.free_symbols | hi.free_symbols)):
+        if any(s.name in facts.known for s in (lo.free_symbols | hi.free_symbols)):
             return False  # Not affine in the loop variables
         if not (provably_ge(lo, 0) and provably_ge(desc.shape[dim] - 1, hi)):
             return False
@@ -93,9 +91,9 @@ def convert_diamonds_to_selects(
     condition is evaluated first, each branch runs into fresh temporaries (its reads of elements it wrote earlier
     read those), and each element written by both branches is selected into place. A pair is converted if
     * it is directly in the body of a loop or map that contains no other loop or map (innermost);
-    * its condition is pure and does not need to skip any of the elements it reads (e.g., with ``and``), and both branches are straight-line single-element Python tasklets that are safe to run
-      speculatively: no side effects, integer division or modulo, and every element they read provably exists for
-      all iterations of the enclosing loops (the condition is not assumed);
+    * its condition is pure and does not need to skip any of the elements it reads (e.g., with ``and``), and both
+      branches are straight-line single-element Python tasklets that are safe to run speculatively: no side effects
+      (such as reading from a stream), integer division or modulo, and every element they read provably exists for all iterations of the enclosing loops (the condition is not assumed);
     * every element one branch writes that may be read later (it is not a transient read only within its branch
       after being written) is written by the other branch too (triangles are not converted);
     * the branches cost within ``max_cost_ratio`` of each other, so a cheap branch is not burdened with an expensive
@@ -120,7 +118,7 @@ def convert_diamonds_to_selects(
 
     def reads_inside(scope: tn.ScheduleTreeScope) -> dict[str, int]:
         reads: dict[str, int] = {}
-        index._count(scope, reads, {}, set())
+        index.count(scope, reads, {}, set())
         return reads
 
     def convert(first: tn.IfScope, second: tn.ElseScope, facts: RangeFacts) -> list | None:
@@ -133,7 +131,7 @@ def convert_diamonds_to_selects(
             return None
         branches = [list(first.children), list(second.children)]
         if not all(
-            isinstance(s, tn.TaskletNode) and roll_key(s) is not None and _speculatable(s)
+            isinstance(s, tn.TaskletNode) and roll_key(s, root) is not None and _speculatable(s, root)
             for body in branches
             for s in body
         ):
@@ -310,11 +308,12 @@ def hoist_select_arms(stree: tn.ScheduleTreeScope, min_operations: int = 1) -> i
     :param min_operations: Only hoist arms with at least this many operations (names and constants are never hoisted).
     :return: The number of arms hoisted.
     """
+    root = stree.get_root()
     hoisted = 0
     for node in stree.preorder_traversal():
         if not isinstance(node, tn.TaskletNode) or node.node.code.language != dtypes.Language.Python:
             continue
-        if getattr(node.node, "side_effects", False):
+        if node.has_side_effects(root):
             continue
         body = list(node.node.code.code)
         taken = {n.id for s in body for n in ast.walk(s) if isinstance(n, ast.Name)}
@@ -340,16 +339,19 @@ def hoist_select_arms(stree: tn.ScheduleTreeScope, min_operations: int = 1) -> i
 
             def visit_IfExp(self, node: ast.IfExp):
                 self.generic_visit(node)
-                for field in ("body", "orelse"):
-                    arm = getattr(node, field)
-                    if _operations(arm) < max(min_operations, 1) or not _speculatable_expression(arm):
-                        continue
-                    name = fresh()
-                    self.definitions.append(
-                        ast.Assign(targets=[ast.Name(id=name, ctx=ast.Store())], value=arm, lineno=0, col_offset=0)
-                    )
-                    setattr(node, field, ast.copy_location(ast.Name(id=name, ctx=ast.Load()), arm))
+                node.body = self._define(node.body)
+                node.orelse = self._define(node.orelse)
                 return node
+
+            def _define(self, arm: ast.expr) -> ast.expr:
+                """Defines a name for an arm that should be hoisted and returns it, else returns the arm."""
+                if _operations(arm) < max(min_operations, 1) or not _speculatable_expression(arm):
+                    return arm
+                name = fresh()
+                self.definitions.append(
+                    ast.Assign(targets=[ast.Name(id=name, ctx=ast.Store())], value=arm, lineno=0, col_offset=0)
+                )
+                return ast.copy_location(ast.Name(id=name, ctx=ast.Load()), arm)
 
         result, changed = [], False
         for statement in body:

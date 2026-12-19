@@ -33,12 +33,12 @@ def _constant_header(loop: tn.ForScope) -> bool:
     return bool(variable) and all(code.get_free_symbols() <= {variable} for code in loop.loop.get_meta_codeblocks())
 
 
-def _constant_store(node: tn.ScheduleTreeNode, variables: set[str]) -> bool:
+def _constant_store(node: tn.ScheduleTreeNode, variables: set[str], root: tn.ScheduleTreeRoot) -> bool:
     """Whether a statement stores constants into single elements indexed only by ``variables``."""
     if not isinstance(node, tn.TaskletNode) or node.in_memlets:
         return False
     tasklet = node.node
-    if tasklet.language != dtypes.Language.Python or getattr(tasklet, "side_effects", False) or tasklet.free_symbols:
+    if tasklet.language != dtypes.Language.Python or node.has_side_effects(root) or tasklet.free_symbols:
         return False
     for statement in tasklet.code.code:
         for n in ast.walk(statement):
@@ -47,9 +47,9 @@ def _constant_store(node: tn.ScheduleTreeNode, variables: set[str]) -> bool:
             if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Load) and n.id not in ("float", "int", "bool"):
                 return False  # Reads something other than literals
     for memlet in node.out_memlets.values():
-        if memlet.wcr is not None or not set(map(str, memlet.free_symbols)) <= variables:
+        if memlet.wcr is not None or not memlet.free_symbols <= variables:
             return False
-        if any(symbolic.simplify(end - start) != 0 for start, end, _ in memlet.subset.ndrange()):
+        if any(not symbolic.is_zero(end - start) for start, end, _ in memlet.subset.ndrange()):
             return False
     return True
 
@@ -123,7 +123,7 @@ def skip_redundant_resets(stree: tn.ScheduleTreeScope) -> int:
             continue
         variables = {l.loop.loop_variable for l in nest}
         body = nest[-1].children
-        if not body or not all(_constant_store(n, variables) for n in body):
+        if not body or not all(_constant_store(n, variables, root) for n in body):
             continue
         reset_containers = {m.data for n in body for m in n.out_memlets.values()}
         if not all(

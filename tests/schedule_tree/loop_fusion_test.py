@@ -87,6 +87,16 @@ def test_fuse_renames_loop_variable_and_guards_range():
     _check(make, fused=1)
 
 
+@pytest.mark.parametrize("read_after, fused", [("k", 0), ("kk", 0), ("other", 1)])
+def test_fuse_not_if_loop_variable_used_after(read_after, fused):
+    """The fused loop ends at another value of ``k`` than the first loop did, and does not assign ``kk``."""
+    stree = _producer_consumer("B[i, j, kk - 1]", var="kk", first=2)()
+    stree.add_child(_tasklet(f"a = {read_after}", {}, {"a": "A[0, 0, 0]"}))
+    log = []
+    assert fuse_loops_for_reuse(stree, cache_bytes=1024, log=log) == fused
+    assert fused or "loop variable" in log[0]
+
+
 def test_fuse_not_forward_read():
     """The second loop reads ``B[k + 1]``, which the first computes only in its next iteration."""
     log = _check(_producer_consumer("B[i, j, k + 1]", first=0, last=NK - 2), fused=0)
@@ -362,3 +372,6 @@ if __name__ == "__main__":
     test_refine_not_read_before_written()
     test_refine_pointwise_to_scalar()
     test_fuse_then_refine()
+    test_fuse_not_if_loop_variable_used_after("k", 0)
+    test_fuse_not_if_loop_variable_used_after("kk", 0)
+    test_fuse_not_if_loop_variable_used_after("other", 1)

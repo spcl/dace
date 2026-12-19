@@ -18,7 +18,6 @@ from dace.sdfg.analysis.schedule_tree.passes.common import (
     condition_of,
     iteration_spaces,
     make_scope,
-    memlets_of,
     names_in_subtrees,
     names_written,
     ordered_intervals,
@@ -73,8 +72,9 @@ def _guard_atoms_on(scope: tn.ScheduleTreeScope, var: str) -> list[ast.expr]:
             if key not in seen and var in symbolic.symbols_in_ast(atom):
                 seen.add(key)
                 atoms.append(atom)
-        for child in getattr(node, "children", ()):
-            walk(child)
+        if isinstance(node, tn.ScheduleTreeScope):
+            for child in node.children:
+                walk(child)
 
     walk(scope)
     return atoms
@@ -253,7 +253,9 @@ def _code_key(code: CodeBlock, renames: dict[str, str]) -> str:
     )
 
 
-def _equivalent(x: tn.ScheduleTreeNode, y: tn.ScheduleTreeNode, renames: dict[str, str]) -> bool:
+def _equivalent(
+    x: tn.ScheduleTreeNode, y: tn.ScheduleTreeNode, renames: dict[str, str], root: tn.ScheduleTreeRoot
+) -> bool:
     """Whether ``y`` does exactly what ``x`` does, reading the names of ``y`` through ``renames``. Node kinds whose
     equivalence is not checked here compare unequal."""
     if type(x) is not type(y):
@@ -262,13 +264,12 @@ def _equivalent(x: tn.ScheduleTreeNode, y: tn.ScheduleTreeNode, renames: dict[st
         if (
             x.node.language != y.node.language
             or x.node.code.as_string != y.node.code.as_string
-            or getattr(x.node, "side_effects", False)
-            or getattr(y.node, "side_effects", False)
+            or x.node.has_side_effects(root)
+            or y.node.has_side_effects(root)
         ):
             return False
-        for attr in ("in_memlets", "out_memlets"):
-            mx, my = getattr(x, attr), getattr(y, attr)
-            if not isinstance(mx, dict) or not isinstance(my, dict) or mx.keys() != my.keys():
+        for mx, my in ((x.in_memlets, y.in_memlets), (x.out_memlets, y.out_memlets)):
+            if mx.keys() != my.keys():
                 return False
             if any(_memlet_key(mx[c], {}) != _memlet_key(my[c], renames) for c in mx):
                 return False
@@ -282,9 +283,11 @@ def _equivalent(x: tn.ScheduleTreeNode, y: tn.ScheduleTreeNode, renames: dict[st
         if x.condition.as_string != _code_key(y.condition, renames):
             return False
     elif isinstance(x, tn.ForScope):
-        if x.loop.loop_variable != y.loop.loop_variable or any(
-            getattr(x.loop, a).as_string != getattr(y.loop, a).as_string
-            for a in ("init_statement", "loop_condition", "update_statement")
+        if (
+            x.loop.loop_variable != y.loop.loop_variable
+            or x.loop.init_statement.as_string != y.loop.init_statement.as_string
+            or x.loop.loop_condition.as_string != y.loop.loop_condition.as_string
+            or x.loop.update_statement.as_string != y.loop.update_statement.as_string
         ):
             return False
     elif isinstance(x, tn.MapScope):
@@ -295,7 +298,7 @@ def _equivalent(x: tn.ScheduleTreeNode, y: tn.ScheduleTreeNode, renames: dict[st
         return False
     if isinstance(x, tn.ScheduleTreeScope):
         return len(x.children) == len(y.children) and all(
-            _equivalent(a, b, renames) for a, b in zip(x.children, y.children)
+            _equivalent(a, b, renames, root) for a, b in zip(x.children, y.children)
         )
     return True
 
@@ -308,8 +311,7 @@ def _local_renames(a: tn.MapScope, b: tn.MapScope, index: AccessIndex) -> dict[s
     def names(scope):
         result = []
         for node in scope.preorder_traversal():
-            memlets = memlets_of(node, "in_memlets") + memlets_of(node, "out_memlets") + memlets_of(node, "memlet")
-            result.extend(memlet.data for memlet in memlets)
+            result.extend(memlet.data for memlet in node.own_input_memlets + node.own_output_memlets)
             if isinstance(node, tn.CopyNode):
                 result.append(node.target)
         return result
@@ -325,8 +327,7 @@ def _local_renames(a: tn.MapScope, b: tn.MapScope, index: AccessIndex) -> dict[s
             return None
     for y, x in renames.items():
         if x in renames or not all(
-            getattr(containers.get(n, None), "transient", False) and not index.used_outside(s, n)
-            for n, s in ((x, a), (y, b))
+            n in containers and containers[n].transient and not index.used_outside(s, n) for n, s in ((x, a), (y, b))
         ):
             return None
     return renames if len(set(renames.values())) == len(renames) else None
@@ -340,6 +341,7 @@ def _concatenate(
     a: tn.ScheduleTreeNode, b: tn.ScheduleTreeNode, repository, index: AccessIndex
 ) -> tn.ScheduleTreeScope | None:
     """``a`` and ``b`` as one loop or map, if ``b`` continues the iteration range of ``a`` with the same body."""
+    root = b.get_root()
     if isinstance(a, tn.ForScope) and isinstance(b, tn.ForScope):
         ((_, var, sa),) = iteration_spaces(a, repository) or [(None, None, None)]
         ((_, _, sb),) = iteration_spaces(b, repository) or [(None, None, None)]
@@ -357,10 +359,10 @@ def _concatenate(
         ):
             return None
         # The merged loop evaluates the bound of ``b`` while the body of ``a`` runs
-        bound = {str(s) for s in sb.end.free_symbols} if hasattr(sb.end, "free_symbols") else set()
+        bound = {s.name for s in symbolic.pystr_to_symbolic(sb.end).free_symbols}
         if (
             bound & names_in_subtrees(a.children, names_written)
-            or not all(_equivalent(x, y, {}) for x, y in zip(a.children, b.children))
+            or not all(_equivalent(x, y, {}, root) for x, y in zip(a.children, b.children))
             or len(a.children) != len(b.children)
         ):
             return None
@@ -389,12 +391,14 @@ def _concatenate(
         if not (provably_ge(ea + 1, ba) and provably_ge(eb + 1, bb)):
             return None
         renames = (
-            {} if all(_equivalent(x, y, {}) for x, y in zip(a.children, b.children)) else _local_renames(a, b, index)
+            {}
+            if all(_equivalent(x, y, {}, root) for x, y in zip(a.children, b.children))
+            else _local_renames(a, b, index)
         )
         if (
             renames is None
             or len(a.children) != len(b.children)
-            or not all(_equivalent(x, y, renames) for x, y in zip(a.children, b.children))
+            or not all(_equivalent(x, y, renames, root) for x, y in zip(a.children, b.children))
         ):
             return None
         entry = copy.deepcopy(a.node)

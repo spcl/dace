@@ -429,6 +429,75 @@ def test_substitute_mask_then_split_on_constant():
     assert np.allclose(b, expected)
 
 
+def _mask_value_tree(code: str, inputs: dict, condition: str, wcr: str = None) -> tn.ScheduleTreeRoot:
+    """``mask = <code>; if <condition>: B[0] = A[0] * 7`` with a transient boolean ``mask``, and integers ``X``."""
+    sdfg = dace.SDFG("substitute_value")
+    sdfg.add_array("A", [4], dace.float64)
+    sdfg.add_array("B", [4], dace.float64)
+    sdfg.add_array("X", [4], dace.int32)
+    sdfg.add_scalar("mask", dace.bool_, transient=True)
+    sdfg.add_scalar("flag", dace.bool_)
+    sdfg.add_state(is_start_block=True)
+    stree = _tree(sdfg)
+    assign = _bool_tasklet("mask", code, inputs)
+    assign.out_memlets["out"].wcr = wcr
+    stree.children = []
+    stree.add_children(
+        [assign, tn.IfScope(condition=dace.properties.CodeBlock(condition), children=[_scale_tasklet("0", 7.0)])]
+    )
+    return stree
+
+
+@pytest.mark.parametrize(
+    "code, inputs, condition, expected",
+    [
+        ("x", {"x": "X[0]"}, "mask == 2", "(bool(X[0]) == 2)"),  # ``mask`` is 1, not 2
+        ("x", {"x": "X[0]"}, "mask", "X[0]"),
+        ("x", {"x": "X[0]"}, "not mask", "(not X[0])"),
+        ("x", {"x": "X[0]"}, "mask and A[0] > mask", "(X[0] and (A[0] > bool(X[0])))"),
+        ("x + y", {"x": "X[0]", "y": "X[1]"}, "mask == 1", "(bool((X[0] + X[1])) == 1)"),
+        ("x > 1", {"x": "X[0]"}, "mask == 1", "((X[0] > 1) == 1)"),
+        ("x > 1 or not y", {"x": "X[0]", "y": "X[1]"}, "mask == 1", "(((X[0] > 1) or (not X[1])) == 1)"),
+        ("x or y", {"x": "X[0]", "y": "X[1]"}, "mask == 1", "(bool((X[0] or X[1])) == 1)"),
+        ("f", {"f": "flag[0]"}, "mask == 1", "(flag == 1)"),
+    ],
+)
+def test_substitute_converts_to_boolean(code, inputs, condition, expected):
+    """A boolean container holds 0 or 1 whatever is assigned to it, so a condition must not see the original value."""
+    stree = _mask_value_tree(code, inputs, condition)
+    assert forward_substitute_conditions(stree) >= 1
+    assert _conditions(stree) == [expected]
+
+
+@pytest.mark.parametrize("value", [0, 1, 2])
+@pytest.mark.parametrize("condition", ["mask", "mask == 1", "mask == 2", "not mask"])
+def test_substitute_boolean_result(value, condition):
+    results = []
+    for substitute in (False, True):
+        stree = _mask_value_tree("x", {"x": "X[0]"}, condition)
+        if substitute:
+            assert forward_substitute_conditions(stree) == 1
+            assert remove_dead_assignments(stree) == 1
+        a, b = np.ones(4), np.zeros(4)
+        _run(stree, A=a, B=b, X=np.full(4, value, dtype=np.int32), flag=True)
+        results.append(b)
+    assert np.array_equal(results[0], results[1])
+
+
+def test_substitute_not_from_accumulating_write():
+    """The value after ``mask |= x`` is not ``x``."""
+    stree = _mask_value_tree("x > 0", {"x": "X[0]"}, "mask", wcr="lambda a, b: a or b")
+    assert forward_substitute_conditions(stree) == 0
+
+
+def test_substitute_long_expression():
+    """There is no limit on the size of a substituted value."""
+    terms = {f"x{k}": f"X[{k % 4}]" for k in range(120)}
+    stree = _mask_value_tree(" + ".join(terms) + " > 3", terms, "mask")
+    assert forward_substitute_conditions(stree) == 1
+    assert _conditions(stree)[0].count("X[") == 120
+
+
 def test_substitute_blocked_by_write_to_input_in_between():
     """``mask = cst[k] > 0; cst-independent write to mask's input``: here the input ``A`` is written in between."""
     stree = _mask_tree()
@@ -802,6 +871,17 @@ def test_reroll_keeps_order_between_signatures():
     _check_statements(stree, reference)
 
 
+def test_reroll_unrolled_reduction():
+    statements = lambda: [
+        _tasklet("o = s + a", {"s": "B[0, 0]", "a": f"A[1, {k}]"}, {"o": "B[0, 0]"}) for k in range(5)
+    ]
+    stree, reference = _statements_tree(statements()), _statements_tree(statements())
+    assert reroll_statements(stree) == 1
+    (loop,) = stree.children
+    assert isinstance(loop, tn.ForScope) and len(loop.children) == 1
+    _check_statements(stree, reference)
+
+
 def test_reroll_leaves_irregular_runs():
     statements = lambda: [_copy_tasklet(f"B[0, {x}]", f"A[0, {x}]") for x in (0, 1, 3, 5)]
     stree = _statements_tree(statements())
@@ -832,6 +912,18 @@ def test_fuse_rolled_loops_of_independent_fields():
     (outer,) = stree.children
     assert len(outer.children[0].children) == 2  # Both fields in one 3x3 nest
     _check_statements(stree, reference)
+
+
+@pytest.mark.parametrize("variable, fused", [("i", 1), ("j", 0), ("k", 1)])
+def test_fuse_rolled_loops_not_if_variable_used_after(variable, fused):
+    """Merging the second loop into the first would leave ``j`` without its last value (``i`` keeps its own)."""
+
+    def loop(var: str, target: str) -> tn.ForScope:
+        header = dace.sdfg.state.LoopRegion(f"loop_{var}", f"{var} < 3", var, f"{var} = 0", f"{var} = {var} + 1")
+        return tn.ForScope(loop=header, children=[_copy_tasklet(f"{target}[{var}, 0]", f"A[{var}, 0]")])
+
+    stree = _statements_tree([loop("i", "B"), loop("j", "C"), _tasklet(f"b = {variable}", {}, {"b": "B[5, 5]"})])
+    assert fuse_rolled_loops(stree) == fused
 
 
 def test_fuse_rolled_loops_not_across_dependence():
@@ -1044,7 +1136,9 @@ def test_convert_diamond_with_loop_carried_value():
     _run_diamond(stree, reference)
 
 
-@pytest.mark.parametrize("case", ["out of bounds", "triangle", "one-sided write", "unbalanced", "not innermost"])
+@pytest.mark.parametrize(
+    "case", ["out of bounds", "condition out of bounds", "triangle", "one-sided write", "unbalanced", "not innermost"]
+)
 def test_convert_not_applied(case):
     then = [_tasklet("b = 2 * a", {"a": "A[i]"}, {"b": "B[i]"})]
     otherwise = [_tasklet("b = 3 * a", {"a": "A[i]"}, {"b": "B[i]"})]
@@ -1052,6 +1146,8 @@ def test_convert_not_applied(case):
     if case == "out of bounds":  # ``A[i - 1]`` with ``i = 0``
         then = [_tasklet("b = 2 * a", {"a": "A[i - 1]"}, {"b": "B[i]"})]
         kwargs["start"] = 0
+    elif case == "condition out of bounds":  # The first operand protects ``C[i + 2]``, which a tasklet always reads
+        kwargs["condition"] = "i < 6 and C[i + 2] > 0"
     elif case == "triangle":
         otherwise = None
     elif case == "one-sided write":
@@ -1160,6 +1256,21 @@ def test_flatten_not_applied(case):
         kwargs["code"] = "b = a * i"
     stree = _nest_tree(**kwargs)
     assert flatten_contiguous_nests(stree) == 0
+
+
+@pytest.mark.parametrize("variable, flattened", [("i", 0), ("j", 0), ("k", 1)])
+def test_flatten_not_if_variable_used_after(variable, flattened):
+    """The flattened loop has neither of the variables, so nothing may read their last values."""
+    stree = _nest_tree()
+    stree.add_child(_tasklet(f"b = {variable}", {}, {"b": "B[0, 0]"}))
+    assert flatten_contiguous_nests(stree) == flattened
+
+
+def test_flatten_if_variable_rebound_after():
+    """Another loop over the same variables does not use their last values."""
+    stree = _nest_tree()
+    stree.add_children(_nest_tree(read="A[i, j]").children)
+    assert flatten_contiguous_nests(stree) == 2
     assert len(_nodes(stree, tn.ForScope)) == 2
 
 
@@ -1392,3 +1503,18 @@ if __name__ == "__main__":
     test_dead_store_kept_when_read_after_loop()
     test_dead_store_in_loop_removed()
     test_dead_store_not_killed_by_dynamic_write()
+    test_substitute_converts_to_boolean("x", {"x": "X[0]"}, "mask == 2", "(bool(X[0]) == 2)")
+    test_substitute_converts_to_boolean("x", {"x": "X[0]"}, "mask", "X[0]")
+    for value in (0, 1, 2):
+        for condition in ("mask", "mask == 1", "mask == 2", "not mask"):
+            test_substitute_boolean_result(value, condition)
+    test_substitute_not_from_accumulating_write()
+    test_substitute_long_expression()
+    test_reroll_unrolled_reduction()
+    test_fuse_rolled_loops_not_if_variable_used_after("i", 1)
+    test_fuse_rolled_loops_not_if_variable_used_after("j", 0)
+    test_fuse_rolled_loops_not_if_variable_used_after("k", 1)
+    test_flatten_not_if_variable_used_after("i", 0)
+    test_flatten_not_if_variable_used_after("j", 0)
+    test_flatten_not_if_variable_used_after("k", 1)
+    test_flatten_if_variable_rebound_after()

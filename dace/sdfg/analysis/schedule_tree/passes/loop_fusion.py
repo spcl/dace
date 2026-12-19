@@ -1,7 +1,6 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
 """Fusing coarse sibling loops so that the data they share is reused while it is still in cache."""
 
-import ast
 import copy
 from dataclasses import dataclass, field
 
@@ -14,12 +13,14 @@ from dace.sdfg.analysis.schedule_tree import treenodes as tn
 from dace.sdfg.analysis.schedule_tree.passes.common import (
     AccessIndex,
     iteration_spaces,
-    memlets_of,
     names_read,
     names_written,
+    rename_in_code,
+    rename_in_header,
     repository_of,
     trip_count,
 )
+from dace.sdfg.memlet_utils import MemletSet
 
 # Names under which containers that may share memory are analyzed together
 _MAY_ALIAS = "__may_alias__"
@@ -83,46 +84,34 @@ class _LoopInfo:
     read: set[str] = field(default_factory=set)  # Symbols and containers read in the body
     boxes: dict[str, _Box] = field(default_factory=dict)  # Elements accessed per iteration, per key
     local: set[str] = field(default_factory=set)  # Containers written before being read in every block that reads them
-    opaque: bool = False  # Contains nodes whose accesses cannot be analyzed
-
-
-def _integer(expr) -> int | None:
-    try:
-        value = sympy.sympify(expr)
-    except (sympy.SympifyError, TypeError):
-        return None
-    return int(value) if value.is_Integer else None
-
-
-def _as_expr(value):
-    return sympy.sympify(symbolic.pystr_to_symbolic(value) if isinstance(value, str) else value)
+    opaque: bool = False  # Contains nodes with side effects
 
 
 def _classify(key: str, memlet: Memlet, write: bool, var: str, node) -> _Access:
     k = symbolic.symbol(var)
     region, kdims = [], []
     for dim, (start, end, step) in enumerate(memlet.subset.ndrange()):
-        start, end = _as_expr(start), _as_expr(end)
+        start, end = symbolic.pystr_to_symbolic(start), symbolic.pystr_to_symbolic(end)
         if start.has(k) or end.has(k):
             kdims.append((dim, start, end))
             region.append(None)
         else:
-            first, last = _integer(start), _integer(end)
+            first, last = symbolic.as_integer(start), symbolic.as_integer(end)
             region.append((first, last) if first is not None and last is not None else None)
     if not kdims:
         element = str(memlet.subset) if memlet.subset.num_elements() == 1 else None
         return _Access(key, write, "fixed", region=region, memlet=memlet, node=node, element=element)
     if len(kdims) == 1:
         dim, start, end = kdims[0]
-        offset = _integer(sympy.expand(start - k))
-        if sympy.expand(start - end) == 0 and offset is not None:
+        offset = symbolic.as_integer((start - k).expand())
+        if symbolic.is_zero(start - end) and offset is not None:
             return _Access(key, write, "affine", dim=dim, offset=offset, region=region, memlet=memlet, node=node)
     return _Access(key, write, "unknown", memlet=memlet, node=node)
 
 
 def _interval(expr, ranges: dict[sympy.Symbol, tuple[int, int]]) -> tuple[int, int] | None:
     """Bounds of an expression affine in the variables of ``ranges`` (with integer coefficients)."""
-    expr = sympy.expand(_as_expr(expr))
+    expr = symbolic.pystr_to_symbolic(expr).expand()
     lo = hi = expr
     for sym in expr.free_symbols:
         if sym not in ranges:
@@ -133,7 +122,7 @@ def _interval(expr, ranges: dict[sympy.Symbol, tuple[int, int]]) -> tuple[int, i
         a, b = ranges[sym]
         lo = lo.subs(sym, a if coefficient > 0 else b)
         hi = hi.subs(sym, b if coefficient > 0 else a)
-    lo, hi = _integer(lo), _integer(hi)
+    lo, hi = symbolic.as_integer(lo), symbolic.as_integer(hi)
     return None if lo is None or hi is None else (lo, hi)
 
 
@@ -155,7 +144,7 @@ class _Analysis:
         desc = self.containers.get(name)
         if desc is None:
             return None
-        if getattr(desc, "may_alias", False):
+        if desc.may_alias:
             return _MAY_ALIAS
         return name
 
@@ -168,7 +157,7 @@ class _Analysis:
         if len(spaces) != 1 or spaces[0][2] is None:
             return None
         _, var, space = spaces[0]
-        first, last = _integer(space.start), _integer(space.end)
+        first, last = symbolic.as_integer(space.start), symbolic.as_integer(space.end)
         if space.stride != 1 or first is None or last is None or var in space.body_defined:
             return None
         if trip_count(space) is None or trip_count(space) < min_trip_count:
@@ -188,28 +177,30 @@ class _Analysis:
             if node is not info.scope and isinstance(node, (tn.ForScope, tn.MapScope)):
                 ranges = dict(ranges)
                 for _, var, space in iteration_spaces(node, self.repository):
-                    bounds = None if space is None else (_integer(space.start), _integer(space.end))
+                    bounds = (
+                        None if space is None else (symbolic.as_integer(space.start), symbolic.as_integer(space.end))
+                    )
                     if bounds is not None and None not in bounds:
                         ranges[symbolic.symbol(var)] = (min(bounds), max(bounds))
                     else:
                         ranges.pop(symbolic.symbol(var), None)
-            for child in getattr(node, "children", ()):
-                walk(child, ranges)
+            if isinstance(node, tn.ScheduleTreeScope):
+                for child in node.children:
+                    walk(child, ranges)
 
         walk(info.scope, {})
+        info.opaque = info.scope.has_side_effects(self.root)
         loop_variables = {v for n in info.scope.preorder_traversal() for v in _bound(n)}
         for n in info.scope.preorder_traversal():
             if n is info.scope:
                 continue
-            if isinstance(n, tn.TaskletNode) and getattr(n.node, "side_effects", False):
-                info.opaque = True
             covered_reads, covered_writes = set(), set()
-            for memlet in memlets_of(n, "in_memlets") + memlets_of(n, "memlet"):
+            for memlet in n.own_input_memlets:
                 key = self.key(memlet.data)
                 if key is not None:
                     info.accesses.append(self._access(info, key, memlet, False, n, node_ranges[id(n)]))
                     covered_reads.add(memlet.data)
-            for memlet in memlets_of(n, "out_memlets"):
+            for memlet in n.own_output_memlets:
                 key = self.key(memlet.data)
                 if key is not None:
                     if memlet.wcr is not None:
@@ -240,7 +231,7 @@ class _Analysis:
             access = _Access(key, write, "unknown", memlet=memlet, node=node)
         # Footprint per iteration of the loop: the extent of the access over the inner loops
         desc = self.containers[memlet.data]
-        shape = [_integer(x) or 1 for x in desc.shape] if key != _MAY_ALIAS else [1 << 18]
+        shape = [symbolic.as_integer(x) or 1 for x in desc.shape] if key != _MAY_ALIAS else [1 << 18]
         dims: list[tuple[int, int] | None] = [None] * len(shape)
         if access.kind != "unknown" and key != _MAY_ALIAS:
             for dim, (start, end, _) in enumerate(memlet.subset.ndrange()):
@@ -389,55 +380,41 @@ def _profitable(group: list[_LoopInfo], second: _LoopInfo, cache_bytes: int) -> 
     return None
 
 
-class _Rename(ast.NodeTransformer):
-    def __init__(self, old: str, new: str):
-        self.old, self.new = old, new
-
-    def visit_Name(self, node: ast.Name):
-        if node.id == self.old:
-            node.id = self.new
-        return node
-
-
-def _rename_code(code: CodeBlock, old: str, new: str) -> CodeBlock:
-    if code is None or code.language.name != "Python":
-        return code
-    body = [_Rename(old, new).visit(copy.deepcopy(s)) for s in code.code]
-    return CodeBlock(body, code.language)
-
-
-def _rename_symbol(scope: tn.ScheduleTreeNode, old: str, new: str):
+def _rename_symbol(scope: tn.ScheduleTreeNode, old: str, new: str) -> None:
     """Rename a symbol (e.g., the loop variable) in a subtree."""
-    repl = {old: new}
-    for n in scope.preorder_traversal():
-        for attr in ("in_memlets", "out_memlets"):
-            memlets = getattr(n, attr, None)
-            if isinstance(memlets, dict):
-                for connector, memlet in list(memlets.items()):
-                    memlet = copy.deepcopy(memlet)
-                    memlet.replace(repl)
-                    memlets[connector] = memlet
-        if isinstance(getattr(n, "memlet", None), Memlet):
-            n.memlet = copy.deepcopy(n.memlet)
-            n.memlet.replace(repl)
-        for attr in ("condition", "value"):
-            if isinstance(getattr(n, attr, None), CodeBlock):
-                setattr(n, attr, _rename_code(getattr(n, attr), old, new))
-        if isinstance(n, tn.LoopScope):
-            loop = copy.deepcopy(n.loop)
-            loop.init_statement = _rename_code(loop.init_statement, old, new)
-            loop.loop_condition = _rename_code(loop.loop_condition, old, new)
-            loop.update_statement = _rename_code(loop.update_statement, old, new)
-            if loop.loop_variable == old:
-                loop.loop_variable = new
-            n.loop = loop
-        if isinstance(n, tn.MapScope):
-            n.node = copy.deepcopy(n.node)
-            n.node.map.range.replace(repl)
-            n.node.map.params = [new if p == old else p for p in n.node.map.params]
-        if isinstance(n, tn.TaskletNode) and old in n.node.free_symbols:
-            n.node = copy.deepcopy(n.node)
-            n.node.code = _rename_code(n.node.code, old, new)
+    renames = {old: new}
+
+    def renamed(memlet: Memlet) -> Memlet:
+        memlet = copy.deepcopy(memlet)
+        memlet.replace(renames)
+        return memlet
+
+    def all_renamed(memlets: dict[str, Memlet] | MemletSet) -> dict[str, Memlet] | MemletSet:
+        if isinstance(memlets, dict):
+            return {connector: renamed(memlet) for connector, memlet in memlets.items()}
+        return MemletSet(renamed(memlet) for memlet in memlets)
+
+    for node in scope.preorder_traversal():
+        if isinstance(node, (tn.TaskletNode, tn.LibraryCall)):
+            node.in_memlets = all_renamed(node.in_memlets)
+            node.out_memlets = all_renamed(node.out_memlets)
+            if isinstance(node, tn.TaskletNode) and old in node.node.free_symbols:
+                node.node = copy.deepcopy(node.node)
+                node.node.code = rename_in_code(node.node.code, renames)
+        elif isinstance(node, (tn.CopyNode, tn.DynScopeCopyNode, tn.ViewNode, tn.RefSetNode)):
+            node.memlet = renamed(node.memlet)
+        elif isinstance(node, tn.AssignNode):
+            node.value = rename_in_code(node.value, renames)
+            node.edge = copy.deepcopy(node.edge)
+            node.edge.replace_dict(renames)
+        elif isinstance(node, (tn.IfScope, tn.ElifScope)):
+            node.condition = rename_in_code(node.condition, renames)
+        elif isinstance(node, tn.LoopScope):
+            rename_in_header(node, renames)
+        elif isinstance(node, tn.MapScope):
+            node.node = copy.deepcopy(node.node)
+            node.node.map.range.replace(renames)
+            node.node.map.params = [new if p == old else p for p in node.node.map.params]
 
 
 def _guarded(body: list, var: str, first: int, last: int, fused_first: int, fused_last: int) -> list:
@@ -462,7 +439,8 @@ def fuse_loops_for_reuse(
     iteration of the first loop that accesses it must not come after an iteration of the second loop that does (e.g.,
     the second loop may read ``x[k - 1]`` or ``x[k]`` of what the first writes, but not ``x[k + 1]``). Views are
     resolved to the containers they view, containers that may alias are treated as one, and accesses whose index in
-    the loop variable is not affine prevent fusion. Temporaries that each block writes before reading (e.g., scalars
+    the loop variable is not affine prevent fusion, as do side effects (e.g., accesses to streams) and loop variables
+    that are read after their loops. Temporaries that each block writes before reading (e.g., scalars
     shared by both bodies) carry no values between the loops and do not prevent it.
 
     Fusion is applied only where it pays off (a cost model of the cache, rather than fusing everything):
@@ -500,7 +478,7 @@ def fuse_loops_for_reuse(
             if group:
                 inside = {}
                 for g in group + [info]:
-                    index._count(g.scope, inside, {}, set())
+                    index.count(g.scope, inside, {}, set())
 
                 def used_elsewhere(key: str) -> bool:
                     return index.reads.get(key, 0) > inside.get(key, 0)
@@ -517,7 +495,10 @@ def fuse_loops_for_reuse(
                     _group_local(group),
                     any(g.opaque for g in group),
                 )
-                reason = _legal(merged, info, used_elsewhere) or _profitable(group, info, cache_bytes)
+                if any(index.read_outside(g.scope, g.var) for g in group + [info]):
+                    reason = "loop variable read outside of its loop"
+                else:
+                    reason = _legal(merged, info, used_elsewhere) or _profitable(group, info, cache_bytes)
                 if reason is None:
                     _fuse(result[-1], group, info)
                     group.append(info)

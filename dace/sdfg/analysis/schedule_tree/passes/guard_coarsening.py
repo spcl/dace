@@ -19,6 +19,7 @@ from dace.sdfg.analysis.schedule_tree.passes.common import (
     clone_subtree,
     condition_element_accesses,
     condition_of,
+    connector_memlets,
     is_pure,
     iteration_spaces,
     make_scope,
@@ -32,6 +33,7 @@ from dace.sdfg.analysis.schedule_tree.passes.common import (
 )
 from dace.sdfg.analysis.schedule_tree.passes.transient_reuse import Liveness, Use
 from dace.sdfg.state import LoopRegion
+from dace.transformation.passes.analysis.iteration_space import Repository
 
 # ----------------------------------------------------------------------------------------------------------------------
 # Coarsening guards
@@ -258,7 +260,7 @@ def _memlet_element(memlet: Memlet) -> tuple[str, ...] | None:
     """The indices of the single element a memlet accesses, or ``None`` if it accesses more."""
     indices = []
     for start, end, _ in memlet.subset.ndrange():
-        if symbolic.simplify(end - start) != 0:
+        if not symbolic.is_zero(end - start):
             return None
         indices.append(str(start))
     return _normalized(indices)
@@ -289,7 +291,7 @@ def _reads(root: tn.ScheduleTreeRoot) -> tuple[dict[str, list[_Read]], set[str]]
                 by_name.setdefault(memlet.data, []).append(_memlet_element(memlet))
             for name, elements in by_name.items():
                 reads.setdefault(name, []).append(_Read(node, elements))
-            other |= set(map(str, node.node.free_symbols)) & containers.keys()
+            other |= node.node.free_symbols & containers.keys()
             continue
         condition = condition_of(node) if type(node) is tn.IfScope else None
         accesses = None if condition is None else condition_element_accesses(condition, containers)
@@ -361,11 +363,8 @@ def _some_read_guarded(statement: tn.ScheduleTreeNode, reads: list[_Read]) -> bo
 def _memlet_uses(root: tn.ScheduleTreeRoot) -> dict[str, list[Use]]:
     uses: dict[str, list[Use]] = {}
     for node in root.preorder_traversal():
-        for attr, write in (("in_memlets", False), ("out_memlets", True)):
-            memlets = getattr(node, attr, None)
-            if isinstance(memlets, dict):
-                for connector, memlet in memlets.items():
-                    uses.setdefault(memlet.data, []).append(Use(node, memlets, connector, write))
+        for memlets, connector, write in connector_memlets(node):
+            uses.setdefault(memlets[connector].data, []).append(Use(node, memlets, connector, write))
     return uses
 
 
@@ -463,10 +462,11 @@ def _sinking_guard(
     liveness: Liveness,
     memlet_uses: dict[str, list[Use]],
     cache: dict[str, tuple],
+    root: tn.ScheduleTreeRoot,
 ) -> ast.expr | None:
     """The guard under which ``statement`` can run (see :func:`sink_into_guards`), or ``None``."""
     tasklet = statement.node
-    if tasklet.language != dtypes.Language.Python or getattr(tasklet, "side_effects", False):
+    if tasklet.language != dtypes.Language.Python or statement.has_side_effects(root):
         return None
     if any(
         isinstance(n, ast.Call) and not isinstance(n.func, (ast.Name, ast.Attribute))
@@ -575,7 +575,7 @@ def sink_into_guards(stree: tn.ScheduleTreeScope) -> int:
         for node in stree.preorder_traversal():
             if not isinstance(node, tn.TaskletNode):
                 continue
-            guard = _sinking_guard(node, reads, other, containers, liveness, memlet_uses, cache)
+            guard = _sinking_guard(node, reads, other, containers, liveness, memlet_uses, cache, root)
             if guard is None:
                 continue
             parent = node.parent
@@ -662,7 +662,7 @@ def move_statements_to_readers(stree: tn.ScheduleTreeScope) -> int:
         cache: dict[str, tuple] = {}
         for node in stree.preorder_traversal():
             if isinstance(node, tn.TaskletNode):
-                plan = _move_plan(node, reads, other, containers, liveness, memlet_uses, repository, cache)
+                plan = _move_plan(node, reads, other, containers, liveness, memlet_uses, repository, cache, root)
                 if plan is not None:
                     _apply_move(node, *plan)
                     moved += 1
@@ -678,14 +678,15 @@ def _move_plan(
     containers: dict[str, data.Data],
     liveness: Liveness,
     memlet_uses: dict[str, list[Use]],
-    repository,
+    repository: Repository,
     cache: dict[str, tuple],
+    root: tn.ScheduleTreeRoot,
 ) -> tuple | None:
     """``(nest, target, space, stay)`` to move ``statement`` out of ``nest`` to before the sibling ``target``, keeping
     the iterations of the outermost loop (iteration space ``space``) in the interval ``stay`` in place (or ``None``),
     or ``None`` if it cannot or need not be moved."""
     tasklet = statement.node
-    if tasklet.language != dtypes.Language.Python or getattr(tasklet, "side_effects", False):
+    if tasklet.language != dtypes.Language.Python or statement.has_side_effects(root):
         return None
     nest = _nest_around(statement)
     if nest is None or any(not loop.loop.loop_variable for loop in nest):
@@ -774,11 +775,9 @@ def _move_plan(
     conflicts: list[tuple[int, int]] = []
     accesses = [(Use(statement, statement.in_memlets, c, False), m) for c, m in statement.in_memlets.items()]
     accesses += [(Use(statement, statement.out_memlets, c, True), m) for c, m in statement.out_memlets.items()]
-    free = set(map(str, tasklet.free_symbols)) | {
-        str(sym)
-        for m in list(statement.in_memlets.values()) + list(statement.out_memlets.values())
-        for sym in m.free_symbols
-    }
+    free = tasklet.free_symbols.union(
+        *(memlet.free_symbols for memlet in statement.own_input_memlets + statement.own_output_memlets)
+    )
     for between in siblings[position + 1 : target_position]:
         if _assigned_in([between]) & (free - set(variables)):
             return None  # Changes a symbol the statement reads

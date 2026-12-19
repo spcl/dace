@@ -5,15 +5,13 @@ import copy
 import itertools
 from dataclasses import dataclass, field
 
-import sympy
-
-from dace import data, dtypes, utils
+from dace import data, dtypes, symbolic, utils
 from dace.config import Config
 from dace.sdfg.analysis.schedule_tree import treenodes as tn
 from dace.sdfg.analysis.schedule_tree.passes.common import (
     bound_names,
+    connector_memlets,
     iteration_spaces,
-    memlets_of,
     names_in_subtrees,
     names_read,
     names_written,
@@ -23,11 +21,6 @@ from dace.sdfg.analysis.schedule_tree.passes.common import (
 # A region: per dimension, (first, last) as integers, or as equal symbolic expressions for dimensions indexed by
 # variables of loops outside the context (the same in every access of one iteration)
 _Box = list[tuple[object, object]]
-
-
-def _integer(value) -> int | None:
-    value = sympy.sympify(value)
-    return int(value) if value.is_Integer else None
 
 
 def _subtract(box: list, other: list) -> list:
@@ -49,19 +42,20 @@ def _covered(read: _Box | None, writes: list[_Box]) -> bool:
     """Whether the union of ``writes`` contains ``read``."""
     if read is None:
         return False
-    symbolic_dims = [d for d, (lo, hi) in enumerate(read) if _integer(lo) is None or _integer(hi) is None]
+    symbolic_dims = [
+        d for d, (lo, hi) in enumerate(read) if symbolic.as_integer(lo) is None or symbolic.as_integer(hi) is None
+    ]
     integer_dims = [d for d in range(len(read)) if d not in symbolic_dims]
-    remaining = [[(_integer(read[d][0]), _integer(read[d][1])) for d in integer_dims]]
+    remaining = [[(symbolic.as_integer(read[d][0]), symbolic.as_integer(read[d][1])) for d in integer_dims]]
     for write in writes:
         if write is None or len(write) != len(read):
             continue
         if any(
-            sympy.expand(sympy.sympify(write[d][0]) - read[d][0]) != 0
-            or sympy.expand(sympy.sympify(write[d][1]) - read[d][1]) != 0
+            not symbolic.is_zero(write[d][0] - read[d][0]) or not symbolic.is_zero(write[d][1] - read[d][1])
             for d in symbolic_dims
         ):
             continue
-        bounds = [(_integer(write[d][0]), _integer(write[d][1])) for d in integer_dims]
+        bounds = [(symbolic.as_integer(write[d][0]), symbolic.as_integer(write[d][1])) for d in integer_dims]
         if any(lo is None or hi is None for lo, hi in bounds):
             continue
         remaining = [piece for box in remaining for piece in _subtract(box, bounds)]
@@ -134,7 +128,11 @@ class Liveness:
         if key not in self._spaces:
             result = []
             for _, var, space in iteration_spaces(scope, self.repository):
-                first, last = (None, None) if space is None else (_integer(space.start), _integer(space.end))
+                first, last = (
+                    (None, None)
+                    if space is None
+                    else (symbolic.as_integer(space.start), symbolic.as_integer(space.end))
+                )
                 if first is None or last is None:
                     result = None
                     break
@@ -147,8 +145,9 @@ class Liveness:
     def _number(self, node: tn.ScheduleTreeNode, pos: int) -> int:
         self.position[id(node)] = pos
         end = pos
-        for child in getattr(node, "children", ()):
-            end = self._number(child, end + 1)
+        if isinstance(node, tn.ScheduleTreeScope):
+            for child in node.children:
+                end = self._number(child, end + 1)
         self.last[id(node)] = end
         return end
 
@@ -181,18 +180,18 @@ class Liveness:
         for start, end, _ in subset.ndrange():
             bounds = []
             for expr, pick in ((start, 0), (end, 1)):
-                expr = sympy.expand(sympy.sympify(expr))
+                expr = symbolic.pystr_to_symbolic(expr).expand()
                 value = expr
                 for sym in expr.free_symbols:
-                    if str(sym) not in ranges:
+                    if sym.name not in ranges:
                         continue
                     coefficient = expr.coeff(sym)
                     if not coefficient.is_number:
                         return None
-                    lo, hi = ranges[str(sym)]
+                    lo, hi = ranges[sym.name]
                     low_end = (coefficient > 0) == (pick == 0)
                     value = value.subs(sym, lo if low_end else hi)
-                if any(str(sym) in ranges for sym in value.free_symbols):
+                if any(sym.name in ranges for sym in value.free_symbols):
                     return None
                 bounds.append(value)
             box.append(tuple(bounds))
@@ -330,14 +329,14 @@ def _fits(desc: data.Array, slot: data.Array) -> bool:
         desc.dtype != slot.dtype
         or len(desc.shape) != len(slot.shape)
         or desc.storage != slot.storage
-        or any(_integer(o) != 0 for o in list(desc.offset) + list(slot.offset))
+        or any(symbolic.as_integer(o) != 0 for o in list(desc.offset) + list(slot.offset))
     ):
         return False
     for extent, slot_extent, stride, slot_stride in zip(desc.shape, slot.shape, desc.strides, slot.strides):
-        extent, slot_extent = _integer(extent), _integer(slot_extent)
+        extent, slot_extent = symbolic.as_integer(extent), symbolic.as_integer(slot_extent)
         if extent is None or slot_extent is None or extent > slot_extent:
             return False
-        if extent > 1 and sympy.sympify(stride) != sympy.sympify(slot_stride):
+        if extent > 1 and not symbolic.is_zero(stride - slot_stride):
             return False
     return True
 
@@ -350,17 +349,12 @@ def usable_accesses(root: tn.ScheduleTreeRoot) -> tuple[dict[str, list[Use]], se
     names = set(root.containers.keys())
     for node in root.preorder_traversal():
         covered = set()
-        for attr, write in (("in_memlets", False), ("out_memlets", True)):
-            memlets = getattr(node, attr, None)
-            if isinstance(memlets, dict):
-                for connector, memlet in memlets.items():
-                    uses.setdefault(memlet.data, []).append(Use(node, memlets, connector, write))
-                    covered.add(memlet.data)
-                    if memlet.wcr is not None or memlet.other_subset is not None:
-                        opaque.add(memlet.data)
-            elif memlets is not None:
-                opaque |= {m.data for m in memlets_of(node, attr)}
-        opaque |= {m.data for m in memlets_of(node, "memlet")}
+        for memlets, connector, write in connector_memlets(node):
+            memlet = memlets[connector]
+            uses.setdefault(memlet.data, []).append(Use(node, memlets, connector, write))
+            covered.add(memlet.data)
+            if memlet.wcr is not None or memlet.other_subset is not None:
+                opaque.add(memlet.data)
         if isinstance(node, tn.ViewNode):
             opaque |= {node.source, node.target}
         opaque |= (names_read(node) | names_written(node)) & names - covered
@@ -398,8 +392,8 @@ def reuse_transients(stree: tn.ScheduleTreeScope, trust_reads: bool = False) -> 
             or not desc.transient
             or type(desc) is not data.Array
             or name in opaque
-            or getattr(desc, "may_alias", False)
-            or _integer(desc.total_size) is None
+            or desc.may_alias
+            or symbolic.as_integer(desc.total_size) is None
             or desc.total_size == 1
         ):
             continue
@@ -498,7 +492,7 @@ def move_small_transients_to_stack(
             or desc.storage not in (dtypes.StorageType.Default, dtypes.StorageType.CPU_Heap)
         ):
             continue
-        size = _integer(desc.total_size)
+        size = symbolic.as_integer(desc.total_size)
         if size is None or size * desc.dtype.bytes > max_array_bytes:
             continue
         exposed = liveness.segments(uses[name])[1]

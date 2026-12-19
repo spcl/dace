@@ -47,9 +47,10 @@ def _chain(conditions: list[CodeBlock | None], bodies: list[list]) -> list[tn.Sc
     ``if c: <nothing> else: B`` becomes ``if not c: B``."""
     while bodies and not bodies[-1] and len(bodies) > 1:
         conditions, bodies = conditions[:-1], bodies[:-1]
-    if len(bodies) == 2 and not bodies[0] and conditions[1] is None:
-        condition = conditions[0].code[0]
-        negated = astutils.negate_expr(astutils.copy_tree(getattr(condition, "value", condition))).value
+    only_else = len(bodies) == 2 and not bodies[0] and conditions[1] is None
+    condition = conditions[0].as_expression if only_else else None
+    if condition is not None:
+        negated = astutils.negate_expr(astutils.copy_tree(condition)).value
         conditions, bodies = [CodeBlock([ast.fix_missing_locations(ast.Expr(value=negated))])], [bodies[1]]
     if len(bodies) == 1 and not bodies[0]:
         return []

@@ -30,53 +30,49 @@ def _access(memlet: Memlet, containers: dict[str, data.Data]) -> ast.expr:
     return ast.parse(f"{memlet.data}[{memlet.subset}]", mode="eval").body
 
 
-def _assignment(node: tn.ScheduleTreeNode, containers: dict[str, data.Data]) -> tuple[str, ast.expr] | None:
+def _single_elements(memlets: list[Memlet]) -> bool:
+    """Whether each memlet certainly moves one element as is (not dynamically, and without accumulating it)."""
+    return all(
+        m.subset is not None and m.subset.num_elements() == 1 and not m.dynamic and m.wcr is None for m in memlets
+    )
+
+
+def _assignment(node: tn.ScheduleTreeNode, root: tn.ScheduleTreeRoot) -> tuple[str, ast.expr] | None:
     """A node as ``(target, value)`` if it assigns a single value that a condition may use in its place: a symbol
-    assignment, a single-element copy, or a Python tasklet ``out = <expression of single-element inputs>``."""
+    assignment, a single-element copy, or a Python tasklet ``out = <expression of single-element inputs>``. ``None``
+    for nodes with side effects, e.g., reading from a stream."""
+    if node.has_side_effects(root):
+        return None
     if isinstance(node, tn.AssignNode):
-        code = node.value.code[0]
-        return node.name, astutils.copy_tree(getattr(code, "value", code))
-    if isinstance(node, tn.CopyNode) and node.memlet.subset is not None and node.memlet.subset.num_elements() == 1:
-        return node.target, _access(node.memlet, containers)
-    if isinstance(node, tn.TaskletNode) and node.node.language == dtypes.Language.Python:
-        code, outputs = node.node.code.code, list(node.out_memlets.items())
+        value = node.value.as_expression
+        return None if value is None else (node.name, astutils.copy_tree(value))
+    if isinstance(node, tn.CopyNode) and _single_elements([node.memlet]):
+        return node.target, _access(node.memlet, root.containers)
+    if isinstance(node, tn.TaskletNode) and len(node.out_memlets) == 1:
+        assignment = node.node.as_assignment()
+        ((connector, memlet),) = node.out_memlets.items()
         if (
-            len(outputs) == 1
-            and len(code) == 1
-            and isinstance(code[0], ast.Assign)
-            and len(code[0].targets) == 1
-            and isinstance(code[0].targets[0], ast.Name)
-            and code[0].targets[0].id == outputs[0][0]
-            and all(m.subset.num_elements() == 1 for _, m in outputs + list(node.in_memlets.items()))
+            assignment is not None
+            and assignment[0] == connector
+            and _single_elements(node.own_input_memlets + node.own_output_memlets)
         ):
-            value = astutils.copy_tree(code[0].value)
-            value = astutils.ASTFindReplace({c: _access(m, containers) for c, m in node.in_memlets.items()}).visit(
-                value
-            )
-            return outputs[0][1].data, value
+            inputs = {c: _access(m, root.containers) for c, m in node.in_memlets.items()}
+            return memlet.data, astutils.ASTFindReplace(inputs).visit(astutils.copy_tree(assignment[1]))
     return None
 
 
-# Largest expression (in AST nodes) substituted for a tasklet output
-_MAX_SUBSTITUTED_NODES = 200
-
-
-def _tasklet_values(node: tn.TaskletNode, containers: dict[str, data.Data]) -> dict[str, ast.expr]:
+def _tasklet_values(node: tn.TaskletNode, root: tn.ScheduleTreeRoot) -> dict[str, ast.expr]:
     """The values a straight-line Python tasklet writes, by written container, as expressions over what it reads
     (``{'mask': <expr>}`` for ``t = a * 2; mask = t > 1`` writing ``mask``). Empty if the tasklet is not straight-line
     single assignments over single-element accesses. Outputs whose value reads a container the tasklet also writes are
     left out: the expression would read the new value where it is substituted."""
     if (
         node.node.language != dtypes.Language.Python
-        or getattr(node.node, "side_effects", False)
-        or not isinstance(node.in_memlets, dict)
-        or not isinstance(node.out_memlets, dict)
+        or node.has_side_effects(root)
+        or not _single_elements(node.own_input_memlets + node.own_output_memlets)
     ):
         return {}
-    memlets = list(node.in_memlets.values()) + list(node.out_memlets.values())
-    if any(m.subset is None or m.subset.num_elements() != 1 for m in memlets):
-        return {}
-    env: dict[str, ast.expr] = {c: _access(m, containers) for c, m in node.in_memlets.items()}
+    env: dict[str, ast.expr] = {c: _access(m, root.containers) for c, m in node.in_memlets.items()}
     for statement in node.node.code.code:
         if isinstance(statement, ast.AnnAssign) and statement.value is None:
             continue  # A declaration
@@ -95,46 +91,94 @@ def _tasklet_values(node: tn.TaskletNode, containers: dict[str, data.Data]) -> d
     result = {}
     for connector, memlet in node.out_memlets.items():
         value = env.get(connector)
-        if value is None or sum(1 for _ in ast.walk(value)) > _MAX_SUBSTITUTED_NODES:
-            continue
-        if set(symbolic.symbols_in_ast(value)) & written:
+        if value is None or set(symbolic.symbols_in_ast(value)) & written:
             continue
         result[memlet.data] = value
     return result
 
 
-def _assigned_values(node: tn.ScheduleTreeNode, containers: dict[str, data.Data]) -> dict[str, ast.expr]:
+def _assigned_values(node: tn.ScheduleTreeNode, root: tn.ScheduleTreeRoot) -> dict[str, ast.expr]:
     """The values ``node`` assigns that a condition may use in their place, by target: see :func:`_assignment`, and
     every output of a straight-line tasklet (:func:`_tasklet_values`)."""
     if isinstance(node, tn.TaskletNode):
-        return _tasklet_values(node, containers)
-    assigned = _assignment(node, containers)
+        return _tasklet_values(node, root)
+    assigned = _assignment(node, root)
     return {} if assigned is None else {assigned[0]: assigned[1]}
 
 
-def _substitutable(target: str, value: ast.expr, node: tn.ScheduleTreeNode, containers: dict[str, data.Data]) -> bool:
-    """Whether a condition may read ``value`` instead of ``target`` (as assigned by ``node``) with the same result:
-    symbols hold values as they are computed, boolean containers hold truth values, an element of a container of the
-    same type is copied exactly, and literals are exact in the type of their container."""
-    if not is_pure(value):
-        return False
-    if isinstance(node, tn.AssignNode):
+def _is_boolean(value: ast.expr, root: tn.ScheduleTreeRoot) -> bool:
+    """Whether an expression evaluates to ``True`` or ``False``, rather than to a value that converts to them."""
+    if isinstance(value, ast.Compare):
         return True
+    if isinstance(value, ast.Constant):
+        return isinstance(value.value, bool)
+    if isinstance(value, ast.UnaryOp):
+        return isinstance(value.op, ast.Not)
+    if isinstance(value, ast.BoolOp):
+        return all(_is_boolean(operand, root) for operand in value.values)
+    if isinstance(value, ast.IfExp):
+        return _is_boolean(value.body, root) and _is_boolean(value.orelse, root)
+    if isinstance(value, ast.Call):
+        return isinstance(value.func, ast.Name) and value.func.id == "bool"
+    source = value.value if isinstance(value, ast.Subscript) else value
+    if isinstance(source, ast.Name):
+        if source.id in root.containers:
+            return root.containers[source.id].dtype == dtypes.bool_
+        return repository_of(root).symbols.get(source.id) == dtypes.bool_
+    return False
+
+
+def _as_boolean(value: ast.expr, root: tn.ScheduleTreeRoot) -> ast.expr:
+    """``value`` converted to a boolean, as storing it in a boolean container or symbol does."""
+    if _is_boolean(value, root):
+        return value
+    return ast.Call(func=ast.Name(id="bool", ctx=ast.Load()), args=[value], keywords=[])
+
+
+def _truth_value(condition: ast.expr) -> ast.expr:
+    """``condition``, of which only the truth value matters, without conversions to booleans that do not change it:
+    ``bool(x) and bool(y) == 1`` becomes ``x and bool(y) == 1``."""
+    if isinstance(condition, ast.BoolOp):
+        condition.values = [_truth_value(operand) for operand in condition.values]
+    elif isinstance(condition, ast.UnaryOp) and isinstance(condition.op, ast.Not):
+        condition.operand = _truth_value(condition.operand)
+    elif (
+        isinstance(condition, ast.Call)
+        and isinstance(condition.func, ast.Name)
+        and condition.func.id == "bool"
+        and len(condition.args) == 1
+    ):
+        return _truth_value(condition.args[0])
+    return condition
+
+
+def _substitute_value(
+    target: str, value: ast.expr, node: tn.ScheduleTreeNode, root: tn.ScheduleTreeRoot
+) -> ast.expr | None:
+    """The expression that a condition may read instead of ``target``, to which ``node`` assigns ``value``, with the
+    same result, or ``None`` if there is none. Symbols hold values as they are computed, boolean containers and symbols
+    hold truth values (so ``value`` is converted to one), an element of a container of the same type is copied exactly,
+    and literals are exact in the type of their container."""
+    if not is_pure(value):
+        return None
+    if isinstance(node, tn.AssignNode):
+        return _as_boolean(value, root) if repository_of(root).symbols.get(target) == dtypes.bool_ else value
+    containers = root.containers
     desc = containers.get(target, None)
     if desc is None or desc.total_size != 1:
-        return False
+        return None
     if desc.dtype == dtypes.bool_:
-        return True
+        return _as_boolean(value, root)
     source = value.value if isinstance(value, ast.Subscript) else value
     if isinstance(source, ast.Name) and source.id in containers and containers[source.id].dtype == desc.dtype:
-        return True  # A copy of an element of the same type
+        return value  # A copy of an element of the same type
     literal = value.operand if isinstance(value, ast.UnaryOp) and isinstance(value.op, ast.USub) else value
     if isinstance(literal, ast.Constant) and isinstance(literal.value, (bool, int, float)):
         try:
-            return desc.dtype.type(literal.value) == literal.value
+            return value if desc.dtype.type(literal.value) == literal.value else None
         except (TypeError, ValueError, OverflowError):
-            return False
-    return False
+            return None
+    return None
 
 
 def forward_substitute_conditions(stree: tn.ScheduleTreeScope) -> int:
@@ -149,8 +193,9 @@ def forward_substitute_conditions(stree: tn.ScheduleTreeScope) -> int:
     evaluated again), and must not rebind a name the value reads. Assignments are symbol assignments, single-element
     copies, and straight-line Python tasklets over single-element accesses, each of whose outputs is the expression
     computing it from the tasklet's inputs (``t = a * 2; mask = t > 1`` gives ``mask`` the value ``a * 2 > 1``); a
-    container's value is only used if the substitution cannot change the outcome (a boolean container, or a literal
-    exact in the container's type).
+    container's value is only used if the substitution cannot change the outcome (a boolean container, whose value is
+    converted to a boolean where that makes a difference, or a literal exact in the container's type). Values read from
+    streams and values computed by code with side effects are not substituted.
     The assignments themselves are kept (see :func:`remove_dead_assignments`).
 
     :param stree: The schedule tree (or subtree) to transform in place.
@@ -171,7 +216,7 @@ def forward_substitute_conditions(stree: tn.ScheduleTreeScope) -> int:
     def values(node: tn.ScheduleTreeNode) -> dict[str, ast.expr]:
         entry = values_of.get(id(node))
         if entry is None:
-            entry = values_of[id(node)] = (node, _assigned_values(node, containers))
+            entry = values_of[id(node)] = (node, _assigned_values(node, root))
         return entry[1]
 
     def reaching(branch: tn.ScheduleTreeScope, name: str) -> ast.expr | None:
@@ -196,9 +241,9 @@ def forward_substitute_conditions(stree: tn.ScheduleTreeScope) -> int:
                 value = values(sibling).get(name)
                 if value is not None:
                     depends = set(symbolic.symbols_in_ast(value))
-                    if depends & (between | rebound) or not _substitutable(name, value, sibling, containers):
+                    if depends & (between | rebound):
                         return None
-                    return value
+                    return _substitute_value(name, value, sibling, root)
                 if name in writes(sibling):
                     return None  # Written in a way that is not analyzed
                 between |= writes(sibling)
@@ -227,6 +272,7 @@ def forward_substitute_conditions(stree: tn.ScheduleTreeScope) -> int:
                 if replacer.replace_count:
                     substitutions += replacer.replace_count
                     changed = True
+        condition = _truth_value(condition)
         node.condition = CodeBlock([ast.fix_missing_locations(ast.Expr(value=condition))])
     return substitutions
 
@@ -234,20 +280,21 @@ def forward_substitute_conditions(stree: tn.ScheduleTreeScope) -> int:
 def remove_dead_assignments(stree: tn.ScheduleTreeScope) -> int:
     """
     Remove assignments whose result nothing reads: symbol assignments, and single-element copies or pure Python
-    tasklets writing a transient scalar (as :func:`forward_substitute_conditions` leaves behind).
+    tasklets writing a transient scalar (as :func:`forward_substitute_conditions` leaves behind). Reads from streams
+    are kept, since they remove an element from the stream.
 
     :param stree: The schedule tree (or subtree) to transform in place.
     :return: The number of assignments removed.
     """
     root = stree.get_root()
     containers = root.containers
-    in_descriptors = set().union(*(map(str, desc.free_symbols) for desc in containers.values()))
+    in_descriptors = {s.name for desc in containers.values() for s in desc.free_symbols}
     removed = 0
     while True:
         index = AccessIndex(root)
 
         def dead(node: tn.ScheduleTreeNode) -> bool:
-            assigned = _assignment(node, containers)
+            assigned = _assignment(node, root)
             if assigned is None or index.reads.get(assigned[0], 0) > 0 or not is_pure(assigned[1]):
                 return False
             if isinstance(node, tn.AssignNode):
@@ -282,7 +329,7 @@ def _negation_of(condition: ast.expr, other: ast.expr) -> bool:
     return negated is not None and negated == normalized(astutils.disjunctive_normal_form(other))
 
 
-def _complementary(first: tn.ScheduleTreeNode, second: tn.ScheduleTreeNode, containers: dict[str, data.Data]) -> bool:
+def _complementary(first: tn.ScheduleTreeNode, second: tn.ScheduleTreeNode, root: tn.ScheduleTreeRoot) -> bool:
     """Whether ``if c: A`` (``first``) directly followed by ``if not c: B`` (``second``) runs exactly one of the two
     bodies, i.e., may become ``if c: A else: B``. The conditions must be pure and negations of each other, and ``A``
     must not change what ``c`` reads: it writes none of its names, creates no aliases (views, references) and does not
@@ -299,14 +346,11 @@ def _complementary(first: tn.ScheduleTreeNode, second: tn.ScheduleTreeNode, cont
     if read & written:
         return False
     for name in read | written:
-        if isinstance(containers.get(name, None), (data.View, data.Reference)):
+        if isinstance(root.containers.get(name), (data.View, data.Reference)):
             return False
-    for node in first.preorder_traversal():
-        if isinstance(node, (tn.ViewNode, tn.RefSetNode, tn.GotoNode)):
-            return False
-        if isinstance(node, (tn.TaskletNode, tn.LibraryCall)) and getattr(node.node, "side_effects", False):
-            return False  # E.g., a callback that may write anything
-    return True
+    if any(isinstance(node, (tn.ViewNode, tn.RefSetNode, tn.GotoNode)) for node in first.preorder_traversal()):
+        return False
+    return not first.has_side_effects(root)  # E.g., a callback that may write anything
 
 
 def pair_complementary_guards(stree: tn.ScheduleTreeScope) -> int:
@@ -321,7 +365,7 @@ def pair_complementary_guards(stree: tn.ScheduleTreeScope) -> int:
     :param stree: The schedule tree (or subtree) to transform in place.
     :return: The number of pairs formed.
     """
-    containers = stree.get_root().containers
+    root = stree.get_root()
     paired = 0
     # Innermost scopes first: pairing drops the second ``if``, which must not be visited (and rewritten) afterwards
     for scope in reversed([n for n in stree.preorder_traversal() if isinstance(n, tn.ScheduleTreeScope)]):
@@ -334,7 +378,7 @@ def pair_complementary_guards(stree: tn.ScheduleTreeScope) -> int:
             if (
                 following is not None
                 and not isinstance(after, (tn.ElifScope, tn.ElseScope))
-                and _complementary(node, following, containers)
+                and _complementary(node, following, root)
             ):
                 result += [node, tn.ElseScope(children=list(following.children))]
                 paired += 1

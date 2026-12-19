@@ -1,6 +1,7 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
 """Rolling unrolled statements back into loops, and merging the resulting loop nests."""
 
+import itertools
 from collections.abc import Callable
 
 import sympy
@@ -8,6 +9,7 @@ import sympy
 from dace import subsets, symbolic
 from dace.sdfg.analysis.schedule_tree import treenodes as tn
 from dace.sdfg.analysis.schedule_tree.passes.common import (
+    AccessIndex,
     clone_subtree,
     iteration_spaces,
     names_in_subtrees,
@@ -17,15 +19,14 @@ from dace.sdfg.analysis.schedule_tree.passes.common import (
     trip_count,
 )
 from dace.sdfg.state import LoopRegion
+from dace.transformation.passes.analysis.iteration_space import Repository
 
 
-def roll_key(node: tn.ScheduleTreeNode) -> tuple[tuple, tuple[int, ...], list] | None:
+def roll_key(node: tn.ScheduleTreeNode, root: tn.ScheduleTreeRoot) -> tuple[tuple, tuple[int, ...], list] | None:
     """``(signature, point, memlets)`` of a tasklet whose memlets each access a single element: statements with equal
     signatures differ only in the integer offsets of their indices, which form the point. ``None`` if the node
-    cannot be rolled."""
-    if not isinstance(node, tn.TaskletNode) or getattr(node.node, "side_effects", False):
-        return None
-    if not isinstance(node.in_memlets, dict) or not isinstance(node.out_memlets, dict):
+    cannot be rolled (also if it has side effects, such as accessing a stream)."""
+    if not isinstance(node, tn.TaskletNode) or node.has_side_effects(root):
         return None
     memlets = [("in", c, m) for c, m in sorted(node.in_memlets.items())]
     memlets += [("out", c, m) for c, m in sorted(node.out_memlets.items())]
@@ -36,9 +37,10 @@ def roll_key(node: tn.ScheduleTreeNode) -> tuple[tuple, tuple[int, ...], list] |
             return None
         parts = []
         for index in memlet.subset.min_element():
-            offset, rest = sympy.sympify(index).as_coeff_Add()
+            index = symbolic.pystr_to_symbolic(index)
+            offset, rest = index.as_coeff_Add()
             if not offset.is_Integer:
-                offset, rest = sympy.Integer(0), sympy.sympify(index)
+                offset, rest = sympy.Integer(0), index
             parts.append(str(rest))
             point.append(int(offset))
         signature.append((direction, connector, memlet.data, str(memlet.wcr), memlet.dynamic, tuple(parts)))
@@ -93,14 +95,14 @@ def _roll(
     variables = [fresh() for _ in dims]
     body = clone_subtree(node)
     offsets = iter(range(len(point)))
-    for attr in ("in_memlets", "out_memlets"):
-        for connector in sorted(getattr(body, attr)):
-            memlet = getattr(body, attr)[connector]
+    for memlets in (body.in_memlets, body.out_memlets):
+        for connector in sorted(memlets):
+            memlet = memlets[connector]
             indices = []
             for index in memlet.subset.min_element():
                 position = next(offsets)
                 shift = sum(step[position] * symbolic.symbol(var) for (step, _), var in zip(dims, variables))
-                indices.append(sympy.sympify(index) + shift)
+                indices.append(symbolic.pystr_to_symbolic(index) + shift)
             memlet.subset = subsets.Range([(i, i, 1) for i in indices])
     scope: tn.ScheduleTreeNode = body
     for var, (_, count) in reversed(list(zip(variables, dims))):
@@ -140,10 +142,10 @@ def reroll_statements(stree: tn.ScheduleTreeScope, min_statements: int = 3) -> i
     for scope in [n for n in stree.preorder_traversal() if isinstance(n, tn.ScheduleTreeScope)]:
         children, result, k, changed = scope.children, [], 0, False
         while k < len(children):
-            key = roll_key(children[k])
+            key = roll_key(children[k], root)
             j = k + 1
             while key is not None and j < len(children):
-                other = roll_key(children[j])
+                other = roll_key(children[j], root)
                 if other is None or other[0] != key[0]:
                     break
                 j += 1
@@ -152,7 +154,7 @@ def reroll_statements(stree: tn.ScheduleTreeScope, min_statements: int = 3) -> i
                 k = j
                 continue
             segment = children[k:j]
-            rolled = _rolled(segment, [roll_key(n)[1] for n in segment], min_statements, fresh)
+            rolled = _rolled(segment, [roll_key(n, root)[1] for n in segment], min_statements, fresh)
             created += sum(isinstance(n, tn.ForScope) for n in rolled)
             changed |= len(rolled) < len(segment)
             result += rolled
@@ -163,7 +165,9 @@ def reroll_statements(stree: tn.ScheduleTreeScope, min_statements: int = 3) -> i
     return created
 
 
-def _constant_nest(node: tn.ScheduleTreeNode, repository) -> tuple[list[tuple[str, int]], list] | None:
+def _constant_nest(
+    node: tn.ScheduleTreeNode, repository: Repository, root: tn.ScheduleTreeRoot
+) -> tuple[list[tuple[str, int]], list] | None:
     """``(loops, statements)`` if ``node`` is a perfect nest of loops ``for v in range(0, n)`` with constant ``n``
     around single-element statements (as :func:`reroll_statements` creates), or ``([], [node])`` for a single such
     statement; ``None`` otherwise."""
@@ -182,7 +186,7 @@ def _constant_nest(node: tn.ScheduleTreeNode, repository) -> tuple[list[tuple[st
         break
     else:
         statements = [node]
-    if not statements or any(roll_key(s) is None for s in statements):
+    if not statements or any(roll_key(s, root) is None for s in statements):
         return None
     return loops, list(statements)
 
@@ -191,8 +195,6 @@ def _element_accesses(loops: list[tuple[str, int]], statements: list, limit: int
     """``(reads, writes)`` of a constant nest: for each container, the elements accessed, as a map from the symbolic
     part of the indices to the set of integer offsets. ``None`` if the nest has more than ``limit`` iterations or an
     index is not affine in the loop variables with integer coefficients."""
-    import itertools
-
     total = 1
     for _, count in loops:
         total *= count
@@ -206,7 +208,7 @@ def _element_accesses(loops: list[tuple[str, int]], statements: list, limit: int
             for memlet in memlets.values():
                 indices = []
                 for index in memlet.subset.min_element():
-                    expr = sympy.expand(sympy.sympify(index))
+                    expr = symbolic.pystr_to_symbolic(index).expand()
                     coefficients = [expr.coeff(v) for v in variables]
                     if not all(c.is_Integer for c in coefficients):
                         return None
@@ -254,13 +256,15 @@ def fuse_rolled_loops(stree: tn.ScheduleTreeScope, max_iterations: int = 1 << 12
     tile). Each nest is merged into the latest earlier nest of the same shape if it is independent of that nest and
     of every item in between: no common element that one of them writes, checked exactly by enumerating the
     iterations (which are few). The merged nest runs the statements of both in their original order in each
-    iteration; everything else keeps its order.
+    iteration; everything else keeps its order. Nests whose loop variables are read outside of them are not merged.
 
     :param stree: The schedule tree (or subtree) to transform in place.
     :param max_iterations: Do not analyze nests of more iterations than this.
     :return: The number of nests merged into others.
     """
-    repository = repository_of(stree.get_root())
+    root = stree.get_root()
+    repository = repository_of(root)
+    index = AccessIndex(root)
     merged = 0
 
     def conflict(a, b) -> bool:
@@ -270,14 +274,14 @@ def fuse_rolled_loops(stree: tn.ScheduleTreeScope, max_iterations: int = 1 << 12
         # Entries: [node or None, loops, statements (for merged nests), accesses or None]
         entries, changed = [], False
         for child in scope.children:
-            nest = _constant_nest(child, repository)
+            nest = _constant_nest(child, repository, root)
             if nest is None:
                 entries.append([child, None, None, None])
                 continue
             loops, statements = nest
             accesses = _element_accesses(loops, statements, max_iterations)
             target = None
-            if loops and accesses is not None:
+            if loops and accesses is not None and not any(index.read_outside(child, var) for var, _ in loops):
                 shape = tuple(count for _, count in loops)
                 for position in reversed(range(len(entries))):
                     entry = entries[position]
@@ -296,9 +300,14 @@ def fuse_rolled_loops(stree: tn.ScheduleTreeScope, max_iterations: int = 1 << 12
             renames = {symbolic.symbol(o): symbolic.symbol(l) for (o, _), (l, _) in zip(loops, entry[1]) if o != l}
             for statement in statements:
                 if renames:
-                    for memlet in list(statement.in_memlets.values()) + list(statement.out_memlets.values()):
+                    for memlet in statement.own_input_memlets + statement.own_output_memlets:
                         memlet.subset = subsets.Range(
-                            [(e, e, 1) for e in (sympy.sympify(i).subs(renames) for i in memlet.subset.min_element())]
+                            [
+                                (e, e, 1)
+                                for e in (
+                                    symbolic.pystr_to_symbolic(i).subs(renames) for i in memlet.subset.min_element()
+                                )
+                            ]
                         )
                 entry[2].append(statement)
             entry[0] = None  # Rebuilt below

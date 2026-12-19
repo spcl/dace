@@ -3,7 +3,7 @@
 
 import ast
 import copy
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Iterator
 
 import sympy
 
@@ -24,38 +24,38 @@ from dace.transformation.passes.analysis.iteration_space import (
 )
 
 
-def memlets_of(node: tn.ScheduleTreeNode, attr: str) -> list:
-    memlets = getattr(node, attr, None)
-    if memlets is None:
-        return []
-    if isinstance(memlets, Memlet):
-        return [memlets]
-    return list(memlets.values()) if isinstance(memlets, dict) else list(memlets)
+def connector_memlets(node: tn.ScheduleTreeNode) -> Iterator[tuple[dict[str, Memlet], str, bool]]:
+    """The memlets of a tasklet or library node by connector, as ``(memlets, connector, whether it is written)``, where
+    ``memlets[connector]`` can be replaced. Empty for other nodes and for library nodes whose memlets are sets."""
+    if (
+        isinstance(node, (tn.TaskletNode, tn.LibraryCall))
+        and isinstance(node.in_memlets, dict)
+        and isinstance(node.out_memlets, dict)
+    ):
+        for memlets, write in ((node.in_memlets, False), (node.out_memlets, True)):
+            for connector in list(memlets):
+                yield memlets, connector, write
 
 
 def names_read(node: tn.ScheduleTreeNode) -> set[str]:
     """Symbol and container names a single tree node reads (not those of its children)."""
     read: set[str] = set()
-    for memlet in memlets_of(node, "in_memlets") + memlets_of(node, "memlet"):
+    for memlet in node.own_input_memlets:
         read |= memlet.free_symbols | {memlet.data}
-    for memlet in memlets_of(node, "out_memlets"):
+    for memlet in node.own_output_memlets:
         read |= memlet.free_symbols
-    for code in (getattr(node, "condition", None), getattr(node, "value", None)):
-        if isinstance(code, CodeBlock):
-            read |= code.get_free_symbols()
-    if isinstance(node, tn.LoopScope):
-        read |= {s for code in node.loop.get_meta_codeblocks() for s in code.get_free_symbols()}
-    if getattr(node, "node", None) is not None:  # Tasklets, library nodes, map entries
-        read |= set(node.node.free_symbols)
+    for code in node.own_code_blocks:
+        read |= code.get_free_symbols()
+    if node.underlying_node is not None:
+        read |= set(node.underlying_node.free_symbols)
     return read
 
 
 def names_written(node: tn.ScheduleTreeNode) -> set[str]:
     """Symbol and container names a single tree node assigns (not those of its children)."""
-    written = {memlet.data for memlet in memlets_of(node, "out_memlets")}
-    for attr in ("name", "target"):
-        if isinstance(getattr(node, attr, None), str):
-            written.add(getattr(node, attr))
+    written = {memlet.data for memlet in node.own_output_memlets}
+    if node.assigned_name is not None:
+        written.add(node.assigned_name)
     if isinstance(node, tn.LoopScope) and node.loop.loop_variable:
         written.add(node.loop.loop_variable)
     if isinstance(node, tn.MapScope):
@@ -63,7 +63,10 @@ def names_written(node: tn.ScheduleTreeNode) -> set[str]:
     return written
 
 
-def names_in_subtrees(nodes: Iterable[tn.ScheduleTreeNode], names_of) -> set[str]:
+def names_in_subtrees(
+    nodes: Iterable[tn.ScheduleTreeNode], names_of: Callable[[tn.ScheduleTreeNode], set[str]]
+) -> set[str]:
+    """The names that ``names_of`` (e.g., :func:`names_read`) returns for the nodes of some subtrees."""
     return set().union(*(names_of(n) for node in nodes for n in node.preorder_traversal()))
 
 
@@ -75,10 +78,38 @@ def clone_subtree(node: tn.ScheduleTreeNode) -> tn.ScheduleTreeNode:
     if isinstance(node, tn.ScheduleTreeScope):
         new.children = []
         new.add_children([clone_subtree(c) for c in node.children])
-    for attr in ("node", "in_memlets", "out_memlets", "memlet", "edge", "value", "condition"):
-        if getattr(new, attr, None) is not None:
-            setattr(new, attr, copy.deepcopy(getattr(new, attr)))
+    if isinstance(new, (tn.TaskletNode, tn.LibraryCall)):
+        new.node = copy.deepcopy(new.node)
+        new.in_memlets = copy.deepcopy(new.in_memlets)
+        new.out_memlets = copy.deepcopy(new.out_memlets)
+    elif isinstance(new, tn.DataflowScope):
+        new.node = copy.deepcopy(new.node)
+    elif isinstance(new, (tn.CopyNode, tn.DynScopeCopyNode, tn.ViewNode, tn.RefSetNode)):
+        new.memlet = copy.deepcopy(new.memlet)
+    elif isinstance(new, tn.AssignNode):
+        new.edge = copy.deepcopy(new.edge)
+        new.value = copy.deepcopy(new.value)
+    elif isinstance(new, (tn.IfScope, tn.ElifScope)):
+        new.condition = copy.deepcopy(new.condition)
     return new
+
+
+def rename_in_code(code: CodeBlock, renames: dict[str, str]) -> CodeBlock:
+    """A copy of a code block with names replaced (code in languages other than Python is returned as is)."""
+    if code is None or code.language != dtypes.Language.Python:
+        return code
+    replacer = astutils.ASTFindReplace(dict(renames))
+    return CodeBlock([replacer.visit(astutils.copy_tree(statement)) for statement in code.code], code.language)
+
+
+def rename_in_header(scope: tn.LoopScope, renames: dict[str, str]) -> None:
+    """Replace names in the header of a loop. The loop object is copied first, as it may be shared."""
+    loop = copy.deepcopy(scope.loop)
+    loop.init_statement = rename_in_code(loop.init_statement, renames)
+    loop.loop_condition = rename_in_code(loop.loop_condition, renames)
+    loop.update_statement = rename_in_code(loop.update_statement, renames)
+    loop.loop_variable = renames.get(loop.loop_variable, loop.loop_variable)
+    scope.loop = loop
 
 
 def bound_names(node: tn.ScheduleTreeNode) -> set[str]:
@@ -111,17 +142,20 @@ class AccessIndex:
             entry = self._names[id(node)] = (node, read, read | names_written(node))
         return entry[1], entry[2]
 
-    def _count(
+    def count(
         self, node: tn.ScheduleTreeNode, reads: dict[str, int], accesses: dict[str, int], bound: set[str]
     ) -> None:
+        """Add the nodes of a subtree that read, and read or write, each name that is not ``bound`` to ``reads`` and
+        ``accesses``."""
         bound = bound | bound_names(node)
         read, accessed = self.names(node)
         for name in read - bound:
             reads[name] = reads.get(name, 0) + 1
         for name in accessed - bound:
             accesses[name] = accesses.get(name, 0) + 1
-        for child in getattr(node, "children", ()):
-            self._count(child, reads, accesses, bound)
+        if isinstance(node, tn.ScheduleTreeScope):
+            for child in node.children:
+                self.count(child, reads, accesses, bound)
 
     def add(self, node: tn.ScheduleTreeNode, parent: tn.ScheduleTreeScope | None = None) -> None:
         """Account for a new subtree, placed under ``parent`` (by default, its current parent)."""
@@ -129,7 +163,7 @@ class AccessIndex:
         while ancestor is not None:
             bound |= bound_names(ancestor)
             ancestor = ancestor.parent
-        self._count(node, self.reads, self.accesses, bound)
+        self.count(node, self.reads, self.accesses, bound)
         self._inside.clear()
 
     def used_outside(self, scope: tn.ScheduleTreeScope, name: str, reads_only: bool = False) -> bool:
@@ -142,7 +176,7 @@ class AccessIndex:
         entry = self._inside.get(id(scope))
         if entry is None:
             reads, accesses = {}, {}
-            self._count(scope, reads, accesses, set())
+            self.count(scope, reads, accesses, set())
             entry = self._inside[id(scope)] = (scope, reads, accesses)
         if reads_only:
             return self.reads.get(name, 0) > entry[1].get(name, 0)
@@ -257,17 +291,19 @@ def clone_body(
     if not renames:
         return clones
     for node in (n for clone in clones for n in clone.preorder_traversal()):
-        for memlet in memlets_of(node, "in_memlets") + memlets_of(node, "out_memlets") + memlets_of(node, "memlet"):
+        for memlet in node.own_input_memlets + node.own_output_memlets:
             memlet.data = renames.get(memlet.data, memlet.data)
-        for attr in ("name", "target"):
-            if getattr(node, attr, None) in renames:
-                setattr(node, attr, renames[getattr(node, attr)])
-        for attr in ("value", "condition"):
-            code = getattr(node, attr, None)
-            if isinstance(code, CodeBlock) and code.language == dtypes.Language.Python:
-                astutils.ASTFindReplace(dict(renames)).visit(code.code[0])
-        if isinstance(node, tn.AssignNode):
+        if isinstance(node, (tn.CopyNode, tn.DynScopeCopyNode, tn.ViewNode, tn.RefSetNode)):
+            node.target = renames.get(node.target, node.target)
+        if isinstance(node, tn.ViewNode):
+            node.source = renames.get(node.source, node.source)
+        elif isinstance(node, tn.AssignNode):
+            node.value = rename_in_code(node.value, renames)
             node.edge.replace_dict(renames)
+        elif isinstance(node, (tn.IfScope, tn.ElifScope)):
+            node.condition = rename_in_code(node.condition, renames)
+        elif isinstance(node, tn.LoopScope) and names_read(node) & renames.keys():
+            rename_in_header(node, renames)
     return clones
 
 
@@ -318,14 +354,17 @@ def condition_element_accesses(condition: ast.expr, containers: dict[str, data.D
     index per dimension, and single-element containers by name; ``conditional`` if the condition evaluates the access
     only depending on the values of others (in a later operand of ``and``/``or``, a later comparison of a chain, an arm
     of ``a if c else b``). ``None`` if an access is not a single element known before the condition (slices, indices
-    that read containers, arrays by name)."""
+    that read containers, arrays by name, streams)."""
     accesses = []
 
     def visit(node: ast.AST, conditional: bool) -> bool:
+        if isinstance(node, ast.Name) and isinstance(containers.get(node.id), data.Stream):
+            return False
         if isinstance(node, ast.Subscript) and isinstance(node.value, ast.Name) and node.value.id in containers:
             indices = astutils.subscript_indices(node)
             if (
-                len(indices) != len(containers[node.value.id].shape)
+                isinstance(containers[node.value.id], data.Stream)
+                or len(indices) != len(containers[node.value.id].shape)
                 or any(isinstance(i, ast.Slice) for i in indices)
                 or any(isinstance(n, ast.Name) and n.id in containers for i in indices for n in ast.walk(i))
             ):
@@ -399,19 +438,19 @@ def in_bounds(node: ast.Subscript, desc: data.Data, ranges: dict[str, tuple[int,
     """Whether every index of a subscript is within the shape of its container, for all values of the variables in
     ``ranges`` (``(lowest, highest)`` by name), with no other names in the indices."""
     for index, size in zip(astutils.subscript_indices(node), desc.shape):
-        size = sympy.sympify(size)
+        size = symbolic.pystr_to_symbolic(size)
         try:
-            expr = sympy.expand(symbolic.pystr_to_symbolic(ast.unparse(index)))
+            expr = symbolic.pystr_to_symbolic(ast.unparse(index)).expand()
         except (TypeError, ValueError, SyntaxError, sympy.SympifyError):
             return False
-        if not size.is_Integer or any(str(sym) not in ranges for sym in expr.free_symbols):
+        if not size.is_Integer or any(sym.name not in ranges for sym in expr.free_symbols):
             return False
         low = high = expr
         for sym in expr.free_symbols:
             coefficient = sympy.diff(expr, sym)
             if not coefficient.is_number:
                 return False  # Not linear
-            first, last = ranges[str(sym)]
+            first, last = ranges[sym.name]
             low = low.subs(sym, first if coefficient > 0 else last)
             high = high.subs(sym, last if coefficient > 0 else first)
         if not (low.is_Integer and high.is_Integer and low >= 0 and high < size):
@@ -428,11 +467,11 @@ def loop_ranges(node: tn.ScheduleTreeNode, repository) -> dict[str, tuple[int, i
         for _, var, space in iteration_spaces(scope, repository):
             if var in ranges or var in unknown:
                 continue  # Bound by an inner scope
-            first = None if space is None else sympy.sympify(space.start)
-            last = None if space is None else sympy.sympify(space.end)
-            if first is None or last is None or not first.is_Integer or not last.is_Integer:
+            first = None if space is None else symbolic.as_integer(space.start)
+            last = None if space is None else symbolic.as_integer(space.end)
+            if first is None or last is None:
                 unknown.add(var)
             else:
-                ranges[var] = (int(min(first, last)), int(max(first, last)))
+                ranges[var] = (min(first, last), max(first, last))
         scope = scope.parent
     return ranges

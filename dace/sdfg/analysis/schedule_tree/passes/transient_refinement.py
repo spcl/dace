@@ -6,16 +6,14 @@ import ast
 import copy
 from typing import cast
 
-import sympy
-
 from dace import data, dtypes, subsets, symbolic
 from dace.frontend.python import astutils
 from dace.memlet import Memlet
 from dace.properties import CodeBlock
 from dace.sdfg.analysis.schedule_tree import treenodes as tn
 from dace.sdfg.analysis.schedule_tree.passes.common import (
+    connector_memlets,
     iteration_spaces,
-    memlets_of,
     names_read,
     names_written,
     repository_of,
@@ -145,20 +143,14 @@ def refine_loop_local_transients(
     opaque: set[str] = set()
     for node in root.preorder_traversal():
         covered = set()
-        for attr in ("in_memlets", "out_memlets"):
-            memlets = getattr(node, attr, None)
-            if isinstance(memlets, dict):
-                for connector, memlet in memlets.items():
-                    accesses.setdefault(memlet.data, []).append((node, memlets, connector, None))
-                    covered.add(memlet.data)
-                    if memlet.wcr is not None or memlet.other_subset is not None:
-                        opaque.add(memlet.data)
-            elif memlets is not None:
-                opaque |= {m.data for m in memlets_of(node, attr)}
-        opaque |= {m.data for m in memlets_of(node, "memlet")}
-        condition = getattr(node, "condition", None)
-        if refine_in_conditions and isinstance(condition, CodeBlock):
-            found, unsupported = _condition_accesses(condition, containers)
+        for memlets, connector, _ in connector_memlets(node):
+            memlet = memlets[connector]
+            accesses.setdefault(memlet.data, []).append((node, memlets, connector, None))
+            covered.add(memlet.data)
+            if memlet.wcr is not None or memlet.other_subset is not None:
+                opaque.add(memlet.data)
+        if refine_in_conditions and isinstance(node, (tn.IfScope, tn.ElifScope)):
+            found, unsupported = _condition_accesses(node.condition, containers)
             opaque |= unsupported
             for name, access in found:
                 accesses.setdefault(name, []).append((node, None, None, access))
@@ -184,7 +176,7 @@ def refine_loop_local_transients(
             or isinstance(desc, data.View)
             or name in viewed
             or name in opaque
-            or getattr(desc, "may_alias", False)
+            or desc.may_alias
         ):
             continue
         if any(
@@ -202,16 +194,19 @@ def refine_loop_local_transients(
             for dim_index, var, space in spaces:
                 if space is None:
                     continue
-                v = sympy.Symbol(var)  # Indices are parsed from strings, without assumptions
+                v = symbolic.pystr_to_symbolic(var)  # Indices are parsed from strings, with the same symbol types
                 dims = set()
                 for _, memlets, connector, access in uses:
                     if access is None:
                         assert memlets is not None and connector is not None
-                        indices = [sympy.sympify(str(x)) for x in memlets[connector].subset.min_element()]
+                        indices = [
+                            symbolic.pystr_to_symbolic(symbolic.symstr(x))
+                            for x in memlets[connector].subset.min_element()
+                        ]
                     else:
                         index_nodes = astutils.subscript_indices(access)
-                        indices = [sympy.sympify(ast.unparse(index)) for index in index_nodes]
-                    exact = [d for d, x in enumerate(indices) if sympy.expand(x - v) == 0]
+                        indices = [symbolic.pystr_to_symbolic(ast.unparse(index)) for index in index_nodes]
+                    exact = [d for d, x in enumerate(indices) if symbolic.is_zero(x - v)]
                     elsewhere = [d for d, x in enumerate(indices) if x.has(v) and d not in exact]
                     if len(exact) != 1 or elsewhere:
                         dims = None

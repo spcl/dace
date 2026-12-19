@@ -5,7 +5,7 @@ import ast
 
 from dace import data, dtypes, symbolic
 from dace.sdfg.analysis.schedule_tree import treenodes as tn
-from dace.sdfg.analysis.schedule_tree.passes.common import condition_of, is_pure, memlets_of, names_read, names_written
+from dace.sdfg.analysis.schedule_tree.passes.common import condition_of, is_pure, names_read, names_written
 
 
 def remove_unused_and_duplicate_labels(stree: tn.ScheduleTreeScope):
@@ -67,7 +67,8 @@ def remove_dead_stores(stree: tn.ScheduleTreeScope) -> int:
     Liveness is computed backwards over the tree: a branch keeps what any of its alternatives reads, and a loop or map
     keeps what its next iteration reads (a fixed point over the body) as well as what follows it, since it may not
     run at all. This removes, e.g., a temporary that each part of a split loop computes but only some parts use, which
-    :func:`remove_dead_assignments` (which only removes values read nowhere) keeps. Only pure statements are removed;
+    :func:`remove_dead_assignments` (which only removes values read nowhere) keeps. Only pure statements are removed
+    (reading an element of a stream removes it from the stream, and is thus kept);
     around other kinds of scopes (unstructured control flow) every transient scalar is considered live.
 
     :param stree: The schedule tree (or subtree) to transform in place.
@@ -76,7 +77,7 @@ def remove_dead_stores(stree: tn.ScheduleTreeScope) -> int:
     root = stree.get_root()
     containers = root.containers
     tracked = {name for name, desc in containers.items() if desc.transient and isinstance(desc, data.Scalar)}
-    in_descriptors = set().union(*(map(str, desc.free_symbols) for desc in containers.values()))
+    in_descriptors = {s.name for desc in containers.values() for s in desc.free_symbols}
     tracked |= {name for name in root.symbols if name not in containers and name not in in_descriptors}
     everything = frozenset(tracked)
     dead: list[tn.ScheduleTreeNode] = []
@@ -84,7 +85,7 @@ def remove_dead_stores(stree: tn.ScheduleTreeScope) -> int:
     def statement_sets(node: tn.ScheduleTreeNode) -> tuple[set[str], set[str]]:
         """Names a statement reads, and names it certainly overwrites (not through dynamic or accumulating writes)."""
         reads, writes = names_read(node) & tracked, names_written(node) & tracked
-        for memlet in memlets_of(node, "out_memlets"):
+        for memlet in node.own_output_memlets:
             if memlet.dynamic or memlet.wcr is not None:
                 writes.discard(memlet.data)
                 if memlet.wcr is not None and memlet.data in tracked:
@@ -95,16 +96,17 @@ def remove_dead_stores(stree: tn.ScheduleTreeScope) -> int:
         if not isinstance(node, (tn.TaskletNode, tn.CopyNode, tn.AssignNode)):
             return False
         written = names_written(node)
-        if not written or not written <= tracked or written & live:
+        if not written or not written <= tracked or written & live or node.has_side_effects(root):
             return False
         if isinstance(node, tn.TaskletNode):
-            if node.node.language != dtypes.Language.Python or getattr(node.node, "side_effects", False):
+            if node.node.language != dtypes.Language.Python:
                 return False
-            if any(m.dynamic or m.wcr is not None for m in memlets_of(node, "out_memlets")):
+            if any(m.dynamic or m.wcr is not None for m in node.own_output_memlets):
                 return False
             return is_pure(ast.Module(body=list(node.node.code.code), type_ignores=[]))
         if isinstance(node, tn.AssignNode):
-            return is_pure(getattr(node.value.code[0], "value", node.value.code[0]))
+            value = node.value.as_expression
+            return value is not None and is_pure(value)
         return True
 
     def body(children: list[tn.ScheduleTreeNode], live: set[str], record: bool) -> set[str]:

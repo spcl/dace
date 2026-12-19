@@ -9,6 +9,7 @@ from dace import data, dtypes, subsets, symbolic, utils
 from dace.memlet import Memlet
 from dace.sdfg.analysis.schedule_tree import treenodes as tn
 from dace.sdfg.analysis.schedule_tree.passes.common import (
+    AccessIndex,
     iteration_spaces,
     names_in_subtrees,
     names_read,
@@ -17,9 +18,10 @@ from dace.sdfg.analysis.schedule_tree.passes.common import (
     trip_count,
 )
 from dace.sdfg.state import LoopRegion
+from dace.transformation.passes.analysis.iteration_space import IterationSpace, Repository
 
 
-def _loop(scope: tn.ScheduleTreeNode, repository) -> tuple[str, object] | None:
+def _iteration_domain(scope: tn.ScheduleTreeNode, repository: Repository) -> tuple[str, IterationSpace] | None:
     """``(variable, iteration space)`` of a ``for`` loop with unit step, or ``None``."""
     if not isinstance(scope, tn.ForScope):
         return None
@@ -27,14 +29,10 @@ def _loop(scope: tn.ScheduleTreeNode, repository) -> tuple[str, object] | None:
     if len(spaces) != 1 or spaces[0][2] is None or spaces[0][2].stride != 1:
         return None
     variable, space = spaces[0][1:]
-    bounds = {str(s) for s in sympy.sympify(space.start).free_symbols | sympy.sympify(space.end).free_symbols}
+    bounds = {s.name for bound in (space.start, space.end) for s in symbolic.pystr_to_symbolic(bound).free_symbols}
     if variable in space.body_defined or bounds & space.body_defined:
         return None  # The body changes the loop variable or the bounds
     return variable, space
-
-
-def _is_zero(expr) -> bool:
-    return sympy.simplify(sympy.sympify(expr)) == 0
 
 
 def _flat_access(
@@ -47,7 +45,7 @@ def _flat_access(
     that merges the two dimensions. ``None`` otherwise."""
     if memlet.subset.num_elements() != 1 or memlet.wcr is not None:
         return None
-    indices = [sympy.expand(sympy.sympify(i)) for i in memlet.subset.min_element()]
+    indices = [symbolic.pystr_to_symbolic(i).expand() for i in memlet.subset.min_element()]
     uses = [(k, e) for k, e in enumerate(indices) if e.has(outer) or e.has(inner)]
     if not uses:
         return ()
@@ -55,7 +53,7 @@ def _flat_access(
         not isinstance(desc, data.Array)
         or isinstance(desc, data.View)
         or len(uses) != 2
-        or any(not _is_zero(o) for o in desc.offset)
+        or any(not symbolic.is_zero(o) for o in desc.offset)
     ):
         return None
     inner_dims = [(k, e - inner) for k, e in uses if e.coeff(inner) == 1 and not (e - inner).has(inner, outer)]
@@ -64,9 +62,9 @@ def _flat_access(
         return None
     (row_dim, row_offset), (next_dim, next_offset) = inner_dims[0], outer_dims[0]
     # The inner loop covers the whole row, halo and padding included, and rows are adjacent in memory
-    if not _is_zero(desc.shape[row_dim] - count) or not _is_zero(start + row_offset):
+    if not symbolic.is_zero(desc.shape[row_dim] - count) or not symbolic.is_zero(start + row_offset):
         return None
-    if not _is_zero(desc.strides[next_dim] - count * desc.strides[row_dim]):
+    if not symbolic.is_zero(desc.strides[next_dim] - count * desc.strides[row_dim]):
         return None
     return row_dim, next_dim, row_offset + count * next_offset
 
@@ -82,7 +80,8 @@ def flatten_contiguous_nests(stree: tn.ScheduleTreeScope, min_outer_trip_count: 
     that do not refer to the loop variables other than in single-element accesses, where every access that depends on
     the loop variables indexes one dimension of extent exactly ``S`` with ``i + c`` over the whole dimension (so rows
     with halos or padding that the loop does not cover, or strides that pad rows, keep the nest) and one dimension
-    with ``j + d`` whose stride is ``S`` times the first's. The iterations run in the same order as before.
+    with ``j + d`` whose stride is ``S`` times the first's. The iterations run in the same order as before. Nests whose
+    loop variables are read outside of them (e.g., after the loop) are left alone.
 
     :param stree: The schedule tree (or subtree) to transform in place.
     :param min_outer_trip_count: Only flatten nests whose outer loop runs at least this many times, when known.
@@ -91,6 +90,7 @@ def flatten_contiguous_nests(stree: tn.ScheduleTreeScope, min_outer_trip_count: 
     root = stree.get_root()
     repository = repository_of(root)
     containers = root.containers
+    index = AccessIndex(root)
     taken = set(root.symbols) | set(containers)
     taken |= names_in_subtrees([root], names_read) | names_in_subtrees([root], names_written)
     views: dict[tuple, str] = {}
@@ -129,14 +129,16 @@ def flatten_contiguous_nests(stree: tn.ScheduleTreeScope, min_outer_trip_count: 
     flat_names: dict[tuple[str, str], str] = {}
 
     def flatten(outer_scope: tn.ForScope, defined: set) -> list | None:
-        outer = _loop(outer_scope, repository)
+        outer = _iteration_domain(outer_scope, repository)
         if outer is None or len(outer_scope.children) != 1:
             return None
         inner_scope = outer_scope.children[0]
-        inner = _loop(inner_scope, repository)
+        inner = _iteration_domain(inner_scope, repository)
         if inner is None:
             return None
         (outer_var, outer_space), (inner_var, inner_space) = outer, inner
+        if index.read_outside(outer_scope, outer_var) or index.read_outside(inner_scope, inner_var):
+            return None  # The flattened loop does not compute the last values of the variables
         count = trip_count(inner_space)
         start = symbolic.as_number(inner_space.start)
         if count is None or count < 1 or start is None:
@@ -198,7 +200,7 @@ def flatten_contiguous_nests(stree: tn.ScheduleTreeScope, min_outer_trip_count: 
         for (name, row_dim, next_dim), view in views.items():
             if view in defined:
                 continue  # Defined before an earlier loop of the same scope
-            if any(m.data == view for s in body for m in list(s.in_memlets.values()) + list(s.out_memlets.values())):
+            if any(m.data == view for s in body for m in s.own_input_memlets + s.own_output_memlets):
                 defined.add(view)
                 definitions.append(
                     tn.ViewNode(
