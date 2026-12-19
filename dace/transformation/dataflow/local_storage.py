@@ -43,7 +43,6 @@ class LocalStorage(xf.SingleStateTransformation, ABC):
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
-        self._local_name = None
         self._data_node = None
 
     @staticmethod
@@ -106,7 +105,6 @@ class LocalStorage(xf.SingleStateTransformation, ABC):
             new_data = prefix + invariant_memlet.data
         data_node = nodes.AccessNode(new_data)
         # Store as fields so that other transformations can use them
-        self._local_name = new_data
         self._data_node = data_node
 
         to_data_mm = copy.deepcopy(invariant_memlet)

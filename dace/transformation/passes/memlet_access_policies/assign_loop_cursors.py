@@ -46,10 +46,10 @@ from dace.subsets import Range
 from dace.transformation import gpu_helpers, transformation
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation.passes.analysis import loop_analysis
+from dace.transformation.passes.analysis.loop_analysis import enclosing_loops
 from dace.transformation.passes.memlet_access_policies.helpers import (
     GlobalPath,
     base_offset,
-    enclosing_loops,
     flat_addressable_array,
     flat_length,
     inner_symbols,

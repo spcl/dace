@@ -79,26 +79,6 @@ def test_string_literal_comparison():
     assert np.allclose(tester(), False)
 
 
-@pytest.mark.skip("Syntax is not yet supported")
-def test_string_literal():
-
-    @dace
-    def tester():
-        return "Hello World!"
-
-    assert tester()[0] == "Hello World!"
-
-
-@pytest.mark.skip("Syntax is not yet supported")
-def test_bytes_literal():
-
-    @dace
-    def tester():
-        return b"Hello World!"
-
-    assert tester()[0] == b"Hello World!"
-
-
 def test_string_literal_in_complex_object():
     success = False
 
@@ -133,7 +113,5 @@ if __name__ == "__main__":
     test_string_literal_in_callback()
     test_bytes_literal_in_callback()
     test_string_literal_in_callback_2()
-    # test_string_literal()
-    # test_bytes_literal()
     test_string_literal_comparison()
     test_string_literal_in_complex_object()

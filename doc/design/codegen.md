@@ -56,7 +56,6 @@ The current code generation system in DaCe follows this monolithic structure in 
 
 #### Specialized Systems:
 - **`targets/sve/`**: ARM SVE vectorization
-- **`targets/mlir/`**: MLIR backend
 - **`instrumentation/`**: Profiling and monitoring
 - **`tools/`**: Type inference and runtime utilities
 
@@ -377,7 +376,6 @@ TargetCodeGenerator (base)
 ├── GPUCodeGen (unified GPU backend)
 │   ├── CUDACodeGen (NVIDIA specifics)
 │   └── HIPCodeGen (AMD specifics)
-└── MLIRCodeGen
 ```
 
 ## Implementation Roadmap

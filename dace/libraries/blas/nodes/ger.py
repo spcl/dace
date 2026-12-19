@@ -10,8 +10,9 @@ from dace import library
 from dace import memlet as mm
 from dace.codegen.common import sym2cpp
 from dace.frontend.common import op_repository as oprepo
-from dace.libraries.blas import blas_helpers, vendor
+from dace.libraries.blas import blas_helpers, block, vendor
 from dace.libraries.blas.blas_helpers import operand
+from dace.libraries.standard.environments.cuda import CUDA
 from dace.properties import SymbolicProperty
 from dace.sdfg import SDFG, SDFGState
 from dace.sdfg.nodes import LibraryNode
@@ -43,17 +44,18 @@ class ExpandGerPure(ExpandTransformation):
         return sdfg
 
 
+def ger_unsupported(node, state, sdfg, gpu_environment) -> str | None:
+    return blas_helpers.vendor_unsupported(node, state, sdfg, gpu_environment, "_res", ("_res",))
+
+
 def ger_call(node, state, sdfg, environment=None) -> SDFG:
     """``_res = _A``, then ``?ger`` (``?geru`` for complex data: ``Ger`` does not conjugate) updates ``_res`` in
     place, through CBLAS or the GPU library of ``environment``."""
     res, x, y = (operand(node, state, sdfg, c) for c in ("_res", "_x", "_y"))
     prefix = blas_helpers.blas_prefix(res.desc.dtype)
-    if environment is not None and prefix is not None:
-        layout = blas_helpers.require_layout(node, res)
-        return ger_gpu_call(node, state, sdfg, environment, layout, res, x, y)
     layout = blas_helpers.matrix_layout(res)
-    if layout is None or prefix is None:
-        return ExpandGerPure.expansion(node, state, sdfg)
+    if environment is not None:
+        return ger_gpu_call(node, state, sdfg, environment, layout, res, x, y)
     routine = f"{prefix}geru" if res.desc.dtype.is_complex() else f"{prefix}ger"
     scalars, arg = blas_helpers.scalar_arguments(res.desc.dtype, **blas_helpers.scales(node, alpha=node.alpha))
     order = "CblasRowMajor" if layout.row_major else "CblasColMajor"
@@ -84,6 +86,32 @@ def ger_gpu_call(node, state, sdfg, environment, layout, res, x, y) -> SDFG:
     return blas_helpers.in_place_call(node, state, sdfg, "_A", "_res", code)
 
 
+@library.expansion
+class ExpandGerCUDABlock(ExpandTransformation):
+    """In-kernel GER by ONE thread block: each lane computes elements of ``_res``, strided over the block."""
+
+    runs_inside_kernel = True
+    environments = [CUDA]
+
+    @classmethod
+    def unsupported(cls, node, state, sdfg):
+        return block.lanes_unsupported(node, blas_helpers.connector_sdfg(node, state, sdfg))
+
+    @staticmethod
+    def expansion(node, parent_state, parent_sdfg, **kwargs):
+        node.validate(parent_sdfg, parent_state)
+        ExpandGerCUDABlock.require_supported(node, parent_state, parent_sdfg)
+        sdfg = blas_helpers.connector_sdfg(node, parent_state, parent_sdfg)
+        dtype = sdfg.arrays["_res"].dtype
+        m, n = sdfg.arrays["_res"].shape
+        product = f"__alpha * {block.at(sdfg, '_x', '__i')} * {block.at(sdfg, '_y', '__j')}"
+        store = f"{block.at(sdfg, '_res', '__i', '__j')} = {product} + {block.at(sdfg, '_A', '__i', '__j')};"
+        code = block.coefficients(dtype, alpha=node.alpha) + block.block_contraction_code(
+            [("__i", m), ("__j", n)], [], "", store, dtype.ctype
+        )
+        return block.block_sdfg(node, parent_state, sdfg, code, (node.alpha,))
+
+
 @library.node
 class Ger(LibraryNode):
     """
@@ -95,9 +123,13 @@ class Ger(LibraryNode):
     """
 
     # Global properties
+    #: Its expansions read the operands from the memlet subsets (``blas_helpers.operand``)
+    operand_subsets = "squeeze"
+
     implementations = {
         "pure": ExpandGerPure,
-        **vendor.vendor_expansions("Ger", ger_call),
+        **vendor.vendor_expansions("Ger", ger_call, ger_unsupported),
+        "CUDA (block strided)": ExpandGerCUDABlock,
     }
     default_implementation = None
     matrix_connectors = ("_A", "_res")
@@ -106,8 +138,8 @@ class Ger(LibraryNode):
     n_tile_size = dace.properties.SymbolicProperty(allow_none=False, default=1, category="Scheduling")
     m_tile_size = dace.properties.SymbolicProperty(allow_none=False, default=1, category="Scheduling")
 
-    n = dace.properties.SymbolicProperty(allow_none=False, default=dace.symbolic.symbol("n"), category="Semantics")
-    m = dace.properties.SymbolicProperty(allow_none=False, default=dace.symbolic.symbol("m"), category="Semantics")
+    n = dace.properties.SymbolicProperty(allow_none=True, default=None, category="Semantics")
+    m = dace.properties.SymbolicProperty(allow_none=True, default=None, category="Semantics")
 
     alpha = SymbolicProperty(
         default=1,
@@ -115,7 +147,7 @@ class Ger(LibraryNode):
         desc="A scalar which will be multiplied with the outer product x*yT before adding matrix A",
     )
 
-    def __init__(self, name, n=dace.symbolic.symbol("n"), m=dace.symbolic.symbol("m"), alpha=1, location=None):
+    def __init__(self, name, n=None, m=None, alpha=1, location=None):
         super().__init__(name, location=location, inputs=["_x", "_y", "_A"], outputs=["_res"])
 
         self.n = n
@@ -177,7 +209,7 @@ class Ger(LibraryNode):
         if not blas_helpers.extents_agree(size_a, [size_x[0], size_y[0]]):
             raise ValueError("Input vectors x and y (outer product) must match with the matrix A dimensions.")
 
-        out_edges = state.out_edges(self)
+        out_edges = [e for e in state.out_edges(self) if not e.data.is_empty()]  # ordering edges carry no operand
         if len(out_edges) != 1:
             raise ValueError("Expected exactly one output from ger rank 1 operation.")
         blas_helpers.reject_overlapping_output(self, state, "_res", accumulator="_A")

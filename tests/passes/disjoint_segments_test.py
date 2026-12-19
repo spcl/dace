@@ -1,0 +1,179 @@
+# Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+"""``DISJOINT_SEGMENTS``: a block loop ``out[offs[b] : offs[b] + W] += x[b]`` owns its segment when the segments of
+``offs`` do not overlap. Declared, the fact makes the loop an owner-computes map; undeclared, the loop is versioned on
+an entry check of the fact; built in the program as a cumulative sum, the table proves the fact itself."""
+
+import numpy as np
+import pytest
+
+import dace
+from dace import symbolic
+from dace.sdfg.state import ConditionalBlock, ControlFlowRegion, LoopRegion, SymbolResolver
+from dace.transformation.passes.analysis import array_facts
+from dace.transformation.passes.canonicalize.pipeline import canonicalize
+from dace.transformation.passes.loop_specialization import specialize_loop_under_condition
+from dace.transformation.passes.parallelization.contracts.versioning import VersionUnderDisjointPremises
+from dace.transformation.passes.parallelization.parallelize_loops import ParallelizeLoops
+
+N = dace.symbol("N", positive=True)
+W = dace.symbol("W", positive=True)
+
+
+def segment_update(offs: dace.int64[N], x: dace.float64[N, W], out: dace.float64[N * W + 8]):
+    for b in range(N):
+        first = offs[b]
+        out[first : first + W] += x[b]
+
+
+def built_update(x: dace.float64[N, W], out: dace.float64[N * W]):
+    offs = np.zeros((N,), dtype=np.int64)
+    pos = 0
+    for b in range(N):
+        offs[b] = pos
+        pos = pos + W
+    for b in range(N):
+        first = offs[b]
+        out[first : first + W] += x[b]
+
+
+def reference(offs: np.ndarray, x: np.ndarray, size: int) -> np.ndarray:
+    out = np.zeros(size)
+    for b, first in enumerate(offs):
+        out[first : first + x.shape[1]] += x[b]
+    return out
+
+
+def wcr_writes(region: ControlFlowRegion) -> list[dace.Memlet]:
+    return [
+        e.data
+        for e, unused in region.all_edges_recursive()
+        if isinstance(e.data, dace.Memlet) and e.data.wcr is not None and e.data.data == "out"
+    ]
+
+
+def conditionals(sdfg: dace.SDFG) -> list[ConditionalBlock]:
+    return [b for b, unused in sdfg.all_nodes_recursive() if isinstance(b, ConditionalBlock)]
+
+
+# Reproducer: DISJOINT_SEGMENTS fact validation and its width round trip (lavamd box_offsets, scifix-segments)
+def test_disjoint_segments_needs_a_vector_and_serializes_its_width():
+    sdfg = dace.program(segment_update).to_sdfg(simplify=False)
+    fact = symbolic.disjoint_segments(0, N - 1, W)
+    with pytest.raises(symbolic.InconsistentAssumptionsError, match="one-dimensional"):
+        sdfg.add_data_assumption("x", fact)
+    sdfg.add_data_assumption("offs", fact)
+    loaded = dace.SDFG.from_json(sdfg.to_json())
+    assert loaded.data_assumptions("offs") == (fact,)
+    assert fact.text("offs") == "offs starts ascending disjoint segments of width W on [0, N - 1]"
+
+
+# Reproducer: guard emission, one O(n) overlap count, then owner-computes or atomic arm (lavamd nofacts)
+def test_an_undeclared_segment_update_is_versioned_on_one_entry_check():
+    sdfg = dace.program(segment_update).to_sdfg(simplify=True)
+    canonicalize(sdfg, target="cpu")
+    checks = [
+        n for n, unused in sdfg.all_nodes_recursive() if isinstance(n, dace.nodes.MapEntry) and "overlaps" in n.label
+    ]
+    (conditional,) = conditionals(sdfg)
+    assert len(checks) == 1 and not [r for r in sdfg.all_control_flow_regions() if isinstance(r, LoopRegion)]
+    owner, fallback = (branch for unused, branch in conditional.branches)
+    # Overlapping segments still map, with atomic updates
+    assert not wcr_writes(owner) and wcr_writes(fallback)
+    rng = np.random.default_rng(0)
+    x = rng.random((4, 3))
+    for offs in (np.array([0, 3, 7, 10]), np.array([0, 1, 2, 3])):
+        out = np.zeros(4 * 3 + 8)
+        sdfg(offs=offs, x=x, out=out, N=4, W=3)
+        assert np.allclose(out, reference(offs, x, out.size))
+
+
+# Reproducer: schedule choice, declared segments revert the block WCR to owner-computes (lavamd facts, scifix-segments)
+def test_declared_disjoint_segments_make_the_block_loop_owner_computes():
+    facts = {"offs": symbolic.disjoint_segments(0, N - 1, W)}
+    sdfg = dace.program(facts=facts)(segment_update).to_sdfg(simplify=True)
+    canonicalize(sdfg, target="cpu")
+    assert not wcr_writes(sdfg) and not conditionals(sdfg)
+    assert not [r for r in sdfg.all_control_flow_regions() if isinstance(r, LoopRegion)]
+    offs = np.array([0, 3, 7, 10])
+    x = np.random.default_rng(1).random((4, 3))
+    out = np.zeros(4 * 3 + 8)
+    sdfg(offs=offs, x=x, out=out, N=4, W=3)
+    assert np.allclose(out, reference(offs, x, out.size))
+
+
+# Reproducer: in-program cumulative offset table proves its segments, no guard (mg_vcycle offs, scifix-segments)
+def test_an_in_program_cumulative_table_proves_its_segments():
+    sdfg = dace.program(built_update).to_sdfg(simplify=True)
+    consumer = [r for r in sdfg.all_control_flow_regions() if isinstance(r, LoopRegion)][-1]
+    segments = [
+        f
+        for f in array_facts.facts_at(sdfg, consumer, ["offs"])
+        if f.kind is array_facts.FactKind.ORDER and f.width != 0
+    ]
+    assert [(str(f.lo), str(f.hi), str(f.width)) for f in segments] == [("0", "N - 1", "W")]
+    ParallelizeLoops().apply_pass(sdfg, {})
+    assert len([r for r in sdfg.all_control_flow_regions() if isinstance(r, LoopRegion)]) == 1
+    canonical = dace.program(built_update).to_sdfg(simplify=True)
+    canonicalize(canonical, target="cpu")
+    assert not conditionals(canonical)
+    x = np.random.default_rng(2).random((4, 3))
+    out = np.zeros(4 * 3)
+    canonical(x=x, out=out, N=4, W=3)
+    assert np.allclose(out, reference(np.arange(4) * 3, x, out.size))
+
+
+# Reproducer (22-D): a CHECKED claim lives inside its fast arm only, so a nest versioned twice on the same
+# claim tests it once (one ConditionalBlock): nested lookups inside the arm find the claim established.
+def test_a_loop_nest_versioned_twice_on_the_same_claim_tests_it_once():
+    sdfg = dace.program(segment_update).to_sdfg(simplify=True)
+    assert VersionUnderDisjointPremises().apply_pass(sdfg, {}) == 1
+    (conditional,) = conditionals(sdfg)
+    fast, fallback = (branch for unused, branch in conditional.branches)
+    fast_facts = SymbolResolver().data_facts_at(next(iter(fast.all_control_flow_blocks())), "offs")
+    assert len(fast_facts) == 1 and fast_facts[0].kind is symbolic.PremiseKind.ORDER
+    assert fast_facts[0].source is symbolic.PremiseSource.CHECKED
+    assert not SymbolResolver().data_facts_at(next(iter(fallback.all_control_flow_blocks())), "offs")
+    # The scoped CHECKED claim survives a JSON round trip (the region owner serializes).
+    loaded = dace.SDFG.from_json(sdfg.to_json())
+    (loaded_conditional,) = conditionals(loaded)
+    loaded_fast = loaded_conditional.branches[0][1]
+    loaded_facts = SymbolResolver().data_facts_at(next(iter(loaded_fast.all_control_flow_blocks())), "offs")
+    assert len(loaded_facts) == 1 and loaded_facts[0].kind is symbolic.PremiseKind.ORDER
+    assert loaded_facts[0].source is symbolic.PremiseSource.CHECKED
+    assert loaded_facts[0] == fast_facts[0]
+
+    @dace.program
+    def nest(A: dace.float64[10], B: dace.float64[10]):
+        for i in range(10):
+            for j in range(10):
+                A[i] += B[j]
+
+    nested = nest.to_sdfg(simplify=True)
+    outer = next(r for r in nested.all_control_flow_regions() if isinstance(r, LoopRegion) and r.loop_variable == "i")
+    fact = symbolic.disjoint_segments(0, 9, 1)
+    specialize_loop_under_condition(outer, "1 == 1", lambda *unused: None, nested, premise=("A", fact))
+    (only,) = conditionals(nested)
+    fast_arm = only.branches[0][1]
+    for block in fast_arm.all_control_flow_blocks():
+        seen = SymbolResolver().data_facts_at(block, "A")
+        assert any(f.kind is symbolic.PremiseKind.ORDER for f in seen)
+        assert all(f.source is symbolic.PremiseSource.CHECKED for f in seen if f.kind is symbolic.PremiseKind.ORDER)
+    slow_arm = only.branches[1][1]
+    for block in slow_arm.all_control_flow_blocks():
+        assert not SymbolResolver().data_facts_at(block, "A")
+    # No second test was needed: the single conditional above is the only one.
+    assert len(conditionals(nested)) == 1
+    loaded_nested = dace.SDFG.from_json(nested.to_json())
+    (loaded_only,) = conditionals(loaded_nested)
+    loaded_fast_arm = loaded_only.branches[0][1]
+    for block in loaded_fast_arm.all_control_flow_blocks():
+        seen = SymbolResolver().data_facts_at(block, "A")
+        assert any(f.kind is symbolic.PremiseKind.ORDER and f.source is symbolic.PremiseSource.CHECKED for f in seen)
+
+
+if __name__ == "__main__":
+    test_disjoint_segments_needs_a_vector_and_serializes_its_width()
+    test_an_undeclared_segment_update_is_versioned_on_one_entry_check()
+    test_declared_disjoint_segments_make_the_block_loop_owner_computes()
+    test_an_in_program_cumulative_table_proves_its_segments()
+    test_a_loop_nest_versioned_twice_on_the_same_claim_tests_it_once()

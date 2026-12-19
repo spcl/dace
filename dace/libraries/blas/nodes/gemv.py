@@ -1,6 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
 import copy
-import warnings
 
 import numpy as np
 
@@ -11,10 +10,46 @@ from dace import properties, symbolic
 from dace.codegen.common import sym2cpp
 from dace.frontend.common import op_repository as oprepo
 from dace.libraries import hip_dialect
-from dace.libraries.blas import blas_helpers, environments
+from dace.libraries.blas import blas_helpers, block, environments
+from dace.libraries.blas.blas_helpers import folds_by_beta
+from dace.libraries.blas.nodes.gemm import _cast_to_dtype_str, _is_complex
 from dace.libraries.blas.nodes.matmul import _get_matmul_operands, _matrix_operand
+from dace.libraries.standard.environments.cuda import CUDA
 from dace.sdfg import SDFG, SDFGState
+from dace.sdfg.scope import is_devicelevel_gpu
+from dace.sdfg.symbol_repo import declare_parent_symbols
 from dace.transformation.transformation import ExpandTransformation
+
+
+def zero_extent_may_occur(extent) -> bool:
+    """True unless ``extent`` is provably a positive constant.
+
+    ``gemv`` returns IMMEDIATELY when either dimension is 0 -- without applying ``beta`` -- so a
+    contraction that can be empty leaves the output at whatever was already in memory. With
+    ``beta == 0`` the caller is promised a written result and gets uninitialized storage instead.
+    A provably positive extent skips the guard so the common shape stays a bare library call.
+    """
+    try:
+        value = symbolic.simplify(symbolic.pystr_to_symbolic(str(extent)))
+    except Exception:
+        return True
+    return not (value.is_number and value > 0)
+
+
+def coefficient_str(value, dtype) -> str:
+    """``value`` spelled in ``dtype`` when it is a number, and as written, parenthesized, when it is symbolic: ``s + 1``
+    scales as a whole."""
+    if (isinstance(value, str) or symbolic.issymbolic(value)) and not symbolic.pystr_to_symbolic(value).is_number:
+        return f"({value})"
+    return _cast_to_dtype_str(complex(value) if _is_complex(dtype) else value, dtype)
+
+
+def typed_scale_term(node: "Gemv", name: str, value, dtype) -> tuple[str, dict]:
+    """:func:`blas_helpers.scale_term`, with a numeric coefficient in the element type: C++ has no operator* for
+    int and std::complex."""
+    if f"_{name}" in node.in_connectors:
+        return blas_helpers.scale_term(node, name, value)
+    return coefficient_str(value, dtype), {}
 
 
 def gemv_operands(node: "Gemv", state: dace.SDFGState, sdfg: dace.SDFG) -> tuple:
@@ -35,6 +70,27 @@ def binds_a_value(*shapes: list) -> bool:
     return any(symbolic.equal_valued(1, shape[0]) for shape in shapes)
 
 
+def gemv_unsupported(node, state, sdfg, library: str) -> str | None:
+    """Why ``library``'s ``?gemv`` cannot compute ``node``, or None."""
+    node.validate(sdfg, state)
+    (
+        (_, _, _, strides_a),
+        (_, outer_array_x, _, _, shape_x, _),
+        (_, _, _, _, shape_y, _),
+    ) = gemv_operands(node, state, sdfg)
+    if binds_a_value(shape_x, shape_y):
+        return f"{library} ?gemv takes a buffer, and a one-element vector is a scalar"
+    if strides_a[0] != 1 and strides_a[1] != 1:
+        return "the matrix must be contiguous in at least one dimension"
+    if outer_array_x.dtype.veclen != 1:
+        return "vector GEMV is not supported"
+    try:
+        blas_helpers.cublas_type_metadata(outer_array_x.dtype.base_type)
+    except TypeError as ex:
+        return str(ex)
+    return None
+
+
 @dace.library.expansion
 class ExpandGemvPure(ExpandTransformation):
     environments = []
@@ -48,6 +104,13 @@ class ExpandGemvPure(ExpandTransformation):
             (edge_x, outer_array_x, _, _, shape_x, strides_x),
             (edge_y, outer_array_y, _, _, shape_y, strides_y),
         ) = gemv_operands(node, parent_state, parent_sdfg)
+        declare_parent_symbols(
+            sdfg,
+            parent_sdfg,
+            [shape_a, strides_a, shape_x, strides_x, shape_y, strides_y, node.alpha, node.beta, node.m, node.n],
+            parent_state,
+            node,
+        )
         dtype_a = outer_array_a.dtype.type
         dtype_x = outer_array_x.dtype.type
         dtype_y = outer_array_y.dtype.type
@@ -72,8 +135,8 @@ class ExpandGemvPure(ExpandTransformation):
         _, array_y = sdfg.add_array("_y", shape_y, dtype_y, strides=strides_y, storage=outer_array_y.storage)
         blas_helpers.add_scale_scalars(sdfg, node, parent_state, parent_sdfg)
 
-        alpha, alpha_inputs = blas_helpers.scale_term(node, "alpha", node.alpha)
-        beta, beta_inputs = blas_helpers.scale_term(node, "beta", node.beta)
+        alpha, alpha_inputs = typed_scale_term(node, "alpha", node.alpha, dtype_a)
+        beta, beta_inputs = typed_scale_term(node, "beta", node.beta, dtype_y)
         zero = blas_helpers.is_literal_scale(node, "beta", node.beta, 0)
         mul_program = f"__out = {alpha} * __A * __x"
 
@@ -140,11 +203,65 @@ class ExpandGemvPure(ExpandTransformation):
 
 
 @dace.library.expansion
+class ExpandGemvCUDABlock(ExpandTransformation):
+    """In-kernel GEMV by ONE thread block: each lane computes rows of ``_y``, strided over the block."""
+
+    runs_inside_kernel = True
+    environments = [CUDA]
+
+    @staticmethod
+    def lane_sdfg(node, parent_state, parent_sdfg):
+        operands = _get_matmul_operands(node, parent_state, parent_sdfg, name_lhs="_A", name_rhs="_x", name_out="_y")
+        sdfg = dace.SDFG(node.label + "_block")
+        declare_parent_symbols(
+            sdfg,
+            parent_sdfg,
+            [list(operand[2]) + list(operand[3]) + list(operand[4]) + list(operand[5]) for operand in operands]
+            + [node.alpha, node.beta, node.m, node.n],
+            parent_state,
+            node,
+        )
+        for name, operand in zip(("_A", "_x", "_y"), operands):
+            desc, shape, strides = operand[1], operand[4], operand[5]
+            sdfg.add_array(name, shape, desc.dtype, strides=strides, storage=desc.storage)
+        return sdfg
+
+    @classmethod
+    def unsupported(cls, node, state, sdfg):
+        return block.lanes_unsupported(node, cls.lane_sdfg(node, state, sdfg))
+
+    @staticmethod
+    def expansion(node, parent_state, parent_sdfg, **kwargs):
+        node.validate(parent_sdfg, parent_state)
+        ExpandGemvCUDABlock.require_supported(node, parent_state, parent_sdfg)
+        sdfg = ExpandGemvCUDABlock.lane_sdfg(node, parent_state, parent_sdfg)
+        dtype = sdfg.arrays["_y"].dtype.base_type
+        a = block.at(sdfg, "_A", *(("__j", "__i") if node.transA else ("__i", "__j")))
+        result, values = block.scaled_sum(sdfg, "_y", node.alpha, node.beta, "__i")
+        code = block.coefficients(dtype, **values) + block.block_contraction_code(
+            [("__i", sdfg.arrays["_y"].shape[0])],
+            [("__j", sdfg.arrays["_x"].shape[0])],
+            f"{a} * {block.at(sdfg, '_x', '__j')}",
+            f"{block.at(sdfg, '_y', '__i')} = {result};",
+            dtype.ctype,
+        )
+        reads = {"__A": "_A", "__x": "_x"}
+        if "_y" in node.in_connectors:
+            reads["__y_in"] = "_y"
+        return block.block_sdfg(node, parent_state, sdfg, code, tuple(values.values()), reads, {"__y": "_y"})
+
+
+@dace.library.expansion
 class ExpandGemvCuBLAS(ExpandTransformation):
     environments = [environments.cublas.cuBLAS]
 
+    @classmethod
+    def unsupported(cls, node, state, sdfg):
+        return gemv_unsupported(node, state, sdfg, "cuBLAS")
+
     @staticmethod
     def expansion(node: "Gemv", state, sdfg, m=None, n=None, **kwargs):
+        ExpandGemvCuBLAS.require_supported(node, state, sdfg)
         node.validate(sdfg, state)
 
         (
@@ -152,11 +269,8 @@ class ExpandGemvCuBLAS(ExpandTransformation):
             (edge_x, outer_array_x, _, _, shape_x, strides_x),
             (edge_y, outer_array_y, _, _, shape_y, strides_y),
         ) = gemv_operands(node, state, sdfg)
-        if binds_a_value(shape_x, shape_y):
-            return ExpandGemvPure.expansion(node, state, sdfg, m=m, n=n, **kwargs)
         dtype_a = outer_array_a.dtype.type
         dtype = outer_array_x.dtype.base_type
-        veclen = outer_array_x.dtype.veclen
         m = m or node.m
         n = n or node.n
         if m is None:
@@ -168,25 +282,14 @@ class ExpandGemvCuBLAS(ExpandTransformation):
         if strides_a[0] == 1:
             transA = not transA
             lda = strides_a[1]
-        elif strides_a[1] == 1:
-            lda = strides_a[0]
         else:
-            warnings.warn("Matrix must be contiguous in at least one dimension. Falling back to pure expansion.")
-            return ExpandGemvPure.expansion(node, state, sdfg, m=m, n=n, **kwargs)
+            lda = strides_a[0]
 
         trans = "CUBLAS_OP_N" if transA else "CUBLAS_OP_T"
         if not transA:
             m, n = n, m
 
-        if veclen != 1:
-            warnings.warn("Vector GEMV not supported, falling back to pure")
-            return ExpandGemvPure.expansion(node, state, sdfg, m=m, n=n, **kwargs)
-
-        try:
-            func, ctype, runtimetype = blas_helpers.cublas_type_metadata(dtype)
-        except TypeError as ex:
-            warnings.warn(f"{ex}. Falling back to pure expansion")
-            return ExpandGemvPure.expansion(node, state, sdfg, m=m, n=n, **kwargs)
+        func, ctype, runtimetype = blas_helpers.cublas_type_metadata(dtype)
         func += "gemv"
         call_prefix = environments.cublas.cuBLAS.handle_setup_code(node)
         call_suffix = ""
@@ -236,13 +339,15 @@ dace::blas::CheckCublasError(cublas{func}(__dace_cublas_handle, {trans}, {m}, {n
 class ExpandGemvOpenBLAS(ExpandTransformation):
     environments = [environments.openblas.OpenBLAS]
 
+    @classmethod
+    def unsupported(cls, node, state, sdfg):
+        if is_devicelevel_gpu(sdfg, state, node):
+            return "cblas cannot run inside a GPU kernel"
+        return gemv_unsupported(node, state, sdfg, "cblas")
+
     @staticmethod
     def expansion(node: "Gemv", state, sdfg, m=None, n=None, **kwargs):
-        from dace.sdfg.scope import is_devicelevel_gpu
-
-        if is_devicelevel_gpu(sdfg, state, node):
-            return ExpandGemvPure.expansion(node, state, sdfg)
-
+        ExpandGemvOpenBLAS.require_supported(node, state, sdfg)
         node.validate(sdfg, state)
 
         (
@@ -250,11 +355,8 @@ class ExpandGemvOpenBLAS(ExpandTransformation):
             (edge_x, outer_array_x, _, _, shape_x, strides_x),
             (edge_y, outer_array_y, _, _, shape_y, strides_y),
         ) = gemv_operands(node, state, sdfg)
-        if binds_a_value(shape_x, shape_y):
-            return ExpandGemvPure.expansion(node, state, sdfg, m=m, n=n, **kwargs)
         dtype_a = outer_array_a.dtype.type
         dtype = outer_array_x.dtype.base_type
-        veclen = outer_array_x.dtype.veclen
 
         m = m or node.m
         n = n or node.n
@@ -267,26 +369,15 @@ class ExpandGemvOpenBLAS(ExpandTransformation):
         if strides_a[0] == 1:
             transA = not transA
             lda = strides_a[1]
-        elif strides_a[1] == 1:
-            lda = strides_a[0]
         else:
-            warnings.warn("Matrix must be contiguous in at least one dimension. Falling back to pure expansion.")
-            return ExpandGemvPure.expansion(node, state, sdfg, m=m, n=n, **kwargs)
+            lda = strides_a[0]
 
         layout = "CblasColMajor"
         trans = "CblasNoTrans" if transA else "CblasTrans"
         if not transA:
             m, n = n, m
 
-        if veclen != 1:
-            warnings.warn("Vector GEMV not supported, falling back to pure.")
-            return ExpandGemvPure.expansion(node, state, sdfg, m=m, n=n, **kwargs)
-
-        try:
-            func, ctype, runtimetype = blas_helpers.cublas_type_metadata(dtype)
-        except TypeError as ex:
-            warnings.warn(f"{ex}. Falling back to pure expansion")
-            return ExpandGemvPure.expansion(node, state, sdfg, m=m, n=n, **kwargs)
+        func, ctype, runtimetype = blas_helpers.cublas_type_metadata(dtype)
 
         func = func.lower() + "gemv"
 
@@ -298,12 +389,28 @@ class ExpandGemvOpenBLAS(ExpandTransformation):
             f"__x, {sym2cpp(strides_x[0])}, {arg['beta']}, __y, {sym2cpp(strides_y[0])});"
         )
         overwrites = blas_helpers.is_literal_scale(node, "beta", node.beta, 0)
+        # ``_y`` runs along the dimension BLAS does not contract over. An empty contraction returns without touching
+        # ``_y``: at ``j == 0`` cholesky's freshly allocated output came back as garbage.
+        y_len, contracted = (n, m) if trans == "CblasTrans" else (m, n)
+        if zero_extent_may_occur(contracted):
+            stride_y = sym2cpp(strides_y[0])
+            # beta == 0: BLAS never reads y, and 0 * (uninitialized NaN) stays NaN
+            y_value = "0" if overwrites else f"__beta * __y[__i * ({stride_y})]"
+            call = (
+                f"if (({sym2cpp(contracted)}) <= 0) {{\n"
+                f"    for (long long __i = 0; __i < ({sym2cpp(y_len)}); ++__i) __y[__i * ({stride_y})] = {y_value};\n"
+                f"}} else {{\n    {call}\n}}"
+            )
         return blas_helpers.in_place_call(node, state, sdfg, "_y", "_y", scalars + call, overwrites=overwrites)
 
 
 @dace.library.expansion
 class ExpandGemvMKL(ExpandTransformation):
     environments = [environments.intel_mkl.IntelMKL]
+
+    @classmethod
+    def unsupported(cls, node, state, sdfg):
+        return ExpandGemvOpenBLAS.unsupported(node, state, sdfg)
 
     @staticmethod
     def expansion(*args, **kwargs):
@@ -316,6 +423,7 @@ class ExpandGemvPBLAS(ExpandTransformation):
 
     @staticmethod
     def expansion(node: "Gemv", state, sdfg, m=None, n=None, **kwargs):
+        ExpandGemvCuBLAS.require_supported(node, state, sdfg)
         node.validate(sdfg, state)
         (
             (edge_a, outer_array_a, shape_a, strides_a),
@@ -381,6 +489,9 @@ class Gemv(dace.sdfg.nodes.LibraryNode):
     """BLAS ``?gemv``: ``_y = alpha * _A @ _x + beta * _y``, with ``_A^T`` if ``transA``."""
 
     # Global properties
+    #: Its expansions read the operands from the memlet subsets (``blas_helpers.operand``)
+    operand_subsets = "squeeze"
+
     implementations = {
         "pure": ExpandGemvPure,
         "OpenBLAS": ExpandGemvOpenBLAS,
@@ -389,12 +500,17 @@ class Gemv(dace.sdfg.nodes.LibraryNode):
         "hipBLAS": ExpandGemvHipBLAS,
         "rocBLAS": ExpandGemvHipBLAS,
         "PBLAS": ExpandGemvPBLAS,
+        "CUDA (block strided)": ExpandGemvCUDABlock,
     }
     default_implementation = None
     matrix_connectors = ("_A",)
 
     # Object fields
     alpha = properties.SymbolicProperty(allow_none=False, default=1, category="Semantics")
+
+    def folds_onto_output(self) -> bool:
+        return folds_by_beta(self.beta)
+
     beta = properties.SymbolicProperty(allow_none=False, default=0, category="Semantics")
 
     transA = properties.Property(dtype=bool, category="Semantics", desc="Whether to transpose A before multiplying")
@@ -439,7 +555,7 @@ class Gemv(dace.sdfg.nodes.LibraryNode):
         if a_cols != size_x[0]:
             raise ValueError(f"Columns of A ({a_cols}) don't match size of x ({size_x[0]}).")
 
-        out_edges = state.out_edges(self)
+        out_edges = blas_helpers.data_out_edges(self, state)
         if len(out_edges) != 1:
             raise ValueError("Expected exactly one output from matrix-vector product")
         blas_helpers.reject_overlapping_output(self, state, "_y", accumulator="_y")

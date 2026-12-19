@@ -1,77 +1,25 @@
-# Copyright 2019-2022 ETH Zurich and the DaCe authors. All rights reserved.
-from copy import deepcopy as dc
-
-import numpy as np
+# Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+from ordered_set import OrderedSet
 
 import dace.library
 import dace.sdfg.nodes
 from dace import SDFG, SDFGState, dtypes, propagate_memlets_sdfg, properties
-from dace import data as dt
 from dace import memlet as mm
-from dace.libraries.blas.blas_helpers import check_access, to_blastype, to_cublas_computetype
-from dace.libraries.sparse import environments
+from dace.libraries.blas.blas_helpers import (
+    check_access,
+    connector_sdfg,
+    folds_by_beta,
+    operand,
+    require_layout,
+    to_blastype,
+    to_cublas_computetype,
+)
+from dace.libraries.sparse import environments, sparse_dialect
+from dace.libraries.sparse.block import csr_block_sdfg
+from dace.libraries.sparse.staging import CONNECTORS, needs_copy, require_contiguous, stage_on_device
+from dace.libraries.standard.environments.cuda import CUDA
 from dace.symbolic import symstr
 from dace.transformation.transformation import ExpandTransformation
-
-
-def _is_complex(dtype):
-    if isinstance(dtype, dtypes.typeclass):
-        return dtype.is_complex()
-    else:
-        return dtype in [np.complex64, np.complex128]
-
-
-def _cast_to_dtype_str(value, dtype: dace.dtypes.typeclass) -> str:
-    if _is_complex(dtype) and _is_complex(type(value)):
-        raise ValueError("Cannot use complex beta with non-complex array")
-
-    if _is_complex(dtype):
-        cast_value = complex(value)
-
-        return f"dace.{dace.dtype_to_typeclass(dtype).to_string()}({cast_value.real}, {cast_value.imag})"
-    else:
-        return f"dace.{dace.dtype_to_typeclass(dtype).to_string()}({value})"
-
-
-def _get_csrmm_operands(
-    node,
-    state,
-    sdfg,
-    name_lhs_rows="_a_rows",
-    name_lhs_cols="_a_cols",
-    name_lhs_vals="_a_vals",
-    name_rhs="_b",
-    name_out="_c",
-):
-    """Returns the CSRMM input edges, arrays, and shape."""
-
-    result = {}
-    result[name_lhs_rows] = None
-    result[name_lhs_cols] = None
-    result[name_lhs_vals] = None
-    result[name_rhs] = None
-    result[name_out] = None
-
-    for edge in state.all_edges(node):
-        if edge.dst_conn in result.keys():
-            subset = dc(edge.data.subset)
-            squeezed = subset.squeeze()
-            size = subset.size()
-            outer_array = sdfg.data(dace.sdfg.find_input_arraynode(state, edge).data)
-            strides = [s for i, s in enumerate(outer_array.strides) if i in squeezed]
-            res = edge, outer_array, size, strides
-            result[edge.dst_conn] = res
-        elif edge.src_conn == name_out:
-            subset = dc(edge.data.subset)
-            squeezed = subset.squeeze()
-            size = subset.size()
-            outer_array = sdfg.data(dace.sdfg.find_output_arraynode(state, edge).data)
-            strides = [s for i, s in enumerate(outer_array.strides) if i in squeezed]
-            result[edge.src_conn] = (edge, outer_array, size, strides)
-    for name, res in result.items():
-        if res is None:
-            raise ValueError(f'Matrix multiplication connector "{name}" not found.')
-    return result
 
 
 @dace.library.expansion
@@ -80,20 +28,18 @@ class ExpandCSRMMPure(ExpandTransformation):
 
     @staticmethod
     def expansion(node, state: SDFGState, sdfg: SDFG):
-        nsdfg = SDFG(node.label + "_nsdfg")
+        if node.beta == 1.0:
+            # Simplify computation
+            for edge in state.in_edges_by_connector(node, "_cin"):
+                state.remove_edge(edge)
 
-        operands = _get_csrmm_operands(node, state, sdfg)
+                if state.in_degree(edge.src) == 0 and state.out_degree(edge.src) == 0:
+                    state.remove_node(edge.src)
+
+            node.remove_in_connector("_cin")
+
+        nsdfg = connector_sdfg(node, state, sdfg)
         nstate = nsdfg.add_state("state", is_start_block=True)
-        for name, desc in operands.items():
-            desc = desc[1]
-
-            if isinstance(desc, dt.View):
-                ndesc = desc.as_array()
-            else:
-                ndesc = dc(desc)
-            ndesc.lifetime = dtypes.AllocationLifetime.Scope
-            ndesc.transient = False
-            nsdfg.add_datadesc(name, ndesc)
 
         array_a_vals = nsdfg.arrays["_a_vals"]
         array_a_rows = nsdfg.arrays["_a_rows"]
@@ -107,9 +53,8 @@ class ExpandCSRMMPure(ExpandTransformation):
         b_node = nstate.add_access("_b")
         c_node = nstate.add_access("_c")
 
+        shape_c = array_c.shape
         if node.beta == 0.0:
-            shape_c = operands["_c"][1].shape
-
             init_state = nsdfg.add_state_before(nstate, node.label + "_initstate")
             init_state.add_mapped_tasklet(
                 "csrmm_init",
@@ -119,29 +64,14 @@ class ExpandCSRMMPure(ExpandTransformation):
                 {"out": dace.Memlet.simple("_c", ",".join(["_o%d" % i for i in range(len(shape_c))]))},
                 external_edges=True,
             )
-        elif node.beta == 1.0:
-            # Simplify computation
-            edges = state.in_edges_by_connector(node, "_cin")
-            for edge in edges:
-                state.remove_edge(edge)
-
-                if state.in_degree(edge.src) == 0 and state.out_degree(edge.src) == 0:
-                    state.remove_node(edge.src)
-
-            node.remove_in_connector("_cin")
-        else:
+        elif node.beta != 1.0:
             init_state = nsdfg.add_state_before(nstate, node.label + "_initstate")
-
-            cdesc = operands["_c"][1]
-            cin_desc = dc(cdesc)
-            nsdfg.add_datadesc("_cin", cin_desc)
-
             init_state.add_mapped_tasklet(
                 "csrmm_init",
-                {"_o%d" % i: f"0:{symstr(d)}" for i, d in enumerate(cdesc.shape)},
-                {"_in": dace.Memlet.simple("_cin", ",".join(["_o%d" % i for i in range(len(cdesc.shape))]))},
+                {"_o%d" % i: f"0:{symstr(d)}" for i, d in enumerate(shape_c)},
+                {"_in": dace.Memlet.simple("_cin", ",".join(["_o%d" % i for i in range(len(shape_c))]))},
                 f"_out = {node.beta} * _in",
-                {"_out": dace.Memlet.simple("_c", ",".join(["_o%d" % i for i in range(len(cdesc.shape))]))},
+                {"_out": dace.Memlet.simple("_c", ",".join(["_o%d" % i for i in range(len(shape_c))]))},
                 external_edges=True,
             )
 
@@ -238,7 +168,7 @@ class ExpandCSRMMPure(ExpandTransformation):
 
         tasklet_ind = nstate.add_tasklet(
             "Indirection",
-            inputs={"__ind_b": None, "index_a_cols_0": None},
+            inputs=OrderedSet(("__ind_b", "index_a_cols_0")),
             outputs={"lookup": None},
             code="lookup = __ind_b[index_a_cols_0]",
         )
@@ -255,7 +185,7 @@ class ExpandCSRMMPure(ExpandTransformation):
         )
 
         tasklet_mult = nstate.add_tasklet(
-            "spmm", {"__a": None, "__b": None}, {"__o": None}, code=f"__o = {node.alpha} * (__a * __b)"
+            "spmm", OrderedSet(("__a", "__b")), {"__o": None}, code=f"__o = {node.alpha} * (__a * __b)"
         )
         nstate.add_edge(k_map_entry, "OUT_tmp_a_vals_1", tasklet_mult, "__a", mm.Memlet.simple("_a_vals", "j"))
         b_value = nstate.add_access("_b_value")
@@ -287,13 +217,14 @@ class ExpandCSRMMMKL(ExpandTransformation):
             raise NotImplementedError
 
         node.validate(sdfg, state)
-        operands = _get_csrmm_operands(node, state, sdfg)
-        arows = operands["_a_rows"][1]
-        acols = operands["_a_cols"][1]
-        avals = operands["_a_vals"][1]
-        bdesc = operands["_b"][1]
+        arows, acols, avals, b, c = (operand(node, state, sdfg, conn) for conn in CONNECTORS)
+        require_contiguous(node, arows, acols, avals)
+        layout = require_layout(node, b, c)
+        if not layout.row_major:
+            raise ValueError(f"{node.label}: the sparse libraries read the dense matrices row-major, got {layout}")
+        ldb, ldc = layout.leading
 
-        dtype = avals.dtype.base_type
+        dtype = avals.desc.dtype.base_type
         func = f"mkl_sparse_{to_blastype(dtype.type).lower()}"
         alpha = f"{dtype.ctype}({node.alpha})"
         beta = f"{dtype.ctype}({node.beta})"
@@ -304,9 +235,7 @@ class ExpandCSRMMMKL(ExpandTransformation):
         if isinstance(node.beta, complex):
             beta = f"{dtype.ctype}({node.beta.real}, {node.beta.imag})"
 
-        cdesc = sdfg.arrays[state.out_edges(node)[0].data.data]
-
-        check_access(dtypes.ScheduleType.CPU_Multicore, arows, acols, avals, bdesc, cdesc)
+        check_access(dtypes.ScheduleType.CPU_Multicore, arows.desc, acols.desc, avals.desc, b.desc, c.desc)
 
         opt = {}
 
@@ -328,13 +257,13 @@ class ExpandCSRMMMKL(ExpandTransformation):
             opt["alpha"] = alpha
             opt["beta"] = beta
 
-        opt["nrows"] = cdesc.shape[0]
-        opt["ncols"] = cdesc.shape[1]
-        opt["arows"] = cdesc.shape[0]
-        opt["acols"] = bdesc.shape[0]
+        opt["nrows"] = c.shape[0]
+        opt["ncols"] = c.shape[1]
+        opt["arows"] = c.shape[0]
+        opt["acols"] = b.shape[0]
 
-        opt["ldb"] = opt["ncols"]
-        opt["ldc"] = opt["ncols"]
+        opt["ldb"] = ldb
+        opt["ldc"] = ldc
 
         code += """
             sparse_matrix_t __csrA;
@@ -358,28 +287,24 @@ class ExpandCSRMMMKL(ExpandTransformation):
 
 
 @dace.library.expansion
-class ExpandCSRMMCuSPARSE(ExpandTransformation):
+class ExpandCSRMMGPUSparse(ExpandTransformation):
     environments = [environments.cuSPARSE]
 
-    @staticmethod
-    def expansion(node, state, sdfg):
+    @classmethod
+    def expansion(cls, node, state, sdfg):
+        d = cls.dialect
         node.validate(sdfg, state)
 
-        operands = _get_csrmm_operands(node, state, sdfg)
-        arows = operands["_a_rows"][1]
-        acols = operands["_a_cols"][1]
-        avals = operands["_a_vals"][1]
-        bdesc = operands["_b"][1]
-        cdesc = sdfg.arrays[state.out_edges(node)[0].data.data]
+        arows, acols, avals, b, c = (operand(node, state, sdfg, conn) for conn in CONNECTORS)
+        require_contiguous(node, arows, acols, avals)
+        layout = require_layout(node, b, c)
+        if not layout.row_major:
+            raise ValueError(f"{node.label}: the sparse libraries read the dense matrices row-major, got {layout}")
+        ldb, ldc = layout.leading
+        copies = needs_copy(arows, acols, avals, b, c)
 
-        # If buffers are not on the GPU, copy them
-        needs_copy = any(
-            desc.storage not in (dace.StorageType.GPU_Global, dace.StorageType.CPU_Pinned)
-            for desc in (arows, acols, avals, bdesc, cdesc)
-        )
-
-        dtype = avals.dtype.base_type
-        func = "cusparseSpMM"
+        dtype = avals.desc.dtype.base_type
+        func = f"{d.prefix}SpMM"
         if dtype == dace.float16:
             cdtype = "__half"
             factort = "Half"
@@ -398,7 +323,7 @@ class ExpandCSRMMCuSPARSE(ExpandTransformation):
         else:
             raise ValueError("Unsupported type: " + str(dtype))
 
-        call_prefix = environments.cuSPARSE.handle_setup_code(node)
+        call_prefix = cls.environments[0].handle_setup_code(node)
         call_suffix = ""
 
         # Deal with complex input constants
@@ -412,93 +337,92 @@ class ExpandCSRMMCuSPARSE(ExpandTransformation):
             beta = f"{dtype.ctype}({node.beta})"
 
         # Set pointer mode to host
-        call_prefix += f"""cusparseSetPointerMode(__dace_cusparse_handle, CUSPARSE_POINTER_MODE_HOST);
+        call_prefix += f"""{d.prefix}SetPointerMode({d.handle}, {d.upper}_POINTER_MODE_HOST);
         {dtype.ctype} alpha = {alpha};
         {dtype.ctype} beta = {beta};
         """
-        call_suffix += """cusparseSetPointerMode(__dace_cusparse_handle, CUSPARSE_POINTER_MODE_DEVICE);"""
+        call_suffix += f"""{d.prefix}SetPointerMode({d.handle}, {d.upper}_POINTER_MODE_DEVICE);"""
         alpha = f"({cdtype} *)&alpha"
         beta = f"({cdtype} *)&beta"
 
         # Set up options for code formatting
-        # opt = _get_codegen_gemm_opts(node, state, sdfg, adesc, bdesc, cdesc, alpha, beta, cdtype, func)
-
-        opt = {}
+        opt = {"d": d}
 
         opt["arr_prefix"] = arr_prefix = ""
-        if needs_copy:
+        if copies:
             opt["arr_prefix"] = arr_prefix = "_conn"
 
         opt["func"] = func
 
-        opt["opA"] = "CUSPARSE_OPERATION_NON_TRANSPOSE"
+        opt["opA"] = f"{d.upper}_OPERATION_NON_TRANSPOSE"
 
         if node.transB:
-            opt["opB"] = "CUSPARSE_OPERATION_TRANSPOSE"
+            opt["opB"] = f"{d.upper}_OPERATION_TRANSPOSE"
         else:
-            opt["opB"] = "CUSPARSE_OPERATION_NON_TRANSPOSE"
+            opt["opB"] = f"{d.upper}_OPERATION_NON_TRANSPOSE"
 
-        opt["layout"] = "CUSPARSE_ORDER_ROW"
+        opt["layout"] = f"{d.upper}_ORDER_ROW"
 
-        opt["compute"] = f"CUDA_R_{to_cublas_computetype(dtype)}"
-        opt["handle"] = "__dace_cusparse_handle"
+        opt["compute"] = f"{d.datatype_prefix}_R_{to_cublas_computetype(dtype)}"
+        opt["handle"] = f"{d.handle}"
 
         opt["alpha"] = alpha
         opt["beta"] = beta
 
-        opt["nrows"] = cdesc.shape[0]
-        opt["ncols"] = cdesc.shape[1]
-        opt["ldc"] = opt["ncols"]
+        opt["nrows"] = c.shape[0]
+        opt["ncols"] = c.shape[1]
+        opt["ldc"] = ldc
 
-        opt["brows"] = bdesc.shape[0]
-        opt["bcols"] = bdesc.shape[1]
-        opt["ldb"] = opt["bcols"]
+        opt["brows"] = b.shape[0]
+        opt["bcols"] = b.shape[1]
+        opt["ldb"] = ldb
 
-        opt["arows"] = cdesc.shape[0]
+        opt["arows"] = c.shape[0]
         if node.transB:
-            opt["acols"] = bdesc.shape[1]
+            opt["acols"] = b.shape[1]
         else:
-            opt["acols"] = bdesc.shape[0]
+            opt["acols"] = b.shape[0]
 
         opt["annz"] = avals.shape[0]
 
         call = """
-            cusparseSpMatDescr_t matA;
-            cusparseDnMatDescr_t matB, matC;
+            {d.prefix}SpMatDescr_t matA;
+            {d.prefix}DnMatDescr_t matB, matC;
             void*                dBuffer    = NULL;
             size_t               bufferSize = 0;
-            // Create sparse matrix A in CSR format
-            dace::sparse::CheckCusparseError( cusparseCreateCsr(&matA, {arows}, {acols}, {annz},
-                                                {arr_prefix}_a_rows, {arr_prefix}_a_cols, {arr_prefix}_a_vals,
-                                                CUSPARSE_INDEX_32I, CUSPARSE_INDEX_32I,
-                                                CUSPARSE_INDEX_BASE_ZERO, {compute}) );
+            // Create sparse matrix A in CSR format (the descriptors take ``void *``; the inputs arrive ``const``)
+            {d.check}( {d.prefix}CreateCsr(&matA, {arows}, {acols}, {annz},
+                                                (void *){arr_prefix}_a_rows, (void *){arr_prefix}_a_cols,
+                                                (void *){arr_prefix}_a_vals,
+                                                {d.upper}_INDEX_32I, {d.upper}_INDEX_32I,
+                                                {d.upper}_INDEX_BASE_ZERO, {compute}) );
             // Create dense matrix B
-            dace::sparse::CheckCusparseError( cusparseCreateDnMat(&matB, {brows}, {bcols}, {ldb}, {arr_prefix}_b,
+            {d.check}( {d.prefix}CreateDnMat(&matB, {brows}, {bcols}, {ldb}, (void *){arr_prefix}_b,
                                                 {compute}, {layout}) );
             // Create dense matrix C
-            dace::sparse::CheckCusparseError( cusparseCreateDnMat(&matC, {nrows}, {ncols}, {ldc}, {arr_prefix}_c,
+            {d.check}( {d.prefix}CreateDnMat(&matC, {nrows}, {ncols}, {ldc}, {arr_prefix}_c,
                                                 {compute}, {layout}) );
             // allocate an external buffer if needed
-            dace::sparse::CheckCusparseError( cusparseSpMM_bufferSize(
+            {d.check}( {d.prefix}SpMM_bufferSize(
                                             {handle},
                                             {opA},
                                             {opB},
                                             {alpha}, matA, matB, {beta}, matC, {compute},
-                                            CUSPARSE_SPMM_ALG_DEFAULT, &bufferSize) );
-            cudaMalloc(&dBuffer, bufferSize);
+                                            {d.upper}_SPMM_ALG_DEFAULT, &bufferSize) );
+            gpuMalloc(&dBuffer, bufferSize);
 
             // execute SpMM
-            dace::sparse::CheckCusparseError( cusparseSpMM({handle},
+            {d.check}( {d.prefix}SpMM({handle},
                                             {opA},
                                             {opB},
                                             {alpha}, matA, matB, {beta}, matC, {compute},
-                                            CUSPARSE_SPMM_ALG_DEFAULT, dBuffer) );
+                                            {d.upper}_SPMM_ALG_DEFAULT, dBuffer) );
 
             // destroy matrix/vector descriptors
-            dace::sparse::CheckCusparseError( cusparseDestroySpMat(matA) );
-            dace::sparse::CheckCusparseError( cusparseDestroyDnMat(matB) );
-            dace::sparse::CheckCusparseError( cusparseDestroyDnMat(matC) );
-            cudaFree(dBuffer);
+            {d.check}( {d.prefix}DestroySpMat(matA) );
+            {d.check}( {d.prefix}DestroyDnMat(matB) );
+            {d.check}( {d.prefix}DestroyDnMat(matC) );
+            gpuFree(dBuffer);
         """.format_map(opt)
 
         code = call_prefix + call + call_suffix
@@ -510,62 +434,35 @@ class ExpandCSRMMCuSPARSE(ExpandTransformation):
             language=dace.dtypes.Language.CPP,
         )
 
-        # If buffers are not on the GPU, copy them
-        if needs_copy:
-            nsdfg = dace.SDFG("nested_gemm")
-            copies = [("_a_rows", arows), ("_a_cols", acols), ("_a_vals", avals), ("_b", bdesc), ("_c", cdesc)]
-            for name, desc in copies:
-                if isinstance(desc, dt.View):
-                    dcopy = desc.as_array()
-                else:
-                    dcopy = dc(desc)
-                dcopy.lifetime = dtypes.AllocationLifetime.Scope
-                dcopy_gpu = dc(dcopy)
-                dcopy.transient = False
-                nsdfg.add_datadesc(name, dcopy)
-                dcopy_gpu.transient = True
-                dcopy_gpu.storage = dace.StorageType.GPU_Global
-                nsdfg.add_datadesc(name + "_gpu", dcopy_gpu)
-            nstate = nsdfg.add_state()
-            ar = nstate.add_read("_a_rows")
-            gar = nstate.add_access("_a_rows_gpu")
-            ac = nstate.add_read("_a_cols")
-            gac = nstate.add_access("_a_cols_gpu")
-            av = nstate.add_read("_a_vals")
-            gav = nstate.add_access("_a_vals_gpu")
-            b = nstate.add_read("_b")
-            gb = nstate.add_access("_b_gpu")
-            c = nstate.add_write("_c")
-            gc = nstate.add_access("_c_gpu")
-
-            # Reset code and connectors
-            tasklet.in_connectors = {"_conn" + k: None for k in tasklet.in_connectors}
-            tasklet.out_connectors = {"_conn" + k: None for k in tasklet.out_connectors}
-
-            nstate.add_node(tasklet)
-            nstate.add_nedge(ar, gar, dace.Memlet.from_array("_a_rows", arows))
-            nstate.add_nedge(ac, gac, dace.Memlet.from_array("_a_cols", acols))
-            nstate.add_nedge(av, gav, dace.Memlet.from_array("_a_vals", avals))
-            nstate.add_nedge(b, gb, dace.Memlet.from_array("_b", bdesc))
-
-            nstate.add_edge(gar, None, tasklet, "_conn_a_rows", dace.Memlet.from_array("_a_rows_gpu", arows))
-            nstate.add_edge(gac, None, tasklet, "_conn_a_cols", dace.Memlet.from_array("_a_cols_gpu", arows))
-            nstate.add_edge(gav, None, tasklet, "_conn_a_vals", dace.Memlet.from_array("_a_vals_gpu", arows))
-            nstate.add_edge(gb, None, tasklet, "_conn_b", dace.Memlet.from_array("_b_gpu", bdesc))
-            nstate.add_edge(tasklet, "_conn_c", gc, None, dace.Memlet.from_array("_c_gpu", cdesc))
-            nstate.add_nedge(gc, c, dace.Memlet.from_array("_c", cdesc))
-            if node.beta != 0.0:
-                # cuSPARSE accumulates beta * C in place, so C starts from the input values
-                cin_desc = dc(nsdfg.arrays["_c"])
-                nsdfg.add_datadesc("_cin", cin_desc)
-                gcin = nstate.add_access("_c_gpu")
-                nstate.add_nedge(nstate.add_read("_cin"), gcin, dace.Memlet.from_array("_cin", cin_desc))
-                nstate.add_edge(gcin, None, tasklet, "_conn_cin", dace.Memlet.from_array("_c_gpu", cdesc))
-
-            return nsdfg
-        # End of copy to GPU
+        if copies:
+            return stage_on_device(node, state, sdfg, tasklet)
 
         return tasklet
+
+
+@dace.library.expansion
+class ExpandCSRMMCuSPARSE(ExpandCSRMMGPUSparse):
+    environments = [environments.cusparse.cuSPARSE]
+    dialect = sparse_dialect.CUSPARSE
+
+
+@dace.library.expansion
+class ExpandCSRMMHipSPARSE(ExpandCSRMMGPUSparse):
+    environments = [environments.hipsparse.hipSPARSE]
+    dialect = sparse_dialect.HIPSPARSE
+
+
+@dace.library.expansion
+class ExpandCSRMMBlock(ExpandTransformation):
+    """In-kernel CSRMM by ONE thread block (:mod:`dace.libraries.sparse.block`)."""
+
+    runs_inside_kernel = True
+    environments = [CUDA]
+
+    @staticmethod
+    def expansion(node, state: SDFGState, sdfg: SDFG):
+        node.validate(sdfg, state)
+        return csr_block_sdfg(node, state, sdfg, node.transB)
 
 
 @dace.library.node
@@ -576,8 +473,19 @@ class CSRMM(dace.sdfg.nodes.LibraryNode):
     """
 
     # Global properties
-    implementations = {"pure": ExpandCSRMMPure, "MKL": ExpandCSRMMMKL, "cuSPARSE": ExpandCSRMMCuSPARSE}
-    default_implementation = None
+    implementations = {
+        "pure": ExpandCSRMMPure,
+        "MKL": ExpandCSRMMMKL,
+        "cuSPARSE": ExpandCSRMMCuSPARSE,
+        "hipSPARSE": ExpandCSRMMHipSPARSE,
+        "CUDA (block strided)": ExpandCSRMMBlock,
+    }
+    # The ``sparse`` library has no config-schema entry, so an unset node resolved to nothing and
+    # raised "No implementation or default implementation specified" at codegen. ``pure`` is the
+    # dependency-free CPU lowering (row map over an nnz map).
+    default_implementation = "pure"
+    operand_subsets = "squeeze"
+    matrix_connectors = ("_b", "_c", "_cin")
 
     # Object fields
     transB = properties.Property(dtype=bool, category="Semantics", desc="Whether to transpose B before multiplying")
@@ -587,6 +495,10 @@ class CSRMM(dace.sdfg.nodes.LibraryNode):
         category="Semantics",
         desc="A scalar which will be multiplied with A @ B before adding C",
     )
+
+    def folds_onto_output(self) -> bool:
+        return folds_by_beta(self.beta)
+
     beta = properties.Property(
         allow_none=False,
         default=0,
@@ -599,9 +511,9 @@ class CSRMM(dace.sdfg.nodes.LibraryNode):
             name,
             location=location,
             inputs=(
-                {"_a_rows", "_a_cols", "_a_vals", "_b", "_cin"}
+                OrderedSet(("_a_rows", "_a_cols", "_a_vals", "_b", "_cin"))
                 if beta != 0
-                else {"_a_rows", "_a_cols", "_a_vals", "_b"}
+                else OrderedSet(("_a_rows", "_a_cols", "_a_vals", "_b"))
             ),
             outputs={"_c"},
         )
@@ -610,54 +522,21 @@ class CSRMM(dace.sdfg.nodes.LibraryNode):
         self.beta = beta
 
     def validate(self, sdfg, state):
-        in_edges = state.in_edges(self)
-        if len(in_edges) not in [4, 5]:
+        if len(state.in_edges(self)) not in [4, 5]:
             raise ValueError("Expected 4 or 5 inputs to CSRMM")
-        size4 = None
-        for _, _, _, dst_conn, memlet in state.in_edges(self):
-            if dst_conn == "_a_rows":
-                subset = dc(memlet.subset)
-                subset.squeeze()
-                size0 = subset.size()
-            if dst_conn == "_a_cols":
-                subset = dc(memlet.subset)
-                subset.squeeze()
-                size1 = subset.size()
-            if dst_conn == "_a_vals":
-                subset = dc(memlet.subset)
-                subset.squeeze()
-                size2 = subset.size()
-            if dst_conn == "_b":
-                subset = dc(memlet.subset)
-                subset.squeeze()
-                size3 = subset.size()
-            if dst_conn == "_cin":
-                subset = dc(memlet.subset)
-                subset.squeeze()
-                size4 = subset.size()
+        size_a_rowptr, _, _, size_b, size_out_c = (operand(self, state, sdfg, conn).shape for conn in CONNECTORS)
+        size_in_c = operand(self, state, sdfg, "_cin").shape if "_cin" in self.in_connectors else None
 
-        out_edges = state.out_edges(self)
-        if len(out_edges) != 1:
+        if len([e for e in state.out_edges(self) if not e.data.is_empty()]) != 1:  # ordering edges carry no operand
             raise ValueError("Expected exactly one output from matrix-matrix product")
-        out_memlet = out_edges[0].data
-        # Function is symmetric, edge order does not matter
-        if len(size3) != 2:
+        if len(size_b) != 2:
             raise ValueError("matrix-matrix product only supported on matrices")
 
-        A_rows = size0[0] - 1
-        if self.transB:
-            B_cols = size3[0]
-        else:
-            B_cols = size3[1]
-
-        # if size0[1] != size1[0]:
-        #     raise ValueError("Inputs to matrix-matrix product " "must agree in the k-dimension")
-        out_subset = dc(out_memlet.subset)
-        out_subset.squeeze()
-        size5 = out_subset.size()
-        if size4 is not None and size4 != size5:
+        A_rows = size_a_rowptr[0] - 1
+        B_cols = size_b[0] if self.transB else size_b[1]
+        if size_in_c is not None and size_in_c != size_out_c:
             raise ValueError("Input C matrix must match output matrix.")
-        if len(size5) != 2:
+        if len(size_out_c) != 2:
             raise ValueError("matrix-matrix product only supported on matrices")
-        if len(size5) == 2 and list(size5) != [A_rows, B_cols]:
+        if list(size_out_c) != [A_rows, B_cols]:
             raise ValueError("Output to matrix-matrix product must agree in the m and n dimensions")

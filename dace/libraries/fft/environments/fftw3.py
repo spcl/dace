@@ -54,7 +54,6 @@ def threaded(double: bool) -> bool:
 class FFTW3:
     cmake_minimum_version = "3.6"
     cmake_packages: list[str] = []
-    cmake_includes: list[str] = []
     cmake_libraries: list[str] = []
     cmake_variables: dict[str, str] = {}
     cmake_compile_flags: list[str] = []
@@ -67,6 +66,12 @@ class FFTW3:
     init_code = ""
     finalize_code = ""
     dependencies = [FFTPlans]
+
+    @staticmethod
+    def cmake_includes() -> list[str]:
+        """``$FFTW_ROOT/include`` when set: a CPF unit compiles against it without CMake."""
+        root = os.environ.get("FFTW_ROOT")
+        return [os.path.join(root, "include")] if root else []
 
     @staticmethod
     def is_installed():

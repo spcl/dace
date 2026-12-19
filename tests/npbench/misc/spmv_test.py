@@ -1,4 +1,4 @@
-# Copyright 2019-2022 ETH Zurich and the DaCe authors. All rights reserved.
+# Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
 # Original application code: NPBench - https://github.com/spcl/npbench
 import argparse
 
@@ -7,7 +7,6 @@ import pytest
 
 import dace as dc
 import dace.dtypes
-from dace.codegen import common
 from dace.transformation.auto.auto_optimize import auto_optimize
 
 M, N, nnz = (dc.symbol(s, dtype=dc.int64) for s in ("M", "N", "nnz"))
@@ -88,10 +87,6 @@ def test_cpu():
 
 
 @pytest.mark.gpu
-@pytest.mark.skipif(
-    common.get_gpu_backend() == "hip",
-    reason="Dynamic memory allocation inside GPU kernels is not supported on AMD/HIP",
-)
 def test_gpu():
     run_spmv(dace.dtypes.DeviceType.GPU)
 

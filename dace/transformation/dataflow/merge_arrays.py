@@ -241,10 +241,6 @@ class MergeSourceSinkArrays(transformation.SingleStateTransformation):
         #   o  o
         return [utils.node_path_graph(cls.array1)]
 
-        g = OrderedDiGraph()
-        g.add_node(MergeSourceSinkArrays._array1)
-        return [g]
-
     def can_be_applied(self, graph, expr_index, sdfg, permissive=False):
         arr1 = self.array1
 

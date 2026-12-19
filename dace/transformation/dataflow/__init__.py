@@ -12,6 +12,7 @@ from .map_fusion_vertical import MapFusionVertical
 from .map_fusion_horizontal import MapFusionHorizontal
 from .map_fusion import MapFusion
 from .map_fission import MapFission
+from .nested_map_fission import NestedMapFission
 from .map_unroll import MapUnroll
 from .trivial_map_elimination import TrivialMapElimination
 from .otf_map_fusion import OTFMapFusion
@@ -52,9 +53,11 @@ from .redundant_array_copying import (
 )
 from .merge_arrays import InMergeArrays, OutMergeArrays, MergeSourceSinkArrays
 from .prune_connectors import PruneConnectors, PruneSymbols
+from .fuse_identical_connectors import FuseIdenticalConnectors
 from .wcr_conversion import AugAssignToWCR, WCRToAugAssign
 from .tasklet_fusion import TaskletFusion
 from .trivial_tasklet_elimination import TrivialTaskletElimination
+from .distribute_tasklet_into_map import DistributeTaskletIntoMap
 
 # Device-related
 from .copy_to_device import CopyToDevice
@@ -65,7 +68,6 @@ from .warp_tiling import WarpTiling
 
 # Algorithmic
 from .matrix_product_transpose import MatrixProductTranspose
-from .lift_einsum import LiftEinsum
 
 # Distributions
 from .map_distribution import ElementWiseArrayOperation, ElementWiseArrayOperation2D, RedundantComm2D

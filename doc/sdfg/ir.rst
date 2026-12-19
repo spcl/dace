@@ -94,7 +94,7 @@ use their contents.
 
 Tasklets can be written in any language, as long as the code generator supports it. The recommended language is always
 Python (even if the source language is different), which allows the limited analysis (e.g., operation count). Other
-supported languages are C++, MLIR, SystemVerilog, and others (see :class:`~dace.dtypes.Language`).
+supported languages are C++, SystemVerilog, and others (see :class:`~dace.dtypes.Language`).
 
 **Nested SDFG**: Nodes that contain an entire SDFG in a state. Such nodes are useful when control flow is necessary in
 parallel regions. For example, when there is a loop inside a map, or when two separate components need to each run its
@@ -307,7 +307,7 @@ dimensions:
 .. _division-modulo:
 
 Integer Division and Modulo Semantics
-~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
 
 Programming languages disagree on how integer division rounds when operands have opposite signs.
 C/C++ and Fortran's ``/`` and ``MOD`` truncate the quotient toward zero. Python, NumPy, and Fortran's
@@ -395,6 +395,15 @@ Within the SDFG IR, each function and operator spelling has a fixed meaning:
      - floored modulo (Fortran ``MODULO``)
      - ``sympy.Mod``
      - ``ftn_modulo(a, b)``
+   * - ``a // b``, ``int_floor(a, b)``
+     - truncating division
+     - ``//`` in a symbolic string: a memlet subset, a map range, an inter-state edge
+     - ``a / b``
+   * - ``py_floor(a, b)``
+     - floored division
+     - ``//`` in tasklet code and the Python frontend, ``SymExpr // x``, sympy ``floor(a / b)``; it becomes
+       ``int_floor`` when ``a`` is provably nonnegative and ``b`` positive
+     - ``a / b`` where the facts at the code prove that, else ``py_floor(a, b)``
 
 Tasklet code does not inherit the semantics of the language it is written in. A tasklet created with
 :func:`~dace.sdfg.state.SDFGState.add_tasklet` whose Python code reads ``b = a % 3`` computes C's modulo (call
@@ -402,6 +411,10 @@ Tasklet code does not inherit the semantics of the language it is written in. A 
 Python frontend preserves Python and NumPy semantics across tasklets and symbolic expressions by rewriting ``%`` to
 ``PyMod`` and ``//`` to ``py_floor``. Other frontends emit the function matching their source language (e.g., Fortran
 passes integer ``/`` through and emits ``FtnMod`` for ``MOD`` and ``FtnModulo`` for ``MODULO``).
+
+Python tasklet code is translated to C++, so it can only use constructs that have a C++ counterpart. Formatted string
+literals (f-strings such as ``f"{a:.2f}"``) are not supported in Python tasklets, including inside ``print``: the
+generated code does not compile.
 
 In the symbolic engine, ``%`` and ``FtnMod`` parse to :class:`~dace.symbolic.CMod`, ``PyMod`` and ``FtnModulo`` to
 SymPy's ``Mod``, and ``//`` to :class:`~dace.symbolic.py_floor` (floored), in every IR string: memlets, inter-state

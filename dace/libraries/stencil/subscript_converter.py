@@ -2,9 +2,6 @@
 import ast
 from collections import defaultdict
 
-Index = type(None)
-ExtSlice = type(None)
-
 
 class SubscriptConverter(ast.NodeTransformer):
     """
@@ -67,16 +64,8 @@ class SubscriptConverter(ast.NodeTransformer):
 
         varname = node.value.id
 
-        # This can be a bunch of different things, varying between Python 3.8
-        # and Python 3.9, so try hard to unpack it into an index we can use.
-        index_tuple = node.slice
-        if isinstance(index_tuple, (ast.Subscript, Index)):
-            index_tuple = index_tuple.value
-        if isinstance(index_tuple, ast.Constant):
-            index_tuple = (index_tuple,)
-        if isinstance(index_tuple, ast.Tuple):
-            index_tuple = index_tuple.elts
-        index_tuple = tuple(ast.literal_eval(t) for t in index_tuple)
+        indices = node.slice.elts if isinstance(node.slice, ast.Tuple) else [node.slice]
+        index_tuple = tuple(ast.literal_eval(index) for index in indices)
 
         index_str = self.convert(varname, index_tuple)
 

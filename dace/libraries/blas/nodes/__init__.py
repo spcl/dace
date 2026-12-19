@@ -13,3 +13,4 @@ from .scal import Scal
 from .symv import Symv
 from .symm import Symm
 from .syrk import Syrk
+from .syr2k import Syr2k

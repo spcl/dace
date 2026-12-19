@@ -1,5 +1,6 @@
 # Copyright 2019-2025 ETH Zurich and the DaCe authors. All rights reserved.
 import copy
+from typing import TYPE_CHECKING
 
 # DaCe imports
 import dace
@@ -10,6 +11,9 @@ from dace.autodiff.base_abc import AutoDiffException
 from dace.sdfg import SDFG, SDFGState, nodes
 from dace.sdfg import state as dstate
 from dace.sdfg.state import LoopRegion
+
+if TYPE_CHECKING:
+    from dace.autodiff.backward_pass_generator import BackwardPassGenerator
 
 
 def resolve_overwrite_with_recomputation(

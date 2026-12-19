@@ -1,0 +1,257 @@
+# Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+"""The thread-private lowering of a CPU :class:`~dace.libraries.standard.nodes.scatter_reduce.ScatterReduce` body.
+
+The body is a parallel CPU map folding into a scatter target with a WCR. Each thread of one OpenMP team folds into a
+copy of its own, then commits it with one atomic per element::
+
+    CPU_Persistent map (one team, ``#pragma omp parallel``) over the body, nested:
+        Sequential map: copy[:] = identity      # the copy is local to the nested body: one per thread
+        CPU_Multicore map (``#pragma omp for``): copy[...] (op)= v
+        Sequential map: A[:] (op)= copy[:]      # one atomic per element and thread
+
+The team is opened the way :mod:`~dace.transformation.passes.cpu_specialization.hoist_parallel_region` opens it, so the
+map keeps its iteration distribution.
+"""
+
+import copy
+
+from dace import SDFG, Memlet, dtypes, subsets, symbolic
+from dace.frontend import operations
+from dace.sdfg import nodes
+from dace.sdfg.state import SDFGState
+from dace.transformation.interstate.move_loop_into_map import wrap_code_node_in_unit_map
+from dace.transformation.passes.analysis import block_private_scatter as bps
+from dace.transformation.passes.analysis.scatter_privatization import same_layout
+from dace.transformation.passes.analysis.scatter_reductions import data_dependent_scatter_wcr_edge
+from dace.transformation.passes.gpu_specialization.scatter_reduce_lowering import element_subset, written_tree
+
+#: The schedules of the parallel CPU map of a scatter body.
+CPU_PARALLEL = (dtypes.ScheduleType.CPU_Multicore, dtypes.ScheduleType.Default)
+
+
+def find_parallel_map(body: SDFG) -> tuple[SDFGState, nodes.MapEntry]:
+    """The one top-level parallel CPU map of ``body`` and its state."""
+    found = [
+        (state, node)
+        for state in body.states()
+        for node in state.nodes()
+        if isinstance(node, nodes.MapEntry) and state.entry_node(node) is None and node.map.schedule in CPU_PARALLEL
+    ]
+    if len(found) != 1:
+        raise ValueError(f"A CPU scatter body holds one top-level parallel map, not {len(found)}")
+    return found[0]
+
+
+def sequential_walk(state: SDFGState, label: str, total) -> tuple[nodes.MapEntry, nodes.MapExit, str]:
+    """A sequential map over the ``total`` elements of a copy, and its parameter."""
+    param = f"{label}_k"
+    entry, exit_node = state.add_map(label, {param: f"0:{total}"}, schedule=dtypes.ScheduleType.Sequential)
+    return entry, exit_node, param
+
+
+def inner_tree(sdfg: SDFG, edge) -> list:
+    """The memlet path of ``edge``, a WCR write inside a nested SDFG, to the sink of its connector."""
+    state = next(st for st in sdfg.states() if edge in st.edges())
+    return list(state.memlet_path(edge))
+
+
+def fold_wcr(state: SDFGState, edge) -> str:
+    """The WCR the writes behind the map exit edge ``edge`` fold with: on their memlets, or inside the nested SDFG
+    that scatters (its outer edges are plain)."""
+    for written in written_tree(state, edge):
+        if written.data.wcr is not None:
+            return written.data.wcr
+        if isinstance(written.src, nodes.NestedSDFG):
+            inner = data_dependent_scatter_wcr_edge(written.src, written.src_conn)
+            if inner is not None:
+                return inner.data.wcr
+    raise ValueError(f"No write of {edge.data.data} folds with a WCR")
+
+
+def span_element(k: str, desc, lo) -> subsets.Range:
+    """The element the flat index ``k`` names in the rows of ``desc`` from row ``lo`` on."""
+    index = element_subset(k, desc, [])
+    first = index[0][0] + symbolic.pystr_to_symbolic(str(lo))
+    return subsets.Range([(first, first, 1), *index.ranges[1:]])
+
+
+def all_rows(memlet: Memlet, desc) -> bool:
+    """Whether ``memlet`` spans every row of ``desc``."""
+    first, last, unused_step = memlet.subset[0]
+    return symbolic.equal(first, 0) is True and symbolic.equal(last, desc.shape[0] - 1) is True
+
+
+def span_rows(memlet: Memlet, desc, lo, count) -> None:
+    """Narrow ``memlet``, if it spans every row of ``desc``, to the ``count`` rows from ``lo``."""
+    if all_rows(memlet, desc):
+        memlet.subset[0] = (lo, lo + count - 1, memlet.subset[0][2])
+
+
+def rename_nested(node: nodes.NestedSDFG, suffix: str) -> None:
+    """Give ``node`` and every nested SDFG below it a unique name of their own, as a copy that changes them needs: the
+    generated code names a nested SDFG's function by it."""
+    if node.unique_name:
+        node.unique_name += suffix
+    for inner, unused_parent in node.sdfg.all_nodes_recursive():
+        if isinstance(inner, nodes.NestedSDFG) and inner.unique_name:
+            inner.unique_name += suffix
+
+
+def retype_nested(node: nodes.NestedSDFG, conn: str, private, desc, rows: tuple[str, str]) -> None:
+    """Give the array of ``node`` behind ``conn``, which held all rows of ``desc``, the rows of ``private`` instead,
+    in every SDFG nested below that passes it on."""
+    inner = node.sdfg
+    inner_desc = copy.deepcopy(private)
+    inner_desc.transient = False
+    inner.arrays[conn] = inner_desc
+    for symbol in rows:
+        if symbol not in inner.symbols:
+            inner.add_symbol(symbol, private.shape[0].dtype if symbolic.issymbolic(private.shape[0]) else dtypes.int64)
+        node.symbol_mapping[symbol] = symbol
+    lo, count = (symbolic.pystr_to_symbolic(r) for r in rows)
+    for state in inner.states():
+        for edge in state.edges():
+            if edge.data.data != conn:
+                continue
+            span_rows(edge.data, desc, lo, count)
+            if isinstance(edge.src, nodes.NestedSDFG) and edge.src_conn is not None:
+                retype_nested(edge.src, edge.src_conn, private, desc, rows)
+            if isinstance(edge.dst, nodes.NestedSDFG) and edge.dst_conn is not None:
+                retype_nested(edge.dst, edge.dst_conn, private, desc, rows)
+
+
+def lower_target(state: SDFGState, entry: nodes.MapEntry, name: str, rows: tuple[str, str] | None = None) -> None:
+    """Fold the writes of the map ``entry`` to ``name`` into a copy local to the body, committed after the map. With
+    ``rows``, the symbols ``(lo, n)`` of the rows the thread writes, the copy holds only those ``n`` rows from ``lo``."""
+    sdfg = state.sdfg
+    desc = sdfg.arrays[name]
+    exit_node = state.exit_node(entry)
+    writes = [e for e in state.out_edges(exit_node) if e.data.data == name]
+    commit_wcr = fold_wcr(state, writes[0])
+    redtype = operations.detect_reduction_type(commit_wcr)
+    if rows is None:
+        lo, shape, offset, total = 0, desc.shape, None, desc.total_size
+    else:
+        lo, count = (symbolic.pystr_to_symbolic(r) for r in rows)
+        # The copy keeps the array's row indices: its offset moves row lo to its start
+        shape = [count, *desc.shape[1:]]
+        offset = [-lo, *[0] * (len(desc.shape) - 1)]
+        total = count * desc.strides[0]
+    private = sdfg.add_array(
+        f"{name}_{'thread' if rows is None else 'range'}_private",
+        shape,
+        desc.dtype,
+        strides=desc.strides,
+        offset=offset,
+        total_size=total,
+        storage=dtypes.StorageType.CPU_Heap,
+        transient=True,
+        find_new_name=True,
+    )[0]
+
+    # The thread fills its copy with the identity before its share of the map
+    init, init_exit, k = sequential_walk(state, f"{private}_init", total)
+    identity = bps.identity_literal(desc.dtype, redtype)
+    fill = state.add_tasklet(f"{private}_identity", {}, {"__out"}, f"__out = {identity};", language=dtypes.Language.CPP)
+    initialized = state.add_access(private)
+    state.add_nedge(init, fill, Memlet())
+    state.add_memlet_path(
+        fill, init_exit, initialized, src_conn="__out", memlet=Memlet(data=private, subset=span_element(k, desc, lo))
+    )
+    state.add_nedge(initialized, entry, Memlet())
+
+    # The map's own writes fold into the copy, which no other thread touches
+    folded = state.add_access(private)
+    targets = []
+    for edge in writes:
+        for written in written_tree(state, edge):
+            written.data.data = private
+            written.data.wcr_nonatomic = True
+            # A nest whose array is laid out as the target, whatever rows its memlet names, holds the copy's rows
+            # instead (its descriptor must match the copy's); one with an array of its own keeps it
+            whole = (
+                rows is not None
+                and isinstance(written.src, nodes.NestedSDFG)
+                and same_layout(written.src.sdfg.arrays[written.src_conn], desc)
+            )
+            if rows is not None:
+                span_rows(written.data, desc, lo, shape[0])
+            # A nested scatter folds inside: its own WCR lands on the copy too
+            if isinstance(written.src, nodes.NestedSDFG):
+                inner = data_dependent_scatter_wcr_edge(written.src, written.src_conn)
+                if inner is not None:
+                    for inner_edge in inner_tree(written.src.sdfg, inner):
+                        inner_edge.data.wcr_nonatomic = True
+                if whole:
+                    rename_nested(written.src, "_range")
+                    retype_nested(written.src, written.src_conn, sdfg.arrays[private], desc, rows)
+        state.add_edge(edge.src, edge.src_conn, folded, None, edge.data)
+        targets.append(edge.dst)
+        state.remove_edge(edge)
+
+    # One atomic per element commits it
+    commit, commit_exit, k = sequential_walk(state, f"{private}_commit", total)
+    move = state.add_tasklet(f"{private}_commit_move", {"__inp"}, {"__out"}, "__out = __inp")
+    state.add_memlet_path(
+        folded, commit, move, dst_conn="__inp", memlet=Memlet(data=private, subset=span_element(k, desc, lo))
+    )
+    state.add_memlet_path(
+        move,
+        commit_exit,
+        targets[0],
+        src_conn="__out",
+        memlet=Memlet(data=name, subset=span_element(k, desc, lo), wcr=commit_wcr),
+    )
+    for target in targets:
+        if target is not targets[0] and not state.degree(target):
+            state.remove_node(target)
+
+
+def privatize_threads(body: SDFG, targets: list[str], inputs: set[str], outputs: set[str]) -> SDFG:
+    """``body`` with each of ``targets`` folded into a copy per thread of one OpenMP team, nested in a unit
+    ``CPU_Persistent`` map; ``inputs`` and ``outputs`` are the arrays of the node holding ``body``."""
+    inner = copy.deepcopy(body)
+    state, entry = find_parallel_map(inner)
+    entry.map.schedule = dtypes.ScheduleType.CPU_Multicore
+    # The folds into the copy are plain read-modify-writes: two lanes of one vector may hit one element
+    entry.map.omp_simd = False
+    for name in targets:
+        lower_target(state, entry, name)
+    return in_team(body.name, inner, entry, inputs, outputs)
+
+
+def in_team(label: str, inner: SDFG, entry: nodes.MapEntry, inputs: set[str], outputs: set[str]) -> SDFG:
+    """``inner``, whose parallel map is ``entry``, nested in a unit ``CPU_Persistent`` map that opens one OpenMP team
+    where the map's own region did; ``inputs`` and ``outputs`` are the arrays of the node holding it."""
+    outer = SDFG(f"{label}_team")
+    # The team declares what the body assumes of the symbols it maps, so the nesting proves those facts
+    repo = inner.symbol_repo
+    mapped = sorted(inner.free_symbols)
+    for name in mapped:
+        if name in inner.symbols:
+            scale = symbolic.Scale.SMALL if name in repo.small else symbolic.Scale.DEFAULT
+            predicates = repo.params.predicates.get(name, frozenset())
+            outer.add_symbol(name, inner.symbols[name], predicates=predicates, scale=scale)
+    for relation in repo.params.relations:
+        if symbolic.relation_names(relation) <= set(outer.symbols):
+            outer.add_symbol_relation(relation)
+    for name in sorted(set(inputs) | set(outputs)):
+        outer.add_datadesc(name, copy.deepcopy(inner.arrays[name]))
+    team_state = outer.add_state(f"{label}_team", is_start_block=True)
+    nested = team_state.add_nested_sdfg(
+        inner,
+        dict.fromkeys(sorted(inputs)),
+        dict.fromkeys(sorted(outputs)),
+        symbol_mapping={symbol: symbol for symbol in mapped},
+    )
+    for name in sorted(inputs):
+        team_state.add_edge(team_state.add_read(name), None, nested, name, Memlet.from_array(name, outer.arrays[name]))
+    for name in sorted(outputs):
+        team_state.add_edge(nested, name, team_state.add_write(name), None, Memlet.from_array(name, outer.arrays[name]))
+    team = wrap_code_node_in_unit_map(team_state, nested, dtypes.ScheduleType.CPU_Persistent, "_team")[0]
+    # The team opens where the map's own region did, on as many threads
+    team.map.omp_parallel_if = entry.map.omp_parallel_if
+    team.map.omp_num_threads = entry.map.omp_num_threads
+    entry.map.omp_parallel_if = None
+    entry.map.omp_num_threads = 0
+    return outer

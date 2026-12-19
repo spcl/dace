@@ -91,7 +91,8 @@ def test_gpu_nsdfg_extra_args_match_deduplicated_signature():
     defs = re.findall(r"DACE_DFI void (ident\w*)\(([^)]*)\)\s*\{", cuda_code)
     assert len(defs) == 1, "identical nested SDFGs should be generated once"
     name, params = defs[0]
-    calls = re.findall(rf"\b{name}\(([^;]*)\);", cuda_code)
+    # Calls only: a definition whose first statement ends in ``);`` would match too
+    calls = re.findall(rf"(?<!void )\b{name}\(([^;{{]*)\);", cuda_code)
     assert len(calls) == 2
     for call in calls:
         assert len(_split_args(call)) == len(_split_args(params)), (params, call)

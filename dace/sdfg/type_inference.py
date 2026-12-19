@@ -18,21 +18,39 @@ import dace.frontend.python.astutils
 from dace import data, dtypes, symbolic
 from dace.symbolic import MODULO_FUNCTIONS, SymExpr, symbol, symstr
 
+
+def magnitude_type(arg_types: list[dtypes.typeclass]) -> dtypes.typeclass:
+    """``abs`` of a complex operand is its real magnitude; any other operand keeps its type."""
+    from dace.frontend.python.replacements.utils import complex_to_scalar  # Avoid import loop
+
+    return complex_to_scalar(arg_types[0])
+
+
 # Additional function names that can be used to infer types
 KNOWN_FUNCTIONS: dict[str, Callable[[list[dtypes.typeclass]], dtypes.typeclass]] = {
-    "abs": lambda arg_types: arg_types[0],
+    "abs": magnitude_type,
+    # sympy's spellings, which an interstate assignment printed from a symbolic expression carries
+    "Abs": magnitude_type,
+    "Min": lambda arg_types: dtypes.result_type_of(arg_types[0], *arg_types),
+    "Max": lambda arg_types: dtypes.result_type_of(arg_types[0], *arg_types),
     "log": lambda arg_types: arg_types[0],
     "min": lambda arg_types: dtypes.result_type_of(arg_types[0], *arg_types),
     "max": lambda arg_types: dtypes.result_type_of(arg_types[0], *arg_types),
     "round": lambda arg_types: dtypes.typeclass(int),
+    "ROUND": lambda arg_types: dtypes.typeclass(int),
     **{name: lambda arg_types: dtypes.result_type_of(arg_types[0], *arg_types) for name in MODULO_FUNCTIONS},
     # Symbolic functions (as they appear in subsets and range bounds), typed like their C++ runtime counterparts
-    "Abs": lambda arg_types: arg_types[0],
-    "Min": lambda arg_types: dtypes.result_type_of(arg_types[0], *arg_types),
-    "Max": lambda arg_types: dtypes.result_type_of(arg_types[0], *arg_types),
     "int_floor": lambda arg_types: dtypes.result_type_of(arg_types[0], *arg_types),
     "py_floor": lambda arg_types: dtypes.result_type_of(arg_types[0], *arg_types),
     "int_ceil": lambda arg_types: dtypes.result_type_of(arg_types[0], *arg_types),
+    "PyMod": lambda arg_types: dtypes.result_type_of(arg_types[0], *arg_types),
+    "CMod": lambda arg_types: dtypes.result_type_of(arg_types[0], *arg_types),
+    "PyFloor": lambda arg_types: dtypes.result_type_of(arg_types[0], *arg_types),
+    # The Python printer's lowercase spellings of the modulo pair (a ``CMod`` prints as ``c_mod(...)``)
+    "py_mod": lambda arg_types: dtypes.result_type_of(arg_types[0], *arg_types),
+    "c_mod": lambda arg_types: dtypes.result_type_of(arg_types[0], *arg_types),
+    # ``dace::math::ipow(T a, unsigned b)`` returns T
+    "ipow": lambda arg_types: arg_types[0],
 }
 
 _cmpops = {
@@ -60,6 +78,9 @@ _py2c_reserved = {
     "nan": "NAN",
 }
 
+#: The Python value each reserved name spells; ``None`` has no type.
+_py2c_reserved_values = {"True": True, "False": False, "inf": float("inf"), "nan": float("nan")}
+
 _py2c_typeconversion = {
     "uint": dace.dtypes.typeclass(np.uint32),
     "int": dace.dtypes.typeclass(int),
@@ -86,8 +107,6 @@ def infer_types(code, symbols=None):
     elif isinstance(code, symbol):
         if code.name in symbols:
             inferred_symbols[code.name] = symbols[code.name]
-        else:
-            inferred_symbols[code.name] = code.dtype
     elif isinstance(code, sympy.Basic) or isinstance(code, SymExpr):
         _dispatch(ast.parse(symstr(code)), symbols, inferred_symbols)
     elif isinstance(code, list):
@@ -114,9 +133,7 @@ def infer_expr_type(code, symbols=None):
     if isinstance(code, (str, float, int, complex)):
         parsed_ast = ast.parse(str(code))
     elif isinstance(code, symbol):
-        if code.name in symbols:
-            return symbols[code.name]
-        return code.dtype
+        return symbols.get(code.name)
     elif isinstance(code, symbolic.TypedConstant):
         return code.dtype
     elif isinstance(code, ast.expr):
@@ -126,7 +143,7 @@ def infer_expr_type(code, symbols=None):
         if has_typed_constant:
             parsed_ast = ast.parse(symstr(code))
         else:
-            parsed_ast = ast.parse(sympy.printing.pycode(code, allow_unknown_functions=True))
+            parsed_ast = ast.parse(symstr(code, cpp_mode=False))
     elif isinstance(code, SymExpr):
         has_typed_constant = any(
             isinstance(node, symbolic.TypedConstant) for node in sympy.preorder_traversal(code.expr)
@@ -134,7 +151,7 @@ def infer_expr_type(code, symbols=None):
         if has_typed_constant:
             parsed_ast = ast.parse(symstr(code.expr))
         else:
-            parsed_ast = ast.parse(sympy.printing.pycode(code.expr, allow_unknown_functions=True))
+            parsed_ast = ast.parse(symstr(code.expr, cpp_mode=False))
     else:
         raise TypeError(f"Cannot convert type {type(code)} to a Python AST.")
 
@@ -171,9 +188,10 @@ def _range_bound_type(bound, symbols) -> dtypes.typeclass:
             if isinstance(expr, sympy.Integer):
                 return literal_types[expr]
             if literal_types:
-                return infer_expr_type(
-                    expr.xreplace({a: symbolic.TypedConstant(a, t) for a, t in literal_types.items()}), symbols
-                )
+                # Unevaluated: rebuilding ``int_floor(x, 512)`` over a typed ``512`` hangs sympy's ``cancel``
+                with sympy.evaluate(False):
+                    typed = expr.xreplace({a: symbolic.TypedConstant(a, t) for a, t in literal_types.items()})
+                return infer_expr_type(typed, symbols)
     return infer_expr_type(bound, symbols)
 
 
@@ -316,10 +334,8 @@ def _generic_FunctionDef(t, symbols, inferred_symbols):
         _dispatch(deco, symbols, inferred_symbols)
 
     if getattr(t, "returns", False):
-        if isinstance(t.returns, ast.NameConstant):
-            if t.returns.value is not None:
-                _dispatch(t.returns, symbols, inferred_symbols)
-        else:
+        # A ``-> None`` annotation has no type to infer.
+        if not (isinstance(t.returns, ast.Constant) and t.returns.value is None):
             _dispatch(t.returns, symbols, inferred_symbols)
 
     _dispatch(t.args, symbols, inferred_symbols)
@@ -386,25 +402,31 @@ def _Str(t, symbols, inferred_symbols):
     return dtypes.pointer(dtypes.int8)
 
 
+def _is_str_constant(node: ast.AST) -> bool:
+    # ``ast.Str`` was removed in Python 3.14; it matched a string ``ast.Constant``.
+    return isinstance(node, ast.Constant) and isinstance(node.value, str)
+
+
 def _FormattedValue(t, symbols, inferred_symbols):
     # FormattedValue(expr value, int? conversion, expr? format_spec)
     _dispatch(t.value, symbols, inferred_symbols)
 
     if t.format_spec is not None:
-        if not isinstance(t.format_spec, ast.Str):
+        if not _is_str_constant(t.format_spec):
             _dispatch(t.format_spec, symbols, inferred_symbols)
 
 
 def _JoinedStr(t, symbols, inferred_symbols):
     for value in t.values:
-        if not isinstance(value, ast.Str):
+        if not _is_str_constant(value):
             _dispatch(value, symbols, inferred_symbols)
     return dtypes.pointer(dtypes.int8)
 
 
 def _Name(t, symbols, inferred_symbols):
     if t.id in _py2c_reserved:
-        return dtypes.typeclass(np.result_type(t.id))
+        value = _py2c_reserved_values.get(t.id)
+        return None if value is None else dtypes.typeclass(type(value))
     else:
         # check if this name is a python type, it is in defined_symbols or in local symbols.
         # If yes, take the type
@@ -412,8 +434,9 @@ def _Name(t, symbols, inferred_symbols):
 
         # if this is a statement generated from a tasklet with a dynamic memlet, it could have a leading * (pointer)
         t_id = t.id.removeprefix("*")
-        # Code generation also replaces subscripts of connectors with names of the form "a[i]"
-        subscripted = t_id.endswith("]") and t_id.split("[", 1)[0] in symbols
+        # Code generation also replaces subscripts of connectors with names of the form "a[i]"; an access typed by its
+        # own text (an inlined connector) is looked up whole
+        subscripted = t_id.endswith("]") and t_id not in symbols and t_id.split("[", 1)[0] in symbols
         if subscripted:
             t_id = t_id.split("[", 1)[0]
         if t_id.strip("()") in _py2c_typeconversion and not subscripted:
@@ -424,7 +447,7 @@ def _Name(t, symbols, inferred_symbols):
             if isinstance(inferred_type, np.dtype):
                 inferred_type = dtypes.typeclass(inferred_type.type)
             elif isinstance(inferred_type, symbolic.symbol):
-                inferred_type = inferred_type.dtype
+                inferred_type = inferred_type.declaration.dtype
             elif isinstance(inferred_type, data.Data):
                 inferred_type = inferred_type.dtype
             if subscripted and isinstance(inferred_type, dtypes.pointer):
@@ -448,9 +471,9 @@ def _Constant(t, symbols, inferred_symbols):
 
 
 def _Num(t, symbols, inferred_symbols):
-    # get the minimum between the minimum type needed to represent this number and the corresponding default data types
-    # e.g., if num=1, then it will be represented by using the default integer type (int32 if C data types are used)
-    return dtypes.result_type_of(dtypes.typeclass(type(t.n)), dtypes.typeclass(np.min_scalar_type(t.n).name))
+    # ``ast.Num`` was removed in Python 3.14; treat like an ``ast.Constant``.
+    value = getattr(t, "value", getattr(t, "n", None))
+    return dtypes.result_type_of(dtypes.typeclass(type(value)), dtypes.typeclass(np.min_scalar_type(value).name))
 
 
 def _IfExp(t, symbols, inferred_symbols):
@@ -542,7 +565,14 @@ def _infer_dtype(t: ast.Name | ast.Attribute):
     if isinstance(dtype, np.dtype):
         return dtypes.typeclass(dtype.type)
 
-    return None
+    # C / numpy dtype aliases that are not attributes of ``dtypes`` (``double``,
+    # ``single``, ``short``, ...) still name a concrete type. ``typeclass`` resolves
+    # them and raises for a non-dtype name (a math function like ``sqrt``), so a
+    # cast call ``double(N)`` types as its target rather than falling to ``None``.
+    try:
+        return dtypes.typeclass(dtype_str)
+    except (ValueError, KeyError, TypeError):
+        return None
 
 
 def _Attribute(t, symbols, inferred_symbols):

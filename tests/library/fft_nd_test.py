@@ -42,6 +42,37 @@ def test_pure_fftn_inplace():
 # Symbolic dimensions -- the shape is only known at call time.
 
 
+@pytest.mark.parametrize("in_loop", [False, True])
+def test_pure_factor_symbol_only_in_the_factor(in_loop):
+    """A symbol that only the normalization factor names -- an SDFG symbol, or the iterator of the loop around the
+    node -- still reaches the expansion, which declares it."""
+    from dace.sdfg.state import LoopRegion
+
+    shape = (6, 5)
+    sdfg = dace.SDFG(f"factor_symbol_fftn_{int(in_loop)}")
+    sdfg.add_symbol("K", dace.int64)
+    sdfg.add_array("x", shape, dace.complex128)
+    sdfg.add_array("y", shape, dace.complex128)
+    if in_loop:
+        loop = LoopRegion("passes", "it < 3", "it", "it = 2", "it = it + 1")
+        sdfg.add_node(loop, is_start_block=True)
+        state = loop.add_state("fft", is_start_block=True)
+    else:
+        state = sdfg.add_state()
+    node = FFT("fft")
+    node.factor = "1/(K*it)" if in_loop else "1/K"
+    state.add_node(node)
+    state.add_edge(state.add_read("x"), None, node, "_inp", dace.Memlet.from_array("x", sdfg.arrays["x"]))
+    state.add_edge(node, "_out", state.add_write("y"), None, dace.Memlet.from_array("y", sdfg.arrays["y"]))
+    sdfg.expand_library_nodes()
+
+    rng = np.random.default_rng(11)
+    x = (rng.standard_normal(shape) + 1j * rng.standard_normal(shape)).astype(np.complex128)
+    y = np.zeros_like(x)
+    sdfg(x=x, y=y, K=4)
+    np.testing.assert_allclose(y, np.fft.fftn(x) / (4 * (2 if in_loop else 1)), rtol=1e-10, atol=1e-10)
+
+
 @pytest.mark.parametrize("norm", ["backward", "ortho"])
 def test_pure_ifftn_symbolic_factor_is_emitted_in_floating_point(norm):
     """The tasklet carries the normalization as text, so the text is what decides integer versus floating division."""
@@ -53,7 +84,7 @@ def test_pure_ifftn_symbolic_factor_is_emitted_in_floating_point(norm):
 
     sdfg = tester_pure_ifftn_symbolic_factor_is_emitted_in_floating_point.to_sdfg(simplify=False)
     sdfg.expand_library_nodes()
-    codes = [n.code.as_string for n, _ in sdfg.all_nodes_recursive() if isinstance(n, dace.nodes.Tasklet)]
+    codes = [n.code.as_string for n, parent in sdfg.all_nodes_recursive() if isinstance(n, dace.nodes.Tasklet)]
     scaled = [code for code in codes if "* float64(" in code and "math.cos" not in code]
     assert scaled, f"no DFT tasklet carries the {norm} factor: {codes}"
     assert all("float64(M)" in code and "float64(N)" in code for code in scaled), scaled
@@ -76,7 +107,7 @@ def test_fft2_and_ifft2_transform_the_last_two_axes_by_default():
         return np.fft.fft2(x), np.fft.ifft2(x, axes=(0, 2))
 
     sdfg = tester_fft2_and_ifft2_transform_the_last_two_axes_by_default.to_sdfg(simplify=False)
-    got = sorted((type(n).__name__, n.axes) for n, _ in sdfg.all_nodes_recursive() if isinstance(n, (FFT, IFFT)))
+    got = sorted((type(n).__name__, n.axes) for n, parent in sdfg.all_nodes_recursive() if isinstance(n, (FFT, IFFT)))
     assert got == [("FFT", [1, 2]), ("IFFT", [0, 2])], got
     x = random_array((4, 5, 6), np.complex128, 12)
     forward, inverse = tester_fft2_and_ifft2_transform_the_last_two_axes_by_default(x.copy())
@@ -102,7 +133,7 @@ def test_only_a_transform_that_skips_an_axis_or_repeats_one_sets_the_node_axes(a
         return np.fft.fftn(x, axes=axes)
 
     sdfg = tester_only_a_transform_that_skips_an_axis_or_repeats_one_sets_the_node_axes.to_sdfg(simplify=False)
-    got = [n.axes for n, _ in sdfg.all_nodes_recursive() if isinstance(n, FFT)]
+    got = [n.axes for n, parent in sdfg.all_nodes_recursive() if isinstance(n, FFT)]
     assert got == [want], got
 
 
@@ -126,11 +157,49 @@ def expanded(program, implementation: str, case: str) -> dace.SDFG:
     sdfg = program.to_sdfg()
     # One build folder per case: parallel workers compiling one name race on it
     sdfg.name = f"{sdfg.name}_{implementation}_{case}"
-    for node, _ in sdfg.all_nodes_recursive():
+    for node, parent in sdfg.all_nodes_recursive():
         if isinstance(node, (fftlib.FFT, fftlib.IFFT)):
             node.implementation = implementation
     sdfg.expand_library_nodes()
     return sdfg
+
+
+@pytest.mark.parametrize("shape,axes", [((3, 4, 5, 2), (1, 2, 3)), ((4, 5, 6), (0, 2)), ((4, 5, 6), (-1, -3))])
+@pytest.mark.parametrize("dtype", [np.float64, np.complex128, np.float32])
+def test_fftn_over_a_subset_of_axes_batches_the_other_axes(shape, axes, dtype):
+    """cegterg transforms the three grid axes of a (n1, n2, n3, nvec) block, one 3-D FFT per band; a real input
+    keeps numpy's output precision."""
+
+    @dace.program
+    def fftn_over_axes(x: dace.typeclass(dtype)[shape]):
+        return np.fft.fftn(x, axes=axes)
+
+    x = complex_array(shape).astype(dtype) if np.iscomplexobj(dtype(0)) else complex_array(shape).real.astype(dtype)
+    got, want = fftn_over_axes(x.copy()), np.fft.fftn(x, axes=axes)
+    assert got.dtype == want.dtype, got.dtype
+    tolerance = 1e-4 if dtype == np.float32 else 1e-10
+    np.testing.assert_allclose(got, want, rtol=tolerance, atol=tolerance)
+
+
+def test_cegterg_grid_fft_of_a_column_major_band_block():
+    """QE cegterg (h_psi) transforms the (nnr, nvec) band block as a column-major (n1, n2, n3, nvec) grid, over the
+    three grid axes only; the reshape is a View whose strides are not C-order."""
+    n1, n2, n3, nvec = (dace.symbol(name, dtype=dace.int64) for name in ("n1", "n2", "n3", "nvec"))
+
+    @dace.program
+    def grid_fft(psic: dace.complex128[n1 * n2 * n3, nvec], rv: dace.complex128[n1 * n2 * n3, nvec]):
+        recv = np.fft.ifftn(psic.reshape((n1, n2, n3, nvec), order="F"), axes=(0, 1, 2))
+        send = np.fft.fftn(rv.reshape((n1, n2, n3, nvec), order="F"), axes=(0, 1, 2))
+        return recv, send
+
+    grid = (3, 4, 5, 2)
+    psic = complex_array((60, 2))
+    rv = psic[::-1].copy()
+    recv, send = grid_fft(psic.copy(), rv.copy(), n1=3, n2=4, n3=5, nvec=2)
+    np.testing.assert_allclose(
+        recv, np.fft.ifftn(psic.reshape(grid, order="F"), axes=(0, 1, 2)), rtol=1e-10, atol=1e-10
+    )
+    np.testing.assert_allclose(send, np.fft.fftn(rv.reshape(grid, order="F"), axes=(0, 1, 2)), rtol=1e-10, atol=1e-10)
 
 
 @pytest.mark.parametrize("implementation", IMPLEMENTATIONS)
@@ -164,6 +233,8 @@ def test_fft_of_a_fortran_ordered_array(implementation):
 
 if __name__ == "__main__":
     test_pure_fftn_inplace()
+    test_pure_factor_symbol_only_in_the_factor(False)
+    test_pure_factor_symbol_only_in_the_factor(True)
     test_pure_ifftn_symbolic_factor_is_emitted_in_floating_point("backward")
     test_pure_ifftn_symbolic_factor_is_emitted_in_floating_point("ortho")
     test_fft2_and_ifft2_transform_the_last_two_axes_by_default()
@@ -175,6 +246,9 @@ if __name__ == "__main__":
     test_empty_or_out_of_range_axes_are_refused(())
     test_empty_or_out_of_range_axes_are_refused((2,))
     test_empty_or_out_of_range_axes_are_refused((-3,))
+    for dtype in (np.float64, np.complex128, np.float32):
+        test_fftn_over_a_subset_of_axes_batches_the_other_axes((4, 5, 6), (0, 2), dtype)
+    test_cegterg_grid_fft_of_a_column_major_band_block()
     test_fft_along_an_axis("pure", (8, 12), 0)
     test_fft_along_an_axis("pure", (8, 12), -1)
     test_fft_along_an_axis("pure", (4, 6, 5), 1)

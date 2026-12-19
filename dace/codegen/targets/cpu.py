@@ -76,6 +76,22 @@ def _use_aligned_operator_new(desc: data.Data) -> bool:
         return False
 
 
+def nested_sdfg_fingerprint(nsdfg: SDFG) -> tuple:
+    """Block labels and state sizes in region order.
+
+    Two nests ``hash_sdfg`` calls equal have equal fingerprints: labels and the node and edge lists
+    are serialized under keys its keyword remover keeps.
+    """
+    parts = []
+    for region in nsdfg.all_control_flow_regions(recursive=True):
+        for block in region.nodes():
+            if isinstance(block, SDFGState):
+                parts.append((block.label, block.number_of_nodes(), block.number_of_edges()))
+            else:
+                parts.append((block.label,))
+    return tuple(parts)
+
+
 @registry.autoregister_params(name="cpu")
 class CPUCodeGen(TargetCodeGenerator):
     """SDFG CPU code generator."""
@@ -148,6 +164,9 @@ class CPUCodeGen(TargetCodeGenerator):
 
         # Keep track of generated NestedSDG, and the name of the assigned function
         self._generated_nested_sdfg = dict()
+        # Fingerprint -> how many nests of the emitted tree carry it; see nested_sdfg_may_repeat.
+        self.nested_sdfg_fingerprint_counts: dict[tuple, int] = {}
+        self.nested_sdfg_fingerprints_counted = False
 
         # Keeps track of generated connectors, so we know how to access them in nested scopes
         arglist = dict(self._frame.arglist)
@@ -1690,6 +1709,23 @@ class CPUCodeGen(TargetCodeGenerator):
         else:
             callsite_stream.write(f"{cdtype.ctype} {edge.src_conn};", cfg, state_id, src_node)
 
+    def nested_sdfg_may_repeat(self, sdfg: SDFG, nsdfg: SDFG) -> bool:
+        """Whether another nest of the emitted tree could hash equal to ``nsdfg``.
+
+        Only a nest sharing its fingerprint can, so a nest alone with its fingerprint skips the whole
+        serialization ``hash_sdfg`` is. Counted when the first nest is emitted, after the last lowering
+        step; a fingerprint the count never saw answers True, which hashes as before.
+        """
+        if not self.nested_sdfg_fingerprints_counted:
+            for node, parent in sdfg.root_sdfg.all_nodes_recursive():
+                if isinstance(node, nodes.NestedSDFG):
+                    fingerprint = nested_sdfg_fingerprint(node.sdfg)
+                    self.nested_sdfg_fingerprint_counts[fingerprint] = (
+                        self.nested_sdfg_fingerprint_counts.get(fingerprint, 0) + 1
+                    )
+            self.nested_sdfg_fingerprints_counted = True
+        return self.nested_sdfg_fingerprint_counts.get(nested_sdfg_fingerprint(nsdfg), 0) != 1
+
     def generate_nsdfg_header(self, sdfg, cfg, state, state_id, node, memlet_references, sdfg_label, state_struct=True):
         arguments = []
 
@@ -1883,14 +1919,16 @@ class CPUCodeGen(TargetCodeGenerator):
 
         code_already_generated = False
         if unique_functions and not inline:
-            hash = node.sdfg.hash_sdfg()
+            # Perf: a nest alone with its fingerprint is neither found nor ever looked up, so it is not hashed
+            may_repeat = not unique_functions_hash or self.nested_sdfg_may_repeat(sdfg, node.sdfg)
+            hash = node.sdfg.hash_sdfg() if may_repeat else None
             if unique_functions_hash:
                 # Use hashing to check whether this Nested SDFG has been already generated. If that is the case,
                 # use the saved name to call it, otherwise save the hash and the associated name
                 if hash in self._generated_nested_sdfg:
                     code_already_generated = True
                     sdfg_label = self._generated_nested_sdfg[hash]
-                else:
+                elif hash is not None:
                     self._generated_nested_sdfg[hash] = sdfg_label
             # Use the SDFG label to check if this has been already code generated.
             # Check the hash of the formerly generated SDFG to check that we are not

@@ -2,7 +2,7 @@
 from dace import dtypes, library, properties, subsets, symbolic
 from dace.codegen.targets import cpp
 from dace.libraries.comm import environments
-from dace.libraries.comm.nodes.node import CommNode, mpi_communicator
+from dace.libraries.comm.nodes.node import CommNode, expanded_input_connectors, mpi_communicator
 from dace.sdfg import nodes
 from dace.transformation.transformation import ExpandTransformation
 
@@ -79,12 +79,22 @@ class ExpandRedistribute(ExpandTransformation):
 
         """
 
-        tasklet = nodes.Tasklet(node.name, node.in_connectors, node.out_connectors, code, language=dtypes.Language.CPP)
+        tasklet = nodes.Tasklet(
+            node.name,
+            expanded_input_connectors(node, parent_state),
+            node.out_connectors,
+            code,
+            language=dtypes.Language.CPP,
+        )
         return tasklet
 
 
 @library.node
 class Redistribute(CommNode):
+    #: shortcut: the MPI subarray types of this node describe its whole descriptor, so a slice keeps its View;
+    #: size the buffers from the memlet when a program slices one.
+    operand_subsets = None
+
     # Global properties
     implementations = {
         "MPI": ExpandRedistribute,

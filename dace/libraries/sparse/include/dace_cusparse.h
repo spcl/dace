@@ -1,4 +1,4 @@
-// Copyright 2019-2022 ETH Zurich and the DaCe authors. All rights reserved.
+// Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
 #pragma once
 
 #include <cuda_runtime.h>
@@ -37,8 +37,7 @@ class CusparseHandle {
 
   cusparseHandle_t& Get() {
     if (!handle_) {
-      auto handle = CreateCusparseHandle();
-      handle_ = handle;
+      handle_ = CreateCusparseHandle();
     }
     return *handle_;
   }

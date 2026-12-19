@@ -1,0 +1,246 @@
+# Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+"""AutoSpecializeKernels gives each thread one 16-byte word of every unit-stride array, and reports why it leaves a
+kernel alone.
+
+The reference kernel is ICON's ``z_ekinh`` edge-to-cell gather at nproma 97 and nlev 6, in both layouts: ``klev``
+(levels unit stride, the gather picks whole rows) and ``klon`` (cells unit stride, the gather is along them). The
+structural checks need no GPU; the numeric one runs on the device.
+"""
+
+import numpy as np
+import pytest
+
+import dace
+from dace.transformation.passes.canonicalize.pipeline import canonicalize
+from dace.transformation.passes.finalize.finalize import finalize_for_target, offload_to_gpu
+from dace.transformation.passes.gpu_specialization.auto_specialize_kernels import AutoSpecializeKernels
+from dace.transformation.passes.gpu_specialization.coarsen_kernel_threads import CoarsenKernelThreads
+from dace.transformation.passes.gpu_specialization.gpu_specialization_pipeline import GPUSpecializationOptions
+
+NPROMA, NLEV = 97, 6
+NUMPY = {dace.float64: np.float64, dace.float32: np.float32, dace.float16: np.float16}
+TOLERANCE = {dace.float64: 1e-12, dace.float32: 1e-5, dace.float16: 1e-2}
+
+
+def zekin(layout: str, dtype: dace.typeclass):
+    """``out = sum_m e_bln[m] * kin[edge_idx[m]]`` per cell and level, the level fields in ``layout``."""
+    if layout == "klev":
+
+        @dace.program
+        def zekin_klev(
+            e_bln: dtype[3, NPROMA], edge_idx: dace.int32[3, NPROMA], kin: dtype[NPROMA, NLEV], out: dtype[NPROMA, NLEV]
+        ):
+            for jc, jk in dace.map[0:NPROMA, 0:NLEV]:
+                out[jc, jk] = (
+                    e_bln[0, jc] * kin[edge_idx[0, jc], jk]
+                    + e_bln[1, jc] * kin[edge_idx[1, jc], jk]
+                    + e_bln[2, jc] * kin[edge_idx[2, jc], jk]
+                )
+
+        return zekin_klev
+
+    @dace.program
+    def zekin_klon(
+        e_bln: dtype[3, NPROMA], edge_idx: dace.int32[3, NPROMA], kin: dtype[NLEV, NPROMA], out: dtype[NLEV, NPROMA]
+    ):
+        for jk, jc in dace.map[0:NLEV, 0:NPROMA]:
+            out[jk, jc] = (
+                e_bln[0, jc] * kin[jk, edge_idx[0, jc]]
+                + e_bln[1, jc] * kin[jk, edge_idx[1, jc]]
+                + e_bln[2, jc] * kin[jk, edge_idx[2, jc]]
+            )
+
+    return zekin_klon
+
+
+@dace.program
+def transpose(a: dace.float64[NLEV, NPROMA], b: dace.float64[NPROMA, NLEV]):
+    for jc, jk in dace.map[0:NPROMA, 0:NLEV]:
+        b[jc, jk] = a[jk, jc]
+
+
+@dace.program
+def column_sum(a: dace.float64[NPROMA, NLEV], s: dace.float64[NLEV]):
+    for jc, jk in dace.map[0:NPROMA, 0:NLEV]:
+        s[jk] += a[jc, jk]
+
+
+@dace.program
+def masked_update(a: dace.float64[NPROMA], b: dace.float64[NPROMA], c: dace.float64[NPROMA]):
+    for jc in range(NPROMA):
+        if c[jc] < 0.0:
+            b[jc] = c[jc] * c[jc]
+        else:
+            a[jc] = c[jc]
+
+
+def offloaded(program, name: str) -> dace.SDFG:
+    sdfg = program.to_sdfg(simplify=True)
+    sdfg.name = name
+    canonicalize(sdfg, target="gpu")
+    offload_to_gpu(sdfg)
+    return sdfg
+
+
+def kernel_steps(sdfg: dace.SDFG) -> list[int]:
+    """The step of the last parameter of every kernel."""
+    return [
+        int(node.map.range[-1][2])
+        for node, parent in sdfg.all_nodes_recursive()
+        if isinstance(node, dace.nodes.MapEntry) and node.map.schedule == dace.ScheduleType.GPU_Device
+    ]
+
+
+@pytest.mark.parametrize("dtype", [dace.float64, dace.float32, dace.float16], ids=lambda t: t.to_string())
+def test_each_thread_takes_one_16_byte_word_of_the_unit_stride_axis(dtype):
+    # R1: w = 16 / e along the levels of klev; nlev 6 leaves a partial word at fp32 and fp16 (R4: a masked tile)
+    sdfg = offloaded(zekin("klev", dtype), f"auto_klev_{dtype.to_string()}")
+    report = AutoSpecializeKernels().apply_pass(sdfg, {})
+    width = 16 // dtype.bytes
+    assert report and list(report.values()) == [f"vectorized, {width} elements per thread"], report
+    assert kernel_steps(sdfg) == [width]
+    sdfg.validate()
+
+
+@pytest.mark.parametrize(
+    "program, reason",
+    [
+        (zekin("klon", dace.float64), "reads more than one element of kin's unit-stride axis per thread"),
+        (transpose, "b is not unit stride along jc"),
+        (column_sum, "write-conflict-resolved output s"),
+    ],
+    ids=["gather", "transpose", "wcr"],
+)
+def test_a_kernel_out_of_scope_is_unchanged_and_reported(program, reason):
+    # R5: the reason per kernel, and the kernel as the offload left it
+    sdfg = offloaded(program, f"auto_out_of_scope_{program.name}")
+    before = sdfg.to_json()
+    report = AutoSpecializeKernels().apply_pass(sdfg, {})
+    assert report and len(report) == 1 and next(iter(report.values())).startswith(reason), report
+    assert sdfg.to_json() == before
+
+
+def test_a_coarsened_kernel_is_reported():
+    # Reproducer: a kernel CoarsenKernelThreads had tiled (bounds ``Min(NPROMA - 1, c_jc + 2)``, a SymExpr) crashed
+    # finalize_for_target with "'SymExpr' object has no attribute 'free_symbols'".
+    sdfg = offloaded(zekin("klev", dace.float64), "auto_coarsened")
+    CoarsenKernelThreads(factors={"jc": 3}).apply_pass(sdfg, {})
+    report = AutoSpecializeKernels().apply_pass(sdfg, {})
+    assert report and list(report.values()) == [
+        "reads more than one element of e_bln's unit-stride axis per thread (gather or stencil)"
+    ], report
+
+
+def test_finalize_vectorizes_by_default_and_the_switch_turns_it_off():
+    for enabled, step in ((True, 2), (False, 1)):
+        sdfg = offloaded(zekin("klev", dace.float64), f"auto_switch_{enabled}")
+        finalize_for_target(sdfg, "gpu", gpu=GPUSpecializationOptions(auto_specialize=enabled))
+        strided = [
+            int(node.map.range[-1][2])
+            for node, parent in sdfg.all_nodes_recursive()
+            if isinstance(node, dace.nodes.MapEntry)
+            and node.map.schedule != dace.ScheduleType.Sequential
+            and node.map.params[-1] == "jk"
+        ]
+        assert strided and set(strided) == {step}, (enabled, strided)
+
+
+def test_a_masked_store_stays_ordered_after_the_copy_of_its_destination():
+    # Reproducer: the vectorizer made a masked store of ``b = c < 0 ? c * c : b`` and dropped the read of ``b``, which
+    # left the nested kernel an input with no reader and InlineSDFG refused it (tsvc s1161, f3f92e47ca).
+    sdfg = masked_update.to_sdfg(simplify=True)
+    sdfg.name = "auto_masked_update"
+    canonicalize(sdfg, target="gpu")
+    # GPUTransformSDFG copies ``b`` to the device in the kernel's state
+    sdfg.apply_gpu_transformations()
+    finalize_for_target(sdfg, "gpu")
+    assert kernel_steps(sdfg) == [2]
+    state, kernel = next(
+        (state, node)
+        for node, state in sdfg.all_nodes_recursive()
+        if isinstance(node, dace.nodes.MapEntry) and node.map.schedule == dace.ScheduleType.GPU_Device
+    )
+    copies_in = [
+        n for n in state.data_nodes() if n.data == "b_gpu" and any(e.data.data == "b" for e in state.in_edges(n))
+    ]
+    assert copies_in and all(kernel in state.bfs_nodes(n) for n in copies_in)
+    sdfg.validate()
+
+
+@pytest.mark.gpu
+@pytest.mark.parametrize("dtype", [dace.float64, dace.float32, dace.float16], ids=lambda t: t.to_string())
+def test_a_vectorized_zekin_computes_what_numpy_does(dtype):
+    import cupy as cp
+
+    sdfg = offloaded(zekin("klev", dtype), f"auto_numeric_{dtype.to_string()}")
+    finalize_for_target(sdfg, "gpu")
+    rng = np.random.default_rng(0)
+    npt = NUMPY[dtype]
+    e_bln = rng.random((3, NPROMA)).astype(npt)
+    edge_idx = rng.integers(0, NPROMA, (3, NPROMA)).astype(np.int32)
+    kin = rng.random((NPROMA, NLEV)).astype(npt)
+    out = cp.zeros((NPROMA, NLEV), npt)
+    sdfg(e_bln=cp.asarray(e_bln), edge_idx=cp.asarray(edge_idx), kin=cp.asarray(kin), out=out)
+    expected = sum(e_bln[m][:, None].astype(np.float64) * kin[edge_idx[m]].astype(np.float64) for m in range(3))
+    assert np.abs(cp.asnumpy(out).astype(np.float64) - expected).max() < TOLERANCE[dtype]
+
+
+def body_scalar_into_nest_kernel() -> dace.SDFG:
+    """``for i in GPU_Device map(0:N): d = A[i] - B[i]; C[i] += 3 * d`` with the accumulation in a nest inlining cannot
+    take."""
+    inner = dace.SDFG("accumulate_inner")
+    inner.add_symbol("i", dace.int64)
+    inner.add_scalar("s", dace.float32)
+    inner.add_array("o", [NPROMA], dace.float32)
+    istate = inner.add_state()
+    acc = istate.add_tasklet("acc", {"a", "c"}, {"b"}, "b = c + 3 * a")
+    istate.add_edge(istate.add_read("s"), None, acc, "a", dace.Memlet("s[0]"))
+    istate.add_edge(istate.add_read("o"), None, acc, "c", dace.Memlet("o[i]"))
+    istate.add_edge(acc, "b", istate.add_write("o"), None, dace.Memlet("o[i]"))
+    sdfg = dace.SDFG("auto_body_scalar_into_nest")
+    for name in "ABC":
+        sdfg.add_array(name, [NPROMA], dace.float32, storage=dace.StorageType.GPU_Global)
+    sdfg.add_scalar("d", dace.float32, transient=True)
+    state = sdfg.add_state()
+    entry, exit_ = state.add_map("m", {"i": f"0:{NPROMA}"}, schedule=dace.ScheduleType.GPU_Device)
+    sub = state.add_tasklet("sub", {"a", "b"}, {"c"}, "c = a - b")
+    state.add_memlet_path(state.add_read("A"), entry, sub, dst_conn="a", memlet=dace.Memlet("A[i]"))
+    state.add_memlet_path(state.add_read("B"), entry, sub, dst_conn="b", memlet=dace.Memlet("B[i]"))
+    d = state.add_access("d")
+    state.add_edge(sub, "c", d, None, dace.Memlet("d[0]"))
+    nest = state.add_nested_sdfg(inner, {"s", "o"}, {"o"}, symbol_mapping={"i": "i"})
+    nest.no_inline = True
+    state.add_edge(d, None, nest, "s", dace.Memlet("d[0]"))
+    state.add_memlet_path(state.add_read("C"), entry, nest, dst_conn="o", memlet=dace.Memlet("C[i]"))
+    state.add_memlet_path(nest, exit_, state.add_write("C"), src_conn="o", memlet=dace.Memlet("C[i]"))
+    sdfg.validate()
+    return sdfg
+
+
+# Reproducer: the scope test admitted this kernel, the vectorizer left its map scalar (a kept nest takes a body value),
+# and the post-check raised "did not vectorize ... though it passed the scope test" (CloudSC single_state_body_4_map)
+def test_a_kernel_the_vectorizer_leaves_scalar_stays_scalar_and_is_reported():
+    sdfg = body_scalar_into_nest_kernel()
+    with pytest.warns(UserWarning, match="un-tiled: nested SDFG 'accumulate_inner'"):
+        report = AutoSpecializeKernels().apply_pass(sdfg, {})
+    assert report and list(report.values()) == [
+        "the vectorizer left its map scalar (a nested SDFG in its body could not be inlined)"
+    ], report
+    assert set(kernel_steps(sdfg)) == {1}
+    sdfg.validate()
+
+
+if __name__ == "__main__":
+    for t in (dace.float64, dace.float32, dace.float16):
+        test_each_thread_takes_one_16_byte_word_of_the_unit_stride_axis(t)
+    test_a_kernel_out_of_scope_is_unchanged_and_reported(
+        zekin("klon", dace.float64), "reads more than one element of kin's unit-stride axis"
+    )
+    test_a_kernel_out_of_scope_is_unchanged_and_reported(transpose, "b is not unit stride along jc")
+    test_a_kernel_out_of_scope_is_unchanged_and_reported(column_sum, "write-conflict-resolved output s")
+    test_a_coarsened_kernel_is_reported()
+    test_a_kernel_the_vectorizer_leaves_scalar_stays_scalar_and_is_reported()
+    test_finalize_vectorizes_by_default_and_the_switch_turns_it_off()
+    test_a_masked_store_stays_ordered_after_the_copy_of_its_destination()
+    for t in (dace.float64, dace.float32, dace.float16):
+        test_a_vectorized_zekin_computes_what_numpy_does(t)

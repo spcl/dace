@@ -4,6 +4,7 @@ Contains definitions of new data containers (arrays, locals, streams) as per DaC
 array creation functions for NumPy that reuse the same functionality.
 """
 
+import ast
 from copy import deepcopy as dcpy
 from numbers import Integral
 from typing import Any
@@ -77,9 +78,10 @@ def _define_local_scalar(
     dtype: dtypes.typeclass,
     storage: dtypes.StorageType = dtypes.StorageType.Default,
     lifetime: dtypes.AllocationLifetime = dtypes.AllocationLifetime.Scope,
+    node: ast.AST | None = None,
 ):
     """Defines a local scalar in a DaCe program."""
-    name = pv.get_target_name()
+    name = pv.get_target_name(node=node)
     name, desc = sdfg.add_scalar(name, dtype, transient=True, storage=storage, lifetime=lifetime, find_new_name=True)
     pv.variables[name] = name
     return name
@@ -150,7 +152,17 @@ def _define_literal_ex(
 
     # From existing data descriptor
     if isinstance(obj, str):
-        desc = dcpy(sdfg.arrays[obj])
+        src = sdfg.arrays[obj]
+        if isinstance(src, (data.ArrayView, data.ArrayReference)):
+            # ``numpy.array`` COPIES; only slicing, ``asarray`` and ``.view()`` alias. Deep-copying the
+            # operand's descriptor made ``np.array(a[:, :, k])`` a VIEW of ``a``, so vadv's later
+            # ``data_col *= ...`` wrote straight back into ``dcol`` -- and the copy edge left a View
+            # access node with no viewed-data edge, which simplify rejects as ambiguous. A copy is a
+            # fresh contiguous array: its strides and total size come from its own shape, not from the
+            # parent it was sliced out of.
+            desc = data.Array(src.dtype, src.shape, storage=src.storage)
+        else:
+            desc = dcpy(src)
         if dtype is not None:
             desc.dtype = dtype
     else:  # From literal / constant
@@ -184,7 +196,9 @@ def _define_literal_ex(
 
 
 @oprepo.replaces("numpy.empty")
-def _numpy_empty(pv: ProgramVisitor, sdfg: SDFG, state: SDFGState, shape: Shape, dtype: dtypes.typeclass):
+def _numpy_empty(
+    pv: ProgramVisitor, sdfg: SDFG, state: SDFGState, shape: Shape, dtype: dtypes.typeclass = dtypes.float64
+):
     """Creates an unitialized array of the specificied shape and dtype."""
     return _define_local(pv, sdfg, state, shape, dtype)
 

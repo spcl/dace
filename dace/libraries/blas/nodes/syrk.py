@@ -4,9 +4,10 @@ from dace import SDFG, SDFGState, library, properties, subsets
 from dace import memlet as mm
 from dace.codegen.common import sym2cpp
 from dace.frontend.common import op_repository as oprepo
-from dace.libraries.blas import blas_helpers, vendor
+from dace.libraries.blas import blas_helpers, block, vendor
 from dace.libraries.blas.blas_helpers import operand
-from dace.libraries.blas.nodes.symv import stored_and_mirrored
+from dace.libraries.blas.nodes.symv import stored_and_mirrored, symmetric_element
+from dace.libraries.standard.environments.cuda import CUDA
 from dace.sdfg import nodes
 from dace.transformation.transformation import ExpandTransformation
 
@@ -59,16 +60,15 @@ class ExpandSyrkPure(ExpandTransformation):
         return sdfg
 
 
+def syrk_unsupported(node, state, sdfg, gpu_environment) -> str | None:
+    return blas_helpers.vendor_unsupported(node, state, sdfg, gpu_environment, "_A", ("_A", "_Cout"))
+
+
 def syrk_call(node, state, sdfg, environment=None) -> SDFG:
     """``_Cout = _Cin``, then ``?syrk`` updates ``_Cout`` in place, through CBLAS or the GPU library of ``environment``."""
     a, c = operand(node, state, sdfg, "_A"), operand(node, state, sdfg, "_Cout")
     prefix = blas_helpers.blas_prefix(a.desc.dtype)
-    if environment is not None and prefix is not None:
-        layout = blas_helpers.require_layout(node, a, c)
-    else:
-        layout = blas_helpers.matrix_layout(a, c)
-    if layout is None or prefix is None:
-        return ExpandSyrkPure.expansion(node, state, sdfg)
+    layout = blas_helpers.matrix_layout(a, c)
     lda, ldc = layout.leading
     k = a.shape[0 if node.transA else 1]
     if environment is not None:
@@ -95,14 +95,53 @@ def syrk_call(node, state, sdfg, environment=None) -> SDFG:
     return blas_helpers.in_place_call(node, state, sdfg, "_Cin", "_Cout", scalars + call)
 
 
+@library.expansion
+class ExpandSyrkCUDABlock(ExpandTransformation):
+    """In-kernel SYRK by ONE thread block: each lane computes elements of ``_Cout``, strided over the block;
+    outside the updated triangle it copies ``_Cin``."""
+
+    runs_inside_kernel = True
+    environments = [CUDA]
+
+    @classmethod
+    def unsupported(cls, node, state, sdfg):
+        return block.lanes_unsupported(node, blas_helpers.connector_sdfg(node, state, sdfg))
+
+    @staticmethod
+    def expansion(node, parent_state, parent_sdfg, **kwargs):
+        node.validate(parent_sdfg, parent_state)
+        ExpandSyrkCUDABlock.require_supported(node, parent_state, parent_sdfg)
+        sdfg = blas_helpers.connector_sdfg(node, parent_state, parent_sdfg)
+        dtype = sdfg.arrays["_Cout"].dtype
+        n = sdfg.arrays["_Cin"].shape[0]
+        k = sdfg.arrays["_A"].shape[0 if node.transA else 1]
+        # A @ A^T multiplies rows i and j of A; A^T @ A its columns
+        rows = (("__k", "__i"), ("__k", "__j")) if node.transA else (("__i", "__k"), ("__j", "__k"))
+        ai, aj = (block.at(sdfg, "_A", *r) for r in rows)
+        result, values = block.scaled_sum(sdfg, "_Cin", node.alpha, node.beta, "__i", "__j")
+        cout, cin = block.at(sdfg, "_Cout", "__i", "__j"), block.at(sdfg, "_Cin", "__i", "__j")
+        code = block.coefficients(dtype, **values) + block.block_contraction_code(
+            [("__i", n), ("__j", n)],
+            [("__k", k)],
+            f"{ai} * {aj}",
+            f"{cout} = ({symmetric_element(node.uplo, '__i', '__j')}) ? {result} : {cin};",
+            dtype.ctype,
+        )
+        return block.block_sdfg(node, parent_state, sdfg, code, tuple(values.values()))
+
+
 @library.node
 class Syrk(nodes.LibraryNode):
     """BLAS ``?syrk``: ``_Cout = alpha * _A @ _A^T + beta * _Cin``, or ``alpha * _A^T @ _A + beta * _Cin`` with
     ``transA``, updating only the upper (``uplo``) or the lower triangle; the other one keeps ``_Cin``."""
 
+    #: Its expansions read the operands from the memlet subsets (``blas_helpers.operand``)
+    operand_subsets = "squeeze"
+
     implementations = {
         "pure": ExpandSyrkPure,
-        **vendor.vendor_expansions("Syrk", syrk_call),
+        **vendor.vendor_expansions("Syrk", syrk_call, syrk_unsupported),
+        "CUDA (block strided)": ExpandSyrkCUDABlock,
     }
     default_implementation = None
     matrix_connectors = ("_A", "_Cin", "_Cout")

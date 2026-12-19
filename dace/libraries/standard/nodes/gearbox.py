@@ -3,6 +3,7 @@ import copy
 
 import dace
 from dace.sdfg import dealias
+from dace.sdfg.utils import data_in_edges, data_out_edges
 
 
 @dace.library.expansion
@@ -142,8 +143,8 @@ class ExpandGearbox(dace.transformation.ExpandTransformation):
 
             nested_sdfg_node = state.add_nested_sdfg(
                 nested_sdfg,
-                {f"_{in_edge.dst_conn}", f"{buffer_name}_inner"},
-                {f"_{out_edge.src_conn}", f"{buffer_name}_inner"},
+                {f"_{in_edge.dst_conn}": None, f"{buffer_name}_inner": None},
+                {f"_{out_edge.src_conn}": None, f"{buffer_name}_inner": None},
             )
             buffer_read = state.add_read(buffer_name)
             buffer_write = state.add_write(buffer_name)
@@ -185,8 +186,8 @@ class ExpandGearbox(dace.transformation.ExpandTransformation):
 
             tasklet = state.add_tasklet(
                 node.name,
-                {"val_in", "buffer_in"},
-                {"val_out", "buffer_out"},
+                {"val_in": None, "buffer_in": None},
+                {"val_out": None, "buffer_out": None},
                 f"""\
 wide = buffer_in
 wide[_{node.name}_w] = val_in
@@ -267,10 +268,10 @@ class Gearbox(dace.sdfg.nodes.LibraryNode):
                 raise ValueError(f"Invalid size parameter for {self}: {size}")
         except TypeError:
             pass  # Not a constant
-        in_edge = state.in_edges(self)
+        in_edge = data_in_edges(state, self)
         if len(in_edge) != 1:
             raise ValueError(f"Expected only one input edge, found {len(in_edge)} edges.")
-        out_edge = state.out_edges(self)
+        out_edge = data_out_edges(state, self)
         if len(out_edge) != 1:
             raise ValueError(f"Expected only one output edge, found {len(out_edge)} edges.")
         in_edge = in_edge[0]

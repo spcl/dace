@@ -668,10 +668,14 @@ def insert_state_end_syncs(sync_state: dict[SDFGState, OrderedSet], assignments:
             if sid not in stream_sinks:
                 stream_sinks[sid] = node
 
+        # Only top-level sinks: a sink inside a map scope (a register written in a kernel and never read) would pull
+        # the host sync into the kernel.
+        scope_dict = state.scope_dict()
         existing_sinks = [
             sink
             for sink in state.sink_nodes()
-            if not (isinstance(sink, nodes.AccessNode) and sink.desc(state).dtype == dtypes.gpuStream_t)
+            if scope_dict[sink] is None
+            and not (isinstance(sink, nodes.AccessNode) and sink.desc(state).dtype == dtypes.gpuStream_t)
         ]
         sync = add_stream_sync(
             state,

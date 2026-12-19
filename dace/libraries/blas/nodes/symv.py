@@ -4,8 +4,9 @@ from dace import SDFG, SDFGState, library, properties, subsets, symbolic
 from dace import memlet as mm
 from dace.codegen.common import sym2cpp
 from dace.frontend.common import op_repository as oprepo
-from dace.libraries.blas import blas_helpers, vendor
+from dace.libraries.blas import blas_helpers, block, vendor
 from dace.libraries.blas.blas_helpers import operand
+from dace.libraries.standard.environments.cuda import CUDA
 from dace.sdfg import nodes
 from dace.transformation.transformation import ExpandTransformation
 
@@ -22,6 +23,12 @@ def stored_and_mirrored(uplo: bool, inner_is_row: bool, fixed: str, extent) -> t
     if uplo != inner_is_row:
         return subsets.Range([(i, extent - 1, 1)]), subsets.Range([(0, i - 1, 1)])
     return subsets.Range([(0, i, 1)]), subsets.Range([(i + 1, extent - 1, 1)])
+
+
+def symmetric_element(uplo: bool, row: str, col: str) -> str:
+    """The condition under which element ``(row, col)`` of a symmetric matrix is stored at that position rather than
+    at its mirror, when only the upper (``uplo``) or lower triangle is referenced."""
+    return f"{row} <= {col}" if uplo else f"{row} >= {col}"
 
 
 @library.expansion
@@ -64,13 +71,21 @@ class ExpandSymvPure(ExpandTransformation):
         return sdfg
 
 
+def symv_unsupported(node, state, sdfg, gpu_environment) -> str | None:
+    reason = blas_helpers.vendor_unsupported(node, state, sdfg, gpu_environment, "_A", ("_A",))
+    # CBLAS has no complex symv
+    if reason is None and gpu_environment is None and operand(node, state, sdfg, "_A").desc.dtype.is_complex():
+        return "cblas has no complex ?symv"
+    return reason
+
+
 def symv_call(node, state, sdfg, environment=None) -> SDFG:
     """``_yout = _yin``, then ``?symv`` updates ``_yout`` in place, through CBLAS or the GPU library of ``environment``."""
     a, x, yout = (operand(node, state, sdfg, c) for c in ("_A", "_x", "_yout"))
     prefix = blas_helpers.blas_prefix(a.desc.dtype)
-    if environment is not None and prefix is not None:
+    layout = blas_helpers.matrix_layout(a)
+    if environment is not None:
         # A row-major symmetric matrix is its own transpose in column-major order, with the other triangle stored
-        layout = blas_helpers.require_layout(node, a)
         gpu = blas_helpers.cublas_dtype(a.desc.dtype)
         values = blas_helpers.scales(node, alpha=node.alpha, beta=node.beta)
         scalars, arg = blas_helpers.cublas_scalar_pointers(gpu, a.desc.dtype, **values)
@@ -83,10 +98,6 @@ def symv_call(node, state, sdfg, environment=None) -> SDFG:
         code = blas_helpers.cublas_call_code(environment, node, scalars, call)
         overwrites = blas_helpers.is_literal_scale(node, "beta", node.beta, 0)
         return blas_helpers.in_place_call(node, state, sdfg, "_yin", "_yout", code, overwrites=overwrites)
-    layout = blas_helpers.matrix_layout(a)
-    # CBLAS has no complex symv
-    if layout is None or prefix is None or a.desc.dtype.is_complex():
-        return ExpandSymvPure.expansion(node, state, sdfg)
     values = blas_helpers.scales(node, alpha=node.alpha, beta=node.beta)
     scalars, arg = blas_helpers.scalar_arguments(a.desc.dtype, **values)
     order = "CblasRowMajor" if layout.row_major else "CblasColMajor"
@@ -99,14 +110,48 @@ def symv_call(node, state, sdfg, environment=None) -> SDFG:
     return blas_helpers.in_place_call(node, state, sdfg, "_yin", "_yout", scalars + call, overwrites=overwrites)
 
 
+@library.expansion
+class ExpandSymvCUDABlock(ExpandTransformation):
+    """In-kernel SYMV by ONE thread block: each lane computes rows of ``_yout``, strided over the block."""
+
+    runs_inside_kernel = True
+    environments = [CUDA]
+
+    @classmethod
+    def unsupported(cls, node, state, sdfg):
+        return block.lanes_unsupported(node, blas_helpers.connector_sdfg(node, state, sdfg))
+
+    @staticmethod
+    def expansion(node, parent_state, parent_sdfg, **kwargs):
+        node.validate(parent_sdfg, parent_state)
+        ExpandSymvCUDABlock.require_supported(node, parent_state, parent_sdfg)
+        sdfg = blas_helpers.connector_sdfg(node, parent_state, parent_sdfg)
+        dtype = sdfg.arrays["_yout"].dtype
+        n = sdfg.arrays["_x"].shape[0]
+        a = block.symmetric_at(sdfg, "_A", node.uplo, "__i", "__j")
+        result, values = block.scaled_sum(sdfg, "_yin", node.alpha, node.beta, "__i")
+        code = block.coefficients(dtype, **values) + block.block_contraction_code(
+            [("__i", n)],
+            [("__j", n)],
+            f"{a} * {block.at(sdfg, '_x', '__j')}",
+            f"{block.at(sdfg, '_yout', '__i')} = {result};",
+            dtype.ctype,
+        )
+        return block.block_sdfg(node, parent_state, sdfg, code, tuple(values.values()))
+
+
 @library.node
 class Symv(nodes.LibraryNode):
     """BLAS ``?symv``: ``_yout = alpha * _A @ _x + beta * _yin`` for a symmetric ``_A`` of which only the upper
     (``uplo``) or the lower triangle is read."""
 
+    #: Its expansions read the operands from the memlet subsets (``blas_helpers.operand``)
+    operand_subsets = "squeeze"
+
     implementations = {
         "pure": ExpandSymvPure,
-        **vendor.vendor_expansions("Symv", symv_call),
+        **vendor.vendor_expansions("Symv", symv_call, symv_unsupported),
+        "CUDA (block strided)": ExpandSymvCUDABlock,
     }
     default_implementation = None
     matrix_connectors = ("_A",)

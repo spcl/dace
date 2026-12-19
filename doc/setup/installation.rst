@@ -39,10 +39,6 @@ DaCe natively supports this module, install with ``pip install opt_einsum``.
 **Sparse arrays and scientific operations**: ``scipy`` provides sparse data structures (e.g., CSR matrices) and
 scientific operations (such as convolution). Install with ``pip install scipy``.
 
-**MLIR support**: To use MLIR code directly in SDFGs, the ``pymlir`` module is necessary to parse the code. Install with
-``pip install pymlir``.
-
-
 Installing with ``pip``
 -----------------------
 
@@ -104,7 +100,7 @@ Troubleshooting
 Common issues with the DaCe Python module
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
-  * **Depedency errors**: If you are unable to install DaCe from ``pip`` due to a required dependency (most commonly CMake or ``scikit-build``
+  * **Depedency errors**: If you are unable to install DaCe from ``pip`` due to a required dependency (most commonly CMake
     on certain platforms), install CMake separately, make sure ``cmake`` is in your ``PATH`` environment variable, and
     try reinstalling DaCe.
   * **Missing includes/imports**: If you are using DaCe from the git repository (installed from source) and getting

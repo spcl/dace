@@ -6,7 +6,7 @@ from typing import Any
 
 import dace
 from dace import properties, symbolic
-from dace.libraries.blas.blas_helpers import matrix_view, stepped_strides
+from dace.libraries.blas.blas_helpers import collapsed_matrix, folds_by_beta, matrix_view, stepped_strides
 
 
 def _matrix_subset_size(subset):
@@ -17,6 +17,16 @@ def _matrix_subset_size(subset):
     :return: The size in the matrix view.
     """
     return matrix_view(subset)[0]
+
+
+def _collapsed_matrix(node, connector, size, strides):
+    """The matrix a ``Gemm`` reads an N-D operand as, from the split its node declares for ``connector``, else ``None``."""
+    from dace.libraries.blas.nodes.gemm import Gemm  # Avoid import loop
+
+    if not isinstance(node, Gemm) or len(size) == 2:
+        return None
+    split = node.split_of(connector)
+    return collapsed_matrix(size, strides, split) if split else None
 
 
 def _matrix_operand(operand):
@@ -33,6 +43,26 @@ def _matrix_operand(operand):
     return edge, desc, squeezed_size, squeezed_strides
 
 
+def compile_time_extent(extent, sdfg) -> int | None:
+    """``extent`` as an integer when it is a literal or names only compile-time constants of ``sdfg``
+    (``SDFG.specialize``), else ``None``.
+
+    :param extent: A symbolic or literal extent.
+    :param sdfg: The SDFG whose constants may resolve the extent's symbols.
+    """
+    try:
+        return int(symbolic.evaluate(extent, sdfg.constants))
+    except (TypeError, ValueError, KeyError, AttributeError):
+        return None
+
+
+def is_gemm_shape(a, b, c) -> bool:
+    """Whether the operands :func:`_get_matmul_operands` returned make a matrix-matrix product, which
+    ``SpecializeMatMul`` lowers to a ``Gemm``."""
+    size_a, size_b, size_c = a[4], b[4], c[4]
+    return len(size_c) == 2 and ((len(size_a) == 2 and len(size_b) == 2) or (len(a[2]) == 2 and len(b[2]) == 2))
+
+
 def _get_matmul_operands(node, state, sdfg, name_lhs="_a", name_rhs="_b", name_out="_c"):
     """Returns the matrix multiplication input edges, arrays, and shape."""
     res_lhs = None
@@ -47,6 +77,9 @@ def _get_matmul_operands(node, state, sdfg, name_lhs="_a", name_rhs="_b", name_o
             outer_array = sdfg.data(dace.sdfg.find_input_arraynode(state, edge).data)
             strides = stepped_strides(outer_array, edge.data.subset)
             squeezed_strides = [s for i, s in enumerate(strides) if i in squeezed_dims] or [1]
+            collapsed = _collapsed_matrix(node, edge.dst_conn, size, strides)
+            if collapsed:
+                squeezed_size, squeezed_strides = collapsed
             res = edge, outer_array, size, strides, squeezed_size, squeezed_strides
             if edge.dst_conn == name_lhs:
                 res_lhs = res
@@ -60,10 +93,18 @@ def _get_matmul_operands(node, state, sdfg, name_lhs="_a", name_rhs="_b", name_o
             outer_array = sdfg.data(dace.sdfg.find_output_arraynode(state, edge).data)
             strides = stepped_strides(outer_array, edge.data.subset)
             squeezed_strides = [s for i, s in enumerate(strides) if i in squeezed_dims] or [1]
+            collapsed = _collapsed_matrix(node, name_out, size, strides)
+            if collapsed:
+                squeezed_size, squeezed_strides = collapsed
             res_out = edge, outer_array, size, strides, squeezed_size, squeezed_strides
     for res, name in ((res_lhs, name_lhs), (res_rhs, name_rhs), (res_out, name_out)):
         if res is None:
             raise ValueError(f'Matrix multiplication connector "{name}" not found.')
+    from dace.libraries.blas.nodes.batched_matmul import BatchedMatMul  # Avoid import loop
+
+    # A node multiplying stacks of vectors reads each vector as the matrix it multiplies as
+    if isinstance(node, BatchedMatMul):
+        return node.as_matrices(state, res_lhs, res_rhs, res_out)
     return res_lhs, res_rhs, res_out
 
 
@@ -186,11 +227,15 @@ def _get_codegen_gemm_opts(node, state, sdfg, adesc, bdesc, cdesc, alpha, beta, 
 
     if not isinstance(node, BatchedMatMul):
         densify_matrix_operands(node, state, sdfg)
-    # M/N/K and the leading dimensions come from the matrix view the dispatcher matched.
+    # M/N/K and the leading dimensions come from the matrix view the dispatcher matched. A batched
+    # product keeps its batch dimensions, which that view's squeeze would fold into rows: the
+    # (A, 1, B) row block an ``abij,ab->aij`` einsum lowers to became an (A, B) matrix, and every batch
+    # multiplied the same rows. The pure expansion already reads the raw operands.
     adata, bdata, cdata = _get_matmul_operands(node, state, sdfg)
-    _, _, ashape, astride = _matrix_operand(adata)
-    _, _, bshape, bstride = _matrix_operand(bdata)
-    _, _, cshape, cstride = _matrix_operand(cdata)
+    view = (lambda operand: operand[:4]) if isinstance(node, BatchedMatMul) else _matrix_operand
+    _, _, ashape, astride = view(adata)
+    _, _, bshape, bstride = view(bdata)
+    _, _, cshape, cstride = view(cdata)
 
     if node.transA:
         ashape = list(reversed(ashape))
@@ -240,6 +285,41 @@ def _get_codegen_gemm_opts(node, state, sdfg, adesc, bdesc, cdesc, alpha, beta, 
     return opt
 
 
+def specialization(a, b, c) -> str | None:
+    """What :class:`SpecializeMatMul` lowers a product of operands ``a``, ``b`` into ``c`` to (``_get_matmul_operands``
+    tuples): ``gemm``, ``batched``, ``gemv``, ``gemvt``, ``dot``, or ``None`` for shapes it has no lowering for."""
+    size_a, size_b, size_c = a[4], b[4], c[4]
+    # A degenerate operand dimension is squeezed with a unit batch, so also check the output
+    is_batched = len(size_a) >= 3 or len(size_b) >= 3 or (len(size_c) >= 3 and (len(a[2]) >= 3 or len(b[2]) >= 3))
+    # Squeezing a unit dimension makes a matrix look like a vector: only a one-element result is a dot product
+    rank_a, rank_b = len(size_a), len(size_b)
+    squeezed = rank_a == rank_b == 1 and not all(symbolic.equal_valued(1, extent) for extent in size_c)
+    if squeezed:
+        rank_a, rank_b = len(a[2]), len(b[2])
+    if (squeezed and rank_a == rank_b == 2) or is_gemm_shape(a, b, c):
+        return "gemm"
+    if is_batched and len(size_a) >= 2 and len(size_b) >= 2:
+        return "batched"
+    if rank_a == 2 and rank_b == 1:
+        return "gemv"
+    if rank_a == 1 and rank_b == 2:
+        return "gemvt"
+    if rank_a == 1 and rank_b == 1:
+        return "dot"
+    return None
+
+
+def specialized_type(node, state, sdfg) -> type | None:
+    """The library node class :class:`SpecializeMatMul` lowers ``node`` to."""
+    from dace.libraries.blas.nodes.batched_matmul import BatchedMatMul
+    from dace.libraries.blas.nodes.dot import Dot
+    from dace.libraries.blas.nodes.gemm import Gemm
+    from dace.libraries.blas.nodes.gemv import Gemv
+
+    kinds = {"gemm": Gemm, "batched": BatchedMatMul, "gemv": Gemv, "gemvt": Gemv, "dot": Dot}
+    return kinds.get(specialization(*_get_matmul_operands(node, state, sdfg)))
+
+
 @dace.library.expansion
 class SpecializeMatMul(dace.transformation.transformation.ExpandTransformation):
     environments = []
@@ -247,23 +327,9 @@ class SpecializeMatMul(dace.transformation.transformation.ExpandTransformation):
     @staticmethod
     def expansion(node, state, sdfg):
         a, b, c = _get_matmul_operands(node, state, sdfg)
-        size_a = a[4]
-        size_b = b[4]
-        size_c = c[4]
+        kind = specialization(a, b, c)
 
-        # Check if this is a batched operation (at least one input has 3+ dimensions).
-        # A degenerate operand dimension is squeezed with a unit batch, so also check the output
-        is_batched = len(size_a) >= 3 or len(size_b) >= 3 or (len(size_c) >= 3 and (len(a[2]) >= 3 or len(b[2]) >= 3))
-
-        # Squeezing a unit dimension makes a matrix look like a vector: only a one-element result is a dot product
-        rank_a, rank_b = len(size_a), len(size_b)
-        squeezed = rank_a == rank_b == 1 and not all(symbolic.equal_valued(1, extent) for extent in size_c)
-        if squeezed:
-            rank_a, rank_b = len(a[2]), len(b[2])
-
-        if (squeezed and rank_a == rank_b == 2) or (
-            len(size_c) == 2 and ((len(size_a) == 2 and len(size_b) == 2) or (len(a[2]) == 2 and len(b[2]) == 2))
-        ):
+        if kind == "gemm":
             # Matrix and matrix -> GEMM
             from dace.libraries.blas.nodes.gemm import Gemm
 
@@ -290,14 +356,19 @@ class SpecializeMatMul(dace.transformation.transformation.ExpandTransformation):
                 transB=node.transB,
             )
             return gemm
-        elif is_batched and len(size_a) >= 2 and len(size_b) >= 2:
+        elif kind == "batched":
             # Batched matrix multiplication with broadcasting support
             # Handles: [b, m, k] @ [b, k, n], [b, m, k] @ [k, n], [m, k] @ [b, k, n], [b1, b2, m, k] @ [b1, b2, k, n], etc.
             from dace.libraries.blas.nodes.batched_matmul import BatchedMatMul
 
             result = BatchedMatMul(node.name + "bmm", location=node.location)
-        elif rank_a == 2 and rank_b == 1:
-            # Matrix and vector -> GEMV
+            result.transA, result.transB = node.transA, node.transB
+        elif kind == "gemv":
+            # Matrix and vector -> GEMV.  ``transA`` flows through:
+            # Fortran ``MATMUL(TRANSPOSE(A), v)`` arrives with the
+            # node's ``transA=True`` flag, A is read as the
+            # un-transposed (k, m) box, and Gemv treats it as A^T
+            # via the BLAS transpose flag.
             from dace.libraries.blas.nodes.gemv import Gemv
 
             # Rename inputs to match dot naming
@@ -305,8 +376,12 @@ class SpecializeMatMul(dace.transformation.transformation.ExpandTransformation):
             b[0].dst_conn = "_x"
             c[0].src_conn = "_y"
             result = Gemv(node.name + "gemv", location=node.location, transA=node.transA)
-        elif rank_a == 1 and rank_b == 2:
-            # Vector and matrix -> GEMV with transposed matrix
+        elif kind == "gemvt":
+            # Vector and matrix -> GEMV with transposed matrix.
+            # ``node.transA`` flipping the second operand
+            # corresponds to ``v @ A^T``; XOR with the implicit
+            # vector-side transpose so the BLAS flag carries the
+            # net effect.
             from dace.libraries.blas.nodes.gemv import Gemv
 
             # Rename inputs to match dot naming
@@ -314,7 +389,7 @@ class SpecializeMatMul(dace.transformation.transformation.ExpandTransformation):
             b[0].dst_conn = "_A"
             c[0].src_conn = "_y"
             result = Gemv(node.name + "gemvt", location=node.location, transA=not node.transB)
-        elif rank_a == 1 and rank_b == 1:
+        elif kind == "dot":
             # Vector and vector -> dot product
             from dace.libraries.blas.nodes.dot import Dot
 
@@ -326,7 +401,7 @@ class SpecializeMatMul(dace.transformation.transformation.ExpandTransformation):
             c[0].src_conn = "_result"
             result = Dot(node.name + "dot", location=node.location)
         else:
-            raise NotImplementedError(f"Matrix multiplication not implemented for shapes: {size_a} and {size_b}")
+            raise NotImplementedError(f"Matrix multiplication not implemented for shapes: {a[4]} and {b[4]}")
 
         result.alpha = node.alpha
         result.beta = node.beta
@@ -340,6 +415,8 @@ class MatMul(dace.sdfg.nodes.LibraryNode):
     computational operators, namely GEMM, batched matrix multiplication,
     GEMV, and DOT."""
 
+    operand_subsets = "squeeze"
+
     # Global properties
     implementations = {
         "specialize": SpecializeMatMul,
@@ -352,13 +429,16 @@ class MatMul(dace.sdfg.nodes.LibraryNode):
         category="Semantics",
         desc="A scalar which will be multiplied with A @ B before adding C",
     )
+
+    def folds_onto_output(self) -> bool:
+        return folds_by_beta(self.beta)
+
     beta = properties.Property(
         allow_none=False,
         default=0,
         category="Semantics",
         desc="A scalar which will be multiplied with C before adding C",
     )
-
     transA = properties.Property(dtype=bool, default=False, desc="Whether to transpose A before multiplying")
     transB = properties.Property(dtype=bool, default=False, desc="Whether to transpose B before multiplying")
 

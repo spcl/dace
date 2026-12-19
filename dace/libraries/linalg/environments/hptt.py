@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+import ctypes.util
 import os
 
 from dace import config, library
@@ -13,11 +14,17 @@ class HPTT:
     cmake_link_flags = []
     cmake_files = []
 
-    headers = ["hptt.h"]
+    # The plan cache the C++ calls go through; it includes hptt.h
+    headers = ["../include/dace_hptt.h"]
     state_fields = []
     init_code = ""
     finalize_code = ""
     dependencies = []
+
+    @staticmethod
+    def is_installed() -> bool:
+        """Whether HPTT is on this host: ``HPTT_ROOT`` names an install, or ``libhptt`` is on the loader path."""
+        return "HPTT_ROOT" in os.environ or ctypes.util.find_library("hptt") is not None
 
     @staticmethod
     def cmake_includes():

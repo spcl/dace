@@ -4,8 +4,9 @@ from dace import SDFG, SDFGState, library, properties
 from dace import memlet as mm
 from dace.codegen.common import sym2cpp
 from dace.frontend.common import op_repository as oprepo
-from dace.libraries.blas import blas_helpers, vendor
+from dace.libraries.blas import blas_helpers, block, vendor
 from dace.libraries.blas.blas_helpers import operand
+from dace.libraries.standard.environments.cuda import CUDA
 from dace.sdfg import nodes
 from dace.transformation.transformation import ExpandTransformation
 
@@ -30,33 +31,61 @@ class ExpandScalPure(ExpandTransformation):
         return sdfg
 
 
+def scal_unsupported(node, state, sdfg, gpu_environment) -> str | None:
+    return blas_helpers.vendor_unsupported(node, state, sdfg, gpu_environment, "_x", ())
+
+
 def scal_call(node, state, sdfg, environment=None) -> SDFG:
     """``_res = _x``, then ``?scal`` scales ``_res`` in place, through CBLAS or the GPU library of ``environment``."""
     x, res = operand(node, state, sdfg, "_x"), operand(node, state, sdfg, "_res")
     dtype = x.desc.dtype
     if environment is not None:
         gpu = blas_helpers.cublas_dtype(dtype)
-        if gpu is None:
-            return ExpandScalPure.expansion(node, state, sdfg)
         scalars, arg = blas_helpers.cublas_scalar_pointers(gpu, dtype, **blas_helpers.scales(node, alpha=node.a))
         call = f"{gpu.routine('scal')}({blas_helpers.CUBLAS_HANDLE}, {sym2cpp(x.shape[0])}, {arg['alpha']}, {gpu.pointer('__res')}, {sym2cpp(res.strides[0])})"
         code = blas_helpers.cublas_call_code(environment, node, scalars, call)
         return blas_helpers.in_place_call(node, state, sdfg, "_x", "_res", code)
     prefix = blas_helpers.blas_prefix(dtype)
-    if prefix is None:
-        return ExpandScalPure.expansion(node, state, sdfg)
     scalars, arg = blas_helpers.scalar_arguments(dtype, **blas_helpers.scales(node, alpha=node.a))
     call = f"cblas_{prefix.lower()}scal({sym2cpp(x.shape[0])}, {arg['alpha']}, __res, {sym2cpp(res.strides[0])});"
     return blas_helpers.in_place_call(node, state, sdfg, "_x", "_res", scalars + call)
+
+
+@library.expansion
+class ExpandScalCUDABlock(ExpandTransformation):
+    """In-kernel SCAL by ONE thread block: each lane scales elements, strided over the block."""
+
+    runs_inside_kernel = True
+    environments = [CUDA]
+
+    @classmethod
+    def unsupported(cls, node, state, sdfg):
+        return block.lanes_unsupported(node, blas_helpers.connector_sdfg(node, state, sdfg))
+
+    @staticmethod
+    def expansion(node, parent_state, parent_sdfg, **kwargs):
+        node.validate(parent_sdfg, parent_state)
+        ExpandScalCUDABlock.require_supported(node, parent_state, parent_sdfg)
+        sdfg = blas_helpers.connector_sdfg(node, parent_state, parent_sdfg)
+        dtype = sdfg.arrays["_res"].dtype
+        store = f"{block.at(sdfg, '_res', '__i')} = __a * {block.at(sdfg, '_x', '__i')};"
+        code = block.coefficients(dtype, a=node.a) + block.block_contraction_code(
+            [("__i", sdfg.arrays["_res"].shape[0])], [], "", store, dtype.ctype
+        )
+        return block.block_sdfg(node, parent_state, sdfg, code, (node.a,))
 
 
 @library.node
 class Scal(nodes.LibraryNode):
     """BLAS ``?scal``: ``_res = a * _x`` for vectors."""
 
+    #: Its expansions read the operands from the memlet subsets (``blas_helpers.operand``)
+    operand_subsets = "squeeze"
+
     implementations = {
         "pure": ExpandScalPure,
-        **vendor.vendor_expansions("Scal", scal_call),
+        **vendor.vendor_expansions("Scal", scal_call, scal_unsupported),
+        "CUDA (block strided)": ExpandScalCUDABlock,
     }
     default_implementation = None
     matrix_connectors = ()

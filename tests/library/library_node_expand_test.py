@@ -3,6 +3,8 @@
 import copy
 import os
 import sys
+import types
+from unittest import mock
 
 import numpy as np
 import pytest
@@ -227,6 +229,36 @@ def test_expansion_with_keyword_arguments():
     assert found_tiled_map2, "Could not find the tiled_map in the second expanded SDFG"
 
 
+def test_change_default_restores_after_exception():
+    """change_default must restore the library's prior default even when the `with` body raises --
+    a plain `yield` with no try/finally leaks the changed default into whatever runs next on the
+    same worker (e.g. a later test picking up 'MKL' left behind by a failed one)."""
+    lib = types.SimpleNamespace(default_implementation="original")
+    with pytest.raises(RuntimeError, match="boom"):
+        with library.change_default(lib, "temporary"):
+            assert lib.default_implementation == "temporary"
+            raise RuntimeError("boom")
+    assert lib.default_implementation == "original"
+
+
+def test_a_library_default_the_node_lacks_raises_instead_of_expanding_pure():
+    """``linalg`` defaults to ``OpenBLAS``, which a node without that implementation must not silently replace."""
+    from dace.libraries.linalg.nodes.tensordot import TensorDot
+
+    sdfg = SDFG("missing_implementation")
+    for name, shape in (("A", [3, 4]), ("B", [4, 5]), ("C", [3, 5])):
+        sdfg.add_array(name, shape, dace.float64)
+    state = sdfg.add_state()
+    node = TensorDot("contract", left_axes=[1], right_axes=[0])
+    state.add_node(node)
+    for conn, name in (("_left_tensor", "A"), ("_right_tensor", "B")):
+        state.add_edge(state.add_read(name), None, node, conn, dace.Memlet.from_array(name, sdfg.arrays[name]))
+    state.add_edge(node, "_out_tensor", state.add_write("C"), None, dace.Memlet.from_array("C", sdfg.arrays["C"]))
+    with mock.patch.object(TensorDot, "default_implementation", None):
+        with pytest.raises(KeyError, match="Unknown implementation for node TensorDot: OpenBLAS"):
+            sdfg.expand_library_nodes()
+
+
 if __name__ == "__main__":
     test_new_library_node_expand_interface()
     test_old_library_node_expand_interface()
@@ -237,3 +269,5 @@ if __name__ == "__main__":
     test_functional_correctness()
     test_implementation_override()
     test_expansion_with_keyword_arguments()
+    test_change_default_restores_after_exception()
+    test_a_library_default_the_node_lacks_raises_instead_of_expanding_pure()

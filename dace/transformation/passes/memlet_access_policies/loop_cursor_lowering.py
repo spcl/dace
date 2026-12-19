@@ -29,13 +29,13 @@ from dace.sdfg.state import LoopRegion
 from dace.subsets import Range
 from dace.transformation import gpu_helpers
 from dace.transformation.passes.analysis import loop_analysis
+from dace.transformation.passes.analysis.loop_analysis import enclosing_loops
 from dace.transformation.passes.memlet_access_policies.assign_loop_cursors import (
     OffsetDecomposition,
     decompose_on_path,
 )
 from dace.transformation.passes.memlet_access_policies.helpers import (
     GlobalPath,
-    enclosing_loops,
     flat_addressable_array,
     flat_length,
     inner_symbols,
