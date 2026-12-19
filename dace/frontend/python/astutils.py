@@ -365,6 +365,29 @@ def slice_to_subscript(arrname, range):
     return ast.parse(f"{arrname}[{range}]").body[0].value
 
 
+def _negative_index_literal(node) -> bool:
+    """Returns True if ``node`` is a negative integer literal, as in ``A[-1]``.
+
+    Only plain negative constants denote Python-style negative indexing. A computed
+    expression that merely folds to a negative value (e.g. ``(-1) + (-9)``, produced by
+    constant/symbol propagation of Fortran-style offset arithmetic) is an ordinary
+    index and must not be shifted by the array's shape.
+    """
+    negated = False
+    if isinstance(node, ast.UnaryOp):
+        if not isinstance(node.op, ast.USub):
+            return False
+        node = node.operand
+        negated = True
+    if not isinstance(node, ast.Constant):
+        return False
+    value = node.value
+    # ``bool`` is a subclass of ``int``, but True/False are not negative indices.
+    if not isinstance(value, int) or isinstance(value, bool):
+        return False
+    return (-value if negated else value) < 0
+
+
 def astrange_to_symrange(astrange, arrays, arrname=None):
     """Converts an AST range (array, [(start, end, skip)]) to a symbolic math
     range, using the obtained array sizes and resolved symbols."""
@@ -401,14 +424,16 @@ def astrange_to_symrange(astrange, arrays, arrname=None):
             if begin is None:
                 begin = symbolic.pystr_to_symbolic(0)
             else:
+                begin_node = begin
                 begin = symbolic.pystr_to_symbolic(unparse(begin))
-                if (begin < 0) == True:
+                if _negative_index_literal(begin_node):
                     begin += arrdesc.shape[i]
             if end is None and arrname is None:
                 raise SyntaxError("Cannot define range without end")
             elif end is not None:
+                end_node = end
                 end = symbolic.pystr_to_symbolic(unparse(end)) - 1
-                if (end < 0) == True:
+                if _negative_index_literal(end_node):
                     end += arrdesc.shape[i]
             else:
                 end = symbolic.pystr_to_symbolic(symbolic.symbol_name_or_value(arrdesc.shape[i])) - 1
@@ -418,8 +443,9 @@ def astrange_to_symrange(astrange, arrays, arrname=None):
                 skip = symbolic.pystr_to_symbolic(unparse(skip))
         else:
             # In the case where a single element is given
+            begin_node = r
             begin = symbolic.pystr_to_symbolic(unparse(r))
-            if (begin < 0) == True:
+            if _negative_index_literal(begin_node):
                 begin += arrdesc.shape[i]
             end = begin
             skip = symbolic.pystr_to_symbolic(1)
