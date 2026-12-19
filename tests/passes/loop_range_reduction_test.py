@@ -674,7 +674,7 @@ def test_map_iteration_space_symexpr_bounds() -> None:
 
     assert info is not None
     assert info.itervar == "i"
-    assert info.end == bound.expr
+    assert info.end == dace.symbol("N", dace.int64) - 1  # The exact expression, with the type of the symbol in the SDFG
     assert reduced_ranges(ast.parse("i >= 1", mode="eval").body, info) is not None
 
 
@@ -1090,6 +1090,40 @@ def test_map_split_three_ranges_symbolic_disjunction() -> None:
     b = np.zeros(20)
     sdfg(A=a, B=b)
     assert np.allclose(b, _reference(np.array([0, 1, 8, 16, 17, 18, 19])))
+
+
+@pytest.mark.parametrize("use_map", [False, True])
+@pytest.mark.parametrize("dtype", [dace.int32, dace.int64])
+def test_symbols_with_assumptions(use_map: bool, dtype: dace.typeclass) -> None:
+    """Conditions are compared to bounds whose symbols are declared with other types and assumptions."""
+    size = dace.symbol("size", dtype=dtype, positive=True)
+
+    @dace.program
+    def loop(A: dace.float64[size], B: dace.float64[size]):
+        for i in range(size):
+            if i == size - 1:
+                B[i] = A[i] * 2.0
+
+    @dace.program
+    def mapped(A: dace.float64[size], B: dace.float64[size]):
+        for i in dace.map[0:size]:
+            if i == size - 1:
+                B[i] = A[i] * 2.0
+
+    sdfg = (mapped if use_map else loop).to_sdfg(simplify=True)
+    assert _apply(sdfg) == (_ONE_MAP if use_map else _ONE_LOOP)
+    assert len(_conditionals(sdfg)) == 0
+    if use_map:
+        assert _map_ranges(sdfg) == ["size - 1"]  # ``size`` is still known to be positive
+    else:
+        (region,) = [b for b in sdfg.all_control_flow_regions() if isinstance(b, LoopRegion)]
+        assert "Min" not in region.loop_condition.as_string
+    a = np.random.rand(9)
+    b = np.zeros(9)
+    sdfg(A=a, B=b, size=9)
+    expected = np.zeros(9)
+    expected[8] = a[8] * 2.0
+    assert np.allclose(b, expected)
 
 
 if __name__ == "__main__":

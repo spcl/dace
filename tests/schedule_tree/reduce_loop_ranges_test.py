@@ -541,6 +541,36 @@ def test_stree_sibling_guards_not_paired_when_first_branch_changes_condition() -
     assert np.allclose(b, expected)
 
 
+@pytest.mark.parametrize("use_map", [False, True])
+@pytest.mark.parametrize("dtype", [dace.int32, dace.int64])
+def test_stree_symbols_with_assumptions(use_map: bool, dtype: dace.typeclass) -> None:
+    """Conditions are compared to bounds whose symbols are declared with other types and assumptions."""
+    size = dace.symbol("size", dtype=dtype, positive=True)
+
+    @dace.program
+    def loop(A: dace.float64[size], B: dace.float64[size]):
+        for i in range(size):
+            if i < size - 2:
+                B[i] = A[i] * 2.0
+
+    @dace.program
+    def mapped(A: dace.float64[size], B: dace.float64[size]):
+        for i in dace.map[0:size]:
+            if i < size - 2:
+                B[i] = A[i] * 2.0
+
+    stree = _tree((mapped if use_map else loop).to_sdfg())
+    assert _reduce(stree) == 1
+    assert not _nodes(stree, tn.IfScope)
+    assert "Min" not in (_map_ranges(stree) if use_map else _for_headers(stree))[0]
+    a = np.random.rand(9)
+    b = np.zeros(9)
+    _run(stree, A=a, B=b, size=9)
+    expected = np.zeros(9)
+    expected[:7] = a[:7] * 2.0
+    assert np.allclose(b, expected)
+
+
 if __name__ == "__main__":
     import sys
 

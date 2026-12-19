@@ -80,6 +80,22 @@ def _constant_int(expr: symbolic.SymbolicType, repository: Any) -> int | None:
     return int(value) if float(value) == int(value) else None
 
 
+def _repository_symbol(name: str, repository: Any) -> symbolic.symbol:
+    """The symbol that stands for ``name`` in bounds and conditions, with the type given by the repository."""
+    if name in repository.symbols:
+        return symbolic.symbol(name, repository.symbols[name])
+    return symbolic.symbol(name)
+
+
+def _with_repository_symbols(expr: symbolic.SymbolicType, repository: Any) -> sympy.Expr:
+    """``expr`` in terms of the symbols of the repository. The bounds of a loop are parsed from strings, and those of a
+    map may use symbols declared with assumptions (e.g., ``positive=True``). Symbols that differ in type or assumptions
+    are not equal, so bounds and conditions could not be compared otherwise."""
+    expr = symbolic.pystr_to_symbolic(expr.expr if isinstance(expr, symbolic.SymExpr) else expr)
+    names = {s.name for s in expr.free_symbols}
+    return symbolic.replace_symbols(expr, {name: _repository_symbol(name, repository) for name in names})
+
+
 def loop_iteration_space(loop: LoopRegion, repository: Any, body_defined: set[str]) -> IterationSpace | None:
     """Iteration variable, bounds and (constant, non-zero) stride of a canonical for-loop header, or ``None``.
 
@@ -119,6 +135,7 @@ def loop_iteration_space(loop: LoopRegion, repository: Any, body_defined: set[st
     # symbols they depend on must not change inside the loop.
     if any(s.name in body_defined for s in start.free_symbols | end.free_symbols):
         return None
+    start, end = _with_repository_symbols(start, repository), _with_repository_symbols(end, repository)
     return IterationSpace(repository, itervar, start, end, stride, op, body_defined)
 
 
@@ -132,8 +149,7 @@ def map_iteration_space(map_node: nodes.Map, dim: int, repository: Any) -> Itera
     others = {p for p in map_node.params if p != param}
     if any(name in others or name == param for name in symbolic.symlist((begin, end))):
         return None
-    begin = begin.expr if isinstance(begin, symbolic.SymExpr) else begin
-    end = end.expr if isinstance(end, symbolic.SymExpr) else end
+    begin, end = _with_repository_symbols(begin, repository), _with_repository_symbols(end, repository)
     return IterationSpace(repository, param, begin, end, stride, ast.LtE, others)
 
 
@@ -160,8 +176,8 @@ def _symbolic_bound(node: ast.expr, info: IterationSpace) -> sympy.Expr | None:
             values[name] = symbolic.pystr_to_symbolic(repository.constants[name])
         elif name in repository.arrays or name in repository.constants:
             return None
-        elif name in repository.symbols:
-            values[name] = symbolic.symbol(name, repository.symbols[name])
+        else:
+            values[name] = _repository_symbol(name, repository)
     try:
         bound = symbolic.pystr_to_symbolic(ast.unparse(node))
     except (TypeError, ValueError, SyntaxError, sympy.SympifyError):
@@ -388,10 +404,14 @@ def reduced_loop_header(info: IterationSpace, interval: Interval) -> tuple[str |
 
 
 def reduced_map_range(map_range: subsets.Range, dim: int, info: IterationSpace, interval: Interval) -> subsets.Range:
-    """``map_range`` with dimension ``dim`` (the iteration space ``info``) restricted to ``interval``."""
+    """``map_range`` with dimension ``dim`` (the iteration space ``info``) restricted to ``interval``. The new bounds use
+    the symbols of the original ones, which may be declared with assumptions."""
     first = _first_iterate(info, interval)
     last = info.end if interval.hi is None else sympy.Min(info.end, interval.hi)
     new_ranges = [rng + (tile,) for rng, tile in zip(map_range.ranges, map_range.tile_sizes)]
-    begin, _, step, tile = new_ranges[dim]
-    new_ranges[dim] = (begin if first is None else first, last, step, tile)
+    begin, end, step, tile = new_ranges[dim]
+    declared = symbolic.symlist((begin, end))
+    if first is not None:
+        begin = symbolic.replace_symbols(first, declared)
+    new_ranges[dim] = (begin, symbolic.replace_symbols(last, declared), step, tile)
     return subsets.Range(new_ranges)
