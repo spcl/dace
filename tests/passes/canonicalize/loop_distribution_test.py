@@ -555,6 +555,39 @@ def test_refused_split_would_have_changed_the_values():
     assert not np.allclose(got_t, ref_t), "the reader MUST diverge -- otherwise this pins nothing"
 
 
+def test_a_split_keeps_the_symbols_an_edge_assigns_to_the_block_it_enters():
+    """An edge's assignments feed the block it enters, so they travel with that block: here ``s`` enters ``b``,
+    which starts its own loop, and ``t`` enters ``c``, whose predecessor in its group is no longer ``b``."""
+    sdfg = dace.SDFG("split_keeps_edge_assignments")
+    sdfg.add_symbol("N", dace.int64)
+    sdfg.add_symbol("s", dace.float64)
+    sdfg.add_symbol("t", dace.float64)
+    for name in ("x", "y", "z", "w"):
+        sdfg.add_array(name, ["N"], dace.float64)
+    loop = LoopRegion("body_loop", "i < N", "i", "i = 0", "i = i + 1")
+    sdfg.add_node(loop, is_start_block=True)
+    blocks = []
+    for label, out, value in (("a", "y", "1.0"), ("b", "z", "s"), ("c", "w", "t")):
+        state = loop.add_state(label, is_start_block=not blocks)
+        tasklet = state.add_tasklet(label, {}, {"o"}, f"o = {value}")
+        state.add_edge(tasklet, "o", state.add_write(out), None, dace.Memlet(f"{out}[i]"))
+        blocks.append(state)
+    a, b, c = blocks
+    loop.add_edge(a, b, dace.InterstateEdge(assignments={"s": "x[0]"}))
+    loop.add_edge(b, c, dace.InterstateEdge(assignments={"t": "x[1]"}))
+
+    LoopFission._fission_blocks(loop, [[a, c], [b]])
+    sdfg.validate()
+    assigned = {name for edge in sdfg.all_interstate_edges() for name in edge.data.assignments}
+    assert {"s", "t"} <= assigned, "a split dropped the edge that assigns a symbol"
+
+    size = 5
+    x = np.arange(1.0, size + 1)
+    y, z, w = np.zeros(size), np.zeros(size), np.zeros(size)
+    sdfg(x=x, y=y, z=z, w=w, N=size)
+    assert np.allclose(y, 1.0) and np.allclose(z, x[0]) and np.allclose(w, x[1])
+
+
 def test_over_approximated_footprint_is_refused():
     """A child whose per-parent-iteration footprint is a RANGE cannot be shown disjoint from the
     next iteration's, so the pair stays together. The over-approximation refuses; it never assumes

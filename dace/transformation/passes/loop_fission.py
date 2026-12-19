@@ -802,6 +802,8 @@ class LoopFission(ppl.Pass):
         last_group = {order[i]: gi for gi, idxs in enumerate(keep_idx) for i in idxs}
         # An edge between two blocks that stay adjacent keeps its data (a symbol it assigns feeds the next block).
         kept_edges = edge_data_by_ends(loop)
+        # The dependence model charges an edge's assignments to the block it enters: they travel with that block.
+        entering = {dst: data for (_, dst), data in kept_edges.items() if data.assignments}
         # The loop without its body, copied once per group: a body split n ways is not copied n times whole.
         memo = {id(b): b for b in loop.nodes()}
         memo.update((id(e.data), e.data) for e in loop.edges())
@@ -829,11 +831,16 @@ class LoopFission(ppl.Pass):
             for a, b in zip(originals, originals[1:]):
                 data = kept_edges.get((a, b))
                 if data is None:
-                    data = InterstateEdge()
+                    data = copy.deepcopy(entering[b]) if b in entering else InterstateEdge()
                 elif claimed[a] is not a or claimed[b] is not b:
                     data = copy.deepcopy(data)
                 clone.add_edge(claimed[a], claimed[b], data)
-            clone.start_block = clone.node_id(claimed[originals[0]])
+            first = originals[0]
+            if first in entering:
+                entry = clone.add_state(f"{clone.label}_entry", is_start_block=True)
+                clone.add_edge(entry, claimed[first], copy.deepcopy(entering[first]))
+            else:
+                clone.start_block = clone.node_id(claimed[first])
             clones.append(clone)
 
         splice_clones(loop, clones)
