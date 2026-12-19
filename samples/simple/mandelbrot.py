@@ -8,9 +8,9 @@ import numpy as np
 
 import dace
 
-# Define symbols for output size
-W = dace.symbol("W")
-H = dace.symbol("H")
+# Define positive symbols for output size so symbolic analysis can simplify bounds better
+W = dace.symbol("W", positive=True)
+H = dace.symbol("H", positive=True)
 
 
 @dace.program

@@ -1692,6 +1692,7 @@ class ProgramVisitor(ExtNodeVisitor):
                 params, map_inputs = self._parse_map_inputs(node.name, params, node)
                 map_symbols = self._symbols_from_params(params, map_inputs)
                 entry, exit = state.add_map(node.name, ndrange=params, debuginfo=self.current_lineinfo)
+                self._restore_defined_symbols(entry.map.range)
             elif "consume" in dec:
                 (stream_name, stream_elem, PE_tuple, condition, chunksize) = self._parse_consume_inputs(node)
                 params = [PE_tuple, (stream_elem, self.sdfg.arrays[stream_name].dtype)]
@@ -2456,6 +2457,24 @@ class ProgramVisitor(ExtNodeVisitor):
 
         return previous_last_block, first_inner_block, last_inner_block, return_stmt
 
+    def _restore_defined_symbols(self, rng: subsets.Range) -> None:
+        """Restore declared symbol objects (and their dtype/assumptions) parsed from range strings."""
+        sym_map = {k: v for k, v in self.defined.items() if isinstance(v, sympy.Symbol)}
+        if not sym_map:
+            return
+        for i, (rb, re, rs) in enumerate(rng.ranges):
+            rng.ranges[i] = (
+                rb.xreplace({s: sym_map[s.name] for s in rb.free_symbols if s.name in sym_map})
+                if isinstance(rb, sympy.Basic)
+                else rb,
+                re.xreplace({s: sym_map[s.name] for s in re.free_symbols if s.name in sym_map})
+                if isinstance(re, sympy.Basic)
+                else re,
+                rs.xreplace({s: sym_map[s.name] for s in rs.free_symbols if s.name in sym_map})
+                if isinstance(rs, sympy.Basic)
+                else rs,
+            )
+
     def _replace_with_global_symbols(self, expr: sympy.Expr) -> sympy.Expr:
         repldict = dict()
         for s in expr.free_symbols:
@@ -2497,6 +2516,7 @@ class ProgramVisitor(ExtNodeVisitor):
                 debuginfo=self.current_lineinfo,
                 schedule=schedule,
             )
+            self._restore_defined_symbols(me.map.range)
             # body = SDFG('MapBody')
             body, inputs, outputs, symbols = self._parse_subprogram(
                 self.name,

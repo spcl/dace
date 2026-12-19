@@ -13,10 +13,10 @@ except (ImportError, ModuleNotFoundError):
     print("This sample requires scipy to validate. Validation will be disabled")
     sp = None
 
-# Define sparse array sizes
-W = dace.symbol("W")
-H = dace.symbol("H")
-nnz = dace.symbol("nnz")
+# Define positive sparse array sizes so symbolic analysis can simplify bounds better
+W = dace.symbol("W", positive=True)
+H = dace.symbol("H", positive=True)
+nnz = dace.symbol("nnz", positive=True)
 
 
 # Define dace program with type hints to enable Ahead-Of-Time compilation

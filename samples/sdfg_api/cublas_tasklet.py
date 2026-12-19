@@ -14,10 +14,10 @@ else:
     dc.Config.append("compiler", "cpu", "libs", value="libcublas.so")
 ######################################################################
 
-# Create symbols
-M = dc.symbol("M")
-K = dc.symbol("K")
-N = dc.symbol("N")
+# Create positive dimension symbols so symbolic analysis can simplify bounds better
+M = dc.symbol("M", positive=True)
+K = dc.symbol("K", positive=True)
+N = dc.symbol("N", positive=True)
 
 # Create a GPU SDFG with a custom C++ tasklet
 sdfg = dc.SDFG("cublastest")
