@@ -1,6 +1,9 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
 """Tests for the schedule-tree guard folding and index-set splitting passes."""
 
+from collections.abc import Callable
+from typing import Any
+
 import numpy as np
 import pytest
 
@@ -62,7 +65,7 @@ def _split(stree: tn.ScheduleTreeRoot) -> int:
     return count
 
 
-def _run(stree: tn.ScheduleTreeRoot, **kwargs):
+def _run(stree: tn.ScheduleTreeRoot, **kwargs: Any) -> None:
     # Simplification of the converted SDFG follows the configuration, as in ``roundtrip_test``.
     sdfg = stree.as_sdfg(simplify=dace.config.Config.get_bool("optimizer", "automatic_simplification"))
     sdfg(**kwargs)
@@ -73,7 +76,7 @@ def _run(stree: tn.ScheduleTreeRoot, **kwargs):
 # ----------------------------------------------------------------------------------------------------------------------
 
 
-def test_fold_atom_implied_by_loop_range():
+def test_fold_atom_implied_by_loop_range() -> None:
 
     @dace.program
     def prog(A: dace.float64[N], B: dace.float64[N]):
@@ -95,7 +98,7 @@ def test_fold_atom_implied_by_loop_range():
     assert np.allclose(b, expected)
 
 
-def test_fold_removes_never_taken_and_splices_always_taken():
+def test_fold_removes_never_taken_and_splices_always_taken() -> None:
 
     @dace.program
     def prog(A: dace.float64[N], B: dace.float64[N]):
@@ -118,7 +121,7 @@ def test_fold_removes_never_taken_and_splices_always_taken():
     assert np.allclose(b, expected)
 
 
-def test_fold_elif_promoted_to_if_and_else_kept():
+def test_fold_elif_promoted_to_if_and_else_kept() -> None:
 
     @dace.program
     def prog(A: dace.float64[N], B: dace.float64[N]):
@@ -140,7 +143,7 @@ def test_fold_elif_promoted_to_if_and_else_kept():
     assert np.allclose(b, np.where(a > 0.5, 2.0, 3.0))
 
 
-def test_fold_nested_condition_narrows_range():
+def test_fold_nested_condition_narrows_range() -> None:
     """``i < 5`` inside ``if i < 3`` always holds; symbolic bounds need the ``Min``-aware comparison."""
 
     @dace.program
@@ -155,7 +158,7 @@ def test_fold_nested_condition_narrows_range():
     assert _conditions(stree) == ["(i < 3)"]
 
 
-def test_fold_constant_array_atom():
+def test_fold_constant_array_atom() -> None:
 
     @dace.program
     def prog(A: dace.float64[8], B: dace.float64[8], cstarr: dace.int32[8]):
@@ -177,7 +180,7 @@ def test_fold_constant_array_atom():
         assert np.allclose(b, expected)
 
 
-def test_fold_does_not_use_symbol_assigned_in_body():
+def test_fold_does_not_use_symbol_assigned_in_body() -> None:
     """A bound that the loop body reassigns is not loop-invariant; nothing may be folded against it."""
     sdfg = dace.SDFG("fold_assigned_symbol")
     sdfg.add_array("A", [10], dace.float64)
@@ -198,7 +201,7 @@ def test_fold_does_not_use_symbol_assigned_in_body():
 # ----------------------------------------------------------------------------------------------------------------------
 
 
-def test_split_outer_loop_on_guards_in_inner_loop():
+def test_split_outer_loop_on_guards_in_inner_loop() -> None:
     """Guards on ``j`` inside the ``i`` loop split the ``j`` loop (the pattern of stencil boundary conditions)."""
 
     @dace.program
@@ -228,7 +231,9 @@ def test_split_outer_loop_on_guards_in_inner_loop():
 
 @pytest.mark.parametrize("callback_is_direct_child", [True, False])
 @pytest.mark.parametrize("exclude_callback_loops", [True, False])
-def test_split_excludes_loops_with_direct_callback_child(callback_is_direct_child, exclude_callback_loops):
+def test_split_excludes_loops_with_direct_callback_child(
+    callback_is_direct_child: bool, exclude_callback_loops: bool
+) -> None:
     sdfg = dace.SDFG("split_callback")
     sdfg.add_symbol("cb", dace.callback(None))
     sdfg.add_state(is_start_block=True)
@@ -247,7 +252,7 @@ def test_split_excludes_loops_with_direct_callback_child(callback_is_direct_chil
 
 
 @pytest.mark.parametrize("min_trip_count", [1, 8])
-def test_split_both_dimensions_of_nested_loops(min_trip_count):
+def test_split_both_dimensions_of_nested_loops(min_trip_count: int) -> None:
     """Splitting ``j`` yields a boundary row (1 iteration) and the interior (15). The inner loop is split in both
     only without a trip-count threshold; with one, the boundary row keeps its (folded) guard on ``i``."""
 
@@ -274,7 +279,7 @@ def test_split_both_dimensions_of_nested_loops(min_trip_count):
     assert np.allclose(b, expected)
 
 
-def test_split_map_privatizes_transients():
+def test_split_map_privatizes_transients() -> None:
 
     @dace.program
     def prog(A: dace.float64[10], B: dace.float64[10]):
@@ -296,7 +301,7 @@ def test_split_map_privatizes_transients():
     assert np.allclose(b, expected)
 
 
-def test_split_loop_keeps_values_flowing_between_parts():
+def test_split_loop_keeps_values_flowing_between_parts() -> None:
     """A value written in the first iterations and read in later ones must reach the later copies (no renaming)."""
 
     @dace.program
@@ -316,7 +321,7 @@ def test_split_loop_keeps_values_flowing_between_parts():
     assert np.allclose(b, a[0] * 5.0 + a)
 
 
-def test_split_constant_array_guard():
+def test_split_constant_array_guard() -> None:
 
     sdfg = dace.SDFG("split_constant_array")
     sdfg.add_array("A", [8, 4], dace.float64)
@@ -348,7 +353,7 @@ def _scale_tasklet(index: str, factor: float) -> tn.TaskletNode:
     )
 
 
-def test_split_not_applied_when_loop_variable_read_after():
+def test_split_not_applied_when_loop_variable_read_after() -> None:
 
     @dace.program
     def prog(A: dace.float64[20], B: dace.float64[20], out: dace.int64[1]):
@@ -362,7 +367,7 @@ def test_split_not_applied_when_loop_variable_read_after():
     assert _split(stree) == 0
 
 
-def test_split_not_applied_with_break():
+def test_split_not_applied_with_break() -> None:
     sdfg = dace.SDFG("split_break")
     sdfg.add_array("A", [10], dace.float64)
     sdfg.add_state(is_start_block=True)
@@ -412,7 +417,7 @@ def _mask_tree(between: list = None) -> tn.ScheduleTreeRoot:
     return stree
 
 
-def test_substitute_mask_then_split_on_constant():
+def test_substitute_mask_then_split_on_constant() -> None:
     stree = _mask_tree()
     assert forward_substitute_conditions(stree) == 1
     assert _conditions(stree) == ["(cst[k] > 0)"]
@@ -462,7 +467,7 @@ def _mask_value_tree(code: str, inputs: dict, condition: str, wcr: str = None) -
         ("f", {"f": "flag[0]"}, "mask == 1", "(flag == 1)"),
     ],
 )
-def test_substitute_converts_to_boolean(code, inputs, condition, expected):
+def test_substitute_converts_to_boolean(code: str, inputs: dict[str, str], condition: str, expected: str) -> None:
     """A boolean container holds 0 or 1 whatever is assigned to it, so a condition must not see the original value."""
     stree = _mask_value_tree(code, inputs, condition)
     assert forward_substitute_conditions(stree) >= 1
@@ -471,7 +476,7 @@ def test_substitute_converts_to_boolean(code, inputs, condition, expected):
 
 @pytest.mark.parametrize("value", [0, 1, 2])
 @pytest.mark.parametrize("condition", ["mask", "mask == 1", "mask == 2", "not mask"])
-def test_substitute_boolean_result(value, condition):
+def test_substitute_boolean_result(value: int, condition: str) -> None:
     results = []
     for substitute in (False, True):
         stree = _mask_value_tree("x", {"x": "X[0]"}, condition)
@@ -484,13 +489,13 @@ def test_substitute_boolean_result(value, condition):
     assert np.array_equal(results[0], results[1])
 
 
-def test_substitute_not_from_accumulating_write():
+def test_substitute_not_from_accumulating_write() -> None:
     """The value after ``mask |= x`` is not ``x``."""
     stree = _mask_value_tree("x > 0", {"x": "X[0]"}, "mask", wcr="lambda a, b: a or b")
     assert forward_substitute_conditions(stree) == 0
 
 
-def test_substitute_long_expression():
+def test_substitute_long_expression() -> None:
     """There is no limit on the size of a substituted value."""
     terms = {f"x{k}": f"X[{k % 4}]" for k in range(120)}
     stree = _mask_value_tree(" + ".join(terms) + " > 3", terms, "mask")
@@ -498,7 +503,7 @@ def test_substitute_long_expression():
     assert _conditions(stree)[0].count("X[") == 120
 
 
-def test_substitute_blocked_by_write_to_input_in_between():
+def test_substitute_blocked_by_write_to_input_in_between() -> None:
     """``mask = cst[k] > 0; cst-independent write to mask's input``: here the input ``A`` is written in between."""
     stree = _mask_tree()
     loop_body = stree.children[0].children
@@ -513,7 +518,7 @@ def test_substitute_blocked_by_write_to_input_in_between():
     assert _conditions(stree) == ["mask"]
 
 
-def test_substitute_constant_scalar_from_outer_scope():
+def test_substitute_constant_scalar_from_outer_scope() -> None:
     """A flag set once at the top reaches guards nested in later loops (e.g. a configuration flag)."""
     sdfg = dace.SDFG("substitute_flag")
     sdfg.add_array("A", [8, 4], dace.float64)
@@ -541,7 +546,7 @@ def test_substitute_constant_scalar_from_outer_scope():
     assert np.allclose(b, a * 7.0)
 
 
-def test_substitute_not_across_loop_writing_the_value():
+def test_substitute_not_across_loop_writing_the_value() -> None:
     """The loop between the assignment and the guard rewrites the flag in a later iteration."""
     sdfg = dace.SDFG("substitute_loop_write")
     sdfg.add_array("A", [8, 4], dace.float64)
@@ -561,7 +566,7 @@ def test_substitute_not_across_loop_writing_the_value():
     assert forward_substitute_conditions(stree) == 0
 
 
-def test_substitute_skips_lossy_conversion():
+def test_substitute_skips_lossy_conversion() -> None:
     """``t: int32 = x * 0.5; if t:`` truncates; the condition must keep reading ``t``."""
     sdfg = dace.SDFG("substitute_lossy")
     sdfg.add_array("A", [8], dace.float64)
@@ -598,7 +603,7 @@ def _condition_read_tree(condition: str) -> tn.ScheduleTreeRoot:
     return stree
 
 
-def test_hoist_condition_reads():
+def test_hoist_condition_reads() -> None:
     condition = "T[i] * A[i] > T[i] - 0.25"
     stree, reference = _condition_read_tree(condition), _condition_read_tree(condition)
     assert hoist_condition_reads(stree) == 1
@@ -630,7 +635,7 @@ def test_hoist_condition_reads():
         "T[int(A[i] * 6)] > 0",  # Index read from a container
     ],
 )
-def test_hoist_condition_reads_not(condition):
+def test_hoist_condition_reads_not(condition: str) -> None:
     stree = _condition_read_tree(condition)
     assert hoist_condition_reads(stree) == 0
     assert not stree.containers.keys() - {"A", "B", "T"}
@@ -643,7 +648,7 @@ def test_hoist_condition_reads_not(condition):
         "T[i] > 0 and T[i] < 0.25",  # Read anyway by the first operand
     ],
 )
-def test_hoist_condition_reads_short_circuit(condition):
+def test_hoist_condition_reads_short_circuit(condition: str) -> None:
     stree, reference = _condition_read_tree(condition), _condition_read_tree(condition)
     assert hoist_condition_reads(stree) == 1
     A = np.random.default_rng(1).random(8)
@@ -660,7 +665,9 @@ def test_hoist_condition_reads_short_circuit(condition):
 # ----------------------------------------------------------------------------------------------------------------------
 
 
-def _pair_tree(first_condition: str, second_condition: str, first_body: list, trailing: list = None):
+def _pair_tree(
+    first_condition: str, second_condition: str, first_body: list, trailing: list = None
+) -> tn.ScheduleTreeRoot:
     """``for k in range(8): if <first>: <first_body>; if <second>: B[k] = A[k] * 3; <trailing>``."""
     sdfg = dace.SDFG("pair_guards")
     sdfg.add_array("A", [8], dace.float64)
@@ -684,7 +691,7 @@ def _pair_tree(first_condition: str, second_condition: str, first_body: list, tr
         ("(k < 4) and (flag[0] > 0.5)", "(k >= 4) or (flag[0] <= 0.5)", lambda k, flag: (k < 4) & (flag > 0.5)),
     ],
 )
-def test_pair_complementary_guards(first, second, taken):
+def test_pair_complementary_guards(first: str, second: str, taken: Callable[[np.ndarray, float], np.ndarray]) -> None:
     stree = _pair_tree(first, second, [_scale_tasklet("k", 2.0)])
     assert pair_complementary_guards(stree) == 1
     assert len(_nodes(stree, tn.IfScope)) == 1 and len(_nodes(stree, tn.ElseScope)) == 1
@@ -695,24 +702,24 @@ def test_pair_complementary_guards(first, second, taken):
         assert np.allclose(b, np.where(taken(np.arange(8), flag), a * 2.0, a * 3.0))
 
 
-def test_pair_not_when_first_body_writes_condition():
+def test_pair_not_when_first_body_writes_condition() -> None:
     clear = _bool_tasklet("flag", "0.0", {})
     stree = _pair_tree("flag[0] > 0.5", "not (flag[0] > 0.5)", [_scale_tasklet("k", 2.0), clear])
     assert pair_complementary_guards(stree) == 0
     assert len(_nodes(stree, tn.IfScope)) == 2
 
 
-def test_pair_not_for_unrelated_conditions():
+def test_pair_not_for_unrelated_conditions() -> None:
     stree = _pair_tree("k < 4", "k > 4", [_scale_tasklet("k", 2.0)])
     assert pair_complementary_guards(stree) == 0
 
 
-def test_pair_not_when_second_guard_has_else():
+def test_pair_not_when_second_guard_has_else() -> None:
     stree = _pair_tree("k < 4", "k >= 4", [_scale_tasklet("k", 2.0)], trailing=[tn.ElseScope(children=[])])
     assert pair_complementary_guards(stree) == 0
 
 
-def test_pair_then_fold_uses_negation():
+def test_pair_then_fold_uses_negation() -> None:
     """After pairing, guards in the ``else`` are folded with the negated condition as a fact."""
     stree = _pair_tree("k >= 4", "k < 4", [_scale_tasklet("k", 2.0)])
     loop = stree.children[0]
@@ -724,7 +731,7 @@ def test_pair_then_fold_uses_negation():
     assert _conditions(stree) == ["(k >= 4)", "(k < 2)"]
 
 
-def test_pair_nested_in_second_guard():
+def test_pair_nested_in_second_guard() -> None:
     """A pair inside the second guard's body is formed in the ``else`` that replaces it, with consistent parents."""
     stree = _pair_tree("k < 4", "k >= 4", [_scale_tasklet("k", 2.0)])
     inner = [
@@ -763,7 +770,7 @@ def _loops_tree(ranges: list, bodies: list, prologue: list = None) -> tn.Schedul
     return stree
 
 
-def test_merge_contiguous_identical_loops():
+def test_merge_contiguous_identical_loops() -> None:
     stree = _loops_tree([(0, 3), (3, 5), (5, 8)], [[_scale_tasklet("k", 2.0)] for _ in range(3)])
     assert merge_contiguous_loops(stree) == 2
     assert _for_headers(stree) == ["k = 0 ; (k < 8)"]
@@ -781,19 +788,19 @@ def test_merge_contiguous_identical_loops():
         ([(0, 3), (2, 8)], 2.0),  # Overlapping
     ],
 )
-def test_merge_not_applied(ranges, second):
+def test_merge_not_applied(ranges: list[tuple[int, int]], second: float) -> None:
     stree = _loops_tree(ranges, [[_scale_tasklet("k", 2.0)], [_scale_tasklet("k", second)]])
     assert merge_contiguous_loops(stree) == 0
     assert len(_nodes(stree, tn.ForScope)) == 2
 
 
-def test_merge_not_applied_when_first_body_changes_bound_of_second():
+def test_merge_not_applied_when_first_body_changes_bound_of_second() -> None:
     assign = tn.AssignNode(name="M", value=dace.properties.CodeBlock("8"), edge=dace.InterstateEdge())
     stree = _loops_tree([(0, 3), (3, "M")], [[_scale_tasklet("k", 2.0), assign], [_scale_tasklet("k", 2.0), assign]])
     assert merge_contiguous_loops(stree) == 0
 
 
-def test_merge_restores_map_split_with_privatized_transients():
+def test_merge_restores_map_split_with_privatized_transients() -> None:
     """Splitting on ``i < 3`` and ``i >= 3`` of a tautological guard yields two maps with equal bodies, the second
     with its own copy of ``t``; merging restores a single map."""
 
@@ -839,7 +846,7 @@ def _statements_tree(statements: list) -> tn.ScheduleTreeRoot:
     return stree
 
 
-def _check_statements(stree: tn.ScheduleTreeRoot, reference: tn.ScheduleTreeRoot):
+def _check_statements(stree: tn.ScheduleTreeRoot, reference: tn.ScheduleTreeRoot) -> None:
     a = np.random.rand(6, 6)
     expected, result = [np.zeros((6, 6)), np.zeros((6, 6))], [np.zeros((6, 6)), np.zeros((6, 6))]
     _run(reference, A=a, B=expected[0], C=expected[1])
@@ -847,7 +854,7 @@ def _check_statements(stree: tn.ScheduleTreeRoot, reference: tn.ScheduleTreeRoot
     assert np.allclose(result[0], expected[0]) and np.allclose(result[1], expected[1])
 
 
-def test_reroll_corner_block_into_2d_loop():
+def test_reroll_corner_block_into_2d_loop() -> None:
     """``B[x, y] = A[5 - y, x]`` for ``y`` outer and ``x`` inner (the SW corner fill of a cubed-sphere tile)."""
     statements = lambda: [_copy_tasklet(f"B[{x}, {y}]", f"A[{5 - y}, {x}]") for y in range(3) for x in range(3)]
     stree, reference = _statements_tree(statements()), _statements_tree(statements())
@@ -858,7 +865,7 @@ def test_reroll_corner_block_into_2d_loop():
     _check_statements(stree, reference)
 
 
-def test_reroll_keeps_order_between_signatures():
+def test_reroll_keeps_order_between_signatures() -> None:
     """Runs are only formed from consecutive statements of one signature, so interleaved code keeps its order."""
     statements = lambda: (
         [_copy_tasklet(f"B[0, {x}]", f"A[1, {x}]") for x in range(4)]
@@ -871,7 +878,7 @@ def test_reroll_keeps_order_between_signatures():
     _check_statements(stree, reference)
 
 
-def test_reroll_unrolled_reduction():
+def test_reroll_unrolled_reduction() -> None:
     statements = lambda: [
         _tasklet("o = s + a", {"s": "B[0, 0]", "a": f"A[1, {k}]"}, {"o": "B[0, 0]"}) for k in range(5)
     ]
@@ -882,14 +889,14 @@ def test_reroll_unrolled_reduction():
     _check_statements(stree, reference)
 
 
-def test_reroll_leaves_irregular_runs():
+def test_reroll_leaves_irregular_runs() -> None:
     statements = lambda: [_copy_tasklet(f"B[0, {x}]", f"A[0, {x}]") for x in (0, 1, 3, 5)]
     stree = _statements_tree(statements())
     assert reroll_statements(stree) == 0
     assert len(stree.children) == 4
 
 
-def test_reroll_stacks_equal_runs():
+def test_reroll_stacks_equal_runs() -> None:
     """Points 0, 1, 3, 4 are ``x + 3 * y`` over a 2x2 box."""
     statements = lambda: [_copy_tasklet(f"B[0, {x}]", f"A[1, {x}]") for x in (0, 1, 3, 4)]
     stree, reference = _statements_tree(statements()), _statements_tree(statements())
@@ -905,7 +912,7 @@ def _two_corner_fills(second_input: str) -> list:
     ]
 
 
-def test_fuse_rolled_loops_of_independent_fields():
+def test_fuse_rolled_loops_of_independent_fields() -> None:
     stree, reference = _statements_tree(_two_corner_fills("A")), _statements_tree(_two_corner_fills("A"))
     assert reroll_statements(stree) == 2
     assert fuse_rolled_loops(stree) == 1
@@ -915,7 +922,7 @@ def test_fuse_rolled_loops_of_independent_fields():
 
 
 @pytest.mark.parametrize("variable, fused", [("i", 1), ("j", 0), ("k", 1)])
-def test_fuse_rolled_loops_not_if_variable_used_after(variable, fused):
+def test_fuse_rolled_loops_not_if_variable_used_after(variable: str, fused: int) -> None:
     """Merging the second loop into the first would leave ``j`` without its last value (``i`` keeps its own)."""
 
     def loop(var: str, target: str) -> tn.ForScope:
@@ -926,7 +933,7 @@ def test_fuse_rolled_loops_not_if_variable_used_after(variable, fused):
     assert fuse_rolled_loops(stree) == fused
 
 
-def test_fuse_rolled_loops_not_across_dependence():
+def test_fuse_rolled_loops_not_across_dependence() -> None:
     """``C[x, y]`` reads ``B[2 - x, 2 - y]``: in a merged nest, the first iterations would read ``B`` elements that
     are written only in later ones."""
     stree = _statements_tree(_two_corner_fills("B"))
@@ -977,7 +984,7 @@ def _add_tasklet(value: float) -> tn.TaskletNode:
     )
 
 
-def _run_unswitch(stree: tn.ScheduleTreeRoot, reference: tn.ScheduleTreeRoot, **symbols):
+def _run_unswitch(stree: tn.ScheduleTreeRoot, reference: tn.ScheduleTreeRoot, **symbols: Any) -> None:
     for c in (-1.0, 1.0):
         a = np.random.rand(8)
         results = []
@@ -989,7 +996,7 @@ def _run_unswitch(stree: tn.ScheduleTreeRoot, reference: tn.ScheduleTreeRoot, **
 
 
 @pytest.mark.parametrize("condition", ["M > 3", "C[0] > 0"])
-def test_unswitch_invariant_guard_with_other_statements(condition):
+def test_unswitch_invariant_guard_with_other_statements(condition: str) -> None:
     make = lambda: _unswitch_tree(condition, [_add_tasklet(1.0)], [_add_tasklet(2.0)], [_add_tasklet(3.0)])
     stree, reference = make(), make()
     assert unswitch_invariant_guards(stree) == 1
@@ -1001,7 +1008,7 @@ def test_unswitch_invariant_guard_with_other_statements(condition):
         _run_unswitch(stree, reference, M=m)
 
 
-def test_unswitch_without_else_keeps_rest_of_body():
+def test_unswitch_without_else_keeps_rest_of_body() -> None:
     make = lambda: _unswitch_tree("C[0] > 0", [_add_tasklet(1.0)], [_add_tasklet(2.0)])
     stree, reference = make(), make()
     assert unswitch_invariant_guards(stree) == 1
@@ -1010,7 +1017,7 @@ def test_unswitch_without_else_keeps_rest_of_body():
     _run_unswitch(stree, reference, M=1)
 
 
-def test_unswitch_through_nested_loops():
+def test_unswitch_through_nested_loops() -> None:
     make = lambda: _unswitch_tree("C[0] > 0", [], [_add_tasklet(2.0)], [_add_tasklet(3.0)], outer=True)
     stree, reference = make(), make()
     assert unswitch_invariant_guards(stree) == 2  # Out of the inner loop, then out of the outer loop
@@ -1023,13 +1030,13 @@ def test_unswitch_through_nested_loops():
 
 
 @pytest.mark.parametrize("condition", ["k > 3", "B[0] > 1"])
-def test_unswitch_not_applied_to_varying_condition(condition):
+def test_unswitch_not_applied_to_varying_condition(condition: str) -> None:
     """The loop variable, or data the loop writes."""
     stree = _unswitch_tree(condition, [], [_add_tasklet(2.0)], [_add_tasklet(3.0)])
     assert unswitch_invariant_guards(stree) == 0
 
 
-def test_unswitch_data_condition_only_out_of_nonempty_loops():
+def test_unswitch_data_condition_only_out_of_nonempty_loops() -> None:
     """With ``M`` iterations the loop may not run at all, and then reading ``C[0]`` early is not allowed; a condition
     on symbols alone may still move."""
     stree = _unswitch_tree("C[0] > 0", [], [_add_tasklet(2.0)], [_add_tasklet(3.0)], trips="M")
@@ -1038,7 +1045,7 @@ def test_unswitch_data_condition_only_out_of_nonempty_loops():
     assert unswitch_invariant_guards(stree) == 1
 
 
-def test_unswitch_respects_copy_budget():
+def test_unswitch_respects_copy_budget() -> None:
     guards = [tn.IfScope(condition=dace.properties.CodeBlock(f"M > {v}"), children=[_add_tasklet(v)]) for v in range(4)]
     stree = _unswitch_tree("M > 10", guards, [_add_tasklet(9.0)])
     unswitch_invariant_guards(stree, max_copies=4)
@@ -1090,7 +1097,7 @@ def _diamond_tree(
     return stree
 
 
-def _run_diamond(stree: tn.ScheduleTreeRoot, reference: tn.ScheduleTreeRoot):
+def _run_diamond(stree: tn.ScheduleTreeRoot, reference: tn.ScheduleTreeRoot) -> None:
     a, c, e = np.random.rand(8), np.random.rand(8) - 0.5, np.random.rand(8, 2) - 0.5
     results = []
     for tree in (reference, stree):
@@ -1101,7 +1108,7 @@ def _run_diamond(stree: tn.ScheduleTreeRoot, reference: tn.ScheduleTreeRoot):
 
 
 @pytest.mark.parametrize("condition", ["C[i] > 0", "E[i, 1] > 0 and C[i - 1] < 0"])
-def test_convert_upwind_diamond(condition):
+def test_convert_upwind_diamond(condition: str) -> None:
     make = lambda: _diamond_tree(
         [_tasklet("b = 2 * a", {"a": "A[i - 1]"}, {"b": "B[i]"})],
         [_tasklet("b = 3 * a", {"a": "A[i]"}, {"b": "B[i]"})],
@@ -1113,7 +1120,7 @@ def test_convert_upwind_diamond(condition):
     _run_diamond(stree, reference)
 
 
-def test_convert_diamond_with_branch_local_temporary():
+def test_convert_diamond_with_branch_local_temporary() -> None:
     make = lambda: _diamond_tree(
         [_tasklet("o = 2 * a", {"a": "A[i]"}, {"o": "t[0]"}), _tasklet("b = x + 1", {"x": "t[0]"}, {"b": "B[i]"})],
         [_tasklet("o = 3 * a", {"a": "A[i]"}, {"o": "t[0]"}), _tasklet("b = x - 1", {"x": "t[0]"}, {"b": "B[i]"})],
@@ -1123,7 +1130,7 @@ def test_convert_diamond_with_branch_local_temporary():
     _run_diamond(stree, reference)
 
 
-def test_convert_diamond_with_loop_carried_value():
+def test_convert_diamond_with_loop_carried_value() -> None:
     """``t`` accumulates across iterations: each branch reads it before writing, so it must be selected too."""
     make = lambda: _diamond_tree(
         [_tasklet("o = x + a", {"x": "t[0]", "a": "A[i]"}, {"o": "t[0]"})],
@@ -1139,7 +1146,7 @@ def test_convert_diamond_with_loop_carried_value():
 @pytest.mark.parametrize(
     "case", ["out of bounds", "condition out of bounds", "triangle", "one-sided write", "unbalanced", "not innermost"]
 )
-def test_convert_not_applied(case):
+def test_convert_not_applied(case: str) -> None:
     then = [_tasklet("b = 2 * a", {"a": "A[i]"}, {"b": "B[i]"})]
     otherwise = [_tasklet("b = 3 * a", {"a": "A[i]"}, {"b": "B[i]"})]
     kwargs = {}
@@ -1179,7 +1186,7 @@ def _select_tree(code: str) -> tn.ScheduleTreeRoot:
         ("b = a if c > 0 else 1.0", 0),
     ],
 )
-def test_hoist_select_arms(code, hoisted):
+def test_hoist_select_arms(code: str, hoisted: int) -> None:
     stree, reference = _select_tree(code), _select_tree(code)
     assert hoist_select_arms(stree) == hoisted
     if hoisted:
@@ -1195,7 +1202,7 @@ def test_hoist_select_arms(code, hoisted):
 
 
 @pytest.mark.parametrize("code", ["b = (a // 2) if c > 0 else a", "b = int(a) if c > 0 else a"])
-def test_hoist_select_arms_not_unsafe(code):
+def test_hoist_select_arms_not_unsafe(code: str) -> None:
     stree = _select_tree(code)
     assert hoist_select_arms(stree) == 0
 
@@ -1224,7 +1231,7 @@ def _nest_tree(
     return stree
 
 
-def _run_nest(stree: tn.ScheduleTreeRoot, reference: tn.ScheduleTreeRoot):
+def _run_nest(stree: tn.ScheduleTreeRoot, reference: tn.ScheduleTreeRoot) -> None:
     a = np.asfortranarray(np.random.rand(4, 6))
     results = []
     for tree in (reference, stree):
@@ -1234,7 +1241,7 @@ def _run_nest(stree: tn.ScheduleTreeRoot, reference: tn.ScheduleTreeRoot):
     assert np.array_equal(results[0], results[1])
 
 
-def test_flatten_contiguous_nest():
+def test_flatten_contiguous_nest() -> None:
     stree, reference = _nest_tree(), _nest_tree()
     assert flatten_contiguous_nests(stree) == 1
     loops = _nodes(stree, tn.ForScope)
@@ -1244,7 +1251,7 @@ def test_flatten_contiguous_nest():
 
 
 @pytest.mark.parametrize("case", ["partial row", "padded rows", "row-invariant access", "variable in code"])
-def test_flatten_not_applied(case):
+def test_flatten_not_applied(case: str) -> None:
     kwargs = {}
     if case == "partial row":  # A halo row the loop does not cover
         kwargs["inner_end"] = 3
@@ -1259,14 +1266,14 @@ def test_flatten_not_applied(case):
 
 
 @pytest.mark.parametrize("variable, flattened", [("i", 0), ("j", 0), ("k", 1)])
-def test_flatten_not_if_variable_used_after(variable, flattened):
+def test_flatten_not_if_variable_used_after(variable: str, flattened: int) -> None:
     """The flattened loop has neither of the variables, so nothing may read their last values."""
     stree = _nest_tree()
     stree.add_child(_tasklet(f"b = {variable}", {}, {"b": "B[0, 0]"}))
     assert flatten_contiguous_nests(stree) == flattened
 
 
-def test_flatten_if_variable_rebound_after():
+def test_flatten_if_variable_rebound_after() -> None:
     """Another loop over the same variables does not use their last values."""
     stree = _nest_tree()
     stree.add_children(_nest_tree(read="A[i, j]").children)
@@ -1295,7 +1302,7 @@ def _multi_output_tree(code: str, inputs: dict, outputs: dict, guarded: tn.Sched
     return stree
 
 
-def test_substitute_output_of_multi_output_tasklet_then_unswitch():
+def test_substitute_output_of_multi_output_tasklet_then_unswitch() -> None:
     """``t = 2 * a; m = c > 0`` (as connectors ``tv``, ``mv``) computes an invariant mask next to a varying value: substituted, the guard reads
     ``C[k]`` and moves out of the ``i`` loop."""
     make = lambda: _multi_output_tree(
@@ -1319,7 +1326,7 @@ def test_substitute_output_of_multi_output_tasklet_then_unswitch():
     assert np.allclose(results[0], results[1])
 
 
-def test_substitute_through_tasklet_locals():
+def test_substitute_through_tasklet_locals() -> None:
     stree = _multi_output_tree(
         "x = a + 1\nmv = x > 1.5", {"a": "A[k, i]"}, {"mv": "m[0]"}, _tasklet("b = 1", {}, {"b": "B[k, i]"})
     )
@@ -1327,7 +1334,7 @@ def test_substitute_through_tasklet_locals():
     assert _conditions(stree) == ["((A[k, i] + 1) > 1.5)"]
 
 
-def test_substitute_not_from_tasklet_overwriting_its_input():
+def test_substitute_not_from_tasklet_overwriting_its_input() -> None:
     """``m = b > 0.5`` reads ``B[k, i]``, which the same tasklet overwrites: after it, ``B[k, i] > 0.5`` would read the
     new value."""
     stree = _multi_output_tree(
@@ -1369,7 +1376,7 @@ def _use_t(target: str = "B[0]") -> tn.TaskletNode:
     return _tasklet("b = x", {"x": "t[0]"}, {"b": target})
 
 
-def _check_dead_stores(make, removed: int):
+def _check_dead_stores(make: Callable[[], tn.ScheduleTreeRoot], removed: int) -> None:
     stree, reference = make(), make()
     assert remove_dead_stores(stree) == removed
     a = np.random.rand(8)
@@ -1381,11 +1388,11 @@ def _check_dead_stores(make, removed: int):
     assert np.allclose(results[0], results[1])
 
 
-def test_dead_store_overwritten():
+def test_dead_store_overwritten() -> None:
     _check_dead_stores(lambda: _scalar_tree([_set_t("a", {"a": "A[0]"}), _set_t("2 * a", {"a": "A[1]"}), _use_t()]), 1)
 
 
-def test_dead_store_overwritten_in_both_branches():
+def test_dead_store_overwritten_in_both_branches() -> None:
     make = lambda: _scalar_tree(
         [
             _set_t("a", {"a": "A[0]"}),
@@ -1397,7 +1404,7 @@ def test_dead_store_overwritten_in_both_branches():
     _check_dead_stores(make, 1)
 
 
-def test_dead_store_kept_when_one_branch_keeps_it():
+def test_dead_store_kept_when_one_branch_keeps_it() -> None:
     make = lambda: _scalar_tree(
         [
             _set_t("a", {"a": "A[0]"}),
@@ -1408,24 +1415,24 @@ def test_dead_store_kept_when_one_branch_keeps_it():
     _check_dead_stores(make, 0)
 
 
-def test_dead_store_kept_for_next_iteration():
+def test_dead_store_kept_for_next_iteration() -> None:
     """``t`` written at the end of an iteration is read at the start of the next one."""
     make = lambda: _scalar_tree([_set_t("0"), _loop([_use_t("B[i]"), _set_t("a", {"a": "A[i]"})])])
     _check_dead_stores(make, 0)
 
 
-def test_dead_store_kept_when_read_after_loop():
+def test_dead_store_kept_when_read_after_loop() -> None:
     make = lambda: _scalar_tree([_loop([_set_t("a", {"a": "A[i]"})]), _use_t()])
     _check_dead_stores(make, 0)
 
 
-def test_dead_store_in_loop_removed():
+def test_dead_store_in_loop_removed() -> None:
     """Each iteration overwrites ``t`` before reading it, and nothing reads it after the loop."""
     make = lambda: _scalar_tree([_loop([_set_t("a", {"a": "A[i]"}), _set_t("2 * a", {"a": "A[i]"}), _use_t("B[i]")])])
     _check_dead_stores(make, 1)
 
 
-def test_dead_store_not_killed_by_dynamic_write():
+def test_dead_store_not_killed_by_dynamic_write() -> None:
     dynamic = _set_t("3")
     dynamic.out_memlets["o"].dynamic = True
     stree = _scalar_tree([_set_t("a", {"a": "A[0]"}), dynamic, _use_t()])

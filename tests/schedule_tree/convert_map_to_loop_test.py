@@ -1,6 +1,8 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
 """Tests for the schedule-tree map-to-loop conversion pass."""
 
+from typing import Any
+
 import numpy as np
 import pytest
 
@@ -30,12 +32,12 @@ def _headers(stree: tn.ScheduleTreeRoot) -> list:
     ]
 
 
-def _run(stree: tn.ScheduleTreeRoot, **kwargs):
+def _run(stree: tn.ScheduleTreeRoot, **kwargs: Any) -> Any:
     sdfg = stree.as_sdfg(simplify=dace.config.Config.get_bool("optimizer", "automatic_simplification"))
     return sdfg(**kwargs)
 
 
-def test_one_dimensional_map():
+def test_one_dimensional_map() -> None:
 
     @dace.program
     def scale(A: dace.float64[20], B: dace.float64[20]):
@@ -53,7 +55,7 @@ def test_one_dimensional_map():
     assert np.allclose(b, a * 2.0)
 
 
-def test_multidimensional_map():
+def test_multidimensional_map() -> None:
 
     @dace.program
     def fill(A: dace.float64[10, 20]):
@@ -77,7 +79,7 @@ def test_multidimensional_map():
     assert np.allclose(a, expected)
 
 
-def test_negative_step_raises():
+def test_negative_step_raises() -> None:
 
     @dace.program
     def outer_and_inner(A: dace.float64[10, 10]):
@@ -93,7 +95,7 @@ def test_negative_step_raises():
         convert_map_to_loop(stree)
 
 
-def test_nested_maps_and_write_conflict_resolution():
+def test_nested_maps_and_write_conflict_resolution() -> None:
 
     @dace.program
     def rowsum(A: dace.float64[H, W], out: dace.float64[H]):
@@ -122,7 +124,7 @@ def spmv(
             b[i] += A_val[j] * x[A_col[j]]
 
 
-def _spmv_inputs():
+def _spmv_inputs() -> tuple[np.ndarray, dict[str, Any]]:
     rng = np.random.default_rng(42)
     dense = rng.random((8, 6), dtype=np.float32) * (rng.random((8, 6)) < 0.4)
     rows, cols = np.nonzero(dense)
@@ -133,7 +135,7 @@ def _spmv_inputs():
     return dense, dict(A_row=a_row, A_col=a_col, A_val=a_val, x=x, H=8, W=6, nnz=len(a_val))
 
 
-def test_dynamic_map_range():
+def test_dynamic_map_range() -> None:
     stree = spmv.to_sdfg().as_schedule_tree()
     assert len(_nodes(stree, tn.DynScopeCopyNode)) == 2
     assert _convert(stree) == 2
@@ -157,7 +159,7 @@ def test_dynamic_map_range():
     assert np.allclose(b, dense @ args["x"], rtol=1e-5)
 
 
-def test_dynamic_map_range_from_scalar():
+def test_dynamic_map_range_from_scalar() -> None:
     sdfg = dace.SDFG("dynamic_scalar_range")
     sdfg.add_scalar("size", dace.int32)
     sdfg.add_array("A", [10], dace.float64)
@@ -181,7 +183,7 @@ def test_dynamic_map_range_from_scalar():
     assert np.allclose(a, [1] * 6 + [0] * 4)
 
 
-def test_dynamic_input_name_clash_keeps_map():
+def test_dynamic_input_name_clash_keeps_map() -> None:
     stree = spmv.to_sdfg().as_schedule_tree()
     dscopy = _nodes(stree, tn.DynScopeCopyNode)[0]
     stree.symbols[dscopy.target] = dace.int32  # An existing symbol would be overwritten by the assignment

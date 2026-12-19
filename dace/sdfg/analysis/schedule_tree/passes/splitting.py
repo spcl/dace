@@ -27,7 +27,7 @@ from dace.sdfg.analysis.schedule_tree.passes.common import (
 )
 from dace.sdfg.analysis.schedule_tree.passes.folding import RangeFacts, facts_at, fold_scope
 from dace.sdfg.state import LoopRegion
-from dace.transformation.passes.analysis.iteration_space import atom_intervals
+from dace.transformation.passes.analysis.iteration_space import IterationSpace, Repository, atom_intervals
 
 
 def _breaks_out_of(scope: tn.ScheduleTreeScope) -> bool:
@@ -62,7 +62,7 @@ def _guard_atoms_on(scope: tn.ScheduleTreeScope, var: str) -> list[ast.expr]:
     ``var`` anew)."""
     atoms, seen = [], set()
 
-    def walk(node: tn.ScheduleTreeNode):
+    def walk(node: tn.ScheduleTreeNode) -> None:
         if node is not scope and var in bound_names(node):
             return
         condition = condition_of(node) if isinstance(node, tn.ScheduleTreeScope) else None
@@ -80,7 +80,9 @@ def _guard_atoms_on(scope: tn.ScheduleTreeScope, var: str) -> list[ast.expr]:
     return atoms
 
 
-def _index_set_cells(space, atoms: list[ast.expr], max_ranges: int, max_enumeration: int) -> list | None:
+def _index_set_cells(
+    space: IterationSpace, atoms: list[ast.expr], max_ranges: int, max_enumeration: int
+) -> list[Interval] | None:
     """The iteration range of ``space`` partitioned into intervals, in iteration order, on each of which every
     analyzable atom of ``atoms`` is decided; adjacent intervals with the same outcomes are merged. ``None`` if the
     partition exceeds ``max_ranges`` intervals or its intervals cannot be ordered."""
@@ -166,7 +168,7 @@ def split_iteration_spaces(
 
     # along the same variable, even if folding could not prove some outcome of its cell)
 
-    def thin(scope: tn.ScheduleTreeScope, facts: RangeFacts, variables=None) -> bool:
+    def thin(scope: tn.ScheduleTreeScope, facts: RangeFacts, variables: set[str] | None = None) -> bool:
         """Whether ``scope`` (or, if given, only its ``variables``) iterates fewer than ``min_trip_count`` times."""
         for _, var, space in iteration_spaces(scope, facts.repository):
             if space is not None and (variables is None or var in variables):
@@ -207,7 +209,9 @@ def split_iteration_spaces(
             return parts
         return None
 
-    def process(node: tn.ScheduleTreeNode, facts: RangeFacts, previous, cold: bool) -> list[tn.ScheduleTreeNode]:
+    def process(
+        node: tn.ScheduleTreeNode, facts: RangeFacts, previous: tn.ScheduleTreeNode | None, cold: bool
+    ) -> list[tn.ScheduleTreeNode]:
         """``node`` (inside a scope with the facts ``facts``) with its loops and maps split, as a list of nodes.
         Nothing is split in ``cold`` code (within a thin loop)."""
         nonlocal splits
@@ -235,7 +239,7 @@ def split_iteration_spaces(
     return splits
 
 
-def _memlet_key(memlet: Memlet, renames: dict[str, str]) -> tuple:
+def _memlet_key(memlet: Memlet, renames: dict[str, str]) -> tuple[str | bool, ...]:
     return (
         renames.get(memlet.data, memlet.data),
         str(memlet.subset),
@@ -308,7 +312,7 @@ def _local_renames(a: tn.MapScope, b: tn.MapScope, index: AccessIndex) -> dict[s
     :func:`clone_body` privatizes them in copies of a map), or ``None`` if the names do not correspond."""
     containers = a.get_root().containers
 
-    def names(scope):
+    def names(scope: tn.MapScope) -> list[str]:
         result = []
         for node in scope.preorder_traversal():
             result.extend(memlet.data for memlet in node.own_input_memlets + node.own_output_memlets)
@@ -333,12 +337,12 @@ def _local_renames(a: tn.MapScope, b: tn.MapScope, index: AccessIndex) -> dict[s
     return renames if len(set(renames.values())) == len(renames) else None
 
 
-def _nonnegative_length(space) -> bool:
+def _nonnegative_length(space: IterationSpace) -> bool:
     return provably_ge(space.end + 1, space.start) if space.ascending else provably_ge(space.start + 1, space.end)
 
 
 def _concatenate(
-    a: tn.ScheduleTreeNode, b: tn.ScheduleTreeNode, repository, index: AccessIndex
+    a: tn.ScheduleTreeNode, b: tn.ScheduleTreeNode, repository: Repository, index: AccessIndex
 ) -> tn.ScheduleTreeScope | None:
     """``a`` and ``b`` as one loop or map, if ``b`` continues the iteration range of ``a`` with the same body."""
     root = b.get_root()
@@ -426,7 +430,7 @@ def merge_contiguous_loops(stree: tn.ScheduleTreeScope) -> int:
     index = AccessIndex(root)
     merged = 0
 
-    def visit(scope: tn.ScheduleTreeScope):
+    def visit(scope: tn.ScheduleTreeScope) -> None:
         nonlocal merged
         for child in scope.children:
             if isinstance(child, tn.ScheduleTreeScope):

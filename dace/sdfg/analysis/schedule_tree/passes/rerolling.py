@@ -87,7 +87,11 @@ def _rolled(
 
 
 def _roll(
-    node: tn.TaskletNode, point: tuple[int, ...], outer: list, inner: tuple, fresh: Callable[[], str]
+    node: tn.TaskletNode,
+    point: tuple[int, ...],
+    outer: list[tuple[tuple[int, ...], int]],
+    inner: tuple[tuple[int, ...], int],
+    fresh: Callable[[], str],
 ) -> tn.ForScope:
     """A loop nest running ``node`` (at ``point``) over ``outer`` (``[(stride, count)]`` or ``[]``) and ``inner``
     (``(step, count)``) iterations, with its memlet offsets advanced by the strides."""
@@ -191,7 +195,13 @@ def _constant_nest(
     return loops, list(statements)
 
 
-def _element_accesses(loops: list[tuple[str, int]], statements: list, limit: int) -> tuple[dict, dict] | None:
+# For each container, the integer offsets accessed, by the symbolic part of the indices
+_Elements = dict[str, dict[tuple[str, ...], set[tuple[int, ...]]]]
+
+
+def _element_accesses(
+    loops: list[tuple[str, int]], statements: list[tn.TaskletNode], limit: int
+) -> tuple[_Elements, _Elements] | None:
     """``(reads, writes)`` of a constant nest: for each container, the elements accessed, as a map from the symbolic
     part of the indices to the set of integer offsets. ``None`` if the nest has more than ``limit`` iterations or an
     index is not affine in the loop variables with integer coefficients."""
@@ -230,7 +240,7 @@ def _element_accesses(loops: list[tuple[str, int]], statements: list, limit: int
     return reads, writes
 
 
-def _union_accesses(a: dict, b: dict) -> dict:
+def _union_accesses(a: _Elements, b: _Elements) -> _Elements:
     result = {data: {rest: set(offsets) for rest, offsets in parts.items()} for data, parts in a.items()}
     for data, parts in b.items():
         for rest, offsets in parts.items():
@@ -238,7 +248,7 @@ def _union_accesses(a: dict, b: dict) -> dict:
     return result
 
 
-def _may_overlap(a: dict[str, dict[tuple, set]], b: dict[str, dict[tuple, set]]) -> bool:
+def _may_overlap(a: _Elements, b: _Elements) -> bool:
     for data in a.keys() & b.keys():
         for rest_a, offsets_a in a[data].items():
             for rest_b, offsets_b in b[data].items():
@@ -267,7 +277,7 @@ def fuse_rolled_loops(stree: tn.ScheduleTreeScope, max_iterations: int = 1 << 12
     index = AccessIndex(root)
     merged = 0
 
-    def conflict(a, b) -> bool:
+    def conflict(a: tuple[_Elements, _Elements], b: tuple[_Elements, _Elements]) -> bool:
         return _may_overlap(a[1], b[0]) or _may_overlap(a[0], b[1]) or _may_overlap(a[1], b[1])
 
     for scope in [n for n in stree.preorder_traversal() if isinstance(n, tn.ScheduleTreeScope)]:

@@ -14,6 +14,7 @@ from dace.sdfg.analysis.intervals import Interval
 from dace.sdfg.analysis.schedule_tree import treenodes as tn
 from dace.sdfg.analysis.schedule_tree.passes.common import (
     AccessIndex,
+    ConditionAccess,
     ancestors,
     bound_names,
     clone_subtree,
@@ -31,9 +32,9 @@ from dace.sdfg.analysis.schedule_tree.passes.common import (
     trip_count,
     unconditional_accesses,
 )
-from dace.sdfg.analysis.schedule_tree.passes.transient_reuse import Liveness, Use
+from dace.sdfg.analysis.schedule_tree.passes.transient_reuse import Box, Liveness, Use
 from dace.sdfg.state import LoopRegion
-from dace.transformation.passes.analysis.iteration_space import Repository
+from dace.transformation.passes.analysis.iteration_space import IterationSpace, Repository
 
 # ----------------------------------------------------------------------------------------------------------------------
 # Coarsening guards
@@ -53,8 +54,8 @@ def _symbols(expression: ast.expr) -> set[str]:
 
 
 def _testable_guards(
-    body: list[tn.ScheduleTreeNode], containers: dict[str, data.Data], repository, local: set[str]
-) -> list[tuple[ast.expr, list]] | None:
+    body: list[tn.ScheduleTreeNode], containers: dict[str, data.Data], repository: Repository, local: set[str]
+) -> list[tuple[ast.expr, list[ConditionAccess]]] | None:
     """Conditions implied by those of a loop body that consists only of ``if`` scopes (without ``elif``/``else``),
     with their container accesses (see ``condition_element_accesses``), if they can be evaluated in a separate test:
     pure, and every access a condition may skip either read anyway or within the shape of its container. Conjuncts
@@ -92,7 +93,7 @@ def _loop_copy(loop: tn.ForScope, suffix: str, body: list[tn.ScheduleTreeNode]) 
 
 
 def _existence_test(
-    flag: str, loops: list[tn.ForScope], guards: list[tuple[ast.expr, list]], suffix: str
+    flag: str, loops: list[tn.ForScope], guards: list[tuple[ast.expr, list[ConditionAccess]]], suffix: str
 ) -> list[tn.ScheduleTreeNode]:
     """``flag = False`` followed by loops (copies of ``loops``) that set ``flag`` if any guard holds."""
     connectors: dict[str, str] = {}  # By element read
@@ -216,7 +217,7 @@ def coarsen_guards(
         coarsened += 1
         return result
 
-    def visit(scope: tn.ScheduleTreeScope):
+    def visit(scope: tn.ScheduleTreeScope) -> None:
         changed, result = False, []
         for child in scope.children:
             replacement = coarsen(_perfect_nest(child)) if type(child) is tn.ForScope else None
@@ -631,7 +632,7 @@ def _outer_offset(element: tuple[str, ...], variable: str) -> tuple[int, int] | 
     return None
 
 
-def _overlap(a, b) -> bool:
+def _overlap(a: Box, b: Box) -> bool:
     return all(alo <= bhi and blo <= ahi for (alo, ahi), (blo, bhi) in zip(a, b))
 
 
@@ -681,7 +682,7 @@ def _move_plan(
     repository: Repository,
     cache: dict[str, tuple],
     root: tn.ScheduleTreeRoot,
-) -> tuple | None:
+) -> tuple[list[tn.ForScope], tn.ScheduleTreeNode, IterationSpace, tuple[int, int] | None] | None:
     """``(nest, target, space, stay)`` to move ``statement`` out of ``nest`` to before the sibling ``target``, keeping
     the iterations of the outermost loop (iteration space ``space``) in the interval ``stay`` in place (or ``None``),
     or ``None`` if it cannot or need not be moved."""
@@ -821,12 +822,18 @@ def _move_plan(
     return nest, target, space, stay
 
 
-def _apply_move(statement: tn.TaskletNode, nest: list[tn.ForScope], target: tn.ScheduleTreeNode, space, stay) -> None:
+def _apply_move(
+    statement: tn.TaskletNode,
+    nest: list[tn.ForScope],
+    target: tn.ScheduleTreeNode,
+    space: IterationSpace,
+    stay: tuple[int, int] | None,
+) -> None:
     scope = nest[0].parent
     innermost = nest[-1]
     innermost.children = [c for c in innermost.children if c is not statement]
 
-    def copy_nest(interval, k: int) -> tn.ForScope:
+    def copy_nest(interval: Interval | None, k: int) -> tn.ForScope:
         body: list[tn.ScheduleTreeNode] = [clone_subtree(statement)]
         for loop in reversed(nest[1:]):
             body = [make_scope(loop, None, None, None, body, k)]

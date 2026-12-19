@@ -40,7 +40,7 @@ def _speculatable(statement: tn.TaskletNode, root: tn.ScheduleTreeRoot) -> bool:
     return True
 
 
-def _cost(statements: list) -> int:
+def _cost(statements: list[tn.TaskletNode]) -> int:
     """A rough operation count of straight-line tasklets."""
     return sum(
         sum(
@@ -76,7 +76,7 @@ def _within_bounds(memlet: Memlet, desc: data.Data, facts: RangeFacts) -> bool:
     return True
 
 
-def _element(memlet: Memlet) -> tuple:
+def _element(memlet: Memlet) -> tuple[str, str]:
     return memlet.data, str(memlet.subset)
 
 
@@ -121,7 +121,7 @@ def convert_diamonds_to_selects(
         index.count(scope, reads, {}, set())
         return reads
 
-    def convert(first: tn.IfScope, second: tn.ElseScope, facts: RangeFacts) -> list | None:
+    def convert(first: tn.IfScope, second: tn.ElseScope, facts: RangeFacts) -> list[tn.ScheduleTreeNode] | None:
         condition = condition_of(first)
         if condition is None or not is_pure(condition):
             return None
@@ -222,7 +222,7 @@ def convert_diamonds_to_selects(
 
     converted = 0
 
-    def visit(scope: tn.ScheduleTreeScope, facts: RangeFacts):
+    def visit(scope: tn.ScheduleTreeScope, facts: RangeFacts) -> None:
         nonlocal converted
         innermost = isinstance(scope, (tn.ForScope, tn.MapScope)) and not any(
             isinstance(n, (tn.ForScope, tn.MapScope)) for n in scope.preorder_traversal() if n is not scope
@@ -334,10 +334,10 @@ def hoist_select_arms(stree: tn.ScheduleTreeScope, min_operations: int = 1) -> i
             def __init__(self):
                 self.definitions = []
 
-            def visit_Lambda(self, node: ast.Lambda):
+            def visit_Lambda(self, node: ast.Lambda) -> ast.expr:
                 return node  # Arms may refer to the arguments
 
-            def visit_IfExp(self, node: ast.IfExp):
+            def visit_IfExp(self, node: ast.IfExp) -> ast.expr:
                 self.generic_visit(node)
                 node.body = self._define(node.body)
                 node.orelse = self._define(node.orelse)

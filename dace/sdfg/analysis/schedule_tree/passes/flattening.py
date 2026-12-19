@@ -37,7 +37,7 @@ def _iteration_domain(scope: tn.ScheduleTreeNode, repository: Repository) -> tup
 
 def _flat_access(
     memlet: Memlet, desc: data.Data, outer: sympy.Symbol, inner: sympy.Symbol, start: int, count: int
-) -> tuple | None:
+) -> tuple[()] | tuple[int, int, symbolic.SymbolicType] | None:
     """How a single-element access indexes the flattened loop: ``()`` if it depends on neither loop variable,
     ``(inner dimension, outer dimension, offset)`` if the inner variable indexes a whole contiguous row of ``desc``
     (``index = inner + c`` over the row ``[0, count)``) and the outer variable the next row (``outer + d``, the
@@ -128,7 +128,7 @@ def flatten_contiguous_nests(stree: tn.ScheduleTreeScope, min_outer_trip_count: 
 
     flat_names: dict[tuple[str, str], str] = {}
 
-    def flatten(outer_scope: tn.ForScope, defined: set) -> list | None:
+    def flatten(outer_scope: tn.ForScope, defined: set[str]) -> list[tn.ScheduleTreeNode] | None:
         outer = _iteration_domain(outer_scope, repository)
         if outer is None or len(outer_scope.children) != 1:
             return None
@@ -215,7 +215,7 @@ def flatten_contiguous_nests(stree: tn.ScheduleTreeScope, min_outer_trip_count: 
 
     flattened = 0
 
-    def visit(scope: tn.ScheduleTreeScope):
+    def visit(scope: tn.ScheduleTreeScope) -> None:
         nonlocal flattened
         result, changed, defined = [], False, set()
         for child in scope.children:

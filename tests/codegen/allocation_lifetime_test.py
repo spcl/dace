@@ -188,7 +188,7 @@ def test_persistent_gpu_transpose_regression():
 
 @pytest.mark.gpu
 @pytest.mark.parametrize("lifetime", ("SDFG", "Persistent", "Global"))
-def test_pinned_host_memory(lifetime):
+def test_pinned_host_memory(lifetime: dace.AllocationLifetime) -> None:
     """A kernel reads pinned host memory, which the state struct declares as ``__restrict__`` if it outlives a call."""
     sdfg = dace.SDFG(f"pinned_host_memory_{lifetime.lower()}")
     sdfg.add_array("A", [20], dace.float64)

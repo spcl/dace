@@ -33,7 +33,9 @@ def _sequential_loops(node: tn.ScheduleTreeNode) -> list[tn.ScheduleTreeScope]:
     return result
 
 
-def _packed_strides(shape: list, strides: list) -> list:
+def _packed_strides(
+    shape: list[symbolic.SymbolicType], strides: list[symbolic.SymbolicType]
+) -> list[symbolic.SymbolicType]:
     """Contiguous strides for ``shape`` that keep the order of the dimensions in memory given by ``strides``."""
     order = sorted(
         range(len(shape)),
@@ -46,7 +48,9 @@ def _packed_strides(shape: list, strides: list) -> list:
     return result
 
 
-def _condition_accesses(code: CodeBlock, containers: dict) -> tuple[list[tuple[str, ast.Subscript]], set[str]]:
+def _condition_accesses(
+    code: CodeBlock, containers: dict[str, data.Data]
+) -> tuple[list[tuple[str, ast.Subscript]], set[str]]:
     """Find direct, scalar subscripts of containers in condition code; report unsupported uses as opaque."""
     if code.language != dtypes.Language.Python:
         return [], set()
@@ -80,7 +84,9 @@ def _condition_accesses(code: CodeBlock, containers: dict) -> tuple[list[tuple[s
     return accesses, opaque
 
 
-def _rewrite_condition(code: CodeBlock, accesses: list[ast.Subscript], name: str, contracted: set[int], scalar: bool):
+def _rewrite_condition(
+    code: CodeBlock, accesses: list[ast.Subscript], name: str, contracted: set[int], scalar: bool
+) -> None:
     """Replace ``accesses`` (nodes of a condition) by the container ``name`` if it is now a ``scalar``, else by the same
     accesses with index 0 in the ``contracted`` dimensions."""
     replacements: dict[int, ast.expr] = {}

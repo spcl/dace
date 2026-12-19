@@ -1,6 +1,8 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
 """Tests for fusing coarse loops for data reuse, and refining loop-local transients, in schedule trees."""
 
+from collections.abc import Callable
+
 import numpy as np
 import pytest
 
@@ -48,7 +50,7 @@ def _tree(loops: list) -> tn.ScheduleTreeRoot:
     return stree
 
 
-def _check(make, fused: int, cache_bytes: int = 1024) -> list:
+def _check(make: Callable[[], tn.ScheduleTreeRoot], fused: int, cache_bytes: int = 1024) -> list:
     stree, reference = make(), make()
     log = []
     assert fuse_loops_for_reuse(stree, cache_bytes=cache_bytes, log=log) == fused, log
@@ -65,7 +67,9 @@ def _check(make, fused: int, cache_bytes: int = 1024) -> list:
     return log
 
 
-def _producer_consumer(read: str, var: str = "k", first: int = 1, last: int = NK - 1):
+def _producer_consumer(
+    read: str, var: str = "k", first: int = 1, last: int = NK - 1
+) -> Callable[[], tn.ScheduleTreeRoot]:
     return lambda: _tree(
         [
             (0, NK - 1, [_tasklet("b = 2 * a", {"a": "A[i, j, k]"}, {"b": "B[i, j, k]"})], "k"),
@@ -75,11 +79,11 @@ def _producer_consumer(read: str, var: str = "k", first: int = 1, last: int = NK
 
 
 @pytest.mark.parametrize("read", ["B[i, j, k]", "B[i, j, k - 1]"])
-def test_fuse_producer_consumer(read):
+def test_fuse_producer_consumer(read: str) -> None:
     _check(_producer_consumer(read), fused=1)
 
 
-def test_fuse_renames_loop_variable_and_guards_range():
+def test_fuse_renames_loop_variable_and_guards_range() -> None:
     make = _producer_consumer("B[i, j, kk - 1]", var="kk", first=2)
     stree = make()
     assert fuse_loops_for_reuse(stree, cache_bytes=1024) == 1
@@ -88,7 +92,7 @@ def test_fuse_renames_loop_variable_and_guards_range():
 
 
 @pytest.mark.parametrize("read_after, fused", [("k", 0), ("kk", 0), ("other", 1)])
-def test_fuse_not_if_loop_variable_used_after(read_after, fused):
+def test_fuse_not_if_loop_variable_used_after(read_after: str, fused: int) -> None:
     """The fused loop ends at another value of ``k`` than the first loop did, and does not assign ``kk``."""
     stree = _producer_consumer("B[i, j, kk - 1]", var="kk", first=2)()
     stree.add_child(_tasklet(f"a = {read_after}", {}, {"a": "A[0, 0, 0]"}))
@@ -97,13 +101,13 @@ def test_fuse_not_if_loop_variable_used_after(read_after, fused):
     assert fused or "loop variable" in log[0]
 
 
-def test_fuse_not_forward_read():
+def test_fuse_not_forward_read() -> None:
     """The second loop reads ``B[k + 1]``, which the first computes only in its next iteration."""
     log = _check(_producer_consumer("B[i, j, k + 1]", first=0, last=NK - 2), fused=0)
     assert "B" in log[0]
 
 
-def test_fuse_not_anti_dependence():
+def test_fuse_not_anti_dependence() -> None:
     """The first loop reads ``A[k - 1]``, which the second overwrites in the previous iteration."""
     make = lambda: _tree(
         [
@@ -115,9 +119,9 @@ def test_fuse_not_anti_dependence():
     assert "A" in log[0]
 
 
-def _scalar_bodies(second_writes_first: bool):
+def _scalar_bodies(second_writes_first: bool) -> Callable[[], tn.ScheduleTreeRoot]:
 
-    def make():
+    def make() -> tn.ScheduleTreeRoot:
         first = [
             _tasklet("o = 2 * a", {"a": "A[i, j, k]"}, {"o": "t[0]"}),
             _tasklet("b = x", {"x": "t[0]"}, {"b": "B[i, j, k]"}),
@@ -130,17 +134,17 @@ def _scalar_bodies(second_writes_first: bool):
     return make
 
 
-def test_fuse_with_shared_scalar_temporary():
+def test_fuse_with_shared_scalar_temporary() -> None:
     _check(_scalar_bodies(second_writes_first=True), fused=1)
 
 
-def test_fuse_not_scalar_carried_between_loops():
+def test_fuse_not_scalar_carried_between_loops() -> None:
     """The second loop reads the value of ``t`` the first loop left."""
     log = _check(_scalar_bodies(second_writes_first=False), fused=0)
     assert "t" in log[0]
 
 
-def test_fuse_not_without_shared_data():
+def test_fuse_not_without_shared_data() -> None:
     make = lambda: _tree(
         [
             (0, NK - 1, [_tasklet("b = a", {"a": "A[i, j, k]"}, {"b": "B[i, j, k]"})], "k"),
@@ -151,20 +155,20 @@ def test_fuse_not_without_shared_data():
     assert "no shared data" in log[0]
 
 
-def test_fuse_not_when_data_stays_in_cache():
+def test_fuse_not_when_data_stays_in_cache() -> None:
     log = _check(_producer_consumer("B[i, j, k]"), fused=0, cache_bytes=1 << 20)
     assert "stays in cache" in log[0]
 
 
-def test_fuse_not_when_iteration_overflows_cache():
+def test_fuse_not_when_iteration_overflows_cache() -> None:
     log = _check(_producer_consumer("B[i, j, k]"), fused=0, cache_bytes=256)
     assert "exceeds" in log[0]
 
 
-def test_fuse_not_through_view():
+def test_fuse_not_through_view() -> None:
     """The second loop reads what the first writes through a view, whose indices are not analyzed."""
 
-    def make():
+    def make() -> tn.ScheduleTreeRoot:
         stree = _producer_consumer("Bv[i, j, k]", first=0)()
         stree.containers["Bv"] = dace.data.ArrayView(dace.float64, [NI, NJ, NK], transient=True)
         view = tn.ViewNode(
@@ -183,7 +187,7 @@ def test_fuse_not_through_view():
     assert "B" in log[0]
 
 
-def test_fuse_not_innermost_loops():
+def test_fuse_not_innermost_loops() -> None:
     """Loops whose bodies contain no loops are left to the vectorizer."""
     sdfg = dace.SDFG("innermost")
     sdfg.add_array("A", [NK], dace.float64)
@@ -204,7 +208,7 @@ def test_fuse_not_innermost_loops():
 # ----------------------------------------------------------------------------------------------------------------------
 
 
-def _run_equal(stree: tn.ScheduleTreeRoot, reference: tn.ScheduleTreeRoot):
+def _run_equal(stree: tn.ScheduleTreeRoot, reference: tn.ScheduleTreeRoot) -> None:
     rng = np.random.default_rng(1)
     inputs = {name: rng.random((NI, NJ, NK)) for name in "ABCD"}
     results = []
@@ -224,7 +228,7 @@ def _two_nests(read: str) -> tn.ScheduleTreeRoot:
     return stree
 
 
-def test_refine_field_to_plane():
+def test_refine_field_to_plane() -> None:
     stree, reference = _two_nests("T[i, j, k]"), _two_nests("T[i, j, k]")
     assert refine_loop_local_transients(stree) == 1
     assert tuple(stree.containers["T"].shape) == (NI, NJ, 1)
@@ -241,7 +245,7 @@ def _condition_tree(condition: str) -> tn.ScheduleTreeRoot:
     return stree
 
 
-def test_refine_condition_access():
+def test_refine_condition_access() -> None:
     stree, reference = _condition_tree("T[0, 0, k] >= 0"), _condition_tree("T[0, 0, k] >= 0")
     guard = next(n for n in stree.preorder_traversal() if isinstance(n, tn.IfScope))
 
@@ -251,24 +255,24 @@ def test_refine_condition_access():
     _run_equal(stree, reference)
 
 
-def test_refine_condition_access_can_be_disabled():
+def test_refine_condition_access_can_be_disabled() -> None:
     stree = _condition_tree("T[0, 0, k] >= 0")
 
     assert refine_loop_local_transients(stree, refine_in_conditions=False) == 0
     assert tuple(stree.containers["T"].shape) == (NI, NJ, NK)
 
 
-def test_refine_condition_access_not_across_levels():
+def test_refine_condition_access_not_across_levels() -> None:
     stree = _condition_tree("T[0, 0, k - 1] >= 0")
 
     assert refine_loop_local_transients(stree) == 0
     assert tuple(stree.containers["T"].shape) == (NI, NJ, NK)
 
 
-def test_refine_condition_read_before_written():
+def test_refine_condition_read_before_written() -> None:
     """The condition reads ``T`` before the iteration writes it, i.e., the element of the level before."""
 
-    def make():
+    def make() -> tn.ScheduleTreeRoot:
         guard = tn.IfScope(
             condition=dace.properties.CodeBlock("T[0, 0, k] >= 0"),
             children=[_tasklet("b = a", {"a": "A[0, 0, k]"}, {"b": "B[0, 0, k]"})],
@@ -283,7 +287,7 @@ def test_refine_condition_read_before_written():
     assert refine_loop_local_transients(make(), trust_reads=True) == 1
 
 
-def test_refine_not_across_levels():
+def test_refine_not_across_levels() -> None:
     """``T[k - 1]`` is read in the next iteration of the vertical loop."""
     make = lambda: _two_nests("T[i, j, k - 1]")
     stree = make()
@@ -291,7 +295,7 @@ def test_refine_not_across_levels():
     assert refine_loop_local_transients(stree) == 0
 
 
-def test_refine_not_across_loops():
+def test_refine_not_across_loops() -> None:
     """Written in one vertical loop and read in another."""
     make = lambda: _tree(
         [
@@ -302,13 +306,13 @@ def test_refine_not_across_loops():
     assert refine_loop_local_transients(make()) == 0
 
 
-def test_refine_not_read_before_written():
+def test_refine_not_read_before_written() -> None:
     """
     ``T`` is written on even levels only and read on every level: an odd level reads the element that no level wrote
     (zero here, as the program zero-initializes it), while a plane would hold the value of the level before.
     """
 
-    def make():
+    def make() -> tn.ScheduleTreeRoot:
         guarded = tn.IfScope(
             condition=dace.properties.CodeBlock("k % 2 == 0"),
             children=[_tasklet("o = 2 * a", {"a": "A[i, j, k]"}, {"o": "T[i, j, k]"})],
@@ -324,7 +328,7 @@ def test_refine_not_read_before_written():
     assert refine_loop_local_transients(make(), trust_reads=True) == 1
 
 
-def test_refine_pointwise_to_scalar():
+def test_refine_pointwise_to_scalar() -> None:
     body = lambda: [
         _tasklet("o = 2 * a", {"a": "A[i, j, k]"}, {"o": "T[i, j, k]"}),
         _tasklet("b = x + 1", {"x": "T[i, j, k]"}, {"b": "B[i, j, k]"}),
@@ -335,7 +339,7 @@ def test_refine_pointwise_to_scalar():
     _run_equal(stree, reference)
 
 
-def test_fuse_then_refine():
+def test_fuse_then_refine() -> None:
     """Fusing a producer and its consumer makes their transient loop-local."""
     make = lambda: _tree(
         [

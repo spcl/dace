@@ -2,6 +2,8 @@
 """Tests for what schedule tree nodes say about themselves (accesses, side effects), and that passes neither remove nor
 move nor repeat nodes with side effects. Reading from a stream is one, since it removes an element from the stream."""
 
+from collections.abc import Callable
+
 import numpy as np
 import pytest
 
@@ -88,21 +90,21 @@ _EFFECTFUL = {
 
 
 @pytest.mark.parametrize("kind", list(_PURE))
-def test_no_side_effects(kind):
+def test_no_side_effects(kind: str) -> None:
     node = _PURE[kind]()
     stree = _tree([_loop([_if("A[i] > 0", [node])])])
     assert not node.has_side_effects() and not stree.has_side_effects()
 
 
 @pytest.mark.parametrize("kind", list(_EFFECTFUL))
-def test_side_effects(kind):
+def test_side_effects(kind: str) -> None:
     node = _EFFECTFUL[kind]()
     stree = _tree([_loop([_if("A[i] > 0", [node])]), _PURE["tasklet"]()])
     assert node.has_side_effects() and node.has_side_effects(stree)
     assert stree.has_side_effects() and not stree.children[1].has_side_effects()
 
 
-def test_side_effects_property_takes_precedence():
+def test_side_effects_property_takes_precedence() -> None:
     node = _EFFECTFUL["callback"]()
     node.node.side_effects = False
     _tree([node])
@@ -111,7 +113,7 @@ def test_side_effects_property_takes_precedence():
     assert node.has_side_effects()
 
 
-def test_own_accesses():
+def test_own_accesses() -> None:
     tasklet = _tasklet("b = a", {"a": "A[i]"}, {"b": "B[j]"})
     copy = tn.CopyNode(target="t", memlet=dace.Memlet("A[k]"))
     condition = _if("A[n] > 0", [tasklet])
@@ -129,7 +131,7 @@ def test_own_accesses():
     assert names_read(loop) == {"i"} and names_written(loop) == {"i"}
 
 
-def test_clone_owns_its_nodes_and_memlets():
+def test_clone_owns_its_nodes_and_memlets() -> None:
     original = _loop([_if("A[i] > 0", [_tasklet("b = a", {"a": "A[i]"}, {"b": "B[i]"})])])
     _tree([original])
     clone = clone_subtree(original)
@@ -142,7 +144,7 @@ def test_clone_owns_its_nodes_and_memlets():
     assert cloned_tasklet.in_memlets["a"] is not tasklet.in_memlets["a"]
 
 
-def test_clone_map_body_renames_loop_bounds():
+def test_clone_map_body_renames_loop_bounds() -> None:
     """The bound of an inner loop that reads a transient of the map reads the transient of the copy."""
     inner = _loop([_tasklet("b = 1", {}, {"b": "B[i]"})], variable="j")
     inner.loop.loop_condition = CodeBlock("j < t")
@@ -156,7 +158,7 @@ def test_clone_map_body_renames_loop_bounds():
 
 @pytest.mark.parametrize("kind", ["stream read", "copy from stream", "callback"])
 @pytest.mark.parametrize("remove", [remove_dead_stores, remove_dead_assignments])
-def test_dead_result_with_side_effects_kept(kind, remove):
+def test_dead_result_with_side_effects_kept(kind: str, remove: Callable[[tn.ScheduleTreeRoot], int]) -> None:
     """The value is never read, but later reads of the stream would return other elements without the statement."""
     stree = _tree([_EFFECTFUL[kind]()])
     assert remove(stree) == 0
@@ -165,12 +167,12 @@ def test_dead_result_with_side_effects_kept(kind, remove):
 
 @pytest.mark.parametrize("kind", ["tasklet", "copy"])
 @pytest.mark.parametrize("remove", [remove_dead_stores, remove_dead_assignments])
-def test_dead_result_without_side_effects_removed(kind, remove):
+def test_dead_result_without_side_effects_removed(kind: str, remove: Callable[[tn.ScheduleTreeRoot], int]) -> None:
     assert remove(_tree([_PURE[kind]()])) == 1
 
 
 @pytest.mark.parametrize("kind", ["stream read", "copy from stream", "callback"])
-def test_value_with_side_effects_not_substituted(kind):
+def test_value_with_side_effects_not_substituted(kind: str) -> None:
     stree = _tree([_EFFECTFUL[kind](), _if("t > 2", [_tasklet("b = 1", {}, {"b": "B[0]"})])])
     assert forward_substitute_conditions(stree) == 0
 
@@ -178,7 +180,7 @@ def test_value_with_side_effects_not_substituted(kind):
 @pytest.mark.parametrize(
     "code, inputs", [("b = 2 * a", {"a": "S[0]"}), ("b = callback(a)", {"a": "A[i]"}), ("b = 2 * a", {"a": "A[i]"})]
 )
-def test_select_does_not_speculate_side_effects(code, inputs):
+def test_select_does_not_speculate_side_effects(code: str, inputs: dict[str, str]) -> None:
     taken = _if("A[i] > 0", [_tasklet(code, inputs, {"b": "B[i]"})])
     otherwise = tn.ElseScope(children=[_tasklet("b = 3 * a", {"a": "A[i]"}, {"b": "B[i]"})])
     stree = _tree([_loop([taken, otherwise])])
@@ -186,12 +188,12 @@ def test_select_does_not_speculate_side_effects(code, inputs):
 
 
 @pytest.mark.parametrize("code, hoisted", [("callback(a) + 1", 0), ("a * 3 + 1", 1)])
-def test_select_arms_with_side_effects_not_hoisted(code, hoisted):
+def test_select_arms_with_side_effects_not_hoisted(code: str, hoisted: int) -> None:
     stree = _tree([_tasklet(f"b = ({code}) if a > 0 else 0", {"a": "A[0]"}, {"b": "B[0]"})])
     assert hoist_select_arms(stree) == hoisted
 
 
-def test_side_effects_not_reordered_by_rolled_loop_fusion():
+def test_side_effects_not_reordered_by_rolled_loop_fusion() -> None:
     """Merging the last loop into the first would read the stream earlier than the loop in between."""
     read = lambda variable, target: _loop(
         [_tasklet("b = a", {"a": "S[0]"}, {"b": f"{target}[{variable}]"})], variable=variable, size=4
@@ -200,12 +202,12 @@ def test_side_effects_not_reordered_by_rolled_loop_fusion():
     assert fuse_rolled_loops(stree) == 0
 
 
-def test_stream_reads_not_rolled():
+def test_stream_reads_not_rolled() -> None:
     statements = [_tasklet("b = a", {"a": "S[0]"}, {"b": f"B[{k}]"}) for k in range(4)]
     assert reroll_statements(_tree(statements)) == 0
 
 
-def test_loops_with_side_effects_not_fused():
+def test_loops_with_side_effects_not_fused() -> None:
     body = lambda variable, source: [
         _loop([_tasklet("b = a", {"a": source}, {"b": f"B[{variable}]"})], variable=f"{variable}_inner")
     ]
@@ -215,7 +217,7 @@ def test_loops_with_side_effects_not_fused():
     assert "side effects" in log[0]
 
 
-def test_statement_with_side_effects_not_sunk():
+def test_statement_with_side_effects_not_sunk() -> None:
     read = lambda source: [
         _tasklet("b = a", {"a": source}, {"b": "t[0]"}),
         _if("A[i] > 0", [_tasklet("b = a", {"a": "t[0]"}, {"b": "B[i]"})]),
@@ -224,7 +226,7 @@ def test_statement_with_side_effects_not_sunk():
     assert sink_into_guards(_tree([_loop(read("S[0]"))])) == 0
 
 
-def test_guards_not_paired_across_side_effects():
+def test_guards_not_paired_across_side_effects() -> None:
     guards = lambda kind: [
         _if("A[0] > 0", [{**_PURE, **_EFFECTFUL}[kind]()]),
         _if("A[0] <= 0", [_tasklet("b = 1", {}, {"b": "B[0]"})]),
@@ -234,13 +236,13 @@ def test_guards_not_paired_across_side_effects():
 
 
 @pytest.mark.parametrize("transform", [coarsen_guards, hoist_condition_reads])
-def test_conditions_reading_streams_left_alone(transform):
+def test_conditions_reading_streams_left_alone(transform: Callable[[tn.ScheduleTreeRoot], int]) -> None:
     """Testing such a guard before the loop, or reading it in a tasklet, would read other elements of the stream."""
     stree = _tree([_loop([_loop([_if("S[0] > 0", [_tasklet("b = 1", {}, {"b": "B[i]"})])], variable="j")])])
     assert transform(stree) == 0
 
 
-def test_stream_contents_unchanged_by_cleanup():
+def test_stream_contents_unchanged_by_cleanup() -> None:
     """Pushes eight values and pops them in pairs, of which only the second is used."""
 
     def make() -> tn.ScheduleTreeRoot:

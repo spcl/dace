@@ -1,6 +1,8 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
 """Tests for the schedule-tree loop range reduction pass."""
 
+from typing import Any
+
 import numpy as np
 import pytest
 
@@ -39,14 +41,14 @@ def _map_ranges(stree: tn.ScheduleTreeRoot) -> list:
     return sorted(str(m.node.map.range) for m in _nodes(stree, tn.MapScope))
 
 
-def _run(stree: tn.ScheduleTreeRoot, **kwargs):
+def _run(stree: tn.ScheduleTreeRoot, **kwargs: Any) -> None:
     # Simplification of the converted SDFG follows the configuration, as in ``roundtrip_test``.
     sdfg = stree.as_sdfg(simplify=dace.config.Config.get_bool("optimizer", "automatic_simplification"))
     sdfg(**kwargs)
 
 
 @pytest.mark.parametrize("use_map", [False, True])
-def test_stree_symbolic_guard(use_map):
+def test_stree_symbolic_guard(use_map: bool) -> None:
 
     @dace.program
     def loop(A: dace.float64[N], B: dace.float64[N]):
@@ -81,7 +83,7 @@ def test_stree_symbolic_guard(use_map):
         assert np.allclose(b, expected)
 
 
-def test_stree_constant_array_loop_split():
+def test_stree_constant_array_loop_split() -> None:
     """The frontend's ``cstarr_index = cstarr[i]`` prologue is folded in and dropped; the loop splits in two."""
 
     @dace.program
@@ -104,7 +106,7 @@ def test_stree_constant_array_loop_split():
     assert np.allclose(b, expected)
 
 
-def test_stree_constant_array_map_split_hand_built():
+def test_stree_constant_array_map_split_hand_built() -> None:
     """A hand-built map tree (``assign flag = (cstarr[i] > 0); if flag: ...``) splits into two maps that convert
     back to a valid, correct SDFG."""
     from dace import data, subsets
@@ -145,7 +147,7 @@ def test_stree_constant_array_map_split_hand_built():
     assert np.allclose(b, expected)
 
 
-def test_stree_frontend_map_constant_array_split():
+def test_stree_frontend_map_constant_array_split() -> None:
     """The frontend's map program: the nested SDFG is flattened into the tree, the guard reads ``cstarr[i]`` through
     a symbol assignment, and the map splits into two maps with their own copies of the scope-local temporaries."""
 
@@ -169,7 +171,7 @@ def test_stree_frontend_map_constant_array_split():
     assert np.allclose(b, expected)
 
 
-def test_stree_residual_and_prologue_kept_when_read():
+def test_stree_residual_and_prologue_kept_when_read() -> None:
 
     @dace.program
     def prog(A: dace.float64[N], B: dace.float64[N]):
@@ -191,7 +193,7 @@ def test_stree_residual_and_prologue_kept_when_read():
     assert np.allclose(b, expected)
 
 
-def test_stree_two_dimensional_map_both_params():
+def test_stree_two_dimensional_map_both_params() -> None:
 
     @dace.program
     def prog(A: dace.float64[N, N], B: dace.float64[N, N]):
@@ -216,7 +218,7 @@ def test_stree_two_dimensional_map_both_params():
     assert np.allclose(b, expected)
 
 
-def test_stree_nested_loop_in_map():
+def test_stree_nested_loop_in_map() -> None:
 
     @dace.program
     def prog(A: dace.float64[N, N], B: dace.float64[N, N]):
@@ -241,7 +243,7 @@ def test_stree_nested_loop_in_map():
     assert np.allclose(b, expected)
 
 
-def test_stree_contradiction_removes_scope():
+def test_stree_contradiction_removes_scope() -> None:
 
     @dace.program
     def prog(A: dace.float64[8], B: dace.float64[8]):
@@ -254,7 +256,7 @@ def test_stree_contradiction_removes_scope():
     assert not _nodes(stree, tn.MapScope)
 
 
-def test_stree_loop_variable_read_after_loop_untouched():
+def test_stree_loop_variable_read_after_loop_untouched() -> None:
 
     @dace.program
     def prog(A: dace.float64[20], B: dace.float64[20], out: dace.int64[1]):
@@ -269,7 +271,7 @@ def test_stree_loop_variable_read_after_loop_untouched():
     assert _nodes(stree, tn.IfScope)
 
 
-def test_stree_same_loop_variable_reused_later_is_fine():
+def test_stree_same_loop_variable_reused_later_is_fine() -> None:
     """A later loop rebinding ``i`` does not count as a read of this loop's final value."""
 
     @dace.program
@@ -291,7 +293,7 @@ def test_stree_same_loop_variable_reused_later_is_fine():
     assert np.allclose(b, expected)
 
 
-def test_stree_data_dependent_guard_untouched():
+def test_stree_data_dependent_guard_untouched() -> None:
 
     @dace.program
     def prog(A: dace.float64[N], B: dace.float64[N]):
@@ -310,7 +312,7 @@ def test_stree_data_dependent_guard_untouched():
 MODE = np.array([0.0, 0.0, 1.0, 0.0, 2.0, 0.0])
 
 
-def _stencil_program():
+def _stencil_program() -> Any:
 
     @dace.program
     def prog(inp: dace.float64[6, 30, 30], out: dace.float64[6, 30, 30], scale: dace.float64[6], mode: dace.float64[6]):
@@ -326,7 +328,7 @@ def _stencil_program():
     return prog
 
 
-def _stencil_reference(inp, scale):
+def _stencil_reference(inp: np.ndarray, scale: np.ndarray) -> np.ndarray:
     expected = np.zeros_like(inp)
     for k in range(6):
         if MODE[k] == 0.0:
@@ -336,7 +338,7 @@ def _stencil_reference(inp, scale):
     return expected
 
 
-def _check_stencil(stree):
+def _check_stencil(stree: tn.ScheduleTreeRoot) -> None:
     inp = np.random.rand(6, 30, 30)
     scale = np.random.rand(6)
     out = np.zeros((6, 30, 30))
@@ -344,7 +346,7 @@ def _check_stencil(stree):
     assert np.allclose(out, _stencil_reference(inp, scale))
 
 
-def test_stree_stencil_mask_hoisted_and_k_split():
+def test_stree_stencil_mask_hoisted_and_k_split() -> None:
     """``for k: for j: for i: if mode[k] == 0: (if 2 <= i, j < 28: A) else: B`` with constant ``mode``: the mask (a
     copy + tasklet before simplification, a symbol assignment after) is hoisted out of ``i`` and ``j``, the ``k`` loop
     splits into the runs where the mask holds (running ``A`` with ``i``/``j`` reduced to ``2:28``) and where it does
@@ -372,7 +374,7 @@ def test_stree_stencil_mask_hoisted_and_k_split():
     _check_stencil(stree)
 
 
-def test_stree_stencil_sibling_negated_guards():
+def test_stree_stencil_sibling_negated_guards() -> None:
     """The same stencil with the else branch written as a sibling ``if not mask`` (as some frontends emit)."""
     sdfg = _stencil_program().to_sdfg()
     sdfg.add_constant("mode", MODE)
@@ -394,7 +396,7 @@ def test_stree_stencil_sibling_negated_guards():
     _check_stencil(stree)
 
 
-def test_stree_hoist_only_runtime_mask_stays():
+def test_stree_hoist_only_runtime_mask_stays() -> None:
     """A mask over runtime data is not folded, but it is hoisted (nothing in the loops writes ``mode``) and the
     ``i``/``j`` restriction is reduced: ``for k: if mode[k] == 0: for j in 2:28: for i in 2:28: A else: for j: for i: B``."""
     sdfg = _stencil_program().to_sdfg()  # ``mode`` stays a runtime array
@@ -412,7 +414,7 @@ def test_stree_hoist_only_runtime_mask_stays():
     _check_stencil(stree)
 
 
-def test_stree_guard_after_plain_statements_splits_loop():
+def test_stree_guard_after_plain_statements_splits_loop() -> None:
     """The guard follows other work in the body (``S; t = cst[k] > 0; if t: A``): the loop is partitioned so ``S``
     runs everywhere and ``A`` only where the constant says so, in the original iteration order."""
 
@@ -439,7 +441,7 @@ def test_stree_guard_after_plain_statements_splits_loop():
     assert np.allclose(c, expected)
 
 
-def test_stree_two_guards_in_one_body():
+def test_stree_two_guards_in_one_body() -> None:
     """Two independently guarded blocks in one body are decided jointly on the cells of the partition."""
 
     @dace.program
@@ -468,7 +470,7 @@ def test_stree_two_guards_in_one_body():
     assert np.allclose(c, expected)
 
 
-def test_stree_invariant_guard_after_statement_unswitched_in_order():
+def test_stree_invariant_guard_after_statement_unswitched_in_order() -> None:
     """``for i: S; if M > 3: A`` must not become ``for i: S; if M > 3: for i: A`` (that would reorder ``S`` and
     ``A`` across iterations); unswitching keeps the whole body in each copy: ``if M > 3: for i: S; A else: for i:
     S``."""
@@ -495,7 +497,7 @@ def test_stree_invariant_guard_after_statement_unswitched_in_order():
         assert np.allclose(c, a * 3.0 + 1.0 if m > 3 else 0.0)
 
 
-def test_stree_sibling_guards_not_paired_when_first_branch_changes_condition():
+def test_stree_sibling_guards_not_paired_when_first_branch_changes_condition() -> None:
     """``if c: A`` / ``if not c: B`` are not exclusive when ``A`` changes ``c``: here ``A`` clears ``flag`` at
     ``i == 4``, so both branches run in that iteration. Splitting on ``i >= 4`` must keep ``B`` there."""
     from dace import data

@@ -5,7 +5,7 @@ import copy
 import itertools
 from dataclasses import dataclass, field
 
-from dace import data, dtypes, symbolic, utils
+from dace import data, dtypes, subsets, symbolic, utils
 from dace.config import Config
 from dace.sdfg.analysis.schedule_tree import treenodes as tn
 from dace.sdfg.analysis.schedule_tree.passes.common import (
@@ -20,10 +20,10 @@ from dace.sdfg.analysis.schedule_tree.passes.common import (
 
 # A region: per dimension, (first, last) as integers, or as equal symbolic expressions for dimensions indexed by
 # variables of loops outside the context (the same in every access of one iteration)
-_Box = list[tuple[object, object]]
+Box = list[tuple[object, object]]
 
 
-def _subtract(box: list, other: list) -> list:
+def _subtract(box: list[tuple[int, int]], other: list[tuple[int, int]]) -> list[list[tuple[int, int]]]:
     """``box`` minus ``other`` (integer boxes as lists of ``(first, last)``), as a list of disjoint boxes."""
     for (a, b), (c, d) in zip(box, other):
         if d < a or c > b:
@@ -38,7 +38,7 @@ def _subtract(box: list, other: list) -> list:
     return result
 
 
-def _covered(read: _Box | None, writes: list[_Box]) -> bool:
+def _covered(read: Box | None, writes: list[Box]) -> bool:
     """Whether the union of ``writes`` contains ``read``."""
     if read is None:
         return False
@@ -65,7 +65,7 @@ def _covered(read: _Box | None, writes: list[_Box]) -> bool:
 
 
 def _covered_under(
-    read: tuple[_Box | None, frozenset], writes: list[tuple[_Box | None, frozenset]], max_conditions: int = 6
+    read: tuple[Box | None, frozenset], writes: list[tuple[Box | None, frozenset]], max_conditions: int = 6
 ) -> bool:
     """Whether a read is covered by the writes that run whenever it does. Guards are sets of ``(condition, value)``;
     the read's guards hold, and every combination of the other conditions of the writes is considered (e.g., writes
@@ -99,8 +99,8 @@ class _Event:
 
     start: int
     end: int
-    reads: list[tuple[_Box | None, frozenset]] = field(default_factory=list)  # (region, guards)
-    writes: list[tuple[_Box | None, frozenset]] = field(default_factory=list)
+    reads: list[tuple[Box | None, frozenset]] = field(default_factory=list)  # (region, guards)
+    writes: list[tuple[Box | None, frozenset]] = field(default_factory=list)
     inner: list[tuple[int, int]] | None = None  # Live segments within one iteration, if the child is a loop whose
     # iterations do not pass values of the container to each other
     writes_at_all: bool = False  # Whether the child may write the container (also conditionally)
@@ -118,7 +118,7 @@ class Liveness:
         self.last: dict[int, int] = {}
         self._number(root, 0)
         self._spaces: dict[int, list[tuple[str, int, int]] | None] = {}
-        self._boxes: dict[tuple, _Box | None] = {}
+        self._boxes: dict[tuple, Box | None] = {}
         self._written: dict[int, set[str]] = {}
 
     def _ranges(self, scope: tn.ScheduleTreeScope) -> list[tuple[str, int, int]] | None:
@@ -158,7 +158,7 @@ class Liveness:
             path.append(path[-1].parent)
         return path[::-1]
 
-    def _box(self, use: Use, context: tn.ScheduleTreeNode) -> _Box | None:
+    def _box(self, use: Use, context: tn.ScheduleTreeNode) -> Box | None:
         """The region of an access, over the iterations of the loops between it and ``context``."""
         ranges: dict[str, tuple[int, int]] = {}
         for scope in self._path(use.node, context)[:-1]:
@@ -175,7 +175,7 @@ class Liveness:
         return self._boxes[key]
 
     @staticmethod
-    def _region(subset, ranges: dict[str, tuple[int, int]]) -> _Box | None:
+    def _region(subset: subsets.Subset, ranges: dict[str, tuple[int, int]]) -> Box | None:
         box = []
         for start, end, _ in subset.ndrange():
             bounds = []
@@ -230,7 +230,7 @@ class Liveness:
                 guards.add((condition.as_string, isinstance(scope, tn.IfScope)))  # (condition, whether it holds)
         return frozenset(guards)
 
-    def _read(self, use: Use, context: tn.ScheduleTreeNode) -> tuple[_Box | None, frozenset]:
+    def _read(self, use: Use, context: tn.ScheduleTreeNode) -> tuple[Box | None, frozenset]:
         guards = self._guards(use, context)
         return self._box(use, context), frozenset() if guards is None else guards
 
@@ -278,8 +278,8 @@ class Liveness:
 
         # Chains of events through which a value of the container stays live
         chains: list[list[_Event]] = []
-        chain_writes: list[tuple[_Box | None, frozenset]] = []
-        all_writes: list[tuple[_Box | None, frozenset]] = []
+        chain_writes: list[tuple[Box | None, frozenset]] = []
+        all_writes: list[tuple[Box | None, frozenset]] = []
         chain_written = any_written = False  # For trusted reads: whether the chain or context wrote at all before
         exposed = False
         for event in events:

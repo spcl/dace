@@ -2,6 +2,7 @@
 """Fusing coarse sibling loops so that the data they share is reused while it is still in cache."""
 
 import copy
+from collections.abc import Callable
 from dataclasses import dataclass, field
 
 import sympy
@@ -87,7 +88,7 @@ class _LoopInfo:
     opaque: bool = False  # Contains nodes with side effects
 
 
-def _classify(key: str, memlet: Memlet, write: bool, var: str, node) -> _Access:
+def _classify(key: str, memlet: Memlet, write: bool, var: str, node: tn.ScheduleTreeNode) -> _Access:
     k = symbolic.symbol(var)
     region, kdims = [], []
     for dim, (start, end, step) in enumerate(memlet.subset.ndrange()):
@@ -109,7 +110,7 @@ def _classify(key: str, memlet: Memlet, write: bool, var: str, node) -> _Access:
     return _Access(key, write, "unknown", memlet=memlet, node=node)
 
 
-def _interval(expr, ranges: dict[sympy.Symbol, tuple[int, int]]) -> tuple[int, int] | None:
+def _interval(expr: symbolic.SymbolicType, ranges: dict[sympy.Symbol, tuple[int, int]]) -> tuple[int, int] | None:
     """Bounds of an expression affine in the variables of ``ranges`` (with integer coefficients)."""
     expr = symbolic.pystr_to_symbolic(expr).expand()
     lo = hi = expr
@@ -168,11 +169,11 @@ class _Analysis:
         self._collect(info)
         return info
 
-    def _collect(self, info: _LoopInfo):
+    def _collect(self, info: _LoopInfo) -> None:
         # The ranges of the loops enclosing each node within the loop (split loops reuse variable names)
         node_ranges: dict[int, dict[sympy.Symbol, tuple[int, int]]] = {}
 
-        def walk(node: tn.ScheduleTreeNode, ranges: dict[sympy.Symbol, tuple[int, int]]):
+        def walk(node: tn.ScheduleTreeNode, ranges: dict[sympy.Symbol, tuple[int, int]]) -> None:
             node_ranges[id(node)] = ranges
             if node is not info.scope and isinstance(node, (tn.ForScope, tn.MapScope)):
                 ranges = dict(ranges)
@@ -225,7 +226,15 @@ class _Analysis:
         info.read |= {a.key for a in info.accesses}
         info.local = self._local_containers(info)
 
-    def _access(self, info: _LoopInfo, key: str, memlet: Memlet, write: bool, node, ranges) -> _Access:
+    def _access(
+        self,
+        info: _LoopInfo,
+        key: str,
+        memlet: Memlet,
+        write: bool,
+        node: tn.ScheduleTreeNode,
+        ranges: dict[sympy.Symbol, tuple[int, int]],
+    ) -> _Access:
         access = _classify(key, memlet, write, info.var, node)
         if key != memlet.data:  # Through a view or an alias: the indices are not those of the memory accessed
             access = _Access(key, write, "unknown", memlet=memlet, node=node)
@@ -314,7 +323,7 @@ def _violates(a: _Access, b: _Access, first: _LoopInfo, second: _LoopInfo) -> bo
     return max(r1) > min(r2)
 
 
-def _legal(first: _LoopInfo, second: _LoopInfo, used_elsewhere) -> str | None:
+def _legal(first: _LoopInfo, second: _LoopInfo, used_elsewhere: Callable[[str], bool]) -> str | None:
     """``None`` if fusing ``second`` into ``first`` preserves every dependence, else the reason why not."""
     if first.opaque or second.opaque:
         return "side effects"
@@ -417,14 +426,16 @@ def _rename_symbol(scope: tn.ScheduleTreeNode, old: str, new: str) -> None:
             node.node.map.params = [new if p == old else p for p in node.node.map.params]
 
 
-def _guarded(body: list, var: str, first: int, last: int, fused_first: int, fused_last: int) -> list:
+def _guarded(
+    body: list[tn.ScheduleTreeNode], var: str, first: int, last: int, fused_first: int, fused_last: int
+) -> list[tn.ScheduleTreeNode]:
     if first <= fused_first and last >= fused_last:
         return body
     return [tn.IfScope(condition=CodeBlock(f"({var} >= {first}) and ({var} <= {last})"), children=body)]
 
 
 def fuse_loops_for_reuse(
-    stree: tn.ScheduleTreeScope, cache_bytes: int = 256 * 1024, min_trip_count: int = 2, log: list | None = None
+    stree: tn.ScheduleTreeScope, cache_bytes: int = 256 * 1024, min_trip_count: int = 2, log: list[str] | None = None
 ) -> int:
     """
     Fuse adjacent coarse loops over the same range when that shortens the reuse distance of the data they share.
@@ -462,7 +473,7 @@ def fuse_loops_for_reuse(
     index = AccessIndex(root)
     fused_count = 0
 
-    def visit(scope: tn.ScheduleTreeScope):
+    def visit(scope: tn.ScheduleTreeScope) -> None:
         nonlocal fused_count
         result: list = []
         group: list[_LoopInfo] = []
@@ -517,7 +528,7 @@ def fuse_loops_for_reuse(
     return fused_count
 
 
-def _fuse(target: tn.ForScope, group: list[_LoopInfo], second: _LoopInfo):
+def _fuse(target: tn.ForScope, group: list[_LoopInfo], second: _LoopInfo) -> None:
     """Fuse the loop ``second`` into ``target``, the fused loop of ``group``."""
     first_var = group[0].var
     if second.var != first_var:

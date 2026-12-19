@@ -20,6 +20,7 @@ from dace.sdfg.analysis.schedule_tree.passes.common import (
     names_written,
     repository_of,
 )
+from dace.transformation.passes.analysis.iteration_space import Repository
 
 
 def _chain_at(children: list[tn.ScheduleTreeNode], start: int) -> int:
@@ -32,7 +33,7 @@ def _chain_at(children: list[tn.ScheduleTreeNode], start: int) -> int:
     return end
 
 
-def _runs_at_least_once(scope: tn.ScheduleTreeScope, repository) -> bool:
+def _runs_at_least_once(scope: tn.ScheduleTreeScope, repository: Repository) -> bool:
     spaces = iteration_spaces(scope, repository)
     if not spaces or any(space is None for _, _, space in spaces):
         return False
@@ -42,7 +43,7 @@ def _runs_at_least_once(scope: tn.ScheduleTreeScope, repository) -> bool:
     )
 
 
-def _chain(conditions: list[CodeBlock | None], bodies: list[list]) -> list[tn.ScheduleTreeNode]:
+def _chain(conditions: list[CodeBlock | None], bodies: list[list[tn.ScheduleTreeNode]]) -> list[tn.ScheduleTreeNode]:
     """An if/elif/else chain from its conditions (``None`` for ``else``) and bodies, without empty trailing branches;
     ``if c: <nothing> else: B`` becomes ``if not c: B``."""
     while bodies and not bodies[-1] and len(bodies) > 1:
@@ -87,7 +88,7 @@ def unswitch_invariant_guards(stree: tn.ScheduleTreeScope, max_copies: int = 8) 
     index = AccessIndex(root)
     unswitched = 0
 
-    def invariant(loop: tn.ScheduleTreeScope, chain: list) -> bool:
+    def invariant(loop: tn.ScheduleTreeScope, chain: list[tn.ScheduleTreeScope]) -> bool:
         written = names_in_subtrees([loop], names_written) | bound_names(loop)
         if any(isinstance(n, (tn.ViewNode, tn.RefSetNode)) for n in loop.preorder_traversal()):
             return False
@@ -143,7 +144,7 @@ def unswitch_invariant_guards(stree: tn.ScheduleTreeScope, max_copies: int = 8) 
             return _chain(conditions, branch_nodes)
         return [loop]
 
-    def visit(scope: tn.ScheduleTreeScope):
+    def visit(scope: tn.ScheduleTreeScope) -> None:
         for child in scope.children:
             if isinstance(child, tn.ScheduleTreeScope):
                 visit(child)  # Innermost first

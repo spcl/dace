@@ -16,7 +16,7 @@ from dace.sdfg.analysis.schedule_tree.passes.common import (
     names_written,
     repository_of,
 )
-from dace.transformation.passes.analysis.iteration_space import IterationSpace, atom_intervals
+from dace.transformation.passes.analysis.iteration_space import IterationSpace, Repository, atom_intervals
 
 
 def _boolean_leaves(node: ast.expr) -> int:
@@ -34,7 +34,7 @@ class RangeFacts:
     conditions). Valid because an analyzable iteration space guarantees that neither the variable nor the symbols of
     its bounds change within the scope."""
 
-    def __init__(self, repository, max_enumeration: int):
+    def __init__(self, repository: Repository, max_enumeration: int):
         self.repository = repository
         self.max_enumeration = max_enumeration
         self.known: dict[str, tuple] = {}

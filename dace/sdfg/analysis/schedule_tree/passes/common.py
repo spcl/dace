@@ -23,6 +23,9 @@ from dace.transformation.passes.analysis.iteration_space import (
     reduced_map_range,
 )
 
+# An access of a condition: container, element, AST node, and whether the condition may skip it
+ConditionAccess = tuple[str, str, ast.expr, bool]
+
 
 def connector_memlets(node: tn.ScheduleTreeNode) -> Iterator[tuple[dict[str, Memlet], str, bool]]:
     """The memlets of a tasklet or library node by connector, as ``(memlets, connector, whether it is written)``, where
@@ -238,7 +241,12 @@ def is_pure(value: ast.expr) -> bool:
 
 
 def make_scope(
-    scope: tn.ScheduleTreeScope, dim: int | None, space, interval, body: list, k: int
+    scope: tn.ScheduleTreeScope,
+    dim: int | None,
+    space: IterationSpace | None,
+    interval: Interval | None,
+    body: list[tn.ScheduleTreeNode],
+    k: int,
 ) -> tn.ScheduleTreeScope:
     """A copy of the loop or map ``scope`` whose iteration space ``space`` (dimension ``dim`` of a map) is restricted
     to ``interval`` (``None`` for unchanged), with the given body. ``k`` numbers the copies of a loop."""
@@ -271,8 +279,10 @@ def ordered_intervals(intervals: list[Interval]) -> list[int] | None:
 
 
 def clone_body(
-    scope: tn.ScheduleTreeScope, body: list, used_outside: Callable[[tn.ScheduleTreeScope, str], bool]
-) -> list:
+    scope: tn.ScheduleTreeScope,
+    body: list[tn.ScheduleTreeNode],
+    used_outside: Callable[[tn.ScheduleTreeScope, str], bool],
+) -> list[tn.ScheduleTreeNode]:
     """Copies of ``body`` (children of ``scope``). The copies of a map body own the transients local to the map (as
     ``replicate_scope`` does for SDFG scopes), so that sibling copies of a map do not share temporaries. Loop bodies
     keep their names: the iterations of a loop run in order, so a value one of them writes may be read by a later one,
@@ -349,7 +359,7 @@ def prune_empty(scope: tn.ScheduleTreeScope, index: AccessIndex) -> None:
         scope.add_children(kept)
 
 
-def condition_element_accesses(condition: ast.expr, containers: dict[str, data.Data]) -> list[tuple] | None:
+def condition_element_accesses(condition: ast.expr, containers: dict[str, data.Data]) -> list[ConditionAccess] | None:
     """The container accesses of a condition as ``(container, element, AST node, conditional)``: subscripts with one
     index per dimension, and single-element containers by name; ``conditional`` if the condition evaluates the access
     only depending on the values of others (in a later operand of ``and``/``or``, a later comparison of a chain, an arm
@@ -392,7 +402,7 @@ def condition_element_accesses(condition: ast.expr, containers: dict[str, data.D
 
 def unconditional_accesses(
     condition: ast.expr, scope: tn.ScheduleTreeScope, containers: dict[str, data.Data], repository: Repository
-) -> list[tuple] | None:
+) -> list[ConditionAccess] | None:
     """The container accesses of a condition (see :func:`condition_element_accesses`) if all of them can be performed
     before evaluating it: an access that the condition may skip (e.g., in the second operand of ``and``) must read an
     element that it reads anyway, or one within the shape of its container for every iteration of the enclosing loops.
@@ -417,7 +427,7 @@ def unconditional_accesses(
     return accesses
 
 
-def read_from_connectors(condition: ast.expr, accesses: list[tuple], connectors: dict[str, str]) -> ast.expr:
+def read_from_connectors(condition: ast.expr, accesses: list[ConditionAccess], connectors: dict[str, str]) -> ast.expr:
     """A copy of ``condition`` in which tasklet connectors replace its container accesses.
 
     :param condition: The condition.
@@ -458,7 +468,7 @@ def in_bounds(node: ast.Subscript, desc: data.Data, ranges: dict[str, tuple[int,
     return True
 
 
-def loop_ranges(node: tn.ScheduleTreeNode, repository) -> dict[str, tuple[int, int]]:
+def loop_ranges(node: tn.ScheduleTreeNode, repository: Repository) -> dict[str, tuple[int, int]]:
     """``(lowest, highest)`` value of each variable of the loops and maps enclosing ``node`` with constant bounds."""
     ranges: dict[str, tuple[int, int]] = {}
     unknown: set[str] = set()

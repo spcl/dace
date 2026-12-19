@@ -63,7 +63,7 @@ def _run(stree: tn.ScheduleTreeRoot, a: np.ndarray) -> np.ndarray:
     return out
 
 
-def test_reset_skipped_when_clean():
+def test_reset_skipped_when_clean() -> None:
     rng = np.random.default_rng(0)
     clean = rng.random((4, 8, 16))
     dirty = clean.copy()
@@ -76,29 +76,29 @@ def test_reset_skipped_when_clean():
     assert _run(copy.deepcopy(stree), dirty)[2, 2, 3] == 0.0
 
 
-def test_reset_kept_if_written_unconditionally():
+def test_reset_kept_if_written_unconditionally() -> None:
     assert skip_redundant_resets(_tree(guarded=False)) == 0
 
 
-def test_reset_kept_if_value_reads_a_name():
+def test_reset_kept_if_value_reads_a_name() -> None:
     assert skip_redundant_resets(_tree(reset_code="z = t")) == 0
 
 
-def test_reset_kept_outside_loops():
+def test_reset_kept_outside_loops() -> None:
     assert skip_redundant_resets(_tree(outer=False)) == 0
 
 
-def test_reset_kept_if_written_by_other_nodes():
+def test_reset_kept_if_written_by_other_nodes() -> None:
     stree = _tree()
     sdfg_copy = tn.CopyNode(target="L", memlet=dace.Memlet("A[0, 0:8, 0:16] -> [0:8, 0:16]"))
     stree.children[0].add_child(sdfg_copy)
     assert skip_redundant_resets(stree) == 0
 
 
-def test_reuse_leaves_skipped_reset_alone():
+def test_reuse_leaves_skipped_reset_alone() -> None:
     """After the pass, the container may keep values between iterations: no other transient may share it."""
 
-    def with_other():
+    def with_other() -> tn.ScheduleTreeRoot:
         stree = _tree()
         stree.containers["M"] = dace.data.Array(
             dace.float64, [8, 16], transient=True, lifetime=dace.AllocationLifetime.Persistent

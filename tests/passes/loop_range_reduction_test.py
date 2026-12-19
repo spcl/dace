@@ -2,6 +2,8 @@
 """Tests for the ``LoopRangeReduction`` pass."""
 
 import ast
+from collections.abc import Iterable
+from typing import Any
 
 import numpy as np
 import pytest
@@ -77,7 +79,7 @@ def _make_sdfg(
     return sdfg
 
 
-def _run(sdfg: dace.SDFG, size: int = 20, **symbols) -> np.ndarray:
+def _run(sdfg: dace.SDFG, size: int = 20, **symbols: Any) -> np.ndarray:
     a = np.arange(size, dtype=np.float64)
     b = np.zeros(size, dtype=np.float64)
     sdfg(A=a, B=b, **symbols)
@@ -109,7 +111,7 @@ def _apply(sdfg: dace.SDFG) -> dict[str, int] | None:
 # ---------------------------------------------------------------------------------------------------------------------
 
 
-def test_symbolic_lower_and_upper_bound():
+def test_symbolic_lower_and_upper_bound() -> None:
     sdfg = _make_sdfg("i >= 1 and i < M")
     assert _apply(sdfg) == _ONE_LOOP
     assert len(_conditionals(sdfg)) == 0
@@ -139,7 +141,7 @@ def test_symbolic_lower_and_upper_bound():
         ("True", range(0, 20)),
     ],
 )
-def test_symbolic_guard_shapes(guard, selected):
+def test_symbolic_guard_shapes(guard: str, selected: Iterable[int]) -> None:
     sdfg = _make_sdfg(guard, condition="i < 20")
     assert _apply(sdfg) is not None
     assert len(_conditionals(sdfg)) == 0
@@ -147,19 +149,19 @@ def test_symbolic_guard_shapes(guard, selected):
 
 
 @pytest.mark.parametrize("guard", ["i < sqrt(M)", "i < foo(M)", "i < M / 2", "i < 2.5"])
-def test_bounds_not_analyzed(guard):
+def test_bounds_not_analyzed(guard: str) -> None:
     """Functions without an integer symbolic counterpart and bounds that need not be integers stay guards."""
     assert reduced_ranges(ast.parse(guard, mode="eval").body, _loop_space()) is None
 
 
 @pytest.mark.parametrize("guard", ["i < M // 2", "i < M % 2", "i < abs(M)", "i < int_ceil(M, 2)", "i < min(M, 2 * N)"])
-def test_bounds_with_functions(guard):
+def test_bounds_with_functions(guard: str) -> None:
     (reduced,) = reduced_ranges(ast.parse(guard, mode="eval").body, _loop_space())
     expected = dace.symbolic.pystr_to_symbolic(guard.partition("<")[2].strip()) - 1
     assert str(reduced.interval.hi) == str(expected) and not reduced.residual
 
 
-def test_symbolic_guard_split_count():
+def test_symbolic_guard_split_count() -> None:
     sdfg = _make_sdfg("i != 7", condition="i < 20")
     _apply(sdfg)
     loops = _loops(sdfg)
@@ -168,14 +170,14 @@ def test_symbolic_guard_split_count():
     assert loops[1].init_statement.as_string == "i = 8" and loops[1].loop_condition.as_string == "(i < 20)"
 
 
-def test_contradiction_removes_loop():
+def test_contradiction_removes_loop() -> None:
     sdfg = _make_sdfg("i > 100", condition="i < 20")
     assert _apply(sdfg) == _ONE_LOOP
     assert len(_loops(sdfg)) == 0 and len(_conditionals(sdfg)) == 0
     assert np.allclose(_run(sdfg, N=20, M=0), np.zeros(20))
 
 
-def test_symbolic_descending_loop():
+def test_symbolic_descending_loop() -> None:
     sdfg = _make_sdfg("i < M and i >= 2", init="i = N - 1", condition="i >= 0", update="i = i - 1")
     assert _apply(sdfg) == _ONE_LOOP
     (loop,) = _loops(sdfg)
@@ -185,7 +187,7 @@ def test_symbolic_descending_loop():
         assert np.allclose(_run(sdfg, N=n, M=m), _reference(np.arange(2, min(n, m)) if m > 2 else np.array([], int)))
 
 
-def test_symbolic_strided_loop():
+def test_symbolic_strided_loop() -> None:
     sdfg = _make_sdfg("i >= 3 and i < M", init="i = 1", condition="i < N", update="i = i + 2")
     assert _apply(sdfg) == _ONE_LOOP
     (loop,) = _loops(sdfg)
@@ -194,7 +196,7 @@ def test_symbolic_strided_loop():
         assert np.allclose(_run(sdfg, N=n, M=m), _reference(np.arange(3, min(n, m), 2)))
 
 
-def test_symbolic_lower_bound_start_symbolic_stride():
+def test_symbolic_lower_bound_start_symbolic_stride() -> None:
     sdfg = _make_sdfg("i >= 6", init="i = M", condition="i < N", update="i = i + 3")
     assert _apply(sdfg) == _ONE_LOOP
     (loop,) = _loops(sdfg)
@@ -203,7 +205,7 @@ def test_symbolic_lower_bound_start_symbolic_stride():
         assert np.allclose(_run(sdfg, N=n, M=m), _reference(np.array([k for k in range(m, n, 3) if k >= 6], int)))
 
 
-def test_residual_data_guard_is_kept():
+def test_residual_data_guard_is_kept() -> None:
     sdfg = _make_sdfg("i >= 2 and A[i] > 4.5 and i < M")
     assert _apply(sdfg) == _ONE_LOOP
     (loop,) = _loops(sdfg)
@@ -213,7 +215,7 @@ def test_residual_data_guard_is_kept():
     assert np.allclose(_run(sdfg, N=20, M=15), _reference(np.arange(5, 15)))
 
 
-def test_scalar_constant_bound():
+def test_scalar_constant_bound() -> None:
     sdfg = _make_sdfg("i < K", condition="i < 20", constants={"K": np.int64(6)})
     assert _apply(sdfg) == _ONE_LOOP
     (loop,) = _loops(sdfg)
@@ -228,7 +230,7 @@ def test_scalar_constant_bound():
 CSTARR = np.array([0, 0, 0, 1, 1, 0, 0, 2], dtype=np.int32)
 
 
-def test_constant_array_guard_constant_loop():
+def test_constant_array_guard_constant_loop() -> None:
     sdfg = _make_sdfg("cstarr[i] > 0", condition="i < 8", size=8, constants={"cstarr": CSTARR})
     assert _apply(sdfg) == _ONE_LOOP
     loops = _loops(sdfg)
@@ -238,7 +240,7 @@ def test_constant_array_guard_constant_loop():
     assert np.allclose(_run(sdfg, size=8, N=8, M=0), _reference(np.array([3, 4, 7]), size=8))
 
 
-def test_constant_array_guard_symbolic_loop():
+def test_constant_array_guard_symbolic_loop() -> None:
     """With a symbolic trip count the domain comes from the array bounds and the loop range is clipped in."""
     sdfg = _make_sdfg("cstarr[i] > 0", size=8, constants={"cstarr": CSTARR})
     assert _apply(sdfg) == _ONE_LOOP
@@ -247,7 +249,7 @@ def test_constant_array_guard_symbolic_loop():
         assert np.allclose(_run(sdfg, size=8, N=n, M=0), _reference(np.array([k for k in (3, 4, 7) if k < n], int), 8))
 
 
-def test_constant_array_guard_forms():
+def test_constant_array_guard_forms() -> None:
     for guard, selected in (
         ("cstarr[i] == 2", [7]),
         ("0 < cstarr[i] and i != 4", [3, 7]),
@@ -263,7 +265,7 @@ def test_constant_array_guard_forms():
         assert np.allclose(_run(sdfg, size=8, N=8, M=0), _reference(np.array(selected), size=8)), guard
 
 
-def test_constant_array_guard_strided_loop():
+def test_constant_array_guard_strided_loop() -> None:
     arr = np.array([1, 0, 1, 0, 1, 1, 0, 1, 0, 0, 0, 1], dtype=np.int64)
     sdfg = _make_sdfg("cst[i] > 0", condition="i < 12", update="i = i + 2", size=12, constants={"cst": arr})
     assert _apply(sdfg) == _ONE_LOOP
@@ -273,7 +275,7 @@ def test_constant_array_guard_strided_loop():
     assert np.allclose(_run(sdfg, size=12, N=12, M=0), _reference(np.array([0, 2, 4]), size=12))
 
 
-def test_constant_2d_array_guard():
+def test_constant_2d_array_guard() -> None:
     arr = np.zeros((3, 6), dtype=np.int32)
     arr[1, 2:4] = 1
     sdfg = _make_sdfg("cst[1, i] == 1", condition="i < 6", size=6, constants={"cst": arr})
@@ -281,14 +283,14 @@ def test_constant_2d_array_guard():
     assert [_header(l) for l in _loops(sdfg)] == ["i = 2 ; (i < 4) ; i = (i + 1)"]
 
 
-def test_constant_array_all_false_removes_loop():
+def test_constant_array_all_false_removes_loop() -> None:
     sdfg = _make_sdfg("cstarr[i] > 5", condition="i < 8", size=8, constants={"cstarr": CSTARR})
     assert _apply(sdfg) == _ONE_LOOP
     assert len(_loops(sdfg)) == 0
     assert np.allclose(_run(sdfg, size=8, N=8, M=0), np.zeros(8))
 
 
-def test_too_many_ranges_bails():
+def test_too_many_ranges_bails() -> None:
     arr = np.arange(20) % 2
     sdfg = _make_sdfg("cst[i] > 0", condition="i < 20", constants={"cst": arr})
     p = LoopRangeReduction()
@@ -303,21 +305,21 @@ def test_too_many_ranges_bails():
 # ---------------------------------------------------------------------------------------------------------------------
 
 
-def test_empty_states_around_guard():
+def test_empty_states_around_guard() -> None:
     sdfg = _make_sdfg("i >= 3", condition="i < 20", empty_states=True)
     assert _apply(sdfg) == _ONE_LOOP
     assert len(_conditionals(sdfg)) == 0
     assert np.allclose(_run(sdfg, N=20, M=0), _reference(np.arange(3, 20)))
 
 
-def test_empty_else_branch():
+def test_empty_else_branch() -> None:
     sdfg = _make_sdfg("i >= 3", condition="i < 20", with_else=True)
     assert _apply(sdfg) == _ONE_LOOP
     assert len(_conditionals(sdfg)) == 0
     assert np.allclose(_run(sdfg, N=20, M=0), _reference(np.arange(3, 20)))
 
 
-def test_live_else_branch():
+def test_live_else_branch() -> None:
     """``if i < 3: pass else: body`` runs the body iff ``not (i < 3)``."""
     sdfg = _make_sdfg("i < 3", condition="i < 20", with_else=True)
     guard = _conditionals(sdfg)[0]
@@ -331,7 +333,7 @@ def test_live_else_branch():
     assert np.allclose(_run(sdfg, N=20, M=0), _reference(np.arange(3, 20)))
 
 
-def test_frontend_generated_loop():
+def test_frontend_generated_loop() -> None:
 
     @dace.program
     def prog(A: dace.float64[N], B: dace.float64[N]):
@@ -355,7 +357,7 @@ def test_frontend_generated_loop():
         assert np.allclose(b, expected)
 
 
-def test_nested_loops_inner_and_outer():
+def test_nested_loops_inner_and_outer() -> None:
 
     @dace.program
     def prog(A: dace.float64[N, N], B: dace.float64[N, N]):
@@ -378,7 +380,7 @@ def test_nested_loops_inner_and_outer():
     assert np.allclose(b, expected)
 
 
-def test_multi_range_with_nested_sdfg_body():
+def test_multi_range_with_nested_sdfg_body() -> None:
     """Splitting into several loops deep-copies the body; a nested SDFG in it must stay consistent."""
 
     @dace.program
@@ -408,13 +410,13 @@ def test_multi_range_with_nested_sdfg_body():
 # ---------------------------------------------------------------------------------------------------------------------
 
 
-def test_data_dependent_guard_untouched():
+def test_data_dependent_guard_untouched() -> None:
     sdfg = _make_sdfg("A[i] > 4.5")
     assert _apply(sdfg) is None
     assert len(_conditionals(sdfg)) == 1
 
 
-def test_itervar_read_after_loop_untouched():
+def test_itervar_read_after_loop_untouched() -> None:
     sdfg = _make_sdfg("i >= 3", condition="i < 20")
     sdfg.add_symbol("i", dace.int64)
     loop = _loops(sdfg)[0]
@@ -424,7 +426,7 @@ def test_itervar_read_after_loop_untouched():
     assert len(_conditionals(sdfg)) == 1
 
 
-def test_itervar_modified_in_body_untouched():
+def test_itervar_modified_in_body_untouched() -> None:
     sdfg = _make_sdfg("i >= 3", condition="i < 20")
     body = _conditionals(sdfg)[0].branches[0][1]
     state = body.start_block
@@ -433,7 +435,7 @@ def test_itervar_modified_in_body_untouched():
     assert _apply(sdfg) is None
 
 
-def test_bound_symbol_modified_in_body_untouched():
+def test_bound_symbol_modified_in_body_untouched() -> None:
     sdfg = _make_sdfg("i >= M", condition="i < 20")
     body = _conditionals(sdfg)[0].branches[0][1]
     state = body.start_block
@@ -442,7 +444,7 @@ def test_bound_symbol_modified_in_body_untouched():
     assert _apply(sdfg) is None
 
 
-def test_live_if_and_else_untouched():
+def test_live_if_and_else_untouched() -> None:
     sdfg = _make_sdfg("i >= 3", condition="i < 20", with_else=True)
     els = _conditionals(sdfg)[0].branches[1][1]
     state = els.start_block
@@ -451,12 +453,12 @@ def test_live_if_and_else_untouched():
     assert _apply(sdfg) is None
 
 
-def test_overlapping_symbolic_disjunction_untouched():
+def test_overlapping_symbolic_disjunction_untouched() -> None:
     sdfg = _make_sdfg("i < M or i > 4")
     assert _apply(sdfg) is None
 
 
-def test_break_with_multiple_ranges_untouched():
+def test_break_with_multiple_ranges_untouched() -> None:
     sdfg = _make_sdfg("i != 7", condition="i < 20")
     body = _conditionals(sdfg)[0].branches[0][1]
     body_state = body.start_block
@@ -467,7 +469,7 @@ def test_break_with_multiple_ranges_untouched():
     assert LoopRangeReduction().apply_pass(sdfg, {}) is None
 
 
-def test_break_with_single_range_applied():
+def test_break_with_single_range_applied() -> None:
     """A ``break`` is fine when a single loop results: the guarded iterates simply stop at the same point."""
     sdfg = _make_sdfg("i >= 3", condition="i < 20")
     body = _conditionals(sdfg)[0].branches[0][1]
@@ -480,7 +482,7 @@ def test_break_with_single_range_applied():
     assert np.allclose(_run(sdfg, N=20, M=0), _reference(np.arange(3, 13)))
 
 
-def test_body_with_multiple_exits_untouched():
+def test_body_with_multiple_exits_untouched() -> None:
     """Folding the guard splices the branch body into the loop, which needs a unique exit block."""
     sdfg = _make_sdfg("i >= 3", condition="i < 20")
     body = _conditionals(sdfg)[0].branches[0][1]
@@ -494,13 +496,13 @@ def test_body_with_multiple_exits_untouched():
     assert len(_conditionals(sdfg)) == 1
 
 
-def test_inverted_loop_untouched():
+def test_inverted_loop_untouched() -> None:
     sdfg = _make_sdfg("i >= 3", condition="i < 20")
     _loops(sdfg)[0].inverted = True
     assert _apply(sdfg) is None
 
 
-def test_no_op_returns_none_and_is_idempotent():
+def test_no_op_returns_none_and_is_idempotent() -> None:
     sdfg = _make_sdfg("i >= 3 and i < M")
     assert _apply(sdfg) == _ONE_LOOP
     assert _apply(sdfg) is None
@@ -515,7 +517,7 @@ def _assignments_in(loop: LoopRegion) -> list[dict[str, str]]:
     return [dict(e.data.assignments) for e in loop.all_interstate_edges() if e.data.assignments]
 
 
-def test_frontend_array_promoted_to_constant():
+def test_frontend_array_promoted_to_constant() -> None:
     """A regular array argument that is afterwards also registered as a constant: the frontend lowers the guard to
     ``cstarr_index = cstarr[i]`` on an edge followed by ``if cstarr_index > 0``, and the constant value decides the
     ranges. The array stays a program argument (its runtime content is assumed to match the constant)."""
@@ -545,7 +547,7 @@ def test_frontend_array_promoted_to_constant():
     assert np.allclose(b, _reference(np.array([3, 4, 7]), size=8))
 
 
-def test_frontend_compiletime_constant_array():
+def test_frontend_compiletime_constant_array() -> None:
     """A ``dace.compiletime`` array becomes a closure array; registering its value as a constant enables the pass."""
 
     @dace.program
@@ -581,7 +583,7 @@ def _make_prologue_sdfg(guard: str, assignments: dict[str, str], body_code: str 
     return sdfg
 
 
-def test_prologue_with_residual_drops_assignment():
+def test_prologue_with_residual_drops_assignment() -> None:
     sdfg = _make_prologue_sdfg("t > 0 and A[i] > 3.5", {"t": "cstarr[i]"})
     assert _apply(sdfg) == _ONE_LOOP
     loops = _loops(sdfg)
@@ -595,7 +597,7 @@ def test_prologue_with_residual_drops_assignment():
     assert np.allclose(b, _reference(np.array([4, 7]), size=8))
 
 
-def test_prologue_symbol_read_in_body_keeps_assignment():
+def test_prologue_symbol_read_in_body_keeps_assignment() -> None:
     sdfg = _make_prologue_sdfg("t > 0", {"t": "cstarr[i]"}, body_code="b = a + t")
     assert _apply(sdfg) == _ONE_LOOP
     loops = _loops(sdfg)
@@ -610,7 +612,7 @@ def test_prologue_symbol_read_in_body_keeps_assignment():
     assert np.allclose(b, expected)
 
 
-def test_prologue_chain_is_composed():
+def test_prologue_chain_is_composed() -> None:
     sdfg = _make_prologue_sdfg("u == 2", {"t": "cstarr[i]"})
     loop = _loops(sdfg)[0]
     guard_block = _conditionals(sdfg)[0]
@@ -625,7 +627,7 @@ def test_prologue_chain_is_composed():
     assert not _assignments_in(_loops(sdfg)[0])
 
 
-def test_prologue_symbol_read_after_loop_untouched():
+def test_prologue_symbol_read_after_loop_untouched() -> None:
     sdfg = _make_prologue_sdfg("t > 0", {"t": "cstarr[i]"})
     loop = _loops(sdfg)[0]
     after = sdfg.add_state("after")
@@ -633,7 +635,7 @@ def test_prologue_symbol_read_after_loop_untouched():
     assert _apply(sdfg) is None
 
 
-def test_prologue_runtime_array_stays_residual():
+def test_prologue_runtime_array_stays_residual() -> None:
     """Without the constant, ``cstarr[i]`` is runtime data: the guard stays (now reading the array directly)."""
     sdfg = _make_prologue_sdfg("t > 0 and i >= 4", {"t": "cstarr[i]"})
     del sdfg.constants_prop["cstarr"]
@@ -662,7 +664,7 @@ def _map_ranges(sdfg: dace.SDFG) -> list[str]:
     return sorted(str(m.map.range) for m in _maps(sdfg))
 
 
-def test_map_iteration_space_symexpr_bounds():
+def test_map_iteration_space_symexpr_bounds() -> None:
     sdfg = dace.SDFG("map_iteration_space_symexpr_bounds")
     sdfg.add_symbol("N", dace.int64)
     bound = dace.symbolic.SymExpr("N - 1", "N")
@@ -676,7 +678,7 @@ def test_map_iteration_space_symexpr_bounds():
     assert reduced_ranges(ast.parse("i >= 1", mode="eval").body, info) is not None
 
 
-def test_map_symbolic_guard():
+def test_map_symbolic_guard() -> None:
 
     @dace.program
     def prog(A: dace.float64[N], B: dace.float64[N]):
@@ -701,7 +703,7 @@ def test_map_symbolic_guard():
         assert np.allclose(b, expected)
 
 
-def test_map_constant_array_guard():
+def test_map_constant_array_guard() -> None:
     """An array argument promoted to a constant: the guard reads it through an input scalar of the nested SDFG fed
     by ``cstarr[i]``; the map splits into ``3:4`` and ``7:7``."""
 
@@ -722,7 +724,7 @@ def test_map_constant_array_guard():
     assert np.allclose(b, _reference(np.array([3, 4, 7]), size=8))
 
 
-def _scalar_input_sdfg(constant, guard: str = "i < bound") -> dace.SDFG:
+def _scalar_input_sdfg(constant: np.generic | np.ndarray, guard: str = "i < bound") -> dace.SDFG:
     """``for i in map(8): if <guard>: B[i] = A[i] + 1`` in a nested SDFG whose scalar ``bound`` is fed by the
     compile-time constant ``limit``: a scalar container for a scalar ``constant``, else an array."""
     inner = dace.SDFG("body")
@@ -762,7 +764,7 @@ def _scalar_input_sdfg(constant, guard: str = "i < bound") -> dace.SDFG:
     "constant, name",
     [(np.int32(3), "limit"), (np.array([3], dtype=np.int32), "limit[0]"), (CSTARR, "limit[i]")],
 )
-def test_map_scalar_input_translation(constant, name):
+def test_map_scalar_input_translation(constant: np.generic | np.ndarray, name: str) -> None:
     """An input scalar fed by a constant scalar reads that scalar by name: scalars cannot be indexed."""
     sdfg = _scalar_input_sdfg(constant)
     (entry,) = _maps(sdfg)
@@ -771,7 +773,7 @@ def test_map_scalar_input_translation(constant, name):
     assert _map_translation(state, entry, nsdfg)["bound"] == name
 
 
-def test_map_constant_scalar_input_guard():
+def test_map_constant_scalar_input_guard() -> None:
     sdfg = _scalar_input_sdfg(np.int32(3))
     assert _apply(sdfg) == _ONE_MAP
     assert len(_conditionals(sdfg)) == 0
@@ -781,7 +783,7 @@ def test_map_constant_scalar_input_guard():
     assert np.allclose(b, _reference(np.arange(3), size=8))
 
 
-def test_map_constant_guard_unsimplified():
+def test_map_constant_guard_unsimplified() -> None:
     """Before simplification the guard is a dataflow-computed scalar (``__tmp0``) rather than a symbol: not reachable."""
 
     @dace.program
@@ -795,7 +797,7 @@ def test_map_constant_guard_unsimplified():
     assert _apply(sdfg) is None
 
 
-def test_map_runtime_data_residual():
+def test_map_runtime_data_residual() -> None:
 
     @dace.program
     def prog(A: dace.float64[N], B: dace.float64[N]):
@@ -817,7 +819,7 @@ def test_map_runtime_data_residual():
     assert np.allclose(b, _reference(np.arange(5, 20)))
 
 
-def test_map_two_dimensional_guard_on_both_params():
+def test_map_two_dimensional_guard_on_both_params() -> None:
 
     @dace.program
     def prog(A: dace.float64[N, N], B: dace.float64[N, N]):
@@ -842,7 +844,7 @@ def test_map_two_dimensional_guard_on_both_params():
     assert np.allclose(b, expected)
 
 
-def test_map_guard_relating_two_params_stays():
+def test_map_guard_relating_two_params_stays() -> None:
 
     @dace.program
     def prog(A: dace.float64[N, N], B: dace.float64[N, N]):
@@ -854,7 +856,7 @@ def test_map_guard_relating_two_params_stays():
     assert _apply(sdfg) is None
 
 
-def test_map_contradiction_removes_scope():
+def test_map_contradiction_removes_scope() -> None:
 
     @dace.program
     def prog(A: dace.float64[8], B: dace.float64[8]):
@@ -868,7 +870,7 @@ def test_map_contradiction_removes_scope():
     sdfg.validate()
 
 
-def test_map_inside_loop_and_loop_inside_map():
+def test_map_inside_loop_and_loop_inside_map() -> None:
     """Loops nested in map bodies are handled before the map, and maps nested in loop bodies leave the loop's own
     guard analysis untouched."""
 
@@ -917,7 +919,7 @@ def _guarded_map_body(sdfg: dace.SDFG) -> dace.SDFG:
     return inner
 
 
-def test_map_split_inside_fused_dataflow():
+def test_map_split_inside_fused_dataflow() -> None:
     """The split map is in the middle of one state: it consumes a transient a producer map wrote and feeds a consumer
     map. Both replicas must read the producer's output and both must complete before the consumer runs. The state is
     built by hand so the layout does not depend on the frontend's state fusion."""
@@ -979,7 +981,7 @@ def test_map_split_inside_fused_dataflow():
     assert np.allclose(b[selected], (a[selected] * 3.0 + 1.0) * 2.0)  # Other entries of ``U`` are uninitialized
 
 
-def test_map_split_with_inout_and_multiple_inputs():
+def test_map_split_with_inout_and_multiple_inputs() -> None:
     """Replicas of a map that reads and writes the same array (``B[i] = B[i] + ...``) and reads two inputs."""
 
     @dace.program
@@ -1002,7 +1004,7 @@ def test_map_split_with_inout_and_multiple_inputs():
     assert np.allclose(b, expected)
 
 
-def test_map_split_with_reduction_output():
+def test_map_split_with_reduction_output() -> None:
     """Both replicas accumulate into the same write-conflict-resolved output."""
 
     @dace.program
@@ -1021,7 +1023,7 @@ def test_map_split_with_reduction_output():
     assert np.allclose(s, 100.0 + a[[3, 4, 7]].sum())
 
 
-def test_map_split_nested_in_outer_map():
+def test_map_split_nested_in_outer_map() -> None:
     """The guarded map is the body of an outer map (i.e., inside a nested SDFG); it is split there and the replicas
     connect to the outer scope's connectors."""
 
@@ -1046,7 +1048,7 @@ def test_map_split_nested_in_outer_map():
     assert np.allclose(b, expected)
 
 
-def test_map_split_inside_loop_body():
+def test_map_split_inside_loop_body() -> None:
     """A split map inside a loop region's state, with the loop variable in the map's memlets."""
 
     @dace.program
@@ -1071,7 +1073,7 @@ def test_map_split_inside_loop_body():
     assert np.allclose(b, expected)
 
 
-def test_map_split_three_ranges_symbolic_disjunction():
+def test_map_split_three_ranges_symbolic_disjunction() -> None:
     """A symbolic guard with three disjoint clauses yields three replicas of the map in one state."""
 
     @dace.program

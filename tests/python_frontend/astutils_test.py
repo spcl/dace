@@ -24,31 +24,31 @@ def _expression(code: str) -> ast.expr:
         ("False", False, []),
     ],
 )
-def test_disjunctive_normal_form(code, negate, clauses):
+def test_disjunctive_normal_form(code: str, negate: bool, clauses: list[list[str]]) -> None:
     result = astutils.disjunctive_normal_form(_expression(code), negate)
     assert [[ast.unparse(atom) for atom in clause] for clause in result] == clauses
 
 
-def test_disjunctive_normal_form_gives_up():
+def test_disjunctive_normal_form_gives_up() -> None:
     condition = " and ".join(f"(a{k} or b{k})" for k in range(4))
     assert len(astutils.disjunctive_normal_form(_expression(condition), max_clauses=16)) == 16
     assert astutils.disjunctive_normal_form(_expression(condition), max_clauses=15) is None
 
 
-def test_find_replace_does_not_share_nodes():
+def test_find_replace_does_not_share_nodes() -> None:
     result = astutils.ASTFindReplace({"a": _expression("x + 1")}).visit(_expression("a * a"))
     assert ast.unparse(result) == "(x + 1) * (x + 1)"
     assert result.left is not result.right
 
 
-def test_replace_nodes_by_identity():
+def test_replace_nodes_by_identity() -> None:
     tree = _expression("a[i] + a[a[i]]")
     inner = tree.right.slice
     replaced = astutils.ReplaceNodes({id(inner): ast.Name(id="t", ctx=ast.Load())}).visit(tree)
     assert ast.unparse(replaced) == "a[i] + a[t]"
 
 
-def test_replace_nodes_inside_replacement():
+def test_replace_nodes_inside_replacement() -> None:
     tree = _expression("a[b[i], j]")
     index = tree.slice.elts[0]
     outer = ast.Subscript(value=tree.value, slice=index, ctx=ast.Load())
@@ -56,7 +56,7 @@ def test_replace_nodes_inside_replacement():
     assert ast.unparse(replacer.visit(tree)) == "a[t]"
 
 
-def test_replace_scalar_reads():
+def test_replace_scalar_reads() -> None:
     replacer = astutils.ReplaceScalarReads("t", _expression("x < 2"))
     result = replacer.visit(_expression("t and t[0] and t[0, 0] and t[1] and u[t]"))
     assert ast.unparse(result) == "x < 2 and x < 2 and (x < 2) and t[1] and u[x < 2]"
@@ -74,7 +74,7 @@ def test_replace_scalar_reads():
         (CodeBlock("i < 5", dtypes.Language.CPP), None),
     ],
 )
-def test_code_block_as_expression(code, expression):
+def test_code_block_as_expression(code: str, expression: str | None) -> None:
     result = code.as_expression
     assert (None if result is None else ast.unparse(result)) == expression
 

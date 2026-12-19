@@ -81,7 +81,7 @@ def combined_predicate(A: dace.float32[N], B: dace.float32[N]):
             B[i] = -A[i]
 
 
-def test_select_mask_retyped_and_results_unchanged():
+def test_select_mask_retyped_and_results_unchanged() -> None:
     sdfg = masked_select.to_sdfg(simplify=True)
     assert PredicateToIntegerArray().apply_pass(sdfg, {}) == {sdfg.label: {"mask"}}
     assert sdfg.arrays["mask"].dtype == dace.int32
@@ -94,7 +94,7 @@ def test_select_mask_retyped_and_results_unchanged():
     assert np.allclose(b, np.where(a > 0.5, a * 2, a - 1))
 
 
-def test_predicate_through_local_retyped():
+def test_predicate_through_local_retyped() -> None:
     sdfg = derived_predicate.to_sdfg(simplify=True)
     assert PredicateToIntegerArray().apply_pass(sdfg, {}) == {sdfg.label: {"mask"}}
     a = np.random.rand(33).astype(np.float32)
@@ -103,7 +103,7 @@ def test_predicate_through_local_retyped():
     assert np.allclose(b, np.where((a > 0.5) & (a < 0.9), a, 0))
 
 
-def test_predicate_combined_into_branch_condition_retyped():
+def test_predicate_combined_into_branch_condition_retyped() -> None:
     """``above`` is not tested itself: in a loop, a tasklet combines two of its elements into ``flag``, which a branch
     tests."""
     sdfg = dace.SDFG("combined_predicate")
@@ -148,7 +148,7 @@ def test_predicate_combined_into_branch_condition_retyped():
     assert np.allclose(b[1:], np.where(taken, a[1:], -a[1:]))
 
 
-def test_predicate_combined_in_frontend_program_retyped():
+def test_predicate_combined_in_frontend_program_retyped() -> None:
     """Simplified, ``flag`` becomes a symbol assigned ``above[i - 1] or above[i]`` on an interstate edge, and the branch
     tests the symbol."""
     sdfg = combined_predicate.to_sdfg(simplify=True)
@@ -161,18 +161,18 @@ def test_predicate_combined_in_frontend_program_retyped():
     assert np.allclose(b[1:], np.where(taken, a[1:], -a[1:]))
 
 
-def test_data_use_not_retyped():
+def test_data_use_not_retyped() -> None:
     sdfg = data_use.to_sdfg(simplify=True)
     assert PredicateToIntegerArray().apply_pass(sdfg, {}) is None
 
 
-def test_mask_across_nested_sdfg_not_retyped():
+def test_mask_across_nested_sdfg_not_retyped() -> None:
     """Unsimplified, each tasklet sits in a nested SDFG, whose own copy of the array would need retyping too."""
     sdfg = masked_select.to_sdfg(simplify=False)
     assert PredicateToIntegerArray().apply_pass(sdfg, {}) is None
 
 
-def _branch_sdfg(in_loop: bool, transient: bool = True, code: str = "m = a > 0.5"):
+def _branch_sdfg(in_loop: bool, transient: bool = True, code: str = "m = a > 0.5") -> tuple[dace.SDFG, dace.SDFGState]:
     """``mask[i] = <code of A[i]>``, then ``B[i] = 1 if mask[i] else 2`` as a branch, in a loop over ``i`` (or for
     ``i = 0`` only). Returns the SDFG and the state computing the mask."""
     sdfg = dace.SDFG(f"predicate_branch_{int(in_loop)}")
@@ -206,7 +206,7 @@ def _branch_sdfg(in_loop: bool, transient: bool = True, code: str = "m = a > 0.5
         ("m = a - 0.5", lambda a: a != 0.5),  # A float assigned to a bool is true unless zero: must not be truncated
     ],
 )
-def test_branch_in_loop_retyped_and_results_unchanged(code, predicate):
+def test_branch_in_loop_retyped_and_results_unchanged(code: str, predicate: str) -> None:
     sdfg, _ = _branch_sdfg(in_loop=True, code=code)
     assert PredicateToIntegerArray().apply_pass(sdfg, {}) == {sdfg.label: {"mask"}}
     a = np.array([0.2, 0.8, 0.5, 0.7], dtype=np.float32)
@@ -215,18 +215,18 @@ def test_branch_in_loop_retyped_and_results_unchanged(code, predicate):
     assert np.array_equal(b, np.where(predicate(a), 1, 2))
 
 
-def test_branch_outside_loop_not_retyped():
+def test_branch_outside_loop_not_retyped() -> None:
     sdfg, _ = _branch_sdfg(in_loop=False)
     assert PredicateToIntegerArray().apply_pass(sdfg, {}) is None
 
 
-def test_argument_not_retyped():
+def test_argument_not_retyped() -> None:
     sdfg, _ = _branch_sdfg(in_loop=True, transient=False)
     assert PredicateToIntegerArray().apply_pass(sdfg, {}) is None
     assert sdfg.arrays["mask"].dtype == dace.bool_
 
 
-def test_copied_mask_not_retyped():
+def test_copied_mask_not_retyped() -> None:
     sdfg, compute = _branch_sdfg(in_loop=True)
     sdfg.add_array("out", [4], dace.bool_)
     mask = next(n for n in compute.data_nodes() if n.data == "mask")

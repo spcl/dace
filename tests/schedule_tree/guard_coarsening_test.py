@@ -108,7 +108,7 @@ def _inputs_with_negatives() -> list[dict[str, np.ndarray]]:
     return [{"A": positive, "L": np.zeros((8, 16))}, {"A": some_negative, "L": np.zeros((8, 16))}]
 
 
-def test_coarsen_nest_and_rows():
+def test_coarsen_nest_and_rows() -> None:
     stree = _same_results(_borrowing_tree, lambda t: coarsen_guards(t) == 1 or None, _inputs_with_negatives())
     # The tests read the guards' elements through memlets, not by name in their code
     for test in _nodes(stree, tn.TaskletNode):
@@ -127,17 +127,17 @@ def test_coarsen_nest_and_rows():
     assert type(stree.children[-1]) is tn.IfScope and stree.children[-2].loop.loop_variable == "k"
 
 
-def test_coarsen_counts():
+def test_coarsen_counts() -> None:
     stree = _borrowing_tree()
     assert coarsen_guards(stree) == 1
     assert coarsen_guards(_borrowing_tree(), levels=("nest",)) == 1
     assert coarsen_guards(_borrowing_tree(), min_iterations=1000) == 0
 
 
-def test_coarsen_test_only_over_guard_variables():
+def test_coarsen_test_only_over_guard_variables() -> None:
     """A guard on ``Z[j]`` in ``for k: for j:`` is tested once per ``j``, before the ``k`` loop."""
 
-    def build():
+    def build() -> tn.ScheduleTreeRoot:
         stree = _root("coarsen_invariant", {"A": ([8, 16], dace.float64), "Z": ([16], dace.int32)})
         body = _if("Z[j] > 0", [_tasklet("b = a * 2", {"a": "A[k, j]"}, {"b": "A[k, j]"})])
         stree.add_child(_loop("k", 0, 8, [_loop("j", 0, 16, [body])]))
@@ -156,14 +156,14 @@ def test_coarsen_test_only_over_guard_variables():
     assert type(test_loop.children[0]) is tn.TaskletNode
 
 
-def test_coarsen_requires_all_statements_guarded():
+def test_coarsen_requires_all_statements_guarded() -> None:
     stree = _borrowing_tree()
     inner = stree.children[0].children[0]
     inner.add_child(_tasklet("b = a", {"a": "A[k, i]"}, {"b": "L[k, i]"}))
     assert coarsen_guards(stree) == 0
 
 
-def test_coarsen_skippable_access_must_be_in_bounds():
+def test_coarsen_skippable_access_must_be_in_bounds() -> None:
     """The test reads every access of a guard, also those ``and`` skips: ``A[i + 1]`` must exist for all ``i``."""
     for size, expected in ((16, 0), (17, 1)):
         stree = _root(f"coarsen_bounds_{size}", {"A": ([size], dace.float64), "B": ([16], dace.float64)})
@@ -172,7 +172,7 @@ def test_coarsen_skippable_access_must_be_in_bounds():
         assert coarsen_guards(stree) == expected
 
 
-def test_coarsen_not_if_loop_variable_used_after():
+def test_coarsen_not_if_loop_variable_used_after() -> None:
     stree = _borrowing_tree()
     stree.add_child(_tasklet("b = k", {}, {"b": "A[0, 0]"}))
     assert coarsen_guards(stree) == 0
@@ -211,9 +211,9 @@ def _fused_tree() -> tn.ScheduleTreeRoot:
     return stree
 
 
-def test_sink_fused_sum_and_correction():
+def test_sink_fused_sum_and_correction() -> None:
 
-    def transform(stree):
+    def transform(stree: tn.ScheduleTreeRoot) -> None:
         # The correction factor, the sum and the reset of the sum (all of its reads are under the guard)
         assert sink_into_guards(stree) == 3
         assert coarsen_guards(stree, levels=("nest",)) == 1  # The reset nest is too small to be worth a test
@@ -243,9 +243,9 @@ def _split_tree(between: list = None, after: list = None) -> tn.ScheduleTreeRoot
     return stree
 
 
-def test_sink_across_nests_maps_guard_to_element():
+def test_sink_across_nests_maps_guard_to_element() -> None:
 
-    def transform(stree):
+    def transform(stree: tn.ScheduleTreeRoot) -> None:
         assert sink_into_guards(stree) == 2  # The sum and its reset
         sunk = [
             g for g in _nodes(stree, tn.IfScope) if any(m.data == "sum0" for m in g.children[0].out_memlets.values())
@@ -258,17 +258,17 @@ def test_sink_across_nests_maps_guard_to_element():
     _same_results(lambda: _split_tree(), transform, [{**i, "out": np.zeros(1)} for i in _column_inputs()])
 
 
-def test_sink_not_if_guard_input_written_in_between():
+def test_sink_not_if_guard_input_written_in_between() -> None:
     bump = _loop("j", 0, 4, [_loop("i", 0, 4, [_tasklet("o = z + 1", {"z": "zfix[i, j]"}, {"o": "zfix[i, j]"})])])
     assert sink_into_guards(_split_tree(between=[bump])) == 0
 
 
-def test_sink_not_if_read_unguarded():
+def test_sink_not_if_read_unguarded() -> None:
     read = _tasklet("o = s", {"s": "sum0[0, 0]"}, {"o": "out[0]"})
     assert sink_into_guards(_split_tree(after=[read])) == 0
 
 
-def test_sink_not_if_guard_changes_while_value_accumulates():
+def test_sink_not_if_guard_changes_while_value_accumulates() -> None:
     """The sum is reset once and accumulated in every iteration of ``t``, while the guard changes with ``t``."""
     stree = _root("sink_accumulate", _column_arrays(), {"sum0": ([4, 4], dace.float64)})
     accumulate = _tasklet("t = s + d", {"s": "sum0[i, j]", "d": "dm[k, i, j]"}, {"t": "sum0[i, j]"})
@@ -292,12 +292,12 @@ def test_sink_not_if_guard_changes_while_value_accumulates():
     assert sink_into_guards(stree) == 0
 
 
-def test_sink_shared_container_reused_elsewhere():
+def test_sink_shared_container_reused_elsewhere() -> None:
     """The sum's container is later overwritten and read without a guard: those reads see other values."""
     overwrite = _loop("j", 0, 4, [_loop("i", 0, 4, [_tasklet("s = d", {"d": "dm[0, i, j]"}, {"s": "sum0[i, j]"})])])
     read = _tasklet("o = s", {"s": "sum0[0, 0]"}, {"o": "out[0]"})
 
-    def transform(stree):
+    def transform(stree: tn.ScheduleTreeRoot) -> None:
         assert sink_into_guards(stree) == 2  # The sum and its reset (the overwrite is read without a guard)
 
     _same_results(
@@ -363,9 +363,9 @@ def _moving_inputs() -> list[dict[str, np.ndarray]]:
     return result
 
 
-def test_move_past_guard_assignment_then_sink():
+def test_move_past_guard_assignment_then_sink() -> None:
 
-    def transform(stree):
+    def transform(stree: tn.ScheduleTreeRoot) -> None:
         assert move_statements_to_readers(stree) == 1
         assert sink_into_guards(stree) == 1
         # The fixes (now alone in their nest), the moved value and the correction
@@ -386,10 +386,10 @@ def test_move_past_guard_assignment_then_sink():
     )
 
 
-def test_move_keeps_conflicting_iterations():
+def test_move_keeps_conflicting_iterations() -> None:
     """The counting nest also writes ``q[7]``: the last iteration of ``k`` stays before it."""
 
-    def transform(stree):
+    def transform(stree: tn.ScheduleTreeRoot) -> None:
         assert move_statements_to_readers(stree) == 1
         headers = [c.loop.loop_condition.as_string for c in stree.children if type(c) is tn.ForScope]
         assert any("7" in h for h in headers[1:])
@@ -397,7 +397,7 @@ def test_move_keeps_conflicting_iterations():
     _same_results(lambda: _moving_tree(blocker_writes="7"), transform, _moving_inputs())
 
 
-def test_move_not_past_writes_of_every_iteration():
+def test_move_not_past_writes_of_every_iteration() -> None:
     stree = _moving_tree(blocker_writes="0:8")
     assert move_statements_to_readers(stree) == 0
 

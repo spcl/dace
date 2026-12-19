@@ -40,18 +40,18 @@ def _program_function(code: str, name: str) -> str:
     return code[start : code.index("\n}\n", start)]
 
 
-def _sources(sdfg: dace.SDFG):
+def _sources(sdfg: dace.SDFG) -> list[str]:
     return [o.clean_code for o in sdfg.generate_code() if o.language == "cpp" and o.linkable]
 
 
-def _run(sdfg: dace.SDFG):
+def _run(sdfg: dace.SDFG) -> None:
     A = np.random.rand(16)
     B = np.zeros(16)
     sdfg(A=A, B=B, N=16)
     assert np.allclose(B, (A + 1) * 3)
 
 
-def test_persistent_pointer_loaded_once():
+def test_persistent_pointer_loaded_once() -> None:
     sdfg = _loops_sdfg("persistent_pointer_loaded_once")
     with dace.config.set_temporary("compiler", "cpu", "hoist_persistent_pointers", value=True):
         body = _program_function(_sources(sdfg)[0], sdfg.name)
@@ -62,7 +62,7 @@ def test_persistent_pointer_loaded_once():
         _run(sdfg)
 
 
-def test_persistent_pointer_disabled():
+def test_persistent_pointer_disabled() -> None:
     sdfg = _loops_sdfg("persistent_pointer_disabled")
     with dace.config.set_temporary("compiler", "cpu", "hoist_persistent_pointers", value=False):
         body = _program_function(_sources(sdfg)[0], sdfg.name)
@@ -71,7 +71,7 @@ def test_persistent_pointer_disabled():
         _run(sdfg)
 
 
-def test_non_persistent_data_unchanged():
+def test_non_persistent_data_unchanged() -> None:
     """Only persistent data lives in the state struct; other transients keep their names."""
     sdfg = _loops_sdfg("persistent_pointer_sdfg_lifetime", dtypes.AllocationLifetime.SDFG)
     with dace.config.set_temporary("compiler", "cpu", "hoist_persistent_pointers", value=True):
@@ -80,7 +80,7 @@ def test_non_persistent_data_unchanged():
         _run(sdfg)
 
 
-def test_nested_sdfg_and_view():
+def test_nested_sdfg_and_view() -> None:
     """Nested SDFGs receive the local constant, and views of persistent data point to the data it holds."""
     sdfg = dace.SDFG("persistent_pointer_nested_view")
     sdfg.add_array("A", [16], dace.float64)
@@ -130,7 +130,7 @@ def test_nested_sdfg_and_view():
         assert np.allclose(B, (A + 1) * 3)
 
 
-def test_external_pointer_loaded_per_call():
+def test_external_pointer_loaded_per_call() -> None:
     """External memory may change between calls: the pointer is loaded on every call, not cached."""
 
     @dace.program

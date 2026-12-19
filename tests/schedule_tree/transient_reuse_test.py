@@ -1,6 +1,9 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
 """Tests for reusing the memory of transients and moving small transients to the stack in schedule trees."""
 
+from collections.abc import Callable
+from typing import Any
+
 import numpy as np
 import pytest
 
@@ -56,7 +59,7 @@ def _read(plane: str, target: str, rows: int = NJ, name: str = "r") -> tn.ForSco
     return _nest(_tasklet("b = x + 1", {"x": f"{plane}[i, j, 0]"}, {"b": f"{target}[i, j, k]"}), name + plane, rows)
 
 
-def _check(make, shared: int, **kwargs):
+def _check(make: Callable[[], tn.ScheduleTreeRoot], shared: int, **kwargs: Any) -> tn.ScheduleTreeRoot:
     stree, reference = make(), make()
     assert reuse_transients(stree, **kwargs) == shared
     tn.validate_children_and_parents_align(stree, root=True)
@@ -72,22 +75,22 @@ def _check(make, shared: int, **kwargs):
     return stree
 
 
-def test_reuse_consecutive_planes():
+def test_reuse_consecutive_planes() -> None:
     stree = _check(lambda: _tree([_write("P", "A"), _read("P", "B"), _write("Q", "C"), _read("Q", "D")]), shared=2)
     assert "P" not in stree.containers and "Q" not in stree.containers
 
 
-def test_reuse_not_overlapping_lives():
+def test_reuse_not_overlapping_lives() -> None:
     _check(lambda: _tree([_write("P", "A"), _write("Q", "C"), _read("P", "B"), _read("Q", "D")]), shared=0)
 
 
-def test_reuse_not_value_carried_between_iterations():
+def test_reuse_not_value_carried_between_iterations() -> None:
     """``P`` is read at the start of an iteration, before being written: its value comes from the previous one."""
     stree = _tree([_read("P", "B"), _write("P", "A"), _write("Q", "C"), _read("Q", "D")])
     assert reuse_transients(stree) == 0  # (Not run: the first iteration reads uninitialized values)
 
 
-def test_reuse_plane_written_and_read_on_some_rows():
+def test_reuse_plane_written_and_read_on_some_rows() -> None:
     make = lambda: _tree(
         [_write("P", "A", rows=NJ - 1), _read("P", "B", rows=NJ - 1), _write("Q", "C"), _read("Q", "D")]
     )
@@ -95,7 +98,7 @@ def test_reuse_plane_written_and_read_on_some_rows():
 
 
 @pytest.mark.parametrize("trust_reads", [False, True])
-def test_reuse_partially_written_plane(trust_reads):
+def test_reuse_partially_written_plane(trust_reads: bool) -> None:
     """``P`` is written on three rows and read on four: that the last row is written in the iteration cannot be proven
     (only assumed, when trusting reads)."""
     stree = _tree([_write("P", "A", rows=NJ - 1), _read("P", "B"), _write("Q", "C"), _read("Q", "D")])
@@ -115,17 +118,17 @@ def _branch_write(plane: str, both: bool) -> list:
     return result
 
 
-def test_reuse_plane_written_in_both_branches():
+def test_reuse_plane_written_in_both_branches() -> None:
     make = lambda: _tree(_branch_write("P", both=True) + [_read("P", "B"), _write("Q", "C"), _read("Q", "D")])
     _check(make, shared=2)
 
 
-def test_reuse_not_plane_written_in_one_branch():
+def test_reuse_not_plane_written_in_one_branch() -> None:
     stree = _tree(_branch_write("P", both=False) + [_read("P", "B"), _write("Q", "C"), _read("Q", "D")])
     assert reuse_transients(stree) == 0  # (Not run: reads uninitialized values when the condition does not hold)
 
 
-def test_reuse_smaller_plane_in_larger_slot():
+def test_reuse_smaller_plane_in_larger_slot() -> None:
     make = lambda: _tree(
         [_write("P", "A"), _read("P", "B"), _write("Q", "C", rows=NJ - 1), _read("Q", "D", rows=NJ - 1)],
         shapes={"Q": (NI, NJ - 1, 1)},
@@ -146,12 +149,12 @@ def _guarded_read(plane: str, target: str) -> tn.ForScope:
     return tn.ForScope(loop=outer, children=[tn.ForScope(loop=inner, children=[guard])])
 
 
-def test_reuse_plane_read_in_condition():
+def test_reuse_plane_read_in_condition() -> None:
     """A plane read in a condition shares memory once the condition reads it through a memlet."""
     make = lambda: _tree([_write("P", "A"), _guarded_read("P", "B"), _write("Q", "C"), _read("Q", "D")])
     assert reuse_transients(make()) == 0
 
-    def hoisted():
+    def hoisted() -> tn.ScheduleTreeRoot:
         stree = make()
         assert hoist_condition_reads(stree) == 1
         return stree
@@ -159,7 +162,7 @@ def test_reuse_plane_read_in_condition():
     _check(hoisted, shared=2)
 
 
-def test_move_small_transients_to_stack():
+def test_move_small_transients_to_stack() -> None:
     stree = _tree([_write("P", "A"), _read("P", "B"), _write("Q", "C"), _read("Q", "D")])
     plane = NI * NJ * 8
     assert move_small_transients_to_stack(stree, max_array_bytes=plane, max_total_bytes=plane) == 1
@@ -177,7 +180,7 @@ def test_move_small_transients_to_stack():
         assert np.array_equal(results[0][name], results[1][name]), name
 
 
-def test_move_to_stack_not_read_before_written():
+def test_move_to_stack_not_read_before_written() -> None:
     """``P`` is read before it is written: moving it to the stack would change the values those reads see."""
     stree = _tree([_read("P", "B"), _write("P", "A"), _write("Q", "C"), _read("Q", "D")])
     assert move_small_transients_to_stack(stree) == 1
@@ -185,7 +188,7 @@ def test_move_to_stack_not_read_before_written():
     assert stree.containers["P"].storage != dace.StorageType.Register
 
 
-def test_move_to_stack_zero_initialized():
+def test_move_to_stack_zero_initialized() -> None:
     """With ``zero_read_before_written``, ``P`` (read before written) is moved and zeroed once, before the loop: the
     program then behaves as one that zeroes ``P`` explicitly first."""
     nests = lambda: [_read("P", "B"), _write("P", "A"), _write("Q", "C"), _read("Q", "D")]
@@ -214,19 +217,19 @@ def test_move_to_stack_zero_initialized():
         assert np.array_equal(results[0][name], results[1][name]), name
 
 
-def test_move_to_stack_respects_limits():
+def test_move_to_stack_respects_limits() -> None:
     stree = _tree([_write("P", "A"), _read("P", "B")])
     assert move_small_transients_to_stack(stree, max_array_bytes=NI * NJ * 8 - 1) == 0
 
 
-def test_move_to_stack_planes_by_default():
+def test_move_to_stack_planes_by_default() -> None:
     """Planes of a few thousand elements (here 31 x 31 doubles, 7688 bytes) go to the stack by default."""
     stree = _tree([_write("P", "A"), _read("P", "B")], shapes={"P": (31, 31, 1)})
     assert move_small_transients_to_stack(stree) == 1
     assert stree.containers["P"].storage == dace.StorageType.Register
 
 
-def test_move_to_stack_respects_max_stack_array_size():
+def test_move_to_stack_respects_max_stack_array_size() -> None:
     """Code generation allocates register arrays above ``compiler.max_stack_array_size`` on the heap."""
     stree = _tree([_write("P", "A"), _read("P", "B")])
     with dace.config.set_temporary("compiler", "max_stack_array_size", value=NI * NJ * 8 - 1):

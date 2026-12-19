@@ -320,7 +320,7 @@ def _negation_of(condition: ast.expr, other: ast.expr) -> bool:
     if ast.dump(astutils.negate_expr(condition).value) == ast.dump(other):
         return True
 
-    def normalized(clauses) -> frozenset | None:
+    def normalized(clauses: list[list[ast.expr]] | None) -> frozenset[frozenset[str]] | None:
         return (
             None if clauses is None else frozenset(frozenset(ast.dump(atom) for atom in clause) for clause in clauses)
         )
