@@ -72,7 +72,7 @@ def test_tile_mask_gen_pure_2d_any_dim_oob():
 
 @pytest.mark.parametrize("implementation", ["pure", "scalar"])
 def test_tile_mask_gen_floor_division_bound(implementation):
-    """A bound with ``//`` (``__int_floor`` in its printed form, as ``GenerateTileIterationMask`` stores it) compiles
+    """A bound with ``//`` (``py_floor`` in its printed form, as ``GenerateTileIterationMask`` stores it) compiles
     as C++ (dwt2d)."""
     sdfg = dace.SDFG(f"tile_mask_gen_floordiv_{implementation}")
     sdfg.add_symbol("i", dace.int64)
@@ -81,7 +81,7 @@ def test_tile_mask_gen_floor_division_bound(implementation):
     sdfg.add_transient("mask", (8,), dace.bool_, storage=dace.StorageType.Register)
     state = sdfg.add_state("main")
     bound = str(dace.symbolic.pystr_to_symbolic("N // 2"))
-    assert "__int_floor" in bound
+    assert "py_floor" in bound
     node = TileMaskGen(name="tmg", widths=(8,), iter_vars=("i",), global_ubs=(bound,))
     node.implementation = implementation
     mask = state.add_access("mask")

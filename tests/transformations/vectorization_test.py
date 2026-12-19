@@ -89,7 +89,7 @@ def test_propagate_parent():
 
 
 def test_vectorization_symbolic_range_uses_int_floor():
-    """The vectorized map range must divide with py_floor, never `//`.
+    """The vectorized map range must divide with int_floor, never `//`.
 
     `(dim_to + 1) // vector_len` is a sum numerator: sympy splits it into separately-truncating
     terms once sym2cpp drops the floor, so the trip count is wrong for a symbolic bound.
@@ -104,7 +104,7 @@ def test_vectorization_symbolic_range_uses_int_floor():
     ranges = [
         str(r) for state in sdfg.states() for n in state.nodes() if isinstance(n, nodes.MapEntry) for r in n.map.range
     ]
-    assert not any("floor" in r.replace("py_floor", "") for r in ranges), ranges
+    assert not any("floor" in r.replace("int_floor", "") for r in ranges), ranges
 
 
 if __name__ == "__main__":

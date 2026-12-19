@@ -36,20 +36,15 @@ def truncated_division(a, b):
 # (label, spelling of ``a`` and ``b`` in Python code or a symbolic expression, NumPy function with the same rounding)
 SPELLINGS = (
     ("percent", "{a} % {b}", np.fmod),  # a bare ``%`` in an SDFG is C's
-    ("slashes", "{a} // {b}", np.floor_divide),  # in code a tasklet or an edge unparses; see SYMBOLIC_SPELLINGS
+    ("slashes", "{a} // {b}", np.floor_divide),  # floored in code and in symbolic strings alike
     ("py_floor", "py_floor({a}, {b})", np.floor_divide),
     ("PyMod", "PyMod({a}, {b})", np.mod),
     ("PyFloor", "PyFloor({a}, {b})", np.floor_divide),
     ("CMod", "CMod({a}, {b})", np.fmod),
 )
-#: The same spellings in a symbolic string (a memlet subset, a map range), where a bare ``//`` is C's division
-SYMBOLIC_SPELLINGS = (
-    *(
-        (label, spelling, truncated_division if label == "slashes" else reference)
-        for label, spelling, reference in SPELLINGS
-    ),
-    ("int_floor", "int_floor({a}, {b})", truncated_division),
-)
+#: The same spellings in a symbolic string (a memlet subset, a map range), where ``//`` floors as in Python too, and
+#: ``int_floor``, C's division
+SYMBOLIC_SPELLINGS = (*SPELLINGS, ("int_floor", "int_floor({a}, {b})", truncated_division))
 OPERATORS = (("%", np.mod, "mod"), ("//", np.floor_divide, "floordiv"))
 
 SYMBOLIC_VALUES = tuple(itertools.product((-7, 7), (-3, 3)))
@@ -367,8 +362,8 @@ CONSTANTS = (
     ("PyMod(-7, 3)", 2),
     ("PyMod(7, -3)", -2),
     ("FtnModulo(-7, 3)", 2),
-    ("(-7) // 3", -2),
-    ("7 // (-3)", -2),
+    ("(-7) // 3", -3),
+    ("7 // (-3)", -3),
     ("int_floor(-7, 3)", -2),
     ("int_floor(7, -3)", -2),
     ("PyFloor(-7, 3)", -3),
@@ -431,7 +426,7 @@ def test_a_provably_nonnegative_pair_prints_as_the_c_operator():
         assert "(k) / (4)" in symbolic.symstr(symbolic.PyFloor(k, 4), cpp_mode=True)
         assert "py_mod(m, 4)" in symbolic.symstr(symbolic.PyMod(m, 4), cpp_mode=True)
         assert "py_floor(m, 4)" in symbolic.symstr(symbolic.PyFloor(m, 4), cpp_mode=True)
-        assert "(m) / (4)" in symbolic.symstr(symbolic.pystr_to_symbolic("m // 4"), cpp_mode=True)
+        assert "py_floor(m, 4)" in symbolic.symstr(symbolic.pystr_to_symbolic("m // 4"), cpp_mode=True)
 
 
 @dace.program

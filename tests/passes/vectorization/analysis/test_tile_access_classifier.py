@@ -266,15 +266,14 @@ def test_replicate_int_floor_factor_4():
 
 
 def test_replicate_int_floor_explicit_form():
-    """``py_floor(i, 2)`` (what Python's ``i // 2`` builds) -> REPLICATE; the ``//`` of an SDFG string is C's
-    truncating division, which equals the floor only for a nonnegative ``i``, so it is a GATHER."""
-    r = _R(("py_floor(i, 2)", "py_floor(i, 2)"))
-    ta = classify_tile_access(r, iter_vars=("i",))
-    assert ta.per_dim_kind == (PerDimKind.REPLICATE,)
-    assert ta.replicate_factor_per_dim == (2,)
-    for truncating in ("i // 2", "int_floor(i, 2)"):
-        ta = classify_tile_access(_R((truncating, truncating)), iter_vars=("i",))
-        assert ta.per_dim_kind == (PerDimKind.GATHER,), truncating
+    """``py_floor(i, 2)``, what ``i // 2`` builds in Python and in an SDFG string -> REPLICATE; C's truncating
+    ``int_floor`` equals the floor only for a nonnegative ``i``, so it is a GATHER."""
+    for floored in ("py_floor(i, 2)", "i // 2"):
+        ta = classify_tile_access(_R((floored, floored)), iter_vars=("i",))
+        assert ta.per_dim_kind == (PerDimKind.REPLICATE,), floored
+        assert ta.replicate_factor_per_dim == (2,), floored
+    ta = classify_tile_access(_R(("int_floor(i, 2)", "int_floor(i, 2)")), iter_vars=("i",))
+    assert ta.per_dim_kind == (PerDimKind.GATHER,)
 
 
 def test_replicate_int_ceil():

@@ -144,15 +144,13 @@ def test_inline_lowers_non_identity_symbol_mapping_to_iedge_assignment():
 
     # The assignment binds M, which the outer SDFG declares with the nested SDFG's type.
     assert sdfg.symbols["M"] == dtypes.int64
-    # Some interstate edge must carry an assignment for ``M`` derived from
-    # ``N // 2`` (the inline lowers it; codegen may parenthesize it).
-    found = False
-    for e in sdfg.all_interstate_edges():
-        if "M" in e.data.assignments:
-            cleaned = str(e.data.assignments["M"]).replace(" ", "").replace("(", "").replace(")", "")
-            if "N//2" in cleaned or "py_floor(N,2)" in cleaned:
-                found = True
-                break
+    # Some interstate edge must carry an assignment for ``M`` equal to ``N // 2`` (the inline lowers it)
+    want = dace.symbolic.pystr_to_symbolic("N // 2")
+    found = any(
+        "M" in e.data.assignments
+        and dace.symbolic.equal(dace.symbolic.pystr_to_symbolic(e.data.assignments["M"]), want) is True
+        for e in sdfg.all_interstate_edges()
+    )
     assert found, "non-identity symbol_mapping entry must surface as iedge assignment"
 
 

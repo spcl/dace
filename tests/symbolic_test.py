@@ -78,15 +78,14 @@ def test_and_or_of_two_symbolic_booleans_keep_both_operands():
 
 def test_floordiv_on_a_symbol_is_py_floor():
     """One extent must have ONE spelling. Python's ``//`` on a symbol is ``py_floor``, as on a ``SymExpr``, where
-    sympy's inherited ``floor(x/y)`` compared unequal to the parsed spelling. ``//`` in an SDFG string is C's
-    truncating ``int_floor``, a different function."""
+    sympy's inherited ``floor(x/y)`` compared unequal to the parsed spelling. ``//`` in an SDFG string is ``py_floor``
+    as well."""
     from dace.symbolic import equal, pystr_to_symbolic, symbol
 
     n = symbol("n", dtype=dace.int64, positive=True)
     assert equal(n // 2, pystr_to_symbolic("py_floor(n, 2)")) is True
     assert equal(64 // n, pystr_to_symbolic("py_floor(64, n)")) is True
-    assert isinstance(pystr_to_symbolic("n // 2"), symbolic.int_floor)
-    assert equal(n // 2, pystr_to_symbolic("n // 2")) is not True
+    assert equal(n // 2, pystr_to_symbolic("n // 2")) is True
 
 
 def test_relax_int_floor_hands_the_solver_a_head_it_can_invert():
@@ -95,7 +94,8 @@ def test_relax_int_floor_hands_the_solver_a_head_it_can_invert():
 
     assert str(relax_int_floor(pystr_to_symbolic("py_floor(h - 7, 2) + 1"))) == "floor(h/2 - 7/2) + 1"
     # A truncation of unknown sign is not a floor: it stays a head the solver refuses
-    assert str(relax_int_floor(pystr_to_symbolic("(h - 7) // 2 + 1"))) == "__int_floor(h - 7, 2) + 1"
+    assert str(relax_int_floor(pystr_to_symbolic("(h - 7) // 2 + 1"))) == "floor(h/2 - 7/2) + 1"
+    assert str(relax_int_floor(pystr_to_symbolic("int_floor(h - 7, 2) + 1"))) == "int_floor(h - 7, 2) + 1"
     assert str(relax_int_floor(pystr_to_symbolic("int_ceil(h, 2)"))) == "ceiling(h/2)"
 
 

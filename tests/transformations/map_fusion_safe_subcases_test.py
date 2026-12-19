@@ -112,8 +112,9 @@ def test_floor_and_py_floor_spell_one_range():
     assert parsed != python
     assert mfhelper.same_range(parsed, python)
     assert not mfhelper.same_range(parsed, (0, sympy.floor(H / 3) - 1, 1))
-    # ``//`` in a string is C's truncation, which is another extent where ``H`` may be negative
-    assert not mfhelper.same_range(subsets.Range.from_string("0:H//2")[0], python)
+    # ``//`` in a string is ``py_floor`` too; C's truncation is another extent where ``H`` may be negative
+    assert mfhelper.same_range(subsets.Range.from_string("0:H//2")[0], python)
+    assert not mfhelper.same_range(subsets.Range.from_string("0:int_floor(H, 2)")[0], python)
 
 
 def spelled_sdfg(name: str, divisor: int) -> dace.SDFG:

@@ -70,9 +70,9 @@ def test_stored_dimension_parse_keeps_integer_division():
     sdfg, loop = counting_loop()
     generator = BoundsGeneratorStub(sdfg)
 
-    # The two parsers disagree on `//`: DaCe builds an int_floor node (C's division), sympify a rational division
+    # The two parsers disagree on `//`: DaCe builds a py_floor node (Python's division), sympify a rational division
     # that folds `i//i` to 1 and loses the loop index entirely.
-    assert isinstance(symbolic.pystr_to_symbolic("i//2"), symbolic.int_floor)
+    assert isinstance(symbolic.pystr_to_symbolic("i//2"), symbolic.py_floor)
     assert sympy.sympify("i//2").has(sympy.floor)
     assert sympy.sympify("i//i").free_symbols == set()
 
