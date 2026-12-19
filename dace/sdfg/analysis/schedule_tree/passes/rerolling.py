@@ -13,7 +13,6 @@ from dace.sdfg.analysis.schedule_tree.passes.common import (
     names_in_subtrees,
     names_read,
     names_written,
-    range_analysis,
     repository_of,
     trip_count,
 )
@@ -173,7 +172,7 @@ def _constant_nest(node: tn.ScheduleTreeNode, repository) -> tuple[list[tuple[st
         spaces = iteration_spaces(node, repository)
         space = spaces[0][2] if spaces else None
         count = None if space is None else trip_count(space)
-        if space is None or count is None or space.stride != 1 or range_analysis()._num(space.start) != 0:
+        if space is None or count is None or space.stride != 1 or not symbolic.is_zero(space.start):
             return None
         loops.append((space.itervar, count))
         if len(node.children) == 1 and isinstance(node.children[0], tn.ForScope):

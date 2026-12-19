@@ -9,6 +9,7 @@ from typing import cast
 import sympy
 
 from dace import data, dtypes, subsets, symbolic
+from dace.frontend.python import astutils
 from dace.memlet import Memlet
 from dace.properties import CodeBlock
 from dace.sdfg.analysis.schedule_tree import treenodes as tn
@@ -73,7 +74,7 @@ def _condition_accesses(code: CodeBlock, containers: dict) -> tuple[list[tuple[s
         if isinstance(grandparent, ast.Subscript) and grandparent.value is parent:
             opaque.add(name_node.id)
             continue
-        indices = parent.slice.elts if isinstance(parent.slice, ast.Tuple) else [parent.slice]
+        indices = astutils.subscript_indices(parent)
         if len(indices) != len(containers[name_node.id].shape) or any(isinstance(i, ast.Slice) for i in indices):
             opaque.add(name_node.id)
             continue
@@ -82,31 +83,21 @@ def _condition_accesses(code: CodeBlock, containers: dict) -> tuple[list[tuple[s
 
 
 def _rewrite_condition(code: CodeBlock, accesses: list[ast.Subscript], name: str, contracted: set[int], scalar: bool):
-    if not isinstance(code.code, list):
-        return
-    replacements = {id(access) for access in accesses}
-
-    class Rewriter(ast.NodeTransformer):
-        def visit_Subscript(self, node):
-            if id(node) not in replacements:
-                return self.generic_visit(node)
-            if scalar:
-                return ast.copy_location(ast.Name(id=name, ctx=ast.Load()), node)
-            indices = node.slice.elts if isinstance(node.slice, ast.Tuple) else [node.slice]
-            indices = [
-                ast.copy_location(ast.Constant(value=0), index) if d in contracted else index
-                for d, index in enumerate(indices)
-            ]
-            if isinstance(node.slice, ast.Tuple):
-                node.slice.elts = indices
-            else:
-                node.slice = indices[0]
-            return self.generic_visit(node)
-
-    tree = ast.Module(body=cast(list[ast.stmt], code.code), type_ignores=[])
-    tree = Rewriter().visit(tree)
-    ast.fix_missing_locations(tree)
-    code.code = tree.body
+    """Replace ``accesses`` (nodes of a condition) by the container ``name`` if it is now a ``scalar``, else by the same
+    accesses with index 0 in the ``contracted`` dimensions."""
+    replacements: dict[int, ast.expr] = {}
+    for access in accesses:
+        if scalar:
+            replacements[id(access)] = ast.Name(id=name, ctx=ast.Load())
+            continue
+        indices = [
+            ast.Constant(value=0) if dim in contracted else index
+            for dim, index in enumerate(astutils.subscript_indices(access))
+        ]
+        index = ast.Tuple(elts=indices, ctx=ast.Load()) if len(indices) > 1 else indices[0]
+        replacements[id(access)] = ast.Subscript(value=access.value, slice=index, ctx=ast.Load())
+    replacer = astutils.ReplaceNodes(replacements)
+    code.code = [ast.fix_missing_locations(replacer.visit(statement)) for statement in code.code]
 
 
 def refine_loop_local_transients(
@@ -178,7 +169,7 @@ def refine_loop_local_transients(
     live_uses, _ = usable_accesses(root)
     for name, scope_accesses in condition_accesses.items():  # Conditions are read before their scope runs
         for node, access in scope_accesses:
-            indices = access.slice.elts if isinstance(access.slice, ast.Tuple) else [access.slice]
+            indices = astutils.subscript_indices(access)
             memlets = {"__condition": Memlet(f"{name}[{', '.join(ast.unparse(i) for i in indices)}]")}
             live_uses.setdefault(name, []).append(Use(node, memlets, "__condition", False))
     liveness = Liveness(root, trust_reads=False)
@@ -218,7 +209,7 @@ def refine_loop_local_transients(
                         assert memlets is not None and connector is not None
                         indices = [sympy.sympify(str(x)) for x in memlets[connector].subset.min_element()]
                     else:
-                        index_nodes = access.slice.elts if isinstance(access.slice, ast.Tuple) else [access.slice]
+                        index_nodes = astutils.subscript_indices(access)
                         indices = [sympy.sympify(ast.unparse(index)) for index in index_nodes]
                     exact = [d for d, x in enumerate(indices) if sympy.expand(x - v) == 0]
                     elsewhere = [d for d, x in enumerate(indices) if x.has(v) and d not in exact]

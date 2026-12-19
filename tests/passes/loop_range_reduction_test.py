@@ -9,7 +9,12 @@ import pytest
 import dace
 from dace.properties import CodeBlock
 from dace.sdfg.state import ConditionalBlock, ControlFlowRegion, LoopRegion
-from dace.transformation.passes.loop_range_reduction import LoopRangeReduction, map_iteration_space, reduced_ranges
+from dace.transformation.passes.analysis.iteration_space import (
+    IterationSpace,
+    loop_iteration_space,
+    map_iteration_space,
+)
+from dace.transformation.passes.loop_range_reduction import LoopRangeReduction, _map_translation, reduced_ranges
 
 N = dace.symbol("N")
 M = dace.symbol("M")
@@ -86,6 +91,12 @@ def _reference(selected: np.ndarray, size: int = 20) -> np.ndarray:
     return b
 
 
+def _loop_space() -> IterationSpace:
+    """The iteration space of ``for i in range(N)``."""
+    (loop,) = _loops(_make_sdfg("i < M"))
+    return loop_iteration_space(loop, loop.sdfg, set())
+
+
 def _apply(sdfg: dace.SDFG) -> dict[str, int] | None:
     sdfg.validate()
     result = LoopRangeReduction().apply_pass(sdfg, {})
@@ -133,6 +144,19 @@ def test_symbolic_guard_shapes(guard, selected):
     assert _apply(sdfg) is not None
     assert len(_conditionals(sdfg)) == 0
     assert np.allclose(_run(sdfg, N=20, M=0), _reference(np.array(list(selected), dtype=int)))
+
+
+@pytest.mark.parametrize("guard", ["i < sqrt(M)", "i < foo(M)", "i < M / 2", "i < 2.5"])
+def test_bounds_not_analyzed(guard):
+    """Functions without an integer symbolic counterpart and bounds that need not be integers stay guards."""
+    assert reduced_ranges(ast.parse(guard, mode="eval").body, _loop_space()) is None
+
+
+@pytest.mark.parametrize("guard", ["i < M // 2", "i < M % 2", "i < abs(M)", "i < int_ceil(M, 2)", "i < min(M, 2 * N)"])
+def test_bounds_with_functions(guard):
+    (reduced,) = reduced_ranges(ast.parse(guard, mode="eval").body, _loop_space())
+    expected = dace.symbolic.pystr_to_symbolic(guard.partition("<")[2].strip()) - 1
+    assert str(reduced.interval.hi) == str(expected) and not reduced.residual
 
 
 def test_symbolic_guard_split_count():
@@ -696,6 +720,65 @@ def test_map_constant_array_guard():
     b = np.zeros(8)
     sdfg(A=a, B=b, cstarr=CSTARR)
     assert np.allclose(b, _reference(np.array([3, 4, 7]), size=8))
+
+
+def _scalar_input_sdfg(constant, guard: str = "i < bound") -> dace.SDFG:
+    """``for i in map(8): if <guard>: B[i] = A[i] + 1`` in a nested SDFG whose scalar ``bound`` is fed by the
+    compile-time constant ``limit``: a scalar container for a scalar ``constant``, else an array."""
+    inner = dace.SDFG("body")
+    inner.add_array("a", [8], dace.float64)
+    inner.add_array("b", [8], dace.float64)
+    inner.add_scalar("bound", dace.int32)
+    inner.add_symbol("i", dace.int64)
+    block = ConditionalBlock("guard", sdfg=inner, parent=inner)
+    inner.add_node(block, is_start_block=True)
+    branch = ControlFlowRegion("branch", sdfg=inner, parent=block)
+    block.add_branch(CodeBlock(guard), branch)
+    compute = branch.add_state("compute", is_start_block=True)
+    tasklet = compute.add_tasklet("t", {"x"}, {"y"}, "y = x + 1")
+    compute.add_edge(compute.add_read("a"), None, tasklet, "x", dace.Memlet("a[i]"))
+    compute.add_edge(tasklet, "y", compute.add_write("b"), None, dace.Memlet("b[i]"))
+
+    sdfg = dace.SDFG("scalar_input")
+    sdfg.add_array("A", [8], dace.float64)
+    sdfg.add_array("B", [8], dace.float64)
+    if isinstance(constant, np.ndarray):
+        sdfg.add_array("limit", constant.shape, dace.int32)
+        element = "limit[i]" if constant.size > 1 else "limit[0]"
+    else:
+        sdfg.add_scalar("limit", dace.int32)
+        element = "limit[0]"
+    sdfg.add_constant("limit", constant, sdfg.arrays["limit"])
+    state = sdfg.add_state()
+    entry, exit_node = state.add_map("m", {"i": "0:8"})
+    nsdfg = state.add_nested_sdfg(inner, {"a": None, "bound": None}, {"b": None}, {"i": "i"})
+    state.add_memlet_path(state.add_read("A"), entry, nsdfg, dst_conn="a", memlet=dace.Memlet("A[0:8]"))
+    state.add_memlet_path(state.add_read("limit"), entry, nsdfg, dst_conn="bound", memlet=dace.Memlet(element))
+    state.add_memlet_path(nsdfg, exit_node, state.add_write("B"), src_conn="b", memlet=dace.Memlet("B[0:8]"))
+    return sdfg
+
+
+@pytest.mark.parametrize(
+    "constant, name",
+    [(np.int32(3), "limit"), (np.array([3], dtype=np.int32), "limit[0]"), (CSTARR, "limit[i]")],
+)
+def test_map_scalar_input_translation(constant, name):
+    """An input scalar fed by a constant scalar reads that scalar by name: scalars cannot be indexed."""
+    sdfg = _scalar_input_sdfg(constant)
+    (entry,) = _maps(sdfg)
+    state = sdfg.start_state
+    (nsdfg,) = (n for n in state.nodes() if isinstance(n, dace.nodes.NestedSDFG))
+    assert _map_translation(state, entry, nsdfg)["bound"] == name
+
+
+def test_map_constant_scalar_input_guard():
+    sdfg = _scalar_input_sdfg(np.int32(3))
+    assert _apply(sdfg) == _ONE_MAP
+    assert len(_conditionals(sdfg)) == 0
+    assert _map_ranges(sdfg) == ["0:3"]
+    a, b = np.arange(8, dtype=np.float64), np.zeros(8)
+    sdfg(A=a, B=b, limit=np.int32(3))
+    assert np.allclose(b, _reference(np.arange(3), size=8))
 
 
 def test_map_constant_guard_unsimplified():

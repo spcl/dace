@@ -5,16 +5,18 @@ import ast
 import copy
 
 from dace import symbolic
+from dace.frontend.python import astutils
 from dace.properties import CodeBlock
+from dace.sdfg.analysis.intervals import UNBOUNDED
 from dace.sdfg.analysis.schedule_tree import treenodes as tn
 from dace.sdfg.analysis.schedule_tree.passes.common import (
     condition_of,
     iteration_spaces,
     names_in_subtrees,
     names_written,
-    range_analysis,
     repository_of,
 )
+from dace.transformation.passes.analysis.iteration_space import IterationSpace, atom_intervals
 
 
 def _boolean_leaves(node: ast.expr) -> int:
@@ -47,7 +49,6 @@ class RangeFacts:
 
     def within(self, child: tn.ScheduleTreeScope, previous: tn.ScheduleTreeNode | None) -> "RangeFacts":
         """The facts inside ``child`` (a scope whose preceding sibling is ``previous``)."""
-        lrr = range_analysis()
         if isinstance(child, (tn.ForScope, tn.MapScope)):
             known = dict(self.known)
             for _, var, space in iteration_spaces(child, self.repository):
@@ -58,10 +59,10 @@ class RangeFacts:
             return self._with(known)
         if isinstance(child, tn.ElseScope) and isinstance(previous, tn.IfScope):
             condition = condition_of(previous)
-            clauses = None if condition is None else lrr.disjunctive_normal_form(condition, negate=True)
+            clauses = None if condition is None else astutils.disjunctive_normal_form(condition, negate=True)
         else:
             condition = condition_of(child) if isinstance(child, tn.IfScope) else None
-            clauses = None if condition is None else lrr.disjunctive_normal_form(condition)
+            clauses = None if condition is None else astutils.disjunctive_normal_form(condition)
         if not clauses or len(clauses) != 1:
             return self
         result = self.assuming(clauses[0])
@@ -75,43 +76,40 @@ class RangeFacts:
 
     def assuming(self, atoms: list[ast.expr]) -> "RangeFacts":
         """The facts where all of ``atoms`` hold (narrowing the known intervals where an atom is a single one)."""
-        lrr = range_analysis()
         known = dict(self.known)
         for atom in atoms:
             for var in set(symbolic.symbols_in_ast(atom)) & known.keys():
                 space, interval = known[var]
-                intervals = lrr.atom_intervals(atom, space, self.max_enumeration)
+                intervals = atom_intervals(atom, space, self.max_enumeration)
                 if intervals is not None and len(intervals) == 1:
-                    known[var] = (space, lrr.intersect(interval, intervals[0]))
+                    known[var] = (space, interval.intersect(intervals[0]))
         return self._with(known)
 
     def verdict(self, atom: ast.expr) -> bool | None:
         """Whether ``atom`` always (``True``) or never (``False``) holds here, or ``None`` if undecided."""
-        lrr = range_analysis()
         if ast.dump(atom) in self.truths:
             return self.truths[ast.dump(atom)]
-        negation = lrr.disjunctive_normal_form(atom, negate=True)
+        negation = astutils.disjunctive_normal_form(atom, negate=True)
         if negation is not None and len(negation) == 1 and len(negation[0]) == 1:
             if ast.dump(negation[0][0]) in self.truths:
                 return not self.truths[ast.dump(negation[0][0])]
         candidates = [self.known[var] for var in set(symbolic.symbols_in_ast(atom)) & self.known.keys()]
         if not candidates:  # Possibly an atom over compile-time constants alone
-            candidates = [(lrr.IterationSpace(self.repository, "", 0, 0, 1, ast.Lt, set()), lrr.UNBOUNDED)]
+            candidates = [(IterationSpace(self.repository, "", 0, 0, 1, ast.Lt, set()), UNBOUNDED)]
         for space, interval in candidates:
-            intervals = lrr.atom_intervals(atom, space, self.max_enumeration)
+            intervals = atom_intervals(atom, space, self.max_enumeration)
             if intervals is None:
                 continue
-            if all(lrr.provably_empty(lrr.intersect(interval, iv)) for iv in intervals):
+            if all(interval.intersect(iv).provably_empty() for iv in intervals):
                 return False
-            if any(lrr.provably_within(interval, iv) for iv in intervals):
+            if any(interval.provably_within(iv) for iv in intervals):
                 return True
         return None
 
     def fold(self, condition: ast.expr) -> tuple[bool | None, ast.expr | None]:
         """``(verdict, simplified condition)``: the verdict if the condition always or never holds, else the
         condition without its decided atoms (``None`` if nothing was decided)."""
-        lrr = range_analysis()
-        clauses = lrr.disjunctive_normal_form(condition)
+        clauses = astutils.disjunctive_normal_form(condition)
         if clauses is None:
             return None, None
         kept_clauses, changed = [], False
@@ -134,7 +132,7 @@ class RangeFacts:
             return False, None
         if not changed:
             return None, None
-        disjuncts = [lrr.conjunction(clause) for clause in kept_clauses]
+        disjuncts = [astutils.conjunction(clause) for clause in kept_clauses]
         simplified = disjuncts[0] if len(disjuncts) == 1 else ast.BoolOp(op=ast.Or(), values=disjuncts)
         if _boolean_leaves(simplified) > _boolean_leaves(condition):
             return None, None  # The normal form would only grow the condition
@@ -224,7 +222,7 @@ def fold_guards(stree: tn.ScheduleTreeScope, max_enumeration: int = 1 << 20) -> 
     by its outcome: in ``for i in range(1, N): if i >= 1 and A[i] > 0: X`` the guard becomes ``if A[i] > 0``. An
     ``if`` that always holds is replaced by its body and one that never holds is removed, promoting the ``elif`` and
     ``else`` scopes that follow accordingly. Atoms are analyzed as in
-    :func:`~dace.transformation.passes.loop_range_reduction.atom_intervals`: symbolic comparisons with the iteration
+    :func:`~dace.transformation.passes.analysis.iteration_space.atom_intervals`: symbolic comparisons with the iteration
     variable, and expressions over it and compile-time constants. Nothing is duplicated or reordered.
 
     :param stree: The schedule tree (or subtree) to transform in place.

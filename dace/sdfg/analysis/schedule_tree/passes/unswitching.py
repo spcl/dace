@@ -4,7 +4,9 @@
 import ast
 
 from dace import symbolic
+from dace.frontend.python import astutils
 from dace.properties import CodeBlock
+from dace.sdfg.analysis.intervals import provably_ge
 from dace.sdfg.analysis.schedule_tree import treenodes as tn
 from dace.sdfg.analysis.schedule_tree.passes.common import (
     AccessIndex,
@@ -16,7 +18,6 @@ from dace.sdfg.analysis.schedule_tree.passes.common import (
     make_scope,
     names_in_subtrees,
     names_written,
-    range_analysis,
     repository_of,
 )
 
@@ -32,12 +33,11 @@ def _chain_at(children: list[tn.ScheduleTreeNode], start: int) -> int:
 
 
 def _runs_at_least_once(scope: tn.ScheduleTreeScope, repository) -> bool:
-    lrr = range_analysis()
     spaces = iteration_spaces(scope, repository)
     if not spaces or any(space is None for _, _, space in spaces):
         return False
     return all(
-        lrr.provably_ge(space.end, space.start) if space.ascending else lrr.provably_ge(space.start, space.end)
+        provably_ge(space.end, space.start) if space.ascending else provably_ge(space.start, space.end)
         for _, _, space in spaces
     )
 
@@ -45,8 +45,6 @@ def _runs_at_least_once(scope: tn.ScheduleTreeScope, repository) -> bool:
 def _chain(conditions: list[CodeBlock | None], bodies: list[list]) -> list[tn.ScheduleTreeNode]:
     """An if/elif/else chain from its conditions (``None`` for ``else``) and bodies, without empty trailing branches;
     ``if c: <nothing> else: B`` becomes ``if not c: B``."""
-    from dace.frontend.python import astutils  # Avoid import loops
-
     while bodies and not bodies[-1] and len(bodies) > 1:
         conditions, bodies = conditions[:-1], bodies[:-1]
     if len(bodies) == 2 and not bodies[0] and conditions[1] is None:

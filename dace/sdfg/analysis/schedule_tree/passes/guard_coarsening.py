@@ -10,26 +10,25 @@ from dace.frontend.python import astutils
 from dace.memlet import Memlet
 from dace.properties import CodeBlock
 from dace.sdfg import nodes
+from dace.sdfg.analysis.intervals import Interval
 from dace.sdfg.analysis.schedule_tree import treenodes as tn
 from dace.sdfg.analysis.schedule_tree.passes.common import (
     AccessIndex,
-    ReplaceAccesses,
     ancestors,
     bound_names,
     clone_subtree,
     condition_element_accesses,
     condition_of,
-    in_bounds,
     is_pure,
     iteration_spaces,
-    loop_ranges,
     make_scope,
     names_in_subtrees,
     names_read,
     names_written,
-    range_analysis,
+    read_from_connectors,
     repository_of,
     trip_count,
+    unconditional_accesses,
 )
 from dace.sdfg.analysis.schedule_tree.passes.transient_reuse import Liveness, Use
 from dace.sdfg.state import LoopRegion
@@ -66,19 +65,13 @@ def _testable_guards(
         condition = condition_of(child)
         if condition is None or not is_pure(condition):
             return None
-        kept = [c for c in _conjuncts(condition) if not (_symbols(c) & local)]
+        kept = [c for c in astutils.conjuncts(condition) if not (_symbols(c) & local)]
         if not kept:
             return None
-        condition = kept[0] if len(kept) == 1 else ast.BoolOp(op=ast.And(), values=kept)
-        accesses = condition_element_accesses(condition, containers)
+        condition = astutils.conjunction(kept)
+        accesses = unconditional_accesses(condition, child, containers, repository)
         if accesses is None:
             return None
-        certain = {element for _, element, _, conditional in accesses if not conditional}
-        skippable = [(c, n) for c, element, n, conditional in accesses if conditional and element not in certain]
-        if skippable:
-            ranges = loop_ranges(child, repository)
-            if not all(in_bounds(n, containers[c], ranges) for c, n in skippable):
-                return None
         guards.append((condition, accesses))
     return guards
 
@@ -101,16 +94,9 @@ def _existence_test(
 ) -> list[tn.ScheduleTreeNode]:
     """``flag = False`` followed by loops (copies of ``loops``) that set ``flag`` if any guard holds."""
     connectors: dict[str, str] = {}  # By element read
-    for _, accesses in guards:
-        for _, element, _, _ in accesses:
-            connectors.setdefault(element, f"__in{len(connectors)}")
-    terms = []
-    for condition, accesses in guards:
-        # The accesses are replaced in a copy (the condition belongs to the scope), found by position in the walk
-        copied = astutils.copy_tree(condition)
-        copies = {id(original): new for original, new in zip(ast.walk(condition), ast.walk(copied))}
-        names = {id(copies[id(node)]): connectors[element] for _, element, node, _ in accesses}
-        terms.append(f"bool({ast.unparse(ReplaceAccesses(names).visit(copied))})")
+    terms = [
+        f"bool({ast.unparse(read_from_connectors(condition, accesses, connectors))})" for condition, accesses in guards
+    ]
     init = tn.TaskletNode(
         node=nodes.Tasklet("any_init", {}, {"__out"}, "__out = False"),
         in_memlets={},
@@ -264,12 +250,6 @@ def _header_symbols(loop: tn.ForScope) -> set[str]:
 # ----------------------------------------------------------------------------------------------------------------------
 
 
-def _conjuncts(condition: ast.expr) -> list[ast.expr]:
-    if isinstance(condition, ast.BoolOp) and isinstance(condition.op, ast.And):
-        return list(condition.values)
-    return [condition]
-
-
 def _normalized(indices: list[str]) -> tuple[str, ...]:
     return tuple(str(symbolic.pystr_to_symbolic(i)) for i in indices)
 
@@ -316,13 +296,12 @@ def _reads(root: tn.ScheduleTreeRoot) -> tuple[dict[str, list[_Read]], set[str]]
         if accesses is None:
             other |= names_read(node) & containers.keys()
             continue
-        conjuncts = _conjuncts(condition)
+        conjuncts = astutils.conjuncts(condition)
         found: dict[str, tuple[list, int]] = {}
         for name, _, access, _ in accesses:
             position = next(k for k, c in enumerate(conjuncts) if any(n is access for n in ast.walk(c)))
             if isinstance(access, ast.Subscript):
-                indices = access.slice.elts if isinstance(access.slice, ast.Tuple) else [access.slice]
-                element = _normalized([ast.unparse(i) for i in indices])
+                element = _normalized([ast.unparse(i) for i in astutils.subscript_indices(access)])
             else:  # A single-element container by name
                 element = ("0",)
             elements, first = found.get(name, ([], position))
@@ -364,7 +343,7 @@ def _guard_candidates(read: _Read, scope: tn.ScheduleTreeScope) -> list[ast.expr
         if type(node) is tn.IfScope:
             condition = condition_of(node)
             if condition is not None and is_pure(condition):
-                candidates += _conjuncts(condition)
+                candidates += astutils.conjuncts(condition)
     return candidates
 
 
@@ -529,7 +508,7 @@ def _sinking_guard(
         ast.dump(c)
         for n in ancestors(statement)
         if type(n) is tn.IfScope
-        for c in _conjuncts(condition_of(n))
+        for c in astutils.conjuncts(condition_of(n))
         if condition_of(n) is not None
     }
     choice: tuple[str, ast.expr] | None = None
@@ -674,7 +653,6 @@ def move_statements_to_readers(stree: tn.ScheduleTreeScope) -> int:
     """
     root = stree.get_root()
     containers = root.containers
-    lrr = range_analysis()
     repository = repository_of(root)
     moved = 0
     while True:
@@ -686,7 +664,7 @@ def move_statements_to_readers(stree: tn.ScheduleTreeScope) -> int:
             if isinstance(node, tn.TaskletNode):
                 plan = _move_plan(node, reads, other, containers, liveness, memlet_uses, repository, cache)
                 if plan is not None:
-                    _apply_move(node, *plan, lrr)
+                    _apply_move(node, *plan)
                     moved += 1
                     break  # The analyses describe the tree before the change
         else:
@@ -844,9 +822,7 @@ def _move_plan(
     return nest, target, space, stay
 
 
-def _apply_move(
-    statement: tn.TaskletNode, nest: list[tn.ForScope], target: tn.ScheduleTreeNode, space, stay, lrr
-) -> None:
+def _apply_move(statement: tn.TaskletNode, nest: list[tn.ForScope], target: tn.ScheduleTreeNode, space, stay) -> None:
     scope = nest[0].parent
     innermost = nest[-1]
     innermost.children = [c for c in innermost.children if c is not statement]
@@ -861,10 +837,10 @@ def _apply_move(
     moved_interval = None
     if stay is not None:
         lo, hi = stay
-        moved_interval = lrr.Interval(hi + 1, last) if lo == first else lrr.Interval(first, lo - 1)
+        moved_interval = Interval(hi + 1, last) if lo == first else Interval(first, lo - 1)
     children = list(scope.children)
     if stay is not None:
-        children.insert(next(k for k, c in enumerate(children) if c is nest[0]) + 1, copy_nest(lrr.Interval(*stay), 1))
+        children.insert(next(k for k, c in enumerate(children) if c is nest[0]) + 1, copy_nest(Interval(*stay), 1))
     children.insert(next(k for k, c in enumerate(children) if c is target), copy_nest(moved_interval, 2))
     if not innermost.children:
         children = [c for c in children if c is not nest[0]]

@@ -5,23 +5,21 @@ read, and reading containers before conditions."""
 import ast
 
 from dace import data, dtypes, symbolic, utils
+from dace.frontend.python import astutils
 from dace.memlet import Memlet
 from dace.properties import CodeBlock
 from dace.sdfg import nodes
 from dace.sdfg.analysis.schedule_tree import treenodes as tn
 from dace.sdfg.analysis.schedule_tree.passes.common import (
     AccessIndex,
-    ReplaceAccesses,
     bound_names,
-    condition_element_accesses,
     condition_of,
-    in_bounds,
     is_pure,
-    loop_ranges,
     names_in_subtrees,
     names_written,
-    range_analysis,
+    read_from_connectors,
     repository_of,
+    unconditional_accesses,
 )
 
 
@@ -35,8 +33,6 @@ def _access(memlet: Memlet, containers: dict[str, data.Data]) -> ast.expr:
 def _assignment(node: tn.ScheduleTreeNode, containers: dict[str, data.Data]) -> tuple[str, ast.expr] | None:
     """A node as ``(target, value)`` if it assigns a single value that a condition may use in its place: a symbol
     assignment, a single-element copy, or a Python tasklet ``out = <expression of single-element inputs>``."""
-    from dace.frontend.python import astutils  # Avoid import loops
-
     if isinstance(node, tn.AssignNode):
         code = node.value.code[0]
         return node.name, astutils.copy_tree(getattr(code, "value", code))
@@ -65,27 +61,11 @@ def _assignment(node: tn.ScheduleTreeNode, containers: dict[str, data.Data]) -> 
 _MAX_SUBSTITUTED_NODES = 200
 
 
-class _ReplaceNames(ast.NodeTransformer):
-    """Replaces names by (copies of) expressions."""
-
-    def __init__(self, values: dict[str, ast.expr]):
-        self.values = values
-
-    def visit_Name(self, node: ast.Name):
-        if node.id in self.values:
-            from dace.frontend.python import astutils  # Avoid import loops
-
-            return astutils.copy_tree(self.values[node.id])
-        return node
-
-
 def _tasklet_values(node: tn.TaskletNode, containers: dict[str, data.Data]) -> dict[str, ast.expr]:
     """The values a straight-line Python tasklet writes, by written container, as expressions over what it reads
     (``{'mask': <expr>}`` for ``t = a * 2; mask = t > 1`` writing ``mask``). Empty if the tasklet is not straight-line
     single assignments over single-element accesses. Outputs whose value reads a container the tasklet also writes are
     left out: the expression would read the new value where it is substituted."""
-    from dace.frontend.python import astutils  # Avoid import loops
-
     if (
         node.node.language != dtypes.Language.Python
         or getattr(node.node, "side_effects", False)
@@ -110,7 +90,7 @@ def _tasklet_values(node: tn.TaskletNode, containers: dict[str, data.Data]) -> d
             target, value = statement.targets[0].id, statement.value
         else:
             return {}
-        env[target] = _ReplaceNames(env).visit(astutils.copy_tree(value))
+        env[target] = astutils.ASTFindReplace(env).visit(astutils.copy_tree(value))
     written = {m.data for m in node.out_memlets.values()}
     result = {}
     for connector, memlet in node.out_memlets.items():
@@ -155,30 +135,6 @@ def _substitutable(target: str, value: ast.expr, node: tn.ScheduleTreeNode, cont
         except (TypeError, ValueError, OverflowError):
             return False
     return False
-
-
-class _ReplaceReads(ast.NodeTransformer):
-    """Replaces reads of a single-element container (``t`` or ``t[0]``) with an expression."""
-
-    def __init__(self, target: str, value: ast.expr):
-        self.target, self.value, self.replaced = target, value, 0
-
-    def _replacement(self) -> ast.expr:
-        from dace.frontend.python import astutils  # Avoid import loops
-
-        self.replaced += 1
-        return astutils.copy_tree(self.value)
-
-    def visit_Name(self, node: ast.Name):
-        return self._replacement() if node.id == self.target else node
-
-    def visit_Subscript(self, node: ast.Subscript):
-        if isinstance(node.value, ast.Name) and node.value.id == self.target:
-            index = node.slice.elts if isinstance(node.slice, ast.Tuple) else [node.slice]
-            if all(isinstance(i, ast.Constant) and i.value == 0 for i in index):
-                return self._replacement()
-            return node  # Some other element: leave alone
-        return self.generic_visit(node)
 
 
 def forward_substitute_conditions(stree: tn.ScheduleTreeScope) -> int:
@@ -266,10 +222,10 @@ def forward_substitute_conditions(stree: tn.ScheduleTreeScope) -> int:
                 value = reaching(node, name)
                 if value is None:
                     continue
-                replacer = _ReplaceReads(name, value)
+                replacer = astutils.ReplaceScalarReads(name, value)
                 condition = replacer.visit(condition)
-                if replacer.replaced:
-                    substitutions += replacer.replaced
+                if replacer.replace_count:
+                    substitutions += replacer.replace_count
                     changed = True
         node.condition = CodeBlock([ast.fix_missing_locations(ast.Expr(value=condition))])
     return substitutions
@@ -314,19 +270,16 @@ def remove_dead_assignments(stree: tn.ScheduleTreeScope) -> int:
 def _negation_of(condition: ast.expr, other: ast.expr) -> bool:
     """Whether ``other`` is syntactically the negation of ``condition``, up to normalizing both (negations pushed into
     comparisons, disjunctive normal form)."""
-    from dace.frontend.python import astutils  # Avoid import loops
-
     if ast.dump(astutils.negate_expr(condition).value) == ast.dump(other):
         return True
-    lrr = range_analysis()
 
     def normalized(clauses) -> frozenset | None:
         return (
             None if clauses is None else frozenset(frozenset(ast.dump(atom) for atom in clause) for clause in clauses)
         )
 
-    negated = normalized(lrr.disjunctive_normal_form(condition, negate=True))
-    return negated is not None and negated == normalized(lrr.disjunctive_normal_form(other))
+    negated = normalized(astutils.disjunctive_normal_form(condition, negate=True))
+    return negated is not None and negated == normalized(astutils.disjunctive_normal_form(other))
 
 
 def _complementary(first: tn.ScheduleTreeNode, second: tn.ScheduleTreeNode, containers: dict[str, data.Data]) -> bool:
@@ -428,21 +381,10 @@ def hoist_condition_reads(stree: tn.ScheduleTreeScope) -> int:
             condition = condition_of(child) if type(child) is tn.IfScope else None
             accesses = None
             if condition is not None and is_pure(condition):
-                accesses = condition_element_accesses(condition, containers)
-            if accesses and any(containers[c].transient and containers[c].total_size != 1 for c, *_ in accesses):
-                # Reading an access the condition may skip is safe if it reads an element read anyway, or one in bounds
-                certain = {element for _, element, _, conditional in accesses if not conditional}
-                conditional = [(c, n) for c, element, n, cond in accesses if cond and element not in certain]
-                if conditional:
-                    ranges = loop_ranges(child, repository)
-                    if not all(in_bounds(n, containers[c], ranges) for c, n in conditional):
-                        accesses = None
+                accesses = unconditional_accesses(condition, child, containers, repository)
             if accesses and any(containers[c].transient and containers[c].total_size != 1 for c, *_ in accesses):
                 connectors: dict[str, str] = {}  # By element read
-                for _, element, _, _ in accesses:
-                    connectors.setdefault(element, f"__in{len(connectors)}")
-                names = {id(node): connectors[element] for _, element, node, _ in accesses}
-                expression = ast.unparse(ReplaceAccesses(names).visit(condition))  # The condition is replaced below
+                expression = ast.unparse(read_from_connectors(condition, accesses, connectors))
                 name = utils.find_new_name("__condition", containers)
                 containers[name] = data.Scalar(dtypes.bool_, transient=True)
                 tasklet = nodes.Tasklet(

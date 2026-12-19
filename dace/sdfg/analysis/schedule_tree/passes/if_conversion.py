@@ -10,13 +10,16 @@ from dace import data, dtypes, utils
 from dace.memlet import Memlet
 from dace.properties import CodeBlock
 from dace.sdfg import nodes
+from dace.sdfg.analysis.intervals import provably_ge
 from dace.sdfg.analysis.schedule_tree import treenodes as tn
 from dace.sdfg.analysis.schedule_tree.passes.common import (
     AccessIndex,
     clone_subtree,
     condition_of,
     is_pure,
-    range_analysis,
+    read_from_connectors,
+    repository_of,
+    unconditional_accesses,
 )
 from dace.sdfg.analysis.schedule_tree.passes.folding import RangeFacts, facts_at
 from dace.sdfg.analysis.schedule_tree.passes.rerolling import roll_key
@@ -54,7 +57,6 @@ def _cost(statements: list) -> int:
 def _within_bounds(memlet: Memlet, desc: data.Data, facts: RangeFacts) -> bool:
     """Whether the single element ``memlet`` accesses lies within ``desc`` for every value the enclosing loops give
     their variables (``facts``); indices must be affine in the loop variables."""
-    lrr = range_analysis()
     if isinstance(desc, data.Scalar):
         return True
     for dim, index in enumerate(memlet.subset.min_element()):
@@ -71,7 +73,7 @@ def _within_bounds(memlet: Memlet, desc: data.Data, facts: RangeFacts) -> bool:
             hi = hi.subs(sym, interval.hi if coefficient > 0 else interval.lo)
         if any(str(s) in facts.known for s in (lo.free_symbols | hi.free_symbols)):
             return False  # Not affine in the loop variables
-        if not (lrr.provably_ge(lo, 0) and lrr.provably_ge(desc.shape[dim] - 1, hi)):
+        if not (provably_ge(lo, 0) and provably_ge(desc.shape[dim] - 1, hi)):
             return False
     return True
 
@@ -91,7 +93,7 @@ def convert_diamonds_to_selects(
     condition is evaluated first, each branch runs into fresh temporaries (its reads of elements it wrote earlier
     read those), and each element written by both branches is selected into place. A pair is converted if
     * it is directly in the body of a loop or map that contains no other loop or map (innermost);
-    * its condition is pure, and both branches are straight-line single-element Python tasklets that are safe to run
+    * its condition is pure and does not need to skip any of the elements it reads (e.g., with ``and``), and both branches are straight-line single-element Python tasklets that are safe to run
       speculatively: no side effects, integer division or modulo, and every element they read provably exists for
       all iterations of the enclosing loops (the condition is not assumed);
     * every element one branch writes that may be read later (it is not a transient read only within its branch
@@ -108,6 +110,7 @@ def convert_diamonds_to_selects(
     """
     root = stree.get_root()
     containers = root.containers
+    repository = repository_of(root)
     index = AccessIndex(root)
 
     def fresh(base: str, desc: data.Data) -> str:
@@ -123,6 +126,10 @@ def convert_diamonds_to_selects(
     def convert(first: tn.IfScope, second: tn.ElseScope, facts: RangeFacts) -> list | None:
         condition = condition_of(first)
         if condition is None or not is_pure(condition):
+            return None
+        # The condition's accesses become inputs of a tasklet, which reads all of them
+        accesses = unconditional_accesses(condition, first, containers, repository)
+        if accesses is None:
             return None
         branches = [list(first.children), list(second.children)]
         if not all(
@@ -162,39 +169,24 @@ def convert_diamonds_to_selects(
         if sorted(selected) != sorted(e for e in dict.fromkeys(written[1]) if e[0] in live):
             return None  # Some live element is written by one branch only
 
-        from dace.frontend.python import astutils  # Avoid import loops
-
         result = []
         # The condition, evaluated first
-        inputs = {}
-
-        class Accesses(ast.NodeTransformer):
-            def visit_Subscript(self, node: ast.Subscript):
-                if isinstance(node.value, ast.Name) and node.value.id in containers:
-                    connector = f"__in{len(inputs)}"
-                    indices = node.slice.elts if isinstance(node.slice, ast.Tuple) else [node.slice]
-                    inputs[connector] = Memlet(f"{node.value.id}[{', '.join(ast.unparse(i) for i in indices)}]")
-                    return ast.copy_location(ast.Name(id=connector, ctx=ast.Load()), node)
-                return self.generic_visit(node)
-
-            def visit_Name(self, node: ast.Name):
-                if node.id in containers:
-                    if not isinstance(containers[node.id], data.Scalar):
-                        raise ValueError("whole array in condition")
-                    connector = f"__in{len(inputs)}"
-                    inputs[connector] = Memlet(f"{node.id}[0]")
-                    return ast.copy_location(ast.Name(id=connector, ctx=ast.Load()), node)
-                return node
-
-        try:
-            expression = Accesses().visit(astutils.copy_tree(condition))
-        except ValueError:
-            return None
+        connectors: dict[str, str] = {}  # By element read
+        expression = read_from_connectors(condition, accesses, connectors)
         predicate = fresh("cond", data.Scalar(dtypes.bool_))
         tasklet = nodes.Tasklet(
-            "select_condition", dict.fromkeys(inputs), {"__out": None}, f"__out = {ast.unparse(expression)}"
+            "select_condition",
+            dict.fromkeys(connectors.values()),
+            {"__out": None},
+            f"__out = {ast.unparse(expression)}",
         )
-        result.append(tn.TaskletNode(node=tasklet, in_memlets=inputs, out_memlets={"__out": Memlet(f"{predicate}[0]")}))
+        result.append(
+            tn.TaskletNode(
+                node=tasklet,
+                in_memlets={connector: Memlet(element) for element, connector in connectors.items()},
+                out_memlets={"__out": Memlet(f"{predicate}[0]")},
+            )
+        )
         # Each branch into temporaries
         temporaries = []
         for body in branches:

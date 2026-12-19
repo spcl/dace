@@ -13,7 +13,6 @@ from dace.sdfg.analysis.schedule_tree.passes.common import (
     names_in_subtrees,
     names_read,
     names_written,
-    range_analysis,
     repository_of,
     trip_count,
 )
@@ -139,7 +138,7 @@ def flatten_contiguous_nests(stree: tn.ScheduleTreeScope, min_outer_trip_count: 
             return None
         (outer_var, outer_space), (inner_var, inner_space) = outer, inner
         count = trip_count(inner_space)
-        start = range_analysis()._num(inner_space.start)
+        start = symbolic.as_number(inner_space.start)
         if count is None or count < 1 or start is None:
             return None
         outer_count = trip_count(outer_space)

@@ -4,15 +4,24 @@
 import ast
 import copy
 from collections.abc import Callable, Iterable
-from types import SimpleNamespace
 
 import sympy
 
 from dace import data, dtypes, symbolic, utils
+from dace.frontend.python import astutils
 from dace.memlet import Memlet
 from dace.properties import CodeBlock
+from dace.sdfg.analysis.intervals import Interval
 from dace.sdfg.analysis.schedule_tree import treenodes as tn
 from dace.sdfg.state import LoopRegion
+from dace.transformation.passes.analysis.iteration_space import (
+    IterationSpace,
+    Repository,
+    loop_iteration_space,
+    map_iteration_space,
+    reduced_loop_header,
+    reduced_map_range,
+)
 
 
 def memlets_of(node: tn.ScheduleTreeNode, attr: str) -> list:
@@ -147,35 +156,31 @@ class AccessIndex:
         return self.used_outside(scope, name, reads_only=True)
 
 
-def range_analysis():
-    # Avoid import loops
-    from dace.transformation.passes import loop_range_reduction
-
-    return loop_range_reduction
-
-
-def repository_of(root: tn.ScheduleTreeRoot) -> SimpleNamespace:
+def repository_of(root: tn.ScheduleTreeRoot) -> Repository:
     """Where the range analysis resolves names: the compile-time constants, containers and symbols of the tree."""
     constants = {k: v for k, (_, v) in root.constants.items()}
-    return SimpleNamespace(constants=constants, arrays=root.containers, symbols=root.symbols)
+    # The symbols of a tree may be given as symbol objects rather than types
+    symbols = {name: s.dtype if isinstance(s, symbolic.symbol) else s for name, s in root.symbols.items()}
+    return Repository(constants, root.containers, symbols)
 
 
-def iteration_spaces(scope: tn.ScheduleTreeScope, repository) -> list[tuple[int | None, str, object]]:
+def iteration_spaces(
+    scope: tn.ScheduleTreeScope, repository: Repository
+) -> list[tuple[int | None, str, IterationSpace | None]]:
     """``(map dimension or None, iteration variable, iteration space or None)`` for each variable a loop or map
     binds. The iteration space is ``None`` if it cannot be analyzed (e.g., the body assigns the variable)."""
-    lrr = range_analysis()
     if isinstance(scope, tn.MapScope):
         written = names_in_subtrees(scope.children, names_written)
         result = []
         for dim, param in enumerate(scope.node.map.params):
-            space = lrr.map_iteration_space(scope.node.map, dim, repository)
+            space = map_iteration_space(scope.node.map, dim, repository)
             if space is not None:  # Symbols the body assigns vary between iterations too
                 space = space._replace(body_defined=space.body_defined | written)
             result.append((dim, param, space))
         return result
     if isinstance(scope, tn.ForScope) and scope.loop.loop_variable:
         written = names_in_subtrees(scope.children, names_written)
-        return [(None, scope.loop.loop_variable, lrr.loop_iteration_space(scope.loop, repository, written))]
+        return [(None, scope.loop.loop_variable, loop_iteration_space(scope.loop, repository, written))]
     return []
 
 
@@ -184,10 +189,7 @@ def condition_of(scope: tn.ScheduleTreeScope) -> ast.expr | None:
     analyzed (state-transition conditions of general blocks are left alone)."""
     if not isinstance(scope, (tn.IfScope, tn.ElifScope)) or isinstance(scope, tn.StateIfScope):
         return None
-    code = scope.condition
-    if code.language != dtypes.Language.Python or len(code.code) != 1 or not isinstance(code.code[0], ast.Expr):
-        return None
-    return code.code[0].value
+    return scope.condition.as_expression
 
 
 # Calls a value may contain and still be substituted into a condition (or dropped when unused): conversions and pure
@@ -206,13 +208,12 @@ def make_scope(
 ) -> tn.ScheduleTreeScope:
     """A copy of the loop or map ``scope`` whose iteration space ``space`` (dimension ``dim`` of a map) is restricted
     to ``interval`` (``None`` for unchanged), with the given body. ``k`` numbers the copies of a loop."""
-    lrr = range_analysis()
     if isinstance(scope, tn.MapScope):
         entry = copy.deepcopy(scope.node)
         if interval is not None:
-            entry.map.range = lrr.reduced_map_range(entry.map.range, dim, space, interval)
+            entry.map.range = reduced_map_range(entry.map.range, dim, space, interval)
         return tn.MapScope(node=entry, children=body, state=scope.state)
-    init, condition = lrr.reduced_loop_header(space, interval) if interval is not None else (None, None)
+    init, condition = reduced_loop_header(space, interval) if interval is not None else (None, None)
     old = scope.loop
     header = LoopRegion(
         old.label if k == 0 else f"{old.label}_{k}",
@@ -226,16 +227,13 @@ def make_scope(
     return tn.ForScope(loop=header, children=body)
 
 
-def ordered_intervals(intervals: list) -> list[int] | None:
+def ordered_intervals(intervals: list[Interval]) -> list[int] | None:
     """Indices of ``intervals`` in iteration order, or ``None`` if some pair cannot be ordered."""
-    lrr = range_analysis()
     if any(
-        not (lrr.provably_before(a, b) or lrr.provably_before(b, a))
-        for i, a in enumerate(intervals)
-        for b in intervals[i + 1 :]
+        not (a.provably_before(b) or b.provably_before(a)) for i, a in enumerate(intervals) for b in intervals[i + 1 :]
     ):
         return None
-    return sorted(range(len(intervals)), key=lambda i: sum(lrr.provably_before(b, intervals[i]) for b in intervals))
+    return sorted(range(len(intervals)), key=lambda i: sum(b.provably_before(intervals[i]) for b in intervals))
 
 
 def clone_body(
@@ -258,8 +256,6 @@ def clone_body(
             root.containers[renames[name]] = copy.deepcopy(desc)
     if not renames:
         return clones
-    from dace.frontend.python import astutils  # Avoid import loops
-
     for node in (n for clone in clones for n in clone.preorder_traversal()):
         for memlet in memlets_of(node, "in_memlets") + memlets_of(node, "out_memlets") + memlets_of(node, "memlet"):
             memlet.data = renames.get(memlet.data, memlet.data)
@@ -283,9 +279,9 @@ def ancestors(node: tn.ScheduleTreeNode) -> list[tn.ScheduleTreeScope]:
     return result
 
 
-def trip_count(space) -> int | None:
+def trip_count(space: IterationSpace) -> int | None:
     """The number of iterations of an iteration space, if it is a known constant."""
-    count = range_analysis()._num(sympy.floor((space.end - space.start) / space.stride) + 1)
+    count = symbolic.as_number(sympy.floor((space.end - space.start) / space.stride) + 1)
     return None if count is None else max(int(count), 0)
 
 
@@ -327,7 +323,7 @@ def condition_element_accesses(condition: ast.expr, containers: dict[str, data.D
 
     def visit(node: ast.AST, conditional: bool) -> bool:
         if isinstance(node, ast.Subscript) and isinstance(node.value, ast.Name) and node.value.id in containers:
-            indices = node.slice.elts if isinstance(node.slice, ast.Tuple) else [node.slice]
+            indices = astutils.subscript_indices(node)
             if (
                 len(indices) != len(containers[node.value.id].shape)
                 or any(isinstance(i, ast.Slice) for i in indices)
@@ -355,11 +351,54 @@ def condition_element_accesses(condition: ast.expr, containers: dict[str, data.D
     return accesses if visit(condition, False) else None
 
 
+def unconditional_accesses(
+    condition: ast.expr, scope: tn.ScheduleTreeScope, containers: dict[str, data.Data], repository: Repository
+) -> list[tuple] | None:
+    """The container accesses of a condition (see :func:`condition_element_accesses`) if all of them can be performed
+    before evaluating it: an access that the condition may skip (e.g., in the second operand of ``and``) must read an
+    element that it reads anyway, or one within the shape of its container for every iteration of the enclosing loops.
+    ``None`` otherwise.
+
+    :param condition: The condition.
+    :param scope: The scope that the condition belongs to.
+    :param containers: The containers of the tree.
+    :param repository: Where names in the bounds of the enclosing loops resolve.
+    """
+    accesses = condition_element_accesses(condition, containers)
+    if accesses is None:
+        return None
+    certain = {element for _, element, _, conditional in accesses if not conditional}
+    skippable = [
+        (name, node) for name, element, node, conditional in accesses if conditional and element not in certain
+    ]
+    if skippable:
+        ranges = loop_ranges(scope, repository)
+        if not all(in_bounds(node, containers[name], ranges) for name, node in skippable):
+            return None
+    return accesses
+
+
+def read_from_connectors(condition: ast.expr, accesses: list[tuple], connectors: dict[str, str]) -> ast.expr:
+    """A copy of ``condition`` in which tasklet connectors replace its container accesses.
+
+    :param condition: The condition.
+    :param accesses: Its accesses, see :func:`condition_element_accesses`.
+    :param connectors: The connector that reads each element. Elements without one are added.
+    """
+    for _, element, _, _ in accesses:
+        connectors.setdefault(element, f"__in{len(connectors)}")
+    copied = astutils.copy_tree(condition)
+    copy_of = {id(original): new for original, new in zip(ast.walk(condition), ast.walk(copied))}
+    replacements = {
+        id(copy_of[id(node)]): ast.Name(id=connectors[element], ctx=ast.Load()) for _, element, node, _ in accesses
+    }
+    return astutils.ReplaceNodes(replacements).visit(copied)
+
+
 def in_bounds(node: ast.Subscript, desc: data.Data, ranges: dict[str, tuple[int, int]]) -> bool:
     """Whether every index of a subscript is within the shape of its container, for all values of the variables in
     ``ranges`` (``(lowest, highest)`` by name), with no other names in the indices."""
-    indices = node.slice.elts if isinstance(node.slice, ast.Tuple) else [node.slice]
-    for index, size in zip(indices, desc.shape):
+    for index, size in zip(astutils.subscript_indices(node), desc.shape):
         size = sympy.sympify(size)
         try:
             expr = sympy.expand(symbolic.pystr_to_symbolic(ast.unparse(index)))
@@ -397,15 +436,3 @@ def loop_ranges(node: tn.ScheduleTreeNode, repository) -> dict[str, tuple[int, i
                 ranges[var] = (int(min(first, last)), int(max(first, last)))
         scope = scope.parent
     return ranges
-
-
-class ReplaceAccesses(ast.NodeTransformer):
-    """Replaces AST nodes (by identity) with names."""
-
-    def __init__(self, names: dict[int, str]):
-        self.names = names
-
-    def visit(self, node: ast.AST):
-        if id(node) in self.names:
-            return ast.copy_location(ast.Name(id=self.names[id(node)], ctx=ast.Load()), node)
-        return super().visit(node)

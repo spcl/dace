@@ -5,8 +5,10 @@ import ast
 import copy
 
 from dace import dtypes, subsets, symbolic
+from dace.frontend.python import astutils
 from dace.memlet import Memlet
 from dace.properties import CodeBlock
+from dace.sdfg.analysis.intervals import Interval, provably_ge
 from dace.sdfg.analysis.schedule_tree import treenodes as tn
 from dace.sdfg.analysis.schedule_tree.passes.common import (
     AccessIndex,
@@ -21,12 +23,12 @@ from dace.sdfg.analysis.schedule_tree.passes.common import (
     names_written,
     ordered_intervals,
     prune_empty,
-    range_analysis,
     repository_of,
     trip_count,
 )
 from dace.sdfg.analysis.schedule_tree.passes.folding import RangeFacts, facts_at, fold_scope
 from dace.sdfg.state import LoopRegion
+from dace.transformation.passes.analysis.iteration_space import atom_intervals
 
 
 def _breaks_out_of(scope: tn.ScheduleTreeScope) -> bool:
@@ -59,14 +61,13 @@ def _has_direct_callback(scope: tn.ScheduleTreeScope) -> bool:
 def _guard_atoms_on(scope: tn.ScheduleTreeScope, var: str) -> list[ast.expr]:
     """The distinct atoms that mention ``var`` in the conditions within ``scope`` (outside nested scopes that bind
     ``var`` anew)."""
-    lrr = range_analysis()
     atoms, seen = [], set()
 
     def walk(node: tn.ScheduleTreeNode):
         if node is not scope and var in bound_names(node):
             return
         condition = condition_of(node) if isinstance(node, tn.ScheduleTreeScope) else None
-        clauses = None if condition is None else lrr.disjunctive_normal_form(condition)
+        clauses = None if condition is None else astutils.disjunctive_normal_form(condition)
         for atom in (a for clause in clauses or [] for a in clause):
             key = ast.dump(atom)
             if key not in seen and var in symbolic.symbols_in_ast(atom):
@@ -83,10 +84,9 @@ def _index_set_cells(space, atoms: list[ast.expr], max_ranges: int, max_enumerat
     """The iteration range of ``space`` partitioned into intervals, in iteration order, on each of which every
     analyzable atom of ``atoms`` is decided; adjacent intervals with the same outcomes are merged. ``None`` if the
     partition exceeds ``max_ranges`` intervals or its intervals cannot be ordered."""
-    lrr = range_analysis()
     cells = [(space.iteration_range, ())]
     for atom in atoms:
-        intervals = lrr.atom_intervals(atom, space, max_enumeration)
+        intervals = atom_intervals(atom, space, max_enumeration)
         if intervals is None:
             continue
         parts = [(iv, True) for iv in intervals]
@@ -96,17 +96,14 @@ def _index_set_cells(space, atoms: list[ast.expr], max_ranges: int, max_enumerat
             if (before is not None and before.hi is None) or (after is not None and after.lo is None):
                 continue
             parts.append(
-                (
-                    lrr.Interval(None if before is None else before.hi + 1, None if after is None else after.lo - 1),
-                    False,
-                )
+                (Interval(None if before is None else before.hi + 1, None if after is None else after.lo - 1), False)
             )
         cells = [
             (iv, outcomes + (holds,))
             for cell, outcomes in cells
             for part, holds in parts
-            for iv in [lrr.intersect(cell, part)]
-            if not lrr.provably_empty(iv)
+            for iv in [cell.intersect(part)]
+            if not iv.provably_empty()
         ]
         if len(cells) > 4 * max_ranges:
             return None
@@ -116,7 +113,7 @@ def _index_set_cells(space, atoms: list[ast.expr], max_ranges: int, max_enumerat
     merged = []
     for iv, outcomes in (cells[k] for k in order):
         if merged and merged[-1][1] == outcomes:
-            merged[-1] = (lrr.Interval(merged[-1][0].lo, iv.hi), outcomes)
+            merged[-1] = (Interval(merged[-1][0].lo, iv.hi), outcomes)
         else:
             merged.append((iv, outcomes))
     if len(merged) > max_ranges:
@@ -251,8 +248,6 @@ def _memlet_key(memlet: Memlet, renames: dict[str, str]) -> tuple:
 def _code_key(code: CodeBlock, renames: dict[str, str]) -> str:
     if not renames or code.language != dtypes.Language.Python:
         return code.as_string
-    from dace.frontend.python import astutils  # Avoid import loops
-
     return "\n".join(
         ast.unparse(astutils.ASTFindReplace(dict(renames)).visit(astutils.copy_tree(stmt))) for stmt in code.code
     )
@@ -338,17 +333,13 @@ def _local_renames(a: tn.MapScope, b: tn.MapScope, index: AccessIndex) -> dict[s
 
 
 def _nonnegative_length(space) -> bool:
-    lrr = range_analysis()
-    return (
-        lrr.provably_ge(space.end + 1, space.start) if space.ascending else lrr.provably_ge(space.start + 1, space.end)
-    )
+    return provably_ge(space.end + 1, space.start) if space.ascending else provably_ge(space.start + 1, space.end)
 
 
 def _concatenate(
     a: tn.ScheduleTreeNode, b: tn.ScheduleTreeNode, repository, index: AccessIndex
 ) -> tn.ScheduleTreeScope | None:
     """``a`` and ``b`` as one loop or map, if ``b`` continues the iteration range of ``a`` with the same body."""
-    lrr = range_analysis()
     if isinstance(a, tn.ForScope) and isinstance(b, tn.ForScope):
         ((_, var, sa),) = iteration_spaces(a, repository) or [(None, None, None)]
         ((_, _, sb),) = iteration_spaces(b, repository) or [(None, None, None)]
@@ -361,7 +352,9 @@ def _concatenate(
             or sa.op is not sb.op
         ):
             return None
-        if lrr._num(sb.start - (sa.end + sa.stride)) != 0 or not (_nonnegative_length(sa) and _nonnegative_length(sb)):
+        if not symbolic.is_zero(sb.start - (sa.end + sa.stride)) or not (
+            _nonnegative_length(sa) and _nonnegative_length(sb)
+        ):
             return None
         # The merged loop evaluates the bound of ``b`` while the body of ``a`` runs
         bound = {str(s) for s in sb.end.free_symbols} if hasattr(sb.end, "free_symbols") else set()
@@ -391,9 +384,9 @@ def _concatenate(
             return None
         dim = differing[0]
         (ba, ea, sa), (bb, eb, sb) = ma.range[dim], mb.range[dim]
-        if sa != 1 or sb != 1 or lrr._num(bb - (ea + 1)) != 0:
+        if sa != 1 or sb != 1 or not symbolic.is_zero(bb - (ea + 1)):
             return None
-        if not (lrr.provably_ge(ea + 1, ba) and lrr.provably_ge(eb + 1, bb)):
+        if not (provably_ge(ea + 1, ba) and provably_ge(eb + 1, bb)):
             return None
         renames = (
             {} if all(_equivalent(x, y, {}) for x, y in zip(a.children, b.children)) else _local_renames(a, b, index)
