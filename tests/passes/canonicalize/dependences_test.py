@@ -19,6 +19,7 @@ from dace.transformation.passes.canonicalize.dependences import (
     Statement,
     components,
     dependences,
+    nested_loop_carried_buffers,
     pair_distance,
     subsets_may_overlap,
 )
@@ -369,21 +370,6 @@ def test_dependences_are_deterministic():
     assert first[1] == second[1]
 
 
-if __name__ == "__main__":
-    test_descending_consumer_of_ascending_producer_is_a_zero_flow()
-    test_doall_pair_has_no_cross_or_carried_dependences()
-    test_different_ranges_still_share_a_zero_flow()
-    test_producer_consumer_over_a_shared_axis_is_a_zero_flow()
-    test_shifted_consumer_read_is_a_nonzero_flow()
-    test_map_then_reduce_is_a_flow_with_unknown_distance()
-    test_wcr_counts_as_a_read_and_a_write()
-    test_ordering_edges_carry_no_dependence()
-    test_symbol_assignment_couples_the_reader_to_the_charged_block()
-    test_interstate_array_read_is_kept_when_block_also_writes_via_memlet()
-    test_dependences_are_deterministic()
-    print("dependences tests ok")
-
-
 K = dace.symbol("K")
 
 
@@ -414,3 +400,37 @@ def test_an_axis_named_in_several_dimensions_keeps_its_forced_distance():
     apart = subsets.Range.from_string("i, py_floor(i, 2) + 1, py_floor(i, 2) + 2")
     assert not subsets_may_overlap(write, apart, {"i"}, set(), None)
     assert subsets_may_overlap(write, read, {"i"}, set(), None)
+
+
+def test_a_nested_while_loop_has_only_its_condition_as_bounds():
+    """A while loop nested in the distributed loop has no init statement: its condition bounds it (QE vexx raised
+    ``'NoneType' object has no attribute 'get_free_symbols'`` in loop distribution)."""
+    sdfg = dace.SDFG("nested_while")
+    sdfg.add_array("acc", [1], dace.float64)
+    outer = LoopRegion("outer", "i < N", "i", "i = 0", "i = i + 1")
+    sdfg.add_node(outer, is_start_block=True)
+    inner = LoopRegion("inner", "acc[0] < 10.0")
+    outer.add_node(inner, is_start_block=True)
+    body = inner.add_state("body", is_start_block=True)
+    tasklet = body.add_tasklet("bump", {"a"}, {"b"}, "b = a + 1.0")
+    body.add_edge(body.add_read("acc"), None, tasklet, "a", dace.Memlet("acc[0]"))
+    body.add_edge(tasklet, "b", body.add_write("acc"), None, dace.Memlet("acc[0]"))
+    assert nested_loop_carried_buffers(outer, {"acc"}) == {"acc"}
+
+
+if __name__ == "__main__":
+    test_descending_consumer_of_ascending_producer_is_a_zero_flow()
+    test_doall_pair_has_no_cross_or_carried_dependences()
+    test_different_ranges_still_share_a_zero_flow()
+    test_producer_consumer_over_a_shared_axis_is_a_zero_flow()
+    test_shifted_consumer_read_is_a_nonzero_flow()
+    test_map_then_reduce_is_a_flow_with_unknown_distance()
+    test_wcr_counts_as_a_read_and_a_write()
+    test_ordering_edges_carry_no_dependence()
+    test_symbol_assignment_couples_the_reader_to_the_charged_block()
+    test_interstate_array_read_is_kept_when_block_also_writes_via_memlet()
+    test_dependences_are_deterministic()
+    test_a_slot_and_a_symbolic_index_that_may_meet_stay_one_component()
+    test_an_axis_named_in_several_dimensions_keeps_its_forced_distance()
+    test_a_nested_while_loop_has_only_its_condition_as_bounds()
+    print("dependences tests ok")

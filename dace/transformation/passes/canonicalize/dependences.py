@@ -921,7 +921,9 @@ def nested_loop_carried_buffers(loop: LoopRegion, names: AbstractSet[str]) -> se
     for nested in loop.all_control_flow_regions(recursive=True):
         if nested is loop or not isinstance(nested, LoopRegion):
             continue
-        bounds = nested.init_statement.get_free_symbols() | nested.loop_condition.get_free_symbols()
+        # A while loop has no init statement: its condition alone bounds it
+        init = nested.init_statement.get_free_symbols() if nested.init_statement is not None else set()
+        bounds = init | nested.loop_condition.get_free_symbols()
         if bounds & varying:
             continue
         for state in nested.states():
