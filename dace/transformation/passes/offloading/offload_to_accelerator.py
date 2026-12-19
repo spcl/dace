@@ -10,6 +10,7 @@ from typing import Any
 from ordered_set import OrderedSet
 
 from dace import Memlet, data, dtypes, properties, subsets, symbolic
+from dace.config import Config
 from dace.libraries.standard.helper import GPU_RESIDENT_STORAGES
 from dace.optionals import required
 from dace.sdfg import SDFG, nodes, propagation
@@ -1069,12 +1070,14 @@ class OffloadToAccelerator(ppl.Pass):
         )
         self._taskloops -= host_calls
         self._host_pinned |= host_calls
-        # The device code generator has no streams: a map pushing to or popping from one stays host code.
+        # The experimental device code generator has no streams: a map pushing to or popping from one stays host code.
+        streams_on_device = Config.get("compiler", "cuda", "implementation") != "experimental"
         self._host_pinned |= OrderedSet(
             entry
             for state, children in self._cached_scope_children.items()
             for entry in children
-            if isinstance(entry, nodes.MapEntry)
+            if not streams_on_device
+            and isinstance(entry, nodes.MapEntry)
             and any(
                 edge.data.data is not None and isinstance(state.sdfg.arrays[edge.data.data], data.Stream)
                 for edge in state.scope_subgraph(entry).edges()
