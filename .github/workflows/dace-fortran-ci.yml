@@ -24,9 +24,10 @@ concurrency:
 env:
   UV_FROZEN: 1 # sync without updating uv.lock
   UV_NO_DEV: 1 # don't install dev dependency group by default
-  # The dace-fortran release the frontend comes from (dace-fortran releases first): the 2.0.0a7 release commit, which
-  # the tag v2.0.0a7 points at. A commit, so a dace-fortran push cannot change what this job tests.
-  DACE_FORTRAN_REF: e5a09d51853334523ea315436564362d3d9868e0
+  # The dace-fortran commit the frontend comes from: main at the merge of spcl/dace-fortran#44, after 2.0.0a7, which
+  # names the Reduce connectors (#43) and imports OrderedSet from ordered_set. A commit, so a dace-fortran push cannot
+  # change what this job tests.
+  DACE_FORTRAN_REF: 7959530613b57df58e11bffa8ab1f1b8fc1178ea
   LLVM_VERSION: '22'
   OMPI_MCA_pml: ob1
   OMPI_MCA_btl: self,vader
