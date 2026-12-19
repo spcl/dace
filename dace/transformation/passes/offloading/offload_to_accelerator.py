@@ -1069,6 +1069,17 @@ class OffloadToAccelerator(ppl.Pass):
         )
         self._taskloops -= host_calls
         self._host_pinned |= host_calls
+        # The device code generator has no streams: a map pushing to or popping from one stays host code.
+        self._host_pinned |= OrderedSet(
+            entry
+            for state, children in self._cached_scope_children.items()
+            for entry in children
+            if isinstance(entry, nodes.MapEntry)
+            and any(
+                edge.data.data is not None and isinstance(state.sdfg.arrays[edge.data.data], data.Stream)
+                for edge in state.scope_subgraph(entry).edges()
+            )
+        )
 
     def is_kernel(self, node: nodes.MapEntry, host_level: bool) -> bool:
         """Whether the map ``node``, at a host level or not, is a kernel: see :meth:`assign_schedules`."""
@@ -1782,6 +1793,14 @@ class OffloadToAccelerator(ppl.Pass):
                 g, c = self.get_data_locations_of_map(sdfg, state, node)
 
             elif isinstance(node, nodes.MapExit):
+                pass
+
+            # a consume scope pops a host stream: everything it touches stays on the host
+            elif isinstance(node, nodes.ConsumeEntry):
+                for inner in state.scope_subgraph(node).nodes():
+                    c |= self.get_arrays_used_by_node(sdfg, state, inner)
+
+            elif isinstance(node, nodes.ConsumeExit):
                 pass
 
             # library nodes are usually GPU, can be CPU
