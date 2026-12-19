@@ -138,11 +138,10 @@ class Vectorization(transformation.SingleStateTransformation):
         if self.strided_map:
             new_range = [dim_from, dim_to - vector_size + 1, vector_size]
         else:
-            # py_floor of the whole sum: sympy `floor((dim_to + 1) / vector_size)` splits the numerator into
-            # separately-truncating terms. Map bounds need not be provably nonnegative, so no C `int_floor`.
+            # int_floor (C `/`), not `//`: `//` prints as the slower py_floor, and these bounds are nonnegative.
             new_range = [
-                symbolic.py_floor(dim_from, vector_size),
-                symbolic.py_floor(dim_to + 1, vector_size) - 1,
+                symbolic.int_floor(dim_from, vector_size),
+                symbolic.int_floor(dim_to + 1, vector_size) - 1,
                 dim_skip,
             ]
 

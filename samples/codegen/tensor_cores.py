@@ -279,7 +279,7 @@ def extend_dace():
 ############################################################################
 # Sample code that uses tensor cores
 
-N = dace.symbol("N")
+N = dace.symbol("N", positive=True)
 
 
 @dace.program

@@ -2,9 +2,9 @@
 """``int_floor`` is C's truncating ``/``; ``py_floor`` is Python's floor division.
 
 ``-7 // 2`` is -4 in Python and C's ``-7 / 2`` is -3: the two agree only on a nonnegative dividend and a positive
-divisor. ``//`` in an SDFG string is ``int_floor``. ``//`` in the Python frontend, on a ``SymExpr`` and on sympy
-symbols (``floor(a / b)``) is ``py_floor``, which keeps its name when printed so it survives a round trip through
-an SDFG string.
+divisor. ``//`` in an SDFG string, in the Python frontend, on a ``SymExpr`` and on sympy symbols (``floor(a / b)``)
+is ``py_floor``, which keeps its name when printed so it survives a round trip through an SDFG string. Truncating
+division is spelled ``int_floor(a, b)``.
 """
 
 import numpy as np
@@ -17,15 +17,16 @@ from dace.symbolic import symstr
 from dace.transformation.passes import contract_facts
 
 N = dace.symbol("N")
-P = dace.symbol("P", dace.int64, positive=True)
+P = dace.symbol("P", positive=True)
 
 
-def test_floor_division_in_an_sdfg_string_is_int_floor():
+def test_floor_division_in_an_sdfg_string_is_py_floor():
     expr = symbolic.pystr_to_symbolic("N // 2")
-    assert isinstance(expr, symbolic.int_floor)
-    assert symstr(expr) == "(((N) // (2)))"
-    assert symstr(expr, cpp_mode=True) == "(((N) / (2)))"
-    assert symbolic.pystr_to_symbolic("-7 // 2") == -3
+    assert isinstance(expr, symbolic.py_floor)
+    assert symstr(expr) == "(py_floor(N, 2))"
+    assert symstr(expr, cpp_mode=True) == "(py_floor(N, 2))"
+    assert symbolic.pystr_to_symbolic("-7 // 2") == -4
+    assert symbolic.pystr_to_symbolic("int_floor(-7, 2)") == -3
 
 
 def test_floor_division_on_symbols_is_py_floor_and_round_trips():
@@ -186,7 +187,7 @@ def test_symbolic_division_of_negative_numbers_matches_the_references(a, b):
     assert symbolic.int_ceil(a, b) == -((-a) // b)
     assert symbolic.pystr_to_symbolic(f"py_floor({a}, {b})") == a // b
     assert symbolic.pystr_to_symbolic(f"int_floor({a}, {b})") == truncated(a, b)
-    assert symbolic.pystr_to_symbolic(f"({a}) // ({b})") == truncated(a, b)
+    assert symbolic.pystr_to_symbolic(f"({a}) // ({b})") == a // b
 
 
 def division_sdfg(name: str, code: str) -> dace.SDFG:
@@ -313,7 +314,7 @@ def test_a_map_range_floors_its_division(n):
 
 
 if __name__ == "__main__":
-    test_floor_division_in_an_sdfg_string_is_int_floor()
+    test_floor_division_in_an_sdfg_string_is_py_floor()
     test_floor_division_on_symbols_is_py_floor_and_round_trips()
     test_floor_division_of_nonnegative_symbols_prints_division()
     test_int_floor_truncates_and_py_floor_floors()

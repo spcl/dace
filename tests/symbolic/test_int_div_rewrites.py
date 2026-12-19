@@ -124,12 +124,18 @@ def test_ceiling_of_an_integer_prints_as_its_argument():
     assert symstr(stored, cpp_mode=True) == "(((N) / (2)))"
 
 
-@pytest.mark.parametrize("rounding,expected", [(sympy.floor, py_floor(N, 8)), (sympy.ceiling, int_ceil(N, 8))])
+@pytest.mark.parametrize(
+    "rounding,expected", [(sympy.floor, py_floor(N, 8)), (sympy.ceiling, int_ceil(N, 8)), (sympy.ceiling, None)]
+)
 def test_division_by_an_integer_still_rewrites(rounding, expected):
-    """A real denominator keeps a typed integer function: Python's floor stays ``py_floor``, a ceiling is ``int_ceil``
-    (whose runtime helper rounds up for every sign)."""
-    rewritten = sympy_intdiv_fix(rounding(N / 8))
-    assert rewritten == expected
+    """The rewrite keeps a typed integer function; a ceiling is int_ceil, whose runtime helper rounds up for every sign."""
+    if expected is None:
+        nonnegative = dace.symbol("K", nonnegative=True)
+        rewritten = sympy_intdiv_fix(rounding(nonnegative / 8))
+        assert rewritten == int_ceil(nonnegative, 8)
+    else:
+        rewritten = sympy_intdiv_fix(rounding(N / 8))
+        assert rewritten == expected
     assert rewritten.is_integer
 
 
@@ -301,6 +307,7 @@ if __name__ == "__main__":
     test_ceiling_of_an_integer_prints_as_its_argument()
     test_division_by_an_integer_still_rewrites(sympy.floor, py_floor(N, 8))
     test_division_by_an_integer_still_rewrites(sympy.ceiling, int_ceil(N, 8))
+    test_division_by_an_integer_still_rewrites(sympy.ceiling, None)
     for args in [(17, 8, 3), (16, 8, 2), (1, 8, 1), (0, 8, 0)]:
         test_numeric_operands_fold(*args)
     for fn in (int_floor, int_ceil):

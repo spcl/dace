@@ -116,7 +116,7 @@ static DACE_CONSTEXPR DACE_HDFI T int_ceil(T numerator, T2 denominator) {
 
 template <typename T, typename T2, std::enable_if_t<!(std::is_integral<T>::value && std::is_integral<T2>::value)>* = nullptr>
 static DACE_CONSTEXPR DACE_HDFI T int_ceil(T numerator, T2 denominator) {
-  return (numerator + denominator - 1) / denominator;
+  return T(std::ceil(numerator / denominator));
 }
 
 static DACE_CONSTEXPR DACE_HDFI int ceiling(int arg) { return arg; }
@@ -127,7 +127,12 @@ static DACE_HDFI double ceiling(double /*arg*/) { return DBL_MAX; }
 
 template <typename T, typename T2>
 static DACE_CONSTEXPR DACE_HDFI T int_floor(T numerator, T2 denominator) {
-  return numerator / denominator;
+  // C's truncating division; a floating-point quotient is truncated explicitly
+  if constexpr (std::is_floating_point<T>::value || std::is_floating_point<T2>::value) {
+    return T(std::trunc(numerator / denominator));
+  } else {
+    return numerator / denominator;
+  }
 }
 
 // The largest r with r * r <= n, and -1 for a negative n: exact on every integer (Newton's iteration, no floating sqrt).

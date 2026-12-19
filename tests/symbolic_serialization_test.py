@@ -153,9 +153,12 @@ def test_sym2cpp_emits_float32_literals():
 
 @pytest.mark.parametrize("rounding", [sympy.floor, sympy.ceiling])
 def test_compound_denominator_rounding(rounding):
-    """C's truncating py_floor/int_ceil cannot implement rounding with unknown operand signs."""
-    expr = rounding(symbolic.symbol("N") / (symbolic.symbol("M") + 1))
-    assert symbolic.sympy_intdiv_fix(expr) == expr
+    """A compound denominator becomes the typed division, which rounds like ``rounding`` for every operand sign."""
+    n, m = symbolic.symbol("N"), symbolic.symbol("M")
+    rewritten = symbolic.sympy_intdiv_fix(rounding(n / (m + 1)))
+    assert isinstance(rewritten, (symbolic.py_floor, symbolic.int_ceil))
+    for value_n, value_m in ((-7, 1), (7, -4), (-7, -4), (8, 1)):
+        assert rewritten.subs({n: value_n, m: value_m}) == rounding(sympy.Rational(value_n, value_m + 1))
 
 
 def test_undefined_symbol_serialization_uses_dollar_prefix():
@@ -734,11 +737,11 @@ def test_typed_symbol_survives_a_poisoned_sympy_cache():
 
 
 def test_operator_derived_int_floor_roundtrip_preserves_integerness():
-    """The ``__int_floor`` class that Python ``//`` parses to must survive
+    """The ``__int_floor`` class older SDFG files store must survive
     ``serialize_symbolic`` -> ``deserialize_symbolic`` with its ``is_integer``
     assumption intact, so downstream simplifications and type inferences that
     rely on the floor being an integer are not silently lost."""
-    expr = symbolic.pystr_to_symbolic("upper_i // 2")
+    expr = symbolic.deserialize_symbolic("__int_floor($upper_i, 2)")
     assert expr.func.__name__ == "__int_floor"
     assert expr.is_integer is True
 
@@ -748,7 +751,7 @@ def test_operator_derived_int_floor_roundtrip_preserves_integerness():
     assert restored.is_integer is True
 
 
-@pytest.mark.parametrize("expr_str", ["a // b", "a & b", "a | b", "a ^ b", "~a", "a << b", "a >> b"])
+@pytest.mark.parametrize("expr_str", ["a & b", "a | b", "a ^ b", "~a", "a << b", "a >> b"])
 def test_operator_derived_function_roundtrip_preserves_class_identity(expr_str):
     """Every ``__``-prefixed operator-derived class must round-trip through
     serialization to the same class (not an opaque ``sympy.Function``),
@@ -775,14 +778,14 @@ def test_typecast_roundtrip_preserves_class_identity(cast_name):
 
 
 def test_ceiling_of_roundtripped_floor_division_simplifies():
-    """The symbolic expression: ``ceiling(__int_floor(a, b) - c)`` must collapse
-    back to ``__int_floor(a, b) - c`` after a serialize/deserialize round-trip:
-    the round-tripped ``__int_floor`` is still integer, and ``c`` is an integer
-    by the facts the expression is simplified under."""
+    """The symbolic expression: ``ceiling(py_floor(a, b) - c)`` must collapse
+    back to ``py_floor(a, b) - c`` after a serialize/deserialize round-trip,
+    because the round-tripped ``py_floor`` still carries ``is_integer=True``
+    and sympy's ``ceiling._eval`` returns a known-integer argument unchanged."""
     # ``symbol // 2`` is SymPy's ``floor`` (only ``SymExpr`` defines ``__floordiv__``), which is
     # integer on its own; the operator class only appears when the expression is parsed.
     expr = symbolic.pystr_to_symbolic("upper_i // 2 - lower_i")
-    assert any(type(f).__name__ == "__int_floor" for f in expr.atoms(sympy.Function))
+    assert any(type(f) is symbolic.py_floor for f in expr.atoms(sympy.Function))
 
     restored = symbolic.deserialize_symbolic(symbolic.serialize_symbolic(expr))
     integers = symbolic.Facts((), frozenset({"upper_i", "lower_i"}))

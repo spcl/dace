@@ -39,12 +39,10 @@ def test_ternary_roundtrip():
 
 
 def test_floordiv_roundtrip():
-    # ``//`` in an SDFG string is C's truncating ``int_floor``: it round-trips to ``//`` in Python and lowers to ``/`` in
-    # C++; an explicit int_floor(a, b) keeps its function spelling in Python. Python's floored ``//`` is ``py_floor``,
-    # which keeps its function spelling in both.
-    assert _roundtrip("a // b") == "(((a) // (b)))"
-    assert _roundtrip("a // b", cpp_mode=True) == "(((a) / (b)))"
-    assert _roundtrip("4 // b", cpp_mode=True) == "(((4) / (b)))"
+    # ``//`` floors (``py_floor``) and keeps that spelling in both languages; an explicit
+    # int_floor(a, b) truncates and keeps its function spelling in Python.
+    assert _roundtrip("a // b") == "(py_floor(a, b))"
+    assert _roundtrip("a // b", cpp_mode=True) == "(py_floor(a, b))"
     assert _idempotent("a // b")
     assert _roundtrip("int_floor(a, b)") == "(int_floor(a, b))"
     assert _roundtrip("int_floor(a, b)", cpp_mode=True) == "(((a) / (b)))"
@@ -87,7 +85,8 @@ def test_head_isinstance_is_backend_independent():
     assert isinstance(pystr_to_symbolic("a | b"), internal_or)
     assert isinstance(pystr_to_symbolic("a | b"), bitwise_or)
     assert not isinstance(pystr_to_symbolic("bitwise_or(a, b)"), internal_or)
-    assert isinstance(pystr_to_symbolic("a // 8"), internal_floor)
+    assert isinstance(pystr_to_symbolic("a // 8"), symbolic.py_floor)
+    assert not isinstance(pystr_to_symbolic("int_floor(a, 8)"), internal_floor)
     # Negatives stay negative -- the protocol widens what counts, it does not answer True broadly.
     assert not isinstance(pystr_to_symbolic("a + b"), symbolic.ITE)
     assert not isinstance(pystr_to_symbolic("a"), bitwise_or)

@@ -109,28 +109,18 @@ def test_a_rounding_with_nothing_to_divide_by_is_not_an_integer_division(expr):
     assert not normalized.find(py_floor), normalized
 
 
-#: Denominators the normalizer still gets wrong, with a witness point for each. Recorded rather
-#: than fixed: neither has a safe ``int_ceil`` lowering as things stand. An ``Add`` denominator
-#: needs its sign to be known before ``(x + y - 1) / y`` is the ceiling, and a product denominator
-#: is split into a numerator that C then truncates on its own. Both are pre-existing.
-KNOWN_WRONG_DENOMINATORS = [
+#: Composite denominators, with a witness point for each: the normalizer recombines the fraction into one
+#: ``int_ceil`` (main's #2807 rewrite), whose runtime helper rounds up for every sign.
+COMPOSITE_DENOMINATORS = [
     (sympy.ceiling(N / (M - 1)), "Add denominator: N=5, M=4 counts 1 where the ceiling is 2"),
     (sympy.ceiling(N / (M * T)), "product denominator: N=3, M=2, T=1 counts 1 where the ceiling is 2"),
 ]
 
 
-@pytest.mark.parametrize("expr,witness", KNOWN_WRONG_DENOMINATORS, ids=["add_denominator", "product_denominator"])
-@pytest.mark.xfail(strict=True, reason="known-wrong denominator shapes, see KNOWN_WRONG_DENOMINATORS")
+@pytest.mark.parametrize("expr,witness", COMPOSITE_DENOMINATORS, ids=["add_denominator", "product_denominator"])
 def test_a_composite_denominator_ceiling_reaches_cpp_as_integer_arithmetic(expr, witness):
-    """What ``_print_ceiling`` documents as its precondition, and does not get.
-
-    Its docstring states that only a ceiling with nothing to divide by reaches it, because
-    ``sympy_intdiv_fix`` turned every real integer division into ``int_ceil``. These two shapes
-    break that: one arrives as libm ``ceil()`` around a C integer division that already truncated,
-    the other as an ``int_ceil`` whose numerator truncates. Both compile and run the wrong trip
-    count -- silent, unlike the loud ``ceil()`` of a ``double``. Marked strict so a future fix
-    reports XPASS instead of passing unnoticed.
-    """
+    """A composite denominator reaches C++ as integer arithmetic: no libm ``ceil()`` around a truncated division and
+    no ``int_ceil`` whose numerator truncates on its own."""
     emitted = symstr(sympy_intdiv_fix(expr), cpp_mode=True)
     assert "ceil(" not in emitted.replace("int_ceil(", ""), f"{emitted} -- {witness}"
     assert "/" not in emitted.split("int_ceil(", 1)[-1].split(",", 1)[0], f"{emitted} -- {witness}"

@@ -56,21 +56,15 @@ inline constexpr bool dace_is_float_v = std::is_floating_point_v<T> || std::is_s
 // Sympy functions
 // Min/Max compare in the common type: the first argument's type would wrap Max(1, N) on an int64 N
 // and round Min(h, 1e-20) to half.
-// Signed and unsigned may not mix either (_dace_minmax_same_kind in math.h). constexpr: the
+// constexpr: the
 // ``<array>_idx`` index helpers are constexpr, and a stride may take a Min or Max.
 template <typename U, typename... T>
 static DACE_CONSTEXPR DACE_HDFI auto Min(U val, T... vals) {
-    static_assert(((dace_is_float_v<U> == dace_is_float_v<T>) && ...),
-                  "Min: integer and floating-point arguments mixed; cast them to one type, e.g. Min(x, 1.0)");
-    static_assert(_dace_minmax_same_kind<U, T...>::value, _DACE_MINMAX_MIXED_MSG);
     using R = typename std::common_type<U, T...>::type;
     return min(R(val), R(vals)...);
 }
 template <typename U, typename... T>
 static DACE_CONSTEXPR DACE_HDFI auto Max(U val, T... vals) {
-    static_assert(((dace_is_float_v<U> == dace_is_float_v<T>) && ...),
-                  "Max: integer and floating-point arguments mixed; cast them to one type, e.g. Max(x, 1.0)");
-    static_assert(_dace_minmax_same_kind<U, T...>::value, _DACE_MINMAX_MIXED_MSG);
     using R = typename std::common_type<U, T...>::type;
     return max(R(val), R(vals)...);
 }

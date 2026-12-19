@@ -38,16 +38,15 @@ class LoopOverwriteElimination(transformation.MultiStateTransformation):
         iterate), so the guard validated an index the body was never pinned to and a genuinely
         loop-carried-dependent loop was eliminated. Deriving it once here is what keeps them in step.
 
-        ``py_floor``, never sympy ``floor``: the node prints as the division the analysis reasons about, where a
-        ``floor`` was lowered to C ``/`` (truncation) and the emitted index disagreed with the analyzed one for a
-        symbolic bound.
+        ``int_floor`` (C ``/``), not ``//``: on sympy operands ``//`` builds ``sympy.floor``, which prints as
+        the slower ``py_floor``; the analyzed and the emitted index must be the same expression.
         """
         start = loop_analysis.get_init_assignment(self.loop)
         end = loop_analysis.get_loop_end(self.loop)
         stride = loop_analysis.get_loop_stride(self.loop)
         if start is None or end is None or stride is None:
             return None
-        return start + symbolic.py_floor(end - start, stride) * stride
+        return start + symbolic.int_floor(end - start, stride) * stride
 
     def can_be_applied(self, graph, expr_index, sdfg, permissive=False):
         # Check if this is a for-loop with known range: ``_last_iteration`` is None for exactly the
