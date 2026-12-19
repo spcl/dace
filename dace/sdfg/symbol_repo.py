@@ -579,8 +579,11 @@ class SymbolRepo:
                     ]
                 )
 
-    def validate_data_fact(self, sdfg: "SDFG", name: str, desc: Any, fact: Premise) -> None:
-        """Raises ``InvalidSDFGError`` if ``fact`` cannot hold for container ``name`` with descriptor ``desc``."""
+    def validate_data_fact(
+        self, sdfg: "SDFG", name: str, desc: Any, fact: Premise, visible: Collection[str] | None = None
+    ) -> None:
+        """Raises ``InvalidSDFGError`` if ``fact`` cannot hold for container ``name`` with descriptor ``desc``.
+        ``visible`` are the names a scoped fact may use (a scope's relations' rule); the parameters by default."""
         if fact.kind is PremiseKind.SYMMETRIC_LAST_TWO_AXES:
             if len(desc.shape) < 2:
                 raise InvalidSDFGError(f'{fact.kind.name} of "{name}" needs rank two or more', sdfg, None)
@@ -589,9 +592,10 @@ class SymbolRepo:
         missing = fact.missing_fields()
         if missing:
             raise InvalidSDFGError(f'{fact.kind.name} of "{name}" needs {", ".join(missing)}', sdfg, None)
-        if not fact.names() <= self.params.types.keys():
+        visible = self.params.types.keys() if visible is None else visible
+        if not fact.names() <= visible:
             raise InvalidSDFGError(
-                f'Data facts of "{name}" name undeclared symbols {sorted(fact.names() - self.params.types.keys())}',
+                f'Data facts of "{name}" name undeclared symbols {sorted(fact.names() - set(visible))}',
                 sdfg,
                 None,
             )
@@ -624,7 +628,7 @@ class SymbolRepo:
                         f'Data facts name "{data_name}", which is not a container the SDFG takes', sdfg, None
                     )
                 for fact in data_facts:
-                    self.validate_data_fact(sdfg, data_name, desc, fact)
+                    self.validate_data_fact(sdfg, data_name, desc, fact, visible)
         for name, facts in self.data.items():
             desc = sdfg.arrays.get(name)
             inferred = all(fact.source is PremiseSource.INFERRED for fact in facts)

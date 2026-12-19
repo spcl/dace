@@ -59,7 +59,7 @@ from dace.transformation import pass_pipeline as ppl
 from dace.transformation import transformation
 from dace.transformation.interstate.loop_to_map import LoopLift, Refusal
 from dace.transformation.passes.analysis import canon_stats, loop_analysis, scopes
-from dace.transformation.passes.analysis.array_facts import preceding_chain
+from dace.transformation.passes.analysis.array_facts import preceding_chain, scan_segments
 from dace.transformation.passes.analysis.loop_analysis import get_init_assignment, get_loop_end, get_loop_stride
 from dace.transformation.passes.analysis.recurrence import (
     Leaf,
@@ -3703,8 +3703,14 @@ class LiftScans(ppl.Pass):
         # A negative step moves a later segment back over an earlier one: checked once per run of the loop
         lowest = sdfg.add_scalar(MIN_PREFIX + loop.label, dtype, transient=True, find_new_name=True)[0]
         self.emit_min(scan, increments, lowest, shape)
+        # The segments the check proves disjoint, recorded on the checked arm: re-derived there, they would be lost
+        # once a later lift turns the increments loop into a map
+        segments = scan_segments(preceding_chain(loop)[0], scan, rank, checked=increments)
         specialize_loop_under_condition(
-            loop, f"{lowest} >= 0", lambda par_loop, region, owner: self.parallelize(par_loop, match.cursor_arrays)
+            loop,
+            f"{lowest} >= 0",
+            lambda par_loop, region, owner: self.parallelize(par_loop, match.cursor_arrays),
+            premise=None if segments is None else (rank, segments),
         )
 
     def increments_loop(self, sdfg: SDFG, match: CounterMatch, increments: str, step: str, position: str) -> LoopRegion:

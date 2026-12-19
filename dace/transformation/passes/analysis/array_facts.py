@@ -762,7 +762,10 @@ def scan_segments(
     if isinstance(writers[0], LoopRegion):
         # A symbol the iteration binds once from an array it does not write (``c_index = c[i]``) stands for that read
         bindings, _ = loop_bindings(writers[0])
-        store = store._replace(value=symbolic.replace_symbols(store.value, {str(k): v for k, v in bindings.items()}))
+        value = bound_expression(store.value, bindings, assigned)
+        if value is None:
+            return None
+        store = store._replace(value=value)
     # A width reads only containers nothing in the SDFG writes, so it means the same wherever the fact is used
     loads = {str(load.args[0]) for load in store.value.atoms(symbolic.Subscript)}
     sdfg = state.sdfg

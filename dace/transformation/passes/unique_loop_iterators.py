@@ -6,6 +6,8 @@ loop variable is renamed to ``_loop_it_<N>`` in the loop, the descriptors it siz
 SDFGs. When a block after the loop reads the original name, that name is assigned the iterator's exit value.
 """
 
+from ordered_set import OrderedSet
+
 import dace
 from dace import nodes, symbolic
 from dace.sdfg.replace import replace_properties_dict
@@ -61,7 +63,16 @@ def rename_iterators(cfg: ControlFlowRegion, repl: dict[str, str]) -> None:
     """
     cfg.replace_meta_accesses(repl)
     cfg.replace_dict(repl)
-    if not isinstance(cfg, dace.SDFG):  # ``SDFG.replace_dict`` renames its own descriptors
+    if not isinstance(cfg, dace.SDFG):  # ``SDFG.replace_dict`` renames its own descriptors and the repository's facts
+        # A premise a region inside records (a checked arm's) may name an enclosing iterator
+        scopes = cfg.sdfg.symbol_repo.scopes
+        mapping = {old: symbolic.pystr_to_symbolic(new) for old, new in repl.items()}
+        for region in cfg.all_control_flow_regions():
+            scope = scopes.get(region)
+            if scope is not None and scope.data:
+                scope.data = {
+                    name: OrderedSet(f.replaced(mapping) for f in facts) for name, facts in scope.data.items()
+                }
         accessed = {n.data for state in cfg.states() for n in state.data_nodes()}
         for name in accessed:
             desc = cfg.sdfg.arrays[name]

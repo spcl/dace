@@ -14,6 +14,11 @@ from dace.sdfg.state import LoopRegion
 from dace.transformation import transformation
 from dace.transformation.dataflow.trivial_map_elimination import inline_freed_nested_sdfgs
 
+#: Hint openings of maps whose parallelism rests on a wavefront skew, a proof LoopToMap cannot redo on the loop.
+EXTERNAL_PROOFS = tuple(
+    LoopClass.PARALLEL.prefix + reason.value for reason in (Reason.WAVEFRONT_FRONT, Reason.WAVEFRONT_COLUMN)
+)
+
 
 def dynamic_range_ref(sdfg: SDFG, memlet: Memlet) -> str:
     """SDFG-level expression that reads the single value a dynamic map range carries on ``memlet``.
@@ -104,11 +109,12 @@ class MapToForLoop(transformation.SingleStateTransformation):
         "need the map->loop rewrite (DoubleBuffering, StencilTiling) are not silently refused.",
     )
 
-    keep_wavefront_fronts = properties.Property(
+    keep_external_proofs = properties.Property(
         dtype=bool,
         default=False,
-        desc="Refuse a wavefront front or tile-column map (named by its hint): its proof is the skew's, which "
-        "LoopToMap cannot redo on the lowered loop. A canonicalization PREFERENCE, like keep_reductions_parallel.",
+        desc="Refuse a map lifted on a proof LoopToMap cannot redo on the lowered loop, named by its hint: a "
+        "wavefront front or tile column (the skew's proof). A canonicalization PREFERENCE, like "
+        "keep_reductions_parallel.",
     )
 
     inline_freed = properties.Property(
@@ -131,9 +137,7 @@ class MapToForLoop(transformation.SingleStateTransformation):
         if len(self.map_entry.map.params) > 1:
             return False
 
-        if self.keep_wavefront_fronts and (self.map_entry.specialization_hint or "").startswith(
-            tuple(LoopClass.PARALLEL.prefix + r.value for r in (Reason.WAVEFRONT_FRONT, Reason.WAVEFRONT_COLUMN))
-        ):
+        if self.keep_external_proofs and (self.map_entry.specialization_hint or "").startswith(EXTERNAL_PROOFS):
             return False
 
         # Everything below is the canonicalization PREFERENCE, not legality -- see
