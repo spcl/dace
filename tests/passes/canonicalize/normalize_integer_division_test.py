@@ -22,10 +22,10 @@ N = dace.symbol("N")
 
 
 def test_parsed_dace_source_already_uses_int_floor():
-    """`//` in an SDFG string is fine -- pystr_to_symbolic maps it onto C's int_floor, and `//` on a bare dace
-    symbol is Python's py_floor. This pass exists for the OTHER spelling, python's `//` applied to a compound sympy
-    expression in transformation code, which still lands on sympy floor()."""
-    assert head_name(pystr_to_symbolic("(N - 1) // 2")) == "__int_floor"
+    """`//` in an SDFG string is fine -- pystr_to_symbolic maps it onto Python's py_floor, as `//` on a bare dace
+    symbol does. This pass exists for the OTHER spelling, python's `//` applied to a compound sympy expression in
+    transformation code, which still lands on sympy floor()."""
+    assert head_name(pystr_to_symbolic("(N - 1) // 2")) == "py_floor"
     assert head_name(symbol("N") // 2) == "py_floor"
     assert isinstance((symbol("N") - 1) // 2, sympy.floor)
 

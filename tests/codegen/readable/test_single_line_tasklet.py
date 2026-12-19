@@ -158,12 +158,14 @@ def test_single_line_bit_exact(require_experimental, target):
 
 
 def test_wcr_reduction_bit_exact(require_experimental, target):
-    """The WCR reduction (block-retained tasklet) is still equivalent to legacy."""
+    """The WCR reduction (block-retained tasklet) is still equivalent to legacy. A parallel float sum has no fixed order
+    in either form (atomics, or an OpenMP reduction clause), so the sums agree up to reassociation."""
     rng = np.random.default_rng(42)
     base = dict(A=rng.random(16), s=np.zeros(1))
     legacy = run_variant(wcr_reduction_sdfg, f"wcr_run_leg_{target}", LEGACY, target, base)
     experimental = run_variant(wcr_reduction_sdfg, f"wcr_run_exp_{target}", EXPERIMENTAL, target, base)
-    assert_outputs_equivalent(legacy, experimental, target, label="wcr_reduction")
+    assert np.array_equal(legacy["A"], experimental["A"])
+    np.testing.assert_allclose(experimental["s"], legacy["s"], rtol=len(base["A"]) * np.finfo(np.float64).eps)
     assert np.allclose(experimental["s"][0], base["A"].sum())
 
 
