@@ -36,12 +36,10 @@ class AugAssignToWCR(transformation.SingleStateTransformation):
     def python_updates(tasklet: nodes.Tasklet, inconns: Sequence[str]) -> list[tuple[str, str, ast.expr]]:
         """Every ``(op, inconn, other)`` the Python tasklet reads as ``out = inconn <op> other``, with ``op`` a binary
         or boolean operator, or as ``out = max(inconn, other)`` / ``min``, in either operand order."""
-        if len(tasklet.code.code) != 1 or not isinstance(tasklet.code.code[0], ast.Assign):
+        assignment = tasklet.as_assignment()
+        if assignment is None:
             return []
-        assign: ast.Assign = tasklet.code.code[0]
-        if len(assign.targets) != 1 or not isinstance(assign.targets[0], ast.Name):
-            return []
-        rhs = assign.value
+        _, rhs = assignment
         if isinstance(rhs, ast.BinOp) and type(rhs.op) in AugAssignToWCR._PYOP_MAP:
             op, operands = AugAssignToWCR._PYOP_MAP[type(rhs.op)], (rhs.left, rhs.right)
         elif isinstance(rhs, ast.BoolOp) and type(rhs.op) in AugAssignToWCR._PYBOOLOP_MAP and len(rhs.values) == 2:
