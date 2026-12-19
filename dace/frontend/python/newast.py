@@ -4,6 +4,7 @@ import collections.abc
 import copy
 import itertools
 import operator
+import symtable
 import sys
 import time
 import warnings
@@ -201,6 +202,18 @@ def _is_equivalent(first: data.Data, second: data.Data):
         ):
             return False
     return True
+
+
+class _LambdaSource(str):
+    """Lambda source for existing replacements, with the preprocessed AST for graph consumers."""
+
+    def __new__(cls, node: ast.Lambda):
+        obj = super().__new__(cls, astutils.unparse(node))
+        obj.node = node
+        return obj
+
+    def __reduce__(self):
+        return type(self), (self.node,)
 
 
 def parse_dace_program(
@@ -3539,6 +3552,10 @@ class ProgramVisitor(ExtNodeVisitor):
             self.sdfg.arrays[results[0][0]].storage = storage
 
     def _visit_assign(self, node, node_target, op, dtype=None, is_return=False):
+        if isinstance(node.value, ast.Lambda):
+            raise DaceSyntaxError(
+                self, node, "A local lambda must have a single static binding used as a call argument"
+            )
         # Get targets (elts) and results
         elts = None
         results = None
@@ -4098,6 +4115,92 @@ class ProgramVisitor(ExtNodeVisitor):
             self, node, f'Argument "{aname}" was defined as dace.compiletime but was not given a constant'
         )
 
+    def parse_sdfg_callback(self, callback, *args, **kwargs) -> tuple[SDFG, dict[str, str]]:
+        """Specialize a function argument to an owned graph and its connector-to-caller bindings.
+
+        The replacement supplies data descriptors for the callback's explicit parameters.
+        Captured caller data are implicit parameters of the resulting graph.
+        For example, ``lambda x: x + bias[0]`` with a caller array ``bias`` produces
+        a graph with inputs ``x`` and ``bias`` and the capture mapping ``{"bias": "bias"}``.
+        """
+        from dace.frontend.python.parser import DaceProgram  # parser imports newast
+
+        if isinstance(callback, _LambdaSource):
+            callback = astutils.lambda_to_function(callback.node, "lambda_callback")
+        captures = {}
+        if isinstance(callback, ast.FunctionDef):
+            # Only lexical names matter here. The preprocessed AST may contain an
+            # SDFG or another Python object whose repr is not a source expression.
+            syntax = astutils.copy_tree(callback)
+            for node in ast.walk(syntax):
+                if isinstance(node, ast.Constant) and not isinstance(node.value, str):
+                    node.value = None
+            scopes = symtable.symtable(ast.unparse(syntax), self.filename, "exec").get_children()
+            scope = next(s for s in scopes if s.get_name() == callback.name)
+            defined = self.defined
+            for name in scope.get_globals():
+                if isinstance(defined.get(name), data.Data):
+                    captures[name] = self._parse_function_arg(
+                        ast.copy_location(ast.Name(id=name, ctx=ast.Load()), callback)
+                    )
+
+            params = callback.args
+            positional = [a.arg for a in (*params.posonlyargs, *params.args)]
+            names = positional + [a.arg for a in params.kwonlyargs]
+            if params.vararg or params.kwarg or len(args) > len(positional):
+                raise DaceSyntaxError(
+                    self, callback, "Expected a fixed callback signature and matching argument descriptors"
+                )
+            types = dict(zip(positional, args))
+            if (
+                types.keys() & kwargs.keys()
+                or kwargs.keys() & {a.arg for a in params.posonlyargs}
+                or types.keys() | kwargs.keys() != set(names)
+            ):
+                raise DaceSyntaxError(self, callback, "Expected one descriptor per callback parameter")
+            types.update(kwargs)
+            types.update({name: self._eval_arg(outer) for name, outer in captures.items()})
+            types = {name: copy.deepcopy(data.create_datadescriptor(desc)) for name, desc in types.items()}
+            for desc in types.values():
+                desc.transient = False
+            body = ast.Module(body=[astutils.copy_tree(callback)], type_ignores=[])
+            past = preprocessing.PreprocessedAST(
+                self.filename,
+                callback.lineno - 1,
+                astutils.unparse(callback),
+                body,
+                {k: v for k, v in self.globals.items() if k not in types},
+            )
+            graph = parse_dace_program(callback.name, past, types, {}, self.closure, progress=False)
+            # A nested call in the callback body can itself bring in closure data.
+            nested_captures = (graph.arglist().keys() & self.closure.closure_arrays.keys()) - types.keys()
+            captures.update({name: name for name in nested_captures})
+        else:
+            program = DaceProgram._as_callback(callback)
+            if not self._has_sdfg(program):
+                raise DaceSyntaxError(self, None, "expected a Python function, lambda, SDFG or SDFGConvertible")
+            if isinstance(program, DaceProgram):
+                graph = program.to_sdfg(*args, **kwargs, simplify=False)
+            else:
+                graph = copy.deepcopy(self._get_sdfg(program, args, kwargs))
+            if not isinstance(program, SDFG):
+                for name, array in program.__sdfg_closure__().items():
+                    if name in graph.arrays:
+                        captures[name] = self.closure.array_mapping[id(array)]
+
+        for name, outer in captures.items():
+            if outer not in self.sdfg.arrays:
+                desc = copy.deepcopy(graph.arrays[name])
+                self.sdfg.add_datadesc(outer, desc)
+                self.inputs[outer] = (self.last_block, Memlet.from_array(outer, desc), [])
+
+        for nested in graph.all_sdfgs_recursive():
+            if any(isinstance(t, dtypes.callback) for t in nested.symbols.values()) or any(
+                isinstance(desc.dtype, dtypes.callback) for desc in nested.arrays.values()
+            ):
+                raise DaceSyntaxError(self, None, "SDFG callback requires a call to the Python interpreter")
+        return graph, captures
+
     def _parse_sdfg_call(self, funcname: str, func: SDFG | SDFGConvertible, node: ast.Call):
         # Avoid import loops
         from dace.frontend.python.common import SDFGConvertible
@@ -4181,7 +4284,6 @@ class ProgramVisitor(ExtNodeVisitor):
             req = sdfg.arglist().keys()
             args = [(k, v) for k, v in args if k not in constant_args and (v is not None or k in req)]
 
-            # Handle nested closure
             closure_arrays = getattr(fcopy, "__sdfg_closure__", lambda *args: {})()
             closure_arrays.update({k: closure_arrays[v] for k, v in sdfg.callback_mapping.items()})
             for aname, arr in closure_arrays.items():
@@ -5294,7 +5396,7 @@ class ProgramVisitor(ExtNodeVisitor):
 
     def visit_Lambda(self, node: ast.Lambda):
         # Return a string representation of the function
-        return astutils.unparse(node)
+        return _LambdaSource(node)
 
     def visit_TypeAlias(self, node: TypeAlias):
         raise NotImplementedError("Type aliases are not supported in DaCe")
