@@ -3,6 +3,8 @@
 
 import copy
 
+import sympy
+
 from dace import nodes, symbolic
 from dace import sdfg as sd
 from dace.sdfg import utils as sdutil
@@ -38,9 +40,8 @@ class LoopOverwriteElimination(transformation.MultiStateTransformation):
         iterate), so the guard validated an index the body was never pinned to and a genuinely
         loop-carried-dependent loop was eliminated. Deriving it once here is what keeps them in step.
 
-        ``int_floor``, never ``//``: on sympy operands ``//`` builds ``sympy.floor``, which the code
-        generator lowers to C ``/`` -- truncation toward zero, not floor -- so the emitted index
-        disagreed with the analyzed one for a symbolic bound.
+        ``int_floor`` (C ``/``), not ``//``: on sympy operands ``//`` builds ``sympy.floor``, which prints as
+        the slower ``py_floor``; the analyzed and the emitted index must be the same expression.
         """
         start = loop_analysis.get_init_assignment(self.loop)
         end = loop_analysis.get_loop_end(self.loop)
@@ -55,6 +56,10 @@ class LoopOverwriteElimination(transformation.MultiStateTransformation):
         end = loop_analysis.get_loop_end(self.loop)
         stride = loop_analysis.get_loop_stride(self.loop)
         if start is None or end is None or stride is None:
+            return False
+        # Keeping the last iteration runs the body once, so the loop must provably run at least once.
+        runs = (end - start) * stride >= 0
+        if not (runs is True or runs is sympy.true):
             return False
 
         # Check if any continue, break, or return statements are present in the loop.
