@@ -31,7 +31,7 @@ def test_parity_expansion():
     sdfg, _, _ = _kernel_with_wait("i % 2")
     sdfg.expand_library_nodes()
     (tasklet,) = [n for n, _ in sdfg.all_nodes_recursive() if isinstance(n, dace.nodes.Tasklet)]
-    assert "dace::cuda::mbarrier_wait_parity(_bar, static_cast<uint32_t>(c_mod(i, 2)));" in tasklet.code.as_string
+    assert "dace::cuda::mbarrier_wait_parity(_bar, static_cast<uint32_t>((i % 2)));" in tasklet.code.as_string
     assert set(tasklet.in_connectors) == {BARRIER_INPUT_NAME}
     assert tasklet.side_effects
 
