@@ -133,8 +133,19 @@ class NestedMapFission(xf.SingleStateTransformation):
         # Applied repeatedly this cascades an arbitrarily deep nest, e.g.
         # ``m1[m2[m3; m4]]`` into ``m1[m2[m3]]`` and ``m1[m2[m4]]``.
         if len(nsdfgs) == 0:
-            if len([n for n in body if isinstance(n, nodes.MapEntry)]) < 2:
+            inner = [n for n in body if isinstance(n, nodes.MapEntry)]
+            if len(inner) < 2:
                 return False
+            # A per-iteration value one inner map computes for another (an argmax's row maximum) stays in one copy:
+            # fission would store it to a buffer over the parent map between the copies
+            exits = {graph.exit_node(m) for m in inner}
+            for node in body:
+                if not isinstance(node, nodes.AccessNode) or not sdfg.arrays[node.data].transient:
+                    continue
+                if any(e.src in exits for e in graph.in_edges(node)) and any(
+                    e.dst in inner for e in graph.out_edges(node)
+                ):
+                    return False
             return MapFission.can_be_applied_to(sdfg, map_entry=pe)
 
         # NestedSDFG-wrapped path (original behavior): only at the top level.
