@@ -101,9 +101,7 @@ def test_consume_condition_cannot_depend_on_remapped_map_index():
     entry, exit_node = state.add_map("outer", {"index": "0:2"})
     nested = state.add_nested_sdfg(inner, {"V"}, {"R"}, symbol_mapping={"stop": "index + 1"})
     state.add_memlet_path(state.add_read("values"), entry, nested, dst_conn="V", memlet=dace.Memlet("values[0:2]"))
-    state.add_memlet_path(
-        nested, exit_node, state.add_write("results"), src_conn="R", memlet=dace.Memlet("results[0]")
-    )
+    state.add_memlet_path(nested, exit_node, state.add_write("results"), src_conn="R", memlet=dace.Memlet("results[0]"))
     with pytest.raises(InvalidSDFGNodeError, match="scope-local symbols: index"):
         sdfg.validate()
 

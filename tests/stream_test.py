@@ -22,13 +22,14 @@ def test():
 
 
 def test_consume_python():
+    """Outside of programs, elements are consumed in the order they were pushed (FIFO)."""
     inputs = [1, 2, 3, 5, 1]
     S = dace.stream(inputs)
     result = []
     for s, _ in dace.consume(S):
         result.append(s)  # noqa: PERF402
 
-    assert inputs == list(reversed(result))
+    assert result == inputs
 
 
 def test_define_stream_python():
@@ -61,7 +62,7 @@ def test_consume_python_condition():
     assert count[0] == 3 and len(S) == 7
 
     S = dace.stream([1, 2])
-    assert [v for v, _ in dace.consume(S, 1, lambda: False)] == [2, 1]
+    assert [v for v, _ in dace.consume(S, 1, lambda: False)] == [1, 2]
 
 
 if __name__ == "__main__":
