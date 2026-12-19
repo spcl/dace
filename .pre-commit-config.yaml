@@ -12,7 +12,7 @@ repos:
   rev: v22.1.8
   hooks:
     - id: clang-format
-      files: ^dace/runtime/include/.*\.(h|hpp|cuh)$
+      files: \.(c|cc|cpp|cu|cuh|h|hpp)$
       types_or: [file]
 - repo: https://github.com/pre-commit/pre-commit-hooks
   rev: v5.0.0
