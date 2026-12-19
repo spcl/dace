@@ -5,6 +5,7 @@ import copy
 
 import dace
 from dace import dtypes, properties, symbolic
+from dace.cpf_lowering import LoopClass, Reason
 from dace.data import Scalar, View
 from dace.memlet import Memlet
 from dace.sdfg import SDFG, SDFGState, nodes
@@ -103,6 +104,13 @@ class MapToForLoop(transformation.SingleStateTransformation):
         "need the map->loop rewrite (DoubleBuffering, StencilTiling) are not silently refused.",
     )
 
+    keep_wavefront_fronts = properties.Property(
+        dtype=bool,
+        default=False,
+        desc="Refuse a wavefront front or tile-column map (named by its hint): its proof is the skew's, which "
+        "LoopToMap cannot redo on the lowered loop. A canonicalization PREFERENCE, like keep_reductions_parallel.",
+    )
+
     inline_freed = properties.Property(
         dtype=bool,
         default=True,
@@ -121,6 +129,11 @@ class MapToForLoop(transformation.SingleStateTransformation):
     def can_be_applied(self, graph, expr_index, sdfg, permissive=False):
         # Only uni-dimensional maps are accepted.
         if len(self.map_entry.map.params) > 1:
+            return False
+
+        if self.keep_wavefront_fronts and (self.map_entry.specialization_hint or "").startswith(
+            tuple(LoopClass.PARALLEL.prefix + r.value for r in (Reason.WAVEFRONT_FRONT, Reason.WAVEFRONT_COLUMN))
+        ):
             return False
 
         # Everything below is the canonicalization PREFERENCE, not legality -- see

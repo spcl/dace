@@ -535,6 +535,7 @@ def normalize_statements(
     ]
     lower_maps = MapToForLoop()
     lower_maps.keep_reductions_parallel = True
+    lower_maps.keep_wavefront_fronts = True
     # While updates are still maps, so lowering cannot strand add and copy-back in different states.
     s += [(label, ForwardValues())]
     s += [

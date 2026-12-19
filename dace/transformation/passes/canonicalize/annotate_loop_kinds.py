@@ -127,7 +127,9 @@ WAVEFRONT_DIAGONAL = (
     LoopClass.SEQUENTIAL.prefix
     + "wavefront step: each step reads what the previous step wrote; {skew}; alt: the unskewed nest"
 )
-WAVEFRONT_FRONT = LoopClass.PARALLEL.prefix + "one wavefront step: its points do not depend on each other; {skew}"
+WAVEFRONT_FRONT = (
+    LoopClass.PARALLEL.prefix + Reason.WAVEFRONT_FRONT.value + "its points do not depend on each other; {skew}"
+)
 
 #: The tiled skew: a sequential tile diagonal over a parallel tile column over a sequential interior.
 WAVEFRONT_TILE_DIAGONAL = (
@@ -135,7 +137,9 @@ WAVEFRONT_TILE_DIAGONAL = (
     "alt: the element wavefront or the unskewed nest"
 )
 WAVEFRONT_TILE_COLUMN = (
-    LoopClass.PARALLEL.prefix + "the tiles {tile} of one wavefront step do not depend on each other; {skew}"
+    LoopClass.PARALLEL.prefix
+    + Reason.WAVEFRONT_COLUMN.value
+    + "{tile} of one wavefront step do not depend on each other; {skew}"
 )
 WAVEFRONT_TILE_INTERIOR = (
     LoopClass.SEQUENTIAL.prefix + "inside one wavefront tile {tile}: the original order carries the dependence"
