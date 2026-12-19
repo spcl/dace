@@ -100,14 +100,14 @@ def _predicate_containers(sdfg: SDFG) -> set[str]:
         if isinstance(block, ConditionalBlock) and _in_loop(block):
             for condition, _ in block.branches:
                 if condition is not None:
-                    names |= set(map(str, condition.get_free_symbols()))
+                    names |= condition.get_free_symbols()
         elif isinstance(block, LoopRegion) and block.loop_condition is not None:
-            names |= set(map(str, block.loop_condition.get_free_symbols()))
+            names |= block.loop_condition.get_free_symbols()
     for region in sdfg.all_control_flow_regions():
         if _in_loop(region):
             for edge in region.edges():
                 if edge.data is not None and not edge.data.is_unconditional():
-                    names |= set(map(str, edge.data.condition.get_free_symbols()))
+                    names |= edge.data.condition.get_free_symbols()
 
     # Through tasklets: (read container, written container) pairs where the value flows by boolean operations
     flows: set[tuple[str, str]] = set()
