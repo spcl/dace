@@ -21,7 +21,7 @@ Requesting an implementation
 
 .. code-block:: python
 
-    N = dace.symbol('N')
+    N = dace.symbol('N', positive=True)
 
     @dace.program
     def saxpy(a: dace.float32, x: dace.float32[N], y: dace.float32[N]):
