@@ -644,7 +644,7 @@ def test_hoist_condition_reads_not(condition: str) -> None:
 @pytest.mark.parametrize(
     "condition",
     [
-        "A[i] > 0.5 and T[i - 1] > 0",  # Skipped by the condition, but in bounds for every i
+        "T[i] > 0 and A[i - 1] > 0.5",  # Skipped by the condition, but in bounds for every i
         "T[i] > 0 and T[i] < 0.25",  # Read anyway by the first operand
     ],
 )
