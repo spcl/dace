@@ -321,7 +321,7 @@ def _install_hooks_helper(config_name: str, register_hook_func: Callable[[Genera
 
 def _install_hooks_from_config():
     _install_hooks_helper("call_hooks", register_sdfg_call_hook)
-    _install_hooks_helper("compiled_sdfg_call_hooks", register_sdfg_call_hook)
+    _install_hooks_helper("compiled_sdfg_call_hooks", register_compiled_sdfg_call_hook)
 
     # Convenience hooks
     if config.Config.get_bool("profiling"):
