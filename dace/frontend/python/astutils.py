@@ -6,8 +6,8 @@ import copy
 import inspect
 import linecache
 import numbers
-from collections.abc import Mapping, Sequence
 import sys
+from collections.abc import Mapping, Sequence
 from io import StringIO
 from types import FunctionType, MethodType
 from typing import Any
