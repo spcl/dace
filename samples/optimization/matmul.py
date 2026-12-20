@@ -23,10 +23,10 @@ from dace.transformation.dataflow import (
     Vectorization,
 )
 
-# Define symbolic sizes for arbitrary inputs
-M = dace.symbol("M")
-K = dace.symbol("K")
-N = dace.symbol("N")
+# Define positive symbolic sizes for arbitrary inputs so symbolic analysis can simplify bounds better
+M = dace.symbol("M", positive=True)
+K = dace.symbol("K", positive=True)
+N = dace.symbol("N", positive=True)
 
 # Define data type to use
 dtype = dace.float64

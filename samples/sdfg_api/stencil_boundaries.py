@@ -6,8 +6,9 @@ import numpy as np
 import dace
 from dace import subsets
 
-H = dace.symbol("H")
-W = dace.symbol("W")
+# Declare grid dimensions as positive so symbolic analysis can simplify bounds better
+H = dace.symbol("H", positive=True)
+W = dace.symbol("W", positive=True)
 
 STENCIL_KERNEL = np.random.rand(7, 7).astype(np.float32)
 

@@ -19,7 +19,8 @@ if TYPE_CHECKING:
     from dace.memlet import Memlet
     from dace.sdfg import SDFG
     from dace.sdfg import graph as gr
-    from dace.sdfg.state import ControlFlowRegion
+    from dace.sdfg.nodes import ConsumeEntry
+    from dace.sdfg.state import ControlFlowRegion, SDFGState
 
 ###########################################
 # Validation
@@ -558,6 +559,39 @@ def _validate_memlet_tree_roots(state: "dace.sdfg.SDFGState", state_id: int):
             )
 
 
+def _consume_condition_scope_symbols(sdfg: "SDFG", state: "SDFGState", entry: "ConsumeEntry") -> set[str]:
+    """Find stop-condition symbols originating in this or an enclosing dataflow scope."""
+    from dace.sdfg import nodes as nd
+
+    symbols = entry.consume.condition.get_free_symbols()
+    local = {entry.consume.pe_index} | {conn for conn in entry.in_connectors if not conn.startswith("IN_")}
+    node = entry
+    while symbols:
+        scopes = state.scope_dict()
+        scope = scopes[node]
+        while scope is not None:
+            if isinstance(scope, nd.MapEntry):
+                local.update(scope.map.params)
+            elif isinstance(scope, nd.ConsumeEntry):
+                local.add(scope.consume.pe_index)
+            local.update(conn for conn in scope.in_connectors if not conn.startswith("IN_"))
+            scope = scopes[scope]
+        if varying := symbols & local:
+            return varying
+        node = sdfg.parent_nsdfg_node
+        if node is None:
+            break
+        symbols = set().union(
+            *(
+                symbolic.free_symbols_and_functions(node.symbol_mapping[name])
+                for name in symbols & node.symbol_mapping.keys()
+            )
+        )
+        state, sdfg = sdfg.parent, sdfg.parent_sdfg
+        local = set()
+    return set()
+
+
 def validate_state(
     state: "dace.sdfg.SDFGState",
     state_id: int = None,
@@ -758,17 +792,28 @@ def validate_state(
                             nid,
                         )
 
-        if isinstance(node, nd.ConsumeEntry) and "IN_stream" not in node.in_connectors:
-            raise InvalidSDFGNodeError(
-                "Consume entry node must have an input stream", state.parent_graph, state_id, nid
-            )
-        if isinstance(node, nd.ConsumeEntry) and "OUT_stream" not in node.out_connectors:
-            raise InvalidSDFGNodeError(
-                "Consume entry node must have an internal stream",
-                state.parent_graph,
-                state_id,
-                nid,
-            )
+        if isinstance(node, nd.ConsumeEntry):
+            stream_edges = list(state.in_edges_by_connector(node, "IN_stream"))
+            if len(stream_edges) != 1 or not isinstance(sdfg.arrays.get(stream_edges[0].data.data), dt.Stream):
+                raise InvalidSDFGNodeError(
+                    "Consume entry node must have one input stream connected to IN_stream",
+                    state.parent_graph,
+                    state_id,
+                    nid,
+                )
+            if "OUT_stream" not in node.out_connectors:
+                raise InvalidSDFGNodeError(
+                    "Consume entry node must have an internal stream", state.parent_graph, state_id, nid
+                )
+            if node.consume.condition is not None:
+                varying = _consume_condition_scope_symbols(sdfg, state, node)
+                if varying:
+                    raise InvalidSDFGNodeError(
+                        f"Consume stop condition must not depend on scope-local symbols: {', '.join(sorted(varying))}",
+                        state.parent_graph,
+                        state_id,
+                        nid,
+                    )
 
         # Connector tests
         ########################################
@@ -1266,7 +1311,8 @@ class InvalidSDFGError(Exception):
         return dict(message=self.message, cfg_id=self.sdfg.cfg_id, state_id=self.state_id)
 
     def __str__(self):
-        if self.state_id is not None:
+        # A transformation that fails validation may have removed the block it names
+        if self.state_id is not None and 0 <= self.state_id < self.sdfg.number_of_nodes():
             # The id may name a control flow block that is not a state, such as a conditional
             # block, in which case only its label is available.
             block = self.sdfg.node(self.state_id)
