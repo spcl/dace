@@ -435,6 +435,16 @@ required:
                             If empty, the SDFG build will detect the local HIP architecture.
                         default: ''
 
+                    gpu_queue_timeout_ns:
+                        type: int
+                        default: 10000000000
+                        title: GPU queue wait timeout (ns)
+                        description: >
+                            How long a GPU work queue operation may wait before trapping, for example when pushing
+                            to a full queue.
+                            A trap can leave the GPU context unusable. Set to 0 to wait indefinitely.
+                            This setting is applied when compiling the SDFG.
+
                     default_block_size:
                         type: str
                         title: Default thread-block size
