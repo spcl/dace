@@ -256,6 +256,7 @@ class ExpandDaceReference(ExpandTransformation):
 
     @staticmethod
     def expansion(node: "ExternalCall", parent_state: dace.SDFGState, parent_sdfg: dace.SDFG) -> dace.SDFG:
+        node.validate(parent_sdfg, parent_state)
         if node.standalone_sdfg is None:
             raise ValueError(
                 f"ExternalCall {node.name!r} has no standalone SDFG to expand (it is not serialized; "
@@ -272,6 +273,7 @@ class ExpandExternCall(ExpandTransformation):
 
     @staticmethod
     def expansion(node: "ExternalCall", parent_state: dace.SDFGState, parent_sdfg: dace.SDFG) -> nodes.Tasklet:
+        node.validate(parent_sdfg, parent_state)
         if not node.lib_path or not node.symbol:
             raise ValueError(f"ExternalCall {node.name!r} needs lib_path and symbol for ExternCall")
         site = call_site(node, parent_state)
@@ -365,6 +367,18 @@ class ExternalCall(nodes.LibraryNode):
         """The symbols the call passes by value: every ``abi_order`` argument no connector carries."""
         connected = self.connector_names()
         return super().free_symbols | {arg for arg in self.abi_order if arg not in connected}
+
+    def validate(self, sdfg: dace.SDFG, state: dace.SDFGState) -> None:
+        """An ``abi_order`` entry is a bare data or symbol name; one spelled as a connector (``_in_a``) would pass the
+        connector's container as a symbol, and expanding the call collides with the nest's own ``_in_a``."""
+        super().validate(sdfg, state)
+        connectors = {*self.in_connectors, *self.out_connectors}
+        spelled = [arg for arg in self.abi_order if arg in connectors and data_name(arg) in self.connector_names()]
+        if spelled:
+            raise ValueError(
+                f"ExternalCall {self.name!r}: abi_order names connectors {spelled}; it takes the bare data names "
+                f"{[data_name(arg) for arg in spelled]}"
+            )
 
     def connector_names(self) -> set[str]:
         """The data names the call's connectors carry, without their ``_in_``/``_out_`` prefix: ``abi_order`` entries

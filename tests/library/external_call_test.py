@@ -360,6 +360,15 @@ def test_data_arguments_are_no_free_symbols_of_the_call():
         sdfg.validate()
 
 
+# Reproducer: Tactics placement fuzz (seeds 6 and 11) gave abi_order the connector names, and the expansion raised
+# NameCollisionError 'Cannot create symbol "_in_a"' instead of naming the mistake
+def test_an_abi_order_spelled_as_connectors_is_refused_by_name():
+    sdfg, _, call = kernel_in_loop("extcall_connector_spelled_abi")
+    call.abi_order = [external_call.in_conn(arg) if arg in {"a", "b"} else arg for arg in call.abi_order]
+    with pytest.raises(ValueError, match="abi_order names connectors"):
+        sdfg.expand_library_nodes()
+
+
 def test_a_kernel_follows_the_rename_of_its_symbol_argument():
     sdfg, loop, call = kernel_in_loop("extcall_untiled_iterator")
     old = loop.loop_variable
