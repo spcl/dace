@@ -454,8 +454,9 @@ def edge_accesses(
     # A dynamic memlet may not happen, like an access under a branch: it proves no dependence.
     if memlet.is_empty() or memlet.dynamic:
         return []
-    # An accumulation is a write at the tasklet that makes it; the edges beyond carry the same element.
-    if memlet.wcr is not None and not isinstance(edge.src, nodes.Tasklet):
+    # An accumulation is a write where it starts, at a tasklet or at the private scalar a lift
+    # reduces at the map boundary; the edges beyond the first exit carry the same element.
+    if memlet.wcr is not None and isinstance(edge.src, nodes.ExitNode):
         return []
     if isinstance(edge.src, nodes.AccessNode) and isinstance(edge.dst, nodes.AccessNode):
         sides = [
